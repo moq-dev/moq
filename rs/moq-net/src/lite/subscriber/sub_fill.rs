@@ -384,6 +384,7 @@ impl kio::Task for SubFillRun {
 						],
 						order: crate::track::Order::Ascending,
 						meta: self.serve.meta,
+						continues: None,
 					};
 					tracing::debug!(
 						broadcast = %self.serve.subscriber.log_path(&self.serve.path),

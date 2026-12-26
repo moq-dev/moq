@@ -2,7 +2,7 @@
 //! its neighbours notice seconds apart, failures at one instant on a mesh larger than any
 //! exhaustive check, and no group crossing a link twice for one subscription.
 
-use super::{Feed, Join, Mesh, Source, measured, readers, reports, ring, shown};
+use super::{CADENCE, Feed, Join, Mesh, Source, measured, readers, reports, ring, shown};
 use crate::path_routes::{cut, lite07, quiesce};
 use crate::support::Rng;
 
@@ -255,4 +255,75 @@ async fn moving_routes_carry_no_group_twice_over_a_link() {
 		assert!(report.seamless(), "R{i}: {report:?}");
 	}
 	assert_eq!(mesh.doubled(), []);
+}
+
+/// `A` (`R2`) reaches `X` (`R0`) at 3 and `B` (`R3`) reads through `A` over a link with
+/// latency. A cheaper link from `A` to `Y` (`R1`) opens: `B` keeps `A` as its next hop while
+/// its route moves from `X` to `Y`, so it asks `A` anew while `X`'s groups are still in flight.
+/// None of those crosses `A`-`B` again.
+#[kio::test]
+async fn a_route_moving_behind_one_distant_next_hop_resends_no_group() {
+	for latency in [30, 120, 250].map(Duration::from_millis) {
+		let mut mesh = Mesh::new(4);
+		mesh.join(0, 2, Join::peer(3)).await;
+		mesh.join(2, 3, Join::peer(1)).await;
+		let source = Source::new(1, None);
+		let _feed = Feed::start(vec![source.track.clone()], "P");
+		let _x = source.push(&mesh.relays[0], lite07(), 1).await;
+		let _y = source.push(&mesh.relays[1], lite07(), 1).await;
+		quiesce().await;
+		let mut readers = readers(&mesh).await;
+		for transport in [&mesh.link(2, 3).client_transport, &mesh.link(2, 3).server_transport] {
+			transport.set_latency(latency);
+		}
+		kio::clock::sleep(Duration::from_secs(2)).await;
+
+		let since = kio::clock::now();
+		mesh.join(1, 2, Join::peer(1)).await;
+		quiesce().await;
+		let case = format!("Y-A opens, A-B at {latency:?}");
+		for (i, report) in reports(&mut readers, since, &case).iter().enumerate() {
+			assert!(report.seamless(), "{case}: R{i}: {report:?}");
+		}
+		assert_eq!(mesh.doubled(), [], "{case}: no group crosses A-B twice");
+	}
+}
+
+/// [`a_route_moving_behind_one_distant_next_hop_resends_no_group`] partway through a group of
+/// many frames, which is still open on both routes: no frame crosses `A`-`B` again, whether it
+/// went out before the move or after.
+#[kio::test]
+async fn a_route_moving_partway_through_a_group_resends_no_frame() {
+	for latency in [0, 30, 120, 250].map(Duration::from_millis) {
+		// How far into the group the route moves.
+		for into in [0, 3, 9] {
+			let mut mesh = Mesh::new(4);
+			mesh.join(0, 2, Join::peer(3)).await;
+			mesh.join(2, 3, Join::peer(1)).await;
+			let source = Source::new(1, None);
+			let _feed = Feed::grouped(vec![source.track.clone()], "P", 10);
+			let _x = source.push(&mesh.relays[0], lite07(), 1).await;
+			let _y = source.push(&mesh.relays[1], lite07(), 1).await;
+			quiesce().await;
+			let mut readers = readers(&mesh).await;
+			for transport in [&mesh.link(2, 3).client_transport, &mesh.link(2, 3).server_transport] {
+				transport.set_latency(latency);
+			}
+			kio::clock::sleep(Duration::from_secs(2) + CADENCE * into).await;
+
+			let since = kio::clock::now();
+			mesh.join(1, 2, Join::peer(1)).await;
+			quiesce().await;
+			let case = format!("Y-A opens {into} frames into a group, A-B at {latency:?}");
+			for (i, report) in reports(&mut readers, since, &case).iter().enumerate() {
+				assert!(report.seamless(), "{case}: R{i}: {report:?}");
+			}
+			assert_eq!(mesh.doubled(), [], "{case}: no frame crosses A-B twice");
+			let [crossed, sent, received] = mesh.counted(2, 3);
+			assert!(
+				received > 0 && sent <= crossed && received <= crossed,
+				"{case}: {crossed} crossed, {sent} sent, {received} received"
+			);
+		}
+	}
 }

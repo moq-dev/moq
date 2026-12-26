@@ -46,7 +46,8 @@
 		"Node ID": 5,
 		"Implementation": 6,
 		"Token": 7,
-		"Track Resync": 8
+		"Track Resync": 8,
+		"Handover": 9
 	},
 	"sessionErrors": {
 		"NO_ERROR": 0,

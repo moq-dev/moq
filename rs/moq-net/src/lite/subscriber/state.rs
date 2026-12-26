@@ -110,6 +110,10 @@ pub(in super::super) struct Shared {
 	// whatever the peer declares, so the answer is the same on every version.
 	pub(super) peer_node: crate::NodeId,
 	pub(super) subscribes: Lock<HashMap<u64, TrackEntry>>,
+	/// Lite-07: which of [`Self::subscribes`] continue one another.
+	pub(super) handovers: Handovers,
+	/// Groups to copy between those, drained by the driver.
+	pub(super) pumps: kio::Queue<Pump>,
 	/// The datagram tracks subscribed upstream, by Subscribe ID, once their datagrams can be
 	/// read.
 	pub(super) datagrams: Lock<HashMap<u64, DatagramEntry>>,
@@ -232,8 +236,9 @@ pub(super) struct TrackEntry {
 	pub(super) target: TrackTarget,
 	/// Lite-07: group keys capped mid-group by a `Position` End on this subscription, so a bare
 	/// FIN without `GROUP_END` marks them back-cut. Holds only those whose stream may still
-	/// arrive or end (see [`Self::mark_capped`]).
-	pub(super) capped: std::collections::BTreeSet<u64>,
+	/// arrive or end (see [`Self::mark_capped`]). One another subscription counts on, named here,
+	/// runs past the cap while that one lives.
+	pub(super) capped: BTreeMap<u64, Option<u64>>,
 	/// The group streams that arrived before the copy, while any wait. Parked groups hold
 	/// group writers, which reach the whole track model: the cell proves `Send` once here, so
 	/// the session driver's proof stays within the default recursion limit.
@@ -274,18 +279,25 @@ impl TrackEntry {
 	/// here: accounted for with no stream still open, since the publisher never opens a second.
 	/// The rest are in flight. Only a publisher that never accounts for its groups leaves more
 	/// than [`crate::ledger::MAX_RUNS`], which the tail holds no more of either.
-	pub(super) fn mark_capped(&mut self, group: u64) {
-		self.capped.insert(group);
+	pub(super) fn mark_capped(&mut self, group: u64, counting: Option<u64>) {
+		(self.capped.entry(group))
+			// An earlier cap may have cut the group before anything counted on it.
+			.and_modify(|held| *held = held.filter(|_| *held == counting))
+			.or_insert(counting);
 		let tail = self.tail.read();
 		self.capped
-			.retain(|&key| tail.carries(key) || !tail.covers(key..key.saturating_add(1)));
+			.retain(|&key, _| tail.carries(key) || !tail.covers(key..key.saturating_add(1)));
 		if self.capped.len() > crate::ledger::MAX_RUNS {
 			self.capped.pop_first();
 		}
 	}
 
-	pub(super) fn is_capped(&self, group: u64) -> bool {
-		self.capped.contains(&group)
+	/// How its groups are framed, once its copy is accepted.
+	pub(super) fn framing(&self) -> Option<lite::Framing> {
+		match &self.target {
+			TrackTarget::Copy(copy) => Some(copy.framing),
+			_ => None,
+		}
 	}
 }
 
@@ -546,6 +558,20 @@ impl TrackEntry {
 		now: crate::clock::Instant,
 	) -> (kio::Consumer<SendCell<Parked>>, u64) {
 		let reading = Reading::open(&self.tail, Some(hdr.key), now);
+		self.park_reading(hdr, reading)
+	}
+
+	/// [`Self::park`] for a group another subscription's stream carries.
+	pub(super) fn park_lent(
+		&mut self,
+		hdr: &lite::Group,
+		now: crate::clock::Instant,
+	) -> (kio::Consumer<SendCell<Parked>>, u64) {
+		let reading = Reading::lent(&self.tail, hdr.key, now);
+		self.park_reading(hdr, reading)
+	}
+
+	fn park_reading(&mut self, hdr: &lite::Group, reading: Reading) -> (kio::Consumer<SendCell<Parked>>, u64) {
 		let parked = self.parked.get_or_insert_with(Default::default);
 		let ticket = match parked.write() {
 			Ok(mut state) => {
@@ -676,6 +702,17 @@ impl TrackEntry {
 		// accounted also finds it.
 		let reading = Reading::open(&self.tail, Some(hdr.key), now);
 		self.finish_open(hdr, version, received, reading, now)
+	}
+
+	/// Open `hdr`'s group in the copy for another subscription's stream carrying it.
+	pub(super) fn open_lent(
+		&mut self,
+		hdr: &lite::Group,
+		version: Version,
+		now: crate::clock::Instant,
+	) -> Result<Open, Error> {
+		let reading = Reading::lent(&self.tail, hdr.key, now);
+		self.open_with_reading(hdr, reading, version, now)
 	}
 
 	/// Open the group for a parked stream whose [`Reading`] was already opened on arrival.
@@ -884,6 +921,8 @@ impl Subscriber {
 			self_origin,
 			peer_node: config.peer_node,
 			subscribes: Default::default(),
+			handovers: Default::default(),
+			pumps: kio::Queue::new(),
 			budget: Default::default(),
 			datagrams: Default::default(),
 			datagram_ends: Default::default(),
@@ -1198,6 +1237,7 @@ impl Subscriber {
 
 	/// Remove a subscription, releasing the session's handle on its producer.
 	pub(super) fn remove_subscribe(&self, id: u64) {
+		self.handovers.leave(id);
 		self.subscribes.lock().remove(&id);
 	}
 
@@ -1205,6 +1245,7 @@ impl Subscriber {
 	/// datagrams to its name's datagram track, which may register meanwhile, until the ends
 	/// apply, which the returned consumer's close reports.
 	pub(super) fn finish_subscribe(&self, id: u64) -> Option<kio::Consumer<()>> {
+		self.handovers.leave(id);
 		let removed = self.subscribes.lock().remove(&id);
 		let legacy = removed.and_then(|mut entry| entry.legacy.take())?;
 		let mut ends = self.datagram_ends.lock();

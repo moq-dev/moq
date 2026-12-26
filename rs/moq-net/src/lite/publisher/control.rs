@@ -42,6 +42,8 @@ pub(super) struct Shared {
 	pub(super) probe: lite::ProbeLevel,
 	// IDs live exactly as long as their requests, bounded by the peer's stream credit.
 	pub(super) subscribe_ids: Mutex<BTreeSet<u64>>,
+	/// Lite-07: those a relay may continue as its route moves.
+	pub(super) handovers: Handovers,
 	client: bool,
 	pub(super) withdrawal: crate::session::Withdrawal,
 	pub(super) session: Transport,
@@ -272,6 +274,7 @@ impl Publisher {
 				link: config.link,
 				probe: config.probe,
 				subscribe_ids: Default::default(),
+				handovers: Default::default(),
 				client: config.client,
 				withdrawal: Default::default(),
 				session: config.session,

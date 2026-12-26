@@ -78,6 +78,8 @@ pub(super) struct TrackRun {
 	idle: Option<Box<Idle>>,
 	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.
 	waited_on_children: bool,
+	/// Lite-07: the subscriptions it shares its groups with, when a relay asked for it.
+	pub(super) handover: Option<Handover>,
 	/// Lite-05/06: the name's datagram track, which the subscription carries too.
 	pub(super) datagrams: Option<LegacyDatagrams>,
 	/// How many ranges the SUBSCRIBE carried, which the first SUBSCRIBE_START answers once
@@ -342,6 +344,7 @@ impl TrackRun {
 			children: SendCell::default(),
 			idle: None,
 			waited_on_children: false,
+			handover: None,
 			datagrams: None,
 		}
 	}
@@ -1139,7 +1142,7 @@ impl TrackRun {
 			// The track side takes groups again.
 			Idle::disarm(&mut self.idle);
 			let mut opening = self.opening.take().expect("polled above");
-			self.track.hold(None);
+			self.hold();
 			match res {
 				Ok(()) => {
 					self.children.push(opening);
@@ -1149,6 +1152,7 @@ impl TrackRun {
 				Err(err) => opening.settle_failed(&err),
 			}
 		}
+		self.settle_handed(waiter);
 		// A retired machine releases its group; wake the track side when a waiting open's
 		// rank may now preempt or when the track side parked waiting on children to drain.
 		if self.children.len() < running && (self.opening.is_some() || self.waited_on_children) {
@@ -1432,7 +1436,7 @@ impl TrackRun {
 					let reranked = self.cursor.take_rerank();
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
-					if !self.children.is_empty() || self.opening.is_some() {
+					if !self.children.is_empty() || self.opening.is_some() || self.handed().is_some() {
 						if reranked || forwarded {
 							return Poll::Ready(Ok(ControlFlow::Continue(())));
 						}
@@ -1559,6 +1563,7 @@ impl TrackRun {
 			if !self.children.is_empty() {
 				self.waited_on_children = true;
 			} else if self.opening.is_none()
+				&& self.handed().is_none()
 				&& self.answer.waiting() == 0
 				&& matches!(
 					self.answer,
@@ -2407,9 +2412,60 @@ impl TrackRun {
 		let key = group.start;
 		let frame_start = group.index();
 		self.mark_served(key..key + 1);
+		let claim = match (self.handover.as_ref()).map(|handover| handover.take(key, frame_start, &group)) {
+			None | Some(Turn::Apart) => None,
+			Some(Turn::Ours(claim)) => Some(claim),
+			Some(Turn::Theirs) => return self.hold(),
+			Some(Turn::Sent { end }) => return self.mark_served(span(key, end)),
+		};
 		tracing::debug!(subscribe = self.ctx.id, track = %self.ctx.track_name, key, "serving group");
 		self.give_way();
-		self.open(group, frame_start);
+		self.open(group, frame_start, claim);
+	}
+
+	/// The lowest group left to a stream another subscription still sends.
+	fn handed(&self) -> Option<u64> {
+		self.handover.as_ref()?.counting()
+	}
+
+	/// Keep the groups whose served mark may still be taken back out of the record's fold: the
+	/// one waiting for stream credit, and those another subscription still sends.
+	fn hold(&mut self) {
+		let opening = self.opening.as_ref().map(|opening| opening.key);
+		self.track.hold(opening.into_iter().chain(self.handed()).min());
+	}
+
+	/// Take in how the groups left to another subscription went, sending those it didn't.
+	fn settle_handed(&mut self, waiter: &kio::Waiter) {
+		let Some(handover) = self.handover.clone() else {
+			return;
+		};
+		while let Poll::Ready((key, settled)) = handover.poll_settled(waiter) {
+			match settled {
+				Ok(end) => self.mark_served(span(key, end)),
+				Err(()) => {
+					self.track.record_mut().untell(key..key + 1);
+					self.track.give_back(key);
+				}
+			}
+			self.hold();
+			Idle::disarm(&mut self.idle);
+		}
+	}
+
+	/// Once its stream ended: the groups another subscription counts on, still being read, and the
+	/// track they are read from, asked for nothing else. `None` when no other does.
+	pub(super) fn into_counted(mut self) -> Option<(SendCell<kio::Tasks<Box<GroupServe>>>, track::Subscriber)> {
+		if !self.handover.as_ref()?.end() {
+			return None;
+		}
+		let groups = (self.children.iter())
+			.filter(|serve| serve.wanted())
+			.map(|serve| crate::track::Range::from(crate::track::Start::Time(serve.key)).with_end(serve.key));
+		let subscription = self.track.subscription().with_ranges(groups);
+		// A track that ended feeds nothing more.
+		let _ = self.track.restate(subscription);
+		Some((self.children, self.track))
 	}
 
 	/// Refresh the waiting rank before the open, even on a pass that would otherwise park.
@@ -2472,13 +2528,14 @@ impl TrackRun {
 			self.track.record_mut().untell(key..key + 1);
 		}
 		self.track.give_back(key);
+		self.hold();
 		// Keep the reader counted until the cursor has taken back its pacing obligation.
 		waiting.give_way();
 	}
 
 	/// Open a group machine streaming `group` from `frame_start`, which waits for stream
 	/// credit before the cursor hands out another.
-	pub(super) fn open(&mut self, group: group::Consumer, frame_start: u64) {
+	pub(super) fn open(&mut self, group: group::Consumer, frame_start: u64, claim: Option<Claim>) {
 		let key = group.start;
 		let end = self.frames.end(key);
 
@@ -2502,9 +2559,9 @@ impl TrackRun {
 		let mut ctx = self.ctx.group_context();
 		ctx.groups = self.groups.clone();
 		debug_assert!(self.opening.is_none(), "one group waits for stream credit at a time");
-		// Held out of the record's fold, so giving way can take back its served mark.
-		self.track.hold(Some(key));
-		let serve = Box::new(GroupServe::new(ctx, key, frame_start, end, rank, group));
+		let serve = Box::new(GroupServe::new(ctx, key, frame_start, end, rank, group, claim));
 		self.opening = Some(serve.covered_by(covers));
+		// Held out of the record's fold, so giving way can take back its served mark.
+		self.hold();
 	}
 }

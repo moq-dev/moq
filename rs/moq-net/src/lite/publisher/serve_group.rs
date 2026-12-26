@@ -235,6 +235,17 @@ pub(super) struct GroupServe {
 	budget: kio::coop::Budget,
 	/// Bills the group's payload as each stream delivers it.
 	meter: crate::stats::Meter,
+	/// Lite-07: tells the subscriptions sharing the group how its stream goes.
+	claim: Option<Claim>,
+	/// Another subscription's copy of the group, which carries it on once this one's stops short.
+	spare: Option<group::Consumer>,
+	/// Frames the group handed out ahead of the next read, as a spare takes over.
+	next: Option<(frame::Header, Option<frame::Consumer>)>,
+	/// The bytes read of [`Self::frame`], with its size as it was announced.
+	read: (u64, u64),
+	/// The next frame a spare reads, or the one it is reading, went out up to here already, its
+	/// header included.
+	resume: Option<u64>,
 }
 
 pub(super) enum GroupState {
@@ -263,6 +274,14 @@ pub(super) enum GroupState {
 	Accounted,
 }
 
+/// Why a serving Group Stream stopped sending.
+enum Step {
+	/// It is over, whole or not.
+	Ended(Result<(), Error>),
+	/// The group's copy has nothing to send yet, or failed.
+	Stalled(Option<Error>),
+}
+
 /// How a serving Group Stream ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ending {
@@ -285,6 +304,7 @@ impl GroupServe {
 		end: Option<u64>,
 		rank: Rank,
 		group: group::Consumer,
+		claim: Option<Claim>,
 	) -> Self {
 		// A lite-07 peer receives a compressed group as stored, others inflated.
 		let mut group = match ctx.version.has_compression() {
@@ -315,7 +335,75 @@ impl GroupServe {
 			batch_pos: 0,
 			budget: kio::coop::Budget::new(32),
 			meter,
+			claim,
+			spare: None,
+			next: None,
+			read: (0, 0),
+			resume: None,
 		}
+	}
+
+	/// Whether another subscription counts on its stream.
+	pub(super) fn wanted(&self) -> bool {
+		self.claim.as_ref().is_some_and(Claim::wanted)
+	}
+
+	/// The peer received the whole stream.
+	fn settle_sent(&mut self) {
+		if let Some(claim) = self.claim.take() {
+			claim.sent(self.group.end());
+		}
+	}
+
+	/// Carry the group on from a later subscription's copy once it has more of it than this one,
+	/// or at once when this one `failed`. Returns whether the copy took over.
+	///
+	/// A route moves off a node because it stopped, so its copy may never bring the rest.
+	fn poll_spare(&mut self, failed: bool, waiter: &kio::Waiter) -> bool {
+		let Some(claim) = &self.claim else {
+			return false;
+		};
+		// A frame cut short is read again from its start, past the bytes that went out.
+		let cut = self.resume.or_else(|| self.frame.as_ref().map(|_| self.read.0));
+		let unsent = self.batch.len().saturating_sub(self.batch_pos)
+			+ usize::from(self.frame.is_some())
+			+ usize::from(self.next.is_some());
+		let next = self.group.index() - unsent as u64;
+		if self.spare.is_none()
+			&& let Poll::Ready(spare) = claim.poll_spare(waiter)
+		{
+			let mut spare = match self.ctx.version.has_compression() {
+				true => spare.compressed(),
+				false => spare,
+			};
+			// The stream bills its own bytes.
+			drop(spare.delegate());
+			self.spare = Some(spare).filter(|spare| spare.stored_compressed() == self.group.stored_compressed());
+		}
+		let Some(spare) = &mut self.spare else {
+			return false;
+		};
+		spare.skip_to(next);
+		let read = match self.ctx.meta {
+			true => (spare.poll_next_header(waiter)).map_ok(|header| header.map(|header| (header, None))),
+			false => (spare.poll_next_frame(waiter)).map_ok(|frame| frame.map(|frame| (frame.header(), Some(frame)))),
+		};
+		match read {
+			Poll::Ready(Ok(read)) => self.next = read,
+			Poll::Ready(Err(_)) => {
+				self.spare = None;
+				return false;
+			}
+			Poll::Pending if !failed => return false,
+			Poll::Pending => {}
+		}
+		tracing::debug!(key = self.key, next, "carrying the group on from another subscription");
+		self.group = self.spare.take().expect("read above");
+		self.frame = None;
+		self.batch.clear();
+		self.batch_pos = 0;
+		self.resume = cut;
+		true
 	}
 
 	/// Follow both the subscription and this stream's own policy frontier.
@@ -543,12 +631,18 @@ impl GroupServe {
 					records,
 					ending,
 				} => {
-					let (frame, batch, batch_pos) = (&mut self.frame, &mut self.batch, &mut self.batch_pos);
-					let outcome = 'serve: {
+					let step = 'serve: {
+						let (frame, batch, batch_pos) = (&mut self.frame, &mut self.batch, &mut self.batch_pos);
+						// Its request ended, and no other subscription counts on it.
+						if let Some(claim) = &self.claim
+							&& claim.poll_unwanted(waiter).is_ready()
+						{
+							break 'serve Step::Ended(Err(Error::Stream(StreamError::Cancel)));
+						}
 						// The stream closing first cancels the group, or fails it with the reason
 						// it was reset for.
 						if let Poll::Ready(closed) = writer.poll_closed(waiter) {
-							break 'serve Err(closed.err().unwrap_or(Error::Stream(StreamError::Cancel)));
+							break 'serve Step::Ended(Err(closed.err().unwrap_or(Error::Stream(StreamError::Cancel))));
 						}
 						loop {
 							ready!(self.budget.poll_yield(waiter));
@@ -558,9 +652,25 @@ impl GroupServe {
 								&& let Some(pending) = frame
 							{
 								match pending.poll_read_chunk(waiter) {
-									Poll::Ready(Ok(Some(next))) => *chunk = Some(next.into()),
-									Poll::Ready(Ok(None)) => *frame = None,
-									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Ready(Ok(Some(mut next))) => {
+										let from = self.read.0;
+										self.read.0 += next.len() as u64;
+										if let Some(sent) = self.resume {
+											let skip =
+												next.len().min(usize::try_from(sent - from).unwrap_or(usize::MAX));
+											bytes::Buf::advance(&mut next, skip);
+											self.resume = self.resume.filter(|sent| *sent > self.read.0);
+										}
+										if next.is_empty() {
+											continue;
+										}
+										*chunk = Some(next.into());
+									}
+									Poll::Ready(Ok(None)) => {
+										*frame = None;
+										self.resume = None;
+									}
+									Poll::Ready(Err(err)) => break 'serve Step::Stalled(Some(err)),
 									Poll::Pending => {}
 								}
 							}
@@ -569,14 +679,14 @@ impl GroupServe {
 									// The first flush is the header alone: nothing else is buffered before it.
 									Poll::Ready(Ok(())) if !writer.held() && self.ctx.reliable_reset => writer.hold(),
 									Poll::Ready(Ok(())) => {}
-									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Ready(Err(err)) => break 'serve Step::Ended(Err(err)),
 									// Parking on the transport is the one stall the group cursor cannot
 									// see, and the only place a served group applies the drift budget:
 									// flow control must not pin a stream that has gone stale, or one
 									// whose unread rest the cache evicted.
 									Poll::Pending => {
 										if let Some(err) = poll_given_up(&mut self.group, waiter) {
-											break 'serve Err(err);
+											break 'serve Step::Stalled(Some(err));
 										}
 										return Poll::Pending;
 									}
@@ -585,7 +695,7 @@ impl GroupServe {
 							if let Some(records) = records {
 								match records.poll_state(writer, &mut self.group, self.end.is_some(), waiter) {
 									Poll::Ready(Ok(())) => {}
-									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Ready(Err(err)) => break 'serve Step::Ended(Err(err)),
 									Poll::Pending => return Poll::Pending,
 								}
 							}
@@ -596,32 +706,40 @@ impl GroupServe {
 											*chunk = None;
 										}
 									}
-									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Ready(Err(err)) => break 'serve Step::Ended(Err(err)),
 									// Parking on the transport is the one stall the group cursor cannot
 									// see, and the only place a served group applies the drift budget:
 									// flow control must not pin a stream that has gone stale, or one
 									// whose unread rest the cache evicted.
 									Poll::Pending => {
 										if let Some(err) = poll_given_up(&mut self.group, waiter) {
-											break 'serve Err(err);
+											break 'serve Step::Stalled(Some(err));
 										}
 										return Poll::Pending;
 									}
 								}
 							} else if frame.is_some() {
-								return Poll::Pending;
+								break 'serve Step::Stalled(None);
 							} else if matches!(*ending, Ending::Whole(_)) {
 								// Everything flushed after the GROUP_END.
-								break 'serve Ok(());
+								break 'serve Step::Ended(Ok(()));
 							} else if stopped(
 								self.ctx.version,
 								self.end,
 								&self.group,
 								batch.len().saturating_sub(*batch_pos),
-							) {
+							) && !self.claim.as_ref().is_some_and(Claim::wanted)
+							{
 								// Reached a lite-07 Position End: finish cleanly with bare FIN
 								// (no GROUP_END, since this is a slice rather than the whole group).
-								break 'serve Ok(());
+								if let Some(claim) = &mut self.claim {
+									claim.cut();
+									// A subscriber yet to learn that ended reads a FIN as the whole group.
+									if claim.outlived() {
+										break 'serve Step::Ended(Err(Error::Stream(StreamError::Cancel)));
+									}
+								}
+								break 'serve Step::Ended(Ok(()));
 							} else if *batch_pos < batch.len() {
 								let index = self.group.index() - batch.len() as u64 + *batch_pos as u64;
 								let batched = &mut batch[*batch_pos];
@@ -631,7 +749,7 @@ impl GroupServe {
 										self.group.ietf(),
 										self.ctx.version.has_compression(),
 									) {
-									break 'serve Err(err);
+									break 'serve Step::Ended(Err(err));
 								}
 								let buffered = records
 									.as_mut()
@@ -649,7 +767,7 @@ impl GroupServe {
 										)
 									});
 								if let Err(err) = buffered {
-									break 'serve Err(err);
+									break 'serve Step::Ended(Err(err));
 								}
 								let payload = std::mem::take(&mut batched.frame.payload);
 								if !payload.is_empty() {
@@ -660,7 +778,9 @@ impl GroupServe {
 							} else {
 								// A header may be ready while the payload cursor is blocked on a
 								// DEFLATE slice. Only let a payload read judge that stall.
-								let batched = if self.ctx.meta {
+								// So does a spare, which may have to start inside a frame.
+								let single = self.ctx.meta || self.next.is_some() || self.resume.is_some();
+								let batched = if single {
 									Poll::Pending
 								} else {
 									self.group.poll_read_objects(waiter, batch)
@@ -675,7 +795,7 @@ impl GroupServe {
 										Some(mut records) => {
 											match records.end(writer, &self.group, &mut self.clock, self.ctx.meta) {
 												Ok(()) => continue,
-												Err(err) => break 'serve Err(err),
+												Err(err) => break 'serve Step::Ended(Err(err)),
 											}
 										}
 										None => {
@@ -691,19 +811,21 @@ impl GroupServe {
 													*ending = Ending::Whole(end);
 													continue;
 												}
-												Ok(None) => break 'serve Ok(()),
-												Err(err) => break 'serve Err(err),
+												Ok(None) => break 'serve Step::Ended(Ok(())),
+												Err(err) => break 'serve Step::Ended(Err(err)),
 											}
 										}
 									},
-									Poll::Ready(Err(err)) => break 'serve Err(err),
-									Poll::Pending if !self.ctx.meta && !self.group.saw_partial() => {
-										return Poll::Pending;
+									Poll::Ready(Err(err)) => break 'serve Step::Stalled(Some(err)),
+									Poll::Pending if !single && !self.group.saw_partial() => {
+										break 'serve Step::Stalled(None);
 									}
 									Poll::Pending => {}
 								}
 
-								let next = if self.ctx.meta {
+								let next = if let Some(next) = self.next.take() {
+									Poll::Ready(Ok(Some(next)))
+								} else if self.ctx.meta {
 									self.group
 										.poll_next_header(waiter)
 										.map_ok(|header| header.map(|header| (header, None)))
@@ -713,6 +835,15 @@ impl GroupServe {
 										.map_ok(|frame| frame.map(|frame| (frame.header(), Some(frame))))
 								};
 								match next {
+									// Its header went out with the copy that stopped inside it.
+									Poll::Ready(Ok(Some((header, payload)))) if self.resume.is_some() => {
+										if header.info.size != self.read.1 {
+											break 'serve Step::Ended(Err(Error::Lagged));
+										}
+										self.read.0 = 0;
+										self.resume = self.resume.filter(|sent| *sent > 0);
+										*frame = payload;
+									}
 									Poll::Ready(Ok(Some((header, payload)))) => {
 										let index = self.group.index() - 1;
 										if let Some(fields) = &header.fields
@@ -721,7 +852,7 @@ impl GroupServe {
 												self.group.ietf(),
 												self.ctx.version.has_compression(),
 											) {
-											break 'serve Err(err);
+											break 'serve Step::Ended(Err(err));
 										}
 										let buffered = records
 											.as_mut()
@@ -739,15 +870,16 @@ impl GroupServe {
 												)
 											});
 										if let Err(err) = buffered {
-											break 'serve Err(err);
+											break 'serve Step::Ended(Err(err));
 										}
+										self.read = (0, header.info.size);
 										*frame = payload;
 									}
 									Poll::Ready(Ok(None)) => match records.take() {
 										Some(mut records) => {
 											match records.end(writer, &self.group, &mut self.clock, self.ctx.meta) {
 												Ok(()) => continue,
-												Err(err) => break 'serve Err(err),
+												Err(err) => break 'serve Step::Ended(Err(err)),
 											}
 										}
 										None => {
@@ -763,21 +895,33 @@ impl GroupServe {
 													*ending = Ending::Whole(end);
 													continue;
 												}
-												Ok(None) => break 'serve Ok(()),
-												Err(err) => break 'serve Err(err),
+												Ok(None) => break 'serve Step::Ended(Ok(())),
+												Err(err) => break 'serve Step::Ended(Err(err)),
 											}
 										}
 									},
-									Poll::Ready(Err(err)) => break 'serve Err(err),
-									Poll::Pending => return Poll::Pending,
+									Poll::Ready(Err(err)) => break 'serve Step::Stalled(Some(err)),
+									Poll::Pending => break 'serve Step::Stalled(None),
 								}
+							}
+						}
+					};
+					let outcome = match step {
+						Step::Ended(outcome) => outcome,
+						Step::Stalled(failed) => {
+							if self.poll_spare(failed.is_some(), waiter) {
+								continue;
+							}
+							match failed {
+								Some(err) => Err(err),
+								None => return Poll::Pending,
 							}
 						}
 					};
 
 					// Let go of what it read but never wrote, while the stream may live on.
-					*frame = None;
-					batch.clear();
+					self.frame = None;
+					self.batch.clear();
 					let GroupState::Serve { mut writer, ending, .. } =
 						std::mem::replace(&mut self.state, GroupState::Done)
 					else {
@@ -796,8 +940,9 @@ impl GroupServe {
 									// If the transport already acknowledged the FIN, retire without
 									// another steering pass.
 									if let Poll::Ready(res) = writer.poll_closed(waiter) {
-										if res.is_err() {
-											self.settle_reset(&mut writer, ended);
+										match &res {
+											Ok(()) => self.settle_sent(),
+											Err(_) => self.settle_reset(&mut writer, ended),
 										}
 										writer.release();
 										return Poll::Ready(res.map(|()| {
@@ -850,8 +995,9 @@ impl GroupServe {
 					else {
 						unreachable!()
 					};
-					if res.is_err() {
-						self.settle_reset(&mut writer, ended);
+					match &res {
+						Ok(()) => self.settle_sent(),
+						Err(_) => self.settle_reset(&mut writer, ended),
 					}
 					writer.release();
 					return Poll::Ready(res.map(|()| {

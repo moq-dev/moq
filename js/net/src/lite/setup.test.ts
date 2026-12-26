@@ -332,3 +332,14 @@ test("track resync is an empty offer on lite-07", async () => {
 	await expect(decodeParam(8n, new Uint8Array([1]), version)).rejects.toThrow();
 	await expect(roundTrip(msg, Version.DRAFT_06)).rejects.toThrow();
 });
+
+test("handover is an empty offer on lite-07", async () => {
+	const version = Version.DRAFT_07;
+	const msg = new Setup({ handover: true });
+	expect([...(await bytes((w) => msg.encode(w, version), version))]).toEqual([3, 1, 9, 0]);
+	expect((await roundTrip(msg, version)).handover).toBe(true);
+	expect((await roundTrip(new Setup(), version)).handover).toBe(false);
+	await expect(decodeParam(9n, new Uint8Array([1]), version)).rejects.toThrow();
+	expect((await decodeParam(9n, new Uint8Array([1]), Version.DRAFT_06)).handover).toBe(false);
+	await expect(roundTrip(msg, Version.DRAFT_06)).rejects.toThrow();
+});

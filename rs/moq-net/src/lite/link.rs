@@ -346,6 +346,7 @@ fn setup(peer: &Peer) -> Setup {
 		// Two nodes carry it between them, as the peer of every link between two does.
 		ietf: peer.node.is_some(),
 		track_resync: true,
+		handover: true,
 		implementation: peer.implementation.clone(),
 	}
 }

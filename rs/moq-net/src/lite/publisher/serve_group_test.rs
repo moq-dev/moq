@@ -974,6 +974,7 @@ async fn lite07_meta_interop() {
 			ranges: vec![lite::Range::OPEN],
 			order: crate::track::Order::Descending,
 			meta: true,
+			continues: None,
 		};
 		let bytes = subscribe.encode_bytes(Version::Lite07).unwrap();
 		let info = crate::track::Info::timed().with_compression(compression);
@@ -1952,7 +1953,7 @@ fn group_headers(log: &Log, version: Version) -> Vec<u64> {
 	headers
 }
 
-fn lite_run(
+pub(super) fn lite_run(
 	version: Version,
 	session: SinkSession,
 	track: track::Subscriber,
@@ -5829,7 +5830,7 @@ async fn lite07_a_queued_old_keeps_its_max_age() {
 	assert!(run.answer.from().is_some());
 
 	let group = track.create_empty(group::Info { start: 3 }).unwrap();
-	run.open(group.consume(), 0);
+	run.open(group.consume(), 0, None);
 	let mut failed = run.opening.take().unwrap();
 	failed.settle_failed(&StreamError::Old.into());
 	run.ctx.outcomes.cut.lock().unwrap().push(1..3);

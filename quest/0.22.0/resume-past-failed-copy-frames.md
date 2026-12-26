@@ -34,7 +34,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Prevent a group from crossing a relay link twice on simultaneous relay deaths](/quest/0/group-crosses-link-twice.md) - lands the live-only `Continues` handover and `Feed::grouped` helper ([moq-dev/moq#14181](https://github.com/moq-dev/moq/pull/14181))
 - [Exempt zero-overlap cancel-then-resubscribe from route_audit doubled check](/quest/0.22.0/test-flakes-10/cancel-resubscribe-doubled-audit.md) - clears seed 35 under `route_audit::failures` so the 50-seed multi-frame sweep (`0..50`) passes cleanly
 
 ## Closes

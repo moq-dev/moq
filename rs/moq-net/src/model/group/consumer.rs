@@ -418,6 +418,12 @@ impl Consumer {
 		self.cursor.state.read().relay.as_ref()?.end_object.clone()
 	}
 
+	/// Whether the copy was cut short at the back by its subscription.
+	#[cfg(feature = "async")]
+	pub(crate) fn back_cut(&self) -> bool {
+		self.cursor.state.read().range_end.is_some()
+	}
+
 	/// Whether the last parked [`Self::poll_read_objects`] observed an in-flight chunked frame
 	/// that [`Self::poll_next_frame`] may stream before it commits.
 	#[cfg(feature = "async")]

@@ -933,6 +933,9 @@ pub(super) struct ServeLoop {
 	/// nothing asks for it any more: its cancel waits until each is final or owed to no
 	/// reader, since it would cut them mid-stream.
 	draining: Vec<group::Handle>,
+	/// Lite-07: a cancel or a lowered cap waits for the subscription continuing this one to be
+	/// answered.
+	handing: bool,
 	/// What [`ServeLoop::poll`] last passed to [`track::Producer::set_fed`].
 	last_fed: FedState,
 }
@@ -1271,6 +1274,7 @@ impl ServeLoop {
 			deferred: false,
 			burst: false,
 			draining: Vec::new(),
+			handing: false,
 			last_fed: FedState::Unset,
 		}
 	}
@@ -1329,6 +1333,19 @@ impl ServeLoop {
 		pref.is_none() && self.range_fills.ask.is_empty()
 	}
 
+	/// Whether applying `pref` cuts groups the subscription may be sending: it cancels, or stops
+	/// at a lower cap.
+	fn narrows(&self, pref: &Option<Subscription>) -> bool {
+		let Sub::Active(active) = &self.sub else {
+			return false;
+		};
+		let Some(pref) = pref else {
+			return self.cancels(pref);
+		};
+		let asked = active.demand.as_ref().and_then(|demand| demand.cap);
+		pref.cap.is_some_and(|cap| asked.is_none_or(|asked| cap < asked))
+	}
+
 	/// Whether the active subscription is still delivering an open history group owed to a
 	/// reader, within the history the copy reached, which cancelling it would cut: such a
 	/// read leaves the demand once the copy reached it, but waits on the stream already
@@ -1363,6 +1380,12 @@ impl ServeLoop {
 			return Ok(());
 		}
 		self.draining.clear();
+		self.handing = self.narrows(&pref)
+			&& matches!(&self.sub, Sub::Active(active)
+				if (serve.subscriber.handovers).poll_released(active.id, &kio::Waiter::noop()).is_pending());
+		if self.handing {
+			return Ok(());
+		}
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -2095,6 +2118,22 @@ impl ServeLoop {
 						}
 					}
 
+					// As does one waiting for the subscription continuing this one.
+					if self.handing
+						&& match &self.sub {
+							Sub::Active(active) => {
+								(serve.subscriber.handovers).poll_released(active.id, waiter).is_ready()
+							}
+							Sub::None => true,
+						} {
+						self.handing = false;
+						let pref = self.serving.subscription();
+						if let Err(err) = self.begin(serve, pref) {
+							return Poll::Ready(ServeEnd::GiveBack(err));
+						}
+						continue;
+					}
+
 					// (2) In-flight fetches; completions just retire. The demand is settled,
 					// so a held fetch with no feed open is a miss.
 					let _ = self.fetches.poll(waiter);
@@ -2169,6 +2208,7 @@ impl ServeLoop {
 						// stays local: nothing reopens the TRACK for it.
 						self.held = None;
 						active.unanswered = None;
+						serve.subscriber.handovers.answered(active.id);
 						let mut next = Some(res);
 						let mut repoll = false;
 						while let Some(res) = next.take() {

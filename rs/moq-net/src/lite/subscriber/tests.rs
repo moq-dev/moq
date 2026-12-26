@@ -6431,7 +6431,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 	);
 }
 
-fn open_group_bytes(key: u64, payload: u8) -> Vec<u8> {
+pub(super) fn open_group_bytes(key: u64, payload: u8) -> Vec<u8> {
 	let version = Version::Lite07;
 	let mut bytes = Vec::new();
 	let mut w = crate::coding::Encoder::new(&mut bytes, version.into());
@@ -10969,7 +10969,7 @@ async fn control_reply_ends() {
 	}
 }
 
-mod accounting;
+pub(super) mod accounting;
 mod announce_model;
 mod budget;
 mod capped;

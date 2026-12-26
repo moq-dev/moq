@@ -32,6 +32,7 @@ import {
 	hasRefresh,
 	hasSkip,
 	hasTrackStream,
+	hasTracks,
 	resolvesStart,
 	Version,
 } from "./version.ts";
@@ -1442,6 +1443,12 @@ export class Subscribe {
 	 */
 	meta: boolean;
 
+	/**
+	 * The live subscription this one takes over from, and the first group counted from its Group
+	 * Streams. Lite-07+, and only to a peer whose SETUP offered it. Only a relay sends one.
+	 */
+	continues?: { id: bigint; from: bigint };
+
 	constructor(props: {
 		id: bigint;
 		broadcast: Path.Valid;
@@ -1456,6 +1463,7 @@ export class Subscribe {
 		endFrame?: number;
 		ranges?: WireRange[];
 		meta?: boolean;
+		continues?: { id: bigint; from: bigint };
 	}) {
 		this.id = props.id;
 		this.broadcast = props.broadcast;
@@ -1470,6 +1478,7 @@ export class Subscribe {
 		this.endFrame = props.endFrame;
 		this.ranges = props.ranges;
 		this.meta = props.meta ?? false;
+		this.continues = props.continues;
 	}
 
 	async #encode(w: Writer, version: Version) {
@@ -1495,6 +1504,11 @@ export class Subscribe {
 				break;
 		}
 		await encodeMeta(w, version, this.meta);
+		if (this.continues) {
+			if (!hasTracks(version)) throw new Error("a continued subscription needs moq-lite-07");
+			await w.u62(this.continues.id);
+			await w.u62(this.continues.from);
+		}
 	}
 
 	static async #decode(r: Reader, version: Version): Promise<Subscribe> {
@@ -1520,6 +1534,9 @@ export class Subscribe {
 				// Each range carries its own priority and order, which the subscription runs at as a whole.
 				if (span.ranges) ({ priority, order } = subscriptionPolicy(span.ranges));
 				const meta = await decodeMeta(r, version);
+				// Trailing, and only to an endpoint offering it.
+				const continues =
+					hasTracks(version) && !(await r.done()) ? { id: await r.u62(), from: await r.u62() } : undefined;
 				return new Subscribe({
 					id,
 					broadcast,
@@ -1530,6 +1547,7 @@ export class Subscribe {
 					maxDelay,
 					...span,
 					meta,
+					continues,
 				});
 			}
 		}

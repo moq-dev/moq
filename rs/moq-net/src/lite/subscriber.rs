@@ -7,7 +7,7 @@ use crate::driver::Transport;
 use crate::transport::poll::Session as _;
 use crate::{datagram, frame, group, model::via::Told, origin, track};
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
 	sync::{Arc, atomic},
 	task::{Poll, ready},
 	time::Duration,
@@ -39,6 +39,7 @@ pub use routed::{ClaimBench, ClaimShape};
 mod announce;
 mod datagrams;
 mod driver;
+mod handover;
 mod ingest;
 mod serve;
 mod state;
@@ -50,6 +51,7 @@ use datagrams::*;
 #[cfg(test)]
 use driver::UniAccept;
 pub(super) use driver::{Routes, SubscriberDriver};
+use handover::{Handovers, Pump};
 #[cfg(any(test, feature = "_fuzz", feature = "_kixel"))]
 pub(crate) use ingest::FrameIngest;
 use ingest::*;

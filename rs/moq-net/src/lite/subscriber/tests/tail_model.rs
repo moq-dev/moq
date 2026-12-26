@@ -87,7 +87,7 @@ impl TailRun {
 						}
 						Slice => {
 							if let Some(entry) = subscriber.subscribes.lock().get_mut(&0) {
-								entry.capped.insert(0);
+								entry.capped.insert(0, None);
 							}
 							incoming.end(None);
 						}

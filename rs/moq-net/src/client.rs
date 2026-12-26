@@ -356,6 +356,7 @@ impl Client {
 			// The link's own SETUP says the rest.
 			lite::Setup {
 				track_resync: true,
+				handover: true,
 				ietf: link.link.node().is_some(),
 				..Default::default()
 			}
@@ -371,6 +372,7 @@ impl Client {
 				// Older versions carry the credential in the URL query instead.
 				token: self.setup_token.clone().filter(|_| version.has_auth()),
 				track_resync: version.has_tracks(),
+				handover: version.has_tracks(),
 				ietf: self.extensions.ietf && version.has_ietf(),
 				implementation: self.implementation(),
 			}

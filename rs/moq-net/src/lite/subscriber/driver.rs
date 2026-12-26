@@ -12,6 +12,8 @@ pub(in super::super) struct SubscriberDriver {
 	/// Drop the sources after active subscription cleanup but before the group receivers:
 	/// each lingering copy must end its open groups before their receivers cancel them.
 	pub(super) sources: kio::Tasks<SourceServe>,
+	/// The groups copied between subscriptions continuing one another.
+	pumps: kio::Tasks<Pump>,
 	pub(super) uni: UniAccept,
 	/// PROBE feedback; finishes quietly when unsupported or given up on.
 	bandwidth: Option<RecvBandwidth>,
@@ -110,6 +112,7 @@ impl SubscriberDriver {
 			bandwidth: Some(RecvBandwidth::new(subscriber.clone())),
 			datagrams: Some(DatagramRecv::new(subscriber.clone())),
 			sources: kio::Tasks::new(),
+			pumps: kio::Tasks::new(),
 			subscriber,
 		}
 	}
@@ -140,6 +143,7 @@ impl SubscriberDriver {
 	pub fn poll_drain(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		let closed = self.uni.poll(waiter).is_ready();
 		let _ = self.uni.children.poll(waiter);
+		self.poll_pumps(waiter);
 		// Streams parked on a TRACK_INFO wait for their source to read it, which accepts them
 		// or ends their subscription. Either wakes this.
 		let parked = self.subscriber.park_waits.load(atomic::Ordering::Relaxed);
@@ -290,6 +294,8 @@ impl SubscriberDriver {
 		}
 		let _ = self.sources.poll(waiter);
 
+		self.poll_pumps(waiter);
+
 		let routed = self.poll_datagrams(waiter, false);
 		// A pass the budget cut short leaves datagrams queued, which may have come with an end:
 		// its ends wait for a later poll's pass to read the queue empty.
@@ -301,6 +307,14 @@ impl SubscriberDriver {
 		}
 
 		Poll::Pending
+	}
+
+	/// Copy groups between the subscriptions continuing one another, once their streams are read.
+	fn poll_pumps(&mut self, waiter: &kio::Waiter) {
+		while let Poll::Ready(Ok(pump)) = self.subscriber.pumps.poll_pop(waiter) {
+			self.pumps.push(pump);
+		}
+		let _ = self.pumps.poll(waiter);
 	}
 
 	/// Route the ready datagrams, see [`DatagramRecv::poll`]; ready only with the error that

@@ -30,10 +30,6 @@ Rejected options:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Prevent a group from crossing a relay link twice on simultaneous relay deaths](/quest/0/group-crosses-link-twice.md) - lands the live-only `Continues` wire handover ([moq-dev/moq#14181](https://github.com/moq-dev/moq/pull/14181)) that eliminates live-overlap duplication
-
 ## Closes
 
 - [#14239](https://github.com/moq-dev/moq/issues/14239)

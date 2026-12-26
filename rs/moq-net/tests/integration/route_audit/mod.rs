@@ -29,7 +29,7 @@ use std::sync::{
 use std::time::Duration;
 
 use futures::channel::mpsc;
-use moq_net::{Identity, Prefix, Prefixes, Timestamp, Version, origin, track};
+use moq_net::{Identity, Prefix, Prefixes, Timestamp, Version, group, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 /// How often a publisher writes a group.
@@ -70,6 +70,8 @@ struct Link {
 	ends: [usize; 2],
 	cost: u64,
 	pair: MockPair,
+	/// What the dialer and the acceptor count.
+	stats: [moq_net::stats::Registry; 2],
 }
 
 /// Relays by index and the sessions between them.
@@ -107,11 +109,19 @@ impl Mesh {
 		options.server_publish = Some(acceptor.consume().with_hidden(true));
 		options.server_subscribe = Some(acceptor);
 		options.cost = Some(join.cost);
+		let stats = [(); 2].map(|()| moq_net::stats::Registry::new(Default::default()));
+		let session = |registry: &moq_net::stats::Registry| {
+			let info = moq_net::stats::SessionInfo::new(moq_net::Path::from_static("mesh"));
+			registry.tier(Default::default()).session(info)
+		};
+		options.client_stats = session(&stats[0]);
+		options.server_stats = session(&stats[1]);
 		let pair = connect_mock(options).await;
 		self.links.push(Link {
 			ends: [a, b],
 			cost: join.cost,
 			pair,
+			stats,
 		});
 	}
 
@@ -195,6 +205,27 @@ impl Mesh {
 			}
 		}
 		distance
+	}
+
+	/// How many frames crossed from relay `from` to `to` on the session between them, with how
+	/// many `from` counts as sent and `to` as received.
+	pub fn counted(&self, from: usize, to: usize) -> [u64; 3] {
+		let link = (self.links.iter())
+			.find(|link| link.ends == [from, to] || link.ends == [to, from])
+			.unwrap();
+		let crossed = (Self::carried(link).iter())
+			.filter(|(at, ..)| *at == from)
+			.flat_map(|(_, _, streams)| streams.iter().map(|stream| groups(stream).len() as u64))
+			.sum();
+		let frames = |relay: usize, side| {
+			let at = usize::from(link.ends[1] == relay);
+			(link.stats[at].snapshot().traffic().iter())
+				.filter(|(_, role, _)| *role == side)
+				.map(|(.., traffic)| traffic.frames)
+				.sum()
+		};
+		use moq_net::stats::Role;
+		[crossed, frames(from, Role::Publisher), frames(to, Role::Subscriber)]
 	}
 
 	/// Every group that crossed one direction of a link more than once, over every session
@@ -285,18 +316,34 @@ impl Feed {
 	/// Write group `k` at `k` cadences from now, a frame tagged `tag:k`, to every one of
 	/// `tracks`: one encoder, or synchronized encoders writing the same bytes.
 	pub fn start(tracks: Vec<track::Producer>, tag: &'static str) -> Self {
+		Self::grouped(tracks, tag, 1)
+	}
+
+	/// [`Self::start`] with `frames` frames to a group, each tagged as a group of its own is.
+	pub fn grouped(tracks: Vec<track::Producer>, tag: &'static str, frames: u64) -> Self {
 		let stop = Arc::new(AtomicBool::new(false));
 		let stopped = stop.clone();
 		kio::clock::sim::spawn(async move {
 			let mut key = 0u64;
+			let mut open: Vec<Option<group::Producer>> = tracks.iter().map(|_| None).collect();
 			while !stopped.load(Ordering::Relaxed) {
 				let start = key * CADENCE.as_millis() as u64;
-				for track in &tracks {
-					let frame = payload(tag, key, kio::clock::now());
-					let group = track
-						.append_group(Frame::new(Timestamp::from_millis(start).unwrap(), frame))
-						.unwrap();
-					group.finish().unwrap();
+				for (track, open) in tracks.iter().zip(&mut open) {
+					let frame = Frame::new(
+						Timestamp::from_millis(start).unwrap(),
+						payload(tag, key, kio::clock::now()),
+					);
+					let group = match open.take() {
+						Some(mut group) => {
+							group.write_frame(frame).unwrap();
+							group
+						}
+						None => track.append_group(frame).unwrap(),
+					};
+					match (key + 1) % frames {
+						0 => drop(group.finish().unwrap()),
+						_ => *open = Some(group),
+					}
 				}
 				key += 1;
 				kio::clock::sleep(CADENCE).await;

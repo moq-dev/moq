@@ -248,6 +248,12 @@ impl Producer {
 		self
 	}
 
+	/// Bill nothing written to it, as a copy of a group its session already received.
+	#[cfg(feature = "async")]
+	pub(crate) fn unmetered(&mut self) {
+		self.stats = stats::Meter::default();
+	}
+
 	/// Mark this copy, not yet published, as one a fill delivers; see [`Consumer::filled`].
 	pub(in crate::model) fn mark_filled(&self, budget: Duration) {
 		let _ = self.handle.alive.filled.set(budget);

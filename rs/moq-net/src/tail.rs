@@ -369,6 +369,16 @@ pub(crate) struct Reading {
 impl Reading {
 	/// Count a data stream, accounting for `group` when it names one (a fill does not).
 	pub fn open(tail: &kio::Producer<Tail>, group: Option<u64>, now: Instant) -> Self {
+		Self::begin(tail, group, true, now)
+	}
+
+	/// [`Self::open`] for a group another subscription's stream carries, so one of this
+	/// subscription's may still bring it.
+	pub fn lent(tail: &kio::Producer<Tail>, group: u64, now: Instant) -> Self {
+		Self::begin(tail, Some(group), false, now)
+	}
+
+	fn begin(tail: &kio::Producer<Tail>, group: Option<u64>, own: bool, now: Instant) -> Self {
 		let Ok(mut state) = tail.write() else {
 			return Self {
 				tail: None,
@@ -380,7 +390,7 @@ impl Reading {
 		};
 		state.streams += 1;
 		state.active += 1;
-		let carries = group.filter(|group| state.carrying.insert(*group));
+		let carries = group.filter(|group| own && state.carrying.insert(*group));
 		if let Some(group) = group {
 			state.first = Some(state.first.map_or(group, |first| first.min(group)));
 			state.account(group..group.saturating_add(1), now);

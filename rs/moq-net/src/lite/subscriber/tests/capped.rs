@@ -32,14 +32,14 @@ async fn caps_are_kept_only_while_their_groups_are_in_flight() {
 		{
 			let subscribes = subscriber.subscribes.lock();
 			let entry = subscribes.get(&0).unwrap();
-			assert!(entry.is_capped(key));
+			assert!(entry.capped.contains_key(&key));
 			// This cap, the stream still open below it, and the one that ended since the last.
 			assert!(entry.capped.len() <= 3, "kept {:?}", entry.capped);
 		}
 
 		// The stream the previous cap left open ends only now, under a later cap.
 		if let Some((key, mut stream, incoming)) = open.take() {
-			assert!(subscriber.subscribes.lock().get(&0).unwrap().is_capped(key));
+			assert!(subscriber.subscribes.lock().get(&0).unwrap().capped.contains_key(&key));
 			incoming.end(None);
 			assert!(stream.poll_serve(waiter).is_ready());
 			assert!(
@@ -80,10 +80,10 @@ async fn caps_of_groups_never_accounted_for_are_bounded() {
 	let mut entry = TrackEntry::new(None, tail);
 	let max = crate::ledger::MAX_RUNS as u64;
 	// Seeded, since every mark scans the ones before it.
-	entry.capped = (0..max).collect();
+	entry.capped = (0..max).map(|key| (key, None)).collect();
 	for key in max..max + 3 {
-		entry.mark_capped(key);
+		entry.mark_capped(key, None);
 		assert_eq!(entry.capped.len() as u64, max);
-		assert!(entry.is_capped(key), "the latest cap was forgotten");
+		assert!(entry.capped.contains_key(&key), "the latest cap was forgotten");
 	}
 }

@@ -42,6 +42,7 @@ test("Lite setup and limits", () => {
 		Implementation: Number(Setup.PARAM_IMPLEMENTATION),
 		Token: Number(Setup.PARAM_TOKEN),
 		"Track Resync": Number(Setup.PARAM_TRACK_RESYNC),
+		Handover: Number(Setup.PARAM_HANDOVER),
 	});
 	expect(Setup.MAX_SETUP_SIZE).toBe(lite.limits.MAX_MESSAGE_SIZE);
 	expect(lite.limits).toMatchObject({

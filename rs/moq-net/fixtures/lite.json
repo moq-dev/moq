@@ -571,6 +571,27 @@
 		"result": null
 	},
 	{
+		"name": "a SUBSCRIBE continuing another ends with its Subscribe ID and the first group counted",
+		"version": "moq-lite-07",
+		"message": "Subscribe",
+		"hex": "1c0104726f6f6d00000005766964656f018300020700020a000001adb4",
+		"target": "wire",
+		"comparison": "exact",
+		"result": {
+			"consumed": 29,
+			"reencoded": "1c0104726f6f6d00000005766964656f018300020700020a000001adb4"
+		}
+	},
+	{
+		"name": "a SUBSCRIBE continuing another without the first group counted is malformed",
+		"version": "moq-lite-07",
+		"message": "Subscribe",
+		"hex": "1a0104726f6f6d00000005766964656f018300020700020a000001",
+		"target": "wire",
+		"comparison": "exact",
+		"result": null
+	},
+	{
 		"name": "SubscribeStart is refused on this draft",
 		"target": "wire",
 		"version": "moq-lite-01",

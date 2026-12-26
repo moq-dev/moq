@@ -58,6 +58,23 @@ pub(super) trait Request: Sized {
 	/// Apply an update from the requester.
 	fn update(&mut self, update: Resolved<Self>);
 
+	/// Take in a request just decoded, before the next one is.
+	fn join(_shared: &Shared, _msg: &Self::Message) {}
+
+	/// What the request still owes other requests once it ended on its own stream, if anything:
+	/// then polled to its end by [`Self::poll_owed`].
+	fn owed(self) -> Option<Self>
+	where
+		Self: Sized,
+	{
+		None
+	}
+
+	/// Send what [`Self::owed`] kept.
+	fn poll_owed(&mut self, _waiter: &kio::Waiter) -> Poll<()> {
+		Poll::Ready(())
+	}
+
 	/// Whether a clean FIN from the requester on `version` means "no further updates; deliver
 	/// what was requested and close cleanly once accounted for" rather than cancelling.
 	fn accepts_fin(_version: Version) -> bool {
@@ -247,6 +264,8 @@ pub(super) enum RequestState<M, R> {
 		requesting: Option<origin::Lookup>,
 	},
 	Serve(R),
+	/// The requester's stream ended, with streams another request counts on still going out.
+	Owed(R),
 	/// FIN the reply, and keep the request until the requester closes its side.
 	Hold {
 		// Held for what serving it took (TRACK: the query).
@@ -300,6 +319,15 @@ impl<R: Request> RequestServe<R> {
 	}
 
 	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		if let RequestState::Owed(request) = &mut self.state {
+			// What outlives the stream still ends with the grant.
+			let denied =
+				(self.gate.as_mut()).is_some_and(|gate| !gate.pending() && gate.auth.poll_denied(waiter).is_ready());
+			if !denied {
+				ready!(request.poll_owed(waiter));
+			}
+			return Poll::Ready(Ok(()));
+		}
 		match ready!(self.poll_serve(waiter)) {
 			Ok(()) => {
 				tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} complete", R::KIND);
@@ -309,7 +337,19 @@ impl<R: Request> RequestServe<R> {
 			Err(err) => {
 				tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), %err, "{} ended", R::KIND);
 				self.stream.take().expect("stream present").writer.abort(&err);
-				Poll::Ready(Ok(()))
+				self.settle();
+				let ended = RequestState::Finish {
+					finished: true,
+					stale: None,
+				};
+				let RequestState::Serve(request) = std::mem::replace(&mut self.state, ended) else {
+					return Poll::Ready(Ok(()));
+				};
+				let Some(request) = request.owed() else {
+					return Poll::Ready(Ok(()));
+				};
+				self.state = RequestState::Owed(request);
+				self.poll(waiter)
 			}
 		}
 	}
@@ -395,6 +435,7 @@ impl<R: Request> RequestServe<R> {
 							_slot: self.shared.subscriptions.hold(),
 							ranges: self.shared.ranges.empty(),
 						});
+						R::join(&self.shared, &msg);
 					}
 					tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %track, request = ?msg, "{} started", R::KIND);
 					self.state = RequestState::Resolve { msg, requesting: None };
@@ -537,6 +578,7 @@ impl<R: Request> RequestServe<R> {
 						return Poll::Ready(Ok(()));
 					}
 				}
+				RequestState::Owed(_) => unreachable!("polled apart, without a stream"),
 				RequestState::Finish { finished, .. } => {
 					// Those bytes hold the connection until acknowledged, so a reply gone stale
 					// while it waits is reset rather than left to stall the streams behind it.
@@ -643,6 +685,7 @@ impl<R: Request> RequestServe<R> {
 impl<R: Request> Drop for RequestServe<R> {
 	fn drop(&mut self) {
 		if let Some(subscription) = &self.subscription {
+			self.shared.handovers.leave(subscription.id);
 			self.shared.subscribe_ids.lock().unwrap().remove(&subscription.id);
 		}
 		self.settle();

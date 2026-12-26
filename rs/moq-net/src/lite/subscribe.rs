@@ -38,6 +38,20 @@ pub struct Subscribe<'a> {
 	/// subscription's whole life. Lite07+ only: an earlier wire cannot carry it, so
 	/// encoding one there fails rather than asking for the payload.
 	pub meta: bool,
+	/// The subscription this one takes over from. Lite07+ only, and only to a peer whose SETUP
+	/// offered it.
+	pub continues: Option<Continues>,
+}
+
+/// The live subscription a SUBSCRIBE takes over from, for the same broadcast, identity, track
+/// and `meta`: a route moved while both ends kept this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Continues {
+	/// Its Subscribe ID.
+	pub id: u64,
+	/// The first group the subscriber counts from its Group Streams too. An older one arrived
+	/// already, or is not to be counted on.
+	pub from: u64,
 }
 
 impl Subscribe<'_> {
@@ -54,6 +68,7 @@ impl Subscribe<'_> {
 			ranges: self.ranges,
 			order: self.order,
 			meta: self.meta,
+			continues: self.continues,
 		}
 	}
 }
@@ -265,6 +280,7 @@ impl<'a> Message<'a> for Subscribe<'a> {
 			}
 		};
 		let meta = decode_meta(r, version)?;
+		let continues = decode_continues(r, version)?;
 		Ok(Self {
 			id,
 			broadcast,
@@ -276,6 +292,7 @@ impl<'a> Message<'a> for Subscribe<'a> {
 			ranges,
 			order,
 			meta,
+			continues,
 		})
 	}
 
@@ -298,8 +315,27 @@ impl<'a> Message<'a> for Subscribe<'a> {
 				encode_ranges(w, version, &self.ranges)?;
 			}
 		}
-		encode_meta(w, version, self.meta)
+		encode_meta(w, version, self.meta)?;
+		match self.continues {
+			Some(continues) if version.has_tracks() => {
+				w.varint(continues.id)?;
+				w.varint(continues.from)
+			}
+			Some(_) => Err(EncodeError::Version),
+			None => Ok(()),
+		}
 	}
+}
+
+/// Decode SUBSCRIBE's trailing continuation, present only when the message has more to read.
+fn decode_continues(r: &mut Decoder<'_>, version: Version) -> Result<Option<Continues>, DecodeError> {
+	if !version.has_tracks() || r.is_empty() {
+		return Ok(None);
+	}
+	Ok(Some(Continues {
+		id: r.varint()?,
+		from: r.varint()?,
+	}))
 }
 
 /// `ranges` at `policy`, the one an older wire carries for the whole subscription.

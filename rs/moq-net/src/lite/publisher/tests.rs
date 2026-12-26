@@ -770,6 +770,7 @@ async fn a_request_ends_when_the_requester_leaves() {
 					max_delay: Some(Duration::ZERO),
 					ranges: vec![lite::Range::span(None, 0, None, None)],
 					meta: false,
+					continues: None,
 				};
 				// On lite-07, a clean subscriber FIN on SUBSCRIBE means "no further updates;
 				// deliver what was requested", so only Reset cancels a waiting SUBSCRIBE.
@@ -835,6 +836,7 @@ async fn a_broadcast_too_long_under_the_root_is_refused_per_request() {
 			max_delay: Some(Duration::ZERO),
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 			meta: false,
+			continues: None,
 		}
 		.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 		.unwrap();
@@ -1035,6 +1037,7 @@ fn legacy_subscribe(priority: i8) -> lite::Subscribe<'static> {
 		max_delay: Some(Duration::ZERO),
 		ranges: vec![lite::Range::span(None, 0, None, None)],
 		meta: false,
+		continues: None,
 	}
 }
 
@@ -1398,6 +1401,7 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 					max_delay: (version != Version::Lite01).then_some(Duration::from_secs(60)),
 					ranges: vec![lite::Range::span(start, 0, None, None)],
 					meta: false,
+					continues: None,
 				};
 				let mut serve =
 					SubscribeServe::start(&publisher.shared, msg, "video", broadcast.broadcast().consume()).unwrap();
@@ -1536,6 +1540,7 @@ async fn a_subscribe_update_is_not_a_close() {
 			order: crate::track::Order::Descending,
 		})],
 		meta: false,
+		continues: None,
 	}
 	.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 	.unwrap();
@@ -1699,6 +1704,7 @@ async fn running() -> Running {
 		max_delay: Some(Duration::from_secs(3600)),
 		ranges: vec![lite::Range::span(None, 0, None, None)],
 		meta: false,
+		continues: None,
 	}
 	.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 	.unwrap();
@@ -1978,6 +1984,7 @@ async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 			order: crate::track::Order::Ascending,
 		}],
 		meta: false,
+		continues: None,
 	}
 	.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 	.unwrap();
@@ -2174,6 +2181,7 @@ async fn malformed_subscribe_update_closes_after_request_setup() {
 			max_delay: Some(Duration::ZERO),
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 			meta: false,
+			continues: None,
 		};
 		let session = ScriptedSession::new(request.encode_bytes(version).unwrap().to_vec());
 		let log = session.log.clone();
@@ -2291,6 +2299,7 @@ async fn a_producer_decode_error_stays_on_its_request() {
 			max_delay: Some(Duration::ZERO),
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 			meta: false,
+			continues: None,
 		};
 		let session = ScriptedSession::new(request.encode_bytes(version).unwrap().to_vec());
 		let log = session.log.clone();
@@ -2363,6 +2372,7 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 		max_delay: Some(Duration::ZERO),
 		ranges: vec![lite::Range::span(Some(0), 0, None, None)],
 		meta: false,
+		continues: None,
 	};
 	let session = ScriptedSession::new(request.encode_bytes(version).unwrap().to_vec());
 	let log = session.log.clone();
@@ -2536,6 +2546,7 @@ async fn subscribe_at(
 			order: crate::track::Order::Descending,
 		})],
 		meta: false,
+		continues: None,
 	};
 	let mut script = Vec::new();
 	msg.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
@@ -2843,6 +2854,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 		max_delay: None,
 		ranges: vec![lite::Range::span(None, 0, None, None)],
 		meta: false,
+		continues: None,
 	};
 	let datagrams = lite::Datagrams {
 		id: sub.id,

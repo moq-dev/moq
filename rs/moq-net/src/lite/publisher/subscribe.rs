@@ -52,6 +52,10 @@ impl Request for SubscribeServe {
 
 	type Update = lite::SubscribeUpdate;
 
+	fn join(shared: &Shared, msg: &Self::Message) {
+		shared.handovers.join(msg);
+	}
+
 	fn decode(r: &mut Decoder<'_>, version: Version) -> Result<Self::Message, DecodeError> {
 		lite::Subscribe::decode(r, version).map(lite::Subscribe::into_owned)
 	}
@@ -114,6 +118,24 @@ impl Request for SubscribeServe {
 			}
 			// The track is over: nothing left to steer.
 			Self::Drain { .. } => {}
+		}
+	}
+
+	fn owed(self) -> Option<Self> {
+		let Self::Run(run) = self else {
+			return None;
+		};
+		let (children, track) = run.into_counted()?;
+		Some(Self::Drain {
+			children,
+			_track: Some(Box::new(track)),
+		})
+	}
+
+	fn poll_owed(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		match self {
+			Self::Drain { children, .. } => children.poll(waiter),
+			_ => Poll::Ready(()),
 		}
 	}
 
@@ -250,6 +272,11 @@ impl Request for SubscribeServe {
 						.max(track.peek_largest().map(|largest| largest.group));
 					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
 					let mut run = TrackRun::new(sub, track, bounds, floor, (steer_tx, steerings));
+					// Object records tell a copy's own state, so each subscription sends its own.
+					run.handover = (shared.handovers.get(msg.id)).filter(|_| !run.ctx.object_records);
+					if let Some(handover) = &run.handover {
+						handover.describe(run.track.info());
+					}
 					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);
 					if let Some(update) = update {
 						run.update(update);
@@ -1521,6 +1548,7 @@ impl Subscription {
 			None,
 			Rank::Queue(priority),
 			group,
+			None,
 		));
 		kio::wait(|waiter| serve.poll_open(&mut self.session, self.group.as_ref(), waiter)).await?;
 		kio::wait(move |waiter| serve.poll_serve(waiter)).await

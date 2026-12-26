@@ -69,6 +69,15 @@ impl Group {
 		self.handle.set_end_object(fields)
 	}
 
+	/// Bill none of it, as [`group::Producer::unmetered`].
+	#[cfg(feature = "async")]
+	pub fn unmetered(&mut self) {
+		self.writer
+			.as_mut()
+			.expect("group writer is available between frames")
+			.unmetered();
+	}
+
 	/// Move the writer into its next frame.
 	pub fn create_object(&mut self, frame: frame::Header) -> Result<frame::Producer, Error> {
 		self.writer

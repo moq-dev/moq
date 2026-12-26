@@ -221,6 +221,12 @@ Publisher replies with one `SUBSCRIBE_START` per Range once resolved, `SUBSCRIBE
 - **Errors and metadata**: Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code ({{resolution}}). Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
 - **Stream lifetime and updates**: Publishers never FIN while the subscriber's send half is open, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track. Already-delivered or dropped Groups are never reopened by `SUBSCRIBE_UPDATE` and require a new `SUBSCRIBE`.
 - **Subscriber FIN**: A clean FIN stops further updates without stopping delivery. The publisher finishes every remaining Range (through `SUBSCRIBE_END` and its tail for unbounded Ranges) and then FINs. A subscriber wanting only its initial bounded Ranges MAY FIN immediately after `SUBSCRIBE` for a one-round-trip request (a Range past the live edge still waits); to cancel early, reset the stream instead.
+- **Handover**: The empty Handover Setup Parameter (a nonempty value MUST close the session with `PROTOCOL_VIOLATION`) offers to accept `Continues ID` and `From Group` in a `SUBSCRIBE`, which a subscriber MUST NOT send without the peer's offer. They let a relay whose route moves to another `Node` behind the same peer take over from its earlier subscription without a Group crossing twice.
+  - `Continues ID` names an open Subscribe Stream for the same Broadcast Path, `Identity`, Track Name, and `Meta`, both naming a `Node`. A publisher ignores one naming anything else, or linking more than 64 open subscriptions.
+  - The two subscriptions, and any others they are linked to, count each other's Group Streams: the later one those for Groups starting at or after `From Group`, the earlier one all of them. A Group Stream counts only when its `Frame Start` is no later than the first frame the counting subscription wants.
+  - A publisher SHOULD NOT open a Group Stream for a Group that a counted one carries or delivered, and accounts for the Group on both subscriptions as if each had carried it.
+  - A Group Stream another open subscription counts runs to the Group's end, past the end or cancellation of its own subscription. If it is reset, each subscription counting it delivers or accounts for the Group itself. A publisher stopping at its own subscription's `End` a Group Stream that another would count, had it not ended, MUST reset it rather than FIN: a subscriber yet to learn of that takes a FIN for the whole Group.
+  - A subscriber SHOULD NOT cancel the earlier subscription, or lower its `End`, before the publisher answers the later one.
 - **Tail settlement**: After `SUBSCRIBE_END`, a subscriber with an open send half SHOULD FIN once every in-range Group Stream has finished or reset and every in-range start is accounted for (delivered, inside a `GROUP_END` span, or named by `SUBSCRIBE_DROP`/`SKIP`/`OLD`). Graceful session close MUST wait for subscriber FIN or reset on all Subscribe Streams.
 
 ### Track {#track-stream}
@@ -500,6 +506,7 @@ Setup Parameter {
 | `0x6` | [Implementation](#implementation-parameter) | `Tokens (s)` | Either |
 | `0x7` | [Token](#token-parameter) | `Token (b)` | Client |
 | `0x8` | [Track Resync](#tracks-stream) | Empty | Either |
+| `0x9` | [Handover](#subscribe-stream) | Empty | Either |
 
 #### Probe Parameter {#probe-parameter}
 `0` = None (default), `1` = Report, `2` = Increase ({{probe}}); values `> 2` are treated as `Increase`.
@@ -792,6 +799,8 @@ SUBSCRIBE Message {
   Range Count (i),        ; >= 1 (0 -> PROTOCOL_VIOLATION)
   Range (..) ...,
   Meta (8),               ; 0x0 = payload, 0x1 = metadata (other -> PROTOCOL_VIOLATION)
+  [Continues ID (i)],     ; both or neither, only after a Handover offer
+  [From Group (i)],
 }
 
 Range {
@@ -1162,6 +1171,7 @@ This document has no IANA actions.
 
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
 - Added the Track Resync Setup Parameter (`0x8`) to negotiate `TRACKS_INCOMPLETE` and subsequent `SYNCED` on Tracks Streams.
+- Added the Handover Setup Parameter (`0x9`) to negotiate `SUBSCRIBE.Continues ID` and `From Group`, sharing Group Streams between a subscription and the one it takes over from.
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, optional `Publisher Max Age`, scale-less `Timescale = 0`, `SUBSCRIBE_UPDATE.Wanted Start`, and the `NOT_SUPPORTED` stream error.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61` on timed Tracks; `2^64 - 1` reserved on all Tracks) and added `GROUP_END` (`Payload Length = 0` + `End Delta`) with non-overlapping `[start, End)` spans; every Group holds at least frame 0.
 - Replaced `SUBSCRIBE` bounds and the Fetch Stream (`0x3`) with composable multi-Range Anchors (`None`, `Time`, `Position`, `Live`, `Joined`), per-Range `Subscriber Priority`/`Group Order` (retuned via `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), and `SUBSCRIBE.Meta` for payload-free metadata subscriptions; Subscribe Streams stay open until subscriber FIN (an immediate FIN after `SUBSCRIBE` serves bounded Ranges in one round trip).

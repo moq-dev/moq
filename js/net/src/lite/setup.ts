@@ -36,6 +36,9 @@ const PARAM_IMPLEMENTATION = 0x6n;
 /** Setup Parameter id for the client's connection credential (client-only, lite-07+). */
 const PARAM_TOKEN = 0x7n;
 const PARAM_TRACK_RESYNC = 0x8n;
+/** Setup Parameter id offering to accept a SUBSCRIBE that continues another (lite-07+). Only a relay
+ * names the node a subscription continues across, so this client never offers it. */
+const PARAM_HANDOVER = 0x9n;
 
 /** Every connection with Tracks Streams offers track resync. Wait for the peer's offer too. */
 export async function trackResync(peer: Signal<Setup | undefined> | undefined, signal: AbortSignal): Promise<boolean> {
@@ -205,6 +208,8 @@ class Parameters {
 /** The capabilities a {@link Setup} advertises. Each defaults to the wire default, which is the absence of the parameter. */
 export interface SetupProps {
 	trackResync?: boolean;
+	/** See {@link Setup.handover}. Defaults to false. */
+	handover?: boolean;
 	/** See {@link Setup.probe}. Defaults to {@link ProbeLevel.None}. */
 	probe?: ProbeLevel;
 	/** See {@link Setup.path}. Omitted by default. */
@@ -231,6 +236,9 @@ export interface SetupProps {
 export class Setup {
 	/** Offer loss and recovery notifications on Tracks Streams. */
 	trackResync: boolean;
+
+	/** Accept a SUBSCRIBE that continues another. */
+	handover: boolean;
 
 	/** The probe capability this endpoint supports. {@link ProbeLevel.None} when absent. */
 	probe: ProbeLevel;
@@ -281,8 +289,9 @@ export class Setup {
 	 */
 	implementation?: string;
 
-	constructor({ probe, path, role, cost, hop, token, implementation, trackResync }: SetupProps = {}) {
+	constructor({ probe, path, role, cost, hop, token, implementation, trackResync, handover }: SetupProps = {}) {
 		this.trackResync = trackResync ?? false;
+		this.handover = handover ?? false;
 		this.probe = probe ?? ProbeLevel.None;
 		this.path = path;
 		this.role = role ?? Role.Both;
@@ -331,6 +340,10 @@ export class Setup {
 			if (!hasTracks(version)) throw new Error("track resync requires Tracks Streams");
 			params.setBytes(PARAM_TRACK_RESYNC, new Uint8Array());
 		}
+		if (this.handover) {
+			if (!hasTracks(version)) throw new Error("setup handover not supported for this version");
+			params.setBytes(PARAM_HANDOVER, new Uint8Array());
+		}
 		await params.encode(w);
 	}
 
@@ -373,7 +386,19 @@ export class Setup {
 
 		const offer = hasTracks(version) ? params.getBytes(PARAM_TRACK_RESYNC) : undefined;
 		if (offer?.byteLength) throw new ProtocolViolation("nonempty track resync offer");
-		const setup = new Setup({ probe, path, role, cost, hop, token, implementation, trackResync: !!offer });
+		const handover = hasTracks(version) ? params.getBytes(PARAM_HANDOVER) : undefined;
+		if (handover?.byteLength) throw new ProtocolViolation("nonempty handover offer");
+		const setup = new Setup({
+			probe,
+			path,
+			role,
+			cost,
+			hop,
+			token,
+			implementation,
+			trackResync: !!offer,
+			handover: !!handover,
+		});
 		if (pathBytes !== undefined || roleCode !== undefined || token !== undefined) clientParameters.add(setup);
 		return setup;
 	}
@@ -395,6 +420,7 @@ export class Setup {
 export {
 	MAX_SETUP_SIZE,
 	PARAM_COST,
+	PARAM_HANDOVER,
 	PARAM_HOP,
 	PARAM_IMPLEMENTATION,
 	PARAM_PATH,

@@ -764,6 +764,7 @@ impl PausedLite {
 				node: None,
 				token: None,
 				track_resync: version.has_tracks(),
+				handover: version.has_tracks(),
 				ietf: server.extensions.ietf && version.has_ietf(),
 				implementation: server.implementation(),
 			}

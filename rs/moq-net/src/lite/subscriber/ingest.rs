@@ -207,41 +207,40 @@ impl GroupRecv {
 		// Decode GROUP before waiting on SETUP or TRACK_INFO: `lite::Group` does not depend on
 		// SETUP, and reading it first lets us account for `hdr.key` in the subscription's tail
 		// before parking, so a reset or eviction while parked never drops the group unaccounted.
-		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
-		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
-		// how to read it: the stream parks, unread, until the accept opens its group.
-		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = {
-			let mut subs = self.subscriber.subscribes.lock();
-			let entry = subs.get_mut(&hdr.subscribe);
-			if let Some(entry) = &entry {
-				entry.refuse_duplicate(&hdr, self.subscriber.version)?;
+		let mut hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
+		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = self.subscriber.arrive(&mut hdr)?;
+		// Only the stream carrying the group answers for its span.
+		self.unspanned = Some((hdr.subscribe, hdr.key));
+		let accepted: Result<(), Error> = wait!(Accept => loop {
+			let Some((waiting, ticket)) = parked.as_ref() else {
+				break Poll::Ready(Ok(()));
+			};
+			if self.park_wait.is_none() {
+				self.park_wait = Some(ParkWait::new(&self.subscriber.park_waits));
+				self.reader.set_priority(crate::priority::RECV_PARKED);
 			}
-			// Only the stream carrying the group answers for its span.
-			self.unspanned = Some((hdr.subscribe, hdr.key));
-			match entry {
-				Some(entry) if !entry.is_ready() => {
-					self.park_wait = Some(ParkWait::new(&self.subscriber.park_waits));
-					self.reader.set_priority(crate::priority::RECV_PARKED);
-					Some(entry.park(&hdr, self.subscriber.runtime.now()))
-				}
-				_ => None,
-			}
-		};
-		// Closed once the subscription went, which the lookup below reports.
-		let accepted: Result<(), Error> = wait!(Accept => match parked {
-			Some((parked, ticket)) => match parked.poll(waiter, |parked| match parked.opened.contains_key(ticket) {
+			let opened = waiting.poll(waiter, |parked| match parked.opened.contains_key(ticket) {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
-			}) {
-				Poll::Ready(_) => Poll::Ready(Ok(())),
+			});
+			match opened.map(|opened| opened.is_ok()) {
+				Poll::Ready(true) => break Poll::Ready(Ok(())),
+				// Its subscription went, which the lookup below reports unless another continues it.
+				Poll::Ready(false) => {
+					*parked = None;
+					match self.subscriber.arrive(hdr) {
+						Ok(next) => *parked = next,
+						Err(err) => break Poll::Ready(Err(err)),
+					}
+					self.unspanned = Some((hdr.subscribe, hdr.key));
+				}
 				// Unread meanwhile, so a reset or an eviction would otherwise go unseen, and an
 				// evicted stream holds further eviction off until it is stopped.
 				Poll::Pending => {
 					self.reader.park();
-					self.reader.poll_reset(waiter).map(Err)
+					break self.reader.poll_reset(waiter).map(Err);
 				}
-			},
-			None => Poll::Ready(Ok(())),
+			}
 		});
 		self.park_wait = None;
 		if let (Err(err), Some((_, ticket))) = (&accepted, &parked)
@@ -265,6 +264,7 @@ impl GroupRecv {
 				None => entry.open(&hdr, self.subscriber.version, self.subscriber.runtime.now()),
 			}
 		};
+		self.subscriber.share_group(&hdr);
 		let mut open: Option<Open> = Some(open?);
 		if matches!(open, Some(Open::Duplicate(_))) {
 			self.reader.set_priority(crate::priority::RECV_PARKED);
@@ -443,12 +443,7 @@ impl GroupRecv {
 				let capped = end.is_none()
 					&& !ingest.saw_end_object()
 					&& self.subscriber.version.has_group_end()
-					&& self
-						.subscriber
-						.subscribes
-						.lock()
-						.get(&hdr.subscribe)
-						.is_some_and(|entry| entry.is_capped(hdr.key));
+					&& self.subscriber.may_cut(&hdr);
 				let ended = if capped { group.end_slice() } else { group.end(end) };
 				if ended.is_ok()
 					&& let Some(end) = end

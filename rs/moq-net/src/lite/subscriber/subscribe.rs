@@ -982,10 +982,8 @@ impl TrackServe {
 							}
 							// One restating what is live tells the publisher nothing.
 							if edit != live || terms != (active.priority, active.order, active.max_delay) {
-								if let Some(cap) = subscription.cap.filter(|cap| cap.frame != 0)
-									&& let Some(entry) = self.subscriber.subscribes.lock().get_mut(&active.id)
-								{
-									entry.mark_capped(cap.group);
+								if let Some(cap) = subscription.cap.filter(|cap| cap.frame != 0) {
+									self.subscriber.cap_group(active.id, cap.group);
 								}
 								buffer_update(active, edit)?;
 							}
@@ -1005,6 +1003,7 @@ impl TrackServe {
 					// no stream opens a group into the idle copy, but drops only after, since it
 					// cancels the groups its accept opened for streams still parked: the copy lets
 					// go of those as of every group this feed left unfinished.
+					self.subscriber.handovers.leave(active.id);
 					let entry = self.subscriber.subscribes.lock().remove(&active.id);
 					if active.demand.is_some() {
 						producer.set_idle();
@@ -1041,6 +1040,10 @@ impl TrackServe {
 			ranges: vec![lite::Range::OPEN],
 			order: subscription.policy().order,
 			meta: self.meta,
+			continues: self.subscriber.peer_setup.handover().then_some(lite::Continues {
+				id: u64::MAX,
+				from: u64::MAX,
+			}),
 		};
 		// One that can't go out leaves no room, and fails as it would have.
 		let version = self.subscriber.version;
@@ -1236,15 +1239,22 @@ impl TrackServe {
 		{
 			tail.follow(&copy.producer, track::budget(max_age));
 		}
+		let recovery = copy.as_ref().is_some_and(|copy| copy.recovery.is_some());
 		let mut entry = TrackEntry::new(copy, tail.clone());
 		if let Some(cap) = subscription.cap.filter(|cap| cap.frame != 0) {
-			entry.mark_capped(cap.group);
+			entry.mark_capped(cap.group, None);
 		}
 		let version = self.subscriber.version;
 		if version.has_datagrams() && !version.has_datagram_tracks() {
 			entry.legacy = Some(self.subscriber.legacy_target(&self.name));
 		}
 		self.subscriber.subscribes.lock().insert(id, entry);
+		let continues = match recovery {
+			true => None,
+			false => self
+				.subscriber
+				.hand_over(self, id, subscription.start().unwrap_or(0), &ranges),
+		};
 
 		let session = self.subscriber.session.clone();
 		Establish {
@@ -1265,6 +1275,7 @@ impl TrackServe {
 			ranges,
 			max_age,
 			reopened,
+			continues,
 			tail,
 			parked: false,
 			fin: false,
@@ -1386,6 +1397,8 @@ pub(super) struct Establish {
 	max_age: Option<Duration>,
 	/// See [`Request::reopened`].
 	reopened: bool,
+	/// Lite-07: the subscription it takes over from.
+	continues: Option<lite::Continues>,
 	pub(super) tail: kio::Producer<Tail>,
 	/// Its group streams stay parked once it is active; see [`SubStream::parked`].
 	pub(super) parked: bool,
@@ -1430,6 +1443,7 @@ impl Establish {
 			ranges: self.ranges.clone(),
 			order: policy.order,
 			meta: self.serve.meta,
+			continues: self.continues,
 		};
 		stream = stream.with_stats(self.serve.subscriber.origin.stats());
 		stream.writer.buffer(&lite::ControlType::Subscribe)?;

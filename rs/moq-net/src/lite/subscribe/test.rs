@@ -234,6 +234,7 @@ fn subscribe_sample() -> Subscribe<'static> {
 			..Range::OPEN
 		}],
 		meta: false,
+		continues: None,
 	}
 }
 
