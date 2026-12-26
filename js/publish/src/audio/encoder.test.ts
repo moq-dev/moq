@@ -263,7 +263,9 @@ for (const codec of ["opus", "aac"] as const) {
 					await settle();
 				}
 				const emitted = encode.mock.calls.map(([chunk]) => samplesOf(chunk)[0]);
-				expect(emitted).toEqual(mode === "overflow" ? [3, 4] : [1, 2, 3, 4]);
+				// Audio kept from the start leaves no room before zero to publish AAC's primer.
+				const overflowed = codec === "aac" ? [0, 3, 4] : [3, 4];
+				expect(emitted).toEqual(mode === "overflow" ? overflowed : [1, 2, 3, 4]);
 			} finally {
 				probe.resolve();
 				encode.mockRestore();
@@ -1589,21 +1591,22 @@ test("live audio waiting for an AAC drain shares the outstanding input limit", a
 	using _clock = manualAt(0);
 	using env = await setup("aac");
 	const codec = FakeAudioEncoder.instances[0];
-	FakeAudioEncoder.LAG = 4;
+	FakeAudioEncoder.LAG = 5;
 	const flush = codec.flush.bind(codec);
 	const resume = Promise.withResolvers<void>();
 	spyOn(codec, "flush").mockImplementationOnce(() => resume.promise.then(flush));
 	await env.feed.push({ timestamp: Duration.secs(1), channels: [new Float32Array(1024 * 4)] });
-	// The gap starts a flush. All the later frames arrive while those four inputs are still owed.
+	// The gap starts a flush. All the later frames arrive while the primer and those four are still owed.
 	await env.feed.push({ timestamp: Duration.secs(2), channels: [new Float32Array(1024 * 100)] });
 	await env.feed.drain();
 	expect(env.written).toEqual([]);
 	resume.resolve();
 	await settle();
-	expect(env.written.filter(([, bytes]) => bytes)).toHaveLength(8);
+	// Each side of the gap adds its primer to the four frames, which fills a group.
+	expect(env.written.filter(([, bytes]) => bytes)).toHaveLength(10);
 	expect(env.written.filter(([, bytes]) => !bytes)).toEqual([
-		[1_085_332, 0],
-		[2_085_332, 0],
+		[1_085_333, 0],
+		[2_085_333, 0],
 	]);
 	expect(env.encoder.out.error.peek()).toBeUndefined();
 });
@@ -2561,15 +2564,17 @@ for (const boundary of ["mute", "disable", "capture gap"] as const) {
 			await feed.drain();
 			await settle();
 
-			// Six chunks (including the two held), the marker, then four resumed chunks.
-			expect(written.slice(6, 8)).toEqual([
+			// The primer and six chunks (including the two held), the marker, then the resumed primer and
+			// four chunks.
+			expect(written.slice(7, 10)).toEqual([
 				[1_083_999, 0],
+				[1_934_667, 1],
 				[1_956_000, 1],
 			]);
-			const pcm = encode.mock.calls.slice(6).flatMap(([frame]) => [...samplesOf(frame)]);
-			expect(pcm).toHaveLength(4096);
-			expect(pcm.findIndex((sample) => sample !== 0)).toBe(2112);
-			expect(pcm[2112]).toBe(0.5);
+			const pcm = encode.mock.calls.slice(7).flatMap(([frame]) => [...samplesOf(frame)]);
+			expect(pcm).toHaveLength(5120);
+			expect(pcm.findIndex((sample) => sample !== 0)).toBe(1024 + 2112);
+			expect(pcm[1024 + 2112]).toBe(0.5);
 			expect(pcm).not.toContain(1);
 			expect(encoder.out.error.peek()).toBeUndefined();
 		} finally {
@@ -2590,8 +2595,8 @@ test("AAC chunks are stamped earlier by the measured priming", async () => {
 		await feed.push({ timestamp: Duration.secs(1), channels: [new Float32Array(1024 * 4)] });
 		await feed.drain();
 
-		// 2112 samples at 48 kHz is 44 ms.
-		expect(written.map(([timestamp]) => timestamp)).toEqual([956_000, 977_333, 998_667, 1_020_000]);
+		// 2112 samples at 48 kHz is 44 ms. The primer goes a frame before that.
+		expect(written.map(([timestamp]) => timestamp)).toEqual([934_667, 956_000, 977_333, 998_667, 1_020_000]);
 		expect(discontinuity).not.toHaveBeenCalled();
 		// The catalog still carries the plain AudioSpecificConfig.
 		expect(encoder.out.catalog.peek()?.description).toBe("1188");
@@ -2601,7 +2606,7 @@ test("AAC chunks are stamped earlier by the measured priming", async () => {
 		await feed.drain();
 		expect(discontinuity).toHaveBeenCalledTimes(1);
 		expect(discontinuity.mock.calls[0][0]).toEqual(Duration.micros(1_041_333));
-		expect(written.at(-1)?.[0]).toBe(1_956_000);
+		expect(written.slice(-2).map(([timestamp]) => timestamp)).toEqual([1_934_667, 1_956_000]);
 	} finally {
 		discontinuity.mockRestore();
 	}
@@ -3201,9 +3206,13 @@ const ramp = (from: number, count: number) => Float32Array.from({ length: count 
 
 // Each fake codec's priming, as its real one declares it: Opus in the OpusHead, AAC in its timestamps.
 const PRIMING = { opus: 312, aac: 2112 };
+// How much silence the encoder publishes ahead of each start: a frame for AAC, since a
+// decoder can play its first chunk as silence.
+const PRIMER = { opus: 0, aac: 1024 };
 
 for (const codec of ["opus", "aac"] as const) {
 	const priming = PRIMING[codec];
+	const primer = PRIMER[codec];
 	const frame = codec === "opus" ? 960 : 1024;
 	// Ends mid-frame, just short of a frame, and exactly on one, whose lookahead still owes samples.
 	test.each([
@@ -3229,7 +3238,9 @@ for (const codec of ["opus", "aac"] as const) {
 			await encoder.flush();
 
 			expect(recorded.epochs).toHaveLength(turn + 1);
-			const { pcm, timestamps, ended } = recorded.epochs[turn];
+			const { timestamps, ended, ...epoch } = recorded.epochs[turn];
+			expect(epoch.pcm.slice(0, primer).every((sample) => sample === 0)).toBe(true);
+			const pcm = epoch.pcm.slice(primer);
 			expect(ended).toBe(true);
 			expect(pcm.slice(0, priming).every((sample) => sample === 0)).toBe(true);
 			expect(pcm.slice(priming, priming + n)).toEqual([...ramp(1 + start, n)]);
@@ -3238,11 +3249,12 @@ for (const codec of ["opus", "aac"] as const) {
 			// The marker is the newest group, after the turn's own, both whole.
 			expect(written.at(-1)?.[1]).toBe(0);
 			for (const group of appended) expect(group.closed.peek()).toBeNull();
-			// Each turn is stamped where it was captured, moved only past the last one's padding.
+			// Each turn is stamped where it was captured, moved only past the last one's padding
+			// and its own primer.
 			const shift = codec === "aac" ? priming / 48_000 : 0;
-			const late = timestamps[0] - Math.round((1 + start / 48_000 - shift) * 1_000_000);
+			const late = timestamps[0] - Math.round((1 + (start - primer) / 48_000 - shift) * 1_000_000);
 			expect(late).toBeGreaterThanOrEqual(0);
-			expect(late).toBeLessThanOrEqual(turn * Math.ceil((priming * 1_000_000) / 48_000 + 2));
+			expect(late).toBeLessThanOrEqual(turn * Math.ceil(((priming + primer) * 1_000_000) / 48_000 + 2));
 		}
 		const times = written.map(([timestamp]) => timestamp);
 		expect(times).toEqual([...times].sort((a, b) => a - b));
@@ -3252,7 +3264,7 @@ for (const codec of ["opus", "aac"] as const) {
 		await feed.push({ timestamp: Duration.secs(3), channels: [ramp(1, frame)] });
 		await encoder.flush();
 		expect(recorded.epochs[3].timestamps[0]).toBe(
-			Math.round((3 - (codec === "aac" ? priming / 48_000 : 0)) * 1_000_000),
+			Math.round((3 - (codec === "aac" ? (priming + primer) / 48_000 : 0)) * 1_000_000),
 		);
 	});
 
@@ -3294,11 +3306,97 @@ for (const codec of ["opus", "aac"] as const) {
 		await second;
 
 		expect(recorded.epochs).toHaveLength(2);
-		expect(recorded.epochs[0].pcm.slice(priming, priming + 1500)).toEqual([...ramp(1, 1500)]);
-		expect(recorded.epochs[1].pcm.slice(priming, priming + 1500)).toEqual([...ramp(1501, 1500)]);
+		expect(recorded.epochs[0].pcm.slice(primer + priming, primer + priming + 1500)).toEqual([...ramp(1, 1500)]);
+		expect(recorded.epochs[1].pcm.slice(primer + priming, primer + priming + 1500)).toEqual([...ramp(1501, 1500)]);
 		expect(encoder.out.error.peek()).toBeUndefined();
 	});
 }
+
+// Chrome's AAC on Windows adds no priming, and its decoder plays the first chunk after a start as silence.
+for (const [codec, priming] of [
+	["opus", PRIMING.opus],
+	["aac", PRIMING.aac],
+	["aac", 0],
+] as const) {
+	const frame = codec === "opus" ? 960 : 1024;
+	const primer = PRIMER[codec];
+	test(`${codec} with ${priming} samples of priming keeps an impulse just after every start`, async () => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.DELAY = priming;
+		using env = await setup(codec);
+		using recorded = recordEpochs();
+		const { encoder, enabled, feed } = env;
+		const turn = async (at: number) => {
+			const pcm = new Float32Array(frame * 4);
+			pcm[40] = 1;
+			await feed.push({ timestamp: Duration.secs(at), channels: [pcm] });
+			await feed.drain();
+		};
+		const gapless = (frame * 4) / 48_000;
+		await turn(1);
+		await encoder.flush();
+		// Capture never paused, so this one starts on the last one's end.
+		await turn(1 + gapless);
+		await encoder.flush();
+		await turn(2);
+		// A capture gap.
+		await turn(3);
+		encoder.muted.set(true);
+		await settle();
+		encoder.muted.set(false);
+		await settle();
+		await turn(4);
+		enabled.set(false);
+		await settle();
+		enabled.set(true);
+		await settle();
+		await turn(5);
+		await encoder.flush();
+
+		const starts = [1, 1 + gapless, 2, 3, 4, 5];
+		expect(recorded.epochs).toHaveLength(starts.length);
+		for (const [i, { pcm, timestamps }] of recorded.epochs.entries()) {
+			const heard = codec === "aac" ? pcm.fill(0, 0, frame) : pcm;
+			const at = heard.indexOf(1);
+			expect(at).toBe(primer + priming + 40);
+			// Opus declares its priming in the catalog instead of its timestamps.
+			const played = timestamps[0] / 1_000_000 + (at - (codec === "opus" ? priming : 0)) / 48_000;
+			const late = played - starts[i] - 40 / 48_000;
+			// Only the gapless turn moves, past the last one's padding and by its own primer.
+			expect(late).toBeGreaterThan(-0.000_002);
+			expect(late).toBeLessThan(i === 1 ? (primer + priming) / 48_000 + 0.000_01 : 0.000_002);
+		}
+		expect(encoder.out.error.peek()).toBeUndefined();
+	});
+}
+
+// Restarting the codec to finish a closing track doesn't break the timeline: the next track continues it,
+// and a primer published there would play over the end of the old one.
+test("an AAC track continuing a closed one starts at its own audio", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.LAG = 2;
+	using env = await switching("aac");
+	await env.push(3);
+	const encode = spyOn(Container.Legacy.Producer.prototype, "encode");
+	let listener: Moq.Track.Subscriber | undefined;
+	try {
+		env.name.set(Moq.Path.from("renamed.hang"));
+		await settle();
+		const renamed = env.broadcast.out.active.peek();
+		if (!renamed) throw new Error("no publication");
+		listener = renamed.track("audio").subscribe(within(1000));
+		await settle();
+		const before = encode.mock.calls.length;
+		await env.push(4);
+		const first = encode.mock.calls[before];
+		expect(first[1]).toEqual(Duration.micros(64_000));
+		expect(samplesOf(first[0])[0]).toBe(3);
+		expect(env.encoder.out.error.peek()).toBeUndefined();
+	} finally {
+		listener?.close();
+		encode.mockRestore();
+	}
+});
 
 // Every turn ends just far enough into a frame for its padding to need another, so each moves the next.
 test("no gapless turn loses its onset however many came before", async () => {

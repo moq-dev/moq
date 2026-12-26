@@ -1054,7 +1054,8 @@ export class Encoder {
 					? new Gate({ sampleRate: config.sampleRate, frame: frameDuration(resolved) })
 					: undefined;
 
-				// What the codec still owes, in submission order: each input's span, a break whose
+				// What the codec still owes, in submission order: each input's span, the silence that primes
+				// a fresh codec (stamped only when there is room to publish it), a break whose
 				// marker goes down once every chunk before it is out, the end of the open group when
 				// encoding stopped, a flush waiting on everything before it, or the end of a closing track.
 				// Chunks are stamped from here, never by the codec: Chrome and Firefox stamp input after a
@@ -1062,6 +1063,7 @@ export class Encoder {
 				// the padding an AAC flush can append.
 				const owed: (
 					| { timestamp: Duration; end: Duration; history: boolean }
+					| { primer: Duration | undefined; end: Duration }
 					| { cut: Duration }
 					| { close: Duration }
 					| { drained: () => void }
@@ -1089,7 +1091,7 @@ export class Encoder {
 				let stale = 0;
 				// Write every break and group end the codec has caught up with.
 				const settle = () => {
-					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
+					for (let next = owed[0]; next && !("timestamp" in next || "primer" in next); next = owed[0]) {
 						owed.shift();
 						if ("cut" in next) this.#cut(sink, next.cut);
 						else if ("close" in next) this.#endGroup(sink.live.peek(), next.close);
@@ -1118,12 +1120,13 @@ export class Encoder {
 						// A flush can emit the lookahead and padding after the last owed chunk.
 						if ((pending || flushing || aborted.aborted) && !owed.length) return;
 						const input = owed.shift();
-						if (!input || !("timestamp" in input)) {
+						if (!input || !("timestamp" in input || "primer" in input)) {
 							abort(new Error("the audio encoder emitted a chunk for no input"));
 							return;
 						}
-						const timestamp = input.timestamp;
-						if (!input.history) {
+						const timestamp = "primer" in input ? input.primer : input.timestamp;
+						if (timestamp === undefined) return;
+						if ("history" in input && !input.history) {
 							outstanding--;
 							if (stale) stale--;
 						}
@@ -1196,12 +1199,21 @@ export class Encoder {
 					return;
 				}
 
+				// The silence ahead of every AAC start, which the epoch's onset includes.
+				const lead =
+					config.codec === AAC_CODEC ? Duration.micros(Math.round(duration.asMicros())) : Duration.ZERO;
+				// Whether the codec has taken no input since it started.
+				let fresh = true;
+				// Where the last input the codec took ends, kept across restarts.
+				let encoded: Duration | undefined;
+
 				// Where the next frame starts if it continues the last one submitted, unset after a break.
 				let contiguous: Duration | undefined;
 				// Where the last epoch ended, and how far this one's frames are stamped after their
 				// capture. A turn's padding can run past the start of the next one, whose onset would fall
-				// below the marker, so that whole epoch moves after it instead. Each turn can add its own
-				// padding to the move, and any pause in capture takes it back.
+				// below the marker, so that whole epoch moves after it instead, and an AAC one far enough for
+				// its primer. Each turn can add its own padding and primer to the move, and any pause in
+				// capture takes it back.
 				let ended: Duration | undefined;
 				let offset = Duration.ZERO;
 
@@ -1236,6 +1248,7 @@ export class Encoder {
 				const restart = () => {
 					encoder.reset();
 					encoder.configure(encoderConfig);
+					fresh = true;
 				};
 				// Return true when the next command must wait for a flush.
 				const process = (command: Command): boolean => {
@@ -1321,9 +1334,10 @@ export class Encoder {
 					const captured = stamp(data.timestamp);
 					if (contiguous !== undefined && !captured.add(offset).eq(contiguous)) cut();
 					if (contiguous === undefined) {
-						const overlap = ended?.saturatingSub(captured) ?? Duration.ZERO;
+						const overlap = ended?.add(lead).saturatingSub(captured) ?? Duration.ZERO;
 						// Any further back is a capture that rewound. Its timestamps may be off by a millisecond.
-						offset = overlap.le(offset.add(lookahead).add(Duration.millis(1))) ? overlap : Duration.ZERO;
+						const most = offset.add(lookahead).add(lead).add(Duration.millis(1));
+						offset = overlap.le(most) ? overlap : Duration.ZERO;
 					}
 
 					const timestamp = captured.add(offset);
@@ -1334,11 +1348,11 @@ export class Encoder {
 					sink.next = contiguous;
 				};
 
-				const encode = ({ data, timestamp, end, history }: Extract<Command, { data: AudioFrame }>) => {
-					const joinedLength = data.channels.reduce((total, channel) => total + channel.length, 0);
+				const feed = (channels: Float32Array[], timestamp: number) => {
+					const joinedLength = channels.reduce((total, channel) => total + channel.length, 0);
 					const joined = new Float32Array(joinedLength);
 
-					data.channels.reduce((offset: number, channel: Float32Array): number => {
+					channels.reduce((offset: number, channel: Float32Array): number => {
 						joined.set(channel, offset);
 						return offset + channel.length;
 					}, 0);
@@ -1346,19 +1360,37 @@ export class Encoder {
 					const frame = new AudioData({
 						format: "f32-planar",
 						sampleRate: config.sampleRate,
-						numberOfFrames: data.channels[0].length,
-						numberOfChannels: data.channels.length,
-						timestamp: timestamp.asMicros(),
+						numberOfFrames: channels[0].length,
+						numberOfChannels: channels.length,
+						timestamp,
 						data: joined,
 						transfer: [joined.buffer],
 					});
 
-					owed.push({ timestamp, end, history });
 					try {
 						encoder.encode(frame);
 					} finally {
 						frame.close();
 					}
+				};
+
+				// A decoder can play its first AAC chunk as silence (Safari, and Chrome on Windows), so publish
+				// a chunk of silence ahead of every start. It stays unpublished without a frame of room: before
+				// zero, or where a new track continues a closed one, whose end it would play over.
+				const prime = (start: Duration) => {
+					const at = start.asMicros() - lead.asMicros();
+					const room = at >= (encoded?.asMicros() ?? 0);
+					owed.push({ primer: room ? Duration.micros(at) : undefined, end: start });
+					const silence = () => new Float32Array(AAC_FRAME_SAMPLES);
+					feed(Array.from({ length: config.numberOfChannels }, silence), at);
+				};
+
+				const encode = ({ data, timestamp, end, history }: Extract<Command, { data: AudioFrame }>) => {
+					if (fresh && config.codec === AAC_CODEC) prime(timestamp);
+					fresh = false;
+					encoded = end;
+					owed.push({ timestamp, end, history });
+					feed(data.channels, timestamp.asMicros());
 				};
 
 				// Encode a captured frame now, or retain it until a subscriber wants it.
@@ -1746,8 +1778,8 @@ type Probed = {
 	shift: Duration;
 };
 
-// Where the probe's impulse sits, in samples: past the first 1024, which some AAC encoders read as
-// silence, and off every frame boundary.
+// Where the probe's impulse sits, in samples: past the first 1024, which a decoder can play as
+// silence (live audio is primed past it), and off every frame boundary.
 const PROBE_IMPULSE = 1_500;
 // How much input follows the impulse, in samples: enough to push it out past the largest priming any
 // browser adds (3136 samples, Safari's AAC).
