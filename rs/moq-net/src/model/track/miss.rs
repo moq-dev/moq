@@ -1502,7 +1502,19 @@ impl Misses {
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
 				for covered in lost.not_dropped(&run) {
+					// An eviction is retryable too. The pending feed may never report the
+					// group again, so keep it in the ask even though it was not dropped by
+					// that feed.
+					let evicted: Vec<u64> = lost
+						.keys
+						.range(covered.clone())
+						.map(|(key, _)| *key)
+						.filter(|key| set.contains(key))
+						.collect();
 					set.remove(covered.start..=covered.end - 1);
+					for key in evicted {
+						set.insert(key..=key);
+					}
 				}
 			}
 			set

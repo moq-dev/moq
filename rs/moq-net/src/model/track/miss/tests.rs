@@ -618,6 +618,59 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 	assert!(!misses.refused.contains(&2), "its arrival lifted the refusal");
 }
 
+/// An eviction remains retryable while another subscription's start is pending. The feed may
+/// never report that group again, so the pending-start filter must leave it in the ask.
+#[kio::test]
+async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
+	let broadcast = crate::broadcast::Info::default().produce();
+	let mut track = broadcast
+		.create_track("pending-evicted", crate::track::Info::default())
+		.unwrap();
+	let budget = Duration::from_secs(5);
+	let _reader = track.subscribe(Subscription::default().with_max(budget));
+	for key in [4, 0] {
+		track
+			.create_empty(crate::group::Info { start: key })
+			.unwrap()
+			.finish()
+			.unwrap();
+	}
+	track.request_start(None).unwrap();
+	track
+		.create_empty(crate::group::Info { start: 2 })
+		.unwrap()
+		.finish()
+		.unwrap();
+	track.modify().unwrap().evict_for_debt(2);
+
+	let state = track.state.read();
+	let drift = Drift {
+		asked: Budget::uniform(budget),
+		budget: Budget::uniform(budget),
+		naming: None,
+		bound: None,
+		edge: state.drift_edge(&Servable::ALL),
+		coverage: None,
+	};
+	let asks = Misses::default().judge(
+		&state,
+		(0, 0, None),
+		None,
+		None,
+		Some(Bound { end: 3, fetch: false }),
+		|span| [span].into_iter().collect(),
+		&Delivered::default(),
+		&RangeSet::new(),
+		&drift,
+		&mut Vec::new(),
+		&kio::Waiter::noop(),
+	);
+	assert!(
+		asks.contains(&2),
+		"the evicted group remains retryable during a pending start"
+	);
+}
+
 /// A peer repeating a drop of the same run costs one entry, not one per message, and a
 /// wider repeat records what it adds.
 #[test]

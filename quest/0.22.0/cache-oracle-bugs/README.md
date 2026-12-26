@@ -6,12 +6,12 @@ Clear the 33 cache-oracle regressions filed in [#14198](https://github.com/moq-d
 
 ## Plan
 
-The 33 regressions split cleanly by root-cause subsystem into 5 child quests under this epic (31 cases) plus [#14203](https://github.com/moq-dev/moq/issues/14203) (2 cases) folded into [reopen-folded-old-groups](/quest/0.22.0/reopen-folded-old-groups.md):
+The remaining 25 regressions split cleanly by root-cause subsystem into 4 child quests under this epic (23 cases) plus [#14203](https://github.com/moq-dev/moq/issues/14203) (2 cases) folded into [reopen-folded-old-groups](/quest/0.22.0/reopen-folded-old-groups.md):
 
-2. [route-handover-verdicts](/quest/0.22.0/cache-oracle-bugs/route-handover-verdicts.md) (`[M]`, 4 cases): reads hanging or losing verdicts across route replacement/handover (`origin/front.rs`, `resume/reader.rs`).
-3. [warm-relay-max-age](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md) (`[M]`, 6 cases): warm relays serving groups past their max age or hanging on fetches (`track/producer.rs`, `state/expiry.rs`).
-4. [start-placement](/quest/0.22.0/cache-oracle-bugs/start-placement.md) (`[L]`, 9 cases): placing `Time`, `Oldest`, and `Live` starts across Rust, JS (`js/net`), and `drafts/draft-lcurley-moq-lite.md` (with the settled 2026-12-25 rule dropping `Joined`-answer-places-`Time`).
-5. [given-up-group-verdicts](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) (`[M]`, 5 remaining cases): naming given-up groups once with the right cause (`lite/publisher/run.rs`, `miss.rs`).
+1. [route-handover-verdicts](/quest/0.22.0/cache-oracle-bugs/route-handover-verdicts.md) (`[M]`, 4 cases): reads hanging or losing verdicts across route replacement/handover (`origin/front.rs`, `resume/reader.rs`).
+2. [warm-relay-max-age](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md) (`[M]`, 6 cases): warm relays serving groups past their max age or hanging on fetches (`track/producer.rs`, `state/expiry.rs`).
+3. [start-placement](/quest/0.22.0/cache-oracle-bugs/start-placement.md) (`[L]`, 9 cases): placing `Time`, `Oldest`, and `Live` starts across Rust, JS (`js/net`), and `drafts/draft-lcurley-moq-lite.md` (with the settled 2026-12-25 rule dropping `Joined`-answer-places-`Time`).
+4. [given-up-group-verdicts](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) (`[M]`, 4 remaining cases): naming given-up groups once with the right cause (`lite/publisher/run.rs`, `miss.rs`).
 
 Suggested execution order to minimize merge conflicts on shared `miss.rs` and `lite/publisher/run.rs` files:
 
