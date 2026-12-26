@@ -59,6 +59,7 @@ fn as_session(subscription: Subscription) -> Subscription {
 }
 
 /// [`as_session`] of the default subscription.
+#[cfg(feature = "async")]
 fn session() -> Subscription {
 	as_session(Subscription::default())
 }

@@ -291,8 +291,8 @@ features *shards:
             crates)
                 run bash sh/local.sh cargo check --locked --workspace --all-targets --no-default-features
                 run bash sh/local.sh cargo check --locked -p moq-cli --no-default-features
-                run just rs test -p moq-cli --no-default-features --features capture -E 'test(capture_window)'
-                run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(capture_window)'
+                run just rs test -p moq-cli --no-default-features --features capture -E 'test(a_captured_window_is_picked_or_named)'
+                run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(a_captured_window_is_picked_or_named)'
                 # Alone, since the workspace's `kio/sim` dev-dependencies would unify `kio/async` back in.
                 run bash sh/local.sh cargo check --locked --manifest-path rs/moq-auth/Cargo.toml --lib --all-features
                 run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
