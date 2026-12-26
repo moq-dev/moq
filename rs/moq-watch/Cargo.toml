@@ -1,0 +1,75 @@
+[package]
+name = "moq-watch"
+description = "Native synced playback of Media over QUIC broadcasts"
+authors = ["Luke Curley <kixelated@gmail.com>"]
+repository = "https://github.com/moq-dev/moq"
+license = "MIT OR Apache-2.0"
+
+version = "0.0.1"
+edition = "2024"
+rust-version.workspace = true
+
+keywords = ["quic", "media", "live", "player", "playback"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+
+[features]
+# The hardware decoders are on by default, mirroring moq-video: each dlopens its
+# driver or checks its bindings in, so none needs anything on the build host.
+# Workspace consumers opt out at the root manifest and pick per crate.
+default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
+# Android MediaCodec decode (API 26 and up).
+mediacodec = ["moq-video/mediacodec"]
+# NVDEC (Linux, dlopen'd at runtime; a no-op elsewhere).
+nvidia = ["moq-video/nvidia"]
+# Software H.264 decode through moq-video's vendored OpenH264 backend. Off by
+# default like moq-video's; release builds enable it.
+openh264 = ["moq-video/openh264"]
+# Audio through a speaker (`audio::Speaker`). Off by default because on Linux the
+# device stack links libasound through cpal; pulled PCM (`audio::Output::Pcm`)
+# and decoded pictures need no device.
+speaker = ["moq-audio/playback"]
+# Intel/AMD VAAPI decode (Linux; libva dlopen'd at runtime).
+vaapi = ["moq-video/vaapi"]
+# The V4L2 M2M decoders of an ARM SoC (Linux).
+v4l2 = ["moq-video/v4l2"]
+# VP8/VP9 decode through libvpx, which comes from the build host.
+vpx = ["moq-video/vpx"]
+# Internal: playback of test streams without a video codec, for workspace tests.
+_test = []
+
+[dependencies]
+anyhow = { workspace = true }
+futures-util = { workspace = true }
+hang = { workspace = true }
+kio = { workspace = true, features = ["async", "runtime"] }
+moq-audio = { workspace = true }
+moq-mux = { workspace = true, features = ["async"] }
+moq-net = { workspace = true }
+moq-video = { workspace = true }
+thiserror = { workspace = true }
+# No runtime: the caller runs the player's `Driver` wherever it likes.
+tokio = { workspace = true, features = ["macros", "sync"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+# Bufferbloats the shaped run's receiver leg.
+moq-shaper = { path = "../moq-shaper" }
+# A local origin the tests publish into and play from, and the server and client the
+# shaped run plays over.
+moq-tokio = { path = "../moq-tokio" }
+rind-rustls = { workspace = true }
+swole = { workspace = true }
+# A runtime for the tests to drive players on, paused so playback runs on mocked time, or
+# multi-threaded for the shaped run's real sockets.
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "time"] }
+url = { workspace = true }
+workspace-hack = { path = "../workspace-hack" }
+
+[[bench]]
+name = "play_buffer"
+harness = false
+
+[lints]
+workspace = true

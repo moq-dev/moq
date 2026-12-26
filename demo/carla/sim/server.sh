@@ -8,18 +8,30 @@
 # client and can be restarted independently.
 set -euo pipefail
 
+# shellcheck source=demo/carla/sim/env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+
 # Stock upstream by default. The worker needs the patched build (the GPU video
 # bridge and the RPC work guard), a local image built by
 # https://github.com/moq-dev/carla. Pin CARLA_IMAGE in the carla.env file
-# printed by the service installer, which carla-sim.service reads. The
+# printed by the service installer, loaded above. The
 # resolved image is logged below, so a pin that went missing is visible. The
 # worker refuses a stock simulator by name.
 image="${CARLA_IMAGE:-docker.io/carlasim/carla:0.9.16}"
 name="${CARLA_NAME:-carla}"
 port="${CARLA_PORT:-2000}"
 # Where the bridge inside the simulator listens for the worker; the worker's
-# --bridge-socket defaults to the same path.
+# --bridge-socket defaults to bridge.sock in the same directory.
 bridge_dir="${CARLA_BRIDGE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/carla-bridge}"
+# CARLA has only these two levels, and quietly runs any other name as Epic.
+quality="${CARLA_QUALITY_LEVEL:-Epic}"
+case "$quality" in
+    Low | Epic) ;;
+    *)
+        echo "carla: CARLA_QUALITY_LEVEL must be Low or Epic, not '$quality'." >&2
+        exit 1
+        ;;
+esac
 
 if ! command -v podman >/dev/null 2>&1; then
     echo "carla: podman not found." >&2
@@ -108,6 +120,8 @@ echo "carla: image $image (${digest:-not pulled yet})" >&2
 # manually started or orphaned simulator container instead of retrying forever on a
 # name collision; it never touches another container name.
 #
+# --env RUST_LOG: the bridge's log filter, passed through only when set here.
+#
 # The engine binary directly, not the image's CarlaUE4.sh: that wrapper runs
 # the binary without exec, leaving a shell as container PID 1 that ignores
 # SIGTERM, so a stop would sit through systemd's timeout and leave the
@@ -122,8 +136,9 @@ exec podman run --rm --replace --name "$name" \
     --device nvidia.com/gpu=all \
     --net=host \
     --userns=keep-id \
+    --env RUST_LOG \
     -v "$bridge_dir:$bridge_dir" \
     --entrypoint /workspace/CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping \
     "$image" \
-    CarlaUE4 -RenderOffScreen -nosound -carla-rpc-port="$port" -quality-level=Epic \
+    CarlaUE4 -RenderOffScreen -nosound -carla-rpc-port="$port" -quality-level="$quality" \
     -moq-bridge-socket="$bridge_dir/bridge.sock"

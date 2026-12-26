@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ops;
-use std::sync::Arc;
 use std::time::Duration;
 
 use rangemap::RangeInclusiveSet;
@@ -38,6 +37,9 @@ pub(super) struct Basis {
 	pub(super) servable: Servable,
 	/// The floor below which a finite budget finds every group stale.
 	pub(super) floor: Option<u64>,
+	/// The [`Window::rankings`](super::Window::rankings) of a front's reader's window the runs were
+	/// judged under, `None` under the cursor's own, whose moves clear the runs themselves.
+	pub(super) rankings: Option<u64>,
 	/// Whether the cache serves the window, so owed groups are unread ones.
 	pub(super) owed: bool,
 	/// The edge the verdicts measured against, which softens them only by moving back.
@@ -47,23 +49,15 @@ pub(super) struct Basis {
 }
 
 impl Basis {
-	/// Whether the window and edges still support the same verdicts.
+	/// Whether the cap and edges still support the same verdicts.
 	fn holds(&self, now: &Self) -> bool {
-		same(&self.servable, &now.servable)
+		self.servable == now.servable
 			&& self.bound == now.bound
 			&& self.floor == now.floor
+			&& self.rankings == now.rankings
 			&& self.owed == now.owed
 			&& ahead(self.edge, now.edge)
 			&& ahead(self.whole, now.whole)
-	}
-}
-
-/// Whether `a` and `b` are the same servable groups, the window's snapshot compared only
-/// when it was taken again.
-fn same(a: &Servable, b: &Servable) -> bool {
-	match (a, b) {
-		(Servable::Runs(a), Servable::Runs(b)) if Arc::ptr_eq(a, b) => true,
-		_ => a == b,
 	}
 }
 

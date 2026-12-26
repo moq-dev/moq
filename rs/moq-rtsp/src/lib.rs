@@ -11,6 +11,8 @@
 //! pull. After [`End::Jumped`], restart under a fresh identity with a fresh catalog. Two
 //! sessions (say a camera's SD and HD URLs) can publish renditions of one broadcast by
 //! sharing its catalog; each shifts onto the catalog's clock.
+//! [`Client::pull_finished`] additionally returns finished rendition handles. Keep those handles
+//! alive until after `catalog.finish()` so late subscribers still see the finished renditions.
 //!
 //! `moq import rtsp` in `moq-cli` wraps this with reconnect and a fresh identity per run.
 //!
@@ -25,5 +27,5 @@ pub mod fake;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 
-pub use client::{Client, Config, End};
+pub use client::{Client, Config, End, Finished};
 pub use error::{Error, Result};

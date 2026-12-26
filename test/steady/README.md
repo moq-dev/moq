@@ -20,8 +20,7 @@ just test steady --version moq-lite-06 --seconds 1200 --fps 120
 just test steady --semantic
 ```
 
-It runs the chain over lite-07, then again over lite-06, which clients still
-negotiate by default; `--version` picks one.
+It runs the chain over lite-07; `--version` picks another.
 
 `--semantic` runs the demultiplexing chain instead:
 
@@ -36,7 +35,7 @@ SDT to its next, which renames the service. The import's per-stream state, the
 catalog, and the export's PSI therefore turn over all run long. The source's
 multiplex is CBR (2 Mb/s, the video 1.2 Mb/s with CBR HRD), because the export of a
 VBR one with a group per frame misses a decode deadline about 24 s in
-([#12391](https://github.com/moq-dev/moq/issues/12391)). It runs lite-07 twice: on
+([#12391](https://github.com/moq-dev/moq/issues/12391)). It runs twice: on
 `jemalloc`, judged as below, then on the system allocator (`--allocator system`),
 judged on VmRSS.
 

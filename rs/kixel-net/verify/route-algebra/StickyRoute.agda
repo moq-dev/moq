@@ -290,7 +290,7 @@ module Network {n : ℕ} (A : Fin n → Fin n → Link)
   -- their link is up: it starts at j, it is short of the hop limit, and no filter
   -- that reads its path refuses it: no floor covers it, it is not j's own route
   -- with no claim behind it, and it names no node known draining unless it is
-  -- draining already or j sent GOAWAY.
+  -- draining already or j sent GOAWAY. The router knows no node draining.
   Fits : Fin n → Fin n → W → Set
   Fits i j (v , _) = L.up f ≡ true →
       (toℕ i , toℕ j) ⇿ path v

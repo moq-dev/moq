@@ -42,7 +42,8 @@ public typealias Subscription = MoqFFI.MoqSubscription
 /// stated, zero included, a range with no start is a live join that far behind the live edge; `nil`
 /// leaves it unstated, so such a range reaches back as far as `max` allows (a decoder starts it as
 /// zero). `max`, `nil` for no subscriber limit, is how far a non-latest group may fall behind before
-/// it is skipped, and how far newer media may run past a missing group before a decoder gives it up.
+/// a read stops waiting for it, and how far newer media may run past a missing group before a decoder
+/// gives it up. One already here is still returned, though a decoder passes over it too.
 /// A `min` past `max` starts a live join no further back than the group covering the point `max`
 /// behind the live edge.
 public typealias Delay = MoqFFI.MoqDelay
@@ -66,8 +67,9 @@ public typealias ConnectionStats = MoqFFI.MoqConnectionStats
 
 /// Retry pacing for the automatic reconnect; see `Client(backoff:)`. A `nil`
 /// field keeps its default, zero means zero (retry at once, or give up at the
-/// first failure), and `maxUnlimited` lifts the ceiling. It paces only redials
-/// of an established session: the first connect throws its error rather than
+/// first failure), and `maxUnlimited` lifts the ceiling. It paces redials of an
+/// established session, and of a first connect the relay closed with
+/// `TOO_MANY_REQUESTS`: any other first connect throws its error rather than
 /// retrying.
 public typealias Backoff = MoqFFI.MoqBackoff
 
@@ -138,7 +140,7 @@ extension Subscription {
     public typealias Order = MoqFFI.MoqOrder
 
     /// moq-net's defaults, whose `delay` (no `min`, a zero `max`) starts at the newest group and
-    /// skips a superseded one at once. A `nil` subscription means the same; copy this one to
+    /// never waits for an older one. A `nil` subscription means the same; copy this one to
     /// change a field. A `Subscription(...)` must name `delay`.
     public static var `default`: Subscription { moqSubscriptionDefaults() }
 }

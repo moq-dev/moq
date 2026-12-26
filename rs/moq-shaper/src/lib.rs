@@ -40,13 +40,15 @@ use ingress::Watch;
 #[cfg(test)]
 mod mem;
 mod preset;
+#[cfg(not(test))]
+mod socket;
 
 pub use preset::Preset;
 
 use anyhow::Context;
 use kio::clock::Instant;
 #[cfg(test)]
-use mem::UdpSocket;
+use mem::{self as socket, UdpSocket};
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 use serde::{Deserialize, Serialize};
 #[cfg(not(test))]
@@ -125,6 +127,21 @@ pub enum Jitter {
 	/// a gap it can only read as loss, so the run measures its congestion
 	/// response rather than the jitter.
 	Gaussian,
+}
+
+impl Jitter {
+	/// The model a run named, refusing to pick one when its delay `varies`.
+	///
+	/// Whether datagrams can overtake each other depends on the model as soon as
+	/// their delays differ, so a run has to say which it means rather than inherit
+	/// the default. `option` is how the caller spells it, for the error.
+	pub fn named(model: Option<Self>, varies: bool, option: &str) -> anyhow::Result<Self> {
+		anyhow::ensure!(
+			model.is_some() || !varies,
+			"the delay varies, so name a {option}: \"uniform\" lets a datagram overtake the one in front, \"gaussian\" never does"
+		);
+		Ok(model.unwrap_or_default())
+	}
 }
 
 /// Hold datagrams, then release them together, the way a paced hop bunches them.
@@ -436,6 +453,10 @@ pub struct Counters {
 	pub delayed: u64,
 	/// Datagrams sent ahead of the delay, overtaking any still in flight.
 	pub reordered: u64,
+	/// Datagrams the kernel dropped at the shaper's own receiving sockets, before the
+	/// shaper saw them: the host's loss, not the path's, and in no other counter.
+	/// `None` where the platform does not report it, which is everywhere but Linux.
+	pub socket_dropped: Option<u64>,
 }
 
 impl fmt::Display for Counters {
@@ -444,7 +465,11 @@ impl fmt::Display for Counters {
 			f,
 			"{} packets, {} lost, {} overflowed, {} throttled, {} delayed, {} reordered",
 			self.packets, self.lost, self.overflowed, self.throttled, self.delayed, self.reordered
-		)
+		)?;
+		match self.socket_dropped {
+			Some(dropped) => write!(f, ", {dropped} dropped at the socket"),
+			None => Ok(()),
+		}
 	}
 }
 
@@ -471,6 +496,7 @@ pub struct Shaper {
 	ingress: [ingress::Control; 2],
 	addr: SocketAddr,
 	setup: Setup,
+	schedule: Schedule,
 	tally: Arc<[Tally; 2]>,
 	/// Why forwarding stopped, if it did.
 	failed: Arc<OnceLock<String>>,
@@ -493,19 +519,26 @@ impl Shaper {
 			"rebind steps are only supported in the up direction"
 		);
 
-		let listen = UdpSocket::bind(config.bind)
+		let listen = socket::bind(config.bind)
 			.await
 			.with_context(|| format!("bind {}", config.bind))?;
 		let addr = listen.local_addr()?;
+		let listen = Arc::new(listen);
 
 		let tally = Arc::new([Tally::default(), Tally::default()]);
+		tally[UP].sockets.lock().unwrap().open(listen.clone());
 		let failed = Arc::new(OnceLock::new());
 		let cuts = Arc::new(AtomicU64::new(0));
 		let target = Arc::new(Mutex::new(config.target));
+		let schedule = Schedule {
+			start: Instant::now(),
+			steps: [&setup.up, &setup.down].map(|options| Steps::new(Mutex::new(options.steps.clone()))),
+		};
 		#[cfg(any(test, feature = "test"))]
 		let ingress: [ingress::Control; 2] = Default::default();
 		let task = tokio::spawn({
 			let setup = setup.clone();
+			let schedule = schedule.clone();
 			let tally = tally.clone();
 			let failed = failed.clone();
 			let cuts = cuts.clone();
@@ -514,8 +547,9 @@ impl Shaper {
 			let ingress = ingress.clone();
 			async move {
 				if let Err(err) = run(
-					Arc::new(listen),
+					listen,
 					setup,
+					schedule,
 					tally,
 					cuts,
 					target,
@@ -534,6 +568,7 @@ impl Shaper {
 			ingress,
 			addr,
 			setup,
+			schedule,
 			tally,
 			failed,
 			cuts,
@@ -554,13 +589,44 @@ impl Shaper {
 	/// allowance.
 	#[cfg(any(test, feature = "test"))]
 	pub fn burst(&self, direction: ingress::Direction) -> anyhow::Result<ingress::Burst> {
+		let (index, profile) = match direction {
+			ingress::Direction::Up => (UP, &self.setup.config.up),
+			ingress::Direction::Down => (DOWN, &self.setup.config.down),
+		};
+		anyhow::ensure!(profile.rate.is_some(), "an ingress burst needs a rate limit");
+		anyhow::ensure!(
+			self.schedule.steps[index].lock().expect("steps poisoned").is_empty(),
+			"an ingress burst needs a fixed rate profile"
+		);
+		self.ingress[index].arm()
+	}
+
+	/// Change the rate limit's sustained rate in `direction` from now on.
+	///
+	/// The same change as a [`Step`] with `bits_per_second`, made when the test chooses
+	/// rather than at a time fixed up front, so what is already queued keeps its departure
+	/// and [`Shaper::verify`] expects traffic after it. Refused where that step would be:
+	/// without a rate limit, with a rate that changes nothing, or ahead of a step still due.
+	#[cfg(any(test, feature = "test"))]
+	pub fn rerate(&self, direction: ingress::Direction, bits_per_second: u64) -> anyhow::Result<()> {
 		let (index, profile, options) = match direction {
 			ingress::Direction::Up => (UP, &self.setup.config.up, &self.setup.up),
 			ingress::Direction::Down => (DOWN, &self.setup.config.down, &self.setup.down),
 		};
-		anyhow::ensure!(profile.rate.is_some(), "an ingress burst needs a rate limit");
-		anyhow::ensure!(options.steps.is_empty(), "an ingress burst needs a fixed rate profile");
-		self.ingress[index].arm()
+		let mut current = self.schedule.steps[index].lock().expect("steps poisoned");
+		let mut steps = current.clone();
+		steps.push(Step {
+			at: Instant::now() - self.schedule.start,
+			bits_per_second: Some(bits_per_second),
+			..Default::default()
+		});
+		let options = Options {
+			steps,
+			..options.clone()
+		};
+		options.validate(profile)?;
+		*current = options.steps;
+		Ok(())
 	}
 
 	/// Hold every datagram leaving in `direction` until the returned [`ingress::Hold`] drops.
@@ -643,12 +709,13 @@ impl Shaper {
 		}
 
 		let counts = [UP, DOWN].map(|dir| self.tally[dir].phases.lock().unwrap().clone());
+		let steps = [UP, DOWN].map(|dir| self.schedule.steps[dir].lock().expect("steps poisoned").clone());
 		let phases: Vec<(Profile, u64)> = [
-			(&self.setup.config.up, &self.setup.up, &counts[UP]),
-			(&self.setup.config.down, &self.setup.down, &counts[DOWN]),
+			(&self.setup.config.up, &steps[UP], &counts[UP]),
+			(&self.setup.config.down, &steps[DOWN], &counts[DOWN]),
 		]
 		.into_iter()
-		.flat_map(|(profile, options, counts)| phased(profile, &options.steps, counts))
+		.flat_map(|(profile, steps, counts)| phased(profile, steps, counts))
 		.collect();
 		let mut missing: Vec<String> = unapplied(&phases, &stats).into_iter().map(String::from).collect();
 		let batched = self
@@ -659,17 +726,17 @@ impl Shaper {
 		if unbatched(&self.setup, &stats, batched) {
 			missing.push("batch".to_string());
 		}
-		for (name, options, phases, counters) in [
-			("up", &self.setup.up, &counts[UP], &stats.up),
-			("down", &self.setup.down, &counts[DOWN], &stats.down),
+		for (name, steps, phases, counters) in [
+			("up", &steps[UP], &counts[UP], &stats.up),
+			("down", &steps[DOWN], &counts[DOWN], &stats.down),
 		] {
-			let Some(first) = options.steps.first().filter(|_| counters.packets > 0) else {
+			let Some(first) = steps.first().filter(|_| counters.packets > 0) else {
 				continue;
 			};
 			if !phases.contains_key(&0) {
 				missing.push(format!("the {name} profile before its step at {:?}", first.at));
 			}
-			for (index, step) in options.steps.iter().enumerate() {
+			for (index, step) in steps.iter().enumerate() {
 				if !phases.contains_key(&(index + 1)) {
 					missing.push(format!("the {name} step at {:?}", step.at));
 				}
@@ -717,6 +784,18 @@ fn is_cut(cuts: &AtomicU64) -> bool {
 	cuts.load(Ordering::Relaxed) > 0
 }
 
+/// One direction's steps, earliest first, shared by its links.
+type Steps = Arc<Mutex<Vec<Step>>>;
+
+/// The changes a run makes part-way through.
+#[derive(Clone)]
+struct Schedule {
+	/// When forwarding started, which a step's `at` counts from.
+	start: Instant,
+	/// Each direction's steps: those configured, then those `Shaper::rerate` adds.
+	steps: [Steps; 2],
+}
+
 const UP: usize = 0;
 const DOWN: usize = 1;
 
@@ -735,6 +814,37 @@ struct Tally {
 	phases: Mutex<BTreeMap<usize, Treated>>,
 	/// Datagrams a batch held past when they would otherwise have left.
 	batched: AtomicU64,
+	/// The sockets this direction's datagrams arrive on.
+	sockets: Mutex<Sockets>,
+}
+
+/// One direction's receiving sockets, and what the kernel dropped at them.
+#[derive(Default)]
+struct Sockets {
+	open: Vec<Arc<UdpSocket>>,
+	/// Drops at sockets a rebind has since replaced.
+	retired: u64,
+}
+
+impl Sockets {
+	fn open(&mut self, socket: Arc<UdpSocket>) {
+		self.open.push(socket);
+	}
+
+	/// Stop counting `socket`, keeping the drops it already had.
+	fn retire(&mut self, socket: &Arc<UdpSocket>) {
+		self.open.retain(|open| !Arc::ptr_eq(open, socket));
+		self.retired += socket::drops(socket).unwrap_or_default();
+	}
+
+	fn dropped(&self) -> Option<u64> {
+		// Before the first flow there is no socket to ask, which is no count of zero.
+		if cfg!(not(target_os = "linux")) {
+			return None;
+		}
+		let open: Option<u64> = self.open.iter().map(|socket| socket::drops(socket)).sum();
+		Some(open? + self.retired)
+	}
 }
 
 /// The datagrams one phase treated.
@@ -756,6 +866,7 @@ impl Tally {
 			throttled: self.throttled.load(Ordering::Relaxed),
 			delayed: self.delayed.load(Ordering::Relaxed),
 			reordered: self.reordered.load(Ordering::Relaxed),
+			socket_dropped: self.sockets.lock().unwrap().dropped(),
 		}
 	}
 }
@@ -772,6 +883,7 @@ fn bump(counter: &AtomicU64) {
 async fn run(
 	listen: Arc<UdpSocket>,
 	setup: Setup,
+	schedule: Schedule,
 	tally: Arc<[Tally; 2]>,
 	cuts: Arc<AtomicU64>,
 	target: Arc<Mutex<SocketAddr>>,
@@ -781,8 +893,6 @@ async fn run(
 	let mut tasks = JoinSet::new();
 	let mut buf = vec![0u8; u16::MAX as usize];
 
-	// What a step's `at` counts from.
-	let start = Instant::now();
 	let mut changes = setup.up.steps.iter().peekable();
 	let mut mapping = None;
 
@@ -794,7 +904,7 @@ async fn run(
 				&setup,
 				direction,
 				0,
-				start,
+				&schedule,
 				&tally,
 				#[cfg(any(test, feature = "test"))]
 				&ingress,
@@ -819,7 +929,7 @@ async fn run(
 
 		let number = flows.len() as u64;
 		// A flow silent across several handoffs can only exercise the latest one.
-		while let Some(step) = changes.next_if(|step| step.at <= now - start) {
+		while let Some(step) = changes.next_if(|step| step.at <= now - schedule.start) {
 			if step.rebind {
 				mapping = Some(step.at);
 			}
@@ -831,7 +941,13 @@ async fn run(
 					&& flow.mapping != mapping
 				{
 					// Bind while the old port is still occupied. Queued parcels keep their socket.
-					flow.updates.send_replace(Arc::new(bind_toward(to).await?));
+					let upstream = Arc::new(bind_toward(to).await?);
+					let old = flow.updates.send_replace(upstream.clone());
+					{
+						let mut sockets = tally[DOWN].sockets.lock().unwrap();
+						sockets.open(upstream);
+						sockets.retire(&old);
+					}
 					flow.mapping = mapping;
 					*tally[UP].rebinds.lock().unwrap().entry(at).or_default() += 1;
 				}
@@ -839,6 +955,7 @@ async fn run(
 			}
 			hash_map::Entry::Vacant(entry) => {
 				let upstream = Arc::new(bind_toward(to).await?);
+				tally[DOWN].sockets.lock().unwrap().open(upstream.clone());
 				let (updates, sockets) = tokio::sync::watch::channel(upstream);
 
 				let [up, down] = match &shared {
@@ -849,7 +966,7 @@ async fn run(
 							&setup,
 							direction,
 							number,
-							start,
+							&schedule,
 							&tally,
 							#[cfg(any(test, feature = "test"))]
 							&ingress,
@@ -891,7 +1008,7 @@ fn link(
 	setup: &Setup,
 	direction: usize,
 	flow: u64,
-	start: Instant,
+	schedule: &Schedule,
 	tally: &Arc<[Tally; 2]>,
 	#[cfg(any(test, feature = "test"))] ingress: &[ingress::Control; 2],
 ) -> Arc<Mutex<Link>> {
@@ -906,7 +1023,10 @@ fn link(
 	let gate = Watch;
 	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction, gate));
 	let stream = 2 * flow + direction as u64;
-	let link = Link::new(profile, options, setup.config.seed, stream, start, queue);
+	let link = Link {
+		steps: schedule.steps[direction].clone(),
+		..Link::new(profile, options, setup.config.seed, stream, schedule.start, queue)
+	};
 	#[cfg(any(test, feature = "test"))]
 	let link = Link {
 		ingress: ingress[direction].clone(),
@@ -917,7 +1037,7 @@ fn link(
 
 /// A socket that can reach `target`.
 async fn bind_toward(target: SocketAddr) -> anyhow::Result<UdpSocket> {
-	UdpSocket::bind(SocketAddr::new(local_ip(target), 0))
+	socket::bind(SocketAddr::new(local_ip(target), 0))
 		.await
 		.with_context(|| format!("bind a socket toward {target}"))
 }
@@ -1135,8 +1255,8 @@ struct Link {
 	floor: Instant,
 	/// When the run started, which a step's `at` counts from.
 	start: Instant,
-	/// Every step, earliest first.
-	steps: Vec<Step>,
+	/// Every step so far, earliest first.
+	steps: Steps,
 	/// How many of `steps` have applied.
 	stepped: usize,
 	queue: mpsc::UnboundedSender<Parcel>,
@@ -1169,7 +1289,7 @@ impl Link {
 			full_at: start,
 			floor: start,
 			start,
-			steps: options.steps.clone(),
+			steps: Steps::new(Mutex::new(options.steps.clone())),
 			stepped: 0,
 			queue,
 		}
@@ -1178,7 +1298,8 @@ impl Link {
 	/// Apply every step the run has reached by `now`, in order, and record the
 	/// phase a datagram arriving then sees, and whether loss can drop it.
 	fn step(&mut self, now: Instant, tally: &Tally, exempt: bool) {
-		while let Some(step) = self.steps.get(self.stepped) {
+		let steps = self.steps.lock().expect("steps poisoned");
+		while let Some(step) = steps.get(self.stepped) {
 			// A step past what the clock can hold is one the run never reaches.
 			let Some(at) = self.start.checked_add(step.at).filter(|&at| at <= now) else {
 				break;
@@ -1192,6 +1313,7 @@ impl Link {
 			}
 			self.stepped += 1;
 		}
+		drop(steps);
 		// Applying a step is no evidence it acted, so count the datagrams each phase treated.
 		let mut phases = tally.phases.lock().unwrap();
 		let treated = phases.entry(self.stepped).or_default();
@@ -1371,1613 +1493,4 @@ fn gaussian(rng: &mut Xoshiro256PlusPlus) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const LOCALHOST: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-
-	#[tokio::test(start_paused = true)]
-	async fn an_ingress_burst_overflows_despite_arbitrary_scheduling_gaps() {
-		let profile = Profile {
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 1000,
-				queue: Duration::from_secs(1),
-			}),
-			..Default::default()
-		};
-		let (send, mut received) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&profile, &Options::default(), 42, 0, start, send);
-		let burst = link.ingress.arm().unwrap();
-		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
-		let tally = Tally::default();
-		for index in 0..3 {
-			link.push(
-				start.saturating_add(Duration::from_secs(index * 10)),
-				vec![0; 1000],
-				&socket,
-				LOCALHOST,
-				&tally,
-			);
-		}
-		assert_eq!(
-			tally.overflowed.load(Ordering::Relaxed),
-			1,
-			"scheduling drained the intended burst"
-		);
-		burst.completed().await.unwrap();
-		for _ in 0..2 {
-			assert_eq!(
-				received.try_recv().unwrap().arrived,
-				start.saturating_add(Duration::from_secs(20))
-			);
-		}
-		assert!(received.try_recv().is_err());
-	}
-
-	/// A burst dropped after it selected a datagram, before the gate held it,
-	/// forwarded a datagram drawn for loss as if the gate had kept it.
-	#[tokio::test(start_paused = true)]
-	async fn an_ingress_burst_cancelled_mid_selection_leaves_loss_acting() {
-		let profile = Profile {
-			loss: 1.0,
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 1000,
-				queue: Duration::from_secs(1),
-			}),
-			..Default::default()
-		};
-		let (send, mut received) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&profile, &Options::default(), 42, 0, start, send);
-		let burst = link.ingress.arm().unwrap();
-		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
-		let tally = Tally::default();
-		let state = link.ingress.selected(link.stream).unwrap();
-		drop(burst);
-		link.gate(&state, start, vec![0; 1000], &socket, LOCALHOST, &tally);
-		assert_eq!(tally.lost.load(Ordering::Relaxed), 1);
-		assert!(received.try_recv().is_err(), "a datagram drawn for loss was forwarded");
-	}
-
-	/// A gate that waited on surviving bytes never opened when loss took what a
-	/// sender could offer without the acknowledgments the gate holds back.
-	#[tokio::test(start_paused = true)]
-	async fn an_ingress_burst_opens_on_what_the_sender_offers_despite_loss() {
-		let profile = Profile {
-			loss: 1.0,
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 1000,
-				queue: Duration::from_secs(1),
-			}),
-			..Default::default()
-		};
-		let (send, mut received) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&profile, &Options::default(), 42, 0, start, send);
-		let burst = link.ingress.arm().unwrap();
-		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
-		let tally = Tally::default();
-		for _ in 0..3 {
-			link.push(start, vec![0; 1000], &socket, LOCALHOST, &tally);
-		}
-		kio::clock::timeout(Duration::from_secs(1), burst.completed())
-			.await
-			.expect("the gate never opened")
-			.unwrap();
-		assert_eq!(tally.lost.load(Ordering::Relaxed), 0);
-		assert_eq!(tally.overflowed.load(Ordering::Relaxed), 1);
-		for _ in 0..2 {
-			assert!(received.try_recv().is_ok());
-		}
-
-		// Past the gate, loss acts again.
-		link.push(start, vec![0; 1000], &socket, LOCALHOST, &tally);
-		assert_eq!(tally.lost.load(Ordering::Relaxed), 1);
-		assert!(received.try_recv().is_err());
-	}
-
-	/// Datagrams a gate kept from loss were never a chance for loss to act, so a
-	/// run whose lossy traffic all went through the gate still verifies.
-	#[tokio::test(start_paused = true)]
-	async fn an_ingress_burst_is_no_chance_for_loss_to_act() {
-		let profile = Profile {
-			loss: 1.0,
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 1000,
-				queue: Duration::from_secs(1),
-			}),
-			..Default::default()
-		};
-		let (shaper, client) = setup(42, profile, Profile::default()).await;
-		let burst = shaper.burst(ingress::Direction::Up).unwrap();
-		for _ in 0..3 {
-			client.send(&[0; 1000]).await.unwrap();
-		}
-		burst.completed().await.unwrap();
-		let stats = shaper.verify().unwrap();
-		assert_eq!((stats.up.packets, stats.up.lost), (3, 0));
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn ingress_preserves_draws_and_cancellation_releases_held_packets() {
-		let profile = Profile {
-			loss: 0.25,
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 1000,
-				queue: Duration::from_secs(1),
-			}),
-			..Default::default()
-		};
-		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
-		let start = Instant::now();
-		let (send, _received) = mpsc::unbounded_channel();
-		let mut gated = Link::new(&profile, &Options::default(), 42, 0, start, send);
-		let (send, _plain) = mpsc::unbounded_channel();
-		let mut plain = Link::new(&profile, &Options::default(), 42, 0, start, send);
-		let burst = gated.ingress.arm().unwrap();
-		assert!(gated.ingress.arm().is_err());
-		let a = Tally::default();
-		let b = Tally::default();
-		for index in 0..32 {
-			let now = start.saturating_add(Duration::from_secs(index * 10));
-			gated.push(now, vec![0; 1000], &socket, LOCALHOST, &a);
-			plain.push(now, vec![0; 1000], &socket, LOCALHOST, &b);
-		}
-		burst.completed().await.unwrap();
-		assert!(a.lost.load(Ordering::Relaxed) <= b.lost.load(Ordering::Relaxed));
-		assert_eq!(gated.rng.random::<u64>(), plain.rng.random::<u64>());
-		assert!(a.overflowed.load(Ordering::Relaxed) > 0);
-
-		let clean = Profile { loss: 0.0, ..profile };
-		let (send, mut received) = mpsc::unbounded_channel();
-		let mut link = Link::new(&clean, &Options::default(), 42, 0, start, send);
-		let burst = link.ingress.arm().unwrap();
-		let holders = Arc::strong_count(&socket);
-		link.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
-		assert_eq!(Arc::strong_count(&socket), holders + 1);
-		assert!(received.try_recv().is_err());
-		drop(burst);
-		assert_eq!(Arc::strong_count(&socket), holders);
-		link.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
-		assert!(received.try_recv().is_ok());
-		assert!(link.ingress.arm().is_ok());
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn ingress_selects_one_flow_and_ends_when_the_shaper_drops() {
-		let profile = Profile {
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 1000,
-				queue: Duration::from_secs(1),
-			}),
-			..Default::default()
-		};
-		let start = Instant::now();
-		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
-		let (send, _received) = mpsc::unbounded_channel();
-		let mut first = Link::new(&profile, &Options::default(), 42, 0, start, send);
-		let (send, mut received) = mpsc::unbounded_channel();
-		let mut other = Link::new(&profile, &Options::default(), 42, 2, start, send);
-		other.ingress = first.ingress.clone();
-		let burst = first.ingress.arm().unwrap();
-		first.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
-		other.push(start, vec![0; 1000], &socket, LOCALHOST, &Tally::default());
-		assert!(received.try_recv().is_ok(), "another flow was held");
-		drop(burst);
-
-		let (shaper, _client) = setup(42, profile, Profile::default()).await;
-		assert!(shaper.burst(ingress::Direction::Down).is_err());
-		let burst = shaper.burst(ingress::Direction::Up).unwrap();
-		drop(shaper);
-		assert!(burst.completed().await.is_err());
-	}
-
-	/// An echo server, a shaper in front of it, and a client dialing the shaper.
-	async fn setup(seed: u64, up: Profile, down: Profile) -> (Shaper, UdpSocket) {
-		let echo = UdpSocket::bind(LOCALHOST).await.unwrap();
-		let target = echo.local_addr().unwrap();
-		tokio::spawn(async move {
-			let mut buf = vec![0u8; u16::MAX as usize];
-			loop {
-				let (size, from) = echo.recv_from(&mut buf).await.unwrap();
-				echo.send_to(&buf[..size], from).await.unwrap();
-			}
-		});
-
-		let shaper = Shaper::bind(Config {
-			bind: LOCALHOST,
-			target,
-			seed,
-			up,
-			down,
-		})
-		.await
-		.unwrap();
-
-		let client = UdpSocket::bind(LOCALHOST).await.unwrap();
-		client.connect(shaper.addr()).await.unwrap();
-		(shaper, client)
-	}
-
-	/// Send `count` numbered datagrams, then collect whatever echoes back.
-	async fn round_trip(client: &UdpSocket, count: u32) -> Vec<u32> {
-		for i in 0..count {
-			client.send(&i.to_be_bytes()).await.unwrap();
-		}
-		let mut got = Vec::new();
-		let mut buf = [0u8; 4];
-		while let Ok(Ok(_)) = kio::clock::timeout(Duration::from_millis(200), client.recv(&mut buf)).await {
-			got.push(u32::from_be_bytes(buf));
-		}
-		got
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn forwards_both_ways_untouched() {
-		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
-		let got = round_trip(&client, 50).await;
-		assert_eq!(got, (0..50).collect::<Vec<_>>());
-
-		let stats = shaper.verify().expect("an empty profile has nothing to apply");
-		assert_eq!(stats.up.packets, 50);
-		assert_eq!(stats.down.packets, 50);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_cut_path_drops_both_ways_until_restored() {
-		// The delay holds the datagram already treated on its way up, so the
-		// echo comes back while the path is cut.
-		let delayed = Profile {
-			delay: Duration::from_millis(10),
-			..Default::default()
-		};
-		let (shaper, client) = setup(1, delayed, Profile::default()).await;
-		client.send(b"held").await.unwrap();
-		while shaper.stats().up.packets == 0 {
-			kio::clock::sleep(Duration::from_millis(1)).await;
-		}
-
-		let outage = shaper.cut();
-		let got = round_trip(&client, 10).await;
-		assert!(got.is_empty(), "a cut path delivered {got:?}");
-		let stats = shaper.stats();
-		assert_eq!(stats.up.packets, 1, "a cut path treated what arrived up: {stats}");
-		assert_eq!(stats.down.packets, 0, "a cut path treated the echo: {stats}");
-
-		drop(outage);
-		let got = round_trip(&client, 10).await;
-		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the restored path lost datagrams");
-	}
-
-	/// On the paused clock, which the in-memory sockets keep from moving while a datagram is
-	/// in flight, so a quiet window passes only once everything sent was handled.
-	#[tokio::test(start_paused = true)]
-	async fn a_held_direction_delivers_in_order_on_release() {
-		const TIMEOUT: Duration = Duration::from_secs(10);
-		const QUIET: Duration = Duration::from_millis(50);
-
-		/// The next `count` numbered datagrams.
-		async fn receive(client: &UdpSocket, count: u32) -> Vec<u32> {
-			let mut got = Vec::new();
-			let mut buf = [0u8; 4];
-			for _ in 0..count {
-				kio::clock::timeout(TIMEOUT, client.recv(&mut buf))
-					.await
-					.expect("an echo timed out")
-					.unwrap();
-				got.push(u32::from_be_bytes(buf));
-			}
-			got
-		}
-
-		/// Anything that arrives within [`QUIET`].
-		async fn leaked(client: &UdpSocket) -> Option<u32> {
-			let mut buf = [0u8; 4];
-			let leaked = kio::clock::timeout(QUIET, client.recv(&mut buf)).await.ok()?;
-			leaked.unwrap();
-			Some(u32::from_be_bytes(buf))
-		}
-
-		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
-		let hold = shaper.hold(ingress::Direction::Down);
-		for i in 0..10u32 {
-			client.send(&i.to_be_bytes()).await.unwrap();
-		}
-		assert_eq!(leaked(&client).await, None, "a held direction delivered");
-		let stats = shaper.stats();
-		assert_eq!(
-			(stats.up.packets, stats.down.packets),
-			(10, 10),
-			"a hold still treats what arrives: {stats}"
-		);
-
-		// A second hold keeps the direction held past the first's release.
-		let again = shaper.hold(ingress::Direction::Down);
-		drop(hold);
-		assert_eq!(leaked(&client).await, None, "released under a second hold");
-		drop(again);
-		assert_eq!(
-			receive(&client, 10).await,
-			(0..10).collect::<Vec<_>>(),
-			"the release lost or reordered datagrams"
-		);
-		for i in 0..5u32 {
-			client.send(&i.to_be_bytes()).await.unwrap();
-		}
-		assert_eq!(receive(&client, 5).await, (0..5).collect::<Vec<_>>());
-		assert_eq!(leaked(&client).await, None, "the release duplicated datagrams");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_retarget_moves_the_flow_and_ignores_the_old_target() {
-		let first = UdpSocket::bind(LOCALHOST).await.unwrap();
-		let second = UdpSocket::bind(LOCALHOST).await.unwrap();
-		let shaper = Shaper::bind(Config {
-			bind: LOCALHOST,
-			target: first.local_addr().unwrap(),
-			seed: 1,
-			up: Profile::default(),
-			down: Profile::default(),
-		})
-		.await
-		.unwrap();
-		let client = UdpSocket::bind(LOCALHOST).await.unwrap();
-		client.connect(shaper.addr()).await.unwrap();
-		let mut buf = [0u8; 8];
-
-		client.send(b"before").await.unwrap();
-		let (_, flow) = first.recv_from(&mut buf).await.unwrap();
-
-		shaper.retarget(second.local_addr().unwrap()).unwrap();
-		client.send(b"after").await.unwrap();
-		let (size, from) = second.recv_from(&mut buf).await.unwrap();
-		assert_eq!(&buf[..size], b"after");
-		assert_eq!(from, flow, "the new target saw a different flow");
-
-		// The old target answering late is no longer part of the path.
-		first.send_to(b"stale", flow).await.unwrap();
-		second.send_to(b"fresh", flow).await.unwrap();
-		let size = client.recv(&mut buf).await.unwrap();
-		assert_eq!(&buf[..size], b"fresh");
-
-		let ipv6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1);
-		assert!(shaper.retarget(ipv6).is_err(), "retargeted where no flow can reach");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_closed_target_loses_datagrams_until_a_retarget() {
-		let dead = UdpSocket::bind(LOCALHOST).await.unwrap();
-		let next = UdpSocket::bind(LOCALHOST).await.unwrap();
-		let shaper = Shaper::bind(Config {
-			bind: LOCALHOST,
-			target: dead.local_addr().unwrap(),
-			seed: 1,
-			up: Profile::default(),
-			down: Profile::default(),
-		})
-		.await
-		.unwrap();
-		let client = UdpSocket::bind(LOCALHOST).await.unwrap();
-		client.connect(shaper.addr()).await.unwrap();
-		let mut buf = [0u8; 8];
-
-		client.send(b"before").await.unwrap();
-		dead.recv_from(&mut buf).await.unwrap();
-
-		// The flow sends to the closed port, drawing an error on its next receive.
-		drop(dead);
-		client.send(b"lost").await.unwrap();
-		while shaper.stats().up.packets < 2 {
-			kio::clock::sleep(Duration::from_millis(1)).await;
-		}
-
-		shaper.retarget(next.local_addr().unwrap()).unwrap();
-		client.send(b"after").await.unwrap();
-		let (size, flow) = kio::clock::timeout(Duration::from_secs(1), next.recv_from(&mut buf))
-			.await
-			.expect("the retarget never forwarded")
-			.unwrap();
-		assert_eq!(&buf[..size], b"after");
-		next.send_to(b"reply", flow).await.unwrap();
-		let size = kio::clock::timeout(Duration::from_secs(1), client.recv(&mut buf))
-			.await
-			.expect("the reply never arrived")
-			.unwrap();
-		assert_eq!(&buf[..size], b"reply");
-		shaper.verify().unwrap();
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_closed_client_leaves_the_others_forwarding() {
-		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
-
-		// The echo returns to the closed port, drawing an error on the listening socket.
-		let gone = UdpSocket::bind(LOCALHOST).await.unwrap();
-		gone.connect(shaper.addr()).await.unwrap();
-		gone.send(b"gone").await.unwrap();
-		drop(gone);
-		while shaper.stats().down.packets < 1 {
-			kio::clock::sleep(Duration::from_millis(1)).await;
-		}
-
-		let got = round_trip(&client, 10).await;
-		assert_eq!(got, (0..10).collect::<Vec<_>>());
-		shaper.verify().unwrap();
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn an_undelayed_datagram_waits_for_no_timer() {
-		let (_shaper, client) = setup(1, Profile::default(), Profile::default()).await;
-
-		// Off a millisecond boundary, where a timer would round up to the next one.
-		tokio::time::advance(Duration::from_micros(500)).await;
-		let start = Instant::now();
-		client.send(b"ping").await.unwrap();
-		let mut buf = [0u8; 4];
-		client.recv(&mut buf).await.unwrap();
-
-		// A paused clock only moves when every task waits on a timer, so a round
-		// trip that took any time slept on one.
-		assert_eq!(start.elapsed(), Duration::ZERO);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn the_seed_reproduces_the_losses() {
-		let lossy = Profile {
-			loss: 0.3,
-			..Default::default()
-		};
-
-		let (first, client) = setup(7, lossy.clone(), Profile::default()).await;
-		let first_got = round_trip(&client, 200).await;
-		let (second, client) = setup(7, lossy.clone(), Profile::default()).await;
-		let second_got = round_trip(&client, 200).await;
-		let (_other, client) = setup(8, lossy, Profile::default()).await;
-		let other_got = round_trip(&client, 200).await;
-
-		assert_eq!(first_got, second_got, "the same seed dropped different datagrams");
-		assert_ne!(first_got, other_got, "a different seed dropped the same datagrams");
-		assert_eq!(first.verify().unwrap(), second.verify().unwrap());
-		assert_eq!(first_got.len() as u64, 200 - first.stats().up.lost);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn reorder_and_jitter_overtake() {
-		let shuffled = Profile {
-			delay: Duration::from_millis(20),
-			jitter: Duration::from_millis(10),
-			reorder: 0.2,
-			..Default::default()
-		};
-		let (shaper, client) = setup(3, shuffled, Profile::default()).await;
-		let got = round_trip(&client, 100).await;
-
-		let mut sorted = got.clone();
-		sorted.sort();
-		assert_eq!(sorted, (0..100).collect::<Vec<_>>(), "reordering lost datagrams");
-		assert_ne!(got, sorted, "nothing arrived out of order");
-
-		let stats = shaper.verify().unwrap();
-		assert!(stats.up.reordered > 0, "{stats}");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn the_rate_limit_queues_then_drops() {
-		// 100 datagrams of 4 bytes is 3200 bits: at 8 kbit/s they need 400ms,
-		// and the queue only holds 100ms of it.
-		let narrow = Profile {
-			rate: Some(Rate {
-				bits_per_second: 8_000,
-				burst: 8,
-				queue: Duration::from_millis(100),
-			}),
-			..Default::default()
-		};
-		let (shaper, client) = setup(5, Profile::default(), narrow).await;
-		let got = round_trip(&client, 100).await;
-
-		let stats = shaper.verify().unwrap();
-		assert!(stats.down.throttled > 0, "{stats}");
-		assert!(stats.down.overflowed > 0, "{stats}");
-		assert_eq!(got.len() as u64, 100 - stats.down.overflowed);
-		// Queued, never reordered: the bottleneck is first in, first out.
-		assert!(got.windows(2).all(|pair| pair[0] < pair[1]), "{got:?}");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_rate_limit_wider_than_the_traffic_passes_everything() {
-		let wide = Profile {
-			rate: Some(Rate {
-				bits_per_second: 1_000_000_000_000,
-				burst: 1 << 20,
-				queue: Duration::ZERO,
-			}),
-			..Default::default()
-		};
-		let (shaper, client) = setup(9, wide.clone(), wide).await;
-		let got = round_trip(&client, 10).await;
-
-		assert_eq!(got, (0..10).collect::<Vec<_>>());
-		assert_eq!(shaper.verify().unwrap().up.overflowed, 0);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn the_burst_counts_the_datagram_itself() {
-		// A burst of one datagram lets the first out at once and holds the second.
-		let one = Profile {
-			rate: Some(Rate {
-				bits_per_second: 8_000,
-				burst: 4,
-				queue: Duration::from_secs(1),
-			}),
-			..Default::default()
-		};
-		let (shaper, client) = setup(11, one, Profile::default()).await;
-		let got = round_trip(&client, 2).await;
-
-		assert_eq!(got, [0, 1]);
-		assert_eq!(shaper.stats().up.throttled, 1);
-	}
-
-	#[test]
-	fn silence_is_only_a_failure_once_it_is_implausible() {
-		let lossy = Profile {
-			loss: 0.05,
-			..Default::default()
-		};
-		let both = |packets| [(lossy.clone(), packets), (Profile::default(), packets)];
-		let quiet = |packets| Stats {
-			up: Counters {
-				packets,
-				..Default::default()
-			},
-			down: Counters {
-				packets,
-				..Default::default()
-			},
-			rebinds: 0,
-		};
-
-		// 0.95^20 is about a third: a short run seeing no loss proves nothing.
-		assert!(unapplied(&both(20), &quiet(20)).is_empty());
-		// 0.95^1000 is about 5e-23: the loss is not in the path.
-		assert_eq!(unapplied(&both(1000), &quiet(1000)), ["loss"]);
-
-		let mut lost = quiet(1000);
-		lost.up.lost = 1;
-		assert!(unapplied(&both(1000), &lost).is_empty());
-
-		// A delay acts on every datagram, so even one undelayed datagram is a
-		// shaper that is not in the path.
-		let delayed = Profile {
-			delay: Duration::from_millis(10),
-			..Default::default()
-		};
-		assert_eq!(unapplied(&[(lossy, 1), (delayed, 1)], &quiet(1)), ["delay"]);
-	}
-
-	#[test]
-	fn dropped_datagrams_are_not_chances_to_reorder() {
-		let profile = Profile {
-			delay: Duration::from_millis(20),
-			loss: 0.05,
-			reorder: 0.02,
-			..Default::default()
-		};
-		let counts = |exposed, scheduled| [(0, Treated { exposed, scheduled })].into();
-		let mut phases = phased(&profile, &[], &counts(258, 209));
-		phases.extend(phased(&profile, &[], &counts(241, 227)));
-		let stats = Stats {
-			up: Counters {
-				packets: 258,
-				lost: 10,
-				overflowed: 39,
-				delayed: 209,
-				..Default::default()
-			},
-			down: Counters {
-				packets: 241,
-				lost: 12,
-				overflowed: 2,
-				delayed: 227,
-				..Default::default()
-			},
-			rebinds: 0,
-		};
-
-		// Only the 436 survivors can skip delay: 0.98^436 is above 1e-4.
-		assert!(unapplied(&phases, &stats).is_empty());
-	}
-
-	#[test]
-	fn only_survivors_reach_delay_and_reorder_accounting() {
-		for loss in [0.0, 1.0] {
-			let profile = Profile {
-				delay: Duration::from_millis(20),
-				loss,
-				reorder: 0.02,
-				rate: Some(Rate {
-					bits_per_second: 8_000,
-					burst: 1,
-					queue: Duration::ZERO,
-				}),
-				..Default::default()
-			};
-			let now = Instant::now();
-			let (queue, _) = mpsc::unbounded_channel();
-			let mut link = Link::new(&profile, &Options::default(), 7, 0, now, queue);
-			let tally = Tally::default();
-			let survivors = (0..1000).filter(|_| link.treat(now, 1, &tally).is_some()).count();
-			assert_eq!(survivors, usize::from(loss == 0.0));
-			let counts = tally.phases.lock().unwrap();
-			assert_eq!(counts[&0].scheduled, survivors as u64);
-			let stats = Stats {
-				up: tally.snapshot(),
-				down: Counters::default(),
-				rebinds: 0,
-			};
-			assert!(unapplied(&phased(&profile, &[], &counts), &stats).is_empty());
-		}
-	}
-
-	#[test]
-	fn a_phase_is_charged_only_its_own_traffic() {
-		let ms = Duration::from_millis;
-		let exposed = |counts: [(usize, u64); 2]| {
-			counts
-				.map(|(phase, exposed)| {
-					(
-						phase,
-						Treated {
-							exposed,
-							scheduled: exposed,
-						},
-					)
-				})
-				.into()
-		};
-		let lossy = Profile {
-			loss: 0.02,
-			..Default::default()
-		};
-		let steps = [Step {
-			at: ms(100),
-			loss: Some(0.0),
-			..Default::default()
-		}];
-		// One datagram survived the 2% loss, then the loss stepped off for a thousand.
-		let phases = phased(&lossy, &steps, &exposed([(0, 1), (1, 1000)]));
-		let stats = Stats {
-			up: Counters {
-				packets: 1001,
-				..Default::default()
-			},
-			down: Counters::default(),
-			rebinds: 0,
-		};
-		assert!(unapplied(&phases, &stats).is_empty());
-
-		// The same thousand under the loss still fail.
-		let phases = phased(&lossy, &steps, &exposed([(0, 1000), (1, 1)]));
-		assert_eq!(unapplied(&phases, &stats), ["loss"]);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn an_invalid_profile_is_refused() {
-		let refused = |bad: Profile, why: &'static str| async move {
-			let err = Shaper::bind(Config {
-				bind: LOCALHOST,
-				target: LOCALHOST,
-				seed: 0,
-				up: bad,
-				down: Profile::default(),
-			})
-			.await
-			.err()
-			.unwrap_or_else(|| panic!("accepted a profile where {why}"));
-			assert!(format!("{err:#}").contains(why), "{err:#}");
-		};
-
-		let jittery = Profile {
-			delay: Duration::from_millis(5),
-			jitter: Duration::from_millis(10),
-			..Default::default()
-		};
-		refused(jittery, "exceeds delay").await;
-
-		// With nothing in flight to overtake, a reorder would count without acting.
-		let undelayed = Profile {
-			reorder: 0.1,
-			..Default::default()
-		};
-		refused(undelayed, "needs a delay").await;
-	}
-
-	/// An echo server, a shaper `setup` builds from a config aimed at it, and a
-	/// client dialing the shaper.
-	async fn shaped(setup: impl FnOnce(Config) -> Setup) -> (Shaper, UdpSocket) {
-		let echo = UdpSocket::bind(LOCALHOST).await.unwrap();
-		let target = echo.local_addr().unwrap();
-		tokio::spawn(async move {
-			let mut buf = vec![0u8; u16::MAX as usize];
-			loop {
-				let (size, from) = echo.recv_from(&mut buf).await.unwrap();
-				echo.send_to(&buf[..size], from).await.unwrap();
-			}
-		});
-
-		let config = Config {
-			bind: LOCALHOST,
-			target,
-			seed: 3,
-			up: Profile::default(),
-			down: Profile::default(),
-		};
-		let shaper = Shaper::bind(setup(config)).await.unwrap();
-
-		let client = UdpSocket::bind(LOCALHOST).await.unwrap();
-		client.connect(shaper.addr()).await.unwrap();
-		(shaper, client)
-	}
-
-	/// Push `count` numbered datagrams through one link, `spacing` apart, and
-	/// return each id with its departure, in the order they would be sent.
-	fn departures(
-		profile: &Profile,
-		options: &Options,
-		count: u32,
-		spacing: Duration,
-	) -> (Vec<(u32, Instant)>, Counters) {
-		let (queue, _) = mpsc::unbounded_channel();
-		let now = Instant::now();
-		let mut link = Link::new(profile, options, 7, 0, now, queue);
-		let tally = Tally::default();
-		let mut sent: Vec<(u32, Instant)> = (0..count)
-			.filter_map(|id| Some((id, link.treat(now.saturating_add(spacing * id), 4, &tally)?.0)))
-			.collect();
-		// Ties leave in arrival order, which is id order here.
-		sent.sort_by_key(|&(id, at)| (at, id));
-		(sent, tally.snapshot())
-	}
-
-	const GAUSSIAN: Options = Options {
-		jitter_model: Jitter::Gaussian,
-		batch: None,
-		steps: Vec::new(),
-	};
-
-	#[tokio::test(start_paused = true)]
-	async fn only_the_gaussian_model_keeps_the_order() {
-		let jittery = Profile {
-			delay: Duration::from_millis(20),
-			jitter: Duration::from_millis(10),
-			..Default::default()
-		};
-
-		let (_uniform, client) = shaped(|config| {
-			Config {
-				up: jittery.clone(),
-				..config
-			}
-			.into()
-		})
-		.await;
-		let got = round_trip(&client, 100).await;
-		let mut sorted = got.clone();
-		sorted.sort();
-		assert_eq!(sorted, (0..100).collect::<Vec<_>>(), "jitter lost datagrams");
-		assert_ne!(got, sorted, "uniform jitter never overtook, so this proves nothing");
-
-		let (gaussian, client) = shaped(|config| Setup {
-			up: GAUSSIAN,
-			..Config { up: jittery, ..config }.into()
-		})
-		.await;
-		let got = round_trip(&client, 100).await;
-		assert_eq!(got, (0..100).collect::<Vec<_>>(), "gaussian jitter reordered");
-
-		let stats = gaussian.verify().unwrap();
-		assert_eq!(stats.up.reordered, 0, "{stats}");
-		assert_eq!(stats.up.delayed, 100, "{stats}");
-	}
-
-	#[test]
-	fn gaussian_jitter_never_leaves_before_it_arrived() {
-		// A sigma far past the delay, so most draws would be negative unclamped.
-		let wide = Profile {
-			delay: Duration::from_millis(1),
-			jitter: Duration::from_millis(50),
-			..Default::default()
-		};
-		let now = Instant::now();
-		let (sent, counters) = departures(&wide, &GAUSSIAN, 1000, Duration::ZERO);
-		assert_eq!(sent.len(), 1000);
-		assert!(sent.iter().all(|&(_, at)| at >= now));
-		assert!(counters.delayed > 0, "{counters}");
-	}
-
-	#[test]
-	fn gaussian_jitter_alone_never_changes_the_order() {
-		// Ten times the arrival spacing as sigma, so an independent draw per
-		// datagram would shuffle nearly all of them.
-		let jittery = Profile {
-			delay: Duration::from_millis(5),
-			jitter: Duration::from_millis(50),
-			..Default::default()
-		};
-		let (sent, counters) = departures(&jittery, &GAUSSIAN, 2000, Duration::from_millis(5));
-		let ids: Vec<u32> = sent.iter().map(|&(id, _)| id).collect();
-		assert_eq!(ids, (0..2000).collect::<Vec<_>>(), "gaussian jitter reordered");
-		assert_eq!(counters.reordered, 0);
-	}
-
-	#[test]
-	fn gaussian_jitter_still_varies_the_spacing() {
-		let spacing = Duration::from_millis(20);
-		let jittery = Profile {
-			delay: Duration::from_millis(5),
-			jitter: Duration::from_millis(5),
-			..Default::default()
-		};
-		let (sent, _) = departures(&jittery, &GAUSSIAN, 2000, spacing);
-
-		// Keeping the order is not pacing the path: a datagram that drew more
-		// than the one in front falls further behind, and one that drew less
-		// closes up against it.
-		let gaps: Vec<Duration> = sent.windows(2).map(|pair| pair[1].1 - pair[0].1).collect();
-		assert!(gaps.iter().any(|&gap| gap < spacing), "nothing closed up");
-		assert!(gaps.iter().any(|&gap| gap > spacing), "nothing fell behind");
-	}
-
-	#[test]
-	fn a_reorder_still_overtakes_gaussian_jitter() {
-		let shuffled = Profile {
-			delay: Duration::from_millis(5),
-			jitter: Duration::from_millis(50),
-			reorder: 0.05,
-			..Default::default()
-		};
-		let (sent, counters) = departures(&shuffled, &GAUSSIAN, 2000, Duration::from_millis(5));
-		let overtaken = sent.windows(2).filter(|pair| pair[0].0 > pair[1].0).count();
-		assert!(overtaken > 0, "a reorder never overtook");
-		assert!(counters.reordered > 0, "{counters}");
-	}
-
-	#[test]
-	fn the_seed_reproduces_the_gaussian_decisions() {
-		let everything = Profile {
-			delay: Duration::from_millis(5),
-			jitter: Duration::from_millis(5),
-			loss: 0.05,
-			reorder: 0.05,
-			..Default::default()
-		};
-		let (first, first_counters) = departures(&everything, &GAUSSIAN, 1000, Duration::from_millis(1));
-		let (second, second_counters) = departures(&everything, &GAUSSIAN, 1000, Duration::from_millis(1));
-
-		// The same ids survive and leave at the same offsets from their start.
-		let offsets = |sent: &[(u32, Instant)]| {
-			let start = sent.iter().map(|&(_, at)| at).min().unwrap();
-			sent.iter().map(|&(id, at)| (id, at - start)).collect::<Vec<_>>()
-		};
-		assert_eq!(offsets(&first), offsets(&second));
-		assert_eq!(first_counters, second_counters);
-		assert!(first_counters.lost > 0 && first_counters.reordered > 0);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_gaussian_sigma_may_exceed_the_delay() {
-		// The uniform model refuses this; a gaussian clamps its draw at zero.
-		let wide = Profile {
-			delay: Duration::from_millis(5),
-			jitter: Duration::from_millis(10),
-			..Default::default()
-		};
-		let (shaper, client) = shaped(|config| Setup {
-			up: GAUSSIAN,
-			..Config { up: wide, ..config }.into()
-		})
-		.await;
-		assert_eq!(round_trip(&client, 20).await, (0..20).collect::<Vec<_>>());
-		shaper.verify().unwrap();
-
-		// With no delay, `verify` could never tell the jitter acted.
-		let undelayed = Profile {
-			jitter: Duration::from_millis(5),
-			..Default::default()
-		};
-		let err = Shaper::bind(Setup {
-			up: GAUSSIAN,
-			..Config {
-				bind: LOCALHOST,
-				target: LOCALHOST,
-				seed: 0,
-				up: undelayed,
-				down: Profile::default(),
-			}
-			.into()
-		})
-		.await
-		.err()
-		.expect("accepted gaussian jitter with no delay");
-		assert!(format!("{err:#}").contains("needs a delay to vary"), "{err:#}");
-	}
-
-	/// Two clients take turns sending `count` numbered datagrams up the path
-	/// `setup` builds, and what reaches the target comes back, in order, with
-	/// how long after the first send it did.
-	async fn two_clients(setup: impl FnOnce(Config) -> Setup, count: u32) -> Vec<(u32, Duration)> {
-		let target = UdpSocket::bind(LOCALHOST).await.unwrap();
-		let config = Config {
-			bind: LOCALHOST,
-			target: target.local_addr().unwrap(),
-			seed: 5,
-			up: Profile::default(),
-			down: Profile::default(),
-		};
-		let shaper = Shaper::bind(setup(config)).await.unwrap();
-
-		let clients = [
-			UdpSocket::bind(LOCALHOST).await.unwrap(),
-			UdpSocket::bind(LOCALHOST).await.unwrap(),
-		];
-		let start = Instant::now();
-		for id in 0..count {
-			let client = &clients[id as usize % 2];
-			client.send_to(&id.to_be_bytes(), shaper.addr()).await.unwrap();
-		}
-
-		let mut got = Vec::new();
-		let mut buf = [0u8; 4];
-		while let Ok(Ok(_)) = kio::clock::timeout(Duration::from_millis(500), target.recv_from(&mut buf)).await {
-			got.push((u32::from_be_bytes(buf), start.elapsed()));
-		}
-		got
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_shared_path_keeps_the_order_across_clients() {
-		let jittery = Profile {
-			delay: Duration::from_millis(20),
-			jitter: Duration::from_millis(10),
-			..Default::default()
-		};
-		let order = |shared: bool| {
-			let up = jittery.clone();
-			async move {
-				let got = two_clients(
-					|config| Setup {
-						shared,
-						up: GAUSSIAN,
-						..Config { up, ..config }.into()
-					},
-					200,
-				)
-				.await;
-				got.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
-			}
-		};
-
-		// Separate links keep each client's order, but not the order between them.
-		let apart = order(false).await;
-		let mut sorted = apart.clone();
-		sorted.sort();
-		assert_eq!(sorted, (0..200).collect::<Vec<_>>(), "a client lost datagrams");
-		assert_ne!(
-			apart, sorted,
-			"separate links kept the order anyway, so this proves nothing"
-		);
-		for parity in 0..2 {
-			assert!(apart.iter().filter(|&&id| id % 2 == parity).is_sorted());
-		}
-
-		assert_eq!(
-			order(true).await,
-			(0..200).collect::<Vec<_>>(),
-			"a shared path reordered"
-		);
-	}
-
-	/// Send `count` numbered datagrams `spacing` apart, and collect what echoes
-	/// back with when it did, alongside when each was sent.
-	async fn paced(client: &UdpSocket, count: u32, spacing: Duration) -> (Vec<Instant>, Vec<(u32, Instant)>) {
-		let send = async {
-			let mut sent = Vec::new();
-			for id in 0..count {
-				sent.push(Instant::now());
-				client.send(&id.to_be_bytes()).await.unwrap();
-				kio::clock::sleep(spacing).await;
-			}
-			sent
-		};
-		let receive = async {
-			let mut got = Vec::new();
-			let mut buf = [0u8; 4];
-			while let Ok(Ok(_)) = kio::clock::timeout(Duration::from_millis(500), client.recv(&mut buf)).await {
-				got.push((u32::from_be_bytes(buf), Instant::now()));
-			}
-			got
-		};
-		tokio::join!(send, receive)
-	}
-
-	fn batched(count: usize, window: Duration) -> Options {
-		Options {
-			batch: Some(Batch { count, window }),
-			..Default::default()
-		}
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_batch_releases_on_count_and_on_the_window() {
-		let socket = Arc::new(UdpSocket::bind(LOCALHOST).await.unwrap());
-		let ms = |ms| Duration::from_millis(ms);
-		let now = Instant::now();
-		let parcel = |at: Instant| Parcel {
-			arrived: at,
-			at,
-			delayed: false,
-			datagram: Vec::new(),
-			socket: socket.clone(),
-			dest: LOCALHOST,
-		};
-		let batch = Batch {
-			count: 3,
-			window: ms(160),
-		};
-		let tally = Tally::default();
-		let mut held = Held::default();
-		let mut ready = Vec::new();
-
-		held.hold(batch, parcel(now), &mut ready, &tally);
-		held.hold(batch, parcel(now.saturating_add(ms(10))), &mut ready, &tally);
-		assert!(ready.is_empty(), "a partial batch leaked");
-		assert_eq!(
-			held.closes,
-			Some(now.saturating_add(ms(160))),
-			"the window counts from the first arrival"
-		);
-
-		held.hold(batch, parcel(now.saturating_add(ms(20))), &mut ready, &tally);
-		let leaves: Vec<Instant> = ready.drain(..).map(|parcel| parcel.at).collect();
-		assert_eq!(
-			leaves,
-			[now.saturating_add(ms(20)); 3],
-			"a full batch leaves together, as the latest would"
-		);
-		assert_eq!(
-			tally.snapshot().delayed,
-			2,
-			"the datagram that filled it waited for nothing"
-		);
-
-		// The window closes a batch that never fills, and nothing in it leaves sooner.
-		held.hold(batch, parcel(now.saturating_add(ms(30))), &mut ready, &tally);
-		let closes = held.closes.unwrap();
-		assert_eq!(closes, now.saturating_add(ms(190)));
-		held.release(closes, &mut ready, &tally);
-		assert_eq!(ready.iter().map(|parcel| parcel.at).collect::<Vec<_>>(), [closes]);
-		assert_eq!(tally.snapshot().delayed, 3);
-		ready.clear();
-
-		// A datagram that arrives after the window closed, before its timer fired,
-		// starts the next batch rather than joining the closed one.
-		held.hold(batch, parcel(now.saturating_add(ms(200))), &mut ready, &tally);
-		let closes = held.closes.unwrap();
-		held.hold(batch, parcel(closes.saturating_add(ms(1))), &mut ready, &tally);
-		assert_eq!(ready.iter().map(|parcel| parcel.at).collect::<Vec<_>>(), [closes]);
-		assert_eq!(held.parcels.len(), 1, "the late datagram joined the closed batch");
-		assert_eq!(held.closes, Some(closes.saturating_add(ms(1)).saturating_add(ms(160))));
-		assert_eq!(tally.snapshot().delayed, 4);
-		assert_eq!(tally.batched.load(Ordering::Relaxed), 4);
-
-		// Behind a delay longer than the window, a lone datagram leaves when the
-		// delay says: the batch held nothing, whatever `delayed` counts.
-		ready.clear();
-		let mut held = Held::default();
-		let tally = Tally::default();
-		let late = Parcel {
-			at: now.saturating_add(ms(1000)),
-			delayed: true,
-			..parcel(now)
-		};
-		held.hold(batch, late, &mut ready, &tally);
-		held.release(held.closes.unwrap(), &mut ready, &tally);
-		assert_eq!(ready[0].at, now.saturating_add(ms(1000)));
-		assert_eq!(tally.batched.load(Ordering::Relaxed), 0);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_batch_releases_datagrams_together() {
-		let (shaper, client) = shaped(|config| Setup {
-			up: batched(7, Duration::from_millis(160)),
-			..config.into()
-		})
-		.await;
-
-		// Three full batches, each filled well inside its window.
-		let (_, got) = paced(&client, 21, Duration::from_millis(10)).await;
-		assert_eq!(
-			got.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
-			(0..21).collect::<Vec<_>>()
-		);
-
-		let batches: Vec<&[(u32, Instant)]> = got.chunks(7).collect();
-		for batch in &batches {
-			let spread = batch[6].1 - batch[0].1;
-			assert!(
-				spread < Duration::from_millis(15),
-				"a batch arrived spread over {spread:?}"
-			);
-		}
-		for pair in batches.windows(2) {
-			let gap = pair[1][0].1 - pair[0][0].1;
-			assert!(gap > Duration::from_millis(40), "two batches arrived {gap:?} apart");
-		}
-
-		let stats = shaper.verify().unwrap();
-		assert_eq!(
-			stats.up.delayed, 18,
-			"every datagram but the last of each batch waits: {stats}"
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn the_window_releases_a_batch_that_never_fills() {
-		let (shaper, client) = shaped(|config| Setup {
-			up: batched(100, Duration::from_millis(80)),
-			..config.into()
-		})
-		.await;
-
-		let (sent, got) = paced(&client, 3, Duration::ZERO).await;
-		assert_eq!(got.len(), 3);
-		let held = got[0].1 - sent[0];
-		assert!(held >= Duration::from_millis(80), "the batch left after only {held:?}");
-		assert_eq!(shaper.verify().unwrap().up.delayed, 3);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_shared_batch_fills_from_every_client() {
-		// Three datagrams from each of two clients, into batches of six: only a
-		// shared path fills one, and separate links wait out the window.
-		let window = Duration::from_millis(300);
-		for shared in [true, false] {
-			let got = two_clients(
-				|config| Setup {
-					shared,
-					up: batched(6, window),
-					..config.into()
-				},
-				6,
-			)
-			.await;
-			assert_eq!(got.len(), 6);
-			let last = got.iter().map(|&(_, after)| after).max().unwrap();
-			assert_eq!(
-				last < window / 2,
-				shared,
-				"shared {shared}: the batch left after {last:?}"
-			);
-		}
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_batch_needs_a_count_and_a_window() {
-		let refused = |options: Options, why: &'static str| async move {
-			let config = Config {
-				bind: LOCALHOST,
-				target: LOCALHOST,
-				seed: 0,
-				up: Profile::default(),
-				down: Profile::default(),
-			};
-			let err = Shaper::bind(Setup {
-				up: options,
-				..config.into()
-			})
-			.await
-			.err()
-			.unwrap_or_else(|| panic!("accepted a batch where {why}"));
-			assert!(format!("{err:#}").contains(why), "{err:#}");
-		};
-		refused(batched(0, Duration::from_millis(10)), "a batch of 0 never holds").await;
-		refused(batched(1, Duration::from_millis(10)), "a batch of 1 never holds").await;
-		refused(batched(7, Duration::ZERO), "no window never holds").await;
-	}
-
-	#[test]
-	fn a_batch_that_never_held_anything_is_unapplied() {
-		let config = Config {
-			bind: LOCALHOST,
-			target: LOCALHOST,
-			seed: 0,
-			up: Profile::default(),
-			down: Profile::default(),
-		};
-		let setup = Setup {
-			up: batched(7, Duration::from_millis(160)),
-			..config.into()
-		};
-		let quiet = |packets| Stats {
-			up: Counters {
-				packets,
-				..Default::default()
-			},
-			..Default::default()
-		};
-
-		// (1/7)^2 is 2%: two datagrams through batches of seven prove nothing.
-		assert!(!unbatched(&setup, &quiet(2), 0));
-		// (1/7)^10 is 4e-9: ten datagrams a batch never held means no batch.
-		assert!(unbatched(&setup, &quiet(10), 0));
-		assert!(!unbatched(&setup, &quiet(10), 6));
-
-		// A delay the profile gave is not a batch holding anything.
-		let mut delayed = quiet(10);
-		delayed.up.delayed = 10;
-		assert!(unbatched(&setup, &delayed, 0));
-	}
-
-	/// How long after `at` each of `sizes` leaves one link, fed at the same instant.
-	fn owed(link: &mut Link, at: Instant, sizes: &[usize]) -> Vec<Duration> {
-		let tally = Tally::default();
-		sizes
-			.iter()
-			.map(|&size| link.treat(at, size, &tally).expect("dropped").0 - at)
-			.collect()
-	}
-
-	fn stepped(steps: Vec<Step>) -> Options {
-		Options {
-			steps,
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn each_step_applies_at_its_own_time() {
-		let ms = Duration::from_millis;
-		let profile = Profile {
-			delay: ms(5),
-			..Default::default()
-		};
-		let options = stepped(vec![
-			Step {
-				at: ms(100),
-				delay: Some(ms(60)),
-				..Default::default()
-			},
-			Step {
-				at: ms(200),
-				delay: Some(ms(5)),
-				..Default::default()
-			},
-		]);
-		let (queue, _) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&profile, &options, 7, 0, start, queue);
-
-		assert_eq!(owed(&mut link, start, &[16]), [ms(5)]);
-		assert_eq!(owed(&mut link, start.saturating_add(ms(100)), &[16]), [ms(60)]);
-		// The step back restores what the run opened with.
-		assert_eq!(owed(&mut link, start.saturating_add(ms(200)), &[16]), [ms(5)]);
-	}
-
-	#[test]
-	fn a_loss_step_turns_the_loss_on_and_off_again() {
-		let secs = Duration::from_secs;
-		let options = stepped(vec![
-			Step {
-				at: secs(30),
-				loss: Some(1.0),
-				..Default::default()
-			},
-			Step {
-				at: secs(60),
-				loss: Some(0.0),
-				..Default::default()
-			},
-		]);
-		let (queue, _) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&Profile::default(), &options, 7, 0, start, queue);
-		let tally = Tally::default();
-		let mut lost = |at: Instant| (0..100).filter(|_| link.treat(at, 16, &tally).is_none()).count();
-
-		assert_eq!(lost(start), 0, "the profile opens clean");
-		assert_eq!(lost(start.saturating_add(secs(30))), 100, "the step lost nothing");
-		assert_eq!(lost(start.saturating_add(secs(60))), 0, "the step back never cleared");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_step_gets_worse_part_way_through() {
-		let ms = Duration::from_millis;
-		let (shaper, client) = shaped(|config| Setup {
-			up: stepped(vec![Step {
-				at: ms(150),
-				delay: Some(ms(60)),
-				..Default::default()
-			}]),
-			..Config {
-				up: Profile {
-					delay: ms(5),
-					..Default::default()
-				},
-				..config
-			}
-			.into()
-		})
-		.await;
-
-		let (sent, got) = paced(&client, 40, ms(10)).await;
-		assert_eq!(got.len(), 40);
-		let median = |range: std::ops::Range<usize>| {
-			let mut latency: Vec<Duration> = got[range].iter().map(|&(id, at)| at - sent[id as usize]).collect();
-			latency.sort();
-			latency[latency.len() / 2]
-		};
-
-		// The first ten leave well inside the first 150ms, the last fifteen well after.
-		let (before, after) = (median(0..10), median(25..40));
-		assert!(
-			after > before + ms(30),
-			"median latency went from {before:?} to {after:?}"
-		);
-		shaper.verify().unwrap();
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_step_the_run_never_reached_is_unapplied() {
-		let (shaper, client) = shaped(|config| Setup {
-			down: stepped(vec![Step {
-				at: Duration::from_secs(60),
-				delay: Some(Duration::from_millis(60)),
-				..Default::default()
-			}]),
-			..config.into()
-		})
-		.await;
-		assert_eq!(round_trip(&client, 10).await, (0..10).collect::<Vec<_>>());
-
-		let err = shaper.verify().expect_err("a run that ended before its step passed");
-		assert!(format!("{err:#}").contains("the down step at 60s"), "{err:#}");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_step_no_datagram_saw_is_unapplied() {
-		let ms = Duration::from_millis;
-		let (shaper, client) = shaped(|config| Setup {
-			up: stepped(vec![
-				Step {
-					at: ms(100),
-					delay: Some(ms(60)),
-					..Default::default()
-				},
-				Step {
-					at: ms(200),
-					delay: Some(ms(5)),
-					..Default::default()
-				},
-			]),
-			..Config {
-				up: Profile {
-					delay: ms(5),
-					..Default::default()
-				},
-				..config
-			}
-			.into()
-		})
-		.await;
-
-		// One datagram before the first step and one after the second, so the
-		// 60ms phase passes with nothing in it.
-		let mut buf = [0u8; 4];
-		client.send(&0u32.to_be_bytes()).await.unwrap();
-		client.recv(&mut buf).await.unwrap();
-		kio::clock::sleep(ms(250)).await;
-		client.send(&1u32.to_be_bytes()).await.unwrap();
-		client.recv(&mut buf).await.unwrap();
-
-		let err = shaper.verify().expect_err("a run that skipped a step passed");
-		let err = format!("{err:#}");
-		assert!(err.contains("the up step at 100ms"), "{err}");
-		assert!(!err.contains("the up step at 200ms"), "{err}");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_profile_no_datagram_saw_before_its_step_is_unapplied() {
-		let ms = Duration::from_millis;
-		let (shaper, client) = shaped(|config| Setup {
-			up: stepped(vec![Step {
-				at: ms(100),
-				delay: Some(ms(60)),
-				..Default::default()
-			}]),
-			..Config {
-				up: Profile {
-					delay: ms(5),
-					..Default::default()
-				},
-				..config
-			}
-			.into()
-		})
-		.await;
-
-		// The first datagram comes after the step, so the 5ms phase passes with nothing in it.
-		kio::clock::sleep(ms(250)).await;
-		let mut buf = [0u8; 4];
-		client.send(&0u32.to_be_bytes()).await.unwrap();
-		client.recv(&mut buf).await.unwrap();
-
-		let err = shaper.verify().expect_err("a run that started after its step passed");
-		let err = format!("{err:#}");
-		assert!(err.contains("the up profile before its step at 100ms"), "{err}");
-		assert!(!err.contains("the up step at"), "{err}");
-	}
-
-	#[test]
-	fn a_rate_step_keeps_the_order_and_serves_the_new_rate() {
-		let ms = Duration::from_millis;
-		let secs = Duration::from_secs;
-		// 1000 bytes take a second at the start and two after the step, and the
-		// burst lets three out at once.
-		let profile = Profile {
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 3000,
-				queue: secs(6),
-			}),
-			..Default::default()
-		};
-		let options = stepped(vec![Step {
-			at: ms(500),
-			bits_per_second: Some(4000),
-			..Default::default()
-		}]);
-		let (queue, _) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&profile, &options, 7, 0, start, queue);
-		let tally = Tally::default();
-		let mut leave = |at: Duration| {
-			link.treat(start.saturating_add(at), 1000, &tally)
-				.map(|(at, _)| at - start)
-		};
-
-		let queued: Vec<_> = (0..6).map(|_| leave(Duration::ZERO).unwrap()).collect();
-		assert_eq!(queued, [secs(0), secs(0), secs(0), secs(1), secs(2), secs(3)]);
-
-		// The bucket is empty once the last queued datagram leaves at 3s, so the
-		// next refills at the new rate behind it rather than inside the old burst.
-		assert_eq!(leave(ms(500)), Some(secs(5)));
-		assert_eq!(leave(ms(500)), None, "a 6.5s wait fit the 6s queue");
-		assert_eq!(leave(secs(2)), Some(secs(7)));
-		assert_eq!(tally.overflowed.load(Ordering::Relaxed), 1);
-	}
-
-	#[test]
-	fn a_rate_step_up_never_overtakes_the_queue() {
-		let ms = Duration::from_millis;
-		let secs = Duration::from_secs;
-		let profile = Profile {
-			rate: Some(Rate {
-				bits_per_second: 8000,
-				burst: 1000,
-				queue: secs(10),
-			}),
-			..Default::default()
-		};
-		let options = stepped(vec![Step {
-			at: ms(500),
-			bits_per_second: Some(16000),
-			..Default::default()
-		}]);
-		let (queue, _) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&profile, &options, 7, 0, start, queue);
-
-		assert_eq!(owed(&mut link, start, &[1000; 3]), [secs(0), secs(1), secs(2)]);
-		// Behind the one leaving at 2s, then half a second apart at the new rate.
-		let after = start.saturating_add(ms(500));
-		let owed = owed(&mut link, after, &[1000; 2]);
-		assert_eq!(owed, [ms(2000), ms(2500)]);
-	}
-
-	#[test]
-	fn a_step_past_the_clock_never_applies() {
-		let options = stepped(vec![Step {
-			at: Duration::MAX,
-			delay: Some(Duration::from_millis(60)),
-			..Default::default()
-		}]);
-		let (queue, _) = mpsc::unbounded_channel();
-		let start = Instant::now();
-		let mut link = Link::new(&Profile::default(), &options, 7, 0, start, queue);
-		assert_eq!(
-			owed(&mut link, start.saturating_add(Duration::from_secs(1)), &[16]),
-			[Duration::ZERO]
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn steps_that_would_be_skipped_or_do_nothing_are_refused() {
-		let refused = |steps: Vec<Step>, why: &'static str| async move {
-			let config = Config {
-				bind: LOCALHOST,
-				target: LOCALHOST,
-				seed: 0,
-				up: Profile {
-					delay: Duration::from_millis(20),
-					..Default::default()
-				},
-				down: Profile::default(),
-			};
-			let err = Shaper::bind(Setup {
-				down: stepped(steps),
-				..config.into()
-			})
-			.await
-			.err()
-			.unwrap_or_else(|| panic!("accepted steps where {why}"));
-			assert!(format!("{err:#}").contains(why), "{err:#}");
-		};
-		let at = |secs| Step {
-			at: Duration::from_secs(secs),
-			loss: Some(0.1),
-			..Default::default()
-		};
-
-		refused(vec![at(60), at(30)], "steps go in order").await;
-		refused(vec![at(0)], "a step at zero").await;
-		refused(
-			vec![Step {
-				at: Duration::from_secs(30),
-				..Default::default()
-			}],
-			"changes nothing",
-		)
-		.await;
-		// Restating the value already in force changes nothing either.
-		refused(
-			vec![
-				at(30),
-				Step {
-					at: Duration::from_secs(60),
-					loss: Some(0.1),
-					..Default::default()
-				},
-			],
-			"the step at 60s changes nothing",
-		)
-		.await;
-		// The down direction has no rate limit for a step to change.
-		refused(
-			vec![Step {
-				at: Duration::from_secs(30),
-				bits_per_second: Some(1_000_000),
-				..Default::default()
-			}],
-			"a rate limit the direction does not have",
-		)
-		.await;
-		// Uniform jitter past the delay, reached by a step rather than at the start.
-		refused(
-			vec![Step {
-				at: Duration::from_secs(30),
-				jitter: Some(Duration::from_millis(10)),
-				..Default::default()
-			}],
-			"exceeds delay",
-		)
-		.await;
-	}
-}
+mod tests;

@@ -3,12 +3,14 @@ use hang::catalog::{AudioConfig, Container, VideoConfig};
 use moq_net::Timestamp;
 use mp4_atom::{Atom, DecodeMaybe, Encode, Moof, Moov, Trak};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use super::{Error, Kind, edit::Edit, sample};
 use crate::Result;
 use crate::catalog::Estimator;
 use crate::container::isobmff::Captioned;
-use crate::container::producer::{Streamed, finish_group};
+use crate::container::producer::{Streamed, finish_group, lost};
+use crate::container::rotation::Shared;
 
 /// Imports fragmented MP4 (fMP4/CMAF) into a MoQ broadcast.
 ///
@@ -57,6 +59,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	audio_lang: Option<String>,
 	audio_label: Option<String>,
+	/// The least jitter each video and audio track declares.
+	jitter: Option<Duration>,
 
 	// Republish each fragment whole as CMAF instead of unwrapping its samples.
 	cmaf: bool,
@@ -103,20 +107,34 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	deferred: Deferred,
 }
 
-/// The catalog entry for one passthrough track, whichever section it lives in.
-///
-/// Both arms own the private catalog entry, so publishing what the estimator measured and retiring
-/// the entry on drop is the same code either way.
+/// The catalog entry for one passthrough track, whichever section it lives in, retired on drop.
 enum Rendition<E: crate::catalog::hang::CatalogExt> {
 	Video(crate::catalog::VideoTrack<E>),
 	Audio(crate::catalog::AudioTrack<E>),
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Rendition<E> {
-	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()> {
+	fn raise_jitter(&mut self, jitter: Duration) -> crate::Result<()> {
 		match self {
-			Self::Video(rendition) => rendition.estimate(reading),
-			Self::Audio(rendition) => rendition.estimate(reading),
+			Self::Video(rendition) => rendition.raise_jitter(jitter),
+			Self::Audio(rendition) => rendition.raise_jitter(jitter),
+		}
+	}
+
+	/// Note where the track's media is; see [`crate::catalog::Change`].
+	fn mark(&mut self, change: crate::catalog::Change) {
+		match self {
+			Self::Video(rendition) => rendition.mark(change),
+			Self::Audio(rendition) => rendition.mark(change),
+		}
+	}
+
+	/// Take what the track measured toward an initial catalog waiting for it.
+	fn measure(&mut self, estimator: &Estimator, ended: bool) {
+		match self {
+			Self::Video(rendition) if rendition.measuring() => rendition.measure(estimator.measurement(ended)),
+			Self::Audio(rendition) if rendition.measuring() => rendition.measure(estimator.measurement(ended)),
+			_ => {}
 		}
 	}
 }
@@ -173,7 +191,7 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 
 /// A track republishing its source fragments whole, writing groups by hand.
 struct Passthrough<E: crate::catalog::hang::CatalogExt> {
-	/// The catalog entry, which owns the published bitrate and jitter and removes itself on drop.
+	/// The catalog entry, which removes itself on drop.
 	rendition: Rendition<E>,
 
 	track: moq_net::track::Producer,
@@ -184,8 +202,8 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	// `container::Producer`), so it reports what its estimator measured itself.
 	member: Option<crate::catalog::interval::Member>,
 
-	// Measures the track's catalog jitter and bitrate from the fragments; the descriptor's own
-	// bitrate, when it declares one, still wins over what this measures.
+	// Measures the track's bitrate, for its bandwidth claim, and its join interval from the
+	// fragments.
 	estimator: Estimator,
 
 	/// Peak-hold claim on the connection allocator. Passthrough writes groups by
@@ -215,6 +233,9 @@ enum Group {
 		group: moq_net::group::Producer,
 		end: Option<Timestamp>,
 	},
+	/// The cache took the group back while a fragment was streaming into it. The fragments that
+	/// continue it are dropped, until one opens the next group.
+	Lost,
 }
 
 /// Where the fragments planned so far leave the track, even before their bytes arrive.
@@ -236,18 +257,20 @@ struct Plan {
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
-	fn publish_estimate(&mut self) -> crate::Result<()> {
-		let reading = self.estimator.reading();
-		self.claim.update(&self.track.demand(), reading.estimate.bitrate);
+	/// Claim the measured bitrate, and report the longest group into the join interval and every
+	/// estimate into an initial catalog waiting for them.
+	fn report(&mut self) {
+		self.claim
+			.update(&self.track.demand(), self.estimator.estimate().bitrate);
 		if let Some(member) = self.member.as_mut() {
-			member.report(reading.interval);
+			member.report(self.estimator.interval());
 		}
-		self.rendition.estimate(reading)
+		self.rendition.measure(&self.estimator, false);
 	}
 
 	/// Stop appending to this group and wait to see where its successor starts.
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
-		self.cut_estimate(end)?;
+		self.cut_estimate(end);
 		self.plan.open = false;
 		self.seal();
 		Ok(())
@@ -263,10 +286,11 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 
 	/// A rejoin can leave a partial group, so only an earlier cut can attest it was whole.
 	fn rejoin(&mut self) -> crate::Result<()> {
-		self.cut_estimate(None)?;
+		self.cut_estimate(None);
 		self.plan.open = false;
 		self.group = match std::mem::take(&mut self.group) {
 			Group::Open { group, .. } => {
+				#[expect(deprecated, reason = "a group cut short by a rejoin has no known end")]
 				group.finish()?;
 				Group::Empty
 			}
@@ -275,9 +299,9 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		Ok(())
 	}
 
-	fn cut_estimate(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
+	fn cut_estimate(&mut self, end: Option<Timestamp>) {
 		self.estimator.cut(end);
-		self.publish_estimate()
+		self.report();
 	}
 
 	fn abort_writing(&mut self) {
@@ -294,12 +318,12 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	fn finish(&mut self) -> crate::Result<()> {
 		self.abort_writing();
 		let result: crate::Result<()> = (|| {
-			self.cut_estimate(None)?;
+			self.cut_estimate(None);
 			match std::mem::take(&mut self.group) {
 				Group::Open { group, end } | Group::Closed { group, end } => {
 					finish_group(group, end, None)?;
 				}
-				Group::Empty => {}
+				Group::Empty | Group::Lost => {}
 				Group::Writing { .. } => unreachable!("aborted incomplete fragment"),
 			}
 			// The importer keeps its own clone, whose appends the end refuses.
@@ -315,6 +339,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		if let Some(mut member) = self.member.take() {
 			member.finish(self.estimator.partial_interval());
 		}
+		self.rendition.measure(&self.estimator, true);
 		// The importer may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
 		Ok(())
@@ -327,9 +352,9 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			Group::Closed { group, end } => {
 				let _ = finish_group(group, end, None);
 			}
-			Group::Open { group, .. } => group.abort(),
+			Group::Open { group, .. } => drop(group),
 			Group::Writing { frame, .. } => frame.abort(),
-			Group::Empty => {}
+			Group::Empty | Group::Lost => {}
 		}
 	}
 
@@ -398,6 +423,16 @@ struct Run {
 }
 
 impl Run {
+	/// How late the fragment's earliest sample is, having waited for every other to be muxed: the
+	/// media it spans. `None` for a lone sample, which waited for nothing.
+	fn jitter(&self) -> Result<Option<Duration>> {
+		if self.samples.len() < 2 {
+			return Ok(None);
+		}
+		let span: Duration = self.end.checked_sub(self.earliest)?.try_into()?;
+		Ok((!span.is_zero()).then_some(span))
+	}
+
 	/// After both trims, use the same durations for the written trun and the content end.
 	fn normalize(&mut self, scale: moq_net::Timescale, cadence: Option<Timestamp>) -> Result<Option<Timestamp>> {
 		// The resolver requires every duration before the final sample, so the source reach
@@ -439,6 +474,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			select: None,
 			audio_lang: None,
 			audio_label: None,
+			jitter: None,
 			cmaf: false,
 			tracks: HashMap::default(),
 			text: HashMap::default(),
@@ -519,6 +555,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if !label.trim().is_empty() {
 			self.audio_label = Some(label);
 		}
+		self
+	}
+
+	/// Declare at least `jitter` on every video and audio track, for a source handed over in larger
+	/// batches than its fragments say, such as HLS segments read whole. A first fragment that spans
+	/// longer still raises it.
+	pub fn with_jitter(mut self, jitter: Duration) -> Self {
+		self.jitter = Some(jitter).filter(|jitter| !jitter.is_zero());
 		self
 	}
 
@@ -731,6 +775,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Only `finish()` releases the reservation before a moov, since a fragment needs one.
 		let reserved = self.initial_reservation.clone().ok_or(crate::Error::Finished)?;
 
+		// The rotation goes first, so no catalog lists a track without it.
+		if self.selects(&Kind::Video) {
+			let video = moov.trak.iter().filter(|trak| trak.mdia.hdlr.handler == b"vide".into());
+			Shared::from_traks(video)?.publish(&mut self.catalog)?;
+		}
+
 		for trak in &moov.trak {
 			let track_id = trak.tkhd.track_id;
 			let handler = &trak.mdia.hdlr.handler;
@@ -822,8 +872,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Join the broadcast's join interval, measured: an fMP4 declares no GOP.
 		let member = Some(self.catalog.join(None));
 
-		// Whatever the descriptor declared (a bitrate) is authoritative; the rest is filled by
-		// `estimate` as fragments arrive.
+		// Only what the descriptor declares (a bitrate) reaches the catalog.
 		let rendition = match kind {
 			Kind::Video => {
 				let config = self.init_video(trak, moov)?;
@@ -972,7 +1021,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn init_video(&mut self, trak: &Trak, moov: &Moov) -> Result<VideoConfig> {
 		let container = self.container(trak, moov)?;
-		super::config::video(super::config::sample_entry(trak)?, container)
+		let mut config = super::config::video(super::config::sample_entry(trak)?, container)?;
+		config.jitter = config.jitter.max(self.jitter);
+		Ok(config)
 	}
 
 	fn init_audio(&mut self, trak: &Trak, moov: &Moov) -> Result<AudioConfig> {
@@ -980,6 +1031,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let mut config = super::config::audio(trak, container)?;
 		config.lang = self.audio_lang.clone().or(config.lang);
 		config.label = self.audio_label.clone().or(config.label);
+		config.jitter = config.jitter.max(self.jitter);
 		Ok(config)
 	}
 
@@ -1168,6 +1220,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		mdat.chunks
 			.make_contiguous()
 			.sort_unstable_by_key(|chunk| chunk.range.start);
+		for pending in &mdat.tracks {
+			let Some(jitter) = pending.run.jitter()? else {
+				continue;
+			};
+			let track = self.tracks.get_mut(&pending.id).expect("planned media track");
+			media!(&mut track.output, producer => producer.reorder(jitter), output => output.estimator.burst(jitter));
+			// The catalog is static: only the fragment it waited for declares the source's cadence.
+			if self.initial_reservation.is_some() {
+				media!(&mut track.output, producer => producer.raise_jitter(jitter)?, output => output.rendition.raise_jitter(jitter)?);
+			}
+		}
 		if anchored {
 			self.initial_reservation = None;
 		}
@@ -1249,10 +1312,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							if complete {
 								media!(output, producer => {
 									producer.commit(pending.writer.take().expect("opened writer"))?;
-									if last {
-										let span = pending.run.end.checked_sub(pending.run.earliest)?;
-										producer.burst(span.try_into()?)?;
-									}
 								}, _ => unreachable!());
 							}
 						}
@@ -1725,6 +1784,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			plan.newest
 				.map_or(latest, |newest| crate::container::later(newest, latest)),
 		);
+		self.rendition.mark(crate::catalog::Change::Past(latest));
 		Ok(Some(land))
 	}
 
@@ -1749,13 +1809,14 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 					Group::Closed { group, end } => {
 						finish_group(group, end, Some(next))?;
 					}
-					Group::Empty => {}
+					Group::Empty | Group::Lost => {}
 					// The resolver keeps a track's samples disjoint and in byte order across its
 					// trafs, so its previous fragment completed before this one starts.
 					Group::Open { .. } | Group::Writing { .. } => unreachable!("sealed, and fragments write in order"),
 				}
 				self.estimator.cut(Some(timestamp));
 			}
+			Land::Continues if matches!(self.group, Group::Lost) => {}
 			Land::Continues => {
 				if !matches!(self.group, Group::Open { .. }) {
 					return Err(Error::NoKeyframe.into());
@@ -1772,10 +1833,13 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	}
 
 	fn write(&mut self, data: &[u8]) -> Result<()> {
-		let Group::Writing { frame, .. } = &mut self.group else {
-			unreachable!("opened fragment")
-		};
-		frame.write(data)?;
+		match &mut self.group {
+			// Before the write, so a lost fragment stops buffering bytes nobody can read.
+			Group::Writing { frame, .. } if lost(frame) => self.group = Group::Lost,
+			Group::Writing { frame, .. } => frame.write(data)?,
+			Group::Lost => {}
+			_ => unreachable!("opened fragment"),
+		}
 		Ok(())
 	}
 
@@ -1783,12 +1847,20 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		let run = &pending.run;
 		let timestamp = pending.placement.offset.apply(run.earliest)?;
 		let end = pending.placement.offset.apply(run.end)?;
-		let burst = end.checked_sub(timestamp)?.try_into()?;
 
-		let Group::Writing { frame, end: exact } = std::mem::take(&mut self.group) else {
-			unreachable!("opened fragment");
+		let written = match std::mem::take(&mut self.group) {
+			Group::Writing { frame, .. } if frame.remaining() > 0 => return Err(moq_net::Error::WrongSize.into()),
+			// A whole frame is refused only once its group ended under it.
+			Group::Writing { frame, end } => frame.finish().ok().map(|group| (group, end)),
+			Group::Lost => None,
+			_ => unreachable!("opened fragment"),
 		};
-		let group = frame.finish()?;
+		let Some((group, exact)) = written else {
+			tracing::debug!(?timestamp, "the cache dropped the group being written");
+			self.group = Group::Lost;
+			self.sent.skip(run.samples.len() as u64);
+			return Ok(());
+		};
 		self.group = Group::Open { group, end: exact };
 
 		// Audio is always independently decodable; video counts the IDRs it carries.
@@ -1796,12 +1868,16 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			Kind::Video => run.samples.iter().filter(|sample| sample.sync).count() as u64,
 			Kind::Audio => 0,
 		};
-		self.estimator.write(timestamp, pending.size);
+		let frames = run
+			.samples
+			.iter()
+			.map(|sample| pending.placement.offset.apply(sample.timestamp));
+		self.estimator
+			.batch(timestamp, pending.size, frames.collect::<Result<Vec<_>>>()?);
 		let bytes = run.samples.iter().map(|sample| sample.range.len()).sum();
 		self.sent.add(run.samples.len() as u64, bytes, keyframes);
-		self.estimator.burst(burst);
 		self.estimator.reach(end);
-		self.publish_estimate()?;
+		self.report();
 		Ok(())
 	}
 }
@@ -1914,6 +1990,32 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			return Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof));
 		}
+		self.finish_tracks()
+	}
+
+	/// Finish at the last complete media while cooperatively stopping an import.
+	///
+	/// Complete groups are finished and every track ends cleanly. A group with a frame currently
+	/// streaming in `mdat` is aborted because a frame already opened on a live group stream cannot
+	/// be retracted, and any text cue still waiting for the next fragment's `tfdt` is discarded so
+	/// subtitle tracks finish cleanly. Unlike [`finish`](Self::finish), this intentionally accepts
+	/// an incomplete box or unread indexed samples.
+	pub fn finish_partial(mut self) -> Result<Finished<E>> {
+		self.input.check()?;
+		if let Some(Body::Media(mdat)) = &mut self.body {
+			mdat.abort(&mut self.tracks);
+		}
+		self.body = None;
+		self.buffer.clear();
+		self.moof = None;
+		self.moof_span = 0;
+		for track in self.text.values_mut() {
+			track.rejoin();
+		}
+		self.finish_tracks()
+	}
+
+	fn finish_tracks(mut self) -> Result<Finished<E>> {
 		self.buffer = BytesMut::new();
 		self.body = None;
 		self.deferred = Deferred::default();
@@ -2146,6 +2248,8 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 
 #[cfg(test)]
 mod tests {
+	mod jitter;
+
 	use super::*;
 
 	fn importer() -> Import {
@@ -2186,12 +2290,21 @@ mod tests {
 
 	/// An import of `count` copies of the test file's audio track, returning their ids.
 	fn initialized_tracks(passthrough: bool, count: u32) -> (Import, Vec<u32>, moq_net::cache::Pool) {
-		let _clock = crate::clock::mock();
-		use mp4_atom::Decode;
 		let mut info = moq_net::broadcast::Info::new();
 		info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024 * 1024));
 		let pool = info.pool.clone();
-		let mut broadcast = info.produce();
+		let (import, ids) = initialized_on(info.produce(), passthrough, count);
+		(import, ids, pool)
+	}
+
+	/// [`initialized_tracks`] into `broadcast`.
+	fn initialized_on(
+		mut broadcast: moq_net::broadcast::Producer,
+		passthrough: bool,
+		count: u32,
+	) -> (Import, Vec<u32>) {
+		let _clock = crate::clock::mock();
+		use mp4_atom::Decode;
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
 		let mut data = include_bytes!("test_data/bbb.mp4").as_slice();
@@ -2211,28 +2324,29 @@ mod tests {
 			}
 		}
 		import.init(moov).unwrap();
-		(import, ids, pool)
+		(import, ids)
 	}
 
-	/// Codec configs that fit a `moov` can still be more than a catalog carries together.
+	/// Codec configs that fit a `moov` can still be more than a catalog carries.
 	#[test]
 	fn codec_configs_over_the_catalog_limit_are_refused() {
 		use mp4_atom::Decode;
 		let mut data = include_bytes!("test_data/bbb.mp4").as_slice();
 		mp4_atom::Ftyp::decode(&mut data).unwrap();
 		let mut moov = Moov::decode(&mut data).unwrap();
-		let is_video = |trak: &mp4_atom::Trak| matches!(trak.mdia.minf.stbl.stsd.codecs[0], mp4_atom::Codec::Avc1(_));
-		let mut video = moov.trak.iter().find(|trak| is_video(trak)).unwrap().clone();
-		if let mp4_atom::Codec::Avc1(avc1) = &mut video.mdia.minf.stbl.stsd.codecs[0] {
-			avc1.avcc.picture_parameter_sets = vec![vec![0x68; 60_000]];
+		moov.trak.retain(|trak| trak.mdia.hdlr.handler.as_ref() == b"vide");
+		for codec in &mut moov.trak[0].mdia.minf.stbl.stsd.codecs {
+			if let mp4_atom::Codec::Avc1(avc1) = codec {
+				avc1.avcc.picture_parameter_sets = vec![vec![0x68; 60_000]];
+			}
 		}
-		moov.trak = (1..=9)
-			.map(|id| {
-				let mut trak = video.clone();
-				trak.tkhd.track_id = id;
-				trak
-			})
-			.collect();
+		// Each track keeps no more than it may, but nine are over 1 MiB as hex.
+		let id = moov.trak[0].tkhd.track_id;
+		for copy in 1..9 {
+			let mut trak = moov.trak[0].clone();
+			trak.tkhd.track_id = id + 100 * copy;
+			moov.trak.push(trak);
+		}
 		let err = importer().init(moov).unwrap_err();
 		assert!(
 			matches!(err, crate::Error::Hang(hang::Error::TooLarge(1048576))),
@@ -2297,7 +2411,7 @@ mod tests {
 
 	#[test]
 	fn backwards_ranges_fail_before_publishing() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);
 			let mut consumer = match &import.tracks[&id].output {
@@ -2610,6 +2724,49 @@ mod tests {
 		}
 	}
 
+	/// A fragment whose group the cache takes back while it streams in is discarded, and the
+	/// import carries on into the track's next group, as when one HLS rendition's write takes back
+	/// what another is still receiving.
+	#[tokio::test]
+	async fn a_fragment_survives_losing_its_group() {
+		const SIZE: usize = 10_000;
+		for passthrough in [false, true] {
+			let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+			let origin = origin.with_live_edges(Some(SIZE as u64));
+			let route = |path: &str| origin.route(path, moq_net::origin::RouteOptions::default()).unwrap();
+			let (lost, other) = (route("lost"), route("other"));
+			let (mut import, ids) = initialized_on(lost.broadcast().clone(), passthrough, 1);
+			let (mut writer, others) = initialized_on(other.broadcast().clone(), passthrough, 1);
+			let whole = |id: u32, at: u64, size: usize| {
+				let mut data = media_header(id, at, &[0], size as u32, Some(size));
+				data.resize(data.len() + size, 0xA5);
+				data
+			};
+
+			import
+				.decode(&media_header(ids[0], 0, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE / 2]).unwrap();
+			// Past the budget, which only the fragment still streaming in can pay.
+			writer.decode(&whole(others[0], 0, 2 * SIZE)).unwrap();
+			import.decode(&[0xA5; SIZE / 2]).unwrap();
+			// The next fragment continues a lost passthrough group, so the one after opens another.
+			import.decode(&whole(ids[0], 1024, 8)).unwrap();
+			import.cut().unwrap();
+			import.decode(&whole(ids[0], 2048, 8)).unwrap();
+
+			let name = media!(&import.tracks[&ids[0]].output, producer => producer.name().to_string(), output => {
+				output.track.name().to_string()
+			});
+			let track = lost.broadcast().consume().track(&name).unwrap();
+			let mut reader = track.subscribe(None).await.unwrap();
+			let mut group = reader.recv_group().await.unwrap().expect("the next group");
+			assert!(group.start > 0, "passthrough {passthrough}");
+			assert!(group.read_frame().await.unwrap().is_some(), "passthrough {passthrough}");
+			let _finished = import.finish().unwrap();
+		}
+	}
+
 	#[test]
 	fn media_is_owned_by_the_output_before_mdat_finishes() {
 		const SIZE: usize = 64 * 1024;
@@ -2657,7 +2814,7 @@ mod tests {
 	fn replay(output: &Output<()>) -> moq_net::track::Subscriber {
 		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_secs(30)),
+				min: None,
 				max: Some(std::time::Duration::from_secs(30)),
 			},
 		)
@@ -2681,7 +2838,7 @@ mod tests {
 
 	#[test]
 	fn a_passthrough_group_ends_at_its_last_sample_across_a_pause() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let (mut import, id, _) = initialized(true);
 		let mut consumer = replay(&import.tracks[&id].output);
@@ -2703,7 +2860,7 @@ mod tests {
 
 	#[test]
 	fn a_drop_preserves_a_cut_passthrough_group_even_after_planning_its_successor() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		for successor in [None, Some(2_000)] {
 			let (mut import, id, _) = initialized(true);
@@ -2726,7 +2883,7 @@ mod tests {
 
 	#[test]
 	fn a_drop_fails_an_open_or_writing_passthrough_group() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		for bytes in [32, 64] {
 			let (mut import, id, _) = initialized(true);
@@ -2747,7 +2904,7 @@ mod tests {
 
 	#[test]
 	fn a_passthrough_group_with_an_unknown_duration_has_no_end() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let (mut import, id, _) = initialized(true);
 		let mut consumer = replay(&import.tracks[&id].output);
@@ -2764,7 +2921,7 @@ mod tests {
 
 	/// Each closed group's start and frame count, or `None` for a group that failed.
 	fn groups(consumer: &mut moq_net::track::Subscriber) -> Vec<(u64, Option<usize>)> {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let mut groups = Vec::new();
 		while let Some(mut group) = consumer.recv_group().now_or_never().and_then(|r| r.ok().flatten()) {
 			let mut frames = Some(0);
@@ -2968,14 +3125,45 @@ mod tests {
 			import.decode(&[0xA5; SIZE / 2]).unwrap();
 			assert!(matches!(import.finish(), Err(crate::Error::Mp4(_))));
 			assert_eq!(groups(&mut consumer), [(0, Some(2))], "passthrough: {passthrough}");
-			use futures::FutureExt;
+			use futures_util::FutureExt;
 			assert!(matches!(consumer.recv_group().now_or_never(), Some(Err(_))));
 		}
 	}
 
 	#[test]
+	fn a_partial_finish_aborts_only_the_open_fragment_and_ends_the_track() {
+		const SIZE: usize = 64;
+		for passthrough in [false, true] {
+			let (mut import, id, _) = initialized(passthrough);
+			let mut consumer = replay(&import.tracks[&id].output);
+			import
+				.decode(&media_header(id, 0, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE]).unwrap();
+			import
+				.decode(&media_header(id, 4_410, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE]).unwrap();
+			import
+				.decode(&media_header(id, 5_512, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE / 2]).unwrap();
+			let _finished = import.finish_partial().unwrap();
+			use futures_util::FutureExt;
+			loop {
+				match consumer.recv_group().now_or_never() {
+					Some(Ok(Some(group))) => assert!(group.end().is_some()),
+					Some(Ok(None)) => break,
+					Some(Err(err)) => panic!("partial finish left an unfinished group: {err:?}"),
+					None => break,
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn refused_fragment_leaves_the_track_unfinished() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		const SIZE: usize = 64;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);

@@ -75,6 +75,11 @@ class GroupProducer:
         """Close this group cleanly, marking it complete for subscribers.
 
         The handle remains so :meth:`abort` can still run.
+
+        .. deprecated:: 0.22
+           Use :meth:`finish_at`, which declares where the group ends: its key plus one on a
+           scale-less track, else the next group's start, or its last frame's timestamp if it is the
+           track's last group. Closing an earlier group there makes later time seeks pass it by.
         """
         self._inner.finish()
 
@@ -98,8 +103,11 @@ class GroupProducer:
     def skip(self) -> None:
         """Give up this group for good: it will never be produced.
 
-        Its readers end with a skip, and creating it again fails. Raises ``moq.Error.Closed`` once
-        the group finished, since it was produced after all.
+        Its readers end with a skip, and creating it again fails while fresh Max Age and the bounded
+        retired skip history retain the verdict. Once both indexes forget it, an old group may be
+        admitted again. Keep a sufficiently long history handler authoritative for retired read
+        verdicts and preserve skipped keys across replay. Raises ``moq.Error.Closed`` once the group
+        finished, since it was produced after all.
         """
         self._inner.skip()
 
@@ -168,7 +176,7 @@ class TrackProducer:
         return TrackRequests(self._inner.requests())
 
     def append_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
-        """Start the next group with its first frame; write more frames into it, then finish().
+        """Start the next group with its first frame; write more frames into it, then finish_at().
 
         The group starts at the frame's ``timestamp``, converted to the track's timescale; on a
         scale-less track it is :meth:`Timestamp.unscaled` at the group's key. A start at or
@@ -181,6 +189,9 @@ class TrackProducer:
 
         The group starts at the frame's time; on a scale-less track the timestamp is
         :meth:`Timestamp.unscaled` at the new group's key instead.
+
+        .. deprecated:: 0.22
+           Use :meth:`append_group` and :meth:`GroupProducer.finish_at`.
         """
         self._inner.write_frame(Frame(payload, timestamp)._ffi())
 
@@ -401,9 +412,12 @@ class TrackRequests(_Stream[Fill]):
     def skip_groups(self, start: int, end: int) -> None:
         """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
 
-        Below the newest group or not: readers move past them. A skip is final: creating a group
-        there then fails, while a group already finished keeps what it is and one still being
-        written ends skipped.
+        Below the newest group or not: readers move past them. A fresh skip is protected through
+        the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both
+        indexes forget it, creating a group there may succeed again. A group already finished
+        keeps what it is and one still being written ends skipped. Keep a sufficiently long
+        history handler authoritative for retired read verdicts and preserve skipped keys across
+        replay.
         """
         self._inner.skip_groups(start, end)
 

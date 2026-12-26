@@ -144,7 +144,7 @@ impl KeySet {
 	}
 
 	pub(crate) fn key(&self, token: &str) -> crate::Result<Arc<Key>> {
-		let header = jsonwebtoken::decode_header(token)?;
+		let header = crate::key::header(token)?;
 		match header.kid {
 			Some(kid) => self
 				.find(kid.as_str())
@@ -179,8 +179,7 @@ mod tests {
 			subscribe: prefixes(&["test-sub"]).into(),
 			expires: Some(kio::clock::wall() + Duration::from_secs(3600)),
 			issued: Some(kio::clock::wall()),
-			not_before: None,
-			id: None,
+			..Default::default()
 		}
 	}
 

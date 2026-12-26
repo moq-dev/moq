@@ -4,6 +4,7 @@ import type * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { type Getter, Signal } from "@moq/signals";
 import type { Slot } from "./publication.ts";
+import type { Capture } from "./video/capture.ts";
 
 /** The media kind of a rendition, selecting its catalog section (`video`, `audio`, or `text`). */
 export type Kind = "video" | "audio" | "text";
@@ -72,6 +73,9 @@ export class Rendition<Config> {
 	 * so a config setting either is refused.
 	 */
 	readonly config = new Signal<Config | undefined>(undefined);
+
+	/** @internal The enabled device supplying stills for this video rendition. */
+	capture?: Getter<Capture | undefined>;
 
 	/**
 	 * The time between join points the producer holds to, the longest a video or audio rendition's

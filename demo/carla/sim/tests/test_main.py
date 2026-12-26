@@ -55,8 +55,15 @@ def test_log_level_configures_python_and_rust(monkeypatch: pytest.MonkeyPatch) -
 
 def test_bridge_socket_defaults_to_where_the_server_puts_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CARLA_BRIDGE_SOCKET", raising=False)
+    monkeypatch.delenv("CARLA_BRIDGE_DIR", raising=False)
+    # A dev shell sets TMPDIR, which server.sh ignores.
+    monkeypatch.setenv("TMPDIR", "/nix-shell")
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    assert parse_args(["--url", "x"]).bridge_socket == "/tmp/carla-bridge/bridge.sock"
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
     assert parse_args(["--url", "x"]).bridge_socket == "/run/user/1000/carla-bridge/bridge.sock"
+    monkeypatch.setenv("CARLA_BRIDGE_DIR", "/srv/bridge")
+    assert parse_args(["--url", "x"]).bridge_socket == "/srv/bridge/bridge.sock"
     monkeypatch.setenv("CARLA_BRIDGE_SOCKET", "/elsewhere.sock")
     assert parse_args(["--url", "x"]).bridge_socket == "/elsewhere.sock"
 

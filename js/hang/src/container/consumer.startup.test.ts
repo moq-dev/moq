@@ -4,20 +4,19 @@ import { Manual } from "@moq/clock/test";
 import { type Group, Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
 import { within } from "../subscription.test-util.ts";
-import { Consumer, type Read } from "./consumer.ts";
+import { Consumer, type Delay, type Read, subscription } from "./consumer.ts";
 import { encodeFrame, Format } from "./legacy.ts";
 
 // A consumer at `maxDelay` on a local track, which owes no missing group until a fill handler opens.
-function setup(maxDelay = 100) {
+function setup(max: number | Delay = 100) {
+	const delay = typeof max === "number" ? { min: null, max: Duration.millis(max) } : max;
+	const asked = typeof max === "number" ? within(Duration.millis(max)) : subscription(max);
 	const clock = new Manual();
 	const installed = clock.install();
 	// Drain the in-memory readers and their continuations without moving time.
 	const flush = () => clock.advance(Duration.ZERO);
 	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
-	const consumer = new Consumer(track.subscribe(within(Duration.millis(maxDelay))), {
-		format: new Format("video"),
-		delay: { min: null, max: Duration.millis(maxDelay) },
-	});
+	const consumer = new Consumer(track.subscribe(asked), { format: new Format("video"), delay });
 	const results: Read[] = [];
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const reading = (async () => {
@@ -150,4 +149,72 @@ test.each([false, true])("Consumer still waits for a gap after media (playhead r
 	// The bridge closes the hole, so nothing reads as a gap.
 	expect(items(results)).toEqual(["16@0", ...(reset ? ["end 17@0"] : []), `${sequence - 1n}@0`, `${sequence}@50000`]);
 	expect(warn).not.toHaveBeenCalled();
+});
+
+// A group superseded before anything of it was read may expire on its way, so it is held until all of it
+// is here, whether its successor is held or only named as the largest. Pairs Rust's
+// `a_join_starts_within_its_budget`.
+for (const held of [true, false]) {
+	for (const evicted of [true, false]) {
+		test(`a superseded first group is read whole or not at all (successor held: ${held}, evicted: ${evicted})`, async () => {
+			const { track, results, warn, flush } = setup(500);
+			const requests = track.requests();
+			const first = hooks.createEmpty(track, 0n);
+			write(first, 0);
+			const next = hooks.createEmpty(track, 200_000n);
+			write(next, 200_000);
+			next.finish();
+			// The hole between them keeps the successor from the reader until it is settled.
+			const settle = () => requests.skipGroups(1n, 200_000n);
+			if (held) settle();
+			await flush();
+			expect(items(results)).toEqual([]);
+
+			if (evicted) hooks.abortGroup(first, new NetError.Stream(StreamCode.Old));
+			else first.finish();
+			if (!held) settle();
+			await flush();
+			expect(items(results)).toEqual([...(evicted ? [] : ["0@0"]), "200000@200000"]);
+			expect(warn).not.toHaveBeenCalled();
+		});
+	}
+}
+
+// Pairs Rust's `a_join_reaches_back_by_its_min_delay_and_warmup`.
+for (const max of [Duration.secs(10), null]) {
+	test(`a group older than the min waits for the one covering it (max: ${max?.asMillis()})`, async () => {
+		const { track, results, flush } = setup({ min: Duration.millis(150), max });
+		const requests = track.requests();
+		for (const at of [0, 500_000, 700_000]) {
+			const group = hooks.createEmpty(track, BigInt(at));
+			write(group, at);
+			group.finish();
+		}
+		await flush();
+		expect(items(results)).toEqual([]);
+		requests.skipGroups(1n, 500_000n);
+		requests.skipGroups(500_001n, 700_000n);
+		await flush();
+		expect(items(results)).toEqual(["500000@500000", "700000@700000"]);
+	});
+}
+
+test("a first group nothing superseded is read at once", async () => {
+	const { track, results, flush } = setup(500);
+	write(hooks.createEmpty(track, 0n), 0);
+	await flush();
+	expect(items(results)).toEqual(["0@0"]);
+});
+
+test("the reader's place settles once it reads past the live edge it joined at", async () => {
+	const { track, consumer, flush } = setup(500);
+	const joined = hooks.createEmpty(track, 0n);
+	expect(consumer.place.peek()).toBeUndefined();
+	write(joined, 0);
+	await flush();
+	expect(consumer.place.peek()).toEqual({ group: 0n, settled: false });
+	joined.finish();
+	write(hooks.createEmpty(track, 100_000n), 100_000);
+	await flush();
+	expect(consumer.place.peek()).toEqual({ group: 0n, settled: true });
 });

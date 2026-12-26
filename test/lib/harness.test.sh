@@ -112,3 +112,11 @@ echo "cross-shell port reservations passed"
     "$checkout/sh/demo/cert.sh" relay
     openssl verify -CAfile ca.pem -verify_hostname localhost relay.crt
 )
+
+# The throwaway relay certificate must not need a system OpenSSL config.
+(
+    cd "$scratch"
+    OPENSSL_CONF="$scratch/missing.cnf" "$lib/localhost-cert.sh" localhost.crt localhost.key
+    openssl verify -CAfile localhost.crt -verify_hostname localhost localhost.crt
+    openssl verify -CAfile localhost.crt -verify_ip 127.0.0.1 localhost.crt
+)

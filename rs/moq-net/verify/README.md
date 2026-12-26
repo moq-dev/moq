@@ -6,7 +6,7 @@ Each `.tla` header states its model and scope, each rule and `.cfg` comment says
 
 ## Subscription and session checks
 
-Run the Rust `kla` searches with the session driver enabled.
+Run the Rust `klaw` searches with the session driver enabled.
 
 ```sh
 quest gate just rs test -p moq-net --lib --features async -E 'test(accounting_model) | test(pressure_model) | test(fold_model) | test(shed_model) | test(relay_model) | test(tail_model) | test(announce_model) | test(lifecycle_model)'
@@ -22,7 +22,7 @@ Both credit models run in Rust. For receive credit, see [kuic's invariant checks
 Run the [send-credit checks](../src/transport/open/model.rs) with the async session driver enabled.
 
 ```sh
-quest gate nix develop --command just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
+quest gate just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
 ```
 
 The five `send_credit*` tests run the queue and cursor through exhaustive search and weakly
@@ -31,10 +31,40 @@ live and mixed-range configurations. The witnesses cover preemption, waiting, gi
 blocking behind a live stream.
 
 Keep `World::poll` in step with `TrackRun::poll_step` and `poll_track` in
-[the publisher](../src/lite/publisher.rs). Refresh ranks, skip the open for a rank change,
+[the publisher](../src/lite/publisher/run.rs). Refresh ranks, skip the open for a rank change,
 then check the cache before retrying. The model supplies the peer and cache. The driver
 tests cover the boundary, including wake delivery, registration, cancellation, listing
 streams under the lock and returning displaced groups unread.
+
+## Resumed reader
+
+One reader of a logical track, served across route switches, gets each group once, ends cleanly only when complete, and leaks no copies. Run it after changing switch boundaries, copy caps, backfill, copy retention, skips, or track-end ordering.
+
+```sh
+quest gate just rs test -p moq-net --lib --features async -E 'test(reader_model) | test(release_model) | test(resume_model)'
+quest gate just test resume-reader
+```
+
+- [`reader_model`](../src/model/resume/test/reader_model.rs) replays every order of deliveries, skips, ends, failures, evictions and switches on the real front, tracks and one persistent subscriber, in arrival and group order. Its header states each rule and what is left out. The first command searches each scope's first four events; the second searches the scopes whole, in about 4 hours of CPU, and Weekly release runs it. Two scopes are too large for that, so it searches a smaller bound of each and takes 200,000 random walks through the rest, from a fresh seed it prints: a skip over three routes, and three groups held across two switches. The latter last passed whole on 2026-12-25, over 12.1M states in 5 hours of CPU.
+- [`resume_model::history`](../src/model/resume_model/history.rs) covers what that model leaves out: ranges and bounds a reader edits as it goes, groups a route gives up or refuses, the drops reported for them, and expiry, across a switch. The oracle is one plain cursor on the track. The first command plays every history of two events, the second of five, in about an hour of CPU. Add a counterexample to the [cases](../../../vectors/resume-model/regressions.json) Rust and JS both replay.
+- `every_fault_breaks_its_rule` records what broken code would have: a drain lost to an eviction not asked of the serving route, a skip forgotten with the copy that told it, a group offered twice, and a replaced copy uncapped or capped late.
+- [`release_model`](../src/model/resume/test/release_model.rs) has the cache let go of a group past its max age: a reader holding it reads on, and a new one asks the serving route again.
+
+A new field the reader can observe belongs in `Seen`, the key histories merge on: one left out hides whatever follows from it.
+
+## Stale-copy recovery
+
+A copy's too-old (`OLD`) verdict ends a reader's group only when the reader's own request upstream would be answered the same. Run it after changing `Recover`, how a route's asked budgets or `OLD` drops are recorded, or how a fill lands.
+
+```sh
+quest gate just rs test -p moq-net --lib --features async -E 'test(stale_model) | test(judging_model)'
+```
+
+- [`stale_model`](../src/model/resume/test/stale_model.rs) replays every history of one group across two routes on the real tracks, fills and reader, for a reader no wider than any budget its route asked, a wider one, and a wider one whose live copy lacks its head. `AnswersAsUpstream` is the rule above, `AsksOnlyWhenWider` spends no request a verdict already answered, `BoundedRequests` asks the serving route alone and at most twice, and `NoStrandedRead` leaves no read waiting on nothing. Its header lists what is left out.
+- `every_fault_breaks_its_rule` records what broken code would have: verdicts that always or never stand, the last budget asked in place of the narrowest, and live deliveries passing for fills or the reverse.
+- [`judging_model`](../src/lite/subscriber/tests/judging_model.rs) drives a session's demand and checks that the copy records the narrowest live join ever asked, which `stale_model` takes as given.
+
+After adding an event or a field the reader can observe, add `.max_depth(4).audit()` to the search once: it panics if the state key merges histories that go on to differ.
 
 ## Reading a failure
 

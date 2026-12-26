@@ -123,6 +123,8 @@ impl Write {
 pub struct Stats {
 	/// Contiguous stretches where the device ran dry while the sink was still being written.
 	pub underruns: u64,
+	/// Written audio the time stretch removed by playing faster.
+	pub accelerated: Duration,
 }
 
 /// One stream of PCM being played, mixed with every other sink on the device.
@@ -157,6 +159,7 @@ impl Sink {
 	pub fn stats(&self) -> Stats {
 		Stats {
 			underruns: self.control.gain.underruns(),
+			accelerated: self.control.gain.accelerated(),
 		}
 	}
 

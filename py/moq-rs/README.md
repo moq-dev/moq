@@ -73,8 +73,9 @@ async def main():
         # Each route mints a fresh identity, so viewers see a restart as a new stream.
         route.announce()
 
-        # Clean up
+        # Finished tracks keep serving until the broadcast closes, so stay up for viewers.
         audio.finish()
+        await viewer_done.wait()  # Your app signals when the viewer finishes reading.
         broadcast.close()
 
 
@@ -130,7 +131,7 @@ client = moq.Client(
 ### Connection
 
 - **`connect(url, *, bind=None, versions=(), timeout=None, timeout_unlimited=False, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, once=False, backoff=None, implementation=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
-- **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay. Entering returns once the first session is established, and raises the first dial's error (such as a refused credential) instead of retrying it.
+- **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay. Entering returns once the first session is established, and raises the first dial's error (such as a refused credential) instead of retrying it, unless the relay is out of capacity (`TOO_MANY_REQUESTS`).
   - `versions`. Protocol versions to offer, most preferred first (e.g. `"moq-lite-03"`); empty offers all, which `versions()` lists.
   - `timeout`, `race`, `resolution_delay`. Bound one connect attempt (zero is refused; `timeout_unlimited=True` waits forever) and pace Happy Eyeballs.
   - `tls=ClientTls(...)`. Certificate trust and the mTLS identity:
@@ -182,7 +183,7 @@ client = moq.Client(
   - `.write_frame(payload, timestamp)` writes a payload with its capture time; on a scale-less track (no `timescale`) the timestamp is `Timestamp.unscaled(key)` at the frame's group key.
   - `await .ready(size)` (`GroupProducer`) waits until a frame of `size` bytes fits a window ahead of the fastest reader. Await it before each write for backpressure. A writer that doesn't wait sheds the front of the group instead.
   - `.append_group(payload, timestamp)` (`TrackProducer`) starts the next group with its first frame, at that frame's timestamp, and declares the groups between it and the previous append skipped.
-  - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped.
+  - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped. Fresh skips are protected through the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both indexes forget a skip, an old group may be admitted again, so a sufficiently long history handler remains authoritative for retired read verdicts and must preserve skipped keys across replay.
   - `.finish()` ends at the live edge, or past the highest group `.drop_groups` gave up above it; the handle remains for groups below the end until `.close()`.
   - `.abort()` (`GroupProducer`) gives up the group for now: its readers end with a cancel, and a reader still owed it asks the track's requests again. `.skip()` gives it up for good: it will never be produced.
   - `.finish_at(final_start)` declares the first group that will never be produced, failing at or below a group `.drop_groups` gave up; lower groups stay writable through `.requests().create_group(...)`.
@@ -251,7 +252,7 @@ same either way. Opaque bytes go on a plain `TrackProducer`.
   - `.info() → TrackInfo`
   - `.update(subscription)`. Change delivery priority, staleness, or group range after subscribing.
 - **`GroupConsumer`**. Async iterator of raw `Frame`s.
-  - `.read_frame() -> Frame | None` returns a raw frame with optional capture time.
+  - `.read_frame() -> Frame | None` returns a raw frame, or `None` at the end of the group.
 - **`MetaConsumer`**. Async iterator of metadata groups, in arrival order.
   - `await .recv_group() → MetaGroup | None`. Arrival order, as `TrackConsumer.recv_group()`; what the iteration yields.
   - `.info() → TrackInfo`
@@ -290,7 +291,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 - **`media.Audio`**. `.codec`, `.sample_rate`, `.channel_count`, `.bitrate`, `.enabled`, `.description`.
 - **`media.Video`**. `.codec`, `.coded: Dimensions`, `.display_aspect`, `.bitrate`, `.enabled`, `.framerate`, `.description`. A false `.enabled` means no frames are coming, so don't select the rendition.
 - **`Subscription`**. Subscriber delivery preferences: priority, staleness, and optional group range.
-- **`TrackInfo`**. Publisher track properties: priority, cache window, refresh, and timescale.
+- **`TrackInfo`**. Publisher track properties: `priority`, `max_age` (how long a superseded group stays fresh), `refresh`, `timescale`, and `compression`.
 - **`TrackRefresh`**. When a subscriber asks the publisher for a new group: a join past `ratio`, waiting out `interval`. `TrackDemand.refresh()` waits for the request.
 - **`Identity`**. Names one continuous stream at a path. `Identity.parse(text)` names one (an empty `text`, or one longer than 256 UTF-8 bytes, raises `Error.InvalidIdentity`); `.text()` and `str()` give its text, and `.is_minted()` tells whether a session minted it for a route whose wire (moq-lite 06 or older, or moq-transport) carries none. Identities compare and hash by text and that flag, so pass back an announced identity as is, not `Identity.parse` of its text, to pin its stream.
 - **`media.Dimensions`**. `.width: int`, `.height: int`.
@@ -298,7 +299,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 ### Logging and errors
 
-- **`log_level(level="info")`**. Initialize logging for the underlying Rust layer (`"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`). Call once per process.
+- **`log_level(level="info")`**. Set the log level of the underlying Rust layer (`"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`), which writes to stderr. Errors are logged until you call it, once per process. `RUST_LOG` overrides it, and `RUST_LOG=off` logs nothing.
 - **`Error`**. The exception raised by all operations. Catch a specific case via its variants, e.g. `except moq.Error.AlreadyResponded:`, `except moq.Error.Cancelled:`, or `except moq.Error.Busy:` when a call races an in-flight read on the same handle.
 - **`is_shutdown(err)`**. True for `Cancelled` and `Closed`, which arise from graceful shutdown rather than an actual failure. Use it to break out of an `async for` without treating the expected end-of-stream error as a problem.
 - **`is_auth(err)`**. True for `Unauthorized` (HTTP 401), `Forbidden` (HTTP 403), and `Expired` (a request token expired), and for a protocol Unauthorized, Expired, or MalformedAuthToken session close or track revocation. Retrying without new credentials won't help, so surface these rather than reconnect.

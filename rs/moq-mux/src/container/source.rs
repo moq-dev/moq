@@ -61,8 +61,19 @@ impl VideoTransform {
 struct Requesting {
 	binding: crate::Binding,
 	start: Start,
+	subscribing: Opening,
+	/// Whether the subscription starts where the splice does, which takes the track's scale to say.
+	placed: bool,
+}
+
+/// How far the subscription a source opens got.
+enum Opening {
 	/// Opened on the first poll, once the start is configured.
-	subscribing: Option<crate::binding::Open<moq_net::track::Subscribing>>,
+	Unasked,
+	Asked(Box<crate::binding::Open<moq_net::track::Subscribing>>),
+	/// Waiting to hear where the live edge is before starting at an instant instead: the publisher of
+	/// a track with no group yet says so only to a range from its oldest.
+	Answering(Box<moq_net::track::Subscriber>),
 }
 
 /// A subscription that resolves on first poll, then the live consumer.
@@ -79,12 +90,22 @@ enum SourceState {
 	Lost,
 }
 
+/// Which group a source starts at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+	/// The oldest group the delay still reaches.
+	Delay,
+	/// The newest group.
+	Live,
+	/// The oldest group held, whatever the delay.
+	Oldest,
+}
+
 /// How a source subscribes, fixed before its first poll.
 struct Start {
 	/// Wire format the consumer decodes.
 	media: HangWire,
-	/// Start at the newest group, rather than the oldest the max delay still reaches.
-	live: bool,
+	join: Join,
 	/// Read only groups from this one, so a resubscription skips groups already read.
 	floor: Bound<u64>,
 	/// Where the groups read before ended, so the first group after them reads as continuing.
@@ -117,10 +138,11 @@ impl Target {
 	fn request(&self, source: &crate::Source, media: HangWire) -> SourceState {
 		SourceState::Requesting(Box::new(Requesting {
 			binding: source.request_path(&self.path),
-			subscribing: None,
+			subscribing: Opening::Unasked,
+			placed: false,
 			start: Start {
 				media,
-				live: false,
+				join: Join::Delay,
 				floor: Bound::Unbounded,
 				reached: Reached::default(),
 			},
@@ -196,10 +218,25 @@ struct Reading {
 	replay: u64,
 }
 
-/// What a source continuing another rendition's track skips: media up to what that track delivered.
+/// Where a source stood before an event it holds back ([`ExportSource::poll_until`]).
+#[derive(Clone, Copy)]
+struct Mark {
+	reading: Option<Reading>,
+	delivered: Option<u64>,
+	latest: Option<Duration>,
+	reached: Reached,
+}
+
+/// What a source skips before its first frame: media a previous track of its rendition delivered,
+/// and media from before the catalog listed it.
+#[derive(Default)]
 struct Splice {
 	/// The latest presentation time the previous track delivered.
-	read: Duration,
+	read: Option<Duration>,
+	/// When the catalog listed the rendition.
+	at: Option<Duration>,
+	/// Read from the group holding this instant, when the rendition replaced another.
+	replaced: Option<Duration>,
 	/// The group of the first frame read, the only one that may overlap `read`.
 	group: Option<u64>,
 }
@@ -251,11 +288,28 @@ pub(crate) struct ExportSource {
 	reading: Option<Reading>,
 	/// Where the groups read through ended, here or by the source this one resumes.
 	reached: Reached,
+	/// An event read but held back until the catalog update its media reached applies, with where the
+	/// source stood before it.
+	held: Option<(Event, Mark)>,
+	/// Where the group last read ended, until a later frame is read.
+	boundary: Option<Duration>,
 	/// Set while continuing another source, until the first sync frame past what it delivered.
 	splice: Option<Splice>,
+	/// Whether this reads a recording from the start, keeping up with nothing: it has no max delay,
+	/// and [`Self::oldest`] promises it none.
+	history: bool,
+	/// Whether the splice dropped any media, kept once it is past.
+	overlapped: bool,
 	/// Counts the payload of its frames the export emits, once subscribed under a
 	/// [billed](crate::Source::bill) source.
 	bill: moq_net::stats::Bill,
+}
+
+impl Splice {
+	/// Whether a frame presenting at `time` lies past everything skipped.
+	fn passed(&self, time: Duration) -> bool {
+		self.read.is_none_or(|read| time > read) && self.at.is_none_or(|at| time >= at)
+	}
 }
 
 impl ExportSource {
@@ -420,7 +474,11 @@ impl ExportSource {
 			delivered: None,
 			reading: None,
 			reached: Reached::default(),
+			held: None,
+			boundary: None,
 			splice: None,
+			history: delay.max.is_none(),
+			overlapped: false,
 			bill: Default::default(),
 		}
 	}
@@ -444,12 +502,23 @@ impl ExportSource {
 
 	/// Where this source stopped reading, for a later source of the same rendition.
 	pub(crate) fn resume(&self) -> Resume {
+		// An event held back never went out, so it is still to be read.
+		let mark = self.held.as_ref().map_or_else(|| self.mark(), |(_, mark)| *mark);
 		Resume {
 			target: self.target.clone(),
-			cursor: match self.reading {
+			cursor: match mark.reading {
 				Some(Reading { group, taken, .. }) => Some(Cursor::Within { group, taken }),
-				None => self.delivered.map(Cursor::After),
+				None => mark.delivered.map(Cursor::After),
 			},
+			latest: mark.latest,
+			reached: mark.reached,
+		}
+	}
+
+	fn mark(&self) -> Mark {
+		Mark {
+			reading: self.reading,
+			delivered: self.delivered,
 			latest: self.latest,
 			reached: self.reached,
 		}
@@ -461,10 +530,12 @@ impl ExportSource {
 	/// publisher cached is replayed: past the group it ended, or within the group it was reading,
 	/// which is read again from its start and dropped up to there. The cursor is handed on until
 	/// this source delivers a frame of its own. A group that no longer reaches there counts as a
-	/// skip that cut it. Another track is new content, read from its live edge, and the rendition
-	/// never goes back in time: frames are dropped until a sync frame past the latest one
-	/// delivered. On a shared clock the first group read may overlap that, but a later group that
-	/// still does fails with [`Error::RenditionRewound`](crate::Error::RenditionRewound).
+	/// skip that cut it. Another track is new content, and the rendition never goes back in time:
+	/// frames are dropped until a sync frame past the latest one delivered. With a max delay it is
+	/// read from its live edge, where on a shared clock the first group read may overlap that, but a
+	/// later group that still does fails with
+	/// [`Error::RenditionRewound`](crate::Error::RenditionRewound). Without one it is read from
+	/// where the last track ended, however much of it was published before.
 	pub(crate) fn resuming(mut self, resume: &Resume) -> Self {
 		if resume.target == self.target {
 			self.start().floor = match resume.cursor {
@@ -487,21 +558,86 @@ impl ExportSource {
 				None => {}
 			}
 		} else {
-			self.start().live = true;
-			self.splice = resume.latest.map(|read| Splice { read, group: None });
+			if self.delay.max.is_some() {
+				self.start().join = Join::Live;
+			}
+			self.splice = resume.latest.map(|read| Splice {
+				read: Some(read),
+				..Default::default()
+			});
 		}
 		self.latest = resume.latest;
 		self
 	}
 
-	/// Start at the newest group, the live edge, rather than the oldest one the max delay still
-	/// reaches. The subscription asks to join at the edge too, whatever the delay's min, so a hop
-	/// whose protocol carries a join's min spends no path on groups this reader skips. It carries
-	/// the max delay from the start: under a zero budget every hop drops each group a newer one
-	/// supersedes, and raising it later cannot recover the groups that follow the edge.
-	pub fn live(mut self) -> Self {
-		self.start().live = true;
+	/// Leave out media from before `at`, when the catalog listed this rendition. `None` leaves
+	/// nothing out.
+	pub(crate) fn listed(mut self, at: Option<Duration>) -> Self {
+		if at.is_some() {
+			let read = self.latest;
+			let splice = self.splice.get_or_insert_default();
+			splice.at = at;
+			splice.read = read;
+		}
 		self
+	}
+
+	/// Take over from the source this one [continues](Self::continuing) or [resumes](Self::resuming),
+	/// which the catalog replaced `at` this instant. A group already open there is read from its
+	/// start, so none is lost to a stamp a little late, unless nothing was read before it.
+	pub(crate) fn replacing(self, at: Option<Duration>) -> Self {
+		match self.latest {
+			Some(_) => self.around(at),
+			None => self.listed(at),
+		}
+	}
+
+	/// Start at the group holding the instant `at`. `None` leaves nothing out.
+	pub(crate) fn around(mut self, at: Option<Duration>) -> Self {
+		if at.is_some() {
+			let read = self.latest;
+			let splice = self.splice.get_or_insert_default();
+			splice.read = read;
+			splice.replaced = at;
+		}
+		self
+	}
+
+	/// Leave out media up to `read`, the latest time a source of another output track delivered.
+	pub(crate) fn past(mut self, read: Duration) -> Self {
+		self.latest = Some(read);
+		self
+	}
+
+	/// Start at the newest group, the live edge, rather than the oldest one the max delay still
+	/// reaches. The subscription joins at the edge too, so no hop spends its path on groups this
+	/// reader skips. A zero budget has every hop drop each group a newer one supersedes, so the
+	/// reader holds the subscription at the group it starts on at once, which recovers those.
+	pub fn live(mut self) -> Self {
+		self.start().join = Join::Live;
+		self
+	}
+
+	/// Start at the oldest group held and skip none, whatever the delay, until [`Self::set_delay`].
+	pub(crate) fn oldest(mut self) -> Self {
+		self.start().join = Join::Oldest;
+		self.history = false;
+		self.delay = crate::container::Delay::default().with_max(None);
+		self
+	}
+
+	/// Skip groups at `delay` from here on, keeping where this source started.
+	pub(crate) fn set_delay(&mut self, delay: crate::container::Delay) {
+		self.delay = delay;
+		if let SourceState::Active(active) = &mut self.state {
+			active.consumer.set_delay(delay);
+		}
+	}
+
+	/// The latest presentation time delivered, here or by the source this one resumes.
+	pub(crate) fn latest(&self) -> Option<Duration> {
+		// An event held back never went out.
+		(self.held.as_ref()).map_or(self.latest, |(_, mark)| mark.latest)
 	}
 
 	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
@@ -617,6 +753,7 @@ impl ExportSource {
 	/// Parameter-only frames (SPS/PPS-only inputs to the Avc3 transform) are
 	/// absorbed and the next frame is polled. Returns `Ready(None)` at
 	/// end-of-track.
+	#[cfg(test)]
 	pub fn poll_read(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
 		loop {
 			match ready!(self.poll_event(waiter))? {
@@ -636,8 +773,75 @@ impl ExportSource {
 		}
 	}
 
+	/// [`Self::poll_event`] up to `cutoff`, when the next catalog update takes effect, holding back
+	/// what comes after it until a later cutoff is asked: audio from the first frame there, and video
+	/// from the first keyframe, so an open GOP is finished. Pending once it holds one, as
+	/// [`Self::gated`] then says.
+	pub(crate) fn poll_until(
+		&mut self,
+		cutoff: Option<Duration>,
+		waiter: &kio::Waiter,
+	) -> Poll<crate::Result<Option<Event>>> {
+		let mark = match &self.held {
+			Some((_, mark)) => *mark,
+			None => self.mark(),
+		};
+		let Some(event) = ready!(self.poll_event(waiter))? else {
+			return Poll::Ready(Ok(None));
+		};
+		if cutoff.is_some_and(|cutoff| self.gates(&event, cutoff)) {
+			self.held = Some((event, mark));
+			return Poll::Pending;
+		}
+		match &event {
+			Event::Frame { .. } => self.boundary = None,
+			Event::FrameEnd { end, .. } => self.boundary = self.boundary.max(crate::container::time(*end)),
+			Event::GroupEnd | Event::Cut { .. } => self.boundary = self.boundary.max(self.latest),
+		}
+		Poll::Ready(Ok(Some(event)))
+	}
+
+	/// Whether `event` belongs after `cutoff`.
+	fn gates(&self, event: &Event, cutoff: Duration) -> bool {
+		let at = match event {
+			Event::Frame { frame, .. } if frame.keyframe || self.video_codec.is_none() => frame.timestamp,
+			Event::FrameEnd { end, opens: true } => *end,
+			// It times the last picture before the cutoff.
+			Event::Frame { .. } | Event::FrameEnd { .. } | Event::GroupEnd | Event::Cut { .. } => return false,
+		};
+		crate::container::time(at).is_some_and(|at| at >= cutoff)
+	}
+
+	/// Whether everything before `cutoff` was read.
+	pub(crate) fn gated(&self, cutoff: Duration) -> bool {
+		self.held.is_some() || self.boundary >= Some(cutoff)
+	}
+
+	/// Hand `event`, the last one read, out again on the next poll.
+	pub(crate) fn unread(&mut self, event: Event) {
+		// Only a source that goes on reading takes an event back, so where it stood does not matter.
+		self.held = Some((event, self.mark()));
+	}
+
+	/// Whether a pending read waits on media yet to be published, having read everything up to
+	/// the publisher's largest, or nothing is left to read. Wakes `waiter` once a `false` may
+	/// change.
+	pub(crate) fn caught_up(&mut self, waiter: &kio::Waiter) -> bool {
+		if self.held.is_some() {
+			return false;
+		}
+		match &mut self.state {
+			SourceState::Requesting(_) => false,
+			SourceState::Active(active) => active.consumer.caught_up(waiter),
+			SourceState::Ended | SourceState::Lost => true,
+		}
+	}
+
 	/// Read normalized media or a clean group boundary.
 	pub fn poll_event(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
+		if let Some((event, _)) = self.held.take() {
+			return Poll::Ready(Ok(Some(event)));
+		}
 		loop {
 			let event = ready!(self.poll_track(waiter))?;
 			match &event {
@@ -682,6 +886,12 @@ impl ExportSource {
 		true
 	}
 
+	/// Whether this source, [continuing](Self::continuing) another, read media the other had
+	/// already reached.
+	pub(crate) fn overlapped(&self) -> bool {
+		self.overlapped
+	}
+
 	/// Whether `frame` goes out, rather than being dropped as media the previous track of a
 	/// [continued](Self::continuing) rendition already covered.
 	fn spliced(&mut self, frame: &Frame) -> crate::Result<bool> {
@@ -691,16 +901,21 @@ impl ExportSource {
 			return Ok(true);
 		};
 		let at = Duration::try_from(frame.timestamp)?;
-		if sync && at > splice.read {
+		if sync && splice.passed(at) {
 			self.splice = None;
 			return Ok(true);
 		}
+		self.overlapped = true;
+		// A recording is read from before the splice, however many groups that is.
+		let Some(read) = splice.read.filter(|_| !self.history) else {
+			return Ok(false);
+		};
 		let first = *splice.group.get_or_insert_with(|| group.unwrap_or_default());
 		if frame.keyframe && group != Some(first) {
 			return Err(crate::Error::RenditionRewound {
 				rendition: self.name.clone(),
 				start: at,
-				read: splice.read,
+				read,
 			});
 		}
 		Ok(false)
@@ -710,47 +925,103 @@ impl ExportSource {
 	fn poll_track(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
 		// Resolve a cross-broadcast reference into a broadcast, then the subscription, before
 		// reading any frames.
-		if let SourceState::Requesting(requesting) = &mut self.state {
+		while let SourceState::Requesting(requesting) = &mut self.state {
 			let Requesting {
 				binding,
 				start,
 				subscribing,
+				placed,
 			} = &mut **requesting;
 			// A reference that cannot resolve fails the export.
 			ready!(binding.poll_broadcast(waiter))?;
-			let opening = match subscribing {
-				Some(opening) => opening,
-				None => {
+			let mut track = match subscribing {
+				Opening::Answering(track) => {
+					// A failed answer is the track's, which the first read reports.
+					let _ = ready!(track.poll_answered(waiter));
+					let Opening::Answering(track) = std::mem::replace(subscribing, Opening::Unasked) else {
+						unreachable!("just matched Answering");
+					};
+					*track
+				}
+				Opening::Asked(opening) => {
+					let track = match opening.poll_ok(waiter) {
+						Poll::Ready(Ok((_, track))) => track,
+						Poll::Ready(Err(err)) => return self.lose(err),
+						Poll::Pending => return Poll::Pending,
+					};
+					let moves = self.history && !*placed && self.splice.is_some() && track.info().timescale.is_some();
+					if moves {
+						*subscribing = Opening::Answering(Box::new(track));
+						continue;
+					}
+					track
+				}
+				Opening::Unasked => {
 					// A live start reads from the newest group, so it joins there: history behind the
 					// edge would only be skipped, after crowding out the newest group on a narrow path.
-					let delay = match start.live {
-						true => self.delay.with_min(Duration::ZERO),
-						false => self.delay,
+					let delay = match start.join {
+						Join::Live => crate::container::Delay::default(),
+						Join::Delay | Join::Oldest => self.delay,
 					};
 					// Drain a buffered join in playback order before its oldest group expires.
-					// An edge join needs fresh groups first to keep up on a congested path.
+					// A live reader needs fresh groups first to keep up on a congested path.
 					let order = match self.delivery {
 						Some((_, order)) => order,
-						None if delay.min.or(delay.max) == Some(Duration::ZERO) => moq_net::track::Order::Descending,
-						None => moq_net::track::Order::Ascending,
+						None => delay.order(),
 					};
-					let range = floor_range(start.floor, delay).with_order(order);
+					let range = match start.join {
+						// A live join rather than history, so a later max delay still reaches it.
+						Join::Oldest => {
+							moq_net::track::Range::from(moq_net::track::Start::Live { min: None, max: None })
+						}
+						Join::Delay | Join::Live => floor_range(start.floor, delay),
+					};
+					let range = range.with_order(order);
 					let subscription = self.source.subscription(delay.subscription(range.into()));
-					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
+					let opening = binding.subscribe(&self.target.track, subscription).into_inner();
+					*subscribing = Opening::Asked(Box::new(opening));
+					continue;
 				}
 			};
-			let (_, mut track) = match opening.poll_ok(waiter) {
-				Poll::Ready(Ok(opened)) => opened,
-				Poll::Ready(Err(err)) => return self.lose(err),
-				Poll::Pending => return Poll::Pending,
-			};
+			let history = self.history;
+			let scale = track.info().timescale;
+			if let Some(splice) = &mut self.splice
+				&& scale.is_none()
+			{
+				// No start can name the group holding an instant, so leave out what comes before it.
+				splice.at = splice.at.max(splice.replaced.take());
+			}
+			// Ask for nothing the splice leaves out, now that the answer gave the scale a start is in.
+			if history
+				&& !std::mem::replace(placed, true)
+				&& let Some(splice) = &self.splice
+				&& let Some(from) = splice.read.max(splice.at).max(splice.replaced)
+				&& let Some(scale) = scale
+			{
+				let from =
+					u64::try_from(from.as_nanos() * u128::from(scale.as_u64()) / 1_000_000_000).unwrap_or(u64::MAX);
+				let from = match start.floor {
+					Bound::Included(group) | Bound::Excluded(group) => from.max(group),
+					Bound::Unbounded => from,
+				};
+				let mut subscription = track.subscription();
+				for range in &mut subscription.ranges {
+					range.start = moq_net::track::Start::Time(from);
+				}
+				if track.update(subscription.clone()).is_err() {
+					// The track ended, which fixed what this one reads: another starts there.
+					let opening = binding.subscribe(&self.target.track, subscription).into_inner();
+					*subscribing = Opening::Asked(Box::new(opening));
+					continue;
+				}
+			}
 			let priority = self.source.control(track.control())?;
 			let SourceState::Requesting(requesting) = std::mem::replace(&mut self.state, SourceState::Ended) else {
 				unreachable!("just matched Requesting");
 			};
 			let Start {
 				media,
-				live,
+				join,
 				floor,
 				reached,
 			} = requesting.start;
@@ -759,21 +1030,30 @@ impl ExportSource {
 				false => Default::default(),
 			};
 			let opaque = media.is_mpeg2ts() && track.info().timescale.is_none();
-			// The subscription states no min once its range starts at a time, so the consumer
-			// takes the delay from here rather than from it.
+			let mut delay = self.delivery.map_or(self.delay, |(delay, _)| delay);
+			if floor != Bound::Unbounded {
+				// It starts where the last one stopped, however far behind that has fallen.
+				delay = crate::container::Delay::default().with_max(delay.max);
+			}
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.delivery.map_or(self.delay, |(delay, _)| delay))
+				.skipping_at(delay)
 				.with_opaque_groups(opaque);
+			let consumer = match self.delivery {
+				// Its muxer releases against its own clock, so what it starts behind it stays behind.
+				Some(_) => consumer,
+				None => consumer.unpaced(),
+			};
 			// The floor is local to this reader: the subscription keeps its live budget.
 			let consumer = match floor {
 				Bound::Included(group) => consumer.floored(group),
 				Bound::Excluded(group) => consumer.floored(group.saturating_add(1)),
 				Bound::Unbounded => consumer,
 			};
-			let consumer = match live {
-				true => consumer.live(),
-				false => consumer,
+			let consumer = match join {
+				// Joined at the latest group alone, and kept to the max delay from there.
+				Join::Live => consumer.live().reaching(self.delay.max),
+				Join::Delay | Join::Oldest => consumer,
 			};
 			self.bill = bill;
 			self.state = SourceState::Active(Box::new(Active {
@@ -1380,21 +1660,21 @@ mod tests {
 		assert_eq!(worker.served(), 1);
 	}
 
-	/// The requested budget must be present on the first SUBSCRIBE, a live start's too. Updating
-	/// it after SUBSCRIBE_OK cannot recover backlog the publisher already skipped, nor the groups a
-	/// zero budget drops as superseded before the update lands. A live start joins at the edge,
-	/// since it would skip any history behind it, and on a narrow path that history delays the
-	/// newest group by a group or two.
+	/// The requested budget must be present on the first SUBSCRIBE: updating it after SUBSCRIBE_OK
+	/// cannot recover backlog the publisher already skipped. A live start joins at the edge
+	/// instead, since it would skip any history behind it, and on a narrow path that history delays
+	/// the newest group by a group or two.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 	async fn latency_is_sent_with_the_initial_subscription() {
 		use moq_net::track::{Order, Range, Start};
 
 		let max = Some(Duration::from_secs(10));
 		let edge = Some(Duration::ZERO);
 		for (min, max, live_start, join, order) in [
-			(None, max, false, max, Order::Ascending),
+			(None, max, false, max, Order::Descending),
 			(max, max, false, max, Order::Ascending),
-			(edge, max, false, edge, Order::Descending),
+			(edge, max, false, max, Order::Descending),
 			(max, max, true, edge, Order::Descending),
 			(None, None, false, None, Order::Ascending),
 		] {
@@ -1418,7 +1698,8 @@ mod tests {
 			.await;
 
 			let start = match join {
-				Some(_) => Start::Live { min: join, max },
+				Some(Duration::ZERO) => Start::LATEST,
+				Some(_) => Start::Live { min: None, max: join },
 				None => Start::Oldest,
 			};
 			assert_eq!(
@@ -1455,9 +1736,10 @@ mod tests {
 		assert_eq!(frame.timestamp.as_micros().unwrap(), 72_000);
 		assert_eq!(export.skips(), 0, "nothing below the start counts as skipped");
 	}
-	/// A live source picks the newest group without narrowing what the publisher sends: a
-	/// narrower budget on the wire, widened after the first read, lets the publisher skip the
-	/// groups of a burst written before the widening reaches it, a gap no update recovers.
+
+	/// A live source joins at the newest group alone, yet loses nothing of a burst written before
+	/// the publisher learns where it started: the subscription is held as history from there, where
+	/// widening its budget would not recover the groups the publisher already skipped.
 	#[tokio::test(start_paused = true)]
 	async fn a_live_start_loses_no_group_the_publisher_bursts() {
 		use std::time::Duration;
@@ -1688,6 +1970,43 @@ mod tests {
 		}
 	}
 
+	/// A source read from its oldest group before it keeps up with a max delay goes on joining live, so
+	/// that max still reaches its subscription.
+	#[tokio::test(start_paused = true)]
+	async fn an_oldest_source_still_joins_live() {
+		use crate::container::test_util::{Moving, SPS, marked_frame};
+		use moq_net::track::Start;
+
+		let mut moving = Moving::new();
+		let source = moving.source().await;
+		let delay = crate::container::Delay::default().with_max(Duration::from_millis(500));
+		let open = |track| {
+			ExportSource::for_video(&source, Moving::RENDITION, &Moving::config(track, None, SPS), delay)
+				.unwrap()
+				.unwrap()
+		};
+		let mut previous = open("a");
+		previous.latest = Some(Duration::from_millis(900));
+		let mut next = open("b").continuing(&previous).oldest();
+		for i in 0..60 {
+			moving.b.write(marked_frame(i, 0xb1)).unwrap();
+		}
+		// Its first group overlaps what the track before it delivered.
+		let read = kio::wait(|waiter| next.poll_read(waiter)).await.unwrap().unwrap();
+		assert_eq!(read.timestamp.as_micros().unwrap(), 1_000_000);
+		next.set_delay(delay);
+		let SourceState::Active(active) = &mut next.state else {
+			panic!("the subscription resolved");
+		};
+		let ranges = active.consumer.subscriber().subscription().ranges;
+		assert!(
+			(ranges.iter()).all(
+				|range| matches!(range.start, Start::Live { max: Some(max), .. } if max == Duration::from_millis(500))
+			),
+			"{ranges:?}"
+		);
+	}
+
 	/// A source resuming one on the same track hands its cursor on until it delivers a frame, so
 	/// a resumption that fails before reading anything does not lose where the first stopped.
 	#[tokio::test(start_paused = true)]
@@ -1747,7 +2066,7 @@ mod tests {
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
+						min: None,
 						max: Some(Duration::from_secs(10)),
 					},
 				)]),

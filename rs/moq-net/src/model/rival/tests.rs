@@ -45,7 +45,7 @@ impl Track {
 	fn new(budget: Duration) -> Self {
 		let copy = Copy::new();
 		let rival = Copy::new();
-		let seen = Seen::new(Some(&copy.track.consume()));
+		let seen = Seen::new(Some(&copy.track.consume()), &kio::Waiter::noop());
 		let watch = Watch::new(Ok(rival.track.consume()), budget);
 		Self {
 			copy,
@@ -89,8 +89,8 @@ impl Fixture {
 		let mut rivaled = false;
 		for index in woken {
 			let track = &mut self.tracks[*index];
-			let poll = (track.watch).poll(&mut self.silence, track.budget, self.now, &kio::Waiter::noop());
-			rivaled |= poll.is_ready();
+			let report = (track.watch).poll(&mut self.silence, track.budget, self.now, &kio::Waiter::noop());
+			rivaled |= report == Report::Ready;
 		}
 		let widest = (self.tracks.iter()).map(|track| track.budget).max().unwrap_or_default();
 		rivaled && self.silence.silent(self.now, widest)
@@ -100,7 +100,9 @@ impl Fixture {
 	fn hear(&mut self) {
 		let mut heard = false;
 		for track in &mut self.tracks {
-			heard |= track.seen.heard(Some(&track.copy.track.consume()), track.owes);
+			let seen = Seen::new(Some(&track.copy.track.consume()), &kio::Waiter::noop());
+			heard |= seen.heard(Some(track.seen), track.owes);
+			track.seen = seen;
 		}
 		if heard {
 			self.silence.hear(self.now);
@@ -225,9 +227,49 @@ fn a_rival_with_no_feed_proves_nothing() {
 	let mut silence = Silence::new(Instant::ZERO);
 	for tick in 0..100u64 {
 		let now = Instant::ZERO.saturating_add(Duration::from_secs(tick));
-		let poll = watch.poll(&mut silence, BUDGET, now, &kio::Waiter::noop());
-		assert!(poll.is_pending(), "tick {tick}");
+		let report = watch.poll(&mut silence, BUDGET, now, &kio::Waiter::noop());
+		assert_eq!(report, Report::Pending, "tick {tick}");
 	}
+}
+
+/// A watch distinguishes idle polls, early rival reports, and reports past a full budget.
+#[test]
+fn a_watch_reports_only_new_rival_progress() {
+	let mut rival = Copy::new();
+	let mut watch = Watch::new(Ok(rival.track.consume()), BUDGET);
+	let mut silence = Silence::new(Instant::ZERO);
+	assert_eq!(
+		watch.poll(&mut silence, BUDGET, Instant::ZERO, &kio::Waiter::noop()),
+		Report::Pending
+	);
+
+	rival.write(0);
+	assert_eq!(
+		watch.poll(&mut silence, BUDGET, Instant::ZERO, &kio::Waiter::noop()),
+		Report::Reported
+	);
+	assert_eq!(
+		watch.poll(&mut silence, BUDGET, Instant::ZERO, &kio::Waiter::noop()),
+		Report::Pending
+	);
+
+	let before = Instant::ZERO.saturating_add(Duration::from_secs(1));
+	rival.write(1_000);
+	assert_eq!(
+		watch.poll(&mut silence, BUDGET, before, &kio::Waiter::noop()),
+		Report::Reported
+	);
+
+	let after = Instant::ZERO.saturating_add(BUDGET);
+	rival.write(2_000);
+	assert_eq!(
+		watch.poll(&mut silence, BUDGET, after, &kio::Waiter::noop()),
+		Report::Ready
+	);
+	assert_eq!(
+		watch.poll(&mut silence, BUDGET, after, &kio::Waiter::noop()),
+		Report::Pending
+	);
 }
 
 impl Fixture {

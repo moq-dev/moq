@@ -1,4 +1,8 @@
 //! Subscribe to an encoded H.264, H.265, or AV1 track and emit decoded frames.
+#![cfg_attr(
+	not(test),
+	expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")
+)]
 
 use moq_mux::estimate::{Mode, Target};
 use std::collections::VecDeque;
@@ -260,7 +264,7 @@ impl Consumer {
 
 	/// Current network playout target from encoded arrivals, excluding the encoder's catalog delay.
 	/// Pass this as `Delay::network` and the encoder delay as `Delay::extra` to
-	/// [`moq_mux::sync::Track::set_delay`] for shared playback.
+	/// [`moq_mux::sync::Track::set_estimated_delay`] for shared playback, which eases video onto it.
 	pub fn delay(&self) -> Duration {
 		self.tuning.lock().delay
 	}
@@ -600,8 +604,9 @@ impl Reader {
 				// arrival would be reported for a later one at the same timestamp.
 				self.arrivals.pop_back();
 			}
-			decoded?;
-			self.receive()?;
+			// A failed access unit still readies the pictures that came due before it.
+			let received = self.receive();
+			decoded.and(received)?;
 		}
 	}
 

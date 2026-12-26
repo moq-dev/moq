@@ -4,6 +4,7 @@
 # Usage:
 #   alert.sh discord          Post the current workflow_run failure to Discord.
 #   alert.sh issue            File a failed publishing run as a GitHub issue.
+#   alert.sh gate             Track Weekly release's Gate in one GitHub issue, open while it fails.
 #   alert.sh check-coverage   Verify alert.yml watches every alertable workflow.
 #
 # Environment (discord):
@@ -20,15 +21,16 @@
 # RUN_REF required), plus
 #   GH_TOKEN            A token with issues: write.
 #   GITHUB_REPOSITORY   owner/repo.
+# `gate` takes these two, RUN_URL, and GATE_RESULT, the job's needs.<job>.result.
 
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKFLOWS_DIR="$(cd "$SCRIPT_DIR/../../.github/workflows" && pwd)"
-# Marks the issues `issue` files, so it finds them again.
+# Mark the issues `issue` and `gate` file, so each finds its own again.
 ISSUE_LABEL=release-failure
+GATE_LABEL=nightly-failure
 
 # Post a red embed naming the workflow, what it was reacting to, and a link.
 # jq builds the body so a commit subject with quotes or newlines can't produce
@@ -69,11 +71,21 @@ discord() {
         "$DISCORD_WEBHOOK"
 }
 
+# Print the number of the open issue with exactly this label and title, if any.
+# Look up by label through the issues listing, not search: the search index
+# lags, so a run right after another could miss the issue it just opened.
+open_issue() {
+    local label=$1 title=$2 found
+    found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=$label&per_page=100" \
+        --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
+    awk -F '\t' -v title="$title" '$2 == title { print $1; exit }' <<<"$found"
+}
+
 # A failed publish leaves a release missing from a channel, and a Discord post
 # alone let one sit for days. File it as an issue, which triage picks up: one
 # per workflow and ref, so a further failure comments on the open one. The ref
 # is the tag for a tag push, or `main`/`release` for a publisher chained by
-# workflow_run or dispatched. Cron suites (`schedule`) get only the Discord post.
+# workflow_run or dispatched. Cron suites (`schedule`) get only the alert.
 issue() {
     : "${GH_TOKEN:?GH_TOKEN is required}"
     : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
@@ -88,12 +100,8 @@ issue() {
 
     local title="$RUN_NAME failed on $RUN_REF"
     local line="- [${RUN_CONCLUSION:-failed}](${RUN_URL:-})"
-    # Look up by label through the issues listing, not search: the search index
-    # lags, so a run right after another could miss the issue it just opened.
-    local found open
-    found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=$ISSUE_LABEL&per_page=100" \
-        --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
-    open=$(awk -F '\t' -v title="$title" '$2 == title { print $1; exit }' <<<"$found")
+    local open
+    open=$(open_issue "$ISSUE_LABEL" "$title")
 
     if [[ -n "$open" ]]; then
         gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$line"
@@ -110,124 +118,47 @@ issue() {
     gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label "$ISSUE_LABEL" --body "$body"
 }
 
-# Watch cron and publishing workflows. Ordinary CI stays on GitHub, avoiding
-# both Discord noise and a skipped Alert run on every CI completion.
-#
-# This is the guard against the list going stale: adding a workflow, or adding
-# a push/schedule trigger to a PR-only one, fails here until alert.yml matches.
-check_coverage() {
-    local expected actual
-    # Not `alertable_workflow_names | sort -u`: a failure inside a pipeline would
-    # be swallowed and read as "no workflows need watching", which is the
-    # silent pass this whole guard exists to prevent. Capture, propagate, then
-    # sort.
-    expected=$(alertable_workflow_names) || return 2
-    expected=$(sort -u <<<"$expected")
-    actual=$(watched_workflow_names) || return 2
-    actual=$(sort -u <<<"$actual")
+# The merge queue builds `main` on arm64 only, so Weekly release's Gate is the one check
+# that catches an x86-64 break there. The alert names just the run, which
+# any other suite can turn red, so Gate also gets an issue of its own: opened by
+# a failure, commented on by further ones, and closed by the next pass.
+gate() {
+    : "${GH_TOKEN:?GH_TOKEN is required}"
+    : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+    : "${RUN_URL:?RUN_URL is required}"
+    : "${GATE_RESULT:?GATE_RESULT is required}"
 
-    if [[ "$expected" == "$actual" ]]; then
-        echo "alert.yml watches all $(wc -l <<<"$expected" | tr -d ' ') alertable workflows"
+    local title="Weekly release's Gate is failing on main"
+    local line="- [$GATE_RESULT]($RUN_URL)"
+    local open
+    open=$(open_issue "$GATE_LABEL" "$title")
+
+    if [[ "$GATE_RESULT" == success ]]; then
+        [[ -z "$open" ]] || gh issue close "$open" --repo "$GITHUB_REPOSITORY" --comment "$line"
+        return 0
+    fi
+    if [[ -n "$open" ]]; then
+        gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$line"
         return 0
     fi
 
-    echo "alert.yml's workflow list is out of sync with .github/workflows/" >&2
-    comm -23 <(echo "$expected") <(echo "$actual") | sed 's/^/  missing (add to alert.yml):  /' >&2
-    comm -13 <(echo "$expected") <(echo "$actual") | sed 's/^/  stale (remove, CI-only):    /' >&2
-    return 1
-}
-
-# Names of cron and publishing workflows.
-#
-# The YAML is parsed rather than pattern-matched. GitHub accepts `on:` as a
-# block map, block sequence, flow sequence or bare scalar, any of which may wrap
-# across lines, and it runs both .yml and .yaml. A matcher covering only some of
-# those shapes reports "no non-PR triggers" for a workflow it did not actually
-# read, which is the silent gap this guard exists to close. bun is already a
-# hard dependency (baseDeps in flake.nix, `bun install` in CI), so its YAML parser
-# costs nothing new. Bun parses a bare `on:` key as boolean true (YAML 1.1), so
-# both readers below fall back from `doc.on` to `doc.true`.
-#
-# A workflow with no `name:` is an error, not a skip: GitHub falls back to the
-# file path, which alert.yml cannot reference, and skipping it would put the
-# workflow past this check unwatched.
-alertable_workflow_names() {
-    local f files=()
-    shopt -s nullglob
-    for f in "$WORKFLOWS_DIR"/*.yml "$WORKFLOWS_DIR"/*.yaml; do
-        # alert.yml watches the others; watching itself would be a trigger loop.
-        [[ "$(basename "$f")" =~ ^alert\.ya?ml$ ]] && continue
-        files+=("$f")
-    done
-
-    printf "%s\n" "${files[@]}" | bun -e '
-const files = (await Bun.stdin.text()).split("\n").filter(Boolean);
-// PR and merge group events report their failure as a check on the PR itself, and
-// workflow_call runs inside the run that called it, so a workflow triggered
-// only by these needs no entry.
-const UNWATCHED = new Set(["pull_request", "pull_request_target", "merge_group", "workflow_call"]);
-// These workflows validate branches or run an agent on request; none publishes.
-// Queue builds merge groups and the main candidate, reporting its verdict on the commit.
-// A Queue (pull request) dispatch only reports the skipped merge queue context on a branch head.
-// QUIC interop runs on a schedule only as a call from Nightly signal.
-const CI_ONLY = new Set(["Platform", "QUIC interop", "Quest", "Queue", "Queue (pull request)", "Runner VM"]);
-const names = [];
-for (const file of files) {
-    const doc = Bun.YAML.parse(await Bun.file(file).text());
-    if (doc === null || typeof doc !== "object" || Array.isArray(doc)) {
-        console.error("alert.sh: " + file + " is not a YAML mapping");
-        process.exit(2);
-    }
-    const on = doc.on ?? doc.true;
-    let triggers;
-    if (typeof on === "string") triggers = [on];
-    else if (Array.isArray(on)) triggers = on;
-    else if (on !== null && typeof on === "object") triggers = Object.keys(on);
-    else {
-        console.error("alert.sh: cannot read the on: value of " + file);
-        process.exit(2);
-    }
-    if (!triggers.some((t) => !UNWATCHED.has(t))) continue;
-
-    const name = doc.name;
-    if (typeof name !== "string" || name.trim() === "") {
-        console.error("alert.sh: " + file + " has no top-level name:, so alert.yml cannot reference it");
-        process.exit(2);
-    }
-    if (CI_ONLY.has(name.trim()) && !triggers.includes("schedule")) continue;
-    names.push(name.trim());
-}
-if (names.length) console.log(names.join("\n"));
-'
-}
-
-# Names listed under alert.yml's `on.workflow_run.workflows:`.
-watched_workflow_names() {
-    ALERT_YML="$WORKFLOWS_DIR/alert.yml" bun -e '
-const doc = Bun.YAML.parse(await Bun.file(Bun.env.ALERT_YML).text());
-const list = (doc?.on ?? doc?.true)?.workflow_run?.workflows;
-if (!Array.isArray(list)) {
-    console.error("alert.sh: alert.yml has no on.workflow_run.workflows list");
-    process.exit(2);
-}
-// GitHub reads each entry as a glob, so a literal name like "C++" is an invalid
-// pattern and GitHub refuses to load alert.yml at all: every watched run then
-// spawns a startup failure instead of an alert. Name workflows without these.
-const glob = list.filter((name) => /[*?+\[\]!]/.test(name));
-if (glob.length) {
-    console.error("alert.sh: glob characters in alert.yml workflow names: " + glob.join(", "));
-    process.exit(2);
-}
-if (list.length) console.log(list.join("\n"));
-'
+    local body
+    body=$(printf '%s\n' \
+        "\`just gate\` failed on x86-64, which the merge queue does not build for \`main\`." \
+        "" \
+        "$line" \
+        "" \
+        "If it also fails on arm64, the queue's diff scope missed it. The next scheduled Weekly release whose Gate passes closes this.")
+    gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label "$GATE_LABEL" --body "$body"
 }
 
 case "${1:-}" in
     discord) discord ;;
     issue) issue ;;
-    check-coverage) check_coverage ;;
+    gate) gate ;;
+    check-coverage) bun "$SCRIPT_DIR/alert.ts" ;;
     *)
-        echo "Usage: $0 {discord|issue|check-coverage}" >&2
+        echo "Usage: $0 {discord|issue|gate|check-coverage}" >&2
         exit 1
         ;;
 esac

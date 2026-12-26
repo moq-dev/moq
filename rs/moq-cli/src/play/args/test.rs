@@ -63,37 +63,111 @@ fn metrics_need_audio_only_playback() {
 	}
 }
 
-/// A fixed delay skips the estimator's 2 s reach,
-/// sizing audio's staleness budget to `delay + stretch`.
+/// The flags reach the player: a fixed delay, the stretch, the lookahead, and the selection.
 #[test]
-fn a_fixed_delay_sets_the_staleness_budget() {
-	let args = parse(&["--delay", "500ms"]);
-	assert_eq!(args.fixed_delay(), Some(Duration::from_millis(500)));
-	assert_eq!(args.max_delay(), Duration::from_millis(700));
+fn the_flags_configure_the_player() {
+	let pcm = || moq_watch::audio::Output::Pcm(Default::default());
+	let args = parse(&[
+		"--delay",
+		"500ms",
+		"--stretch",
+		"0",
+		"--lookahead",
+		"30s",
+		"--video",
+		"off",
+	]);
+	let config = args.config(moq_video::Output::Cpu, pcm(), None);
+	assert_eq!(config.delay, moq_watch::Delay::Fixed(Duration::from_millis(500)));
+	assert_eq!(config.stretch, Duration::ZERO);
+	assert_eq!(config.lookahead, Duration::from_secs(30));
+	assert!(!config.select.has_video());
+	assert!(config.select.has_audio());
 
-	for (stretch, expected) in [
-		("0", Duration::from_millis(500)),
-		("200ms", Duration::from_millis(700)),
-		("5s", Duration::from_millis(5500)),
-	] {
-		let args = parse(&["--delay", "500ms", "--stretch", stretch]);
-		assert_eq!(args.max_delay(), expected, "{stretch}");
-	}
+	let config = parse(&[]).config(moq_video::Output::Cpu, pcm(), None);
+	assert_eq!(config.delay, moq_watch::Delay::Auto { min: None, max: None });
+	assert_eq!(config.stretch, moq_audio::playout::DEFAULT_STRETCH);
+	assert_eq!(config.lookahead, moq_watch::Config::new(pcm()).lookahead);
+	assert!(config.select.has_video());
+	assert!(config.select.has_audio());
 }
 
-/// The default measures the delay, skips audio past the library's default
-/// stretch onto the clock, and waits on a stalled audio group for the
-/// estimator's ceiling.
+/// Playing into files plays only the media that has a file.
+#[test]
+fn file_output_plays_what_it_writes() {
+	let pcm = || moq_watch::audio::Output::Pcm(Default::default());
+	let config = parse(&["--output-video", "out.y4m"]).config(moq_video::Output::Cpu, pcm(), None);
+	assert!(config.select.has_video());
+	assert!(!config.select.has_audio());
+
+	let config = parse(&["--output-audio", "out.wav"]).config(moq_video::Output::Cpu, pcm(), None);
+	assert!(!config.select.has_video());
+	assert!(config.select.has_audio());
+
+	let config =
+		parse(&["--output-video", "out.y4m", "--output-audio", "out.wav"]).config(moq_video::Output::Cpu, pcm(), None);
+	assert!(config.select.has_video());
+	assert!(config.select.has_audio());
+}
+
+/// File output takes video metrics, and refuses what would leave a file empty.
+#[test]
+fn file_output_validates() {
+	let args = parse(&[
+		"--output-video",
+		"out.y4m",
+		"--output-audio",
+		"out.wav",
+		"--metrics",
+		"m.ndjson",
+	]);
+	assert!(args.files());
+	args.validate().unwrap();
+	args.supported().unwrap();
+	parse(&["--output-audio", "out.wav", "--video", "off"])
+		.validate()
+		.unwrap();
+	for flags in [
+		["--output-video", "out.y4m", "--video", "off"].as_slice(),
+		&["--output-audio", "out.wav", "--audio", "off"],
+		&["--output-video", "out.y4m", "--render", "kitty"],
+	] {
+		assert!(parse(flags).validate().is_err(), "{flags:?}");
+	}
+	// Device playback is what a build without `play` lacks.
+	assert_eq!(parse(&[]).supported().is_ok(), cfg!(feature = "play"));
+}
+
+/// The default measures the delay and skips audio past the library's default stretch
+/// onto the clock.
 #[test]
 fn the_delay_defaults_to_the_estimate() {
 	let args = parse(&[]);
 	assert_eq!(args.delay, Delay::Auto);
 	assert_eq!(args.fixed_delay(), None);
-	assert_eq!(args.stretch(), moq_audio::playout::DEFAULT_STRETCH);
-	assert_eq!(args.max_delay(), Duration::from_secs(2));
+	assert_eq!(Duration::from(args.stretch), moq_audio::playout::DEFAULT_STRETCH);
 	assert_eq!(parse(&["--delay", "auto"]).delay, Delay::Auto);
 	assert_eq!(Delay::Auto.to_string(), "auto");
 	assert_eq!(Delay::Fixed(Duration::from_millis(250)).to_string(), "250ms");
+}
+
+#[test]
+fn automatic_delay_bounds_reach_the_player() {
+	let config = parse(&["--delay-min", "100ms", "--delay-max", "500ms"]).config(
+		moq_video::Output::Cpu,
+		moq_watch::audio::Output::Pcm(Default::default()),
+		None,
+	);
+	assert_eq!(
+		config.delay,
+		moq_watch::Delay::Auto {
+			min: Some(Duration::from_millis(100)),
+			max: Some(Duration::from_millis(500)),
+		}
+	);
+	parse(&["--delay-min", "100ms", "--delay-max", "500ms"])
+		.validate()
+		.unwrap();
 }
 
 /// The playout budget has one spelling because it always controls both
@@ -114,6 +188,13 @@ fn the_delay_is_bounded_by_the_speakers_ring() {
 	assert!(err.contains("--delay must be at most"), "{err}");
 	parse(&["--delay", "10s"]).validate().unwrap();
 	parse(&["--delay", "auto"]).validate().unwrap();
+	for flags in [
+		["--delay", "500ms", "--delay-min", "100ms"].as_slice(),
+		["--delay-min", "500ms", "--delay-max", "100ms"].as_slice(),
+		["--delay-min", "11s"].as_slice(),
+	] {
+		assert!(parse(flags).validate().is_err(), "{flags:?}");
+	}
 }
 
 /// The suffix picks the format, and the flag overrides it.
@@ -146,5 +227,30 @@ fn terminal_output_needs_video() {
 				.validate()
 				.is_err()
 		);
+	}
+}
+
+/// The channel flag shapes the PCM pulled for `--output-audio`, stereo by default, and is refused
+/// where it would do nothing.
+#[test]
+fn output_audio_channels_shape_the_file() {
+	let layout = |flags: &[&str]| {
+		let args = parse(&[&["--output-audio", "out.wav"], flags].concat());
+		args.validate().unwrap();
+		args.format().layout
+	};
+	assert_eq!(layout(&[]), moq_audio::Layout::Stereo);
+	assert_eq!(
+		layout(&["--output-audio-channels", "stereo"]),
+		moq_audio::Layout::Stereo
+	);
+	assert_eq!(layout(&["--output-audio-channels", "mono"]), moq_audio::Layout::Mono);
+
+	for flags in [
+		["--output-audio-channels", "mono"].as_slice(),
+		&["--output-audio-channels", "stereo", "--output-video", "out.y4m"],
+	] {
+		let err = parse(flags).validate().unwrap_err().to_string();
+		assert!(err.contains("needs --output-audio"), "{err}");
 	}
 }

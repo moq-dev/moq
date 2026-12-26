@@ -29,6 +29,9 @@ pub struct UdpSocketState {
 	gro_segments: usize,
 	may_fragment: bool,
 
+	/// Whether the socket is IPv6, and so names IPv4 peers by their IPv4-mapped addresses.
+	is_ipv6: bool,
+
 	/// True once a send that `sendmsg` refused went through without its `IP_TOS` cmsg.
 	///
 	/// If enabled, we assume that old kernel is used and switch to fallback mode.
@@ -151,6 +154,7 @@ impl UdpSocketState {
 			max_gso_segments: AtomicUsize::new(gso::max_gso_segments(&*io)),
 			gro_segments,
 			may_fragment,
+			is_ipv6: !is_ipv4,
 			sendmsg_einval: AtomicBool::new(false),
 			#[cfg(apple)]
 			send_buffer_size: io.send_buffer_size().unwrap_or(usize::MAX),
@@ -178,7 +182,9 @@ impl UdpSocketState {
 		bufs: &mut [IoSliceMut<'_>],
 		meta: &mut [RecvMeta],
 	) -> io::Result<usize> {
-		recv_via_recvmmsg(socket.0, bufs, meta)
+		let received = recv_via_recvmmsg(socket.0, bufs, meta)?;
+		self.map_senders(&mut meta[..received]);
+		Ok(received)
 	}
 
 	/// Receives datagrams into `bufs`, filling one [`RecvMeta`] per message, and returns how many messages arrived.
@@ -197,7 +203,24 @@ impl UdpSocketState {
 		bufs: &mut [IoSliceMut<'_>],
 		meta: &mut [RecvMeta],
 	) -> io::Result<usize> {
-		recv_single(socket.0, bufs, meta)
+		let received = recv_single(socket.0, bufs, meta)?;
+		self.map_senders(&mut meta[..received]);
+		Ok(received)
+	}
+
+	/// Rewrites IPv4 senders as IPv4-mapped on an IPv6 socket, the form it sends to them in.
+	///
+	/// BSD-derived kernels, macOS included, report a plain `AF_INET` sender once a dual-stack socket
+	/// is bound to an IPv4-mapped address, though an unspecified bind reports a mapped one.
+	fn map_senders(&self, meta: &mut [RecvMeta]) {
+		if !self.is_ipv6 {
+			return;
+		}
+		for meta in meta {
+			if let SocketAddr::V4(addr) = meta.addr {
+				meta.addr = SocketAddr::from((addr.ip().to_ipv6_mapped(), addr.port()));
+			}
+		}
 	}
 
 	/// Maximum number of segments to transmit if Generic Send Offload (GSO) is enabled
@@ -259,12 +282,8 @@ impl UdpSocketState {
 }
 
 #[cfg(not(any(apple, target_os = "openbsd", target_os = "netbsd")))]
-fn send(
-	#[allow(unused_variables, reason = "only used on Linux")] state: &UdpSocketState,
-	io: SockRef<'_>,
-	transmit: &Transmit<'_>,
-) -> io::Result<()> {
-	#[allow(unused_mut, reason = "only mutable on FreeBSD")]
+fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+	#[cfg_attr(not(target_os = "freebsd"), expect(unused_mut, reason = "only mutable on FreeBSD"))]
 	let mut encode_src_ip = true;
 	#[cfg(target_os = "freebsd")]
 	{
@@ -482,7 +501,11 @@ fn prepare_msg(
 	hdr: &mut libc::msghdr,
 	iov: &mut libc::iovec,
 	ctrl: &mut cmsg::Aligned<[u8; cmsg::LEN]>,
-	#[allow(unused_variables, reason = "only used on BSD & Solaris")] encode_src_ip: bool,
+	#[cfg_attr(
+		not(any(bsd, solarish)),
+		expect(unused_variables, reason = "only used on BSD & Solaris")
+	)]
+	encode_src_ip: bool,
 	sendmsg_einval: bool,
 ) {
 	iov.iov_base = transmit.contents.as_ptr() as *const _ as *mut _;
@@ -661,9 +684,9 @@ impl ControlMetadata {
 			(libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
 				// Temporary hack around broken macos ABI. Remove once upstream fixes it.
 				// https://bugreport.apple.com/web/?problemID=48761855
-				#[allow(
-					clippy::unnecessary_cast,
-					reason = "`cmsg_len` is `size_t` on glibc but narrower on other libcs"
+				#[cfg_attr(
+					all(target_os = "linux", target_env = "gnu"),
+					expect(clippy::unnecessary_cast, reason = "glibc defines cmsg_len as size_t")
 				)]
 				let bits = if cfg!(apple) && cmsg.cmsg_len as usize == unsafe { libc::CMSG_LEN(size_of::<u8>() as _) } as usize {
 					unsafe { cmsg.decode::<u8>() }

@@ -1,37 +1,15 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use ash::vk;
 
 use crate::Error;
 use crate::frame::vulkan;
+use crate::gpu::record as gpu;
+use crate::gpu::vulkan::Instance;
 
 use super::{check, import, unsupported};
-
-pub(super) struct Instance {
-	pub(super) raw: ash::Instance,
-	pub(super) entry: ash::Entry,
-}
-
-impl Instance {
-	fn open() -> Result<Self, Error> {
-		// SAFETY: the entry outlives every object whose functions come from it.
-		let entry = unsafe { ash::Entry::load() }.map_err(|e| unsupported(format!("load Vulkan: {e}")))?;
-		let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-		// SAFETY: the create info only borrows the live application info.
-		let raw = check("create instance", unsafe {
-			entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
-		})?;
-		Ok(Self { raw, entry })
-	}
-}
-
-impl Drop for Instance {
-	fn drop(&mut self) {
-		// SAFETY: devices own this instance and are destroyed first.
-		unsafe { self.raw.destroy_instance(None) };
-	}
-}
 
 pub(super) struct Device {
 	pub(super) instance: Instance,
@@ -46,6 +24,9 @@ pub(super) struct Device {
 	pub(super) memory: vk::PhysicalDeviceMemoryProperties,
 	pub(super) limits: vk::PhysicalDeviceLimits,
 	operations: vk::VideoCodecOperationFlagsKHR,
+	pub(super) gpu: gpu::Context,
+	/// Set once Vulkan reports it lost, which is for good: a new encoder needs a new device.
+	lost: AtomicBool,
 }
 
 type Identity = ([u8; vk::UUID_SIZE], [u8; vk::UUID_SIZE]);
@@ -58,7 +39,11 @@ impl Device {
 		let devices = devices.get_or_insert_with(HashMap::new);
 		let key = (input.device_uuid, input.driver_uuid);
 		devices.retain(|_, device| device.strong_count() != 0);
-		let device = if let Some(device) = devices.get(&key).and_then(Weak::upgrade) {
+		let device = if let Some(device) = devices
+			.get(&key)
+			.and_then(Weak::upgrade)
+			.filter(|device| !device.lost.load(Ordering::Acquire))
+		{
 			device
 		} else {
 			let device = Arc::new(Self::open(input)?);
@@ -75,34 +60,28 @@ impl Device {
 
 	fn open(input: vulkan::Device) -> Result<Self, Error> {
 		let instance = Instance::open()?;
-		let raw = &instance.raw;
-		// SAFETY: all physical devices and chained query structures belong to this instance.
-		unsafe {
-			let devices = check("enumerate physical devices", raw.enumerate_physical_devices())?;
-			for physical in devices {
-				let mut identity = vk::PhysicalDeviceIDProperties::default();
-				let mut driver = vk::PhysicalDeviceDriverProperties::default();
-				let mut properties = vk::PhysicalDeviceProperties2::default()
-					.push_next(&mut identity)
-					.push_next(&mut driver);
-				raw.get_physical_device_properties2(physical, &mut properties);
-				let properties = properties.properties;
-				if identity.device_uuid != input.device_uuid || identity.driver_uuid != input.driver_uuid {
-					continue;
-				}
-				if driver.driver_id != vk::DriverId::MESA_RADV || properties.api_version < vk::API_VERSION_1_3 {
-					return Err(unsupported("the input device needs RADV with Vulkan 1.3"));
-				}
-				return Self::create(instance, physical, properties.limits);
-			}
+		let physical = instance
+			.find(|id| id.device_uuid == input.device_uuid && id.driver_uuid == input.driver_uuid)?
+			.ok_or_else(|| unsupported(format!("no physical device matches {input}")))?;
+		let mut driver = vk::PhysicalDeviceDriverProperties::default();
+		let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+		// SAFETY: the physical device belongs to this instance and the chain is live.
+		unsafe { instance.raw.get_physical_device_properties2(physical, &mut properties) };
+		let properties = properties.properties;
+		if driver.driver_id != vk::DriverId::MESA_RADV || properties.api_version < vk::API_VERSION_1_3 {
+			return Err(unsupported("the input device needs RADV with Vulkan 1.3"));
 		}
-		Err(unsupported(format!("no physical device matches {input}")))
+		let node = instance.render_node(physical)?.or(input.render_node);
+		let identity = node.map_or(gpu::Identity::Uuid(input.device_uuid), gpu::Identity::RenderNode);
+		// Before the device opens, so a loss while opening it counts against it.
+		Self::create(instance, physical, properties.limits, gpu::Context::open(identity))
 	}
 
 	fn create(
 		instance: Instance,
 		physical: vk::PhysicalDevice,
 		limits: vk::PhysicalDeviceLimits,
+		gpu: gpu::Context,
 	) -> Result<Self, Error> {
 		let api = &instance.raw;
 		let required = [
@@ -209,8 +188,21 @@ impl Device {
 				raw,
 				limits,
 				operations,
+				gpu,
+				lost: AtomicBool::new(false),
 			})
 		}
+	}
+
+	/// Name a failed operation on this device, and record the device as lost if that is why.
+	pub(super) fn check<T>(&self, operation: &str, result: Result<T, vk::Result>) -> Result<T, Error> {
+		if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
+			// Recorded first: a replacement opened once the flag shows must know of this loss, or
+			// its work would never show the GPU recovered.
+			self.gpu.lost();
+			self.lost.store(true, Ordering::Release);
+		}
+		check(operation, result)
 	}
 
 	pub(super) fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32, Error> {
@@ -236,10 +228,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-	pub(super) fn wait_idle(&self, device: &ash::Device) {
+	pub(super) fn wait_idle(&self, device: &Device) {
 		let _lock = self.lock.lock().unwrap();
 		// SAFETY: the lock serializes host operations on the queue.
-		if let Err(error) = unsafe { device.queue_wait_idle(self.raw) } {
+		if let Err(error) = device.check("drain queue", unsafe { device.raw.queue_wait_idle(self.raw) }) {
 			tracing::warn!(%error, "Vulkan queue did not drain");
 		}
 	}
@@ -247,7 +239,7 @@ impl Queue {
 	/// Submit a command and order any ownership transfers at ALL_COMMANDS.
 	pub(super) unsafe fn submit(
 		&self,
-		device: &ash::Device,
+		device: &Device,
 		command: vk::CommandBuffer,
 		wait: Option<(vk::Semaphore, u64)>,
 		signal: Option<(vk::Semaphore, u64)>,
@@ -269,6 +261,15 @@ impl Queue {
 		let _lock = self.lock.lock().unwrap();
 		// SAFETY: caller keeps the submission resources alive and the lock
 		// serializes submissions to this VkQueue across all renditions.
-		check("submit", unsafe { device.queue_submit2(self.raw, &[info], fence) })
+		device.check("submit", unsafe { device.raw.queue_submit2(self.raw, &[info], fence) })
 	}
+}
+
+/// Treat the open device for `input` as if Vulkan had just reported it lost.
+#[cfg(test)]
+pub(crate) fn lose(input: vulkan::Device) {
+	let device = Device::get(input, vk::VideoCodecOperationFlagsKHR::empty()).expect("open device");
+	device
+		.check::<()>("test", Err(vk::Result::ERROR_DEVICE_LOST))
+		.expect_err("lost");
 }

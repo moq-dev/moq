@@ -165,7 +165,7 @@ async def publish(
             producer.close()
             health = client.route(f"{broadcast}.health", hidden=True)
             live = health.broadcast.publish_track("live")
-            live.write_frame(b"session-alive", moq.Timestamp.unscaled(0))
+            live.append_group(b"session-alive", moq.Timestamp.unscaled(0)).finish_at(1)
             live.finish()
             health.announce()
 
@@ -211,7 +211,7 @@ async def _finish_subscribe(client: moq.Client, broadcast: str, frames: int) -> 
                     async for frame in media:
                         if isinstance(frame, moq.media.Gap):
                             raise RuntimeError("media gap")
-                        if isinstance(frame, moq.media.End):
+                        if isinstance(frame, moq.media.End | moq.media.Unknown):
                             continue
                         # Empty payloads carry endpoint metadata, not codec frames.
                         if not frame.payload:
@@ -284,6 +284,8 @@ async def _decode_audio(
                 raise RuntimeError(f"audio gap after {decoded} samples, at {frame.timestamp} for {frame.duration}")
             if isinstance(frame, moq.audio.End):
                 raise RuntimeError("audio track ended early")
+            if isinstance(frame, moq.audio.Unknown):
+                continue
             samples = len(frame.data) // frame_bytes
             log.write(f"{frame.timestamp.to_timedelta() // timedelta(microseconds=1)} {samples}\n")
             pcm.write(frame.data)
@@ -333,7 +335,7 @@ async def subscribe(
             async for frame in media:
                 if isinstance(frame, moq.media.Gap):
                     raise RuntimeError("media gap")
-                if isinstance(frame, moq.media.End):
+                if isinstance(frame, moq.media.End | moq.media.Unknown):
                     continue
                 total += len(frame.payload)
                 if total > 0:

@@ -117,6 +117,11 @@ pub enum Error {
 	#[error("unsupported spherical video: {0}")]
 	UnsupportedSpatial(&'static str),
 
+	/// The video tracks declare different rotations in their `tkhd` matrices, and the catalog holds
+	/// one for all of them.
+	#[error("video tracks declare different rotations")]
+	RotationMismatch,
+
 	/// The sample entry declares a codec moq-mux does not carry, named by its four-character code.
 	#[error("unsupported codec: {0}")]
 	UnsupportedCodec(String),

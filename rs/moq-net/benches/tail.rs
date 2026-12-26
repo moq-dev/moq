@@ -6,6 +6,10 @@
 //! cached or the tracks held shows up as a slope over either axis.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench tail`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::{fmt, task::Poll, time::Duration};
 
@@ -58,7 +62,7 @@ impl Held {
 				// A budget wide enough that no cached group is skipped as stale.
 				let mut reader = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 					track::Start::Live {
-						min: Some(Duration::from_secs(3600)),
+						min: None,
 						max: Some(Duration::from_secs(3600)),
 					},
 				)]));

@@ -11,6 +11,14 @@
 //! wrapper over the two.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 pub mod auth;
 pub mod cache;
 /// Joining other relays into a cluster that shares one origin.
@@ -23,8 +31,13 @@ pub mod handoff;
 mod http_client;
 mod incoming;
 pub mod internal;
+#[cfg(feature = "_kixel")]
+pub mod kixel;
+#[cfg(not(feature = "_kixel"))]
+#[expect(dead_code, reason = "only `_kixel` exposes it")]
+mod kixel;
 pub mod limits;
-mod listener;
+pub mod listener;
 mod nodes;
 mod refusals;
 mod relay;

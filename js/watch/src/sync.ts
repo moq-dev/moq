@@ -9,7 +9,7 @@ import { CAP } from "./audio/stretch.ts";
  * How far playback trails the live edge.
  *
  * `"auto"` (the default) holds the largest playout target the registered decoders measure from how
- * late their frames arrive (see doc/concept/audio-jitter.md), at most 10 s. A `Duration` fixes the
+ * late their frames arrive (see doc/concept/audio-jitter/SPEC.md), at most 10 s. A `Duration` fixes the
  * delay at exactly that value and disables adaptation.
  *
  * `"instant"` drops the buffer and the pacing together: nothing is held, and the wait before
@@ -44,7 +44,7 @@ export const DELAY_MAX = Container.DELAY_MAX;
 const FOLLOW = 2000;
 
 // Cover a cold join on a Bluetooth output, but don't spend tens of seconds easing a catalog jump.
-const MAX_RISE = Duration.millis(500);
+const MAX_EASE = Duration.millis(500);
 
 /** Join the live edge or play from the oldest retained media. */
 export type Mode = "live" | "dvr";
@@ -54,7 +54,12 @@ export type Mode = "live" | "dvr";
  * seek and mode change renews `id`, so repeating a seek to the same time still starts over.
  * @internal
  */
-export type Origin = { start: Duration; id: number };
+export type Origin = {
+	start: Duration;
+	id: number;
+	/** Whether the seek is still choosing which broadcast answers it, so nothing reads from here yet. */
+	pending?: boolean;
+};
 
 /** Signals the sync reads. */
 export type SyncInput = {
@@ -92,7 +97,7 @@ export type SyncInput = {
 	 *
 	 * Zero turns the time stretch off: received audio plays unaltered, late audio is skipped, an
 	 * underrun is silence, and drift against the publisher's clock is corrected by a small skip or
-	 * pad. Video follows a rise immediately when established audio cannot stretch onto it.
+	 * pad. Video follows a change in the delay immediately when established audio cannot stretch onto it.
 	 */
 	stretch: Getter<Duration>;
 };
@@ -112,7 +117,7 @@ export type SyncOutput = {
 	 * The earliest time we've received a frame, relative to its timestamp: arrival minus timestamp
 	 * in milliseconds, an offset that is negative when the timestamps run ahead of the local clock.
 	 * This will keep being updated as we catch up to the live playhead then will be relatively static,
-	 * moving later only after a lasting step in path delay (see doc/concept/audio-jitter.md).
+	 * moving later only after a lasting step in path delay (see doc/concept/audio-jitter/SPEC.md).
 	 * Each track holds its own part of it; see `Track.reset()`.
 	 *
 	 * @internal Read by the audio buffer.
@@ -158,6 +163,8 @@ export type Span = { start: Duration; end: Duration; lead?: Duration; complete?:
 export type TrackProps = {
 	/** The track's "auto" playout target, unset until it has one. */
 	target: Getter<TrackTarget | undefined>;
+	/** How long its output takes to show a frame once released, so {@link Track.wait} releases it that early. */
+	lead?: Getter<Duration>;
 	/** Whether this track is audio and currently has an established output. @internal */
 	sounding?: () => boolean;
 	/** For buffered startup: undefined is inactive, null is selected but has no playable span yet. */
@@ -173,6 +180,8 @@ export type Part = {
 	epoch: Signal<number>;
 	// The reference this track's own arrivals hold on its current timeline.
 	anchor?: number;
+	// Keep the completed minimum in schedule coordinates so a reference handoff rebases it.
+	minimum: Signal<number | undefined>;
 	// The furthest playhead this track's own skips jumped to, restored when it takes the reference.
 	floor?: number;
 	// The window of arrivals that decides whether the anchor follows a lasting step later.
@@ -180,7 +189,7 @@ export type Part = {
 };
 
 /** A window of one track's arrivals: when it opened and the earliest reference among them. @internal */
-type Window = { start: number; least: number };
+type Window = { start: number; least: number; last?: number };
 
 /**
  * Where the clock's current timeline stands. `idle` has not played and holds nothing back: it is
@@ -260,10 +269,16 @@ export class Clock {
 			return false;
 		}
 		window.least = Math.min(window.least, ref);
-		if (at - window.start < FOLLOW) return false;
+		if (at - window.start < FOLLOW) {
+			const minimum = part.minimum.peek();
+			if (minimum !== undefined && ref < minimum) part.minimum.set(ref);
+			return false;
+		}
 
 		// The arrival that closes a window counts in it and opens the next.
-		part.window = { start: at, least: ref };
+		// After bootstrap, require two full windows for a rise but follow faster arrivals immediately.
+		part.window = { start: at, least: ref, last: window.least };
+		part.minimum.set(Math.min(window.last ?? window.least, window.least));
 		if (part.anchor === undefined || window.least - part.anchor <= this.#network.asMillis() / 2) {
 			return false;
 		}
@@ -346,6 +361,7 @@ export class Clock {
 		part.anchor = undefined;
 		part.floor = undefined;
 		part.window = undefined;
+		part.minimum.set(undefined);
 		if (this.owner !== part) return;
 		if (this.in.mode.peek() === "dvr") {
 			this.owner = undefined;
@@ -376,7 +392,10 @@ export class Clock {
 	// Clear the reference so the next frame anchors a new timeline. Every parked frame belongs to
 	// the old one.
 	unanchor(): void {
-		for (const part of this.parts.peek()) part.window = undefined;
+		for (const part of this.parts.peek()) {
+			part.window = undefined;
+			part.minimum.set(undefined);
+		}
 		this.epoch.update((epoch) => epoch + 1);
 		this.floor = undefined;
 		this.owner = undefined;
@@ -402,17 +421,25 @@ export class Clock {
 		return this.floor !== undefined && timestamp.asMillis() < this.floor;
 	}
 
-	// Only presentation eases into a higher target. Audio needs the full output lead from
-	// its first read, and subscriptions and buffer sizes must follow the target immediately.
+	// Only presentation eases onto a moved target, so video neither freezes on a rise nor releases its
+	// parked frames at once on a fall. Audio needs the full output lead from its first read, and
+	// subscriptions and buffer sizes must follow the target immediately.
 	#pacing: "manual" | "steady" | { at: number; from: number; sounding: boolean } = "manual";
 	#network = Duration.ZERO;
 	#output = Duration.ZERO;
+	// The reference the delay was last set against.
+	#reference: number | undefined;
 
 	setDelay(delay: Duration, network: Duration, output: Duration, auto: boolean): void {
 		const previous = this.out.delay.peek();
 		const deviceRise = output.saturatingSub(this.#output).asMillis();
 		this.#network = network;
 		this.#output = output;
+		const reference = this.out.reference.peek();
+		// A reference handed to a later track moves the playhead back as the delay it no longer needs
+		// moves it forward, so only the rest of the fall is left to ease.
+		const absorbed = Math.max(0, (reference ?? 0) - (this.#reference ?? reference ?? 0));
+		this.#reference = reference;
 		const pacing = this.#pacing;
 		if (auto && pacing !== "manual" && previous.eq(delay)) return;
 		const at = wall();
@@ -424,21 +451,22 @@ export class Clock {
 				: this.parts.peek().some(({ props }) => props.sounding?.());
 		// The ring renders further ahead when the device gets slower. Only the remaining
 		// rise slows established audio, so video must take the device step immediately.
-		const from = current + (sounding ? deviceRise : 0);
+		const depth = current + (sounding ? deviceRise : 0);
+		const from = Math.max(depth - absorbed, Math.min(depth, delay.asMillis()));
 		const gap = delay.asMillis() - from;
 		const cap = sounding
 			? bound({ delay, maxDelay: delay.add(this.in.lookahead.peek()), stretch: this.in.stretch.peek() }).min(
-					MAX_RISE,
+					MAX_EASE,
 				)
-			: MAX_RISE;
+			: MAX_EASE;
 		this.#pacing =
 			auto &&
 			pacing !== "manual" &&
 			this.phase.peek() === "playing" &&
-			this.out.reference.peek() !== undefined &&
+			reference !== undefined &&
 			current > 0 &&
-			gap > 0 &&
-			gap <= cap.asMillis()
+			gap !== 0 &&
+			Math.abs(gap) <= cap.asMillis()
 				? { at, from, sounding }
 				: auto
 					? "steady"
@@ -449,7 +477,9 @@ export class Clock {
 	#presentation(at: number): number {
 		const target = this.out.delay.peek().asMillis();
 		const pacing = this.#pacing;
-		return typeof pacing === "string" ? target : Math.min(target, pacing.from + (at - pacing.at) * CAP);
+		if (typeof pacing === "string") return target;
+		const eased = (at - pacing.at) * CAP;
+		return pacing.from < target ? Math.min(target, pacing.from + eased) : Math.max(target, pacing.from - eased);
 	}
 
 	now(): Duration | undefined {
@@ -498,13 +528,17 @@ export class Clock {
 
 			// NOTE: This function runs in parallel for each frame.
 			const at = wall();
-			const remaining = reference + timestamp.asMillis() - at;
-			// The playhead runs at 1 - CAP until the target catches it, then at real time.
-			// Whichever line reaches this frame first gives its deadline, even across the bend.
-			const sleep = Math.min(
-				remaining + this.out.delay.peek().asMillis(),
-				(remaining + this.#presentation(at)) / (1 - CAP),
-			);
+			const lead = part?.props.lead?.peek().asMillis() ?? 0;
+			const remaining = reference + timestamp.asMillis() - lead - at;
+			// The playhead eases at 1 - CAP onto a higher delay or 1 + CAP onto a lower one, then runs at
+			// real time. A rise is due on whichever line reaches this frame first and a fall on whichever
+			// reaches it last, even across the bend.
+			const delay = this.out.delay.peek().asMillis();
+			const presentation = this.#presentation(at);
+			const sleep =
+				presentation > delay
+					? Math.max(remaining + delay, (remaining + presentation) / (1 + CAP))
+					: Math.min(remaining + delay, (remaining + presentation) / (1 - CAP));
 
 			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot. A
 			// window wait only paces a read ahead, and a sub-millisecond sleep can round to a timer that
@@ -536,6 +570,7 @@ export class Clock {
 				this.phase.changed(wake),
 				this.paused.changed(wake),
 				...(part ? [part.epoch.changed(wake)] : []),
+				...(part?.props.lead ? [part.props.lead.changed(wake)] : []),
 			];
 			if (signal) {
 				signal.addEventListener("abort", wake, { once: true });
@@ -557,7 +592,7 @@ export class Track {
 	/** @internal */
 	constructor(clock: Clock, props: TrackProps) {
 		this.#clock = clock;
-		this.#part = { props, epoch: new Signal(0) };
+		this.#part = { props, epoch: new Signal(0), minimum: new Signal<number | undefined>(undefined) };
 		clock.parts.update((parts) => [...parts, this.#part]);
 	}
 
@@ -585,7 +620,8 @@ export class Track {
 	}
 
 	/**
-	 * Sleep until it's time to render this frame, then resolve whether to present it.
+	 * Sleep until it's time to render this frame, the track's lead before its turn, then resolve whether to
+	 * present it.
 	 *
 	 * `true` presents the frame now. `false` drops it: it was unanchored, a skip passed over it, a
 	 * reset ended its timeline, or `close()` or `signal` released the wait.
@@ -651,10 +687,9 @@ export class Sync {
 			mode = next;
 			// Live playback has no origin, so switching to DVR opens at the oldest retained media,
 			// unless a seek in the same turn chose where.
-			this.#clock.origin.update(({ start, id }) => ({
-				start: next === "live" ? Duration.ZERO : start,
-				id: id + 1,
-			}));
+			this.#clock.origin.update((origin) =>
+				next === "live" ? { start: Duration.ZERO, id: origin.id + 1 } : { ...origin, id: origin.id + 1 },
+			);
 		});
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
@@ -736,7 +771,7 @@ export class Sync {
 	}
 
 	// A fixed delay is taken literally and "auto" holds the deepest track's target, so every track
-	// plays from one clock. See doc/concept/audio-jitter.md for how a target is measured.
+	// plays from one clock. See doc/concept/audio-jitter/SPEC.md for how a target is measured.
 	#runDelay(effect: Effect): void {
 		const mode = effect.get(this.in.delay);
 		const dvr = effect.get(this.mode) === "dvr";
@@ -749,11 +784,23 @@ export class Sync {
 		if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
-			for (const { props } of effect.get(this.#clock.parts)) {
+			const reference = effect.get(this.out.reference);
+			for (const part of effect.get(this.#clock.parts)) {
+				const { props } = part;
 				const target = effect.get(props.target);
 				if (!target) continue;
 				const parts = targetParts(target);
-				delay = delay.max(parts.network.add(parts.extra));
+				const minimum = effect.get(part.minimum);
+				const offset =
+					reference !== undefined &&
+					minimum !== undefined &&
+					part.anchor !== undefined &&
+					part.anchor > reference
+						? Math.max(0, minimum - reference)
+						: 0;
+				// A track released early has that much less time to arrive.
+				const lead = props.lead ? effect.get(props.lead) : Duration.ZERO;
+				delay = delay.max(parts.network.add(parts.extra.max(Duration.millis(offset))).add(lead));
 				network = network.max(parts.network).min(DELAY_MAX);
 				if (parts.output) output = output.max(parts.output);
 			}
@@ -777,9 +824,22 @@ export class Sync {
 	 * A Broadcast follows the sought DVR origin when its `sync` input is wired to this instance.
 	 */
 	seek(timestamp: Duration): void {
+		this.#seek({ start: timestamp });
+	}
+
+	/**
+	 * Leave the current position without reading another yet, until a {@link seek} says where. The
+	 * picture holds meanwhile.
+	 * @internal
+	 */
+	hold(): void {
+		this.#seek({ start: this.#clock.origin.peek().start, pending: true });
+	}
+
+	#seek(origin: Omit<Origin, "id">): void {
 		if (this.mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");
 		const clock = this.#clock;
-		clock.origin.update(({ id }) => ({ start: timestamp, id: id + 1 }));
+		clock.origin.update(({ id }) => ({ ...origin, id: id + 1 }));
 		// The newest frame received belongs to the timeline being left.
 		clock.out.timestamp.set(undefined);
 		clock.reset();
@@ -815,7 +875,7 @@ export class Sync {
 	}
 
 	/**
-	 * Audio's target position in milliseconds, including the whole delay during a presentation rise.
+	 * Audio's target position in milliseconds, including the whole delay while presentation eases onto it.
 	 * Negative before the opening is due.
 	 * @internal
 	 */

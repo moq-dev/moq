@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold quest.toml's tasks to the sh/dispatch.sh modules they cache.
+"""Hold quest.toml's tasks to the sh/dispatch.d/ modules they cache.
 
 A local `just check` reuses a task's pass while the files its digest reads are
 unchanged, so tasks run with --only must cover their whole module. For tasks
@@ -16,20 +16,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Each dispatch module that runs as quest.toml tasks, and those tasks.
-MODULES = {
-    "js": ["js-check", "js-test", "js-doc"],
-    "go": ["go"],
-    "c": ["c"],
-    "cpp": ["cpp"],
-    "tooling": [],
-    "biome": ["biome"],
-    "markdown": ["markdown"],
-    "toml": ["toml"],
-    "nix": ["nix"],
-    "justfile": ["justfile"],
-    "shell": ["shell"],
+# Each dispatch module that runs as quest.toml tasks, and those tasks, by the file registering it.
+# sh/gh/tooling-tests.py runs this test for a changed script it names, so name each in full.
+DOMAINS = {
+    "sh/dispatch.d/js.sh": {"js": ["js-check", "js-test", "js-doc"], "biome": ["biome"]},
+    "sh/dispatch.d/ffi.sh": {"go": ["go"], "c": ["c"], "cpp": ["cpp"]},
+    "sh/dispatch.d/gh.sh": {"tooling": []},
+    "sh/dispatch.d/docs.sh": {"markdown": ["markdown"]},
+    "sh/dispatch.d/nix.sh": {"nix": ["nix"]},
+    "sh/dispatch.d/lint.sh": {"toml": ["toml"], "justfile": ["justfile"], "shell": ["shell"]},
 }
+MODULES = {module: tasks for modules in DOMAINS.values() for module, tasks in modules.items()}
 
 
 @functools.cache
@@ -43,14 +40,15 @@ def pattern(glob):
 
 def scopes():
     """Each module's selection patterns from the dispatcher, its `full=` widening included."""
-    text = (ROOT / "sh/dispatch.sh").read_text()
     found = {}
-    for name in MODULES:
-        match = re.search(rf"^module {name} '([^']*)'((?:[^\n]*\\\n)*[^\n]*)", text, re.M)
-        assert match, name
-        found[name] = [match.group(1)]
-        if full := re.search(r"full='([^']*)'", match.group(2)):
-            found[name].append(full.group(1))
+    for path, modules in DOMAINS.items():
+        text = (ROOT / path).read_text()
+        for name in modules:
+            match = re.search(rf"^module {name} '([^']*)'((?:[^\n]*\\\n)*[^\n]*)", text, re.M)
+            assert match, name
+            found[name] = [match.group(1)]
+            if full := re.search(r"full='([^']*)'", match.group(2)):
+                found[name].append(full.group(1))
     return found
 
 
@@ -106,23 +104,25 @@ class QuestTasksTest(unittest.TestCase):
                 self.assertEqual(self.uncovered(tasks, scope), [])
 
     def test_tooling_matches_queue(self):
-        queue = (ROOT / "sh/gh/test.txt").read_text().splitlines()
-        expected = []
-        for command in queue:
-            if command.startswith("bun test "):
-                expected.extend(f"bun test {path}" for path in command.split()[2:])
-            elif command == "python3 sh/coverage-tables.test.py":
-                # xtask installs the parser before running the queue inventory.
-                expected.append(f"uv run --no-project python sh/js/install.py frozen && {command}")
-            else:
-                expected.append(command)
-        self.assertCountEqual([self.tests[name]["run"] for name in self.tooling], expected)
+        # The queue runs every test sh/gh/tooling-tests.py finds; together the grouped tasks run the same.
+        def listed(*group):
+            command = ["python3", "sh/gh/tooling-tests.py", "--list", *group]
+            return subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True).stdout.splitlines()
+
+        grouped = []
         for name in self.tooling:
             with self.subTest(task=name):
-                test = self.tests[name]
-                script = test["run"].split()[-1].removeprefix("./")
-                self.assertIn(script, self.files)
-                self.assertTrue(self.covers(name, script), script)
+                self.assertEqual(self.tests[name]["run"], f"just gh test --all {name}")
+                tests = listed(name)
+                grouped += tests
+                scripts = [test.split()[-1].removeprefix("./") for test in tests]
+                self.assertEqual([script for script in scripts if not self.covers(name, script)], [])
+        self.assertCountEqual(grouped, listed())
+
+    def test_the_queue_regenerates_every_standalone_lock(self):
+        generated = tomllib.loads((ROOT / "quest.toml").read_text())["land"]["generated"]["paths"]
+        locks = [path for path in self.files if path.endswith("/Cargo.lock")]
+        self.assertCountEqual(generated, locks)
 
     def test_every_task_has_a_module(self):
         self.assertEqual(set(self.tests), set(self.tooling) | {task for tasks in MODULES.values() for task in tasks})

@@ -1,5 +1,5 @@
 /**
- * The received-audio time stretch doc/concept/audio-jitter.md specifies for this player and
+ * The received-audio time stretch doc/concept/audio-jitter/SPEC.md specifies for this player and
  * moq-audio's: a rate proportional to the playhead's lag behind the shared clock, played as
  * waveform-similarity overlap-add (WSOLA) splices, whatever the content.
  */

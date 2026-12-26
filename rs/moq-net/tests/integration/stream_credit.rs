@@ -276,7 +276,7 @@ async fn a_subscription_past_the_credit_is_served_once_credit_returns() {
 			.unwrap();
 		let prefs = track::Subscription::default().with_max(Duration::from_secs(30));
 		let join = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::ZERO),
+			min: None,
 			max: Some(Duration::from_secs(30)),
 		})]);
 		let held = remote.track("first").unwrap().subscribe(join).await.unwrap();
@@ -340,7 +340,7 @@ async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
 			.unwrap();
 		let prefs = track::Subscription::default().with_max(Duration::from_secs(30));
 		let join = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::ZERO),
+			min: None,
 			max: Some(Duration::from_secs(30)),
 		})]);
 		let held = remote.track("first").unwrap().subscribe(join).await.unwrap();
@@ -699,7 +699,7 @@ async fn direct_consume_closing_before_credit() {
 		let pair = connect_mock(options).await;
 		let direct = pair.client.consume_broadcast("live").unwrap();
 		let mut waiting = std::pin::pin!(direct.track("video").unwrap().subscribe(None));
-		assert!(futures::poll!(waiting.as_mut()).is_pending());
+		assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 		kio::clock::sim::yield_now().await;
 		pair.client
 			.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
@@ -820,7 +820,7 @@ async fn a_lite07_burst_fills_the_grant() {
 	] {
 		let lite = Lite07::new(GRANT, burst, latency).await;
 		lite.append();
-		let results = futures::future::join_all((0..burst).map(|i| lite.first_group(i))).await;
+		let results = futures_util::future::join_all((0..burst).map(|i| lite.first_group(i))).await;
 		let served = results.iter().filter(|result| result.is_ok()).count();
 		assert_eq!(served, GRANT - 2, "burst of {burst} over {latency:?}");
 		for result in &results {
@@ -896,7 +896,7 @@ async fn lite07_empty_revisions_return_stream_credit() {
 		let info = track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		let track = broadcast.broadcast().create_track(name.clone(), info).unwrap();
 		let join = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(WAITING),
+			min: None,
 			max: Some(WAITING),
 		})]);
 		let mut sub = remote.track(&name).unwrap().subscribe(join).await.unwrap();

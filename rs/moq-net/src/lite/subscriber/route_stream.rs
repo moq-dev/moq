@@ -18,7 +18,6 @@ use std::{
 use crate::{
 	Error, Path, SessionError, coding,
 	discovery::Change,
-	driver::Transport,
 	lite::{self, AnnounceBroadcast as Msg, Version},
 	origin,
 	route::{node, relay},
@@ -38,7 +37,7 @@ pub(in crate::lite) type Reader = coding::Reader<crate::transport::boxed::RecvSt
 
 /// What the session answers its peer from.
 pub(in crate::lite) struct Publish {
-	pub origin: origin::Consumer,
+	pub origin: Arc<origin::Consumer>,
 	pub auth: crate::auth::Link,
 	pub withdrawal: crate::session::Withdrawal,
 	pub start: Start,
@@ -61,29 +60,26 @@ pub(in crate::lite) enum Start {
 const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Closes the session whose peer stopped reading the stream.
+#[derive(Default)]
 struct Stall {
-	session: Transport,
-	runtime: crate::clock::Deadlines,
 	/// When the stream counts as stalled, and how much it had written when that was set.
 	armed: Option<(crate::clock::Deadline, u64)>,
 }
 
 impl Stall {
 	/// Ready once the writer made no progress for [`STALL`].
-	fn poll(&mut self, written: u64, waiter: &kio::Waiter) -> Poll<()> {
+	fn poll(&mut self, subscriber: &Subscriber, written: u64, waiter: &kio::Waiter) -> Poll<()> {
 		if self.armed.as_ref().is_none_or(|(_, at)| *at != written) {
-			let deadline = crate::clock::Deadline::after(&self.runtime, STALL);
+			let deadline = crate::clock::Deadline::after(&subscriber.runtime, STALL);
 			self.armed = Some((deadline, written));
 		}
 		let (deadline, _) = self.armed.as_mut().expect("armed above");
 		ready!(deadline.poll(waiter));
-		self.close("announce stream stalled");
+		subscriber.session.close(
+			lite::error::to_session_code(&SessionError::Timeout),
+			"announce stream stalled",
+		);
 		Poll::Ready(())
-	}
-
-	fn close(&self, reason: &str) {
-		self.session
-			.close(lite::error::to_session_code(&SessionError::Timeout), reason);
 	}
 }
 
@@ -123,6 +119,10 @@ struct Running {
 	streams: Vec<Arc<node::Stream>>,
 	routed: Routed,
 	answer: Answer,
+	/// Whether the route layer heard of the peer's GOAWAY.
+	peer_left: bool,
+	/// Whether the route layer heard that this side is leaving.
+	leaving: bool,
 	/// Whether the route layer last heard the peer is stale.
 	stale: bool,
 	stall: Stall,
@@ -146,6 +146,9 @@ pub(super) struct RouteStream {
 	/// Held until this side's routes are ended, so a draining session waits for that.
 	withdrawing: Option<crate::session::Withdrawing>,
 	open: crate::transport::open::Open,
+	/// Held until the peer answers every token and the route layer applied what they grant: until
+	/// then a prefix answered may still have more to show.
+	owed: Option<crate::model::Owed>,
 	/// What the origin wanted before the route layer started.
 	wants: BTreeMap<Path, crate::model::Snapshot>,
 	state: State,
@@ -163,6 +166,7 @@ impl RouteStream {
 	pub(super) fn new(subscriber: Subscriber, publish: Publish) -> Self {
 		Self {
 			withdrawing: Some(publish.withdrawal.register()),
+			owed: Some(subscriber.origin.owe()),
 			subscriber,
 			publish,
 			open: Default::default(),
@@ -192,7 +196,12 @@ impl RouteStream {
 			self.withdrawing = None;
 		}
 		match res {
-			Poll::Ready(Err(err)) => Poll::Ready(err),
+			Poll::Ready(Err(err)) => {
+				// Dropping this releases what the peer never delivered, before the session's close
+				// says why.
+				self.subscriber.origin.unsync();
+				Poll::Ready(err)
+			}
 			Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
 		}
 	}
@@ -229,7 +238,13 @@ impl RouteStream {
 					self.state = State::Running(Box::new(running));
 				}
 				State::Running(running) => {
-					return running.poll(&self.subscriber, &self.publish, waiter);
+					// Read before the grant is, so the last answer's grant is applied by the release.
+					let answered = self.owed.is_some() && self.publish.auth.poll_answered(waiter).is_ready();
+					let res = running.poll(&self.subscriber, &self.publish, waiter);
+					if answered && res.is_pending() {
+						self.owed = None;
+					}
+					return res;
 				}
 			}
 		}
@@ -299,6 +314,7 @@ impl RouteStream {
 			self.publish.origin.clone(),
 			self.publish.auth.clone(),
 			main,
+			subscriber.announces.clone(),
 			routing.is_some(),
 		);
 		// A routing peer is sent everything and sends anything, so neither grant may
@@ -324,12 +340,10 @@ impl RouteStream {
 			streams,
 			routed,
 			answer,
+			peer_left: false,
+			leaving: false,
 			stale: false,
-			stall: Stall {
-				session: subscriber.session.clone(),
-				runtime: subscriber.runtime.clone(),
-				armed: None,
-			},
+			stall: Stall::default(),
 			budget: kio::coop::Budget::new(32),
 		}))
 	}
@@ -337,13 +351,20 @@ impl RouteStream {
 
 impl Running {
 	fn poll(&mut self, subscriber: &Subscriber, publish: &Publish, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		// A draining peer usually stops announcing, so react to the GOAWAY itself.
-		// Idempotent, since the signal stays set.
-		if subscriber.draining.going_away.poll(waiter).is_ready() {
+		// A draining peer usually stops announcing, so react to the GOAWAY itself. Each
+		// signal stays set, so each is taken once rather than locking the node every poll.
+		let going_away = &subscriber.draining.going_away;
+		if !self.peer_left && going_away.poll(waiter).is_ready() {
+			self.peer_left = true;
 			self.routed.goaway();
 		}
-		// A stale peer's routes rank as draining until it is heard again, without the
-		// GOAWAY's lasting word to the mesh.
+		// Our leaving also offers this side's routes over the session as draining. Either way a
+		// successor session to the peer ranks as usual.
+		if !self.leaving && going_away.poll_sent(waiter).is_ready() {
+			self.leaving = true;
+			self.routed.leave();
+		}
+		// A stale peer's routes rank as draining until it is live again, where a GOAWAY lasts.
 		while let Poll::Ready(stale) = subscriber.draining.poll_stale(waiter, self.stale) {
 			self.stale = stale;
 			self.routed.stale(stale);
@@ -376,6 +397,7 @@ impl Running {
 		// read whether or not it reads this side's, so two peers that both fell behind
 		// never wait on each other.
 		loop {
+			self.answer.poll_charge(waiter)?;
 			if let Poll::Ready(Err(err)) = self.poll_send(subscriber, publish, waiter) {
 				return Poll::Ready(Err(err));
 			}
@@ -385,7 +407,7 @@ impl Running {
 		}
 		// Serve the claims whose request queue woke. Each parks on its own waker, so
 		// the rest cost nothing.
-		self.routed.poll(subscriber, waiter);
+		self.routed.poll(waiter);
 		Poll::Pending
 	}
 
@@ -403,7 +425,7 @@ impl Running {
 			// the peer reads this side's stream.
 			for stream in &self.streams {
 				while let Poll::Ready(output) = stream.poll_serve(waiter) {
-					self.routed.output(subscriber, output);
+					self.routed.output(output);
 				}
 			}
 			match self.sending {
@@ -417,7 +439,7 @@ impl Running {
 						Poll::Pending => {
 							// What the node has yet to send stays as large as what changed, however
 							// slowly the peer reads, so only a peer that stops reading is cut off.
-							if self.stall.poll(self.writer.written(), waiter).is_ready() {
+							if self.stall.poll(subscriber, self.writer.written(), waiter).is_ready() {
 								subscriber.origin.stats().route_closed(RouteClose::Stalled);
 								return Poll::Ready(Err(Error::Timeout));
 							}
@@ -439,6 +461,9 @@ impl Running {
 					// A grant change applies before the next batch, so a claim it no longer
 					// covers is ended rather than sent.
 					self.answer.poll_permit(waiter)?;
+					if let Poll::Ready(res) = self.answer.poll_limited(&mut self.writer, waiter) {
+						res?;
+					}
 				}
 				Sending::Closing => {
 					if let Poll::Ready(closed) = self.writer.poll_closed(waiter) {
@@ -493,7 +518,7 @@ impl Running {
 	fn poll_receive(&mut self, subscriber: &Subscriber, waiter: &kio::Waiter) -> Result<bool, Error> {
 		while let Poll::Ready(Ok(reader)) = subscriber.announce_streams.poll_pop(waiter) {
 			// The peer opens one stream for the session.
-			if self.reader.replace(reader).is_some() {
+			if self.reader.replace(*reader).is_some() {
 				subscriber.origin.stats().route_closed(RouteClose::Malformed);
 				return Err(protocol_violation(&subscriber.session, Error::ProtocolViolation));
 			}
@@ -546,7 +571,7 @@ impl Running {
 						return Err(err);
 					}
 				}
-				// The peer is leaving: what it sent ended, and it asks for nothing more.
+				// What the peer sent ended, while what it asked for is still answered.
 				Poll::Ready(Recv::Ended) => {
 					self.finished = true;
 					self.routed.finish();
@@ -579,9 +604,11 @@ impl Publish {
 	pub(in crate::lite) fn idle() -> Self {
 		use crate::model::ProduceTest as _;
 		Self {
-			origin: crate::origin::Config::new(std::num::NonZeroU64::new(0x7e57).unwrap())
-				.produce()
-				.consume(),
+			origin: Arc::new(
+				crate::origin::Config::new(std::num::NonZeroU64::new(0x7e57).unwrap())
+					.produce()
+					.consume(),
+			),
 			auth: crate::auth::Link::new(false),
 			withdrawal: Default::default(),
 			start: Start::Now,

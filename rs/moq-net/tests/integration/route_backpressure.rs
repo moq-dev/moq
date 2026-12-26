@@ -13,7 +13,7 @@ use crate::{mesh_withdraw::produce_origin, support};
 
 use std::{collections::BTreeSet, time::Duration};
 
-use moq_net::{Version, origin};
+use moq_net::{Path, Version, origin, stats};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 use support::{Kind, drain, watch};
 
@@ -27,6 +27,16 @@ const STEP: Duration = Duration::from_millis(500);
 
 /// Peer `a` (client) with `b` (server) as moq-relay's cluster does, gating `b`'s driver.
 async fn peer(a: &origin::Producer, b: &origin::Producer, gate: &kio::Producer<bool>) -> MockPair {
+	counted_peer(a, b, gate, Default::default()).await
+}
+
+/// [`peer`], counting `a`'s side under `stats`.
+async fn counted_peer(
+	a: &origin::Producer,
+	b: &origin::Producer,
+	gate: &kio::Producer<bool>,
+	stats: stats::Session,
+) -> MockPair {
 	let a = a.clone().with_link(origin::Link::Peer);
 	let b = b.clone().with_link(origin::Link::Peer);
 	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
@@ -37,6 +47,7 @@ async fn peer(a: &origin::Producer, b: &origin::Producer, gate: &kio::Producer<b
 	options.server_publish = Some(b.consume().with_hidden(true));
 	options.server_subscribe = Some(b);
 	options.server_gate = Some(gate.consume());
+	options.client_stats = stats;
 	connect_mock(options).await
 }
 
@@ -111,7 +122,9 @@ async fn a_backpressured_routing_link_stays_open_and_converges() {
 async fn a_silent_routing_peer_still_stalls_out() {
 	let [a, b] = [1, 2].map(produce_origin);
 	let gate = kio::Producer::new(true);
-	let pair = peer(&a, &b, &gate).await;
+	let registry = stats::Registry::new(stats::Config::new());
+	let session = (registry.tier(stats::Tier::default())).session(stats::SessionInfo::new(Path::from_static("b")));
+	let pair = counted_peer(&a, &b, &gate, session).await;
 	kio::clock::sim::idle().await;
 
 	*gate.write().ok().unwrap() = false;
@@ -122,5 +135,14 @@ async fn a_silent_routing_peer_still_stalls_out() {
 		.client_transport
 		.close_reason()
 		.expect("`A` closed the stalled link");
-	assert_eq!(reason, "announce stream stalled");
+	assert!(reason.to_lowercase().ends_with("stream stalled"), "{reason}");
+	let mut report = stats::Report::default();
+	registry.report(&mut report, moq_net::clock::Instant::now());
+	let closed = report.sessions[0].presence.routes.closed;
+	assert_eq!((closed.stalled, closed.total()), (1, 1), "{closed:?}");
 }
+
+over_a_link!(
+	a_backpressured_routing_link_stays_open_and_converges,
+	a_silent_routing_peer_still_stalls_out,
+);

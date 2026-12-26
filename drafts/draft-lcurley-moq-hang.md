@@ -130,7 +130,7 @@ Both the root catalog and every map entry (rendition, data track, or include) MA
 - Publishers write on each entry (or root) the highest draft whose fields would be misread by an older consumer, omitting `version` when it is `3`.
 
 In moq-hang-04, no root field requires a root `version`, and only a `track` differing from its entry ID ({{field-track}}) requires an entry `version` of `4`.
-While moq-hang-03 consumers (which ignore `version`) remain relevant, publishers keep `track` equal to the entry ID.
+Publishers MAY keep a rendition ID while moving its `track` to a new name when a decoder identity changes. Readers MUST support entry `version` 4 before using publishers that do so.
 
 ## Binary Fields {#binary}
 Decoder configuration fields carrying raw bytes (notably WebCodecs `description`) are encoded as hex strings ({{!RFC4648, Section 8}}) with no `0x` prefix or separators.
@@ -491,6 +491,7 @@ Readers take the newest complete snapshot and treat broadcast replacement or dec
 ~~~
 type PublisherSnapshot = {
   transport?: Transport,
+  ingest?: Ingest,
   renditions?: { [renditionId: string]: PublisherRendition },
 }
 type ViewerSnapshot = {
@@ -510,16 +511,21 @@ type Transport = {
   rtt?: number, rate?: number, lostBytes?: number, lostPackets?: number,
   sentBytes?: number, uptime?: number, age?: number,
 }
+type Ingest = {
+  rtt?: number, lostPackets?: number, retransmittedPackets?: number,
+  droppedPackets?: number, buffer?: number,
+}
 ~~~
 
 Rules:
-- All numbers are non-negative integers `<= 2^53-1`; malformed/out-of-range known fields MUST be refused, unknown fields ignored (extra sections MAY sit beside `transport`/`renditions`).
+- All numbers are non-negative integers `<= 2^53-1`; malformed/out-of-range known fields MUST be refused, unknown fields ignored (extra sections MAY sit beside the ones defined here).
 - Durations and media timestamps are floored milliseconds; `arrival.wall` is milliseconds since `2020-01-01T00:00:00Z`; rates are bits per second.
-- Absent rendition counters mean `0` (empty rendition entries remain valid); unavailable gauges/transport values MUST be omitted (`null` read as absent), while known zeros MUST be explicit; `arrival` MUST include both `timestamp` and `wall`.
+- Absent rendition counters mean `0` (empty rendition entries remain valid); unavailable gauges and `transport`/`ingest` values MUST be omitted (`null` read as absent), while known zeros MUST be explicit; `arrival` MUST include both `timestamp` and `wall`.
 - Renditions are keyed by the soliciting catalog's unique rendition IDs (even for referenced broadcasts).
 - `frames`/`bytes` count cumulative media payload frames and bytes sent (publisher) or received (viewer); publisher `keyframes` counts sent keyframes and `skipped` frames skipped before sending; viewer `decoded`, `late`, and `errors` count decoded frames, frames too late for playout, and decode errors.
 - `stalls` counts playout stalls, `stalled` is cumulative stalled duration, and `underruns` counts audio buffer underruns; `bitrate` is the latest target encoder bitrate; `arrival` pairs the newest received media timestamp with its arrival wall time.
 - `transport` describes the reporting connection: latest round-trip time `rtt`, estimated bitrate `rate` in the direction the reported media crosses the connection (a publisher's send rate, a viewer's receive rate), cumulative loss counters `lostBytes`/`lostPackets`, cumulative `sentBytes` the connection sent across every broadcast it carries (as its stack counts them), `uptime`, the milliseconds the reporter has run on its monotonic clock, and sample `age` at reporting time; gauges MUST NOT be summed across reports.
+- `ingest` describes the contribution connection feeding the broadcast (e.g., SRT), as its receiving end measures it: latest smoothed round-trip time `rtt`, latest span `buffer` of received media awaiting release, and the cumulative packets found missing (`lostPackets`), received again to repair loss (`retransmittedPackets`), and given up on as too late (`droppedPackets`).
 - MSF conversion carries neither `stats` nor `echo`.
 
 
@@ -613,7 +619,7 @@ An edge serves a broadcast as HLS/DASH using a fixed segment grid derived solely
 - **Segment length**: smallest whole multiple of `sync.interval` that is at least 1 second. Grid lines fall at every multiple of segment length in PTS time.
 - **Placement**: each group spans `[group_start, next_group_start)` (or first frame timestamp if untimed). A group starting within `segment_length / 16` after a grid line belongs to that line's segment; otherwise it belongs to the first grid line it contains, or if it contains none, the line it starts after. Segments hold whole groups and share numbering across all renditions. A segment starts at its first group's start, or at its grid line when that group starts after it; a gap starts at its line; each lasts until the next segment starts. HLS addresses segments by segment number (media sequence and URL), DASH by `$Time$`.
 - **Gaps & overruns**: a grid line where no group starts a segment is emitted as HLS `EXT-X-GAP` and omitted from DASH `SegmentTimeline`. Overrunning groups stay at their first line; surrounding duration policy is up to the edge.
-- **Durations & listing**: `EXT-X-TARGETDURATION` is `ceil(2 * segment_length / 1000)` seconds (where `segment_length` is in milliseconds). A segment is listed once a later segment starts and, where the edge learns where groups end, its last group has ended, or once the track ends (joining mid-segment waits for the next segment start), so its duration and its media agree on where its content ends. Backwards timestamps start a per-rendition discontinuity (`EXT-X-PROGRAM-DATE-TIME` resynchronizes across renditions).
+- **Durations & listing**: `EXT-X-TARGETDURATION` is `ceil(2 * segment_length / 1000)` seconds (where `segment_length` is in milliseconds), or in a playlist of recorded media that is complete, its longest segment duration rounded up to a whole second. A segment is listed once a later segment starts and, where the edge learns where groups end, its last group has ended, or once the track ends (joining mid-segment waits for the next segment start), so its duration and its media agree on where its content ends. Backwards timestamps start a per-rendition discontinuity (`EXT-X-PROGRAM-DATE-TIME` resynchronizes across renditions).
 
 
 # MPEG-TS {#mpegts}
@@ -632,7 +638,8 @@ Sender identity comes from the broadcast path.
 
 # Security Considerations
 - **Path containment**: `broadcast` references ({{field-broadcast}}), `include` references ({{include}}), and `echo` paths ({{media-stats}}) resolve strictly within the consumer's authorized root; consumers MUST reject any reference escaping above that root rather than clamping it.
-- **Untrusted catalog & container metadata**: catalogs, codec `description` blobs, `cmaf` `init` segments, and text cues (`vtt`/`ttml`) are attacker-controlled input passed to decoders and parsers. Consumers MUST reject duplicate JSON keys, out-of-range fields, and malformed renditions ({{malformed}}), and bound catalog/track/group sizes before allocating buffers.
+- **Untrusted catalog & container metadata**: catalogs, codec `description` blobs, `cmaf` `init` segments, and text cues (`vtt`/`ttml`) are attacker-controlled input passed to decoders and parsers. Consumers MUST reject duplicate JSON keys, out-of-range fields, and malformed renditions ({{malformed}}), and bound track and group sizes before allocating buffers.
+- **Catalog limits**: a consumer MUST refuse a catalog snapshot over 1 MiB (1048576 bytes) of uncompressed JSON before parsing it, and a catalog listing over 256 renditions across `video`, `audio`, `text`, and `thumbnail`. An `include` ({{include}}) is not a rendition, and its broadcast's catalog is limited separately, but a consumer may open one catalog per `include`, so it MUST also refuse a catalog listing over 256 of them. A publisher MUST NOT publish a catalog over any of these limits.
 - **Feedback and statistics**: `.echo` broadcasts and `stats.json` carry no authentication beyond MoQ publish/subscribe authorization; receivers MUST NOT trust reported metrics for security or billing decisions.
 - **Transport security**: confidentiality and integrity rely on the underlying {{moql}} transport or end-to-end encryption; catalog metadata itself is visible to relays unless encrypted.
 
@@ -650,11 +657,13 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Defined the range of video `framerate` and the meaning of zero.
+- Limited a catalog to 1 MiB of JSON, 256 renditions, and 256 `include`s.
 - Added the optional `thumbnail` section for still image renditions ({{thumbnail}}).
 - Restricted the VP9 full-range flag to `00` or `01`.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
+- Added the optional publisher snapshot `ingest` section.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - Added the `cea608` text `format` and the text `channel` field, which is part of a text track's identity.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
@@ -666,6 +675,7 @@ This document has no IANA actions.
 - A root member this draft defines has its shape, or the catalog is refused: a section or field of the wrong type, `null`, or out of range is never read as absent. An application MUST NOT carry its own data under a root key this draft defines.
 - Replaced the root `archive` and `clock` sections, and the timeline track the archive named, with the root `sync` section ({{sync}}): `sync.clock` is the former root `clock`, which every track, the catalog track included, converts into, and `sync.interval` is the longest group of any audio or video track, fixed for the broadcast. Removed the Timeline section.
 - Added the HLS and DASH section ({{hls}}): an edge numbers segments on the grid `sync.interval` fixes, each segment the smallest whole multiple of the interval at least a second long and starting at the group containing its line, and lists a line no group starts as a gap.
+- An HLS playlist of complete recorded media takes its target duration from its longest segment.
 - Removed the Recording section: the store layout is a moq-archive format, documented with that crate, not part of this draft.
 - Removed the MPEG-TS Service Information section: {{moqmpegts}} defines the `mpegts` root section.
 - Removed the Discovery section.

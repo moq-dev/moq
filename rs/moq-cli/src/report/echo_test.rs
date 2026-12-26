@@ -14,6 +14,7 @@ struct Feedback {
 
 /// Discovery, live feedback, and final TS counters share a paused clock and in-memory origin.
 #[tokio::test(start_paused = true)]
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 async fn export_echo_reports_where_the_import_solicits() {
 	let (expected, _) = written(CLIP);
 	let origin = moq_tokio::origin::spawn();
@@ -41,7 +42,8 @@ async fn export_echo_reports_where_the_import_solicits() {
 
 	let args = SubscribeArgs {
 		format: SubscribeFormat::Ts,
-		max_delay: Duration::from_secs(4),
+		max_delay: None,
+		delay: Some(Duration::from_secs(4)),
 		follow: Duration::ZERO,
 		stitch: false,
 		fragment_duration: None,
@@ -58,6 +60,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 		origin: origin.clone(),
 		name: "alice".parse().unwrap(),
 		connection: None,
+		grant: None,
 	};
 	let mut echo = Echo::new(target, subscribe.source().clone(), CatalogFormat::Hang);
 	let source = subscribe.source().clone();

@@ -723,7 +723,8 @@ fn routes_at_the_hop_limit_are_refused() {
 
 /// `arrive` is the algebra's `extend` at a receiver holding one floor and one named
 /// drain, for a route sent across `N` nodes among relays 2 to 5 that names no relay of
-/// the receiver's, as `onward` sends; `H` is `N + 1`. It never improves the route's rank,
+/// the receiver's, as `onward` sends; `H` is `N + 1`. The router names no node draining, but
+/// [`Here::draining`] stays public, so its rule stays proved. It never improves the route's rank,
 /// and over a port costing at least 1 it strictly worsens it.
 ///
 /// The floor joins relays 2 and 3, at any session, and the drain names relay `DRAIN`,

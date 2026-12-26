@@ -61,7 +61,7 @@ pub struct Config {
 	pub version: Version,
 	/// Flow-control windows and stream counts; each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data
+	/// outgoing data held until acknowledged
 	pub limits: Limits,
 	/// Whether streams of equal priority take turns frame by frame, rather than one finishing
 	/// first
@@ -120,6 +120,11 @@ impl Config {
 		limit(self.limits.stream_receive_window, 256 << 10)
 	}
 
+	fn initial_bidi_window(&self) -> VarInt {
+		let window = self.stream_receive_window();
+		limit(self.limits.initial_bidi_window, window.into_inner()).min(window)
+	}
+
 	fn send_window(&self) -> u64 {
 		self.limits.send_window.map_or(8 << 20, NonZeroU64::get)
 	}
@@ -136,6 +141,8 @@ struct Sent {
 	streams: frame::StreamMetaVec,
 	/// Each reset frame's stream and Reliable Size
 	resets: Vec<(crate::StreamId, u64)>,
+	/// Each STOP_SENDING frame's stream
+	stops: Vec<crate::StreamId>,
 }
 
 /// How a [`Connection`] ended, if it has, during the handshake or after it
@@ -203,6 +210,7 @@ impl Connection {
 			config.stream_receive_window(),
 		);
 		streams.set_ordered();
+		streams.set_initial_bidi_window(config.initial_bidi_window());
 		let timer = Timer::new(config.handshake_timeout, config.limits.ping_interval, now);
 		Self {
 			side,
@@ -346,7 +354,7 @@ impl Connection {
 	/// The next record to write, without its Size field, or the next frame on draft-00, or wait
 	/// for one
 	///
-	/// Its stream data and resets count as acknowledged only once [`Self::transmitted`] reports
+	/// Its stream data, resets, and stops count as acknowledged only once [`Self::transmitted`] reports
 	/// the transport took it. Pending registers `waiter` until the application queues something, as
 	/// on QUIC. Poll again after [`Self::handle_record`] and at [`Self::poll_timeout`].
 	pub fn poll_transmit(&mut self, waiter: &kio::Waiter, now: Instant) -> Poll<Bytes> {
@@ -360,7 +368,7 @@ impl Connection {
 	}
 
 	/// The transport took the oldest record [`Self::poll_transmit`] handed out, so its stream
-	/// data and resets are acknowledged, which a reliable transport delivers
+	/// data, resets, and stops are acknowledged, which a reliable transport delivers
 	///
 	/// Report it once the record left the process, such as after a flush to the socket, not
 	/// when a user-space buffer took it. A record the transport never takes, as when it fails,
@@ -370,14 +378,17 @@ impl Connection {
 			return;
 		};
 		for (id, reliable_size) in sent.resets {
-			self.streams.reset_acked(id, reliable_size);
+			self.streams.reset_acked(id, reliable_size, &mut self.pending);
+		}
+		for id in sent.stops {
+			self.streams.stop_sending_acked(id);
 		}
 		let mut queued = false;
 		for meta in sent.streams {
 			let id = meta.id;
 			// A reset held until the peer has the data below its Reliable Size goes out now
-			if let Some(reliable_size) = self.streams.received_ack_of(meta) {
-				self.pending.reset_stream.push((id, reliable_size));
+			if let Some(reliable_size) = self.streams.received_ack_of(meta, &mut self.pending) {
+				self.pending.reset_stream.insert(id, reliable_size);
 				queued = true;
 			}
 		}
@@ -411,7 +422,7 @@ impl Connection {
 			self.unconfirmed.push_back(sent);
 			return Some(buf);
 		}
-		self.split(buf, sent.resets);
+		self.split(buf, sent);
 		let (frame, sent) = self.queued.pop_front()?;
 		self.unconfirmed.push_back(sent);
 		Some(frame)
@@ -598,8 +609,8 @@ impl Connection {
 			VarInt::from_u64(timeout.as_millis() as u64).unwrap_or(VarInt::MAX)
 		});
 		tp.initial_max_data = config.receive_window();
-		tp.initial_max_stream_data_bidi_local = config.stream_receive_window();
-		tp.initial_max_stream_data_bidi_remote = config.stream_receive_window();
+		tp.initial_max_stream_data_bidi_local = config.initial_bidi_window();
+		tp.initial_max_stream_data_bidi_remote = config.initial_bidi_window();
 		tp.initial_max_stream_data_uni = config.stream_receive_window();
 		tp.initial_max_streams_bidi = config.max_streams();
 		tp.initial_max_streams_uni = config.max_streams();
@@ -685,9 +696,14 @@ impl Connection {
 		let mut written = ThinRetransmits::default();
 		self.streams
 			.write_control_frames(buf, &mut self.pending, &mut written, &mut self.stats, budget);
-		let resets = written
+		let (resets, stops) = written
 			.get()
-			.map(|written| written.reset_stream.clone())
+			.map(|written| {
+				(
+					written.reset_stream.iter().map(|(&id, &size)| (id, size)).collect(),
+					written.stop_sending.iter().map(|frame| frame.id).collect(),
+				)
+			})
 			.unwrap_or_default();
 
 		// Stream data and datagrams last, so a STREAM frame without a Length field runs to the
@@ -700,12 +716,12 @@ impl Connection {
 			return None;
 		}
 		self.timer.on_send(now);
-		Some(Sent { streams, resets })
+		Some(Sent { streams, resets, stops })
 	}
 
 	/// Queue a draft-00 batch one frame per message, each STREAM frame with its Length field, the
-	/// batch's `resets` acknowledged with its last frame
-	fn split(&mut self, mut buf: Bytes, resets: Vec<(crate::StreamId, u64)>) {
+	/// `batch`'s resets and stops acknowledged with its last frame
+	fn split(&mut self, mut buf: Bytes, batch: Sent) {
 		let first = self.queued.len();
 		while !buf.is_empty() {
 			let before = buf.clone();
@@ -737,14 +753,15 @@ impl Connection {
 			};
 			let sent = Sent {
 				streams: std::iter::once(meta).collect(),
-				resets: Vec::new(),
+				..Default::default()
 			};
 			self.queued.push_back((frame, sent));
 		}
 		if self.queued.len() > first
 			&& let Some((_, last)) = self.queued.back_mut()
 		{
-			last.resets = resets;
+			last.resets = batch.resets;
+			last.stops = batch.stops;
 		}
 	}
 
@@ -760,13 +777,6 @@ impl Connection {
 		if size as u64 > limit {
 			return Err(TransportError::FRAME_ENCODING_ERROR(oversized));
 		}
-		// What the record keeps allocated while a stream holds a slice of it, which bounds how
-		// much memory the peer's buffered data pins. A transport may slice records out of a
-		// shared read buffer of `MAX_FRAME_SIZE`, grown to fit the largest record allowed, so
-		// count at least that much.
-		let allocation = size
-			.max(MAX_FRAME_SIZE)
-			.max(usize::try_from(limit).unwrap_or(usize::MAX));
 
 		let mut frames = 0;
 		loop {
@@ -785,7 +795,7 @@ impl Connection {
 					"draft-00 message carries more than one frame",
 				));
 			}
-			self.on_frame(frame, allocation, frame_len, now)?;
+			self.on_frame(frame, frame_len, now)?;
 			if self.is_closed() {
 				// The peer closed; ignore the rest
 				return Ok(());
@@ -809,13 +819,7 @@ impl Connection {
 		self.terminate(ConnectionError::TransportError(err), Some(frame));
 	}
 
-	fn on_frame(
-		&mut self,
-		frame: wire::Frame,
-		allocation: usize,
-		frame_len: usize,
-		now: Instant,
-	) -> Result<(), TransportError> {
+	fn on_frame(&mut self, frame: wire::Frame, frame_len: usize, now: Instant) -> Result<(), TransportError> {
 		let params = matches!(frame, wire::Frame::TransportParameters(_));
 		let padding = matches!(frame, wire::Frame::Quic(frame::Frame::Padding));
 		if params && self.peer.is_some() {
@@ -861,7 +865,7 @@ impl Connection {
 				if let Some(offset) = self.streams.rx_offset(stream.id) {
 					stream.offset = offset;
 				}
-				return self.on_stream(stream, allocation);
+				return self.on_stream(stream);
 			}
 			wire::Frame::Quic(frame) => frame,
 		};
@@ -877,7 +881,7 @@ impl Connection {
 				{
 					return Err(TransportError::PROTOCOL_VIOLATION("stream data out of order"));
 				}
-				self.on_stream(stream, allocation)?;
+				self.on_stream(stream)?;
 			}
 			frame::Frame::ResetStream(reset) => {
 				if reset.reliable_size.is_some() && self.config.version != Version::QMux02 {
@@ -885,18 +889,18 @@ impl Connection {
 					err.frame = Some(frame::FrameType::RESET_STREAM_AT);
 					return Err(err);
 				}
-				if self.streams.received_reset(reset)? {
+				if self.streams.received_reset(reset, &mut self.pending)? {
 					self.pending.max_data = true;
 				}
 			}
 			frame::Frame::StopSending(frame::StopSending { id, error_code }) => {
-				if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code)? {
-					self.pending.reset_stream.push((id, reliable_size));
+				if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code, &mut self.pending)? {
+					self.pending.reset_stream.insert(id, reliable_size);
 				}
 			}
 			frame::Frame::MaxData(max) => self.streams.received_max_data(max),
 			frame::Frame::MaxStreamData { id, offset } => {
-				self.streams.received_max_stream_data(id, offset)?;
+				self.streams.received_max_stream_data(id, offset, &mut self.pending)?;
 			}
 			frame::Frame::MaxStreams { dir, count } => {
 				self.streams.received_max_streams(dir, count)?;
@@ -905,11 +909,7 @@ impl Connection {
 				trace!(offset, "peer is blocked at the connection level");
 			}
 			frame::Frame::StreamDataBlocked { id, offset } => {
-				if id.initiator() == self.side && id.dir() == Dir::Uni {
-					return Err(TransportError::STREAM_STATE_ERROR(
-						"STREAM_DATA_BLOCKED on send-only stream",
-					));
-				}
+				self.streams.validate_receive_id(id)?;
 				trace!(stream = %id, offset, "peer is blocked at the stream level");
 			}
 			frame::Frame::StreamsBlocked { dir, limit } => {
@@ -950,8 +950,8 @@ impl Connection {
 		Ok(())
 	}
 
-	fn on_stream(&mut self, stream: frame::Stream, allocation: usize) -> Result<(), TransportError> {
-		if self.streams.received(stream, allocation)? {
+	fn on_stream(&mut self, stream: frame::Stream) -> Result<(), TransportError> {
+		if self.streams.received(stream, &mut self.pending)? {
 			self.pending.max_data = true;
 		}
 		Ok(())
@@ -997,7 +997,8 @@ impl Connection {
 			false => None,
 		};
 		let probing = self.config.version.uses_records();
-		self.timer.established(idle, self.config.rtt_interval, probing, now);
+		self.timer
+			.established(idle, self.config.idle_timeout, self.config.rtt_interval, probing, now);
 		self.peer = Some(peer);
 		self.streams.waits.connected();
 		Ok(())

@@ -7,6 +7,7 @@ import type { Audience } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
 import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
+import type { SessionProps } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, inspect, type Probe, type Stats, type TransportStats, transportStats } from "../connection/stats.ts";
@@ -19,6 +20,7 @@ import {
 	ProtocolViolation,
 	peerEnded,
 	SessionCode,
+	SessionError,
 	StreamCode,
 	sessionCause,
 } from "../error.ts";
@@ -28,6 +30,8 @@ import { lines } from "../open.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, Stream, Writer } from "../stream.ts";
+import { Count } from "../util/count.ts";
+import { MAX_DISCOVERY_STREAMS, Slots } from "../util/limits.ts";
 import { Observed } from "../util/observed.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { Budget } from "../util/yield.ts";
@@ -64,9 +68,6 @@ import {
 	versionName,
 } from "./version.ts";
 
-// A buffered initial listing can span thousands of messages without yielding to the browser.
-const announceBudget = new Budget();
-
 /**
  * Constructor options for {@link Connection}.
  *
@@ -86,13 +87,13 @@ export interface ConnectionProps {
 	/** The auth handle to build the session on, or undefined for one of its own. */
 	handle?: Auth.Handle;
 	/**
-	 * Whether this side dialed. Only the dialing side aborts on a publication its grant does
+	 * Whether this side dialed. Only the dialing side reports a publication its grant does
 	 * not cover: a server publishes whatever the peer may read, not what it intends to push.
 	 * Defaults to true.
 	 */
 	client?: boolean;
 	/** The connection credential the client's SETUP presents, on versions that carry one (lite-07+). */
-	token?: Uint8Array;
+	token?: SessionProps["token"];
 	/** The implementation our SETUP advertises (lite-05+). Defaults to this library's; empty sends nothing. */
 	implementation?: string;
 	/** The PROBE target to send a peer that advertised `Increase`, in bits per second; zero sends none. */
@@ -152,6 +153,9 @@ export class Connection implements Session {
 	// The received unidirectional streams still being read, which a closing session drains.
 	#unis = new Set<Promise<void>>();
 
+	// The peer's bidirectional streams still being served, which end before the publisher does.
+	#bidis = new Set<Promise<void>>();
+
 	/** The peer's PROBE estimates; see {@link Session.probe}. */
 	readonly probe: Getter<Probe>;
 
@@ -181,6 +185,8 @@ export class Connection implements Session {
 	#peerLeft: { finished: boolean } | undefined;
 	// The transport closed, so a stream breaking says nothing about the peer.
 	#transportClosed = false;
+	// A buffered initial listing can span thousands of messages without yielding to the browser.
+	#announceBudget = new Budget();
 
 	// Written by the Subscriber as PROBE messages arrive.
 	#probe = new Observed<Probe>({});
@@ -202,6 +208,16 @@ export class Connection implements Session {
 
 	// The peer's GOAWAY. Lite carries no deadline, so only the URI is set.
 	#goaway = new Once<Received>();
+
+	// Set by the peer's GOAWAY or our own leaving, whichever comes first: either way the session
+	// is going, so its routes rank as draining and its readers move to a replacement's.
+	#departing = new Once<Received>();
+
+	// What the session carries in either direction, and the announce requests owed their initial set.
+	#work = new Count();
+	#announcing = new Count();
+	/** The Announce streams the peer holds. */
+	#discoveries = new Slots(MAX_DISCOVERY_STREAMS, { reason: "too many announce streams" });
 
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
@@ -232,8 +248,16 @@ export class Connection implements Session {
 		if (cost === 0n && hasRoutes(version)) throw new RangeError("a moq-lite-07 link cannot cost 0");
 		this.#cost = cost;
 		this.url = url;
-		// Older versions carry the credential in the URL instead.
-		this.#token = client && hasAuth(version) ? token : undefined;
+		if (client && token !== undefined) {
+			if (typeof token === "string") {
+				// Older versions carry string credentials in the URL instead.
+				if (hasAuth(version)) this.#token = new TextEncoder().encode(token);
+			} else {
+				if (!hasAuth(version)) throw new Error("moq-lite before 07 cannot carry a binary SETUP token");
+				if (token.kind !== 0n) throw new Error("moq-lite requires SETUP token kind zero");
+				this.#token = token.value;
+			}
+		}
 		this.#quic = quic;
 		this.#session = session;
 		// The session stream was opened at the SETUP exchange's version; the rest of it speaks this one.
@@ -282,14 +306,20 @@ export class Connection implements Session {
 			(info) => this.#closed.set(fromClose(info)),
 			(err: unknown) => this.#closed.set(error(err)),
 		);
-		// Lite-07: a send on this endpoint's Announce Stream failed while the session lives. On
-		// native WebTransport, a peer that stopped it with no code of its own is leaving, as a
-		// server closing the session stops it before its close arrives: the peer's routes end, and
-		// the session's close says why. Otherwise what this endpoint said is lost and the session
-		// cannot go on, as rs/moq-net closes it.
+		// Lite-07: this endpoint's Announce Stream broke while the session lives, so what it said is
+		// lost and the session cannot go on, as rs/moq-net closes it.
 		if (hasRoutes(version)) {
-			void AnnounceStream.of(quic, version).broken.then((err) => {
+			void AnnounceStream.of(quic, version).broken.then((why) => {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
+				if (why.kind === "stalled") {
+					const reason = "announce stream stalled";
+					quic.close({ closeCode: SessionCode.Timeout, reason });
+					return this.#fail(new SessionError(SessionCode.Timeout, { reason }));
+				}
+				const { err } = why;
+				// On native WebTransport, a peer that stopped the stream with no code of its own is leaving,
+				// as a server closing the session stops it before its close arrives: the peer's routes
+				// end, and the session's close says why.
 				if (peerEnded(quic, err)) return this.#announceFinished(false);
 				// Not a clean close: the peer learns that what this endpoint said was lost.
 				quic.close({ closeCode: SessionCode.Internal, reason: closeReason("announce stream failed") });
@@ -312,19 +342,25 @@ export class Connection implements Session {
 				ready: this.#auth.setupAnswered(),
 			},
 			audience,
+			this.#work,
 		);
+		this.#goaway.changed((goaway) => {
+			if (goaway && this.#departing.peek() === undefined) this.#departing.set(goaway);
+		});
 		this.#subscriber = new Subscriber(
 			this.#quic,
 			this.#version,
 			this.hop,
 			this.#probe,
 			this.#peerSetup,
-			this.#goaway,
+			this.#departing,
 			this.#auth.scope,
 			undefined,
 			this.#auth,
 			{ cost, priority },
 			liveness,
+			this.#work,
+			this.#announcing,
 		);
 		this.#client = client;
 		this.#implementation = implementation;
@@ -344,6 +380,8 @@ export class Connection implements Session {
 				this.#onPeerLeaving.add(fn);
 				return () => this.#onPeerLeaving.delete(fn);
 			},
+			work: this.#work,
+			announcing: this.#announcing,
 			auth: this.#auth,
 		});
 
@@ -353,6 +391,7 @@ export class Connection implements Session {
 	#leave(): void {
 		if (this.#phase.kind !== "open") return;
 		this.#phase = { kind: "leaving" };
+		if (this.#departing.peek() === undefined) this.#departing.set({ uri: "" });
 		if (!hasGoaway(this.#version)) return;
 		const version = this.#version;
 		const send = async () => {
@@ -415,13 +454,25 @@ export class Connection implements Session {
 		this.#closeTransport();
 	}
 
-	#closeTransport(): void {
+	#closeTransport(info?: WebTransportCloseInfo): void {
 		try {
 			// TODO: For whatever reason, this try/catch doesn't seem to work..?
-			this.#quic.close();
+			this.#quic.close(info);
 		} catch {
 			// ignore
 		}
+	}
+
+	// Close over a failed task, telling the peer why. Does nothing to a transport already closed.
+	#closeFatal(err: Error): void {
+		if (closeViolation(this.#quic, err)) return;
+		// A native peer that ended the stream with no code of its own is leaving, not failing.
+		if (peerEnded(this.#quic, err)) {
+			this.#closeTransport();
+			return;
+		}
+		const closeCode = err instanceof SessionError ? err.code : SessionCode.Internal;
+		this.#closeTransport({ closeCode, reason: closeReason(err.message) });
 	}
 
 	// End the received tracks with the session's end, then tear down the rest.
@@ -432,7 +483,8 @@ export class Connection implements Session {
 
 	async #run(): Promise<void> {
 		const unis = this.#runUnis();
-		const tasks: Promise<void>[] = [this.#runSession(), this.#runBidis(), unis];
+		const bidis = this.#runBidis();
+		const tasks: Promise<void>[] = [this.#runSession(), bidis, unis];
 
 		if (this.#ourProbe !== undefined) {
 			tasks.push(this.#sendSetup(this.#ourProbe));
@@ -443,7 +495,7 @@ export class Connection implements Session {
 			effect.spawn(() => this.#subscriber.runProbe(effect.abort, this.#probeTarget));
 		});
 
-		// Fail loud on a publication our grant never covers, once the peer has answered the
+		// Report a publication our grant never covers, once the peer has answered the
 		// credential we presented at setup.
 		if (this.#client && hasAuth(this.#version)) {
 			tasks.push(this.#publisher.runEnforce(this.#auth.setupAnswered(), this.#auth));
@@ -471,15 +523,22 @@ export class Connection implements Session {
 			const err = fatal ?? (await closeError(this.#quic));
 			// A failed task can end the session over a live transport. Closing it first ends
 			// every read the drain waits on.
-			this.#closeTransport();
+			if (fatal) this.#closeFatal(fatal);
+			else this.#closeTransport();
 			// The peer's close can overtake the group streams and SUBSCRIBE FIN it sent first.
 			// Read what already arrived, so a track its publisher ended finishes rather than aborts.
 			// Accepting yields to the host, so take the streams still queued before draining.
 			await unis.catch(() => {});
 			await Promise.all([...this.#unis, this.#subscriber.drain()]);
 			// The session ended under every track it was receiving, so they end with its
-			// error: a clean close from either side reads as a cancelled session.
-			this.#fail(err);
+			// error: a clean close from either side reads as a cancelled session. Before the wait
+			// below, since a request may be serving one of them.
+			this.#subscriber.close(err);
+			// The closed transport ends every request the peer made. Let them finish with the
+			// publisher before releasing it.
+			await bidis.catch(() => {});
+			await Promise.all(this.#bidis);
+			this.abort();
 		}
 	}
 
@@ -542,7 +601,7 @@ export class Connection implements Session {
 			const stream = await Stream.accept(this.#quic, this.#version);
 			if (!stream) break;
 
-			this.#runBidi(stream)
+			const task = this.#runBidi(stream)
 				.catch((err: unknown) => {
 					stream.writer.reset(err);
 					stream.reader.stop(err);
@@ -553,7 +612,9 @@ export class Connection implements Session {
 				})
 				.finally(() => {
 					stream.writer.close();
+					this.#bidis.delete(task);
 				});
+			this.#bidis.add(task);
 		}
 	}
 
@@ -569,31 +630,42 @@ export class Connection implements Session {
 			throw new ProtocolViolation("duplicate session stream");
 		} else if (typ === StreamId.Announce && !hasRoutes(this.#version)) {
 			// Lite-07 asks on its Announce Stream instead, and knows no such stream type.
-			const msg = await AnnounceRequest.decode(stream.reader, this.#version);
-			await this.#publisher.runAnnounce(msg, stream);
+			if (!this.#discoveries.tryAcquire()) throw unsupported("another ANNOUNCE_REQUEST");
+			try {
+				const msg = await AnnounceRequest.decode(stream.reader, this.#version);
+				await this.#publisher.runAnnounce(msg, stream);
+			} finally {
+				this.#discoveries.release();
+			}
 		} else if (typ === StreamId.Subscribe) {
 			// Owed from dispatch, so a close that lands mid-decode still waits for the request.
-			await this.#publisher.owe(
-				(async () => {
-					const msg = await Subscribe.decode(stream.reader, this.#version);
-					await this.#publisher.runSubscribe(msg, stream);
-				})(),
+			await this.#work.track(
+				this.#publisher.owe(
+					(async () => {
+						const msg = await Subscribe.decode(stream.reader, this.#version);
+						await this.#publisher.runSubscribe(msg, stream);
+					})(),
+				),
 			);
 		} else if (typ === StreamId.Datagrams) {
 			if (!hasDatagramTracks(this.#version)) throw unsupported("DATAGRAMS");
-			await this.#publisher.owe(
-				(async () => {
-					const msg = await Datagrams.decode(stream.reader, this.#version);
-					await this.#publisher.runDatagrams(msg, stream);
-				})(),
+			await this.#work.track(
+				this.#publisher.owe(
+					(async () => {
+						const msg = await Datagrams.decode(stream.reader, this.#version);
+						await this.#publisher.runDatagrams(msg, stream);
+					})(),
+				),
 			);
 		} else if (typ === StreamId.Fetch) {
 			if (!hasFetch(this.#version)) throw unsupported("FETCH");
-			await this.#publisher.owe(
-				(async () => {
-					const msg = await Fetch.decode(stream.reader, this.#version);
-					await this.#publisher.runFetch(msg, stream);
-				})(),
+			await this.#work.track(
+				this.#publisher.owe(
+					(async () => {
+						const msg = await Fetch.decode(stream.reader, this.#version);
+						await this.#publisher.runFetch(msg, stream);
+					})(),
+				),
 			);
 		} else if (typ === StreamId.Track) {
 			if (!hasTrackStream(this.#version)) throw unsupported("TRACK");
@@ -691,7 +763,7 @@ export class Connection implements Session {
 	async #runAnnounce(stream: Reader) {
 		let finished = true;
 		for (;;) {
-			const pause = announceBudget.poll();
+			const pause = this.#announceBudget.poll();
 			if (pause !== undefined) await pause;
 			let msg: AnnounceBroadcast | undefined;
 			try {
@@ -723,6 +795,8 @@ export class Connection implements Session {
 	#announceFinished(finished: boolean): void {
 		if (!this.#peerLeft) {
 			this.#peerLeft = { finished };
+			// Leaving, it may never deliver the initial set, so the session never reads as holding it.
+			this.#announcing.hold();
 			for (const fn of this.#onPeerLeaving) fn(finished);
 			this.#onPeerLeaving.clear();
 		}

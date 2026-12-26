@@ -7,7 +7,7 @@ infrastructure.
 | ----------- | --------------- | --------------- | --------------------------------------- |
 | `infra/apt` | `apt.moq.dev`   | `apt-moq-dev`   | Debian/Ubuntu package repository        |
 | `infra/rpm` | `rpm.moq.dev`   | `rpm-moq-dev`   | Fedora/RHEL package repository          |
-| `infra/moq-sh` | `moq.sh`     |                 | The `moq` installer script              |
+| `infra/moq-sh` | `moq.sh`     |                 | The `moq` and `moq-relay` installer     |
 | `infra/mbx` |                 | `mbx-moq-dev` (B2) | Retired Rust build cache; CI uses Kixel Quest's shared one |
 | `infra/nix` | `nix.moq.dev`   | `nix-moq-dev`, `nix-ci-moq-dev` (B2) | Nix binary cache   |
 | `infra/corpus` | `corpus.moq.dev` | `corpus-moq-dev`, `corpus-private-moq-dev` | Video-quality corpus |
@@ -43,7 +43,8 @@ Each recipe runs `bun install` and `bun wrangler deploy`. The
 the DNS record on first deploy.
 
 moq.sh also deploys from CI (`.github/workflows/moq-sh.yml`): on a push to
-`release` that touches `infra/moq-sh/`, and after every `moq-cli` release.
+`release` that touches `infra/moq-sh/`, and after every `moq-cli` or
+`moq-relay` release.
 Its `CLOUDFLARE_API_TOKEN` secret holds account Workers Scripts Write and
 Account Settings Read, plus Workers Routes Write on the `moq.sh` zone, which
 `wrangler deploy` needs to check the custom domain on every deploy. That can
@@ -59,9 +60,9 @@ names the Environment, and a branch that is not on the list fails to start it.
 
 | Environment | Deployable from | Holds |
 | --- | --- | --- |
-| `bot` | `main`, `release`, `moq-ffi-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
+| `bot` | `main`, `release`, `moq-ffi-v*`, `moq-cli-v*`, `moq-relay-v*`, `moq-gst-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
 | `publish` | `release`, `libmoq-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those. crates.io's trusted publishers name it too |
-| `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s failure posts |
+| `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s posts about tags, `release`, and cancelled runs |
 | `cache-write` | `main`, binary release tags | The Nix cache write keys ([below](#bootstrapping-the-nix-cache)) |
 | `corpus` | `main` | The private corpus's read key ([below](#bootstrapping-the-video-corpus)) |
 | `npm` | `release` | Nothing; npm's trusted publisher names it |
@@ -72,9 +73,9 @@ names the Environment, and a branch that is not on the list fails to start it.
 `workflow_run`, schedule, and default dispatch jobs run as `main`, so no job
 that names `publish` runs that way: a tag's own run calls its publishers as
 reusable workflows or dispatches them with `--ref` naming the tag or `release`
-(`sh/gh/trigger-repo-publish.sh`). The `workflow_run` publishers that remain
-need only the moq-bot key and name `bot`. `publish` admits only `release` and
-the release tags.
+(`sh/gh/trigger-repo-publish.sh`). The one `workflow_run` publisher left,
+`release-py.yml`, names `pypi`, which holds no secrets. `publish` admits only
+`release` and the release tags.
 A job that needs only the moq-bot key, such as Dependabot's, names `bot`; the merge queue's
 build holds no secrets, and the queue watcher runs on the maintainer's host, outside Actions. A job that also runs dry on other refs names the Environment
 only when it publishes, as in `environment: ${{ github.ref_type == 'tag' &&
@@ -156,12 +157,13 @@ regenerates the repository metadata, signs it, and uploads the diff.
 
 PRs land through GitHub's merge queue, one at a time, squashed on `main` and
 as merge commits on `release`. Each
-`merge_group` build runs `just ci "$BASE"` against the group's base on the
-self-hosted `public` runners (labels `self-hosted` and `public`, with their
-local caches, `perf`, and `/dev/kvm`), without secrets beyond the read-only job
+`merge_group` build runs `just ci "$BASE"` against the group's base on
+self-hosted runners with local caches and `perf`: arm64 for `main` (label
+`public-linux-arm64`) and x86-64 for `release` (label `public`). It runs
+without secrets beyond the read-only job
 token (a `release` group's API diff lists release assets with it), and read-only
-(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). The
-`public` runner group admits only allowlisted workflows (kixel-ai/dotfiles
+(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). Both
+runner groups admit only allowlisted workflows (kixel-ai/dotfiles
 `nixos/modules/ci-public-workflows.nix`), this repository's `queue-build.yml`
 at `refs/heads/main` among them, so no workflow outside that list, a fork's
 included, reaches them. The `main` and `release`
@@ -186,12 +188,12 @@ The job trades its GitHub OIDC token at `kixel.quest` for a short-lived key,
 so a hosted job grants `id-token: write` and this repository holds no cache
 key. Kixel Quest picks the mode: a push or schedule on protected `main` writes,
 and every other run reads, including a dispatch on any branch and every
-`release` run. A job that must not publish, such as Nightly's Gate, passes
+`release` run. A job that must not publish, such as Weekly release's Gate, passes
 `write: false`. The merge queue's self-hosted build uses its persistent local
 store and needs no key.
 
 Nothing here reads the old `mbx-moq-dev` bucket or the `MBX_B2_*` secrets;
-[retire-infra-nix](../quest/0.22.0/ci/retire-infra-nix.md) deletes them.
+[retire-infra-nix](../quest/0.24/retire-infra-nix.md) deletes them.
 
 ## Rotating the signing key
 
@@ -233,11 +235,12 @@ build closure from `nix develop --profile`, uploading only missing paths, plus
 builds outside the dev shell. Both Linux runners also publish the pinned
 `.#swole` benchmark runner for Instructions and Weekly.
 
-On every push to `main`, `cache.yml` publishes `moq-relay`, `moq`, `moq-boy`
-and `moq-shaper` on x86_64 and aarch64 Linux. Each runner finishes its active
-upload while newer pushes replace only its pending job. Smoke's Nix lane uses
-`just gh cache-rev` to pin the newest push whose x86_64 job succeeded, even if
-the ARM job failed or is still running. Each package builds one derivation per
+At 06:00 UTC each day, or on a manual dispatch on `main`, `cache.yml`
+publishes `moq-relay`, `moq`, `moq-boy` and `moq-shaper` on x86_64 and
+aarch64 Linux. Each runner finishes its active upload while newer runs wait.
+Smoke's Nix lane uses `just gh cache-rev` to pin the newest scheduled or
+manually dispatched run whose x86_64 job succeeded, even if the ARM job failed
+or is still running. Each package builds one derivation per
 crate (`nix/crates.nix`). Publishing `.#<package>.deps` first lets later builds
 reuse unchanged crates even if the package build fails.
 
@@ -254,6 +257,7 @@ paths before their dependents expire, so `flake.nix` sets `fallback = true`.
 `cache-warm.yml` keeps one active and one pending run per runner. A push that
 skips the dev-shell matrix leaves its objects to expire 7 to 14 days after the
 last refresh. The next input change or manual dispatch republishes them.
+`cache.yml` refreshes the closure Smoke pins daily.
 
 Both buckets live in Backblaze B2's `us-east-005` region. They are private:
 the Worker signs each read (SigV4) with the bucket's read-only key, so nobody
@@ -390,7 +394,7 @@ To rotate the key, run `keygen` again and add the new public key next to the
 old one in `flake.nix`. Drop the old key once nothing signed with it matters:
 never for released ones unless they are re-signed, and for CI paths only after
 emptying `nix-ci-moq-dev`, since the refresh keeps the newest cached commit's
-paths, with their old signatures, indefinitely. The next Cache push refills it.
+paths, with their old signatures, indefinitely. The next scheduled or manually dispatched Cache run refills it.
 
 ## Bootstrapping the Maven repository
 

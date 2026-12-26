@@ -9,7 +9,7 @@ use crate::auth::{MoqCredential, MoqGrantConsumer, MoqTokenWatch};
 use crate::bandwidth::MoqAllocator;
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
-use crate::ffi::Task;
+use crate::ffi::{Poisonable, Task};
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
 
 /// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
@@ -116,7 +116,8 @@ pub struct MoqClientTls {
 /// one; `gso` and `mtu_discovery` leave the choice to the backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqQuicConfig {
-	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint; 0 is refused.
+	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint, and on those
+	/// this endpoint opens; 0 is refused.
 	///
 	/// MoQ opens a stream per group, and for a subscriber those arrive from the peer, so an
 	/// endpoint subscribing to many tracks wants this raised.
@@ -240,7 +241,7 @@ pub struct MoqWebSocketConfig {
 /// Until the peer has accepted a session's credential or drained a session with a GOAWAY
 /// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a
 /// closed session, such as a refused credential, ends the connection with its error rather
-/// than retrying. The delay starts at `initial`, multiplies by `multiplier` after each
+/// than retrying, unless the relay closed it with `TOO_MANY_REQUESTS`. The delay starts at `initial`, multiplies by `multiplier` after each
 /// failed attempt, and caps at `max`.
 /// After `timeout` of consecutive failures the connection gives up for good; the window
 /// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
@@ -705,7 +706,8 @@ impl MoqClient {
 	/// a session, or the peer closes the one it accepted before establishing it (accepting its
 	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
 	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
-	/// started before its relay is reachable calls this again.
+	/// started before its relay is reachable calls this again. Only a relay out of capacity
+	/// (`TOO_MANY_REQUESTS`) is redialed with backoff, unless [`MoqClientConfig::once`] is set.
 	///
 	/// Once established, the session reconnects with backoff when the transport drops (unless
 	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.
@@ -757,10 +759,8 @@ impl MoqTokens {
 	/// session that supports in-band AUTH presents them at once, withdrawing each replaced
 	/// token once its replacements are answered, even when one is refused.
 	pub fn set(&self, tokens: Vec<String>) -> Result<(), MoqError> {
-		{
-			self.inner.set(parse_tokens(tokens)?);
-			Ok(())
-		}
+		self.inner.set(parse_tokens(tokens)?);
+		Ok(())
 	}
 
 	/// Follow one token without presenting it. An unconfigured token stays pending unless
@@ -903,8 +903,7 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 					failure: failure(err),
 				},
 				Phase::Closed { failure: err, .. } => MoqConnectionPhase::Closed { failure: failure(err) },
-				// A phase this binding doesn't know yet reads as nothing serving.
-				_ => MoqConnectionPhase::Disconnected { failure: None },
+				_ => MoqConnectionPhase::Unknown,
 			},
 		}
 	}
@@ -1006,7 +1005,7 @@ enum Ending {
 pub struct MoqSession {
 	inner: Inner,
 	ending: std::sync::Mutex<Ending>,
-	/// Serializes `closed()` calls onto the FFI runtime; holds its own `Inner` clone
+	/// Serializes `closed()` calls; holds its own `Inner` clone
 	/// so a parked `closed()` doesn't block the rest of the surface.
 	closed: Task<Inner>,
 	publisher: Arc<MoqOriginProducer>,
@@ -1061,7 +1060,10 @@ impl MoqSession {
 		}
 	}
 
-	async fn watch<T>(&self, future: impl std::future::Future<Output = Result<T, MoqError>>) -> Result<T, MoqError> {
+	async fn watch<T: Send>(
+		&self,
+		future: impl std::future::Future<Output = Result<T, MoqError>> + Send,
+	) -> Result<T, MoqError> {
 		self.publisher
 			.inner()
 			.driver
@@ -1085,7 +1087,7 @@ impl Drop for MoqSession {
 		// lingering CLOSE task, which panics if no reactor is in context. We can't leave this to the last `Session` clone's drop: clones
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
-		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
+		if matches!(self.ending.get_mut().recover(), Ending::Open) {
 			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
@@ -1103,7 +1105,6 @@ impl MoqSession {
 	/// resolve this; watch [`state_changed`](Self::state_changed) for those. A server-accepted
 	/// session reports a requested drain's result, otherwise the session's close reason.
 	pub async fn closed(&self) -> Result<(), MoqError> {
-		// We have a task to run all of the closed calls juuuuust so they use the same tokio runtime.
 		let terminal = self
 			.watch(self.closed.run(|inner| async move {
 				match &*inner {
@@ -1114,7 +1115,7 @@ impl MoqSession {
 			.await;
 		// The client loop can stop as soon as the drain starts. Serialize this read
 		// with publication so an existing waiter cannot miss the drain's result.
-		let shutdown = match &*self.ending.lock().unwrap() {
+		let shutdown = match &*self.ending.lock().checked()? {
 			Ending::Open | Ending::Cancelled { drain: false, .. } => return terminal,
 			// A driver panic still outranks the cancel, as it would a drain's result.
 			Ending::Cancelled { err, drain: true } => {
@@ -1176,7 +1177,7 @@ impl MoqSession {
 		let _guard = crate::ffi::enter();
 		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.
 		let err: moq_net::Error = moq_net::SessionError::from_code(code).into();
-		let mut ending = self.ending.lock().unwrap();
+		let mut ending = self.ending.lock().recover();
 		match &mut *ending {
 			Ending::Open => {
 				*ending = Ending::Cancelled {
@@ -1207,7 +1208,7 @@ impl MoqSession {
 	/// A drain that takes longer than one second ends with a delivery timeout.
 	pub fn shutdown(&self) {
 		let _guard = crate::ffi::enter();
-		let mut ending = self.ending.lock().unwrap();
+		let mut ending = self.ending.lock().recover();
 		match &mut *ending {
 			Ending::Open => {}
 			Ending::Cancelled { drain, .. } => {

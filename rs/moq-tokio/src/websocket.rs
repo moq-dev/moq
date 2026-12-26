@@ -8,15 +8,54 @@
 //! over make-before-break like a GOAWAY migration. Servers accept it on a separate TCP
 //! port via [`Listener`], or pass an HTTP server's upgraded socket to [`accept`], run the
 //! returned [`Driver`], and admit the request [`Setup::read`] returns.
+//!
+//! # Testing the move back to QUIC
+//!
+//! The first probe waits up to 10 seconds. A test over real sockets skips that wait with
+//! `kio::clock::Manual` (`kio`'s `manual` feature):
+//!
+//! ```no_run
+//! # use std::time::Duration;
+//! # async fn test() {
+//! // Before any endpoint, on a current-thread runtime such as `#[tokio::test]`.
+//! let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+//!
+//! // The fallback's head start would never pass on the still clock.
+//! let mut config = moq_tokio::connect::Config::default();
+//! config.websocket.delay = Some(Duration::ZERO.into());
+//!
+//! // Connect with only the WebSocket listener up, so the client falls back to it, then
+//! // start the QUIC server on the same port number and make the first probe due.
+//! clock.advance(Duration::from_secs(10)).unwrap();
+//!
+//! // From here QUIC's pacing and loss timers need the clock to follow the host's.
+//! tokio::spawn(async move {
+//!     loop {
+//!         tokio::time::sleep(Duration::from_millis(1)).await;
+//!         clock.advance(Duration::from_millis(1)).unwrap();
+//!     }
+//! });
+//!
+//! // Then wait on `Monitor::lifecycle_changed` for `Transport::WebTransport`.
+//! # }
+//! ```
+//!
+//! - Make the 10 second jump once, before the QUIC session exists: it would reach that
+//!   session's idle timeout.
+//! - Bound the test with `tokio::time::timeout`, which runs on the host's clock.
+//!   `kio::clock::timeout` runs on the manual one.
+//! - On a multi-thread runtime, also enable this crate's `test-support` feature in
+//!   dev-dependencies. Otherwise QUIC runs on an I/O thread that reads the host's clock.
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::{net, time};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
 use url::Url;
 
 use crate::cli::Duration as CliDuration;
+use crate::transport::LINKS;
 /// Errors specific to the WebSocket fallback backend.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -153,8 +192,7 @@ impl Options {
 pub struct SocketStats(qmux::SharedSocketStats);
 
 impl SocketStats {
-	/// Capture `stream`'s statistics, or `None` where this platform exposes none or the
-	/// read fails.
+	/// Capture `stream` for socket statistics and pacing, or `None` if duplication fails.
 	pub fn new(stream: &tokio::net::TcpStream) -> Option<Self> {
 		qmux::tcp::stats(stream).map(Self)
 	}
@@ -209,7 +247,20 @@ pub struct Setup {
 
 impl Setup {
 	/// Read SETUP by the accept deadline, leaving admission to the returned request.
+	///
+	/// Fails for an upgrade that negotiated anything but MoQ.
 	pub async fn read(self) -> crate::Result<crate::server::Request> {
+		self.peer().await?.moq()
+	}
+
+	/// Like [`Self::read`], for an HTTP server that takes links too, whose subprotocol is
+	/// `qmux-01.` and [`kixel_net::ALPN`].
+	#[cfg(feature = "_kixel")]
+	pub async fn read_peer(self) -> crate::Result<crate::server::Peer> {
+		self.peer().await
+	}
+
+	async fn peer(self) -> crate::Result<crate::server::Peer> {
 		crate::runtime::scope(crate::server::accept_websocket(
 			self.session,
 			self.options,
@@ -251,7 +302,33 @@ where
 /// Both arms still race on those dials. The entry is provisional: a QUIC win or probe
 /// clears it through [`forget`], since UDP gets through after all, and so does the end of
 /// the WebSocket session that won, so a redial after an outage gives QUIC its head start.
-static WEBSOCKET_WON: LazyLock<Mutex<HashSet<(String, u16)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static WEBSOCKET_WON: Mutex<Won> = Mutex::new(Won(VecDeque::new()));
+
+/// The most servers [`WEBSOCKET_WON`] remembers, well above how many one process dials at once.
+/// Forgetting one only costs its next dial QUIC's head start again.
+const MAX_WON: usize = 256;
+
+/// The servers of [`WEBSOCKET_WON`], the least recent win first.
+struct Won(VecDeque<(String, u16)>);
+
+impl Won {
+	/// Record a win, forgetting the least recent one past [`MAX_WON`].
+	fn insert(&mut self, key: (String, u16)) {
+		self.remove(&key);
+		if self.0.len() >= MAX_WON {
+			self.0.pop_front();
+		}
+		self.0.push_back(key);
+	}
+
+	fn remove(&mut self, key: &(String, u16)) {
+		self.0.retain(|won| won != key);
+	}
+
+	fn contains(&self, key: &(String, u16)) -> bool {
+		self.0.contains(key)
+	}
+}
 
 /// The [`WEBSOCKET_WON`] key for a dial URL: the host and port the fallback dials.
 fn won_key(url: &Url) -> Result<(String, u16)> {
@@ -396,181 +473,183 @@ pub struct Resolved {
 	pub delay: time::Duration,
 }
 
-/// The fallback arm of the QUIC-vs-WebSocket race.
-pub(crate) async fn race_handle(
-	config: &Config,
-	tls: &rustls::ClientConfig,
-	tls_host_name: Option<&str>,
-	addr: crate::connect::Addr,
-	alpns: &[&str],
-	session: &qmux::Config,
-) -> Option<Result<crate::client::Reached<qmux::Session>>> {
-	if !config.resolve().enabled {
-		return None;
-	}
-
-	let url = addr.url();
-	// Only attempt WebSocket for HTTP-based schemes.
-	// Custom protocols (moqt://, moql://) use raw QUIC and don't support WebSocket.
-	match url.scheme() {
-		"http" | "https" | "ws" | "wss" => {}
-		_ => return None,
-	}
-
-	// Apply a small penalty to WebSocket to improve odds for QUIC to connect first,
-	// unless we've already had to fall back to WebSockets for this server.
-	let key = match won_key(url) {
-		Ok(key) => key,
-		Err(err) => return Some(Err(err)),
-	};
-	let delay = config.resolve().delay;
-	if !delay.is_zero() && !WEBSOCKET_WON.lock().unwrap().contains(&key) {
-		kio::clock::sleep(delay).await;
-		tracing::debug!(peer = %crate::connect::Endpoint(url), delay_ms = %delay.as_millis(), "QUIC not yet connected, attempting WebSocket fallback");
-	}
-
-	let res = connect(config, tls, tls_host_name, addr.clone(), alpns, session).await;
-	match &res {
-		Ok(_) => {
-			tracing::warn!(peer = %crate::connect::Endpoint(url), "using WebSocket fallback");
-			WEBSOCKET_WON.lock().unwrap().insert(key);
-		}
-		Err(err) => tracing::warn!(%err, "WebSocket connection failed"),
-	}
-	Some(res)
+/// How a [`Client`](crate::Client) dials WebSocket.
+pub(crate) struct Dial<'a> {
+	pub config: &'a Config,
+	pub tls: &'a rustls::ClientConfig,
+	/// The TLS server name, when it isn't the URL's host.
+	pub host_name: Option<&'a str>,
+	pub alpns: &'a [&'a str],
+	pub session: &'a qmux::Config,
+	pub pace: crate::failover::Pace,
 }
 
-pub(crate) async fn connect(
-	config: &Config,
-	tls: &rustls::ClientConfig,
-	tls_host_name: Option<&str>,
-	addr: crate::connect::Addr,
-	alpns: &[&str],
-	session: &qmux::Config,
-) -> Result<crate::client::Reached<qmux::Session>> {
-	let mut url = addr.url().clone();
-	let resolved = config.resolve();
-	if !resolved.enabled {
-		return Err(Error::Disabled);
+impl Dial<'_> {
+	/// The fallback arm of the QUIC-vs-WebSocket race.
+	pub async fn fallback(
+		&self,
+		addr: crate::connect::Addr,
+		arm: &crate::failover::Arm,
+	) -> Option<Result<crate::client::Reached<qmux::Session>>> {
+		if !self.config.resolve().enabled {
+			return None;
+		}
+
+		let url = addr.url();
+		// Only attempt WebSocket for HTTP-based schemes.
+		// Custom protocols (moqt://, moql://) use raw QUIC and don't support WebSocket.
+		match url.scheme() {
+			"http" | "https" | "ws" | "wss" => {}
+			_ => return None,
+		}
+
+		// Apply a small penalty to WebSocket to improve odds for QUIC to connect first,
+		// unless we've already had to fall back to WebSockets for this server.
+		let key = match won_key(url) {
+			Ok(key) => key,
+			Err(err) => return Some(Err(err)),
+		};
+		let delay = self.config.resolve().delay;
+		if !delay.is_zero() && !WEBSOCKET_WON.lock().unwrap().contains(&key) {
+			kio::clock::sleep(delay).await;
+			tracing::debug!(peer = %crate::connect::Endpoint(url), delay_ms = %delay.as_millis(), "QUIC not yet connected, attempting WebSocket fallback");
+		}
+
+		let res = self.connect(addr.clone(), arm).await;
+		match &res {
+			Ok(_) => {
+				tracing::warn!(peer = %crate::connect::Endpoint(url), "using WebSocket fallback");
+				WEBSOCKET_WON.lock().unwrap().insert(key);
+			}
+			Err(err) => tracing::warn!(%err, "WebSocket connection failed"),
+		}
+		Some(res)
 	}
 
-	// Convert URL scheme: http:// -> ws://, https:// -> wss://
-	// Custom protocols (moqt://, moql://) use raw QUIC and don't support WebSocket.
-	let needs_tls = match url.scheme() {
-		"http" => {
-			url.set_scheme("ws").expect("failed to set scheme");
-			false
+	/// Resolve and race the peer's addresses Happy Eyeballs style (see [`crate::failover`]),
+	/// each through its TLS, WebSocket, and QMux handshakes.
+	pub async fn connect(
+		&self,
+		addr: crate::connect::Addr,
+		arm: &crate::failover::Arm,
+	) -> Result<crate::client::Reached<qmux::Session>> {
+		let mut url = addr.url().clone();
+		if !self.config.resolve().enabled {
+			return Err(Error::Disabled);
 		}
-		"https" => {
-			url.set_scheme("wss").expect("failed to set scheme");
-			true
-		}
-		"ws" => false,
-		"wss" => true,
-		_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
-	};
 
-	let (host, port) = won_key(&url)?;
+		// Convert URL scheme: http:// -> ws://, https:// -> wss://
+		// Custom protocols (moqt://, moql://) use raw QUIC and don't support WebSocket.
+		let needs_tls = match url.scheme() {
+			"http" => {
+				url.set_scheme("ws").expect("failed to set scheme");
+				false
+			}
+			"https" => {
+				url.set_scheme("wss").expect("failed to set scheme");
+				true
+			}
+			"ws" => false,
+			"wss" => true,
+			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
+		};
 
-	// A secure dial presents this name on every attempt; the override was checked when the client was built.
-	if needs_tls && tls_host_name.is_none() {
-		match url.host() {
-			// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
-			Some(url::Host::Ipv6(ip)) => crate::tls::server_name(&ip.to_string())?,
-			_ => crate::tls::server_name(&host)?,
-		}
-	}
-
-	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via WebSocket");
-
-	let session = match (needs_tls, tls_host_name, addr.addresses()) {
-		(true, name, addrs) if name.is_some() || addrs.is_some() => {
-			let candidates = match addrs {
-				Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
-				None => crate::resolve::Candidates::resolve(
-					url.host().ok_or(Error::MissingHostname)?,
-					port,
-					crate::connect::DEFAULT_RESOLUTION_DELAY,
-				),
-			};
-			let name = name.unwrap_or(&host);
-			crate::failover::race(candidates, crate::connect::DEFAULT_RACE, |addr| {
-				let url = &url;
-				async move {
-					let stream = tokio::net::TcpStream::connect(addr).await?;
-					let stats = qmux::tcp::adopt(&stream)?;
-					connect_tls_override(tls, name, url, stream, stats, alpns, session).await
+		let (host, port) = won_key(&url)?;
+		let name = match needs_tls {
+			true => {
+				// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
+				let name = self.host_name.unwrap_or(&host);
+				let name = name.trim_start_matches('[').trim_end_matches(']');
+				// The override was checked when the client was built.
+				if self.host_name.is_none() {
+					crate::tls::server_name(name)?;
 				}
-			})
-			.await?
-		}
-		_ => {
-			// Most moq ALPNs can ride on any QMux draft (`&[]` lets the polyfill expand
-			// to every version it knows). `qmux_versions_for` pins the few that the spec
-			// restricts. qmux also offers the bare ALPNs (`qmux-02`, `qmux-01`,
-			// `qmux-00`) by default so we still interop with relays that only know a
-			// wire-format version.
-			// The existing TLS config (which respects tls-disable-verify) for secure connections.
-			qmux::ws::Client::new()
-				.with_protocols(alpns.iter().map(|&a| (a, qmux_versions_for(a))))
-				.with_tls(Arc::new(tls.clone()))
-				.with_session_config(session.clone())
-				.connect(url.as_str())
-				.await
-				.map(crate::spawn_qmux)
-				.map_err(Error::connect)?
-				.into()
-		}
-	};
+				let name = rustls::pki_types::ServerName::try_from(name.to_string())
+					.map_err(|_| Error::BuildRequest(format!("invalid TLS host name: {name}")))?;
+				Some(name)
+			}
+			false => None,
+		};
 
-	Ok(session)
-}
+		let mut request = url
+			.as_str()
+			.into_client_request()
+			.map_err(|err| Error::BuildRequest(crate::error::message(err)))?;
+		let protocols = supported_subprotocols(self.alpns).join(", ");
+		request.headers_mut().insert(
+			http::header::SEC_WEBSOCKET_PROTOCOL,
+			http::HeaderValue::from_str(&protocols).map_err(|err| Error::ProtocolHeader(crate::error::message(err)))?,
+		);
 
-/// Dial the URL address while using a different server name for the TLS layer.
-async fn connect_tls_override(
-	tls: &rustls::ClientConfig,
-	tls_host_name: &str,
-	url: &Url,
-	stream: tokio::net::TcpStream,
-	stats: Option<qmux::SharedSocketStats>,
-	alpns: &[&str],
-	session: &qmux::Config,
-) -> Result<crate::client::Reached<qmux::Session>> {
-	let mut request = url
-		.as_str()
-		.into_client_request()
-		.map_err(|err| Error::BuildRequest(crate::error::message(err)))?;
-	let protocols = supported_subprotocols(alpns).join(", ");
-	request.headers_mut().insert(
-		http::header::SEC_WEBSOCKET_PROTOCOL,
-		http::HeaderValue::from_str(&protocols).map_err(|err| Error::ProtocolHeader(crate::error::message(err)))?,
-	);
-
-	// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
-	let bare = tls_host_name.trim_start_matches('[').trim_end_matches(']');
-	let name = rustls::pki_types::ServerName::try_from(bare.to_string())
-		.map_err(|_| Error::BuildRequest(format!("invalid TLS host name: {tls_host_name}")))?;
-	let mut stream = tokio_rustls::TlsConnector::from(Arc::new(tls.clone()))
-		.connect(name, stream)
+		tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via WebSocket");
+		let candidates = match addr.addresses() {
+			Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
+			None => crate::resolve::Candidates::resolve(
+				url.host().ok_or(Error::MissingHostname)?,
+				port,
+				self.pace.resolution_delay,
+			),
+		};
+		crate::failover::race(candidates, self.pace.race, arm.race(), |addr| {
+			let handshake = self.handshake(addr, name.clone(), &request);
+			async move {
+				// One bound from the TCP connect through QMux, so an address that stalls
+				// anywhere fails, and is reported, before the connect timeout.
+				match self.session.handshake_timeout {
+					Some(timeout) => kio::clock::timeout(timeout, handshake)
+						.await
+						.unwrap_or_else(|_| Err(Error::connect(qmux::Error::HandshakeTimeout))),
+					None => handshake.await,
+				}
+			}
+		})
 		.await
-		.map_err(|err| Error::WebSocketConnect(crate::error::message(err)))?;
-	let negotiated = upgrade(&mut stream, &request).await?;
-	let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
-
-	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.clone());
-	if let Some(stats) = stats {
-		upgraded = upgraded.with_socket_stats(stats);
 	}
-	let session = upgraded
-		.connect()
-		.await
-		.map(crate::spawn_qmux)
-		.map_err(Error::connect)?;
-	Ok(crate::client::Reached {
-		session,
-		chain,
-		watch: None,
-	})
+
+	/// Bring up a session at one address, over TLS when there is a server `name` to verify.
+	async fn handshake(
+		&self,
+		addr: net::SocketAddr,
+		name: Option<rustls::pki_types::ServerName<'static>>,
+		request: &http::Request<()>,
+	) -> Result<crate::client::Reached<qmux::Session>> {
+		let stream = tokio::net::TcpStream::connect(addr).await?;
+		let stats = qmux::tcp::adopt(&stream)?;
+		let Some(name) = name else {
+			return self.establish(stream, stats, request, None).await;
+		};
+		let stream = tokio_rustls::TlsConnector::from(Arc::new(self.tls.clone()))
+			.connect(name, stream)
+			.await
+			.map_err(|err| Error::WebSocketConnect(crate::error::message(err)))?;
+		let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
+		self.establish(stream, stats, request, chain).await
+	}
+
+	/// Upgrade `stream` to WebSocket and start its QMux session.
+	async fn establish<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+		&self,
+		mut stream: S,
+		stats: Option<qmux::SharedSocketStats>,
+		request: &http::Request<()>,
+		chain: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
+	) -> Result<crate::client::Reached<qmux::Session>> {
+		let negotiated = upgrade(&mut stream, request).await?;
+		let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(self.session.clone());
+		if let Some(stats) = stats {
+			upgraded = upgraded.with_socket_stats(stats);
+		}
+		let session = upgraded
+			.connect()
+			.await
+			.map(crate::spawn_qmux)
+			.map_err(Error::connect)?;
+		Ok(crate::client::Reached {
+			session,
+			chain,
+			watch: None,
+		})
+	}
 }
 
 /// The most response header bytes [`upgrade`] reads before giving up on the server.
@@ -663,15 +742,15 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, request: &ht
 	}
 }
 
-/// The QMux drafts a moq ALPN is allowed to ride on, for `qmux::ws::Client::with_protocols`.
+/// The QMux drafts an ALPN is allowed to ride on, for [`supported_subprotocols`].
 ///
-/// moq-transport-18 and newer require qmux-01, so we never pair them with qmux-00.
+/// moq-transport-18 and newer require qmux-01, as links do, so we never pair them with qmux-00.
 /// This mirrors the policy in `js/net`'s `connect.ts`. Every other ALPN returns
-/// `&[]`, which qmux expands to every draft it knows about.
+/// `&[]`, meaning every draft qmux knows about.
 const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-20", "moqt-22", "moqt-23"];
 
 fn qmux_versions_for(alpn: &str) -> &'static [qmux::Version] {
-	if QMUX01_ONLY_ALPNS.contains(&alpn) {
+	if QMUX01_ONLY_ALPNS.contains(&alpn) || LINKS.contains(&alpn) {
 		&[qmux::Version::QMux01]
 	} else {
 		&[]
@@ -735,6 +814,8 @@ pub struct Listener {
 	health: crate::accept::Health,
 	/// The settings each accepted qmux session starts with.
 	session: qmux::Config,
+	/// The sockets whose upgrades have not finished.
+	pre_handshake: crate::source::Limit,
 }
 
 impl Listener {
@@ -748,6 +829,7 @@ impl Listener {
 				protocols: None,
 				health: crate::accept::Health::new("websocket"),
 				session: crate::qmux_default(),
+				pre_handshake: crate::source::Limit::pre_handshake(),
 			})
 		})
 		.await
@@ -772,11 +854,11 @@ impl Listener {
 		Ok(self)
 	}
 
-	/// Accept `versions`, a [`crate::Server`]'s `listen.version`, unless
+	/// Accept `alpns`, those a [`crate::Server`] offers, unless
 	/// [`with_protocols`](Self::with_protocols) already named the subprotocols.
-	pub(crate) fn with_versions(mut self, versions: &moq_net::Versions) -> Self {
+	pub(crate) fn with_alpns(mut self, alpns: &[&str]) -> Self {
 		if self.protocols.is_none() {
-			self.protocols = Some(supported_subprotocols(&versions.alpns()));
+			self.protocols = Some(supported_subprotocols(alpns));
 		}
 		self
 	}
@@ -817,7 +899,7 @@ impl Listener {
 	pub(crate) async fn accept_pending(
 		&self,
 	) -> impl Future<Output = Result<(qmux::Session, Url, Accepted)>> + Send + use<> {
-		let (stream, stats, addr) = self.accept_socket().await;
+		let (stream, stats, addr, permit) = self.accept_socket().await;
 		tracing::debug!(%addr, "accepted WebSocket TCP connection");
 
 		let accepted = Arc::new(Mutex::new(None::<(String, Url)>));
@@ -845,7 +927,7 @@ impl Listener {
 					.body(Some("no supported protocol".to_string()))
 					.expect("valid rejection response"));
 			};
-			let Some(url) = websocket_request_url(request) else {
+			let Some(url) = request_url(request.uri(), request.headers()) else {
 				return Err(http::Response::builder()
 					.status(http::StatusCode::BAD_REQUEST)
 					.body(Some("invalid request URL".to_string()))
@@ -861,6 +943,8 @@ impl Listener {
 		};
 
 		async move {
+			// Released once the upgrade ends, however it does.
+			let _permit = permit;
 			// The client waits for the 101 before it sends a frame, so the handshake reads
 			// nothing past the request and the stream underneath holds only frames.
 			let stream = tokio_tungstenite::accept_hdr_async(stream, callback)
@@ -882,11 +966,26 @@ impl Listener {
 	}
 
 	/// The `accept(2)` half: keep asking until a connection comes back, prepared to carry
-	/// a session.
-	async fn accept_socket(&self) -> (tokio::net::TcpStream, Option<qmux::SharedSocketStats>, net::SocketAddr) {
+	/// a session, within the bound on unfinished upgrades. Those past it are closed.
+	async fn accept_socket(
+		&self,
+	) -> (
+		tokio::net::TcpStream,
+		Option<qmux::SharedSocketStats>,
+		net::SocketAddr,
+		crate::source::Permit,
+	) {
 		loop {
 			match self.listener.accept().await {
 				Ok((stream, addr)) => {
+					let permit = match self.pre_handshake.enter(Some(addr.ip())) {
+						Ok(permit) => permit,
+						Err(err) => {
+							self.health.accepted();
+							tracing::debug!(%addr, %err, "dropped a WebSocket connection before its upgrade");
+							continue;
+						}
+					};
 					// Only a reset socket refuses it.
 					let stats = match qmux::tcp::adopt(&stream) {
 						Ok(stats) => stats,
@@ -896,7 +995,7 @@ impl Listener {
 						}
 					};
 					self.health.accepted();
-					return (stream, stats, addr);
+					return (stream, stats, addr, permit);
 				}
 				Err(err) => {
 					if let Some(delay) = self.health.failed(&err) {
@@ -925,18 +1024,27 @@ fn select_subprotocol<'a>(offered: &[&str], supported: &'a [String]) -> Option<&
 		.map(String::as_str)
 }
 
-/// Reconstruct the client request URL from an absolute URI or the HTTP Host header.
-fn websocket_request_url(request: &tungstenite::handshake::server::Request) -> Option<Url> {
-	let uri = request.uri();
-	if uri.scheme().is_some() && uri.authority().is_some() {
-		return Url::parse(&uri.to_string()).ok();
+/// The URL the client dialed, from an absolute request target or the `Host` header, or `None` if
+/// it is malformed.
+///
+/// A `Host` header can hold `/`, `?`, `#`, and `@`, any of which would let it replace the path and
+/// query of the request target, so the authority is parsed on its own first.
+fn request_url(uri: &http::Uri, headers: &http::HeaderMap) -> Option<Url> {
+	let authority = match uri.authority() {
+		Some(authority) => authority.clone(),
+		None => http::uri::Authority::try_from(headers.get(http::header::HOST)?.as_bytes()).ok()?,
+	};
+	let path = uri.path_and_query()?.as_str();
+	if authority.as_str().contains('@') || !path.starts_with('/') {
+		return None;
 	}
-
-	let host = request.headers().get(http::header::HOST)?.to_str().ok()?;
-	Url::parse(&format!("ws://{host}{uri}")).ok()
+	let scheme = uri.scheme_str().unwrap_or("ws");
+	let url = Url::parse(&format!("{scheme}://{authority}{path}")).ok()?;
+	let clean = url.has_host() && url.username().is_empty() && url.password().is_none() && url.fragment().is_none();
+	clean.then_some(url)
 }
 
-/// WebSocket subprotocols accepted for the given MoQ ALPNs, in preference order.
+/// WebSocket subprotocols accepted for the given ALPNs, in preference order.
 fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
 	let mut protocols = Vec::new();
 	for &alpn in alpns {
@@ -953,14 +1061,60 @@ fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
 				.map(|version| format!("{}{alpn}", version.prefix())),
 		);
 	}
-	protocols.extend(qmux::Version::ALL.iter().map(|version| version.alpn().to_string()));
+	// A bare QMux version leaves the protocol to MoQ's SETUP, which a link does not have.
+	if alpns.iter().any(|alpn| !LINKS.contains(alpn)) {
+		protocols.extend(qmux::Version::ALL.iter().map(|version| version.alpn().to_string()));
+	}
 	protocols
+}
+
+/// A dial of every ALPN at the default race timings.
+#[cfg(test)]
+fn dial<'a>(
+	config: &'a Config,
+	tls: &'a rustls::ClientConfig,
+	host_name: Option<&'a str>,
+	session: &'a qmux::Config,
+) -> Dial<'a> {
+	Dial {
+		config,
+		tls,
+		host_name,
+		alpns: moq_net::ALPNS,
+		session,
+		pace: crate::failover::Pace {
+			race: crate::connect::DEFAULT_RACE,
+			resolution_delay: crate::connect::DEFAULT_RESOLUTION_DELAY,
+		},
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+	/// A process dialing any number of servers remembers only the latest wins.
+	#[test]
+	fn websocket_wins_are_bounded() {
+		let key = |index: usize| (format!("{index}.example"), 443);
+		let mut won = Won(VecDeque::new());
+		for index in 0..MAX_WON {
+			won.insert(key(index));
+		}
+		// Winning again makes a server the latest, not a second entry.
+		won.insert(key(0));
+		assert_eq!(won.0.len(), MAX_WON);
+		for index in MAX_WON..3 * MAX_WON {
+			won.insert(key(index));
+			assert_eq!(won.0.len(), MAX_WON);
+			assert!(won.contains(&key(index)));
+			// The refreshed win outlives every older one.
+			assert_eq!(won.contains(&key(0)), index < 2 * MAX_WON - 1);
+		}
+		won.remove(&key(3 * MAX_WON - 1));
+		assert!(!won.contains(&key(3 * MAX_WON - 1)));
+	}
 
 	#[test]
 	fn subprotocol_selection_requires_an_offer() {
@@ -1009,44 +1163,101 @@ mod tests {
 		assert!(accepted.await.unwrap().is_err());
 	}
 
+	/// Only the request target may set the path and query, whatever the `Host` header holds.
+	#[test]
+	fn request_url_rejects_authority_smuggling() {
+		let url = |target: &str, host: &[u8]| {
+			let mut headers = http::HeaderMap::new();
+			headers.insert(http::header::HOST, http::HeaderValue::from_bytes(host).unwrap());
+			request_url(&target.parse().unwrap(), &headers)
+		};
+
+		for host in ["example.com", "example.com:4443", "127.0.0.1:4443", "[::1]:4443"] {
+			let url = url("/room/a?jwt=x&y=/z", host.as_bytes()).expect(host);
+			assert_eq!(url.as_str(), format!("ws://{host}/room/a?jwt=x&y=/z"));
+		}
+		// An absolute target names the authority itself.
+		assert_eq!(
+			url("ws://example.com/room?jwt=x", b"other.com/smuggled#")
+				.unwrap()
+				.as_str(),
+			"ws://example.com/room?jwt=x"
+		);
+
+		for host in [
+			"relay.example.com/other?jwt=x#",
+			"relay.example.com/other?jwt=T&x=",
+			"relay.example.com?q=1",
+			"relay.example.com#",
+			"relay.example.com\\other",
+			"user@relay.example.com",
+			"user:pass@relay.example.com",
+			"@relay.example.com",
+			"relay.example.com other",
+			"relay.example.com\tother",
+			"relay.example.com, other.com",
+			"relay.example.com:port",
+			":4443",
+			"",
+		] {
+			assert_eq!(url("/room", host.as_bytes()), None, "{host:?}");
+		}
+		assert_eq!(url("/room", b"relay\xff.example.com"), None);
+		assert_eq!(request_url(&"/room".parse().unwrap(), &http::HeaderMap::new()), None);
+
+		for target in [
+			"*",
+			"example.com:80",
+			"ws://user@example.com/room",
+			"ws://example.com?jwt=x",
+		] {
+			assert_eq!(url(target, b"example.com"), None, "{target:?}");
+		}
+	}
+
+	/// The upgrade answers a smuggled `Host` with a 400.
+	#[tokio::test]
+	async fn listener_rejects_authority_smuggling() {
+		use tungstenite::client::IntoClientRequest;
+
+		let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let accepted = tokio::spawn(crate::runtime::boxed(async move { listener.accept_with_url().await }));
+
+		let mut request = format!("ws://{addr}/room").into_client_request().unwrap();
+		let headers = request.headers_mut();
+		headers.insert(http::header::HOST, "relay.example.com/other?jwt=x#".parse().unwrap());
+		headers.insert(
+			http::header::SEC_WEBSOCKET_PROTOCOL,
+			qmux::Version::QMux01.alpn().parse().unwrap(),
+		);
+		let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+		let err = tokio_tungstenite::client_async(request, stream).await.unwrap_err();
+		assert!(
+			matches!(&err, tungstenite::Error::Http(response) if response.status() == http::StatusCode::BAD_REQUEST),
+			"got {err:?}"
+		);
+		assert!(accepted.await.unwrap().is_err());
+	}
+
 	#[tokio::test]
 	async fn listener_prepares_sockets() {
 		let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 		let addr = listener.local_addr().unwrap();
 		let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
-		let (stream, stats, _) = listener.accept_socket().await;
+		let (stream, stats, _, _) = listener.accept_socket().await;
 		assert!(stream.nodelay().unwrap());
 		// The handle the session bounds the kernel's unsent queue through.
-		assert_eq!(stats.is_some(), cfg!(any(target_os = "linux", target_os = "macos")));
+		assert!(stats.is_some());
 	}
 
 	#[tokio::test]
-	async fn tls_host_name_override_dials_url_address() {
+	async fn dials_verify_the_right_tls_name_and_send_the_url_host() {
 		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("127.0.0.1", false, Some("relay.example")).await;
-	}
-
-	#[tokio::test]
-	async fn fixed_addresses_keep_tls_name_and_request_host() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("relay.example", true, None).await;
-	}
-
-	#[tokio::test]
-	async fn ipv6_literal() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("[::1]", false, None).await;
-	}
-
-	#[tokio::test]
-	async fn ipv6_literal_fixed_addresses() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("[::1]", true, None).await;
-	}
-
-	#[tokio::test]
-	async fn ipv6_tls_host_name_override() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("[::1]", false, Some("::1")).await;
 	}
 
@@ -1145,16 +1356,10 @@ mod tests {
 			url.into()
 		};
 		let expected_host = format!("{url_host}:{}", addr.port());
-		let reached = connect(
-			&config,
-			&client_tls,
-			tls_name,
-			target,
-			moq_net::ALPNS,
-			&crate::qmux_default(),
-		)
-		.await
-		.unwrap();
+		let reached = dial(&config, &client_tls, tls_name, &crate::qmux_default())
+			.connect(target, &Default::default())
+			.await
+			.unwrap();
 		assert_eq!(reached.chain, Some(vec![cert]), "the verified server chain");
 		drop(reached);
 		let (server_name, host, _session) = accepted.await.unwrap();
@@ -1353,35 +1558,27 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn upgrade_refuses_an_unoffered_subprotocol() {
-		let (result, _) = check_upgrade(|accept| switching(accept, "qmux-00.moqt-22"), b"").await;
-		assert!(result.is_err());
-	}
-
-	#[tokio::test]
-	async fn upgrade_refuses_a_missing_subprotocol() {
-		let (result, _) = check_upgrade(
-			|accept| {
-				format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
-			},
-			b"",
-		)
-		.await;
-		assert!(result.is_err());
-	}
-
-	#[tokio::test]
-	async fn upgrade_refuses_a_101_that_is_not_a_websocket() {
-		let (result, _) = check_upgrade(
-			|accept| switching(accept, "qmux-01.moqt-22").replace("Upgrade: websocket", "Upgrade: h2c"),
-			b"",
-		)
-		.await;
-		assert!(result.is_err());
+	async fn upgrade_refuses_a_101_it_cannot_speak() {
+		type Response = fn(&str) -> String;
+		let refused: [(&str, Response); 3] = [
+			("an unoffered subprotocol", |accept| {
+				switching(accept, "qmux-00.moqt-22")
+			}),
+			("a missing subprotocol", |accept| {
+				switching(accept, "").replace("Sec-WebSocket-Protocol: \r\n", "")
+			}),
+			("not a websocket", |accept| {
+				switching(accept, "qmux-01.moqt-22").replace("Upgrade: websocket", "Upgrade: h2c")
+			}),
+		];
+		for (reason, response) in refused {
+			let (result, _) = check_upgrade(response, b"").await;
+			assert!(result.is_err(), "accepted {reason}");
+		}
 	}
 
 	#[test]
-	fn moqt_18_and_newer_pin_to_qmux01() {
+	fn moqt_18_and_newer_and_links_pin_to_qmux01() {
 		// The literals in `qmux_versions_for` must stay the IETF draft ALPNs;
 		// otherwise the pin silently stops matching.
 		let drafts: Vec<_> = [
@@ -1394,7 +1591,7 @@ mod tests {
 		.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
 		.collect();
 		assert_eq!(QMUX01_ONLY_ALPNS, drafts);
-		for &alpn in QMUX01_ONLY_ALPNS {
+		for &alpn in QMUX01_ONLY_ALPNS.iter().chain(LINKS) {
 			assert_eq!(qmux_versions_for(alpn), &[qmux::Version::QMux01]);
 		}
 
@@ -1404,6 +1601,8 @@ mod tests {
 				assert!(qmux_versions_for(alpn).is_empty(), "{alpn} should not be pinned");
 			}
 		}
+		assert_eq!(LINKS, [kixel_net::ALPN]);
+		assert_eq!(supported_subprotocols(LINKS), ["qmux-01.kixel-00-wip"]);
 	}
 }
 
@@ -1470,7 +1669,7 @@ mod duration_tests {
 #[cfg(test)]
 mod timeout_tests {
 	use super::*;
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::transport::poll::Session as _;
 
 	/// A peer that upgrades but never sends its QMux parameters is refused at the accept's own
@@ -1547,7 +1746,7 @@ mod timeout_tests {
 #[cfg(test)]
 mod idle_timeout_tests {
 	use super::*;
-	use futures::StreamExt;
+	use futures_util::StreamExt;
 
 	/// Read a QUIC varint off the front of `buf`.
 	fn varint(buf: &mut &[u8]) -> u64 {
@@ -1618,7 +1817,9 @@ mod idle_timeout_tests {
 		};
 		let session = crate::qmux_config(&quic.resolve());
 		let client = tokio::spawn(crate::runtime::boxed(async move {
-			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &session).await;
+			let _ = dial(&config, &tls, None, &session)
+				.connect(url.into(), &Default::default())
+				.await;
 		}));
 		let advertised = server.await.unwrap();
 		client.abort();
@@ -1638,7 +1839,9 @@ mod idle_timeout_tests {
 		let url = Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
 		let tls = crate::tls::Connect::default().build().unwrap();
 		let client = tokio::spawn(crate::runtime::boxed(async move {
-			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &crate::qmux_default()).await;
+			let _ = dial(&config, &tls, None, &crate::qmux_default())
+				.connect(url.into(), &Default::default())
+				.await;
 		}));
 		kio::clock::timeout(time::Duration::from_secs(5), listener.accept())
 			.await

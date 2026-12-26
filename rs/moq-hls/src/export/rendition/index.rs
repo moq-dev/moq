@@ -2,11 +2,13 @@
 
 use std::task::{Poll, ready};
 
-use hang::catalog::{Container, VideoCodec};
+use hang::catalog::Container;
 use moq_mux::container::Container as _;
 use moq_net::{Timestamp, frame, group, meta, track};
 
-use super::{Config, First, Reach, Rendition, feed_range};
+use super::Rendition;
+use super::config::Config;
+use super::read::{First, Reach};
 
 /// A timed container whose transport timestamps track the newest sample so far.
 #[derive(Clone, Copy)]
@@ -17,22 +19,19 @@ pub(super) enum Headers {
 }
 
 impl Headers {
-	fn for_rendition(rendition: &Rendition) -> Option<Self> {
-		let container = match &rendition.config {
-			Config::Video(config) => {
-				// Only avc1 and hvc1 fix geometry out of band. Other codecs need
-				// every keyframe checked before a segment can use the current init.
-				match &config.codec {
-					VideoCodec::H264(h) if !h.in_band => {}
-					VideoCodec::H265(h) if !h.in_band => {}
-					_ => return None,
-				}
-				config.description.as_ref().filter(|d| !d.is_empty())?;
-				rendition.built_init(&rendition.run())?;
-				&config.container
-			}
+	/// The headers a live index follows, or `None` when it needs payloads.
+	pub(super) fn for_rendition(rendition: &Rendition) -> Option<Self> {
+		if rendition.resizes() {
+			return None;
+		}
+		Self::for_container(match &rendition.config {
+			Config::Video(config) => &config.container,
 			Config::Audio(config) => &config.container,
-		};
+		})
+	}
+
+	/// The headers `container` places groups by, or `None` when only payloads can.
+	pub(super) fn for_container(container: &Container) -> Option<Self> {
 		match container {
 			Container::Legacy => Some(Self::Legacy),
 			Container::Raw => Some(Self::Raw),
@@ -62,17 +61,15 @@ pub(super) enum Opening {
 }
 
 impl Opening {
+	/// Follow `track` under `subscription`, as `headers` when they place its groups.
 	pub(super) fn new(
-		rendition: &Rendition,
 		broadcast: &moq_net::broadcast::Consumer,
 		track: track::Consumer,
-		info: track::Info,
+		headers: Option<Headers>,
+		subscription: track::Subscription,
 	) -> moq_net::Result<Self> {
-		let subscription = track::Subscription::default().with_ranges([feed_range()]);
 		let track = track.unmetered();
-		if info.timescale.is_some()
-			&& let Some(format) = Headers::for_rendition(rendition)
-		{
+		if let Some(format) = headers {
 			match broadcast.meta(track.name()) {
 				Ok(meta) => {
 					return Ok(Self::Headers(
@@ -105,20 +102,73 @@ pub(super) enum Reader {
 	Payload(track::Ordered),
 }
 
+/// The next item from the ordered index, retaining a gap instead of silently passing it.
+pub(super) enum Item {
+	Group(Group),
+	Gap { range: std::ops::Range<u64>, skipped: bool },
+}
+
 impl Reader {
-	pub(super) fn is_skipped(&self, starts: std::ops::Range<u64>) -> bool {
+	/// Where the track ends, once it says.
+	pub(super) fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<track::Position>> {
 		match self {
-			Self::Headers(reader, ..) => reader.is_skipped(starts),
-			Self::Payload(reader) => reader.is_skipped(starts),
+			Self::Headers(reader, ..) => reader.poll_finished(waiter),
+			Self::Payload(reader) => reader.poll_finished(waiter),
 		}
 	}
 
-	pub(super) fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<Group>>> {
+	pub(super) fn update(&mut self, subscription: track::Subscription) -> moq_net::Result<()> {
 		match self {
-			Self::Headers(reader, _, format) => reader
-				.poll_next_group(waiter)
-				.map_ok(|group| group.map(|group| Group::Headers(group, *format))),
-			Self::Payload(reader) => reader.poll_next_group(waiter).map_ok(|group| group.map(Group::Payload)),
+			Self::Headers(reader, ..) => reader.update(subscription),
+			Self::Payload(reader) => reader.update(subscription),
+		}
+	}
+
+	/// The largest location the publisher reported to this subscription. The payload track of a
+	/// [`Self::Headers`] reader may be idle and never learn it.
+	pub(super) fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<track::Position>> {
+		match self {
+			Self::Headers(reader, ..) => reader.poll_largest(waiter),
+			Self::Payload(reader) => reader.poll_largest(waiter),
+		}
+	}
+
+	pub(super) fn is_skipped(&self, range: std::ops::Range<u64>) -> bool {
+		match self {
+			Self::Headers(reader, ..) => reader.is_skipped(range),
+			Self::Payload(reader) => reader.is_skipped(range),
+		}
+	}
+
+	pub(super) fn poll_next_skip(&mut self, waiter: &kio::Waiter) -> Poll<Option<std::ops::Range<u64>>> {
+		match self {
+			Self::Headers(reader, ..) => reader.poll_next_skip(waiter),
+			Self::Payload(reader) => reader.poll_next_skip(waiter),
+		}
+	}
+
+	pub(super) fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<Item>>> {
+		match self {
+			Self::Headers(reader, _, format) => reader.poll_next_item(waiter).map_ok(|item| {
+				item.map(|item| match item {
+					moq_net::meta::Item::Group(group) => Item::Group(Group::Headers(group, *format)),
+					moq_net::meta::Item::Gap { range, .. } => Item::Gap {
+						range: range.clone(),
+						skipped: reader.is_skipped(range.clone()),
+					},
+					_ => unreachable!("meta ordered items are groups or gaps"),
+				})
+			}),
+			Self::Payload(reader) => reader.poll_next_item(waiter).map_ok(|item| {
+				item.map(|item| match item {
+					moq_net::track::Item::Group(group) => Item::Group(Group::Payload(group)),
+					moq_net::track::Item::Gap { range, .. } => Item::Gap {
+						range: range.clone(),
+						skipped: reader.is_skipped(range.clone()),
+					},
+					_ => unreachable!("track ordered items are groups or gaps"),
+				})
+			}),
 		}
 	}
 }

@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Entry, History, Jitter } from "./jitter";
 
-// The conformance corpus beside doc/concept/audio-jitter.md, read directly so this is graded
+// The conformance corpus beside doc/concept/audio-jitter/SPEC.md, read directly so this is graded
 // against the document rather than against another implementation.
 const CORPUS = join(dirname(fileURLToPath(import.meta.url)), "../../../../doc/concept/audio-jitter");
 const ESTIMATOR_CORPUS = join(CORPUS, "estimator/switch-during-join.json");
@@ -86,6 +86,7 @@ describe("Jitter", () => {
 			warm: number;
 			joining: number;
 			replacement: number;
+			learned: number;
 			expected: number;
 		};
 		const warm = new Jitter();
@@ -101,11 +102,19 @@ describe("Jitter", () => {
 			replacement.observe((c.warm + c.joining + i) * c.every, i * c.every);
 		}
 		expect(replacement.measured).toBe(c.expected);
-		expect(joining.measured).toBe(c.expected);
+		expect(joining.measured).toBe(c.learned);
 	});
 
-	it("starts at the prior's 95th percentile", () => {
-		expect(new Jitter().measured).toBe(100);
+	it("starts at the seed's 95th percentile", () => {
+		expect(new Jitter().measured).toBe(40);
+	});
+
+	it("rises rather than falls across a gap, even before the seed is spent", () => {
+		const jitter = new Jitter();
+		jitter.observe(0, 0);
+		jitter.observe(30_000, 30_000);
+		jitter.observe(30_500, 30_500);
+		expect(jitter.measured).toBeGreaterThan(40);
 	});
 
 	it("is not moved by a stale frame ahead of the live edge", () => {
@@ -208,7 +217,7 @@ describe("Jitter", () => {
 		const warm = new Jitter();
 		feed(warm);
 		const learned = warm.measured;
-		expect(learned).toBe(100);
+		expect(learned).toBe(40);
 
 		// The 3 s delay folds once, as when a declared end settles the same stall.
 		const fork = warm.fork();

@@ -7,7 +7,9 @@
 # added line inside a declaration the baseline has is judged by that declaration;
 # a whole new declaration only adds. Inside an existing declaration, an optional
 # TypeScript property or method (`name?: T`, `name?(): T`) adds, since no caller must pass it. For JS, so
-# does a new declaration in a namespace, a new member of a class other than an
+# does a new declaration in a namespace, a new function-valued property or method on an exported `const`
+# object literal (`export const X: { ... }`, leaving literal-valued enum objects like `MissedTickBehavior`
+# guarded against union widening), a new member of a class other than an
 # abstract one, which every subclass must implement, and a zod `ZodOptional` field
 # in a zod object. A new overload of a JS function the baseline declares in the
 # same namespace breaks, since `Parameters` and `ReturnType` read the last one. For
@@ -22,7 +24,9 @@
 # one that adds union members to a parameter's type, unless it is an interface's, an
 # object type's, or an abstract one, whose implementers would receive them; like a
 # new class member, this accepts that `Parameters` widens and that a subclass override
-# with its own extra parameter may clash. Likewise a `readonly` property replaced by a
+# with its own extra parameter may clash. In the same places, so does one that
+# intersects a parameter's `Pick` of literal keys with an object of optional
+# properties outside those keys. Likewise a `readonly` property replaced by a
 # getter of the same type reads as unchanged, so a new setter beside it only adds,
 # accepting that a subclass redeclaring the property as a field no longer compiles.
 /^(@@|\\)/ { next }
@@ -125,6 +129,8 @@ function adds(owner, member) {
         member !~ /\([[:space:]]*\*|[[:space:]](eq|ne|hash|cmp|to_string|to_debug_string)\(/
     if (lang != "js") return 0
     if (owner ~ /(^|[[:space:]])namespace[[:space:]]/) return 1
+    if (owner ~ /^[[:space:]]*(export[[:space:]]+)?(declare[[:space:]]+)?const[[:space:]]+[A-Za-z_$][A-Za-z0-9_$]*:[[:space:]]*\{$/)
+        return member ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*([[:space:]]*(<[^>]*>)?\(.*\)[[:space:]]*:|[[:space:]]*:[[:space:]]*(<[^>]*>)?\((.*=>|[A-Za-z_$][A-Za-z0-9_$]*\??:[[:space:]]*\{$))/
     if (owner ~ /(^|[[:space:]])class([[:space:]]|$)/) return member !~ /(^|[[:space:]])abstract[[:space:]]/
     if (owner ~ /Zod(Mini)?Object<\{$/) return member ~ /^[[:space:]]*[A-Za-z_$][A-Za-z0-9_$]*:[[:space:]]*Zod(Mini)?Optional</
     return 0
@@ -140,18 +146,42 @@ function function_name(line) {
 
 # Blank each removed line that an added line in the same changed run only extends, and mark that
 # added line unchanged. `enter` skips the blank line.
-function pair_extensions(   i, j, k, end, paired) {
+function pair_extensions(   i, j, k, end, paired, old, new) {
     for (i = 1; i <= n; i = end > i ? end : i + 1) {
         for (j = i; j <= n && substr(lines[j], 1, 1) == "-"; j++);
         for (end = j; end <= n && substr(lines[end], 1, 1) == "+"; end++);
         for (k = i; k < j; k++)
-            for (paired = j; paired < end; paired++)
-                if (substr(lines[paired], 1, 1) == "+" && (extends(substr(lines[k], 2), substr(lines[paired], 2), widenable(k)) || accessor(substr(lines[k], 2), substr(lines[paired], 2)))) {
+            for (paired = j; paired < end; paired++) {
+                if (substr(lines[paired], 1, 1) != "+") continue
+                old = substr(lines[k], 2)
+                new = fold(paired, end)
+                if (extends(old, new, widenable(k)) || accessor(old, new)) {
                     lines[k] = ""
-                    lines[paired] = " " substr(lines[paired], 2)
+                    lines[paired] = " " new
+                    while (fold_end > paired) lines[fold_end--] = ""
                     break
                 }
+            }
     }
+}
+
+# The added line `i`, joined through `fold_end` with the object of one-line properties its
+# intersection opens, or alone when the added run ending before `end` does not close one.
+function fold(i, end,   j, line, member) {
+    fold_end = i
+    line = substr(lines[i], 2)
+    if (line !~ / & \{$/) return line
+    for (j = i + 1; j < end; j++) {
+        member = substr(lines[j], 2)
+        sub(/^[[:space:]]+/, "", member)
+        if (member ~ /^}/) {
+            fold_end = j
+            return line " " member
+        }
+        if (member !~ /^[^{}]*;$/) break
+        line = line " " member
+    }
+    return substr(lines[i], 2)
 }
 
 # Whether `new` is the `readonly` property `old` as a getter of the same type.
@@ -193,19 +223,36 @@ function extends(old, new, widen,   head, params, tail, olds, news, count, i) {
     return 1
 }
 
-# Whether the parameter `new` is `old` with members added to its type's top-level union. An
-# unparenthesized function type fails, since its arrow's return type would read as that union.
+# Whether the parameter `new` is `old` with members added to its type's top-level union, or
+# with optional properties `intersects` allows. An unparenthesized function type fails, since
+# its arrow's return type would read as that union.
 function widens(old, new,   name, olds, news, have, count, i) {
     if (!match(old, /^[A-Za-z_$][A-Za-z0-9_$]*\??:/)) return 0
     name = substr(old, 1, RLENGTH)
     old = substr(old, RLENGTH + 1)
     if (substr(new, 1, RLENGTH) != name) return 0
     new = substr(new, RLENGTH + 1)
+    if (intersects(old, new)) return 1
     if (split_top(old, olds, "=") > 1 || split_top(new, news, "=") > 1) return 0
     count = split_top(old, olds, "|")
     for (i = split_top(new, news, "|"); i; i--) have[news[i]] = 1
     for (i = 1; i <= count; i++) if (!(olds[i] in have)) return 0
     return 1
+}
+
+# Whether the type `new` is `old`, a `Pick` of literal keys, intersected with an object of only
+# optional properties. One naming a picked key fails, since it could narrow that key's type.
+function intersects(old, new,   head, name) {
+    if (old !~ /^[[:space:]]*Pick<[A-Za-z_$][A-Za-z0-9_$.]*(<[^<>]*>)?, "[^"]*"( \| "[^"]*")*>$/) return 0
+    head = old " & { "
+    if (index(new, head) != 1) return 0
+    new = substr(new, length(head) + 1)
+    while (match(new, /^[A-Za-z_$][A-Za-z0-9_$]*\?: [^{};]*; /)) {
+        name = substr(new, 1, index(new, "?") - 1)
+        if (index(old, "\"" name "\"")) return 0
+        new = substr(new, RLENGTH + 1)
+    }
+    return new == "}"
 }
 
 # Split `line` into `sig_head`, the parameter list `sig_params` inside its first balanced

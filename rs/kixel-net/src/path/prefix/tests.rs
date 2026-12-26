@@ -50,6 +50,20 @@ fn refuses_what_is_not_a_path() {
 }
 
 #[test]
+fn bounds_the_bytes_parsed_or_rooted() {
+	for text in ["a".repeat(Path::MAX_BYTES), "é".repeat(Path::MAX_BYTES / 2)] {
+		assert_eq!(prefix(&text).as_str(), text);
+		assert_eq!(format!("{text}a").parse::<Prefix>(), Err(InvalidPrefix::TooLong));
+		assert_eq!(prefix("a").rooted(&text), Err(InvalidPrefix::TooLong));
+		assert_eq!(Prefix::all().rooted(&text).unwrap().as_str(), text);
+	}
+	// The separator counts too.
+	let half = prefix(&"é".repeat(1024));
+	assert_eq!(half.rooted(&"a".repeat(2047)).unwrap().as_str().len(), Path::MAX_BYTES);
+	assert_eq!(half.rooted(&"a".repeat(2048)), Err(InvalidPrefix::TooLong));
+}
+
+#[test]
 fn covers_its_subtree_by_segment() {
 	let room = prefix("room");
 	assert!(room.matches("room"));
@@ -157,6 +171,18 @@ fn serde_round_trips_reduced_and_refuses_wildcards() {
 	assert_eq!(serde_json::to_string(&set).unwrap(), r#"["a","c"]"#);
 	let err = serde_json::from_str::<Prefixes>(r#"["a/**"]"#).unwrap_err().to_string();
 	assert!(err.contains("`a` covers"), "{err}");
+}
+
+/// Counted as listed, before reducing, so both languages refuse the same lists.
+#[test]
+fn serde_bounds_the_prefixes_listed() {
+	let read = |count: usize| {
+		let texts: Vec<_> = (0..count).map(|i| format!("a{}", i / 2)).collect();
+		serde_json::from_value::<Prefixes>(serde_json::json!(texts))
+	};
+	assert_eq!(read(1024).unwrap().len(), 512);
+	let err = read(1025).unwrap_err().to_string();
+	assert!(err.contains("more than 1024 prefixes"), "{err}");
 }
 
 #[test]

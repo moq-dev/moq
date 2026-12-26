@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Find the media a capture is missing, from its timestamps against its generated source.
 
-    ./holes.py capture.ts source.ts [--shed] [--program N [--join S]]
+    ./holes.py capture.ts source.ts [--shed] [--program N] [--join S]
 
 Every audio and video stream of a generated clip has a constant frame duration, so the step
 between consecutive presentation timestamps, in presentation order, is the same throughout. A
@@ -11,19 +11,27 @@ timestamps, because the export keeps them while it derives each group's decode t
 that group's frames: a reordered first group's first frames decode up to two frames apart, which
 leaves a decode step with nothing lost. A lost prefix or tail leaves no step behind, so each
 source stream must also be in the capture, on its PID, ending where the source's does: the
-export keeps the source's timestamps. It may start later, by up to JOIN: the subscriber joins at
-the relay's latest group once the catalog is out, which skips the first second or two of a
-generated clip on a clean path. The export starts every stream on the first video keyframe it
-keeps, dropping what comes before, so audio may also start on its first frame from where the
-capture's video starts. The compliance checks grade only the access units that arrived, so a
-capture missing most of its video still passes them.
+export keeps the source's timestamps. It may start later, as the subscriber joins at the relay's
+latest group once the catalog is out, but its streams start together: none more than one of the
+source's video groups after the capture's first video keyframe, which would leave that stream
+missing what the program carries from there. The compliance checks grade only the access units
+that arrived, so a capture missing most of its video still passes them.
+
+`--join S` is how far into the source the export started, 0 for one already waiting, and bounds
+where the capture starts against it. Only `run.sh --sim` knows that: on a real host, when the
+subscriber's process got to run decides which group is the latest. Each track joins at its own
+latest group then, so no stream may start more than two of the source's video groups before the
+join, which would be a replay from before the export started, nor more than JOIN after it. The
+export starts every stream on the first video keyframe it keeps, dropping what comes before, so
+audio may also start on its first frame from where the capture's video starts.
 
 Under `--shed` the path was narrower than the media, so losing media is expected and reported,
 but only by whole groups: of each group of the source, from a sync frame to the next, the
 capture keeps a prefix in decode order (all of it, part of it, or none) and never resumes
 mid-group, so it also joins on a sync frame. Frames are matched by presentation timestamp, since the export derives each
 picture's decode timestamp from the frames around it and a group cut short moves it. Legacy
-audio's source timestamps undergo its microsecond wire conversion before comparison. Matching
+audio's source timestamps undergo its microsecond wire conversion before comparison, and AAC,
+whose frames share a PES, may land one 90 kHz tick early. Matching
 keeps capture order: a frame reordered, repeated, or not in the source fails. The
 source's last group still has to arrive whole, so a stream that stalled, or whose latency grew
 past the exporter's delay, fails.
@@ -33,12 +41,7 @@ ffprobe. A real capture's streams need not keep a constant step, so it grades ge
 
 Under `--program N` the source is a multiplex and the capture one export of its program N: only
 that program's streams are graded, and the capture's PAT must list that program alone, its PMT
-naming the source's PCR PID and elementary streams. `--join S` is how far into the source that
-export started, which it may start later by. Each track joins at its own latest group then, so
-no stream may start more than two of the source's video groups before the join (its group, and
-one more for the publisher starting late on the wall clock the join is counted on), which would
-be a replay from before the export started, or more than one after the capture's first video
-keyframe, which would leave that stream missing what the program carries from there.
+naming the source's PCR PID and elementary streams.
 
 Exit status is 0 when every source stream is in the capture without a hole (or, under
 `--shed`, losing only whole groups) or a cut, 1 otherwise.
@@ -53,7 +56,7 @@ from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 
-# How much later than its source a stream may start, in seconds: the clean-path join plus a group.
+# How much later than its join a stream may start, in seconds: the clean-path join plus a group.
 JOIN = Fraction(3)
 
 
@@ -134,15 +137,11 @@ def late(source: Span, capture: Span, latest: Fraction) -> list[str]:
     return [f"starts {float(capture[0] - source[0]):.3f}s after its source, past its join at {float(latest):.3f}s"]
 
 
-def cuts(source: Span, capture: Span, frame: Fraction, latest: Fraction | None = None) -> list[str]:
-    """How a capture's (first PTS, last PTS, last DTS), in seconds, falls short of its source's,
-    starting by `latest` (by default JOIN after the source)."""
+def cuts(source: Span, capture: Span, frame: Fraction) -> list[str]:
+    """How a capture's (first PTS, last PTS, last DTS), in seconds, ends short of its source's."""
     # Both ends: losing trailing B pictures leaves the last PTS, and losing the last P picture the last DTS.
     short = max(source[1] - capture[1], source[2] - capture[2])
-    found = late(source, capture, source[0] + JOIN if latest is None else latest)
-    if 2 * short > frame:
-        found.append(f"ends {float(short):.3f}s before its source")
-    return found
+    return [f"ends {float(short):.3f}s before its source"] if 2 * short > frame else []
 
 
 @dataclass
@@ -300,12 +299,9 @@ def main() -> None:
     parser.add_argument("source")
     parser.add_argument("--shed", action="store_true", help="allow losing whole groups, but not the last")
     parser.add_argument("--program", type=int, help="grade this program of a multiplex, carried alone")
-    parser.add_argument("--join", type=Fraction, default=Fraction(0), help="seconds into the source the export started")
+    parser.add_argument("--join", type=Fraction, help="seconds into the source the export started, to grade its start")
     args = parser.parse_args()
-    if args.join and args.program is None:
-        parser.error("--join needs --program")
     capture, source = probe(args.capture), probe(args.source)
-    join = JOIN + args.join
     failed = False
     if args.program is not None:
         wanted = programs(args.source)
@@ -322,10 +318,14 @@ def main() -> None:
             print(f"        {reason}")
         failed = bool(found)
         source = {pid: s for pid, s in source.items() if pid in want.streams}
-    early = starts(source, capture, args.join) if args.program is not None else {}
     if not source:
         sys.exit(f"error: {args.source} has no audio or video stream")
-    latest = latest_starts(source, {pid: got.span[0] for pid, got in capture.items()}, join)
+    started = starts(source, capture, args.join or Fraction(0))
+    if args.join is not None:
+        latest = latest_starts(source, {pid: got.span[0] for pid, got in capture.items()}, JOIN + args.join)
+        for pid, got in capture.items():
+            if pid in source:
+                started.setdefault(pid, []).extend(late(source[pid].span, got.span, latest[pid]))
 
     print("### media holes (capture timestamps against the source" + (", whole groups shed" if args.shed else "") + ")")
     for pid, src in sorted(source.items()):
@@ -350,7 +350,13 @@ def main() -> None:
                 # Verbatim audio uses Hang's legacy microsecond prefix, then TS floors
                 # back to 90 kHz. Match that exact conversion, not a timestamp tolerance.
                 expected = [t * 1_000_000 // 90_000 * 90_000 // 1_000_000 for t in expected]
-            graded = shed(expected, src.sync, got.pts)
+            kept = got.pts
+            if src.info["codec_name"] == "aac":
+                # A PES carries several AAC frames, whose times the import counts from the first in
+                # microseconds, so each lands on its source's tick or the one before.
+                ticks = set(expected)
+                kept = [t + 1 if t not in ticks and t + 1 in ticks else t for t in kept]
+            graded = shed(expected, src.sync, kept)
             reasons = [f"resumes mid-group at {float(t * base):.3f}s" for t in graded.mid_group[:5]]
             if graded.unmatched:
                 reasons.append(
@@ -359,15 +365,14 @@ def main() -> None:
                 )
             if graded.tail:
                 reasons.append(f"lost {graded.tail} frames of the source's last group")
-            reasons += late(src.span, got.span, latest[pid])
             summary = f"{graded.missing} frames ({float(graded.missing * frame * base):.1f} s) shed"
         else:
             found = holes(sorted(got.pts), frame)
             reasons = [f"at {float(at * base):.3f}s: {float(gap * base) * 1000:.0f} ms step" for at, gap in found[:5]]
-            reasons += cuts(src.span, got.span, frame * base, latest[pid])
+            reasons += cuts(src.span, got.span, frame * base)
             missing = sum(gap - frame for _, gap in found) * base
             summary = f"{len(found)} holes, {float(missing) * 1000:.0f} ms missing"
-        reasons += early.get(pid, [])
+        reasons += started.get(pid, [])
         failed |= bool(reasons)
         print(
             f"  {'FAIL' if reasons else 'PASS'}  {label}: {len(got.dts)} frames of "

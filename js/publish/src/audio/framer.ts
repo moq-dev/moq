@@ -91,6 +91,12 @@ export class Framer {
 		return { timestamp: this.next, channels: this.#buffer.map((plane) => plane.subarray(0, this.#written)) };
 	}
 
+	/** Where the samples taken so far end, or undefined before the first. */
+	get end(): Duration | undefined {
+		if (this.#origin === undefined) return undefined;
+		return Duration.micros(this.#origin + (this.#inputSamples / this.#sampleRate) * 1_000_000);
+	}
+
 	/** Where the next frame will start. Throws until the first input sets the origin. */
 	get next(): Duration {
 		return this.#timestamp();

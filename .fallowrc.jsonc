@@ -4,7 +4,6 @@
 	// and wrangler run, and the pages HTML files load.
 	"entry": [
 		"sh/**/*.{ts,mjs}",
-		"drafts/*.ts",
 		"demo/boy/src/worker.ts",
 		"demo/relay-free/smoke.ts",
 		"js/*/bench/**/*.ts",
@@ -17,11 +16,11 @@
 		"test/{drain/drain,receive-credit/sender,relay-fill/relay,stream-credit/driver,worklet/matrix}.ts",
 		"test/video/*.browser.ts",
 		"test/audio-properties.ts",
-		"test/interop/{auth-unsupported,bare-fin,ietf-compression,ietf-datagram,ietf-range-updates,lite-varint,meta,track-status,tracks,varint,watch}.ts",
+		"test/interop/{auth-unsupported,bare-fin,frame-resume,ietf-compression,ietf-datagram,ietf-range-updates,lite-varint,meta,track-status,tracks,varint,watch}.ts",
 		"test/interop/compat/*.ts",
-		"test/audio-quality/clients/js/{analyze,driver,grade,listen,native,ptt-analyze,ptt,record,replay}.ts",
+		"test/audio-quality/clients/js/{analyze,driver,grade,listen,matrix,native,ptt-analyze,ptt,record,replay}.ts",
 		"test/audio-quality/clients/js/src/{mic,ptt,page,recorder,tap-worklet}.ts",
-		"test/interop/clients/js/{cc608,close,driver,media,portrait,whip-whep}.ts",
+		"test/interop/clients/js/{cc608,close,driver,media,portrait,whep-sync,whip-whep}.ts",
 		"test/cc608/inject.ts",
 		"test/interop/clients/js/*.browser.ts",
 		"test/interop/clients/js/public/gap-worklet.js",
@@ -42,18 +41,19 @@
 		"doc/.vitepress/api/package.json"
 	],
 	"ignoreDependencies": [
-		// Used by path, never imported: justfiles run concurrently,
-		// test/worklet/matrix.ts resolves webpack with Bun.resolveSync, and doc runs
-		// moq-doc-api's generator.
-		"concurrently",
+		// Used by path, never imported: test/worklet/matrix.ts resolves webpack with
+		// Bun.resolveSync, and doc runs moq-doc-api's generator.
 		"webpack",
 		"webpack-cli",
 		"moq-doc-api",
 		// Declared in doc/.vitepress/api/package.json, which is ignored above.
-		"typedoc-plugin-markdown"
+		"typedoc-plugin-markdown",
+		// The js/*/bench scripts import the root's copy: a devDependency on the package
+		// itself would install it in every downstream workspace that mounts js/*.
+		"playwright"
 	],
 	// Installed by the Nix dev shell or the OS.
-	"ignoreBinaries": ["nix", "parec", "safaridriver", "top"],
+	"ignoreBinaries": ["just", "nix", "parec", "safaridriver", "top"],
 	"usedClassMembers": [
 		// Called implicitly by coercion and JSON.stringify.
 		"valueOf",
@@ -62,18 +62,28 @@
 		// A custom element's members are its DOM API, and an implemented interface's
 		// members are what its callers reach through the interface.
 		{ "extends": "HTMLElement", "members": ["*"] },
-		{ "implements": "WebTransport", "members": ["*"] }
+		{ "implements": "WebTransport", "members": ["*"] },
+		{ "implements": "Encode", "members": ["encode"] }
 	],
 	"rules": {
 		// fallow only warns on these by default.
-		"unused-dev-dependencies": "error",
-		"unused-optional-dependencies": "error",
+		"unused-dev-dependency": "error",
+		"unused-optional-dependency": "error",
+		"stale-suppression": "error",
+		"unlisted-binary": "error",
+		"dynamic-segment-name-conflict": "error",
+		"misconfigured-dependency-override": "error",
+		"route-collision": "error",
+		"unresolved-catalog-reference": "error",
+		"unresolved-import": "error",
+		"unused-class-member": "error",
+		"unused-enum-member": "error",
 		// `export * as Track from "./track.ts"` namespaces reuse short names on purpose,
 		// and error.ts aliases its classes for the modules that would shadow them.
-		"duplicate-exports": "off",
-		"duplicate-export-aliases": "off",
+		"duplicate-export": "off",
+		"duplicate-export-alias": "off",
 		// Not dead code; a type-aware run reports it alongside.
-		"private-type-leaks": "off"
+		"private-type-leak": "off"
 	},
 	// Resolves members through types, which the syntactic pass misses when an instance
 	// flows through a property or a return value.

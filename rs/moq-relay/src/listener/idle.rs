@@ -1,34 +1,72 @@
-//! A connection is idle until complete request headers arrive, regardless of PINGs.
+//! Bounds what a client can hold open without making progress for the listener's timeout,
+//! regardless of PINGs:
+//!
+//! - a connection with no complete request in flight, or whose socket takes no more bytes, is
+//!   closed,
+//! - a handler reading a request body that sends nothing has the read fail, and
+//! - an HTTP/2 stream whose response stops being taken is reset, leaving the connection's other
+//!   streams alone.
+//!
+//! A handler that is still working, or a body it has not produced yet, is never the client's
+//! fault and has no deadline here. The deadlines end when the stream is handed to another
+//! protocol with [`Io::into_inner`].
 
 use axum::{
 	body::Body,
-	http::{Method, Request, Response, StatusCode},
+	http::{HeaderValue, Request, Response, StatusCode, Version, header},
 };
 use axum_server::accept::Accept;
-use futures::{future::BoxFuture, task::AtomicWaker};
-use http_body::Body as _;
+use bytes::Bytes;
+use futures_util::{future::BoxFuture, task::AtomicWaker};
+use http_body::{Body as _, Frame, SizeHint};
+use hyper_util::server::conn::auto;
 use kio::clock::{Instant, Sleep};
 use std::{
 	io,
 	pin::Pin,
-	sync::{Arc, Mutex, PoisonError},
-	task::{Context, Poll},
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
+	task::{Context, Poll, ready},
 	time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower_service::Service;
 
+use crate::shutdown::{Observer, ServingHttp};
+
 /// A connection's accept guard, handed off once to a WebSocket upgrade.
+///
+/// Until then the connection also counts as an HTTP response, so the final stats wait for a
+/// first request still arriving: its own count starts before this ends.
 #[derive(Clone)]
-pub(crate) struct Admission(Arc<Mutex<Option<moq_tokio::server::Admitted>>>);
+pub(crate) struct Admission(Arc<Mutex<Option<Arriving>>>);
+
+struct Arriving {
+	active: moq_tokio::server::Admitted,
+	_serving: Option<ServingHttp>,
+}
 
 impl Admission {
-	pub(crate) fn new(active: moq_tokio::server::Admitted) -> Self {
-		Self(Arc::new(Mutex::new(Some(active))))
+	pub(crate) fn new(active: moq_tokio::server::Admitted, serving: Option<ServingHttp>) -> Self {
+		Self(Arc::new(Mutex::new(Some(Arriving {
+			active,
+			_serving: serving,
+		}))))
 	}
 
 	pub(crate) fn take(&self) -> Option<moq_tokio::server::Admitted> {
-		self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+		let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+		taken.map(|arriving| arriving.active)
+	}
+}
+
+/// A response extension kept until the client has taken the whole response, which its body does
+/// not outlive.
+#[derive(Clone)]
+pub(crate) struct UntilSent(#[expect(dead_code, reason = "held only to drop it")] Arc<dyn std::any::Any + Send + Sync>);
+
+impl UntilSent {
+	pub(crate) fn new(held: impl Send + Sync + 'static) -> Self {
+		Self(Arc::new(held))
 	}
 }
 
@@ -36,6 +74,8 @@ impl Admission {
 pub(crate) struct Acceptor<A> {
 	pub inner: A,
 	pub timeout: Option<Duration>,
+	/// The drain that waits for each response.
+	pub shutdown: Option<Observer>,
 }
 
 impl<I, S, A> Accept<I, S> for Acceptor<A>
@@ -51,6 +91,7 @@ where
 	fn accept(&self, stream: I, service: S) -> Self::Future {
 		let accepted = self.inner.accept(stream, service);
 		let timeout = self.timeout;
+		let shutdown = self.shutdown.clone();
 		// The clock starts at accept, so a peer that stalls the inner (TLS) handshake
 		// is bounded by the same deadline as one that stalls its first request.
 		let since = Instant::now();
@@ -63,12 +104,17 @@ where
 			};
 			let state = Arc::new(State {
 				timeout,
+				shutdown,
 				activity: Mutex::new(Activity {
 					active: 0,
 					since,
-					upgraded: false,
+					http1: false,
+					streaming: false,
+					unflushed: None,
+					unsent: Vec::new(),
 				}),
 				wake: AtomicWaker::new(),
+				http2: Default::default(),
 			});
 			let timer = Box::pin(kio::clock::sleep(Duration::ZERO));
 			Ok((
@@ -76,6 +122,8 @@ where
 					inner,
 					state: state.clone(),
 					timer,
+					armed: None,
+					blocked: None,
 				},
 				Requests { inner: service, state },
 			))
@@ -84,33 +132,84 @@ where
 }
 
 struct Activity {
+	/// Requests whose response is not finished.
 	active: usize,
+	/// When `active` last reached zero, or an HTTP/1 client last took bytes.
 	since: Instant,
-	upgraded: bool,
+	/// Every byte written to an HTTP/1 connection belongs to a response, where HTTP/2 also
+	/// writes PINGs, so only there does a write count as progress.
+	http1: bool,
+	/// An HTTP/1 response is under way, past its headers.
+	streaming: bool,
+	/// Holds the drain for an HTTP/1 response hyper has taken all of, until the socket has too.
+	unflushed: Option<ServingHttp>,
+	/// What HTTP/1 responses hyper has taken all of keep until the socket has too, pipelined
+	/// ones included.
+	unsent: Vec<UntilSent>,
 }
 struct State {
 	timeout: Option<Duration>,
+	shutdown: Option<Observer>,
 	activity: Mutex<Activity>,
 	wake: AtomicWaker,
+	/// Notified by each HTTP/2 request.
+	http2: tokio::sync::Notify,
 }
 
-struct Active(Arc<State>);
+impl State {
+	fn lock(&self) -> MutexGuard<'_, Activity> {
+		self.activity.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// When the connection has gone the whole timeout without progress, given how long its
+	/// socket has been `blocked`.
+	fn deadline(&self, blocked: Option<Instant>) -> Option<Instant> {
+		let timeout = self.timeout?;
+		let activity = self.lock();
+		let idle = (activity.active == 0).then_some(activity.since);
+		drop(activity);
+		[idle, blocked].into_iter().flatten().min()?.checked_add(timeout)
+	}
+}
+
+struct Active {
+	state: Arc<State>,
+	serving: Option<ServingHttp>,
+	/// What the response keeps until it is sent.
+	held: Option<UntilSent>,
+}
 impl Active {
-	fn new(state: Arc<State>) -> Self {
-		state.activity.lock().unwrap_or_else(PoisonError::into_inner).active += 1;
+	fn new(state: Arc<State>, version: Version) -> Self {
+		let mut activity = state.lock();
+		activity.active += 1;
+		activity.http1 = version < Version::HTTP_2;
+		drop(activity);
 		state.wake.wake();
-		Self(state)
+		if version == Version::HTTP_2 {
+			state.http2.notify_one();
+		}
+		let serving = state.shutdown.as_ref().map(Observer::serve_http);
+		Self {
+			state,
+			serving,
+			held: None,
+		}
 	}
 }
 impl Drop for Active {
 	fn drop(&mut self) {
-		let mut activity = self.0.activity.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut activity = self.state.lock();
 		activity.active -= 1;
 		if activity.active == 0 {
 			activity.since = Instant::now();
 		}
+		if activity.http1 {
+			activity.streaming = false;
+			activity.unflushed = self.serving.take();
+			activity.unsent.extend(self.held.take());
+		}
 		drop(activity);
-		self.0.wake.wake();
+		self.state.wake.wake();
 	}
 }
 
@@ -121,7 +220,7 @@ pub(crate) struct Requests<S> {
 }
 impl<S, B> Service<Request<B>> for Requests<S>
 where
-	S: Service<Request<B>, Response = Response<Body>>,
+	S: Service<Request<RequestBody<B>>, Response = Response<Body>>,
 	S::Future: Send + 'static,
 	S::Error: 'static,
 {
@@ -132,41 +231,107 @@ where
 		self.inner.poll_ready(cx)
 	}
 	fn call(&mut self, request: Request<B>) -> Self::Future {
-		let connect = request.method() == Method::CONNECT && request.version() != axum::http::Version::HTTP_2;
-		let active = Active::new(self.state.clone());
-		let response = self.inner.call(request);
+		let version = request.version();
+		let state = self.state.clone();
+		let mut active = Active::new(state.clone(), version);
+		let timeout = self.state.timeout;
+		let response = self.inner.call(request.map(|body| RequestBody {
+			body,
+			timeout,
+			timer: None,
+		}));
 		Box::pin(async move {
-			let response = response.await?;
-			// Once HTTP hands its stream to another protocol, that protocol owns its lifetime.
-			if response.status() == StatusCode::SWITCHING_PROTOCOLS || (connect && response.status().is_success()) {
-				active
-					.0
-					.activity
-					.lock()
-					.unwrap_or_else(PoisonError::into_inner)
-					.upgraded = true;
+			let mut response = response.await?;
+			active.held = response.extensions_mut().remove();
+			// HTTP/2 has no such header: the listener sends a GOAWAY instead.
+			if version < Version::HTTP_2
+				&& response.status() != StatusCode::SWITCHING_PROTOCOLS
+				&& state.shutdown.as_ref().is_some_and(Observer::is_draining)
+			{
+				let close = HeaderValue::from_static("close");
+				response.headers_mut().insert(header::CONNECTION, close);
 			}
+			let sending = STREAM.try_with(Clone::clone).ok();
 			Ok(response.map(|body| {
-				let active = (!body.is_end_stream()).then_some(active);
-				Body::new(ResponseBody { body, active })
+				if body.is_end_stream() {
+					return body;
+				}
+				match sending {
+					Some(sending) => Body::new(StreamBody {
+						body,
+						ended: false,
+						rest: Bytes::new(),
+						trailers: None,
+						sending,
+						active: Arc::new(active),
+					}),
+					// An HTTP/1 connection carries one response at a time, so its socket already
+					// tells whether the client takes it.
+					None => {
+						state.lock().streaming = true;
+						Body::new(ResponseBody {
+							body,
+							active: Some(active),
+						})
+					}
+				}
 			}))
 		})
 	}
 }
 
+/// A request body that fails once its reader has waited the whole timeout for the next frame.
+pub(crate) struct RequestBody<B> {
+	body: B,
+	timeout: Option<Duration>,
+	/// Runs while the reader waits on the client.
+	timer: Option<Pin<Box<Sleep>>>,
+}
+impl<B: http_body::Body<Error: Into<axum::BoxError>> + Unpin> http_body::Body for RequestBody<B> {
+	type Data = B::Data;
+	type Error = axum::BoxError;
+	fn poll_frame(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+		let this = &mut *self;
+		if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
+			this.timer = None;
+			return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
+		}
+		let Some(timeout) = this.timeout else {
+			return Poll::Pending;
+		};
+		let timer = this.timer.get_or_insert_with(|| Box::pin(kio::clock::sleep(timeout)));
+		ready!(timer.as_mut().poll(cx));
+		this.timer = None;
+		let err = io::Error::new(io::ErrorKind::TimedOut, "HTTP request body deadline");
+		Poll::Ready(Some(Err(err.into())))
+	}
+	fn is_end_stream(&self) -> bool {
+		self.body.is_end_stream()
+	}
+	fn size_hint(&self) -> SizeHint {
+		self.body.size_hint()
+	}
+}
+
+/// A response body that keeps its connection active until hyper has taken all of it.
 struct ResponseBody {
 	body: Body,
 	active: Option<Active>,
 }
 impl http_body::Body for ResponseBody {
-	type Data = bytes::Bytes;
+	type Data = Bytes;
 	type Error = axum::Error;
 	fn poll_frame(
 		mut self: Pin<&mut Self>,
 		cx: &mut Context<'_>,
-	) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
 		let frame = Pin::new(&mut self.body).poll_frame(cx);
 		if matches!(frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
+			// First, so whatever dropping it meters is recorded before the drain moves on.
+			self.body = Body::empty();
 			self.active = None;
 		}
 		frame
@@ -174,43 +339,279 @@ impl http_body::Body for ResponseBody {
 	fn is_end_stream(&self) -> bool {
 		self.body.is_end_stream()
 	}
-	fn size_hint(&self) -> http_body::SizeHint {
+	fn size_hint(&self) -> SizeHint {
 		self.body.size_hint()
 	}
 }
 
+/// The most an HTTP/2 response hands over at once: the largest DATA frame every client takes
+/// (RFC 9113 section 4.2). Taking one is progress, and h2 holds no more than one past the
+/// client's window.
+const CHUNK: usize = 16 * 1024;
+
+tokio::task_local! {
+	/// What the HTTP/2 stream running on this task has sent, for its response to report to.
+	static STREAM: Arc<Sending>;
+}
+
+/// Runs each of hyper's HTTP/2 streams on its own task, dropped to reset the stream once its
+/// client takes nothing for the timeout. hyper offers no other way to end a stream it has
+/// blocked on the client's window.
+#[derive(Clone)]
+pub(crate) struct Executor {
+	pub timeout: Option<Duration>,
+}
+impl<F> hyper::rt::Executor<F> for Executor
+where
+	F: Future<Output = ()> + Send + 'static,
+{
+	fn execute(&self, stream: F) {
+		let stream: BoxFuture<'static, ()> = match self.timeout {
+			None => Box::pin(STREAM.scope(Default::default(), stream)),
+			Some(timeout) => {
+				let sending = Arc::new(Sending::default());
+				Box::pin(Stalling {
+					stream: Box::pin(STREAM.scope(sending.clone(), stream)),
+					sending,
+					timeout,
+					timer: None,
+				})
+			}
+		};
+		tokio::spawn(stream);
+	}
+}
+
+/// An HTTP/2 stream that ends early once its client stalls.
+struct Stalling<F> {
+	stream: Pin<Box<F>>,
+	sending: Arc<Sending>,
+	timeout: Duration,
+	/// Left armed as the deadline moves later, and re-armed when it fires early.
+	timer: Option<Pin<Box<Sleep>>>,
+}
+impl<F: Future<Output = ()>> Future for Stalling<F> {
+	type Output = ();
+	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+		let this = &mut *self;
+		if this.stream.as_mut().poll(cx).is_ready() {
+			return Poll::Ready(());
+		}
+		// Only this task hands over chunks, so a wait never begins between polls.
+		while let Some(at) = this.sending.waiting().and_then(|since| since.checked_add(this.timeout)) {
+			let timer = this.timer.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(at)));
+			ready!(timer.as_mut().poll(cx));
+			if timer.deadline() >= at {
+				tracing::debug!("reset an HTTP/2 stream whose client stopped reading");
+				return Poll::Ready(());
+			}
+			timer.as_mut().reset(at);
+		}
+		Poll::Pending
+	}
+}
+
+/// What an HTTP/2 response handed over that h2 has not written out. hyper takes a chunk before
+/// the stream has the window for it, so a client granting none leaves one unsent too.
+#[derive(Default)]
+struct Sending {
+	unsent: Mutex<Unsent>,
+	/// The response waiting to end, once the last chunk is sent.
+	wake: AtomicWaker,
+}
+
+#[derive(Default)]
+struct Unsent {
+	chunks: usize,
+	/// When the client last took one, or the first was handed over.
+	since: Option<Instant>,
+}
+
+impl Sending {
+	fn lock(&self) -> MutexGuard<'_, Unsent> {
+		self.unsent.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// How long the client has left every unsent chunk waiting, or `None` without one.
+	fn waiting(&self) -> Option<Instant> {
+		let unsent = self.lock();
+		unsent.since.filter(|_| unsent.chunks > 0)
+	}
+
+	fn poll_sent(&self, cx: &mut Context<'_>) -> Poll<()> {
+		self.wake.register(cx.waker());
+		match self.lock().chunks {
+			0 => Poll::Ready(()),
+			_ => Poll::Pending,
+		}
+	}
+}
+
+/// An HTTP/2 response body that hands over [`Chunk`]s, and ends only once all are sent so the
+/// stream's task outlives them.
+struct StreamBody {
+	body: Body,
+	ended: bool,
+	/// What is left of a data frame larger than a [`CHUNK`].
+	rest: Bytes,
+	trailers: Option<Frame<Bytes>>,
+	sending: Arc<Sending>,
+	active: Arc<Active>,
+}
+impl http_body::Body for StreamBody {
+	type Data = Bytes;
+	type Error = axum::Error;
+	fn poll_frame(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+		while self.rest.is_empty() && !self.ended {
+			match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
+				Some(Ok(frame)) => match frame.into_data() {
+					Ok(data) => self.rest = data,
+					Err(trailers) => {
+						self.trailers = Some(trailers);
+						self.ended = true;
+					}
+				},
+				Some(Err(err)) => return Poll::Ready(Some(Err(err))),
+				None => self.ended = true,
+			}
+		}
+		if self.rest.is_empty() {
+			ready!(self.sending.poll_sent(cx));
+			return Poll::Ready(self.trailers.take().map(Ok));
+		}
+		let len = self.rest.len().min(CHUNK);
+		let chunk = Chunk::new(self.rest.split_to(len), self.sending.clone(), self.active.clone());
+		Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(chunk)))))
+	}
+	fn size_hint(&self) -> SizeHint {
+		let rest = self.rest.len() as u64;
+		let body = self.body.size_hint();
+		let mut hint = SizeHint::new();
+		hint.set_lower(body.lower().saturating_add(rest));
+		if let Some(upper) = body.upper() {
+			hint.set_upper(upper.saturating_add(rest));
+		}
+		hint
+	}
+}
+
+/// Response bytes on their way to the client, dropped once h2 has written them out.
+struct Chunk {
+	bytes: Bytes,
+	sending: Arc<Sending>,
+	_active: Arc<Active>,
+}
+impl Chunk {
+	fn new(bytes: Bytes, sending: Arc<Sending>, active: Arc<Active>) -> Self {
+		let mut unsent = sending.lock();
+		// Only the client taking a chunk is progress, not the handler adding another.
+		if unsent.chunks == 0 {
+			unsent.since = Some(Instant::now());
+		}
+		unsent.chunks += 1;
+		drop(unsent);
+		Self {
+			bytes,
+			sending,
+			_active: active,
+		}
+	}
+}
+impl AsRef<[u8]> for Chunk {
+	fn as_ref(&self) -> &[u8] {
+		&self.bytes
+	}
+}
+impl Drop for Chunk {
+	fn drop(&mut self) {
+		let mut unsent = self.sending.lock();
+		unsent.chunks -= 1;
+		unsent.since = Some(Instant::now());
+		let sent = unsent.chunks == 0;
+		drop(unsent);
+		if sent {
+			self.sending.wake.wake();
+		}
+	}
+}
+
+/// How hyper serves a connection under [`Io`] and [`Requests`], each bounded by `timeout`.
+pub(crate) fn builder(timeout: Option<Duration>) -> auto::Builder<Executor> {
+	let mut builder = auto::Builder::new(Executor { timeout });
+	builder
+		.http1()
+		.timer(hyper_util::rt::TokioTimer::new())
+		.header_read_timeout(timeout);
+	builder
+		.http2()
+		.timer(hyper_util::rt::TokioTimer::new())
+		.keep_alive_interval(timeout)
+		.keep_alive_timeout(timeout.unwrap_or(Duration::from_secs(30)));
+	builder
+}
+
+/// The stream under hyper, failing every operation once the connection misses its deadline.
 pub(crate) struct Io<I> {
 	inner: I,
 	state: Arc<State>,
 	timer: Pin<Box<Sleep>>,
+	/// When `timer` fires, which may be sooner than a deadline that has since moved.
+	armed: Option<Instant>,
+	/// When the client last took bytes, while the socket holds more than it will.
+	blocked: Option<Instant>,
 }
 impl<I> Io<I> {
-	/// The stream underneath, once HTTP has handed it to another protocol and no longer
-	/// needs the idle deadline.
-	#[allow(
-		dead_code,
-		reason = "the http_idle benchmark includes this module without the WebSocket route"
-	)]
+	/// The stream underneath, once HTTP has handed it to another protocol, which owns its
+	/// lifetime from here.
 	pub(crate) fn into_inner(self) -> I {
 		self.inner
 	}
 
-	fn poll_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-		self.state.wake.register(cx.waker());
-		let activity = self.state.activity.lock().unwrap_or_else(PoisonError::into_inner);
-		let at = self
-			.state
-			.timeout
-			.filter(|_| activity.active == 0 && !activity.upgraded)
-			.and_then(|timeout| activity.since.checked_add(timeout));
-		drop(activity);
-		if let Some(at) = at {
-			self.timer.as_mut().reset(at);
-			if self.timer.as_mut().poll(cx).is_ready() {
-				return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP connection idle deadline"));
+	/// Resolve once hyper can shut the connection down without cutting anything: during an
+	/// HTTP/1 response, whose headers may have gone out with no `Connection: close`, or after
+	/// an HTTP/2 request. hyper closes an HTTP/1 connection between responses at once, though
+	/// it may be sending a request that upgrades.
+	pub(crate) fn closable(&self) -> impl Future<Output = ()> + Send + use<I> {
+		let state = self.state.clone();
+		async move {
+			if !state.lock().streaming {
+				state.http2.notified().await;
 			}
 		}
+	}
+
+	fn poll_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+		self.state.wake.register(cx.waker());
+		let Some(at) = self.state.deadline(self.blocked) else {
+			return Ok(());
+		};
+		if self.armed.is_none_or(|armed| at < armed) {
+			self.timer.as_mut().reset(at);
+			self.armed = Some(at);
+		}
+		while self.timer.as_mut().poll(cx).is_ready() {
+			if self.armed.take() == Some(at) {
+				return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP connection idle deadline"));
+			}
+			self.timer.as_mut().reset(at);
+			self.armed = Some(at);
+		}
 		Ok(())
+	}
+
+	/// Follow whether the client takes what the socket was given, arming the deadline of a
+	/// socket that just blocked.
+	fn track<T>(&mut self, cx: &mut Context<'_>, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+		if result.is_ready() {
+			self.blocked = None;
+		} else if self.blocked.is_none() {
+			self.blocked = Some(Instant::now());
+			self.poll_deadline(cx)?;
+		}
+		result
 	}
 }
 impl<I: AsyncRead + Unpin> AsyncRead for Io<I> {
@@ -222,222 +623,32 @@ impl<I: AsyncRead + Unpin> AsyncRead for Io<I> {
 impl<I: AsyncWrite + Unpin> AsyncWrite for Io<I> {
 	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
 		self.poll_deadline(cx)?;
-		Pin::new(&mut self.inner).poll_write(cx, buf)
+		let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+		if matches!(result, Poll::Ready(Ok(1..))) {
+			let mut activity = self.state.lock();
+			if activity.http1 {
+				activity.since = Instant::now();
+			}
+		}
+		self.track(cx, result)
 	}
 	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.poll_deadline(cx)?;
-		Pin::new(&mut self.inner).poll_flush(cx)
+		let result = Pin::new(&mut self.inner).poll_flush(cx);
+		if result.is_ready() {
+			// Dropped once unlocked: it wakes the drain.
+			let mut activity = self.state.lock();
+			let _flushed = (activity.unflushed.take(), std::mem::take(&mut activity.unsent));
+			drop(activity);
+		}
+		self.track(cx, result)
 	}
 	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Pin::new(&mut self.inner).poll_shutdown(cx)
+		self.poll_deadline(cx)?;
+		let result = Pin::new(&mut self.inner).poll_shutdown(cx);
+		self.track(cx, result)
 	}
 }
 
 #[cfg(test)]
-#[allow(
-	dead_code,
-	unused_imports,
-	reason = "The benchmark includes this private module without a test harness"
-)]
-mod tests {
-	use super::*;
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-	const TIMEOUT: Duration = Duration::from_secs(10);
-
-	async fn pair(timeout: Option<Duration>) -> (Io<tokio::io::DuplexStream>, tokio::io::DuplexStream, Arc<State>) {
-		let (server, client) = tokio::io::duplex(1024);
-		let acceptor = Acceptor {
-			inner: axum_server::accept::DefaultAcceptor::new(),
-			timeout,
-		};
-		let (io, service) = acceptor.accept(server, ()).await.unwrap();
-		(io, client, service.state)
-	}
-
-	/// An inner acceptor whose handshake never completes, like a TLS peer that
-	/// connects and never sends a ClientHello.
-	#[derive(Clone)]
-	struct Stalled;
-	impl<I, S> Accept<I, S> for Stalled {
-		type Stream = I;
-		type Service = S;
-		type Future = std::future::Pending<io::Result<(I, S)>>;
-		fn accept(&self, _stream: I, _service: S) -> Self::Future {
-			std::future::pending()
-		}
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_stalled_handshake_counts_toward_idle() {
-		let (server, _client) = tokio::io::duplex(1024);
-		let acceptor = Acceptor {
-			inner: Stalled,
-			timeout: Some(TIMEOUT),
-		};
-		let start = Instant::now();
-		let result = kio::clock::timeout(TIMEOUT * 2, acceptor.accept(server, ()))
-			.await
-			.expect("stalled handshake survived its deadline");
-		assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
-		assert_eq!(start.elapsed(), TIMEOUT);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn incoming_activity_does_not_extend_an_incomplete_request() {
-		let (mut io, mut client, _) = pair(Some(TIMEOUT)).await;
-		for _ in 0..9 {
-			client.write_all(b"x").await.unwrap();
-			assert_eq!(io.read_u8().await.unwrap(), b'x');
-			tokio::time::advance(Duration::from_secs(1)).await;
-		}
-		tokio::time::advance(Duration::from_secs(1)).await;
-		assert_eq!(io.read_u8().await.unwrap_err().kind(), io::ErrorKind::TimedOut);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn active_response_defers_idle_until_its_body_ends() {
-		let (mut io, _client, state) = pair(Some(TIMEOUT)).await;
-		let active = Active::new(state);
-		let mut body = ResponseBody {
-			body: Body::from("response"),
-			active: Some(active),
-		};
-		tokio::time::advance(TIMEOUT * 2).await;
-		assert!(
-			io.poll_deadline(&mut Context::from_waker(std::task::Waker::noop()))
-				.is_ok()
-		);
-		std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
-			.await
-			.unwrap()
-			.unwrap();
-		assert!(
-			io.poll_deadline(&mut Context::from_waker(std::task::Waker::noop()))
-				.is_ok()
-		);
-		tokio::time::advance(TIMEOUT).await;
-		assert_eq!(io.read_u8().await.unwrap_err().kind(), io::ErrorKind::TimedOut);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn disabled_and_upgraded_connections_have_no_idle_deadline() {
-		for upgraded in [false, true] {
-			let (mut io, _client, state) = pair(upgraded.then_some(TIMEOUT)).await;
-			state.activity.lock().unwrap().upgraded = upgraded;
-			tokio::time::advance(TIMEOUT * 2).await;
-			assert!(
-				io.poll_deadline(&mut Context::from_waker(std::task::Waker::noop()))
-					.is_ok()
-			);
-		}
-	}
-	#[tokio::test(start_paused = true)]
-	async fn http2_pings_and_partial_headers_do_not_extend_idle() {
-		for mode in [0, 1, 2] {
-			let trickle = mode == 1;
-			let active = mode == 2;
-			let (server, mut client) = tokio::io::duplex(4096);
-			let acceptor = Acceptor {
-				inner: axum_server::accept::DefaultAcceptor::new(),
-				timeout: Some(TIMEOUT),
-			};
-			let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-			let started = Arc::new(Mutex::new(Some(started_tx)));
-			let router = axum::Router::new().route(
-				"/",
-				axum::routing::get(move || {
-					let started = started.clone();
-					async move {
-						started.lock().unwrap().take().unwrap().send(()).unwrap();
-						std::future::pending::<Response<Body>>().await
-					}
-				}),
-			);
-			let (io, service) = acceptor.accept(server, router).await.unwrap();
-			let serving = tokio::spawn(crate::task::boxed(async move {
-				let mut builder =
-					hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new()).http2_only();
-				builder
-					.http2()
-					.timer(hyper_util::rt::TokioTimer::new())
-					.keep_alive_interval((!trickle).then_some(Duration::from_secs(2)))
-					.keep_alive_timeout(Duration::from_secs(2));
-				builder
-					.serve_connection(
-						hyper_util::rt::TokioIo::new(io),
-						hyper_util::service::TowerToHyperService::new(service),
-					)
-					.await
-			}));
-			client
-				.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
-				.await
-				.unwrap();
-			if trickle {
-				// A HEADERS frame announcing 100 bytes but sending only one never
-				// completes a request, even though the connection is receiving data.
-				client.write_all(&[0, 0, 100, 1, 1, 0, 0, 0, 1, 0x82]).await.unwrap();
-			}
-			if active {
-				// Indexed GET, http, and /, followed by a literal :authority.
-				let headers = [
-					0x82, 0x86, 0x84, 0x01, 9, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
-				];
-				client
-					.write_all(&[0, 0, headers.len() as u8, 1, 5, 0, 0, 0, 1])
-					.await
-					.unwrap();
-				client.write_all(&headers).await.unwrap();
-			}
-			let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-			let observed = pings.clone();
-			let peer = tokio::spawn(crate::task::boxed(async move {
-				loop {
-					let mut header = [0u8; 9];
-					if client.read_exact(&mut header).await.is_err() {
-						break;
-					}
-					let len = (usize::from(header[0]) << 16) | (usize::from(header[1]) << 8) | usize::from(header[2]);
-					let mut payload = vec![0; len];
-					client.read_exact(&mut payload).await.unwrap();
-					if header[3] == 4 && header[4] == 0 && !trickle {
-						client.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
-					}
-					if header[3] == 6 && header[4] == 0 {
-						observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-						header[4] = 1;
-						if client.write_all(&header).await.is_err() || client.write_all(&payload).await.is_err() {
-							break;
-						}
-					}
-				}
-			}));
-			if active {
-				started_rx.await.unwrap();
-				tokio::time::advance(TIMEOUT * 2).await;
-				tokio::task::yield_now().await;
-				assert!(!serving.is_finished(), "active HTTP/2 request was dropped");
-				peer.abort();
-				let _ = peer.await;
-				serving.abort();
-				let _ = serving.await;
-				continue;
-			}
-			let start = Instant::now();
-			let result = kio::clock::timeout(TIMEOUT * 2, serving)
-				.await
-				.expect("idle HTTP/2 connection survived its deadline")
-				.unwrap();
-			assert!(result.is_err(), "idle HTTP/2 connection succeeded");
-			assert_eq!(start.elapsed(), TIMEOUT);
-			if !trickle {
-				assert!(
-					pings.load(std::sync::atomic::Ordering::Relaxed) > 0,
-					"client did not ACK a PING"
-				);
-			}
-			peer.await.unwrap();
-		}
-	}
-}
+mod test;

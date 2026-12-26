@@ -1072,6 +1072,21 @@ impl poll::Chunks for Script {
 	fn stop(&mut self, code: u32) {
 		self.log.stops.lock().unwrap().push(code);
 	}
+
+	/// An eviction discards what the stream held unread, so it fails a stream left unread
+	/// too. Other closes wait for the script to drain, as a reset after the bytes would.
+	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
+		if let Some(wake) = &self.wake {
+			wake.register(waiter);
+		}
+		match *self.close.lock().unwrap() {
+			Some(Close::Evicted) => Poll::Ready(SinkError {
+				evicted: true,
+				..Default::default()
+			}),
+			_ => Poll::Pending,
+		}
+	}
 }
 
 /// Records what we send while replaying a scripted peer response on every stream.

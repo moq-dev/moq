@@ -18,17 +18,10 @@ struct Listening {
 }
 
 async fn listen(stage: &str, flags: &[&str]) -> Listening {
+	kio::clock::host_time(); // real sockets and processes
 	let directory = tempfile::tempdir().unwrap();
 	let socket = directory.path().join("moq.sock");
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	let mut child = command
 		.args([
 			"--listen-unix-bind",
@@ -44,7 +37,6 @@ async fn listen(stage: &str, flags: &[&str]) -> Listening {
 		.stdin(Stdio::piped())
 		.stdout(Stdio::null())
 		.stderr(Stdio::piped())
-		.kill_on_drop(true)
 		.spawn()
 		.unwrap();
 	let stdin = child.stdin.take().unwrap();
@@ -145,8 +137,8 @@ async fn listening_export_drains_publishers_on_sigterm() {
 /// accepted peer is still draining; the stage must not cut that peer off.
 #[tokio::test]
 async fn an_export_stage_ending_during_drain_waits_for_every_session() {
-	let window = Duration::from_secs(3);
-	let listening = listen("export", &["--drain-timeout", "3s"]).await;
+	let window = Duration::from_millis(250);
+	let listening = listen("export", &["--drain-timeout", &format!("{}ms", window.as_millis())]).await;
 	moq_tokio::crypto::install_default();
 	let origin = moq_tokio::origin::spawn();
 	let source = origin
@@ -191,4 +183,41 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 		.expect_err("legacy peer was force-closed");
 	listening.stopped().await;
 	assert!(signalled.elapsed() >= window, "stage completion cut the drain short");
+}
+
+/// Port 0 picks the certificate endpoint its own port, which only the log tells.
+#[tokio::test]
+async fn the_log_names_the_bound_certificate_endpoint() {
+	kio::clock::host_time(); // real sockets and processes
+	moq_tokio::crypto::install_default();
+	let mut command = super::moq();
+	let mut child = command
+		.args(["--listen", "127.0.0.1:0", "--listen-tls-generate", "localhost"])
+		.args(["--auth-public", "", "--broadcast", "demo.hang", "import", "ts"])
+		.env("RUST_LOG", "info")
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+	let fetch = async {
+		loop {
+			let line = stderr.next_line().await.unwrap().expect("moq stopped before listening");
+			// The log may be colored, so match the values rather than their field names.
+			if line.contains(" listening")
+				&& line.contains("\"http\"")
+				&& let Some((_, port)) = line.split_once("127.0.0.1:")
+			{
+				let port: String = port.chars().take_while(char::is_ascii_digit).collect();
+				let url = format!("http://127.0.0.1:{port}/certificate.sha256");
+				let response = reqwest::get(url).await.unwrap().error_for_status().unwrap();
+				return response.text().await.unwrap();
+			}
+		}
+	};
+	let fingerprint = kio::clock::timeout(TIMEOUT, fetch)
+		.await
+		.expect("the certificate endpoint was never logged");
+	assert_eq!(fingerprint.trim().len(), 64, "{fingerprint}");
 }

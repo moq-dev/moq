@@ -72,11 +72,6 @@ export class Join {
 		return kind === "pending" || kind === "writing" || kind === "ready";
 	}
 
-	/** Whether no head has started yet: nothing was refused, and no object arrived. */
-	get pending(): boolean {
-		return this.#state.kind === "pending";
-	}
-
 	/** Resolves once the head is written or none is coming. */
 	get settled(): Promise<void> {
 		return this.#settled;

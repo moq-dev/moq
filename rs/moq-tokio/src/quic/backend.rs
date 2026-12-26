@@ -6,8 +6,9 @@ use crate::connect;
 use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use moq_crypto::tls::FingerprintVerifier;
+use moq_net::loopback;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +28,50 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	transport.validate()?;
 	apply_qlog(&mut transport, quic, role)?;
 	Ok(transport)
+}
+
+/// The longest body a fingerprint fetch reads: SHA-256 as hex, and a line ending.
+const MAX_FINGERPRINT: usize = 64 + "\r\n".len();
+
+/// Fetch the certificate fingerprint served at `url`, from that host alone and reading at
+/// most [`MAX_FINGERPRINT`] bytes.
+async fn fetch_fingerprint(url: url::Url) -> Result<[u8; 32]> {
+	let fetch = |err: reqwest::Error| Error::FetchFingerprint(crate::error::message(err));
+	let mut response = reqwest::Client::builder()
+		.no_proxy()
+		.redirect(reqwest::redirect::Policy::none())
+		// A few compressed bytes could inflate past the bound before it is checked.
+		.no_gzip()
+		.no_brotli()
+		.no_zstd()
+		.no_deflate()
+		.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
+		.build()
+		.map_err(fetch)?
+		.get(url)
+		.send()
+		.await
+		.map_err(fetch)?;
+	// Not `error_for_status`, which passes a redirect.
+	if !response.status().is_success() {
+		return Err(Error::FingerprintStatus(response.status().as_u16()));
+	}
+
+	let mut body = Vec::new();
+	while let Some(chunk) = response
+		.chunk()
+		.await
+		.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?
+	{
+		if body.len() + chunk.len() > MAX_FINGERPRINT {
+			return Err(Error::InvalidFingerprint(format!(
+				"longer than {MAX_FINGERPRINT} bytes"
+			)));
+		}
+		body.extend_from_slice(&chunk);
+	}
+	let body = std::str::from_utf8(&body).map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
+	crate::tls::parse_fingerprint(body).map_err(|err| Error::InvalidFingerprint(err.to_string()))
 }
 
 /// Attach a qlog stream writing into the configured directory, if any.
@@ -71,6 +116,18 @@ pub enum Error {
 	#[cfg(feature = "test-support")]
 	#[error("{0} can't be resolved from a simulated host; dial an IP literal or pinned addresses")]
 	SimResolve(String),
+
+	/// A client was asked to rebind once it closed, or to a fixed port with no socket left to move.
+	#[error("the client is closed")]
+	Closed,
+
+	/// A client dialing from a server's listening socket, which it cannot move, was asked to rebind.
+	#[error("a client dialing from a server's listening socket cannot rebind it")]
+	RebindDialer,
+
+	/// A client bound to IPv4 was asked to rebind to this IPv6 address, which reaches none of its peers.
+	#[error("a client bound to IPv4 cannot rebind to {0}; build a client for it")]
+	RebindFamily(net::SocketAddr),
 
 	/// The QUIC endpoint could not be created around the bound socket.
 	#[error("failed to create QUIC endpoint")]
@@ -275,7 +332,6 @@ pub(crate) struct Client {
 	/// A client on a [`Dialer`] owns no endpoint, so close reaches its connections instead.
 	endpoints: Arc<Mutex<Endpoints>>,
 	pub(crate) owner: Option<crate::connection::CloseGuard>,
-	bind: Bind,
 	pub transport: driver::transport::Config,
 	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
@@ -286,10 +342,6 @@ pub(crate) struct Client {
 	/// How long the first candidate waits for the full DNS answer, RFC 8305's
 	/// Resolution Delay (see [`crate::connect::Config::resolution_delay`]).
 	pub resolution_delay: Duration,
-	/// Whether the bound socket really came back dual-stack, which decides
-	/// whether an IPv4 destination is reachable at all. Captured here because the
-	/// endpoint owns the socket from here on and `local_addr` can't tell us.
-	dual_stack: bool,
 	/// A private log opened before this client can start a handshake.
 	keylog: Option<Arc<crate::tls::KeyLog>>,
 }
@@ -305,8 +357,6 @@ pub(crate) struct Client {
 #[derive(Clone)]
 pub struct Dialer {
 	endpoint: driver::endpoint::Endpoint,
-	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
-	dual_stack: bool,
 	/// Whether the server listens on a simulated host, where only QUIC reaches the network.
 	#[cfg(feature = "test-support")]
 	simulated: bool,
@@ -373,32 +423,78 @@ impl Bind {
 		}
 	}
 
-	/// A new endpoint, and whether its socket reaches IPv4 destinations as well as its own family
-	fn endpoint(&self) -> Result<(driver::endpoint::Endpoint, bool)> {
-		let mut config = driver::endpoint::Config::default();
-		config.provider = Some(self.provider.clone());
-		let (socket, dual_stack): (driver::endpoint::Socket, _) = match &self.socket {
+	/// A new socket, and the seed a simulated host gives the endpoint on it
+	fn open(&self) -> Result<(driver::endpoint::Socket, Option<[u8; 32]>)> {
+		match &self.socket {
 			Socket::Udp(addr) => {
-				let socket = crate::bind::udp(crate::bind::Udp::new(*addr)).map_err(Error::BindSocket)?;
-				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-				(socket.into(), dual_stack)
+				let socket = crate::bind::udp(crate::bind::Udp::new(*addr))
+					.map_err(|err| Error::BindSocket(crate::error::bind(*addr, err)))?;
+				Ok((socket.into(), None))
 			}
 			#[cfg(feature = "test-support")]
 			Socket::Sim(host, port) => {
 				let (socket, seed) = host.bind(*port).map_err(Error::BindSocket)?;
-				config.rng_seed = Some(seed);
-				// A host has one concrete address, so it reaches only its own family.
-				(socket.into(), false)
+				Ok((socket.into(), Some(seed)))
 			}
-			Socket::Server(dialer) => return Ok((dialer.endpoint.clone(), dialer.dual_stack)),
-		};
-		let endpoint = driver::endpoint::Endpoint::new(config, socket).map_err(endpoint_error)?;
-		Ok((endpoint, dual_stack))
+			Socket::Server(_) => Err(Error::RebindDialer),
+		}
 	}
+
+	/// A new endpoint, or the server's
+	fn endpoint(&self) -> Result<driver::endpoint::Endpoint> {
+		if let Socket::Server(dialer) = &self.socket {
+			return Ok(dialer.endpoint.clone());
+		}
+		let (socket, seed) = self.open()?;
+		let mut config = driver::endpoint::Config::default();
+		config.provider = Some(self.provider.clone());
+		config.rng_seed = seed;
+		driver::endpoint::Endpoint::new(config, socket).map_err(endpoint_error)
+	}
+
+	/// This bind at `addr` instead, in the family it already has
+	fn at(&self, addr: net::SocketAddr) -> Result<Self> {
+		let socket = match &self.socket {
+			Socket::Udp(current) => Socket::Udp(in_family(addr, current.ip())?),
+			#[cfg(feature = "test-support")]
+			Socket::Sim(host, _) => {
+				let addr = in_family(addr, host.ip())?;
+				let host = match addr.ip().is_unspecified() {
+					true => host.clone(),
+					false => host.at(addr.ip()),
+				};
+				Socket::Sim(host, addr.port())
+			}
+			Socket::Server(_) => return Err(Error::RebindDialer),
+		};
+		Ok(Self {
+			socket,
+			provider: self.provider.clone(),
+		})
+	}
+}
+
+/// `addr` in the address family of `current`
+///
+/// Live connections hold their peers' addresses in the family their socket started with, IPv4 ones
+/// as IPv4-mapped on a dual-stack socket, and a socket of the other family cannot send to those.
+fn in_family(addr: net::SocketAddr, current: net::IpAddr) -> Result<net::SocketAddr> {
+	if addr.is_ipv4() == current.is_ipv4() {
+		return Ok(addr);
+	}
+	let ip = match addr.ip() {
+		net::IpAddr::V4(net::Ipv4Addr::UNSPECIFIED) => net::Ipv6Addr::UNSPECIFIED.into(),
+		net::IpAddr::V6(net::Ipv6Addr::UNSPECIFIED) => net::Ipv4Addr::UNSPECIFIED.into(),
+		net::IpAddr::V4(ip) => ip.to_ipv6_mapped().into(),
+		net::IpAddr::V6(ip) => ip.to_ipv4_mapped().ok_or(Error::RebindFamily(addr))?.into(),
+	};
+	Ok(net::SocketAddr::new(ip, addr.port()))
 }
 
 struct Endpoints {
 	closed: bool,
+	/// Where the next endpoint binds, which a rebind moves for every clone.
+	bind: Bind,
 	/// The endpoints this client bound, none on a server's.
 	all: Vec<driver::endpoint::WeakEndpoint>,
 	/// The connections this client dialed from a server's endpoint, which close closes
@@ -410,13 +506,13 @@ impl Client {
 	pub fn is_closed(&self) -> bool {
 		// A server can close its listener independently of this client. No retry
 		// can replace that socket, unlike an ephemeral client endpoint.
-		let closed = self.endpoints.lock().unwrap().closed;
-		closed || (matches!(self.bind.socket, Socket::Server(_)) && !self.quic.is_running())
+		let endpoints = self.endpoints.lock().unwrap();
+		endpoints.closed || matches!(&endpoints.bind.socket, Socket::Server(dialer) if !dialer.is_running())
 	}
 
 	/// Whether each endpoint binds on a simulated host rather than a UDP socket.
 	pub fn is_simulated(&self) -> bool {
-		match &self.bind.socket {
+		match &self.endpoints.lock().unwrap().bind.socket {
 			Socket::Udp(_) => false,
 			#[cfg(feature = "test-support")]
 			Socket::Sim(..) => true,
@@ -479,7 +575,7 @@ impl Client {
 
 	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
 		let resolved = config.resolve();
-		let (endpoint, dual_stack) = bind.endpoint()?;
+		let endpoint = bind.endpoint()?;
 
 		let quic = quic.resolve();
 		let transport = transport(&quic, "client")?;
@@ -497,6 +593,7 @@ impl Client {
 		};
 		let endpoints = Arc::new(Mutex::new(Endpoints {
 			closed: false,
+			bind,
 			all: owned,
 			dialed: Vec::new(),
 		}));
@@ -505,13 +602,11 @@ impl Client {
 			quic,
 			endpoints,
 			owner: None,
-			bind,
 			transport,
 			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
 			host_name: config.tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
-			dual_stack,
 			keylog,
 		})
 	}
@@ -519,20 +614,55 @@ impl Client {
 	/// Give only this clone a fresh ephemeral socket; fixed bind ports and a server's
 	/// socket never move.
 	pub fn fresh_port(&mut self) -> Result<()> {
-		if !self.bind.ephemeral() {
-			return Ok(());
-		}
 		let mut endpoints = self.endpoints.lock().unwrap();
-		if endpoints.closed {
+		if endpoints.closed || !endpoints.bind.ephemeral() {
 			return Ok(());
 		}
 		// Bind before dropping the old endpoint so the kernel cannot reuse its port.
-		let (quic, dual_stack) = self.bind.endpoint()?;
+		let quic = endpoints.bind.endpoint()?;
 		endpoints.all.retain(|endpoint| endpoint.upgrade().is_some());
 		endpoints.all.push(quic.downgrade());
 		tracing::info!(old = %self.quic.local_addr(), new = %quic.local_addr(), "redialing from a fresh UDP port");
 		self.quic = quic;
-		self.dual_stack = dual_stack;
+		Ok(())
+	}
+
+	/// Move every live endpoint, and where later ones bind, to `addr`; see
+	/// [`crate::Client::rebind`]
+	pub fn rebind(&self, addr: net::SocketAddr) -> Result<()> {
+		let mut endpoints = self.endpoints.lock().unwrap();
+		if endpoints.closed {
+			return Err(Error::Closed);
+		}
+		let bind = endpoints.bind.at(addr)?;
+		// Skipping stopped endpoints before binding, so none takes a port nothing reads. Every
+		// socket is ready before any endpoint moves, so a failure moves none.
+		let ready = endpoints
+			.all
+			.iter()
+			.filter_map(driver::endpoint::WeakEndpoint::upgrade)
+			.filter(driver::endpoint::Endpoint::is_running)
+			.map(|endpoint| {
+				let (socket, _) = bind.open()?;
+				endpoint.prepare_rebind(socket).map_err(Error::BindSocket)
+			})
+			.collect::<Result<Vec<_>>>()?;
+		let moved = ready
+			.into_iter()
+			.map(driver::endpoint::Rebind::commit)
+			.filter(|moved| *moved)
+			.count();
+		if moved == 0 {
+			// A socket that failed with its network took its endpoint along, and the next redial
+			// replaces both from here. One on a fixed port is never replaced.
+			if !bind.ephemeral() {
+				return Err(Error::Closed);
+			}
+			// Nothing was bound above, so check the address before that redial needs it.
+			drop(bind.open()?);
+		}
+		endpoints.bind = bind;
+		tracing::info!(%addr, endpoints = moved, "moved to a new UDP socket");
 		Ok(())
 	}
 
@@ -542,7 +672,7 @@ impl Client {
 	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
 		let code = driver::VarInt::from_u32(0);
 		let reason = "client shutdown";
-		let closes: Vec<futures::future::BoxFuture<'static, ()>> = {
+		let closes: Vec<futures_util::future::BoxFuture<'static, ()>> = {
 			let mut endpoints = self.endpoints.lock().unwrap();
 			endpoints.closed = true;
 			let owned = endpoints
@@ -557,14 +687,14 @@ impl Client {
 			owned.chain(dialed).collect()
 		};
 		async move {
-			futures::future::join_all(closes).await;
+			futures_util::future::join_all(closes).await;
 		}
 	}
 
 	/// Keep `connecting` for [`Self::close`] when the endpoint is a server's, which close
 	/// leaves open. A dial that raced a close is closed at once.
 	fn dialed(&self, connecting: &driver::connection::Connecting) {
-		if !matches!(self.bind.socket, Socket::Server(_)) {
+		if !matches!(self.endpoints.lock().unwrap().bind.socket, Socket::Server(_)) {
 			return;
 		}
 		if let Some(owner) = &self.owner {
@@ -581,11 +711,14 @@ impl Client {
 		endpoints.dialed.push(conn);
 	}
 
+	/// Reach `addr`, offering `alpns` and starting each bidirectional stream with `initial_window`.
 	pub async fn connect(
 		&self,
 		tls: &rustls::ClientConfig,
 		addr: crate::connect::Addr,
-		versions: &moq_net::Versions,
+		alpns: &[&str],
+		initial_window: Option<std::num::NonZeroU64>,
+		arm: crate::failover::Arm,
 	) -> Result<crate::client::Reached<web::Session>> {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
@@ -607,7 +740,7 @@ impl Client {
 		// Resolve, adapted to the local socket's family; the dial below races the
 		// answers Happy Eyeballs style as they land, so neither a broken family nor a
 		// lookup still waiting on its AAAA record can stall the connect.
-		let local = self.quic.local_addr();
+		let local = self.quic.local();
 		#[cfg(feature = "test-support")]
 		if self.is_simulated()
 			&& addr.addresses().is_none()
@@ -620,7 +753,7 @@ impl Client {
 			Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
 			None => crate::resolve::Candidates::resolve(target, port, self.resolution_delay),
 		}
-		.with_local(local, self.dual_stack);
+		.with_local(local.addr, local.dual_stack);
 
 		if url.scheme() == "http" {
 			// Insecure per-connection bootstrap: only honored when no stronger
@@ -639,18 +772,7 @@ impl Client {
 				// process default when another crate in the graph builds it as `rustls-no-provider`.
 				crate::crypto::install_default();
 
-				let resp = reqwest::get(fingerprint.as_str())
-					.await
-					.map_err(|err| Error::FetchFingerprint(crate::error::message(err)))?;
-				let status = resp.status().as_u16();
-				let resp = resp.error_for_status().map_err(|_| Error::FingerprintStatus(status))?;
-
-				let fingerprint = resp
-					.text()
-					.await
-					.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?;
-				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
-					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
+				let fingerprint = fetch_fingerprint(fingerprint).await?;
 
 				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));
@@ -664,26 +786,25 @@ impl Client {
 			url.set_scheme("https").expect("failed to set scheme");
 		}
 
-		let alpns: Vec<Vec<u8>> = match url.scheme() {
+		config.alpn_protocols = match url.scheme() {
 			"https" => vec![web::ALPN.as_bytes().to_vec()],
-			"moqt" | "moql" => versions.alpns().iter().map(|alpn| alpn.as_bytes().to_vec()).collect(),
+			"moqt" | "moql" => alpns.iter().map(|alpn| alpn.as_bytes().to_vec()).collect(),
 			_ => return Err(Error::InvalidScheme),
 		};
-
-		config.alpn_protocols = alpns;
 		if let Some(keylog) = &self.keylog {
 			config.key_log = keylog.clone();
 		}
 
 		let mut config = driver::client::Config::new(Arc::new(config));
 		config.transport = self.transport.clone();
+		config.transport.limits.initial_bidi_window = initial_window;
 
 		tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting");
 
 		// Race only the QUIC handshake: the winner alone performs the WebTransport
 		// CONNECT below, so the server sees a single request no matter how many
 		// addresses were dialed.
-		let connection = crate::failover::race(candidates, self.failover_delay, |addr| {
+		let connection = crate::failover::race(candidates, self.failover_delay, arm.race(), |addr| {
 			let connecting = self.quic.connect(&config, addr, &host_name);
 			if let Ok(connecting) = &connecting {
 				self.dialed(connecting);
@@ -697,7 +818,7 @@ impl Client {
 		let session = match url.scheme() {
 			"https" => {
 				let mut request = web::ConnectRequest::new(url.clone());
-				for protocol in versions.alpns() {
+				for protocol in alpns {
 					request = request.with_protocol(protocol.to_string());
 				}
 				web::Session::connect(connection, request)
@@ -800,8 +921,6 @@ fn client_status(err: &web::Error) -> Option<u16> {
 
 pub(crate) struct Server {
 	pub quic: driver::endpoint::Endpoint,
-	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
-	dual_stack: bool,
 	/// Whether it listens on a simulated host.
 	#[cfg(feature = "test-support")]
 	simulated: bool,
@@ -809,14 +928,22 @@ pub(crate) struct Server {
 	pub(crate) tls: crate::tls::Serve,
 	/// Reloads the QUIC-LB peers for as long as the server runs.
 	_peers: Option<crate::util::Watcher>,
-	backlog: Backlog,
+	pre_handshake: PreHandshake,
 }
 
-/// How many handshakes a listener holds in each [`Backlog`] budget.
+/// How a listener bounds the handshakes its peers have in flight.
+enum PreHandshake {
+	/// The cluster listener: every address is validated, then bounded per source.
+	PerSource(crate::source::Limit),
+	/// A public listener, where many users may share one address.
+	Backlog(Backlog),
+}
+
+/// How many handshakes a public listener holds in each [`Backlog`] budget.
 const BACKLOG: usize = 1024;
 
-/// A listener's handshake budgets, one for peers that have proven their address and one for
-/// those that have not.
+/// A public listener's handshake budgets, split so that spoofed addresses, which never prove
+/// themselves, cannot crowd out the clients that do.
 struct Backlog {
 	unvalidated: Arc<Semaphore>,
 	validated: Arc<Semaphore>,
@@ -853,9 +980,18 @@ impl Backlog {
 	}
 }
 
+/// A handshake's place in its listener's bound, held until the handshake ends.
+#[expect(dead_code, reason = "held only to release its place on drop")]
+pub(crate) enum PreHandshakePermit {
+	Source(crate::source::Permit),
+	Backlog(OwnedSemaphorePermit),
+}
+
 pub(crate) struct Options {
 	pub config: listen::Config,
-	pub quic: crate::quic::Config,
+	pub quic: Resolved,
+	/// The application protocols offered, most preferred first.
+	pub alpns: Vec<&'static str>,
 	pub member: Option<listen::Socket>,
 	pub tls: crate::tls::Serve,
 	pub demux: super::demux::Demux,
@@ -869,13 +1005,13 @@ impl Server {
 		let Options {
 			config,
 			quic,
+			alpns,
 			member,
 			tls: served,
 			demux,
 			#[cfg(feature = "test-support")]
 			sim,
 		} = options;
-		let quic = quic.resolve();
 		let mut transport = transport(&quic, "server")?;
 		// Held back until admission, when moq-net opens the configured window
 		// (`moq_net::Server::with_receive_window`).
@@ -888,12 +1024,7 @@ impl Server {
 			.map(Arc::new);
 
 		// H3 is last because it requires WebTransport framing which not all H3 endpoints support.
-		let mut alpns: Vec<Vec<u8>> = config
-			.versions()
-			.alpns()
-			.iter()
-			.map(|alpn| alpn.as_bytes().to_vec())
-			.collect();
+		let mut alpns: Vec<Vec<u8>> = alpns.iter().map(|alpn| alpn.as_bytes().to_vec()).collect();
 		alpns.push(web::ALPN.as_bytes().to_vec());
 
 		let mut tls = (*served.config(alpns)?).clone();
@@ -927,6 +1058,11 @@ impl Server {
 		// predecessor's IDs without it.
 		if let Some(secret) = &config.reset.secret {
 			let secret = crate::secret::Secret::read(secret).map_err(Error::ResetSecret)?;
+			#[cfg(any(feature = "_relay", test))]
+			let secret = match &config.reset.label {
+				Some(label) => secret.derive(&provider, label)?,
+				None => secret,
+			};
 			endpoint_config.reset_secret = Some(*secret.as_bytes());
 		}
 
@@ -992,33 +1128,40 @@ impl Server {
 		let simulated = None;
 		#[cfg(feature = "test-support")]
 		let on_sim = simulated.is_some();
-		// A simulated host has one concrete address, so it reaches only its own family.
-		let (socket, dual_stack) = match simulated {
-			Some(socket) => (socket, false),
-			None => {
-				let socket = match member {
-					Some(member) => member.into_inner(),
-					None => crate::bind::udp(crate::bind::Udp::new(listen)).map_err(Error::BindSocket)?,
-				};
-				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-				(socket.into(), dual_stack)
-			}
+		let socket: driver::endpoint::Socket = match (simulated, member) {
+			(Some(socket), _) => socket,
+			(None, Some(member)) => member.into_inner().into(),
+			(None, None) => crate::bind::udp(crate::bind::Udp::new(listen))
+				.map_err(|err| Error::BindSocket(crate::error::bind(listen, err)))?
+				.into(),
 		};
 		let (forward, peers) = forward
 			.map(|Forwarding { forward, watcher }| (forward, watcher))
 			.unzip();
-		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| demux.wrap(socket))
-			.map_err(endpoint_error)?;
-		demux.attach(&quic);
+		let listener = kuic_sock::demux::Listener::new(&demux);
+		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| {
+			super::demux::wrap(listener.clone(), socket)
+		})
+		.map_err(endpoint_error)?;
+		super::demux::attach(&listener, &quic);
+		#[cfg(any(feature = "_relay", test))]
+		let per_source = config
+			.pre_handshake
+			.map(|policy| crate::source::Limit::new(None, Some(policy.max_per_source.get()), None));
+		#[cfg(not(any(feature = "_relay", test)))]
+		let per_source = None;
+		let pre_handshake = match per_source {
+			Some(limit) => PreHandshake::PerSource(limit),
+			None => PreHandshake::Backlog(Backlog::new(BACKLOG)),
+		};
 
 		Ok(Self {
 			quic,
-			dual_stack,
 			#[cfg(feature = "test-support")]
 			simulated: on_sim,
 			tls: served,
 			_peers: peers,
-			backlog: Backlog::new(BACKLOG),
+			pre_handshake,
 		})
 	}
 
@@ -1026,16 +1169,15 @@ impl Server {
 	pub fn dialer(&self) -> Dialer {
 		Dialer {
 			endpoint: self.quic.clone(),
-			dual_stack: self.dual_stack,
 			#[cfg(feature = "test-support")]
 			simulated: self.simulated,
 		}
 	}
 
-	/// Bound the listener to `size` handshakes per budget, for tests that fill it.
+	/// Bound a public listener to `size` handshakes per budget, for tests that fill it.
 	#[cfg(test)]
 	pub(crate) fn set_backlog(&mut self, size: usize) {
-		self.backlog = Backlog::new(size);
+		self.pre_handshake = PreHandshake::Backlog(Backlog::new(size));
 	}
 
 	#[cfg(test)]
@@ -1043,19 +1185,31 @@ impl Server {
 		self.quic.accept()
 	}
 
-	/// The next connection attempt within the listener's handshake bound, and its place in it,
-	/// held until the handshake ends.
+	/// The next connection attempt within the listener's handshake bound, and its place in it.
 	///
 	/// Attempts over the bound are answered or dropped here, before they hold any state.
-	pub(crate) async fn accept_with_admission(&self) -> Option<(driver::endpoint::Incoming, OwnedSemaphorePermit)> {
-		// Yield between batches of rejected attempts: the caller also has finished handshakes and
-		// other listeners to serve.
+	pub(crate) async fn accept_with_admission(&self) -> Option<(driver::endpoint::Incoming, PreHandshakePermit)> {
+		// A flood keeps attempts ready, so yield between batches of rejected ones: the caller also
+		// has finished handshakes and other listeners to serve.
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
 			kio::wait(|waiter| budget.poll_yield(waiter)).await;
-			if let Some(admitted) = self.backlog.enter(self.quic.accept().await?) {
-				return Some(admitted);
-			}
+			let incoming = self.quic.accept().await?;
+			let limit = match &self.pre_handshake {
+				PreHandshake::PerSource(limit) => limit,
+				PreHandshake::Backlog(backlog) => match backlog.enter(incoming) {
+					Some((incoming, permit)) => return Some((incoming, PreHandshakePermit::Backlog(permit))),
+					None => continue,
+				},
+			};
+			let Some(incoming) = incoming.validate_address() else {
+				continue;
+			};
+			let Ok(permit) = limit.enter(Some(incoming.remote_address().ip())) else {
+				incoming.refuse();
+				continue;
+			};
+			return Some((incoming, PreHandshakePermit::Source(permit)));
 		}
 	}
 
@@ -1127,6 +1281,10 @@ pub(crate) fn accept(
 			alpn: None,
 		};
 
+		// The handshake picked it on the ClientHello that just arrived. A client may hold back its
+		// CONNECT past any number of reloads.
+		let certificate = tls.certificate(link.server_name.as_deref());
+
 		match alpn.as_str() {
 			web::ALPN => {
 				// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
@@ -1139,7 +1297,8 @@ pub(crate) fn accept(
 					conn.established().await.ok()?;
 					conn.peer_identity().map(|chain| tls.peer(chain))
 				};
-				let (request, identity) = futures::join!(web::Request::accept(conn.clone()), identity);
+				let (request, identity) =
+					futures_util::future::join(web::Request::accept(conn.clone()), identity).await;
 				let request = request.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
 				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 				let url = Some(request.request().url.clone());
@@ -1153,9 +1312,11 @@ pub(crate) fn accept(
 
 				let mut response = web::ConnectResponse::new(http::StatusCode::OK);
 				let mut link = link;
-				if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
-					response = response.with_protocol(protocol);
-					link.alpn = Some(protocol.clone());
+				// The server's preference decides, as it does for raw QUIC's ALPN.
+				let offered = &request.request().protocols;
+				if let Some(protocol) = alpns.iter().find(|alpn| offered.iter().any(|p| p == *alpn)) {
+					response = response.with_protocol(*protocol);
+					link.alpn = Some(protocol.to_string());
 				}
 				let session = request
 					.respond(response)
@@ -1165,14 +1326,14 @@ pub(crate) fn accept(
 					session,
 					url,
 					identity,
+					certificate,
 					authority,
 					link,
 				})
 			}
-			// Recognize any moq ALPN this server actually offered (its configured versions),
-			// not the global default set. rustls only negotiates an ALPN the server offered, so
-			// this also covers versions omitted from `moq_net::ALPNS` but enabled
-			// in this server's configuration.
+			// Recognize any ALPN this server actually offered, not the global default set. rustls
+			// only negotiates an ALPN the server offered, so this also covers versions omitted from
+			// `moq_net::ALPNS` but enabled in this server's configuration.
 			alpn if alpns.contains(&alpn) => {
 				let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
 				tracing::Span::current().record("id", conn.stable_id());
@@ -1186,6 +1347,7 @@ pub(crate) fn accept(
 					session,
 					url: None,
 					identity,
+					certificate,
 					authority,
 					link: crate::server::Link {
 						alpn: Some(alpn.to_string()),
@@ -1234,7 +1396,8 @@ impl Forwarding {
 		})
 		.map_err(Error::WatchPeers)?;
 
-		let socket = std::net::UdpSocket::bind(config.bind).map_err(Error::BindForward)?;
+		let socket = std::net::UdpSocket::bind(config.bind)
+			.map_err(|err| Error::BindForward(crate::error::bind(config.bind, err)))?;
 		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;
 		tracing::info!(bind = %config.bind, "forwarding QUIC-LB packets");
@@ -1287,449 +1450,5 @@ fn read_peers(path: &std::path::Path, own: &ServerId, bind: net::SocketAddr) -> 
 	Ok(map)
 }
 
-#[cfg(all(test, feature = "test-support"))]
-mod test;
-
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use url::Url;
-
-	#[tokio::test]
-	async fn pinned_ipv6_connection() {
-		pinned_connection("[::1]:0", None).await;
-	}
-
-	#[tokio::test]
-	async fn pinned_ipv4_connection() {
-		pinned_connection("127.0.0.1:0", None).await;
-	}
-
-	#[tokio::test]
-	async fn pinned_ipv6_connection_with_host_override() {
-		pinned_connection("[::1]:0", Some("localhost")).await;
-	}
-
-	/// The certificate fetch goes out without a process-default crypto provider installed,
-	/// even when reqwest is built with rustls but no provider.
-	#[tokio::test]
-	async fn http_dial_needs_no_installed_provider() {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-		tokio::spawn(crate::runtime::boxed(async move {
-			let (mut socket, _) = listener.accept().await.unwrap();
-			let mut buf = [0; 1024];
-			let _ = socket.read(&mut buf).await;
-			let _ = socket
-				.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-				.await;
-		}));
-
-		let config = connect::Config {
-			bind: Some("127.0.0.1:0".parse().unwrap()),
-			..Default::default()
-		};
-		let tls = config.tls.build().expect("tls config");
-		let client =
-			Client::new(&config, &crate::quic::Config::default(), tls.crypto_provider().clone()).expect("client init");
-		let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
-		let versions = moq_net::Versions::default();
-		let result = kio::clock::timeout(Duration::from_secs(5), client.connect(&tls, url.into(), &versions))
-			.await
-			.expect("dial timed out");
-		assert!(
-			matches!(result, Err(Error::FingerprintStatus(404))),
-			"the fetch should reach the server"
-		);
-	}
-
-	/// QUIC and the WebRTC media path share the listening port: a QUIC session
-	/// connects while a WebRTC peer's ICE check, DTLS, and RTP reach the feed and
-	/// its reply leaves from the same port, and a public STUN query is dropped.
-	/// The feed lives as long as the listener, without a clone of its demux kept.
-	#[tokio::test]
-	async fn one_port_serves_quic_and_webrtc() {
-		let demux = crate::quic::demux::Demux::default();
-		let feed = demux.webrtc();
-		let counters = demux.counters().clone();
-		let quic = crate::quic::Config::default();
-		let config = listen::Config {
-			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::generated(),
-			..Default::default()
-		};
-		let tls = config.tls.load().unwrap();
-		let server = Server::new(Options {
-			config,
-			quic: quic.clone(),
-			member: None,
-			tls,
-			demux,
-			#[cfg(feature = "test-support")]
-			sim: None,
-		})
-		.expect("server init");
-		let port = server.local_addr().port();
-		let addr = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
-
-		// Connected, so stray loopback traffic from parallel tests can't reach the peer.
-		let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		peer.connect(addr).await.unwrap();
-		let check: &[u8] = &[
-			0x00, 0x01, 0x00, 0x08, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x00, 0x06, 0x00,
-			0x03, b'a', b':', b'b', 0,
-		];
-		let query = &check[..20];
-		let query = [&[0x00, 0x01, 0x00, 0x00][..], &query[4..]].concat();
-		let sent: [&[u8]; 3] = [check, &[0x16, 0xfe, 0xfd, 1], &[0x80, 0x00, 0, 1]];
-		peer.send(&query).await.unwrap();
-		for datagram in sent {
-			peer.send(datagram).await.unwrap();
-		}
-
-		let mut tls_config = crate::tls::Connect::default();
-		tls_config.fingerprint = server.certificates().fingerprints();
-		let config = connect::Config {
-			bind: Some("127.0.0.1:0".parse().unwrap()),
-			tls: tls_config,
-			..Default::default()
-		};
-		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
-		let url: Url = format!("moqt://localhost:{port}/test").parse().unwrap();
-		let versions = moq_net::Versions::default();
-		let dial = client.connect(&tls, url.into(), &versions);
-		let accept = async {
-			let incoming = server.accept().await.expect("incoming connection");
-			super::accept(incoming, versions.alpns(), server.tls.clone()).await
-		};
-		let webrtc = async {
-			let mut received = Vec::new();
-			for _ in sent {
-				let datagram = feed.recv().await.expect("feed open");
-				assert_eq!(datagram.remote, peer.local_addr().unwrap());
-				received.push(datagram.data.to_vec());
-			}
-			feed.send(&kuic_sock::udp::Transmit {
-				destination: peer.local_addr().unwrap(),
-				ecn: None,
-				contents: b"reply",
-				segment_size: None,
-				src_ip: None,
-			})
-			.await
-			.unwrap();
-			let mut buf = [0; 16];
-			let (len, from) = peer.recv_from(&mut buf).await.unwrap();
-			(received, buf[..len].to_vec(), from.port())
-		};
-		let (session, received) = kio::clock::timeout(Duration::from_secs(5), async {
-			let (session, received) = tokio::join!(async { tokio::try_join!(dial, accept) }, webrtc);
-			(session, received)
-		})
-		.await
-		.expect("timed out");
-		session.expect("QUIC beside WebRTC");
-
-		let (received, reply, from) = received;
-		assert_eq!(received, sent.map(<[u8]>::to_vec));
-		assert_eq!(reply, b"reply");
-		assert_eq!(from, port);
-		assert_eq!(counters.get(crate::quic::demux::Discard::Stun), 1);
-
-		server.shutdown().await;
-		let end = kio::clock::timeout(Duration::from_secs(5), feed.recv()).await;
-		assert!(end.expect("the feed outlived the listener").is_none());
-	}
-
-	async fn pinned_connection(bind: &str, host_name: Option<&str>) {
-		let quic = crate::quic::Config::default();
-		let config = listen::Config {
-			bind: Some(bind.parse().unwrap()),
-			tls: crate::tls::generated(),
-			..Default::default()
-		};
-		let tls = config.tls.load().unwrap();
-		let server = Server::new(Options {
-			config,
-			quic: quic.clone(),
-			member: None,
-			tls,
-			demux: Default::default(),
-			#[cfg(feature = "test-support")]
-			sim: None,
-		})
-		.expect("server init");
-		let addr = server.local_addr();
-		let mut tls_config = crate::tls::Connect::default();
-		tls_config.fingerprint = server.certificates().fingerprints();
-		assert!(!tls_config.fingerprint.is_empty());
-		tls_config.host_name = host_name.map(str::to_owned);
-		let config = connect::Config {
-			bind: Some(bind.parse().unwrap()),
-			tls: tls_config,
-			..Default::default()
-		};
-		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
-		let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
-		let versions = moq_net::Versions::default();
-		let dial = client.connect(&tls, url.into(), &versions);
-		let accept = async {
-			let incoming = server.accept().await.expect("incoming connection");
-			super::accept(incoming, versions.alpns(), server.tls.clone()).await
-		};
-		let result = kio::clock::timeout(Duration::from_secs(5), async { tokio::try_join!(dial, accept) })
-			.await
-			.expect("handshake timed out");
-		let (_client, _server) = result.expect("pinned connection failed");
-	}
-
-	/// Every window reaches the transport config, and unset windows get our defaults instead
-	/// of kuic's.
-	#[test]
-	fn transport_writes_each_window() {
-		let quic = crate::quic::Config {
-			receive_window: Some(128 << 20),
-			stream_receive_window: Some(8 << 20),
-			send_window: Some(32 << 20),
-			..Default::default()
-		};
-		let limits = transport(&quic.resolve(), "client").unwrap().limits;
-		assert_eq!(limits.receive_window.unwrap().get(), 128 << 20);
-		assert_eq!(limits.stream_receive_window.unwrap().get(), 8 << 20);
-		assert_eq!(limits.send_window.unwrap().get(), 32 << 20);
-
-		let limits = transport(&crate::quic::Config::default().resolve(), "client")
-			.unwrap()
-			.limits;
-		assert_eq!(
-			limits.receive_window.unwrap().get(),
-			crate::quic::DEFAULT_RECEIVE_WINDOW
-		);
-		assert_eq!(
-			limits.stream_receive_window.unwrap().get(),
-			crate::quic::DEFAULT_STREAM_RECEIVE_WINDOW
-		);
-		assert_eq!(limits.send_window.unwrap().get(), crate::quic::DEFAULT_SEND_WINDOW);
-	}
-
-	/// Each algorithm builds the controller it is named after.
-	#[test]
-	fn each_algorithm_builds_its_controller() {
-		use crate::quic::CongestionControl;
-
-		let init = kongest::Init::new(kio::clock::Instant::now(), 1200, std::time::Duration::from_millis(333));
-		let build = |algorithm: CongestionControl| {
-			let factory: Arc<dyn kongest::Factory + Send + Sync> = algorithm.into();
-			factory.build(init)
-		};
-
-		let cubic = build(CongestionControl::Cubic);
-		assert!(cubic.metrics().ssthresh.is_some());
-		assert!(!cubic.probes());
-
-		let kbr = build(CongestionControl::Kbr);
-		assert!(kbr.probes());
-		assert!(kbr.metrics().pacing_rate.is_some());
-
-		let bbr = build(CongestionControl::Bbr);
-		assert!(bbr.probes());
-		assert!(bbr.metrics().pacing_rate.is_some());
-
-		let unlimited = build(CongestionControl::Unlimited);
-		assert_eq!(unlimited.window(), u64::MAX);
-		assert!(!unlimited.probes());
-	}
-
-	/// What each end of a live loopback connection reports of its congestion controller.
-	struct Live {
-		client: Controller,
-		server: Controller,
-	}
-
-	/// Whether a connection offers moq-net a probe target, which only a controller that probes
-	/// for bandwidth does, and its congestion window.
-	struct Controller {
-		probe: bool,
-		cwnd: u64,
-	}
-
-	impl Controller {
-		fn of(conn: &crate::quic::driver::connection::Connection) -> Self {
-			Self {
-				probe: conn.probe().is_some(),
-				cwnd: conn.stats().path.cwnd,
-			}
-		}
-	}
-
-	/// Dials a loopback server with `quic` on both ends.
-	async fn live(quic: crate::quic::Config) -> Live {
-		let server_config = listen::Config {
-			bind: Some("127.0.0.1:0".parse().unwrap()),
-			tls: crate::tls::generated(),
-			..Default::default()
-		};
-
-		let tls = server_config.tls.load().unwrap();
-		let server = Server::new(Options {
-			config: server_config,
-			quic: quic.clone(),
-			member: None,
-			tls,
-			demux: Default::default(),
-			#[cfg(feature = "test-support")]
-			sim: None,
-		})
-		.expect("server init");
-		let addr = server.local_addr();
-
-		let accepted = tokio::spawn(crate::runtime::boxed(async move {
-			let incoming = server.accept().await.expect("no incoming connection");
-			let conn = incoming.accept().expect("accept").await.expect("handshake");
-			Controller::of(&conn)
-		}));
-
-		// tls::Connect has a private field, so it can't be built with a struct literal.
-		let mut tls_config = crate::tls::Connect::default();
-		tls_config.insecure = Some(true);
-
-		let client_config = connect::Config {
-			bind: Some("127.0.0.1:0".parse().unwrap()),
-			tls: tls_config,
-			..Default::default()
-		};
-
-		let tls = client_config.tls.build().expect("tls config");
-		let client = Client::new(&client_config, &quic, tls.crypto_provider().clone()).expect("client init");
-		// Dial the loopback IP directly so the system resolver is never involved.
-		let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
-
-		// Bound the whole connect + accept flow so a handshake regression fails fast
-		// instead of stalling CI.
-		kio::clock::timeout(Duration::from_secs(5), async move {
-			let session = client
-				.connect(&tls, url.into(), &moq_net::Versions::default())
-				.await
-				.expect("connect failed")
-				.session;
-			Live {
-				client: Controller::of(session.connection()),
-				server: accepted.await.expect("server task panicked"),
-			}
-		})
-		.await
-		.expect("test timed out")
-	}
-
-	/// Loopback regression test: with the knob unset, live QUIC connections must run
-	/// BBRv3 on both ends, which can probe.
-	#[tokio::test]
-	async fn default_reaches_the_live_connection() {
-		// The knob left unset, the way a binary that never mentions it runs.
-		let live = live(crate::quic::Config::default()).await;
-		// BBRv3 can probe, so moq-net gets a target to write.
-		assert!(live.client.probe, "client controller cannot probe");
-		assert!(live.server.probe, "server controller cannot probe");
-	}
-
-	/// Loopback test: a configured `cubic` runs both ends' live connections. CUBIC cannot probe,
-	/// which BBRv3 can, and has a bounded window, which the unlimited controller does not.
-	#[tokio::test]
-	async fn cubic_reaches_the_live_connection() {
-		let quic = crate::quic::Config {
-			congestion_control: Some(crate::quic::CongestionControl::Cubic),
-			..Default::default()
-		};
-		let live = live(quic).await;
-		for (end, controller) in [("client", live.client), ("server", live.server)] {
-			assert!(!controller.probe, "{end} is not running CUBIC");
-			assert!(controller.cwnd < u64::MAX, "{end} is not running CUBIC");
-		}
-	}
-
-	/// Loopback test: an application's own controller, written against kongest's public API
-	/// alone, runs both ends' live connections. Its factory counts its builds, and its fixed
-	/// window, which no built-in controller starts at, shows up in each end's stats.
-	#[tokio::test]
-	async fn custom_reaches_the_live_connection() {
-		use std::sync::atomic::{AtomicUsize, Ordering};
-
-		const WINDOW: u64 = 123_457;
-
-		#[derive(Clone)]
-		struct Fixed;
-
-		impl kongest::Controller for Fixed {
-			fn on_sent(&mut self, _: kongest::Sent, _: &mut kongest::Packet) {}
-			fn on_ack(&mut self, _: kongest::Ack<'_>, _: &mut kongest::Delivery) {}
-			fn on_loss(&mut self, _: kongest::Loss<'_>, _: &kongest::Delivery) {}
-			fn on_ce(&mut self, _: kongest::Ce) {}
-			fn on_mtu_update(&mut self, _: u16) {}
-			fn window(&self) -> u64 {
-				WINDOW
-			}
-			fn pace(&mut self, _: kongest::Instant, _: u64) -> Option<kongest::Instant> {
-				None
-			}
-			fn clone_box(&self) -> Box<dyn kongest::Controller> {
-				Box::new(self.clone())
-			}
-		}
-
-		#[derive(Default)]
-		struct Counting(AtomicUsize);
-
-		impl kongest::Factory for Counting {
-			fn build(self: Arc<Self>, _: kongest::Init) -> Box<dyn kongest::Controller> {
-				self.0.fetch_add(1, Ordering::Relaxed);
-				Box::new(Fixed)
-			}
-		}
-
-		let factory = Arc::new(Counting::default());
-		let quic = crate::quic::Config {
-			congestion_control: Some(crate::quic::CongestionControl::Custom(factory.clone())),
-			..Default::default()
-		};
-		let live = live(quic).await;
-		for (end, controller) in [("client", live.client), ("server", live.server)] {
-			assert_eq!(controller.cwnd, WINDOW, "{end} is not running the custom controller");
-		}
-		let builds = factory.0.load(Ordering::Relaxed);
-		assert!(builds >= 2, "at least one build per end's path, got {builds}");
-	}
-
-	/// The peers file skips this server's own entry, so every server can share it, and refuses
-	/// the whole file for one entry this server could not forward to.
-	#[cfg(feature = "toml")]
-	#[test]
-	fn peers_file_is_shared_and_refused_whole() {
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("peers.toml");
-		let own: ServerId = "01".parse().unwrap();
-		let bind: net::SocketAddr = "10.0.0.1:4443".parse().unwrap();
-		let read = |body: &str| {
-			std::fs::write(&path, body).unwrap();
-			read_peers(&path, &own, bind)
-		};
-
-		let map = read("\"01\" = \"10.0.0.1:4443\"\n\"02\" = \"10.0.0.2:4443\"\n").unwrap();
-		let expected: std::collections::HashMap<Box<[u8]>, net::SocketAddr> =
-			[(Box::from(&[2u8][..]), "10.0.0.2:4443".parse().unwrap())].into();
-		assert_eq!(map.peers(), &expected);
-
-		for (body, needle) in [
-			("\"0203\" = \"10.0.0.2:4443\"\n", "not 1 bytes"),
-			("\"02\" = \"[2001:db8::2]:4443\"\n", "cannot forward to"),
-			("\"02\" = \"0.0.0.0:4443\"\n", "cannot forward to"),
-			("\"zz\" = \"10.0.0.2:4443\"\n", "Invalid character"),
-		] {
-			let err = read(body).expect_err(body).to_string();
-			assert!(err.contains(needle), "{body}: {err}");
-		}
-	}
-}
+mod test;

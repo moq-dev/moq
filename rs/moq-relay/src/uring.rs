@@ -24,10 +24,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
 use anyhow::Context as _;
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use tracing::Instrument;
 
-use crate::{auth, cluster, shutdown};
+use crate::{
+	auth,
+	cluster::{self, Scoped},
+	connection::Session,
+	shutdown,
+};
 
 /// A stop signal a worker parks on, wakeable from the shared runtime.
 #[derive(Default)]
@@ -69,12 +74,13 @@ struct Serve {
 	/// The shared runtime, which owns authentication (the auth API's HTTP
 	/// client needs its reactor) and session supervision.
 	tokio: tokio::runtime::Handle,
-	/// The moq ALPNs this listener speaks, for the WebTransport subprotocol
-	/// pick.
+	/// The ALPNs this listener speaks, for the WebTransport subprotocol pick.
 	alpns: Arc<Vec<String>>,
-	/// The moq handshake every connection runs, mapped from `listen` as the
+	/// The moq handshake every MoQ connection runs, mapped from `listen` as the
 	/// tokio listeners map it, opening `[quic] receive_window` on admission.
 	moq: moq_net::Server,
+	/// `[quic] receive_window`, which a kixel link opens on admission.
+	window: Option<NonZeroU64>,
 	/// The address every worker socket shares, reported as a session's `local`.
 	local: SocketAddr,
 	/// `listen.timeout`, which each worker's endpoint starts at a connection's
@@ -87,6 +93,17 @@ struct Serve {
 	tls: moq_tokio::tls::Serve,
 }
 
+/// One worker's socket, bound and waiting for its thread.
+struct Member {
+	/// The worker's position in this process, not its slot in the group: a
+	/// successor serving the second generation counts from zero too.
+	index: u16,
+	socket: moq_uring::udp::Bound,
+	/// Its place on the shared port, made with the bind so the relay's WebRTC and SRT
+	/// feeds know their port before any worker runs.
+	port: moq_uring::quic::demux::Port,
+}
+
 /// A bound group of io_uring QUIC workers sharing one port.
 ///
 /// [`bind`](Self::bind) opens every socket, so a returned value already owns
@@ -94,7 +111,7 @@ struct Serve {
 /// worker that quietly died. [`spawn`](Self::spawn) starts every thread, and
 /// nothing is served until [`Spawned::serve`].
 pub struct Workers {
-	members: Vec<kuic_sock::shard::Socket>,
+	members: Vec<Member>,
 	addr: SocketAddr,
 	server: moq_uring::quic::server::Config,
 	/// The TLS policy every worker serves, and the live resolver behind the
@@ -110,6 +127,7 @@ pub struct Workers {
 	pin: bool,
 	alpns: Arc<Vec<String>>,
 	moq: moq_net::Server,
+	window: Option<NonZeroU64>,
 	timeout: Option<std::time::Duration>,
 	reset_secret: Option<[u8; 32]>,
 
@@ -211,7 +229,11 @@ impl Workers {
 		let count = group.count();
 		let mut members = Vec::with_capacity(count as usize);
 		while let Some(member) = group.member().context("failed to clone a reuseport member")? {
-			members.push(member);
+			let index = member.worker();
+			let socket = moq_uring::udp::Bound::from(member);
+			let port = moq_uring::quic::demux::Port::new(&server.demux, &socket)
+				.context("failed to share a reuseport member's port")?;
+			members.push(Member { index, socket, port });
 		}
 		// The requested address, with an ephemeral port resolved.
 		let addr = group.addr();
@@ -219,7 +241,11 @@ impl Workers {
 		// Every configured version's ALPN, as the tokio listener advertises.
 		// `h3` rides along for browsers, which negotiate the moq version as a
 		// WebTransport subprotocol instead.
-		let alpns: Vec<String> = versions.alpns().into_iter().map(str::to_owned).collect();
+		// Links go first: one carries the client's session, and its tunnels too.
+		let alpns: Vec<String> = (server.link.map(|_| kixel_net::ALPN).into_iter())
+			.chain(versions.alpns())
+			.map(str::to_owned)
+			.collect();
 
 		let alpn = alpns
 			.iter()
@@ -232,10 +258,13 @@ impl Workers {
 			let tls = Arc::make_mut(&mut tls);
 			tls.key_log = Arc::new(moq_tokio::tls::KeyLog::open(path)?);
 		}
+		let initial_window = server.link.and_then(|link| link.initial_window);
 		let mut server = moq_uring::quic::server::Config::new(tls);
 		server.transport = transport(&quic)?;
+		server.transport.limits.initial_bidi_window = initial_window;
 		// Held back until admission, which opens the configured window.
-		let moq = match server.transport.limits.receive_window {
+		let window = server.transport.limits.receive_window;
+		let moq = match window {
 			Some(window) => moq.with_receive_window(window),
 			None => moq,
 		};
@@ -266,6 +295,7 @@ impl Workers {
 			pin: config.pin,
 			alpns: Arc::new(alpns),
 			moq,
+			window,
 			timeout,
 			reset_secret,
 			threads: Vec::new(),
@@ -320,6 +350,7 @@ impl Workers {
 			tokio: tokio::runtime::Handle::current(),
 			alpns: self.alpns.clone(),
 			moq: self.moq.clone(),
+			window: self.window,
 			local: self.addr,
 			timeout: self.timeout,
 			reset_secret: self.reset_secret,
@@ -332,9 +363,7 @@ impl Workers {
 		};
 
 		for member in std::mem::take(&mut self.members) {
-			// The worker's position in this process, not its slot in the group: a
-			// successor serving the second generation counts from zero too.
-			let index = member.worker();
+			let index = member.index;
 			let core = cores.get(index as usize % cores.len().max(1)).copied();
 			let stop = Arc::new(Stop::default());
 			let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -506,7 +535,7 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 
 /// Everything one worker thread is handed at spawn.
 struct Spawn {
-	member: kuic_sock::shard::Socket,
+	member: Member,
 	/// The core to pin to, or `None` when pinning is off or unavailable.
 	core: Option<kuic_sock::cpu::CoreId>,
 	/// This worker's counter set, shared with whoever scrapes `/metrics`.
@@ -533,7 +562,7 @@ struct Spawn {
 /// alone would not notice one, since the parent holds a sender of its own and
 /// the channel therefore never closes.
 fn run_worker(spawn: Spawn) {
-	let index = spawn.member.worker();
+	let index = spawn.member.index;
 	let stop = spawn.stop.clone();
 	let failures = spawn.failures.clone();
 
@@ -569,7 +598,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 		start,
 		failures,
 	} = spawn;
-	let index = member.worker();
+	let Member { index, socket, port } = member;
 	if let Some(core) = core {
 		if kuic_sock::cpu::pin(core) {
 			tracing::debug!(index, core = core.id(), "pinned io_uring QUIC worker");
@@ -590,12 +619,13 @@ fn serve_worker(spawn: Spawn) -> bool {
 		// what makes the endpoint issue connection ids that steer back here.
 		let socket = worker
 			.handle()
-			.udp(member, udp)
+			.udp(socket, udp)
 			.context("failed to adopt the worker socket")?;
 		let mut endpoint_config = moq_uring::quic::endpoint::Config::default().with_server(server);
 		endpoint_config.admission = serve.shutdown.admission.clone();
 		endpoint_config.handshake.timeout = serve.timeout;
 		endpoint_config.reset_secret = serve.reset_secret;
+		endpoint_config.demux = Some(port);
 		let endpoint =
 			moq_uring::quic::Endpoint::new(endpoint_config, socket).context("failed to build the QUIC endpoint")?;
 		Ok((worker, endpoint))
@@ -642,12 +672,16 @@ fn serve_worker(spawn: Spawn) -> bool {
 async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Connecting, serve: Serve) {
 	let remote = conn.remote_address();
 	// Like the tokio listener, a connection that never reaches its SETUP is no session.
-	let request = match moq_tokio::panic::isolate(accept(handle, conn, &serve)).await {
-		Some(Ok(request)) => request,
-		Some(Err(err)) => return tracing::debug!(%remote, %err, "failed to accept session"),
+	match moq_tokio::panic::isolate(accept(handle, conn, &serve)).await {
+		Some(Ok(Accepted::Moq(request))) => serve_request(request, serve).await,
+		Some(Ok(Accepted::Link(request))) => serve_request(request, serve).await,
+		Some(Err(err)) => tracing::debug!(%remote, %err, "failed to accept session"),
 		// `isolate` logged the panic; only this handshake is lost.
-		None => return,
-	};
+		None => {}
+	}
+}
+
+async fn serve_request(request: impl crate::incoming::Incoming, serve: Serve) {
 	crate::connection::Serving::new(request, serve.cluster.clone(), serve.auth.clone())
 		.map(|lifecycle| {
 			lifecycle
@@ -659,13 +693,20 @@ async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Conn
 		.await;
 }
 
-/// Run the transport handshake and read the moq SETUP, by the deadline the endpoint
+/// A connection whose client awaits the relay's reply, in the protocol it negotiated.
+#[expect(clippy::large_enum_variant, reason = "each connection moves one of these once")]
+enum Accepted {
+	Moq(Request),
+	Link(Linking),
+}
+
+/// Run the transport handshake and read the client's SETUP, by the deadline the endpoint
 /// started at the connection's first packet and enforced through the QUIC handshake.
 async fn accept(
 	handle: moq_uring::Handle,
 	conn: moq_uring::quic::Connecting,
 	serve: &Serve,
-) -> anyhow::Result<Request> {
+) -> anyhow::Result<Accepted> {
 	let deadline = conn.handshake().deadline;
 
 	let remote = conn.remote_address();
@@ -679,12 +720,9 @@ async fn accept(
 				.await
 				.context("WebTransport handshake failed")?;
 			let url = request.request().url.clone();
-			let protocol = request
-				.request()
-				.protocols
-				.iter()
-				.find(|offered| serve.alpns.iter().any(|alpn| alpn == *offered))
-				.cloned();
+			// The listener's preference decides, as it does for raw QUIC's ALPN.
+			let offered = &request.request().protocols;
+			let protocol = serve.alpns.iter().find(|alpn| offered.contains(alpn)).cloned();
 			let mut response = moq_uring::quic::web::ConnectResponse::new(axum::http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
@@ -707,17 +745,11 @@ async fn accept(
 	let sni = conn.connection().server_name().map(str::to_owned);
 	let identity = conn.connection().peer_identity().map(|chain| serve.tls.peer(chain));
 	let session = moq_uring::transport::Local::new(conn.clone());
-	let handshake = serve
-		.moq
-		.handshake(moq_net::clock::Instant::now(), session)
-		.with_deadline(deadline)
-		.await
-		.context("moq handshake failed")?;
-	Ok(Request {
+	let is_link = alpn.as_deref() == Some(kixel_net::ALPN);
+	let connected = Connected {
 		handle,
 		shared: serve.tokio.clone(),
 		conn,
-		handshake,
 		local: serve.local,
 		remote,
 		sni,
@@ -726,7 +758,27 @@ async fn accept(
 		url,
 		caps: kio::Producer::new(None),
 		quic_limits: Default::default(),
-	})
+	};
+	if is_link {
+		let mut accept = kixel_net::link::Accept::new(session);
+		let request = within(deadline, accept.request())
+			.await
+			.context("kixel handshake failed")?;
+		return Ok(Accepted::Link(Linking {
+			connected,
+			request: Box::new(request),
+			deadline,
+			window: serve.window,
+			terms: None,
+		}));
+	}
+	let handshake = serve
+		.moq
+		.handshake(moq_net::clock::Instant::now(), session)
+		.with_deadline(deadline)
+		.await
+		.context("moq handshake failed")?;
+	Ok(Accepted::Moq(Request { connected, handshake }))
 }
 
 /// Finish a transport handshake by `deadline`, or fail with a timeout.
@@ -746,16 +798,15 @@ async fn within<T, E: Into<anyhow::Error>>(
 	done.map_err(Into::into)
 }
 
-/// A session on an io_uring worker whose SETUP awaits the relay's reply.
+/// A connection on an io_uring worker, established beneath whichever protocol its client speaks.
 ///
 /// It never leaves its worker, which drives the connection and, once the session
 /// starts, its protocol; admission and supervision hop to the shared runtime.
-pub(crate) struct Request {
+struct Connected {
 	handle: moq_uring::Handle,
 	/// The runtime that owns authentication and session supervision.
 	shared: tokio::runtime::Handle,
 	conn: moq_uring::quic::web::Session,
-	handshake: moq_net::server::Handshake,
 	local: SocketAddr,
 	remote: SocketAddr,
 	sni: Option<String>,
@@ -770,24 +821,17 @@ pub(crate) struct Request {
 	quic_limits: kuic::Limits,
 }
 
-impl crate::incoming::Incoming for Request {
-	/// Spawned on the worker by [`ok`](Self::ok).
-	type Driver = ();
-
-	fn remote(&self) -> Option<SocketAddr> {
-		Some(self.remote)
+impl Connected {
+	/// WebTransport when the request carried a URL, else raw QUIC.
+	fn transport(&self) -> moq_auth::Transport {
+		match self.url {
+			Some(_) => moq_auth::Transport::WebTransport,
+			None => moq_auth::Transport::Quic,
+		}
 	}
 
-	fn transport(&self) -> &'static str {
-		self.auth_transport().as_str()
-	}
-
-	fn shared(&self) -> Option<&tokio::runtime::Handle> {
-		Some(&self.shared)
-	}
-
-	fn admission(&self, auth: &auth::Auth) -> moq_auth::Request {
-		let mut request = auth::request_for_setup(auth, &self.handshake, self.auth_transport());
+	/// Add what the transport knows to what the client's SETUP said.
+	fn describe(&self, request: &mut moq_auth::Request) {
 		// WebTransport addresses its path through the URL; raw QUIC carries it in SETUP.
 		if let Some(url) = &self.url {
 			request.path = url.path().to_string();
@@ -805,6 +849,84 @@ impl crate::incoming::Incoming for Request {
 			.or_else(|| self.sni.clone());
 		request.alpn = self.alpn.clone();
 		request.tls = self.identity.as_ref().and_then(auth::peer);
+	}
+
+	fn pacer(&self) -> auth::Pacer {
+		let caps = self.caps.clone();
+		auth::Pacer::new(move |new| {
+			if let Ok(mut caps) = caps.write() {
+				*caps = Some(new);
+			}
+		})
+	}
+
+	/// Apply `limits`, then the lease's caps as they change.
+	fn pace(&self, limits: kuic::Limits) {
+		self.conn.set_limits(limits).expect("validated by with_quic_limits");
+
+		// Holds only a consumer: dropping the lease, and with it the pacer, closes `caps`,
+		// which ends the task and releases its handle on the connection.
+		let caps = self.caps.consume();
+		let conn = self.conn.clone();
+		let pacing = async move {
+			let mut applied = None;
+			while let Ok(next) = caps
+				.wait(|caps| match **caps != applied {
+					true => std::task::Poll::Ready(**caps),
+					false => std::task::Poll::Pending,
+				})
+				.await
+			{
+				if let Some(caps) = next
+					&& let Err(err) = conn.set_limits(caps.limits())
+				{
+					tracing::warn!(%err, "failed to apply bitrate caps");
+				}
+				applied = next;
+			}
+		};
+		self.handle.spawn(pacing.in_current_span());
+	}
+
+	/// Run a session's protocol on the worker, in this span.
+	fn run<D: moq_net::clock::Driver + 'static>(&self, driver: D) {
+		let handle = self.handle.clone();
+		let driver = async move {
+			match handle.run(driver).await {
+				moq_net::Error::Closed => {}
+				err => tracing::debug!(%err, "session driver ended"),
+			}
+		};
+		self.handle
+			.spawn(moq_tokio::panic::isolate(driver).in_current_span().map(drop));
+	}
+}
+
+/// A MoQ session on an io_uring worker whose SETUP awaits the relay's reply.
+pub(crate) struct Request {
+	connected: Connected,
+	handshake: moq_net::server::Handshake,
+}
+
+impl crate::incoming::Incoming for Request {
+	/// Spawned on the worker by [`ok`](Self::ok).
+	type Driver = ();
+
+	fn remote(&self) -> Option<SocketAddr> {
+		Some(self.connected.remote)
+	}
+
+	fn transport(&self) -> &'static str {
+		self.connected.transport().as_str()
+	}
+
+	fn shared(&self) -> Option<&tokio::runtime::Handle> {
+		Some(&self.connected.shared)
+	}
+
+	fn admission(&self, auth: &auth::Auth) -> moq_auth::Request {
+		let mut request = auth::request_for_setup(auth, &self.handshake, self.connected.transport());
+		self.connected.describe(&mut request);
 		request
 	}
 
@@ -817,20 +939,46 @@ impl crate::incoming::Incoming for Request {
 	}
 
 	fn pacer(&self) -> Option<auth::Pacer> {
-		let caps = self.caps.clone();
-		Some(auth::Pacer::new(move |new| {
-			if let Ok(mut caps) = caps.write() {
-				*caps = Some(new);
-			}
-		}))
+		Some(self.connected.pacer())
 	}
 
 	fn with_quic_limits(mut self, limits: kuic::Limits) -> anyhow::Result<Self> {
 		limits.validate()?;
-		self.quic_limits = limits;
+		self.connected.quic_limits = limits;
 		Ok(self)
 	}
 
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
+	}
+
+	async fn prepare(self, admitted: Scoped) -> anyhow::Result<(Self, auth::Lease)> {
+		crate::incoming::prepare(self, admitted).await
+	}
+
+	async fn ok(self, lease: auth::Lease) -> anyhow::Result<(Session, auth::Lease, Self::Driver)> {
+		let Self {
+			connected,
+			mut handshake,
+		} = self;
+		// The other limits go first; moq-net opens the receive window after them, so a
+		// `receive_rate` paces the opened window.
+		let mut limits = connected.quic_limits;
+		if let Some(window) = limits.receive_window.take() {
+			handshake = handshake.with_receive_window(window);
+		}
+		connected.pace(limits);
+		let (session, driver) = handshake.ok().await?;
+		connected.run(driver);
+		Ok((session.into(), lease, ()))
+	}
+
+	async fn drive((): Self::Driver) -> anyhow::Result<()> {
+		Ok(())
+	}
+}
+
+impl crate::incoming::Handshake for Request {
 	fn auth(&self) -> moq_net::auth::Handle {
 		self.handshake.auth()
 	}
@@ -841,10 +989,6 @@ impl crate::incoming::Incoming for Request {
 
 	fn role(&self) -> Option<moq_net::setup::Role> {
 		self.handshake.role()
-	}
-
-	fn declared_node(&self) -> Option<moq_net::NodeId> {
-		self.handshake.declared_node()
 	}
 
 	fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
@@ -876,58 +1020,106 @@ impl crate::incoming::Incoming for Request {
 		self.handshake = self.handshake.without_subscriber();
 		self
 	}
+}
 
-	async fn ok(self) -> anyhow::Result<(moq_net::Session, Self::Driver)> {
+type Local = moq_uring::transport::Local<moq_uring::quic::web::Session>;
+
+/// A link on an io_uring worker whose client awaits the relay's reply.
+struct Linking {
+	connected: Connected,
+	/// Boxed for size: it holds what the link's streams said so far.
+	request: Box<kixel_net::link::Request<Local>>,
+	/// When the whole accept must be over.
+	deadline: Option<moq_net::clock::Instant>,
+	/// The receive window to open where the limits name none.
+	window: Option<NonZeroU64>,
+	/// How the link runs, once it is admitted.
+	terms: Option<crate::kixel::Terms>,
+}
+
+impl crate::incoming::Incoming for Linking {
+	/// Spawned on the worker by [`ok`](Self::ok).
+	type Driver = ();
+
+	fn remote(&self) -> Option<SocketAddr> {
+		Some(self.connected.remote)
+	}
+
+	fn transport(&self) -> &'static str {
+		self.connected.transport().as_str()
+	}
+
+	fn shared(&self) -> Option<&tokio::runtime::Handle> {
+		Some(&self.connected.shared)
+	}
+
+	fn admission(&self, auth: &auth::Auth) -> moq_auth::Request {
+		let mut request = auth::request_for_link(
+			auth,
+			self.connected.transport(),
+			self.request.path().unwrap_or_default(),
+			self.request.peer(),
+		);
+		self.connected.describe(&mut request);
+		request
+	}
+
+	async fn expired(&mut self) {
+		match self.deadline {
+			Some(deadline) => kio::clock::sleep_until(deadline).await,
+			None => std::future::pending().await,
+		}
+	}
+
+	async fn reject(self, code: moq_net::SessionError) {
+		self.request.refuse(auth::refusal(&code, code.to_string()));
+	}
+
+	fn pacer(&self) -> Option<auth::Pacer> {
+		Some(self.connected.pacer())
+	}
+
+	fn with_quic_limits(mut self, limits: kuic::Limits) -> anyhow::Result<Self> {
+		limits.validate()?;
+		self.connected.quic_limits = limits;
+		Ok(self)
+	}
+
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.request.peer().node
+	}
+
+	async fn prepare(mut self, admitted: Scoped) -> anyhow::Result<(Self, auth::Lease)> {
+		let (terms, lease) = crate::kixel::Terms::new(admitted)?;
+		self.terms = Some(terms);
+		Ok((self, lease))
+	}
+
+	async fn ok(self, lease: auth::Lease) -> anyhow::Result<(Session, auth::Lease, Self::Driver)> {
 		let Self {
-			handle,
-			conn,
-			mut handshake,
-			caps,
-			mut quic_limits,
+			connected,
+			request,
+			window,
+			terms,
 			..
 		} = self;
-		// The other limits go first; moq-net opens the receive window after them, so a
-		// `receive_rate` paces the opened window.
-		if let Some(window) = quic_limits.receive_window.take() {
-			handshake = handshake.with_receive_window(window);
-		}
-		conn.set_limits(quic_limits).expect("validated by with_quic_limits");
+		let terms = terms.context("a link answered before it was admitted")?;
+		let mut limits = connected.quic_limits;
+		limits.receive_window = limits.receive_window.or(window);
+		connected.pace(limits);
 
-		// Holds only a consumer: dropping the lease, and with it the pacer, closes `caps`,
-		// which ends the task and releases its handle on the connection.
-		let caps = caps.consume();
-		let pacing = {
-			let conn = conn.clone();
-			async move {
-				let mut applied = None;
-				while let Ok(next) = caps
-					.wait(|caps| match **caps != applied {
-						true => std::task::Poll::Ready(**caps),
-						false => std::task::Poll::Pending,
-					})
-					.await
-				{
-					if let Some(caps) = next
-						&& let Err(err) = conn.set_limits(caps.limits())
-					{
-						tracing::warn!(%err, "failed to apply bitrate caps");
-					}
-					applied = next;
-				}
+		let config = terms.config(&lease, request.peer())?;
+		let (link, driver) = request.ok(config, kio::clock::now())?;
+		connected.run(Running(driver));
+		let (session, lease, running) = terms.start(&link, lease)?;
+		connected.run(running.moq);
+		let rest = async move {
+			if moq_tokio::panic::isolate(running.rest.run()).await.is_none() {
+				link.close(kixel_net::link::CloseCode::INTERNAL_ERROR, "panicked");
 			}
 		};
-		handle.spawn(pacing.in_current_span());
-
-		let (session, driver) = handshake.ok().await?;
-		let driver_handle = handle.clone();
-		let driver = async move {
-			match driver_handle.run(driver).await {
-				moq_net::Error::Closed => {}
-				err => tracing::debug!(%err, "session driver ended"),
-			}
-		};
-		handle.spawn(moq_tokio::panic::isolate(driver).in_current_span().map(drop));
-		Ok((session, ()))
+		connected.handle.spawn(rest.in_current_span());
+		Ok((session, lease, ()))
 	}
 
 	async fn drive((): Self::Driver) -> anyhow::Result<()> {
@@ -935,13 +1127,17 @@ impl crate::incoming::Incoming for Request {
 	}
 }
 
-impl Request {
-	/// WebTransport when the request carried a URL, else raw QUIC.
-	fn auth_transport(&self) -> moq_auth::Transport {
-		match self.url {
-			Some(_) => moq_auth::Transport::WebTransport,
-			None => moq_auth::Transport::Quic,
-		}
+/// A link's protocol, on the worker's timers.
+struct Running(kixel_net::link::Driver<Local>);
+
+impl moq_net::clock::Driver for Running {
+	fn poll(
+		&mut self,
+		now: moq_net::clock::Instant,
+		waiter: &kio::Waiter,
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
+		// The session's close reaches its supervisor, which reports it.
+		self.0.poll(now, waiter).map_err(|_| moq_net::Error::Closed)
 	}
 }
 

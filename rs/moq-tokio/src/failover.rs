@@ -11,19 +11,22 @@
 //! record no longer holds up the first attempt. How long that first attempt
 //! holds back for the full answer is [`crate::connect::Config::resolution_delay`].
 //!
-//! Nothing here needs calling: every client dial goes through it. The one type
-//! a consumer sees is [`Attempt`], which the backend `Error` types carry when
-//! the race loses every attempt.
+//! Nothing here needs calling: every client dial goes through it. A consumer sees
+//! [`Attempt`], which the backend `Error` types carry when the race loses every
+//! attempt, and [`Failure`], which [`Error::ConnectTimeoutFailures`] carries when
+//! the connect timeout ends a dial that had already lost some.
 
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 
 use crate::resolve::Candidates;
+use crate::{Error, Transport};
 
 /// One failed connection attempt, naming the address it dialed.
 ///
@@ -51,6 +54,208 @@ impl<E: std::error::Error + 'static> std::error::Error for Attempt<E> {
 	}
 }
 
+/// One part of a connect that failed before the connect timeout ended the rest.
+///
+/// Carried by [`Error::ConnectTimeoutFailures`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Failure {
+	/// The transport that failed.
+	pub transport: Transport,
+
+	/// The address that was dialed, or `None` when the failure belongs to no one address:
+	/// the host didn't resolve, or the server refused the session after an address connected.
+	pub addr: Option<SocketAddr>,
+
+	/// Why it failed.
+	pub error: Error,
+}
+
+impl fmt::Display for Failure {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self.addr {
+			Some(addr) => write!(f, "{} {addr}: {}", self.transport, self.error),
+			None => write!(f, "{}: {}", self.transport, self.error),
+		}
+	}
+}
+
+impl std::error::Error for Failure {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		Some(&self.error)
+	}
+}
+
+/// What has failed so far in one dial, outliving the dial's future so the connect timeout
+/// that drops it can still report them.
+#[derive(Clone, Default)]
+pub(crate) struct Record(Arc<Mutex<Vec<(Transport, Arm)>>>);
+
+impl Record {
+	/// Track another transport of the dial. Failures are reported in the order arms are added.
+	pub fn arm(&self, transport: Transport) -> Arm {
+		let arm = Arm::default();
+		self.0.lock().unwrap().push((transport, arm.clone()));
+		arm
+	}
+
+	/// Take every failure recorded, leaving the record empty for the next dial.
+	pub fn take(&self) -> Vec<Failure> {
+		let arms = std::mem::take(&mut *self.0.lock().unwrap());
+		arms.into_iter()
+			.flat_map(|(transport, arm)| {
+				arm.drain().into_iter().map(move |(addr, error)| Failure {
+					transport,
+					// A dual-stack socket dials IPv4 as `[::ffff:a.b.c.d]`, which nobody typed.
+					addr: addr.map(|mut addr| {
+						addr.set_ip(addr.ip().to_canonical());
+						addr
+					}),
+					error,
+				})
+			})
+			.collect()
+	}
+}
+
+/// One transport's failures in a [`Record`].
+#[derive(Clone, Default)]
+pub(crate) struct Arm(Arc<Mutex<ArmState>>);
+
+#[derive(Default)]
+struct ArmState {
+	/// The addresses its [`race`] lost.
+	race: Option<Box<dyn Drain>>,
+	/// Why the whole arm failed, kept here while another transport may still connect.
+	error: Option<Error>,
+}
+
+impl Arm {
+	/// Where this arm's address [`race`] keeps the attempts it lost.
+	pub fn race<E>(&self) -> Attempts<E>
+	where
+		E: Into<Error> + Send + 'static,
+	{
+		let attempts = Attempts::default();
+		self.0.lock().unwrap().race = Some(Box::new(attempts.clone()));
+		attempts
+	}
+
+	/// Keep the arm's error while another arm may still connect.
+	pub fn hold(&self, error: Error) {
+		self.0.lock().unwrap().error = Some(error);
+	}
+
+	/// Take back the error [`hold`](Self::hold) kept, once every other arm failed too.
+	pub fn release(&self) -> Error {
+		// Only a timeout takes it first, and that drops the dial.
+		self.0.lock().unwrap().error.take().unwrap_or(Error::ConnectFailed)
+	}
+
+	fn drain(&self) -> Vec<(Option<SocketAddr>, Error)> {
+		let ArmState { race, error } = std::mem::take(&mut *self.0.lock().unwrap());
+		let (mut failures, lone) = race.map(|race| race.drain()).unwrap_or_default();
+		if let Some(error) = error {
+			failures.extend(split(error, lone));
+		}
+		failures
+	}
+}
+
+/// Split an arm's error into the attempts it folded, or pair it with `lone`, the only
+/// address it dialed.
+fn split(error: Error, lone: Option<SocketAddr>) -> Vec<(Option<SocketAddr>, Error)> {
+	fn each<E: Into<Error>>(failures: Vec<Attempt<E>>) -> Vec<(Option<SocketAddr>, Error)> {
+		failures
+			.into_iter()
+			.map(|failure| (Some(failure.addr), failure.error.into()))
+			.collect()
+	}
+	// The record holds the only reference; a shared error is reported whole.
+	match error {
+		Error::Quic(error) => match Arc::try_unwrap(error) {
+			Ok(crate::quic::Error::Failover(failures)) => each(failures),
+			Ok(error) => vec![(lone, error.into())],
+			Err(error) => vec![(lone, Error::Quic(error))],
+		},
+		Error::WebSocket(error) => match Arc::try_unwrap(error) {
+			Ok(crate::websocket::Error::Failover(failures)) => each(failures),
+			Ok(error) => vec![(lone, error.into())],
+			Err(error) => vec![(lone, Error::WebSocket(error))],
+		},
+		error => vec![(lone, error)],
+	}
+}
+
+/// The attempts one [`race`] lost, shared with the [`Arm`] that reports them.
+pub(crate) struct Attempts<E>(Arc<Mutex<Lost<E>>>);
+
+enum Lost<E> {
+	/// These candidates failed, by index, and another may still win.
+	Some(Vec<(usize, Attempt<E>)>),
+	/// Every candidate failed, so the race returned them as its error. Names the address when
+	/// there was only one, since a lone attempt's error doesn't.
+	All(Option<SocketAddr>),
+}
+
+impl<E> Clone for Attempts<E> {
+	fn clone(&self) -> Self {
+		Self(self.0.clone())
+	}
+}
+
+impl<E> Default for Attempts<E> {
+	fn default() -> Self {
+		Self(Arc::new(Mutex::new(Lost::Some(Vec::new()))))
+	}
+}
+
+impl<E> Attempts<E> {
+	fn push(&self, index: usize, failure: Attempt<E>) {
+		if let Lost::Some(failures) = &mut *self.0.lock().unwrap() {
+			failures.push((index, failure));
+		}
+	}
+
+	/// Take the failures in candidate order, not the order they finished, so the same DNS
+	/// answer always reads the same way.
+	fn take(&self) -> Vec<Attempt<E>> {
+		let mut state = self.0.lock().unwrap();
+		let Lost::Some(failures) = &mut *state else {
+			return Vec::new();
+		};
+		let mut failures = std::mem::take(failures);
+		failures.sort_by_key(|(index, _)| *index);
+		let failures: Vec<_> = failures.into_iter().map(|(_, failure)| failure).collect();
+		*state = Lost::All(match failures.as_slice() {
+			[lone] => Some(lone.addr),
+			_ => None,
+		});
+		failures
+	}
+}
+
+/// Failures of any backend's error type.
+trait Drain: Send {
+	/// The failures of a race that hasn't lost, and the only address of one that has.
+	fn drain(&self) -> (Vec<(Option<SocketAddr>, Error)>, Option<SocketAddr>);
+}
+
+impl<E: Into<Error> + Send + 'static> Drain for Attempts<E> {
+	fn drain(&self) -> (Vec<(Option<SocketAddr>, Error)>, Option<SocketAddr>) {
+		if let Lost::All(lone) = *self.0.lock().unwrap() {
+			return (Vec::new(), lone);
+		}
+		let failures = self.take().into_iter();
+		(
+			failures
+				.map(|failure| (Some(failure.addr), failure.error.into()))
+				.collect(),
+			None,
+		)
+	}
+}
+
 /// An error type that can fold several failed attempts into one value, so
 /// [`race`] can report an address race that lost every attempt.
 ///
@@ -68,9 +273,18 @@ pub(crate) trait Aggregate: Sized {
 	fn resolve(error: Option<std::io::Error>) -> Self;
 }
 
-/// Render each failed attempt as `addr: error`, joined by `; `.
-pub(crate) fn describe<E: fmt::Display>(failures: &[Attempt<E>]) -> String {
+/// Render each failure, joined by `; `.
+pub(crate) fn describe(failures: &[impl fmt::Display]) -> String {
 	failures.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("; ")
+}
+
+/// How a dial paces the addresses it tries, from [`crate::connect::Resolved`].
+#[derive(Clone, Copy)]
+pub(crate) struct Pace {
+	/// The stagger between attempts.
+	pub race: Duration,
+	/// How long the first attempt waits for the full DNS answer.
+	pub resolution_delay: Duration,
 }
 
 /// Dial `candidates` in order, starting the next attempt `delay` after the
@@ -96,14 +310,21 @@ pub(crate) fn describe<E: fmt::Display>(failures: &[Attempt<E>]) -> String {
 ///
 /// A resolution that never yields an address reports [`Aggregate::resolve`]
 /// instead, since there was no attempt to report.
-pub(crate) async fn race<C, E, F, Fut>(mut candidates: Candidates, delay: Duration, mut dial: F) -> Result<C, E>
+///
+/// Attempts that fail are kept in `lost`, so whoever drops this race on a deadline can
+/// still report them. They stay there after a win, since the handshake above it can stall.
+pub(crate) async fn race<C, E, F, Fut>(
+	mut candidates: Candidates,
+	delay: Duration,
+	lost: Attempts<E>,
+	mut dial: F,
+) -> Result<C, E>
 where
 	F: FnMut(SocketAddr) -> Fut,
 	Fut: Future<Output = Result<C, E>>,
 	E: Aggregate + fmt::Display,
 {
 	let mut attempts = FuturesUnordered::new();
-	let mut failures: Vec<(usize, Attempt<E>)> = Vec::new();
 	let mut exhausted = false;
 
 	// When the next attempt may start: the first as soon as an address resolves,
@@ -121,14 +342,13 @@ where
 
 	loop {
 		if exhausted && attempts.is_empty() {
-			if failures.is_empty() {
-				return Err(E::resolve(candidates.failure()));
-			}
-
-			// Report in candidate order, not the order they finished, so the same DNS
-			// answer always reads the same way.
-			failures.sort_by_key(|(index, _)| *index);
-			return Err(collapse(failures.into_iter().map(|(_, failure)| failure).collect()));
+			let mut failures = lost.take();
+			return Err(match failures.len() {
+				0 => E::resolve(candidates.failure()),
+				// Left exactly as the backend produced it.
+				1 => failures.pop().expect("checked len").error,
+				_ => E::aggregate(failures),
+			});
 		}
 
 		tokio::select! {
@@ -146,9 +366,9 @@ where
 						// Debug, not warn: routing around a broken family is the normal
 						// condition this exists for, so an attempt that loses is only
 						// interesting when the whole race fails. Then it comes back in
-						// the returned error, which the caller logs.
+						// the returned error, which the caller logs, or in the timeout's.
 						tracing::debug!(%addr, index, %err, "connection attempt failed");
-						failures.push((index, Attempt { addr, error: err }));
+						lost.push(index, Attempt { addr, error: err });
 						// A failure starts the next candidate immediately (RFC 8305
 						// section 5) rather than waiting out the stagger delay.
 						ready = kio::clock::now();
@@ -178,15 +398,6 @@ where
 async fn pull(candidates: &mut Candidates, ready: kio::clock::Instant) -> Option<SocketAddr> {
 	kio::clock::sleep_until(ready).await;
 	candidates.next().await
-}
-
-/// Fold the failed attempts into one error, leaving a lone attempt's error
-/// exactly as the backend produced it.
-fn collapse<E: Aggregate>(mut failures: Vec<Attempt<E>>) -> E {
-	match failures.len() {
-		1 => failures.pop().expect("checked len").error,
-		_ => E::aggregate(failures),
-	}
 }
 
 #[cfg(test)]
@@ -245,6 +456,7 @@ mod tests {
 		let res: Result<&str, TestError> = race(
 			Candidates::fixed([addr("1.1.1.1:1"), addr("2.2.2.2:2")]),
 			DEFAULT_RACE,
+			Attempts::default(),
 			move |_| {
 				counter.fetch_add(1, Ordering::SeqCst);
 				async { Ok("winner") }
@@ -261,6 +473,7 @@ mod tests {
 		let res: Result<&str, TestError> = race(
 			Candidates::fixed([addr("1.1.1.1:1"), addr("2.2.2.2:2")]),
 			DEFAULT_RACE,
+			Attempts::default(),
 			|dest| async move {
 				if dest == addr("1.1.1.1:1") {
 					std::future::pending().await
@@ -280,6 +493,7 @@ mod tests {
 		let res: Result<&str, TestError> = race(
 			Candidates::fixed([addr("1.1.1.1:1"), addr("2.2.2.2:2")]),
 			DEFAULT_RACE,
+			Attempts::default(),
 			|dest| async move {
 				if dest == addr("1.1.1.1:1") {
 					Err(TestError::Dial("boom"))
@@ -301,6 +515,7 @@ mod tests {
 		let res: Result<&str, TestError> = race(
 			Candidates::fixed([addr("1.1.1.1:1"), addr("2.2.2.2:2")]),
 			Duration::from_millis(10),
+			Attempts::default(),
 			|dest| async move {
 				if dest == addr("1.1.1.1:1") {
 					Err(TestError::Dial("network unreachable"))
@@ -329,6 +544,7 @@ mod tests {
 		let res: Result<&str, TestError> = race(
 			Candidates::fixed([addr("1.1.1.1:1"), addr("2.2.2.2:2")]),
 			Duration::from_millis(10),
+			Attempts::default(),
 			|dest| async move {
 				if dest == addr("1.1.1.1:1") {
 					kio::clock::sleep(Duration::from_secs(30)).await;
@@ -352,9 +568,12 @@ mod tests {
 	/// produced (variant, source chain and all) instead of an aggregate of one.
 	#[tokio::test(start_paused = true)]
 	async fn a_lone_failure_is_returned_unwrapped() {
-		let res: Result<&str, TestError> = race(Candidates::fixed([addr("1.1.1.1:1")]), DEFAULT_RACE, |_| async {
-			Err(TestError::Dial("invalid peer certificate"))
-		})
+		let res: Result<&str, TestError> = race(
+			Candidates::fixed([addr("1.1.1.1:1")]),
+			DEFAULT_RACE,
+			Attempts::default(),
+			|_| async { Err(TestError::Dial("invalid peer certificate")) },
+		)
 		.await;
 		assert_eq!(res, Err(TestError::Dial("invalid peer certificate")));
 	}
@@ -380,6 +599,7 @@ mod tests {
 		let res: Result<&str, TestError> = race(
 			Candidates::fixed([addr("1.1.1.1:1"), addr("2.2.2.2:2")]),
 			Duration::ZERO,
+			Attempts::default(),
 			move |dest| {
 				let guard = Guard(count.clone());
 				async move {
@@ -405,6 +625,7 @@ mod tests {
 		let res: Result<&str, TestError> = race(
 			Candidates::fixed([addr("1.1.1.1:1"), addr("2.2.2.2:2")]),
 			Duration::ZERO,
+			Attempts::default(),
 			|dest| async move {
 				if dest == addr("1.1.1.1:1") {
 					std::future::pending().await
@@ -422,7 +643,7 @@ mod tests {
 	/// why instead.
 	#[tokio::test(start_paused = true)]
 	async fn an_empty_resolution_reports_why() {
-		let res: Result<&str, TestError> = race(Candidates::fixed([]), DEFAULT_RACE, |_| async {
+		let res: Result<&str, TestError> = race(Candidates::fixed([]), DEFAULT_RACE, Attempts::default(), |_| async {
 			unreachable!("dialed without an address")
 		})
 		.await;
@@ -441,6 +662,7 @@ mod tests {
 				(&[addr("1.1.1.1:1")], Duration::from_millis(100)),
 			),
 			DEFAULT_RACE,
+			Attempts::default(),
 			|_| async { Ok("winner") },
 		)
 		.await;
@@ -466,6 +688,7 @@ mod tests {
 				(&[addr("1.1.1.1:1")], Duration::ZERO),
 			),
 			DEFAULT_RACE,
+			Attempts::default(),
 			|dest| async move {
 				match dest.is_ipv6() {
 					true => Ok("second"),

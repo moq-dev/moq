@@ -2,8 +2,8 @@ name: moq.sh
 
 # Tests the moq.sh installer on Linux and macOS, and deploys the moq.sh worker
 # from `release`: when its source changes, and when release-binary.yml
-# dispatches it after a moq-cli release, so the installer's default is always
-# the newest moq-cli. `just check` covers the worker's dry-run bundle.
+# dispatches it after a moq-cli or moq-relay release, so the installer's defaults
+# are always the newest of each. `just check` covers the worker's dry-run bundle.
 
 on:
   workflow_call:

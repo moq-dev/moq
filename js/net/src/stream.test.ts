@@ -1,6 +1,7 @@
 import { heapStats } from "bun:jsc";
-import { expect, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import {
 	FrameTooLarge,
 	GroupTooLarge,
@@ -16,9 +17,18 @@ import { Version } from "./ietf/version.ts";
 import { Version as Lite } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { acceptBudget, type Cursor, Reader, Readers, Stream, type StreamVersion, Writer } from "./stream.ts";
+import { fakeTransport } from "./transport.test-util.ts";
 import { TimeoutError } from "./util/timeout.ts";
 import { U64 } from "./util/u64.ts";
 import { Budget } from "./util/yield.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // The generic tests below read and write QUIC varints on the moq-lite stream code registry.
 const QUIC = Lite.DRAFT_06;
@@ -391,6 +401,27 @@ test("Reader returns a view of a chunk that already holds the read", async () =>
 	expect(await reader.readAll()).toEqual(new Uint8Array([4]));
 });
 
+test("a small payload detaches from the transport chunk it arrived in", async () => {
+	const chunk = new Uint8Array(64 * 1024).map((_, index) => index);
+	const read = async (size: number) => {
+		const reader = new Reader(undefined, chunk, QUIC);
+		const payload = await reader.decode((c) => c.payload(size));
+		expect(payload).toEqual(chunk.subarray(0, size));
+		return payload;
+	};
+	expect((await read(0)).buffer.byteLength).toBe(0);
+	expect((await read(100)).buffer.byteLength).toBe(100);
+	expect((await read(2048)).buffer.byteLength).toBe(2048);
+	// A larger one, or one that is the whole chunk, is worth no copy.
+	expect((await read(2049)).buffer).toBe(chunk.buffer);
+	const whole = new Uint8Array(100);
+	expect((await new Reader(undefined, whole, QUIC).decode((c) => c.payload(100))).buffer).toBe(whole.buffer);
+
+	const reader = new Reader(undefined, chunk, QUIC);
+	await reader.read(chunk.byteLength - 100);
+	expect((await reader.readAll()).buffer.byteLength).toBe(100);
+});
+
 test("Reader joins every chunk a read spans", async () => {
 	const stream = new ReadableStream<Uint8Array>({
 		start(controller) {
@@ -641,13 +672,13 @@ function creditTransport() {
 			streams.push("writable" in made ? (made.writable as object) : made);
 			return made;
 		};
-	const quic = {
+	const quic = fakeTransport({
 		createUnidirectionalStream: create(() => new WritableStream<Uint8Array>()),
 		createBidirectionalStream: create(() => ({
 			readable: new ReadableStream<Uint8Array>(),
 			writable: new WritableStream<Uint8Array>(),
 		})),
-	} as unknown as WebTransport;
+	});
 	const grant = async (streams = 1) => {
 		for (let i = 0; i < streams; i++) pending.shift()?.();
 		await yieldNow();
@@ -787,20 +818,19 @@ test("tryOpen rethrows a rejected cancel", async () => {
 });
 
 test("a failed create fails an open rather than leaving it waiting", async () => {
-	const quic = {
+	const quic = fakeTransport({
+		closed: Promise.reject(new Error("session closed")),
 		createUnidirectionalStream: async () => {
 			throw new Error("session closed");
 		},
-	} as unknown as WebTransport;
+	});
 	await expect(Writer.open(quic, { version: QUIC })).rejects.toThrow("session closed");
 });
 
 // A subscription hands the same `cancel` to every group it opens, so each open must not leave a
 // reaction behind on it for the life of the subscription.
 test("tryOpen shares one reaction on a cancel reused across opens", async () => {
-	const quic = {
-		createUnidirectionalStream: async () => new WritableStream<Uint8Array>(),
-	} as unknown as WebTransport;
+	const quic = fakeTransport({ createUnidirectionalStream: async () => new WritableStream<Uint8Array>() });
 
 	const cancel = new Promise<void>(() => {});
 	const reactions = spyOn(cancel, "then");
@@ -810,9 +840,9 @@ test("tryOpen shares one reaction on a cancel reused across opens", async () => 
 	expect(reactions).toHaveBeenCalledTimes(1);
 });
 
-test("opens ask the transport to wait for a stream slot at their send order", async () => {
+test("opens ask the transport for a stream at their send order, to refuse them without credit", async () => {
 	const options: unknown[] = [];
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async (opts?: unknown) => {
 			options.push(opts);
 			return { readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() };
@@ -821,12 +851,12 @@ test("opens ask the transport to wait for a stream slot at their send order", as
 			options.push(opts);
 			return new WritableStream<Uint8Array>();
 		},
-	} as unknown as WebTransport;
+	});
 
 	await Stream.open(quic, { sendOrder: 7, version: QUIC });
 	await Writer.open(quic, { version: QUIC });
 
-	expect(options).toEqual([{ sendOrder: 7, waitUntilAvailable: true }, { waitUntilAvailable: true }]);
+	expect(options).toEqual([{ sendOrder: 7, waitUntilAvailable: false }, { waitUntilAvailable: false }]);
 });
 
 // A moq-transport code has to be one the negotiated draft assigns the same meaning to, so
@@ -1009,6 +1039,33 @@ test("Reader u53 decodes every size in both formats, one byte per chunk", async 
 		for (const value of values) expect(await reader.u53()).toBe(value);
 		expect(await reader.done()).toBe(true);
 	}
+});
+
+test("a Reader skips empty chunks", async () => {
+	const empty = new Uint8Array();
+	const reader = new Reader(
+		new ReadableStream({
+			start(controller) {
+				for (const chunk of [empty, new Uint8Array([1]), empty, empty, new Uint8Array([2]), empty])
+					controller.enqueue(chunk);
+				controller.close();
+			},
+		}),
+		undefined,
+		QUIC,
+	);
+	expect(await reader.read(2)).toEqual(new Uint8Array([1, 2]));
+	expect(await reader.done()).toBe(true);
+});
+
+test("a failed accept releases its reader", async () => {
+	const failure = new Error("accept failed");
+	const incomingBidirectionalStreams = new ReadableStream({
+		pull: (controller) => controller.error(failure),
+	});
+	const quic = fakeTransport({ incomingBidirectionalStreams });
+	await expect(Stream.accept(quic, QUIC)).rejects.toBe(failure);
+	expect(incomingBidirectionalStreams.locked).toBe(false);
 });
 
 // A peer keeping streams ready must not hold the host for as long as they keep arriving:

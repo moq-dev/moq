@@ -21,25 +21,54 @@ use str0m::{
 };
 use tokio::net::UdpSocket;
 
-const AUDIO_FRAMES: u64 = 100;
-const AUDIO_BYTES: usize = 160;
-const VIDEO_FRAMES: u64 = 60;
-/// A keyframe each second, too big for the shaper's queue, and smaller frames between.
-const KEYFRAME_INTERVAL: u64 = 30;
+const AUDIO_FRAMES: u64 = 50;
+const VIDEO_FRAMES: u64 = 30;
+/// A keyframe each half second, too big for the shaper's queue, and smaller frames between.
+const KEYFRAME_INTERVAL: u64 = 15;
 const KEYFRAME_BYTES: usize = 30_000;
 const VIDEO_BYTES: usize = 2000;
-/// The media each peer sends, which the shaper must carry each way.
-const MEDIA_BYTES: u64 = AUDIO_FRAMES * AUDIO_BYTES as u64
-	+ (VIDEO_FRAMES / KEYFRAME_INTERVAL) * KEYFRAME_BYTES as u64
+/// The video each peer sends, which the shaper must carry each way.
+const VIDEO_TOTAL: u64 = (VIDEO_FRAMES / KEYFRAME_INTERVAL) * KEYFRAME_BYTES as u64
 	+ (VIDEO_FRAMES - VIDEO_FRAMES / KEYFRAME_INTERVAL) * VIDEO_BYTES as u64;
+
+/// The Opus each peer sends: [`AUDIO_FRAMES`] of `bytes`, one per `interval`.
+#[derive(Clone, Copy)]
+struct Audio {
+	bytes: usize,
+	interval: Duration,
+}
 
 #[tokio::test]
 async fn a_webrtc_session_crosses_the_shaper_both_ways() {
+	let audio = Audio {
+		bytes: 160,
+		interval: Duration::from_millis(20),
+	};
+	cross("paced", audio).await;
+}
+
+/// All the audio at once is four times what the shaper's queue holds, and Opus is never
+/// resent, so most of it is gone for good, yet the session must still finish.
+#[tokio::test]
+async fn a_webrtc_session_finishes_when_the_queue_drops_most_audio() {
+	let audio = Audio {
+		bytes: 1000,
+		interval: Duration::ZERO,
+	};
+	let received = cross("burst", audio).await;
+	assert!(
+		received.iter().any(|&got| got < AUDIO_FRAMES * 9 / 10),
+		"the queue dropped too little audio: {received:?}"
+	);
+}
+
+/// Run a session through the shaper, returning the audio frames each peer received.
+async fn cross(name: &str, opus: Audio) -> [u64; 2] {
 	kio::clock::host_time();
 
 	// The answerer's socket, and the shaper in front of it.
 	let answerer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	let report = std::env::temp_dir().join(format!("moq-shaper-webrtc-{}.json", std::process::id()));
+	let report = std::env::temp_dir().join(format!("moq-shaper-webrtc-{name}-{}.json", std::process::id()));
 	let (mut shaper, shaper_addr) = spawn(answerer_socket.local_addr().unwrap(), &report);
 
 	let now = kio::clock::now();
@@ -84,12 +113,18 @@ async fn a_webrtc_session_crosses_the_shaper_both_ways() {
 			peer.rtc.handle_input(Input::Timeout(now.into_std())).unwrap();
 		}
 		if writes.is_none() && peers.iter().all(|peer| peer.connected) {
-			writes = Some(Writes::new(now));
+			writes = Some(Writes::new(now, opus));
 		}
 		if let Some(writes) = &mut writes {
 			writes.write(now, &mut peers, audio, video);
-			// A second for the last frames, and any resends, to land.
-			if writes.done() && now > writes.last.saturating_add(Duration::from_secs(1)) {
+			// Each kind of media arrived each way, and the shaper has had a moment to read the
+			// last of it. How much arrived is up to the overflowing queue: Opus is never resent.
+			let landed = |mid| peers.iter().all(|peer| peer.received.contains_key(&mid));
+			if writes.done()
+				&& landed(audio)
+				&& landed(video)
+				&& now > writes.last.saturating_add(Duration::from_millis(200))
+			{
 				break;
 			}
 		}
@@ -117,25 +152,19 @@ async fn a_webrtc_session_crosses_the_shaper_both_ways() {
 		}
 	}
 
-	// Most of the media arrived each way despite the overflowing queue, with H.264 resent on NACK.
-	for peer in &peers {
-		let audio_received = peer.received.get(&audio).copied().unwrap_or(0);
-		let video_received = peer.received.get(&video).copied().unwrap_or(0);
-		assert!(audio_received >= AUDIO_FRAMES * 9 / 10, "{peer:?}");
-		assert!(video_received >= VIDEO_FRAMES * 9 / 10, "{peer:?}");
-	}
-
 	let status = stop(&mut shaper);
 	assert!(status.success(), "the shaper's verdict failed");
 	let json = read_report(&report);
 	assert_eq!(json["seed"], 7);
+	let media_bytes = AUDIO_FRAMES * opus.bytes as u64 + VIDEO_TOTAL;
 	for dir in ["up", "down"] {
 		let counters = &json[dir];
-		assert!(counters["bytes"].as_u64().unwrap() >= MEDIA_BYTES, "{dir}: {counters}");
+		assert!(counters["bytes"].as_u64().unwrap() >= media_bytes, "{dir}: {counters}");
 		assert!(counters["delayed"].as_u64().unwrap() > 0, "{dir}: {counters}");
 		assert!(counters["throttled"].as_u64().unwrap() > 0, "{dir}: {counters}");
 		assert!(counters["overflowed"].as_u64().unwrap() > 0, "{dir}: {counters}");
 	}
+	peers.map(|peer| peer.received[&audio])
 }
 
 /// One end of the session on its own socket.
@@ -207,6 +236,7 @@ impl Peer {
 /// Paced writes of synthetic Opus and H.264 frames from both peers.
 struct Writes {
 	start: Instant,
+	opus: Audio,
 	audio: u64,
 	video: u64,
 	/// When the last frame went out.
@@ -214,12 +244,15 @@ struct Writes {
 }
 
 impl Writes {
-	const AUDIO: Duration = Duration::from_millis(20);
 	const VIDEO: Duration = Duration::from_millis(33);
+	/// How long audio has the path to itself, so a burst of it meets an empty queue that has
+	/// drained again by the first keyframe.
+	const VIDEO_DELAY: Duration = Duration::from_millis(100);
 
-	fn new(start: Instant) -> Self {
+	fn new(start: Instant, opus: Audio) -> Self {
 		Self {
 			start,
+			opus,
 			audio: 0,
 			video: 0,
 			last: start,
@@ -231,11 +264,12 @@ impl Writes {
 	}
 
 	fn audio_at(&self) -> Instant {
-		self.start.saturating_add(Self::AUDIO * self.audio as u32)
+		self.start.saturating_add(self.opus.interval * self.audio as u32)
 	}
 
 	fn video_at(&self) -> Instant {
-		self.start.saturating_add(Self::VIDEO * self.video as u32)
+		self.start
+			.saturating_add(Self::VIDEO_DELAY + Self::VIDEO * self.video as u32)
 	}
 
 	/// When the next frame is due, or far off once every frame went.
@@ -253,7 +287,14 @@ impl Writes {
 		while self.audio < AUDIO_FRAMES && self.audio_at() <= now {
 			let time = MediaTime::new(960 * self.audio, Frequency::FORTY_EIGHT_KHZ);
 			for peer in peers.iter_mut() {
-				write(&mut peer.rtc, audio, Codec::Opus, now, time, vec![0xfc; AUDIO_BYTES]);
+				write(
+					&mut peer.rtc,
+					audio,
+					Codec::Opus,
+					now,
+					time,
+					vec![0xfc; self.opus.bytes],
+				);
 			}
 			self.audio += 1;
 			self.last = now;

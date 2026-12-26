@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Once, Signal } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import * as announce from "../announced.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";

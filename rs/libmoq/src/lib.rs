@@ -1,4 +1,11 @@
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 //! C bindings for [`moq_net`].
 //!
@@ -30,6 +37,7 @@ mod encoder;
 mod error;
 mod ffi;
 mod id;
+mod join;
 mod origin;
 mod publish;
 mod server;

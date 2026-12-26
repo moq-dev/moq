@@ -133,19 +133,89 @@ pub fn round_trip_through_mediacodec() {
 	assert_eq!(decoded, 1, "a flushed decoder should take the next stream");
 }
 
-/// One frame into an encoder that just started, so it lands before the codec
-/// may have handed out an input buffer and must not be dropped for that. The
-/// keyframe carries its own parameter sets, which a joining decoder needs.
+/// One frame per group, each into an encoder that just started or was just
+/// flushed, so it lands before the codec may have handed out an input buffer
+/// and must not be dropped for that. Every group opens with a keyframe carrying
+/// its own parameter sets, which a joining decoder needs.
 pub fn keyframe_carries_parameter_sets() {
 	let size = Size::new(320, 240);
 	let mut encoder = Encoder::new(&encode_config(size, encode::Backend::Named(MEDIACODEC.into()))).unwrap();
-	encoder.cut().unwrap();
-	let mut encoded = encode(&mut encoder, &gray(0, size));
-	encoded.extend(flush(&mut encoder));
+	for index in 0..3 {
+		encoder.cut().unwrap();
+		let mut encoded = encode(&mut encoder, &gray(index, size));
+		encoded.extend(flush(&mut encoder));
 
-	let first = encoded.first().expect("the only frame was encoded");
-	assert!(first.keyframe);
-	moq_mux::codec::h264::config(&first.payload).expect("a keyframe carrying its own parameter sets");
+		let [unit] = encoded.as_slice() else {
+			panic!("group {index} encoded {} pictures from one frame", encoded.len());
+		};
+		assert_eq!(unit.timestamp, timestamp(index * 33_333));
+		assert!(unit.keyframe, "group {index} opens with a keyframe");
+		moq_mux::codec::h264::config(&unit.payload).expect("a keyframe carrying its own parameter sets");
+	}
+}
+
+/// A decoder flushed through end of stream decodes every picture of each group
+/// fed after it. OpenH264 encodes, so only MediaCodec's decoder is under test.
+pub fn decodes_again_after_a_flush() {
+	let size = Size::new(320, 240);
+	let mut encoder = Encoder::new(&encode_config(size, encode::Backend::Software)).unwrap();
+	let mut decoder = h264_decoder(decode::Backend::Named(MEDIACODEC.into()));
+
+	for group in [0..1, 1..6, 6..7, 7..37u64] {
+		encoder.cut().unwrap();
+		let mut encoded: Vec<Encoded> = group
+			.clone()
+			.flat_map(|index| encode(&mut encoder, &gray(index, size)))
+			.collect();
+		encoded.extend(flush(&mut encoder));
+
+		// Only the timestamps are kept: the decoder stalls once every picture in
+		// its queue is held.
+		let mut decoded = Vec::new();
+		for unit in &encoded {
+			decoded.extend(decode(&mut decoder, unit).iter().map(|frame| frame.timestamp));
+		}
+		decoded.extend(decode_flush(&mut decoder).iter().map(|frame| frame.timestamp));
+
+		let expected: Vec<_> = group.clone().map(|index| timestamp(index * 33_333)).collect();
+		assert_eq!(decoded, expected, "the pictures of group {group:?}");
+	}
+}
+
+/// Feed faster than the encoder drains. A large picture keeps input buffers
+/// busy longer, but software codecs and older devices may only open smaller ones.
+pub fn burst_preserves_frames_and_cut() {
+	let (mut encoder, size) = [(3840, 2160), (1920, 1080), (1280, 720), (320, 240)]
+		.into_iter()
+		.find_map(|(width, height)| {
+			let size = Size::new(width, height);
+			let mut config = encode_config(size, encode::Backend::Named(MEDIACODEC.into()));
+			config.join = std::time::Duration::from_secs(10);
+			Encoder::new(&config).ok().map(|encoder| (encoder, size))
+		})
+		.expect("an H.264 encoder");
+	let mut frame = gray(0, size);
+	let mut expected = Vec::new();
+	let mut output = Vec::new();
+	const CUT: usize = 4;
+	for index in 0..16 {
+		if index == CUT {
+			encoder.cut().unwrap();
+		}
+		// The two frames straddling the cut share a source timestamp. Only the
+		// codec's sample time can distinguish them.
+		let tick = if index == CUT { index - 1 } else { index };
+		frame.timestamp = timestamp(tick as u64 * 33_333);
+		expected.push(frame.timestamp);
+		output.extend(encode(&mut encoder, &frame));
+	}
+	output.extend(flush(&mut encoder));
+	assert_eq!(output.iter().map(|unit| unit.timestamp).collect::<Vec<_>>(), expected);
+	assert!(output[0].keyframe);
+	assert!(
+		output[CUT..].iter().any(|unit| unit.keyframe),
+		"an earlier IDR cannot satisfy the cut"
+	);
 }
 
 /// The pictures after a flush still encode, and the group cut after it opens
@@ -165,8 +235,7 @@ pub fn encodes_again_after_a_flush() {
 		encoded
 	};
 
-	// The encoder may drop a picture when no input buffer frees in time, so
-	// count none exactly; a codec stuck at end of stream encodes nothing.
+	// A codec stuck at end of stream encodes nothing after the flush.
 	assert!(!run(0..5).is_empty(), "nothing encoded before the flush");
 	let after = run(5..10);
 	let first = after.first().expect("nothing encoded after the flush");

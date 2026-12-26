@@ -5,6 +5,7 @@ import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
+import { Edges } from "../cache.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
 import { BroadcastCache } from "../consume.ts";
@@ -38,6 +39,7 @@ import type { Timescale, Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
+import { Count } from "../util/count.ts";
 import { Deadline } from "../util/deadline.ts";
 import { abandoned as demandAbandoned, isAbandoned, unwanted } from "../util/demand.ts";
 import { min } from "../util/key.ts";
@@ -57,16 +59,20 @@ import * as Namespace from "./namespace.ts";
 import {
 	decodeFetchObject,
 	decodeObjectProperties,
+	EndOfRange,
 	EndOfTrackProperties,
 	Frame,
 	type Group as GroupMessage,
+	hasGroupEnd,
 	ObjectIdGap,
 	objectDeltaBias,
 	objectTime,
 	statusDefined,
 } from "./object.ts";
 import { Parameters } from "./parameters.ts";
+import type { PeerSetup } from "./peer.ts";
 import { DEFAULT_WIRE, fromWire, toWire } from "./priority.ts";
+import type { Properties } from "./properties.ts";
 import { type Publish, PublishDone, PublishDoneStatus, publishDoneClean } from "./publish.ts";
 import { type AdvertParams, type PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
 import { RangeFetch } from "./range.ts";
@@ -78,6 +84,29 @@ import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDon
 import { MalformedAuthToken, tokenIntoRequest } from "./token.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { isDraft23 } from "./version.ts";
+
+/**
+ * Refuse a track whose answer carries a Mandatory Track Property, which may be neither
+ * processed nor forwarded: cancel the request and fail the local read NOT_SUPPORTED.
+ */
+function checkProperties({ mandatory }: Properties, request: RequestStream): void {
+	if (mandatory === undefined) return;
+	request.abort(new StreamError(StreamCode.Cancel, { message: "cancel" }));
+	throw new StreamError(StreamCode.NotSupported, {
+		message: `unsupported Mandatory Track Property: 0x${mandatory.toString(16)}`,
+	});
+}
+
+/** What TRACK_STATUS_OK or FETCH_OK says of a track. */
+type Learned = Pick<TrackStatusOk, "largest" | "properties">;
+
+/** A track not known yet, and the fetches sent alongside its TRACK_STATUS. */
+interface Learning {
+	/** What the first FETCH_OK says of the track. */
+	track: Once<Learned>;
+	/** How many fetches are out. */
+	fetches: Signal<number>;
+}
 
 /** A fetch stream the head cannot be stitched from, which costs only that head. */
 class JoinUnsupported extends Error {
@@ -226,6 +255,8 @@ export class Subscriber {
 
 	// Dedup consumed broadcasts per path: repeat consume() calls share one subscription.
 	#consumes = new BroadcastCache();
+	// What the live edges of every track received on the session may hold.
+	#edges: Edges;
 
 	// Every announced path, with the live advertisements that reference it.
 	//
@@ -248,14 +279,18 @@ export class Subscriber {
 	// their request is off the wire.
 	#announcedConsumers = new Map<announce.Producer, Asking>();
 
-	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
-	#hidden: boolean;
+	// What the peer's SETUP declared, awaited only where a negotiated option is needed.
+	#peerSetup: Promise<PeerSetup | undefined>;
 
-	// Whether this session's routes rank last: the peer sent a GOAWAY or went stale.
+	// Whether this session's routes rank last: the session departs or its peer went stale.
 	#draining: Getter<boolean>;
 	// The drain state every route through this session carries: what a route announced anew
 	// takes and what a change is compared against, so a flip between the two never strands one.
 	#drain: boolean;
+	// The session's subscriptions and fetches, which the ones this side asks for join.
+	#work: Count;
+	// The announce requests whose initial set the peer has yet to deliver.
+	#announcing: Count;
 	// Our grant: a subscription it stops covering is cancelled. Undefined until
 	// the peer answers, which allows everything.
 	#grant?: Getter<Grant | undefined>;
@@ -273,8 +308,11 @@ export class Subscriber {
 		quic,
 		cluster,
 		hidden = false,
+		peerSetup,
 		goaway,
 		liveness,
+		work,
+		announcing,
 		grant,
 		auth,
 		limits = LIMITS,
@@ -288,14 +326,20 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
-		/** Settles when the peer sends GOAWAY, which ranks this session's routes last. */
+		/** Deferred peer SETUP, resolved once the peer's SETUP stream is read. */
+		peerSetup?: Promise<PeerSetup | undefined>;
+		/** Settles when the session departs, by the peer's GOAWAY or our leaving, which ranks its routes last. */
 		goaway?: GetPromise<Goaway>;
 		/** The peer's liveness, on a transport that probes it: stale ranks routes last until heard. */
 		liveness?: Getter<Liveness>;
+		/** The session's subscriptions and fetches, which the ones this side asks for join. */
+		work?: Count;
+		/** The announce requests whose initial set the peer has yet to deliver. */
+		announcing?: Count;
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
 		grant?: Getter<Grant | undefined>;
 		auth?: AuthSession;
-		/** How many live requests the peer may hold. */
+		/** What the peer may make the session hold. */
 		limits?: Limits;
 		/** What crossing this link costs and how it ranks. Defaults to free and neutral. */
 		link?: { cost: Cost; priority: number };
@@ -303,9 +347,19 @@ export class Subscriber {
 		this.#session = session;
 		this.#link = link;
 		this.#quic = quic;
+		this.#edges = new Edges(limits.liveEdges);
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
-		this.#hidden = hidden;
+		this.#peerSetup =
+			peerSetup ??
+			Promise.resolve({
+				hidden,
+				activeCount: false,
+				cluster,
+				linkCost: link.cost,
+			});
+		this.#work = work ?? new Count();
+		this.#announcing = announcing ?? new Count();
 		this.#grant = grant;
 		this.#auth = auth;
 		// A draining peer usually stops publishing namespaces, and a stale one says nothing, so
@@ -319,6 +373,11 @@ export class Subscriber {
 		// Let go once the session ends: a caller may hold its `liveness` long after.
 		const stop = this.#draining.subscribe(() => this.#redrain());
 		void quic?.closed.then(stop, stop);
+	}
+
+	#applyPeer(peer: PeerSetup): void {
+		this.#cluster = peer.cluster;
+		this.#link = { cost: peer.linkCost, priority: this.#link.priority };
 	}
 
 	// A route ranks below every available one, at its real cost, while this session drains.
@@ -382,7 +441,7 @@ export class Subscriber {
 	 * The request goes out once every overlapping request already closed here is off the
 	 * wire, so a peer that refuses overlapping requests never sees this one beside them.
 	 */
-	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.WireRoutes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.RouteOptions): announce.WireRoutes {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -402,7 +461,8 @@ export class Subscriber {
 			if (Path.hasPrefix(asked, prefix) || Path.hasPrefix(prefix, asked)) blockers.push(gone);
 		}
 
-		const announced = new announce.Producer();
+		// A stream carries one route per path here, whatever the reader asked.
+		const announced = new announce.Producer({ announcing: options?.announcing });
 		for (const [active, info] of this.#announced) {
 			if (!sees(filter, active)) continue;
 			announced.append({
@@ -416,7 +476,7 @@ export class Subscriber {
 		// The last reader leaving ends the stream, which cancels the request.
 		closeUnwanted(announced);
 
-		filter.gone = this.#runAnnounced(announced, prefix, filter.hidden && this.#hidden, blockers).finally(() => {
+		filter.gone = this.#runAnnounced(announced, prefix, filter.hidden, blockers).finally(() => {
 			this.#announcedConsumers.delete(announced);
 			announced.close();
 		});
@@ -531,7 +591,7 @@ export class Subscriber {
 	async #runAnnounced(
 		announced: announce.Producer,
 		prefix: Path.Valid,
-		hidden: boolean,
+		wantHidden: boolean,
 		blockers: Promise<void>[],
 	): Promise<void> {
 		const version = this.#session.version;
@@ -548,6 +608,7 @@ export class Subscriber {
 		// Attaching one then would take a reference nobody is left to release, pinning the
 		// path for the session.
 		let released = false;
+		let unmarked: Dispose | undefined;
 
 		// The stream owns every advertisement it carried, so give them back however it ends:
 		// as the request starts leaving, a decode error, or the peer resetting it. Closing the
@@ -568,6 +629,16 @@ export class Subscriber {
 		if (blockers.length > 0) {
 			await race([Promise.allSettled(blockers), announced.closed]);
 			if (announced.closed.peek() !== undefined) return;
+		}
+
+		// Sending HIDDEN to a peer that did not declare MoQ Hidden fails decoding there, so
+		// wait for its SETUP when hidden routes are asked for, as Rust's `poll_subscribe_namespace` does.
+		let hidden = false;
+		if (wantHidden) {
+			const peer = await race([this.#peerSetup, announced.closed.then(() => undefined)]);
+			if (!peer || announced.closed.peek() !== undefined) return;
+			this.#applyPeer(peer);
+			hidden = peer.hidden;
 		}
 
 		// A consumer that leaves while waiting on request-ID credit takes no ID, so a granted one
@@ -616,6 +687,8 @@ export class Subscriber {
 					if (framed.type === RequestOk.id) {
 						const ok = await RequestOk.decode(framed.reader, version);
 						// Without a count, the answer is the best boundary there is.
+						// Nothing says when that set is in, so the request owes it for as long as it lasts.
+						if (ok.parameters.activeCount === undefined) unmarked = this.#announcing.hold();
 						return ok.parameters.activeCount ?? 0;
 					}
 					// A well-formed refusal already ended the request, so end ours cleanly before
@@ -636,6 +709,7 @@ export class Subscriber {
 				const renewals = this.#renewNamespace(request, token);
 
 				// Loop reading Namespace/NamespaceDone entries
+				let peerApplied = wantHidden;
 				const readLoop = (async () => {
 					for (;;) {
 						if (initial === 0) announced.synced();
@@ -651,6 +725,12 @@ export class Subscriber {
 						const msgType = framed.type;
 
 						if (msgType === SubscribeNamespaceEntry.id) {
+							if (!peerApplied) {
+								const peer = await race([this.#peerSetup, announced.closed.then(() => undefined)]);
+								if (!peer || released) break;
+								this.#applyPeer(peer);
+								peerApplied = true;
+							}
 							const entry = await SubscribeNamespaceEntry.decode(framed.reader, version, {
 								cluster: Cluster.negotiated(this.#cluster),
 							});
@@ -737,6 +817,7 @@ export class Subscriber {
 			// that will never be announced. Matches the lite subscriber.
 			announced.close(e);
 		} finally {
+			unmarked?.();
 			release();
 		}
 	}
@@ -821,6 +902,7 @@ export class Subscriber {
 	/** Consume a named broadcast directly over this session without coupling to announcement state. */
 	consumeDirect(path: Path.Valid): broadcast.Consumer {
 		const consumer = new ConsumeBroadcast();
+		hooks.billBroadcast(consumer, this.#edges);
 		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
 		void this.#refuseListing(wireOf(consumer).lister());
 		void (async () => {
@@ -828,14 +910,14 @@ export class Subscriber {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
 				this.#streamSources.set(request, consumer);
-				void this.#runSubscribe(path, request, undefined);
+				void this.#work.track(this.#runSubscribe(path, request, undefined));
 			}
 		})();
 		void (async () => {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagram(consumer, request, undefined);
+				void this.#work.track(this.#runDatagram(consumer, request, undefined));
 			}
 		})();
 		return consumer;
@@ -843,6 +925,7 @@ export class Subscriber {
 
 	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
 		const consumer = new ConsumeBroadcast();
+		hooks.billBroadcast(consumer, this.#edges);
 		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
 		void this.#refuseListing(wireOf(consumer).lister());
 		void (async () => {
@@ -850,14 +933,14 @@ export class Subscriber {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
 				this.#streamSources.set(request, consumer);
-				void this.#runSubscribe(path, request, identity.validity?.signal);
+				void this.#work.track(this.#runSubscribe(path, request, identity.validity?.signal));
 			}
 		})();
 		void (async () => {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagram(consumer, request, identity.validity?.signal);
+				void this.#work.track(this.#runDatagram(consumer, request, identity.validity?.signal));
 			}
 		})();
 		return this.#consumes.insert(path, identity, consumer);
@@ -872,7 +955,7 @@ export class Subscriber {
 					if (lister.closed.peek() !== undefined) return;
 					await race([Signal.race(lister.wanted, lister.closed)]);
 				}
-				lister.abort(new Error("track listing requires moq-lite-07 or newer"));
+				lister.abort(new Error("@moq/net does not support track listing over moq-transport"));
 			}
 		} finally {
 			lister.close();
@@ -908,20 +991,20 @@ export class Subscriber {
 				if (ready !== false) break;
 				// Demand returning before we commit is not abandonment, matching the serving loop.
 				if (!isAbandoned(request.demand())) continue;
-				request.reject(new Error("subscribe abandoned before it was authorized"));
+				hooks.failRequest(request, new Error("subscribe abandoned before it was authorized"));
 				return;
 			}
 		} catch (err) {
-			request.reject(error(err));
+			hooks.failRequest(request, error(err));
 			return;
 		}
 		if (this.#denied(broadcast)) {
-			request.reject(refused);
+			hooks.failRequest(request, refused);
 			return;
 		}
 
 		// An info lookup alone reads no groups, so it asks for the track's status rather than subscribing.
-		if (!known && (bounded(request.subscription.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
+		if (!known && (bounded(request.subscription?.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
 			await this.#runHistory(broadcast, request, valid);
 			return;
 		}
@@ -932,11 +1015,11 @@ export class Subscriber {
 			// The allocator cancels its own wait.
 			requestId = await this.#session.nextRequestId(valid);
 		} catch (err) {
-			request.reject(error(err));
+			hooks.failRequest(request, error(err));
 			return;
 		}
 		if (requestId === undefined) {
-			request.reject(await this.#closedSession());
+			hooks.failRequest(request, await this.#closedSession());
 			return;
 		}
 
@@ -993,7 +1076,7 @@ export class Subscriber {
 			// Local abandonment must commit without yielding after the demand check.
 			const e = err === abandoned ? abandoned : await sessionCause(this.#quic, err);
 			if (known) hooks.refuseLive(known.producer, known.edge, e);
-			else request.reject(e);
+			else hooks.failRequest(request, e);
 			console.warn(
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
@@ -1165,6 +1248,11 @@ export class Subscriber {
 
 	// A bounded read can be entirely below Largest, including on a finished track that refuses
 	// SUBSCRIBE. Learn its properties without subscribing, then let its misses ask FETCHes.
+	//
+	// One-shot fetches go out meanwhile, reading their objects only once the track is known. A
+	// FETCH_OK carries the same Track Properties, so a refused status still learns the track from
+	// one: many relays answer FETCH but not TRACK_STATUS. Only once every fetch ends unanswered
+	// does the refusal fail the request. Mirrors the Rust `TrackStatus`.
 	async #runHistory(broadcast: Path.Valid, request: track.Request, valid?: AbortSignal) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
@@ -1173,8 +1261,10 @@ export class Subscriber {
 		});
 		let stream: RequestStream | undefined;
 		let producer: track.Producer | undefined;
-		let fills: Promise<void> | undefined;
 		const deadline = new Deadline();
+		const learning: Learning = { track: new Once(), fetches: new Signal(0) };
+		const requests = request.requests();
+		const fills = this.#runFills(broadcast, hooks.queuedRequestProducer(request), requests, signal, learning);
 		try {
 			const setup = async () => {
 				const id = await this.#session.nextRequestId(signal);
@@ -1198,27 +1288,41 @@ export class Subscriber {
 				const response = await stream.next();
 				if (response?.type === RequestError.id) {
 					const err = await RequestError.decode(response.reader, this.#session.version);
-					throw new Error(
+					return new Error(
 						requestReason(err.errorCode, err.reasonPhrase, "track_status", this.#session.version),
 					);
 				}
 				if (response?.type !== TrackStatusOk.id) throw new ProtocolViolation("expected TRACK_STATUS_OK");
+				let ok: TrackStatusOk;
 				try {
-					return await TrackStatusOk.decode(response.reader, this.#session.version);
+					ok = await TrackStatusOk.decode(response.reader, this.#session.version);
 				} catch (err) {
 					throw malformed(err, "TRACK_STATUS_OK");
+				}
+				checkProperties(ok.properties, stream);
+				return ok;
+			};
+			const learn = async (): Promise<Learned> => {
+				const answer = await deadline.wait(setup());
+				stream?.close();
+				if (!(answer instanceof Error)) return answer;
+				// Only the peer's own refusal can be answered by a FETCH_OK instead.
+				for (;;) {
+					const learned = learning.track.peek();
+					if (learned) return learned;
+					if (learning.fetches.peek() === 0) throw answer;
+					await Signal.race(learning.track, learning.fetches);
 				}
 			};
 			const ok = await untilAborted(
 				race([
-					deadline.wait(setup()),
+					learn(),
 					unwanted(request.demand()).then((): never => {
 						throw new Error("history read abandoned");
 					}),
 				]),
 				signal,
 			);
-			stream?.close();
 			if (this.#denied(broadcast)) throw unauthorized(broadcast);
 			const cache = ok.properties.maxCacheDuration;
 			if (cache !== undefined && cache > BigInt(Number.MAX_SAFE_INTEGER))
@@ -1234,8 +1338,6 @@ export class Subscriber {
 			// A received copy, though only FETCH feeds it until a later widening opens SUBSCRIBE.
 			hooks.historyTrack(producer);
 			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
-			const requests = producer.requests();
-			fills = this.#runFills(broadcast, producer, requests, signal);
 			staged.commit();
 			const subscribing = hooks.subscribing(producer);
 			// Held while any reader is, a fetch apart from the demand included: the demand's ranges
@@ -1262,7 +1364,7 @@ export class Subscriber {
 		} catch (cause) {
 			const err = await sessionCause(this.#quic, cause);
 			stream?.abort(err);
-			request.reject(err);
+			hooks.failRequest(request, err);
 		} finally {
 			stop.abort();
 			revoked?.();
@@ -1273,7 +1375,13 @@ export class Subscriber {
 
 	// One handler per received track. Each fill owns its network request, and cancellation of
 	// the track stops and joins every job before releasing the handler.
-	async #runFills(broadcast: Path.Valid, producer: track.Producer, requests: Requests, valid?: AbortSignal) {
+	async #runFills(
+		broadcast: Path.Valid,
+		producer: track.Producer,
+		requests: Requests,
+		valid?: AbortSignal,
+		learning?: Learning,
+	) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
 		const released = hooks
@@ -1303,7 +1411,13 @@ export class Subscriber {
 							// Keep ascending order, splitting before a group requested on its own.
 							const alone = askedAlone(fill, run.start, run.end)[0]?.start;
 							const end = alone === run.start ? alone + 1n : (alone ?? run.end);
-							await this.#runRangeFetch(broadcast, producer, { fill, start: run.start, end, signal });
+							await this.#runRangeFetch(broadcast, producer, {
+								fill,
+								start: run.start,
+								end,
+								signal,
+								learning,
+							});
 						}
 					} catch (cause) {
 						fill.refuseGroups(fill.start, fill.end, error(cause));
@@ -1313,7 +1427,11 @@ export class Subscriber {
 				};
 				const job = run();
 				jobs.add(job);
-				void job.then(() => jobs.delete(job));
+				learning?.fetches.set(jobs.size);
+				void job.then(() => {
+					jobs.delete(job);
+					learning?.fetches.set(jobs.size);
+				});
 			}
 		} catch (cause) {
 			if (!signal.aborted) hooks.abortTrack(producer, error(cause));
@@ -1328,9 +1446,9 @@ export class Subscriber {
 	async #runRangeFetch(
 		broadcast: Path.Valid,
 		producer: track.Producer,
-		options: { fill: FillGroups; start: bigint; end: bigint; signal: AbortSignal },
+		options: { fill: FillGroups; start: bigint; end: bigint; signal: AbortSignal; learning?: Learning },
 	) {
-		const { fill, start, end: until, signal } = options;
+		const { fill, start, end: until, signal, learning } = options;
 		const version = this.#session.version;
 		let stream: RequestStream | undefined;
 		let id: bigint | undefined;
@@ -1401,27 +1519,31 @@ export class Subscriber {
 			} catch (err) {
 				throw new ProtocolViolation(`malformed FETCH_OK: ${reason(error(err))}`);
 			}
+			checkProperties(ok.properties, stream);
 			active.throwIfAborted();
 			const end = ok.endLocation;
 			// Draft-23 has no End Location: the answer ends at its LARGEST_OBJECT, inclusive like
 			// draft-22's End Location, or without one at the end this FETCH asked for (section 3.2).
 			const requested = isDraft23(version) && ok.largest === undefined;
-			const whole = requested || (!isDraft20(version) && end.group === last && end.object === 0n);
+			// Before draft-20, Object 0 covers the whole named group (draft-18 section 10.13), which
+			// may fall short of the last one asked for.
+			const whole =
+				requested || (!isDraft20(version) && end.object === 0n && end.group >= start && end.group <= last);
 			if (isDraft20(version) && !requested && (end.group < start || end.group > last))
 				throw new ProtocolViolation("FETCH_OK's End Location is outside the requested range");
-			if (!whole && (end.group < start || (end.group === start && end.object === 0n && !isDraft20(version))))
-				throw new NotFound("empty FETCH");
-			const covered = whole
-				? last
-				: end.object === 0n && !isDraft20(version)
-					? min(end.group - 1n, last)
-					: min(end.group, last);
-			const bound =
-				whole || end.group > last || (end.object === 0n && !isDraft20(version))
-					? undefined
-					: end.object + (isDraft20(version) ? 1n : 0n);
+			if (!requested && end.group < start) throw new NotFound("empty FETCH");
+			const covered = requested ? last : min(end.group, last);
+			const bound = whole || end.group > last ? undefined : end.object + (isDraft20(version) ? 1n : 0n);
 			if (bound !== undefined && bound > BigInt(Number.MAX_SAFE_INTEGER))
 				throw new ProtocolViolation("FETCH_OK Object ID exceeds the model's safe range");
+			const at = ok.largest;
+			if (learning?.track.peek() === undefined)
+				learning?.track.set({
+					largest: at && { groupId: at.group, objectId: at.object },
+					properties: ok.properties,
+				});
+			const info = await producer.info();
+			active.throwIfAborted();
 			if (ok.endOfTrack)
 				hooks.endTrack(producer, {
 					group: end.group + (whole || isDraft20(version) || end.object > 0n ? 1n : 0n),
@@ -1429,8 +1551,6 @@ export class Subscriber {
 				});
 			if (covered < last)
 				fill.refuseGroups(covered + 1n, until, new NotFound("FETCH ended before the requested range"));
-			const info = await producer.info();
-			active.throwIfAborted();
 			receiving = new RangeFetch({
 				fill,
 				first: start,
@@ -1677,11 +1797,13 @@ export class Subscriber {
 			if (response.type !== FetchOk.idFor(version)) {
 				throw new ProtocolViolation(`unexpected answer to FETCH: 0x${response.type.toString(16)}`);
 			}
+			let ok: FetchOk;
 			try {
-				await FetchOk.decode(response.reader, version);
+				ok = await FetchOk.decode(response.reader, version);
 			} catch (err) {
 				throw new ProtocolViolation(`malformed FETCH_OK: ${reason(error(err))}`);
 			}
+			checkProperties(ok.properties, request);
 
 			// The answer is in; the head arrives on the fetch stream, or never. The request stays
 			// read meanwhile: a reset means its fetch stream cannot be trusted to come, while a
@@ -1740,7 +1862,7 @@ export class Subscriber {
 
 		this.#aliases.resubscribe({ broadcast, name: request.name });
 		// A live join already placed starts at its group, as a time start would.
-		const held = wireHeld(request.subscription);
+		const held = wireHeld(request.subscription ?? {});
 		const ranges = placedAsTimes(held.ranges, held.placed);
 		const bounds = wireSpan(ranges);
 		const start = wireStart(ranges);
@@ -1751,7 +1873,7 @@ export class Subscriber {
 			// Read now, since a subscriber can join while the stream opened. Updates follow it.
 			subscriberPriority: toWire(request.priority),
 			// Fixed for the subscription's life: no REQUEST_UPDATE parameter carries it.
-			groupOrder: rangesPolicy(request.subscription.ranges ?? []).order,
+			groupOrder: rangesPolicy(request.subscription?.ranges ?? []).order,
 			// A known start is absolute, except group 0, which joins live with no filter. A Next
 			// Object join recovers its head through a fetch stream (see {@link Join}). Fixed for
 			// the subscription's life.
@@ -1791,10 +1913,15 @@ export class Subscriber {
 		const ok = await SubscribeOk.decode(response.reader, version);
 		if (cancelled.aborted) throw new Error("subscribe cancelled before acceptance");
 		const maxCacheDuration = ok.properties.maxCacheDuration;
-		if (maxCacheDuration !== undefined && maxCacheDuration > BigInt(Number.MAX_SAFE_INTEGER)) {
+		try {
+			checkProperties(ok.properties, state.stream);
+			if (maxCacheDuration !== undefined && maxCacheDuration > BigInt(Number.MAX_SAFE_INTEGER)) {
+				throw new RangeError("max cache duration exceeds safe milliseconds");
+			}
+		} catch (err) {
 			// Its groups may have overtaken this answer; they are dropped rather than left waiting.
 			this.#aliases.refuse(ok.trackAlias, { broadcast, name: request.name });
-			throw new RangeError("max cache duration exceeds safe milliseconds");
+			throw err;
 		}
 		// Staged until the answer is written in below, so no reader sees the track before its
 		// Largest and start.
@@ -1902,6 +2029,9 @@ export class Subscriber {
 	}
 
 	async #runPublishNamespace(msg: PublishNamespace, request: RequestStream) {
+		const peer = await race([this.#peerSetup, request.ended.then(() => undefined)]);
+		if (!peer) return;
+		this.#applyPeer(peer);
 		if (Namespace.reserved(msg.trackNamespace, this.#session.version)) {
 			await refuseReserved(request);
 			return;
@@ -2117,6 +2247,7 @@ export class Subscriber {
 			const decode = (c: Cursor) => Frame.decode(c, flags, first, sparse);
 			let priorObject: bigint | undefined;
 			let endTime: bigint | undefined;
+			// A publisher that declared no end leaves the group without one.
 			const finish = (group: netGroup.Producer) =>
 				endTime === undefined ? group.finish() : group.finishAt(endTime);
 			// A Prior Group ID Gap is applied once per group.
@@ -2367,7 +2498,14 @@ export class Subscriber {
 				}
 
 				if (object.kind === "endOfRange") {
-					throw new JoinUnsupported("a head with an End of Range cannot be stitched");
+					// Draft-23 spells a later entry's group against the prior one (section 11.4.2.1).
+					const group = !first && hasGroupEnd(version) ? join.key + object.group : object.group;
+					// A suffix never produced leaves the head whole, and nothing to follow in its group.
+					// Any other range leaves it with a hole. Mirrors the Rust `RunFill::end_range`.
+					if (first || ended || group !== join.key || object.reason !== EndOfRange.NonExistent)
+						throw new JoinUnsupported("the head is missing objects");
+					ended = true;
+					continue;
 				}
 				// A fill ends where its subscription starts, which then says where the group ends.
 				if (object.kind === "endOfGroup") {

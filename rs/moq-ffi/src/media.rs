@@ -10,7 +10,7 @@ use moq_mux::catalog::hang::Extra;
 use crate::consumer::{MoqBroadcastConsumer, MoqFetchGroupOptions, MoqGroupConsumer, MoqSubscription};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
-use crate::ffi::Polled;
+use crate::ffi::{Poisonable, Polled};
 use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackRequest};
 
 /// A width and height in pixels.
@@ -316,7 +316,7 @@ pub struct MoqDatagram {
 /// Caller-provided video catalog fields for [`MoqVideoInit`].
 ///
 /// Every field is optional and fills only a gap the stream leaves; a value the stream detects wins.
-/// The MSF catalog declares a bitrate or frame rate only when it is hinted here.
+/// The catalog declares a bitrate or frame rate only when it is hinted here.
 /// Publishing the catalog before the first keyframe needs at least the codec, which comes from the
 /// [`MoqVideoInit`] format. Audio has no equivalent: it resolves entirely from its init bytes.
 #[derive(Clone, Default, uniffi::Record)]
@@ -539,7 +539,7 @@ impl MoqMediaProducer {
 	fn video_priority(&self) -> Result<i8, MoqError> {
 		match self {
 			Self::Track { producer } => {
-				let guard = producer.inner.lock().unwrap();
+				let guard = producer.inner.lock().checked()?;
 				guard
 					.as_ref()
 					.ok_or(MoqError::Closed)?
@@ -551,7 +551,7 @@ impl MoqMediaProducer {
 			Self::Stream { producer } => Ok(producer
 				.inner
 				.lock()
-				.unwrap()
+				.checked()?
 				.as_ref()
 				.ok_or(MoqError::Closed)?
 				.priority),
@@ -584,6 +584,17 @@ impl MoqMediaTimebase {
 		})?;
 		Ok(handle)
 	}
+
+	/// Release this timebase, as dropping the handle does but without waiting for a garbage
+	/// collector. Existing imports keep their offset, a later import naming it fails with
+	/// `Closed`, and closing again is a no-op.
+	pub fn close(&self) {
+		if let Some(broadcast) = self.broadcast.upgrade()
+			&& let Some(state) = broadcast.state.lock().recover().open()
+		{
+			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
+		}
+	}
 }
 
 impl MoqMediaTimebase {
@@ -608,11 +619,7 @@ impl MoqMediaTimebase {
 
 impl Drop for MoqMediaTimebase {
 	fn drop(&mut self) {
-		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().unwrap().open()
-		{
-			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
-		}
+		self.close();
 	}
 }
 
@@ -1159,7 +1166,7 @@ pub struct MoqMediaTrackStreamProducer {
 impl Child for MoqMediaContainerProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		let container = self.inner.lock().unwrap().take();
+		let container = self.inner.lock().recover().take();
 		drop(container);
 	}
 }
@@ -1173,7 +1180,7 @@ impl Drop for MoqMediaContainerProducer {
 impl Child for MoqMediaTrackProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		let media = self.inner.lock().unwrap().take();
+		let media = self.inner.lock().recover().take();
 		drop(media);
 	}
 }
@@ -1181,14 +1188,14 @@ impl Child for MoqMediaTrackProducer {
 impl Drop for MoqMediaTrackProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		drop(self.inner.get_mut().unwrap().take());
+		drop(self.inner.get_mut().recover().take());
 	}
 }
 
 impl Child for MoqMediaTrackStreamProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		let media = self.inner.lock().unwrap().take();
+		let media = self.inner.lock().recover().take();
 		drop(media);
 	}
 }
@@ -1196,7 +1203,7 @@ impl Child for MoqMediaTrackStreamProducer {
 impl Drop for MoqMediaTrackStreamProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		drop(self.inner.get_mut().unwrap().take());
+		drop(self.inner.get_mut().recover().take());
 	}
 }
 
@@ -1356,10 +1363,16 @@ impl MoqMediaTrackProducer {
 	/// A frame that changes the decoder identity publishes under a new track name, so read this
 	/// again after [`write_frame`](Self::write_frame) rather than holding the first handle.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		Ok(MoqTrackDemand::new(
 			guard.as_ref().ok_or(MoqError::Closed)?.import.demand(),
 		))
+	}
+
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
 	}
 
 	/// Write `frame` to this track.
@@ -1368,7 +1381,7 @@ impl MoqMediaTrackProducer {
 	/// payload and its caller-supplied timestamp, which must be scaled.
 	pub fn write_frame(&self, frame: MoqFrame) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 
 		if frame.timestamp.scale.is_none() {
@@ -1393,7 +1406,7 @@ impl MoqMediaTrackProducer {
 	/// and video must resume on a keyframe.
 	pub fn discontinuity(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.discontinuity()?;
 		Ok(())
@@ -1409,7 +1422,7 @@ impl MoqMediaTrackProducer {
 	/// track refuses.
 	pub fn set_enabled(&self, enabled: bool) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.set_enabled(enabled).map_err(|err| MoqError::Codec {
 			reason: format!("set enabled failed: {err}"),
@@ -1423,7 +1436,7 @@ impl MoqMediaTrackProducer {
 	/// its keyframes, so this only closes one early, such as at a segment boundary.
 	pub fn cut(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.cut(None).map_err(|err| MoqError::Codec {
 			reason: format!("cut failed: {err}"),
@@ -1437,7 +1450,7 @@ impl MoqMediaTrackProducer {
 	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
@@ -1459,7 +1472,7 @@ impl MoqMediaContainerProducer {
 		self.driver.check()?;
 		let result = (|| {
 			let _guard = crate::ffi::enter();
-			let mut guard = self.inner.lock().unwrap();
+			let mut guard = self.inner.lock().checked()?;
 			let container = guard.as_mut().ok_or(MoqError::Closed)?;
 			container.import.decode(&payload).map_err(|err| MoqError::Codec {
 				reason: format!("decode failed: {err}"),
@@ -1480,7 +1493,7 @@ impl MoqMediaContainerProducer {
 		self.driver.check()?;
 		let result = (|| {
 			let _guard = crate::ffi::enter();
-			let mut guard = self.inner.lock().unwrap();
+			let mut guard = self.inner.lock().checked()?;
 			let container = guard.as_mut().ok_or(MoqError::Closed)?;
 			container.import.cut().map_err(|err| MoqError::Codec {
 				reason: format!("cut failed: {err}"),
@@ -1500,7 +1513,7 @@ impl MoqMediaContainerProducer {
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let result = (|| {
 			let _guard = crate::ffi::enter();
-			let mut guard = self.inner.lock().unwrap();
+			let mut guard = self.inner.lock().checked()?;
 			let container = guard.take().ok_or(MoqError::Closed)?;
 			let finished = container.import.finish().map_err(|err| MoqError::Codec {
 				reason: format!("finish failed: {err}"),
@@ -1523,10 +1536,16 @@ impl MoqMediaContainerProducer {
 impl MoqMediaTrackStreamProducer {
 	/// A watch-only handle to whether this track has subscribers.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		Ok(MoqTrackDemand::new(
 			guard.as_ref().ok_or(MoqError::Closed)?.import.demand(),
 		))
+	}
+
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
 	}
 
 	/// Push raw stream bytes (e.g. Annex-B H.264 from an encoder). The importer frames whole access
@@ -1534,7 +1553,7 @@ impl MoqMediaTrackStreamProducer {
 	/// chunks.
 	pub fn write(&self, payload: Vec<u8>) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.decode(&payload).map_err(|err| MoqError::Codec {
 			reason: format!("decode failed: {err}"),
@@ -1551,7 +1570,7 @@ impl MoqMediaTrackStreamProducer {
 	/// the next keyframe in the stream.
 	pub fn set_enabled(&self, enabled: bool) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.set_enabled(enabled).map_err(|err| MoqError::Codec {
 			reason: format!("set enabled failed: {err}"),
@@ -1565,7 +1584,7 @@ impl MoqMediaTrackStreamProducer {
 	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
@@ -1806,7 +1825,8 @@ mod read_tests {
 	}
 
 	/// A catalog rendition's warmup survives conversion and widens the raw subscription past the
-	/// caller's min and max delay, so a live join reaches back far enough to warm the decoder.
+	/// caller's delay and the headroom to fetch it, so a live join reaches back far enough to warm
+	/// the decoder.
 	#[tokio::test]
 	async fn raw_media_catalog_warmup_widens_the_subscription() {
 		let (_broadcast, track, _reader) = subscribe_warmup().await;
@@ -1814,8 +1834,8 @@ mod read_tests {
 		assert_eq!(
 			subscription.ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(DELAY + WARMUP),
-				max: Some(DELAY + WARMUP),
+				min: None,
+				max: Some(DELAY + Duration::from_millis(500) + WARMUP),
 			})
 			.with_order(moq_net::track::Order::Ascending)]
 		);
@@ -2017,8 +2037,8 @@ impl MoqMediaCatalogConsumer {
 	///
 	/// A zero `delay` reads only the newest catalog, for a reader that applies each on arrival. A
 	/// reader that holds each update until its media reaches the update's timestamp passes its
-	/// playout delay instead, and reads in order every update it may still need: one stays
-	/// deliverable until it falls `delay` behind the live edge.
+	/// playout delay instead, and reads in order every update it may still need: it starts at the
+	/// updates within `delay` of the live edge, and reads every one that lands from then on.
 	///
 	/// Resolves once the publisher confirms the catalog track, so a refused or missing catalog
 	/// fails here rather than on the first `next()`.
@@ -2059,9 +2079,9 @@ impl MoqMediaTrackConsumer {
 	/// Follows the rendition's broadcast reference and track name, so a rendition served by a
 	/// sibling broadcast or under another track name subscribes to the right track.
 	///
-	/// An audio rendition's [`warmup`](MoqAudio::warmup) starts the read that much further back than
-	/// the subscription's min delay, and widens the max delay the publisher serves by as much,
-	/// while the reader still skips at the max delay alone.
+	/// An audio rendition's [`warmup`](MoqAudio::warmup) starts the read that much further back, and
+	/// widens the max delay the publisher serves by as much, while the reader still skips at the max
+	/// delay alone.
 	#[uniffi::constructor]
 	pub async fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
@@ -2079,8 +2099,12 @@ impl MoqMediaTrackConsumer {
 		let media = media_container(container, kind)?;
 		let binding = broadcast.binding(reference.as_deref())?;
 		let options = subscription.unwrap_or_else(crate::consumer::moq_subscription_defaults);
-		let edge = options.delay.min.or(options.delay.max) == Some(std::time::Duration::ZERO);
-		let (subscription, delay) = if options.ranges.is_none() && (!edge || !warmup.is_zero()) {
+		// Oldest first to fill the buffer a stated min plays from, or to drain a history.
+		let ascending = match options.delay.min {
+			Some(min) => !min.is_zero(),
+			None => options.delay.max.is_none(),
+		};
+		let (subscription, delay) = if options.ranges.is_none() && ascending {
 			let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
 			(range.into(), options.delay.into())
 		} else {
@@ -2233,17 +2257,18 @@ mod catalog_tests {
 		assert!(matches!(result, Err(MoqError::NotFound)), "{:?}", result.err());
 	}
 
-	/// Updates that arrive together reach a holding reader in order while it may still play them,
-	/// each with its timestamp; an arrival reader takes only the newest.
+	/// Updates that arrive together all reach a holding reader in order, each with its timestamp,
+	/// however short its delay, since reading what is here waits on nothing; an arrival reader takes
+	/// only the newest.
 	#[tokio::test]
-	async fn a_holding_reader_reads_every_update_within_its_delay() {
+	async fn a_holding_reader_reads_every_update_that_landed_since_it_joined() {
 		use std::time::Duration;
 
 		// A reader `delay` behind the live edge (3s) plays from `3000 - delay`, so it needs the update
 		// in effect there and every later one.
 		for (delay, expected) in [
 			(0, vec![3_000]),
-			(999, vec![2_000, 3_000]),
+			(999, vec![1_000, 2_000, 3_000]),
 			(1_001, vec![1_000, 2_000, 3_000]),
 		] {
 			// A raw broadcast, since an FFI one stamps its own catalog from its clock.
@@ -2377,7 +2402,7 @@ mod timebase_tests {
 					.subscribe(
 						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 							moq_net::track::Start::Live {
-								min: Some(Duration::from_secs(30)),
+								min: None,
 								max: Some(Duration::from_secs(30)),
 							},
 						)]),
@@ -2421,6 +2446,24 @@ mod timebase_tests {
 				"shared={shared}"
 			);
 		}
+	}
+
+	#[test]
+	fn a_closed_timebase_is_refused() {
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let timebase = MoqMediaTimebase::new(broadcast.clone()).unwrap();
+		timebase.close();
+		timebase.close();
+		let init = MoqContainerInit {
+			format: MoqContainerFormat::fmp4(),
+			data: Vec::new(),
+			timebase: Some(timebase),
+		};
+		assert!(matches!(
+			MoqMediaContainerProducer::new(&broadcast, init),
+			Err(MoqError::Closed)
+		));
+		assert!(broadcast.with_state(|state| Ok(state.timebases.is_empty())).unwrap());
 	}
 
 	#[test]

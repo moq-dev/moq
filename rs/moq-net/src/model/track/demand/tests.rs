@@ -59,14 +59,14 @@ fn counted_demand_matches_a_full_fold() {
 		// Some live joins already placed, as a route switch asks them.
 		let mut placed = BTreeMap::new();
 		for (index, range) in (0..).zip(&ranges) {
-			if range.join().is_some() && rng.random_bool(0.5) {
+			if range.is_live() && rng.random_bool(0.5) {
 				placed.insert(index, rng.random_range(0..8));
 			}
 		}
 		let next = Subscription {
 			ranges,
 			feed: rng.random_bool(0.25),
-			history: false,
+			session: false,
 			resume: rng
 				.random_bool(0.5)
 				.then(|| Position::new(rng.random_range(0..8), rng.random_range(1..4))),
@@ -75,7 +75,6 @@ fn counted_demand_matches_a_full_fold() {
 				.random_bool(0.5)
 				.then(|| Position::new(rng.random_range(0..8), rng.random_range(1..4))),
 			asks: Vec::new(),
-			joins: Vec::new(),
 		};
 		match (&mut slots[index], rng.random_range(0..3)) {
 			(slot @ None, _) => *slot = Some((producer.subscribe(next.clone()), next)),
@@ -131,7 +130,7 @@ fn counted_fetches_match_judging_every_range() {
 		Subscription {
 			ranges,
 			feed: rng.random_bool(0.2),
-			history,
+			session: history,
 			placed,
 			..Default::default()
 		}
@@ -174,7 +173,7 @@ fn counted_fetches_match_judging_every_range() {
 				}
 			}
 			let prefs = preferences.read();
-			let expected = prefs.history && prefs.subscription().exact_bounded();
+			let expected = prefs.session && prefs.subscription().exact_bounded();
 			assert_eq!(prefs.fetches(), expected, "seed {seed} step {step}");
 		}
 	}
@@ -284,3 +283,34 @@ fn only_a_widening_change_moves_the_request_time() {
 
 #[cfg(feature = "async")]
 mod fold_model;
+
+/// Every pair of up to two small spans, against the definition read off directly.
+#[test]
+fn narrowing_matches_its_definition() {
+	let span = |start: u64, end: u64| {
+		let range = Range {
+			start: Start::Time(start),
+			end: Some(end),
+			..Default::default()
+		};
+		(range, Some(start))
+	};
+	let spans: Vec<(u64, u64)> = (0..4)
+		.flat_map(|start| (start..4).map(move |end| (start, end)))
+		.collect();
+	for a in &spans {
+		for b in &spans {
+			for next in &spans {
+				let was = [span(a.0, a.1), span(b.0, b.1)];
+				let inside = [a, b].iter().any(|was| was.0 <= next.0 && next.1 <= was.1);
+				assert_eq!(
+					narrows(&was, &[span(next.0, next.1)]),
+					inside,
+					"{next:?} in {a:?}, {b:?}"
+				);
+			}
+		}
+	}
+	let live = (Range::default(), None);
+	assert!(!narrows(&[live], &[span(0, 0)]) && !narrows(&[span(0, 3)], &[live]));
+}

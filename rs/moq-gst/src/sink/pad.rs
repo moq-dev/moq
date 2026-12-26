@@ -939,6 +939,10 @@ impl Pad {
 								gst::warning!(CAT, "dropping frame: timestamp out of range");
 								return Ok(PushOutcome::Dropped);
 							};
+							#[expect(
+								deprecated,
+								reason = "a buffer's group closes when written, since a reader takes it whole and nothing says when the next comes"
+							)]
 							producer.write_frame(Frame::new(ts, &data)).map_err(Into::into)
 						}
 					},
@@ -998,6 +1002,9 @@ impl Pad {
 		} = *publishing;
 		if named {
 			self.names.end(track.name());
+			if let Sink::Media(media) = &track {
+				self.names.end(media.track.demand().name().to_owned());
+			}
 		}
 		let mut text = None;
 		let mut media = None;

@@ -183,7 +183,7 @@ test("fit leaves an edit retuning live ranges one message", async () => {
 	// beside enough time ranges that the fitted set fills its budget.
 	const fresh = (count: number): WireRange[] =>
 		Array.from({ length: count }, (): WireRange => {
-			if (rng.chance(0.05)) return { start: { live: { min: rng.int(0, 64), max: 0 } } };
+			if (rng.chance(0.05)) return { start: { live: { latest: false, max: 0 } } };
 			const start = rng.bits(40);
 			return { start: { time: start }, end: { time: start } };
 		});
@@ -199,7 +199,7 @@ test("fit leaves an edit retuning live ranges one message", async () => {
 				order: rng.chance(0.5) ? "ascending" : "descending",
 			} as const;
 			const join = range.start?.live;
-			const out: WireRange = join ? { ...range, start: { live: { min: join.min, max: 2 ** 52 } } } : range;
+			const out: WireRange = join ? { ...range, start: { live: { ...join, max: 2 ** 52 } } } : range;
 			return withPolicy(out, policy);
 		});
 		const next = [...tuned, ...fresh(share === 1 ? 0 : 5_000)];

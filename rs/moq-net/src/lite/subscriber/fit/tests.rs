@@ -165,9 +165,9 @@ fn an_edit_retuning_every_live_range_fits_one_message() {
 		ranges,
 		order: crate::track::Order::Descending,
 	};
-	let join = |lag: u64| Range {
-		start: Some(Anchor::Live {
-			min: Some(std::time::Duration::from_millis(lag)),
+	let join = |group: u64| Range {
+		start: Some(Anchor::Joined {
+			at: Position::group(group),
 			max: Some(std::time::Duration::ZERO),
 		}),
 		..Range::OPEN
@@ -184,7 +184,7 @@ fn an_edit_retuning_every_live_range_fits_one_message() {
 		let mut live = lite::LiveRanges::new(version, &old);
 		let retuned = old.iter().map(|range| {
 			let mut range = range.with_policy(urgent);
-			if let (true, Some(Anchor::Live { max, .. })) = (widen, &mut range.start) {
+			if let (true, Some(Anchor::Joined { max, .. })) = (widen, &mut range.start) {
 				*max = Some(std::time::Duration::from_millis(u64::MAX - 1));
 			}
 			range

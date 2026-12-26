@@ -1,26 +1,14 @@
-use futures::try_join;
 use tokio::io::AsyncReadExt;
 
 use super::session::Sorter;
 
-pub struct Settings {
-	/// Our control stream, held so it stays open until dropped.
-	send: crate::quic::driver::send::Stream,
-
-	/// The peer's control stream, held so it stays open until dropped.
-	recv: crate::quic::driver::recv::Stream,
-}
+/// Our control stream, held so it stays open until dropped. The [`Sorter`] holds the peer's.
+pub struct Settings(crate::quic::driver::send::Stream);
 
 impl Settings {
-	/// Both control streams, the peer's and ours, which a close must leave open.
-	pub(crate) fn control_ids(&self) -> [crate::quic::driver::stream::Id; 2] {
-		[self.recv.id(), self.send.id()]
-	}
-
-	/// Our control stream, for tests that check the peer never stopped it.
-	#[cfg(test)]
+	/// Our control stream, which a close must leave open.
 	pub(crate) fn control(&self) -> &crate::quic::driver::send::Stream {
-		&self.send
+		&self.0
 	}
 
 	// Establish the H3 connection.
@@ -29,16 +17,15 @@ impl Settings {
 		let send = Self::open(conn);
 
 		// Run both tasks concurrently until one errors or they both complete.
-		let (send, (recv, sorter)) = try_join!(send, recv)?;
-		Ok((Self { send, recv }, sorter))
+		let (send, sorter) = tokio::try_join!(biased; send, recv)?;
+		Ok((Self(send), sorter))
 	}
 
 	/// Find the peer's control stream and read its SETTINGS.
 	///
-	/// The streams that arrive ahead of it stay with the sorter, for the session to take over.
-	async fn accept(
-		conn: &crate::quic::driver::connection::Connection,
-	) -> Result<(crate::quic::driver::recv::Stream, Sorter), super::Error> {
+	/// It stays with the sorter, as do the streams that arrive ahead of it, for the session to
+	/// take over.
+	async fn accept(conn: &crate::quic::driver::connection::Connection) -> Result<Sorter, super::Error> {
 		let mut sorter = Sorter::default();
 		let mut recv = kio::wait(|waiter| sorter.poll_control(conn, waiter)).await?;
 
@@ -54,7 +41,8 @@ impl Settings {
 			return Err(super::HandshakeError::Unsupported.into());
 		}
 
-		Ok((recv, sorter))
+		sorter.keep_control(recv);
+		Ok(sorter)
 	}
 	async fn open(
 		conn: &crate::quic::driver::connection::Connection,

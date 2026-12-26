@@ -2,7 +2,10 @@
 // can't declare a timeline, or drops its timestamps like lite-05/06, delivers frames scale-less,
 // stamped with their group's key.
 // Mirrors rs/moq-net/tests/integration/untimed.rs.
-import { expect, test } from "bun:test";
+
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
@@ -14,6 +17,14 @@ import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { wireOf } from "./wire.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const url = new URL("https://localhost:4443/test");
 

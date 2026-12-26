@@ -19,10 +19,13 @@
 //! when its source track finishes.
 
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 
 use hang::catalog::VideoConfig;
 use moq_mux::container::Container as _;
-use moq_net::track::Position;
+use moq_net::track::{Order, Position, Range, Start, Subscription};
+use moq_net::{Timescale, Timestamp};
 use tokio::sync::broadcast;
 
 use crate::{Error, decoded};
@@ -32,7 +35,7 @@ use crate::{Error, decoded};
 /// An unbounded budget asks for everything the publisher keeps, which a moq-lite-06 hop
 /// delivers from its oldest cached group, so a cold start would decode the whole cache
 /// before reaching the live edge.
-const SUPERSEDED: std::time::Duration = std::time::Duration::from_secs(1);
+const SUPERSEDED: Duration = Duration::from_secs(1);
 
 /// Frames buffered per listener. A rung that falls further behind than this
 /// lags out (skipping to the next group) instead of stalling the other rungs;
@@ -66,7 +69,7 @@ pub(crate) enum Item<T> {
 	End(Option<u64>),
 	/// The source track ended cleanly; no more items follow.
 	Finished,
-	/// The current group will never end: its source read failed, it failed to
+	/// The current group will never end: its source read failed, some of it failed to
 	/// decode, or this listener fell behind and the queue rolled over. Abandon it and pick up at
 	/// the next [`Item::Group`].
 	Lost,
@@ -93,8 +96,13 @@ pub(crate) trait Source: Clone + Send + Sync + 'static {
 		end: Option<moq_net::Timestamp>,
 		sender: &broadcast::Sender<Item<Self::Frame>>,
 	) -> impl Future<Output = Result<(), Error>> + Send;
-	/// Discard the tail of a group the source abandoned before its end.
+	/// Reset after a group that ended before its boundary, discarding what the decoder still
+	/// holds of it. An error means the decoder cannot be reused.
 	fn lost(decoder: &mut Self::Decoder) -> impl Future<Output = Result<(), Error>> + Send;
+	/// Pictures the decoder dropped without failing, counted from open.
+	fn dropped(_decoder: &Self::Decoder) -> u64 {
+		0
+	}
 	fn finish(_decoder: &mut Self::Decoder, _sender: &broadcast::Sender<Item<Self::Frame>>) -> Result<(), Error> {
 		Ok(())
 	}
@@ -107,7 +115,45 @@ pub(crate) struct VideoDecoder {
 	sink: moq_video::decode::Sink,
 	// A decoder can hold cached pictures until a later input or flush.
 	cached: usize,
+	leading: Leading,
 	latest: Option<decoded::Writer>,
+	decoded: crate::active::Decoded,
+}
+
+/// Which decoded H.264 pictures lead their group's keyframe, presenting before it.
+///
+/// The live decoder may still hold the previous GOP they reference, but a fetch decodes the group
+/// alone and may not. Both leave them out, so the group is the same either way. H.264 does not say
+/// which leading pictures decode without that GOP. H.265 does, and its RADL pictures must stay, so
+/// this passes every other codec through.
+pub(crate) struct Leading {
+	h264: bool,
+	/// The group's first picture in decode order, its keyframe.
+	keyframe: Option<moq_net::Timestamp>,
+}
+
+impl Leading {
+	pub(crate) fn new(config: &VideoConfig) -> Self {
+		Self {
+			h264: matches!(config.codec, hang::catalog::VideoCodec::H264(_)),
+			keyframe: None,
+		}
+	}
+
+	/// Start the next group.
+	fn restart(&mut self) {
+		self.keyframe = None;
+	}
+
+	/// Note a picture of the group, in decode order.
+	pub(crate) fn submit(&mut self, timestamp: moq_net::Timestamp) {
+		self.keyframe.get_or_insert(timestamp);
+	}
+
+	/// Whether a decoded picture leads the group.
+	pub(crate) fn contains(&self, timestamp: moq_net::Timestamp) -> bool {
+		self.h264 && self.keyframe.is_some_and(|keyframe| timestamp < keyframe)
+	}
 }
 
 /// How a video feed decodes, and where it leaves the newest picture.
@@ -115,6 +161,7 @@ pub(crate) struct VideoOptions {
 	pub(crate) decoder: moq_video::decode::Config,
 	/// Only once a pull handle was asked for, so a transcoder without one does no slot work.
 	pub(crate) latest: Option<decoded::Writer>,
+	pub(crate) decoded: crate::active::Decoded,
 }
 
 impl Source for VideoConfig {
@@ -132,7 +179,9 @@ impl Source for VideoConfig {
 		Ok(VideoDecoder {
 			sink: moq_video::decode::Sink::open(self, &options.decoder).await?,
 			cached: 0,
+			leading: Leading::new(self),
 			latest: options.latest.clone(),
+			decoded: options.decoded.clone(),
 		})
 	}
 
@@ -149,6 +198,7 @@ impl Source for VideoConfig {
 		sender: &broadcast::Sender<Item<Self::Frame>>,
 	) -> Result<(), Error> {
 		decoder.cached += usize::from(cached);
+		decoder.leading.submit(frame.timestamp);
 		decoder
 			.sink
 			.decode(frame.payload, frame.timestamp, frame.keyframe)
@@ -165,6 +215,7 @@ impl Source for VideoConfig {
 		decoder.sink.flush().await?;
 		pictures(decoder, sender)?;
 		decoder.cached = 0;
+		decoder.leading.restart();
 		Ok(())
 	}
 
@@ -173,7 +224,12 @@ impl Source for VideoConfig {
 		decoder.sink.flush().await?;
 		while decoder.sink.receive()?.is_some() {}
 		decoder.cached = 0;
+		decoder.leading.restart();
 		Ok(())
+	}
+
+	fn dropped(decoder: &Self::Decoder) -> u64 {
+		decoder.sink.lost()
 	}
 }
 
@@ -183,10 +239,13 @@ fn pictures(decoder: &mut VideoDecoder, sender: &broadcast::Sender<Item<Arc<moq_
 		if let Some(latest) = &decoder.latest {
 			latest.write(&frame);
 		}
-		let _ = sender.send(Item::Frame {
-			frame,
-			ready: (decoder.cached == 0).then(kio::clock::now),
-		});
+		decoder.decoded.record(frame.size());
+		if !decoder.leading.contains(frame.timestamp) {
+			let _ = sender.send(Item::Frame {
+				frame,
+				ready: (decoder.cached == 0).then(kio::clock::now),
+			});
+		}
 		decoder.cached = decoder.cached.saturating_sub(1);
 	}
 	Ok(())
@@ -371,48 +430,149 @@ impl Groups {
 			Self::Continuous(reader) => reader.is_skipped(range),
 		}
 	}
+
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+		match self {
+			Self::Independent(reader) => reader.poll_recv_group(waiter),
+			Self::Continuous(reader) => reader.poll_next_group(waiter),
+		}
+	}
+
+	fn timescale(&self) -> Option<Timescale> {
+		match self {
+			Self::Independent(reader) => reader.info().timescale,
+			Self::Continuous(reader) => reader.info().timescale,
+		}
+	}
+
+	fn update(&mut self, start: Start) -> moq_net::Result<()> {
+		match self {
+			Self::Independent(reader) => reader.update(asking(start)),
+			Self::Continuous(reader) => reader.update(asking(start)),
+		}
+	}
+}
+
+/// Every group from `start` on, ascending, since [`decode`] finishes one group before it reads
+/// the next.
+fn asking(start: Start) -> Subscription {
+	Subscription::default().with_ranges([Range::from(start).with_order(Order::Ascending)])
+}
+
+/// How the feed joins at the source's latest group and keeps each later one for [`SUPERSEDED`]:
+/// every rung mirrors each source group as a whole, so a tail dropped because the next group
+/// began costs viewers the entire output group.
+enum Join {
+	/// Asking for the latest group alone.
+	Latest,
+	/// Asking for every group from the one joined, since a budget already reaches back past it
+	/// to groups that a cold start would have to decode before the live edge.
+	Pinned(kio::clock::Instant),
+	/// Asking for every group within [`SUPERSEDED`], which no longer reaches past the join.
+	Budgeted,
+}
+
+/// The groups taken from the source and not decoded yet, which hands over whatever it holds.
+#[derive(Default)]
+struct Backlog(std::collections::VecDeque<moq_net::group::Consumer>);
+
+impl Backlog {
+	/// The next group to decode, after everything here already. With `budgeted`, a decoder that
+	/// fell behind passes over each one superseded for [`SUPERSEDED`], by arrival or by media time.
+	fn poll_next(
+		&mut self,
+		reader: &mut Groups,
+		budgeted: bool,
+		waiter: &kio::Waiter,
+	) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+		let ended = loop {
+			match reader.poll_next(waiter) {
+				Poll::Ready(Ok(Some(group))) => {
+					let at = self.0.partition_point(|held| held.start < group.start);
+					self.0.insert(at, group);
+				}
+				ended => break ended,
+			}
+		};
+		while budgeted && self.superseded(reader.timescale()) {
+			self.0.pop_front();
+		}
+		// An error is read again once what came before it is decoded.
+		match self.0.pop_front() {
+			Some(group) => Poll::Ready(Ok(Some(group))),
+			None => ended,
+		}
+	}
+
+	/// Whether the first group is too old to decode.
+	fn superseded(&self, timescale: Option<Timescale>) -> bool {
+		let (Some(first), Some(next), Some(last)) = (self.0.front(), self.0.get(1), self.0.back()) else {
+			return false;
+		};
+		let time = |key| Timestamp::new(key, timescale?).ok()?.try_into().ok();
+		let behind = (time(last.start).zip(time(first.end().unwrap_or(next.start))))
+			.is_some_and(|(last, reach): (Duration, Duration)| last.saturating_sub(reach) >= SUPERSEDED);
+		behind || next.created().elapsed() >= SUPERSEDED
+	}
+}
+
+impl Join {
+	/// Move the ranges along as `group` is read.
+	fn read(&mut self, group: u64, reader: &mut Groups) -> moq_net::Result<()> {
+		let now = kio::clock::now();
+		match self {
+			Self::Latest => {
+				reader.update(Start::Time(group))?;
+				*self = Self::Pinned(now);
+			}
+			// A group is stale once its successor has been here for the budget, and everything
+			// below the join was superseded by the time it was read.
+			Self::Pinned(joined) if now.saturating_duration_since(*joined) >= SUPERSEDED => {
+				reader.update(Start::Live {
+					min: None,
+					max: Some(SUPERSEDED),
+				})?;
+				*self = Self::Budgeted;
+			}
+			Self::Pinned(_) | Self::Budgeted => {}
+		}
+		Ok(())
+	}
 }
 
 /// Subscribe to the source and decode group for group into the channel.
 async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::Frame>>) -> Result<(), Error> {
 	let container = inner.config.wire()?;
-	let mut decoder = Some(inner.config.open(&inner.decoder).await?);
+	let mut session = Session::Open(inner.config.open(&inner.decoder).await?);
 
-	// Starts at the live edge, and keeps a superseded group for [`SUPERSEDED`]:
-	// every rung mirrors each source group as a whole, so a tail dropped because the
-	// next group began costs viewers the entire output group.
-	// Ascending, since this loop finishes one group before it reads the next.
-	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Live {
-			min: Some(std::time::Duration::ZERO),
-			max: Some(SUPERSEDED),
-		},
-	)
-	.with_order(moq_net::track::Order::Ascending)]);
-	let subscriber = inner.broadcast.track(&inner.name)?.subscribe(subscription).await?;
+	let mut join = Join::Latest;
+	let subscriber = inner
+		.broadcast
+		.track(&inner.name)?
+		.subscribe(asking(Start::LATEST))
+		.await?;
 	let mut subscriber = if S::CONTINUOUS {
 		Groups::Continuous(Box::new(subscriber.ordered()))
 	} else {
 		Groups::Independent(Box::new(subscriber))
 	};
 
+	let mut backlog = Backlog::default();
 	let mut skips = Skips::default();
-	let mut join = None;
+	let mut joined = None;
 	// A skip recording wakes this read, so one landing while the source pauses is named then.
 	// Asked after the read registers, so a skip recorded just before that is seen here instead.
 	while let Some(mut group) = kio::wait(|waiter| {
-		let read = match &mut subscriber {
-			Groups::Independent(reader) => reader.poll_recv_group(waiter),
-			Groups::Continuous(reader) => reader.poll_next_group(waiter),
-		};
+		let read = backlog.poll_next(&mut subscriber, matches!(join, Join::Budgeted), waiter);
 		skips.recheck(&subscriber, sender);
 		read
 	})
 	.await?
 	{
+		join.read(group.start, &mut subscriber)?;
 		// Freeze the source's live edge once. A relay may still be sending the
 		// cached prefix, even across groups, when our first group becomes readable.
-		let edge = *join.get_or_insert_with(|| {
+		let edge = *joined.get_or_insert_with(|| {
 			let local = Position::new(group.start, group.frame_count().saturating_sub(1) as u64);
 			let waiter = &kio::Waiter::noop();
 			let largest = match &mut subscriber {
@@ -420,13 +580,14 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 				Groups::Continuous(reader) => reader.poll_largest(waiter),
 			};
 			match largest {
-				std::task::Poll::Ready(Some(reported)) => reported.max(local),
+				Poll::Ready(Some(reported)) => reported.max(local),
 				_ => local,
 			}
 		});
-		let sink = match &mut decoder {
-			Some(sink) => sink,
-			None => decoder.insert(inner.config.open(&inner.decoder).await?),
+		let (mut decoder, suspect) = match std::mem::replace(&mut session, Session::Closed) {
+			Session::Closed => (inner.config.open(&inner.decoder).await?, false),
+			Session::Open(decoder) => (decoder, false),
+			Session::Suspect(decoder) => (decoder, true),
 		};
 
 		// Sends only fail with zero receivers, which is fine: teardown aborts
@@ -436,23 +597,45 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 
 		// A lost group is never finished short, and every rung hears of it now
 		// rather than at a next group that may never come.
-		let item = match decode_group::<S>(&container, sink, &mut group, edge, &mut skips, &subscriber, sender).await {
-			Ok(true) => Item::End(group.end()),
-			Ok(false) => Item::Lost,
-			// A corrupt packet costs its own group, not every rung's track: each group decodes
-			// from its own keyframe, so the next one starts clean on a fresh decoder. Closed
-			// before that one opens, so a reset never needs a second hardware session.
-			Err(err) => {
-				tracing::warn!(%err, group = group.start, "could not decode a source group");
-				decoder = None;
-				Item::Lost
-			}
+		let outcome = decode_group::<S>(
+			&container,
+			&mut decoder,
+			&mut group,
+			edge,
+			&mut skips,
+			&subscriber,
+			sender,
+		)
+		.await;
+		let item = match outcome {
+			Decoded::Whole => Item::End(group.end()),
+			Decoded::Unfed | Decoded::Cut | Decoded::Failed => Item::Lost,
+		};
+		// A corrupt packet costs its own group, not a new hardware session: each video group
+		// decodes from its own keyframe, so the next one starts clean on the reset decoder. A
+		// decoder let go here closes before the next one opens, so replacing it never needs a
+		// second hardware session.
+		session = match outcome {
+			Decoded::Whole => Session::Open(decoder),
+			// The decoder never saw it, so holds nothing to discard.
+			Decoded::Unfed if suspect => Session::Suspect(decoder),
+			Decoded::Unfed => Session::Open(decoder),
+			// Its reset did not help, such as when the driver lost the session.
+			Decoded::Failed if suspect => Session::Closed,
+			Decoded::Cut | Decoded::Failed => match S::lost(&mut decoder).await {
+				Ok(()) if suspect || matches!(outcome, Decoded::Failed) => Session::Suspect(decoder),
+				Ok(()) => Session::Open(decoder),
+				Err(err) => {
+					tracing::warn!(%err, "could not reset the decoder; reopening it");
+					Session::Closed
+				}
+			},
 		};
 		skips.ended(group.start, &item);
 		let _ = sender.send(item);
 	}
 	skips.recheck(&subscriber, sender);
-	if let Some(decoder) = &mut decoder {
+	if let Session::Open(decoder) | Session::Suspect(decoder) = &mut session {
 		S::finish(decoder, sender)?;
 	}
 	Ok(())
@@ -508,10 +691,30 @@ impl Skips {
 	}
 }
 
-/// Decode one source group into the channel. Returns whether
-/// the group arrived whole; a read that failed loses it, leaving the decoder empty for the next.
-///
-/// An error is the decoder's or the container's, after which the decoder may hold anything.
+/// The decoder between source groups.
+enum Session<D> {
+	/// None: the last one could not be reset, so the next group opens another.
+	Closed,
+	Open(D),
+	/// Reset after failing a group, and yet to decode one whole since. Failing another means
+	/// the reset did not help.
+	Suspect(D),
+}
+
+/// How a source group left the decoder.
+enum Decoded {
+	/// It arrived and decoded whole.
+	Whole,
+	/// It was lost before the decoder took any of it.
+	Unfed,
+	/// It was lost part way, or the decoder dropped some of it without failing, so the decoder may
+	/// hold some of it.
+	Cut,
+	/// The decoder failed on it, and may hold anything.
+	Failed,
+}
+
+/// Decode one source group into the channel.
 async fn decode_group<S: Source>(
 	container: &moq_mux::catalog::hang::Wire,
 	decoder: &mut S::Decoder,
@@ -520,40 +723,66 @@ async fn decode_group<S: Source>(
 	skips: &mut Skips,
 	subscriber: &Groups,
 	sender: &broadcast::Sender<Item<S::Frame>>,
-) -> Result<bool, Error> {
+) -> Decoded {
+	let dropped = S::dropped(decoder);
 	let mut first = true;
-	let complete = loop {
+	loop {
+		let lost = if first { Decoded::Unfed } else { Decoded::Cut };
 		let catching_up = Position::new(group.start, group.index()) <= edge;
 		let read = group.read_frame().await;
 		skips.recheck(subscriber, sender);
 		let wire = match read {
 			Ok(Some(wire)) => wire,
-			Ok(None) => break true,
+			Ok(None) => break,
 			// A failed group read loses that group alone, such as one its
 			// publisher gave up; a failed track ends `recv_group` instead.
 			Err(err) => {
 				tracing::debug!(%err, group = group.start, "lost a source group");
-				break false;
+				return lost;
 			}
 		};
-		for mut frame in container.decode(wire)? {
+		let frames = match container.decode(wire) {
+			Ok(frames) => frames,
+			Err(err) => {
+				tracing::warn!(%err, group = group.start, "could not parse a source group");
+				return lost;
+			}
+		};
+		for mut frame in frames {
 			// Legacy has no keyframe bit. The first picture of a group is always a keyframe.
 			frame.keyframe |= first;
 			first = false;
-			S::decode(decoder, frame, catching_up, sender).await?;
+			if let Err(err) = S::decode(decoder, frame, catching_up, sender).await {
+				tracing::warn!(%err, group = group.start, "could not decode a source group");
+				return Decoded::Failed;
+			}
 		}
-	};
-	if complete {
-		let end = group
-			.end()
-			.zip(group.timescale())
-			.map(|(end, scale)| moq_net::Timestamp::new(end, scale))
-			.transpose()?;
-		S::boundary(decoder, end, sender).await?;
-	} else {
-		S::lost(decoder).await?;
 	}
-	Ok(complete)
+
+	let end = group
+		.end()
+		.zip(group.timescale())
+		.map(|(end, scale)| moq_net::Timestamp::new(end, scale))
+		.transpose();
+	let boundary = match end {
+		Ok(end) => S::boundary(decoder, end, sender).await,
+		Err(err) => Err(err.into()),
+	};
+	if let Err(err) = boundary {
+		tracing::warn!(%err, group = group.start, "could not finish decoding a source group");
+		return Decoded::Failed;
+	}
+	// Asked after the boundary, which a decoder may only report the last pictures at.
+	let dropped = S::dropped(decoder) - dropped;
+	if dropped > 0 {
+		tracing::warn!(
+			dropped,
+			group = group.start,
+			"the decoder dropped pictures of a source group"
+		);
+		return Decoded::Cut;
+	}
+	Decoded::Whole
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
+use str0m::Candidate;
+
 use crate::{Error, Result};
 
 /// An offer's sections the gateway refuses, each answered rejected beside str0m's answer.
@@ -40,38 +42,76 @@ pub struct Offer {
 	pub sdp: str0m::change::SdpOffer,
 	pub refused: Refused,
 	/// The offerer's ICE password, which str0m keeps to itself.
-	pub password: Option<String>,
+	pub password: String,
 }
 
-/// The most audio and video sections an answer may accept. An ingest publishes each as a catalog
-/// rendition, and readers refuse a catalog with more. An egress accepts at most one of each kind.
+/// The most media sections an offer may carry, refused ones included. An ingest publishes each one it
+/// accepts as a catalog rendition, and readers refuse a catalog with more.
 const MAX_SECTIONS: usize = 256;
 
+/// The most distinct ICE candidates a description may carry: RFC 8445 section 6.1.2.5 has an agent
+/// check at most 100 candidate pairs by default, as str0m does, so more could never all be tried.
+const MAX_CANDIDATES: usize = 100;
+
+/// The most `a=candidate:` lines an offer may carry. An offerer that does not bundle repeats its
+/// candidates in each section, so this allows more lines than [`MAX_CANDIDATES`].
+const MAX_CANDIDATE_LINES: usize = 4 * MAX_CANDIDATES;
+
 /// Parse an `application/sdp` body as an offer, setting aside every section that is not
-/// audio or video and any media section `lines` refuses. An offer still left with more than
-/// [`MAX_SECTIONS`] is refused whole.
+/// audio or video and any media section `lines` refuses. An offer with more than [`MAX_SECTIONS`]
+/// or [`MAX_CANDIDATE_LINES`] is refused before anything parses it, and one with more than
+/// [`MAX_CANDIDATES`] or from an ICE-lite agent after. The gateway is one itself, and two could
+/// never connect, since neither starts.
 pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
-	let sections = body.split('\n').filter(|line| line.starts_with("m=")).count();
+	let (mut sections, mut candidates) = (0, 0);
+	for line in body.split('\n') {
+		sections += usize::from(line.starts_with("m="));
+		candidates += usize::from(line.starts_with("a=candidate:"));
+	}
+	if sections > MAX_SECTIONS {
+		return Err(Error::InvalidSdp(format!(
+			"the offer has more than {MAX_SECTIONS} media sections"
+		)));
+	}
+	if candidates > MAX_CANDIDATE_LINES {
+		return Err(Error::InvalidSdp(format!(
+			"the offer has more than {MAX_CANDIDATE_LINES} ICE candidate lines"
+		)));
+	}
 	let (body, refused) = refuse(body, lines)?;
 	let offered = sections.saturating_sub(refused.sections.len());
 	// Nothing left to negotiate, which str0m refuses only once a session is set up.
 	if offered == 0 {
 		return Err(Error::InvalidSdp("the offer has no audio or video section".into()));
 	}
-	if offered > MAX_SECTIONS {
+	let sdp = read_whole(&body, offered).map_err(Error::InvalidSdp)?;
+	if sdp.session.ice_lite() {
+		return Err(Error::InvalidSdp(
+			"the offer is from an ICE-lite agent, as this server is".into(),
+		));
+	}
+	check_candidates((sdp.session.ice_candidates()).chain(sdp.media_lines.iter().flat_map(|m| m.ice_candidates())))?;
+	let password = ice_password(&body)
+		.ok_or_else(|| Error::InvalidSdp("the offer has no ICE credentials".into()))?
+		.to_string();
+	Ok(Offer { sdp, refused, password })
+}
+
+/// Refuse a description with more than [`MAX_CANDIDATES`]. One repeated in several sections
+/// counts once, as str0m adds it once.
+pub(crate) fn check_candidates<'a>(candidates: impl Iterator<Item = &'a Candidate>) -> Result<()> {
+	if candidates.collect::<HashSet<_>>().len() > MAX_CANDIDATES {
 		return Err(Error::InvalidSdp(format!(
-			"the offer has more than {MAX_SECTIONS} audio and video sections"
+			"the description has more than {MAX_CANDIDATES} ICE candidates"
 		)));
 	}
-	let sdp = read_whole(&body, offered).map_err(Error::InvalidSdp)?;
-	let password = ice_password(&body).map(str::to_string);
-	Ok(Offer { sdp, refused, password })
+	Ok(())
 }
 
 /// The ICE password `sdp` gives, resolved as str0m resolves it: from the first section
 /// of the BUNDLE group (any section without one) whose ufrag and password are each its
-/// own or the session's.
-fn ice_password(sdp: &str) -> Option<&str> {
+/// own or the session's, or else the session's.
+pub(crate) fn ice_password(sdp: &str) -> Option<&str> {
 	let (session, sections) = split_sections(sdp, "\n");
 	fn find<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
 		lines.iter().find_map(|line| line.trim_end().strip_prefix(key))
@@ -85,6 +125,7 @@ fn ice_password(sdp: &str) -> Option<&str> {
 			find(section, "a=ice-ufrag:").or(ufrag)?;
 			find(section, "a=ice-pwd:").or(password)
 		})
+		.or_else(|| ufrag.and(password))
 }
 
 /// Parse SDP text that must hold `sections` media sections, read to its end.
@@ -306,13 +347,15 @@ fn refuse(offer: &str, lines: Lines) -> Result<(Cow<'_, str>, Refused)> {
 /// of the media (e.g. video) that WAS negotiated. So we give any such line a
 /// placeholder static payload; the media stays rejected (port 0), so the
 /// placeholder is never used.
+///
+/// str0m also mints a MediaStream per line, so every line is moved to [`STREAM_ID`].
 pub fn render_answer(answer: &str0m::change::SdpAnswer, refused: &Refused) -> String {
 	// SDP uses CRLF line endings (RFC 4566); splitting and rejoining on "\r\n"
 	// round-trips exactly, including the trailing CRLF.
 	let answer = answer
 		.to_sdp_string()
 		.split("\r\n")
-		.map(ensure_media_format)
+		.map(|line| share_stream(line).unwrap_or_else(|| ensure_media_format(line)))
 		.collect::<Vec<Cow<str>>>()
 		.join("\r\n");
 	restore_sections(&candidates_on_accepted(&answer), refused)
@@ -396,6 +439,27 @@ pub fn cap_answer(answer: &str, rate: moq_net::bandwidth::Rate) -> String {
 	out
 }
 
+/// The MediaStream every line we send belongs to. A browser plays audio and video in sync
+/// only within one stream.
+pub const STREAM_ID: &str = "moq";
+
+/// Move a line naming str0m's own MediaStreams to [`STREAM_ID`], keeping its track; `None`
+/// for any other line.
+fn share_stream(line: &str) -> Option<Cow<'_, str>> {
+	const SEMANTIC: &str = "a=msid-semantic: WMS ";
+	if line.starts_with(SEMANTIC) {
+		return Some(Cow::Owned(format!("{SEMANTIC}{STREAM_ID}")));
+	}
+	// `a=msid:<stream> <track>`, or the same as an `a=ssrc:<ssrc>` attribute.
+	let attribute = line.strip_prefix("a=")?;
+	let attribute = attribute.strip_prefix("ssrc:").map_or(Some(attribute), |ssrc| {
+		ssrc.split_once(' ').map(|(_, attribute)| attribute)
+	})?;
+	let (_, track) = attribute.strip_prefix("msid:")?.split_once(' ')?;
+	let prefix = &line[..line.len() - attribute.len()];
+	Some(Cow::Owned(format!("{prefix}msid:{STREAM_ID} {track}")))
+}
+
 /// Give an `m=` line a placeholder format payload when it has none (see
 /// [`render_answer`]); every other line passes through untouched.
 fn ensure_media_format(line: &str) -> Cow<'_, str> {
@@ -429,485 +493,4 @@ pub fn parse_resource_id(path: &str) -> Result<uuid::Uuid> {
 }
 
 #[cfg(test)]
-mod tests {
-	use str0m::Candidate;
-	use str0m::change::SdpAnswer;
-	use str0m::media::{Direction, MediaKind};
-
-	use super::{cap_answer, ensure_media_format, parse_offer, render_answer};
-
-	/// Answer `offer` as the WHIP server does, with one local candidate.
-	fn answer(offer: &str) -> String {
-		let offer = parse_offer(offer, super::Lines::Every).unwrap();
-		let mut rtc = crate::session::rtc_with_codecs(&[str0m::format::Codec::Opus]);
-		let candidate = Candidate::host(([1, 1, 1, 1], 1000).into(), "udp").unwrap();
-		rtc.add_local_candidate(candidate);
-		let answer = rtc.sdp_api().accept_offer(offer.sdp).unwrap();
-		render_answer(&answer, &offer.refused)
-	}
-
-	/// An offer gives the password its offerer signs ICE answers with, even from a refused
-	/// section, and from where str0m takes the transport: the BUNDLE group's first section,
-	/// with the session's lines filling in.
-	#[test]
-	fn an_offer_gives_its_ice_password() {
-		let now = kio::clock::now().into_std();
-		let creds = str0m::IceCreds::new();
-		let mut offerer = crate::session::rtc_config()
-			.set_local_ice_credentials(creds.clone())
-			.build(now);
-		let mut api = offerer.sdp_api();
-		api.add_channel("chat".into());
-		api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-		let (offer, _) = api.apply().unwrap();
-		let offer = parse_offer(&offer.to_sdp_string(), super::Lines::Every).unwrap();
-		assert_eq!(offer.password, Some(creds.pass));
-
-		let password = |sdp: &str| parse_offer(sdp, super::Lines::Every).unwrap().password;
-		let session = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n";
-		let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:111 opus/48000/2\r\na=sendonly\r\na=rtcp-mux\r\na=setup:actpass\r\na=fingerprint:sha-256 00:00\r\n";
-		let inherited = format!("{session}a=ice-pwd:session\r\n{audio}a=mid:0\r\na=ice-ufrag:own\r\n");
-		assert_eq!(password(&inherited).as_deref(), Some("session"));
-		let bundled = format!(
-			"{session}a=group:BUNDLE 1 0\r\n{audio}a=mid:0\r\na=ice-ufrag:a\r\na=ice-pwd:first\r\n{audio}a=mid:1\r\na=ice-ufrag:b\r\na=ice-pwd:bundled\r\n"
-		);
-		assert_eq!(password(&bundled).as_deref(), Some("bundled"));
-	}
-
-	/// An offer has at most as many media sections as a catalog lists renditions, and a data
-	/// channel beside them is not one.
-	#[test]
-	fn an_offer_with_257_media_sections_is_refused() {
-		let limits = include_str!("../../hang/fixtures/catalog-limits.json");
-		assert!(limits.contains(&format!("\"renditions\": {}\n", super::MAX_SECTIONS)));
-
-		let offer = |count: usize| {
-			let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
-			let mut api = rtc.sdp_api();
-			api.add_channel("chat".into());
-			for _ in 0..count {
-				api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-			}
-			let (offer, _) = api.apply().unwrap();
-			parse_offer(&offer.to_sdp_string(), super::Lines::Every)
-		};
-		assert_eq!(offer(256).unwrap().sdp.media_lines.len(), 256);
-		let refused = offer(257).err().unwrap();
-		assert!(matches!(refused, crate::Error::InvalidSdp(_)), "{refused:?}");
-	}
-
-	/// The gateway carries no data channels, so an offered one is answered rejected and
-	/// left out of the BUNDLE group, while the media beside it is accepted, and the
-	/// offerer takes that answer.
-	#[test]
-	fn an_offered_data_channel_is_answered_rejected() {
-		let now = kio::clock::now().into_std();
-		let mut offerer = crate::session::rtc_config().build(now);
-		let mut api = offerer.sdp_api();
-		let audio = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-		api.add_channel("chat".into());
-		let (offer, pending) = api.apply().unwrap();
-		let offer = offer.to_sdp_string();
-		let channel = offer
-			.split("\r\n")
-			.filter_map(|line| line.strip_prefix("a=mid:"))
-			.find(|mid| *mid != audio.to_string())
-			.unwrap();
-		assert!(offer.contains("m=application 9 "), "{offer}");
-
-		let answer = answer(&offer);
-		let audio_at = answer.find("m=audio 9 ").expect("the audio was rejected");
-		let rejected =
-			format!("m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:{channel}\r\n");
-		let channel_at = answer.find(&rejected).expect(&answer);
-		assert!(audio_at < channel_at, "the sections changed order: {answer}");
-		assert!(answer.ends_with(&rejected), "{answer}");
-		assert!(answer.contains(&format!("a=group:BUNDLE {audio}\r\n")), "{answer}");
-
-		let answer = SdpAnswer::from_sdp_string(&answer).unwrap();
-		offerer.sdp_api().accept_answer(pending, answer).unwrap();
-	}
-
-	/// An offer that puts its data channel first gets it answered first, and the
-	/// candidates on the accepted media rather than the rejected line.
-	#[test]
-	fn a_data_channel_offered_first_is_answered_first() {
-		let now = kio::clock::now().into_std();
-		let mut offerer = crate::session::rtc_config().build(now);
-		let mut api = offerer.sdp_api();
-		let audio = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-		let (offer, _) = api.apply().unwrap();
-		let offer = offer.to_sdp_string();
-		let (session, media) = offer.split_at(offer.find("m=audio").unwrap());
-		let session = session.replace(
-			&format!("a=group:BUNDLE {audio}\r\n"),
-			&format!("a=group:BUNDLE dc {audio}\r\n"),
-		);
-		// LF line endings, as some clients send, survive the refusal.
-		let offer = format!(
-			"{session}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:dc\r\n\
-			a=sctp-port:5000\r\n{media}"
-		)
-		.replace("\r\n", "\n");
-
-		let answer = answer(&offer);
-		let sections: Vec<&str> = answer.split("m=").skip(1).collect();
-		assert_eq!(sections.len(), 2, "{answer}");
-		assert_eq!(
-			sections[0],
-			"application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:dc\r\n"
-		);
-		assert!(sections[1].starts_with("audio 9 "), "{answer}");
-		assert!(sections[1].contains("a=candidate:"), "{answer}");
-		assert!(answer.contains(&format!("a=group:BUNDLE {audio}\r\n")), "{answer}");
-	}
-
-	/// A max-bundle offer whose data channel tags the group carries the shared transport
-	/// only there, with its media bundle-only; the media still gets that transport.
-	#[test]
-	fn a_data_channel_tagging_the_bundle_keeps_its_transport() {
-		let now = kio::clock::now().into_std();
-		let mut offerer = crate::session::rtc_config().build(now);
-		offerer.add_local_candidate(Candidate::host(([2, 2, 2, 2], 2000).into(), "udp").unwrap());
-		let mut api = offerer.sdp_api();
-		let audio = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-		let (offer, _) = api.apply().unwrap();
-		let offer = offer.to_sdp_string();
-		let (session, media) = offer.split_at(offer.find("m=audio").unwrap());
-		let session = session.replace(
-			&format!("a=group:BUNDLE {audio}\r\n"),
-			&format!("a=group:BUNDLE dc {audio}\r\n"),
-		);
-		let is_transport = |line: &&str| super::TRANSPORT.iter().any(|a| line.starts_with(a));
-		let transport: String = media.split_inclusive("\r\n").filter(is_transport).collect();
-		assert!(transport.contains("a=candidate:"), "{offer}");
-		let media: String = media
-			.split_inclusive("\r\n")
-			.filter(|line| !is_transport(line))
-			.collect::<String>()
-			.replacen("m=audio 9 ", "m=audio 0 ", 1)
-			+ "a=bundle-only\r\n";
-		let offer = format!(
-			"{session}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:dc\r\n\
-			{transport}\
-			a=sctp-port:5000\r\n{media}"
-		);
-
-		let answer = answer(&offer);
-		let sections: Vec<&str> = answer.split("m=").skip(1).collect();
-		assert!(sections[0].starts_with("application 0 "), "{answer}");
-		assert!(sections[1].starts_with("audio 9 "), "{answer}");
-		assert!(answer.contains(&format!("a=group:BUNDLE {audio}\r\n")), "{answer}");
-	}
-
-	/// A rejected first section, such as audio a broadcast can't egress, leaves the
-	/// answer's candidates to the first accepted one.
-	#[test]
-	fn candidates_skip_a_rejected_first_section() {
-		let now = kio::clock::now().into_std();
-		let mut offerer = crate::session::rtc_config().build(now);
-		let mut api = offerer.sdp_api();
-		api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
-		let video = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-		let (offer, pending) = api.apply().unwrap();
-
-		let offer = parse_offer(&offer.to_sdp_string(), super::Lines::Every).unwrap();
-		let mut rtc = crate::session::rtc_with_codecs(&[str0m::format::Codec::Vp8]);
-		rtc.add_local_candidate(Candidate::host(([1, 1, 1, 1], 1000).into(), "udp").unwrap());
-		let answer = render_answer(&rtc.sdp_api().accept_offer(offer.sdp).unwrap(), &offer.refused);
-
-		let sections: Vec<&str> = answer.split("m=").skip(1).collect();
-		assert!(sections[0].starts_with("audio 0 "), "{answer}");
-		assert!(!sections[0].contains("a=candidate:"), "{answer}");
-		assert!(sections[1].starts_with("video 9 "), "{answer}");
-		assert!(sections[1].contains("a=candidate:"), "{answer}");
-		assert!(answer.contains(&format!("a=group:BUNDLE {video}\r\n")), "{answer}");
-
-		let answer = SdpAnswer::from_sdp_string(&answer).unwrap();
-		offerer.sdp_api().accept_answer(pending, answer).unwrap();
-	}
-
-	/// A play answers the first audio and video line and rejects the rest beside them, so a
-	/// viewer cannot multiply its work, while an ingest keeps every line as a rendition.
-	#[test]
-	fn a_play_answers_one_line_per_kind() {
-		use str0m::format::Codec;
-
-		let now = kio::clock::now().into_std();
-		let mut offerer = crate::session::rtc_config().build(now);
-		let mut api = offerer.sdp_api();
-		let kinds = [
-			MediaKind::Video,
-			MediaKind::Audio,
-			MediaKind::Video,
-			MediaKind::Audio,
-			MediaKind::Video,
-		];
-		let mids: Vec<_> = (kinds.into_iter())
-			.map(|kind| api.add_media(kind, Direction::RecvOnly, None, None, None))
-			.collect();
-		let (offer, pending) = api.apply().unwrap();
-		let offer = offer.to_sdp_string();
-
-		let answer = |lines| {
-			let offer = parse_offer(&offer, lines).unwrap();
-			let mut rtc = crate::session::rtc_with_codecs(&[Codec::Opus, Codec::Vp8]);
-			rtc.add_local_candidate(Candidate::host(([1, 1, 1, 1], 1000).into(), "udp").unwrap());
-			render_answer(&rtc.sdp_api().accept_offer(offer.sdp).unwrap(), &offer.refused)
-		};
-		let ports = |answer: &str| -> Vec<String> {
-			(answer.split("\r\nm=").skip(1))
-				.map(|section| section.split_whitespace().nth(1).unwrap().to_string())
-				.collect()
-		};
-
-		let played = answer(super::Lines::FirstOfKind);
-		assert_eq!(ports(&played), ["9", "9", "0", "0", "0"], "{played}");
-		for (mid, kind) in mids.iter().zip(["video", "audio"].into_iter().cycle()).skip(2) {
-			let rejected = format!("m={kind} 0 UDP/TLS/RTP/SAVPF 0\r\n");
-			let at = played.find(&format!("a=mid:{mid}\r\n")).unwrap();
-			assert!(played[..at].rfind("m=") == played[..at].rfind(&rejected), "{played}");
-		}
-		assert!(
-			played.contains(&format!("a=group:BUNDLE {} {}\r\n", mids[0], mids[1])),
-			"{played}"
-		);
-		let accepted = SdpAnswer::from_sdp_string(&played).unwrap();
-		offerer.sdp_api().accept_answer(pending, accepted).unwrap();
-
-		let ingested = answer(super::Lines::Every);
-		assert_eq!(ports(&ingested), ["9"; 5], "{ingested}");
-	}
-
-	/// A kind the gateway carries no media for is answered rejected at its index, so the answer
-	/// keeps one section per offered one (RFC 3264 section 6) instead of dropping it.
-	#[test]
-	fn an_unknown_kind_is_answered_rejected() {
-		let offer = "v=0\r\n\
-			o=- 1 2 IN IP4 0.0.0.0\r\n\
-			s=-\r\n\
-			t=0 0\r\n\
-			a=group:BUNDLE t a\r\n\
-			m=text 9 UDP/TLS/RTP/SAVPF 98\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:t\r\n\
-			a=rtpmap:98 t140/1000\r\n\
-			a=ice-ufrag:abcd\r\n\
-			a=ice-pwd:abcdefghijklmnopqrstuvwx\r\n\
-			a=setup:actpass\r\n\
-			a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
-			a=rtcp-mux\r\n\
-			m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:a\r\n\
-			a=sendonly\r\n\
-			a=rtcp-mux\r\n\
-			a=rtpmap:111 opus/48000/2\r\n";
-		let answer = answer(offer);
-		let text_at = answer
-			.find("m=text 0 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\na=mid:t\r\na=inactive\r\n")
-			.expect(&answer);
-		let audio_at = answer.find("m=audio 9 ").expect(&answer);
-		assert!(text_at < audio_at, "the sections changed order: {answer}");
-		assert!(answer.contains("a=group:BUNDLE a\r\n"), "{answer}");
-		str0m::change::SdpAnswer::from_sdp_string(&answer).unwrap();
-	}
-
-	/// An offer the answer could not match section for section is refused: one with a section
-	/// str0m stops reading at, whose answer would drop it and the rest, one whose refused
-	/// section has no mid, protocol, or data channel format for its rejected answer to name,
-	/// and one with no audio or video section left to answer.
-	#[test]
-	fn an_offer_the_answer_cannot_match_is_refused() {
-		let session = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n";
-		let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:a\r\na=sendonly\r\na=rtpmap:111 opus/48000/2\r\n";
-		parse_offer(&format!("{session}{audio}"), super::Lines::Every).unwrap();
-		// A WHEP offer's surplus line is refused, so it needs a mid of its own.
-		let second = audio.replace("a=mid:a\r\n", "a=mid:b\r\n");
-		parse_offer(&format!("{session}{audio}{second}"), super::Lines::FirstOfKind).unwrap();
-		let surplus = audio.replace("a=mid:a\r\n", "");
-		assert!(parse_offer(&format!("{session}{audio}{surplus}"), super::Lines::FirstOfKind).is_err());
-		for offer in [
-			session.to_string(),
-			format!("{session}m=text 9 UDP/TLS/RTP/SAVPF 98\r\nc=IN IP4 0.0.0.0\r\na=mid:t\r\n"),
-			format!("{session}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:d\r\n"),
-			format!("{session}{audio}m=video\r\n"),
-			format!("{session}{audio}m=text 9 UDP/TLS/RTP/SAVPF 98\r\nc=IN IP4 0.0.0.0\r\n"),
-			format!("{session}{audio}m=text 9 UDP/TLS/RTP/SAVPF 98\r\nc=IN IP4 0.0.0.0\r\na=mid:\r\n"),
-			format!("{session}{audio}m=text 9\r\nc=IN IP4 0.0.0.0\r\na=mid:t\r\n"),
-			format!("{session}{audio}m=application 9 UDP/DTLS/SCTP\r\nc=IN IP4 0.0.0.0\r\na=mid:d\r\n"),
-		] {
-			assert!(parse_offer(&offer, super::Lines::Every).is_err(), "{offer}");
-		}
-	}
-
-	/// A refused section last in a max-bundle offer, carrying the group's transport and ending
-	/// without a line break, as str0m reads an offer's last line, still lends that transport to
-	/// the media before it, for WHIP and WHEP alike.
-	#[test]
-	fn a_last_refused_section_without_a_line_break_keeps_its_transport() {
-		let offer = "v=0\r\n\
-			o=- 1 2 IN IP4 0.0.0.0\r\n\
-			s=-\r\n\
-			t=0 0\r\n\
-			a=group:BUNDLE a t\r\n\
-			m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:a\r\n\
-			a=sendonly\r\n\
-			a=rtcp-mux\r\n\
-			a=bundle-only\r\n\
-			a=rtpmap:111 opus/48000/2\r\n\
-			m=text 9 UDP/TLS/RTP/SAVPF 98\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:t\r\n\
-			a=rtpmap:98 t140/1000\r\n\
-			a=ice-ufrag:abcd\r\n\
-			a=ice-pwd:abcdefghijklmnopqrstuvwx\r\n\
-			a=setup:actpass\r\n\
-			a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
-			a=end-of-candidates";
-		for lines in [super::Lines::Every, super::Lines::FirstOfKind] {
-			let super::Offer {
-				sdp: parsed, refused, ..
-			} = parse_offer(offer, lines).unwrap();
-			let mut rtc = crate::session::rtc_with_codecs(&[str0m::format::Codec::Opus]);
-			rtc.add_local_candidate(Candidate::host(([1, 1, 1, 1], 1000).into(), "udp").unwrap());
-			let answer = render_answer(&rtc.sdp_api().accept_offer(parsed).unwrap(), &refused);
-			let sections: Vec<&str> = answer.split("m=").skip(1).collect();
-			assert!(sections[0].starts_with("audio 9 "), "{answer}");
-			assert!(sections[1].starts_with("text 0 "), "{answer}");
-		}
-	}
-
-	/// str0m stops reading at a line it cannot parse even inside the last section, so an offer
-	/// whose last section breaks off before its transport is refused rather than set up without it.
-	#[test]
-	fn an_offer_str0m_stops_reading_in_its_last_section_is_refused() {
-		let audio = "v=0\r\n\
-			o=- 1 2 IN IP4 0.0.0.0\r\n\
-			s=-\r\n\
-			t=0 0\r\n\
-			m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:a\r\n\
-			a=sendonly\r\n\
-			a=rtcp-mux\r\n\
-			a=rtpmap:111 opus/48000/2\r\n\
-			a=ice-ufrag:abcd\r\n\
-			a=ice-pwd:abcdefghijklmnopqrstuvwx\r\n\
-			a=setup:actpass\r\n";
-		let fingerprint = "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n";
-		for lines in [super::Lines::Every, super::Lines::FirstOfKind] {
-			// Trailing line breaks lose nothing, and the last line may end the offer without one.
-			parse_offer(&format!("{audio}{fingerprint}\r\n\r\n"), lines).unwrap();
-			parse_offer(&format!("{audio}{}", fingerprint.trim_end()), lines).unwrap();
-			assert!(parse_offer(&format!("{audio}\r\n{fingerprint}"), lines).is_err());
-			// A bare CR ends no line, so str0m drops the fingerprint before it.
-			assert!(parse_offer(&format!("{audio}{}", fingerprint.trim_end_matches('\n')), lines).is_err());
-		}
-	}
-
-	/// An offer of only a data channel has nothing to answer.
-	#[test]
-	fn an_offer_of_only_a_data_channel_has_no_bundle() {
-		let offer = "v=0\r\n\
-			o=- 1 2 IN IP4 0.0.0.0\r\n\
-			s=-\r\n\
-			t=0 0\r\n\
-			a=group:BUNDLE dc\r\n\
-			m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:dc\r\n";
-		let (body, refused) = super::refuse(offer, super::Lines::Every).unwrap();
-		assert_eq!(body, "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n");
-		assert_eq!(refused.sections.len(), 1);
-	}
-
-	/// A body near the request limit of transport lines and data channels stays linear:
-	/// each key and mid is checked against a set decided once, not rescanned per line.
-	#[test]
-	fn a_flood_of_refused_transport_stays_linear() {
-		const LINES: usize = 100_000;
-		let mut offer = String::from("v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE x");
-		for mid in 0..LINES {
-			offer.push_str(&format!(" {mid}"));
-		}
-		offer.push_str("\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:x\r\n");
-		for _ in 0..LINES {
-			offer.push_str("a=ice-ufrag:u\r\n");
-		}
-		for _ in 0..LINES {
-			offer.push_str("a=setup:actpass\r\n");
-		}
-		for n in 0..LINES {
-			offer.push_str(&format!("a=candidate:{n} 1 udp 1 1.1.1.1 1000 typ host\r\n"));
-		}
-		for mid in 0..LINES {
-			offer.push_str(&format!(
-				"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:{mid}\r\n"
-			));
-		}
-
-		// Quadratic work here takes ~10^10 comparisons, past nextest's timeout.
-		let (body, refused) = super::refuse(&offer, super::Lines::Every).unwrap();
-		assert_eq!(refused.sections.len(), LINES + 1);
-		assert_eq!(body.matches("a=ice-ufrag:").count(), 1);
-		assert_eq!(body.matches("a=setup:").count(), 1);
-		assert_eq!(body.matches("a=candidate:").count(), LINES);
-		assert!(!body.contains("a=group:BUNDLE"));
-	}
-
-	#[test]
-	fn a_capped_answer_bounds_each_accepted_media_section() {
-		let answer = "v=0\r\n\
-			o=- 1 2 IN IP4 0.0.0.0\r\n\
-			s=-\r\n\
-			t=0 0\r\n\
-			m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:0\r\n\
-			m=video 0 UDP/TLS/RTP/SAVPF 0\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:1\r\n\
-			m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:2\r\n\
-			m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
-			c=IN IP4 0.0.0.0\r\n\
-			a=mid:3\r\n";
-		let capped = cap_answer(answer, moq_net::bandwidth::Rate::from_kbps(2_500));
-		let sections: Vec<&str> = capped.split("m=").collect();
-		let bounded = "c=IN IP4 0.0.0.0\r\nb=TIAS:2500000\r\na=mid";
-		assert!(!sections[0].contains("b="), "the session section stays unbounded");
-		assert!(sections[1].contains(bounded), "{}", sections[1]);
-		assert!(!sections[2].contains("b="), "a rejected section stays unbounded");
-		assert!(!sections[3].contains("b="), "the rejected data channel stays unbounded");
-		assert!(sections[4].contains(bounded), "{}", sections[4]);
-	}
-
-	#[test]
-	fn rejected_mline_with_no_format_gets_placeholder() {
-		// str0m's malformed rejected audio line.
-		assert_eq!(
-			ensure_media_format("m=audio 0 UDP/TLS/RTP/SAVPF "),
-			"m=audio 0 UDP/TLS/RTP/SAVPF 0"
-		);
-		assert_eq!(
-			ensure_media_format("m=audio 0 UDP/TLS/RTP/SAVPF"),
-			"m=audio 0 UDP/TLS/RTP/SAVPF 0"
-		);
-	}
-
-	#[test]
-	fn well_formed_lines_are_untouched() {
-		let video = "m=video 9 UDP/TLS/RTP/SAVPF 96 97";
-		assert_eq!(ensure_media_format(video), video);
-		let attr = "a=ice-ufrag:abcd";
-		assert_eq!(ensure_media_format(attr), attr);
-	}
-}
+mod test;

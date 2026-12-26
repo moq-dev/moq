@@ -224,10 +224,19 @@ impl Setup {
 	}
 }
 
+/// Resume the paused clock only around real I/O.
+async fn socket_step<T>(future: impl IntoFuture<Output = T>) -> T {
+	kio::clock::host_time();
+	tokio::time::resume();
+	let result = kio::clock::timeout(Duration::from_secs(10), future)
+		.await
+		.expect("socket operation stalled");
+	tokio::time::pause();
+	result
+}
+
 #[tokio::test(start_paused = true)]
 async fn quic_frames_survive_a_shaper_rebind() {
-	use crate::fresh_port::socket_step;
-
 	let at = Duration::from_secs(5);
 	let step = moq_shaper::Step {
 		at,
@@ -263,6 +272,23 @@ async fn quic_frames_survive_a_shaper_rebind() {
 		assert_eq!(socket_step(next_frame(&mut reader)).await, payload);
 	}
 	assert_eq!(setup.verify().unwrap().rebinds, 1);
+}
+
+/// The timestamp the next group of `track` starts at, one millisecond per group.
+fn next_timestamp(track: &moq_net::track::Producer) -> Timestamp {
+	Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap()
+}
+
+/// Publish `payload` as a whole group of one frame.
+fn append(track: &moq_net::track::Producer, payload: impl moq_net::IntoBytes) {
+	let group = track.append_group(Frame::new(next_timestamp(track), payload)).unwrap();
+	group.finish().unwrap();
+}
+
+/// Open a group with a frame of `size` bytes, which the caller writes as far as it likes.
+fn open_frame(track: &moq_net::track::Producer, size: u64) -> moq_net::frame::Producer {
+	let timestamp = next_timestamp(track);
+	track.append_frame(frame::Info { size, timestamp }).unwrap()
 }
 
 /// The next group, which must arrive in time.
@@ -316,13 +342,7 @@ async fn the_less_urgent_partial_frame_gives_way(version: &str, profile: Option<
 	let (high, mut high_sub) = setup.subscribe("high", 100).await;
 
 	// Three quarters of the window, held by a frame that never finishes.
-	let timestamp = Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap();
-	let mut low_frame = low
-		.append_frame(frame::Info {
-			size: WINDOW as u64,
-			timestamp,
-		})
-		.unwrap();
+	let mut low_frame = open_frame(&low, WINDOW as u64);
 	low_frame.write(vec![1u8; WINDOW * 3 / 4]).unwrap();
 
 	// Wait until the receiver holds all of it, so nothing else got there first.
@@ -330,24 +350,12 @@ async fn the_less_urgent_partial_frame_gives_way(version: &str, profile: Option<
 
 	// Half the window, which only fits once the low frame lets go.
 	let payload = Bytes::from(vec![2u8; WINDOW / 2]);
-	let high_group = high
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone(),
-		))
-		.unwrap();
-	high_group.finish().unwrap();
+	append(&high, payload.clone());
 	assert_eq!(next_frame(&mut high_sub).await, payload, "{version}");
 
 	// The session survives, and the low track keeps delivering what fits.
 	drop(low_frame);
-	let group = low
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			&b"after"[..],
-		))
-		.unwrap();
-	group.finish().unwrap();
+	append(&low, &b"after"[..]);
 	assert_eq!(next_frame(&mut low_sub).await, &b"after"[..], "{version}");
 	assert_eq!(setup.conn.stats().credit.evicted, 1, "{version}");
 	let session = web::Session::raw(setup.conn.clone());
@@ -360,16 +368,11 @@ async fn the_less_urgent_partial_frame_gives_way(version: &str, profile: Option<
 }
 
 #[tokio::test]
-async fn lite_partial_frame_gives_way() {
-	the_less_urgent_partial_frame_gives_way("moq-lite-06", None).await;
-}
-
-#[tokio::test]
 async fn ietf_partial_frame_gives_way() {
 	the_less_urgent_partial_frame_gives_way("moq-transport-18", None).await;
 }
 
-/// The same recovery when a slow link with a deep queue sits between them.
+/// The same recovery on moq-lite, with a slow link and a deep queue between them.
 #[tokio::test]
 async fn lite_partial_frame_gives_way_behind_bufferbloat() {
 	the_less_urgent_partial_frame_gives_way("moq-lite-06", Some(bufferbloat(20_000_000))).await;
@@ -392,14 +395,7 @@ async fn bufferbloat_is_not_a_stuck_window() {
 		let payload = payload.clone();
 		tasks.push(tokio::spawn(async move {
 			for _ in 0..ROUNDS {
-				let group = track
-					.append_group(Frame::new(
-						moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1))
-							.unwrap(),
-						payload.clone(),
-					))
-					.unwrap();
-				group.finish().unwrap();
+				append(&track, payload.clone());
 				assert_eq!(next_frame(&mut sub).await, payload);
 			}
 		}));
@@ -485,13 +481,7 @@ async fn lite_frame_of_many_windows_completes() {
 	let (track, mut sub) = setup.subscribe("file", 0).await;
 
 	let payload = Bytes::from((0..4 * SEGMENTED).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone(),
-		))
-		.unwrap();
-	group.finish().unwrap();
+	append(&track, payload.clone());
 
 	assert!(next_frame(&mut sub).await == payload, "the frame arrived corrupted");
 	assert_eq!(setup.conn.stats().credit.evicted, 0);
@@ -505,13 +495,7 @@ async fn lite_frame_past_the_window_gives_way() {
 	let setup = setup("moq-lite-06", transport(WINDOW as u64)).await;
 	let (low, mut low_sub) = setup.subscribe("low", 1).await;
 
-	let timestamp = Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap();
-	let mut low_frame = low
-		.append_frame(frame::Info {
-			size: 2 * WINDOW as u64,
-			timestamp,
-		})
-		.unwrap();
+	let mut low_frame = open_frame(&low, 2 * WINDOW as u64);
 	low_frame.write(vec![1u8; 2 * WINDOW]).unwrap();
 
 	let mut partial = partial_frame(&mut low_sub).await;
@@ -533,13 +517,7 @@ async fn lite_frame_past_the_window_gives_way() {
 	}
 
 	drop(low_frame);
-	let group = low
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			&b"after"[..],
-		))
-		.unwrap();
-	group.finish().unwrap();
+	append(&low, &b"after"[..]);
 	assert_eq!(next_frame(&mut low_sub).await, &b"after"[..]);
 }
 
@@ -554,64 +532,39 @@ struct Reversed {
 	_endpoints: (driver::endpoint::Endpoint, driver::endpoint::Endpoint),
 }
 
-async fn reversed(version: &str) -> Reversed {
-	let _ = rind_rustls::default_provider().install_default();
-	let version: moq_net::Version = version.parse().expect("version");
-	let alpn = version.alpn().as_bytes().to_vec();
-
-	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(["localhost".to_string()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.expect("certificate");
-	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+/// An endpoint with a connection window of [`WINDOW`] serving `alpn`, and its certificate.
+fn serve(alpn: &str) -> (driver::endpoint::Endpoint, rcgen::Certificate) {
+	let (params, key) = crate::support::generate(&["localhost"]);
+	let cert = params.self_signed(&key).expect("cert");
+	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
 	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
 		.with_safe_default_protocol_versions()
 		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
 		.expect("tls");
-	tls.alpn_protocols = vec![alpn.clone()];
+	tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];
 	let mut config = driver::server::Config::new(Arc::new(tls));
 	config.transport = transport(WINDOW as u64);
-	let server = driver::endpoint::Endpoint::new(
+	let endpoint = driver::endpoint::Endpoint::new(
 		driver::endpoint::Config::default().with_server(config),
 		std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
 	)
-	.expect("server endpoint");
+	.expect("endpoint");
+	(endpoint, cert)
+}
+
+async fn reversed(version: &str) -> Reversed {
+	let _ = rind_rustls::default_provider().install_default();
+	let version: moq_net::Version = version.parse().expect("version");
+
+	let (server, _) = serve(version.alpn());
 	let addr = server.local_addr();
 
-	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
-		.with_safe_default_protocol_versions()
-		.unwrap()
-		.dangerous()
-		.with_custom_certificate_verifier(Arc::new(AnyCert))
-		.with_no_client_auth();
-	tls.alpn_protocols = vec![alpn];
-	let client = driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
-		.expect("client endpoint");
-	let (conn, accepted) = tokio::join!(
-		async {
-			client
-				.connect(&driver::client::Config::new(Arc::new(tls)), addr, "localhost")
-				.expect("connect")
-				.await
-				.expect("handshake")
-		},
-		async {
-			server
-				.accept()
-				.await
-				.expect("incoming")
-				.accept()
-				.expect("accept")
-				.await
-				.expect("accept")
-		},
-	);
+	let ((client, conn), accepted) = tokio::join!(dial(version, addr, Default::default()), async {
+		let incoming = server.accept().await.expect("incoming");
+		incoming.accept().expect("accept").await.expect("accept")
+	});
 
 	let publisher = moq_tokio::origin::spawn();
 	let broadcast = publisher
@@ -712,13 +665,7 @@ async fn unidentified_headers_give_way() {
 	let partial = partial_message(0x00, (WINDOW / 2) as u32, WINDOW / 2 - 1);
 	setup.raw(false, vec![partial; 2], 1).await;
 	let (track, mut sub) = setup.subscribe("video", 1).await;
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![3u8; 4096],
-		))
-		.unwrap();
-	group.finish().unwrap();
+	append(&track, vec![3u8; 4096]);
 	assert_eq!(next_frame(&mut sub).await.len(), 4096);
 }
 
@@ -763,13 +710,7 @@ async fn groups_waiting_for_track_info_give_way_first() {
 
 	// Subscription 0: an urgent track's frame, half sent and holding its credit.
 	let (urgent, mut urgent_sub) = setup.subscribe("urgent", 100).await;
-	let timestamp = Timestamp::from_millis(urgent.largest().map_or(0, |largest| largest.group + 1)).unwrap();
-	let mut frame = urgent
-		.append_frame(frame::Info {
-			size: (WINDOW / 2) as u64,
-			timestamp,
-		})
-		.unwrap();
+	let mut frame = open_frame(&urgent, (WINDOW / 2) as u64);
 	frame.write(vec![1u8; WINDOW / 4]).unwrap();
 	let mut partial = partial_frame(&mut urgent_sub).await;
 	read_partial(&mut partial, WINDOW / 4).await;
@@ -890,13 +831,7 @@ async fn partial_control_requests_give_way() {
 	let partial = partial_message(0x01, size as u32, size - 1);
 	setup.raw(true, vec![partial; 5], 2).await;
 	let (track, mut sub) = setup.subscribe("video", 1).await;
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![3u8; 4096],
-		))
-		.unwrap();
-	group.finish().unwrap();
+	append(&track, vec![3u8; 4096]);
 	assert_eq!(next_frame(&mut sub).await.len(), 4096);
 }
 
@@ -910,13 +845,7 @@ async fn the_largest_unit_completes_under_pressure(version: &str) {
 	// Several groups' worth of frames that never finish, opened before and after.
 	let mut partial = Vec::new();
 	let mut open_partial = || {
-		let timestamp = Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap();
-		let mut frame = low
-			.append_frame(frame::Info {
-				size: WINDOW as u64,
-				timestamp,
-			})
-			.unwrap();
+		let mut frame = open_frame(&low, WINDOW as u64);
 		frame.write(vec![1u8; WINDOW / 4]).unwrap();
 		partial.push(frame);
 	};
@@ -925,13 +854,7 @@ async fn the_largest_unit_completes_under_pressure(version: &str) {
 
 	// Room for the stream's headers and nothing else.
 	let payload = Bytes::from(vec![2u8; WINDOW - 64]);
-	let group = high
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone(),
-		))
-		.unwrap();
-	group.finish().unwrap();
+	append(&high, payload.clone());
 	open_partial();
 
 	assert_eq!(next_frame(&mut high_sub).await.len(), payload.len(), "{version}");
@@ -945,6 +868,31 @@ async fn lite_largest_unit_completes_under_pressure() {
 #[tokio::test]
 async fn ietf_largest_unit_completes_under_pressure() {
 	the_largest_unit_completes_under_pressure("moq-transport-18").await;
+}
+
+/// Start the Bun publisher (`test/receive-credit/sender.ts`) dialing `url`, where `trust` is
+/// the certificate to pin or `websocket`.
+fn sender(
+	url: &str,
+	version: moq_net::Version,
+	trust: impl AsRef<std::ffi::OsStr>,
+	window: usize,
+) -> tokio::process::Child {
+	let script =
+		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+			.join("../../test/receive-credit/sender.ts");
+	tokio::process::Command::new("bun")
+		.arg(script)
+		.arg(url)
+		.arg(version.to_string())
+		.arg(trust)
+		.arg(window.to_string())
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.stderr(Stdio::inherit())
+		.kill_on_drop(true)
+		.spawn()
+		.expect("spawn bun")
 }
 
 /// Drive the Bun sender through its commands against a subscriber of `origin` whose
@@ -1006,49 +954,13 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	let version: moq_net::Version = version.parse().expect("version");
 
 	// The sender pins this certificate, so it needs no name or CA.
-	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(["localhost".to_string()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.expect("certificate");
+	let (endpoint, cert) = serve(web::ALPN);
 	let dir = tempfile::tempdir().expect("tempdir");
 	let pem = dir.path().join("cert.pem");
 	std::fs::write(&pem, cert.pem()).expect("write certificate");
-	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
-		.with_safe_default_protocol_versions()
-		.unwrap()
-		.with_no_client_auth()
-		.with_single_cert(vec![cert.der().clone()], key.into())
-		.expect("tls");
-	tls.alpn_protocols = vec![web::ALPN.as_bytes().to_vec()];
-	let mut config = driver::server::Config::new(Arc::new(tls));
-	config.transport = transport(WINDOW as u64);
-	let endpoint = driver::endpoint::Endpoint::new(
-		driver::endpoint::Config::default().with_server(config),
-		std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
-	)
-	.expect("endpoint");
 	let port = endpoint.local_addr().port();
 
-	let script =
-		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-			.join("../../test/receive-credit/sender.ts");
-	let child = tokio::process::Command::new("bun")
-		.arg(script)
-		.arg(format!("https://127.0.0.1:{port}/"))
-		.arg(version.to_string())
-		.arg(&pem)
-		.arg(WINDOW.to_string())
-		.stdin(Stdio::piped())
-		.stdout(Stdio::null())
-		.stderr(Stdio::inherit())
-		.kill_on_drop(true)
-		.spawn()
-		.expect("spawn bun");
+	let child = sender(&format!("https://127.0.0.1:{port}/"), version, &pem, WINDOW);
 
 	let request = kio::clock::timeout(TIMEOUT, async {
 		let incoming = endpoint.accept().await.expect("incoming connection");
@@ -1083,21 +995,7 @@ async fn javascript_partial_frame_gives_way_websocket(version: &str) {
 
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
 	let port = listener.local_addr().expect("addr").port();
-	let script =
-		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-			.join("../../test/receive-credit/sender.ts");
-	let child = tokio::process::Command::new("bun")
-		.arg(script)
-		.arg(format!("http://127.0.0.1:{port}/"))
-		.arg(version.to_string())
-		.arg("websocket")
-		.arg(WINDOW.to_string())
-		.stdin(Stdio::piped())
-		.stdout(Stdio::null())
-		.stderr(Stdio::inherit())
-		.kill_on_drop(true)
-		.spawn()
-		.expect("spawn bun");
+	let child = sender(&format!("http://127.0.0.1:{port}/"), version, "websocket", WINDOW);
 
 	let (socket, _) = kio::clock::timeout(TIMEOUT, listener.accept())
 		.await
@@ -1538,7 +1436,7 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 	// Groups in flight fall behind the live edge, so a zero budget would skip them.
 	let subscription = || {
 		Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: Some(Duration::from_secs(60)),
+			min: None,
 			max: Some(Duration::from_secs(60)),
 		})])
 	};

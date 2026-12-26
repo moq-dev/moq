@@ -1,9 +1,10 @@
 import { type Instant, now } from "@moq/clock";
+import { type Egress, egressOf, type Sending } from "./egress.ts";
 import { fromTransport, StreamCode, streamCode, TooFarBehind, toStreamCode, toTransport } from "./error.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import { Version as Lite, type Version as LiteVersion } from "./lite/version.ts";
-import { lines, type OpenStream, type OpenStreams, type Rank } from "./open.ts";
+import { type Lines, lines, type OpenStream, type OpenStreams, type Rank } from "./open.ts";
 import { decodeError } from "./util/decode_error.ts";
 import { POW32, toBigInt, toNumber, U64 } from "./util/u64.ts";
 import { decodeUtf8 } from "./util/utf8.ts";
@@ -48,6 +49,17 @@ function stopReason(reason: unknown, stream: StreamVersion): unknown {
 	const code =
 		asIetf(stream) === undefined || sharedStreamCode(reason) ? (reason as StreamCode) : StreamCode.Internal;
 	return toTransport(code, "cancel");
+}
+
+// The largest payload copied out of the buffer it arrived in, as Rust's `COPY_WHOLE`. A cached
+// view would keep the whole transport read alive, the other frames' bytes included, while only the
+// frame counts against the cache. It covers a QUIC packet's payload; a larger one is worth the view.
+const COPY_WHOLE = 2 * 1024;
+
+// `view`, copied into a buffer of its own when it is a small part of a larger one.
+function detach(view: Uint8Array): Uint8Array {
+	const small = view.byteLength <= COPY_WHOLE && view.byteLength < view.buffer.byteLength;
+	return small ? new Uint8Array(view) : view;
 }
 
 const MAX_U31 = 2 ** 31 - 1;
@@ -206,12 +218,13 @@ export class Stream {
 			if (pause !== undefined) await pause;
 			const reader =
 				quic.incomingBidirectionalStreams.getReader() as ReadableStreamDefaultReader<WebTransportBidirectionalStream>;
-			const next = await reader.read();
-			reader.releaseLock();
+			const next = await reader.read().finally(() => reader.releaseLock());
 
 			if (next.done) return;
 			const { readable, writable } = next.value;
-			return new Stream({ readable, writable, version });
+			// A fetch is answered on the peer's stream, with as much media as any group.
+			const writer = new Writer(writable, version, egressOf(quic));
+			return new Stream({ writer, reader: new Reader(readable, undefined, version) });
 		}
 	}
 
@@ -303,9 +316,13 @@ export class Reader {
 
 		// Every read of this stream funnels through here, so decoding the peer's reset code
 		// once is enough to keep the raw transport error out of every caller (and every app).
-		const result = await reader.read().catch((err: unknown) => {
-			throw fromTransport(err, { version: asIetf(this.version) });
-		});
+		// An empty chunk is neither data nor the end, so read past it.
+		let result: Awaited<ReturnType<typeof reader.read>>;
+		do {
+			result = await reader.read().catch((err: unknown) => {
+				throw fromTransport(err, { version: asIetf(this.version) });
+			});
+		} while (!result.done && result.value.byteLength === 0);
 
 		if (result.done) {
 			// The transport already finished the stream. Drop the reader so a later stop
@@ -316,10 +333,6 @@ export class Reader {
 				this.#stream = undefined;
 			}
 			return false;
-		}
-
-		if (result.value.byteLength === 0) {
-			throw new Error("unexpected empty chunk");
 		}
 
 		this.#chunks.push(result.value);
@@ -474,7 +487,7 @@ export class Reader {
 			// keep going
 		}
 		this.#join();
-		return this.#slice(this.#buffer.byteLength);
+		return detach(this.#slice(this.#buffer.byteLength));
 	}
 
 	// Reads to the end of the stream, dropping every byte instead of buffering it.
@@ -642,6 +655,11 @@ export class Cursor {
 		return this.#buffer.subarray(start, this.#offset);
 	}
 
+	/** Read a `size`-byte payload to keep, which never pins a larger buffer when small. */
+	payload(size: number): Uint8Array {
+		return detach(this.read(size));
+	}
+
 	string(): string {
 		return decodeUtf8(this.read(this.u53()));
 	}
@@ -736,7 +754,7 @@ const U62 = (c: Cursor) => c.u62();
 const VARINT = (c: Cursor) => c.varint();
 
 // Writer wraps a stream and writes chunks of data
-export class Writer implements OpenStream {
+export class Writer implements OpenStream, Sending {
 	#writer: WritableStreamDefaultWriter<Uint8Array>;
 	#stream: WritableStream<Uint8Array>;
 	#closed?: Promise<void>;
@@ -744,8 +762,6 @@ export class Writer implements OpenStream {
 	/** The bytes handed to the stream so far. */
 	#written = 0;
 	#sendOrder = 0;
-	/** Whether the transport reports acknowledgements, as the session's open streams say. */
-	#acknowledges = false;
 	/** Reset by this side, or failed or stopped by the peer, so never acknowledged. */
 	#aborted = false;
 	/** The bytes every later reset still delivers, once {@link hold} marks them. */
@@ -762,16 +778,22 @@ export class Writer implements OpenStream {
 
 	version: StreamVersion;
 
-	constructor(stream: WritableStream<Uint8Array>, version: StreamVersion) {
+	/** Wrap a send stream, counting what it delivers in its session's `egress`. */
+	constructor(stream: WritableStream<Uint8Array>, version: StreamVersion, egress?: Egress) {
 		this.#stream = stream;
 		this.#scratch = new ArrayBuffer(9);
 		this.#writer = this.#stream.getWriter();
 		this.version = version;
+		egress?.add(this);
 		// The stream ends once it is finished, or with a failure: a reset, a stop, or the session closing.
 		this.#writer.closed.then(
-			() => this.#unlist(),
+			() => {
+				egress?.finish(this);
+				this.#unlist();
+			},
 			(err: unknown) => {
 				this.#aborted = true;
+				egress?.drop(this);
 				// A reset of this side's ends the stream with its own reason, so any other code is the peer's stop.
 				if (err !== this.#reason) this.#stop = streamCode(err);
 				this.#unlist();
@@ -799,16 +821,34 @@ export class Writer implements OpenStream {
 		(this.#stream as SendStream).sendOrder = sendOrder;
 	}
 
+	/** The bytes handed to the stream so far. */
+	get written(): number {
+		return this.#written;
+	}
+
+	/**
+	 * The bytes the peer has acknowledged so far, or undefined when the transport cannot tell:
+	 * `@moq/qmux` and Chromium can, while Firefox rejects `getStats()`.
+	 */
+	async delivered(): Promise<number | undefined> {
+		const stream = this.#stream as Partial<Stats>;
+		try {
+			return (await stream.getStats?.())?.bytesAcknowledged;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
 	 * Whether the peer has acknowledged every byte written so far, or undefined when the
-	 * transport cannot tell, as a browser's WebTransport cannot.
+	 * transport cannot tell.
 	 */
 	async acknowledged(): Promise<boolean | undefined> {
-		if (!this.#acknowledges) return undefined;
 		if (this.#aborted) return false;
 		const written = this.#written;
-		const stats = await (this.#stream as Stats).getStats();
-		return !this.#aborted && stats.bytesAcknowledged >= written;
+		const delivered = await this.delivered();
+		if (this.#aborted) return false;
+		return delivered === undefined ? undefined : delivered >= written;
 	}
 
 	/**
@@ -830,9 +870,9 @@ export class Writer implements OpenStream {
 	 */
 	async heldAcknowledged(): Promise<boolean> {
 		const held = this.#held;
-		if (held === undefined || !this.#acknowledges) return false;
-		const stats = await (this.#stream as Stats).getStats();
-		return stats.bytesAcknowledged >= held;
+		if (held === undefined) return false;
+		const delivered = await this.delivered();
+		return delivered !== undefined && delivered >= held;
 	}
 
 	/**
@@ -853,10 +893,6 @@ export class Writer implements OpenStream {
 			throw new RangeError(`invalid u8: ${v}`);
 		}
 		await this.write(setUint8(this.#scratch, v));
-	}
-
-	async u16(v: number) {
-		await this.write(setUint16(this.#scratch, v));
 	}
 
 	async i32(v: number) {
@@ -983,7 +1019,7 @@ export class Writer implements OpenStream {
 	static async open(quic: WebTransport, options: OpenOptions): Promise<Writer> {
 		const session = lines(quic);
 		const writable = await session.uni.open(options.sendOrder ?? 0);
-		return Writer.#opened(writable, options.version, options.sendOrder ?? 0, session.streams);
+		return Writer.#opened(writable, options.version, options.sendOrder ?? 0, session);
 	}
 
 	/**
@@ -999,7 +1035,7 @@ export class Writer implements OpenStream {
 		const read = typeof rank === "number" ? rank : () => (sendOrder = rank());
 		const writable = await session.uni.open(read, options.cancel);
 		if (!writable) return undefined;
-		const writer = Writer.#opened(writable, options.version, sendOrder, session.streams);
+		const writer = Writer.#opened(writable, options.version, sendOrder, session);
 		if (options.group) {
 			writer.#listed = session.streams;
 			session.streams.add(writer);
@@ -1007,10 +1043,9 @@ export class Writer implements OpenStream {
 		return writer;
 	}
 
-	static #opened(writable: SendStream, version: StreamVersion, sendOrder: number, streams: OpenStreams): Writer {
-		const writer = new Writer(writable, version);
+	static #opened(writable: SendStream, version: StreamVersion, sendOrder: number, session: Lines): Writer {
+		const writer = new Writer(writable, version, session.egress);
 		writer.#sendOrder = sendOrder;
-		writer.#acknowledges = streams.acknowledges;
 		return writer;
 	}
 }
@@ -1019,12 +1054,6 @@ function setUint8(dst: ArrayBuffer, v: number): Uint8Array {
 	const buffer = new Uint8Array(dst, 0, 1);
 	buffer[0] = v;
 	return buffer;
-}
-
-function setUint16(dst: ArrayBuffer, v: number): Uint8Array {
-	const view = new DataView(dst, 0, 2);
-	view.setUint16(0, v);
-	return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 }
 
 function setInt32(dst: ArrayBuffer, v: number): Uint8Array {

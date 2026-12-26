@@ -1,7 +1,16 @@
-import { expect, mock, test } from "bun:test";
-import { Instant, now, origin } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { type Installed, Instant, now } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as MediaClock from "../media-clock.ts";
 import type { FromWorker, ToWorker } from "./capture-worker.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Whether the fake worker claims a native MediaStreamTrackProcessor, how much its source clock
 // advances per frame (WebKit's canvas tracks don't advance at all), and every worker spawned so far.
@@ -45,10 +54,16 @@ class FakeWorker {
 		this.#emit({
 			type: "frame",
 			frame: new FakeVideoFrame(this.#timestamp) as unknown as VideoFrame,
-			at: origin().asUnixMillis() + this.#at + this.#frames * arrivalStep,
+			// biome-ignore lint/style/noRestrictedGlobals: the worker uses the realm's actual time origin.
+			at: performance.timeOrigin + this.#at + this.#frames * arrivalStep,
 		});
 		this.#timestamp += advance;
 		this.#frames += 1;
+	}
+
+	// Move the later arrivals by `ms`.
+	shift(ms: number): void {
+		this.#at += ms;
 	}
 
 	terminate(): void {
@@ -184,6 +199,36 @@ test("falls back to arrival time when the source clock is stuck", async () => {
 	expect((second.value?.timestamp ?? 0) - (first.value?.timestamp ?? 0)).toBe(10_000);
 	expect((third.value?.timestamp ?? 0) - (second.value?.timestamp ?? 0)).toBe(10_000);
 
+	await reader.cancel();
+});
+
+test("a late first frame does not hold the rest late", async () => {
+	supported = true;
+	advance = 33_000;
+	arrivalStep = 33;
+	spawned.length = 0;
+	const reader = TrackProcessor(new FakeTrack() as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	const stamps: number[] = [];
+	const origin = MediaClock.now().asMicros();
+	for (let i = 0; i < 5; i++) {
+		// The first frame waited 20 ms for the page, and only the first.
+		if (i === 1) spawned[0].shift(-20);
+		const { value } = await reader.read();
+		stamps.push((value?.timestamp ?? Number.NaN) - origin);
+	}
+	expect(stamps).toEqual([0, 33_000, 46_000, 79_000, 112_000]);
+	await reader.cancel();
+});
+
+test("frames fed ahead of time keep their spacing", async () => {
+	supported = true;
+	advance = 33_000;
+	arrivalStep = 1;
+	spawned.length = 0;
+	const reader = TrackProcessor(new FakeTrack() as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	const stamps: number[] = [];
+	for (let i = 0; i < 4; i++) stamps.push((await reader.read()).value?.timestamp ?? Number.NaN);
+	expect(stamps.map((stamp) => stamp - stamps[0])).toEqual([0, 33_000, 66_000, 99_000]);
 	await reader.cancel();
 });
 

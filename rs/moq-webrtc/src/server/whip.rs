@@ -13,6 +13,8 @@ use axum::{
 	response::{IntoResponse, Response as HttpResponse},
 	routing::post,
 };
+use std::net::IpAddr;
+
 use str0m::Candidate;
 
 use crate::{Error, Result, ingest::IngestSink, rate, sdp, server::Server, session};
@@ -51,10 +53,20 @@ async fn handle(
 	State(state): State<RouterState>,
 	Path(path): Path<String>,
 	OriginalUri(uri): OriginalUri,
+	remote: super::Remote,
 	headers: HeaderMap,
 	body: Bytes,
 ) -> HttpResponse {
-	match accept_offer(&state, &path, &headers, body).await {
+	// Keep post-stop traffic out of the drain. Recheck after registering so a
+	// racing drain either waits for us or sees a request that cannot publish.
+	if state.ingest.stop.is_stopped() {
+		return StatusCode::SERVICE_UNAVAILABLE.into_response();
+	}
+	let active = state.server.inner.ingests.consume();
+	if state.ingest.stop.is_stopped() {
+		return StatusCode::SERVICE_UNAVAILABLE.into_response();
+	}
+	match accept_offer(&state, &path, super::remote_ip(remote), &headers, body).await {
 		Ok(response) => {
 			let Response {
 				resource_id,
@@ -67,7 +79,8 @@ async fn handle(
 			if let Some(loc) = crate::server::session_location(&uri, &resource_id) {
 				response_headers.insert(header::LOCATION, loc);
 			}
-			tokio::spawn(async move {
+			crate::task::detach(async move {
+				let _active = active;
 				let _ = session.run().await;
 			});
 			(StatusCode::CREATED, response_headers, answer).into_response()
@@ -82,7 +95,13 @@ async fn handle(
 /// Router glue: enforce the WHIP `Content-Type` then hand the raw offer to
 /// [`accept`], using the request path as the (unauthenticated) broadcast name.
 #[cfg(feature = "server")]
-async fn accept_offer(state: &RouterState, path: &str, headers: &HeaderMap, body: Bytes) -> Result<Response> {
+async fn accept_offer(
+	state: &RouterState,
+	path: &str,
+	remote: Option<IpAddr>,
+	headers: &HeaderMap,
+	body: Bytes,
+) -> Result<Response> {
 	if !crate::server::is_sdp(headers) {
 		return Err(Error::InvalidSdp("expected Content-Type: application/sdp".into()));
 	}
@@ -91,6 +110,7 @@ async fn accept_offer(state: &RouterState, path: &str, headers: &HeaderMap, body
 	let mut request = Request::new(&state.publisher, broadcast, offer);
 	request.ingest = state.ingest.clone();
 	request.rate = state.rate.clone();
+	request.remote = remote;
 	accept(&state.server, request).await
 }
 
@@ -118,6 +138,8 @@ pub struct Request<'a> {
 	/// incomplete frames, excluding padding and redundant RTX probes. Clones
 	/// share the cap, with independent credit for each session.
 	pub rate: Option<moq_net::bandwidth::Limit>,
+	/// The address the offer came from, if known.
+	pub(crate) remote: Option<IpAddr>,
 }
 
 impl<'a> Request<'a> {
@@ -130,6 +152,7 @@ impl<'a> Request<'a> {
 			offer,
 			ingest: moq_mux::Ingest::default(),
 			rate: None,
+			remote: None,
 		}
 	}
 }
@@ -168,7 +191,8 @@ impl<'a> Request<'a> {
 /// publisher only as far as that TIAS allows.
 ///
 /// A peer that ends the session with a `DELETE` or DTLS close_notify leaves its finished broadcast up for the
-/// ingest's [linger](moq_mux::Ingest::linger).
+/// ingest's [linger](moq_mux::Ingest::linger). [Stop](moq_mux::Ingest::stop) finishes the
+/// tracks immediately and interrupts any linger.
 pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let Request {
 		publisher,
@@ -176,6 +200,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		offer,
 		ingest,
 		rate,
+		remote,
 	} = request;
 	let sdp::Offer {
 		sdp: offer,
@@ -186,6 +211,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// Create the broadcast hidden up front, so an out-of-scope offer is refused before
 	// any mux work. It announces only once negotiation succeeds (below).
 	// The session's sink holds the route, so it stays announced until the session ends.
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (ingest.live_edges).map(|limit| publisher.clone().with_live_edges(Some(limit)));
+	let publisher = limited.as_ref().unwrap_or(publisher);
 	let route = publisher.route(&broadcast, moq_net::origin::RouteOptions::hidden())?;
 	let sink = Box::new(IngestSink::routed(route.clone(), ingest.catalog())?);
 
@@ -193,9 +221,10 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register(Some(password.clone()), remote)?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config()
+		.set_ice_lite(true)
 		.enable_raw_packets(raw_packets)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
@@ -215,10 +244,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let identity = route.identity();
 
 	let resource_id = sdp::new_resource_id();
-	let socket =
-		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(publisher.stats());
+	let socket = server.socket(inbound, publisher.stats())?;
 	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
-	session.set_peer_password(password);
+	session.set_ice_lite(password);
 	let mut cap = None;
 	if let Some(mut rate) = rate {
 		cap = rate.get();
@@ -238,13 +266,17 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		resource_id: resource_id.clone(),
 		answer,
 		session: crate::server::AcceptedSession {
-			server: server.clone(),
-			resource_id,
-			session: Some(session),
-			registration: Some(registration),
-			cancel: Some(cancel),
-			linger: ingest.linger,
-			role: "whip server",
+			session,
+			registration,
+			cancel,
+			kind: super::Kind::Whip {
+				stop: ingest.stop,
+				linger: ingest.linger,
+			},
+			_resource: super::Resource {
+				server: server.clone(),
+				resource_id,
+			},
 		},
 	})
 }
@@ -254,154 +286,11 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+		Error::SessionLimit => StatusCode::SERVICE_UNAVAILABLE,
 		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }
 
 #[cfg(test)]
-mod tests {
-	use str0m::{
-		format::Codec,
-		media::{Direction, MediaKind},
-	};
-
-	use super::*;
-
-	/// An encoder's offer to send one Opus track.
-	fn offer() -> String {
-		let mut rtc = session::rtc_with_codecs(&[Codec::Opus]);
-		let mut api = rtc.sdp_api();
-		api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-		let (offer, _pending) = api.apply().expect("an offer");
-		offer.to_sdp_string()
-	}
-
-	/// A capped session's answer bounds the encoder at nine tenths of the cap with TIAS, in
-	/// a description str0m still parses, and an uncapped one carries no bandwidth line.
-	#[tokio::test]
-	async fn a_capped_answer_carries_tias() {
-		kio::clock::host_time(); // real sockets
-		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
-			.await
-			.unwrap();
-		let origin = moq_tokio::origin::spawn();
-		let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_mbps(1));
-		let offer = offer();
-		let path = moq_net::Path::from_static("live/capped");
-		let mut capped = Request::new(&origin, path, &offer);
-		capped.rate = Some(moq_net::bandwidth::Limit::new(cap));
-		let capped = accept(&server, capped).await.unwrap();
-		assert!(capped.answer.contains("\r\nb=TIAS:900000\r\n"), "{}", capped.answer);
-		str0m::change::SdpAnswer::from_sdp_string(&capped.answer).expect("str0m parses the capped answer");
-
-		let path = moq_net::Path::from_static("live/uncapped");
-		let uncapped = accept(&server, Request::new(&origin, path, &offer)).await.unwrap();
-		assert!(!uncapped.answer.contains("\r\nb="), "{}", uncapped.answer);
-	}
-
-	/// An advertised address reaches the answer as given, its port included, so a NAT can
-	/// forward another public port to the bound one; a port of 0 takes the bound port.
-	#[tokio::test]
-	async fn an_advertised_candidate_keeps_its_port() {
-		kio::clock::host_time(); // real sockets
-		let config = crate::server::Config {
-			ice_candidates: vec!["203.0.113.1:5000".parse().unwrap(), "[2001:db8::1]:0".parse().unwrap()],
-		};
-		let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
-		let bound = server.local_addr().port();
-		let origin = moq_tokio::origin::spawn();
-		let offer = offer();
-		let path = moq_net::Path::from_static("live/nat");
-		let response = accept(&server, Request::new(&origin, path, &offer)).await.unwrap();
-
-		let hosts: Vec<_> = response
-			.answer
-			.lines()
-			.filter(|line| line.starts_with("a=candidate:"))
-			.map(|line| line.split(' ').skip(4).take(2).collect::<Vec<_>>().join(" "))
-			.collect();
-		assert_eq!(hosts, ["203.0.113.1 5000".to_string(), format!("2001:db8::1 {bound}")]);
-	}
-
-	/// A session that never connects drops its tracks
-	/// unfinished rather than ending them cleanly.
-	#[tokio::test(start_paused = true)]
-	async fn a_session_that_never_connects_drops_its_tracks() {
-		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
-			.await
-			.unwrap();
-		let origin = moq_tokio::origin::spawn();
-		let consumer = origin.consume();
-		let session = accept(
-			&server,
-			Request::new(&origin, moq_net::Path::from_static("live/cam0"), &offer()),
-		)
-		.await
-		.unwrap();
-		let broadcast = consumer.request("live/cam0", None).await.unwrap();
-		let mut catalog = broadcast
-			.track(hang::Catalog::DEFAULT_NAME)
-			.unwrap()
-			.subscribe(None)
-			.await
-			.unwrap();
-
-		let ended = session.run().await;
-		assert!(matches!(ended, Err(crate::Error::IceTimeout)), "{ended:?}");
-		let end = loop {
-			match catalog.recv_group().await {
-				Ok(Some(_)) => continue,
-				end => break end.map(|_| ()),
-			}
-		};
-		assert!(matches!(end, Err(moq_net::Error::Dropped)), "{end:?}");
-	}
-
-	/// An encoder reconnecting to the same broadcast while its stale session is still
-	/// open restarts the broadcast at once: each offer is its own identity, so a fresh
-	/// request reaches the reconnect, while the stale viewer stays on the old one until
-	/// it leaves.
-	#[tokio::test]
-	async fn a_reconnect_replaces_the_stale_session() {
-		kio::clock::host_time(); // real sockets
-		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
-			.await
-			.unwrap();
-		let origin = moq_tokio::origin::spawn();
-		let consumer = origin.consume();
-		let _stale_session = accept(
-			&server,
-			Request::new(&origin, moq_net::Path::from_static("live/cam0"), &offer()),
-		)
-		.await
-		.unwrap();
-		let stale = consumer.request("live/cam0", None).await.unwrap();
-		let mut catalog = stale
-			.track(hang::Catalog::DEFAULT_NAME)
-			.unwrap()
-			.subscribe(None)
-			.await
-			.unwrap();
-
-		let _fresh_session = accept(
-			&server,
-			Request::new(&origin, moq_net::Path::from_static("live/cam0"), &offer()),
-		)
-		.await
-		.unwrap();
-		// The session binds a real UDP socket, so this runs on the wall clock.
-		let stale_viewer = kio::clock::timeout(std::time::Duration::from_millis(200), async {
-			loop {
-				match catalog.recv_group().await {
-					Ok(Some(_)) => continue,
-					other => return other.map(|_| ()),
-				}
-			}
-		})
-		.await;
-		assert!(stale_viewer.is_err(), "the stale viewer ended: {stale_viewer:?}");
-		let fresh = consumer.request("live/cam0", None).await.unwrap();
-		assert!(!fresh.is_clone(&stale), "viewers reach the reconnected session");
-	}
-}
+mod test;

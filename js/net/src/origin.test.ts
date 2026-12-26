@@ -1,12 +1,13 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { getter, Once, race, Signal } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { announcedView } from "./announced.test-util";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { askedFirst } from "./claim.test-util.ts";
 import { defined } from "./defined.test-util.ts";
-import { StreamCode, StreamError } from "./error.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
 import { type Cost, type Incarnation, routeInfo, toHop, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import {
@@ -20,7 +21,7 @@ import {
 	superseded,
 } from "./internal.ts";
 import * as Mint from "./mint.ts";
-import { SessionBroadcast, textFrame } from "./mock.ts";
+import { manual, SessionBroadcast, textFrame } from "./mock.ts";
 import type { Claim, Consumer, Table } from "./origin.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -67,6 +68,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 	test.each([new Error("publisher aborted"), new StreamError(StreamCode.FrameTooLarge)])(
 		`a ${via} group's pending frame read receives its track's abort: %s`,
 		async (cause) => {
+			onTestFinished(new Manual().install().close);
 			const origin = new Producer();
 			const path = Path.from("live");
 			const broadcast = publish(origin, path);
@@ -248,6 +250,7 @@ test("a covering listing shows a broadcast that shadows a broader claim", async 
 });
 
 test("a published broadcast resolves by path", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 
@@ -309,6 +312,7 @@ test("a stale broadcast closing does not unpublish a republished path", async ()
 });
 
 test("a superseded broadcast closes, and its subscribers keep reading", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -522,6 +526,7 @@ test("announced keeps a broader covering route at its prefix", async () => {
 });
 
 test("a local publish shadows a remote entry", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -650,6 +655,7 @@ test("a request closed and retaken in the same tick keeps its answer", async () 
 });
 
 test("disposing the newest remote route promotes the fallback", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("redundant");
@@ -1169,6 +1175,7 @@ test("closing an exact route closes its broadcast", () => {
 });
 
 test("a request prefers a cheaper received route over an announced local broadcast", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1211,6 +1218,7 @@ test("a request prefers a cheaper received route over an announced local broadca
 });
 
 test.each([0n, 1n])("an announced local broadcast shadows a cheaper broader claim of epoch %s", async (epoch) => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1238,6 +1246,7 @@ test.each([0n, 1n])("an announced local broadcast shadows a cheaper broader clai
 });
 
 test("a broader claim shown at a path never supersedes the local broadcast against an exact route", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1320,6 +1329,7 @@ test("the cheapest received route competes with the local broadcast, not the new
 });
 
 test("a handle serves a request under live", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const handle = origin.claim(Path.from("live"));
@@ -1367,6 +1377,7 @@ test("an originated route serves held content a session delivered", async () => 
 });
 
 test("a received route still serves a broadcast a session delivered", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("room");
 	const upstream = new BroadcastProducer();
@@ -1399,6 +1410,7 @@ test("a re-priced route is delivered as an update", async () => {
 });
 
 test("an accepted dynamic broadcast is retired when it closes, and its handle resumes", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const handle = origin.claim(Path.from("live"));
 	const path = Path.from("live/cam");
@@ -1567,6 +1579,7 @@ test("a rejected request is not asked of the same route again", async () => {
 // A relay migration lands the replacement session's route next to the draining one's. Under
 // one identity the request must hand over to it, not drop to nothing while the new session answers.
 test("an outranked route keeps serving until its replacement answers", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("migrating");
@@ -1684,6 +1697,7 @@ test("a request on a replaced identity ends once its source goes", async () => {
 test.each(["remote", "local"] as const)(
 	"a request on a replaced identity fails over to its %s replica",
 	async (kind) => {
+		onTestFinished(new Manual().install().close);
 		const origin = new Producer();
 		const consumer = origin.consume();
 		const path = Path.from("replicated");
@@ -1739,6 +1753,60 @@ test.each(["remote", "local"] as const)(
 		origin.close();
 	},
 );
+
+// A claim filed at nested exact paths shares one server across its filings, so a failover held
+// on one filing keeps the request the claim's handler is asked, though another filing covers it too.
+test("a request on a replaced identity fails over to its exact claim", async () => {
+	onTestFinished(new Manual().install().close);
+	for (const at of ["", "room"]) {
+		const origin = new Producer();
+		const consumer = origin.consume();
+		const path = Path.from("room/a/b");
+		const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
+
+		const primary = new BroadcastProducer();
+		const keepPrimary = primary.consume();
+		const disposePrimary = serve(
+			origin,
+			path,
+			() => keepPrimary.clone(),
+			WireRoute.normalize({ identity: IDENTITY }),
+		);
+		const replica = new BroadcastProducer();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), path])
+			.claim(Path.from(at), { identity: { id: IDENTITY, epoch: 0n }, cost: 5n });
+		let asked = 0;
+		void (async () => {
+			for await (const request of claim.requested()) {
+				asked++;
+				request.serve(replica.consume());
+			}
+		})();
+		const request = consumer.request(path);
+		await settle();
+		const first = request.active.peek();
+		expect(first).toBeDefined();
+
+		const restarted = new BroadcastProducer();
+		const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
+		await settle();
+
+		disposePrimary();
+		await settle();
+		expect({ at, asked, closed: request.closed.peek() }).toEqual({ at, asked: 1, closed: undefined });
+		expect(readsFrom(request.active.peek(), replica)).toBe(true);
+
+		request.close();
+		disposeRestarted();
+		claim.close();
+		keepPrimary.close();
+		primary.close();
+		replica.close();
+		restarted.close();
+		origin.close();
+	}
+});
 
 // A takeover asked while the original source was briefly gone speaks for nobody once it is back:
 // its late refusal leaves the request on that source.
@@ -2869,6 +2937,7 @@ test("broadcast handles carry the path they were created or requested at", async
 });
 
 test("a higher epoch of a dynamic route supersedes a cheaper local broadcast of its identity", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("camera");
 	const identity = Identity.random();
@@ -2891,6 +2960,7 @@ test("a higher epoch of a dynamic route supersedes a cheaper local broadcast of 
 });
 
 test("a higher epoch that is not the best route still supersedes a local broadcast", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("camera");
 	const stale = Identity.random();
@@ -2993,10 +3063,12 @@ test("a broadcast above a request shadows a broader claim, as the root row annou
 	expect(wireOf(reader).advertised.peek()?.get(Path.empty())?.[0]?.route.identity).toBe(broadcast.identity);
 	expect(covering.peek().get(Path.empty())?.identity).toBe(broadcast.identity);
 	await covering.close();
-	const demanded = wireOf(reader).demand(Path.empty());
+	const demanded = wireOf(reader)
+		.demand(Path.empty())
+		.catch((err: unknown) => err);
 	await settle();
 	expect(asked()).toBe(false);
-	await expect(demanded).resolves.toBeUndefined();
+	expect(await demanded).toBeInstanceOf(NotFound);
 	// The broadcast still serves its own path.
 	expect(await wireOf(origin.consume()).demand(Path.from("src"))).toBeDefined();
 	broadcast.close();
@@ -3033,10 +3105,12 @@ for (const superseding of [false, true]) {
 			.claim(Path.from("src"), { identity: { id: identity, epoch: 1n } });
 		const broadcast = origin.route(Path.from("src"), superseding ? { identity: { id: identity, epoch: 2n } } : {});
 		const asked = watchAsked(filed);
-		const demanded = wireOf(origin.consume()).demand(Path.from("src/a/b"));
+		const demanded = wireOf(origin.consume())
+			.demand(Path.from("src/a/b"))
+			.catch((err: unknown) => err);
 		await settle();
 		expect(asked()).toBe(!superseding);
-		if (superseding) await expect(demanded).resolves.toBeUndefined();
+		if (superseding) expect(await demanded).toBeInstanceOf(NotFound);
 		broadcast.close();
 		filed.close();
 		origin.close();
@@ -3048,6 +3122,7 @@ for (const superseding of [false, true]) {
 // resolves to the identity a covering announcement presents for its path, or is refused when that
 // is a broadcast above it.
 test("a request resolves to the identity its covering announcement presents", async () => {
+	onTestFinished(new Manual().install().close);
 	const root = Path.from("a/b/c");
 	const prefixes = [Path.empty(), Path.from("a"), Path.from("a/b"), root];
 	const identities = [Identity.random(), Identity.random()];
@@ -3093,7 +3168,9 @@ test("a request resolves to the identity its covering announcement presents", as
 		const reader = origin.scope(root, Path.Prefixes.all()).consume();
 		const covering = await announcedView(reader, undefined, { covering: true });
 		const presented = covering.peek().get(Path.empty());
-		const demanded = wireOf(reader).demand(Path.empty());
+		const demanded = wireOf(reader)
+			.demand(Path.empty())
+			.catch(() => undefined);
 		await settle();
 		const exact = routes.find((item) => item.depth === 3);
 		const local = await Promise.race([demanded, settle().then(() => "pending" as const)]);
@@ -3510,6 +3587,7 @@ test("a resolution matches its route incarnation", async () => {
 });
 
 test("demand held across an identity change asks again, unless it named the old identity", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("live/cam");
@@ -3560,6 +3638,7 @@ test("a demand refused across an identity change does not lose the carried deman
 });
 
 test("demand held across an identity round trip still asks again", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("live/cam");
 	const handle = origin.claim(Path.from("live"), { identity: { id: IDENTITY, epoch: 0n } });
@@ -3688,6 +3767,7 @@ test.each([
 	["named", IDENTITY],
 	["minted", undefined],
 ])("an identity update from a %s one restarts the claim, while a re-price keeps every handle", async (_, named) => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const prefix = Path.from("live");
 	const path = Path.from("live/cam");
@@ -3824,6 +3904,7 @@ test("an unread resolved request retains its broadcast until its last handle clo
 });
 
 test("an update does not override route selection: another claim at the identity keeps it", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const prefix = Path.from("live");
 	const path = Path.from("live/cam");
@@ -3915,12 +3996,52 @@ test("published names refuse navigation segments", () => {
 			expect(() => origin.route(path, { hidden: true }).broadcast).toThrow();
 			expect(() => origin.claim(path)).toThrow();
 			expect(() => wireOf(origin).receive(path, WireRoute.default)).toThrow();
+			expect(wireOf(origin).accepts(path)).toBe(false);
 		}
 		const scoped = origin.scope(Path.from("room/.."), Path.Prefixes.all());
 		expect(() => scoped.route(Path.from("cam"), { hidden: true }).broadcast).toThrow();
 		for (const path of ["room/.pro/cam", "room/a..b", "room/cam"]) {
 			origin.route(Path.from(path), { hidden: true }).broadcast.close();
 		}
+	} finally {
+		origin.close();
+	}
+});
+
+test("published names refuse control characters", () => {
+	const origin = new Producer();
+	try {
+		for (const char of ["\0", "\n", "\u001f", "\u007f", "\u0080", "\u009f"]) {
+			const path = Path.from(`room/a${char}b`);
+			expect(() => origin.route(path, { hidden: true })).toThrow("control character");
+			expect(() => origin.claim(path)).toThrow("control character");
+			expect(() => wireOf(origin).receive(path, WireRoute.default)).toThrow("control character");
+			expect(wireOf(origin).accepts(path)).toBe(false);
+		}
+		// The characters on either side of each control range, and a format character.
+		for (const char of [" ", "~", "\u00a0", "\u200b"]) {
+			const path = Path.from(`room/a${char}b`);
+			expect(wireOf(origin).accepts(path)).toBe(true);
+			origin.route(path, { hidden: true }).broadcast.close();
+		}
+	} finally {
+		origin.close();
+	}
+});
+
+// A handler answers a request by publishing at its path, which would throw for these.
+test("a peer's request for an unpublishable path never reaches a claim", async () => {
+	const origin = new Producer();
+	try {
+		const claim = origin.claim(Path.from("pool"));
+		const requested = claim.requested().next();
+		for (const path of ["pool/a\nb", "pool/../b", "pool/*"]) {
+			await expect(wireOf(origin.consume()).demand(Path.from(path))).rejects.toMatchObject({
+				code: StreamCode.Unroutable,
+			});
+		}
+		claim.close();
+		expect((await requested).done).toBe(true);
 	} finally {
 		origin.close();
 	}
@@ -4045,15 +4166,14 @@ test("a `*` is refused everywhere a path is named", async () => {
 		expect(() => Path.from("a".repeat(Path.MAX_BYTES + 1))).toThrow("bytes");
 		const rooted = origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), new Path.Prefixes([Path.Prefix.all()]));
 		expect(() => rooted.consume().announced(Path.from("b"))).toThrow("bytes");
-		// A grant the root pushes past them is left out of the listing's watch rather than asked about.
+		// Nor is a grant the root pushes past them.
+		expect(() => origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), Path.Prefixes.parse(["b"]))).toThrow(
+			"bytes",
+		);
+		// A grant ending in an escaped `/`, which a peer's decoder refuses, is left out of the listing's
+		// watch rather than asked about, while its siblings are watched.
 		const interests: string[] = [];
 		const unlisten = wireOf(origin).interests((prefix) => interests.push(prefix));
-		const granted = origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), Path.Prefixes.parse(["b"]));
-		granted.consume().announced().close();
-		await new Promise<void>((resolve) => setImmediate(resolve));
-		expect(interests.filter((prefix) => Path.check(prefix as Path.Valid) !== undefined)).toEqual([]);
-		// So is one ending in an escaped `/`, which a peer's decoder refuses, while its siblings are watched.
-		interests.length = 0;
 		const escaped = origin.scope(Path.empty(), Path.Prefixes.parse(["ok", "bad\\/"]));
 		escaped.consume().announced().close();
 		await new Promise<void>((resolve) => setImmediate(resolve));
@@ -4062,7 +4182,9 @@ test("a `*` is refused everywhere a path is named", async () => {
 		unlisten();
 		// A peer's request for one never reaches a claim covering it.
 		const claim = origin.claim(Path.from("room"));
-		expect(await wireOf(origin.consume()).demand(Path.from("room/cam*1"))).toBeUndefined();
+		await expect(wireOf(origin.consume()).demand(Path.from("room/cam*1"))).rejects.toMatchObject({
+			code: StreamCode.Unroutable,
+		});
 		claim.close();
 	} finally {
 		origin.close();
@@ -4070,6 +4192,7 @@ test("a `*` is refused everywhere a path is named", async () => {
 });
 
 test("a minted lite-07 claim uses a logical front and recovers after unroutable on a table move", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const upstream = new BroadcastProducer();
 	const path = Path.from("room/live");
@@ -4141,4 +4264,1116 @@ test("a minted lite-07 claim uses a logical front and recovers after unroutable 
 	route.close();
 	upstream.close();
 	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_reaches_its_paths_but_nothing_beneath` and
+// `scope_exact_publishes_and_serves_only_its_paths`.
+test("an exact scope reaches its paths but nothing beneath them", async () => {
+	const origin = new Producer();
+	const room = publish(origin, Path.from("tenant/room"));
+	const hidden = publish(origin, Path.from("tenant/room/private"));
+	const lobby = publish(origin, Path.from("tenant/lobby"));
+	const exact = origin.scopeExact(Path.from("tenant"), [Path.from("room")]);
+	await settle();
+
+	expect([...(await announcedView(exact)).peek().keys()]).toEqual([Path.from("room")]);
+	expect([...(await announcedView(exact, Path.empty(), { covering: true })).peek().keys()]).toEqual([
+		Path.from("room"),
+	]);
+	expect([...(await announcedView(exact, Path.from("room/private"), { covering: true })).peek().keys()]).toEqual([]);
+	const wire = wireOf(exact.consume());
+	expect([...(wire.advertised.peek()?.keys() ?? [])]).toEqual([Path.from("room")]);
+	expect(wire.allowed?.toArray().map((prefix) => prefix.text)).toEqual(["room"]);
+	expect(wire.covers(Path.from("room"))).toBe(false);
+
+	const request = exact.consume().request(Path.from("room"));
+	await settle();
+	expect(request.active.peek()).toBeDefined();
+	for (const path of ["room/private", "room/private/x", "lobby"]) {
+		expect(() => exact.consume().request(Path.from(path))).toThrow("outside the origin scope");
+	}
+
+	// Published beneath an exact path, or claimed there, is refused.
+	expect(() => exact.route(Path.from("room/other"), { hidden: true }).broadcast).toThrow("outside the origin scope");
+	expect(() => exact.claim(Path.from("room/other"))).toThrow("outside the origin scope");
+	// A claim of everything is filed at the exact path and serves only it.
+	const claim = exact.claim(Path.empty());
+	await settle();
+	const advertised = wireOf(origin.consume()).advertised.peek() ?? new Map();
+	expect(advertised.get(Path.from("tenant/room"))?.length).toBe(2);
+	const denied = origin.request(Path.from("tenant/room/other"));
+	await settle();
+	expect(denied.active.peek()).toBeUndefined();
+
+	denied.close();
+	claim.close();
+	request.close();
+	room.close();
+	hidden.close();
+	lobby.close();
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_broadcast_lets_paths_beneath_it_fall_through` and
+// `scope_exact_broadcast_lets_nested_exact_paths_fall_through`.
+test("a broadcast from an exact scope lets paths beneath it fall through", async () => {
+	const origin = new Producer();
+	const answer = new BroadcastProducer();
+	const unserve = serve(origin, Path.empty(), () => answer.consume());
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	const route = exact.route(Path.from("room"));
+	const room = route.broadcast;
+	const reads = async (path: string) => (await routed(origin.consume(), Path.from(path))) !== undefined;
+
+	for (const path of ["room/x", "room/a", "room/a/b", "room/a/b/c"])
+		expect([path, await reads(path)]).toEqual([path, true]);
+	expect(wireOf(origin.consume()).local(Path.from("room"))).toBeDefined();
+
+	// Withdrawn and announced again, it still shadows nothing beneath it.
+	route.withdraw();
+	route.announce();
+	expect(await reads("room/y")).toBe(true);
+	room.close();
+
+	// Published again without the limit, it shadows what is beneath it, as any broadcast does.
+	const whole = publish(origin, Path.from("room"));
+	expect(await reads("room/z")).toBe(false);
+	// And back through the exact scope, it no longer does.
+	const again = publish(exact, Path.from("room"));
+	expect(await reads("room/z")).toBe(true);
+
+	again.close();
+	whole.close();
+	unserve();
+	answer.close();
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_broadcast_leaves_a_listing_rooted_beneath_it_to_a_broader_claim`:
+// what is listed or advertised beneath such a broadcast is the claim a request there resolves to.
+test("a reader rooted beneath a broadcast from an exact scope is shown the broader claim", async () => {
+	for (const limited of [true, false]) {
+		const origin = new Producer();
+		const claim = origin.claim(Path.empty());
+		const handle = limited ? origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]) : origin;
+		for (const root of ["room/a", "room/a/b", "room/a/b/c"]) {
+			const rooted = origin.scope(Path.from(root), Path.Prefixes.all());
+			const wire = wireOf(rooted.consume());
+			const early = await announcedView(rooted, Path.empty(), { covering: true });
+			const room = handle.route(Path.from("room"));
+			await settle();
+			const late = await announcedView(rooted, Path.empty(), { covering: true });
+			const expected = [limited ? claim.identity : room.identity];
+			const listed = (view: typeof early) => [...view.peek().values()].map((route) => route.identity);
+			expect([root, limited, listed(early)]).toEqual([root, limited, expected]);
+			expect([root, limited, listed(late)]).toEqual([root, limited, expected]);
+			expect(wire.advertised.peek()?.get(Path.empty())?.[0]?.route.identity).toBe(expected[0]);
+			room.close();
+			await settle();
+		}
+		// At its own path it is still what is listed.
+		const room = handle.route(Path.from("room"));
+		await settle();
+		// Without the claim, nothing is left beneath it.
+		claim.withdraw();
+		await settle();
+		const beneath = origin.scope(Path.from("room/a"), Path.Prefixes.all());
+		const alone = await announcedView(beneath, Path.empty(), { covering: true });
+		expect([limited, alone.peek().size]).toEqual([limited, limited ? 0 : 1]);
+		expect(wireOf(beneath.consume()).advertised.peek()?.size).toBe(limited ? 0 : 1);
+		const at = wireOf(origin.scope(Path.from("room"), Path.Prefixes.all()).consume()).advertised.peek();
+		expect(at?.get(Path.empty())?.[0]?.route.identity).toBe(room.identity);
+		room.close();
+		claim.close();
+		origin.close();
+	}
+});
+
+// Mirrors the Rust `scope_exact_claim_leaves_a_listing_rooted_beneath_it_to_a_broader_claim`.
+test("a reader rooted beneath an exact path is never shown its handle's claim", async () => {
+	for (const broader of [true, false]) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const rooted = origin.scope(Path.from("room/a/x"), Path.Prefixes.all());
+		const early = await announcedView(rooted, Path.empty(), { covering: true });
+		// The newest of two equal claims ranks first, so the broader one is made before the other.
+		const claim = broader ? origin.claim(Path.empty()) : undefined;
+		const own = exact.claim(Path.empty());
+		await settle();
+		const late = await announcedView(rooted, Path.empty(), { covering: true });
+		const expected = claim ? [claim.identity] : [];
+		for (const view of [early, late]) {
+			expect([...view.peek().values()].map((route) => route.identity)).toEqual(expected);
+		}
+		const advertised = wireOf(rooted.consume()).advertised.peek()?.get(Path.empty()) ?? [];
+		expect(advertised.map(({ route }) => route.identity)).toEqual(expected);
+		// At an exact path beneath another, it is the claim filed there that is shown.
+		const at = await announcedView(origin.scope(Path.from("room/a/b"), Path.Prefixes.all()), Path.empty(), {
+			covering: true,
+		});
+		expect(at.peek().size).toBe(1);
+		own.close();
+		claim?.close();
+		origin.close();
+	}
+});
+
+// Wherever a claim from an exact handle is filed, a listing and what a peer is shown present it at
+// the paths a request reaches it at, and nowhere else. Mirrors the Rust
+// `scope_exact_claims_are_listed_where_requests_reach_them`.
+test("a claim from an exact scope is shown where requests reach it", async () => {
+	const lists = [["room"], ["room", "room/a/b"], ["room/a/b"], ["room", "room/a", "room/a/b"]];
+	const roots = ["room", "room/x", "room/a", "room/a/x", "room/a/b", "room/a/b/c"];
+	for (const exact of lists) {
+		for (const prefix of ["", "room", "room/a", "room/a/b"]) {
+			if (!exact.some((path) => Path.hasPrefix(Path.from(prefix), Path.from(path)))) continue;
+			for (const broader of [true, false]) {
+				const origin = new Producer();
+				const broad = broader ? origin.claim(Path.empty()) : undefined;
+				const at = (path: string) => Path.join(Path.from("t"), Path.from(path));
+				const own = origin
+					.scopeExact(
+						Path.from("t"),
+						exact.map((path) => Path.from(path)),
+					)
+					.claim(Path.from(prefix));
+				for (const root of roots) {
+					const serves = exact.includes(root) && Path.hasPrefix(Path.from(prefix), Path.from(root));
+					// The broader claim sits above `t`, so the handle's own always leads where it serves.
+					const expected = serves ? own.identity : broad?.identity;
+					const note = { exact, prefix, broader, root };
+					const reached = wireOf(origin.consume()).routes(at(root));
+					expect({ ...note, reached }).toEqual({ ...note, reached: expected !== undefined });
+
+					const rooted = origin.scope(at(root), Path.Prefixes.all());
+					const view = await announcedView(rooted, Path.empty(), { covering: true });
+					expect({ ...note, listed: view.peek().get(Path.empty())?.identity }).toEqual({
+						...note,
+						listed: expected,
+					});
+					await view.close();
+
+					// A peer asking there, through a handle rooted there, above it, or at the origin's root.
+					for (const above of ["", "t", "t/room", "t/room/a"]) {
+						const asked = Path.stripPrefix(Path.from(above), at(root));
+						if (asked === null) continue;
+						const { advertised, root: from } = wireOf(
+							origin.scope(Path.from(above), Path.Prefixes.all()).consume(),
+						);
+						const told = presented(asked, advertised.peek() ?? new Map(), () => true, { root: from });
+						expect({ ...note, above, told: told.get(Path.empty())?.route.identity }).toEqual({
+							...note,
+							above,
+							told: expected,
+						});
+					}
+				}
+				own.close();
+				broad?.close();
+				origin.close();
+			}
+		}
+	}
+});
+
+// A claim or broadcast from a handle limited to exact paths serves only those, so a reader limited
+// to other exact paths is never shown it: neither a covering listing, made before or after it,
+// nor what a peer is told presents an advertisement that serves nothing the reader may ask for.
+// A broader claim is shown instead. Mirrors the Rust
+// `scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_paths`.
+test("a claim from an exact scope is not shown to a reader limited to other exact paths", async () => {
+	// The handle's exact paths, the prefixes it claims, the reader's paths that the advertisement
+	// serves, and others: beneath the advertisement's own exact path, beside it, beneath it while
+	// sharing one of the handle's exact paths that it does not reach, sharing a deeper one, or
+	// beside it under a name that starts with its own, with a path beneath it so the listing reaches it.
+	const layouts = [
+		{ exact: ["room"], at: ["", "room"], mine: ["room"], other: ["room/y"] },
+		{ exact: ["room/b", "room/c"], at: ["room/b"], mine: ["room/b"], other: ["room/c"] },
+		{ exact: ["room", "x"], at: ["room"], mine: ["room"], other: ["room/y", "x"] },
+		{ exact: ["room", "room/a/b"], at: ["", "room"], mine: ["room/a/b"], other: ["room/y"] },
+		{ exact: ["room", "room/a/b"], at: ["room"], mine: ["room"], other: ["room/a"] },
+		{ exact: ["room/a", "room/ab"], at: ["room/a"], mine: ["room/a"], other: ["room/ab", "room/a/x"] },
+	];
+	for (const { exact, at, mine, other } of layouts) {
+		for (const kind of [...at.map((prefix) => ({ claim: prefix })), { broadcast: exact[0] }]) {
+			for (const [broader, shared, later, prefixed] of [false, true].flatMap((a) =>
+				[false, true].flatMap((b) => [false, true].flatMap((c) => [false, true].map((d) => [a, b, c, d]))),
+			)) {
+				const origin = new Producer();
+				const broad = broader ? origin.claim(Path.empty()) : undefined;
+				// The reader is limited to exact paths, or to the subtrees beneath them.
+				const paths = shared ? mine : other;
+				const reader = prefixed
+					? origin.scope(Path.empty(), Path.Prefixes.parse(paths))
+					: origin.scopeExact(
+							Path.empty(),
+							paths.map((path) => Path.from(path)),
+						);
+				// A broadcast serves only its own path; a claim every exact path beneath it.
+				const beneath = (path: string, prefix: string) => Path.hasPrefix(Path.from(prefix), Path.from(path));
+				const serves = exact
+					.filter((path) => ("claim" in kind ? beneath(path, kind.claim) : path === kind.broadcast))
+					.some((path) => paths.some((asked) => (prefixed ? beneath(path, asked) : path === asked)));
+				const note = { exact, kind, broader, paths, prefixed, later };
+				const advertise = () => {
+					const handle = origin.scopeExact(
+						Path.empty(),
+						exact.map((path) => Path.from(path)),
+					);
+					return "claim" in kind
+						? handle.claim(Path.from(kind.claim))
+						: handle.route(Path.from(kind.broadcast));
+				};
+				let own = later ? undefined : advertise();
+				const views = [Path.empty(), Path.from("room")].map((root) =>
+					announcedView(reader.scope(root, Path.Prefixes.all()), Path.empty(), { covering: true }),
+				);
+				own ??= advertise();
+				const covering = (root: string) => {
+					// A claim made here is filed at every exact path it covers and serves only its own path
+					// at each filing, so its filing at the root takes the root's row only from a reader that
+					// may ask for the root.
+					const alone = "claim" in kind;
+					const asksRoot = paths.some((asked) => (prefixed ? beneath(root, asked) : root === asked));
+					const nested = root !== "" && exact.includes(root) && (!alone || asksRoot);
+					if (nested) return serves ? [own.identity] : broad ? [broad.identity] : [];
+					return [broad?.identity, serves ? own.identity : undefined].filter((id) => id !== undefined).sort();
+				};
+				for (const [index, root] of ["", "room"].entries()) {
+					const view = await views[index];
+					await yieldNow();
+					// A claim filed at nested exact paths presents at each; count who is shown.
+					const listed = [...new Set([...view.peek().values()].map((route) => route.identity))].sort();
+					expect({ ...note, root, listed }).toEqual({ ...note, root, listed: covering(root) });
+					await view.close();
+				}
+
+				const { advertised } = wireOf(reader.consume());
+				const told = [
+					...new Set(
+						[...(advertised.peek() ?? new Map()).values()].flat().map(({ route }) => route.identity),
+					),
+				].sort();
+				expect({ ...note, told }).toEqual({ ...note, told: covering("") });
+
+				own.close();
+				broad?.close();
+				origin.close();
+			}
+		}
+	}
+});
+
+// Over every set of exact paths drawn from one small tree whose near-sibling names sort between a
+// path and its children. Mirrors the Rust `an_exact_filing_finds_the_paths_a_full_scan_does`.
+test("a claim from an exact scope is filed at every exact path it covers", () => {
+	const paths = ["", "a", "a/b", "a/b/c", "a!", "a!/b", "a0", "b", "b/a"].map((path) => Path.from(path));
+	for (let picks = 1; picks < 1 << paths.length; picks++) {
+		const exact = paths.filter((_, i) => picks & (1 << i));
+		for (const prefix of paths) {
+			const covered = exact.filter((path) => Path.hasPrefix(prefix, path));
+			if (covered.length === 0) continue;
+			const origin = new Producer();
+			origin.scopeExact(Path.empty(), exact).claim(prefix);
+			const rows = wireOf(origin.consume()).advertised.peek() ?? new Map();
+			const filed = [...rows].flatMap(([path, claims]) => claims.map(() => path));
+			expect([exact, prefix, filed.sort()]).toEqual([exact, prefix, covered.sort()]);
+			origin.close();
+		}
+	}
+});
+
+// The origin cannot tell a peer's broadcast from its claim, and a broadcast serves nothing deeper.
+// Mirrors the Rust `scope_exact_files_a_peer_announcement_at_its_own_exact_path`.
+test("what a peer announces through an exact scope is filed at its own exact path alone", async () => {
+	for (const peer of [true, false]) {
+		const origin = new Producer();
+		const handle = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const held = peer
+			? wireOf(handle).receive(Path.from("room"), { ...WireRoute.default, hops: [PEER] })
+			: handle.claim(Path.from("room"));
+		await settle();
+		const view = await announcedView(origin.scope(Path.empty(), Path.Prefixes.all()), Path.empty());
+		const listed: string[] = [...view.peek().keys()].sort();
+		expect({ peer, listed }).toEqual({ peer, listed: peer ? ["room"] : ["room", "room/a/b"] });
+		await view.close();
+		held.close();
+		origin.close();
+	}
+});
+
+// The reader reaches `room/a/b` only on the way to `room/a/b/c`, and may not ask for it. Mirrors
+// the Rust `scope_exact_claim_is_not_listed_to_a_reader_that_passes_its_path_by`.
+test("a claim from an exact scope is not shown to a reader that passes its path by", async () => {
+	const origin = new Producer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room/a/b")]).claim(Path.from("room/a/b"));
+	const reader = origin.scopeExact(Path.empty(), [Path.from("room/a"), Path.from("room/a/b/c")]);
+	await settle();
+	const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), { covering: true });
+	expect([...view.peek().keys()]).toEqual([]);
+	expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()]).toEqual([]);
+	await view.close();
+	claim.close();
+	origin.close();
+});
+
+// Each claim's answer is kept for its own row: of four claims from one scope, a reader is shown
+// the two whose paths it may ask for, not the two whose paths it only passes by.
+test("a listing tells claims of one exact scope apart", async () => {
+	const paths = ["room/p0/a", "room/p1/a", "room/p2/a", "room/p3/a"];
+	// Claims made here serve only their own path; a peer's, filed at its own exact path, are kept
+	// per row.
+	for (const peer of [false, true])
+		for (const [mine, shown] of [
+			[
+				["room/p0/a", "room/p1/a/b", "room/p2/a", "room/p3/a/b"],
+				["room/p0/a", "room/p2/a"],
+			],
+			[
+				["room/p0/a/b", "room/p1/a", "room/p2/a/b", "room/p3/a"],
+				["room/p1/a", "room/p3/a"],
+			],
+		]) {
+			const origin = new Producer();
+			const scope = origin.scopeExact(
+				Path.empty(),
+				paths.map((path) => Path.from(path)),
+			);
+			const claims = paths.map((path) =>
+				peer ? wireOf(scope).receive(Path.from(path)) : scope.claim(Path.from(path)),
+			);
+			const reader = origin.scopeExact(
+				Path.empty(),
+				mine.map((path) => Path.from(path)),
+			);
+			await settle();
+			const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), {
+				covering: true,
+			});
+			expect({ peer, shown: [...view.peek().keys()].sort() }).toEqual({
+				peer,
+				shown: shown.map((path) => Path.from(path)),
+			});
+			// A peer's route is never told on to other peers.
+			expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()].sort()).toEqual(
+				peer ? [] : shown.map((path) => Path.from(path)),
+			);
+			await view.close();
+			for (const claim of claims) claim.close();
+			origin.close();
+		}
+});
+
+// A filing that serves only its own path is shown only where the reader may ask for that path,
+// each row once, as Rust's covering cursor shows it.
+test("a listing shows a filing of an exact claim only where it serves the reader", async () => {
+	const cases: [string[], boolean, string[], string[]][] = [
+		[["room/a/b"], false, ["room/a/b"], ["a/b"]],
+		[["room/a/b"], true, ["room/a/b"], ["a/b"]],
+		[["room", "room/a/b/c"], false, ["room"], [""]],
+	];
+	for (const [[mine, prefixed, atRoot, atRoom], at] of cases.flatMap((c) => [
+		[c, ""] as const,
+		[c, "room"] as const,
+	])) {
+		const origin = new Producer();
+		const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.from(at));
+		const reader = prefixed
+			? origin.scope(Path.empty(), Path.Prefixes.parse(mine))
+			: origin.scopeExact(
+					Path.empty(),
+					mine.map((path) => Path.from(path)),
+				);
+		await settle();
+		const note = { at, mine, prefixed };
+		for (const [root, rows] of [
+			["", atRoot],
+			["room", atRoom],
+		] as const) {
+			const view = await announcedView(reader.scope(Path.from(root), Path.Prefixes.all()), Path.empty(), {
+				covering: true,
+			});
+			const shown = [...view.peek().entries()].map(([row, route]) => [row, route.identity]);
+			expect({ ...note, root, shown }).toEqual({
+				...note,
+				root,
+				shown: rows.map((row) => [Path.from(row), claim.identity]),
+			});
+			await view.close();
+		}
+		const told = [...(wireOf(reader.consume()).advertised.peek() ?? new Map()).entries()].map(([row, list]) => [
+			row,
+			list.map(({ route }: { route: { identity: unknown } }) => route.identity),
+		]);
+		expect({ ...note, told }).toEqual({ ...note, told: atRoot.map((row) => [Path.from(row), [claim.identity]]) });
+		claim.close();
+		origin.close();
+	}
+});
+
+// A reader rooted beneath a claim's filings sees the claim once in its root row, through the
+// filing that serves the root, not also through one above it that serves only its own path.
+test("a reader rooted beneath an exact claim sees it once in its root row", async () => {
+	const origin = new Producer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.empty());
+	const reader = origin.scope(Path.from("room/a/b"), Path.Prefixes.all());
+	await settle();
+	const advertised = wireOf(reader.consume()).advertised.peek() ?? new Map();
+	const root = (advertised.get(Path.empty()) ?? []).map(
+		({ route }: { route: { identity: unknown } }) => route.identity,
+	);
+	expect(root).toEqual([claim.identity]);
+	claim.close();
+	origin.close();
+});
+
+// A listing rooted beneath a claim from an exact handle shows it where it serves one of the
+// listed paths there, not where it serves only the root, which the listing may not ask for.
+test("a listing rooted beneath an exact claim shows it where it serves a listed path", async () => {
+	for (const peer of [false, true]) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const id = Identity.random();
+		const handle = peer
+			? wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: id }))
+			: exact.claim(Path.from("room"), { identity: { id, epoch: 0n } });
+		const reader = origin.scopeExact(Path.from("room/a"), [Path.from("b")]);
+		await settle();
+		const shown: Record<string, string[]> = {};
+		for (const [name, at, options] of [
+			["covering", Path.empty(), { covering: true }],
+			["plain", Path.empty(), {}],
+			["exact", Path.from("b"), { exact: true }],
+		] as const) {
+			const view = await announcedView(reader, at, options);
+			shown[name] = [...view.peek().keys()];
+			await view.close();
+		}
+		// A claim made here is also filed at `room/a/b` itself; a peer's only at `room`.
+		const expected = peer
+			? { covering: [Path.empty()], plain: [], exact: [Path.empty()] }
+			: { covering: [Path.from("b")], plain: [Path.from("b")], exact: [Path.from("b")] };
+		expect({ peer, shown }).toEqual({ peer, shown: expected });
+		handle.close();
+		origin.close();
+	}
+});
+
+// A listing of a path beneath a broadcast or claim from a handle limited to that one exact path
+// does not show it: it serves nothing there. One from a prefix scope or the origin itself does.
+test("a listing beneath an exact broadcast does not show it", async () => {
+	for (const kind of ["exact broadcast", "exact claim", "prefix broadcast", "broadcast"] as const) {
+		const origin = new Producer();
+		const handle =
+			kind === "prefix broadcast"
+				? origin.scope(Path.empty(), Path.Prefixes.parse([Path.from("room")]))
+				: kind === "broadcast"
+					? origin
+					: origin.scopeExact(Path.empty(), [Path.from("room")]);
+		const made = kind === "exact claim" ? handle.claim(Path.from("room")) : handle.route(Path.from("room"));
+		await settle();
+		const shown: string[][] = [];
+		for (const options of [{ covering: true }, { exact: true }]) {
+			const view = await announcedView(origin, Path.from("room/a"), options);
+			shown.push([...view.peek().keys()]);
+			await view.close();
+		}
+		const expected = kind.startsWith("exact") ? [] : [Path.from("room")];
+		expect({ kind, shown }).toEqual({ kind, shown: [expected, expected] });
+		made.close();
+		origin.close();
+	}
+});
+
+// The same for a listing opened before the route arrives, and for one rooted beneath it: only a
+// route that serves the listed path shows there.
+test("a listing beneath an exact route does not show it as it arrives", async () => {
+	const results: unknown[] = [];
+	const wanted: unknown[] = [];
+	for (const kind of ["exact broadcast", "exact claim", "broadcast"] as const) {
+		for (const rooted of [false, true]) {
+			const origin = new Producer();
+			const handle = kind === "broadcast" ? origin : origin.scopeExact(Path.empty(), [Path.from("room")]);
+			const lister = rooted ? origin.scope(Path.from("room/private"), Path.Prefixes.all()) : origin;
+			const at = rooted ? Path.empty() : Path.from("room/private");
+			const views = await Promise.all(
+				[{ covering: true }, { exact: true }].map((options) => announcedView(lister, at, options)),
+			);
+			const made = kind === "exact claim" ? handle.claim(Path.from("room")) : handle.route(Path.from("room"));
+			await settle();
+			const shown = views.map((view) => [...view.peek().keys()]);
+			const expected = kind === "broadcast" ? [rooted ? Path.empty() : Path.from("room")] : [];
+			results.push({ kind, rooted, shown });
+			wanted.push({ kind, rooted, shown: [expected, expected] });
+			for (const view of views) await view.close();
+			made.close();
+			origin.close();
+		}
+	}
+	expect(results).toEqual(wanted);
+});
+
+// A claim filed at nested exact paths is one route of its identity, however many filings cover the
+// path: a standby that cycles through the alternates meets it once per round.
+test("a claim filed at nested exact paths is one alternate", () => {
+	for (const at of ["", "room"]) {
+		const origin = new Producer({ standby: true });
+		const id = Identity.random();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from(at), { identity: { id, epoch: 0n } });
+		const routes = hooks.alternateRoutes(origin, Path.from("room/a/b"), id, 0n);
+		expect({ at, routes: routes.length }).toEqual({ at, routes: 1 });
+		claim.close();
+		origin.close();
+	}
+});
+
+// A claim filed at each nested exact path is shown at the filing a reader may ask for, not at
+// one whose path it only passes by.
+test("a listing tells filings of one claim from an exact scope apart", async () => {
+	const origin = new Producer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.from("room"));
+	const reader = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b/c")]);
+	await settle();
+	const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), { covering: true });
+	expect([...view.peek().keys()]).toEqual([Path.from("room")]);
+	expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()]).toEqual([Path.from("room")]);
+	await view.close();
+	claim.close();
+	origin.close();
+});
+
+// Nothing covers the root, so what lies beneath it is all a listing made then shows.
+test("a listing rooted beneath only a broadcast from an exact scope shows what lies beneath its root", async () => {
+	const origin = new Producer();
+	const room = origin.scopeExact(Path.empty(), [Path.from("room")]).route(Path.from("room"));
+	const cam = publish(origin, Path.from("room/a/cam"));
+	await settle();
+	const view = await announcedView(origin.scope(Path.from("room/a"), Path.Prefixes.all()), Path.empty(), {
+		covering: true,
+	});
+	expect([...view.peek().keys()]).toEqual([Path.from("cam")]);
+	cam.close();
+	room.close();
+	origin.close();
+});
+
+// Mirrors the Rust `falls_through` integration tests, on the side a session serves a peer from.
+test("a peer reads past a broadcast from an exact scope through a broader claim", async () => {
+	const origin = new Producer();
+	const answer = new BroadcastProducer();
+	const claim = origin.claim(Path.empty());
+	void (async () => {
+		for await (const request of claim.requested()) request.serve(answer.consume());
+	})();
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	const room = publish(exact, Path.from("room"));
+	const wire = wireOf(origin.consume());
+
+	expect(wire.local(Path.from("room"))).toBeDefined();
+	for (const path of ["room/x", "room/a/b"]) expect(await wire.demand(Path.from(path))).toBeDefined();
+
+	room.close();
+	claim.close();
+	answer.close();
+	origin.close();
+});
+
+// A claim filed at nested exact paths answers for each request from the deepest filing covering it,
+// so a refusal there reaches the requester, in whatever order the paths were named.
+test("a refusal at a nested exact path ends its request", async () => {
+	for (const paths of [
+		["room", "room/a/b"],
+		["room/a/b", "room"],
+	]) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(
+			Path.empty(),
+			paths.map((path) => Path.from(path)),
+		);
+		const claim = exact.claim(Path.empty());
+		const refusal = new Error("refused");
+		void (async () => {
+			for await (const request of claim.requested()) request.reject(refusal);
+		})();
+		for (const path of ["room/a/b", "room"]) {
+			const request = origin.request(Path.from(path));
+			const closed = await Promise.race([request.closed, settle().then(() => "waiting")]);
+			expect([paths, path, closed]).toEqual([paths, path, refusal]);
+			request.close();
+		}
+		claim.close();
+		origin.close();
+	}
+});
+
+// As in Rust, where `scope_exact` returns `BoundsExceeded`: the wire counts an escaped `/` too.
+test("an exact scope refuses a path past the wire limits", () => {
+	const origin = new Producer();
+	const deep = (count: number) => Path.from(new Array(count).fill("a").join("/"));
+	const escaped = `${new Array(16).fill("a\\/b").join("/")}/c` as Path.Valid;
+	origin.scopeExact(Path.empty(), [deep(32)]);
+	for (const path of [`${deep(32)}/a` as Path.Valid, escaped]) {
+		expect(() => origin.scopeExact(Path.empty(), [path])).toThrow("exceeds 32 parts");
+	}
+	expect(() => origin.scopeExact(Path.from("t"), [deep(32)])).toThrow("exceeds 32 parts");
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_only_narrows`.
+test("an exact scope only narrows", () => {
+	const origin = new Producer();
+	const reaches = (producer: Producer, path: string) => {
+		try {
+			producer.consume().request(Path.from(path)).close();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	expect(reaches(exact, "room")).toBe(true);
+	expect(reaches(exact, "room/a/b")).toBe(true);
+	for (const path of ["room/a", "room/a/b/c", "room/x", "lobby"]) expect(reaches(exact, path)).toBe(false);
+
+	// A prefix scope keeps the exact paths within it.
+	const inner = exact.scope(Path.from("room/a"), Path.Prefixes.all());
+	expect(reaches(inner, "b")).toBe(true);
+	expect(reaches(inner, "")).toBe(false);
+	expect(reaches(inner, "c")).toBe(false);
+	expect(reaches(exact.scope(Path.empty(), Path.Prefixes.all()), "room/a")).toBe(false);
+	expect(() => exact.scope(Path.from("room/x"), Path.Prefixes.all())).toThrow("do not overlap");
+
+	// Another exact scope keeps the paths in both.
+	const narrower = exact.scopeExact(Path.empty(), [Path.from("room"), Path.from("lobby")]);
+	expect(reaches(narrower, "room")).toBe(true);
+	expect(reaches(narrower, "room/a/b")).toBe(false);
+	expect(reaches(narrower, "lobby")).toBe(false);
+	expect(() => exact.scopeExact(Path.empty(), [Path.from("room/a")])).toThrow("do not overlap");
+	expect(() => origin.scopeExact(Path.empty(), [])).toThrow("do not overlap");
+	const prefixed = origin.scope(Path.empty(), Path.Prefixes.parse(["room"]));
+	expect(() => prefixed.scopeExact(Path.empty(), [Path.from("lobby")])).toThrow("do not overlap");
+	const rooted = prefixed.scopeExact(Path.from("room"), [Path.empty(), Path.from("a")]);
+	expect(reaches(rooted, "")).toBe(true);
+	expect(reaches(rooted, "a")).toBe(true);
+	expect(reaches(rooted, "b")).toBe(false);
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one`.
+test("an exact scope files a claim between nested paths at the deeper one", async () => {
+	const origin = new Producer();
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	const claim = exact.claim(Path.from("room/a"));
+	await settle();
+	expect([...(wireOf(origin.consume()).advertised.peek()?.keys() ?? [])]).toEqual([Path.from("room/a/b")]);
+	const room = exact.claim(Path.from("room"));
+	await settle();
+	expect([...(wireOf(origin.consume()).advertised.peek()?.keys() ?? [])].sort()).toEqual([
+		Path.from("room"),
+		Path.from("room/a/b"),
+	]);
+	room.close();
+	claim.close();
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_lists_only_its_paths_between_nested_ones`: a covering listing also
+// shows the route between two nested exact paths, since it serves the deeper one.
+test("an exact scope lists only its paths between nested ones", async () => {
+	const origin = new Producer();
+	const routes = ["room", "room/a", "room/a/b", "room/a/c"].map((path) => publish(origin, Path.from(path)));
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	await settle();
+	expect([...(await announcedView(exact)).peek().keys()].sort()).toEqual([Path.from("room"), Path.from("room/a/b")]);
+	expect([...(await announcedView(exact, Path.empty(), { covering: true })).peek().keys()].sort()).toEqual([
+		Path.from("room"),
+		Path.from("room/a"),
+		Path.from("room/a/b"),
+	]);
+	for (const route of routes) route.close();
+	origin.close();
+});
+
+// An exact listing at one of an exact scope's paths shows what could serve that path, though the
+// scope covers nothing beneath it.
+test("an exact listing at an exact path shows what serves it", async () => {
+	const origin = new Producer();
+	const room = publish(origin, Path.from("room"));
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room")]);
+	await settle();
+	expect([...(await announcedView(exact, Path.from("room"), { exact: true })).peek().keys()]).toEqual([
+		Path.from("room"),
+	]);
+	room.close();
+	origin.close();
+});
+
+// Mirrors the Rust `scope_exact_never_keeps_a_prefix_it_dropped`: in either order, the handle keeps
+// no prefix its exact paths left nothing in, so it neither asks about one nor files a claim there.
+test("an exact scope never keeps a prefix it dropped", async () => {
+	const origin = new Producer();
+	const room = Path.from("room");
+	const lobby = Path.from("lobby");
+	const stale = origin
+		.scopeExact(Path.empty(), [room, lobby])
+		.scope(Path.empty(), Path.Prefixes.parse(["room/a", "lobby"]));
+	const variant = origin
+		.scope(Path.empty(), Path.Prefixes.parse(["room/a", "lobby"]))
+		.scopeExact(Path.empty(), [room, lobby]);
+	for (const handle of [stale, variant]) {
+		expect(
+			wireOf(handle.consume())
+				.allowed?.toArray()
+				.map((prefix) => prefix.text),
+		).toEqual(["lobby"]);
+		expect(() => handle.consume().request(Path.from("room/a/x"))).toThrow("outside the origin scope");
+	}
+	const claim = stale.claim(Path.empty());
+	await settle();
+	expect([...(wireOf(origin.consume()).advertised.peek()?.keys() ?? [])]).toEqual([lobby]);
+	claim.close();
+	origin.close();
+});
+
+// A covering listing rooted at `room/a`, which the reader may not ask for, shows a peer's claim on
+// `room` there when it serves the reader's `room/a/b`, also when the listing is open before the
+// claim arrives and its root row is worked out again.
+test("a listing rooted beneath a peer's exact claim shows it as it arrives", async () => {
+	for (const order of ["before", "after"] as const) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const reader = origin.scopeExact(Path.from("room/a"), [Path.from("b")]);
+		const open = () => announcedView(reader, Path.empty(), { covering: true });
+		const early = order === "before" ? await open() : undefined;
+		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+		await settle();
+		const view = early ?? (await open());
+		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [Path.empty()] });
+		await view.close();
+		handle.close();
+		origin.close();
+	}
+});
+
+// An exact listing of `room/a` asks for `room/a` itself, which a peer's claim on `room` through
+// exact `room` and `room/a/b` does not serve, though it serves `room/a/b` beneath it.
+test("an exact listing beneath a peer's exact claim does not show it", async () => {
+	for (const order of ["before", "after"] as const) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const open = () => announcedView(origin, Path.from("room/a"), { exact: true });
+		const early = order === "before" ? await open() : undefined;
+		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+		await settle();
+		const view = early ?? (await open());
+		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [] });
+		await view.close();
+		handle.close();
+		origin.close();
+	}
+});
+
+// A listing rooted at a path the reader may ask for stands, at its root, for a request there: a
+// claim above the root shows only if it serves the root itself, not a deeper exact path.
+test("a listing rooted at an exact path shows a claim above it only if it serves the root", async () => {
+	for (const order of ["before", "after"] as const) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const reader = origin.scopeExact(Path.from("room/a"), [Path.empty(), Path.from("b")]);
+		const open = () => announcedView(reader, Path.empty(), { covering: true });
+		const early = order === "before" ? await open() : undefined;
+		// A peer's claim is filed at `room` alone, and serves `room` and `room/a/b`, not `room/a`.
+		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+		await settle();
+		const view = early ?? (await open());
+		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [Path.empty()] });
+		await view.close();
+		handle.close();
+		origin.close();
+	}
+});
+
+// A covering listing rooted beneath a peer claim shows it when the reader can ask for a deeper path.
+test("a prefix scope keeps a covering root claim", async () => {
+	const origin = new Producer();
+	const reader = origin.scope(Path.from("room/a"), Path.Prefixes.all());
+	const view = await announcedView(reader, Path.empty(), { covering: true });
+	const handle = wireOf(origin).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+	await settle();
+	expect([...view.peek().keys()]).toEqual([Path.empty()]);
+	await view.close();
+	handle.close();
+	origin.close();
+});
+
+// A listing rooted above its own prefix shows a claim only where it serves that prefix: an exact
+// claim at the reader's root serves nothing at `room/x`, a claim made here or a peer's alike.
+test("a listing beneath its root shows no exact claim that serves only the root", async () => {
+	for (const source of ["claim", "peer"] as const) {
+		for (const options of [{ exact: true }, { covering: true }]) {
+			for (const order of ["before", "after"] as const) {
+				const origin = new Producer();
+				const exact = origin.scopeExact(Path.empty(), [Path.from("room")]);
+				const reader = origin.scope(Path.from("room"), Path.Prefixes.all());
+				const open = () => announcedView(reader, Path.from("x"), options);
+				const early = order === "before" ? await open() : undefined;
+				const handle =
+					source === "claim"
+						? exact.claim(Path.from("room"))
+						: wireOf(exact).receive(
+								Path.from("room"),
+								WireRoute.normalize({ identity: Identity.random() }),
+							);
+				await settle();
+				const view = early ?? (await open());
+				const shown = { source, options, order, shown: [...view.peek().keys()] };
+				expect(shown).toEqual({ ...shown, shown: [] });
+				await view.close();
+				handle.close();
+				origin.close();
+			}
+		}
+	}
+});
+
+// One identity may hold a claim through an exact handle and a plain one covering the same path.
+// The exact copy can rank first in that identity's place, yet serve nothing outside its paths:
+// it must not hide a lower copy of the same identity that does.
+
+test("a read through a plain claim stays open when an exact copy of its identity ranks first", async () => {
+	const origin = new Producer();
+	const id = Identity.random();
+	const plain = origin.claim(Path.from("room"), { identity: { id, epoch: 0n }, cost: 5n });
+	const request = origin.consume().request(Path.from("room/b"));
+	const { value: asked } = await plain.requested().next();
+	const upstream = new BroadcastProducer();
+	asked.serve(upstream.consume());
+	await yieldNow();
+	expect(request.active.peek()).toBeDefined();
+	// Cheaper, so the identity's first copy: a route change over room/b checks the read again.
+	const exact = origin
+		.scopeExact(Path.empty(), [Path.from("room")])
+		.claim(Path.from("room"), { identity: { id, epoch: 0n }, cost: 1n });
+	await settle();
+	await settle();
+	expect(request.closed.peek()).toBeUndefined();
+	expect(request.active.peek()).toBeDefined();
+	exact.close();
+	request.close();
+	upstream.close();
+	plain.close();
+	origin.close();
+});
+
+test("a read through a withdrawn plain claim ends as it would without an exact copy", async () => {
+	using _clock = manual();
+	const outcome = async (withExact: boolean) => {
+		const origin = new Producer();
+		const z = Identity.random();
+		const exact = withExact
+			? origin
+					.scopeExact(Path.empty(), [Path.from("room")])
+					.claim(Path.from("room"), { identity: { id: z, epoch: 0n } })
+			: undefined;
+		const plain = origin.claim(Path.empty(), { identity: { id: z, epoch: 0n } });
+		const request = origin.consume().request(Path.from("room/b"));
+		const { value: asked } = await plain.requested().next();
+		const upstream = new BroadcastProducer();
+		asked.serve(upstream.consume());
+		await yieldNow();
+		plain.close();
+		const err = await request.closed;
+		const closed = err ? String(err) : "closed";
+		request.close();
+		upstream.close();
+		exact?.close();
+		origin.close();
+		return closed;
+	};
+	expect(await outcome(true)).toBe(await outcome(false));
+});
+
+test("an exact copy of an identity is no alternate outside its paths", () => {
+	const origin = new Producer({ standby: true });
+	const id = Identity.random();
+	const plain = origin.claim(Path.empty(), { identity: { id, epoch: 0n } });
+	const exact = origin
+		.scopeExact(Path.empty(), [Path.from("room")])
+		.claim(Path.from("room"), { identity: { id, epoch: 0n } });
+	expect(hooks.alternateRoutes(origin, Path.from("room/b"), id, 0n).length).toBe(1);
+	exact.close();
+	plain.close();
+	origin.close();
+});
+
+test("a newer exact copy of an identity does not hide its older plain copy", async () => {
+	for (const withOther of [true, false]) {
+		const origin = new Producer();
+		const x = Identity.random();
+		const lower = origin.claim(Path.from("room"), { identity: { id: x, epoch: 1n }, cost: 1n });
+		const other = withOther ? origin.claim(Path.from("room"), { cost: 5n }) : undefined;
+		const newer = origin
+			.scopeExact(Path.empty(), [Path.from("room")])
+			.claim(Path.from("room"), { identity: { id: x, epoch: 2n }, cost: 10n });
+		await settle();
+		const shown: (Identity.Valid | undefined)[] = [];
+		for (const [root, at] of [[Path.from("room/b"), Path.empty()]] as const) {
+			const view = await announcedView(origin.scope(root, Path.Prefixes.all()), at, { covering: true });
+			shown.push([...view.peek().values()][0]?.identity);
+			await view.close();
+		}
+		const request = origin.consume().request(Path.from("room/b"));
+		const first = await askedFirst(Path.from("room/b"), [lower, newer, ...(other ? [other] : [])]);
+		expect({ withOther, asked: first === lower ? "lower" : first === other ? "other" : "newer" }).toEqual({
+			withOther,
+			asked: "lower",
+		});
+		expect({ withOther, shown }).toEqual({ withOther, shown: [x] });
+		request.close();
+		newer.close();
+		other?.close();
+		lower.close();
+		origin.close();
+	}
+});
+
+test("a listing beneath a filing shows an identity's plain copy past its newer exact one", async () => {
+	for (const withOther of [true, false]) {
+		const origin = new Producer();
+		const x = Identity.random();
+		const lower = origin.claim(Path.from("room"), { identity: { id: x, epoch: 1n }, cost: 1n });
+		const other = withOther ? origin.claim(Path.from("room"), { cost: 5n }) : undefined;
+		const newer = origin
+			.scopeExact(Path.empty(), [Path.from("room")])
+			.claim(Path.from("room"), { identity: { id: x, epoch: 2n }, cost: 10n });
+		await settle();
+		// Not rooted at the row, so the row reads its filing's ranking rather than a front.
+		const view = await announcedView(origin.consume(), Path.from("room/b"), { covering: true });
+		const shown = [...view.peek().values()].map((route) => route.identity);
+		await view.close();
+		expect({ withOther, shown }).toEqual({ withOther, shown: [x] });
+		newer.close();
+		other?.close();
+		lower.close();
+		origin.close();
+	}
+});
+
+// A covering listing rooted at `room`, by a reader that may ask only for paths beneath it, passes
+// over an identity's newer copy through exact paths that serve none of them, to its older copy
+// that does, as a request beneath `room` resolves. The rows here are filed at `room` itself, so
+// the front for `room` would otherwise answer from that filing alone.
+test("a listing rooted at a filing shows an identity's older copy past its newer exact one", async () => {
+	const cases = [
+		// The reader's prefix, X's older copy through `scope(room)` (cost, epoch), X's newer exact copy.
+		{ reader: "prefix", exact: [Path.from("room")], older: [5n, 1n], newer: [10n, 2n], other: 10n },
+		{
+			reader: "exact",
+			exact: [Path.from("room"), Path.from("room/a/b")],
+			older: [1n, 1n],
+			newer: [10n, 2n],
+			other: 5n,
+		},
+	] as const;
+	for (const c of cases) {
+		for (const early of [true, false]) {
+			const origin = new Producer();
+			const x = Identity.random();
+			const y = Identity.random();
+			const readerHandle =
+				c.reader === "prefix"
+					? origin.scope(Path.empty(), new Path.Prefixes([Path.Prefix.parse(Path.from("room/a"))]))
+					: origin.scopeExact(Path.empty(), [Path.from("room/a/b")]);
+			const reader = readerHandle.scope(Path.from("room"), Path.Prefixes.all()).consume();
+			const view = early ? await announcedView(reader, Path.empty(), { covering: true }) : undefined;
+			const older = origin
+				.scope(Path.empty(), new Path.Prefixes([Path.Prefix.parse(Path.from("room"))]))
+				.claim(Path.from("room"), { identity: { id: x, epoch: c.older[1] }, cost: c.older[0] });
+			const newer = origin
+				.scopeExact(Path.empty(), [...c.exact])
+				.claim(Path.from("room"), { identity: { id: x, epoch: c.newer[1] }, cost: c.newer[0] });
+			const peer = wireOf(origin).receive(Path.from("room"), WireRoute.normalize({ identity: y, cost: c.other }));
+			await settle();
+			const late = early ? undefined : await announcedView(reader, Path.empty(), { covering: true });
+			const shown = (view ?? late)?.peek().get(Path.empty())?.identity;
+			await (view ?? late)?.close();
+			expect({ reader: c.reader, early, shown }).toEqual({ reader: c.reader, early, shown: x });
+			peer.close();
+			newer.close();
+			older.close();
+			origin.close();
+		}
+	}
+});
+
+// One identity's copies can sit at different filing prefixes: a plain one at `room` and a newer
+// exact one filed at `room/a`. The newer ranks first beneath `room/a` but serves only `room/a`
+// itself, so it must not hide the plain copy from a path beneath it.
+test("an identity's exact copy at a deeper filing does not hide its plain copy beneath it", async () => {
+	const origin = new Producer();
+	const x = Identity.random();
+	const lower = origin.claim(Path.from("room"), { identity: { id: x, epoch: 1n }, cost: 1n });
+	const other = origin.claim(Path.from("room"), { cost: 5n });
+	const newer = origin
+		.scopeExact(Path.empty(), [Path.from("room/a")])
+		.claim(Path.from("room"), { identity: { id: x, epoch: 2n }, cost: 10n });
+	await settle();
+	const view = await announcedView(origin.scope(Path.from("room/a/z"), Path.Prefixes.all()), Path.empty(), {
+		covering: true,
+	});
+	expect(view.peek().get(Path.empty())?.identity).toBe(x);
+	const request = origin.consume().request(Path.from("room/a/z"));
+	const { value: asked } = await lower.requested().next();
+	expect(asked).toBeDefined();
+	await view.close();
+	request.close();
+	newer.close();
+	other.close();
+	lower.close();
+	origin.close();
+});
+
+// Mirrors the Rust `a_claim_on_an_exact_origin_is_filed_at_its_exact_paths` and
+// `a_change_of_above_moves_what_an_exact_filing_serves`: a peer's claim at exact `room` shown
+// beneath where it was made is filed at the nested exact `room/a/b` too, each filing serving only
+// its own path, and a change of its Above in the same run moves that both ways. A reader limited
+// to `room/a/b` is shown the claim at `room` only while that filing serves it, and its request is
+// served throughout.
+test("a change of Above moves what a peer's exact claim serves", async () => {
+	const runs: [bigint, bigint][] = [
+		[1n, 0n],
+		[0n, 1n],
+	];
+	for (const [start, then] of runs) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const answer = new BroadcastProducer();
+		const route = WireRoute.normalize({ identity: Identity.random(), above: start });
+		const handle = wireOf(exact).receive(Path.from("room"), route);
+		void (async () => {
+			for await (const request of handle.requested()) request.serve(answer.consume());
+		})();
+		const deeper = origin.scopeExact(Path.empty(), [Path.from("room/a/b")]);
+		const covering = await announcedView(deeper, Path.empty(), { covering: true });
+		const plain = await announcedView(deeper, Path.empty());
+		const shown = (view: typeof plain) => [...view.peek().keys()].map(String).sort();
+		const expected = (above: bigint) => ({
+			above,
+			covering: above > 0n ? ["room/a/b"] : ["room"],
+			plain: above > 0n ? ["room/a/b"] : [],
+		});
+		await settle();
+		expect({ above: start, covering: shown(covering), plain: shown(plain) }).toEqual(expected(start));
+		wireOf(handle).update({ ...route, above: then });
+		await settle();
+		expect({ above: then, covering: shown(covering), plain: shown(plain) }).toEqual(expected(then));
+		expect(await routed(origin.consume(), Path.from("room/a/b"))).toBeDefined();
+		await covering.close();
+		await plain.close();
+		handle.close();
+		answer.close();
+		origin.close();
+	}
 });

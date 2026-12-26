@@ -17,15 +17,15 @@ interface Box {
 
 /**
  * The boxes `data` holds back to back, each checked to fit inside it, so a declared size can
- * neither stall the walk nor reach past its parent.
+ * neither stall the walk nor reach past its parent. A remainder too short for a box header is
+ * padding, which some muxers leave after a sample entry's boxes and `moq-mux` skips in any container.
  */
 function boxes(data: Uint8Array): Box[] {
 	const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
 	const result: Box[] = [];
 	let offset = 0;
-	while (offset < data.byteLength) {
+	while (data.byteLength - offset >= 8) {
 		const remaining = data.byteLength - offset;
-		if (remaining < 8) throw new Error(`Truncated box header: ${remaining} bytes left`);
 		const type = String.fromCharCode(...data.subarray(offset + 4, offset + 8));
 		let header = 8;
 		let size = view.getUint32(offset);
@@ -93,6 +93,10 @@ class Reader {
 		return this.#view.getUint8(this.#take(1));
 	}
 
+	u16(): number {
+		return this.#view.getUint16(this.#take(2));
+	}
+
 	u24(): number {
 		const at = this.#take(3);
 		return (this.#view.getUint8(at) << 16) | this.#view.getUint16(at + 1);
@@ -118,10 +122,21 @@ class Reader {
 	}
 }
 
-/** Visual sample entries whose codec configuration this decoder extracts. */
-const VISUAL_ENTRIES = new Set(["avc1", "avc3", "hvc1", "hev1"]);
-/** Audio sample entries whose codec configuration this decoder extracts. */
-const AUDIO_ENTRIES = new Set(["mp4a"]);
+/**
+ * The sample entries whose codec configuration this decoder extracts: how many bytes the
+ * Visual/AudioSampleEntry fields take before the child boxes, and the child holding the configuration.
+ */
+const SAMPLE_ENTRIES: ReadonlyMap<string, { fields: number; config: string }> = new Map([
+	["avc1", { fields: 78, config: "avcC" }],
+	["avc3", { fields: 78, config: "avcC" }],
+	["hvc1", { fields: 78, config: "hvcC" }],
+	["hev1", { fields: 78, config: "hvcC" }],
+	["av01", { fields: 78, config: "av1C" }],
+	["vp08", { fields: 78, config: "vpcC" }],
+	["vp09", { fields: 78, config: "vpcC" }],
+	["mp4a", { fields: 28, config: "esds" }],
+	["Opus", { fields: 28, config: "dOps" }],
+]);
 
 /**
  * Result of parsing an init segment.
@@ -201,16 +216,8 @@ export function decodeInitSegment(init: Uint8Array): InitSegment {
 		throw new Error(`Unsupported track handler: ${handlerType}`);
 	}
 
-	// moov > trak > mdia > minf > stbl > stsd for the sample description.
-	const minf = boxes(required(mdia, "minf", "init segment").payload);
-	const stbl = boxes(required(minf, "stbl", "init segment").payload);
-	const stsd = new Reader(required(stbl, "stsd", "init segment").payload, "stsd");
-	stsd.full();
-	const entryCount = stsd.u32();
-	const entries = boxes(required(stbl, "stsd", "init segment").payload.subarray(8));
-	if (entryCount === 0 || entries.length === 0) {
-		throw new Error("No stsd box found in init segment");
-	}
+	const entries = sampleEntries(mdia);
+	if (entries.length === 0) throw new Error("No sample entry found in init segment");
 
 	// Extract the codec-specific description from the first sample entry.
 	const description = extractDescription(entries[0]);
@@ -240,29 +247,114 @@ export function decodeInitSegment(init: Uint8Array): InitSegment {
 	};
 }
 
+/** The sample entries of a track's moov > trak > mdia > minf > stbl > stsd. */
+function sampleEntries(mdia: Box[]): Box[] {
+	const minf = boxes(required(mdia, "minf", "init segment").payload);
+	const stbl = boxes(required(minf, "stbl", "init segment").payload);
+	const { payload } = required(stbl, "stsd", "init segment");
+	const stsd = new Reader(payload, "stsd");
+	stsd.full();
+	if (stsd.u32() === 0) return [];
+	const entries = boxes(payload.subarray(8));
+	// A counted list, unlike the containers around it, leaves no room for padding.
+	const last = entries.at(-1)?.payload ?? payload.subarray(0, 8);
+	if (last.byteOffset + last.byteLength !== payload.byteOffset + payload.byteLength) {
+		throw new Error("Trailing bytes in stsd box");
+	}
+	return entries;
+}
+
+/** The box holding a sample entry's codec configuration, undefined without one or for an unlisted entry. */
+function configBox(entry: Box): Box | undefined {
+	const layout = SAMPLE_ENTRIES.get(entry.type);
+	if (!layout) return undefined;
+	if (entry.payload.byteLength < layout.fields) throw new Error(`Truncated ${entry.type} sample entry`);
+	return child(boxes(entry.payload.subarray(layout.fields)), layout.config);
+}
+
 /**
  * Extract codec-specific description from a sample entry.
  * The description is codec-specific: avcC for H.264, hvcC for H.265, esds for AAC.
  */
 function extractDescription(entry: Box): Uint8Array | undefined {
-	// The SampleEntry and Visual/AudioSampleEntry fields precede the child boxes.
-	let fields: number;
-	if (VISUAL_ENTRIES.has(entry.type)) fields = 78;
-	else if (AUDIO_ENTRIES.has(entry.type)) fields = 28;
-	else return undefined;
-	if (entry.payload.byteLength < fields) throw new Error(`Truncated ${entry.type} sample entry`);
-
-	for (const box of boxes(entry.payload.subarray(fields))) {
-		if (box.type === "avcC" || box.type === "hvcC") {
-			return new Uint8Array(box.payload);
-		}
-		if (box.type === "esds") {
-			// esds payload has nested descriptors; extract the AudioSpecificConfig (tag 0x05).
-			return extractAudioSpecificConfig(box.payload);
-		}
-	}
-
+	const box = configBox(entry);
+	if (box?.type === "avcC" || box?.type === "hvcC") return new Uint8Array(box.payload);
+	// esds payload has nested descriptors; extract the AudioSpecificConfig (tag 0x05).
+	if (box?.type === "esds") return extractAudioSpecificConfig(box.payload);
 	return undefined;
+}
+
+/** One sample entry of an init segment: a codec one of its tracks may use. */
+export interface SampleEntry {
+	/** The entry's four-character type, such as `avc1` or `Opus`. */
+	type: string;
+	/**
+	 * The codec configuration: the payload of an `avcC`, `hvcC`, `av1C`, `vpcC`, or `dOps` box, or the
+	 * AudioSpecificConfig of an `esds` that has one. Undefined for any other entry.
+	 */
+	config?: Uint8Array;
+}
+
+/**
+ * Read every sample entry of every track in an init segment, in order, without choosing a track.
+ *
+ * Throws on a malformed box, or on a known codec's entry whose configuration is missing, truncated,
+ * or of an unknown version.
+ *
+ * @param init - The init segment data
+ * @returns The sample entries, their configurations viewing `init`
+ */
+export function decodeSampleEntries(init: Uint8Array): SampleEntry[] {
+	const moov = boxes(required(boxes(init), "moov", "init segment").payload);
+	return moov
+		.filter((box) => box.type === "trak")
+		.flatMap((trak) => sampleEntries(boxes(required(boxes(trak.payload), "mdia", "init segment").payload)))
+		.map((entry) => {
+			const layout = SAMPLE_ENTRIES.get(entry.type);
+			if (!layout) return { type: entry.type };
+			const box = configBox(entry);
+			if (!box) throw new Error(`No ${layout.config} box found in ${entry.type} sample entry`);
+			if (box.type === "esds") return { type: entry.type, config: extractAudioSpecificConfig(box.payload) };
+			checkConfig(box);
+			return { type: entry.type, config: box.payload };
+		});
+}
+
+/** Refuse a codec configuration box of an unknown version, or one too short for its fields. */
+function checkConfig({ type, payload }: Box): void {
+	const reader = new Reader(payload, type);
+	const version = (expected: number) => {
+		const found = reader.u8();
+		if (found !== expected) throw new Error(`Unsupported ${type} version ${found}`);
+	};
+	// NAL units, each behind a 16-bit length.
+	const nals = (count: number) => {
+		for (let i = 0; i < count; i++) reader.skip(reader.u16());
+	};
+	if (type === "avcC") {
+		version(1);
+		reader.skip(4); // profile, compatibility, level, and lengthSizeMinusOne
+		nals(reader.u8() & 0x1f);
+		nals(reader.u8());
+	} else if (type === "hvcC") {
+		reader.skip(22); // through lengthSizeMinusOne
+		for (let arrays = reader.u8(); arrays > 0; arrays--) {
+			reader.skip(1); // NAL_unit_type
+			nals(reader.u16());
+		}
+	} else if (type === "av1C") {
+		version(0x81); // the marker bit, then version 1
+		reader.skip(3);
+	} else if (type === "vpcC") {
+		version(1);
+		reader.skip(11); // flags through codecInitializationDataSize
+	} else if (type === "dOps") {
+		version(0);
+		const channels = reader.u8();
+		reader.skip(8); // PreSkip, InputSampleRate, and OutputGain
+		// Any ChannelMappingFamily but 0 carries StreamCount, CoupledCount, and a mapping per channel.
+		if (reader.u8() !== 0) reader.skip(2 + channels);
+	}
 }
 
 /**
@@ -459,8 +551,8 @@ export function decodeDataSegment(segment: Uint8Array, init: InitSegment, timest
 			const sampleFlags =
 				i === 0 && firstSampleFlags !== undefined ? firstSampleFlags : (entryFlags ?? defaultFlags);
 
-			// Extract sample data
-			const data = new Uint8Array(mdatData.slice(dataOffset, dataOffset + sampleSize));
+			// One copy, so a held sample doesn't pin the whole segment.
+			const data = mdatData.slice(dataOffset, dataOffset + sampleSize);
 			dataOffset += sampleSize;
 
 			ptss.push(decodeTime + compositionOffset);

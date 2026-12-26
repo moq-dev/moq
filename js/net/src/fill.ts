@@ -11,6 +11,7 @@
  *
  * @module
  */
+import { Duration } from "@moq/clock";
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
 import type { Skipped, TimestampMismatch } from "./error.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
@@ -56,6 +57,8 @@ export interface FillTrack {
 	readonly released: GetPromise<unknown>;
 	/** Create a group at any key, as {@link Requests.createGroup} does. */
 	createGroup(frame: Frame): GroupProducer;
+	/** Create a metadata group at any key. */
+	createHeader(info: FrameInfo): GroupProducer;
 	/** Create a group at any key with its first frame streamed, as {@link Requests.createFrame} does. */
 	createFrame(info: FrameInfo): FrameProducer;
 	/** Give up `[start, end)` as not found, as {@link Requests.dropGroups} does. */
@@ -83,6 +86,8 @@ export interface Asker {
 	priority(): number;
 	/** Which end it reads first. */
 	order(): Order;
+	/** The widest live max age covering this fill, or `undefined` for history. */
+	maxAge?(): number | undefined;
 	/** Stop waiting for `[start, end)`, which a fill refused with `error`, without asking again. */
 	refuse(start: bigint, end: bigint, error: Error): void;
 }
@@ -219,8 +224,9 @@ export class FillState {
 	// The time starts' fills out, by their key, which no live part holds: a group landing there
 	// answers each, as the Rust `FillGroups::wanted` finds it cached.
 	readonly #starts = new Map<bigint, Set<Pending>>();
-	// Bumped as each handler opens, so readers parked on a miss nobody could take ask again.
-	readonly #opened = new Signal(0);
+	// Bumped as each handler opens, so readers parked on a miss nobody could take ask again, and as the
+	// last one closes, so readers parked on an answer it owed stop waiting.
+	readonly #servingChanged = new Signal(0);
 
 	constructor(track: FillTrack) {
 		this.#track = track;
@@ -418,16 +424,27 @@ export class FillState {
 	 * `[start, end)` was given up, by a fill or otherwise: nobody waits for it from a fill. A head
 	 * of a group the cache holds is left to its own fill, as the Rust `drop_groups` touches no
 	 * fill: a drop of that group, such as an earlier SUBSCRIBE_DROP arriving late, says nothing of
-	 * whether its source can still bring frame 0.
+	 * whether its source can still bring frame 0. Each reader waiting on one keeps `error` as its own
+	 * answer, since the track's record of it is bounded: a reader would wait on a key it forgot.
 	 */
-	dropped(start: bigint, end: bigint): void {
+	dropped(start: bigint, end: bigint, error: Error): void {
 		const owing = new Set<Pending>();
 		for (const live of this.#overlapping(start, end)) {
 			// A held group is no miss, so the only fill owing it is its head's, one group wide.
 			if (live.end - live.start === 1n && this.#track.holds(live.start) === "headless") continue;
 			owing.add(live.pending);
 		}
-		for (const pending of owing) this.#resolve(pending, start, end);
+		for (const pending of owing) this.#refuse(pending, start, end, error);
+	}
+
+	// Answer `[start, end)` of `pending` with `error`, to each reader still waiting on it.
+	#refuse(pending: Pending, start: bigint, end: bigint, error: Error): void {
+		for (const gap of pending.unresolved(start, end)) {
+			for (const asker of pending.askers) {
+				for (const run of asker.wants(gap.start, gap.end)) asker.refuse(run.start, run.end, error);
+			}
+		}
+		this.#resolve(pending, start, end);
 	}
 
 	/**
@@ -471,15 +488,15 @@ export class FillState {
 		for (const run of runs) cutRun(this.#live, run.start, run.end);
 	}
 
-	/** Bumped as each handler opens: a reader parked on a miss watches it to ask again. */
-	get opened(): Getter<number> {
-		return this.#opened;
+	/** Bumped as each handler opens or the last one closes: a parked reader watches it to ask again. */
+	get servingChanged(): Getter<number> {
+		return this.#servingChanged;
 	}
 
 	/** Open a handler, waking the readers parked on a miss to ask it. */
 	addHandler(): void {
 		this.#handlers++;
-		this.#opened.update((opened) => opened + 1);
+		this.#servingChanged.update((revision) => revision + 1);
 	}
 
 	/**
@@ -498,6 +515,7 @@ export class FillState {
 			else this.#settle(pending);
 		}
 		this.#track.idle();
+		this.#servingChanged.update((revision) => revision + 1);
 	}
 
 	/**
@@ -650,12 +668,7 @@ export class FillState {
 					state.#resolve(pending, start, end);
 					return;
 				}
-				for (const gap of pending.unresolved(start, end)) {
-					for (const asker of pending.askers) {
-						for (const run of asker.wants(gap.start, gap.end)) asker.refuse(run.start, run.end, error);
-					}
-				}
-				state.#resolve(pending, start, end);
+				state.#refuse(pending, start, end, error);
 			},
 			settle: (state, pending) => {
 				// The last handler may have left while this fill was out, leaving no one to create what
@@ -713,7 +726,7 @@ export interface Lookup {
 
 // Constructs the public handles from within this module; assigned in their static blocks.
 let makeGroups: (state: FillState, pending: Pending) => FillGroups;
-let makeRequests: (state: FillState) => Requests;
+let makeRequests: (state: FillState, owners?: Set<Requests>) => Requests;
 
 // The most urgent delivery priority among the readers waiting on `pending` now.
 function priorityOf(pending: Pending): number {
@@ -727,8 +740,8 @@ function priorityOf(pending: Pending): number {
  *
  * @internal
  */
-export function requestsOf(state: FillState): Requests {
-	return makeRequests(state);
+export function requestsOf(state: FillState, owners?: Set<Requests>): Requests {
+	return makeRequests(state, owners);
 }
 
 /**
@@ -751,13 +764,17 @@ export class Requests {
 	#state: FillState;
 	#closed = new Signal(false);
 
-	private constructor(state: FillState) {
+	#owners?: Set<Requests>;
+
+	private constructor(state: FillState, owners?: Set<Requests>) {
+		this.#owners = owners;
+		owners?.add(this);
 		this.#state = state;
 		state.addHandler();
 	}
 
 	static {
-		makeRequests = (state) => new Requests(state);
+		makeRequests = (state, owners) => new Requests(state, owners);
 	}
 
 	/** The track's name, unique within its broadcast. */
@@ -797,10 +814,18 @@ export class Requests {
 	 * A key another group holds is replaced: the new group takes the slot, and readers already
 	 * draining the old one keep it. The same broadcast, track, and group key always name the same
 	 * content, and nothing checks it, as with {@link Producer.appendGroup}.
+	 *
+	 * It throws once the track is released, even while this handle still answers fills of its history.
 	 */
 	createGroup(frame: Frame): GroupProducer {
 		this.#open();
 		return fillOps.track(this.#state).createGroup(frame);
+	}
+
+	/** Create a metadata group without skipping earlier history, as {@link createGroup} does for payload. */
+	createHeader(info: FrameInfo): GroupProducer {
+		this.#open();
+		return fillOps.track(this.#state).createHeader(info);
 	}
 
 	/**
@@ -833,10 +858,13 @@ export class Requests {
 	}
 
 	/**
-	 * Declare that the track will never hold `[start, end)`, at any key. A skip is final: creating a group there throws
-	 * {@link Skipped}. A group that finished here keeps what it is, since it was produced after all;
-	 * one still arriving, or aborted, ends for good, as `GroupProducer.skip` ends one. Mirrors the
-	 * Rust `Requests::skip_groups`.
+	 * Declare that the track will never hold `[start, end)`, at any key. A fresh skip is protected
+	 * through the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once
+	 * both indexes forget it, creating a group there may succeed again. A group that finished here
+	 * keeps what it is, since it was produced after all; one still arriving, or aborted, ends for
+	 * good, as `GroupProducer.skip` ends one. Keep a sufficiently long history handler authoritative
+	 * for retired read verdicts and preserve skipped keys across replay. Mirrors the Rust
+	 * `Requests::skip_groups`.
 	 */
 	skipGroups(start: bigint, end: bigint): void {
 		checkKey(start);
@@ -860,6 +888,7 @@ export class Requests {
 	close(): void {
 		if (this.#closed.peek()) return;
 		this.#closed.set(true);
+		this.#owners?.delete(this);
 		this.#state.removeHandler();
 	}
 
@@ -945,6 +974,28 @@ export class FillGroups {
 	get order(): Order {
 		for (const asker of this.#pending.askers) if (asker.order() === "descending") return "descending";
 		return this.#pending.askers.size > 0 ? "ascending" : "descending";
+	}
+
+	/**
+	 * The widest live max delay among the subscriptions waiting on this fill, or `null` for
+	 * history or unlimited live readers.
+	 *
+	 * - `null` means a waiting subscription includes a history or unlimited live range (including
+	 *   a multi-range subscription carrying a history range elsewhere, since the value is
+	 *   aggregated per subscription), or no reader remains.
+	 * - The value can widen while the fill is open as new readers join or update their ranges, so
+	 *   handlers should re-read it while serving groups.
+	 * - Handlers rejecting stale groups must call {@link refuseGroups}, never {@link dropGroups}
+	 *   (which marks the groups lost on the track and would hide them from later history readers).
+	 */
+	get maxDelay(): Duration | null {
+		let widest: number | undefined;
+		for (const asker of this.#pending.askers) {
+			const maxAge = asker.maxAge?.();
+			if (maxAge === undefined) return null;
+			widest = Math.max(widest ?? 0, maxAge);
+		}
+		return widest === undefined ? null : Duration.millis(widest);
 	}
 
 	/** Whether a reader still waits for group `key` from this fill. Once false, it stays false. */

@@ -50,6 +50,7 @@ use objc2_video_toolbox::{
 
 use super::reorder::{self, Reorder};
 use super::{Backend, Codec, Config, Stream};
+use crate::decode::decoder::owes_picture;
 use crate::frame::{Surface, apple::PixelBuffer};
 use crate::{Error, Frame};
 
@@ -64,6 +65,15 @@ enum NalKind {
 	Slice,
 }
 
+/// How a coded picture depends on what precedes the keyframe before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coded {
+	/// An H.265 leading picture that references only its own keyframe on.
+	Radl,
+	/// Any other. Presented before a keyframe, it may reference the GOP before that.
+	Other,
+}
+
 /// One access unit taken apart: the parameter sets it carries and its slices
 /// in the 4-byte length-prefixed form VideoToolbox decodes.
 #[derive(Default)]
@@ -72,6 +82,8 @@ struct Split {
 	sps: Option<Bytes>,
 	pps: Option<Bytes>,
 	avcc: Vec<u8>,
+	/// The picture it codes, or none for only parameter sets, SEI or delimiters.
+	picture: Option<Coded>,
 }
 
 impl Split {
@@ -89,6 +101,7 @@ impl Split {
 			NalKind::Slice => {
 				split.avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
 				split.avcc.extend_from_slice(&nal);
+				split.picture = split.picture.or(coded(&nal, codec));
 			}
 		};
 
@@ -135,17 +148,18 @@ fn lost(status: i32) -> bool {
 	status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr
 }
 
-/// Where the decoder stands after the system took a session away.
+/// Which reference pictures the session holds.
 #[derive(Clone, Copy)]
 enum Recovery {
 	/// Every access unit since the last keyframe reached the same session.
 	Continuous,
-	/// The session was lost. A new one holds no reference pictures, so delta
-	/// access units are skipped until a keyframe restarts decoding.
+	/// The session is new, or was lost or flushed, so it holds no reference
+	/// pictures: delta access units are skipped until a keyframe starts decoding.
 	AwaitKeyframe,
-	/// Decoding restarted at the keyframe at this time. Leading pictures before
-	/// it reference the GOP the lost session held, so they are skipped until
-	/// the next keyframe, as the consumer does after a delivery gap.
+	/// Decoding started at the keyframe at this time. Leading pictures before it
+	/// reference a GOP the session never held, so they are skipped until the next
+	/// keyframe, as the consumer does after a delivery gap. Submitting one instead
+	/// fails every picture after it too.
 	Leading(Timestamp),
 }
 
@@ -191,6 +205,8 @@ pub(crate) struct VideoToolbox {
 	/// Pictures in presentation order, waiting for `receive`.
 	ready: VecDeque<super::Picture>,
 	recovery: Recovery,
+	/// Every picture lost since open, which no recovery or flush resets.
+	lost: u64,
 }
 
 impl Drop for VideoToolbox {
@@ -231,7 +247,8 @@ impl VideoToolbox {
 			sink: Box::default(),
 			reorder: Reorder::default(),
 			ready: VecDeque::new(),
-			recovery: Recovery::Continuous,
+			recovery: Recovery::AwaitKeyframe,
+			lost: 0,
 		};
 		if let Some(parameter_sets) = &stream.parameter_sets {
 			let split = Split::new(codec, parameter_sets.clone())?;
@@ -414,26 +431,44 @@ impl Backend for VideoToolbox {
 		// Video is timed: pictures are reordered by time, which an unscaled one lacks.
 		let time = presentation_time(timestamp)?;
 
+		// A keyframe owes a picture even when damage left it no slice.
+		let owed = keyframe || owes_picture(self.codec, &access_unit);
+
 		// Split the Annex-B access unit, pull out any parameter sets, and gather
 		// the slices into length-prefixed (4-byte) form.
-		let Split { vps, sps, pps, avcc } = Split::new(self.codec, access_unit)?;
+		let Split {
+			vps,
+			sps,
+			pps,
+			avcc,
+			picture: coded,
+		} = Split::new(self.codec, access_unit)?;
 		self.remember(vps, sps, pps);
+		// VideoToolbox fails a sample of metadata alone.
+		if !owed {
+			return Ok(());
+		}
 
-		// Since a lost session, only a keyframe restarts decoding, and only
-		// pictures from it on belong to the restarted GOP.
+		// Only a keyframe starts decoding, and only pictures from it on belong to
+		// its GOP. A leading one is not counted lost: starting here never has it.
 		match self.recovery {
-			Recovery::AwaitKeyframe if !keyframe => return Ok(()),
-			Recovery::Leading(floor) if !keyframe && timestamp < floor => return Ok(()),
+			Recovery::AwaitKeyframe if !keyframe => {
+				self.lost += 1;
+				return Ok(());
+			}
+			Recovery::Leading(floor) if !keyframe && timestamp < floor && coded != Some(Coded::Radl) => return Ok(()),
 			_ => {}
 		}
 
 		self.ensure_session()?;
-		// No parameter sets yet (e.g. a delta frame before the first keyframe).
+		// No parameter sets yet, so nothing can decode the picture.
 		let Some(live) = &self.session else {
+			self.lost += 1;
 			return Ok(());
 		};
-		// A parameter-set-only access unit has nothing to decode.
+		// A keyframe of parameter sets alone has nothing to decode.
 		if avcc.is_empty() {
+			self.lost += 1;
 			return Ok(());
 		}
 
@@ -447,6 +482,7 @@ impl Backend for VideoToolbox {
 				self.reorder.drain(&mut self.ready);
 				self.recovery = Recovery::AwaitKeyframe;
 				if !keyframe {
+					self.lost += 1;
 					return Ok(());
 				}
 				self.ensure_session()?;
@@ -472,10 +508,13 @@ impl Backend for VideoToolbox {
 				Recovery::Continuous | Recovery::Leading(_) => Recovery::Continuous,
 			};
 		}
-		// None for a picture VideoToolbox dropped.
-		if let Some(picture) = picture {
-			let frame = Frame::new(timestamp, Surface::PixelBuffer(picture));
-			self.reorder.push(timestamp, frame.into(), &mut self.ready);
+		match picture {
+			Some(picture) => {
+				let frame = Frame::new(timestamp, Surface::PixelBuffer(picture));
+				self.reorder.push(timestamp, frame.into(), &mut self.ready);
+			}
+			// VideoToolbox dropped it.
+			None => self.lost += 1,
 		}
 		Ok(())
 	}
@@ -488,9 +527,13 @@ impl Backend for VideoToolbox {
 		// The next access unit rebuilds the session from the parameter sets kept,
 		// and the stream that follows starts afresh.
 		self.session = None;
-		self.recovery = Recovery::Continuous;
+		self.recovery = Recovery::AwaitKeyframe;
 		self.reorder.drain(&mut self.ready);
 		Ok(())
+	}
+
+	fn lost(&self) -> u64 {
+		self.lost
 	}
 
 	fn name(&self) -> &str {
@@ -709,6 +752,21 @@ fn nal_kind(nal: &[u8], codec: Codec) -> NalKind {
 			_ => NalKind::Slice,
 		},
 		Codec::Av1 | Codec::Vp8 | Codec::Vp9 => NalKind::Slice,
+	}
+}
+
+/// The picture a slice NAL codes: H.264 types 1 to 5, H.265 types 0 to 31, of which
+/// 6 and 7 are RADL. H.264 does not say which leading pictures are decodable.
+fn coded(nal: &[u8], codec: Codec) -> Option<Coded> {
+	let b = *nal.first()?;
+	match codec {
+		Codec::H264 => matches!(b & 0x1f, 1..=5).then_some(Coded::Other),
+		Codec::H265 => match (b >> 1) & 0x3f {
+			6 | 7 => Some(Coded::Radl),
+			0..=31 => Some(Coded::Other),
+			_ => None,
+		},
+		Codec::Av1 | Codec::Vp8 | Codec::Vp9 => None,
 	}
 }
 

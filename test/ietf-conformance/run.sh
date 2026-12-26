@@ -33,19 +33,7 @@ relay="$WORKSPACE/${CARGO_TARGET_DIR:-target}/debug/moq-relay"
 uv run --no-project python "$WORKSPACE/sh/js/install.py" frozen
 harness_begin ietf-conformance "$(harness_env HARNESS_RESULTS)just test ietf-conformance$(harness_argv "$@")"
 python3 "$CONFORMANCE_DIR/prepare.py" "$package/share/moxygen/conformance_test.sh" "$HARNESS_RUN/conformance.sh"
-# LibreSSL in the dev shell has no system-wide openssl.cnf.
-cat >"$HARNESS_RUN/openssl.cnf" <<'EOF'
-[req]
-prompt = no
-distinguished_name = dn
-x509_extensions = extensions
-[dn]
-CN = localhost
-[extensions]
-subjectAltName = DNS:localhost,IP:127.0.0.1
-EOF
-openssl req -config "$HARNESS_RUN/openssl.cnf" -x509 -newkey rsa:2048 -nodes \
-    -keyout "$HARNESS_RUN/key.pem" -out "$HARNESS_RUN/cert.pem" -days 1 \
+"$CONFORMANCE_DIR/../lib/localhost-cert.sh" "$HARNESS_RUN/cert.pem" "$HARNESS_RUN/key.pem" \
     >"$HARNESS_RUN/certificate.log" 2>&1
 
 start_relay() {
@@ -100,16 +88,19 @@ namespace_ready() {
     return 1
 }
 
+# Section 8 is PUBLISH, and section 10 joins reaching before the joined group: neither is served.
+SECTIONS="1 2 3 4 5 6 7 9"
+
 conformance_client() {
     cd "$HARNESS_RUN"
-    SECTIONS="1 2 3 4 5 6 7" SKIP_FETCH=1 MOXYGEN_DIR="$package/libexec" \
+    SECTIONS="$SECTIONS" MOXYGEN_DIR="$package/libexec" \
         bash ./conformance.sh "$@" Q
 }
 
 run_suite() {
     local name="$1" url="$2" status=0
     harness_endpoint "$name-subscriber" "$url"
-    echo "=== $name / draft $version / sections 1-7 / subgroup 0 ==="
+    echo "=== $name / draft $version / sections $SECTIONS / subgroup 0 ==="
     # Upstream owns each case's deadline. No retry or replacement verdict.
     harness_spawn "$name-client" "$HARNESS_RUN/$name-client.log" \
         conformance_client "$url" "$version"
@@ -129,7 +120,7 @@ run_js_ranges() {
     for runtime in node bun; do
         status=0
         local command=(bun)
-        [[ "$runtime" != node ]] || command=(node --import tsx)
+        [[ "$runtime" != node ]] || command=(node)
         harness_spawn "fetch-$runtime" "$HARNESS_RUN/fetch-$runtime.log" \
             timeout -k 3 30 "${command[@]}" "$WORKSPACE/test/interop/clients/js-native/ranges.ts" \
             "https://127.0.0.1:$publisher_port/test" "$HARNESS_RUN/cert.pem"

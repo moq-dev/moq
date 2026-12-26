@@ -24,12 +24,20 @@ import * as Catalog from "@moq/hang/catalog";
 declare const broadcast: import("@moq/publish").Broadcast;
 @@ doc/lib/js/publish.md#4
 import * as Publish from "@moq/publish";
-declare const broadcast: Publish.Broadcast, englishTrack: Publish.Audio.StreamTrack, spanishTrack: Publish.Audio.StreamTrack;
+declare const broadcast: Publish.Broadcast, audioCapture: Publish.Audio.Capture;
 @@ doc/lib/js/publish.md#5
+import * as Publish from "@moq/publish";
+declare const broadcast: Publish.Broadcast, englishTrack: Publish.Audio.StreamTrack, spanishTrack: Publish.Audio.StreamTrack;
+@@ doc/lib/js/publish.md#6
 import * as Publish from "@moq/publish";
 declare const broadcast: Publish.Broadcast;
 @@ doc/lib/js/room.md#1
 declare const key: import("@moq/auth").Key;
+@@ doc/lib/js/room.md#2
+import type { Local } from "@moq/room";
+declare const local: Local;
+declare const form: HTMLFormElement;
+declare const input: HTMLInputElement;
 @@ doc/lib/js/watch.md#1
 declare const el: import("@moq/watch/element").default;
 declare function handler(): void;
@@ -42,9 +50,6 @@ declare const player: Watch.Player;
 declare const keyString: string;
 @@ js/auth/README.md#3
 declare const key: import("@moq/auth").Key, token: string;
-@@ js/e2ee/README.md#1
-declare const context: Uint8Array, kid: number, secret: Uint8Array, frame: Uint8Array;
-declare const origin: import("@moq/net").Origin.Producer;
 @@ js/json/README.md#1
 declare const track: import("@moq/net").Track.Producer;
 @@ js/json/README.md#2
@@ -84,5 +89,5 @@ import { Effect, Signal } from "@moq/signals";
 import { Effect, Signal } from "@moq/signals";
 @@ js/video/README.md#1
 declare const decoded: VideoFrame;
-@@ js/watch/README.md#1
+@@ js/watch/README.md#2
 declare const canvas: HTMLCanvasElement;

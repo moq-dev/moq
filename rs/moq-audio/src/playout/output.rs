@@ -21,6 +21,8 @@ pub struct Stream {
 	/// How far audio may trail its clock before it skips onto it; zero turns the
 	/// time stretch off, placing each write exactly.
 	pub stretch: Duration,
+	/// Extra tolerance for early media, independent of the mixer's glide.
+	pub lookahead: Duration,
 }
 
 impl Stream {
@@ -32,6 +34,7 @@ impl Stream {
 			layout,
 			latency: super::MIN_LATENCY,
 			stretch: Duration::ZERO,
+			lookahead: Duration::ZERO,
 		}
 	}
 }
@@ -50,7 +53,7 @@ pub trait Output: Send + 'static {
 ///
 /// What a [`Playout`](super::Playout) needs of a stream. The defaults suit an
 /// output with no device of its own, such as a [`bus`](crate::bus) through
-/// [`Mix`](super::Mix).
+/// [`Mix`](super::Mix), which overrides only [`output_latency`](Self::output_latency).
 pub trait Sink: Send + 'static {
 	/// Queue interleaved `f32` samples behind what is already written, returning
 	/// how many sample frames it accepted. The rest were dropped to keep it live.
@@ -76,15 +79,36 @@ pub trait Sink: Send + 'static {
 	}
 
 	/// How long the device takes to sound what it reads, once it has reported it.
-	/// `None` by default: no device.
+	/// Until then, and by default, a fixed delay is floored at
+	/// [`MIN_LATENCY`](super::MIN_LATENCY). Report zero for an output with no device,
+	/// as [`Mix`](super::Mix) does.
 	fn output_latency(&self) -> Option<Duration> {
 		None
 	}
 
 	/// How many times the stream ran dry while still being written. Zero by
-	/// default: a stream without a device of its own never runs dry.
+	/// default: a stream that does not count them.
 	fn underruns(&self) -> u64 {
 		0
+	}
+
+	/// Spells of discarding audio [`write`](Self::write) accepted, each one jump
+	/// however much it spans. Zero by default, and for a
+	/// `playback::Engine`'s sinks, whose jumps its
+	/// `playback::Observer` counts.
+	fn skips(&self) -> u64 {
+		0
+	}
+
+	/// The accepted audio those [`skips`](Self::skips) discarded.
+	fn trimmed(&self) -> Duration {
+		Duration::ZERO
+	}
+
+	/// Audio the time stretch removed by playing faster. Zero by default: a stream
+	/// that never stretches.
+	fn accelerated(&self) -> Duration {
+		Duration::ZERO
 	}
 
 	/// The audio written so far is followed by a declared silence. Nothing by
@@ -124,7 +148,11 @@ mod device {
 					latency: stream.latency,
 				},
 			)?;
-			sink.stretch = stream.stretch;
+			sink.stretch = if stream.stretch.is_zero() {
+				Duration::ZERO
+			} else {
+				stream.stretch.max(stream.lookahead)
+			};
 			Ok(sink)
 		}
 	}
@@ -161,6 +189,10 @@ mod device {
 
 		fn underruns(&self) -> u64 {
 			self.stats().underruns
+		}
+
+		fn accelerated(&self) -> Duration {
+			self.stats().accelerated
 		}
 
 		fn silence(&mut self) {

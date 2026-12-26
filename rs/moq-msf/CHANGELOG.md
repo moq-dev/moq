@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-msf-v0.22.2...moq-msf-v0.22.3) - 2026-12-26
+
+### Added
+
+- *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
+
+### Fixed
+
+- *(watch,msf,mux)* read MSF catalogs alike in Rust and JavaScript ([#13979](https://github.com/moq-dev/moq/pull/13979))
+- *(msf)* refuse to write a catalog over the init data limit ([#13671](https://github.com/moq-dev/moq/pull/13671))
+
+### Other
+
+- *(rs)* consolidate the json, auth, watch, crypto, qmux and media library suites ([#13946](https://github.com/moq-dev/moq/pull/13946))
+- *(msf)* expect the fuzz target's maxGroupDuration to round up ([#13672](https://github.com/moq-dev/moq/pull/13672))
+
+### Changed
+
+- Parsing refuses a catalog over 1 MiB (was 32 MiB) or 256 renditions, and `Catalog::to_json` refuses to write one.
+- Parsing refuses a `null` where MSF defines an optional member, matching `@moq/msf`.
+- Parsing and serializing refuse a `generatedAt`, `bitrate`, `mpeg2tsMuxRate`, `jitter`, or `delay` past 2^53 - 1, and an `mpeg2tsPcrPid` outside 1 to 8190.
+- Serializing a `Catalog` refuses one resolving to over 32 MiB of init data summed across tracks, as parsing already did.
+
 ## [0.22.2](https://github.com/moq-dev/moq/compare/moq-msf-v0.22.1...moq-msf-v0.22.2) - 2026-12-26
 
 ### Fixed

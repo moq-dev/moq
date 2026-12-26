@@ -1,43 +1,185 @@
 use anyhow::Context;
-use http_cache_reqwest::{Cache, CacheMode, HttpCache, HttpCacheOptions, MokaCache, MokaManager};
-use reqwest_middleware::ClientWithMiddleware;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use kio::clock::Instant;
+use moq_net::loopback;
+use reqwest::{StatusCode, header};
+use std::sync::Mutex;
 use std::time::Duration;
+use url::Url;
 
 /// How long any single request may take.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Build a reqwest client with RFC-compliant HTTP caching (honors `Cache-Control`,
+/// Build a reqwest client for `url` with RFC-compliant HTTP caching (honors `Cache-Control`,
 /// `ETag`, `Last-Modified`). The API uses its own server trust while presenting
 /// the supplied client identity, so an mTLS-gated endpoint can identify the relay.
 ///
 /// `localhost` is pinned to loopback instead of resolved, since plaintext HTTP
-/// is accepted only on loopback.
+/// is accepted only on loopback. A loopback `url` skips `HTTP_PROXY` and friends too,
+/// since a proxy would answer from another host.
 ///
 /// Used by the cluster's peer-list polling (`--cluster-api-url`).
-pub(crate) fn build(tls: &rustls::ClientConfig, roots: &[std::path::PathBuf]) -> anyhow::Result<ClientWithMiddleware> {
-	let client = reqwest::Client::builder()
+pub(crate) fn build(
+	url: &Url,
+	tls: &rustls::ClientConfig,
+	roots: &[std::path::PathBuf],
+) -> anyhow::Result<CachedClient> {
+	let mut builder = reqwest::Client::builder()
 		.timeout(REQUEST_TIMEOUT)
 		.redirect(reqwest::redirect::Policy::none())
-		// Port 0 keeps the port from the URL.
-		.resolve_to_addrs(
-			"localhost",
-			&[
-				SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-				SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
-			],
-		)
-		.use_preconfigured_tls(server_tls(tls, roots)?)
-		.build()
-		.context("failed to build HTTP client")?;
+		.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
+		.use_preconfigured_tls(server_tls(tls, roots)?);
+	if loopback::contains(url) {
+		builder = builder.no_proxy();
+	}
+	let client = builder.build().context("failed to build HTTP client")?;
 
-	Ok(reqwest_middleware::ClientBuilder::new(client)
-		.with(Cache(HttpCache {
-			mode: CacheMode::Default,
-			manager: MokaManager::new(MokaCache::new(100)),
-			options: HttpCacheOptions::default(),
-		}))
-		.build())
+	Ok(CachedClient {
+		client,
+		entry: Mutex::new(None),
+	})
+}
+
+/// A conditional GET cache for the single cluster API endpoint.
+pub(crate) struct CachedClient {
+	client: reqwest::Client,
+	entry: Mutex<Option<CacheEntry>>,
+}
+
+struct CacheEntry {
+	url: Url,
+	body: Vec<u8>,
+	etag: Option<String>,
+	last_modified: Option<String>,
+	max_age: Duration,
+	fresh_until: Instant,
+}
+
+pub(crate) struct CachedResponse {
+	pub(crate) status: StatusCode,
+	pub(crate) body: Vec<u8>,
+}
+
+impl CachedClient {
+	/// Build an uncached request, used by tests for redirect and TLS behavior.
+	#[cfg(test)]
+	pub(crate) fn request(&self, url: &Url) -> reqwest::RequestBuilder {
+		self.client.get(url.clone())
+	}
+
+	/// Fetch one URL, serving fresh content and conditionally revalidating stale content.
+	pub(crate) async fn get(&self, url: Url) -> anyhow::Result<CachedResponse> {
+		let previous = {
+			let entry = self.entry.lock().expect("HTTP cache lock poisoned");
+			entry.as_ref().filter(|entry| entry.url == url).map(|entry| {
+				if entry.fresh_until > kio::clock::now() {
+					return (Some(entry.body.clone()), None, None);
+				}
+				(None, entry.etag.clone(), entry.last_modified.clone())
+			})
+		};
+		if let Some((Some(body), _, _)) = previous {
+			return Ok(CachedResponse {
+				status: StatusCode::OK,
+				body,
+			});
+		}
+
+		let (_, etag, last_modified) = previous.unwrap_or((None, None, None));
+		let mut request = self.client.get(url.clone());
+		if let Some(etag) = etag {
+			request = request.header(header::IF_NONE_MATCH, etag);
+		}
+		if let Some(last_modified) = last_modified {
+			request = request.header(header::IF_MODIFIED_SINCE, last_modified);
+		}
+		let response = request.send().await.context("cluster.api.url request failed")?;
+		let status = response.status();
+		let headers = response.headers().clone();
+		let max_age = cache_max_age(&headers);
+
+		if status == StatusCode::NOT_MODIFIED {
+			let mut cached = self.entry.lock().expect("HTTP cache lock poisoned");
+			let Some(entry) = cached.as_mut().filter(|entry| entry.url == url) else {
+				anyhow::bail!("cluster.api.url returned 304 without a cached response")
+			};
+			if let Some(etag) = headers.get(header::ETAG).and_then(|value| value.to_str().ok()) {
+				entry.etag = Some(etag.to_owned());
+			}
+			if let Some(last_modified) = headers.get(header::LAST_MODIFIED).and_then(|value| value.to_str().ok()) {
+				entry.last_modified = Some(last_modified.to_owned());
+			}
+			let body = entry.body.clone();
+			if cache_no_store(&headers) {
+				*cached = None;
+			} else {
+				if headers.contains_key(header::CACHE_CONTROL) {
+					entry.max_age = max_age;
+				}
+				entry.fresh_until = kio::clock::now().saturating_add(entry.max_age);
+			}
+			return Ok(CachedResponse {
+				status: StatusCode::OK,
+				body,
+			});
+		}
+
+		let body = response
+			.bytes()
+			.await
+			.context("failed to read cluster.api.url body")?
+			.to_vec();
+		if status.is_success() && !cache_no_store(&headers) {
+			*self.entry.lock().expect("HTTP cache lock poisoned") = Some(CacheEntry {
+				url,
+				body: body.clone(),
+				etag: header_value(&headers, header::ETAG),
+				last_modified: header_value(&headers, header::LAST_MODIFIED),
+				max_age,
+				fresh_until: kio::clock::now().saturating_add(max_age),
+			});
+		} else if cache_no_store(&headers) {
+			*self.entry.lock().expect("HTTP cache lock poisoned") = None;
+		}
+		Ok(CachedResponse { status, body })
+	}
+}
+
+fn header_value(headers: &reqwest::header::HeaderMap, name: header::HeaderName) -> Option<String> {
+	headers
+		.get(name)
+		.and_then(|value| value.to_str().ok())
+		.map(str::to_owned)
+}
+
+fn cache_no_store(headers: &reqwest::header::HeaderMap) -> bool {
+	headers
+		.get(header::CACHE_CONTROL)
+		.and_then(|value| value.to_str().ok())
+		.is_some_and(|value| {
+			value
+				.split(',')
+				.any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+		})
+}
+
+fn cache_max_age(headers: &reqwest::header::HeaderMap) -> Duration {
+	let Some(value) = headers.get(header::CACHE_CONTROL).and_then(|value| value.to_str().ok()) else {
+		return Duration::ZERO;
+	};
+	if value.split(',').any(|directive| {
+		let directive = directive.trim();
+		directive.eq_ignore_ascii_case("no-cache") || directive.eq_ignore_ascii_case("no-store")
+	}) {
+		return Duration::ZERO;
+	}
+	value
+		.split(',')
+		.filter_map(|directive| {
+			let (name, value) = directive.trim().split_once('=')?;
+			name.trim().eq_ignore_ascii_case("max-age").then_some(value)
+		})
+		.find_map(|age| age.trim().parse::<u64>().ok().map(Duration::from_secs))
+		.unwrap_or(Duration::ZERO)
 }
 
 /// Verify an HTTP server with its own roots, using the provider and client identity from the supplied TLS config.
@@ -69,6 +211,116 @@ mod tests {
 	use std::{path::PathBuf, sync::Arc};
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+	async fn read_headers(stream: &mut tokio::net::TcpStream) -> String {
+		let mut request = Vec::new();
+		loop {
+			let mut data = [0; 1024];
+			let count = stream.read(&mut data).await.unwrap();
+			assert!(count > 0);
+			request.extend_from_slice(&data[..count]);
+			if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+				return String::from_utf8_lossy(&request[..end]).into_owned();
+			}
+		}
+	}
+
+	async fn serve(listener: tokio::net::TcpListener, responses: &[&str]) -> Vec<String> {
+		let mut requests = Vec::new();
+		for response in responses {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			requests.push(read_headers(&mut stream).await);
+			stream.write_all(response.as_bytes()).await.unwrap();
+			stream.shutdown().await.unwrap();
+		}
+		requests
+	}
+
+	fn http_client(url: &Url) -> CachedClient {
+		moq_tokio::crypto::install_default();
+		let tls = moq_tokio::tls::Connect::default().build().unwrap();
+		build(url, &tls, &[]).unwrap()
+	}
+
+	#[tokio::test]
+	async fn cache_fresh_max_age_skips_round_trip() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url: Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+		let server = tokio::spawn(serve(
+			listener,
+			&["HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"],
+		));
+		let client = http_client(&url);
+		assert_eq!(client.get(url.clone()).await.unwrap().body, b"[]");
+		assert_eq!(client.get(url).await.unwrap().body, b"[]");
+		assert_eq!(server.await.unwrap().len(), 1);
+	}
+
+	#[tokio::test]
+	async fn cache_etag_revalidates_with_not_modified() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url: Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+		let server = tokio::spawn(serve(
+			listener,
+			&[
+				"HTTP/1.1 200 OK\r\nCache-Control: max-age=0\r\nETag: \"v1\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+				"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			],
+		));
+		let client = http_client(&url);
+		client.get(url.clone()).await.unwrap();
+		let response = client.get(url).await.unwrap();
+		assert_eq!(response.status, StatusCode::OK);
+		assert_eq!(response.body, b"[]");
+		let requests = server.await.unwrap();
+		assert!(
+			requests[1].to_ascii_lowercase().contains("if-none-match: \"v1\""),
+			"{}",
+			requests[1]
+		);
+	}
+
+	#[tokio::test]
+	async fn cache_last_modified_revalidates_with_not_modified() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url: Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+		let server = tokio::spawn(serve(
+			listener,
+			&[
+				"HTTP/1.1 200 OK\r\nCache-Control: max-age=0\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+				"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			],
+		));
+		let client = http_client(&url);
+		client.get(url.clone()).await.unwrap();
+		let response = client.get(url).await.unwrap();
+		assert_eq!(response.body, b"[]");
+		let requests = server.await.unwrap();
+		assert!(
+			requests[1]
+				.to_ascii_lowercase()
+				.contains("if-modified-since: wed, 21 oct 2015 07:28:00 gmt"),
+			"{}",
+			requests[1]
+		);
+	}
+
+	#[tokio::test]
+	async fn cache_no_store_does_not_reuse_response() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url: Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+		let server = tokio::spawn(serve(
+			listener,
+			&[
+				"HTTP/1.1 200 OK\r\nCache-Control: no-store, max-age=60\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+				"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+			],
+		));
+		let client = http_client(&url);
+		client.get(url.clone()).await.unwrap();
+		client.get(url).await.unwrap();
+		assert_eq!(server.await.unwrap().len(), 2);
+	}
+
 	#[tokio::test]
 	async fn cluster_api_refuses_redirects() {
 		moq_tokio::crypto::install_default();
@@ -87,10 +339,48 @@ mod tests {
 				.unwrap();
 		};
 		let tls = moq_tokio::tls::Connect::default().build().unwrap();
-		let client = build(&tls, &[]).unwrap();
-		let response = async { client.get(format!("http://{addr}/")).send().await.unwrap() };
+		let url: Url = format!("http://{addr}/").parse().unwrap();
+		let client = build(&url, &tls, &[]).unwrap();
+		let response = async { client.request(&url).send().await.unwrap() };
 		let (response, ()) = tokio::join!(response, server);
 		assert!(response.status().is_redirection());
+	}
+
+	/// `localhost` stays on this host even when `HTTP_PROXY` names another one.
+	#[test]
+	fn loopback_api_skips_proxies() {
+		// Port 0 never accepts, so a proxied request fails.
+		let env = test_env::Env::without(&["NO_PROXY", "no_proxy", "REQUEST_METHOD"])
+			.set("HTTP_PROXY", "http://127.0.0.1:0")
+			.set("http_proxy", "http://127.0.0.1:0");
+		if !env.isolate() {
+			return;
+		}
+		moq_tokio::crypto::install_default();
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let port = listener.local_addr().unwrap().port();
+			let url: Url = format!("http://localhost:{port}/").parse().unwrap();
+			let tls = moq_tokio::tls::Connect::default().build().unwrap();
+			let client = build(&url, &tls, &[]).unwrap();
+			let server = async {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut data = [0; 4096];
+				assert!(stream.read(&mut data).await.unwrap() > 0);
+				stream
+					.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+					.await
+					.unwrap();
+			};
+			// The request goes first, so one sent to the proxy fails instead of leaving the server waiting.
+			let response = async { client.request(&url).send().await.unwrap() };
+			let (response, ()) = tokio::join!(response, server);
+			assert!(response.status().is_success());
+		});
 	}
 
 	#[tokio::test]
@@ -367,7 +657,12 @@ mod tests {
 			"mesh verification must remain intact"
 		);
 		assert!(
-			build(&config.build().unwrap(), &[dir.path().join("missing.pem")]).is_err(),
+			build(
+				&"https://api.test/".parse().unwrap(),
+				&config.build().unwrap(),
+				&[dir.path().join("missing.pem")]
+			)
+			.is_err(),
 			"malformed API roots must fail before polling"
 		);
 	}

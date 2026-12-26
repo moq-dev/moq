@@ -19,10 +19,6 @@ use std::ops::*;
 
 use super::TimeDelta;
 
-#[allow(
-    dead_code,
-    reason = "WebRTC's unit API, kept whole so a refresh diffs cleanly"
-)]
 impl Timestamp {
     const ONE_SIDED: bool = false;
 

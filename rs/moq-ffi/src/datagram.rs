@@ -6,7 +6,7 @@ use std::task::{Poll, ready};
 
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
-use crate::ffi::{Background, OneShot, Polled};
+use crate::ffi::{Background, OneShot, Poisonable, Polled};
 use crate::media::MoqDatagram;
 use crate::producer::{Child, Children, MoqBroadcastProducer};
 
@@ -85,10 +85,10 @@ impl MoqBroadcastConsumer {
 				let mut open = binding
 					.open(move |broadcast| {
 						// Drop any prior in-flight consumer before opening on a replacement pin.
-						*current_consumer.lock().expect("datagram consumer poisoned") = None;
+						*current_consumer.lock().recover() = None;
 						let mut consumer = broadcast.datagrams(&track)?;
 						consumer.set_priority(current_priority.load(Ordering::Relaxed));
-						*current_consumer.lock().expect("datagram consumer poisoned") = Some(consumer);
+						*current_consumer.lock().recover() = Some(consumer);
 						Ok(DatagramOpening {
 							consumer: current_consumer.clone(),
 						})
@@ -187,7 +187,8 @@ impl MoqDatagramProducer {
 
 	/// Wait until the aggregate subscriber priority differs from `last`.
 	pub async fn priority_changed(&self, last: Option<i8>) -> Result<Option<i8>, MoqError> {
-		self.inner
+		let result = self
+			.inner
 			.wait(|producer, waiter| {
 				// The producer compares against what it last returned, which another call on this
 				// shared handle may have moved past `last`. Register first, then compare to `last`,
@@ -206,13 +207,20 @@ impl MoqDatagramProducer {
 					}
 				}
 			})
-			.await
+			.await;
+		// The wait ends as cancelled both when the producer is gone and when the runtime stops.
+		if result.is_err() && self.inner.peek(|_| ()).is_none() {
+			return Err(MoqError::Closed);
+		}
+		result
 	}
 
 	/// Finish the track; existing consumers drain their unread datagrams before its end.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.inner.take(|_| Ok(()))?.finish();
+		// Only a producer already gone refuses.
+		let producer = self.inner.take(|_| Ok(())).map_err(|_| MoqError::Closed)?;
+		producer.finish();
 		Ok(())
 	}
 
@@ -233,7 +241,7 @@ struct DatagramOpening {
 impl Drop for DatagramOpening {
 	fn drop(&mut self) {
 		// Release the in-flight consumer immediately when the opener is cancelled or replaced.
-		*self.consumer.lock().expect("datagram consumer poisoned") = None;
+		*self.consumer.lock().recover() = None;
 	}
 }
 
@@ -241,7 +249,7 @@ impl kio::Task for DatagramOpening {
 	type Output = moq_net::Result<moq_net::datagram::Consumer>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		let mut guard = self.consumer.lock().expect("datagram consumer poisoned");
+		let mut guard = self.consumer.lock().recover();
 		let result = ready!(guard.as_ref().expect("answers once").poll_info(waiter));
 		let consumer = guard.take().expect("answers once");
 		Poll::Ready(result.map(|_| consumer))
@@ -249,7 +257,7 @@ impl kio::Task for DatagramOpening {
 }
 
 /// Lifecycle of a datagram consumer, opening through a binding until accepted.
-#[allow(clippy::large_enum_variant, reason = "one per consumer, opening only until accepted")]
+#[expect(clippy::large_enum_variant, reason = "one per consumer, opening only until accepted")]
 enum Datagrams {
 	Opening {
 		name: String,
@@ -311,7 +319,7 @@ impl Datagrams {
 		match self {
 			Self::Opening { priority, current, .. } => {
 				priority.store(value, Ordering::Relaxed);
-				if let Some(consumer) = current.lock().expect("datagram consumer poisoned").as_mut() {
+				if let Some(consumer) = current.lock().recover().as_mut() {
 					consumer.set_priority(value);
 				}
 			}

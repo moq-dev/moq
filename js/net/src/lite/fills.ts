@@ -5,7 +5,17 @@ import { type Instant, now, sleepUntil } from "@moq/clock";
 import { type GetPromise, type Getter, race, Signal } from "@moq/signals";
 import { NotFound } from "../error.ts";
 import { fillChanged, wantedRuns } from "../fill.ts";
-import { hooks, insertRun, type Run, removeRun, runGaps, subtractRuns } from "../internal.ts";
+import {
+	cutRun,
+	hooks,
+	insertRun,
+	mergeRuns,
+	type Run,
+	removeRun,
+	runGaps,
+	runsFrom,
+	subtractRuns,
+} from "../internal.ts";
 import { GRACE } from "../ledger.ts";
 import type { Tail } from "../tail.ts";
 import type * as track from "../track.ts";
@@ -14,6 +24,12 @@ import { hasRanges, type Version } from "./version.ts";
 
 /** The lowest priority, which any fill's outranks. */
 const NO_PRIORITY = -128;
+
+/**
+ * The most recoveries out at once for groups a publisher gave up, whose number it chooses. More
+ * than one, so a slow recovery does not hold up the groups dropped after it.
+ */
+export const MAX_DROPPED = 4;
 
 /**
  * Why the subscription that asked for groups will not deliver them, and the error a reader asking
@@ -62,7 +78,10 @@ export function scoped(error: Error): Refusal {
 /** `runs` with `[start, end)` refused by `refusal` instead, so a repeated refusal costs nothing. */
 export function refuseRun(runs: readonly Refused[], start: bigint, end: bigint, refusal: Refusal): Refused[] {
 	if (start >= end) return [...runs];
-	return [...removeRun(runs, start, end), { start, end, refusal }].sort(byStart);
+	const refused = [...runs];
+	cutRun(refused, start, end);
+	refused.splice(runsFrom(refused, start), 0, { start, end, refusal });
+	return refused;
 }
 
 /** Groups left for a recovery's fallback verdict. */
@@ -72,7 +91,7 @@ export function recoveryGaps(tail: Tail, refused: readonly Refused[], start: big
 }
 
 /**
- * A subscription asking again, as history that never goes stale, for groups another one dropped as stale or
+ * A subscription asking again, for groups another one dropped as stale or
  * already delivered, which a fill still owes: what the subscriber opens for a {@link RangeFills}.
  */
 export interface RecoveryHandle {
@@ -97,14 +116,17 @@ export interface RecoveryHandle {
 
 class Recovery {
 	readonly handle: RecoveryHandle;
+	/** Whether it counts against {@link MAX_DROPPED}. */
+	readonly capped: boolean;
 	refused?: Refused[];
 	// The groups it refused and handed over, which it no longer covers, so a later request for
 	// them asks again rather than waiting on its other streams.
 	readonly released: Run[] = [];
 
 	// `ended` is called once it is over, so a wait need not hold a reaction on `done`.
-	constructor(handle: RecoveryHandle, ended: () => void) {
+	constructor(handle: RecoveryHandle, capped: boolean, ended: () => void) {
 		this.handle = handle;
+		this.capped = capped;
 		void handle.done.then((refused) => {
 			this.refused = refused;
 			ended();
@@ -137,10 +159,10 @@ export interface FillAsk {
  * refuses a fill. A range start speaks only for its range: once the range retires, a later one
  * asking for the same groups may start lower. A group it drops as stale is officially dropped,
  * and one it already accounted for (delivered before and since evicted) it never sends again, so
- * a recovery asks for either on its own history subscription: a stale run once, and an
- * accounted group as often as it is evicted again before its fill answers. This cache evicts only
- * groups idle past their expiry, so each recovery lands a group its fill answers. Nothing newer
- * judges it stale there, so once every hop forgot a run, a narrow reader takes its stale groups.
+ * a recovery asks for either on its own subscription. A finite recovery uses the widest budget of
+ * the fills it covers, with an unlimited request for unresolved keys. At most {@link MAX_DROPPED}
+ * for groups the publisher gave up are out at once, and the rest wait off the subscription. Any
+ * other goes out at once.
  *
  * A group stays asked until its stream finishes, since narrowing the subscription under a stream
  * still arriving would reset it.
@@ -155,7 +177,7 @@ export class RangeFills {
 	readonly #copy: track.Producer;
 	// Each run goes on its own subscription before lite-07 or after the original feed ends.
 	#perRun: boolean;
-	readonly #recover: (groups: Run, priority: number) => RecoveryHandle;
+	readonly #recover: (groups: Run, priority: number, maxAge: number | null) => RecoveryHandle;
 	#held: track.FillGroups[] = [];
 	/** What the subscription asks for the fills now. */
 	ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
@@ -170,9 +192,15 @@ export class RangeFills {
 	// Groups below where a fill's range starts, with the asked run that range carries, which stand
 	// only while that range is live.
 	#skipped: (Run & { asked: Run })[] = [];
-	// Groups dropped as stale, which a recovery has yet to ask for.
+	// Groups the subscription dropped, which a recovery has yet to ask for.
 	#toRecover: Run[] = [];
-	// Groups a recovery asks for now, which the subscription leaves out meanwhile.
+	// Joined prefixes to check against fresh demand after readers see the verdict.
+	#recheck: Run[] = [];
+	// Those still owed, which a recovery has yet to ask for without a max age.
+	#unlimited: Run[] = [];
+	// The declared skips found between runs the held fills owe.
+	#parting: Run[] = [];
+	// Groups a recovery asks for now, or is waited on to, which the subscription leaves out meanwhile.
 	#recovering: Run[] = [];
 	// Groups recovered once already, which a second stale drop refuses.
 	#recovered: Run[] = [];
@@ -180,7 +208,11 @@ export class RangeFills {
 	#closed = false;
 
 	/** The fills of `copy`, whose upstream speaks `version`, each recovery opened by `recover`. */
-	constructor(copy: track.Producer, version: Version, recover: (groups: Run, priority: number) => RecoveryHandle) {
+	constructor(
+		copy: track.Producer,
+		version: Version,
+		recover: (groups: Run, priority: number, maxAge: number | null) => RecoveryHandle,
+	) {
 		this.#copy = copy;
 		this.#perRun = !hasRanges(version);
 		this.#recover = recover;
@@ -189,6 +221,11 @@ export class RangeFills {
 	/** Whether no fill is held, asked for, or recovering. */
 	isEmpty(): boolean {
 		return this.#held.length === 0 && this.ask.groups.length === 0 && this.#recoveries.size === 0;
+	}
+
+	/** How many runs a {@link poll} covers, about. */
+	get size(): number {
+		return this.#held.length + this.ask.groups.length + this.#recovering.length + this.#refused.length;
 	}
 
 	/** Whether a recovery is still out. */
@@ -250,49 +287,58 @@ export class RangeFills {
 	 * will not deliver, and recompute what to ask. `tail` is the subscription's, and `read` whether
 	 * anyone still reads the track. Returns whether the ask changed, or whether it {@link isEmpty}:
 	 * a subscription holding its FIN for the fills waits on either.
+	 *
+	 * Each pass over the runs is linear in them, as a publisher chooses how many it makes.
 	 */
 	poll(tail: Tail, read: boolean): boolean {
 		const empty = this.isEmpty();
-		// The groups the subscription already spent (accounted for, or forgot whether it did), which
-		// it never sends again, are
-		// recovered on their own, as often as the cache evicts them before a reader takes them: a key
-		// a reader is owed is never lost to the cache. Mirrors the Rust `RangeFills::poll`.
 		const asked: Run[] = [];
+		const wants: Run[][] = [];
 		for (const fill of this.#held) {
-			const run = nextRun(fill);
+			const runs = wantedRuns(fill);
+			wants.push(runs);
+			const run = nextRun(fill, runs);
 			if (run) insertRun(asked, run.start, run.end);
 		}
-		for (const run of asked) {
-			for (const gone of tail.spent(run.start, run.end)) {
-				for (const gap of runGaps(this.#recovering, gone.start, gone.end))
-					for (const owed of this.#unrefused(gap.start, gap.end))
-						insertRun(this.#toRecover, owed.start, owed.end);
-			}
-		}
-		// Each stale run goes out on its own history subscription, once, with the priority
-		// of the fills held now: the last ask may predate them.
-		let priority = this.ask.priority;
-		for (const fill of this.#held) priority = Math.max(priority, fill.priority);
-		for (const run of this.#toRecover.splice(0)) {
-			insertRun(this.#recovered, run.start, run.end);
-			insertRun(this.#recovering, run.start, run.end);
-			this.#recoveries.add(new Recovery(this.#recover(run, priority), () => this.#bump()));
-		}
-		// What a finished recovery did not deliver stands refused.
-		for (const done of this.#recoveries) {
-			if (!done.refused) continue;
-			this.#recoveries.delete(done);
-			for (const refused of done.refused) this.#setRefused(refused.start, refused.end, refused.refusal);
-		}
-		// What a recovery still out refused since the last poll answers the fills owing it now,
-		// rather than waiting on its other streams. Taken once, so once those fills end, a later
-		// request for the same groups asks again rather than reading it back.
+		// Only the track can settle OLD against each reader's budget and end. A finite
+		// start can also omit a prefix without a verdict. Ask once without expiry for
+		// outstanding keys, even when the original subscription is still draining.
+		for (const gap of this.#recheck.splice(0))
+			for (const run of clip(asked, gap.start, gap.end)) insertRun(this.#unlimited, run.start, run.end);
+		// One that ended gives its place to what waits, so before any opens.
 		for (const recovery of this.#recoveries) {
-			for (const refused of recovery.handle.takeRefused()) {
-				this.#setRefused(refused.start, refused.end, refused.refusal);
-				insertRun(recovery.released, refused.start, refused.end);
+			if (recovery.refused) this.#recoveries.delete(recovery);
+			for (const { start, end, refusal } of recovery.refused ?? recovery.handle.takeRefused()) {
+				if (refusal.kind === "stale") {
+					for (const gap of runGaps(recovery.released, start, end))
+						insertRun(this.#recheck, gap.start, gap.end);
+				} else this.#setRefused(start, end, refusal);
+				insertRun(recovery.released, start, end);
 			}
 		}
+		this.#cover();
+		// The groups the subscription already spent (accounted for, or forgot whether it did), which
+		// it never sends again, are recovered on their own, as often as the cache evicts them before a
+		// reader takes them: a key a reader is owed is never lost to the cache. Mirrors the Rust
+		// `RangeFills::poll`.
+		const evicted: Run[] = [];
+		for (const run of this.#unrefused(subtractRuns(asked, this.#recovering))) {
+			// One whose verdict the track forgot waits its turn among them, as the drops between it and the
+			// next are asked with it: a long history forgets many at once.
+			const given = mergeRuns(
+				tail.droppedIn(run.start, run.end),
+				hooks.unprovenOn(this.#copy, run.start, run.end).flatMap(({ start, end }) => tail.spent(start, end)),
+			);
+			for (const gone of given) insertRun(this.#toRecover, gone.start, gone.end);
+			evicted.push(...subtractRuns(tail.spent(run.start, run.end), given));
+		}
+		// Answered while they waited, or their readers left.
+		const wanted = mergeRuns(...wants);
+		this.#toRecover = this.#acrossSkips(this.#toRecover.flatMap(({ start, end }) => clip(wanted, start, end)));
+		this.#unlimited = this.#acrossSkips(this.#unlimited.flatMap(({ start, end }) => clip(wanted, start, end)));
+		for (const run of this.#acrossSkips(evicted)) this.#recoverRun(run, false);
+		for (const run of this.#admit(this.#unlimited)) this.#open(run, null, true);
+		for (const run of this.#admit(this.#toRecover)) this.#recoverRun(run, true);
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
 		this.#cover();
@@ -302,15 +348,15 @@ export class RangeFills {
 
 		const ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 		// Every run a held fill still owes, recovered or not.
-		const owed: Run[] = [];
+		const owes: Run[][] = [];
 		const held: track.FillGroups[] = [];
 		// Not asked of the subscription: a run being recovered waits on its own, and a group already
 		// refused is answered once its fill reaches it.
-		const waiting = [...this.#recovering];
-		for (const refused of this.#refused) insertRun(waiting, refused.start, refused.end);
+		const waiting = this.avoid();
 		for (const fill of this.#held) {
 			for (;;) {
-				const run = nextRun(fill);
+				const runs = wantedRuns(fill);
+				const run = nextRun(fill, runs);
 				if (!run) {
 					fill.close();
 					break;
@@ -323,7 +369,7 @@ export class RangeFills {
 					answer(refused.refusal, fill, max(run.start, refused.start), min(run.end, refused.end));
 					continue;
 				}
-				insertRun(owed, run.start, run.end);
+				owes.push(runs);
 				for (const gap of runGaps(waiting, run.start, run.end)) insertRun(ask.groups, gap.start, gap.end);
 				ask.priority = Math.max(ask.priority, fill.priority);
 				if (fill.order === "descending") ask.order = "descending";
@@ -332,19 +378,23 @@ export class RangeFills {
 			}
 		}
 		this.#held = held;
+		ask.groups = this.#acrossSkips(ask.groups);
+		const owed = mergeRuns(...owes);
 
 		// A refusal answers only the fills owing it now: trimmed to the groups a held fill still
 		// covers, so a later request for the rest asks again, and a loss it named stays recorded on
 		// the track alone.
 		const covered: Run[] = [];
 		for (const fill of held) if (fill.start < fill.end) insertRun(covered, fill.start, fill.end);
+		const spanned = { start: covered.at(0)?.start ?? 0n, end: covered.at(-1)?.end ?? 0n };
+		this.#parting = clip(this.#parting, spanned.start, spanned.end);
 		this.#refused = this.#refused.flatMap((run) =>
 			clip(covered, run.start, run.end).map((part) => ({ ...part, refusal: run.refusal })),
 		);
 
 		// Each run goes out on its own subscription, asked again by the next pass, which polls it.
 		if (this.#perRun && ask.groups.length > 0) {
-			this.#toRecover = ask.groups;
+			for (const run of ask.groups) this.#recoverRun(run, false);
 			return this.poll(tail, read) || this.isEmpty() !== empty;
 		}
 
@@ -392,7 +442,7 @@ export class RangeFills {
 		this.#draining = draining;
 		// A run being recovered leaves the subscription, even out of a run kept whole: the subscription
 		// dropped it for good, so asking it there again would never be answered.
-		const remaining = this.#recovering.reduce((runs, run) => removeRun(runs, run.start, run.end), groups);
+		const remaining = subtractRuns(groups, this.#recovering);
 		// What finishes a stream still asks with what its fills asked.
 		if (this.#held.length === 0 && remaining.length > 0) {
 			ask.priority = this.ask.priority;
@@ -407,6 +457,7 @@ export class RangeFills {
 
 	/** Resolves once any input {@link poll} reads may have changed, whether `demand` reads among them. */
 	changed(tail: Tail, demand: track.Demand): Promise<unknown> {
+		if (this.#recheck.length > 0) return Promise.resolve();
 		const wakes: unknown[] = [
 			Signal.race(
 				this.#bumped,
@@ -431,6 +482,9 @@ export class RangeFills {
 		for (const fill of this.#held.splice(0)) fill.close();
 		for (const recovery of this.#recoveries) recovery.handle.cancel();
 		this.#recoveries.clear();
+		this.#toRecover = [];
+		this.#recheck = [];
+		this.#unlimited = [];
 		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 		this.#bump();
 	}
@@ -440,11 +494,71 @@ export class RangeFills {
 		return this.#closed;
 	}
 
-	// The keys of `[start, end)` neither the subscription nor a recovery said it will not deliver,
+	// Sorted `runs` with those only declared skips part joined into one, which one request answers:
+	// history the publisher expired is as many runs as it had groups, too many to ask a few at a time.
+	// The skips stay known while a held fill spans them, and a verdict the track's bounded record
+	// already forgot parts nothing either: the answers to a long history push the first ones out.
+	// Mirrors the Rust `RangeFills::across_skips`.
+	#acrossSkips(runs: readonly Run[]): Run[] {
+		const joined: Run[] = [];
+		for (const run of runs) {
+			const last = joined.at(-1);
+			if (last && this.#skips(last.end, run.start)) last.end = run.end;
+			else joined.push({ ...run });
+		}
+		return joined;
+	}
+
+	// Whether every key of `[start, end)` was declared skipped, or accounted for by a verdict the
+	// track forgot, remembered if so.
+	#skips(start: bigint, end: bigint): boolean {
+		if (runGaps(this.#parting, start, end).length === 0) return true;
+		const given = mergeRuns(
+			hooks.skippedOn(this.#copy, start, end),
+			hooks.unprovenOn(this.#copy, start, end),
+			clip(this.#parting, start, end),
+		);
+		if (runGaps(given, start, end).length > 0) return false;
+		insertRun(this.#parting, start, end);
+		return true;
+	}
+
+	// Take from `waiting` the runs there are places for, the first a reader reaches first.
+	#admit(waiting: Run[]): Run[] {
+		let places = MAX_DROPPED;
+		for (const recovery of this.#recoveries) if (recovery.capped) places--;
+		if (places <= 0) return [];
+		return this.ask.order === "ascending" ? waiting.splice(0, places) : waiting.splice(-places).reverse();
+	}
+
+	// Ask for `run` again, counted recovered. Only the fills covering it contribute to its budget,
+	// and history needs all of it.
+	#recoverRun(run: Run, capped: boolean): void {
+		let maxAge: number | null | undefined;
+		for (const fill of this.#held) {
+			if (fill.start >= run.end || fill.end <= run.start) continue;
+			const age = fill.maxDelay?.asMillis();
+			if (age === undefined) {
+				maxAge = null;
+				break;
+			}
+			maxAge = Math.max(maxAge ?? 0, age);
+		}
+		insertRun(this.#recovered, run.start, run.end);
+		this.#open(run, maxAge ?? null, capped);
+	}
+
+	#open(run: Run, maxAge: number | null, capped: boolean): void {
+		let priority = this.ask.priority;
+		for (const fill of this.#held) priority = Math.max(priority, fill.priority);
+		this.#recoveries.add(new Recovery(this.#recover(run, priority, maxAge), capped, () => this.#bump()));
+	}
+
+	// The keys of `runs` neither the subscription nor a recovery said it will not deliver,
 	// nor the subscriber's own range starts past: a refusal answers only its own keys, so a group
 	// past a skipped run is still owed.
-	#unrefused(start: bigint, end: bigint): Run[] {
-		return subtractRuns(subtractRuns([{ start, end }], this.#refused), this.#skipped);
+	#unrefused(runs: readonly Run[]): Run[] {
+		return subtractRuns(subtractRuns(runs, this.#refused), this.#skipped);
 	}
 
 	// Why the subscription or a recovery will not deliver the run of groups from `first`, if it
@@ -458,12 +572,13 @@ export class RangeFills {
 		return { start: skipped.start, end: skipped.end, refusal: passing(new NotFound(`group ${skipped.start}`)) };
 	}
 
-	// What the recoveries still out cover: each its groups less what it refused and handed over.
+	// What the recoveries still out cover, each its groups less what it refused and handed over, and
+	// what waits for one.
 	#cover(): void {
-		this.#recovering = [];
-		for (const { groups, released } of this.#recoveries)
-			for (const gap of runGaps(released, groups.start, groups.end))
-				insertRun(this.#recovering, gap.start, gap.end);
+		const covered = [...this.#recoveries].map(({ groups, released }) =>
+			runGaps(released, groups.start, groups.end),
+		);
+		this.#recovering = mergeRuns(this.#recheck, this.#toRecover, this.#unlimited, ...covered);
 	}
 
 	#setRefused(start: bigint, end: bigint, refusal: Refusal): void {
@@ -472,9 +587,7 @@ export class RangeFills {
 
 	/** The groups the ask leaves out on purpose: refused, or recovered on their own. */
 	avoid(): Run[] {
-		const avoid = [...this.#recovering];
-		for (const refused of this.#refused) insertRun(avoid, refused.start, refused.end);
-		return avoid;
+		return mergeRuns(this.#recovering, this.#refused);
 	}
 
 	/**
@@ -492,9 +605,8 @@ export class RangeFills {
 	}
 }
 
-// The run `fill` owes first in its order, extending from the group it owes first.
-function nextRun(fill: track.FillGroups): Run | undefined {
-	const owed = wantedRuns(fill);
+// The run of those `fill` owes that it owes first in its order, extending from the group it owes first.
+function nextRun(fill: track.FillGroups, owed: readonly Run[]): Run | undefined {
 	return fill.order === "ascending" ? owed[0] : owed.at(-1);
 }
 
@@ -555,14 +667,11 @@ function answer(refusal: Refusal, fill: track.FillGroups, start: bigint, end: bi
 	else fill.refuseGroups(start, end, refusal.error);
 }
 
-// The parts of `runs` inside `[start, end)`.
+// The parts of sorted, disjoint `runs` inside `[start, end)`.
 function clip(runs: readonly Run[], start: bigint, end: bigint): Run[] {
 	const parts: Run[] = [];
-	for (const run of runs) {
-		const from = max(run.start, start);
-		const to = min(run.end, end);
-		if (from < to) parts.push({ start: from, end: to });
-	}
+	for (let i = runsFrom(runs, start); i < runs.length && runs[i].start < end; i++)
+		parts.push({ start: max(runs[i].start, start), end: min(runs[i].end, end) });
 	return parts;
 }
 

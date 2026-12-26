@@ -6,9 +6,8 @@
  * and asks one range-minimum question, whatever else the audience holds. A start between groups
  * stands for the group containing it, which a range starting at or before it covers too, so spans
  * merge as they do over starts. Ranges with no time start can't be placed on that line and are
- * counted by value instead: live joins by lag and end under the largest max among them, since where
- * a join lands doesn't depend on it, and ranges from the oldest group under the furthest end, which
- * takes in the rest.
+ * counted by value instead: live joins by end under the largest max among them, whose groups take in
+ * the rest's, and ranges from the oldest group under the furthest end, which does too.
  *
  * All that holds within one policy, since folding a range into one at another policy would lose its
  * priority or order. Across policies a range is dropped only once ranges at policies that
@@ -21,15 +20,14 @@
  * @module
  */
 
-import type { Duration } from "@moq/clock";
 import { Counts, Cover } from "./cover.ts";
 import type { Range } from "./track.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
 import {
 	compare,
 	isEmpty,
-	joinOf,
-	maxOf,
+	isLive,
+	liveStart,
 	policyOf,
 	policyRank,
 	rangeBudget,
@@ -45,8 +43,8 @@ type Shape =
 	| { kind: "open" }
 	/** A time range, as the exclusive span of starts it covers, {@link UNBOUNDED} when open. */
 	| { kind: "time"; start: bigint; end: bigint }
-	/** A live join, by lag and end, and its budget. */
-	| { kind: "join"; join: string; min: Duration | null; budget: number }
+	/** A live join, by its end, and its budget. */
+	| { kind: "live"; end: bigint | undefined; budget: number }
 	/** A range from the oldest group, by its end. */
 	| { kind: "oldest"; end: bigint };
 
@@ -55,9 +53,7 @@ function shapeOf(range: Range): Shape {
 	const start = rangeTime(range);
 	const end = range.end;
 	if (start !== undefined) return { kind: "time", start, end: end === undefined ? UNBOUNDED : end + 1n };
-	const join = joinOf(range);
-	if (join !== undefined && typeof range.start === "object")
-		return { kind: "join", join, min: range.start.live.min, budget: rangeBudget(range) };
+	if (isLive(range)) return { kind: "live", end, budget: rangeBudget(range) };
 	if (end === undefined) return { kind: "open" };
 	return { kind: "oldest", end };
 }
@@ -155,8 +151,8 @@ class Above {
 	#runs: { start: bigint; end: bigint }[] = [];
 	// The furthest end of a range from the oldest group.
 	#oldest: bigint | undefined;
-	// Live joins by lag and end, under the widest budget.
-	#joins = new Map<string, number>();
+	// Live joins by end, under the widest budget.
+	#live = new Map<bigint | undefined, number>();
 
 	covers(range: Range): boolean {
 		if (this.#all) return true;
@@ -178,8 +174,8 @@ class Above {
 				const run = this.#runs[low - 1];
 				return run !== undefined && shape.end <= run.end;
 			}
-			case "join":
-				return (this.#joins.get(shape.join) ?? -1) >= shape.budget;
+			case "live":
+				return (this.#live.get(shape.end) ?? -1) >= shape.budget;
 			case "oldest":
 				return this.#oldest !== undefined && this.#oldest >= shape.end;
 		}
@@ -199,8 +195,8 @@ class Above {
 				case "time":
 					spans.push({ start: shape.start, end: shape.end });
 					break;
-				case "join":
-					this.#joins.set(shape.join, Math.max(this.#joins.get(shape.join) ?? -1, shape.budget));
+				case "live":
+					this.#live.set(shape.end, Math.max(this.#live.get(shape.end) ?? -1, shape.budget));
 					break;
 				case "oldest":
 					this.#oldest = this.#oldest === undefined || shape.end > this.#oldest ? shape.end : this.#oldest;
@@ -228,9 +224,8 @@ class Class {
 	#time = new Cover();
 	// Ranges from the oldest group with an end, by end: the furthest takes in the rest.
 	#oldest = new Counts<bigint>();
-	// Live joins by lag and end, each with the budgets its holders ask under, and the range asking
-	// the widest.
-	#joins = new Map<string, { budgets: Counts<number>; min: Duration | null; end: bigint | undefined }>();
+	// Live joins by end, each with the budgets its holders ask under.
+	#live = new Map<bigint | undefined, Counts<number>>();
 	// The last union read, until a change moves it.
 	#union?: Range[];
 
@@ -252,8 +247,8 @@ class Class {
 			case "open":
 			case "time":
 				return false;
-			case "join":
-				return (this.#joins.get(shape.join)?.budgets.last() ?? -1) >= shape.budget;
+			case "live":
+				return (this.#live.get(shape.end)?.last() ?? -1) >= shape.budget;
 			case "oldest":
 				return (this.#oldest.last() ?? -1n) >= shape.end;
 		}
@@ -276,14 +271,11 @@ class Class {
 				changed = uncovered && this.#open === 0;
 				break;
 			}
-			case "join": {
-				let held = this.#joins.get(shape.join);
-				if (!held) {
-					held = { budgets: new Counts<number>(), min: shape.min, end: range.end };
-					this.#joins.set(shape.join, held);
-				}
-				const widest = held.budgets.last();
-				held.budgets.add(shape.budget);
+			case "live": {
+				const budgets = this.#live.get(shape.end) ?? new Counts<number>();
+				this.#live.set(shape.end, budgets);
+				const widest = budgets.last();
+				budgets.add(shape.budget);
 				changed = (widest === undefined || shape.budget > widest) && this.#open === 0;
 				break;
 			}
@@ -312,13 +304,13 @@ class Class {
 				this.#time.add(shape.start, shape.end, -1);
 				changed = this.#open === 0 && this.#time.least(shape.start, shape.end) <= 0;
 				break;
-			case "join": {
-				const held = this.#joins.get(shape.join);
-				if (!held) break;
-				const widest = held.budgets.last();
-				held.budgets.remove(shape.budget);
-				const now = held.budgets.last();
-				if (now === undefined) this.#joins.delete(shape.join);
+			case "live": {
+				const budgets = this.#live.get(shape.end);
+				if (!budgets) break;
+				const widest = budgets.last();
+				budgets.remove(shape.budget);
+				const now = budgets.last();
+				if (now === undefined) this.#live.delete(shape.end);
 				changed = now !== widest && this.#open === 0;
 				break;
 			}
@@ -354,10 +346,10 @@ class Class {
 			.map((run) => (run.end === UNBOUNDED ? { start: run.start } : { start: run.start, end: run.end - 1n }));
 		const furthest = this.#oldest.last();
 		if (furthest !== undefined) union.push({ end: furthest });
-		for (const { budgets, min, end } of this.#joins.values()) {
+		for (const [end, budgets] of this.#live) {
 			const widest = budgets.last();
 			if (widest === undefined) continue;
-			const range: Range = { start: { live: { min, max: maxOf(widest) } } };
+			const range: Range = { start: liveStart(widest) };
 			if (end !== undefined) range.end = end;
 			union.push(range);
 		}

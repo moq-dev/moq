@@ -61,8 +61,12 @@ const MAX_DATA_OFFSET: usize = 64 * 1024;
 ///
 /// Supports legacy H.264 + AAC and the enhanced-RTMP FourCC codecs (HEVC, AV1,
 /// VP9, Opus, AC-3, E-AC-3), the payloads produced by RTMP encoders and
-/// `ffmpeg -f flv`. Unsupported codecs fail the import; `onMetaData` script tags are logged
-/// and dropped.
+/// `ffmpeg -f flv`. Unsupported codecs fail the import.
+///
+/// An `onMetaData` script tag's `framerate`, `videodatarate`, and `audiodatarate` fill the catalog
+/// fields the stream leaves unset, for the default video and audio track configured after it, and
+/// `videodatarate` outranks the bitrate an SPS declares. The rest of it and every other script tag
+/// is logged and dropped.
 ///
 /// Legacy and single-track enhanced tags carry one video and one audio track;
 /// enhanced-RTMP multitrack tags carry several of each, addressed by track id,
@@ -88,6 +92,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	/// True once the 9-byte FLV file header and its `PreviousTagSize0` have been consumed.
 	header_seen: bool,
 	dropped_metadata: u64,
+	/// The last `onMetaData`, for the default tracks configured after it.
+	metadata: super::metadata::Metadata,
 
 	/// Demuxed video tracks keyed by RTMP track id (legacy / single-track tags use
 	/// [`DEFAULT_TRACK_ID`]).
@@ -234,6 +240,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			buffer: BytesMut::new(),
 			header_seen: false,
 			dropped_metadata: 0,
+			metadata: Default::default(),
 			video: BTreeMap::new(),
 			audio: BTreeMap::new(),
 			input: crate::container::Input::Open,
@@ -319,18 +326,23 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// FLV timestamps are milliseconds: a 24-bit field plus an 8-bit
 			// most-significant extension byte.
 			let timestamp = (read_u24(&self.buffer[4..7]) as u64) | ((self.buffer[7] as u64) << 24);
-			let body = Bytes::copy_from_slice(&self.buffer[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size]);
-			self.buffer.advance(total);
+			// Taken without a copy and dropped before the next read, which reuses its space: a
+			// frame copies out just its own payload.
+			let tag = self.buffer.split_to(total);
+			let body = &tag[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size];
 
 			match tag_type {
-				TAG_VIDEO => self.handle_video(&body, timestamp)?,
-				TAG_AUDIO => self.handle_audio(&body, timestamp)?,
-				TAG_SCRIPT => {
-					self.dropped_metadata += 1;
-					if self.dropped_metadata == 1 {
-						tracing::warn!(count = self.dropped_metadata, "discarding FLV script metadata");
+				TAG_VIDEO => self.handle_video(body, timestamp)?,
+				TAG_AUDIO => self.handle_audio(body, timestamp)?,
+				TAG_SCRIPT => match super::metadata::Metadata::parse(body) {
+					Some(metadata) => self.metadata = metadata,
+					None => {
+						self.dropped_metadata += 1;
+						if self.dropped_metadata == 1 {
+							tracing::warn!(count = self.dropped_metadata, "discarding FLV script metadata");
+						}
 					}
-				}
+				},
 				other => tracing::debug!(tag_type = other, "ignoring unknown FLV tag"),
 			}
 		}
@@ -360,7 +372,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let data = &body[5..];
 
 		match avc_packet_type {
-			AVC_SEQUENCE_HEADER => self.video_record(DEFAULT_TRACK_ID, b"avc1", data),
+			AVC_SEQUENCE_HEADER => self.video_record(DEFAULT_TRACK_ID, b"avc1", data, timestamp),
 			AVC_NALU => self.write_video(
 				DEFAULT_TRACK_ID,
 				data,
@@ -370,6 +382,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			),
 			// AVCPacketType 2 is "end of sequence"; nothing to emit.
 			_ => Ok(()),
+		}
+	}
+
+	/// What `onMetaData` states about track `track_id`: it describes the default tracks only.
+	fn metadata(&self, track_id: u8) -> super::metadata::Metadata {
+		match track_id {
+			DEFAULT_TRACK_ID => self.metadata,
+			_ => Default::default(),
 		}
 	}
 
@@ -433,7 +453,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		match packet_type {
 			VIDEO_PACKET_SEQUENCE_START => {
 				let config = match fourcc {
-					b"avc1" | b"hvc1" => return self.video_record(track_id, fourcc, payload),
+					b"avc1" | b"hvc1" => return self.video_record(track_id, fourcc, payload, timestamp),
 					b"av01" => crate::codec::av1::config_from_av1c(payload)?,
 					// VP9 carries its config in band; the SequenceStart vpcC is
 					// redundant with the key-frame header we configure from.
@@ -442,7 +462,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						return Err(crate::Error::UnknownFormat(format!("FLV video FourCC {other:?}")));
 					}
 				};
-				self.init_video(track_id, config)
+				self.init_video(track_id, config, timestamp)
 			}
 			VIDEO_PACKET_CODED_FRAMES | VIDEO_PACKET_CODED_FRAMES_X => {
 				// hvc1/avc1 CodedFrames prefix a 3-byte composition time; CodedFramesX
@@ -461,7 +481,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				// A malformed header drops just this frame rather than aborting the stream.
 				if fourcc == b"vp09" && keyframe {
 					match crate::codec::vp9::config_from_keyframe(data) {
-						Ok(Some(config)) => self.init_video(track_id, config)?,
+						Ok(Some(config)) => self.init_video(track_id, config, timestamp)?,
 						Ok(None) => {}
 						Err(err) => tracing::warn!(%err, "dropping malformed VP9 key frame"),
 					}
@@ -490,7 +510,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// config in band. Configure from each frame, which starts a new track only
 			// when the header changes, then write it.
 			let frame = &body[1..];
-			self.init_audio(DEFAULT_TRACK_ID, config_from_mp3(frame)?)?;
+			self.init_audio(DEFAULT_TRACK_ID, config_from_mp3(frame)?, timestamp)?;
 			return self.write_audio(DEFAULT_TRACK_ID, frame, timestamp);
 		}
 		if sound_format != AUDIO_FORMAT_AAC {
@@ -504,7 +524,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let data = &body[2..];
 
 		match aac_packet_type {
-			AAC_SEQUENCE_HEADER => self.init_audio(DEFAULT_TRACK_ID, config_from_asc(data)?),
+			AAC_SEQUENCE_HEADER => self.init_audio(DEFAULT_TRACK_ID, config_from_asc(data)?, timestamp),
 			AAC_RAW => self.write_audio(DEFAULT_TRACK_ID, data, timestamp),
 			_ => Ok(()),
 		}
@@ -573,7 +593,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						return Err(crate::Error::UnknownFormat(format!("FLV audio FourCC {other:?}")));
 					}
 				};
-				self.init_audio(track_id, config)
+				self.init_audio(track_id, config, timestamp)
 			}
 			AUDIO_PACKET_CODED_FRAMES => {
 				// MP3 / AC-3 / E-AC-3 carry their config in the frame header, so configure from
@@ -585,7 +605,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					_ => None,
 				};
 				if let Some(config) = config {
-					self.init_audio(track_id, config)?;
+					self.init_audio(track_id, config, timestamp)?;
 				}
 				self.write_audio(track_id, payload, timestamp)
 			}
@@ -730,7 +750,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Hand an H.264 (`avc1`) or H.265 (`hvc1`) sequence header to the track's codec importer,
 	/// which holds it until the next keyframe says whether the parameter sets also ride in band.
 	/// A header for another codec replaces the track.
-	fn video_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8]) -> crate::Result<()> {
+	fn video_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8], timestamp: u64) -> crate::Result<()> {
 		// No export takes a larger record, so the track could never play: say so to the caller, which
 		// may go on past a malformed header.
 		let codec = match fourcc {
@@ -743,6 +763,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			b"hvc1" => drop(crate::codec::h265::config_from_hvcc(record)?),
 			_ => drop(crate::codec::h264::config_from_avcc(record)?),
 		}
+		let metadata = self.metadata(track_id);
 		let last = match (self.video.get_mut(&track_id), fourcc) {
 			(
 				Some(VideoStream::H264 {
@@ -752,6 +773,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}),
 				b"avc1",
 			) if last.as_ref() != record => {
+				import.hint_rates(metadata.framerate, metadata.video_bitrate);
 				import.initialize(record)?;
 				captions.length_size = crate::codec::cea608::avcc_length_size(record);
 				captions
@@ -767,6 +789,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}),
 				b"hvc1",
 			) if last.as_ref() != record => {
+				import.hint_rates(metadata.framerate, metadata.video_bitrate);
 				import.initialize(record)?;
 				captions.length_size = crate::codec::cea608::hvcc_length_size(record);
 				captions
@@ -777,7 +800,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// Unchanged, the importer would only re-detect what its last keyframe already settled.
 			(Some(VideoStream::H264 { .. }), b"avc1") | (Some(VideoStream::H265 { .. }), b"hvc1") => return Ok(()),
 			_ => {
-				let result = self.build_record(track_id, fourcc, record);
+				let result = self.build_record(track_id, fourcc, record, timestamp);
 				return self.refuse(result);
 			}
 		};
@@ -785,7 +808,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
-	fn build_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8]) -> crate::Result<()> {
+	fn build_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8], timestamp: u64) -> crate::Result<()> {
 		let (codec, length_size) = match fourcc {
 			b"hvc1" => (
 				crate::codec::cea608::Codec::H265,
@@ -807,14 +830,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			},
 		});
 		let track = self.replace_video(track_id)?;
-		// Past the initial reservation, a fresh one still holds an unpublished catalog for this
-		// track's first keyframe, and holds nothing once the catalog went out.
-		let reserved = match &self.initial_reservation {
-			Some(reserved) => reserved.clone(),
-			None => self.catalog.reserve(),
-		};
+		let reserved = self.reserve(timestamp);
+		let metadata = self.metadata(track_id);
 		let hint = crate::catalog::VideoHint {
 			container: self.container.clone(),
+			framerate: metadata.framerate,
+			bitrate: metadata.video_bitrate,
 			..Default::default()
 		};
 		let record = Bytes::copy_from_slice(record);
@@ -843,12 +864,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// (Re)build the AV1/VP9 track `track_id` for `config`, unless it matches the current one.
-	fn init_video(&mut self, track_id: u8, config: VideoConfig) -> crate::Result<()> {
-		let result = self.build_video(track_id, config);
+	fn init_video(&mut self, track_id: u8, config: VideoConfig, timestamp: u64) -> crate::Result<()> {
+		let result = self.build_video(track_id, config, timestamp);
 		self.refuse(result)
 	}
 
-	fn build_video(&mut self, track_id: u8, mut config: VideoConfig) -> crate::Result<()> {
+	fn build_video(&mut self, track_id: u8, mut config: VideoConfig, timestamp: u64) -> crate::Result<()> {
 		config.container = self.container.clone();
 		if let Some(VideoStream::Plain(current)) = self.video.get(&track_id)
 			&& current.config == config
@@ -861,10 +882,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// unsupported container, a colliding timeline track), and a rendition published for a track
 		// we then fail to produce would be advertised to consumers but never served.
 		let wire = crate::catalog::hang::Wire::try_from(&config)?;
-		let media = match &self.initial_reservation {
-			Some(reserved) => reserved.video(net_track, wire, config.clone())?,
-			None => self.catalog.video(net_track, wire, config.clone())?,
-		};
+		// `config` stays as the stream states it, so new metadata alone never rebuilds the track.
+		let metadata = self.metadata(track_id);
+		let mut declared = config.clone();
+		declared.framerate = declared.framerate.or(metadata.framerate);
+		declared.bitrate = declared.bitrate.or(metadata.video_bitrate);
+		let media = self.reserve(timestamp).video(net_track, wire, declared)?;
 		self.video.insert(
 			track_id,
 			VideoStream::Plain(Box::new(PlainVideo {
@@ -878,12 +901,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// (Re)build the audio track `track_id` for `config`, unless it matches the current one.
-	fn init_audio(&mut self, track_id: u8, config: AudioConfig) -> crate::Result<()> {
-		let result = self.build_audio(track_id, config);
+	fn init_audio(&mut self, track_id: u8, config: AudioConfig, timestamp: u64) -> crate::Result<()> {
+		let result = self.build_audio(track_id, config, timestamp);
 		self.refuse(result)
 	}
 
-	fn build_audio(&mut self, track_id: u8, mut config: AudioConfig) -> crate::Result<()> {
+	fn build_audio(&mut self, track_id: u8, mut config: AudioConfig, timestamp: u64) -> crate::Result<()> {
 		config.container = self.container.clone();
 		if self.audio.get(&track_id).is_some_and(|s| s.config == config) {
 			return Ok(());
@@ -894,10 +917,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// unsupported container, a colliding timeline track), and a rendition published for a track
 		// we then fail to produce would be advertised to consumers but never served.
 		let wire = crate::catalog::hang::Wire::try_from(&config)?;
-		let media = match &self.initial_reservation {
-			Some(reserved) => reserved.audio(net_track, wire, config.clone())?,
-			None => self.catalog.audio(net_track, wire, config.clone())?,
-		};
+		let mut declared = config.clone();
+		declared.bitrate = declared.bitrate.or(self.metadata(track_id).audio_bitrate);
+		let media = self.reserve(timestamp).audio(net_track, wire, declared)?;
 		self.audio.insert(
 			track_id,
 			AudioStream {
@@ -910,6 +932,28 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			},
 		);
 		Ok(())
+	}
+
+	/// Reserve a track configured by the tag at `timestamp`, which starts there when added mid-stream.
+	///
+	/// Past the initial reservation, a fresh one still holds an unpublished catalog for the track's
+	/// config, and holds nothing once the catalog went out.
+	fn reserve(&self, timestamp: u64) -> crate::catalog::Reserved<E> {
+		match &self.initial_reservation {
+			Some(reserved) => reserved.clone(),
+			// The frame that released it anchored the timebase; a tag whose timestamp lands below
+			// the clock (such as a zero-stamped sequence header) leaves the start unset.
+			None => {
+				let reserved = self.catalog.reserve();
+				match Timestamp::from_millis(timestamp)
+					.ok()
+					.and_then(|at| self.timebase.shift(at).ok())
+				{
+					Some(at) => reserved.starting(at),
+					None => reserved,
+				}
+			}
+		}
 	}
 
 	/// Retire any existing video track `track_id` and allocate a fresh one.

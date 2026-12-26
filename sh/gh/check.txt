@@ -1,10 +1,22 @@
 python3 sh/version.py
+python3 sh/swole-pin.py
 actionlint
 zizmor --offline --quiet .github
 sh/gh/alert.sh check-coverage
 bun test ./sh/gh/alert.test.ts
+bun test ./sh/gh/workflow-security.test.ts
 bun sh/gh/check-runs.ts
 python3 sh/gh/test-inventory.py
-python3 bench/relay.test.py
-python3 sh/gh/nightly.test.py NightlyTest.test_every_nightly_benchmark_test_exists
 python3 sh/rs/select.test.py SelectTest.test_dispatch_scope_covers_rust_reads
+python3 sh/rs/select.test.py SelectTest.test_a_bench_selects_only_its_crate
+python3 sh/rs/select.test.py SelectTest.test_a_nested_crate_owns_its_files
+python3 sh/rs/select.test.py SelectTest.test_a_proof_or_doc_selects_only_its_readers
+python3 sh/rs/select.test.py SelectTest.test_a_read_selects_its_reader
+python3 sh/rs/select.test.py SelectTest.test_a_target_change_selects_only_its_crate
+python3 sh/rs/select.test.py SelectTest.test_an_unread_proof_or_doc_selects_nothing
+python3 sh/rs/select.test.py SelectTest.test_library_test_modules_are_test_only
+python3 sh/rs/select.test.py SelectTest.test_shared_json_regressions_select_the_codec
+python3 sh/rs/select.test.py SelectTest.test_shared_resume_regressions_select_net
+python3 sh/rs/select.test.py SelectTest.test_sweep_reuses_the_test_build_and_probes_both_schedules
+python3 sh/rs/select.test.py SelectTest.test_the_cross_lint_builds_no_wasi_target
+python3 sh/rs/select.test.py SelectTest.test_the_cross_lint_keeps_the_crates_that_name_a_platform

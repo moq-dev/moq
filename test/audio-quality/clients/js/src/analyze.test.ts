@@ -3,7 +3,7 @@ import { analyze, type Input, percentile, recovery } from "./analyze.ts";
 import type { Sample, Shaper } from "./schema.ts";
 
 const row = { runtime: "chromium", codec: "opus", rate: 48000, profile: "mild" } as const;
-const counters = { packets: 100, lost: 0, overflowed: 0, throttled: 0, delayed: 100, reordered: 0 };
+const counters = { packets: 100, lost: 0, overflowed: 0, throttled: 0, delayed: 100, reordered: 0, socketDropped: 0 };
 const shaper: Shaper = { seed: 7, status: 0, up: counters, down: counters };
 
 /** A clean run: 40 s of samples, the render clock 1000 ms behind the viewer's, the playhead 200 ms behind. */
@@ -68,6 +68,27 @@ test("percentile is nearest rank", () => {
 });
 
 describe("analyze", () => {
+	test("clipping is graded inside the window only, and the true peak in dBTP", () => {
+		const at = (i: number) => (i < 10 ? { clipped: 7, truePeak: 2 } : { clipped: i < 100 ? 7 : 9, truePeak: 0.5 });
+		const samples = clean().map((s, i) => ({ ...s, ...at(i) }));
+		expect(analyze(input(samples)).metrics).toMatchObject({ clipped_samples_total: 2, true_peak_dbtp_max: -6 });
+	});
+
+	test("a peak measured before the window is not the window's", () => {
+		// First audio is sample 0, so the 5 s warmup ends at sample 20, whose peak covers the warmup's end.
+		const samples = clean().map((s, i) => ({ ...s, truePeak: i <= 20 ? 1 : 0.5 }));
+		expect(analyze(input(samples)).metrics.true_peak_dbtp_max).toBe(-6);
+	});
+
+	test("clipping never measured, or a silent output's peak, is null", () => {
+		expect(analyze(input(clean())).metrics).toMatchObject({
+			clipped_samples_total: null,
+			true_peak_dbtp_max: null,
+		});
+		const silent = clean().map((s) => ({ ...s, clipped: 0, truePeak: 0 }));
+		expect(analyze(input(silent)).metrics).toMatchObject({ clipped_samples_total: 0, true_peak_dbtp_max: null });
+	});
+
 	test("a clean run has nothing to report and nothing void", () => {
 		const summary = analyze(input(clean()));
 		expect(summary.voids).toEqual([]);
@@ -193,5 +214,45 @@ describe("analyze", () => {
 		);
 		expect(summary.metrics.video_late_total).toBe(5);
 		expect(summary.voids.map((v) => v.assertion)).toContain("video");
+	});
+
+	test("an A/V row voids without every bitrate, and takes the ones its catalog leaves out", () => {
+		const frames = [480, 240].flatMap((height, half) =>
+			Array.from({ length: 600 }, (_, i) => {
+				const at = 1000 + (half * 600 + i) * (1000 / 30);
+				return { at, timestamp: at - 200, height };
+			}),
+		);
+		const samples = clean().map((s, i) => (i === 159 ? { ...s, frames } : s));
+		const environment = {
+			transport: "webtransport",
+			video: [
+				{ name: "hi", height: 480, framerate: 30 },
+				{ name: "lo", height: 240, framerate: 30 },
+			],
+		};
+		const unrated = analyze(input(samples, { environment }));
+		expect(unrated.voids).toEqual([{ assertion: "ladder", detail: "no bitrate is known for hi, lo, audio" }]);
+		expect(unrated.metrics.video_switches_total).toBeNull();
+
+		const encoded = {
+			audio: 128_000,
+			video: [
+				{ width: 640, height: 480, bitrate: 1_200_000 },
+				{ width: 320, height: 240, bitrate: 200_000 },
+			],
+		};
+		// Only 1.3 Mbit/s is left as the picture steps down, which the top rung fits without its audio.
+		const schedule = [
+			{ at: 0, bps: 4_000_000 },
+			{ at: 20_000, bps: 1_300_000 },
+		];
+		const known = analyze(input(samples, { environment, encoded, schedule }));
+		expect(known.voids).toEqual([]);
+		expect(known.metrics.video_switches_total).toBe(1);
+		expect(known.metrics.video_downgrade_ms_max).toBeCloseTo(1000, 0);
+
+		const silent = analyze(input(samples, { environment: { transport: "webtransport" }, encoded }));
+		expect(silent.voids).toEqual([{ assertion: "ladder", detail: "the catalog advertised no video" }]);
 	});
 });

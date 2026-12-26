@@ -2,9 +2,9 @@
 
 ## Goal
 
-Remove `auth::Handle::authorize(&Grant)` and duplicated session-side limit enforcement (`scoped`/`limit`/`within_limit`) from `moq-net`'s `lite` and `ietf` protocol drivers, driving live session and non-session (`moq-relay` `/fetch`, WebRTC, embedders) peer limits through dynamically-scoped `origin::Producer` and `origin::Consumer` handles instead. Closes [moq-dev/moq#12557](https://github.com/moq-dev/moq/issues/12557).
+Remove `auth::Handle::authorize(&Grant)` and duplicated session-side limit enforcement (`scoped`/`limit`/`within_limit`) from `moq-net`'s and `js/net`'s `lite` and `ietf` protocol drivers (per `AGENTS.md` Cross-Package Sync), driving live session and non-session (`moq-relay` `/fetch`, WebRTC, embedders) peer limits through dynamically-scoped `origin::Producer` and `origin::Consumer` (`Origin.Producer` and `Origin.Consumer` in `js/net`) handles instead. Closes [moq-dev/moq#12557](https://github.com/moq-dev/moq/issues/12557).
 
-Non-goals: removing wire token exchange (`auth::Handle::add` / `Credential`, peer's `granted` tally, `Handshake::requests` / `Issued` wire `AUTH` replies, or `moq-transport` per-request route tokens on `PUBLISH`/`PUBLISH_NAMESPACE`), wire protocol changes, updating hand-written `js/net` (retired in `0.23`), or `moq-ffi` bindings.
+Non-goals: removing wire token exchange (`auth::Handle::add` / `Credential`, peer's `granted` tally, `Handshake::requests` / `Issued` wire `AUTH` replies, or `moq-transport` per-request route tokens on `PUBLISH`/`PUBLISH_NAMESPACE`), wire protocol changes, or `moq-ffi` bindings.
 
 ## Plan
 
@@ -13,6 +13,8 @@ Settled decisions (2026-12-19, maintainer, `/quest-plan` on [moq-dev/moq#12557](
 - ✅ Remove `auth::Handle::authorize(&Grant)` and `#[cfg(feature = "_relay")] Session::scope()` in `0.23` (`phase = "breaking"`) so callers drive the session's dynamic `origin::Scope` directly rather than duplicating authorization or state snapshots on `Session` (`moq-relay`'s `session/activity.rs` reads live prefixes directly from the `origin::Scope` controllers owned by `auth::Lease` / `Admitted::serve`) (rejected: keeping `Handle::authorize` as a wrapper, keeping `Session::scope()` as a read-only snapshot).
 - ✅ Caller owns the full effective session scope via `origin::Scope` (unioning connection grant + accepted in-band `Issued` tokens), allowing deletion of `scoped`, `limit`, and `within_limit` from `auth::Link` and `auth::Gate` while keeping `Issued` for wire `AUTH` stream replies (`AUTH_OK`/`AUTH_GRANT`/`AUTH_ERROR`/revocation) (rejected: keeping a session-internal `Issued` grant overlay on top of `origin::Scope`).
 - ✅ Unify `moq-relay` onto dynamic `origin::Scope` for both MoQ sessions (eliminating `Prefixes::all()` in `Cluster::scope_session`) and non-session readers (HTTP `/fetch`, WebRTC egress).
+
+Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782)): ✅ retire `quest/0.23/rust2-wasm/`, keep `js/net` hand-written until a measured `rattle2` replacement exists, and restore `js/net` cross-package parity here (rejected: replacing all JS protocol packages with `snek js` now; deferring changes until `rattle2`'s WasmGC spike reports).
 
 Implementation guidance:
 
@@ -31,12 +33,16 @@ Implementation guidance:
    - In `auth::refresh` (`rs/moq-relay/src/auth/refresh.rs`), replace `self.handle.authorize(&union)` with updating the session's publish and subscribe `origin::Scope` controllers to the union of all live credentials (initial connection lease + accepted in-band `Issued` tokens), updating the `origin::Scope` before calling `request.accept(...)` on in-band requests and dropping/revoking the scopes when the lease ends. Keep the `origin::Scope` controllers owned internally by `auth::Lease` / `Admitted::serve` and read their live prefixes in `rs/moq-relay/src/session/activity.rs` instead of `session.scope()`.
    - Wire non-session relay readers (HTTP `/fetch`, WebRTC egress) onto the same dynamic `origin::Scope` lease so revalidation/revocation cuts off active reads identically to MoQ sessions.
 
-3. **Docs, migration notes, and verification**:
-   - Document `Handle::authorize` removal and `origin::Scope` migration in `MIGRATE.md` and PR `## Impact`.
-   - Update `moq-net` auth tests and `moq-relay` integration tests (`auth_lifetime`, `session_revalidate`, `tenant_matrix`, `public_rules`, `http_auth`), adding tests for: default-acceptor `DefaultGrant` updates on `origin::Scope::set`, `moq-transport` request-carried session token widening via `origin::Scope`, non-session HTTP `/fetch` revocation, and `Unlisted` per-selection revocation via a dedicated `origin::Scope`.
+3. **JavaScript mirror (`js/net/src/auth_session.ts`, `auth_gate.ts`, `lite/`, `ietf/`, `js/net/api/index.api.md`)**:
+   - Mirror the removal of session-side limit enforcement (`Handle.authorize` / duplicated `AuthSession` limit checks and `auth_gate.ts` limit half) in `js/net`, driving live session limits through dynamically-scoped `Origin.Producer` and `Origin.Consumer` handles while retaining peer-`granted` tally, `Handshake` requests / `Issued` wire `AUTH` replies, and `moq-transport` per-request route tokens.
+   - Update `js/net/api/index.api.md` and `js/net/src/auth_session.test.ts` / `auth_gate.test.ts` / `session-limits.test.ts`.
+
+4. **Docs, migration notes, and verification**:
+   - Document `Handle::authorize` removal and `origin::Scope` / `Origin.Scope` migration in `MIGRATE.md` and PR `## Impact`.
+   - Update `moq-net` auth tests, `js/net` auth tests, and `moq-relay` integration tests (`auth_lifetime`, `session_revalidate`, `tenant_matrix`, `public_rules`, `http_auth`), adding tests for: default-acceptor `DefaultGrant` updates on `origin::Scope::set`, `moq-transport` request-carried session token widening via `origin::Scope`, non-session HTTP `/fetch` revocation, and `Unlisted` per-selection revocation via a dedicated `origin::Scope`.
    - Run `just check` and `just test interop --all` (wire/session auth paths changed).
 
-Public API: breaking in `moq-net` (`auth::Handle::authorize` and `#[cfg(feature = "_relay")] Session::scope` removed; callers drive the `origin::Scope` controllers they pass to `Server`/`Client`). Wire: none.
+Public API: breaking in `moq-net` and `@moq/net` (`auth::Handle::authorize` and `#[cfg(feature = "_relay")] Session::scope` removed in Rust, mirrored in `js/net`; callers drive the `origin::Scope` / `Origin.Scope` controllers they pass to `Server`/`Client`). Wire: none.
 
 ## Required
 
@@ -49,5 +55,4 @@ Public API: breaking in `moq-net` (`auth::Handle::authorize` and `#[cfg(feature 
 ## Related
 
 - [Rename AUTH_OK to AUTH_GRANT and allow unsolicited connection grants in moq-lite-08-wip](/quest/0.23/lite-answer-before-auth-verdict.md) - touches `DefaultGrant` / `AUTH` stream setup in `0.23`
-- [A regrant re-checks only the routes it can change](/quest/m4/regrant-route-recheck.md) - check whether legacy lite-06 regrant work simplifies or retires after this cleanup
 - [Require an origin to create broadcasts](/quest/0.23/origin-scope/broadcast-origin.md) - companion `0.23` cleanup making `origin` the sole broadcast owner

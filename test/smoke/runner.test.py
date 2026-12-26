@@ -79,10 +79,10 @@ class Runner(unittest.TestCase):
         self.assertIsNone(failure)
         self.assertIn("('moq-dev-js', 'new', 'docker-quic')", report.call_args.args[0])
 
-    def run_matrices(self, status, unpublished=frozenset()):
+    def run_matrices(self, status, unpublished=frozenset(), baseline=frozenset(), strict=False):
         """Run both matrices against a fake runner that gives each pair `status(client, relay)`.
 
-        Pulling an image in `unpublished` always fails.
+        Pulling an image in `unpublished` always fails. `baseline` holds the known-green cells.
         """
         with tempfile.TemporaryDirectory() as temporary:
             upstream = Path(temporary)
@@ -116,15 +116,20 @@ class Runner(unittest.TestCase):
 
             failure = None
             self.matrices = matrices
-            with patch.object(runner.subprocess, "run", side_effect=command), patch.object(runner.time, "sleep"):
+            with (
+                patch.object(runner.subprocess, "run", side_effect=command),
+                patch.object(runner.time, "sleep"),
+                patch.object(runner, "load_baseline", return_value=set(baseline)),
+            ):
                 try:
-                    runner.run(upstream, upstream / "report")
+                    runner.run(upstream, upstream / "report", strict)
                 except SystemExit as error:
                     failure = error
             self.assertEqual(registry.read_text(), original)
             runs = json.loads((upstream / "report" / "nightly" / "summary.json").read_text())["runs"]
             self.assertEqual(runs, reported)
             self.index = (upstream / "report" / "index.html").read_text()
+            self.verdict = json.loads((upstream / "report" / "verdict.json").read_text())
             self.assertIn("local-adapter", self.index)
             return failure
 
@@ -149,8 +154,65 @@ class Runner(unittest.TestCase):
         self.assertIsNone(failure)
         self.assertEqual(self.matrices[0], runner.REQUIRED)
         self.assertEqual(self.matrices[1], {("moq-dev-rs", "new"), ("moq-dev-js", "new")})
-        self.assertIn("docker.io/new/client", report.call_args.args[0])
+        self.assertIn("docker.io/new/client (image unavailable)", report.call_args.args[0])
+        self.assertIn("local-adapter (local build only)", report.call_args.args[0])
         self.assertIn("docker.io/new/client (image unavailable)", self.index)
+
+    CELL = ("new", "moq-dev-rs", "docker")
+
+    def annotations(self, report):
+        return [call.args[0] for call in report.call_args_list]
+
+    def test_passing_baseline_cell_is_silent(self):
+        with patch("builtins.print") as report:
+            failure = self.run_matrices(lambda *cell: "pass", baseline={self.CELL}, strict=True)
+        self.assertIsNone(failure)
+        self.assertEqual(self.verdict, {"required": [], "regressions": [], "unavailable": [], "optional": []})
+        self.assertFalse([line for line in self.annotations(report) if "baseline" in line or "::error::" in line])
+        self.assertNotIn("Regressions", self.index)
+
+    def test_failed_baseline_cell_is_a_regression_that_only_strict_fails(self):
+        for status in ("fail", "timeout"):
+            for strict in (False, True):
+                with self.subTest(status=status, strict=strict), patch("builtins.print") as report:
+                    failure = self.run_matrices(
+                        lambda client, relay, mode, status=status: "pass" if client != "new" else status,
+                        baseline={self.CELL},
+                        strict=strict,
+                    )
+                    self.assertEqual(failure is not None, strict)
+                    self.assertEqual(self.verdict["regressions"], [list(self.CELL)])
+                    self.assertEqual(self.verdict["optional"], [])
+                    errors = [line for line in self.annotations(report) if line.startswith("::error::")]
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn(str(self.CELL), errors[0])
+                    self.assertTrue(self.index.startswith("<body><h2>Regressions</h2>"))
+
+    def test_baseline_cell_of_an_unreachable_image_is_unavailable_not_regressed(self):
+        dropped = ("gone", "moq-dev-rs", "docker")
+        with patch("builtins.print") as report:
+            failure = self.run_matrices(
+                lambda *cell: "pass", unpublished={"docker.io/new/client"}, baseline={self.CELL, dropped}, strict=True
+            )
+        self.assertIsNone(failure)
+        self.assertEqual(self.verdict["regressions"], [])
+        self.assertEqual(self.verdict["unavailable"], [list(dropped), list(self.CELL)])
+        lines = self.annotations(report)
+        self.assertFalse([line for line in lines if line.startswith("::error::")])
+        self.assertTrue([line for line in lines if line.startswith("::warning::") and str(self.CELL) in line])
+        self.assertIn("Baseline cells not run", self.index)
+
+    def test_checked_in_baseline_loads_and_rejects_required_or_repeated_cells(self):
+        self.assertTrue(runner.load_baseline())
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "baseline.json"
+            for relays in (
+                {"moq-dev-rs": {"moq-dev-js": ["docker"]}},
+                {"new": {"moq-dev-js": ["docker", "docker"]}},
+            ):
+                path.write_text(json.dumps({"runner": relays}))
+                with self.subTest(relays=relays), self.assertRaises(ValueError):
+                    runner.load_baseline(path)
 
     def test_unpublished_last_third_party_relay_skips_the_optional_matrix(self):
         with patch("builtins.print"):

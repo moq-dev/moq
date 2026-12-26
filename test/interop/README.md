@@ -87,8 +87,8 @@ out before the latest join reads it, beside an untimed compressed track and a da
 The subscriber checks, in order: the TRACKS listing and every listed info field; a `Time` range
 naming the groups containing both ends; two ranges of their own priority and order; one group
 fetched by its exact start; a bounded range across the retracted group, which ends only once
-`SUBSCRIBE_SKIP` accounts for it; the latest group; a live join two seconds behind the live
-edge; a `SUBSCRIBE_UPDATE` retuning it and adding a history range; an explicit refresh, which
+`SUBSCRIBE_SKIP` accounts for it; the latest group; a bounded live join reaching back by its
+max age; a live join following the live edge; a `SUBSCRIBE_UPDATE` retuning it and adding a history range; an explicit refresh, which
 the publisher answers with a new group; the listing's removal and finishes; and the declared
 end. Every frame's timestamp and payload is checked. The subscriber's `live`, `tracks`, and
 `end` lines step the publisher, so no step races a timer. See
@@ -169,7 +169,7 @@ player survive the publication lifecycle. See [Media QA](#media-qa).
 | Swift | `swift/Sources/Moq` (+ `rs/moq-ffi`) | `swiftc` + host shared library | publish (video + audio) + subscribe |
 | C++ | `cpp/moq` (+ `rs/moq-ffi`, `find_package(moq-cpp)`) | `cmake` build + install of `cpp/moq` (uniffi-bindgen-cpp), then `cmake` for the client | publish (video + audio) + subscribe |
 | Browser | `js/watch` + `js/publish` | `vite build` + headless Chromium (Playwright) | publish (video + audio) + rendered playback |
-| Native JS | `js/net` + `js/hang` + the npm `@moq/web-transport` polyfill | `node` (tsx) and `bun` | subscribe |
+| Native JS | `js/net` + `js/hang` + the npm `@moq/web-transport` polyfill | `node` and `bun` | subscribe |
 | C | `rs/libmoq` | `cargo build` + `cc` | subscribe |
 | GStreamer | `rs/moq-gst` (`moqsrc`) | `cargo build` + `gst-launch-1.0` | subscribe |
 
@@ -234,16 +234,15 @@ WebTransport alone and offer it there. The rest keep
 their defaults, so the matrix also crosses versions through the relay, which
 accepts both.
 
-After the matrix, each publisher whose refusal the harness can read (Rust,
+After the matrix, each publisher whose withholding the harness can read (Rust,
 Python, Go, Kotlin, Swift, and C++, which log moq-net's error) runs once more with a token that
-excludes its broadcast. It must fail loud, logging
-Unauthorized and naming the path, and every subscriber must time out. The
-browser publisher enforces its grant too, but its driver reports no session
-error to read.
+excludes its broadcast. It must log an error naming the path without losing its session, and
+every subscriber must time out. The Rust CLI must then exit non-zero naming the path too. The
+browser publisher withholds as well, but its driver reports no error to read.
 
 Every cell checks that AUTH\_OK delivers its token's grant as minted: a
 publisher and its subscribers are granted their broadcast's prefix, and the
-refused publisher `interop-allowed`, a prefix that does not cover its
+withheld publisher `interop-allowed`, a prefix that does not cover its
 broadcast.
 
 ## moq-transport
@@ -367,7 +366,9 @@ resolver and removed-version regressions run through `just test harness`.
 The run records exact releases, npm's resolved lockfile, both CLI help outputs,
 and each matrix cell in the harness artifacts. It uses checksummed GitHub
 binaries when available on Linux x86\_64, with an exact-version `cargo install`
-fallback. Run inside `nix develop` with GitHub CLI registry access.
+fallback. Run inside `nix develop`. `WIRE_COMPAT_BIN` names a directory that
+`just test wire-compat-build DIR` filled with this checkout's binaries, to skip
+building them.
 
 Four sources sign JWTs: current and published Rust CLI, and current and
 published `@moq/auth`. Both Rust CLIs and both JavaScript packages verify every
@@ -542,11 +543,13 @@ Each run covers, against a real local relay:
   then from mono to stereo. Each change re-mints the audio rendition's track; the
   player must follow onto it and stay there, with the window across the change
   held to the cold start's tone and sync agreement. A worklet on the player's output
-  counts silent render quanta across the switch. More than one decoder frame
-  of continuous silence fails the case (20 ms for Opus, 1024 samples for AAC).
+  counts silent render quanta across the switch. The run prints the longest
+  silence at the handoff and the longest after it, with how far into the
+  measurement each started, and does not fail on either. Past 20 ms it also
+  prints what stalled the pages.
 - **audio rendition switch** - the fixture adds a second Opus rendition of the
   same tone, and the player is pinned to it and back by name. The same grading
-  and one-frame silence limit apply as for a format change.
+  applies as for a format change.
 - **mute and volume** - the probe's tone analyser hangs off the player's graph
   root, upstream of its private volume gain, so `src/instrument.ts` also taps
   everything connected to `AudioContext.destination`. At volume 1 and 0.25 the
@@ -604,9 +607,9 @@ is not part of it.
 
 The fallback rejoins an incumbent that encodes its audio on demand, so it replays the
 audio it captured while nobody listened, as far back as the returning subscription asks.
-The player joins live, so a moq-lite viewer asks for its min delay. A relay serving a
-moq-transport SUBSCRIBE asks for a live join with no min delay, so neither wire replays
-the retention ahead of the live edge.
+The player joins live, so a moq-lite viewer asks for its delay and the time its first groups
+take to arrive. A relay serving a moq-transport SUBSCRIBE asks for a live join too, so neither
+wire replays the retention ahead of the live edge.
 
 The CLI integration suite's `identities` cases exercise the real QUIC relay with
 lite-07, lite-06, and IETF draft 22. Held catalog snapshots and media
@@ -670,6 +673,8 @@ clients/
     src/native.ts         the same pattern as ffmpeg filters, for the native publisher
     src/probe.ts          subscriber-side measurement, taken at the sinks
     src/instrument.ts     live counts of the platform resources the page holds, and the speaker tap
+    src/holds.ts          where each page's audio stood still: capture, encoder, arrival, decoder
+    src/stalls.ts         each page's main-thread stalls
     src/close.ts          the refused session, read off `WebTransport.closed`
   js-native/subscribe.ts  subscribe via @moq/net + @moq/hang + the WebTransport polyfill
   js-native/catalog.ts    the compressed-catalog reader, pinned to one version
@@ -680,12 +685,17 @@ clients/
 ## CI
 
 `.github/workflows/interop.yml` runs the full matrix nightly (and on demand), then
-again with `--versions ietf`. A red cell means a real interop break in the current tree.
+Rust and the browser again on the newest moq-transport draft. Sunday's run and a manual
+one replace that second pass with the full matrix on every even draft (`--all --versions ietf`). A red cell means a real interop break in the current tree.
+
+The released wire compatibility check installs packages no lock file pins, so it has its
+own job, with a read-only token and no shared build cache. It runs only on `main`, on the
+binaries the matrix job built, or builds them itself when that job uploaded none.
 
 The scheduled run on `main` publishes its report to <https://git.moq.dev/interop/>;
 every other run keeps it as the `interop-report` artifact. The report is a pass/fail
 table of publisher by subscriber for each suite, case, transport, and version, plus each
-workflow step's outcome. A red cell links to its run and to the failure artifact, and
+workflow step's outcome, from both jobs. A red cell links to its run and its job's failure artifact, and
 its tooltip names the log inside that artifact.
 
 The report reads records, never logs. With `HARNESS_RESULTS` set, `interop.sh` and
@@ -698,7 +708,7 @@ its own; a pinned pass, the drop lanes, and wire-compat record their version. `r
 
 ```bash
 HARNESS_RESULTS=/tmp/results.jsonl just test interop
-just test interop-report /tmp/results.jsonl /tmp/interop-report
+just test interop-report /tmp/interop-report --results /tmp/results.jsonl ""
 ```
 
 ## Subscription termination

@@ -3,45 +3,45 @@ description: Install mbx and its Cargo shim, using the runner's persistent local
 
 inputs:
   write:
-    description: Whether a hosted run that Kixel Quest admits as a writer publishes its compilations. Nightly's Gate passes false, reading only, since a read-write build of every package overflows a hosted runner's disk.
+    description: Whether a hosted run that Kixel Quest admits as a writer publishes its compilations. Weekly release's Gate passes false, reading only, since a read-write build of every package overflows a hosted runner's disk.
     default: "true"
 
 runs:
   using: composite
   steps:
     # Only the merge queue (on `main` or `release`), Kixel Queue's `main`
-    # candidate, or the post-land NVIDIA suite on protected `main` builds on
-    # the self-hosted runner: every tree is reviewed, so nothing unreviewed
-    # writes its persistent caches.
-    - name: Require the merge queue on self-hosted runners
-      if: runner.environment == 'self-hosted' && !((github.workflow == 'Queue' && ((github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/'))) || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))) || (github.workflow == 'NVIDIA' && github.event_name == 'push' && github.ref_protected && github.ref == 'refs/heads/main'))
+    # candidate, or a run on protected `main` itself builds on a self-hosted
+    # runner: every tree is reviewed, so nothing unreviewed writes its persistent
+    # caches. Each runner group's allowlist decides which workflows reach it.
+    - name: Require a reviewed tree on self-hosted runners
+      if: runner.environment == 'self-hosted' && !((github.workflow == 'Queue' && ((github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/'))) || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))) || ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref_protected && github.ref == 'refs/heads/main'))
       shell: bash
       run: |
-        echo "::error::Persistent self-hosted caches require Queue (merge queue or main candidate) or NVIDIA (protected main)." >&2
+        echo "::error::Persistent self-hosted caches require Queue (merge queue or main candidate) or a push, schedule, or dispatch on protected main." >&2
         exit 1
 
     # Actions expressions compare strings case-insensitively, so enforce the
-    # exact workflow and protected push ref before touching persistent caches.
-    - name: Require exact push ref on self-hosted runners
-      if: runner.environment == 'self-hosted' && github.event_name == 'push'
+    # exact workflow and protected ref before touching persistent caches.
+    - name: Require the exact ref on self-hosted runners
+      if: runner.environment == 'self-hosted' && github.event_name != 'merge_group'
       shell: bash
       env:
         WORKFLOW: ${{ github.workflow }}
         REF: ${{ github.ref }}
       run: |
-        if [[ "$WORKFLOW" == 'Queue' && "$REF" == 'refs/heads/quest-queue/main/candidate' ]]; then
+        if [[ "$REF" == 'refs/heads/main' ]]; then
           exit 0
-        elif [[ "$WORKFLOW" == 'NVIDIA' && "$REF" == 'refs/heads/main' ]]; then
+        elif [[ "$WORKFLOW" == 'Queue' && "$REF" == 'refs/heads/quest-queue/main/candidate' ]]; then
           exit 0
         fi
-        echo "::error::Persistent self-hosted caches require Queue on refs/heads/quest-queue/main/candidate or NVIDIA on refs/heads/main, got $WORKFLOW on $REF." >&2
+        echo "::error::Persistent self-hosted caches require Queue on refs/heads/quest-queue/main/candidate or refs/heads/main, got $WORKFLOW on $REF." >&2
         exit 1
 
     # Self-hosted runners keep a persistent store at the MBX_CACHE_DIR their unit
     # sets and have no remote cache server, so `backend: remote` would fail
     # without a URL.
     - name: Set up mbx (self-hosted)
-      uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+      uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       id: mbx-self-hosted
       if: runner.environment == 'self-hosted'
       with:
@@ -77,7 +77,7 @@ runs:
     # load that one instead of history and miss everything a different build
     # compiled.
     - name: Set up mbx (hosted)
-      uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # main
+      uses: kixel-ai/quest/.github/actions/setup-mbx@199c0f447e5b5fd2e4a5fa767c10fcb571b6f84d # main
       if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
       with:
         auth: oidc

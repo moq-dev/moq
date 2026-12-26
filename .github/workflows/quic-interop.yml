@@ -1,7 +1,7 @@
 name: QUIC interop
 
 # kuic against the pinned peers in test/quic-interop/cases.toml through the
-# QUIC Interop Runner. Nightly only: a full peer's matrix takes tens of minutes of
+# QUIC Interop Runner. Weekly only: a full peer's matrix takes tens of minutes of
 # simulated network time, and only a change to kuic or the pins moves it.
 
 permissions:
@@ -14,9 +14,10 @@ on:
 
 jobs:
   peer:
-    name: kuic and ${{ matrix.peer }}
-    # Hosted, so each peer gets its own Docker host: the runner's containers and
-    # networks have fixed names and addresses.
+    name: kuic as ${{ matrix.role }} against ${{ matrix.peer }}
+    # Hosted, so each peer and role gets its own Docker host: the runner's containers and
+    # networks have fixed names and addresses. The self-hosted runners have no Docker
+    # and cannot load the kernel module below.
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -25,8 +26,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `kuic` is the self pair.
-        peer: [kuic, quic-go, ngtcp2, quiche, quinn]
+        peer: [quic-go, ngtcp2, quiche, quinn]
+        role: [server, client]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,23 +40,24 @@ jobs:
       - uses: ./.github/actions/rust-cache
       # The runner's Compose file names interfaces, which needs Docker Engine 28.1;
       # the hosted image ships an older one.
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           # The engine the runner's own CI uses.
           version: version=v28.3.0
       # The simulator's IPv6 forwarding needs the host's ip6tables filter table.
       - run: sudo modprobe ip6table_filter
-      - name: kuic against ${{ matrix.peer }}, both roles
-        run: nix develop --command just test quic-interop --peers "$PEER"
+      - name: kuic as ${{ matrix.role }} against ${{ matrix.peer }}
+        run: nix develop --command just test quic-interop --peers "$PEER" --roles "$ROLE"
         env:
           PEER: ${{ matrix.peer }}
+          ROLE: ${{ matrix.role }}
           HARNESS_RUNS: ${{ runner.temp }}/quic-interop
           HARNESS_KEEP: 1
       - name: Keep the runner's logs, pcaps, and key logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: quic-interop-${{ matrix.peer }}
+          name: quic-interop-${{ matrix.peer }}-${{ matrix.role }}
           path: |
             ${{ runner.temp }}/quic-interop/*/logs/
             ${{ runner.temp }}/quic-interop/*/*.json

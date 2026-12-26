@@ -9,7 +9,7 @@ Non-goals: removing `Claims::expires: Option<...>` from `moq-auth`'s low-level v
 ## Plan
 
 Decided 2026-12-15 (maintainer, `/quest-plan` opt-in behaviors audit):
-- ✅ Drop `moq-cli auth sign --unbounded` in `0.23`, while keeping `runtime.pin` for `parked/shard-default.md` NUMA benchmarking (rejected: dropping `runtime.pin`; keeping `--unbounded`).
+- ✅ Drop `moq-cli auth sign --unbounded` in `0.23`, while keeping `runtime.pin` for `0.22.x/shard-default.md` NUMA benchmarking (rejected: dropping `runtime.pin`; keeping `--unbounded`).
 
 Steps:
 - `rs/moq-cli/src/auth.rs`: remove `--unbounded` from `Sign` args (lines 215–225) and its branch in `sign()`, keeping `--ttl` (default `1h`) and `--expires` (mutually exclusive). Report `--unbounded` through `moq_tokio::cli::Deprecated` if `moq-cli auth` uses it, or reject cleanly as an unknown flag with migration notes in `## Impact`.

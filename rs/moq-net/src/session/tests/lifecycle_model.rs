@@ -2,7 +2,7 @@
 //! GOAWAY, a range change, or the reader leaving. Quiesce and close
 //! from either side, including with an unfinished group on abort.
 use super::*;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -117,7 +117,7 @@ impl Explore for Connection {
 #[test]
 #[cfg_attr(miri, ignore = "replays in-memory connections")]
 fn both_ends_release_their_work() {
-	let stats = kla::checker(Connection::default()).check().unwrap();
+	let stats = klaw::checker(Connection::default()).check().unwrap();
 	// All permutations of the two drains, update and leave where the
 	// update precedes leave, plus their prefixes and four terminal events.
 	assert_eq!(stats.distinct, (1 + 4 + 11 + 18 + 12) * 5);

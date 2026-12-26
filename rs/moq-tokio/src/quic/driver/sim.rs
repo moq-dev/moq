@@ -97,6 +97,11 @@ impl Host {
 		self.ip
 	}
 
+	/// This machine once its address changes to `ip`
+	pub(crate) fn at(&self, ip: IpAddr) -> Self {
+		self.network.host(ip)
+	}
+
 	/// Bind `port`, or a free ephemeral one for 0, and draw a seed for the endpoint using it
 	pub(crate) fn bind(&self, port: u16) -> io::Result<(Socket, [u8; 32])> {
 		let udp = self.network.0.bind(SocketAddr::new(self.ip, port))?;

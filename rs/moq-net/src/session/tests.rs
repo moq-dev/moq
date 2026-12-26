@@ -1,7 +1,9 @@
 //! Session tests over the in-memory transport.
 //!
 //! [`Session::poll_idle`] reports a session that carries no subscription or fetch in either
-//! direction, which is when a migrated session can close without cutting anything off.
+//! direction, which is when a migrated session can close without cutting anything off, and
+//! [`Session::poll_synced`] one that holds its peer's initial announcements, which is when its
+//! predecessor can.
 //!
 //! Deterministic: simulated time over the in-memory transport.
 
@@ -97,7 +99,7 @@ async fn connect(
 	let serve = crate::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone());
-	let (client, server) = futures::join!(
+	let (client, server) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -108,13 +110,39 @@ async fn connect(
 			spawn_server(driver);
 			session
 		},
-	);
+	)
+	.await;
 
 	Pair {
 		client,
 		server,
 		client_transport,
 	}
+}
+
+/// Handles dropping after the protocol closed make the close clean, but the first reason stands.
+#[test]
+fn a_local_close_keeps_the_first_cause() {
+	use crate::{Error, SessionError};
+
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let violation = Error::Session(SessionError::ProtocolViolation);
+	let cancel = Error::Stream(crate::StreamError::Cancel);
+
+	let closing = super::Closing::default();
+	assert!(!closing.is_sent() && !closing.is_local());
+	closing.sent(1, Some(&violation));
+	assert!(closing.is_sent() && !closing.is_local());
+	closing.close_local(2, &cancel);
+	assert!(closing.is_local());
+	assert_eq!(closing.cause(version).unwrap().to_string(), violation.to_string());
+
+	// A later close never makes a local one the protocol's.
+	let closing = super::Closing::default();
+	closing.close_local(2, &cancel);
+	closing.sent(1, Some(&violation));
+	assert!(closing.is_sent() && closing.is_local());
+	assert_eq!(closing.cause(version).unwrap().to_string(), cancel.to_string());
 }
 
 /// An empty inventory loses sync across both hops until route news permits a retry.
@@ -221,15 +249,27 @@ async fn a_subscription_keeps_both_ends_busy() {
 			.write_frame(Frame::new(Timestamp::ZERO, b"live".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
-		let mut sub = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().subscribe(None))
-			.await
-			.expect("subscribe timeout")
-			.expect("subscribe");
-		let received = kio::clock::timeout(TIMEOUT, sub.recv_group())
-			.await
-			.expect("recv timeout")
-			.expect("recv")
-			.expect("the track ended");
+		// Waited on while still idle, so the subscription arriving is what wakes it.
+		let (busy, (sub, received)) = futures_util::future::join(
+			kio::clock::timeout(TIMEOUT, kio::wait(|waiter| pair.client.poll_idle_changed(waiter, true))),
+			async {
+				let mut sub = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().subscribe(None))
+					.await
+					.expect("subscribe timeout")
+					.expect("subscribe");
+				let received = kio::clock::timeout(TIMEOUT, sub.recv_group())
+					.await
+					.expect("recv timeout")
+					.expect("recv")
+					.expect("the track ended");
+				(sub, received)
+			},
+		)
+		.await;
+		assert!(
+			!busy.expect("the publisher never reported going busy"),
+			"{version}: reported idle while serving"
+		);
 		assert_eq!(received.start, 0, "{version}");
 		assert!(!idle(&pair.client), "{version}: idle while serving a subscription");
 		assert!(!idle(&pair.server), "{version}: idle while holding a subscription");
@@ -240,6 +280,14 @@ async fn a_subscription_keeps_both_ends_busy() {
 			&format!("{version}: the subscriber stayed busy after the reader left"),
 		)
 		.await;
+		let idle_again = kio::clock::timeout(
+			TIMEOUT,
+			kio::wait(|waiter| pair.client.poll_idle_changed(waiter, false)),
+		);
+		assert!(
+			idle_again.await.expect("the publisher never reported going idle"),
+			"{version}: reported busy after the reader left"
+		);
 		settles(
 			&pair.client,
 			&format!("{version}: the publisher stayed busy after the reader left"),
@@ -435,4 +483,179 @@ async fn clean_local_close_with_open_subscription_logs_no_warnings() {
 	assert!(sub.recv_group().await.is_err());
 }
 
+mod idle_model;
 mod lifecycle_model;
+fn synced(session: &Session) -> bool {
+	session.poll_synced(&kio::Waiter::noop()).is_ready()
+}
+
+/// A session that asks its peer about a prefix is synced only once the peer's initial
+/// announcements there are all in its origin, and again pending while it asks about another;
+/// one asking about nothing, as a server with no subscribe origin, is synced once its peer
+/// answered its tokens, at once on a version without AUTH.
+async fn synced_once_the_initial_announcements_land(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let publisher = origin(1);
+	let routes: Vec<_> = ["a/one", "a/two", "b/three"]
+		.into_iter()
+		.map(|path| {
+			let route = publisher.route(path, crate::origin::RouteOptions::hidden()).unwrap();
+			route.announce().unwrap();
+			route
+		})
+		.collect();
+	let subscriber = origin(2);
+	let mut config = crate::transport::memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	config.latency = Duration::from_millis(50);
+	let (client, server) = crate::transport::memory::pair(config);
+	let dial = crate::Client::new()
+		.with_versions(version.into())
+		.with_subscriber(subscriber.clone());
+	let serve = crate::Server::new()
+		.with_versions(version.into())
+		.with_publisher(publisher.consume());
+	let (client, server) = futures_util::future::join(
+		async {
+			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+		async {
+			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+	)
+	.await;
+	assert_eq!(synced(&server), version.to_string() != "moq-lite-07");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| server.poll_synced(waiter)))
+		.await
+		.expect("a session asking about nothing never synced");
+
+	// A reader watching `a` makes the client ask about it.
+	let mut watched = subscriber
+		.consume()
+		.scope("a", &crate::Prefixes::all())
+		.unwrap()
+		.routes();
+	assert!(!synced(&client), "synced before the peer answered");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| client.poll_synced(waiter)))
+		.await
+		.expect("never synced");
+	let mut landed = Vec::new();
+	while let std::task::Poll::Ready(Some(event)) = watched.poll_next(&kio::Waiter::noop()) {
+		landed.push(event.announce.prefix.to_string());
+	}
+	landed.sort();
+	assert_eq!(landed, ["one", "two"], "synced before every initial route landed");
+
+	// Watching `b` too asks again, and the session waits for that answer.
+	let _also = subscriber
+		.consume()
+		.scope("b", &crate::Prefixes::all())
+		.unwrap()
+		.routes();
+	assert!(!synced(&client), "synced before the new request was answered");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| client.poll_synced(waiter)))
+		.await
+		.expect("never synced again");
+	drop(routes);
+}
+
+/// moq-lite-04 marks no end to the initial set, so a session that asked never reads as synced:
+/// closing the one it replaces could show the peer's routes gone.
+#[kio::test]
+async fn never_synced_without_a_marked_initial_set() {
+	let version: Version = "moq-lite-04".parse().unwrap();
+	let subscriber = origin(2);
+	let mut config = crate::transport::memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	let (client, server) = crate::transport::memory::pair(config);
+	let dial = crate::Client::new()
+		.with_versions(version.into())
+		.with_subscriber(subscriber.clone());
+	let serve = crate::Server::new()
+		.with_versions(version.into())
+		.with_publisher(origin(1).consume());
+	let (client, _server) = futures_util::future::join(
+		async {
+			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+		async {
+			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+	)
+	.await;
+	let _watched = subscriber.consume().routes();
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert!(!synced(&client), "synced with no word that the initial set is in");
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_lite_05() {
+	synced_once_the_initial_announcements_land("moq-lite-05").await;
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_lite_07() {
+	synced_once_the_initial_announcements_land("moq-lite-07").await;
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_moq_transport_23() {
+	synced_once_the_initial_announcements_land("moq-transport-23").await;
+}
+
+/// Whoever hears a session end can build its replacement on the same auth handle at once, even
+/// before the ended session's driver runs again.
+#[kio::test]
+async fn an_ended_session_has_released_its_auth_handle() {
+	use std::sync::{Arc, Mutex};
+
+	/// Attaches a replacement the moment the end is published.
+	struct Replace {
+		handle: crate::auth::Handle,
+		attached: Mutex<Option<crate::Result<crate::auth::Link>>>,
+	}
+
+	impl std::task::Wake for Replace {
+		fn wake(self: Arc<Self>) {
+			let link = crate::auth::Link::attach(&self.handle, true, false);
+			self.attached.lock().unwrap().get_or_insert(link);
+		}
+	}
+
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let handle = crate::auth::Handle::new();
+	let mut config = crate::transport::memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	let (transport, _peer) = crate::transport::memory::pair(config);
+	let (session, driver) = crate::Client::new()
+		.with_versions(version.into())
+		.with_auth(handle.clone())
+		.connect(kio::clock::now(), transport)
+		.await
+		.unwrap();
+	let running = kio::clock::sim::spawn(crate::clock::run(driver));
+
+	let replace = Arc::new(Replace {
+		handle,
+		attached: Mutex::new(None),
+	});
+	let waiter = kio::Waiter::new(replace.clone().into());
+	assert!(session.poll_closed(&waiter).is_pending());
+	session.abort(crate::Error::Session(crate::SessionError::Cancel));
+	let _ = running.await;
+
+	let attached = replace.attached.lock().unwrap().take().expect("heard the end");
+	assert!(
+		attached.is_ok(),
+		"the ended session still held the handle: {:?}",
+		attached.err()
+	);
+}

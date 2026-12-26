@@ -12,7 +12,7 @@ if [[ "${1:-}" == --changed ]]; then
         echo 'usage: just test interop --changed BASE [--parallel|--serial]' >&2
         exit 2
     fi
-    changed=$("$WORKSPACE/sh/changed.sh" "$2")
+    changed=$(quest changed "$2")
     shift 2
     pub=rust sub=rust
     full=
@@ -68,6 +68,7 @@ if [[ "$wire" -eq 1 ]]; then
             ietf_range_updates_interop \
             tracks_interop \
             meta_interop \
+            frame_resume_interop \
             varint_interop \
             --run-ignored all
     )

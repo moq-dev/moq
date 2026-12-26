@@ -1,4 +1,6 @@
-use super::*;
+use url::Url;
+
+use super::{dial::lan_addresses, *};
 
 #[test]
 fn reserved_paths_never_become_peer_identities() {

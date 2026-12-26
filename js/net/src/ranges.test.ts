@@ -19,7 +19,7 @@ function rng(seed: number): (below: number) => number {
 }
 
 // Each change reports exactly whether the union moved, and the union matches a full fold of what
-// is held: time ranges, live joins by lag, and ranges from the oldest group, each at a policy.
+// is held: time ranges, live joins, and ranges from the oldest group, each at a policy.
 //
 // Each round draws how many policies are asked and how many ranges are held, since one policy
 // reports a class's own changes while several check them against higher policies, and few held
@@ -76,18 +76,21 @@ test("the incremental union matches a full fold", () => {
 	}
 });
 
-// A live join reaches back only by its lag, so the history beside it stays asked, and each lag is a
-// range of its own, unless a reader starts at the oldest group. Mirrors the Rust
+// A live join reaches back by its max age alone, so the history beside it stays asked, and the widest
+// takes in the rest, unless a reader starts at the oldest group. Mirrors the Rust
 // `combined_ranges_union`.
-test("a live join covers nothing but itself", () => {
-	const two = { start: { live: { min: Duration.secs(2), max: Duration.ZERO } } };
-	const five = { start: { live: { min: Duration.secs(5), max: Duration.ZERO } } };
+test("a live join covers only a narrower one", () => {
+	const live = (max: number, min: number | null = null): Range => ({
+		start: { live: { min: min === null ? null : Duration.secs(min), max: Duration.secs(max) } },
+	});
 	const history = { start: 2n, end: 4n };
-	expect(union([history, two, five, two]).map(rangeKey)).toEqual([history, two, five].map(rangeKey));
-	expect(union([history, two, {}])).toEqual([{}]);
-	// A join with an end is a range of its own too, apart from the same lag without one.
-	const bounded = { ...two, end: 9n };
-	expect(union([two, bounded]).map(rangeKey)).toEqual([two, bounded].map(rangeKey));
+	expect(union([history, live(2), live(5), live(0), live(2)])).toEqual([history, live(5)]);
+	expect(union([history, live(2), {}])).toEqual([{}]);
+	// What a caller still puts in `min` splits nothing.
+	expect(union([live(2, 0), live(5, 1)])).toEqual([live(5)]);
+	// A join with an end is a range of its own, its max measured from there.
+	const bounded = { ...live(2), end: 9n };
+	expect(union([live(2), bounded])).toEqual([live(2), bounded]);
 });
 
 // A range folds only into ranges at a policy covering its own: a higher priority, or the same one in

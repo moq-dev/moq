@@ -1,10 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { type Allocator, audience, type Handle } from "../bandwidth.ts";
+import { useManualClock } from "../clock.test-util.ts";
+import { egressOf } from "../egress.ts";
 import { hooks } from "../internal.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
+import { createMockTransportPair, type MockTransport } from "../mock.ts";
 import { type Subscriber, Producer as TrackProducer } from "../track.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
@@ -39,6 +40,8 @@ afterEach(() => {
 	resetShared();
 	globalThis.WebTransport = original;
 });
+
+const manual = useManualClock();
 
 function stubTransport(stats: { estimatedSendRate?: number }): void {
 	const stub = function StubWebTransport() {
@@ -82,6 +85,53 @@ test("a live reservation follows the transport's send estimate after a null samp
 	} finally {
 		subscriber.close();
 		track.close();
+		connection.close();
+	}
+});
+
+test("every sender shares one budget that backs off a standing uplink queue and climbs back", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(Lite.ALPN_06, { stats: { estimatedSendRate: 1_000_000, smoothedRtt: 80 } });
+	const stub = function StubWebTransport() {
+		void accept(pair.server, url);
+		return pair.client;
+	};
+	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+
+	const connection = new Connection({ url });
+	const audio = new TrackProducer("audio", { priority: 80 });
+	const video = new TrackProducer("video", { priority: 60 });
+	try {
+		await clock.advance(Duration.ZERO);
+		const allocator = connection.allocator.peek();
+		if (!allocator) throw new Error("missing allocator");
+		readThrough(audio, allocator);
+		readThrough(video, allocator);
+		using audioShare = allocator.reserve(audio.demand(), 64_000);
+		using videoShare = allocator.reserve(video.demand(), 4_000_000);
+		const total = () => (audioShare.peek() ?? 0) + (videoShare.peek() ?? 0);
+		const run = async (ticks: number) => {
+			for (let i = 0; i < ticks; i++) await clock.advance(Duration.millis(100));
+		};
+
+		await run(10);
+		expect(total()).toBe(1_000_000);
+
+		// The estimate never moves, but the round trip says 300 ms of a group in flight is queued.
+		egressOf(pair.client).add({ written: 1_000, delivered: async () => undefined });
+		pair.client.stats.smoothedRtt = 380;
+		await run(10);
+		expect(total()).toBeCloseTo(700_000, -3);
+		expect(audioShare.peek()).toBe(64_000);
+		// What the transport reported stays raw.
+		expect(connection.sample.peek()?.estimatedSendRate).toBe(1_000_000);
+
+		pair.client.stats.smoothedRtt = 80;
+		await run(50);
+		expect(total()).toBe(1_000_000);
+	} finally {
+		audio.close();
+		video.close();
 		connection.close();
 	}
 });
@@ -155,8 +205,7 @@ const silent: { name: string; shape: (quic: MockTransport) => void }[] = [
 
 for (const kind of silent) {
 	test(`a reservation over ${kind.name} starts no sampling`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const stub = function StubWebTransport() {
 			const pair = createMockTransportPair(Lite.ALPN_06, { stats: { estimatedSendRate: 2_000_000 } });
 			kind.shape(pair.client);
@@ -185,7 +234,6 @@ for (const kind of silent) {
 		} finally {
 			connection.close();
 			snapshots.mockRestore();
-			installed.close();
 		}
 	});
 }

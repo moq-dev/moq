@@ -27,7 +27,7 @@ use swole::bench;
 
 // Both schedulers compile straight from source, so neither widens its crate's API for this.
 #[path = "../src/priority.rs"]
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]
@@ -41,7 +41,7 @@ mod track {
 // Keeps kuic's own formatting.
 #[rustfmt::skip]
 #[path = "../../kuic/src/connection/streams/schedule.rs"]
-#[allow(dead_code, reason = "the bench compiles the private module from source and uses only part of it")]
+#[expect(dead_code, reason = "the bench compiles the private module from source and uses only part of it")]
 mod schedule;
 
 use priority::{Priority, PriorityHandle, PriorityQueue};

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { deepEqual, diff, merge } from "./diff.ts";
+import { deepEqual, diff } from "./diff.ts";
+import { merge } from "./merge.test-util.ts";
 
 // Applying the patch to old should reproduce new (RFC 7396 semantics).
 function assertRoundtrip(oldVal: unknown, newVal: unknown) {

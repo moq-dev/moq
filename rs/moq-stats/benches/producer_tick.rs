@@ -20,12 +20,13 @@
 //! `stats_roots` sweeps a producer publishing each root's view over held paths
 //! and the roots they spread across, one session per root: each row is copied
 //! into the one view above it, so a slope in roots is per-broadcast overhead.
+//! Every view is read there; `stats_roots_unread` is the same with no reader.
 //!
 //! Run with `cargo bench -p moq-stats --features bench --bench producer_tick`.
 
 use std::fmt;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::{origin, stats};
 use moq_stats::produce::bench::{Driver, FrameBytes};
 use swole::bench;
@@ -404,15 +405,28 @@ fn stats_buckets(relay: &mut Relay) -> FrameBytes {
 /// Roots the paths spread across, one session scoped to each.
 const ROOTS: [usize; 3] = [1, 100, 1_000];
 
-fn roots(case: Spread) -> Relay {
+fn roots_unread(case: Spread) -> Relay {
 	let mut relay = Relay::build(case.paths, 1, 10, 2, Some(case.across));
 	relay.root(case.across);
-	// Warm up once, paying for track creation.
+	// Warm up once, paying for each view's creation.
 	relay.driver.tick();
 	relay
 }
 
-/// What publishing each root's view costs a tick, with a tenth of the paths moving.
+fn roots(case: Spread) -> Relay {
+	let mut relay = roots_unread(case);
+	relay._held = relay.driver.hold_roots();
+	relay
+}
+
+/// What announcing each root's view costs a tick while nobody reads one, with a tenth of the
+/// paths moving.
+#[bench(args = spread(ROOTS, 'r'), setup = roots_unread, before = Relay::touch, items = |case: Spread| case.paths)]
+fn stats_roots_unread(relay: &mut Relay) -> FrameBytes {
+	relay.driver.tick()
+}
+
+/// What publishing each root's view to a reader costs a tick, with a tenth of the paths moving.
 #[bench(args = spread(ROOTS, 'r'), setup = roots, before = Relay::touch, items = |case: Spread| case.paths)]
 fn stats_roots(relay: &mut Relay) -> FrameBytes {
 	relay.driver.tick()

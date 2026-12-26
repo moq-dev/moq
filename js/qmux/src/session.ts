@@ -22,6 +22,7 @@ import { VarInt } from "./varint.ts";
 import {
 	openWebSocketStream,
 	type Socket,
+	type Transport,
 	type WebSocketLike,
 	WebSocketStream,
 	type WebSocketStreamLike,
@@ -54,7 +55,8 @@ export interface Config {
 	receiveWindow?: number;
 	/** Receive window in bytes for every stream. */
 	streamReceiveWindow?: number;
-	/** Idle timeout, sent as whole milliseconds rounded up, or null to disable it; zero is refused. */
+	/** Idle timeout, sent as whole milliseconds rounded up, or null to disable it; zero is refused.
+	 *  Runs once the peer's transport parameters arrive; `handshakeTimeout` bounds the wait for them. */
 	idleTimeout?: Duration | null;
 	/** How long `ready` waits for the peer's transport parameters, or null to wait indefinitely;
 	 *  zero is refused. The session closes when it passes. */
@@ -62,7 +64,7 @@ export interface Config {
 	/** Maximum QMux Record size in bytes (draft-01). */
 	maxRecordSize?: number;
 	/** Largest DATAGRAM *frame* (RFC 9221: type + length + payload) we advertise
-	 *  willingness to receive; null disables datagrams. This is a frame size, not a
+	 *  willingness to receive; null disables datagrams in both directions. This is a frame size, not a
 	 *  payload size; `Session.datagrams.maxDatagramSize` reports the usable payload
 	 *  (this value less framing overhead). Keep it at or below `maxRecordSize`.
 	 *  Datagrams are a record-framed-draft feature (qmux-01+); this is ignored on
@@ -89,14 +91,17 @@ interface Resolved {
  */
 const MIN_IDLE_TIMEOUT = Duration.secs(1);
 
-/** How many probe intervals the peer may go unheard before it counts as stale. */
+/** How many stale intervals the peer may go unheard before it counts as stale. */
 const STALE_INTERVALS = 2;
+
+/** Our idle timeout by default, and the one staleness counts from when ours is disabled. */
+const DEFAULT_IDLE_TIMEOUT = Duration.secs(30);
 
 const DEFAULT_CONFIG: Required<Config> = {
 	maxStreams: 100,
 	receiveWindow: 1_048_576,
 	streamReceiveWindow: 262_144,
-	idleTimeout: Duration.secs(30),
+	idleTimeout: DEFAULT_IDLE_TIMEOUT,
 	handshakeTimeout: Duration.secs(10),
 	maxRecordSize: Number(Frame.DEFAULT_MAX_RECORD_SIZE),
 	// Fill a full record by default; the record layer bounds the size.
@@ -207,7 +212,7 @@ class SessionDatagrams implements Datagrams {
 
 	#incomingHighWaterMark = 1024;
 	#incoming!: ReadableStreamDefaultController<Uint8Array>;
-	#pending: Uint8Array[] = [];
+	#pending = new Queue<Uint8Array>();
 	#pullResolve?: () => void;
 	#closed = false;
 	// Resolved from the peer's transport parameters once the handshake completes;
@@ -232,7 +237,7 @@ class SessionDatagrams implements Datagrams {
 				},
 				cancel: () => {
 					this.#closed = true;
-					this.#pending = [];
+					this.#pending.clear();
 					this.#resolvePull();
 				},
 			},
@@ -321,7 +326,7 @@ class SessionDatagrams implements Datagrams {
 		if (this.#closed) return;
 		this.#closed = true;
 		if (err) {
-			this.#pending = [];
+			this.#pending.clear();
 			this.#incoming.error(err);
 		} else if (this.#pending.length === 0) {
 			this.#incoming.close();
@@ -541,7 +546,10 @@ export interface AcceptOptions extends Pick<SessionOptions, "config" | "sendBuff
 	protocol?: string;
 }
 
-/** Default send-buffer high-water mark (bytes). */
+/** Default send-buffer high-water mark (bytes).
+ *
+ *  `bench/upload.ts`: this fills a link up to about 50 Mbps, past which the ponyfill's 10 ms
+ *  poll starves it. A larger mark delays urgent frames on every slower link in proportion. */
 const DEFAULT_SEND_BUFFER_SIZE = 64 * 1024;
 
 /** How long a closing session waits for a backed-up socket to take its close
@@ -727,7 +735,7 @@ export class Session {
 	// The transport: a native `WebSocketStream` when the platform has one,
 	// otherwise the `WebSocketStream` ponyfill over a plain `WebSocket`. Either
 	// way, one API.
-	#wss?: WebSocketStreamLike;
+	#wss?: Transport;
 	#scheduler?: SendScheduler;
 	// Counts the send backlog of any transport but the ponyfill, which counts its own.
 	#backlog?: BacklogSink;
@@ -830,7 +838,7 @@ export class Session {
 	#lastPingRecv?: bigint;
 	// Stops the idle loop, which a restart or the session's end replaces.
 	#idleStop?: AbortController;
-	// The peer went unheard for STALE_INTERVALS probe intervals; see {@link stale}.
+	// The peer went unheard for STALE_INTERVALS stale intervals; see {@link stale}.
 	#stale = false;
 	// Settles on the next change to `stale`, or the session's end; see {@link staleChanged}.
 	#staleChanged = Promise.withResolvers<void>();
@@ -950,7 +958,7 @@ export class Session {
 	}
 
 	/** Drive the session off an opened transport, whichever way we got it. */
-	#attach(wss: WebSocketStreamLike) {
+	#attach(wss: Transport) {
 		this.#wss = wss;
 
 		wss.opened.then(
@@ -1017,11 +1025,9 @@ export class Session {
 					});
 					return;
 				}
-				// `openWebSocketStream` normalizes the native API's ArrayBuffer chunks,
-				// but a transport handed straight to the constructor or [[accept]]
-				// hasn't been through it - and Chromium's WebSocketStream yields
-				// ArrayBuffer. Normalize here so every inbound path reaches the decoder
-				// as a Uint8Array.
+				// Chromium's WebSocketStream yields ArrayBuffer, whether we dialed it or
+				// were handed it. Normalize here so every inbound path reaches the
+				// decoder as a Uint8Array.
 				this.#onData(value instanceof ArrayBuffer ? new Uint8Array(value) : value);
 			}
 		} catch (err) {
@@ -1065,6 +1071,8 @@ export class Session {
 				this.#end({ clean: false, cause: err });
 			},
 			pending: () => this.#nextUpdate(),
+			// Draft-00 has no records, so each message carries one frame.
+			maxRecordSize: usesRecords(version) ? () => this.#maxRecordSize() : undefined,
 		});
 
 		// Exchange transport parameters before granting send credit.
@@ -1075,12 +1083,8 @@ export class Session {
 		this.#connCredit = new Credit(0n, this.#creditStats);
 		this.#bidiStreamCredit = new Credit(0n);
 		this.#uniStreamCredit = new Credit(0n);
-		// Our own idle deadline applies until the peer's parameters arrive, counted from the
-		// open rather than construction, so a slow WebSocket open doesn't eat the window.
-		this.#lastRecvAt = now();
-		this.#startIdleTimer();
-		// The handshake deadline also covers qmux-00 and a disabled idle timeout, so
-		// a peer that never sends its parameters can't hold `ready` forever.
+		// Only the handshake deadline runs until the peer's parameters arrive and settle the
+		// idle timeout, so a peer that never sends them can't hold `ready` forever.
 		const handshake = this.#config.handshakeTimeout;
 		if (handshake !== null) {
 			timeout(handshake, this.ready).catch((err) => {
@@ -1254,20 +1258,19 @@ export class Session {
 		this.#uniStreamCredit.increaseMax(params.initialMaxStreamsUni);
 
 		// Resolve the datagram send limit. Datagrams are a QMux01-only feature, so
-		// they stay disabled on any other wire format. Otherwise whether we may
-		// *send* depends solely on the peer's willingness to receive (RFC 9221):
-		// 0 means unsupported.
-		if (usesRecords(this.#version) && params.maxDatagramFrameSize > 0n) {
+		// they stay disabled on any other wire format, where #startSession zeroed our
+		// own limit. Either side's 0 disables both directions, as in Rust's kuic: MoQ
+		// reads a zero `maxDatagramSize` as no datagrams either way.
+		if (this.#ourParams.maxDatagramFrameSize > 0n && params.maxDatagramFrameSize > 0n) {
 			// A datagram must fit in one record, so the frame is capped by the
 			// smaller of the peer's datagram-frame limit and its record size.
 			const cap =
 				// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 				params.maxRecordSize < params.maxDatagramFrameSize ? params.maxRecordSize : params.maxDatagramFrameSize;
-			// We encode the length-prefixed form (0x31): one type byte plus a length
-			// varint sized for `cap`. Subtracting it keeps the frame within the limit.
-			const overhead = BigInt(1 + VarInt.from(cap).size());
-			const payload = cap > overhead ? cap - overhead : 0n;
-			setMaxDatagramSize(this.#datagrams, Number(payload));
+			const payload = Frame.maxDatagramPayload(cap);
+			// Both limits are varints, so a peer can advertise more than `number` holds exactly.
+			const exact = payload <= BigInt(Number.MAX_SAFE_INTEGER);
+			setMaxDatagramSize(this.#datagrams, exact ? Number(payload) : Number.MAX_SAFE_INTEGER);
 		}
 
 		// Credit streams created before params arrived. Only qmux-02 requires the
@@ -1285,7 +1288,7 @@ export class Session {
 			stream.send.credit.increaseMax(sendLimit);
 		}
 
-		// The peer's limit may be shorter than ours, and probing starts now.
+		// The idle timeout is negotiated now, and probing starts.
 		this.#startIdleTimer();
 		this.#readyResolve();
 	}
@@ -1300,10 +1303,12 @@ export class Session {
 	}
 
 	/**
-	 * Whether the peer went unheard for twice the probe interval; the next frame it sends makes
-	 * it live again. The session probes a peer unheard for 3/10 of the idle timeout, so one late
-	 * or lost probe doesn't turn it stale. Only the idle timeout closes the session. Always false
-	 * when {@link probes} is, and when neither side has an idle timeout, since nothing probes.
+	 * Whether the peer went unheard for twice 3/10 of our own idle timeout, or of the default 30 s
+	 * when ours is disabled; the next frame it sends makes it live again. The session probes at
+	 * least once per 3/10, so one late or lost probe doesn't turn it stale. A peer's shorter idle
+	 * timeout only speeds up the probes, and may close the session before it turns stale. Only the
+	 * idle timeout closes the session. Always false when {@link probes} is, and when neither side
+	 * has an idle timeout, since nothing probes.
 	 */
 	get stale(): boolean {
 		return this.#stale;
@@ -1365,10 +1370,23 @@ export class Session {
 	 * arrive on a draft that carries QX_PING: 3/10 of the idle timeout, so a lost probe has room
 	 * for another before either side times out, as QUIC derives its PING interval. With neither
 	 * side's idle timeout nothing probes, so a server that sleeps between messages stays asleep.
+	 * Never longer than {@link #staleInterval}, or a healthy idle peer would turn stale unprobed.
 	 */
 	#probeInterval(): Duration | undefined {
-		if (!this.#paramsReceived || !this.probes) return undefined;
-		return this.#idleTimeout()?.mul(3).div(10);
+		const stale = this.#staleInterval();
+		return stale && this.#idleTimeout()?.mul(3).div(10).min(stale);
+	}
+
+	/**
+	 * The interval the peer turns stale after {@link STALE_INTERVALS} of: 3/10 of our own idle
+	 * timeout, so the peer's can speed up probing without deciding when it is stale. Undefined
+	 * whenever nothing probes.
+	 */
+	#staleInterval(): Duration | undefined {
+		if (!this.#paramsReceived || !this.probes || this.#idleTimeout() === undefined) return undefined;
+		const ms = this.#ourParams.maxIdleTimeout;
+		const ours = ms === 0n ? DEFAULT_IDLE_TIMEOUT : Duration.millis(Number(ms)).max(MIN_IDLE_TIMEOUT);
+		return ours.mul(3).div(10);
 	}
 
 	#startIdleTimer() {
@@ -1379,13 +1397,18 @@ export class Session {
 		if (timeout === undefined && probe === undefined) return;
 		const stop = new AbortController();
 		this.#idleStop = stop;
-		void this.#idleLoop(timeout, probe, stop.signal);
+		void this.#idleLoop(timeout, probe, this.#staleInterval(), stop.signal);
 	}
 
 	// Sleeps until the idle deadline, the next probe, or the peer turning stale, whichever is
 	// first, reading the activity on each wake: it only moves them later, so a sleep never needs
 	// cutting short.
-	async #idleLoop(timeout: Duration | undefined, probe: Duration | undefined, stop: AbortSignal) {
+	async #idleLoop(
+		timeout: Duration | undefined,
+		probe: Duration | undefined,
+		stale: Duration | undefined,
+		stop: AbortSignal,
+	) {
 		for (;;) {
 			if (this.#closed || stop.aborted) return;
 			const at = now();
@@ -1411,14 +1434,14 @@ export class Session {
 					probeAt = at.saturatingAdd(probe);
 				}
 				next = next === undefined ? probeAt : next.min(probeAt);
-				if (!this.#stale) {
-					const staleAt = this.#lastRecvAt.saturatingAdd(probe.mul(STALE_INTERVALS));
-					if (at.ge(staleAt)) {
-						this.#stale = true;
-						this.#notifyStale();
-					} else {
-						next = next.min(staleAt);
-					}
+			}
+			if (stale !== undefined && !this.#stale) {
+				const staleAt = this.#lastRecvAt.saturatingAdd(stale.mul(STALE_INTERVALS));
+				if (at.ge(staleAt)) {
+					this.#stale = true;
+					this.#notifyStale();
+				} else {
+					next = next === undefined ? staleAt : next.min(staleAt);
 				}
 			}
 			if (next === undefined) return;
@@ -1715,6 +1738,14 @@ export class Session {
 		return this.#paramsReceived ? this.#peerParams.maxRecordSize : Frame.DEFAULT_MAX_RECORD_SIZE;
 	}
 
+	/** The largest record to pack frames into: what the peer accepts, up to the most one
+	 *  STREAM frame carries, so a peer advertising more can't make a single write commit an
+	 *  unbounded backlog ahead of later, higher-priority data. */
+	#maxRecordSize(): number {
+		const budget = this.#sendFrameBudget();
+		return budget < BigInt(Frame.MAX_FRAME_SIZE) ? Number(budget) : Frame.MAX_FRAME_SIZE;
+	}
+
 	/** The largest payload we may send in one STREAM frame at `offset`.
 	 *
 	 * This respects the peer's frame budget and the send-only compatibility
@@ -1744,15 +1775,25 @@ export class Session {
 		}
 	}
 
-	/** Encode and enqueue a stream-data/fin frame, resolving once it hits the wire.
-	 *  Refuses once `signal` aborts: its listener drops only what is already queued. */
-	async #enqueueStreamFrame(streamId: bigint, frame: Frame.Data, signal?: AbortSignal) {
+	#encodeStream(frame: Frame.Data): Uint8Array {
+		const bytes = Frame.encode(frame, this.#version);
+		this.#validateRecordSize(bytes);
+		return bytes;
+	}
+
+	/** Enqueue an encoded stream-data/fin frame and those `next` returns after it, resolving
+	 *  once the last is on the socket. Refuses once `signal` aborts: its listener drops only
+	 *  what is already queued. */
+	async #enqueueStream(
+		streamId: bigint,
+		bytes: Uint8Array,
+		signal?: AbortSignal,
+		next?: () => Uint8Array | undefined,
+	) {
 		signal?.throwIfAborted();
 		const scheduler = this.#scheduler;
 		if (!scheduler) throw this.#closed ?? new Error("session not open");
-		const bytes = Frame.encode(frame, this.#version);
-		this.#validateRecordSize(bytes);
-		await scheduler.enqueueStream(streamId, bytes);
+		await scheduler.enqueueStream(streamId, bytes, next);
 	}
 
 	async #sendStreamData(
@@ -1762,30 +1803,39 @@ export class Session {
 		signal: AbortSignal,
 		stats: SendStreamStats,
 	) {
-		const streamId = id.value.value;
 		stats.bytesWritten += data.byteLength;
+		// How much of `data` the socket has, and the size of the frame queued after that.
+		let sent = 0;
+		let queued = 0;
 
-		for (let offset = 0; offset < data.byteLength; ) {
-			const remaining = BigInt(data.byteLength - offset);
-			// Size from the peer's frame budget and this frame's actual header, then
-			// apply the compatibility ceiling for released receivers.
-			const start = send.offset;
-			const payloadMax = this.#maxStreamPayload(id, start);
-			const chunkMax = payloadMax < remaining ? payloadMax : remaining;
+		// Size from the peer's frame budget and the next frame's actual header, then
+		// apply the compatibility ceiling for released receivers.
+		const desired = () => {
+			const remaining = BigInt(data.byteLength - sent);
+			const max = this.#maxStreamPayload(id, send.offset);
+			return max < remaining ? max : remaining;
+		};
+		// The frame for the `size` bytes just claimed, which `send.offset` already counts.
+		const encode = (size: bigint) => {
+			queued = Number(size);
+			const chunk = data.subarray(sent, sent + queued);
+			return this.#encodeStream({ type: "stream", id, offset: send.offset - size, data: chunk, fin: false });
+		};
+		// The scheduler took the queued frame: count it, and queue another while credit lasts.
+		const next = () => {
+			sent += queued;
+			stats.bytesSent += queued;
+			stats.bytesAcknowledged = stats.bytesSent;
+			if (sent === data.byteLength) return undefined;
+			const size = send.tryClaim(desired(), this.#connCredit);
+			return size > 0n ? encode(size) : undefined;
+		};
 
-			const sendable = Number(await send.claim(chunkMax, this.#connCredit, signal));
+		while (sent < data.byteLength) {
+			const size = await send.claim(desired(), this.#connCredit, signal);
 			// A STOP_SENDING may have reset the half while this resumed.
 			send.throwIfReset();
-			const chunk = data.subarray(offset, offset + sendable);
-			await this.#enqueueStreamFrame(
-				streamId,
-				{ type: "stream", id, offset: start, data: chunk, fin: false },
-				signal,
-			);
-
-			offset += sendable;
-			stats.bytesSent += sendable;
-			stats.bytesAcknowledged = stats.bytesSent;
+			await this.#enqueueStream(id.value.value, encode(size), signal, next);
 		}
 	}
 
@@ -1931,13 +1981,11 @@ export class Session {
 					const offset = send.finish();
 					// Routed through the stream's own queue so it stays ordered after that
 					// stream's data (not via the control lane, which would jump ahead).
-					await this.#enqueueStreamFrame(streamId, {
-						type: "stream",
-						id,
-						offset,
-						data: new Uint8Array(),
-						fin: true,
-					});
+					const data = new Uint8Array();
+					await this.#enqueueStream(
+						streamId,
+						this.#encodeStream({ type: "stream", id, offset, data, fin: true }),
+					);
 				} catch (e) {
 					// An abort during close drops the queued FIN, and WritableStream never
 					// runs `abort` once an in-flight close fails, so reset here instead.

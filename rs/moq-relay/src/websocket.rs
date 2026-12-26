@@ -1,5 +1,3 @@
-mod pace;
-
 use bytes::Bytes;
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
@@ -8,7 +6,7 @@ use tokio_tungstenite::tungstenite;
 
 use axum::{
 	extract::{ConnectInfo, Extension, OriginalUri, Request, State},
-	http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+	http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Authority},
 	response::Response,
 };
 
@@ -42,19 +40,10 @@ pub(crate) async fn serve_ws(
 		.and_then(|Extension(admission)| admission.take())
 		.or_else(|| state.shutdown.admission.enter())
 		.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-	let protocol = negotiate_subprotocol(request.headers(), &versions)?;
+	let links = state.cluster.takes_links();
+	let protocol = negotiate_subprotocol(request.headers(), &versions, links)?;
 
-	let headers = request.headers();
-	let host = uri
-		.authority()
-		.map(axum::http::uri::Authority::as_str)
-		.or_else(|| headers.get(header::HOST).and_then(|value| value.to_str().ok()))
-		.ok_or(StatusCode::BAD_REQUEST)?;
-	let url = url::Url::parse(&format!(
-		"ws://{host}{}",
-		uri.path_and_query().map_or("/", |value| value.as_str())
-	))
-	.map_err(|_| StatusCode::BAD_REQUEST)?;
+	let url = request_url(&uri, request.headers()).ok_or(StatusCode::BAD_REQUEST)?;
 	let mut options = moq_tokio::websocket::Options::new(url, state.server.clone(), active);
 	options.link.remote = Some(remote);
 	options.link.alpn = Some(protocol.clone());
@@ -75,6 +64,24 @@ pub(crate) async fn serve_ws(
 		serve_upgraded(upgraded, options, state).await;
 	}));
 	Ok(switching_protocols(&key, &protocol))
+}
+
+/// The URL the client dialed, or `None` if it is malformed.
+///
+/// hyper allows `/`, `?`, `#`, and `@` in a `Host` header, any of which would let it replace the
+/// path and query of the request target, so the authority is parsed on its own first.
+fn request_url(uri: &Uri, headers: &HeaderMap) -> Option<url::Url> {
+	let authority = match uri.authority() {
+		Some(authority) => authority.clone(),
+		None => Authority::try_from(headers.get(header::HOST)?.as_bytes()).ok()?,
+	};
+	let path = uri.path_and_query()?.as_str();
+	if authority.as_str().contains('@') || !path.starts_with('/') {
+		return None;
+	}
+	let url = url::Url::parse(&format!("ws://{authority}{path}")).ok()?;
+	let clean = url.has_host() && url.username().is_empty() && url.password().is_none() && url.fragment().is_none();
+	clean.then_some(url)
 }
 
 /// The `Sec-WebSocket-Key` of an HTTP/1.1 WebSocket upgrade, or `None` for any other request.
@@ -122,7 +129,7 @@ fn switching_protocols(key: &HeaderValue, protocol: &str) -> Response {
 #[cfg(test)]
 pub(crate) static RECLAIMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Reclaim the socket from under hyper's upgrade and serve a MoQ session on it.
+/// Reclaim the socket from under hyper's upgrade and serve a session on it.
 ///
 /// The relay's web listener hands hyper a classified plain or TLS stream, which comes back whole with
 /// whatever hyper read past the request, so qmux polls the socket directly rather than through
@@ -138,41 +145,29 @@ async fn serve_upgraded(
 		Ok(parts) => {
 			#[cfg(test)]
 			RECLAIMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			serve_socket(
-				parts.io.into_inner().into_inner(),
-				Some(Stream::tcp),
-				parts.read_buf,
-				options,
-				state,
-			)
-			.await
+			serve_socket(parts.io.into_inner().into_inner(), parts.read_buf, options, state).await
 		}
-		Err(upgraded) => serve_socket(TokioIo::new(upgraded), None, Bytes::new(), options, state).await,
+		Err(upgraded) => serve_socket(TokioIo::new(upgraded), Bytes::new(), options, state).await,
 	}
 }
 
 /// Establish QMux on `io` with its driver on the shared runtime, then read SETUP.
-async fn accept<S>(io: S, options: moq_tokio::websocket::Options) -> moq_tokio::Result<moq_tokio::server::Request>
+async fn accept<S>(io: S, options: moq_tokio::websocket::Options) -> moq_tokio::Result<moq_tokio::server::Peer>
 where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	let (setup, driver) = moq_tokio::websocket::accept(io, options).await?;
 	tokio::spawn(crate::task::boxed(driver));
-	setup.read().await
+	setup.read_peer().await
 }
 
-/// Run a MoQ session over the WebSocket on `io`, after `read`, the bytes hyper already
+/// Run a session over the WebSocket on `io`, after `read`, the bytes hyper already
 /// read past the request.
 ///
 /// A client sends no frame until it has the 101, so bytes already read past the request
 /// came from a peer that broke the handshake, and the connection is dropped.
-async fn serve_socket<S>(
-	io: S,
-	tcp: Option<fn(&S) -> &tokio::net::TcpStream>,
-	read: Bytes,
-	options: moq_tokio::websocket::Options,
-	state: Arc<WebState>,
-) where
+async fn serve_socket<S>(io: S, read: Bytes, options: moq_tokio::websocket::Options, state: Arc<WebState>)
+where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	if !read.is_empty() {
@@ -182,20 +177,18 @@ async fn serve_socket<S>(
 		);
 		return;
 	}
-	let (io, pacer) = pace::Paced::new(io, tcp);
-	// Keep the two pacing timers out of the nested handshake futures on debug stacks.
-	let Some(request) = state.shutdown.until_deadline(accept(Box::new(io), options)).await else {
+	let Some(peer) = state.shutdown.until_deadline(accept(io, options)).await else {
 		return;
 	};
-	let request = match request {
-		Ok(request) => request,
+	let peer = match peer {
+		Ok(peer) => peer,
 		Err(err) => {
 			tracing::debug!(%err, "failed to accept WebSocket SETUP");
 			return;
 		}
 	};
 	// Numbered like a QUIC accept, so its `conn{id=...}` never reuses a QUIC one's id.
-	crate::connection::Connection::websocket(request, state.cluster.clone(), state.auth.clone(), pacer)
+	crate::connection::Connection::peer(peer, state.cluster.clone(), state.auth.clone())
 		.with_id(state.cluster.next_connection_id())
 		.with_shutdown(state.shutdown.clone())
 		.with_sessions(state.sessions.clone())
@@ -215,8 +208,8 @@ async fn serve_socket<S>(
 /// client MUST treat a missing `Sec-WebSocket-Protocol` response header as a
 /// failure anyway, so upgrading only wastes a connection that has already agreed
 /// on nothing. A client that offers none at all names no QMux version either.
-fn negotiate_subprotocol(headers: &HeaderMap, versions: &moq_net::Versions) -> Result<String, StatusCode> {
-	let supported = supported_subprotocols(versions);
+fn negotiate_subprotocol(headers: &HeaderMap, versions: &moq_net::Versions, links: bool) -> Result<String, StatusCode> {
+	let supported = supported_subprotocols(versions, links);
 	let requested = headers
 		.get_all(header::SEC_WEBSOCKET_PROTOCOL)
 		.iter()
@@ -252,9 +245,13 @@ const QMUX_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux01, qmux::Version::
 /// Lite02 via SETUP-based negotiation.
 ///
 /// No moq-transport version pairs with qmux-00: every draft this build speaks is
-/// 18 or newer, and those require qmux-01.
-fn supported_subprotocols(versions: &moq_net::Versions) -> Vec<String> {
+/// 18 or newer, and those require qmux-01. A link, which `links` takes, does too, and goes
+/// before every MoQ version: it carries the client's session, and its tunnels too.
+fn supported_subprotocols(versions: &moq_net::Versions, links: bool) -> Vec<String> {
 	let mut out = Vec::new();
+	if links {
+		out.push(format!("{}{}", qmux::Version::QMux01.prefix(), kixel_net::ALPN));
+	}
 	for version in versions.iter() {
 		for &qmux in QMUX_VERSIONS {
 			if qmux == qmux::Version::QMux00 && !version.is_lite() {
@@ -314,7 +311,7 @@ mod tests {
 			.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
 			.collect();
 
-		let list = supported_subprotocols(&moq_net::Versions::default());
+		let list = supported_subprotocols(&moq_net::Versions::default(), false);
 
 		// Newest moq ALPN under the preferred prefix must come first so axum
 		// picks it whenever the client offers it.
@@ -356,7 +353,7 @@ mod tests {
 
 	#[test]
 	fn supported_subprotocols_only_lists_configured_alpns() {
-		let list = supported_subprotocols(&versions(&["moq-transport-18"]));
+		let list = supported_subprotocols(&versions(&["moq-transport-18"]), false);
 
 		assert!(list.contains(&"qmux-01.moqt-18".to_string()));
 		assert!(!list.contains(&"qmux-00.moqt-18".to_string()));
@@ -364,9 +361,29 @@ mod tests {
 		assert!(list.iter().all(|entry| !entry.contains("moqt-22")));
 	}
 
+	/// A link goes over QMux 1 alone, ahead of any MoQ version its client offers too.
+	#[test]
+	fn supported_subprotocols_lists_links_before_every_moq_version() {
+		let versions = moq_net::Versions::default();
+		let link = format!("qmux-01.{}", kixel_net::ALPN);
+		let is_link = |entry: &&String| entry.ends_with(kixel_net::ALPN);
+		assert_eq!(
+			supported_subprotocols(&versions, false).iter().filter(is_link).count(),
+			0
+		);
+
+		let list = supported_subprotocols(&versions, true);
+		assert_eq!(list.iter().filter(is_link).collect::<Vec<_>>(), [&link]);
+		let select = |requested: &[&[u8]]| select_subprotocol(requested.iter().copied(), &list).cloned();
+		let moq = format!("qmux-01.{}", newest_moq_alpn());
+		assert_eq!(select(&[moq.as_bytes(), link.as_bytes()]), Some(link.clone()));
+		assert_eq!(select(&[moq.as_bytes()]), Some(moq));
+		assert_eq!(select(&[b"qmux-01", link.as_bytes()]), Some(link.clone()));
+	}
+
 	#[test]
 	fn supported_subprotocols_preserves_moq_preference_across_qmux_versions() {
-		let list = supported_subprotocols(&versions(&["moq-lite-06", "moq-transport-18"]));
+		let list = supported_subprotocols(&versions(&["moq-lite-06", "moq-transport-18"]), false);
 		let preferred = list
 			.iter()
 			.position(|entry| entry == "qmux-00.moq-lite-06")
@@ -384,7 +401,7 @@ mod tests {
 
 	#[test]
 	fn select_subprotocol_requires_a_match_when_any_are_offered() {
-		let supported = supported_subprotocols(&moq_net::Versions::default());
+		let supported = supported_subprotocols(&moq_net::Versions::default(), false);
 		let known = supported.first().expect("no supported subprotocols").clone();
 		let select = |requested: &[&[u8]]| select_subprotocol(requested.iter().copied(), &supported).cloned();
 
@@ -413,17 +430,95 @@ mod tests {
 		assert_eq!(select(&[fallback.as_bytes(), known.as_bytes()]), Some(known.clone()));
 	}
 
+	/// Only the request target may set the path and query, whatever the `Host` header holds.
+	#[test]
+	fn request_url_rejects_authority_smuggling() {
+		let url = |target: &str, host: &[u8]| {
+			let mut headers = HeaderMap::new();
+			headers.insert(header::HOST, HeaderValue::from_bytes(host).unwrap());
+			request_url(&target.parse().unwrap(), &headers)
+		};
+
+		for host in ["example.com", "example.com:4443", "127.0.0.1:4443", "[::1]:4443"] {
+			let url = url("/room/a?jwt=x&y=/z", host.as_bytes()).expect(host);
+			assert_eq!(url.as_str(), format!("ws://{host}/room/a?jwt=x&y=/z"));
+		}
+		// An absolute target names the authority itself.
+		assert_eq!(
+			url("ws://example.com/room?jwt=x", b"other.com/smuggled#")
+				.unwrap()
+				.as_str(),
+			"ws://example.com/room?jwt=x"
+		);
+
+		for host in [
+			"relay.example.com/other?jwt=x#",
+			"relay.example.com/other?jwt=T&x=",
+			"relay.example.com?q=1",
+			"relay.example.com#",
+			"relay.example.com\\other",
+			"user@relay.example.com",
+			"user:pass@relay.example.com",
+			"@relay.example.com",
+			"relay.example.com other",
+			"relay.example.com\tother",
+			"relay.example.com, other.com",
+			"relay.example.com:port",
+			":4443",
+			"",
+		] {
+			assert_eq!(url("/room", host.as_bytes()), None, "{host:?}");
+		}
+		assert_eq!(url("/room", b"relay\xff.example.com"), None);
+		assert_eq!(request_url(&"/room".parse().unwrap(), &HeaderMap::new()), None);
+
+		for target in [
+			"*",
+			"example.com:80",
+			"ws://user@example.com/room",
+			"ws://example.com?jwt=x",
+		] {
+			assert_eq!(url(target, b"example.com"), None, "{target:?}");
+		}
+	}
+
+	/// The relay's own upgrade handler answers a smuggled `Host` with a 400.
+	#[tokio::test]
+	async fn upgrade_rejects_authority_smuggling() {
+		let mut config = crate::Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
+		config.web.ws = true;
+		config.auth.public = vec![moq_auth::Prefix::all()];
+		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
+		let addr = relay.web_addrs().http.unwrap();
+		let serving = tokio::spawn(crate::task::boxed(relay.run()));
+
+		let protocol = Some(qmux::Version::QMux01.alpn());
+		for (host, expected) in [
+			("relay.example.com", "HTTP/1.1 101"),
+			("relay.example.com/other?jwt=x#", "HTTP/1.1 400"),
+			("relay.example.com/other?jwt=T&x=", "HTTP/1.1 400"),
+			("user@relay.example.com", "HTTP/1.1 400"),
+		] {
+			let status = handshake_status(addr, host, protocol).await;
+			assert!(status.starts_with(expected), "{host}: {status:?}");
+		}
+		serving.abort();
+		let _ = serving.await;
+	}
+
 	/// Send a raw WebSocket handshake and return its HTTP status line.
 	///
 	/// `protocols` is the `Sec-WebSocket-Protocol` request header, omitted when
 	/// `None`. Hand-rolled because a qmux client always appends the bare
 	/// fallbacks we support, so it can't express "offers only what we reject".
-	async fn handshake_status(addr: std::net::SocketAddr, protocols: Option<&str>) -> String {
+	async fn handshake_status(addr: std::net::SocketAddr, host: &str, protocols: Option<&str>) -> String {
 		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 		let mut request = format!(
 			"GET / HTTP/1.1\r\n\
-			 Host: {addr}\r\n\
+			 Host: {host}\r\n\
 			 Upgrade: websocket\r\n\
 			 Connection: Upgrade\r\n\
 			 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -458,23 +553,23 @@ mod tests {
 	async fn axum_ws_rejects_unsupported_subprotocols() {
 		let (addr, _rx) = spawn_test_server().await;
 
-		let status = handshake_status(addr, Some("bogus-99, soap")).await;
+		let status = handshake_status(addr, "localhost", Some("bogus-99, soap")).await;
 		assert!(
 			status.starts_with("HTTP/1.1 400"),
 			"unsupported subprotocols must fail the handshake, got {status:?}",
 		);
 
 		// A supported identifier still upgrades.
-		let supported = supported_subprotocols(&moq_net::Versions::default());
+		let supported = supported_subprotocols(&moq_net::Versions::default(), false);
 		let known = supported.first().expect("no supported subprotocols");
-		let status = handshake_status(addr, Some(&format!("bogus-99, {known}"))).await;
+		let status = handshake_status(addr, "localhost", Some(&format!("bogus-99, {known}"))).await;
 		assert!(
 			status.starts_with("HTTP/1.1 101"),
 			"a supported subprotocol must upgrade, got {status:?}",
 		);
 
 		// No header at all names no QMux version, so there is nothing to speak.
-		let status = handshake_status(addr, None).await;
+		let status = handshake_status(addr, "localhost", None).await;
 		assert!(
 			status.starts_with("HTTP/1.1 400"),
 			"offering no subprotocol must fail the handshake, got {status:?}",
@@ -501,7 +596,7 @@ mod tests {
 			let tx = tx.clone();
 			async move {
 				let key = upgrade_key(&request).ok_or(StatusCode::BAD_REQUEST)?;
-				let wire = negotiate_subprotocol(request.headers(), &moq_net::Versions::default())?;
+				let wire = negotiate_subprotocol(request.headers(), &moq_net::Versions::default(), false)?;
 				let upgrade = hyper::upgrade::on(&mut request);
 				let response = switching_protocols(&key, &wire);
 				tokio::spawn(crate::task::boxed(async move {
@@ -590,7 +685,7 @@ mod tests {
 		let (addr, mut rx) = spawn_test_server().await;
 		let url = format!("ws://{addr}/");
 
-		for entry in supported_subprotocols(&moq_net::Versions::default()) {
+		for entry in supported_subprotocols(&moq_net::Versions::default(), false) {
 			// Bare fallbacks can't be offered in isolation via the qmux client API;
 			// they're covered by `axum_ws_negotiates_newest_moq_alpn`.
 			let Some((version, app)) = split_pair(&entry) else {

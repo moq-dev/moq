@@ -9,7 +9,7 @@ DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WORKSPACE=$(cd "$DIR/../.." && pwd)
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source "$DIR/../lib/harness.sh"
-harness_begin wire-compat "just test wire-compat$(harness_argv "$@")"
+harness_begin wire-compat "$(harness_env WIRE_COMPAT_BIN)just test wire-compat$(harness_argv "$@")"
 # The CI report's records (see harness_result). The token, catalog and drain lanes are known up
 # front; the media cells depend on the resolved releases, so they are recorded as they run.
 record() {
@@ -44,6 +44,16 @@ case "$*" in
         exit 2
         ;;
 esac
+# A directory compat/build.sh filled replaces building this checkout's binaries here.
+if [[ -n "${WIRE_COMPAT_BIN:-}" ]]; then
+    for binary in moq moq-relay interop-boundary; do
+        [[ -f "$WIRE_COMPAT_BIN/$binary" && -x "$WIRE_COMPAT_BIN/$binary" ]] || {
+            echo "error: WIRE_COMPAT_BIN has no executable $binary: $WIRE_COMPAT_BIN" >&2
+            exit 2
+        }
+        harness_stage "current/$binary" "$WIRE_COMPAT_BIN/$binary"
+    done
+fi
 cd "$WORKSPACE"
 uv run --no-project python sh/js/install.py frozen
 bun "$DIR/compat/resolve.ts" resolve "$HARNESS_RUN/versions.json"
@@ -54,11 +64,8 @@ source "$DIR/../lib/release.sh"
 release_binary moq-cli moq "$(value moq-cli)" "$HARNESS_RUN/released"
 release_binary moq-relay moq-relay "$(value moq-relay)" "$HARNESS_RUN/released"
 release_binary moq-cli moq "$BOUNDARY_VERSION" "$HARNESS_RUN/boundary"
-cargo build --locked -p moq-cli -p moq-relay -p moq-interop --bin moq --bin moq-relay --bin interop-boundary
+[[ -n "${WIRE_COMPAT_BIN:-}" ]] || "$DIR/compat/build.sh" "$HARNESS_RUN/current"
 TARGET=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
-harness_stage current/moq "$TARGET/debug/moq"
-harness_stage current/moq-relay "$TARGET/debug/moq-relay"
-harness_stage current/interop-boundary "$TARGET/debug/interop-boundary"
 CURRENT="$HARNESS_RUN/current/moq"
 RELEASED="$HARNESS_RUN/released/bin/moq"
 "$CURRENT" --help >"$HARNESS_RUN/current-help"
@@ -74,8 +81,6 @@ python3 - "$HARNESS_RUN/versions.json" "$HARNESS_RUN/js/package.json" <<'PY'
 import json, sys
 versions = json.load(open(sys.argv[1]))
 deps = {name: version for name, version in versions.items() if name.startswith(("@moq/", "@kixelated/"))}
-# tsx only loads the TypeScript clients and never touches the wire.
-deps["tsx"] = "^4.23.15"
 json.dump({"private": True, "type": "module", "dependencies": deps}, open(sys.argv[2], "w"))
 PY
 (cd "$HARNESS_RUN/js" && bun install)

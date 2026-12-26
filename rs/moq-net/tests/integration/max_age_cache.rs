@@ -377,10 +377,11 @@ async fn refetched(version: Version, feed: Feed, reads: &[Read], at: Duration, l
 	let asked = fixture.asks().await;
 
 	kio::clock::sleep_until(began.saturating_add(at)).await;
-	let (warm, cold) = futures::join!(
-		futures::future::join_all(reads.iter().map(|&kind| read(kind, &viewer, 0))),
+	let (warm, cold) = futures_util::future::join(
+		futures_util::future::join_all(reads.iter().map(|&kind| read(kind, &viewer, 0))),
 		read(Read::Fetch, &fixture.cold, 0),
-	);
+	)
+	.await;
 	// A range the publisher no longer serves ends empty where a fetch fails.
 	let served = |read: Result<Vec<u64>, String>| read.is_ok_and(|groups| groups == [0]);
 	let cold = served(cold);

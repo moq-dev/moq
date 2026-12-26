@@ -63,7 +63,9 @@ use threaded::Inner;
 /// Foundation, NVENC, VA-API, VideoToolbox) is released by the time drop
 /// returns, so a caller budgeting encoder sessions can open the next encoder at
 /// once. The wait is short (a 1080p VideoToolbox encoder drops in about 1 ms on
-/// Apple silicon), but a codec wedged in a call stalls it.
+/// Apple silicon), but a codec wedged in a call stalls it. Cancelling
+/// [`open`](Self::open) follows the same rule, waiting out the codec's
+/// construction.
 pub struct Sink(Inner);
 
 impl Sink {
@@ -239,7 +241,9 @@ mod threaded {
 		while let Some(req) = requests.blocking_recv() {
 			match req {
 				Request::Encode { frame, resp } => {
-					let encoded = encoder.encode(&frame).and_then(|()| collect(&mut encoder, &queue));
+					// Waiting for input can release earlier frames even if this frame times out.
+					let result = encoder.encode(&frame);
+					let encoded = result.and(collect(&mut encoder, &queue));
 					let _ = resp.send(encoded);
 				}
 				Request::Cut { resp } => {
@@ -406,7 +410,7 @@ mod tests {
 		pollster::block_on(async {
 			let mut encode = Box::pin(sink.encode(gray(0)));
 			assert!(
-				futures::poll!(encode.as_mut()).is_pending(),
+				futures_util::poll!(encode.as_mut()).is_pending(),
 				"the encode should still be waiting on the held codec"
 			);
 			// Dropped here, with the request queued and the reply still to come.

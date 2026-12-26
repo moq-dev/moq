@@ -472,26 +472,28 @@ impl PriorityHandle {
 		Self::send_order_of(self.current())
 	}
 
-	/// Poll for a rank change since the last observed value.
-	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<u8> {
+	/// Observe the rank and wake on its next change, including while waiting for stream credit.
+	pub fn watch(&mut self, waiter: &kio::Waiter) -> u8 {
 		// A plain read lock: parking stores a waker, which is not a rerank, so nothing
 		// here can queue a wake and the `Guard` would have nothing to do.
 		let mut state = self.queue.state.lock();
 		let entry = state.entries.get_mut(self.id).expect("item not in entries");
 
-		if entry.rank == self.seen {
-			let waker = waiter.waker();
-			if !entry.waker.as_ref().is_some_and(|parked| parked.will_wake(waker)) {
-				entry.waker = Some(waker.clone());
-			}
-			return Poll::Pending;
+		let waker = waiter.waker();
+		if !entry.waker.as_ref().is_some_and(|parked| parked.will_wake(waker)) {
+			entry.waker = Some(waker.clone());
 		}
+		self.seen = entry.rank;
+		entry.rank
+	}
 
-		let rank = entry.rank;
-		drop(state);
-
-		self.seen = rank;
-		Poll::Ready(rank)
+	/// Poll for a rank change since the last observed value.
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<u8> {
+		let last = self.seen;
+		match self.watch(waiter) {
+			rank if rank != last => Poll::Ready(rank),
+			_ => Poll::Pending,
+		}
 	}
 
 	#[cfg(test)]
@@ -526,9 +528,9 @@ pub const RECV_CONTROL: i64 = i64::MAX;
 /// The receive priority of a stream not yet identified, the transport's default, kept until
 /// a group stream's header is read: above every group stream, since it holds at most a
 /// header's bytes, and stopping it before then hides which group it carried.
-#[allow(
-	dead_code,
-	reason = "transport default receive priority documented alongside RECV_CONTROL and RECV_PARKED"
+#[cfg_attr(
+	not(test),
+	expect(dead_code, reason = "only tests compare the transport's default receive priority")
 )]
 pub const RECV_UNIDENTIFIED: i64 = 0;
 

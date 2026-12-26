@@ -20,10 +20,10 @@ enum Source {
 	/// A [`Deadlines`](crate::clock::Deadlines) queue with a wall time of its own.
 	Queue(crate::clock::Deadlines),
 	/// A tokio runtime's own clock, which differs from the host's while it is paused.
-	#[cfg(feature = "runtime")]
+	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	Runtime(tokio::runtime::Handle),
 	/// A manual clock installed on a tokio runtime.
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	Installed(crate::clock::Installed),
 	/// A simulator run, by id: only a thread inside that run can read it.
 	#[cfg(feature = "sim")]
@@ -46,7 +46,7 @@ impl Clock {
 			return Self(Source::Queue(queue.clone()));
 		}
 		let entered = entered.is_some();
-		#[cfg(feature = "manual")]
+		#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 		if entered && let Some(clock) = super::deadline::installed() {
 			return Self(Source::Installed(clock));
 		}
@@ -57,11 +57,11 @@ impl Clock {
 		if entered {
 			return Self(Source::Host);
 		}
-		#[cfg(feature = "manual")]
+		#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 		if let Some(clock) = super::installed::current() {
 			return Self(Source::Installed(clock));
 		}
-		#[cfg(feature = "runtime")]
+		#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 		if let Ok(runtime) = tokio::runtime::Handle::try_current() {
 			return Self(Source::Runtime(runtime));
 		}
@@ -77,12 +77,12 @@ impl Clock {
 		match &self.0 {
 			Source::Host => super::runtime::host_now(),
 			Source::Queue(queue) => queue.now(),
-			#[cfg(feature = "runtime")]
+			#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 			Source::Runtime(runtime) => {
 				let _entered = runtime.enter();
 				super::runtime::now()
 			}
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Source::Installed(clock) => clock.now(),
 			#[cfg(feature = "sim")]
 			Source::Sim(id) => super::sim::now_in(*id),
@@ -99,12 +99,12 @@ impl Clock {
 		match &self.0 {
 			Source::Host => super::runtime::host_wall(),
 			Source::Queue(queue) => queue.wall().expect("the queue keeps its own wall time"),
-			#[cfg(feature = "runtime")]
+			#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 			Source::Runtime(runtime) => {
 				let _entered = runtime.enter();
 				super::runtime::runtime_wall()
 			}
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Source::Installed(clock) => clock.wall(),
 			#[cfg(feature = "sim")]
 			Source::Sim(id) => super::sim::wall_in(*id),
@@ -115,9 +115,9 @@ impl Clock {
 	///
 	/// Its growth between two reads is how long the host slept between them, so adding it to the
 	/// instants' difference measures elapsed time across a suspend. Linux, Android and Apple
-	/// report how long the host slept. Other platforms report
-	/// zero for the host. A paused runtime also reads the host's suspend time. Two reads taken
-	/// within nanoseconds of each other can differ by that much.
+	/// report how long the host slept. Other platforms, and builds without the default `unsafe`
+	/// feature, report zero for the host. A paused runtime also reads the host's suspend time.
+	/// Two reads taken within nanoseconds of each other can differ by that much.
 	///
 	/// # Panics
 	///
@@ -127,9 +127,9 @@ impl Clock {
 			Source::Host => super::runtime::suspended(),
 			// Handed only instants, the queue never sees the host sleep.
 			Source::Queue(_) => std::time::Duration::ZERO,
-			#[cfg(feature = "runtime")]
+			#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 			Source::Runtime(_) => super::runtime::suspended(),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Source::Installed(clock) => clock.suspended(),
 			#[cfg(feature = "sim")]
 			Source::Sim(id) => super::sim::suspended_in(*id),
@@ -143,9 +143,9 @@ impl PartialEq for Clock {
 		match (&self.0, &other.0) {
 			(Source::Host, Source::Host) => true,
 			(Source::Queue(a), Source::Queue(b)) => a.same(b),
-			#[cfg(feature = "runtime")]
+			#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 			(Source::Runtime(a), Source::Runtime(b)) => a.id() == b.id(),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			(Source::Installed(a), Source::Installed(b)) => a.same(b),
 			#[cfg(feature = "sim")]
 			(Source::Sim(a), Source::Sim(b)) => a == b,
@@ -161,9 +161,9 @@ impl std::fmt::Debug for Clock {
 		match &self.0 {
 			Source::Host => f.write_str("Host"),
 			Source::Queue(queue) => f.debug_tuple("Queue").field(&queue.now()).finish(),
-			#[cfg(feature = "runtime")]
+			#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 			Source::Runtime(runtime) => f.debug_tuple("Runtime").field(&runtime.id()).finish(),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Source::Installed(clock) => std::fmt::Debug::fmt(clock, f),
 			#[cfg(feature = "sim")]
 			Source::Sim(id) => f.debug_tuple("Sim").field(id).finish(),
@@ -254,6 +254,27 @@ mod tests {
 		let host = Clock::current();
 		let slept = host.suspended();
 		assert!(host.suspended() + Duration::from_micros(100) >= slept);
+	}
+
+	/// The raw clock read agrees with std's reading of the same clock.
+	#[test]
+	#[cfg(all(
+		feature = "unsafe",
+		any(target_os = "linux", target_os = "android", target_vendor = "apple")
+	))]
+	#[cfg_attr(miri, ignore = "reads the host's wall clock, which Miri isolates")]
+	fn the_raw_host_clock_matches_std() {
+		use crate::clock::{Wall, runtime};
+
+		let before = runtime::wall();
+		let raw = Wall::UNIX_EPOCH + runtime::host_clock(libc::CLOCK_REALTIME);
+		let after = runtime::wall();
+		// Slack for the host stepping its wall time between reads.
+		let slack = Duration::from_secs(60);
+		assert!(
+			before <= raw + slack && raw <= after + slack,
+			"{before:?} <= {raw:?} <= {after:?}"
+		);
 	}
 
 	/// A simulated suspend counts as suspended without moving the instant.

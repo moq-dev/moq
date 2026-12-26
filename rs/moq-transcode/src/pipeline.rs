@@ -14,11 +14,11 @@
 //! replacement is published under a fresh name, because a name always means the
 //! same content (see [`catalog::Names`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use hang::catalog::{Reference, Video, VideoConfig};
 
-use crate::catalog::{self, Names, Published};
+use crate::catalog::{self, Names, Published, Withheld};
 use crate::feed::{self, Feed};
 use crate::{Config, Error, active, decoded, rung};
 
@@ -85,6 +85,23 @@ impl VideoState {
 		Ok(())
 	}
 
+	pub(crate) fn size(&self) -> Option<moq_video::Size> {
+		let Self::Serving(ladder) = self else { return None };
+		Some(moq_video::Size::new(
+			ladder.rendition.coded_width?,
+			ladder.rendition.coded_height?,
+		))
+	}
+
+	/// A first pull handle arriving after the ladder started must acquire the feed too.
+	pub(crate) fn pictures(&self) -> Option<decoded::Consumer> {
+		let Self::Serving(ladder) = self else { return None };
+		let decoded = ladder.decoded.as_ref()?;
+		let reader = decoded.consume();
+		ladder.latest.as_ref()?.bind(&ladder.feed);
+		Some(reader)
+	}
+
 	pub(crate) fn rungs(&self) -> &[Published] {
 		match self {
 			Self::Waiting(_) => &[],
@@ -132,6 +149,7 @@ pub(crate) struct Pipeline {
 	/// The shared live decode of that rendition: one subscription and one
 	/// decoder for every rung serving off it.
 	feed: Feed,
+	latest: Option<decoded::Writer>,
 
 	/// The rungs published for it, each with its catalog entry.
 	rungs: Vec<Published>,
@@ -144,6 +162,9 @@ pub(crate) struct Pipeline {
 	/// before takes its entry without opening an encoder again. Only the probe is
 	/// reused: the rung still takes a fresh name.
 	probed: VecDeque<Published>,
+	/// The rungs the last resolve withheld for their frame rate cap, by unrevised name, so each
+	/// is warned about once until it is offered or withheld for another reason.
+	withheld: BTreeMap<String, Withheld>,
 	/// The retirement signal for each rung name being served. Keyed by name
 	/// rather than reaped when a task exits, since the entry a name maps to is
 	/// always the newest task for it and a signal sent to one that already ended
@@ -180,7 +201,14 @@ impl Pipeline {
 	) -> Result<Self, Error> {
 		// One shared live decode for every rung of this source: N active rungs
 		// share one subscription and one decoder instead of N.
-		let (feed, latest) = video_feed(&source, &config, outputs.decoded.as_ref(), &name, &rendition);
+		let (feed, latest) = video_feed(
+			&source,
+			&config,
+			&outputs.active,
+			outputs.decoded.as_ref(),
+			&name,
+			&rendition,
+		);
 
 		let mut ladder = Self {
 			source,
@@ -192,10 +220,12 @@ impl Pipeline {
 			rendition,
 			scale,
 			feed,
+			latest,
 			rungs: Vec::new(),
 			names: Names::default(),
 			context: catalog::Context::default(),
 			probed: VecDeque::new(),
+			withheld: BTreeMap::new(),
 			serving: HashMap::new(),
 			ending: rung::Retire::channel(),
 		};
@@ -212,7 +242,7 @@ impl Pipeline {
 		ladder.active.publish(rungs.iter().map(|published| &published.rung), []);
 		ladder.rungs = rungs;
 		// Only now that the ladder serves: a failed resolve leaves the slot unbound.
-		if let Some(latest) = latest {
+		if let Some(latest) = &ladder.latest {
 			latest.bind(&ladder.feed);
 		}
 		Ok(ladder)
@@ -236,7 +266,7 @@ impl Pipeline {
 	///
 	/// Nothing is committed here: an error leaves the ladder exactly as it was. The
 	/// probes that succeeded are remembered regardless, since they describe the
-	/// encoder rather than the ladder.
+	/// encoder rather than the ladder, and so are the rungs warned about as withheld.
 	async fn resolve(
 		&mut self,
 		source_name: &str,
@@ -244,16 +274,42 @@ impl Pipeline {
 		carry: &[Published],
 	) -> Result<Vec<Published>, Error> {
 		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
-		let resolved: Vec<_> = catalog::resolve_rungs_with_fallback(
+		let mut resolved = Vec::new();
+		let mut withheld = BTreeMap::new();
+		for (configured, rung) in catalog::resolve_configured(
 			&self.config.ladder,
 			self.config.deinterlace,
 			self.config.codec_fallback,
 			source_name,
 			source,
-		)?
-		.into_iter()
-		.filter(|rung| catalog::paces(rung, self.context.interval))
-		.collect();
+		)? {
+			let reason = match rung {
+				Ok(rung) if catalog::paces(&rung, self.context.interval) => {
+					resolved.push(rung);
+					continue;
+				}
+				Ok(_) => Withheld::ShortGroups,
+				Err(reason) => reason,
+			};
+			let name = catalog::name(configured.output_codec(), configured.short_side, 1);
+			if self.withheld.get(&name) != Some(&reason) {
+				match reason {
+					Withheld::UnknownRate => tracing::warn!(
+						rung = %name,
+						source = %source_name,
+						"withholding a rung with a frame rate cap: the source declares no frame rate"
+					),
+					Withheld::ShortGroups => tracing::warn!(
+						rung = %name,
+						source = %source_name,
+						interval = ?self.context.interval,
+						"withholding a rung with a frame rate cap: the source's groups are too short to meet it"
+					),
+				}
+			}
+			withheld.insert(name, reason);
+		}
+		self.withheld = withheld;
 
 		let mut published = Vec::new();
 		let mut refused = None;
@@ -522,11 +578,19 @@ impl Pipeline {
 				let _ = retired.send(true);
 			}
 			self.serving.clear();
-			let (feed, latest) = video_feed(&self.source, &self.config, self.decoded.as_ref(), &name, &rendition);
+			let (feed, latest) = video_feed(
+				&self.source,
+				&self.config,
+				&self.active,
+				self.decoded.as_ref(),
+				&name,
+				&rendition,
+			);
 			self.feed = feed;
+			self.latest = latest;
 			// The old feed may keep decoding for a retiring rung's last group, but the
 			// pull handles take only this one's pictures from here on.
-			if let Some(latest) = latest {
+			if let Some(latest) = &self.latest {
 				latest.bind(&self.feed);
 			}
 		}
@@ -564,6 +628,7 @@ impl Pipeline {
 fn video_feed(
 	source: &moq_net::broadcast::Consumer,
 	config: &Config,
+	active: &active::Producer,
 	decoded: Option<&decoded::Producer>,
 	name: &str,
 	rendition: &VideoConfig,
@@ -572,6 +637,7 @@ fn video_feed(
 	let options = feed::VideoOptions {
 		decoder: config.decoder(),
 		latest: latest.clone(),
+		decoded: active.decoded(),
 	};
 	let feed = Feed::new(
 		source.clone(),
@@ -613,6 +679,9 @@ pub(crate) fn timescale(
 		Ok(info.timescale.unwrap_or(hang::container::TIMESCALE))
 	}
 }
+
+#[cfg(test)]
+mod withheld_test;
 
 #[cfg(test)]
 mod tests {

@@ -97,7 +97,7 @@ fallback cannot connect: the session is WebTransport through the shaper, or the 
 ## Native rows
 
 The `native` runtime is the shipped binary, `moq play --video off`, through the same shaper on the same
-profiles, writing [`--metrics`](../../doc/bin/cli.md#play) samples in the `Sample` shape below, which
+profiles, writing [`--metrics`](../../doc/bin/cli/play.md) samples in the `Sample` shape below, which
 the same analyzer reduces and the same budget file grades. It plays through the production
 ALSA/cpal output into a private PulseAudio null sink ([`../lib/pulse.py`](../lib/pulse.py)), one per
 row, as [`native-play`](../native-play/README.md) does, so a real device callback is part of what is
@@ -144,7 +144,9 @@ The publisher sends media QA's pattern, as its native publisher does (`run_nativ
 [`../interop/interop.sh`](../interop/interop.sh)): ffmpeg's frame counter and sweeping bar as three
 constant-rate H.264 rungs (640x480 at 1.2 Mbit/s, 480x360 at 500 kbit/s, 320x240 at 200 kbit/s, one
 keyframe a second), beside its stepped tone at 128 kbit/s, in one fMP4 into `moq import`. Constant
-rate is what makes each rung's advertised bitrate what it costs on the wire. The page shows the
+rate is what makes each rung's bitrate what it costs on the wire. [`ladder.json`](ladder.json) holds
+the sizes and rates for both the encoder and the analysis, which fills in any bitrate the catalog
+does not declare. The page shows the
 player at the top rung's size, since the player never picks a rendition larger than it is shown.
 
 The audio metrics are the tone rows'. The probe also records every picture the canvas paints, with
@@ -241,7 +243,8 @@ Headless Chromium has no Bluetooth sink, so the `bluetooth` row simulates one (`
 while unmuted, the context reports 250 ms more `outputLatency`, and `getOutputTimestamp` places
 what sounds now 250 ms earlier to match, as an A2DP sink waking on unmute does. The driver fails
 the row unless its samples saw the latency rise and fall. The native player opens a null sink
-whose latency is its own, so it has no such row; real devices are `safari-bt-native-av`'s.
+whose latency is its own, so it has no such row. The transitions are unit tested in both players (`js/watch/src/playback.test.ts`,
+`rs/moq-audio/src/playout/tests.rs`).
 
 The `ptt` row (`ptt.ts --clip`) is the push-to-talk lane's page with the speech clip as Chromium's
 fake microphone: the publisher's voice gate and each release declare silence, so both players play
@@ -261,7 +264,7 @@ matched the reference, and the player's own underruns, skips, and trimmed audio.
 the detector's control: a click found in it fails the run. A listening run keeps its directory
 even when it passes, and prints the page's path.
 
-## Clicks
+## Clicks and clipping
 
 [`src/clicks.ts`](clients/js/src/clicks.ts) finds audible discontinuities in rendered PCM, two
 ways. A click is a lone spike in the signal's second difference standing 16 times above the
@@ -273,13 +276,19 @@ comfort noise faded every quantum, which sounds as a 375 Hz buzz at 48 kHz. Seed
 chords under drums, de-click fades, and the two real clips read clean; deliberately broken
 fixtures (hard cuts at any phase, partial-period skips, per-quantum fades) read as broken.
 
-The tap runs it live on every row, and the replays on their rendered quanta, as `clicks` and
-`buzz_ms`, reported but not budgeted. `src/playout.test.ts` runs it on what the browser player
-renders, and `src/emitter.test.ts` after its output gain. Each known discontinuity is a
-`test.failing` naming the fix that must flip it to a plain assertion: playback starting unfaded, a
-frame missing inside a group played as unramped zeros, a declared silence held between buffered
-utterances re-fading its comfort noise every quantum, and mute or pause disconnecting the output
-before its fade.
+A waveform that repeats itself every two quanta, such as a voice holding 187 Hz, dips there too, so
+a block that matches itself two quanta back is no buzz.
+
+[`src/peak.ts`](clients/js/src/peak.ts) reads how near full scale the same PCM comes, each channel alone.
+`clipped_samples` counts samples at or past full scale, which a device flattens. `true_peak_dbtp` is
+the highest level reached on or between samples, read at four times the rate as ITU-R BS.1770 has it:
+past 0 dBTP a device clips even when no sample does.
+
+The tap runs both live on every browser row, and the replays on their rendered quanta, as
+`clicks`, `buzz_ms`, `clipped_samples` and `true_peak_dbtp`. Every replay row budgets all four, so a pull request
+that adds a click, a buzz, or a clipped sample to one fails. The browser rows report them, and the
+native rows leave them unmeasured. `src/playout.test.ts` runs the click detector on what the browser player
+renders, running dry at any point in a tone included, and `src/emitter.test.ts` after its output gain.
 
 ## Push-to-talk
 
@@ -528,6 +537,7 @@ replay row crosses no shaper, so the `shaper` void does not apply to it.
 | `clock` | The render clock (the AudioContext's, or the native device's) was unreadable or ran more than 1% off the viewer's from first audio on. |
 | `window` | No audio after the warmup, or an A/V row's rate changed before the graded window began. |
 | `video` | An A/V row put up no picture in its graded window. |
+| `ladder` | An A/V row's catalog advertised no video, or a rung or the audio has no bitrate from the catalog or `ladder.json`. |
 | `driver` | The player never reached a session and first audio within 20 s, failed mid-row, did not exit cleanly on Ctrl-C (which includes `--metrics` falling behind its device), or the driver threw. |
 
 ## Budgets
@@ -566,9 +576,11 @@ record.sh              records traces/, by hand
 clips/                 the listening lane's speech and music, with their licenses
 relay.toml             anonymous relay, self-signed cert
 profiles/              the A/V rows' shaper profiles
+ladder.json            the sizes and rates the A/V rows encode
 budgets.json           a ceiling per metric per row
 traces/                recorded arrivals, one replay profile each
 clients/js/
+  matrix.ts src/matrix.ts  which rows run.sh plays, and for how long, unit tested
   index.html src/page.ts   the watch element, driven from the query string
   src/probe.ts             samples its public signals every 250 ms
   src/tap.ts               the listening worklet (tap-worklet.ts, quantum.ts)
@@ -596,7 +608,7 @@ the profiles now include the fork's batch, step, and order-preserving jitter tre
 
 ## Not covered
 
-Safari and Firefox, native playback on macOS and Windows, native video, and perceptual scoring: the
+Safari and Firefox, native playback on macOS and Windows devices, and perceptual scoring: the
 grade is glitches and latency, not an opinion about how it sounds or looks; `--listen` leaves the
 opinion to a person. A real microphone is covered
 only by the hand-recorded `relay-mic` trace, not by any live row; `--listen`'s `ptt` row uses a

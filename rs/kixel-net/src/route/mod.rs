@@ -25,10 +25,44 @@ pub use node::Node;
 pub use prefix::{ancestors, below, below_except, heads, within, within_any, within_set};
 pub use relay::{NodeName, Router};
 
-/// Per-session routing metrics observer supplied to [`node::Stream::with_stats`].
+/// Per-session routing metrics observer supplied to [`node::Stream::with_stats`], which reports
+/// refused loops and route changes. A link reports the rest.
 pub trait Stats: Send + Sync {
+	/// Record a claim the peer is told at the absolute `path`, until the returned guard drops.
+	fn announce(&self, path: &Path) -> Option<Box<dyn Send + Sync>> {
+		let _ = path;
+		None
+	}
+
+	/// Record that the link now holds `held` routes and claims across all its services, as
+	/// [`Limits::claims`](crate::link::Limits::claims) counts them: every change, and never past the limit.
+	fn claims(&self, held: usize) {
+		let _ = held;
+	}
+
+	/// Record a notice that a session between two relays closed, sent to the peer or `received`
+	/// from it.
+	fn withdrawal_dead(&self, received: bool) {
+		let _ = received;
+	}
+
+	/// Record the session closing for its route layer.
+	fn route_closed(&self, reason: Close) {
+		let _ = reason;
+	}
+
+	/// Record `count` claims refused for naming a path this node cannot hold.
+	fn refuse_path(&self, count: u64) {
+		let _ = count;
+	}
+
 	/// Record `count` route offers refused due to loops.
 	fn refuse_looped(&self, count: u64);
+
+	/// Record `count` claims refused where the session may make none.
+	fn refuse_scoped(&self, count: u64) {
+		let _ = count;
+	}
 
 	/// Record `rewritten` broadcasts affected by a route change caused by this session.
 	fn route_changed(&self, rewritten: u64);
@@ -76,6 +110,13 @@ macro_rules! opaque {
 
 #[cfg(any(test, feature = "_fuzz"))]
 opaque!((), u8, u32, u64);
+
+/// A tag no other session in this process holds, for [`node::Node::connect`]. The streams of one
+/// session share it.
+pub fn session_tag() -> u64 {
+	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+	NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// A relay's routing identity.
 pub type Id = crate::NodeId;
@@ -182,4 +223,32 @@ pub enum Error {
 	/// A message arrived that the neighbor's role cannot send.
 	#[error("a message the neighbor's role never sends")]
 	Role,
+}
+
+/// Why a session closed for its route layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Close {
+	/// The peer stopped reading its route stream.
+	Stalled,
+	/// The peer sent what the rule never builds, or broke its route stream.
+	Malformed,
+	/// The peer sent what its role never sends.
+	Role,
+	/// The peer's stream fell out of step: a claim outside what was asked, or under a route it
+	/// never offered.
+	Unasked,
+	/// Any other reason, such as the peer claiming past the session's cap.
+	Other,
+}
+
+impl From<Error> for Close {
+	fn from(err: Error) -> Self {
+		match err {
+			Error::Malformed | Error::Nested | Error::UnknownPrefix => Self::Malformed,
+			Error::Role | Error::Partial => Self::Role,
+			Error::Unasked | Error::Unrouted => Self::Unasked,
+			Error::ZeroCost | Error::UnknownNeighbor | Error::Duplicate => Self::Other,
+		}
+	}
 }

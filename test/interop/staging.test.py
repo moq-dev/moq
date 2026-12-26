@@ -68,6 +68,8 @@ esac
         )
         for name in ("moq", "moq-relay", "interop-boundary"):
             executable(self.profile / name, "echo owned-binary\n")
+        # require_tools only looks these up; nothing here encodes.
+        executable(self.tools / "ffmpeg", "exit 2\n")
 
     def run_script(self, script, expected=0):
         path = self.root / "run.sh"
@@ -76,14 +78,28 @@ esac
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
 
-    def test_interop_consumers_survive_collection(self):
+    def interop(self):
+        """interop.sh's build half, then the commands that run its matrix clients and its media clients."""
         source = (ROOT / "test/interop/interop.sh").read_text()
         setup, runtime = source.split("# ── setup", 1)
         setup = re.sub(r"^INTEROP_DIR=.*$", "INTEROP_DIR=" + shlex.quote(str(ROOT / "test/interop")), setup, flags=re.M)
-        # Stage every Rust client the build list names, including those only helper scripts run.
-        built = re.search(r"clients=\(([^)]*)\)", source).group(1).split()
+        # Build every Rust client a list names, including those only helper scripts run.
+        built = " ".join(re.findall(r"\bclients=\(([^)]*)\)", setup)).split()
+        self.assertTrue(built)
         for name in set(built) | set(re.findall(r"\$EXAMPLES/(interop-[\w-]+)", runtime)):
-            executable(self.profile / name, "echo owned-example\n")
+            executable(self.profile / name, f"echo owned-{name}\n")
+        # Only a --media run stages what run_media runs. Preserve the actual consumer
+        # expressions, so a leftover target path fails.
+        matrix, media, rest = re.split(r"^(run_media\(\) \{.*?^\})$", runtime, flags=re.M | re.S)
+        consumers = []
+        for text in (matrix + rest, media):
+            paths = sorted(set(re.findall(r"\$(?:EXAMPLES|TARGET_BASE/\$PROFILE)/interop-[\w-]+", text)))
+            self.assertTrue(paths)
+            consumers.append("\n".join(f'"{path}"' for path in paths))
+        return setup, *consumers
+
+    def test_interop_consumers_survive_collection(self):
+        setup, late_examples, _ = self.interop()
         # Exercise dereferencing, including a symlink to a cache outside target.
         cached = self.root / "cache"
         cached.mkdir()
@@ -124,11 +140,6 @@ printf '  moqsink: fixture\n  moqsrc: fixture\n'
         # Header and archive must survive collection before the C compiler reads them.
         executable(self.tools / "cc", 'rm -rf "$FIXTURE_TARGET"\nexec ' + shlex.quote(shutil.which("cc")) + ' "$@"\n')
         # Build C last, since its compiler deliberately collects this fixture target.
-        # Preserve the actual consumer expressions, so a leftover target path fails.
-        late_examples = "\n".join(
-            '"' + path + '"'
-            for path in sorted(set(re.findall(r"\$(?:EXAMPLES|TARGET_BASE/\$PROFILE)/interop-[\w-]+", runtime)))
-        )
         self.run_script(
             setup
             + f"""
@@ -151,11 +162,23 @@ GST_PLUGIN_PATH_1_0="$GST_PLUGIN_DIR" gst-inspect-1.0 moq
         )
         self.assertEqual(list((self.root / "runs").iterdir()), [])
 
-    def test_override_binaries_are_owned(self):
-        source = (ROOT / "test/interop/interop.sh").read_text().split("# ── setup", 1)[0]
-        source = re.sub(
-            r"^INTEROP_DIR=.*$", "INTEROP_DIR=" + shlex.quote(str(ROOT / "test/interop")), source, flags=re.M
+    def test_media_consumers_survive_collection(self):
+        setup, _, late_examples = self.interop()
+        self.run_script(
+            "set -- --media\n"
+            + setup
+            + f"""
+require_tools
+build_cargo
+rm -rf "$TARGET_BASE"
+"$RELAY"
+"$MOQ"
+{late_examples}
+"""
         )
+
+    def test_override_binaries_are_owned(self):
+        source, _, _ = self.interop()
         self.env.update(
             RELAY_BIN=str(self.profile / "moq-relay"),
             CLI_BIN=str(self.profile / "moq"),
@@ -180,7 +203,7 @@ rm -rf "$TARGET_BASE"
         executable(runner.with_name("interop.sh"), 'echo "interop $*"\n')
         executable(self.tools / "uv", 'echo "wire deps"\n')
         executable(self.tools / "just", 'echo "wire tests"\n')
-        executable(self.root / "sh/changed.sh", '[[ "$1" == main ]]\nprintf "%s" "$FIXTURE_DIFF"\n')
+        executable(self.tools / "quest", '[[ "$*" == "changed main" ]]\nprintf "%s" "$FIXTURE_DIFF"\n')
 
         for diff, args, expected in (
             (
@@ -215,10 +238,7 @@ rm -rf "$TARGET_BASE"
         self.run_script(f"bash {shlex.quote(str(runner))} --changed missing", expected=1)
 
     def test_gst_without_development_files_is_unavailable(self):
-        source = (ROOT / "test/interop/interop.sh").read_text().split("# ── setup", 1)[0]
-        source = re.sub(
-            r"^INTEROP_DIR=.*$", "INTEROP_DIR=" + shlex.quote(str(ROOT / "test/interop")), source, flags=re.M
-        )
+        source, _, _ = self.interop()
         self.env.update(RELAY_BIN=str(self.profile / "moq-relay"), CLI_BIN=str(self.profile / "moq"))
         for tool in ("gst-launch-1.0", "gst-inspect-1.0"):
             executable(self.tools / tool, "exit 0\n")
@@ -239,7 +259,8 @@ prepare_gst
         self.assertIn("GStreamer development files", result.stdout)
 
     def test_wire_compat_adapters_and_current_binaries_are_owned(self):
-        executable(self.tools / "gh", "exit 1\n")
+        # The release has no checksummed asset, so release_binary installs the crate instead.
+        executable(self.tools / "curl", "printf 404\n")
         # The checkout's dependency install is outside this fixture. A stub installer keeps a
         # fresh worktree from installing, or stamping, its real node_modules.
         executable(self.tools / "uv", "exit 0\n")

@@ -218,13 +218,6 @@ impl Object {
 		self.entries.first().is_some_and(|entry| entry.frames.is_empty())
 	}
 
-	/// Its payload bytes plus a small per-frame overhead, for a byte-bounded cache.
-	pub(crate) fn weight(&self) -> u64 {
-		let frames = self.entries.iter().flat_map(|entry| &entry.frames);
-		let skips = self.skips.as_ref().map_or(0, |skips| skips.len() as u64 * 16);
-		frames.map(|frame| frame.payload.len() as u64 + 32).sum::<u64>() + skips + 64
-	}
-
 	/// Where recording resumes: after the last frame or, if its end is known, after its group.
 	pub(crate) fn next(&self) -> Result<Position> {
 		let last = self.entries.last().ok_or(Error::Empty)?;
@@ -250,7 +243,7 @@ impl Object {
 			(2, None) | (3, Some(_)) => {}
 			_ => return Err(Error::Version(version)),
 		}
-		self.validate(timed)?;
+		self.table().validate(timed)?;
 
 		let mut table = BytesMut::new();
 		write(&mut table, version)?;
@@ -288,89 +281,203 @@ impl Object {
 		Ok(table.freeze())
 	}
 
-	/// Decode a whole table before slicing any payload; `timed` is whether the track's `.info`
-	/// declares a timescale, which says whether each frame stores a timestamp.
+	/// Decode a whole object, its table before slicing any payload; `timed` is whether the track's
+	/// `.info` declares a timescale, which says whether each frame stores a timestamp.
 	pub(crate) fn decode(mut buf: impl Buf, timed: bool) -> Result<Self> {
-		let version = read(&mut buf)?;
-		if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
-			return Err(Error::Version(version));
+		let bytes = buf.copy_to_bytes(buf.remaining());
+		let table = Table::decode(&bytes, bytes.len() as u64, timed)?.ok_or(Error::Table)?;
+		let entries = table
+			.entries
+			.iter()
+			.map(|entry| {
+				let mut payload = bytes.slice(entry.payload.start as usize..entry.payload.end as usize);
+				let frames = entry.frames.iter().map(|header| Frame {
+					timestamp: header.timestamp,
+					payload: payload.split_to(header.size as usize),
+				});
+				Entry {
+					sequence: entry.sequence,
+					end: entry.end,
+					frames: frames.collect(),
+				}
+			})
+			.collect();
+		Ok(Self {
+			frame_start: table.frame_start,
+			entries,
+			skips: table.skips,
+		})
+	}
+
+	/// Its table, with payloads placed from offset 0.
+	fn table(&self) -> Table {
+		let mut at = 0;
+		let entries = self
+			.entries
+			.iter()
+			.map(|entry| {
+				let from = at;
+				let frames = entry.frames.iter().map(|frame| {
+					at += frame.payload.len() as u64;
+					Header {
+						timestamp: frame.timestamp,
+						size: frame.payload.len() as u64,
+					}
+				});
+				let frames = frames.collect();
+				TableEntry {
+					sequence: entry.sequence,
+					frames,
+					end: entry.end,
+					payload: from..at,
+				}
+			})
+			.collect();
+		Table {
+			frame_start: self.frame_start,
+			entries,
+			skips: self.skips.clone(),
 		}
-		let frame_start = read(&mut buf)?;
+	}
+}
+
+/// One frame's timestamp and payload size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Header {
+	/// As [`Frame::timestamp`].
+	pub timestamp: Option<u64>,
+	pub size: u64,
+}
+
+/// One group's stored run of frame headers, and where its payloads lie in the object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableEntry {
+	pub sequence: u64,
+	pub frames: Vec<Header>,
+	pub end: Option<u64>,
+	/// The object's bytes holding its frames' payloads, back to back.
+	pub payload: ops::Range<u64>,
+}
+
+/// An object without its payloads: the table it leads with, which a reader of the frame headers
+/// alone fetches as a prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Table {
+	/// As [`Object::frame_start`].
+	pub frame_start: u64,
+	pub entries: Vec<TableEntry>,
+	/// As [`Object::skips`].
+	pub skips: Option<Vec<ops::Range<u64>>>,
+}
+
+impl Table {
+	/// Decode the table an object of `size` bytes leads with from `prefix`, its first bytes, or
+	/// `None` when the table goes on past them. `timed` is as for [`Object::decode`].
+	pub(crate) fn decode(prefix: &[u8], size: u64, timed: bool) -> Result<Option<Self>> {
+		let mut reader = Reader { prefix, at: 0, size };
+		match Self::parse(&mut reader, timed) {
+			Ok(table) => {
+				table.validate(timed)?;
+				Ok(Some(table))
+			}
+			Err(Stop::Short) => Ok(None),
+			Err(Stop::Invalid(err)) => Err(err),
+		}
+	}
+
+	fn parse(reader: &mut Reader, timed: bool) -> std::result::Result<Self, Stop> {
+		let version = reader.read()?;
+		if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
+			return Err(Error::Version(version).into());
+		}
+		let frame_start = reader.read()?;
 		// Each entry has at least a sequence, end presence, and frame count.
-		let count = read_count(&mut buf, 3)?;
+		let count = reader.read_count(3)?;
 
 		let per_frame = if timed { 2 } else { 1 };
-		let mut lengths = Vec::new();
-		let mut raw = Vec::with_capacity(count);
-		let mut prev: Option<u64> = None;
+		let mut entries: Vec<TableEntry> = Vec::with_capacity(reader.fits(count, 3));
+		let mut total = 0u64;
 		for _ in 0..count {
-			let delta = read(&mut buf)?;
-			let sequence = match prev {
+			let delta = reader.read()?;
+			let sequence = match entries.last() {
 				None => delta,
 				Some(prev) => prev
+					.sequence
 					.checked_add(1)
 					.and_then(|next| next.checked_add(delta))
 					.ok_or(Error::Overflow)?,
 			};
 			check_id(sequence)?;
-			prev = Some(sequence);
-			let end = match read(&mut buf)? {
+			let end = match reader.read()? {
 				0 => None,
-				1 => Some(buf.try_get_u64().map_err(|_| Error::Table)?),
-				_ => return Err(Error::Table),
+				1 => Some(reader.read_u64()?),
+				_ => return Err(Error::Table.into()),
 			};
-			let frames = read_count(&mut buf, per_frame)?;
-			let mut timestamps = Vec::with_capacity(frames);
-			for _ in 0..frames {
-				timestamps.push(match timed {
-					true => Some(check_id(read(&mut buf)?)?),
+			let count = reader.read_count(per_frame)?;
+			let mut frames = Vec::with_capacity(reader.fits(count, per_frame));
+			let from = total;
+			for _ in 0..count {
+				let timestamp = match timed {
+					true => Some(check_id(reader.read()?)?),
 					false => None,
-				});
-				lengths.push(read(&mut buf)?);
+				};
+				let size = reader.read()?;
+				total = total.checked_add(size).ok_or(Error::Overflow)?;
+				frames.push(Header { timestamp, size });
 			}
-			raw.push((sequence, end, timestamps));
+			entries.push(TableEntry {
+				sequence,
+				frames,
+				end,
+				payload: from..total,
+			});
 		}
 
 		let skips = match version >= 3 {
-			true => Some(decode_skips(&mut buf)?),
+			true => Some(reader.read_skips()?),
 			false => None,
 		};
 
-		let mut payload = buf.copy_to_bytes(buf.remaining());
-		let total = lengths
-			.iter()
-			.try_fold(0u64, |sum, len| sum.checked_add(*len))
-			.ok_or(Error::Overflow)?;
-		if total != payload.len() as u64 {
-			return Err(Error::Table);
+		// The payloads fill the rest of the object exactly.
+		if reader.at.checked_add(total) != Some(reader.size) {
+			return Err(Error::Table.into());
 		}
-
-		let mut lengths = lengths.into_iter();
-		let entries = raw
-			.into_iter()
-			.map(|(sequence, end, timestamps)| Entry {
-				sequence,
-				end,
-				frames: timestamps
-					.into_iter()
-					.map(|timestamp| {
-						let len = lengths.next().expect("one length per frame") as usize;
-						Frame {
-							timestamp,
-							payload: payload.split_to(len),
-						}
-					})
-					.collect(),
-			})
-			.collect();
-
-		let object = Self {
+		for entry in &mut entries {
+			entry.payload = entry.payload.start + reader.at..entry.payload.end + reader.at;
+		}
+		Ok(Self {
 			frame_start,
 			entries,
 			skips,
-		};
-		object.validate(timed)?;
-		Ok(object)
+		})
+	}
+
+	/// The key its object is stored under.
+	pub(crate) fn start(&self) -> Result<Start> {
+		let first = self.entries.first().ok_or(Error::Empty)?;
+		Ok(Start {
+			group: first.sequence,
+			frame: self.frame_start,
+		})
+	}
+
+	/// The index within its group of the first frame of the entry at `position`.
+	pub(crate) fn first(&self, position: usize) -> u64 {
+		match position {
+			0 => self.frame_start,
+			_ => 0,
+		}
+	}
+
+	/// Roughly the memory it takes, for a byte-bounded cache.
+	pub(crate) fn weight(&self) -> u64 {
+		let frames: u64 = self
+			.entries
+			.iter()
+			.map(|entry| entry.frames.len() as u64 * 32 + 64)
+			.sum();
+		let skips = self.skips.as_ref().map_or(0, |skips| skips.len() as u64 * 16);
+		frames + skips + 64
 	}
 
 	fn validate(&self, timed: bool) -> Result<()> {
@@ -446,18 +553,31 @@ impl SkipRecord {
 		Ok(buf.freeze())
 	}
 
-	pub(crate) fn decode(mut buf: impl Buf) -> Result<Self> {
-		let version = read(&mut buf)?;
-		if !(3..=MAX_VERSION).contains(&version) {
-			return Err(Error::Version(version));
-		}
-		let skips = decode_skips(&mut buf)?;
-		if buf.has_remaining() {
+	pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+		let mut reader = Reader {
+			prefix: bytes,
+			at: 0,
+			size: bytes.len() as u64,
+		};
+		let record = Self::parse(&mut reader).map_err(|stop| match stop {
+			Stop::Short => Error::Table,
+			Stop::Invalid(err) => err,
+		})?;
+		if !reader.rest().is_empty() {
 			return Err(Error::Table);
 		}
-		let record = Self { skips };
 		record.validate()?;
 		Ok(record)
+	}
+
+	fn parse(reader: &mut Reader) -> std::result::Result<Self, Stop> {
+		let version = reader.read()?;
+		if !(3..=MAX_VERSION).contains(&version) {
+			return Err(Error::Version(version).into());
+		}
+		Ok(Self {
+			skips: reader.read_skips()?,
+		})
 	}
 
 	fn validate(&self) -> Result<()> {
@@ -592,31 +712,6 @@ fn encode_skips(table: &mut BytesMut, skips: &[ops::Range<u64>]) -> Result<()> {
 	Ok(())
 }
 
-fn decode_skips(buf: &mut impl Buf) -> Result<Vec<ops::Range<u64>>> {
-	// Each skip run encodes a start delta and a count varint.
-	let count = read_count(buf, 2)?;
-	let mut skips = Vec::with_capacity(count);
-	let mut prev_end: Option<u64> = None;
-	for _ in 0..count {
-		let delta = read(buf)?;
-		let start = match prev_end {
-			None => delta,
-			Some(prev) => prev
-				.checked_add(1)
-				.and_then(|next| next.checked_add(delta))
-				.ok_or(Error::Overflow)?,
-		};
-		check_id(start)?;
-		let len = read(buf)?;
-		let last = start.checked_add(len).ok_or(Error::Overflow)?;
-		check_id(last)?;
-		let end = last + 1;
-		skips.push(start..end);
-		prev_end = Some(end);
-	}
-	Ok(skips)
-}
-
 fn validate_skips(skips: &[ops::Range<u64>]) -> Result<()> {
 	let mut prev_end: Option<u64> = None;
 	for run in skips {
@@ -637,17 +732,91 @@ fn write(buf: &mut impl BufMut, value: u64) -> Result<()> {
 	varint::encode_quic(value, buf).map_err(|_| Error::Overflow)
 }
 
-fn read(mut buf: &mut (impl Buf + ?Sized)) -> Result<u64> {
-	varint::decode_quic(&mut buf).map_err(|_| Error::Table)
+/// Why [`Table::parse`] stopped.
+enum Stop {
+	/// The table goes on past the bytes in hand.
+	Short,
+	Invalid(Error),
 }
 
-/// A count of entries at least `min` bytes each, refused when the rest of the buffer can't hold it.
-fn read_count(buf: &mut impl Buf, min: usize) -> Result<usize> {
-	let count = usize::try_from(read(buf)?).map_err(|_| Error::Overflow)?;
-	if count > buf.remaining() / min {
-		return Err(Error::Table);
+impl From<Error> for Stop {
+	fn from(err: Error) -> Self {
+		Self::Invalid(err)
 	}
-	Ok(count)
+}
+
+/// Reads the fields of an object of `size` bytes from a `prefix` of it, telling a prefix that is
+/// too short apart from an object that is.
+struct Reader<'a> {
+	prefix: &'a [u8],
+	/// How far it read.
+	at: u64,
+	size: u64,
+}
+
+impl Reader<'_> {
+	/// The bytes in hand past those read.
+	fn rest(&self) -> &[u8] {
+		&self.prefix[self.at as usize..]
+	}
+
+	/// What running out of the bytes in hand means.
+	fn short(&self) -> Stop {
+		match (self.prefix.len() as u64) < self.size {
+			true => Stop::Short,
+			false => Error::Table.into(),
+		}
+	}
+
+	fn read(&mut self) -> std::result::Result<u64, Stop> {
+		let mut rest = self.rest();
+		let before = rest.len();
+		let value = varint::decode_quic(&mut rest).map_err(|_| self.short())?;
+		self.at += (before - rest.len()) as u64;
+		Ok(value)
+	}
+
+	fn read_u64(&mut self) -> std::result::Result<u64, Stop> {
+		let value = self.rest().try_get_u64().map_err(|_| self.short())?;
+		self.at += 8;
+		Ok(value)
+	}
+
+	/// A count of items at least `min` bytes each, refused when the rest of the object can't hold it.
+	fn read_count(&mut self, min: u64) -> std::result::Result<u64, Stop> {
+		let count = self.read()?;
+		match count > self.size.saturating_sub(self.at) / min {
+			true => Err(Error::Table.into()),
+			false => Ok(count),
+		}
+	}
+
+	/// How many of `count` items at least `min` bytes each the bytes in hand can hold, to allocate for.
+	fn fits(&self, count: u64, min: u64) -> usize {
+		count.min(self.rest().len() as u64 / min) as usize
+	}
+
+	fn read_skips(&mut self) -> std::result::Result<Vec<ops::Range<u64>>, Stop> {
+		// Each skip run encodes a start delta and a count varint.
+		let count = self.read_count(2)?;
+		let mut skips: Vec<ops::Range<u64>> = Vec::with_capacity(self.fits(count, 2));
+		for _ in 0..count {
+			let delta = self.read()?;
+			let start = match skips.last() {
+				None => delta,
+				Some(prev) => prev
+					.end
+					.checked_add(1)
+					.and_then(|next| next.checked_add(delta))
+					.ok_or(Error::Overflow)?,
+			};
+			check_id(start)?;
+			let last = start.checked_add(self.read()?).ok_or(Error::Overflow)?;
+			check_id(last)?;
+			skips.push(start..last + 1);
+		}
+		Ok(skips)
+	}
 }
 
 #[cfg(test)]
@@ -980,6 +1149,45 @@ mod tests {
 		}
 	}
 
+	/// A table read as a prefix of its object is incomplete until its last byte, then the same
+	/// however much of the payload came with it, each entry placed on its own payload.
+	#[test]
+	fn a_table_decodes_from_a_prefix_once_it_is_whole() {
+		let entry = |sequence: u64, sizes: &[usize], end| Entry {
+			sequence,
+			end,
+			frames: (sequence..)
+				.zip(sizes)
+				.map(|(pts, size)| Frame {
+					timestamp: Some(pts),
+					payload: vec![sequence as u8; *size].into(),
+				})
+				.collect(),
+		};
+		let object = Object {
+			frame_start: 0,
+			entries: vec![entry(5, &[300, 0, 7], Some(90)), entry(100, &[1, 70_000], None)],
+			skips: Some(vec![20..30, 40..41]),
+		};
+		let bytes = object.encode(3, true).unwrap();
+		let size = bytes.len() as u64;
+		let whole = Table::decode(&bytes, size, true).unwrap().unwrap();
+		let table = whole.entries[0].payload.start as usize;
+		assert_eq!(whole.entries[1].payload, whole.entries[0].payload.end..size);
+		assert!(bytes[table..table + 307].iter().all(|byte| *byte == 5));
+		for len in 0..table {
+			assert_eq!(Table::decode(&bytes[..len], size, true).unwrap(), None, "{len}");
+		}
+		for len in [table, table + 1, bytes.len()] {
+			assert_eq!(Table::decode(&bytes[..len], size, true).unwrap().as_ref(), Some(&whole));
+		}
+		// The payloads must fill the object exactly, however little of them was read.
+		assert!(matches!(
+			Table::decode(&bytes[..table], size + 1, true),
+			Err(Error::Table)
+		));
+	}
+
 	#[test]
 	fn skip_records_roundtrip_and_validate() {
 		let record = SkipRecord {
@@ -987,7 +1195,7 @@ mod tests {
 		};
 		let bytes = record.encode(3).unwrap();
 		assert_eq!(bytes[0], 3);
-		assert_eq!(SkipRecord::decode(bytes.clone()).unwrap(), record);
+		assert_eq!(SkipRecord::decode(&bytes).unwrap(), record);
 		assert!(matches!(record.encode(2), Err(Error::Version(2))));
 
 		// Trailing bytes, empty record, and unsupported versions are refused.

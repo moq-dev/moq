@@ -5,7 +5,12 @@
 
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
+use std::cell::Cell;
+
+thread_local! {
+	static WITNESSES: Cell<u8> = const { Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -57,8 +62,7 @@ impl Relay {
 		group.finish().unwrap();
 		let mut readers: [Option<track::Subscriber>; 3] = Default::default();
 		let mut budgets = [Some(Duration::from_millis(100)), Some(Duration::from_secs(1)), None];
-		let lag = Some(Duration::from_secs(10));
-		let sub = |max| Subscription::default().with_ranges([track::Range::from(track::Start::Live { min: lag, max })]);
+		let sub = |max| Subscription::default().with_ranges([track::Range::from(track::Start::live(max))]);
 		let mut arrived = None;
 		let mut waiting: [Option<track::Ordered>; 3] = Default::default();
 		let mut stale = [false; 3];
@@ -108,7 +112,10 @@ impl Relay {
 			}
 			assert_eq!(tail.read().covers(0..1), arrived.is_some());
 			let Some(feed) = arrived else { continue };
-			copy.answer_join(0, lag, None, Some(0), Duration::MAX);
+			copy.report_oldest(Some(crate::track::Oldest {
+				group: 0,
+				through: None,
+			}));
 			for (i, max) in budgets.into_iter().enumerate() {
 				let Some(mut reader) = readers[i].take() else { continue };
 				// A recovered group is held, so no reader joining after it is judged stale.
@@ -237,6 +244,15 @@ impl Machine for Relay {
 		kio::clock::sim::run_seeded(0, self.replay());
 		Ok(())
 	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		let mut witnesses = 0;
+		witnesses |= u8::from(self.stale == 1 && self.owed == 2 && self.asked);
+		witnesses |= u8::from(self.opened == 2) << 1;
+		witnesses |= u8::from(self.reused) << 2;
+		WITNESSES.with(|seen| seen.set(seen.get() | witnesses));
+		Ok(())
+	}
 }
 
 impl Explore for Relay {
@@ -297,18 +313,16 @@ impl Fair for Relay {
 #[test]
 #[cfg_attr(miri, ignore = "replays relay histories")]
 fn relay_settles_every_reader() {
-	let search = || kla::checker(Relay::default());
-	search()
+	WITNESSES.with(|seen| seen.set(0));
+	let report = klaw::checker(Relay::default())
 		.live(&[Property::settles("Settled", |m: &Relay| m.owed == 0)])
 		.unwrap();
-	for (name, witness) in [
-		(
-			"shared",
-			(|m: &Relay| m.stale == 1 && m.owed == 2 && m.asked) as fn(&Relay) -> bool,
-		),
-		("asks again after a refusal", |m| m.opened == 2),
-		("reuses a recovered group", |m| m.reused),
+	eprintln!("relay: {:?}", report);
+	for (name, bit) in [
+		("shared", 1),
+		("asks again after a refusal", 2),
+		("reuses a recovered group", 4),
 	] {
-		assert!(search().find(|m, _| witness(m)).unwrap().is_some(), "{name}");
+		assert_ne!(WITNESSES.with(Cell::get) & bit, 0, "{name}");
 	}
 }

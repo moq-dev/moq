@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use super::consumer::Config;
 use super::encoder::MAX_INDEX;
@@ -53,6 +54,22 @@ pub(super) struct Codec {
 impl Codec {
 	pub(super) fn new() -> Self {
 		Self { positioned: false }
+	}
+}
+
+/// Why a frame was refused, which decides whether [`Consumer`](super::Consumer) reads past it.
+#[derive(Debug)]
+pub(super) enum Refused {
+	/// The frame is malformed or cannot apply, which costs only its group.
+	Frame(Error),
+	/// The frame is valid but a record is not a `T`. Every later header restates that record, so
+	/// reading on would stall in silence.
+	Record(Error),
+}
+
+impl From<Error> for Refused {
+	fn from(err: Error) -> Self {
+		Self::Frame(err)
 	}
 }
 
@@ -132,20 +149,21 @@ impl<T> Decoder<T> {
 
 impl<T: DeserializeOwned> Decoder<T> {
 	/// Decode one frame, queueing the events it implies.
-	pub(super) fn decode(&mut self, group: &mut Codec, bytes: &[u8]) -> Result<()> {
+	pub(super) fn decode(&mut self, group: &mut Codec, bytes: &[u8]) -> std::result::Result<(), Refused> {
 		crate::strict::check(bytes, &mut self.check)?;
 
 		if !group.positioned {
-			let header: Header<T> = parse(bytes)?;
+			let header = parse::<Header<T>, Header<Value>>(bytes)?;
 			self.apply_header(header.offset, header.start.unwrap_or(header.offset), header.records)?;
 			group.positioned = true;
 			return Ok(());
 		}
 
-		match parse(bytes)? {
-			Op::Push(record) => self.apply_push(record),
-			Op::Pop(count) => self.apply_pop(count),
+		match parse::<Op<T>, Op<Value>>(bytes)? {
+			Op::Push(record) => self.apply_push(record)?,
+			Op::Pop(count) => self.apply_pop(count)?,
 		}
+		Ok(())
 	}
 
 	/// Apply a logical window range and its decodable suffix.
@@ -264,13 +282,18 @@ impl<T: DeserializeOwned> Decoder<T> {
 	}
 }
 
-/// Deserialize one whole frame, naming the JSON path of any failure.
-fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+/// Deserialize one whole frame, naming the JSON path of any failure. `Raw` is the same frame with
+/// untyped records: one that parses as `Raw` alone was refused for a record's type.
+fn parse<T: DeserializeOwned, Raw: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, Refused> {
 	// Tracking the path allocates for every key walked, which dwarfed the decode itself, so it only
 	// runs again to explain a failure. Trailing data has no path, so it keeps the plain error.
 	serde_json::from_slice(bytes).map_err(|err| {
 		let tracked = serde_path_to_error::deserialize::<_, T>(&mut serde_json::Deserializer::from_slice(bytes));
-		Error::Json(tracked.err().map_or_else(|| err.to_string(), |err| err.to_string()))
+		let err = Error::Json(tracked.err().map_or_else(|| err.to_string(), |err| err.to_string()));
+		match serde_json::from_slice::<Raw>(bytes) {
+			Ok(_) => Refused::Record(err),
+			Err(_) => Refused::Frame(err),
+		}
 	})
 }
 
@@ -289,6 +312,10 @@ impl<T> Group<'_, T> {
 impl<T: DeserializeOwned> Group<'_, T> {
 	/// Decode the next frame in this group.
 	pub fn decode(&mut self, payload: &[u8]) -> Result<()> {
-		self.decoder.decode(&mut self.codec, payload)
+		self.decoder
+			.decode(&mut self.codec, payload)
+			.map_err(|refused| match refused {
+				Refused::Frame(err) | Refused::Record(err) => err,
+			})
 	}
 }

@@ -1,3 +1,10 @@
+const FIREFOX = /Firefox\/(\d+)/;
+
+/** Whether this browser is Firefox. @internal */
+export function isFirefox(): boolean {
+	return FIREFOX.test(globalThis.navigator?.userAgent ?? "");
+}
+
 /** Returns whether a browser user agent has a usable WebTransport implementation. */
 export function isWebTransportUserAgentSupported(userAgent: string): boolean {
 	// WebKit stalls long sessions (bugs.webkit.org/show_bug.cgi?id=319818).
@@ -6,7 +13,7 @@ export function isWebTransportUserAgentSupported(userAgent: string): boolean {
 	if (/AppleWebKit\//.test(userAgent) && !chromium) return false;
 	if (/(?:iPhone|iPad|iPod)/.test(userAgent) || /Macintosh.*Mobile\//.test(userAgent)) return false;
 	// Firefox fixed its two concurrent incoming stream limit in version 153.
-	const firefox = /Firefox\/(\d+)/.exec(userAgent)?.[1];
+	const firefox = FIREFOX.exec(userAgent)?.[1];
 	return firefox === undefined || Number(firefox) >= 153;
 }
 

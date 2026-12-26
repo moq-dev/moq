@@ -202,7 +202,7 @@ impl Tokens {
 	#[cfg(feature = "async")]
 	pub(crate) fn connected(&self, session: &crate::Session) {
 		if session.auth().state.is_clone(&self.handle.state) {
-			self.connect(session.link().id(), session.credential());
+			self.connect(session.tokens().id(), session.credential());
 		}
 	}
 
@@ -748,7 +748,7 @@ fn credential(url: &Url, tokens: &[Token]) -> (Option<String>, Option<String>) {
 /// `url` for a dial offering `versions` that presents `credential`. The URL is fixed before
 /// the version is negotiated, so it carries the credential whenever a version that may be
 /// picked could not carry it in SETUP.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) fn locate(url: &Url, credential: &str, versions: &crate::Versions) -> Url {
 	match versions.iter().all(|version| version.has_setup_token()) {
 		true => url.clone(),
@@ -776,7 +776,7 @@ pub(crate) fn jwt(url: &Url) -> Option<String> {
 }
 
 /// `url` with `jwt` appended to its request target's query.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 fn with_jwt(url: &Url, jwt: &str) -> Url {
 	let mut url = url.clone();
 	if url.scheme() != "unix" {

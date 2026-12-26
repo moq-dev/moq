@@ -8,6 +8,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { Duration, timeout } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { Producer as GroupProducer } from "../group.ts";
@@ -15,7 +16,7 @@ import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
 import type * as Meta from "../meta.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -23,6 +24,8 @@ import type { InfoInit } from "../track.ts";
 import { trackMetaOf, wireOf } from "../wire.ts";
 import { Subscribe } from "./subscribe.ts";
 import { ALPN_06, ALPN_07, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -99,6 +102,7 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	const remote = wireOf(viewer).consume(path);
 	return {
 		remote,
+		broadcast,
 		track,
 		// A group at `at` ms, its key, of one big frame and an empty one after it.
 		write(at: number) {
@@ -268,36 +272,75 @@ test.each(VIA)("a payload reader and a metadata reader each get their own via th
 	}
 });
 
+// A created track beside one served on request: the created one answers metadata from its payload
+// copy, asking the handler for nothing.
+test.each(VIA)("created tracks share metadata beside requested ones via the relay's %s", async (via) => {
+	using clock = manual();
+	const { payloads } = tap();
+	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07, via);
+	try {
+		chained.broadcast.serveMeta();
+		using requests = chained.broadcast.requests();
+		chained.write(0);
+		const created = chained.remote.meta("video").subscribe();
+		const headed = await headers(clock, created);
+		expect(headed[1].map(([size]) => size)).toEqual([BIG, 0]);
+		expect(payloads()).toBe(0);
+
+		// Every request is the other name's, so the created track's never reached the handler. Its info
+		// is the payload copy's, so the hop asks for that first.
+		const archive = chained.remote.meta("archive").subscribe();
+		const pull = async (meta: boolean) => {
+			const request = defined(await clock.drive(timeout(TIMEOUT, requests.requestedTrack())));
+			expect([request.name, request.meta]).toEqual(["archive", meta]);
+			return request.accept({ timescale: Timescale.MILLI });
+		};
+		await pull(false);
+		const served = await pull(true);
+		served.appendHeader({ timestamp: Timestamp.fromMillis(5), size: 7 }).finish();
+		expect(await headers(clock, archive)).toEqual([5n, [[7, 5]]]);
+		archive.close();
+		created.close();
+	} finally {
+		await chained.close();
+	}
+});
+
 // A broadcast whose handler fills metadata copies keeps each name's two copies apart: a payload
 // lookup never gets the metadata copy, nor a metadata lookup the payload one.
 test("a payload lookup never gets the metadata copy", async () => {
 	const broadcast = new BroadcastProducer();
 	const consumer = broadcast.consume();
-	hooks.serveMeta(consumer);
-	// A handler is open, so each lookup queues a request rather than failing.
-	const pulled = wireOf(broadcast).requested();
-	const meta = trackMetaOf("video", consumer).subscribe();
+	broadcast.serveMeta();
+	using requests = broadcast.requests();
+	const pulled = requests.requestedTrack();
+	const meta = consumer.meta("video").subscribe();
 	const metaRequest = defined(await pulled);
 	expect(metaRequest.meta).toBe(true);
 	const metaTrack = metaRequest.accept({ timescale: Timescale.MILLI });
-	// The payload lookup asks afresh, and an application track answers that request alone.
 	const payload = consumer.track("video").subscribe();
-	const payloadTrack = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const request = defined(await requests.requestedTrack());
+	expect(request.meta).toBe(false);
+	const payloadTrack = request.accept({ timescale: Timescale.MILLI });
 
-	// Each copy's groups are its own: payload frames for the payload reader, headers for the other.
-	const written = hooks.createEmpty(payloadTrack, 0n);
-	written.writeFrame({ payload: new Uint8Array(5), timestamp: Timestamp.fromMillis(0) });
+	const first = { timestamp: Timestamp.fromMillis(0), size: 5 };
+	const second = { timestamp: Timestamp.fromMillis(1), size: 0 };
+	expect(() => payloadTrack.appendHeader(first)).toThrow();
+	const written = payloadTrack.appendGroup({ payload: new Uint8Array(5), timestamp: first.timestamp });
+	expect(() => written.writeHeader(second)).toThrow();
+	written.writeFrame({ payload: new Uint8Array(), timestamp: second.timestamp });
 	written.finish();
-	const header = hooks.createEmpty(metaTrack, 0n);
-	expect(() => header.writeFrame({ payload: new Uint8Array(5), timestamp: Timestamp.fromMillis(0) })).toThrow();
-	hooks.writeGroupHeader(header, Timestamp.fromMillis(0), 7);
+	const header = metaTrack.appendHeader(first);
+	expect(() => header.writeFrame({ payload: new Uint8Array(5), timestamp: first.timestamp })).toThrow();
+	header.writeHeader(second);
 	header.finish();
 
 	const paid = defined(await payload.recvGroup());
 	expect(defined(await paid.readFrame()).payload.byteLength).toBe(5);
 	const headed = defined(await meta.recvGroup());
-	const read = defined(await hooks.readGroupFrame(headed, false, 0, true));
-	expect([read.frame.payload.byteLength, read.inflated]).toEqual([0, 7]);
+	expect((await headed.nextHeader())?.size).toBe(5);
+	expect((await headed.nextHeader())?.size).toBe(0);
+	expect(await headed.nextHeader()).toBeUndefined();
 	payload.close();
 	meta.close();
 	broadcast.close();

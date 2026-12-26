@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// The immutable ceiling on what a key may grant, embedded in its JWK.
 ///
-/// Prefixes in `publish` and `subscribe` are relative to `root`, matching token claim
+/// Prefixes under each role are relative to `root`, matching token claim
 /// semantics. A key signs a token only when every prefix the token grants lies at or
 /// beneath one the scope allows, in the same role; see [`allows`](Self::allows).
 ///
@@ -14,12 +14,13 @@ use serde::{Deserialize, Serialize};
 /// scopes existed keep working.
 ///
 /// Legacy `put`/`get` scopes load as the same prefixes; a scope is always written as
-/// `publish` and `subscribe`, spelled as [`Claims`] are.
+/// `publish` and `subscribe`, spelled as [`Claims`] are. `push` and `listen` are written
+/// bare, only when they name something: a verifier that predates them refuses the key.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Scope>", into = "crate::wire::Scope")]
 #[non_exhaustive]
 pub struct Scope {
-	/// The root for the publish/subscribe prefixes below.
+	/// The root the prefixes below are relative to.
 	pub root: String,
 
 	/// Prefixes this key may grant to publishers.
@@ -27,6 +28,12 @@ pub struct Scope {
 
 	/// Prefixes this key may grant to subscribers.
 	pub subscribe: Prefixes,
+
+	/// Prefixes this key may grant to those who push tracks to a listener.
+	pub push: Prefixes,
+
+	/// Prefixes this key may grant to those who listen for pushed tracks.
+	pub listen: Prefixes,
 }
 
 impl Scope {
@@ -36,19 +43,38 @@ impl Scope {
 			root: root.into(),
 			publish: publish.into(),
 			subscribe: subscribe.into(),
+			..Default::default()
 		}
 	}
 
-	/// Returns an error when the scope permits nothing, making the key unusable, or names
-	/// a malformed root. [`Key::with_scope`](crate::Key::with_scope) also refuses a root
+	/// Allow the key to grant pushing tracks beneath these prefixes, relative to the root.
+	pub fn with_push(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.push = prefixes.into();
+		self
+	}
+
+	/// Allow the key to grant listening for pushed tracks beneath these prefixes, relative to
+	/// the root.
+	pub fn with_listen(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.listen = prefixes.into();
+		self
+	}
+
+	/// Returns an error when the scope permits nothing, making the key unusable, lists more
+	/// than 1,024 prefixes in one role, or names a malformed root. [`Key::with_scope`](crate::Key::with_scope) also refuses a root
 	/// [`Key::sign`](crate::Key::sign) would.
 	pub fn validate(&self) -> crate::Result<()> {
 		path::validate(&self.root)?;
-		if self.publish.is_empty() && self.subscribe.is_empty() {
+		let roles = [
+			("publish", &self.publish),
+			("subscribe", &self.subscribe),
+			("push", &self.push),
+			("listen", &self.listen),
+		];
+		if roles.iter().all(|(_, prefixes)| prefixes.is_empty()) {
 			return Err(crate::Error::UselessScope);
 		}
-
-		Ok(())
+		bounded(roles)
 	}
 
 	/// Whether every prefix `claims` grants is covered by this scope, per role.
@@ -70,8 +96,20 @@ impl Scope {
 			}
 		};
 
-		covers(&self.publish, &claims.publish.path) && covers(&self.subscribe, &claims.subscribe.path)
+		covers(&self.publish, &claims.publish.path)
+			&& covers(&self.subscribe, &claims.subscribe.path)
+			&& covers(&self.push, &claims.push)
+			&& covers(&self.listen, &claims.listen)
 	}
+}
+
+/// Refuse a role of more prefixes than a reader takes. Parsing refuses these too, but one built
+/// in process is never parsed.
+fn bounded(roles: [(&str, &Prefixes); 4]) -> crate::Result<()> {
+	for (role, prefixes) in roles {
+		crate::wire::bounded(prefixes.len()).map_err(|err| crate::Error::Json(format!("{role}: {err}")))?;
+	}
+	Ok(())
 }
 
 /// The access a [`Claims`] grants at a specific path, with every prefix rebased so it
@@ -79,7 +117,7 @@ impl Scope {
 ///
 /// Produced by [`Claims::authorize`]. The empty prefix grants the path itself and
 /// everything beneath it. The reference server's policy holds its anonymous and mTLS
-/// rules as this pair too, authorized at `/`.
+/// rules as these too, authorized at `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Permissions {
@@ -88,24 +126,43 @@ pub struct Permissions {
 
 	/// Prefixes the holder may publish to, relative to the authorized path.
 	pub publish: Prefixes,
+
+	/// Prefixes the holder may push tracks to, relative to the authorized path.
+	pub push: Prefixes,
+
+	/// Prefixes the holder may listen for pushed tracks at, relative to the authorized path.
+	pub listen: Prefixes,
 }
 
 impl Permissions {
-	/// Access granted as these prefix sets.
+	/// Access granted as these prefix sets, with no right to push or listen.
 	pub fn new(publish: impl Into<Prefixes>, subscribe: impl Into<Prefixes>) -> Self {
 		Self {
 			publish: publish.into(),
 			subscribe: subscribe.into(),
+			..Default::default()
 		}
+	}
+
+	/// Grant pushing tracks to these prefixes.
+	pub fn with_push(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.push = prefixes.into();
+		self
+	}
+
+	/// Grant listening for pushed tracks at these prefixes.
+	pub fn with_listen(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.listen = prefixes.into();
+		self
 	}
 
 	/// Whether nothing is granted, which is a refusal.
 	pub fn is_empty(&self) -> bool {
-		self.publish.is_empty() && self.subscribe.is_empty()
+		self.publish.is_empty() && self.subscribe.is_empty() && self.push.is_empty() && self.listen.is_empty()
 	}
 }
 
-/// The payload of a token: a root, plus the publish/subscribe prefixes granted beneath it.
+/// The payload of a token: a root, plus the prefixes granted beneath it under each role.
 ///
 /// Build one from [`Default`] with the `with_*` setters, sign it with
 /// [`Key::sign`](crate::Key::sign), and scope it to a connection with
@@ -125,14 +182,15 @@ impl Permissions {
 /// other wildcard fails verification. Legacy `moq-token` claims are read too: each
 /// `put`/`get` entry is the same prefix. A capped role is written as
 /// `{"path": [...], "rate": bps}`, which every older verifier refuses rather than drop
-/// the cap. The registered `iss` and `sub` claims are read and ignored; any other field
+/// the cap. `push` and `listen` stay bare and take no cap, are written only when they name
+/// something, and fail verification on a release that predates them. The registered `iss` and `sub` claims are read and ignored; any other field
 /// fails verification, since it might narrow the grant, and a misspelled `root` would
 /// otherwise widen it.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Claims>", into = "crate::wire::Claims")]
 #[non_exhaustive]
 pub struct Claims {
-	/// The root for the publish/subscribe prefixes below.
+	/// The root the prefixes below are relative to.
 	/// It's mostly for compression and is optional, defaulting to the empty string.
 	pub root: String,
 
@@ -142,6 +200,14 @@ pub struct Claims {
 	/// What the holder may subscribe to, relative to the root. A cap bounds what it
 	/// receives from its subscriptions.
 	pub subscribe: Access,
+
+	/// Where the holder may push tracks to a listener, relative to the root. Never implied by
+	/// another role, nor implies one.
+	pub push: Prefixes,
+
+	/// Where the holder may listen for pushed tracks, relative to the root. Never implied by
+	/// another role, nor implies one.
+	pub listen: Prefixes,
 
 	/// The expiration time of the token as a unix timestamp (`exp`).
 	pub expires: Option<kio::clock::Wall>,
@@ -158,7 +224,7 @@ pub struct Claims {
 }
 
 impl Claims {
-	/// Set the root that the publish/subscribe prefixes are relative to.
+	/// Set the root that the prefixes are relative to.
 	pub fn with_root(mut self, root: impl Into<String>) -> Self {
 		self.root = root.into();
 		self
@@ -173,6 +239,18 @@ impl Claims {
 	/// Grant subscribe access to these prefixes, relative to the root, keeping any cap.
 	pub fn with_subscribe(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> Self {
 		self.subscribe.path = prefixes.into_iter().collect();
+		self
+	}
+
+	/// Grant pushing tracks to a listener beneath these prefixes, relative to the root.
+	pub fn with_push(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> Self {
+		self.push = prefixes.into_iter().collect();
+		self
+	}
+
+	/// Grant listening for pushed tracks beneath these prefixes, relative to the root.
+	pub fn with_listen(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> Self {
+		self.listen = prefixes.into_iter().collect();
 		self
 	}
 
@@ -221,13 +299,19 @@ impl Claims {
 		self
 	}
 
-	/// Returns an error when the token grants nothing at all, making it useless.
+	/// Returns an error when the token grants nothing at all, making it useless, or lists more
+	/// than 1,024 prefixes in one role.
 	pub fn validate(&self) -> crate::Result<()> {
-		if self.publish.path.is_empty() && self.subscribe.path.is_empty() {
+		let roles = [
+			("publish", &self.publish.path),
+			("subscribe", &self.subscribe.path),
+			("push", &self.push),
+			("listen", &self.listen),
+		];
+		if roles.iter().all(|(_, prefixes)| prefixes.is_empty()) {
 			return Err(crate::Error::UselessToken);
 		}
-
-		Ok(())
+		bounded(roles)
 	}
 
 	/// The access these claims grant at `path`, rebased so each returned prefix is
@@ -276,9 +360,11 @@ impl Claims {
 		let permissions = Permissions {
 			subscribe: scope(&self.subscribe.path)?,
 			publish: scope(&self.publish.path)?,
+			push: scope(&self.push)?,
+			listen: scope(&self.listen)?,
 		};
 
-		if permissions.subscribe.is_empty() && permissions.publish.is_empty() {
+		if permissions.is_empty() {
 			return Err(crate::Error::NoAccess(path));
 		}
 
@@ -290,532 +376,4 @@ impl Claims {
 mod algebra;
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	use std::time::Duration;
-
-	fn prefixes(texts: &[&str]) -> Prefixes {
-		texts.iter().map(|text| text.parse().unwrap()).collect()
-	}
-
-	/// A fractional expiry writes earlier and a fractional not-before later, so neither
-	/// widens the window the claims asked for.
-	#[test]
-	fn fractional_times_narrow_the_window() {
-		let at = kio::clock::Wall::UNIX_EPOCH + Duration::from_millis(1500);
-		let claims = Claims {
-			publish: prefixes(&[""]).into(),
-			expires: Some(at),
-			not_before: Some(at),
-			..Default::default()
-		};
-		let json = serde_json::to_value(&claims).unwrap();
-		assert_eq!((json["exp"].as_u64(), json["nbf"].as_u64()), (Some(1), Some(2)));
-	}
-
-	/// The builder sets what a literal does, and whole-second claims round-trip equal.
-	#[test]
-	fn builder_round_trips_equal() {
-		let at = kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(1_000);
-		let claims = Claims::default()
-			.with_publish(prefixes(&["room"]))
-			.with_not_before(at)
-			.with_expires(at + Duration::from_secs(60));
-		assert_eq!(claims.not_before, Some(at));
-		let json = serde_json::to_string(&claims).unwrap();
-		assert_eq!(serde_json::from_str::<Claims>(&json).unwrap(), claims);
-	}
-
-	fn create_test_claims() -> Claims {
-		Claims {
-			root: "test-path".to_string(),
-			publish: prefixes(&["test-pub"]).into(),
-			subscribe: prefixes(&["test-sub"]).into(),
-			expires: Some(kio::clock::wall() + Duration::from_secs(3600)),
-			issued: Some(kio::clock::wall()),
-			not_before: None,
-			id: None,
-		}
-	}
-
-	#[test]
-	fn scope_allows_contained_claims() {
-		let scope = Scope {
-			root: "project".into(),
-			publish: prefixes(&["live"]),
-			subscribe: prefixes(&["watch"]),
-		};
-		let claims = Claims {
-			root: "project/live/room".into(),
-			publish: prefixes(&[""]).into(),
-			..Default::default()
-		};
-		assert!(scope.allows(&claims));
-	}
-
-	#[test]
-	fn scope_rejects_sibling_and_role_escalation() {
-		let scope = Scope {
-			root: "project".into(),
-			publish: prefixes(&["live"]),
-			subscribe: Prefixes::new(),
-		};
-		let sibling = Claims {
-			root: "project/lively".into(),
-			publish: prefixes(&[""]).into(),
-			..Default::default()
-		};
-		let role = Claims {
-			root: "project/live".into(),
-			subscribe: prefixes(&[""]).into(),
-			..Default::default()
-		};
-		assert!(!scope.allows(&sibling));
-		assert!(!scope.allows(&role));
-	}
-
-	#[test]
-	fn scope_ignores_how_the_root_is_split() {
-		// The same grant, expressed three ways, must compare identically.
-		let scope = Scope {
-			root: "project".into(),
-			publish: prefixes(&["live"]),
-			subscribe: Prefixes::new(),
-		};
-
-		for claims in [
-			Claims {
-				root: "project".into(),
-				publish: prefixes(&["live/room"]).into(),
-				..Default::default()
-			},
-			Claims {
-				root: String::new(),
-				publish: prefixes(&["project/live/room"]).into(),
-				..Default::default()
-			},
-			Claims {
-				root: "/project/live/".into(),
-				publish: prefixes(&["room"]).into(),
-				..Default::default()
-			},
-		] {
-			assert!(scope.allows(&claims), "{claims:?}");
-		}
-	}
-
-	#[test]
-	fn scope_rejects_escaping_above_its_root() {
-		let scope = Scope {
-			root: "project".into(),
-			publish: prefixes(&["live"]),
-			subscribe: Prefixes::new(),
-		};
-
-		// A root above the scope's does not widen it, even though `**` would grant
-		// everything within the scope.
-		let claims = Claims {
-			root: String::new(),
-			publish: prefixes(&[""]).into(),
-			..Default::default()
-		};
-		assert!(!scope.allows(&claims));
-	}
-
-	#[test]
-	fn scope_globstar_grants_everything_beneath_it() {
-		let scope = Scope {
-			root: "project".into(),
-			publish: prefixes(&[""]),
-			subscribe: Prefixes::new(),
-		};
-		let claims = Claims {
-			root: "project/anything/deep".into(),
-			publish: prefixes(&[""]).into(),
-			..Default::default()
-		};
-		assert!(scope.allows(&claims));
-	}
-
-	#[test]
-	fn scope_requires_every_requested_prefix() {
-		// One allowed prefix does not carry an unallowed sibling along with it.
-		let scope = Scope {
-			root: "project".into(),
-			publish: prefixes(&["live"]),
-			subscribe: Prefixes::new(),
-		};
-		let claims = Claims {
-			root: "project".into(),
-			publish: prefixes(&["live/room", "other"]).into(),
-			..Default::default()
-		};
-		assert!(!scope.allows(&claims));
-	}
-
-	#[test]
-	fn scope_covers_by_segment() {
-		// `live` covers itself and everything beneath it, but not `lively` or its parent.
-		let scope = Scope {
-			root: "project".into(),
-			publish: prefixes(&["live"]),
-			subscribe: Prefixes::new(),
-		};
-		let claims = |publish: &[&str]| Claims {
-			root: "project".into(),
-			publish: prefixes(publish).into(),
-			..Default::default()
-		};
-		assert!(scope.allows(&claims(&["live"])));
-		assert!(scope.allows(&claims(&["live/room"])));
-		assert!(!scope.allows(&claims(&["lively"])));
-		assert!(!scope.allows(&claims(&[""])));
-	}
-
-	#[test]
-	fn scope_without_grants_is_useless() {
-		assert!(matches!(Scope::default().validate(), Err(crate::Error::UselessScope)));
-	}
-
-	#[test]
-	fn scope_refuses_null_grants() {
-		assert!(serde_json::from_str::<Scope>(r#"{"put":null,"publish":["room"]}"#).is_err());
-	}
-
-	#[test]
-	fn scope_reads_legacy_prefixes_as_prefixes() {
-		let scope: Scope = serde_json::from_str(r#"{"root":"demo","put":["room"],"get":[""]}"#).unwrap();
-		assert_eq!(scope.publish, prefixes(&["room"]));
-		assert_eq!(scope.subscribe, prefixes(&[""]));
-	}
-
-	/// TEMPORARY MIGRATION (see `wire::alias`): written as the subtree patterns a release
-	/// before 0.22 reads.
-	#[test]
-	fn scope_writes_subtree_patterns() {
-		let both = Scope {
-			root: "demo".into(),
-			publish: prefixes(&["room"]),
-			subscribe: prefixes(&[""]),
-		};
-		let json = serde_json::to_string(&both).unwrap();
-		assert_eq!(json, r#"{"root":"demo","publish":["room/**"],"subscribe":["**"]}"#);
-		assert_eq!(serde_json::from_str::<Scope>(&json).unwrap(), both);
-
-		let publish = Scope {
-			root: "demo".into(),
-			publish: prefixes(&["room"]),
-			subscribe: Prefixes::new(),
-		};
-		assert_eq!(
-			serde_json::to_string(&publish).unwrap(),
-			r#"{"root":"demo","publish":["room/**"]}"#
-		);
-	}
-
-	#[test]
-	fn scope_reads_bare_prefixes() {
-		let scope: Scope = serde_json::from_str(r#"{"root":"demo","publish":["room"],"subscribe":[""]}"#).unwrap();
-		assert_eq!(scope.publish, prefixes(&["room"]));
-		assert_eq!(scope.subscribe, prefixes(&[""]));
-	}
-
-	#[test]
-	fn scope_refuses_a_wildcard() {
-		for json in [r#"{"publish":["room/*"]}"#, r#"{"subscribe":["*/chat"]}"#] {
-			let err = serde_json::from_str::<Scope>(json).unwrap_err();
-			assert!(err.to_string().contains("wildcard"), "{json}: {err}");
-		}
-	}
-
-	#[kio::test]
-	async fn test_claims_validation_success() {
-		let claims = create_test_claims();
-		assert!(claims.validate().is_ok());
-	}
-
-	#[test]
-	fn test_claims_validation_no_publish_or_subscribe() {
-		let claims = Claims {
-			root: "test-path".to_string(),
-			..Default::default()
-		};
-
-		let result = claims.validate();
-		assert!(result.is_err());
-		assert!(
-			result
-				.unwrap_err()
-				.to_string()
-				.contains("no publish or subscribe allowed; token is useless")
-		);
-	}
-
-	#[test]
-	fn test_claims_validation_only_publish() {
-		let claims = Claims {
-			root: "test-path".to_string(),
-			publish: prefixes(&["test-pub"]).into(),
-			..Default::default()
-		};
-
-		assert!(claims.validate().is_ok());
-	}
-
-	#[test]
-	fn test_claims_validation_only_subscribe() {
-		let claims = Claims {
-			root: "test-path".to_string(),
-			subscribe: prefixes(&["test-sub"]).into(),
-			..Default::default()
-		};
-
-		assert!(claims.validate().is_ok());
-	}
-
-	#[kio::test]
-	async fn test_claims_serde() {
-		let claims = create_test_claims();
-		let json = serde_json::to_string(&claims).unwrap();
-		let deserialized: Claims = serde_json::from_str(&json).unwrap();
-
-		assert_eq!(deserialized.root, claims.root);
-		assert_eq!(deserialized.publish, claims.publish);
-		assert_eq!(deserialized.subscribe, claims.subscribe);
-	}
-
-	#[test]
-	fn test_claims_serde_names() {
-		let claims = Claims {
-			root: "live".into(),
-			publish: prefixes(&["camera1"]).into(),
-			subscribe: prefixes(&["camera1", "camera2"]).into(),
-			..Default::default()
-		};
-		assert_eq!(
-			serde_json::to_string(&claims).unwrap(),
-			r#"{"root":"live","publish":["camera1/**"],"subscribe":["camera1/**","camera2/**"]}"#
-		);
-	}
-
-	#[test]
-	fn test_claims_read_legacy_prefixes_as_subtrees() {
-		let claims: Claims =
-			serde_json::from_str(r#"{"root":"test","put":["pub1","/a//b/"],"get":"","exp":1700000000}"#).unwrap();
-		assert_eq!(claims.publish.path, prefixes(&["pub1", "a/b"]));
-		assert_eq!(claims.subscribe.path, prefixes(&[""]));
-		assert!(claims.expires.is_some());
-	}
-
-	#[test]
-	fn test_claims_write_patterns_and_id() {
-		let subtrees = Claims {
-			root: "live".into(),
-			publish: prefixes(&["camera1"]).into(),
-			subscribe: prefixes(&[""]).into(),
-			..Default::default()
-		}
-		.with_id(crate::TokenId::decode("abc-123").unwrap());
-		let json = serde_json::to_string(&subtrees).unwrap();
-		assert_eq!(
-			json,
-			r#"{"root":"live","publish":["camera1/**"],"subscribe":["**"],"jti":"abc-123"}"#
-		);
-		let back: Claims = serde_json::from_str(&json).unwrap();
-		assert_eq!(back.publish, subtrees.publish);
-		assert_eq!(back.subscribe, subtrees.subscribe);
-		assert_eq!(back.id, subtrees.id);
-	}
-
-	#[test]
-	fn test_claims_refuse_an_unbounded_id() {
-		let long = format!(r#"{{"publish":[""],"jti":"{}"}}"#, "x".repeat(129));
-		for json in [
-			r#"{"publish":[""],"jti":7}"#,
-			r#"{"publish":[""],"jti":null}"#,
-			r#"{"publish":[""],"jti":""}"#,
-			r#"{"publish":[""],"jti":"has space"}"#,
-			long.as_str(),
-		] {
-			assert!(serde_json::from_str::<Claims>(json).is_err(), "{json}");
-		}
-	}
-
-	#[test]
-	fn test_claims_refuse_mixed_or_unknown_fields() {
-		for json in [
-			r#"{"root":"test","publish":["pub1"],"get":["sub1"]}"#,
-			r#"{"root":"test","put":[],"subscribe":["sub1"]}"#,
-			r#"{"root":"test","put":["pub1"],"cluster":true}"#,
-			r#"{"root":"test","put":null,"publish":["pub1"]}"#,
-			r#"{"root":"test","publish":null,"subscribe":["sub1"]}"#,
-		] {
-			assert!(serde_json::from_str::<Claims>(json).is_err(), "{json}");
-		}
-	}
-
-	#[test]
-	fn test_claims_refuse_a_wildcard_in_a_legacy_prefix() {
-		// Legacy prefixes had no wildcards; a `*` would silently widen the grant.
-		assert!(serde_json::from_str::<Claims>(r#"{"put":["a/*"]}"#).is_err());
-	}
-
-	/// TEMPORARY MIGRATION (see `wire::alias`): the subtree patterns released issuers
-	/// write read as their prefixes, and a bare member as its prefix too.
-	#[test]
-	fn test_claims_read_subtree_patterns() {
-		let claims: Claims =
-			serde_json::from_str(r#"{"publish":["alice/**","bob"],"subscribe":{"path":["**"],"rate":1000}}"#).unwrap();
-		assert_eq!(claims.publish.path, prefixes(&["alice", "bob"]));
-		assert_eq!(claims.subscribe.path, prefixes(&[""]));
-	}
-
-	#[test]
-	fn test_claims_refuse_any_other_wildcard() {
-		for json in [
-			r#"{"publish":["*"]}"#,
-			r#"{"publish":["cam-*.hang"]}"#,
-			r#"{"publish":["a/**/b"]}"#,
-			r#"{"publish":["a/*/**"]}"#,
-			r#"{"publish":["/**"]}"#,
-			r#"{"publish":{"path":["*/a"],"rate":1000}}"#,
-		] {
-			let err = serde_json::from_str::<Claims>(json).unwrap_err();
-			assert!(err.to_string().contains("wildcard"), "{json}: {err}");
-		}
-	}
-
-	#[test]
-	fn test_claims_refuse_a_malformed_prefix() {
-		for json in [
-			r#"{"publish":["/a"]}"#,
-			r#"{"publish":["a/"]}"#,
-			r#"{"publish":["a//b"]}"#,
-		] {
-			assert!(serde_json::from_str::<Claims>(json).is_err(), "{json}");
-		}
-	}
-
-	#[test]
-	fn test_claims_default() {
-		let claims = Claims::default();
-		assert_eq!(claims.root, "");
-		assert!(claims.publish.path.is_empty());
-		assert!(claims.subscribe.path.is_empty());
-		assert_eq!(claims.expires, None);
-		assert_eq!(claims.issued, None);
-	}
-
-	fn authorize_claims(root: &str, subscribe: &[&str], publish: &[&str]) -> Claims {
-		Claims {
-			root: root.to_string(),
-			subscribe: prefixes(subscribe).into(),
-			publish: prefixes(publish).into(),
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn test_authorize_path_equals_root() {
-		let claims = authorize_claims("room/123", &[""], &["alice"]);
-		let permissions = claims.authorize("room/123").unwrap();
-
-		assert_eq!(permissions.subscribe, prefixes(&[""]));
-		assert_eq!(permissions.publish, prefixes(&["alice"]));
-	}
-
-	#[test]
-	fn test_authorize_path_extends_root() {
-		// Connecting below the root consumes the matching part of each grant.
-		let claims = authorize_claims("room/123", &["bob"], &["alice"]);
-		let permissions = claims.authorize("room/123/alice").unwrap();
-
-		assert_eq!(permissions.subscribe, Prefixes::new());
-		assert_eq!(permissions.publish, prefixes(&[""]));
-	}
-
-	#[test]
-	fn test_authorize_within_a_prefix_grants_everything_there() {
-		// A prefix reached at or beneath it is the empty prefix: this path and all below.
-		let claims = authorize_claims("room", &[], &["alice"]);
-		for path in ["room/alice", "room/alice/cam"] {
-			let permissions = claims.authorize(path).unwrap();
-			assert_eq!(permissions.publish, prefixes(&[""]), "{path}");
-		}
-	}
-
-	#[test]
-	fn test_authorize_path_is_parent_of_root() {
-		// Connecting above the root prepends it, keeping the grants anchored.
-		let claims = authorize_claims("demo", &[""], &["alice"]);
-		let permissions = claims.authorize("/").unwrap();
-
-		assert_eq!(permissions.subscribe, prefixes(&["demo"]));
-		assert_eq!(permissions.publish, prefixes(&["demo/alice"]));
-	}
-
-	#[test]
-	fn test_authorize_empty_root() {
-		// A root-scoped token grants everything it lists, wherever it connects.
-		let claims = authorize_claims("", &["demo"], &[]);
-		let permissions = claims.authorize("demo/room").unwrap();
-
-		assert_eq!(permissions.subscribe, prefixes(&[""]));
-		assert_eq!(permissions.publish, Prefixes::new());
-	}
-
-	#[test]
-	fn test_authorize_slashes_are_implicit() {
-		let claims = authorize_claims("/room/123/", &["bob"], &[]);
-		let permissions = claims.authorize("//room/123//").unwrap();
-
-		assert_eq!(permissions.subscribe, prefixes(&["bob"]));
-	}
-
-	#[test]
-	fn test_authorize_respects_segment_boundaries() {
-		// "foo" must not cover "foobar".
-		let claims = authorize_claims("foo", &[""], &[""]);
-		assert!(matches!(claims.authorize("foobar"), Err(crate::Error::RootMismatch(_))));
-	}
-
-	#[test]
-	fn test_authorize_unrelated_path() {
-		let claims = authorize_claims("demo", &[""], &[""]);
-		assert!(matches!(claims.authorize("other"), Err(crate::Error::RootMismatch(_))));
-	}
-
-	#[test]
-	fn test_authorize_no_access_at_path() {
-		// The path overlaps the root, but every grant sits outside it.
-		let claims = authorize_claims("", &["demo"], &[]);
-		assert!(matches!(claims.authorize("other"), Err(crate::Error::NoAccess(_))));
-	}
-
-	#[test]
-	fn test_authorize_reads_an_escaped_separator_as_content() {
-		// `a\/b` is one segment holding a `/`, the spelling of a moq-transport field.
-		let claims = authorize_claims("room", &[r"a\/b/c"], &[r"a\/b"]);
-		let permissions = claims.authorize(r"room/a\/b").unwrap();
-		assert_eq!(permissions.subscribe, prefixes(&["c"]));
-		assert_eq!(permissions.publish, prefixes(&[""]));
-		assert!(claims.authorize("room").unwrap().publish.matches(r"a\/b"));
-		assert!(!claims.authorize("room").unwrap().publish.matches("a/b"));
-		// `a\` ends inside that segment, so it is no path the root covers.
-		assert!(matches!(
-			authorize_claims(r"a\/b", &[""], &[]).authorize(r"a\"),
-			Err(crate::Error::RootMismatch(_))
-		));
-	}
-
-	#[test]
-	fn test_authorize_rebases_each_prefix() {
-		// Reached at `room`, a grant keeps only what lies beneath it, and anything above
-		// it grants the whole room.
-		let claims = authorize_claims("", &["room/a", "room/b/c", "lobby"], &[""]);
-		let permissions = claims.authorize("room").unwrap();
-		assert_eq!(permissions.subscribe, prefixes(&["a", "b/c"]));
-		assert_eq!(permissions.publish, prefixes(&[""]));
-	}
-}
+mod tests;

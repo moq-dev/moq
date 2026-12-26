@@ -14,7 +14,7 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
@@ -320,6 +320,18 @@ interface Reader {
 	superseded: Reading[];
 	/** Groups reported dropped. */
 	dropped: Set<number>;
+	/** Groups a route carried while it served this reader. It cannot know of any other. */
+	served: Set<number>;
+	/**
+	 * The part of `served` an ordered read passed as it handed out one above, less what its ranges
+	 * and bounds then kept out: owed as gaps, however they move since.
+	 */
+	passedOver: Set<number>;
+	/**
+	 * Every group below this one an ordered read passed for good, handing out a group or returning a
+	 * gap. Unlike Rust, one its bounds kept out then is no gap once they widen.
+	 */
+	at: number;
 	/** Only groups past this one are owed: older ones were cached history at join, or may have expired. */
 	floor?: number;
 	/** Its identity lost its last route while it read. */
@@ -356,6 +368,37 @@ interface Reader {
  */
 function capped(reader: Reader): boolean {
 	return (reader.cursor?.[1] ?? GROUPS) < GROUPS;
+}
+
+/**
+ * The reader's next group or gap, ready now: an ordered read reports its gaps in turn, through the
+ * public cursor, and its subscriber says why nothing is ready.
+ */
+function next(reader: Reader) {
+	if (!reader.ordered) return hooks.tryRecvGroup(reader.sub, false);
+	try {
+		return reader.ordered.tryNextItem() ?? hooks.tryNextGroup(reader.sub);
+	} catch (err) {
+		return { kind: "error", error: err instanceof Error ? err : new Error(String(err)) } as const;
+	}
+}
+
+/** Record a run the reader gave up, failing if it handed one of its groups out. */
+function reportDrop(index: number, reader: Reader, drop: { start: bigint; end: bigint }, why: unknown): void {
+	for (let group = Number(drop.start); group < Math.min(Number(drop.end), GROUPS); group++) {
+		if (reader.reading.has(group))
+			throw fail(index, `dropped ${drop.start}..${drop.end} (${why}) after handing out ${group}`);
+		reader.dropped.add(group);
+	}
+}
+
+/** An ordered read passes every group below `start`, and moves on to `end`. */
+function pass(reader: Reader, start: number, end: number): void {
+	for (const group of reader.served) {
+		const fresh = group >= reader.at && (reader.floor === undefined || group > reader.floor);
+		if (fresh && group < start && covers(reader, group)) reader.passedOver.add(group);
+	}
+	reader.at = Math.max(reader.at, end);
 }
 
 /** Whether `group` lies below the end the reader's ordered read passed for good. */
@@ -422,12 +465,6 @@ function subscription(budget: Budget, range: Range): track.Subscription {
 	if (range) return { ranges: [{ start: BigInt(range[0]), end: BigInt(range[1]) - 1n }] };
 	if (budget === "hour") return { ranges: [{}] };
 	return withMax({ delay: { max: SHORT } });
-}
-
-function max(values: Iterable<number>): number | undefined {
-	let most: number | undefined;
-	for (const value of values) most = Math.max(most ?? value, value);
-	return most;
 }
 
 function fail(reader: number, what: string): Error {
@@ -741,6 +778,9 @@ class Model {
 			released: new Set(),
 			superseded: [],
 			dropped: new Set(),
+			served: new Set(),
+			passedOver: new Set(),
+			at: 0,
 			floor: this.identities[identity].newest(),
 			doomed: false,
 			expires: expires(spec, spec.range),
@@ -795,9 +835,15 @@ class Model {
 		const identity = this.identities[reader.identity];
 		reader.flag = false;
 		reader.unwatch?.();
+		for (const group of identity.serving()?.groups.keys() ?? []) reader.served.add(group);
 
 		while (reader.end === undefined) {
-			const recv = reader.spec.ordered ? hooks.tryNextGroup(reader.sub) : hooks.tryRecvGroup(reader.sub, false);
+			const recv = next(reader);
+			if (recv.kind === "gap") {
+				reportDrop(index, reader, recv, recv.error);
+				pass(reader, Number(recv.start), Number(recv.end));
+				continue;
+			}
 			if (recv.kind === "idle" || recv.kind === "boundary") {
 				if (!reader.parked && capped(reader) && reader.sub.closed.peek() === null) {
 					this.#endClean(index, reader);
@@ -811,9 +857,8 @@ class Model {
 				if (reader.reading.has(key) && !reader.released.delete(key)) {
 					throw fail(index, `group ${key} handed out twice: ${reader.handed}`);
 				}
-				const last = reader.handed.at(-1);
-				if (reader.spec.ordered && last !== undefined && last >= key) {
-					throw fail(index, `group ${key} out of order after ${reader.handed}`);
+				if (reader.spec.ordered && key < reader.at) {
+					throw fail(index, `group ${key} out of order after passing ${reader.at - 1}`);
 				}
 				// Only an arrival cursor says where its range resolved.
 				const start = reader.spec.ordered ? undefined : hooks.servingResolved(reader.sub)[0]?.start;
@@ -827,6 +872,7 @@ class Model {
 				if (!identity.written.has(key)) {
 					throw fail(index, `group ${key} handed out before any route had it`);
 				}
+				if (reader.spec.ordered) pass(reader, key, key + 1);
 				reader.handed.push(key);
 				const reading: Reading = { group, frames: 0 };
 				const earlier = reader.reading.get(key);
@@ -849,16 +895,7 @@ class Model {
 
 		if (reader.spec.drops && !reader.spec.ordered) {
 			for (let drop = hooks.tryDrop(reader.sub); drop; drop = hooks.tryDrop(reader.sub)) {
-				for (let group = drop.start; group < drop.end; group++) {
-					if (reader.reading.has(Number(group))) {
-						throw fail(
-							index,
-							`dropped ${drop.start}..${drop.end} (${drop.reason}) after handing out ${group}`,
-						);
-					}
-				}
-				for (let group = Number(drop.start); group < Math.min(Number(drop.end), GROUPS); group++)
-					reader.dropped.add(group);
+				reportDrop(index, reader, drop, drop.reason);
 			}
 		}
 
@@ -972,7 +1009,7 @@ class Model {
 	 * reader must have read what it is owed.
 	 */
 	async conclude(finish: boolean): Promise<void> {
-		const before = this.readers.map((reader) => reader && max(reader.handed));
+		const before = this.readers.map((reader) => reader?.at);
 		for (let identity = 0; identity < IDENTITIES.length; identity++) {
 			for (let slot = 0; slot < SLOTS; slot++) {
 				for (let group = 0; group < GROUPS; group++)
@@ -1026,13 +1063,19 @@ class Model {
 			if (reader.floor !== undefined && group <= reader.floor) continue;
 			if (owes(group) && carried(group)) owed.push(group);
 		}
-		if (reader.spec.ordered && before !== undefined) owed = owed.filter((group) => group > before);
+		if (reader.spec.ordered) {
+			if (before !== undefined) owed = owed.filter((group) => group >= before);
+			// What it returned as a gap it never returns, even once a later route carries it.
+			owed = owed.filter((group) => !reader.dropped.has(group));
+		}
 		if (ended) owed = owed.filter((group) => reader.carried.has(group));
 		else owed = owed.filter((group) => !passedBelow(reader, group) || reader.carried.has(group));
 		if (reader.expires) owed = owed.filter((group) => group === GROUPS - 1);
 		const missing = owed.filter((group) => !reader.reading.has(group));
 		let problems = "";
 		if (missing.length > 0) problems += `missing groups ${missing}; `;
+		const silent = [...reader.passedOver].filter((group) => !reader.dropped.has(group));
+		if (silent.length > 0) problems += `passed groups ${silent} silently; `;
 		if (!reader.expires) {
 			for (const [key, reading] of readings(reader)) {
 				if (reading.end === null || !carried(key) || identity.givenUp.has(key)) continue;
@@ -1106,12 +1149,11 @@ test(
 	async () => {
 		const seed = setting("MOQ_RESUME_SEED", 0x6d6f71, 0);
 		const numRuns = setting("MOQ_RESUME_CASES", 64, 1);
-		const result = await fc.check(fc.asyncProperty(cases, run), { seed, numRuns });
-		if (result.failed) {
-			if (result.counterexample) {
-				console.error(JSON.stringify({ name: `fast-check-${seed}`, case: result.counterexample[0] }));
-			}
-			throw new Error(fc.defaultReportMessage(result), { cause: result.errorInstance });
+		try {
+			await fc.assert(fc.asyncProperty(cases, run), { seed, numRuns });
+		} catch (error) {
+			console.error(`fast-check-${seed} failed`);
+			throw error;
 		}
 	},
 	{ timeout: 3_600_000 },

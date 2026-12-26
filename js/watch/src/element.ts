@@ -7,7 +7,7 @@
  */
 
 import { Enabled, follow } from "@moq/browser";
-import { Duration } from "@moq/clock";
+import { Duration, Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, Signal } from "@moq/signals";
@@ -71,7 +71,11 @@ const OBSERVED = [
 	"echo",
 ] as const;
 
-type Attribute = (typeof OBSERVED)[number] | "mode";
+// The published observedAttributes tuple is fixed until the next breaking cut.
+// Then move these into OBSERVED and remove their separate observer.
+const OBSERVED_LATER = ["archive", "mode"] as const;
+
+type Attribute = (typeof OBSERVED)[number] | (typeof OBSERVED_LATER)[number];
 
 // Parse visibility, with the default only when the attribute is absent.
 function parseVisible(value: string | null): Video.Visible {
@@ -163,6 +167,13 @@ function parseBoolean(value: string | null, defaultValue: boolean): boolean {
 	return normalized !== "false" && normalized !== "0";
 }
 
+// Rules on the shadow host lose to any page CSS, layered or not, unlike an inline style. They also beat
+// the browser's own `[hidden]`, so restore it; "until-found" hides without `display`.
+const STYLES = `
+:host { display: block; position: relative; }
+:host([hidden]:not([hidden="until-found" i])) { display: none; }
+`;
+
 /** The `<moq-watch>` element: plays a broadcast into a nested <canvas>. */
 export default class MoqWatch extends HTMLElement {
 	/** The attributes the browser reports changes to. */
@@ -170,18 +181,23 @@ export default class MoqWatch extends HTMLElement {
 
 	// The element's own connection, shared with every other element on the page pointing at the same URL.
 	readonly #internal: Moq.Connection;
+	// Holds only the default styles; the canvas and captions stay in the page's tree, slotted through.
+	readonly #root: ShadowRoot;
 	// A page-owned connection lent via `connection`, which suspends the internal one.
 	readonly #borrowed = new Signal<Moq.Connection | undefined>(undefined);
 	/** Read-only signals from the element. */
 	readonly out: {
 		/** The connection in use, including any connection lent by the page. */
 		readonly connection: Getter<Moq.Connection>;
+		/** The broadcast being played: `broadcast`, or the {@link archive} once `mode="dvr"` reads it. */
+		readonly broadcast?: Getter<Broadcast>;
 	};
 
 	readonly #player: Player;
 	readonly #mode = new Signal<Mode>("live");
+	readonly #archive = new Signal<Moq.Path.Valid | undefined>(undefined);
 
-	/** The broadcast being watched. */
+	/** The live broadcast being watched. DVR playback may read the archive instead; see `out.broadcast`. */
 	readonly broadcast: Broadcast;
 
 	/** Downloads and decodes the video track. `video.source` picks the rendition. */
@@ -221,7 +237,10 @@ export default class MoqWatch extends HTMLElement {
 		stretch: new Signal<Duration>(STRETCH),
 		/** Video controls. */
 		video: {
-			/** The desired video rendition: a rendition ID, or size and bitrate budgets to select by. */
+			/**
+			 * The desired video rendition: a rendition ID, or size and bitrate budgets to select by.
+			 * Selection also fits the element's rendered size, unless `width` or `height` is set here.
+			 */
 			target: new Signal<Video.Target | undefined>(undefined),
 			/** When video is downloaded relative to the canvas position. See {@link Video.Visible}. */
 			visible: new Signal<Video.Visible>("20%"),
@@ -263,6 +282,9 @@ export default class MoqWatch extends HTMLElement {
 	// The canvas element to render into.
 	#canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
 
+	// The element's rendered size in device pixels, or undefined while unmounted or not yet laid out.
+	#size = new Signal<{ width: number; height: number } | undefined>(undefined);
+
 	// The overlay element captions are drawn into, created lazily on connect (custom elements may not
 	// touch children in their constructor). Positioned to fill the element, above the canvas.
 	#captionsOverlay = new Signal<HTMLElement | undefined>(undefined);
@@ -291,6 +313,9 @@ export default class MoqWatch extends HTMLElement {
 	constructor() {
 		super();
 
+		this.#root = this.attachShadow({ mode: "open" });
+		this.#root.appendChild(document.createElement("slot"));
+
 		this.#internal = new Moq.Connection({
 			enabled: this.#gate,
 		});
@@ -299,7 +324,6 @@ export default class MoqWatch extends HTMLElement {
 		this.signals.cleanup(() => this.#gate.close());
 
 		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
-		this.out = { connection: active };
 		const origin = follow(new Derived([active], (connection) => connection.origin));
 		const probe = follow(new Derived([active], (connection) => connection.probe));
 		const sample = follow(new Derived([active], (connection) => connection.sample));
@@ -312,10 +336,17 @@ export default class MoqWatch extends HTMLElement {
 			follow: this.#follow,
 			catalogFormat: this.#catalogFormat,
 			catalog: this.#catalog,
+			archive: this.#archive,
 			...this.controls,
 			mode: this.#mode,
 			video: {
 				...this.controls.video,
+				// An explicit width or height replaces the rendered size whole: mixing them would skew the box.
+				target: new Derived([this.controls.video.target, this.#size], (target, size) =>
+					size && target?.width === undefined && target?.height === undefined
+						? { ...target, ...size }
+						: target,
+				),
 				canvas: this.signals.computed((effect) =>
 					effect.get(this.#enabled) ? effect.get(this.#canvas) : undefined,
 				),
@@ -332,6 +363,7 @@ export default class MoqWatch extends HTMLElement {
 			text: { ...this.controls.text, container: this.#captionsOverlay },
 		});
 		this.signals.cleanup(() => this.#player.close());
+		this.out = { connection: active, broadcast: this.#player.out.broadcast };
 
 		// Owned here rather than by the player, which only reads its origin: feedback publishes into it.
 		const echo = new Echo({
@@ -368,10 +400,11 @@ export default class MoqWatch extends HTMLElement {
 		this.#mirror("catalog-format", this.#catalogFormat, (value) => value);
 		this.#mirror("captions", this.controls.text.target, (value) => value);
 		this.#mirror("echo", this.#echo, (value) => value);
-		// The published observedAttributes tuple is fixed until the next breaking cut.
-		// Then move mode into OBSERVED and remove this separate observer.
-		const observer = new MutationObserver(() => this.#attribute("mode", this.getAttribute("mode")));
-		observer.observe(this, { attributes: true, attributeFilter: ["mode"] });
+		const observer = new MutationObserver((records) => {
+			const changed = new Set(records.map(({ attributeName }) => attributeName));
+			for (const name of OBSERVED_LATER) if (changed.has(name)) this.#attribute(name, this.getAttribute(name));
+		});
+		observer.observe(this, { attributes: true, attributeFilter: [...OBSERVED_LATER] });
 		this.signals.cleanup(() => observer.disconnect());
 		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
 		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
@@ -409,16 +442,12 @@ export default class MoqWatch extends HTMLElement {
 			canvas?.replaceWith(canvas.cloneNode());
 		});
 
-		// Track the element's rendered size and feed it into the rendition picker,
-		// scaled by devicePixelRatio so high-DPI screens still get sharp renditions.
+		// Track the element's rendered size for the rendition picker, scaled by devicePixelRatio so
+		// high-DPI screens still get sharp renditions.
 		const updateDimensions = (width: number, height: number) => {
 			if (width <= 0 || height <= 0) return;
 			const dpr = window.devicePixelRatio || 1;
-			this.controls.video.target.update((prev) => ({
-				...prev,
-				width: Math.round(width * dpr),
-				height: Math.round(height * dpr),
-			}));
+			this.#size.set({ width: Math.round(width * dpr), height: Math.round(height * dpr) });
 		};
 
 		const resizeObserver = new ResizeObserver((entries) => {
@@ -428,6 +457,7 @@ export default class MoqWatch extends HTMLElement {
 		});
 		resizeObserver.observe(this);
 		scope.cleanup(() => resizeObserver.disconnect());
+		scope.cleanup(() => this.#size.set(undefined));
 
 		// Seed with the current size in case the observer doesn't fire immediately
 		// (e.g. the element is still 0x0 when we attach).
@@ -444,8 +474,11 @@ export default class MoqWatch extends HTMLElement {
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
-		this.style.display = "block";
-		this.style.position = "relative";
+		// Constructed, since a strict CSP refuses a <style>. Per mount, since a sheet serves one document.
+		const view = this.ownerDocument.defaultView as Window & typeof globalThis;
+		const sheet = new view.CSSStyleSheet();
+		sheet.replaceSync(STYLES);
+		this.#root.adoptedStyleSheets = [sheet];
 
 		// Create the caption overlay once, on first connect (the constructor may not add children).
 		if (!this.#captionsOverlayEl) {
@@ -460,7 +493,7 @@ export default class MoqWatch extends HTMLElement {
 			this.#captionsOverlay.set(overlay);
 		}
 		// Parse after mounting so a later correction also has a complete element.
-		if (this.hasAttribute("mode")) this.#attribute("mode", this.getAttribute("mode"));
+		for (const name of OBSERVED_LATER) if (this.hasAttribute(name)) this.#attribute(name, this.getAttribute(name));
 	}
 
 	/** Called by the browser when the element leaves its document. */
@@ -498,6 +531,7 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
 			else if (name === "mode") this.mode = parseMode(newValue);
+			else if (name === "archive") this.archive = newValue || undefined;
 			else if (name === "delay") this.delay = parseDelay(newValue);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
@@ -610,6 +644,21 @@ export default class MoqWatch extends HTMLElement {
 		// Reflect immediately. A queued mirror could overwrite the next attribute
 		// edit before the mutation observer delivers it.
 		this.#reflect("mode", value === "live" ? undefined : value);
+	}
+
+	/**
+	 * The name of a broadcast holding this one's history past the live broadcast's max age, mirrored by
+	 * the `archive` attribute. {@link seek} plays from it once the live broadcast let go of the time.
+	 */
+	get archive(): Moq.Path.Valid | undefined {
+		return this.#archive.peek();
+	}
+
+	set archive(value: string | Moq.Path.Valid | undefined) {
+		this.#archive.set(value === undefined ? undefined : Moq.Path.from(value));
+		this.#accept("archive");
+		// Reflect immediately, as `mode` does.
+		this.#reflect("archive", this.#archive.peek());
 	}
 
 	/** Whether playback is paused, mirrored by the `paused` attribute. */
@@ -771,11 +820,13 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	/**
-	 * Play from `timestamp`, a media time, in `mode="dvr"`; throws in live mode. A `timestamp` in a gap
-	 * or before the oldest retained media plays from the next group. See `Player.seek`.
+	 * Play from `timestamp`, a media time or a wall-clock one, in `mode="dvr"`; throws in live mode. A
+	 * `timestamp` in a gap or before the oldest retained media plays from the next group, and one past the
+	 * broadcast's max age plays from the {@link archive}. See `Player.seek`.
 	 */
-	seek(timestamp: Duration): void {
-		if (!Duration.is(timestamp)) throw new TypeError(`seek expects a Duration, got ${String(timestamp)}`);
+	seek(timestamp: Duration | Wall): void {
+		if (!Duration.is(timestamp) && !Wall.is(timestamp))
+			throw new TypeError(`seek expects a Duration or a Wall, got ${String(timestamp)}`);
 		this.#player.seek(timestamp);
 	}
 
@@ -823,11 +874,14 @@ export default class MoqWatch extends HTMLElement {
 	 * Each element publishes its own: a second element on one connection that resolves the same
 	 * feedback path publishes nothing and warns until the first one leaves, so give each its own
 	 * name. One visible path segment: a `/` or a leading `.` is refused.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedback` over `LISTEN`/`PUBLISH`.
 	 */
 	get echo(): string | undefined {
 		return this.#echo.peek();
 	}
 
+	/** @deprecated 0.23.0 replaces `.echo` broadcasts with `feedback` over `LISTEN`/`PUBLISH`. */
 	set echo(value: string | undefined) {
 		this.#echo.set(parseEcho(value ?? null));
 		this.#accept("echo");

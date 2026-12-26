@@ -2,10 +2,12 @@
 """Run checks, builds and tests for changed Bun workspaces and their dependents."""
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -13,7 +15,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPENDENCIES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
@@ -21,6 +23,9 @@ SOURCES = (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs")
 # Tooling every package runs from its scripts by path, which no manifest edge records, so a change
 # to it checks every package.
 SHARED = ("js/common",)
+# Shrinking lint lists such as no-double-cast.allow, which only `just biome` reads. No package's checks,
+# tests, or site build do, so quest.toml's js tasks exclude them too.
+LINT_LISTS = "js/common/*.allow"
 # Packages whose dist/ sh/js/install.py already materializes via root postinstall under
 # .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs), so
 # rebuilding them here would only repeat that work.
@@ -43,17 +48,18 @@ SITE_INPUTS = (
     "pyproject.toml",
     "uv.lock",
     "patches",
+    "flake.nix",
+    "flake.lock",
 )
 # Where a local check builds the site, leaving doc/.vitepress/dist to full builds, which can be previewed
 # or deployed.
 LOCAL_SITE_OUTPUT = Path("node_modules/.cache/moq-doc-check")
 
 
-def local_site(root):
+def local_site(root, full=False):
     """How a local check in ROOT builds the site: on the server alone, rendering every page with its link,
-    sidebar and TypeDoc checks, without the client bundle, search index and llms.txt that no local check
-    reads."""
-    return ("--mpa", "--outDir", str(root / LOCAL_SITE_OUTPUT))
+    sidebar and TypeDoc checks, without the client bundle and search index that no local check reads."""
+    return () if full else ("--mpa", "--outDir", str(root / LOCAL_SITE_OUTPUT))
 
 
 # A string literal climbing out of its directory, like a test reading a shared corpus.
@@ -74,8 +80,10 @@ def inputs(root, directory):
         for file in files:
             if not file.endswith(SOURCES):
                 continue
-            for literal in RELATIVE.findall((Path(folder) / file).read_text(errors="replace")):
+            for literal in RELATIVE.findall((Path(folder) / file).read_text(encoding="utf-8", errors="replace")):
                 path = os.path.relpath(os.path.normpath(os.path.join(folder, literal)), root)
+                # Git, the comparisons below and the dispatcher's patterns all use `/`, on Windows too.
+                path = PureWindowsPath(path).as_posix()
                 # Skip paths in this workspace or its ancestors, outside the repository, and
                 # installed packages (the lockfile covers them).
                 if (
@@ -102,14 +110,14 @@ def selection(root, paths, units=None):
     UNITS names the packages to run outright, as `quest test` passes the ones its
     cache missed after selecting dependents itself (quest.toml).
     """
-    manifest = json.loads((root / "package.json").read_text())
+    manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
     packages = {}
     for directory in manifest["workspaces"]:
         # This workspace uses literal directories, like common/deps.ts. Refuse a
         # new manifest shape rather than silently checking an incomplete graph.
         if re.search(r"[*?\[\]{}!]", directory):
             raise ValueError(f"unsupported workspace pattern: {directory}")
-        package = json.loads((root / directory / "package.json").read_text())
+        package = json.loads((root / directory / "package.json").read_text(encoding="utf-8"))
         name = package["name"]
         if name in packages:
             raise ValueError(f"duplicate workspace name: {name}")
@@ -120,6 +128,8 @@ def selection(root, paths, units=None):
     benched = set()
     fallback = paths is None
     for path in paths or []:
+        if fnmatch.fnmatchcase(path, LINT_LISTS):
+            continue
         owners = [
             (name, p["directory"])
             for name, p in packages.items()
@@ -160,6 +170,8 @@ def selection(root, paths, units=None):
         "manifests": {name: p["manifest"] for name, p in packages.items()},
         "inputs": sorted(set().union(*(p["inputs"] for p in packages.values()))),
         "all": fallback,
+        # An explicit `--all`, unlike a shared input selecting every package, builds the full site.
+        "full": paths is None and units is None,
     }
 
 
@@ -167,6 +179,16 @@ def node_loaded(manifest):
     """Whether a published package emits its JS with `tsc` rather than vite, so Node must load it as published."""
     build = manifest.get("scripts", {}).get("build", "")
     return not manifest.get("private") and bool(TSC.search(build)) and "vite build" not in build
+
+
+def shard_count(files):
+    """How many processes a package's test FILES split over.
+
+    `quest test` runs each package as its own concurrent run, so nothing shares a limit between them. With a
+    shard per CPU, three large packages on 8 cores pushed simulated-clock tests past Bun's 5 s limit, while
+    half as many took no longer overall and kept every test under 2.5 s.
+    """
+    return max(1, min(8, (os.cpu_count() or 1) // 2, files))
 
 
 def closure(manifests, names, fields=("dependencies", "peerDependencies")):
@@ -186,7 +208,9 @@ def closure(manifests, names, fields=("dependencies", "peerDependencies")):
 
 def unmapped(root, paths):
     """Existing inputs the dispatcher's static JS impact map misses, so changing one would skip its readers."""
-    impact = re.compile(re.search(r"^module js '([^']*)'", (root / "sh/dispatch.sh").read_text(), re.M).group(1))
+    impact = re.compile(
+        re.search(r"^module js '([^']*)'", (root / "sh/dispatch.d/js.sh").read_text(encoding="utf-8"), re.M).group(1)
+    )
     # A directory input matches through the files under it, and an import through its file.
     return [
         path
@@ -226,6 +250,7 @@ def site_key(root, plan, built):
             *SITE_INPUTS,
             *documented,
             *manifests,
+            f":(exclude){LINT_LISTS}",
         ],
         cwd=root,
         stdout=subprocess.PIPE,
@@ -239,7 +264,7 @@ def site_key(root, plan, built):
         if (dist / "package.json").is_file():
             published.append(str(dist))
         else:
-            files |= {str(path.relative_to(root)) for path in dist.rglob("*.d.ts")}
+            files |= {path.relative_to(root).as_posix() for path in dist.rglob("*.d.ts")}
     if published:
         digest.update(
             subprocess.run(
@@ -271,6 +296,22 @@ def dist_lock():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print("js: waiting for another run's dist/ builds", flush=True)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def site_lock():
+    """Serialize site builds that share VitePress and generated API output."""
+    (ROOT / ".tmp").mkdir(exist_ok=True)
+    with (ROOT / ".tmp/js-doc.lock").open("ab") as lock:
+        if os.name != "nt":
+            import fcntl
+
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("js: waiting for another run's doc build", flush=True)
                 fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -311,6 +352,46 @@ def run(action, plan):
             print(f"{name}:{verb} | {status} in {time.monotonic() - started:.2f}s", flush=True)
         return process.returncode == 0
 
+    def test_script(name):
+        """Run a large Bun test script in deterministic file shards."""
+        manifest = plan["manifests"][name]
+        command = shlex.split(manifest.get("scripts", {}).get("test", ""))
+        directory = ROOT / plan["directories"][name]
+        # Bun reads a path without `./` as a substring filter, which could match another shard's file.
+        files = sorted(f"./{path.relative_to(directory).as_posix()}" for path in directory.rglob("*.test.ts"))
+        if len(files) < 16 or command[:2] != ["bun", "test"]:
+            return script("test", name)
+        workers = shard_count(len(files))
+        shards = [files[index::workers] for index in range(workers)]
+
+        def run_shard(index, shard):
+            with slots:
+                started = time.monotonic()
+                args = [*command, *shard]
+                with subprocess.Popen(
+                    args,
+                    cwd=directory,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                ) as process:
+                    for line in process.stdout:
+                        with printing:
+                            print(
+                                f"{name}:test[{index + 1}/{workers}] | {line.decode(errors='replace').rstrip()}",
+                                flush=True,
+                            )
+                status = "done" if process.returncode == 0 else f"failed with exit code {process.returncode}"
+                with printing:
+                    print(
+                        f"{name}:test[{index + 1}/{workers}] | {status} in {time.monotonic() - started:.2f}s",
+                        flush=True,
+                    )
+                return process.returncode == 0
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(run_shard, index, shard) for index, shard in enumerate(shards)]
+            return all(future.result() for future in as_completed(futures))
+
     def scripts(verb, names=packages, report=None):
         names = [
             name
@@ -318,7 +399,10 @@ def run(action, plan):
             if verb in plan["manifests"][name].get("scripts", {}) and not (verb == "build" and name in INSTALL_BUILT)
         ]
         with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
-            pending = {pool.submit(script, verb, name): name for name in names}
+            if verb == "test":
+                pending = {pool.submit(test_script, name): name for name in names}
+            else:
+                pending = {pool.submit(script, verb, name): name for name in names}
             failed = []
             for future in as_completed(pending):
                 name = pending[future]
@@ -348,12 +432,12 @@ def run(action, plan):
         with dist_lock():
             # Include unselected dependencies here, but keep them out of the site cache key.
             record = dispatch.with_name("moq-js-success") if dispatch else None
-            finished = set(record.read_text().splitlines()) if record and record.is_file() else set()
+            finished = set(record.read_text(encoding="utf-8").splitlines()) if record and record.is_file() else set()
 
             def success(name):
                 finished.add(name)
                 if record:
-                    with record.open("a") as output:
+                    with record.open("a", encoding="utf-8") as output:
                         print(name, file=output)
 
             remaining = [name for name in [*names, *extra] if name not in finished]
@@ -432,7 +516,9 @@ def run(action, plan):
 
     missing = unmapped(ROOT, plan["inputs"])
     if missing:
-        raise RuntimeError("add these cross-tree JS inputs to the js pattern in sh/dispatch.sh: " + " ".join(missing))
+        raise RuntimeError(
+            "add these cross-tree JS inputs to the js pattern in sh/dispatch.d/js.sh: " + " ".join(missing)
+        )
 
     def check_import_meta_env():
         result = subprocess.run(
@@ -462,10 +548,10 @@ def run(action, plan):
                 for directory in plan["workspaces"]
                 if directory.startswith("test/") and directory not in selected_dirs
             ]
-            harness = json.loads((ROOT / "test/tsconfig.json").read_text())
+            harness = json.loads((ROOT / "test/tsconfig.json").read_text(encoding="utf-8"))
             descriptor, name = tempfile.mkstemp(suffix=".local.json", dir=ROOT / "test")
             try:
-                with os.fdopen(descriptor, "w") as config:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as config:
                     json.dump({"extends": "./tsconfig.json", "exclude": harness.get("exclude", []) + excluded}, config)
                 command("bun", "check", "--no-script", "-p", name)
             finally:
@@ -478,33 +564,40 @@ def run(action, plan):
     ]
 
     def site():
-        if dispatch:
-            if SITE in packages:
-                built.extend(dispatch.read_text().splitlines())
-            else:
-                with dispatch.open("a") as output:
-                    output.writelines(f"{name}\n" for name in built)
-        if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
-            return
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            scripts("build", [SITE])
-            return
-        # A local check skips the site build while its inputs match its last pass here; the merge
-        # gate always builds it.
-        key = site_key(ROOT, plan, built)
-        stamp = ROOT / "node_modules/.cache/moq-doc-site"
-        if stamp.exists() and stamp.read_text() == key:
-            print(f"js: {SITE} build inputs unchanged since its last local build; skipping it", flush=True)
-            return
-        stamp.unlink(missing_ok=True)
-        # A server-only build never empties its output, so a previous build's stale pages would reach
-        # output checks such as the fragment check.
-        if (ROOT / LOCAL_SITE_OUTPUT).exists():
-            shutil.rmtree(ROOT / LOCAL_SITE_OUTPUT)
-        if not script("build", SITE, local_site(ROOT)):
-            raise RuntimeError(f"js: build failed in {SITE}")
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(key)
+        with site_lock():
+            if dispatch:
+                if SITE in packages:
+                    built.extend(dispatch.read_text(encoding="utf-8").splitlines())
+                else:
+                    with dispatch.open("a", encoding="utf-8") as output:
+                        output.writelines(f"{name}\n" for name in built)
+            if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
+                return
+            full = plan["full"] or os.environ.get("MOQ_DOC_FULL_BUILD") == "1"
+            mode = "full" if full else "mpa"
+
+            def inputs_key():
+                # It reads the built declarations, which another run's build may be replacing.
+                with dist_lock():
+                    return site_key(ROOT, plan, built) + mode
+
+            key = inputs_key()
+            stamp = ROOT / f"node_modules/.cache/moq-doc-site-{mode}"
+            if stamp.exists() and stamp.read_text(encoding="utf-8") == key:
+                print(f"js: {SITE} {mode} build inputs unchanged since its last build; skipping it", flush=True)
+                return
+            stamp.unlink(missing_ok=True)
+            # A server-only build never empties its output, so a previous build's stale pages would reach
+            # output checks such as the fragment check.
+            if (ROOT / LOCAL_SITE_OUTPUT).exists():
+                shutil.rmtree(ROOT / LOCAL_SITE_OUTPUT)
+            if not script("build", SITE, local_site(ROOT, full)):
+                raise RuntimeError(f"js: build failed in {SITE}")
+            # Record the pass only when nothing it read changed while it ran, since the render holds no
+            # dist lock.
+            if inputs_key() == key:
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.write_text(key, encoding="utf-8")
 
     # Node rejects an extensionless relative import that Bun and bundlers accept, and plain `tsc`
     # rewrites only those ending in `.ts`, so check_dist loads every published `tsc` build under Node.
@@ -526,17 +619,33 @@ def run(action, plan):
     # of their output.
     parallel(
         lambda: command("python3", "sh/rs/stats-docs.py"),
+        lambda: command("python3", "sh/protocol-registry.py"),
         check_import_meta_env,
         lambda: command("python3", "sh/js/playwright.py"),
         lambda: command("bun", "js/common/deps.ts"),
         lambda: scripts("check"),
         check_harnesses,
-        lambda: build(built, check_dist, site, extra=missing),
+        lambda: (build(built, check_dist, extra=missing), site()),
     )
 
 
+def launch(command):
+    """Hand this process over to COMMAND."""
+    if os.name == "nt":
+        # exec there starts a new process and exits 0 at once, hiding a failure. Resolve the program on
+        # PATH, since Windows otherwise tries its own directories first, which hold WSL's bash.
+        sys.exit(subprocess.run([shutil.which(command[0]) or command[0], *command[1:]]).returncode)
+    os.execvp(command[0], command)
+
+
 def main():
-    """usage: workspace.py check|test|build|plan CHANGED|--all|--units NAME..."""
+    """usage: workspace.py check|test|build|plan CHANGED|--all|--units NAME... | locked COMMAND..."""
+    # Package scripts print Unicode, which a Windows pipe's locale encoding refuses.
+    sys.stdout.reconfigure(encoding="utf-8")
+    if sys.argv[1:2] == ["locked"]:
+        # A command reading dist/ outside this script must not see a build half done.
+        with dist_lock():
+            sys.exit(subprocess.run(sys.argv[2:]).returncode)
     action, source, *names = sys.argv[1:]
     if action not in ("check", "test", "build", "plan"):
         raise ValueError(f"unsupported action: {action}")
@@ -545,7 +654,7 @@ def main():
     if source == "--units":
         plan = selection(ROOT, None, units=names)
     else:
-        plan = selection(ROOT, None if source == "--all" else Path(source).read_text().splitlines())
+        plan = selection(ROOT, None if source == "--all" else Path(source).read_text(encoding="utf-8").splitlines())
     if action == "plan":
         print(json.dumps(plan, default=sorted))
     else:
@@ -554,9 +663,14 @@ def main():
             and os.environ.get("GITHUB_ACTIONS") != "true"
             and os.environ.get("LOCAL_SUPERVISED") != "1"
         ):
-            os.execvp(
-                "bash",
-                ["bash", str(ROOT / "sh/local.sh"), sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+            launch(
+                [
+                    "bash",
+                    (ROOT / "sh/local.sh").as_posix(),
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    *sys.argv[1:],
+                ]
             )
         started = time.monotonic()
         run(action, plan)

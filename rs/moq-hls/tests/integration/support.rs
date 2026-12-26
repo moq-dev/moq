@@ -20,6 +20,8 @@ pub struct Pair {
 	pub publisher: moq_net::origin::Producer,
 	/// The subscriber's origin, which the client session inserts remote broadcasts into.
 	pub subscriber: moq_net::origin::Producer,
+	/// What the publisher's session served.
+	stats: moq_net::stats::Registry,
 	_client: moq_net::Session,
 	server: Option<moq_net::Session>,
 }
@@ -32,17 +34,30 @@ impl Pair {
 
 	/// Connect on `version`, with the publisher's origin built from `config`.
 	pub async fn new(version: moq_net::Version, config: moq_net::origin::Config) -> Self {
+		Self::link(version, config, Duration::ZERO).await
+	}
+
+	/// Connect on moq-lite-07 over a link with a round trip of `rtt`.
+	pub async fn distant(rtt: Duration) -> Self {
+		Self::link("moq-lite-07".parse().unwrap(), Default::default(), rtt / 2).await
+	}
+
+	async fn link(version: moq_net::Version, config: moq_net::origin::Config, latency: Duration) -> Self {
 		let publisher = origin(config);
 		let subscriber = origin(Default::default());
 		let mut transport = moq_net::transport::memory::Config::default();
 		transport.protocol = Some(version.alpn().to_string());
+		transport.latency = latency;
+		let stats = moq_net::stats::Registry::new(Default::default());
+		let info = moq_net::stats::SessionInfo::new(moq_net::Path::from_static(""));
 		let (client_transport, server_transport) = moq_net::transport::memory::pair(transport);
 		let client = moq_net::Client::new()
 			.with_versions(version.into())
 			.with_subscriber(subscriber.clone());
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
-			.with_publisher(publisher.consume());
+			.with_publisher(publisher.consume())
+			.with_stats(stats.tier(Default::default()).session(info));
 		let (client, server) = tokio::join!(
 			async {
 				let (session, driver) = client
@@ -64,6 +79,7 @@ impl Pair {
 		Self {
 			publisher,
 			subscriber,
+			stats,
 			_client: client,
 			server: Some(server),
 		}
@@ -74,10 +90,31 @@ impl Pair {
 		Server::new(self.subscriber.consume(), Default::default())
 	}
 
+	/// [`server`](Self::server), opted into Low-Latency HLS.
+	pub fn low_latency(&self) -> Server {
+		Server::new(self.subscriber.consume(), low_latency(Default::default()))
+	}
+
+	/// Everything the publisher's session served so far.
+	pub fn served(&self) -> moq_net::stats::Traffic {
+		let mut total = moq_net::stats::Traffic::default();
+		for (_, _, traffic) in self.stats.snapshot().traffic() {
+			total.add(traffic);
+		}
+		total
+	}
+
 	/// Drop the publisher's session, as a publisher that lost its connection would.
 	pub fn disconnect(&mut self) {
 		drop(self.server.take().expect("connected"));
 	}
+}
+
+/// A server running `export` that opted into Low-Latency HLS.
+pub fn low_latency(export: moq_hls::export::Config) -> moq_hls::server::Config {
+	let mut config = moq_hls::server::Config::from(export);
+	config.low_latency = true;
+	config
 }
 
 fn origin(config: moq_net::origin::Config) -> moq_net::origin::Producer {

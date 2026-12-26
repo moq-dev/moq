@@ -3,7 +3,8 @@
 //! [`Backend`] is the seam between frame input prep (capture + color conversion,
 //! owned by [`Encoder`](super::Encoder)) and the codec itself. Every backend
 //! takes a raw [`Frame`] and emits Annex-B with in-band parameter sets (SPS/PPS,
-//! plus VPS for H.265), the framing the matching catalog importer expects. Each
+//! plus VPS for H.265), or AV1 OBUs with an in-band sequence header, the framing
+//! the matching catalog importer expects. Each
 //! backend produces exactly one codec, so the producer can route its packets to
 //! the right importer.
 //!
@@ -14,14 +15,17 @@
 //!
 //! [`open`] picks the best backend for a [`Codec`](super::Codec) +
 //! [`Backend`](super::Backend): only candidates that support the requested codec are
-//! considered, hardware (platform-gated) before the OpenH264 software fallback
-//! when this build enables it.
+//! considered, hardware (platform-gated) before the opt-in software fallbacks:
+//! OpenH264 (`openh264` feature), then pure-Rust kodecs-h264 (`kodecs-h264-encode`
+//! feature).
 
 use super::encoder::{Applied, Backend as Choice, Codec, Config, FrameDrops};
 use crate::device::Drives;
 use crate::encode::Encoded;
-use crate::{Error, Frame};
+use crate::{Error, Frame, Size};
 
+#[cfg(feature = "kodecs-h264-encode")]
+mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
 
@@ -33,6 +37,8 @@ mod videotoolbox;
 
 #[cfg(target_os = "windows")]
 mod mediafoundation;
+#[cfg(any(target_os = "windows", test))]
+mod sps_color;
 
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod mediacodec;
@@ -47,7 +53,7 @@ mod v4l2;
 mod vaapi;
 
 #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
-mod vulkan;
+pub(crate) mod vulkan;
 
 /// An opened video encoder. Submit frames at the configured resolution, then
 /// receive zero or more access units in the codec's wire framing, each stamped
@@ -91,15 +97,22 @@ pub(crate) trait Backend {
 	}
 
 	/// Flush and collect the tail.
-	#[cfg(test)]
-	#[allow(dead_code, reason = "only the platform backends' tests use it")]
+	#[cfg(all(test, apple))]
 	fn flush_all(&mut self) -> Result<Vec<Encoded>, Error> {
 		self.flush()?;
 		self.receive_all()
 	}
 
 	/// Collect everything ready.
-	#[cfg(test)]
+	#[cfg(all(
+		test,
+		any(
+			feature = "openh264",
+			feature = "kodecs-h264-encode",
+			apple,
+			all(target_os = "linux", feature = "vaapi")
+		)
+	))]
 	fn receive_all(&mut self) -> Result<Vec<Encoded>, Error> {
 		let mut encoded = Vec::new();
 		while let Some(unit) = self.receive()? {
@@ -127,11 +140,30 @@ pub(crate) trait Backend {
 	/// inherit a yes and let the refusal surface as a mislaid group boundary.
 	fn can_cut(&self) -> bool;
 
+	/// Whether the encoder rehearses the first picture, coding it once and
+	/// discarding that before it codes the opening keyframe, and how many flat
+	/// pictures to discard after it so the rate buffer refills.
+	///
+	/// A cold rate control guesses what its first keyframe should cost and sizes
+	/// every later one from what it has coded. That shows as a jump in quality at
+	/// a group boundary wherever encoders open mid-stream, such as a rung per
+	/// viewer or per fetched group. Rehearse only where that was measured, on a
+	/// backend that honors a cut and readies each frame's output with the frame.
+	fn rehearsal(&self) -> Option<u32> {
+		None
+	}
+
 	/// Whether [`encode`](Self::encode) scales `surface` to the session size
 	/// itself, on the surface's device, so a resizing encoder hands the frame
 	/// over at its own size. The default leaves scaling to the encoder.
 	fn scales(&self, _surface: &crate::Surface) -> bool {
 		false
+	}
+
+	/// The size it encodes at when that is not the configured one, which only a
+	/// config with a [`resize`](Config::resize) allows: the encoder scales to it.
+	fn size(&self) -> Option<Size> {
+		None
 	}
 
 	/// The encoder name in use, e.g. `"videotoolbox"` (for logging and errors).
@@ -158,7 +190,8 @@ pub(crate) trait Backend {
 #[cfg(any(
 	apple,
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	all(target_os = "linux", feature = "v4l2"),
+	feature = "kodecs-h264-encode",
 	test
 ))]
 fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
@@ -168,30 +201,48 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	match codec {
 		Codec::H264 => header & 0x1f == 5,
 		Codec::H265 => (16..=23).contains(&((header >> 1) & 0x3f)),
+		Codec::Av1 => unreachable!("AV1 has no NAL units"),
 	}
 }
 
-/// Whether an Annex-B access unit is a keyframe, for a backend whose codec API
-/// hands back only the bytes. Decided by the first slice, since every slice of a
+/// Whether an access unit is a keyframe, for a backend whose codec API hands back
+/// only the bytes. Annex-B is decided by the first slice, since every slice of a
 /// picture shares its type; the parameter sets and SEI ahead of it are skipped.
 #[cfg(any(
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	all(target_os = "linux", feature = "v4l2"),
+	feature = "kodecs-h264-encode",
 	test
 ))]
-fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
+fn keyframe_unit(codec: Codec, mut annexb: &[u8]) -> bool {
 	while let Some((at, len)) = moq_mux::codec::annexb::find_start_code(annexb) {
 		annexb = &annexb[at + len..];
 		let Some(&header) = annexb.first() else { break };
 		let slice = match codec {
 			Codec::H264 => (1..=5).contains(&(header & 0x1f)),
 			Codec::H265 => (header >> 1) & 0x3f < 32,
+			Codec::Av1 => unreachable!("AV1 has no NAL units"),
 		};
 		if slice {
 			return keyframe_nal(codec, annexb);
 		}
 	}
 	false
+}
+
+/// Refuses a codec this backend does not encode. Selection already filters on
+/// [`Candidate::codecs`], so this answers only an open that went around it.
+#[cfg_attr(
+	not(any(
+		apple,
+		target_os = "windows",
+		all(target_os = "android", feature = "mediacodec"),
+		all(target_os = "linux", any(feature = "nvidia", feature = "vulkan-video"))
+	)),
+	expect(dead_code, reason = "only the backends short of some codec refuse")
+)]
+pub(crate) fn refuse_codec(name: &str, codec: Codec) -> Error {
+	Error::Unsupported(format!("{name} does not encode {codec}"))
 }
 
 /// Every encoder backend this crate has a name for, on any platform.
@@ -214,12 +265,13 @@ pub const NAMES: &[&str] = &[
 	"vaapi",
 	"v4l2",
 	"openh264",
+	"kodecs-h264",
 ];
 
 /// Whether the backend called `name` reads, in place, the GPU surface this
 /// platform's render export hands over: a Vulkan image on Linux, a pixel buffer
 /// on Apple platforms, a Direct3D11 texture on Windows.
-#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
 pub(crate) fn reads_export(name: &str) -> bool {
 	HARDWARE.iter().any(|candidate| {
 		#[cfg(target_os = "linux")]
@@ -231,22 +283,69 @@ pub(crate) fn reads_export(name: &str) -> bool {
 	})
 }
 
+/// The smallest picture a driver encodes. A side it does not name is unknown,
+/// which refuses nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Minimum {
+	width: Option<u32>,
+	height: Option<u32>,
+}
+
+impl Minimum {
+	/// The error for `config`'s picture being below this, once every encoder in
+	/// `tried` refused.
+	pub(crate) fn error(self, config: &Config, tried: String) -> Error {
+		Error::BelowMinimum {
+			codec: config.codec,
+			size: config.size(),
+			min_width: self.width,
+			min_height: self.height,
+			tried,
+		}
+	}
+}
+
 /// A backend constructor: name, the codecs it can emit, an opener, and whether it can always cut.
 struct Candidate {
 	name: &'static str,
 	codecs: &'static [Codec],
 	open: fn(&Config) -> Result<Box<dyn Backend>, Error>,
+	/// Asks the driver, once [`open`](Self::open) has failed, for the minimum the
+	/// picture is below. `None` when it is not, or the backend cannot tell.
+	below: fn(&Config) -> Option<Minimum>,
 	/// Whether every encoder this opens honors a cut ([`Backend::can_cut`]), known before
 	/// opening one. V4L2 learns it from the driver at open, so it cannot promise.
 	#[cfg_attr(
-		not(feature = "capture"),
-		allow(dead_code, reason = "only the `capture` feature uses it")
+		not(any(feature = "capture", test)),
+		expect(dead_code, reason = "only the `capture` feature uses it")
 	)]
 	cuts: bool,
 	/// The kind of [`Device`](crate::Device) it opens, which a named one steers selection by.
 	drives: Drives,
 	#[cfg(target_os = "linux")]
 	vulkan: bool,
+}
+
+/// The [`Candidate::below`] of a backend that cannot read its driver's minimum:
+/// `kodecs-nvenc` names NVENC's only in its refusal, VideoToolbox reports none for a
+/// compression session, and Vulkan Video pads a small picture up to it.
+#[cfg_attr(
+	not(any(
+		apple,
+		target_os = "windows",
+		all(target_os = "android", feature = "mediacodec"),
+		all(
+			target_os = "linux",
+			any(feature = "nvidia", feature = "vulkan-video", feature = "v4l2")
+		),
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		test
+	)),
+	expect(dead_code, reason = "only the backends that cannot read a minimum use it")
+)]
+fn unknown_minimum(_: &Config) -> Option<Minimum> {
+	None
 }
 
 /// Hardware backends, in priority order. Platform-gated so only the ones that
@@ -257,6 +356,7 @@ const HARDWARE: &[Candidate] = &[
 		name: videotoolbox::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: videotoolbox::VideoToolbox::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -267,6 +367,7 @@ const HARDWARE: &[Candidate] = &[
 		name: mediafoundation::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediafoundation::MediaFoundation::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -277,6 +378,7 @@ const HARDWARE: &[Candidate] = &[
 		name: mediacodec::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediacodec::MediaCodec::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -287,6 +389,7 @@ const HARDWARE: &[Candidate] = &[
 		name: nvenc::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: nvenc::Nvenc::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Nvidia,
 		#[cfg(target_os = "linux")]
@@ -297,6 +400,7 @@ const HARDWARE: &[Candidate] = &[
 		name: vulkan::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: vulkan::Encoder::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Render,
 		vulkan: true,
@@ -304,8 +408,9 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
 	Candidate {
 		name: vaapi::NAME,
-		codecs: &[Codec::H264, Codec::H265],
+		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: vaapi::Vaapi::open,
+		below: vaapi::below,
 		cuts: true,
 		drives: Drives::Render,
 		#[cfg(target_os = "linux")]
@@ -319,6 +424,7 @@ const HARDWARE: &[Candidate] = &[
 		name: v4l2::NAME,
 		codecs: &[Codec::H264],
 		open: v4l2::V4l2::open,
+		below: unknown_minimum,
 		cuts: false,
 		drives: Drives::Video,
 		#[cfg(target_os = "linux")]
@@ -326,15 +432,27 @@ const HARDWARE: &[Candidate] = &[
 	},
 ];
 
-/// Software fallbacks compiled into this build. Only H.264 (OpenH264) has one;
-/// H.265 is hardware-only. A slice so a build can omit it entirely and future
-/// software codecs can slot in.
+/// Software fallbacks compiled into this build, in preference order. Only H.264
+/// has any: OpenH264 (`openh264` feature), then pure-Rust kodecs-h264
+/// (`kodecs-h264-encode` feature). H.265 and AV1 are hardware-only.
 const SOFTWARE: &[Candidate] = &[
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,
 		codecs: &[Codec::H264],
 		open: openh264::Openh264::open,
+		below: unknown_minimum,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	#[cfg(feature = "kodecs-h264-encode")]
+	Candidate {
+		name: kodecs_h264::NAME,
+		codecs: &[Codec::H264],
+		open: kodecs_h264::KodecsH264::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -351,6 +469,7 @@ const NAMED_ONLY: &[Candidate] = &[
 		name: probe::NAME,
 		codecs: &[Codec::H264],
 		open: probe::Probe::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -360,7 +479,26 @@ const NAMED_ONLY: &[Candidate] = &[
 		name: probe::NO_CUT,
 		codecs: &[Codec::H264],
 		open: probe::Probe::open_no_cut,
+		below: unknown_minimum,
 		cuts: false,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	Candidate {
+		name: probe::MINIMUM,
+		codecs: &[Codec::H264],
+		open: |config| match config.size().width < probe::MIN_WIDTH {
+			true => Err(Error::codec(anyhow::anyhow!("the driver refused"))),
+			false => probe::Probe::open(config),
+		},
+		below: |config| {
+			(config.size().width < probe::MIN_WIDTH).then_some(Minimum {
+				width: Some(probe::MIN_WIDTH),
+				height: None,
+			})
+		},
+		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -370,6 +508,7 @@ const NAMED_ONLY: &[Candidate] = &[
 		name: probe::PIPELINED,
 		codecs: &[Codec::H264],
 		open: probe::Pipelined::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -413,8 +552,8 @@ pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 /// Whether whichever backend [`open`] picks for `codec` + `kind` honors a cut, answered
 /// before opening one: every candidate it may fall to must promise it.
 #[cfg_attr(
-	not(feature = "capture"),
-	allow(dead_code, reason = "only the `capture` feature uses it")
+	not(any(feature = "capture", test)),
+	expect(dead_code, reason = "only the `capture` feature uses it")
 )]
 pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 	let attempts = attempts(codec, kind);
@@ -423,12 +562,22 @@ pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 
 /// The encoders [`open`] tries for `codec` + `kind`, in order: each name, and
 /// whether it is hardware.
-#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
 pub(crate) fn candidates(codec: Codec, kind: &Choice) -> Vec<(&'static str, bool)> {
 	attempts(codec, kind)
 		.iter()
 		.map(|attempt| (attempt.candidate.name, attempt.hardware))
 		.collect()
+}
+
+/// The first minimum `config`'s picture is below among the encoders [`open`]
+/// tries, for a caller that opened them itself and saw every one fail.
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
+pub(crate) fn below(config: &Config) -> Option<Minimum> {
+	attempts(config.codec, &config.backend)
+		.iter()
+		.filter(|attempt| config.device.takes(attempt.candidate.drives).unwrap_or(false))
+		.find_map(|attempt| (attempt.candidate.below)(config))
 }
 
 /// The candidates [`open`] tries for `codec` + `kind`, in order.
@@ -462,6 +611,8 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 	// machine has none, which is the question being asked.
 	let mut tried: Vec<String> = Vec::new();
 	let mut refused = Vec::new();
+	// The first, so a picture raised to it opens the encoder preferred here.
+	let mut below = None;
 
 	for attempt in attempts {
 		let name = attempt.candidate.name;
@@ -525,8 +676,13 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 				if attempt.hardware {
 					refused.push(format!("{name}: {e}"));
 				}
+				below = below.or_else(|| (attempt.candidate.below)(config));
 			}
 		}
+	}
+
+	if let Some(minimum) = below {
+		return Err(minimum.error(config, tried.join(", ")));
 	}
 
 	// Nothing was tried at all, so no candidate matched. For a named request
@@ -559,7 +715,7 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		all(target_os = "android", feature = "mediacodec"),
 		all(target_os = "linux", feature = "v4l2")
 	)),
-	allow(dead_code, reason = "only the backends that cannot confirm it refuse")
+	expect(dead_code, reason = "only the backends that cannot confirm it refuse")
 )]
 pub(crate) fn refuse_frame_drops(name: &str, why: &str) -> Error {
 	Error::Unsupported(format!("{name} cannot rule out frame drops: {why}"))
@@ -596,7 +752,7 @@ fn available_names(codec: Codec) -> Vec<&'static str> {
 #[cfg(test)]
 #[cfg_attr(
 	not(feature = "openh264"),
-	allow(dead_code, reason = "only the `openh264` feature uses it")
+	expect(dead_code, reason = "only the `openh264` feature uses it")
 )]
 pub(crate) mod test_util {
 	/// What a scene cost an encoder held to `config.bitrate`, its cap.
@@ -638,6 +794,16 @@ pub(crate) mod test_util {
 	/// cannot open on this machine; once it opens, any failure panics, so an
 	/// encoder that opens but cannot encode fails the test instead of skipping it.
 	pub(crate) fn spend(config: &crate::encode::Config, scene: Scene, retune: Option<u64>) -> Option<Spent> {
+		spend_for(3, config, scene, retune)
+	}
+
+	/// [`spend`] over `seconds`, for a rate control whose bursts outlast three.
+	pub(crate) fn spend_for(
+		seconds: usize,
+		config: &crate::encode::Config,
+		scene: Scene,
+		retune: Option<u64>,
+	) -> Option<Spent> {
 		let mut encoder = crate::encode::Encoder::new(config).ok()?;
 		// Name the encoder measured, which on a host with several picks its own.
 		eprintln!("{scene:?} encodes on {}", encoder.applied().controls);
@@ -645,7 +811,7 @@ pub(crate) mod test_util {
 		let fps = config.framerate.rounded() as usize;
 		let mut sizes = Vec::new();
 		let mut noise = 0x2545_f491_4f6c_dd1du64;
-		for index in 0..3 * fps {
+		for index in 0..seconds * fps {
 			if let Some(bps) = retune.filter(|_| index == fps / 2) {
 				encoder
 					.set_bitrate(moq_net::bandwidth::Rate::from_bps(bps))
@@ -655,7 +821,7 @@ pub(crate) mod test_util {
 			let busy = match scene {
 				Scene::Calm => false,
 				Scene::Busy => true,
-				Scene::Waking => index >= 3 * fps / 2,
+				Scene::Waking => index >= seconds * fps / 2,
 			};
 			// The still picture is the calm one's first frame.
 			let shift = if scene == Scene::Waking { 0 } else { index };
@@ -731,12 +897,66 @@ pub(crate) mod test_util {
 		Some((fed, units))
 	}
 
+	/// The sizes a running encoder codes a keyframe and the picture after it at, then
+	/// those a new encoder opens the same two pictures with, two seconds into a
+	/// drifting, grainy scene. The caller cuts, as a rung does at its source's groups:
+	/// `config` joins later than that, since a hardware codec budgets the keyframes of
+	/// its own cadence apart. Panics when the backend `config` names cannot open, so
+	/// only a test that requires it asks.
+	#[cfg(all(target_os = "linux", any(feature = "nvidia", feature = "vaapi")))]
+	pub(crate) fn openings(config: &crate::encode::Config) -> [[usize; 2]; 2] {
+		const FRAMES: u64 = 60;
+		assert!(config.join > std::time::Duration::from_secs(2), "the codec cuts first");
+		let size = crate::Size::new(config.width, config.height);
+		let picture = |index: u64| {
+			let mut noise = 0x2545_f491_4f6c_dd1d ^ (index + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+			let mut pixels = vec![128u8; crate::I420::len(size).expect("frame size")];
+			for (at, luma) in pixels[..size.pixels() as usize].iter_mut().enumerate() {
+				noise ^= noise << 13;
+				noise ^= noise >> 7;
+				noise ^= noise << 17;
+				let (x, y) = (
+					at as u64 % u64::from(size.width) + index,
+					at as u64 / u64::from(size.width),
+				);
+				*luma = (40 + ((x / 8) ^ (y / 8)) % 16 * 6 + (x * 3 + y * 5) % 32 + noise % 8) as u8;
+			}
+			let surface = crate::Surface::I420(crate::I420::new(size, pixels).expect("wrap the frame"));
+			let timestamp = moq_net::Timestamp::from_micros(index * 33_333).expect("frame timestamp");
+			crate::Frame::new(timestamp, surface)
+		};
+		let coded = |encoder: &mut crate::encode::Encoder| {
+			std::array::from_fn(|at| {
+				let units = encoder
+					.encode_all(&picture(FRAMES + at as u64))
+					.expect("encode a frame");
+				assert!(
+					units.len() == 1 && units[0].keyframe == (at == 0),
+					"not one keyframe first"
+				);
+				units[0].payload.len()
+			})
+		};
+		let open = || crate::encode::Encoder::new(config).expect("open the encoder");
+		let mut running = open();
+		for index in 0..FRAMES {
+			running.encode_all(&picture(index)).expect("encode a frame");
+		}
+		running.cut().expect("cut a keyframe");
+		[coded(&mut running), coded(&mut open())]
+	}
+
 	/// The size of the second keyframe of a still, detailed picture (dark
 	/// strokes on white, like text), the first keyframe rate control holds to a
 	/// few frames of the cap, and the controls the encoder applied. Joins every
 	/// second at 30 fps. `None` when the backend `config` names cannot open on
 	/// this machine. rs/moq-android-test keeps a copy over the public API;
 	/// keep the two measuring alike.
+	#[cfg(any(
+		apple,
+		target_os = "windows",
+		all(target_os = "linux", any(feature = "nvidia", feature = "v4l2", feature = "vaapi"))
+	))]
 	pub(crate) fn still_keyframe(config: &crate::encode::Config) -> Option<(usize, String)> {
 		let config = crate::encode::Config {
 			framerate: crate::FrameRate::new(30, 1).expect("30 fps"),
@@ -864,7 +1084,7 @@ pub(crate) mod test_util {
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use super::*;
@@ -914,6 +1134,7 @@ mod tests {
 		name: "stub",
 		codecs: &[Codec::H264],
 		open: Stub::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -926,11 +1147,79 @@ mod tests {
 		name: "driverless",
 		codecs: &[Codec::H264],
 		open: |_| Err(Error::codec(anyhow::anyhow!("driver libraries not found"))),
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
 	};
+
+	/// Refuses every picture as too small, for a driver minimum of 384x128.
+	const TOO_SMALL: Candidate = Candidate {
+		name: "wide",
+		codecs: &[Codec::H264, Codec::H265],
+		open: |_| Err(Error::codec(anyhow::anyhow!("the driver refused"))),
+		below: |_| {
+			Some(Minimum {
+				width: Some(384),
+				height: Some(128),
+			})
+		},
+		..WORKING
+	};
+
+	/// Hardware whose minimum the picture is below is passed over like any other
+	/// refusal, for the next hardware or the software fallback.
+	#[test]
+	fn a_picture_below_the_minimum_moves_on() {
+		for next in [Attempt::hardware(&WORKING), Attempt::software(&WORKING)] {
+			let opened = select(vec![Attempt::hardware(&TOO_SMALL), next], &config()).unwrap();
+			assert_eq!(opened.name(), "stub");
+		}
+	}
+
+	/// With nothing left the error carries the minimum of the first encoder that
+	/// has one, whatever order the other refusals come in, and every reason.
+	#[test]
+	fn a_picture_below_every_minimum_names_it() {
+		const NARROWER: Candidate = Candidate {
+			name: "narrower",
+			below: |_| {
+				Some(Minimum {
+					width: Some(330),
+					height: None,
+				})
+			},
+			..TOO_SMALL
+		};
+		let config = Config {
+			codec: Codec::H265,
+			..config()
+		};
+		for attempts in [
+			vec![&TOO_SMALL, &REFUSING, &NARROWER],
+			vec![&REFUSING, &TOO_SMALL, &NARROWER],
+		] {
+			let attempts = attempts.into_iter().map(Attempt::hardware).collect();
+			let err = select(attempts, &config).err().expect("nothing opens");
+			assert!(
+				matches!(
+					&err,
+					Error::BelowMinimum { codec: Codec::H265, size, min_width: Some(384), min_height: Some(128), .. }
+						if *size == Size::new(320, 240)
+				),
+				"{err:?}"
+			);
+			let message = err.to_string();
+			for part in ["320x240", "minimum size of 384x128", "driver libraries not found"] {
+				assert!(message.contains(part), "{message}");
+			}
+		}
+
+		// A side the driver does not name is left out rather than reported as zero.
+		let err = select(vec![Attempt::hardware(&NARROWER)], &config).err().unwrap();
+		assert!(err.to_string().contains("minimum width of 330 (tried"), "{err}");
+	}
 
 	/// Opens like [`WORKING`] but refuses [`FrameDrops::Never`], the way Media
 	/// Foundation and MediaCodec do.
@@ -1169,18 +1458,38 @@ mod tests {
 				assert!(available.contains(openh264::NAME), "nothing offered: {available}");
 				#[cfg(not(feature = "openh264"))]
 				assert!(!available.contains("openh264"), "disabled backend offered: {available}");
+				#[cfg(feature = "kodecs-h264-encode")]
+				assert!(available.contains(kodecs_h264::NAME), "nothing offered: {available}");
+				#[cfg(not(feature = "kodecs-h264-encode"))]
+				assert!(
+					!available.contains("kodecs-h264"),
+					"disabled backend offered: {available}"
+				);
 			}
 			Err(other) => panic!("expected UnknownEncoder, got {other:?}"),
 			Ok(backend) => panic!("expected UnknownEncoder, opened {}", backend.name()),
 		}
 	}
 
-	#[cfg(not(feature = "openh264"))]
+	#[cfg(all(not(feature = "openh264"), not(feature = "kodecs-h264-encode")))]
 	#[test]
 	fn disabled_software_backend_is_not_selected() {
 		let mut config = config();
 		config.backend = Choice::Software;
 		assert!(matches!(open(&config), Err(Error::NoEncoder(_))));
+
+		for name in ["openh264", "kodecs-h264"] {
+			config.backend = Choice::Named(name.to_owned());
+			assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));
+		}
+	}
+
+	#[cfg(all(not(feature = "openh264"), feature = "kodecs-h264-encode"))]
+	#[test]
+	fn kodecs_h264_software_backend_is_selected_without_openh264() {
+		let mut config = config();
+		config.backend = Choice::Software;
+		assert_eq!(open(&config).unwrap().name(), "kodecs-h264");
 
 		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));
@@ -1237,17 +1546,14 @@ mod tests {
 		let idr = [
 			0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x06, 0x05, 0, 0, 1, 0x65, 0x88,
 		];
-		assert!(keyframe_annexb(Codec::H264, &idr));
+		assert!(keyframe_unit(Codec::H264, &idr));
 
 		let delta = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x41, 0x9a];
-		assert!(!keyframe_annexb(Codec::H264, &delta));
+		assert!(!keyframe_unit(Codec::H264, &delta));
 
 		// Parameter sets with no slice are not a picture at all.
-		assert!(!keyframe_annexb(
-			Codec::H264,
-			&[0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]
-		));
-		assert!(!keyframe_annexb(Codec::H264, &[]));
+		assert!(!keyframe_unit(Codec::H264, &[0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]));
+		assert!(!keyframe_unit(Codec::H264, &[]));
 	}
 
 	/// Every H.265 IRAP type (BLA, IDR, CRA) is a keyframe; a trailing picture is not.
@@ -1262,10 +1568,10 @@ mod tests {
 			annexb
 		};
 		for irap in 16..=23 {
-			assert!(keyframe_annexb(Codec::H265, &with_slice(irap)), "type {irap}");
+			assert!(keyframe_unit(Codec::H265, &with_slice(irap)), "type {irap}");
 		}
 		for trailing in [0, 1] {
-			assert!(!keyframe_annexb(Codec::H265, &with_slice(trailing)), "type {trailing}");
+			assert!(!keyframe_unit(Codec::H265, &with_slice(trailing)), "type {trailing}");
 		}
 	}
 }

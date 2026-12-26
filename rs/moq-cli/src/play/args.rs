@@ -11,11 +11,6 @@ use crate::subscribe::{CatalogFormatArg, Mode, SelectArgs};
 
 use moq_mux::container::DELAY_MAX;
 
-/// How far past the shared delay auto playback observes late audio: the
-/// arrival estimate's 2 s ceiling, so every frame late enough to move the
-/// target is measured. `--stretch` does not size it.
-pub(super) const REACH: Duration = Duration::from_secs(2);
-
 /// How far playback trails the live edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delay {
@@ -55,11 +50,20 @@ pub enum Render {
 	Halfblock,
 }
 
+/// The channels `--output-audio` mixes to.
+#[derive(usage_rs::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channels {
+	Mono,
+	Stereo,
+}
+
 /// Play one MoQ broadcast in a window, in a terminal, or through a speaker alone.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Args {
 	/// Publish viewer feedback under this name when the watched catalog solicits it.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 	/// Catalog format, detected from the broadcast suffix when omitted.
@@ -78,6 +82,15 @@ pub struct Args {
 	#[usage(long, default = "auto")]
 	pub delay: Delay,
 
+	/// Minimum automatic playback delay. Requires `--delay auto` and must be at most 10s.
+	#[usage(long, value_name = "DURATION")]
+	pub delay_min: Option<moq_tokio::cli::Duration>,
+
+	/// Maximum automatic playback delay. Requires `--delay auto` and must be at most 10s.
+	/// A cap can skip media that arrives too late for the configured schedule.
+	#[usage(long, value_name = "DURATION")]
+	pub delay_max: Option<moq_tokio::cli::Duration>,
+
 	/// How far audio may trail the clock before it skips onto it, or `0` to turn the time stretch off.
 	///
 	/// After a stall, audio slows down and falls behind the clock rather than dropping what
@@ -88,6 +101,14 @@ pub struct Args {
 	#[usage(long, default = "200ms")]
 	pub stretch: moq_tokio::cli::Duration,
 
+	/// How far future media may arrive ahead of playback without advancing the clock.
+	///
+	/// Set it for media published faster than real time, such as a text-to-speech burst, so it
+	/// plays from the start at normal speed instead of skipping to the newest frame. It adds no
+	/// startup delay. Leave it at zero for live streams.
+	#[usage(long, default = "0")]
+	pub lookahead: moq_tokio::cli::Duration,
+
 	/// Video output. Terminal detects Kitty graphics and otherwise draws truecolor half-blocks.
 	#[usage(long, value_enum, default = "window")]
 	pub render: Render,
@@ -96,15 +117,42 @@ pub struct Args {
 	#[usage(flatten)]
 	pub select: SelectArgs,
 
-	/// Write what the speaker played to this file, one JSON sample per line every 250ms.
+	/// Write what played to this file as NDJSON.
 	///
-	/// Each line has the playhead, the playout target, the render quanta the speaker played
-	/// and how many were quiet, the received audio trimmed and accelerated away, and the gaps
-	/// and stalls since the line before, in the metric schema of `test/audio-quality`, whose
-	/// analyzer reduces it to underruns, trims, and silence. Audio only, so it needs
-	/// `--video off`.
+	/// Through the speaker, one JSON sample every 250ms: the playhead, the playout target, the
+	/// render quanta the speaker played and how many were quiet, the received audio trimmed
+	/// and accelerated away, and the gaps and stalls since the line before, in the metric
+	/// schema of `test/audio-quality`, whose analyzer reduces it to underruns, trims, and
+	/// silence. Audio only, so it needs `--video off`.
+	///
+	/// With `--output-video` or `--output-audio`, one `frame` line per picture written (its
+	/// index, PTS, presentation time on the wall clock and on a monotonic clock from the start
+	/// of playback, and the width and height it was decoded at, before any scaling) and a final
+	/// `manifest` line: the transport, version, and peer's implementation, the catalog's clock,
+	/// each medium's rendition, codec, decoder, and counts, every video rendition the player
+	/// switched to, and the audio skipped, sped up, and run dry.
 	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
 	pub metrics: Option<PathBuf>,
+
+	/// Write every picture to this YUV4MPEG2 file as it is presented, instead of showing it.
+	///
+	/// Needs no display. The file holds one size, the largest rendition playback may switch to,
+	/// and pictures of any other are stretched to it; `--metrics` records the size each was
+	/// decoded at. Pick one rendition with `--video-name` to capture it alone. Without this,
+	/// video is not played.
+	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
+	pub output_video: Option<PathBuf>,
+
+	/// Write the audio to this 48 kHz 16-bit WAV file as it plays, instead of a speaker.
+	///
+	/// Needs no audio device. The file runs from the player's start, silence included, so its
+	/// timeline is the player's clock. Without it alongside `--output-video`, audio is not played.
+	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
+	pub output_audio: Option<PathBuf>,
+
+	/// The channels `--output-audio` mixes every rendition to: `stereo` unless set.
+	#[usage(long, value_enum)]
+	pub output_audio_channels: Option<Channels>,
 
 	/// The render node the decoder opens, such as `/dev/dri/renderD129`: VA-API
 	/// opens it, and NVDEC the NVIDIA GPU behind it. Defaults to the first that
@@ -127,29 +175,77 @@ impl Args {
 	}
 
 	/// The fixed playout delay, or `None` to estimate it.
-	pub(super) fn fixed_delay(&self) -> Option<Duration> {
+	fn fixed_delay(&self) -> Option<Duration> {
 		match self.delay {
 			Delay::Auto => None,
 			Delay::Fixed(delay) => Some(delay),
 		}
 	}
 
-	/// How long a stalled audio group is waited on before it is skipped: the arrival estimator's
-	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay.
-	pub(super) fn max_delay(&self) -> Duration {
-		match self.delay {
-			Delay::Auto => REACH,
-			Delay::Fixed(delay) => delay.saturating_add(self.stretch()),
-		}
+	/// Whether playback writes files rather than opening devices.
+	pub(crate) fn files(&self) -> bool {
+		self.output_video.is_some() || self.output_audio.is_some()
 	}
 
-	/// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
-	pub(super) fn stretch(&self) -> Duration {
-		self.stretch.into()
+	/// The PCM `--output-audio` pulls and writes.
+	pub(super) fn format(&self) -> moq_watch::audio::Format {
+		let mut format = moq_watch::audio::Format::default();
+		format.layout = match self.output_audio_channels {
+			Some(Channels::Mono) => moq_audio::Layout::Mono,
+			Some(Channels::Stereo) | None => moq_audio::Layout::Stereo,
+		};
+		format
+	}
+
+	/// The player these flags ask for, decoding video as `output` asks and playing audio to
+	/// `audio`, within `viewers`' slice of the receive estimate.
+	pub(super) fn config(
+		&self,
+		output: moq_video::Output,
+		audio: moq_watch::audio::Output,
+		viewers: Option<moq_net::bandwidth::Viewers>,
+	) -> moq_watch::Config {
+		let mut config = moq_watch::Config::new(audio);
+		config.delay = match self.delay {
+			Delay::Auto => moq_watch::Delay::Auto {
+				min: self.delay_min.map(Into::into),
+				max: self.delay_max.map(Into::into),
+			},
+			Delay::Fixed(delay) => moq_watch::Delay::Fixed(delay),
+		};
+		config.stretch = self.stretch.into();
+		config.lookahead = self.lookahead.into();
+		config.catalog = self.catalog_format.map(Into::into);
+		let mut select = self.select.clone();
+		// Playing into files plays only what is written.
+		if self.files() {
+			if self.output_video.is_none() {
+				select.video = Some(Mode::Off);
+			}
+			if self.output_audio.is_none() {
+				select.audio = Some(Mode::Off);
+			}
+		}
+		config.select = select.selection(None);
+		// A renderer refuses a GPU surface it cannot import, so the decoder downloads
+		// those instead, all of them on a device that imports none.
+		config.video.output = output;
+		config.video.device = crate::device(&self.vaapi_device, &self.v4l2_decoder);
+		config.viewers = viewers;
+		config
 	}
 
 	pub(crate) fn terminal(&self) -> bool {
 		self.render != Render::Window && self.select.video != Some(Mode::Off)
+	}
+
+	/// Refuse playback this build has no device for.
+	pub(crate) fn supported(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			cfg!(feature = "play") || self.files(),
+			"this `moq` was built without native playback (the `play` feature): pass --output-video or --output-audio"
+		);
+		Ok(())
 	}
 
 	/// Reject a codec the local decoders can't open.
@@ -167,8 +263,24 @@ impl Args {
 			"terminal rendering conflicts with --video off"
 		);
 		anyhow::ensure!(
-			self.metrics.is_none() || self.select.video == Some(Mode::Off),
-			"--metrics needs audio-only playback: pass --video off"
+			self.metrics.is_none() || self.files() || self.select.video == Some(Mode::Off),
+			"--metrics needs audio-only playback (pass --video off) or file output (--output-video, --output-audio)"
+		);
+		anyhow::ensure!(
+			!self.files() || self.render == Render::Window,
+			"--render conflicts with --output-video and --output-audio"
+		);
+		anyhow::ensure!(
+			self.output_video.is_none() || self.select.video != Some(Mode::Off),
+			"--output-video conflicts with --video off"
+		);
+		anyhow::ensure!(
+			self.output_audio.is_none() || self.select.audio != Some(Mode::Off),
+			"--output-audio conflicts with --audio off"
+		);
+		anyhow::ensure!(
+			self.output_audio_channels.is_none() || self.output_audio.is_some(),
+			"--output-audio-channels needs --output-audio"
 		);
 
 		anyhow::ensure!(
@@ -180,6 +292,20 @@ impl Args {
 		anyhow::ensure!(
 			self.fixed_delay().is_none_or(|delay| delay <= DELAY_MAX),
 			"--delay must be at most {DELAY_MAX:?}; it is the depth the speaker buffers"
+		);
+		anyhow::ensure!(
+			matches!(self.delay, Delay::Auto) || (self.delay_min.is_none() && self.delay_max.is_none()),
+			"--delay-min and --delay-max require --delay auto"
+		);
+		let min = self.delay_min.map(Duration::from);
+		let max = self.delay_max.map(Duration::from);
+		anyhow::ensure!(
+			min.is_none_or(|min| min <= DELAY_MAX) && max.is_none_or(|max| max <= DELAY_MAX),
+			"--delay-min and --delay-max must be at most {DELAY_MAX:?}"
+		);
+		anyhow::ensure!(
+			min.zip(max).is_none_or(|(min, max)| min <= max),
+			"--delay-min must not exceed --delay-max"
 		);
 		Ok(())
 	}

@@ -213,20 +213,13 @@ async fn probe_follows_consumer_lifetime() {
 		assert_eq!(first.changed().await.unwrap(), Some(Rate::from_bps(1_000_000)));
 		assert_eq!(probe_count(), 1, "{version}");
 		let second = first.clone();
-		let resets = pair.client_transport.resets().len();
+		let standing = || pair.client_transport.open_bidis(4);
 		drop(first);
 		kio::clock::sleep(Duration::from_secs(1)).await;
-		assert_eq!(
-			pair.client_transport.resets().len(),
-			resets,
-			"{version}: a clone still needs PROBE"
-		);
+		assert_eq!(standing(), 1, "{version}: a clone still needs PROBE");
 		drop(second);
 		kio::clock::sleep(Duration::from_secs(1)).await;
-		assert!(
-			pair.client_transport.resets().len() > resets,
-			"{version}: last drop resets PROBE"
-		);
+		assert_eq!(standing(), 0, "{version}: last drop ends PROBE");
 		let mut resumed = pair.client.recv_bandwidth().unwrap();
 		assert_eq!(resumed.peek(), None, "{version}: an unused estimate is cleared");
 		assert_eq!(resumed.changed().await.unwrap(), Some(Rate::from_bps(1_000_000)));
@@ -352,3 +345,12 @@ async fn wire_collection_never_arms_the_idle_sampler() {
 		);
 	}
 }
+
+over_a_link!(
+	busy_viewer_sees_the_estimate_move,
+	ending_reads_the_transport_outside_the_stats_lock,
+	idle_viewer_does_not_wake_the_server,
+	probe_follows_consumer_lifetime,
+	probe_samples_leave_the_idle_send_estimate_cleared,
+	send_estimate_resumes_with_a_fresh_sample,
+);

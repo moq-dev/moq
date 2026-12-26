@@ -10,6 +10,8 @@
 		"ptt-analyze.ts",
 		"native.ts",
 		"grade.ts",
+		"listen.ts",
+		"matrix.ts",
 		"record.ts",
 		"replay.ts",
 		"src",

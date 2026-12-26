@@ -62,6 +62,11 @@ impl Import {
 		self.track.finish_in_place()
 	}
 
+	/// Advertise at least `jitter`.
+	pub(crate) fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		self.track.raise_jitter(jitter)
+	}
+
 	/// Close the current group at `end`, or without declaring an end when none is known, so the
 	/// producer doesn't extrapolate one from the gap before the last frame.
 	pub(crate) fn close(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
@@ -242,7 +247,7 @@ mod tests {
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(5)),
+						min: None,
 						max: Some(Duration::from_secs(5)),
 					},
 				)]),

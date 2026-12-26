@@ -71,6 +71,10 @@ function redirect(pathname: string): string | undefined {
 			.replace(/\/$/, "") || "/";
 	if (COLLAPSED.includes(key) && key !== pathname) return key;
 	if (key in MOVED) return MOVED[key];
+	// A moved page's Markdown copy moved with it. Only MOVED needs the suffix stripped:
+	// FLATTENED carries it along, and a COLLAPSED page's `.md` is already current.
+	const page = key.replace(/\.md$/, "");
+	if (page in MOVED) return twin(MOVED[page]);
 	for (const [pattern, target] of FLATTENED) {
 		if (pattern.test(key)) return key.replace(pattern, target);
 	}

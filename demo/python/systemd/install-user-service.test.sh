@@ -60,6 +60,8 @@ if [[ "$name" == carla ]]; then
     worker="$tmp/units/carla-worker.service"
     grep -Fxq "ExecStart=$command server" "$sim"
     grep -Fxq "EnvironmentFile=-$env_file" "$sim"
+    grep -Fxq "Environment=\"CARLA_CONFIG_DIR=$tmp/config\"" "$sim"
+    grep -Fxq "Environment=\"CARLA_CONFIG_DIR=$tmp/config\"" "$worker"
     # Parking is best-effort, but the worker must wait for the RPC port.
     wait_port="$command wait-port 127.0.0.1 2000 600"
     grep -Fxq "ExecStartPre=$wait_port" "$worker"

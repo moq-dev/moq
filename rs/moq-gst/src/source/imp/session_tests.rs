@@ -1,18 +1,25 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
 use hang::catalog::{AudioCodec, AudioConfig, Container, H264, VideoCodec, VideoConfig};
+use moq_net::origin::RouteKind;
 use tokio::sync::watch;
 
 use super::{
 	DEFAULT_MAX_DELAY, NEXT_AUDIO_PAD_ID, NEXT_VIDEO_PAD_ID, Pads, ResolvedSettings, Session, SessionController,
 	TrackKind,
 };
+
+type Wire = moq_mux::catalog::hang::Wire;
+type Media = moq_mux::container::Producer<Wire>;
+
+/// The longest any wait may take; only a regression reaches it.
+const WAIT: Duration = Duration::from_secs(10);
 
 /// The pad-id counters are process-global, so a test reading one has to be the only test
 /// allocating while it runs. `cargo test` shares a process across tests (nextest doesn't),
@@ -23,14 +30,20 @@ fn pad_ids() -> std::sync::MutexGuard<'static, ()> {
 	PAD_IDS.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-/// Blocks the test thread while GStreamer's streaming threads and the session's runtime
-/// do real work.
+/// Outlast the healthy bar, so losing the session redials rather than ending it.
 #[expect(
 	clippy::disallowed_methods,
-	reason = "the test thread runs outside any runtime and waits on real GStreamer threads"
+	reason = "the connection's own timers run on the element's runtime, on the host clock"
 )]
-fn block(duration: Duration) {
-	std::thread::sleep(duration);
+fn outlast_healthy() {
+	std::thread::sleep(crate::connection::TEST_HEALTHY * 2);
+}
+
+/// Block on the element's runtime, which is where the readers and sessions run.
+fn block_on<T>(what: &str, future: impl Future<Output = T>) -> T {
+	super::RUNTIME
+		.block_on(async { kio::clock::timeout(WAIT, future).await })
+		.unwrap_or_else(|_| panic!("{what}"))
 }
 
 /// The readers push from their own tasks, so the element only has to exist and own pads.
@@ -39,20 +52,508 @@ fn element() -> super::super::MoqSrc {
 	glib::Object::new()
 }
 
-/// Follow `broadcast`'s catalog as one run of a session would, on pads of its own.
-fn run(
-	broadcast: moq_net::broadcast::Consumer,
-	element: glib::WeakRef<super::super::MoqSrc>,
-	mut shutdown: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-	super::RUNTIME.spawn(async move {
-		let stopping = shutdown.clone();
-		let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
-		let source = moq_mux::Source::new(origin.consume(), broadcast);
-		Session::new(element, stopping, DEFAULT_MAX_DELAY)
-			.follow_catalog(source, Default::default(), &mut shutdown)
-			.await
-	})
+/// An origin on the element's runtime, standing in for a relay's.
+fn origin() -> moq_net::origin::Producer {
+	let _rt = super::RUNTIME.enter();
+	moq_tokio::origin::spawn()
+}
+
+fn video_rendition() -> VideoConfig {
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x42,
+		constraints: 0x00,
+		level: 0x1f,
+		in_band: false,
+	});
+	config.container = Container::Legacy;
+	config
+}
+
+fn audio_rendition() -> AudioConfig {
+	let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+	config.container = Container::Legacy;
+	config
+}
+
+/// The rendition every [`Publisher`] serves.
+fn rendition() -> super::Rendition {
+	(TrackKind::Video, "video".to_string())
+}
+
+/// The shape of the rendition a reader built by hand plays.
+fn shape(warmup: Duration) -> super::Shape {
+	super::Shape {
+		caps: gst::Caps::new_empty_simple("video/x-h264"),
+		container: Container::Legacy,
+		track: "video".into(),
+		broadcast: None,
+		warmup,
+	}
+}
+
+fn legacy() -> Wire {
+	Wire::legacy(moq_mux::container::Kind::Video)
+}
+
+/// What reached the element's pads, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum Seen {
+	Pad(String),
+	/// A new stream on a kept pad.
+	Start(String),
+	/// A kept pad's caps, by media type.
+	Caps(String, String),
+	/// A buffer, by its tag.
+	Buffer(String, u8),
+	Eos(String),
+	/// A segment, by its start.
+	Segment(String, i64),
+	Removed(String),
+}
+
+/// Records what reaches the element's pads, swallowing the buffers since no pad has a peer. A new
+/// pad's first stream-start and caps precede its pad-added, so only a kept pad's later ones show.
+#[derive(Clone, Default)]
+struct Recorder(Arc<(Mutex<Vec<Seen>>, std::sync::Condvar)>);
+
+impl Recorder {
+	/// Record `element`'s pads, tagging each buffer as `tag` reads it.
+	fn attach(element: &super::super::MoqSrc, tag: fn(&gst::BufferRef) -> u8) -> Self {
+		let recorder = Self::default();
+		let added = recorder.clone();
+		element.connect_pad_added(move |_, pad| {
+			let name = pad.name().to_string();
+			added.push(Seen::Pad(name.clone()));
+			let seen = added.clone();
+			pad.add_probe(
+				gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+				move |_, info| {
+					let name = name.clone();
+					match &info.data {
+						Some(gst::PadProbeData::Buffer(buffer)) => {
+							seen.push(Seen::Buffer(name, tag(buffer)));
+							return gst::PadProbeReturn::Drop;
+						}
+						Some(gst::PadProbeData::Event(event)) => match event.view() {
+							gst::EventView::StreamStart(_) => seen.push(Seen::Start(name)),
+							gst::EventView::Caps(caps) => {
+								let media = caps.caps().structure(0).unwrap().name().to_string();
+								seen.push(Seen::Caps(name, media));
+							}
+							gst::EventView::Eos(_) => seen.push(Seen::Eos(name)),
+							gst::EventView::Segment(segment) => {
+								seen.push(Seen::Segment(name, segment.segment().start().value()))
+							}
+							_ => {}
+						},
+						_ => {}
+					}
+					gst::PadProbeReturn::Ok
+				},
+			);
+		});
+		let removed = recorder.clone();
+		element.connect_pad_removed(move |_, pad| removed.push(Seen::Removed(pad.name().to_string())));
+		recorder
+	}
+
+	fn push(&self, seen: Seen) {
+		let (recorded, changed) = &*self.0;
+		recorded.lock().unwrap().push(seen);
+		changed.notify_all();
+	}
+
+	fn seen(&self) -> Vec<Seen> {
+		self.0.0.lock().unwrap().clone()
+	}
+
+	fn count(&self, matches: impl Fn(&Seen) -> bool) -> usize {
+		self.seen().iter().filter(|seen| matches(seen)).count()
+	}
+
+	/// Block until what reached the pads gives `done` an answer, returning it. Bounded so a
+	/// run that never delivers fails the test with what it saw.
+	fn wait<T>(&self, what: &str, done: impl Fn(&[Seen]) -> Option<T>) -> T {
+		let (recorded, changed) = &*self.0;
+		let (seen, _) = changed
+			.wait_timeout_while(recorded.lock().unwrap(), WAIT, |seen| done(seen).is_none())
+			.unwrap();
+		done(&seen).unwrap_or_else(|| panic!("{what}: {seen:?}"))
+	}
+
+	fn await_seen(&self, wanted: Seen) {
+		self.wait(&format!("never saw {wanted:?}"), |seen| {
+			seen.contains(&wanted).then_some(())
+		});
+	}
+
+	/// Block until the first pad of `kind` is added, returning its name. Matched by prefix because
+	/// the `%u` suffix comes from a process-global counter, so a pad's number depends on what else
+	/// the test binary has run.
+	fn pad(&self, kind: &str) -> String {
+		self.wait(&format!("no {kind} pad ever appeared"), |seen| {
+			seen.iter().find_map(|seen| match seen {
+				Seen::Pad(pad) if pad.starts_with(kind) => Some(pad.clone()),
+				_ => None,
+			})
+		})
+	}
+
+	/// Write `tag` once and block until it reaches a pad, returning that pad. A track keeps
+	/// its newest group for a late subscriber, so one write reaches the run whenever it
+	/// subscribes, and a pad never sees `tag` twice unless the run replays it.
+	fn written(&self, publisher: &mut Publisher, tag: u8) -> String {
+		publisher.write(tag);
+		self.wait(&format!("{tag} never reached a pad"), |seen| {
+			seen.iter().find_map(|seen| match seen {
+				Seen::Buffer(pad, buffer) if *buffer == tag => Some(pad.clone()),
+				_ => None,
+			})
+		})
+	}
+
+	/// One video pad, never ended: the session held it throughout.
+	fn assert_one_pad_held(&self) {
+		let seen = self.seen();
+		let video = |pad: &String| pad.starts_with("video_");
+		assert_eq!(
+			self.count(|seen| matches!(seen, Seen::Pad(pad) if video(pad))),
+			1,
+			"{seen:?}"
+		);
+		assert_eq!(
+			self.count(|seen| matches!(seen, Seen::Eos(pad) if video(pad))),
+			0,
+			"{seen:?}"
+		);
+	}
+
+	/// Nothing tagged `old` reached a pad once `new` had: what it came from was let go.
+	fn assert_switched(&self, old: u8, new: u8) {
+		let seen = self.seen();
+		let tagged = |tag: u8| move |seen: &Seen| matches!(seen, Seen::Buffer(_, buffer) if *buffer == tag);
+		let last = seen.iter().rposition(tagged(old));
+		assert!(
+			last < seen.iter().position(tagged(new)),
+			"{old} kept playing after {new}: {seen:?}"
+		);
+	}
+}
+
+/// An element, what its pads saw, and at most one run or session feeding them.
+struct Rig {
+	element: super::super::MoqSrc,
+	recorder: Recorder,
+	pads: Pads,
+	origin: moq_net::origin::Producer,
+	max_delay: Duration,
+	running: Option<(watch::Sender<bool>, tokio::task::JoinHandle<anyhow::Result<()>>)>,
+	_pad_ids: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Rig {
+	fn new() -> Self {
+		Self::tagging(|buffer| buffer.map_readable().unwrap()[0])
+	}
+
+	fn tagging(tag: fn(&gst::BufferRef) -> u8) -> Self {
+		let _pad_ids = pad_ids();
+		let element = element();
+		Self {
+			recorder: Recorder::attach(&element, tag),
+			element,
+			pads: Pads::default(),
+			origin: origin(),
+			max_delay: DEFAULT_MAX_DELAY,
+			running: None,
+			_pad_ids,
+		}
+	}
+
+	fn session(&self, shutdown: watch::Receiver<bool>) -> Session {
+		Session {
+			max_delay: self.max_delay,
+			element: self.element.downgrade(),
+			pads: self.pads.clone(),
+			shutdown,
+		}
+	}
+
+	fn spawn<F>(&mut self, run: impl FnOnce(Session, watch::Receiver<bool>) -> F)
+	where
+		F: Future<Output = anyhow::Result<()>> + Send + 'static,
+	{
+		let (shutdown, stopping) = watch::channel(false);
+		let running = super::RUNTIME.spawn(run(self.session(stopping.clone()), stopping));
+		self.running = Some((shutdown, running));
+	}
+
+	/// Follow `broadcast`'s catalog as one run of a session would.
+	fn play(&mut self, broadcast: &moq_net::broadcast::Producer) {
+		let source = moq_mux::Source::new(self.origin.consume(), broadcast.consume());
+		self.spawn(|session, mut cancel| async move {
+			session.follow_catalog(source, Default::default(), &mut cancel).await
+		});
+	}
+
+	/// Follow `path` on the rig's origin, in place of a relay's.
+	fn follow(&mut self, path: &'static str) {
+		let origin = self.origin.consume();
+		self.spawn(|session, _| async move { session.follow_path(&origin, path, std::future::pending()).await });
+	}
+
+	/// The run ends on its own, returning what it did.
+	fn ended(&mut self) -> anyhow::Result<()> {
+		let (_shutdown, task) = self.running.take().expect("nothing is running");
+		block_on("the run never ended", task).unwrap()
+	}
+
+	fn stop(&mut self) {
+		let (shutdown, _) = self.running.as_ref().expect("nothing is running");
+		let _ = shutdown.send(true);
+		self.ended().unwrap();
+	}
+
+	/// Block until the video reader handed its pad back, having pushed its whole track.
+	fn settled(&self) {
+		block_on("the reader kept its pad", self.pads.settled(&rendition()));
+	}
+
+	/// A reader of `publisher`'s video for `session`, as its follower starts one.
+	fn reader(
+		&self,
+		publisher: &Publisher,
+		session: Session,
+		stop: watch::Receiver<bool>,
+		cancel: watch::Receiver<bool>,
+	) -> super::Reader {
+		let identity = publisher.broadcast.consume();
+		super::Reader {
+			playback: super::Playback {
+				session,
+				broadcast: identity.clone(),
+				timelines: Arc::default(),
+				stop,
+			},
+			rendition: rendition(),
+			shape: shape(Duration::ZERO),
+			identity,
+			attached: super::Attached { serial: 1, start: 1 },
+			timeline: Arc::default(),
+			finished: super::Finished::default(),
+			live: Arc::default(),
+			cancel,
+		}
+	}
+
+	/// `publisher`'s catalog changes as `edit` says, and the run acted on it. The catalog consumer
+	/// only yields the newest snapshot, so the same update lists another audio rendition: its pad
+	/// appears only after the rest was reconciled.
+	fn edit(&self, publisher: &mut Publisher, edit: impl FnOnce(&mut moq_mux::catalog::hang::Catalog)) {
+		let audio = |seen: &[Seen]| {
+			let added = |seen: &&Seen| matches!(seen, Seen::Pad(pad) if pad.starts_with("audio_"));
+			seen.iter().filter(added).count()
+		};
+		let before = audio(&self.recorder.seen());
+		// A kept pad would not be added again, so every update takes a name of its own.
+		static MARKS: AtomicUsize = AtomicUsize::new(0);
+		let mark = format!("mark-{}", MARKS.fetch_add(1, Ordering::Relaxed));
+		let track = publisher.track(&mark);
+		publisher.edit(|catalog| {
+			edit(catalog);
+			catalog.audio.renditions.insert(mark, audio_rendition());
+		});
+		self.recorder.wait("the catalog update never applied", |seen| {
+			(audio(seen) > before).then_some(())
+		});
+		publisher.marks.push(track);
+	}
+}
+
+/// A broadcast with one video rendition, and what feeds it.
+struct Publisher {
+	route: Option<moq_net::origin::Route>,
+	broadcast: moq_net::broadcast::Producer,
+	catalog: moq_mux::catalog::Producer,
+	/// Taken by [`Self::finish_video`] or an abort.
+	video: Option<Media>,
+	/// The tracks kept served since they finished.
+	finished: Vec<moq_mux::container::Finished<Wire>>,
+	/// The tracks [`Rig::edit`] listed.
+	marks: Vec<Media>,
+	/// What frames are stamped from: the system clock, or the test clock [`rendered`] moves it to.
+	clock: gst::Clock,
+	/// The `clock` time of timestamp zero.
+	start: gst::ClockTime,
+}
+
+impl Publisher {
+	/// Publish at `room` on `origin` under a fresh identity.
+	fn new(origin: &moq_net::origin::Producer) -> Self {
+		Self::routed(origin, "room", video_rendition())
+	}
+
+	/// The `cam` broadcast a rendition of `room` references as `./cam`.
+	fn sibling(origin: &moq_net::origin::Producer) -> Self {
+		Self::routed(origin, "cam", video_rendition())
+	}
+
+	/// A `room` whose video rendition references the `cam` sibling.
+	fn referencing(origin: &moq_net::origin::Producer) -> Self {
+		let mut config = video_rendition();
+		config.broadcast = Some(moq_net::path::Relative::new("./cam").unwrap());
+		Self::routed(origin, "room", config)
+	}
+
+	/// Announce `path` once its catalog is built.
+	fn routed(origin: &moq_net::origin::Producer, path: &str, config: VideoConfig) -> Self {
+		let route = origin.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
+		Self::announced(route, config)
+	}
+
+	fn announced(route: moq_net::origin::Route, config: VideoConfig) -> Self {
+		let mut publisher = Self::build(route.broadcast().clone(), config);
+		route.announce().unwrap();
+		publisher.route = Some(route);
+		publisher
+	}
+
+	/// A broadcast on no origin.
+	fn local() -> Self {
+		Self::build(moq_net::broadcast::Info::new().produce(), video_rendition())
+	}
+
+	fn build(mut broadcast: moq_net::broadcast::Producer, config: VideoConfig) -> Self {
+		gst::init().unwrap();
+		let clock = gst::SystemClock::obtain();
+		let catalog = crate::test::catalog(&mut broadcast);
+		let mut publisher = Self {
+			route: None,
+			broadcast,
+			catalog,
+			video: None,
+			finished: Vec::new(),
+			marks: Vec::new(),
+			start: clock.time(),
+			clock,
+		};
+		publisher.video = Some(publisher.track("video"));
+		publisher.edit(|catalog| {
+			catalog.video.renditions.insert("video".into(), config);
+		});
+		publisher
+	}
+
+	fn track(&self, name: &str) -> Media {
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+		Media::new(self.broadcast.create_track(name, info).unwrap(), legacy())
+	}
+
+	fn edit<T>(&mut self, edit: impl FnOnce(&mut moq_mux::catalog::hang::Catalog) -> T) -> T {
+		edit(&mut self.catalog.modify(None).unwrap())
+	}
+
+	/// Edit the video rendition.
+	fn configure(&mut self, edit: impl FnOnce(&mut VideoConfig)) {
+		self.edit(|catalog| edit(catalog.video.renditions.get_mut("video").unwrap()));
+	}
+
+	/// Write a keyframe whose every byte is `tag`, stamped with the time since publishing so a
+	/// synced sink renders it on time, and return that timestamp.
+	fn write(&mut self, tag: u8) -> gst::ClockTime {
+		let frame = self.frame(tag);
+		let pts = gst::ClockTime::from_useconds(frame.timestamp.as_micros().unwrap() as u64);
+		self.video.as_mut().unwrap().write(frame).unwrap();
+		pts
+	}
+
+	/// The keyframe [`Self::write`] writes for `tag`.
+	fn frame(&self, tag: u8) -> moq_mux::container::Frame {
+		let elapsed = (self.clock.time() - self.start).useconds();
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(elapsed).unwrap(),
+			bytes::Bytes::from(vec![tag; 64]),
+		)
+		.with_keyframe(true)
+	}
+
+	/// Stamp later frames from `clock`, starting over at zero, unless they already are.
+	fn follow(&mut self, clock: &gst::Clock) {
+		if self.clock != *clock {
+			self.clock = clock.clone();
+			self.start = clock.time();
+		}
+	}
+
+	/// Move the timestamps of later frames `by` ahead.
+	fn skip(&mut self, by: Duration) {
+		self.start = self.start.saturating_sub(by.try_into().unwrap());
+	}
+
+	/// Finish the video track, keeping it served.
+	fn finish_video(&mut self) {
+		let video = self.video.take().unwrap();
+		self.finished.push(video.finish().unwrap());
+	}
+
+	/// Finish the catalog and every track it lists.
+	fn finish(&mut self) {
+		if self.video.is_some() {
+			self.finish_video();
+		}
+		for mark in self.marks.drain(..) {
+			self.finished.push(mark.finish().unwrap());
+		}
+		self.catalog.finish().unwrap();
+	}
+
+	/// Block until the video track reads to its end, as a reader reading it does.
+	fn await_finished(&self) {
+		let broadcast = self.broadcast.consume();
+		block_on("the track never finished", async {
+			let subscriber = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+			let mut track = moq_mux::container::Consumer::new(subscriber, legacy());
+			while track.read().await.unwrap().is_some() {}
+		});
+	}
+
+	fn withdraw(&self) {
+		self.route.as_ref().unwrap().withdraw();
+	}
+
+	fn announce(&self) {
+		self.route.as_ref().unwrap().announce().unwrap();
+	}
+}
+
+/// The announcements covering one path, since before anything a test does next.
+struct Announced(moq_net::origin::Routes);
+
+impl Announced {
+	fn new(origin: &moq_net::origin::Producer, path: &str) -> Self {
+		let prefix = moq_net::Prefixes::from(moq_net::Prefix::try_from(path).unwrap());
+		Self(origin.consume().scope("", &prefix).unwrap().routes())
+	}
+
+	/// Block until the path reports `kind`.
+	fn wait(&mut self, kind: RouteKind) {
+		block_on("the announcement never arrived", async {
+			while self.0.next().await.expect("the origin closed").kind != kind {}
+		});
+	}
+}
+
+/// Block until a consumer asks the broadcast for a track, returning the request unanswered so
+/// its subscriber stays parked.
+fn requested(dynamic: &mut moq_net::broadcast::Requests) -> moq_net::track::Request {
+	block_on("no track was ever requested", dynamic.requested_track()).expect("broadcast closed")
+}
+
+/// Block until nothing subscribes to what `demand` follows.
+fn unwanted(mut demand: moq_net::track::Demand) {
+	block_on("the subscription was never dropped", async {
+		while demand.wanted_changed().await.expect("the track is still open") {}
+	});
 }
 
 /// A refusal or malformed input fails the session, wherever it was judged. A session ending,
@@ -138,21 +639,12 @@ fn disabled_renditions_leave_the_plan() {
 	assert!(received.borrow().disabled.contains(&audio));
 }
 
-fn video_rendition() -> VideoConfig {
-	let mut config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0x00,
-		level: 0x1f,
-		in_band: false,
-	});
-	config.container = Container::Legacy;
-	config
-}
-
-fn audio_rendition() -> AudioConfig {
-	let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
-	config.container = Container::Legacy;
-	config
+/// A changed warmup alone is the same shape, so it never restarts the reader playing the
+/// rendition, while the shape a plan carries holds the new value for the next reader.
+#[test]
+fn a_warmup_is_not_part_of_the_shape() {
+	gst::init().unwrap();
+	assert!(shape(Duration::from_millis(300)) == shape(Duration::from_millis(600)));
 }
 
 /// Real wire consumers and source pads, with each write acknowledged by a pad probe.
@@ -162,7 +654,7 @@ fn audio_and_video_share_a_run_timeline_across_scales_and_restarts() {
 	let _pad_ids = pad_ids();
 	let element = element();
 	let pads = Pads::default();
-	let (tx, rx) = std::sync::mpsc::channel();
+	let (tx, rx) = mpsc::channel();
 	element.connect_pad_added(move |_, pad| {
 		let name = pad.name().to_string();
 		let tx = tx.clone();
@@ -293,227 +785,79 @@ fn audio_and_video_share_a_run_timeline_across_scales_and_restarts() {
 	}
 }
 
-/// The element's pads of one kind. Matched by prefix because the `%u` suffix comes from a
-/// process-global counter, so a pad's number depends on what else the test binary has run.
-fn pads(element: &super::super::MoqSrc, kind: &str) -> Vec<gst::Pad> {
-	element
-		.pads()
-		.into_iter()
-		.filter(|pad| pad.name().starts_with(kind))
-		.collect()
-}
-
-/// Block until a consumer asks the broadcast for a track, returning the request unanswered so
-/// its subscriber stays parked. Bounded so a session that never subscribes fails the test.
-fn await_request(dynamic: &mut moq_net::broadcast::Requests) -> moq_net::track::Request {
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), dynamic.requested_track()).await })
-		.expect("no track was ever requested")
-		.expect("broadcast closed")
-}
-
-/// Poll for a pad rather than sleeping a fixed beat: the readers run on another runtime, so
-/// the only ordering we have is "eventually". Fails the test if it never shows up.
-fn await_pad(element: &super::super::MoqSrc, kind: &str) -> gst::Pad {
-	for _ in 0..100 {
-		if let Some(pad) = pads(element, kind).into_iter().next() {
-			return pad;
-		}
-		block(Duration::from_millis(50));
-	}
-	panic!("no {kind} pad ever appeared");
-}
-
 #[test]
 fn rendition_subscribes_on_its_referenced_broadcast() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let origin = origin();
-	let catalog_broadcast = origin
-		.route("room/catalog", moq_net::origin::RouteOptions::hidden())
-		.unwrap();
-	let mut local = catalog_broadcast.broadcast().requests();
-	let left = origin
-		.route("room/left", moq_net::origin::RouteOptions::hidden())
-		.unwrap();
-	let mut remote = left.broadcast().requests();
-	let right = origin
-		.route("room/right", moq_net::origin::RouteOptions::hidden())
-		.unwrap();
-	let mut replacement = right.broadcast().requests();
-	let mut catalog = crate::test::catalog(&mut catalog_broadcast.broadcast().clone());
-	let mut config = video_rendition();
-	config.broadcast = Some(moq_net::path::Relative::new("./left").unwrap());
-	config.track = Some("encoded".into());
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert("view".into(), config);
-	catalog_broadcast.announce().unwrap();
-	left.announce().unwrap();
-	right.announce().unwrap();
-	let (stopping, shutdown) = watch::channel(false);
-	let consumer = origin.consume();
-	let weak = element.downgrade();
-	let following = super::RUNTIME.spawn(async move {
-		Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-			.follow_path(&consumer, "room/catalog", std::future::pending())
-			.await
+	let mut rig = Rig::new();
+	let [room, left, right] = ["room", "left", "right"].map(|name| {
+		let options = moq_net::origin::RouteOptions::hidden();
+		rig.origin.route(name, options).unwrap()
 	});
-	let (path, request) = super::RUNTIME.block_on(async {
+	let [mut local, mut remote, mut replacement] = [&room, &left, &right].map(|route| route.broadcast().requests());
+	let mut catalog = crate::test::catalog(&mut room.broadcast().clone());
+	let mut reference = |path: &str| {
+		let mut config = video_rendition();
+		config.broadcast = Some(moq_net::path::Relative::new(path).unwrap());
+		config.track = Some("encoded".into());
+		let mut guard = catalog.modify(None).unwrap();
+		guard.video.renditions.insert("view".into(), config);
+	};
+	reference("./left");
+	for route in [&room, &left, &right] {
+		route.announce().unwrap();
+	}
+	rig.follow("room");
+	let (path, request) = block_on("no track was ever requested", async {
 		tokio::select! {
-			request = local.requested_track() => ("catalog", request.unwrap()),
+			request = local.requested_track() => ("room", request.unwrap()),
 			request = remote.requested_track() => ("left", request.unwrap()),
 		}
 	});
-	if path != "left" {
-		stopping.send(true).unwrap();
-		super::RUNTIME.block_on(following).unwrap().unwrap();
-		panic!("the rendition was requested on the catalog's broadcast");
-	}
-	assert_eq!(request.name(), "encoded");
+	assert_eq!((path, request.name()), ("left", "encoded"));
 	// The ID and wire track stay the same; only its broadcast changes.
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut("view")
-		.unwrap()
-		.broadcast = Some(moq_net::path::Relative::new("./right").unwrap());
-	let next = super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), replacement.requested_track()).await });
-	stopping.send(true).unwrap();
-	super::RUNTIME.block_on(following).unwrap().unwrap();
-	assert_eq!(
-		next.expect("the broadcast change did not replace its reader")
-			.unwrap()
-			.name(),
-		"encoded"
-	);
+	reference("./right");
+	assert_eq!(requested(&mut replacement).name(), "encoded");
+	rig.stop();
 }
 
 /// A catalog can name a rendition its publisher never serves: the browser announces audio a
 /// beat before its video encoder configures, and a subscription only resolves once the track
-/// info arrives. Such a rendition must not hold up the ones that do arrive, nor the catalog
-/// updates that announce them.
+/// info arrives. Such a rendition, whether it parks or is refused by name, must not hold up the
+/// ones that do arrive, nor the catalog updates that announce them. Nor may it claim their pad
+/// name: pipelines link `moqsrc`'s pads by name, so the first video rendition that actually
+/// arrives has to be `video_0`, or `s.video_0 ! ...` never links.
 #[test]
-fn a_rendition_nobody_serves_does_not_block_the_others() {
-	let _pad_ids = pad_ids();
-	let element = element();
+fn an_unserved_rendition_does_not_hold_up_the_others() {
+	for refused in [false, true] {
+		let mut rig = Rig::new();
+		let first = NEXT_VIDEO_PAD_ID.load(Ordering::Relaxed);
+		let mut publisher = Publisher::local();
+		// A live handler is what makes an unserved name park rather than resolve `NotFound`,
+		// which is how it behaves over the wire: the publisher just never answers.
+		let _parked = (!refused).then(|| publisher.broadcast.requests());
+		publisher.configure(|config| config.track = Some("stalled".into()));
+		rig.play(&publisher.broadcast);
+		rig.edit(&mut publisher, |_| {});
 
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	// A live handler is what makes an unserved name park rather than resolve `NotFound`,
-	// which is how it behaves over the wire: the publisher just never answers.
-	let mut dynamic = broadcast.requests();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-
-	// First update announces audio only, and no producer ever answers for it.
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
+		rig.edit(&mut publisher, |catalog| {
+			catalog.video.renditions.insert("served".into(), {
+				let mut config = video_rendition();
+				config.track = Some("video".into());
+				config
+			});
+		});
+		assert_eq!(rig.recorder.written(&mut publisher, 1), format!("video_{first}"));
+		rig.stop();
+		rig.recorder.assert_one_pad_held();
 	}
-
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	// Wait for the audio subscription before announcing video, and hold the request
-	// unanswered. A catalog consumer skips to the newest snapshot, so without this the
-	// session could read one update carrying both renditions, and then whether it reached
-	// video before parking on audio would come down to `plan.add` ordering.
-	let pending = await_request(&mut dynamic);
-	assert_eq!(pending.name(), "audio");
-
-	// Second update adds video, backed by a real track so its subscription resolves.
-	let _video = broadcast.create_track("video", None).unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-	}
-
-	await_pad(&element, "video_");
-	assert!(pads(&element, "audio_").is_empty(), "the unserved rendition got a pad");
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
 }
 
-/// The same isolation for a rendition the broadcast refuses by name (no handler will ever
-/// serve it) rather than one that merely never answers.
-#[test]
-fn a_refused_rendition_does_not_end_the_session() {
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-
-	// Both renditions in one snapshot, so the result can't hinge on which update the
-	// session read: with no handler alive, `audio` resolves `NotFound` rather than parking,
-	// and whichever order `plan.add` visits them in, `video` still has to reach a pad and
-	// the session still has to end cleanly.
-	let _video = broadcast.create_track("video", None).unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-	}
-
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	await_pad(&element, "video_");
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
-}
-
-#[test]
-fn a_rendition_subscribes_with_the_session_max_delay() {
-	let element = element();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut dynamic = broadcast.requests();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-	catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-
-	let max_delay = Duration::from_secs(5);
-	let (shutdown, mut cancelled) = watch::channel(false);
-	let weak = element.downgrade();
-	let source = moq_mux::Source::new(origin().consume(), broadcast.consume());
-	let session = super::RUNTIME.spawn(async move {
-		let stopping = cancelled.clone();
-		Session::new(weak, stopping, max_delay)
-			.follow_catalog(source, Default::default(), &mut cancelled)
-			.await
-	});
-
-	let request = await_request(&mut dynamic);
-	// No min: the join reaches back as far as the max delay keeps.
-	assert_eq!(
-		request.subscription().unwrap().ranges,
-		[moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: Some(max_delay),
-			max: Some(max_delay),
-		})
-		.with_order(moq_net::track::Order::Ascending)]
-	);
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
-}
-
-/// An audio rendition's catalog warmup widens its subscription past the session max delay, so
+/// A join reaches back as far as the max delay keeps, plus an audio rendition's catalog warmup, so
 /// the publisher keeps the media its decoder needs before the start.
 #[test]
-fn a_rendition_subscribes_with_its_catalog_warmup() {
+fn a_rendition_subscribes_with_the_max_delay_and_its_warmup() {
 	let warmup = Duration::from_millis(300);
-	let element = element();
+	let mut rig = Rig::new();
+	rig.max_delay = Duration::from_secs(5);
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut dynamic = broadcast.requests();
 	let mut catalog = crate::test::catalog(&mut broadcast);
@@ -521,47 +865,29 @@ fn a_rendition_subscribes_with_its_catalog_warmup() {
 		let mut guard = catalog.modify(None).unwrap();
 		let mut audio = audio_rendition();
 		audio.warmup = Some(warmup);
-		guard.audio.renditions = BTreeMap::from([("media".to_string(), audio)]);
+		guard.audio.renditions.insert("audio".into(), audio);
+		guard.video.renditions.insert("video".into(), video_rendition());
 	}
-
-	let max_delay = Duration::from_secs(5);
-	let (shutdown, mut cancelled) = watch::channel(false);
-	let weak = element.downgrade();
-	let source = moq_mux::Source::new(origin().consume(), broadcast.consume());
-	let session = super::RUNTIME.spawn(async move {
-		let stopping = cancelled.clone();
-		Session::new(weak, stopping, max_delay)
-			.follow_catalog(source, Default::default(), &mut cancelled)
-			.await
+	rig.play(&broadcast);
+	let subscribed = [(); 2].map(|_| {
+		let request = requested(&mut dynamic);
+		let ranges = request.subscription().unwrap().ranges.to_vec();
+		(request.name().to_string(), ranges)
 	});
-
-	let request = await_request(&mut dynamic);
-	assert_eq!(
-		request.subscription().unwrap().ranges,
-		[moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: Some(max_delay + warmup),
-			max: Some(max_delay + warmup),
-		})
-		.with_order(moq_net::track::Order::Ascending)]
-	);
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
-}
-
-/// A changed warmup alone is the same shape, so it never restarts the reader playing the
-/// rendition, while the shape a plan carries holds the new value for the next reader.
-#[test]
-fn a_warmup_is_not_part_of_the_shape() {
-	gst::init().unwrap();
-	let shape = |warmup| super::Shape {
-		caps: gst::Caps::new_empty_simple("audio/x-opus"),
-		container: Container::Legacy,
-		track: "audio".into(),
-		broadcast: None,
-		warmup,
+	let live = |max| {
+		vec![moq_net::track::Range::from(moq_net::track::Start::Live {
+			min: None,
+			max: Some(max),
+		})]
 	};
-	assert!(shape(Duration::from_millis(300)) == shape(Duration::from_millis(600)));
+	assert_eq!(
+		BTreeMap::from(subscribed),
+		BTreeMap::from([
+			("audio".to_string(), live(rig.max_delay + warmup)),
+			("video".to_string(), live(rig.max_delay)),
+		])
+	);
+	rig.stop();
 }
 
 /// A rendition delisted while its reader is still subscribing ends that reader, and answering
@@ -569,118 +895,58 @@ fn a_warmup_is_not_part_of_the_shape() {
 /// anew, since the reader that left is no longer the rendition's.
 #[test]
 fn a_rendition_delisted_while_subscribing_takes_no_pad_until_relisted() {
-	let _pad_ids = pad_ids();
-	let element = element();
-
+	let mut rig = Rig::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut dynamic = broadcast.requests();
 	let mut catalog = crate::test::catalog(&mut broadcast);
-
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
-	}
-
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	// Hold the subscription pending, then drop the rendition from the catalog so its reader
-	// is cancelled while it is still waiting.
-	let request = await_request(&mut dynamic);
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions.clear();
-	}
-
-	// A cancelled reader returns out of its subscribe, dropping the only consumer this request
-	// has: that edge says the session reconciled the removal, which a fixed beat can only
-	// guess at. Answering before it lands is a reader that legitimately goes live, so the
-	// wait is what the assertion below is about.
-	let mut demand = request.demand();
-	let unwanted = async {
-		while demand.wanted_changed().await? {}
-		moq_net::Result::Ok(())
+	let mut list = |listed: bool| {
+		let renditions = listed.then(|| ("stalled".to_string(), video_rendition()));
+		catalog.modify(None).unwrap().video.renditions = renditions.into_iter().collect();
 	};
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), unwanted).await })
-		.expect("the cancelled reader never dropped its subscription")
-		.expect("the pending request is still open");
+	list(true);
+	rig.play(&broadcast);
+
+	// Hold the subscription pending, then delist it. The cancelled reader returns out of its
+	// subscribe, dropping the only consumer this request has: that edge says the session
+	// reconciled the removal.
+	let request = requested(&mut dynamic);
+	list(false);
+	unwanted(request.demand());
 
 	// Only now answer it. The reader is gone, so no later scheduling can produce a pad.
 	let _serving = request.accept(moq_net::track::Info::default());
-	assert!(
-		pads(&element, "video_").is_empty(),
-		"a cancelled reader still took a pad"
-	);
+	assert_eq!(rig.recorder.seen(), [], "a cancelled reader still took a pad");
 
-	catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
-	await_pad(&element, "video_");
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
+	list(true);
+	rig.recorder.pad("video_");
+	rig.stop();
 }
 
-/// A publisher can name its tracks and then finish the catalog, which reaches the session as
-/// a snapshot immediately followed by the track closing. The renditions that snapshot named
-/// still have to stream: "hasn't taken a pad yet" says nothing about whether a subscription
-/// is about to resolve, so a closing catalog must not be read as a reason to drop them.
+/// A publisher can name its tracks and then finish the catalog, which reaches the session as a
+/// snapshot immediately followed by the track closing. What that snapshot named still has to
+/// stream, whether it is the first one or adds to what plays already: a closing catalog must not
+/// be read as a reason to drop a subscription that has yet to resolve.
 #[test]
 fn a_closing_catalog_keeps_the_renditions_it_named() {
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-
-	let _video = broadcast.create_track("video", None).unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
+	for playing in [false, true] {
+		let mut rig = Rig::new();
+		let mut publisher = Publisher::local();
+		if playing {
+			rig.play(&publisher.broadcast);
+			rig.recorder.written(&mut publisher, 1);
+		}
+		let _audio = publisher.track("audio");
+		publisher.edit(|catalog| {
+			catalog.audio.renditions.insert("audio".into(), audio_rendition());
+		});
+		publisher.catalog.finish().unwrap();
+		if !playing {
+			rig.play(&publisher.broadcast);
+		}
+		rig.recorder.pad("audio_");
+		rig.recorder.written(&mut publisher, 2);
+		rig.stop();
 	}
-	catalog.finish().unwrap();
-
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	await_pad(&element, "video_");
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
-}
-
-/// A rendition the catalog's final snapshot adds plays, even when the snapshot and the close
-/// reach the follower together.
-#[test]
-fn a_closing_catalog_plays_the_rendition_its_final_snapshot_adds() {
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-	let _video = broadcast.create_track("video", None).unwrap();
-	let _audio = broadcast.create_track("audio", None).unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-	}
-
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let session = run(broadcast.consume(), element.downgrade(), shutdown_rx);
-	await_pad(&element, "video_");
-
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-	catalog.finish().unwrap();
-	await_pad(&element, "audio_");
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
 }
 
 /// The flip side of the test above: a rendition the publisher reserved and never served is
@@ -690,55 +956,20 @@ fn a_closing_catalog_plays_the_rendition_its_final_snapshot_adds() {
 /// broadcast is offline, not retired.
 #[test]
 fn a_rendition_nobody_served_ends_with_the_broadcast() {
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-
-	// One rendition that streams, and one reserved by name that nobody ever accepts.
-	let video = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let _reserved = broadcast.reserve_track("audio").unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	// Watch for the EOS on the served rendition, before anything can end its track.
-	let pad = await_pad(&element, "video_");
-	let eos = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let seen = eos.clone();
-	pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-		if let Some(gst::PadProbeData::Event(event)) = &info.data
-			&& event.type_() == gst::EventType::Eos
-		{
-			seen.store(true, Ordering::Relaxed);
-		}
-		gst::PadProbeReturn::Ok
+	let mut rig = Rig::new();
+	let mut publisher = Publisher::local();
+	let _reserved = publisher.broadcast.reserve_track("audio").unwrap();
+	publisher.edit(|catalog| {
+		catalog.audio.renditions.insert("audio".into(), audio_rendition());
 	});
+	rig.play(&publisher.broadcast);
+	rig.recorder.pad("video_");
 
-	// End the served rendition and the broadcast, which answers for the reserved one.
-	catalog.finish().unwrap();
-	let _video = video.finish().unwrap();
-	broadcast.close();
-
-	// No shutdown is sent: the run has to end on the media draining alone.
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), session).await })
-		.expect("the run outlived the renditions it was serving")
-		.unwrap()
-		.unwrap();
-	assert!(!eos.load(Ordering::Relaxed), "an ended broadcast sent EOS");
-	assert!(pad.parent().is_some(), "an ended broadcast dropped its pad");
-	drop(shutdown);
+	publisher.finish();
+	publisher.broadcast.close();
+	rig.ended().unwrap();
+	rig.recorder.assert_one_pad_held();
+	assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Removed(_))), 0);
 }
 
 /// A publisher that ends one rendition finishes its track and retires it from the catalog,
@@ -751,141 +982,32 @@ fn a_rendition_nobody_served_ends_with_the_broadcast() {
 /// rendition drains, which must leave it draining.
 #[test]
 fn a_retired_rendition_drains_to_eos() {
-	const HEAD: u64 = 3;
-	const TAIL: u64 = 2;
-
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-	let video = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let _audio = broadcast
-		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-		.unwrap();
-	let _audio2 = broadcast
-		.create_track("audio2", hang::container::track_info(hang::catalog::PRIORITY.audio))
-		.unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
+	let mut rig = Rig::new();
+	let mut publisher = Publisher::local();
+	rig.play(&publisher.broadcast);
+	let pad = rig.recorder.written(&mut publisher, 1);
+	// The catalog and the broadcast stay open, so nothing else can end the reader.
+	rig.edit(&mut publisher, |catalog| catalog.video.renditions.clear());
+	rig.edit(&mut publisher, |_| {});
+	// The tail continues the group the reader is in.
+	for tag in [2, 3] {
+		let delta = publisher.frame(tag).with_keyframe(false);
+		publisher.video.as_mut().unwrap().write(delta).unwrap();
+		rig.recorder.await_seen(Seen::Buffer(pad.clone(), tag));
 	}
+	publisher.finish_video();
+	rig.recorder.await_seen(Seen::Removed(pad.clone()));
+	rig.stop();
 
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	// Count what reaches the pad. The pad has no peer, so the probe swallows each buffer, which
-	// reports the push as OK.
-	let pad = await_pad(&element, "video_");
-	let buffers = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-	let eos = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let (counted, seen) = (buffers.clone(), eos.clone());
-	pad.add_probe(
-		gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
-		move |_, info| match &info.data {
-			Some(gst::PadProbeData::Buffer(_)) => {
-				counted.fetch_add(1, Ordering::Relaxed);
-				gst::PadProbeReturn::Drop
-			}
-			Some(gst::PadProbeData::Event(event)) if event.type_() == gst::EventType::Eos => {
-				seen.store(true, Ordering::Relaxed);
-				gst::PadProbeReturn::Ok
-			}
-			_ => gst::PadProbeReturn::Ok,
-		},
-	);
-
-	let mut producer = moq_mux::container::Producer::new(
-		video,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	);
-	let mut write = |i: u64| {
-		producer
-			.write(
-				moq_mux::container::Frame::new(
-					moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					bytes::Bytes::from(vec![i as u8; 64]),
-				)
-				.with_keyframe(i == 0),
-			)
-			.unwrap();
-	};
-
-	// The head of the track arrives and is delivered.
-	for i in 0..HEAD {
-		write(i);
-	}
-	for _ in 0..100 {
-		if buffers.load(Ordering::Relaxed) == HEAD {
-			break;
-		}
-		block(Duration::from_millis(50));
-	}
-	assert_eq!(
-		buffers.load(Ordering::Relaxed),
-		HEAD,
-		"the head of the track never arrived"
-	);
-
-	// The catalog update retiring the rendition arrives next. The catalog and the broadcast
-	// stay open, so nothing else can end the reader. The same update lists an audio rendition:
-	// its pad appearing proves the session acted on the update before the tail is written.
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions.clear();
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-	await_pad(&element, "audio_");
-
-	// A second update while the video drains, whose new audio pad proves it was acted on.
-	let (added, added_rx) = std::sync::mpsc::channel();
-	let handler = element.connect_pad_added(move |_, pad| {
-		let _ = added.send(pad.name().to_string());
+	let mut video = rig.recorder.seen();
+	video.retain(|seen| match seen {
+		Seen::Buffer(..) => true,
+		Seen::Eos(ended) => *ended == pad,
+		_ => false,
 	});
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.audio.renditions.insert("audio2".to_string(), audio_rendition());
-	}
-	while !added_rx.recv().expect("the element is alive").starts_with("audio_") {}
-	element.disconnect(handler);
-
-	// A reader the update cancelled still has to notice. It takes its pad with it when it does,
-	// so the wait is only ever served in full by one that is still reading.
-	for _ in 0..10 {
-		if pads(&element, "video_").is_empty() {
-			break;
-		}
-		block(Duration::from_millis(50));
-	}
-
-	// The tail of the track and its clean end arrive last.
-	for i in HEAD..HEAD + TAIL {
-		write(i);
-	}
-	let _finished = producer.finish().unwrap();
-
-	// The reader removes its pad on the way out, whichever way it goes.
-	for _ in 0..100 {
-		if pads(&element, "video_").is_empty() {
-			break;
-		}
-		block(Duration::from_millis(50));
-	}
-	assert!(pads(&element, "video_").is_empty(), "the reader never ended");
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
-
-	assert_eq!(
-		buffers.load(Ordering::Relaxed),
-		HEAD + TAIL,
-		"the retired rendition lost the tail of its track"
-	);
-	assert!(eos.load(Ordering::Relaxed), "the retired rendition never emitted EOS");
+	let buffers = [1, 2, 3].map(|tag| Seen::Buffer(pad.clone(), tag));
+	assert_eq!(video[..3], buffers);
+	assert_eq!(video[3..], [Seen::Eos(pad)]);
 }
 
 /// A publisher that delists a rendition without finishing its track and lists it again later
@@ -894,385 +1016,68 @@ fn a_retired_rendition_drains_to_eos() {
 /// an EOS, since the announcements say whether the broadcast comes back.
 #[test]
 fn a_relisted_rendition_keeps_its_pad() {
-	const HEAD: u64 = 3;
-	const TAIL: u64 = 2;
-
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-	let video = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let audio = broadcast
-		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-		.unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-	}
-
-	let added = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-	let count = added.clone();
-	element.connect_pad_added(move |_, pad| {
-		if pad.name().starts_with("video_") {
-			count.fetch_add(1, Ordering::Relaxed);
-		}
-	});
-
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	let pad = await_pad(&element, "video_");
-	let buffers = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-	let eos = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let (counted, seen) = (buffers.clone(), eos.clone());
-	pad.add_probe(
-		gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
-		move |_, info| match &info.data {
-			Some(gst::PadProbeData::Buffer(_)) => {
-				counted.fetch_add(1, Ordering::Relaxed);
-				gst::PadProbeReturn::Drop
-			}
-			Some(gst::PadProbeData::Event(event)) if event.type_() == gst::EventType::Eos => {
-				seen.store(true, Ordering::Relaxed);
-				gst::PadProbeReturn::Ok
-			}
-			_ => gst::PadProbeReturn::Ok,
-		},
-	);
-
-	let mut producer = moq_mux::container::Producer::new(
-		video,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	);
-	let mut write = |i: u64| {
-		producer
-			.write(
-				moq_mux::container::Frame::new(
-					moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					bytes::Bytes::from(vec![i as u8; 64]),
-				)
-				.with_keyframe(i == 0 || i == HEAD),
-			)
-			.unwrap();
-	};
-	let wait_for = |n: u64| {
-		for _ in 0..100 {
-			if buffers.load(Ordering::Relaxed) == n {
-				break;
-			}
-			block(Duration::from_millis(50));
-		}
-	};
-
-	for i in 0..HEAD {
-		write(i);
-	}
-	wait_for(HEAD);
-
-	// Delist it. The catalog consumer only yields the newest snapshot, so the same update
-	// lists an audio rendition: its pad appearing proves the session acted on the delist
-	// rather than skipping straight to the relist below.
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions.clear();
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-	await_pad(&element, "audio_");
-
-	// List it again, unchanged.
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-	}
-
-	// The same track resumes with a new group, then ends.
-	for i in HEAD..HEAD + TAIL {
-		write(i);
-	}
-	wait_for(HEAD + TAIL);
+	let mut rig = Rig::new();
+	let mut publisher = Publisher::local();
+	rig.play(&publisher.broadcast);
+	let pad = rig.recorder.written(&mut publisher, 1);
+	let listed = publisher.edit(|catalog| catalog.video.renditions.clone());
+	rig.edit(&mut publisher, |catalog| catalog.video.renditions.clear());
+	rig.edit(&mut publisher, |catalog| catalog.video.renditions = listed);
+	assert_eq!(rig.recorder.written(&mut publisher, 2), pad);
 
 	// Everything ends while listed, so the run ends on its own with the pads held.
-	let _finished = producer.finish().unwrap();
-	let _audio = audio.finish().unwrap();
-	catalog.finish().unwrap();
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), session).await })
-		.expect("the run outlived its broadcast")
-		.unwrap()
-		.unwrap();
-
-	assert_eq!(
-		added.load(Ordering::Relaxed),
-		1,
-		"the relisted rendition took a second pad"
-	);
-	assert_eq!(
-		buffers.load(Ordering::Relaxed),
-		HEAD + TAIL,
-		"the first pad lost frames"
-	);
-	assert!(!eos.load(Ordering::Relaxed), "a listed rendition's end sent EOS");
-	assert!(pad.parent().is_some(), "a listed rendition's end dropped its pad");
-	drop(shutdown);
+	publisher.finish();
+	rig.ended().unwrap();
+	rig.recorder.assert_one_pad_held();
+	assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Buffer(..))), 2);
+	assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Removed(_))), 0);
 }
 
-/// A publisher's last catalog snapshot can land after its tracks end, such as when finishing
-/// the catalog declares pending timelines. A new subscription to a finished track replays its
-/// last group, so the update must not start the rendition again, even reshaped. A new
-/// rendition over the same track still joins it on a pad of its own.
+/// A new subscription to a track that is over can replay what the pad already played: a finished
+/// one serves its last group, and so does one that failed on an identity still up, as when a relay's
+/// copy is cut off by its publisher's session closing. A later catalog update, even one reshaping
+/// the rendition, must not start it again. A new rendition over the same track still joins it on a
+/// pad of its own.
 #[test]
-fn a_finished_track_is_not_replayed_after_a_catalog_update() {
-	const FRAMES: u64 = 3;
-
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-	let video = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let audio = broadcast
-		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-		.unwrap();
-	catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-
-	// Count what reaches the first video pad once it is added. A reader adds a new pad from the
-	// signal, before it pushes anything, so every buffer and every later stream is seen.
-	let buffers = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-	let restarts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-	let (counted, restarted) = (buffers.clone(), restarts.clone());
-	let probed = std::sync::atomic::AtomicBool::new(false);
-	let (added, mut adds) = tokio::sync::mpsc::unbounded_channel();
-	element.connect_pad_added(move |_, pad| {
-		if pad.name().starts_with("video_") && !probed.swap(true, Ordering::Relaxed) {
-			let (counted, restarted) = (counted.clone(), restarted.clone());
-			pad.add_probe(
-				gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
-				move |_, info| match &info.data {
-					Some(gst::PadProbeData::Buffer(_)) => {
-						counted.fetch_add(1, Ordering::Relaxed);
-						gst::PadProbeReturn::Drop
-					}
-					Some(gst::PadProbeData::Event(event)) if event.type_() == gst::EventType::StreamStart => {
-						restarted.fetch_add(1, Ordering::Relaxed);
-						gst::PadProbeReturn::Ok
-					}
-					_ => gst::PadProbeReturn::Ok,
-				},
-			);
+fn a_track_that_is_over_is_not_replayed_after_a_catalog_update() {
+	for failed in [false, true] {
+		let mut rig = Rig::new();
+		let mut publisher = Publisher::local();
+		rig.play(&publisher.broadcast);
+		let pad = rig.recorder.written(&mut publisher, 1);
+		if failed {
+			// A drop discards what its readers have yet to take, so it waits for the frame above.
+			drop(publisher.video.take());
+			rig.settled();
+			publisher.video = Some(publisher.track("video"));
+			publisher.write(1);
+		} else {
+			publisher.finish_video();
+			rig.settled();
 		}
-		added.send(pad.name().to_string()).unwrap();
-	});
 
-	let pads = Pads::default();
-	let (_shutdown, shutdown) = watch::channel(false);
-	let (_cancel, mut cancelled) = watch::channel(false);
-	let session = {
-		let pads = pads.clone();
-		let weak = element.downgrade();
-		let source = moq_mux::Source::new(origin().consume(), broadcast.consume());
-		let session = Session {
-			max_delay: DEFAULT_MAX_DELAY,
-			element: weak,
-			pads,
-			shutdown,
-		};
-		super::RUNTIME.spawn(async move { session.follow_catalog(source, Default::default(), &mut cancelled).await })
-	};
-	let pad = super::RUNTIME.block_on(adds.recv()).unwrap();
-	assert!(pad.starts_with("video_"), "{pad} was added first");
+		rig.edit(&mut publisher, |catalog| {
+			let mut again = video_rendition();
+			again.track = Some("video".into());
+			catalog.video.renditions.insert("again".into(), again);
+			let video = catalog.video.renditions.get_mut("video").unwrap();
+			video.description = Some(bytes::Bytes::from_static(&[1]));
+		});
+		// The run ends only once every reader drains, a replaying one included.
+		publisher.finish();
+		rig.ended().unwrap();
 
-	let mut producer = moq_mux::container::Producer::new(
-		video,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	);
-	for i in 0..FRAMES {
-		producer
-			.write(
-				moq_mux::container::Frame::new(
-					moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					bytes::Bytes::from(vec![i as u8; 64]),
-				)
-				.with_keyframe(i == 0),
-			)
-			.unwrap();
+		let seen = rig.recorder.seen();
+		let started = Seen::Start(pad.clone());
+		assert!(!seen.contains(&started), "failed={failed}: {seen:?}");
+		let played = |pad: &String| rig.recorder.count(|seen| *seen == Seen::Buffer(pad.clone(), 1));
+		assert_eq!(played(&pad), 1, "failed={failed}: {seen:?}");
+		let joined = seen.iter().find_map(|seen| match seen {
+			Seen::Pad(joined) if joined.starts_with("video_") && *joined != pad => Some(joined),
+			_ => None,
+		});
+		assert_eq!(played(joined.expect("the new rendition took no pad")), 1);
 	}
-	let _finished = producer.finish().unwrap();
-
-	// The reader owns its pad until it has pushed the whole track and read its end.
-	super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
-	assert_eq!(buffers.load(Ordering::Relaxed), FRAMES, "the track never played");
-
-	// The update reshapes the finished rendition over the same track, which hands its pad to a
-	// new reader, and lists a second rendition of that track. Its audio pad proves the session
-	// acted on it.
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions.get_mut("video").unwrap().description = Some(bytes::Bytes::from_static(&[1]));
-		let mut again = video_rendition();
-		again.track = Some("video".into());
-		guard.video.renditions.insert("again".into(), again);
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-	let mut added: Vec<String> =
-		super::RUNTIME.block_on(async { vec![adds.recv().await.unwrap(), adds.recv().await.unwrap()] });
-	added.sort();
-	assert!(
-		added[0].starts_with("audio_") && added[1].starts_with("video_"),
-		"the update added {added:?}"
-	);
-
-	// The run ends only once every reader drains, a replaying one included.
-	let _audio = audio.finish().unwrap();
-	catalog.finish().unwrap();
-	super::RUNTIME.block_on(session).unwrap().unwrap();
-
-	assert_eq!(restarts.load(Ordering::Relaxed), 0, "the finished track started again");
-	assert_eq!(buffers.load(Ordering::Relaxed), FRAMES, "the finished track replayed");
-}
-
-/// A track failing on an identity still up is over there, as a finished one is, yet the
-/// identity may still hand a new subscription what the pad already played: a relay's copy cut
-/// off by its publisher's session closing keeps its cache until the identity ends. A catalog
-/// update, even one reshaping the rendition, must not start it again on that identity.
-#[test]
-fn a_failed_track_is_not_replayed_after_a_catalog_update() {
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let container = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-	let keyframe = moq_mux::container::Frame::new(
-		moq_net::Timestamp::from_micros(0).unwrap(),
-		bytes::Bytes::from(vec![0; 64]),
-	)
-	.with_keyframe(true);
-	let mut producer =
-		moq_mux::container::Producer::new(broadcast.create_track("video", info.clone()).unwrap(), container());
-	producer.write(keyframe.clone()).unwrap();
-	catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
-
-	// The probe goes on before the pad's first push, so it sees every buffer and every later
-	// stream start.
-	let restarts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-	let restarted = restarts.clone();
-	let (pushed, mut buffers) = tokio::sync::mpsc::unbounded_channel();
-	let (added, mut adds) = tokio::sync::mpsc::unbounded_channel();
-	element.connect_pad_added(move |_, pad| {
-		if pad.name().starts_with("video_") {
-			let (pushed, restarted) = (pushed.clone(), restarted.clone());
-			pad.add_probe(
-				gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
-				move |_, info| match &info.data {
-					Some(gst::PadProbeData::Buffer(_)) => {
-						let _ = pushed.send(());
-						gst::PadProbeReturn::Drop
-					}
-					Some(gst::PadProbeData::Event(event)) if event.type_() == gst::EventType::StreamStart => {
-						restarted.fetch_add(1, Ordering::Relaxed);
-						gst::PadProbeReturn::Ok
-					}
-					_ => gst::PadProbeReturn::Ok,
-				},
-			);
-		}
-		added.send(pad.name().to_string()).unwrap();
-	});
-
-	let pads = Pads::default();
-	let (_shutdown, shutdown) = watch::channel(false);
-	let (_cancel, mut cancelled) = watch::channel(false);
-	let session = {
-		let source = moq_mux::Source::new(origin().consume(), broadcast.consume());
-		let session = Session {
-			max_delay: DEFAULT_MAX_DELAY,
-			element: element.downgrade(),
-			pads: pads.clone(),
-			shutdown,
-		};
-		super::RUNTIME.spawn(async move { session.follow_catalog(source, Default::default(), &mut cancelled).await })
-	};
-	super::RUNTIME.block_on(buffers.recv()).unwrap();
-
-	// A drop discards what its readers have yet to take, so it waits for the frame above.
-	drop(producer);
-	super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
-
-	// The identity serves the track again, with the frame the pad already played.
-	let mut again = moq_mux::container::Producer::new(broadcast.create_track("video", info).unwrap(), container());
-	again.write(keyframe).unwrap();
-
-	// The update reshapes the rendition, which hands its pad to a new reader, and lists an
-	// audio one, whose pad proves the session acted on it.
-	let audio = broadcast
-		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-		.unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions.get_mut("video").unwrap().description = Some(bytes::Bytes::from_static(&[1]));
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-	super::RUNTIME.block_on(async { while !adds.recv().await.unwrap().starts_with("audio_") {} });
-
-	// The run ends only once every reader drains, a replaying one included.
-	let _finished = again.finish().unwrap();
-	let _audio = audio.finish().unwrap();
-	catalog.finish().unwrap();
-	super::RUNTIME.block_on(session).unwrap().unwrap();
-
-	assert_eq!(restarts.load(Ordering::Relaxed), 0, "the failed track started again");
-	assert!(buffers.try_recv().is_err(), "the failed track replayed");
-}
-
-/// Pipelines link `moqsrc`'s pads by name, so the first video rendition that actually
-/// arrives has to be `video_0`. A rendition announced but never served must not claim that
-/// name and leave the real one on `video_1`, where `s.video_0 ! ...` never links.
-#[test]
-fn an_unserved_rendition_does_not_claim_the_first_pad_name() {
-	let _pad_ids = pad_ids();
-	let element = element();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let _dynamic = broadcast.requests();
-	let mut catalog = crate::test::catalog(&mut broadcast);
-
-	// A video rendition nobody serves, alongside an audio one that arrives. The audio pad
-	// is the signal that this update was reconciled, so the second update below is a
-	// separate one and the stalled rendition had its chance to claim an id first.
-	let _audio = broadcast.create_track("audio", None).unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-
-	let first = NEXT_VIDEO_PAD_ID.load(Ordering::Relaxed);
-	let (shutdown, shutdown_rx) = watch::channel(false);
-	let consumer = broadcast.consume();
-	let weak = element.downgrade();
-	let session = run(consumer, weak, shutdown_rx);
-
-	await_pad(&element, "audio_");
-
-	let _video = broadcast.create_track("video", None).unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		guard.video.renditions.insert("video".to_string(), video_rendition());
-	}
-
-	let pad = await_pad(&element, "video_");
-	assert_eq!(pad.name(), format!("video_{first}"));
-
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(session).unwrap().unwrap();
 }
 
 /// Settings whose dial goes nowhere, so a stop catches it in flight.
@@ -1317,13 +1122,8 @@ fn is_closed(monitor: &moq_tokio::connection::Monitor) -> bool {
 	matches!(monitor.state().phase, moq_tokio::connection::Phase::Closed { .. })
 }
 
-fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::connection::Monitor) {
-	let session = SessionController::start(unreachable(), element.downgrade()).unwrap();
-	let monitor = session.connection.monitor();
-	(session, monitor)
-}
-
-/// A session following `room` on `origin` in place of a relay's, beside a dial for stop to end.
+/// A session following `room` on the rig's origin in place of a relay's, beside a dial for stop to
+/// end.
 fn serve(
 	element: &super::super::MoqSrc,
 	origin: &moq_net::origin::Producer,
@@ -1340,203 +1140,75 @@ fn serve(
 	(session, monitor)
 }
 
-/// An origin on the element's runtime, standing in for a relay's.
-fn origin() -> moq_net::origin::Producer {
-	let _rt = super::RUNTIME.enter();
-	moq_tokio::origin::spawn()
-}
-
-/// A broadcast with one video rendition, and what feeds it.
-struct Publisher {
-	route: Option<moq_net::origin::Route>,
-	broadcast: moq_net::broadcast::Producer,
-	catalog: moq_mux::catalog::Producer,
-	/// Taken by [`Self::finish_video`] or an abort.
-	video: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Wire>>,
-	/// The video track once [`Self::finish_video`] finished it.
-	finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
-	/// What frames are stamped from: the system clock, or the test clock [`rendered`] moves it to.
-	clock: gst::Clock,
-	/// The `clock` time of timestamp zero.
-	start: gst::ClockTime,
-}
-
-impl Publisher {
-	/// Publish at `room` on `origin` under `identity`, or a fresh one.
-	fn new(origin: &moq_net::origin::Producer, identity: Option<moq_net::Identity>, config: VideoConfig) -> Self {
-		Self::routed(origin, "room", identity, config)
-	}
-
-	/// The `cam` broadcast a rendition of `room` references as `./cam`, under `identity`, or
-	/// a fresh one.
-	fn sibling(origin: &moq_net::origin::Producer, identity: Option<moq_net::Identity>) -> Self {
-		Self::routed(origin, "cam", identity, video_rendition())
-	}
-
-	/// Announce `path` once its catalog is built.
-	fn routed(
-		origin: &moq_net::origin::Producer,
-		path: &str,
-		identity: Option<moq_net::Identity>,
-		config: VideoConfig,
-	) -> Self {
-		let options = match identity {
-			Some(identity) => moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
-			None => moq_net::origin::RouteOptions::hidden(),
-		};
-		let route = origin.route(path, options).unwrap();
-		let mut publisher = Self::build(route.broadcast().clone(), config);
-		route.announce().unwrap();
-		publisher.route = Some(route);
-		publisher
-	}
-
-	fn build(mut broadcast: moq_net::broadcast::Producer, config: VideoConfig) -> Self {
-		gst::init().unwrap();
-		let clock = gst::SystemClock::obtain();
-		let mut catalog = crate::test::catalog(&mut broadcast);
-		let video = broadcast
-			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-			.unwrap();
-		{
-			let mut guard = catalog.modify(None).unwrap();
-			guard.video.renditions = BTreeMap::from([("video".to_string(), config)]);
-		}
-		let video = moq_mux::container::Producer::new(
-			video,
-			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-		);
-		Self {
-			route: None,
-			broadcast,
-			catalog,
-			video: Some(video),
-			finished: None,
-			start: clock.time(),
-			clock,
-		}
-	}
-
-	/// Write a keyframe whose every byte is `tag`, stamped with the time since publishing so a
-	/// synced sink renders it on time, and return that timestamp.
-	fn write(&mut self, tag: u8) -> gst::ClockTime {
-		let frame = self.frame(tag);
-		let pts = gst::ClockTime::from_useconds(frame.timestamp.as_micros().unwrap() as u64);
-		self.video.as_mut().unwrap().write(frame).unwrap();
-		pts
-	}
-
-	/// Stamp later frames from `clock`, starting over at zero, unless they already are.
-	fn follow(&mut self, clock: &gst::Clock) {
-		if self.clock != *clock {
-			self.clock = clock.clone();
-			self.start = clock.time();
-		}
-	}
-
-	/// Finish the video track, keeping it served.
-	fn finish_video(&mut self) {
-		self.finished = Some(self.video.take().unwrap().finish().unwrap());
-	}
-
-	/// The keyframe [`Self::write`] writes for `tag`.
-	fn frame(&self, tag: u8) -> moq_mux::container::Frame {
-		let elapsed = (self.clock.time() - self.start).useconds();
-		moq_mux::container::Frame::new(
-			moq_net::Timestamp::from_micros(elapsed).unwrap(),
-			bytes::Bytes::from(vec![tag; 64]),
-		)
-		.with_keyframe(true)
-	}
-
-	/// Move the timestamps of later frames `by` ahead.
-	fn skip(&mut self, by: Duration) {
-		self.start = self.start.saturating_sub(by.try_into().unwrap());
-	}
-}
-
-// A dial still running once the element reached NULL would outlive the state change an application
-// waits on before it exits.
+/// A dial still running once the element reached NULL would outlive the state change an application
+/// waits on before it exits, wherever that application stops it from.
 #[test]
 fn stop_returns_after_the_connection_closes() {
-	let element = element();
-	let (session, connection) = started(&element);
-	session.stop(&element);
-	assert!(is_closed(&connection));
-}
+	let stopped = |stop: fn(SessionController, super::super::MoqSrc)| {
+		let element = element();
+		let session = SessionController::start(unreachable(), element.downgrade()).unwrap();
+		let connection = session.connection.monitor();
+		stop(session, element);
+		assert!(is_closed(&connection));
+	};
+	stopped(|session, element| session.stop(&element));
 
-/// The state change itself is what an application waits on, so it has to be the one that stops.
-#[test]
-fn paused_to_ready_returns_after_the_connection_closes() {
+	// An application driving its own executor can reach NULL from inside it, and executors refuse
+	// to nest.
+	stopped(|session, element| pollster::block_on(async { session.stop(&element) }));
+
+	// A notify or bus sync handler can stop the element from a runtime worker. With the tasks
+	// parked, their wakeups land in that worker's own LIFO slot, which no other worker can steal, so
+	// blocking the worker outright would never let them run.
+	stopped(|session, element| {
+		let metrics = super::RUNTIME.metrics();
+		// An odd count means that worker is parked.
+		while metrics.global_queue_depth() > 0
+			|| (0..metrics.num_workers()).any(|worker| metrics.worker_park_unpark_count(worker).is_multiple_of(2))
+		{
+			std::thread::yield_now();
+		}
+		let stopping = super::RUNTIME.spawn(async move { session.stop(&element) });
+		super::RUNTIME.block_on(stopping).unwrap();
+	});
+
+	// The state change itself is what an application waits on, so it has to be the one that stops.
 	let element = element();
 	element.set_property("url", "https://127.0.0.1:1");
 	element.set_property("broadcast", "test");
 	element.set_state(gst::State::Paused).expect("start the source");
-	let connection = element
-		.imp()
-		.session
-		.lock()
-		.unwrap()
-		.as_ref()
-		.unwrap()
-		.connection
-		.monitor();
+	let session = |element: &super::super::MoqSrc| {
+		let session = element.imp().session.lock().unwrap();
+		session.as_ref().unwrap().connection.monitor()
+	};
+	let connection = session(&element);
 	element.set_state(gst::State::Ready).expect("stop the source");
 	assert!(is_closed(&connection));
 }
 
-// A notify or bus sync handler can stop the element from a runtime worker. With the tasks parked,
-// their wakeups land in that worker's own LIFO slot, which no other worker can steal, so blocking
-// the worker outright would never let them run.
-#[test]
-fn stop_from_a_runtime_worker_does_not_deadlock() {
-	let element = element();
-	let (session, connection) = started(&element);
-	let metrics = super::RUNTIME.metrics();
-	// An odd count means that worker is parked.
-	while metrics.global_queue_depth() > 0
-		|| (0..metrics.num_workers()).any(|worker| metrics.worker_park_unpark_count(worker).is_multiple_of(2))
-	{
-		std::thread::yield_now();
-	}
-	let stopping = element.clone();
-	super::RUNTIME
-		.block_on(super::RUNTIME.spawn(async move { session.stop(&stopping) }))
-		.unwrap();
-	assert!(is_closed(&connection));
-}
-
-// An application driving its own executor can reach NULL from inside it, and executors refuse to nest.
-#[test]
-fn stop_inside_another_executor() {
-	let element = element();
-	let (session, connection) = started(&element);
-	futures::executor::block_on(async { session.stop(&element) });
-	assert!(is_closed(&connection));
+/// Block every buffer pushed on `pad`, reporting each as it arrives.
+fn block_pushes(pad: &gst::Pad) -> (gst::PadProbeId, mpsc::Receiver<()>) {
+	let (blocked, reached) = mpsc::channel();
+	let probe = pad.add_probe(gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER, move |_, _| {
+		let _ = blocked.send(());
+		gst::PadProbeReturn::Ok
+	});
+	(probe.unwrap(), reached)
 }
 
 /// Stop waits for every reader to remove its pad, so a reader held in a push has to be let go
 /// first, or stop never returns.
 #[test]
 fn stop_releases_a_blocked_push() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let origin = origin();
-	let mut publisher = Publisher::new(&origin, Default::default(), video_rendition());
-	let (session, connection) = serve(&element, &origin);
-
-	let pad = await_pad(&element, "video_");
-	let (blocked, reached) = std::sync::mpsc::channel();
-	pad.add_probe(gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER, move |_, _| {
-		let _ = blocked.send(());
-		gst::PadProbeReturn::Ok
-	});
+	let rig = Rig::new();
+	let mut publisher = Publisher::new(&rig.origin);
+	let (session, connection) = serve(&rig.element, &rig.origin);
+	let pad = rig.element.static_pad(&rig.recorder.pad("video_")).unwrap();
+	let (_probe, reached) = block_pushes(&pad);
 	publisher.write(0);
-	reached
-		.recv_timeout(Duration::from_secs(10))
-		.expect("the frame never reached the pad");
+	reached.recv_timeout(WAIT).expect("the frame never reached the pad");
 
-	session.stop(&element);
+	session.stop(&rig.element);
 	assert!(pad.parent().is_none(), "the pad outlived stop");
 	assert!(is_closed(&connection));
 }
@@ -1545,54 +1217,23 @@ fn stop_releases_a_blocked_push() {
 /// with its cancel still on the way. A push on that pad must not block stop either.
 #[test]
 fn a_pad_added_after_stop_flushed_does_not_block() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let mut publisher = Publisher::new(&origin(), Default::default(), video_rendition());
-	element.connect_pad_added(|_, pad| {
-		pad.add_probe(gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER, |_, _| {
-			gst::PadProbeReturn::Ok
-		});
+	let rig = Rig::new();
+	let mut publisher = Publisher::local();
+	rig.element.connect_pad_added(|_, pad| {
+		block_pushes(pad);
 	});
 	publisher.write(0);
 
-	let rendition = (TrackKind::Video, "video".to_string());
 	let (_cancel, cancel) = watch::channel(false);
 	let (_shutdown, shutdown) = watch::channel(true);
 	let (_stop, stop) = watch::channel(false);
-	let pads = Pads::default();
-	pads.list(HashSet::from([rendition.clone()]), &HashSet::new(), &cancel);
-	let identity = publisher.broadcast.consume();
-	let reader = super::Reader {
-		playback: super::Playback {
-			session: Session {
-				max_delay: DEFAULT_MAX_DELAY,
-				element: element.downgrade(),
-				pads,
-				shutdown,
-			},
-			broadcast: identity.clone(),
-			timelines: Arc::default(),
-			stop,
-		},
-		rendition,
-		shape: super::Shape {
-			caps: gst::Caps::new_empty_simple("video/x-h264"),
-			container: Container::Legacy,
-			track: "video".into(),
-			broadcast: None,
-			warmup: Duration::ZERO,
-		},
-		identity,
-		attached: super::Attached { serial: 1, start: 1 },
-		timeline: Arc::default(),
-		finished: super::Finished::default(),
-		live: Arc::default(),
-		cancel,
-	};
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), super::RUNTIME.spawn(reader.run())).await })
-		.expect("a push on a pad added after the flush blocked")
-		.unwrap();
+	rig.pads.list(HashSet::from([rendition()]), &HashSet::new(), &cancel);
+	let reader = rig.reader(&publisher, rig.session(shutdown), stop, cancel);
+	block_on(
+		"a push on a pad added after the flush blocked",
+		super::RUNTIME.spawn(reader.run()),
+	)
+	.unwrap();
 }
 
 /// A disable ends the pad even when its reader never hears of it, as when the follower takes
@@ -1600,69 +1241,25 @@ fn a_pad_added_after_stop_flushed_does_not_block() {
 /// starts it again on a new pad.
 #[test]
 fn a_disable_its_reader_missed_cuts_its_play() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let mut publisher = Publisher::new(&origin(), Default::default(), video_rendition());
-
-	let rendition = (TrackKind::Video, "video".to_string());
+	let rig = Rig::new();
+	let mut publisher = Publisher::local();
 	let (cancelling, cancel) = watch::channel(false);
 	let (_shutdown, shutdown) = watch::channel(false);
 	let (_stop, stop) = watch::channel(false);
-	let pads = Pads::default();
-	pads.list(HashSet::from([rendition.clone()]), &HashSet::new(), &cancel);
-	let identity = publisher.broadcast.consume();
-	let reader = super::Reader {
-		playback: super::Playback {
-			session: Session {
-				max_delay: DEFAULT_MAX_DELAY,
-				element: element.downgrade(),
-				pads: pads.clone(),
-				shutdown,
-			},
-			broadcast: identity.clone(),
-			timelines: Arc::default(),
-			stop,
-		},
-		rendition: rendition.clone(),
-		shape: super::Shape {
-			caps: gst::Caps::new_empty_simple("video/x-h264"),
-			container: Container::Legacy,
-			track: "video".into(),
-			broadcast: None,
-			warmup: Duration::ZERO,
-		},
-		identity,
-		attached: super::Attached { serial: 1, start: 1 },
-		timeline: Arc::default(),
-		finished: super::Finished::default(),
-		live: Arc::default(),
-		cancel,
-	};
+	let (listed, none) = (HashSet::from([rendition()]), HashSet::new());
+	rig.pads.list(listed.clone(), &none, &cancel);
+	let reader = rig.reader(&publisher, rig.session(shutdown), stop, cancel);
 	let run = super::RUNTIME.spawn(reader.run());
-	let pad = recorder.written(&mut publisher, 1);
+	let pad = rig.recorder.written(&mut publisher, 1);
 
-	pads.list(
-		HashSet::new(),
-		&HashSet::from([rendition.clone()]),
-		&cancelling.subscribe(),
-	);
-	pads.list(
-		HashSet::from([rendition.clone()]),
-		&HashSet::new(),
-		&cancelling.subscribe(),
-	);
-	let exit = super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), run).await })
-		.expect("the disable never cut the play")
-		.unwrap();
+	rig.pads.list(none.clone(), &listed, &cancelling.subscribe());
+	rig.pads.list(listed, &none, &cancelling.subscribe());
+	let exit = block_on("the disable never cut the play", run).unwrap();
 	assert!(
 		matches!(exit, super::Exit::Unlisted),
 		"the reader took its pad's end as done"
 	);
-	recorder.wait("the disabled pad never ended", |seen| {
-		seen.contains(&Seen::Eos(pad.clone())).then_some(())
-	});
+	rig.recorder.await_seen(Seen::Eos(pad));
 }
 
 /// A bus sync or pad handler can stop the element from inside a reader's push. Waiting for the
@@ -1672,369 +1269,170 @@ fn stop_from_its_own_reader_does_not_deadlock() {
 	let _pad_ids = pad_ids();
 	let element = element();
 	let origin = origin();
-	let mut publisher = Publisher::new(&origin, Default::default(), video_rendition());
+	let (stopped, returned) = mpsc::channel();
+	element.connect_pad_added(move |element, pad| {
+		let (weak, stopped) = (element.downgrade(), stopped.clone());
+		pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+			weak.upgrade().unwrap().imp().stop_session();
+			let _ = stopped.send(());
+			gst::PadProbeReturn::Drop
+		});
+	});
+	let mut publisher = Publisher::new(&origin);
 	let (session, connection) = serve(&element, &origin);
 	*element.imp().session.lock().unwrap() = Some(session);
-
-	let pad = await_pad(&element, "video_");
-	let (stopped, returned) = std::sync::mpsc::channel();
-	pad.add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
-		let element = pad
-			.parent_element()
-			.unwrap()
-			.downcast::<super::super::MoqSrc>()
-			.unwrap();
-		element.imp().stop_session();
-		let _ = stopped.send(());
-		gst::PadProbeReturn::Drop
-	});
 	publisher.write(0);
 	returned
-		.recv_timeout(Duration::from_secs(10))
+		.recv_timeout(WAIT)
 		.expect("stop from the reader never returned");
 	assert!(is_closed(&connection));
 }
 
-/// What reached the element's video pads, in order.
-#[derive(Clone, Debug, PartialEq)]
-enum Seen {
-	Pad(String),
-	/// A new stream on a kept pad.
-	Start(String),
-	/// A kept pad's caps, by media type.
-	Caps(String, String),
-	/// A buffer, by its tag.
-	Buffer(String, u8),
-	Eos(String),
-	/// A segment, by its start.
-	Segment(String, i64),
-}
-
-/// Records what reaches the element's video pads. A new pad's first stream-start and caps
-/// precede its pad-added, so only a kept pad's later ones show.
-#[derive(Clone, Default)]
-struct Recorder(Arc<(Mutex<Vec<Seen>>, std::sync::Condvar)>);
-
-impl Recorder {
-	fn attach(element: &super::super::MoqSrc) -> Self {
-		let recorder = Self::default();
-		let added = recorder.clone();
-		element.connect_pad_added(move |_, pad| {
-			let name = pad.name().to_string();
-			if !name.starts_with("video_") {
-				return;
-			}
-			added.push(Seen::Pad(name.clone()));
-			let seen = added.clone();
-			pad.add_probe(
-				gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
-				move |_, info| {
-					match &info.data {
-						Some(gst::PadProbeData::Buffer(buffer)) => {
-							seen.push(Seen::Buffer(name.clone(), buffer.map_readable().unwrap()[0]));
-							return gst::PadProbeReturn::Drop;
-						}
-						Some(gst::PadProbeData::Event(event)) => match event.view() {
-							gst::EventView::StreamStart(_) => seen.push(Seen::Start(name.clone())),
-							gst::EventView::Caps(caps) => {
-								let media = caps.caps().structure(0).unwrap().name().to_string();
-								seen.push(Seen::Caps(name.clone(), media));
-							}
-							gst::EventView::Eos(_) => seen.push(Seen::Eos(name.clone())),
-							gst::EventView::Segment(segment) => {
-								seen.push(Seen::Segment(name.clone(), segment.segment().start().value()))
-							}
-							_ => {}
-						},
-						_ => {}
-					}
-					gst::PadProbeReturn::Ok
-				},
-			);
-		});
-		recorder
-	}
-
-	fn push(&self, seen: Seen) {
-		let (recorded, changed) = &*self.0;
-		recorded.lock().unwrap().push(seen);
-		changed.notify_all();
-	}
-
-	fn seen(&self) -> Vec<Seen> {
-		self.0.0.lock().unwrap().clone()
-	}
-
-	fn count(&self, matches: impl Fn(&Seen) -> bool) -> usize {
-		self.seen().iter().filter(|seen| matches(seen)).count()
-	}
-
-	/// Block until what reached the pads gives `done` an answer, returning it. Bounded so a
-	/// run that never delivers fails the test with what it saw.
-	fn wait<T>(&self, what: &str, done: impl Fn(&[Seen]) -> Option<T>) -> T {
-		let (recorded, changed) = &*self.0;
-		let (seen, _) = changed
-			.wait_timeout_while(recorded.lock().unwrap(), Duration::from_secs(10), |seen| {
-				done(seen).is_none()
-			})
-			.unwrap();
-		done(&seen).unwrap_or_else(|| panic!("{what}: {seen:?}"))
-	}
-
-	/// Write `tag` once and block until it reaches a pad, returning that pad. A track keeps
-	/// its newest group for a late subscriber, so one write reaches the run whenever it
-	/// subscribes, and a pad never sees `tag` twice unless the run replays it.
-	fn written(&self, publisher: &mut Publisher, tag: u8) -> String {
-		publisher.write(tag);
-		self.wait(&format!("{tag} never reached a pad"), |seen| {
-			reached(seen, tag).into_iter().next()
-		})
-	}
-
-	/// One video pad, never ended: the session held it throughout.
-	fn assert_one_pad_held(&self) {
-		let seen = self.seen();
-		assert_eq!(self.count(|seen| matches!(seen, Seen::Pad(_))), 1, "{seen:?}");
-		assert_eq!(self.count(|seen| matches!(seen, Seen::Eos(_))), 0, "{seen:?}");
-	}
-}
-
-/// The pads `tag` reached, in the order it first reached each.
-fn reached(seen: &[Seen], tag: u8) -> Vec<String> {
-	let mut pads = Vec::new();
-	for seen in seen {
-		if let Seen::Buffer(pad, seen) = seen
-			&& *seen == tag
-			&& !pads.contains(pad)
-		{
-			pads.push(pad.clone());
-		}
-	}
-	pads
-}
-
-/// A session following `room` on `origin`, in place of a relay's.
-fn follow(
-	element: &super::super::MoqSrc,
-	origin: &moq_net::origin::Producer,
-) -> (watch::Sender<bool>, tokio::task::JoinHandle<anyhow::Result<()>>) {
-	let (shutdown, stopping) = watch::channel(false);
-	let (origin, weak) = (origin.consume(), element.downgrade());
-	let task = super::RUNTIME.spawn(async move {
-		Session::new(weak, stopping, DEFAULT_MAX_DELAY)
-			.follow_path(&origin, "room", std::future::pending())
-			.await
-			.inspect_err(|err| eprintln!("session failed: {err:?}"))
-	});
-	(shutdown, task)
-}
-
-fn stop((shutdown, task): (watch::Sender<bool>, tokio::task::JoinHandle<anyhow::Result<()>>)) {
-	let _ = shutdown.send(true);
-	super::RUNTIME.block_on(task).unwrap().unwrap();
-}
-
-/// Block until the path's announcements report an event `wanted` accepts.
-fn await_event(follow: &mut moq_net::origin::Routes, wanted: impl Fn(&moq_net::origin::RouteEvent) -> bool) {
-	let next = async {
-		while let Some(event) = follow.next().await {
-			if wanted(&event) {
-				return;
-			}
-		}
-		panic!("the origin closed");
-	};
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), next).await })
-		.expect("the announcement never arrived");
-}
-
-/// The announcements of the routes covering `path` on `origin`.
-fn watch(origin: &moq_net::origin::Producer, path: &str) -> moq_net::origin::Routes {
-	let prefix = moq_net::Prefixes::from(moq_net::Prefix::try_from(path).unwrap());
-	origin.consume().scope("", &prefix).unwrap().routes()
-}
-
-/// Follow `room` on `origin` past its start.
-fn announced(origin: &moq_net::origin::Producer) -> moq_net::origin::Routes {
-	let mut follow = watch(origin, "room");
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
-	follow
-}
-
-/// A publisher restarted while the old one stays up switches at once, on the same pad, and
-/// nothing more from the old broadcast gets through.
-fn restart() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-
-	let mut old = Publisher::new(&origin, None, video_rendition());
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut old, 1);
-
-	let mut new = Publisher::new(&origin, None, video_rendition());
-	assert_eq!(recorder.written(&mut new, 2), pad, "the restart moved to another pad");
-
-	// The old broadcast still writes, but nothing reads it any more.
-	old.write(1);
-	recorder.written(&mut new, 3);
-	stop(session);
-
-	let seen = recorder.seen();
-	let switched = seen
-		.iter()
-		.position(|seen| *seen == Seen::Buffer(pad.clone(), 2))
-		.unwrap();
-	assert!(
-		!seen[switched..].contains(&Seen::Buffer(pad.clone(), 1)),
-		"the replaced broadcast kept playing: {seen:?}"
-	);
-	recorder.assert_one_pad_held();
-}
-
+/// A publisher restarted while the old one stays up switches at once, on the same pad, and nothing
+/// more from the old broadcast gets through. So does a restart of whatever else serves the media: a
+/// prefix route covering the path, here the root, or the sibling a rendition references without
+/// naming an identity. One onto another codec sends the pad its new caps, so a pipeline that can't
+/// take them fails as not-negotiated instead of going quiet.
 #[test]
 fn a_restart_switches_on_the_same_pad() {
-	restart();
-}
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Restart {
+		Path,
+		Codec,
+		Covering,
+		Sibling,
+	}
+	for restart in [Restart::Path, Restart::Codec, Restart::Covering, Restart::Sibling] {
+		let mut rig = Rig::new();
+		let origin = rig.origin.clone();
+		let (path, _room) = match restart {
+			Restart::Sibling => ("cam", Some(Publisher::referencing(&origin))),
+			_ => ("room", None),
+		};
+		let options = moq_net::origin::RouteOptions::default();
+		let claim = (restart == Restart::Covering).then(|| origin.claim("", options).unwrap());
+		let mut old = if let Some(claim) = &claim {
+			rig.follow("room");
+			block_on("the claim was never asked", async {
+				let request = claim.requested().await.unwrap();
+				let route = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
+				Publisher::announced(route, video_rendition())
+			})
+		} else {
+			let old = Publisher::routed(&origin, path, video_rendition());
+			rig.follow("room");
+			old
+		};
+		let pad = rig.recorder.written(&mut old, 1);
 
-/// The route serving the path can be a prefix covering it, here the root, and a restart of
-/// its answer switches too.
-#[test]
-fn a_covering_route_restart_switches_on_the_same_pad() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-
-	let claim = origin.claim("", moq_net::origin::RouteOptions::default()).unwrap();
-	let (answers, answered) = std::sync::mpsc::channel();
-	let handler = super::RUNTIME.spawn(async move {
-		while let Some(request) = claim.requested().await {
-			let route = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
-			let mut answer = Publisher::build(route.broadcast().clone(), video_rendition());
-			route.announce().unwrap();
-			answer.route = Some(route);
-			answers.send(answer).unwrap();
+		let mut config = video_rendition();
+		if restart == Restart::Codec {
+			config = VideoConfig::new(VideoCodec::VP8);
+			config.container = Container::Legacy;
 		}
-	});
+		let mut new = Publisher::routed(&origin, path, config);
+		assert_eq!(
+			rig.recorder.written(&mut new, 2),
+			pad,
+			"{restart:?} moved to another pad"
+		);
+		// The old broadcast still writes, but nothing reads it any more.
+		old.write(1);
+		rig.recorder.written(&mut new, 3);
+		rig.stop();
 
-	let session = follow(&element, &origin);
-	let mut old = answered
-		.recv_timeout(Duration::from_secs(5))
-		.expect("the claim answered");
-	let pad = recorder.written(&mut old, 1);
-
-	let mut new = Publisher::new(&origin, Default::default(), video_rendition());
-	assert_eq!(recorder.written(&mut new, 2), pad, "the restart moved to another pad");
-
-	stop(session);
-	handler.abort();
-	recorder.assert_one_pad_held();
+		rig.recorder.assert_switched(1, 2);
+		rig.recorder.assert_one_pad_held();
+		if restart == Restart::Codec {
+			rig.recorder.await_seen(Seen::Caps(pad, "video/x-vp8".into()));
+		}
+	}
 }
 
 /// A claim that never answers must not hold the reader on a stale resolution once a
 /// replacement serves the path. Its late refusal cannot end the chosen run.
 #[test]
 fn a_replacement_supersedes_a_pending_broadcast_request() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let pool = origin.claim("", moq_net::origin::RouteOptions::default()).unwrap();
-	let session = follow(&element, &origin);
-	let pending = super::RUNTIME.block_on(async {
-		kio::clock::timeout(Duration::from_secs(10), pool.requested())
-			.await
-			.unwrap()
-			.unwrap()
-	});
-	let mut new = Publisher::new(&origin, Default::default(), video_rendition());
-	recorder.written(&mut new, 2);
+	let mut rig = Rig::new();
+	let options = moq_net::origin::RouteOptions::default();
+	let pool = rig.origin.claim("", options).unwrap();
+	rig.follow("room");
+	let pending = block_on("the claim was never asked", pool.requested()).unwrap();
+	let mut new = Publisher::new(&rig.origin);
+	rig.recorder.written(&mut new, 2);
 	pending.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
-	recorder.written(&mut new, 3);
-	stop(session);
-	recorder.assert_one_pad_held();
+	rig.recorder.written(&mut new, 3);
+	rig.stop();
+	rig.recorder.assert_one_pad_held();
 }
 
-/// A `room` whose video rendition references the `cam` sibling.
-fn referencing(origin: &moq_net::origin::Producer) -> Publisher {
-	let mut config = video_rendition();
-	config.broadcast = Some(moq_net::path::Relative::new("./cam").unwrap());
-	Publisher::new(origin, Default::default(), config)
-}
-
-/// A sibling announced after the catalog starts its rendition, its end holds the pad, and its
-/// return starts a new stream on that pad.
+/// A sibling announced after the catalog starts its rendition, and however it leaves holds the pad:
+/// its next identity starts a new stream there.
 #[test]
-fn a_late_sibling_starts_its_rendition_and_returns_after_an_end() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let _room = referencing(&origin);
-	let session = follow(&element, &origin);
-
-	let mut first = Publisher::sibling(&origin, Default::default());
-	let pad = recorder.written(&mut first, 1);
-	let mut follow = watch(&origin, "cam");
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
+fn a_late_siblings_next_identity_plays_on_the_same_pad() {
+	#[derive(Clone, Copy, Debug)]
+	enum Leave {
+		Ended,
+		/// Its track finished while the identity stays up, whether or not the reader got there yet.
+		Finishing,
+		Finished,
+	}
+	for leave in [Leave::Ended, Leave::Finishing, Leave::Finished] {
+		let mut rig = Rig::new();
+		let _room = Publisher::referencing(&rig.origin);
+		rig.follow("room");
+		let mut announced = Announced::new(&rig.origin, "cam");
+		let mut first = Publisher::sibling(&rig.origin);
+		let pad = rig.recorder.written(&mut first, 1);
+		let _held = match leave {
+			Leave::Ended => {
+				announced.wait(RouteKind::Start);
+				drop(first);
+				announced.wait(RouteKind::End);
+				None
 			}
-		)
-	});
-	drop(first);
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
+			Leave::Finishing => {
+				first.finish_video();
+				Some(first)
 			}
-		)
-	});
+			Leave::Finished => {
+				first.finish_video();
+				first.await_finished();
+				Some(first)
+			}
+		};
 
-	let mut second = Publisher::sibling(&origin, Default::default());
-	assert_eq!(recorder.written(&mut second, 2), pad, "the return moved to another pad");
-	stop(session);
-
-	assert!(
-		recorder.seen().contains(&Seen::Start(pad)),
-		"no new stream on the kept pad"
-	);
-	recorder.assert_one_pad_held();
+		let mut second = Publisher::sibling(&rig.origin);
+		assert_eq!(
+			rig.recorder.written(&mut second, 2),
+			pad,
+			"{leave:?} moved to another pad"
+		);
+		rig.stop();
+		assert_eq!(
+			rig.recorder.count(|seen| *seen == Seen::Start(pad.clone())),
+			1,
+			"{leave:?}"
+		);
+		rig.recorder.assert_one_pad_held();
+	}
 }
 
 /// A rendition that joins a sibling identity after another started on it shares that identity's
 /// timeline, so both map the identity's timestamps to one running time.
 #[test]
 fn a_rendition_joining_a_sibling_identity_shares_its_timeline() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let mut room = referencing(&origin);
-	let session = follow(&element, &origin);
+	let mut rig = Rig::new();
+	let mut room = Publisher::referencing(&rig.origin);
+	rig.follow("room");
 
 	// A replacement starts a timeline of its own, which its first frame on `first` fixes.
-	let mut old = Publisher::sibling(&origin, Default::default());
+	let mut old = Publisher::sibling(&rig.origin);
 	old.skip(Duration::from_secs(10));
-	let first = recorder.written(&mut old, 1);
-	let mut new = Publisher::sibling(&origin, Default::default());
-	assert_eq!(recorder.written(&mut new, 2), first);
+	let first = rig.recorder.written(&mut old, 1);
+	let mut new = Publisher::sibling(&rig.origin);
+	assert_eq!(rig.recorder.written(&mut new, 2), first);
+	let recorder = rig.recorder.clone();
 	let segment = |pad: &String| {
 		recorder.seen().into_iter().rev().find_map(|seen| match seen {
 			Seen::Segment(segmented, start) if segmented == *pad => Some(start),
@@ -2044,14 +1442,9 @@ fn a_rendition_joining_a_sibling_identity_shares_its_timeline() {
 	let before = segment(&first);
 	// The catalog returns while the replacement camera keeps publishing. Its new
 	// follower must keep the camera's segment, well before the original camera's.
-	let route = room.route.as_ref().unwrap();
-	route.withdraw();
-	super::RUNTIME.block_on(async {
-		kio::clock::timeout(Duration::from_secs(10), element.imp().offline.notified())
-			.await
-			.unwrap();
-	});
-	route.announce().unwrap();
+	room.withdraw();
+	block_on("the source never went offline", rig.element.imp().offline.notified());
+	room.announce();
 	recorder.wait("the camera never resumed", |seen| {
 		(seen.iter().filter(|event| matches!(event, Seen::Start(_))).count() >= 2).then_some(())
 	});
@@ -2061,28 +1454,19 @@ fn a_rendition_joining_a_sibling_identity_shares_its_timeline() {
 	new.skip(Duration::from_secs(2));
 	recorder.written(&mut new, 4);
 
-	let mut again = room.catalog.modify(None).unwrap().video.renditions["video"].clone();
-	again.track = Some("video".into());
-	room.catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert("again".into(), again);
-	let mut second = None;
-	for _ in 0..200 {
-		new.write(5);
-		block(Duration::from_millis(50));
-		second = recorder.seen().into_iter().find_map(|seen| match seen {
-			Seen::Buffer(pad, 5) if pad != first => Some(pad),
+	room.edit(|catalog| {
+		let mut again = catalog.video.renditions["video"].clone();
+		again.track = Some("video".into());
+		catalog.video.renditions.insert("again".into(), again);
+	});
+	new.write(5);
+	let second = recorder.wait("the joining rendition never played", |seen| {
+		seen.iter().find_map(|seen| match seen {
+			Seen::Buffer(pad, 5) if *pad != first => Some(pad.clone()),
 			_ => None,
-		});
-		if second.is_some() {
-			break;
-		}
-	}
-	let second = second.expect("the joining rendition never played");
-	stop(session);
+		})
+	});
+	rig.stop();
 	assert_eq!(segment(&first), before, "the catalog return reset the camera");
 	assert_eq!(
 		segment(&second),
@@ -2097,61 +1481,29 @@ fn a_rendition_joining_a_sibling_identity_shares_its_timeline() {
 /// the follower first: a track it finished does not replay on its pad.
 #[test]
 fn a_reannounced_sibling_identity_does_not_replay_its_finish() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let _room = referencing(&origin);
-	let session = follow(&element, &origin);
-	let mut follow = watch(&origin, "cam");
-
-	let mut first = Publisher::sibling(&origin, None);
-	let pad = recorder.written(&mut first, 1);
+	let mut rig = Rig::new();
+	let _room = Publisher::referencing(&rig.origin);
+	rig.follow("room");
+	let mut announced = Announced::new(&rig.origin, "cam");
+	let mut first = Publisher::sibling(&rig.origin);
+	let pad = rig.recorder.written(&mut first, 1);
 	first.finish_video();
-	await_finished(&first);
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
-	first.route.as_ref().unwrap().withdraw();
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
-			}
-		)
-	});
-	first.route.as_ref().unwrap().announce().unwrap();
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
+	first.await_finished();
+	announced.wait(RouteKind::Start);
+	first.withdraw();
+	announced.wait(RouteKind::End);
+	first.announce();
+	announced.wait(RouteKind::Start);
 
-	let mut second = Publisher::sibling(&origin, Default::default());
+	let mut second = Publisher::sibling(&rig.origin);
+	assert_eq!(rig.recorder.written(&mut second, 2), pad);
+	rig.stop();
 	assert_eq!(
-		recorder.written(&mut second, 2),
-		pad,
-		"the next identity moved to another pad"
+		rig.recorder.count(|seen| *seen == Seen::Start(pad.clone())),
+		1,
+		"only the next identity starts a stream on the pad"
 	);
-	stop(session);
-
-	// Only the next identity starts a stream on the pad.
-	let seen = recorder.seen();
-	assert_eq!(recorder.count(|seen| *seen == Seen::Start(pad.clone())), 1, "{seen:?}");
-	recorder.assert_one_pad_held();
-	drop(first);
+	rig.recorder.assert_one_pad_held();
 }
 
 /// A track's end read after its identity closed is still recorded, with or without a cancel
@@ -2161,34 +1513,20 @@ fn a_reannounced_sibling_identity_does_not_replay_its_finish() {
 fn an_end_read_after_its_identity_closed_is_recorded() {
 	let element = element();
 	for cancelled in [false, true] {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let legacy = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-		let producer = moq_mux::container::Producer::new(
-			broadcast.create_track("video", hang::container::track_info(0)).unwrap(),
-			legacy(),
-		);
-		let track = moq_mux::container::Consumer::new(producer.consume(), legacy());
-		let _finished = producer.finish().unwrap();
-		let identity = broadcast.consume();
-		broadcast.close();
+		let mut publisher = Publisher::local();
+		let video = publisher.video.as_ref().unwrap();
+		let track = moq_mux::container::Consumer::new(video.consume(), legacy());
+		publisher.finish_video();
+		let identity = publisher.broadcast.consume();
+		publisher.broadcast.close();
 		assert!(identity.is_closed());
 
-		let rendition = (TrackKind::Video, "video".to_string());
 		let finished = super::Finished::default();
-		let (cancelling, cancel) = watch::channel(false);
-		if cancelled {
-			cancelling.send_replace(true);
-		}
+		let (_cancelling, cancel) = watch::channel(cancelled);
 		let (_shutdown, shutdown) = watch::channel(false);
 		let play = super::Play {
 			element: element.downgrade(),
-			shape: super::Shape {
-				caps: gst::Caps::new_empty_simple("video/x-h264"),
-				container: Container::Legacy,
-				track: "video".into(),
-				broadcast: None,
-				warmup: Duration::ZERO,
-			},
+			shape: shape(Duration::ZERO),
 			track,
 			identity,
 			attached: super::Attached { serial: 1, start: 1 },
@@ -2199,9 +1537,9 @@ fn an_end_read_after_its_identity_closed_is_recorded() {
 			shutdown,
 		};
 		let pad = gst::Pad::builder(gst::PadDirection::Src).build();
-		super::RUNTIME.block_on(play.stream(&pad, &rendition, &mut None));
+		super::RUNTIME.block_on(play.stream(&pad, &rendition(), &mut None));
 		assert!(
-			finished.contains(&rendition, "video", super::Attached { serial: 1, start: 2 }),
+			finished.contains(&rendition(), "video", super::Attached { serial: 1, start: 2 }),
 			"the end was not recorded for the identity's next start (cancelled: {cancelled})"
 		);
 	}
@@ -2212,215 +1550,69 @@ fn an_end_read_after_its_identity_closed_is_recorded() {
 /// plays the track's later groups on its pad.
 #[test]
 fn a_reannounced_sibling_identity_plays_a_track_that_failed() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let _room = referencing(&origin);
-	// [`follow`], keeping the pads to wait on.
-	let pads = Pads::default();
-	let session = {
-		let (shutdown, stopping) = watch::channel(false);
-		let session = Session {
-			max_delay: DEFAULT_MAX_DELAY,
-			element: element.downgrade(),
-			pads: pads.clone(),
-			shutdown: stopping,
-		};
-		let origin = origin.consume();
-		let task =
-			super::RUNTIME.spawn(async move { session.follow_path(&origin, "room", std::future::pending()).await });
-		(shutdown, task)
-	};
-	let mut follow = watch(&origin, "cam");
-
-	let mut first = Publisher::sibling(&origin, None);
-	let pad = recorder.written(&mut first, 1);
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
+	let mut rig = Rig::new();
+	let _room = Publisher::referencing(&rig.origin);
+	rig.follow("room");
+	let mut announced = Announced::new(&rig.origin, "cam");
+	let mut cam = Publisher::sibling(&rig.origin);
+	let pad = rig.recorder.written(&mut cam, 1);
+	announced.wait(RouteKind::Start);
 	// The pad plays out the failure while the identity is still announced.
-	drop(first.video.take().unwrap());
-	super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
-	first.route.as_ref().unwrap().withdraw();
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
-			}
-		)
-	});
+	drop(cam.video.take());
+	rig.settled();
+	cam.withdraw();
+	announced.wait(RouteKind::End);
 
 	// The returning identity serves the track again, from a later group.
-	first.video = Some(moq_mux::container::Producer::new(
-		first
-			.broadcast
-			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-			.unwrap(),
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	));
-	first.route.as_ref().unwrap().announce().unwrap();
-	assert_eq!(
-		recorder.written(&mut first, 2),
-		pad,
-		"the returning identity moved to another pad"
-	);
-	stop(session);
-	recorder.assert_one_pad_held();
+	cam.video = Some(cam.track("video"));
+	cam.announce();
+	assert_eq!(rig.recorder.written(&mut cam, 2), pad);
+	rig.stop();
+	rig.recorder.assert_one_pad_held();
 }
 
 /// A sibling the catalog stopped reading is let go: once the catalog closes, the run ends while
 /// both broadcasts stay up.
 #[test]
 fn a_sibling_no_rendition_reads_does_not_outlive_its_catalog() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let mut room = referencing(&origin);
-	let (_shutdown, shutdown) = watch::channel(false);
-	let (_cancel, mut cancelled) = watch::channel(false);
-	let run = {
-		let weak = element.downgrade();
-		let source = moq_mux::Source::new(origin.consume(), room.broadcast.consume());
-		super::RUNTIME.spawn(async move {
-			Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-				.follow_catalog(source, Default::default(), &mut cancelled)
-				.await
-		})
-	};
-
-	let mut cam = Publisher::sibling(&origin, Default::default());
-	recorder.written(&mut cam, 1);
+	let mut rig = Rig::new();
+	let mut room = Publisher::referencing(&rig.origin);
+	rig.play(&room.broadcast);
+	let mut cam = Publisher::sibling(&rig.origin);
+	let pad = rig.recorder.written(&mut cam, 1);
 	// The delisted rendition plays out its track before its pad retires.
-	room.catalog.modify(None).unwrap().video.renditions.clear();
+	room.edit(|catalog| catalog.video.renditions.clear());
 	cam.finish_video();
-	for _ in 0..200 {
-		if pads(&element, "video_").is_empty() {
-			break;
-		}
-		block(Duration::from_millis(50));
-	}
-	assert!(pads(&element, "video_").is_empty(), "the removal never landed");
+	rig.recorder.await_seen(Seen::Removed(pad));
 
 	room.catalog.finish().unwrap();
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), run).await })
-		.expect("the sibling's follower outlived the catalog")
-		.unwrap()
-		.unwrap();
-	drop((room, cam));
+	rig.ended().unwrap();
 }
 
 /// A catalog finished while its broadcast stays up still follows its siblings: the next
 /// identity plays on the same pad, until the catalog's broadcast ends.
 #[test]
 fn a_sibling_is_followed_past_its_catalogs_close() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let mut room = referencing(&origin);
-	let session = follow(&element, &origin);
-
-	let mut first = Publisher::sibling(&origin, Default::default());
-	let pad = recorder.written(&mut first, 1);
+	let mut rig = Rig::new();
+	let mut room = Publisher::referencing(&rig.origin);
+	rig.follow("room");
+	let mut announced = Announced::new(&rig.origin, "cam");
+	let mut first = Publisher::sibling(&rig.origin);
+	let pad = rig.recorder.written(&mut first, 1);
 	room.catalog.finish().unwrap();
-	let mut follow = watch(&origin, "cam");
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
+	announced.wait(RouteKind::Start);
 	drop(first);
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
-			}
-		)
-	});
+	announced.wait(RouteKind::End);
 
-	let mut second = Publisher::sibling(&origin, Default::default());
-	assert_eq!(recorder.written(&mut second, 2), pad, "the return moved to another pad");
+	let mut second = Publisher::sibling(&rig.origin);
+	assert_eq!(rig.recorder.written(&mut second, 2), pad);
 
 	// The catalog's broadcast ending lets go of the sibling it read.
-	let mut demand = second.video.as_ref().unwrap().demand();
+	let demand = second.video.as_ref().unwrap().demand();
 	drop(room);
-	let unwanted = async {
-		while demand.wanted_changed().await? {}
-		moq_net::Result::Ok(())
-	};
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), unwanted).await })
-		.expect("the sibling outlived its catalog's broadcast")
-		.expect("the sibling track closed");
-	stop(session);
-	recorder.assert_one_pad_held();
-}
-
-/// A sibling track finishing while its identity stays up idles the pad, and the identity that
-/// replaces it starts a new stream there.
-#[test]
-fn a_finished_sibling_track_returns_on_the_next_identity() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let _room = referencing(&origin);
-	let session = follow(&element, &origin);
-
-	let mut first = Publisher::sibling(&origin, Default::default());
-	let pad = recorder.written(&mut first, 1);
-	first.finish_video();
-	let mut second = Publisher::sibling(&origin, Default::default());
-	assert_eq!(
-		recorder.written(&mut second, 2),
-		pad,
-		"the next identity moved to another pad"
-	);
-	stop(session);
-
-	assert!(!recorder.seen().contains(&Seen::Eos(pad)), "the finish ended the pad");
-	recorder.assert_one_pad_held();
-	drop(first);
-}
-
-/// Block until `publisher`'s video track reads to its end, as a reader reading it does.
-fn await_finished(publisher: &Publisher) {
-	let broadcast = publisher.broadcast.consume();
-	super::RUNTIME.block_on(async {
-		let finished = async {
-			let subscriber = broadcast
-				.track("video")
-				.unwrap()
-				.subscribe(moq_net::track::Subscription::default())
-				.await
-				.unwrap();
-			let mut track = moq_mux::container::Consumer::new(
-				subscriber,
-				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-			);
-			while track.read().await.unwrap().is_some() {}
-		};
-		kio::clock::timeout(Duration::from_secs(10), finished)
-			.await
-			.expect("the track never finished");
-	});
+	unwanted(demand);
+	rig.stop();
+	rig.recorder.assert_one_pad_held();
 }
 
 /// A sibling rendition delisted while it plays and listed again before its track finishes stays
@@ -2428,569 +1620,181 @@ fn await_finished(publisher: &Publisher) {
 /// next identity plays there.
 #[test]
 fn a_sibling_rendition_relisted_while_draining_does_not_replay_its_finish() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let mut room = referencing(&origin);
-	let _audio = ["audio", "again"].map(|name| {
-		room.broadcast
-			.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
-			.unwrap()
-	});
-	let session = follow(&element, &origin);
-
-	let mut first = Publisher::sibling(&origin, Default::default());
-	let pad = recorder.written(&mut first, 1);
-
-	// The catalog consumer only yields the newest snapshot, so each update lists another audio
-	// rendition: its pad appearing proves the run acted on it.
-	let listed = room.catalog.modify(None).unwrap().video.renditions.clone();
-	{
-		let mut guard = room.catalog.modify(None).unwrap();
-		guard.video.renditions.clear();
-		guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
-	}
-	await_pad(&element, "audio_");
-	{
-		let mut guard = room.catalog.modify(None).unwrap();
-		guard.video.renditions = listed;
-		let mut again = audio_rendition();
-		again.track = Some("again".into());
-		guard.audio.renditions.insert("again".to_string(), again);
-	}
-	for _ in 0..200 {
-		if pads(&element, "audio_").len() == 2 {
-			break;
-		}
-		block(Duration::from_millis(50));
-	}
-	assert_eq!(pads(&element, "audio_").len(), 2, "the relist never landed");
+	let mut rig = Rig::new();
+	let mut room = Publisher::referencing(&rig.origin);
+	rig.follow("room");
+	let mut first = Publisher::sibling(&rig.origin);
+	let pad = rig.recorder.written(&mut first, 1);
+	let listed = room.edit(|catalog| catalog.video.renditions.clone());
+	rig.edit(&mut room, |catalog| catalog.video.renditions.clear());
+	rig.edit(&mut room, |catalog| catalog.video.renditions = listed);
 
 	first.finish_video();
-	await_finished(&first);
-	let mut second = Publisher::sibling(&origin, Default::default());
-	assert_eq!(
-		recorder.written(&mut second, 2),
-		pad,
-		"the next identity moved to another pad"
-	);
-	stop(session);
-
-	let seen = recorder.seen();
-	assert_eq!(recorder.count(|seen| *seen == Seen::Start(pad.clone())), 1, "{seen:?}");
-	recorder.assert_one_pad_held();
-	drop(first);
-}
-
-/// A publisher handoff after a sibling track finished plays the new identity on the same pad.
-#[test]
-fn an_identity_handoff_after_a_sibling_finish_plays_the_new_identity() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let _room = referencing(&origin);
-	let session = follow(&element, &origin);
-
-	let mut first = Publisher::sibling(&origin, Default::default());
-	let pad = recorder.written(&mut first, 1);
-	first.finish_video();
-	await_finished(&first);
-
-	let mut second = Publisher::sibling(&origin, Default::default());
-	assert_eq!(
-		recorder.written(&mut second, 2),
-		pad,
-		"the new identity moved to another pad"
-	);
-	stop(session);
-
-	recorder.assert_one_pad_held();
-	drop(first);
+	first.await_finished();
+	let mut second = Publisher::sibling(&rig.origin);
+	assert_eq!(rig.recorder.written(&mut second, 2), pad);
+	rig.stop();
+	assert_eq!(rig.recorder.count(|seen| *seen == Seen::Start(pad.clone())), 1);
+	rig.recorder.assert_one_pad_held();
 }
 
 /// A rendition delisted while its sibling is offline ends its idle pad, and the sibling's next
-/// identity plays nothing on it.
+/// identity plays nothing on it. Listed again, before or after that identity starts, it follows it
+/// on a new pad.
 #[test]
-fn a_delisted_sibling_rendition_follows_no_later_identity() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let mut room = referencing(&origin);
-	let session = follow(&element, &origin);
+fn a_delisted_sibling_rendition_follows_the_next_identity_only_once_relisted() {
+	for relisted_first in [false, true] {
+		let mut rig = Rig::new();
+		let mut room = Publisher::referencing(&rig.origin);
+		rig.follow("room");
+		let mut announced = Announced::new(&rig.origin, "cam");
+		let mut first = Publisher::sibling(&rig.origin);
+		let pad = rig.recorder.written(&mut first, 1);
+		announced.wait(RouteKind::Start);
+		drop(first);
+		announced.wait(RouteKind::End);
 
-	let mut first = Publisher::sibling(&origin, Default::default());
-	let pad = recorder.written(&mut first, 1);
-	let mut follow = watch(&origin, "cam");
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
-	drop(first);
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
-			}
-		)
-	});
-
-	room.catalog.modify(None).unwrap().video.renditions.clear();
-	for _ in 0..200 {
-		if recorder.seen().contains(&Seen::Eos(pad.clone())) {
-			break;
+		let listed = room.edit(|catalog| std::mem::take(&mut catalog.video.renditions));
+		rig.recorder.await_seen(Seen::Eos(pad.clone()));
+		if relisted_first {
+			room.edit(|catalog| catalog.video.renditions = listed.clone());
 		}
-		block(Duration::from_millis(50));
-	}
-	assert!(
-		recorder.seen().contains(&Seen::Eos(pad.clone())),
-		"the idle pad never ended"
-	);
-
-	let mut second = Publisher::sibling(&origin, Default::default());
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
-	for _ in 0..10 {
-		second.write(2);
-		block(Duration::from_millis(50));
-	}
-	stop(session);
-
-	let seen = recorder.seen();
-	assert!(!seen.iter().any(|seen| matches!(seen, Seen::Buffer(_, 2))), "{seen:?}");
-}
-
-/// A rendition delisted while its sibling is offline and listed again follows the sibling's next
-/// identity, even though the reader that left took its pad with it.
-#[test]
-fn a_relisted_sibling_rendition_follows_the_next_identity() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let mut room = referencing(&origin);
-	let session = follow(&element, &origin);
-
-	let mut first = Publisher::sibling(&origin, Default::default());
-	let pad = recorder.written(&mut first, 1);
-	let mut follow = watch(&origin, "cam");
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Start,
-				..
-			}
-		)
-	});
-	drop(first);
-	await_event(&mut follow, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
-			}
-		)
-	});
-
-	let listed = room.catalog.modify(None).unwrap().video.renditions.clone();
-	room.catalog.modify(None).unwrap().video.renditions.clear();
-	for _ in 0..200 {
-		if recorder.seen().contains(&Seen::Eos(pad.clone())) {
-			break;
+		let mut second = Publisher::sibling(&rig.origin);
+		announced.wait(RouteKind::Start);
+		if !relisted_first {
+			second.write(2);
+			rig.edit(&mut room, |_| {});
+			assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Buffer(_, 2))), 0);
+			room.edit(|catalog| catalog.video.renditions = listed);
 		}
-		block(Duration::from_millis(50));
+		assert_ne!(rig.recorder.written(&mut second, 3), pad, "the ended pad came back");
+		rig.stop();
 	}
-	assert!(
-		recorder.seen().contains(&Seen::Eos(pad.clone())),
-		"the idle pad never ended"
-	);
-	room.catalog.modify(None).unwrap().video.renditions = listed;
-
-	let mut second = Publisher::sibling(&origin, Default::default());
-	assert_ne!(recorder.written(&mut second, 2), pad, "the ended pad came back");
-	stop(session);
-}
-
-/// A sibling replaced while the old one stays up restarts a reference that names no identity, on
-/// the same pad, and nothing more from the old identity gets through.
-fn sibling_restart() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let _room = referencing(&origin);
-	let mut old = Publisher::sibling(&origin, None);
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut old, 1);
-
-	let mut new = Publisher::sibling(&origin, None);
-	assert_eq!(recorder.written(&mut new, 2), pad, "the restart moved to another pad");
-	old.write(1);
-	recorder.written(&mut new, 3);
-	stop(session);
-
-	let seen = recorder.seen();
-	let switched = seen
-		.iter()
-		.position(|seen| *seen == Seen::Buffer(pad.clone(), 2))
-		.unwrap();
-	assert!(
-		!seen[switched..].contains(&Seen::Buffer(pad.clone(), 1)),
-		"the replaced sibling kept playing: {seen:?}"
-	);
-	recorder.assert_one_pad_held();
-}
-
-#[test]
-fn a_sibling_restart_switches_on_the_same_pad() {
-	sibling_restart();
 }
 
 /// A rendition the catalog moves to another track, in its broadcast and then in a sibling one,
 /// plays on from it on the same pad, and nothing more from the track it left gets through.
 #[test]
 fn a_moved_rendition_plays_on_the_same_pad() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-
-	let mut room = Publisher::new(&origin, Default::default(), video_rendition());
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut room, 1);
+	let mut rig = Rig::new();
+	let mut room = Publisher::new(&rig.origin);
+	rig.follow("room");
+	let pad = rig.recorder.written(&mut room, 1);
 
 	// Moved to another track of the broadcast, which the publisher writes from now on.
-	let moved = room
-		.broadcast
-		.create_track("moved", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let moved = moq_mux::container::Producer::new(
-		moved,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	);
-	let mut left = room.video.replace(moved).unwrap();
-	room.catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut("video")
-		.unwrap()
-		.track = Some("moved".into());
-	assert_eq!(recorder.written(&mut room, 2), pad, "the move took another pad");
+	let mut left = room.video.replace(room.track("moved")).unwrap();
+	room.configure(|config| config.track = Some("moved".into()));
+	assert_eq!(rig.recorder.written(&mut room, 2), pad, "the move took another pad");
 	left.write(room.frame(1)).unwrap();
-	recorder.written(&mut room, 3);
+	rig.recorder.written(&mut room, 3);
 
 	// Moved to a sibling broadcast on the same clock.
-	let mut cam = Publisher::sibling(&origin, Default::default());
+	let mut cam = Publisher::sibling(&rig.origin);
 	cam.start = room.start;
-	{
-		let mut guard = room.catalog.modify(None).unwrap();
-		let config = guard.video.renditions.get_mut("video").unwrap();
+	room.configure(|config| {
 		config.track = None;
 		config.broadcast = Some(moq_net::path::Relative::new("./cam").unwrap());
-	}
-	assert_eq!(recorder.written(&mut cam, 4), pad, "the move took another pad");
+	});
+	assert_eq!(rig.recorder.written(&mut cam, 4), pad, "the move took another pad");
 	room.write(3);
-	recorder.written(&mut cam, 5);
-	stop(session);
+	rig.recorder.written(&mut cam, 5);
+	rig.stop();
 
-	let seen = recorder.seen();
-	let after = |tag: u8| {
-		let at = seen
-			.iter()
-			.position(|seen| *seen == Seen::Buffer(pad.clone(), tag))
-			.unwrap();
-		&seen[at..]
-	};
-	assert!(
-		!after(2).contains(&Seen::Buffer(pad.clone(), 1)),
-		"the track it left kept playing: {seen:?}"
-	);
-	assert!(
-		!after(4).contains(&Seen::Buffer(pad.clone(), 3)),
-		"the track it left kept playing: {seen:?}"
-	);
-	recorder.assert_one_pad_held();
+	rig.recorder.assert_switched(1, 2);
+	rig.recorder.assert_switched(3, 4);
+	rig.recorder.assert_one_pad_held();
 }
 
 /// Re-pricing the same identity is an update, which the run rides out without a new stream.
 #[test]
 fn an_update_keeps_the_run() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-	let mut publisher = Publisher::new(&origin, None, video_rendition());
-	let mut announced = announced(&origin);
-	let session = follow(&element, &origin);
-	recorder.written(&mut publisher, 1);
-
+	let mut rig = Rig::new();
+	let mut publisher = Publisher::new(&rig.origin);
+	let mut announced = Announced::new(&rig.origin, "room");
+	announced.wait(RouteKind::Start);
+	rig.follow("room");
+	rig.recorder.written(&mut publisher, 1);
 	publisher.route.as_ref().unwrap().set_cost(5).unwrap();
-	await_event(&mut announced, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Update,
-				..
-			}
-		)
-	});
-	recorder.written(&mut publisher, 2);
-	stop(session);
-
-	let seen = recorder.seen();
-	assert_eq!(
-		recorder.count(|seen| matches!(seen, Seen::Start(_))),
-		0,
-		"the update restarted the run: {seen:?}"
-	);
-	recorder.assert_one_pad_held();
-}
-
-/// A restart onto another codec keeps the pad and sends it the new caps, so a pipeline that
-/// can't take them fails as not-negotiated instead of going quiet.
-#[test]
-fn a_restart_with_new_caps_keeps_the_pad() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-
-	let mut old = Publisher::new(&origin, Default::default(), video_rendition());
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut old, 1);
-
-	let mut vp8 = VideoConfig::new(VideoCodec::VP8);
-	vp8.container = Container::Legacy;
-	let mut new = Publisher::new(&origin, Default::default(), vp8);
-	assert_eq!(recorder.written(&mut new, 2), pad, "the new caps moved to another pad");
-	stop(session);
-
-	let seen = recorder.seen();
-	assert!(seen.contains(&Seen::Caps(pad, "video/x-vp8".into())), "{seen:?}");
-	recorder.assert_one_pad_held();
+	announced.wait(RouteKind::Update);
+	rig.recorder.written(&mut publisher, 2);
+	rig.stop();
+	assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Start(_))), 0);
+	rig.recorder.assert_one_pad_held();
 }
 
 /// Disabling a rendition ends its reader and its pad with an EOS, holding nothing for a
-/// re-enable, which takes a new pad from a fresh subscription like any added rendition.
+/// re-enable, which takes a new pad from a fresh subscription like any added rendition. That holds
+/// even when the rendition is re-enabled while a push on the pad is still blocked downstream, so its
+/// actor takes both catalog updates only once the push returns.
 #[test]
 fn a_disabled_rendition_ends_its_pad() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-
-	let mut publisher = Publisher::new(&origin, Default::default(), video_rendition());
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut publisher, 1);
-
-	publisher
-		.catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut("video")
-		.unwrap()
-		.enabled = false;
-	recorder.wait("the disabled pad never ended", |seen| {
-		seen.contains(&Seen::Eos(pad.clone())).then_some(())
-	});
-	for _ in 0..100 {
-		if pads(&element, "video_").is_empty() {
-			break;
+	for blocked in [false, true] {
+		let mut rig = Rig::new();
+		let mut publisher = Publisher::new(&rig.origin);
+		rig.follow("room");
+		let pad = rig.recorder.written(&mut publisher, 1);
+		let set = |publisher: &mut Publisher, enabled: bool| {
+			rig.edit(publisher, |catalog| {
+				catalog.video.renditions.get_mut("video").unwrap().enabled = enabled;
+			});
+			assert_eq!(rig.pads.is_listed(&rendition()), enabled);
+		};
+		if blocked {
+			let blocking = rig.element.static_pad(&pad).unwrap();
+			let (probe, reached) = block_pushes(&blocking);
+			publisher.write(2);
+			reached.recv_timeout(WAIT).expect("the frame never reached the pad");
+			set(&mut publisher, false);
+			set(&mut publisher, true);
+			blocking.remove_probe(probe);
+		} else {
+			set(&mut publisher, false);
 		}
-		block(Duration::from_millis(50));
-	}
-	assert!(pads(&element, "video_").is_empty(), "the disabled pad stayed");
-
-	publisher
-		.catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut("video")
-		.unwrap()
-		.enabled = true;
-	assert_ne!(
-		recorder.written(&mut publisher, 2),
-		pad,
-		"the re-enable reused the ended pad"
-	);
-	stop(session);
-
-	let seen = recorder.seen();
-	assert_eq!(recorder.count(|seen| matches!(seen, Seen::Pad(_))), 2, "{seen:?}");
-	assert!(
-		!seen.contains(&Seen::Start(pad)),
-		"the ended pad started again: {seen:?}"
-	);
-}
-
-/// A disable ends the pad even when the rendition is re-enabled while a push on it is still
-/// blocked downstream, so its actor takes both catalog updates only once the push returns.
-#[test]
-fn a_disable_ends_the_pad_while_its_push_is_blocked() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-
-	let mut publisher = Publisher::new(&origin, Default::default(), video_rendition());
-	let (shutdown, stopping) = watch::channel(false);
-	let session = Session::new(element.downgrade(), stopping, DEFAULT_MAX_DELAY);
-	let pads = session.pads.clone();
-	let consumer = origin.consume();
-	let task =
-		super::RUNTIME.spawn(async move { session.follow_path(&consumer, "room", std::future::pending()).await });
-	let pad = recorder.written(&mut publisher, 1);
-
-	let blocking = element.static_pad(&pad).unwrap();
-	let (blocked, reached) = std::sync::mpsc::channel();
-	let probe = blocking
-		.add_probe(gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER, move |_, _| {
-			let _ = blocked.send(());
-			gst::PadProbeReturn::Ok
-		})
-		.unwrap();
-	publisher.write(2);
-	reached
-		.recv_timeout(Duration::from_secs(10))
-		.expect("the frame never reached the pad");
-
-	let rendition = (TrackKind::Video, "video".to_string());
-	for enabled in [false, true] {
-		publisher
-			.catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.get_mut("video")
-			.unwrap()
-			.enabled = enabled;
-		for _ in 0..200 {
-			if pads.is_listed(&rendition) == enabled {
-				break;
-			}
-			block(Duration::from_millis(50));
+		rig.recorder.await_seen(Seen::Eos(pad.clone()));
+		rig.recorder.await_seen(Seen::Removed(pad.clone()));
+		if !blocked {
+			set(&mut publisher, true);
 		}
-		assert_eq!(pads.is_listed(&rendition), enabled, "the catalog update never applied");
+		let next = rig.recorder.written(&mut publisher, 3);
+		assert_ne!(next, pad, "the re-enable reused the ended pad");
+		rig.stop();
+
+		let seen = rig.recorder.seen();
+		let started = Seen::Start(pad);
+		assert!(!seen.contains(&started), "the ended pad started again: {seen:?}");
 	}
-	blocking.remove_probe(probe);
-
-	recorder.wait("the disabled pad never ended", |seen| {
-		seen.contains(&Seen::Eos(pad.clone())).then_some(())
-	});
-	assert_ne!(
-		recorder.written(&mut publisher, 3),
-		pad,
-		"the re-enable reused the disabled pad"
-	);
-	stop((shutdown, task));
-
-	let seen = recorder.seen();
-	assert!(
-		!seen.contains(&Seen::Start(pad)),
-		"the disabled pad started again: {seen:?}"
-	);
 }
 
-/// A publisher that stops ends its media, a beat later its catalog, then its announcement.
-/// Its pad is held without an EOS until the path is announced again, and the next broadcast
-/// resumes on it.
+/// However a publisher leaves, its pad is held without an EOS until the path is announced again, and
+/// the next broadcast resumes on it. One that stops ends its media, a beat later its catalog, then
+/// its announcement. Or the announcement ends first: the route goes while its tracks carry on, and
+/// the source goes later without finishing them.
 #[test]
-fn an_ended_broadcast_resumes_on_the_same_pad() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
+fn the_next_broadcast_resumes_on_the_same_pad() {
+	for finished in [true, false] {
+		let mut rig = Rig::new();
+		let mut old = Publisher::new(&rig.origin);
+		let mut announced = Announced::new(&rig.origin, "room");
+		announced.wait(RouteKind::Start);
+		rig.follow("room");
+		let pad = rig.recorder.written(&mut old, 1);
+		if finished {
+			old.finish_video();
+			rig.settled();
+			old.catalog.finish().unwrap();
+			drop(old);
+			announced.wait(RouteKind::End);
+		} else {
+			old.withdraw();
+			announced.wait(RouteKind::End);
+			drop(old);
+		}
 
-	let mut old = Publisher::new(&origin, Default::default(), video_rendition());
-	let mut announced = announced(&origin);
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut old, 1);
-
-	old.finish_video();
-	// The media and the catalog travel apart, so their ends arrive apart too.
-	block(Duration::from_millis(100));
-	old.catalog.finish().unwrap();
-	drop(old);
-	await_event(&mut announced, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
-			}
-		)
-	});
-
-	let mut new = Publisher::new(&origin, Default::default(), video_rendition());
-	assert_eq!(
-		recorder.written(&mut new, 2),
-		pad,
-		"the next broadcast moved to another pad"
-	);
-	stop(session);
-	recorder.assert_one_pad_held();
-}
-
-/// The announcement can end before the media does: the route goes while its tracks carry on,
-/// and the source goes later without finishing them. The pad is held from the end, and the
-/// next broadcast resumes on it.
-#[test]
-fn a_source_lost_after_its_end_resumes_on_the_same_pad() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let origin = origin();
-
-	let mut old = Publisher::new(&origin, Default::default(), video_rendition());
-	let mut announced = announced(&origin);
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut old, 1);
-
-	old.route.as_ref().unwrap().withdraw();
-	await_event(&mut announced, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::End,
-				..
-			}
-		)
-	});
-	drop(old);
-
-	let mut new = Publisher::new(&origin, Default::default(), video_rendition());
-	assert_eq!(
-		recorder.written(&mut new, 2),
-		pad,
-		"the next broadcast moved to another pad"
-	);
-	stop(session);
-	recorder.assert_one_pad_held();
+		let mut new = Publisher::new(&rig.origin);
+		assert_eq!(rig.recorder.written(&mut new, 2), pad, "finished={finished}");
+		rig.stop();
+		rig.recorder.assert_one_pad_held();
+	}
 }
 
 /// Restarts, reconnects, and catalog churn interleave on one pad. Each round a new publisher
@@ -2999,99 +1803,46 @@ fn a_source_lost_after_its_end_resumes_on_the_same_pad() {
 /// retirement in turn, so every round lands on the first pad and none ends it.
 #[test]
 fn restarts_under_reconnects_interleave_on_one_pad() {
-	let _pad_ids = pad_ids();
-	let element = element();
-	let recorder = Recorder::attach(&element);
-	let (relisted, applied) = std::sync::mpsc::channel();
-	element.connect_pad_added(move |_, pad| {
-		if pad.name().starts_with("audio_") {
-			let _ = relisted.send(());
-		}
-	});
-	let origin = origin();
-
-	let mut current = (Publisher::new(&origin, Default::default(), video_rendition()), None);
-	let session = follow(&element, &origin);
-	let pad = recorder.written(&mut current.0, 1);
+	let mut rig = Rig::new();
+	let mut current = Publisher::new(&rig.origin);
+	rig.follow("room");
+	let pad = rig.recorder.written(&mut current, 1);
 	for round in 0..4u8 {
 		let tag = 2 + round * 3;
-		let mut next = Publisher::new(&origin, None, video_rendition());
-		assert_eq!(
-			recorder.written(&mut next, tag),
-			pad,
-			"round {round}: the restart moved pads"
-		);
+		let mut next = Publisher::new(&rig.origin);
+		let written = rig.recorder.written(&mut next, tag);
+		assert_eq!(written, pad, "round {round}: the restart moved pads");
 		drop(current);
 
-		// Media delivery does not acknowledge catalog reconciliation. A new audio rendition
-		// in the relist snapshot does: its pad appears only after the video is listed again.
-		// Give each round its own rendition so an earlier round's kept pad cannot acknowledge it.
-		let name = format!("relisted-{round}");
-		let audio = next
-			.broadcast
-			.create_track(
-				name.as_str(),
-				hang::container::track_info(hang::catalog::PRIORITY.audio),
-			)
-			.unwrap();
-		let listed = next.catalog.modify(None).unwrap().video.renditions.clone();
-		next.catalog.modify(None).unwrap().video.renditions.clear();
-		{
-			let mut catalog = next.catalog.modify(None).unwrap();
-			catalog.video.renditions = listed;
-			catalog.audio.renditions.insert(name, audio_rendition());
-		}
-		applied
-			.recv_timeout(Duration::from_secs(10))
-			.expect("the relist never reconciled");
-		assert_eq!(
-			recorder.written(&mut next, tag + 1),
-			pad,
-			"round {round}: the relist moved pads"
-		);
+		let listed = next.edit(|catalog| std::mem::take(&mut catalog.video.renditions));
+		rig.edit(&mut next, |catalog| catalog.video.renditions = listed);
+		let written = rig.recorder.written(&mut next, tag + 1);
+		assert_eq!(written, pad, "round {round}: the relist moved pads");
 
-		let mut announced = announced(&origin);
-		let route = next.route.as_ref().unwrap();
-		route.withdraw();
-		await_event(&mut announced, |event| {
-			matches!(
-				event,
-				moq_net::origin::RouteEvent {
-					kind: moq_net::origin::RouteKind::End,
-					..
-				}
-			)
-		});
-		route.announce().unwrap();
-		assert_eq!(
-			recorder.written(&mut next, tag + 2),
-			pad,
-			"round {round}: the reconnect moved pads"
-		);
-		current = (next, Some(audio));
+		let mut announced = Announced::new(&rig.origin, "room");
+		announced.wait(RouteKind::Start);
+		next.withdraw();
+		announced.wait(RouteKind::End);
+		next.announce();
+		let written = rig.recorder.written(&mut next, tag + 2);
+		assert_eq!(written, pad, "round {round}: the reconnect moved pads");
+		current = next;
 	}
-	stop(session);
-	recorder.assert_one_pad_held();
+	rig.stop();
+	rig.recorder.assert_one_pad_held();
 }
 
 /// A replaced publisher can disappear after resolution but before the run subscribes to its
 /// catalog. Losing it here holds the pads just like losing it during a catalog read.
 #[test]
 fn a_broadcast_ending_before_catalog_subscribe_is_a_lost_source() {
-	let element = element();
-	let origin = origin();
-	let publisher = Publisher::new(&origin, Default::default(), video_rendition());
-	let source = moq_mux::Source::new(origin.consume(), publisher.broadcast.consume());
+	let rig = Rig::new();
+	let publisher = Publisher::new(&rig.origin);
+	let source = moq_mux::Source::new(rig.origin.consume(), publisher.broadcast.consume());
 	drop(publisher);
-	let (_shutdown, shutdown) = watch::channel(false);
-	let (_cancel, mut cancel) = watch::channel(false);
-	let result = super::RUNTIME.block_on(
-		Session::new(element.downgrade(), shutdown, DEFAULT_MAX_DELAY).follow_catalog(
-			source,
-			Default::default(),
-			&mut cancel,
-		),
-	);
+	let (_shutdown, mut shutdown) = watch::channel(false);
+	let session = rig.session(shutdown.clone());
+	let result = super::RUNTIME.block_on(session.follow_catalog(source, Default::default(), &mut shutdown));
 	assert!(result.is_ok(), "{result:?}");
 }
 
@@ -3099,16 +1850,11 @@ fn a_broadcast_ending_before_catalog_subscribe_is_a_lost_source() {
 /// loudly instead of holding its pads.
 #[test]
 fn a_refused_catalog_fails_the_session() {
-	let element = element();
-	let origin = origin();
-	let _route = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
-
-	let (_shutdown, session) = follow(&element, &origin);
-	let err = super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), session).await })
-		.expect("the refusal held the session")
-		.unwrap()
-		.expect_err("the refusal did not fail the session");
+	let mut rig = Rig::new();
+	let options = moq_net::origin::RouteOptions::default();
+	let _route = rig.origin.route("room", options).unwrap();
+	rig.follow("room");
+	let err = rig.ended().expect_err("the refusal did not fail the session");
 	// The catalog consumer subscribes itself, so the refusal surfaces from its first read.
 	assert!(
 		matches!(
@@ -3140,9 +1886,9 @@ struct Relay {
 	close: tokio::sync::mpsc::UnboundedSender<moq_net::Error>,
 	/// Set before a `close` so the redial meets it. The listener stays bound throughout:
 	/// rebinding a freed port races its release and other tests binding port 0.
-	admit: std::sync::Arc<Mutex<Admit>>,
+	admit: Arc<Mutex<Admit>>,
 	/// Dials dropped while [`Admit::Down`] or refused while [`Admit::Refuse`], and a wakeup for each.
-	dropped: tokio::sync::watch::Sender<usize>,
+	dropped: watch::Sender<usize>,
 }
 
 impl Relay {
@@ -3159,9 +1905,9 @@ impl Relay {
 			let mut server = config.init(Default::default()).unwrap().listen().await.unwrap();
 			let port = server.tcp_local_addr().unwrap().port();
 			let serving = origin.clone();
-			let admit = std::sync::Arc::new(Mutex::new(Admit::Serve));
+			let admit = Arc::new(Mutex::new(Admit::Serve));
 			let admitting = admit.clone();
-			let dropped = tokio::sync::watch::Sender::new(0);
+			let dropped = watch::Sender::new(0);
 			let dropping = dropped.clone();
 			let (close, mut closing) = tokio::sync::mpsc::unbounded_channel::<moq_net::Error>();
 			let task = tokio::spawn(async move {
@@ -3202,6 +1948,26 @@ impl Relay {
 				dropped,
 			}
 		})
+	}
+
+	fn admit(&self, admit: Admit) {
+		*self.admit.lock().unwrap() = admit;
+	}
+
+	/// End every session with `err`, and meet the redials as `admit` says.
+	fn interrupt(&self, admit: Admit, err: moq_net::Error) {
+		self.admit(admit);
+		self.close.send(err).unwrap();
+	}
+
+	/// Block until `count` dials were dropped or refused.
+	fn turned_away(&self, count: usize) {
+		let mut dropped = self.dropped.subscribe();
+		let dropped = dropped.wait_for(|dropped| *dropped >= count);
+		let _ = super::RUNTIME
+			.block_on(async { kio::clock::timeout(Duration::from_secs(30), dropped).await })
+			.expect("the elements stopped redialing")
+			.unwrap();
 	}
 
 	fn stop(mut self) {
@@ -3277,7 +2043,7 @@ fn rendered(sink: &gst::Element, publisher: &mut Publisher, tag: u8) {
 	// sink then renders the buffer or drops it as late. Each release waits for that outcome:
 	// a sample awaited for a fixed time is missed whenever the host is slow, which pairs every
 	// later release with the sample before its own.
-	let (outcome, outcomes) = std::sync::mpsc::channel();
+	let (outcome, outcomes) = mpsc::channel();
 	let rendering = outcome.clone();
 	sink.set_property("emit-signals", true);
 	let samples = sink.connect("new-sample", false, move |args| {
@@ -3366,48 +2132,68 @@ fn assert_played_cleanly(pipeline: gst::Pipeline) {
 	assert_eq!(video, 1, "the switch took another pad");
 }
 
+/// A `moqsink` publishing `room` to `relay`.
+struct Sink(crate::sink::MoqSink);
+
+impl Sink {
+	fn new(relay: &Relay) -> Self {
+		let sink = glib::Object::builder::<crate::sink::MoqSink>()
+			.property("url", relay.url.as_str())
+			.property("broadcast", "room")
+			.build();
+		Self(sink)
+	}
+
+	fn pad(&self, track: &str) -> gst::Pad {
+		let pad = self.0.request_pad_simple("sink_%u").unwrap();
+		pad.set_property("track", track);
+		pad
+	}
+
+	/// Start a stream of `caps` on `pad`.
+	fn negotiate(pad: &gst::Pad, caps: gst::Caps) {
+		let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+		assert!(pad.send_event(gst::event::StreamStart::new("stream")));
+		assert!(pad.send_event(gst::event::Caps::new(&caps)));
+		assert!(pad.send_event(gst::event::Segment::new(&segment)));
+	}
+
+	fn push(pad: &gst::Pad, data: bytes::Bytes, pts: gst::ClockTime) {
+		let mut frame = gst::Buffer::from_slice(data);
+		frame.get_mut().unwrap().set_pts(pts);
+		assert_eq!(pad.chain(frame), Ok(gst::FlowSuccess::Ok));
+	}
+
+	fn h264() -> gst::Caps {
+		gst::Caps::builder("video/x-h264")
+			.field("stream-format", "byte-stream")
+			.field("alignment", "au")
+			.build()
+	}
+}
+
 /// Both elements keep their sessions alive across an outage that refuses several redials.
-/// `the_*_retries_without_a_budget` pin that no budget ever ends the retrying.
+/// `the_source_retries_without_a_budget` and the sink's `startup_properties_reach_the_session` pin
+/// that no budget ever ends the retrying.
 #[test]
 fn relay_loss_reconnects_after_refused_redials() {
 	let _pad_ids = pad_ids();
 	let relay = Relay::new();
-	let url = relay.url.clone();
-	let (pipeline, output) = pipeline(&url);
+	let (pipeline, output) = pipeline(&relay.url);
 	// This checks reconnecting, not timing, and moqsink stamps from the wall clock, which the
 	// pipeline's test clock never reaches.
 	output.set_property("sync", false);
-	let sink = glib::Object::builder::<crate::sink::MoqSink>()
-		.property("url", url.as_str())
-		.property("broadcast", "room")
-		.build();
-	let video = sink.request_pad_simple("sink_%u").unwrap();
-	video.set_property("track", "video");
-	sink.set_state(gst::State::Paused).unwrap();
-	assert!(video.send_event(gst::event::StreamStart::new("video")));
-	assert!(
-		video.send_event(gst::event::Caps::new(
-			&gst::Caps::builder("video/x-h264")
-				.field("stream-format", "byte-stream")
-				.field("alignment", "au")
-				.build()
-		))
-	);
-	assert!(video.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
+	let sink = Sink::new(&relay);
+	let video = sink.pad("video");
+	sink.0.set_state(gst::State::Paused).unwrap();
+	Sink::negotiate(&video, Sink::h264());
 	let start = kio::clock::now();
-	let frame = || {
-		let mut frame = gst::Buffer::from_slice(crate::sink::h264_keyframe_au());
-		frame
-			.get_mut()
-			.unwrap()
-			.set_pts(gst::ClockTime::from_nseconds(start.elapsed().as_nanos() as u64));
-		assert_eq!(video.chain(frame), Ok(gst::FlowSuccess::Ok));
-	};
 	let pull =
 		|wait: Duration| output.emit_by_name::<Option<gst::Sample>>("try-pull-sample", &[&(wait.as_nanos() as u64)]);
 	let play = || {
 		for _ in 0..200 {
-			frame();
+			let pts = gst::ClockTime::from_nseconds(start.elapsed().as_nanos() as u64);
+			Sink::push(&video, crate::sink::h264_keyframe_au(), pts);
 			if pull(Duration::from_millis(50)).is_some() {
 				return;
 			}
@@ -3415,28 +2201,20 @@ fn relay_loss_reconnects_after_refused_redials() {
 		panic!("moqsink frames never reached moqsrc");
 	};
 	play();
-	// Past the healthy bar, so the outage redials rather than ending both sessions.
-	block(crate::connection::TEST_HEALTHY * 2);
+	outlast_healthy();
 	let held = pipeline.by_name("src").unwrap().src_pads();
-	*relay.admit.lock().unwrap() = Admit::Down;
-	relay.close.send(moq_net::Error::GoingAway).unwrap();
 	// Two refused redials from each element, so each retried past a failed attempt.
-	let mut dropped = relay.dropped.subscribe();
-	super::RUNTIME
-		.block_on(async {
-			kio::clock::timeout(Duration::from_secs(30), dropped.wait_for(|dropped| *dropped >= 4)).await
-		})
-		.expect("the elements stopped redialing")
-		.unwrap();
+	relay.interrupt(Admit::Down, moq_net::Error::GoingAway);
+	relay.turned_away(4);
 	while pull(Duration::ZERO).is_some() {}
-	*relay.admit.lock().unwrap() = Admit::Serve;
+	relay.admit(Admit::Serve);
 	play();
 	assert_eq!(
 		pipeline.by_name("src").unwrap().src_pads(),
 		held,
 		"reconnect replaced the linked pad"
 	);
-	sink.set_state(gst::State::Null).unwrap();
+	sink.0.set_state(gst::State::Null).unwrap();
 	assert_played_cleanly(pipeline);
 	relay.stop();
 }
@@ -3447,24 +2225,14 @@ fn relay_loss_reconnects_after_refused_redials() {
 fn a_refused_redial_keeps_redialing_after_playback() {
 	let _pad_ids = pad_ids();
 	let relay = Relay::new();
-	let mut publisher = Publisher::new(&relay.origin, Default::default(), video_rendition());
+	let mut publisher = Publisher::new(&relay.origin);
 	let (pipeline, sink) = pipeline(&relay.url);
 	rendered(&sink, &mut publisher, 1);
-	// Past the healthy bar, so the refusals are redials rather than a first session's.
-	block(crate::connection::TEST_HEALTHY * 2);
-	*relay.admit.lock().unwrap() = Admit::Refuse;
-	relay.close.send(moq_net::Error::GoingAway).unwrap();
-	let mut refused = relay.dropped.subscribe();
-	super::RUNTIME
-		.block_on(async {
-			kio::clock::timeout(Duration::from_secs(30), refused.wait_for(|refused| *refused >= 2)).await
-		})
-		.expect("the source stopped redialing after a refusal")
-		.unwrap();
-	let error = pipeline.bus().unwrap().pop_filtered(&[gst::MessageType::Error]);
-	pipeline.set_state(gst::State::Null).unwrap();
+	outlast_healthy();
+	relay.interrupt(Admit::Refuse, moq_net::Error::GoingAway);
+	relay.turned_away(2);
+	assert_played_cleanly(pipeline);
 	relay.stop();
-	assert!(error.is_none(), "a refused redial failed the pipeline: {error:?}");
 }
 
 /// A session the relay closes for a protocol violation ends like any other: the connection
@@ -3473,24 +2241,17 @@ fn a_refused_redial_keeps_redialing_after_playback() {
 fn a_protocol_violation_redials_after_playback() {
 	let _pad_ids = pad_ids();
 	let relay = Relay::new();
-	let mut publisher = Publisher::new(&relay.origin, Default::default(), video_rendition());
+	let mut publisher = Publisher::new(&relay.origin);
 	let (pipeline, sink) = pipeline(&relay.url);
 	rendered(&sink, &mut publisher, 1);
 	// A quick redial can leave the original reader running. Keep the relay down until
 	// the source sees the path go offline, forcing a new catalog run on its return.
-	let src = pipeline
-		.by_name("src")
-		.unwrap()
-		.downcast::<super::super::MoqSrc>()
-		.unwrap();
-	*relay.admit.lock().unwrap() = Admit::Down;
-	relay.close.send(moq_net::Error::ProtocolViolation).unwrap();
-	super::RUNTIME
-		.block_on(async { kio::clock::timeout(Duration::from_secs(10), src.imp().offline.notified()).await })
-		.expect("the source never went offline");
+	let src = pipeline.by_name("src").and_downcast::<super::super::MoqSrc>().unwrap();
+	relay.interrupt(Admit::Down, moq_net::Error::ProtocolViolation);
+	block_on("the source never went offline", src.imp().offline.notified());
 
 	// Count even the buffers a synced sink would drop as late.
-	let (sent, tags) = std::sync::mpsc::channel();
+	let (sent, tags) = mpsc::channel();
 	sink.static_pad("sink")
 		.unwrap()
 		.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
@@ -3503,7 +2264,7 @@ fn a_protocol_violation_redials_after_playback() {
 	clock.set_time(clock.time() + gst::ClockTime::from_mseconds(50));
 	publisher.write(2);
 	clock.set_time(clock.time() + gst::ClockTime::from_mseconds(50));
-	*relay.admit.lock().unwrap() = Admit::Serve;
+	relay.admit(Admit::Serve);
 	rendered(&sink, &mut publisher, 2);
 	assert!(tags.try_iter().all(|tag| tag == 2), "a group played twice");
 	assert_played_cleanly(pipeline);
@@ -3517,141 +2278,68 @@ fn a_protocol_violation_redials_after_playback() {
 fn a_restart_renders_through_a_synced_sink() {
 	let _pad_ids = pad_ids();
 	let relay = Relay::new();
-
-	let mut old = Publisher::new(&relay.origin, Default::default(), video_rendition());
+	let mut old = Publisher::new(&relay.origin);
 	let (pipeline, sink) = pipeline(&relay.url);
 	rendered(&sink, &mut old, 1);
 
 	// Long enough that a restarted run placed at the old segment would be a second late.
 	let clock = test_clock(&sink);
 	clock.set_time(clock.time() + gst::ClockTime::SECOND);
-	let mut new = Publisher::new(&relay.origin, Default::default(), video_rendition());
+	let mut new = Publisher::new(&relay.origin);
 	rendered(&sink, &mut new, 2);
 	assert_played_cleanly(pipeline);
 }
 
-/// A real moqsink restart negotiates audio after video, keeping both held moqsrc pads. Each
-/// generation's frames carry their own pts range, which tells them apart: a stream-start count
-/// would not, since moqsink redialing mid-generation is a new stream on every pad.
+/// A real moqsink restart negotiates audio after video, keeping both held moqsrc pads, and one
+/// that drops the audio ends its pad alone. Each generation's frames carry their own pts range, which
+/// tells them apart: a stream-start count would not, since moqsink redialing mid-generation is a new
+/// stream on every pad.
 #[test]
 fn a_moqsink_restart_keeps_pads_when_caps_arrive_at_different_times() {
 	// Each generation's pts start here times its number.
-	const GENERATION: Duration = Duration::from_secs(10);
-	let _pad_ids = pad_ids();
+	const GENERATION: u64 = 10;
+	let mut rig = Rig::tagging(|buffer| (buffer.pts().unwrap().seconds() / GENERATION) as u8);
 	let relay = Relay::new();
-	let element = element();
-	let (sent, received) = std::sync::mpsc::channel();
-	let added = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-	let count = added.clone();
-	element.connect_pad_added(move |_, pad| {
-		count.fetch_add(1, Ordering::Relaxed);
-		let sent = sent.clone();
-		pad.add_probe(
-			gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
-			move |pad, info| {
-				match &info.data {
-					Some(gst::PadProbeData::Event(event)) => {
-						if let gst::EventView::Eos(_) = event.view() {
-							sent.send((pad.name().to_string(), None)).unwrap();
-						}
-					}
-					Some(gst::PadProbeData::Buffer(buffer)) => {
-						let generation = buffer.pts().unwrap().seconds() / GENERATION.as_secs();
-						sent.send((pad.name().to_string(), Some(generation))).unwrap();
-						return gst::PadProbeReturn::Drop;
-					}
-					_ => {}
-				}
-				gst::PadProbeReturn::Ok
-			},
-		);
-	});
-	let session = follow(&element, &relay.origin);
-	let sink = glib::Object::builder::<crate::sink::MoqSink>()
-		.property("url", relay.url.as_str())
-		.property("broadcast", "room")
-		.build();
-	let video = sink.request_pad_simple("sink_%u").unwrap();
-	video.set_property("track", "video");
-	let audio = sink.request_pad_simple("sink_%u").unwrap();
-	audio.set_property("track", "audio");
-	let caps = gst::Caps::builder("video/x-h264")
-		.field("stream-format", "byte-stream")
-		.field("alignment", "au")
-		.build();
-	let audio_caps = gst::Caps::builder("audio/x-opus")
+	rig.origin = relay.origin.clone();
+	rig.follow("room");
+	let sink = Sink::new(&relay);
+	let [video, audio] = ["video", "audio"].map(|track| sink.pad(track));
+	let opus = gst::Caps::builder("audio/x-opus")
 		.field("rate", 48_000i32)
 		.field("channels", 2i32)
 		.build();
-	let mut held = std::collections::BTreeSet::new();
-	for generation in 0..3 {
+	for generation in 0..3u64 {
 		if generation == 2 {
-			sink.release_request_pad(&audio);
+			sink.0.release_request_pad(&audio);
 		}
-		sink.set_state(gst::State::Paused).unwrap();
-		assert!(video.send_event(gst::event::StreamStart::new("video")));
-		assert!(video.send_event(gst::event::Caps::new(&caps)));
-		assert!(video.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
-		let base = GENERATION.as_millis() as u64 * generation;
-		let keyframe = crate::sink::h264_keyframe_au();
-		for pts in [0, 20, 40] {
-			let mut frame = gst::Buffer::from_slice(keyframe.clone());
-			frame
-				.get_mut()
-				.unwrap()
-				.set_pts(gst::ClockTime::from_mseconds(base + pts));
-			assert_eq!(video.chain(frame), Ok(gst::FlowSuccess::Ok));
-		}
+		sink.0.set_state(gst::State::Paused).unwrap();
+		let push = |pad: &gst::Pad, data: bytes::Bytes| {
+			for ms in [0, 20, 40] {
+				let pts = gst::ClockTime::from_mseconds(generation * GENERATION * 1_000 + ms);
+				Sink::push(pad, data.clone(), pts);
+			}
+		};
+		Sink::negotiate(&video, Sink::h264());
+		push(&video, crate::sink::h264_keyframe_au());
 		if generation < 2 {
-			assert!(audio.send_event(gst::event::StreamStart::new("audio")));
-			assert!(audio.send_event(gst::event::Caps::new(&audio_caps)));
-			assert!(audio.send_event(gst::event::Segment::new(&gst::FormattedSegment::<gst::ClockTime>::new())));
-			for pts in [0, 20, 40] {
-				let mut frame = gst::Buffer::from_slice([0xf8, 0xff, 0xfe]);
-				frame
-					.get_mut()
-					.unwrap()
-					.set_pts(gst::ClockTime::from_mseconds(base + pts));
-				assert_eq!(audio.chain(frame), Ok(gst::FlowSuccess::Ok));
-			}
+			Sink::negotiate(&audio, opus.clone());
+			push(&audio, bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]));
 		}
-		let mut playing = std::collections::BTreeSet::new();
-		// Every (pad, generation or EOS) this generation saw, for a failure to show which pad replayed.
-		let mut seen = Vec::new();
-		let mut dropped = false;
-		let returning = if generation == 2 { 1 } else { 2 };
-		while playing.len() < returning || (generation == 2 && !dropped) {
-			let (pad, run) = received
-				.recv_timeout(Duration::from_secs(10))
-				.expect("both renditions should resume");
-			seen.push((pad.clone(), run));
-			if run.is_none() {
-				assert_eq!(generation, 2, "a returning rendition received EOS");
-				assert!(pad.starts_with("audio_"), "the returning video received EOS");
-				assert!(!dropped, "the dropped rendition ended twice");
-				dropped = true;
-			} else if run == Some(generation) {
-				playing.insert(pad);
-			}
-		}
-		if generation == 0 {
-			held = playing;
-		} else if generation == 1 {
-			assert_eq!(playing, held, "restart replaced a linked pad");
+		let tag = generation as u8;
+		let [video, audio] = ["video_", "audio_"].map(|kind| rig.recorder.pad(kind));
+		rig.recorder.await_seen(Seen::Buffer(video, tag));
+		if generation < 2 {
+			rig.recorder.await_seen(Seen::Buffer(audio, tag));
+			assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Eos(_))), 0);
 		} else {
-			assert!(
-				playing
-					.iter()
-					.all(|pad| held.contains(pad) && pad.starts_with("video_")),
-				"held {held:?}, playing {playing:?}, seen {seen:?}"
-			);
+			rig.recorder.await_seen(Seen::Eos(audio));
 		}
-		sink.set_state(gst::State::Ready).unwrap();
+		sink.0.set_state(gst::State::Ready).unwrap();
 	}
-	assert_eq!(added.load(Ordering::Relaxed), 2);
-	sink.set_state(gst::State::Null).unwrap();
-	stop(session);
-	assert!(received.try_iter().all(|(_, run)| run.is_some()));
+	sink.0.set_state(gst::State::Null).unwrap();
+	rig.stop();
+	assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Pad(_))), 2);
+	assert_eq!(rig.recorder.count(|seen| matches!(seen, Seen::Eos(_))), 1);
 }
 
 /// End to end through a relay: the publisher's session closes without finishing its
@@ -3661,9 +2349,8 @@ fn a_moqsink_restart_keeps_pads_when_caps_arrive_at_different_times() {
 fn a_closed_publisher_session_resumes_on_the_next_start() {
 	let _pad_ids = pad_ids();
 	let relay = Relay::new();
-
 	let local = origin();
-	let mut old = Publisher::new(&local, Default::default(), video_rendition());
+	let mut old = Publisher::new(&local);
 	let session = {
 		let _rt = super::RUNTIME.enter();
 		moq_tokio::connect::Config::default()
@@ -3677,21 +2364,14 @@ fn a_closed_publisher_session_resumes_on_the_next_start() {
 	let (pipeline, sink) = pipeline(&relay.url);
 	rendered(&sink, &mut old, 1);
 
-	let mut announced = announced(&relay.origin);
+	let mut announced = Announced::new(&relay.origin, "room");
+	announced.wait(RouteKind::Start);
 	// Not an application code: a relay forwards one to its readers as the publisher's
 	// verdict, which fails the source.
 	session.abort(moq_net::SessionError::Internal.into());
-	await_event(&mut announced, |event| {
-		matches!(
-			event,
-			moq_net::origin::RouteEvent {
-				kind: moq_net::origin::RouteKind::Offline,
-				..
-			}
-		)
-	});
+	announced.wait(RouteKind::Offline);
 
-	let mut new = Publisher::new(&relay.origin, Default::default(), video_rendition());
+	let mut new = Publisher::new(&relay.origin);
 	rendered(&sink, &mut new, 2);
 	assert_played_cleanly(pipeline);
 }

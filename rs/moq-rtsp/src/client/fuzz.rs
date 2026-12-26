@@ -1,5 +1,5 @@
-//! The RTSP client pulling a camera nobody vouches for: the body of the `rtsp` fuzz target (see
-//! [`crate::fuzz`]).
+//! The RTSP client pulling a camera nobody vouches for: the bodies of the `rtsp` and
+//! `rtsp_describe` fuzz targets (see [`crate::fuzz`]).
 
 use std::sync::LazyLock;
 use std::task::Poll;
@@ -22,6 +22,14 @@ const RTPTIME: u32 = 1000;
 /// How long a pull may outlive its server hanging up: it ends at once, so only a stall gets here.
 const HANGUP: Duration = Duration::from_secs(5);
 
+/// The `rtsp_describe` client's [`Config::timeout`]: a scripted response can leave the client
+/// waiting on bytes the server never sends (say, a `Content-Length` past the body), which only
+/// the timeout ends, so it is short enough to keep the fuzzer fast and well inside [`HANGUP`].
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Separates the sections of an `rtsp_describe` input, none of which a seed contains.
+const SECTION: u8 = 0;
+
 /// The runtime every input's session runs on.
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 	tokio::runtime::Builder::new_current_thread()
@@ -35,12 +43,38 @@ pub(crate) fn rtsp(data: &[u8]) -> bool {
 	let Some((&selector, ops)) = data.split_first() else {
 		return false;
 	};
+	pull(selector, Config::default(), |_| {}, ops)
+}
+
+/// See [`crate::fuzz::rtsp_describe`].
+pub(crate) fn rtsp_describe(data: &[u8]) -> bool {
+	let Some((&selector, rest)) = data.split_first() else {
+		return false;
+	};
+	let mut sections = rest.splitn(4, |&byte| byte == SECTION);
+	let [describe, setup, play, ops] = std::array::from_fn(|_| sections.next().unwrap_or_default());
+	let config = Config {
+		timeout: DESCRIBE_TIMEOUT,
+		..Default::default()
+	};
+	let script = |server: &mut Server| {
+		server.describe = describe.to_vec();
+		server.setup = setup.to_vec();
+		server.play = play.to_vec();
+	};
+	pull(selector, config, script, ops)
+}
+
+/// Pull the presentation `selector` picks from a camera `script` adjusts, which plays `ops` then
+/// hangs up, and return whether the pull succeeded.
+fn pull(selector: u8, config: Config, script: impl FnOnce(&mut Server), ops: &[u8]) -> bool {
 	let media = SETS[usize::from(selector) % SETS.len()];
 	// Real sockets.
 	kio::clock::host_time();
 	RUNTIME.block_on(async {
-		let server = Server::bind(media.to_vec()).await;
-		let mut client = Client::new(server.url(), Config::default()).expect("the server's URL is an RTSP one");
+		let mut server = Server::bind(media.to_vec()).await;
+		script(&mut server);
+		let mut client = Client::new(server.url(), config).expect("the server's URL is an RTSP one");
 		// Placed on the first frame rather than after waiting for every sender report.
 		client.report_wait = Duration::ZERO;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -54,10 +88,12 @@ pub(crate) fn rtsp(data: &[u8]) -> bool {
 			play(&mut session, media, ops).await;
 			session.close().await;
 		};
-		let (pulled, ()) =
-			kio::clock::timeout(HANGUP, futures::future::join(client.pull(&broadcast, &catalog), script))
-				.await
-				.expect("the pull outlived its server hanging up");
+		let (pulled, ()) = kio::clock::timeout(
+			HANGUP,
+			futures_util::future::join(client.pull(&broadcast, &catalog), script),
+		)
+		.await
+		.expect("the pull outlived its server hanging up");
 		listed(&broadcast, &catalog);
 		pulled.is_ok()
 	})
@@ -121,7 +157,7 @@ async fn play(session: &mut Session, media: &[Media], mut ops: &[u8]) {
 }
 
 /// `unix` microseconds as an NTP timestamp (Q32.32 seconds since 1900).
-fn ntp(unix: i128) -> u64 {
+pub(super) fn ntp(unix: i128) -> u64 {
 	let secs = (unix.div_euclid(1_000_000) + NTP_UNIX) as u64;
 	let frac = ((unix.rem_euclid(1_000_000) as u64) << 32).div_ceil(1_000_000);
 	(secs << 32) | frac
@@ -157,9 +193,10 @@ fn report(track: u8, ago: i32) -> Vec<u8> {
 	step((track << 4) | 1, 0, &(-ago).to_le_bytes())
 }
 
-/// Sessions that start on a keyframe, with sender reports, a loss, a fragmented NAL, and a step
-/// back in time, for each presentation.
-pub(crate) fn seeds() -> Vec<Vec<u8>> {
+/// Each target's seeds, keyed by its name: for each presentation, a session that starts on a
+/// keyframe, with sender reports, a loss, a fragmented NAL, and a step back in time, and for
+/// `rtsp_describe`, the server's own DESCRIBE, SETUP, and PLAY responses ahead of it.
+pub(crate) fn seeds() -> Vec<(&'static str, Vec<u8>)> {
 	use crate::fake::*;
 
 	// 30 fps at 90 kHz, and 1024 AAC samples at 48 kHz, in units of 16.
@@ -207,10 +244,15 @@ pub(crate) fn seeds() -> Vec<Vec<u8>> {
 	]
 	.concat();
 
-	vec![
-		[vec![0], h264].concat(),
-		[vec![1], fragmented].concat(),
-		[vec![2], h265].concat(),
-		[vec![3], aac].concat(),
-	]
+	let sessions = [h264, fragmented, h265, aac];
+	let rtsp = sessions
+		.iter()
+		.zip(0..)
+		.map(|(ops, selector)| ("rtsp", [&[selector][..], ops].concat()));
+	let scripted = sessions.iter().zip(0..).map(|(ops, selector)| {
+		let sdp = describe(SETS[usize::from(selector)]);
+		let sections = [&sdp[..], SETUP, PLAY, &ops[..]].join(&SECTION);
+		("rtsp_describe", [&[selector][..], &sections].concat())
+	});
+	rtsp.chain(scripted).collect()
 }

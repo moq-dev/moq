@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 
 import { ObjectDatagram } from "./ietf/datagram.ts";
 import * as Filter from "./ietf/filter.ts";
@@ -20,6 +22,14 @@ import * as Path from "./path.ts";
 import { Cursor, concat, encodeVarint, Reader, Writer } from "./stream.ts";
 import { Timescale } from "./time.ts";
 import { type Holdings, rangesOf, union, Window } from "./window.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const UNSAFE = (1n << 53n) + 1n;
 const FLAGS: GroupFlags = {

@@ -1,10 +1,6 @@
 # `@moq/net/prefix`
 
 ```ts
-export namespace InvalidPrefix {
-	export type Code = "path" | "wildcard";
-}
-
 export class InvalidPrefix extends Error {
 	constructor(code: InvalidPrefix.Code, message: string, options?: ErrorOptions);
 	readonly code: InvalidPrefix.Code;

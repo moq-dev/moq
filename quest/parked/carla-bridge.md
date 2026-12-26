@@ -84,6 +84,18 @@ probe opens the camera's own backend with a CPU picture.
     dev-dependency feature.
   - It submits several frames before collecting output, so pipelined
     encoders are exercised.
+  - Stand-in alignment ([#14100](https://github.com/moq-dev/moq/issues/14100)
+    item 2): `tests/standin/mod.rs` currently uses Vulkan 1.2 core timeline
+    semaphores (`tests/standin/mod.rs:63, 100-104`), calls CPU
+    `device.wait_semaphores` before every slot reuse
+    (`tests/standin/mod.rs:340-354`), and submits the copy and `ready`
+    timeline signal in one `vkQueueSubmit` (`tests/standin/mod.rs:506-514`),
+    so the skipped-slot test (`tests/gpu.rs:433-451`) does not exercise the
+    real plugin's sequence. Align the stand-in with the Unreal plugin
+    (`VK_KHR_timeline_semaphore`, separate empty timeline-signal submit, and
+    unwaited concurrent `SIMULTANEOUS_USE` skipped-slot reacquire), matching
+    the sequence landing in [moq-dev/carla#10](https://github.com/moq-dev/carla/pull/10)
+    and [moq-dev/carla#11](https://github.com/moq-dev/carla/pull/11).
   - `bridge/gpu.sh` gains an AMD branch that runs the test with the host's
     RADV ICD visible to the Nix Vulkan loader.
   - An Intel-only host still skips: the plugin exports `OPAQUE_FD`, which
@@ -93,4 +105,4 @@ probe opens the camera's own backend with a CPU picture.
 
 ## Related
 
-- [GPU CI](/quest/m3/gpu-ci.md) - gates NVIDIA correctness on hardware in the merge queue
+- [GPU CI](/quest/0.24/gpu-ci.md) - gates NVIDIA correctness on hardware in the merge queue

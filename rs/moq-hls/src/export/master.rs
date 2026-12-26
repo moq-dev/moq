@@ -303,6 +303,9 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 }
 
 #[cfg(test)]
+mod label_test;
+
+#[cfg(test)]
 mod limit_test;
 
 #[cfg(test)]

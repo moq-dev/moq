@@ -3,9 +3,9 @@
 //! store heals, a fair fill retries in place and a full refresh converges.
 use super::{Index, Listing, confirmation};
 use crate::consumer::track::Hole;
-use crate::layout::{Entry, Frame, Name, Object};
+use crate::layout::{Entry, Frame, Name, Object, Table};
 use crate::{Info, layout};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use object_store::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -243,7 +243,11 @@ impl Fair for Reader {
 }
 
 fn check_hole(index: &mut Index, left: u64, right: u64, recorded: bool) -> Result<(), &'static str> {
-	let hole = Hole::new(1..3, Some(&media(0, left)), Some(&media(1, right)), index);
+	let table = |i, version| {
+		let bytes = media(i, version).encode(version, false).unwrap();
+		Table::decode(&bytes, bytes.len() as u64, false).unwrap().unwrap()
+	};
+	let hole = Hole::new(1..3, Some(&table(0, left)), Some(&table(1, right)), index);
 	match hole {
 		Hole::Unrecorded(range) if (left == 2 || right == 2) && range == (1..3) => Ok(()),
 		Hole::Recorded { skipped, lost } if left == 3 && right == 3 => {
@@ -261,7 +265,7 @@ fn check_hole(index: &mut Index, left: u64, right: u64, recorded: bool) -> Resul
 
 #[test]
 fn retention_and_read_faults() {
-	kla::checker(Reader::new(Mutation::None))
+	klaw::checker(Reader::new(Mutation::None))
 		.exact()
 		.live(&[Property::settles("FillsRecover", Reader::caught_up)])
 		.unwrap();
@@ -292,7 +296,7 @@ fn catches_unconfirmed_pruning_and_invented_skips() {
 		(Mutation::DropOnGetError, "PrunedConfirmedByList"),
 		(Mutation::InventSkip, "NoInventedContent"),
 	] {
-		let Err(kla::Error::Violation(v)) = kla::checker(Reader::new(mutation)).check() else {
+		let Err(klaw::Error::Violation(v)) = klaw::checker(Reader::new(mutation)).check() else {
 			panic!("missed {mutation:?}")
 		};
 		assert_eq!(v.rule, rule);

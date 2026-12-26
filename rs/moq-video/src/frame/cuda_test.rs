@@ -121,8 +121,8 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let sd = Size::new(160, 96);
 	let color = Color::BT709;
 	let producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
-	let converter = Converter::new(0, color, NonZeroUsize::new(3).unwrap()).expect("CUDA converter");
-	assert_eq!(converter.color(), color);
+	let kernel = ConvertKernel::load(&CudaContext::new(0).expect("CUDA device 0")).expect("conversion kernel");
+	let converter = Converter::new(&kernel, color, NonZeroUsize::new(3).unwrap()).expect("CUDA converter");
 
 	// Round one, RGBA: conversion, resize, and the pool bound.
 	let mut slot = producer.slot();
@@ -159,7 +159,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 	// At the same size the fill is a copy, which must be exact.
 	let mut same = Target::new(&ctx, size).expect("CUDA target");
 	same.fill(&converted).expect("GPU copy");
-	let copied = same.frame().download_i420().unwrap();
+	let copied = download(&same);
 	assert!(
 		copied.y() == actual.y() && copied.u() == actual.u() && copied.v() == actual.v(),
 		"a same-size fill changed the samples"
@@ -168,10 +168,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 
 	let mut target = Target::new(&ctx, sd).expect("CUDA target");
 	target.fill(&converted).expect("GPU resize");
-	let scaled = target.frame().clone();
-	assert_eq!(scaled.size(), sd);
-	assert_eq!(scaled.color(), Some(color));
-	let actual = scaled.download_i420().unwrap();
+	let actual = download(&target);
 	let expected_sd = expected.resize(sd).unwrap();
 	eprintln!(
 		"resize mae y={} u={} v={}",
@@ -209,7 +206,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 	drop(third.convert(&frame).expect("convert into a reused buffer"));
 	eprintln!("pool bound held at capacity 3");
 
-	drop((converted, second, scaled, target, frame));
+	drop((converted, second, target, frame));
 	let slot = completion.wait().await.expect("completion worker stopped");
 	drop(slot);
 
@@ -397,7 +394,8 @@ async fn vulkan_cuda_three_view_workload() {
 
 	// One live buffer per view plus one of slack, the sizing the `Converter`
 	// docs recommend: each SD session scales into its own input.
-	let converter = Converter::new(0, color, NonZeroUsize::new(VIEWS + 1).unwrap()).expect("CUDA converter");
+	let kernel = ConvertKernel::load(&CudaContext::new(0).expect("CUDA device 0")).expect("conversion kernel");
+	let converter = Converter::new(&kernel, color, NonZeroUsize::new(VIEWS + 1).unwrap()).expect("CUDA converter");
 
 	let mut views = Vec::new();
 	for _ in 0..VIEWS {
@@ -636,6 +634,84 @@ async fn vulkan_cuda_auto_external_encode() {
 	}
 }
 
+/// How many CUDA completion workers this process runs, one per open `Converter`.
+/// nextest gives each test its own process, so no other test's are counted.
+fn converters() -> usize {
+	std::fs::read_dir("/proc/self/task")
+		.unwrap()
+		.filter(|task| {
+			// The kernel keeps 15 bytes of "moq-video-vulkan-cuda". A thread that
+			// exited since the listing has no name left to read.
+			std::fs::read_to_string(task.as_ref().unwrap().path().join("comm"))
+				.is_ok_and(|name| name.trim_end() == "moq-video-vulka")
+		})
+		.count()
+}
+
+/// Only an encoder that converts an image itself opens a converter: not a probe,
+/// not CPU input, not a rendition reusing the conversion cached on the image, and
+/// not one given the converted frame.
+#[tokio::test]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
+async fn vulkan_cuda_converter_opens_on_the_first_conversion() {
+	let size = Size::new(320, 192);
+	let color = Color::BT709;
+	let producer = Producer::new(size).expect("NVIDIA Vulkan device required by opted-in test");
+	let device = producer.contract().device;
+	let pixels = gradient(size, Format::Rgba8, 0);
+
+	let mut renditions = Vec::new();
+	for output in [size, Size::new(160, 96)] {
+		let mut config = crate::encode::Config::new(output.width, output.height, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named("nvenc".into());
+		config.input = Some(device);
+		config.color = Some(color);
+		// The smaller rendition also takes the full-size converted frame.
+		config.resize = Some(crate::resize::Config::default());
+		config.probe().await.expect("probe NVENC");
+		let mut encoder = crate::encode::Encoder::new(&config).expect("open NVENC");
+		let cpu = Surface::I420(expected(size, 0, color, output));
+		let packets = encoder
+			.encode_all(&VideoFrame::new(moq_net::Timestamp::ZERO, cpu))
+			.expect("encode a CPU frame");
+		assert_eq!(packets.len(), 1);
+		renditions.push(encoder);
+	}
+	assert_eq!(converters(), 0, "a converter opened before any Vulkan image");
+
+	let mut slot = producer.slot();
+	for capture in 0..2u64 {
+		let ready = capture * 2 + 1;
+		slot.owner_mut()
+			.upload(&pixels, (capture > 0).then_some(ready - 1), ready);
+		// Slot contract: the upload submitted the release and signals this timeline.
+		let (image, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
+		let timestamp = moq_net::Timestamp::from_micros((capture + 1) * 33_333).unwrap();
+		let frame = VideoFrame::new(timestamp, Surface::Vulkan(image.clone()));
+		for encoder in &mut renditions {
+			assert_eq!(encoder.encode_all(&frame).expect("encode a Vulkan image").len(), 1);
+		}
+		let converted = image
+			.converted(color, || panic!("the first rendition cached its conversion"))
+			.unwrap();
+		drop((frame, image));
+
+		let timestamp = moq_net::Timestamp::from_micros((capture + 1) * 33_333 + 16_000).unwrap();
+		let packets = renditions[1]
+			.encode_all(&VideoFrame::new(timestamp, Surface::Cuda(converted)))
+			.expect("encode a converted frame");
+		assert_eq!(packets.len(), 1);
+
+		// The worker returned the slot, so it is running and named by now.
+		slot = completion.wait().await.expect("completion worker stopped");
+		assert_eq!(
+			converters(),
+			1,
+			"only the first rendition converts, at capture {capture}"
+		);
+	}
+}
+
 /// GPU (box filter) and CPU (bilinear convolution) resizes agree on a smooth
 /// gradient.
 #[test]
@@ -646,24 +722,24 @@ fn cuda_resize_matches_cpu() {
 	let (w, h) = (322u32, 242u32); // odd-ish sizes: exercise pitch != width
 	let src_i420 = crate::frame::tests::gradient_i420(w, h);
 
-	// Upload as pitched NV12: Y rows, then interleaved UV rows.
-	let pitch = 512u32;
-	let frame = Frames::new(&ctx).alloc(Size::new(w, h), pitch).unwrap();
-	let mut host = vec![0u8; pitch as usize * h as usize * 3 / 2];
-	for row in 0..h as usize {
-		let dst = row * pitch as usize;
-		host[dst..dst + w as usize].copy_from_slice(&src_i420.y()[row * w as usize..(row + 1) * w as usize]);
-	}
-	let (cw, ch) = (w as usize / 2, h as usize / 2);
-	for row in 0..ch {
-		let dst = (h as usize + row) * pitch as usize;
-		for col in 0..cw {
-			host[dst + 2 * col] = src_i420.u()[row * cw + col];
-			host[dst + 2 * col + 1] = src_i420.v()[row * cw + col];
-		}
-	}
-	// SAFETY: the frame's buffer is exactly host.len() bytes.
-	unsafe { result::memcpy_htod_sync(frame.device_ptr(), &host) }.unwrap();
+	let mut nv12 = src_i420.y().to_vec();
+	nv12.extend(src_i420.u().iter().zip(src_i420.v()).flat_map(|(u, v)| [*u, *v]));
+	let frame = decoded(&Frames::new(&ctx), &ctx, Size::new(w, h), &nv12);
+	assert!(frame.pitch > w);
+
+	// A consumer can request packed NV12 without copying the source padding.
+	assert_eq!(frame.device_ordinal(), ctx.ordinal());
+	let pool = Arc::new(Pool::new(Device::new(&ctx), None));
+	let packed = Frame::pooled(pool.reserve().unwrap(), Size::new(w, h), w, None).unwrap();
+	let stream = ctx.new_stream().unwrap();
+	let dst = Destination {
+		ptr: packed.buf.ptr(),
+		len: nv12_len(h, w).unwrap(),
+		pitch: w,
+	};
+	// SAFETY: packed is a distinct allocation of that length on this stream's device.
+	unsafe { frame.copy_to_device(dst, stream.cu_stream().cast()) }.unwrap();
+	assert_eq!(packed.download_i420().unwrap().data, src_i420.data);
 
 	let scaled = frame.resize(Size::new(160, 120)).unwrap();
 	let gpu = scaled.download_i420().unwrap();
@@ -675,11 +751,22 @@ fn cuda_resize_matches_cpu() {
 	assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
 }
 
-fn gray_frame(pool: &Frames) -> Frame {
-	let frame = pool.alloc(Size::new(32, 32), 32).unwrap();
-	// SAFETY: allocation made its context current and the frame owns the full buffer.
-	unsafe { result::memset_d8_sync(frame.device_ptr(), 128, frame.buf.len) }.unwrap();
-	frame
+/// The picture in `target`, read back to the CPU.
+fn download(target: &Target) -> I420 {
+	let buffer = target.buffer();
+	I420::from_nv12(&buffer.download().unwrap(), Size::new(buffer.width(), buffer.height())).unwrap()
+}
+
+/// A frame as NVDEC returns one, holding the packed `nv12` picture.
+fn decoded(frames: &Frames, ctx: &Arc<CudaContext>, size: Size, nv12: &[u8]) -> Frame {
+	let mut buffer =
+		kodecs_nvenc::cuda::Buffer::new(ctx, kodecs_nvenc::cuda::Size::new(size.width, size.height)).unwrap();
+	buffer.upload(nv12).unwrap();
+	frames.wrap(buffer)
+}
+
+fn gray_frame(frames: &Frames, ctx: &Arc<CudaContext>) -> Frame {
+	decoded(frames, ctx, Size::new(32, 32), &[128; 32 * 32 * 3 / 2])
 }
 
 #[test]
@@ -688,7 +775,7 @@ fn resize_releases_idle_context() {
 	let ctx = CudaContext::new(0).unwrap();
 	let context = Arc::downgrade(&ctx);
 	let pool = Frames::new(&ctx);
-	let frame = gray_frame(&pool);
+	let frame = gray_frame(&pool, &ctx);
 	let mut target = Target::new(&ctx, Size::new(16, 16)).unwrap();
 	target.fill(&frame).unwrap();
 	let loaded = Arc::downgrade(&kernels(&ctx).unwrap());
@@ -707,7 +794,7 @@ fn resize_reuses_kernels_between_frames() {
 	let ctx = CudaContext::new(0).unwrap();
 	let pool = Frames::new(&ctx);
 	let resize = || {
-		let frame = gray_frame(&pool);
+		let frame = gray_frame(&pool, &ctx);
 		frame.resize(Size::new(16, 16)).unwrap();
 	};
 	resize();
@@ -716,4 +803,33 @@ fn resize_reuses_kernels_between_frames() {
 	assert!(Arc::ptr_eq(&first.upgrade().unwrap(), &kernels(&ctx).unwrap()));
 	drop(pool);
 	assert!(first.upgrade().is_none());
+}
+
+/// The refusals need no GPU, so they run on every host.
+#[test]
+fn copy_destination_must_hold_the_frame() {
+	let size = Size::new(320, 240);
+	let exact = Destination {
+		ptr: 0x1000,
+		len: 512 * 240 * 3 / 2,
+		pitch: 512,
+	};
+	exact.check(size).unwrap();
+
+	// One byte short of the last row.
+	let short = Destination {
+		len: exact.len - 1,
+		..exact
+	};
+	assert!(short.check(size).unwrap_err().to_string().contains("needs 184320"));
+
+	// The same buffer after the stream grew to a taller picture.
+	assert!(exact.check(Size::new(320, 360)).is_err());
+
+	// Rows would overlap, however long the buffer is.
+	let narrow = Destination { pitch: 319, ..exact };
+	assert!(narrow.check(size).unwrap_err().to_string().contains("pitch 319"));
+
+	let null = Destination { ptr: 0, ..exact };
+	assert!(null.check(size).unwrap_err().to_string().contains("null"));
 }

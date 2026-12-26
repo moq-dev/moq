@@ -249,6 +249,55 @@ test("hidden exclusions nest under publish, written as the Rust crate writes the
 	}
 });
 
+test("a tunnel-only grant is useful, spelled as the Rust crate writes it", () => {
+	const grant: Grant = { dial: ["svc"], accept: [""] };
+	expect(GrantSchema.parse(grant)).toEqual(grant);
+	// An older relay refuses even an empty verb, so parsing drops it.
+	const media = GrantSchema.parse({ publish: ["a"], dial: [], accept: [] });
+	expect(Object.keys(media)).toEqual(["publish"]);
+	for (const bad of [
+		{ dial: [], accept: [] },
+		{ dial: ["svc/**"] },
+		{ accept: ["**"] },
+		{ dial: "svc" },
+		{ accept: { path: ["svc"], rate: 1000 } },
+		{ publish: [""], dial: null },
+	]) {
+		expect(GrantSchema.safeParse(bad).success).toBe(false);
+	}
+});
+
+test("a push-only grant is useful, spelled as the Rust crate writes it", () => {
+	for (const grant of [{ push: ["inbox"] }, { listen: [""] }, { push: ["a"], listen: ["b"] }] satisfies Grant[]) {
+		expect(GrantSchema.parse(grant)).toEqual(grant);
+	}
+	// An older relay refuses even an empty verb, so parsing drops it.
+	expect(GrantSchema.parse({ publish: ["a"], push: [], listen: [] })).toEqual({ publish: ["a/**"] });
+});
+
+test("grant metadata passes through as given, and a refusal never echoes it", () => {
+	const metadata = JSON.parse('{"user":"alice","__proto__":"kept"}');
+	expect(JSON.stringify(GrantSchema.parse({ publish: [""], metadata }))).toBe(
+		'{"publish":["**"],"metadata":{"user":"alice","__proto__":"kept"}}',
+	);
+	// A relay that predates the field refuses even an empty set, so parsing drops it.
+	expect(GrantSchema.parse({ publish: [""], metadata: {} })).toEqual({ publish: ["**"] });
+
+	for (const bad of [
+		"secret",
+		["secret"],
+		{ secret: 7 },
+		{ "": "secret" },
+		{ user: "secret\n" },
+		// Lone surrogates, which only pair up once joined.
+		{ "secret\ud83d": "\ude00" },
+	]) {
+		const { error } = GrantSchema.safeParse({ publish: [""], metadata: bad });
+		expect(error?.message).toContain("metadata must be");
+		expect(error?.message).not.toContain("secret");
+	}
+});
+
 test("a grant with a field the relay does not know is refused", () => {
 	for (const extra of [{ publish_rate: 8000 }, { upstream: true }, { future: {} }, { link: "downstream" }]) {
 		expect(GrantSchema.safeParse({ publish: [""], ...extra }).success).toBe(false);
@@ -291,7 +340,9 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 		});
 		expect(RefusalSchema.parse({ reason })).toEqual({ reason });
 	}
-	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
+	for (const reason of ["limit", "future"]) {
+		expect(RefusalSchema.parse({ reason })).toEqual({ reason: "refused" });
+	}
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
 });
 

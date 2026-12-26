@@ -37,7 +37,10 @@ fi
 
 if ! sysroot=$(rustup run nightly rustc --print sysroot 2>/dev/null); then
     if command -v nix >/dev/null; then
-        sysroot=$(nix build --no-link --print-out-paths .#rust-nightly)
+        # Root the toolchain so a store collection cannot delete it between runs.
+        # mbx may have evicted the directory a `target` symlink points to, so create that.
+        mkdir -p "$(readlink -m "${CARGO_TARGET_DIR:-$PWD/target}")"
+        sysroot=$(nix build --out-link "${CARGO_TARGET_DIR:-$PWD/target}/nix-rust-nightly" --print-out-paths .#rust-nightly)
     else
         echo "rs: the nightly toolchain is missing: rustup toolchain install nightly" >&2
         exit 1

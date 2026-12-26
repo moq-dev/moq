@@ -1,7 +1,7 @@
 {
 	"name": "@moq/watch",
 	"type": "module",
-	"version": "0.22.1",
+	"version": "0.22.2",
 	"description": "Watch Media over QUIC broadcasts",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
@@ -23,7 +23,7 @@
 	],
 	"scripts": {
 		"build": "rm -rf dist && vite build && tsc -p tsconfig.build.json && bun ../common/package.ts && bun check --no-script -p test-dts/tsconfig.json && bun check --no-script -p test-dts/tsconfig.nodenext.json",
-		"check": "bun check --no-script",
+		"check": "bun check --no-script && bun check --no-script -p bench/tsconfig.json",
 		"test": "bun test --only-failures",
 		"release": "bun ../common/release.ts"
 	},
@@ -44,9 +44,8 @@
 		"@moq/ui": "workspace:^",
 		"@moq/video": "workspace:^",
 		"@types/audioworklet": "^0.0.103",
-		"@types/bun": "^1.4.5",
-		"playwright": "1.64.1",
-		"typescript": "7.1.1-rc",
-		"vite": "^8.4.3"
+		"@types/bun": "^1.5.0",
+		"typescript": "7.1.2",
+		"vite": "^8.4.6"
 	}
 }

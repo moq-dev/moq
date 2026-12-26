@@ -107,21 +107,22 @@ pub struct Relay {
 	/// Live sessions on this node, listed and nudged from the internal listener.
 	sessions: crate::session::Registry,
 	/// The thread-per-core QUIC workers, already bound and waiting to be split
-	/// and run. `None` unless `runtime.workers` is configured, in which case
-	/// `server` carries no QUIC listener of its own.
+	/// and run. `None` on the shared runtime, where `server` carries the QUIC
+	/// listener instead.
 	workers: Option<moq_tokio::worker::Workers>,
 	/// The io_uring QUIC workers, already bound and waiting for
-	/// [`serve`](crate::uring::Spawned::serve). `None` unless both
-	/// `runtime.workers` and `runtime.io_uring` are configured, in which case
-	/// they own the QUIC listen address instead of `workers`.
+	/// [`serve`](crate::uring::Spawned::serve). `None` unless `runtime.io_uring`
+	/// is set, in which case they own the QUIC listen address instead of `workers`.
 	#[cfg(uring)]
 	uring: Option<crate::uring::Workers>,
 	/// The cluster's own QUIC listener, requiring a client certificate. `None`
 	/// unless `cluster.listen.bind` is set.
 	peers: Option<moq_tokio::Listener>,
-	/// The tokio QUIC listener's demux, which every worker shares. `None` when
-	/// nothing on tokio serves QUIC: a stream-only relay, or the io_uring workers.
+	/// The QUIC listener's demux, which every worker shares, until its WebRTC
+	/// feed is taken. `None` for a stream-only relay.
 	demux: Option<moq_tokio::quic::demux::Demux>,
+	/// The same demux, which hands out one SRT feed at a time.
+	srt: Option<moq_tokio::quic::demux::Demux>,
 	/// The sockets this relay hands to the relay that replaces it. `None` unless
 	/// `handoff.socket` is set.
 	handoff: Option<crate::handoff::Handoff>,
@@ -192,16 +193,33 @@ impl Relay {
 		// so the server below must not also try to bind it.
 		let io_uring = config.runtime.io_uring();
 
-		// Workers and the stream server split one relay across listeners, so they share
-		// one loaded identity. A lone server loads its own, only if a listener needs it.
-		let served = config.runtime.workers().map(|_| config.listen.tls.load()).transpose()?;
+		// Load once for all workers and streams, leaving plaintext-only configurations
+		// intact for the server to reject unused TLS settings.
 		let mut listen = config.listen.clone();
-		if served.is_some() {
-			listen.tls = Default::default();
+		if config.web.https.generated.is_some() {
+			// Already generated, and HTTPS serves it even with no TLS listener here.
+			listen.tls.generate.clear();
 		}
+		let tcp_tls = listen.tcp.bind.is_some() && listen.tcp.tls == Some(true);
+		let served = (config.runtime.workers().is_some() || listen.serves_quic() || tcp_tls)
+			.then(|| {
+				let mut tls = std::mem::take(&mut listen.tls);
+				if let Some(generated) = &config.web.https.generated {
+					tls.identity = Some(generated.clone());
+				}
+				tls.load()
+			})
+			.transpose()
+			.context("check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root")?;
 
-		// Shared by whichever tokio listener serves QUIC, so one feed and one set of
-		// counters covers every worker.
+		// Every port that takes MoQ sessions takes links too.
+		let link = config.kixel.listen(
+			config.quic.resolve().receive_window,
+			config.limits.peer.quic.receive_window,
+		)?;
+
+		// Shared by whichever listener serves QUIC, so one feed and one set of counters
+		// covers every worker.
 		let demux = moq_tokio::quic::demux::Demux::default();
 
 		let workers = match config.runtime.workers() {
@@ -212,8 +230,18 @@ impl Relay {
 				server.quic = config.quic.clone();
 				server.admission = shutdown.admission.clone();
 				server.demux = demux.clone();
+				server.link = link;
 				let workers = sockets.workers(server, worker);
-				Some(workers.context("failed to start the QUIC workers")?)
+				Some(workers.with_context(|| {
+					format!(
+						"failed to start the QUIC workers at {}",
+						config
+							.listen
+							.bind
+							.clone()
+							.unwrap_or(moq_tokio::listen::Bind::Addr(moq_tokio::server::DEFAULT_BIND))
+					)
+				})?)
 			}
 			_ => None,
 		};
@@ -230,6 +258,8 @@ impl Relay {
 				server.listen = listen.clone();
 				server.quic = config.quic.clone();
 				server.tls = served.clone();
+				server.demux = demux.clone();
+				server.link = link;
 				Some(
 					crate::uring::Workers::bind(server, worker, &mut sockets)
 						.context("failed to start the io_uring QUIC workers")?,
@@ -256,6 +286,7 @@ impl Relay {
 		server_config.quic = config.quic.clone();
 		server_config.admission = shutdown.admission.clone();
 		server_config.demux = demux.clone();
+		server_config.link = link;
 		let server = match quic_owned_elsewhere {
 			true => server_config.init_streams()?,
 			false => server_config.init()?,
@@ -269,7 +300,10 @@ impl Relay {
 				peers.listen = listen;
 				peers.quic = config.quic.clone();
 				peers.admission = peer_shutdown.admission.clone();
-				Some(peers.init().context("failed to start the cluster listener")?)
+				peers.link = link;
+				Some(peers.init().context(
+					"failed to start the cluster listener (--cluster-listen-cert, --cluster-listen-key, --cluster-listen-root)",
+				)?)
 			}
 			None => None,
 		};
@@ -281,11 +315,7 @@ impl Relay {
 		let uring_addr: Option<std::net::SocketAddr> = None;
 		let addr = workers_addr.or(uring_addr).or_else(|| server.local_addr());
 
-		// The io_uring workers serve QUIC without the demux, and a stream-only relay
-		// has no UDP port at all.
-		#[cfg(uring)]
-		let demux = (addr.is_some() && uring.is_none()).then_some(demux);
-		#[cfg(not(uring))]
+		// A stream-only relay has no UDP port to share.
 		let demux = addr.is_some().then_some(demux);
 
 		let cache = config.cache.init()?;
@@ -313,6 +343,8 @@ impl Relay {
 		let mut cluster_options = cluster::Options::new(config.cluster)
 			.with_cache(cache)
 			.with_stats(config.stats);
+		cluster_options.kixel = config.kixel;
+		cluster_options.implementation = config.listen.implementation.clone();
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(peer_shutdown.clone());
@@ -342,6 +374,15 @@ impl Relay {
 			cluster = cluster.with_advertise(advertise);
 		}
 
+		// The same identity serves QUIC and `tls://`, so it is reported under QUIC unless
+		// the relay is stream-only. Without either there is no certificate to report.
+		let tls_acceptor = server.tls_acceptor();
+		let served = match (addr, &tls_acceptor) {
+			(Some(_), _) => Some(("quic", certificates.clone())),
+			(None, Some(_)) => Some(("tcp", certificates.clone())),
+			(None, None) => None,
+		};
+
 		let sessions = crate::session::Registry::new();
 		let (ready, _) = tokio::sync::watch::channel(Startup::Starting);
 		let http = match config.web.http.listen {
@@ -357,7 +398,7 @@ impl Relay {
 			.with_listen(&config.listen)?
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
-			.with_tls_acceptor(server.tls_acceptor())
+			.with_tls_acceptor(tls_acceptor)
 			.build();
 		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
@@ -392,6 +433,10 @@ impl Relay {
 			.with_listeners(server.accept_health())
 			.with_tokio(tokio_metrics)
 			.bind()?;
+		let internal = internal
+			.with_certificates(served)
+			.with_certificates(web.https_certificates().map(|certs| ("https", certs)))
+			.with_certificates(peers.as_ref().map(|peers| ("cluster", peers.certificates())));
 		let internal = internal.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
 		// Bound but not yet serving: registering here (rather than after the
 		// threads start) is what gives every worker a series from the first
@@ -436,6 +481,7 @@ impl Relay {
 			workers,
 			#[cfg(uring)]
 			uring,
+			srt: demux.clone(),
 			demux,
 			handoff,
 			alone,
@@ -492,11 +538,21 @@ impl Relay {
 	/// for an embedder's WebRTC stack to serve and answer through the same port.
 	///
 	/// Until it is taken, and once it is dropped, that traffic is
-	/// dropped and counted. `None` once taken, or when no tokio listener serves
-	/// QUIC: a stream-only relay, or one on the io_uring workers, which do not
-	/// split the port yet.
+	/// dropped and counted. `None` once taken, or for a stream-only relay, which has
+	/// no such port.
 	pub fn webrtc(&mut self) -> Option<moq_tokio::quic::demux::WebRtc> {
 		self.demux.take().map(|demux| demux.webrtc())
+	}
+
+	/// SRT arriving on the QUIC port, for an embedder's SRT listener (`moq_srt::Server::feed`)
+	/// to serve and answer through the same port: each caller's handshake request, then its
+	/// session once the listener pins it.
+	///
+	/// Until it is taken, and once it is dropped, that traffic is dropped and counted.
+	/// `None` while a feed taken earlier on the same listening sockets is alive, or for a
+	/// stream-only relay.
+	pub fn srt(&self) -> Option<moq_tokio::quic::demux::Srt> {
+		self.srt.as_ref().and_then(moq_tokio::quic::demux::Demux::srt)
 	}
 
 	/// The RTMP and RTMPS connections the public web listeners classify, for the
@@ -513,7 +569,8 @@ impl Relay {
 
 	/// The stats producer, for publishing extra counters through the same registry.
 	/// The cluster holds it, so publishing lasts as long as the cluster and its
-	/// driver do, whether or not this handle is cloned.
+	/// driver do, whether or not this handle is cloned, or until the relay's final
+	/// drain finds every accepted session gone and no public HTTP response in flight.
 	pub fn stats(&self) -> &moq_stats::Producer {
 		&self.cluster.shared.stats_producer
 	}
@@ -537,7 +594,7 @@ impl Relay {
 		&self.web
 	}
 
-	/// The internal (ops) surface: `/metrics`, `/health`, `/nodes`, `/sessions`.
+	/// The internal (ops) surface: `/metrics`, `/health`, `/ready`, `/nodes`, `/sessions`.
 	/// Call [`internal::Internal::routes`] and hand extras to [`Self::with_internal`].
 	pub fn internal(&self) -> &internal::Internal {
 		&self.internal
@@ -567,7 +624,7 @@ impl Relay {
 	///
 	/// Build `routes` from [`web::Web::routes`] plus whatever the
 	/// application nests or merges; this replaces the router, so a bare
-	/// `Router::new()` drops every built-in route (health, certificate
+	/// `Router::new()` drops every built-in route (health, ready, certificate
 	/// fingerprint, announced, fetch, WebSocket). [`Self::run`] still owns the
 	/// listeners.
 	#[must_use = "the relay with the extra routes is returned"]
@@ -581,7 +638,7 @@ impl Relay {
 	///
 	/// Build `routes` from [`internal::Internal::routes`] plus extras;
 	/// this replaces the router, so a bare `Router::new()` drops `/metrics`,
-	/// `/health`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
+	/// `/health`, `/ready`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
 	#[must_use = "the relay with the extra routes is returned"]
 	pub fn with_internal(mut self, routes: Router) -> Self {
 		self.internal_routes = Some(routes);
@@ -606,8 +663,8 @@ impl Relay {
 	/// the cluster, and serve both HTTP surfaces. Notifies systemd once
 	/// everything is up. Returns once a drain started by a signal (see
 	/// [`Self::with_signals`]) or [`shutdown::Trigger::start`] ends, as soon as
-	/// every session has left or at the drain deadline, with every listener
-	/// released and every worker joined. With [`Config::cluster_shutdown`], waits
+	/// every session has left and every public HTTP response has ended, or at the
+	/// drain deadline, with every listener released and every worker joined. With [`Config::cluster_shutdown`], waits
 	/// for both drains, keeping the cluster running between them.
 	///
 	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]
@@ -674,7 +731,7 @@ impl Relay {
 			workers,
 			#[cfg(uring)]
 			uring,
-			handoff,
+			mut handoff,
 			alone,
 			..
 		} = self;
@@ -689,6 +746,14 @@ impl Relay {
 			"no --auth-url or --auth-public configured; nobody can authenticate (an embedder decides by taking Relay::admissions)"
 		);
 
+		// As early as it can be, so the routes of the relay this one replaces are here by
+		// the time a cluster peer moves over from it.
+		if let Some(handoff) = handoff.as_mut()
+			&& shutdown.deadline().is_none()
+		{
+			handoff.link(&cluster);
+		}
+
 		// Validate the cluster and bind its LAN advertisement before claiming to be
 		// ready: the `cluster.run()` below is first polled after the notify, so a bad
 		// key or an mDNS failure would otherwise release the units depending on a
@@ -701,6 +766,8 @@ impl Relay {
 		// release the units depending on a relay that is about to exit.
 		#[cfg(all(uring, feature = "jemalloc"))]
 		let worker_metrics = uring.as_ref().map(crate::uring::Workers::metrics);
+		#[cfg(feature = "jemalloc")]
+		let worker_runtimes = workers.as_ref().map(moq_tokio::worker::Workers::runtimes);
 
 		#[cfg(uring)]
 		let mut uring = uring
@@ -729,9 +796,8 @@ impl Relay {
 		// After the last step that can fail, since a handler outlives a
 		// failed `run`, and before anything accepts a session a signal would kill
 		// without a GOAWAY.
-		// Nothing awaits from here to the drain below but the note to the relay this
-		// one replaces, so a signal caught in between starts the drain at its first
-		// poll, as one just after READY would.
+		// Nothing awaits from here to the drain below, so a signal caught in between
+		// starts the drain at its first poll, as one just after READY would.
 		let mut handlers = signals.then(shutdown::Signals::new).transpose()?;
 		// Before READY too, which is when a stand-in starts passing SIGUSR2 on.
 		#[cfg(unix)]
@@ -749,13 +815,12 @@ impl Relay {
 		}
 
 		// An embedder that already stopped the relay gets a drain, not a READY.
+		let mut took = None;
 		if shutdown.deadline().is_none() {
-			// The relay this one replaces stops accepting and drains, so READY means
-			// this one serves in its place. Its stream and web listeners are this
-			// relay's too, and queue what arrives until the loops below accept.
-			if let Some(handoff) = handoff.as_ref() {
-				handoff.took().await;
-			}
+			// The relay this one replaces stops accepting and drains once this one has its
+			// routes, which READY does not wait for: this one serves already. The other's
+			// stream and web listeners are this relay's too, so either may accept until then.
+			took = handoff.as_mut().map(|handoff| handoff.took(shutdown.clone()));
 			ready.send_replace(Startup::Serving);
 
 			#[cfg(unix)]
@@ -763,17 +828,20 @@ impl Relay {
 			let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 		}
 
-		#[cfg(all(uring, feature = "jemalloc"))]
+		#[cfg(feature = "jemalloc")]
 		let jemalloc = async move {
-			match worker_metrics {
+			#[cfg(uring)]
+			if let Some(workers) = worker_metrics {
+				return moq_tokio::jemalloc::run_with_workers(|| workers.iter().map(|w| w.tasks()).sum()).await;
+			}
+			match worker_runtimes {
 				Some(workers) => {
-					moq_tokio::jemalloc::run_with_workers(|| workers.iter().map(|w| w.tasks()).sum()).await
+					let tasks = || workers.iter().map(|w| w.metrics().num_alive_tasks() as u64).sum();
+					moq_tokio::jemalloc::run_with_workers(tasks).await
 				}
 				None => moq_tokio::jemalloc::run().await,
 			}
 		};
-		#[cfg(all(not(uring), feature = "jemalloc"))]
-		let jemalloc = moq_tokio::jemalloc::run();
 		#[cfg(not(feature = "jemalloc"))]
 		let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
@@ -802,7 +870,7 @@ impl Relay {
 		// way. A worker only stops on error or on shutdown, so the first one to
 		// finish ends the relay the same way the shared accept loop does.
 		let quic_workers = {
-			let mut running = futures::stream::FuturesUnordered::new();
+			let mut running = futures_util::stream::FuturesUnordered::new();
 			if let Some(workers) = workers.as_mut() {
 				for member in workers.members() {
 					let index = member.index();
@@ -821,7 +889,7 @@ impl Relay {
 			}
 
 			async move {
-				use futures::StreamExt;
+				use futures_util::StreamExt;
 				match running.next().await {
 					Some(res) => res,
 					None => std::future::pending().await,
@@ -834,8 +902,7 @@ impl Relay {
 		// With the QUIC listener owned by a worker group, the shared server has
 		// only the `tcp`/`unix` stream listeners left, and a config with none
 		// of those has nothing to accept: its loop would fail with
-		// `NoBackend` immediately and take the healthy relay down. Pend instead;
-		// the workers are what serve.
+		// `NoBackend` immediately and take the healthy relay down. Only wait for shutdown.
 		#[cfg(uring)]
 		let quic_on_workers = has_workers || uring_serving;
 		#[cfg(not(uring))]
@@ -859,17 +926,16 @@ impl Relay {
 		};
 
 		let stop_streams = stop_external();
+		let stream_drain = shutdown_trigger.clone();
 		let serve_shared = Box::pin(async {
-			if quic_on_workers && server.accept_health().is_empty() {
-				return std::future::pending().await;
-			}
+			let listening = !quic_on_workers || !server.accept_health().is_empty();
 			// Keep the large accept loop off the Windows main stack.
 			tokio::select! {
 				biased;
 				() = stop_streams => {}
-				res = Box::pin(serve_listening(&mut server, &cluster, &auth, &shutdown, &sessions)) => return res,
+				res = Box::pin(serve_listening(&mut server, &cluster, &auth, &shutdown, &sessions)), if listening => return res,
 			}
-			server.close_streams().await;
+			retire_streams(&mut server, &stream_drain).await;
 			// Keep refusing QUIC handshakes on the shared socket. It can
 			// also carry cluster dials and demultiplexed traffic.
 			if server.local_addr().is_some() {
@@ -890,11 +956,13 @@ impl Relay {
 		let handoff = {
 			let drain = shutdown_trigger.clone();
 			let window = shutdown.drain_timeout;
+			let cluster = cluster.clone();
 			async move {
 				let Some(handoff) = handoff else {
 					return std::future::pending().await;
 				};
 				let events = crate::handoff::Events {
+					cluster,
 					handed: handed_tx,
 					alone,
 					drain,
@@ -921,7 +989,13 @@ impl Relay {
 			Err(err) = quic_workers => Err(err).context("QUIC workers failed"),
 			err = uring_failed => Err(err).context("io_uring QUIC workers failed"),
 			Err(err) = jemalloc => Err(err).context("jemalloc profiler failed"),
-			() = drain(shutdown_trigger, shutdown.clone(), handlers.as_mut()) => Ok(()),
+			// Joined, so a relay stopped as soon as it is READY still has the one it replaces drain.
+			_ = async {
+				tokio::join!(
+					drain(shutdown_trigger, shutdown.clone(), handlers.as_mut()),
+					futures_util::future::OptionFuture::from(took),
+				)
+			} => Ok(()),
 			else => Ok(()),
 		};
 
@@ -1010,6 +1084,13 @@ async fn until_stopped<T>(
 	std::future::pending().await
 }
 
+/// GOAWAY can send a client straight back to the shared listener. Join the
+/// old accept loops first so they cannot take and cancel that handshake.
+async fn retire_streams(server: &mut moq_tokio::Listener, drain: &shutdown::Trigger) {
+	server.close_streams().await;
+	drain.start();
+}
+
 /// A relay without handoff drops its sender without ever handing over.
 async fn handed_set(mut handed: tokio::sync::watch::Receiver<bool>) {
 	if handed.wait_for(|handed| *handed).await.is_err() {
@@ -1022,11 +1103,11 @@ fn log_drained(phase: Option<&str>, drained: shutdown::Drained) {
 	match (phase, drained.forced) {
 		(Some(phase), 0) => tracing::info!(phase, elapsed = ?drained.elapsed, "drain ended with every session gone"),
 		(Some(phase), forced) => {
-			tracing::warn!(phase, elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions")
+			tracing::warn!(phase, elapsed = ?drained.elapsed, forced, forced_links = drained.forced_links, "drain deadline force-closed sessions")
 		}
 		(None, 0) => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
 		(None, forced) => {
-			tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting")
+			tracing::warn!(elapsed = ?drained.elapsed, forced, forced_links = drained.forced_links, "drain deadline force-closed sessions; exiting")
 		}
 	}
 }
@@ -1103,23 +1184,23 @@ async fn serve_listening(
 	sessions: &crate::session::Registry,
 ) -> anyhow::Result<()> {
 	loop {
-		let request = listener.accept().await?;
-		spawn_connection(request, cluster, auth, shutdown, sessions);
+		let peer = listener.accept_peer().await?;
+		spawn_connection(peer, cluster, auth, shutdown, sessions);
 	}
 }
 
-/// Spawn the [`Connection`] task for one accepted `request`.
+/// Spawn the [`Connection`] task for one accepted `peer`.
 ///
 /// Its own frame, so the session future built on the stack before `spawn` moves it
 /// to the heap stays out of the accept loop's frame, which every accept stacks on.
 fn spawn_connection(
-	request: moq_tokio::server::Request,
+	peer: moq_tokio::server::Peer,
 	cluster: &cluster::Cluster,
 	auth: &auth::Auth,
 	shutdown: &shutdown::Observer,
 	sessions: &crate::session::Registry,
 ) {
-	let conn = Connection::new(request, cluster.clone(), auth.clone())
+	let conn = Connection::peer(peer, cluster.clone(), auth.clone())
 		.with_id(cluster.next_connection_id())
 		.with_shutdown(shutdown.clone())
 		.with_sessions(sessions.clone());
@@ -1139,10 +1220,10 @@ mod tests {
 		let step = super::step("server.close", async { kio::clock::sleep(super::STEP_STALL * 2).await });
 		tokio::pin!(step);
 		tokio::time::advance(super::STEP_STALL / 2).await;
-		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		assert!(futures_util::FutureExt::now_or_never(&mut step).is_none());
 		assert!(!logs.text().contains("shutdown step"), "{}", logs.text());
 		tokio::time::advance(super::STEP_STALL).await;
-		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		assert!(futures_util::FutureExt::now_or_never(&mut step).is_none());
 		let text = logs.text();
 		assert!(text.contains("shutdown step is still running"), "{text}");
 		assert!(text.contains("server.close"), "{text}");
@@ -1153,7 +1234,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn pending_handshake_cannot_extend_the_drain_deadline() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let window = std::time::Duration::from_secs(10);
 		let (trigger, shutdown) = crate::shutdown::Observer::new(window);
 		let _pending = shutdown.admission.enter();
@@ -1218,7 +1299,7 @@ mod tests {
 	/// into a relay that has already decided to exit under it.
 	#[tokio::test(start_paused = true)]
 	async fn arrival_as_the_drain_empties_is_counted_or_refused() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let (trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(10));
 		let admission = shutdown.admission.clone();
 		let last = admission.enter().expect("admission open before the drain");

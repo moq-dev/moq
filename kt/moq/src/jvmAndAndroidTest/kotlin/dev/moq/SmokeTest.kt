@@ -44,6 +44,7 @@ import dev.moq.video.softwareBackend
 import java.net.DatagramSocket
 import java.net.InetAddress
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -51,16 +52,21 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -71,6 +77,9 @@ import kotlinx.serialization.Serializable
 import uniffi.moq.MoqException
 
 @Serializable private data class Status(val state: String)
+
+/** Its field stops coroutines from copying it across scopes, so a test can expect this instance. */
+private class BlockFailure(val id: Int) : Exception("block failed: $id")
 
 /** The next announce event. */
 private suspend fun AnnounceConsumer.nextRoute(): AnnounceEvent =
@@ -131,7 +140,7 @@ class SmokeTest {
                         runCatching { producer.priorityChanged(producer.priority()) }
                     }
                 producer.end()
-                assertIs<MoqException.Cancelled>(wait.await().exceptionOrNull())
+                assertIs<MoqException.Closed>(wait.await().exceptionOrNull())
                 assertFailsWith<MoqException.Dropped> { reader.recv() }
                 assertFailsWith<MoqException.Closed> { producer.priority() }
             }
@@ -249,6 +258,123 @@ class SmokeTest {
                 moq.close()
                 accepted.await().cancel(0u)
             }
+    }
+
+    /**
+     * Runs a scoped connect against a loopback server that subscribes to `live`'s `events` track,
+     * handing [block] that track once the server is subscribed. [peer] reads the server's end of
+     * it.
+     */
+    private suspend fun <T> scoped(
+        peer: suspend (TrackConsumer) -> Unit = {},
+        block: suspend (Moq, TrackProducer) -> T,
+    ): T = coroutineScope {
+        Server.listen(
+                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+            )
+            .use { server ->
+                // Settled first, so a block that disconnects at once cannot fail the subscribe.
+                val subscribed = CompletableDeferred<Unit>()
+                val reading = async {
+                    // Not requests().first(): ending that collection cancels the server.
+                    val session = server.server.accept()!!.accept()
+                    val broadcast =
+                        assertNotNull(session.consume().follow("live", null).available())
+                    val events = broadcast.subscribeTrack("events", null)
+                    subscribed.complete(Unit)
+                    peer(events)
+                    // Held until the client is done, so only the client ends the session.
+                    Triple(session, broadcast, events)
+                }
+                val result = runCatching {
+                    Moq.connect(
+                        "https://${server.localAddr}",
+                        ClientConfig(
+                            bind = "127.0.0.1:0",
+                            tls = ClientTls(insecure = true),
+                            once = true,
+                        ),
+                    ) { moq ->
+                        moq.route("live").use { route ->
+                            val events =
+                                route.broadcast().publishTrack("events", TrackInfo(maxAge = null))
+                            subscribed.await()
+                            block(moq, events)
+                        }
+                    }
+                }
+                reading.await().first.cancel(0u)
+                result.getOrThrow()
+            }
+    }
+
+    @Test
+    fun `scoped connect drains a finished tail before returning`() = runTest {
+        // Large enough to still be in flight when the block returns.
+        val tail = ByteArray(4 shl 20) { it.toByte() }
+        val received = CompletableDeferred<ByteArray?>()
+        var escaped: Moq? = null
+        val result =
+            scoped(
+                peer = { events -> received.complete(events.recvGroup()?.readFrame()?.payload) }
+            ) { moq, events ->
+                events.appendGroup(Frame(tail, Timestamp.unscaled(0uL))).finish()
+                events.finish()
+                escaped = moq
+                "done"
+            }
+        assertEquals("done", result)
+        assertContentEquals(tail, received.await())
+        assertFailsWith<IllegalStateException> { assertNotNull(escaped).session.state() }
+    }
+
+    /** Also proves an unfinished track fails a drain, which the skipping tests below rely on. */
+    @Test
+    fun `scoped connect surfaces a failed drain`() = runTest {
+        assertFailsWith<MoqException> { scoped { _, _ -> } }
+    }
+
+    @Test
+    fun `scoped connect skips the drain when its block throws`() = runTest {
+        val failure = BlockFailure(7)
+        var escaped: Moq? = null
+        val thrown =
+            assertFailsWith<BlockFailure> {
+                scoped { moq, _ ->
+                    escaped = moq
+                    throw failure
+                }
+            }
+        assertSame(failure, thrown)
+        assertEquals(emptyList(), thrown.suppressedExceptions)
+        assertFailsWith<IllegalStateException> { assertNotNull(escaped).session.state() }
+    }
+
+    @Test
+    fun `scoped connect skips the drain when cancelled`() = runTest {
+        val running = CompletableDeferred<Moq>()
+        val job = async {
+            scoped { moq, _ ->
+                running.complete(moq)
+                awaitCancellation()
+            }
+        }
+        val moq = running.await()
+        job.cancel()
+        assertFailsWith<CancellationException> { job.await() }
+        job.join()
+        assertFailsWith<IllegalStateException> { moq.session.state() }
+    }
+
+    @Test
+    fun `scoped connect returns after its block closed the session`() = runTest {
+        assertEquals(
+            "closed",
+            scoped { moq, _ ->
+                moq.close()
+                "closed"
+            },
+        )
     }
 
     @Test
@@ -925,6 +1051,32 @@ class SmokeTest {
                 next.append("\"served again\"", Timestamp(0uL, 1_000uL))
                 assertEquals("\"served again\"", late.next()?.value)
                 late.cancel()
+            }
+        }
+    }
+
+    /** `end()` releases the track while the handle lives on, refusing later calls. */
+    @Test
+    fun `an ended producer refuses calls`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
+            StreamProducer(broadcast, broadcast.publishTrack("events", info)).use { producer ->
+                val demand = producer.demand()
+                producer.end()
+                producer.end()
+                assertFailsWith<MoqException.Closed> { while (true) demand.wantedChanged() }
+                assertFailsWith<MoqException.Closed> {
+                    producer.append("1", Timestamp(0uL, 1_000uL))
+                }
+            }
+            Timebase(broadcast).use { timebase ->
+                timebase.end()
+                assertFailsWith<MoqException.Closed> {
+                    ContainerProducer(
+                        broadcast,
+                        ContainerInit(ContainerFormat.fmp4(), ByteArray(0), timebase),
+                    )
+                }
             }
         }
     }

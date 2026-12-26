@@ -84,14 +84,14 @@ async fn includes_share_the_broadcasts_limit() {
 #[tokio::test(start_paused = true)]
 async fn a_broadcast_including_itself_is_not_multiplied() {
 	let origin = moq_tokio::origin::spawn();
-	let mut root = ladder("v", 256);
+	let mut root = ladder("v", 32);
 	include(&mut root, (0..256).map(|at| format!("i{at}")), "./live");
 	let live = publish(&origin, "room/live", &Identity::random(), &root);
 	frames(&live.video, 0);
 	let server = Server::new(origin.consume(), Default::default());
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
-	lists(&server, ["v"], [256]).await;
-	assert_eq!(broadcaster.included(), 1);
+	lists(&server, ["v"], [32]).await;
+	assert_eq!(broadcaster.siblings().len(), 32);
 }
 
 #[tokio::test(start_paused = true)]
@@ -131,9 +131,15 @@ async fn includes_of_one_broadcast_share_its_renditions() {
 	let server = Server::new(origin.consume(), Default::default());
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	lists(&server, ["own", "b"], [1, 4]).await;
-	let (_, _, sources) = broadcaster.variants(None);
-	assert_eq!(sources.len(), 2);
-	assert_eq!(broadcaster.included(), 1);
+	let shared = |id: &str| {
+		let siblings = broadcaster.siblings().into_iter();
+		let of = siblings.filter(|(_, at)| at.as_ref().is_some_and(|at| at.id == id));
+		of.map(|(rendition, _)| std::sync::Arc::as_ptr(&rendition))
+			.collect::<Vec<_>>()
+	};
+	let one = shared("one");
+	assert_eq!(one.len(), 2);
+	assert_eq!(one, shared("two"));
 	let (_, body) = request(&server, "/room/live/master.m3u8").await;
 	for line in body.lines().filter(|line| line.contains("/include/")) {
 		assert_eq!(
@@ -146,7 +152,7 @@ async fn includes_of_one_broadcast_share_its_renditions() {
 	root.include.remove("one");
 	update(&mut live, &root, 1);
 	lists(&server, ["own", "b"], [1, 2]).await;
-	assert_eq!(broadcaster.included(), 1);
+	assert_eq!(one, shared("two"));
 }
 
 /// An include whose catalog ended keeps its renditions, but they are listed only within its share.
@@ -169,6 +175,31 @@ async fn an_ended_include_is_listed_within_its_share() {
 	lists(&server, ["own", "b"], [1, 0]).await;
 }
 
+/// An include is weighed again as more join, by its catalog's size as well as by what it lists.
+#[tokio::test(start_paused = true)]
+async fn a_listed_include_is_left_out_once_its_share_shrinks_below_its_size() {
+	let origin = moq_tokio::origin::spawn();
+	let mut big = ladder("b", 1);
+	for video in big.video.renditions.values_mut() {
+		// Written as hex, so 900 KB of the catalog's JSON.
+		video.description = Some(vec![0; 450_000].into());
+	}
+	let _big = publish(&origin, "room/big", &Identity::random(), &big);
+	let mut root = ladder("own", 1);
+	include(&mut root, ["i0".into()], "./big");
+	let mut live = publish(&origin, "room/live", &Identity::random(), &root);
+	frames(&live.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+	lists(&server, ["own", "b"], [1, 1]).await;
+	// 16 catalogs of 2 MiB, shared by 40.
+	let few = root.clone();
+	include(&mut root, (1..40).map(|at| format!("i{at}")), "./big");
+	update(&mut live, &root, 1);
+	lists(&server, ["own", "b"], [1, 0]).await;
+	update(&mut live, &few, 2);
+	lists(&server, ["own", "b"], [1, 1]).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_a_playlist_refuses_a_long_query() {
 	let origin = moq_tokio::origin::spawn();
@@ -187,6 +218,8 @@ async fn only_a_playlist_refuses_a_long_query() {
 		let at = async |query: String| request(&server, &format!("{playlist}?{query}")).await.0;
 		assert_eq!(at(query(8_000)).await, StatusCode::OK, "{playlist}");
 		assert_eq!(at(query(8_001)).await, StatusCode::URI_TOO_LONG, "{playlist}");
+		// Directives aren't repeated.
+		assert_eq!(at(query(8_000) + "&_HLS_skip=YES").await, StatusCode::OK, "{playlist}");
 	}
 	let (status, _) = request(&server, &format!("{segment}?{}", query(8_001))).await;
 	assert_eq!(status, StatusCode::OK);

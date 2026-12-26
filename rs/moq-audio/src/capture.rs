@@ -1,7 +1,6 @@
 //! Audio capture: a microphone via [`cpal`] (pure-Rust: CoreAudio / WASAPI /
-//! ALSA), system audio via ScreenCaptureKit on macOS, WASAPI process loopback
-//! on Windows, or PipeWire on Linux, or one application's audio on Windows or
-//! Linux.
+//! ALSA), or system audio or one application's audio via ScreenCaptureKit on
+//! macOS, WASAPI process loopback on Windows, or PipeWire on Linux.
 //!
 //! [`Producer::open`] opens one source, and [`Producer::consume`] creates
 //! independent readers for bus channels and encoded tracks. Drive [`Producer::run`]
@@ -40,7 +39,10 @@ mod channel;
 mod permission;
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(feature = "pipewire"), allow(dead_code, reason = "used by the PipeWire backend"))]
+#[cfg_attr(
+	not(feature = "pipewire"),
+	expect(dead_code, reason = "used by the PipeWire backend")
+)]
 mod linux;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pipewire;
@@ -70,11 +72,15 @@ pub enum Source {
 
 	/// One application's audio, by the id [`apps`] reports, including the
 	/// processes it started. Every stream it plays is mixed in, including those
-	/// it opens after capture starts. Windows, and Linux with the `pipewire`
-	/// feature.
+	/// it opens after capture starts. macOS, where it needs the Screen Recording
+	/// permission, Windows, and Linux with the `pipewire` feature.
 	///
-	/// On Windows, opening fails with [`Error::Device`] unless exactly one copy
-	/// of the application is running, and capture ends when that copy exits. On
+	/// Opening fails with [`Error::Device`] when the application is not running.
+	/// On macOS, every copy running when capture opens is mixed into it, and it
+	/// ends when the last of those exits; an application it launched that has its
+	/// own bundle identifier, such as a game from a launcher, is separate. On
+	/// Windows, opening also fails unless
+	/// exactly one copy is running, and capture ends when that copy exits. On
 	/// Linux, every running copy (every sandbox of a Flatpak app, or every
 	/// process running the executable) is mixed into one capture, which ends when
 	/// the last of them exits. Wine and Proton run every Windows program through
@@ -360,7 +366,7 @@ fn opening_error(error: cpal::Error, device: &str, layout: Layout) -> Error {
 pub(crate) enum Stream {
 	Microphone(Microphone),
 	#[cfg(target_os = "macos")]
-	System(screencapture::SystemAudio),
+	ScreenCapture(screencapture::Capture),
 	#[cfg(target_os = "windows")]
 	Loopback(wasapi::Loopback),
 	#[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -380,7 +386,7 @@ impl Stream {
 			#[cfg(test)]
 			Self::Test { .. } => None,
 			#[cfg(target_os = "macos")]
-			Self::System(_) => None,
+			Self::ScreenCapture(_) => None,
 			#[cfg(target_os = "windows")]
 			Self::Loopback(_) => None,
 			#[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -395,7 +401,7 @@ impl Stream {
 			#[cfg(test)]
 			Self::Test { layout, .. } => *layout,
 			#[cfg(target_os = "macos")]
-			Self::System(system) => system.layout(),
+			Self::ScreenCapture(capture) => capture.layout(),
 			#[cfg(target_os = "windows")]
 			Self::Loopback(loopback) => loopback.layout(),
 			#[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -415,7 +421,7 @@ impl Stream {
 				Err(_) => Ok(None),
 			},
 			#[cfg(target_os = "macos")]
-			Self::System(system) => Ok(system.read().await),
+			Self::ScreenCapture(capture) => capture.read().await,
 			#[cfg(target_os = "windows")]
 			Self::Loopback(loopback) => loopback.read().await,
 			#[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -451,8 +457,8 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 	match &config.source {
 		Source::Microphone(device) => Ok(Stream::Microphone(Microphone::open(device.as_deref(), config).await?)),
 		#[cfg(target_os = "macos")]
-		Source::System => Ok(Stream::System(
-			screencapture::SystemAudio::open(config.sample_rate, config.channels).await?,
+		Source::System => Ok(Stream::ScreenCapture(
+			screencapture::Capture::open(screencapture::Target::System, config.sample_rate, config.channels).await?,
 		)),
 		#[cfg(target_os = "windows")]
 		Source::System => Ok(Stream::Loopback(
@@ -470,6 +476,15 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 		Source::System => Err(Error::Unsupported(
 			"system audio capture is only supported on macOS, Windows, and Linux".into(),
 		)),
+		#[cfg(target_os = "macos")]
+		Source::App(id) => Ok(Stream::ScreenCapture(
+			screencapture::Capture::open(
+				screencapture::Target::App(id.clone()),
+				config.sample_rate,
+				config.channels,
+			)
+			.await?,
+		)),
 		#[cfg(target_os = "windows")]
 		Source::App(id) => Ok(Stream::Loopback(
 			wasapi::Loopback::open(wasapi::Target::App(id.clone()), config.sample_rate, config.channels).await?,
@@ -482,9 +497,9 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 		Source::App(_) => Err(Error::Unsupported(
 			"application audio capture on Linux needs moq-audio's `pipewire` feature".into(),
 		)),
-		#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+		#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 		Source::App(_) => Err(Error::Unsupported(
-			"application audio capture is only supported on Windows and Linux".into(),
+			"application audio capture is only supported on macOS, Windows, and Linux".into(),
 		)),
 	}
 }
@@ -508,10 +523,10 @@ impl Producer {
 	/// Open the selected device once and fix the layout for all consumers.
 	pub async fn open(config: Config) -> Result<Self, Error> {
 		let stream = open(&config).await?;
-		let inputs = match &stream {
-			Stream::Microphone(_) => None,
-			#[allow(unreachable_patterns, reason = "some targets capture only microphones")]
-			_ => config.inputs,
+		let inputs = if matches!(stream, Stream::Microphone(_)) {
+			None
+		} else {
+			config.inputs
 		};
 		Self::from_stream(
 			stream,
@@ -615,7 +630,7 @@ impl Producer {
 }
 
 /// Native device futures must remain spawnable on every backend.
-#[allow(dead_code, reason = "compile-time Send assertions, never called")]
+#[expect(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_capture_send(config: Config, producer: Producer) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&Producer::open(config));
@@ -924,13 +939,15 @@ pub async fn devices() -> Result<Vec<Device>, Error> {
 #[non_exhaustive]
 pub struct App {
 	/// Opaque identifier that stays the same when the application restarts: pass
-	/// to [`Source::App`]. On Windows, a packaged app's application user model id,
+	/// to [`Source::App`]. On macOS, the bundle identifier, as `moq-video` names an
+	/// application. On Windows, a packaged app's application user model id,
 	/// otherwise the executable's path. On Linux, a Flatpak's app id, otherwise
 	/// the executable's path, which for an AppImage is a mount that changes
 	/// every launch, so its id does not survive a restart.
 	pub id: String,
-	/// Human-readable name: the executable's file stem, e.g. "chrome", or the
-	/// last part of a Flatpak app id.
+	/// Human-readable name: the application's own on macOS, e.g. "Safari", elsewhere
+	/// the executable's file stem, e.g. "chrome", or the last part of a Flatpak app
+	/// id.
 	pub name: String,
 }
 
@@ -941,12 +958,18 @@ impl App {
 	}
 }
 
-/// List the applications whose audio [`Source::App`] can capture. On Windows,
+/// List the applications whose audio [`Source::App`] can capture. On macOS,
+/// which needs the Screen Recording permission, those with a window, on screen
+/// or not, playing or not. On Windows,
 /// those with a running process that has opened an audio output, quiet or not,
 /// and exactly one running copy, so each opens. On Linux, with the `pipewire`
 /// feature, those with a playback stream open, each id once however many
 /// copies run.
 pub async fn apps() -> Result<Vec<App>, Error> {
+	#[cfg(target_os = "macos")]
+	{
+		screencapture::apps().await
+	}
 	#[cfg(target_os = "windows")]
 	{
 		wasapi::apps().await
@@ -961,7 +984,7 @@ pub async fn apps() -> Result<Vec<App>, Error> {
 			"listing applications' audio on Linux needs moq-audio's `pipewire` feature".into(),
 		))
 	}
-	#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+	#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 	{
 		Err(Error::Unsupported("listing applications' audio".into()))
 	}

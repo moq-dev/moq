@@ -1,5 +1,22 @@
 use std::sync::Arc;
 
+/// Keep the I/O kind and OS error, identifying the socket that actually failed to bind.
+pub(crate) fn bind(addr: impl std::fmt::Display, source: std::io::Error) -> std::io::Error {
+	#[derive(Debug, thiserror::Error)]
+	#[error("at {addr}")]
+	struct Bind {
+		addr: String,
+		source: std::io::Error,
+	}
+	std::io::Error::new(
+		source.kind(),
+		Bind {
+			addr: addr.to_string(),
+			source,
+		},
+	)
+}
+
 /// Renders an error and its `source()` chain into a single message.
 ///
 /// Dependency errors are stored as messages so their crates stay out of this crate's public
@@ -67,6 +84,36 @@ pub enum Error {
 	#[error(transparent)]
 	MoqNet(#[from] moq_net::Error),
 
+	/// A [`link`](crate::link) could not start, or its client never asked for one.
+	#[cfg(feature = "_kixel")]
+	#[error(transparent)]
+	Link(#[from] kixel_net::link::Error),
+
+	/// The client's origins cannot be served over a [`link`](crate::link).
+	#[cfg(feature = "_kixel")]
+	#[error(transparent)]
+	Service(moq_net::link::Error),
+
+	/// The tunnels of a [`link`](crate::link) could not start.
+	#[cfg(feature = "_kixel")]
+	#[error(transparent)]
+	Tunnels(#[from] kixel_net::stream::Error),
+
+	/// The pushed tracks of a link could not start.
+	#[cfg(feature = "_kixel")]
+	#[error("push: {0}")]
+	Push(#[from] moq_net::link::push::Error),
+
+	/// The peer connected for a [`link`](crate::link), where only a MoQ session is taken.
+	#[cfg(feature = "_kixel")]
+	#[error("the peer asked for a link rather than a MoQ session")]
+	UnexpectedLink,
+
+	/// The server dialed for a [`link`](crate::link) takes none.
+	#[cfg(feature = "_kixel")]
+	#[error("the server takes no links")]
+	NoLinks,
+
 	/// The log filter string (ex. `RUST_LOG`) isn't a valid tracing directive.
 	#[error("invalid log directive: {0}")]
 	Directive(String),
@@ -133,13 +180,29 @@ pub enum Error {
 
 	/// The dial and handshake together outlived the connect timeout.
 	///
-	/// Not every transport bounds its own dial: QUIC gives up on its own, but a peer
-	/// that completes the TCP handshake and then never speaks leaves the WebSocket
-	/// fallback (and the MoQ handshake that follows either transport) pending with
-	/// nothing to time it out. This deadline turns that into an error the caller can
-	/// retry instead of a wait that never ends.
+	/// Each transport bounds its own dial, but nothing else bounds the MoQ handshake that
+	/// follows it. This deadline turns a peer that never answers into an error the caller can
+	/// retry instead of a wait that never ends. A dial that had already lost an address or a
+	/// transport reports [`Self::ConnectTimeoutFailures`] instead.
 	#[error("connect timed out after {0:?}")]
 	ConnectTimeout(std::time::Duration),
+
+	/// The connect timeout passed after part of the dial had already failed, such as an
+	/// address with a rejected certificate beside one that never answered.
+	///
+	/// Always names at least one failure; a dial with none is [`Self::ConnectTimeout`]. Retryable
+	/// like it, whatever the failures say, since what never answered could still have worked.
+	#[error(
+		"connect timed out after {timeout:?}; failed attempts: {}",
+		crate::failover::describe(failures)
+	)]
+	#[non_exhaustive]
+	ConnectTimeoutFailures {
+		/// The connect timeout.
+		timeout: std::time::Duration,
+		/// What failed before it, by transport and then in dial order.
+		failures: Vec<crate::failover::Failure>,
+	},
 
 	/// The client can never dial this URL's scheme; see [`Client::dialable`](crate::Client::dialable).
 	#[error("can't dial {scheme}://: {missing}")]
@@ -274,6 +337,17 @@ pub enum Error {
 	QmuxLimits(String),
 }
 
+#[cfg(feature = "_kixel")]
+impl From<moq_net::link::Error> for Error {
+	fn from(err: moq_net::link::Error) -> Self {
+		match err {
+			moq_net::link::Error::Link(err) => Self::Link(err),
+			moq_net::link::Error::Session(err) => Self::MoqNet(err),
+			err => Self::Service(err),
+		}
+	}
+}
+
 impl Error {
 	/// The auth rejection behind this error, digging through backend and race variants.
 	pub fn connect_error(&self) -> Option<crate::ConnectError> {
@@ -300,6 +374,11 @@ impl Error {
 				moq_net::SessionError::Expired | moq_net::SessionError::MalformedAuthToken
 			)
 		) || self.connect_error().is_some_and(|err| err.is_auth())
+	}
+
+	/// Whether the server closed the session only for lack of capacity; see [`moq_net::Error::busy`].
+	pub(crate) fn busy(&self) -> bool {
+		matches!(self, Self::MoqNet(err) if err.busy())
 	}
 
 	/// The HTTP status a server answered a connection attempt with, if it answered with one at all.
@@ -351,6 +430,7 @@ impl Error {
 			Self::Io(_)
 			| Self::ConnectFailed
 			| Self::ConnectTimeout(_)
+			| Self::ConnectTimeoutFailures { .. }
 			| Self::InvalidStatusCode
 			| Self::Reconnect(_)
 			| Self::Stopped => Retry::Same,
@@ -361,6 +441,23 @@ impl Error {
 			#[cfg(unix)]
 			Self::Unix(_) => Retry::Same,
 			_ => Retry::Never,
+		}
+	}
+}
+
+impl Error {
+	/// What a dial past its deadline reports, given what had `failures` before it.
+	pub(crate) fn expired(failure: moq_net::reconnect::Failure, failures: Vec<crate::failover::Failure>) -> Self {
+		match failure {
+			moq_net::reconnect::Failure::Timeout(timeout) if !failures.is_empty() => {
+				Self::ConnectTimeoutFailures { timeout, failures }
+			}
+			// Cut off early for the next address, which is no connect timeout.
+			moq_net::reconnect::Failure::Attempt(_) if !failures.is_empty() => Self::Reconnect(format!(
+				"{failure}; failed attempts: {}",
+				crate::failover::describe(&failures)
+			)),
+			failure => failure.into(),
 		}
 	}
 }
@@ -463,6 +560,17 @@ mod tests {
 		let cases = [
 			(Error::ConnectFailed, Retry::Same),
 			(Error::ConnectTimeout(std::time::Duration::from_secs(1)), Retry::Same),
+			(
+				Error::ConnectTimeoutFailures {
+					timeout: std::time::Duration::from_secs(1),
+					failures: vec![crate::failover::Failure {
+						transport: crate::Transport::WebSocket,
+						addr: None,
+						error: crate::ConnectError::Unauthorized.into(),
+					}],
+				},
+				Retry::Same,
+			),
 			(Error::Reconnect("gave up".into()), Retry::Same),
 			(Error::Stopped, Retry::Same),
 			(websocket(None), Retry::Same),

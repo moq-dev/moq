@@ -88,7 +88,7 @@ const RECV_OVERHEAD: usize = 16 + NAME_LEN + CONTROL_LEN;
 /// The largest payload one receive can produce: a full GRO coalesce.
 const MAX_RECV: usize = 64 * 1024;
 /// The kernel refuses GSO trains beyond this many segments.
-const MAX_GSO_SEGMENTS: usize = 64;
+pub(crate) const MAX_GSO_SEGMENTS: usize = 64;
 /// The largest receive pool: the provided-buffer ring holds a power-of-two
 /// number of entries and the kernel caps it here.
 const MAX_RX_BUFFERS: u16 = 1 << 15;
@@ -97,6 +97,10 @@ const MAX_RX_BUFFERS: u16 = 1 << 15;
 const INITIAL_RX_BUFFERS: u16 = 16;
 /// Send buffers allocated before any starvation.
 const INITIAL_TX_BUFFERS: u16 = 64;
+/// The send buffers [`Payload::Answer`]s may hold at once. Each holds one until it completes,
+/// and the connections share that pool, so however fast another stack answers, it must not
+/// drain it.
+pub(crate) const ANSWERS_MAX: usize = 32;
 
 /// Double a pool, bounded by its ceiling.
 fn grown(len: usize, max: u16) -> Option<u16> {
@@ -243,6 +247,10 @@ pub(crate) enum Payload {
 	Data,
 	/// A PLPMTUD probe above the confirmed MTU, which a route that cannot carry it refuses
 	MtuProbe,
+	/// Another stack's answer from a shared port, which picks its own sizes and destinations. So a
+	/// rejected train says nothing about segmentation, and no connection cares that a
+	/// destination has no route.
+	Answer,
 }
 
 /// Free `bid` back to its pool if nothing borrows it any more. Returns whether
@@ -427,8 +435,20 @@ struct Tx {
 	waiters: kio::WaiterList,
 	/// Whether an acquisition is already waiting for the drained pool.
 	stalled: bool,
+	/// How many slots are checked out or in flight for [`Payload::Answer`]s.
+	answers: usize,
 	/// Terminal failure, surfaced by `poll_acquire`.
 	error: Option<i32>,
+}
+
+impl Tx {
+	/// Return a slot nothing uses any more to the pool.
+	fn give(&mut self, id: u16) {
+		if std::mem::take(&mut self.bufs[id as usize].answer) {
+			self.answers -= 1;
+		}
+		self.free.push(id);
+	}
 }
 
 /// Stable storage reused by every checkout of one transmit slot: the payload
@@ -441,6 +461,8 @@ struct TxSlot {
 	/// Sends staged from this slot that the kernel has not completed. The slot
 	/// returns to the free list when it hits zero.
 	in_flight: usize,
+	/// Whether it counts against [`ANSWERS_MAX`].
+	answer: bool,
 }
 
 impl TxSlot {
@@ -449,6 +471,7 @@ impl TxSlot {
 			data: Vec::with_capacity(len),
 			headers: Vec::new(),
 			in_flight: 0,
+			answer: false,
 		}
 	}
 }
@@ -466,6 +489,24 @@ pub enum Bound {
 	/// [`Shard`](kuic_sock::shard::Shard), so the group's filter keeps
 	/// delivering a connection's packets to this socket.
 	Member(kuic_sock::shard::Socket),
+}
+
+impl Bound {
+	/// The address the socket is bound to.
+	pub fn local_addr(&self) -> io::Result<SocketAddr> {
+		match self {
+			Self::Lone(io) => io.local_addr(),
+			Self::Member(member) => member.local_addr(),
+		}
+	}
+
+	/// The socket's slot in a steered reuseport group, if it is in one.
+	pub fn shard(&self) -> Option<kuic_sock::shard::Shard> {
+		match self {
+			Self::Lone(_) => None,
+			Self::Member(member) => Some(member.shard()),
+		}
+	}
 }
 
 impl From<UdpSocket> for Bound {
@@ -486,7 +527,7 @@ pub(crate) struct SockShared {
 	/// The worker, as the I/O built on this socket carries it.
 	owner: Owner,
 	/// This socket's slot in a steered reuseport group, if it is in one.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	shard: Option<kuic_sock::shard::Shard>,
 	/// The worker's counters, held directly rather than reached through
 	/// `owner`, so counting a datagram is not a `Weak::upgrade`.
@@ -534,7 +575,7 @@ impl SockShared {
 		let slot = &mut tx.bufs[id as usize];
 		debug_assert_eq!(slot.in_flight, 0);
 		slot.data = data;
-		tx.free.push(id);
+		tx.give(id);
 		self.metrics.tx_pool_in_use_bytes.sub(self.config.tx_buffer_len as u64);
 		tx.stalled = false;
 		let mut waiters = tx.waiters.take();
@@ -552,7 +593,7 @@ impl SockShared {
 		debug_assert!(slot.in_flight > 0);
 		slot.in_flight -= 1;
 		if slot.in_flight == 0 {
-			tx.free.push(id);
+			tx.give(id);
 			self.metrics.tx_pool_in_use_bytes.sub(self.config.tx_buffer_len as u64);
 			tx.stalled = false;
 			let mut waiters = tx.waiters.take();
@@ -605,7 +646,7 @@ impl SockShared {
 				tracing::debug!(%err, to = %op.to, "send lost");
 				return;
 			}
-			(Some(libc::EMSGSIZE), Payload::Data) => {
+			(Some(libc::EMSGSIZE), Payload::Data | Payload::Answer) => {
 				// A GSO train loses every datagram it carries, as many as it would sent alone.
 				let segment = op.train.and_then(|(_, one)| one.segment).map_or(op.expect, usize::from);
 				self.metrics.tx_oversized.add(op.expect.div_ceil(segment) as u64);
@@ -679,12 +720,10 @@ impl Socket {
 	}
 
 	pub(crate) fn bind(shared: &Rc<Shared>, bound: Bound, config: Config) -> Result<Self, Error> {
-		let (io, shard) = match bound {
-			Bound::Lone(io) => (io, None),
-			Bound::Member(member) => {
-				let shard = member.shard();
-				(member.into_inner(), Some(shard))
-			}
+		let shard = bound.shard();
+		let io = match bound {
+			Bound::Lone(io) => io,
+			Bound::Member(member) => member.into_inner(),
 		};
 		let floor = if config.gro { MAX_RECV + RECV_OVERHEAD } else { 2048 };
 		if config.rx_buffer_len < floor || config.rx_buffers_max == 0 || config.tx_buffers_max == 0 {
@@ -802,6 +841,7 @@ impl Socket {
 			free: (0..tx_count).collect(),
 			waiters: kio::WaiterList::new(),
 			stalled: false,
+			answers: 0,
 			error: None,
 		};
 
@@ -850,13 +890,13 @@ impl Socket {
 	}
 
 	/// The worker driving this socket, which everything built on it runs on.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn owner(&self) -> Owner {
 		self.shared.owner.clone()
 	}
 
 	/// This socket's slot in a steered reuseport group, if it is in one.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn shard(&self) -> Option<kuic_sock::shard::Shard> {
 		self.shared.shard
 	}
@@ -896,7 +936,7 @@ impl Socket {
 	/// Report sends that find no route through
 	/// [`take_unreachable`](Self::take_unreachable) instead of failing every
 	/// later send, for a consumer that routes them to the right connection.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn route_unreachable(&self) {
 		self.shared.rx.borrow_mut().unreachable.get_or_insert_default();
 	}
@@ -905,7 +945,7 @@ impl Socket {
 	///
 	/// Reported through the receive waiters, so whoever parks in
 	/// [`poll_recv`](Self::poll_recv) is woken to collect it.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn take_unreachable(&self) -> Option<(SocketAddr, io::Error)> {
 		let (to, code) = self.shared.rx.borrow_mut().unreachable.as_mut()?.pop()?;
 		Some((to, io::Error::from_raw_os_error(code)))
@@ -914,12 +954,37 @@ impl Socket {
 	/// A free send-staging buffer. Backpressure lives here: the pool caps in-flight sends.
 	#[kio::wrapper]
 	pub fn poll_acquire(&self, waiter: &kio::Waiter) -> Poll<io::Result<TxBuf>> {
+		self.poll_checkout(waiter, false)
+	}
+
+	/// [`poll_acquire`](Self::poll_acquire) for a [`Payload::Answer`], at most [`ANSWERS_MAX`]
+	/// at once.
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
+	pub(crate) fn poll_acquire_answer(&self, waiter: &kio::Waiter) -> Poll<io::Result<TxBuf>> {
+		self.poll_checkout(waiter, true)
+	}
+
+	/// Whether the send pool holds answers of up to `len` bytes, and as many as may be in flight
+	/// at once leave the connections a buffer.
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
+	pub(crate) fn has_room_for_answers(&self, len: usize) -> bool {
+		let config = &self.shared.config;
+		usize::from(config.tx_buffers_max) > ANSWERS_MAX && config.tx_buffer_len >= len
+	}
+
+	fn poll_checkout(&self, waiter: &kio::Waiter, answer: bool) -> Poll<io::Result<TxBuf>> {
 		let mut tx = self.shared.tx.borrow_mut();
 		if let Some(code) = tx.error {
 			return Poll::Ready(Err(io::Error::from_raw_os_error(code)));
 		}
 		if self.shared.worker_gone() {
 			return Poll::Ready(Err(Shared::gone_error()));
+		}
+		// An answer waits for another to complete, whatever the pool has free.
+		if answer && tx.answers >= ANSWERS_MAX {
+			self.shared.owner.on_stop(waiter);
+			waiter.register(&mut tx.waiters);
+			return Poll::Pending;
 		}
 		if tx.free.is_empty() {
 			// Starved: every buffer is in flight, so the socket needs a deeper
@@ -929,6 +994,8 @@ impl Socket {
 		if let Some(id) = tx.free.pop() {
 			let cap = self.shared.config.tx_buffer_len;
 			self.shared.metrics.tx_pool_in_use_bytes.add(cap as u64);
+			tx.answers += usize::from(answer);
+			tx.bufs[id as usize].answer = answer;
 			let mut data = std::mem::take(&mut tx.bufs[id as usize].data);
 			data.clear();
 			// A checkout is a `Vec` its holder may have shrunk or regrown before
@@ -1701,6 +1768,9 @@ pub(crate) fn on_send(op: SendOp, cqe: Cqe) {
 		}
 		match SendFailure::of(code) {
 			SendFailure::Cancelled => {}
+			SendFailure::Unreachable if op.payload == Payload::Answer => {
+				tracing::debug!(to = %op.to, "no route for an answer");
+			}
 			SendFailure::Unreachable => op.sock.unreachable(op.to, code),
 			SendFailure::Lost => op.sock.lost(&op, io::Error::from_raw_os_error(code)),
 			SendFailure::Socket => op.sock.fail_tx(code),
@@ -1709,8 +1779,10 @@ pub(crate) fn on_send(op: SendOp, cqe: Cqe) {
 	}
 	// Segmentation is what failed only if the datagrams go out alone. A source
 	// address that left the host fails the same way with or without it, and
-	// must not halt segmentation for every connection sharing the socket.
-	if op.resent && op.sock.gso.replace(false) {
+	// must not halt segmentation for every connection sharing the socket. Nor
+	// must another stack's train of datagrams too large for the route, whose
+	// short last one is all that went out.
+	if op.resent && op.payload != Payload::Answer && op.sock.gso.replace(false) {
 		tracing::info!("GSO send rejected; halting segmentation offload");
 	}
 	if cqe.result as usize != op.expect {

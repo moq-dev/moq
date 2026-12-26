@@ -196,9 +196,12 @@ export class BucketReader {
 	}
 }
 
-/** Reads every stream record in order across the node's publish intervals. */
+/** Reads every stream record in order across the node's publish intervals, from the latest group on. */
 export class OutcomeReader {
 	#track: Track.Ordered;
+	// Whether the track named the latest group, which it asks for every group from. Until then it asks
+	// for the latest alone.
+	#joined = false;
 	#group?: Group.Consumer;
 	#decoder = new Json.Stream.Decoder<Outcome>({ schema: OutcomeSchema });
 	#reading: Promise<unknown> = Promise.resolve();
@@ -206,7 +209,9 @@ export class OutcomeReader {
 
 	constructor(track: Track.Consumer) {
 		this.#track = track
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } }, order: "ascending" }] })
+			.subscribe({
+				ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, order: "ascending" }],
+			})
 			.ordered();
 	}
 
@@ -218,6 +223,14 @@ export class OutcomeReader {
 	}
 
 	async #read(): Promise<Uint8Array | undefined> {
+		if (!this.#joined) {
+			// Every group from here on, where a live join would skip each one superseded before it is
+			// read, or reach back to those published before the join.
+			const latest = await this.#track.largest();
+			if (this.#closed) return undefined;
+			if (latest) this.#track.update({ ranges: [{ start: latest.group, order: "ascending" }] });
+			this.#joined = true;
+		}
 		while (!this.#closed) {
 			if (!this.#group) {
 				const group = await this.#track.nextGroup();

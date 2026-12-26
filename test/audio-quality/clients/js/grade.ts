@@ -78,6 +78,8 @@ const COLUMNS: [string, string][] = [
 	["accelerated ms/min", "accelerated_ms_per_min"],
 	["clicks/min", "clicks_per_min"],
 	["buzz ms", "buzz_ms_total"],
+	["clipped", "clipped_samples_total"],
+	["true peak dBTP", "true_peak_dbtp_max"],
 	["stalled", "stalled_share"],
 	["silence", "silence_share"],
 	["A/V lag p50", "av_lag_ms_p50"],

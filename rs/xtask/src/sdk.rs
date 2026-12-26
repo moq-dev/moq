@@ -1,14 +1,14 @@
 use anyhow::{Result, ensure};
 use std::{collections::BTreeMap, fs, process::Command};
 
-#[derive(clap::Args)]
+#[derive(usage_rs::Args)]
 pub(crate) struct Request {
-	#[arg(value_parser=["check","fix","bench","doc-samples","stage","package"])]
-	action: String,
-	#[arg(long)]
-	lang: Option<String>,
-	#[arg(last = true)]
-	args: Vec<String>,
+	#[usage(choices("check", "fix", "bench", "doc-samples", "stage", "package"))]
+	pub(crate) action: String,
+	#[usage(long)]
+	pub(crate) lang: Option<String>,
+	#[usage(double_dash = "required")]
+	pub(crate) args: Vec<String>,
 }
 
 impl Request {

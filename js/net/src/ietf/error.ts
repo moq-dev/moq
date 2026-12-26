@@ -88,6 +88,8 @@ export type RequestCondition =
 	| "malformed_track"
 	/** A well-formed AUTHORIZATION TOKEN this endpoint cannot use, such as a repeat. */
 	| "malformed_auth_token"
+	/** The peer holds as many of these requests as it may, so it can ask again once one ends. */
+	| "excessive_load"
 	/** A GOAWAY is draining the session, so no new request is accepted. */
 	| "going_away";
 
@@ -100,6 +102,7 @@ const NOT_SUPPORTED = 0x3;
 const GOING_AWAY = 0x6;
 const MALFORMED_AUTH_TOKEN = 0x4;
 const EXPIRED_AUTH_TOKEN = 0x5;
+const EXCESSIVE_LOAD = 0x9;
 const DOES_NOT_EXIST = 0x10;
 const MALFORMED_TRACK = 0x12;
 const UNINTERESTED = 0x20;
@@ -107,6 +110,9 @@ const UNINTERESTED = 0x20;
 /** FETCH-only errors. Draft-22 has no INVALID_JOINING_REQUEST_ID. */
 const INVALID_RANGE = 0x11;
 const INVALID_JOINING_REQUEST_ID = 0x32;
+
+/** The track carries a Mandatory Track Property the refuser does not understand. */
+const UNSUPPORTED_EXTENSION = 0x33;
 
 /** Draft-22 added it. */
 const INVALID_FILTER = 0x36;
@@ -164,6 +170,8 @@ export function toRequestCode(condition: RequestCondition, kind: RequestKind, ve
 			return MALFORMED_TRACK;
 		case "malformed_auth_token":
 			return MALFORMED_AUTH_TOKEN;
+		case "excessive_load":
+			return EXCESSIVE_LOAD;
 		case "going_away":
 			return GOING_AWAY;
 	}
@@ -184,6 +192,7 @@ export function fromRequestCode(code: number, kind: RequestKind, version: IetfVe
 		case TIMEOUT:
 			return "timeout";
 		case NOT_SUPPORTED:
+		case UNSUPPORTED_EXTENSION:
 			return "not_supported";
 	}
 

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.12...moq-rtsp-v0.0.13) - 2026-12-26
+
+### Added
+
+- *(net,mux)* bound the live tracks one ingested publisher holds ([#12886](https://github.com/moq-dev/moq/pull/12886))
+
+### Fixed
+
+- *(rtsp)* keep retina from acting on or logging server-supplied URLs ([#13314](https://github.com/moq-dev/moq/pull/13314))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(rtsp)* consolidate the client tests onto a manual clock ([#14120](https://github.com/moq-dev/moq/pull/14120))
+- *(rtsp)* pace live frames until the catalog appears ([#14032](https://github.com/moq-dev/moq/pull/14032))
+- Preserve catalog entries on clean shutdown in RTSP ingest and libmoq ([#13995](https://github.com/moq-dev/moq/pull/13995))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Benchmark moq-rtmp, moq-srt (on simulated UDP), and moq-rtsp TCP ingest on swole ([#12711](https://github.com/moq-dev/moq/pull/12711))
+- *(moq-rtsp)* fuzz camera-controlled DESCRIBE SDP and SETUP/PLAY responses ([#12706](https://github.com/moq-dev/moq/pull/12706))
+
 ## [0.0.12](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.11...moq-rtsp-v0.0.12) - 2026-12-26
 
 ### Other

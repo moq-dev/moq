@@ -26,7 +26,7 @@ fn max_hops_caps_at_the_wire_bound() {
 }
 #[cfg(feature = "async")]
 use crate::test_tracing::count_drop_warnings;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use std::sync::atomic::AtomicBool;
 
 fn origin(id: u64) -> Hop {
@@ -181,6 +181,8 @@ async fn a_finished_logical_track_does_not_warn() {
 			staged: None,
 			copy: None,
 			reached: None,
+			passed: None,
+			leaving: None,
 			held: None,
 			wanted: true,
 			watch: None,
@@ -805,6 +807,16 @@ async fn mount_bounds_the_named_path() {
 	announced.expect_next_active("a/b/x").await;
 	announced.assert_next_wait();
 
+	// Nor does the mount name it for a session's own listing, however its depth is counted.
+	let escaped = format!("t/{}", vec![r"d\/d"; Path::MAX_PARTS / 2 - 1].join("/"));
+	let [mounted] = &project.mounted(&Path::from_static("p1"))[..] else {
+		panic!("one mount");
+	};
+	assert!(mounted.name(&Path::from_static("t/x")).is_some());
+	for path in [deep, escaped] {
+		assert_eq!(mounted.name(&Path::new(&path).unwrap()), None, "{path}");
+	}
+
 	let over = vec!["d"; Path::MAX_PARTS + 1].join("/");
 	assert!(matches!(
 		producer.mount(over.as_str(), "t"),
@@ -834,6 +846,96 @@ async fn mount_is_read_only() {
 		Err(Error::Stream(crate::StreamError::Unauthorized))
 	));
 	let _cam = project.route("cam", RouteOptions::default()).unwrap();
+}
+
+/// A claim serves its own subtree less the handle's mounts, whether whole or exact.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_claim_serves_no_path_inside_a_mount() {
+	for exact in [false, true] {
+		let producer = origin(1).produce();
+		let mounted = match exact {
+			true => producer.mount_exact("p1/.svc", ".svc/p1"),
+			false => producer.mount("p1/.svc", ".svc/p1"),
+		};
+		let project = mounted.unwrap().scope("p1", &Prefixes::all()).unwrap();
+		let server = project.claim("", RouteOptions::default()).unwrap();
+
+		let consumer = producer.consume();
+		for path in ["p1/.svc", "p1/.svc/foo"] {
+			let refused = consumer.request(path, None).now_or_never().expect("refused at once");
+			assert!(
+				matches!(refused, Err(Error::Stream(crate::StreamError::Unroutable))),
+				"{path}, exact: {exact}"
+			);
+		}
+		// A reader rooted at the mount point is shown no route there either.
+		let inside = consumer.scope("p1/.svc", &Prefixes::all()).unwrap();
+		inside.covering().routes().assert_next_wait();
+
+		// Only whole segments: a sibling sharing the mount point's text is the claim's own.
+		for path in ["p1/cam", "p1/.svcs"] {
+			let pending = consumer.request(path, None);
+			let request = queued(&server).await;
+			assert_eq!(request.path().as_str(), path);
+			request.serve(broadcast::Info::new().produce());
+			pending.await.expect("resolves outside the mount");
+		}
+	}
+}
+
+/// Whatever limits a handle, a claim it makes serves exactly the paths beneath the claim that
+/// the handle could publish itself.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_claim_serves_what_its_handle_publishes() {
+	let names = ["a", "b", ".c"];
+	let mut paths: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+	for depth in 1..3 {
+		let deeper: Vec<_> = (paths.iter())
+			.filter(|path| path.split('/').count() == depth)
+			.flat_map(|path| names.map(|name| format!("{path}/{name}")))
+			.collect();
+		paths.extend(deeper);
+	}
+
+	// Each limit alone and with every other, the mount above, at, or beneath the claims.
+	for limits in 0..16 {
+		for point in ["a", "a/b", "a/b/.c"] {
+			let producer = origin(1).produce();
+			let mut handle = producer.clone();
+			if limits & 1 != 0 {
+				handle = handle.mount(point, "target").unwrap();
+			}
+			if limits & 2 != 0 {
+				handle = handle.mount_exact("b/a", "target").unwrap();
+			}
+			if limits & 4 != 0 {
+				handle = handle.exclude("a/.c").unwrap();
+			}
+			if limits & 8 != 0 {
+				handle = handle.exclude_hidden("a/b").unwrap();
+			}
+			for claim in ["", "a", "a/b"] {
+				let Ok(_server) = handle.claim(claim, RouteOptions::default()) else {
+					continue;
+				};
+				let consumer = producer.consume();
+				let covering = Path::new(claim).unwrap();
+				for path in paths
+					.iter()
+					.filter(|path| Path::new(path).unwrap().has_prefix(&covering))
+				{
+					let served = consumer.request(path.as_str(), None).now_or_never().is_none();
+					let published = handle.route(path.as_str(), RouteOptions::hidden()).is_ok();
+					assert_eq!(
+						served, published,
+						"limits {limits:#b} at {point}, claim {claim:?}, {path}"
+					);
+				}
+			}
+		}
+	}
 }
 
 /// A mount reaches only what the handle already reaches, and mounts never nest.
@@ -927,6 +1029,57 @@ async fn mount_egress_counts_under_the_named_path() {
 		.map(|entry| entry.path.as_str().to_string())
 		.collect();
 	assert_eq!(paths, ["p1/.svc/foo"]);
+}
+
+/// The paths `registry` holds a stats row for.
+#[cfg(feature = "async")]
+fn stats_rows(registry: &stats::Registry) -> Vec<String> {
+	let mut report = stats::Report::default();
+	registry.report(&mut report, crate::clock::Instant::now());
+	report.traffic.iter().map(|entry| entry.path.to_string()).collect()
+}
+
+/// A request opens a stats row only once it is served: none for one out of scope, without a
+/// route, waiting on its claim, or refused by it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_request_counts_only_once_it_is_served() {
+	let registry = stats::Registry::new(stats::Config::new());
+	let producer = origin(1).produce();
+	let claim = producer.claim("room", RouteOptions::default()).unwrap();
+	let consumer = producer
+		.consume()
+		.scope("", &scopes(&["room", "void"]))
+		.unwrap()
+		.with_stats(
+			registry
+				.tier(stats::Tier::default())
+				.session(crate::stats::SessionInfo::new(crate::Path::from_static("viewer"))),
+		);
+	let waiter = &kio::Waiter::noop();
+	let none: [&str; 0] = [];
+
+	for path in ["other/alice", "void/alice"] {
+		let lookup = consumer.lookup(Path::from_static(path), None);
+		assert!(matches!(lookup.poll_ok(waiter), Poll::Ready(Err(_))), "{path}");
+		assert_eq!(stats_rows(&registry), none, "{path}");
+		assert!(consumer.request(path, None).await.is_err(), "{path}");
+		assert_eq!(stats_rows(&registry), none, "{path}");
+	}
+
+	let refused = consumer.lookup(Path::from_static("room/alice"), None);
+	let request = claim.requested().await.unwrap();
+	assert!(refused.poll_ok(waiter).is_pending());
+	assert_eq!(stats_rows(&registry), none, "a request still waiting on its claim");
+	request.reject(Error::Stream(crate::StreamError::Unroutable));
+	assert!(kio::wait(|waiter| refused.poll_ok(waiter)).await.is_err());
+	assert_eq!(stats_rows(&registry), none, "a request its claim refused");
+
+	let source = broadcast::Info::new().produce();
+	let served = consumer.lookup(Path::from_static("room/bob"), None);
+	claim.requested().await.unwrap().serve(&source);
+	let _broadcast = kio::wait(|waiter| served.poll_ok(waiter)).await.expect("served");
+	assert_eq!(stats_rows(&registry), ["room/bob"]);
 }
 
 /// Reads through an unmetered track handle count toward no session, while the metered
@@ -2351,7 +2504,8 @@ async fn a_pinned_request_resolves_its_identity_under_a_better_claim() {
 		request.serve(&source);
 		source
 	};
-	let (result, _source) = futures::join!(kio::clock::timeout(Duration::from_secs(1), pending), answer);
+	let (result, _source) =
+		futures_util::future::join(kio::clock::timeout(Duration::from_secs(1), pending), answer).await;
 	let resolved = result.expect("the pinned request never resolved").expect("resolves");
 	assert_eq!(resolved.info().identity, Some(pinned));
 }
@@ -2370,7 +2524,8 @@ async fn serve_through(
 		request.serve(&source);
 		source
 	};
-	let (result, _source) = futures::join!(kio::clock::timeout(Duration::from_secs(1), pending), answer);
+	let (result, _source) =
+		futures_util::future::join(kio::clock::timeout(Duration::from_secs(1), pending), answer).await;
 	result.expect("the request never resolved").expect("resolves")
 }
 
@@ -2869,6 +3024,50 @@ async fn a_standby_never_outranks_its_closest_way_mid_change() {
 		(shown.cost(), shown.draining(), shown.available()),
 		(Cost::new(3), false, true)
 	);
+	announced.assert_next_wait();
+}
+
+/// The closest way to one claim moves from session to session faster than they apply it: the
+/// one in use hears it was replaced before its successor hears it is the closest, while a
+/// dearer way replaced earlier has heard neither. A reader never moves onto the dearer way,
+/// nor back onto an equal one it left, and moves once onto the successor.
+#[kio::test]
+async fn a_replaced_closest_way_never_outranks_a_cheaper_one() {
+	let producer = origin(1).produce().with_link(Link::Peer);
+	let mut announced = producer.consume().routes();
+	let showing = crate::Identity::random();
+	let route = |peer: u64, primary, turn, cost| {
+		RouteInfo::new()
+			.with_identity(showing.clone(), 0)
+			.with_hops(hops(&[10]))
+			.with_node(Some(node_id(10)))
+			.with_peer_node(crate::NodeId::new(peer).unwrap())
+			.with_lane(Lane {
+				primary,
+				turn,
+				priority: Some(0),
+				lifecycle: 1,
+				..Lane::default()
+			})
+			.with_cost(cost)
+	};
+	// Filed first and so the oldest: nothing but its turn keeps it ahead of the equal one below.
+	let used = producer.forward("room", route(1, true, 3, 2)).unwrap();
+	let shown = announced.expect_next_active("room").await;
+	assert_eq!((shown.cost(), shown.peer_node()), (Cost::new(2), crate::NodeId::new(1)));
+	// Replaced at turn 2, and yet to hear.
+	let dearer = producer.forward("room", route(2, true, 1, 3)).unwrap();
+	// Replaced at turn 3, and has heard.
+	let _left = producer.forward("room", route(3, false, 3, 2)).unwrap();
+	announced.assert_next_wait();
+
+	used.update(route(1, false, 4, 2)).unwrap();
+	announced.assert_next_wait();
+
+	let _successor = producer.forward("room", route(4, true, 4, 2)).unwrap();
+	let shown = announced.expect_next_active("room").await;
+	assert_eq!((shown.cost(), shown.peer_node()), (Cost::new(2), crate::NodeId::new(4)));
+	dearer.update(route(2, false, 2, 3)).unwrap();
 	announced.assert_next_wait();
 }
 
@@ -3611,6 +3810,55 @@ async fn a_front_through_a_covering_prefix_lists_nothing() {
 		listed(&mut tracks).await,
 		format!("error: {}", Error::Stream(crate::StreamError::NotFound))
 	);
+}
+
+/// A claim from a handle limited to exact paths is filed at the path it serves on request when
+/// that lies beneath its prefix, but still names no broadcast there, so it has nothing to list.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_through_an_exact_claim_beneath_its_prefix_lists_nothing() {
+	let layouts: [(&[&str], &str); 3] = [
+		(&["room/a/b"], ""),
+		(&["room/a/b"], "room"),
+		(&["room", "room/a/b"], "room"),
+	];
+	for (exact, at) in layouts {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let handle = producer.scope_exact("", &exact_paths(exact)).unwrap();
+		let server = handle.claim(at, RouteOptions::default()).unwrap();
+		let pending = consumer.request("room/a/b", None);
+		let upstream = broadcast::Info::new().produce();
+		let _video = upstream.create_track("video", None).unwrap();
+		queued(&server).await.serve(&upstream);
+		let front = pending.await.unwrap();
+
+		let mut tracks = front.tracks().unwrap();
+		assert_eq!(
+			listed(&mut tracks).await,
+			format!("error: {}", Error::Stream(crate::StreamError::NotFound)),
+			"exact {exact:?}, claim at {at:?}"
+		);
+	}
+}
+
+/// A claim a prefix scope clips to a path beneath it is filed at that path, as a route there, and
+/// lists what it serves there.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_through_a_clipped_claim_lists_its_source() {
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let handle = producer.scope("", &scopes(&["room/a"])).unwrap();
+	let server = handle.claim("room", RouteOptions::default()).unwrap();
+	let pending = consumer.request("room/a", None);
+	let upstream = broadcast::Info::new().produce();
+	let _video = upstream.create_track("video", None).unwrap();
+	queued(&server).await.serve(&upstream);
+	let front = pending.await.unwrap();
+
+	let mut tracks = front.tracks().unwrap();
+	assert_eq!(listed(&mut tracks).await, "+video");
 }
 
 /// At equal cost the local broadcast wins even over a route with no hops of its
@@ -4484,7 +4732,7 @@ async fn takeover_keeps_the_open_group_head(dies_first: bool) {
 		drop(first.take());
 		// The reader sees its route die and stalls. Polled in place: yielding would let
 		// the front give up on a path with no route left before the replacement lands.
-		assert!(futures::FutureExt::now_or_never(subscription.recv_group()).is_none());
+		assert!(futures_util::FutureExt::now_or_never(subscription.recv_group()).is_none());
 		let track = resolved.track("log").unwrap();
 		joining = Some(kio::clock::sim::spawn(async move {
 			let mut joined = track.subscribe(None).await.unwrap();
@@ -5022,7 +5270,7 @@ async fn dynamic_exclusion_skips_routes_through_the_subscriber() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn announce_consumer_is_a_stream() {
-	use futures::StreamExt;
+	use futures_util::StreamExt;
 	let producer = origin(1).produce();
 	let server = producer.forward("live", RouteInfo::new()).unwrap();
 	let mut announced = producer.consume().routes();
@@ -5097,6 +5345,92 @@ async fn served_route_materializes_on_demand() {
 	// A repeat request shares the served broadcast instead of re-asking.
 	let again = consumer.request("room/alice", None).await.expect("resolves");
 	assert!(again.is_clone(&resolved));
+}
+
+/// What a session answers a peer asking for a path nothing serves: `NotFound` only when the
+/// claim asked is a broadcast published here above it, `Unroutable` when no route covers the
+/// path or another identity answers for it. A claim serves on demand, so it is asked first.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_peer_miss_is_not_found_only_beneath_its_own_broadcast() {
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let own_routes = consumer.clone().with_node(NodeFilter::Own);
+	let ask = |from: &Consumer, path: &'static str, identity: Option<&crate::Identity>| {
+		let lookup = from.lookup(Path::from_static(path), identity).into_inner();
+		match lookup.poll_ok(&kio::Waiter::noop()) {
+			Poll::Ready(Err(Error::Stream(err))) => Some(err),
+			_ => None,
+		}
+	};
+	let miss = |path, identity| ask(&consumer, path, identity);
+	let source = producer.route("cam.hang", RouteOptions::hidden()).unwrap();
+	let (own, other) = (source.identity().clone(), crate::Identity::random());
+	const NESTED: &str = "cam.hang/transcode.hang";
+
+	// An unannounced broadcast claims nothing.
+	assert_eq!(miss(NESTED, None), Some(crate::StreamError::Unroutable));
+	source.announce().unwrap();
+	assert_eq!(miss(NESTED, None), Some(crate::StreamError::NotFound));
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+	assert_eq!(miss(NESTED, Some(&other)), Some(crate::StreamError::Unroutable));
+	assert_eq!(miss("other.hang", None), Some(crate::StreamError::Unroutable));
+
+	// Another identity takes the path, so one pinned to the broadcast above resolves it anew.
+	let nested = producer.route(NESTED, RouteOptions::default()).unwrap();
+	nested.announce().unwrap();
+	assert_eq!(miss(NESTED, None), None);
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::Unroutable));
+	drop(nested);
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+
+	// A request naming this node sees its own routes alone, but another node's nearer route is what
+	// the peer should ask. A sibling claim of the same prefix never takes a refusal over.
+	let nearer = producer.forward(NESTED, claim_route(&other, 10, 0, 5)).unwrap();
+	assert_eq!(
+		ask(&own_routes, NESTED, Some(&own)),
+		Some(crate::StreamError::Unroutable)
+	);
+	drop(nearer);
+	let sibling = producer.forward("cam.hang", claim_route(&other, 10, 0, 5)).unwrap();
+	assert_eq!(ask(&own_routes, NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+	drop(sibling);
+
+	// The exact limit is local: the peer is told a claim on everything beneath the broadcast.
+	let exact = producer.scope_exact("", &exact_paths(&["mic.hang"])).unwrap();
+	let mic = exact.route("mic.hang", RouteOptions::hidden()).unwrap();
+	mic.announce().unwrap();
+	let limited = mic.identity();
+	assert_eq!(miss("mic.hang/a", Some(&limited)), Some(crate::StreamError::NotFound));
+	assert_eq!(miss("mic.hang/a", None), Some(crate::StreamError::NotFound));
+
+	let claim = producer.claim("cam.hang/jobs", RouteOptions::default()).unwrap();
+	let asked = consumer.lookup(Path::from_static("cam.hang/jobs/a"), None).into_inner();
+	assert!(asked.poll_ok(&kio::Waiter::noop()).is_pending());
+	assert_eq!(queued(&claim).await.path().as_str(), "cam.hang/jobs/a");
+}
+
+/// A local follower beneath a broadcast waits for its own path to appear there.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_follower_beneath_a_broadcast_waits_for_its_path() {
+	let producer = origin(1).produce();
+	let source = producer.route("cam.hang", RouteOptions::default()).unwrap();
+	source.announce().unwrap();
+	let mut following = producer.consume().follow("cam.hang/transcode.hang", None).unwrap();
+	let early = kio::clock::timeout(Duration::from_secs(1), following.available()).await;
+	assert!(early.is_err(), "nothing serves the path yet");
+	let nested = producer
+		.route("cam.hang/transcode.hang", RouteOptions::default())
+		.unwrap();
+	nested.announce().unwrap();
+	let found = following
+		.available()
+		.await
+		.unwrap()
+		.expect("follows the nested broadcast");
+	assert_eq!(found.info().identity, Some(nested.identity()));
 }
 
 /// An excluded producer can neither publish into the excluded subtree nor serve
@@ -6391,12 +6725,19 @@ async fn a_request_pinned_to_the_claim_is_refused_once_its_job_announces() {
 	let claim = producer.claim("room", RouteOptions::default()).unwrap();
 	let routing = claim.identity();
 
+	// Even on a wire without identities, a peer starts on the claim. Check both
+	// creating the front and joining it while the answer is still pending.
+	let first = consumer.lookup(Path::from_static("room/alice"), None);
+	let joined = consumer.lookup(Path::from_static("room/alice"), None);
 	let pinned = consumer.request("room/alice", routing.clone());
 	let unpinned = consumer.request("room/alice", None);
 	let job = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
 	let identity = job.identity();
 	job.announce().unwrap();
 	assert_eq!(job.identity(), identity, "announcing changed the job's identity");
+	for peer in [first, joined] {
+		assert!(matches!(peer.await, Err(Error::Stream(crate::StreamError::Unroutable))));
+	}
 	assert!(matches!(
 		pinned.await,
 		Err(Error::Stream(crate::StreamError::Unroutable))
@@ -7544,16 +7885,18 @@ async fn a_full_pool_host_withdraws_its_paths() {
 	let b = host("b", 11);
 
 	let mut follow = consumer.follow("pool/job-0", None).unwrap();
-	let (first, ()) = futures::join!(follow.available(), async {
+	let (first, ()) = futures_util::future::join(follow.available(), async {
 		queued(&a).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	let first = first.unwrap().unwrap();
 	assert_eq!(first.info().identity, Some("a".parse().unwrap()));
 
 	drop(a);
-	let (second, ()) = futures::join!(follow.available(), async {
+	let (second, ()) = futures_util::future::join(follow.available(), async {
 		queued(&b).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	let second = second.unwrap().unwrap();
 	assert_eq!(second.info().identity, Some("b".parse().unwrap()));
 	assert!(!second.is_clone(&first));
@@ -7582,9 +7925,10 @@ async fn a_follower_dropping_its_broadcast_waits_for_another_identity() {
 	let b = host("b", 11);
 
 	let mut follow = consumer.follow("pool/job-0", None).unwrap();
-	let (first, ()) = futures::join!(follow.available(), async {
+	let (first, ()) = futures_util::future::join(follow.available(), async {
 		queued(&a).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	let first = first.unwrap().unwrap();
 	let weak = first.weak();
 	drop(first);
@@ -7604,9 +7948,10 @@ async fn a_follower_dropping_its_broadcast_waits_for_another_identity() {
 	}
 
 	drop(a);
-	let (second, ()) = futures::join!(follow.available(), async {
+	let (second, ()) = futures_util::future::join(follow.available(), async {
 		queued(&b).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	assert_eq!(second.unwrap().unwrap().info().identity, Some("b".parse().unwrap()));
 }
 
@@ -7847,14 +8192,10 @@ async fn held_request_across_an_identity_change(answer_first: bool) {
 
 #[kio::test]
 #[cfg(feature = "async")]
-async fn a_request_held_across_an_identity_change_is_asked_again() {
-	held_request_across_an_identity_change(false).await;
-}
-
-#[kio::test]
-#[cfg(feature = "async")]
-async fn an_answer_before_an_identity_change_is_asked_again() {
-	held_request_across_an_identity_change(true).await;
+async fn an_identity_change_asks_a_held_request_again() {
+	for answer_first in [false, true] {
+		held_request_across_an_identity_change(answer_first).await;
+	}
 }
 
 /// A refusal that lands just before an identity change, before the front takes it,
@@ -8068,6 +8409,138 @@ async fn incompatible_successor_is_refused() {
 			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
+}
+
+/// Write group `start` of `track`, holding `payload` alone.
+#[cfg(feature = "async")]
+fn write_group(track: &track::Producer, start: u64, payload: &'static [u8]) {
+	let mut group = track.create_empty(crate::group::Info { start }).unwrap();
+	group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+	group.finish().unwrap();
+}
+
+/// Read the next group of `subscription` within `patience`, as its start and only frame.
+#[cfg(feature = "async")]
+async fn read_group(subscription: &mut track::Subscriber, patience: Duration) -> Result<(u64, Vec<u8>), Error> {
+	let mut group = kio::clock::timeout(patience, subscription.recv_group())
+		.await
+		.expect("the reader hangs")?
+		.expect("track ended early");
+	let frame = group.read_frame().await?.expect("frame");
+	Ok((group.start, frame.payload.to_vec()))
+}
+
+/// Announce a route of the shared identity at `cost` that serves every request from `source`,
+/// until the returned task is dropped.
+#[cfg(feature = "async")]
+fn serve_route(producer: &Producer, cost: u64, source: &broadcast::Producer) -> impl Sized + use<> {
+	let claim = producer
+		.forward("room", RouteInfo::new().with_identity(identity(), 0).with_cost(cost))
+		.unwrap();
+	let source = source.clone();
+	kio::clock::sim::spawn(async move {
+		while let Some(request) = claim.requested().await {
+			request.serve(&source);
+		}
+	})
+}
+
+/// A track that a standby moved off its stalled route and that a better route then takes over,
+/// answering the first request for it with `refuse`.
+#[cfg(feature = "async")]
+struct Beaten<R> {
+	producer: Producer,
+	subscription: track::Subscriber,
+	/// The copy of the route the standby moved the track to.
+	alternate: track::Producer,
+	/// What the better route is asked.
+	better: crate::broadcast::Requests,
+	_held: (broadcast::Consumer, track::Producer, Vec<broadcast::Producer>, Vec<R>),
+}
+
+#[cfg(feature = "async")]
+async fn beaten(refuse: crate::StreamError) -> Beaten<impl Sized> {
+	let producer = Config {
+		update_hold: Duration::ZERO,
+		standby: true,
+		..Config::from(origin(1))
+	}
+	.produce();
+	let (stalled, moved) = (broadcast::Info::new().produce(), broadcast::Info::new().produce());
+	let first = stalled.create_track("video", track::Info::timed()).unwrap();
+	let alternate = moved.create_track("video", track::Info::timed()).unwrap();
+	let mut routes = vec![serve_route(&producer, 5, &stalled), serve_route(&producer, 9, &moved)];
+	let resolved = producer.consume().request("room/alice", None).await.unwrap();
+	let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
+	for track in [&first, &alternate] {
+		write_group(track, 0, b"zero");
+	}
+	let patience = Duration::from_secs(5);
+	assert_eq!(read_group(&mut subscription, patience).await.unwrap().0, 0);
+	// The serving route stalls, and its standby moves the track.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	write_group(&alternate, 1, b"one");
+	assert_eq!(read_group(&mut subscription, patience).await.unwrap().0, 1);
+
+	let newcomer = broadcast::Info::new().produce();
+	let mut better = newcomer.requests();
+	routes.push(serve_route(&producer, 1, &newcomer));
+	kio::clock::timeout(patience, better.requested_track())
+		.await
+		.expect("the better route is asked")
+		.unwrap()
+		.reject(Error::Stream(refuse));
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	// The copy it moved to keeps feeding it.
+	write_group(&alternate, 2, b"two");
+	assert_eq!(read_group(&mut subscription, patience).await.unwrap().0, 2);
+	Beaten {
+		producer,
+		subscription,
+		alternate,
+		better,
+		_held: (resolved, first, vec![stalled, moved, newcomer], routes),
+	}
+}
+
+/// A better route refuses the track, and the alternate it stays on then fails and refuses it too:
+/// the reader ends with the refusal rather than wait forever.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_refused_takeover_ends_the_reader_once_its_alternate_fails() {
+	let mut rig = beaten(crate::StreamError::NotSupported).await;
+	rig.alternate.abort(Error::Dropped).unwrap();
+	let ended = read_group(&mut rig.subscription, Duration::from_secs(20)).await;
+	assert!(
+		matches!(ended, Err(Error::Stream(crate::StreamError::NotSupported))),
+		"{ended:?}"
+	);
+}
+
+/// A better route loses the track once, then serves it when the table moves: when it stalls, its
+/// standby still moves the track.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_takeover_serving_on_retry_still_yields_to_a_standby() {
+	let mut rig = beaten(crate::StreamError::Unroutable).await;
+	// A costlier route coming moves the table, with the better one still winning.
+	let _other = serve_route(&rig.producer, 50, &broadcast::Info::new().produce());
+	let better = kio::clock::timeout(Duration::from_secs(1), rig.better.requested_track())
+		.await
+		.expect("the better route is asked again")
+		.unwrap()
+		.accept(track::Info::timed());
+	write_group(&better, 3, b"better");
+	let patience = Duration::from_secs(30);
+	assert_eq!(
+		read_group(&mut rig.subscription, patience).await.unwrap(),
+		(3, b"better".to_vec())
+	);
+	// It stalls while the alternate delivers.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	write_group(&rig.alternate, 3, b"better");
+	write_group(&rig.alternate, 4, b"four");
+	assert_eq!(read_group(&mut rig.subscription, patience).await.unwrap().0, 4);
 }
 
 /// Routes with one identity serve one broadcast: when the serving route dies, the
@@ -8527,6 +9000,52 @@ async fn a_finished_broadcast_concludes_in_flight_subscriptions() {
 	assert!(end.is_none(), "a group followed the final one");
 }
 
+/// A peer starts reading before its own route arrives. Losing the direct route must
+/// drain the publisher's open group without ever asking the reader for it back.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_late_echo_cannot_replace_a_draining_publisher() {
+	for link in [Link::Peer, Link::Upstream] {
+		let producer = origin(1).produce();
+		let consumer = producer.clone().with_link(link).consume().excluding(origin(7));
+		let route = RouteInfo::new().with_identity(identity(), 0).with_hops(hops(&[10]));
+		let direct = producer.forward("room", route.clone()).unwrap();
+		let pending = consumer.request("room/alice", None);
+		let source = broadcast::Info::new().produce();
+		let track = source.create_track("video", crate::track::Info::timed()).unwrap();
+		queued(&direct).await.serve(&source);
+		let resolved = pending.await.unwrap();
+		let mut sub = resolved.track("video").unwrap().subscribe(None).await.unwrap();
+		let mut group = track.append_next().unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"head".as_ref()))
+			.unwrap();
+		let mut read = next_group(&mut sub).await.unwrap().unwrap();
+		assert_eq!(&read.read_frame().await.unwrap().unwrap().payload[..], b"head");
+
+		let echo = producer
+			.forward("room", route.with_via(origin(7)).with_cost(2))
+			.unwrap();
+		drop(direct);
+		settle(|| {
+			assert!(
+				echo.poll_requested(&kio::Waiter::noop()).is_pending(),
+				"asked {link:?} for its own feed"
+			);
+			resolved.is_closed()
+		})
+		.await;
+		group
+			.write_frame(Frame::new(group.key_time(), b"tail".as_ref()))
+			.unwrap();
+		group.finish().unwrap();
+		drop(track.finish().unwrap());
+		assert_eq!(&read.read_frame().await.unwrap().unwrap().payload[..], b"tail");
+		assert!(read.read_frame().await.unwrap().is_none());
+		assert!(next_group(&mut sub).await.unwrap().is_none());
+	}
+}
+
 /// A route served from upstream is retracted (what the lite subscriber does on
 /// ANNOUNCE_END: finish the source it minted, drop the route) while the track's
 /// last group and end are still on their way. The subscription already in flight
@@ -8851,7 +9370,10 @@ async fn chained_front_drops_the_source_when_unused() {
 	group.finish().unwrap();
 	let fetch = edge_resolved.track("video").unwrap().fetch_group(2, None);
 	let mut fetch = std::pin::pin!(fetch);
-	assert!(futures::poll!(fetch.as_mut()).is_pending(), "fetch should re-splice");
+	assert!(
+		futures_util::poll!(fetch.as_mut()).is_pending(),
+		"fetch should re-splice"
+	);
 	kio::clock::timeout(Duration::from_secs(5), track.demand().until(|wanted| wanted))
 		.await
 		.expect("fetch should reach the leaf")
@@ -8949,6 +9471,158 @@ async fn remote_front() -> (Producer, Claim, broadcast::Producer, track::Produce
 	let mut group = next_group(&mut subscription).await.unwrap().expect("first group");
 	assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
 	(producer, server, upstream, old, subscription)
+}
+
+/// A route replaces the claim and withdraws, leaving its accepted copy open. The front falls back to
+/// the claim, whose copy holds only what the track already read, as one of a silent session does: the
+/// withdrawn copy is read until that one delivers, or until it fails.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_withdrawn_copy_is_read_until_the_fallback_delivers() {
+	for fails in [false, true] {
+		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		let write = |copy: &track::Producer, payload: &'static [u8]| {
+			let mut group = copy.append_next().unwrap();
+			group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+			group.finish().unwrap();
+		};
+		let mut read = async |want: &str| {
+			let mut group = kio::clock::timeout(Duration::from_secs(1), next_group(&mut subscription))
+				.await
+				.unwrap_or_else(|_| panic!("{want} never came (fails={fails})"))
+				.unwrap()
+				.expect("a group");
+			let frame = group.read_frame().await.unwrap().unwrap();
+			assert_eq!(std::str::from_utf8(&frame.payload).unwrap(), want);
+		};
+		let newcomer = producer
+			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+			.unwrap();
+		let new = (newcomer.broadcast())
+			.create_track("video", crate::track::Info::timed())
+			.unwrap();
+		write(&new, b"before");
+		newcomer.announce().unwrap();
+		write(&new, b"one");
+		read("one").await;
+
+		newcomer.broadcast().close();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		write(&new, b"two");
+		read("two").await;
+
+		if fails {
+			new.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		}
+		// The withdrawn copy is quiet or gone, and the claim catches up.
+		for payload in [&b"one"[..], b"two", b"three"] {
+			write(&old, payload);
+		}
+		read("three").await;
+	}
+}
+
+/// As above, but the withdrawn copy finishes the track, which ends it whatever the claim holds.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_withdrawn_copy_ends_the_track_past_its_fallback() {
+	let (producer, _server, _upstream, _old, mut subscription) = remote_front().await;
+	let newcomer = producer
+		.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+		.unwrap();
+	let new = (newcomer.broadcast())
+		.create_track("video", crate::track::Info::timed())
+		.unwrap();
+	let write = |payload: &'static [u8]| {
+		let mut group = new.append_next().unwrap();
+		group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+		group.finish().unwrap();
+	};
+	write(b"before");
+	newcomer.announce().unwrap();
+	write(b"one");
+	next_group(&mut subscription).await.unwrap().expect("a group");
+
+	newcomer.broadcast().close();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	drop(new.finish().unwrap());
+	let end = kio::clock::timeout(Duration::from_secs(1), next_group(&mut subscription)).await;
+	assert!(end.expect("the end never came").unwrap().is_none());
+}
+
+/// As above, but both copies hold the same open group, and the claim only writes on in it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_withdrawn_copy_is_read_until_the_fallback_extends_its_group() {
+	let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+	let newcomer = producer
+		.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+		.unwrap();
+	let new = (newcomer.broadcast())
+		.create_track("video", crate::track::Info::timed())
+		.unwrap();
+	let write = |group: &mut crate::group::Producer, payload: &'static [u8]| {
+		group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+	};
+	let mut group = new.append_next().unwrap();
+	write(&mut group, b"before");
+	group.finish().unwrap();
+	newcomer.announce().unwrap();
+	let mut group = new.append_next().unwrap();
+	write(&mut group, b"one");
+	let mut reading = next_group(&mut subscription).await.unwrap().expect("a group");
+	let frame = reading.read_frame().await.unwrap().unwrap();
+	assert_eq!(&frame.payload[..], b"one");
+	let mut behind = old.append_next().unwrap();
+	write(&mut behind, b"one");
+
+	newcomer.broadcast().close();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	write(&mut behind, b"more");
+	let frame = kio::clock::timeout(Duration::from_secs(1), reading.read_frame())
+		.await
+		.expect("the claim's frame never came")
+		.unwrap()
+		.unwrap();
+	assert_eq!(&frame.payload[..], b"more");
+}
+
+/// The only route keeps cancelling its copy of the track after replaying the group the last one
+/// delivered, as a subscription that loses the proof for its groups every time does. A replay is
+/// no progress, so the route is asked once more and the track ends rather than being asked forever.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_route_that_keeps_cancelling_a_replay_ends_the_track() {
+	let (_producer, _server, upstream, old, mut subscription) = remote_front().await;
+	let mut handler = upstream.requests();
+	old.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+
+	let ended = next_group(&mut subscription);
+	let serve = async {
+		let mut asked = 0;
+		while let Ok(request) = kio::clock::timeout(Duration::from_secs(1), handler.requested_track()).await {
+			asked += 1;
+			assert!(asked < 10, "the route is asked forever");
+			let copy = request.expect("request").accept(crate::track::Info::timed());
+			let mut group = copy.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+				.unwrap();
+			group.finish().unwrap();
+			// Let the front read from the copy before it dies.
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			copy.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		}
+		asked
+	};
+	let (ended, asked) = futures_util::future::join(ended, serve).await;
+	assert!(
+		matches!(ended, Err(Error::Stream(crate::StreamError::Cancel))),
+		"the track ends with the loss"
+	);
+	assert_eq!(asked, 1);
 }
 
 /// A local newcomer takes over while its answer for "video" is pending, so the track
@@ -9263,6 +9937,56 @@ async fn readers_owed_nothing_below_the_incumbents_end_end_cleanly() {
 			.expect("track open");
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"last");
 		assert!(matches!(next_group(reader).await, Ok(None)));
+	}
+}
+
+/// A fetch must move to the replacement even when its query asks for no groups,
+/// both after the last subscriber leaves and while a bounded reader stays subscribed.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_replacement_with_no_groups_requested_takes_over_fetches() {
+	for bounded in [false, true] {
+		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		let resolved = producer.consume().request("room/alice", None).await.unwrap();
+		let video = resolved.track("video").unwrap();
+		let old_fills = old.requests();
+		let mut fetching = video.fetch_group(1, None);
+		assert!((&mut fetching).now_or_never().is_none());
+		let _pending = old_fills.requested_fill_group().await.unwrap();
+		if bounded {
+			// Group 0 was already read. The switch will resume at group 2.
+			write_group(&old, 2, b"two");
+			subscription
+				.update(track::Subscription::default().with_ranges([track::Range::groups(0..1)]))
+				.unwrap();
+		} else {
+			drop(subscription);
+		}
+
+		let newcomer = producer
+			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+			.unwrap();
+		let mut handler = newcomer.broadcast().requests();
+		newcomer.announce().unwrap();
+		let request = handler.requested_track().await.unwrap();
+		let replacement = request.accept(track::Info::timed());
+		let fills = replacement.requests();
+		let mut asked = None;
+		settle(|| {
+			assert!((&mut fetching).now_or_never().is_none());
+			asked = fills.requested_fill_group().now_or_never();
+			asked.is_some()
+		})
+		.await;
+		let fill = asked.unwrap().unwrap();
+		assert_eq!(fill.key(), 1);
+		let mut group = fill.accept(None).unwrap().unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"one".as_ref()))
+			.unwrap();
+		group.finish().unwrap();
+		let mut fetched = fetching.await.unwrap();
+		assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"one");
 	}
 }
 
@@ -10071,6 +10795,47 @@ async fn published_names_refuse_navigation_segments() {
 	}
 }
 
+#[kio::test]
+async fn published_names_refuse_control_characters() {
+	let producer = origin(1).produce();
+	for char in ['\0', '\n', '\u{1f}', '\u{7f}', '\u{80}', '\u{9f}'] {
+		let path = format!("room/a{char}b");
+		assert!(matches!(
+			producer.route(path.as_str(), RouteOptions::hidden()),
+			Err(Error::Path(path::Error::ControlChar))
+		));
+		assert!(matches!(
+			producer.announce(path.as_str(), RouteInfo::new()),
+			Err(Error::Path(path::Error::ControlChar))
+		));
+	}
+	// The characters on either side of each control range, and a format character.
+	for char in [' ', '~', '\u{a0}', '\u{200b}'] {
+		let _route = (producer.route(format!("room/a{char}b").as_str(), RouteOptions::hidden())).unwrap();
+	}
+}
+
+/// A handler answers a request by publishing at its path, so one naming a path nothing can be
+/// published at would make its answer fail.
+#[kio::test]
+async fn an_unpublishable_request_never_reaches_a_claim() {
+	let producer = origin(1).produce();
+	let claim = producer.forward("pool", RouteInfo::new()).unwrap();
+	let consumer = producer.consume();
+	let waiter = kio::Waiter::noop();
+	for path in ["pool/a\nb", "pool/../b", "pool/*"] {
+		let lookup = consumer.lookup(Path::new(path).unwrap(), None).into_inner();
+		assert!(
+			matches!(
+				lookup.poll_ok(&waiter),
+				Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))
+			),
+			"{path:?}"
+		);
+	}
+	assert!(claim.poll_requested(&waiter).is_pending());
+}
+
 /// A `*` names no prefix, so no broadcast, claim, mount point, or lookup may hold one.
 #[kio::test]
 async fn a_star_is_refused_everywhere_a_path_is_named() {
@@ -10467,8 +11232,10 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		epoch: u64::from(seed[1] % 3),
 		prefix: prefix.clone(),
 		below: 0,
-		excluded: Arc::from([]),
+		unserved: Arc::from([]),
 		hidden: Arc::from([]),
+		exact: Exact::default(),
+		alone: false,
 		hops: Hops::new(),
 		cost: Cost::new(u64::from(seed[2] % 3)),
 		auth: None,
@@ -10486,6 +11253,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		}),
 		lane: Lane {
 			primary: seed[4].is_multiple_of(2),
+			turn: u64::from(seed[4] / 4 % 3),
 			exported: (seed[4] / 2).is_multiple_of(2),
 			priority: None,
 			above: seed[5] % 3,
@@ -10635,7 +11403,7 @@ proptest::proptest! {
 				epoch: 0,
 				prefix: prefix.clone(),
 				below: 0,
-				excluded: match seed[4] / 3 % 4 {
+				unserved: match seed[4] / 3 % 4 {
 					0 => Arc::from([Path::from_static("a/b/c/private")]),
 					1 => Arc::from([Path::from_static(".stats")]),
 					_ => Arc::from([]),
@@ -10645,6 +11413,11 @@ proptest::proptest! {
 					1 => Arc::from([Path::from_static("other")]),
 					_ => Arc::from([]),
 				},
+				exact: match seed[4] / 48 % 3 {
+					0 => Exact::Only(Arc::from([Path::from_static("a/b")])),
+					_ => Exact::default(),
+				},
+				alone: false,
 				hops,
 				cost: Cost::new(u64::from(seed[5] % 4)),
 				auth: None,
@@ -10659,6 +11432,7 @@ proptest::proptest! {
 				node,
 				lane: Lane {
 					primary: !(seed[5] / 4).is_multiple_of(3),
+					turn: u64::from(seed[6] / 10 % 3),
 					exported: !(seed[5] / 12).is_multiple_of(3),
 					priority: None,
 					above: seed[7] % 4,
@@ -11368,6 +12142,908 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 	own.assert_next_wait();
 }
 
+/// Each of `paths` as a [`Path`].
+fn exact_paths(paths: &[&'static str]) -> Vec<Path> {
+	paths.iter().map(|path| Path::from_static(path)).collect()
+}
+
+/// Whether `consumer` may request the path it names `path`.
+fn permits(consumer: &Consumer, path: &'static str) -> bool {
+	consumer
+		.scope
+		.permits(&consumer.root.join(&Path::from_static(path)).unwrap())
+}
+
+/// An exact scope lists and resolves its paths, but nothing beneath them, while its grant and
+/// what it asks peers about stay prefixes.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_reaches_its_paths_but_nothing_beneath() {
+	let producer = origin(1).produce();
+	let _room = producer.route("t/room", RouteOptions::default()).unwrap();
+	let _private = producer.route("t/room/private", RouteOptions::default()).unwrap();
+	let _lobby = producer.route("t/lobby", RouteOptions::default()).unwrap();
+	let _neighbour = producer.route("t/room2", RouteOptions::default()).unwrap();
+	let exact = producer.consume().scope_exact("t", &exact_paths(&["room"])).unwrap();
+	assert_eq!(exact.allowed(), scopes(&["room"]));
+
+	let mut announced = exact.routes();
+	announced.expect_next_active("room").await;
+	announced.assert_next_wait();
+	let mut covering = exact.clone().covering().routes();
+	covering.expect_next_active("room").await;
+	covering.assert_next_wait();
+
+	exact.request("room", None).await.expect("resolves");
+	for path in ["room/private", "room/private/x", "lobby", "room2"] {
+		let refused = exact.request(path, None).now_or_never().expect("refused at once");
+		assert!(
+			matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))),
+			"{path}"
+		);
+		assert!(
+			matches!(
+				exact.follow(path, None),
+				Err(Error::Stream(crate::StreamError::Unauthorized))
+			),
+			"{path}"
+		);
+	}
+
+	// A broadcast published beneath later is never listed either.
+	let _later = producer.route("t/room/later", RouteOptions::default()).unwrap();
+	announced.assert_next_wait();
+	covering.assert_next_wait();
+}
+
+/// A route covering an exact path still serves it, and is listed by a covering reader; a
+/// claim beneath it is not.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_is_served_by_a_covering_claim() {
+	let producer = origin(1).produce();
+	let server = producer.forward("", RouteInfo::new()).unwrap();
+	let _beneath = producer.forward("room/private", RouteInfo::new()).unwrap();
+	let exact = producer.consume().scope_exact("", &exact_paths(&["room"])).unwrap();
+
+	let mut covering = exact.clone().covering().routes();
+	covering.expect_next_active("").await;
+	covering.assert_next_wait();
+	exact.routes().assert_next_wait();
+
+	let through = exact.request("room", None);
+	let request = queued(&server).await;
+	assert_eq!(request.path().as_str(), "room");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+}
+
+/// A covering root keeps a claim above a prefix scope when it serves one of its exact paths.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_covering_root_keeps_claim_above_reader() {
+	let producer = origin(1).produce();
+	let _claim = producer.forward("room", RouteInfo::new()).unwrap();
+	let exact = producer
+		.consume()
+		.scope_exact("room/a", &exact_paths(&["", "b"]))
+		.unwrap();
+	let mut covering = exact.covering().routes();
+	covering.expect_next_active("").await;
+	covering.assert_next_wait();
+}
+
+/// A broadcast from a handle limited to exact `room` shadows nothing beneath it: a request for
+/// `room/x` falls through to a broader claim, as it does past a claim from that handle.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_broadcast_lets_paths_beneath_it_fall_through() {
+	let producer = origin(1).produce();
+	let server = producer.forward("", RouteInfo::new()).unwrap();
+	let exact = producer.scope_exact("", &exact_paths(&["room"])).unwrap();
+	let room = exact.route("room", RouteOptions::default()).unwrap();
+	room.announce().unwrap();
+	let consumer = producer.consume();
+
+	let through = consumer.request("room/x", None);
+	let request = queued(&server).await;
+	assert_eq!(request.path().as_str(), "room/x");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+
+	let table = producer.shared.read();
+	let best = table.best_route(&Path::from_static("room"), Horizon::default(), &HashSet::new(), |_| {
+		true
+	});
+	assert!(
+		best.is_some_and(|entry| entry.source.is_some()),
+		"room is the broadcast's"
+	);
+}
+
+/// A broadcast serves only its own path, so it shadows none of its handle's other exact paths
+/// either: a request for one beneath it falls through to a broader claim.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_broadcast_lets_nested_exact_paths_fall_through() {
+	let producer = origin(1).produce();
+	let server = producer.forward("", RouteInfo::new()).unwrap();
+	let exact = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+	let _room = exact.route("room", RouteOptions::default()).unwrap();
+	let consumer = producer.consume();
+
+	for path in ["room/a/b", "room/a", "room/a/b/c"] {
+		let through = consumer.request(path, None);
+		let request = queued(&server).await;
+		assert_eq!(request.path().as_str(), path);
+		let source = broadcast::Info::new().produce();
+		request.serve(&source);
+		through.await.expect("resolves");
+	}
+
+	// The handle still publishes at the nested path itself, which then wins there.
+	let _nested = exact.route("room/a/b", RouteOptions::default()).unwrap();
+	let table = producer.shared.read();
+	let best = table.best_route(
+		&Path::from_static("room/a/b"),
+		Horizon::default(),
+		&HashSet::new(),
+		|_| true,
+	);
+	assert!(
+		best.is_some_and(|entry| entry.source.is_some()),
+		"room/a/b is the broadcast's"
+	);
+}
+
+/// A listing rooted beneath such a broadcast presents the claim a request there resolves to, not
+/// the broadcast, which still shadows it when its handle has no exact paths.
+#[kio::test]
+async fn scope_exact_broadcast_leaves_a_listing_rooted_beneath_it_to_a_broader_claim() {
+	for limited in [true, false] {
+		let producer = origin(1).produce();
+		let claim = producer.claim("", RouteOptions::default()).unwrap();
+		let handle = match limited {
+			true => producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap(),
+			false => producer.clone(),
+		};
+		let room = handle.route("room", RouteOptions::default()).unwrap();
+		for root in ["room/a", "room/a/b", "room/a/b/c"] {
+			let rooted = producer.consume().scope(root, &Prefixes::all()).unwrap();
+			let event = rooted.covering().routes().expect_next().await;
+			let expected = match limited {
+				true => claim.identity(),
+				false => room.identity(),
+			};
+			assert_eq!(*event.announce.route.identity(), expected, "{root}, limited {limited}");
+		}
+	}
+}
+
+/// The same beneath an exact path for the claim of its handle: it serves nothing there, so a
+/// listing rooted there presents a broader claim, or nothing.
+#[kio::test]
+async fn scope_exact_claim_leaves_a_listing_rooted_beneath_it_to_a_broader_claim() {
+	for broader in [true, false] {
+		let producer = origin(1).produce();
+		let claim = broader.then(|| producer.claim("", RouteOptions::default()).unwrap());
+		let exact = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+		let _own = exact.claim("", RouteOptions::default()).unwrap();
+		let rooted = producer.consume().scope("room/a/x", &Prefixes::all()).unwrap();
+		let mut routes = rooted.covering().routes();
+		match claim {
+			Some(claim) => {
+				let event = routes.expect_next().await;
+				assert_eq!(*event.announce.route.identity(), claim.identity());
+			}
+			None => {
+				let next =
+					kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| routes.poll_next(waiter))).await;
+				assert!(next.is_err(), "{next:?}");
+			}
+		}
+	}
+}
+
+/// Wherever a claim from an exact handle is filed, a listing presents it at and beneath every
+/// path as a request there resolves: at an exact path it covers, and nowhere else.
+#[kio::test]
+async fn scope_exact_claims_are_listed_where_requests_reach_them() {
+	let lists: [&[&'static str]; 4] = [
+		&["room"],
+		&["room", "room/a/b"],
+		&["room/a/b"],
+		&["room", "room/a", "room/a/b"],
+	];
+	let roots = ["room", "room/x", "room/a", "room/a/x", "room/a/b", "room/a/b/c"];
+	for exact in lists {
+		for prefix in ["", "room", "room/a", "room/a/b"] {
+			for broader in [true, false] {
+				let producer = origin(1).produce();
+				let broad = broader.then(|| producer.claim("", RouteOptions::default()).unwrap());
+				let handle = producer.scope_exact("", &exact_paths(exact)).unwrap();
+				let Ok(own) = handle.claim(prefix, RouteOptions::default()) else {
+					assert!(
+						!exact
+							.iter()
+							.any(|path| Path::from_static(path).has_prefix(&Path::from_static(prefix)))
+					);
+					continue;
+				};
+				for root in roots {
+					let case = format!("exact {exact:?}, claim {prefix:?}, broader {broader}, root {root}");
+					let serves =
+						exact.contains(&root) && Path::from_static(root).has_prefix(&Path::from_static(prefix));
+					let expected: Vec<_> = match serves && (!broader || !prefix.is_empty()) {
+						true => vec![own.identity()],
+						false if serves => vec![own.identity(), broad.as_ref().unwrap().identity()],
+						false => broad.iter().map(|claim| claim.identity()).collect(),
+					};
+					let rooted = producer.consume().scope(root, &Prefixes::all()).unwrap();
+					let mut routes = rooted.covering().routes();
+					let mut shown = Vec::new();
+					while let Ok(event) =
+						kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter)))
+							.await
+					{
+						let event = event.unwrap();
+						if event.announce.prefix.is_empty() {
+							shown.push(event.announce.route.identity().clone());
+						}
+					}
+					assert_eq!(shown.len(), usize::from(!expected.is_empty()), "{case}");
+					assert!(shown.iter().all(|identity| expected.contains(identity)), "{case}");
+				}
+			}
+		}
+	}
+}
+
+/// A producer limited to exact paths publishes only at them, and a claim it makes serves only
+/// them, wherever it is filed.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_publishes_and_serves_only_its_paths() {
+	let producer = origin(1).produce();
+	let exact = producer.scope_exact("t", &exact_paths(&["room"])).unwrap();
+	assert!(matches!(
+		exact.route("room/private", RouteOptions::hidden()),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		exact.claim("room/private", RouteOptions::default()),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+
+	// A claim of everything is filed at the exact path and serves only it.
+	let claim = exact.claim("", RouteOptions::default()).unwrap();
+	let consumer = producer.consume();
+	let through = consumer.request("t/room", None);
+	let request = queued(&claim).await;
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+	// Bounded, so a claim that wrongly takes the request fails here rather than waiting forever.
+	let err = kio::clock::timeout(Duration::from_secs(1), consumer.request("t/room/private", None))
+		.await
+		.expect("answered at once")
+		.err()
+		.unwrap();
+	assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)), "{err:?}");
+	assert!(claim.poll_requested(&kio::Waiter::noop()).is_pending());
+
+	let _room = exact.route("room", RouteOptions::hidden()).unwrap();
+}
+
+/// Composing an exact scope with any other narrowing never widens it.
+#[test]
+fn scope_exact_only_narrows() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	let exact = (producer.consume())
+		.scope_exact("", &exact_paths(&["room", "room/a/b"]))
+		.unwrap();
+	assert!(permits(&exact, "room"));
+	assert!(permits(&exact, "room/a/b"));
+	for path in ["room/a", "room/a/b/c", "room/x", "lobby"] {
+		assert!(!permits(&exact, path), "{path}");
+	}
+
+	// A prefix scope keeps the exact paths within it.
+	let inner = exact.scope("room/a", &Prefixes::all()).unwrap();
+	assert!(permits(&inner, "b"));
+	assert!(!permits(&inner, ""));
+	assert!(!permits(&inner, "c"));
+	let widened = exact.scope("", &Prefixes::all()).unwrap();
+	assert!(!permits(&widened, "room/a"));
+	assert!(matches!(
+		exact.scope("room/x", &Prefixes::all()),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+
+	// Another exact scope keeps the paths in both.
+	let narrower = exact.scope_exact("", &exact_paths(&["room", "lobby"])).unwrap();
+	assert!(permits(&narrower, "room"));
+	assert!(!permits(&narrower, "room/a/b"));
+	assert!(!permits(&narrower, "lobby"));
+	assert!(matches!(
+		exact.scope_exact("", &exact_paths(&["room/a"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		producer.consume().scope_exact("", &[]),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	// A prefix scope first limits which paths an exact one may name.
+	let prefixed = producer.consume().scope("", &scopes(&["room"])).unwrap();
+	assert!(matches!(
+		prefixed.scope_exact("", &exact_paths(&["lobby"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	let rooted = prefixed.scope_exact("room", &exact_paths(&["", "a"])).unwrap();
+	assert!(permits(&rooted, ""));
+	assert!(permits(&rooted, "a"));
+	assert!(!permits(&rooted, "b"));
+
+	let excluded = exact.exclude("room/a/b").unwrap();
+	assert!(!permits(&excluded, "room/a/b"));
+	assert!(permits(&excluded, "room"));
+
+	// Past the depth limit, or holding a `*`, is refused.
+	let deep = Path::new(vec!["d"; Path::MAX_PARTS].join("/").as_str()).unwrap();
+	assert!(matches!(
+		producer.consume().scope_exact("x", &[deep]),
+		Err(Error::BoundsExceeded(_))
+	));
+	// Within the segment limit, but past it on the wire, where an escaped `/` counts as one more.
+	let mut parts = vec!["d"; Path::MAX_PARTS - 1];
+	parts.push(r"a\/b");
+	let escaped = Path::new(parts.join("/").as_str()).unwrap();
+	assert!(matches!(
+		producer.consume().scope_exact("", &[escaped]),
+		Err(Error::BoundsExceeded(_))
+	));
+	assert!(matches!(
+		producer.consume().scope_exact("", &exact_paths(&["a*"])),
+		Err(Error::Path(path::Error::Wildcard))
+	));
+	assert!(matches!(
+		producer.consume().scope_exact("r*", &exact_paths(&["a"])),
+		Err(Error::Path(path::Error::Wildcard))
+	));
+
+	// A mount reads a whole subtree, which an exact scope never reaches; an exact mount reads
+	// only its target, which the scope must reach itself.
+	let publisher = producer.scope_exact("", &exact_paths(&["room"])).unwrap();
+	assert!(matches!(
+		publisher.mount("view", "room"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		publisher.mount_exact("view", "room/a"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	let mounted = publisher.mount_exact("view", "room").unwrap();
+	assert!(!permits(&mounted.consume(), "view"));
+	assert!(permits(&mounted.consume(), "room"));
+}
+
+/// An exact mount presents and resolves its target at its point, never what lies beneath
+/// either, and is read-only like any mount.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn mount_exact_reads_only_the_target_itself() {
+	let producer = origin(1).produce();
+	let _target = producer.route("src/room", RouteOptions::default()).unwrap();
+	let _beneath = producer.route("src/room/x", RouteOptions::default()).unwrap();
+	let mounted = producer.mount_exact("view", "src/room").unwrap();
+	let view = mounted.scope("", &scopes(&["view"])).unwrap().consume();
+
+	let mut announced = view.routes();
+	announced.expect_next_active("view").await;
+	announced.assert_next_wait();
+	let mut covering = view.clone().covering().routes();
+	covering.expect_next_active("view").await;
+	covering.assert_next_wait();
+	let mut inside = view.scope("view", &Prefixes::all()).unwrap().routes();
+	inside.expect_next_active("").await;
+	inside.assert_next_wait();
+
+	let resolved = view.request("view", None).await.expect("resolves");
+	assert_eq!(resolved.info().path.as_str(), "view");
+	for path in ["view/x", "view/x/y"] {
+		let refused = view.request(path, None).now_or_never().expect("refused at once");
+		assert!(
+			matches!(refused, Err(Error::Stream(crate::StreamError::Unauthorized))),
+			"{path}"
+		);
+		assert!(matches!(
+			view.follow(path, None),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
+	}
+	view.scope("view/x", &Prefixes::all())
+		.unwrap()
+		.routes()
+		.assert_next_wait();
+
+	// Read-only at and beneath the point, as any mount.
+	for path in ["view", "view/x"] {
+		assert!(
+			matches!(
+				mounted.route(path, RouteOptions::hidden()),
+				Err(Error::Stream(crate::StreamError::Unauthorized))
+			),
+			"{path}"
+		);
+		assert!(
+			matches!(
+				mounted.forward(path, RouteInfo::new()),
+				Err(Error::Stream(crate::StreamError::Unauthorized))
+			),
+			"{path}"
+		);
+	}
+
+	// A broadcast published beneath the target later is never presented under the point.
+	let _later = producer.route("src/room/later", RouteOptions::default()).unwrap();
+	announced.assert_next_wait();
+	covering.assert_next_wait();
+}
+
+/// A claim covering an exact mount's target serves a request for its point.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn mount_exact_is_served_by_a_covering_claim() {
+	let producer = origin(1).produce();
+	let server = producer.forward("src", RouteInfo::new()).unwrap();
+	let view = producer.mount_exact("view", "src/room").unwrap().consume();
+
+	let through = view.request("view", None);
+	let request = queued(&server).await;
+	assert_eq!(request.path().as_str(), "src/room");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	assert_eq!(through.await.expect("resolves").info().path.as_str(), "view");
+	assert!(server.poll_requested(&kio::Waiter::noop()).is_pending());
+}
+
+/// An exact mount takes the same validation and overlap rules as a mount, except that only its
+/// target itself must be reachable.
+#[test]
+fn mount_exact_validates_as_a_mount() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	for (at, target) in [("a", "a/b"), ("a/b", "a"), ("a", "a")] {
+		assert!(
+			matches!(producer.mount_exact(at, target), Err(Error::Duplicate)),
+			"{at} -> {target}"
+		);
+	}
+	let mounted = producer.mount_exact("p1/.svc", ".svc/p1").unwrap();
+	assert!(matches!(mounted.mount("p1/.svc/x", ".other"), Err(Error::Duplicate)));
+	assert!(matches!(mounted.mount_exact("p2", "p1/.svc"), Err(Error::Duplicate)));
+	assert!(matches!(
+		mounted.mount_exact(".svc/p1/x", ".other"),
+		Err(Error::Duplicate)
+	));
+	mounted.mount_exact("p2/.svc", ".svc/p1").unwrap();
+
+	let project = producer.scope("", &scopes(&["p1"])).unwrap();
+	assert!(matches!(
+		project.mount_exact("p1/.svc", ".svc/p1"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	// An excluded subtree at or above the target is refused; beneath it, nothing is read.
+	assert!(matches!(
+		producer.exclude("src").unwrap().mount_exact("view", "src/room"),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	producer
+		.exclude("src/room/x")
+		.unwrap()
+		.mount_exact("view", "src/room")
+		.unwrap();
+	let over = vec!["d"; Path::MAX_PARTS + 1].join("/");
+	assert!(matches!(
+		producer.mount_exact(over.as_str(), "t"),
+		Err(Error::BoundsExceeded(_))
+	));
+}
+
+/// A lite-07 session decides what it shows its peer through `reaches`, `covers`, and
+/// `mounted`: a handle limited to exact `room` reaches the claims serving `room`, never
+/// `room/private`, and covers no subtree, so it never answers as the whole tree.
+#[test]
+fn scope_exact_limits_what_a_session_reaches() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	let exact = producer.consume().scope_exact("", &exact_paths(&["room"])).unwrap();
+	assert!(exact.reaches(&Path::from_static("room")));
+	assert!(exact.reaches(&Path::empty()));
+	assert!(!exact.reaches(&Path::from_static("room/private")));
+	assert!(!exact.reaches(&Path::from_static("lobby")));
+	assert!(!exact.covers(&Path::from_static("room")));
+	assert!(!exact.covers(&Path::empty()));
+	assert!(
+		producer
+			.consume()
+			.scope("", &scopes(&["room"]))
+			.unwrap()
+			.covers(&Path::from_static("room"))
+	);
+
+	// Through a mount, the exact path is named as the handle sees it.
+	let through = (producer.mount("view", "src").unwrap().consume())
+		.scope_exact("", &exact_paths(&["view"]))
+		.unwrap();
+	assert!(through.reaches(&Path::from_static("view")));
+	assert!(!through.reaches(&Path::from_static("view/x")));
+	let interests: Vec<_> = (through.mounted(&Path::empty()).into_iter())
+		.map(|mounted| mounted.interest)
+		.collect();
+	assert_eq!(interests, [Path::from_static("src")]);
+	// One above the mount point leaves the mount out.
+	let above = (producer.mount("view/m", "src").unwrap().consume())
+		.scope_exact("", &exact_paths(&["view"]))
+		.unwrap();
+	assert!(above.mounted(&Path::empty()).is_empty());
+
+	let mount = producer.mount_exact("view", "src").unwrap().consume();
+	assert!(mount.reaches(&Path::from_static("view")));
+	assert!(!mount.reaches(&Path::from_static("view/x")));
+	assert!(!mount.covers(&Path::from_static("view")));
+	assert!(mount.mounted(&Path::from_static("view/x")).is_empty());
+	let interests: Vec<_> = (mount.mounted(&Path::empty()).into_iter())
+		.map(|mounted| mounted.interest)
+		.collect();
+	assert_eq!(interests, [Path::from_static("src")]);
+}
+
+/// The prefix of the next route `routes` starts.
+async fn next_start(routes: &mut Routes) -> String {
+	let event = routes.expect_next().await;
+	assert_eq!(event.kind, RouteKind::Start, "{event:?}");
+	event.announce.prefix.to_string()
+}
+
+/// A narrowing that drops an exact path also drops the prefix that held it, so the handle never
+/// keeps a prefix its exact paths left nothing in: no mount reads beneath it, no grant or wire
+/// interest names it, and it covers nothing there. The order of the narrowings does not matter.
+#[kio::test]
+async fn scope_exact_never_keeps_a_prefix_it_dropped() {
+	let producer = origin(1).produce();
+	let _beneath = producer.route("room/a/x", RouteOptions::default()).unwrap();
+	let stale = (producer.scope_exact("", &exact_paths(&["room", "lobby"])).unwrap())
+		.scope("", &scopes(&["room/a", "lobby"]))
+		.unwrap();
+	let variant = (producer.scope("", &scopes(&["room/a", "lobby"])).unwrap())
+		.scope_exact("", &exact_paths(&["room", "lobby"]))
+		.unwrap();
+	for handle in [&stale, &variant] {
+		assert_eq!(handle.allowed(), scopes(&["lobby"]));
+		assert!(matches!(
+			handle.mount("lobby", "room/a/x"),
+			Err(Error::Stream(crate::StreamError::Unauthorized))
+		));
+		assert!(!handle.consume().covers(&Path::from_static("room/a")));
+		assert!(!handle.consume().reaches(&Path::from_static("room/a/x")));
+		handle.consume().covering().routes().assert_next_wait();
+	}
+}
+
+/// Exact paths above a mount point leave the mount to those inside it: through the mount, the
+/// handle lists and reaches only the exact paths inside it.
+#[kio::test]
+async fn scope_exact_above_and_inside_a_mount() {
+	let producer = origin(1).produce();
+	let _above = producer.route("a", RouteOptions::default()).unwrap();
+	let _inside = producer.route("t/c", RouteOptions::default()).unwrap();
+	let _beside = producer.route("t/d", RouteOptions::default()).unwrap();
+	let exact = (producer.mount("a/b", "t").unwrap().consume())
+		.scope_exact("", &exact_paths(&["a", "a/b/c"]))
+		.unwrap();
+	assert!(permits(&exact, "a/b/c"));
+	assert!(!permits(&exact, "a/b/d"));
+	assert!(exact.reaches(&Path::from_static("a/b/c")));
+	let interests: Vec<_> = (exact.mounted(&Path::empty()).into_iter())
+		.map(|mounted| mounted.interest)
+		.collect();
+	assert_eq!(interests, [Path::from_static("t")]);
+
+	let mut announced = exact.routes();
+	let mut listed = vec![next_start(&mut announced).await, next_start(&mut announced).await];
+	listed.sort();
+	assert_eq!(listed, ["a", "a/b/c"]);
+	announced.assert_next_wait();
+}
+
+/// A listing that is not covering shows a route only at an exact path, not at a path between
+/// two nested ones; a covering listing shows that route too, since it serves the deeper one.
+#[kio::test]
+async fn scope_exact_lists_only_its_paths_between_nested_ones() {
+	let producer = origin(1).produce();
+	let _routes: Vec<_> = ["room", "room/a", "room/a/b", "room/a/c"]
+		.into_iter()
+		.map(|path| producer.route(path, RouteOptions::default()).unwrap())
+		.collect();
+	let exact = (producer.consume())
+		.scope_exact("", &exact_paths(&["room", "room/a/b"]))
+		.unwrap();
+
+	let mut announced = exact.routes();
+	let mut listed = vec![next_start(&mut announced).await, next_start(&mut announced).await];
+	listed.sort();
+	assert_eq!(listed, ["room", "room/a/b"]);
+	announced.assert_next_wait();
+
+	let mut covering = exact.clone().covering().routes();
+	let mut listed = vec![
+		next_start(&mut covering).await,
+		next_start(&mut covering).await,
+		next_start(&mut covering).await,
+	];
+	listed.sort();
+	assert_eq!(listed, ["room", "room/a", "room/a/b"]);
+	covering.assert_next_wait();
+}
+
+/// A claim between two nested exact paths is filed at the exact path beneath it, so other
+/// readers list it where it serves, rather than at a path the exact limit hides.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one() {
+	let producer = origin(1).produce();
+	let exact = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+	let claim = exact.claim("room/a", RouteOptions::default()).unwrap();
+
+	let consumer = producer.consume();
+	let mut announced = consumer.routes();
+	assert_eq!(next_start(&mut announced).await, "room/a/b");
+	announced.assert_next_wait();
+
+	let through = consumer.request("room/a/b", None);
+	let request = queued(&claim).await;
+	assert_eq!(request.path().as_str(), "room/a/b");
+	let source = broadcast::Info::new().produce();
+	request.serve(&source);
+	through.await.expect("resolves");
+
+	// A claim at an exact path is filed there too. At the deeper one, the more specific
+	// claim stays listed.
+	let _room = exact.claim("room", RouteOptions::default()).unwrap();
+	assert_eq!(next_start(&mut announced).await, "room");
+}
+
+/// A claim made here at an exact path is filed there and at each exact path beneath it, so a
+/// reader between the two learns of the deeper one. A peer's announcement there, which may be a
+/// broadcast, is filed there alone.
+#[test]
+fn a_claim_at_an_exact_path_is_filed_at_those_beneath_it_too() {
+	let exact = Exact::of(exact_paths(&["room", "room/a", "room/a/b"])).unwrap();
+	let peer = |requested: &'static str| {
+		(exact
+			.filed(&Path::from_static(requested), false, |_| true, |_| true)
+			.unwrap())
+		.into_iter()
+		.map(|(path, below)| (path.to_string(), below))
+		.collect::<Vec<_>>()
+	};
+	assert_eq!(peer("room"), [("room".to_string(), 0)]);
+	assert_eq!(peer("room/a"), [("room/a".to_string(), 0)]);
+	assert_eq!(
+		peer(""),
+		[
+			("room".to_string(), 1),
+			("room/a".to_string(), 2),
+			("room/a/b".to_string(), 3)
+		]
+	);
+	let filed = |requested: &'static str| {
+		(exact
+			.filed(&Path::from_static(requested), true, |_| true, |_| true)
+			.unwrap())
+		.into_iter()
+		.map(|(path, below)| (path.to_string(), below))
+		.collect::<Vec<_>>()
+	};
+	assert_eq!(
+		filed("room"),
+		[
+			("room".to_string(), 0),
+			("room/a".to_string(), 1),
+			("room/a/b".to_string(), 2)
+		]
+	);
+	assert_eq!(
+		filed("room/a"),
+		[("room/a".to_string(), 0), ("room/a/b".to_string(), 1)]
+	);
+	assert_eq!(
+		filed(""),
+		[
+			("room".to_string(), 1),
+			("room/a".to_string(), 2),
+			("room/a/b".to_string(), 3)
+		]
+	);
+}
+
+/// Filing within exact paths reads only those beneath the requested path, and finds the same ones
+/// a scan of every exact path does, as does asking whether a path reaches one, over every set of
+/// them drawn from one small tree whose near-sibling names sort between a path and its children.
+#[test]
+fn an_exact_filing_finds_the_paths_a_full_scan_does() {
+	const PATHS: [&str; 10] = ["", "a", "a/b", r"a/b\/c", "a/b/c", "a!", "a!/b", "a0", "b", "b/a"];
+	let scopes = ["", "a", "a/b", "b/a"].map(|prefix| Prefixes::from(prefix.parse::<crate::Prefix>().unwrap()));
+	for picks in 1u32..1 << PATHS.len() {
+		let paths = (PATHS.iter().enumerate())
+			.filter(|(i, _)| picks & (1 << i) != 0)
+			.map(|(_, path)| Path::new(path).unwrap())
+			.collect();
+		let exact = Exact::of(paths).unwrap();
+		let paths = exact.paths().unwrap();
+		for requested in PATHS {
+			let requested = Path::new(requested).unwrap();
+			let reaches = paths.iter().any(|path| path.has_prefix(&requested));
+			assert_eq!(exact.reaches(&requested), reaches, "{requested} in {exact:?}");
+			for scope in &scopes {
+				let covers = |path: &Path| scope.matches(path.as_str());
+				let scanned: Vec<(Path, u8)> = (paths.iter())
+					.filter(|path| path.has_prefix(&requested) && covers(path))
+					.map(|path| {
+						let below = (path.parts().count() - requested.parts().count()) as u8;
+						(path.clone(), below)
+					})
+					.collect();
+				let filed = exact.filed(&requested, true, covers, |_| true).unwrap();
+				assert_eq!(filed, scanned, "{requested} in {exact:?} under {scope:?}");
+			}
+		}
+	}
+}
+
+/// Several exact paths read through a mount stay sorted under its target, so each is found
+/// there; a neighbour of the mount point is not the mount's.
+#[test]
+fn exact_paths_stay_sorted_through_a_mount() {
+	let mount = Mount {
+		at: Path::from_static("m"),
+		target: Path::from_static("a/t"),
+		exact: false,
+	};
+	let exact = Exact::of(exact_paths(&["m/b", "m-x", "m/a/c", "m", "m/a", "z"])).unwrap();
+	let through = exact.through(&mount).unwrap();
+	assert_eq!(
+		through.paths().unwrap(),
+		exact_paths(&["a/t", "a/t/a", "a/t/a/c", "a/t/b"])
+	);
+	for path in ["a/t", "a/t/a", "a/t/a/c", "a/t/b"] {
+		assert!(through.admits(&Path::from_static(path)), "{path}");
+	}
+	assert!(!through.admits(&Path::from_static("a/t/c")));
+}
+
+/// An exact path the handle cannot reach, excluded or beneath an exact mount's point, counts as
+/// none: a call naming only such paths is refused, and one naming another keeps only that one.
+#[test]
+fn scope_exact_refuses_paths_it_cannot_reach() {
+	let producer = origin(1).produce();
+	let excluded = producer.consume().exclude("room").unwrap();
+	assert!(matches!(
+		excluded.scope_exact("", &exact_paths(&["room"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	assert!(matches!(
+		excluded.scope_exact("", &exact_paths(&["room/a"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	let kept = excluded.scope_exact("", &exact_paths(&["room", "lobby"])).unwrap();
+	assert_eq!(
+		kept.allowed(),
+		Prefixes::from("lobby".parse::<crate::Prefix>().unwrap())
+	);
+
+	let mounted = producer.mount_exact("view", "room").unwrap();
+	assert!(matches!(
+		mounted.scope_exact("", &exact_paths(&["view/x"])),
+		Err(Error::Stream(crate::StreamError::Unauthorized))
+	));
+	mounted.scope_exact("", &exact_paths(&["view"])).unwrap();
+}
+
+/// A handle whose prefix lies beneath an exact mount's point reaches nothing there: the mount
+/// shows only its target, at its point, so neither a request nor a listing finds the broadcast
+/// beneath the target.
+#[kio::test]
+async fn scope_beneath_an_exact_mount_point_reaches_nothing() {
+	let producer = origin(1).produce();
+	let _beneath = producer.route("room/x", RouteOptions::default()).unwrap();
+	let _covering = producer.forward("room", RouteInfo::new()).unwrap();
+	let mounted = producer.mount_exact("view", "room").unwrap();
+	let consumer = mounted
+		.consume()
+		.scope("", &"view/x".parse::<crate::Prefix>().unwrap().into())
+		.unwrap();
+	assert!(!permits(&consumer, "view/x"));
+	consumer.routes().assert_next_wait();
+	consumer.clone().covering().routes().assert_next_wait();
+}
+
+/// A handle limited to exact paths never routes for the whole tree, even when its exact path is
+/// the root.
+#[test]
+fn scope_exact_never_routes_the_whole_tree() {
+	let config = Config {
+		proxy: true,
+		..Config::from(origin(1))
+	};
+	let (producer, _driver) = Producer::new(config);
+	let subscribe = producer.clone().with_link(Link::Peer);
+	assert!(producer.consume().node_id(&subscribe).is_some());
+	let exact = producer.consume().scope_exact("", &[Path::empty()]).unwrap();
+	assert_eq!(exact.node_id(&subscribe), None);
+}
+
+/// A route entry from a producer limited to exact paths authorizes only those, never its whole
+/// subtree.
+#[test]
+fn an_exact_entry_never_authorizes_its_subtree() {
+	let room = Path::from_static("room");
+	let mut entry = ranked_entry(&room, 1, [0; 8]);
+	assert!(entry.authorizes_subtree());
+	entry.exact = Exact::of(vec![room.clone()]).unwrap();
+	assert!(!entry.authorizes_subtree());
+	assert!(entry.authorizes(&room));
+	assert!(!entry.authorizes(&Path::from_static("room/x")));
+}
+
+/// The exact paths a route covers are found by name, not by text: a neighbour that sorts between
+/// a path and those beneath it does not hide them.
+#[test]
+fn exact_paths_are_found_among_their_neighbours() {
+	let exact = Exact::of(exact_paths(&["room-x/a", "room/a/b", "room2", "room"])).unwrap();
+	for (path, reaches) in [
+		("", true),
+		("room", true),
+		("room/a", true),
+		("room/a/b", true),
+		("room/a/b/c", false),
+		("room/b", false),
+		("room-x", true),
+		("room2", true),
+		("room2/x", false),
+		("roo", false),
+	] {
+		assert_eq!(exact.reaches(&Path::from_static(path)), reaches, "{path}");
+	}
+	assert!(exact.admits(&Path::from_static("room")));
+	assert!(exact.admits(&Path::from_static("room/a/b")));
+	assert!(!exact.admits(&Path::from_static("room/a")));
+
+	// Without `room` itself, the neighbours `room-x/a` and `room2` sort between `room` and the
+	// paths beneath it, which are still found.
+	let exact = Exact::of(exact_paths(&["room-x/a", "room/a/b", "room2"])).unwrap();
+	assert!(exact.reaches(&Path::from_static("room")));
+	assert!(!exact.reaches(&Path::from_static("room-")));
+}
+
+/// A large exact set narrows and answers by lookup.
+#[test]
+fn scope_exact_takes_a_large_set() {
+	let (producer, _driver) = Producer::new(Config::from(origin(1)));
+	let paths: Vec<Path> = (0..20_000)
+		.map(|i| Path::new(format!("room/{i}").as_str()).unwrap())
+		.collect();
+	let exact = producer.consume().scope_exact("", &paths).unwrap();
+	assert!(permits(&exact, "room/19999"));
+	assert!(!permits(&exact, "room/20000"));
+	assert!(!permits(&exact, "room"));
+	assert!(exact.reaches(&Path::from_static("room")));
+	let narrower = exact.scope_exact("", &paths[..10_000]).unwrap();
+	assert!(permits(&narrower, "room/9999"));
+	assert!(!permits(&narrower, "room/10000"));
+}
+
 /// The route a cursor rooted at `root` presents there, scanned the way the table ranked it
 /// before the root's routes were indexed: every route covering `root`, then the epochs and
 /// closest ways of the visible ones, then the most specific claim and its [`route_order`].
@@ -11448,7 +13124,7 @@ fn rooted_entry(id: u64, seed: [u8; 8], place: u8) -> RouteEntry {
 		_ => Link::Peer,
 	};
 	// Some producers may not serve the root, or only beneath it.
-	entry.excluded = match place / 48 {
+	entry.unserved = match place / 48 {
 		0 => Arc::from([Path::from_static("a/b")]),
 		1 => Arc::from([Path::from_static("a/b/c")]),
 		_ => Arc::from([]),
@@ -11528,7 +13204,7 @@ proptest::proptest! {
 			if pick % 4 == 3 {
 				let root = &roots[usize::from(pick / 4 % 2)];
 				let front = table.root.find(root.parts()).and_then(|node| node.rooted.as_ref());
-				let leader = front.and_then(|rooted| rooted.ranked.first()).map(|((_, _, (_, _, Reverse(id))), _)| *id);
+				let leader = front.and_then(|rooted| rooted.ranked.first()).map(|((_, _, (.., Reverse(id))), _)| *id);
 				routes.retain(|(_, id)| Some(*id) == leader);
 				pick = if seed[0] % 2 == 0 { 0 } else { 1 };
 			}
@@ -11629,6 +13305,7 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 			let lane = Lane {
 				above: above as u8,
 				primary: next(2) == 0,
+				turn: next(3),
 				exported: next(2) == 0,
 				lifecycle: next(2),
 				priority: None,
@@ -11877,6 +13554,508 @@ async fn a_fetch_refused_after_the_table_moved_asks_its_route_again() {
 	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
 }
 
+/// A claim or broadcast from a handle limited to exact paths serves only those, so a listing
+/// through a handle limited to other exact paths never presents it, whether made before or after
+/// it, as JS's listing does: a broader claim instead, or nothing.
+#[kio::test]
+async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_paths() {
+	// The handle's exact paths, the prefixes it claims, the reader's paths that the advertisement
+	// serves, and others: beneath the advertisement's own exact path, beside it, beneath it while
+	// sharing one of the handle's exact paths that it does not reach, sharing a deeper one, or
+	// beside it under a name that starts with its own, with a path beneath it so the listing reaches it.
+	type Layout = (
+		&'static [&'static str],
+		&'static [&'static str],
+		&'static [&'static str],
+		&'static [&'static str],
+	);
+	let layouts: [Layout; 6] = [
+		(&["room"], &["", "room"], &["room"], &["room/y"]),
+		(&["room/b", "room/c"], &["room/b"], &["room/b"], &["room/c"]),
+		(&["room", "x"], &["room"], &["room"], &["room/y", "x"]),
+		(&["room", "room/a/b"], &["", "room"], &["room/a/b"], &["room/y"]),
+		(&["room", "room/a/b"], &["room"], &["room"], &["room/a"]),
+		(
+			&["room/a", "room/ab"],
+			&["room/a"],
+			&["room/a"],
+			&["room/ab", "room/a/x"],
+		),
+	];
+	for (exact, claims, mine, other) in layouts {
+		let kinds = claims.iter().map(|prefix| (true, *prefix)).chain([(false, exact[0])]);
+		for (claim, at) in kinds {
+			for broader in [true, false] {
+				for shared in [true, false] {
+					for (later, prefixed) in [(true, true), (true, false), (false, true), (false, false)] {
+						let producer = origin(1).produce();
+						let broad = broader.then(|| producer.claim("", RouteOptions::default()).unwrap());
+						// The reader is limited to exact paths, or to the subtrees beneath them.
+						let paths = if shared { mine } else { other };
+						let reader = match prefixed {
+							true => producer.scope("", &scopes(paths)).unwrap(),
+							false => producer.scope_exact("", &exact_paths(paths)).unwrap(),
+						};
+						let handle = producer.scope_exact("", &exact_paths(exact)).unwrap();
+						let held_claims = std::cell::RefCell::new(Vec::new());
+						let held_routes = std::cell::RefCell::new(Vec::new());
+						let advertise = || match claim {
+							true => {
+								let held = handle.claim(at, RouteOptions::default()).unwrap();
+								let identity = held.identity();
+								held_claims.borrow_mut().push(held);
+								identity
+							}
+							false => {
+								let held = handle.route(at, RouteOptions::default()).unwrap();
+								let identity = held.identity();
+								held_routes.borrow_mut().push(held);
+								identity
+							}
+						};
+						let mut own = (!later).then(advertise);
+						let mut listings: Vec<_> = ["", "room"]
+							.into_iter()
+							.map(|root| {
+								(
+									root,
+									reader
+										.consume()
+										.scope(root, &Prefixes::all())
+										.unwrap()
+										.covering()
+										.routes(),
+								)
+							})
+							.collect();
+						let own = own.get_or_insert_with(advertise).clone();
+						// A broadcast serves only its own path; a claim every exact path beneath it.
+						let beneath =
+							|path: &str, prefix: &str| Path::new(path).unwrap().has_prefix(&Path::new(prefix).unwrap());
+						let serves = exact
+							.iter()
+							.filter(|path| match claim {
+								true => beneath(path, at),
+								false => **path == at,
+							})
+							.any(|path| {
+								paths
+									.iter()
+									.any(|asked| if prefixed { beneath(path, asked) } else { path == asked })
+							});
+						let case = format!(
+							"exact {exact:?}, claim {claim} at {at:?}, broader {broader}, reader {paths:?}, prefixed {prefixed}, later {later}"
+						);
+						for (root, routes) in &mut listings {
+							// A claim made here is filed at every exact path it covers and serves only its
+							// own path at each filing, so its filing at the root takes the root's row only
+							// from a reader that may ask for the root itself.
+							let alone = claim;
+							let asks_root = paths
+								.iter()
+								.any(|asked| if prefixed { beneath(root, asked) } else { root == asked });
+							let nested = exact.contains(root) && (!alone || asks_root);
+							let mut expected: Vec<_> = match (nested, serves) {
+								(true, true) => vec![own.clone()],
+								(true, false) => broad.iter().map(|claim| claim.identity()).collect(),
+								(false, _) => broad
+									.iter()
+									.map(|claim| claim.identity())
+									.chain(serves.then(|| own.clone()))
+									.collect(),
+							};
+							let mut current = std::collections::BTreeMap::new();
+							while let Ok(event) = kio::clock::timeout(
+								Duration::from_millis(10),
+								kio::wait(|waiter| routes.poll_next(waiter)),
+							)
+							.await
+							{
+								let event = event.unwrap();
+								match event.kind {
+									RouteKind::End | RouteKind::Offline => current.remove(&event.announce.prefix),
+									_ => current
+										.insert(event.announce.prefix.clone(), event.announce.route.identity().clone()),
+								};
+							}
+							let mut shown: Vec<_> = current.into_values().collect();
+							// A claim filed at nested exact paths presents at each; count who is shown.
+							shown.sort();
+							shown.dedup();
+							expected.sort();
+							assert_eq!(shown, expected, "{case}, root {root:?}");
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+/// A claim from an exact handle that excludes some of its paths serves none of those, so a reader
+/// that may ask only for an excluded one is not shown it, whether limited to it by prefix or exactly.
+#[kio::test]
+async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_its_excluded_paths() {
+	for prefixed in [true, false] {
+		let producer = origin(1).produce();
+		let handle = producer
+			.scope_exact("", &exact_paths(&["room", "room/a"]))
+			.unwrap()
+			.exclude("room/a")
+			.unwrap();
+		let _claim = handle.claim("room", RouteOptions::default()).unwrap();
+		let reader = match prefixed {
+			true => producer.scope("", &scopes(&["room/a"])).unwrap(),
+			false => producer.scope_exact("", &exact_paths(&["room/a"])).unwrap(),
+		};
+		let mut routes = reader
+			.consume()
+			.scope("", &Prefixes::all())
+			.unwrap()
+			.covering()
+			.routes();
+		let shown = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await;
+		assert!(shown.is_err(), "prefixed {prefixed}: {shown:?}");
+	}
+
+	// Nor to a listing rooted at an excluded path, beneath where the claim is filed.
+	let producer = origin(1).produce();
+	let handle = (producer
+		.scope_exact("", &exact_paths(&["room", "room/a", "room/b"]))
+		.unwrap())
+	.exclude("room/a")
+	.unwrap();
+	let _claim = handle.claim("room", RouteOptions::default()).unwrap();
+	let mut routes = producer
+		.consume()
+		.scope("room/a", &Prefixes::all())
+		.unwrap()
+		.covering()
+		.routes();
+	let shown = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await;
+	assert!(shown.is_err(), "rooted at room/a: {shown:?}");
+}
+
+/// A claim through exact `room/a/b`, filed there, is not shown to a covering reader limited to
+/// exact `room/a` and `room/a/b/c`: the reader reaches `room/a/b` only on the way to `room/a/b/c`,
+/// and may not ask for it.
+#[kio::test]
+async fn scope_exact_claim_is_not_listed_to_a_reader_that_passes_its_path_by() {
+	let producer = origin(1).produce();
+	let handle = producer.scope_exact("", &exact_paths(&["room/a/b"])).unwrap();
+	let _claim = handle.claim("room/a/b", RouteOptions::default()).unwrap();
+	let reader = producer
+		.scope_exact("", &exact_paths(&["room/a", "room/a/b/c"]))
+		.unwrap();
+	let mut routes = reader
+		.consume()
+		.scope("", &Prefixes::all())
+		.unwrap()
+		.covering()
+		.routes();
+	let shown = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await;
+	assert!(shown.is_err(), "{shown:?}");
+}
+
+/// A listing forgets what it worked out for a claim from an exact handle once the claim is gone,
+/// so a claim made and dropped again and again does not pile up in every listing.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_claim_that_leaves_is_forgotten_by_each_listing() {
+	let producer = origin(1).produce();
+	let handle = producer.scope_exact("", &exact_paths(&["room/a/b"])).unwrap();
+	let mut listings: Vec<_> = (0..3)
+		.map(|_| {
+			producer
+				.consume()
+				.scope("", &Prefixes::all())
+				.unwrap()
+				.covering()
+				.routes()
+		})
+		.collect();
+	for _ in 0..50 {
+		let claim = handle.claim("", RouteOptions::default()).unwrap();
+		drop(claim);
+	}
+	for listing in &mut listings {
+		let _ = kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| listing.poll_next(waiter))).await;
+	}
+	let kept: Vec<usize> = producer
+		.shared
+		.lock()
+		.cursors
+		.values()
+		.map(|cursor| cursor.shared.lock().unwrap().len())
+		.collect();
+	assert!(kept.iter().all(|&kept| kept <= 1), "{kept:?}");
+}
+
+/// A listing keeps what it worked out for each claim from an exact handle apart: of four claims
+/// from one handle, it shows a reader the two whose paths the reader may ask for, not the two
+/// whose paths it only passes by.
+#[kio::test]
+async fn scope_exact_listing_tells_claims_of_one_handle_apart() {
+	let paths = ["room/p0/a", "room/p1/a", "room/p2/a", "room/p3/a"];
+	let layouts = [
+		(
+			["room/p0/a", "room/p1/a/b", "room/p2/a", "room/p3/a/b"],
+			["room/p0/a", "room/p2/a"],
+		),
+		(
+			["room/p0/a/b", "room/p1/a", "room/p2/a/b", "room/p3/a"],
+			["room/p1/a", "room/p3/a"],
+		),
+	];
+	for ((mine, shown_to), later) in layouts.into_iter().flat_map(|layout| [(layout, false), (layout, true)]) {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(&paths)).unwrap();
+		let reader = producer.scope_exact("", &exact_paths(&mine)).unwrap();
+		let claim = || -> Vec<_> {
+			paths
+				.iter()
+				.map(|path| handle.claim(*path, RouteOptions::default()).unwrap())
+				.collect()
+		};
+		let early = (!later).then(claim);
+		let mut routes = reader
+			.consume()
+			.scope("", &Prefixes::all())
+			.unwrap()
+			.covering()
+			.routes();
+		let _claims = early.unwrap_or_else(claim);
+		let mut shown = std::collections::BTreeSet::new();
+		// Another claim comes and goes at each claim's path, so the listing asks about it again.
+		for flap in [None].into_iter().chain(paths.map(Some)) {
+			let other = flap.map(|path| producer.claim(path, RouteOptions::default()).unwrap());
+			drop(other);
+			while let Ok(event) =
+				kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+			{
+				let event = event.unwrap();
+				match event.kind {
+					RouteKind::End | RouteKind::Offline => shown.remove(&event.announce.prefix.to_string()),
+					_ => shown.insert(event.announce.prefix.to_string()),
+				};
+			}
+			let case = format!("reader {mine:?}, listing first {later}, flapped {flap:?}");
+			assert_eq!(shown.iter().map(String::as_str).collect::<Vec<_>>(), shown_to, "{case}");
+		}
+	}
+}
+
+/// A listing shows a claim from an exact handle only at a filing that serves a path the reader
+/// may ask for, each row once: a filing that serves only its own path is not shown above a
+/// reader that may ask only for a path beneath it.
+#[kio::test]
+async fn scope_exact_listing_shows_a_filing_only_where_it_serves_the_reader() {
+	type Case = (
+		&'static [&'static str],
+		bool,
+		&'static [&'static str],
+		&'static [&'static str],
+	);
+	// The reader's paths, whether they are prefixes, and the rows shown at roots "" and `room`.
+	let cases: [Case; 3] = [
+		(&["room/a/b"], false, &["room/a/b"], &["a/b"]),
+		(&["room/a/b"], true, &["room/a/b"], &["a/b"]),
+		(&["room", "room/a/b/c"], false, &["room"], &[""]),
+	];
+	for ((mine, prefixed, at_root, at_room), at) in cases.into_iter().flat_map(|case| [(case, ""), (case, "room")]) {
+		for (root, rows) in [("", at_root), ("room", at_room)] {
+			for covering in [true, false] {
+				let producer = origin(1).produce();
+				let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+				let claim = handle.claim(at, RouteOptions::default()).unwrap();
+				let reader = match prefixed {
+					true => producer.scope("", &scopes(mine)).unwrap(),
+					false => producer.scope_exact("", &exact_paths(mine)).unwrap(),
+				};
+				let consumer = reader.consume().scope(root, &Prefixes::all()).unwrap();
+				let mut routes = match covering {
+					true => consumer.covering().routes(),
+					false => consumer.routes(),
+				};
+				let mut shown = std::collections::BTreeMap::new();
+				while let Ok(event) =
+					kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+				{
+					let event = event.unwrap();
+					let row = event.announce.prefix.to_string();
+					match event.kind {
+						RouteKind::End | RouteKind::Offline => shown.remove(&row),
+						_ => shown.insert(row, event.announce.route.identity().clone()),
+					};
+				}
+				let expected: std::collections::BTreeMap<_, _> =
+					rows.iter().map(|row| (row.to_string(), claim.identity())).collect();
+				let case = format!(
+					"claim at {at:?}, reader {mine:?}, prefixed {prefixed}, root {root:?}, covering {covering}"
+				);
+				assert_eq!(shown, expected, "{case}");
+			}
+		}
+	}
+}
+
+/// A claim filed at each of its handle's nested exact paths is shown to a reader at the filings
+/// whose path the reader may ask for, not at one whose path it only passes by, also when the
+/// listing asks about them again.
+#[kio::test]
+async fn scope_exact_listing_tells_filings_of_one_claim_apart() {
+	for later in [false, true] {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+		let reader = producer.scope_exact("", &exact_paths(&["room", "room/a/b/c"])).unwrap();
+		let early = (!later).then(|| handle.claim("room", RouteOptions::default()).unwrap());
+		let mut routes = reader
+			.consume()
+			.scope("", &Prefixes::all())
+			.unwrap()
+			.covering()
+			.routes();
+		let _claim = early.unwrap_or_else(|| handle.claim("room", RouteOptions::default()).unwrap());
+		let mut shown = std::collections::BTreeSet::new();
+		// Another claim on `room` comes and goes, so the listing asks about each filing again.
+		for flap in [false, true] {
+			let other = flap.then(|| producer.claim("room", RouteOptions::default()).unwrap());
+			drop(other);
+			while let Ok(event) =
+				kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+			{
+				let event = event.unwrap();
+				match event.kind {
+					RouteKind::End | RouteKind::Offline => shown.remove(&event.announce.prefix.to_string()),
+					_ => shown.insert(event.announce.prefix.to_string()),
+				};
+			}
+			let case = format!("listing first {later}, flapped {flap}");
+			assert_eq!(shown.iter().map(String::as_str).collect::<Vec<_>>(), ["room"], "{case}");
+		}
+	}
+}
+
+/// A reader's holes count as outside it: a claim from an exact handle whose paths the reader
+/// may ask for only where it excludes them is not shown, made there or a peer's.
+#[kio::test]
+async fn scope_exact_listing_skips_a_claim_the_reader_excludes() {
+	for peer in [false, true] {
+		for (mine, prefixed) in [
+			(&["room/a/b"][..], false),
+			(&["room/a/b"][..], true),
+			(&["room/a"][..], true),
+		] {
+			for covering in [true, false] {
+				let producer = origin(1).produce();
+				let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+				let _claim = match peer {
+					true => Ok(handle.forward("room", RouteInfo::new()).unwrap()),
+					false => Err(handle.claim("room", RouteOptions::default()).unwrap()),
+				};
+				let base = producer.consume();
+				let reader = match prefixed {
+					true => base.scope("", &scopes(mine)).unwrap(),
+					false => base.scope_exact("", &exact_paths(mine)).unwrap(),
+				};
+				let reader = reader.exclude("room/a/b").unwrap();
+				let mut routes = match covering {
+					true => reader.covering().routes(),
+					false => reader.routes(),
+				};
+				let mut shown = std::collections::BTreeSet::new();
+				while let Ok(event) =
+					kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+				{
+					let event = event.unwrap();
+					let row = event.announce.prefix.to_string();
+					match event.kind {
+						RouteKind::End | RouteKind::Offline => shown.remove(&row),
+						_ => shown.insert(row),
+					};
+				}
+				let case = format!("peer {peer}, reader {mine:?}, prefixed {prefixed}, covering {covering}");
+				assert!(shown.is_empty(), "{case}: {shown:?}");
+			}
+		}
+	}
+}
+
+/// A claim from a handle with nested exact paths, made there or a peer's, answers a request
+/// through one filing: when the broadcast that served it ends, the claim's other filings do not
+/// hand its handler the same path again. A peer's claim on an exact path still serves those
+/// beneath it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_claim_is_asked_once_for_a_nested_path() {
+	let layouts: [(&[&'static str], &str, &str); 4] = [
+		(&["r", "r/a"], "", "r/a"),
+		(&["r", "r/a", "r/a/b", "r/a/b/c", "r/a/b/c/d"], "", "r/a/b/c/d"),
+		(&["r", "r/a"], "r", "r/a"),
+		(&["r", "r/a", "r/a/b", "r/a/b/c", "r/a/b/c/d"], "r", "r/a/b/c/d"),
+	];
+	for ((paths, at, asked), peer) in layouts.into_iter().flat_map(|layout| [(layout, false), (layout, true)]) {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(paths)).unwrap();
+		// A peer's claim is filed at its own path when that is an exact path, else at each beneath.
+		let claim = match peer {
+			true => handle.forward(at, RouteInfo::new().with_hops(hops(&[10]))).unwrap(),
+			false => handle.claim(at, RouteOptions::default()).unwrap(),
+		};
+		let pending = producer.consume().request(asked, None);
+		let request = queued(&claim).await;
+		assert_eq!(
+			request.path().as_str(),
+			asked,
+			"exact {paths:?}, claim {at:?}, peer {peer}"
+		);
+		let broadcast = broadcast::Info::new().produce();
+		request.serve(&broadcast);
+		let resolved = pending.await.expect("the claim serves the path");
+		drop(broadcast);
+		drop(resolved);
+		let mut again = Vec::new();
+		for _ in 0..20 {
+			kio::clock::sim::yield_now().await;
+			while let Poll::Ready(Some(request)) = claim.poll_requested(&kio::Waiter::noop()) {
+				again.push(request.path().as_str().to_owned());
+			}
+		}
+		assert!(
+			again.is_empty(),
+			"exact {paths:?}, claim {at:?}, peer {peer}: asked again for {again:?}"
+		);
+	}
+}
+
+/// What a peer announces through a handle limited to exact paths is filed at its own path when
+/// that is one of them, not also at the exact paths beneath it: the origin cannot tell a
+/// broadcast from a claim, and a broadcast serves nothing deeper. A claim made through the
+/// handle is filed at each.
+#[kio::test]
+async fn scope_exact_files_a_peer_announcement_at_its_own_exact_path() {
+	for peer in [true, false] {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+		let _held = match peer {
+			true => handle.forward("room", RouteInfo::new().with_hops(hops(&[10]))).unwrap(),
+			false => handle.claim("room", RouteOptions::default()).unwrap(),
+		};
+		let mut routes = producer.consume().routes();
+		let mut listed = Vec::new();
+		while let Ok(event) =
+			kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+		{
+			listed.push(event.unwrap().announce.prefix.to_string());
+		}
+		let expected: &[&str] = match peer {
+			true => &["room"],
+			false => &["room", "room/a/b"],
+		};
+		assert_eq!(listed, expected, "peer {peer}");
+	}
+}
+
 #[cfg(feature = "async")]
 #[kio::test]
 async fn unlisted_selections_keep_their_identity_source_and_bill() {
@@ -11946,6 +14125,54 @@ async fn unlisted_selections_keep_their_identity_source_and_bill() {
 	let explicit = consumer.request_gate(&auth, &path, None);
 	assert!(!explicit.pending());
 	assert!(!explicit.auth.allows());
+}
+
+/// A handler's selection opens a stats row only when the request takes it, which it does after
+/// its own grant covers the selected source, and a handler's refusal opens none.
+#[cfg(feature = "async")]
+#[test]
+fn an_unlisted_request_counts_only_once_it_is_admitted() {
+	let producer = origin(1).produce();
+	let source = Path::from_static("camera");
+	let claim = producer.claim("camera", RouteOptions::default()).unwrap();
+	let served = broadcast::Info::new().produce();
+	let answer = Unlisted::new(source, &served);
+	let handler = move |miss: Request<UnlistedClaim>| match miss.path().as_str() {
+		"alias" => miss.serve_unlisted(answer.clone()),
+		_ => miss.reject(Error::Stream(crate::StreamError::Unroutable)),
+	};
+	let registry = stats::Registry::new(stats::Config::new());
+	let consumer = producer
+		.consume()
+		.with_stats(
+			registry
+				.tier(stats::Tier::default())
+				.session(stats::SessionInfo::new(Path::empty())),
+		)
+		.with_unlisted(handler);
+	let auth = crate::auth::Link::new(true);
+	let waiter = &kio::Waiter::noop();
+	let none: [&str; 0] = [];
+
+	let mut grant = crate::auth::Grant::default();
+	auth.handle().authorize(&grant);
+	let mut denied = consumer.request_gate(&auth, &Path::from_static("alias"), None);
+	assert!(matches!(denied.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(denied.auth.poll_denied(waiter).is_ready());
+	assert_eq!(stats_rows(&registry), none, "the grant does not cover the source");
+
+	grant.subscribe = scopes(&["camera"]);
+	auth.handle().authorize(&grant);
+	let mut refused = consumer.request_gate(&auth, &Path::from_static("missing"), None);
+	assert!(matches!(refused.poll_select(waiter), Poll::Ready(Err(_))));
+	assert_eq!(stats_rows(&registry), none, "the handler refused");
+
+	let mut admitted = consumer.request_gate(&auth, &Path::from_static("alias"), None);
+	assert!(matches!(admitted.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(admitted.auth.poll_denied(waiter).is_pending());
+	let _broadcast = admitted.selected().expect("selected");
+	assert_eq!(stats_rows(&registry), ["alias"]);
+	drop(claim);
 }
 
 #[cfg(feature = "async")]

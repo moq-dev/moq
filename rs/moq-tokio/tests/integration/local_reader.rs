@@ -86,7 +86,7 @@ async fn run(version: Version) {
 		spawn(driver);
 		session
 	};
-	let (_relay_session, _session) = futures::join!(accept, connect);
+	let (_relay_session, _session) = futures_util::future::join(accept, connect).await;
 
 	let watched_share = allocator.reserve(&watched.demand(), CEILING);
 	let recorded_share = allocator.reserve(&recorded.demand(), CEILING);

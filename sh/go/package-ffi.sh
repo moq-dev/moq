@@ -107,10 +107,10 @@ for f in "$SOURCE_DIR"/moq/*.go; do
 done
 
 # Dual-license files lifted from the workspace root, plus the notices of Opus
-# (kodecs-opus) and jpeg-encoder's IJG code that moq-ffi links, which binary
-# redistributions must carry. Every lib module carries them too, since each is a
-# separate module zip.
-LICENSES=(LICENSE-MIT LICENSE-APACHE LICENSE-OPUS LICENSE-IJG)
+# (kodecs-opus), jpeg-encoder's IJG code, and OpenH264 that moq-ffi links, which
+# binary redistributions must carry. Every lib module carries them too, since each
+# is a separate module zip.
+LICENSES=(LICENSE-MIT LICENSE-APACHE LICENSE-OPUS LICENSE-IJG LICENSE-OPENH264)
 for license in "${LICENSES[@]}"; do
     [[ -f "$WORKSPACE_DIR/$license" ]] || {
         echo "Error: missing $WORKSPACE_DIR/$license" >&2

@@ -42,8 +42,9 @@
 //! - **Group expiry**: groups never overlap in time. Transport timestamps within a group never
 //!   decrease. Payload formats can carry presentation offsets for B-frames. Expire a group by
 //!   timestamp (from `GROUP_END` once whole, else lowest timestamp known in any higher group)
-//!   and by wall clock once its successor arrived longer ago than the budget. The latest group
-//!   never expires.
+//!   and by wall clock once its successor arrived longer ago than the budget. On a time-keyed
+//!   copy, the largest group upstream reported is a live edge too, before it lands. The latest
+//!   group never expires.
 //! - **Route switch**: for the same identity, split at one boundary (largest group any copy
 //!   holds, past its contiguous frames): the new subscription starts there while the old caps
 //!   there and drains below within budget, delivering each frame once from whichever arrives
@@ -96,13 +97,21 @@
 //! instant.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 #![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // Verus's attribute syntax puts macro attributes on statements in the scale arithmetic's
 // proof (`model/time.rs`). Only Verus, which allows unstable features, sets the cfg.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
 	test,
-	allow(
+	expect(
 		clippy::redundant_closure,
 		reason = "`Decode`'s buffer lifetime is a trait parameter, so `T::decode` names one lifetime, and only a closure passes where a test helper takes any"
 	)
@@ -113,7 +122,7 @@
 #[cfg(feature = "async")]
 pub mod auth;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, unused_imports, reason = "async-only")]
 mod auth;
 #[cfg(feature = "async")]
 mod client;
@@ -128,13 +137,19 @@ pub mod fuzz;
 #[cfg(feature = "async")]
 pub mod goaway;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, reason = "async-only")]
 mod goaway;
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
 pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
+#[cfg(all(feature = "async", feature = "_kixel"))]
+pub mod link;
+#[cfg(all(feature = "async", not(feature = "_kixel")))]
+#[expect(dead_code, reason = "only `_kixel` exposes it")]
+mod link;
 mod lite;
+#[cfg(any(test, feature = "_loopback"))]
+pub mod loopback;
 mod model;
 pub mod path;
 #[cfg(feature = "async")]
@@ -145,7 +160,7 @@ mod route;
 #[cfg(feature = "async")]
 pub mod setup;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, unused_imports, reason = "async-only")]
 mod setup;
 #[cfg(feature = "async")]
 mod tail;
@@ -189,3 +204,6 @@ pub use version::*;
 /// A wrapper prepends its own token, space-separated, outermost first:
 /// `format!("moq-ffi/{v} {}", moq_net::IMPLEMENTATION)`.
 pub const IMPLEMENTATION: &str = concat!("moq-net-rs/", env!("CARGO_PKG_VERSION"));
+
+#[cfg(test)]
+mod registry;

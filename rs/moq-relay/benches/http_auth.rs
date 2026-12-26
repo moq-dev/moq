@@ -8,7 +8,7 @@
 use std::fmt;
 use std::task::Poll;
 
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use moq_auth::{Grant, lease};
 use moq_relay::{auth, cluster, web};
 use swole::bench;

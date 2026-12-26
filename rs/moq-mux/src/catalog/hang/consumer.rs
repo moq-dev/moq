@@ -29,6 +29,15 @@ impl<E: CatalogExt> Consumer<E> {
 		}
 	}
 
+	/// Read every update a `catalog.json` track holds, oldest first, then each new one.
+	///
+	/// See [`hang::catalog::Consumer::history`].
+	pub fn history(track: moq_net::track::Consumer) -> Self {
+		Self {
+			inner: hang::catalog::Consumer::history(track),
+		}
+	}
+
 	/// Wait for the consumer's subscription to resolve, returning the catalog track's info.
 	///
 	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing; see
@@ -50,6 +59,13 @@ impl<E: CatalogExt> Consumer<E> {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		self.inner.poll_next(waiter).map(|next| next.map_err(lift))
+	}
+
+	/// Wait until every update the track is known to hold was read, or the track ended; see
+	/// [`hang::catalog::Consumer::poll_caught_up`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		self.inner.poll_caught_up(waiter)
 	}
 }
 
@@ -205,6 +221,7 @@ mod test {
 		publish_catalog_served(published).await
 	}
 
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn soliciting(reference: &str) -> Catalog {
 		let (mut catalog, _) = catalog_payload("here");
 		catalog.echo = Some(hang::catalog::Echo::new(
@@ -214,6 +231,7 @@ mod test {
 	}
 
 	#[tokio::test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn echo_prefix_is_checked_before_the_native_reader_yields() {
 		for reference in ["viewers", "../viewers", ""] {
 			assert!(publish_catalog(soliciting(reference)).unwrap().unwrap().echo.is_some());
@@ -228,6 +246,7 @@ mod test {
 	}
 
 	#[tokio::test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn echo_prefix_is_checked_against_the_dynamic_served_path() {
 		assert!(
 			publish_catalog_served(soliciting("../viewers"))

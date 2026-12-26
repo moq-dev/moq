@@ -11,7 +11,7 @@ use crate::support;
 
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 
 use moq_net::{Version, cache, origin};
 use support::harness::{MockConnectOptions, MockPair, connect_mock, peer, peer_with_latency};
@@ -843,3 +843,10 @@ async fn a_node_that_does_not_proxy_keeps_what_it_learned_over_lite06() {
 	assert_eq!(seen.get("room/local"), Some(&vec![Kind::Start]), "{seen:?}");
 	assert!(!seen.contains_key("room/learned"), "{seen:?}");
 }
+
+over_a_link!(
+	an_upstream_learned_claim_never_reaches_another_upstream,
+	cross_node_close_retracts_once_lite07,
+	late_better_path_updates_in_place,
+	retracted_relay_ignores_a_stale_path,
+);

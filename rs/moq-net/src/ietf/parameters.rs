@@ -1,5 +1,3 @@
-use num_enum::{FromPrimitive, IntoPrimitive};
-
 use crate::coding::*;
 
 use super::Location;
@@ -11,37 +9,89 @@ const MAX_KVP_VALUE_LEN: usize = (1 << 16) - 1;
 
 // ---- Setup Parameters (used in CLIENT_SETUP/SERVER_SETUP) ----
 
-#[derive(Debug, Copy, Clone, FromPrimitive, IntoPrimitive, Eq, Hash, PartialEq)]
-#[repr(u64)]
+#[derive(Debug, Copy, Clone, Eq, Hash, PartialEq)]
 pub enum ParameterVarInt {
-	MaxAuthTokenCacheSize = 4,
+	MaxAuthTokenCacheSize,
 	/// MAX_REQUEST_UPDATES, added in draft-22.
-	MaxRequestUpdates = super::request_update::OPTION,
+	MaxRequestUpdates,
 	/// HOP_ID, from the MoQ Cluster extension.
-	HopId = super::cluster::HOP_ID,
+	HopId,
 	/// RELAY_COST, from the MoQ Cluster extension.
-	RelayCost = super::cluster::RELAY_COST,
+	RelayCost,
 	/// SOLICIT, from the MoQ Solicit extension.
-	Solicit = super::solicit::SOLICIT,
+	Solicit,
 	/// HIDDEN, from the MoQ Hidden extension.
-	Hidden = super::hidden::HIDDEN,
+	Hidden,
 	/// ACTIVE_COUNT, from the MoQ Active Count extension.
-	ActiveCount = super::active_count::ACTIVE_COUNT,
+	ActiveCount,
 	/// DEFLATE-compressed tracks, from the MoQ Flate extension.
-	Flate = super::flate::OPTION,
-	#[num_enum(catch_all)]
+	Flate,
 	Unknown(u64),
 }
 
-#[derive(Debug, Copy, Clone, FromPrimitive, IntoPrimitive, Eq, Hash, PartialEq)]
-#[repr(u64)]
+impl From<u64> for ParameterVarInt {
+	fn from(kind: u64) -> Self {
+		match kind {
+			4 => Self::MaxAuthTokenCacheSize,
+			super::request_update::OPTION => Self::MaxRequestUpdates,
+			super::cluster::HOP_ID => Self::HopId,
+			super::cluster::RELAY_COST => Self::RelayCost,
+			super::solicit::SOLICIT => Self::Solicit,
+			super::hidden::HIDDEN => Self::Hidden,
+			super::active_count::ACTIVE_COUNT => Self::ActiveCount,
+			super::flate::OPTION => Self::Flate,
+			kind => Self::Unknown(kind),
+		}
+	}
+}
+
+impl From<ParameterVarInt> for u64 {
+	fn from(kind: ParameterVarInt) -> Self {
+		match kind {
+			ParameterVarInt::MaxAuthTokenCacheSize => 4,
+			ParameterVarInt::MaxRequestUpdates => super::request_update::OPTION,
+			ParameterVarInt::HopId => super::cluster::HOP_ID,
+			ParameterVarInt::RelayCost => super::cluster::RELAY_COST,
+			ParameterVarInt::Solicit => super::solicit::SOLICIT,
+			ParameterVarInt::Hidden => super::hidden::HIDDEN,
+			ParameterVarInt::ActiveCount => super::active_count::ACTIVE_COUNT,
+			ParameterVarInt::Flate => super::flate::OPTION,
+			ParameterVarInt::Unknown(kind) => kind,
+		}
+	}
+}
+
+#[derive(Debug, Copy, Clone, Eq, Hash, PartialEq)]
 pub enum ParameterBytes {
-	Path = 1,
-	AuthorizationToken = 3,
-	Authority = 5,
-	Implementation = 7,
-	#[num_enum(catch_all)]
+	Path,
+	AuthorizationToken,
+	Authority,
+	Implementation,
 	Unknown(u64),
+}
+
+impl From<u64> for ParameterBytes {
+	fn from(kind: u64) -> Self {
+		match kind {
+			1 => Self::Path,
+			3 => Self::AuthorizationToken,
+			5 => Self::Authority,
+			7 => Self::Implementation,
+			kind => Self::Unknown(kind),
+		}
+	}
+}
+
+impl From<ParameterBytes> for u64 {
+	fn from(kind: ParameterBytes) -> Self {
+		match kind {
+			ParameterBytes::Path => 1,
+			ParameterBytes::AuthorizationToken => 3,
+			ParameterBytes::Authority => 5,
+			ParameterBytes::Implementation => 7,
+			ParameterBytes::Unknown(kind) => kind,
+		}
+	}
 }
 
 /// SETUP parameters, in the order they were set or decoded.
@@ -343,7 +393,6 @@ impl Param for Opaque {
 /// ```
 macro_rules! encode_params {
 	($w:expr, $version:expr, $($key:expr => $val:expr),* $(,)?) => {{
-		#[allow(unused, reason = "a compile-time key order check")]
 		const _: () = {
 			let _keys: &[u64] = &[$($key),*];
 			let mut _i = 1;
@@ -354,15 +403,10 @@ macro_rules! encode_params {
 		};
 
 		let _version: $crate::ietf::Version = $version;
-
-		#[allow(unused_mut, reason = "a call with no parameters never counts one")]
 		let mut _count: usize = 0;
 		$(_count += if $crate::ietf::Param::param_present(&$val) { 1 } else { 0 };)*
 		$w.varint(_count as u64)?;
-
-		#[allow(unused_mut, unused_assignments, reason = "a call with no parameters never tracks a key")]
 		let mut _prev_key: u64 = 0;
-		#[allow(unused_mut, unused_assignments, reason = "a call with no parameters never tracks a key")]
 		let mut _first: bool = true;
 		$(
 			if $crate::ietf::Param::param_present(&$val) {
@@ -398,7 +442,6 @@ macro_rules! encode_params {
 /// ```
 macro_rules! decode_params {
 	($r:expr, $version:expr, $($key:expr => $name:ident: $ty:ty $(where $gate:expr)?),* $(,)?) => {
-		#[allow(unused, reason = "a compile-time key order check")]
 		const _: () = {
 			let _keys: &[u64] = &[$($key),*];
 			let mut _i = 1;
@@ -409,7 +452,7 @@ macro_rules! decode_params {
 		};
 
 		// Use internal Option wrapper for duplicate detection, then shadow with Default.
-		$(#[allow(unused_mut, non_snake_case, reason = "names come from the call site, and an absent parameter is never assigned")] let mut $name: Option<$ty> = None;)*
+		$( let mut $name: Option<$ty> = None;)*
 
 		{
 			let _version: $crate::ietf::Version = $version;
@@ -417,8 +460,6 @@ macro_rules! decode_params {
 			if _count > 64 {
 				return Err($crate::coding::DecodeError::TooMany);
 			}
-
-			#[allow(unused_mut, unused_assignments, reason = "a call with no parameters never tracks a key")]
 			let mut _prev_key: u64 = 0;
 			for _i in 0.._count {
 				let _wire = $r.varint()?;
@@ -448,9 +489,12 @@ macro_rules! decode_params {
 		}
 
 		// Shadow with unwrap_or_default: Option<T> defaults to None, T defaults to T::default()
-		$(#[allow(unused_variables, reason = "a caller may decode a parameter it never reads")] let $name: $ty = $name.unwrap_or_default();)*
+		$( let $name: $ty = $name.unwrap_or_default(); let _ = &$name;)*
 	};
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

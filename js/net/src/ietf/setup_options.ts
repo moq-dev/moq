@@ -4,6 +4,9 @@ import { decodeUtf8 } from "../util/utf8.ts";
 import { AUTHORIZATION_TOKEN } from "./token.ts";
 import { Version } from "./version.ts";
 
+const MAX_SETUP_OPTIONS = 64;
+const MAX_KVP_VALUE_LEN = 0xffff;
+
 /// Setup Option key constants (separate namespace from Message Parameters).
 export const SetupOption = {
 	Path: 1n,
@@ -38,10 +41,6 @@ export class SetupOptions {
 		this.bytes = new Map();
 	}
 
-	get size() {
-		return this.vars.size + this.bytes.size;
-	}
-
 	setBytes(id: bigint, value: Uint8Array) {
 		if (id % 2n !== 1n) {
 			throw new Error(`invalid parameter id: ${id.toString()}, must be odd`);
@@ -71,25 +70,16 @@ export class SetupOptions {
 	}
 
 	async encode(w: Writer) {
-		// Delta encoding: collect all keys, sort, encode deltas
-		const all: { key: bigint; isVar: boolean }[] = [];
-		for (const id of this.vars.keys()) all.push({ key: id, isVar: true });
-		for (const id of this.bytes.keys()) all.push({ key: id, isVar: false });
-		all.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+		const all = [...this.vars, ...this.bytes];
+		all.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
 		let prevId = 0n;
-		for (let i = 0; i < all.length; i++) {
-			const { key, isVar } = all[i];
-			const delta = i === 0 ? key : key - prevId;
+		for (const [key, value] of all) {
+			await w.u62(key - prevId);
 			prevId = key;
-			await w.u62(delta);
-
-			if (isVar) {
-				// biome-ignore lint/style/noNonNullAssertion: key is guaranteed to exist in vars map
-				await w.u62(this.vars.get(key)!);
+			if (typeof value === "bigint") {
+				await w.u62(value);
 			} else {
-				// biome-ignore lint/style/noNonNullAssertion: key is guaranteed to exist in bytes map
-				const value = this.bytes.get(key)!;
 				await w.u53(value.length);
 				await w.write(value);
 			}
@@ -102,9 +92,9 @@ export class SetupOptions {
 		let prevType = 0n;
 		let i = 0;
 		while (!(await r.done())) {
-			if (i >= 64) throw new ProtocolViolation("too many Setup Options");
+			if (i >= MAX_SETUP_OPTIONS) throw new ProtocolViolation("too many Setup Options");
 			const delta = await r.u62();
-			const id = i === 0 ? delta : prevType + delta;
+			const id = prevType + delta;
 			if (id > 0xffff_ffff_ffff_ffffn) throw new ProtocolViolation("Setup Option type exceeds 64 bits");
 			prevType = id;
 			i++;
@@ -124,7 +114,7 @@ export class SetupOptions {
 					throw new Error(`duplicate parameter id: ${id.toString()}`);
 				}
 				const size = await r.u53();
-				if (size > 0xffff) throw new ProtocolViolation("Setup Option exceeds 65535 bytes");
+				if (size > MAX_KVP_VALUE_LEN) throw new ProtocolViolation("Setup Option exceeds 65535 bytes");
 				const bytes = await r.read(size);
 				params.setBytes(id, bytes);
 			}
@@ -157,3 +147,6 @@ export function implementationFromSetup(params: SetupOptions): string | undefine
 		throw new ProtocolViolation("malformed IMPLEMENTATION", { cause });
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export { MAX_KVP_VALUE_LEN, MAX_SETUP_OPTIONS };

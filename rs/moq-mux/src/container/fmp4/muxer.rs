@@ -28,10 +28,6 @@ use super::{Error, Parts, synthesize_audio_trak, synthesize_video_trak};
 const TRACK_ID: u32 = 1;
 
 /// Whether the muxer serves a video or an audio rendition, with its catalog config.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "one per muxer, so the variant sizes never add up to an allocation's worth; only large when extra features grow the video config"
-)]
 enum Kind {
 	Video(VideoConfig),
 	Audio(AudioConfig),
@@ -263,8 +259,13 @@ impl Muxer {
 						if reading.newest_last {
 							reading.presented = Some(frame.timestamp);
 						}
-						// A group opens on a keyframe by convention.
-						frame.keyframe |= reading.decoded == 0;
+						// A group opens on a keyframe by convention; on audio, only a group's first
+						// frame starts a new group (CMAF marks every audio sample sync).
+						if matches!(self.kind, Kind::Audio(_)) {
+							frame.keyframe = reading.decoded == 0;
+						} else {
+							frame.keyframe |= reading.decoded == 0;
+						}
 						reading.decoded += 1;
 						cut.extend(parts.push(frame)?);
 					}
@@ -407,7 +408,16 @@ impl Muxer {
 
 		match self.catalog_container() {
 			CatalogContainer::Cmaf { init, .. } => {
-				extract_init(init, TRACK_ID, &mut ftyp, &mut traks, &mut trexs)?;
+				let lang = match &self.kind {
+					Kind::Audio(config) => config.lang.as_deref(),
+					Kind::Video(_) => None,
+				};
+				extract_init(init, TRACK_ID, lang, &mut ftyp, &mut traks, &mut trexs)?;
+				if let Kind::Video(config) = &self.kind {
+					for codec in traks.iter_mut().flat_map(|trak| &mut trak.mdia.minf.stbl.stsd.codecs) {
+						super::fill_pasp(codec, config);
+					}
+				}
 			}
 			CatalogContainer::Legacy | CatalogContainer::Loc | CatalogContainer::Raw | CatalogContainer::Cts => {
 				let trak = match &self.kind {

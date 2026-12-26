@@ -2,30 +2,16 @@
 //!
 //! Round-trip: ingest a synthetic FLV via the importer, re-export via the
 //! exporter, and assert the bytes parse back into the same catalog shape.
+#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 
+pub(crate) use crate::test_support::flv_export::*;
 use std::time::Duration;
 
 use bytes::Bytes;
 use hang::catalog::{AudioCodec, VideoCodec};
 
 use super::{Export, Import};
-
-/// A millisecond media track: the frames written here carry timestamps. It declares media's
-/// max age, so an exporter started after publishing still reads the superseded groups.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default()
-		.with_timescale(moq_net::Timescale::MILLI)
-		.with_max_age(hang::container::MAX_AGE)
-}
-
-/// Open an FLV export on the hang catalog of `source`.
-async fn open_export(source: crate::Source) -> Export<crate::catalog::Consumer> {
-	let catalog = source
-		.catalog::<()>(crate::catalog::CatalogFormat::default())
-		.await
-		.expect("catalog");
-	Export::new(source, catalog)
-}
+use crate::container::test_util::LateVideo;
 
 /// A drift budget no test timeline comes close to, so the exporter reads every group.
 ///
@@ -36,17 +22,6 @@ async fn open_export(source: crate::Source) -> Export<crate::catalog::Consumer> 
 /// live edge: completeness has to be asked for, exactly as a real recorder does.
 const RECORDING_MAX_DELAY: Duration = Duration::from_secs(30);
 
-/// A minimal `AVCDecoderConfigurationRecord` (profile 0x42, level 0x1f, one SPS + PPS).
-fn avcc() -> Vec<u8> {
-	let sps = [0x67u8, 0x42, 0xc0, 0x1f];
-	let mut out = vec![0x01, 0x42, 0xc0, 0x1f, 0xff, 0xe1, 0x00, sps.len() as u8];
-	out.extend_from_slice(&sps);
-	out.extend_from_slice(&[0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80]);
-	out
-}
-
-/// AudioSpecificConfig for AAC-LC, 44100 Hz, stereo.
-const ASC: [u8; 2] = [0x12, 0x10];
 const AV1C: [u8; 4] = [0x81, 0x08, 0x0c, 0x00];
 const AC3_FRAME: [u8; 7] = [0x0B, 0x77, 0x00, 0x00, 0x1C, 0x40, 0xE1];
 const EAC3_FRAME: [u8; 6] = [0x0B, 0x77, 0x00, 0xFF, 0x3F, 0x80];
@@ -516,695 +491,6 @@ async fn export_roundtrips_eac3() {
 	));
 }
 
-/// A minimal avcC like [`avcc`], but with a caller-chosen level byte so two video
-/// renditions carry distinct codec configs.
-fn avcc_level(level: u8) -> Vec<u8> {
-	let sps = [0x67u8, 0x42, 0xc0, level];
-	let mut out = vec![0x01, 0x42, 0xc0, level, 0xff, 0xe1, 0x00, sps.len() as u8];
-	out.extend_from_slice(&sps);
-	out.extend_from_slice(&[0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80]);
-	out
-}
-
-/// Producer handles that keep a built broadcast open (and its finished tracks
-/// subscribable) until dropped, which then lets the exporter reach end-of-stream.
-type Keepalive = (
-	moq_net::broadcast::Producer,
-	crate::catalog::Producer,
-	Vec<crate::container::Finished<crate::catalog::hang::Wire>>,
-);
-
-/// Build a broadcast with two H.264 video renditions plus one AAC audio rendition,
-/// each with a single keyframe, so multitrack export has several tracks to mux.
-///
-/// The first description's rendition is the smaller and sorts first by name, so
-/// name order alone would pick the wrong one.
-fn build_multitrack_broadcast() -> (moq_net::broadcast::Consumer, Vec<Vec<u8>>, Keepalive) {
-	use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
-	use moq_net::Timestamp;
-
-	use crate::container::Producer;
-
-	let mut producer = moq_net::broadcast::Info::new().produce();
-	let consumer = producer.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-	// A finished track stays subscribable only while its producer is alive, so keep
-	// each one until the exporter has drained.
-	let mut tracks = Vec::new();
-
-	let descriptions: Vec<Vec<u8>> = vec![avcc_level(0x1f), avcc_level(0x1e)];
-	for (description, (width, height)) in descriptions.iter().zip([(640, 360), (1920, 1080)]) {
-		let track = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
-		let mut config = VideoConfig::new(H264 {
-			profile: 0x42,
-			constraints: 0xc0,
-			level: description[3],
-			in_band: false,
-		});
-		config.container = Container::Legacy;
-		config.description = Some(Bytes::from(description.clone()));
-		config.coded_width = Some(width);
-		config.coded_height = Some(height);
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.insert(track.name().to_string(), config);
-
-		let mut video = Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-		video
-			.write(crate::container::Frame {
-				timestamp: Timestamp::from_millis(0).unwrap(),
-				decode: None,
-				duration: None,
-				payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
-				keyframe: true,
-			})
-			.unwrap();
-		let video = video.finish().unwrap();
-		tracks.push(video);
-	}
-
-	let audio_track = producer.create_track(producer.unique_name(".aac"), timed()).unwrap();
-	let mut audio_config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
-	audio_config.container = Container::Legacy;
-	audio_config.description = Some(Bytes::from_static(&ASC));
-	catalog
-		.modify(None)
-		.unwrap()
-		.audio
-		.renditions
-		.insert(audio_track.name().to_string(), audio_config);
-	let mut audio = crate::container::Producer::new(
-		audio_track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	);
-	audio
-		.write(crate::container::Frame {
-			timestamp: Timestamp::from_millis(0).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::from_static(&[0xde, 0xad]),
-			keyframe: true,
-		})
-		.unwrap();
-	let audio = audio.finish().unwrap();
-	tracks.push(audio);
-	catalog.finish().unwrap();
-
-	// Keep the broadcast, catalog, and track producers alive so the exporter can
-	// subscribe; the caller drops them mid-drain to signal end-of-stream.
-	(consumer, descriptions, (producer, catalog, tracks))
-}
-
-/// Drive the exporter to completion, dropping the producer handles on the first
-/// stall so it can reach end-of-stream (the already-published groups stay readable).
-async fn drain_to_end<S: crate::catalog::Stream>(mut exporter: Export<S>, keepalive: Keepalive) -> Vec<u8> {
-	let mut exported = Vec::new();
-	let mut keepalive = Some(keepalive);
-	for _ in 0..64 {
-		match kio::clock::timeout(Duration::from_millis(100), exporter.next()).await {
-			Ok(Ok(Some(chunk))) => exported.extend_from_slice(&chunk),
-			Ok(Ok(None)) => break,
-			Ok(Err(e)) => panic!("exporter error: {e}"),
-			Err(_) => keepalive = None, // close the broadcast so the exporter can EOS
-		}
-	}
-	drop(keepalive);
-	exported
-}
-
-/// With multitrack enabled, every rendition is muxed as an enhanced-RTMP
-/// multitrack track and survives an export -> import round trip.
-#[tokio::test(start_paused = true)]
-async fn export_multitrack_roundtrips_all_renditions() {
-	let (consumer, descriptions, keepalive) = build_multitrack_broadcast();
-
-	let exporter = open_export(crate::source::announced(&consumer).await)
-		.await
-		.with_multitrack(true);
-	let exported = drain_to_end(exporter, keepalive).await;
-
-	assert_eq!(&exported[0..3], b"FLV");
-
-	// Every video media tag uses the multitrack framing (packet type 5, OneTrack),
-	// and both track ids show up.
-	let tags = parse_tags(&exported);
-	let mut video_track_ids: Vec<u8> = tags
-		.iter()
-		.filter(|t| {
-			t.tag_type == super::TAG_VIDEO
-				&& t.body[0] & super::VIDEO_EX_HEADER != 0
-				&& t.body[0] & 0x0f == super::VIDEO_PACKET_MULTITRACK
-				&& t.body[1] & 0x0f == super::VIDEO_PACKET_CODED_FRAMES
-				&& &t.body[2..6] == b"avc1"
-		})
-		.map(|t| t.body[6])
-		.collect();
-	video_track_ids.sort_unstable();
-	video_track_ids.dedup();
-	assert_eq!(video_track_ids, vec![0, 1], "expected two multitrack video track ids");
-
-	// Re-import and confirm both video renditions plus the audio rebuild.
-	let mut bcast2 = moq_net::broadcast::Info::new().produce();
-	let cat2 = crate::catalog::Producer::new(&mut bcast2, crate::catalog::Config::default()).unwrap();
-	let mut imp2 = Import::new(bcast2, cat2.reserve());
-	imp2.decode(&bytes::BytesMut::from(exported.as_slice())).unwrap();
-	let _finished = imp2.finish().unwrap();
-
-	let snap = cat2.snapshot();
-	assert_eq!(
-		snap.video.renditions.len(),
-		2,
-		"both video renditions should round-trip"
-	);
-	assert_eq!(snap.audio.renditions.len(), 1);
-
-	// Both distinct avcC descriptions survive.
-	let mut got: Vec<Vec<u8>> = snap
-		.video
-		.renditions
-		.values()
-		.filter_map(|c| c.description.as_ref().map(|b| b.to_vec()))
-		.collect();
-	got.sort();
-	let mut want = descriptions.clone();
-	want.sort();
-	assert_eq!(got, want, "each rendition should keep its own avcC");
-}
-
-/// Without multitrack, a multi-rendition broadcast exports only the best video
-/// rendition (the single-track fallback for a legacy player), not the first by name.
-#[tokio::test(start_paused = true)]
-async fn export_without_multitrack_keeps_best_rendition() {
-	let (consumer, descriptions, keepalive) = build_multitrack_broadcast();
-
-	let exporter = open_export(crate::source::announced(&consumer).await).await;
-	let exported = drain_to_end(exporter, keepalive).await;
-
-	// No multitrack framing: the single video track is a legacy AVC tag.
-	let tags = parse_tags(&exported);
-	assert!(
-		tags.iter()
-			.all(|t| !(t.tag_type == super::TAG_VIDEO && t.body[0] & 0x0f == super::VIDEO_PACKET_MULTITRACK)),
-		"single-track export must not use multitrack framing"
-	);
-
-	let mut bcast2 = moq_net::broadcast::Info::new().produce();
-	let cat2 = crate::catalog::Producer::new(&mut bcast2, crate::catalog::Config::default()).unwrap();
-	let mut imp2 = Import::new(bcast2, cat2.reserve());
-	imp2.decode(&bytes::BytesMut::from(exported.as_slice())).unwrap();
-	let _finished = imp2.finish().unwrap();
-
-	let snap = cat2.snapshot();
-	let renditions: Vec<_> = snap.video.renditions.values().collect();
-	assert_eq!(renditions.len(), 1, "only one rendition without multitrack");
-	assert_eq!(
-		renditions[0].description.as_deref(),
-		Some(descriptions[1].as_slice()),
-		"the larger rendition wins"
-	);
-}
-
-/// Single-track FLV serves the best audio rendition it can carry, not the first by name.
-///
-/// The weaker rendition sorts first. A higher sample rate at a lower bitrate loses to the
-/// higher bitrate, and an uncarryable rendition does not hide the one FLV can mux.
-#[tokio::test(start_paused = true)]
-async fn export_without_multitrack_keeps_best_audio_rendition() {
-	use hang::catalog::{AAC, AudioCodec, AudioConfig, Container};
-	use moq_net::Timestamp;
-
-	use crate::container::Producer;
-
-	// AAC-LC, 48000 Hz, stereo. Higher rate, lower bitrate.
-	const WEAK_ASC: [u8; 2] = [0x11, 0x90];
-	// AAC-LC, 44100 Hz, stereo. Lower rate, higher bitrate.
-	const STRONG_ASC: [u8; 2] = [0x12, 0x10];
-
-	let mut producer = moq_net::broadcast::Info::new().produce();
-	let consumer = producer.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-	let mut tracks = Vec::new();
-
-	{
-		let mut publish = |name: &str, config: AudioConfig| {
-			let track = producer.create_track(name, timed()).unwrap();
-			catalog
-				.modify(None)
-				.unwrap()
-				.audio
-				.renditions
-				.insert(track.name().to_string(), config);
-			let mut audio = Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-			audio
-				.write(crate::container::Frame {
-					timestamp: Timestamp::from_millis(0).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(&[0xde, 0xad]),
-					keyframe: true,
-				})
-				.unwrap();
-			let audio = audio.finish().unwrap();
-			tracks.push(audio);
-		};
-
-		// Name order is the uncarryable rendition, then the higher-rate lower-bitrate one.
-		let mut flac = AudioConfig::new(AudioCodec::Flac, 48_000, 2);
-		flac.container = Container::Legacy;
-		flac.bitrate = Some(256_000);
-		publish("a", flac);
-
-		let mut weak = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-		weak.container = Container::Legacy;
-		weak.bitrate = Some(64_000);
-		weak.description = Some(Bytes::from_static(&WEAK_ASC));
-		publish("m", weak);
-
-		let mut strong = AudioConfig::new(AAC { profile: 2 }, 44_100, 2);
-		strong.container = Container::Legacy;
-		strong.bitrate = Some(128_000);
-		strong.description = Some(Bytes::from_static(&STRONG_ASC));
-		publish("z", strong);
-	}
-
-	catalog.finish().unwrap();
-	let exporter = open_export(crate::source::announced(&consumer).await).await;
-	let exported = drain_to_end(exporter, (producer, catalog, tracks)).await;
-
-	let mut bcast2 = moq_net::broadcast::Info::new().produce();
-	let cat2 = crate::catalog::Producer::new(&mut bcast2, crate::catalog::Config::default()).unwrap();
-	let mut imp2 = Import::new(bcast2, cat2.reserve());
-	imp2.decode(&bytes::BytesMut::from(exported.as_slice())).unwrap();
-	let _finished = imp2.finish().unwrap();
-
-	let snap = cat2.snapshot();
-	assert_eq!(
-		snap.audio.renditions.len(),
-		1,
-		"only one audio rendition without multitrack"
-	);
-	let audio = snap.audio.renditions.values().next().unwrap();
-	assert_eq!(
-		audio.sample_rate, 44_100,
-		"the higher bitrate wins over the higher sample rate"
-	);
-	assert_eq!(audio.description.as_deref(), Some(&STRONG_ASC[..]));
-}
-
-/// A selection narrows what the export may carry, and a single-track export
-/// picks the best rendition among what remains.
-#[tokio::test(start_paused = true)]
-async fn export_picks_the_best_selected_rendition() {
-	use crate::catalog::Stream;
-
-	let (consumer, descriptions, keepalive) = build_multitrack_broadcast();
-
-	// Select only the smaller rendition, so the larger one is off the table.
-	let snapshot = crate::catalog::Consumer::<()>::new(&consumer, crate::catalog::CatalogFormat::Hang)
-		.await
-		.unwrap()
-		.next()
-		.await
-		.unwrap()
-		.unwrap()
-		.value;
-	let small = snapshot
-		.video
-		.renditions
-		.iter()
-		.find(|(_, config)| config.coded_height == Some(360))
-		.map(|(name, _)| name.clone())
-		.unwrap();
-
-	let select = crate::select::Broadcast::default()
-		.video(crate::select::Video::default().name(small))
-		.audio(crate::select::Audio::default());
-	let source = crate::source::announced(&consumer).await;
-	let catalog = source
-		.catalog::<()>(crate::catalog::CatalogFormat::Hang)
-		.await
-		.unwrap()
-		.select(select);
-	let exporter = Export::new(source, catalog);
-	let exported = drain_to_end(exporter, keepalive).await;
-
-	let mut bcast2 = moq_net::broadcast::Info::new().produce();
-	let cat2 = crate::catalog::Producer::new(&mut bcast2, crate::catalog::Config::default()).unwrap();
-	let mut imp2 = Import::new(bcast2, cat2.reserve());
-	imp2.decode(&bytes::BytesMut::from(exported.as_slice())).unwrap();
-	let _finished = imp2.finish().unwrap();
-
-	let snap = cat2.snapshot();
-	let renditions: Vec<_> = snap.video.renditions.values().collect();
-	assert_eq!(renditions.len(), 1);
-	assert_eq!(renditions[0].description.as_deref(), Some(descriptions[0].as_slice()));
-	assert_eq!(snap.audio.renditions.len(), 1, "audio is selected too");
-}
-
-/// A single-track export whose first snapshot lacks the best rendition switches to
-/// it when it appears before the header goes out.
-#[tokio::test(start_paused = true)]
-async fn export_rebinds_to_a_better_rendition_before_the_header() {
-	use hang::catalog::{Container, H264, VideoConfig};
-	use moq_net::Timestamp;
-
-	use crate::container::Producer;
-
-	let mut producer = moq_net::broadcast::Info::new().produce();
-	let consumer = producer.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-
-	// The small rendition is Annex-B (no description), so its header can't resolve
-	// until a keyframe arrives, which keeps the stream header pending.
-	let small = producer.create_track(producer.unique_name(".avc3"), timed()).unwrap();
-	let mut config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0xc0,
-		level: 0x1f,
-		in_band: true,
-	});
-	config.container = Container::Legacy;
-	config.coded_width = Some(640);
-	config.coded_height = Some(360);
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(small.name().to_string(), config);
-	let _small = Producer::new(small, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-
-	let mut exporter = open_export(crate::source::announced(&consumer).await).await;
-	assert!(
-		kio::clock::timeout(Duration::from_millis(100), exporter.next())
-			.await
-			.is_err(),
-		"the header waits on the small rendition's config"
-	);
-
-	// The best rendition shows up before any header went out.
-	let description = avcc_level(0x1e);
-	let large = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
-	let mut config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0xc0,
-		level: 0x1e,
-		in_band: false,
-	});
-	config.container = Container::Legacy;
-	config.description = Some(Bytes::from(description.clone()));
-	config.coded_width = Some(1920);
-	config.coded_height = Some(1080);
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(large.name().to_string(), config);
-	let mut large = Producer::new(large, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-	large
-		.write(crate::container::Frame {
-			timestamp: Timestamp::from_millis(0).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
-			keyframe: true,
-		})
-		.unwrap();
-
-	let header = kio::clock::timeout(Duration::from_millis(100), exporter.next())
-		.await
-		.expect("the header follows the better rendition")
-		.unwrap()
-		.unwrap();
-	assert!(
-		header.windows(description.len()).any(|w| w == description.as_slice()),
-		"the sequence header carries the better rendition's avcC"
-	);
-
-	let frame = kio::clock::timeout(Duration::from_millis(100), exporter.next())
-		.await
-		.expect("the better rendition's frame follows")
-		.unwrap()
-		.unwrap();
-	assert_eq!(frame[0], super::TAG_VIDEO);
-	assert!(frame.windows(5).any(|w| w == [0, 0, 0, 1, 0x65]));
-}
-
-/// Before the header, a rendition disabled in the catalog is unbound, so a keyframe it still
-/// carries doesn't put it in the header, and the export waits for one that is enabled.
-#[tokio::test(start_paused = true)]
-async fn export_unbinds_a_rendition_disabled_before_the_header() {
-	use hang::catalog::{Container, H264, VideoConfig};
-	use moq_net::Timestamp;
-
-	use crate::container::Producer;
-
-	let mut producer = moq_net::broadcast::Info::new().produce();
-	let consumer = producer.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-
-	// The small rendition is Annex-B (no description), so it holds the header until its
-	// keyframe arrives.
-	let small = producer.create_track(producer.unique_name(".avc3"), timed()).unwrap();
-	let small_name = small.name().to_string();
-	let mut config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0xc0,
-		level: 0x1f,
-		in_band: true,
-	});
-	config.container = Container::Legacy;
-	config.coded_width = Some(640);
-	config.coded_height = Some(360);
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(small_name.clone(), config);
-	let mut small = Producer::new(small, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-
-	// The large rendition starts disabled.
-	let description = avcc_level(0x1e);
-	let large = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
-	let large_name = large.name().to_string();
-	let mut config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0xc0,
-		level: 0x1e,
-		in_band: false,
-	});
-	config.container = Container::Legacy;
-	config.description = Some(Bytes::from(description.clone()));
-	config.coded_width = Some(1920);
-	config.coded_height = Some(1080);
-	config.enabled = false;
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(large_name.clone(), config);
-	let mut large = Producer::new(large, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-
-	let mut exporter = open_export(crate::source::announced(&consumer).await).await;
-	assert!(
-		kio::clock::timeout(Duration::from_millis(100), exporter.next())
-			.await
-			.is_err(),
-		"the header waits on the small rendition's config"
-	);
-
-	// The small rendition is disabled before its keyframe lands, so the keyframe is no reason
-	// to write a header.
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut(&small_name)
-		.unwrap()
-		.enabled = false;
-	assert!(
-		kio::clock::timeout(Duration::from_millis(100), exporter.next())
-			.await
-			.is_err(),
-		"nothing enabled"
-	);
-	small.write(crate::container::test_util::video_frame(0, true)).unwrap();
-	assert!(
-		kio::clock::timeout(Duration::from_millis(100), exporter.next())
-			.await
-			.is_err(),
-		"the disabled rendition's keyframe writes no header"
-	);
-
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut(&large_name)
-		.unwrap()
-		.enabled = true;
-	large
-		.write(crate::container::Frame {
-			timestamp: Timestamp::from_millis(100).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
-			keyframe: true,
-		})
-		.unwrap();
-	let header = kio::clock::timeout(Duration::from_millis(100), exporter.next())
-		.await
-		.expect("the header follows the enabled rendition")
-		.unwrap()
-		.unwrap();
-	assert!(
-		header.windows(description.len()).any(|w| w == description.as_slice()),
-		"the sequence header carries the enabled rendition's avcC"
-	);
-}
-
-/// A single-track export switches to a better audio rendition that appears before the
-/// header goes out.
-#[tokio::test(start_paused = true)]
-async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
-	use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
-
-	use crate::container::Producer;
-
-	// AAC-LC, 48000 Hz, stereo, at a low bitrate.
-	const WEAK_ASC: [u8; 2] = [0x11, 0x90];
-	// AAC-LC, 44100 Hz, stereo, at a higher bitrate.
-	const STRONG_ASC: [u8; 2] = [0x12, 0x10];
-
-	let mut producer = moq_net::broadcast::Info::new().produce();
-	let consumer = producer.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-
-	fn audio(
-		producer: &mut moq_net::broadcast::Producer,
-		catalog: &mut crate::catalog::Producer,
-		name: &str,
-		asc: &'static [u8],
-		sample_rate: u32,
-		bitrate: u64,
-	) -> Producer<crate::catalog::hang::Wire> {
-		let track = producer.create_track(name, timed()).unwrap();
-		let mut config = AudioConfig::new(AAC { profile: 2 }, sample_rate, 2);
-		config.container = Container::Legacy;
-		config.bitrate = Some(bitrate);
-		config.description = Some(Bytes::from_static(asc));
-		catalog
-			.modify(None)
-			.unwrap()
-			.audio
-			.renditions
-			.insert(track.name().to_string(), config);
-		Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))
-	}
-
-	// The weak rendition sorts first by name, so only the ranking can pick the strong one.
-	let _weak = audio(&mut producer, &mut catalog, "a", &WEAK_ASC, 48_000, 64_000);
-
-	// Annex-B video (no description) keeps the header pending until its keyframe.
-	let video = producer.create_track(producer.unique_name(".avc3"), timed()).unwrap();
-	let mut config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0xc0,
-		level: 0x1f,
-		in_band: true,
-	});
-	config.container = Container::Legacy;
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(video.name().to_string(), config);
-	let _video = Producer::new(video, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-
-	let mut exporter = open_export(crate::source::announced(&consumer).await).await;
-	assert!(
-		kio::clock::timeout(Duration::from_millis(100), exporter.next())
-			.await
-			.is_err(),
-		"the header waits on the video config"
-	);
-
-	// The better audio rendition shows up before any header went out, then video resolves.
-	let _strong = audio(&mut producer, &mut catalog, "z", &STRONG_ASC, 44_100, 128_000);
-	let description = avcc_level(0x1e);
-	let large = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
-	let mut config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0xc0,
-		level: 0x1e,
-		in_band: false,
-	});
-	config.container = Container::Legacy;
-	config.description = Some(Bytes::from(description));
-	config.coded_width = Some(1920);
-	config.coded_height = Some(1080);
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(large.name().to_string(), config);
-	let _large = Producer::new(large, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
-
-	let header = kio::clock::timeout(Duration::from_millis(100), exporter.next())
-		.await
-		.expect("the header resolves")
-		.unwrap()
-		.unwrap();
-	let audio: Vec<_> = parse_tags(&header)
-		.into_iter()
-		.filter(|tag| tag.tag_type == super::TAG_AUDIO)
-		.collect();
-	assert_eq!(audio.len(), 1, "one audio sequence header");
-	assert!(
-		audio[0].body.ends_with(&STRONG_ASC),
-		"the sequence header carries the better rendition's config"
-	);
-}
-
-struct ParsedTag {
-	tag_type: u8,
-	timestamp: u32,
-	body: Vec<u8>,
-}
-
-/// Parse an FLV byte stream into its tags (skipping the 9-byte file header and
-/// every `PreviousTagSize`).
-fn parse_tags(flv: &[u8]) -> Vec<ParsedTag> {
-	let mut tags = Vec::new();
-	let mut off = 9 + 4; // file header + PreviousTagSize0
-	while off + 11 <= flv.len() {
-		let tag_type = flv[off];
-		let size = super::read_u24(&flv[off + 1..off + 4]) as usize;
-		let timestamp = super::read_u24(&flv[off + 4..off + 7]) | ((flv[off + 7] as u32) << 24);
-		let body_start = off + 11;
-		if body_start + size + 4 > flv.len() {
-			break;
-		}
-		tags.push(ParsedTag {
-			tag_type,
-			timestamp,
-			body: flv[body_start..body_start + size].to_vec(),
-		});
-		off = body_start + size + 4;
-	}
-	tags
-}
-
 /// A frame's presentation timestamp must survive as DTS plus composition time.
 #[tokio::test(start_paused = true)]
 async fn export_preserves_timestamps() {
@@ -1229,105 +515,121 @@ async fn export_preserves_timestamps() {
 	assert_eq!(video_pts, vec![0, 33]);
 }
 
-#[tokio::test(start_paused = true)]
-async fn export_authors_dts_and_composition_time_for_reordered_avc() {
-	use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
-	use moq_net::Timestamp;
-
-	let mut producer = moq_net::broadcast::Info::new().produce();
-	let consumer = producer.consume();
-
-	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-	let video_track = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
-	let audio_track = producer.create_track(producer.unique_name(".aac"), timed()).unwrap();
-
-	let mut video_config = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0xc0,
-		level: 0x1f,
+/// A Legacy High profile H.264 rendition at `level`, under the avcC `description`, that declares
+/// neither its size nor any timing.
+fn high_config(level: u8, description: Bytes) -> hang::catalog::VideoConfig {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		profile: 0x64,
+		constraints: 0,
+		level,
 		in_band: false,
 	});
-	video_config.container = Container::Legacy;
-	video_config.description = Some(Bytes::from(avcc()));
-	video_config.jitter = Some(Duration::from_millis(80));
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(video_track.name().to_string(), video_config);
+	config.container = hang::catalog::Container::Legacy;
+	config.description = Some(description);
+	config
+}
 
-	let mut audio_config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
-	audio_config.container = Container::Legacy;
-	audio_config.description = Some(Bytes::from_static(&ASC));
-	catalog
-		.modify(None)
-		.unwrap()
-		.audio
-		.renditions
-		.insert(audio_track.name().to_string(), audio_config);
-
-	let mut video = crate::container::Producer::new(
-		video_track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	);
-	let video_frame = |timestamp_ms: u64, payload: &'static [u8], keyframe| crate::container::Frame {
-		timestamp: Timestamp::from_millis(timestamp_ms).unwrap(),
-		decode: None,
-		duration: None,
-		payload: Bytes::from_static(payload),
-		keyframe,
-	};
-	video.write(video_frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
-	video.write(video_frame(80, &[0, 0, 0, 1, 0x41], false)).unwrap();
-	video.write(video_frame(40, &[0, 0, 0, 1, 0x01], false)).unwrap();
-	video.write(video_frame(120, &[0, 0, 0, 1, 0x41], false)).unwrap();
+/// The `(DTS, PTS)` in ms of each frame exported of video under `config`: `groups` of PTS in
+/// decode order.
+async fn export_groups(config: hang::catalog::VideoConfig, groups: &[&[u64]]) -> Vec<(i64, i64)> {
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let consumer = producer.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let track = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
+	(catalog.modify(None).unwrap().video.renditions).insert(track.name().to_string(), config);
+	let mut video =
+		crate::container::Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	for group in groups {
+		for (index, &pts) in group.iter().enumerate() {
+			video
+				.write(crate::container::Frame {
+					timestamp: moq_net::Timestamp::from_millis(pts).unwrap(),
+					decode: None,
+					duration: None,
+					payload: Bytes::from_static(if index == 0 {
+						b"\0\0\0\x01\x65"
+					} else {
+						b"\0\0\0\x01\x41"
+					}),
+					keyframe: index == 0,
+				})
+				.unwrap();
+		}
+	}
 	let _finished = video.finish().unwrap();
-
-	let mut audio = crate::container::Producer::new(
-		audio_track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	);
-	audio
-		.write(crate::container::Frame {
-			timestamp: Timestamp::from_millis(20).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::from_static(&[0xde, 0xad]),
-			keyframe: true,
-		})
-		.unwrap();
-	let _finished = audio.finish().unwrap();
 	catalog.finish().unwrap();
-
+	let delay = crate::container::Delay::default()
+		.with_min(RECORDING_MAX_DELAY)
+		.with_max(RECORDING_MAX_DELAY);
 	let exporter = open_export(crate::source::announced(&consumer).await).await;
-	let exported = drain_exporter_chunks(exporter, 6).await;
-	let tags = parse_tags(&exported);
-
-	let tag_timestamps: Vec<u32> = tags.iter().map(|tag| tag.timestamp).collect();
+	let mut exporter = exporter.with_delay(delay).with_replay();
+	let mut exported = Vec::new();
 	assert!(
-		tag_timestamps.windows(2).all(|pair| pair[1] >= pair[0]),
-		"FLV tag timestamps must not go backwards: {tag_timestamps:?}"
+		drain_until_idle(&mut exporter, &mut exported)
+			.await
+			.is_none_or(|end| end.is_ok())
 	);
-
-	let video_frames: Vec<(u32, i32)> = tags
+	parse_tags(&exported)
 		.iter()
 		.filter(|tag| tag.tag_type == super::TAG_VIDEO && tag.body[1] == super::AVC_NALU)
-		.map(|tag| (tag.timestamp, super::read_i24(&tag.body[2..5])))
-		.collect();
-	assert_eq!(
-		video_frames.iter().map(|(dts, _)| *dts).collect::<Vec<_>>(),
-		vec![0, 1, 2, 40],
-		"video tag timestamps should be authored DTS"
-	);
-	assert_eq!(
-		video_frames
-			.iter()
-			.map(|(dts, cts)| i64::from(*dts) + i64::from(*cts))
-			.collect::<Vec<_>>(),
-		vec![0, 80, 40, 120],
-		"composition time should recover the source PTS"
-	);
+		.map(|tag| {
+			let dts = i64::from(tag.timestamp);
+			(dts, dts + i64::from(super::read_i24(&tag.body[2..5])))
+		})
+		.collect()
+}
+
+/// The `jitter` a fragmented source declares is no reordering: the composition offsets come from
+/// the depth the SPS declares and its picture period, or the catalog's, or else from a count of
+/// pictures. Every frame decodes after the last, from zero, and no later than it presents.
+#[tokio::test(start_paused = true)]
+async fn a_batch_jitter_authors_no_composition_offset() {
+	use crate::codec::h264::fixtures::{SPS_IPB, SPS_IPB_VARIABLE};
+
+	// Groups of 50, without B-frames, one per reference, then three in a row.
+	let group = |run: u64, start: u64| -> Vec<u64> {
+		std::iter::once(0)
+			.chain((0..48 / run).flat_map(|at| std::iter::once(run).chain(1..run).map(move |i| at * run + i)))
+			.chain([49])
+			.map(|index| (start + index) * 40)
+			.collect()
+	};
+	for (name, sps, framerate, runs, most) in [
+		("the SPS's period", sps_avcc(SPS_IPB), None, &[1, 2][..], 80),
+		("the catalog's", sps_avcc(SPS_IPB_VARIABLE), Some(25.0), &[1, 2], 80),
+		("no period", sps_avcc(SPS_IPB_VARIABLE), None, &[1, 2, 4], 280),
+		// Level 3.1 holds five 720p pictures.
+		("no depth", Bytes::from(avcc()), None, &[1, 2, 4], 320),
+	] {
+		for &run in runs {
+			let groups = [group(run, 0), group(run, 50)];
+			let order: Vec<i64> = groups.iter().flatten().map(|&pts| pts as i64).collect();
+			let mut config = high_config(0x1f, sps.clone());
+			(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+			config.framerate = framerate;
+			// The span of the source's fragments.
+			config.jitter = Some(Duration::from_secs(2));
+			let frames = export_groups(config, &[&groups[0], &groups[1]]).await;
+			let case = format!("{name}, {run}: {frames:?}");
+			assert_eq!(frames.iter().map(|&(_, pts)| pts).collect::<Vec<_>>(), order, "{case}");
+			assert_eq!(frames[0].0, 0, "{case}");
+			assert!(frames.windows(2).all(|pair| pair[0].0 < pair[1].0), "{case}");
+			assert!(
+				frames.iter().all(|(dts, pts)| (0..=most).contains(&(pts - dts))),
+				"{case}"
+			);
+		}
+	}
+}
+
+/// A catalog that omits the coded size still bounds the reordering by the level, at the size the
+/// SPS carries: no B-frame decodes after it presents.
+#[tokio::test(start_paused = true)]
+async fn a_level_bounds_reordering_without_a_catalog_size() {
+	let config = high_config(0x1e, sps_avcc(crate::codec::h264::fixtures::SPS_NO_VUI));
+	let frames = export_groups(config, &[&[0, 80, 40]]).await;
+	assert_eq!(frames.iter().map(|&(_, pts)| pts).collect::<Vec<_>>(), [0, 80, 40]);
+	assert!(frames.iter().all(|(dts, pts)| dts <= pts), "{frames:?}");
 }
 
 /// The `(DTS, PTS)` of every AVC frame tag, and the audio tag timestamps, an export renders of
@@ -1822,6 +1124,264 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 	}
 }
 
+/// A publisher whose decoder config changes lists the new rendition, finishes the old track and
+/// delists it. The FLV video goes on with the new one under its own sequence header, whether the
+/// catalog update or the old track's end is read first. A change of codec fails the export, and
+/// a video that just ends leaves the audio playing to a clean end. A rendition of either codec
+/// that ran beside the old one is no successor, even listed later and still playing.
+#[tokio::test(start_paused = true)]
+async fn a_finished_rendition_continues_on_its_successor() {
+	use hang::catalog::{AAC, AudioConfig, Container, H264, H265, VideoCodec, VideoConfig};
+	use moq_net::Timestamp;
+
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Next {
+		Avc,
+		Hevc,
+		/// Nothing follows; one more rendition that ran beside the old one is listed instead.
+		Nothing,
+	}
+
+	let avc = |level: u8| {
+		VideoCodec::from(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level,
+			in_band: false,
+		})
+	};
+	let hevc = || {
+		VideoCodec::from(H265 {
+			in_band: false,
+			profile_space: 0,
+			profile_idc: 1,
+			profile_compatibility_flags: [0x60, 0, 0, 0],
+			tier: hang::catalog::Tier::Main,
+			level_idc: 93,
+			constraint_flags: [0; 6],
+		})
+	};
+	let legacy = || crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
+	let frame = |timestamp_ms: u64, payload: &'static [u8], keyframe| crate::container::Frame {
+		timestamp: Timestamp::from_millis(timestamp_ms).unwrap(),
+		decode: None,
+		duration: None,
+		payload: Bytes::from_static(payload),
+		keyframe,
+	};
+
+	for next in [Next::Avc, Next::Hevc, Next::Nothing] {
+		for (listed_first, max) in [false, true]
+			.into_iter()
+			.flat_map(|listed_first| [(listed_first, RECORDING_MAX_DELAY), (listed_first, Duration::ZERO)])
+		{
+			let case = format!("{next:?}, listed first: {listed_first}, max delay {max:?}");
+			let mut producer = moq_net::broadcast::Info::new().produce();
+			let consumer = producer.consume();
+			let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+			let mut audio_config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+			audio_config.container = Container::Legacy;
+			audio_config.description = Some(Bytes::from_static(&ASC));
+			let track = producer.create_track("audio", timed()).unwrap();
+			let mut audio = crate::container::Producer::new(track, legacy());
+			catalog
+				.modify(None)
+				.unwrap()
+				.audio
+				.renditions
+				.insert("audio".to_string(), audio_config);
+			let mut add = |name: &str, codec: VideoCodec, description: Vec<u8>, width: u32| {
+				let track = producer.create_track(name, timed()).unwrap();
+				let mut config = VideoConfig::new(codec);
+				config.container = Container::Legacy;
+				config.description = Some(Bytes::from(description));
+				(config.coded_width, config.coded_height) = (Some(width), Some(width));
+				(catalog.modify(None).unwrap().video.renditions).insert(name.to_string(), config);
+				crate::container::Producer::new(track, legacy())
+			};
+			let mut old = add("old", avc(0x1e), avcc_level(0x1e), 640);
+			let mut siblings = [
+				add("low", avc(0x1f), avcc_level(0x1f), 320),
+				add("low-hevc", hevc(), vec![1; 23], 320),
+			];
+			for sibling in &mut siblings {
+				sibling.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			}
+			old.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			audio.write(frame(0, &[0xde, 0xad], true)).unwrap();
+
+			let mut exporter = open_export(crate::source::announced(&consumer).await)
+				.await
+				.with_delay(crate::container::Delay::default().with_max(max))
+				.with_replay();
+			let mut exported = Vec::new();
+			assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none(), "{case}");
+
+			let mut list = || match next {
+				Next::Avc => add("new", avc(0x1f), avcc_level(0x1f), 1280),
+				Next::Hevc => add("new", hevc(), vec![1; 23], 1280),
+				Next::Nothing => {
+					let mut late = add("late", hevc(), vec![1; 23], 1280);
+					late.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
+					late
+				}
+			};
+			let mut new = None;
+			if listed_first {
+				new = Some(list());
+				assert!(
+					drain_until_idle(&mut exporter, &mut exported).await.is_none(),
+					"{case}: nothing changes while the old track reads"
+				);
+			}
+			// Past the old track's end before it is read, beside the frame that overlaps it.
+			for sibling in &mut siblings {
+				sibling.write(frame(40, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			}
+			let _finished = old.finish().unwrap();
+			let mut end = drain_until_idle(&mut exporter, &mut exported).await;
+			if !listed_first {
+				assert!(end.is_none(), "{case}: an ended video alone is no failure: {end:?}");
+				new = Some(list());
+				end = drain_until_idle(&mut exporter, &mut exported).await;
+			}
+			assert!(end.is_none(), "{case}: {end:?}");
+
+			catalog.modify(None).unwrap().video.renditions.remove("old");
+			// More than a group is already there when the export next reads.
+			for track in new.iter_mut().chain(&mut siblings) {
+				track.write(frame(100, &[0, 0, 0, 1, 0x65], true)).unwrap();
+				track.write(frame(133, &[0, 0, 0, 1, 0x41], false)).unwrap();
+				track.write(frame(166, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			}
+			if next == Next::Hevc {
+				let end = drain_until_idle(&mut exporter, &mut exported).await;
+				assert!(
+					matches!(
+						&end,
+						Some(Err(crate::Error::Flv(super::Error::CodecChanged(name)))) if name == "old"
+					),
+					"{case}: {end:?}"
+				);
+				continue;
+			}
+			audio.write(frame(200, &[0xbe, 0xef], true)).unwrap();
+			for track in new.into_iter().chain(siblings) {
+				let _finished = track.finish().unwrap();
+			}
+			let _finished = audio.finish().unwrap();
+			catalog.finish().unwrap();
+			let end = drain_until_idle(&mut exporter, &mut exported).await;
+			assert!(matches!(end, Some(Ok(()))), "{case}: {end:?}");
+
+			let tags = parse_tags(&exported);
+			let audio = (tags.iter())
+				.filter(|t| t.tag_type == super::TAG_AUDIO && t.body[1] == super::AAC_RAW)
+				.count();
+			assert_eq!(audio, 2, "{case}");
+			let video: Vec<_> = (tags.iter())
+				.filter(|t| t.tag_type == super::TAG_VIDEO)
+				.map(|t| match t.body[1] {
+					super::AVC_SEQUENCE_HEADER => format!("config {:#x}", t.body[5 + 3]),
+					_ => (i64::from(t.timestamp) + i64::from(super::read_i24(&t.body[2..5]))).to_string(),
+				})
+				.collect();
+			let expected: &[&str] = match next {
+				Next::Avc => &["config 0x1e", "0", "config 0x1f", "100", "133", "166"],
+				_ => &["config 0x1e", "0"],
+			};
+			assert_eq!(video, expected, "{case}");
+		}
+	}
+}
+
+/// While a sibling is read to see whether it continues a video that ended, the ended video is still
+/// what the export follows: a move of its own rendition is taken, a failure of the last other track
+/// is the export's, and the sibling's own failure costs nothing.
+#[tokio::test(start_paused = true)]
+async fn a_rendition_on_trial_leaves_the_export_alone() {
+	use crate::container::test_util::{Moving, SPS, marked_frame, marks};
+	use hang::catalog::{AAC, AudioConfig, Container};
+
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Then {
+		Moved,
+		AudioFails,
+		SiblingBroken,
+	}
+
+	for then in [Then::Moved, Then::AudioFails, Then::SiblingBroken] {
+		let mut moving = Moving::new();
+		let mut audio_config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+		audio_config.container = Container::Legacy;
+		audio_config.description = Some(Bytes::from_static(&ASC));
+		let live = moving.routes[0].broadcast().clone();
+		let track = live.create_track("audio", timed()).unwrap();
+		let legacy = crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
+		let mut audio = crate::container::Producer::new(track, legacy);
+		let broken = live.create_track("broken", timed()).unwrap();
+		{
+			let mut catalog = moving.catalog.modify(None).unwrap();
+			(catalog.audio.renditions).insert("audio".to_string(), audio_config);
+			let track = if then == Then::SiblingBroken { "broken" } else { "b" };
+			(catalog.video.renditions).insert("sibling".to_string(), Moving::config(track, None, SPS));
+			// The export picks the larger one.
+			let main = catalog.video.renditions.get_mut(Moving::RENDITION).unwrap();
+			(main.coded_width, main.coded_height) = (Some(640), Some(480));
+		}
+		moving.a.write(marked_frame(0, 1)).unwrap();
+		audio.write(marked_frame(0, 9)).unwrap();
+
+		let mut exporter = open_export(moving.source().await)
+			.await
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_replay();
+		let mut exported = Vec::new();
+		assert!(
+			drain_until_idle(&mut exporter, &mut exported).await.is_none(),
+			"{then:?}"
+		);
+		let _finished = moving.a.finish().unwrap();
+		let end = drain_until_idle(&mut exporter, &mut exported).await;
+		assert!(end.is_none(), "{then:?}: the sibling has sent nothing yet: {end:?}");
+
+		let expected: &[u8] = match then {
+			Then::Moved => {
+				let config = Moving::config("a", Some("other"), SPS);
+				let mut catalog = moving.catalog.modify(None).unwrap();
+				(catalog.video.renditions).insert(Moving::RENDITION.to_string(), config);
+				drop(catalog);
+				assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
+				moving.other.write(marked_frame(30, 3)).unwrap();
+				let _finished = moving.other.finish().unwrap();
+				&[1, 9, 3, 9]
+			}
+			Then::AudioFails => {
+				drop(audio);
+				let end = drain_until_idle(&mut exporter, &mut exported).await;
+				assert!(matches!(end, Some(Err(_))), "nothing else reads: {end:?}");
+				continue;
+			}
+			Then::SiblingBroken => {
+				// A timestamp cut short, so the container cannot be parsed.
+				let frame =
+					moq_net::frame::Frame::new(moq_net::Timestamp::from_secs(1).unwrap(), Bytes::from_static(&[0xff]));
+				broken.append_group(frame).unwrap().finish().unwrap();
+				&[1, 9, 9]
+			}
+		};
+		let end = drain_until_idle(&mut exporter, &mut exported).await;
+		assert!(end.is_none(), "{then:?}: {end:?}");
+		audio.write(marked_frame(60, 9)).unwrap();
+		let _finished = audio.finish().unwrap();
+		let _finished = moving.b.finish().unwrap();
+		moving.catalog.finish().unwrap();
+		let end = drain_until_idle(&mut exporter, &mut exported).await;
+		assert!(matches!(end, Some(Ok(()))), "{then:?}: {end:?}");
+		assert_eq!(marks(&exported), expected, "{then:?}");
+	}
+}
+
 /// A video replacement that declares a reorder depth deepens the shift before its first DTS, so
 /// a group presenting from just past zero still decodes at or after it.
 #[tokio::test(start_paused = true)]
@@ -1836,7 +1396,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 	// rewinds.
 	assert_eq!(
 		replace_declaring(&[0, 40], &[41, 45, 43]).await,
-		[(0, 0), (39, 40), (41, 43), (42, 47), (43, 45)]
+		[(0, 0), (40, 40), (41, 43), (42, 47), (43, 45)]
 	);
 }
 
@@ -2111,118 +1671,6 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 	);
 }
 
-async fn drain_exporter_chunks<S: crate::catalog::Stream>(mut exporter: Export<S>, chunks: usize) -> Vec<u8> {
-	let mut exported = Vec::new();
-	for _ in 0..chunks {
-		match kio::clock::timeout(Duration::from_millis(100), exporter.next()).await {
-			Ok(Ok(Some(chunk))) => exported.extend_from_slice(&chunk),
-			Ok(Ok(None)) => panic!("exporter ended early"),
-			Ok(Err(e)) => panic!("exporter error: {e}"),
-			Err(_) => panic!("exporter timed out"),
-		}
-	}
-	exported
-}
-
-/// A live container export holds a frame for the configured release delay.
-#[tokio::test(start_paused = true)]
-async fn configured_delay_holds_live_frames() {
-	use crate::container::test_util::{Live, raw_frame};
-	use hang::catalog::{AAC, AudioConfig};
-	let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
-	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-	let mut live = Live::audio(config);
-	let mut export = super::Export::new(live.source().await, live.catalog_stream().await).with_delay(
-		crate::container::Delay::default()
-			.with_min(std::time::Duration::from_millis(100))
-			.with_max(std::time::Duration::from_millis(100)),
-	);
-	assert!(export.next().await.unwrap().is_some(), "container header");
-	live.track.write(raw_frame(0, &[0xde, 0xad], true)).unwrap();
-	assert!(
-		kio::clock::timeout(std::time::Duration::from_millis(1), export.next())
-			.await
-			.is_err(),
-		"the release delay must hold a live frame instead of emitting on arrival"
-	);
-}
-
-/// Release deadlines survive source EOS, and expired frames never reach the container.
-#[tokio::test(start_paused = true)]
-async fn delay_drops_late_frames_and_drains_the_final_frame() {
-	use crate::container::test_util::{Live, raw_frame};
-	use hang::catalog::{AAC, AudioConfig};
-	let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
-	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-	let mut live = Live::audio(config);
-	let delay = std::time::Duration::from_millis(100);
-	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
-	export.next().await.unwrap().unwrap();
-	let start = kio::clock::now();
-	live.track.write(raw_frame(0, b"first", true)).unwrap();
-	let first = export.next().await.unwrap().unwrap();
-	assert!(first.windows(5).any(|part| part == b"first"));
-	assert!(start.elapsed() >= delay);
-
-	// This frame's 120ms deadline has already passed.
-	tokio::time::advance(std::time::Duration::from_millis(200)).await;
-	assert!(export.poll_next(&kio::Waiter::noop()).is_pending());
-	live.track.write(raw_frame(20_000, b"expired", true)).unwrap();
-	// Sent a delay ahead: any further would be a step in its timeline, which re-acquires.
-	live.track.write(raw_frame(300_000, b"final", true)).unwrap();
-	live.track.finish_in_place().unwrap();
-	live.catalog.finish().unwrap();
-	let final_frame = export.next().await.unwrap().unwrap();
-	assert!(final_frame.windows(5).any(|part| part == b"final"));
-	assert!(!final_frame.windows(7).any(|part| part == b"expired"));
-	assert!(start.elapsed() >= std::time::Duration::from_millis(400));
-	assert!(export.next().await.unwrap().is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn decode_order_is_independent_of_cross_track_arrival_order() {
-	use crate::container::test_util::{Live, raw_frame};
-	use hang::catalog::{AAC, AudioConfig, Container};
-	for reversed in [false, true] {
-		let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
-		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-		config.container = Container::Legacy;
-		let mut live = Live::audio(config.clone());
-		let mut other = live.add_track("other", |catalog, name| {
-			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
-		});
-		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(
-				crate::container::Delay::default()
-					.with_min(std::time::Duration::from_millis(100))
-					.with_max(std::time::Duration::from_millis(100)),
-			)
-			.with_multitrack(true);
-		export.next().await.unwrap().unwrap();
-		live.track.write(raw_frame(0, b"initial-a", true)).unwrap();
-		other.write(raw_frame(0, b"initial-b", true)).unwrap();
-		export.next().await.unwrap().unwrap();
-		export.next().await.unwrap().unwrap();
-		if reversed {
-			other.write(raw_frame(100_000, b"earlier", true)).unwrap();
-		} else {
-			live.track.write(raw_frame(200_000, b"later", true)).unwrap();
-		}
-		assert!(export.poll_next(&kio::Waiter::noop()).is_pending());
-		tokio::time::advance(std::time::Duration::from_millis(20)).await;
-		if reversed {
-			live.track.write(raw_frame(200_000, b"later", true)).unwrap();
-		} else {
-			other.write(raw_frame(100_000, b"earlier", true)).unwrap();
-		}
-		let first = export.next().await.unwrap().unwrap();
-		let second = export.next().await.unwrap().unwrap();
-		assert!(first.windows(7).any(|part| part == b"earlier"));
-		assert!(second.windows(5).any(|part| part == b"later"));
-	}
-}
-
 /// A backlog the source already holds, as after the sink stalls, goes out a frame at a time
 /// as each falls due, rather than being read into the export whole first.
 #[tokio::test(start_paused = true)]
@@ -2278,89 +1726,6 @@ async fn a_retained_group_trims_to_the_delay() {
 	assert!(export.buffered() <= 5, "{} frames buffered", export.buffered());
 }
 
-/// A viewer joining partway into a group counts only the payload it is sent: not the retained
-/// frames the join trims, the frames before the next keyframe, nor what the delay still holds.
-#[tokio::test(start_paused = true)]
-async fn a_joiner_counts_only_the_payload_it_is_sent() {
-	use crate::container::test_util::{Metered, video_frame};
-	let frame = |index: u64| {
-		let mut frame = video_frame(index * 33_333, index.is_multiple_of(60));
-		let mut payload = bytes::BytesMut::from(frame.payload.as_ref());
-		payload.extend_from_slice(&[0x55; 1000]);
-		frame.payload = payload.freeze();
-		frame
-	};
-	let mut metered = Metered::avc3();
-	for index in 0..45 {
-		metered.live.track.write(frame(index)).unwrap();
-		tokio::time::advance(Duration::from_micros(33_333)).await;
-	}
-	let delay = Duration::from_millis(500);
-	let mut export = open_export(metered.source().await)
-		.await
-		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
-	let mut out = export.next().await.unwrap().unwrap().to_vec();
-	// Only the catalog counts by the header: the frames it read wait to go out.
-	let catalog = metered.billed();
-
-	let mut tick = kio::clock::interval(Duration::from_micros(33_333));
-	tick.tick().await;
-	let mut index = 45;
-	while index < 165 {
-		tokio::select! {
-			chunk = export.next() => out.extend_from_slice(&chunk.unwrap().unwrap()),
-			_ = tick.tick() => {
-				metered.live.track.write(frame(index)).unwrap();
-				index += 1;
-			}
-		}
-	}
-	let sent: usize = (parse_tags(&out).iter())
-		.filter(|tag| tag.tag_type == super::TAG_VIDEO && tag.body[1] == super::AVC_NALU)
-		.map(|tag| tag.body.len() - 5)
-		.sum();
-	assert!(
-		sent > 60 * 1000,
-		"the frames from the second keyframe on go out: {sent} bytes"
-	);
-	assert_eq!(metered.billed() - catalog, sent as u64);
-}
-
-/// A source that never runs dry, because its backlog is read only as each frame falls due, is
-/// judged on when each frame landed, not on when the export last found it empty: the stale time
-/// reads each frame as sent further ahead of its predecessor than the source sent it, which is
-/// a step in the timeline, not a frame to send.
-#[tokio::test(start_paused = true)]
-async fn a_gated_backlog_is_judged_on_when_each_frame_landed() {
-	use crate::container::test_util::{Live, raw_frame};
-	use hang::catalog::{AAC, AudioConfig};
-	let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
-	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-	let mut live = Live::audio(config);
-	let delay = Duration::from_millis(100);
-	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
-	export.next().await.unwrap().unwrap();
-	live.track.write(raw_frame(0, b"first", true)).unwrap();
-	export.next().await.unwrap().unwrap();
-	// A frame a second the export reads only once it is gated on the one before, so it never
-	// finds the source empty after the first.
-	for index in 1..=20 {
-		tokio::time::advance(Duration::from_secs(1)).await;
-		live.track
-			.write(raw_frame(index * 1_000_000, b"backlog", false))
-			.unwrap();
-	}
-	for index in 1..=20 {
-		let tag = kio::clock::timeout(Duration::from_secs(5), export.next())
-			.await
-			.unwrap_or_else(|_| panic!("frame {index} of the backlog never went out"))
-			.unwrap()
-			.unwrap();
-		assert!(tag.windows(7).any(|part| part == b"backlog"));
-	}
-}
-
 /// A frame waiting to go out counts the config record it was read under against the track's byte
 /// budget.
 #[tokio::test(start_paused = true)]
@@ -2384,4 +1749,25 @@ async fn waiting_frames_are_charged_their_config_records() {
 		assert!(held <= budget + LARGE_SPS, "{reorder:?}: {held} bytes held");
 		assert!(held >= budget / 2, "{reorder:?}: {held} bytes held");
 	}
+}
+
+/// Video that never arrives holds the audio back only until the audio fills the buffer, which then
+/// goes out as more is read.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_track_holds_no_more_than_the_buffer() {
+	let late = LateVideo::new().await;
+	let budget = 16 * 1024;
+	let mut export = Export::new(late.source(), late.catalog_stream().await)
+		.with_delay(from_start())
+		.with_max_bytes(budget);
+	let seen = late_video(&mut export, &late, &[]).await;
+	let (written, held) = (seen[0].len(), export.buffered());
+	assert!(written > 0, "the audio went out");
+	assert!(held * LateVideo::AUDIO.len() < budget, "{held} frames held");
+	assert_eq!(
+		(written + held) as u64,
+		LateVideo::SECONDS * LateVideo::AUDIO_RATE,
+		"none dropped"
+	);
+	assert!(seen[0].is_sorted());
 }

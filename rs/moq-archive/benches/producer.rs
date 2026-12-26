@@ -6,6 +6,10 @@
 //! the hole between consecutive frame-0 keys, and re-counting what its cursor admits.
 //!
 //! Run with `cargo bench -p moq-archive --bench producer`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::fmt;
 use std::sync::LazyLock;

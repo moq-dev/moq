@@ -23,7 +23,7 @@ async fn dial(
 	downstream: &origin::Producer,
 ) -> (moq_net::Result<Session>, moq_net::Result<Session>) {
 	let (dial, serve) = create_mock_session_pair(Default::default());
-	futures::join!(
+	futures_util::future::join(
 		async {
 			let (session, driver) = moq_net::Client::new()
 				.with_versions(client)
@@ -43,6 +43,7 @@ async fn dial(
 			Ok(session)
 		},
 	)
+	.await
 }
 
 #[kio::test]
@@ -82,4 +83,15 @@ async fn disjoint_versions_are_refused() {
 	.await;
 	assert!(matches!(server, Err(moq_net::Error::Version)), "{:?}", server.err());
 	assert!(client.is_err());
+}
+
+/// With ALPN the client and server must agree on the selected Lite or IETF version.
+#[kio::test]
+async fn both_ends_report_the_negotiated_alpn() {
+	use crate::support::harness::{MockConnectOptions, connect_mock};
+	for version in crate::support::every_version() {
+		let pair = connect_mock(MockConnectOptions::new(version)).await;
+		assert_eq!(pair.client.version(), version);
+		assert_eq!(pair.server.version(), version);
+	}
 }

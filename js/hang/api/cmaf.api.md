@@ -27,7 +27,14 @@ export interface Sample {
 	timestamp: number;
 }
 
+export interface SampleEntry {
+	config?: Uint8Array;
+	type: string;
+}
+
 export function decodeDataSegment(segment: Uint8Array, init: InitSegment, timestamp: Time.Timestamp): Sample[];
 
 export function decodeInitSegment(init: Uint8Array): InitSegment;
+
+export function decodeSampleEntries(init: Uint8Array): SampleEntry[];
 ```

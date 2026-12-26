@@ -7,7 +7,7 @@
 # Git source. cloudflare/moq-rs's default branch speaks only moq-transport-16,
 # which moq-dev/moq dropped, so both Cloudflare builds follow its draft-18 branch.
 # The client validates every byte of sustained subgroup payloads
-# through both relays; Cloudflare's relay also exercises datagrams.
+# and datagrams through both relays.
 set -euo pipefail
 
 SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -126,9 +126,7 @@ echo "client:           $CLIENT"
 
 # The upstream relay requires certificate files. Generate a throwaway localhost
 # certificate; clients explicitly disable verification only for this loopback test.
-if ! openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout "$TMP/localhost.key" -out "$TMP/localhost.crt" -days 1 \
-    -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
+if ! "$SMOKE_DIR/../lib/localhost-cert.sh" "$TMP/localhost.crt" "$TMP/localhost.key" \
     >"$TMP/openssl.log" 2>&1; then
     echo "error: failed to generate the temporary relay certificate" >&2
     sed 's/^/  /' "$TMP/openssl.log" >&2 || true
@@ -186,6 +184,10 @@ run_round() {
     local namespace="smoke-${implementation}-${transport}-${delivery}-$$-${RANDOM}"
     local name="$implementation / $transport / $delivery"
 
+    # Its own relay: a shared one later withdraws the killed publisher's namespace by
+    # resetting its request, which ends a raw QUIC Cloudflare session in another round.
+    start_relay "$implementation"
+
     "$CLIENT" --url "$url" --namespace "$namespace" --tls-disable-verify \
         --tls-root "$TMP/localhost.crt" \
         --delivery "$delivery" --object-size "$object_size" \
@@ -240,10 +242,10 @@ run_round() {
     kill_tree "$PUB_PID"
     wait "$PUB_PID" 2>/dev/null || true
     PUB_PID=""
+    stop_relay
 }
 
 echo "=== cloudflare/moq-rs relay payload integrity ==="
-start_relay cloudflare
 for transport in webtransport quic; do
     case "$transport" in
         webtransport) url="$HTTPS_URL" ;;
@@ -255,10 +257,8 @@ for transport in webtransport quic; do
     run_round cloudflare "$transport" "$url" subgroup 65536 32 5
     run_round cloudflare "$transport" "$url" datagram 900 32 5
 done
-stop_relay
 
 echo "=== moq-dev/moq relay interoperability ==="
-start_relay moq-dev
 for transport in webtransport quic; do
     case "$transport" in
         webtransport) url="$HTTPS_URL" ;;
@@ -267,8 +267,9 @@ for transport in webtransport quic; do
     # A moderate cadence avoids conflating lossy live-edge turnover with protocol
     # interoperability while still validating sustained multi-group delivery.
     run_round moq-dev "$transport" "$url" subgroup 65536 32 25
+    # The client puts one object, ID 0, in each datagram group: all moq-net carries.
+    run_round moq-dev "$transport" "$url" datagram 900 32 5
 done
-stop_relay
 
 if [[ "$overall" -eq 0 ]]; then
     echo "cloudflare interop smoke: all checks passed"

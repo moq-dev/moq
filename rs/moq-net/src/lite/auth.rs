@@ -96,7 +96,7 @@ impl<'a> Message<'a> for AuthOk {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthError {
 	/// A code from the session error registry.
-	pub code: u64,
+	pub code: u32,
 	pub reason: String,
 }
 
@@ -112,7 +112,7 @@ impl AuthError {
 			SessionError::Timeout,
 		]
 		.iter()
-		.any(|undecided| u64::from(undecided.to_code()) == self.code)
+		.any(|undecided| undecided.to_code() == self.code)
 	}
 }
 
@@ -126,7 +126,7 @@ impl<'a> Message<'a> for AuthError {
 		if !version.has_auth() {
 			return Err(DecodeError::Version);
 		}
-		let code = r.varint()?;
+		let code = u32::try_from(r.varint()?).map_err(|_| DecodeError::InvalidValue)?;
 		let len = r.varint()?;
 		if len > MAX_REASON as u64 {
 			return Err(DecodeError::InvalidValue);
@@ -142,7 +142,7 @@ impl<'a> Message<'a> for AuthError {
 		if self.reason.len() > MAX_REASON {
 			return Err(EncodeError::TooLarge);
 		}
-		w.varint(self.code)?;
+		w.varint(self.code.into())?;
 		w.string(&self.reason)
 	}
 }
@@ -189,3 +189,6 @@ impl<'a> Decode<'a, Version> for AuthReply {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

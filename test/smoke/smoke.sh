@@ -402,9 +402,9 @@ c_build_cmake() {
     rm -rf "$builddir"
     cmake -S "$CLIENTS/c" -B "$builddir" -DCMAKE_PREFIX_PATH="$LIBMOQ_ROOT" \
         -DCMAKE_BUILD_TYPE=Release >/dev/null || {
-        echo "cmake configure failed" >&2
-        return 1
-    }
+            echo "cmake configure failed" >&2
+            return 1
+        }
     cmake --build "$builddir" >/dev/null || {
         echo "cmake build failed" >&2
         return 1
@@ -729,15 +729,11 @@ if [[ ${#EXTERNAL_RELAYS[@]} -eq 0 ]]; then
     echo "starting relay on 127.0.0.1:${PORT}..."
     # smoke.toml is the source of truth; rewrite its port into a scratch copy so a
     # busy 4443 (a dev relay, a parallel run) doesn't require editing the committed file.
-    # Relays before 0.15 (no --listen flag) reject the renamed keys, so they get the
-    # legacy layout until every channel ships 0.15. Relays since then took pattern
-    # grants until their help began "Prefixes an anonymous session", so they get the
-    # `**` rule until every channel reads prefixes.
+    # Relays took pattern grants until their help began "Prefixes an anonymous session",
+    # so they get the `**` rule until every channel reads prefixes.
     relay_config="$SMOKE_DIR/smoke.toml"
     relay_help=$("$RELAY" --help 2>&1 || true)
-    if ! grep -q -- '--listen\b' <<<"$relay_help"; then
-        relay_config="$SMOKE_DIR/smoke-legacy.toml"
-    elif ! tr -s '[:space:]' ' ' <<<"$relay_help" | grep -q 'Prefixes an anonymous session'; then
+    if ! tr -s '[:space:]' ' ' <<<"$relay_help" | grep -q 'Prefixes an anonymous session'; then
         relay_config="$SMOKE_DIR/smoke-patterns.toml"
     fi
     echo "relay config: $(basename "$relay_config")"
@@ -889,8 +885,8 @@ run_subscriber() {
                 --url "$URL" --broadcast "$broadcast" --timeout "$TIMEOUT")
             ;;
         js-node)
-            # Same, under node (tsx runs the TS directly).
-            (cd "$CLIENTS/js-native" && run_client node --import tsx subscribe.ts subscribe \
+            # Same, under node (which strips the types itself).
+            (cd "$CLIENTS/js-native" && run_client node subscribe.ts subscribe \
                 --url "$URL" --broadcast "$broadcast" --timeout "$TIMEOUT")
             ;;
         *)
@@ -956,13 +952,13 @@ log_dir() {
 }
 
 record() {
-    # record <pub> <sub> <PASS|FAIL|SKIP> [note]: print the cell and, with
+    # record <pub> <sub> <PASS|FAIL|UNRUN> [note]: print the cell and, with
     # --results, append a TSV row keyed by the relay URL: relay, pub, sub, status,
-    # pub version, sub version, reason (why it failed or was skipped), and the
+    # pub version, sub version, reason (why it failed or never ran), and the
     # subscriber / publisher log paths under --logs. relays.sh summarises these.
     local pub="$1" sub="$2" status="$3" note="${4:-}" pub_ver="" sub_ver=""
     local reason="$note" sub_log="" pub_log="" dir
-    if [[ "$status" != SKIP ]]; then
+    if [[ "$status" != UNRUN ]]; then
         pub_ver=$(negotiated "$TMP/pub-$pub.log")
         sub_ver=$(negotiated "$TMP/$pub-$sub.log")
     fi
@@ -972,7 +968,7 @@ record() {
         [[ -n "$reason" ]] || reason="no data within ${TIMEOUT}s"
     fi
     # The publisher log is copied once its round ends (see run_round).
-    if [[ -n "$LOGS" && -z "$note" && "$status" != SKIP ]]; then
+    if [[ -n "$LOGS" && -z "$note" && "$status" != UNRUN ]]; then
         dir=$(log_dir)
         mkdir -p "$LOGS/$dir"
         if [[ -f "$TMP/$pub-$sub.log" ]]; then
@@ -982,7 +978,7 @@ record() {
         [[ "$pub" == none ]] || pub_log="$dir/pub-$pub.log"
     fi
     echo "  $status  $pub -> $sub${note:+ ($note)}${sub_ver:+ [$sub_ver]}"
-    [[ "$status" == FAIL ]] && overall=1
+    [[ "$status" != PASS ]] && overall=1
     if [[ -n "$RESULTS" ]]; then
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$URL" "$pub" "$sub" "$status" \
             "$pub_ver" "$sub_ver" "$reason" "$sub_log" "$pub_log" >>"$RESULTS"
@@ -1016,7 +1012,7 @@ run_round() {
         fi
         names+=("$sub")
         if is_broken "$sub"; then
-            pids+=("FAIL:subscriber client unavailable")
+            pids+=("UNRUN:subscriber client unavailable")
         else
             (run_subscriber "$sub" "$broadcast") >"$TMP/$pub-$sub.log" 2>&1 &
             pids+=("$!")
@@ -1080,7 +1076,7 @@ run_matrix() {
                 if ! belongs "$sub"; then
                     continue
                 fi
-                record "$pub" "$sub" FAIL "publisher client unavailable"
+                record "$pub" "$sub" UNRUN "publisher client unavailable"
             done
             continue
         fi

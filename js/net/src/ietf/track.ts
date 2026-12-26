@@ -74,7 +74,7 @@ export class TrackStatusRequest {
  *
  * The answer is a REQUEST_OK carrying the message parameters and Track Properties.
  */
-export class TrackStatusOk {
+export class TrackStatusOk implements Message.Encode {
 	static readonly id = RequestOk.id;
 
 	/** The largest Location in the track (LARGEST_OBJECT), absent while it has no content. */

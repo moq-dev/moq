@@ -30,7 +30,7 @@ enable = [
     "MD054", # no-shortcut-reference-link, no-shortcut-reference-image
     "MD077", # list-item-content-indent
 ]
-# A file named on the command line is still excluded, as sh/dispatch.sh names
+# A file named on the command line is still excluded, as sh/dispatch.d/docs.sh names
 # the changed files.
 force-exclude = true
 respect-gitignore = true

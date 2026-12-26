@@ -5,13 +5,12 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support::{self, worker};
+use crate::support::{dial_config, listen, server_config, worker};
 
-use std::net::UdpSocket;
 use std::sync::Arc;
 
 use moq_net::transport::poll::Session as _;
-use moq_uring::{quic, udp};
+use moq_uring::quic;
 
 const ALPN: &str = "moq-uring-test";
 
@@ -21,16 +20,12 @@ const ALPN: &str = "moq-uring-test";
 fn probe_follows_set_congestion() {
 	let Some(mut worker) = worker("congestion") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
-	let server = quic::server::Config::new(certs.server(&[ALPN]));
-	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), sock).expect("endpoint");
+	let server = server_config(ALPN);
+	let endpoint = listen(&handle, server);
 
 	worker
 		.block_on(async move {
-			let dial = quic::client::Config::new(support::client_tls(&[ALPN]));
+			let dial = dial_config(ALPN);
 			let conn = endpoint
 				.connect(&dial, endpoint.local_addr(), "localhost")
 				.await

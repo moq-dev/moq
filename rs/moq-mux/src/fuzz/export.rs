@@ -1,6 +1,11 @@
 //! The `mux_export` target: a hostile publisher's catalog and track frames, read back out through the
 //! fMP4, Matroska, and FLV exporters a relay or gateway serves them with.
 
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+
 use std::task::Poll;
 use std::time::Duration;
 
@@ -247,6 +252,7 @@ pub fn mux_export(data: &[u8]) -> bool {
 }
 
 /// Assert that `data` is whole ISO BMFF boxes back to back, each size fitting what remains.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_boxes(mut data: &[u8]) {
 	while !data.is_empty() {
 		let header = data
@@ -281,10 +287,12 @@ fn check_boxes(mut data: &[u8]) {
 	}
 }
 
-/// Assert that `data` is whole EBML elements: only the Segment may leave its size unknown,
-/// since it streams to the end, and every element inside it is whole.
+/// Assert that `data` is whole EBML elements: only the Segment and its Clusters may leave their
+/// size unknown, since they stream, and every element inside them is whole.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_elements(mut data: &[u8]) {
 	const SEGMENT: u64 = 0x18538067;
+	const CLUSTER: u64 = 0x1f43b675;
 	while !data.is_empty() {
 		// Matroska writes IDs with their length marker kept.
 		let (id, _) = vint(&mut data).unwrap_or_else(|| panic!("an exported element ID is cut short"));
@@ -292,7 +300,10 @@ fn check_elements(mut data: &[u8]) {
 		let size = size & (u64::MAX >> (64 - 7 * width));
 		// An all-ones size is EBML's unknown size.
 		if size == (1 << (7 * width)) - 1 {
-			assert_eq!(id, SEGMENT, "an exported element {id:#x} has an unknown size");
+			assert!(
+				matches!(id, SEGMENT | CLUSTER),
+				"an exported element {id:#x} has an unknown size"
+			);
 			continue;
 		}
 		let size = usize::try_from(size).expect("an element size fits in memory");
@@ -315,6 +326,7 @@ fn vint(data: &mut &[u8]) -> Option<(u64, u32)> {
 }
 
 /// Assert that `data` is an FLV header then whole tags, each followed by its own size.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_tags(data: &[u8]) {
 	if data.is_empty() {
 		return;
@@ -426,6 +438,7 @@ fn catalog(video: Option<hang::catalog::VideoConfig>, audio: Option<hang::catalo
 
 /// H.264 with an `avcC` and AAC, as RTMP and fMP4 ingest publish them; in-band H.264, as SRT and
 /// Annex-B ingest do; and CMAF passthrough renditions.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn broadcasts() -> Vec<Broadcast> {
 	use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
 
@@ -489,6 +502,7 @@ fn broadcasts() -> Vec<Broadcast> {
 
 /// bbb.mp4's fragments, passed through as the CMAF renditions its import publishes. Only fMP4
 /// passes CMAF through.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn cmaf() -> Broadcast {
 	use mp4_atom::DecodeMaybe;
 
@@ -568,11 +582,12 @@ mod tests {
 		check_elements(&MKV);
 	}
 
-	/// An empty EBML header, an unknown-size Segment, then a Cluster holding a Timestamp of 0.
+	/// An empty EBML header, an unknown-size Segment, then an unknown-size Cluster holding a
+	/// Timestamp of 0.
 	const MKV: [u8; 25] = [
 		0x1A, 0x45, 0xDF, 0xA3, 0x80, // EBML header
 		0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // Segment
-		0x1F, 0x43, 0xB6, 0x75, 0x83, 0xE7, 0x81, 0x00, // Cluster
+		0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0x00, // Cluster
 	];
 
 	#[test]
@@ -583,8 +598,8 @@ mod tests {
 
 	#[test]
 	#[should_panic(expected = "unknown size")]
-	fn an_unknown_size_cluster_fails() {
-		check_elements(&[&MKV[..21], &[0xFF, 0xE7, 0x81, 0x00]].concat());
+	fn an_unknown_size_timestamp_fails() {
+		check_elements(&[&MKV[..23], &[0xFF, 0x00]].concat());
 	}
 
 	#[test]

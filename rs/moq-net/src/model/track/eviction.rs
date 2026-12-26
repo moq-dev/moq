@@ -29,10 +29,7 @@ pub(super) struct Eviction {
 	/// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	/// so one at most per cached group and one below them all. It is still the immediate
 	/// successor of the group below it, which a read judges by and a time start past it is
-	/// not placed in (see [`TrackState::departed_above`]). It keeps the lowest stamped group
-	/// gone up to the next cached one, so an empty departure cannot hide a stamped one above it.
-	/// A group landing again at a record's key drops that stamp with the record, which only
-	/// loosens media expiry below it until the wall clock catches up.
+	/// not placed in (see [`TrackState::departed_above`]).
 	///
 	/// That bound is deliberate: keeping every departure a reader's disjoint ranges might
 	/// judge by would grow with eviction history rather than with the cache. A reader whose
@@ -40,9 +37,6 @@ pub(super) struct Eviction {
 	/// cached group instead, and so may find it fresh where it was stale. That needs a reader
 	/// with several ranges plus a group evicted, fetched back, and evicted again between them.
 	pub(super) departed: BTreeMap<u64, Departed>,
-	/// The newest live group the cache let go of, by key, and its newest frame: the live edge a
-	/// join measures stays where its publisher reached once the cache lets the newest group go.
-	pub(super) departed_edge: Option<(u64, Timestamp)>,
 	/// The highest group the cache let go of while it held it whole: it ended, so it stays in the
 	/// history reached (see [`TrackState::reached_end`]).
 	pub(super) departed_whole: Option<u64>,

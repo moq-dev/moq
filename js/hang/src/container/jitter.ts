@@ -1,4 +1,4 @@
-// Implements the estimator in doc/concept/audio-jitter.md, which is normative. The design and
+// Implements the estimator in doc/concept/audio-jitter/SPEC.md, which is normative. The design and
 // every constant come from WebRTC NetEq's underrun optimizer; this is written from the document,
 // not from NetEq's source.
 
@@ -36,7 +36,10 @@ const IDLE_MAX = 1024;
  */
 const MAX_HISTORY = 8192;
 
-/** The cold-start distribution, which is also what an idle interval relaxes back to. */
+/** The cold-start distribution: a fresh subscription bets on a clean path. */
+const SEED = Float64Array.from({ length: BUCKETS }, (_, i) => 7 * 0.125 ** (i + 1));
+
+/** What an idle interval relaxes toward, deeper than `SEED` since a silent path has shown it can stop. */
 const PRIOR = Float64Array.from({ length: BUCKETS }, (_, i) => 0.5 ** (i + 1));
 
 // The histogram bucket a delay in milliseconds lands in, the last holding everything past it.
@@ -90,9 +93,11 @@ export class Jitter {
 	/** Empty intervals before this one, held until it shows whether they belong to a stall. */
 	#pending = 0;
 
-	#histogram = Float64Array.from(PRIOR);
-	/** How much of the histogram is still the prior's rather than evidence. */
+	#histogram = Float64Array.from(SEED);
+	/** How much of the histogram is still a guess, `SEED` or `PRIOR`, rather than evidence. */
 	#prior = 1;
+	/** How much of `#prior` is still `SEED`. */
+	#cold = 1;
 
 	/** Fold one frame in, in milliseconds: `arrival` on the receiver's monotonic clock, `media` its timestamp. */
 	observe(arrival: number, media: number): void {
@@ -252,6 +257,7 @@ export class Jitter {
 		const fork = new Jitter();
 		fork.#histogram = Float64Array.from(this.#histogram);
 		fork.#prior = this.#prior;
+		fork.#cold = this.#cold;
 		// What this one gathered but has not folded, the interval in progress and an open stall,
 		// folds as if that interval closed here: a switch right after an outage is the likeliest,
 		// and would otherwise lose the outage's one observation. This one is left as it was.
@@ -286,19 +292,22 @@ export class Jitter {
 	// Evidence decays by `FORGET` and the prior holds the rest, of which an observation takes up to
 	// `FRESH_MAX`, so the prior is replaced within seconds while no single interval outweighs the
 	// quantile's tail for long. Once the prior is gone this is `h = f*h + (1-f)*x`. An interval with
-	// no arrival takes nothing, so its share returns to the prior. The total stays at 1 without
-	// renormalizing.
+	// no arrival takes nothing, so its share goes to `PRIOR`. An observation replaces `SEED` and
+	// `PRIOR` in proportion to what each holds. The total stays at 1 without renormalizing.
 	#fold(bucket: number | undefined): void {
 		const rest = 1 - FORGET * (1 - this.#prior);
 		const fresh = bucket === undefined ? 0 : Math.min(FRESH_MAX, rest);
 		const left = rest - fresh;
-		const seed = left - FORGET * this.#prior;
+		const cold = (FORGET * this.#cold * left) / rest;
+		const seed = cold - FORGET * this.#cold;
+		const idle = left - cold - FORGET * (this.#prior - this.#cold);
 
 		for (let i = 0; i < BUCKETS; i++) {
-			this.#histogram[i] = FORGET * this.#histogram[i] + seed * PRIOR[i];
+			this.#histogram[i] = FORGET * this.#histogram[i] + seed * SEED[i] + idle * PRIOR[i];
 		}
 		if (bucket !== undefined) this.#histogram[bucket] += fresh;
 		this.#prior = left;
+		this.#cold = cold;
 	}
 }
 

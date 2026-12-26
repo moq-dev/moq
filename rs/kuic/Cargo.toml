@@ -4,7 +4,7 @@ description = "Sans-IO QUIC state machine for MoQ, forked from quinn-proto"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version.workspace = true
 
@@ -27,7 +27,8 @@ lab = ["kongest/lab"]
 
 # Exposes `Connection::poll_quiesce` and `abandon_quiesce`, the wait moq-tokio's and
 # moq-uring's WebTransport closes make to avoid a Chromium crash. Private: the leading `_`
-# keeps it out of the API diff, and any release may remove it with that workaround.
+# keeps it out of the API diff, and any release may remove it with that workaround. Also
+# `discard_unread`, which only those drivers can call, as only they count the handles.
 _quiesce = []
 
 # Exposes `fuzz::set_max_paths` and `fuzz::max_paths`, with which kuic's benches count connections
@@ -86,7 +87,7 @@ cpu-time = "1.0.0"
 hex-literal = "1"
 # The tests and benches read time through the runtime, as the drivers do.
 kio = { path = "../kio", features = ["runtime", "sim"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run, and the
 # ablations the probe suite's nightly guards hold KBR against.
 kongest = { path = "../kongest", features = ["lab", "_ablation"] }
@@ -98,6 +99,7 @@ rand_pcg = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }
+serde_json = { workspace = true }
 swole = { workspace = true }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
 workspace-hack = { path = "../workspace-hack" }
@@ -167,6 +169,7 @@ required-features = ["_fuzz"]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 await_holding_lock = "deny"
 await_holding_invalid_type = "deny"

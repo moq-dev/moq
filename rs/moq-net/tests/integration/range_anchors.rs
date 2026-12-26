@@ -3,9 +3,8 @@
 //! A range anchored at a presentation time resolves where the track is held, and on a copy
 //! received over lite-07 the same way. Every wire carries every range, a time as the group ID
 //! with that key, but only lite-07 resolves a time start to the group containing it: an older
-//! wire's publisher starts at the first group at or after it. A range with no start is placed
-//! by the Min Age: a live join that far behind the live edge where lite-07 carries it, the
-//! oldest group when it is not stated.
+//! wire's publisher starts at the first group at or after it. A live join
+//! starts at the latest group, or as far behind the live edge as its max age reaches.
 
 use crate::support;
 use crate::support::EveryRange;
@@ -56,8 +55,8 @@ struct Read {
 	append: bool,
 	/// The subscriber reads in key order.
 	ordered: bool,
-	/// The subscriber's Min Age, which places a range with no start.
-	min: Option<Duration>,
+	/// A range with no start joins live under this max age, at the latest group for zero.
+	live: Option<Duration>,
 }
 
 /// What [`read_as`] read.
@@ -113,18 +112,16 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 		}
 	};
 
-	// A range with no start joins live, `how.min` behind the live edge, when one is given.
-	let range = match (range.start, how.min) {
-		(moq_net::track::Start::Oldest, Some(min)) => {
-			let mut range = range;
-			range.start = moq_net::track::Start::Live {
-				min: Some(min),
-				max: Some(FOREVER),
-			};
-			range
-		}
-		_ => range,
-	};
+	let mut range = range;
+	if let (moq_net::track::Start::Oldest, Some(max)) = (range.start, how.live) {
+		range.start = match max {
+			Duration::ZERO => moq_net::track::Start::LATEST,
+			max => moq_net::track::Start::Live {
+				min: None,
+				max: Some(max),
+			},
+		};
+	}
 	let subscription = Subscription::default().with_ranges([range]).ordered(Order::Ascending);
 	let reader = kio::clock::timeout(TIMEOUT, remote.track("data").unwrap().subscribe(subscription))
 		.await
@@ -211,14 +208,14 @@ async fn each_wire_carries_a_time_range() {
 	assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Every wire carries a range with no start, as the live start with a stated Min Age and the
-/// oldest with none, which it spells with no floor. A wire whose copy starts at the live edge
-/// reads oldest from there: no floor asks for the older groups.
+/// Every wire carries a join at the latest group, and a range with no start, from the oldest,
+/// which it spells with no floor. A wire with no history reads oldest from
+/// the live edge; moq-transport fetches the backlog below its live join.
 #[kio::test]
 async fn every_wire_carries_the_live_and_oldest_starts() {
 	for version in VERSIONS {
 		let live = Read {
-			min: Some(Duration::ZERO),
+			live: Some(Duration::ZERO),
 			..Read::default()
 		};
 		let live = read_as(Some(version), Range::ALL, live).await;
@@ -230,20 +227,19 @@ async fn every_wire_carries_the_live_and_oldest_starts() {
 		let mut oldest = read(Some(version), Range::ALL).await.unwrap();
 		oldest.sort_unstable();
 		let want: &[u64] = match *version {
-			"moq-lite-03" | "moq-lite-04" | "moq-transport-18" | "moq-transport-22" => &[4000],
+			"moq-lite-03" | "moq-lite-04" => &[4000],
 			_ => &[0, 1000, 2000, 3000, 4000],
 		};
 		assert_eq!(oldest, want, "{version}: oldest reads every group its start reaches");
 	}
 }
 
-/// A live join stating a Min Age starts at the group containing the live edge minus it, where
-/// the track is held and over lite-07. Older wires carry no Min Age, so the join starts at their
-/// live edge.
+/// A live join reaches back over the groups its max age still delivers, where the track is held
+/// and over every wire that serves history.
 #[kio::test]
-async fn a_live_join_reaches_back_by_its_min_age_where_the_wire_carries_it() {
+async fn a_live_join_reaches_back_by_its_max_age() {
 	let join = Read {
-		min: Some(Duration::from_secs(2)),
+		live: Some(Duration::from_secs(2)),
 		..Read::default()
 	};
 	for version in std::iter::once(None).chain(VERSIONS.iter().copied().map(Some)) {
@@ -284,10 +280,10 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 		.expect("resolve timeout")
 		.expect("broadcast resolves")
 		.unwrap();
-	// The live edge is at 9 ms, so a 2 ms lag joins at group 7.
+	// Group 9, past the end, still ages the join: 7 superseded 6 two milliseconds before it.
 	let join = Range::from(moq_net::track::Start::Live {
-		min: Some(Duration::from_millis(2)),
-		max: Some(FOREVER),
+		min: None,
+		max: Some(Duration::from_millis(2)),
 	})
 	.with_end(8);
 	let subscription = Subscription::default()
@@ -325,12 +321,12 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 	let ordered = |append| Read {
 		append,
 		ordered: true,
-		min: None,
+		live: None,
 	};
 	let arrival = |append| Read {
 		append,
 		ordered: false,
-		min: None,
+		live: None,
 	};
 	let lite07 = Some("moq-lite-07");
 	for (version, how, ended) in [
@@ -353,6 +349,59 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 			"{label:?}"
 		);
 	}
+}
+
+/// A viewer at the reserved group key gets no group, yet a relay with no other viewer still
+/// follows the live edge for it, so it learns of the track's end.
+#[kio::test]
+async fn a_relay_follows_the_edge_for_a_viewer_at_the_reserved_key() {
+	let publisher = produce_origin(1);
+	let relay = produce_origin(2);
+	let viewer = produce_origin(3);
+	let broadcast = publisher
+		.route("room", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let track = broadcast
+		.broadcast()
+		.create_track(
+			"data",
+			Info::default().with_timescale(Timescale::MILLI).with_max_age(FOREVER),
+		)
+		.unwrap();
+	let append = |key| {
+		let group = track.append_group(Frame::new(millis(key), &b"x"[..])).unwrap();
+		group.finish().unwrap();
+	};
+	append(0);
+	broadcast.announce().unwrap();
+	let version = "moq-lite-07".parse::<Version>().unwrap();
+	let _up = peer(version, &publisher, &relay).await;
+	let _down = peer(version, &relay, &viewer).await;
+	let remote = viewer
+		.consume()
+		.follow("room", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let mut read = remote
+		.track("data")
+		.unwrap()
+		.subscribe(Subscription::default().with_ranges([range(Some(u64::MAX), None)]))
+		.await
+		.unwrap();
+	assert!(
+		kio::clock::timeout(TIMEOUT, read.recv_group()).await.is_err(),
+		"open while the track is"
+	);
+	append(1000);
+	let _finished = track.finish().unwrap();
+	let end = kio::clock::timeout(TIMEOUT, read.recv_group())
+		.await
+		.expect("the track's end arrives")
+		.unwrap();
+	assert!(end.is_none());
 }
 
 /// A bounded read in a pause learns the preceding End even beside a later live join.

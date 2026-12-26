@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
 import { Duration, Wall } from "@moq/clock";
 import { Signal } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { Grant } from "./auth.ts";
 import { Cursor, GrantView, Tally } from "./auth_tally.ts";
 import { Prefix, Prefixes } from "./prefix.ts";
 
 // Nested, sibling, look-alike (`ab` beside `a`), and escaped (`b\/c` is one segment) prefixes.
 const TEXTS = ["", "a", "a/b", "a/b/c", "a/b!", "a/b\0", "a/c", "ab", "b", "b\\/c", "b\\/c/d", "b/c"];
+// The longest prefix there is, which nothing can extend.
+TEXTS.push(`a/${"b".repeat(4094)}`);
 const prefixes = fc.subarray(TEXTS).map((texts) => new Prefixes(texts.map((text) => Prefix.parse(text))));
 const expires = fc.option(
 	fc.integer({ min: 1, max: 4 }).map((secs) => Wall.UNIX_EPOCH.add(Duration.secs(secs))),
@@ -38,8 +40,8 @@ function same(a: Grant, b: Grant): boolean {
 	return a.publish.equals(b.publish) && a.subscribe.equals(b.subscribe) && expires;
 }
 
-test("a tally's union matches a rebuild, and it reports exactly the replacements that move it", () => {
-	fc.assert(
+test("a tally's union matches a rebuild, and it reports exactly the replacements that move it", async () => {
+	await fc.assert(
 		fc.property(fc.array(fc.tuple(fc.nat({ max: 2 }), grant), { maxLength: 40 }), (steps) => {
 			const tally = new Tally();
 			const slots: (Grant | undefined)[] = [undefined, undefined, undefined];
@@ -56,8 +58,8 @@ test("a tally's union matches a rebuild, and it reports exactly the replacements
 	);
 });
 
-test("a stalled cursor reports the exact losses and gains including across evictions", () => {
-	fc.assert(
+test("a stalled cursor reports the exact losses and gains including across evictions", async () => {
+	await fc.assert(
 		fc.property(
 			fc.array(fc.tuple(fc.nat({ max: 4 }), prefixes, fc.boolean()), { minLength: 1, maxLength: 48 }),
 			(steps) => {
@@ -84,7 +86,7 @@ test("a stalled cursor reports the exact losses and gains including across evict
 	);
 });
 
-test("a plain grant signal can change its prefixes in place", () => {
+test("a plain grant signal can change its prefixes in place", async () => {
 	const source = new Signal({ publish: new Prefixes(), subscribe: new Prefixes() });
 	const cursor = new Cursor();
 	cursor.read(source, "publish");

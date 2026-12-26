@@ -15,28 +15,38 @@
 //! this module: inbound sources are unmapped by [`canonical`], since ICE pairs
 //! candidates by address family, and outbound destinations are mapped back.
 
+use std::sync::LazyLock;
+
 mod agent;
 mod answer;
+mod lite;
+mod sources;
+#[cfg(test)]
+pub(crate) use sources::MAX_CANDIDATES;
 mod wire;
+#[cfg(feature = "test-support")]
+pub(crate) use wire::Receive;
+
+/// Keeps suppression from outliving its scope: tracing decides once whether anything wants a
+/// callsite, and asks only the current dispatcher while no second one is registered, so one first
+/// reached under suppression would never log for the sessions that want it.
+static SECOND: LazyLock<tracing::Dispatch> =
+	LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
 
 /// str0m 0.26 debug-logs raw events with their entire plaintext payload before
 /// returning them. Scope suppression to the synchronous poll, including the
 /// second poll used to pair an encrypted transmit with its raw event.
 pub(crate) fn poll_output(rtc: &mut str0m::Rtc, raw_packets: bool) -> Result<str0m::Output, str0m::RtcError> {
 	if raw_packets {
+		LazyLock::force(&SECOND);
 		tracing::dispatcher::with_default(&tracing::Dispatch::none(), || rtc.poll_output())
 	} else {
 		rtc.poll_output()
 	}
 }
 
-#[cfg(test)]
-pub(crate) use agent::Driver;
 pub(crate) use agent::{Agent, Error, SocketError, canonical};
-pub(crate) use wire::{INBOX, Inbound, Packet, Sender, Socket, reader};
-
-/// Only answers to connectivity checks can belong to a pending claimant.
-/// A Binding Indication is a keepalive for the current address holder.
-pub(crate) fn binding_response(message: &str0m::ice::StunMessage<'_>) -> bool {
-	message.is_successful_binding_response() || message.is_failed_binding_response()
-}
+pub(crate) use answer::Answer;
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) use answer::ffmpeg_reply;
+pub(crate) use wire::{INBOX, Inbound, Link, Packet, Pin, Sender, Socket, Transmit, reader};

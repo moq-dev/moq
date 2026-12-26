@@ -80,6 +80,10 @@ extension Json {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// Read side of a JSON snapshot track (lossy latest-value). Iterating yields each state in
@@ -95,9 +99,9 @@ extension Json {
         /// The consumer owns its subscription, at `priority` (higher first) and `delay`; a read
         /// waits for it to resolve and throws if it cannot.
         ///
-        /// `delay` is the reader's playout delay behind the live edge in seconds, the
-        /// subscription's `delay.min` and `delay.max`. Zero skips a snapshot the moment a newer
-        /// one arrives. A reader that holds each snapshot until media reaches its timestamp sets
+        /// `delay` is the reader's playout delay behind the live edge in seconds: where it starts,
+        /// and how long the subscription keeps a superseded snapshot. Zero skips a snapshot the
+        /// moment a newer one arrives. A reader that holds each snapshot until media reaches its timestamp sets
         /// its delay, so a superseded snapshot it may still need stays deliverable that long and
         /// `next()` yields it.
         public init(broadcast: BroadcastConsumer, name: String, priority: Int8 = 0, delay: TimeInterval = 0) throws {
@@ -160,6 +164,10 @@ extension Json {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// Read side of a JSON stream track (lossless append-log). Iterating yields every record in
@@ -246,6 +254,10 @@ extension Json {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// One change to a window, as a `WindowConsumer` sees it. Ranges are absolute record indices.

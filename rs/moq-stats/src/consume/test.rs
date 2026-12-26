@@ -157,7 +157,7 @@ async fn every_track_round_trips() {
 		.bucket(moq_net::Path::from_static("missing"))
 		.expect("follow a bucket");
 	assert!(
-		futures::FutureExt::now_or_never(missing.next()).is_none(),
+		futures_util::FutureExt::now_or_never(missing.next()).is_none(),
 		"an unlisted bucket waits to be listed"
 	);
 	let tier = &frame.tiers[""];
@@ -170,7 +170,7 @@ async fn every_track_round_trips() {
 		.presence(moq_net::Path::from_static("acme"))
 		.expect("subscribe presence");
 	let mut next = std::pin::pin!(presence.next());
-	assert!(futures::poll!(next.as_mut()).is_pending());
+	assert!(futures_util::poll!(next.as_mut()).is_pending());
 	drive_tick().await;
 	let frame = next.await.expect("read").expect("frame");
 	assert_eq!(frame.get("").expect("default tier").active(), 1);
@@ -180,7 +180,7 @@ async fn every_track_round_trips() {
 		.prefix(moq_net::Path::from_static("foo"))
 		.expect("subscribe prefix");
 	let mut next = std::pin::pin!(prefix.next());
-	assert!(futures::poll!(next.as_mut()).is_pending());
+	assert!(futures_util::poll!(next.as_mut()).is_pending());
 	drive_tick().await;
 	let frame = next.await.expect("read").expect("frame");
 	let tier = frame.get("").expect("default tier");
@@ -212,7 +212,7 @@ async fn bucket_drains_active_run_before_switch_and_listing_error() {
 	skipped
 		.update(&serde_json::json!({"epoch":"two"}), Timestamp::unscaled(0))
 		.unwrap();
-	assert!(futures::FutureExt::now_or_never(bucket.next()).is_none());
+	assert!(futures_util::FutureExt::now_or_never(bucket.next()).is_none());
 	drop(skipped.finish().unwrap());
 	let mut live = publish("three");
 	live.update(&serde_json::json!({"epoch":"three"}), Timestamp::unscaled(0))
@@ -245,4 +245,42 @@ async fn bucket_drains_active_run_before_switch_and_listing_error() {
 		Err(crate::Error::Net(moq_net::Error::Closed))
 	));
 	assert!(bucket.next().await.unwrap().is_none());
+}
+
+/// An outcome reader starts at the latest group, never those published before it, and then keeps
+/// every later one however far it falls behind.
+#[tokio::test(start_paused = true)]
+async fn outcomes_start_at_the_latest_group_and_skip_none_after() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("acme/outcomes.json", timed().with_max_age(None))
+		.unwrap();
+	let publish = |at: u64| {
+		let record = serde_json::json!({"type": "refused", "at": at, "reason": "forbidden", "endpoint": null});
+		let payload = moq_json::stream::Encoder::new(Default::default())
+			.encode(&record)
+			.unwrap();
+		let group = track
+			.append_group(Frame::new(Timestamp::from_millis(at).unwrap(), payload))
+			.unwrap();
+		group.finish().unwrap();
+	};
+	let at = |record| match record {
+		Some(crate::Outcome::Refused { at, .. }) => at,
+		record => panic!("expected a refusal: {record:?}"),
+	};
+	for retained in [0, 1000, 2000] {
+		publish(retained);
+	}
+	let mut reader = Consumer::new(broadcast.consume())
+		.outcomes(Path::from_static("acme"))
+		.unwrap();
+	assert_eq!(at(reader.next().await.unwrap()), 2000);
+	let later = [3000, 4000, 5000, 60_000];
+	for key in later {
+		publish(key);
+	}
+	for key in later {
+		assert_eq!(at(reader.next().await.unwrap()), key);
+	}
 }

@@ -1,6 +1,7 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Producer as Broadcast } from "./broadcast.ts";
-import { StreamCode } from "./error.ts";
+import { StreamCode, type StreamError } from "./error.ts";
 import { randomHop } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
@@ -22,6 +23,7 @@ const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 const path = Path.from("room/video");
 
 test.each(["lite", "ietf", "track"] as const)("%s cancellation withdraws unanswered origin requests", async (kind) => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair();
 	const origin = new Producer();
 	const dynamic = origin.claim(Path.from("room"));
@@ -96,6 +98,7 @@ test.each(["lite", "ietf", "track"] as const)("%s cancellation withdraws unanswe
 });
 
 test("a cancelled lite subscribe leaves the held request unwanted", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair();
 	const origin = new Producer();
 	const claim = origin.claim(Path.from("room"));
@@ -385,12 +388,54 @@ test("a newly published local broadcast takes over pending wire demand", async (
 	origin.close();
 });
 
+// A peer's request misses for good only beneath the broadcast it asked: with no route covering the
+// path, or another identity serving it, the peer resolves the path anew. Mirrors the Rust
+// `a_peer_miss_is_not_found_only_beneath_its_own_broadcast`.
+test("a wire miss is NotFound only beneath its own broadcast", async () => {
+	const origin = new Producer();
+	const nested = Path.from("cam.hang/transcode.hang");
+	const miss = (at: Path.Valid, identity?: Identity.Valid) =>
+		wireOf(origin.consume())
+			.demand(at, identity)
+			.then(
+				() => undefined,
+				(err) => (err as StreamError).code,
+			);
+	expect(await miss(nested)).toBe(StreamCode.Unroutable);
+	const source = origin.route(Path.from("cam.hang"));
+	expect(await miss(nested)).toBe(StreamCode.NotFound);
+	expect(await miss(nested, source.identity)).toBe(StreamCode.NotFound);
+	expect(await miss(nested, Identity.random())).toBe(StreamCode.Unroutable);
+	expect(await miss(Path.from("other.hang"))).toBe(StreamCode.Unroutable);
+	const taken = origin.route(nested);
+	expect(await miss(nested)).toBeUndefined();
+	expect(await miss(nested, source.identity)).toBe(StreamCode.Unroutable);
+	taken.close();
+	expect(await miss(nested, source.identity)).toBe(StreamCode.NotFound);
+
+	// A received route serves no peer, but one nearer the path is what the peer should ask.
+	const received = wireOf(origin).receive(nested, { cost: 1n, identity: Identity.random() });
+	expect(await miss(nested, source.identity)).toBe(StreamCode.Unroutable);
+	received.close();
+	const sibling = wireOf(origin).receive(Path.from("cam.hang"), { cost: 1n, identity: Identity.random() });
+	expect(await miss(nested, source.identity)).toBe(StreamCode.NotFound);
+	sibling.close();
+
+	// The exact limit is local: the peer is told a claim on everything beneath the broadcast.
+	const exact = origin.scopeExact(Path.empty(), [Path.from("mic.hang")]).route(Path.from("mic.hang"));
+	expect(await miss(Path.from("mic.hang/a"), exact.identity)).toBe(StreamCode.NotFound);
+	expect(await miss(Path.from("mic.hang/a"))).toBe(StreamCode.NotFound);
+	origin.close();
+});
+
 test("an unpinned wire request released by a job waits for a new subscription", async () => {
 	const origin = new Producer();
 	const claim = origin.claim(Path.from("room"));
-	const pending = wireOf(origin.consume()).demand(path);
+	const pending = wireOf(origin.consume())
+		.demand(path)
+		.catch((err: unknown) => err);
 	const job = (await claim.requested().next()).value.route();
-	expect(await pending).toBeUndefined();
+	expect(await pending).toMatchObject({ code: StreamCode.Unroutable });
 	job.close();
 	origin.close();
 });

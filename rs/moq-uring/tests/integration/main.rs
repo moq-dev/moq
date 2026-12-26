@@ -7,12 +7,20 @@
 //!
 //! moq-uring is Linux-only, so off Linux the binary builds to nothing rather
 //! than compiling io_uring code.
-
 #![cfg(target_os = "linux")]
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
+#[cfg(feature = "quic")]
+#[macro_use]
+#[path = "../../../moq-tokio/tests/contract/mod.rs"]
+mod contract;
+
+mod backends;
 mod congestion;
-mod credit;
-mod echo;
+mod demux;
 mod ecn;
 mod endpoint;
 mod identity;

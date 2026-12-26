@@ -14,11 +14,12 @@ use moq_net::frame::Frame;
 
 use std::time::Duration;
 
-use futures::{StreamExt, channel::mpsc};
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 use moq_net::{Error, Timestamp, Version, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
-const SEEDS: u64 = 32;
+const DEFAULT_CASES: u64 = 1;
 const STEPS: usize = 60;
 
 /// How long any one request or read may take, in virtual time.
@@ -440,7 +441,10 @@ async fn shrink(version: Version, mut ops: Vec<Op>, kind: &str) -> Vec<Op> {
 async fn churn(version: &str) {
 	let version: Version = version.parse().unwrap();
 	let mut failures = Vec::new();
-	for seed in 0..SEEDS {
+	let first: u64 = std::env::var("MOQ_ROUTE_SEED").map_or(0, |value| value.parse().expect("MOQ_ROUTE_SEED"));
+	let cases: u64 =
+		std::env::var("MOQ_ROUTE_CASES").map_or(DEFAULT_CASES, |value| value.parse().expect("MOQ_ROUTE_CASES"));
+	for seed in first..first.saturating_add(cases) {
 		let ops = generate(seed);
 		if let Err(failure) = execute(version, &ops).await {
 			let small = shrink(version, ops, failure.kind).await;

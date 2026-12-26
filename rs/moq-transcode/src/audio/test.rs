@@ -93,11 +93,14 @@ async fn stalled_fetch_releases_audio_permit() {
 	let limit = tokio::sync::Semaphore::new(1);
 	let (mut serving, reader) = crate::testing::open_fetch(&rung, &track, &fills, &limit).await;
 	clock.advance(rung::GROUP_STALL * 2).unwrap();
-	assert!(futures::poll!(&mut serving).is_pending());
+	assert!(futures_util::poll!(&mut serving).is_pending());
 	drop(reader);
-	assert!(futures::poll!(&mut serving).is_pending());
+	assert!(futures_util::poll!(&mut serving).is_pending());
 	clock.advance(rung::GROUP_STALL).unwrap();
-	assert!(matches!(futures::poll!(&mut serving), std::task::Poll::Ready(Ok(()))));
+	assert!(matches!(
+		futures_util::poll!(&mut serving),
+		std::task::Poll::Ready(Ok(()))
+	));
 	assert_eq!(limit.available_permits(), 1);
 }
 

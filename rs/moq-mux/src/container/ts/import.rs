@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use mpeg2ts::es::StreamType;
 use mpeg2ts::ts::{Pid, TsPacket};
@@ -104,8 +105,8 @@ mod video;
 /// in force.
 ///
 /// With the `mpegts` catalog extension, the catalog goes out with the first media and gains
-/// `mpegts.muxRate` as an update once a two-second PCR window measures a constant rate, which
-/// a variable-rate source never does. An export that pads waits for that update. A restarted
+/// `mpegts.muxRate` as an update once a two-second PCR window measures the source: its constant
+/// rate, or zero for a variable-rate one. An export is unpadded until that update. A restarted
 /// import's catalog carries its predecessor's measurement of the same multiplex
 /// ([`Republish`](super::Republish)), which the measurement then refines as usual.
 ///
@@ -127,7 +128,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	/// Whether the current PMT declares a media stream that can anchor the program clock.
 	media_clock: bool,
-	/// Whether video paces the audio bursts, fixed by the PMT.
+	/// Whether the program carries video, which times its service information, fixed by the PMT.
 	has_video: bool,
 
 	/// The program's timestamp base: the first media PTS, or a data-only PCR, anchors it; every PTS shifts by
@@ -446,8 +447,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// A reservation for one of this program's streams, which the program's timebase shifts.
+	///
+	/// One added mid-stream starts where the program is, unless its first frame says otherwise.
 	fn reserve(&self) -> crate::catalog::Reserved<E> {
-		self.catalog.reserve()
+		let reserved = self.catalog.reserve();
+		match self.last_pts {
+			Some(at) => reserved.starting(at),
+			None => reserved,
+		}
 	}
 
 	/// The video hint for a decoded rendition: this importer's container, nothing else.
@@ -607,7 +614,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			next.offset = pending.offset;
 			next.continuation = true;
 			next.data_len = pending.data_len.map(|len| len - pending.data.len());
+			next.pes_len = pending.pes_len.or(pending.data_len);
+			let pes_len = next.pes_len;
 			let mut piece = std::mem::replace(pending, next);
+			piece.pes_len = pes_len;
 			// This is a piece of a PES, not a truncated end. The remaining length stays in `next`.
 			piece.data_len = None;
 			self.write_pending(pid, piece)?;
@@ -916,7 +926,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Record the program-level descriptors as the PMT revises them; export re-emits them
 		// verbatim, including the original CUEI.
 		if self.supports_mpegts && self.program_info != pmt.program_info {
-			if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+			if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 				mpegts.program_descriptors = pmt.program_info.clone();
 			}
 			self.program_info = pmt.program_info.clone();
@@ -1154,13 +1164,26 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Some(StreamType::Mpeg2PacketizedData) if registered(descriptors, b"Opus") => {
 				match opus_config(descriptors) {
 					Ok(config) => {
-						let track = self
-							.broadcast
-							.unique_track(".opus", self.catalog.track_info(hang::catalog::PRIORITY.audio));
 						let mut config: hang::catalog::AudioConfig = config.into();
 						rendition.apply(&mut config);
+						let phase = match self.last_pts {
+							// Added mid-stream: wait for its first PES so the listing is stamped at
+							// the audio's own PTS rather than video's ahead of it.
+							Some(_) => OpusPhase::Pending {
+								broadcast: self.broadcast.clone(),
+								config,
+								reserved: self.reserve(),
+							},
+							None => {
+								let track = self
+									.broadcast
+									.unique_track(".opus", self.catalog.track_info(hang::catalog::PRIORITY.audio));
+								OpusPhase::Live(opus::Import::new(track, self.reserve(), config)?)
+							}
+						};
 						Stream::Opus(Box::new(OpusStream {
-							import: opus::Import::new(track, self.reserve(), config)?,
+							phase,
+							declared: false,
 							last: None,
 							group: AudioGroup::default(),
 						}))
@@ -1250,7 +1273,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			tail: Vec::new(),
 			tail_pts: None,
 			tail_pes: PesStarts::default(),
-			burst: std::time::Duration::ZERO,
 			last: None,
 			group: AudioGroup::default(),
 		})
@@ -1452,13 +1474,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			None => (None, Offset::default()),
 		};
-		if is_video {
-			for stream in self.streams.values_mut() {
-				if let Stream::Aac(audio) = stream {
-					audio.burst = std::time::Duration::ZERO;
-				}
-			}
-		}
 		// Service-information snapshots follow the program's presentation time: its video,
 		// or its audio when it has none.
 		if pts.is_some() && (is_video || !self.has_video) {
@@ -1503,6 +1518,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			dts: pes.dts,
 			data: Vec::with_capacity(header.len() + data.len()),
 			data_len,
+			pes_len: None,
 			span,
 			continuation: false,
 		};
@@ -1548,7 +1564,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		{
 			// Video names no format it refuses.
 			let _record = self.catalog.reserve();
-			let units = stream.write(pending, false)?.units;
+			let units = stream.write(pending)?.units;
 			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
 			self.record_media_track(pid)?;
@@ -1574,7 +1590,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	fn write_pending(&mut self, pid: Pid, pending: Pending) -> Result<()> {
-		let batched = self.has_video;
 		let Some(stream) = self.streams.get_mut(&pid) else {
 			return Ok(());
 		};
@@ -1586,10 +1601,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Configuring lazy audio releases its own reservation inside write. Keep the first
 		// snapshot gated until record_media_track adds the PID and language alongside it.
 		let _record = (self.supports_mpegts
-			&& matches!(stream, Stream::Aac(_) | Stream::Legacy(_))
+			&& matches!(stream, Stream::Aac(_) | Stream::Opus(_) | Stream::Legacy(_))
 			&& !self.recorded_media.contains_key(&pid))
 		.then(|| self.catalog.reserve());
-		let Wrote { units, refused } = stream.write(pending, batched)?;
+		if let Stream::Opus(opus) = stream
+			&& !opus.declared
+		{
+			opus.declare(&pending.data, self.catalog.buffering())?;
+		}
+		let Wrote { units, refused } = stream.write(pending)?;
 		self.published |= units > 0;
 		self.liveness.delivered(pid.as_u16(), units);
 		if let Some(why) = refused {
@@ -1826,7 +1846,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// only when a window sets a new high, ever more rarely.
 	fn record_mux_rate(&mut self) -> Result<()> {
 		let rate = self.mux_rate.published();
-		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 			mpegts.mux_rate = rate;
 		}
 		Ok(())
@@ -1846,9 +1866,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return Ok(());
 		}
 		let descriptors = self.es_descriptors.get(&pid.as_u16()).cloned().unwrap_or_default();
-		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+		let previous = self.recorded_media.get(&pid).cloned();
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 			// A format change moved the PID to a new track, whose entry replaces the ended one's.
-			if let Some(previous) = self.recorded_media.get(&pid) {
+			if let Some(previous) = &previous {
 				mpegts.tracks.remove(previous);
 			}
 			let entry = mpegts
@@ -1865,7 +1886,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Remove the metadata recorded separately for a decoded track. Verbatim streams own theirs.
 	fn remove_media_track(&mut self, pid: Pid) -> Result<()> {
 		if let Some(name) = self.recorded_media.remove(&pid)
-			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
+			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext)
 		{
 			mpegts.tracks.remove(&name);
 		}
@@ -1929,7 +1950,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if !self.supports_mpegts {
 			return Ok(());
 		}
-		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 			let program = mpegts.program.get_or_insert_with(Default::default);
 			program.transport_stream_id = transport_stream_id;
 			program.program_number = entry.program_number;
@@ -1956,10 +1977,30 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(Finished { import: self })
 	}
 
+	/// Finish at the last complete media while cooperatively stopping an import.
+	///
+	/// Complete access units and frames stay published and every track ends cleanly. Unfinished
+	/// PES packets, partial headers, unclosed video access units, unconfirmed audio tails, and
+	/// input held while judging a source step are discarded instead of flushed as final frames.
+	pub fn finish_partial(mut self) -> Result<Finished<E>> {
+		self.finish_partial_in_place()?;
+		Ok(Finished { import: self })
+	}
+
 	/// [`finish`](Self::finish) for an owner that keeps the importer, as
 	/// [`Programs`](super::Programs) keeps each program's. A finish that fails returns the cause to
 	/// every later call; one that succeeded does nothing when called again.
 	pub(super) fn finish_in_place(&mut self) -> Result<()> {
+		self.complete_in_place(false)
+	}
+
+	/// [`finish_partial`](Self::finish_partial) for an owner that keeps the importer, as
+	/// [`Programs`](super::Programs) keeps each program's.
+	pub(super) fn finish_partial_in_place(&mut self) -> Result<()> {
+		self.complete_in_place(true)
+	}
+
+	fn complete_in_place(&mut self, partial: bool) -> Result<()> {
 		match &self.input {
 			crate::container::Input::Open => {}
 			crate::container::Input::Finished => return Ok(()),
@@ -1967,12 +2008,34 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				return Err(err.clone().into());
 			}
 		}
-		let result = self.end();
+		let result = if partial { self.end_partial() } else { self.end() };
 		match &result {
 			Ok(()) => self.input = crate::container::Input::Finished,
 			Err(err) => self.fail(err.clone().into()),
 		}
 		result
+	}
+
+	/// Discard unfinished input and finish every track at the last complete unit.
+	fn end_partial(&mut self) -> Result<()> {
+		self.demux.finish();
+		self.headers.clear();
+		self.pending.clear();
+		self.partial.clear();
+		for stream in self.streams.values_mut() {
+			stream.end();
+		}
+		self.settle_placement()?;
+		self.initial_reservation = None;
+		for stream in self.streams.values_mut() {
+			stream.finish_partial()?;
+		}
+		for section in self.sections.values_mut() {
+			section.held.clear();
+			section.finish()?;
+		}
+		self.si.finish(self.last_pts.unwrap_or(Timestamp::ZERO))?;
+		Ok(())
 	}
 
 	/// Flush the input and finish every track, stopping at the first failure.
@@ -2303,12 +2366,14 @@ struct Pending {
 	/// The timebase's offset, which the PTS shifts by onto the catalog clock.
 	offset: Offset,
 	/// Raw 90 kHz DTS, still wrapped. Present on reordered (B-frame) video; its distance below
-	/// the PTS, modulo the wrap, is the reorder delay published as the catalog jitter.
+	/// the PTS, modulo the wrap, is the reorder delay the track's estimate reports as jitter.
 	dts: Option<u64>,
 	/// The payload, or the whole packet, header included, for a [`PesPacketStream`].
 	data: Vec<u8>,
 	/// Bytes left in a bounded PES, including `data`, else `None` (unbounded video).
 	data_len: Option<usize>,
+	/// The payload length of the bounded PES this is a piece of, `None` for a whole one.
+	pes_len: Option<usize>,
 	/// Where a whole PES sits on the program clock; `None` for every other stream.
 	span: Option<Span>,
 	/// This payload continues the current PES, so audio keeps its next frame timestamp.
@@ -2325,6 +2390,7 @@ impl Pending {
 			dts: None,
 			data: Vec::new(),
 			data_len: None,
+			pes_len: None,
 			span: None,
 			continuation: false,
 		}
@@ -2356,7 +2422,7 @@ fn register_verbatim<E: crate::catalog::hang::CatalogExt>(
 	// published first would be stranded.
 	let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
 
-	let mut guard = catalog.edit()?;
+	let mut guard = catalog.edit_aside()?;
 	let Some(mpegts) = mpegts_mut(&mut guard.ext) else {
 		// supports_mpegts was true when sampled at construction; None here means the
 		// catalog dropped the section since.
@@ -2375,7 +2441,7 @@ fn unregister_verbatim<E: crate::catalog::hang::CatalogExt>(
 	name: &str,
 ) {
 	// A closed catalog has nothing left to unregister from.
-	let Ok(mut catalog) = catalog.edit() else {
+	let Ok(mut catalog) = catalog.edit_aside() else {
 		return;
 	};
 	if let Some(mpegts) = mpegts_mut(&mut catalog.ext) {
@@ -3366,7 +3432,7 @@ enum Stream<E: crate::catalog::hang::CatalogExt = ()> {
 		captions: Box<crate::container::captions::Captions>,
 	},
 	Aac(Box<FramedStream<E, Aac>>),
-	Opus(Box<OpusStream>),
+	Opus(Box<OpusStream<E>>),
 	Legacy(Box<FramedStream<E, Legacy>>),
 	/// A codec we don't decode, carried as whole PES (MPEG-1/2 video, LATM AAC, private PES, ...).
 	PesPacket(Box<PesPacketStream<E>>),
@@ -3392,7 +3458,7 @@ impl From<u64> for Wrote {
 
 impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// Route one reassembled PES.
-	fn write(&mut self, pending: Pending, batched: bool) -> Result<Wrote> {
+	fn write(&mut self, pending: Pending) -> Result<Wrote> {
 		Ok(match self {
 			Stream::H264 {
 				split,
@@ -3412,9 +3478,9 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				assembly.push(pending)?;
 				video::hevc(split, import, captions, assembly, false)?.into()
 			}
-			Stream::Aac(stream) => stream.write(pending, batched)?,
+			Stream::Aac(stream) => stream.write(pending)?,
 			Stream::Opus(stream) => stream.write(pending)?.into(),
-			Stream::Legacy(stream) => stream.write(pending, batched)?,
+			Stream::Legacy(stream) => stream.write(pending)?,
 			// Published once placed: [`Import::release_placed`].
 			Stream::PesPacket(stream) => {
 				stream.hold(pending);
@@ -3585,6 +3651,43 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 		Ok(0)
 	}
 
+	/// Finish the track at the last complete unit, discarding any unclosed tail.
+	fn finish_partial(&mut self) -> Result<()> {
+		match self {
+			Stream::Aac(stream) => stream.finish_partial()?,
+			Stream::Legacy(stream) => stream.finish_partial()?,
+			Stream::H264 {
+				split,
+				assembly,
+				import,
+				captions,
+			} => {
+				*split = Default::default();
+				assembly.finish();
+				captions.end();
+				import.finish_in_place()?;
+			}
+			Stream::H265 {
+				split,
+				assembly,
+				import,
+				captions,
+			} => {
+				*split = Default::default();
+				assembly.finish();
+				captions.end();
+				import.finish_in_place()?;
+			}
+			Stream::Opus(stream) => stream.finish()?,
+			Stream::PesPacket(stream) => {
+				stream.held.clear();
+				stream.finish()?;
+			}
+			Stream::Clock | Stream::Ignored => {}
+		}
+		Ok(())
+	}
+
 	/// Whether the stream's PTS keeps a cadence `PTS_error` grades. Verbatim streams with none
 	/// (SCTE-35, DVB subtitles) are left ungraded rather than watched against an invented one.
 	fn cadenced(&self) -> bool {
@@ -3613,10 +3716,10 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// exists. `None` for verbatim/clock/ignored streams (verbatim self-registers).
 	fn media_track_name(&self) -> Option<String> {
 		match self {
-			Stream::H264 { import, .. } => Some(import.name().to_string()),
-			Stream::H265 { import, .. } => Some(import.name().to_string()),
+			Stream::H264 { import, .. } => Some(import.track().name().to_string()),
+			Stream::H265 { import, .. } => Some(import.track().name().to_string()),
 			Stream::Aac(stream) => stream.import.as_ref().map(|i| i.name().to_string()),
-			Stream::Opus(stream) => Some(stream.import.name().to_string()),
+			Stream::Opus(stream) => stream.name().map(str::to_owned),
 			Stream::Legacy(stream) => stream.import.as_ref().map(|i| i.name().to_string()),
 			Stream::PesPacket(_) | Stream::Clock | Stream::Ignored => None,
 		}
@@ -3965,11 +4068,12 @@ trait Framing {
 	fn changed(&self, header: &Self::Header, frame: &[u8]) -> Result<bool>;
 
 	/// Build the importer from its first whole `frame`, minting its track with `track`, or `None`
-	/// for a frame that can't configure one.
+	/// for a frame that can't configure one. `jitter` is the media its PES carried at once.
 	fn open<E: CatalogExt>(
 		&mut self,
 		header: &Self::Header,
 		frame: &[u8],
+		jitter: Option<Duration>,
 		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<Self::Import>>;
@@ -3995,16 +4099,58 @@ struct Parsed<H> {
 	carriage: legacy::Carriage,
 }
 
+/// The media the frames beginning in a PES last, which its first waited for: a mux sends a PES once
+/// it is whole. `None` for a PES of one unit, which waited for nothing.
+///
+/// `data` holds the PES from `begins` on, and frames are walked from the boundary at `offset`. A
+/// frame the PES cuts short counts too, since its header is there.
+///
+/// Only a piece of a PES `pes_len` long may have arrived, and the catalog never waits for the rest.
+/// The PES is then taken to hold frames as large as the largest here, since a jitter is never lowered
+/// again and a consumer measures what it leaves out.
+fn burst<F: Framing>(
+	codec: &F,
+	data: &[u8],
+	mut offset: usize,
+	begins: usize,
+	pes_len: Option<usize>,
+) -> Option<Duration> {
+	/// The longest the target decoder may buffer a stream's data (ISO 13818-1 2.4.2.6), so the
+	/// longest an audio PES may span.
+	const MAX_SPAN: Duration = Duration::from_secs(1);
+
+	let mut units = 0;
+	let mut span = Duration::ZERO;
+	// The size, units, and duration of the largest frame.
+	let mut largest = (0, 0, Duration::ZERO);
+	while let Some(frame) = data.get(offset..).and_then(|data| codec.parse(data).ok()) {
+		if (offset >= begins || pes_len.is_some()) && frame.carriage == legacy::Carriage::Carried {
+			let nanos = (u128::from(frame.samples) * 1_000_000_000).checked_div(frame.sample_rate.into())?;
+			let duration = Duration::from_nanos(u64::try_from(nanos).ok()?);
+			let held = u32::from(codec.units(&frame.header));
+			units += held;
+			span += duration;
+			largest = largest.max((frame.len, held, duration));
+		}
+		// A frame of no length would never end the walk.
+		offset += frame.len.max(1);
+	}
+	if let Some(pes_len) = pes_len {
+		let (len, held, duration) = largest;
+		// A PES shorter than its frame carries part of one.
+		let frames = u32::try_from(pes_len.checked_div(len)?).ok()?.max(1);
+		units = frames.saturating_mul(held);
+		span = duration.saturating_mul(frames).min(MAX_SPAN);
+	}
+	(units > 1).then_some(span)
+}
+
 /// The importer a [`FramedStream`] publishes through.
 trait FramedImport: Sized {
 	fn name(&self) -> &str;
 	fn cut(&mut self, end: Option<Timestamp>) -> crate::Result<()>;
 	fn discontinuity(&mut self) -> crate::Result<()>;
 	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()>;
-	/// Record the media duration emitted together, for an importer that paces by it.
-	fn burst(&mut self, _duration: std::time::Duration) -> crate::Result<()> {
-		Ok(())
-	}
 	fn finish(self) -> crate::Result<()>;
 	fn finish_in_place(&mut self) -> crate::Result<()>;
 }
@@ -4021,9 +4167,6 @@ impl FramedImport for aac::Import {
 	}
 	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()> {
 		aac::Import::decode(self, payload, pts)
-	}
-	fn burst(&mut self, duration: std::time::Duration) -> crate::Result<()> {
-		aac::Import::burst(self, duration)
 	}
 	fn finish(self) -> crate::Result<()> {
 		aac::Import::finish(self).map(drop)
@@ -4111,6 +4254,7 @@ impl Framing for Aac {
 		&mut self,
 		header: &adts::Header,
 		frame: &[u8],
+		jitter: Option<Duration>,
 		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<aac::Import>> {
@@ -4131,6 +4275,7 @@ impl Framing for Aac {
 			&mut block,
 		)?;
 		let mut config = aac::config(&asc)?;
+		config.jitter = jitter;
 		rendition.apply(&mut config);
 		let (track, reserved) = track(self.suffix());
 		let import = aac::Import::new(track, reserved, config)?;
@@ -4211,6 +4356,7 @@ impl Framing for Legacy {
 		&mut self,
 		header: &legacy::Header,
 		_frame: &[u8],
+		jitter: Option<Duration>,
 		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<legacy::Import>> {
@@ -4218,6 +4364,7 @@ impl Framing for Legacy {
 		// out-of-band config (TS export self-describes; WebCodecs cannot decode these codecs).
 		let mut config =
 			hang::catalog::AudioConfig::new(self.descriptor.codec.clone(), header.sample_rate, header.channel_count);
+		config.jitter = jitter;
 		rendition.apply(&mut config);
 		let (track, reserved) = track(self.suffix());
 		let import = legacy::Import::new(track, reserved, config)?;
@@ -4257,19 +4404,17 @@ struct FramedStream<E: CatalogExt, F: Framing> {
 	/// Bytes of frames passed over as not the track's (see [`Parsed::carried`]) since the last that
 	/// was. A stream past [`Resync::BUDGET`] of them has nothing this track carries.
 	skipped: usize,
-	/// Completed audio duration since the last video PES, measured independently for each PID.
-	burst: std::time::Duration,
 	/// The PTS of the last frame `import` published: see [`forward`].
 	last: Option<Timestamp>,
 	group: AudioGroup,
 }
 
 impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
-	fn write(&mut self, pending: Pending, batched: bool) -> Result<Wrote> {
+	fn write(&mut self, pending: Pending) -> Result<Wrote> {
 		// The frames a PES completes share a group (see `AudioGroup`), closed once the PES is spent
 		// if the group carries a join, and by an error whatever it holds.
 		let mut group = std::mem::take(&mut self.group);
-		let result = self.split(pending, batched, &mut group);
+		let result = self.split(pending, &mut group);
 		let end = group.close(&result);
 		self.group = group;
 		// A failed cut is a publishing failure, which outranks the split's own error.
@@ -4282,7 +4427,7 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 	/// Publish the frames `pending` completes into the open group, extending `group` to where its
 	/// last frame stops. A frame without a PTS is stamped by the producer, which checks only where
 	/// groups start, so it keeps a group of its own, as every frame once did.
-	fn split(&mut self, pending: Pending, batched: bool, group: &mut AudioGroup) -> Result<Wrote> {
+	fn split(&mut self, pending: Pending, group: &mut AudioGroup) -> Result<Wrote> {
 		let pes_base = on_clock(pending.pts, pending.offset)?;
 
 		// Prepend the partial frame left by the previous PES, if any.
@@ -4314,9 +4459,10 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 
 		// A single PES can carry several frames; split and feed each.
 		let sync = self.codec.sync();
-		let mut burst = std::time::Duration::ZERO;
 		let mut published = 0;
 		let mut offset = 0;
+		// Measured at the frame that configures the importer, once: a refused one tries the next.
+		let mut jitter = None;
 		// Earliest candidate passed over for declaring a frame longer than the buffer holds,
 		// carried only if nothing later in the buffer confirms.
 		let mut fallback = None;
@@ -4519,14 +4665,17 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 					// and carries the catalog's declared media max age onto the track. A track
 					// after a format change reserves anew on the same timebase.
 					let track = |suffix: &'static str| {
-						let reserved = self.reserved.take().unwrap_or_else(|| self.catalog.reserve());
+						let mut reserved = self.reserved.take().unwrap_or_else(|| self.catalog.reserve());
+						if let Some(at) = pts {
+							reserved = reserved.starting(at);
+						}
 						let info = reserved.track_info(hang::catalog::PRIORITY.audio);
 						(self.broadcast.unique_track(suffix, info), reserved)
 					};
-					match self
-						.codec
-						.open(&frame.header, &data[offset..end], &self.rendition, track)?
-					{
+					let jitter =
+						*jitter.get_or_insert_with(|| burst(&self.codec, data, offset, carried, pending.pes_len));
+					let whole = &data[offset..end];
+					match self.codec.open(&frame.header, whole, jitter, &self.rendition, track)? {
 						Some(import) => self.import.insert(import),
 						// Skip the frame, and stop withholding the catalog for this track; it
 						// joins the catalog once a frame configures it.
@@ -4556,9 +4705,6 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 					import.cut(Some(end))?;
 				}
 				import.decode(payload, pts)?;
-				// Count only completed frames; input gaps and unfinished tails are not a media burst.
-				burst +=
-					std::time::Duration::from_nanos((samples * 1_000_000_000).div_ceil(u64::from(frame.sample_rate)));
 				// Advanced per frame rather than `index * constant`: E-AC-3 varies the samples per frame.
 				let start = pts;
 				pts = advance_pts(pts, samples, frame.sample_rate)?;
@@ -4572,15 +4718,6 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 			// Offsets behind the published frame are spent; carrying one would republish it.
 			fallback = None;
 			offset = end;
-		}
-
-		if let Some(import) = &mut self.import {
-			self.burst = if batched || pending.continuation {
-				self.burst + burst
-			} else {
-				burst
-			};
-			import.burst(self.burst)?;
 		}
 
 		// Keep any partial frame (cut mid-frame, or even mid-header) for the next PES,
@@ -4622,7 +4759,6 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 	/// The partial frame will never see its end, and whatever vouched for the next frame
 	/// boundary no longer applies. The open group keeps its end for the caller to close it at.
 	fn desync(&mut self) {
-		self.burst = std::time::Duration::ZERO;
 		self.tail.clear();
 		self.tail_pts = None;
 		self.tail_pes = PesStarts::default();
@@ -4640,7 +4776,7 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 		if !self.tail.is_empty() && self.import.is_some() {
 			self.resync.drain();
 			// No PTS to translate, so no mapping needed. Nothing follows to refuse.
-			drained = self.write(Pending::empty(), true)?.units;
+			drained = self.write(Pending::empty())?.units;
 		}
 		// A partial frame at end of stream isn't emissible; drop it, but leave a trace for
 		// diagnosing truncated captures.
@@ -4664,23 +4800,112 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 		}
 		Ok(drained)
 	}
+
+	/// Finish the track without draining any unconfirmed tail bytes.
+	fn finish_partial(&mut self) -> Result<()> {
+		self.tail.clear();
+		self.tail_pts = None;
+		self.tail_pes = PesStarts::default();
+		if self.import.is_none() {
+			self.reserved.take();
+		}
+		self.close_group()?;
+		if let Some(import) = &mut self.import {
+			import.finish_in_place()?;
+		}
+		Ok(())
+	}
 }
 
 /// One Opus elementary stream. The channels come from the PMT descriptors and the rate
-/// is always 48 kHz, so (unlike AAC) the importer is built up front. A PES carries one or
+/// is always 48 kHz, so the initial PMT builds the importer up front; one added mid-stream
+/// waits for its first PES to stamp the listing at the audio's own PTS. A PES carries one or
 /// more Opus packets, each prefixed by the Opus-in-TS control header.
-struct OpusStream {
-	import: opus::Import,
+struct OpusStream<E: CatalogExt> {
+	phase: OpusPhase<E>,
+	/// Whether the first PES had its chance to declare the burst.
+	declared: bool,
 	/// The PTS of the last packet `import` published: see [`forward`].
 	last: Option<Timestamp>,
 	group: AudioGroup,
 }
 
-impl OpusStream {
+#[expect(
+	clippy::large_enum_variant,
+	reason = "OpusStream is already boxed inside Stream::Opus"
+)]
+enum OpusPhase<E: CatalogExt> {
+	/// Added mid-stream; waits for its first PES to stamp the listing at its own PTS.
+	Pending {
+		broadcast: moq_net::broadcast::Producer,
+		config: hang::catalog::AudioConfig,
+		reserved: crate::catalog::Reserved<E>,
+	},
+	Live(opus::Import),
+	/// Finished or failed to open.
+	Ended,
+}
+
+impl<E: CatalogExt> OpusStream<E> {
+	fn name(&self) -> Option<&str> {
+		match &self.phase {
+			OpusPhase::Live(import) => Some(import.name()),
+			OpusPhase::Pending { .. } | OpusPhase::Ended => None,
+		}
+	}
+
+	/// Declare the packets the first PES holds as the track's burst, as [`burst`] does for
+	/// self-framed audio, if the catalog is still `unpublished`. The descriptors list the track
+	/// before any PES, and that catalog is never held back for one.
+	fn declare(&mut self, data: &[u8], unpublished: bool) -> Result<()> {
+		if std::mem::replace(&mut self.declared, true) || !unpublished {
+			return Ok(());
+		}
+		let OpusPhase::Live(import) = &mut self.phase else {
+			return Ok(());
+		};
+		let packets = opus_packets(data)?;
+		if packets.len() > 1 {
+			let samples: u64 = packets
+				.into_iter()
+				.filter_map(opus::packet_samples)
+				.map(u64::from)
+				.sum();
+			import.raise_jitter(Duration::from_nanos(samples * 1_000_000_000 / 48_000))?;
+		}
+		Ok(())
+	}
+
 	fn write(&mut self, pending: Pending) -> Result<u64> {
 		let base = on_clock(pending.pts, pending.offset)?;
 
 		let packets = opus_packets(&pending.data)?;
+		if packets.is_empty() {
+			return Ok(0);
+		}
+		let import = match &mut self.phase {
+			OpusPhase::Live(import) => import,
+			OpusPhase::Pending { .. } => {
+				let OpusPhase::Pending {
+					broadcast,
+					config,
+					mut reserved,
+				} = std::mem::replace(&mut self.phase, OpusPhase::Ended)
+				else {
+					unreachable!()
+				};
+				if let Some(at) = base {
+					reserved = reserved.starting(at);
+				}
+				let track = broadcast.unique_track(".opus", reserved.track_info(hang::catalog::PRIORITY.audio));
+				self.phase = OpusPhase::Live(opus::Import::new(track, reserved, config)?);
+				let OpusPhase::Live(import) = &mut self.phase else {
+					unreachable!()
+				};
+				import
+			}
+			OpusPhase::Ended => return Ok(0),
+		};
 		let mut published = 0;
 		// 48 kHz samples elapsed since this PES's PTS, advancing each packet after the first.
 		let mut elapsed: u64 = 0;
@@ -4695,27 +4920,29 @@ impl OpusStream {
 			if pts.is_none()
 				&& let Some(end) = self.group.take()
 			{
-				self.import.cut(Some(end))?;
+				import.cut(Some(end))?;
 			}
-			self.import.decode(packet, pts)?;
+			import.decode(packet, pts)?;
 			published += 1;
 			match pts.zip(advance_pts(base, elapsed, 48_000)?) {
 				Some((start, end)) => self.group.extend(start, end),
-				None => self.import.cut(None)?,
+				None => import.cut(None)?,
 			}
 		}
 		// Grouped as `FramedStream::write` does. A failed decode ends the import, so there is no open
 		// group to close on that path.
 		if let Some(end) = self.group.fill() {
-			self.import.cut(Some(end))?;
+			import.cut(Some(end))?;
 		}
 		Ok(published)
 	}
 
 	/// Close the open group where its last packet stops.
 	fn close_group(&mut self) -> Result<()> {
-		if let Some(end) = self.group.take() {
-			self.import.cut(Some(end))?;
+		if let Some(end) = self.group.take()
+			&& let OpusPhase::Live(import) = &mut self.phase
+		{
+			import.cut(Some(end))?;
 		}
 		Ok(())
 	}
@@ -4723,8 +4950,8 @@ impl OpusStream {
 	fn discontinuity(&mut self, published: bool) -> Result<()> {
 		// The open group ends where its last packet does, not where the next clock picks up.
 		self.close_group()?;
-		if published {
-			self.import.discontinuity()?;
+		if published && let OpusPhase::Live(import) = &mut self.phase {
+			import.discontinuity()?;
 		}
 		Ok(())
 	}
@@ -4732,7 +4959,12 @@ impl OpusStream {
 	fn finish(&mut self) -> Result<()> {
 		// The last group ends where its last packet does, rather than at an end estimated from cadence.
 		self.close_group()?;
-		Ok(self.import.finish_in_place()?)
+		match &mut self.phase {
+			OpusPhase::Live(import) => import.finish_in_place()?,
+			OpusPhase::Pending { .. } => self.phase = OpusPhase::Ended,
+			OpusPhase::Ended => {}
+		}
+		Ok(())
 	}
 }
 
@@ -6208,130 +6440,6 @@ pub(super) mod test {
 		p
 	}
 
-	#[test]
-	fn aac_jitter_accumulates_adjacent_pes_per_pid() {
-		let _clock = crate::clock::mock();
-		const AUDIO: u16 = 0x60;
-		const VIDEO: u16 = 0x61;
-		const OTHER: u16 = 0x62;
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import
-			.decode_at(
-				&synth_pmt(
-					&[
-						(StreamType::AdtsAac, AUDIO),
-						(StreamType::Mpeg2Video, VIDEO),
-						(StreamType::AdtsAac, OTHER),
-					],
-					false,
-				),
-				None,
-			)
-			.unwrap();
-		let mut frame = super::adts::write_header(2, 44_100, 2, 8).unwrap().to_vec();
-		frame.extend_from_slice(&[0; 8]);
-		for i in 0..4 {
-			import
-				.decode_at(
-					&audio_pes_packet(AUDIO, i, 90_000 + u64::from(i) * 4180, &frame.repeat(2)),
-					None,
-				)
-				.unwrap();
-		}
-		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
-		let jitter = catalog.snapshot().audio.renditions[&name].jitter.unwrap();
-		import
-			.decode_at(&audio_pes_packet(OTHER, 0, 900_000, &frame.repeat(2)), None)
-			.unwrap();
-		let snapshot = catalog.snapshot();
-		let other = snapshot
-			.audio
-			.renditions
-			.iter()
-			.find(|(key, _)| *key != &name)
-			.unwrap()
-			.1;
-		assert_eq!(other.jitter.unwrap().as_nanos().div_ceil(1_000_000), 47);
-		assert_eq!(jitter.as_nanos().div_ceil(1_000_000), 186);
-		import.decode_at(&pes_packet(VIDEO, 110_000), None).unwrap();
-		import
-			.decode_at(&audio_pes_packet(AUDIO, 4, 110_000, &frame.repeat(2)), None)
-			.unwrap();
-		assert_eq!(catalog.snapshot().audio.renditions[&name].jitter, Some(jitter));
-	}
-
-	#[test]
-	fn aac_pes_jitter_survives_bitrate_updates() {
-		let _clock = crate::clock::mock();
-		const PID: u16 = 0x60;
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import
-			.decode_at(&synth_pmt(&[(StreamType::AdtsAac, PID)], false), None)
-			.unwrap();
-		let mut frame = super::adts::write_header(2, 44_100, 2, 8).unwrap().to_vec();
-		frame.extend_from_slice(&[0; 8]);
-		import
-			.decode_at(&audio_pes_packet(PID, 0, 90_000, &frame.repeat(7)), None)
-			.unwrap();
-		let initial = catalog
-			.snapshot()
-			.audio
-			.renditions
-			.values()
-			.next()
-			.unwrap()
-			.jitter
-			.unwrap();
-		assert_eq!(
-			initial.as_nanos().div_ceil(1_000_000),
-			163,
-			"a seven-frame PES is one burst"
-		);
-		for i in 0..60 {
-			let pts = 90_000 + (7 + i) * 1024 * 90_000 / 44_100;
-			import
-				.decode_at(&audio_pes_packet(PID, ((i + 1) % 16) as u8, pts, &frame), None)
-				.unwrap();
-		}
-		let _finished = import.finish().unwrap();
-		let snapshot = catalog.snapshot();
-		let config = snapshot.audio.renditions.values().next().unwrap();
-		assert!(config.bitrate.is_some(), "exercise a bitrate refinement");
-		assert_eq!(config.jitter, Some(initial));
-	}
-
-	#[test]
-	fn aac_pes_jitter_counts_completed_split_frames() {
-		let _clock = crate::clock::mock();
-		const PID: u16 = 0x60;
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import
-			.decode_at(&synth_pmt(&[(StreamType::AdtsAac, PID)], false), None)
-			.unwrap();
-		let mut frame = super::adts::write_header(2, 44_100, 2, 8).unwrap().to_vec();
-		frame.extend_from_slice(&[0; 8]);
-		let mut first = frame.repeat(2);
-		first.extend_from_slice(&frame[..10]);
-		import
-			.decode_at(&audio_pes_packet(PID, 0, 90_000, &first), None)
-			.unwrap();
-		let mut second = frame[10..].to_vec();
-		second.extend_from_slice(&frame.repeat(6));
-		// A timestamp jump must not turn time spent waiting for input into publisher jitter.
-		import
-			.decode_at(&audio_pes_packet(PID, 1, 900_000, &second), None)
-			.unwrap();
-		let snapshot = catalog.snapshot();
-		let jitter = snapshot.audio.renditions.values().next().unwrap().jitter.unwrap();
-		assert_eq!(jitter.as_nanos().div_ceil(1_000_000), 163);
-	}
-
 	/// Open a bounded audio PES whose declared payload is longer than this packet carries.
 	fn audio_pes_open(pid: u16, cc: u8, pts: u64, declared: usize, payload: &[u8]) -> Vec<u8> {
 		assert!(payload.len() < declared, "the test PES must remain open");
@@ -6379,116 +6487,6 @@ pub(super) mod test {
 		p.extend_from_slice(payload);
 		assert_eq!(p.len(), 188, "continuation packet must fill exactly one TS packet");
 		p
-	}
-
-	/// ffmpeg packs several ADTS frames into one PES, and the importer publishes them as one group
-	/// in a single synchronous pass. The catalog has to describe that burst, not the
-	/// 21 ms frame the estimator sees between writes, and a later bitrate refinement must not walk
-	/// it back to one frame.
-	#[test]
-	fn aac_jitter_is_the_pes_burst_not_one_frame() {
-		let _clock = crate::clock::mock();
-		const AAC_PID: u16 = 0x0060;
-		// 1024 samples at 48 kHz, in 90 kHz ticks.
-		const FRAME: u64 = 1024 * 90_000 / 48_000;
-		const PER_PES: u64 = 7;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let mut bytes = bytes::BytesMut::new();
-		bytes.extend_from_slice(&synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false));
-
-		// Ten PES of seven frames: well over a second of media, so the bitrate window closes and
-		// republishes the rendition at least once.
-		for pes in 0..10u64 {
-			let mut payload = Vec::new();
-			for frame in 0..PER_PES {
-				payload.extend_from_slice(&adts_frame(17, 0xA0 | frame as u8));
-			}
-			bytes.extend_from_slice(&audio_pes_packet(
-				AAC_PID,
-				pes as u8 & 0x0f,
-				pes * PER_PES * FRAME,
-				&payload,
-			));
-		}
-
-		import.decode_at(&bytes, None).unwrap();
-		let _finished = import.finish().unwrap();
-
-		let snap = catalog.snapshot();
-		let aac = snap.audio.renditions.values().next().expect("an AAC rendition");
-		assert!(aac.bitrate.is_some(), "the bitrate window closed at least once");
-
-		let jitter = aac.jitter.expect("AAC publishes a jitter");
-		// One frame is ~21 ms; the burst is six or seven of them (the last frame of a PES waits
-		// for the next one to confirm it).
-		assert!(
-			jitter >= std::time::Duration::from_millis(120),
-			"jitter describes one frame, not the burst: {jitter:?}"
-		);
-		assert!(
-			jitter <= std::time::Duration::from_millis(160),
-			"jitter grew past one burst: {jitter:?}"
-		);
-	}
-
-	// MP2/AC-3 flush like any audio PES but don't consume the jitter hint; if one
-	// anchored the audio run, an AAC PID in the same TS would publish a jitter
-	// inflated by the inter-PID PTS offset.
-	#[test]
-	fn verbatim_audio_does_not_anchor_aac_jitter() {
-		let _clock = crate::clock::mock();
-		const AAC_PID: u16 = 0x0060;
-		const MP2_PID: u16 = 0x0061;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let mut bytes = bytes::BytesMut::new();
-		bytes.extend_from_slice(&synth_pmt(
-			&[(StreamType::AdtsAac, AAC_PID), (StreamType::Mpeg1Audio, MP2_PID)],
-			false,
-		));
-		// A whole MP2 frame (MPEG-1 Layer II, 32 kbps, 48 kHz, stereo = 96 bytes),
-		// 2 s ahead of the AAC PES that follows in the same audio run.
-		// Two frames, in their own PES: a frame is confirmed by the one after it, so a lone
-		// frame on a PID that never establishes sync is not published at all.
-		let mut mp2 = vec![0xFF, 0xFD, 0x14, 0x00];
-		mp2.resize(96, 0xAA);
-		bytes.extend_from_slice(&audio_pes_packet(MP2_PID, 0, 90_000, &mp2));
-		bytes.extend_from_slice(&audio_pes_packet(MP2_PID, 1, 92_160, &mp2));
-
-		// Two ADTS frames: a frame is confirmed by the one after it, so a lone frame is only
-		// published at end of stream, after the jitter accounting for its PES has run.
-		let mut aac = Vec::new();
-		for _ in 0..2 {
-			aac.extend_from_slice(&super::adts::write_header(2, 48_000, 2, 8).unwrap());
-			aac.extend_from_slice(&[0u8; 8]);
-		}
-		bytes.extend_from_slice(&audio_pes_packet(AAC_PID, 0, 270_000, &aac));
-
-		import.decode_at(&bytes, None).unwrap();
-		let _finished = import.finish().unwrap();
-
-		let snap = catalog.snapshot();
-		assert_eq!(snap.audio.renditions.len(), 2, "AAC and MP2 renditions");
-		let aac_rendition = snap
-			.audio
-			.renditions
-			.values()
-			.find(|a| a.codec.to_string().starts_with("mp4a"))
-			.expect("AAC rendition");
-		let jitter = aac_rendition.jitter.expect("AAC publishes a jitter");
-		// Anchored on its own PES: one 1024-sample frame at 48 kHz (~21 ms).
-		// Anchored on the MP2 PES it would be ~2 s.
-		assert!(
-			jitter <= Duration::from_millis(100),
-			"AAC jitter anchored on a foreign PID: {jitter:?}"
-		);
 	}
 
 	/// Read every retained frame of the single audio rendition in `catalog`.
@@ -10675,7 +10673,7 @@ pub(super) mod test {
 		let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)
@@ -10926,7 +10924,7 @@ pub(super) mod test {
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)
@@ -10980,7 +10978,7 @@ pub(super) mod test {
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)
@@ -11033,7 +11031,7 @@ pub(super) mod test {
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)
@@ -11123,8 +11121,8 @@ pub(super) mod test {
 		p
 	}
 
-	/// The catalog goes out with the first media, and a constant-rate source gains its `muxRate` as
-	/// an update once a window measures it; a variable-rate one never does.
+	/// The catalog goes out with the first media and gains its `muxRate` as an update once a window
+	/// measures it, zero for a variable-rate source.
 	#[test]
 	fn first_ts_catalog_gains_the_mux_rate_as_an_update() {
 		let _clock = crate::clock::mock();
@@ -11170,8 +11168,8 @@ pub(super) mod test {
 			}
 			assert_eq!(
 				latest.map(|update| update.value.ext.mpegts.mux_rate),
-				cbr.then_some(Some(3_760_000)),
-				"a window's rate arrives as an update, a variable one publishes nothing"
+				Some(Some(if cbr { 3_760_000 } else { 0 })),
+				"a window's verdict arrives as an update"
 			);
 		}
 	}
@@ -11222,7 +11220,7 @@ pub(super) mod test {
 	}
 
 	/// The catalog follows the clock: a stable multiplex rate is recorded, a source that
-	/// stops holding it clears the record, a fresh stable window records it again, and a
+	/// stops holding it zeroes the record, a fresh stable window records it again, and a
 	/// declared time-base break keeps it.
 	#[test]
 	fn mux_rate_follows_the_clock() {
@@ -11262,9 +11260,9 @@ pub(super) mod test {
 
 		// The stuffing comes and goes: nothing agrees with the record any more. Windows
 		// are 2 s and the feeds are not aligned to them, so allow one straddling window
-		// (which still holds intervals at the old rate) before the next full one clears.
+		// (which still holds intervals at the old rate) before the next full one zeroes it.
 		feed(&mut import, 4, &|i| if (i / 5) % 2 == 0 { 10 } else { 90 });
-		assert_eq!(rate(), None, "an unstable window clears the record");
+		assert_eq!(rate(), Some(0), "an unstable window zeroes the record");
 
 		feed(&mut import, 4, &|_| 99);
 		assert_eq!(rate(), Some(3_760_000), "a fresh stable window records it again");

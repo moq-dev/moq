@@ -228,3 +228,10 @@ async fn a_node_passes_the_refusal_on_when_only_its_upstream_holds_the_winner() 
 	parked.borrow_mut().clear();
 	assert_refused_then_winner(read, &viewer).await;
 }
+
+over_a_link!(
+	a_claim_releasing_once_the_exact_route_reaches_it_ends_the_track,
+	a_node_passes_the_refusal_on_when_only_its_upstream_holds_the_winner,
+	a_relay_passes_the_claims_refusal_on_once_the_exact_route_wins,
+	a_track_the_claim_refused_ends_once_the_exact_route_wins,
+);

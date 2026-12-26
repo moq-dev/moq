@@ -23,6 +23,15 @@
 //! - refollow: the same node stops asking for one prefix and asks for it again. The claims
 //!   axis is expected to grow, since the stream hears its prefix's claims again; the
 //!   prefixes axis no faster than the prefixes held.
+//! - ask, reclaim, outbid, leave: an origin answering one stream that asks for many prefixes,
+//!   each beneath every one of its claims. Swept over the prefixes asked for and the claims.
+//! - ask: the stream asks for every prefix and reads its initial set, one claim per prefix and
+//!   claim: both axes are expected to grow, no faster than what it is told.
+//! - reclaim: one claim changes, which the stream is told at each prefix: the prefixes axis is
+//!   expected to grow, the claims axis is not.
+//! - outbid: another relay's dearer claim of the same broadcast changes, which the stream is told
+//!   nothing of. Neither axis is expected to grow.
+//! - leave: the stream closes. Both axes are expected to grow, no faster than what it was told.
 //!
 //! - drain, repath, follow, reopen, swap, remark: a relay hearing every forwarding node
 //!   behind it from its upstream neighbours, telling one downstream neighbour every route
@@ -90,6 +99,11 @@ fn held_shapes() -> Vec<Shape> {
 /// `(prefixes, claims)` shapes for a node following one origin per prefix.
 fn followed_shapes() -> Vec<Shape> {
 	shapes(&[(16, 1), (1_024, 1), (16, 16), (1_024, 16)], ["p", "c"])
+}
+
+/// `(prefixes, claims)` shapes for one stream asking beneath every claim.
+fn asked_shapes() -> Vec<Shape> {
+	shapes(&[(16, 1), (1_024, 1), (16, 64), (1_024, 64)], ["p", "c"])
 }
 
 /// `(claims, lag)` shapes for a relay hearing a stream that lags another.
@@ -183,8 +197,8 @@ mod routes {
 	use swole::bench;
 
 	use super::{
-		Shape, claims_streams, followed_shapes, held_shapes, lagging_shapes, mesh, node, own, received_shapes,
-		remarked_shapes, routed_shapes, settled,
+		Shape, asked_shapes, claims_streams, followed_shapes, held_shapes, lagging_shapes, mesh, node, own,
+		received_shapes, remarked_shapes, routed_shapes, settled,
 	};
 
 	/// A node whose streams carry how many batches each change sends them.
@@ -267,6 +281,39 @@ mod routes {
 	#[bench(args = followed_shapes(), setup = following)]
 	fn refollow((follower, claims): &mut (fuzz::RouteFollower, usize)) {
 		assert_eq!(follower.refollow(), 2 + 2 * *claims);
+	}
+
+	fn asking(shape: Shape) -> (fuzz::RouteAsker, usize) {
+		(fuzz::RouteAsker::new(shape.b), shape.a)
+	}
+
+	/// The marker, then each prefix's claims and its SYNCED. Returns the asker, so tearing it down
+	/// stays unmeasured.
+	#[bench(args = asked_shapes(), setup = asking)]
+	fn ask((mut asker, prefixes): (fuzz::RouteAsker, usize)) -> (fuzz::RouteAsker, usize) {
+		let told = asker.ask(prefixes);
+		(asker, told)
+	}
+
+	fn asked(shape: Shape) -> (fuzz::RouteAsker, usize) {
+		let mut asker = fuzz::RouteAsker::new(shape.b);
+		assert_eq!(asker.ask(shape.a), 1 + shape.a * (shape.b + 1));
+		(asker, shape.a)
+	}
+
+	#[bench(args = asked_shapes(), setup = asked)]
+	fn reclaim((asker, prefixes): &mut (fuzz::RouteAsker, usize)) {
+		assert_eq!(asker.reclaim(), *prefixes);
+	}
+
+	#[bench(args = asked_shapes(), setup = asked)]
+	fn outbid((asker, _): &mut (fuzz::RouteAsker, usize)) {
+		assert_eq!(asker.outbid(), 0);
+	}
+
+	#[bench(args = asked_shapes(), setup = asked)]
+	fn leave((asker, _): (fuzz::RouteAsker, usize)) {
+		asker.leave()
 	}
 
 	fn draining(shape: Shape) -> RouteMesh {

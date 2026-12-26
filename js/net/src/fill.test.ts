@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Once } from "@moq/signals";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
@@ -11,10 +12,10 @@ import { checkFlight } from "./flight.test-util.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, manual, settlesWithin } from "./mock.ts";
+import { createMockTransportPair, settlesWithin } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
-import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
+import { everyRange, LATEST, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import {
 	type FillGroups,
@@ -25,6 +26,8 @@ import {
 	Producer as TrackProducer,
 } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -91,6 +94,9 @@ function resumed(first: bigint, maxAge: Duration | null = null): { broadcast: Br
 
 // The writes a stub fill track never takes.
 const unwritable = {
+	createHeader: () => {
+		throw new Error("unwritable");
+	},
 	createGroup: () => {
 		throw new Error("unwritable");
 	},
@@ -383,9 +389,7 @@ test("fill: a group a lowered floor asks the feed for is not asked of a fill", a
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));
 	hooks.receiveTrack(track);
-	const live = track.subscribe(
-		withMax({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }], delay: { max: null } }),
-	);
+	const live = track.subscribe({ ranges: [LATEST] });
 	hooks.startTrack(track, { start: 1n });
 	hooks.receiveGroup(track, { start: 1n, offset: 0 }).finish();
 	expect((await live.recvGroup())?.start).toBe(1n);
@@ -735,6 +739,30 @@ test("fill: a released track's history serves a fetch below its cut, and nothing
 	requests.close();
 	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
 	broadcast.close();
+});
+
+// Mirrors the Rust `a_released_track_takes_fills_but_no_other_writes`.
+test("fill: a released track takes fills below its cut but no other writes from its handler", async () => {
+	for (const finished of [false, true]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		if (finished) track.finish();
+		track.close();
+
+		const payload = enc.encode("late");
+		for (const key of [2n, 5n, 6n]) {
+			const timestamp = Timestamp.unscaled(key);
+			expect(() => requests.createGroup({ payload, timestamp })).toThrow("track is closed");
+			expect(() => requests.createFrame({ size: payload.byteLength, timestamp })).toThrow("track is closed");
+		}
+
+		// Nothing refused was cached, so the fetch still asks the handler, whose fill lands.
+		const fills = respond(requests, new Map([[2n, ["old"]]]));
+		expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
+		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+		requests.close();
+		broadcast.close();
+	}
 });
 
 test("fill: an aborted group records nothing, so a fetch of it asks the handler again", async () => {
@@ -1131,9 +1159,7 @@ test("fill: a filled group stays wanted only while a reader will still read it",
 	const { broadcast, track } = resumed(5n);
 	const requests = track.requests();
 	// A live reader already passed every group below the edge.
-	const live = track.subscribe(
-		withMax({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }], delay: { max: null } }),
-	);
+	const live = track.subscribe({ ranges: [LATEST] });
 	expect((await live.ordered().nextGroup())?.start).toBe(5n);
 
 	const reader = track.subscribe(history);
@@ -1845,6 +1871,55 @@ test("fill: an answer evicted again before its reader takes it is asked again", 
 	broadcast.close();
 });
 
+// A verdict outlives the group: asked again, a full cache would let the answer go and the reader
+// write it off without end. Mirrors the Rust
+// `a_refill_written_off_as_stale_is_not_asked_again_once_evicted`.
+test("fill: an answer written off as stale is not asked again once evicted", async () => {
+	using clock = manual();
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const write = (group: GroupProducer) => {
+		group.writeFrame({ payload: enc.encode("g"), timestamp: Timestamp.fromMillis(Number(group.start)) });
+		group.finish();
+	};
+	for (const key of [0n, 8n]) write(hooks.createEmpty(track, key));
+	const requests = track.requests();
+	const max = Duration.millis(500);
+	// A session's reader keeps no group past its budget.
+	const reader = hooks.serves(track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] }));
+	const drain = () => {
+		const got: bigint[] = [];
+		for (let group = reader.tryRecvGroup(); group; group = reader.tryRecvGroup()) got.push(group.start);
+		return got;
+	};
+	const asked = () => Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
+	drain();
+	const fill = defined(await asked());
+	expect([fill.start, fill.end]).toEqual([1n, 8n]);
+	write(defined(fill.accept(5n)));
+	fill.close();
+	expect(hooks.producerHoldsGroup(track, 5n)).toBe(true);
+
+	// Two seconds of media past it, over the reader's half second.
+	write(hooks.createEmpty(track, 2000n));
+	expect(drain()).toEqual([2000n]);
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	write(hooks.createEmpty(track, 2001n));
+	expect(hooks.producerHoldsGroup(track, 5n)).toBe(false);
+	expect(drain()).toEqual([2001n]);
+	// The gap below the new edge is asked, and nothing at or below the verdict.
+	const starts: bigint[] = [];
+	for (let next = await asked(); next; next = await asked()) {
+		starts.push(next.start);
+		next.close();
+	}
+	expect(starts.filter((start) => start < 9n)).toEqual([]);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 // A time in the pause past a whole group starts where it would with that group cached: the handler
 // answers with the group, the reader waits for it to end, and its End places the time past it, so
 // the group is never read. Mirrors the Rust `a_looked_up_group_ending_before_the_time_starts_past_it`.
@@ -2068,7 +2143,7 @@ for (const { max, first, live } of [
 		const reader = track.subscribe(
 			everyRange(
 				{
-					ranges: [{ start: { live: { min: Duration.secs(1), max } } }, { start: 5n, end: 7n }],
+					ranges: [{ start: { live: { min: null, max } } }, { start: 5n, end: 7n }],
 				},
 				{ order: "ascending" },
 			),
@@ -2735,3 +2810,105 @@ for (const ending of ["grace", "late", "cached"] as const) {
 		broadcast.close();
 	});
 }
+
+test("fill: maxDelay exposes live budget on sparse tracks and refuseGroups preserves history", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+
+	requests.createGroup({ payload: enc.encode("0"), timestamp: Timestamp.fromMillis(0) }).finishAt(1_000n);
+
+	const live = track.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.secs(3) } } }] }).ordered();
+	const first = defined(await live.nextItem());
+	expect(first).toMatchObject({ kind: "group", group: { start: 0n } });
+	if (first.kind === "group") first.group.close();
+
+	requests.createGroup({ payload: enc.encode("41"), timestamp: Timestamp.fromMillis(41_000) }).finishAt(42_000n);
+
+	expect(live.tryNextItem()).toBeUndefined();
+
+	const fill = defined(await requests.requestedFill());
+	expect([fill.start, fill.end]).toEqual([1_000n, 41_000n]);
+	expect(fill.maxDelay).toEqual(Duration.secs(3));
+
+	fill.refuseGroups(1_000n, 41_000n, new StreamError(StreamCode.Old));
+	fill.close();
+
+	expect(await live.nextItem()).toMatchObject({ kind: "gap", start: 1_000n, end: 41_000n });
+	const latest = defined(await live.nextItem());
+	expect(latest).toMatchObject({ kind: "group", group: { start: 41_000n } });
+	if (latest.kind === "group") latest.group.close();
+
+	// Refusing did not mark the groups lost, so a later history reader still asks for them.
+	const hist = track.subscribe({ ranges: [{ start: 1_000n, end: 40_999n }] }).ordered();
+	expect(hist.tryNextItem()).toBeUndefined();
+	const refill = defined(await requests.requestedFill());
+	expect([refill.start, refill.end]).toEqual([1_000n, 41_000n]);
+	expect(refill.maxDelay).toBeNull();
+
+	refill.close();
+	hist.close();
+	live.close();
+	requests.close();
+	broadcast.close();
+});
+
+test("fill: maxDelay widens to null when a history or unlimited live reader joins", async () => {
+	for (const wider of [{ start: 1_000n, end: 40_999n }, { start: { live: { min: null, max: null } } }] as const) {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const requests = track.requests();
+
+		requests.createGroup({ payload: enc.encode("0"), timestamp: Timestamp.fromMillis(0) }).finishAt(1_000n);
+
+		const live = track.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.secs(3) } } }] }).ordered();
+		const first = defined(await live.nextItem());
+		if (first.kind === "group") first.group.close();
+
+		requests.createGroup({ payload: enc.encode("41"), timestamp: Timestamp.fromMillis(41_000) }).finishAt(42_000n);
+		expect(live.tryNextItem()).toBeUndefined();
+
+		const fill = defined(await requests.requestedFill());
+		expect(fill.maxDelay).toEqual(Duration.secs(3));
+
+		const joiner = track.subscribe({ ranges: [wider] }).ordered();
+		for (let item = joiner.tryNextItem(); item; item = joiner.tryNextItem()) {
+			if (item.kind === "group") item.group.close();
+		}
+		expect(fill.maxDelay).toBeNull();
+
+		fill.close();
+		joiner.close();
+		live.close();
+		requests.close();
+		broadcast.close();
+	}
+});
+
+test("fill: maxDelay is conservatively null for a mixed history and live subscription", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+
+	requests.createGroup({ payload: enc.encode("0"), timestamp: Timestamp.fromMillis(0) }).finishAt(1_000n);
+
+	const mixed = track
+		.subscribe({
+			ranges: [{ start: 0n, end: 0n }, { start: { live: { min: null, max: Duration.secs(3) } } }],
+		})
+		.ordered();
+	const first = defined(await mixed.nextItem());
+	if (first.kind === "group") first.group.close();
+
+	requests.createGroup({ payload: enc.encode("41"), timestamp: Timestamp.fromMillis(41_000) }).finishAt(42_000n);
+	expect(mixed.tryNextItem()).toBeUndefined();
+
+	const fill = defined(await requests.requestedFill());
+	expect([fill.start, fill.end]).toEqual([1_000n, 41_000n]);
+	expect(fill.maxDelay).toBeNull();
+
+	fill.close();
+	mixed.close();
+	requests.close();
+	broadcast.close();
+});

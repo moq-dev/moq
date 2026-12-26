@@ -46,12 +46,12 @@ bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
 
 # Measure a kuic change's instruction counts against its merge-base (`just bench-kuic count`,
 # as rs/kuic/AGENTS.md asks), or run the code-size and hardware pass (`just bench-kuic compare
-# --hardware --base <rev>` for nightly/pre-release runs; see bench/README.md's kuic section).
+# --hardware --base <rev>` for nightly/pre-release runs; see bench/kuic/README.md).
 [positional-arguments]
 bench-kuic *args:
     python3 bench/kuic.py "$@"
 
-# Compare admitted suites across checkouts and worker counts; see bench/README.md.
+# Compare admitted suites across checkouts and worker counts; see bench/local/README.md.
 [positional-arguments]
 bench-local *args:
     python3 bench/local.py "$@"
@@ -75,12 +75,13 @@ bench-shard $SHARDS="0 1 4 16" $CONNECTIONS="16 64 256":
 # stacks (cpu), hardware instructions and fixed-period stacks (instructions), or
 # jemalloc heap and churn (heap), over one transport (quic, ws, wss, tcp, or tls).
 # Example: `just bench-profile "cpu heap" fanout-heavy 4`, or `just bench-profile cpu chat 4 tokio-workers "" ws`.
+# The `idle` workload reports relay memory per idle connection: `just bench-profile heap idle 4`.
 bench-profile $MODES $WORKLOAD="fanout" $WORKERS="1 4 16" $RUNTIME="tokio-workers" $BASE="" $TRANSPORT="quic":
     BENCH_PROFILE_MODES="$MODES" BENCH_PROFILE_WORKLOAD="$WORKLOAD" BENCH_PROFILE_WORKERS="$WORKERS" BENCH_PROFILE_RUNTIME="$RUNTIME" BENCH_BASE="$BASE" BENCH_PROFILE_TRANSPORT="$TRANSPORT" bench/run.sh --profile
 
 # Count the chat fan-out's instructions per delivered group on one thread, through the model
 # alone and through a relay over the in-memory transport, for each revision in BASE and the
-# current tree. The counts don't move with host load: see the Fan-out section of bench/README.md.
+# current tree. The counts don't move with host load: see bench/fanout/README.md.
 bench-fanout $BASE="" $SCENARIOS="model session" $SUBSCRIBERS="1 64 512":
     BENCH_BASE="$BASE" BENCH_FANOUT_SCENARIOS="$SCENARIOS" BENCH_FANOUT_SUBSCRIBERS="$SUBSCRIBERS" bench/run.sh --fanout
 
@@ -98,8 +99,7 @@ install:
 # Lints, compiles, and tests only the packages the branch changed plus
 # everything depending on them; `check --all` is the unscoped suite. BASE
 # defaults to the PR base, then a main/release upstream, then origin/main.
-# Rust's test build doubles as the clippy gate, with a targeted default-media
-# lint for cfgs hidden by the device features (see sh/rs/select.sh).
+# Rust's test build doubles as the clippy gate (see sh/rs/select.sh).
 
 # Lint, compile, and test what the branch changed since BASE, plus its dependents.
 # A Rust phase that already passed here on the same inputs is skipped; CHECK_RERUN=1 runs it.
@@ -107,8 +107,7 @@ check $BASE="":
     sh/dispatch.sh check "$BASE"
 
 # The landing worker runs this gate in one job. The test build also enforces
-# clippy; a separate lint covers media tests with default features. The
-# feature matrix and optimized bindings run
+# clippy. The feature matrix, the WASI lint, and optimized bindings run
 # nightly. Missing tools fail under CI_STRICT. The host
 # land gate also sets CHECK_FAIL_FAST=1, so a failing batch stops at its first
 # failed module.
@@ -123,7 +122,12 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
-# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi]...`.
+# Print whether main is in the additive phase for Weekly release.
+api-diff-additive:
+    sh/api-diff/additive.sh
+
+# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi|floors]...`.
+# `floors` treats a raised minimum Python, Rust, or JS engine as a break.
 # `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.
 [positional-arguments]
 api-diff *args:
@@ -133,7 +137,7 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc.
+# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc and js/common/no-double-cast.allow.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
     bun js/common/no-double-cast.ts
@@ -158,6 +162,12 @@ oss-scanner *args:
 [positional-arguments]
 version *args:
     python3 sh/version.py "$@"
+
+# Print the crate bumps release-plz proposes for a commit, run in a throwaway clone:
+# `just release-audit [REV] [-- RELEASE_PLZ_OPTIONS]`.
+[positional-arguments]
+release-audit *args:
+    python3 sh/release-audit.py "$@"
 
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":

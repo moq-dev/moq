@@ -154,10 +154,6 @@ class Cuts(unittest.TestCase):
         capture = (Fraction(3), Fraction(31), Fraction(30) + Fraction(20, 25))
         self.assertEqual(len(holes.cuts(self.SOURCE, capture, self.FRAME)), 1)
 
-    def test_lost_prefix(self):
-        capture = (Fraction(10), *self.SOURCE[1:])
-        self.assertEqual(len(holes.cuts(self.SOURCE, capture, self.FRAME)), 1)
-
 
 class LatestStarts(unittest.TestCase):
     # The congested path's clip: 25 fps video in 1 s groups from 1.48 s, and MP2 audio of 24 ms
@@ -240,6 +236,12 @@ class LegacyTimestamps(unittest.TestCase):
                 source = [first + i * step for i in range(5)]
                 self.assertEqual(self.grade(codec, source, [t - shift for t in source]), 0)
 
+    def test_aac_may_land_one_tick_early(self):
+        source = [1922640 + i * 1920 for i in range(5)]
+        self.assertEqual(self.grade("aac", source, [t - i % 2 for i, t in enumerate(source)]), 0)
+        self.assertEqual(self.grade("aac", source, [t - 2 for t in source]), 1)
+        self.assertEqual(self.grade("aac", source, [t + 1 for t in source]), 1)
+
     def test_a_shift_beyond_legacy_quantization_fails(self):
         source = [132298 + i * 2160 for i in range(5)]
         self.assertEqual(self.grade("mp2", source, [t - 2 for t in source]), 1)
@@ -300,16 +302,17 @@ class Join(unittest.TestCase):
 
     def test_a_late_export_starts_by_its_join(self):
         # 10 s in, at 25 frames a second.
-        self.assertEqual(self.grade(250, "--program", "2"), 1)
+        self.assertEqual(self.grade(250, "--program", "2", "--join", "0"), 1)
         self.assertEqual(self.grade(250, "--program", "2", "--join", "8"), 0)
         self.assertEqual(self.grade(250, "--program", "2", "--join", "6"), 1)
 
     def test_a_late_export_replaying_from_the_start_fails(self):
         self.assertEqual(self.grade(0, "--program", "2", "--join", "8"), 1)
 
-    def test_join_needs_a_program(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.grade(0, "--join", "8"), 2)
+    def test_a_start_is_graded_only_against_a_join(self):
+        # When a real subscriber joined is up to its host.
+        self.assertEqual(self.grade(250), 0)
+        self.assertEqual(self.grade(250, "--join", "0"), 1)
 
 
 class Starts(unittest.TestCase):

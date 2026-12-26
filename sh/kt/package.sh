@@ -81,11 +81,12 @@ rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
 mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
 
-# The native libs link Opus (kodecs-opus) and jpeg-encoder's IJG code, whose notices
-# binary redistributions must carry: ship them in the JAR's and the AAR's META-INF.
+# The native libs link Opus (kodecs-opus), jpeg-encoder's IJG code, and OpenH264, whose
+# notices binary redistributions must carry: ship them in the JAR's and the AAR's META-INF.
 for dir in jvmMain androidMain; do
     mkdir -p "$KT_DIR/moq-ffi/src/$dir/resources/META-INF"
-    cp "$KT_DIR/../LICENSE-OPUS" "$KT_DIR/../LICENSE-IJG" "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/"
+    cp "$KT_DIR/../LICENSE-OPUS" "$KT_DIR/../LICENSE-IJG" "$KT_DIR/../LICENSE-OPENH264" \
+        "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/"
 done
 
 # Entries are "<cargo-target>:<...>" so the script stays portable to Bash 3.2

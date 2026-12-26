@@ -67,7 +67,7 @@ pub struct Handles {
 impl Handles {
 	#[cfg_attr(
 		not(any(feature = "nvidia", feature = "vulkan-video", all(test, feature = "render"))),
-		allow(dead_code, reason = "only Vulkan importers use it")
+		expect(dead_code, reason = "only Vulkan importers use it")
 	)]
 	fn try_clone(&self) -> Result<Self, Error> {
 		Ok(Self {
@@ -158,7 +158,7 @@ impl Timeline {
 
 #[cfg_attr(
 	not(any(feature = "nvidia", feature = "vulkan-video")),
-	allow(dead_code, reason = "only Vulkan importers use it")
+	expect(dead_code, reason = "only Vulkan importers use it")
 )]
 struct Allocation {
 	handles: Handles,
@@ -321,13 +321,18 @@ impl Frame {
 	}
 
 	#[cfg(any(feature = "nvidia", feature = "vulkan-video"))]
+	/// This image imported as a `T`, reusing the slot's last import where `reusable`.
 	pub(crate) fn import<T: Any + Send + Sync>(
 		&self,
+		reusable: impl FnOnce(&T) -> bool,
 		create: impl FnOnce() -> Result<T, Error>,
 	) -> Result<Arc<T>, Error> {
 		let mut imports = self.inner.allocation.imports.lock().expect("Vulkan imports poisoned");
 		if let Some(imported) = imports.get(&TypeId::of::<T>()) {
-			return Ok(imported.clone().downcast().expect("Vulkan import type"));
+			let imported: Arc<T> = imported.clone().downcast().expect("Vulkan import type");
+			if reusable(&imported) {
+				return Ok(imported);
+			}
 		}
 		let imported = Arc::new(create()?);
 		imports.insert(TypeId::of::<T>(), imported.clone());
@@ -369,7 +374,7 @@ impl Frame {
 pub(crate) trait Reader: Send + Sync {
 	#[cfg_attr(
 		not(any(feature = "nvidia", feature = "vulkan-video")),
-		allow(dead_code, reason = "only Vulkan importers use it")
+		expect(dead_code, reason = "only Vulkan importers use it")
 	)]
 	fn wait(&self, value: u64) -> Result<(), Error>;
 	fn finish(self: Arc<Self>, value: u64, completion: Box<dyn Complete>);
@@ -669,12 +674,12 @@ mod unit_tests {
 			}
 		}
 		let (frame, mut completion) = slot().publish(Timeline::new(1, 2).unwrap()).unwrap();
-		let imported = frame.import(|| Ok(Import)).unwrap();
+		let imported = frame.import(|_| true, || Ok(Import)).unwrap();
 		let duplicate_handles = frame.handles().unwrap();
 		drop(duplicate_handles);
 		assert!(Arc::ptr_eq(
 			&imported,
-			&frame.import::<Import>(|| panic!("imported twice")).unwrap()
+			&frame.import::<Import>(|_| true, || panic!("imported twice")).unwrap()
 		));
 		frame.read(imported.clone()).unwrap();
 		let held = frame.clone();
@@ -686,10 +691,19 @@ mod unit_tests {
 		let (frame, completion) = completion.publish(Timeline::new(3, 4).unwrap()).unwrap();
 		assert!(Arc::ptr_eq(
 			&imported,
-			&frame.import::<Import>(|| panic!("reimported slot")).unwrap()
+			&frame.import::<Import>(|_| true, || panic!("reimported slot")).unwrap()
 		));
-		frame.read(imported).unwrap();
+		frame.read(imported.clone()).unwrap();
 		drop(frame);
-		assert!(completion.wait().await.is_ok());
+
+		// A device that cannot use the last import leaves its own in its place.
+		let slot = completion.wait().await.unwrap();
+		let (frame, _completion) = slot.publish(Timeline::new(5, 6).unwrap()).unwrap();
+		let replaced = frame.import(|_| false, || Ok(Import)).unwrap();
+		assert!(!Arc::ptr_eq(&imported, &replaced));
+		assert!(Arc::ptr_eq(
+			&replaced,
+			&frame.import::<Import>(|_| true, || panic!("reimported slot")).unwrap()
+		));
 	}
 }

@@ -28,7 +28,6 @@ vstd = "=0.0.0-2026-11-22-0344"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 libc = { version = "0.2", optional = true }
-nix = { version = "0.32.0", features = ["time"] }
 
 # kio's remaining features, which this package leaves off, and the cfgs `cargo verus` sets.
 [lints.rust]

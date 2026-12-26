@@ -31,11 +31,22 @@ common=(--locked --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}
 if [[ $suite == core || $suite == all ]]; then
     # Keep each library in one process to catch races between tests sharing globals.
     "$cargo_cmd" test "${common[@]}" -p kio -p kixel-net -p moq-net --lib --all-features
+    if [[ $suite == core ]]; then
+        exit 0
+    fi
 fi
 
 # Isolate application tests in their own processes. In particular, moq-ffi tests
 # install different clocks and shut down a process-wide runtime.
-export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}suppressions=$PWD/sh/rs/tsan.supp"
+# Matching the Tokio suppression synchronously resolves hundreds of frames.
+# GNU addr2line took 26 s with line tables, stalling the dial past its deadline.
+# Give even relay children that clear PATH the absolute LLVM symbolizer path.
+symbolizer=${LLVM_SYMBOLIZER_PATH:-$(command -v llvm-symbolizer || true)}
+if [[ $symbolizer != /* || ! -x $symbolizer ]]; then
+    echo "rs tsan: set LLVM_SYMBOLIZER_PATH to the absolute path of llvm-symbolizer" >&2
+    exit 1
+fi
+export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}external_symbolizer_path=$symbolizer:suppressions=$PWD/sh/rs/tsan.supp"
 nextest=(bash sh/rs/nextest.sh "$cargo_cmd" nextest run)
 if [[ $suite == relay || $suite == all ]]; then
     # Keep the system allocator for TSan's interceptors. The kernel updates
@@ -63,11 +74,12 @@ if [[ $suite == media || $suite == all ]]; then
         export "$flags=${!flags:-} -fsanitize=thread"
     done
     # Nightly's sanitizer linker does not inherit Nix's compiler wrapper RPATH.
-    # Keep the C++ runtime discoverable when nextest starts each instrumented
-    # binary, including on runners without a system libstdc++.
+    # Keep the C++ runtime and moq-audio's libasound discoverable when nextest
+    # starts each instrumented binary, including on runners without system copies.
     if [[ $host == *-linux-* ]]; then
         stdcxx=$(dirname "$(g++ -print-file-name=libstdc++.so.6)")
-        export LD_LIBRARY_PATH="$stdcxx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        alsa=$(pkg-config --variable=libdir alsa)
+        export LD_LIBRARY_PATH="$stdcxx:$alsa${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
     "${nextest[@]}" "${common[@]}" -p moq-ffi -p moq-transcode --lib
     # Exercise device code without sound servers or a separately built plugin.

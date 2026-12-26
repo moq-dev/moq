@@ -1,10 +1,28 @@
-import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { defined } from "../defined.test-util.ts";
 import { TRACK } from "./format";
-import { checkResolvable, EscapingBroadcast, type Root, UnsupportedVersion, VERSION, watch } from "./root";
+import {
+	checkResolvable,
+	EscapingBroadcast,
+	type Root,
+	TooLarge,
+	TooManyRenditions,
+	UnsupportedVersion,
+	VERSION,
+	watch,
+} from "./root";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 function catalog(count: number): Root {
 	return {
@@ -56,7 +74,7 @@ test("watch yields a catalog of 256 renditions and refuses one more", async () =
 	const next = await consumer.next();
 	expect(Object.keys(next.value?.value.audio?.renditions ?? {})).toHaveLength(LIMITS.renditions);
 	producer.update(catalog(LIMITS.renditions + 1), Moq.Time.Timestamp.fromMillis(2));
-	await expect(consumer.next()).rejects.toThrow("more than 256 renditions");
+	await expect(consumer.next()).rejects.toBeInstanceOf(TooManyRenditions);
 	producer.finish();
 	broadcast.close();
 });
@@ -142,12 +160,13 @@ test("watch yields each catalog update with the timestamp it takes effect at", a
 	broadcast.close();
 });
 
-test("a holding watcher reads every update it may still play, in order", async () => {
+test("a holding watcher reads every update that landed since it joined, in order", async () => {
 	// A reader `delay` behind the live edge (3s) plays from `3000 - delay`, so it needs the update in
-	// effect there and every later one; without a delay it takes only the newest.
+	// effect there and every later one; without a delay it takes only the newest. A shorter delay gives
+	// up nothing already here, since reading it waits on nothing.
 	for (const [delay, expected] of [
 		[undefined, [3000]],
-		[Duration.millis(999), [2000, 3000]],
+		[Duration.millis(999), [1000, 2000, 3000]],
 		[Duration.millis(1001), [1000, 2000, 3000]],
 	] as const) {
 		const broadcast = new Moq.Broadcast.Producer();
@@ -191,4 +210,34 @@ test("watch refuses an echo prefix escaping the requested broadcast root", async
 	).rejects.toBeInstanceOf(EscapingBroadcast);
 	const root = { echo: { path: Moq.Path.normalizeRelative("viewers") } };
 	expect(await watchRequested(root)).toMatchObject({ value: { value: root } });
+});
+
+test("watch throws on a catalog over the size limit", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
+	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: false });
+	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
+	const sized = (bytes: number) => ({ pad: "x".repeat(bytes - JSON.stringify({ pad: "" }).length) }) as Root;
+	producer.update(sized(LIMITS.bytes), Moq.Time.Timestamp.fromMillis(1));
+	expect((await consumer.next()).value?.at.asMillis()).toBe(1);
+	producer.update(sized(LIMITS.bytes + 1), Moq.Time.Timestamp.fromMillis(2));
+	await expect(consumer.next()).rejects.toThrow(TooLarge);
+	producer.finish();
+	broadcast.close();
+});
+
+test("watch reads one snapshot per group", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
+	// A group left open, whose second frame would add a rendition.
+	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: true });
+	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
+	producer.update(catalog(1), Moq.Time.Timestamp.fromMillis(1));
+	producer.update(catalog(2), Moq.Time.Timestamp.fromMillis(2));
+	expect((await consumer.next()).value?.value).toEqual(catalog(1));
+	producer.cut();
+	producer.update(catalog(3), Moq.Time.Timestamp.fromMillis(3));
+	expect((await consumer.next()).value?.value).toEqual(catalog(3));
+	producer.finish();
+	broadcast.close();
 });

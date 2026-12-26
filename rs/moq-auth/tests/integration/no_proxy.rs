@@ -2,10 +2,9 @@
 //!
 //! Proxy variables are process-global, so the test runs in a child process given them.
 
+use axum::{Json, Router, routing::post};
 use moq_auth::{Client, Grant, Prefix, Prefixes, Request, Transport};
 use tokio::net::TcpListener;
-use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[test]
 fn environment_proxy_is_ignored() {
@@ -42,14 +41,13 @@ fn environment_proxy_is_ignored() {
 		// The proxy is a listener that fails the test when anything reaches it.
 		let proxy = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
 
-		let server = MockServer::start().await;
+		let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", server.local_addr().unwrap()).parse().unwrap();
 		let grant = Grant::new(Prefixes::from_iter(["".parse::<Prefix>().unwrap()]), Prefixes::new());
-		Mock::given(method("POST"))
-			.respond_with(ResponseTemplate::new(200).set_body_json(grant))
-			.mount(&server)
-			.await;
+		let app = Router::new().route("/", post(async move || Json(grant)));
+		tokio::spawn(async move { axum::serve(server, app).await });
 
-		let client = Client::new(server.uri().parse().unwrap(), None).unwrap();
+		let client = Client::new(url, None).unwrap();
 		let request = Request::new("relay-1", Transport::Quic, "/demo/room");
 
 		// Through the proxy the request would park there unanswered, so race it rather than hang.

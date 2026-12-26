@@ -1,6 +1,6 @@
 {
-	"moq-ffi-default-0.22.3-aarch64-apple-darwin.tar.gz": "c1ab418ea226c55e59fa07ed6c360dd580cdf31de9015fc093ccdb096ff40a32",
-	"moq-ffi-default-0.22.3-aarch64-unknown-linux-gnu.tar.gz": "3c252bb0d889c20cc648911e51298075ded735d2b293f090521c04545ff24c5a",
-	"moq-ffi-default-0.22.3-x86_64-pc-windows-msvc.tar.gz": "45e5acd0432a4af155199feb7e29a946e7ce9966dd9f651e8af70a202e5adc9b",
-	"moq-ffi-default-0.22.3-x86_64-unknown-linux-gnu.tar.gz": "971f08c29caab503034d0eb682a17036d0be2d6527da7ce5242e44e073d8e1aa"
+	"moq-ffi-default-0.22.5-aarch64-apple-darwin.tar.gz": "31f715827b6c93435a65ab9192d9273e4e6cceec3a12b9bab6f2359b31503672",
+	"moq-ffi-default-0.22.5-aarch64-unknown-linux-gnu.tar.gz": "f9a82724cf7c7fc530f993bb310edc81bcf2dbee8ce41fe01d7c2f7131ec9006",
+	"moq-ffi-default-0.22.5-x86_64-pc-windows-msvc.tar.gz": "15e0411bece4ad5f9433c40a4b7c38974629749df557fb28559bacfbba1ebe8d",
+	"moq-ffi-default-0.22.5-x86_64-unknown-linux-gnu.tar.gz": "e126d8c92b83955679f894779f2df1bfc855219de6d49192d429446cb92700b3"
 }

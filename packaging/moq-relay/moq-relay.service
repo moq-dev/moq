@@ -21,17 +21,20 @@ LimitNOFILE=1048576
 # hosts still on the old 64 KiB default fit one worker at most.
 LimitMEMLOCK=infinity
 
-# Sandboxing. DynamicUser allocates a transient UID, StateDirectory creates
-# /var/lib/moq-relay owned by that UID so cert/key/jwk files placed there are
-# readable. Caps allow binding to privileged ports (443) and tuning UDP
-# buffers without running as root.
-DynamicUser=yes
+# The package creates this user. It is static so that a certbot deploy hook can
+# give it the renewed certificate in /var/lib/moq-relay, and so that both relays in
+# a handoff share it. The capability binds privileged ports (443) without root. It
+# does not raise UDP buffers: set net.core.rmem_max and net.core.wmem_max as
+# https://doc.moq.dev/setup/prod#socket-buffers describes.
+User=moq-relay
+Group=moq-relay
 StateDirectory=moq-relay
 StateDirectoryMode=0750
 RuntimeDirectory=moq-relay
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
+RestrictSUIDSGID=yes
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes

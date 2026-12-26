@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.11...moq-transcode-v0.22.12) - 2026-12-26
+
+### Added
+
+- `AudioRung::new(Codec::Aac)` targets work on Linux, encoding AAC-LC in software, so browser Opus and broadcast AC-3 and E-AC-3 reach HLS and RTMP there.
+- `active::Consumer::decoded` provides a cheap-to-clone `active::Decoded` handle with monotonic source frame and pixel counters across shared live, preview, and standalone group-fetch decodes. Fetch decoders keep native source dimensions and let the encoder resize output frames.
+
+- *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
+- *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
+- *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
+- *(publish)* serve JPEG thumbnails on demand from browser capture and moq CLI ([#12707](https://github.com/moq-dev/moq/pull/12707))
+
+### Fixed
+
+- *(net)* deliver every group a reader already holds, however late ([#13741](https://github.com/moq-dev/moq/pull/13741))
+- *(transcode)* give live and fetched open-GOP groups the same pictures ([#13904](https://github.com/moq-dev/moq/pull/13904))
+- *(video)* tear down the codec thread when an open is cancelled ([#13692](https://github.com/moq-dev/moq/pull/13692))
+- *(moq-transcode)* abort transcoded groups that lost a picture ([#13191](https://github.com/moq-dev/moq/pull/13191))
+- *(transcode)* reset the decoder after a corrupt group instead of reopening it ([#13086](https://github.com/moq-dev/moq/pull/13086))
+- *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
+- *(ci)* repair the Nightly lint, capture, Windows and TSan media jobs ([#13156](https://github.com/moq-dev/moq/pull/13156))
+- *(webrtc,hls)* keep FFmpeg WHIP in sync, and test broadcast transcodes end to end ([#13123](https://github.com/moq-dev/moq/pull/13123))
+- *(moq-transcode)* warn when a frame rate cap withholds a rung ([#13145](https://github.com/moq-dev/moq/pull/13145))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- Consolidate tests in moq-audio, moq-video, moq-transcode, and moq-gst ([#13932](https://github.com/moq-dev/moq/pull/13932))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- On-demand encoding does not pop between GoPs ([#13566](https://github.com/moq-dev/moq/pull/13566))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Expose decoded source frame and pixel counters on moq_transcode::active ([#12684](https://github.com/moq-dev/moq/pull/12684))
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.10...moq-transcode-v0.22.11) - 2026-12-26
 
 ### Other

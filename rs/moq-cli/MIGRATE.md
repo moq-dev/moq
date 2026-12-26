@@ -2,6 +2,35 @@
 
 How to update your invocation and config for each breaking change, newest first.
 
+## 0.22.8 -> 0.22.9
+
+### `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start ([#13631](https://github.com/moq-dev/moq/pull/13631))
+
+Without `--max-delay`, they now write a whole recording, or a live broadcast from the oldest group still held, instead of joining live and skipping what fell 500 ms behind.
+For a live view, such as piping into a player, pass the old default:
+
+```bash
+moq export fmp4 --max-delay 500ms ...
+```
+
+### `moq export mkv` and `flv` read from the start ([#13972](https://github.com/moq-dev/moq/pull/13972))
+
+Without `--delay`, they now write a whole recording, or a live broadcast from the oldest group still held, as fast as it arrives, instead of joining live and pacing the output.
+The previous default was sized from the catalog: `500ms` past the largest `delay + jitter` the source declares. For paced live output, pass a delay:
+
+```bash
+moq export mkv --delay 500ms ...
+```
+
+`--delay` is fixed, so it must exceed the source's declared `delay + jitter`. For a source sent in bursts, such as HLS segments, pass the segment duration plus `500ms`: a shorter delay fails once every frame of a track misses it.
+
+## 0.22.7 -> 0.22.8
+
+### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
+`play` and `transcode` now decode H.264 through the pure-Rust `kodecs-h264` when no hardware decoder opens, instead of failing.
+Software H.264 encoding remains opt-in: add the `openh264` feature (such as `cargo install moq-cli --features transcode,openh264`) or `kodecs-h264-encode` for a GPU-less host.
+
 ## 0.14 -> 0.22
 
 ### Renamed subcommands ([#9129](https://github.com/moq-dev/moq/pull/9129), [#8122](https://github.com/moq-dev/moq/pull/8122), [#8949](https://github.com/moq-dev/moq/pull/8949))

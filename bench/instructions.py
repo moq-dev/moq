@@ -17,7 +17,7 @@ from pathlib import Path
 
 def cpus(value):
     if not value:
-        raise ValueError("instructions mode requires BENCH_RELAY_CPUS and BENCH_GENERATOR_CPUS")
+        raise ValueError("pinning requires BENCH_RELAY_CPUS and BENCH_GENERATOR_CPUS")
     result = set()
     for part in value.split(","):
         first, _, last = part.partition("-")
@@ -28,7 +28,8 @@ def cpus(value):
     return result
 
 
-def settings(workers):
+def affinity(workers):
+    """The disjoint relay and generator CPU sets, with a relay CPU per worker."""
     relay = cpus(os.environ.get("BENCH_RELAY_CPUS", ""))
     generator = cpus(os.environ.get("BENCH_GENERATOR_CPUS", ""))
     allowed = os.sched_getaffinity(0)
@@ -39,7 +40,12 @@ def settings(workers):
     # A hybrid event silently counts nothing when its task runs on the other core type.
     core = Path("/sys/devices/cpu_core/cpus")
     if core.exists() and not (relay | generator) <= cpus(core.read_text().strip()):
-        raise ValueError("instructions mode requires performance cores on a hybrid CPU")
+        raise ValueError("pinning requires performance cores on a hybrid CPU")
+    return relay, generator
+
+
+def settings(workers):
+    relay, generator = affinity(workers)
     period = int(os.environ.get("BENCH_INSTRUCTION_PERIOD", "1000003"))
     if period <= 0:
         raise ValueError("BENCH_INSTRUCTION_PERIOD must be positive")
@@ -404,6 +410,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     check = sub.add_parser("check")
     check.add_argument("workers")
+    affinity_args = sub.add_parser("affinity")
+    affinity_args.add_argument("workers")
     capture_args = sub.add_parser("capture")
     capture_args.add_argument("pid", type=int)
     capture_args.add_argument("directory", type=Path)
@@ -420,6 +428,8 @@ def main():
     try:
         if args.command == "check":
             probe(args.workers)
+        elif args.command == "affinity":
+            affinity(args.workers)
         elif args.command == "capture":
             capture(args.pid, args.directory, args.delay, args.duration)
         elif args.command == "summarize":

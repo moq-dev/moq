@@ -1,5 +1,6 @@
-import { afterAll, expect, mock, spyOn, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
@@ -7,7 +8,17 @@ import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
 import { accept } from "../../net/src/connection/index.ts";
 import { SessionCode } from "../../net/src/error.ts";
 import { ALPN_06 } from "../../net/src/lite/version.ts";
-import { createMockTransportPair, type MockTransport, manual, waitFor } from "../../net/src/mock.ts";
+import { createMockTransportPair, type MockTransport, waitFor } from "../../net/src/mock.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 mock.module("./audio/capture-worklet.ts?worklet", () => ({ default: async () => "blob:capture" }));
 
@@ -392,7 +403,6 @@ function relay() {
 
 // The case #11957 asks for: one page-owned connection with renewing tokens behind several elements.
 test("a shared connection renews its credential across an expiry and outlives one element", async () => {
-	using clock = manual();
 	using server = relay();
 	const tokens = new Signal<readonly string[]>(["first"]);
 	const shared = new Moq.Connection({

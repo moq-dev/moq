@@ -1,12 +1,15 @@
 // Replays rs/moq-auth/tests/corpus.json, which the Rust crate replays too, so the two
 // parsers cannot disagree on a token, key, key set, grant, signable root, refusal detail, or wire field name without both failing.
-import { describe, expect, test } from "bun:test";
+
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
+import { Prefix } from "@moq/net/prefix";
 import * as jose from "jose";
 import { type Access, type Claims, ClaimsWireSchema, prefixes, ScopeWireSchema } from "./claims.ts";
 import { GrantSchema, RefusalDetailSchema, RefusalSchema } from "./contract.ts";
 import { Key } from "./key.ts";
 import { KeySet } from "./set.ts";
-import { CappedWireSchema, PublishObjectWireSchema } from "./wire.ts";
+import { CappedWireSchema, MAX_TOKEN_BYTES, PublishObjectWireSchema } from "./wire.ts";
 
 type Case = { name: string; jwk?: unknown; jwks?: unknown; grant?: unknown; valid: boolean };
 
@@ -18,11 +21,12 @@ const corpus = (await Bun.file(new URL("../../../rs/moq-auth/tests/corpus.json",
 	grants: Case[];
 	roots: { root: string; signable: boolean }[];
 	details: { detail: string; valid: boolean }[];
+	limits: { token_bytes: number; prefix_bytes: number };
 	fields: Record<string, string[]>;
 };
 
 // The claims as the corpus writes them: prefixes reduced, absent roles empty, a capped role
-// as its wire object, and times and the token ID only when present.
+// as its wire object, and `push`, `listen`, times, and the token ID only when present.
 function canonical(claims: Claims): unknown {
 	const role = (access: Access | undefined) =>
 		access === undefined || Array.isArray(access)
@@ -32,6 +36,8 @@ function canonical(claims: Claims): unknown {
 		root: claims.root,
 		publish: role(claims.publish),
 		subscribe: role(claims.subscribe),
+		...(claims.push?.length && { push: role(claims.push) }),
+		...(claims.listen?.length && { listen: role(claims.listen) }),
 		...(claims.expires !== undefined && { exp: claims.expires }),
 		...(claims.issued !== undefined && { iat: claims.issued }),
 		...(claims.notBefore !== undefined && { nbf: claims.notBefore }),
@@ -42,6 +48,7 @@ function canonical(claims: Claims): unknown {
 describe("tokens", () => {
 	for (const c of corpus.tokens) {
 		test(c.name, async () => {
+			onTestFinished(new Manual().install().close);
 			const key = Key.parse(JSON.stringify(corpus.keys[c.key]));
 			if ((c.token === undefined) === (c.payload === undefined))
 				throw new Error("give exactly one of token or payload");
@@ -104,6 +111,41 @@ describe("details", () => {
 			expect(refusal.detail).toBe(valid ? detail : undefined);
 		});
 	}
+});
+
+describe("limits", () => {
+	const { token_bytes, prefix_bytes } = corpus.limits;
+	const key = Key.parse(JSON.stringify(corpus.keys.hs256)) as Parameters<typeof Key.verify>[0];
+
+	test("a token is refused by length before it is read", async () => {
+		expect(MAX_TOKEN_BYTES).toBe(token_bytes);
+		const refused = `longer than ${token_bytes} bytes`;
+		for (const verify of [
+			(token: string) => Key.verify(key, token),
+			(token: string) => KeySet.verify({ keys: [key as Key] }, token),
+		]) {
+			await expect(verify("a".repeat(token_bytes + 1))).rejects.toThrow(refused);
+			await expect(verify("a".repeat(token_bytes))).rejects.not.toThrow(refused);
+		}
+	});
+
+	test("a token with 1024 prefixes in every role verifies", async () => {
+		onTestFinished(new Manual().install().close);
+		const list = Array.from({ length: 1024 }, (_, i) => `customer/project-${i}/room/${"x".repeat(64)}`);
+		const claims = { root: "", publish: list, subscribe: list, push: list, listen: list };
+		const verified = await Key.verify(key, await Key.sign(key as Key, claims));
+		expect(prefixes(verified.listen).size).toBe(1024);
+	});
+
+	test("a token too long to verify is never signed", async () => {
+		const list = Array.from({ length: 1024 }, (_, i) => `${i}/${"x".repeat(1024)}`);
+		await expect(Key.sign(key as Key, { root: "", publish: list })).rejects.toThrow("longer than");
+	});
+
+	test("a prefix is bounded in bytes", () => {
+		expect(Prefix.parse("a".repeat(prefix_bytes)).text.length).toBe(prefix_bytes);
+		expect(() => Prefix.parse("a".repeat(prefix_bytes + 1))).toThrow(`more than ${prefix_bytes} bytes`);
+	});
 });
 
 describe("fields", () => {

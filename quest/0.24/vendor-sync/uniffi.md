@@ -16,10 +16,13 @@ check that moq's generated bindings need, and moq pins the updated forks:
 ## Plan
 
 Recurring child of the [vendor sync](/quest/0.24/vendor-sync/README.md), which
-says how each run works and recurs. Decided 2026-10-30 (maintainer): covered
-only until [the switch to rust2's exporter](/quest/0.23/ffi-exporter.md) lands;
-the next run after it drops this child. Until then, carry each generator fix
-into the exporter quest's carried-over list, so the new generators retain it.
+says how each run works and recurs. UniFFI stays supported (and its forks stay
+synced) until [snek ffi v2](/quest/parked/snek-ffi-v2.md) replaces UniFFI
+(after retiring `quest/0.23/ffi-exporter.md` in
+[moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782)); the next run
+after that cutover drops this child. Until then, carry each non-obvious
+generator fix into [snek-ffi-v2.md](/quest/parked/snek-ffi-v2.md)'s
+carried-over list so the replacement retains it.
 [rust2 removed its UniFFI fork](https://github.com/kixel-ai/rust2/pull/690).
 
 A port means a commit on the corresponding `kixelated` fork and a pin bump in

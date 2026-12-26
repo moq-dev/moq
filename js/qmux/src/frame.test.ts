@@ -150,6 +150,32 @@ describe("QMux01 record framing", () => {
 		}
 	});
 
+	test("draft-00 ignores max_record_size as an unknown parameter", () => {
+		const id = VarInt.from(0x0571c59429cd0845n);
+		const message = (...values: number[][]) => {
+			const fields: number[] = [];
+			for (const value of values) {
+				const head = new Uint8Array(id.size());
+				id.write(head, 0);
+				fields.push(...head, value.length, ...value);
+			}
+			const type = VarInt.from(0x3f5153300d0a0d0an);
+			const wire = new Uint8Array(type.size() + 1 + fields.length);
+			wire[type.write(wire, 0)] = fields.length;
+			wire.set(fields, type.size() + 1);
+			return wire;
+		};
+
+		// Below the record drafts' minimum, repeated, and malformed.
+		for (const wire of [message([1]), message([1], [2]), message([1, 2]), message([])]) {
+			const decoded = Frame.decode(wire, "qmux-00") as Frame.TransportParameters;
+			expect(decoded.params.maxRecordSize).toBe(Frame.DEFAULT_MAX_RECORD_SIZE);
+		}
+		for (const wire of [message([1], [2]), message([1, 2]), message([])]) {
+			expect(() => Frame.decodeRecord(wire)).toThrow();
+		}
+	});
+
 	test("decodeTransportParams seeds maxRecordSize with the draft-01 default when the parameter is omitted", () => {
 		// Empty params buffer → all values default; maxRecordSize must be 16382, not 0.
 		const params: Frame.TransportParameters = {
@@ -422,19 +448,11 @@ describe("maxStreamPayload", () => {
 });
 
 describe("record decoding cost", () => {
-	/** The bytes `Uint8Array.prototype.slice` copies while `run` runs. */
-	function copied(run: () => void): number {
-		const slice = Uint8Array.prototype.slice;
+	/** The bytes of payload `frames` hold outside `record`. */
+	function copied(record: Uint8Array, frames: Frame.Any[]): number {
 		let bytes = 0;
-		Uint8Array.prototype.slice = function (this: Uint8Array, ...args: [number?, number?]) {
-			const out = slice.apply(this, args);
-			bytes += out.byteLength;
-			return out;
-		} as typeof slice;
-		try {
-			run();
-		} finally {
-			Uint8Array.prototype.slice = slice;
+		for (const frame of frames) {
+			if (frame.type === "stream" && frame.data.buffer !== record.buffer) bytes += frame.data.buffer.byteLength;
 		}
 		return bytes;
 	}
@@ -450,15 +468,34 @@ describe("record decoding cost", () => {
 	const id = new Stream.Id(VarInt.from(4n));
 
 	test("decoding copies each payload once, however many frames follow it", () => {
-		// The largest default record of empty STREAM frames: each frame's remainder used to be
-		// copied, about 45 MB for this one record.
-		const empty = record({ type: "stream", id, data: new Uint8Array(0), fin: false }, 5_460);
-		let frames: Frame.Any[] = [];
-		expect(copied(() => (frames = Frame.decodeRecord(empty)))).toBe(0);
-		expect(frames.length).toBe(5_460);
-
 		const payloads = record({ type: "stream", id, data: new Uint8Array(32).fill(7), fin: false }, 400);
-		expect(copied(() => Frame.decodeRecord(payloads))).toBe(400 * 32);
+		expect(copied(payloads, Frame.decodeRecord(payloads))).toBe(400 * 32);
+	});
+
+	test("a payload that is most of its buffer is handed over without a copy", () => {
+		const large = Frame.encode({ type: "stream", id, data: new Uint8Array(1000).fill(7), fin: false }, "qmux-01");
+		const small = Frame.encode({ type: "datagram", data: new Uint8Array([1, 2]) }, "qmux-01");
+		const body = new Uint8Array([...small, ...large, ...small]);
+		const [before, stream, after] = Frame.decodeRecord(body);
+		if (before.type !== "datagram" || stream.type !== "stream" || after.type !== "datagram") {
+			throw new Error("unexpected frames");
+		}
+		expect(stream.data.buffer).toBe(body.buffer);
+		expect(stream.data).toEqual(new Uint8Array(1000).fill(7));
+		// The rest are copies, so nothing the reader does to that buffer reaches them.
+		body.fill(0);
+		expect(Array.from(before.data)).toEqual([1, 2]);
+		expect(Array.from(after.data)).toEqual([1, 2]);
+	});
+
+	test("a record that is a small part of its backing buffer never pins it", () => {
+		const one = Frame.encode({ type: "stream", id, data: new Uint8Array(1000).fill(7), fin: false }, "qmux-01");
+		// Node's Buffer, whose own `slice` is a view.
+		const pool = Buffer.alloc(8192);
+		pool.set(one, 100);
+		const [frame] = Frame.decodeRecord(pool.subarray(100, 100 + one.byteLength));
+		if (frame.type !== "stream") throw new Error("expected a stream frame");
+		expect(frame.data.buffer.byteLength).toBe(1000);
 	});
 
 	test("a retained payload does not alias its record", () => {
@@ -472,5 +509,23 @@ describe("record decoding cost", () => {
 	test("a truncated length is still refused", () => {
 		const one = Frame.encode({ type: "stream", id, data: new Uint8Array(8), fin: false }, "qmux-01");
 		expect(() => Frame.decodeRecord(one.subarray(0, one.byteLength - 1))).toThrow("frame truncated");
+	});
+});
+
+describe("maxDatagramPayload", () => {
+	const encoded = (payload: bigint) => 1n + BigInt(VarInt.from(payload).size()) + payload;
+
+	test("is the largest payload whose frame fits, across every varint width", () => {
+		const budgets = [2n, 3n, 64n, 65n, 66n, 67n, 1200n, 1201n, 16385n, 16386n, 16387n, 16388n, 16389n];
+		for (const max of [1n << 30n, VarInt.MAX]) for (let i = -10n; i <= 0n; i++) budgets.push(max + i);
+		for (const budget of budgets) {
+			const payload = Frame.maxDatagramPayload(budget);
+			expect(encoded(payload)).toBeLessThanOrEqual(budget);
+			expect(encoded(payload + 1n)).toBeGreaterThan(budget);
+		}
+	});
+
+	test("a budget too small for a payload byte leaves none", () => {
+		for (const budget of [0n, 1n, 2n]) expect(Frame.maxDatagramPayload(budget)).toBe(0n);
 	});
 });

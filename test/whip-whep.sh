@@ -19,6 +19,11 @@ harness_spawn relay "$HARNESS_RUN/relay.log" "$HARNESS_RUN/moq-relay" test/strea
 harness_ready "$relay/certificate.sha256" 30 "$HARNESS_PID"
 
 for engine in chromium firefox; do
+    case "$engine" in
+        chromium) udp=(--udp-bind 127.0.0.1:0) ;;
+        # Firefox needs the routed candidate from the default dual-stack bind.
+        firefox) udp=() ;;
+    esac
     urls=()
     for role in import export; do
         harness_port "$engine-$role"
@@ -26,7 +31,7 @@ for engine in chromium firefox; do
         url="http://$addr/$engine.hang"
         harness_spawn "$engine-$role" "$HARNESS_RUN/$engine-$role.log" "$HARNESS_RUN/moq" \
             --connect "$relay" --broadcast "$engine.hang" "$role" webrtc --listen "$addr" \
-            --udp-bind 127.0.0.1:0 --cors-origin "$relay"
+            "${udp[@]}" --cors-origin "$relay"
         # The signaling listeners have no GET route. Wait for the CORS preflight.
         curl -fs --retry-connrefused --retry 5 --max-time 5 -X OPTIONS "$url"
         urls+=("$url")

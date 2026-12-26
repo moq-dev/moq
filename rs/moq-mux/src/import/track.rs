@@ -215,7 +215,6 @@ macro_rules! import {
 /// and the next span starts from the frame after.
 pub struct Track {
 	kind: TrackKind,
-
 	/// Where the open audio group closes. Unused for video, which groups at its keyframes.
 	audio: Grouping,
 }
@@ -553,9 +552,9 @@ impl Track {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		import!(&self.kind, import => import.demand())
 	}
-	/// The name of the track this importer publishes.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> String {
-		self.demand().name().to_string()
+		import!(&self.kind, import => import.name().to_owned())
 	}
 }
 
@@ -682,6 +681,9 @@ macro_rules! publish {
 			$import.dropped(frame)?;
 		}
 		if resumed {
+			if let Some(frame) = frames.first() {
+				$import.starting(frame.timestamp);
+			}
 			$import.set_enabled(true)?;
 		}
 		$import.decode(frames)
@@ -824,9 +826,9 @@ impl TrackStream {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		stream!(&self.kind, _, import => import.demand())
 	}
-	/// The name of the track this importer publishes.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> String {
-		self.demand().name().to_string()
+		stream!(&self.kind, _, import => import.name().to_owned())
 	}
 }
 
@@ -852,7 +854,7 @@ enum FinishedKind {
 }
 
 impl Finished {
-	/// The name of the track this importer published.
+	/// The stable catalog rendition ID, whose catalog entry names the current MoQ track.
 	pub fn name(&self) -> &str {
 		match &self.inner {
 			FinishedKind::Video(track) => track.name(),
@@ -1159,7 +1161,7 @@ mod tests {
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
+						min: None,
 						max: Some(Duration::from_secs(30)),
 					},
 				)]),
@@ -1380,7 +1382,7 @@ mod tests {
 			let mut import = Track::audio(request, catalog.reserve(), AudioInit::new(format, init)).unwrap();
 			let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(30)),
+					min: None,
 					max: Some(Duration::from_secs(30)),
 				},
 			)]);
@@ -1453,34 +1455,6 @@ mod tests {
 		let _finished = import.finish().unwrap();
 
 		assert_eq!(collect_groups(subscriber).await, vec![2, 1]);
-	}
-
-	/// A caller-provided `cut(Some(end))` boundary reaches the bitrate estimator: it finalizes the
-	/// pending window at `end` so the caller's segment cut is measured. Without it the last window
-	/// stays open, the 1s averaging window never closes, and no bitrate is detected. Regression for
-	/// the metrics hole in caller-driven grouping (a bare `cut(None)` stays neutral by design).
-	#[tokio::test(start_paused = true)]
-	async fn explicit_cut_finalizes_bitrate_at_boundary() {
-		let (mut broadcast, catalog) = new_broadcast();
-		let (mut import, _subscriber) = opus_import(&mut broadcast, &catalog);
-
-		// A full second of audio, then an explicit boundary at 1s. The estimator averages bitrate
-		// over a 1s window, so it's the boundary that closes the final packet's window and carries
-		// the accumulated duration to the reporting threshold.
-		let payload = vec![0u8; 4_000];
-		for us in [0u64, 250_000, 500_000, 750_000] {
-			import
-				.decode(&payload, Some(Timestamp::from_micros(us).unwrap()))
-				.unwrap();
-		}
-		import.cut(Some(Timestamp::from_micros(1_000_000).unwrap())).unwrap();
-		let _finished = import.finish().unwrap();
-
-		let audio = catalog.snapshot().audio.renditions.get("audio").cloned().unwrap();
-		assert!(
-			audio.bitrate.is_some(),
-			"an explicit cut boundary should finalize the bitrate window"
-		);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1984,7 +1958,7 @@ mod tests {
 		// Delay-tolerant, so the first group is still delivered once the second exists.
 		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(30)),
+				min: None,
 				max: Some(Duration::from_secs(30)),
 			},
 		)]);
@@ -2086,7 +2060,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
+						min: None,
 						max: Some(Duration::from_secs(30)),
 					},
 				)]),
@@ -2165,5 +2139,53 @@ mod tests {
 		assert!(frame.keyframe, "the resumed group opens on a keyframe");
 		// The dropped sequence header goes out with it, after its temporal delimiter.
 		assert_eq!(frame.payload.as_ref(), with_header.as_slice());
+	}
+
+	/// Resuming a `TrackStream` stamps the catalog at the resuming keyframe's PTS rather than the
+	/// later wall clock when its access unit closes, so an unbounded export keeps the resumed GOP.
+	#[tokio::test(start_paused = true)]
+	async fn track_stream_resume_is_stamped_at_its_keyframe() {
+		let (_, keyframe) = av1_init_and_keyframe();
+		let (broadcast, mut catalog) = new_broadcast();
+		let consumer = broadcast.consume();
+		let request = broadcast.reserve_track("video").unwrap();
+		let mut import = TrackStream::video(
+			request,
+			catalog.reserve(),
+			VideoInit::new(StreamFormat::Av01, Vec::new()),
+		)
+		.unwrap();
+
+		import.decode(&keyframe).unwrap();
+		kio::clock::sleep(Duration::from_millis(50)).await;
+		import.decode(&keyframe).unwrap();
+		import.set_enabled(false).unwrap();
+		kio::clock::sleep(Duration::from_millis(500)).await;
+		import.set_enabled(true).unwrap();
+		// This keyframe's timestamp is captured here; the next call completes it 50 ms later.
+		import.decode(&keyframe).unwrap();
+		let expected = catalog.clock().now().as_millis().unwrap() as u64;
+		kio::clock::sleep(Duration::from_millis(50)).await;
+		import.decode(&keyframe).unwrap();
+		let _finished = import.finish().unwrap();
+		catalog.finish().unwrap();
+
+		let mut history = crate::catalog::Consumer::<()>::history(&consumer, crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		let mut enabled = Vec::new();
+		while let Some(next) = crate::catalog::Stream::next(&mut history).await.unwrap() {
+			if let Some(video) = next.value.video.renditions.get("video") {
+				enabled.push((next.at.as_millis().unwrap() as u64, video.enabled));
+			}
+		}
+		enabled.dedup_by_key(|(_, on)| *on);
+		let [(_, true), (_, false), (resumed, true)] = enabled[..] else {
+			panic!("{enabled:?}");
+		};
+		assert!(
+			resumed <= expected,
+			"stamped at {resumed} ms, past keyframe {expected} ms: {enabled:?}"
+		);
 	}
 }

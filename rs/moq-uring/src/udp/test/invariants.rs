@@ -24,6 +24,7 @@ impl Scenario for Step {
 			free: vec![],
 			waiters: Default::default(),
 			stalled: false,
+			answers: 0,
 			error: None,
 		};
 		let metrics = std::sync::Arc::<Counters>::default();

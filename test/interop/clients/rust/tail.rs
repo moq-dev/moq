@@ -10,6 +10,12 @@
 //! says the subscriber read the last one. `late` writes the head of group 0 before connecting
 //! and the rest only once the harness relays that the subscriber read it, so a join that skips
 //! the head stalls rather than racing the publisher.
+
+#![expect(
+	deprecated,
+	reason = "interop covers groups that end without a declared end, as released peers send them"
+)]
+
 use moq_net::frame::Frame;
 use std::time::Duration;
 
@@ -288,11 +294,11 @@ async fn main() -> anyhow::Result<()> {
 				return Ok(());
 			}
 			if late {
-				// Join the latest group as a player does, group 0, whose head predates the
+				// Join the live edge as a player does, at group 0, whose head predates the
 				// subscription.
 				let options = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::ZERO),
+						min: None,
 						max: Some(Duration::from_secs(5)),
 					},
 				)]);

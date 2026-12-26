@@ -25,6 +25,10 @@
 //! subscriptions and the backlog each holds, so every group waits for a stream grant. A
 //! publisher that parks state per backlogged group pays for it on each grant, which shows
 //! as a slope over the backlog.
+//! `session_delivery_scale` (whole groups) and `session_delivery_paced` (frame by frame, as
+//! live media arrives) cross publisher sessions with viewer sessions and count delivered
+//! frames, so a relay cost that grows with either table lifts the time per frame. Publishers
+//! beyond the viewers stay silent, and viewers beyond the publishers share broadcasts.
 //! `session_delivery_prefixes` holds silent broadcasts open on one viewer session beside the
 //! one it watches, against a fixed route table. Each is an announce request the session
 //! keeps, so a per-group cost that grows with them shows as a slope over `follow`.
@@ -41,6 +45,11 @@
 //!
 //! `session_join_*` times a new viewer connecting, resolving a broadcast, and
 //! receiving its latest group, swept over what the relays already announce.
+//!
+//! `relay_join_audience` times viewers joining one track that others already watch, swept over
+//! that audience and over how many join together. Nothing is written meanwhile, so the audience
+//! costs only what a join wakes it for: a slope over `audience` is work every viewer repeats
+//! per join.
 //!
 //! `session_announce` times one broadcast announced and withdrawn beside many a publisher
 //! already announces, until every viewer session saw both, swept over those broadcasts and
@@ -84,11 +93,15 @@
 //! Run with `cargo bench -p moq-net --features _fuzz --bench session`, which runs each case
 //! once, or time them with swole.
 
-#![allow(
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+#![expect(
 	dead_code,
 	reason = "the model and relay entry points use different scenario subsets"
 )]
-#![allow(
+#![expect(
 	clippy::disallowed_types,
 	reason = "benchmarks time work independently of the protocol clock"
 )]
@@ -99,6 +112,8 @@
 
 #[path = "../../tests/integration/support/harness.rs"]
 mod harness;
+#[path = "../../tests/integration/support/lite07.rs"]
+mod lite07;
 #[path = "../../tests/integration/support/mock.rs"]
 pub(crate) mod mock;
 pub(crate) mod watches;
@@ -227,7 +242,7 @@ impl Shape {
 	fn subscription(&self) -> Option<track::Subscription> {
 		(self.burst > 1).then(|| {
 			track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-				min: Some(Duration::from_secs(30)),
+				min: None,
 				max: Some(Duration::from_secs(30)),
 			})])
 		})
@@ -264,9 +279,14 @@ impl Shape {
 		if self.paced { 1 } else { self.group_frames }
 	}
 
+	/// Frames every viewer reads in one round, summed over the viewers.
+	fn delivered(&self) -> usize {
+		self.viewers * self.watch * self.burst * self.frames()
+	}
+
 	/// Payload bytes every viewer reads in one round.
 	fn expected(&self) -> usize {
-		self.viewers * self.watch * self.burst * self.frames() * self.frame
+		self.delivered() * self.frame
 	}
 
 	fn id(&self, version: &str) -> String {
@@ -1028,7 +1048,7 @@ impl<B: Backend> Room<B> {
 						transport.blocked_after(viewer.blocked).await;
 						transport.release_split();
 					};
-					futures::join!(read, release).0
+					futures_util::future::join(read, release).await.0
 				} else {
 					read.await
 				};
@@ -1325,7 +1345,7 @@ pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
 			let subscription = match case.timeline {
 				Timeline::Live { groups } => Some(track::Subscription::from(
 					track::Range::from(track::Start::Live {
-						min: Some(Duration::ZERO),
+						min: None,
 						max: Some(Duration::from_secs(groups as u64)),
 					})
 					.with_order(track::Order::Ascending),
@@ -1414,6 +1434,11 @@ impl Case {
 	/// Payload bytes every viewer reads in one round.
 	pub(crate) fn bytes(self) -> usize {
 		self.shape.expected()
+	}
+
+	/// Frames every viewer reads in one round.
+	pub(crate) fn frames(self) -> usize {
+		self.shape.delivered()
 	}
 
 	/// Datagrams every viewer reads in one datagram round.
@@ -1626,31 +1651,27 @@ pub(crate) fn delivery_compression() -> Vec<Case> {
 	}))
 }
 
-pub(crate) fn delivery_publishers() -> Vec<Case> {
-	delivery([1, 16, 256].map(|publishers| Shape {
-		publishers,
-		..Shape::BASE
-	}))
-}
-
-pub(crate) fn delivery_viewers() -> Vec<Case> {
-	delivery([1, 16, 256].map(|viewers| Shape { viewers, ..Shape::BASE }))
-}
-
-/// Live media: every hop serves each group frame by frame.
+/// Live media over independent publishers and viewers: every hop serves each group frame by
+/// frame. The 256-publisher rows are [`delivery_scale`]'s alone, to keep this one short.
 pub(crate) fn delivery_paced() -> Vec<Case> {
-	delivery([1, 16, 256].map(|viewers| Shape {
-		viewers,
-		paced: true,
-		..Shape::BASE
+	delivery([1, 16].into_iter().flat_map(|publishers| {
+		[1, 16, 256].map(move |viewers| Shape {
+			publishers,
+			viewers,
+			paced: true,
+			..Shape::BASE
+		})
 	}))
 }
 
+/// Whole groups over independent publishers and viewers.
 pub(crate) fn delivery_scale() -> Vec<Case> {
-	delivery([16, 64, 256].map(|n| Shape {
-		publishers: n,
-		viewers: n,
-		..Shape::BASE
+	delivery([1, 16, 256].into_iter().flat_map(|publishers| {
+		[1, 16, 256].map(move |viewers| Shape {
+			publishers,
+			viewers,
+			..Shape::BASE
+		})
 	}))
 }
 
@@ -1943,6 +1964,97 @@ pub(crate) fn join_stale() -> Vec<Case> {
 
 pub(crate) fn join_relays() -> Vec<Case> {
 	cases([1, 2, 8].map(|relays| Shape { relays, ..Shape::BASE }), false)
+}
+
+/// `joins` viewers joining together on one track `audience` others already watch, over
+/// moq-lite-07, whose upstream answers each join.
+#[derive(Clone, Copy)]
+pub(crate) struct Audience {
+	audience: usize,
+	joins: usize,
+}
+
+impl fmt::Display for Audience {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "audience={}/joins={}", self.audience, self.joins)
+	}
+}
+
+impl Audience {
+	pub(crate) fn joins(self) -> usize {
+		self.joins
+	}
+}
+
+pub(crate) fn audiences() -> Vec<Audience> {
+	[1, 100, 500, 2000]
+		.into_iter()
+		.flat_map(|audience| [1, 8, 32].map(|joins| Audience { audience, joins }))
+		.collect()
+}
+
+/// An audience that read the latest group and waits for the next.
+pub(crate) struct Watched<B: Backend> {
+	cluster: Cluster<B>,
+	joins: usize,
+	_audience: Vec<Viewer>,
+	/// The viewers the last call joined, left after the measurement.
+	joined: Vec<Viewer>,
+}
+
+impl<B: Backend> Watched<B> {
+	/// Connect `count` viewers, then subscribe them all at once and read each one's latest group.
+	async fn join(cluster: &mut Cluster<B>, count: usize) -> Vec<Viewer> {
+		let mut viewers = Vec::with_capacity(count);
+		for _ in 0..count {
+			viewers.push(cluster.join(0, false).await);
+		}
+		futures_util::future::join_all(viewers.iter_mut().map(async |viewer| {
+			viewer.watch(&path(0), &[TRACK], None).await;
+			assert_eq!(read_group(&mut viewer.subscribers[0]).await, Shape::BASE.frame);
+		}))
+		.await;
+		viewers
+	}
+}
+
+pub(crate) fn watching<B: Backend>(case: Audience) -> Running<Watched<B>> {
+	let shape = Shape {
+		publishers: 1,
+		..Shape::BASE
+	};
+	Running::retired(runtime(), async move {
+		let mut cluster = Cluster::<B>::new("moq-lite-07", shape, false).await;
+		let payload = Bytes::from(vec![0; shape.frame]);
+		let group = cluster.tracks[0]
+			.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), payload))
+			.unwrap();
+		group.finish().unwrap();
+		let audience = Watched::join(&mut cluster, case.audience).await;
+		Watched {
+			cluster,
+			joins: case.joins,
+			_audience: audience,
+			joined: Vec::new(),
+		}
+	})
+}
+
+pub(crate) fn join_watched<B: Backend>(fixture: &mut Running<Watched<B>>) {
+	let (runtime, fixture) = fixture.parts();
+	fixture.joined = runtime.block_on(Watched::join(&mut fixture.cluster, fixture.joins));
+}
+
+/// Let the joined viewers leave, and everything they wake settle, outside the measurement.
+pub(crate) fn leave_watched<B: Backend>(fixture: &mut Running<Watched<B>>) {
+	let (runtime, fixture) = fixture.parts();
+	let joined = std::mem::take(&mut fixture.joined);
+	runtime.block_on(async {
+		drop(joined);
+		for _ in 0..16 {
+			tokio::task::yield_now().await;
+		}
+	});
 }
 
 /// One more broadcast announced and withdrawn beside `broadcasts` a publisher already
@@ -2711,7 +2823,7 @@ impl<B: Backend> Dense<B> {
 		let mut viewer = self.cluster.join(0, false).await;
 		viewer._pair.server_transport.stop_recording();
 		let origin = viewer.origin.consume();
-		let broadcasts = futures::future::join_all(self.paths.iter().map(|path| {
+		let broadcasts = futures_util::future::join_all(self.paths.iter().map(|path| {
 			let mut follow = origin.follow(path, None).unwrap();
 			async move { follow.available().await.unwrap().unwrap() }
 		}))
@@ -2721,8 +2833,8 @@ impl<B: Backend> Dense<B> {
 				.iter()
 				.map(|name| broadcast.track(name.as_str()).unwrap().subscribe(None))
 		});
-		viewer.subscribers = futures::future::try_join_all(subscribes).await.unwrap();
-		futures::future::join_all(
+		viewer.subscribers = futures_util::future::try_join_all(subscribes).await.unwrap();
+		futures_util::future::join_all(
 			viewer
 				.subscribers
 				.iter_mut()
@@ -2902,10 +3014,8 @@ pub(crate) fn unstorm<B: Backend>(fixture: &mut Running<Storming<B>>) {
 macro_rules! benches {
 	($backend:ident) => {
 		$crate::session::benches!(@delivery $backend, session_delivery_compression, delivery_compression, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_publishers, delivery_publishers, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_viewers, delivery_viewers, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_paced, delivery_paced, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_scale, delivery_scale, bytes = bytes);
+		$crate::session::benches!(@delivery $backend, session_delivery_paced, delivery_paced, items = frames);
+		$crate::session::benches!(@delivery $backend, session_delivery_scale, delivery_scale, items = frames);
 		$crate::session::benches!(@delivery $backend, session_delivery_broadcasts, delivery_broadcasts, bytes = bytes);
 		$crate::session::benches!(@delivery $backend, session_delivery_watch, delivery_watch, bytes = bytes);
 		$crate::session::benches!(@delivery $backend, session_delivery_prefixes, delivery_prefixes, bytes = bytes);

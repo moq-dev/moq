@@ -4,7 +4,7 @@
  * Creates paired client/server transports connected by in-memory streams.
  */
 
-import { Duration, sleep } from "@moq/clock";
+import { Duration, Instant, now, sleep } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import type { Getter } from "@moq/signals";
 import { Consumer as BroadcastConsumer } from "./broadcast.ts";
@@ -79,7 +79,53 @@ type StreamSet = Set<(err: Error) => void>;
 /** The data one side writes, queued in order while {@link MockTransport.hold} stalls its delivery. */
 type Held = { queue?: (() => void)[] };
 
-type Written = { first?: number; bytes: number };
+type Written = { first?: number; bytes: number; chunks: Uint8Array[] };
+
+/** How fast a side sends its uni streams, and the delay the queue in front of them holds. */
+export interface Bottleneck {
+	/** Bytes per second. */
+	rate: number;
+	queue: Duration;
+}
+
+/**
+ * A side's uni streams crossing a {@link Bottleneck}, as a bufferbloated link holds what its sender's
+ * congestion window put there. A writer finding the queue full waits, and the streams waiting go in
+ * send order. Mirrors the Rust mock's `Pipe`.
+ */
+class Pipe {
+	#busy = Instant.ZERO;
+	readonly #limit: Bottleneck;
+	#waiting = new Set<{ order: () => number }>();
+
+	constructor(limit: Bottleneck) {
+		this.#limit = limit;
+	}
+
+	/** Take `bytes` of a stream ranked by `order` once it has room, unless `ended` meanwhile. */
+	async send(bytes: number, order: () => number, ended: () => boolean): Promise<void> {
+		const time = Duration.micros(Math.ceil((bytes * 1_000_000) / this.#limit.rate));
+		const turn = { order };
+		this.#waiting.add(turn);
+		try {
+			while (!ended()) {
+				const full = this.#busy.since(now()).saturatingSub(this.#limit.queue);
+				// Room goes to the stream first in line, which gets this write's time to take it.
+				const behind = [...this.#waiting].some((other) => other.order() > order());
+				if (full.isZero() && !behind) break;
+				await sleep(full.isZero() ? time : full);
+			}
+		} finally {
+			this.#waiting.delete(turn);
+		}
+		this.#busy = now().saturatingAdd(this.#busy.since(now())).saturatingAdd(time);
+	}
+
+	/** When what was sent last leaves. */
+	get busy(): Instant {
+		return this.#busy;
+	}
+}
 
 /**
  * What the peer sees of a local reset or stop reason: only its code, as on a real wire.
@@ -100,6 +146,7 @@ function newStream(
 	held: Held,
 	latency?: Duration,
 	written?: Written,
+	pipe?: Pipe,
 ): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
 	let reader!: ReadableStreamDefaultController<Uint8Array>;
 	// On a link with latency each write, close and reset lands that long after it was made, in
@@ -109,7 +156,8 @@ function newStream(
 			op();
 			return;
 		}
-		void sleep(latency).then(() => {
+		const queued = pipe ? pipe.busy.since(now()) : Duration.ZERO;
+		void sleep(latency.add(queued)).then(() => {
 			try {
 				op();
 			} catch {
@@ -158,11 +206,18 @@ function newStream(
 				// Copy each chunk to simulate real WebTransport's kernel-boundary copy.
 				// Without this, Writer's scratch buffer reuse corrupts queued data.
 				const copy = new Uint8Array(chunk);
+				if (written) written.chunks.push(copy);
 				if (held.queue) {
 					// Sent, as into a kernel buffer, but not yet delivered.
 					held.queue.push(() => reader.enqueue(copy));
 					return;
 				}
+				if (pipe)
+					await pipe.send(
+						copy.byteLength,
+						() => (writable as SendStream).sendOrder ?? 0,
+						() => ended,
+					);
 				if (latency) {
 					// In flight, as through a deep buffer: the writer never waits on the reader.
 					land(() => reader.enqueue(copy));
@@ -184,7 +239,8 @@ function newStream(
 				land(() => reader.error(onWire(reason, "reset stream")));
 			},
 		},
-		WRITABLE_STRATEGY,
+		// A bottleneck's own queue is the one that fills.
+		pipe ? { highWaterMark: 1 } : WRITABLE_STRATEGY,
 	);
 
 	streams.add((err) => {
@@ -258,6 +314,7 @@ export class MockTransport implements WebTransport {
 
 	// How long stream data takes to reach the peer, in each direction.
 	#latency?: Duration;
+	#pipe?: Pipe;
 
 	constructor(
 		protocol: string,
@@ -395,8 +452,9 @@ export class MockTransport implements WebTransport {
 		if (held) deliver(held);
 	}
 
-	setPeer(peer: MockTransport, latency?: Duration) {
+	setPeer(peer: MockTransport, latency?: Duration, bottleneck?: Bottleneck) {
 		this.#peer = peer;
+		this.#pipe = bottleneck && new Pipe(bottleneck);
 		this.#streams = peer.#streams;
 		this.#latency = latency;
 	}
@@ -408,7 +466,7 @@ export class MockTransport implements WebTransport {
 		// One stream for each direction
 		let written: Written | undefined;
 		if (this.#bidiWrites) {
-			written = { bytes: 0 };
+			written = { bytes: 0, chunks: [] };
 			this.#bidiWrites.push(written);
 		}
 		const c2s = newStream(this.#streams, this.#held, this.#latency, written);
@@ -458,10 +516,10 @@ export class MockTransport implements WebTransport {
 		}
 		let written: Written | undefined;
 		if (this.#uniWrites) {
-			written = { bytes: 0 };
+			written = { bytes: 0, chunks: [] };
 			this.#uniWrites.push(written);
 		}
-		const c2s = newStream(this.#streams, held, this.#latency, written);
+		const c2s = newStream(this.#streams, held, this.#latency, written, this.#pipe);
 
 		// Record before handing the peer its end, so a peer that waits for the stream to arrive
 		// always finds it here.
@@ -576,6 +634,9 @@ export interface MockTransportOptions {
 	 * clock (default none). Datagrams and the session's own close stay immediate.
 	 */
 	latency?: Duration;
+
+	/** What the server's uni streams cross on their way to the client, with a {@link latency}. */
+	bottleneck?: Bottleneck;
 }
 
 /**
@@ -598,6 +659,6 @@ export function createMockTransportPair(
 		server.stats = { ...options.stats };
 	}
 	client.setPeer(server, options?.latency);
-	server.setPeer(client, options?.latency);
+	server.setPeer(client, options?.latency, options?.bottleneck);
 	return { client, server };
 }

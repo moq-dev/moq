@@ -45,7 +45,7 @@ pub(crate) mod object;
 mod request_queue;
 mod resume;
 #[cfg(feature = "_fuzz")]
-pub use resume::bench::SkipSwitch;
+pub use resume::bench::{HeadSwitch, SkipSwitch};
 // What a front's standby compares: the frames another route reported that a track's copy lacks.
 mod standby;
 // What a front's rival compares: another identity at the path advancing while its own is silent.
@@ -62,6 +62,9 @@ mod slots;
 mod spans_model;
 mod subscription;
 mod time;
+// The relays a track comes through, told from relay to relay.
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+pub(crate) mod via;
 mod weak_cache;
 
 use request_queue::RequestQueue;
@@ -75,13 +78,13 @@ pub mod origin {
 	pub use super::follow::Following;
 	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
-	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::Mounted;
 	#[cfg(all(feature = "async", test))]
 	pub(crate) use super::origin_impl::filed;
 	#[cfg(feature = "async")]
 	// private: capability gap
 	pub(crate) use super::origin_impl::{Admission, Lookup};
+	#[cfg(feature = "async")]
+	pub(crate) use super::origin_impl::{Affected, Hold, Limited, Mounted};
 	pub(crate) use super::origin_impl::{Binding, Bindings};
 	pub use super::origin_impl::{
 		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
@@ -89,6 +92,8 @@ pub mod origin {
 	};
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
+	#[cfg(feature = "async")]
+	pub(crate) use super::origin_impl::{Feed, FeedKey, Feeds};
 	#[cfg(feature = "_relay")]
 	pub use super::origin_impl::{Inspection, Provenance};
 
@@ -111,9 +116,9 @@ pub use origin_impl::Consume;
 // plain ids.
 pub(crate) use origin_impl::{Hop, Hops, InvalidHop};
 
-// Held by a session while its peer's initial announcements arrive.
+// Held by a session while its peer's initial announcements arrive, and counted on its landing.
 #[cfg(feature = "async")]
-pub(crate) use origin_impl::Snapshot;
+pub(crate) use origin_impl::{Landing, Owed, Snapshot};
 
 // What a client session asks its peer to announce, as the origin's readers change.
 #[cfg(feature = "async")]

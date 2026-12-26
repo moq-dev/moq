@@ -14,6 +14,8 @@ fi
 AQ_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WORKSPACE=$(cd "$AQ_DIR/../.." && pwd)
 CLIENT="$AQ_DIR/clients/js"
+# The rates and sizes the A/V rows encode, which their analysis grades against.
+LADDER="$AQ_DIR/ladder.json"
 
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source "$AQ_DIR/../lib/harness.sh"
@@ -21,23 +23,10 @@ source "$AQ_DIR/../lib/harness.sh"
 # Captured before the parse consumes it, so the rerun command carries every flag.
 RERUN="$(harness_env AQ_PROFILE RELAY_BIN)just test audio-quality$(harness_argv "$@")"
 
-ALL_PROFILES=(near-zero mild wide bursty step congestion fixed-250)
-# Audio beside a video ladder through an impaired downlink, shaped by the profiles under profiles/.
-# Run on their own (`--av`): they play longer than the tone rows, and only the browser plays video.
-AV_PROFILES=(av-bloat av-staircase av-wifi)
-ALL_RUNTIMES=(chromium native)
-ALL_CODECS=(opus aac)
-
-# Every recorded trace is a profile too, replayed through the ring instead of played in a browser.
-ALL_TRACES=()
-for trace in "$AQ_DIR"/traces/*.json; do
-    ALL_TRACES+=("$(basename "$trace" .json)")
-done
-
-PROFILES=("${ALL_PROFILES[@]}" "${ALL_TRACES[@]}")
-RUNTIMES=("${ALL_RUNTIMES[@]}")
-CODECS=("${ALL_CODECS[@]}")
-DURATION=""
+# The flags that pick rows, which matrix.ts checks and expands.
+SELECT=()
+PROFILES=()
+CODECS=()
 SEED=7
 OUT=""
 LIST=0
@@ -45,18 +34,7 @@ ENFORCE=0
 CAPTURE=0
 TRACE=0
 LISTEN=0
-PROFILES_SET=0
-# The listening lane: real clips (clips/README.md) through both players, recorded and exported.
-ALL_CLIPS=(speech music)
-LISTEN_PROFILES=(near-zero congestion evict drift-slow drift-fast bluetooth ptt)
-CLIPS=("${ALL_CLIPS[@]}")
 PROFILE="${AQ_PROFILE:-debug}"
-
-split() {
-    local IFS=,
-    # shellcheck disable=SC2206  # splitting on commas is the point
-    SPLIT=($1)
-}
 
 need() {
     if [[ $2 -lt 2 || -z "${3:-}" || "${3:-}" == -* ]]; then
@@ -69,35 +47,26 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --profiles)
             need "$1" $# "${2:-}"
-            split "$2"
-            PROFILES=("${SPLIT[@]}")
-            PROFILES_SET=1
+            PROFILES=("$1" "$2")
             shift 2
             ;;
         --replays)
             # Only the recorded traces: seconds, and no browser, relay, or shaper.
-            PROFILES=("${ALL_TRACES[@]}")
+            PROFILES=("$1")
             shift
             ;;
         --av)
-            PROFILES=("${AV_PROFILES[@]}")
+            PROFILES=("$1")
             shift
             ;;
-        --runtimes)
+        --runtimes | --clips | --duration)
             need "$1" $# "${2:-}"
-            split "$2"
-            RUNTIMES=("${SPLIT[@]}")
+            SELECT+=("$1" "$2")
             shift 2
             ;;
         --codecs)
             need "$1" $# "${2:-}"
-            split "$2"
-            CODECS=("${SPLIT[@]}")
-            shift 2
-            ;;
-        --duration)
-            need "$1" $# "${2:-}"
-            DURATION="$2"
+            CODECS=("$1" "$2")
             shift 2
             ;;
         --seed)
@@ -131,13 +100,8 @@ while [[ $# -gt 0 ]]; do
             # Real speech and music instead of the tone, recorded rather than graded. --profiles picks
             # among the listening profiles.
             LISTEN=1
+            SELECT+=("$1")
             shift
-            ;;
-        --clips)
-            need "$1" $# "${2:-}"
-            split "$2"
-            CLIPS=("${SPLIT[@]}")
-            shift 2
             ;;
         *)
             echo "unknown arg: $1" >&2
@@ -146,85 +110,40 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Listening exports 30 s from the clip's first start past a 5 s warmup, so up to 17 s in, and
-# hears congestion's collapse at 25-26.5 s and its recovery. A minute otherwise, or 85 s with an
-# A/V profile: twenty seconds past the staircase's last change at 66 s.
-[[ $LISTEN -eq 0 || -n "$DURATION" ]] || DURATION=50
-if [[ -z "$DURATION" ]]; then
-    DURATION=60
-    for p in "${PROFILES[@]}"; do
-        [[ " ${AV_PROFILES[*]} " != *" $p "* ]] || DURATION=85
-    done
-fi
-if [[ ! "$DURATION" =~ ^[0-9]+$ ]] || ((DURATION <= 5)); then
-    echo "error: --duration must be whole seconds, more than the 5s warmup (got '$DURATION')" >&2
-    exit 2
-fi
 if [[ ! "$SEED" =~ ^[0-9]+$ ]]; then
     echo "error: --seed must be a non-negative integer (got '$SEED')" >&2
     exit 2
 fi
 
-valid() {
-    local want="$1" name="$2"
-    shift 2
-    local known
-    for known in "$@"; do
-        [[ "$known" == "$want" ]] && return 0
-    done
-    echo "error: unknown $name '$want' (known: $*)" >&2
-    exit 2
-}
-# The A/V profiles' last rate change, in whole seconds from shaper startup, rounded up.
-last_change() {
-    awk -F'"' '/^at = / {
-            v = $2
-            if (v ~ /^[0-9.]+ms$/) ms = v + 0
-            else if (v ~ /^[0-9.]+s$/) ms = (v + 0) * 1000
-            else { print "error: " FILENAME ": at = \"" v "\" is not in ms or s" > "/dev/stderr"; bad = 1; exit }
-            if (ms > last) last = ms
+need_tools() {
+    local tool
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null 2>&1 || {
+            echo "error: $tool not found; run inside 'nix develop'" >&2
+            exit 1
         }
-        END { if (bad) exit 2; print int((last + 999) / 1000) }' "$AQ_DIR/profiles/$1.toml"
+    done
 }
+need_tools bun
 
-is_av() { [[ " ${AV_PROFILES[*]} " == *" $1 "* ]]; }
+DURATION=""
+ROWS=()
+TRACES=()
+selected=$(bun "$CLIENT/matrix.ts" ${PROFILES[@]+"${PROFILES[@]}"} ${CODECS[@]+"${CODECS[@]}"} ${SELECT[@]+"${SELECT[@]}"})
+while read -r kind value; do
+    case "$kind" in
+        duration) DURATION="$value" ;;
+        row) ROWS+=("$value") ;;
+        trace) TRACES+=("$value") ;;
+    esac
+done <<<"$selected"
 
-if [[ $LISTEN -eq 1 ]]; then
-    # Every listening profile, unless --profiles named some of them.
-    [[ $PROFILES_SET -eq 1 ]] || PROFILES=("${LISTEN_PROFILES[@]}")
-    for p in "${PROFILES[@]}"; do valid "$p" "listening profile" "${LISTEN_PROFILES[@]}"; done
-    for c in "${CLIPS[@]}"; do valid "$c" clip "${ALL_CLIPS[@]}"; done
-fi
-
-for p in "${PROFILES[@]}"; do
-    [[ $LISTEN -eq 1 ]] || valid "$p" profile "${ALL_PROFILES[@]}" "${AV_PROFILES[@]}" "${ALL_TRACES[@]}"
-    if [[ "$p" == step || "$p" == congestion || "$p" == evict ]] && ((DURATION <= 30)); then
-        echo "error: --duration must exceed $p's change, which ends by 30s" >&2
-        exit 2
-    fi
-    if is_av "$p"; then
-        last=$(last_change "$p")
-        if ((DURATION <= last)); then
-            echo "error: --duration must exceed $p's change, which ends by ${last}s" >&2
-            exit 2
-        fi
-    fi
-done
-for r in "${RUNTIMES[@]}"; do valid "$r" runtime "${ALL_RUNTIMES[@]}"; done
-for c in "${CODECS[@]}"; do valid "$c" codec "${ALL_CODECS[@]}"; done
+is_av() { [[ "$1" == av-* ]]; }
 
 if [[ $LIST -eq 0 && -n "$OUT" && -d "$OUT" ]] && [[ -n "$(ls -A "$OUT" 2>/dev/null)" ]]; then
     echo "error: --out $OUT is not empty; remove it or name a new directory" >&2
     exit 2
 fi
-
-# The rate is part of the row key: a 44.1 kHz stream's frames do not land on a 48 kHz quantum.
-rate_of() {
-    case "$1" in
-        opus) echo 48000 ;;
-        aac) echo 44100 ;;
-    esac
-}
 
 # Every profile but the control adapts. The element and the player require a unit on a fixed delay.
 delay_of() {
@@ -252,7 +171,7 @@ shaper_of() {
 
 # What a row plays: the tone alone, or the media QA pattern's tone beside its picture as a ladder.
 broadcast_of() {
-    if is_clip "$1"; then
+    if [[ $LISTEN -eq 1 ]]; then
         echo "clip-$1$(clip_variant "$2").hang"
     elif is_av "$2"; then
         echo "av-$1.hang"
@@ -270,37 +189,6 @@ clip_variant() {
     esac
 }
 
-ROWS=()
-TRACES=()
-# A listening row is `<runtime>-<clip>-48000-<profile>`: the clip stands where a tone row's codec does.
-is_clip() { [[ " ${ALL_CLIPS[*]} " == *" $1 "* ]]; }
-for profile in "${PROFILES[@]}"; do
-    if [[ $LISTEN -eq 1 ]]; then
-        for clip in "${CLIPS[@]}"; do
-            for runtime in "${RUNTIMES[@]}"; do
-                # Only the browser has a mute button to press.
-                [[ "$runtime" == native && "$profile" == bluetooth ]] && continue
-                # Push-to-talk is speech, published from a browser microphone that ptt.ts opens whichever
-                # players listen.
-                [[ "$profile" == ptt && "$clip" != speech ]] && continue
-                ROWS+=("$runtime-$clip-48000-$profile")
-            done
-        done
-        continue
-    fi
-    if [[ " ${ALL_TRACES[*]} " == *" $profile "* ]]; then
-        TRACES+=("$profile")
-        continue
-    fi
-    for codec in "${CODECS[@]}"; do
-        for runtime in "${RUNTIMES[@]}"; do
-            # The native player plays no video, so it has no A/V row.
-            [[ "$runtime" == native ]] && is_av "$profile" && continue
-            ROWS+=("$runtime-$codec-$(rate_of "$codec")-$profile")
-        done
-    done
-done
-
 # Which rows need which player: the page and Playwright, or the native build and a null sink.
 BROWSER=0
 NATIVE=0
@@ -311,16 +199,13 @@ for tag in "${ROWS[@]}"; do
     esac
 done
 
-# Replays run the browser player's ring, so the native runtime has nothing to replay.
-[[ " ${RUNTIMES[*]} " == *" chromium "* ]] || TRACES=()
-
 # A trace's codec and rate are its recording's, so replay.ts names those rows.
 joined() {
     local IFS=,
     echo "$*"
 }
 replay=(bun "$CLIENT/replay.ts" --traces "$AQ_DIR/traces" --profiles "$(joined "${TRACES[@]}")")
-replay+=(--codecs "$(joined "${CODECS[@]}")")
+replay+=(${CODECS[@]+"${CODECS[@]}"})
 REPLAYS=()
 if [[ ${#TRACES[@]} -gt 0 ]]; then
     listed=$("${replay[@]}" --list)
@@ -334,15 +219,8 @@ if [[ $LIST -eq 1 ]]; then
     exit 0
 fi
 
-tools=(bun)
-[[ ${#ROWS[@]} -eq 0 ]] || tools+=(cargo ffmpeg)
-[[ $NATIVE -eq 0 ]] || tools+=(python3 pulseaudio)
-for tool in "${tools[@]}"; do
-    command -v "$tool" >/dev/null 2>&1 || {
-        echo "error: $tool not found; run inside 'nix develop'" >&2
-        exit 1
-    }
-done
+[[ ${#ROWS[@]} -eq 0 ]] || need_tools cargo ffmpeg jq
+[[ $NATIVE -eq 0 ]] || need_tools python3 pulseaudio
 
 harness_begin audio-quality "$RERUN"
 
@@ -421,25 +299,30 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
 
     # The media QA pattern, as the native media QA publisher sends it (test/interop's
     # `run_native_media`): a frame counter over a sweeping bar, and a tone stepping through its table,
-    # both off ffmpeg's timestamps. The picture goes out as three constant-rate rungs, so each rung's
-    # advertised bitrate is what it costs on the wire, and the player has a ladder to adapt along.
+    # both off ffmpeg's timestamps. The picture goes out as ladder.json's constant-rate rungs, so each
+    # rung's bitrate there is what it costs on the wire, and the player has a ladder to adapt along.
+    # The analysis reads the same file, since the catalog need not declare a bitrate.
     # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
     publish_av() {
-        local codec="$1" picture tone encoder
+        local codec="$1" rate="$2" picture tone encoder audio graph rungs
         picture=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts video)
-        tone=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts audio "$(rate_of "$codec")")
+        tone=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts audio "$rate")
         case "$codec" in
-            opus) encoder=(-c:a libopus -b:a 128k) ;;
-            aac) encoder=(-c:a aac -b:a 128k) ;;
+            opus) encoder=(-c:a libopus) ;;
+            aac) encoder=(-c:a aac) ;;
         esac
-        rung() { echo "-c:v:$1 libx264 -b:v:$1 $2 -minrate:v:$1 $2 -maxrate:v:$1 $2 -bufsize:v:$1 $3"; }
-        # shellcheck disable=SC2046  # each rung's flags are meant to split
+        audio=$(jq -er .audio "$LADDER")
+        graph=$(jq -er '.video | "[0:v]split=\(length)\([keys[] | "[s\(.)]"] | add);" +
+            (to_entries | map("[s\(.key)]scale=\(.value.width):\(.value.height)[v\(.key)]") | join(";"))' "$LADDER")
+        # Half a second of VBV buffer holds each rung to its rate.
+        rungs=$(jq -er '.video | to_entries | map(.key as $i | .value.bitrate as $b |
+            "-map [v\($i)] -c:v:\($i) libx264 -b:v:\($i) \($b) -minrate:v:\($i) \($b) -maxrate:v:\($i) \($b) -bufsize:v:\($i) \($b / 2)") |
+            join(" ")' "$LADDER")
+        read -ra rungs <<<"$rungs"
         ffmpeg -hide_banner -v error -re -f lavfi -i "$picture" -re -f lavfi -i "$tone" \
-            -filter_complex "[0:v]split=3[a][b][c];[a]scale=640:480[hi];[b]scale=480:360[mid];[c]null[lo]" \
-            -map '[hi]' -map '[mid]' -map '[lo]' -map 1:a \
-            $(rung 0 1200k 600k) $(rung 1 500k 250k) $(rung 2 200k 100k) \
+            -filter_complex "$graph" "${rungs[@]}" -map 1:a \
             -profile:v baseline -preset ultrafast -pix_fmt yuv420p \
-            -x264-params "keyint=30:min-keyint=30:scenecut=0:nal-hrd=cbr" "${encoder[@]}" \
+            -x264-params "keyint=30:min-keyint=30:scenecut=0:nal-hrd=cbr" "${encoder[@]}" -b:a "$audio" \
             -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - |
             "$MOQ" --connect "$RELAY_URL" --broadcast "av-$codec.hang" import fmp4
     }
@@ -475,17 +358,18 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
     fi
 
     # Only the publishers some row plays.
-    for codec in "${CODECS[@]}"; do
+    for codec in opus aac; do
         [[ $LISTEN -eq 0 ]] || break
         tone=0
         av=0
         for tag in "${ROWS[@]}"; do
-            IFS=- read -r _ row_codec _ profile <<<"$tag"
+            IFS=- read -r _ row_codec row_rate profile <<<"$tag"
             [[ "$row_codec" == "$codec" ]] || continue
+            rate="$row_rate"
             if is_av "$profile"; then av=1; else tone=1; fi
         done
         [[ $tone -eq 0 ]] || harness_spawn "pub-$codec" "$HARNESS_RUN/pub-$codec.log" "publish_$codec"
-        [[ $av -eq 0 ]] || harness_spawn "pub-av-$codec" "$HARNESS_RUN/pub-av-$codec.log" publish_av "$codec"
+        [[ $av -eq 0 ]] || harness_spawn "pub-av-$codec" "$HARNESS_RUN/pub-av-$codec.log" publish_av "$codec" "$rate"
     done
 
     # ── rows ────────────────────────────────────────────────────────────────
@@ -523,7 +407,7 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
         # A listening row records what the player rendered; the Bluetooth row mutes for 2 s in 6,
         # waking a simulated Bluetooth sink on each unmute.
         listen=()
-        if is_clip "$codec"; then
+        if [[ $LISTEN -eq 1 ]]; then
             listen=(--record)
             [[ "$profile" != bluetooth ]] || listen+=(--mute "6000,2000" --bluetooth 250)
         fi
@@ -570,7 +454,7 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
 
         # A listening row is heard and scored from its recording, below, not graded, and only if its
         # player played and its impairment acted.
-        if is_clip "$codec"; then
+        if [[ $LISTEN -eq 1 ]]; then
             if [[ $shaper_status -ne 0 ]]; then
                 echo "$tag: the shaper's profile never acted (status $shaper_status); not a $profile recording" >&2
                 failed=1
@@ -580,7 +464,7 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             continue
         fi
         analyze=(bun "$CLIENT/analyze.ts" --run "$HARNESS_RUN" --row "$tag")
-        ! is_av "$profile" || analyze+=(--shaper-profile "$AQ_DIR/profiles/$profile.toml")
+        ! is_av "$profile" || analyze+=(--shaper-profile "$AQ_DIR/profiles/$profile.toml" --ladder "$LADDER")
         "${analyze[@]}" >"$HARNESS_RUN/$tag.summary.md" || {
             echo "analyze failed for $tag" >&2
             failed=1

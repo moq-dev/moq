@@ -1,14 +1,31 @@
 #!/usr/bin/env python3
-"""Stage the pinned upstream suite with the relay's explicit subgroup scope."""
+"""Stage the pinned upstream suite with the relay's explicit scope."""
 
 import sys
 from pathlib import Path
+
+# FETCHes ending with the track's last group. Moxygen's origin never ends that group in the
+# track's life, so it is the live group, whose end a relay refuses to promise: see "History is
+# served in ranges" in rs/moq-net/INTEROP.md.
+LIVE_EDGE_FETCHES = (
+    "FETCH with ONE_SUBGROUP_PER_GROUP",
+    "FETCH specific range",
+    "FETCH with large objects",
+    "FETCH with end of group markers",
+    "FETCH with extensions",
+    "FETCH range A-E, B-D cached",
+    "FETCH range A-E cached, end of group markers",
+)
 
 
 def prepare(source: str) -> str:
     selection = '    local args=("$@")  # SC2124: assign as array\n\n    section_enabled || return 0\n'
     if source.count(selection) != 1:
         raise ValueError("upstream run_test selection changed")
+    for name in LIVE_EDGE_FETCHES:
+        if source.count(f'run_test "{name}"') != 1:
+            raise ValueError(f"upstream FETCH case changed: {name}")
+    live_edge = "|".join(f'"{name}"' for name in LIVE_EDGE_FETCHES)
     source = source.replace(
         selection,
         selection
@@ -31,7 +48,13 @@ def prepare(source: str) -> str:
                 ;;
         esac
     done
-""",
+    case "$test_name" in
+        LIVE_EDGE)
+            echo "EXCLUDED (FETCH through the live edge): $test_name"
+            return 0
+            ;;
+    esac
+""".replace("LIVE_EDGE", live_edge),
         1,
     )
     status = '    local exit_code="$2"\n'

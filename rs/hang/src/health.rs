@@ -286,7 +286,8 @@ pub struct Evidence {
 	pub verdict: Verdict,
 }
 
-/// The reporting connection's grade and its loss over the interval.
+/// The reporting connection's grade and measurements. A stale current sample keeps its values.
+#[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -304,6 +305,13 @@ pub struct Connection {
 	/// Packets lost over the interval.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub lost_packets: Option<u64>,
+	/// Sent bitrate over the age-adjusted span, in bits per second (publishers only, absent past u64).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bitrate: Option<u64>,
+	/// Publisher's age-adjusted sampling span, absent without a fresh previous sample and sent delta.
+	#[serde_as(as = "Option<Millis>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub span: Option<Duration>,
 }
 
 /// One rendition's grade and its delivery over the interval.
@@ -568,7 +576,7 @@ fn connection(link: &Link<'_>, role: Role, thresholds: &Thresholds) -> Connectio
 			unhealthy: limits.rtt.unhealthy.as_nanos() as f64 / 1e6,
 		},
 	)];
-	if role == Role::Publisher {
+	let (bitrate, span) = if role == Role::Publisher {
 		let loss = lost_bytes.zip(sent).and_then(|(lost, sent)| ratio(lost, sent));
 		// The counters were sampled `age` before each report, so they span the interval
 		// between the reports, widened by the earlier sample's age and narrowed by the later's.
@@ -578,6 +586,7 @@ fn connection(link: &Link<'_>, role: Role, thresholds: &Thresholds) -> Connectio
 				.checked_sub(link.current.age.unwrap_or_default())
 				.filter(|span| !span.is_zero())
 		});
+		let span = sent.and(span);
 		let media = sent.zip(span).and_then(|(sent, span)| bitrate(sent, span));
 		let headroom = link
 			.current
@@ -586,7 +595,10 @@ fn connection(link: &Link<'_>, role: Role, thresholds: &Thresholds) -> Connectio
 			.map(|(rate, media)| rate as f64 / media as f64);
 		evidence.push(above(Input::Loss, loss, &limits.loss));
 		evidence.push(below(Input::Headroom, headroom, &limits.headroom));
-	}
+		(media, span)
+	} else {
+		(None, None)
+	};
 
 	let stale = link
 		.current
@@ -601,6 +613,8 @@ fn connection(link: &Link<'_>, role: Role, thresholds: &Thresholds) -> Connectio
 		stale,
 		lost_bytes,
 		lost_packets,
+		bitrate,
+		span,
 	}
 }
 

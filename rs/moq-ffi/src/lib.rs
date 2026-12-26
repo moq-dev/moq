@@ -1,4 +1,13 @@
 #![warn(missing_docs)]
+// A panic can abort the host: take a mutex through `ffi::Poisonable`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 //! UniFFI bindings for [`moq_net`].
 //!
@@ -16,6 +25,7 @@ pub mod demand;
 pub mod error;
 mod ffi;
 pub mod identity;
+mod join;
 pub mod json;
 mod log;
 pub mod media;
@@ -43,7 +53,22 @@ uniffi::setup_scaffolding!("moq");
 /// Call it from a host thread. A callback running on a runtime worker would wait on itself.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_ffi_shutdown() {
-	ffi::shutdown();
+	// `ffi::shutdown` contains and logs the panics it expects. This only keeps any other from
+	// aborting the host, so its payload is leaked: dropping one may panic again.
+	if let Err(payload) = std::panic::catch_unwind(ffi::shutdown) {
+		std::mem::forget(payload);
+	}
+}
+
+/// Whether the runtime workers have ever started, which [`moq_ffi_shutdown`] does not undo.
+///
+/// The Python binding asks after a `fork`, whose child inherits a started runtime with none of
+/// its threads: any call that needs it, [`moq_ffi_shutdown`] included, would wait forever. This
+/// one only reads an atomic, so it is safe there. A runtime that has not started is still
+/// usable in the child, which starts its own.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_ffi_started() -> bool {
+	ffi::started()
 }
 
 /// Start the runtime on a clock that moves only by [`moq_ffi_test_clock_advance`].
@@ -90,7 +115,7 @@ pub unsafe extern "C" fn moq_ffi_test_clock_now(nanos: *mut u64) -> bool {
 #[cfg(test)]
 mod test;
 
-// The binding benchmark's Rust baselines; ignored unless a run asks for them (see bench/README.md).
+// The binding benchmark's Rust baselines; ignored unless a run asks for them (see bench/bindings/README.md).
 #[cfg(all(test, unix))]
 #[expect(
 	clippy::disallowed_methods,

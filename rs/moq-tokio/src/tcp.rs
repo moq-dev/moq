@@ -164,23 +164,23 @@ type Result<T> = std::result::Result<T, Error>;
 /// negotiation. Returns a qmux session over plain TCP.
 ///
 /// The host is resolved alongside an IPv4-only lookup that answers without
-/// waiting for its AAAA record, `resolution_delay` apart, and the answers raced
-/// Happy Eyeballs style, staggered by `failover_delay` (see [`crate::failover`]).
+/// waiting for its AAAA record, and the answers raced
+/// Happy Eyeballs style at `pace` (see [`crate::failover`]).
 ///
 /// The port is required; there is no default for the `tcp` scheme.
 pub(crate) async fn connect(
 	url: Url,
 	protocols: &[&str],
 	session: &qmux::Config,
-	failover_delay: std::time::Duration,
-	resolution_delay: std::time::Duration,
+	pace: crate::failover::Pace,
+	arm: &crate::failover::Arm,
 ) -> Result<qmux::Session> {
 	let host = url.host().ok_or(Error::MissingHostname)?;
 	let port = url.port().ok_or(Error::MissingPort)?;
 
 	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via TCP");
-	let candidates = crate::resolve::Candidates::resolve(host, port, resolution_delay);
-	connect_addrs(candidates, protocols, session, failover_delay).await
+	let candidates = crate::resolve::Candidates::resolve(host, port, pace.resolution_delay);
+	connect_addrs(candidates, protocols, session, pace.race, arm).await
 }
 
 /// Dial a `tls://host:port` URL: qmux over TLS over TCP, negotiating one of
@@ -195,8 +195,8 @@ pub(crate) async fn connect_tls(
 	tls: &rustls::ClientConfig,
 	host_name: Option<&str>,
 	session: &qmux::Config,
-	failover_delay: std::time::Duration,
-	resolution_delay: std::time::Duration,
+	pace: crate::failover::Pace,
+	arm: &crate::failover::Arm,
 ) -> crate::Result<qmux::Session> {
 	let host = url.host().ok_or(Error::MissingHostname)?;
 	let port = url.port().ok_or(Error::MissingPort)?;
@@ -212,8 +212,8 @@ pub(crate) async fn connect_tls(
 		.with_session_config(session.clone());
 
 	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via TLS over TCP");
-	let candidates = crate::resolve::Candidates::resolve(host, port, resolution_delay);
-	Ok(crate::failover::race(candidates, failover_delay, |addr| {
+	let candidates = crate::resolve::Candidates::resolve(host, port, pace.resolution_delay);
+	Ok(crate::failover::race(candidates, pace.race, arm.race(), |addr| {
 		let client = client.clone();
 		let name = name.clone();
 		async move {
@@ -234,8 +234,9 @@ async fn connect_addrs(
 	protocols: &[&str],
 	session: &qmux::Config,
 	failover_delay: std::time::Duration,
+	arm: &crate::failover::Arm,
 ) -> Result<qmux::Session> {
-	crate::failover::race(candidates, failover_delay, |addr| {
+	crate::failover::race(candidates, failover_delay, arm.race(), |addr| {
 		let protocols: Vec<String> = protocols.iter().map(|&p| p.to_owned()).collect();
 		let mut config = session.clone();
 		async move {
@@ -299,11 +300,37 @@ impl TlsAcceptor {
 	/// the config's verifier accepted, as the server's own `tls://` listener does.
 	/// The listen timeout bounds the handshake from this call, and `active` keeps
 	/// the connection counted toward the drain.
+	///
+	/// Fails for a client that negotiated anything but MoQ.
 	pub async fn accept<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
 		active: kuic_sock::admission::Admitted,
 	) -> crate::Result<crate::server::Request>
+	where
+		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
+	{
+		self.peer(stream, active).await?.moq()
+	}
+
+	/// Like [`Self::accept`], handing out links beside MoQ sessions.
+	#[cfg(feature = "_kixel")]
+	pub async fn accept_peer<T>(
+		&self,
+		stream: tokio_rustls::server::TlsStream<T>,
+		active: kuic_sock::admission::Admitted,
+	) -> crate::Result<crate::server::Peer>
+	where
+		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
+	{
+		self.peer(stream, active).await
+	}
+
+	async fn peer<T>(
+		&self,
+		stream: tokio_rustls::server::TlsStream<T>,
+		active: kuic_sock::admission::Admitted,
+	) -> crate::Result<crate::server::Peer>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
 	{
@@ -323,7 +350,7 @@ impl TlsAcceptor {
 			};
 			let session = crate::server::within(deadline, handshake).await?;
 			let incoming = crate::server::Incoming::tcp(&session, Some(&self.tls), remote, local, deadline, active);
-			crate::server::Request::accept_qmux(&self.server, session, incoming).await
+			crate::server::Peer::accept_qmux(&self.server, session, incoming).await
 		})
 		.await
 	}
@@ -342,13 +369,17 @@ pub(crate) struct Listener {
 	tls: Option<qmux::tls::Server>,
 	/// The TLS policy behind `tls`, which builds each accepted client's identity.
 	pub(crate) serve: Option<crate::tls::Serve>,
+	/// The sockets whose handshakes have not finished.
+	pre_handshake: crate::source::Limit,
 }
 
 impl Listener {
 	/// Bind a TCP listener to the given address.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
 		crate::runtime::scope(async move {
-			let listener = tokio::net::TcpListener::bind(addr).await?;
+			let listener = tokio::net::TcpListener::bind(addr)
+				.await
+				.map_err(|err| crate::error::bind(addr, err))?;
 			Ok(Self {
 				listener,
 				protocols: Vec::new(),
@@ -356,6 +387,7 @@ impl Listener {
 				session: crate::qmux_default(),
 				tls: None,
 				serve: None,
+				pre_handshake: crate::source::Limit::pre_handshake(),
 			})
 		})
 		.await
@@ -372,6 +404,7 @@ impl Listener {
 			session: crate::qmux_default(),
 			tls: None,
 			serve: None,
+			pre_handshake: crate::source::Limit::pre_handshake(),
 		})
 	}
 
@@ -429,7 +462,7 @@ impl Listener {
 	pub(crate) async fn accept_pending(
 		&self,
 	) -> impl Future<Output = Result<(qmux::Session, net::SocketAddr)>> + use<> {
-		let (stream, addr) = self.accept_socket().await;
+		let (stream, addr, permit) = self.accept_socket().await;
 		tracing::debug!(%addr, "accepted TCP connection");
 		let mut config = self.session.clone();
 		config.version = WIRE_VERSION;
@@ -440,6 +473,8 @@ impl Listener {
 				.require_protocol()
 		});
 		async move {
+			// Released once the handshake ends, however it does.
+			let _permit = permit;
 			let session = match tls {
 				Some(tls) => tls.accept(stream).await.map(crate::spawn_qmux),
 				None => qmux::tcp::accept(stream, config).await.map(crate::spawn_qmux),
@@ -449,13 +484,17 @@ impl Listener {
 		}
 	}
 
-	/// The `accept(2)` half: keep asking until a connection comes back.
-	async fn accept_socket(&self) -> (tokio::net::TcpStream, net::SocketAddr) {
+	/// The `accept(2)` half: keep asking until a connection comes back within the bound on
+	/// unfinished handshakes, closing those past it.
+	async fn accept_socket(&self) -> (tokio::net::TcpStream, net::SocketAddr, crate::source::Permit) {
 		loop {
 			match self.listener.accept().await {
-				Ok(accepted) => {
+				Ok((stream, addr)) => {
 					self.health.accepted();
-					return accepted;
+					match self.pre_handshake.enter(Some(addr.ip())) {
+						Ok(permit) => return (stream, addr, permit),
+						Err(err) => tracing::debug!(%addr, %err, "dropped a TCP connection before its handshake"),
+					}
 				}
 				Err(err) => {
 					if let Some(delay) = self.health.failed(&err) {
@@ -664,12 +703,12 @@ mod tests {
 	}
 
 	async fn tls_round_trip(listen: crate::listen::Config) {
-		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
-		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
-		kio::clock::host_time();
+		kio::clock::host_time(); // real sockets
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
-		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
+		// Dial the listener's own address: `localhost` also tries `[::1]:port`, which another
+		// process may hold, and a refused dial waits for every address to fail.
+		let url: Url = format!("tls://127.0.0.1:{port}/room?jwt=credential").parse().unwrap();
 		let accept = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.unwrap();
 			assert_eq!(request.transport(), crate::Transport::Tls);
@@ -683,17 +722,17 @@ mod tests {
 		let dial = |insecure: bool| {
 			let mut config = crate::connect::Config::default();
 			config.tls.insecure = Some(insecure);
+			config.tls.host_name = Some("localhost".into());
 			config
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url.clone())
 		};
-		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false)).await;
-		assert!(
-			matches!(untrusted, Ok(Err(_))),
-			"an untrusted certificate must be refused"
-		);
+		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false))
+			.await
+			.expect("untrusted dial timed out");
+		assert!(untrusted.is_err(), "an untrusted certificate must be refused");
 		let session = kio::clock::timeout(Duration::from_secs(5), dial(true))
 			.await
 			.expect("trusted dial timed out")
@@ -732,6 +771,7 @@ mod tests {
 				&["moq-test"],
 				&crate::qmux_default(),
 				Duration::from_millis(50),
+				&Default::default(),
 			),
 		)
 		.await
@@ -746,7 +786,7 @@ mod tests {
 	/// let its peer hold far more than qmux's default of 100 open at once.
 	#[tokio::test]
 	async fn sessions_grant_a_thousand_open_streams() {
-		use futures::FutureExt as _;
+		use futures_util::FutureExt as _;
 
 		let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await
@@ -757,9 +797,15 @@ mod tests {
 			listener.accept().await.expect("accept")
 		}));
 		let candidates = crate::resolve::Candidates::fixed([addr]);
-		let client = connect_addrs(candidates, &["moq-test"], &crate::qmux_default(), Duration::ZERO)
-			.await
-			.expect("connect failed");
+		let client = connect_addrs(
+			candidates,
+			&["moq-test"],
+			&crate::qmux_default(),
+			Duration::ZERO,
+			&Default::default(),
+		)
+		.await
+		.expect("connect failed");
 		let server = accept.await.expect("accept task panicked");
 
 		// Both handshakes are done, so each end knows its peer's grant, and an open
@@ -780,7 +826,14 @@ mod tests {
 	#[tokio::test]
 	async fn connect_addrs_rejects_empty() {
 		let candidates = crate::resolve::Candidates::fixed([]);
-		let res = connect_addrs(candidates, &["moq-test"], &crate::qmux_default(), Duration::ZERO).await;
+		let res = connect_addrs(
+			candidates,
+			&["moq-test"],
+			&crate::qmux_default(),
+			Duration::ZERO,
+			&Default::default(),
+		)
+		.await;
 		assert!(matches!(res, Err(Error::NoAddresses)));
 	}
 }

@@ -69,7 +69,7 @@ async fn stopping_ends_the_wait() {
 async fn a_relayed_refusal_waits_for_the_publisher() {
 	let relay = moq_tokio::origin::spawn();
 	let claim = relay.claim("demo", moq_net::origin::RouteOptions::default()).unwrap();
-	let (local, _sessions) = relayed(&relay).await;
+	let (local, _sessions) = relayed(&relay, Default::default()).await;
 
 	let consumer = local.consume();
 	let format = moq_mux::catalog::CatalogFormat::Hang;
@@ -94,7 +94,7 @@ async fn a_relayed_refusal_waits_for_the_publisher() {
 	let route = relay.route("demo", moq_net::origin::RouteOptions::default()).unwrap();
 	let _catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
 	route.announce().unwrap();
-	let source = kio::clock::timeout(Duration::from_secs(10), serving)
+	let (source, _) = kio::clock::timeout(Duration::from_secs(10), serving)
 		.await
 		.expect("the publisher is served")
 		.unwrap()
@@ -107,9 +107,10 @@ async fn a_relayed_refusal_waits_for_the_publisher() {
 }
 
 /// A local origin fed by a moq-lite session from `relay`, as a CLI dialing a relay sees it, and
-/// the sessions that keep it fed.
+/// the sessions that keep it fed. The relay's side meters into `stats`.
 pub(crate) async fn relayed(
 	relay: &moq_net::origin::Producer,
+	stats: moq_net::stats::Session,
 ) -> (moq_net::origin::Producer, (moq_net::Session, moq_net::Session)) {
 	let mut config = moq_net::transport::memory::Config::default();
 	config.protocol = Some("moq-lite-06".into());
@@ -118,6 +119,7 @@ pub(crate) async fn relayed(
 	let accepting = tokio::spawn(async move {
 		let (session, driver) = moq_net::Server::new()
 			.with_publisher(published)
+			.with_stats(stats)
 			.accept(moq_net::clock::Instant::now(), server)
 			.await
 			.unwrap();

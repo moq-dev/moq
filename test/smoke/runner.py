@@ -16,6 +16,55 @@ RELAY_IMAGE = "moq-interop-relay:local"
 # depends on a third party or a feature we don't serve, so it is reported but
 # optional, as relays.sh treats every relay but moq-dev's.
 REQUIRED = {(client, "moq-dev-rs") for client in OWN}
+BASELINE = Path(__file__).with_name("interop-baseline.json")
+
+
+def load_baseline(path=BASELINE):
+    """The optional (client, relay, mode) cells the last interop audit saw green."""
+    relays = json.loads(path.read_text())["runner"]
+    cells = [
+        (client, relay, mode) for relay, clients in relays.items() for client in clients for mode in clients[client]
+    ]
+    if len(set(cells)) != len(cells) or any(cell[:2] in REQUIRED for cell in cells):
+        raise ValueError("the baseline lists each optional cell once; required pairs gate on their own")
+    return set(cells)
+
+
+def classify(runs, baseline):
+    """Sort what did not pass by who has to look at it."""
+    ran = {(run["client"], run["relay"], run["mode"]) for run in runs}
+    red = {(run["client"], run["relay"], run["mode"]) for run in runs if run["status"] != "pass"}
+    ran_pairs = {cell[:2] for cell in ran}
+    return {
+        # A required pair the registry no longer pairs fails too, rather than passing unchecked.
+        "required": sorted(pair for pair in REQUIRED if pair not in ran_pairs or any(cell[:2] == pair for cell in red)),
+        "regressions": sorted(red & baseline),
+        "unavailable": sorted(baseline - ran),
+        "optional": sorted(cell for cell in red - baseline if cell[:2] not in REQUIRED),
+    }
+
+
+def report_html(index, verdict, inventory):
+    """Lead the upstream index with the regressions and end it with what did not run."""
+
+    def section(title, items):
+        rows = "".join(f"<li>{html.escape(item)}</li>" for item in items)
+        return f"<h2>{title}</h2><ul>{rows}</ul>" if rows else ""
+
+    if index.count("<body>") != 1 or index.count("</body>") != 1:
+        raise ValueError("upstream HTML report has no single body")
+    cells = {
+        name: [f"{client} \N{RIGHTWARDS ARROW} {relay} ({mode})" for client, relay, mode in verdict[name]]
+        for name in ("regressions", "unavailable")
+    }
+    images = [
+        f"{entry['implementation']} {entry['role']}: {entry['image']} ({entry['status'].removeprefix('not run: ')})"
+        for entry in inventory
+        if entry["status"] != "selected"
+    ]
+    head = section("Regressions", cells["regressions"])
+    tail = section("Baseline cells not run", cells["unavailable"]) + section("Not run", images)
+    return index.replace("<body>", f"<body>{head}").replace("</body>", f"{tail}</body>")
 
 
 def matrices(registry, missing=frozenset()):
@@ -85,9 +134,10 @@ def validate_summary(summary, expected):
         raise ValueError("skipped image or unknown verdict in runner summary")
 
 
-def run(upstream, output):
+def run(upstream, output, strict_baseline=False):
     if output.exists():
         raise ValueError(f"report destination already exists: {output}")
+    baseline = load_baseline()
     registry_file = upstream / "implementations.json"
     original = registry_file.read_text()
     registry = json.loads(original)
@@ -109,8 +159,6 @@ def run(upstream, output):
             else:
                 # A third party's unpublished image only removes its optional pairs, listed under Not run.
                 missing.add(image)
-    if missing:
-        print(f"::warning::images unavailable, their pairs not run: {sorted(missing)}")
     plans, inventory = matrices(registry, missing)
     subprocess.run(["docker", "image", "inspect", RELAY_IMAGE], check=True)
     subprocess.run(["make", "certs"], cwd=upstream, check=True)
@@ -151,40 +199,41 @@ def run(upstream, output):
         if not (results / "index.html").is_file() or not (results / "nightly" / "report.html").is_file():
             raise ValueError("upstream HTML report is missing")
         (results / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
-        skipped = [entry for entry in inventory if entry["status"] != "selected"]
-        if skipped:
-            rows = "".join(
-                f"<li>{html.escape(entry['implementation'])} {entry['role']}: "
-                f"{html.escape(entry['image'])} ({html.escape(entry['status'].removeprefix('not run: '))})</li>"
-                for entry in skipped
-            )
-            index_file = results / "index.html"
-            index_file.write_text(index_file.read_text().replace("</body>", f"<h2>Not run</h2><ul>{rows}</ul></body>"))
+        verdict = classify(combined["runs"], baseline)
+        (results / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+        index_file = results / "index.html"
+        index_file.write_text(report_html(index_file.read_text(), verdict, inventory))
         shutil.copytree(results, output)
     finally:
         registry_file.write_text(original)
         subprocess.run(
             ["docker", "compose", "-f", "docker-compose.test.yml", "down", "--timeout", "1"], cwd=upstream, check=True
         )
-    # Fail only after the report shows every pair. A required pair the registry
-    # no longer pairs fails too, rather than passing unchecked.
-    red = {(run["client"], run["relay"], run["mode"]) for run in combined["runs"] if run["status"] != "pass"}
-    optional = sorted(run for run in red if run[:2] not in REQUIRED)
-    if optional:
-        # A workflow annotation, so a green job still shows them.
-        print(f"::warning::optional runs not passing (reported only): {optional}")
-    ran = {(run["client"], run["relay"]) for run in combined["runs"]}
-    failed = sorted(pair for pair in REQUIRED if pair not in ran or any(run[:2] == pair for run in red))
-    if failed:
-        raise SystemExit(f"required pairs failed: {failed}; see the report")
+    # Workflow annotations, so a green job still shows them.
+    skipped = [entry for entry in inventory if entry["status"] != "selected"]
+    if skipped:
+        images = [f"{entry['image']} ({entry['status'].removeprefix('not run: ')})" for entry in skipped]
+        print(f"::warning::UNAVAILABLE images, their pairs not run: {images}")
+    if verdict["unavailable"]:
+        print(f"::warning::UNAVAILABLE baseline cells, not run: {verdict['unavailable']}")
+    if verdict["optional"]:
+        print(f"::warning::optional runs not passing (reported only): {verdict['optional']}")
+    if verdict["regressions"]:
+        print(f"::error::REGRESSION, green in the last audit: {verdict['regressions']}")
+    # Fail only after the report shows every pair.
+    if verdict["required"]:
+        raise SystemExit(f"required pairs failed: {verdict['required']}; see the report")
+    if strict_baseline and verdict["regressions"]:
+        raise SystemExit(f"baseline cells regressed: {verdict['regressions']}; see the report")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--strict-baseline", action="store_true", help="also fail when a baseline cell regressed")
     args = parser.parse_args()
-    run(args.upstream.resolve(), args.output.resolve())
+    run(args.upstream.resolve(), args.output.resolve(), args.strict_baseline)
 
 
 if __name__ == "__main__":

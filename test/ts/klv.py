@@ -12,7 +12,7 @@ a capture's can be found in the source.
 
 `grade` holds the capture to what the importer and exporter promise for a PES they do not
 decode. Each stream keeps its PID, stream_type and descriptors. Its PES arrive in source order
-with none missing, from within the join (holes.JOIN) of the source's first to the source's last,
+with none missing, from within START of where the capture starts to the source's last,
 each byte-equal to its source PES outside the PTS and DTS, which all move by one shift modulo
 2^33. Each goes out no earlier than its source placement (the program clock at its first byte)
 moved by that shift, to a packet; a PES with a PTS arrives by it. FFmpeg must read each stream as
@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
-import holes
 import tslib
 from tslib import (
     NULL,
@@ -56,6 +55,9 @@ METADATA = bytes([0x26, 0x0D, 0xFF, 0xFF]) + b"KLVA" + bytes([0xFF]) + b"KLVA" +
 STREAMS = [(0x06, ASYNC_PID, KLVA), (0x15, SYNC_PID, METADATA)]
 # Program clock between asynchronous KLV, in 27 MHz ticks.
 ASYNC_PERIOD = 27_000_000 // 10
+# How long after the capture starts a stream joined midway may, in seconds: the clip's video group,
+# which the stream's own latest group may trail the video's by.
+START = Fraction(1)
 # Every tenth asynchronous KLV spans several packets.
 LONG = 10
 # A PCR's reference byte: the last of its base, in its packet.
@@ -343,13 +345,6 @@ def grade(source, capture, probe=None):
                 "missing",
                 f"PID {route:#x}: not the source's PES {first}..{last} in order: missing {gaps[:5]}, got {len(found)}",
             )
-        late = Fraction(src_at(src_pes[route][first].at) - src_at(src_pes[route][0].at), 27_000_000)
-        if late > holes.JOIN:
-            raise Failure(
-                "join",
-                f"PID {route:#x}: starts {float(late):.3f}s after the source's first PES, "
-                f"past the {float(holes.JOIN)}s join",
-            )
         matched[route] = [(pes, src_pes[route][k]) for pes, k in zip(cap_pes[route], found)]
 
     # Every PTS and DTS moves by the one shift the importer's timebase gives the media.
@@ -364,7 +359,15 @@ def grade(source, capture, probe=None):
     if shift is None:
         raise Failure("shift", "no PES carries a PTS")
 
+    opened = cap_at(0) - shift * 300
     for route, pairs in matched.items():
+        # The subscriber joins mid-stream, so its first PES is held to the capture's own start.
+        late = Fraction((src_at(pairs[0][1].at) - opened + PCR_WRAP // 2) % PCR_WRAP - PCR_WRAP // 2, 27_000_000)
+        if pairs[0][1] is not src_pes[route][0] and late > START:
+            raise Failure(
+                "join",
+                f"PID {route:#x}: starts {float(late):.3f}s after the capture does, past {float(START)}s",
+            )
         lateness = []
         for k, (pes, src) in enumerate(pairs):
             # Modulo the wrap, as each clock is unwrapped from its own first PCR.

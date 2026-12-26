@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.11"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
@@ -17,7 +17,7 @@ categories = ["multimedia", "network-programming", "web-programming"]
 _bench = []
 default = ["server"]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
-_fuzz = ["async", "moq-mux/_fuzz", "dep:tempfile"]
+_fuzz = ["async", "moq-mux/_fuzz", "dep:m3u8-rs", "dep:tempfile"]
 # The import and export gateways, which drive HTTP fetches and background watchers as async code.
 async = ["kio/async", "moq-mux/async", "dep:moq-crypto", "moq-crypto/provider"]
 server = ["async", "dep:axum", "dep:http-body"]
@@ -26,13 +26,12 @@ server = ["async", "dep:axum", "dep:http-body"]
 # Only needed by the HTTP export server (gated by `server`).
 axum = { workspace = true, optional = true }
 bytes = { workspace = true }
-# Shares one segment fetch among the concurrent requests for it.
-futures = { workspace = true }
 hang = { workspace = true }
 http-body = { workspace = true, optional = true }
 humantime = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
-m3u8-rs = "6"
+# Reads back the playlists the fuzz harness exports (gated by `_fuzz`).
+m3u8-rs = { version = "6", optional = true }
 moq-crypto = { workspace = true, optional = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
@@ -45,13 +44,19 @@ serde_json = { workspace = true }
 # The fuzz harness's scratch directory (gated by `_fuzz`).
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-kla = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
+# The clock a real-socket test moves by hand.
+kio = { path = "../kio", features = ["manual"] }
+klaw = { workspace = true }
+# The oracle the importer's playlist reader is compared with.
+m3u8-rs = "6"
 moq-archive = { path = "../moq-archive" }
 # Compile the gateways for the tests, with or without the `server` feature.
 moq-hls = { path = ".", default-features = false, features = ["async", "_bench"] }
@@ -65,9 +70,10 @@ moq-net = { path = "../moq-net", features = ["_fuzz", "test-support"] }
 moq-tokio = { path = "../moq-tokio" }
 mp4-atom = { workspace = true }
 object_store = { workspace = true }
+proptest = { workspace = true }
 swole = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
@@ -76,6 +82,11 @@ workspace-hack = { path = "../workspace-hack" }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
+
+[[bench]]
+name = "catalog_limits"
+harness = false
+required-features = ["server"]
 
 [[bench]]
 name = "include"

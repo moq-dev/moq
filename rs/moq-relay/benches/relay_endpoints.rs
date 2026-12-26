@@ -8,6 +8,10 @@
 //! response once before it is timed; rounds check the status.
 //!
 //! Run with `cargo bench -p moq-relay --features test-support --bench relay_endpoints`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -67,7 +71,7 @@ async fn round(router: &Router, method: &Method, uri: &str, concurrency: usize, 
 			tokio::spawn(async move { call(&router, request).await.0 })
 		})
 		.collect();
-	for got in futures::future::join_all(requests).await {
+	for got in futures_util::future::join_all(requests).await {
 		assert_eq!(got.unwrap(), status, "{method} {uri}");
 	}
 }

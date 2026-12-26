@@ -71,6 +71,11 @@ impl Import {
 		Ok(import)
 	}
 
+	/// See [`Catalog::hint_rates`](crate::codec::video::Catalog::hint_rates).
+	pub(crate) fn hint_rates(&mut self, framerate: Option<f64>, bitrate: Option<u64>) {
+		self.catalog.hint_rates(framerate, bitrate);
+	}
+
 	/// Resolve the codec config from the codec's leading bytes.
 	///
 	/// - **avcC** (no leading start code): parsed as an `AVCDecoderConfigurationRecord`,
@@ -122,8 +127,7 @@ impl Import {
 		Ok(())
 	}
 
-	/// The MoQ track name this importer publishes on, which a decoder identity change replaces
-	/// with a newly minted one.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> &str {
 		self.track.name()
 	}
@@ -201,6 +205,11 @@ impl Import {
 		Ok(())
 	}
 
+	/// Note the next frame's timestamp so a catalog edit before writing it takes effect there.
+	pub(crate) fn starting(&mut self, at: moq_net::Timestamp) {
+		self.track.starting(at);
+	}
+
 	/// Report frames the encoder feeding this track skipped. See
 	/// [`Producer::report_skipped`](crate::container::Producer::report_skipped).
 	pub fn report_skipped(&self, frames: u64) {
@@ -213,9 +222,12 @@ impl Import {
 		self.track.report_bitrate(bitrate);
 	}
 
-	/// Record a frame's reorder delay (`PTS - DTS`) so the catalog `jitter` reflects the
-	/// B-frame reorder depth (the decode buffer a transmuxer/player must hold). The
-	/// container supplies this since the elementary stream alone carries no decode time.
+	/// Record a frame's reorder delay (`PTS - DTS`) so the track's
+	/// [`estimate`](crate::container::Producer::estimate) `jitter` reflects the B-frame reorder
+	/// depth (the decode buffer a transmuxer/player must hold). It reaches the catalog only when that
+	/// [waits for estimates](crate::catalog::Config::with_estimate_wait), else the `jitter` its
+	/// config declares stands. The container supplies this since the elementary stream alone carries
+	/// no decode time.
 	pub fn observe_reorder(&mut self, reorder: std::time::Duration) -> crate::Result<()> {
 		self.track.reorder(reorder);
 		Ok(())
@@ -242,7 +254,7 @@ impl Import {
 	}
 
 	/// Write split frames to the track, resolving the avc3 config from the first
-	/// keyframe's inline SPS and refining the catalog jitter as it goes.
+	/// keyframe's inline SPS.
 	fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		for mut frame in frames {
 			// A delta between a new record and its keyframe decodes against neither, so it never
@@ -283,6 +295,7 @@ impl Import {
 		if !frame.keyframe {
 			return Ok(());
 		}
+		self.track.starting(frame.timestamp);
 		let hdr = crate::codec::color::access_unit(&frame.payload, self.length_size, 1, |h| h & 0x1f == NAL_TYPE_SEI);
 		// avc1 config arrives out-of-band via initialize(); avc3 carries the SPS inline.
 		let sps = self.length_size.is_none().then(|| find_sps(&frame.payload)).flatten();
@@ -303,7 +316,7 @@ impl Import {
 	}
 
 	/// Publish split frames, resolving the avc3 config from the first keyframe's
-	/// inline SPS and refining the catalog jitter as it goes.
+	/// inline SPS.
 	pub fn decode(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		self.write_frames(frames)
 	}
@@ -539,13 +552,18 @@ mod tests {
 				.decode(frames)
 				.map(|()| catalog.snapshot().video.renditions[import.name()].reorder)
 		};
+		let jitter = |name: &str| catalog.snapshot().video.renditions[name].jitter;
+		let pyramid = Some(std::time::Duration::from_millis(80));
 
 		assert_eq!(keyframe(&mut deep, 0, SPS_PYRAMID).unwrap(), Some(2));
+		assert_eq!(jitter("deep"), pyramid);
 		assert_eq!(keyframe(&mut deep, 40, SPS_IPB).unwrap(), Some(2));
+		assert_eq!(jitter("deep"), pyramid, "a consumer sized its buffer from it");
 		assert_eq!(deep.name(), "deep");
 		// A field-coded SPS is a new profile, level, and scan: a new track with its own bound.
 		assert_eq!(keyframe(&mut deep, 80, SPS_FIELD).unwrap(), None, "fields declare none");
-		assert_eq!(deep.name(), "deep/1");
+		assert_eq!(deep.name(), "deep");
+		assert_eq!(deep.demand().name(), "deep/1");
 		assert_eq!(keyframe(&mut shallow, 0, SPS_IPB).unwrap(), Some(1));
 		assert!(keyframe(&mut shallow, 40, SPS_PYRAMID).is_err());
 	}
@@ -578,8 +596,9 @@ mod tests {
 		// The new avcC is a new description, so its next keyframe publishes a new track.
 		import.initialize(&avcc(SPS_BT709)).unwrap();
 		import.decode([idr_frame(33)]).unwrap();
-		assert_eq!(import.name(), "video/1");
-		let color = || catalog.snapshot().video.renditions["video/1"].color.clone().unwrap();
+		assert_eq!(import.name(), "video");
+		assert_eq!(import.demand().name(), "video/1");
+		let color = || catalog.snapshot().video.renditions["video"].color.clone().unwrap();
 		assert_eq!(color().primaries, Some(1));
 		assert_eq!((color().mastering, color().content_light), (None, None));
 	}
@@ -609,7 +628,7 @@ mod tests {
 		import.initialize(&avcc(SPS_BT709)).unwrap();
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
-		let color = snapshot.video.renditions["video/1"].color.clone().unwrap();
+		let color = snapshot.video.renditions["video"].color.clone().unwrap();
 		assert_eq!(color.primaries, Some(1));
 		assert_eq!((color.mastering, color.content_light), (None, None));
 	}
@@ -719,6 +738,50 @@ mod tests {
 		let mut inline = vec![0, 0, 0, 1];
 		inline.extend_from_slice(fixtures::SPS_IPB_VARIABLE);
 		assert_eq!(config(&inline).unwrap().framerate, None);
+	}
+
+	/// The SPS's reorder depth lasts that many of its own frame periods. A depth without a fixed rate,
+	/// or none, says nothing.
+	#[test]
+	fn config_declares_the_sps_reorder_jitter() {
+		use crate::codec::h264::fixtures;
+
+		for (sps, expected) in [
+			(fixtures::SPS_IPB, Some(40)),
+			(fixtures::SPS_PYRAMID, Some(80)),
+			(fixtures::SPS_IPB_VARIABLE, None),
+			(fixtures::SPS_FIELD, None),
+		] {
+			let expected = expected.map(std::time::Duration::from_millis);
+			let mut inline = vec![0, 0, 0, 1];
+			inline.extend_from_slice(sps);
+			assert_eq!(config(&inline).unwrap().jitter, expected);
+			let avcc =
+				super::super::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(fixtures::PPS)]).unwrap();
+			assert_eq!(config(&avcc).unwrap().jitter, expected);
+		}
+	}
+
+	/// The SPS's NAL HRD caps the bitrate, which a caller's own number outranks.
+	#[test]
+	fn config_declares_the_sps_hrd_bitrate() {
+		use crate::codec::h264::fixtures;
+
+		let avcc = super::super::build_avcc(
+			&[Bytes::from_static(fixtures::SPS_HRD)],
+			&[Bytes::from_static(fixtures::PPS)],
+		)
+		.unwrap();
+		let mut declared = config(&avcc).unwrap();
+		assert_eq!(declared.bitrate, Some(9_000_000));
+		crate::catalog::VideoHint::default().apply(&mut declared);
+		assert_eq!(declared.bitrate, Some(9_000_000));
+		let hint = crate::catalog::VideoHint {
+			bitrate: Some(6_000_000),
+			..Default::default()
+		};
+		hint.apply(&mut declared);
+		assert_eq!(declared.bitrate, Some(6_000_000));
 	}
 
 	/// `frame_mbs_only_flag` 0 marks the rendition interlaced, in both the avc1 and avc3 shapes.

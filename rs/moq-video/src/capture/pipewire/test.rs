@@ -441,6 +441,7 @@ fn removed_buffer_retires_its_leases() {
 		geo_tx: None,
 		generation: 1,
 		dmabuf_modifier: None,
+		cursor: None,
 		output: Output::Starting,
 	};
 	let buffer = std::ptr::dangling_mut::<pw::sys::pw_buffer>();

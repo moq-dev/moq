@@ -211,6 +211,23 @@ export function check(path: Valid): string | undefined {
 }
 
 /**
+ * Why no broadcast may be published or directly consumed at `path`, or undefined when one may.
+ *
+ * Navigation belongs to relative references, resolved before publication, and a control character
+ * would let a name forge lines in logs and listings. `\p{Cc}` is exactly Rust's `char::is_control`.
+ *
+ * @internal
+ */
+export function unpublishable(path: Valid): string | undefined {
+	if (path.includes("*")) return "path contains a `*`";
+	if (/\p{Cc}/u.test(path)) return "broadcast path contains a control character";
+	if (parts(path).some((segment) => segment === "." || segment === "..")) {
+		return "broadcast path contains a navigation segment";
+	}
+	return undefined;
+}
+
+/**
  * Check if a path has the given prefix, respecting path boundaries.
  *
  * Unlike String.startsWith, this ensures that "foo" does not match "foobar".

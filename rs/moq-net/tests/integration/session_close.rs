@@ -67,7 +67,7 @@ async fn setup_with_gate(version: &str, gate: Option<kio::Consumer<bool>>) -> Se
 		.unwrap();
 
 	// The publisher only learns of a subscription once the subscriber polls it.
-	let (ready, active) = futures::channel::oneshot::channel();
+	let (ready, active) = futures_channel::oneshot::channel();
 	let reader = kio::clock::sim::spawn(async move {
 		let mut sub = remote.track("video").unwrap().subscribe(None).await.expect("subscribe");
 		let _ = ready.send(());
@@ -619,3 +619,11 @@ async fn a_session_records_how_it_ended() {
 		assert_eq!(failed.expired, 1, "{version}: {failed:?}");
 	}
 }
+
+over_a_link!(
+	a_session_records_how_it_ended,
+	close_requires_subscriber_fin,
+	close_tail,
+	close_without_announcements_waits_on_no_acknowledgement,
+	track_info_interest_precedes_a_subscription,
+);

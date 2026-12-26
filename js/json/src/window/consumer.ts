@@ -17,6 +17,11 @@ import { Decoder, type Event, type Group, type Span } from "./decoder.ts";
  * group header (one it joined after, or missed while behind) gets the header frame's time, not
  * its original push time.
  *
+ * A frame that fails to decode (malformed JSON, a repeated key, an op that cannot apply) costs only
+ * its group: the consumer logs a warning, drops the rest of that group, and resyncs from the next
+ * group's header. A record that fails the `schema` ends the consumer instead: its read and every
+ * later one reject.
+ *
  * @public
  */
 export class Consumer<T> {
@@ -139,7 +144,17 @@ export class Consumer<T> {
 			}
 
 			if (!this.#codec) throw new Error("an open MoQ group has a window codec");
-			this.#codec.decode(frame.payload);
+			try {
+				this.#codec.decode(frame.payload);
+			} catch (err) {
+				// A refused frame leaves the rest of its group misnumbered: drop the group and resync
+				// from the next one's header, which restates what this reader missed.
+				console.warn(`window frame refused; waiting for a newer group: group=${this.#group.start}`, err);
+				this.#group.close();
+				this.#group = undefined;
+				this.#codec = undefined;
+				continue;
+			}
 			this.#at = frame.timestamp;
 		}
 	}

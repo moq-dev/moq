@@ -1,5 +1,6 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer, type Tracks } from "../broadcast.ts";
@@ -9,7 +10,7 @@ import { fromTransport, NotFound, SessionCode, StreamCode, StreamError } from ".
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair } from "../mock.ts";
+import { createMockTransportPair, waitFor } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
@@ -24,6 +25,14 @@ import { Subscriber } from "./subscriber.ts";
 import { TrackInfo } from "./track.ts";
 import { decodeTracksEventMaybe, encodeTracksEvent, type TracksEvent, Tracks as TracksMessage } from "./tracks.ts";
 import { ALPN_06, ALPN_07, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const url = new URL("https://localhost:4443/test");
 const version = Version.DRAFT_07;
@@ -524,7 +533,11 @@ test("a path served through a covering prefix route is NOT_FOUND", async () => {
 	})();
 	const { list } = publisher(origin);
 	expect(await (await list("room/alice")).next()).toBe(`reset: ${StreamCode.NotFound}`);
-	expect(await (await list("absent")).next()).toBe(`reset: ${StreamCode.NotFound}`);
+	expect(await (await list("absent")).next()).toBe(`reset: ${StreamCode.Unroutable}`);
+	// A broadcast above the path claims it too, though nothing is there.
+	const exact = origin.route(Path.from("cam.hang"));
+	expect(await (await list("cam.hang/transcode.hang")).next()).toBe(`reset: ${StreamCode.NotFound}`);
+	exact.close();
 	dynamic.close();
 });
 
@@ -632,9 +645,8 @@ test("an identity-pinned front lists its serving route's tracks", async () => {
 	const announced = reader.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
 	const request = reader.request(Path.from("room"));
-	await settle();
-	const front = request.active.peek();
-	if (!front) throw new Error("expected the origin to route the broadcast");
+	// An unpinned request holds its answer until the session reports its initial routes synced.
+	const front = defined(await waitFor(request.active, (front) => front !== undefined));
 	const tracks = front.tracks();
 	// The front syncs with its source's listing, which syncs when the peer does.
 	expect(await next(tracks)).toBe("+a");

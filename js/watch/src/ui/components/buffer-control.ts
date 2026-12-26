@@ -189,9 +189,8 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 
 	const draw = () => {
 		const timestamp = watch.sync.now();
-		const isBuffering = watch.video.out.stalled.peek();
-		drawRanges(videoCanvas, watch.video.out.buffered.peek(), timestamp, max, isBuffering);
-		drawRanges(audioCanvas, watch.audio.out.buffered.peek(), timestamp, max, isBuffering);
+		drawRanges(videoCanvas, watch.video.out.buffered.peek(), timestamp, max, watch.video.out.stalled.peek());
+		drawRanges(audioCanvas, watch.audio.out.buffered.peek(), timestamp, max, watch.audio.out.stalled.peek());
 		parent.animate(draw);
 	};
 	parent.animate(draw);

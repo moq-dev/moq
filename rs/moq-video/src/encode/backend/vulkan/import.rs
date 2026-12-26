@@ -28,8 +28,10 @@ impl Completion {
 	fn wait(self) {
 		let Self { import, slot } = self;
 		// SAFETY: this completion owns the import until its release has run.
-		let result = unsafe { import.device.raw.wait_for_fences(&[import.fence], true, u64::MAX) };
-		if let Err(error) = result {
+		let result = import.device.check("wait for release", unsafe {
+			import.device.raw.wait_for_fences(&[import.fence], true, u64::MAX)
+		});
+		if let Err(error) = &result {
 			tracing::warn!(%error, "Vulkan external image completion failed");
 			import.wait_idle();
 		}
@@ -52,7 +54,12 @@ pub(super) fn completions() -> Result<mpsc::Sender<Completion>, Error> {
 
 impl Import {
 	pub(super) fn get(device: &Arc<Device>, frame: &vulkan::Frame) -> Result<Arc<Self>, Error> {
-		let import = frame.import(|| Self::new(device, frame))?;
+		// An encoder reopened after a device loss is on a new device, where the slot's last
+		// import means nothing.
+		let import = frame.import(
+			|import: &Self| Arc::ptr_eq(&import.device, device),
+			|| Self::new(device, frame),
+		)?;
 		frame.read(import.clone())?;
 		Ok(import)
 	}
@@ -147,7 +154,7 @@ impl Import {
 	}
 
 	fn wait_idle(&self) {
-		self.device.compute.wait_idle(&self.device.raw);
+		self.device.compute.wait_idle(&self.device);
 	}
 }
 
@@ -157,7 +164,7 @@ impl Reader for Import {
 		// preceding release signalled completion. The slot owns the import.
 		unsafe {
 			self.device.compute.submit(
-				&self.device.raw,
+				&self.device,
 				self.acquire.raw,
 				Some((self.semaphore, value)),
 				None,
@@ -172,7 +179,7 @@ impl Reader for Import {
 		let released = || unsafe {
 			check("reset release fence", self.device.raw.reset_fences(&[self.fence]))?;
 			self.device.compute.submit(
-				&self.device.raw,
+				&self.device,
 				self.release.raw,
 				None,
 				Some((self.semaphore, value)),

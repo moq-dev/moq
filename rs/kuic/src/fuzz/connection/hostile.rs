@@ -511,6 +511,7 @@ fn abandonable(pair: &Pair, path: u8) -> Option<u8> {
 }
 
 /// Drain until every byte written arrived, checking neither end closed
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub(super) fn deliver_everything(pair: &mut Pair) {
 	for _ in 0..HONEST_ROUNDS {
 		pair.drain_round();

@@ -14,7 +14,7 @@ use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use moq_relay::sim::{self, Net};
 use moq_relay::{cluster, shutdown};
 
@@ -67,7 +67,7 @@ async fn clustered(net: &Net, name: &str, peers: &[&str], connect: moq_tokio::co
 /// The next session `accepted` hands over.
 async fn accept(
 	step: &str,
-	accepted: &mut futures::channel::mpsc::UnboundedReceiver<moq_net::Session>,
+	accepted: &mut futures_channel::mpsc::UnboundedReceiver<moq_net::Session>,
 ) -> moq_net::Session {
 	within(step, accepted.next())
 		.await
@@ -92,7 +92,10 @@ fn cluster_migrates_on_upstream_goaway() {
 
 #[test]
 fn cluster_diamond_goaway_seamless_failover() {
-	memory::run(cluster_diamond_goaway_seamless_failover_inner);
+	memory::run_reaching(
+		&["a session told GOAWAY serves until its replacement does"],
+		cluster_diamond_goaway_seamless_failover_inner,
+	);
 }
 
 #[test]
@@ -461,7 +464,7 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
+						min: None,
 						max: Some(Duration::from_secs(60)),
 					},
 				)]),

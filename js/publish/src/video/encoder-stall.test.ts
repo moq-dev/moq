@@ -1,11 +1,9 @@
 import { expect, test } from "bun:test";
 import { Duration, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { u53 } from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Distributor } from "@moq/video";
-import { Estimator, Order } from "../order.ts";
 import { Encoder } from "./encoder.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
@@ -92,7 +90,7 @@ class ProbeFrame {
 	close() {}
 }
 
-test("a slower-than-realtime encoder drops input instead of ratcheting catalog latency", async () => {
+test("a slower-than-realtime encoder drops input instead of queueing it", async () => {
 	const originals = ["VideoEncoder", "VideoFrame"].map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
 	Object.defineProperty(globalThis, "VideoEncoder", { configurable: true, value: SlowEncoder });
 	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: ProbeFrame });
@@ -110,9 +108,6 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
 	);
 	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
-	const order = new Order();
-	// An on-time audio rendition shares the broadcast, writing each capture as it happens.
-	const audio = new Estimator();
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -125,7 +120,7 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 		},
 	};
 	const encoder = new Encoder("video", {
-		broadcast: { video: () => rendition, order, out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: {
 			in: { source: new Signal({ getSettings: () => ({ frameRate: 25 }), getConstraints: () => ({}) }) },
 			out: { display: new Signal({ width: 640, height: 480 }), frames: new Signal(fanout) },
@@ -135,7 +130,6 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 	const send = async (millis = 40) => {
 		await clock.advance(Duration.millis(millis));
 		const timestamp = clock.now().since(Instant.ZERO).asMicros();
-		audio.write(timestamp, order, true);
 		controller.enqueue(new Input(timestamp) as never);
 		await clock.advance(Duration.ZERO);
 	};
@@ -154,12 +148,12 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 				await clock.advance(Duration.ZERO);
 			}
 		}
-		// A kept frame waits exactly two capture intervals, independent of stream duration.
+		// The queue stays bounded, and the catalog advertises no latency measured from it.
 		const catalog = encoder.out.catalog.peek();
 		expect({ largestQueue, jitter: catalog?.jitter, delay: catalog?.delay }).toEqual({
 			largestQueue: 1,
 			jitter: undefined,
-			delay: u53(80),
+			delay: undefined,
 		});
 		expect(encoder.out.stats.peek().frames).toBe(200);
 		expect(Input.all.every((frame) => frame.closed)).toBe(true);

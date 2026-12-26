@@ -2,6 +2,7 @@
 
 use std::task::{Poll, ready};
 
+use moq_net::track::{Order, Range, Start, Subscription};
 use moq_net::{Path, broadcast};
 use serde::de::DeserializeOwned;
 
@@ -39,21 +40,12 @@ impl Consumer {
 		})
 	}
 
-	/// Subscribe to each outcome for this label, including overflow summaries.
+	/// Subscribe to each outcome for this label, including overflow summaries, from the latest
+	/// group when it is first read.
 	pub fn outcomes(&self, label: impl Into<Path>) -> Result<OutcomeConsumer> {
-		use moq_net::track::{Order, Range, Start, Subscription};
-		let range = Range::from(Start::Live {
-			min: Some(std::time::Duration::ZERO),
-			max: None,
-		})
-		.with_order(Order::Ascending);
 		let track = self.broadcast.track(&crate::outcomes_track(label))?;
 		Ok(OutcomeConsumer {
-			state: OutcomeState::Joining(
-				track
-					.subscribe(Subscription::default().with_ranges([range]))
-					.into_inner(),
-			),
+			state: OutcomeState::Joining(track.subscribe(outcomes_from(Start::LATEST)).into_inner()),
 		})
 	}
 
@@ -94,13 +86,24 @@ fn reader<T: DeserializeOwned>(broadcast: &broadcast::Consumer, name: &str) -> R
 	))))
 }
 
+/// Every group of a label's outcomes from `start` on, in order.
+fn outcomes_from(start: Start) -> Subscription {
+	Subscription::default().with_ranges([Range::from(start).with_order(Order::Ascending)])
+}
+
 /// A live reader over one label's outcome groups.
 pub struct OutcomeConsumer {
 	state: OutcomeState,
 }
 enum OutcomeState {
 	Joining(moq_net::track::Subscribing),
-	Reading(Box<moq_net::track::Ordered>, Option<moq_net::group::Consumer>),
+	Reading {
+		track: Box<moq_net::track::Ordered>,
+		/// Whether the track named the latest group, which it asks for every group from. Until
+		/// then it asks for the latest alone.
+		joined: bool,
+		group: Option<moq_net::group::Consumer>,
+	},
 }
 impl OutcomeConsumer {
 	/// Read the next outcome in group and frame order, or none at the end.
@@ -109,9 +112,21 @@ impl OutcomeConsumer {
 		loop {
 			match &mut self.state {
 				OutcomeState::Joining(join) => {
-					self.state = OutcomeState::Reading(Box::new(ready!(join.poll_ok(waiter))?.ordered()), None)
+					self.state = OutcomeState::Reading {
+						track: Box::new(ready!(join.poll_ok(waiter))?.ordered()),
+						joined: false,
+						group: None,
+					}
 				}
-				OutcomeState::Reading(track, group) => {
+				OutcomeState::Reading { track, joined, group } => {
+					if !*joined {
+						// Every group from here on, where a live join would skip each one superseded
+						// before it is read, or reach back to those published before the join.
+						if let Some(latest) = ready!(track.poll_largest(waiter)) {
+							track.update(outcomes_from(Start::Time(latest.group)))?;
+						}
+						*joined = true;
+					}
 					if let Some(current) = group {
 						if let Some(frame) = ready!(current.poll_read_frame(waiter))? {
 							return Poll::Ready(Ok(Some(

@@ -69,7 +69,8 @@ export async function generate(
 	// typedoc-vitepress-theme declares `docsRoot` without typing it.
 	const options: TypeDocOptions & PluginOptions & { docsRoot: string } = {
 		entryPointStrategy: "packages",
-		entryPoints: packages,
+		// Globs, so `/` separators even on Windows.
+		entryPoints: packages.map(normalizePath),
 		// Each package converts with these alone.
 		packageOptions: {
 			// `@internal` is how the workspace hides a symbol (`stripInternal`).
@@ -112,7 +113,7 @@ export async function generate(
 	app.renderer.on(MarkdownPageEvent.END, finish);
 
 	const dirs = new Map<string, string>();
-	for (const dir of packages) dirs.set(manifest(dir).name, relative(root, dir));
+	for (const dir of packages) dirs.set(manifest(dir).name, normalizePath(relative(root, dir)));
 	app.on(Application.EVENT_PROJECT_REVIVE, (project) => {
 		// Packages mode names a package's `.` entrypoint "" and the rest by subpath; name each by its import specifier.
 		for (const pkg of project.children ?? []) {
@@ -310,11 +311,7 @@ if (import.meta.main) {
 	}
 	const out = join(here, "../../lib/js/api");
 	const reference = { root, packages: [...published.values()], out, docs: join(here, "../..") };
-	if (process.env.GITHUB_ACTIONS === "true") {
-		await generate(reference);
-	} else {
-		await local(reference, here);
-	}
+	await local(reference, here);
 }
 
 async function local(reference: Reference, here: string) {
@@ -323,7 +320,11 @@ async function local(reference: Reference, here: string) {
 	const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "moq/api-reference");
 	// The fingerprints parse every package's files, which the conversions of changed ones reuse.
 	const sources = new Sources();
-	const keys = fingerprints(reference, [here, join(root, "bun.lock"), join(root, "patches")], sources);
+	const keys = fingerprints(
+		reference,
+		[here, join(root, "bun.lock"), join(root, "patches"), join(root, "flake.nix"), join(root, "flake.lock")],
+		sources,
+	);
 	const entry = join(
 		cache,
 		createHash("sha256")

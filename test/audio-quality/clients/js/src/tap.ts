@@ -72,20 +72,24 @@ export class Recorder {
 	}
 }
 
-/** The ledger's counts, plus the click detector's since the tap started. */
+/** The ledger's counts, plus the click detector's and the peak meter's since the tap started. */
 export type TapCounts = Counts & {
 	/** Clicks at the output. */
 	clicks: number;
 	/** Output inside buzzing blocks, in ms. */
 	buzz: number;
+	/** Output samples at or past full scale. */
+	clipped: number;
 };
 
 /** What the worklet posts every few dozen quanta. */
 export type TapReport = {
-	/** Cumulative since the first audible quantum, but for the detector's, cumulative since the tap started. */
+	/** Cumulative since the first audible quantum, but for the detector's and the meter's, cumulative since the tap started. */
 	counts: TapCounts;
 	/** Gaps closed since the last report. */
 	gaps: Gap[];
+	/** The true peak since the last report, as a linear amplitude. */
+	truePeak: number;
 	/** Whether this answers a finish, so no gap is still open. */
 	finished: boolean;
 	/** The quanta rendered since the last report, when recording. */
@@ -98,6 +102,8 @@ export type Tap = {
 	counts(): TapCounts | undefined;
 	/** Gaps closed since the last call. */
 	take(): Gap[];
+	/** The true peak reported since the last call, as a linear amplitude, or undefined with no report since. */
+	truePeak(): number | undefined;
 	/** Recorded quanta since the last call, when recording. */
 	recorded(): Recording[];
 	/** Close a gap still open, and resolve once its report is in for {@link take}. */
@@ -125,11 +131,13 @@ export async function tap(root: AudioNode, init: TapInit): Promise<Tap> {
 
 	let counts: TapCounts | undefined;
 	const gaps: Gap[] = [];
+	let truePeak: number | undefined;
 	const recordings: Recording[] = [];
 	let reported: (() => void) | undefined;
 	node.port.onmessage = (event: MessageEvent<TapReport>) => {
 		counts = event.data.counts;
 		gaps.push(...event.data.gaps);
+		truePeak = Math.max(truePeak ?? 0, event.data.truePeak);
 		if (event.data.pcm) recordings.push(event.data.pcm);
 		// A periodic report already in flight is not the answer, and may still miss the open gap.
 		if (event.data.finished) reported?.();
@@ -138,6 +146,11 @@ export async function tap(root: AudioNode, init: TapInit): Promise<Tap> {
 	return {
 		counts: () => counts,
 		take: () => gaps.splice(0, gaps.length),
+		truePeak() {
+			const peak = truePeak;
+			truePeak = undefined;
+			return peak;
+		},
 		recorded: () => recordings.splice(0, recordings.length),
 		finish() {
 			const done = new Promise<void>((resolve) => {

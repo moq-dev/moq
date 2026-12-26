@@ -7,18 +7,18 @@
  *
  * @module
  */
-import type { Frame, Ms, RateStep, Rung } from "./schema.ts";
+import type { Encoded, Frame, Ms, RateStep, Rung } from "./schema.ts";
 
 /** What the video reduction reads. */
 export type VideoInput = {
 	/** Every picture the row put up, in order. */
 	frames: Frame[];
-	/** The ladder the catalog advertised. */
+	/** The ladder the catalog advertised, rated by {@link rated}. */
 	ladder: Rung[];
 	/** The shaped downlink rate over the run, in order, or empty for an unshaped one. */
 	schedule: RateStep[];
-	/** The audio rendition's bitrate, which shares every rate step with video. */
-	audioBitrate: number;
+	/** The audio rendition's bitrate, which shares every rate step with video, or undefined when unknown. */
+	audioBitrate: number | undefined;
 	/** The graded window, on the `viewer` clock. */
 	from: Ms;
 	to: Ms;
@@ -62,6 +62,22 @@ export function rungOf(ladder: Rung[], height: number): Rung | undefined {
 		if (!best || Math.abs(rung.height - height) < Math.abs((best.height ?? 0) - height)) best = rung;
 	}
 	return best;
+}
+
+/** H.264 codes whole macroblocks, so a height that is not a multiple of this is padded up to one. */
+const MACROBLOCK = 16;
+
+/**
+ * The advertised ladder with each bitrate the catalog leaves out filled from what the harness encoded
+ * at that height. A bitrate the catalog declares wins, and a rung nothing encoded stays without one.
+ */
+export function rated(ladder: Rung[], encoded: Encoded | undefined): Rung[] {
+	return ladder.map((rung) => {
+		const { height } = rung;
+		if (rung.bitrate !== undefined || height === undefined) return rung;
+		const source = encoded?.video.find((v) => height >= v.height && height - v.height < MACROBLOCK);
+		return source ? { ...rung, bitrate: source.bitrate } : rung;
+	});
 }
 
 /** A freeze: the picture stood still from `start` until the next went up at `end`, or the window ended. */
@@ -145,6 +161,8 @@ export function video(input: VideoInput): VideoMetrics {
 
 	const skew = shown.flatMap((f) => (f.audio === undefined ? [] : [f.audio - f.timestamp]));
 
+	// Rungs are told apart and ordered by bitrate, so a ladder missing any measures no switch.
+	const ranked = ladder.length > 0 && ladder.every((r) => r.bitrate !== undefined);
 	// Each picture's rung, by bitrate; a picture no rung names is left out of the switches.
 	const bitrateOf = (f: Frame) => rungOf(ladder, f.height)?.bitrate;
 	const top = Math.max(0, ...ladder.map((r) => r.bitrate ?? 0));
@@ -193,14 +211,18 @@ export function video(input: VideoInput): VideoMetrics {
 		const playing = frames.filter((f) => f.at < step.at).at(-1);
 		const before = playing === undefined ? undefined : bitrateOf(playing);
 		// Counted from the rung playing as the rate changed, so turning back on it is one.
-		reversed = Math.max(reversed ?? 0, reversals(during, before));
+		if (ranked) reversed = Math.max(reversed ?? 0, reversals(during, before));
 
 		if (step.bps > prior) {
 			recover = Math.max(recover ?? 0, recovered(frozen, step.at, end) - step.at);
+		}
+		// What fits the link is unknown without every rate.
+		if (!ranked || audioBitrate === undefined) continue;
 
+		if (step.bps > prior) {
 			// Room for the top rung again: how long until it showed. One that never did lasts to the
 			// next change.
-			if (top > 0 && top + audioBitrate <= step.bps) {
+			if (top + audioBitrate <= step.bps) {
 				const reached = before === top ? step : during.find((f) => bitrateOf(f) === top);
 				upgrade = Math.max(upgrade ?? 0, (reached?.at ?? end) - step.at);
 			}
@@ -225,7 +247,7 @@ export function video(input: VideoInput): VideoMetrics {
 		video_recover_ms_max: recover,
 		video_downgrade_ms_max: downgrade,
 		video_upgrade_ms_max: upgrade,
-		video_switches_total: switches(shown),
+		video_switches_total: ranked ? switches(shown) : null,
 		video_reversals_max: reversed,
 	};
 }

@@ -33,10 +33,11 @@ export interface Session {
 	readonly probe: Getter<Probe>;
 
 	/**
-	 * Whether the peer was heard within twice the transport's probe interval, or undefined on a
+	 * Whether the peer was heard within the transport's stale deadline, or undefined on a
 	 * transport that can't probe its peer: WebTransport, which has no ping, and qmux-00. The
-	 * WebSocket transport probes a peer unheard for 3/10 of its idle timeout, turns `stale` after
-	 * two of those, and `live` again on the peer's next frame; only the idle timeout closes it.
+	 * WebSocket transport turns `stale` after twice 3/10 of its own idle timeout unheard, probing
+	 * at least that often, and `live` again on the peer's next frame; only the idle timeout,
+	 * which the peer's may shorten, closes it.
 	 */
 	readonly liveness: Getter<Liveness> | undefined;
 
@@ -79,6 +80,9 @@ export interface Session {
 	 * sent no `PUBLISH_NAMESPACE`/`ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. Track listings
 	 * need moq-lite-07 or newer and fail on moq-transport. Direct requests name only the
 	 * path, so use one that stays bound to the same publisher identity throughout the read.
+	 *
+	 * Throws for a path that cannot name a broadcast: one with a `*`, a `.` or `..` segment, or a
+	 * control character, or one longer or deeper than the wire allows.
 	 *
 	 * Every session `connect` and `accept` open has it. It is optional only so implementations of
 	 * this interface written against 0.22.x still compile; it becomes required at the next breaking

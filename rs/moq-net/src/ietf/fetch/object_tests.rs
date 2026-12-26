@@ -120,3 +120,44 @@ fn an_undefined_value_is_refused() {
 	let mut bytes = bytes::Bytes::from_static(&[0x80, 0x8D, 0x00, 0x00]);
 	assert!(crate::coding::decode_buf(&mut bytes, VERSION, |r, v| FetchObject::decode(r, v)).is_err());
 }
+
+/// Each draft names its own End of Range markers, and refuses a later draft's both ways.
+#[test]
+fn an_end_of_range_is_gated_by_draft() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		for (reason, defined) in [
+			(0x8C, true),
+			(0x10C, true),
+			(0x20C, version != Version::Draft18),
+			(0x40C, version == Version::Draft23),
+		] {
+			let object = FetchObject::EndOfRange {
+				reason,
+				group: 3,
+				object: 7,
+			};
+			let mut wire = Vec::new();
+			let mut w = Encoder::new(&mut wire, version.into());
+			for value in [reason, 3, 7] {
+				w.varint(value).unwrap();
+			}
+			let mut encoded = Vec::new();
+			let encode = object.encode(&mut Encoder::new(&mut encoded, version.into()), version);
+			let decode = FetchObject::decode(&mut Decoder::new(&wire, version.into()), version);
+			if defined {
+				encode.unwrap();
+				assert_eq!(encoded, wire, "{version} {reason:#x}");
+				assert_eq!(decode.unwrap(), object, "{version} {reason:#x}");
+			} else {
+				assert!(
+					matches!(encode, Err(EncodeError::InvalidState)),
+					"{version} {reason:#x}"
+				);
+				assert!(
+					matches!(decode, Err(DecodeError::InvalidValue)),
+					"{version} {reason:#x}"
+				);
+			}
+		}
+	}
+}

@@ -84,6 +84,7 @@ impl Sub<Duration> for Wall {
 	}
 }
 
+#[expect(clippy::disallowed_types, reason = "converts to and from std's clock")]
 impl From<Wall> for std::time::SystemTime {
 	fn from(wall: Wall) -> Self {
 		Self::UNIX_EPOCH + Duration::from_nanos(wall.0)
@@ -139,6 +140,7 @@ impl fmt::Display for OutOfRange {
 
 impl std::error::Error for OutOfRange {}
 
+#[expect(clippy::disallowed_types, reason = "converts to and from std's clock")]
 impl TryFrom<std::time::SystemTime> for Wall {
 	type Error = OutOfRange;
 
@@ -192,6 +194,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(clippy::disallowed_types, reason = "the test converts std times")]
 	fn converts_with_system_time() {
 		let wall = Wall::UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
 		let system = std::time::SystemTime::from(wall);

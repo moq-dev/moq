@@ -1,7 +1,14 @@
-import { afterAll, expect, mock, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterAll, expect, onTestFinished, spyOn, test } from "bun:test";
+import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
 import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
+import { accept } from "../../net/src/connection/index.ts";
+import * as Lite from "../../net/src/lite/index.ts";
+import { createMockTransportPair } from "../../net/src/mock.ts";
+import { refusedIndicator } from "./ui/components/refused-indicator.ts";
+import { fake, stubDocument } from "./ui/dom.test-util.ts";
+import { observeIndicators } from "./ui/indicators.ts";
 
 // Stand-ins for the DOM globals the element touches: the base class, the registry it writes to,
 // and, once constructed, the observers it attaches and the nodes it creates.
@@ -20,6 +27,16 @@ const globals = stubGlobals({
 			return { width: 0, height: 0 };
 		}
 		appendChild(_node: unknown): void {}
+		ownerDocument = {
+			defaultView: {
+				CSSStyleSheet: class {
+					replaceSync() {}
+				},
+			},
+		};
+		attachShadow() {
+			return { appendChild() {}, adoptedStyleSheets: [] };
+		}
 	},
 	customElements: registry,
 	document: { createElement: () => ({ style: {} }) },
@@ -27,9 +44,6 @@ const globals = stubGlobals({
 	ResizeObserver: Observer,
 });
 afterAll(() => globals[Symbol.dispose]());
-
-// The audio worklet is inlined by a bundler plugin, which the test runner has no equivalent for.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:worklet" }));
 
 // A framework binds the raw node (Svelte's `bind:this`, React's ref) and reads properties from it.
 // Until the browser upgrades that node, every field the class sets is absent, so `el.broadcast` is
@@ -59,6 +73,7 @@ test("only an explicit DVR mode starts in history", () => {
 });
 
 test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
+	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");
 	const el = new MoqWatch();
 	const own = el.connection;
@@ -121,7 +136,77 @@ test("a lent connection suspends the element's own and is followed, never config
 	}
 });
 
+test("mounting leaves the inline style to the page", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	const el = new MoqWatch();
+	try {
+		el.connectedCallback();
+		expect(Object.keys(el.style)).toEqual([]);
+	} finally {
+		el.close();
+	}
+});
+
+test("the rendered size steers selection only while the page sets no width or height", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	let resize = (_width: number, _height: number) => {};
+	using _dom = stubGlobals({
+		window: { devicePixelRatio: 2 },
+		ResizeObserver: class extends Observer {
+			constructor(callback: (entries: unknown[]) => void) {
+				super();
+				resize = (width, height) => callback([{ contentRect: { width, height } }]);
+			}
+		},
+	});
+	const el = new MoqWatch();
+	el.getBoundingClientRect = () => ({ width: 100, height: 50 }) as DOMRect;
+	const { target } = el.controls.video;
+	const selected = el.video.source.in.target;
+	try {
+		// Set before mount: neither mounting nor resizing touches it, and a partial cap stays partial.
+		target.set({ width: 1280 });
+		el.connectedCallback();
+		await yieldNow();
+		expect(selected.peek()).toEqual({ width: 1280 });
+		resize(200, 100);
+		expect(selected.peek()).toEqual({ width: 1280 });
+
+		// Cleared: the latest rendered size applies, without being written into the page's control.
+		target.set(undefined);
+		expect(selected.peek()).toEqual({ width: 400, height: 200 });
+		expect(target.peek()).toBeUndefined();
+
+		// Set after mount.
+		target.set({ height: 720 });
+		resize(300, 150);
+		expect(selected.peek()).toEqual({ height: 720 });
+
+		// Other budgets combine with the rendered size, notifying selection as it changes.
+		target.set({ pixels: 1000 });
+		expect(selected.peek()).toEqual({ pixels: 1000, width: 600, height: 300 });
+		const changed = selected.changed();
+		resize(50, 100);
+		expect(await changed).toEqual({ pixels: 1000, width: 100, height: 200 });
+
+		// Pinning a rendition and returning to Auto, as the quality menu does, keeps tracking.
+		target.set(undefined);
+		target.update((prev) => ({ ...prev, name: "hd" }));
+		target.update((prev) => ({ ...prev, name: undefined }));
+		resize(10, 20);
+		expect(selected.peek()).toEqual({ name: undefined, width: 20, height: 40 });
+
+		el.disconnectedCallback();
+		expect(selected.peek()).toEqual({ name: undefined });
+	} finally {
+		el.close();
+	}
+});
+
 test("one lent connection drives several elements, and closing one leaves it to the rest", async () => {
+	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");
 	using shared = new FakeConnection();
 	const a = new MoqWatch();
@@ -141,5 +226,61 @@ test("one lent connection drives several elements, and closing one leaves it to 
 	} finally {
 		a.close();
 		b.close();
+	}
+});
+
+test("the notice's Retry button redials the connection in use, the element's own or a lent one", async () => {
+	const clock = new Manual();
+	onTestFinished(clock.install().close);
+	const settle = () => clock.advance(Duration.ZERO);
+	const { default: MoqWatch } = await import("./element.ts");
+	const { Connection } = await import("@moq/net");
+	const { Effect } = await import("@moq/signals");
+	const url = new URL("https://retry.test/");
+	let up = false;
+	const dials: string[] = [];
+	using _transport = stubGlobals({
+		WebSocket: undefined,
+		WebTransport: function StubWebTransport(target: string | URL) {
+			dials.push(new URL(target).pathname);
+			const pair = createMockTransportPair(Lite.ALPN_06);
+			if (up) void accept({ transport: pair.server, url });
+			else pair.server.close({ closeCode: 0, reason: "unreachable" });
+			return pair.client;
+		},
+	});
+	using _document = stubDocument();
+
+	const el = new MoqWatch();
+	const lent = new Connection({ url: new URL("/lent", url), share: false });
+	const effect = new Effect();
+	try {
+		const notice = fake(refusedIndicator(effect, el, observeIndicators(effect, el)));
+		el.url = new URL("/own", url).href;
+		el.connectedCallback();
+		for (const path of ["/own", "/lent"]) {
+			up = false;
+			if (path === "/lent") el.connection = lent;
+			await settle();
+			expect(notice.shown("span")?.textContent).toBe("Could not connect");
+			dials.length = 0;
+
+			// Still down: one attempt, and the notice returns.
+			notice.shown("button")?.dispatchEvent(new Event("click"));
+			await settle();
+			expect(dials).toEqual([path]);
+			expect(notice.shown("button")).toBeDefined();
+
+			up = true;
+			notice.shown("button")?.dispatchEvent(new Event("click"));
+			await settle();
+			expect(dials).toEqual([path, path]);
+			expect(el.connection.status.peek()).toBe("connected");
+			expect(notice.style.display).toBe("none");
+		}
+	} finally {
+		effect.close();
+		el.close();
+		lent.close();
 	}
 });

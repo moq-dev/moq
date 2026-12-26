@@ -61,12 +61,14 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 
 	/// The next `size` bytes written after what is buffered are one frame's payload.
 	///
-	/// It asks the transport nothing: this runs per frame on every subscriber stream, and the
-	/// serve loop's next park, close or drop bills what was delivered by then.
+	/// It bills nothing: this runs per frame on every subscriber stream, and the serve loop's
+	/// next park, close or drop bills what was delivered by then.
 	pub(crate) fn frame(&mut self, size: u64, timestamp: Option<crate::Timestamp>) {
 		let start = self.written + (self.buffer.len() - self.flushed) as u64;
-		if let Some(billing) = &mut self.billing {
-			billing.delivery.frame(start, size, timestamp);
+		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
+			// Only a tiny frame asks the transport anything, since it may lock to answer.
+			let queued = billing.delivery.fits(start + size) && billing.queued(stream);
+			billing.delivery.frame(start, size, timestamp, queued);
 		}
 	}
 
@@ -276,6 +278,14 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		self.reset(code);
 	}
 
+	/// [`Self::abort`] in place, for a writer its owner keeps: nothing more may be written. A no-op
+	/// on a stream [closed](Self::poll_close) or stopped already.
+	#[cfg(feature = "_kixel")]
+	pub(crate) fn stop(&mut self, err: &Error) {
+		let code = self.version.encode_stream_code(&StreamError::from(err));
+		self.reset_stream(code);
+	}
+
 	/// Reset the stream with `code`, for a condition no [`StreamError`] names, which the
 	/// caller has already looked up in the negotiated protocol's registry.
 	pub(crate) fn reset(mut self, code: u32) {
@@ -429,8 +439,10 @@ enum Ack<O> {
 	/// stream had taken through the writer when it was minted.
 	///
 	/// An offset is minted once a write ends a frame, or at a park for the payload taken so far
-	/// when no offset is outstanding, so they never outnumber the frames waiting plus one. A reset
-	/// then bills every frame acknowledged before it.
+	/// when no offset is outstanding. Frames queued together share the newest one's, as they share
+	/// their record in [`Delivery`](crate::stats::Delivery), so the offsets never outnumber those
+	/// records plus one. A reset bills the prefix delivered between two offsets from
+	/// [`observe_acks`](crate::transport::poll::SendStream::observe_acks).
 	Asking(std::collections::VecDeque<(O, u64)>),
 	/// The transport will acknowledge no more, as after a reset, so nothing more bills.
 	Ended,
@@ -471,9 +483,19 @@ impl<O> Billing<O> {
 			},
 		};
 		if ask {
+			asked.pop_back_if(|(_, after)| self.delivery.shared(*after, written));
 			asked.push_back((stream.offset(), written));
 		}
 		ask && asked.len() == 1
+	}
+
+	/// Whether the newest frame `stream` took has yet to go out, so another may share its packet.
+	fn queued<S: crate::transport::poll::SendStream<Offset = O>>(&self, stream: &S) -> bool {
+		match &self.ack {
+			Ack::Asking(asked) => asked.back().is_some_and(|(offset, _)| stream.unsent(offset) > 0),
+			// No more is acknowledged, so there is no timing left to keep.
+			Ack::Ended => true,
+		}
 	}
 
 	/// Count what `stream` put on the wire of the bytes it took through the newest mark as
@@ -522,6 +544,7 @@ impl<O> Billing<O> {
 					Poll::Ready(Ok(())) => {
 						acknowledged = Some(*through);
 						asked.pop_front();
+						crate::stats::release(asked);
 					}
 					Poll::Ready(Err(_)) => {
 						// Keep the newest ask for what a reset still delivers afterwards.
@@ -548,6 +571,36 @@ impl<O> Billing<O> {
 	}
 }
 
+impl<O: 'static> Billing<O> {
+	/// Bill what `stream` delivered as its writer lets go of it, and then what of the bytes it
+	/// already sent still arrives.
+	///
+	/// A reset, a STOP after FIN or a lost session can leave an acknowledged prefix between two
+	/// offsets, so observe the prefix itself.
+	fn finish<S: crate::transport::poll::SendStream<Offset = O>>(mut self, stream: &S, written: u64) {
+		self.poll(stream, written, &kio::Waiter::noop());
+		let Self {
+			mut delivery,
+			ack,
+			mark,
+		} = self;
+		let asked = match ack {
+			Ack::Asking(mut asks) => asks.pop_back(),
+			Ack::Ended => None,
+		};
+		if let Some((offset, through)) = [asked, mark].into_iter().flatten().max_by_key(|x| x.1)
+			&& delivery.waiting(through)
+		{
+			stream.observe_acks(
+				&offset,
+				Box::new(move |unsent, unacked| {
+					delivery.after_reset(through.saturating_sub(unsent), through.saturating_sub(unacked));
+				}),
+			);
+		}
+	}
+}
+
 /// A [`Writer`] whose stream has sent its FIN, waiting for the peer to acknowledge it.
 ///
 /// Dropping it never resets the stream, so what was written still arrives.
@@ -569,22 +622,18 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Closing<S, V> {
 			billing.poll(stream, self.written, waiter);
 		}
 		let closed = ready!(stream.poll_closed(waiter));
-		self.settle();
-		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
-	}
-}
-
-impl<S: crate::transport::poll::SendStream, V> Closing<S, V> {
-	fn settle(&mut self) {
-		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
-			billing.poll(stream, self.written, &kio::Waiter::noop());
+		if let Some(billing) = self.billing.take() {
+			billing.finish(stream, self.written);
 		}
+		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
 	}
 }
 
 impl<S: crate::transport::poll::SendStream, V> Drop for Closing<S, V> {
 	fn drop(&mut self) {
-		self.settle();
+		if let (Some(billing), Some(stream)) = (self.billing.take(), &self.stream) {
+			billing.finish(stream, self.written);
+		}
 	}
 }
 
@@ -623,31 +672,11 @@ impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
 		matches!(stream.poll_acked(&kio::Waiter::noop(), &offset), Poll::Ready(Ok(())))
 	}
 
-	/// A STOP after FIN can leave an acknowledged prefix inside the last
-	/// frame, just as a local reset can. Observe it before releasing the stream.
+	/// Let go of the stream, billing what it delivered.
 	fn take_stream(&mut self) -> Option<S> {
 		let stream = self.stream.take()?;
-		if let Some(mut billing) = self.billing.take() {
-			billing.poll(&stream, self.written, &kio::Waiter::noop());
-			let Billing {
-				mut delivery,
-				ack,
-				mark,
-			} = *billing;
-			let asked = match ack {
-				Ack::Asking(mut asks) => asks.pop_back(),
-				Ack::Ended => None,
-			};
-			if let Some((offset, through)) = [asked, mark].into_iter().flatten().max_by_key(|x| x.1)
-				&& delivery.waiting(through)
-			{
-				stream.observe_acks(
-					&offset,
-					Box::new(move |unsent, unacked| {
-						delivery.after_reset(through.saturating_sub(unsent), through.saturating_sub(unacked));
-					}),
-				);
-			}
+		if let Some(billing) = self.billing.take() {
+			billing.finish(&stream, self.written);
 		}
 		Some(stream)
 	}

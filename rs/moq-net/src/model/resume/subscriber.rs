@@ -1,3 +1,4 @@
+use super::super::record::Gap;
 use super::*;
 
 /// One reader's subscription to a logical track; see the module docs.
@@ -21,6 +22,16 @@ pub(super) fn retry<T>(waiter: &kio::Waiter, mut poll: impl FnMut() -> Option<Po
 }
 
 impl Subscriber {
+	/// Rejudge the logical record's stale reports against the current clamped front budget.
+	pub(in super::super) fn rejudge(&mut self, record: &mut Record, withdrawn: Option<&mut RangeSet<u64>>) {
+		let reopened = self.reader().rejudge(record, withdrawn.is_some());
+		if let Some(withdrawn) = withdrawn {
+			for range in reopened.iter() {
+				withdrawn.insert(range.clone());
+			}
+		}
+	}
+
 	pub(in super::super) fn follow(&self, frontier: Option<&Arc<stats::Frontier>>) {
 		let mut reader = self.reader();
 		reader.frontier = frontier.map(Arc::downgrade).unwrap_or_default();
@@ -84,6 +95,7 @@ impl Subscriber {
 		scan: &mut track::Scan,
 		parks: bool,
 		record: &mut Record,
+		withdrawn: Option<&mut RangeSet<u64>>,
 		waiter: &kio::Waiter,
 	) -> Poll<std::result::Result<Option<Candidate>, Failure>> {
 		let ordered = scan.ordered();
@@ -97,6 +109,14 @@ impl Subscriber {
 			// Registered before looking, so a route change from here on wakes the read,
 			// even on a path that parks without looking at the route.
 			reader.route.register(waiter);
+			// Rejudge before polling copies so a widened budget untells copies before their
+			// cursor's `Cursor::rejudge` consumes stale miss verdicts.
+			let reopened = reader.rejudge(record, withdrawn.is_some());
+			if let Some(withdrawn) = withdrawn {
+				for range in reopened.iter() {
+					withdrawn.insert(range.clone());
+				}
+			}
 			let polled = retry(waiter, || reader.poll_first(scan, parks, record, waiter));
 			// Below the cap: a read that ran out under a lowered cap, its window or the track
 			// having ended, still owes what lies above it. A read that ended leaves the gate
@@ -232,6 +252,60 @@ impl Subscriber {
 		sub.watch_stale(&candidate.reserved, waiter);
 	}
 
+	/// [`track::Subscriber::take_arrivals`] on every copy that answered.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn take_arrivals(&mut self, waiter: &kio::Waiter) -> bool {
+		let mut arrived = false;
+		for copy in &mut self.reader().copies {
+			if let Sub::Ready(sub) = &mut copy.sub {
+				arrived |= sub.take_arrivals(waiter);
+			}
+		}
+		if arrived {
+			self.disarm();
+		}
+		arrived
+	}
+
+	/// Whether any copy holds group `key` unread.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn is_unread(&self, key: u64) -> bool {
+		self.reader().copies.iter().any(|copy| match &copy.sub {
+			Sub::Ready(sub) => sub.is_unread(key),
+			Sub::Pending(_) => false,
+		})
+	}
+
+	/// Where group `key` ranks now: see [`track::Subscriber::rank`].
+	#[cfg(feature = "async")]
+	pub(in super::super) fn rank(
+		&self,
+		key: u64,
+		ranking: Option<&track::Ranking>,
+		waiter: &kio::Waiter,
+	) -> Option<track::Rank> {
+		let mut reader = self.reader();
+		reader.window();
+		let window = ranking.map_or(&reader.window, |ranking| ranking.window);
+		let serving = reader.serving();
+		let holds = |copy: &&Copy| copy.track.peek_group(key).is_some();
+		// A copy never hands out a group past its cap, though its track may hold it.
+		let reaches = |copy: &&Copy| copy.end().is_none_or(|end| key < end);
+		// A copy without it cannot tell how far it aged, so it judges only a group none holds.
+		let evicted = !reader.copies.iter().filter(reaches).any(|copy| holds(&copy));
+		(reader.copies.iter().filter(reaches))
+			.filter(|copy| evicted || holds(copy))
+			.filter_map(|copy| match &copy.sub {
+				Sub::Ready(sub) => {
+					let mut aged = ranking.map_or_else(Vec::new, |ranking| ranking.aged.clone());
+					aged.extend(copy.aged(key, window, &serving, waiter).map(|policy| (key, policy)));
+					sub.rank(key, Some(&track::Ranking { window, aged }), waiter)
+				}
+				Sub::Pending(_) => None,
+			})
+			.max()
+	}
+
 	/// Whether any copy folded `key` into its record's floor, where giving it back cannot untell it.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn copy_folded(&self, key: u64) -> bool {
@@ -261,6 +335,21 @@ impl Subscriber {
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.give_back(key);
 				sub.untell(key..key + 1);
+			}
+		}
+		self.disarm();
+	}
+
+	/// Take back what every copy settled in `run`; see [`track::Subscriber::take_back`].
+	pub(in super::super) fn take_back(&mut self, run: std::ops::Range<u64>) {
+		{
+			let mut reader = self.reader();
+			reader.remove_drop(run.clone());
+			for copy in &mut reader.copies {
+				if let Sub::Ready(sub) = &mut copy.sub {
+					sub.take_back(run.clone());
+				}
+				copy.reopen();
 			}
 		}
 		self.disarm();
@@ -308,7 +397,7 @@ impl Subscriber {
 						copy.track.max_age_bound().is_some()
 							&& copy
 								.track
-								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.poll_stale(owed, Duration::MAX, None, &kio::Waiter::noop())
 								.is_ready()
 					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
@@ -352,7 +441,7 @@ impl Subscriber {
 						copy.track.max_age_bound().is_some()
 							&& copy
 								.track
-								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.poll_stale(owed, Duration::MAX, None, &kio::Waiter::noop())
 								.is_ready()
 					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
@@ -361,6 +450,8 @@ impl Subscriber {
 		let terms = track::FoldTerms {
 			budget,
 			ranges: reader.window.groups(),
+			missable: reader.window.missable_groups(),
+			named: reader.window.named(),
 		};
 		if let Sub::Ready(newest) = &reader.copies[newest].sub {
 			newest.forget_past_budget(delivered, terms, kept);
@@ -384,7 +475,7 @@ impl Subscriber {
 	/// most of it, so which copy holds a group never decides whether it can be served: one
 	/// that can fetch its head serves any frame, and below its first frame a copy that can't
 	/// fetches nothing, so the lowest first frame serves the rest.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn lowest_unread(&self, from: u64) -> Option<group::Consumer> {
 		let reader = self.reader();
 		(reader.copies.iter())
@@ -409,7 +500,7 @@ impl Subscriber {
 
 	/// Poll for where the serving copy's live feed starts, lowered to the fill it waits on if
 	/// `fills`; see [`track::Subscriber::poll_start`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn poll_start(&mut self, fills: bool, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		let mut reader = self.reader();
 		let sub = ready!(reader.poll_serving(waiter));
@@ -426,7 +517,7 @@ impl Subscriber {
 
 	/// Whether the serving copy places ranges as its publisher would; see
 	/// [`track::Subscriber::places_as_upstream`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn knows_edge(&mut self, waiter: &kio::Waiter) -> bool {
 		let mut reader = self.reader();
 		match reader.poll_serving(waiter) {
@@ -504,7 +595,7 @@ impl Subscriber {
 	}
 
 	/// Settle the reader once for the entire batch, using the original join bounds.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn coverage(
 		&self,
 		ids: impl Iterator<Item = u64>,
@@ -520,15 +611,20 @@ impl Subscriber {
 	}
 
 	/// The reader's window's revision once settled; see [`track::Subscriber::placements`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn placements(&self) -> u64 {
 		self.reader().window().revision()
 	}
 
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,
-	/// past where that copy starts and under its cap; see [`track::Subscriber::owes`].
+	/// past where that copy starts and under its cap, or this read parked before handing one out;
+	/// see [`track::Subscriber::owes`].
 	pub(in super::super) fn owes(&self, groups: std::ops::Range<u64>, waiter: &kio::Waiter) -> bool {
-		self.reader().copies.iter().any(|copy| {
+		let reader = self.reader();
+		if reader.withheld.is_some_and(|withheld| groups.contains(&withheld)) {
+			return true;
+		}
+		reader.copies.iter().any(|copy| {
 			let groups = copy.start(groups.start)..groups.end.min(copy.end().unwrap_or(u64::MAX));
 			!groups.is_empty()
 				&& match &copy.sub {
@@ -552,7 +648,7 @@ impl Subscriber {
 
 	/// The reader's ranges keyed in `keys` while their time starts wait; see
 	/// [`track::Subscriber::waiting_keys`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn waiting_keys(
 		&self,
 		keys: impl IntoIterator<Item = u64>,
@@ -601,12 +697,28 @@ impl Subscriber {
 		serving.map_or(end, |serving| serving.span_end(end))
 	}
 
+	/// The span of the whole group the serving copy holds around `key`, registering `waiter` on an
+	/// open candidate's outcome; see [`track::Subscriber::poll_whole_around`].
+	pub(in super::super) fn poll_whole_around(&self, key: u64, waiter: &kio::Waiter) -> Option<std::ops::Range<u64>> {
+		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
+		serving.and_then(|serving| serving.poll_whole_around(key, waiter))
+	}
+
 	/// A nested front judges expiry on its serving copy.
 	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
 		self.reader()
 			.copies
 			.last()
 			.is_some_and(|copy| matches!(&copy.sub, Sub::Ready(sub) if sub.has_successor(key, cap)))
+	}
+
+	/// See [`track::Subscriber::newest_below`].
+	#[cfg(feature = "async")]
+	pub(in super::super) fn newest_below(&self, cap: Option<u64>) -> Option<u64> {
+		match &self.reader().copies.last()?.sub {
+			Sub::Ready(sub) => sub.newest_below(cap),
+			Sub::Pending(_) => None,
+		}
 	}
 
 	/// The freshness bound the serving copy holds its readers to; see
@@ -616,18 +728,44 @@ impl Subscriber {
 		serving.and_then(|serving| serving.max_age_bound())
 	}
 
-	/// The budget covering an ordered gap about to go out, as in `Reader::take_drops_below`.
-	pub(in super::super) fn gap_budget(&self) -> Budget {
-		let mut reader = self.reader();
-		let bound = reader
+	/// The local cache ceiling the serving copy judges by; see [`track::Subscriber::ceiling`].
+	#[cfg(feature = "async")]
+	pub(in super::super) fn ceiling(&self) -> Option<std::time::Duration> {
+		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
+		serving.and_then(|serving| serving.ceiling())
+	}
+
+	/// The parts of `run` the serving copy still holds as a received stale run; see
+	/// [`track::Subscriber::stale_held`].
+	pub(in super::super) fn stale_held(&self, run: std::ops::Range<u64>) -> RangeSet<u64> {
+		let reader = self.reader();
+		let Some(copy) = reader
 			.copies
 			.last()
 			.filter(|copy| Some(copy.generation) == reader.generation)
-			.and_then(|copy| match &copy.sub {
-				Sub::Ready(sub) => sub.max_age_bound(),
-				_ => None,
+		else {
+			return RangeSet::new();
+		};
+		match &copy.sub {
+			Sub::Ready(sub) => sub.stale_held(run),
+			Sub::Pending(..) => RangeSet::new(),
+		}
+	}
+
+	/// Bumped whenever [`Self::stale_held`] may have changed, including across inner route switches;
+	/// see [`track::Subscriber::stale_revision`].
+	pub(in super::super) fn stale_revision(&self) -> u64 {
+		let reader = self.reader();
+		let generation = reader.generation.unwrap_or(0);
+		let rev = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation)
+			.map_or(0, |copy| match &copy.sub {
+				Sub::Ready(sub) => sub.stale_revision(),
+				Sub::Pending(..) => 0,
 			});
-		reader.budget().clamped(bound)
+		generation.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ rev
 	}
 
 	/// When the latest group any copy caches at `keys` landed: a group a replaced copy
@@ -680,7 +818,6 @@ impl Subscriber {
 	/// Poll for keys the serving copy gave up that no copy may still deliver; see
 	/// [`track::Subscriber::poll_drop`]. `record` is the logical reader's, read in key order
 	/// when `key_order` (see [`Reader::next_drop`]).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(in super::super) fn poll_drop(
 		&mut self,
 		record: &mut Record,
@@ -688,11 +825,38 @@ impl Subscriber {
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().poll_drop(record, key_order, probe, waiter)
+		let mut reader = self.reader();
+		reader.poll_drop(record, key_order, probe, waiter)
+	}
+
+	/// The lowest group this reader knows the track to have; see [`Reader::learn_first`].
+	pub(in super::super) fn first_arrived(&self) -> Option<u64> {
+		self.reader().learn_first()
+	}
+
+	/// The keys below `below` a fill of the serving route refused; see
+	/// [`track::Subscriber::refused_below`].
+	pub(in super::super) fn refused_below(&self, below: u64) -> Vec<std::ops::Range<u64>> {
+		let reader = self.reader();
+		(reader
+			.copies
+			.iter()
+			.filter(|copy| Some(copy.generation) == reader.generation))
+		.filter_map(|copy| match &copy.sub {
+			Sub::Ready(sub) => Some(sub.refused_below(below)),
+			Sub::Pending(_) => None,
+		})
+		.flatten()
+		.collect()
+	}
+
+	/// The groups this reader is owed that no copy brings back; see
+	/// [`track::Subscriber::unrecovered`].
+	pub(in super::super) fn unrecovered(&self) -> track::Failed {
+		self.reader().unrecovered()
 	}
 
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(in super::super) fn take_drops_below(
 		&mut self,
 		below: u64,
@@ -703,7 +867,6 @@ impl Subscriber {
 
 	/// Poll for a skip any copy of the track declared that `record` has yet to report; see
 	/// [`Reader::poll_skip`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(in super::super) fn poll_skip(
 		&mut self,
 		record: &mut Record,
@@ -730,7 +893,7 @@ impl Subscriber {
 
 	/// The first drop of `run` that settles the reader and no copy may still deliver; see
 	/// [`track::Subscriber::next_settled_drop`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn next_settled_drop(
 		&self,
 		run: std::ops::Range<u64>,
@@ -741,15 +904,40 @@ impl Subscriber {
 	}
 
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(in super::super) fn untell(&mut self, range: std::ops::Range<u64>) {
 		self.reader().untell(range)
 	}
 
 	/// Rescan drops on every copy; see [`track::Subscriber::rescan_drops`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(in super::super) fn rescan_drops(&mut self) {
 		self.reader().rescan_drops()
+	}
+}
+
+impl Reader {
+	/// Set each of `gaps` to what the copies say of it. Any of them may hold it, but only the
+	/// serving one accounts for it, from where it starts: what another gave up, or one whose route
+	/// failed, is that route's own verdict.
+	fn look_up_gaps(&self, gaps: &mut [(std::ops::Range<u64>, Gap)]) {
+		for (gap, is) in gaps.iter_mut() {
+			let skipped = self.route.skips.hole_end(gap.start).is_some_and(|end| gap.end <= end);
+			*is = match skipped || self.drops.overlaps(gap) {
+				true => Gap::Held,
+				false => Gap::Open,
+			};
+		}
+		for copy in &self.copies {
+			let Sub::Ready(sub) = &copy.sub else { continue };
+			let mut said = gaps.to_vec();
+			sub.look_up_gaps(&mut said);
+			let accounts = Some(copy.generation) == self.generation && !sub.route_failed();
+			let start = copy.start(self.groups.0);
+			for ((gap, is), (_, said)) in gaps.iter_mut().zip(said) {
+				if said == Gap::Held || (said == Gap::Given && *is == Gap::Open && accounts && start <= gap.start) {
+					*is = said;
+				}
+			}
+		}
 	}
 }
 
@@ -763,15 +951,18 @@ impl super::super::record::SkipLookup for Reader {
 
 impl Subscriber {
 	/// Settle `record` under a single lock of the resume reader, borrowing its settled
-	/// range cover without cloning.
+	/// range cover without cloning. `reports` says whether the reader polls drops.
 	pub(in super::super) fn settle_record(
-		&self,
+		&mut self,
 		handed: Option<u64>,
 		held: Option<u64>,
+		reports: bool,
 		record: &mut super::super::record::Record,
 		account: impl FnOnce() -> Arc<super::super::cache::Track>,
 	) {
 		let mut guard = self.reader();
+		// Before the record reopens what a placed range now owes on its own, which no copy hears of.
+		let reopened = guard.reopen_folded(&mut record.delivered);
 		let _ = guard.window();
 		let from = guard.window.start().map_or(0, |start| start.max(guard.groups.0));
 		let ranges = guard
@@ -779,6 +970,7 @@ impl Subscriber {
 			.is_settled()
 			.then(|| guard.window.groups().map(std::borrow::Cow::Borrowed))
 			.flatten();
+		let placed = guard.window.held();
 		// Nothing beside the logical record is given up, so whether it reports matters not.
 		let standing = super::super::record::Standing {
 			from,
@@ -789,13 +981,68 @@ impl Subscriber {
 		};
 		let skips: Option<&dyn super::super::record::SkipLookup> = Some(&*guard);
 		record.settle_with(account, &mut (), standing, skips);
+		if record.crowded() {
+			let mut gaps = record.gaps();
+			guard.look_up_gaps(&mut gaps);
+			record.judge_gaps(gaps, reports, Some(placed));
+		}
+		// A copy's own record may hold gaps another route's groups fill in this one.
+		let exceeded = |copy: &Copy| matches!(&copy.sub, Sub::Ready(sub) if sub.exceeded().is_some());
+		if guard.copies.iter().any(exceeded) {
+			record.exceed();
+		}
+		drop(guard);
+		// The group read parked before the copies took anything back walks them again.
+		if reopened {
+			Idle::reopen(&mut self.idle);
+		}
 	}
+
+	/// Set each of `gaps` to what the copies say of it; see [`track::Subscriber::look_up_gaps`].
+	pub(in super::super) fn look_up_gaps(&self, gaps: &mut [(std::ops::Range<u64>, Gap)]) {
+		self.reader().look_up_gaps(gaps)
+	}
+
 	/// Assign the local read floor and exclusive cap; see [`track::Subscriber::with_range`].
 	/// `delivered` says which groups a lowered floor newly owes.
 	pub(in super::super) fn set_range(&mut self, start: u64, end: Option<u64>, delivered: &Delivered) {
 		// A moved range notifies nothing a parked read waits on.
 		self.disarm();
 		self.reader().set_range(start, end, delivered)
+	}
+
+	/// See [`track::Subscriber::joined`].
+	pub(in super::super) fn live_from(&self) -> track::Joined {
+		let mut reader = self.reader();
+		reader.learn_joined();
+		(reader.mirrored.joined).map_or(track::Joined::Never, track::Joined::At)
+	}
+
+	/// See [`track::Subscriber::set_joined`].
+	pub(in super::super) fn set_joined(&mut self, joined: u64) {
+		let mut reader = self.reader();
+		reader.mirrored.joined = Some(joined);
+		for copy in &mut reader.copies {
+			copy.set_joined(joined);
+		}
+	}
+
+	/// See [`track::Subscriber::keeps`].
+	pub(in super::super) fn keeps(&self, key: u64) -> bool {
+		self.reader()
+			.copies
+			.iter()
+			.any(|copy| matches!(&copy.sub, Sub::Ready(sub) if sub.keeps(key)))
+	}
+
+	/// See [`track::Subscriber::newest_kept`].
+	pub(in super::super) fn newest_kept(&self, keys: std::ops::Range<u64>, delivered: &Delivered) -> Option<u64> {
+		let reader = self.reader();
+		let kept = reader.copies.iter().filter_map(|copy| match &copy.sub {
+			Sub::Ready(sub) => sub.newest_kept(keys.clone(), delivered),
+			Sub::Pending(_) => None,
+		});
+		kept.max()
 	}
 
 	/// Whether any subscribed copy still has a group matching `unread`.
@@ -807,13 +1054,13 @@ impl Subscriber {
 	}
 
 	/// The newest key any copy has.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn latest(&self) -> Option<u64> {
 		self.reader().latest()
 	}
 
 	/// The longest run of keys just below `key` any copy knows were never produced.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn skipped_below(&self, key: u64) -> u64 {
 		let reader = self.reader();
 		(reader.copies.iter())
@@ -837,6 +1084,11 @@ impl Subscriber {
 	) -> Poll<Option<Position>> {
 		let route = self.reader().route.clone();
 		route.poll_largest(seen, bounds, waiter)
+	}
+
+	/// The serving route's answer to the subscription; see [`track::Subscriber::poll_answered`].
+	pub(in super::super) fn poll_answered(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Position>>> {
+		self.reader().poll_answered(waiter)
 	}
 
 	/// The first group the logical track's declared end excludes whole, reached or not.
@@ -870,7 +1122,7 @@ impl Subscriber {
 
 	/// Poll for the serving copy's cache reflecting its live feed; see
 	/// [`track::Subscriber::poll_live`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn poll_live(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		let mut reader = self.reader();
 		let sub = ready!(reader.poll_serving(waiter));
@@ -878,6 +1130,16 @@ impl Subscriber {
 			Some(sub) => sub.poll_live(waiter),
 			None => Poll::Ready(None),
 		}
+	}
+
+	/// Judge the gaps against the current placed ranges before a publisher edits them.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "used by async publisher runs"))]
+	pub(in super::super) fn judge_current_gaps(&mut self, record: &mut super::super::record::Record, reports: bool) {
+		let guard = self.reader();
+		let placed = guard.window.held();
+		let mut gaps = record.gaps();
+		guard.look_up_gaps(&mut gaps);
+		record.judge_gaps(gaps, reports, Some(placed));
 	}
 }
 
@@ -920,13 +1182,13 @@ impl Candidate {
 }
 
 /// Where every reader resumes the newest group it handed out, past the frames a copy holds
-/// of it: the lowest of those and the frames, folded in one reader at a time so only the
-/// lowest head is kept. `None` unless every reader resumes, as in a track's own demand.
+/// of it: the lowest of those and the hand-off holding them, folded in one reader at a time.
+/// `None` unless every reader resumes, as in a track's own demand.
 #[derive(Default)]
 pub(super) enum Resume {
 	#[default]
 	Empty,
-	Lowest(Position, Arc<group::Head>),
+	Lowest(Position, Arc<group::Handoff>),
 	/// A reader resumes nothing, so neither does the aggregate.
 	Whole,
 }
@@ -938,14 +1200,14 @@ impl Resume {
 		}
 		*self = match (std::mem::take(self), reader.held_at(reader.boundary())) {
 			(_, None) => Self::Whole,
-			(Self::Lowest(at, head), Some((next, _))) if at <= next => Self::Lowest(at, head),
-			(_, Some((next, head))) => Self::Lowest(next, head),
+			(Self::Lowest(at, handoff), Some((next, _))) if at <= next => Self::Lowest(at, handoff),
+			(_, Some((next, handoff))) => Self::Lowest(next, handoff),
 		};
 	}
 
-	pub(super) fn lowest(self) -> Option<(Position, Arc<group::Head>)> {
+	pub(super) fn lowest(self) -> Option<(Position, Arc<group::Handoff>)> {
 		match self {
-			Self::Lowest(at, head) => Some((at, head)),
+			Self::Lowest(at, handoff) => Some((at, handoff)),
 			_ => None,
 		}
 	}
@@ -963,6 +1225,16 @@ pub(in super::super) struct Held {
 impl Held {
 	pub(in super::super) fn new(sub: kio::Pending<track::Subscribing>) -> Self {
 		Self { sub, fold: None }
+	}
+
+	/// Ask the created track that took the copy's request over, if one did.
+	pub(in super::super) fn rejoin(&mut self) {
+		self.sub.rejoin();
+	}
+
+	/// Whether any range still asks for groups after resuming the readers on this copy.
+	pub(in super::super) fn wants_groups(&self) -> bool {
+		self.sub.preferences().read().wants_groups()
 	}
 
 	/// Resolve the copy's info with this subscription registered.

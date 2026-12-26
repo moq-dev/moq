@@ -73,3 +73,35 @@ async fn end_after_catalog_eof() {
 async fn end_before_catalog_eof() {
 	finish(Order::EndBeforeEof).await;
 }
+
+// A reload held as the publisher finishes answers the final playlist with its last segment's
+// parts, even while that segment's bytes are still on their way: a player never reloads past
+// `EXT-X-ENDLIST`, and hls.js takes the last part listed for the end of the media.
+#[tokio::test(start_paused = true)]
+async fn the_final_playlist_keeps_its_last_parts() {
+	let pair = Pair::connect().await;
+	let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
+	let server = pair.low_latency();
+	let app = server.router();
+
+	publisher.write(0, 15, 1);
+	let media = media_uri(&app, "live").await;
+	listed(&app, &media, ".3.m4s\",BYTERANGE-START").await;
+	let held = tokio::spawn(async move { get(&app, &format!("{media}?_HLS_msn=3&_HLS_part=2")).await });
+	kio::clock::sleep(std::time::Duration::from_millis(100)).await;
+	assert!(!held.is_finished(), "part 2 of segment 3 is still open");
+	// Large enough that the end of the track overtakes it.
+	let mut last = frame(15, 1);
+	last.payload = [&last.payload[..], &vec![1; 4 << 20]].concat().into();
+	publisher.media.as_mut().expect("open").write(last).expect("write");
+	publisher.finish();
+
+	let response = held.await.expect("reload");
+	assert_eq!(response.status(), axum::http::StatusCode::OK);
+	let playlist = std::str::from_utf8(response.body()).expect("utf-8");
+	assert!(playlist.ends_with("#EXT-X-ENDLIST\n"), "{playlist}");
+	let parts = playlist
+		.lines()
+		.filter(|line| line.starts_with("#EXT-X-PART:") && line.contains(".3.m4s"));
+	assert_eq!(parts.count(), 4, "{playlist}");
+}

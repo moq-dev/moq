@@ -274,6 +274,29 @@ test("rejects an out-of-range maxGroupDuration", () => {
 	}
 });
 
+test("bounds each track number as moq-msf does", () => {
+	const wire = (member: object) =>
+		encodeJson({ version: "draft-01", tracks: [{ name: "video0", packaging: "loc", ...member }] });
+	const integers = {
+		width: 0xffff_ffff,
+		height: 0xffff_ffff,
+		samplerate: 0xffff_ffff,
+		renderGroup: 0xffff_ffff,
+		altGroup: 0xffff_ffff,
+		maxGrpSapStartingType: 0xff,
+		maxObjSapStartingType: 0xff,
+		bitrate: Number.MAX_SAFE_INTEGER,
+	};
+	for (const [field, max] of Object.entries(integers)) {
+		expect(decode(wire({ [field]: max })).tracks[0]).toMatchObject({ [field]: max });
+		for (const bad of [max + 1, -1, 1.5, null]) expect(() => decode(wire({ [field]: bad }))).toThrow();
+	}
+	for (const field of ["jitter", "delay"]) {
+		decode(wire({ [field]: Number.MAX_SAFE_INTEGER }));
+		expect(() => decode(wire({ [field]: Number.MAX_SAFE_INTEGER + 1 }))).toThrow();
+	}
+});
+
 test("rejects a negative delay", () => {
 	const raw = encodeJson({
 		version: "draft-01",

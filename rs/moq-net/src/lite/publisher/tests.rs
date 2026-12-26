@@ -3,7 +3,7 @@ use crate::frame::Frame;
 use crate::lite::test_transport::{Close, ScriptedSession, Sent, SinkSend, SinkSession};
 use crate::model::ProduceTest;
 use crate::{broadcast, coding::Encode};
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 /// A peer that declares no origin in its SETUP is split-horizoned by the identity
 /// the caller assigned it, on the data plane and not just the announce filter.
@@ -38,6 +38,7 @@ async fn serving_origin_falls_back_to_the_assigned_identity() {
 	let (_, goaway) = crate::goaway::Handle::new(true);
 
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
@@ -50,11 +51,12 @@ async fn serving_origin_falls_back_to_the_assigned_identity() {
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 
 	let serving = kio::wait(|waiter| publisher.shared.poll_serving_origin(waiter)).await;
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	assert!(
 		serving.request("echoed/x", None).now_or_never().unwrap().is_err(),
 		"served the peer its own route"
@@ -101,7 +103,7 @@ async fn announce_init_applies_route_selection() {
 		.unwrap();
 
 	let consumer = origin.consume().excluding(assigned);
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 	let mut run = std::pin::pin!(Publisher::run_announce(
 		&mut stream,
 		&consumer,
@@ -110,7 +112,7 @@ async fn announce_init_applies_route_selection() {
 		Version::Lite01,
 		None,
 	));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 	let writes = log.writes.lock().unwrap();
 	assert!(
@@ -146,7 +148,7 @@ async fn announce_init_past_the_cap_fails() {
 		.await
 		.unwrap();
 	let consumer = origin.consume();
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 	let err = Publisher::run_announce(
 		&mut stream,
 		&consumer,
@@ -175,7 +177,7 @@ async fn announce_init_broadcast_ends() {
 		.await
 		.unwrap();
 	let consumer = origin.consume();
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 	let mut run = std::pin::pin!(Publisher::run_announce(
 		&mut stream,
 		&consumer,
@@ -184,11 +186,11 @@ async fn announce_init_broadcast_ends() {
 		Version::Lite01,
 		None,
 	));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	drop(cam);
 	kio::clock::timeout(std::time::Duration::from_secs(10), async {
 		while log.writes.lock().unwrap().windows(3).filter(|w| *w == b"cam").count() < 2 {
-			assert!(futures::poll!(run.as_mut()).is_pending());
+			assert!(futures_util::poll!(run.as_mut()).is_pending());
 			kio::clock::sim::yield_now().await;
 		}
 	})
@@ -211,7 +213,7 @@ async fn withdraw_before_init_sends_the_initial_burst() {
 		.await
 		.unwrap();
 	let consumer = origin.consume();
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 
 	let mut run = AnnounceRun::new(crate::Path::default(), self_origin, Version::Lite01);
 	run.withdraw(&mut stream, &consumer, &mut announced).unwrap();
@@ -251,6 +253,7 @@ async fn a_flood_of_control_streams_yields() {
 	let (local, peer) = crate::transport::memory::pair(Default::default());
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let mut publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(local.clone()),
@@ -263,6 +266,7 @@ async fn a_flood_of_control_streams_yields() {
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 	// Held open and empty, so each accepted stream waits on its type.
@@ -289,6 +293,7 @@ fn probe_server(
 	let origin = Hop::random().produce();
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session,
@@ -301,6 +306,7 @@ fn probe_server(
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: estimate.passive(),
 	});
 	ProbeServe::new(publisher.shared.clone(), publisher.runtime.clone(), stream)
@@ -354,35 +360,37 @@ async fn probe_fault_warns_only_on_a_live_session() {
 	assert!(warnings(&mut closing).is_empty());
 }
 
-/// A subscriber that drops its PROBE stream and opens another can see the new
-/// stream's target land before the old stream's buffered targets and end, in any
-/// order: once the old stream ends, the new stream's target stands.
+/// A session serves the last PROBE stream its peer opened: another ends the one before, whose
+/// buffered targets and end leave its successor's target alone, in any order.
 #[kio::test]
-async fn a_superseded_probe_stream_keeps_its_successors_target() {
+async fn a_new_probe_stream_replaces_the_one_before() {
 	use crate::bandwidth::Rate;
 	let version = Version::Lite06;
 	let session = ScriptedSession::new(Vec::new());
 	let transport = crate::driver::Transport::new(session.clone());
 	let stream = Stream::open(&transport, version).await.unwrap();
 	let estimate = kio::Producer::default();
-	let old = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
-	let stream = Stream::open(&transport, version).await.unwrap();
-	let new = ProbeServe::new(old.shared.clone(), crate::clock::sim(), stream);
+	let mut old = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 	let shared = old.shared.clone();
 	let target = shared.peer_target.consume();
-
 	shared.set_peer_target(old.id, Rate::from_bps(1_000_000));
+	assert_eq!(*target.read(), Rate::from_bps(1_000_000));
+
+	let stream = Stream::open(&transport, version).await.unwrap();
+	let new = ProbeServe::new(old.shared.clone(), crate::clock::sim(), stream);
 	shared.set_peer_target(new.id, Rate::from_bps(2_000_000));
-	// The old stream's buffered target lands late, winning while it is open.
 	shared.set_peer_target(old.id, Rate::from_bps(3_000_000));
-	assert_eq!(*target.read(), Rate::from_bps(3_000_000));
-	shared.clear_peer_target(old.id);
-	assert_eq!(*target.read(), Rate::from_bps(2_000_000));
-	// A stream that never sent a target ends without touching the others'.
-	shared.clear_peer_target(old.id + new.id + 1);
 	assert_eq!(*target.read(), Rate::from_bps(2_000_000));
 
-	shared.clear_peer_target(new.id);
+	let waiter = kio::Waiter::noop();
+	let Poll::Ready(Err(err)) = old.poll(&waiter) else {
+		panic!("the replaced stream is still served");
+	};
+	assert_eq!(err.stream(), Some(&StreamError::Cancel));
+	assert_eq!(*target.read(), Rate::from_bps(2_000_000));
+
+	// The one stream left lapses its own target as it ends.
+	shared.set_peer_target(new.id, Rate::ZERO);
 	assert_eq!(*target.read(), Rate::ZERO);
 }
 
@@ -649,6 +657,7 @@ async fn leave_request<R: Request>(version: Version, request: &impl Encode<Versi
 	peer_setup.set(crate::lite::Setup::default()).unwrap();
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
@@ -661,6 +670,7 @@ async fn leave_request<R: Request>(version: Version, request: &impl Encode<Versi
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 
@@ -762,6 +772,7 @@ async fn a_request_ends_when_the_requester_leaves() {
 					max_delay: Some(Duration::ZERO),
 					ranges: vec![lite::Range::span(None, 0, None, None)],
 					meta: false,
+					continues: None,
 				};
 				// On lite-07, a clean subscriber FIN on SUBSCRIBE means "no further updates;
 				// deliver what was requested", so only Reset cancels a waiting SUBSCRIBE.
@@ -798,6 +809,7 @@ async fn a_broadcast_too_long_under_the_root_is_refused_per_request() {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
+			link: None,
 			probe: lite::ProbeLevel::None,
 			estimate: kio::Producer::default().passive(),
 			runtime: crate::clock::sim(),
@@ -808,6 +820,7 @@ async fn a_broadcast_too_long_under_the_root_is_refused_per_request() {
 			goaway,
 			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
+			ranges: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -825,6 +838,7 @@ async fn a_broadcast_too_long_under_the_root_is_refused_per_request() {
 			max_delay: Some(Duration::ZERO),
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 			meta: false,
+			continues: None,
 		}
 		.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 		.unwrap();
@@ -866,6 +880,7 @@ async fn track_info_outranks_the_track_groups() {
 	peer_setup.set(crate::lite::Setup::default()).unwrap();
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -876,6 +891,7 @@ async fn track_info_outranks_the_track_groups() {
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -916,6 +932,7 @@ fn legacy_publisher(version: Version, origin: &crate::origin::Producer) -> (Publ
 	let sink = SinkSession::new(crate::lite::test_transport::Log::default()).with_datagrams(1200);
 	let log = sink.log.datagrams.clone();
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -926,6 +943,7 @@ fn legacy_publisher(version: Version, origin: &crate::origin::Producer) -> (Publ
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -942,6 +960,11 @@ async fn legacy_request<R: Request>(
 	let mut script = Vec::new();
 	msg.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 		.unwrap();
+	scripted_request(publisher, version, script).await
+}
+
+/// Serve `script` as what the requester sends on a request stream on `publisher`.
+async fn scripted_request<R: Request>(publisher: &Publisher, version: Version, script: Vec<u8>) -> RequestServe<R> {
 	let session = ScriptedSession::new(script);
 	let (send, recv) = kio::wait(|waiter| {
 		<ScriptedSession as crate::transport::poll::Session>::poll_open_bi(&session, waiter, Default::default())
@@ -953,6 +976,46 @@ async fn legacy_request<R: Request>(
 		reader: crate::coding::Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
 	};
 	RequestServe::new(publisher.shared.clone(), stream)
+}
+
+/// Ranges an update retires before the track answers stay counted until it does, as the track
+/// is asked for them until then.
+#[kio::test]
+async fn retired_ranges_count_until_the_track_answers() {
+	let version = Version::Lite07;
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
+	let mut requests = broadcast.broadcast().requests();
+	broadcast.announce().unwrap();
+	let (mut publisher, _) = legacy_publisher(version, &origin);
+	Arc::get_mut(&mut publisher.shared).unwrap().ranges = crate::session::Slots::new(4);
+
+	let mut subscribe = legacy_subscribe(0);
+	subscribe.max_delay = None;
+	subscribe.ranges = vec![lite::Range::span(None, 0, None, None); 4];
+	let update = lite::SubscribeUpdate {
+		wanted_group: None,
+		order: crate::track::Order::Descending,
+		priority: 0,
+		max_delay: None,
+		ranges: lite::RangeEdit::Edit {
+			remove: vec![1, 2],
+			add: Vec::new(),
+			retune: Vec::new(),
+		},
+	};
+	let mut script = subscribe.encode_bytes(version).unwrap().to_vec();
+	script.extend_from_slice(&update.encode_bytes(version).unwrap());
+	let mut serve = scripted_request::<SubscribeServe>(&publisher, version, script).await;
+	assert!(!drive(&mut serve).await);
+	assert_eq!(publisher.shared.ranges.available(), 1);
+
+	let request = requests.requested_track().now_or_never().expect("requested").unwrap();
+	let _track = request.accept(None);
+	assert!(!drive(&mut serve).await);
+	assert_eq!(publisher.shared.ranges.available(), 3);
+	drop(serve);
+	assert_eq!(publisher.shared.ranges.available(), 4);
 }
 
 fn legacy_track() -> lite::Track<'static> {
@@ -976,6 +1039,7 @@ fn legacy_subscribe(priority: i8) -> lite::Subscribe<'static> {
 		max_delay: Some(Duration::ZERO),
 		ranges: vec![lite::Range::span(None, 0, None, None)],
 		meta: false,
+		continues: None,
 	}
 }
 
@@ -1160,6 +1224,7 @@ async fn an_answered_track_stream_holds_the_track_until_the_requester_closes() {
 				peer_setup.set(crate::lite::Setup::default()).unwrap();
 				let (_, goaway) = crate::goaway::Handle::new(true);
 				let publisher = Publisher::new(PublisherConfig {
+					link: None,
 					probe: lite::ProbeLevel::None,
 					estimate: kio::Producer::default().passive(),
 					runtime: crate::clock::sim(),
@@ -1170,6 +1235,7 @@ async fn an_answered_track_stream_holds_the_track_until_the_requester_closes() {
 					goaway,
 					peer_node: crate::NodeId::TEST_PEER,
 					subscriptions: Default::default(),
+					ranges: Default::default(),
 					auth: crate::auth::Link::new(false),
 					peer_grant: Default::default(),
 					client: false,
@@ -1309,6 +1375,7 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 				let (_, goaway) = crate::goaway::Handle::new(true);
 				let log = Log::default();
 				let publisher = Publisher::new(PublisherConfig {
+					link: None,
 					probe: lite::ProbeLevel::None,
 					runtime: crate::clock::sim(),
 					session: crate::driver::Transport::new(SinkSession::new(log.clone())),
@@ -1321,6 +1388,7 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 					peer_grant: Default::default(),
 					client: false,
 					subscriptions: Default::default(),
+					ranges: Default::default(),
 					estimate: kio::Producer::default().passive(),
 				});
 				let msg = lite::Subscribe {
@@ -1335,6 +1403,7 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 					max_delay: (version != Version::Lite01).then_some(Duration::from_secs(60)),
 					ranges: vec![lite::Range::span(start, 0, None, None)],
 					meta: false,
+					continues: None,
 				};
 				let mut serve =
 					SubscribeServe::start(&publisher.shared, msg, "video", broadcast.broadcast().consume()).unwrap();
@@ -1411,8 +1480,6 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 				} else {
 					match answer {
 						Answer::Resolved => &[3, 7],
-						Answer::Warm if version == Version::Lite01 => &[3, 7, 9],
-						_ if version == Version::Lite01 => all,
 						Answer::Warm => &[9],
 						Answer::Cached => &[7],
 						Answer::Reported => &[9],
@@ -1442,6 +1509,7 @@ async fn a_subscribe_update_is_not_a_close() {
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let version = Version::Lite07;
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
@@ -1454,6 +1522,7 @@ async fn a_subscribe_update_is_not_a_close() {
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 
@@ -1473,6 +1542,7 @@ async fn a_subscribe_update_is_not_a_close() {
 			order: crate::track::Order::Descending,
 		})],
 		meta: false,
+		continues: None,
 	}
 	.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 	.unwrap();
@@ -1607,6 +1677,7 @@ async fn running() -> Running {
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let version = Version::Lite07;
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -1617,6 +1688,7 @@ async fn running() -> Running {
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -1634,6 +1706,7 @@ async fn running() -> Running {
 		max_delay: Some(Duration::from_secs(3600)),
 		ranges: vec![lite::Range::span(None, 0, None, None)],
 		meta: false,
+		continues: None,
 	}
 	.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 	.unwrap();
@@ -1875,6 +1948,7 @@ async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 	let version = Version::Lite07;
 	let groups = ScriptedSession::new(Vec::new()).with_groups();
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -1885,6 +1959,7 @@ async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -1911,6 +1986,7 @@ async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 			order: crate::track::Order::Ascending,
 		}],
 		meta: false,
+		continues: None,
 	}
 	.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 	.unwrap();
@@ -2107,6 +2183,7 @@ async fn malformed_subscribe_update_closes_after_request_setup() {
 			max_delay: Some(Duration::ZERO),
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 			meta: false,
+			continues: None,
 		};
 		let session = ScriptedSession::new(request.encode_bytes(version).unwrap().to_vec());
 		let log = session.log.clone();
@@ -2122,11 +2199,14 @@ async fn malformed_subscribe_update_closes_after_request_setup() {
 		);
 		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 		let mut shared = probe.shared;
-		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+		Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 		let mut control = Control {
 			shared: shared.clone(),
 			runtime: crate::clock::sim(),
-			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+			state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+				shared,
+				probe.stream.unwrap(),
+			)))),
 		};
 		assert!(
 			control.poll(&kio::Waiter::noop()).is_pending(),
@@ -2178,11 +2258,11 @@ async fn a_newer_listing_of_a_broadcast_replaces_the_older() {
 	);
 	probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 	let mut shared = probe.shared;
-	Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+	Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 	let control = |stream| Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Tracks(RequestServe::new(shared.clone(), stream)),
+		state: ControlState::Tracks(Box::new(RequestServe::new(shared.clone(), stream))),
 	};
 
 	// Whether the control is still serving after the runtime settles.
@@ -2221,6 +2301,7 @@ async fn a_producer_decode_error_stays_on_its_request() {
 			max_delay: Some(Duration::ZERO),
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 			meta: false,
+			continues: None,
 		};
 		let session = ScriptedSession::new(request.encode_bytes(version).unwrap().to_vec());
 		let log = session.log.clone();
@@ -2236,11 +2317,14 @@ async fn a_producer_decode_error_stays_on_its_request() {
 		);
 		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 		let mut shared = probe.shared;
-		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+		Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 		let mut control = Control {
 			shared: shared.clone(),
 			runtime: crate::clock::sim(),
-			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+			state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+				shared,
+				probe.stream.unwrap(),
+			)))),
 		};
 		let pending = kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| control.poll(waiter))).await;
 		assert!(pending.is_err(), "{version}: request did not wait for its track");
@@ -2290,6 +2374,7 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 		max_delay: Some(Duration::ZERO),
 		ranges: vec![lite::Range::span(Some(0), 0, None, None)],
 		meta: false,
+		continues: None,
 	};
 	let session = ScriptedSession::new(request.encode_bytes(version).unwrap().to_vec());
 	let log = session.log.clone();
@@ -2306,7 +2391,7 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let mut shared = probe.shared;
 	{
 		let shared = Arc::get_mut(&mut shared).expect("one owner");
-		shared.origin = origin.consume();
+		shared.origin = Arc::new(origin.consume());
 		shared.peer_setup = lite::PeerSetup::new(false, crate::transport::Address::Setup).offer_ietf(ietf);
 		shared
 			.peer_setup
@@ -2319,7 +2404,10 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let mut control = Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+		state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+			shared,
+			probe.stream.unwrap(),
+		)))),
 	};
 	let serving = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| control.poll(waiter))).await;
 	assert!(serving.is_err(), "the subscription ended");
@@ -2416,6 +2504,7 @@ fn grouped_publisher(origin: origin::Consumer) -> (Publisher, crate::lite::test_
 	let session = ScriptedSession::new(Vec::new()).with_groups();
 	let log = session.log.clone();
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session),
@@ -2428,6 +2517,7 @@ fn grouped_publisher(origin: origin::Consumer) -> (Publisher, crate::lite::test_
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 	(publisher, log)
@@ -2458,6 +2548,7 @@ async fn subscribe_at(
 			order: crate::track::Order::Descending,
 		})],
 		meta: false,
+		continues: None,
 	};
 	let mut script = Vec::new();
 	msg.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
@@ -2542,7 +2633,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 		view_local: false,
 		role: relay::Role::Routing(name(7)),
 	};
-	let routing = origin.route_node().connect(crate::lite::session_tag(), port).unwrap();
+	let routing = origin.route_node().connect(crate::route::session_tag(), port).unwrap();
 	routing.recv(relay::Msg::Edited).unwrap();
 	let offer = relay::Offer {
 		path: [
@@ -2723,7 +2814,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	claims(&asker, 9, 7, 1);
 	let tag = probe.shared.peer_setup.tag();
 	assert!(node.blocks_for(tag, &room), "the only way leads back to the asker");
-	let other = node.connect(crate::lite::session_tag(), routing(8)).unwrap();
+	let other = node.connect(crate::route::session_tag(), routing(8)).unwrap();
 	claims(&other, 5, 8, 50);
 	// The other claimant's route, as the session reaching it lands it in the origin.
 	let mut hops = Hops::new();
@@ -2765,6 +2856,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 		max_delay: None,
 		ranges: vec![lite::Range::span(None, 0, None, None)],
 		meta: false,
+		continues: None,
 	};
 	let datagrams = lite::Datagrams {
 		id: sub.id,
@@ -2789,7 +2881,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 	let subscribe = |stream| Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Subscribe(RequestServe::new(shared.clone(), stream)),
+		state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(shared.clone(), stream)))),
 	};
 	let mut first = subscribe(probe.stream.unwrap());
 	assert!(first.poll(&kio::Waiter::noop()).is_pending());
@@ -2801,7 +2893,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 	let mut collision = Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Datagrams(RequestServe::new(shared, stream)),
+		state: ControlState::Datagrams(Box::new(RequestServe::new(shared, stream))),
 	};
 	assert!(collision.poll(&kio::Waiter::noop()).is_ready());
 	assert_eq!(
@@ -2980,6 +3072,7 @@ impl FetchWire {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
+			link: None,
 			probe: lite::ProbeLevel::None,
 			runtime: crate::clock::sim(),
 			session: transport,
@@ -2992,6 +3085,7 @@ impl FetchWire {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
+			ranges: Default::default(),
 			estimate: kio::Producer::default().passive(),
 		});
 		let control = Control {

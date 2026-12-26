@@ -29,14 +29,19 @@ mod data;
 mod entry;
 mod estimate;
 mod format;
+mod history;
 pub(crate) mod interval;
 #[cfg(test)]
 mod limits_test;
 mod producer;
+pub(crate) mod schedule;
 mod select;
 mod stream;
 mod timebase;
 pub(crate) mod tracks;
+mod wait;
+#[cfg(test)]
+mod wait_test;
 
 pub(crate) use claim::Claim;
 pub use consumer::Consumer;
@@ -46,10 +51,11 @@ pub(crate) use data::Listing;
 pub use entry::Entry;
 pub use estimate::Estimate;
 pub(crate) use estimate::Estimator;
-pub(crate) use estimate::Reading;
 pub use format::*;
+pub use history::History;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use producer::to_msf;
+pub(crate) use producer::{Change, MAX_RENDITIONS};
 pub use producer::{Config, Guard, Producer};
 pub use select::Select;
 pub use stream::Stream;

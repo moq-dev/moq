@@ -6,7 +6,8 @@
 // `max_age_cache` integration tests.
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { createMockTransportPair } from "../mock.ts";
@@ -17,6 +18,8 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { Subscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import * as Lite from "./index.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 
@@ -104,14 +107,12 @@ async function read(read: Read, remote: Remote, key: bigint): Promise<bigint[] |
 
 // Run `fn` under a manual clock against a fresh fixture.
 async function run(maxAge: Duration, fn: (f: Awaited<ReturnType<typeof fixture>>, clock: Manual) => Promise<void>) {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const f = await fixture(maxAge);
 	try {
 		await fn(f, clock);
 	} finally {
 		f.close();
-		installed.close();
 	}
 }
 

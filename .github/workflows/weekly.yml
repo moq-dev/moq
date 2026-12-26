@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       bench-base:
-        description: Revision in main's history the paired Rust benchmarks compare against (any other is refused); the run's own commit on main gives an A/A run. Empty is the previous scheduled benchmark's commit.
+        description: Revision in main's history to pair the Rust benchmarks with (any other is refused); the run's own commit on main gives an A/A run. Empty times this commit alone.
         type: string
         default: ""
   schedule:
@@ -24,7 +24,19 @@ jobs:
       contents: read
       id-token: write
     with:
-      weekly: true
+      tier: weekly
+
+  quic-interop:
+    uses: ./.github/workflows/quic-interop.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  oss-scanner:
+    uses: ./.github/workflows/oss-scanner.yml
+
+  kani:
+    uses: ./.github/workflows/suite-kani.yml
 
   reports:
     uses: ./.github/workflows/suite-weekly.yml
@@ -35,3 +47,6 @@ jobs:
       pages: write
     with:
       bench-base: ${{ inputs.bench-base || '' }}
+    # The called workflow reads the github-pages and corpus environment secrets.
+    # A same-repository caller passes those environments through inheritance.
+    secrets: inherit

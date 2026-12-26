@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.11...moq-ffi-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(ffi)* log native errors until the app picks a level ([#14255](https://github.com/moq-dev/moq/pull/14255))
+- *(net)* retry a first connect closed with TOO_MANY_REQUESTS ([#13910](https://github.com/moq-dev/moq/pull/13910))
+- *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
+- *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
+- *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
+- *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
+
+### Fixed
+
+- *(net)* deliver every group a reader already holds, however late ([#13741](https://github.com/moq-dev/moq/pull/13741))
+- *(ffi)* stop shutdown and poisoned locks from aborting the host ([#14094](https://github.com/moq-dev/moq/pull/14094))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(moq-video)* decode NVDEC through kodecs-nvenc's safe decoder ([#13480](https://github.com/moq-dev/moq/pull/13480))
+- *(kuic)* hold a stream slot until all its state is gone ([#13355](https://github.com/moq-dev/moq/pull/13355))
+- *(ffi)* bound the Send proofs of moq-ffi, moq-watch and moq-audio ([#13231](https://github.com/moq-dev/moq/pull/13231))
+- *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
+- *(ffi)* return ErrClosed from a Go handle used after Close ([#13090](https://github.com/moq-dev/moq/pull/13090))
+- *(video)* stop encoding unwatched simulcast rungs in Producer::write ([#12860](https://github.com/moq-dev/moq/pull/12860))
+- *(py)* refuse moq in a child forked after use instead of hanging ([#12984](https://github.com/moq-dev/moq/pull/12984))
+- *(ffi)* report an unnamed connection phase as Unknown and clear stale binding docs ([#12985](https://github.com/moq-dev/moq/pull/12985))
+- *(ffi)* join the binding runtime when Unix test processes exit ([#12831](https://github.com/moq-dev/moq/pull/12831))
+
+### Other
+
+- *(cli,bench)* split the CLI guide per verb and the bench README per suite ([#14163](https://github.com/moq-dev/moq/pull/14163))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
+- *(ffi)* open Opus on a Swift-sized stack, and require the fixed codec ([#12839](https://github.com/moq-dev/moq/pull/12839))
+- fix stale agent instructions ([#12811](https://github.com/moq-dev/moq/pull/12811))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- Document bounded skip-admission window and history-handler responsibility across SDKs ([#12686](https://github.com/moq-dev/moq/pull/12686))
+
+### Changed
+
+- `MoqVideoProducer::write` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.10...moq-ffi-v0.22.11) - 2026-12-26
 
 ### Fixed

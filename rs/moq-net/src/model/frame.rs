@@ -1199,13 +1199,13 @@ impl Producer {
 
 	/// Bytes still needed to seal the segment being written, which for a frame within one
 	/// segment is the rest of the frame.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unsealed(&self) -> usize {
 		self.unsealed_after(0)
 	}
 
 	/// [`Self::unsealed`] once `more` bytes are written.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unsealed_after(&self, more: usize) -> usize {
 		let written = self.buf.written(Ordering::Acquire) + more;
 		let end = (written / SEGMENT + 1).saturating_mul(SEGMENT).min(self.buf.size());
@@ -1229,7 +1229,6 @@ impl Producer {
 	/// to publish bytes nobody can observe yet.
 	///
 	/// `coding::Reader::poll_read_frame` owns the pairing and is the only caller.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn write_deferred<B: IntoBytes>(&mut self, chunk: B) -> Result<()> {
 		let len = chunk.as_ref().len();
 		if len > self.remaining() {
@@ -1250,7 +1249,7 @@ impl Producer {
 
 	/// Poll until the group's writer may take more of this frame from upstream, at most
 	/// `window` bytes past its fastest reader; see [`group::Producer::poll_paced`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_ready(&self, waiter: &kio::Waiter, window: u64) -> Poll<()> {
 		self.group()
 			.poll_paced(waiter, self.buf.written(Ordering::Acquire) as u64, window)
@@ -1259,14 +1258,13 @@ impl Producer {
 	/// How many more bytes of this frame the group's writer may take before
 	/// [`Self::poll_ready`] holds it at `window`, or `None` while nothing would, once `more`
 	/// bytes are written.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn room(&self, window: u64, more: usize) -> Option<u64> {
 		self.group()
 			.room((self.buf.written(Ordering::Acquire) + more) as u64, window)
 	}
 
 	/// Publish what has been written so far, waking consumers parked on the group.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn notify(&self) {
 		self.group().frame_notify();
 	}
@@ -1328,7 +1326,7 @@ impl Producer {
 	/// Abort with the error the peer reset the stream with, as the group's
 	/// [`abort_received`](crate::group::Producer) does: a policy code there is the upstream's,
 	/// not this node's.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_received(mut self, err: Error) {
 		self.group
 			.as_mut()
@@ -1409,11 +1407,9 @@ pub struct Consumer {
 	// The group's channel, used to park while a partial frame fills.
 	state: kio::Consumer<ChannelState>,
 	info: Info,
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fields: Option<Arc<super::object::Fields>>,
 	/// The inflated size of a compressed frame read in its stored form (see
 	/// [`group::Consumer::compressed`]), whose payload is then the DEFLATE slice.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) inflated: Option<u64>,
 	source: Source,
 	// Byte offset consumed so far.

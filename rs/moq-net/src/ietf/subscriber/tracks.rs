@@ -720,7 +720,7 @@ impl Subscriber {
 			return;
 		};
 		if let Ok(mut fill) = held.fill.write() {
-			fill.cancel();
+			fill.stop();
 		}
 		let parked = TrackState {
 			alias: held.alias,

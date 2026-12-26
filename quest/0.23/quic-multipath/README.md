@@ -1,4 +1,4 @@
-# QUIC multipath
+# [S] QUIC multipath
 
 ## Goal
 
@@ -28,7 +28,7 @@ extension comes back, now with a consumer.
 - ✅ Striping first: each packet goes once, on the lowest-RTT path with
   window room, and data lost on one path is retransmitted on another. The
   scheduler is designed as configurable, and
-  [redundancy](/quest/m4/quic-multipath-redundancy.md) follows (rejected:
+  redundancy follows (rejected:
   striping with an opt-in duplicate mode now; duplicating everything, which
   multiplies bytes and adds no capacity).
 - ✅ Redundancy is one later quest: a per-stream property with a connection
@@ -183,7 +183,7 @@ What that means for a deployment:
 
 Every child of this epic that changes kuic follows the Performance rule in
 `rs/kuic/AGENTS.md`, with the procedure in
-[the kuic-perf epic](/quest/0.22.0/kuic-perf/README.md). A connection that
+the [kuic performance procedure](/bench/kuic/README.md). A connection that
 negotiated multipath is counted against the merge-base like every other
 row. In addition:
 
@@ -308,7 +308,7 @@ waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull
 [the path API](/quest/0.23/quic-multipath/path-api.md),
 [paths on Linux](/quest/0.23/quic-multipath/paths-linux.md), then
 [striping](/quest/0.23/quic-multipath/stripe.md), with
-[the interop case](/quest/0.23/quic-multipath/interop.md) once paths on Linux
+the interop case once paths on Linux
 lands. The path lifecycle and failover land in either phase; the path API
 and paths on Linux land in the cycle's breaking phase.
 
@@ -318,4 +318,4 @@ and how to read per-path stats.
 
 ## Related
 
-- [kuic's client migrates to a server's preferred address](/quest/m4/quic-preferred-address.md) - where extra paths go when a relay advertises one
+- [kuic's client migrates to a server's preferred address](/quest/0.24/quic-preferred-address.md) - where extra paths go when a relay advertises one

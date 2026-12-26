@@ -38,6 +38,20 @@ pub struct Subscribe<'a> {
 	/// subscription's whole life. Lite07+ only: an earlier wire cannot carry it, so
 	/// encoding one there fails rather than asking for the payload.
 	pub meta: bool,
+	/// The subscription this one takes over from. Lite07+ only, and only to a peer whose SETUP
+	/// offered it.
+	pub continues: Option<Continues>,
+}
+
+/// The live subscription a SUBSCRIBE takes over from, for the same broadcast, identity, track
+/// and `meta`: a route moved while both ends kept this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Continues {
+	/// Its Subscribe ID.
+	pub id: u64,
+	/// The first group the subscriber counts from its Group Streams too. An older one arrived
+	/// already, or is not to be counted on.
+	pub from: u64,
 }
 
 impl Subscribe<'_> {
@@ -54,6 +68,7 @@ impl Subscribe<'_> {
 			ranges: self.ranges,
 			order: self.order,
 			meta: self.meta,
+			continues: self.continues,
 		}
 	}
 }
@@ -90,12 +105,15 @@ pub enum Anchor {
 	/// The group containing this time in the track's timescale (the highest start at or
 	/// below it), included as an end. Lite07+ only.
 	Time(u64),
-	/// The group containing the live edge minus `min` (`None` for no lag limit, reaching back
-	/// past every group), whose groups expire once they fall `max` behind the live edge (`None`
-	/// for no limit beyond the publisher's). Both are carried in whole milliseconds, rounded up.
-	/// A start only, lite07+ only: an older wire carries it as no start.
+	/// A live join reaching back past every group, whose groups expire once they fall `max`
+	/// behind the live edge (`None` for no limit beyond the publisher's), carried in whole
+	/// milliseconds, rounded up. A start only, lite07+ only: an older wire carries it as no
+	/// start.
 	Live {
-		min: Option<std::time::Duration>,
+		/// Whether it joined at the latest group instead, which a retune widening `max` never
+		/// moves: the wire's `Min Age` of 0 ms, sent beside a `max` of 0 alone (see
+		/// [`Self::live`]). Any other `Min Age` is ignored.
+		latest: bool,
 		max: Option<std::time::Duration>,
 	},
 	/// A live join already placed at this position, whose groups expire once they fall `max`
@@ -106,6 +124,17 @@ pub enum Anchor {
 		at: crate::track::Position,
 		max: Option<std::time::Duration>,
 	},
+}
+
+impl Anchor {
+	/// A live join whose groups expire once they fall `max` behind the live edge, at the latest
+	/// group when no other is within it, so a deployed 0.22 peer serves that group alone.
+	pub(crate) fn live(max: Option<std::time::Duration>) -> Self {
+		Self::Live {
+			latest: max == Some(std::time::Duration::ZERO),
+			max,
+		}
+	}
 }
 
 /// A span of a track, as the wire carries it.
@@ -156,15 +185,19 @@ impl Range {
 		}
 	}
 
-	/// Whether `other` asks for the same span, whatever its policy and live join's max age:
-	/// the edit a SUBSCRIBE_UPDATE retunes in place rather than placing afresh.
-	fn retunes(&self, other: &Self) -> bool {
+	/// This live range as a SUBSCRIBE_UPDATE retunes it in place to read as `other`, whatever
+	/// its policy and live join's max age, or `None` when it has to be placed afresh. A live
+	/// join at the latest group alone stays there whatever its max age, so one that widens is
+	/// replaced: its publisher never moves a start back for the groups it now reaches.
+	fn retuned(&self, other: &Self) -> Option<Self> {
 		let start = match (self.start, other.start) {
-			(Some(Anchor::Live { min, .. }), Some(Anchor::Live { min: other, .. })) => min == other,
-			(Some(Anchor::Joined { at, .. }), Some(Anchor::Joined { at: other, .. })) => at == other,
-			(start, other) => start == other,
+			(Some(Anchor::Live { latest: true, .. }), Some(Anchor::Live { latest: false, .. })) => return None,
+			(Some(Anchor::Live { latest, .. }), Some(Anchor::Live { max, .. })) => Some(Anchor::Live { latest, max }),
+			(Some(Anchor::Joined { at, .. }), next @ Some(Anchor::Joined { at: other, .. })) if at == other => next,
+			(start, other) if start == other => start,
+			_ => return None,
 		};
-		start && self.end == other.end
+		(self.end == other.end).then_some(Self { start, ..*other })
 	}
 
 	/// This range's live join max age, `None` for one that is not a live join.
@@ -247,6 +280,7 @@ impl<'a> Message<'a> for Subscribe<'a> {
 			}
 		};
 		let meta = decode_meta(r, version)?;
+		let continues = decode_continues(r, version)?;
 		Ok(Self {
 			id,
 			broadcast,
@@ -258,6 +292,7 @@ impl<'a> Message<'a> for Subscribe<'a> {
 			ranges,
 			order,
 			meta,
+			continues,
 		})
 	}
 
@@ -280,8 +315,27 @@ impl<'a> Message<'a> for Subscribe<'a> {
 				encode_ranges(w, version, &self.ranges)?;
 			}
 		}
-		encode_meta(w, version, self.meta)
+		encode_meta(w, version, self.meta)?;
+		match self.continues {
+			Some(continues) if version.has_tracks() => {
+				w.varint(continues.id)?;
+				w.varint(continues.from)
+			}
+			Some(_) => Err(EncodeError::Version),
+			None => Ok(()),
+		}
 	}
+}
+
+/// Decode SUBSCRIBE's trailing continuation, present only when the message has more to read.
+fn decode_continues(r: &mut Decoder<'_>, version: Version) -> Result<Option<Continues>, DecodeError> {
+	if !version.has_tracks() || r.is_empty() {
+		return Ok(None);
+	}
+	Ok(Some(Continues {
+		id: r.varint()?,
+		from: r.varint()?,
+	}))
 }
 
 /// `ranges` at `policy`, the one an older wire carries for the whole subscription.
@@ -490,8 +544,9 @@ pub(super) fn range_size(range: &Range, form: Form) -> Option<usize> {
 /// Decode one lite-07 range end: its type, then the fields that type carries. Type 0 is no
 /// anchor, a start the max age places and the live edge as an end. Type 1 is a presentation
 /// time (containment lookup, inclusive as an end). Type 2 is a position (exact group match,
-/// exclusive as an end), whose frame may be 0. Type 3, a live join's lag then its max age,
-/// each in milliseconds plus one with zero for no limit, is a start only, so `end` refuses it.
+/// exclusive as an end), whose frame may be 0. Type 3, a live join's deprecated min age, read
+/// only as whether it is zero, then its max age, each in milliseconds plus one with zero for no
+/// limit, is a start only, so `end` refuses it.
 /// So is type 4, a live join already placed: its group's start, a frame that may be 0, then
 /// its max age as type 3 carries it.
 fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, DecodeError> {
@@ -504,7 +559,7 @@ fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, Decod
 			Some(Anchor::Absolute(crate::track::Position { group, frame }))
 		}
 		3 if !end => Some(Anchor::Live {
-			min: r.varint_opt()?.map(std::time::Duration::from_millis),
+			latest: r.varint_opt()? == Some(0),
 			max: r.varint_opt()?.map(std::time::Duration::from_millis),
 		}),
 		4 if !end => Some(Anchor::Joined {
@@ -523,8 +578,9 @@ fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, Decod
 /// An absolute position always goes out as type 2 (its group's start then its frame, which
 /// may be 0): a start from that exact group/frame, an exclusive end just before it. A time
 /// anchor goes out as type 1 (containment lookup, inclusive as an end). A live join goes out
-/// as its lag then its max age, each in milliseconds rounded up, plus one so zero says no
-/// limit, and one already placed as its position then its max age, each only as a start.
+/// as its min age, zero at the latest group and none otherwise, then its max age, each in
+/// milliseconds rounded up, plus one so zero says no limit, and one already placed as its
+/// position then its max age, each only as a start.
 fn wire_anchor(anchor: Option<Anchor>, end: bool) -> Result<(u64, [Option<u64>; 3]), EncodeError> {
 	let millis = wire_millis;
 	Ok(match anchor {
@@ -532,7 +588,7 @@ fn wire_anchor(anchor: Option<Anchor>, end: bool) -> Result<(u64, [Option<u64>; 
 		Some(Anchor::Time(time)) => (1, [Some(time), None, None]),
 		Some(Anchor::Absolute(position)) => (2, [Some(position.group), Some(position.frame), None]),
 		Some(Anchor::Live { .. } | Anchor::Joined { .. }) if end => return Err(EncodeError::InvalidState),
-		Some(Anchor::Live { min, max }) => (3, [Some(millis(min)), Some(millis(max)), None]),
+		Some(Anchor::Live { latest, max }) => (3, [Some(u64::from(latest)), Some(millis(max)), None]),
 		Some(Anchor::Joined { at, max }) => (4, [Some(at.group), Some(at.frame), Some(millis(max))]),
 	})
 }
@@ -563,7 +619,7 @@ pub(super) fn pad_group_order(w: &mut Encoder<'_>, version: Version) -> Result<(
 
 /// Decode the byte after the subscriber priority shared by SUBSCRIBE and SUBSCRIBE_UPDATE:
 /// lite-07's `Group Order`, or the retired `Ordered` byte an older layout still carries.
-fn decode_order(r: &mut Decoder<'_>, version: Version) -> Result<Order, DecodeError> {
+pub(super) fn decode_order(r: &mut Decoder<'_>, version: Version) -> Result<Order, DecodeError> {
 	if !version.has_order() {
 		skip_group_order(r, version)?;
 		return Ok(Order::Descending);
@@ -577,7 +633,7 @@ fn decode_order(r: &mut Decoder<'_>, version: Version) -> Result<Order, DecodeEr
 
 /// Encode the inverse of [`decode_order`]. A wire without `Group Order` serves newest
 /// first, so an ascending subscription over it falls back to descending.
-fn encode_order(w: &mut Encoder<'_>, version: Version, order: Order) -> Result<(), EncodeError> {
+pub(super) fn encode_order(w: &mut Encoder<'_>, version: Version, order: Order) -> Result<(), EncodeError> {
 	if !version.has_order() {
 		return pad_group_order(w, version);
 	}
@@ -1115,6 +1171,11 @@ impl LiveRanges {
 		live
 	}
 
+	/// The version the ranges are asked on.
+	pub fn version(&self) -> Version {
+		self.version
+	}
+
 	fn add(&mut self, ranges: impl IntoIterator<Item = Range>) {
 		let form: Form = self.version.into();
 		for range in ranges {
@@ -1168,6 +1229,11 @@ impl LiveRanges {
 				priority: priority.0,
 				order: order.0,
 			})
+	}
+
+	/// How many ranges are live beyond the first, which `session::Limits::ranges` bounds.
+	pub fn extra(&self) -> usize {
+		self.live.len().saturating_sub(1)
 	}
 
 	/// The Range ID the next range added takes.
@@ -1308,14 +1374,22 @@ impl LiveRanges {
 			}
 			return Ok((RangeEdit::Replace(ranges), Vec::new()));
 		}
-		// Each live range keeps at most one wanted copy, so duplicates edit like any other.
+		// Each live range keeps at most one wanted copy, so duplicates edit like any other. One
+		// that narrowed to the latest group alone already serves what a join there asks.
 		let mut wanted = std::collections::HashMap::<(K, Range), usize>::new();
 		for wanted_range in ranges {
 			*wanted.entry(*wanted_range).or_default() += 1;
 		}
+		let asks = |range: &Range| match range.start {
+			Some(Anchor::Live { max, .. }) => Range {
+				start: Some(Anchor::live(max)),
+				..*range
+			},
+			_ => *range,
+		};
 		let mut remove = Vec::new();
 		for (&id, range) in self.live.iter() {
-			match wanted.get_mut(&(key_of(id), *range)) {
+			match wanted.get_mut(&(key_of(id), asks(range))) {
 				Some(count) if *count > 0 => *count -= 1,
 				_ => remove.push(id),
 			}
@@ -1337,11 +1411,14 @@ impl LiveRanges {
 		remove.retain(|&id| {
 			let key = key_of(id);
 			let live = self.live[&id];
-			let found = (added.iter()).position(|(wanted_key, range)| *wanted_key == key && live.retunes(range));
-			let Some(index) = found else {
+			let found = (added.iter().enumerate()).find_map(|(index, (wanted_key, range))| {
+				let range = live.retuned(range).filter(|_| *wanted_key == key)?;
+				Some((index, range))
+			});
+			let Some((index, range)) = found else {
 				return true;
 			};
-			let (_, range) = added.remove(index);
+			added.remove(index);
 			let max = range.max().flatten();
 			retune.push((
 				id,
@@ -1417,13 +1494,14 @@ pub struct SubscribeOld {
 impl SubscribeResponse {
 	/// The message naming `groups` given up as `hole`. Lite-07 skips what was never produced,
 	/// names a stale verdict under the finite budget it was judged under, and an `OLD` with no
-	/// verdict of its own, such as one whose upstream stream was reset as old, under
-	/// `unjudged`; any other, including one stale under no finite budget, is the subscription's
-	/// own drop. Earlier versions name every one in a drop.
+	/// verdict of its own, such as one whose upstream stream was reset as old, under `asked`, the
+	/// narrowest finite `Max Age` of the subscription's live joins (or the hop's cache ceiling). Any other, including one stale
+	/// under no finite budget or every one when no live join asked a finite `Max Age`, is the
+	/// subscription's own drop. Earlier versions name every one in a drop.
 	pub(crate) fn given_up(
 		groups: std::ops::Range<u64>,
 		hole: &crate::track::Hole,
-		unjudged: Option<std::time::Duration>,
+		asked: Option<std::time::Duration>,
 		version: Version,
 	) -> Self {
 		use crate::track::Hole;
@@ -1433,10 +1511,11 @@ impl SubscribeResponse {
 		let max_age = match hole {
 			Hole::Skip => return Self::Skip(SubscribeSkip { groups }),
 			Hole::Drop => None,
-			Hole::Old { .. } => match hole.stale_budget() {
+			// Only the publisher's own max age can expire a group no live join bounds.
+			Hole::Old { .. } => asked.and_then(|asked| match hole.stale_budget() {
 				Some(budget) => crate::track::max_of(budget),
-				None => unjudged,
-			},
+				None => Some(asked),
+			}),
 		};
 		match max_age {
 			Some(max_age) => Self::Old(SubscribeOld { groups, max_age }),
@@ -1554,6 +1633,7 @@ impl<'a> Message<'a> for SubscribeOld {
 ///   (SUBSCRIBE_OK was removed; acceptance is implicit).
 /// - Lite07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP, `0x3` SUBSCRIBE_SKIP, `0x4`
 ///   SUBSCRIBE_START (one per range), and `0x5` SUBSCRIBE_OLD.
+/// - Over a Kixel link: also `0x6` SUBSCRIBE_PATH.
 #[derive(Clone, Debug)]
 pub enum SubscribeResponse {
 	Ok(SubscribeOk),
@@ -1562,6 +1642,7 @@ pub enum SubscribeResponse {
 	Drop(SubscribeDrop),
 	Skip(SubscribeSkip),
 	Old(SubscribeOld),
+	Path(super::RelayPath),
 }
 
 /// Write a `type` varint followed by the size-prefixed message body.
@@ -1596,7 +1677,8 @@ impl Encode<Version> for SubscribeResponse {
 				Self::Drop(drop) => encode_typed(w, 2, drop, version)?,
 				Self::Skip(skip) if version.has_skip() => encode_typed(w, 3, skip, version)?,
 				Self::Old(old) if version.has_skip() => encode_typed(w, 5, old, version)?,
-				Self::Ok(_) | Self::Skip(_) | Self::Old(_) => return Err(EncodeError::Version),
+				Self::Path(path) if version.is_link() => encode_typed(w, 6, path, version)?,
+				Self::Ok(_) | Self::Skip(_) | Self::Old(_) | Self::Path(_) => return Err(EncodeError::Version),
 			},
 		}
 
@@ -1625,6 +1707,7 @@ impl<'a> Decode<'a, Version> for SubscribeResponse {
 					3 if version.has_skip() => Ok(Self::Skip(SubscribeSkip::decode(buf, version)?)),
 					4 if version.has_ranges() => Ok(Self::Start(SubscribeStart::decode(buf, version)?)),
 					5 if version.has_skip() => Ok(Self::Old(SubscribeOld::decode(buf, version)?)),
+					6 if version.is_link() => Ok(Self::Path(super::RelayPath::decode(buf, version)?)),
 					_ => Err(DecodeError::InvalidMessage(typ)),
 				}
 			}

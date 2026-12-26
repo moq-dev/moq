@@ -54,7 +54,7 @@ export type Aggregation = "total" | "per_min" | "p50" | "p95" | "max" | "share" 
 /** What one metric is: enough to read a number off a summary without guessing. */
 export type MetricSpec = {
 	/** What the raw measurement is counted in, before aggregation. */
-	unit: "ms" | "count" | "share";
+	unit: "ms" | "count" | "share" | "dBTP";
 	/** The clock its timestamps were taken on, before reduction to `viewer`. */
 	clock: Clock;
 	/** The aggregations reported for it, and therefore the budget keys that can grade it. */
@@ -129,14 +129,28 @@ export const METRICS = {
 		clock: "render",
 		aggregations: ["total", "per_min"],
 		description:
-			"Waveform steps at the player's output (`src/clicks.ts`): a lone spike in the second difference, far above the residual either side of it. Reported, not yet budgeted, until the playout fixes remove the known ones.",
+			"Waveform steps at the player's output (`src/clicks.ts`): a lone spike in the second difference, far above the residual either side of it. Budgeted on the replay rows.",
 	},
 	buzz_ms: {
 		unit: "ms",
 		clock: "render",
 		aggregations: ["total"],
 		description:
-			"Output whose noise envelope repeats every render quantum (`src/clicks.ts`), such as comfort noise faded every 128 samples: a 375 Hz buzz at 48 kHz. Reported, not yet budgeted.",
+			"Output whose noise envelope repeats every render quantum (`src/clicks.ts`), such as comfort noise faded every 128 samples: a 375 Hz buzz at 48 kHz. Budgeted on the replay rows.",
+	},
+	clipped_samples: {
+		unit: "count",
+		clock: "render",
+		aggregations: ["total"],
+		description:
+			"Samples at the player's output at or past full scale, over every channel (`src/peak.ts`), which a device flattens.",
+	},
+	true_peak_dbtp: {
+		unit: "dBTP",
+		clock: "render",
+		aggregations: ["max"],
+		description:
+			"The highest level any channel of the player's output reaches between or on its samples, read at four times the rate (`src/peak.ts`). Past 0 a device clips though no sample does. Null when nothing sounded.",
 	},
 	stalled: {
 		unit: "share",
@@ -494,12 +508,18 @@ export type Frame = {
 /** A video rendition the catalog advertised: one rung of the ladder. */
 export type Rung = {
 	name: string;
-	/** Its advertised bitrate, bits per second. */
+	/** Its advertised bitrate, bits per second, or absent when the publisher declared none. */
 	bitrate?: number;
 	/** Its coded height in pixels. */
 	height?: number;
 	/** Its advertised frame rate, frames per second. */
 	framerate?: number;
+};
+
+/** What the harness's own publisher encoded, as `ladder.json` holds it. Bitrates are bits per second. */
+export type Encoded = {
+	audio: number;
+	video: { width: number; height: number; bitrate: number }[];
 };
 
 /** One shaped downlink rate, from `at` until the next, on the `viewer` clock. */
@@ -593,6 +613,10 @@ export type Sample = {
 	clicks?: number;
 	/** The tap's cumulative output inside buzzing blocks, in ms. Unset natively. */
 	buzz?: Ms;
+	/** The tap's cumulative samples at or past full scale, over every channel. Unset natively. */
+	clipped?: number;
+	/** The tap's true peak since the previous sample, as a linear amplitude: 1 is full scale. Unset natively. */
+	truePeak?: number;
 	/** Gaps the tap closed since the previous sample. */
 	gaps?: Gap[];
 	/** Stall changes since the previous sample. */
@@ -641,6 +665,8 @@ export type ShaperCounters = {
 	throttled: number;
 	delayed: number;
 	reordered: number;
+	/** Dropped at the shaper's own socket, so the host's loss and not the path's. Null where unreported. */
+	socketDropped: number | null;
 };
 
 /** The shaper's run: its seed, how it exited, and what it did. */

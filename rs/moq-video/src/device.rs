@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+pub(crate) mod v4l2;
+
 /// The hardware a decoder, encoder, or scaler opens.
 ///
 /// Present on every platform and honoured by whichever backend opens. A Linux
@@ -33,7 +36,7 @@ impl Device {
 			target_os = "linux",
 			any(feature = "vaapi", feature = "nvidia", feature = "vulkan-video")
 		)),
-		allow(dead_code, reason = "only Linux GPU backends use the render node")
+		expect(dead_code, reason = "only Linux GPU backends use the render node")
 	)]
 	pub(crate) fn render(&self) -> Option<&Path> {
 		match self {
@@ -45,7 +48,7 @@ impl Device {
 	/// The named V4L2 codec node, if any.
 	#[cfg_attr(
 		not(all(target_os = "linux", feature = "v4l2")),
-		allow(dead_code, reason = "only the V4L2 backends open one")
+		expect(dead_code, reason = "only the V4L2 backends open one")
 	)]
 	pub(crate) fn video(&self) -> Option<&Path> {
 		match self {
@@ -80,7 +83,21 @@ impl std::fmt::Display for Device {
 
 /// The kind of [`Device`] a backend opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "a build without a backend of some kind never names that kind")]
+#[cfg_attr(
+	not(any(
+		test,
+		all(
+			target_os = "linux",
+			feature = "nvidia",
+			feature = "v4l2",
+			any(feature = "vaapi", feature = "vulkan-video")
+		)
+	)),
+	expect(
+		dead_code,
+		reason = "backend variants are selected only by platform-specific device code"
+	)
+)]
 pub(crate) enum Drives {
 	/// None a [`Device`] names: software, or a platform API that picks its own.
 	Own,
@@ -103,6 +120,34 @@ fn nvidia(_path: &Path) -> Result<bool, Error> {
 	Ok(false)
 }
 
+/// The kernel's side of a GPU: where sysfs keeps it and the driver running it.
+#[cfg(gpu)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Kernel {
+	/// The device's own directory, such as `/sys/devices/pci0000:00/0000:00:02.0`.
+	pub path: PathBuf,
+	pub driver: String,
+}
+
+#[cfg(gpu)]
+impl Kernel {
+	/// The device behind the render node `dev_t`, or `None` where sysfs does not show it.
+	pub(crate) fn of(node: u64) -> Option<Self> {
+		let path = std::fs::canonicalize(sysfs(node)).ok()?;
+		let uevent = std::fs::read_to_string(path.join("uevent")).ok()?;
+		Some(Self {
+			driver: field(&uevent, "DRIVER")?.to_owned(),
+			path,
+		})
+	}
+}
+
+/// The sysfs link to the device behind the character node `dev_t`.
+#[cfg(target_os = "linux")]
+fn sysfs(node: u64) -> PathBuf {
+	format!("/sys/dev/char/{}:{}/device", libc::major(node), libc::minor(node)).into()
+}
+
 /// The sysfs `uevent` of the device behind the character node at `path`.
 #[cfg(target_os = "linux")]
 fn uevent(path: &Path) -> Result<String, Error> {
@@ -113,13 +158,8 @@ fn uevent(path: &Path) -> Result<String, Error> {
 	if !meta.file_type().is_char_device() {
 		return Err(failed(&"not a device node"));
 	}
-	let rdev = meta.rdev();
-	let sysfs = format!(
-		"/sys/dev/char/{}:{}/device/uevent",
-		libc::major(rdev),
-		libc::minor(rdev)
-	);
-	std::fs::read_to_string(&sysfs).map_err(|err| failed(&format_args!("{sysfs}: {err}")))
+	let sysfs = sysfs(meta.rdev()).join("uevent");
+	std::fs::read_to_string(&sysfs).map_err(|err| failed(&format_args!("{}: {err}", sysfs.display())))
 }
 
 /// The value of `key` in a sysfs `uevent`'s `KEY=value` lines.

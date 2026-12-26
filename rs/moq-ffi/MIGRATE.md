@@ -3,6 +3,14 @@
 How to update your code for each breaking change, newest first.
 These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in its own casing.
 
+## 0.22.7 -> 0.22.8
+
+### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
+A source build (`cargo build -p moq-ffi`) now decodes H.264 through the pure-Rust `kodecs-h264` when no hardware decoder opens, instead of failing.
+Software H.264 encoding remains opt-in (`--features openh264`).
+The published libraries still carry OpenH264, so they need no change.
+
 ## 0.4 -> 0.22
 
 Every change below also reaches the generated bindings: regenerate them and rebuild the matching native library together.

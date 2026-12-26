@@ -17,6 +17,13 @@
 //! paths; aarch64 requires NEON. Armv7 is supported.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 mod abort;
 pub mod accept;
@@ -30,6 +37,8 @@ mod error;
 pub mod failover;
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc;
+#[cfg(feature = "_kixel")]
+pub mod link;
 pub mod listen;
 mod log;
 pub mod mdns;
@@ -42,6 +51,10 @@ pub mod secret;
 pub mod server;
 #[cfg(feature = "test-support")]
 pub mod sim;
+#[cfg(not(feature = "_relay"))]
+mod source;
+#[cfg(feature = "_relay")]
+pub mod source;
 pub mod tcp;
 pub mod tls;
 pub mod transport;
@@ -94,6 +107,6 @@ pub use client::Client;
 pub use connect::{Addrs, ConnectError};
 pub use connection::{Backoff, Connecting, Connection, Hold, Redirect, Restart};
 pub use error::{Error, Result};
-pub use log::{Log, RedactedUrl};
+pub use log::{Log, LogHandle, RedactedUrl};
 pub use server::{Listener, Server};
 pub use transport::Transport;

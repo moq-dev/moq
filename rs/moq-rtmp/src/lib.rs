@@ -38,8 +38,8 @@
 //! server, and [`Publish::forward`] accepts a client's publish into an origin while
 //! relaying its audio, video, and AMF0 script data messages (enhanced-RTMP multitrack
 //! included) to that remote as received. Nothing is transcoded, so the remote must take the client's
-//! codecs and framing. A data message [`kodecs_rtmp`] cannot decode as AMF0 (an AMF3 body, or
-//! AMF0 values such as dates and long strings) ends the publish, as it does for [`Publish::accept`].
+//! codecs and framing. AMF3 data messages are skipped, as they are by [`Publish::accept`].
+//! [`Publish::forward_with`] picks whether the remote outlives a failure of the local broadcast.
 //!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
@@ -60,13 +60,14 @@
 //!   reaps a play session whose viewer vanished without closing. To pace ingest,
 //!   wrap the configured socket in [`Receive`] before accepting TLS.
 //!
-//! Pure Rust: the RTMP handshake, chunk codec, and session state machines come from
+//! Pure Rust: the RTMP handshake, chunk codec, and client and server state machines come from
 //! [`kodecs_rtmp`], with no librtmp or ffmpeg dependency.
 
 #![warn(missing_docs)]
 
 use std::time::Duration;
 
+mod cache;
 mod dial;
 mod error;
 mod flv;
@@ -75,14 +76,24 @@ pub mod fuzz;
 mod metadata;
 mod receive;
 mod server;
-mod session;
+#[cfg(test)]
+mod test;
+mod wire;
 
 /// Default FLV release delay and stalled-group budget.
 const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
+/// The delay of an export that holds frames for `delay`, then releases them.
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
+fn released(delay: Duration) -> moq_mux::container::Delay {
+	moq_mux::container::Delay::default().with_min(delay).with_max(delay)
+}
+
+pub use cache::HeaderCache;
 pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};
 pub use error::{Error, Result};
 pub use receive::Receive;
 pub use server::{
-	Conn, Export, Import, Importer, Play, Publish, Published, Request, Server, Stream, Tls, configure_socket,
+	Conn, Export, Forwarded, Import, Importer, Isolation, Play, Publish, Published, Request, Server, Stream, Tls,
+	configure_socket,
 };

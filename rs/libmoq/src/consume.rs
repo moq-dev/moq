@@ -3,6 +3,7 @@ use std::{
 	ffi::c_char,
 	future::Future,
 	pin::Pin,
+	sync::Arc,
 	task::{Poll, ready},
 	time::Duration,
 };
@@ -10,6 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::decode::Read;
 use crate::ffi::{OnMeta, OnStatus, ReturnCode};
+use crate::join::{self, Join};
 use crate::task::{Task, Terminal};
 use crate::{
 	Error, Id, NonZeroSlab, State, moq_audio_config, moq_datagram, moq_frame, moq_header, moq_json_value,
@@ -190,7 +192,38 @@ enum RawControl {
 	/// caller stated it: it keeps the joins the subscription resolved with.
 	Pending(Option<RawSubscription>),
 	/// Subscribed: updates apply at once, so a refusal reaches the caller.
-	Live(moq_net::track::Control),
+	Live(Arc<Join>),
+}
+
+impl RawControl {
+	/// Subscribe as `join`, applying the update that waited for it.
+	fn join(&mut self, join: Arc<Join>) -> Result<(), Error> {
+		match std::mem::replace(self, Self::Live(join)) {
+			Self::Pending(Some(subscription)) => self.update(subscription),
+			_ => Ok(()),
+		}
+	}
+
+	fn update(&mut self, subscription: RawSubscription) -> Result<(), Error> {
+		match self {
+			Self::Pending(pending) => *pending = Some(subscription),
+			Self::Live(join) => {
+				let (subscription, delay) = Consume::raw_delay(subscription);
+				join.update(subscription, delay)?;
+			}
+		}
+		Ok(())
+	}
+}
+
+/// Whether a media reader at `delay` takes its groups oldest first: to fill the buffer a stated min
+/// plays from, or to drain a history.
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
+fn ascending(delay: moq_mux::container::Delay) -> bool {
+	match delay.min {
+		Some(min) => !min.is_zero(),
+		None => delay.max.is_none(),
+	}
 }
 
 /// Outcome of polling a raw track source alongside its control channels.
@@ -720,7 +753,7 @@ impl Consume {
 					.watch(async move {
 						// The publisher must retain the history the decoder needs too.
 						let mut range = moq_net::track::Range::ALL.with_priority(C::PRIORITY);
-						if delay.min.or(delay.max) != Some(Duration::ZERO) || !playout.warmup.is_zero() {
+						if ascending(delay) {
 							range.order = moq_net::track::Order::Ascending;
 						}
 						let subscription = playout.subscription(range.into());
@@ -877,22 +910,20 @@ impl Consume {
 		tokio::spawn(async move {
 			let res = crate::ffi::run(driver.watch(async move {
 				// Subscribed with the raw preferences from the start: an update that changes the
-				// minimum delay doesn't place a range that already resolved (see
-				// `raw_update`).
-				let subscribe = Self::subscribe(&broadcast, &name, Self::raw_subscription(subscription));
+				// minimum delay doesn't place a range that already resolved (see [`Join::update`]).
+				let (subscription, delay) = Self::raw_delay(subscription);
+				let subscribe = Self::subscribe(&broadcast, &name, join::subscription(delay, subscription));
 				let Some(track) = Self::until_closed(&mut close, subscribe).await? else {
 					return Ok(());
 				};
 				let track = track.ordered();
-				let control = track.control();
+				let (join, keeper) = Join::new(track.control(), delay);
+				let join = Arc::new(join);
 				// Go live under the lock, so no later update lands before the pending one.
 				if let Some(entry) = State::lock().consume.raw_task.get_mut(id) {
-					let pending = std::mem::replace(&mut entry.control, RawControl::Live(control.clone()));
-					if let RawControl::Pending(Some(subscription)) = pending {
-						Self::update_raw(&control, Self::raw_update(&control, subscription))?;
-					}
+					entry.control.join(join.clone())?;
 				}
-				Self::run_raw(on_read, track, close).await
+				keeper.beside(Self::run_raw(on_read, &join, track, close)).await
 			}))
 			.await;
 
@@ -907,23 +938,8 @@ impl Consume {
 		Ok(id)
 	}
 
-	/// A raw reader's preferences, which join live unless a range names a start of its own:
-	/// at the stated minimum delay, or the latest group without one. Only a range with no
-	/// start reads the minimum, so stating it changes nothing else.
-	fn raw_subscription(subscription: RawSubscription) -> moq_net::track::Subscription {
-		let (subscription, delay) = Self::raw_delay(subscription);
-		delay.subscription(subscription)
-	}
-
-	/// A raw reader's preferences as an update to what `control` subscribed: each range with no
-	/// start keeps the live join it was subscribed with, so a changed minimum delay joins only
-	/// the ranges the update adds, as a media reader's `set_delay` does.
-	fn raw_update(control: &moq_net::track::Control, subscription: RawSubscription) -> moq_net::track::Subscription {
-		let (subscription, delay) = Self::raw_delay(subscription);
-		delay.update(&control.subscription(), subscription)
-	}
-
 	/// The caller's preferences, joining live at the latest group without a stated minimum.
+	#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 	fn raw_delay(subscription: RawSubscription) -> (moq_net::track::Subscription, moq_mux::container::Delay) {
 		let (subscription, delay) = subscription.unwrap_or_else(|| {
 			(
@@ -934,16 +950,10 @@ impl Consume {
 		(subscription, delay.with_min(delay.min.unwrap_or_default()))
 	}
 
-	fn update_raw(control: &moq_net::track::Control, subscription: moq_net::track::Subscription) -> Result<(), Error> {
-		match control.update(subscription) {
-			// A closed track makes the update meaningless; the reader already sees the close.
-			Ok(()) | Err(moq_net::Error::Closed) => Ok(()),
-			Err(err) => Err(err.into()),
-		}
-	}
-
+	/// Deliver `track` to `callback`, but for a gap before its first group that `join` never asked for.
 	async fn run_raw(
 		callback: OnStatus,
+		join: &Join,
 		mut track: moq_net::track::Ordered,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
@@ -955,12 +965,22 @@ impl Consume {
 		//
 		// `close` is a oneshot that panics if polled after completion, so a `Stop`
 		// must unwind the whole task rather than fall through to the outer loop.
+		let mut started = false;
+		let mut latest = None;
 		loop {
 			let item = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::track::Item>, Error>> {
 				if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
 					return Poll::Ready(Ok(RawStep::Stop));
 				}
-				Poll::Ready(Ok(match ready!(track.poll_next_item(waiter))? {
+				let item = track.poll_next_item(waiter);
+				// Read first, which resolves the ranges an update asked.
+				if join.starting() {
+					if let Poll::Ready(Some(largest)) = track.poll_largest(waiter) {
+						latest = Some(largest.group);
+					}
+					join.start(track.floor(), latest);
+				}
+				Poll::Ready(Ok(match ready!(item)? {
 					Some(item) => RawStep::Item(item),
 					None => RawStep::End,
 				}))
@@ -974,10 +994,12 @@ impl Consume {
 
 			match item {
 				moq_net::track::Item::Group(mut group) => {
+					started = true;
 					if Self::run_group(callback, &mut group, &mut close).await? {
 						return Ok(());
 					}
 				}
+				moq_net::track::Item::Gap { range, .. } if !started && !join.asks(&range) => {}
 				moq_net::track::Item::Gap { range, error, .. } => {
 					Self::deliver_raw(callback, RawRead::Gap(RawGap::new(range, error)))?;
 				}
@@ -1035,11 +1057,7 @@ impl Consume {
 
 	pub fn raw_track_update(&mut self, track: Id, subscription: RawSubscription) -> Result<(), Error> {
 		let entry = self.raw_task.get_mut(track).ok_or(Error::TrackNotFound)?;
-		match &mut entry.control {
-			RawControl::Pending(pending) => *pending = Some(subscription),
-			RawControl::Live(control) => Self::update_raw(control, Self::raw_update(control, subscription))?,
-		}
-		Ok(())
+		entry.control.update(subscription)
 	}
 
 	/// Ask a raw track's publisher for a new group, calling `on_refresh` once:
@@ -1051,7 +1069,7 @@ impl Consume {
 	pub fn raw_track_refresh(&mut self, track: Id, on_refresh: OnStatus) -> Result<Id, Error> {
 		let entry = self.raw_task.get(track).ok_or(Error::TrackNotFound)?;
 		let refreshing = match &entry.control {
-			RawControl::Live(control) => Some(control.refresh()),
+			RawControl::Live(join) => Some(join.control().refresh()),
 			RawControl::Pending(_) => None,
 		};
 		let alive = entry.alive.consume();
@@ -1158,22 +1176,23 @@ impl Consume {
 
 		tokio::spawn(async move {
 			let res = crate::ffi::run(driver.watch(async move {
+				let (subscription, delay) = Self::raw_delay(subscription);
 				let subscribe = async {
-					let subscription = Self::raw_subscription(subscription);
+					let subscription = join::subscription(delay, subscription);
 					Ok::<_, Error>(broadcast.meta(&name)?.subscribe(subscription).await?)
 				};
 				let Some(track) = Self::until_closed(&mut close, subscribe).await? else {
 					return Ok(());
 				};
-				let control = track.control();
+				let (join, keeper) = Join::new(track.control(), delay);
+				let join = Arc::new(join);
 				// Go live under the lock, so no later update lands before the pending one.
 				if let Some(entry) = State::lock().consume.meta_task.get_mut(id) {
-					let pending = std::mem::replace(&mut entry.control, RawControl::Live(control.clone()));
-					if let RawControl::Pending(Some(subscription)) = pending {
-						Self::update_raw(&control, Self::raw_update(&control, subscription))?;
-					}
+					entry.control.join(join.clone())?;
 				}
-				Self::run_meta(on_read, track.ordered(), close).await
+				keeper
+					.beside(Self::run_meta(on_read, &join, track.ordered(), close))
+					.await
 			}))
 			.await;
 
@@ -1187,8 +1206,10 @@ impl Consume {
 		Ok(id)
 	}
 
+	/// Deliver `track` to `callback`, but for a gap before its first group that `join` never asked for.
 	async fn run_meta(
 		callback: OnMeta,
+		join: &Join,
 		mut track: moq_net::meta::Ordered,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
@@ -1197,6 +1218,7 @@ impl Consume {
 		//
 		// `close` is a oneshot that panics if polled after completion, so a `Stop` must unwind
 		// the whole task rather than fall through to the outer loop.
+		let mut started = false;
 		loop {
 			let item = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Item>, Error>> {
 				if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
@@ -1215,6 +1237,7 @@ impl Consume {
 
 			let mut group = match item {
 				moq_net::meta::Item::Group(group) => group,
+				moq_net::meta::Item::Gap { range, .. } if !started && !join.asks(&range) => continue,
 				moq_net::meta::Item::Gap { range, error, .. } => {
 					let gap = RawGap::new(range, error);
 					callback.read(&moq_meta_read {
@@ -1227,6 +1250,9 @@ impl Consume {
 				// An item this version does not know is nothing to deliver.
 				_ => continue,
 			};
+			started = true;
+			// Read in start order, the first group is where the join started.
+			join.start(Some(group.start), Some(group.start));
 
 			loop {
 				let header = match kio::wait(|waiter| -> Poll<RawStep<moq_net::Result<moq_net::frame::Info>>> {
@@ -1275,11 +1301,7 @@ impl Consume {
 
 	pub fn meta_track_update(&mut self, meta: Id, subscription: RawSubscription) -> Result<(), Error> {
 		let entry = self.meta_task.get_mut(meta).ok_or(Error::TrackNotFound)?;
-		match &mut entry.control {
-			RawControl::Pending(pending) => *pending = Some(subscription),
-			RawControl::Live(control) => Self::update_raw(control, Self::raw_update(control, subscription))?,
-		}
-		Ok(())
+		entry.control.update(subscription)
 	}
 
 	pub fn meta_track_close(&mut self, meta: Id) -> Result<(), Error> {
@@ -1770,12 +1792,8 @@ mod read_tests {
 		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let consumer = moq_mux::container::Consumer::new(
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(std::time::Duration::ZERO),
-						max: Some(std::time::Duration::ZERO),
-					},
-				)]),
+				moq_net::track::Subscription::default()
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::LATEST)]),
 			),
 			format(),
 		);
@@ -1941,6 +1959,7 @@ mod tests {
 
 	/// Warmup changes the first request too, before the container can update it.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 	async fn media_subscription_includes_warmup() {
 		for warmup in [None, Some(Duration::ZERO), Some(Duration::from_millis(300))] {
 			for max in [
@@ -1956,12 +1975,10 @@ mod tests {
 				let warmup = warmup.unwrap_or_default();
 				assert_eq!(
 					consumer.initial.ranges,
+					// Half a second past the min to fetch its groups, whatever the max.
 					[moq_net::track::Range::from(moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(200) + warmup),
-						// The request aggregate represents Duration::MAX as unlimited.
-						max: max
-							.map(|max| max.saturating_add(warmup))
-							.filter(|max| *max != Duration::MAX),
+						min: None,
+						max: Some(Duration::from_millis(700) + warmup),
 					})
 					.with_priority(hang::catalog::PRIORITY.audio)
 					.with_order(moq_net::track::Order::Ascending)]
@@ -1975,6 +1992,7 @@ mod tests {
 	/// back to: the warmup keeps the history it needs. A local track owes nothing, so the reader
 	/// waits for no group that has not landed (a received copy's owed groups are moq-mux's tests).
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 	async fn media_warmup_reaches_history() {
 		for warmup in [None, Some(Duration::ZERO), Some(Duration::from_millis(300))] {
 			let delay = Delay {

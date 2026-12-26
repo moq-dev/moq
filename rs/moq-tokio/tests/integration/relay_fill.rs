@@ -12,7 +12,7 @@ use moq_net::frame::Frame;
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
 use anyhow::Context;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use moq_net::track::{Info, Range, Start, Subscription};
 use moq_net::{Timescale, Timestamp, Version};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -25,9 +25,6 @@ const GROUPS: u64 = 5;
 
 /// A group is as old as the start of the one after it, so this reaches groups 3 and up.
 const NARROW: Duration = Duration::from_millis(500);
-
-/// A live join's lag past every group, the largest every implementation carries losslessly.
-const REACH: Duration = Duration::from_millis((1 << 53) - 1);
 
 /// A WebSocket listener that accepts the relay's sessions in turn, each with the origin
 /// `origin` hands it: served to the relay, or fed from it.
@@ -179,6 +176,15 @@ impl Drop for Serving {
 	}
 }
 
+/// The clock the JavaScript relay runs on.
+#[derive(Clone, Copy)]
+enum Clock {
+	/// Real time, which qmux needs to wait out WebSocket backpressure.
+	Host,
+	/// Frozen except for `evict`, which needs it.
+	Manual,
+}
+
 /// The JavaScript relay between `publisher`, served upstream of it, and the downstream sessions
 /// it dials.
 struct Running {
@@ -188,7 +194,7 @@ struct Running {
 }
 
 impl Running {
-	async fn start(version: Version, publisher: moq_net::origin::Producer) -> anyhow::Result<Self> {
+	async fn start(version: Version, publisher: moq_net::origin::Producer, clock: Clock) -> anyhow::Result<Self> {
 		let (upstream, upstream_serve) = listen(version, true, move || publisher.clone()).await?;
 		let upstream_serve = Serving(upstream_serve);
 		let (sessions, viewers) = tokio::sync::mpsc::unbounded_channel();
@@ -209,6 +215,10 @@ impl Running {
 			.arg(downstream.as_str())
 			.arg(version.alpn())
 			.arg("history")
+			.arg(match clock {
+				Clock::Host => "host",
+				Clock::Manual => "manual",
+			})
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
 			.stderr(Stdio::inherit())
@@ -264,7 +274,7 @@ async fn relay() -> anyhow::Result<()> {
 		group.finish()?;
 	}
 	broadcast.announce()?;
-	let mut running = Running::start(version, publisher).await?;
+	let mut running = Running::start(version, publisher, Clock::Manual).await?;
 	let relay = &mut running.relay;
 
 	let expect = async |subscriber: &mut moq_net::track::Subscriber, want: BTreeMap<u64, String>, what: &str| {
@@ -273,10 +283,9 @@ async fn relay() -> anyhow::Result<()> {
 		anyhow::Ok(())
 	};
 
-	// The relay's copy starts where the publisher's budget put it. A join reaching back past every
-	// group takes each still within the budget, as a wire before lite-07 asks with its one max age.
+	// The relay's copy starts where the publisher's budget put it.
 	let narrow = Subscription::default().with_ranges([Range::from(Start::Live {
-		min: Some(REACH),
+		min: None,
 		max: Some(NARROW),
 	})]);
 	let mut first = relay.subscribe(narrow).await?;
@@ -412,7 +421,9 @@ async fn flight() -> anyhow::Result<()> {
 	let (asked, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
 	let _archive = Serving(archive(track.requests(), asked.clone(), ended.clone()));
 	broadcast.announce()?;
-	let mut running = Running::start(version, publisher).await?;
+	// The replay overfills the relay's socket. Real time cannot expire its cache meanwhile: the one
+	// group is the live edge, which never expires, and the 30 s idle window is as long as `TIMEOUT`.
+	let mut running = Running::start(version, publisher, Clock::Host).await?;
 	let relay = &mut running.relay;
 
 	// A live reader behind the relay keeps up with the origin.
@@ -479,9 +490,12 @@ fn table_subscription(ask: &serde_json::Value) -> Subscription {
 	let start = |range: &serde_json::Value| match range.get("start") {
 		None => Start::Oldest,
 		Some(start) => match start.get("live") {
-			Some(live) => Start::Live {
-				min: Some(Duration::from_millis(live.as_u64().expect("a lag"))),
-				max: None,
+			Some(live) => match live.as_u64().expect("a max age") {
+				0 => Start::LATEST,
+				max => Start::Live {
+					min: None,
+					max: Some(Duration::from_millis(max)),
+				},
 			},
 			None => Start::Time(start.as_u64().expect("a time")),
 		},
@@ -563,7 +577,7 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 	}
 	broadcast.announce()?;
 	let version = VERSION.parse().map_err(anyhow::Error::msg)?;
-	let mut running = Running::start(version, publisher).await?;
+	let mut running = Running::start(version, publisher, Clock::Manual).await?;
 
 	let mut readers = Vec::new();
 	if warm {
@@ -647,9 +661,9 @@ async fn relay_fill_range_table() {
 		}
 	}
 	// Overlap quiet waits while bounding the number of independent Bun relays.
-	let failures: Vec<_> = futures::stream::iter(runs)
+	let failures: Vec<_> = futures_util::stream::iter(runs)
 		.buffer_unordered(4)
-		.filter_map(futures::future::ready)
+		.filter_map(futures_util::future::ready)
 		.collect()
 		.await;
 	assert!(failures.is_empty(), "{failures:#?}");

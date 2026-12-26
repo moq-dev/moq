@@ -1,9 +1,9 @@
-//! Lite-07 subscription accounting checked exhaustively with [`kla`].
+//! Lite-07 subscription accounting checked exhaustively with [`klaw`].
 //!
-//! A state is the history of what a publisher's track, its subscriber, and the transport did
-//! to one lite-07 subscription. Each step replays that history on a fresh track through the
+//! A history records what a publisher's track, its subscriber, and the transport did
+//! to one lite-07 subscription. Each candidate replays on a fresh track through the
 //! real [`TrackRun`], resolving each SUBSCRIBE_UPDATE as the Subscribe Stream does, over a
-//! session that withholds stream credit until granted, and adds one more event. A step whose
+//! session that withholds stream credit until granted. A candidate whose
 //! update the publisher refuses is disabled. The rules then read the wire the run wrote: the
 //! Subscribe Stream's responses and every Group Stream's bytes, FIN, and reset.
 //!
@@ -35,7 +35,7 @@ use std::{
 	sync::Arc,
 };
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, History};
 
 use super::*;
 use crate::frame::Frame;
@@ -50,7 +50,7 @@ const JUMP: u64 = 3000;
 const RANGES: usize = 2;
 
 /// The ranges an update adds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Preset {
 	/// A live join reaching back past every group, expiring them 1.5 s behind the edge.
 	Back,
@@ -66,17 +66,11 @@ impl Preset {
 	fn range(self) -> lite::Range {
 		match self {
 			Self::Back => lite::Range {
-				start: Some(lite::Anchor::Live {
-					min: None,
-					max: Some(Duration::from_millis(1500)),
-				}),
+				start: Some(lite::Anchor::live(Some(Duration::from_millis(1500)))),
 				..lite::Range::OPEN
 			},
 			Self::Edge => lite::Range {
-				start: Some(lite::Anchor::Live {
-					min: Some(Duration::ZERO),
-					max: Some(Duration::from_millis(500)),
-				}),
+				start: Some(lite::Anchor::live(Some(Duration::from_millis(500)))),
 				priority: 1,
 				order: Order::Ascending,
 				..lite::Range::OPEN
@@ -91,7 +85,7 @@ impl Preset {
 }
 
 /// A retune of one live range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tune {
 	/// A join's max age down to 0.5 s.
 	Narrow,
@@ -102,7 +96,7 @@ enum Tune {
 }
 
 /// One thing the publisher, the subscriber, or the transport does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
 	/// The publisher writes a whole group [`STEP`] past the latest.
 	Write,
@@ -133,7 +127,7 @@ enum Op {
 }
 
 /// How the transport treats the subscription's streams.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Peer {
 	/// Resets are plain RESET_STREAMs, which may lose what the stream already carried.
 	plain: bool,
@@ -693,88 +687,25 @@ impl Wire {
 	}
 }
 
-/// The history accepted so far, the deepest explored, the peer, and what its replay broke.
-#[derive(Clone, Debug)]
 struct Accounting {
-	ops: Vec<Op>,
-	depth: usize,
 	peer: Peer,
-	broken: Result<(), &'static str>,
 }
 
-impl PartialEq for Accounting {
-	fn eq(&self, other: &Self) -> bool {
-		(&self.ops, self.depth, self.peer) == (&other.ops, other.depth, other.peer)
-	}
-}
-
-impl Eq for Accounting {}
-
-impl std::hash::Hash for Accounting {
-	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-		(&self.ops, self.depth, self.peer).hash(state);
-	}
-}
-
-impl Accounting {
-	fn new(depth: usize, peer: Peer) -> Self {
-		Self {
-			ops: Vec::new(),
-			depth,
-			peer,
-			broken: Self::judge(&[], peer).expect("the empty history replays"),
-		}
-	}
-
-	/// Replay `ops`, returning the first rule its history or its quiet state breaks, or `None`
-	/// if the publisher refuses it.
-	fn judge(ops: &[Op], peer: Peer) -> Option<Result<(), &'static str>> {
-		let replayed = replay(ops, peer)?;
-		Some(
-			(replayed.history.check())
-				.and_then(|()| replayed.quiet.check_quiet())
-				.and_then(|()| replayed.ended.check_ended()),
-		)
-	}
-}
-
-impl Machine for Accounting {
+impl History for Accounting {
 	type Event = Op;
-	type Output = ();
+	type Observation = Replayed;
 
-	fn step(&mut self, op: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.ops.push(op);
-		match Self::judge(&self.ops, self.peer) {
-			Some(broken) => {
-				self.broken = broken;
-				Ok(())
-			}
-			None => {
-				self.ops.pop();
-				Err(Disabled)
-			}
-		}
+	fn replay(&self, ops: &[Op]) -> Result<Replayed, Disabled> {
+		replay(ops, self.peer).ok_or(Disabled)
 	}
 
-	fn invariant(&self) -> Result<(), &'static str> {
-		self.broken
-	}
-}
-
-impl Explore for Accounting {
-	/// Only the depth bound ends a history: every shorter one has an event left to take.
-	fn quiet(&self) -> Result<(), &'static str> {
-		if self.ops.len() >= self.depth {
-			Ok(())
-		} else {
-			Err("Deadlock")
-		}
+	fn invariant(&self, replayed: &Replayed) -> Result<(), &'static str> {
+		replayed.history.check()?;
+		replayed.quiet.check_quiet()?;
+		replayed.ended.check_ended()
 	}
 
-	fn events(&self, out: &mut Vec<Op>) {
-		if self.ops.len() >= self.depth {
-			return;
-		}
+	fn events(&self, ops: &[Op], _: &Replayed, out: &mut Vec<Op>) {
 		out.extend([
 			Op::Write,
 			Op::Span,
@@ -790,7 +721,7 @@ impl Explore for Accounting {
 		out.extend(Preset::ALL.map(Op::Add));
 		let mut next = 1;
 		let mut live = vec![0];
-		for op in &self.ops {
+		for op in ops {
 			match *op {
 				Op::Add(_) => {
 					live.push(next);
@@ -809,14 +740,10 @@ impl Explore for Accounting {
 
 /// Every history of three events settles each start its ranges owe exactly once.
 fn check(peer: Peer) {
-	match kla::checker(Accounting::new(3, peer)).check() {
-		Ok(stats) => assert!(stats.distinct > 1_000, "{peer:?}: {stats:?}"),
-		Err(kla::Error::Violation(violation)) => {
-			let ops = &violation.trace.events;
-			panic!("{peer:?}: {} after {ops:?}", violation.rule);
-		}
-		Err(err) => panic!("{err:?}"),
-	}
+	let stats = klaw::history(Accounting { peer }, 3)
+		.check()
+		.unwrap_or_else(|err| panic!("{peer:?}: {err}"));
+	assert!(stats.distinct > 1_000, "{peer:?}: {stats:?}");
 }
 
 #[test]
@@ -844,6 +771,11 @@ fn every_start_settles_once_behind_unacknowledged_fins() {
 		plain: false,
 		unacked: true,
 	});
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "replays thousands of histories")]
+fn every_start_settles_once_behind_unacknowledged_fins_over_plain_resets() {
 	check(Peer {
 		plain: true,
 		unacked: true,

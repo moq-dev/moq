@@ -11,6 +11,8 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::limit;
+
 /// fMP4 segments via `EXT-X-MAP` require protocol version 6.
 const VERSION: u32 = 6;
 
@@ -30,8 +32,47 @@ pub(crate) struct Snapshot {
 	pub segments: Vec<Segment>,
 	/// Whether the broadcast ended (`EXT-X-ENDLIST`).
 	pub finished: bool,
+	/// Whether it is a finished recording no later render changes (`EXT-X-PLAYLIST-TYPE:VOD`).
+	pub vod: bool,
 	/// The publisher run every segment URL carries (`seg/{generation}.{tag}.{segment}.m4s`).
 	pub generation: Option<Arc<str>>,
+	/// Fixed LL-HLS part target for this rendition URI.
+	pub part_target: Option<Duration>,
+	/// Largest part target in the multivariant playlist, for a common hold-back.
+	pub hold_back: Option<Duration>,
+	/// Parts of the proven-open segment, followed by a preload hint for its next part.
+	pub open: Option<OpenSegment>,
+	/// Answer a live low-latency playlist with a delta update, skipping what its player already has.
+	pub skip: bool,
+}
+
+/// What a media playlist served over HTTP adds to a plain render.
+#[derive(Clone, Copy)]
+pub(crate) struct LowLatency {
+	/// Largest part target in the multivariant playlist, for a common hold-back.
+	pub hold_back: Duration,
+	/// Whether the player asked for a delta update (`_HLS_skip`).
+	pub skip: bool,
+}
+
+/// The span before the end of the last whole segment that a delta update never skips
+/// (`CAN-SKIP-UNTIL`): six target durations, RFC 8216bis's minimum.
+///
+/// Safari refuses to play a playlist that advertises less.
+fn skip_boundary(target_duration: u64) -> Duration {
+	Duration::from_secs(target_duration.saturating_mul(6))
+}
+
+/// How many of the listed segments start within `boundary` of the end, given their durations
+/// newest first.
+pub(crate) fn recent(boundary: Duration, durations: impl Iterator<Item = Duration>) -> usize {
+	let mut span = Duration::ZERO;
+	durations
+		.take_while(|duration| {
+			span = span.saturating_add(*duration);
+			span <= boundary
+		})
+		.count()
 }
 
 /// One listed segment.
@@ -56,6 +97,59 @@ pub(crate) struct Segment {
 	/// from the one before no longer gives it, as after a discontinuity or where a segment's media
 	/// starts off its grid line by another amount than the segment before's.
 	pub program_date_time: Option<Wall>,
+	/// CMAF parts already cut from this segment, in byte order.
+	pub parts: Vec<Part>,
+}
+
+/// One LL-HLS part of a segment.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Part {
+	/// Decode duration of the fragment.
+	pub duration: Duration,
+	/// Fragment length in bytes.
+	pub length: u64,
+	/// Whether the fragment starts at a random-access point.
+	pub independent: bool,
+	/// The tag it was first listed under, when its segment was then cut short under another (see
+	/// [`segments::cut`](super::segments::cut)): its URL still serves it.
+	pub tag: Option<Arc<str>>,
+}
+
+/// The open segment's already-cut parts.
+pub(crate) struct OpenSegment {
+	pub segment: u64,
+	pub tag: String,
+	/// The init hash used by this open segment, or the current rendition's init.
+	pub map: Option<String>,
+	/// Whether a discontinuity starts this open segment.
+	pub discontinuity: bool,
+	pub parts: Vec<Part>,
+}
+
+/// Refuse a playlist that has grown past its limit.
+fn check_len(out: &str) -> crate::Result<()> {
+	match out.len() > limit::MEDIA {
+		true => Err(crate::Error::RangeTooLong),
+		false => Ok(()),
+	}
+}
+
+/// Write consecutive byte ranges of the segment `uri` names by tag, returning the next preload offset.
+fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str) -> String, parts: &[Part]) -> crate::Result<u64> {
+	let mut offset = 0;
+	for part in parts {
+		check_len(out)?;
+		let uri = uri(part.tag.as_deref().unwrap_or(tag));
+		let independent = if part.independent { ",INDEPENDENT=YES" } else { "" };
+		let _ = writeln!(
+			out,
+			"#EXT-X-PART:DURATION={:.5},URI=\"{uri}\",BYTERANGE=\"{}@{offset}\"{independent}",
+			part.duration.as_secs_f64(),
+			part.length
+		);
+		offset += part.length;
+	}
+	Ok(offset)
 }
 
 /// Render a media playlist for one rendition from a [`Snapshot`], mapping `init.{init}.mp4`
@@ -64,7 +158,10 @@ pub(crate) struct Segment {
 /// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
 /// appended to every child URL (the init map and each segment), so a stock player that
 /// does not replay request headers still carries a credential on its follow-up requests.
-pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>) -> String {
+///
+/// Fails with [`RangeTooLong`](crate::Error::RangeTooLong) once that makes it over [`limit::MEDIA`].
+pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>) -> crate::Result<String> {
+	let segments = &snapshot.segments;
 	// The same URL appears in a quoted map attribute and on its own segment line.
 	let suffix = query
 		.map(|q| format!("?{}", super::master::quoted_string(q)))
@@ -76,7 +173,9 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 		.unwrap_or_default();
 
 	// EXT-X-GAP needs a newer protocol version; only require it when actually used.
-	let version = if snapshot.segments.iter().any(|s| s.gap) {
+	let version = if snapshot.part_target.is_some() {
+		10
+	} else if segments.iter().any(|s| s.gap) {
 		VERSION_GAP
 	} else {
 		VERSION
@@ -90,18 +189,60 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 	let _ = writeln!(out, "#EXT-X-INDEPENDENT-SEGMENTS");
 	let _ = writeln!(out, "#EXT-X-TARGETDURATION:{}", snapshot.target_duration);
 	let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", snapshot.media_sequence);
+	if snapshot.vod {
+		let _ = writeln!(out, "#EXT-X-PLAYLIST-TYPE:VOD");
+	}
+	if let Some(target) = snapshot.part_target {
+		let target = (target.as_secs_f64() * 100_000.0).ceil() / 100_000.0;
+		let _ = writeln!(out, "#EXT-X-PART-INF:PART-TARGET={target:.5}");
+		let hold_back = ((snapshot.hold_back.unwrap_or(Duration::ZERO).as_secs_f64() * 3.0).max(target * 3.0)
+			* 100_000.0)
+			.ceil() / 100_000.0;
+		let control = if snapshot.finished {
+			String::new()
+		} else {
+			let boundary = skip_boundary(snapshot.target_duration).as_secs();
+			format!("CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL={boundary},")
+		};
+		let _ = writeln!(out, "#EXT-X-SERVER-CONTROL:{control}PART-HOLD-BACK={hold_back:.5}");
+	}
 	if snapshot.discontinuity_sequence > 0 {
 		let _ = writeln!(out, "#EXT-X-DISCONTINUITY-SEQUENCE:{}", snapshot.discontinuity_sequence);
 	}
+	// Only segments too old to list parts, so every part tag stays.
+	let skipped = if snapshot.skip && !snapshot.finished && snapshot.part_target.is_some() {
+		let boundary = skip_boundary(snapshot.target_duration);
+		let recent = recent(boundary, segments.iter().rev().map(|s| s.duration));
+		// Even one overrunning the boundary by itself: no player holds the newest segment yet.
+		segments.len().saturating_sub(recent.max(1))
+	} else {
+		0
+	};
 	fn map<'a>(segment: &'a Segment, init: &'a str) -> &'a str {
 		segment.map.as_deref().unwrap_or(init)
 	}
-	let mut current = snapshot.segments.first().map_or(init, |segment| map(segment, init));
-	let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+	let mut current = segments.first().map_or_else(
+		|| {
+			snapshot
+				.open
+				.as_ref()
+				.map_or(init, |open| open.map.as_deref().unwrap_or(init))
+		},
+		|segment| map(segment, init),
+	);
+	if skipped > 0 {
+		let _ = writeln!(out, "#EXT-X-SKIP:SKIPPED-SEGMENTS={skipped}");
+		// The first segment left restates its map and wall clock, whose tags may be skipped.
+		current = "";
+	} else if !current.is_empty() {
+		// A recording that lists only gaps has no init to map.
+		let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+	}
 
 	// The wall clock a player derives for the next segment from the last one stated.
 	let mut derived: Option<Wall> = None;
-	for segment in &snapshot.segments {
+	for segment in &segments[skipped..] {
+		check_len(&out)?;
 		if segment.discontinuity {
 			let _ = writeln!(out, "#EXT-X-DISCONTINUITY");
 		}
@@ -127,15 +268,39 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 		if segment.gap {
 			let _ = writeln!(out, "#EXT-X-GAP");
 		}
+		if snapshot.part_target.is_some() {
+			let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", segment.segment);
+			write_parts(&mut out, &segment.tag, uri, &segment.parts)?;
+		}
 		let _ = writeln!(out, "#EXTINF:{:.5},", segment.duration.as_secs_f64());
 		let _ = writeln!(out, "seg/{generation}{}.{}.m4s{suffix}", segment.tag, segment.segment);
+	}
+	if !snapshot.finished
+		&& let Some(open) = &snapshot.open
+	{
+		let open_map = open.map.as_deref().unwrap_or(init);
+		if open.discontinuity {
+			let _ = writeln!(out, "#EXT-X-DISCONTINUITY");
+		}
+		if open_map != current {
+			current = open_map;
+			let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+		}
+		let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", open.segment);
+		let offset = write_parts(&mut out, &open.tag, uri, &open.parts)?;
+		let uri = uri(&open.tag);
+		let _ = writeln!(
+			out,
+			"#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{uri}\",BYTERANGE-START={offset}"
+		);
 	}
 
 	if snapshot.finished {
 		let _ = writeln!(out, "#EXT-X-ENDLIST");
 	}
 
-	out
+	check_len(&out)?;
+	Ok(out)
 }
 
 #[cfg(test)]
@@ -162,6 +327,7 @@ mod tests {
 					gap: false,
 					discontinuity: false,
 					program_date_time: Some(Wall::UNIX_EPOCH + Duration::from_millis(1_751_846_400_123)),
+					parts: Vec::new(),
 				},
 				Segment {
 					segment: 11,
@@ -171,13 +337,19 @@ mod tests {
 					gap: false,
 					discontinuity: false,
 					program_date_time: Some(Wall::UNIX_EPOCH + Duration::from_millis(1_751_846_402_123)),
+					parts: Vec::new(),
 				},
 			],
 			finished: false,
+			vod: false,
 			generation: None,
+			part_target: None,
+			hold_back: None,
+			open: None,
+			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		assert!(out.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n"));
 		assert!(out.contains("#EXT-X-TARGETDURATION:2\n"));
 		assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:10\n"));
@@ -189,10 +361,102 @@ mod tests {
 		assert!(!out.contains("#EXT-X-ENDLIST"));
 
 		// A credential rides every child URL so a header-less player keeps sending it.
-		let signed = render_media(&snapshot, "0123abcd", Some("jwt=abc.def"));
+		let signed = render_media(&snapshot, "0123abcd", Some("jwt=abc.def")).unwrap();
 		assert!(signed.contains("#EXT-X-MAP:URI=\"init.0123abcd.mp4?jwt=abc.def\"\n"));
 		assert!(signed.contains("\nseg/ab12cd34.10.m4s?jwt=abc.def\n"));
 		assert!(signed.contains("\nseg/ab12cd34.11.m4s?jwt=abc.def\n"));
+	}
+
+	#[test]
+	fn renders_quoted_byte_range_parts() {
+		let snapshot = Snapshot {
+			target_duration: 2,
+			media_sequence: 4,
+			discontinuity_sequence: 0,
+			segments: vec![Segment {
+				segment: 4,
+				tag: "r7-abcd".into(),
+				map: None,
+				duration: Duration::from_secs(2),
+				gap: false,
+				discontinuity: false,
+				program_date_time: None,
+				parts: vec![
+					Part {
+						duration: Duration::from_millis(500),
+
+						length: 120,
+						independent: true,
+						tag: None,
+					},
+					Part {
+						duration: Duration::from_millis(500),
+
+						length: 80,
+						independent: false,
+						tag: None,
+					},
+				],
+			}],
+			finished: false,
+			vod: false,
+			generation: None,
+			part_target: Some(Duration::from_millis(500)),
+			hold_back: None,
+			open: None,
+			skip: false,
+		};
+		let out = render_media(&snapshot, "init", Some("jwt=abc")).unwrap();
+		assert!(out.contains("#EXT-X-PART-INF:PART-TARGET=0.50000\n"));
+		assert!(out.contains("CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12,PART-HOLD-BACK=1.50000"));
+		assert!(out.contains("BYTERANGE=\"120@0\",INDEPENDENT=YES"));
+		assert!(out.contains("BYTERANGE=\"80@120\""));
+		assert!(out.contains("seg/r7-abcd.4.m4s?jwt=abc"));
+	}
+
+	#[test]
+	fn renders_open_parts_and_preload_hint() {
+		let snapshot = Snapshot {
+			target_duration: 2,
+			media_sequence: 8,
+			discontinuity_sequence: 0,
+			segments: vec![Segment {
+				segment: 8,
+				tag: "abcd".into(),
+				map: None,
+				duration: Duration::from_secs(2),
+				gap: false,
+				discontinuity: false,
+				program_date_time: None,
+				parts: Vec::new(),
+			}],
+			finished: false,
+			vod: false,
+			generation: None,
+			part_target: Some(Duration::from_millis(500)),
+			hold_back: None,
+			open: Some(OpenSegment {
+				segment: 9,
+				tag: "abcd".into(),
+				map: None,
+				discontinuity: false,
+				parts: vec![Part {
+					duration: Duration::from_millis(500),
+
+					length: 123,
+					independent: true,
+					tag: None,
+				}],
+			}),
+			skip: false,
+		};
+		let out = render_media(&snapshot, "init", Some("jwt=x")).unwrap();
+		assert!(
+			out.contains(
+				"#EXT-X-PART:DURATION=0.50000,URI=\"seg/abcd.9.m4s?jwt=x\",BYTERANGE=\"123@0\",INDEPENDENT=YES"
+			)
+		);
+		assert!(out.contains("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"seg/abcd.9.m4s?jwt=x\",BYTERANGE-START=123"));
 	}
 
 	// Content that stops and resumes later restates its wall clock: the stop's zero duration
@@ -208,6 +472,7 @@ mod tests {
 			gap,
 			discontinuity,
 			program_date_time,
+			parts: Vec::new(),
 		};
 		let snapshot = Snapshot {
 			target_duration: 2,
@@ -220,10 +485,15 @@ mod tests {
 				segment(3, 2_000, false, false, at(12_000)),
 			],
 			finished: false,
+			vod: false,
 			generation: None,
+			part_target: None,
+			hold_back: None,
+			open: None,
+			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		assert!(
 			out.contains(
 				"seg/ab12cd34.1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:10.000Z\n#EXTINF:2.00000,\nseg/ab12cd34.2.m4s\n"
@@ -246,6 +516,7 @@ mod tests {
 			gap: false,
 			discontinuity: false,
 			program_date_time,
+			parts: Vec::new(),
 		};
 		let snapshot = Snapshot {
 			target_duration: 4,
@@ -253,10 +524,15 @@ mod tests {
 			discontinuity_sequence: 0,
 			segments: vec![segment(0, at(0)), segment(1, at(2_050)), segment(2, at(4_000))],
 			finished: false,
+			vod: false,
 			generation: None,
+			part_target: None,
+			hold_back: None,
+			open: None,
+			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		let stated: Vec<_> = out
 			.lines()
 			.filter_map(|line| line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:"))
@@ -286,12 +562,18 @@ mod tests {
 				gap: false,
 				discontinuity: false,
 				program_date_time: None,
+				parts: Vec::new(),
 			}],
 			finished: false,
+			vod: false,
 			generation: Some("run-7".into()),
+			part_target: None,
+			hold_back: None,
+			open: None,
+			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", Some("jwt=x"));
+		let out = render_media(&snapshot, "0123abcd", Some("jwt=x")).unwrap();
 		assert!(out.contains("#EXT-X-MAP:URI=\"init.0123abcd.mp4?jwt=x\"\n"));
 		assert!(out.contains("\nseg/run-7.ab12cd34.0.m4s?jwt=x\n"));
 	}
@@ -310,14 +592,56 @@ mod tests {
 				gap: false,
 				discontinuity: false,
 				program_date_time: None,
+				parts: Vec::new(),
 			}],
 			finished: true,
+			vod: false,
 			generation: None,
+			part_target: None,
+			hold_back: None,
+			open: None,
+			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		assert!(out.contains("#EXT-X-ENDLIST\n"));
 		assert!(!out.contains("PROGRAM-DATE-TIME"));
+	}
+
+	#[test]
+	fn finished_low_latency_playlist_keeps_part_hold_back() {
+		let snapshot = Snapshot {
+			target_duration: 2,
+			media_sequence: 0,
+			discontinuity_sequence: 0,
+			segments: vec![Segment {
+				segment: 0,
+				tag: "ab12cd34".into(),
+				map: None,
+				duration: Duration::from_secs(2),
+				gap: false,
+				discontinuity: false,
+				program_date_time: None,
+				parts: vec![Part {
+					duration: Duration::from_millis(500),
+					length: 120,
+					independent: true,
+					tag: None,
+				}],
+			}],
+			finished: true,
+			vod: false,
+			generation: None,
+			part_target: Some(Duration::from_millis(500)),
+			hold_back: Some(Duration::from_millis(500)),
+			open: None,
+			skip: false,
+		};
+
+		let out = render_media(&snapshot, "init", None).unwrap();
+		assert!(out.contains("#EXT-X-PART-INF:PART-TARGET=0.50000\n"));
+		assert!(out.contains("#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=1.50000\n"));
+		assert!(out.contains("#EXT-X-ENDLIST\n"));
 	}
 
 	// A reconfigured rendition keeps its predecessor's segments, each under its own init, and
@@ -332,6 +656,7 @@ mod tests {
 			gap: false,
 			discontinuity,
 			program_date_time: None,
+			parts: Vec::new(),
 		};
 		let snapshot = Snapshot {
 			target_duration: 2,
@@ -343,10 +668,15 @@ mod tests {
 				segment(5, None, true),
 			],
 			finished: false,
+			vod: false,
 			generation: None,
+			part_target: None,
+			hold_back: None,
+			open: None,
+			skip: false,
 		};
 
-		let out = render_media(&snapshot, "11111111", None);
+		let out = render_media(&snapshot, "11111111", None).unwrap();
 		assert!(
 			out.contains(
 				"#EXT-X-MAP:URI=\"init.00000000.mp4\"\n#EXTINF:2.00000,\nseg/ab12cd34.3.m4s\n#EXTINF:2.00000,\nseg/ab12cd34.4.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.11111111.mp4\"\n#EXTINF:2.00000,\nseg/ab12cd34.5.m4s\n"

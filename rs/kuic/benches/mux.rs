@@ -13,7 +13,7 @@ use kuic::{
 };
 use swole::bench;
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "a harness shared by several benches, each using only part of it"
 )]

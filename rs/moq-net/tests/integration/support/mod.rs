@@ -1,5 +1,14 @@
 //! Shared test support for moq-net integration tests.
 
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+#![expect(
+	dead_code,
+	reason = "each test and benchmark binary uses a different subset of these helpers"
+)]
+
 pub mod harness;
 pub mod lite07;
 pub mod mock;
@@ -7,11 +16,10 @@ pub mod mock;
 use moq_net::frame::Frame;
 use std::ops::{Bound, RangeBounds};
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::{Timestamp, datagram, goaway, group, origin, track};
 
 /// Appending for tests that count groups rather than time them.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub trait AppendNext {
 	/// Append a group starting one past the largest start the track holds, or at 0 on an empty
 	/// track, so consecutive appends land on consecutive keys and skip nothing between them.
@@ -43,7 +51,6 @@ impl AppendNext for track::Producer {
 }
 
 /// A group opened by its first frame, for tests that write each frame of a group in one loop.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub struct LazyGroup {
 	track: track::Producer,
 	/// Where the group starts unless its first frame says otherwise.
@@ -53,7 +60,6 @@ pub struct LazyGroup {
 	group: Option<group::Producer>,
 }
 
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 impl LazyGroup {
 	/// The group [`AppendNext::append_next`] would append.
 	pub fn append(track: &track::Producer) -> Self {
@@ -115,13 +121,11 @@ impl LazyGroup {
 /// The uni streams a session of `version` keeps open toward each side for its whole
 /// life, which a stream credit must cover besides the groups: draft 22's SETUP stream,
 /// and lite-07's Announce Stream.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn held_uni_streams(version: moq_net::Version) -> usize {
 	usize::from(!version.is_lite() || version.to_string() == "moq-lite-07")
 }
 
 /// A frame time for tests whose frames carry no time of their own.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub trait AtStart {
 	/// Where the group starts, as a timestamp in its timed track's timescale.
 	fn at_start(&self) -> Timestamp;
@@ -134,7 +138,6 @@ impl AtStart for group::Producer {
 }
 
 /// Setting every range's priority or order at once, as tests that ask one of either do.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub trait EveryRange {
 	/// These preferences with every range sent in `order`.
 	fn ordered(self, order: track::Order) -> Self;
@@ -162,7 +165,6 @@ impl EveryRange for track::Subscription {
 /// times: on a track whose groups start at consecutive keys, the groups with those keys.
 ///
 /// An omitted start is the oldest group held. `..0` holds nothing, so it panics.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn keys(keys: impl RangeBounds<u64>) -> track::Range {
 	let start = match keys.start_bound() {
 		Bound::Included(&start) => Some(start),
@@ -182,14 +184,12 @@ pub fn keys(keys: impl RangeBounds<u64>) -> track::Range {
 }
 
 /// Wait until anyone wants the track.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub async fn wanted(mut demand: track::Demand) -> moq_net::Result<()> {
 	while !demand.wanted_changed().await? {}
 	Ok(())
 }
 
 /// Wait until nobody wants the track.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub async fn unwanted(mut demand: track::Demand) -> moq_net::Result<()> {
 	while demand.wanted_changed().await? {}
 	Ok(())
@@ -197,14 +197,12 @@ pub async fn unwanted(mut demand: track::Demand) -> moq_net::Result<()> {
 
 /// Wait until a datagram track's highest subscriber priority is `want`, where `None` means
 /// nobody reads it.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub async fn datagram_priority(producer: &datagram::Producer, want: Option<i8>) {
 	let mut watch = producer.clone();
 	while watch.priority_changed().await != want {}
 }
 
 /// Wait until `consumer` sees a route announced at exactly `path`, and return it.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub async fn announced(consumer: &origin::Consumer, path: &str) -> origin::RouteInfo {
 	let mut announced = consumer.routes();
 	loop {
@@ -223,7 +221,6 @@ pub async fn announced(consumer: &origin::Consumer, path: &str) -> origin::Route
 
 /// The kind of an [`origin::RouteEvent`] for a prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub enum Kind {
 	Start,
 	Update,
@@ -234,7 +231,6 @@ pub enum Kind {
 
 /// Every update per prefix the watcher has seen. Await [`kio::clock::sim::idle`]
 /// first, so every link, hold and quarantine in the mesh has settled.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn drain(watched: &mut mpsc::UnboundedReceiver<(String, Kind)>) -> std::collections::HashMap<String, Vec<Kind>> {
 	let mut updates = std::collections::HashMap::<String, Vec<Kind>>::new();
 	while let Ok((prefix, kind)) = watched.try_recv() {
@@ -246,7 +242,6 @@ pub fn drain(watched: &mut mpsc::UnboundedReceiver<(String, Kind)>) -> std::coll
 /// Watch `announced` from its own task, the way a session's announce writer does:
 /// it runs when woken, between the relays' own tasks, rather than only once the
 /// test task is polled again, which would coalesce every intermediate update.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn watch(mut announced: origin::Routes) -> mpsc::UnboundedReceiver<(String, Kind)> {
 	let (tx, rx) = mpsc::unbounded();
 	kio::clock::sim::spawn(async move {
@@ -288,7 +283,6 @@ pub fn watch(mut announced: origin::Routes) -> mpsc::UnboundedReceiver<(String, 
 }
 
 /// Reads of the peer's GOAWAY over [`goaway::Consumer::poll`].
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub trait Draining {
 	/// The peer's GOAWAY, or `None` if it has not sent one.
 	fn peek(&self) -> Option<goaway::Goaway>;
@@ -312,16 +306,19 @@ impl Draining for goaway::Consumer {
 
 /// Every version this crate speaks, including the opt-in `-wip` drafts that
 /// [`moq_net::Versions::default`] leaves out.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn every_version() -> Vec<moq_net::Version> {
 	moq_net::Version::ALL.to_vec()
 }
 
+/// Whether a SUBSCRIBE on `version` can name the groups it wants. Lite01/02 always join live at
+/// the newest group.
+pub fn carries_ranges(version: moq_net::Version) -> bool {
+	!["moq-lite-01", "moq-lite-02"].contains(&version.as_str())
+}
+
 /// splitmix64, so every platform builds the same seeded cases.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub struct Rng(pub u64);
 
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 impl Rng {
 	pub fn next(&mut self) -> u64 {
 		self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);

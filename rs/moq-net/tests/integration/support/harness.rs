@@ -5,8 +5,6 @@
 //! over a [`super::mock::MockSession`] pair and spawns both protocol drivers, giving tests
 //! two live sessions ready for pub/sub without any real QUIC or network I/O.
 
-#![allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
-
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -38,7 +36,7 @@ pub fn spawn<D: moq_net::clock::Driver + Send + Unpin + 'static>(mut driver: D) 
 /// woken polls keeps the probe out of the numbers while every timer or channel wake still counts.
 #[derive(Clone, Default)]
 pub struct DriverWork {
-	polls: Arc<AtomicUsize>,
+	polls: kio::Shared<usize>,
 	stats_reads: Arc<AtomicUsize>,
 	// Set by a wake and taken by the next task poll.
 	woken: Arc<AtomicBool>,
@@ -49,7 +47,21 @@ pub struct DriverWork {
 impl DriverWork {
 	/// Driver polls a wake caused.
 	pub fn polls(&self) -> usize {
-		self.polls.load(Ordering::Relaxed)
+		*self.polls.read()
+	}
+
+	/// Wait for a driver poll to make a condition true, without advancing simulated time.
+	pub async fn at_this_instant(&self, ready: impl Fn() -> bool) {
+		let at = now();
+		drop(
+			self.polls
+				.wait(|_| {
+					let done = ready();
+					assert_eq!(now(), at, "driver missed the deadline");
+					if done { Poll::Ready(()) } else { Poll::Pending }
+				})
+				.await,
+		);
 	}
 
 	/// Transport stats reads made inside those polls.
@@ -132,9 +144,9 @@ impl<D: moq_net::clock::Driver> moq_net::clock::Driver for Controlled<D> {
 		else {
 			return self.driver.poll(now, waiter);
 		};
-		work.polls.fetch_add(1, Ordering::Relaxed);
 		let reads = transport.stats_reads();
 		let result = self.driver.poll(now, waiter);
+		*work.polls.lock() += 1;
 		work.stats_reads
 			.fetch_add(transport.stats_reads() - reads, Ordering::Relaxed);
 		result
@@ -178,6 +190,8 @@ pub struct MockConnectOptions {
 	pub stats: MockStats,
 	/// Whether both transports have a sender that probes up to a target.
 	pub probe: bool,
+	/// The context the client records under.
+	pub client_stats: moq_net::stats::Session,
 	/// The context the server records under.
 	pub server_stats: moq_net::stats::Session,
 	/// Count the server driver's woken work into this when supplied.
@@ -193,6 +207,9 @@ pub struct MockConnectOptions {
 	pub client_implementation: Option<String>,
 	/// What the server advertises as its implementation, when not the default.
 	pub server_implementation: Option<String>,
+	/// Run a moq-lite-07 session as the MoQ service of a Kixel link, whose data plane is the same.
+	/// [`over_links`] sets it for a whole test.
+	pub link: bool,
 }
 
 impl MockConnectOptions {
@@ -213,14 +230,28 @@ impl MockConnectOptions {
 			server_cost: None,
 			stats: MockStats::default(),
 			probe: false,
+			client_stats: Default::default(),
 			server_stats: Default::default(),
 			server_work: None,
 			client_discovers_all: true,
 			server_gate: None,
 			client_implementation: None,
 			server_implementation: None,
+			link: LINKS.get().is_some(),
 		}
 	}
+}
+
+thread_local! {
+	/// How many links [`over_links`] opened, while it runs a test.
+	static LINKS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `test`, whose moq-lite-07 sessions run over Kixel links. Panics if it opened none.
+pub fn over_links(test: fn()) {
+	LINKS.set(Some(0));
+	test();
+	assert_ne!(LINKS.take(), Some(0), "the test opened no link");
 }
 
 /// The SETUP extensions a side offers, which moq-net sets only through hidden doors.
@@ -264,6 +295,9 @@ pub struct MockPair {
 ///
 /// Panics if the handshake fails on either side (test-only code).
 pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
+	if opts.link && opts.version.to_string() == "moq-lite-07" {
+		return connect_link(opts).await;
+	}
 	let protocol = opts.version.alpn();
 	let mut transport = opts.transport;
 	transport.protocol = Some(protocol.to_string());
@@ -276,6 +310,7 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 	let transports = (client_transport.clone(), server_transport.clone());
 
 	let mut client = Client::new()
+		.with_stats(opts.client_stats)
 		.with_versions(opts.version.into())
 		.with_solicit(opts.client_extensions.solicit)
 		.with_ietf(opts.client_extensions.ietf);
@@ -346,7 +381,7 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 		}
 		session
 	};
-	let (client_session, server_session) = futures::join!(client_fut, server_fut);
+	let (client_session, server_session) = futures_util::future::join(client_fut, server_fut).await;
 
 	MockPair {
 		client: client_session,
@@ -354,6 +389,109 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 		client_transport: transports.0,
 		server_transport: transports.1,
 		client_discovery,
+	}
+}
+
+/// [`connect_mock`] with the session as the MoQ service of a link.
+async fn connect_link(opts: MockConnectOptions) -> MockPair {
+	use kixel_net::link;
+
+	LINKS.set(LINKS.get().map(|links| links + 1));
+	let mut transport = opts.transport;
+	transport.protocol = Some(kixel_net::ALPN.to_string());
+	let (client_transport, server_transport) = create_mock_session_pair(transport);
+	client_transport.set_latency(opts.latency);
+	for transport in [&client_transport, &server_transport] {
+		transport.set_stats(opts.stats);
+		transport.set_probe(opts.probe);
+	}
+
+	let config = |moq: &moq_net::link::Service, cost: Option<u64>| {
+		(moq.config().expect("a link expresses the handles")).with_cost(cost.unwrap_or(1))
+	};
+	let service = |publish: Option<origin::Consumer>,
+	               subscribe: Option<origin::Producer>,
+	               stats,
+	               implementation: Option<String>| {
+		let mut moq = moq_net::link::Service::new().with_stats(stats);
+		if let Some(implementation) = implementation {
+			moq = moq.with_implementation(implementation);
+		}
+		if let Some(publish) = publish {
+			moq = moq.with_publisher(publish);
+		}
+		if let Some(subscribe) = subscribe {
+			moq = moq.with_subscriber(subscribe);
+		}
+		moq
+	};
+	let client_discovery = (opts.client_subscribe.as_ref())
+		.filter(|_| opts.client_discovers_all)
+		.map(|subscribe| subscribe.consume().routes());
+	let near = service(
+		opts.client_publish,
+		opts.client_subscribe,
+		opts.client_stats,
+		opts.client_implementation,
+	);
+	let mut far = service(
+		opts.server_publish,
+		opts.server_subscribe,
+		opts.server_stats,
+		opts.server_implementation,
+	);
+	if let Some(limits) = opts.server_limits {
+		far = far.with_limits(limits);
+	}
+
+	// Each end declares what the other adds, where a session takes what each adds itself: the
+	// dialer's price goes for both, unless the server has its own.
+	let near_config = config(&near, opts.server_cost.or(opts.cost));
+	let (near_link, driver) = link::connect(client_transport.clone(), near_config, now()).expect("link");
+	spawn(LinkDriver(driver));
+	let (client, driver) = near.start(&near_link, now()).expect("start");
+	spawn(driver);
+
+	let mut accept = link::Accept::new(server_transport.clone());
+	let request = accept.request().await.expect("link request");
+	let far_config = config(&far, opts.cost.or(opts.server_cost));
+	let (far_link, driver) = request.ok(far_config, now()).expect("link");
+	// A paused process pauses both.
+	spawn(Controlled {
+		driver: LinkDriver(driver),
+		work: None,
+		gate: opts.server_gate.clone(),
+	});
+	let (server, driver) = far.start(&far_link, now()).expect("start");
+	let controlled = Controlled {
+		driver,
+		work: (opts.server_work.clone()).map(|work| (work, server_transport.clone())),
+		gate: opts.server_gate,
+	};
+	match opts.server_work {
+		Some(work) => spawn_measured(controlled, work),
+		None => spawn(controlled),
+	}
+
+	MockPair {
+		client,
+		server,
+		client_transport,
+		server_transport,
+		client_discovery,
+	}
+}
+
+/// A link's driver, run as a session's is.
+struct LinkDriver(kixel_net::link::Driver<MockSession>);
+
+impl moq_net::clock::Driver for LinkDriver {
+	fn poll(
+		&mut self,
+		now: moq_net::clock::Instant,
+		waiter: &kio::Waiter,
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
+		self.0.poll(now, waiter).map_err(|_| moq_net::Error::Closed)
 	}
 }
 

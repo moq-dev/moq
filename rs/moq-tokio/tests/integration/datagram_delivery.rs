@@ -301,7 +301,7 @@ async fn measure(version: &str, cell: Cell) {
 /// received that delivered no datagram (padding, or ones the session discarded),
 /// reordered arrivals, and append-to-receive latency percentiles. Only `offered` is a
 /// workload dimension; the counts are `_packets` columns, all smaller-is-better, so the
-/// nightly benchmark table records them as measurements (see bench/README.md). Nothing on the
+/// nightly benchmark table records them as measurements (see bench/weekly/README.md). Nothing on the
 /// path expires a datagram by age: what the sender's QUIC datagram buffer holds waits
 /// there until it is sent or displaced. Fails if a datagram arrives twice or corrupted, or
 /// if the loopback viewer loses any. Run by nightly.

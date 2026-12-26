@@ -1,7 +1,7 @@
 //! Linearize the real word operations separately from the two syscalls.
 //! An unrelated completion can leave a wait armed across arbitrarily many turns.
 use super::*;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum Worker {
@@ -132,7 +132,7 @@ fn every_remote_wake_reaches_a_poll() {
 		kick: false,
 		owed: false,
 	};
-	kla::checker(initial)
+	klaw::checker(initial)
 		.exact()
 		.live(&[Property::leads_to("Repoll", |s: &Park| s.owed, |s| !s.owed)])
 		.unwrap();
@@ -144,7 +144,7 @@ fn every_remote_wake_reaches_a_poll() {
 		(Worker::Enter, Futex::Queued, true),
 	] {
 		assert!(
-			kla::checker(initial)
+			klaw::checker(initial)
 				.exact()
 				.find(|s, _| s.owed && (s.worker, s.wait, s.kick) == (worker, wait, kick))
 				.unwrap()

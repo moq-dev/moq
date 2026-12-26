@@ -7,6 +7,7 @@ const frame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
 const userAgent = Object.getOwnPropertyDescriptor(navigator, "userAgent");
 
 class Encoder {
+	/** What each encoder was first configured with, before the probe retunes it. */
 	static configs: VideoEncoderConfig[] = [];
 	static async isConfigSupported(config: VideoEncoderConfig) {
 		return {
@@ -26,7 +27,7 @@ class Encoder {
 	}
 
 	configure(config: VideoEncoderConfig) {
-		Encoder.configs.push(config);
+		if (!this.#codec) Encoder.configs.push(config);
 		this.#codec = config.codec;
 		this.#reorders =
 			config.hardwareAcceleration === "prefer-software" &&

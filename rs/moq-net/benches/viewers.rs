@@ -7,10 +7,14 @@
 //! is crate-private, so this reaches it through the `fuzz` module.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench viewers`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::fmt;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::Timestamp;
 use moq_net::frame::Frame;
 

@@ -1,9 +1,9 @@
 name: API diff
 
-# Diffs every published API against its last release. Nightly calls this on
+# Diffs every published API against its last release. Weekly release calls this on
 # `main` and runs it only while the cycle's `phase` in version.json is
-# `additive`, failing on any break, so a break that lands early surfaces within
-# a day rather than at the cut. `release`'s merge queue runs `just api-diff`
+# `additive`, failing on any break, so a break the merge queue's scoping missed
+# surfaces within a week rather than at the cut. `release`'s merge queue runs `just api-diff`
 # itself on every PR into `release`, and `main`'s on the surfaces each group
 # changes while the cycle is additive (queue-build.yml; see RELEASE.md).
 permissions:
@@ -33,16 +33,12 @@ jobs:
           # predictions from history (see .github/actions/rust-cache).
           fetch-depth: 0
           filter: blob:none
+      - uses: ./.github/actions/nix
       - name: Pick the mode
         id: mode
         run: |
-          # `release` has no version.json until the first shared cut lands there.
-          phase=null
-          if [[ -f version.json ]]; then phase=$(jq -r .phase version.json); fi
-          # Only the additive phase forbids a break on `main`.
-          [[ "$phase" == additive ]] || echo "skip=1" >>"$GITHUB_OUTPUT"
-      - if: ${{ !steps.mode.outputs.skip }}
-        uses: ./.github/actions/nix
+          additive=$(nix develop --command just api-diff-additive)
+          [[ "$additive" == true ]] || echo "skip=1" >>"$GITHUB_OUTPUT"
       - if: ${{ !steps.mode.outputs.skip }}
         uses: ./.github/actions/rust-cache
       # The JS baseline is rendered from `release`'s source.

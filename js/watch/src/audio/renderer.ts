@@ -98,19 +98,15 @@ export class Renderer {
 			for (let i = 0; i < count; i++) {
 				const x = (this.#left - i - 1) / this.#ramp;
 				const t = this.#ramp - this.#left + i + 1;
-				const tangent = t * Math.max(0, 1 - (4 * t) / this.#ramp) ** 2;
-				const source = this.#source[c] + tangent * this.#slope[c];
+				// Continue the slope briefly, damped faster for steep waveforms so extrapolation cannot
+				// grow with the rate or the ramp length, as moq-audio's fade does.
+				const slope = this.#slope[c];
+				const decay = 1 + (t - 1) * (6 / this.#ramp + Math.abs(slope));
+				const source = this.#source[c] + (slope * t) / (decay * decay);
 				channel[from + i] += (source - channel[from + i]) * x * x * (3 - 2 * x);
 			}
-			// Continue the slope at zero crossings, but never extrapolate beyond the
-			// recent peak. The tangent reaches its maximum of ramp/27 at t = ramp/12.
 			const last = channel[to - 1];
-			const delta = last - (to - from > 1 ? channel[to - 2] : this.#last[c]);
-			let peak = Math.abs(last);
-			for (let i = to - 2; i >= from && i >= to - this.#ramp / 4; i--)
-				peak = Math.max(peak, Math.abs(channel[i]));
-			const scale = 27 / this.#ramp;
-			this.#delta[c] = Math.max((-peak - last) * scale, Math.min((peak - last) * scale, delta));
+			this.#delta[c] = last - (to - from > 1 ? channel[to - 2] : this.#last[c]);
 			this.#last[c] = last;
 		}
 		this.#left -= count;

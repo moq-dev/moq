@@ -26,6 +26,34 @@ pub struct Config {
 	pub policy: DialPolicy,
 }
 
+/// A remote WHEP feed and the local broadcast it publishes.
+#[non_exhaustive]
+pub struct Pull<'a> {
+	/// Remote WHEP endpoint.
+	pub url: Url,
+	/// Origin to publish into.
+	pub publisher: &'a moq_net::origin::Producer,
+	/// Broadcast path relative to the publisher's root.
+	pub broadcast: moq_net::Path,
+	/// Publisher identity for this run. Defaults to a fresh identity.
+	pub identity: moq_net::Identity,
+	/// Catalog, retention and shutdown settings.
+	pub ingest: moq_mux::Ingest,
+}
+
+impl<'a> Pull<'a> {
+	/// Pull into a fresh broadcast with default ingest settings.
+	pub fn new(url: Url, publisher: &'a moq_net::origin::Producer, broadcast: impl Into<moq_net::Path>) -> Self {
+		Self {
+			url,
+			publisher,
+			broadcast: broadcast.into(),
+			identity: moq_net::Identity::random(),
+			ingest: Default::default(),
+		}
+	}
+}
+
 /// Outbound WHIP/WHEP dialer.
 ///
 /// Owns a [`reqwest::Client`] reused across calls so connection pooling and
@@ -38,7 +66,7 @@ pub struct Client {
 
 impl Client {
 	/// Build a dialer. The underlying [`reqwest::Client`] (with its connection pool and rustls
-	/// config) is created once here and reused across every [`pull`](Self::pull) /
+	/// config) is created once here and reused across every [`pull_ingest`](Self::pull_ingest) /
 	/// [`publish`](Self::publish) call.
 	pub fn new() -> crate::Result<Self> {
 		Self::with_config(Config::default())
@@ -72,7 +100,8 @@ impl Client {
 		Ok(res)
 	}
 
-	pub(crate) async fn answer(&self, res: reqwest::Response) -> crate::Result<SdpAnswer> {
+	/// The answer in `res`, and the ICE password it gives, which str0m keeps to itself.
+	pub(crate) async fn answer(&self, res: reqwest::Response) -> crate::Result<(SdpAnswer, Option<String>)> {
 		let body = res.text().await.map_err(Error::http)?;
 		answer(&body, &self.policy)
 	}
@@ -103,13 +132,27 @@ impl Client {
 	/// The catalog gets its first update once the session negotiates a track. A clean peer close
 	/// finishes the media tracks and catalog so readers can drain them. The caller owns
 	/// the broadcast and its announcement. A lost connection drops the tracks unfinished.
+	#[deprecated(note = "use Client::pull_ingest with client::Pull")]
 	pub async fn pull(
 		&self,
 		url: Url,
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer,
 	) -> crate::Result<()> {
-		whep::dial(self, url, broadcast.clone(), catalog.clone()).await
+		let sink = crate::ingest::IngestSink::new(broadcast.clone(), catalog.clone());
+		let mut session = whep::dial(self, url, sink).await?;
+		crate::session::end("whep client", session.run().await)?;
+		session.finish()?;
+		Ok(())
+	}
+
+	/// Pull a WHEP feed, announcing it when the first catalog arrives.
+	///
+	/// A clean peer close finishes the tracks and keeps them available for the configured
+	/// linger. [`moq_mux::Ingest::stop`] finishes without waiting, even during negotiation
+	/// or linger. A lost connection drops the tracks unfinished.
+	pub async fn pull_ingest(&self, pull: Pull<'_>) -> crate::Result<()> {
+		whep::pull(self, pull).await
 	}
 
 	/// `client publish`: push the broadcast `source` resolved to a remote WHIP endpoint,
@@ -180,7 +223,7 @@ fn resolved(addresses: impl Iterator<Item = std::net::SocketAddr>, policy: &Dial
 	Ok(Box::new(allowed.into_iter()))
 }
 
-fn answer(body: &str, policy: &DialPolicy) -> crate::Result<SdpAnswer> {
+fn answer(body: &str, policy: &DialPolicy) -> crate::Result<(SdpAnswer, Option<String>)> {
 	// str0m exposes candidates read-only. Remove refused attributes at both session
 	// and media level, checking the connection address (not the related raddr).
 	let mut refused = false;
@@ -199,11 +242,13 @@ fn answer(body: &str, policy: &DialPolicy) -> crate::Result<SdpAnswer> {
 		})
 		.collect();
 	let answer = SdpAnswer::from_sdp_string(&filtered).map_err(|err| Error::InvalidSdp(err.to_string()))?;
-	if refused
-		&& answer.session.ice_candidates().next().is_none()
-		&& answer.media_lines.iter().all(|m| m.ice_candidates().next().is_none())
-	{
+	let candidates =
+		|| (answer.session.ice_candidates()).chain(answer.media_lines.iter().flat_map(|m| m.ice_candidates()));
+	if refused && candidates().next().is_none() {
 		return Err(Error::DialRefused);
 	}
-	Ok(answer)
+	crate::sdp::check_candidates(candidates())?;
+	// str0m drops what follows the longest prefix it can parse, so read what it kept.
+	let password = crate::sdp::ice_password(&answer.to_sdp_string()).map(str::to_string);
+	Ok((answer, password))
 }

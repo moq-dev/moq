@@ -21,12 +21,16 @@
  * them through a backfill: another copy of that route, bounded to the groups the floor newly
  * covers, and kept like a replaced copy. A switch asks the same way for the groups below where the
  * reader got to that it still lacks, from the lowest one: one late, reordered, or in flight on the
- * replaced route still arrives within the reader's budget, as it would on one cursor.
+ * replaced route still arrives within the reader's budget, as it would on one cursor. An ordered
+ * read counts that budget once for each gap, from when a group above it first arrived, however many
+ * routes it is switched through meanwhile.
  *
  * A group carries on across the switch through its {@link Recover}: once its copy stalls while a
  * newer route serves, it continues from the serving route's copy of the same group at the same
- * frame, found in that copy's cache or fetched from it. Once its copy fails, any other copy still
- * holding the group continues it first, since a group's name fixes its content.
+ * frame, found in that copy's cache or fetched from it. An open frame asks from its own
+ * index, since the group cursor has already advanced and only the reader knows the byte offset.
+ * Once its copy fails, any other copy still holding the group continues it first, since a
+ * group's name fixes its content.
  *
  * A group is handed out once however many copies deliver it: the reader skips any key its
  * subscriber already handed out, the same record that keeps a direct reader from taking a
@@ -52,10 +56,11 @@ import type { Audience } from "./bandwidth.ts";
 import * as broadcast from "./broadcast.ts";
 import { Delivered } from "./delivered.ts";
 import { samePlaced } from "./demand.ts";
-import { NotFound, Retry, retry, SessionError, StreamCode, StreamError, sessionClosed } from "./error.ts";
+import { Dropped, NotFound, Retry, retry, SessionError, StreamCode, StreamError, sessionClosed } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import {
 	type Ask,
+	after,
 	type Coverage,
 	type Dispositions,
 	type DropRun,
@@ -70,6 +75,7 @@ import {
 	type Land,
 	LegacyDrop,
 	NO_MAX_DELAY,
+	type ReadCursor,
 	type RecoverCause,
 	type Recv,
 	type Replacement,
@@ -87,7 +93,7 @@ import {
 	subtractRuns,
 	type Within,
 } from "./internal.ts";
-import { grace } from "./ledger.ts";
+import { grace, Ledger, MAX_RUNS } from "./ledger.ts";
 import { type Kind, keyOf, type Lister, type Tracks, type TracksUpdate } from "./listing.ts";
 import type * as Meta from "./meta.ts";
 import { Queue } from "./queue.ts";
@@ -103,13 +109,11 @@ import {
 	type Budget,
 	EMPTY,
 	isEmpty,
-	type Joining,
-	liveMillis,
+	isLive,
 	policyOf,
 	type Resolved,
 	rangesPolicy,
 	rangeTime,
-	SINCE_ZERO,
 	sameSpans,
 	UNHELD,
 	Window,
@@ -136,6 +140,17 @@ export function routeFailed(err: Error): boolean {
 	return retry(err) !== Retry.Never;
 }
 
+// A local broadcast's producer closing unfinished ends that track rather than failing a route:
+// a same-name replacement track on the local broadcast must not continue a dropped producer.
+function localDropped(err: Error, source: Source): boolean {
+	return source.local && err instanceof Dropped;
+}
+
+// Whether `err` from `source` is a retryable route/delivery failure rather than a terminal verdict.
+function sourceFailed(err: Error, source: Source): boolean {
+	return routeFailed(err) && !localDropped(err, source);
+}
+
 // Whether `err` from `source` judges its route rather than the track: a received route that lost
 // the content refuses nothing, and the read waits for the next route. A local broadcast's word is
 // the track's verdict. Mirrors the Rust front's `strands`.
@@ -156,6 +171,12 @@ function unroutable(err: Error): boolean {
 	return retry(err) === Retry.Reroute;
 }
 
+// The peer failing one stream on a session that serves on, so no route change follows. Mirrors the
+// Rust `Error::stream_failed`.
+function streamFailed(err: Error): boolean {
+	return err instanceof StreamError && retry(err) === Retry.Same && !closing(err);
+}
+
 // A reset gives up this delivery, without judging the group's content.
 function deliveryLoss(error: Error): boolean {
 	return (
@@ -169,6 +190,8 @@ function deliveryLoss(error: Error): boolean {
 
 // Charge at issue, including a reset before the first frame. Progress cannot
 // replenish the allowance: replaying a compressed prefix would cost quadratic work.
+// Only an unroutable refusal gives its charge back: with no route to ask, it sent
+// nothing the limit bounds.
 class Attempts {
 	#route?: number;
 	#count = 0;
@@ -181,13 +204,21 @@ class Attempts {
 		if (this.#count === 2) throw failure;
 		this.#count++;
 	}
+
+	spent(route: number): boolean {
+		return route === this.#route && this.#count === 2;
+	}
+
+	refused(route: number, error: Error): void {
+		if (route === this.#route && unroutable(error)) this.#count--;
+	}
 }
 
 // A copy's delivery failure says nothing about its content. A terminal track verdict does.
-// Mirrors the Rust `copy_failed`.
+// Mirrors the Rust `copy_failed`, treating a local producer's Dropped as terminal.
 function copyFailed(copy: Copy): boolean {
 	const error = copy.sub.closed.peek();
-	return error instanceof Error && routeFailed(error);
+	return error instanceof Error && sourceFailed(error, copy.source);
 }
 
 // Whether the copy's route failed, even after its declared end settled, which ends its readers
@@ -197,6 +228,14 @@ function copyFailed(copy: Copy): boolean {
 function routeLost(copy: Copy): boolean {
 	const aborted = hooks.trackAborted(copy.sub);
 	return copyFailed(copy) || (aborted !== undefined && closing(aborted));
+}
+
+// Whether the copy's route finished the track and still answers. While no other route serves, that
+// makes its word on each group final: every route serves what one publisher wrote, and the publisher
+// is done. Waiting for a route only staged instead can last as long as a dead session goes unnoticed.
+// Mirrors the Rust `copy_finished`.
+function copyFinished(copy: Copy): boolean {
+	return copy.sub.closed.peek() === null && hooks.subscriberEnd(copy.sub) !== undefined && !routeLost(copy);
 }
 
 // Every `track.Info` field, so one added later fails to compile until it is listed here. `ietf` is
@@ -223,8 +262,8 @@ function compatible(a: track.Info, b: track.Info): boolean {
 }
 
 /** {@link lookup}, refusing a name the source has no track of with `NotFound`. */
-async function ask(source: Source, name: string, retired: AbortSignal, hold?: AbortSignal): Promise<track.Info> {
-	const info = await lookup(source, name, retired, hold);
+async function ask(source: Source, name: string, retired: AbortSignal): Promise<track.Info> {
+	const info = await lookup(source, name, retired);
 	if (info === undefined) throw new NotFound(`track ${name}`);
 	return info;
 }
@@ -269,6 +308,11 @@ class Source {
 	readonly local: boolean;
 	/** Whether the identity was carried rather than minted: only a carried identity resubscribes after delivering on non-unroutable errors. */
 	readonly carried: boolean;
+	/**
+	 * Its route was withdrawn: it accepts nothing more, but each copy it accepted runs to its own
+	 * end, with groups maybe still in flight.
+	 */
+	withdrawn = false;
 	#consumer: broadcast.Consumer;
 	#holds = 0;
 	#claimLost?: () => boolean;
@@ -328,18 +372,24 @@ class Route {
 	 * cleared once asked again or replaced.
 	 */
 	#stranded?: { source: Source; delivered: boolean };
+	/** The furthest a copy that failed was written; see {@link progressed}. */
+	#reached?: track.Position;
+	/** Bumped each time the table moves while the same route still wins; see {@link Front.moved}. */
+	readonly news: Getter<number>;
 	/**
-	 * Whether the table moved since the route last asked a source for a copy. A route's loss can
-	 * arrive after the table moved past it, on another stream than the route news, so a read that
-	 * strands then asks again at once rather than wait. The Rust front's `Track::asked`, which
-	 * counts every selection and every ask, plays the same part.
+	 * The {@link news} when the route last asked a source for a copy. A route's loss can arrive
+	 * after the table moved past it, on another stream than the route news, so a read that loses
+	 * its copy then asks again at once rather than wait. Mirrors the Rust front's `Track::asked`
+	 * and the Rust route's `served_at`.
 	 */
-	#moved = false;
+	asked: number;
 	/**
 	 * The source the front is splicing in while its copy's info is in flight: a short close on the
 	 * serving copy waits for it rather than standing. Mirrors the Rust route's `staged`.
 	 */
 	staged?: Source;
+	/** Stops waiting for the copies of a withdrawn `source` to end before `staged` serves; see {@link defer}. */
+	#deferred?: Dispose;
 	/** Bumped on every change above, waking parked reads. */
 	readonly changed = new Signal(0);
 	/** Bumped whenever a reader joins, leaves, or edits its preferences, which may move the readers' budget. */
@@ -360,9 +410,11 @@ class Route {
 	/** Called once a read strands after the table already moved, to ask again. */
 	again: () => void = () => {};
 
-	constructor(name: string, meta: boolean) {
+	constructor(name: string, meta: boolean, news: Getter<number>) {
 		this.name = name;
 		this.meta = meta;
+		this.news = news;
+		this.asked = news.peek();
 	}
 
 	/** The copy of this track `source` serves. */
@@ -402,8 +454,9 @@ class Route {
 	serve(source: Source): void {
 		// A refusal ends the track: no later source continues it, compatible or not.
 		if (this.concluded || this.refusal || this.source === source) return;
+		this.#undefer();
 		this.#stranded = undefined;
-		this.#moved = false;
+		this.asked = this.news.peek();
 		this.generation++;
 		// An undelivered source hands over the incumbent it held, not itself.
 		if (!this.incumbent) this.#hold(this.source);
@@ -421,6 +474,7 @@ class Route {
 	revert(from: Source, to: Source): boolean {
 		// A concluded route serves nothing new, but the failed replacement was still its last.
 		if (this.source !== from && !(this.concluded && this.source === undefined)) return false;
+		this.#undefer();
 		this.generation++;
 		this.#hold(undefined);
 		this.source = to;
@@ -435,6 +489,7 @@ class Route {
 	 * stays the incumbent until a later one delivers, as a replacement's would.
 	 */
 	park(): void {
+		this.#undefer();
 		if (!this.source) {
 			if (this.staged) this.unstage(this.staged);
 			return;
@@ -448,9 +503,50 @@ class Route {
 
 	/** The front asks `source` to take over, until {@link unstage} settles it. */
 	stage(source: Source): void {
+		this.#undefer();
 		this.staged = source;
-		this.#moved = false;
+		this.asked = this.news.peek();
 		this.#bump();
+	}
+
+	/**
+	 * Keep serving the withdrawn `source`, whose accepted copies may still have groups in flight,
+	 * and leave `next` staged until {@link fallBack} or `next` delivering serves it. `stop` ends the
+	 * wait for the latter.
+	 */
+	defer(next: Source, stop: Dispose): void {
+		this.stage(next);
+		this.#deferred = stop;
+	}
+
+	#undefer(): void {
+		const stop = this.#deferred;
+		if (!stop) return;
+		this.#deferred = undefined;
+		this.staged = undefined;
+		stop();
+	}
+
+	/** Whether a source waits for the serving one's copies to end; see {@link defer}. */
+	get deferred(): boolean {
+		return this.#deferred !== undefined;
+	}
+
+	/**
+	 * Whether a source is about to replace the serving one, so what its copies closed short may
+	 * continue there. A withdrawn one's copies end as with one route instead.
+	 */
+	get replacing(): boolean {
+		return this.staged !== undefined && !this.source?.withdrawn;
+	}
+
+	/** A copy of `failed` failed: serve the source deferred behind it, if any. Whether it did. */
+	fallBack(failed: Source): boolean {
+		const next = this.staged;
+		if (!this.#deferred || !next || this.source !== failed) return false;
+		this.unstage(next);
+		this.serve(next);
+		return true;
 	}
 
 	/** The front settled whether `source` takes over, unless a later stage replaced it. */
@@ -467,12 +563,7 @@ class Route {
 	 */
 	strand(source: Source, delivered: boolean): void {
 		this.#stranded = { source, delivered };
-		if (this.#moved) queueMicrotask(() => this.again());
-	}
-
-	/** The table moved for the path while the same route still wins. */
-	moved(): void {
-		this.#moved = true;
+		if (this.news.peek() !== this.asked) queueMicrotask(() => this.again());
 	}
 
 	/** The read idling on a lost route, which the table moving ends, if any. */
@@ -482,10 +573,22 @@ class Route {
 		return stranded;
 	}
 
+	/**
+	 * Whether a copy that failed `written` this far got past every one that failed before it, which
+	 * a replay of the same content does not: only then is its route asked again, so a route that
+	 * keeps failing ends the track rather than being asked forever. Mirrors the Rust front's
+	 * `reached`.
+	 */
+	progressed(written: track.Position | undefined): boolean {
+		if (!written || (this.#reached && !after(written, this.#reached))) return false;
+		this.#reached = written;
+		return true;
+	}
+
 	/** Subscribe every reader afresh to the source that still serves, once its copy failed. */
 	resubscribe(): void {
 		if (!this.source) return;
-		this.#moved = false;
+		this.asked = this.news.peek();
 		this.generation++;
 		this.#bump();
 		for (const reader of [...this.readers]) reader.sync();
@@ -493,6 +596,7 @@ class Route {
 
 	/** End the track once the serving copy runs out, rather than replacing it. */
 	refuse(err: Error): void {
+		this.#undefer();
 		this.refusal ??= err;
 		this.#bump();
 	}
@@ -503,6 +607,7 @@ class Route {
 	 */
 	conclude(): void {
 		if (this.concluded) return;
+		this.#undefer();
 		this.concluded = true;
 		this.staged = undefined;
 		this.#hold(undefined);
@@ -526,6 +631,7 @@ class Route {
 		// The readers' budget may narrow without the one that left.
 		this.preferences.update((n) => n + 1);
 		if (this.readers.size > 0) return;
+		if (this.source) this.fallBack(this.source);
 		// Nobody reads the track, so nothing is left to protect from the replacement.
 		this.#hold(undefined);
 		this.idle();
@@ -555,8 +661,9 @@ interface Copy {
 	/** The reader's ranges {@link Copy.resolved} are for. */
 	from?: readonly track.Range[];
 	/**
-	 * Each of those ranges resolved, by index, so clamping never widens one: as the serving copy
-	 * had them when this one was subscribed, until this one resolves them itself.
+	 * Each of those ranges resolved, by index, so clamping never widens one: as the reader
+	 * had them when this one was subscribed or served again, or as this one resolved them itself.
+	 * Never as it resolved them capped, which would keep the old cap once it lifts.
 	 */
 	resolved?: (Resolved | undefined)[];
 	/** Replaced by a newer route. */
@@ -653,6 +760,12 @@ function raised(range: track.Range | undefined, floor: bigint | undefined): bigi
 	return floor !== undefined && start !== undefined && start < floor ? start : undefined;
 }
 
+/** Since when an ordered read waits for the keys below `end`, up to the {@link GapWait} before it. */
+interface GapWait {
+	end: bigint;
+	since: Instant;
+}
+
 /** The first group past where `copy` was replaced: 0 for one replaced before any group. */
 function copyEnd(copy: Pick<Copy, "until">): bigint | undefined {
 	if (copy.until === undefined) return undefined;
@@ -682,9 +795,21 @@ class Reader implements ResumeSource {
 	/** The reader's ranges, and the {@link #window} they resolved to. */
 	#resolution?: Resolution;
 	/** The reader's cursor the copies were last bounded at: a lower start asks for a backfill. */
-	#bounded: { start: bigint; end?: bigint };
+	#bounded: ReadCursor;
 	/** The newest group handed out: where a new copy is asked to start. */
 	#newest?: bigint;
+	/**
+	 * The lowest group the reader knows the track to have, one handed out or that arrived on a copy,
+	 * kept past that copy being let go; see {@link #learnFirst}.
+	 */
+	#lowest?: bigint;
+	/** What copies let go of had received past what the reader passed, within a ledger's own cap. */
+	#received?: Ledger;
+	/**
+	 * The rest of the span of the last group handed out in key order, past its start, kept past the
+	 * copy that held it whole being let go; see {@link outsideSpans}.
+	 */
+	#spanned?: Run;
 	/**
 	 * The skipped run from the start of each key run the cursor keeps out of a gap under the serving
 	 * copy's resume point, recorded as the copies declare it, so it outlives the copy and the cache
@@ -731,6 +856,12 @@ class Reader implements ResumeSource {
 	#delivered = new Delivered();
 	/** Runs the serving copy gave up and the reader has yet to report; see {@link #takeDrops}. */
 	#drops = new Queue<DropRun>();
+	/** Conservative hint: true while {@link #drops} may hold a stale drop that a widening could reopen. */
+	#hasStaleDrops = false;
+	/** Bumped when a stale drop enters narrower than {@link #lastGapBudget}. */
+	#staleDropsRev = 0;
+	/** Last clamped budget returned by {@link gapBudget}. */
+	#lastGapBudget?: Budget;
 	/** The route's {@link Skips} revision {@link trySkip} last folded in. */
 	#skipsSeen = 0;
 	/** The cursor and window {@link trySkip} last folded the route's skips in under. */
@@ -745,13 +876,19 @@ class Reader implements ResumeSource {
 	readonly out = new Set<Recover>();
 
 	/**
-	 * What a group moved onto another copy is judged within: this reader's window below its cursor
-	 * cap, not the copy's own subscription, which starts at the switch's boundary. Mirrors the Rust
-	 * `Recover::window`.
+	 * What a group moved onto another copy is judged by: this reader's budget and cursor cap, not the
+	 * cap of the copy it moved off, which stops at the switch's boundary. Mirrors the Rust
+	 * `Recover::cap`.
 	 */
 	readonly within: Within;
 	/** Every group handed out and still open, which ends with the reader. */
 	#open = new Set<GroupConsumer>();
+	/**
+	 * When an ordered read began waiting for the groups below a held one, each step for the keys
+	 * under its `end` past the step before, lowest first; see {@link #clockGaps}. Mirrors the Rust
+	 * `Reader::waits`.
+	 */
+	#waited: GapWait[] = [];
 	/** The soonest deadline a read waits on, armed to wake it then. */
 	#wall?: { at: number; timer: AbortController };
 	/** Records the properties a copy committed, and which source it came from. */
@@ -760,6 +897,10 @@ class Reader implements ResumeSource {
 	#whole?: (key: bigint) => number | undefined;
 	/** Whether the reader is a wire fetch, and whether a change since it registered joined it to the demand; see `hooks.fetches`. */
 	#fetches?: { fetches: boolean; joined: boolean };
+	/** Whether the reader is a session's; see `hooks.serves`. */
+	#session = false;
+	/** Where the reader's live joins started, as the serving copy last knew it, which each copy asked later keeps; see `hooks.joined`. */
+	#joined?: bigint;
 	/** The connection whose subscription this is, which every copy counts in. */
 	readonly #audience?: Audience;
 
@@ -778,10 +919,8 @@ class Reader implements ResumeSource {
 		this.#audience = audience;
 		this.#shell = shell;
 		this.within = {
-			contains: (key) => this.#inWindow(key),
-			openFrom: () => this.#window().openFrom(),
 			budget: () => this.#readerBudget(),
-			end: () => shell.cursor.peek().end,
+			end: () => shell.cursor.peek().cap,
 			changed: [shell.cursor, shell.subscription],
 		};
 		this.#record = record;
@@ -825,6 +964,8 @@ class Reader implements ResumeSource {
 	sync(): void {
 		// A terminal failure leaves the existing copies readable, but no later route can revive them.
 		if (this.#closed || this.failure) return;
+		// Learned before a switch drops the only copy that knows it.
+		this.joined();
 		this.#follow();
 		if (this.#ended) {
 			this.#reroute();
@@ -835,11 +976,14 @@ class Reader implements ResumeSource {
 		this.#generation = route.generation;
 		// What a former route gave up is no verdict on the one that serves now.
 		this.#drops = new Queue();
+		this.#hasStaleDrops = false;
 		const source = route.source;
 		if (!source) return;
 		// The new copy starts at the boundary, so a lower group no replaced copy holds is asked of
 		// its route once a read says which; see #backfillGaps.
 		this.#resumed = true;
+		// Where the reader placed its ranges, before a cap below narrows what the copies say of it.
+		const resolved = this.#window().resolved();
 		// One subscription split at one boundary: the largest group any copy holds, never below one
 		// handed out. The new copy starts there, and each copy it replaces is capped there now, so
 		// it finishes the groups up to it and sends nothing newer.
@@ -888,6 +1032,8 @@ class Reader implements ResumeSource {
 			if (boundary !== undefined) copy.floor = max(copy.floor ?? 0n, boundary);
 			copy.backfill = undefined;
 			copy.fills = undefined;
+			// The copy's own resolution ends at its old cap; the reader's does not.
+			copy.resolved = resolved;
 			this.#update(copy);
 			this.#bound(copy);
 			this.#copies.push(copy);
@@ -982,6 +1128,11 @@ class Reader implements ResumeSource {
 		if (this.out.size === 0 && this.#copies.length === 0) this.route.leave(this);
 	}
 
+	/** The newest group handed out or held by any copy. */
+	get newest(): bigint | undefined {
+		return this.#boundary();
+	}
+
 	/**
 	 * Where a switch splits the subscription: the largest group any copy holds, never below the
 	 * newest handed out. `undefined` while neither exists, when the new copy is asked for the ranges
@@ -1003,6 +1154,11 @@ class Reader implements ResumeSource {
 	 */
 	#cap(copy: Copy, until: bigint): void {
 		if (copy.until === null || (copy.until !== undefined && copy.until <= until)) return;
+		// Its own resolution, which capping its end must not move: from here on the copy resolves the
+		// capped request, which says nothing of where the reader's range lies past the cap.
+		const own = hooks.servingResolved(copy.sub);
+		const kept = copy.resolved ?? [];
+		copy.resolved = own.map((at, index) => kept[index] ?? at);
 		copy.until = until;
 		this.#update(copy);
 		this.#bound(copy);
@@ -1018,8 +1174,9 @@ class Reader implements ResumeSource {
 			(key) => this.#superseded(copy, key) || this.#shell.superseded(key),
 			this.#shell.skipped,
 		);
-		this.#stamp(copy);
 		source.retain();
+		if (this.#session) hooks.serves(copy.sub);
+		else if (this.#joined !== undefined) hooks.joinAt(copy.sub, this.#joined);
 		this.#readWhole(copy);
 		this.#markFetch(copy);
 		this.#bound(copy);
@@ -1050,6 +1207,8 @@ class Reader implements ResumeSource {
 		);
 		void copy.sub.closed.then(async (closed) => {
 			if (closed !== null) {
+				// Not one this reader let go of, which says nothing of its route.
+				if (this.#serving() === copy) this.route.fallBack(copy.source);
 				this.#settleLoss(copy, closed);
 				return;
 			}
@@ -1058,12 +1217,7 @@ class Reader implements ResumeSource {
 			for (;;) {
 				this.sync();
 				if (this.#closed || this.#serving() !== copy || this.#conclude()) return;
-				await new Promise<void>((resolve) => {
-					const dispose = this.changed(() => {
-						dispose();
-						resolve();
-					});
-				});
+				await this.#moved();
 			}
 		});
 		this.#changed.update((n) => n + 1);
@@ -1076,20 +1230,13 @@ class Reader implements ResumeSource {
 	#wire(copy: Pick<Copy, "floor" | "until" | "from" | "resolved"> & { sub?: track.Subscriber }): track.Subscription {
 		const preferences = this.#shell.subscription.peek() ?? track.Subscription.default();
 		const ranges = preferences.ranges ?? [{}];
-		if (copy.sub && copy.from !== undefined && sameSpans(copy.from, ranges)) {
-			// A range keeps its first resolution: the copy re-resolves its clamped wire, so its own
-			// resolution of a capped or floored request would move the endpoints for good.
-			const own = hooks.servingResolved(copy.sub);
-			const kept = copy.resolved ?? [];
-			copy.resolved = ranges.map((_, index) => kept[index] ?? own[index]);
-		} else if (copy.sub) {
-			// Replaced ranges resolve against its cache now, as any subscriber's do.
+		if (copy.from === undefined || !sameSpans(copy.from, ranges)) {
 			copy.from = ranges;
-			copy.resolved = hooks.resolveRanges(copy.sub, { ...preferences, ranges });
-		} else if (copy.from === undefined || !sameSpans(copy.from, ranges)) {
-			// A new copy starts from where the reader's ranges resolved.
-			copy.from = ranges;
-			copy.resolved = this.#window().resolved();
+			// Replaced ranges resolve against its cache now, as any subscriber's do. A new copy starts
+			// from where the reader's ranges resolved.
+			copy.resolved = copy.sub
+				? hooks.resolveRanges(copy.sub, { ...preferences, ranges })
+				: this.#window().resolved();
 		}
 		// A live join placed already, here or where the reader's own request came from, is asked
 		// placed, so the copy starts it there and still expires it under its max.
@@ -1134,12 +1281,16 @@ class Reader implements ResumeSource {
 			const cap = copyEnd(copy);
 			// A failover cap at or below where a range starts empties the copy's range, which then
 			// says nothing of where the reader's own range starts. One at or below where it ends cut
-			// that end short, so it says nothing of where the reader's range ends.
+			// that end short, so it says nothing of where the reader's range ends. A backfill asked from
+			// at or below a range's time start is capped past it, so one answering at or past its cap
+			// still says where the range starts.
 			const resolved = own.map((at, index) => {
 				// A copy asked from above a range's time start says nothing of where it starts: a
 				// backfill asked from below places it; see #backfillGaps.
 				if (!at || raised(ranges[index], copy.floor) !== undefined) return undefined;
-				if (cap !== undefined && at.end !== undefined && at.end <= at.start) return undefined;
+				const time = rangeTime(ranges[index]);
+				const places = copy.fills && time !== undefined && cap !== undefined && time < cap;
+				if (cap !== undefined && !places && at.end !== undefined && at.end <= at.start) return undefined;
 				return cap === undefined || (at.end !== undefined && at.end < cap) ? at : { ...at, end: undefined };
 			});
 			this.#resolve(resolved);
@@ -1153,12 +1304,9 @@ class Reader implements ResumeSource {
 	 */
 	#fresh(ranges: readonly track.Range[]): Resolution {
 		const placed = this.#shell.subscription.peek()?.placed;
-		const joining = (key: bigint): Joining => {
-			const at = placed?.get(Number(key));
-			return at === undefined ? SINCE_ZERO : { at };
-		};
 		const keyed = ranges.map((range, index) => [BigInt(index), range] as const);
-		return { from: ranges, placed, window: Window.keyed(keyed, undefined, UNHELD, joining) };
+		const at = (key: bigint) => placed?.get(Number(key));
+		return { from: ranges, placed, window: Window.keyed(keyed, undefined, UNHELD, at) };
 	}
 
 	/**
@@ -1180,6 +1328,16 @@ class Reader implements ResumeSource {
 	}
 
 	/**
+	 * Whether a start raised from `time` still needs a backfill under `resumed` to place it.
+	 * {@link #backfillGaps} asks by this and {@link #fillOwes} keeps by it, so a backfill is asked
+	 * once and kept until it answers.
+	 */
+	#owesStart(key: bigint, time: bigint, resumed: bigint, delivered: Delivered): boolean {
+		const end = this.#ranges()[Number(key)]?.end;
+		return !delivered.judged(time, min(resumed, (end ?? resumed) + 1n));
+	}
+
+	/**
 	 * Place each unsettled {@link #window} range where a copy resolved it, on its own: one whose
 	 * start still waits leaves the rest placed, so a publisher names their starts. Mirrors the Rust
 	 * `Reader::resolve`.
@@ -1195,7 +1353,7 @@ class Reader implements ResumeSource {
 			if (!at) {
 				// A range the copy left unresolved keeps its time start or live join, which only a copy
 				// can place.
-				const unplaced = (rangeTime(range) ?? 0n) > 0n || liveMillis(range) !== undefined;
+				const unplaced = (rangeTime(range) ?? 0n) > 0n || isLive(range);
 				// Placed as it is: nothing of it waits on a copy.
 				if (!unplaced || isEmpty(range)) placed.push([key, range]);
 				continue;
@@ -1222,6 +1380,60 @@ class Reader implements ResumeSource {
 	/** The widest max age the reader's ranges ask, in milliseconds; see {@link widest}. */
 	widest(): number {
 		return widest(this.#ranges());
+	}
+
+	/** Freshness bound in milliseconds the newest copy holds readers to, falling back to logical track info while pending. */
+	maxAgeBound(): number | undefined {
+		const newest = this.#copies.at(-1);
+		return (newest && hooks.maxAgeBound(newest.sub)) ?? this.#shell.info()?.maxAge?.asMillis();
+	}
+
+	/** The parts of `[start, end)` the serving copy still holds as a received stale run. */
+	staleHeld(start: bigint, end: bigint): Run[] {
+		const serving = this.#serving();
+		return serving ? hooks.staleHeld(serving.sub, start, end) : [];
+	}
+
+	/** Clamped max-age budget for rejudging stale reports against the serving copy's bound. */
+	gapBudget(): Budget {
+		this.sync();
+		const budget = this.#readerBudget().clamped(this.maxAgeBound());
+		this.#lastGapBudget = budget;
+		return budget;
+	}
+
+	/** Whether the serving copy's drop queue holds any stale drop that a widening could reopen. */
+	hasStaleDrops(): boolean {
+		if (!this.#drops.first) this.#hasStaleDrops = false;
+		return this.#hasStaleDrops;
+	}
+
+	/** Bumped if a stale drop narrower than the last gap budget enters the drop queue. */
+	staleDropsRev(): number {
+		return this.#staleDropsRev;
+	}
+
+	/** Reopen stale drops queued on the reader whose judged max age is narrower than `budget`. */
+	rejudgeDrops(budget: Budget): Run[] {
+		if (!this.#drops.first) {
+			this.#hasStaleDrops = false;
+			return [];
+		}
+		if (!this.#hasStaleDrops) return [];
+		let hasStale = false;
+		const reopened: Run[] = [];
+		for (const run of this.#drops) {
+			if (run.maxAge === undefined) continue;
+			for (const [part, within] of budget.runs(run.start, run.end)) {
+				if (within > run.maxAge) insertRun(reopened, part.start, part.end);
+				else hasStale = true;
+			}
+		}
+		this.#hasStaleDrops = hasStale;
+		if (reopened.length === 0) return reopened;
+		this.#drops = new Queue(subtractRuns([...this.#drops], reopened));
+		if (!this.#drops.first) this.#hasStaleDrops = false;
+		return reopened;
 	}
 
 	/** Whether the reader's window names `key`; see {@link #window}. */
@@ -1253,32 +1465,139 @@ class Reader implements ResumeSource {
 	}
 
 	/**
-	 * Whether a fill other than `next`, the copy an ordered read is about to hand out `key` from,
-	 * still owes a group below `key` that `delivered` lacks, the reader's window and cursor name, and
-	 * the reader or a copy has not recorded skipped, as its own ordered read waits for it: one a fill
-	 * of its route has yet to answer, or its received route's live feed owes within the budget. Each
-	 * fill judges its own drops: another route giving a group up says nothing of this one. Arms that
-	 * read's wakeups, which wake this one. Mirrors the Rust `Reader::fill_owes_below`.
+	 * Whether a fill still owes a group below `key` that `delivered` lacks, the reader's window and
+	 * cursor name, and the reader or a copy has not recorded skipped, as its own ordered read waits
+	 * for it: one a fill of its route has yet to answer, or its received route's live feed owes within
+	 * the budget. Each fill judges its own drops: another route giving a group up says nothing of this
+	 * one. Arms that read's wakeups, which wake this one. `next` is the copy an ordered read is about
+	 * to hand out `key` from, judged too if it recovers it from a cache. Mirrors the Rust
+	 * `Reader::fill_owes_below`.
 	 */
 	#fillOwesBelow(next: Copy, key: bigint, delivered: Delivered, cached: boolean): boolean {
 		const floor = delivered.runEnd(0n) ?? 0n;
 		const cursor = this.#shell.cursor.peek();
+		const budget = this.#readerBudget();
+		const stale = (copy: Copy, key: bigint) => hooks.staleAt(copy.sub, key, undefined, this.within).expired();
 		for (const copy of this.#copies) {
 			// A cache recovery bypasses the serving cursor's take, so check its gaps here too.
-			if (!(copy === next ? cached : copy.fills) || !this.#feeds(copy)) continue;
+			if (!(copy.fills || (cached && copy === next)) || !this.#feeds(copy)) continue;
 			const start = max(floor, copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n));
 			const end = min(min(key, copyEnd(copy) ?? key), cursor.end ?? key);
-			if (start >= end) continue;
-			const skipped = this.skippedIn(start, end);
-			for (const run of this.#window().runs(start, end)) {
-				for (const gap of delivered.gaps(run.start, run.end)) {
-					for (const open of runGaps(skipped, gap.start, gap.end)) {
-						if (hooks.owes(copy.sub, open.start, open.end)) return true;
-					}
-				}
-			}
+			// Every run is probed, since that asks its fill: the answers come together, not a round trip each.
+			const owed = this.#owedIn(start, end, delivered)
+				.flatMap((open) => budget.runs(open.start, open.end))
+				.filter(([run]) => !stale(copy, run.end - 1n) && hooks.owes(copy.sub, run.start, run.end));
+			if (owed.length > 0) return true;
 		}
 		return false;
+	}
+
+	/**
+	 * The keys of `[start, end)` within the window that `delivered` lacks, where a group may still
+	 * start: neither recorded skipped by the reader or a copy, nor inside the span of a group a copy
+	 * holds whole. Mirrors the Rust `Reader::open_in`.
+	 */
+	#openIn(start: bigint, end: bigint, delivered: Delivered): Run[] {
+		if (start >= end) return [];
+		const skipped = this.skippedIn(start, end);
+		return this.#window()
+			.runs(start, end)
+			.flatMap((run) => [...delivered.gaps(run.start, run.end)])
+			.flatMap((gap) => runGaps(skipped, gap.start, gap.end))
+			.flatMap((open) => this.outsideSpans(open.start, open.end));
+	}
+
+	/**
+	 * Start the wait for every key below `key`, which an ordered read is about to hold back, that no
+	 * lower group already started it for: from when a successor first arrived on any copy still held. It
+	 * outlives those copies, so the routes a reader is switched through share one budget for a gap
+	 * rather than each starting its own. Mirrors the Rust `Reader::clock_gaps`.
+	 */
+	#clockGaps(key: bigint): void {
+		const last = this.#waited.at(-1);
+		if (key === 0n || (last && key <= last.end)) return;
+		let since = now();
+		for (const copy of this.#copies) {
+			const at = hooks.supersededAt(copy.sub, key - 1n, this.within);
+			if (at && since.since(at).asNanos() > 0) since = at;
+		}
+		// Past the bound the newest step grows, on the later clock, so no key waits short.
+		if (last && this.#waited.length >= MAX_RUNS) {
+			this.#waited.pop();
+			if (last.since.since(since).asNanos() > 0) since = last.since;
+		}
+		this.#waited.push({ end: key, since });
+	}
+
+	/**
+	 * {@link #openIn}, less the keys the reader waited its whole budget for, whichever routes it waited
+	 * on. Arms a wakeup for when the next one runs out. Mirrors the Rust `Reader::owed_in`.
+	 */
+	#owedIn(start: bigint, end: bigint, delivered: Delivered): Run[] {
+		const open = this.#openIn(start, end, delivered);
+		if (this.#waited.length === 0 || open.length === 0) return open;
+		const budget = this.#readerBudget();
+		const owed: Run[] = [];
+		for (const gap of open) {
+			for (const [run, wait] of budget.runs(gap.start, gap.end)) {
+				let from = run.start;
+				for (const { end, since } of this.#waited) {
+					if (from >= run.end) break;
+					if (end <= from) continue;
+					const to = min(end, run.end);
+					if (!this.#passed(since, wait)) insertRun(owed, from, to);
+					from = to;
+				}
+				if (from < run.end) insertRun(owed, from, run.end);
+			}
+		}
+		return owed;
+	}
+
+	/** Whether the reader lacks a key of `[start, end)` and waited its whole budget for each it lacks. */
+	#waitedOut(start: bigint, end: bigint, delivered: Delivered): boolean {
+		return (
+			this.#waited.length > 0 &&
+			this.#openIn(start, end, delivered).length > 0 &&
+			this.#owedIn(start, end, delivered).length === 0
+		);
+	}
+
+	/**
+	 * The runs of `[start, end)` outside the span of every group held whole, where one may still
+	 * start. Mirrors the Rust `Reader::outside_spans`.
+	 */
+	outsideSpans(start: bigint, end: bigint): Run[] {
+		let open = runGaps(this.#spanned ? [this.#spanned] : [], start, end);
+		for (const copy of this.#copies) open = open.flatMap((run) => hooks.outsideSpans(copy.sub, run.start, run.end));
+		return open;
+	}
+
+	/**
+	 * Whether the newest copy died, with no route replacing it yet, while the reader is still owed a
+	 * group below `key`, which copy `next` offers, within its budget: the route replacing it is asked
+	 * for that group, so an ordered read waits for the switch rather than pass it. Judged on the dead
+	 * copy and on the one offering `key`, since the dead one may hold nothing newer. Arms the wakeup
+	 * for when the budget gives the group up. Mirrors the Rust `Reader::died_owing_below`.
+	 */
+	#diedOwingBelow(next: Copy, key: bigint, delivered: Delivered): boolean {
+		const last = this.#copies.at(-1);
+		if (!last || last.replaced || !copyFailed(last) || this.#unreplaced) return false;
+		const cursor = this.#shell.cursor.peek();
+		const start = max(delivered.runEnd(0n) ?? 0n, cursor.start);
+		const open = this.#owedIn(start, min(key, cursor.end ?? key), delivered);
+		if (open.length === 0) return false;
+		const budget = this.#readerBudget();
+		const stale = (copy: Copy, key: bigint) => hooks.staleAt(copy.sub, key, undefined, this.within).expired();
+		// By its newest key, since an older one may be past the budget alone.
+		return open
+			.flatMap((gap) => budget.runs(gap.start, gap.end))
+			.some(([run]) => !stale(last, run.end - 1n) && (next === last || !stale(next, run.end - 1n)));
+	}
+
+	/** Whether no later route replaces the newest copy: the track failed, or its front let go. */
+	get #unreplaced(): boolean {
+		return this.failure !== undefined || this.route.concluded || this.route.refusal !== undefined;
 	}
 
 	#update(copy: Copy, reopen = false): void {
@@ -1295,7 +1614,6 @@ class Reader implements ResumeSource {
 			// the old one. Mirrors the Rust `Copy::ask_whole`.
 			if (this.#shell.retuned()) copy.sub.update(wire);
 			else hooks.restateSubscriber(copy.sub, wire);
-			this.#stamp(copy);
 		} else {
 			// Its ranges stay as resolved when it closed, but the groups it still holds are picked in
 			// the reader's Group Order: each takes the reader's policy, which keeps where it resolved.
@@ -1313,16 +1631,6 @@ class Reader implements ResumeSource {
 			}
 			if (add.length > 0) hooks.editSubscriber(copy.sub, { retire: [], add, placed });
 		}
-	}
-
-	/**
-	 * Note each live join `copy` is asked for as the reader added it, so an answer the copy recorded
-	 * since places it, even one recorded before this subscription. The copy keys its ranges by
-	 * position, as the reader's are ordered. Mirrors the Rust `Copy::stamp`.
-	 */
-	#stamp(copy: Copy): void {
-		const since = this.#shell.since().map((tick, index) => [BigInt(index), tick] as const);
-		hooks.stampSubscriber(copy.sub, since);
 	}
 
 	/**
@@ -1372,7 +1680,7 @@ class Reader implements ResumeSource {
 		const cursor = this.#shell.cursor.peek();
 		const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
 		const replaced = copyEnd(copy);
-		const end = replaced === undefined ? cursor.end : min(cursor.end ?? replaced, replaced);
+		const end = replaced === undefined ? cursor.cap : min(cursor.cap ?? replaced, replaced);
 		copy.sub.withRange({
 			start: { included: start },
 			end: end === undefined ? undefined : { excluded: end },
@@ -1417,6 +1725,8 @@ class Reader implements ResumeSource {
 			widened.done = undefined;
 			widened.fills = true;
 			if (raised) widened.backfill = true;
+			// Its own resolution ends at its earlier cap; the reader's does not.
+			widened.resolved = this.#window().resolved();
 			this.#update(widened);
 			this.#bound(widened);
 			this.wake();
@@ -1468,8 +1778,9 @@ class Reader implements ResumeSource {
 			// backfill places it whatever they wait on, and a later ask finds it.
 			if (resumed === undefined) return;
 			let start: bigint | undefined;
-			for (const time of raisedAt.values()) {
-				if (!delivered.judged(time, resumed)) start = start === undefined ? time : min(start, time);
+			for (const [key, time] of raisedAt) {
+				if (this.#owesStart(key, time, resumed, delivered))
+					start = start === undefined ? time : min(start, time);
 			}
 			if (start !== undefined) this.#backfill(start, resumed, true);
 			return;
@@ -1485,7 +1796,7 @@ class Reader implements ResumeSource {
 		const placed: (Resolved | undefined)[] = [];
 		const ranges = this.#ranges();
 		for (const [key, time] of raisedAt) {
-			if (resumed !== undefined && !delivered.judged(time, resumed)) {
+			if (resumed !== undefined && this.#owesStart(key, time, resumed, delivered)) {
 				owed.push(time);
 				continue;
 			}
@@ -1513,7 +1824,12 @@ class Reader implements ResumeSource {
 		let start: bigint | undefined;
 		// Copies an earlier walk left keys to, whose set this walk's keys may now leave unsorted.
 		const merged = new Set<Copy>();
-		for (const gap of delivered.gaps(max(floor, cursor), resumed)) {
+		const from = max(floor, cursor);
+		const open =
+			from < resumed
+				? [...delivered.gaps(from, resumed)].flatMap((gap) => this.outsideSpans(gap.start, gap.end))
+				: [];
+		for (const gap of open) {
 			let key = gap.start;
 			for (; key < gap.end; key++) {
 				const copy = drains(key);
@@ -1537,10 +1853,10 @@ class Reader implements ResumeSource {
 		for (const time of owed) start = start === undefined ? time : min(start, time);
 		if (start === undefined) return;
 		// The group holding a time start at or past where it is asked from may lie under it.
-		const from = start;
+		const asked = start;
 		const raised = this.#ranges().some((range) => {
 			const time = rangeTime(range);
-			return time !== undefined && from <= time && time < resumed;
+			return time !== undefined && asked <= time && time < resumed;
 		});
 		this.#backfill(start, resumed, raised);
 	}
@@ -1554,6 +1870,22 @@ class Reader implements ResumeSource {
 	copyOn(source: Source): Copy | undefined {
 		return this.#copies.findLast(
 			(copy) => copy.source.from.closed === source.from.closed && copy.sub.closed.peek() === undefined,
+		);
+	}
+
+	/** Whether the track ended, with maybe groups still read. */
+	get ended(): boolean {
+		return this.#ended !== undefined;
+	}
+
+	/**
+	 * Whether the reader may still read a copy of `source`, one that ran out cleanly included, or
+	 * reads on past the end that one gave the track.
+	 */
+	reads(source: Source): boolean {
+		if (this.#ended) return this.out.size > 0;
+		return this.#copies.some(
+			(copy) => copy.source.from.closed === source.from.closed && !(copy.sub.closed.peek() instanceof Error),
 		);
 	}
 
@@ -1587,6 +1919,25 @@ class Reader implements ResumeSource {
 			if (group) return this.#handOut(copy, group);
 		}
 		return undefined;
+	}
+
+	/**
+	 * The newest copy other than `except` whose track holds group `key` reset short, with a fresh
+	 * reader of it: it still delivers the frames that arrived before the reset, from `index`.
+	 */
+	reset(key: bigint, index: number, except?: Copy): { copy: Copy; group: GroupConsumer } | undefined {
+		const copies = [...this.#copies, ...this.#rerouted];
+		for (let at = copies.length - 1; at >= 0; at--) {
+			const copy = copies[at];
+			const group = copy === except ? undefined : hooks.resetGroup(copy.sub, key, index);
+			if (group) return { copy, group };
+		}
+		return undefined;
+	}
+
+	resetGroup(key: bigint, index: number): GroupConsumer | undefined {
+		const reset = this.reset(key, index);
+		return reset && this.#handOut(reset.copy, reset.group);
 	}
 
 	// A frame's moq-timestamp Object ID follows from the group's content alone, so any copy that
@@ -1727,15 +2078,32 @@ class Reader implements ResumeSource {
 			if (!next) break;
 			// An ordered hand-out passes every key below it: a group a copy was left to drain there, or
 			// the candidate itself, that it no longer drains is asked of the serving route first.
+			let waitedOut = false;
 			if (ordered && first.key !== undefined) {
 				const resumed = this.#resumed;
 				this.#rescanDrains(delivered, first.key);
 				if (this.#resumed && !resumed && this.#window().floor() !== undefined) {
 					return this.tryGroup(ordered, delivered, dispositions, admit);
 				}
+				const floor = delivered.runEnd(0n) ?? 0n;
+				this.#waited = this.#waited.filter(({ end }) => end > floor);
+				if (first.key > floor && this.#copies.some((copy) => copy.fills || copyFailed(copy)))
+					this.#clockGaps(first.key);
+				if (this.#diedOwingBelow(next, first.key, delivered)) {
+					const generation = this.route.generation;
+					this.#settleDead();
+					// The dead copy's route asks itself again, or a copy it replaced serves again.
+					if (this.route.generation !== generation) {
+						return this.tryGroup(ordered, delivered, dispositions, admit);
+					}
+					if (!this.#unreplaced) return { kind: "idle" };
+				}
 				// The fill's answer, its track giving the group up, or the budget wakes the read.
 				if (this.#fillOwesBelow(next, first.key, delivered, first.backup !== undefined))
 					return { kind: "idle" };
+				// The serving copy ends the wait for a hole in its own feed itself, which reports it.
+				waitedOut =
+					(next !== this.#serving() || copyFailed(next)) && this.#waitedOut(floor, first.key, delivered);
 			}
 			if (first.backup && first.key !== undefined) {
 				const group = hooks.cachedGroup(first.backup.sub, first.key);
@@ -1747,7 +2115,10 @@ class Reader implements ResumeSource {
 			// #first already excluded keys at or above admit. A headless candidate
 			// may be discarded during the take, but nothing above it was cleared.
 			const limit = ordered && first.key !== undefined ? first.key + 1n : admit;
-			const recv = this.#take(next, ordered, dispositions, limit);
+			// A fill owes the reader nothing below the group, whatever else it asked and still waits on, nor
+			// does any copy once the reader waited its budget out for those keys on the routes before it.
+			const settled = ordered && (next.fills || waitedOut) ? first.key : undefined;
+			const recv = this.#take(next, ordered, delivered, dispositions, limit, settled);
 			if (recv.kind === "drop") {
 				const [dropped] = this.#takeDrops(delivered);
 				if (dropped) return dropped;
@@ -1769,11 +2140,7 @@ class Reader implements ResumeSource {
 			if (ordered) {
 				// A capped take can discard its last headless group and then end or fail.
 				// Reselect after progress before another copy can pass the gap.
-				if (
-					hooks.peekGroup(next.sub, true, this.#newest === undefined ? undefined : this.#newest + 1n) !==
-					first.key
-				)
-					continue;
+				if (hooks.peekGroup(next.sub, true, this.#orderedFloor(true, delivered)) !== first.key) continue;
 				if (recv.kind === "idle") return recv;
 			}
 			break;
@@ -1787,7 +2154,7 @@ class Reader implements ResumeSource {
 			const copy = this.#copies[index];
 			if (!this.#feeds(copy) || owing.includes(copy)) continue;
 			for (;;) {
-				const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+				const newest = this.#orderedFloor(ordered, delivered);
 				// Its group stays there until placed, but how it ran out is still judged below. It got
 				// a group, so its route did not refuse the track.
 				const peeked = this.#mayWait(copy) ? hooks.peekGroup(copy.sub, ordered, newest) : undefined;
@@ -1796,7 +2163,7 @@ class Reader implements ResumeSource {
 					held.add(copy);
 					break;
 				}
-				const recv = this.#take(copy, ordered, dispositions, admit);
+				const recv = this.#take(copy, ordered, delivered, dispositions, admit);
 				if (recv.kind === "drop") {
 					const [dropped] = this.#takeDrops(delivered);
 					if (dropped) return dropped;
@@ -1839,6 +2206,8 @@ class Reader implements ResumeSource {
 				break;
 			}
 		}
+		// A copy placing a range this pass takes back what it offered before: read that first.
+		if (this.#reopenFolded(delivered)) return this.tryGroup(ordered, delivered, dispositions, admit);
 		const resumed = this.#resumed;
 		// Nothing to hand out, so a group a copy was left to drain and no longer drains is asked of
 		// the serving route now, as a cursor asks a fill only once it holds nothing to read: a
@@ -1889,7 +2258,7 @@ class Reader implements ResumeSource {
 		if (!serving) return false;
 		// The reader's own window, as its copies placed it: the subscriber's leaves its anchors to them.
 		const window = this.#window();
-		delivered.reopen(window);
+		this.#reopenFolded(delivered);
 		const end = window.end();
 		if (end === undefined || window.pending) return false;
 		const gaps = window.runs(window.floor() ?? 0n, end).flatMap((run) => [...delivered.gaps(run.start, run.end)]);
@@ -2012,6 +2381,10 @@ class Reader implements ResumeSource {
 	 * deliver. Only the serving copy's verdicts count; a copy it replaced may still deliver what
 	 * is under its bound, so a run there waits until that copy no longer feeds. Mirrors the
 	 * Rust `Reader::poll_drop`.
+	 *
+	 * With `drain.passing`, an ordered read is about to pass every key below it, so each one that a
+	 * route change left owed comes back too: no copy delivers one afterwards; see {@link #lostBelow}.
+	 * Mirrors the Rust `Reader::take_drops_below`.
 	 */
 	#takeDrops(delivered: Delivered, drain?: { passing?: bigint }): (Recv & { kind: "drop" })[] {
 		if (this.#closed) return [];
@@ -2067,7 +2440,67 @@ class Reader implements ResumeSource {
 				break;
 			}
 		}
+		if (passing === undefined) return taken;
+		const told: Run[] = [];
+		for (const run of taken) insertRun(told, run.start, run.end);
+		for (const lost of this.#lostBelow(passing, delivered)) {
+			for (const run of runGaps(told, lost.start, lost.end)) {
+				const last = this.#copies.at(-1);
+				const stale =
+					this.#waitedOut(run.end - 1n, run.end, delivered) ||
+					(last && hooks.staleAt(last.sub, run.end - 1n, undefined, this.within).expired());
+				taken.push({ kind: "drop", ...run, reason: stale ? "old" : "drop" });
+			}
+		}
 		return taken;
+	}
+
+	/**
+	 * The keys below `below` a route change left owed that `delivered` lacks: those under where the
+	 * serving copy resumed, which only a backfill or a replaced copy delivers, and every one while no
+	 * route replaced a dead copy. However the read stopped waiting for one, by its budget, a refusal,
+	 * or a failure, passing it is a gap. So is a group any copy received once there were several: the
+	 * one handed out may come from another copy than the serving one, which has yet to judge what
+	 * lies below. A reader following one live route has none: its copy judges what it passes. Mirrors
+	 * the Rust `Reader::lost_below`, whose serving copy judges those keys as it offers its next group.
+	 */
+	#lostBelow(below: bigint, delivered: Delivered): Run[] {
+		const last = this.#copies.at(-1);
+		if (!last) return [];
+		const start = max(delivered.runEnd(0n) ?? 0n, this.#shell.cursor.peek().start);
+		if (start >= below) return [];
+		const lost = this.#copies.length > 1 || this.#received ? this.arrivedIn(start, below) : [];
+		const end = copyFailed(last) ? below : min(last.floor ?? 0n, below);
+		if (start < end) {
+			// The track may just start above the keys below: none is lost under the first group the
+			// reader knows of, one handed out, one that arrived, even if cut since, or where a live join
+			// was placed.
+			const first = this.#learnFirst();
+			const joined = this.#joinPlaced();
+			const from = first === undefined || joined === undefined ? (first ?? joined ?? end) : min(first, joined);
+			if (from < end) insertRun(lost, max(start, from), end);
+		}
+		return lost.flatMap((run) => this.#openIn(run.start, run.end, delivered));
+	}
+
+	/** Fold what the copies received into {@link #lowest}, and return it. Mirrors the Rust `Reader::learn_first`. */
+	#learnFirst(): bigint | undefined {
+		for (const copy of this.#copies) {
+			const arrived = hooks.firstArrived(copy.sub);
+			if (arrived !== undefined) this.#lowest = min(this.#lowest ?? arrived, arrived);
+		}
+		return this.#lowest;
+	}
+
+	/** The lowest group a live join of the reader was placed at. Mirrors the Rust `Reader::joined`. */
+	#joinPlaced(): bigint | undefined {
+		const ranges = this.#ranges();
+		let joined: bigint | undefined;
+		for (const [index, at] of this.#window().resolved().entries()) {
+			const range = ranges[index];
+			if (at?.floored && range && isLive(range)) joined = min(joined ?? at.start, at.start);
+		}
+		return joined;
 	}
 
 	// The groups a copy other than `serving` may still deliver, whose drops wait on it.
@@ -2165,7 +2598,10 @@ class Reader implements ResumeSource {
 		const runs: DropRun[] = [];
 		for (let dropped = hooks.tryDrop(serving.sub, true); dropped; dropped = hooks.tryDrop(serving.sub, true)) {
 			const run = this.#dropRun(serving, dropped);
-			if (run) runs.push(run);
+			if (run) {
+				this.#noteStaleDrop(run);
+				runs.push(run);
+			}
 		}
 		if (!runs.length) return;
 		runs.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
@@ -2175,7 +2611,32 @@ class Reader implements ResumeSource {
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.
 	#queueDrop(serving: Copy, dropped: Recv & { kind: "drop" }): void {
 		const run = this.#dropRun(serving, dropped);
-		if (run) this.#drops = new Queue(insertDrops([...this.#drops], [run]));
+		if (!run) return;
+		this.#noteStaleDrop(run);
+		this.#drops = new Queue(insertDrops([...this.#drops], [run]));
+	}
+
+	#noteStaleDrop(run: DropRun): void {
+		if (run.maxAge === undefined) return;
+		this.#hasStaleDrops = true;
+		const last = this.#lastGapBudget;
+		if (!last) return;
+		for (const [, within] of last.runs(run.start, run.end)) {
+			if (within > run.maxAge) {
+				this.#staleDropsRev++;
+				return;
+			}
+		}
+	}
+
+	// The lowest key copies may still read or fill for an ordered read: never below the newest
+	// group handed out nor below any prefix of returned gaps already settled in `delivered`.
+	#orderedFloor(ordered: boolean, delivered: Delivered): bigint | undefined {
+		const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+		if (!ordered) return newest;
+		const floor = delivered.runEnd(0n);
+		if (floor === undefined) return newest;
+		return newest === undefined ? floor : max(newest, floor);
 	}
 
 	// The run to queue for one the serving copy gave up, if it says anything of the track.
@@ -2193,8 +2654,16 @@ class Reader implements ResumeSource {
 	// Take `copy`'s next group past the newest handed out. Under `dispositions`, the serving copy
 	// returns first what its budget skips on the way, which is queued, so a publisher hears of it
 	// before the group, as from a direct reader; only the serving copy's verdicts count.
-	#take(copy: Copy, ordered: boolean, dispositions: boolean, admit?: bigint): Recv {
-		const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+	// With `settled`, the copy owes the reader nothing below that key.
+	#take(
+		copy: Copy,
+		ordered: boolean,
+		delivered: Delivered,
+		dispositions: boolean,
+		admit?: bigint,
+		settled?: bigint,
+	): Recv {
+		const newest = settled ?? this.#orderedFloor(ordered, delivered);
 		if (ordered && copy === this.#serving()) this.#collectDrops(copy);
 		const serving = dispositions ? this.#serving() : undefined;
 		const recv = take(copy, ordered, newest, copy === serving && "budget", admit);
@@ -2266,7 +2735,8 @@ class Reader implements ResumeSource {
 	#mayDrain(copy: Copy, key: bigint, cursor: bigint, taking: ((key: bigint) => boolean) | undefined): boolean {
 		return (
 			copy.replaced &&
-			this.#feeds(copy) &&
+			copy.done === undefined &&
+			(hooks.keeps(copy.sub, key) || !this.#lapsed(copy, this.#budget())) &&
 			(copy.backfill ? cursor : max(cursor, copy.floor ?? 0n)) <= key &&
 			key < (copyEnd(copy) ?? UNBOUNDED) &&
 			taking?.(key) === true &&
@@ -2280,7 +2750,22 @@ class Reader implements ResumeSource {
 	// since a drain or a backfill's ask started it (see {@link Copy.since}). Each group a switch's
 	// copy offers is judged on its own; see {@link #superseded}.
 	#feeds(copy: Copy): boolean {
-		return copy.done === undefined && !this.#lapsed(copy, this.#budget());
+		return copy.done === undefined && !this.#isSpent(copy, this.#budget());
+	}
+
+	// Whether `copy` lapsed with nothing left the reader's budget never gives up: a group since its
+	// live joins started, with something to read. Mirrors the Rust `Copy::is_spent`.
+	#isSpent(copy: Copy, within: number): boolean {
+		return this.#lapsed(copy, within) && this.#newestKept(copy) === undefined;
+	}
+
+	// The newest group below `cap` the reader still lacks on `copy` and its budget never gives up; see
+	// `hooks.newestKept`.
+	#newestKept(copy: Copy, cap?: bigint): bigint | undefined {
+		const cursor = this.#shell.cursor.peek();
+		const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
+		const end = copyEnd(copy);
+		return hooks.newestKept(copy.sub, start, end === undefined ? cap : min(end, cap ?? end), this.#delivered);
 	}
 
 	// `copy` gave up `key`, a group outside the reader's window, for good: a widened window asks
@@ -2302,15 +2787,12 @@ class Reader implements ResumeSource {
 		let first: { copy: Copy; key: bigint } | undefined;
 		const owing: Copy[] = [];
 		const floor = ordered ? (delivered.runEnd(0n) ?? 0n) : 0n;
+		const nextFloor = this.#orderedFloor(ordered, delivered);
 		const ascending = ordered || rangesPolicy(this.#shell.subscription.peek()?.ranges ?? []).order === "ascending";
 		for (const copy of this.#copies) {
 			if (!this.#feeds(copy)) continue;
 			for (;;) {
-				const key = hooks.peekGroup(
-					copy.sub,
-					ordered,
-					this.#newest === undefined ? undefined : this.#newest + 1n,
-				);
+				const key = hooks.peekGroup(copy.sub, ordered, nextFloor);
 				// At or past `admit`, it stays next, unjudged.
 				if (key === undefined || this.#waits(copy, key) || (admit !== undefined && key >= admit)) break;
 				const deliverable = this.#deliverable(copy, key, delivered, ordered);
@@ -2325,13 +2807,7 @@ class Reader implements ResumeSource {
 					owing.push(copy);
 					break;
 				}
-				const recv = take(
-					copy,
-					ordered,
-					this.#newest === undefined ? undefined : this.#newest + 1n,
-					false,
-					ordered ? key + 1n : undefined,
-				);
+				const recv = take(copy, ordered, nextFloor, false, ordered ? key + 1n : undefined);
 				if (recv.kind !== "group") break;
 				if (deliverable) this.#skip(copy, recv.group.start);
 				recv.group.close();
@@ -2410,10 +2886,11 @@ class Reader implements ResumeSource {
 						!(copy.sub.closed.peek() instanceof Error),
 				);
 			if (end && settled && finalKey(end) <= owed) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
+			if (serving && route.fallBack(serving.source)) return { kind: "idle" };
 			if (serving && this.#revert(serving, ended)) return { kind: "idle" };
 			// A refusal from a route that still serves is the track's answer, and a name its source
 			// has no track of is that here too.
-			if (!routeFailed(ended)) {
+			if (!serving || !sourceFailed(ended, serving.source)) {
 				if (serving && hooks.trackAbsent(serving.sub)) return this.#absent(ended);
 				return this.#fail(ended);
 			}
@@ -2423,9 +2900,9 @@ class Reader implements ResumeSource {
 			// route, not the track: the read waits for the next route, since asking the same one
 			// again could only replace the withdrawal's cause with a refusal, and that route's
 			// news follows on the same session. A local broadcast's word is the track's verdict.
-			// Otherwise one that delivered nothing is the route refusing the track, and one that
-			// did is subscribed afresh. A concluded route has no front left to move it, so its
-			// loss ends the read.
+			// Otherwise one that delivered nothing, or nothing past the copies that failed before it,
+			// is the route refusing the track, and any other is subscribed afresh. A concluded route
+			// has no front left to move it, so its loss ends the read.
 			if (serving && route.source === serving.source && !closing(ended)) {
 				if (this.#strands(serving, ended)) {
 					route.strand(serving.source, serving.delivered ?? false);
@@ -2436,6 +2913,10 @@ class Reader implements ResumeSource {
 					return this.#fail(ended);
 				}
 				if (this.lost(serving, ended)) return this.#fail(ended);
+				if (!route.progressed(hooks.written(serving.sub))) {
+					route.refuse(ended);
+					return this.#fail(ended);
+				}
 				route.resubscribe();
 			}
 		}
@@ -2447,6 +2928,19 @@ class Reader implements ResumeSource {
 			if (ended instanceof Error) return this.#fail(ended);
 		}
 		return { kind: "idle" };
+	}
+
+	/**
+	 * Judge what the newest copy failing makes of the track while a group it held is held back, as the
+	 * read that runs it out would: its route may be asked again, a copy it replaced may serve again,
+	 * or the track may end.
+	 */
+	#settleDead(): void {
+		const serving = this.#serving();
+		if (!serving) return;
+		// It got a group, so its route did not refuse the track.
+		if (hooks.latestKey(serving.sub) !== undefined) this.deliver(serving);
+		this.#end((copy) => copy.sub.closed.peek());
 	}
 
 	/**
@@ -2496,9 +2990,26 @@ class Reader implements ResumeSource {
 		if (closed instanceof Error) this.#settleLoss(copy, closed);
 	}
 
+	/**
+	 * Subscribe afresh once the serving `copy` failed while a read of one of its groups may be all
+	 * that polls. Whether it did: a copy that made no progress is not asked again, and ending the
+	 * track is left to the cursor, which may still hold groups to hand out.
+	 */
+	again(copy: Copy): boolean {
+		const route = this.route;
+		if (!copy.source.carried || this.#serving() !== copy || hooks.latestKey(copy.sub) === undefined) return false;
+		if (route.fallBack(copy.source)) return true;
+		if (!route.progressed(hooks.written(copy.sub))) return false;
+		route.resubscribe();
+		return true;
+	}
+
 	#settleLoss(copy: Copy, failed: Error): void {
-		// Use the cursor's verdict, including a settled end or a prior refusal.
-		if (this.#serving() === copy && this.lost(copy, failed)) this.#end(() => failed);
+		// Use the cursor's verdict, including a settled end or a prior refusal. A local producer's
+		// Dropped is terminal even though `retry(Dropped)` returns `Retry.Same`.
+		if (this.#serving() === copy && (localDropped(failed, copy.source) || this.lost(copy, failed))) {
+			this.#end(() => failed);
+		}
 	}
 
 	/**
@@ -2510,6 +3021,7 @@ class Reader implements ResumeSource {
 	lost(copy: Copy, failed: Error): boolean {
 		const route = this.route;
 		if (!copy.delivered || route.source !== copy.source || copy.generation !== route.generation) return false;
+		if (route.deferred) return false;
 		if (!routeFailed(failed) || closing(failed)) return false;
 		if (unroutable(failed)) return route.concluded || !strands(failed, copy.source);
 		return !copy.source.carried;
@@ -2657,8 +3169,8 @@ class Reader implements ResumeSource {
 		// One whose wire names every start waits for it to, however long that takes.
 		const wait = hooks.provenTrack(copy.sub) ? undefined : grace(Duration.millis(budget));
 		// A stale cap ends the wait for gaps. Late arrivals can still age one another.
-		if (copy.done === undefined && end !== undefined && !this.#lapsed(copy, budget)) {
-			const expired = this.#expired(copy, end, budget);
+		if (copy.done === undefined && end !== undefined && !this.#isSpent(copy, budget)) {
+			const expired = this.#lapsed(copy, budget) || this.#expired(copy, end, budget);
 			const cursor = this.#shell.cursor.peek();
 			if (!expired) {
 				// From where it was asked to start, or else from what it first got. A backfill owes what
@@ -2677,6 +3189,10 @@ class Reader implements ResumeSource {
 				if (owes === "keep") return "keep";
 			}
 			if (hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered, expired)) return "keep";
+			// The last group under the cap has no successor here, so the serving copy judges it. One the
+			// local cap keeps out ends the wait, as above.
+			const last = expired ? this.#newestKept(copy, cursor.end) : undefined;
+			if (last !== undefined && !this.#superseded(copy, last)) return "keep";
 		}
 		// Until the serving copy holds a group, a failure of it serves this one again; see #revert.
 		// Only after a group still to land is waited for, so a clean end of the serving copy
@@ -2708,11 +3224,17 @@ class Reader implements ResumeSource {
 		const serving = this.#copies.at(-1);
 		const resumed = serving && !serving.replaced ? resumePoint(serving) : undefined;
 		const until = min(end, resumed ?? 0n);
-		// Placement is owed even when the live feed starts above the whole backfill
-		// and the fold hid every gap. Mirrors Copy::places_folded.
-		if (copy.backfill && copy.floor !== undefined && copy.sub.closed.peek() === undefined) {
-			for (const time of this.#raised().values()) {
-				if (copy.floor <= time && delivered.hasUnjudged(time, until)) return "wait";
+		// Placement is owed even when no group can land on the live feed, which may start above the
+		// whole backfill, or be left of a range read or skipped whole. A closed copy places nothing
+		// more.
+		if (
+			copy.backfill &&
+			copy.floor !== undefined &&
+			resumed !== undefined &&
+			copy.sub.closed.peek() === undefined
+		) {
+			for (const [key, time] of this.#raised()) {
+				if (copy.floor <= time && this.#owesStart(key, time, resumed, delivered)) return "wait";
 			}
 		}
 		if (start >= until) return undefined;
@@ -2746,7 +3268,7 @@ class Reader implements ResumeSource {
 	#backs(copy: Copy, lands: boolean, wait: Duration | undefined): boolean {
 		for (const recover of this.out) {
 			const key = recover.key;
-			if (hooks.holdsGroup(copy.sub, key)) return true;
+			if (hooks.holdsGroup(copy.sub, key) || hooks.hasReset(copy.sub, key, recover.index)) return true;
 			// A group at or past where it was asked to start may land even before its first
 			// arrival; without a floor, only what follows its first arrival can.
 			const asked = copy.floor !== undefined && (copy.backfill || copy.floor <= key);
@@ -2798,13 +3320,13 @@ class Reader implements ResumeSource {
 	}
 
 	/**
-	 * The groups the reader's ranges resolve to and the cap its cursor stops at, undefined while a
-	 * live join waits on a first group. Mirrors the Rust `Recover::window`.
+	 * The groups the reader's ranges resolve to and the local cap it is judged below, undefined while a
+	 * live join waits on a first group.
 	 */
 	coverage(): Coverage {
 		const window = this.#window();
 		if (window.pending) return undefined;
-		return { runs: window.runs(), cap: this.#shell.cursor.peek().end };
+		return { runs: window.runs(), cap: this.#shell.cursor.peek().cap };
 	}
 
 	/**
@@ -2812,7 +3334,7 @@ class Reader implements ResumeSource {
 	 * replaced `copy` and it has no eligible successor under its bound: the reader's next group past
 	 * it is then the serving copy's, which `copy` never gets, so nothing there ages it out. One past
 	 * it on `copy` is its successor, which `copy`'s own reads judge it by, as one track's would.
-	 * Judged within the reader's window and cap, under its budget for `key`, or `within`
+	 * Judged below the reader's cap, under its budget for `key`, or `within`
 	 * milliseconds when given. A backfill is judged by {@link #lapsed} alone: it fills groups under
 	 * the serving copy's resume point, which that copy's groups would judge stale before they land.
 	 * Mirrors the Rust `Copy::superseded`.
@@ -2820,7 +3342,8 @@ class Reader implements ResumeSource {
 	#superseded(copy: Copy, key: bigint, within?: number): boolean {
 		if (!copy.replaced || copy.fills) return false;
 		if (hooks.hasSuccessor(copy.sub, key, copyEnd(copy) ?? UNBOUNDED)) return false;
-		return this.#staleOnServing(copy, key, within);
+		// One the budget never gives up falls behind the track's max age alone.
+		return this.#staleOnServing(copy, key, hooks.keeps(copy.sub, key) ? NO_MAX_DELAY : within);
 	}
 
 	#staleOnServing(copy: Copy, key: bigint, within?: number): boolean {
@@ -2840,9 +3363,13 @@ class Reader implements ResumeSource {
 	 * then, so a read waiting on the copy looks again.
 	 */
 	#lapsed(copy: Copy, within: number): boolean {
-		if (copy.since === undefined) return false;
+		return copy.since !== undefined && this.#passed(copy.since, within);
+	}
+
+	// Whether `within` milliseconds passed since `since`, arming a wakeup for when they will have.
+	#passed(since: Instant, within: number): boolean {
 		// Plain nanoseconds: an unenforced budget is infinite, which no Duration holds.
-		const at = copy.since.since(Instant.ZERO).asNanos() + within * 1_000_000;
+		const at = since.since(Instant.ZERO).asNanos() + within * 1_000_000;
 		if (now().since(Instant.ZERO).asNanos() >= at) return true;
 		this.#wakeAt(at);
 		return false;
@@ -2868,6 +3395,17 @@ class Reader implements ResumeSource {
 	#drop(copy: Copy, abort?: Error): void {
 		// Including what it learned since it was replaced, under its bound or not.
 		this.route.keepSkips(copy);
+		// What the reader knows of the track outlives the copy too.
+		const arrived = hooks.firstArrived(copy.sub);
+		if (arrived !== undefined) this.#lowest = min(this.#lowest ?? arrived, arrived);
+		const floor = this.#delivered.runEnd(0n) ?? 0n;
+		for (const run of hooks.arrivedIn(copy.sub, floor, UNBOUNDED)) {
+			this.#received ??= new Ledger({ proven: true });
+			for (const { start, end } of hooks.outsideSpans(copy.sub, run.start, run.end))
+				this.#received.account(start, end, now());
+		}
+		const whole = hooks.wholeAround(copy.sub, floor);
+		if (whole) this.#spanned = { start: floor, end: whole.end };
 		copy.unplace?.();
 		copy.sub.close(abort);
 		copy.source.release();
@@ -2988,6 +3526,7 @@ class Reader implements ResumeSource {
 	#handOut(copy: Copy, group: GroupConsumer): GroupConsumer {
 		hooks.settleIfDropping(copy.sub, group.start);
 		this.#newest = max(this.#newest ?? 0n, group.start);
+		this.#lowest = min(this.#lowest ?? group.start, group.start);
 		// Another copy holding the group, now or once it lands there, is where a failure continues
 		// it, so it stays while the group is read; see #backs. Recorded even with one copy, since a
 		// later route's copy may come to hold it.
@@ -3028,11 +3567,53 @@ class Reader implements ResumeSource {
 		for (const copy of this.#copies) disposes.push(hooks.groupChanged(copy.sub, once));
 		// What a replaced copy holds ages on the serving copy (see #superseded), which a let-go waits on.
 		const serving = this.#copies.at(-1);
+		// What a dead copy lost ages on every copy that may offer a group above it; see #diedOwingBelow.
+		if (serving && copyFailed(serving)) {
+			for (const copy of this.#copies) {
+				for (const signal of hooks.staleAt(copy.sub, 0n, undefined, this.within).changed)
+					disposes.push(signal.changed(once));
+			}
+			return dispose;
+		}
 		if (serving && this.#copies.some((copy) => copy !== serving && copy.replaced && !copy.fills)) {
 			for (const signal of hooks.staleAt(serving.sub, 0n, undefined, this.within).changed)
 				disposes.push(signal.changed(once));
 		}
+		if (this.#copies.some((copy) => copy.fills)) {
+			for (const copy of this.#copies)
+				for (const signal of hooks.staleAt(copy.sub, 0n, undefined, this.within).changed)
+					disposes.push(signal.changed(once));
+		}
 		return dispose;
+	}
+
+	serves(): void {
+		this.#session = true;
+		for (const copy of this.#copies) hooks.serves(copy.sub);
+	}
+
+	joined(): bigint | undefined {
+		const serving = this.#copies.at(-1);
+		if (serving) this.#joined = hooks.joined(serving.sub) ?? this.#joined;
+		return this.#joined;
+	}
+
+	joinAt(joined: bigint): void {
+		this.#joined = joined;
+		for (const copy of this.#copies) hooks.joinAt(copy.sub, joined);
+	}
+
+	newestKept(start: bigint, end: bigint | undefined, delivered: Delivered): bigint | undefined {
+		let newest: bigint | undefined;
+		for (const copy of this.#copies) {
+			const key = hooks.newestKept(copy.sub, start, end, delivered);
+			if (key !== undefined && (newest === undefined || key > newest)) newest = key;
+		}
+		return newest;
+	}
+
+	keeps(key: bigint): boolean {
+		return this.#copies.some((copy) => hooks.keeps(copy.sub, key));
 	}
 
 	// Mark the reader a wire fetch or not, as `hooks.fetches` does, on every copy, rerouted ones too: each judges
@@ -3064,8 +3645,8 @@ class Reader implements ResumeSource {
 		if (whole) hooks.wholeGroups(copy.sub, (key) => (this.#delivered.has(key) ? undefined : whole(key)));
 	}
 
-	forgetPastBudget(delivered: Delivered): void {
-		this.forgetPast(delivered, { budget: this.#readerBudget(), ranges: this.#placed() });
+	forgetPastBudget(delivered: Delivered): DropRun[] {
+		return this.forgetPast(delivered, { budget: this.#readerBudget(), ranges: this.#placed() });
 	}
 
 	// The reader's window once nothing waits on a copy to place a live join.
@@ -3077,11 +3658,32 @@ class Reader implements ResumeSource {
 	// Take back what a fold counted as handed out in `delivered` before any range held it, which the
 	// reader's ranges, as its copies placed them so far, now owe. Each read does so before it judges
 	// what the copies hold, since the copies place a range only once a group arrives for it.
-	#reopenFolded(delivered: Delivered): void {
-		delivered.reopen(this.#window());
+	//
+	// Each copy takes back what it settled there too. While the anchor was awaited the fold covered
+	// these keys, so a group a copy offered or a verdict it reported was discarded here, and a copy
+	// that kept them as settled would never offer or report them again: the reader would wait on
+	// them until the track ends. Returns whether any key was taken back. Mirrors the Rust
+	// `Reader::reopen_folded`.
+	#reopenFolded(delivered: Delivered): boolean {
+		const reopened = delivered.reopen(this.#window());
+		if (reopened.length > 0) this.takeBack(reopened);
+		return reopened.length > 0;
+	}
+
+	takeBack(runs: readonly Run[]): void {
+		if (this.#drops.first) this.#drops = new Queue(subtractRuns([...this.#drops], runs));
+		for (const copy of this.#copies) {
+			hooks.takeBack(copy.sub, runs);
+			// One that ran out holds what it took back.
+			if (typeof copy.done === "number") copy.done = undefined;
+		}
+		this.rescanDrops();
 	}
 
 	untell(start: bigint, end: bigint): void {
+		if (start < end && this.#drops.first) {
+			this.#drops = new Queue(subtractRuns([...this.#drops], [{ start, end }]));
+		}
 		for (const copy of this.#copies) hooks.untell(copy.sub, start, end);
 	}
 
@@ -3091,9 +3693,9 @@ class Reader implements ResumeSource {
 	// expired copy again, so only a copy whose channel ran out is passed over, and only a group
 	// stale even at the track's max age, which bounds every budget: a lease on the copy never
 	// holds back the fold for good. Nor past `keep`, an outer reader's own such group.
-	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): void {
+	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): DropRun[] {
 		const newest = this.#copies.at(-1);
-		if (!newest) return;
+		if (!newest) return [];
 		let kept = keep;
 		for (const copy of this.#copies) {
 			if (copy === newest || !copy.replaced || copy.done !== undefined) continue;
@@ -3107,7 +3709,7 @@ class Reader implements ResumeSource {
 			)
 				kept = min(kept ?? key, key);
 		}
-		hooks.forgetPastBudget(newest.sub, delivered, terms, kept);
+		return hooks.forgetPastBudget(newest.sub, delivered, terms, kept);
 	}
 
 	// The same key is the same group on every copy, so it bounds group `key` whichever copy holds it.
@@ -3195,8 +3797,7 @@ class Reader implements ResumeSource {
 	rescanDrops(): void {
 		// The front also remembers skips learned from copies it no longer serves.
 		this.#skipsView = undefined;
-		const serving = this.serving();
-		if (serving) hooks.rescanDrops(serving);
+		for (const copy of this.#copies) hooks.rescanDrops(copy.sub);
 	}
 
 	/** Whether the copy serving now places ranges as its publisher would; see `hooks.placesAsUpstream`. */
@@ -3253,9 +3854,19 @@ class Reader implements ResumeSource {
 		return runsIn(skipped, start, end);
 	}
 
-	// A copy this front replaced may still land a group its serving copy never will, so an outer
-	// front reading this one as a copy waits on every copy still kept, each past where it starts
-	// and under its bound. Mirrors the Rust `Subscriber::may_land`.
+	/** The runs of `[start, end)` a copy received, held or let go; see `hooks.arrivedIn`. */
+	arrivedIn(start: bigint, end: bigint): Run[] {
+		const runs = this.#received?.accounted(start, end) ?? [];
+		for (const copy of this.#copies)
+			for (const run of hooks.arrivedIn(copy.sub, start, end)) insertRun(runs, run.start, run.end);
+		return runs;
+	}
+
+	/** The lowest group this reader knows the track to have; see {@link #learnFirst}. */
+	firstArrived(): bigint | undefined {
+		return this.#learnFirst();
+	}
+
 	/** Whether the serving route's copy names every start on its wire. */
 	proven(): boolean {
 		const serving = this.#serving();
@@ -3272,6 +3883,9 @@ class Reader implements ResumeSource {
 		return false;
 	}
 
+	// A copy this front replaced may still land a group its serving copy never will, so an outer
+	// front reading this one as a copy waits on every copy still kept, each past where it starts
+	// and under its bound. Mirrors the Rust `Subscriber::may_land`.
 	mayLand(land: Land): boolean {
 		for (const copy of this.#copies) {
 			const start = copy.backfill || copy.floor === undefined ? land.start : max(land.start, copy.floor);
@@ -3305,6 +3919,11 @@ class Reader implements ResumeSource {
 	wholeAround(key: bigint): Run | undefined {
 		const serving = this.#serving();
 		return serving && hooks.wholeAround(serving.sub, key);
+	}
+
+	openAround(key: bigint): Getter<unknown> | undefined {
+		const serving = this.#serving();
+		return serving && hooks.openAround(serving.sub, key);
 	}
 
 	// A failed serving copy's own resolution is no placement while the front may still replace it:
@@ -3395,41 +4014,65 @@ class Reader implements ResumeSource {
 			this.sync();
 			const end = this.#learnEnd();
 			if (end) return end;
-			const serving = this.#serving();
-			const failed = serving?.sub.closed.peek();
-			// A copy that failed is only the end of the track if no front replaces it, and a
-			// refused replacement leaves the refusal as the answer.
-			if (serving && failed instanceof Error) {
-				if (this.#revert(serving, failed)) continue;
-				if (!routeFailed(failed)) throw failed;
-				if (this.route.refusal) throw this.route.refusal;
-				if (this.route.concluded || this.lost(serving, failed)) throw failed;
-				// An unread group can still turn a carried copy's failure into a resubscription.
-				if (
-					!serving.delivered &&
-					this.route.source === serving.source &&
-					!closing(failed) &&
-					!this.#strands(serving, failed)
-				) {
-					if (
-						unroutable(failed) ||
-						!serving.source.carried ||
-						hooks.peekGroup(serving.sub, false) === undefined
-					)
-						throw failed;
-				}
-			}
-			if (!serving && this.route.concluded) throw dropped();
+			if (this.#settleServing() === "reverted") continue;
 			const closed = this.#shell.closed.peek();
 			if (closed instanceof Error) throw closed;
 			if (closed !== undefined) throw new Error("track closed before its end was known");
-			await new Promise<void>((resolve) => {
-				const dispose = this.changed(() => {
-					dispose();
-					resolve();
-				});
-			});
+			await this.#moved();
 		}
+	}
+
+	async answered(): Promise<track.Position | undefined> {
+		for (;;) {
+			this.sync();
+			if (this.#ended) return this.#ended.largest;
+			if (this.#settleServing() === "reverted") continue;
+			const serving = this.#serving();
+			// A failed copy answers nothing while another may replace it.
+			if (serving && !(serving.sub.closed.peek() instanceof Error) && hooks.knowsEdge(serving.sub))
+				return hooks.peekLargest(serving.sub).largest;
+			const closed = this.#shell.closed.peek();
+			if (closed instanceof Error) throw closed;
+			if (closed !== undefined) throw new Error("track closed before it was answered");
+			await this.#moved();
+		}
+	}
+
+	// Throw what the serving copy failed with once no front replaces it, or what left none serving.
+	// "reverted" once an earlier copy serves in its place, and "open" otherwise.
+	#settleServing(): "reverted" | "open" {
+		const serving = this.#serving();
+		const failed = serving?.sub.closed.peek();
+		// A copy that failed is only the end of the track if no front replaces it, and a
+		// refused replacement leaves the refusal as the answer.
+		if (serving && failed instanceof Error) {
+			if (this.route.fallBack(serving.source) || this.#revert(serving, failed)) return "reverted";
+			if (!sourceFailed(failed, serving.source)) throw failed;
+			if (this.route.refusal) throw this.route.refusal;
+			if (this.route.concluded || this.lost(serving, failed)) throw failed;
+			// An unread group can still turn a carried copy's failure into a resubscription.
+			if (
+				!serving.delivered &&
+				this.route.source === serving.source &&
+				!closing(failed) &&
+				!this.#strands(serving, failed)
+			) {
+				if (unroutable(failed) || !serving.source.carried || hooks.peekGroup(serving.sub, false) === undefined)
+					throw failed;
+			}
+		}
+		if (!serving && this.route.concluded) throw dropped();
+		return "open";
+	}
+
+	// Resolves once a copy or the route changed.
+	#moved(): Promise<void> {
+		return new Promise<void>((resolve) => {
+			const dispose = this.changed(() => {
+				dispose();
+				resolve();
+			});
+		});
 	}
 
 	watchError(fn: (error: Error) => void): Dispose {
@@ -3490,6 +4133,12 @@ class Reader implements ResumeSource {
 		this.sync();
 		const serving = this.#serving();
 		return serving ? hooks.objectLargest(serving.sub) : this.#ended?.object;
+	}
+
+	written(): track.Position | undefined {
+		this.sync();
+		const serving = this.#serving();
+		return serving && hooks.written(serving.sub);
 	}
 
 	largestFinished(position: track.Position): boolean {
@@ -3652,6 +4301,7 @@ function startFetch(
 	generation: number,
 	signal: AbortSignal,
 	options: FetchOptions,
+	refused: (error: Error) => void,
 ): Fetch {
 	// Its own controller, so a fetch a later route supersedes stops without ending the recovery.
 	const controller = new AbortController();
@@ -3666,6 +4316,10 @@ function startFetch(
 			if (fetch.outcome && "group" in fetch.outcome) fetch.outcome.group.close();
 		},
 	};
+	const refuse = (error: Error) => {
+		fetch.outcome = { error };
+		refused(error);
+	};
 	fetchGroup(name, key, { ...options, signal: controller.signal })
 		.then(
 			(group) => {
@@ -3673,16 +4327,14 @@ function startFetch(
 				const failed = group.closed.peek();
 				if (failed instanceof Error && !deliveryLoss(failed)) {
 					group.close();
-					fetch.outcome = { error: failed };
+					refuse(failed);
 					return;
 				}
 				fetch.outcome = { group };
 				// Abandoned while it was out: nobody reads it.
 				if (controller.signal.aborted) group.close();
 			},
-			(err: unknown) => {
-				fetch.outcome = { error: err instanceof Error ? err : new Error(String(err)) };
-			},
+			(err: unknown) => refuse(err instanceof Error ? err : new Error(String(err))),
 		)
 		.finally(() => {
 			signal.removeEventListener("abort", onAbort);
@@ -3735,12 +4387,24 @@ class Recover implements GroupRecover {
 	/** The failed generation whose group this older cache is continuing. */
 	#failedGeneration?: number;
 	/**
-	 * The group being read came from the reader's own fetch, judged under the reader's own terms, or
-	 * from looking past a copy's too-old verdict once already: its own too old stands, which bounds
-	 * the route to one request more per group.
+	 * The budget of the fill that delivers the copy being read, false for its route's live feed; see
+	 * `hooks.groupFilled`. Its too-old verdict stands for a reader no wider, so for every reader once
+	 * it asked under none. It says nothing of another copy's: not the next route's, nor the live
+	 * feed's own on the same route. Mirrors the Rust `Recover::filled`.
 	 */
-	#judged = false;
+	get #filled(): number | false {
+		return hooks.groupFilled(this.#group) ?? (this.#fetched && Number.POSITIVE_INFINITY);
+	}
+	/** The group handed out, which reads each copy it moves to. */
+	readonly #group: GroupConsumer;
+	/** The reader's own fetch delivers the copy being read, for one no track took. */
+	#fetched = false;
 	#attempts = new Attempts();
+	/**
+	 * The route's {@link Route.news} when it was last asked: a refusal that may pass asks the same
+	 * route again once there is news since. Mirrors the Rust `Recover::news`.
+	 */
+	#news: number;
 
 	/**
 	 * Puts the group on the reader's list of those still read, so the other copies that hold it,
@@ -3748,9 +4412,11 @@ class Recover implements GroupRecover {
 	 */
 	constructor(reader: Reader, group: GroupConsumer, copy: Copy) {
 		this.#reader = reader;
+		this.#group = group;
 		this.key = group.start;
 		this.#copy = copy;
 		this.#generation = copy.generation;
+		this.#news = reader.route.asked;
 		copy.lease++;
 		reader.out.add(this);
 	}
@@ -3775,8 +4441,23 @@ class Recover implements GroupRecover {
 		if (wake || freed) this.#reader.freed();
 	}
 
+	/** The frame the group reads next. */
+	get index(): number {
+		return hooks.groupIndex(this.#group);
+	}
+
 	get changed(): Getter<unknown> {
 		return this.#reader.route.changed;
+	}
+
+	servesCopy(): boolean {
+		const route = this.#reader.route;
+		return (
+			!!this.#copy &&
+			!copyFailed(this.#copy) &&
+			!route.refusal &&
+			(route.generation === this.#generation || route.concluded)
+		);
 	}
 
 	wants(cause: RecoverCause): boolean {
@@ -3790,7 +4471,7 @@ class Recover implements GroupRecover {
 		// stages the copy to replace it, looks to the route replacing it. Mirrors the Rust
 		// `Recover::wants`.
 		if (cause.kind === "stalled" && copyFailed(copy)) return true;
-		if (cause.kind === "closed" && (routeLost(copy) || route.staged)) return true;
+		if (cause.kind === "closed" && (routeLost(copy) || (route.replacing && !copyFinished(copy)))) return true;
 		if (route.concluded) return true;
 		if (route.generation !== this.#generation) {
 			// A route that returned serves the copy being read again, which a stalled group reuses.
@@ -3810,13 +4491,26 @@ class Recover implements GroupRecover {
 	 * route is asked, which bounds a hostile route to one bad answer per route change.
 	 */
 	#undelivered(failed: Error, copy: Copy): boolean {
-		return deliveryLoss(failed) || routeFailed(failed) || copyFailed(copy) || this.#excusesOld(failed, copy);
+		return (
+			deliveryLoss(failed) ||
+			sourceFailed(failed, copy.source) ||
+			copyFailed(copy) ||
+			this.#outlasts(failed, copy)
+		);
 	}
 
-	/** Whether an OLD verdict is too narrow for this reader. Drops carry their own max age, while
-	 * resets have no carried budget and use the copy's narrowest judging instead. */
+	/** Whether `failed` judged the copy being read, `copy`'s, too old under less than this reader's budget. */
+	#outlasts(failed: Error, copy: Copy): boolean {
+		const filled = this.#filled;
+		if (filled === false) return this.#excusesOld(failed, copy);
+		if (!(failed instanceof StreamError) || failed.code !== StreamCode.Old) return false;
+		return filled !== Number.POSITIVE_INFINITY && this.#outgrows(filled);
+	}
+
+	/** Whether an OLD verdict of `copy`'s live feed is too narrow for this reader. Drops carry their
+	 * own max age, while resets have no carried budget and use the copy's narrowest judging instead. */
 	#excusesOld(err: Error, copy: Copy): boolean {
-		if (!(err instanceof StreamError) || err.code !== StreamCode.Old || this.#judged) return false;
+		if (!(err instanceof StreamError) || err.code !== StreamCode.Old) return false;
 		const maxAge = hooks.staleDrop(copy.sub, this.key);
 		return maxAge === undefined ? this.#outgrowsJudging(copy) : this.#outgrows(maxAge);
 	}
@@ -3837,6 +4531,26 @@ class Recover implements GroupRecover {
 	#outgrows(judged: number): boolean {
 		const run = { start: this.key, end: this.key + 1n, ...staleHole(judged) };
 		return !settles(run, this.#reader.within.budget(), this.#reader.coverage());
+	}
+
+	/**
+	 * Whether the table moved since `serving`'s route was last asked while it still wins, and that
+	 * copy still serves: a failed one waits for the copy replacing it. A claim whose identity lost
+	 * the path has no news. Mirrors the Rust `Recover::renewed`.
+	 */
+	#renewed(serving: Copy): boolean {
+		return this.#news !== this.#reader.route.news.peek() && !copyFailed(serving) && !serving.source.claimLost();
+	}
+
+	/**
+	 * Whether `serving` may answer now what it refused with `err`: its route has news, or only the
+	 * request's stream failed. Past the route's request limit, such a refusal is its verdict
+	 * instead. Mirrors the Rust `Recover::again`.
+	 */
+	#again(serving: Copy, err: Error): boolean {
+		return (
+			(streamFailed(err) && !routeLost(serving)) || (sourceFailed(err, serving.source) && this.#renewed(serving))
+		);
 	}
 
 	async replace(index: number, cause: RecoverCause, signal: AbortSignal): Promise<Replacement> {
@@ -3880,8 +4594,12 @@ class Recover implements GroupRecover {
 			// The front refused the route that would continue it: nothing will.
 			if (settled && route.refusal) throw route.refusal;
 			const generation = route.generation;
-			const serving = route.source ? reader.copy(generation) : undefined;
+			// It serves on once withdrawn, until another route does.
+			const finished = !route.concluded && generation === this.#generation && copyFinished(current);
+			const serving = route.source || finished ? reader.copy(generation) : undefined;
 			const waits: Getter<unknown>[] = [route.changed];
+			// Its subscription may yet finish the track, or fail.
+			if (settled && current.sub.closed.peek() === undefined) waits.push(current.sub.closed);
 			// A failed group continues from any copy still holding it, newest first: its name fixes
 			// its content. A stall only moves to the serving copy, so two stalled copies never trade
 			// the group back and forth.
@@ -3889,6 +4607,13 @@ class Recover implements GroupRecover {
 				const held = reader.holding(this.key, current)[0];
 				const cached = held && hooks.cachedGroup(held.sub, this.key, index);
 				if (cached) return this.#replacement(cached, held);
+			}
+			// A copy reset short still delivers the frames that arrived before it, as over one session.
+			// It holds the very next one whole, so every such move makes progress: no two trade the
+			// group back and forth. Once read, the group fails as that copy did.
+			const reset = reader.reset(this.key, index, current);
+			if (reset) return this.#replacement(reset.group, reset.copy);
+			if (failed) {
 				// A verdict would repeat from the route that gave it.
 				if (generation === this.#generation && !this.#undelivered(failed, current)) throw failed;
 			}
@@ -3896,8 +4621,8 @@ class Recover implements GroupRecover {
 			const terminal = reader.failure;
 			if (terminal) throw terminal;
 			const lost = current.sub.closed.peek();
-			if (lost instanceof Error && reader.lost(current, lost)) throw lost;
-			// An unroutable copy waits for another route rather than asking its own again.
+			if (lost instanceof Error && (localDropped(lost, current.source) || reader.lost(current, lost))) throw lost;
+			// An unroutable copy waits for another route, or for news of its own.
 			const withdrawn = failed !== undefined && generation === this.#generation && unroutable(failed);
 			// A read of the group's frames may be all that polls: once the serving subscription fails
 			// unroutable too, which may land after the group's reset, strand the route here, so a
@@ -3905,7 +4630,15 @@ class Recover implements GroupRecover {
 			if (withdrawn && !route.concluded && route.source === current.source) {
 				const closed = current.sub.closed.peek();
 				if (closed instanceof Error && unroutable(closed)) route.strand(current.source, true);
-				else if (closed === undefined) waits.push(current.sub.closed);
+			}
+			// Nor does a read that is all that polls leave a route that failed otherwise unasked.
+			if (serving === current && failed && lost instanceof Error && sourceFailed(lost, current.source)) {
+				if (!unroutable(lost) && !closing(lost) && !route.concluded) {
+					if (reader.again(current)) continue;
+					// Nor does it wait for good once its route refused the rest of the group too.
+					const answer = fetch?.generation === generation ? fetch.outcome : undefined;
+					if (answer && "error" in answer) throw lost;
+				}
 			}
 			if (!serving) {
 				// Nothing replaced a copy that closed the group, as when its track parks, so its
@@ -3922,14 +4655,20 @@ class Recover implements GroupRecover {
 				// if the subscription fails while this read waits for a continuation.
 				// It serves on with no front to replace it, so its close stands, unless its route
 				// failed or the front stages the copy to replace it: then that one may hold more.
-				if ((!routeLost(current) && !route.staged) || route.concluded) throw standing();
+				// One that finished the track holds as much as any will.
+				if ((!routeLost(current) && !route.replacing) || route.concluded || finished) throw standing();
 			} else if (generation !== this.#generation || failed) {
 				// The serving route gave the group up, which ends it with that route's error however
 				// a fetch of the rest would answer. A copy that failed dropped its open groups with
 				// it, and a group the route failed is no verdict either.
 				const recovering = serving === current && failed !== undefined && deliveryLoss(failed);
 				const given = hooks.givenUp(serving.sub, this.key, recovering);
-				if (given.error && !deliveryLoss(given.error) && !routeFailed(given.error) && !copyFailed(serving)) {
+				if (
+					given.error &&
+					!deliveryLoss(given.error) &&
+					!sourceFailed(given.error, serving.source) &&
+					!copyFailed(serving)
+				) {
 					if (!this.#excusesOld(given.error, serving)) throw given.error;
 				}
 				waits.push(...given.changed);
@@ -3944,36 +4683,67 @@ class Recover implements GroupRecover {
 				// answered below. Otherwise a terminal track verdict ends this wait even while a
 				// fetch is still unanswered, and asks for nothing more.
 				const closed = serving.sub.closed.peek();
-				const verdict = closed instanceof Error && !routeFailed(closed) ? closed : undefined;
+				const verdict = closed instanceof Error && !sourceFailed(closed, serving.source) ? closed : undefined;
 				waits.push(serving.sub.closed);
 				// Otherwise ask for it, if the route's version can fetch. The subscription may still
 				// deliver it first. Without FETCH only a copy continues a failed or closed group, and
 				// none holds it, so it ends as the copy left it.
 				const fetchGroup = route.view(serving.source).fetchGroup;
 				if (!fetchGroup && settled) throw verdict ?? failed ?? standing();
-				if (fetchGroup && !verdict && !withdrawn && fetch?.generation !== generation) {
-					this.#attempts.take(generation, failed ?? standing());
-					fetch = startFetch(fetchGroup, route.name, this.key, generation, signal, {
-						...reader.recovery(index),
-						recovering,
-					});
-					started(fetch);
-				}
 				// A fetch from an earlier route answers for that route, not this one.
-				const asked = fetch?.generation === generation ? fetch : undefined;
+				let asked = fetch?.generation === generation ? fetch : undefined;
+				const refusal = asked?.outcome && "error" in asked.outcome ? asked.outcome.error : undefined;
+				const ask = refusal
+					? !this.#attempts.spent(generation) && this.#again(serving, refusal)
+					: !asked && (!withdrawn || this.#renewed(serving));
+				if (fetchGroup && !verdict && ask) {
+					this.#attempts.take(generation, failed ?? standing());
+					// Before the request goes out, so news that comes while it is in flight counts.
+					this.#news = route.news.peek();
+					asked = startFetch(
+						fetchGroup,
+						route.name,
+						this.key,
+						generation,
+						signal,
+						{ ...reader.recovery(index), recovering },
+						(error) => this.#attempts.refused(generation, error),
+					);
+					fetch = asked;
+					started(asked);
+				}
 				const outcome = asked?.outcome;
+				if (!asked || outcome) waits.push(route.news);
 				// An answer carries its own expiry; the verdict and the budget only end the wait.
 				if (outcome && "group" in outcome) return this.#replacement(outcome.group, serving, true);
 				if (verdict) throw verdict;
-				// Judged within the reader's window, as a moved group is: the serving copy's subscription
+				// Judged below the reader's cap, as a moved group is: the serving copy's subscription
 				// starts at the boundary, past groups in the window that supersede this one.
 				const stale = hooks.staleAt(serving.sub, this.key, undefined, reader.within);
 				if (stale.expired()) throw new StreamError(StreamCode.Old, { message: "group is past the budget" });
 				waits.push(...stale.changed, ...(asked && !asked.outcome ? [asked.settled] : []));
-				// That route failing too waits for the next one, and a refusal is a verdict only for
-				// a copy that delivers no more, once the serving subscription will not deliver the
-				// group either.
-				if (outcome && settled && !routeFailed(outcome.error) && !copyFailed(serving)) {
+				// A withdrawn route refuses every fetch, so a group that closed ends as it closed, and
+				// one that failed does once the track ended, unless it is still in flight.
+				if (outcome && serving.source.withdrawn && (cause.kind === "closed" || (failed && reader.ended))) {
+					const land = { start: this.key, end: this.key + 1n, floor: true, grace: Duration.ZERO };
+					// Its session going is no refusal.
+					if (!unroutable(outcome.error)) {
+						if (route.fallBack(serving.source)) continue;
+					} else if (this.key < (serving.floor ?? 0n) || !hooks.mayLand(serving.sub, land)) {
+						throw failed ?? standing();
+					}
+				}
+				// Refusing the rest of a track it finished, it leaves none to wait for.
+				if (outcome && failed && finished && !withdrawn && !closing(outcome.error)) throw failed;
+				// That route failing too waits for the next one or for news, up to its request limit.
+				// Any other refusal is a verdict only for a copy that delivers no more, once the
+				// serving subscription will not deliver the group either.
+				if (
+					outcome &&
+					settled &&
+					!copyFailed(serving) &&
+					(!sourceFailed(outcome.error, serving.source) || this.#again(serving, outcome.error))
+				) {
 					const subscription = serving.sub.subscription.peek();
 					const maxDelay = Duration.millis(widest(subscription?.ranges ?? []));
 					const land = { start: this.key, end: this.key + 1n, floor: true, grace: grace(maxDelay) };
@@ -3996,7 +4766,9 @@ class Recover implements GroupRecover {
 		// Capture the route generation at selection time: `Reader.sync` may rewrite
 		// `copy.generation` in place on a switch-back before `adopt` runs.
 		const generation = copy.generation;
+		const selected = this.#reader.route.generation;
 		return {
+			superseded: () => this.#reader.route.generation !== selected,
 			group,
 			expiry: hooks.staleAt(copy.sub, this.key, undefined, this.#reader.within),
 			adopt: () => {
@@ -4006,13 +4778,16 @@ class Recover implements GroupRecover {
 				copy.lease++;
 				// A group its subscription holds is its route delivering, which a later failure of it
 				// judges as one mid-serve.
-				if (!fetched) this.#reader.deliver(copy);
+				if (!fetched) {
+					this.#reader.deliver(copy);
+					this.#news = this.#reader.route.asked;
+				}
 				this.#release();
 				this.#copy = copy;
 				// Only a failure moves the read backwards onto a replaced copy's cache.
 				this.#failedGeneration = generation < this.#generation ? this.#generation : undefined;
 				this.#generation = generation;
-				this.#judged = fetched || hooks.filled(copy.sub, this.key);
+				this.#fetched = fetched;
 			},
 			discard: () => group.close(),
 		};
@@ -4333,7 +5108,12 @@ export class Front {
 					// A route failure can beat its withdrawal. Wait for a takeover or route news.
 					abandon(listing);
 					listing.reader = { kind: "failed", asked: reader.asked };
-				} else if (err && retry(err) === Retry.Same && !reader.partial?.retried) {
+				} else if (
+					err &&
+					retry(err) === Retry.Same &&
+					!(listing.source && localDropped(err, listing.source)) &&
+					!reader.partial?.retried
+				) {
 					// A stream reset need not move the route. Retry once per setup, even before sync.
 					open(listing, true);
 				} else if (err) {
@@ -4390,6 +5170,7 @@ export class Front {
 		const moved = this.#servingRoute !== route;
 		this.#servingRoute = route;
 		if (this.#source?.from === from) {
+			this.#source.withdrawn = false;
 			if (moved) this.#wakeWatches();
 			return;
 		}
@@ -4422,10 +5203,7 @@ export class Front {
 	 */
 	moved(): void {
 		this.#moves.update((n) => n + 1);
-		for (const route of this.#everyRoute()) {
-			route.moved();
-			this.#unstrand(route);
-		}
+		for (const route of this.#everyRoute()) this.#unstrand(route);
 	}
 
 	// Ask the serving source again for the read stranded on `route`, if any; see `moved`.
@@ -4442,6 +5220,11 @@ export class Front {
 		// serving source replaced, which takes over again as any handover does.
 		if (route.source === current) route.resubscribe();
 		else this.#splice(route, current);
+	}
+
+	/** The serving route was withdrawn, before the front serves another or parks. */
+	withdrew(): void {
+		if (this.#source) this.#source.withdrawn = true;
 	}
 
 	/** Between routes: readers keep what they have and wait for the next one. */
@@ -4486,7 +5269,7 @@ export class Front {
 		// The first copy of a track has nothing to match, and the source that said what it is
 		// matches itself.
 		if ((!recorded && !previous) || recorded?.source === source.id) {
-			route.serve(source);
+			this.#handOver(route, source);
 			return;
 		}
 		// The replaced copy keeps feeding the track while the new one answers. One that has not
@@ -4505,7 +5288,9 @@ export class Front {
 					},
 					// Its route failing is no answer; a refusal is the track's.
 					(err: unknown) => {
-						if (routeFailed(err instanceof Error ? err : new Error(String(err)))) return undefined;
+						if (sourceFailed(err instanceof Error ? err : new Error(String(err)), previous as Source)) {
+							return undefined;
+						}
 						throw err;
 					},
 				);
@@ -4518,7 +5303,7 @@ export class Front {
 					if (!expected) this.#record(route.name, info, source);
 					// A copy claiming the same content with different metadata is refused rather
 					// than reinterpreted.
-					if (!expected || compatible(expected, info)) route.serve(source);
+					if (!expected || compatible(expected, info)) this.#handOver(route, source);
 					else route.refuse(new Incompatible(route.name));
 				},
 				(err: unknown) => {
@@ -4532,13 +5317,65 @@ export class Front {
 						// A claim whose identity lost the path refuses for good.
 						if (source.claimLost()) route.refuse(error);
 						else route.strand(source, false);
-					} else if (!routeFailed(error)) route.refuse(error);
+					} else if (!sourceFailed(error, source)) route.refuse(error);
 				},
 			)
 			.finally(() => {
 				source.release();
 				previous?.release();
 			});
+	}
+
+	/**
+	 * Serve `route` from `source`, once the source it replaces is done with it. A withdrawn source
+	 * leaves the copies it accepted to their end, with groups maybe still in flight, and one asked
+	 * again that holds nothing past them may be of a session gone silent: it takes over once its
+	 * copy grows or ends, or they fail. Mirrors the Rust front's `TrackIo::leaving`.
+	 */
+	#handOver(route: Route, source: Source): void {
+		const leaving = route.source;
+		const reading = leaving && [...route.readers].filter((reader) => reader.reads(leaving));
+		if (!leaving?.withdrawn || leaving.from.closed === source.from.closed || !reading?.length) {
+			route.serve(source);
+			return;
+		}
+		// Also what asks the source for newer groups: the copies its readers kept are capped.
+		const probe = subscribe(route.view(source), route.name, track.Subscription.default(), undefined);
+		const held = hooks.written(probe);
+		if (held && reading.some((reader) => (reader.newest ?? -1n) < held.group)) {
+			route.serve(source);
+			probe.close();
+			return;
+		}
+		let waiting = true;
+		route.defer(source, () => {
+			waiting = false;
+			probe.close();
+		});
+		const grew = () => {
+			const written = hooks.written(probe);
+			return written !== undefined && (!held || after(written, held));
+		};
+		const settle = () => {
+			if (waiting) route.fallBack(leaving);
+		};
+		// The group it holds may be all that grows, so its frames are read too.
+		const follow = async (group: GroupConsumer) => {
+			try {
+				while (waiting && !grew()) if (!(await group.readFrame())) return;
+				settle();
+			} finally {
+				group.close();
+			}
+		};
+		void (async () => {
+			for (let group = await probe.recvGroup(); group; group = await probe.recvGroup()) {
+				follow(group).catch(() => {});
+			}
+			// It holds all there is.
+			settle();
+			// Failing, it says nothing of the copies being read.
+		})().catch(() => {});
 	}
 
 	/** The copy of `name` the source a reader of it reads now holds; see {@link BroadcastWire.cached}. */
@@ -4975,7 +5812,7 @@ export class Front {
 		const routes = meta ? this.#metaRoutes : this.#routes;
 		let route = routes.get(name);
 		if (route) return route;
-		route = new Route(name, meta);
+		route = new Route(name, meta, this.#moves);
 		const created = route;
 		created.idle = () => {
 			if (routes.get(name) === created) routes.delete(name);
@@ -5020,7 +5857,7 @@ export class Front {
 		try {
 			info = await ask(served, name, retired);
 		} catch (err) {
-			if (routeFailed(err instanceof Error ? err : new Error(String(err)))) return;
+			if (sourceFailed(err instanceof Error ? err : new Error(String(err)), served)) return;
 			throw err;
 		}
 		this.#record(name, info, served);
@@ -5033,7 +5870,7 @@ export class Front {
 		try {
 			info = await lookup(served, name, retired);
 		} catch (err) {
-			if (routeFailed(err instanceof Error ? err : new Error(String(err)))) return;
+			if (sourceFailed(err instanceof Error ? err : new Error(String(err)), served)) return;
 			throw err;
 		}
 		if (info !== undefined) this.#record(name, info, served);
@@ -5045,7 +5882,8 @@ export class Front {
 
 	/** Subscribe the logical track `name`, or its metadata copy when `meta`. */
 	subscribe(name: string, options?: track.Subscription, meta = false, audience?: Audience): track.Subscriber {
-		if (this.consumer.closed.peek() !== undefined) throw new Error("broadcast is closed");
+		if (this.consumer.closed.peek() !== undefined)
+			throw new StreamError(StreamCode.Unroutable, { message: "broadcast is closed" });
 		const route = this.#route(name, meta);
 		const subscriber = hooks.resumeSubscriber(
 			name,
@@ -5120,7 +5958,7 @@ export class Front {
 				// retries only on Unroutable or a closing route rather than parking on Cancel,
 				// and a claim whose identity lost the path propagates Unroutable at once.
 				if (
-					!routeFailed(error) ||
+					!sourceFailed(error, source) ||
 					(!source.carried && !unroutable(error) && !closing(error)) ||
 					(unroutable(error) && source.claimLost()) ||
 					this.#concluded ||
@@ -5168,13 +6006,15 @@ export class Front {
 		if (!hooks.groupExpiry(fetched.group)) hooks.expireGroup(fetched.group, judge);
 		// Too old and evicted judge a subscription's delivery, not whether the group exists, so
 		// neither is a verdict on a fetch: one answered from a group still arriving over a
-		// subscription asks the route again for the rest when that delivery gives up on it.
+		// subscription asks the route again for the rest when that delivery gives up on it. The too old
+		// of a fill under no budget is the publisher's, which stands, as does a fetch's no track took.
 		const attempts = new Attempts();
-		let judged = false;
 		const undelivered = (failed: Error) =>
-			routeFailed(failed) ||
+			sourceFailed(failed, current) ||
 			deliveryLoss(failed) ||
-			(!judged && failed instanceof StreamError && failed.code === StreamCode.Old);
+			(failed instanceof StreamError &&
+				failed.code === StreamCode.Old &&
+				(hooks.groupFilled(fetched.group) ?? Number.POSITIVE_INFINITY) !== Number.POSITIVE_INFINITY);
 		// Carried across route changes like a subscribed group, but by fetching again: a fetch has
 		// no copy of its own to find the rest in.
 		hooks.recoverGroup(fetched.group, {
@@ -5196,26 +6036,20 @@ export class Front {
 				}
 				const avoid = failed && undelivered(failed) ? undefined : current;
 				const frameStart = this.#info.get(name)?.info.compression === "none" ? index : 0;
-				const next = await this.#fetch(
-					target,
-					key,
-					{ ...options, signal, frameStart },
-					avoid,
-					withdrawn,
-					(source) => {
-						attempts.take(source.id, failed ?? new NotFound(`group ${key}`));
-						return source === current && failed !== undefined && deliveryLoss(failed);
-					},
-				);
+				const next = await this.#fetch(target, key, { ...options, signal, frameStart }, avoid, withdrawn, {
+					attempts,
+					failed: failed ?? new NotFound(`group ${key}`),
+					recovering: (source) => source === current && failed !== undefined && deliveryLoss(failed),
+				});
 				// The fetch's hold on its route passes to the group on adoption, or goes with the discard.
 				return {
 					group: next.group,
+					superseded: () => this.#source !== next.source,
 					expiry: expiry(next.group),
 					adopt: () => {
 						current.release();
 						current = next.source;
 						asked = next.asked;
-						judged = true;
 						judge.moved();
 						// Its fetch may hold its subscription until its reader lets go, and the
 						// reader is now `fetched.group`.
@@ -5250,13 +6084,14 @@ export class Front {
 	// Fetch a group from whichever route serves the track, asking the next one when a route
 	// fails, and never `avoid`. The source comes back retained for as long as the group is read,
 	// with the move it was asked at. Once no route will come, it ends with `ended`, or as not found.
+	// A `recovery` of a group whose copy failed is bounded by its `attempts`, like a subscribed one's.
 	async #fetch(
 		target: TrackKey,
 		key: bigint,
 		options: FetchOptions | undefined,
 		avoid?: Source,
 		ended?: Error,
-		charge?: (source: Source) => boolean,
+		recovery?: { attempts: Attempts; failed: Error; recovering: (source: Source) => boolean },
 	): Promise<{ group: GroupConsumer; source: Source; asked: number }> {
 		const { name, meta } = target;
 		for (;;) {
@@ -5266,7 +6101,8 @@ export class Front {
 				await this.#next(options?.signal);
 				continue;
 			}
-			const recovering = charge?.(source);
+			recovery?.attempts.take(source.id, recovery.failed);
+			const recovering = recovery?.recovering(source);
 			source.retain();
 			// Abandoned once another route takes over, and asked of that one instead.
 			const retired = this.#retire.signal;
@@ -5307,7 +6143,7 @@ export class Front {
 				});
 				// A copy that already failed continues nothing: that is the route failing again.
 				const failed = group.closed.peek();
-				if (failed instanceof Error && !(charge && deliveryLoss(failed))) {
+				if (failed instanceof Error && !(recovery && deliveryLoss(failed))) {
 					group.close();
 					throw failed;
 				}
@@ -5324,13 +6160,19 @@ export class Front {
 				// retries only on Unroutable or a closing route rather than parking on Cancel,
 				// and a claim whose identity lost the path propagates Unroutable at once.
 				if (
-					!routeFailed(error) ||
+					!sourceFailed(error, source) ||
 					(!source.carried && !unroutable(error) && !closing(error)) ||
 					(unroutable(error) && source.claimLost()) ||
 					this.#concluded ||
 					options?.signal?.aborted
 				)
 					throw error;
+				recovery?.attempts.refused(source.id, error);
+				// No news follows a stream failing on a route that serves on: ask once more at once.
+				if (recovery && streamFailed(error) && source.from.closed.peek() === undefined) {
+					if (recovery.attempts.spent(source.id)) throw error;
+					continue;
+				}
 				await this.#retry(source, asked, options?.signal);
 			}
 		}

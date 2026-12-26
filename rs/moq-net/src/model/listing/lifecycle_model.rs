@@ -3,7 +3,7 @@
 //! changing either name forever without postponing a mark.
 
 use super::*;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug)]
 enum Event {
@@ -173,7 +173,7 @@ impl Fair for Listing {
 
 #[test]
 fn churn_cannot_starve_a_synced_mark() {
-	let search = || kla::checker(Listing::default());
+	let search = || klaw::checker(Listing::default());
 	search()
 		.live(&[
 			Property::leads_to(

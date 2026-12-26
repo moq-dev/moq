@@ -1,4 +1,5 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 
 // Bun cannot load the blob-URL worker/worklet imports used by the media pipelines. Nothing in
 // these default-input tests reaches either implementation.
@@ -97,6 +98,7 @@ async function enabled(mode: Mode): Promise<{ values: boolean[]; userMedia: numb
 }
 
 test("standalone components default enabled", async () => {
+	onTestFinished(new Manual().install().close);
 	expect(await enabled("omitted")).toEqual({
 		values: [true, true, true, true, true, true, true, true],
 		userMedia: 2,

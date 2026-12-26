@@ -109,15 +109,12 @@ impl FrameRate {
 		u32::try_from((scaled + divisor / 2) / divisor).unwrap_or(u32::MAX)
 	}
 
-	/// Round up so a capture slot never opens before a full interval has passed.
-	#[cfg(all(
-		feature = "capture",
-		any(
-			all(target_os = "linux", feature = "pipewire"),
-			target_os = "macos",
-			ios_capture,
-			target_os = "windows",
-			test
+	/// The time between frames, rounded up so a capture slot never opens before a full interval has passed.
+	#[cfg(any(
+		feature = "kodecs-h264-encode",
+		all(
+			feature = "capture",
+			any(apple, target_os = "windows", all(target_os = "linux", feature = "pipewire"), test)
 		)
 	))]
 	pub(crate) fn interval(self) -> Duration {

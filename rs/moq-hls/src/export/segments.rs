@@ -15,7 +15,7 @@
 //! rendition numbers its own segments, so a number means the same on every edge and reload of
 //! that rendition, but nothing across renditions: players match renditions by timestamp.
 
-use kio::clock::Wall;
+use kio::clock::{Instant, Wall};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, ready};
@@ -79,7 +79,14 @@ pub(crate) struct Producer {
 struct State {
 	/// Rows within the window, oldest first. Every row is a complete segment.
 	rows: VecDeque<Row>,
-	/// Media that slid out of the playlist but still fits the recording window, by append position.
+	/// The longest playlist that listed each of `rows`, in step with it.
+	listed: VecDeque<Duration>,
+	/// Media that left the playlist, still served until players holding an older one are done with
+	/// it (RFC 8216 6.2.2). At most [`MAX_SEGMENTS`], oldest first.
+	grace: VecDeque<Grace>,
+	/// When the replacement's playlist, which went on listing `rows`, dropped the last of them.
+	removed: Option<Instant>,
+	/// Media that left the playlist but still fits the recording window, by append position.
 	retained: VecDeque<(u64, Row)>,
 	/// Media count and duration across both queues. Gaps spend neither budget.
 	media_count: usize,
@@ -98,6 +105,22 @@ struct State {
 	produced: u64,
 	/// The segment still collecting groups, when its parts may be served before it is listed.
 	open: Option<Open>,
+	/// A row was dropped only because its media would [expire](Expiry), so the playlist lists less
+	/// than its window.
+	shortened: bool,
+}
+
+/// A row that left the playlist, served through `until`.
+#[cfg_attr(test, derive(Clone))]
+struct Grace {
+	row: Row,
+	until: Instant,
+}
+
+/// How long a segment removed at `now` stays served: its duration and that of the longest playlist
+/// that `listed` it (RFC 8216 6.2.2).
+fn grace(now: Instant, row: &Row, listed: Duration) -> Instant {
+	now.saturating_add(row.duration.saturating_add(listed))
 }
 
 /// A segment still collecting groups, whose parts may be served before the window lists it: the
@@ -111,6 +134,8 @@ pub(crate) struct Open {
 	pub segment: u64,
 	/// Its groups so far, by start.
 	pub groups: super::grid::Groups,
+	/// It will be listed starting a new discontinuity.
+	pub broken: bool,
 }
 
 /// What became of an [`Open`] segment, as [`Producer::poll_open`] finds it.
@@ -132,6 +157,9 @@ enum Phase {
 	Live,
 	/// The media track ended, or the bound sibling did: the rendition is over (`EXT-X-ENDLIST`).
 	Ended,
+	/// The broadcast ended with nothing ever announcing the one it references: cursors end, but
+	/// there is no media to list.
+	Unserved,
 	/// The run was replaced: the listed rows are final, so nothing appends, trims, or fails them.
 	Cut,
 	/// The media track or the catalog failed, so every listing refuses with this error.
@@ -148,6 +176,39 @@ pub(crate) const MAX_SEGMENTS: usize = 256;
 /// oldest: it lists more than [`MAX_SEGMENTS`], or the rest still covers `window`.
 pub(crate) fn evicts(window: Duration, len: usize, rest: Duration) -> bool {
 	len > MAX_SEGMENTS || (len >= 2 && rest >= window)
+}
+
+/// When a track stops serving the media its rows list: a group expires a full max age after its
+/// successor started, or after its own GROUP_END if that is earlier.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Expiry {
+	/// The track's max age.
+	pub max_age: Duration,
+	/// The grid's segment length.
+	pub segment: Duration,
+}
+
+impl Expiry {
+	/// Whether `row` may expire before the segment after `newest`, the last one listed, is listed
+	/// in turn. Rows expire oldest first.
+	///
+	/// That segment is still open. It is listed once the one after it starts, which is no later
+	/// than the grid's slack past its line, however early or late their groups start. A part more
+	/// covers the frame that proves a group off the grid contains its line, and a request in flight.
+	pub fn passes(&self, row: &Row, newest: &Row) -> bool {
+		let line = self.segment.as_nanos().saturating_mul(u128::from(newest.segment) + 2);
+		let listing = Duration::from_nanos(u64::try_from(line).unwrap_or(u64::MAX))
+			.max(newest.end)
+			.saturating_add(self.segment / super::grid::SLACK)
+			.saturating_add(super::grid::MAX_PART);
+		// The first group's successor starts within the row, or ends it. A lone group's content may
+		// end before the row does, as ahead of a pause.
+		let superseded = match row.groups.len() > 1 {
+			true => super::span(row.media),
+			false => row.content.map_or(row.end, |end| end.min(row.end)),
+		};
+		listing.saturating_sub(superseded) > self.max_age
+	}
 }
 
 /// The URI tag naming the segments one config muxes from a track: the grid's
@@ -210,6 +271,8 @@ pub(crate) struct Row {
 	pub end: Duration,
 	/// The rendition's discontinuity sequence for this segment.
 	pub discontinuity: u64,
+	/// Whether this segment starts that discontinuity.
+	pub broken: bool,
 	/// Nothing to fetch: no group starts a segment in this grid slot, as after an overrun or
 	/// across a pause. Listed as a gap so the numbering stays consecutive.
 	pub stop: bool,
@@ -225,11 +288,12 @@ pub(crate) struct Row {
 }
 
 /// A consistent read of the window, for rendering one playlist (the serve path only).
-#[cfg_attr(
-	not(feature = "server"),
-	allow(dead_code, reason = "only the `server` feature uses it")
-)]
 pub(crate) struct Window {
+	/// A backwards jump may reuse both a segment number and its first group.
+	#[cfg(feature = "server")]
+	pub resets: u64,
+	#[cfg(feature = "server")]
+	pub open: Option<Open>,
 	/// The `EXT-X-MEDIA-SEQUENCE` of the first listed segment.
 	pub sequence: u64,
 	/// The first listed discontinuity, or the newest seen when the window is empty.
@@ -260,11 +324,12 @@ struct Cursor {
 }
 
 impl Cursor {
-	/// A cursor at the oldest row in `state`'s window.
+	/// A cursor at the oldest row `state` holds, one that left the playlist included.
 	fn open(state: &State) -> Self {
+		let first = state.produced - state.rows.len() as u64;
 		Self {
 			resets: state.resets,
-			next: state.produced - state.rows.len() as u64,
+			next: state.retained.front().map_or(first, |(at, _)| *at),
 			listed: Some(state.produced),
 		}
 	}
@@ -328,16 +393,16 @@ enum Next {
 
 impl State {
 	/// Snapshot the current window. Every row is a complete segment, so all are listed.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	fn window(&self) -> Window {
 		Window {
+			#[cfg(feature = "server")]
+			open: self.open.clone(),
+			#[cfg(feature = "server")]
+			resets: self.resets,
 			sequence: self.sequence,
 			discontinuity: self.rows.front().map_or(self.discontinuity, |row| row.discontinuity),
 			segments: self.rows.iter().cloned().collect(),
-			ended: matches!(self.phase, Phase::Ended | Phase::Cut),
+			ended: matches!(self.phase, Phase::Ended | Phase::Unserved | Phase::Cut),
 			failed: self.failure(),
 			closed: false,
 		}
@@ -345,6 +410,8 @@ impl State {
 
 	fn reset(&mut self) {
 		self.rows.clear();
+		self.listed.clear();
+		self.grace.clear();
 		self.retained.clear();
 		self.media_count = 0;
 		self.media_duration = Duration::ZERO;
@@ -352,9 +419,38 @@ impl State {
 		self.open = None;
 	}
 
-	/// The row listing segment `segment`, opened under `tag`, if one does.
-	fn opened(&self, tag: &str, segment: u64) -> Option<Opened> {
-		self.rows.iter().find_map(|row| {
+	/// The rows served at `now`: those listed, then the media that left the playlist too recently
+	/// for its players to be done with it.
+	fn served(&self, now: Instant) -> impl Iterator<Item = &Row> {
+		let listed = self.rows.iter().zip(&self.listed).filter(move |(row, listed)| {
+			self.removed
+				.is_none_or(|removed| !row.stop && now <= grace(removed, row, **listed))
+		});
+		let unlisted = self.grace.iter().filter(move |entry| now <= entry.until);
+		listed.map(|(row, _)| row).chain(unlisted.map(|entry| &entry.row))
+	}
+
+	/// The served row numbered `segment` by the track tagged `tag`.
+	fn row(&self, tag: &str, segment: u64, now: Instant) -> Option<&Row> {
+		self.served(now).find(|row| row.segment == segment && &*row.tag == tag)
+	}
+
+	/// The served row of `tag` whose media starts exactly at `time` milliseconds.
+	fn row_at(&self, tag: &str, time: u64, now: Instant) -> Option<&Row> {
+		self.served(now)
+			.find(|row| !row.stop && row.media.as_millis() == Ok(time as u128) && &*row.tag == tag)
+	}
+
+	/// A playlist lasting `span` lists every row.
+	fn list(&mut self, span: Duration) {
+		for listed in &mut self.listed {
+			*listed = span.max(*listed);
+		}
+	}
+
+	/// The row serving segment `segment`, opened under `tag`, if one does.
+	fn opened(&self, tag: &str, segment: u64, now: Instant) -> Option<Opened> {
+		self.served(now).find_map(|row| {
 			if row.segment != segment {
 				return None;
 			}
@@ -366,7 +462,7 @@ impl State {
 	}
 
 	/// Whether segment `at` of `tag` is open, or listed cut short after opening under it.
-	fn serves_open(&self, tag: &str, at: At) -> bool {
+	fn serves_open(&self, tag: &str, at: At, now: Instant) -> bool {
 		let At::Sequence(segment) = at else {
 			return false;
 		};
@@ -374,26 +470,41 @@ impl State {
 			.open
 			.as_ref()
 			.is_some_and(|open| &*open.tag == tag && open.segment == segment);
-		open || matches!(self.opened(tag, segment), Some(Opened::Cut(_)))
+		open || matches!(self.opened(tag, segment, now), Some(Opened::Cut(_)))
 	}
 
 	fn live(&self) -> bool {
 		matches!(self.phase, Phase::Live)
 	}
 
-	/// Whether a row lists segment `at` of the track tagged `tag`, as [`Producer::row`] and
+	/// Whether a row serves segment `at` of the track tagged `tag`, as [`Producer::row`] and
 	/// [`Producer::segment_number_at`] find it.
-	fn holds(&self, tag: &str, at: At) -> bool {
-		self.rows.iter().any(|row| {
-			&*row.tag == tag
-				&& match at {
-					At::Sequence(segment) => row.segment == segment,
-					At::Pts(time) => !row.stop && row.media.as_millis() == Ok(time as u128),
-				}
-		})
+	fn holds(&self, tag: &str, at: At, now: Instant) -> bool {
+		match at {
+			At::Sequence(segment) => self.row(tag, segment, now),
+			At::Pts(time) => self.row_at(tag, time, now),
+		}
+		.is_some()
 	}
 
-	fn push(&mut self, row: Row, window: Duration) {
+	/// Append a burst of rows, which readers see only whole.
+	fn push_all(
+		&mut self,
+		rows: impl IntoIterator<Item = Row>,
+		window: Duration,
+		expiry: Option<Expiry>,
+		now: Instant,
+	) {
+		self.grace.retain(|entry| now <= entry.until);
+		for row in rows {
+			self.push(row, window, expiry, now);
+		}
+		if let (Some(first), Some(last)) = (self.rows.front(), self.rows.back()) {
+			self.list(last.end.saturating_sub(super::span(first.pts)));
+		}
+	}
+
+	fn push(&mut self, row: Row, window: Duration, expiry: Option<Expiry>, now: Instant) {
 		if let Some(back) = self.rows.back() {
 			// A backward jump in pts or segment number means the publisher restarted its timeline;
 			// the old window can't be stitched onto the new one, so start over.
@@ -409,6 +520,7 @@ impl State {
 		}
 		self.discontinuity = row.discontinuity;
 		self.rows.push_back(row);
+		self.listed.push_back(Duration::ZERO);
 		self.produced += 1;
 
 		loop {
@@ -417,11 +529,25 @@ impl State {
 				None => Duration::ZERO,
 			};
 			if !evicts(window, self.rows.len(), rest) {
-				break;
+				let expires = self.rows.len() >= 2
+					&& expiry.is_some_and(|expiry| expiry.passes(&self.rows[0], self.rows.back().unwrap()));
+				if !expires {
+					break;
+				}
+				self.shortened = true;
 			}
 			let at = self.produced - self.rows.len() as u64;
 			let expired = self.rows.pop_front().unwrap();
+			let listed = self.listed.pop_front().unwrap();
 			if !expired.stop {
+				let until = grace(now, &expired, listed);
+				self.grace.push_back(Grace {
+					row: expired.clone(),
+					until,
+				});
+				if self.grace.len() > MAX_SEGMENTS {
+					self.grace.pop_front();
+				}
 				self.retained.push_back((at, expired));
 			}
 		}
@@ -456,6 +582,9 @@ impl Producer {
 		Self {
 			state: kio::Producer::new(State {
 				rows: VecDeque::new(),
+				listed: VecDeque::new(),
+				grace: VecDeque::new(),
+				removed: None,
 				retained: VecDeque::new(),
 				media_count: 0,
 				media_duration: Duration::ZERO,
@@ -466,21 +595,24 @@ impl Producer {
 				resets: 0,
 				produced: 0,
 				open: None,
+				shortened: false,
 			}),
 		}
 	}
 
-	/// Append a single row, evicting the front of the window past `window` (see [`evicts`]).
+	/// Append a single row, evicting the playlist and recordings past `window` (see [`evicts`]).
 	#[cfg(test)]
 	pub fn push(&self, row: Row, window: Duration) {
-		self.push_all(std::iter::once(row), window);
+		self.push_all(std::iter::once(row), window, None);
 	}
 
 	/// Append every row in `rows` under one write lock, evicting the front of the window past
-	/// `window` (see [`evicts`]). A reader snapshots either before or after the whole burst,
-	/// never mid-burst across a post-pause gap jump. A window that ended, failed, or was cut
-	/// lists nothing more.
-	pub fn push_all(&self, rows: impl IntoIterator<Item = Row>, window: Duration) {
+	/// `window` (see [`evicts`]). Rows that may pass `expiry` before the next is listed leave the
+	/// playlist sooner, but stay for a [`Consumer`]. Media that leaves it stays served for a grace
+	/// period (see [`row`](Self::row)). A reader snapshots either before or after the
+	/// whole burst, never mid-burst across a post-pause gap jump. A window that ended, failed, or
+	/// was cut lists nothing more.
+	pub fn push_all(&self, rows: impl IntoIterator<Item = Row>, window: Duration, expiry: Option<Expiry>) {
 		let mut rows = rows.into_iter().peekable();
 		if rows.peek().is_none() {
 			return;
@@ -491,9 +623,12 @@ impl Producer {
 		if !state.live() {
 			return;
 		}
-		for row in rows {
-			state.push(row, window);
-		}
+		state.push_all(rows, window, expiry, kio::clock::now());
+	}
+
+	/// Whether the playlist ever listed less than its window, since its media would expire.
+	pub fn shortened(&self) -> bool {
+		self.state.read().shortened
 	}
 
 	/// Clear every retained row, after the media timestamps went back or a new publisher run
@@ -514,6 +649,21 @@ impl Producer {
 			state.phase = Phase::Ended;
 			state.open = None;
 		}
+	}
+
+	/// Mark the media never served: cursors end, and nothing lists the rendition.
+	pub fn unserve(&self) {
+		if let Ok(mut state) = self.state.write()
+			&& state.live()
+		{
+			state.phase = Phase::Unserved;
+			state.open = None;
+		}
+	}
+
+	/// Whether the broadcast ended without this media ever being served.
+	pub fn unserved(&self) -> bool {
+		matches!(self.state.read().phase, Phase::Unserved)
 	}
 
 	/// Mark the window failed with `err`: every listing refuses with it instead of ending, and
@@ -567,10 +717,6 @@ impl Producer {
 	}
 
 	/// Snapshot the current window (serve path).
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub fn window(&self) -> Window {
 		let state = self.state.read();
 		Window {
@@ -579,15 +725,35 @@ impl Producer {
 		}
 	}
 
-	/// The row of segment `segment` numbered by the track tagged `tag`, or `None` if it
-	/// isn't in the window.
+	/// The row of segment `segment` numbered by the track tagged `tag`, or `None` if it is neither
+	/// in the window nor left it within its duration plus that of the longest playlist listing it.
 	pub fn row(&self, tag: &str, segment: u64) -> Option<Row> {
-		let state = self.state.read();
-		state
-			.rows
-			.iter()
-			.find(|row| row.segment == segment && &*row.tag == tag)
-			.cloned()
+		self.state.read().row(tag, segment, kio::clock::now()).cloned()
+	}
+
+	/// A playlist lasting `span` lists this window's rows among another's (see [`Rendition::after`]).
+	pub fn list(&self, span: Duration) {
+		if self.state.read().listed.iter().any(|listed| *listed < span) {
+			self.state.write_any().list(span);
+		}
+	}
+
+	/// The replacement's playlist dropped the last of this closed window's rows, which stay served
+	/// for the same grace as any that left the playlist.
+	pub fn remove(&self) {
+		if !self.removed() {
+			self.state.write_any().removed.get_or_insert_with(kio::clock::now);
+		}
+	}
+
+	/// Whether the replacement's playlist dropped every row (see [`remove`](Self::remove)).
+	pub fn removed(&self) -> bool {
+		self.state.read().removed.is_some()
+	}
+
+	/// How many rows are still served.
+	pub fn served(&self) -> usize {
+		self.state.read().served(kio::clock::now()).count()
 	}
 
 	/// Set the segment still open, or `None` when none may be served before it is listed. A window
@@ -618,10 +784,20 @@ impl Producer {
 			.cloned()
 	}
 
+	pub fn resets(&self) -> u64 {
+		self.state.read().resets
+	}
+
+	/// Register before taking the playlist snapshot, including changes to its open segment.
+	#[cfg(feature = "server")]
+	pub fn observe(&self, waiter: &kio::Waiter) {
+		let _ = self.state.poll_ref(waiter, |_| Poll::<()>::Pending);
+	}
+
 	/// The row listing a segment opened under `tag` but listed cut short under another, numbered
 	/// `segment`; see [`Opened::Cut`].
 	pub fn cut_row(&self, tag: &str, segment: u64) -> Option<Row> {
-		match self.state.read().opened(tag, segment) {
+		match self.state.read().opened(tag, segment, kio::clock::now()) {
 			Some(Opened::Cut(row)) => Some(row),
 			_ => None,
 		}
@@ -630,8 +806,9 @@ impl Producer {
 	/// Poll until segment `segment` of the track tagged `tag`, open with `held` groups read,
 	/// holds more, is listed, or goes; see [`Opened`].
 	pub fn poll_open(&self, waiter: &kio::Waiter, tag: &str, segment: u64, held: usize) -> Poll<Opened> {
+		let now = kio::clock::now();
 		let opened = |state: &State| {
-			if let Some(opened) = state.opened(tag, segment) {
+			if let Some(opened) = state.opened(tag, segment, now) {
 				return Poll::Ready(opened);
 			}
 			match &state.open {
@@ -656,16 +833,12 @@ impl Producer {
 	}
 
 	/// The number of the segment whose media starts exactly at `time` milliseconds (DASH `$Time$`
-	/// addressing), or `None` when no listed row starts there. Exact match is safe because the
-	/// rendered `S@t` and this lookup convert the same [`Row::media`] the same way. A stop is never
-	/// rendered, so it never answers, even where content resumes at its pts.
+	/// addressing), or `None` when no [served](Self::row) row starts there. Exact match is safe
+	/// because the rendered `S@t` and this lookup convert the same [`Row::media`] the same way. A
+	/// stop is never rendered, so it never answers, even where content resumes at its pts.
 	pub fn segment_number_at(&self, tag: &str, time: u64) -> Option<u64> {
 		let state = self.state.read();
-		state
-			.rows
-			.iter()
-			.find(|row| !row.stop && row.media.as_millis() == Ok(time as u128) && &*row.tag == tag)
-			.map(|row| row.segment)
+		state.row_at(tag, time, kio::clock::now()).map(|row| row.segment)
 	}
 
 	/// The first groups of the newest segments holding media, to bootstrap an inline-parameter-set
@@ -699,19 +872,22 @@ impl Producer {
 		}
 	}
 
-	/// Poll until the window lists segment `at` of the track tagged `tag`, or never will: it lists
-	/// a later segment of that track, or stops listing.
+	/// Poll until the window serves segment `at` of the track tagged `tag`, or never will: it lists
+	/// a later segment, or stops listing.
 	#[cfg(feature = "server")]
 	pub fn poll_indexed(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
+		let now = kio::clock::now();
 		let reached = |row: &Row| match at {
-			At::Sequence(segment) => row.segment >= segment,
-			At::Pts(time) => !row.stop && row.media.as_millis().is_ok_and(|media| media >= u128::from(time)),
+			// Every tag numbers segments on the one grid, so a later one passed it.
+			At::Sequence(segment) => row.segment > segment || row.segment == segment && &*row.tag == tag,
+			At::Pts(time) => {
+				let media = row.media.as_millis().is_ok_and(|media| media >= u128::from(time));
+				!row.stop && &*row.tag == tag && media
+			}
 		};
 		match self.state.poll_ref(waiter, |state| {
-			match !state.live()
-				|| state.serves_open(tag, at)
-				|| state.rows.iter().any(|row| &*row.tag == tag && reached(row))
-			{
+			let serves = state.holds(tag, at, now) || state.serves_open(tag, at, now);
+			match !state.live() || serves || state.rows.iter().any(reached) {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
@@ -739,22 +915,25 @@ impl Producer {
 		self.state.poll_closed(waiter)
 	}
 
-	/// Whether the window lists segment `at` of the record track tagged `tag`.
+	/// Whether the window lists segment `at` of the record track tagged `tag`, or still serves it
+	/// after it left.
 	pub fn holds(&self, tag: &str, at: At) -> bool {
-		self.state.read().holds(tag, at)
+		self.state.read().holds(tag, at, kio::clock::now())
 	}
 
 	/// Whether segment `at` of the record track tagged `tag` is listed, open, or listed cut short
 	/// after it opened under that tag: whether this window serves any of it.
 	pub fn serves(&self, tag: &str, at: At) -> bool {
 		let state = self.state.read();
-		state.holds(tag, at) || state.serves_open(tag, at)
+		let now = kio::clock::now();
+		state.holds(tag, at, now) || state.serves_open(tag, at, now)
 	}
 
 	/// Poll until the window [serves](Self::serves) segment `at` of the track tagged `tag`.
 	#[cfg(feature = "server")]
 	pub fn poll_holds(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
-		let serves = |state: &State| state.holds(tag, at) || state.serves_open(tag, at);
+		let now = kio::clock::now();
+		let serves = |state: &State| state.holds(tag, at, now) || state.serves_open(tag, at, now);
 		match self.state.poll_ref(waiter, |state| match serves(state) {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
@@ -766,10 +945,6 @@ impl Producer {
 	}
 
 	/// Poll until the window fails.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub fn poll_failed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self.state.poll_ref(waiter, |state| match state.phase {
 			Phase::Failed(_) => Poll::Ready(()),
@@ -835,11 +1010,23 @@ impl Parts {
 		self.cut().owner()
 	}
 
+	/// The sources of the rendition that owns these bytes.
+	#[cfg(feature = "server")]
+	pub(crate) fn sources(&self) -> super::Sources {
+		super::rendition::sources_for(self.owner())
+	}
+
 	/// Whether the window listed the segment when the cursor opened, so it will end whole unless
 	/// its media is gone, rather than still open.
 	#[cfg(feature = "server")]
 	pub(crate) fn listed(&self) -> bool {
 		self.listed
+	}
+
+	/// Read on from part `next`, for a reader that already knows those before it.
+	#[cfg(feature = "server")]
+	pub(crate) fn resume(&mut self, next: usize) {
+		self.next = next;
 	}
 
 	/// The next part, or how the segment ended.
@@ -1132,6 +1319,9 @@ impl Consumer {
 		if let Err(err) = self.rendition.authorize() {
 			return Poll::Ready(Err(err));
 		}
+		if self.rendition.is_minted() {
+			return Poll::Ready(Err(crate::Error::IncompleteRecording));
+		}
 		let found = match ready!(self.state.poll(waiter, |state| -> Poll<Result<Option<Row>>> {
 			match self.cursor.row(state)? {
 				Next::Ready(row) => Poll::Ready(Ok(Some(row))),
@@ -1216,6 +1406,7 @@ mod tests {
 			media: pts,
 			end: Duration::try_from(pts).unwrap() + Duration::from_millis(duration_ms),
 			discontinuity: 0,
+			broken: false,
 			stop: false,
 			complete: true,
 			content: None,
@@ -1495,7 +1686,7 @@ mod tests {
 		assert_ne!(tag("video.hls", b"x"), tag("video.hlsx", b""));
 		assert_eq!(tag("video.hls", b"").len(), 11);
 		// Edges on other releases derive the same URLs: the first 4 bytes of SHA-256("video.hls\0a").
-		assert_eq!(tag("video.hls", b"a"), "r6-93317179");
+		assert_eq!(tag("video.hls", b"a"), "r8-93317179");
 		assert!(tag("a.b/c", b"")[3..].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 

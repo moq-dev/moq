@@ -1,10 +1,9 @@
-//! A moq-lite-07 viewer behind a moq-transport peer link asks for history and learns the
-//! fate of every group it asked for: the group, or an error. It never waits forever.
+//! A moq-lite-07 viewer behind a moq-transport peer link asks for history and gets every
+//! group it asked for, never waiting forever.
 //!
 //! The edge relay reaches the origin relay over moq-transport, and the viewer's fetches
-//! reach the edge as one range of groups it does not hold. A moq-transport publisher
-//! refuses a FETCH spanning more than one group until `quest/m3/ietf-range-fetch.md`
-//! serves ranges, so the edge has to get past that refusal or report it.
+//! reach the edge as one range of groups it does not hold, which the origin answers as one
+//! range FETCH.
 //!
 //! The relays run on kio's simulator, so a hang shows up as a timeout in simulated time.
 
@@ -42,10 +41,11 @@ fn payload(group: u64) -> Vec<u8> {
 }
 
 #[test]
-fn history_across_a_transport_peer_never_hangs() {
+fn history_across_a_transport_peer_arrives() {
 	memory::run(|| history_across_a_transport_peer("moq-transport-18"));
 	memory::run(|| history_across_a_transport_peer("moq-transport-20"));
 	memory::run(|| history_across_a_transport_peer("moq-transport-22"));
+	memory::run(|| history_across_a_transport_peer("moq-transport-23"));
 }
 
 async fn history_across_a_transport_peer(link: &'static str) {
@@ -146,13 +146,10 @@ async fn history_across_a_transport_peer(link: &'static str) {
 			}
 		}
 	});
-	let outcomes = futures::future::join_all(fetches).await;
-	let hung: Vec<u64> = (outcomes.iter())
-		.filter(|(_, outcome)| matches!(outcome, Err(None)))
-		.map(|(group, _)| *group)
-		.collect();
+	let outcomes = futures_util::future::join_all(fetches).await;
+	let missed: Vec<_> = (outcomes.iter()).filter(|(_, outcome)| outcome.is_err()).collect();
 	assert!(
-		hung.is_empty(),
-		"{link}: groups {hung:?} never answered within {TIMEOUT:?}"
+		missed.is_empty(),
+		"{link}: groups failed or never answered within {TIMEOUT:?}: {missed:?}"
 	);
 }

@@ -242,6 +242,18 @@ export class Ledger {
 		return gaps;
 	}
 
+	/** The runs of `[start, end)` accounted for. */
+	accounted(start: bigint, end: bigint): { start: bigint; end: bigint }[] {
+		if (start >= end) return [];
+		const runs: { start: bigint; end: bigint }[] = [];
+		const lower = this.#runs.floor(start);
+		for (const run of this.#runs.from(lower?.start ?? start)) {
+			if (run.start >= end) break;
+			if (run.end > start) runs.push({ start: max(run.start, start), end: min(run.end, end) });
+		}
+		return runs;
+	}
+
 	/** Restart the age of every gap reaching into `[start, end)`, which the demand newly asks for. */
 	demand(start: bigint, end: bigint, at: Instant): void {
 		if (start >= end) return;

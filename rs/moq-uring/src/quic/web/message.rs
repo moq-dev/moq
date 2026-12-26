@@ -39,16 +39,32 @@ impl ConnectRequest {
 		self
 	}
 
-	pub(crate) fn from_proto(request: web_transport_proto::ConnectRequest) -> Self {
-		Self {
+	/// The request a peer sent, refusing a URL with userinfo or a fragment.
+	///
+	/// The decoder joins `:authority` and `:path` before parsing, so an `@` or `#` in either can
+	/// hide the rest of it. A `?` in `:authority` leaves no trace here.
+	pub(crate) fn from_proto(
+		request: web_transport_proto::ConnectRequest,
+	) -> Result<Self, web_transport_proto::ConnectError> {
+		let url = &request.url;
+		if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+			return Err(web_transport_proto::ConnectError::WrongAuthority);
+		}
+		Ok(Self {
 			url: request.url,
 			protocols: request.protocols,
 			headers: request.headers,
-		}
+		})
 	}
 
+	/// The request to send, without the URL's userinfo: RFC 9114 section 4.3.1 bars it from
+	/// `:authority`, and [`Self::from_proto`] refuses it.
 	pub(crate) fn to_proto(&self) -> web_transport_proto::ConnectRequest {
-		let mut request = web_transport_proto::ConnectRequest::new(self.url.clone());
+		let mut url = self.url.clone();
+		// These fail only for a URL without a host, which has no userinfo.
+		let _ = url.set_username("");
+		let _ = url.set_password(None);
+		let mut request = web_transport_proto::ConnectRequest::new(url);
 		request.protocols = self.protocols.clone();
 		request.headers = self.headers.clone();
 		request

@@ -32,6 +32,24 @@ export const TransportSchema = z.object({
 });
 /** Transport measurements, absent when unavailable; a measured zero remains zero. */
 export type Transport = z.infer<typeof TransportSchema>;
+/**
+ * The link of the contribution connection feeding a broadcast, such as SRT, as its receiving end
+ * measures it. Counters are cumulative over that connection.
+ */
+export const IngestSchema = z.object({
+	/** Latest smoothed round-trip time, in milliseconds on the wire. */
+	rtt: durationMeasurementSchema,
+	/** Cumulative packets found missing on arrival, repaired or not. */
+	lostPackets: measurementSchema,
+	/** Cumulative packets received again to repair loss. */
+	retransmittedPackets: measurementSchema,
+	/** Cumulative packets given up on as too late, each a hole in the media. */
+	droppedPackets: measurementSchema,
+	/** Latest span of received media awaiting release, in milliseconds on the wire. */
+	buffer: durationMeasurementSchema,
+});
+/** Contribution link measurements, absent when unavailable; a measured zero remains zero. */
+export type Ingest = z.infer<typeof IngestSchema>;
 /** Cumulative counters and target bitrate for one locally published rendition. */
 export const RenditionSchema = z.object({
 	/** Cumulative media frames sent. */
@@ -53,6 +71,8 @@ export type RenditionInput = z.input<typeof RenditionSchema>;
 export const SnapshotSchema = z.looseObject({
 	/** Connection measurements; unavailable fields remain absent. */
 	transport: z.optional(TransportSchema),
+	/** The contribution connection feeding this broadcast; absent when nothing measures one. */
+	ingest: z.optional(IngestSchema),
 	/** Empty entries retain a rendition ID whose counters are all zero. */
 	renditions: z.optional(idMapSchema("rendition", RenditionSchema)),
 });

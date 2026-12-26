@@ -29,7 +29,7 @@ use crate::{
 	frame,
 	packet::{
 		FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, PacketDecodeError, PacketNumber,
-		PartialDecode,
+		PartialDecode, SpaceId,
 	},
 	path::Id as PathId,
 	server,
@@ -385,18 +385,21 @@ impl Endpoint {
 			// Potentially create a new connection
 
 			self.handle_first_packet(datagram_len, event, addresses, buf)
-		} else if event.first_decode.has_long_header() {
+		} else if !matches!(event.first_decode.space(), Some(SpaceId::Handshake | SpaceId::Data)) {
+			// Unprotected or 0-RTT, sent before the peer could have learned a reset token
 			debug!("ignoring non-initial packet for unknown connection {}", dst_cid);
 			None
-		} else if !event.first_decode.is_initial() && self.local_cid_generator.validate(dst_cid).is_err() {
+		} else if self.local_cid_generator.validate(dst_cid).is_err() {
 			debug!("dropping packet with invalid CID");
 			None
 		} else if dst_cid.is_empty() {
-			trace!("dropping unrecognized short packet without ID");
+			trace!("dropping unrecognized packet without ID");
 			None
 		} else {
 			// If we got this far, we're receiving a seemingly valid packet for an unknown
-			// connection. Send a stateless reset if possible.
+			// connection. Send a stateless reset if possible. A Handshake packet draws one too:
+			// until its handshake is confirmed, a client's probes carry nothing else (RFC 9002
+			// section 6.2.1), so ignoring them would leave it to its idle timeout.
 			self.stateless_reset(now, datagram_len, addresses, dst_cid, buf)
 				.map(DatagramEvent::Response)
 		}
@@ -714,6 +717,10 @@ impl Endpoint {
 			return None;
 		}
 
+		#[expect(
+			clippy::panic,
+			reason = "dispatch checked the Initial header before completing the same decode"
+		)]
 		let Header::Initial(header) = packet.header else {
 			panic!("non-initial packet in handle_first_packet()");
 		};
@@ -1706,8 +1713,13 @@ impl ConnectionIndex {
 		if conn.side.is_server() {
 			self.remove_initial(conn.init_cid);
 		}
-		self.incoming_connection_remotes.remove(&conn.addresses);
-		self.outgoing_connection_remotes.remove(&conn.addresses.remote);
+		// Without connection IDs, a later connection to the same address may hold these by now
+		if self.incoming_connection_remotes.get(&conn.addresses) == Some(&ch) {
+			self.incoming_connection_remotes.remove(&conn.addresses);
+		}
+		if self.outgoing_connection_remotes.get(&conn.addresses.remote) == Some(&ch) {
+			self.outgoing_connection_remotes.remove(&conn.addresses.remote);
+		}
 		self.remove_path(ch, PathId::ZERO, &conn.zero);
 	}
 

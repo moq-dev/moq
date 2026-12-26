@@ -61,3 +61,17 @@ export function refreshTime(track: Moq.Track.Producer, at?: Moq.Time.Timestamp):
 export function frameTime(group: Moq.Group.Producer, at: Moq.Time.Timestamp): Moq.Time.Timestamp {
 	return at.scale === undefined ? Moq.Time.Timestamp.unscaled(group.start) : at;
 }
+
+/**
+ * Finish a track's last group whole: at its latest frame, written `at`, or just past its key on a
+ * scale-less track. @internal
+ */
+export function finishLast(track: Moq.Track.Producer, group: Moq.Group.Producer, at?: Moq.Time.Timestamp): void {
+	const scale = track.timescale;
+	if (!at || !scale) {
+		group.finishAt(group.start + 1n);
+		return;
+	}
+	const latest = BigInt(Moq.Time.floorAt(at, scale));
+	group.finishAt(latest < group.start ? group.start : latest);
+}

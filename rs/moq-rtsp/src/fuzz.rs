@@ -1,5 +1,5 @@
-//! Test support, enabled by the `_fuzz` feature: the fuzz target body for what an RTSP camera
-//! sends the ingest, plus its seeds.
+//! Test support, enabled by the `_fuzz` feature: the fuzz target bodies for what an RTSP camera
+//! sends the ingest, plus their seeds.
 //!
 //! The body lives here rather than in the root `fuzz/` package's shim so the tests below replay it on
 //! stable, which is what turns a crash the fuzzer found into a regression `just check` runs.
@@ -11,7 +11,7 @@
 pub type Target = fn(&[u8]) -> bool;
 
 /// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-rtsp/<name>.rs` shim.
-pub const TARGETS: &[(&str, Target)] = &[("rtsp", rtsp)];
+pub const TARGETS: &[(&str, Target)] = &[("rtsp", rtsp), ("rtsp_describe", rtsp_describe)];
 
 /// A camera on loopback, answering DESCRIBE, SETUP, and PLAY with the presentation the leading
 /// byte picks (H.264 and AAC, H.264 without parameter sets, H.265 and AAC, or AAC and G.711),
@@ -23,6 +23,22 @@ pub fn rtsp(data: &[u8]) -> bool {
 	crate::client::fuzz::rtsp(data)
 }
 
+/// [`rtsp`] with the camera's DESCRIBE body and its SETUP and PLAY response headers taken from
+/// the input too, as a camera nobody vouches for writes them.
+///
+/// After the leading byte that picks the presentation come four sections split on the first
+/// three zero bytes: the SDP, the header lines each SETUP response carries (one per `\n`, with
+/// `{interleaved}` replaced by the channels the request asked for), the header lines PLAY's
+/// response carries (with `{rtp-info}` replaced by the set-up tracks' `RTP-Info`), and the RTP
+/// and RTCP steps [`rtsp`] reads. The camera answers every request whatever its SDP named, and
+/// sends media only on the tracks it describes by default that the client set up.
+///
+/// The pull ends once the camera hangs up or stops answering, and every rendition the catalog
+/// lists is a track the broadcast publishes.
+pub fn rtsp_describe(data: &[u8]) -> bool {
+	crate::client::fuzz::rtsp_describe(data)
+}
+
 /// One input to start a target from.
 pub struct Seed {
 	/// The target it feeds, a key of [`TARGETS`].
@@ -32,13 +48,14 @@ pub struct Seed {
 }
 
 /// The starting corpus: a session per presentation that starts on a keyframe, with sender
-/// reports, a loss, a fragmented NAL, and a step back in time.
+/// reports, a loss, a fragmented NAL, and a step back in time, and for [`rtsp_describe`] the
+/// camera's default DESCRIBE, SETUP, and PLAY responses ahead of each.
 ///
 /// Every seed is accepted, so the fuzzer starts from inputs that publish.
 pub fn seeds() -> Vec<Seed> {
 	crate::client::fuzz::seeds()
 		.into_iter()
-		.map(|data| Seed { target: "rtsp", data })
+		.map(|(target, data)| Seed { target, data })
 		.collect()
 }
 

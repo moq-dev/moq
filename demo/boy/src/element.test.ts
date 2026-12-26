@@ -1,8 +1,17 @@
-import { expect, mock, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // The UI renders into a shadow root, which the test runner has no DOM for.
-mock.module("./ui/element.tsx", () => ({ mount: () => () => {} }));
+mock.module("./ui/element.ts", () => ({ mount: () => () => {} }));
 // Bun cannot load the blob-URL worklet import used by the audio decoder. Mock it here rather than
 // relying on game.test.ts, since that mock only applies when its file happens to run first.
 mock.module("../../../js/watch/src/audio/render-worklet.ts?worklet", () => ({

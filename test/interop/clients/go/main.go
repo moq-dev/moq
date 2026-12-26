@@ -265,7 +265,11 @@ func publish(ctx context.Context, url, broadcast string, opts dialOptions, timeo
 	if err != nil {
 		return err
 	}
-	if err := live.WriteFrame(moq.Frame{Payload: []byte("session-alive"), Timestamp: moq.Unscaled(0)}); err != nil {
+	group, err := live.AppendGroup(moq.Frame{Payload: []byte("session-alive"), Timestamp: moq.Unscaled(0)})
+	if err != nil {
+		return err
+	}
+	if err := group.FinishAt(1); err != nil {
 		return err
 	}
 	if err := live.Finish(); err != nil {

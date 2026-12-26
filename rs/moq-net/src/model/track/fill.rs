@@ -13,10 +13,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map},
 	ops,
-	sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	},
+	sync::Arc,
 	task::Poll,
 	time::Duration,
 };
@@ -24,7 +21,11 @@ use std::{
 use rangemap::{RangeMap, RangeSet};
 
 use super::{Info, Order, Position, TrackState, demand};
-use crate::{Error, Result, StreamError, group, model::broadcast, util::SendCell};
+use crate::{
+	Error, Result, StreamError, group,
+	model::{broadcast, cache},
+	util::SendCell,
+};
 
 /// How many frames past a pending flight's start a reader may still share it, skipping what
 /// it already read rather than asking upstream again: joiners a few frames apart, such as
@@ -38,9 +39,8 @@ pub(in crate::model) struct FillState {
 	handlers: usize,
 	// How many of `handlers` serve a fill from any frame; see `Requests::partial_groups`.
 	partial: usize,
-	// Whether a handler serves part of a live group, so the cache may shed what its readers
-	// took and refly it on demand; shared with the track's cache account.
-	refly: Arc<AtomicBool>,
+	// What the handlers bring back once shed, shared with the track's cache account.
+	refill: Arc<cache::Refill>,
 	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
 	// fill meant for the replacement's.
 	generation: u64,
@@ -91,6 +91,9 @@ struct Pending {
 	flight: bool,
 	// How many joins still read each key: one a reader narrowed away is no longer owed.
 	wants: RangeMap<u64, u32>,
+	// The declared skips between the runs it was asked for. The track's record of them is
+	// bounded, and the answers to a long history push them out of it before the fill is done.
+	skips: RangeSet<u64>,
 	// How many of those asked for that key alone, as a fetch or a lone missed group does.
 	alone: BTreeMap<u64, u32>,
 	// What it answered that no join has picked up yet, which holds back the next group: see
@@ -169,6 +172,8 @@ impl Pending {
 pub(in crate::model) struct Asking {
 	pub priority: i8,
 	pub order: Order,
+	/// The widest live staleness budget covering this fill. `Duration::MAX` means history or unlimited.
+	pub max_age: Duration,
 }
 
 /// What a fill's joins ask with, counted so a join arriving, leaving, or changing its mind
@@ -176,12 +181,14 @@ pub(in crate::model) struct Asking {
 #[derive(Default)]
 struct Asks {
 	priorities: BTreeMap<i8, usize>,
+	max_ages: BTreeMap<Duration, usize>,
 	descending: usize,
 }
 
 impl Asks {
 	fn add(&mut self, asking: &Asking) {
 		demand::add(&mut self.priorities, asking.priority);
+		demand::add(&mut self.max_ages, asking.max_age);
 		if asking.order == Order::Descending {
 			self.descending += 1;
 		}
@@ -189,6 +196,7 @@ impl Asks {
 
 	fn remove(&mut self, asking: &Asking) {
 		demand::remove(&mut self.priorities, asking.priority);
+		demand::remove(&mut self.max_ages, asking.max_age);
 		if asking.order == Order::Descending {
 			self.descending -= 1;
 		}
@@ -206,6 +214,12 @@ impl Asks {
 			0 => Order::Ascending,
 			_ => Order::Descending,
 		}
+	}
+
+	fn max_delay(&self) -> Duration {
+		self.max_ages
+			.last_key_value()
+			.map_or(Duration::MAX, |(max_age, _)| *max_age)
 	}
 }
 
@@ -230,6 +244,11 @@ pub(crate) struct Outcome {
 	// reader finding the eviction gives it up, and a lite-07 recovery is not asked again.
 	// Kept until no join reads it, so neither a grace nor a debt forgets it.
 	unfit: RangeSet<u64>,
+	// What it asked for, answered or still landing, whose source gave the copy up, as a peer
+	// resetting the group's stream does. The source may do so every time, so a reader finding
+	// it gone asks for it again once at most, and a recovery that landed it is not asked again.
+	// Kept as `unfit` is, even once a later copy answers it: that copy may already be gone.
+	cut: RangeSet<u64>,
 }
 
 impl Outcome {
@@ -245,6 +264,14 @@ impl Outcome {
 	/// The keys of `groups` it answered that a debt evicted with no room to hold them again.
 	pub(super) fn unfit(&self, groups: &ops::Range<u64>) -> RangeSet<u64> {
 		self.unfit
+			.overlapping(groups)
+			.map(|run| run.start.max(groups.start)..run.end.min(groups.end))
+			.collect()
+	}
+
+	/// The keys of `groups` it asked for whose source gave their copy up.
+	pub(super) fn cut(&self, groups: &ops::Range<u64>) -> RangeSet<u64> {
+		self.cut
 			.overlapping(groups)
 			.map(|run| run.start.max(groups.start)..run.end.min(groups.end))
 			.collect()
@@ -355,6 +382,9 @@ pub(super) struct Ask {
 	pub start: Position,
 	pub end: u64,
 	pub frame_end: Option<u64>,
+	/// The part of the span the publisher declared skipped, which the reader does not owe: one
+	/// request reaches across it, so its fills do not split there.
+	pub skips: RangeSet<u64>,
 	pub asking: Asking,
 }
 
@@ -362,8 +392,8 @@ pub(super) struct Ask {
 pub(super) struct Join {
 	fills: kio::Shared<FillState>,
 	id: u64,
-	/// The keys of the fill this reader asked for.
-	pub groups: ops::Range<u64>,
+	// The span of the fill this reader asked for.
+	groups: ops::Range<u64>,
 	// The part of `groups` it still reads, counted in the fill's wants.
 	held: RangeSet<u64>,
 	// Counts this reader in the fill's demand; `None` only while dropping.
@@ -532,7 +562,7 @@ impl FillState {
 	/// Count a handler in, returning the generation it serves.
 	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
-		self.sync_refly();
+		self.sync_refill();
 		self.generation
 	}
 
@@ -542,7 +572,7 @@ impl FillState {
 		if generation == self.generation {
 			self.handlers += 1;
 			self.partial += usize::from(partial);
-			self.sync_refly();
+			self.sync_refill();
 		}
 	}
 
@@ -551,7 +581,7 @@ impl FillState {
 	pub(super) fn partial_handler(&mut self, generation: u64) {
 		if generation == self.generation {
 			self.partial += 1;
-			self.sync_refly();
+			self.sync_refill();
 		}
 	}
 
@@ -561,14 +591,14 @@ impl FillState {
 		self.has_handlers() && self.partial > 0
 	}
 
-	/// Keep [`Self::reflyable`] in `flag`, which the track's cache account reads.
-	pub(super) fn share_refly(&mut self, flag: Arc<AtomicBool>) {
-		self.refly = flag;
-		self.sync_refly();
+	/// Keep what the handlers serve in `refill`, which the track's cache account reads.
+	pub(super) fn share_refill(&mut self, refill: Arc<cache::Refill>) {
+		self.refill = refill;
+		self.sync_refill();
 	}
 
-	fn sync_refly(&self) {
-		self.refly.store(self.reflyable(), Ordering::Relaxed);
+	fn sync_refill(&self) {
+		self.refill.set(self.has_handlers(), self.reflyable());
 	}
 
 	/// The generation of the handlers serving this track now.
@@ -585,7 +615,7 @@ impl FillState {
 		self.generation += 1;
 		self.handlers = 1;
 		self.partial = 0;
-		self.sync_refly();
+		self.sync_refill();
 		self.generation
 	}
 
@@ -601,7 +631,7 @@ impl FillState {
 		}
 		self.handlers -= 1;
 		self.partial -= usize::from(partial);
-		self.sync_refly();
+		self.sync_refill();
 		if self.handlers > 0 {
 			return None;
 		}
@@ -628,7 +658,7 @@ impl FillState {
 			return;
 		}
 		self.serving = Serving::Released;
-		self.sync_refly();
+		self.sync_refill();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
@@ -658,7 +688,7 @@ impl FillState {
 		let Serving::History(listing) = std::mem::replace(&mut self.serving, Serving::Released) else {
 			unreachable!("serving history");
 		};
-		self.sync_refly();
+		self.sync_refill();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
@@ -742,8 +772,9 @@ impl FillState {
 			&& self.unrouted.values().all(BTreeSet::is_empty)
 	}
 
-	/// Join every fill covering `ask`, queueing a new one for each run none covers. Returns
-	/// the joins, and the runs nobody can fill: no handler is alive to take a new fill.
+	/// Join every fill covering `ask`, queueing a new one for each run none covers, one for the
+	/// runs only its skips part. Returns the joins, and the runs nobody can fill: no handler is
+	/// alive to take a new fill.
 	pub(super) fn join(&mut self, shared: &kio::Shared<FillState>, ask: &Ask) -> (Vec<Join>, Vec<ops::Range<u64>>) {
 		let span = ask.start.group..ask.end;
 		let mut joins = Vec::new();
@@ -756,11 +787,16 @@ impl FillState {
 			.covers
 			.overlapping(&span)
 			.map(|(groups, id)| (groups.start.max(span.start)..groups.end.min(span.end), *id))
+			.flat_map(|(groups, id)| ask.skips.gaps(&groups).map(move |owed| (owed, id)).collect::<Vec<_>>())
 			.collect();
 		// Each run with whether the fill queued for it takes its route: a group split off a
 		// covering fill leaves the route with that fill.
 		let mut gaps: Vec<(ops::Range<u64>, bool)> = Vec::new();
-		for mut gap in self.covers.gaps(&span).collect::<Vec<_>>() {
+		let uncovered = self
+			.covers
+			.gaps(&span)
+			.flat_map(|gap| ask.skips.gaps(&gap).collect::<Vec<_>>());
+		for mut gap in uncovered.collect::<Vec<_>>() {
 			// A fill split off for the first group's frame owes it unrouted, maybe past the
 			// routed fill it split from.
 			if gap.start == span.start {
@@ -815,6 +851,15 @@ impl FillState {
 				continue;
 			}
 			pending.want(groups.clone());
+			// The runs its skips part are often one fill's: held through one join.
+			if let Some(join) = joins.last_mut().filter(|join: &&mut Join| join.id == id) {
+				join.groups = join.groups.start.min(groups.start)..join.groups.end.max(groups.end);
+				join.held.insert(groups);
+				if let Some(groups) = displaced {
+					self.mark_unrouted(id, groups);
+				}
+				continue;
+			}
 			pending.asks.lock().add(&ask.asking);
 			if alone {
 				*pending.alone.entry(groups.start).or_default() += 1;
@@ -837,15 +882,31 @@ impl FillState {
 		}
 		// Queued in the reader's order, so a descending reader's newest fragment goes first.
 		gaps.sort_unstable_by_key(|(gap, _)| gap.start);
+		// One fill owes every run that only skips part.
+		let mut fills: Vec<(Vec<ops::Range<u64>>, bool)> = Vec::with_capacity(gaps.len());
+		for (gap, routes) in gaps {
+			match fills.last_mut() {
+				Some((runs, true))
+					if routes
+						&& runs
+							.last()
+							.is_some_and(|last| ask.skips.get(&last.end).is_some_and(|skip| skip.end >= gap.start)) =>
+				{
+					runs.push(gap)
+				}
+				_ => fills.push((vec![gap], routes)),
+			}
+		}
 		if ask.asking.order == Order::Descending {
-			gaps.reverse();
+			fills.reverse();
 		}
 		let takes = self.has_handlers();
-		for (groups, routes) in gaps {
+		for (runs, routes) in fills {
 			if !takes {
-				unfillable.push(groups);
+				unfillable.extend(runs);
 				continue;
 			}
+			let groups = runs[0].start..runs[runs.len() - 1].end;
 			let id = self.next;
 			self.next += 1;
 			let start = match groups.start == ask.start.group {
@@ -860,7 +921,7 @@ impl FillState {
 				fills: shared.clone(),
 				id,
 				groups: groups.clone(),
-				held: RangeSet::from_iter([groups.clone()]),
+				held: runs.iter().cloned().collect(),
 				outcome: Some(result.consume()),
 				attempt: result.passive(),
 				asking: ask.asking,
@@ -868,11 +929,11 @@ impl FillState {
 				front: false,
 				alone,
 			});
-			if routes {
-				self.covers.insert(groups.clone(), id);
-			}
-			if !routes {
-				self.mark_unrouted(id, groups.clone());
+			for run in &runs {
+				match routes {
+					true => self.covers.insert(run.clone(), id),
+					false => self.mark_unrouted(id, run.clone()),
+				}
 			}
 			self.pending.insert(
 				id,
@@ -884,7 +945,8 @@ impl FillState {
 					asks,
 					queued: true,
 					flight: false,
-					wants: RangeMap::from_iter([(groups.clone(), 1)]),
+					skips: ask.skips.overlapping(&groups).cloned().collect(),
+					wants: runs.into_iter().map(|run| (run, 1)).collect(),
 					alone: alone.then_some((groups.start, 1)).into_iter().collect(),
 					unseen: RangeSet::new(),
 					untaken: RangeSet::new(),
@@ -1041,6 +1103,7 @@ impl FillState {
 						asks: kio::Shared::new(asks),
 						queued: true,
 						flight: true,
+						skips: RangeSet::new(),
 						wants: RangeMap::from_iter([(groups.clone(), 1)]),
 						alone: BTreeMap::new(),
 						unseen: RangeSet::new(),
@@ -1121,6 +1184,7 @@ impl FillState {
 				asks,
 				queued: true,
 				flight: false,
+				skips: RangeSet::new(),
 				wants: RangeMap::from_iter([(groups, 1)]),
 				alone: BTreeMap::new(),
 				unseen: RangeSet::new(),
@@ -1146,7 +1210,10 @@ impl FillState {
 		let answered = {
 			let outcome = pending.result.read();
 			unwanted.iter().any(|run| {
-				outcome.refused.overlaps(run) || outcome.accepted.overlaps(run) || outcome.unfit.overlaps(run)
+				[&outcome.accepted, &outcome.unfit, &outcome.cut]
+					.into_iter()
+					.any(|answered| answered.overlaps(run))
+					|| outcome.refused.overlaps(run)
 			})
 		};
 		if answered && let Ok(mut outcome) = pending.result.write() {
@@ -1154,6 +1221,7 @@ impl FillState {
 				outcome.refused.remove(run.clone());
 				outcome.accepted.remove(run.clone());
 				outcome.unfit.remove(run.clone());
+				outcome.cut.remove(run.clone());
 			}
 		}
 		for run in unwanted {
@@ -1172,6 +1240,21 @@ impl FillState {
 			&& let Ok(mut outcome) = pending.result.write()
 		{
 			outcome.unfit.insert(key..key + 1);
+		}
+	}
+
+	/// The source of `key` gave its copy up, so each taken fill a join still reads it from keeps
+	/// that: see `Outcome::cut`. Bounded as [`Self::unfit`] is. A scan, as [`Self::owing`] makes:
+	/// a fill that answered `key` is indexed nowhere, and one no reader fronts holds nothing.
+	pub(super) fn cut(&self, key: u64) {
+		for pending in self.pending.values() {
+			if !pending.queued
+				&& !pending.flight
+				&& pending.wants.contains_key(&key)
+				&& let Ok(mut outcome) = pending.result.write()
+			{
+				outcome.cut.insert(key..key + 1);
+			}
 		}
 	}
 
@@ -1196,7 +1279,7 @@ impl FillState {
 	}
 
 	/// Whether a join of fill `id` still reads any of `groups`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	fn wants_any(&self, id: u64, groups: &ops::Range<u64>) -> bool {
 		self.pending
 			.get(&id)
@@ -1336,6 +1419,8 @@ pub(super) fn poll_requested(
 			flight,
 			asks,
 			result,
+			#[cfg(test)]
+			passes: Default::default(),
 		};
 		return Poll::Ready(Ok(Some(FillGroups {
 			inner: Arc::new(SendCell::new(inner)),
@@ -1413,6 +1498,9 @@ struct Inner {
 	flight: bool,
 	asks: kio::Shared<Asks>,
 	result: kio::Producer<Outcome>,
+	// How often its owed run was worked out, a pass over every run it still owes.
+	#[cfg(test)]
+	passes: std::sync::atomic::AtomicUsize,
 }
 
 impl FillGroups {
@@ -1452,7 +1540,7 @@ impl FillGroups {
 
 	/// Whether this fill asks for a separate flight copy of one group rather than the shared
 	/// cache slot.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_flight(&self) -> bool {
 		self.inner.flight
 	}
@@ -1476,6 +1564,21 @@ impl FillGroups {
 	/// Which end to fill first now: [`Order::Descending`] is newest first.
 	pub fn order(&self) -> Order {
 		self.inner.asks.read().order()
+	}
+
+	/// The widest live max delay among the subscriptions waiting on this fill, or `None` for
+	/// history or unlimited live readers.
+	///
+	/// - `None` means a waiting subscription includes a history or unlimited live range
+	///   (including a multi-range subscription carrying a history range elsewhere, since the value
+	///   is aggregated per subscription), or no reader remains.
+	/// - The value can widen while the fill is open as new readers join or update their ranges, so
+	///   handlers should re-read it while serving groups.
+	/// - Handlers rejecting stale groups must call [`Self::refuse_groups`], never
+	///   [`Self::drop_groups`] (which marks the groups lost on the track and would hide them from
+	///   later history readers).
+	pub fn max_delay(&self) -> Option<Duration> {
+		super::super::subscription::max_of(self.inner.asks.read().max_delay())
 	}
 
 	/// Insert group `key` into the track's cache, handing it to the readers waiting on
@@ -1519,8 +1622,9 @@ impl FillGroups {
 
 	/// Refuse `groups` with `err` without saying the source lost them, as when serving them
 	/// failed for now or this request asks what the source can't serve. The readers waiting
-	/// now stop waiting, and a later reader asks again. Only the groups a reader still reads
-	/// count, as with [`Self::drop_groups`].
+	/// now stop waiting, and a later reader asks again. On a finished track, one [`Error::retry`]
+	/// says to ask again fails them, since the groups may still exist. Only the groups a reader
+	/// still reads count, as with [`Self::drop_groups`].
 	pub fn refuse_groups(&self, groups: ops::Range<u64>, err: Error) {
 		let owed = self.inner.owed(groups);
 		self.inner.refuse(&owed, err);
@@ -1528,7 +1632,7 @@ impl FillGroups {
 
 	/// Name `groups` as never produced, as the source answered a request for them: readers
 	/// pass over them, as over a skip the track recorded, however soon the cache forgets it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn skip_groups(&self, groups: ops::Range<u64>) {
 		let owed = self.inner.owed(groups);
 		self.inner
@@ -1536,7 +1640,7 @@ impl FillGroups {
 	}
 
 	/// Poll until no reader waits on this fill: it is withdrawn, so stop serving it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_withdrawn(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.inner.result.poll_wanted_changed(waiter, true).map(drop)
 	}
@@ -1568,6 +1672,12 @@ impl FillGroups {
 		outcome.refused.iter().count() + outcome.accepted.iter().count()
 	}
 
+	/// How often the run it owes was worked out, each a pass over all it owes.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn passes(&self) -> usize {
+		self.inner.passes.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
 	/// The runs answered so far, even once their readers consumed the answers.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn resolved_runs(&self) -> Vec<ops::Range<u64>> {
@@ -1579,11 +1689,12 @@ impl FillGroups {
 	/// no reader waits on the fill, so stop serving it. It does not wait for the readers to
 	/// take what was served before it; [`poll_wanted_changed`](Self::poll_wanted_changed) does.
 	pub fn wanted(&self) -> Option<u64> {
-		self.wanted_except(None)
+		self.wanted_except(None).map(|(key, _)| key)
 	}
 
-	/// [`Self::wanted`], passing over `skip`.
-	fn wanted_except(&self, skip: Option<u64>) -> Option<u64> {
+	/// [`Self::wanted`], passing over `skip`, and the run from it if the fill waits on one,
+	/// holding nothing a reader has yet to take.
+	fn wanted_except(&self, skip: Option<u64>) -> Option<(u64, Option<ops::Range<u64>>)> {
 		if !self.inner.result.wanted() {
 			return None;
 		}
@@ -1617,11 +1728,9 @@ impl FillGroups {
 			if !cached {
 				// Waiting on a run, the fill holds its first group to land, unless it holds one
 				// a reader has yet to take.
-				let awaiting = front
-					.is_none()
-					.then(|| (self.run_from(key, self.inner.owed_around(key)), self.order()));
-				self.inner.sync_holds(front, awaiting);
-				return Some(key);
+				let run = front.is_none().then(|| self.run_from(key, self.inner.owed_around(key)));
+				self.inner.sync_holds(front, run.clone().map(|run| (run, self.order())));
+				return Some((key, run));
 			}
 			// Held as it is answered, if it is the first a reader has yet to take and a reader
 			// fronts the fill: the pool may evict anything else before the reader gets to it.
@@ -1629,7 +1738,7 @@ impl FillGroups {
 			// since.
 			if front.is_none() && self.inner.fills.read().fronted(self.inner.id) {
 				let Ok(mut state) = TrackState::modify_fill(&self.inner.state) else {
-					return Some(key);
+					return Some((key, None));
 				};
 				if state.covering_range(key, self.inner.bounds(key)).is_none() {
 					continue;
@@ -1637,7 +1746,7 @@ impl FillGroups {
 				state.hold_fill(self.inner.id, Some(key), None);
 			}
 			if !self.inner.answer_cached(key) {
-				return Some(key);
+				return Some((key, None));
 			}
 		}
 	}
@@ -1679,7 +1788,7 @@ impl FillGroups {
 
 	/// Poll until every group this fill answered reached a reader, or nobody waits on the
 	/// fill, as [`Self::poll_wanted_changed`] paces.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_paced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_withdrawn(waiter).is_ready() {
 			return Poll::Ready(());
@@ -1696,7 +1805,7 @@ impl FillGroups {
 
 	/// Poll until a reader took every group this fill answered, or nobody waits on the fill:
 	/// the cache holds what a reader has yet to take only while the fill lives.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_taken(&self, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_withdrawn(waiter).is_ready() {
 			return Poll::Ready(());
@@ -1713,49 +1822,59 @@ impl FillGroups {
 		}
 	}
 
-	/// What this fill held that a debt evicted with no room to hold it again, answered or
-	/// still landing: asking for it again would see it evicted the same way.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	/// What this fill held, answered or still landing, that asking for again may lose the same
+	/// way every time: a debt evicted it with no room to hold it again, or its source gave it up.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unfit(&self) -> RangeSet<u64> {
-		self.inner.result.read().unfit.clone()
+		let outcome = self.inner.result.read();
+		let mut unfit = outcome.unfit.clone();
+		unfit.extend(outcome.cut.iter().cloned());
+		unfit
 	}
 
 	/// Whether a group this fill answered has yet to reach a reader, so it asks for nothing
 	/// more for now.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_paced(&self) -> bool {
 		self.inner.is_unseen()
 	}
 
 	/// Whether a reader has yet to take a group this fill answered, which the cache holds
 	/// only while the fill lives.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_holding(&self) -> bool {
 		self.inner.untaken_front().is_some()
 	}
 
 	/// Refuse every group still owed with `err`, which says nothing about whether the source
 	/// has them, so nothing is recorded dropped.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn refuse(&self, err: Error) {
 		let unresolved = self.inner.unresolved(self.inner.start.group..self.inner.end);
 		self.inner.refuse(&unresolved, err);
 	}
 
 	/// The next run of groups still owed, in the fill's order: [`Self::wanted`]'s group,
-	/// extended over the owed groups beside it up to the nearest one the cache holds, so a
-	/// session asks its source for the whole run at once.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	/// extended over the owed groups beside it, and the declared skips between them, up to the
+	/// nearest one the cache holds, so a session asks its source for the whole run at once.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn next_run(&self) -> Option<ops::Range<u64>> {
-		let key = self.wanted()?;
-		Some(self.run_from(key, self.inner.owed_around(key)))
+		let (key, run) = self.wanted_except(None)?;
+		Some(run.unwrap_or_else(|| self.run_from(key, self.inner.owed_around(key))))
+	}
+
+	/// The parts of `groups` the publisher declared skipped, never to be produced: a cost in the
+	/// skipped runs it overlaps, not its length.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn skipped(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		self.inner.skipped(groups)
 	}
 
 	/// [`Self::next_run`], passing over `skip`: a group another request is already bringing,
 	/// so the groups around it are served while it waits. `None` once nothing else is owed.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn next_run_except(&self, skip: u64) -> Option<ops::Range<u64>> {
-		let key = self.wanted_except(Some(skip))?;
+		let (key, _) = self.wanted_except(Some(skip))?;
 		let owed = self.inner.owed_around(key);
 		let owed = match skip < key {
 			true => owed.start.max(skip + 1)..owed.end,
@@ -1766,7 +1885,7 @@ impl FillGroups {
 
 	/// The first group of `run` in the fill's order that a reader asked for alone, as a fetch
 	/// or a lone missed group does, rather than as part of a wider run.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn first_alone(&self, run: ops::Range<u64>) -> Option<u64> {
 		let fills = self.inner.fills.read();
 		let mut alone = fills.pending.get(&self.inner.id)?.alone.range(run);
@@ -1779,7 +1898,6 @@ impl FillGroups {
 
 	/// The run from `key` over the `owed` groups beside it, in the fill's order, up to
 	/// the nearest one the cache holds.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn run_from(&self, key: u64, owed: ops::Range<u64>) -> ops::Range<u64> {
 		let state = self.inner.state.read();
 		let held = |(_, slot): &(&u64, &super::Slot)| !slot.is_aborted();
@@ -1808,7 +1926,7 @@ impl FillGroups {
 
 	/// The newest group the track's live feed produced, while a feed still writes the track:
 	/// its source may still be writing that group, so a fetch including it would cut it short.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn live_group(&self) -> Option<u64> {
 		let state = self.inner.state.read();
 		match state.data.upstream.feed.is_live() && !state.is_complete() {
@@ -1818,7 +1936,7 @@ impl FillGroups {
 	}
 
 	/// Poll until no reader waits for any group in `groups` from this fill.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unwanted_groups(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_withdrawn(waiter).is_ready() {
 			return Poll::Ready(());
@@ -1834,13 +1952,13 @@ impl FillGroups {
 	}
 
 	/// Poll until the track is aborted, with its abort error.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_aborted(&self, waiter: &kio::Waiter) -> Poll<Error> {
 		TrackState::poll_aborted(&self.inner.state, waiter)
 	}
 
 	/// The track the fill serves.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn track(&self) -> kio::Producer<TrackState> {
 		self.inner.state.clone()
 	}
@@ -1854,7 +1972,7 @@ impl FillGroups {
 	/// Refuse `groups` with the source's answer to a request for them: only `Error::Stream(StreamError::Old)`
 	/// under the publisher's max age (with every older group of the fill) is recorded, as a
 	/// stale verdict under that age.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_groups(&self, groups: ops::Range<u64>, err: Error) {
 		self.inner.reject(groups, err);
 	}
@@ -1862,7 +1980,7 @@ impl FillGroups {
 	/// Refuse a request for `run` with the source's answer, as [`Self::reject_groups`] does,
 	/// except a group of a wider run some reader asked for alone: a publisher refusing the
 	/// run may still serve that group asked alone, so it stays owed. Returns whether any did.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_run(&self, run: ops::Range<u64>, err: Error) -> bool {
 		if run.end - run.start <= 1 {
 			self.inner.reject(run, err);
@@ -1873,7 +1991,7 @@ impl FillGroups {
 
 	/// Declare the track's exclusive final key, as the source answering a request
 	/// reported it. A no-op once the track declared an end, or holds a later group.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn finish_track_at(&self, final_key: u64) {
 		if let Ok(mut state) = TrackState::modify(&self.inner.state)
 			&& state.declared().is_none()
@@ -1884,7 +2002,7 @@ impl FillGroups {
 
 	/// A handle on group `key` alone, for a session serving the fill one group at a time.
 	/// It keeps what the readers ask now, which is what its source gets asked.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn group(&self, key: u64) -> GroupFill {
 		GroupFill {
 			inner: self.inner.clone(),
@@ -1989,6 +2107,11 @@ impl Inner {
 
 	/// The runs of the fill a reader still reads, read before any other lock.
 	fn wanted(&self) -> RangeSet<u64> {
+		self.wanted_in(self.start.group..self.end)
+	}
+
+	/// [`Self::wanted`] within `groups`, costing the runs it overlaps.
+	fn wanted_in(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		// No group may exist at or past the edge a drop froze or the declared end, whatever
 		// the fill asked for while the track was live.
 		let end = self
@@ -1996,7 +2119,10 @@ impl Inner {
 			.read()
 			.limit_key()
 			.map_or(self.end, |limit| self.end.min(limit));
-		let span = self.start.group..end;
+		let span = self.start.group.max(groups.start)..end.min(groups.end);
+		if span.is_empty() {
+			return RangeSet::new();
+		}
 		let fills = self.fills.lock();
 		fills
 			.pending
@@ -2125,15 +2251,10 @@ impl Inner {
 		if groups.is_empty() {
 			return owed;
 		}
-		let wanted = self.wanted();
+		let wanted = self.wanted_in(groups);
 		let outcome = self.result.read();
-		for run in wanted.overlapping(&groups) {
-			for gap in outcome
-				.resolved
-				.gaps(&(run.start.max(groups.start)..run.end.min(groups.end)))
-			{
-				owed.insert(gap);
-			}
+		for run in wanted.iter() {
+			owed.extend(outcome.resolved.gaps(run));
 		}
 		owed
 	}
@@ -2163,7 +2284,7 @@ impl Inner {
 	}
 
 	/// Refuse `groups` with `err`, as their source answered a request for them.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	fn reject(&self, groups: ops::Range<u64>, err: Error) {
 		// Drop the read guard before recording the verdict.
 		let bound = self.state.read().max_age_bound();
@@ -2184,7 +2305,7 @@ impl Inner {
 	/// [`Self::reject`] over a wider run, sparing the groups a reader asked for alone. Under
 	/// the fills lock, so a reader joining to ask for one alone either is spared or, once
 	/// the refused groups are no longer routed here, asks afresh.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
 		// A stale verdict under the publisher's max age binds a group asked alone too.
 		if super::is_stale(&err) && self.state.read().max_age_bound().is_some() {
@@ -2215,16 +2336,43 @@ impl Inner {
 		!alone.is_empty()
 	}
 
-	/// The run of owed keys around `key`: read by a reader and unanswered.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	/// The run of owed keys around `key`: read by a reader and unanswered, reaching across the
+	/// keys between two of them that the publisher declared skipped, which it need not answer.
 	fn owed_around(&self, key: u64) -> ops::Range<u64> {
-		let wanted = self.wanted();
-		let outcome = self.result.read();
-		wanted
-			.overlapping(&(key..key + 1))
-			.flat_map(|run| outcome.resolved.gaps(run))
-			.find(|gap| gap.contains(&key))
-			.unwrap_or(key..key + 1)
+		#[cfg(test)]
+		self.passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let owed: RangeSet<u64> = {
+			let wanted = self.wanted();
+			let outcome = self.result.read();
+			wanted.iter().flat_map(|run| outcome.resolved.gaps(run)).collect()
+		};
+		let mut around = owed.get(&key).cloned().unwrap_or(key..key + 1);
+		let span = self.start.group..self.end;
+		let skips = self.skipped(span.clone());
+		for next in owed.overlapping(&(around.end..span.end)) {
+			if skips.gaps(&(around.end..next.start)).next().is_some() {
+				break;
+			}
+			around.end = next.end;
+		}
+		for next in owed.overlapping(&(span.start..around.start)).rev() {
+			if skips.gaps(&(next.end..around.start)).next().is_some() {
+				break;
+			}
+			around.start = next.start;
+		}
+		around
+	}
+
+	/// The parts of `groups` the publisher declared skipped, by the track's record or by what the
+	/// fill was asked with, which outlives it there.
+	fn skipped(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		let mut skipped = self.state.read().skipped_in(groups.clone());
+		if let Some(pending) = self.fills.lock().pending.get(&self.id) {
+			let asked = pending.skips.overlapping(&groups);
+			skipped.extend(asked.map(|run| run.start.max(groups.start)..run.end.min(groups.end)));
+		}
+		skipped
 	}
 }
 
@@ -2329,7 +2477,7 @@ impl TrackState {
 }
 
 /// The readers of one group of a fill, outliving its [`GroupFill`].
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Readers {
 	fills: kio::Shared<FillState>,
 	id: u64,
@@ -2337,7 +2485,7 @@ pub(crate) struct Readers {
 	outcome: kio::Producer<Outcome>,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Readers {
 	/// Poll until no reader waits on the group. Once the fill ends its per-group demand goes
 	/// with it, so then until none of its readers is left.
@@ -2356,7 +2504,7 @@ impl Readers {
 
 /// One group of a [`FillGroups`], for a session serving it a group at a time. Answering it answers
 /// that group of the fill; dropping it unanswered leaves the group to the fill.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) struct GroupFill {
 	inner: Arc<SendCell<Inner>>,
 	key: u64,
@@ -2365,7 +2513,7 @@ pub(crate) struct GroupFill {
 	priority: i8,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl GroupFill {
 	/// The group key to fetch.
 	pub(crate) fn key(&self) -> u64 {
@@ -2424,7 +2572,7 @@ impl GroupFill {
 	}
 
 	/// Record SUBSCRIBE_OLD for the group this subscription asked for, at most the age it names.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_old(self, max_age: Duration) {
 		let bound = self.inner.state.read().max_age_bound();
 		let age = bound.map_or(max_age, |bound| bound.min(max_age));
@@ -2438,7 +2586,7 @@ impl GroupFill {
 	/// nowhere, since a drop speaks for its subscription alone: a later reader asks again. One
 	/// asking the frames of a slice says nothing of the rest of that group, so only this
 	/// request is refused for it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn drop_groups(self, groups: ops::Range<u64>) {
 		let mut whole = self.inner.owed(groups);
 		for key in [self.inner.start.group, self.inner.end.saturating_sub(1)] {

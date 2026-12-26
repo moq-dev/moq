@@ -70,9 +70,12 @@ impl Ask {
 		let start = |range: &Value| match range.get("start") {
 			None => Start::Oldest,
 			Some(start) => match start.get("live") {
-				Some(live) => Start::Live {
-					min: Some(Duration::from_millis(live.as_u64().expect("a lag"))),
-					max: None,
+				Some(live) => match live.as_u64().expect("a max age") {
+					0 => Start::LATEST,
+					max => Start::Live {
+						min: None,
+						max: Some(Duration::from_millis(max)),
+					},
 				},
 				None => Start::Time(start.as_u64().expect("a time")),
 			},
@@ -610,29 +613,43 @@ impl Chain {
 	}
 }
 
+/// The table's groups, 0 to 9 s.
+fn plain() -> Case {
+	let name = "a time range delivers the groups containing its start and its end";
+	(cases().into_iter())
+		.find(|case| case.name == name)
+		.expect("the case is in the table")
+}
+
 /// Each range is answered on its own, through every hop: a cold relay behind a warm one
 /// serves a time range its upstream placed from cache, over the wire, while a live join in
-/// the same subscription still waits on the warm relay's upstream, slowed past [`QUIET`]
-/// here. The join's groups follow once it is placed.
+/// the same subscription, reaching past the history the warm relay asked for, still waits on
+/// that relay's upstream, slowed past [`QUIET`] here. The join's groups follow once it is
+/// placed.
 #[kio::test]
 async fn chain_serves_a_placed_range_before_its_join() {
-	let case = cases()
-		.into_iter()
-		.find(|case| case.name == "a time range and a live join in one subscription")
-		.expect("the case is in the table");
+	let case = plain();
 	let source = Source::new();
 	source.write(&case);
-	let chain = Chain::new(&source, &case.copy).await;
+	let held = Range::from(Start::Time(1000)).with_end(2000);
+	let chain = Chain::new(&source, &[Ask { ranges: vec![held] }]).await;
 
 	chain.upstream.client_transport.set_latency(UPSTREAM);
-	let mut reader = subscribe(&chain.remote, &case.read).await.unwrap();
+	let join = Range::from(Start::Live {
+		min: None,
+		max: Some(Duration::from_secs(3600)),
+	});
+	let read = Ask {
+		ranges: vec![held, join],
+	};
+	let mut reader = subscribe(&chain.remote, &read).await.unwrap();
 	let mut got = Got::default();
 	got.read(&mut reader, 0).await;
 	assert_eq!(got.starts(), [1000, 2000], "the time range waited on the join");
 
 	chain.upstream.client_transport.set_latency(Duration::ZERO);
-	got.read(&mut reader, case.deliver.len()).await;
-	assert_eq!(got.delivered(case.frames, &case.open).await.unwrap(), case.deliver);
+	got.read(&mut reader, case.groups.len()).await;
+	assert_eq!(got.delivered(case.frames, &case.open).await.unwrap(), case.groups);
 }
 
 /// As [`chain_serves_a_placed_range_before_its_join`], for older history the warm relay
@@ -641,10 +658,7 @@ async fn chain_serves_a_placed_range_before_its_join() {
 /// answered first. Read newest first, so the reader holds no group for an older one.
 #[kio::test]
 async fn chain_serves_a_placed_range_before_older_history() {
-	let case = cases()
-		.into_iter()
-		.find(|case| case.name == "a time range and a live join in one subscription")
-		.expect("the case is in the table");
+	let case = plain();
 	let source = Source::new();
 	source.write(&case);
 	let held = Range::from(Start::Time(5000)).with_end(6000);

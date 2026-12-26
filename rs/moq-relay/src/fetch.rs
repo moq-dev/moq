@@ -48,7 +48,7 @@ pub(crate) async fn fetch_group(track: &moq_net::track::Consumer, start: Option<
 #[cfg(test)]
 mod test {
 	use super::*;
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::frame::Frame;
 
 	/// A newest group whose first frame is still arriving is still the newest group, and keeps

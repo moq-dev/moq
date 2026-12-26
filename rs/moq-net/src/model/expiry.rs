@@ -49,6 +49,9 @@ pub(super) struct Wakes {
 	/// above any read, so 0 serves both. Never lowered: a group that later fails or leaves
 	/// only sends the read the slow way.
 	newest: AtomicU64,
+	/// The highest key upstream reported as its largest group, or 0: an edge that may convict a
+	/// read before any group lands above it. Kept apart from `newest` since nothing landed.
+	reported: AtomicU64,
 	parked: kio::Lock<Parked>,
 }
 
@@ -125,6 +128,7 @@ impl Default for Wakes {
 			landing_waiters: AtomicBool::new(false),
 			arrival_waiters: AtomicBool::new(false),
 			newest: AtomicU64::new(0),
+			reported: AtomicU64::new(0),
 			parked: kio::Lock::default(),
 		}
 	}
@@ -221,20 +225,53 @@ impl Wakes {
 		self.landing_waiters.load(Ordering::Relaxed)
 	}
 
-	/// Park `waiter` until a group lands above `key`, returning whether one already
-	/// has. Needs no track lock: a group landing after it either wakes `waiter` or is seen.
+	/// Upstream reported group `key` as its largest: wake the reads below it, whose verdict no
+	/// longer waits on a group landing.
+	pub(super) fn report_edge(&self, key: u64) {
+		self.reported.fetch_max(key, Ordering::Relaxed);
+		// Pairs with the fence in `watch_landing`.
+		fence(Ordering::SeqCst);
+		if !self.landing_waiters.load(Ordering::Relaxed) {
+			return;
+		}
+		let mut woken = Vec::new();
+		{
+			let mut parked = self.parked.lock();
+			let parked = &mut *parked;
+			while let Some(entry) = parked.landings.first_entry()
+				&& *entry.key() < key
+			{
+				woken.push(entry.remove());
+			}
+			while let Some(entry) = parked.held.lists.first_entry()
+				&& *entry.key() <= key
+			{
+				woken.push(entry.remove());
+			}
+			parked.held.drained();
+			self.landing_waiters.store(
+				!parked.landings.is_empty() || !parked.held.lists.is_empty(),
+				Ordering::Relaxed,
+			);
+		}
+		woken.iter_mut().for_each(kio::WaiterList::wake);
+	}
+
+	/// Park `waiter` until a group lands above `key` or upstream reports one there, returning
+	/// whether either already has. Needs no track lock: one coming after it either wakes
+	/// `waiter` or is seen.
 	///
-	/// `false` means no servable group ever landed above `key`, so it has no successor
-	/// and neither of the budget's clocks can convict it yet.
+	/// `false` means no servable group ever landed above `key` and upstream named none, so it
+	/// has no successor and neither of the budget's clocks can convict it yet.
 	pub(super) fn watch_landing(&self, key: u64, waiter: &kio::Waiter) -> bool {
 		{
 			let mut parked = self.parked.lock();
 			parked.landings.entry(key).or_default().register(waiter);
 			self.landing_waiters.store(true, Ordering::Relaxed);
 		}
-		// Pairs with the fence in `land`.
+		// Pairs with the fences in `land` and `report_edge`.
 		fence(Ordering::SeqCst);
-		self.newest.load(Ordering::Relaxed) > key
+		self.newest.load(Ordering::Relaxed) > key || self.reported.load(Ordering::Relaxed) > key
 	}
 
 	/// Park `waiter`, holding group `key` from another copy, until it or a group

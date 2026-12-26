@@ -4,7 +4,7 @@
 
 use super::{Grant, Role, lease, tests};
 use crate::auth::Lease;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_auth::Prefix;
 use std::rc::{Rc, Weak};
 use std::sync::{
@@ -147,7 +147,7 @@ impl Watch {
 						};
 					} else {
 						assert!(result.is_pending());
-						let credential = &refresh.credentials[&0];
+						let credential = refresh.credentials.iter().find(|(id, _)| *id == 0).unwrap().1;
 						let expected = grant(if narrowed { "live/room" } else { "live" });
 						assert_eq!(credential.grant, expected);
 						for role in [None, Some(Role::Publisher), Some(Role::Subscriber)] {
@@ -231,7 +231,7 @@ fn lease_changes_propagate() {
 	);
 	kio::clock::Manual::new().install(runtime.handle());
 	RUNTIME.set(Rc::downgrade(&runtime));
-	let check = || kla::checker(Watch::default()).exact();
+	let check = || klaw::checker(Watch::default()).exact();
 	check()
 		.live(&[
 			Property::<Watch>::leads_to(

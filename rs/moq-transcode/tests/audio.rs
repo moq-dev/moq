@@ -11,6 +11,7 @@ const AAC: &[u8] = include_bytes!("../../moq-audio/src/decode/test_data/aac-4410
 /// 5.1 tones, one per speaker: FL 400 Hz, FR 700, FC 1000, LFE 80, SL 1300, and SR 1600.
 const AC3: &[u8] = include_bytes!("../../moq-audio/src/decode/test_data/ac3-surround.ts");
 const EAC3: &[u8] = include_bytes!("../../moq-audio/src/decode/test_data/eac3-surround.ts");
+const OPUS: &[u8] = include_bytes!("../../moq-audio/src/decode/test_data/opus-surround.ts");
 
 fn config() -> Config {
 	let mut config = Config::default();
@@ -141,11 +142,19 @@ fn power(samples: &[f32], channel: usize, start: usize, hz: f32) -> f32 {
 	re * re + im * im
 }
 
-/// Broadcast 5.1 AC-3 and E-AC-3 from MPEG-TS transcode to stereo Opus on every host,
-/// each side keeping its own speakers' tones.
+/// Broadcast 5.1 AC-3 and E-AC-3 from MPEG-TS transcode to stereo Opus and AAC, and 5.1 Opus to
+/// AAC, on every host, each side keeping its own speakers' tones.
 #[tokio::test(start_paused = true)]
-async fn audio_only_dolby_to_opus() {
-	for (ts, codec) in [(AC3, AudioCodec::Ac3), (EAC3, AudioCodec::Ec3)] {
+async fn audio_only_surround_to_stereo() {
+	let aac = || AudioCodec::from(hang::catalog::AAC { profile: 2 });
+	for (ts, codec, target, encoded) in [
+		(AC3, AudioCodec::Ac3, encode::Codec::Opus, AudioCodec::Opus),
+		(EAC3, AudioCodec::Ec3, encode::Codec::Opus, AudioCodec::Opus),
+		(AC3, AudioCodec::Ac3, encode::Codec::Aac, aac()),
+		(EAC3, AudioCodec::Ec3, encode::Codec::Aac, aac()),
+		(OPUS, AudioCodec::Opus, encode::Codec::Aac, aac()),
+	] {
+		let codec = format!("{codec} to {encoded}");
 		let mut input = broadcast::Info::new().produce();
 		let source = input.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut input, Default::default()).unwrap();
@@ -153,10 +162,12 @@ async fn audio_only_dolby_to_opus() {
 		// Start listening in the first group. A late live join deliberately skips history.
 		let split = 188 * 34;
 		import.decode_at(&ts[..split], None).unwrap();
-		let mut output = Output::new(source, config());
+		let mut config = Config::default();
+		config.audio.push(AudioRung::new(target));
+		let mut output = Output::new(source, config);
 		let audio = output.audio().await;
 		let (name, entry) = audio.enabled().next().unwrap();
-		assert_eq!(entry.codec, AudioCodec::Opus, "{codec}");
+		assert_eq!(entry.codec, encoded, "{codec}");
 		assert_eq!((entry.sample_rate, entry.channel_count), (48_000, 2), "{codec}");
 		let mut options = decode::Options::default();
 		options.delay.max = None;
@@ -178,8 +189,13 @@ async fn audio_only_dolby_to_opus() {
 				other => panic!("{codec}: unexpected audio event: {other:?}"),
 			}
 		}
-		// Seven 1536-frame syncframes.
-		assert_eq!(samples.len() / 2, 7 * 1536, "{codec}");
+		// Seven 1536-frame syncframes, or 21 Opus packets of 960, which AAC pads to whole packets
+		// after its priming.
+		let source = if ts == OPUS { 21 * 960 } else { 7 * 1536 };
+		match target {
+			encode::Codec::Opus => assert_eq!(samples.len() / 2, source, "{codec}"),
+			_ => assert!(samples.len() / 2 >= source, "{codec}: {} frames", samples.len() / 2),
+		}
 		// Left takes FL and SL, right FR and SR, each at least 20 dB over the other side.
 		for (left, right) in [(400.0, 700.0), (1300.0, 1600.0)] {
 			assert!(
@@ -221,7 +237,7 @@ fn pcm(start: u64, frames: usize) -> Frame {
 }
 
 async fn live(split: bool) -> Vec<(u64, Bytes)> {
-	let (input, _catalog, track) = source();
+	let (input, _catalog, mut track) = source();
 	let mut output = Output::new(input.consume(), config());
 	let mut demand = track.demand();
 	let rung = output.track().await;
@@ -233,6 +249,14 @@ async fn live(split: bool) -> Vec<(u64, Bytes)> {
 		.ordered();
 	assert!(demand.wanted_changed().await.unwrap());
 	let mut group = track.append_group(pcm(0, 480)).unwrap();
+	// The feed joins at the latest group, then keeps every one from there.
+	let joined = [track::Start::Time(0)];
+	while track
+		.subscription_changed()
+		.await
+		.unwrap()
+		.is_none_or(|asked| !asked.ranges.iter().map(|range| range.start).eq(joined))
+	{}
 	for i in 1..6 {
 		let start = i * 10_000;
 		if split {
@@ -420,12 +444,7 @@ fn unavailable_targets_fail_before_publication() {
 	let output = broadcast::Info::new().produce();
 	let mut config = config();
 	config.audio[0].layout = Some(moq_audio::Layout::FivePointOne);
-	assert!(Transcoder::new(source.consume(), output.clone(), config.clone()).is_err());
-	#[cfg(target_os = "linux")]
-	{
-		config.audio[0] = AudioRung::new(encode::Codec::Aac);
-		assert!(Transcoder::new(source.consume(), output, config).is_err());
-	}
+	assert!(Transcoder::new(source.consume(), output, config).is_err());
 }
 
 /// A pause discards the unfinished 10 ms from the first group. The first complete
@@ -510,12 +529,8 @@ async fn opus_pre_skip_applies_once() {
 		group.write_frame(packet(index)).unwrap();
 	}
 	group.finish_at(120_000).unwrap();
-	let mut targets = vec![AudioRung::new(encode::Codec::Pcm)];
-	if cfg!(any(target_os = "windows", target_os = "macos")) {
-		targets.push(AudioRung::new(encode::Codec::Aac));
-	}
 	let mut config = config();
-	config.audio = targets;
+	config.audio = vec![AudioRung::new(encode::Codec::Pcm), AudioRung::new(encode::Codec::Aac)];
 	let mut output = Output::new(input.consume(), config);
 	let expected = Timestamp::from_scale((6 * 960 - encoder.delay()) as u64, 48_000)
 		.unwrap()
@@ -631,7 +646,8 @@ async fn an_expired_live_group_cannot_be_remade_as_a_cold_fill() {
 		.unwrap()
 		.finish_at(140_000)
 		.unwrap();
-	assert_eq!(sub.recv_group().await.unwrap().unwrap().start, 120_000);
+	// The group that was newest as it joined, 60 ms, goes out too, on either side of this one.
+	while sub.recv_group().await.unwrap().unwrap().start != 120_000 {}
 	drop(group);
 	drop(sub);
 	while demand.wanted_changed().await.unwrap() {}

@@ -1,6 +1,6 @@
 //! The group keys a reader handed out, so it never hands one out twice.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use rangemap::RangeSet;
 
@@ -25,6 +25,10 @@ pub(super) struct Delivered {
 	/// them: a range added later owes each it holds (see [`Self::reopen`]). Always within `runs`,
 	/// and never more runs than [`Self::fold_below`] leaves.
 	unjudged: RangeSet<u64>,
+	/// What each fold passed of the keys the reader's ranges hold, and the budget that gave them
+	/// up, until its record takes them (see [`Record::give_up_passed`](super::record::Record)).
+	/// `None` for a reader that tells no wire, which nothing waits on.
+	passed: Option<Vec<(std::ops::Range<u64>, Duration)>>,
 }
 
 impl Delivered {
@@ -76,7 +80,9 @@ impl Delivered {
 		if groups.is_empty() {
 			return;
 		}
-		self.unjudged.remove(groups.clone());
+		if !self.unjudged.is_empty() {
+			self.unjudged.remove(groups.clone());
+		}
 		self.merge_run(groups);
 	}
 
@@ -87,18 +93,23 @@ impl Delivered {
 		};
 		let mut first = groups.start;
 		// A run ending at or just below the first key joins it.
+		let mut extended = false;
 		if let Some((&start, &end)) = self.runs.range(..=first).next_back()
 			&& end + 1 >= first
 		{
 			first = start;
 			last = last.max(end);
+			extended = true;
 		}
 		// So does every run starting inside it or just past it.
-		let joined: Vec<u64> = self.runs.range(first..=last + 1).map(|(&start, _)| start).collect();
-		for start in joined {
-			if let Some(end) = self.runs.remove(&start) {
-				last = last.max(end);
-			}
+		let from = if extended {
+			std::ops::Bound::Excluded(first)
+		} else {
+			std::ops::Bound::Included(first)
+		};
+		while let Some((&start, &end)) = self.runs.range((from, std::ops::Bound::Included(last + 1))).next() {
+			self.runs.remove(&start);
+			last = last.max(end);
 		}
 		self.runs.insert(first, last);
 	}
@@ -273,6 +284,32 @@ impl Delivered {
 		}
 	}
 
+	/// Before a fold below `floor`, keep the gaps it closes that `missable` holds and the `budget`
+	/// giving them up, for [`Self::take_passed`]. Only from the group a range `named` on, or where
+	/// none does, from the lowest handed out: the wire says where such a range starts.
+	pub fn keep_folded(&mut self, floor: u64, missable: Option<&Cover>, named: Option<u64>, budget: Duration) {
+		let (Some(missable), Some(lowest)) = (missable, self.runs.keys().next()) else {
+			return;
+		};
+		let from = named.unwrap_or(*lowest).max(self.floor());
+		let Some(mut passed) = self.passed.take() else { return };
+		for gap in self.gaps(from..floor) {
+			let held = missable.within(gap.start, gap.end - 1);
+			passed.extend(held.map(|run| (*run.start()..*run.end() + 1, budget)));
+		}
+		self.passed = Some(passed);
+	}
+
+	/// Keep what each fold passes from now on, for [`Self::take_passed`].
+	pub fn keep_passed(&mut self) {
+		self.passed.get_or_insert_default();
+	}
+
+	/// What folds passed since the last call, and the budget that gave each run up.
+	pub fn take_passed(&mut self) -> Vec<(std::ops::Range<u64>, Duration)> {
+		self.passed.as_mut().map(std::mem::take).unwrap_or_default()
+	}
+
 	/// Bounding span covering keys closed by budget retirement or skip compaction without
 	/// having been reported.
 	pub fn unreported(&self) -> std::ops::Range<u64> {
@@ -314,22 +351,30 @@ impl Delivered {
 	}
 
 	/// Take back each key a fold counted as handed out unjudged that `judged` now holds, so it
-	/// is owed again.
-	pub fn reopen(&mut self, judged: &Cover) {
-		let held: Vec<std::ops::Range<u64>> = (self.unjudged.iter())
-			.flat_map(|run| judged.within(run.start, run.end - 1))
-			.map(|run| *run.start()..*run.end() + 1)
-			.collect();
-		for run in held {
-			self.remove(run);
+	/// is owed again, returning the runs taken back.
+	pub fn reopen(&mut self, judged: &Cover) -> Vec<std::ops::Range<u64>> {
+		if self.unjudged.is_empty() {
+			return Vec::new();
 		}
+		let mut held = Vec::new();
+		for run in self.unjudged.iter() {
+			for hit in judged.within(run.start, run.end - 1) {
+				held.push(*hit.start()..*hit.end() + 1);
+			}
+		}
+		for run in &held {
+			self.remove(run.clone());
+		}
+		held
 	}
 
 	/// Count every key below `floor` as handed out for good: none is owed again, whatever
 	/// range is added later.
 	pub fn settle_below(&mut self, floor: u64) {
 		self.forget_below(floor);
-		self.unjudged.remove(0..floor);
+		if !self.unjudged.is_empty() {
+			self.unjudged.remove(0..floor);
+		}
 		if self.unreported.end <= floor {
 			self.unreported = 0..0;
 		} else if self.unreported.start < floor {
@@ -344,7 +389,9 @@ impl Delivered {
 			return;
 		}
 		self.forget_below(floor);
-		self.unjudged.remove(0..floor);
+		if !self.unjudged.is_empty() {
+			self.unjudged.remove(0..floor);
+		}
 	}
 
 	/// Count every key below `floor` as handed out.

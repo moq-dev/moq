@@ -202,7 +202,7 @@ mod decode {
 }
 
 mod origin {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::{Error, Path, Prefixes, broadcast, origin};
 	use swole::bench;
 

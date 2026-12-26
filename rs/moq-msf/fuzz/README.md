@@ -25,13 +25,15 @@ catalogs in both drafts with every track field, and `fixtures/catalog-names.json
 
 The input is catalog text. Beyond "does not panic", a catalog that parses serializes to
 the newest draft, which parses back to the same catalog and serializes to the same text:
-a relay or player that rewrites a catalog never changes what it says. `moq-mux`'s `catalog`
-target covers reading the catalog track itself.
+a relay or player that rewrites a catalog never changes what it says, except that
+`maxGroupDuration` rounds up to a whole millisecond. `moq-mux`'s `catalog` target covers
+reading the catalog track itself.
 
 ## When something fails
 
 Fix the bug, then commit the input under `regressions/msf/`, which
-`fuzz::tests::regressions` replays as part of the normal test suite. An input `js/msf`
-decodes differently also goes into `../fixtures/`. Reference it explicitly in both
-`rs/moq-msf/src/lib.rs` and `js/msf/src/catalog.test.ts`, following the
-`catalog-names.json` tests. Neither suite discovers fixtures automatically.
+`fuzz::tests::regressions` replays as part of the normal test suite. A catalog
+JavaScript accepts, refuses, or converts differently also goes into
+`../fixtures/catalog-parity.json`, which `moq-mux` (`catalog/msf/consumer/test/parity.rs`)
+and `js/watch/src/msf.test.ts` both replay, from the wire to the hang catalog. It is not a
+seed: many of its cases are refused, and every seed must be accepted.

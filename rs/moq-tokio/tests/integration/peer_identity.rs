@@ -1,62 +1,14 @@
 //! The server a client's TLS dial verified, read back from its [`moq_tokio::Connection`].
 
-use std::path::PathBuf;
-use std::time::Duration;
+use crate::support::*;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A private CA and the `localhost` leaf it issued, as PEM files.
-struct Pki {
-	_dir: tempfile::TempDir,
-	ca: PathBuf,
-	cert: PathBuf,
-	key: PathBuf,
-	/// The CA's SHA-256 fingerprint, as a server serving it would report.
-	ca_fingerprint: String,
-}
-
-fn pki() -> Pki {
-	use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyUsagePurpose};
-	use rind_rcgen::KeyPair;
-
-	let dir = tempfile::tempdir().unwrap();
-	let write = |name: &str, contents: String| {
-		let path = dir.path().join(name);
-		std::fs::write(&path, contents).unwrap();
-		path
-	};
-	let key_pem = |key: &KeyPair| pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der()));
-
-	let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-	let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
-	ca_params.serial_number = Some(1u64.into());
-	ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-	ca_params.distinguished_name.push(DnType::CommonName, "moq test CA");
-	ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-	let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-	let issuer = Issuer::from_params(&ca_params, &ca_key);
-
-	let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-	let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-	params.serial_number = Some(2u64.into());
-	params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-	let cert = params.signed_by(&key, &issuer).unwrap();
-
-	let ca = write("ca.pem", ca_cert.pem());
-	let ca_key_path = write("ca.key", key_pem(&ca_key));
-	// Fingerprint the CA the way a server reports its own certificate, independently of lineage.
+/// The CA's SHA-256 fingerprint the way a server reports its own certificate, independently
+/// of lineage.
+fn fingerprint(pem: &Pem) -> String {
 	let mut served = moq_tokio::tls::Listen::default();
-	served.cert = vec![ca.clone()];
-	served.key = vec![ca_key_path];
-	let ca_fingerprint = served.load().unwrap().certificates().fingerprints().remove(0);
-
-	Pki {
-		ca,
-		cert: write("server.pem", cert.pem()),
-		key: write("server.key", key_pem(&key)),
-		ca_fingerprint,
-		_dir: dir,
-	}
+	served.cert = vec![pem.cert.clone()];
+	served.key = vec![pem.key.clone()];
+	served.load().unwrap().certificates().fingerprints().remove(0)
 }
 
 /// Accept and serve every session `server` hands over until the test ends.
@@ -74,16 +26,13 @@ fn serve(mut server: moq_tokio::Listener) {
 
 /// Dial `url` once, without reconnecting.
 async fn dial(client: &moq_tokio::Client, url: String) -> moq_tokio::Connection {
-	kio::clock::timeout(
-		TIMEOUT,
-		client
-			.clone()
-			.with_reconnect(false)
-			.connect(url.parse::<url::Url>().unwrap()),
-	)
-	.await
-	.unwrap_or_else(|_| panic!("{url}: timed out"))
-	.unwrap_or_else(|err| panic!("{url}: {err}"))
+	let connection = client
+		.clone()
+		.with_reconnect(false)
+		.connect(url.parse::<url::Url>().unwrap());
+	within(&url, connection)
+		.await
+		.unwrap_or_else(|err| panic!("{url}: {err}"))
 }
 
 /// Every TLS transport reports the server certificate its handshake verified against a
@@ -91,14 +40,14 @@ async fn dial(client: &moq_tokio::Client, url: String) -> moq_tokio::Connection 
 #[tokio::test]
 async fn a_verified_dial_reports_the_server() {
 	kio::clock::host_time(); // real sockets
-	let pki = pki();
+	let pki = Authority::new();
 
 	let mut listen = moq_tokio::listen::Config::default();
 	listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	listen.tcp.tls = Some(true);
-	listen.tls.cert = vec![pki.cert.clone()];
-	listen.tls.key = vec![pki.key.clone()];
+	listen.tls.cert = vec![pki.server.cert.clone()];
+	listen.tls.key = vec![pki.server.key.clone()];
 	let server = listen.init(Default::default()).unwrap();
 	let leaf = server.certificates().fingerprints().remove(0);
 	let server = server.listen().await.unwrap();
@@ -107,7 +56,7 @@ async fn a_verified_dial_reports_the_server() {
 	serve(server);
 
 	let mut connect = moq_tokio::connect::Config::default();
-	connect.tls.root = vec![pki.ca.clone()];
+	connect.tls.root = vec![pki.ca.cert.clone()];
 	connect.tls.system_roots = Some(false);
 	// Dial the IP while verifying the leaf's `localhost` name.
 	connect.tls.host_name = Some("localhost".to_string());
@@ -126,7 +75,7 @@ async fn a_verified_dial_reports_the_server() {
 		assert_eq!(identity.name().as_deref(), Some("localhost"), "{url}");
 		assert_eq!(
 			identity.lineage().unwrap(),
-			vec![leaf.clone(), pki.ca_fingerprint.clone()],
+			vec![leaf.clone(), fingerprint(&pki.ca)],
 			"{url}"
 		);
 	}
@@ -139,7 +88,7 @@ async fn an_unauthenticated_dial_reports_no_server() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	kio::clock::host_time(); // real sockets
-	let pki = pki();
+	let pki = Authority::new();
 
 	// The `http://` dial below fetches its pin over TCP on the QUIC listener's port number, so
 	// hold a TCP port first and bind QUIC on the same number, retrying if UDP has it taken.
@@ -148,8 +97,8 @@ async fn an_unauthenticated_dial_reports_no_server() {
 			let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 			let mut listen = moq_tokio::listen::Config::default();
 			listen.bind = Some(moq_tokio::listen::Bind::Addr(http.local_addr().unwrap()));
-			listen.tls.cert = vec![pki.cert.clone()];
-			listen.tls.key = vec![pki.key.clone()];
+			listen.tls.cert = vec![pki.server.cert.clone()];
+			listen.tls.key = vec![pki.server.key.clone()];
 			if let Ok(server) = listen.init(Default::default()) {
 				break 'bound (http, server);
 			}

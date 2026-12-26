@@ -2,8 +2,29 @@
 //!
 //! Run with `cargo bench -p moq-relay --bench http_idle`.
 
+#[expect(
+	dead_code,
+	unused_imports,
+	reason = "the benchmark omits the WebSocket route and test harness"
+)]
 #[path = "../src/listener/idle.rs"]
 mod idle;
+
+/// What `idle` takes from the relay's drain, which no listener here joins.
+mod shutdown {
+	#[derive(Clone)]
+	pub enum Observer {}
+	pub enum ServingHttp {}
+
+	impl Observer {
+		pub fn serve_http(&self) -> ServingHttp {
+			match *self {}
+		}
+		pub fn is_draining(&self) -> bool {
+			match *self {}
+		}
+	}
+}
 
 use axum::{
 	body::Body,
@@ -23,16 +44,16 @@ use tower_service::Service;
 
 #[derive(Clone)]
 struct Respond;
-impl Service<Request<()>> for Respond {
+impl<B> Service<Request<B>> for Respond {
 	type Response = Response<Body>;
 	type Error = Infallible;
 	type Future = Ready<Result<Self::Response, Self::Error>>;
 	fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
 		Poll::Ready(Ok(()))
 	}
-	fn call(&mut self, request: Request<()>) -> Self::Future {
+	fn call(&mut self, request: Request<B>) -> Self::Future {
 		let body = if request.uri().path() == "/held" {
-			Body::from_stream(futures::stream::pending::<Result<bytes::Bytes, Infallible>>())
+			Body::from_stream(futures_util::stream::pending::<Result<bytes::Bytes, Infallible>>())
 		} else {
 			Body::empty()
 		};
@@ -73,7 +94,7 @@ fn http_idle_baseline(baseline: &mut Baseline) -> Response<Body> {
 	runtime.block_on(async {
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 		assert!(matches!(Pin::new(io).poll_write(&mut cx, &[]), Poll::Ready(Ok(0))));
-		service.call(Request::new(())).await.unwrap()
+		service.call(Request::new(Body::empty())).await.unwrap()
 	})
 }
 
@@ -114,6 +135,7 @@ fn idle(held: Held) -> Idle {
 		let acceptor = idle::Acceptor {
 			inner: DefaultAcceptor::new(),
 			timeout: Some(std::time::Duration::from_secs(30)),
+			shutdown: None,
 		};
 		let mut clients = Vec::new();
 		let mut peers = Vec::new();
@@ -124,7 +146,7 @@ fn idle(held: Held) -> Idle {
 			for _ in 0..held.held {
 				responses.push(
 					service
-						.call(Request::builder().uri("/held").body(()).unwrap())
+						.call(Request::builder().uri("/held").body(Body::empty()).unwrap())
 						.await
 						.unwrap(),
 				);
@@ -149,7 +171,7 @@ fn http_idle(idle: &mut Idle) -> Response<Body> {
 	let response = idle.runtime.block_on(async {
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 		assert!(matches!(Pin::new(io).poll_write(&mut cx, &[]), Poll::Ready(Ok(0))));
-		service.call(Request::new(())).await.unwrap()
+		service.call(Request::new(Body::empty())).await.unwrap()
 	});
 	idle.next = (idle.next + 1) % idle.clients.len();
 	response
@@ -210,14 +232,14 @@ mod http_admission {
 
 	#[bench(args = shapes(), setup = admission)]
 	fn plain(admission: &Admission) {
-		let accepted = idle::Admission::new(admission.admission.enter().unwrap());
+		let accepted = idle::Admission::new(admission.admission.enter().unwrap(), None);
 		drop(black_box(accepted.take().unwrap()));
 	}
 
 	#[bench(args = shapes(), setup = admission)]
 	fn upgrade(admission: &Admission) {
-		let accepted = idle::Admission::new(admission.admission.enter().unwrap());
-		let request = idle::Admission::new(accepted.take().unwrap());
+		let accepted = idle::Admission::new(admission.admission.enter().unwrap(), None);
+		let request = idle::Admission::new(accepted.take().unwrap(), None);
 		drop(black_box(request.take().unwrap()));
 	}
 }

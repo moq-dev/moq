@@ -69,86 +69,59 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn build_appends_bare_alpns_by_default() {
-		let out = build([("moq-lite-04", &[Version::QMux01][..])], false);
-		assert_eq!(out, vec!["qmux-01.moq-lite-04", "qmux-02", "qmux-01", "qmux-00"]);
+	fn build_lists_what_is_offered() {
+		use Version::*;
+		type Entries = &'static [(&'static str, &'static [Version])];
+		let cases: [(Entries, bool, &[&str]); 6] = [
+			// The bare versions follow unless a protocol is required.
+			(
+				&[("lite", &[QMux01])],
+				false,
+				&["qmux-01.lite", "qmux-02", "qmux-01", "qmux-00"],
+			),
+			(&[], false, &["qmux-02", "qmux-01", "qmux-00"]),
+			(&[], true, &[]),
+			(
+				&[("lite", &[QMux01]), ("transport", &[QMux00])],
+				true,
+				&["qmux-01.lite", "qmux-00.transport"],
+			),
+			// The listed versions keep their order, and none means every draft.
+			(&[("lite", &[QMux00, QMux01])], true, &["qmux-00.lite", "qmux-01.lite"]),
+			(
+				&[("lite", &[])],
+				true,
+				&["qmux-02.lite", "qmux-01.lite", "qmux-00.lite"],
+			),
+		];
+		for (entries, require_protocol, expected) in cases {
+			assert_eq!(
+				build(entries.iter().copied(), require_protocol),
+				expected,
+				"{entries:?}, {require_protocol}"
+			);
+		}
 	}
 
 	#[test]
-	fn build_emits_only_prefixed_pairs_when_require_protocol() {
-		let out = build(
-			[
-				("moq-lite-04", &[Version::QMux01][..]),
-				("moq-transport-18", &[Version::QMux00][..]),
-			],
-			true,
-		);
-		assert_eq!(out, vec!["qmux-01.moq-lite-04", "qmux-00.moq-transport-18"]);
-	}
-
-	#[test]
-	fn build_expands_empty_versions_to_all_qmux_drafts() {
-		let out = build([("moq-lite-04", &[][..])], true);
-		assert_eq!(
-			out,
-			vec!["qmux-02.moq-lite-04", "qmux-01.moq-lite-04", "qmux-00.moq-lite-04"]
-		);
-	}
-
-	#[test]
-	fn build_emits_one_pair_per_listed_version() {
-		let out = build([("moq-lite-04", &[Version::QMux00, Version::QMux01][..])], true);
-		assert_eq!(out, vec!["qmux-00.moq-lite-04", "qmux-01.moq-lite-04"]);
-	}
-
-	#[test]
-	fn build_empty_by_default_emits_only_bare_alpns() {
-		let entries: [(&str, &[Version]); 0] = [];
-		let out = build(entries, false);
-		assert_eq!(out, vec!["qmux-02", "qmux-01", "qmux-00"]);
-	}
-
-	#[test]
-	fn build_empty_with_require_protocol_emits_nothing() {
-		let entries: [(&str, &[Version]); 0] = [];
-		let out = build(entries, true);
-		assert!(out.is_empty());
-	}
-
-	#[test]
-	fn parse_recognises_prefixed_pairs() {
-		assert_eq!(
-			parse(Some("qmux-02.moq-lite-04")).unwrap(),
-			(Version::QMux02, Some("moq-lite-04".to_string()))
-		);
-		assert_eq!(
-			parse(Some("qmux-01.moq-lite-04")).unwrap(),
-			(Version::QMux01, Some("moq-lite-04".to_string()))
-		);
-		assert_eq!(
-			parse(Some("qmux-00.moq-transport-18")).unwrap(),
-			(Version::QMux00, Some("moq-transport-18".to_string()))
-		);
-	}
-
-	#[test]
-	fn parse_recognises_bare_versions() {
-		assert_eq!(parse(Some("qmux-02")).unwrap(), (Version::QMux02, None));
-		assert_eq!(parse(Some("qmux-01")).unwrap(), (Version::QMux01, None));
-		assert_eq!(parse(Some("qmux-00")).unwrap(), (Version::QMux00, None));
-	}
-
-	#[test]
-	fn parse_refuses_anything_else() {
+	fn parse_reads_only_qmux_versions() {
+		for (name, version) in [
+			("qmux-02", Version::QMux02),
+			("qmux-01", Version::QMux01),
+			("qmux-00", Version::QMux00),
+		] {
+			assert_eq!(parse(Some(name)).unwrap(), (version, None));
+			let pair = format!("{name}.moq-lite-04");
+			assert_eq!(parse(Some(&pair)).unwrap(), (version, Some("moq-lite-04".to_string())));
+			let empty = format!("{name}.");
+			assert!(matches!(parse(Some(&empty)), Err(Error::InvalidProtocol(_))), "{empty}");
+		}
 		for alpn in [
 			None,
 			Some(""),
 			Some("h2"),
 			Some("webtransport"),
 			Some("webtransport.moq-lite-04"),
-			Some("qmux-02."),
-			Some("qmux-01."),
-			Some("qmux-00."),
 		] {
 			assert!(
 				matches!(parse(alpn), Err(Error::InvalidProtocol(_))),

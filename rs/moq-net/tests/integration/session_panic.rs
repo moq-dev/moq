@@ -64,7 +64,7 @@ async fn publish(version: Version, relay: &origin::Producer, hop: u64, name: &st
 		}));
 		(session, driver)
 	};
-	let (client, (server, server_driver)) = futures::join!(client, server);
+	let (client, (server, server_driver)) = futures_util::future::join(client, server).await;
 
 	Publisher {
 		client,

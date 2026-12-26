@@ -20,7 +20,7 @@ pub struct TestRelay {
 }
 
 /// The [`Config`] [`test_relay`] starts: ephemeral loopback ports, a generated
-/// certificate, and public access to every path.
+/// certificate, public access to every path, and an unbounded cache.
 ///
 /// Adjust it, such as `stats.enabled = true`, then pass it to [`TestRelay::start`].
 pub fn test_config() -> Config {
@@ -30,6 +30,9 @@ pub fn test_config() -> Config {
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
 	config.auth.public = vec![moq_auth::Prefix::all()];
+	// The default governor follows the host's free memory, so what a test's relay keeps would
+	// depend on what else the machine runs.
+	config.cache.headroom = Some("none".parse().expect("valid size"));
 	config
 }
 
@@ -66,6 +69,24 @@ impl TestRelay {
 			url,
 		})
 	}
+}
+
+/// How a listener whose clients may send `window` bytes takes tunnel links for `cluster`, as the
+/// relay's own listeners do. `None` unless [`Options::kixel`](crate::cluster::Options::kixel)
+/// enables them.
+#[cfg(feature = "_kixel")]
+pub fn links(cluster: &crate::cluster::Cluster, window: u64) -> Option<moq_tokio::link::Config> {
+	cluster.links(window)
+}
+
+/// Serve whatever a listener with [`links`] accepted, as the relay's own listeners do.
+#[cfg(feature = "_kixel")]
+pub fn accepted(
+	peer: moq_tokio::server::Peer,
+	cluster: crate::cluster::Cluster,
+	auth: crate::auth::Auth,
+) -> crate::Connection {
+	crate::Connection::peer(peer, cluster, auth)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! A capped grant over QUIC is admitted and holds its session to its caps, and every
+//! QMux and QUIC enforce live grants in both directions. Every QUIC
 //! session holds only the SETUP window until it is admitted, on kio's QUIC simulator and
 //! the io_uring workers alike.
 //!
@@ -33,11 +33,10 @@ fn grant(publish: Option<u64>, subscribe: Option<u64>) -> moq_auth::Grant {
 	grant
 }
 
-/// Where a relay's QUIC listener is, and the clients and sockets that reach it.
+/// Where a relay's listener is, and the clients and sockets that reach it.
 enum Dial {
 	/// Real sockets on loopback.
-	#[cfg(uring)]
-	Real(u16),
+	Real(url::Url),
 	/// A simulated host serving at `addr`, trusting `fingerprints`.
 	#[cfg(feature = "test-support")]
 	Sim {
@@ -52,8 +51,7 @@ impl Dial {
 	fn client(&self, host: std::net::IpAddr) -> moq_tokio::Client {
 		let _ = host;
 		match self {
-			#[cfg(uring)]
-			Dial::Real(_) => {
+			Dial::Real(..) => {
 				let mut config = moq_tokio::connect::Config::default();
 				config.tls.insecure = Some(true);
 				config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
@@ -79,8 +77,7 @@ impl Dial {
 
 	fn addr(&self) -> SocketAddr {
 		match self {
-			#[cfg(uring)]
-			Dial::Real(port) => ([127, 0, 0, 1], *port).into(),
+			Dial::Real(url) => ([127, 0, 0, 1], url.port().unwrap()).into(),
 			#[cfg(feature = "test-support")]
 			Dial::Sim { addr, .. } => *addr,
 		}
@@ -88,8 +85,7 @@ impl Dial {
 
 	fn url(&self) -> url::Url {
 		match self {
-			#[cfg(uring)]
-			Dial::Real(port) => format!("https://localhost:{port}/room").parse().unwrap(),
+			Dial::Real(url) => url.clone(),
 			#[cfg(feature = "test-support")]
 			Dial::Sim { addr, .. } => format!("moqt://{addr}/room").parse().unwrap(),
 		}
@@ -99,8 +95,7 @@ impl Dial {
 	fn endpoint(&self, host: std::net::IpAddr) -> driver::endpoint::Endpoint {
 		let _ = host;
 		let socket: driver::endpoint::Socket = match self {
-			#[cfg(uring)]
-			Dial::Real(_) => std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+			Dial::Real(..) => std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
 			#[cfg(feature = "test-support")]
 			Dial::Sim { network, .. } => (Box::new(network.bind(SocketAddr::new(host, 4433)))
 				as Box<dyn driver::endpoint::AsyncUdpSocket>)
@@ -116,16 +111,48 @@ async fn connect(
 	client: moq_tokio::Client,
 	admissions: &mut Admissions,
 	grant: moq_auth::Grant,
-) -> moq_tokio::Connection {
+) -> (moq_tokio::Connection, moq_auth::lease::Producer) {
+	// Exercise both admission and a live revalidation on every QMux listener.
+	let revalidate = matches!(dial, Dial::Real(url) if url.scheme() != "https") && grant.subscribe.rate.is_some();
+	let mut initial = grant.clone();
+	if revalidate {
+		initial.subscribe.rate = None;
+	}
+	let (producer, consumer) = moq_auth::lease::Producer::new(initial);
 	let connecting = client.connect(dial.url());
 	let admitting = async {
 		let admission = admissions.next().await.expect("admission");
-		admission.grant(moq_auth::lease::Consumer::fixed(grant));
+		admission.grant(consumer);
 	};
 	let (connection, ()) = kio::clock::timeout(TIMEOUT, async { tokio::join!(connecting, admitting) })
 		.await
 		.expect("connect timeout");
-	connection.expect("connect failed")
+	let connection = connection.expect("connect failed");
+	if revalidate {
+		producer.update(grant);
+	}
+	(connection, producer)
+}
+
+/// Wait for `step` of the transfer on `path`, or fail with what the `[publisher, subscriber]`
+/// sessions had moved, lost, and waited on credit for, so a stall names its side.
+async fn progress<F: std::future::Future>(
+	step: &str,
+	path: &str,
+	sessions: [&moq_tokio::Connection; 2],
+	future: F,
+) -> F::Output {
+	if let Ok(output) = kio::clock::timeout(TIMEOUT, future).await {
+		return output;
+	}
+	// The first read asks each session's driver for a fresh sample.
+	let stalled = sessions.map(|session| session.monitor().stats());
+	kio::clock::sleep(Duration::from_millis(500)).await;
+	let [publisher, subscriber] = sessions.map(|session| session.monitor().stats());
+	panic!(
+		"{step} timeout on {path}\npublisher: {:#?}\nthen: {publisher:#?}\nsubscriber: {:#?}\nthen: {subscriber:#?}",
+		stalled[0], stalled[1]
+	);
 }
 
 /// Publish one [`FRAME`] on `<path>/video` from the host at `publisher`, and how long a
@@ -151,12 +178,12 @@ async fn transfer(
 		)
 		.expect("create track");
 	let client = dial.client(hosts[0]).with_publisher(&origin);
-	let _publishing = connect(dial, client, admissions, publisher).await;
+	let publishing = connect(dial, client, admissions, publisher).await;
 
 	let subscribing = moq_tokio::origin::spawn();
 	let consumer = subscribing.consume();
 	let client = dial.client(hosts[1]).with_subscriber(subscribing);
-	let _subscribed = connect(dial, client, admissions, subscriber).await;
+	let subscribed = connect(dial, client, admissions, subscriber).await;
 	let broadcast_consumer = kio::clock::timeout(TIMEOUT, consumer.request(path, None))
 		.await
 		.expect("request timeout")
@@ -176,14 +203,13 @@ async fn transfer(
 		))
 		.expect("append group");
 	group.finish().expect("finish group");
-	let mut group = kio::clock::timeout(TIMEOUT, subscription.recv_group())
+	let sessions = [&publishing.0, &subscribed.0];
+	let mut group = progress("recv_group", path, sessions, subscription.recv_group())
 		.await
-		.expect("recv_group timeout")
 		.expect("recv_group failed")
 		.expect("track closed");
-	let frame = kio::clock::timeout(TIMEOUT, group.read_frame())
+	let frame = progress("read_frame", path, sessions, group.read_frame())
 		.await
-		.expect("read_frame timeout")
 		.expect("read_frame failed")
 		.expect("group closed");
 	assert_eq!(frame.payload.len(), FRAME);
@@ -212,6 +238,75 @@ async fn held_to_its_caps(dial: &Dial, admissions: &mut Admissions, hosts: [std:
 	)
 	.await;
 	[published, subscribed]
+}
+
+async fn qmux(scheme: &'static str) {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let mut config = crate::relay_config();
+	config.listen.tls.generate = vec!["localhost".into()];
+	let addr = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	#[cfg(unix)]
+	let dir = tempfile::tempdir_in("/tmp").unwrap();
+	match scheme {
+		#[cfg(unix)]
+		"unix" => config.listen.unix.bind = Some(dir.path().join("relay.sock")),
+		"ws" => {
+			config.web.ws = true;
+			config.web.http.listen = addr;
+		}
+		_ => {
+			config.listen.tcp.bind = addr;
+			config.listen.tcp.tls = Some(scheme == "tls");
+		}
+	}
+	let mut relay = moq_relay::Relay::load(config).await.unwrap().with_signals(false);
+	let mut admissions = relay.admissions().unwrap();
+	let url = match scheme {
+		#[cfg(unix)]
+		"unix" => format!("unix://{}/relay.sock", dir.path().display()),
+		"ws" => format!("ws://localhost:{}/room", relay.web_addrs().http.unwrap().port()),
+		_ => format!("{scheme}://localhost:{}/room", relay.tcp_addr().unwrap().port()),
+	};
+	let dial = Dial::Real(url.parse().unwrap());
+	let running = tokio::spawn(relay.run());
+	let hosts = [std::net::Ipv4Addr::LOCALHOST.into(); 2];
+	for elapsed in held_to_its_caps(&dial, &mut admissions, hosts).await {
+		assert!(elapsed >= LEAST, "{scheme} moved {FRAME} bytes in {elapsed:?}");
+	}
+	transfer(
+		"uncapped",
+		&dial,
+		&mut admissions,
+		hosts,
+		grant(None, None),
+		grant(None, None),
+	)
+	.await;
+	running.abort();
+	let _ = running.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn qmux_unix() {
+	qmux("unix").await;
+}
+
+#[tokio::test]
+async fn qmux_tcp() {
+	qmux("tcp").await;
+}
+
+#[tokio::test]
+async fn qmux_tls() {
+	qmux("tls").await;
+}
+
+#[tokio::test]
+async fn qmux_websocket() {
+	qmux("ws").await;
 }
 
 /// Before admission the relay credits only the SETUP window, so a client cannot bank
@@ -360,16 +455,12 @@ mod uring {
 	/// Real sockets have no simulated hosts to name.
 	const HOST: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-	async fn relay() -> Option<(Relay, u16, tempfile::TempDir)> {
+	#[tokio::test]
+	async fn admission_opens_the_window_and_enforces_caps() {
 		kio::clock::host_time(); // a real relay on real sockets, paced in real time
 		let _ = rind_rustls::default_provider().install_default();
-		match moq_uring::Worker::new(Default::default()) {
-			Ok(_) => {}
-			Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-				eprintln!("skipping io_uring relay test: {reason}");
-				return None;
-			}
-			Err(err) => panic!("io_uring worker setup failed: {err}"),
+		if !crate::runtime_uring::supported() {
+			return;
 		}
 		let dir = tempfile::tempdir().expect("tempdir");
 		let mut config: Config = crate::peer_limits::config(dir.path());
@@ -377,34 +468,15 @@ mod uring {
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
 		config.runtime.pin = false;
 		config.runtime.io_uring = true;
-		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
+		let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("workers bound an address").port();
-		Some((relay, port, dir))
-	}
-
-	/// A capped session takes at least as long as its cap allows.
-	#[tokio::test]
-	async fn session_is_held_to_its_caps() {
-		let Some((mut relay, port, _dir)) = relay().await else {
-			return;
-		};
 		let mut admissions = relay.admissions().expect("embedded auth");
 		let running = tokio::spawn(relay.run());
-		for elapsed in super::held_to_its_caps(&Dial::Real(port), &mut admissions, [HOST; 2]).await {
+		let dial = Dial::Real(format!("https://localhost:{port}/room").parse().unwrap());
+		super::window_opens_once_admitted(&dial, &mut admissions, HOST).await;
+		for elapsed in super::held_to_its_caps(&dial, &mut admissions, [HOST; 2]).await {
 			assert!(elapsed >= LEAST, "{FRAME} bytes took only {elapsed:?}");
 		}
-		running.abort();
-		let _ = running.await;
-	}
-
-	#[tokio::test]
-	async fn window_opens_once_admitted() {
-		let Some((mut relay, port, _dir)) = relay().await else {
-			return;
-		};
-		let mut admissions = relay.admissions().expect("embedded auth");
-		let running = tokio::spawn(relay.run());
-		super::window_opens_once_admitted(&Dial::Real(port), &mut admissions, HOST).await;
 		running.abort();
 		let _ = running.await;
 	}

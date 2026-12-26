@@ -1,5 +1,6 @@
 //! axum handlers for the HLS endpoints.
 
+use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,7 +14,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Cutting, Kind, Rendition, Resource, Route, Sources, limit, segments};
+use crate::export::{Broadcaster, Cutting, Kind, LowLatency, Rendition, Resource, Route, Sources, limit, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -33,6 +34,109 @@ const NO_RENDITIONS: &str = "no renditions available";
 const MINTED: &str = "publisher identity is minted, not named";
 /// A media playlist with nothing to list yet.
 const NOT_PLAYABLE: &str = "rendition not playable";
+/// A range holding no complete segment.
+const NOT_RECORDED: &str = "nothing recorded in range";
+
+fn child_query(query: Option<&str>) -> Option<String> {
+	without(query?, &["_HLS_msn", "_HLS_part", "_HLS_skip"])
+}
+
+fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+	query?.split('&').find_map(|field| {
+		let (name, value) = field.split_once('=').unwrap_or((field, ""));
+		(name == key).then_some(value)
+	})
+}
+
+/// The recording a playlist request asks for, or `None` for the live playlist.
+fn recorded(query: Option<&str>) -> Result<Option<Recorded>, Response> {
+	let time = |name| {
+		(query_value(query, name))
+			.map(|value| {
+				seconds(value).ok_or_else(|| {
+					refused(
+						StatusCode::BAD_REQUEST,
+						"start, end and align are media times in decimal seconds",
+					)
+				})
+			})
+			.transpose()
+	};
+	let (start, end) = (time("start")?, time("end")?);
+	if start.is_none() && end.is_none() {
+		return Ok(None);
+	}
+	let start = start.unwrap_or_default();
+	if end.is_some_and(|end| end <= start) {
+		return Err(refused(StatusCode::BAD_REQUEST, "end must be after start"));
+	}
+	Ok(Some(Recorded {
+		range: (Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded)),
+		align: time("align")?,
+		child: child_query(query).and_then(|query| without(&query, &["start", "end", "align"])),
+	}))
+}
+
+/// What a playlist request asks for of a recording.
+struct Recorded {
+	range: (Bound<Duration>, Bound<Duration>),
+	/// Where the variants of the master that listed it start together.
+	align: Option<Duration>,
+	/// The query the URLs of its segments and inits carry.
+	child: Option<String>,
+}
+
+/// `query` without the fields `names`.
+fn without(query: &str, names: &[&str]) -> Option<String> {
+	let kept: Vec<_> = (query.split('&'))
+		.filter(|field| !names.contains(&field.split_once('=').map_or(*field, |(name, _)| name)))
+		.collect();
+	(!kept.is_empty()).then(|| kept.join("&"))
+}
+
+/// Parse decimal seconds such as `12.5`, to the nanosecond.
+fn seconds(value: &str) -> Option<Duration> {
+	let (whole, fraction) = value.split_once('.').unwrap_or((value, "0"));
+	let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+	if !digits(whole) || !digits(fraction) || fraction.len() > 9 {
+		return None;
+	}
+	Some(Duration::new(
+		whole.parse().ok()?,
+		format!("{fraction:0<9}").parse().ok()?,
+	))
+}
+
+/// `time` as [`seconds`] parses it.
+fn decimal(time: Duration) -> String {
+	let text = format!("{}.{:09}", time.as_secs(), time.subsec_nanos());
+	text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A blocking reload holds a rendition from the first lookup through the response.
+fn delivery(query: Option<&str>) -> Result<Option<(u64, Option<usize>)>, Response> {
+	let invalid = || refused(StatusCode::BAD_REQUEST, "invalid blocking reload directives");
+	let number = |name| {
+		query_value(query, name)
+			.map(|value| {
+				if !value.bytes().all(|b| b.is_ascii_digit()) {
+					return Err(invalid());
+				}
+				value.parse::<u64>().map_err(|_| invalid())
+			})
+			.transpose()
+	};
+	let msn = number("_HLS_msn")?;
+	let part = number("_HLS_part")?
+		.map(usize::try_from)
+		.transpose()
+		.map_err(|_| invalid())?;
+	match (msn, part) {
+		(None, None) => Ok(None),
+		(None, Some(_)) => Err(invalid()),
+		(Some(msn), part) => Ok(Some((msn, part))),
+	}
+}
 
 /// What [`Server::respond`] needs to know about a request besides its [`Route`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -98,8 +202,16 @@ impl Server {
 	/// answer `public` for the playlist window; an embedder whose cache keys differ restamps
 	/// `Cache-Control`.
 	///
-	/// A master lists at most 8 MiB, leaving out renditions past that. A playlist or manifest asked for
-	/// with a query over 8,000 bytes answers 414.
+	/// A media playlist asked for with `start` or `end`, media times in decimal seconds, lists that
+	/// range of the recording (see [`Rendition::vod`]) rather than the live window: `start=0` for
+	/// all of it. A master carries both to its media playlists, along with the `align` they start
+	/// together at (see [`Playlist::with_align`](crate::export::vod::Playlist::with_align)) once the
+	/// recording holds all of the range. A malformed or empty range, or one no playlist can serve,
+	/// answers 400, and one holding no complete segment 404.
+	///
+	/// A master lists at most 8 MiB, leaving out renditions past that. A media playlist over 64 MiB
+	/// answers 400, and one asked for with a query over 8,000 bytes 414, as a master or manifest
+	/// does.
 	///
 	/// A segment still open streams its parts as they are cut, and a [`Range`](super::Range) of
 	/// it waits for the parts holding those bytes (see [`Rendition::parts`]). A segment cut short
@@ -111,7 +223,7 @@ impl Server {
 		if matches!(
 			route.resource,
 			Resource::Master | Resource::Manifest | Resource::Media { .. }
-		) && query.is_some_and(|query| query.len() > limit::QUERY)
+		) && child_query(query).is_some_and(|query| query.len() > limit::QUERY)
 		{
 			return refused(StatusCode::URI_TOO_LONG, "query too long to repeat on every URL");
 		}
@@ -146,10 +258,27 @@ async fn master(server: &Server, broadcast: &str, query: Option<&str>, live: boo
 }
 
 async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
-	// A master listing no variant is unplayable: wait for one that can start, else answer
-	// unavailable.
-	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
-	let (video, audio, sources) = broadcaster.variants(query);
+	let recorded = match recorded(query) {
+		Ok(recorded) => recorded,
+		Err(response) => return response,
+	};
+	let mut child = child_query(query);
+	if let Some(recorded) = &recorded {
+		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.recorded()).await;
+		// Players line variants up by where their playlists start, so each has to know where the
+		// others do. Those of a recording that still grows are reloaded, so their numbers do.
+		let start = kio::clock::timeout(READY_TIMEOUT, broadcaster.vod_start(recorded.range)).await;
+		child = child.and_then(|query| without(&query, &["align"]));
+		if let (Ok(Some(start)), Some(query)) = (start, &mut child) {
+			query.push_str(&format!("&align={}", decimal(start)));
+		}
+	} else {
+		broadcaster.start_watching();
+		// A master listing no variant is unplayable: wait for one that can start, else answer
+		// unavailable.
+		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
+	}
+	let (video, audio, sources) = broadcaster.variants(child.as_deref(), recorded.is_some());
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
@@ -165,6 +294,7 @@ async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: b
 }
 
 async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
+	broadcaster.start_watching();
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
 	if broadcaster.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
@@ -176,55 +306,218 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 	// A player keeps the adaptation sets of the first manifest it loads, so wait for one video
 	// init rather than every init: a stuck rendition never holds a sibling that can play.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.video_init()).await;
-	match broadcaster.manifest_with_sources(query) {
+	let child = child_query(query);
+	match broadcaster.manifest_with_sources(child.as_deref()) {
 		Ok(Some(manifest)) => mpd(manifest),
 		Ok(None) => refused(StatusCode::NOT_FOUND, NO_RENDITIONS),
 		Err(err) => server_error(err),
 	}
 }
 
-async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
+/// A playlist over what a rendition recorded.
+async fn vod(server: &Server, at: At<'_>, recorded: Recorded) -> Response {
 	// The visit holds the path followed until the response is ready.
-	let (visit, rendition) = match rendition_for(server, at).await {
+	let (visit, rendition) = match rendition_found(server, at, Found::Rendition).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
-	visit.answer(media_of(&rendition, query).await)
+	let demand = rendition.demand();
+	let mut playlist = rendition.vod(recorded.range);
+	if let Some(align) = recorded.align {
+		playlist = playlist.with_align(align);
+	}
+	let response = match playlist.render_with_sources(recorded.child.as_deref()).await {
+		Ok(Some(playlist)) => m3u8(playlist),
+		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
+		Ok(None) => refused(StatusCode::NOT_FOUND, NOT_RECORDED),
+		Err(err) => playlist_error(err),
+	};
+	demanded(visit.answer(response), demand)
 }
 
-async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
-	let demand = rendition.demand();
-	if rendition.is_lazy() {
-		// Unbounded on purpose: this request's demand is what starts an on-demand encode, whose
-		// first segment can take longer than `READY_TIMEOUT`, and a 404 then would tell the player
-		// the rendition is missing while it is still starting. The wait ends with the client's
-		// connection, which drops the demand with it.
-		let response = match rendition.playlist_with_sources(query).await {
-			Ok(Some(playlist)) => m3u8(playlist),
-			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
-			Err(err) => server_error(err),
-		};
-		return demanded(response, demand);
+async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
+	match recorded(query) {
+		Ok(None) => {}
+		Ok(Some(recorded)) => return vod(server, at, recorded).await,
+		Err(response) => return response,
 	}
-	match kio::clock::timeout(READY_TIMEOUT, rendition.playlist_with_sources(query)).await {
-		Ok(Ok(Some(playlist))) => m3u8(playlist),
-		Ok(Ok(None)) | Err(_) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
-		Ok(Err(err)) => server_error(err),
+	// The visit holds the path followed until the response is ready.
+	let (mut visit, mut rendition) = match rendition_for(server, at).await {
+		Ok(found) => found,
+		Err(refusal) => return refusal.response(),
+	};
+	if !server.inner.config.low_latency {
+		return visit.answer(classic(&rendition, query).await);
+	}
+	let directives = if rendition.ended() {
+		None
+	} else {
+		match delivery(query) {
+			Ok(target) => target,
+			Err(response) => return response,
+		}
+	};
+	let blocking = directives.is_some();
+	let skip = matches!(query_value(query, "_HLS_skip"), Some("YES" | "v2"));
+	let child = child_query(query);
+	let query = child.as_deref();
+	let timeout_duration = Duration::from_secs(rendition.target_duration().saturating_mul(3));
+	let deadline = kio::clock::now().saturating_add(timeout_duration);
+	let lazy = rendition.is_lazy();
+	let mut demand = rendition.request(true);
+	let serve = async {
+		loop {
+			let reload = directives.map(|(msn, part)| (msn, part, rendition.resets()));
+			let reloaded = if !blocking && !lazy {
+				kio::clock::timeout(READY_TIMEOUT, rendition.reload(reload))
+					.await
+					.is_ok()
+			} else {
+				rendition.reload(reload).await
+			};
+			if !reloaded && blocking {
+				return refused(StatusCode::BAD_REQUEST, "blocking reload too far ahead");
+			}
+			if !reloaded {
+				break;
+			}
+			if !rendition.ended() {
+				break;
+			}
+			let Ok((replacement_visit, replacement)) = rendition_for(server, at).await else {
+				break;
+			};
+			if Arc::ptr_eq(&replacement, &rendition) {
+				break;
+			}
+			drop(demand);
+			visit = replacement_visit;
+			rendition = replacement;
+			demand = rendition.request(true);
+		}
+		// Bytes that stall past one more target duration cost the last segment its parts, not the
+		// player its `EXT-X-ENDLIST`.
+		let last_cut = Duration::from_secs(rendition.target_duration()).min(READY_TIMEOUT);
+		let mut until = kio::clock::now().saturating_add(last_cut);
+		if blocking {
+			until = until.min(deadline);
+		}
+		let _ = kio::clock::timeout_at(until, rendition.last_cut()).await;
+		let siblings = visit.broadcaster.siblings();
+		let hold_back = siblings
+			.iter()
+			.filter_map(|(r, _)| r.known_playlist_target())
+			.chain(rendition.known_playlist_target())
+			.max();
+		let low_latency = hold_back.map(|hold_back| LowLatency { hold_back, skip });
+		let loaded = if !blocking && !lazy {
+			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, low_latency)).await {
+				Ok(result) => result,
+				Err(_) => rendition.render_playlist(query, low_latency),
+			}
+		} else {
+			rendition.load_playlist(query, low_latency).await
+		};
+		let response = match loaded {
+			Ok(Some((mut body, mut sources))) => {
+				if !body.ends_with("#EXT-X-ENDLIST\n") {
+					let mut room = limit::Room::new(limit::MASTER);
+					for (sibling, include) in siblings {
+						// Two includes of one broadcast share its renditions but not their URLs.
+						let id = |include: Option<&crate::export::Include>| include.map(|at| at.id.clone());
+						if Arc::ptr_eq(&sibling, &rendition) && id(include.as_deref()) == id(at.route.include.as_ref())
+						{
+							continue;
+						}
+						let Some((msn, part)) = sibling.last_part() else {
+							continue;
+						};
+						let uri = (visit.broadcaster).sibling_uri(
+							&sibling,
+							include.as_deref(),
+							query,
+							at.route.include.is_some(),
+						);
+						if !room.take(uri.len()) {
+							continue;
+						}
+						sibling.add_sources(&mut sources);
+						use std::fmt::Write;
+						let _ = writeln!(
+							body,
+							"#EXT-X-RENDITION-REPORT:URI=\"{uri}\",LAST-MSN={msn},LAST-PART={part}"
+						);
+					}
+					room.warn("rendition reports");
+				}
+				m3u8((body, sources))
+			}
+			Ok(None) => not_playable(&rendition),
+			Err(err) => playlist_error(err),
+		};
+		visit.answer(demanded(response, demand))
+	};
+	// A lazy encode may take longer than catalog discovery. Blocking reloads have
+	// their own deadline of three target durations.
+	if blocking {
+		kio::clock::timeout_at(deadline, serve)
+			.await
+			.unwrap_or_else(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "blocking reload timed out"))
+	} else {
+		serve.await
+	}
+}
+
+/// A classic HLS media playlist, which indexes no parts and ignores `_HLS_*` directives.
+async fn classic(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
+	let demand = rendition.demand();
+	let child = child_query(query);
+	let playlist = rendition.playlist_with_sources(child.as_deref());
+	let loaded = if rendition.is_lazy() {
+		// Unbounded on purpose: this request's demand starts an on-demand encode, whose first
+		// segment can take longer than `READY_TIMEOUT`. The wait ends with the client's connection.
+		playlist.await
+	} else {
+		kio::clock::timeout(READY_TIMEOUT, playlist).await.unwrap_or(Ok(None))
+	};
+	let response = match loaded {
+		Ok(Some(playlist)) => m3u8(playlist),
+		Ok(None) => not_playable(rendition),
+		Err(err) => playlist_error(err),
+	};
+	demanded(response, demand)
+}
+
+/// The answer to a media playlist that failed, or that would be too long.
+fn playlist_error(err: crate::Error) -> Response {
+	if err.is_range_refused() {
+		tracing::debug!(%err, "hls range refused");
+		return refused(StatusCode::BAD_REQUEST, "range not servable as one playlist");
+	}
+	server_error(err)
+}
+
+/// The refusal of a media playlist with nothing to render.
+fn not_playable(rendition: &Rendition) -> Response {
+	match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 	}
 }
 
 async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 	// The visit holds the path followed until the response is ready.
-	let (visit, rendition) = match rendition_for(server, at).await {
+	let recorded = hash.contains('.');
+	let found = if recorded { Found::Rendition } else { Found::Playable };
+	let (visit, rendition) = match rendition_found(server, at, found).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
-	let response = media_result(
-		rendition.init_with_sources(hash).await,
-		server,
-		"init segment not available",
-	);
+	let response = match rendition.init_with_sources(hash).await {
+		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
+		result => media_result(result, server, "init segment not available"),
+	};
 	let response = visit.answer(response);
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -245,13 +538,30 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<s
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
+	let recorded = if !visit.broadcaster.is_watching() {
+		match rendition.recorded(id).await {
+			Ok(Some(parts)) => {
+				let sources = parts.sources();
+				Some((parts, sources))
+			}
+			Ok(None) => {
+				visit.broadcaster.start_watching();
+				None
+			}
+			Err(err) => return server_error(err),
+		}
+	} else {
+		None
+	};
 	let demand = rendition.demand();
 	// A cold server may have yet to index a segment another server listed, so give its index a
 	// moment rather than answering a spurious 404.
-	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	if recorded.is_none() {
+		let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	}
 	let response = match range {
-		None => whole(server, &rendition, id).await,
-		Some(range) => ranged(server, &rendition, id, range).await,
+		None => whole(server, &rendition, id, recorded).await,
+		Some(range) => ranged(server, &rendition, id, range, recorded).await,
 	};
 	let response = match response {
 		Ok(Served::Bytes(response)) => visit.answer(response),
@@ -278,9 +588,20 @@ enum Served {
 }
 
 /// The whole segment `id` names: its bytes once listed, else streamed part by part while open.
-async fn whole(server: &Server, rendition: &Arc<Rendition>, id: &segments::Id) -> Result<Served, Response> {
-	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
-	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
+async fn whole(
+	server: &Server,
+	rendition: &Arc<Rendition>,
+	id: &segments::Id,
+	recorded: Option<(segments::Parts, Sources)>,
+) -> Result<Served, Response> {
+	let missing = || match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+	};
+	let Some((mut parts, sources)) = (match recorded {
+		Some(recorded) => Some(recorded),
+		None => rendition.parts_with_sources(id).await.map_err(server_error)?,
+	}) else {
 		return Err(missing());
 	};
 	if parts.listed() {
@@ -312,9 +633,16 @@ async fn ranged(
 	rendition: &Arc<Rendition>,
 	id: &segments::Id,
 	range: super::Range,
+	recorded: Option<(segments::Parts, Sources)>,
 ) -> Result<Served, Response> {
-	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
-	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
+	let missing = || match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+	};
+	let Some((mut parts, sources)) = (match recorded {
+		Some(recorded) => Some(recorded),
+		None => rendition.parts_with_sources(id).await.map_err(server_error)?,
+	}) else {
 		return Err(missing());
 	};
 	// A listed segment answers once whole, with its length. One still growing answers once the
@@ -545,6 +873,9 @@ async fn rendition_found(server: &Server, at: At<'_>, found: Found) -> Result<(V
 		.map_err(Refusal::Unserved)?
 		.ok_or(Refusal::Ended)?;
 	let broadcaster = &visit.broadcaster;
+	if matches!(found, Found::Playable) {
+		broadcaster.start_watching();
+	}
 	let rendition = match &at.route.include {
 		// Resolve a cold edge's include before looking up its rendition. This
 		// bounds discovery only; the requested rendition's first encode waits below.
@@ -651,9 +982,23 @@ fn server_error(err: crate::Error) -> Response {
 #[cfg(test)]
 mod tests {
 	mod cold_master;
+	mod continuity;
+	mod delta;
+	mod grace;
+	mod open_segment;
 	mod parts;
 
 	use super::*;
+
+	#[test]
+	fn ll_query_directives_stay_on_the_playlist_request() {
+		assert_eq!(
+			child_query(Some("jwt=abc&_HLS_msn=12&_HLS_part=3&x=1&_HLS_skip=YES")),
+			Some("jwt=abc&x=1".to_string())
+		);
+		assert_eq!(child_query(Some("_HLS_msn=12")), None);
+		assert_eq!(query_value(Some("jwt=abc&_HLS_msn=12"), "_HLS_msn"), Some("12"));
+	}
 
 	/// A millisecond track: the frames written here carry timestamps. It sets no publisher max
 	/// age, so the segments a playlist lists stay fetchable once superseded.
@@ -664,6 +1009,14 @@ mod tests {
 	}
 
 	const TIMEOUT: Duration = Duration::from_secs(10);
+
+	/// A server that opted into Low-Latency HLS.
+	fn low_latency() -> crate::server::Config {
+		crate::server::Config {
+			low_latency: true,
+			..Default::default()
+		}
+	}
 
 	/// The identity each test's catalog broadcast announces.
 	const RUN: &str = "01920000-0000-7000-8000-000000000000";
@@ -768,6 +1121,57 @@ mod tests {
 		media.write(vp8_frame(4_000_000, true)).unwrap();
 	}
 
+	fn avc3_frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
+		let payload = if keyframe {
+			bytes::Bytes::from(avc3_keyframe(640))
+		} else {
+			bytes::Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x88, 0x88])
+		};
+		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), payload)
+			.with_keyframe(keyframe)
+	}
+
+	fn avc3_keyframe(width: u32) -> Vec<u8> {
+		let mut bits = String::new();
+		let mut ue = |value: u32| {
+			let code = format!("{:b}", value + 1);
+			bits.push_str(&"0".repeat(code.len() - 1));
+			bits.push_str(&code);
+		};
+		for value in [0, 0, 2] {
+			ue(value);
+		}
+		ue(1);
+		bits.push('0');
+		for size in [width, 240] {
+			let code = format!("{:b}", size / 16);
+			bits.push_str(&"0".repeat(code.len() - 1));
+			bits.push_str(&code);
+		}
+		bits.push_str("11001");
+		while !bits.len().is_multiple_of(8) {
+			bits.push('0');
+		}
+		let mut keyframe = vec![0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f];
+		keyframe.extend((bits.as_bytes().chunks(8)).map(|byte| {
+			let byte = std::str::from_utf8(byte).unwrap();
+			u8::from_str_radix(byte, 2).unwrap()
+		}));
+		keyframe.extend([0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65]);
+		keyframe.extend([0x88; 99]);
+		keyframe
+	}
+
+	fn write_three_avc3_gops(
+		media: &mut moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	) {
+		media.write(avc3_frame(0, true)).unwrap();
+		media.write(avc3_frame(1_000_000, false)).unwrap();
+		media.write(avc3_frame(2_000_000, true)).unwrap();
+		media.write(avc3_frame(3_000_000, false)).unwrap();
+		media.write(avc3_frame(4_000_000, true)).unwrap();
+	}
+
 	async fn status(app: &axum::Router, uri: &str) -> StatusCode {
 		oneshot(app.clone(), uri).await.status()
 	}
@@ -788,6 +1192,24 @@ mod tests {
 		wait_listed(&app, "/live/master.m3u8", "video/video0/media.m3u8").await;
 	}
 
+	/// A plain live playlist never falls back to a classic render when its only segment is still
+	/// open. The bounded wait answers not playable instead of publishing a segment without parts.
+	#[tokio::test(start_paused = true)]
+	async fn a_stalled_plain_playlist_does_not_fall_back_to_classic() {
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", run()).expect("publish");
+		let (_catalog, _registration, _track, mut media) =
+			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
+		media.write(vp8_frame(0, true)).unwrap();
+
+		let app = Server::new(origin.consume(), low_latency()).router();
+		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
+		let request = tokio::spawn(async move { oneshot(app, &playlist).await });
+		kio::clock::sleep(READY_TIMEOUT.saturating_mul(2)).await;
+		let response = request.await.unwrap();
+		assert_eq!(response.status(), StatusCode::NOT_FOUND);
+	}
+
 	/// A player keeps the adaptation sets of the first manifest it loads, so a fresh edge's first
 	/// manifest already lists an inline-codec video rendition, whose init is only known from media.
 	#[tokio::test(start_paused = true)]
@@ -805,6 +1227,46 @@ mod tests {
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let body = String::from_utf8(body.to_vec()).unwrap();
 		assert!(body.contains("id=\"video/video0\""), "{body}");
+	}
+
+	/// A cold server can answer an inline-codec init as its first request, without a playlist
+	/// request having started its root watchers first.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_server_serves_an_inline_avc3_init_without_a_playlist() {
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", run()).expect("publish");
+		let mut inline = hang::catalog::VideoConfig::new("avc3.42c01f".parse::<hang::catalog::VideoCodec>().unwrap());
+		inline.coded_width = Some(640);
+		inline.coded_height = Some(240);
+		let (_catalog, _registration, _track, mut media) =
+			publish_video(&mut broadcast.broadcast().clone(), inline, timed());
+		write_three_avc3_gops(&mut media);
+
+		// Learn the deterministic init hash from a separate eager broadcaster. The server under
+		// test is a fresh cold edge and receives only the init request below.
+		let warm = Server::new(origin.consume(), Default::default());
+		let broadcaster = warm.broadcaster("live").await.expect("announced");
+		broadcaster.ready().await;
+		broadcaster
+			.rendition(crate::export::Kind::Video, "video0")
+			.expect("inline rendition")
+			.playlist(None)
+			.await
+			.expect("inline playlist")
+			.expect("inline playlist body");
+		let hash = broadcaster
+			.rendition(crate::export::Kind::Video, "video0")
+			.expect("inline rendition")
+			.built_hash();
+		drop(broadcaster);
+		drop(warm);
+
+		let cold = Server::new(origin.consume(), Default::default());
+		let uri = format!("/live/@{AT}/video/video0/init.{hash}.mp4");
+		let response = oneshot(cold.router(), &uri).await;
+		let status = response.status();
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		assert_eq!(status, StatusCode::OK, "{uri}: {}", String::from_utf8_lossy(&body));
 	}
 
 	/// A publisher that drops its tracks before its route ends serves its renditions as a tail, so
@@ -1274,7 +1736,7 @@ mod tests {
 		let server = Server::new(restricted, Default::default());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		broadcaster.ready().await;
-		let tag = |name| broadcaster.rendition(Kind::Video, name).unwrap().tag().to_string();
+		let tag = |name| broadcaster.rendition(Kind::Video, name).unwrap().resolved_tag();
 		let allowed_uri = &format!("/room/live/@{AT}/video/video0/seg/{}.0.m4s", tag("video0"));
 		let denied_uri = &format!("/room/live/@{AT}/video/video1/seg/{}.0.m4s", tag("video1"));
 		let app = server.router();
@@ -1308,7 +1770,7 @@ mod tests {
 		assert!(!master.contains("video/video1/"));
 		let first = |rendition: &Rendition| segments::Id {
 			generation: rendition.generation().map(|generation| generation.to_string()),
-			tag: rendition.tag().into(),
+			tag: rendition.resolved_tag().to_string(),
 			at: segments::At::Sequence(0),
 		};
 		let rendition = broadcaster.rendition(Kind::Video, "video1").unwrap();

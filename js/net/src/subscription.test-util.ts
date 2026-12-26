@@ -63,3 +63,16 @@ export function withMax(subscription: LegacySubscription): Subscription {
 	});
 	return everyRange({ ...rest, ranges: out }, { priority, order });
 }
+
+/** A live join starting at the latest group, as `Subscription.default()` asks. @internal */
+export const LATEST: Range = { start: { live: { min: Duration.ZERO, max: Duration.ZERO } } };
+
+/**
+ * Every group from the first through the one starting at `end`, or onward without one, each skipped
+ * as soon as a newer one supersedes it: a join at the latest group, placed at 0. Mirrors the Rust
+ * test helper `superseding`. @internal
+ */
+export function superseding(end?: bigint): Subscription {
+	const range = end === undefined ? LATEST : { ...LATEST, end };
+	return { ranges: [range], placed: new Map([[0, 0n]]) };
+}

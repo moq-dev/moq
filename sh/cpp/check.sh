@@ -2,7 +2,8 @@
 # Build and install cpp/moq, then build the probe against the installed package
 # at C++17, at C++23, and at C++23 over bindings at C++17 through CMake, and run
 # each. Outside Windows, also builds and runs it through pkg-config at C++17
-# and compiles the doc samples and benchmark runner. The bindings compile once
+# and compiles the doc samples and benchmark runner. The C++17 build includes the
+# interop client, except under MSVC. The bindings compile once
 # per standard, and every consumer at that standard links them. CXX picks the
 # compiler on Unix; Windows uses MSVC.
 set -euo pipefail
@@ -85,37 +86,58 @@ fi
 run() {
     if [[ -x "$1/$2" ]]; then "$1/$2"; else "$1/Release/$2.exe"; fi
 }
-for std in 17 23; do
-    "${cmake_command[@]}" -S moq/test -B "$build/test-$std" -DCMAKE_BUILD_TYPE= -DCMAKE_CXX_STANDARD="$std" -DCMAKE_PREFIX_PATH="$prefix"
-    "${cmake_command[@]}" --build "$build/test-$std" --config Release --parallel
-    run "$build/test-$std" probe
-done
-# The C++23 probe over the C++17 bindings.
-run "$build/test-17" probe-cxx23
 
-# The rest builds with `c++`, which on Windows is MinGW GCC and can't link the MSVC-built
-# package. MSVC consumers use the CMake package.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    exit 0
-fi
+# Every check below only reads $prefix, so they run at once, each writing to a log of its own.
+# The log is printed whole when the job is collected, so output never interleaves.
+logs="$PWD/$build/logs"
+rm -rf "$logs"
+mkdir -p "$logs"
+jobs=()
+start() {
+    local name=$1
+    shift
+    # `set -e` holds inside, since the subshell runs in no conditional.
+    (
+        set -e
+        "$@"
+    ) >"$logs/$name.log" 2>&1 &
+    jobs+=("$name:$!")
+}
+finish() {
+    local job failed=()
+    for job in "${jobs[@]}"; do
+        wait "${job##*:}" || failed+=("${job%:*}")
+        echo "== ${job%:*}"
+        cat "$logs/${job%:*}.log"
+    done
+    if [[ ${#failed[@]} -gt 0 ]]; then
+        echo "cpp check failed: ${failed[*]}" >&2
+        exit 1
+    fi
+}
 
-# The samples in doc/lib/cpp compile against the installed headers. These compile-only steps
-# use -c rather than -fsyntax-only: the Nix cc-wrapper adds its link flags unless it sees -c,
-# and clang -Werror rejects them as unused.
-bash ../doc/lib/samples.sh cpp ../doc/lib/cpp/index.md >"$build/doc-samples.cpp"
-"${CXX:-c++}" -std=c++17 -c -o /dev/null -Wall -Werror -include moq/test/doc-samples.hpp \
-    -I"$prefix/include" "$build/doc-samples.cpp"
-
-# The nightly runs the binding benchmark; compiling it here catches wrapper drift per PR.
-"${CXX:-c++}" -std=c++20 -c -o /dev/null -Wall -Werror -I"$prefix/include" moq/bench/main.cpp
-
-if command -v pkg-config >/dev/null 2>&1; then
-    pc="$prefix/lib/pkgconfig/moq-cpp.pc"
-    # Assigned first: set -e ignores a failing substitution inside a command's arguments.
+build_std() {
+    "${cmake_command[@]}" -S moq/test -B "$build/test-$1" -DCMAKE_BUILD_TYPE= -DCMAKE_CXX_STANDARD="$1" -DCMAKE_PREFIX_PATH="$prefix"
+    "${cmake_command[@]}" --build "$build/test-$1" --config Release --parallel
+    run "$build/test-$1" probe
+}
+test_17() {
+    build_std 17
+    # The C++23 probe over the C++17 bindings.
+    run "$build/test-17" probe-cxx23
+    # These build with `c++`, which on Windows is MinGW GCC and can't link the MSVC-built
+    # package. MSVC consumers use the CMake package.
+    if [[ -z "$windows" ]] && command -v pkg-config >/dev/null 2>&1; then
+        pkg_config
+    fi
+}
+# Runs after test-17: the package's sources already compiled at C++17 with these flags there, so
+# the probe links that library instead of compiling them again.
+pkg_config() {
+    local pc="$prefix/lib/pkgconfig/moq-cpp.pc" sources flags
+    # Assigned on their own: set -e ignores a failing substitution inside a command's arguments.
     sources=$(pkg-config --variable=sources "$pc")
     flags=$(pkg-config --cflags --libs "$pc")
-    # Those sources already compiled at C++17 with these flags in test-17, so the probe links
-    # that library instead of compiling them again.
     if [[ ! -f "$sources" ]]; then
         echo "pkg-config sources not found: $sources" >&2
         exit 1
@@ -125,4 +147,26 @@ if command -v pkg-config >/dev/null 2>&1; then
     "${CXX:-c++}" -std=c++17 -fno-exceptions -fno-rtti -o "$build/pkg-config/probe" moq/test/probe.cpp \
         "$build/test-17/libmoq-cpp.a" $flags
     run "$build/pkg-config" probe
+}
+# The samples in doc/lib/cpp compile against the installed headers. These compile-only steps
+# use -c rather than -fsyntax-only: the Nix cc-wrapper adds its link flags unless it sees -c,
+# and clang -Werror rejects them as unused.
+doc_samples() {
+    bash ../doc/lib/samples.sh cpp ../doc/lib/cpp/index.md >"$build/doc-samples.cpp"
+    "${CXX:-c++}" -std=c++17 -c -o /dev/null -Wall -Werror -include moq/test/doc-samples.hpp \
+        -I"$prefix/include" "$build/doc-samples.cpp"
+}
+# The nightly runs the binding benchmark; compiling it here catches wrapper drift per PR.
+benchmark() {
+    "${CXX:-c++}" -std=c++20 -c -o /dev/null -Wall -Werror -I"$prefix/include" moq/bench/main.cpp
+}
+
+windows=
+[[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* ]] || windows=1
+start test-17 test_17
+start test-23 build_std 23
+if [[ -z "$windows" ]]; then
+    start doc-samples doc_samples
+    start benchmark benchmark
 fi
+finish

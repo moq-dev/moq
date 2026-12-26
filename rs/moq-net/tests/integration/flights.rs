@@ -8,7 +8,7 @@
 use crate::WithMax as _;
 use moq_net::frame::Frame;
 use std::sync::{
-	Arc,
+	Arc, LazyLock,
 	atomic::{AtomicU64, Ordering},
 };
 use std::task::Poll;
@@ -18,7 +18,7 @@ use bytes::Bytes;
 use moq_net::{Version, cache, frame, group, origin, track};
 
 use crate::support::AppendNext;
-use crate::support::harness::{MockConnectOptions, connect_mock, spawn};
+use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, spawn};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -84,7 +84,13 @@ async fn write_paced(
 /// The origin's handler: serves each fill from the frame it starts at, paced by its riders,
 /// counting the frames it writes and the fills it ends. With `finish`, the archive holds the
 /// whole group, so each fill finishes after its last frame.
-fn serve(requests: track::Requests, written: Arc<AtomicU64>, ended: Arc<AtomicU64>, finish: bool) {
+fn serve(
+	requests: track::Requests,
+	written: Arc<AtomicU64>,
+	ended: Arc<AtomicU64>,
+	finish: bool,
+	payload: fn(u32) -> Bytes,
+) {
 	drop(kio::clock::sim::spawn(async move {
 		while let Ok(Some(fill)) = requests.requested_fill().await {
 			let start = fill.start();
@@ -93,7 +99,7 @@ fn serve(requests: track::Requests, written: Arc<AtomicU64>, ended: Arc<AtomicU6
 			let (written, ended) = (written.clone(), ended.clone());
 			drop(kio::clock::sim::spawn(async move {
 				for index in start.frame as u32.. {
-					let payload = (index < FRAMES).then(|| numbered(index));
+					let payload = (index < FRAMES).then(|| payload(index));
 					if payload.is_none() && finish {
 						group.finish().expect("finish");
 						break;
@@ -166,7 +172,7 @@ async fn moq_transport_relays_a_cold_finished_group() {
 	let track = route.broadcast().create_track("data", track::Info::default()).unwrap();
 	route.announce().unwrap();
 	let (written, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-	serve(track.requests(), written, ended, true);
+	serve(track.requests(), written, ended, true, numbered);
 	let mut group = track.append_next(numbered(0)).unwrap();
 	for index in 1..FRAMES {
 		group
@@ -202,6 +208,158 @@ async fn moq_transport_relays_a_cold_finished_group() {
 	);
 }
 
+/// Wires that cannot signal compression, so the relay inflates for them.
+const LEGACY: &[&str] = &["moq-lite-06", "moq-lite-03"];
+
+/// The compressed relay's cache, far below one group's 32 MiB tail.
+const SMALL_POOL: u64 = 4 << 20;
+
+/// Frame `index` of a compressed group: 12 KiB of noise only it holds, then 4 KiB repeating
+/// the frame before it. Both the stored and the plain group pass the 32 MiB tail, and a frame
+/// inflated without the one before it comes out wrong.
+fn chained(index: u32) -> Bytes {
+	static GROUP: LazyLock<Vec<Bytes>> = LazyLock::new(|| {
+		let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+		let mut frames: Vec<Bytes> = Vec::with_capacity(FRAMES as usize);
+		for _ in 0..FRAMES {
+			let mut frame = Vec::with_capacity(16 << 10);
+			while frame.len() < 12 << 10 {
+				state ^= state << 13;
+				state ^= state >> 7;
+				state ^= state << 17;
+				frame.extend_from_slice(&state.to_le_bytes());
+			}
+			match frames.last() {
+				Some(before) => frame.extend_from_slice(&before[..4 << 10]),
+				None => frame.resize(16 << 10, 0),
+			}
+			frames.push(Bytes::from(frame));
+		}
+		frames
+	});
+	GROUP[index as usize].clone()
+}
+
+/// Read frame `index` of a [`chained`] group.
+async fn next_chained(group: &mut group::Consumer, version: &str, index: u32) {
+	let frame = kio::clock::timeout(TIMEOUT, group.read_frame())
+		.await
+		.unwrap_or_else(|_| panic!("{version}: frame {index} never arrived"))
+		.unwrap_or_else(|err| panic!("{version}: frame {index}: {err}"))
+		.unwrap_or_else(|| panic!("{version}: the group ended before frame {index}"));
+	assert!(frame.payload == chained(index), "{version}: frame {index} differs");
+}
+
+/// Group 0 of `live/data`, read by a new origin over `version` from `relay`.
+async fn legacy_reader(relay: &origin::Producer, hop: u64, version: &str) -> LegacyReader {
+	let origin = origin(hop, &cache::Pool::default());
+	let mut options = MockConnectOptions::new(version.parse().unwrap());
+	options.server_publish = Some(relay.consume());
+	options.client_subscribe = Some(origin.clone());
+	let link = connect_mock(options).await;
+	let remote = kio::clock::timeout(TIMEOUT, origin.consume().follow("live", None).unwrap().available())
+		.await
+		.expect("resolve timeout")
+		.expect("broadcast resolves")
+		.expect("an identity");
+	let subscriber = kio::clock::timeout(
+		TIMEOUT,
+		remote.track("data").unwrap().subscribe(track::Subscription::default()),
+	)
+	.await
+	.expect("subscribe timeout")
+	.expect("subscribe");
+	assert_eq!(subscriber.info().compression, track::Compression::None, "{version}");
+	LegacyReader {
+		subscriber,
+		_link: link,
+		_origin: origin,
+	}
+}
+
+struct LegacyReader {
+	subscriber: track::Subscriber,
+	_link: MockPair,
+	_origin: origin::Producer,
+}
+
+impl LegacyReader {
+	async fn group(&mut self) -> group::Consumer {
+		kio::clock::timeout(TIMEOUT, self.subscriber.recv_group())
+			.await
+			.expect("group timeout")
+			.unwrap()
+			.expect("group 0")
+	}
+}
+
+/// A compressed group far past its tail crosses a relay whose whole cache is a fraction of
+/// that tail to readers that cannot take DEFLATE: one that keeps up reads every frame, and a
+/// late one replays the group from frame 0, inflated from a flight's own copy.
+#[kio::test]
+#[cfg_attr(miri, ignore = "moves a 48 MiB group through a relay")]
+async fn a_long_compressed_group_reaches_legacy_readers_through_a_small_cache() {
+	for version in LEGACY {
+		let publisher = origin(1, &cache::Pool::default());
+		let pool = cache::Pool::new(cache::Config::default().with_capacity(SMALL_POOL));
+		let relay = origin(2, &pool);
+
+		let route = publisher.route("live", origin::RouteOptions::hidden()).unwrap();
+		let compressed = track::Info::default().with_compression(track::Compression::Deflate);
+		let track = route.broadcast().create_track("data", compressed).unwrap();
+		route.announce().unwrap();
+		let (written, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+		serve(track.requests(), written.clone(), ended.clone(), false, chained);
+
+		let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+		options.server_publish = Some(publisher.consume());
+		options.client_subscribe = Some(relay.clone());
+		let _upstream = connect_mock(options).await;
+
+		let mut keeping_up = legacy_reader(&relay, 3, version).await;
+		let mut live = track.append_next(chained(0)).unwrap();
+		let mut reader = keeping_up.group().await;
+		next_chained(&mut reader, version, 0).await;
+		let mut held = 0;
+		for index in 1..FRAMES {
+			let payload = chained(index);
+			kio::wait(|waiter| live.poll_ready(waiter, &info(&payload))).await;
+			live.write_frame(Frame::new(moq_net::Timestamp::unscaled(live.start), payload))
+				.unwrap();
+			next_chained(&mut reader, version, index).await;
+			held = pool.used().max(held);
+		}
+		assert!(held < 2 * SMALL_POOL, "{version}: the live group held {held} bytes");
+		assert_eq!(
+			written.load(Ordering::Relaxed),
+			0,
+			"{version}: keeping up needs no flight"
+		);
+
+		let mut late = legacy_reader(&relay, 4, version).await;
+		let mut replay = late.group().await;
+		let mut held = 0;
+		for index in 0..FRAMES {
+			next_chained(&mut replay, version, index).await;
+			held = pool.used().max(held);
+		}
+		assert!(held < 2 * SMALL_POOL, "{version}: the replay held {held} bytes");
+
+		// Both readers, the late one back on the live copy, follow the group to its end.
+		live.finish().unwrap();
+		assert!(next_end(&mut reader, version).await, "{version}: the live reader's end");
+		assert!(next_end(&mut replay, version).await, "{version}: the replay's end");
+
+		let fetched = written.load(Ordering::Relaxed);
+		assert!(
+			(1..u64::from(FRAMES)).contains(&fetched),
+			"{version}: the origin wrote {fetched} frames"
+		);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(ended.load(Ordering::Relaxed), 1, "{version}: one flight, stopped");
+	}
+}
+
 /// What a late joiner of group 0 finds at the bottom of the chain.
 #[derive(Clone, Copy, PartialEq)]
 enum Replay {
@@ -230,6 +388,7 @@ async fn chain(version: &str, replay: Replay) {
 		written.clone(),
 		ended.clone(),
 		replay == Replay::Finished,
+		numbered,
 	);
 
 	let mut options = MockConnectOptions::new(version_parsed);

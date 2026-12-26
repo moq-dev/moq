@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.11"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
@@ -13,14 +13,21 @@ keywords = ["srt", "moq", "media", "live", "mpeg-ts"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
+# `Server::feed`, which serves SRT on a QUIC listener's port. Off by default, since it brings in
+# moq-tokio's QUIC, TLS, and HTTP stack, which a standalone SRT listener never uses.
+demux = ["dep:moq-tokio"]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
 _fuzz = ["moq-mux/_fuzz"]
+# Exposes `Sim` and `Config::sim`, which bind the gateway on kuic's seeded UDP network so it runs
+# on `kio::clock::sim`, as the benches do. Private: the leading `_` keeps it out of the API diff,
+# and any release may change it.
+_sim = ["dep:kuic", "kuic/sim", "kio/sim"]
 
 # Pure library: the SRT <-> MoQ gateway. The CLI lives in `moq-cli` (the `srt`
 # subcommand); a relay can also embed `moq_srt::Server` against its own origin.
 [dependencies]
 bytes = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true }
 # The media max age an ingest declares by default.
 hang = { workspace = true }
 # The SRT driver's clock and timers.
@@ -30,22 +37,45 @@ kio = { workspace = true, features = ["runtime"] }
 kodecs-srt = { workspace = true }
 # The token bucket each capped connection draws its media from.
 kongest = { workspace = true }
+kuic = { workspace = true, optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true, features = ["async"] }
+# The SRT share of a port demuxed beside QUIC, which `Server::feed` serves.
+moq-tokio = { workspace = true, optional = true }
 # The OS-seeded RNG kodecs-srt draws socket ids, sequence numbers, and keys from.
 rand = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true, features = ["async-await"] }
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
+kio = { path = "../kio", features = ["sim"] }
+kuic = { path = "../kuic", features = ["sim"] }
 # The fuzz tests replay each target under its heap bound.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
+# The benches bind on the simulated network, and the tests cover the shared port.
+moq-srt = { path = ".", features = ["_sim", "demux"] }
+# The shared port's QUIC listener on the simulated network.
+moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
+swole = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "process", "rt-multi-thread", "test-util", "time"] }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
+# A QUIC client beside an SRT caller on a demuxed port.
+url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]
+# A relay on io_uring workers, whose port the shared-port tests also run on.
+moq-relay = { path = "../moq-relay", default-features = false, features = ["test-support"] }
+moq-uring = { path = "../moq-uring", default-features = false }
+
+[[bench]]
+name = "srt_gateway"
+harness = false
 
 [[example]]
 name = "fuzz-seeds"

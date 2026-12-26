@@ -20,8 +20,12 @@ pub struct Sleep {
 	parked: Option<Waker>,
 }
 
+// Only 64-bit pointers push the queue's timer past clippy's size threshold.
 #[cfg_attr(
-	not(any(feature = "runtime", feature = "sim")),
+	all(
+		not(any(all(feature = "runtime", not(target_family = "wasm")), feature = "sim")),
+		target_pointer_width = "64"
+	),
 	expect(
 		clippy::large_enum_variant,
 		reason = "one per sleep; without `runtime` or `sim`, no other timer is as large as the queue's"
@@ -32,7 +36,7 @@ enum Timer {
 	Host(crate::clock::runtime::Timer),
 	#[cfg(feature = "sim")]
 	Sim(crate::clock::sim::Timer),
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	Installed(crate::clock::installed::Timer),
 }
 
@@ -47,7 +51,7 @@ impl Timer {
 		if let Some(timer) = crate::clock::sim::Timer::new(end) {
 			return Self::Sim(timer);
 		}
-		#[cfg(feature = "manual")]
+		#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 		if let Some(clock) = crate::clock::installed::current() {
 			return Self::Installed(crate::clock::installed::Timer::new(clock, end));
 		}
@@ -81,7 +85,7 @@ impl Sleep {
 	}
 
 	/// A sleep on an installed clock, whichever thread polls it.
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	pub(crate) fn installed(clock: crate::clock::Installed, at: Instant) -> Self {
 		Self {
 			at: Some(at),
@@ -112,7 +116,7 @@ impl Sleep {
 			Timer::Host(timer) => timer.reset(end),
 			#[cfg(feature = "sim")]
 			Timer::Sim(timer) => timer.reset(end),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Timer::Installed(timer) => timer.reset(end),
 		}
 		// The reset may come from another task than the one parked here.
@@ -136,7 +140,7 @@ impl Future for Sleep {
 			Timer::Host(timer) => timer.poll(cx),
 			#[cfg(feature = "sim")]
 			Timer::Sim(timer) => timer.poll(cx),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Timer::Installed(timer) => timer.poll(cx),
 		}
 	}
@@ -336,7 +340,7 @@ mod tests {
 
 	/// An overflowed sleep keeps the backend it was created on, so resetting it
 	/// outside its runtime re-arms that runtime's timer.
-	#[cfg(feature = "runtime")]
+	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	#[test]
 	fn an_overflowed_sleep_resets_on_its_own_clock() {
 		let runtime = tokio::runtime::Builder::new_current_thread()

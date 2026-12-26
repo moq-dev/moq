@@ -1,14 +1,14 @@
 //! Integration test: a caller outside any tokio runtime, such as a C binding, runs
 //! sessions on the fallback runtime moq-tokio starts on first use.
 //!
-//! Every future here is polled by `futures::executor::block_on`, which enters no
+//! Every future here is polled by `pollster::block_on`, which enters no
 //! runtime, so each poll that needs tokio has to find the fallback itself.
 //!
 //! Unix with the default transports, since it reads one broadcast over each of them.
 #![cfg(unix)]
 
-use futures::executor::block_on;
 use moq_net::frame::Frame;
+use pollster::block_on;
 
 /// Serve one broadcast over every default transport and read it back over each.
 #[test]

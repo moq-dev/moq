@@ -165,6 +165,53 @@ struct Feed {
 	queue: Queue,
 	/// Panned with constant power rather than balanced.
 	mono: bool,
+	dry: Dry,
+}
+
+/// The spells a [`Positioned`] channel ran dry in, contiguous blocks counting once.
+#[derive(Default)]
+struct Dry {
+	/// Something was written, so running out is not merely the wait for it.
+	started: bool,
+	/// The last block read ran out.
+	spell: bool,
+	/// The writer declared a silence after what it wrote, so running out is no underrun.
+	silent: bool,
+	underruns: u64,
+}
+
+impl Dry {
+	/// Note a block read, which ran out if `short`.
+	fn read(&mut self, short: bool) {
+		let dry = short && self.started;
+		if dry && !self.spell && !self.silent {
+			self.underruns += 1;
+		}
+		self.spell = dry;
+	}
+
+	/// Note a write, the first since the silence was declared over if `resuming`, so running
+	/// out again is another spell.
+	fn wrote(&mut self, resuming: bool) {
+		self.started = true;
+		if resuming {
+			self.silent = false;
+			self.spell = false;
+		}
+	}
+}
+
+/// What the bus did with a [`Positioned`] channel's audio, ever, in frames at its rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Played {
+	/// Spells it ran dry in, other than for a declared silence.
+	pub underruns: u64,
+	/// Jumps onto its positions, past the stretch bound.
+	pub skips: u64,
+	/// Frames those jumps discarded.
+	pub trimmed: u64,
+	/// Frames the stretch removed by speeding up.
+	pub accelerated: u64,
 }
 
 /// Where a channel's audio waits to be mixed.
@@ -218,7 +265,8 @@ impl Feed {
 				if !output.is_empty() {
 					let now = stretching.clock(position + (lead / channels) as u64);
 					let demand = output.len() / channels;
-					stretching.ring.read_at_frame(output, now, demand, demand);
+					let read = stretching.ring.read_at_frame(output, now, demand, demand);
+					self.dry.read(matches!(read, ring::Read::Underflow { .. }));
 				}
 			}
 			Queue::Positioned(queue) => {
@@ -226,6 +274,7 @@ impl Feed {
 				for (out, sample) in output.iter_mut().zip(queue.drain(..queued)) {
 					*out = sample;
 				}
+				self.dry.read(queued < output.len());
 				output[queued..].fill(0.0);
 			}
 		}
@@ -489,7 +538,11 @@ impl Bus {
 		if stretch.is_zero() {
 			let samples = frames(sample_rate, REACH) * channels;
 			let port = self.open(input, strip, Queue::Positioned(VecDeque::with_capacity(samples)))?;
-			return Ok(Positioned { port, stretch: None });
+			return Ok(Positioned {
+				port,
+				stretch: None,
+				resuming: false,
+			});
 		}
 
 		let (prod, cons) = ring::channel(
@@ -521,6 +574,7 @@ impl Bus {
 				prod,
 				bound: frames(sample_rate, stretch),
 			}),
+			resuming: false,
 		})
 	}
 
@@ -559,6 +613,7 @@ impl Bus {
 				id,
 				queue,
 				mono: input.layout == Layout::Mono,
+				dry: Dry::default(),
 			});
 		drop(mixer);
 
@@ -1223,6 +1278,8 @@ pub struct Positioned {
 	/// The writing end of a [`Queue::Stretched`], with its bound in frames;
 	/// `None` places each write exactly.
 	stretch: Option<Stretched>,
+	/// The next write ends the silence declared before it. See [`resume`](Self::resume).
+	resuming: bool,
 }
 
 struct Stretched {
@@ -1290,6 +1347,36 @@ impl Positioned {
 				}
 			}
 		}
+	}
+
+	/// Declare that a silence follows the audio written so far, so running out of it is
+	/// no underrun until the write after a [`resume`](Self::resume).
+	pub(crate) fn silence(&mut self) {
+		self.resuming = false;
+		self.port.feed(|feed| feed.dry.silent = true);
+	}
+
+	/// The next write ends the silence declared before it.
+	pub(crate) fn resume(&mut self) {
+		self.resuming = true;
+	}
+
+	/// What the bus did with this channel's audio so far, or nothing once it is gone.
+	pub(crate) fn counts(&self) -> Played {
+		self.port
+			.feed(|feed| {
+				let mut counts = Played {
+					underruns: feed.dry.underruns,
+					..Default::default()
+				};
+				if let Queue::Stretched(stretching) = &feed.queue {
+					counts.skips = stretching.ring.skips();
+					counts.trimmed = stretching.ring.trimmed();
+					counts.accelerated = stretching.ring.accelerated();
+				}
+				counts
+			})
+			.unwrap_or_default()
 	}
 
 	/// [`write`](Self::write) as much of `data` as fits, returning how many of its
@@ -1373,6 +1460,7 @@ impl Positioned {
 				stretching.start = position.max(next);
 				stretching.origin = stretching.start.wrapping_sub(stretching.ring.consumed() as u64);
 			}
+			feed.dry.wrote(std::mem::take(&mut self.resuming));
 			let _ = stretched.prod.push(pcm);
 			let due = stretching.clock(position.wrapping_add(frames));
 			stretched.prod.due_frame(due, stretched.bound);
@@ -1403,6 +1491,7 @@ impl Positioned {
 				"bus position {position} overlaps this channel's audio, which runs to {end}"
 			)));
 		}
+		feed.dry.wrote(std::mem::take(&mut self.resuming));
 		queue.extend(std::iter::repeat_n(0.0, (position - end) as usize * channels));
 		queue.extend(pcm.iter().copied());
 		Ok(frames as usize)
@@ -1427,6 +1516,14 @@ struct Port {
 }
 
 impl Port {
+	/// Read or change this channel's feed, or `None` once the bus is gone.
+	fn feed<R>(&self, f: impl FnOnce(&mut Feed) -> R) -> Option<R> {
+		let bus = self.bus.upgrade()?;
+		let mut mixer = bus.mixer.lock().unwrap();
+		let source = mixer.sources.get_mut(&key(&self.strip))?;
+		source.channels.iter_mut().find(|feed| feed.id == self.id).map(f)
+	}
+
 	/// `data` as interleaved `f32` in the input's layout, refusing a NaN or
 	/// infinite sample, which would reach every mix and survive any gain.
 	fn pcm<'a>(&self, data: &'a [u8]) -> Result<Cow<'a, [f32]>, Error> {

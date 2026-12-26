@@ -8,6 +8,8 @@ use crate::{
 	connection::{Conn, EndpointEventInner, Error, route::One, route::OnlyPath},
 	endpoint::{self, Dial, Endpoint},
 	frame::ApplicationClose,
+	packet::SpaceId,
+	transport,
 };
 
 fn handshake() -> State {
@@ -122,5 +124,53 @@ fn closed_keeps_its_reason() {
 				..
 			} if *error_code == 42u32.into()
 		));
+	});
+}
+
+/// The handshake and the closing period end by this end's own timeouts
+#[test]
+fn local_timeouts_bound_the_handshake_and_the_close() {
+	let handshake = Duration::from_secs(7);
+	let idle = Duration::from_secs(5);
+	let slow = |conn: &mut Conn<One>| {
+		conn.config = Arc::new(transport::Config {
+			handshake_timeout: handshake,
+			idle_timeout: Some(idle),
+			..transport::Config::default()
+		});
+		conn.paths[OnlyPath]
+			.data
+			.rtt
+			.update(Duration::ZERO, Duration::from_secs(60));
+	};
+
+	with_connection(|conn| {
+		slow(conn);
+		conn.reset_idle_timeout(Instant::ZERO, SpaceId::Initial);
+		assert_eq!(conn.poll_timeout(), Some(Instant::ZERO.saturating_add(handshake)));
+		conn.close(Instant::ZERO, 0u32.into(), String::new());
+		assert_eq!(conn.poll_timeout(), Some(Instant::ZERO.saturating_add(handshake)));
+	});
+
+	let established = |conn: &mut Conn<One>| {
+		slow(conn);
+		conn.streams.waits.connected();
+		conn.state.establish();
+	};
+	with_connection(|conn| {
+		established(conn);
+		conn.close(Instant::ZERO, 0u32.into(), String::new());
+		assert_eq!(conn.poll_timeout(), Some(Instant::ZERO.saturating_add(idle)));
+	});
+	with_connection(|conn| {
+		established(conn);
+		finish(
+			conn,
+			Error::ApplicationClosed(ApplicationClose {
+				error_code: 0u32.into(),
+				reason: String::new(),
+			}),
+		);
+		assert_eq!(conn.poll_timeout(), Some(Instant::ZERO.saturating_add(idle)));
 	});
 }

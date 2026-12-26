@@ -64,13 +64,17 @@ asset() {
 # Strip comments without expanding includes or macros. Only GCC can: Clang has
 # no -fpreprocessed, and is what `cc` and even `gcc` name on macOS.
 gcc --version 2>/dev/null | grep -q 'Free Software Foundation' || {
-    echo "api-diff: the FFI diff needs GCC to strip header comments; run \`just api-diff rust js\` without it" >&2
+    echo "api-diff: the FFI diff needs GNU GCC to strip header comments. Put GNU gcc first on PATH or run the check on Linux." >&2
     exit 1
 }
 strip() {
     gcc -x "$1" -fpreprocessed -dD -E -P -w "$2" -o "$3"
 }
 
+gh auth token --hostname github.com >/dev/null || {
+    echo "api-diff: FFI release assets need GitHub access. Run gh auth login or set GH_TOKEN." >&2
+    exit 1
+}
 selection=$(python3 sh/api-diff/ffi_baseline.py select ${minor:+"$minor"})
 IFS=$'\t' read -r c_tag c_asset ffi_tag ffi_asset <<<"$selection"
 if [[ -z "$c_tag" || -z "$c_asset" || -z "$ffi_tag" || -z "$ffi_asset" ]]; then

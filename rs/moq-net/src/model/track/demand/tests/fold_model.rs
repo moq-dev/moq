@@ -5,7 +5,7 @@
 use super::*;
 use crate::model::subscription::{Unheld, Window};
 use crate::track::Order;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Fold(Vec<Held>);
@@ -38,9 +38,9 @@ impl Machine for Fold {
 				Err("MissingDemand")
 			};
 		};
-		let window = Window::keyed_since(
+		let window = Window::keyed_placed(
 			(0..).zip(combined.ranges),
-			|id| combined.placed.get(&id).copied().map(Joining::At).unwrap_or_default(),
+			|id| combined.placed.get(&id).copied(),
 			Some(2),
 			&Unheld,
 		);
@@ -53,8 +53,8 @@ impl Machine for Fold {
 			let widest = covering.clone().map(|(range, _)| range.budget()).max();
 			let mut actual = window
 				.reads()
-				.filter(|(_, span)| span.contains(&key))
-				.map(|(range, _)| *range)
+				.filter(|(.., span)| span.contains(&key))
+				.map(|(range, ..)| *range)
 				.peekable();
 			if actual.peek().is_some() != widest.is_some() {
 				return Err("FoldRule");
@@ -102,10 +102,7 @@ impl Explore for Fold {
 						None,
 					));
 					for max in [Some(Duration::ZERO), Some(Duration::from_secs(1)), None] {
-						let start = Start::Live {
-							min: Some(Duration::ZERO),
-							max,
-						};
+						let start = Start::live(max);
 						out.push((Range { start, ..range }, Some(key)));
 					}
 				}
@@ -122,7 +119,7 @@ impl Explore for Fold {
 #[test]
 #[cfg_attr(miri, ignore = "all triples of ranges")]
 fn every_policy_mix_survives_folding() {
-	let stats = kla::checker(Fold::default()).check().unwrap();
+	let stats = klaw::checker(Fold::default()).check().unwrap();
 	// 72 choices, with replacement and without regard to reader identity.
 	assert_eq!(stats.distinct, 1 + 72 + 72 * 73 / 2 + 72 * 73 * 74 / 6);
 }

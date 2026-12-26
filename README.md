@@ -83,7 +83,7 @@ Two primary implementations (Rust and TypeScript) plus 6 native bindings, all sp
 | --- | --- | --- |
 | Live pub/sub | [`moq-net`](rs/moq-net), [`moq-tokio`](rs/moq-tokio) | [`@moq/net`](js/net) |
 | Media catalog & containers | [`hang`](rs/hang), [`moq-mux`](rs/moq-mux) | [`@moq/hang`](js/hang) |
-| Capture, codecs & playback | [`moq-video`](rs/moq-video), [`moq-audio`](rs/moq-audio), [`moq-transcode`](rs/moq-transcode) | [`@moq/publish`](js/publish), [`@moq/watch`](js/watch) |
+| Capture, codecs & playback | [`moq-video`](rs/moq-video), [`moq-audio`](rs/moq-audio), [`moq-transcode`](rs/moq-transcode), [`moq-watch`](rs/moq-watch) | [`@moq/publish`](js/publish), [`@moq/watch`](js/watch) |
 | Rooms, JSON state & archives | [`moq-json`](rs/moq-json), [`moq-archive`](rs/moq-archive) | [`@moq/room`](js/room), [`@moq/json`](js/json) |
 | Authorization | [`moq-auth`](rs/moq-auth) | [`@moq/auth`](js/auth) |
 
@@ -150,13 +150,22 @@ npx -y skills add moq-dev/moq --yes
 | Runnable examples | [doc/setup/examples.md](doc/setup/examples.md), [`demo/`](demo) | Working code to inspect instead of guessing APIs |
 | Wire specifications | [`drafts/`](drafts) | Editable Internet-Draft sources for `moq-lite`, `hang`, and extensions |
 
-## Stability & Development
+## Stability
 
-**Stability**: `release` is the stable branch that gets published; `main` is the development trunk where breaking API changes land between releases. Every package follows [semver](https://semver.org) (a breaking API change bumps the first nonzero version number, e.g. `1.2.0` to `2.0.0` or `0.3.1` to `0.4.0`), and breaking wire changes are rare. See [Upgrade](https://doc.moq.dev/setup/upgrade) for migration guides.
+`release` is the stable branch that gets published; `main` is the development trunk where breaking API changes land between releases. Every package follows [semver](https://semver.org) (a breaking API change bumps the first nonzero version number, e.g. `1.2.0` to `2.0.0` or `0.3.1` to `0.4.0`), and breaking wire changes are rare. See [Upgrade](https://doc.moq.dev/setup/upgrade) for migration guides.
 
-**Contributing**: Contributions are welcome, including [AI-assisted work](CONTRIBUTING.md#ai).
-Outside contributors can open a PR directly for bug fixes or work tracked in [`quest/`](quest/).
-Otherwise, please [open an issue](https://github.com/moq-dev/moq/issues/new) first for new features or changes to the public API or wire format.
+## Contributing
+
+**LLM-generated PRs only please.** If any code seems too organic, we'll invoke Claude to strip it of any personality. Bonus points if you explain your (human) use-case for any issues.
+
+To get started, [set up Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md), open your coding agent in a checkout, and run a skill (in Codex, type `$` instead of `/`):
+
+- `/quest-start <quest>` implements one planned task from [`quest/`](quest/) and opens its PR.
+- `/quest-run` keeps going, starting ready quests and advancing your open PRs.
+
+Fixing a bug without a quest? Open a PR directly.
+For a new feature or a change to the public API or wire format that isn't tracked in `quest/`, [open an issue](https://github.com/moq-dev/moq/issues/new) first.
+See the [contribution guide](CONTRIBUTING.md#ai) for details.
 
 Run commands inside `nix develop` so tool versions match CI:
 

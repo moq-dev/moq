@@ -12,7 +12,7 @@
  * timeout). Subscribe-only: publishing media needs a WebCodecs encoder a native
  * JS runtime lacks.
  *
- *     node --import tsx subscribe.ts subscribe --url http://127.0.0.1:4443 --broadcast b.hang --timeout 20 \
+ *     node subscribe.ts subscribe --url http://127.0.0.1:4443 --broadcast b.hang --timeout 20 \
  *         --audio-out /tmp/audio --audio-ms 600
  *
  * `--version` offers only that version. Any grant the relay sends over AUTH is printed as an
@@ -32,7 +32,7 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { install } from "@moq/web-transport";
-import { readFinish } from "./finish";
+import { readFinish } from "./finish.ts";
 
 // globalThis.WebTransport = the polyfill (no-op if a native one already exists).
 // @moq/net's connect() reads globalThis.WebTransport at call time, so this just
@@ -123,7 +123,7 @@ function containerFormat(config: Catalog.VideoConfig | Catalog.AudioConfig, kind
 }
 
 async function video(bc: Moq.Broadcast.Consumer, name: string, config: Catalog.VideoConfig): Promise<number> {
-	const sub = bc.track(name).subscribe({ ranges: [{ start: { live: { min: MAX_DELAY, max: MAX_DELAY } } }] });
+	const sub = bc.track(name).subscribe({ ranges: [{ start: { live: { min: null, max: MAX_DELAY } } }] });
 	const consumer = new Container.Consumer(sub, {
 		format: containerFormat(config, "video"),
 		delay: { min: null, max: MAX_DELAY },

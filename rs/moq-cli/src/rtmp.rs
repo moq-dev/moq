@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use anyhow::Context;
 use moq_rtmp::{Client, Connect, Export, Import, Pull, Push, Request, Server};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -68,17 +69,27 @@ impl ExportArgs {
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr).await?;
+	let mut server = Server::bind(addr)
+		.await
+		.with_context(|| format!("failed to bind RTMP listener at {addr}"))?;
 	tracing::info!(%addr, %name, "RTMP listening (import)");
 	notify_ready();
 
-	loop {
-		match server.accept().await {
+	// Each session finishes its tracks once the ingest stops, so they are joined before returning.
+	let mut sessions = tokio::task::JoinSet::new();
+	while let Some(request) = crate::moq::until_stopped(&ingest.stop, server.accept()).await {
+		// Reaped as it goes, so a long-lived listener holds only its live sessions.
+		while let Some(result) = sessions.try_join_next() {
+			if let Err(err) = result {
+				tracing::error!(%name, %err, "RTMP ingest task failed");
+			}
+		}
+		match request {
 			Request::Publish(publish) => {
 				let origin = origin.clone();
 				let name = name.clone();
 				let ingest = ingest.clone();
-				tokio::spawn(async move {
+				sessions.spawn(async move {
 					let mut import = Import::new(&origin, name.clone());
 					import.ingest = ingest;
 					if let Err(err) = publish.accept(import).await {
@@ -94,6 +105,12 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Re
 			_ => {}
 		}
 	}
+	while let Some(result) = sessions.join_next().await {
+		if let Err(err) = result {
+			tracing::error!(%name, %err, "RTMP ingest task failed");
+		}
+	}
+	Ok(())
 }
 
 /// Serve RTMP plays of `name` from the Origin; reject publishes (export).
@@ -104,7 +121,9 @@ pub async fn listen_export(
 	delay: Duration,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr).await?;
+	let mut server = Server::bind(addr)
+		.await
+		.with_context(|| format!("failed to bind RTMP listener at {addr}"))?;
 	tracing::info!(%addr, %name, "RTMP listening (export)");
 	notify_ready();
 
@@ -135,13 +154,17 @@ pub async fn listen_export(
 
 /// Dial a remote RTMP server and pull its play into the Origin under `target.name` (import).
 pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()> {
+	let stop = target.ingest.stop.clone();
 	let (connect, key) = parse_url(&url)?;
 	let name = moq_net::Path::new(&target.name)?;
 	// The stream key is the ingest credential, so log the URL without it instead.
 	tracing::info!(url = %connect.url, %name, "RTMP client pulling");
 	notify_ready();
 
-	let client = Client::connect(connect).await?;
+	let Some(client) = crate::moq::until_stopped(&stop, Client::connect(connect)).await else {
+		return Ok(());
+	};
+	let client = client?;
 	let mut pull = Pull::new(&key, &target.origin, name);
 	pull.ingest = target.ingest;
 	Ok(client.pull(pull).await?)
@@ -161,7 +184,7 @@ pub async fn connect_export(
 	// Wait for the broadcast to be served before dialing; the FLV export resolves any
 	// referenced sibling broadcast through the same origin.
 	let format = moq_mux::catalog::CatalogFormat::default();
-	let Some(source) = crate::follow::serving(&origin, name.clone(), format, stop.cancelled_owned()).await? else {
+	let Some((source, _)) = crate::follow::serving(&origin, name.clone(), format, stop.cancelled_owned()).await? else {
 		return Ok(());
 	};
 

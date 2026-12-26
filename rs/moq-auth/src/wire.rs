@@ -4,6 +4,8 @@
 //! `put` and `get`, which are still read as the same prefixes, with their slashes
 //! normalized as they always were. One document never mixes the two encodings.
 //!
+//! `push` and `listen` are bare prefix lists: no older reader knows them, and none takes a cap.
+//!
 //! A role with a bitrate cap is written as an object, `{"path": [...], "rate": bps}`,
 //! which every older reader refuses rather than drop the cap.
 //!
@@ -13,10 +15,23 @@
 use crate::{Access, Link};
 use moq_net::{InvalidPrefix, Path, Prefix, Prefixes};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::{DurationSeconds, serde_as};
+use serde_with::{DurationSeconds, MapPreventDuplicates, serde_as};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::Duration;
+
+/// The most prefixes one list of a token, key scope, or grant may name, counted as listed.
+/// Rooting a list copies the root into each member, so this bounds that copying. The same
+/// limit `moq_net::Prefixes` reads and `@moq/auth`'s `wire.ts` holds.
+pub(crate) const MAX_PREFIXES: usize = 1024;
+
+/// Refuse a list of more than [`MAX_PREFIXES`].
+pub(crate) fn bounded(count: usize) -> Result<(), String> {
+	match count > MAX_PREFIXES {
+		true => Err(format!("more than {MAX_PREFIXES} prefixes")),
+		false => Ok(()),
+	}
+}
 
 /// The wire form of [`Claims`](crate::Claims).
 #[serde_with::skip_serializing_none]
@@ -34,6 +49,10 @@ pub(crate) struct Claims {
 	publish: Option<alias::Role>,
 	#[serde(deserialize_with = "present")]
 	subscribe: Option<alias::Role>,
+	#[serde(deserialize_with = "present")]
+	push: Option<Prefixes>,
+	#[serde(deserialize_with = "present")]
+	listen: Option<Prefixes>,
 	#[serde(with = "seconds", skip_serializing_if = "Option::is_none")]
 	exp: Option<kio::clock::Wall>,
 	#[serde(with = "seconds", skip_serializing_if = "Option::is_none")]
@@ -63,6 +82,8 @@ impl From<crate::Claims> for Claims {
 			get: None,
 			publish: written(claims.publish).map(alias::Role),
 			subscribe: written(claims.subscribe).map(alias::Role),
+			push: named(claims.push),
+			listen: named(claims.listen),
 			exp: claims.expires,
 			iat: claims.issued,
 			nbf: claims.not_before,
@@ -82,12 +103,15 @@ impl TryFrom<Claims> for crate::Claims {
 			get: wire.get.map(Legacy::into_vec),
 			publish: wire.publish.map(|role| role.0),
 			subscribe: wire.subscribe.map(|role| role.0),
+			pushes: wire.push.is_some() || wire.listen.is_some(),
 		};
 		let (publish, subscribe) = grants.decode()?;
 		Ok(Self {
 			root: wire.root,
 			publish,
 			subscribe,
+			push: wire.push.unwrap_or_default(),
+			listen: wire.listen.unwrap_or_default(),
 			expires: wire.exp,
 			issued: wire.iat,
 			not_before: wire.nbf,
@@ -112,6 +136,10 @@ pub(crate) struct Scope {
 	publish: Option<alias::List>,
 	#[serde(deserialize_with = "present")]
 	subscribe: Option<alias::List>,
+	#[serde(deserialize_with = "present")]
+	push: Option<Prefixes>,
+	#[serde(deserialize_with = "present")]
+	listen: Option<Prefixes>,
 }
 
 impl From<crate::Scope> for Scope {
@@ -123,6 +151,8 @@ impl From<crate::Scope> for Scope {
 			get: None,
 			publish: paths(scope.publish),
 			subscribe: paths(scope.subscribe),
+			push: named(scope.push),
+			listen: named(scope.listen),
 		}
 	}
 }
@@ -137,12 +167,15 @@ impl TryFrom<Scope> for crate::Scope {
 			get: wire.get,
 			publish: wire.publish.map(|list| Access::new(list.0)),
 			subscribe: wire.subscribe.map(|list| Access::new(list.0)),
+			pushes: wire.push.is_some() || wire.listen.is_some(),
 		};
 		let (publish, subscribe) = grants.decode()?;
 		Ok(Self {
 			root: wire.root,
 			publish: publish.path,
 			subscribe: subscribe.path,
+			push: wire.push.unwrap_or_default(),
+			listen: wire.listen.unwrap_or_default(),
 		})
 	}
 }
@@ -280,12 +313,19 @@ fn written(role: Access) -> Option<Access> {
 	(!role.is_unset()).then_some(role)
 }
 
+/// Bare prefixes as written: omitted when there are none, since an older reader refuses the field.
+fn named(prefixes: Prefixes) -> Option<Prefixes> {
+	(!prefixes.is_empty()).then_some(prefixes)
+}
+
 /// The grant fields shared by both documents, in whichever encoding they arrived.
 struct Grants {
 	put: Option<Vec<String>>,
 	get: Option<Vec<String>>,
 	publish: Option<Access>,
 	subscribe: Option<Access>,
+	/// Whether the document names `push` or `listen`, which no legacy one did.
+	pushes: bool,
 }
 
 impl Grants {
@@ -294,8 +334,8 @@ impl Grants {
 		if !legacy {
 			return Ok((self.publish.unwrap_or_default(), self.subscribe.unwrap_or_default()));
 		}
-		if self.publish.is_some() || self.subscribe.is_some() {
-			return Err("mixes the legacy put/get fields with publish/subscribe".to_string());
+		if self.publish.is_some() || self.subscribe.is_some() || self.pushes {
+			return Err("mixes the legacy put/get fields with current ones".to_string());
 		}
 
 		// A legacy prefix had its slashes trimmed and collapsed, as a broadcast path does.
@@ -304,11 +344,9 @@ impl Grants {
 			Prefix::try_from(normalized.as_str()).map_err(|err| format!("legacy prefix {prefix:?}: {err}"))
 		};
 		let prefixes = |prefixes: Option<Vec<String>>| -> Result<Access, String> {
-			let path: Prefixes = prefixes
-				.unwrap_or_default()
-				.iter()
-				.map(legacy)
-				.collect::<Result<_, _>>()?;
+			let prefixes = prefixes.unwrap_or_default();
+			bounded(prefixes.len())?;
+			let path: Prefixes = prefixes.iter().map(legacy).collect::<Result<_, _>>()?;
 			Ok(Access::new(path))
 		};
 		Ok((prefixes(self.put)?, prefixes(self.get)?))
@@ -326,6 +364,14 @@ pub(crate) struct Grant {
 	publish: alias::Publish,
 	#[serde(skip_serializing_if = "alias::Role::is_unset")]
 	subscribe: alias::Role,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	dial: Prefixes,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	accept: Prefixes,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	push: Prefixes,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	listen: Prefixes,
 	#[serde(deserialize_with = "present")]
 	root: Option<String>,
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -338,6 +384,8 @@ pub(crate) struct Grant {
 	tier: Option<String>,
 	#[serde(deserialize_with = "present")]
 	label: Option<String>,
+	#[serde(skip_serializing_if = "Metadata::is_empty")]
+	metadata: Metadata,
 	#[serde(deserialize_with = "present")]
 	link: Option<Link>,
 	// TEMPORARY(0.22): the boolean every relay before 0.22 reads in place of `link`.
@@ -351,12 +399,17 @@ impl From<crate::Grant> for Grant {
 		Self {
 			publish: alias::Publish(grant.publish),
 			subscribe: alias::Role(grant.subscribe),
+			dial: grant.dial,
+			accept: grant.accept,
+			push: grant.push,
+			listen: grant.listen,
 			root: grant.root,
 			mounts: grant.mounts,
 			expires: grant.expires,
 			revalidate: grant.revalidate,
 			tier: grant.tier,
 			label: grant.label,
+			metadata: Metadata::Entries(grant.metadata),
 			link: grant.link,
 			// TEMPORARY(0.22): every link is a peer to a relay that predates `link`.
 			peer: grant.link.map(|_| true),
@@ -375,17 +428,47 @@ impl TryFrom<Grant> for crate::Grant {
 			(Some(link), Some(true)) => Some(link),
 			(Some(link), Some(false)) => return Err(format!("`link` is {link} but `peer` is false")),
 		};
+		let Metadata::Entries(metadata) = wire.metadata;
 		Ok(Self {
 			publish: wire.publish.0,
 			subscribe: wire.subscribe.0,
+			dial: wire.dial,
+			accept: wire.accept,
+			push: wire.push,
+			listen: wire.listen,
 			root: wire.root,
 			mounts: wire.mounts,
 			expires: wire.expires,
 			revalidate: wire.revalidate,
 			tier: wire.tier,
 			label: wire.label,
+			metadata,
 			link,
 		})
+	}
+}
+
+/// A grant's metadata, refusing a repeated key rather than keeping either value.
+///
+/// Untagged only for its error: serde's own quote the value they refuse, and this one never
+/// says more than `expecting`.
+#[serde_as]
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, expecting = "metadata must be an object of text values, each key once")]
+enum Metadata {
+	Entries(#[serde_as(as = "MapPreventDuplicates<_, _>")] BTreeMap<String, String>),
+}
+
+impl Metadata {
+	fn is_empty(&self) -> bool {
+		let Self::Entries(entries) = self;
+		entries.is_empty()
+	}
+}
+
+impl Default for Metadata {
+	fn default() -> Self {
+		Self::Entries(Default::default())
 	}
 }
 
@@ -398,7 +481,7 @@ impl TryFrom<Grant> for crate::Grant {
 /// refused, and nothing else takes the alias: configs, flags, origin scopes, and AUTH_OK
 /// stay strict. `@moq/auth`'s `wire.ts` mirrors this.
 ///
-/// Deleted in two steps (`quest/m4/grant-alias-delete.md`): the first
+/// Deleted in two steps (`quest/0.23/grant-alias-delete.md`): the first
 /// version migration after 0.22 writes bare prefixes, and the one after it deletes the
 /// read, once tokens and key scopes minted with `/**` have expired or been re-minted.
 pub(crate) mod alias {
@@ -425,6 +508,8 @@ pub(crate) mod alias {
 
 	impl Serialize for Written<'_> {
 		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+			// Nothing reads a longer list, so signing or exporting one fails instead.
+			bounded(self.0.len()).map_err(serde::ser::Error::custom)?;
 			serializer.collect_seq(self.0.iter().map(written))
 		}
 	}
@@ -456,6 +541,7 @@ pub(crate) mod alias {
 	impl<'de> Deserialize<'de> for List {
 		fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 			let texts = Vec::<String>::deserialize(deserializer)?;
+			bounded(texts.len()).map_err(serde::de::Error::custom)?;
 			let prefixes = texts.iter().map(|text| read(text)).collect::<Result<_, _>>();
 			prefixes.map(List).map_err(serde::de::Error::custom)
 		}
@@ -608,6 +694,50 @@ pub(crate) mod alias {
 			for text in ["/foo/**", "foo//**", "foo/", "/foo"] {
 				assert!(read(text).is_err(), "{text}");
 			}
+		}
+
+		/// Every list a token, key scope, or grant names is bounded, legacy ones included, and
+		/// one too long to read is never written.
+		#[kio::test]
+		async fn bounds_the_prefixes_a_list_names() {
+			let list = |count: usize| -> Vec<String> { (0..count).map(|i| format!("a{i}")).collect() };
+			let reads = |count: usize| {
+				let list = list(count);
+				[
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"publish": list})).is_ok(),
+					serde_json::from_value::<crate::Claims>(
+						serde_json::json!({"subscribe": {"path": list, "rate": 8000}}),
+					)
+					.is_ok(),
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"put": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"subscribe": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"get": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"publish": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(
+						serde_json::json!({"publish": {"path": [""], "exclude_hidden": list}}),
+					)
+					.is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"dial": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"accept": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"push": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"listen": list})).is_ok(),
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"push": list})).is_ok(),
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"listen": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"push": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"listen": list})).is_ok(),
+				]
+			};
+			assert_eq!(reads(MAX_PREFIXES), [true; 15]);
+			assert_eq!(reads(MAX_PREFIXES + 1), [false; 15]);
+
+			let key = crate::Key::generate(crate::Algorithm::HS256, None).unwrap();
+			let sign = |count: usize| {
+				let prefixes = list(count).into_iter().map(|text| text.parse().unwrap());
+				key.sign(&crate::Claims::default().with_publish(prefixes))
+			};
+			key.verify(&sign(MAX_PREFIXES).unwrap()).unwrap();
+			let err = sign(MAX_PREFIXES + 1).unwrap_err().to_string();
+			assert!(err.contains("more than 1024 prefixes"), "{err}");
 		}
 
 		#[test]

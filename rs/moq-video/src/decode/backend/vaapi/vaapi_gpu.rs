@@ -162,6 +162,68 @@ fn native_frames_still_answer_into_i420() {
 	}
 }
 
+/// Every H.264 profile that can carry 8-bit 4:2:0 opens on the node that decodes it. High 10
+/// and High 4:2:2 do too, since a stream declaring one may still be 8-bit 4:2:0.
+#[test]
+#[ignore = "requires VA-API H.264 decode; run just rs gpu"]
+fn declared_h264_profiles_open() {
+	for profile_idc in [66, 77, 88, 100, 110, 122] {
+		let stream = Stream {
+			h264_profile: Some(profile_idc),
+			..Codec::H264.into()
+		};
+		if let Err(err) = Vaapi::open(&stream, &decode_config()) {
+			panic!("profile_idc {profile_idc}: {err}");
+		}
+	}
+}
+
+/// A driver whose exports the renderer cannot import costs no picture: the ones that found out
+/// download like every later one.
+#[test]
+#[ignore = "requires VA-API H.264 decode; run just rs gpu"]
+fn an_unimportable_export_is_downloaded() {
+	let units = crate::decode::conformance::split(include_bytes!("../../test_data/bframes_64x64_pattern_30f.h264"));
+	let mut decoder = Vaapi {
+		decoder: Decoder::new(VaapiConfig {
+			codec: kodecs_vaapi::Codec::H264,
+			device: Some(vaapi::test_node()),
+		})
+		.unwrap(),
+		export: Export::Trying,
+		submitted: Submitted::new(Codec::H264),
+		ready: VecDeque::new(),
+		gpu: vaapi::context(&vaapi::test_node()).unwrap().session(gpu::Role::Decoder),
+	};
+	for unit in &units {
+		if decoder.export == Export::Downloading {
+			decoder
+				.decode(unit.payload.clone(), unit.timestamp, unit.keyframe)
+				.unwrap();
+			continue;
+		}
+		let key = decoder.submitted.key(unit.timestamp).unwrap();
+		decoder
+			.submitted
+			.remember(key, unit.timestamp, &unit.payload, unit.keyframe);
+		let exported = decoder.decoder.decode_exported(&unit.payload, key).unwrap();
+		if !exported.is_empty() {
+			decoder.stop_exporting(exported).unwrap();
+		}
+	}
+	assert_eq!(decoder.export, Export::Downloading);
+	decoder.flush().unwrap();
+
+	let mut timestamps = Vec::new();
+	while let Some(frame) = decoder.ready.pop_front() {
+		assert!(matches!(frame.surface, Surface::I420(_)));
+		timestamps.push(frame.timestamp.as_micros().unwrap());
+	}
+	timestamps.sort_unstable();
+	let expected: Vec<u128> = units.iter().map(|unit| unit.timestamp.as_micros().unwrap()).collect();
+	assert_eq!(timestamps, expected, "a picture was dropped");
+}
+
 /// Regression: every picture fed in comes back out, which needs the flush.
 ///
 /// A stream with B-frames keeps pictures in the DPB until later ones come
@@ -183,6 +245,42 @@ fn flushing_returns_the_tail_the_dpb_holds() {
 #[ignore = "requires VA-API H.264 decode; run just rs gpu"]
 fn flushing_returns_the_tail_of_a_gpu_stream() {
 	flushing_returns_the_tail(&gpu_decode_config());
+}
+
+/// Damaged H.264 leaves nothing a flush does not clear, downloaded or shared, so a corrupt
+/// group costs no new VA-API session.
+#[test]
+#[ignore = "requires VA-API H.264 decode; run just rs gpu"]
+fn a_flush_recovers_from_damaged_h264() {
+	for config in [decode_config(), gpu_decode_config()] {
+		let config = Config {
+			backend: crate::decode::Backend::Named(NAME.into()),
+			..config
+		};
+		assert!(crate::decode::conformance::check_h264_reset(&config) > 0);
+	}
+}
+
+/// The same for H.265.
+#[test]
+#[ignore = "requires VA-API HEVC decode; run just rs gpu"]
+fn a_flush_recovers_from_damaged_h265() {
+	use crate::decode::conformance::{AccessUnit, check_reset};
+
+	let units: Vec<_> = hevc_units(include_bytes!("../../test_data/main10_8bit.h265"))
+		.into_iter()
+		.enumerate()
+		.map(|(index, (kind, payload))| AccessUnit {
+			payload,
+			timestamp: Timestamp::from_micros(index as u64 * 33_333).unwrap(),
+			keyframe: (16..=23).contains(&kind),
+		})
+		.collect();
+	let config = Config {
+		backend: crate::decode::Backend::Named(NAME.into()),
+		..decode_config()
+	};
+	assert!(check_reset(Codec::H265, &config, &units) > 0);
 }
 
 fn flushing_returns_the_tail(config: &Config) {

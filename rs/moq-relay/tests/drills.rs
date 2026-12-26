@@ -28,14 +28,17 @@
 //! nothing publishing must report failure, so a drill that passes because no
 //! data ever moved cannot hide here.
 //!
-//! See `test/drill/README.md` for the recipe, the sensitivity proof that each
-//! drill fails when its recovery behavior is removed, and the fuzz targets
-//! covering the wire underneath.
+//! See `test/drill/README.md` for the recipe and the fuzz targets covering the
+//! wire underneath.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use moq_net::frame::Frame;
 use std::time::Duration;
 
-use futures::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt};
 
 use moq_relay::{Config, Relay};
 use moq_tokio::connection::Phase;
@@ -296,12 +299,14 @@ impl RelayHost {
 
 	/// Kill the relay: drop the runtime, taking every task and socket with it.
 	///
-	/// The shutdown blocks, so it runs on a blocking thread rather than in the
-	/// test's own runtime. The timeout only bounds how long a stuck worker
-	/// delays the test; the tasks are already gone when it expires.
+	/// Only a relay on [`Workers::Shared`](moq_relay::runtime::Workers::Shared) dies
+	/// without a close, as in a crash: per-core workers each send theirs first.
+	///
+	/// The drop blocks, so it runs on a blocking thread rather than in the
+	/// test's own runtime, which keeps the clients and shapers going meanwhile.
 	async fn kill(&mut self) {
 		let runtime = self.runtime.take().expect("relay already killed");
-		tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(1)))
+		tokio::task::spawn_blocking(move || drop(runtime))
 			.await
 			.expect("relay shutdown panicked");
 	}
@@ -329,11 +334,20 @@ fn relay_config() -> Config {
 }
 
 impl Drop for RelayHost {
+	/// Wait for a relay still up when a drill ends (or panics), so it cannot
+	/// outlive the drill.
+	///
+	/// The relay joins its QUIC workers as its runtime drops it. Shutting the
+	/// runtime down in the background instead lets the test process exit during
+	/// those joins. Each worker first sends its closes, which needs nothing from
+	/// the caller and ends within the QUIC closing period.
 	fn drop(&mut self) {
-		// A drill that ends (or panics) with the relay still up must not leave
-		// its threads and socket behind for the next one to trip over.
 		if let Some(runtime) = self.runtime.take() {
-			runtime.shutdown_background();
+			// Tokio refuses to drop a runtime on a thread that is running another.
+			let dropped = std::thread::spawn(move || drop(runtime)).join();
+			if dropped.is_err() && !std::thread::panicking() {
+				panic!("relay shutdown panicked");
+			}
 		}
 	}
 }
@@ -626,7 +640,10 @@ lanes!(cancel_under_backpressure_releases_the_reader);
 /// dead relay's port is free for any process's ephemeral bind to take, so a
 /// restart that needed it back would fail whenever one did.
 async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
-	let mut relay = RelayHost::start(relay_config()).await;
+	// Per-core workers close their connections as they stop, which a crash does not.
+	let mut config = relay_config();
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
+	let mut relay = RelayHost::start(config).await;
 	let profile = match lane {
 		Lane::Loopback => Default::default(),
 		Lane::Impaired => impairment(),
@@ -943,7 +960,8 @@ enum Outcome {
 
 /// The cross-relay reads and FETCHes in flight, each settling as its group number,
 /// outcome, and the subscription it went through.
-type Settling = futures::stream::FuturesUnordered<futures::future::LocalBoxFuture<'static, (u64, Outcome, u64)>>;
+type Settling =
+	futures_util::stream::FuturesUnordered<futures_util::future::LocalBoxFuture<'static, (u64, Outcome, u64)>>;
 
 /// One thing the cross-relay subscriber waits on.
 enum Step {
@@ -1426,24 +1444,19 @@ async fn cross_cluster(lane: ClusterLane, link: PeerLink) {
 		.resolve()
 		.idle_timeout
 		.expect("the relay has an idle timeout");
-	// The gap FETCHes need history, which a moq-lite-05/06 copy never serves, so every
-	// session runs moq-lite-07, except that a moq-transport peer link carries the
-	// subscriber's session on moq-transport too.
-	// TODO: a moq-lite-07 subscriber recovers a gap as one range, which a moq-transport
-	// peer link refuses (it serves history one group per FETCH), so the gap fails rather
-	// than arriving. Run it on lite-07 once quest/m3/ietf-range-fetch.md serves ranges;
-	// tests/integration/transport_peer_history.rs guards that it never hangs meanwhile.
+	// Gap FETCHes need history, so the viewer and publisher run moq-lite-07. A
+	// moq-transport peer link carries the viewer's gap ranges as range FETCHes.
 	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
 	let transport: moq_net::Version = "moq-transport-22".parse().expect("parse version");
-	let downstream = match link {
-		PeerLink::Transport => transport,
-		PeerLink::Steady | PeerLink::Flapping => lite07,
-	};
+	let downstream = lite07;
 	let mut connect = peer_dial();
 	// Cutting a slow impaired handshake short mid-flap adds a redial wait the
 	// drill's budget does not cover. A stall still fails the drill.
 	connect.backoff.timeout = Some((Duration::from_secs(10)).into());
-	connect.version = vec![downstream];
+	connect.version = vec![match link {
+		PeerLink::Transport => transport,
+		PeerLink::Steady | PeerLink::Flapping => lite07,
+	}];
 	let cluster = Cluster::start(
 		lane,
 		Relays {
@@ -1824,7 +1837,7 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	let version: moq_net::Version = version.parse().unwrap();
 	let mut config = relay_config();
 	config.listen.version = vec![version];
-	let relay = RelayHost::start(config).await;
+	let mut relay = RelayHost::start(config).await;
 	let path = Path::through(
 		&relay,
 		moq_shaper::Profile {
@@ -1878,7 +1891,7 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(Duration::from_millis(100)),
+					min: None,
 					max: Some(Duration::from_millis(100)),
 				},
 			)]),
@@ -1973,6 +1986,9 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	drop(groups);
 	drop(subscribe_session);
 	drop(publish_session);
+	// Dropped, the relay would stall the shaper its closes cross and wait out a
+	// closing period the queue inflated.
+	relay.kill().await;
 	path.verify();
 }
 

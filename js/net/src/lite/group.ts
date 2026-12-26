@@ -13,6 +13,12 @@ import * as Message from "./message.ts";
 import { DataType } from "./stream.ts";
 import { hasFrameBounds, type Version } from "./version.ts";
 
+/**
+ * The largest GROUP body: its three fields, each at the longest (9-byte) varint, so a header still
+ * arriving holds few bytes. Versions before lite-07 carry fewer or shorter fields.
+ */
+const MAX_GROUP_SIZE = 3 * 9;
+
 export class Group {
 	subscribe: bigint;
 	key: bigint;
@@ -68,11 +74,7 @@ export class Group {
 	}
 
 	static async decode(r: Reader, version: Version): Promise<Group> {
-		return Message.decode(r, (r) => Group.#decode(r, version));
-	}
-
-	static async decodeMaybe(r: Reader, version: Version): Promise<Group | undefined> {
-		return Message.decodeMaybe(r, (r) => Group.#decode(r, version));
+		return Message.decode(r, (r) => Group.#decode(r, version), MAX_GROUP_SIZE);
 	}
 }
 
@@ -86,6 +88,8 @@ function malformed(message: string, cause?: unknown): StreamError {
 
 /** A decoded frame, whose payload may still be a stored slice or follow on the stream. */
 export interface WireFrame extends WirePayload {
+	/** The payload, or `undefined` past one segment, where it follows the header on the stream. */
+	payload?: Uint8Array;
 	/** The declared plain size on a compressed track. */
 	inflated?: number;
 	/** A metadata FRAME: its header alone, `size` being the plain size, with no payload. */
@@ -175,7 +179,7 @@ export function frameDecoder({
 		// before any of it is read; a plain one past a segment streams in after this, and
 		// `decodePayload` caps its size. A metadata FRAME has no payload to read.
 		if (inflated !== undefined && !acceptable(size, inflated)) throw new FrameTooLarge();
-		const payload = meta ? undefined : compress ? c.read(size) : decodePayload(c, size);
+		const payload = meta ? undefined : compress ? c.payload(size) : decodePayload(c, size);
 		const header = meta || undefined;
 		// Commit the delta only after the last read: an incomplete decode gets retried.
 		implicit = false;
@@ -252,3 +256,6 @@ async function readEach(stream: Reader, producer: netGroup.Producer, format: Fra
 		else if (!(await receiveFrame(stream, producer, frame))) return;
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export { MAX_GROUP_SIZE };

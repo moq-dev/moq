@@ -222,14 +222,14 @@ impl Children {
 		self.ended.consume()
 	}
 
-	/// Refuse new children, handing back the open ones and letting go of the finished ones, and
-	/// end the fill handlers of its tracks.
-	pub(crate) fn close(&self) -> HashSet<Child> {
+	/// Refuse new children, handing back the open and finished ones, and end the fill handlers of
+	/// its tracks.
+	pub(crate) fn close(&self) -> (HashSet<Child>, Vec<Box<dyn Send>>) {
 		let _ = self.ended.close();
 		let family = std::mem::replace(&mut *self.lock(), Family::Closed);
 		match family {
-			Family::Open { open, .. } => open,
-			Family::Closed => HashSet::new(),
+			Family::Open { open, kept } => (open, kept),
+			Family::Closed => (HashSet::new(), Vec::new()),
 		}
 	}
 }
@@ -450,31 +450,23 @@ impl Publish {
 	///
 	/// The broadcast first, so a track released next reads to its readers as the broadcast
 	/// leaving rather than as a renewal to wait on.
-	fn close(mut broadcast: Broadcast, release: impl FnOnce()) -> Result<(), Error> {
+	fn close(mut broadcast: Broadcast, release: impl FnOnce(), kept: Vec<Box<dyn Send>>) -> Result<(), Error> {
 		if broadcast.ended {
 			broadcast.producer.close();
 			release();
+			drop(kept);
 			return broadcast.driver.check();
 		}
-		// Retire caller-authored entries while the catalog track is still open.
-		let retired = (|| {
-			let mut guard = broadcast.catalog.modify(None)?;
-			for name in broadcast.video.keys() {
-				guard.video.renditions.remove(name);
-			}
-			for name in broadcast.audio.keys() {
-				guard.audio.renditions.remove(name);
-			}
-			guard.commit()?;
-			Ok::<_, Error>(())
-		})();
-		// Whatever the retire step returned, close the broadcast before releasing its children,
-		// so they end as Unroutable rather than as a renewal to wait on.
+		// Close the broadcast before releasing its children, so they end as Unroutable rather than
+		// as a renewal to wait on.
 		broadcast.producer.close();
 		release();
-		let finished = retired.and_then(|()| Ok(broadcast.catalog.finish()?));
+		// Keep finished tracks and caller-authored renditions listed while the catalog ends. Dropping
+		// them afterwards sees the finished catalog and therefore does not publish removals.
+		let finished = broadcast.catalog.finish();
+		drop(kept);
 		broadcast.driver.check()?;
-		finished
+		Ok(finished?)
 	}
 
 	/// Read the broadcast clock, the epoch every track in the broadcast is stamped in.
@@ -1370,6 +1362,7 @@ impl Publish {
 	/// unscaled group key on a scale-less track.
 	pub fn track_frame(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
+		#[expect(deprecated, reason = "C keeps this call until libmoq retires")]
 		raw.inner
 			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
@@ -1669,6 +1662,7 @@ impl Publish {
 			.remove(group)
 			.and_then(|group| group.inner.take())
 			.ok_or(Error::GroupNotFound)?;
+		#[expect(deprecated, reason = "C keeps this call until libmoq retires")]
 		group.finish()?;
 		Ok(())
 	}
@@ -1685,14 +1679,14 @@ impl Publish {
 		Ok(())
 	}
 
-	/// Give up a raw group for now; see [`moq_net::group::Producer::abort`].
+	/// Give up a raw group for now, as dropping a [`moq_net::group::Producer`] does.
 	pub fn group_abort(&mut self, group: Id) -> Result<(), Error> {
 		let group = self
 			.groups
 			.remove(group)
 			.and_then(|group| group.inner.take())
 			.ok_or(Error::GroupNotFound)?;
-		group.abort();
+		drop(group);
 		Ok(())
 	}
 
@@ -1725,7 +1719,8 @@ impl State {
 				children.push(Box::new(move || drop(child)));
 			}
 		}
-		for child in broadcast.children.close() {
+		let (open, kept) = broadcast.children.close();
+		for child in open {
 			match child {
 				Child::Media(id) => release(&mut children, self.publish.media.remove(id)),
 				Child::Container(id) => release(&mut children, self.publish.containers.remove(id)),
@@ -1748,7 +1743,11 @@ impl State {
 				Child::JsonWindow(id) => release(&mut children, self.publish.json_window.remove(id)),
 			}
 		}
-		Ok(Closing { children, broadcast })
+		Ok(Closing {
+			children,
+			kept,
+			broadcast,
+		})
 	}
 }
 
@@ -1760,6 +1759,7 @@ impl State {
 #[must_use = "the broadcast ends only once run"]
 pub struct Closing {
 	children: Vec<Box<dyn FnOnce() + Send>>,
+	kept: Vec<Box<dyn Send>>,
 	broadcast: Broadcast,
 }
 
@@ -1767,11 +1767,15 @@ impl Closing {
 	/// End the broadcast, then release its children, waiting out any encoder call in flight.
 	pub fn run(self) -> Result<(), Error> {
 		let children = self.children;
-		Publish::close(self.broadcast, move || {
-			for release in children {
-				release();
-			}
-		})
+		Publish::close(
+			self.broadcast,
+			move || {
+				for release in children {
+					release();
+				}
+			},
+			self.kept,
+		)
 	}
 }
 
@@ -1821,8 +1825,7 @@ mod children_tests {
 		assert!(matches!(state.publish.media_finish(media), Err(Error::MediaNotFound)));
 	}
 
-	/// A close whose catalog retire fails still closes the broadcast before releasing its
-	/// children, then reports the failure.
+	/// A failed catalog edit still closes the broadcast before releasing its children.
 	#[tokio::test(start_paused = true)]
 	async fn a_failed_catalog_retire_still_ends_children_unroutable() {
 		let mut state = State::new();
@@ -1855,12 +1858,57 @@ mod children_tests {
 		guard.set_section("deep", deep).unwrap();
 		guard.commit().unwrap_err();
 
-		state.publish_close(broadcast).unwrap().run().unwrap_err();
+		state.publish_close(broadcast).unwrap().run().unwrap();
 		let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;
 		assert!(matches!(
 			read.expect("the track carried on"),
 			Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 		));
+	}
+
+	/// Clean close keeps finished media and caller-authored renditions until the catalog ends, while
+	/// unfinished media is released.
+	#[tokio::test(start_paused = true)]
+	async fn clean_close_preserves_finished_catalog_entries() {
+		let mut state = State::new();
+		let broadcast = state
+			.publish
+			.create((moq_net::broadcast::Info::new().produce(), Default::default()))
+			.unwrap();
+		let catalog = state.publish.catalog(broadcast).unwrap().clone();
+		let init = || {
+			let mut head = b"OpusHead".to_vec();
+			head.extend_from_slice(&[1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+			import::AudioInit::new(import::AudioFormat::Opus, head)
+		};
+		let finished = state.publish.audio(broadcast, init(), None).unwrap();
+		let finished_name = state.publish.media_demand(finished).unwrap().name().to_string();
+		let unfinished = state.publish.audio(broadcast, init(), None).unwrap();
+		let unfinished_name = state.publish.media_demand(unfinished).unwrap().name().to_string();
+		state.publish.media_finish(finished).unwrap();
+		state
+			.publish
+			.video_config(
+				broadcast,
+				"caller-video",
+				hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+			)
+			.unwrap();
+		state
+			.publish
+			.audio_config(
+				broadcast,
+				"caller-audio",
+				hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+			)
+			.unwrap();
+
+		state.publish_close(broadcast).unwrap().run().unwrap();
+		let snapshot = catalog.snapshot();
+		assert!(snapshot.audio.renditions.contains_key(&finished_name));
+		assert!(snapshot.video.renditions.contains_key("caller-video"));
+		assert!(snapshot.audio.renditions.contains_key("caller-audio"));
+		assert!(!snapshot.audio.renditions.contains_key(&unfinished_name));
 	}
 
 	/// Closing a broadcast ends its data tracks the way it ends media ones, and releases their

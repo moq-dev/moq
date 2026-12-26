@@ -96,6 +96,10 @@ public enum Media {
         let ffi: MoqMediaTimebase
         /// Create a shared source timebase owned by this broadcast.
         public init(broadcast: BroadcastProducer) throws { ffi = try MoqMediaTimebase(broadcast: broadcast.ffi) }
+
+        /// Release the timebase, as releasing the last reference does. Existing imports keep their
+        /// offset, a later import naming it throws `Closed`, and closing again is a no-op.
+        public func close() { ffi.close() }
     }
     /// A container format, its leading bytes, and an optional shared source timebase.
     public struct ContainerInit: Sendable {
@@ -334,6 +338,10 @@ public enum Media {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// Write side of a container, which demuxes and publishes its own tracks.
@@ -411,5 +419,9 @@ public enum Media {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 }

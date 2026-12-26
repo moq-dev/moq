@@ -49,6 +49,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::{GUID, Interface};
 
+use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
 use crate::frame::d3d11::Texture;
 use crate::frame::{I420, Surface};
@@ -63,10 +64,6 @@ pub(crate) const NAME: &str = "mediafoundation";
 /// 30fps tick.
 const HNS_PER_SEC: i64 = 10_000_000;
 const NOMINAL_FPS: i64 = 30;
-/// Maximum timestamps retained while accepted access units produce no picture.
-/// H.264 and H.265 decoded-picture buffers are smaller than this for the
-/// supported profiles, so anything older can no longer be a valid reorder.
-const MAX_PENDING: usize = 32;
 /// Frame size put on the input type before the stream has said its own. Inside
 /// the range the HEVC decoder guarantees DXVA for (up to 1920x1088).
 const PLACEHOLDER_SIZE: (u32, u32) = (1920, 1080);
@@ -91,7 +88,7 @@ pub(crate) struct MediaFoundation {
 	output_size: u32,
 	sample_index: i64,
 	/// Container timestamps paired with the synthetic sample times fed to the MFT.
-	pending: VecDeque<(i64, Timestamp)>,
+	submitted: Submitted,
 	/// Last output timestamp, used only if the MFT emits an unmatched sample.
 	last_timestamp: Option<Timestamp>,
 	/// Mark the first accepted sample after a drain as a new stream epoch.
@@ -147,7 +144,7 @@ impl MediaFoundation {
 			provides_samples: false,
 			output_size: 0,
 			sample_index: 0,
-			pending: VecDeque::new(),
+			submitted: Submitted::new(codec),
 			last_timestamp: None,
 			discontinuity: false,
 			ready: VecDeque::new(),
@@ -221,12 +218,15 @@ impl MediaFoundation {
 
 			let subtype = unsafe { media.GetGUID(&MF_MT_SUBTYPE).map_err(|e| mf_err("output subtype", e))? };
 			if subtype == MFVideoFormat_NV12 {
+				// Before the type is set, so a size we refuse leaves the change pending.
+				// The drain at the next flush then fails, rather than pictures of the
+				// new size coming out at the old one.
+				self.read_frame_size(&media)?;
 				unsafe {
 					self.transform
 						.SetOutputType(0, &media, 0)
 						.map_err(|e| mf_err("SetOutputType", e))?;
 				}
-				self.read_frame_size(&media)?;
 				self.read_output_info()?;
 				return Ok(());
 			}
@@ -360,8 +360,9 @@ impl MediaFoundation {
 			Ok(()) => {
 				if let Some(sample) = sample {
 					let sample_time = unsafe { sample.GetSampleTime() }.ok();
-					let surface = self.sample_to_surface(&sample)?;
+					// Before the conversion can fail, so the error alone reports the picture.
 					let timestamp = self.take_timestamp(sample_time);
+					let surface = self.sample_to_surface(&sample)?;
 					// SAFETY: the decoder returned a live sample. An absent
 					// attribute leaves the decision to the catalog and SPS.
 					let fields = unsafe { sample.GetUINT32(&MFSampleExtension_Interlaced) }.unwrap_or_default();
@@ -388,20 +389,9 @@ impl MediaFoundation {
 
 	/// Pair an output sample back to the container timestamp of its input.
 	fn take_timestamp(&mut self, sample_time: Option<i64>) -> Timestamp {
-		let found = sample_time.and_then(|time| self.pending.iter().position(|(fed, _)| *fed == time));
-		let matched = match found {
-			Some(index) => self.pending.remove(index),
-			None => {
-				let oldest = self.pending.pop_front();
-				if oldest.is_some() {
-					tracing::debug!(?sample_time, "decoder output did not match a fed sample time");
-				}
-				oldest
-			}
-		};
-
-		match matched {
-			Some((_, timestamp)) => {
+		let key = sample_time.and_then(|time| u64::try_from(time).ok());
+		match self.submitted.restore_or_oldest(key) {
+			Some(timestamp) => {
 				self.last_timestamp = Some(timestamp);
 				timestamp
 			}
@@ -447,7 +437,7 @@ impl MediaFoundation {
 }
 
 impl Backend for MediaFoundation {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let sample = self.build_sample(&access_unit)?;
 		if self.discontinuity {
 			unsafe { sample.SetUINT32(&MFSampleExtension_Discontinuity, 1) }
@@ -477,11 +467,9 @@ impl Backend for MediaFoundation {
 			}
 		}
 		self.discontinuity = false;
-		// Read the stamp before the call: arguments evaluate left to right, so
-		// `&mut self.pending` would still hold the borrow when `sample_time`
-		// wants `&self`.
-		let sample_time = self.sample_time();
-		remember_timestamp(&mut self.pending, sample_time, timestamp);
+		// Sample times count up from zero, so each is a key of its own.
+		let key = self.sample_time() as u64;
+		self.submitted.remember(key, timestamp, &access_unit, keyframe);
 		self.sample_index += 1;
 
 		self.drain_output()?;
@@ -499,7 +487,7 @@ impl Backend for MediaFoundation {
 			.map_err(|e| mf_err("drain", e))
 			.and_then(|()| self.drain_output());
 		// Only after the drain, which pairs the delayed pictures with these.
-		self.pending.clear();
+		self.submitted.clear();
 		if let Err(err) = drained {
 			// A drain cut short leaves the MFT refusing input until it has handed
 			// back everything it holds. Flushing discards that instead, and is what
@@ -517,17 +505,12 @@ impl Backend for MediaFoundation {
 		Ok(())
 	}
 
+	fn undecoded(&mut self) -> u64 {
+		self.submitted.undecoded()
+	}
+
 	fn name(&self) -> &str {
 		NAME
-	}
-}
-
-/// Remember which container timestamp belongs to an accepted sample while
-/// bounding streams whose pictures are repeatedly dropped.
-fn remember_timestamp(pending: &mut VecDeque<(i64, Timestamp)>, sample_time: i64, timestamp: Timestamp) {
-	pending.push_back((sample_time, timestamp));
-	while pending.len() > MAX_PENDING {
-		pending.pop_front();
 	}
 }
 
@@ -602,24 +585,4 @@ fn enumerate_decoder(subtype: GUID) -> Result<IMFTransform, Error> {
 	}
 
 	transform.ok_or_else(|| Error::codec(anyhow::anyhow!("failed to activate decoder MFT")))
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn pending_timestamps_are_bounded() {
-		let mut pending = VecDeque::new();
-		for index in 0..MAX_PENDING + 5 {
-			remember_timestamp(
-				&mut pending,
-				index as i64,
-				Timestamp::from_micros(index as u64).unwrap(),
-			);
-		}
-
-		assert_eq!(pending.len(), MAX_PENDING);
-		assert_eq!(pending.front().map(|(sample, _)| *sample), Some(5));
-	}
 }

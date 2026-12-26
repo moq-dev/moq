@@ -1,0 +1,208 @@
+name: Weekly release
+
+# The release checks too slow for every night. A release cut requires a passing run
+# at its candidate SHA, beside Nightly's (see RELEASE.md), so signal-only suites
+# belong in weekly.yml instead.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Saturday, clear of Sunday's Weekly.
+    - cron: "0 12 * * 6"
+
+concurrency:
+  group: weekly-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  features:
+    uses: ./.github/workflows/features.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      shards: '["test"]'
+
+  tests:
+    uses: ./.github/workflows/suite-tests.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      tier: weekly-release
+
+  # Refuses a public API break on main while the cycle is additive, and skips
+  # otherwise (see RELEASE.md's Releases).
+  api-diff:
+    uses: ./.github/workflows/api-diff.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  # The merge queue's gate over every package, catching what a diff-scoped
+  # queue run let into main. It reads the Rust cache without writing it and
+  # removes the runner's preinstalled SDKs, the setup in which this build fits a
+  # hosted runner's disk; without either it ran out of space. It runs on x86-64,
+  # which `main`'s arm64 queue never builds. The runner VM's boot and image tests
+  # run in runner-vm.yml.
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history for the dispatcher's base comparison.
+          fetch-depth: 0
+      # About 25 GB the gate never uses, since its tools come from the dev shell.
+      - name: Remove preinstalled SDKs
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /usr/share/swift
+          df -h /
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          write: false
+      - name: Install locked Quest
+        run: |
+          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
+          echo "Quest revision $rev"
+          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
+          "$RUNNER_TEMP/quest/bin/quest" --version
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - name: Check every package
+        # exec, so a cancel reaches the dispatcher (see queue-build.yml).
+        run: exec nix develop --command just gate
+
+  # Keeps an issue open while Gate fails, since Alert reports only the whole run.
+  gate-issue:
+    name: Gate issue
+    needs: gate
+    # Also after a failure or a timeout, but not for a branch's dispatch or a superseded run.
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: just gh alert gate
+
+  # Every release workflow, run against main with publishing skipped: the
+  # workflows gate their publish jobs on `github.ref_type == 'tag'`, a push, or
+  # (Kotlin) a dry-run input, and no secrets are passed, so a dry-run cannot
+  # publish even by accident.
+  #
+  # A caller has to grant every permission a nested job declares, skipped or
+  # not, so these carry the release-time grants. Nothing that runs here uses
+  # them.
+  release-js:
+    name: Release JS
+    uses: ./.github/workflows/release-js.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  release-py-ffi:
+    name: Release Py FFI
+    uses: ./.github/workflows/release-py-ffi.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  release-swift-lib:
+    name: Release Swift Lib
+    uses: ./.github/workflows/release-swift-lib.yml
+    permissions:
+      contents: read
+
+  release-shared-ffi:
+    name: Release FFI
+    uses: ./.github/workflows/release-shared-ffi.yml
+    # Its Kotlin jobs declare actions: read; a caller grants every permission a
+    # nested job declares, used or not.
+    permissions:
+      contents: write
+      actions: read
+
+  release-libmoq:
+    name: libmoq
+    uses: ./.github/workflows/libmoq.yml
+    permissions:
+      contents: write
+
+  release-cpp:
+    name: Release Cpp
+    needs: [release-shared-ffi]
+    uses: ./.github/workflows/release-cpp.yml
+    with:
+      reuse-native: true
+    permissions:
+      contents: write
+
+  release-c:
+    name: Release C
+    needs: [release-shared-ffi]
+    uses: ./.github/workflows/release-c.yml
+    with:
+      reuse-native: true
+    permissions:
+      contents: write
+
+  release-moq-relay:
+    name: moq-relay
+    uses: ./.github/workflows/moq-relay.yml
+    permissions:
+      contents: write
+      actions: write
+      id-token: write
+      attestations: write
+
+  release-moq-cli:
+    name: moq-cli
+    uses: ./.github/workflows/moq-cli.yml
+    permissions:
+      contents: write
+      actions: write
+      id-token: write
+      attestations: write
+
+  release-moq-gst:
+    name: moq-gst
+    uses: ./.github/workflows/moq-gst.yml
+    permissions:
+      contents: write
+      actions: write
+      packages: read
+
+  # The three Docker images share one Dockerfile, so one package covers it.
+  release-docker:
+    name: Docker
+    uses: ./.github/workflows/docker.yml
+    with:
+      package: moq-relay
+    permissions:
+      contents: read
+
+  release-moq-sh:
+    name: moq.sh
+    uses: ./.github/workflows/moq-sh.yml
+    with:
+      dry-run: true

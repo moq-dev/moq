@@ -1,5 +1,6 @@
 //! Revalidate one token while sweeping unrelated sessions and held credentials, and
-//! drain token batches while sweeping offered concurrency and payload size.
+//! drain token batches while sweeping offered concurrency and payload size. Present the
+//! connection's own credential again while sweeping the streams and tokens already held.
 //! The real relay/controller runs over loopback TCP; timings include one AUTH round trip.
 //!
 //! Run with `cargo bench -p moq-relay --bench auth`.
@@ -15,7 +16,7 @@ fn grant(prefix: &str) -> Grant {
 }
 
 struct Fixture {
-	_connections: Vec<moq_tokio::Connection>,
+	connections: Vec<moq_tokio::Connection>,
 	_tokens: Vec<moq_net::auth::Credential>,
 	producers: Vec<lease::Producer>,
 	selected: usize,
@@ -82,7 +83,8 @@ impl Fixture {
 			let connection = client.clone().connect(url.clone()).await.unwrap();
 			producers.push(receive.recv().await.unwrap().1);
 			let auth = connection.auth();
-			let added = futures::future::join_all((0..tokens).map(|index| added(&auth, format!("token{index}")))).await;
+			let added =
+				futures_util::future::join_all((0..tokens).map(|index| added(&auth, format!("token{index}")))).await;
 			let added: Vec<_> = added.into_iter().map(|added| added.unwrap()).collect();
 			if session == 0 {
 				// `added` resolves once the peer grants the token, so its grant is already current.
@@ -101,7 +103,7 @@ impl Fixture {
 			connections.push(connection);
 		}
 		Self {
-			_connections: connections,
+			connections,
 			_tokens: retained,
 			producers,
 			selected,
@@ -163,6 +165,58 @@ fn refreshing(held: Held) -> Running<Fixture> {
 #[bench(args = held(), setup = refreshing)]
 fn relay_auth_refresh(running: &mut Running<Fixture>) {
 	running.runtime.block_on(running.fixture.round());
+}
+
+/// Tokens one session holds and streams already presenting its connection credential, named
+/// `<tokens>/<streams>`.
+#[derive(Clone, Copy)]
+struct Repeat {
+	tokens: usize,
+	streams: usize,
+}
+
+impl fmt::Display for Repeat {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}/{}", self.tokens, self.streams)
+	}
+}
+
+fn repeats() -> Vec<Repeat> {
+	// Both fit the 100 bidirectional streams QMux grants.
+	[1, 8, 32]
+		.into_iter()
+		.flat_map(|tokens| [1, 8, 48].map(|streams| Repeat { tokens, streams }))
+		.collect()
+}
+
+struct Repeating {
+	_fixture: Fixture,
+	auth: moq_net::auth::Handle,
+	_streams: Vec<moq_net::auth::Credential>,
+}
+
+fn repeating(repeat: Repeat) -> Running<Repeating> {
+	let runtime = runtime();
+	let fixture = runtime.block_on(async {
+		let fixture = Fixture::new(1, repeat.tokens).await;
+		let auth = fixture.connections[0].auth();
+		let mut streams = Vec::new();
+		for _ in 0..repeat.streams {
+			streams.push(added(&auth, "").await.unwrap());
+		}
+		Repeating {
+			_fixture: fixture,
+			auth,
+			_streams: streams,
+		}
+	});
+	Running { fixture, runtime }
+}
+
+#[bench(args = repeats(), setup = repeating)]
+fn relay_auth_repeat(running: &mut Running<Repeating>) {
+	let auth = &running.fixture.auth;
+	running.runtime.block_on(async { added(auth, "").await.unwrap() });
 }
 
 /// One real session; each measured batch offers tokens before the decider drains them,

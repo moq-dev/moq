@@ -28,6 +28,12 @@ use crate::{Error, Result, codec};
 /// [`rtc_config_with_codecs`].
 const EGRESS_SEND_BUFFER_VIDEO: usize = 3000;
 
+/// How often egress sends an audio sender report, matching str0m's video default.
+///
+/// A receiver plays audio and video in sync only once it holds two reports of each, and
+/// str0m's audio default of 5 s leaves a viewer's sound late for its first ten seconds.
+const EGRESS_AUDIO_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How often a capped ingest repeats its REMB, as libwebrtc does, so a lost one costs
 /// at most this long, and an encoder that drifted up is pulled back.
 const REMB_INTERVAL: Duration = Duration::from_secs(1);
@@ -144,15 +150,25 @@ impl Session {
 		})
 	}
 
+	/// Watch for ICE connecting; closes once the session releases its transport.
+	pub(crate) fn connected(&self) -> kio::Consumer<bool> {
+		self.agent.connected()
+	}
+
 	/// Pace a viewer, including str0m's autonomous repairs.
 	pub(crate) fn pace(&mut self, limit: moq_net::bandwidth::Limit) {
 		self.agent.egress = Some(Box::new(rate::Egress::new(limit, Instant::now())));
 	}
 
-	/// Accept the peer's answers to ICE checks that leave out XOR-MAPPED-ADDRESS, once
-	/// signed with `password`, its ICE password from its offer.
+	/// Rebuild the peer's answers to ICE checks, once signed with `password`, its ICE password
+	/// from its description.
 	pub(crate) fn set_peer_password(&mut self, password: Option<String>) {
 		self.agent.set_peer_password(password);
+	}
+
+	/// See [`ice::Agent::set_ice_lite`](crate::ice::Agent::set_ice_lite).
+	pub(crate) fn set_ice_lite(&mut self, password: String) {
+		self.agent.set_ice_lite(password);
 	}
 
 	/// Meter an ingest against `limit`'s cap, following its updates, and steer the
@@ -176,12 +192,25 @@ impl Session {
 		self.handle_media(mid)
 	}
 
-	/// Finish an ingest and return its owner so a server can keep serving the tracks.
+	/// Release the transport and return the finished tracks for late readers.
 	pub fn finish(self) -> Result<Option<(moq_net::broadcast::Producer, Box<dyn MediaSink>)>> {
 		match self.role {
 			MediaRole::Ingest(mut sink, _) => Ok(Some((sink.finish()?, sink))),
 			MediaRole::Egress(_) => Ok(None),
 		}
+	}
+
+	/// A stop also cuts short an ongoing linger.
+	pub async fn finish_ingest(self, stop: &moq_mux::Stop, linger: Duration) -> Result<()> {
+		if let Some((broadcast, sink)) = self.finish()? {
+			let tail = moq_mux::Linger::new([broadcast], sink, linger);
+			tokio::select! {
+				biased;
+				_ = stop.stopped() => {},
+				_ = tail.wait() => {},
+			}
+		}
+		Ok(())
 	}
 
 	/// Only a peer close_notify or a drained local close ends cleanly.
@@ -205,11 +234,11 @@ impl Session {
 				// writes, which could otherwise stay ready and starve it; it completes once.
 				ended = async {
 					match &mut self.catalog {
-						Catalog::Following(end) => end.await,
+						Catalog::Following(end) => end.join().await,
 						_ => std::future::pending().await,
 					}
 				} => {
-					if let Ok(Err(err)) = ended {
+					if let Some(Err(err)) = ended {
 						return Err(err);
 					}
 					self.catalog = Catalog::Ended;
@@ -283,6 +312,7 @@ impl Session {
 						return Err(Error::Rtc("peer connection lost".into()));
 					}
 					Err(crate::ice::Error::Timeout) => return Err(Error::IceTimeout),
+					Err(crate::ice::Error::Full) => return Err(Error::SessionLimit),
 					Err(crate::ice::Error::Rtc(err)) => return Err(Error::Rtc(err)),
 					Err(crate::ice::Error::Socket(crate::ice::SocketError(err))) => return Err(Error::Io(err)),
 				},
@@ -499,7 +529,7 @@ impl Session {
 /// Where an egress source's catalog stands.
 enum Catalog {
 	/// Followed until it stops, for why.
-	Following(tokio::task::JoinHandle<Result<()>>),
+	Following(crate::task::Task<Result<()>>),
 	/// Ended cleanly, with the source still opening lines until the peer connects.
 	Ended,
 	/// Opening no more lines: an ingest, or an egress whose catalog ended.
@@ -751,8 +781,14 @@ impl IngestClock {
 	/// Record the newest RTP-to-NTP correlation for a track.
 	///
 	/// A report outside the wall range is ignored, keeping the track on arrival
-	/// time: RFC 3550 lets a sender without a wall clock report NTP time zero.
+	/// time: RFC 3550 lets a sender without a wall clock report NTP time zero. So is
+	/// one ahead of the track's first packet, as FFmpeg sends: str0m learns the clock
+	/// rate from that packet, and until then counts the RTP ticks as seconds.
 	fn observe(&mut self, mid: str0m::media::Mid, sender: str0m::rtp::rtcp::SenderInfo) {
+		if sender.rtp_time.frequency() == str0m::media::Frequency::SECONDS {
+			tracing::debug!(?mid, "ignoring a sender report ahead of its media");
+			return;
+		}
 		let Ok(anchor) = SenderAnchor::new(sender) else {
 			tracing::debug!(?mid, "ignoring a sender report outside the wall range");
 			return;
@@ -901,6 +937,8 @@ pub(crate) fn end(role: &str, result: Result<()>) -> Result<()> {
 		// An abandoned offer (peer answered but never connected) is normal churn, not
 		// a failure: keep it out of the warning stream.
 		Err(Error::IceTimeout) => tracing::debug!(role, "session ended: ICE never connected"),
+		// Nor is one the server had no room for, or a flood of offers would log each it displaces.
+		Err(err @ Error::SessionLimit) => tracing::debug!(%err, role, "session ended"),
 		Err(err) => tracing::warn!(%err, role, "session ended"),
 	}
 	result
@@ -979,7 +1017,8 @@ pub fn rtc_config_with_codecs(codecs: &[str0m::format::Codec]) -> str0m::RtcConf
 	// group stays recoverable instead of aging out after ~1000 packets.
 	let mut config = rtc_config()
 		.clear_codecs()
-		.set_send_buffer_video(EGRESS_SEND_BUFFER_VIDEO);
+		.set_send_buffer_video(EGRESS_SEND_BUFFER_VIDEO)
+		.set_rtcp_report_interval_audio(EGRESS_AUDIO_REPORT_INTERVAL);
 	for c in codecs {
 		config = match c {
 			Codec::Opus => config.enable_opus(true, false),
@@ -1096,456 +1135,4 @@ pub(crate) fn advertised_candidates(advertise: &[SocketAddr], local: SocketAddr)
 }
 
 #[cfg(test)]
-mod tests {
-	use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-	use str0m::media::Mid;
-	use str0m::rtp::Ssrc;
-	use str0m::rtp::rtcp::SenderInfo;
-
-	use super::*;
-
-	/// A video line drops its frames until its first keyframe, asking for one at once and then
-	/// at most once an interval, and forwards everything after it; a line without PLI waits
-	/// without asking.
-	#[test]
-	fn video_waits_for_its_first_keyframe() {
-		let mut order = IngestOrder::default();
-		let (video, silent) = (Mid::from("1"), Mid::from("2"));
-		let t0 = Instant::now();
-		order.open(video, true, true, t0);
-		order.open(silent, true, false, t0);
-
-		assert_eq!(order.admit(video, false, 0, t0), Admit::Request);
-		let early = t0.saturating_add(KEYFRAME_REQUEST_INTERVAL - Duration::from_millis(1));
-		assert_eq!(order.admit(video, false, 33_000, early), Admit::Drop);
-		let due = t0.saturating_add(KEYFRAME_REQUEST_INTERVAL);
-		assert_eq!(order.admit(video, false, 66_000, due), Admit::Request);
-		assert_eq!(order.admit(video, true, 100_000, due), Admit::Forward);
-		assert_eq!(order.admit(video, false, 133_000, due), Admit::Forward);
-
-		let late = t0.saturating_add(KEYFRAME_REQUEST_INTERVAL * 5);
-		assert_eq!(order.admit(silent, false, 0, late), Admit::Drop);
-		assert_eq!(order.admit(silent, true, 33_000, late), Admit::Forward);
-	}
-
-	/// A late frame is dropped where it would rewind a published group: audio anything not
-	/// after its last frame, video anything before its last keyframe. A video delta may still
-	/// dip below another delta, as a reordered picture does.
-	#[test]
-	fn late_frames_are_dropped() {
-		let mut order = IngestOrder::default();
-		let (audio, video) = (Mid::from("0"), Mid::from("1"));
-		let t0 = Instant::now();
-		order.open(audio, false, false, t0);
-		order.open(video, true, false, t0);
-
-		assert_eq!(order.admit(audio, false, 40_000, t0), Admit::Forward);
-		assert_eq!(order.admit(audio, false, 20_000, t0), Admit::Drop);
-		assert_eq!(order.admit(audio, false, 40_000, t0), Admit::Drop);
-		assert_eq!(order.admit(audio, false, 60_000, t0), Admit::Forward);
-
-		assert_eq!(order.admit(video, true, 100_000, t0), Admit::Forward);
-		assert_eq!(order.admit(video, false, 166_000, t0), Admit::Forward);
-		assert_eq!(order.admit(video, false, 133_000, t0), Admit::Forward);
-		assert_eq!(order.admit(video, false, 66_000, t0), Admit::Drop);
-		assert_eq!(order.admit(video, true, 66_000, t0), Admit::Drop);
-		assert_eq!(order.admit(video, true, 200_000, t0), Admit::Forward);
-		assert_eq!(order.admit(video, false, 166_000, t0), Admit::Drop);
-	}
-
-	#[test]
-	fn sender_reports_outside_the_wall_range_are_ignored() {
-		let mut clock = IngestClock::default();
-		let audio = Mid::from("0");
-		let video = Mid::from("1");
-		let t0 = Instant::now();
-		assert_eq!(normalize(&mut clock, audio, t0, 0), 0);
-		assert_eq!(
-			normalize(&mut clock, video, t0.saturating_add(Duration::from_millis(50)), 0),
-			50_000
-		);
-
-		// NTP time zero (1900), which a sender without a wall clock may report, and past 2554.
-		let ntp_zero = UNIX_EPOCH - Duration::from_secs(2_208_988_800);
-		clock.observe(audio, sender_info(1, ntp_zero, 0));
-		clock.observe(
-			video,
-			sender_info(2, UNIX_EPOCH + Duration::from_secs(18_446_744_074), 0),
-		);
-		assert!(clock.tracks.values().all(|track| track.sender.is_none()));
-
-		// Both tracks stay on arrival time.
-		assert_eq!(
-			normalize(&mut clock, audio, t0.saturating_add(Duration::from_secs(1)), 1_000_000),
-			1_000_000
-		);
-		assert_eq!(
-			normalize(
-				&mut clock,
-				video,
-				t0.saturating_add(Duration::from_millis(1_050)),
-				1_000_000
-			),
-			1_050_000
-		);
-		assert!(SenderAnchor::new(sender_info(1, UNIX_EPOCH, 0)).is_ok());
-	}
-
-	#[test]
-	fn media_flow_respects_negotiated_direction() {
-		use str0m::media::Direction::{Inactive, RecvOnly, SendOnly, SendRecv};
-
-		assert!(MediaFlow::Ingest.accepts(RecvOnly));
-		assert!(MediaFlow::Ingest.accepts(SendRecv));
-		assert!(!MediaFlow::Ingest.accepts(SendOnly));
-		assert!(!MediaFlow::Ingest.accepts(Inactive));
-
-		assert!(MediaFlow::Egress.accepts(SendOnly));
-		assert!(MediaFlow::Egress.accepts(SendRecv));
-		assert!(!MediaFlow::Egress.accepts(RecvOnly));
-		assert!(!MediaFlow::Egress.accepts(Inactive));
-	}
-
-	#[test]
-	fn advertised_candidates_use_loopback_for_unspecified_ipv4() {
-		let local: SocketAddr = "0.0.0.0:4444".parse().unwrap();
-		let candidates = advertised_candidates(&[], local).unwrap();
-		assert_eq!(candidates, vec!["127.0.0.1:4444".parse().unwrap()]);
-	}
-
-	#[test]
-	fn advertised_candidates_use_loopback_for_unspecified_ipv6() {
-		let local: SocketAddr = "[::]:4444".parse().unwrap();
-		let candidates = advertised_candidates(&[], local).unwrap();
-		assert_eq!(candidates, vec!["[::1]:4444".parse().unwrap()]);
-	}
-
-	#[test]
-	fn advertised_candidates_keep_bound_address_when_specific() {
-		let local: SocketAddr = "127.0.0.1:4444".parse().unwrap();
-		assert_eq!(advertised_candidates(&[], local).unwrap(), vec![local]);
-	}
-
-	#[test]
-	fn advertised_candidates_reject_configured_unspecified_addresses() {
-		let local: SocketAddr = "127.0.0.1:4444".parse().unwrap();
-		let advertised = vec!["0.0.0.0:1000".parse().unwrap()];
-		assert!(advertised_candidates(&advertised, local).is_err());
-	}
-
-	#[test]
-	fn ingest_clock_tracks_rtp_delta_within_track() {
-		let mut clock = IngestClock::default();
-		let mid = Mid::from("0");
-		let t0 = Instant::now();
-		// Raw RTP base is a large random value; the first frame must map to 0.
-		assert_eq!(normalize(&mut clock, mid, t0, 5_000_000_000), 0);
-		// A later frame advances by the RTP delta, not by arrival jitter.
-		let arrival = t0.saturating_add(Duration::from_millis(17)); // jittered arrival, ignored after anchor
-		assert_eq!(normalize(&mut clock, mid, arrival, 5_000_020_000), 20_000);
-	}
-
-	#[test]
-	fn ingest_clock_keeps_tracks_in_sync_via_arrival() {
-		let mut clock = IngestClock::default();
-		let audio = Mid::from("0");
-		let video = Mid::from("1");
-		let t0 = Instant::now();
-		// Audio anchors the session at 0 with its own random RTP base.
-		assert_eq!(normalize(&mut clock, audio, t0, 1_000_000_000), 0);
-		// Video's first frame arrives 5 ms later with an unrelated RTP base; it
-		// must land at +5 ms on the shared timeline, not at video's raw base.
-		let video_arrival = t0.saturating_add(Duration::from_millis(5));
-		assert_eq!(normalize(&mut clock, video, video_arrival, 8_000_000_000), 5_000);
-		// And then track its own RTP delta.
-		assert_eq!(
-			normalize(
-				&mut clock,
-				video,
-				video_arrival.saturating_add(Duration::from_millis(33)),
-				8_000_033_000
-			),
-			38_000
-		);
-	}
-
-	#[test]
-	fn ingest_clock_handles_track_arriving_before_epoch() {
-		let mut clock = IngestClock::default();
-		let audio = Mid::from("0");
-		let video = Mid::from("1");
-		let t0 = Instant::now();
-		// Audio's MediaData is dequeued first and sets the epoch at t0.
-		assert_eq!(normalize(&mut clock, audio, t0, 1_000_000), 0);
-		// Video's first frame actually arrived 5 ms *before* the epoch. Its lead
-		// pulls the start below zero (clamped to 0), and a frame 33 ms into video
-		// lands 28 ms onto the shared timeline (33 ms - the 5 ms head start).
-		let video_arrival = t0.saturating_sub(Duration::from_millis(5));
-		assert_eq!(normalize(&mut clock, video, video_arrival, 8_000_000), 0);
-		assert_eq!(
-			normalize(
-				&mut clock,
-				video,
-				video_arrival.saturating_add(Duration::from_millis(33)),
-				8_033_000
-			),
-			28_000
-		);
-	}
-
-	#[test]
-	fn ingest_clock_replaces_arrival_jitter_with_sender_report_sync() {
-		let mut clock = IngestClock::default();
-		let audio = Mid::from("0");
-		let video = Mid::from("1");
-		let t0 = Instant::now();
-		let audio_base = 1_000_000_000;
-		let video_base = 8_000_000_000;
-
-		assert_eq!(normalize(&mut clock, audio, t0, audio_base), 0);
-		assert_eq!(
-			normalize(
-				&mut clock,
-				video,
-				t0.saturating_add(Duration::from_millis(50)),
-				video_base
-			),
-			50_000
-		);
-		assert_eq!(
-			normalize(
-				&mut clock,
-				audio,
-				t0.saturating_add(Duration::from_secs(1)),
-				audio_base + 1_000_000
-			),
-			1_000_000
-		);
-		assert_eq!(
-			normalize(
-				&mut clock,
-				video,
-				t0.saturating_add(Duration::from_millis(1_050)),
-				video_base + 1_000_000,
-			),
-			1_050_000
-		);
-
-		// Both reports identify the same capture instant despite unrelated RTP
-		// bases. The 50 ms first-packet arrival skew must disappear permanently.
-		let report_time = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
-		clock.observe(audio, sender_info(1, report_time, audio_base + 1_000_000));
-		clock.observe(video, sender_info(2, report_time, video_base + 1_000_000));
-
-		let audio_time = normalize(
-			&mut clock,
-			audio,
-			t0.saturating_add(Duration::from_millis(1_020)),
-			audio_base + 1_020_000,
-		);
-		let video_time = normalize(
-			&mut clock,
-			video,
-			t0.saturating_add(Duration::from_millis(1_070)),
-			video_base + 1_020_000,
-		);
-		assert_eq!(audio_time, video_time);
-		assert_eq!(audio_time, 1_070_000);
-	}
-
-	/// `mid`'s frame as the timeline maps it, every frame opening a group.
-	fn normalize(clock: &mut IngestClock, mid: Mid, arrival: Instant, media_us: u64) -> u64 {
-		clock.normalize(mid, arrival, media_us, true).timestamp_us
-	}
-
-	/// The sender reports step the track that arrived earlier than the other forward, once, by the
-	/// arrival skew they replace: audio, whose every frame opens a group, takes the step and says
-	/// so, and video keeps its timeline through its deltas and takes it at its next keyframe.
-	#[test]
-	fn the_sender_reports_step_a_track_where_a_group_opens() {
-		let mut clock = IngestClock::default();
-		let audio = Mid::from("0");
-		let video = Mid::from("1");
-		let t0 = Instant::now();
-		let (audio_base, video_base) = (1_000_000_000, 8_000_000_000);
-		// A frame of media time `ms` that arrived `late` ms after it was captured.
-		let frame = |clock: &mut IngestClock, mid, ms: u64, late: u64, base: u64, opens_group| {
-			let arrival = t0.saturating_add(Duration::from_millis(ms + late));
-			clock.normalize(mid, arrival, base + ms * 1_000, opens_group)
-		};
-
-		// Video arrives 300 ms behind audio, though both were captured at the same instant.
-		for ms in (0..1_000).step_by(20) {
-			assert!(!frame(&mut clock, audio, ms, 0, audio_base, true).stepped);
-			assert!(!frame(&mut clock, video, ms, 300, video_base, ms == 0).stepped);
-		}
-
-		// Both reports name one capture instant for media time 1 s.
-		let report_time = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
-		clock.observe(audio, sender_info(1, report_time, audio_base + 1_000_000));
-		clock.observe(video, sender_info(2, report_time, video_base + 1_000_000));
-
-		// Audio was placed 300 ms ahead of where it belongs next to video, and no track may
-		// rewind, so audio moves forward and video stays.
-		let audio_next = frame(&mut clock, audio, 1_000, 0, audio_base, true);
-		assert!(audio_next.stepped, "audio takes the step");
-		assert_eq!(audio_next.timestamp_us, 1_300_000);
-		let delta = frame(&mut clock, video, 1_000, 300, video_base, false);
-		assert!(!delta.stepped, "a video delta continues its group");
-		assert_eq!(delta.timestamp_us, 1_300_000);
-		// Neither steps again.
-		for ms in (1_020..2_000).step_by(20) {
-			assert!(!frame(&mut clock, audio, ms, 0, audio_base, true).stepped);
-			assert!(!frame(&mut clock, video, ms, 300, video_base, false).stepped);
-		}
-	}
-
-	/// A video line with its timeline stepping forward keeps it through the deltas of its group and
-	/// takes it, saying so, at the keyframe that opens the next.
-	#[test]
-	fn video_takes_a_step_at_its_next_keyframe() {
-		let mut clock = IngestClock::default();
-		let audio = Mid::from("0");
-		let video = Mid::from("1");
-		let t0 = Instant::now();
-		let (audio_base, video_base) = (1_000_000_000, 8_000_000_000);
-		let frame = |clock: &mut IngestClock, mid, ms: u64, late: u64, base: u64, opens_group| {
-			let arrival = t0.saturating_add(Duration::from_millis(ms + late));
-			clock.normalize(mid, arrival, base + ms * 1_000, opens_group)
-		};
-
-		// Audio arrives 300 ms behind video, so video steps forward once the reports arrive.
-		for ms in (0..1_000).step_by(40) {
-			assert!(!frame(&mut clock, video, ms, 0, video_base, ms == 0).stepped);
-			assert!(!frame(&mut clock, audio, ms, 300, audio_base, true).stepped);
-		}
-		let report_time = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
-		clock.observe(audio, sender_info(1, report_time, audio_base + 1_000_000));
-		clock.observe(video, sender_info(2, report_time, video_base + 1_000_000));
-
-		for ms in (1_000..1_200).step_by(40) {
-			let delta = frame(&mut clock, video, ms, 0, video_base, false);
-			assert!(!delta.stepped, "{ms}");
-			assert!(delta.deferred, "{ms}: a deferred step asks for a keyframe");
-			assert_eq!(delta.timestamp_us, ms * 1_000, "a delta continues its group");
-		}
-		let key = frame(&mut clock, video, 1_200, 0, video_base, true);
-		assert!(key.stepped, "the keyframe takes the step");
-		assert!(!key.deferred);
-		assert_eq!(key.timestamp_us, 1_500_000);
-		let after = frame(&mut clock, video, 1_240, 0, video_base, false);
-		assert!(!after.stepped && !after.deferred);
-	}
-
-	/// A video line that deferred a step asks for a keyframe at once and then at most once an
-	/// interval, as long as it negotiated PLI.
-	#[test]
-	fn a_deferred_step_asks_for_a_keyframe() {
-		let mut order = IngestOrder::default();
-		let (video, silent, audio) = (Mid::from("1"), Mid::from("2"), Mid::from("0"));
-		let t0 = Instant::now();
-		order.open(video, true, true, t0);
-		order.open(silent, true, false, t0);
-		order.open(audio, false, true, t0);
-		for mid in [video, silent] {
-			assert_eq!(order.admit(mid, true, 0, t0), Admit::Forward);
-		}
-
-		assert!(order.keyframe_due(video, t0));
-		let early = t0.saturating_add(KEYFRAME_REQUEST_INTERVAL - Duration::from_millis(1));
-		assert!(!order.keyframe_due(video, early));
-		assert!(order.keyframe_due(video, t0.saturating_add(KEYFRAME_REQUEST_INTERVAL)));
-
-		let late = t0.saturating_add(KEYFRAME_REQUEST_INTERVAL * 5);
-		assert!(!order.keyframe_due(silent, late), "no PLI, no request");
-		assert!(!order.keyframe_due(audio, late), "audio opens a group on every frame");
-	}
-
-	/// A reordered picture, which decodes before the one sent ahead of it, lands where its own media
-	/// time puts it before the reports, and is no step after them.
-	#[test]
-	fn a_reordered_picture_is_no_step() {
-		let mut clock = IngestClock::default();
-		let video = Mid::from("1");
-		let t0 = Instant::now();
-		let at = |ms: u64| t0.saturating_add(Duration::from_millis(ms));
-		let base = 8_000_000_000;
-		let times = |clock: &mut IngestClock, frames: [u64; 3]| {
-			frames.map(|ms| {
-				let mapped = clock.normalize(video, at(ms), base + ms * 1_000, ms == 100);
-				assert!(!mapped.stepped);
-				mapped.timestamp_us
-			})
-		};
-		assert_eq!(times(&mut clock, [100, 166, 133]), [0, 66_000, 33_000]);
-		let report_time = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
-		clock.observe(video, sender_info(2, report_time, base + 133_000));
-		// With one track the reports change nothing, and a delta keeps its place.
-		assert_eq!(times(&mut clock, [200, 266, 233]), [100_000, 166_000, 133_000]);
-	}
-
-	fn sender_info(ssrc: u32, ntp_time: SystemTime, rtp_us: u64) -> SenderInfo {
-		SenderInfo {
-			ssrc: Ssrc::from(ssrc),
-			ntp_time,
-			rtp_time: str0m::media::MediaTime::from_micros(rtp_us),
-			sender_packet_count: 0,
-			sender_octet_count: 0,
-		}
-	}
-
-	/// A sink for a session that never negotiates media.
-	#[cfg(target_os = "linux")]
-	struct Unused;
-
-	#[cfg(target_os = "linux")]
-	impl MediaSink for Unused {
-		fn on_track(
-			&mut self,
-			_: Mid,
-			_: str0m::media::MediaKind,
-			_: str0m::format::Codec,
-			_: Option<(u32, u32)>,
-		) -> Result<()> {
-			unreachable!("no media was negotiated")
-		}
-
-		fn on_discontinuity(&mut self, _: Mid) -> Result<()> {
-			unreachable!("no media was negotiated")
-		}
-
-		fn on_frame(&mut self, _: Mid, _: codec::Frame) -> Result<()> {
-			unreachable!("no media was negotiated")
-		}
-
-		fn finish(&mut self) -> Result<moq_net::broadcast::Producer> {
-			unreachable!("no media was negotiated")
-		}
-	}
-
-	/// A client session whose socket fails to receive ends with that socket's error,
-	/// not as a lost or closed peer connection.
-	#[cfg(target_os = "linux")]
-	#[tokio::test]
-	async fn a_failed_socket_ends_the_session_with_its_error() {
-		// Connected to a closed loopback port, its next receive reports the ICMP
-		// port unreachable for its one send as `ECONNREFUSED`.
-		let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-		let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		udp.connect(closed).await.unwrap();
-		udp.send(&[0]).await.unwrap();
-		let udp = Arc::new(udp);
-		let local = udp.local_addr().unwrap();
-		let socket = crate::ice::Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
-		let rtc = rtc_config().build(Instant::now().into_std());
-		let mut session = Session::ingest(rtc, socket, Box::new(Unused), false).unwrap();
-
-		let err = session.run().await.unwrap_err();
-		let Error::Io(io) = &err else {
-			panic!("expected the socket's error, got {err:?}");
-		};
-		assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused, "{io}");
-		assert!(io.raw_os_error().is_some(), "{io}");
-	}
-}
+mod test;

@@ -42,7 +42,7 @@ impl Group {
 		self.writer
 			.as_mut()
 			.expect("group writer is available between frames")
-			.write_header(header)
+			.write_object_header(header)
 	}
 
 	/// The relay state of the group, readable while a frame holds the writer.
@@ -67,6 +67,15 @@ impl Group {
 	#[cfg(feature = "async")]
 	pub fn set_end_object(&self, fields: crate::model::object::Fields) -> Result<(), Error> {
 		self.handle.set_end_object(fields)
+	}
+
+	/// Bill none of it, as [`group::Producer::unmetered`].
+	#[cfg(feature = "async")]
+	pub fn unmetered(&mut self) {
+		self.writer
+			.as_mut()
+			.expect("group writer is available between frames")
+			.unmetered();
 	}
 
 	/// Move the writer into its next frame.
@@ -143,6 +152,7 @@ impl Group {
 	/// Finish receiving a group ended without saying where it ends, as a bare FIN does,
 	/// without running cancellation cleanup.
 	pub fn finish(mut self) -> Result<(), Error> {
+		#[expect(deprecated, reason = "a bare FIN declares no end")]
 		self.writer.take().expect("group owned until consumed").finish()?;
 		self.armed = false;
 		Ok(())

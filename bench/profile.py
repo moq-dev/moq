@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a relay profile: std mutex waits or CPU stacks with perf, or jemalloc heap snapshots."""
+"""Capture a relay profile: mutex waits or CPU stacks with perf, or jemalloc heap snapshots."""
 
 import argparse
 import json
@@ -14,13 +14,17 @@ from collections import Counter
 from pathlib import Path
 
 EVENT = "context-switches"
-# TEMPORARY: `moq-quic` is the Tokio workers' name before the kuic rename, for a paired base that predates it.
-WORKER = re.compile(r"(?:moq-uring|moq-quic|kuic)-[0-9]+")
+WORKER = re.compile(r"(?:moq-uring|kuic)-[0-9]+")
+# The relay's own runtime, moq-tokio's fallback, then the main thread, which polls the origin driver.
+# Blocking pool threads share the first name and may sleep, exit or run only runtime code in any
+# window, which says nothing about the capture.
+SHARED = re.compile(r"tokio-rt-worker|moq-tokio|moq-relay")
 # The blocking call itself: std's futex wrapper or glibc's (allocator, pthread).
 BLOCKED = re.compile(r"futex_wait|futex_abstimed_wait|lll_lock_wait")
-# kio::Lock is a std Mutex; condvar, allocator and parking waits are separate.
-# An inlined frame carries only its short name.
-MUTEX = re.compile(r"(?:\bMutex>?::|^)lock_contended$")
+# kio::Lock is a parking_lot mutex, beside std ones; condvar, allocator and parking waits are
+# separate. An inlined std frame carries only its short name. parking_lot never inlines its own,
+# and its internal WordLock has a lock_slow too.
+MUTEX = re.compile(r"(?:\bMutex>?::|^)lock_contended$|\bRawMutex>?::lock_slow$")
 HEADER = re.compile(r"\s*(\d+)\s+(\d+)\.(\d+):\s+(.*)")
 FRAME = re.compile(r"\s+[0-9a-f]+\s+(.*?)\s+\((.*)\)$")
 RESOLVED = re.compile(r"\bmoq_|\bkio::")
@@ -32,6 +36,15 @@ FREQUENCY = 999
 # per-thread ring buffers exceed the locked-memory limit unless paranoid is -1.
 SETUP = "sudo sysctl -w kernel.perf_event_paranoid=-1"
 SNAPSHOTS = ["before", "steady-start", "steady-end", "teardown"]
+# How long an idle workload's connection count must hold before it is measured, and the churn
+# window at the end of that. RSS is flat 3 s after the last connect; past the relay's 10 s idle
+# timeout, every connection counted has also proven itself alive.
+SETTLE = 15
+IDLE_WINDOW = 5
+
+
+class Ambiguous(ValueError):
+    """The window saw too little of a thread to measure it, though its records are sound."""
 
 
 def require(mode):
@@ -94,10 +107,43 @@ def waits(records, end):
 
 
 def classify(stack):
-    """An off-CPU interval is a mutex wait only when blocked in the futex under lock_contended."""
+    """An off-CPU interval is a mutex wait only when blocked in the futex under a contended lock."""
     if not any(BLOCKED.search(frame) for frame in stack):
         return "other"
     return "mutex" if any(MUTEX.search(frame) for frame in stack) else "futex"
+
+
+def measure(tid, records, intervals, start, end):
+    """One thread's CPU time and off-CPU waits in the window, or None without switch records."""
+    own = [(at, event) for owner, at, event, _ in records if owner == tid]
+    switches = [(at, event.startswith("PERF_RECORD_SWITCH IN")) for at, event in own if event != EVENT]
+    if not switches:
+        return None
+    mine = [(wait, stack) for owner, wait, stack in intervals if owner == tid]
+    if not mine:
+        raise Ambiguous("has switch records but no sampled switch-out")
+    # The first switch-out means the worker was running at the window start.
+    running, last, sampled, cpu = not switches[0][1], start, None, 0
+    for at, event in own:
+        if event == EVENT:
+            # waits() starts the off-CPU interval at the sample, which precedes the sideband OUT.
+            if running:
+                sampled = at
+            continue
+        entering = event.startswith("PERF_RECORD_SWITCH IN")
+        if entering == running:
+            # An identical observation contributes no new interval. Distinct timestamps still refuse.
+            if at == last:
+                continue
+            raise ValueError("has nonalternating switch records")
+        if running:
+            cpu += (at if sampled is None else sampled) - last
+        running, last, sampled = entering, at, None
+    if running:
+        cpu += end - last
+    if cpu <= 0:
+        raise Ambiguous("has no recorded CPU interval")
+    return cpu, mine
 
 
 def reduce(names, records, before, after):
@@ -109,44 +155,33 @@ def reduce(names, records, before, after):
         raise ValueError("no recorded switch window")
     start, end = records[0][1], records[-1][1]
     intervals = waits(records, end)
-    workers, idle, folded = {}, [], Counter()
+    workers, idle, ambiguous, folded = {}, [], [], Counter()
+    resolved = False
     for tid, name in names.items():
-        own = [(at, event) for owner, at, event, _ in records if owner == tid]
-        switches = [(at, event.startswith("PERF_RECORD_SWITCH IN")) for at, event in own if event != EVENT]
-        if not switches:
+        shared = SHARED.fullmatch(name)
+        try:
+            # Its last record would read as running to the end of the window.
+            if tid not in before or tid not in after:
+                raise Ambiguous("exited during the capture")
+            measured = measure(tid, records, intervals, start, end)
             # Schedstat spans perf startup too, so an advance cannot prove CPU in this window.
-            if after[tid] == before[tid]:
-                idle.append(name)
-                continue
-            raise ValueError(f"worker {name} ({tid}) has no switch records; CPU in the window is ambiguous")
-        mine = [(wait, stack) for owner, wait, stack in intervals if owner == tid]
-        if not mine:
-            raise ValueError(f"worker {name} ({tid}) has switch records but no sampled switch-out")
-        # The first switch-out means the worker was running at the window start.
-        running, last, sampled, cpu = not switches[0][1], start, None, 0
-        for at, event in own:
-            if event == EVENT:
-                # waits() starts the off-CPU interval at the sample, which precedes the sideband OUT.
-                if running:
-                    sampled = at
-                continue
-            entering = event.startswith("PERF_RECORD_SWITCH IN")
-            if entering == running:
-                # An identical observation contributes no new interval. Distinct timestamps still refuse.
-                if at == last:
-                    continue
-                raise ValueError(f"worker {name} ({tid}) has nonalternating switch records")
-            if running:
-                cpu += (at if sampled is None else sampled) - last
-            running, last, sampled = entering, at, None
-        if running:
-            cpu += end - last
-        if not any(RESOLVED.search(frame) for _, stack in mine for frame in stack):
+            if measured is None and after[tid] != before[tid]:
+                raise Ambiguous("has no switch records; CPU in the window is ambiguous")
+        except ValueError as error:
+            if not (shared and isinstance(error, Ambiguous)):
+                raise ValueError(f"worker {name} ({tid}) {error}") from error
+            ambiguous.append(name)
+            continue
+        if measured is None:
+            idle.append(name)
+            continue
+        cpu, mine = measured
+        found = any(RESOLVED.search(frame) for _, stack in mine for frame in stack)
+        resolved |= found
+        if not found and not shared:
             raise ValueError(
                 f"worker {name} ({tid}) has no resolved MoQ frames; build with the profiling profile and frame pointers"
             )
-        if cpu <= 0:
-            raise ValueError(f"worker {name} ({tid}) has no recorded CPU interval")
         total = Counter()
         for wait, stack in mine:
             kind = classify(stack)
@@ -164,17 +199,27 @@ def reduce(names, records, before, after):
         }
     if not workers:
         raise ValueError("no worker ran during the window")
+    if not resolved:
+        raise ValueError("no worker has resolved MoQ frames; build with the profiling profile and frame pointers")
     return {
-        "version": 3,
+        "version": 4,
         "window_ns": end - start,
         "workers": workers,
         "idle": sorted(idle),
-        "scope": "exact off-CPU time blocked in a futex under std Mutex::lock_contended; spinning is excluded",
+        "ambiguous": sorted(ambiguous),
+        "scope": "exact off-CPU time blocked in a futex under a contended mutex; spinning is excluded",
     }, folded
 
 
 def schedstat(pid, tids):
-    return {tid: int((Path("/proc") / str(pid) / "task" / tid / "schedstat").read_text().split()[0]) for tid in tids}
+    """Each thread's CPU time, leaving out any that exited."""
+    times = {}
+    for tid in tids:
+        try:
+            times[tid] = int((Path("/proc") / str(pid) / "task" / tid / "schedstat").read_text().split()[0])
+        except FileNotFoundError:
+            pass
+    return times
 
 
 def perf_script(data, *args, inline=True):
@@ -203,18 +248,15 @@ def lock(pid, delay, duration, directory):
     """Record one steady window of worker switch-outs, then symbolize after the relay is released."""
     require("lock")
     directory.mkdir(parents=True, exist_ok=True)
-    tasks = Path("/proc") / str(pid) / "task"
-    names = {
-        task.name: name for task in tasks.iterdir() if WORKER.fullmatch(name := (task / "comm").read_text().strip())
-    }
-    if not names:
-        raise ValueError(f"PID {pid} has no moq-uring-N or kuic-N workers")
     time.sleep(delay)
+    names = {tid: name for tid, name in threads(pid).items() if WORKER.fullmatch(name) or SHARED.fullmatch(name)}
+    if not names:
+        raise ValueError(f"PID {pid} has no moq-uring-N, kuic-N or Tokio runtime workers")
     data = directory / "perf.data"
     before = schedstat(pid, names)
     # A period of 1 samples every switch-out. The sample fires in the outgoing thread, so -p
     # never sees a worker's switch-in; --switch-events records it. glibc's syscall wrapper
-    # keeps no frame pointer, so frame-pointer unwinding drops its caller, lock_contended;
+    # keeps no frame pointer, so frame-pointer unwinding drops its caller, the contended lock;
     # DWARF unwinding keeps it. Switch timestamps bound CPU and open waits alike.
     # The default 512 KiB buffer drops samples at 16 workers; 2 MiB does not.
     subprocess.run(
@@ -387,6 +429,63 @@ def snapshot(pid, directory, labels, delay, interval, settled=None):
             log.write(f"{label}\t{at}\n")
 
 
+def resident(pid):
+    """RSS from walking the page tables; /proc status batches its counters per CPU, off by megabytes."""
+    rollup = (Path("/proc") / str(pid) / "smaps_rollup").read_text()
+    return int(re.search(r"^Rss:\s+(\d+) kB$", rollup, re.M).group(1)) * 1024
+
+
+def established(stats):
+    """The generator's (timestamp_ms, live connection count) samples, without a line it is still writing."""
+    lines = stats.read_text().splitlines(keepends=True) if stats.exists() else []
+    rows = [json.loads(line) for line in lines if line.endswith("\n")]
+    return [(row["timestamp_ms"], row["connections"]["established"]) for row in rows]
+
+
+def held(samples):
+    """The latest connection count, when it was reached, and the seconds since; none yet is no hold."""
+    if not samples or not samples[-1][1]:
+        return 0, None, 0
+    at, count = samples[-1]
+    since = at
+    for earlier, value in reversed(samples):
+        if value != count:
+            break
+        since = earlier
+    return count, since, (at - since) / 1000
+
+
+def idle(pid, directory, stats, url, dumps=None):
+    """Measure the relay once the last connect has settled, over the connections it really holds.
+
+    With DUMPS, the heap snapshot directory, also bound a churn window ending at the measurement.
+    """
+    path = directory / "idle.json"
+    report = json.loads(path.read_text())
+    # The ramp is 10 s; a count still moving a minute later never settles.
+    deadline = time.monotonic() + 60 + SETTLE
+    dumped = None
+    while (hold := held(established(stats)))[2] < SETTLE:
+        count, since, seconds = hold
+        if time.monotonic() > deadline:
+            raise ValueError(f"the connection count never held for {SETTLE} s (last {count})")
+        # A late connect starts a new hold, whose window must not count that handshake as churn.
+        if dumps and seconds >= SETTLE - IDLE_WINDOW and dumped != since:
+            snapshot(pid, dumps, ["steady-start"], 0, 0)
+            dumped = since
+        time.sleep(0.25)
+    # Ahead of the dump and the session list, which both allocate.
+    report["rss_bytes"]["steady-end"] = resident(pid)
+    if dumps:
+        snapshot(pid, dumps, ["steady-end"], 0, 0)
+    live, (count, _, seconds) = sessions(url), held(established(stats))
+    if live != count or seconds < SETTLE:
+        raise ValueError(f"connections changed while measuring: the relay holds {live}, the generator {count}")
+    rss = report["rss_bytes"]
+    report.update(connections=live, rss_bytes_per_connection=(rss["steady-end"] - rss["before"]) / live)
+    path.write_text(json.dumps(report, indent=2) + "\n")
+
+
 def jeprof(binary, dump, *args):
     return subprocess.run(["jeprof", *args, str(binary), str(dump)], capture_output=True, text=True, check=True).stdout
 
@@ -401,12 +500,18 @@ def total(binary, dump, *args):
     """jeprof's total for one sample type, scaled up from jemalloc's sampled allocations."""
     output = jeprof(binary, dump, "--text", "--show_bytes", *args)
     if not (match := re.search(r"^Total: (\d+)", output, re.M)):
+        # It prints none when the base cancels every sample, as an idle relay's window may.
+        if any(arg.startswith("--base=") for arg in args):
+            return 0
         raise ValueError(f"jeprof printed no total for {dump}:\n{output}")
     return int(match.group(1))
 
 
-def heap(binary, directory):
-    """Report retained bytes at each snapshot and allocation churn across the steady window."""
+def heap(binary, directory, connections=None):
+    """Report retained bytes at each snapshot and allocation churn across the steady window.
+
+    With CONNECTIONS, the count an idle workload held, also report what each one retained.
+    """
     times = dict(line.split("\t") for line in (directory / "snapshots.tsv").read_text().splitlines())
     if missing := [label for label in SNAPSHOTS if label not in times]:
         raise ValueError(f"missing heap snapshots: {', '.join(missing)}")
@@ -414,16 +519,17 @@ def heap(binary, directory):
     seconds = (int(times["steady-end"]) - int(times["steady-start"])) / 1e9
     base = f"--base={dump['steady-start']}"
     churn = collapsed(binary, dump["steady-end"], "--alloc_space", base)
-    if not RESOLVED.search(churn):
+    grown = f"--base={dump['before']}"
+    growth = collapsed(binary, dump["steady-end"], "--inuse_space", grown) if connections else None
+    # An idle relay may allocate nothing in the window; what its connections hold must still resolve.
+    if not RESOLVED.search(churn if growth is None else growth):
         raise ValueError(
             "no allocation stack has resolved MoQ frames; build with the profiling profile and frame pointers"
         )
     (directory / "churn.folded").write_text(churn)
     (directory / "retained.folded").write_text(collapsed(binary, dump["steady-end"], "--inuse_space"))
     # What the load left behind once its sessions closed: a leak candidate when it grows.
-    (directory / "teardown.folded").write_text(
-        collapsed(binary, dump["teardown"], "--inuse_space", f"--base={dump['before']}")
-    )
+    (directory / "teardown.folded").write_text(collapsed(binary, dump["teardown"], "--inuse_space", grown))
     result = {
         "version": 1,
         "window_s": seconds,
@@ -432,6 +538,12 @@ def heap(binary, directory):
         "churn_allocs_per_s": total(binary, dump["steady-end"], "--alloc_objects", base) / seconds,
         "scope": "jemalloc's sampled estimate (lg_prof_sample); churn spans the steady window",
     }
+    if growth is not None:
+        (directory / "growth.folded").write_text(growth)
+        result["connections"] = connections
+        result["heap_bytes_per_connection"] = (
+            result["retained_bytes"]["steady-end"] - result["retained_bytes"]["before"]
+        ) / connections
     (directory / "heap.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
@@ -458,9 +570,19 @@ def main():
     dumps.add_argument("--delay", type=float, default=0)
     dumps.add_argument("--interval", type=float, default=0)
     dumps.add_argument("--settled", help="the relay's /sessions URL, to wait until it holds no session")
+    baseline = commands.add_parser("baseline", help="record the RSS of PID in DIRECTORY before an idle workload dials")
+    baseline.add_argument("pid", type=int)
+    baseline.add_argument("directory", type=Path)
+    hold = commands.add_parser("idle", help="measure PID against its baseline once its connections settle")
+    hold.add_argument("pid", type=int)
+    hold.add_argument("directory", type=Path)
+    hold.add_argument("stats", type=Path, help="the generator's --output")
+    hold.add_argument("sessions", help="the relay's /sessions URL, which counts the connections it holds")
+    hold.add_argument("--heap", type=Path, help="also dump the steady heap snapshots here")
     report = commands.add_parser("heap", help="report the snapshots in DIRECTORY against BINARY")
     report.add_argument("binary", type=Path)
     report.add_argument("directory", type=Path)
+    report.add_argument("--idle", type=Path, help="the idle.json holding the connection count to divide by")
     args = parser.parse_args()
     try:
         if args.command == "check":
@@ -471,8 +593,13 @@ def main():
             cpu(args.pid, args.delay, args.duration, args.directory)
         elif args.command == "snapshot":
             snapshot(args.pid, args.directory, args.labels, args.delay, args.interval, args.settled)
+        elif args.command == "baseline":
+            rss = {"rss_bytes": {"before": resident(args.pid)}}
+            (args.directory / "idle.json").write_text(json.dumps(rss) + "\n")
+        elif args.command == "idle":
+            idle(args.pid, args.directory, args.stats, args.sessions, args.heap)
         else:
-            heap(args.binary, args.directory)
+            heap(args.binary, args.directory, json.loads(args.idle.read_text())["connections"] if args.idle else None)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"profile: {error}\n")
 

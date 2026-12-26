@@ -4,7 +4,7 @@
  * @module
  */
 
-import type { Duration } from "@moq/clock";
+import { Duration } from "@moq/clock";
 import { transportOf } from "./connection/transport.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
@@ -217,6 +217,14 @@ export class Stream extends Error {
 	}
 }
 
+/** A producer was dropped without finishing its track. @public */
+export class Dropped extends Error {
+	constructor(message = "producer dropped without finishing") {
+		super(message);
+		this.name = "Dropped";
+	}
+}
+
 /**
  * The reader asked for a frame the group never held, so the stream has a gap.
  *
@@ -303,7 +311,9 @@ export class TimestampMismatch extends Stream {
 }
 
 /**
- * The requested broadcast or track is not served here.
+ * The requested broadcast, track, or group is not served here.
+ *
+ * Raised locally by a request nothing answers, and decoded from a moq-lite peer's `NOT_FOUND` reset.
  *
  * @public
  */
@@ -517,11 +527,23 @@ const DELIVERY_FAILURES: ReadonlySet<number> = new Set([
  * @public
  */
 export function retry(err: unknown): Retry {
+	if (err instanceof Dropped) return Retry.Same;
 	if (err instanceof Stream) {
 		if (err.code === StreamCode.Unroutable) return Retry.Reroute;
 		return DELIVERY_FAILURES.has(err.code) ? Retry.Same : Retry.Never;
 	}
 	return err instanceof Session || sessionClosed(err) ? Retry.Same : Retry.Never;
+}
+
+/**
+ * Whether the session closed only for lack of capacity, at the peer or at our own cap
+ * ({@link SessionCode | SessionCode.TooManyRequests}), so the same dial may succeed once some frees
+ * up. The reconnect loop backs off on it even before its first session. Mirrors the Rust `Error::busy`.
+ *
+ * @internal
+ */
+export function busy(err: unknown): boolean {
+	return err instanceof Session && err.code === SessionCode.TooManyRequests;
 }
 
 /**
@@ -596,6 +618,7 @@ export function fromTransport(err: unknown, options?: TransportErrorOptions): Er
 	if (code === StreamCode.FrameTooLarge) return new FrameTooLarge({ cause: err });
 	if (code === StreamCode.GroupTooLarge) return new GroupTooLarge({ cause: err });
 	if (code === StreamCode.TimestampMismatch) return new TimestampMismatch({ cause: err });
+	if (code === StreamCode.NotFound) return new NotFound("reset by the peer", { cause: err });
 	return new Stream(code, { cause: err });
 }
 
@@ -693,6 +716,19 @@ export function closeError(quic: WebTransport): Promise<Error> {
 }
 
 /**
+ * What a transport fails a stream with once its session closed, for a stream the transport never
+ * answered. `cause` is why it closed, which {@link sessionCause} reads from the session itself.
+ *
+ * @internal
+ */
+export function sessionFailure(cause: unknown): Error {
+	return Object.assign(new Error("session closed", { cause }), {
+		source: "session" as const,
+		streamErrorCode: null,
+	});
+}
+
+/**
  * Whether a stream failed because its whole session closed, rather than on its own.
  *
  * @internal
@@ -717,6 +753,14 @@ export function peerEnded(quic: WebTransport, err: unknown): boolean {
 	const { source, streamErrorCode } = raw as StreamErrorLike;
 	return source === "stream" && (streamErrorCode === 0 || streamErrorCode === null);
 }
+
+/**
+ * Brief grace for `CONNECTION_CLOSE` to arrive after a stream reset on native WebTransport,
+ * so a local close never overwrites the peer's authoritative close code (e.g. `Unauthorized`).
+ *
+ * @internal
+ */
+export const SETUP_CLOSE_GRACE = Duration.millis(100);
 
 /**
  * Report a failure the session's close caused as the session's own error, which carries the

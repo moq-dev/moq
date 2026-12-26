@@ -420,7 +420,7 @@ async fn connect(client: Client, server: Server, version: Version) -> [Session; 
 	let (client_transport, server_transport) = memory::pair(transport(version));
 	// Each driver runs as soon as its handshake resolves: a SETUP only reaches the wire once
 	// its side's driver is polled.
-	let (client, server) = futures::join!(
+	let (client, server) = futures_util::future::join(
 		async {
 			let (session, driver) = client
 				.connect(kio::clock::now(), client_transport)
@@ -437,7 +437,8 @@ async fn connect(client: Client, server: Server, version: Version) -> [Session; 
 			spawn(driver);
 			session
 		},
-	);
+	)
+	.await;
 	[client, server]
 }
 
@@ -452,6 +453,7 @@ struct Bystander {
 }
 
 impl Bystander {
+	#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 	async fn new(relay: &origin::Producer, version: Version) -> Self {
 		let server = || {
 			Server::new()
@@ -658,12 +660,13 @@ impl Relay {
 				};
 				accepted.set(true);
 				let mut driver = driver;
-				futures::join!(
+				futures_util::future::join(
 					async move {
 						session.closed().await;
 					},
 					kio::clock::drive(move |now, waiter| crate::clock::Driver::poll(&mut driver, now, waiter)),
-				);
+				)
+				.await;
 			})
 		};
 

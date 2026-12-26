@@ -11,7 +11,7 @@ use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::track::{Info, Order, Range, Start, Subscription};
-use moq_net::{Timestamp, Version};
+use moq_net::{Timestamp, Version, cache};
 use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,10 +45,7 @@ fn write_group(track: &moq_net::track::Producer, key: u64) {
 
 /// A live join at the latest group.
 fn live() -> Subscription {
-	Subscription::default().with_ranges([Range::from(Start::Live {
-		min: Some(Duration::ZERO),
-		max: Some(std::time::Duration::ZERO),
-	})])
+	Subscription::default().with_ranges([Range::from(Start::LATEST)])
 }
 
 /// The next group's key, or `None` once the track ends or nothing arrives in time.
@@ -234,14 +231,7 @@ async fn a_live_viewer_asks_lite07_upstream_for_the_live_edge() {
 			.expect("no subscriber appeared")
 			.unwrap();
 		let asked = track.subscription().expect("the publisher holds the demand").ranges;
-		assert_eq!(
-			asked,
-			[Range::from(Start::Live {
-				min: Some(Duration::ZERO),
-				max: Some(std::time::Duration::ZERO)
-			})],
-			"relay={relay}: a live join"
-		);
+		assert_eq!(asked, [Range::from(Start::LATEST)], "relay={relay}: a live join");
 		drop((track, sessions, relay_origin, subscriber, broadcast, publisher));
 	}
 }
@@ -296,7 +286,15 @@ async fn range_fixture_version(version: &str, relay: bool) -> RangeFixture {
 }
 
 async fn range_fixture_history(version: &str, relay: bool, history: u64) -> RangeFixture {
-	let publisher = produce_origin(1);
+	range_fixture_from(produce_origin(1), version, relay, history).await
+}
+
+async fn range_fixture_from(
+	publisher: moq_net::origin::Producer,
+	version: &str,
+	relay: bool,
+	history: u64,
+) -> RangeFixture {
 	let broadcast = publisher
 		.route("ranges", moq_net::origin::RouteOptions::hidden())
 		.unwrap();
@@ -352,20 +350,15 @@ async fn initial_mixed_ranges_keep_the_absolute_history() {
 				let fixture = range_fixture_version(version, relay).await;
 				let mut _finished = None;
 				if finished {
-					let mut warm = subscribe(&fixture.remote, live().with_max(None)).await;
+					// Warmed at the live edge only.
+					let live_only = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
+					let mut warm = subscribe(&fixture.remote, live_only).await;
 					assert_eq!(next(&mut warm).await, Some(5));
 					_finished = Some(fixture.track.clone().finish().unwrap());
 					assert_eq!(next(&mut warm).await, None);
 				}
-				let subscription = Subscription::default()
-					.with_ranges([
-						support::keys(1..2),
-						Range::from(Start::Live {
-							min: Some(Duration::ZERO),
-							max: None,
-						}),
-					])
-					.with_max(None);
+				let subscription =
+					Subscription::default().with_ranges([support::keys(1..2), Range::from(Start::LATEST)]);
 				let mut reader = subscribe(&fixture.remote, subscription).await;
 				let mut got = Vec::new();
 				for _ in 0..2 {
@@ -688,22 +681,9 @@ async fn draft22_cold_widening_finishes_the_largest_group() {
 			reader
 				.update(initial.clone().with_ranges([support::keys(future..)]))
 				.unwrap();
-			// What the publisher holds once every update so far landed, whichever order the
-			// run took: waiting for it orders the last step's widening before this step's
-			// groups too.
-			let narrowed = match start {
-				0 => support::keys(future..),
-				// The copy holds a group, so its live SUBSCRIBE still covers the narrowing, and
-				// the publisher serves that as a live join.
-				1 => Range::from(Start::Live {
-					min: Some(Duration::ZERO),
-					max: None,
-				}),
-				// The last widening asked from group 1. This narrowing asks from group 3, past
-				// every group written, and a time start there resolves to the newest group,
-				// which covers that time until a later one starts: still from group 1.
-				_ => support::keys(start - 1..),
-			};
+			// Only the narrowing itself says it landed: what the last step left the publisher
+			// holding may still be there, or still be on its way.
+			let narrowed = support::keys(future..);
 			kio::clock::timeout(
 				TIMEOUT,
 				kio::wait(|waiter| {
@@ -897,13 +877,7 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 			&fixture.remote,
 			Subscription::default()
 				.with_max(budget)
-				.with_ranges([
-					keys(0..8),
-					Range::from(Start::Live {
-						min: Some(Duration::ZERO),
-						max: Some(std::time::Duration::ZERO),
-					}),
-				])
+				.with_ranges([keys(0..8), Range::from(Start::LATEST)])
 				.ordered(order),
 		)
 		.await;
@@ -949,3 +923,231 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 fn keys(range: std::ops::Range<u64>) -> Range {
 	Range::from(moq_net::track::Start::Time(range.start)).with_end(range.end - 1)
 }
+
+/// A viewer reading each round's finished groups as one bounded span through a relay gets every
+/// group whole. Each round's subscription widens the last one, then narrows once that reader
+/// leaves, and the upstream serves the newest group again for each update.
+#[kio::test]
+async fn a_bounded_span_over_cached_groups_arrives_whole() {
+	const BURST: u64 = 2;
+	const FRAMES: usize = 4;
+	// A pool that expires groups only when the test polls it, so each round misses the last's.
+	let pooled = |hop: u64| {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+		let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+		config.pool = pool.clone();
+		config.proxy = true;
+		let (producer, driver) = moq_net::origin::Producer::new(config);
+		support::harness::spawn(driver);
+		(producer, pool)
+	};
+	for version in LITE.iter().chain(TRANSPORT) {
+		let (publisher, publisher_pool) = pooled(1);
+		let (relay, relay_pool) = pooled(2);
+		let (viewer, viewer_pool) = pooled(3);
+		let route = publisher
+			.route("ranges", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let track = route.broadcast().create_track("quiet", timed()).unwrap();
+		let mut options = MockConnectOptions::new(version.parse().unwrap());
+		options.client_publish = Some(publisher.consume());
+		options.server_subscribe = Some(relay.clone());
+		let _upstream = connect_mock(options).await;
+		let mut options = MockConnectOptions::new(version.parse().unwrap());
+		options.server_publish = Some(relay.consume());
+		options.client_subscribe = Some(viewer.clone());
+		let _downstream = connect_mock(options).await;
+		let remote = viewer
+			.consume()
+			.follow("ranges", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+
+		let mut now = moq_net::clock::Instant::now();
+		for round in 0..8 {
+			now = now.saturating_add(cache::DEFAULT_EXPIRY);
+			for pool in [&publisher_pool, &relay_pool, &viewer_pool] {
+				pool.poll(now, &kio::Waiter::noop());
+			}
+			let keys = round * BURST..(round + 1) * BURST;
+			for key in keys.clone() {
+				let frame = || Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice());
+				let mut group = track.append_group(frame()).unwrap();
+				for _ in 1..FRAMES {
+					group.write_frame(frame()).unwrap();
+				}
+				group.finish().unwrap();
+			}
+			let range = Range::from(Start::Time(keys.start))
+				.with_end(keys.end - 1)
+				.with_order(Order::Ascending);
+			let mut span = subscribe(&remote, Subscription::from(range)).await;
+			let mut got = Vec::new();
+			for _ in keys.clone() {
+				let group = kio::clock::timeout(TIMEOUT, span.recv_group()).await;
+				let mut group = group
+					.unwrap_or_else(|_| panic!("{version} round {round}: stalled after {got:?}"))
+					.unwrap()
+					.unwrap_or_else(|| panic!("{version} round {round}: ended after {got:?}"));
+				let mut frames = 0;
+				while group.read_frame().await.unwrap().is_some() {
+					frames += 1;
+				}
+				got.push((group.start, frames));
+			}
+			got.sort_unstable();
+			let whole: Vec<_> = keys.map(|key| (key, FRAMES)).collect();
+			assert_eq!(got, whole, "{version} round {round}");
+		}
+	}
+}
+
+/// Moving a bounded range wholly past its old end asks the publisher for the new range alone,
+/// not for its history, which it may no longer hold and would then refuse with the rest.
+#[kio::test]
+async fn a_range_moved_past_its_end_leaves_history_alone() {
+	for version in LITE.iter().chain(TRANSPORT) {
+		for relay in [false, true] {
+			let mut fixture = range_fixture_history(version, relay, 2).await;
+			let bounded = |range| Subscription::default().with_ranges([keys(range)]).with_max(None);
+			let mut reader = subscribe(&fixture.remote, bounded(0..2)).await;
+			let mut got = vec![next(&mut reader).await, next(&mut reader).await];
+			got.sort_unstable();
+			assert_eq!(got, [Some(0), Some(1)], "{version} relay={relay}");
+
+			reader.update(bounded(4..6)).unwrap();
+			kio::clock::timeout(
+				TIMEOUT,
+				kio::wait(|waiter| {
+					assert!(reader.poll_recv_group(waiter).is_pending());
+					loop {
+						let demand = fixture.track.subscription().map_or(Vec::new(), |demand| demand.ranges);
+						assert!(
+							demand.iter().all(|range| range.start != Start::Oldest),
+							"{version} relay={relay}: {demand:?}"
+						);
+						if demand.iter().any(|range| range.end == Some(5)) {
+							return std::task::Poll::Ready(());
+						}
+						if fixture.track.poll_subscription_changed(waiter).is_pending() {
+							return std::task::Poll::Pending;
+						}
+					}
+				}),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("{version} relay={relay}: the move never reached the publisher"));
+			for key in 2..=6 {
+				write_group(&fixture.track, key);
+			}
+			let mut got = vec![next(&mut reader).await, next(&mut reader).await];
+			got.sort_unstable();
+			assert_eq!(got, [Some(4), Some(5)], "{version} relay={relay}");
+		}
+	}
+}
+
+/// How the publisher lost a group of its history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+	Aborted,
+	Evicted,
+}
+
+/// Widening a bounded range over history the publisher lost some of delivers every group it
+/// still holds, wherever in the range the lost one sits.
+#[kio::test]
+async fn widening_over_a_lost_group_delivers_the_rest() {
+	const LAST: u64 = 4;
+	let mut failures = Vec::new();
+	for version in TRANSPORT {
+		for relay in [false, true] {
+			for loss in [Lost::Aborted, Lost::Evicted] {
+				for (lost, first, wide) in [
+					// Inside the widened history.
+					(1, 3..5, 0..5),
+					// At its start.
+					(0, 3..5, 0..5),
+					// The newest group of a range ending below the track's.
+					(3, 1..3, 0..4),
+					// The newest group of the track.
+					(4, 2..4, 0..5),
+				] {
+					let name = format!("{version} relay={relay} {loss:?} {lost} of {wide:?}");
+					let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+					let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(1).unwrap());
+					config.pool = pool;
+					config.proxy = true;
+					let (publisher, driver) = moq_net::origin::Producer::new(config);
+					support::harness::spawn(driver);
+					let fixture = range_fixture_from(publisher, version, relay, 0).await;
+					// Gone before the read, or a miss would be asked of it rather than named.
+					let writer = fixture.track.requests();
+					let create = |key| {
+						writer
+							.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+							.unwrap()
+					};
+					let group = create(lost);
+					let mut newest = None;
+					match loss {
+						Lost::Aborted => group.abort(),
+						// The cache never expires a track's newest group.
+						Lost::Evicted if lost == LAST => continue,
+						Lost::Evicted => {
+							group.finish().unwrap();
+							create(LAST).finish().unwrap();
+							newest = Some(LAST);
+							kio::clock::sleep(cache::DEFAULT_EXPIRY * 3).await;
+							assert!(!writer.has_group(lost), "{name}: still held");
+						}
+					}
+					for key in (0..=LAST).filter(|key| *key != lost && Some(*key) != newest) {
+						create(key).finish().unwrap();
+					}
+					drop(writer);
+
+					let bounded = |range| Subscription::default().with_ranges([keys(range)]).with_max(None);
+					let mut reader = subscribe(&fixture.remote, bounded(first.clone())).await;
+					let held =
+						|range: &std::ops::Range<u64>| range.clone().filter(|key| *key != lost).collect::<Vec<_>>();
+					let mut got = Vec::new();
+					for _ in held(&first) {
+						got.extend(next(&mut reader).await);
+					}
+					got.sort_unstable();
+					assert_eq!(got, held(&first), "{name}: before widening");
+
+					reader.update(bounded(wide.clone())).unwrap();
+					while got.len() < held(&wide).len() {
+						let Some(key) = next(&mut reader).await else { break };
+						got.push(key);
+					}
+					// The read ends once the lost group is accounted for, rather than waiting on it. The
+					// track's newest may yet be produced again, and draft-18 has no fill to say the
+					// last group asked for is lost.
+					let told = lost != LAST && (lost != wide.end - 1 || *version != "moq-transport-18");
+					let ended = matches!(kio::clock::timeout(TIMEOUT, reader.recv_group()).await, Ok(Ok(None)));
+					got.sort_unstable();
+					if got != held(&wide) || (told && !ended) {
+						failures.push(format!("{name}: {got:?} ended={ended}"));
+					}
+				}
+			}
+		}
+	}
+	assert!(failures.is_empty(), "{failures:#?}");
+}
+
+over_a_link!(
+	a_bounded_span_over_cached_groups_arrives_whole,
+	a_covered_bounded_subscription_stays_open,
+	a_live_subscriber_merged_with_one_ahead_still_gets_the_newest_group,
+	a_live_viewer_asks_lite07_upstream_for_the_live_edge,
+	a_range_moved_past_its_end_leaves_history_alone,
+	a_relay_with_holes_answers_a_wide_past_range_plus_live,
+	sparse_ranges_reach_the_publisher_on_lite07,
+);

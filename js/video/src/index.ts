@@ -26,5 +26,10 @@
 
 export { Distributor, type Fanout } from "./fanout.ts";
 export { holdLatest, latestFrame } from "./latest.ts";
-export { type Dimensions, type Presentation, rotateDimensions } from "./presentation.ts";
+export {
+	canvasPresentationTransform,
+	type Dimensions,
+	type Presentation,
+	rotateDimensions,
+} from "./presentation.ts";
 export * from "./renderer.ts";

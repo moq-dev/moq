@@ -30,7 +30,7 @@ reductions, as the reference does.
 Only the queue-delay target path is ported, so a fix confined to L4S,
 competing-flow compensation (including experimental adaptive targets), media
 queues, or RTCP parsing (QUIC supplies feedback) does not apply. SCReAMv2 is
-a [realtime uplink bake-off](/quest/0.24/quic-realtime.md) candidate; drop
+a realtime uplink bake-off candidate; drop
 this child if the bake-off deletes it.
 
 ## Required

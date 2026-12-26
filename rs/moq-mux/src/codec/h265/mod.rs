@@ -261,8 +261,8 @@ pub(crate) fn config_from_hvcc(hvcc: &[u8]) -> Result<hang::catalog::VideoConfig
 	Ok(config)
 }
 
-/// Copy the frame rate, display aspect, colour, and reorder depth from a decoded hvcC's first
-/// base-layer SPS.
+/// Copy the frame rate, bitrate, display aspect, colour, reorder depth, and jitter from a decoded
+/// hvcC's first base-layer SPS.
 ///
 /// An hev1 record may list no SPS, leaving them unset.
 pub(crate) fn apply_hvcc_sps(hvcc: &mp4_atom::Hvcc, config: &mut hang::catalog::VideoConfig) -> Result<()> {
@@ -276,10 +276,12 @@ pub(crate) fn apply_hvcc_sps(hvcc: &mp4_atom::Hvcc, config: &mut hang::catalog::
 	};
 	let metadata = config_from_sps(sps, false)?;
 	config.framerate = metadata.framerate;
+	config.bitrate = metadata.bitrate;
 	config.display_aspect_width = metadata.display_aspect_width;
 	config.display_aspect_height = metadata.display_aspect_height;
 	config.color = metadata.color;
 	config.reorder = metadata.reorder;
+	config.jitter = metadata.jitter;
 	Ok(())
 }
 
@@ -306,6 +308,7 @@ pub(crate) fn config_from_parsed_sps(sps: &Sps, in_band: bool) -> hang::catalog:
 	let (width, height) = sps.size();
 	config.coded_width = Some(width);
 	config.coded_height = Some(height);
+	config.bitrate = sps.hrd().and_then(|hrd| hrd.bitrate());
 	config.framerate = sps.period().map(|(units, scale)| scale as f64 / units as f64);
 	let display_aspect = sps
 		.sample_aspect()
@@ -316,6 +319,13 @@ pub(crate) fn config_from_parsed_sps(sps: &Sps, in_band: bool) -> hang::catalog:
 	config.reorder = u8::try_from(sps.reorder_depth())
 		.ok()
 		.filter(|depth| u32::from(*depth) <= crate::codec::video::max_reorder(&config));
+	config.jitter = config.reorder.and_then(|depth| {
+		crate::codec::video::Reorder {
+			depth: depth.into(),
+			period: sps.period(),
+		}
+		.jitter()
+	});
 	config
 }
 
@@ -602,7 +612,7 @@ fn decode_hvcc(hvcc: &[u8]) -> Result<mp4_atom::Hvcc> {
 #[cfg(any(test, feature = "_fuzz"))]
 #[cfg_attr(
 	not(test),
-	allow(dead_code, reason = "the fuzz seeds use only the Main parameter sets")
+	expect(dead_code, reason = "the fuzz seeds use only the Main parameter sets")
 )]
 pub(crate) mod fixtures {
 	use bytes::Bytes;

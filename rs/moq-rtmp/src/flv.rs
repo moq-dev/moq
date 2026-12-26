@@ -17,6 +17,9 @@
 //! byte stream that [`moq_mux::container::flv::Export`] produces back into
 //! individual tags, so each tag body can be sent to a player as an RTMP
 //! audio/video message.
+//!
+//! [`Packet`] classifies a message body without demuxing it, for embedders that relay
+//! messages as received. It reads the same framing as moq-mux's importer.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -24,6 +27,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub const TAG_AUDIO: u8 = 8;
 /// FLV tag type for video data (matches moq-mux's `TAG_VIDEO`).
 pub const TAG_VIDEO: u8 = 9;
+/// FLV tag type for script data (matches moq-mux's `TAG_SCRIPT`).
+pub const TAG_SCRIPT: u8 = 18;
 
 /// The 9-byte FLV file header plus its 4-byte `PreviousTagSize0`, emitted once
 /// at the start of the synthesized stream before any tag.
@@ -183,6 +188,223 @@ impl TagReader {
 const FILE_HEADER_LEN: usize = 9;
 /// Bytes in an FLV tag header (type, 24-bit size, timestamp, stream id).
 const TAG_HEADER_LEN: usize = 11;
+
+/// Set on a video body's first byte by enhanced RTMP, which names codecs by FourCC.
+const VIDEO_EX_HEADER: u8 = 0x80;
+/// Legacy video CodecID (low nibble) for H.264.
+const VIDEO_CODEC_AVC: u8 = 7;
+/// Video FrameType for a keyframe.
+const FRAME_TYPE_KEY: u8 = 1;
+/// AVCPacketType for the decoder configuration record.
+const AVC_SEQUENCE_HEADER: u8 = 0;
+/// AVCPacketType for coded NAL units.
+const AVC_NALU: u8 = 1;
+
+/// Legacy SoundFormat (high nibble) for AAC.
+const AUDIO_FORMAT_AAC: u8 = 10;
+/// SoundFormat by which enhanced RTMP names codecs by FourCC.
+const AUDIO_FORMAT_EX: u8 = 9;
+/// AACPacketType for the AudioSpecificConfig.
+const AAC_SEQUENCE_HEADER: u8 = 0;
+
+/// Enhanced packet types, whose shared values mean the same for audio and video.
+const PACKET_SEQUENCE_START: u8 = 0;
+const PACKET_CODED_FRAMES: u8 = 1;
+/// Video metadata such as HDR color, or an audio channel layout.
+const PACKET_CONFIG: u8 = 4;
+/// Video only: coded frames without a composition time.
+const PACKET_CODED_FRAMES_X: u8 = 3;
+/// Audio only: 5 is an MPEG-2 TS sequence start for video.
+const AUDIO_PACKET_MULTITRACK: u8 = 5;
+const VIDEO_PACKET_MULTITRACK: u8 = 6;
+
+/// `AvMultitrackType`: one track running to the end of the body, several of one codec, or several
+/// each naming its own.
+const MULTITRACK_ONE_TRACK: u8 = 0;
+const MULTITRACK_MANY_TRACKS: u8 = 1;
+const MULTITRACK_MANY_TRACKS_MANY_CODECS: u8 = 2;
+
+/// The track a body without multitrack framing belongs to.
+const DEFAULT_TRACK_ID: u8 = 0;
+
+/// The parts of an audio or video stream a late joiner starts from.
+#[derive(Clone, Debug)]
+pub enum Packet<'a> {
+	/// Codec configuration for each track.
+	SequenceHeader(Tracks<'a>),
+	/// Enhanced video metadata such as HDR color, or an audio channel layout, for each track.
+	Config(Tracks<'a>),
+	/// A coded video keyframe.
+	Keyframe,
+}
+
+impl<'a> Packet<'a> {
+	/// Classify a video message body, or `None` for anything else, malformed framing included.
+	pub fn video(body: &'a [u8]) -> Option<Self> {
+		let first = *body.first()?;
+		if first & VIDEO_EX_HEADER == 0 {
+			// The packet type and a composition time precede the data.
+			let payload = body.get(5..)?;
+			if first & 0x0f != VIDEO_CODEC_AVC {
+				return None;
+			}
+			let tracks = Tracks::single(*b"avc1", payload);
+			return match body[1] {
+				AVC_SEQUENCE_HEADER => Some(Self::SequenceHeader(tracks)),
+				AVC_NALU if first >> 4 == FRAME_TYPE_KEY => Some(Self::Keyframe),
+				_ => None,
+			};
+		}
+
+		let keyframe = (first >> 4) & 0x07 == FRAME_TYPE_KEY;
+		let (packet_type, mut tracks) = Tracks::enhanced(body, VIDEO_PACKET_MULTITRACK)?;
+		match packet_type {
+			PACKET_SEQUENCE_START => Some(Self::SequenceHeader(tracks)),
+			PACKET_CONFIG => Some(Self::Config(tracks)),
+			PACKET_CODED_FRAMES if keyframe => {
+				// These two codecs lead with a 3-byte composition time.
+				let whole = |track: Track| !matches!(&track.fourcc, b"avc1" | b"hvc1") || track.payload.len() >= 3;
+				tracks.all(whole).then_some(Self::Keyframe)
+			}
+			PACKET_CODED_FRAMES_X if keyframe => Some(Self::Keyframe),
+			_ => None,
+		}
+	}
+
+	/// Classify an audio message body, or `None` for anything else, malformed framing included.
+	pub fn audio(body: &'a [u8]) -> Option<Self> {
+		match body.first()? >> 4 {
+			AUDIO_FORMAT_AAC if *body.get(1)? == AAC_SEQUENCE_HEADER => {
+				Some(Self::SequenceHeader(Tracks::single(*b"mp4a", &body[2..])))
+			}
+			AUDIO_FORMAT_EX => match Tracks::enhanced(body, AUDIO_PACKET_MULTITRACK)? {
+				(PACKET_SEQUENCE_START, tracks) => Some(Self::SequenceHeader(tracks)),
+				(PACKET_CONFIG, tracks) => Some(Self::Config(tracks)),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+}
+
+/// One track's share of a message body.
+#[derive(Clone, Copy, Debug)]
+pub struct Track<'a> {
+	pub id: u8,
+	pub fourcc: [u8; 4],
+	pub payload: &'a [u8],
+}
+
+impl<'a> Track<'a> {
+	/// Take a track that states its own size off the front of `body`, reading its codec too unless
+	/// the body shares one.
+	fn split(body: &'a [u8], shared: Option<[u8; 4]>) -> Option<(Self, &'a [u8])> {
+		let (fourcc, body) = match shared {
+			Some(fourcc) => (fourcc, body),
+			None => {
+				let (fourcc, body) = body.split_first_chunk()?;
+				(*fourcc, body)
+			}
+		};
+		let (&[id, a, b, c], body) = body.split_first_chunk()?;
+		let (payload, rest) = body.split_at_checked(u32::from_be_bytes([0, a, b, c]) as usize)?;
+		Some((Self { id, fourcc, payload }, rest))
+	}
+
+	/// A body for this track alone, given the first two bytes of the multitrack body it came from.
+	pub fn alone(&self, first: u8, framing: u8) -> Bytes {
+		let mut body = BytesMut::with_capacity(7 + self.payload.len());
+		body.put_u8(first);
+		body.put_u8((MULTITRACK_ONE_TRACK << 4) | (framing & 0x0f));
+		body.put_slice(&self.fourcc);
+		body.put_u8(self.id);
+		body.put_slice(self.payload);
+		body.freeze()
+	}
+}
+
+/// The tracks of a message body whose framing was already checked, in order.
+#[derive(Clone, Debug)]
+pub enum Tracks<'a> {
+	/// The only track, until it is taken.
+	One(Option<Track<'a>>),
+	/// Tracks that each state their size.
+	Many {
+		/// The codec of every track, or `None` when each names its own.
+		shared: Option<[u8; 4]>,
+		/// The tracks not taken yet.
+		body: &'a [u8],
+	},
+}
+
+impl<'a> Tracks<'a> {
+	fn single(fourcc: [u8; 4], payload: &'a [u8]) -> Self {
+		Self::One(Some(Track {
+			id: DEFAULT_TRACK_ID,
+			fourcc,
+			payload,
+		}))
+	}
+
+	/// Read an enhanced body's packet type and tracks, or `None` when its framing is malformed.
+	/// `multitrack` is the packet type that marks several tracks.
+	fn enhanced(body: &'a [u8], multitrack: u8) -> Option<(u8, Self)> {
+		let (first, body) = body.split_first()?;
+		let packet_type = first & 0x0f;
+		if packet_type != multitrack {
+			let (fourcc, payload) = body.split_first_chunk()?;
+			return Some((packet_type, Self::single(*fourcc, payload)));
+		}
+
+		// A nested multitrack type is returned as is, and no caller takes it.
+		let (framing, body) = body.split_first()?;
+		let packet_type = framing & 0x0f;
+		let tracks = match framing >> 4 {
+			MULTITRACK_ONE_TRACK => {
+				let (fourcc, body) = body.split_first_chunk()?;
+				let (&id, payload) = body.split_first()?;
+				Self::One(Some(Track {
+					id,
+					fourcc: *fourcc,
+					payload,
+				}))
+			}
+			MULTITRACK_MANY_TRACKS => {
+				let (fourcc, body) = body.split_first_chunk()?;
+				Self::many(Some(*fourcc), body)?
+			}
+			MULTITRACK_MANY_TRACKS_MANY_CODECS => Self::many(None, body)?,
+			_ => return None,
+		};
+		Some((packet_type, tracks))
+	}
+
+	/// Check that `body` is at least one whole track and nothing else.
+	fn many(shared: Option<[u8; 4]>, body: &'a [u8]) -> Option<Self> {
+		let mut rest = body;
+		loop {
+			rest = Track::split(rest, shared)?.1;
+			if rest.is_empty() {
+				return Some(Self::Many { shared, body });
+			}
+		}
+	}
+}
+
+impl<'a> Iterator for Tracks<'a> {
+	type Item = Track<'a>;
+
+	fn next(&mut self) -> Option<Self::Item> {
+		match self {
+			Self::One(track) => track.take(),
+			Self::Many { shared, body } => {
+				let (track, rest) = Track::split(body, *shared)?;
+				*body = rest;
+				Some(track)
+			}
+		}
+	}
+}
 
 #[cfg(test)]
 mod tests {

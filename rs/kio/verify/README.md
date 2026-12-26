@@ -16,7 +16,7 @@ publication changes its version and preserves closure, including across wrap.
 The registration proof composes that step with the actual recheck and watch
 fast path. It assumes a drain before registration makes the publication
 visible and proves the recheck then requests a wake. For the opposite order
-the kla schedules check that the registered waiter is in the next drain.
+the klaw schedules check that the registered waiter is in the next drain.
 A fresh watch and a watch that judged the previous version must both run
 their predicate.
 

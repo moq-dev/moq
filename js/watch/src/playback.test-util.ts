@@ -9,16 +9,43 @@ export const PACKET = 20;
 export const DECODE = 4;
 export const QUANTUM_MS = (QUANTUM * 1000) / RATE;
 
+/** The output device under every {@link browser} context. */
+export type Output = {
+	/** How long it takes to sound what it reads, in ms. */
+	latency: number;
+	/** Whether `getOutputTimestamp()` trails by that latency, as Chrome's does and Safari's does not. */
+	stamped: boolean;
+	/** The render callback before that latency, in ms, which the context reports from the start. */
+	base?: number;
+};
+let output: Output = { latency: 0, stamped: true };
+
+// Each packet carries its place on the timeline as its level, never silent, repeating every ten seconds.
+const LEVEL = { base: 0.1, step: 0.001, packets: 500 };
+const level = (timestamp: number) =>
+	LEVEL.base + LEVEL.step * (Math.round(timestamp / (PACKET * 1000)) % LEVEL.packets);
+
+/** The media time in ms, to the packet, that a rendered sample came from. */
+export const mediaOf = (sample: number) => Math.round((sample - LEVEL.base) / LEVEL.step) * PACKET;
+
 class FakeContext extends EventTarget {
 	state: AudioContextState = "running";
 	readonly destination = {};
 	currentTime = 0;
-	readonly baseLatency = 0;
-	readonly outputLatency = 0;
+	get baseLatency() {
+		return (output.base ?? 0) / 1000;
+	}
+	get outputLatency() {
+		return output.latency / 1000;
+	}
 	readonly sampleRate = RATE;
 	readonly audioWorklet = { addModule: async () => {} };
 	getOutputTimestamp() {
-		return { contextTime: this.currentTime, performanceTime: now().since(Instant.ZERO).asMillis() };
+		const contextTime = Math.max(
+			0,
+			this.currentTime - (output.stamped ? this.baseLatency + this.outputLatency : 0),
+		);
+		return { contextTime, performanceTime: now().since(Instant.ZERO).asMillis() };
 	}
 	async suspend() {
 		this.state = "suspended";
@@ -91,7 +118,7 @@ class AudioCodec {
 			numberOfFrames: (RATE * PACKET) / 1000,
 			numberOfChannels: 1,
 			// The input never falls silent. Silent output is a real gap.
-			copyTo: (plane: Float32Array) => plane.fill(0.25),
+			copyTo: (plane: Float32Array) => plane.fill(level(timestamp)),
 			close() {},
 		} as unknown as AudioData);
 	}
@@ -122,7 +149,8 @@ class Picture {
 }
 
 /** Install WebCodecs, canvas refresh and the two ends of the real render processor's port. */
-export function browser(transport: unknown, audioDelay?: Duration) {
+export function browser(transport: unknown, audioDelay?: Duration, device: Output = { latency: 0, stamped: true }) {
+	output = device;
 	const callbacks = new Map<number, FrameRequestCallback>();
 	let id = 0;
 	let worklet: FakeWorklet | undefined;
@@ -130,6 +158,8 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 	let decoded: Instant | undefined;
 	let readings = 0;
 	let painted: Picture | undefined;
+	const draws: number[] = [];
+	const inputs: number[][] = [];
 
 	class FakeWorklet {
 		readonly channels: Float32Array[];
@@ -174,10 +204,12 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			return { supported: true, config };
 		}
 		readonly init: VideoDecoderInit;
+		readonly inputs: number[] = [];
 		state: CodecState = "unconfigured";
 		#pending = new AbortController();
 		#publisher?: number;
 		constructor(init: VideoDecoderInit) {
+			inputs.push(this.inputs);
 			this.init = init;
 		}
 		configure() {
@@ -202,6 +234,7 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			if (this.state !== "configured" || (type === "key") !== !!key || (!key && this.#publisher !== publisher))
 				throw new Error("unprimed video decoder");
 			this.#publisher = publisher;
+			this.inputs.push(timestamp);
 			submitted ??= now();
 			const { signal } = this.#pending;
 			this.#last = sleep(Duration.millis(DECODE), { signal }).then(
@@ -226,6 +259,7 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			},
 			drawImage(frame: Picture) {
 				painted = frame;
+				draws.push(frame.timestamp);
 			},
 		}),
 	};
@@ -271,6 +305,8 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			for (const fn of pending) fn(now().since(Instant.ZERO).asMillis());
 			return painted;
 		},
+		draws,
+		inputs,
 		get painted() {
 			return painted;
 		},

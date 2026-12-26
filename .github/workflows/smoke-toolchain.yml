@@ -14,6 +14,9 @@ concurrency:
 
 jobs:
   update:
+    # Hosted: it installs npm packages with no lock file and runs a new nixpkgs'
+    # Chromium, which must not reach the caches the self-hosted runners share with
+    # the merge queue.
     runs-on: ubuntu-latest
     # The moq-bot key lives in the `bot` Environment, which only protected
     # refs can deploy to.
@@ -33,7 +36,7 @@ jobs:
       # Use the existing app identity to publish the validated draft proposal.
       # Mint it after evaluating nixpkgs so the update itself holds no write token.
       - name: Generate moq-bot token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}

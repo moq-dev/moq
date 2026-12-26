@@ -5,12 +5,15 @@ use crate::{
 	Error, Hop, SessionError, bandwidth,
 	coding::{Reader, Recv, ResetKind, Stream, Writer},
 	lite::SessionInfo,
+	util::Idle,
 };
 
 use std::task::{Poll, ready};
 
 use super::{
-	DataType, PeerSetup, Publisher, PublisherConfig, Setup, Subscriber, SubscriberConfig, SubscriberDriver, Version,
+	DataType, PeerSetup, Publisher, PublisherConfig, Routes, Setup, Subscriber, SubscriberConfig, SubscriberDriver,
+	Version,
+	link::{Bridge, Linking, Rights},
 };
 
 pub(crate) struct SessionStart {
@@ -34,6 +37,8 @@ pub(crate) struct SessionStart {
 	pub datagrams_unrouted: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 	/// Direct single-session broadcast handle served by the subscriber driver.
 	pub direct: crate::session::Direct,
+	/// How many announce snapshots the subscriber has yet to land, for [`crate::Session::poll_synced`].
+	pub synced: kio::Consumer<usize>,
 }
 
 /// Server: reads the peer's single SETUP message off its Setup Stream before starting
@@ -188,7 +193,7 @@ pub struct Config {
 	pub stats: crate::stats::Session,
 
 	/// Whether we dialed the session. Only the dialing side, publishing from a
-	/// `Link::Local` handle, aborts on a publication its grant does not cover: a
+	/// `Link::Local` handle, reports a publication its grant does not cover: a
 	/// server's publish origin is everything the peer may read, not what it intends
 	/// to push.
 	pub client: bool,
@@ -196,6 +201,10 @@ pub struct Config {
 	/// The transport carrying the session. Cloned into every loop that outlives
 	/// [`start`], so the connection closes when the last of them drops.
 	pub session: Transport,
+
+	/// The link whose MoQ service `session` is, which runs in the session's place everything
+	/// that says who the two ends are, may do, and claim.
+	pub link: Option<Linking>,
 
 	/// The stream used to set up the session, after exchanging setup messages.
 	/// NOTE: No longer used in draft-03.
@@ -246,6 +255,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		stats,
 		client,
 		session,
+		link,
 		setup_stream,
 		publish,
 		subscribe,
@@ -287,8 +297,10 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// both halves share one forwarding origin and neither they nor the grant the
 	// application admitted the peer under confine it. A server may widen its handles so
 	// in-band AUTH can regrant, which leaves the grant as the only record of a scoped peer.
-	our_setup.node = match (version.has_routes(), &publish, &subscribe) {
-		(true, Some(publish), Some(subscribe)) => publish.node_id(subscribe).filter(|_| auth.admits_whole()),
+	// A link's own SETUP said so already.
+	our_setup.node = match (&link, version.has_routes(), &publish, &subscribe) {
+		(Some(link), ..) => link.link.node().map(crate::route::NodeName::new),
+		(None, true, Some(publish), Some(subscribe)) => publish.node_id(subscribe).filter(|_| auth.admits_whole()),
 		_ => None,
 	};
 	let routing = our_setup.node.is_some();
@@ -306,17 +318,21 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// An unset half gets an empty origin: an empty publish origin announces nothing
 	// (and answers the peer's announce-interest with an empty set), and an empty
 	// subscribe origin issues no ANNOUNCE_PLEASE.
-	let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
+	let publish = publish.unwrap_or_else(|| origin::Producer::detached().consume().with_stats(stats.clone()));
 	let collect = subscribe.is_none();
-	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
+	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::detached().with_stats(stats.clone()));
 	// Budgets of its own, so what the peer publishes crowds out no other session.
-	let subscribe = subscribe.with_own_budgets(limits.live_edges);
+	let subscribe = subscribe.with_live_edges(limits.live_edges);
 	let direct_params = subscribe.direct_params();
+	// Tagged before discovery takes its first snapshots, so none goes uncounted.
+	let (landing, synced) = crate::model::Landing::new();
+	let subscribe = subscribe.with_landing(landing);
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
+	let ranges = limits.ranges.map(crate::session::Slots::new).unwrap_or_default();
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
-	let tracks = crate::session::Slots::new(limits.tracks);
+	let tracks = crate::session::Slots::new(limits.tracks).with_stats(subscribe.stats(), crate::stats::Cap::Tracks);
 
 	// Publisher and Subscriber each derive their identity from their own
 	// attached origin (publish.info / subscribe.info). This is what gets
@@ -328,7 +344,11 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// When the caller already read it (a gated server accept), seed the slot so the
 	// Setup stream isn't expected on the wire again.
 	let peer_implementation = crate::setup::PeerImplementation::default();
-	let mut peer_setup_slot = PeerSetup::new(client, session.address())
+	let peer_setup_slot = match &link {
+		Some(link) => PeerSetup::tagged(client, session.address(), link.link.tag()),
+		None => PeerSetup::new(client, session.address()),
+	};
+	let mut peer_setup_slot = peer_setup_slot
 		.offer_ietf(our_setup.ietf)
 		.offer_track_resync(our_setup.track_resync)
 		.with_implementation(peer_implementation.clone());
@@ -359,6 +379,10 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// signal), the protocol tasks below hold the other. Only the server may
 	// name a redirect URI.
 	let (goaway_handle, goaway) = crate::goaway::Handle::new(!client);
+	let goaway_handle = match routing {
+		true => goaway_handle.with_relay(peer_setup.relay()),
+		false => goaway_handle,
+	};
 
 	// Read out before the setup machine takes ownership below.
 	let our_cost = our_setup.cost;
@@ -370,8 +394,20 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		false => None,
 	};
 
+	let (rights, keeper) = match link {
+		Some(Linking { link, keeper }) => {
+			let setup = setup_token.clone().ok_or(Error::Version)?;
+			(
+				Some(std::sync::Arc::new(Rights::new(link, auth.clone(), setup))),
+				Some(keeper),
+			)
+		}
+		None => (None, None),
+	};
+
 	let estimate = kio::Producer::default();
 	let publisher = Publisher::new(PublisherConfig {
+		link: rights.clone(),
 		probe: our_setup.probe,
 		estimate: estimate.passive(),
 		runtime: runtime.clone(),
@@ -385,15 +421,17 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		peer_grant,
 		client,
 		subscriptions,
+		ranges,
 	});
 	let peer_target = publisher.peer_target();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: rights.clone(),
 		runtime: runtime.clone(),
 		session: session.clone(),
 		origin: subscribe,
 		recv_bandwidth: recv_bw_for_sub,
 		version,
-		peer_setup,
+		peer_setup: peer_setup.clone(),
 		peer_node,
 		// Local policy for what pulling from this peer costs. Set only when we
 		// configured a price; otherwise the subscriber charges what the peer declared
@@ -418,7 +456,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 
 	// SendSetup only logs a failure, so refuse a SETUP that cannot encode (one past the
 	// size bound, such as a long implementation or path) here rather than leave the peer waiting.
-	if version.has_setup_stream() {
+	if version.has_setup_stream() && rights.is_none() {
 		crate::coding::Encode::encode(
 			&our_setup,
 			&mut crate::coding::Encoder::new(&mut Vec::new(), version.into()),
@@ -426,35 +464,45 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		)?;
 	}
 
-	let route_publish = publisher.route_publish({
-		use super::subscriber::route_stream::Start;
-		match (routing, &our_setup.token) {
-			(true, _) => Start::Routing,
-			(false, Some(_)) => Start::Granted,
-			(false, None) => Start::Now,
-		}
-	});
-	let driver = Driver {
-		auth: Present {
-			stats: stats.clone(),
-			runtime: runtime.clone(),
-			session: session.clone(),
-			version,
-			handle: auth.clone(),
-			tokens: kio::Tasks::new(),
-			violation: Default::default(),
-			started: false,
-			_setup: setup_token.clone(),
+	let routes = match (&rights, keeper) {
+		(Some(rights), Some(keeper)) => Routes::Link(rights.clone(), keeper),
+		_ => Routes::Streams(publisher.route_publish({
+			use super::subscriber::route_stream::Start;
+			match (routing, &our_setup.token) {
+				(true, _) => Start::Routing,
+				(false, Some(_)) => Start::Granted,
+				(false, None) => Start::Now,
+			}
+		})),
+	};
+	let beside = match rights {
+		Some(rights) => Beside::Link(Box::new(Bridge::new(rights, peer_setup, goaway))),
+		None => Beside::Streams {
+			auth: Box::new(Present {
+				stats: stats.clone(),
+				runtime: runtime.clone(),
+				version,
+				handle: auth.clone(),
+				tokens: kio::Tasks::new(),
+				violation: Default::default(),
+				started: false,
+				_setup: setup_token.clone(),
+			}),
+			setup: version
+				.has_setup_stream()
+				.then(|| Box::new(SendSetup::new(session.clone(), our_setup, version, stats.clone()))),
+			goaway: Drain::Idle(goaway),
+			session_stream: setup_stream.map(|stream| Box::new(stream.with_stats(&stats))),
 		},
-		setup: version
-			.has_setup_stream()
-			.then(|| Box::new(SendSetup::new(session.clone(), our_setup, version, stats.clone()))),
-		goaway: Some(SendGoaway::new(session.clone(), goaway, version, stats.clone())),
-		session_stream: setup_stream.map(|stream| Box::new(stream.with_stats(&stats))),
+	};
+	let driver = Driver {
+		auth: auth.clone(),
+		beside,
 		ended: None,
 		publisher,
-		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, route_publish),
-		session,
+		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, routes),
+		control: None,
+		receiving: None,
 	};
 
 	Ok(SessionStart {
@@ -468,30 +516,80 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		peer_implementation,
 		datagrams_unrouted,
 		direct,
+		synced,
 	})
 }
 
 /// The lite session driver: one poll function racing every protocol arm, in
 /// place of a task set of boxed futures.
 pub(crate) struct Driver {
-	/// Presenting our tokens, one AUTH stream each.
-	auth: Present,
-	/// Advertising our capabilities, or `None` once sent (or on a version with no
-	/// Setup Stream). Boxed, so the session keeps no room for it once sent.
-	setup: Option<Box<SendSetup>>,
-	/// Sending our single GOAWAY if the drain trigger fires, or `None` once done.
-	goaway: Option<SendGoaway>,
-	/// The legacy session stream (pre-lite-03). Only its *error* ends the race, so
-	/// the publisher and subscriber keep running while it sits idle. Boxed, so a
-	/// current version keeps no room for it.
-	session_stream: Option<Box<Stream<Transport, Version>>>,
+	auth: crate::auth::Link,
+	beside: Beside,
 	/// How the session ended, once it did: received streams drain, then this is the result.
 	ended: Option<Result<(), Error>>,
 	publisher: Publisher,
 	subscriber: SubscriberDriver,
-	/// For the terminal close: the machine's last act reports the outcome to
-	/// the peer through the transport.
-	session: Transport,
+	/// Skips auth, SETUP, GOAWAY and the legacy session stream while nothing they wait on
+	/// changed: most polls only move the publisher's streams.
+	pub(crate) control: Option<Box<Idle>>,
+	/// Skips the subscriber likewise.
+	pub(crate) receiving: Option<Box<Idle>>,
+}
+
+/// Who runs what a session says beside its broadcasts.
+enum Beside {
+	/// The session, on streams of its own.
+	Streams {
+		/// Presenting our tokens, one AUTH stream each. Boxed, so a session over a link keeps
+		/// no room for it.
+		auth: Box<Present>,
+		/// Advertising our capabilities, or `None` once sent (or on a version with no
+		/// Setup Stream). Boxed, so the session keeps no room for it once sent.
+		setup: Option<Box<SendSetup>>,
+		/// Sending our single GOAWAY if the drain trigger fires.
+		goaway: Drain,
+		/// The legacy session stream (pre-lite-03). Only its *error* ends the race, so
+		/// the publisher and subscriber keep running while it sits idle. Boxed, so a
+		/// current version keeps no room for it.
+		session_stream: Option<Box<Stream<Transport, Version>>>,
+	},
+	/// The link beneath it. Boxed, so a session with none keeps no room for it.
+	Link(Box<Bridge>),
+}
+
+impl Beside {
+	/// Ready only with the error that ends the session.
+	fn poll(&mut self, session: &Transport, waiter: &kio::Waiter) -> Poll<Error> {
+		let Self::Streams {
+			auth,
+			setup,
+			goaway,
+			session_stream,
+		} = self
+		else {
+			if let Self::Link(link) = self {
+				link.poll(waiter);
+			}
+			return Poll::Pending;
+		};
+		// Presenting tokens ends the session only when the peer breaks the protocol.
+		if let Poll::Ready(err) = auth.poll(session, waiter) {
+			return Poll::Ready(err);
+		}
+
+		// The send-side machines never end the session; completion just retires them.
+		if let Some(sending) = setup
+			&& sending.poll(waiter).is_ready()
+		{
+			*setup = None;
+		}
+		goaway.poll(session, auth, waiter);
+
+		match session_stream {
+			Some(stream) => poll_session_stream(stream, waiter),
+			None => Poll::Pending,
+		}
+	}
 }
 
 impl Driver {
@@ -511,7 +609,7 @@ impl Driver {
 		// A clean close, by dropping or draining here or by the peer, cuts off what is
 		// still arriving with the cancelled session either way.
 		self.subscriber.abort(match &res {
-			Err(err) if !self.session.closing().is_local() => err,
+			Err(err) if !self.publisher.session().closing().is_local() => err,
 			_ => &Error::Session(SessionError::Cancel),
 		});
 		Poll::Ready(res)
@@ -519,23 +617,25 @@ impl Driver {
 
 	/// Close the transport over the protocol's result `res`, which ends the session.
 	fn end(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+		// The machine's last act reports the outcome to the peer through the transport.
+		let session = self.publisher.session();
 		self.subscriber.close_direct();
-		self.auth.handle.close(match &res {
+		self.auth.close(match &res {
 			Ok(()) => Error::Stream(crate::StreamError::Cancel),
 			Err(err) => err.clone(),
 		});
 		match &res {
 			Err(err @ (Error::Transport(_) | Error::IdleTimeout)) => {
 				tracing::info!("session terminated");
-				self.session.abort(err, SessionError::Internal.to_code(), "");
+				session.abort(err, SessionError::Internal.to_code(), "");
 			}
 			Err(err) => {
-				if self.session.closing().is_local() {
+				if session.closing().is_local() {
 					tracing::info!("session closed");
 				} else {
 					tracing::warn!(%err, "session error");
 				}
-				self.session.abort(
+				session.abort(
 					err,
 					crate::lite::error::to_session_code(&SessionError::from(err)),
 					err.to_string().as_ref(),
@@ -543,7 +643,7 @@ impl Driver {
 			}
 			_ => {
 				tracing::info!("session closed");
-				self.session.abort(
+				session.abort(
 					&Error::Stream(crate::StreamError::Cancel),
 					SessionError::Cancel.to_code(),
 					"",
@@ -565,42 +665,25 @@ impl Driver {
 	}
 
 	fn poll_protocol(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		// Presenting tokens ends the session only when the peer breaks the protocol.
-		if let Poll::Ready(err) = self.auth.poll(waiter) {
-			return Poll::Ready(Err(err));
-		}
-
-		// The send-side machines never end the session; completion just retires them.
-		if let Some(setup) = &mut self.setup
-			&& setup.poll(waiter).is_ready()
-		{
-			self.setup = None;
-		}
-		if let Some(goaway) = &mut self.goaway
-			&& goaway.poll(waiter).is_ready()
-		{
-			self.goaway = None;
-		}
-
-		if let Some(stream) = &mut self.session_stream
-			&& let Poll::Ready(err) = poll_session_stream(stream, waiter)
-		{
+		// Everything the gated halves wait on wakes them, so neither gate is ever disarmed. Work
+		// one half's own arms hand each other settles within its read or wakes it again.
+		let control = Idle::poll(&mut self.control, waiter, |waiter| {
+			self.beside.poll(self.publisher.session(), waiter)
+		});
+		if let Poll::Ready(err) = control {
 			return Poll::Ready(Err(err));
 		}
 		if let Poll::Ready(res) = self.publisher.poll(waiter) {
 			return Poll::Ready(res);
 		}
-		if let Poll::Ready(res) = self.subscriber.poll(waiter) {
-			return Poll::Ready(res);
-		}
-		Poll::Pending
+		Idle::poll(&mut self.receiving, waiter, |waiter| self.subscriber.poll(waiter))
 	}
 }
 
 impl Drop for Driver {
 	fn drop(&mut self) {
 		// Dropped without finishing: release anything still waiting on a token.
-		self.auth.handle.close(Error::Stream(crate::StreamError::Cancel));
+		self.auth.close(Error::Stream(crate::StreamError::Cancel));
 	}
 }
 
@@ -608,7 +691,6 @@ impl Drop for Driver {
 struct Present {
 	stats: crate::stats::Session,
 	runtime: crate::clock::Deadlines,
-	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
 	tokens: kio::Tasks<PresentToken>,
@@ -622,7 +704,7 @@ struct Present {
 
 impl Present {
 	/// Resolve only when a token's peer broke the protocol.
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+	fn poll(&mut self, session: &Transport, waiter: &kio::Waiter) -> Poll<Error> {
 		if !self.started {
 			// Decided once, before any AUTH stream can be accepted: the app took the
 			// requests before running the driver, or the session answers itself.
@@ -633,7 +715,7 @@ impl Present {
 			self.tokens.push(PresentToken {
 				stats: self.stats.clone(),
 				runtime: self.runtime.clone(),
-				session: self.session.clone(),
+				session: session.clone(),
 				version: self.version,
 				handle: self.handle.clone(),
 				violation: self.violation.clone(),
@@ -807,11 +889,7 @@ impl PresentToken {
 							ready!(budget.poll_yield(waiter));
 						}
 						super::AuthReply::Error(refused) => {
-							// Session codes are u32 everywhere else, so a wider one is malformed.
-							let Ok(code) = u32::try_from(refused.code) else {
-								return self.violation();
-							};
-							let err = match crate::SessionError::from_code(code) {
+							let err = match crate::SessionError::from_code(refused.code) {
 								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
 								code => {
 									self.handle.refused(self.id, refused.undecided());
@@ -905,12 +983,46 @@ impl SendSetup {
 	}
 }
 
-/// Send our single GOAWAY when the drain trigger fires. The session supervisor
-/// enforces the deadline independently, including on versions with no GOAWAY message.
+/// Where our single GOAWAY stands. The session supervisor enforces the deadline
+/// independently, including on versions with no GOAWAY message.
+enum Drain {
+	/// Waiting for the drain trigger.
+	Idle(crate::goaway::Protocol),
+	/// Boxed, so a session that is not draining keeps no room for the stream.
+	Sending(Box<SendGoaway>),
+	Done,
+}
+
+impl Drain {
+	/// Send our GOAWAY once the drain trigger fires.
+	fn poll(&mut self, session: &Transport, auth: &Present, waiter: &kio::Waiter) {
+		if let Self::Idle(goaway) = self {
+			let Poll::Ready(payload) = goaway.poll_triggered(waiter) else {
+				return;
+			};
+			*self = match payload {
+				Some(payload) if auth.version.has_goaway() => Self::Sending(Box::new(SendGoaway::new(
+					session.clone(),
+					payload,
+					auth.version,
+					auth.stats.clone(),
+				))),
+				_ => Self::Done,
+			};
+		}
+		if let Self::Sending(goaway) = self
+			&& goaway.poll(waiter).is_ready()
+		{
+			*self = Self::Done;
+		}
+	}
+}
+
+/// Send our single GOAWAY, once the drain trigger fired.
 struct SendGoaway {
 	stats: crate::stats::Session,
 	version: Version,
-	goaway: crate::goaway::Protocol,
+	payload: crate::goaway::Goaway,
 	/// Opening a stream and watching the session close each need their own handle.
 	closed: Transport,
 	session: Transport,
@@ -920,16 +1032,11 @@ struct SendGoaway {
 
 #[kio::machine(self.state: SendGoawayState)]
 impl SendGoaway {
-	fn new(
-		session: Transport,
-		goaway: crate::goaway::Protocol,
-		version: Version,
-		stats: crate::stats::Session,
-	) -> Self {
+	fn new(session: Transport, payload: crate::goaway::Goaway, version: Version, stats: crate::stats::Session) -> Self {
 		Self {
 			stats,
 			version,
-			goaway,
+			payload,
 			closed: session.clone(),
 			session,
 			open: Default::default(),
@@ -943,13 +1050,6 @@ impl SendGoaway {
 			return Poll::Ready(());
 		}
 
-		let payload: crate::goaway::Goaway = match wait!(Trigger => self.goaway.poll_triggered(waiter)) {
-			Some(payload) => payload,
-			None => return Poll::Ready(()),
-		};
-		if !self.version.has_goaway() {
-			return Poll::Ready(());
-		}
 		let mut stream: Stream<Transport, Version> = match wait!(Open => Stream::poll_open(&self.session, &mut self.open, self.version, waiter))
 		{
 			Ok(stream) => stream,
@@ -960,7 +1060,7 @@ impl SendGoaway {
 		};
 		stream = stream.with_stats(&self.stats);
 		let msg = super::Goaway {
-			uri: std::borrow::Cow::Borrowed(payload.uri()),
+			uri: std::borrow::Cow::Borrowed(self.payload.uri()),
 		};
 		if let Err(err) = stream
 			.writer

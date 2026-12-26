@@ -1,7 +1,5 @@
 use crate::coding::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
 
-use num_enum::{IntoPrimitive, TryFromPrimitive};
-
 use super::Version;
 use crate::ietf::Param;
 
@@ -40,12 +38,31 @@ impl<'a> Decode<'a, Version> for ObjectExtensionsLength {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromPrimitive, IntoPrimitive)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GroupOrder {
 	Any = 0x0,
 	Ascending = 0x1,
 	Descending = 0x2,
+}
+
+impl TryFrom<u8> for GroupOrder {
+	type Error = DecodeError;
+
+	fn try_from(value: u8) -> Result<Self, Self::Error> {
+		Ok(match value {
+			0x0 => Self::Any,
+			0x1 => Self::Ascending,
+			0x2 => Self::Descending,
+			_ => return Err(DecodeError::InvalidValue),
+		})
+	}
+}
+
+impl From<GroupOrder> for u8 {
+	fn from(order: GroupOrder) -> Self {
+		order as u8
+	}
 }
 
 impl GroupOrder {
@@ -77,7 +94,7 @@ impl Encode<Version> for GroupOrder {
 
 impl<'a> Decode<'a, Version> for GroupOrder {
 	fn decode(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
-		Self::try_from(r.u8()?).map_err(|_| DecodeError::InvalidValue)
+		r.u8()?.try_into()
 	}
 }
 

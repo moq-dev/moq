@@ -7,6 +7,7 @@ import { Prefixes } from "@moq/net/prefix";
 import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCatch } from "zod/mini";
+import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniDiscriminatedUnion } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
@@ -76,11 +77,13 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	iat: ZodMiniOptional<ZodMiniInt>;
 	iss: ZodMiniOptional<ZodMiniUnknown>;
 	jti: ZodMiniOptional<ZodMiniString<string>>;
+	listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	nbf: ZodMiniOptional<ZodMiniInt>;
 	publish: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
 		path: ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>;
 		rate: ZodMiniNumber<number>;
 	}, $strict>]>>;
+	push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	put: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniString<string>, ZodMiniArray<ZodMiniString<string>>]>>;
 	root: ZodMiniOptional<ZodMiniString<string>>;
 	sub: ZodMiniOptional<ZodMiniUnknown>;
@@ -92,11 +95,13 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	expires?: number | undefined;
 	id?: string | undefined;
 	issued?: number | undefined;
+	listen?: string[] | undefined;
 	notBefore?: number | undefined;
 	publish?: string[] | undefined | {
 		path: string[];
 		rate: number;
 	};
+	push?: string[] | undefined;
 	root?: string | undefined;
 	subscribe?: string[] | undefined | {
 		path: string[];
@@ -108,11 +113,13 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	iat?: number | undefined;
 	iss?: unknown;
 	jti?: string | undefined;
+	listen?: string[] | undefined;
 	nbf?: number | undefined;
 	publish?: string[] | undefined | {
 		path: string[];
 		rate: number;
 	};
+	push?: string[] | undefined;
 	put?: string | string[] | undefined;
 	root?: string | undefined;
 	sub?: unknown;
@@ -124,11 +131,13 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	expires: ZodMiniOptional<ZodMiniInt>;
 	id: ZodMiniOptional<ZodMiniString<string>>;
 	issued: ZodMiniOptional<ZodMiniInt>;
+	listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	notBefore: ZodMiniOptional<ZodMiniInt>;
 	publish: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniString<string>>, ZodMiniObject<{
 		path: ZodMiniArray<ZodMiniString<string>>;
 		rate: ZodMiniNumber<number>;
 	}, $strict>]>>;
+	push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	root: ZodMiniDefault<ZodMiniString<string>>;
 	subscribe: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniString<string>>, ZodMiniObject<{
 		path: ZodMiniArray<ZodMiniString<string>>;
@@ -139,12 +148,16 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 export type Grant = infer<typeof GrantSchema>;
 
 export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
+	accept: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+	dial: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	expires: ZodMiniOptional<ZodMiniInt>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	link: ZodMiniOptional<ZodMiniEnum<{
 		peer: "peer";
 		upstream: "upstream";
 	}>>;
+	listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+	metadata: ZodMiniOptional<ZodMiniCustom<Record<string, string>, Record<string, string>>>;
 	mounts: ZodMiniOptional<ZodMiniRecord<ZodMiniString<string>, ZodMiniString<string>>>;
 	peer: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	publish: ZodMiniOptional<ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
@@ -160,6 +173,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 		path: string[];
 		rate?: number | undefined;
 	}>>>;
+	push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	revalidate: ZodMiniOptional<ZodMiniInt>;
 	root: ZodMiniOptional<ZodMiniString<string>>;
 	subscribe: ZodMiniOptional<ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
@@ -174,9 +188,13 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	}>>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
 }, $strict>, ZodMiniTransform<{
+	accept?: string[] | undefined;
+	dial?: string[] | undefined;
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;
+	listen?: string[] | undefined;
+	metadata?: Record<string, string> | undefined;
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
 	publish?: string[] | undefined | {
@@ -184,6 +202,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 		path: string[];
 		rate?: number | undefined;
 	};
+	push?: string[] | undefined;
 	revalidate?: number | undefined;
 	root?: string | undefined;
 	subscribe?: string[] | undefined | {
@@ -192,9 +211,13 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	};
 	tier?: string | undefined;
 }, {
+	accept?: string[] | undefined;
+	dial?: string[] | undefined;
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;
+	listen?: string[] | undefined;
+	metadata?: Record<string, string> | undefined;
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
 	publish?: string[] | undefined | {
@@ -202,6 +225,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 		path: string[];
 		rate?: number | undefined;
 	};
+	push?: string[] | undefined;
 	revalidate?: number | undefined;
 	root?: string | undefined;
 	subscribe?: string[] | undefined | {
@@ -251,31 +275,41 @@ export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	kty: ZodMiniLiteral<"oct">;
 	scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 		get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+		listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+		push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		root: ZodMiniDefault<ZodMiniString<string>>;
 		subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 	}, $strict>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, {
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}>>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
@@ -312,31 +346,41 @@ export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	qi: ZodMiniOptional<ZodMiniString<string>>;
 	scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 		get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+		listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+		push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		root: ZodMiniDefault<ZodMiniString<string>>;
 		subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 	}, $strict>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, {
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}>>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
@@ -369,31 +413,41 @@ export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	kty: ZodMiniLiteral<"EC">;
 	scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 		get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+		listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+		push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		root: ZodMiniDefault<ZodMiniString<string>>;
 		subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 	}, $strict>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, {
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}>>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
@@ -425,31 +479,41 @@ export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	kty: ZodMiniLiteral<"OKP">;
 	scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 		get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+		listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+		push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 		root: ZodMiniDefault<ZodMiniString<string>>;
 		subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 	}, $strict>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, {
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}>>, ZodMiniTransform<Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
 	}, "get" | "put">, Omit<{
 		get?: string[] | undefined;
+		listen?: string[] | undefined;
 		publish?: string[] | undefined;
+		push?: string[] | undefined;
 		put?: string[] | undefined;
 		root: string;
 		subscribe?: string[] | undefined;
@@ -493,31 +557,41 @@ export const KeySetSchema: ZodMiniObject<{
 		kty: ZodMiniLiteral<"oct">;
 		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			root: ZodMiniDefault<ZodMiniString<string>>;
 			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 		}, $strict>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, {
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}>>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
@@ -554,31 +628,41 @@ export const KeySetSchema: ZodMiniObject<{
 		qi: ZodMiniOptional<ZodMiniString<string>>;
 		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			root: ZodMiniDefault<ZodMiniString<string>>;
 			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 		}, $strict>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, {
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}>>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
@@ -611,31 +695,41 @@ export const KeySetSchema: ZodMiniObject<{
 		kty: ZodMiniLiteral<"EC">;
 		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			root: ZodMiniDefault<ZodMiniString<string>>;
 			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 		}, $strict>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, {
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}>>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
@@ -667,31 +761,41 @@ export const KeySetSchema: ZodMiniObject<{
 		kty: ZodMiniLiteral<"OKP">;
 		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 			root: ZodMiniDefault<ZodMiniString<string>>;
 			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 		}, $strict>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, {
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}>>, ZodMiniTransform<Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
 		}, "get" | "put">, Omit<{
 			get?: string[] | undefined;
+			listen?: string[] | undefined;
 			publish?: string[] | undefined;
+			push?: string[] | undefined;
 			put?: string[] | undefined;
 			root: string;
 			subscribe?: string[] | undefined;
@@ -714,10 +818,6 @@ export const OperationSchema: ZodMiniEnum<{
 	verify: "verify";
 }>;
 
-export namespace Path {
-	export function normalize(path: string): string;
-}
-
 export type Peer = infer<typeof PeerSchema>;
 
 export const PeerSchema: ZodMiniObject<{
@@ -730,7 +830,9 @@ export const PeerSchema: ZodMiniObject<{
 }, $strip>;
 
 export interface Permissions {
+	listen?: Prefixes;
 	publish: Prefixes;
+	push?: Prefixes;
 	subscribe: Prefixes;
 }
 
@@ -979,31 +1081,41 @@ export type Scope = output<typeof ScopeSchema>;
 
 export const ScopeSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+	listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
+	push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	root: ZodMiniDefault<ZodMiniString<string>>;
 	subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
 }, $strict>, ZodMiniTransform<Omit<{
 	get?: string[] | undefined;
+	listen?: string[] | undefined;
 	publish?: string[] | undefined;
+	push?: string[] | undefined;
 	put?: string[] | undefined;
 	root: string;
 	subscribe?: string[] | undefined;
 }, "get" | "put">, {
 	get?: string[] | undefined;
+	listen?: string[] | undefined;
 	publish?: string[] | undefined;
+	push?: string[] | undefined;
 	put?: string[] | undefined;
 	root: string;
 	subscribe?: string[] | undefined;
 }>>, ZodMiniTransform<Omit<{
 	get?: string[] | undefined;
+	listen?: string[] | undefined;
 	publish?: string[] | undefined;
+	push?: string[] | undefined;
 	put?: string[] | undefined;
 	root: string;
 	subscribe?: string[] | undefined;
 }, "get" | "put">, Omit<{
 	get?: string[] | undefined;
+	listen?: string[] | undefined;
 	publish?: string[] | undefined;
+	push?: string[] | undefined;
 	put?: string[] | undefined;
 	root: string;
 	subscribe?: string[] | undefined;

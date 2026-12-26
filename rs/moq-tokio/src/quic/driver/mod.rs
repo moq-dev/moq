@@ -86,7 +86,6 @@ pub(crate) enum ConnectionEvent {
 	Datagram(kuic::ConnectionEvent),
 	NewIdentifiers(kuic::ConnectionEvent),
 	/// The endpoint switched sockets
-	#[cfg(test)]
 	Rebind,
 }
 

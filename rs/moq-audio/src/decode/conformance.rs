@@ -108,26 +108,43 @@ const OXIDEAV: Errors = Errors {
 	rms: power(13),
 	peak: power(10),
 };
+/// oxideav-aac, an independent AAC implementation, as far from FFmpeg's AAC-LC as the
+/// platform decoders are.
+const OXIDEAV_AAC: Errors = Errors {
+	rms: power(9),
+	peak: power(6),
+};
+const OXIDEAV_HE: Errors = Errors {
+	rms: power(18),
+	peak: power(14),
+};
 
 /// Plain AAC-LC mono or stereo, which Media Foundation leaves to symphonia.
 const LC: &[(&str, Expect)] = &[
 	("symphonia", Expect::Matches(Bound::exact(SYMPHONIA))),
+	("oxideav-aac", Expect::Matches(Bound::exact(OXIDEAV_AAC))),
 	("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_AAC))),
 ];
-/// Multichannel AAC-LC, which only a platform decoder opens.
+/// Multichannel AAC-LC, which symphonia refuses.
 const SURROUND: &[(&str, Expect)] = &[
+	("oxideav-aac", Expect::Matches(Bound::exact(OXIDEAV_AAC))),
 	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_LC))),
 	("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_AAC))),
 ];
-/// HE-AAC signaled in its config, which only a platform decoder opens. AudioToolbox
-/// pads the 962 frames of SBR delay FFmpeg emits as warmup.
+/// HE-AAC signaled in its config, which symphonia refuses. AudioToolbox pads the 962
+/// frames of SBR delay FFmpeg emits as warmup.
 const HE: &[(&str, Expect)] = &[
+	("oxideav-aac", Expect::Matches(Bound::exact(OXIDEAV_HE))),
 	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_HE))),
 	("audiotoolbox", Expect::Matches(Bound::shifted(AUDIOTOOLBOX_HE, 962, 0))),
 ];
-/// HE-AAC signaled only in band: its config looks like stereo AAC-LC, so every
+/// HE-AAC signaled only in band: its config looks like plain AAC-LC, so every
 /// backend that takes it plays the core.
-const HE_IN_BAND: &[(&str, Expect)] = &[("symphonia", Expect::Core), ("audiotoolbox", Expect::Core)];
+const HE_IN_BAND: &[(&str, Expect)] = &[
+	("symphonia", Expect::Core),
+	("oxideav-aac", Expect::Core),
+	("audiotoolbox", Expect::Core),
+];
 /// AC-3 and E-AC-3, which AudioToolbox and oxideav open. Media Foundation's Dolby decoder
 /// is only probed, since Windows 11's offers passthrough alone.
 const DOLBY: &[(&str, Expect)] = &[
@@ -446,7 +463,7 @@ async fn packets(vector: &Vector) -> (hang::catalog::AudioConfig, Vec<bytes::Byt
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(1)),
+					min: None,
 					max: Some(Duration::from_secs(1)),
 				},
 			)]),

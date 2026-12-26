@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use moq_net::Timestamp;
 use ndk::media::media_codec::{
 	self, BufferInfo, DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodecDirection, OutputBuffer,
@@ -47,6 +47,7 @@ use ndk::media_error::MediaError;
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
+use crate::mediacodec::{Drained, Keyframe, STUCK, Stall, take_timestamp, with_parameter_sets};
 use crate::{Error, Frame, I420};
 
 pub(crate) const NAME: &str = "mediacodec";
@@ -109,15 +110,10 @@ const FLAG_KEY_FRAME: u32 = 1;
 const FLAG_CODEC_CONFIG: u32 = 2;
 const FLAG_END_OF_STREAM: u32 = 4;
 
-/// How long to wait for a free input buffer, with frames in flight, before
-/// dropping the frame. A codec that has not freed one within about a third of a
-/// frame interval at 30 fps is backed up behind its own output, and a live
-/// encoder that blocks instead builds latency it can never give back.
-const INPUT_TIMEOUT: Duration = Duration::from_millis(10);
-
-/// How long to wait for an input buffer with nothing in flight before calling
-/// the codec wedged: the same second a tail drain gives it.
-const IDLE_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long each wait for a free input buffer runs before output is collected
+/// again. A live capture skips to the newest frame after this encode returns,
+/// but output that readies while waiting can be delayed by up to this much.
+const INPUT_POLL: Duration = Duration::from_millis(10);
 
 /// Poll for finished output without waiting. [`MediaCodec::encode`] drains on
 /// both sides of every submission, so output that isn't ready yet is collected
@@ -127,10 +123,6 @@ const OUTPUT_TIMEOUT: Duration = Duration::ZERO;
 
 /// How long each round of a tail drain waits for the next access unit.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
-
-/// How many rounds a tail drain runs before giving up on an end-of-stream that
-/// never arrives, so a wedged codec fails the group rather than the process.
-const DRAIN_ROUNDS: u32 = 20;
 
 pub(crate) struct MediaCodec {
 	session: Session,
@@ -156,8 +148,7 @@ pub(crate) struct MediaCodec {
 	/// kinder to a consumer than the jump to zero the alternative would produce.
 	last_timestamp: Option<Timestamp>,
 	frame_index: i64,
-	/// Set while an IDR the caller asked for is owed, until a picture is accepted.
-	keyframe_pending: bool,
+	keyframe: Keyframe,
 	/// Access units the codec handed back and `receive` has not popped yet.
 	ready: VecDeque<Encoded>,
 	/// The quantizer bounds requested in `format`, for [`Applied`].
@@ -208,7 +199,7 @@ impl MediaCodec {
 				"a vendor's rate control may drop frames under CBR",
 			));
 		}
-		let format = encoder_format(config, mime(config.codec))?;
+		let format = encoder_format(config, mime(config.codec)?)?;
 		let codec = start(config.codec, &format)?;
 
 		tracing::info!(
@@ -229,7 +220,7 @@ impl MediaCodec {
 			pending: VecDeque::new(),
 			last_timestamp: None,
 			frame_index: 0,
-			keyframe_pending: false,
+			keyframe: Keyframe::Idle,
 			ready: VecDeque::new(),
 			qp: config.qp,
 		}))
@@ -246,47 +237,36 @@ impl MediaCodec {
 	}
 
 	/// Ask the codec to make the next picture an IDR.
-	fn request_keyframe(&self) -> Result<(), Error> {
+	fn request_keyframe(codec: &media_codec::MediaCodec) -> Result<(), Error> {
 		let mut params = MediaFormat::new();
 		params.set_i32(KEY_REQUEST_SYNC_FRAME, 0);
-		self.session
-			.codec()?
+		codec
 			.set_parameters(params)
 			.map_err(|e| codec_err("request a sync frame", e))
 	}
 
-	/// Write one frame into a free input buffer, dropping it if the codec is
-	/// backed up behind frames already in flight.
+	/// Collect output to free an input buffer rather than silently losing a frame.
 	fn submit(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-		if cut {
-			// Keep the request pending until a frame is actually accepted. A full
-			// codec queue drops this input, but the next submitted picture still has
-			// to open the group with an IDR.
-			self.keyframe_pending = true;
-			self.request_keyframe()?;
-		}
-
 		let i420 = frame.surface.to_i420()?;
 		let size = I420::len(crate::Size::new(self.width as u32, self.height as u32))?;
 		let sample_time = self.sample_time();
-
-		// With nothing in flight the codec owes no output, so a missing input buffer
-		// is not backpressure but a codec that has just started or flushed and not
-		// handed its buffers out yet, which can take longer than `INPUT_TIMEOUT` on a
-		// loaded device. Dropping the frame there would relieve nothing, and a lone
-		// frame followed by a flush would encode to nothing at all.
-		let idle = self.pending.is_empty();
-		let timeout = if idle { IDLE_INPUT_TIMEOUT } else { INPUT_TIMEOUT };
-
-		let codec = self.session.codec()?;
-		let submitted = match codec
-			.dequeue_input_buffer(timeout)
-			.map_err(|e| codec_err("dequeue an input buffer", e))?
-		{
-			DequeuedInputBufferResult::Buffer(mut buffer) => {
-				if let Err(err) = fill_nv12(buffer.buffer_mut(), &i420, self.width, self.height) {
-					// Handed back empty: a dequeued buffer the codec never gets back is
-					// one fewer for the rest of the stream.
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
+			let codec = self.session.codec()?;
+			if let DequeuedInputBufferResult::Buffer(mut buffer) = codec
+				.dequeue_input_buffer(INPUT_POLL)
+				.map_err(|e| codec_err("dequeue an input buffer", e))?
+			{
+				// Draining while waiting for this slot may have satisfied the cut.
+				let request = self.keyframe.request(cut, sample_time);
+				let filled = fill_nv12(buffer.buffer_mut(), &i420, self.width, self.height);
+				let prepared = if request.is_some() {
+					filled.and_then(|()| Self::request_keyframe(codec))
+				} else {
+					filled
+				};
+				if let Err(err) = prepared {
+					// Return the slot empty even if the sync request failed.
 					codec
 						.queue_input_buffer(buffer, 0, 0, sample_time as u64, 0)
 						.map_err(|e| codec_err("return an unused input buffer", e))?;
@@ -295,35 +275,29 @@ impl MediaCodec {
 				codec
 					.queue_input_buffer(buffer, 0, size, sample_time as u64, 0)
 					.map_err(|e| codec_err("queue an input buffer", e))?;
-				true
+				if let Some(request) = request {
+					self.keyframe = request;
+				}
+				self.pending.push_back((sample_time, frame.timestamp));
+				self.frame_index += 1;
+				return Ok(());
 			}
-			DequeuedInputBufferResult::TryAgainLater if idle => {
-				return Err(Error::codec(anyhow::anyhow!(
-					"MediaCodec handed out no input buffer within {IDLE_INPUT_TIMEOUT:?} with nothing in flight"
-				)));
-			}
-			// Every input buffer is still with the codec, which means it is behind
-			// on encoding rather than on anything we can hand it. Drop the frame:
-			// the drain around this call is what frees a buffer for the next one.
-			DequeuedInputBufferResult::TryAgainLater => false,
-		};
-
-		if !submitted {
-			tracing::debug!(encoder = NAME, "no input buffer available, dropping a frame");
-			return Ok(());
+			let drained = self.drain(OUTPUT_TIMEOUT)?;
+			stall.waited(INPUT_POLL, drained);
 		}
 
-		self.pending.push_back((sample_time, frame.timestamp));
-		self.frame_index += 1;
-		self.keyframe_pending = false;
-		Ok(())
+		Err(Error::codec(anyhow::anyhow!(
+			"MediaCodec is stuck: no input buffer or output in {STUCK:?} with {} frames in flight",
+			self.pending.len()
+		)))
 	}
 
 	/// Queue every access unit the codec has ready, waiting `timeout` on each
-	/// round. Returns whether it reported end of stream, which is the only thing
-	/// that says the tail is out rather than still coming.
-	fn drain(&mut self, timeout: Duration) -> Result<bool, Error> {
+	/// round. Only [`Drained::Ended`] says the tail is out rather than still
+	/// coming.
+	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
 		let codec = self.session.codec()?;
+		let mut drained = Drained::Nothing;
 		loop {
 			let taken = match codec
 				.dequeue_output_buffer(timeout)
@@ -339,22 +313,24 @@ impl MediaCodec {
 						.map_err(|e| codec_err("release an output buffer", e))?;
 					Some((info, unit))
 				}
-				DequeuedOutputBufferInfoResult::TryAgainLater => return Ok(false),
+				DequeuedOutputBufferInfoResult::TryAgainLater => return Ok(drained),
 				// A codec revising its output format or rotating its buffer set says
 				// nothing about the bitstream: the parameter sets arrive as a
 				// codec-config buffer either way.
 				DequeuedOutputBufferInfoResult::OutputFormatChanged
 				| DequeuedOutputBufferInfoResult::OutputBuffersChanged => None,
 			};
+			drained = Drained::Output;
 			let Some((info, unit)) = taken else { continue };
 
 			let flags = info.flags();
 			if flags & FLAG_CODEC_CONFIG != 0 {
 				self.parameter_sets = Some(unit);
 			} else if !unit.is_empty() {
-				let timestamp =
-					take_timestamp(&mut self.pending, &mut self.last_timestamp, info.presentation_time_us());
+				let sample_time = info.presentation_time_us();
+				let timestamp = take_timestamp(&mut self.pending, &mut self.last_timestamp, sample_time);
 				let keyframe = flags & FLAG_KEY_FRAME != 0;
+				self.keyframe.observe(sample_time, keyframe);
 				let payload = if keyframe {
 					with_parameter_sets(self.parameter_sets.as_ref(), self.kind, unit)
 				} else {
@@ -364,7 +340,7 @@ impl MediaCodec {
 			}
 
 			if flags & FLAG_END_OF_STREAM != 0 {
-				return Ok(true);
+				return Ok(Drained::Ended);
 			}
 		}
 	}
@@ -380,18 +356,20 @@ impl MediaCodec {
 	fn drain_tail(&mut self) -> Result<(), Error> {
 		self.signal_end_of_input()?;
 
-		for _ in 0..DRAIN_ROUNDS {
-			if self.drain(DRAIN_TIMEOUT)? {
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
+			let drained = self.drain(DRAIN_TIMEOUT)?;
+			if drained == Drained::Ended {
 				// Anything still outstanding was discarded by the codec rather than
 				// encoded, so it will never be paired with an output.
 				self.pending.clear();
 				return Ok(());
 			}
+			stall.waited(DRAIN_TIMEOUT, drained);
 		}
 
 		Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec did not reach end of stream within {:?}",
-			DRAIN_TIMEOUT * DRAIN_ROUNDS
+			"MediaCodec is stuck: no output or end of stream in {STUCK:?}"
 		)))
 	}
 
@@ -401,10 +379,11 @@ impl MediaCodec {
 	/// for a codec fed through a surface.
 	fn signal_end_of_input(&mut self) -> Result<(), Error> {
 		let sample_time = self.sample_time();
-		for _ in 0..DRAIN_ROUNDS {
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
 			let codec = self.session.codec()?;
 			let queued = match codec
-				.dequeue_input_buffer(INPUT_TIMEOUT)
+				.dequeue_input_buffer(INPUT_POLL)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				DequeuedInputBufferResult::Buffer(buffer) => {
@@ -420,11 +399,12 @@ impl MediaCodec {
 			}
 			// Every input buffer is still with the codec; collecting its output is
 			// what frees one.
-			self.drain(OUTPUT_TIMEOUT)?;
+			let drained = self.drain(OUTPUT_TIMEOUT)?;
+			stall.waited(INPUT_POLL, drained);
 		}
 
 		Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec never freed an input buffer for the end of stream"
+			"MediaCodec is stuck: no input buffer for the end of stream, or output, in {STUCK:?}"
 		)))
 	}
 }
@@ -444,7 +424,7 @@ impl Backend for MediaCodec {
 		// the input buffer asked for below isn't stuck behind an output nobody
 		// picked up.
 		self.drain(OUTPUT_TIMEOUT)?;
-		self.submit(frame, cut || self.keyframe_pending)?;
+		self.submit(frame, cut)?;
 		self.drain(OUTPUT_TIMEOUT)?;
 		Ok(())
 	}
@@ -469,6 +449,7 @@ impl Backend for MediaCodec {
 		// Whatever the codec still held goes with it, so none of it will be paired
 		// with an output.
 		self.pending.clear();
+		self.keyframe = Keyframe::Idle;
 		// Released either way, since end of input leaves it refusing more, a drain
 		// cut short included. A codec whose drain failed gets no successor.
 		self.session = match tail {
@@ -534,18 +515,19 @@ fn requested_floor(qp: Qp) -> Option<u8> {
 }
 
 /// The MIME type MediaCodec names `codec` by.
-fn mime(codec: Codec) -> &'static str {
+fn mime(codec: Codec) -> Result<&'static str, Error> {
 	// backend::open only routes codecs this backend advertises, so the match is
 	// exhaustive; a new Codec variant won't compile here until it's handled.
 	match codec {
-		Codec::H264 => MIME_H264,
-		Codec::H265 => MIME_H265,
+		Codec::H264 => Ok(MIME_H264),
+		Codec::H265 => Ok(MIME_H265),
+		Codec::Av1 => Err(super::refuse_codec(NAME, codec)),
 	}
 }
 
 /// Create, configure, and start the device's preferred encoder for `codec`.
 fn start(codec: Codec, format: &MediaFormat) -> Result<media_codec::MediaCodec, Error> {
-	let mime = mime(codec);
+	let mime = mime(codec)?;
 	let encoder = media_codec::MediaCodec::from_encoder_type(mime)
 		.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec encoder for {mime}")))?;
 	encoder
@@ -675,75 +657,6 @@ fn access_unit(buffer: &OutputBuffer<'_>, info: &BufferInfo) -> Bytes {
 	Bytes::copy_from_slice(&bytes[start..end])
 }
 
-/// The timestamp of the frame an output belongs to, found by the sample time the
-/// codec echoed back and removed from `pending`.
-///
-/// Falls back to the oldest frame still outstanding when the sample time matches
-/// nothing: the encoder emits access units in the order it was fed (low latency,
-/// no reordering), so oldest-first is the right pairing, and dropping the packet
-/// or stamping it with the wrong frame would both be worse.
-fn take_timestamp(
-	pending: &mut VecDeque<(i64, Timestamp)>,
-	last: &mut Option<Timestamp>,
-	sample_time: i64,
-) -> Timestamp {
-	// `remove` rather than `pop_front`: without reordering these coincide, but a
-	// codec that did reorder would otherwise pair every later packet wrongly.
-	let matched = match pending.iter().position(|(fed, _)| *fed == sample_time) {
-		Some(index) => pending.remove(index),
-		None => {
-			let oldest = pending.pop_front();
-			if oldest.is_some() {
-				tracing::debug!(sample_time, "encoder output did not match a fed sample time");
-			}
-			oldest
-		}
-	};
-
-	match matched {
-		Some((_, timestamp)) => {
-			*last = Some(timestamp);
-			timestamp
-		}
-		// Nothing outstanding: the codec produced more access units than it was fed
-		// frames, which shouldn't happen. Repeat the last frame's time so the
-		// stream keeps flowing in order rather than jumping backwards.
-		None => {
-			tracing::warn!("encoder produced output with no frame outstanding");
-			last.unwrap_or(Timestamp::ZERO)
-		}
-	}
-}
-
-/// A keyframe with the parameter sets in front of it, so a subscriber joining
-/// there can decode without having seen the codec-config buffer.
-///
-/// Left alone when the codec already prepended them itself, which some devices
-/// do whether or not they were asked.
-fn with_parameter_sets(sets: Option<&Bytes>, codec: Codec, unit: Bytes) -> Bytes {
-	let Some(sets) = sets else { return unit };
-	if opens_with_parameter_set(&unit, codec) {
-		return unit;
-	}
-	let mut out = BytesMut::with_capacity(sets.len() + unit.len());
-	out.put_slice(sets);
-	out.put_slice(&unit);
-	out.freeze()
-}
-
-/// Whether an Annex-B access unit opens with a parameter set: an H.264 SPS
-/// (type 7), or an H.265 VPS or SPS (types 32 and 33).
-fn opens_with_parameter_set(unit: &[u8], codec: Codec) -> bool {
-	let header = match unit {
-		[0, 0, 0, 1, header, ..] | [0, 0, 1, header, ..] => *header,
-		_ => return false,
-	};
-	match codec {
-		Codec::H265 => matches!((header >> 1) & 0x3f, 32 | 33),
-		_ => header & 0x1f == 7,
-	}
-}
-
 /// Wrap an NDK media error, naming the call that produced it.
 fn codec_err(what: &str, error: MediaError) -> Error {
 	Error::codec(anyhow::anyhow!("failed to {what} on the MediaCodec encoder: {error}"))
@@ -754,86 +667,4 @@ fn clamp_i32(value: u64) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const SPS: &[u8] = &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e];
-	const IDR: &[u8] = &[0, 0, 0, 1, 0x65, 0x88, 0x84];
-
-	fn timestamp(micros: u64) -> Timestamp {
-		Timestamp::from_micros(micros).unwrap()
-	}
-
-	#[test]
-	fn a_keyframe_without_parameter_sets_gets_them() {
-		let sets = Bytes::from_static(SPS);
-		let unit = Bytes::from_static(IDR);
-		let out = with_parameter_sets(Some(&sets), Codec::H264, unit);
-		assert_eq!(&out[..SPS.len()], SPS);
-		assert_eq!(&out[SPS.len()..], IDR);
-	}
-
-	#[test]
-	fn a_keyframe_that_already_carries_them_is_left_alone() {
-		let sets = Bytes::from_static(SPS);
-		let mut unit = Vec::from(SPS);
-		unit.extend_from_slice(IDR);
-		let unit = Bytes::from(unit);
-
-		let out = with_parameter_sets(Some(&sets), Codec::H264, unit.clone());
-		assert_eq!(out, unit);
-	}
-
-	#[test]
-	fn h265_parameter_sets_are_recognized_by_their_own_header() {
-		// A two-byte H.265 header: VPS is type 32, an IDR_W_RADL slice type 19.
-		let vps = [0, 0, 0, 1, 0x40, 0x01];
-		let idr = [0, 0, 0, 1, 0x26, 0x01];
-		assert!(opens_with_parameter_set(&vps, Codec::H265));
-		assert!(!opens_with_parameter_set(&idr, Codec::H265));
-	}
-
-	#[test]
-	fn output_is_paired_with_the_frame_it_was_encoded_from() {
-		let mut pending = VecDeque::from(vec![(0, timestamp(1_000)), (33_333, timestamp(34_333))]);
-		let mut last = None;
-
-		// The codec is a frame behind, so the first output carries the first
-		// frame's sample time while the second frame is already in.
-		assert_eq!(take_timestamp(&mut pending, &mut last, 0), timestamp(1_000));
-		assert_eq!(take_timestamp(&mut pending, &mut last, 33_333), timestamp(34_333));
-		assert!(pending.is_empty());
-	}
-
-	#[test]
-	fn an_unmatched_sample_time_falls_back_to_the_oldest_frame() {
-		let mut pending = VecDeque::from(vec![(0, timestamp(1_000))]);
-		let mut last = None;
-		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
-
-		// Nothing outstanding: repeat rather than jump back to zero.
-		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
-	}
-
-	/// The format asks for exactly the bounds the config sets, a floor of 0
-	/// under a ceiling alone, and none when it sets none, so the codec keeps
-	/// its own.
-	#[test]
-	fn the_qp_bounds_reach_the_format() {
-		for qp in [
-			Qp::default(),
-			Qp::default().with_min(24),
-			Qp::default().with_max(34),
-			Qp::default().with_min(24).with_max(34),
-		] {
-			let config = Config {
-				qp,
-				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-			};
-			let format = encoder_format(&config, MIME_H264).unwrap();
-			let floor = qp.min.or(qp.max.map(|_| 0));
-			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), floor.map(i32::from), "{qp:?}");
-			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
-		}
-	}
-}
+mod test;

@@ -11,9 +11,8 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support::{self, worker};
+use crate::support::{self, dial_config, socket, worker};
 
-use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -127,14 +126,12 @@ fn a_steered_group_serves_a_shared_port() {
 	// accepted is the steering assertion (see the module docs).
 	let mut client_worker = client_worker;
 	let handle = client_worker.handle();
-	let dial = quic::client::Config::new(support::client_tls(&[ALPN]));
+	let dial = dial_config(ALPN);
 
 	client_worker
 		.block_on(async {
 			for _ in 0..DIALS {
-				let socket = handle
-					.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-					.expect("client socket");
+				let socket = socket(&handle);
 				let conn = quic::client::connect(socket, &dial, addr, "localhost")
 					.await
 					.expect("connect");

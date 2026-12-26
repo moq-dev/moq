@@ -52,8 +52,17 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 			Err(Failure::Local(err)) => return Err(err),
 		}
 
+		// A stop ends the pull cleanly rather than redialing.
+		if target.ingest.stop.is_stopped() {
+			return Ok(());
+		}
 		tracing::info!(%url, ?backoff, "RTSP reconnecting");
-		kio::clock::sleep(backoff).await;
+		if crate::moq::until_stopped(&target.ingest.stop, kio::clock::sleep(backoff))
+			.await
+			.is_none()
+		{
+			return Ok(());
+		}
 		backoff = (backoff * 2).min(BACKOFF_MAX);
 	}
 }
@@ -78,8 +87,10 @@ impl std::fmt::Display for Failure {
 /// `published` then.
 async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut bool) -> Result<moq_rtsp::End, Failure> {
 	// Each run is a new route under a fresh identity, so a redial replaces the last run.
-	let route = target
-		.origin
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (target.ingest.live_edges).map(|limit| target.origin.clone().with_live_edges(Some(limit)));
+	let origin = limited.as_ref().unwrap_or(&target.origin);
+	let route = origin
 		.route(&target.name, moq_net::origin::RouteOptions::hidden())
 		.context("failed to create broadcast")
 		.map_err(Failure::Local)?;
@@ -97,24 +108,58 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 		route.announce().context("failed to announce broadcast")?;
 		tracing::info!(name = %target.name, identity = %route.identity(), "publishing RTSP broadcast");
 		*published = true;
-		std::future::pending::<anyhow::Result<moq_rtsp::End>>().await
+		std::future::pending::<anyhow::Result<()>>().await
 	};
 
-	let end = tokio::select! {
-		end = client.pull(route.broadcast(), &catalog) => end.map_err(Failure::Session),
-		err = announce => err.map_err(Failure::Local),
+	enum Selected {
+		Pull(Result<(moq_rtsp::End, moq_rtsp::Finished), Failure>),
+		Announce(Result<(), Failure>),
+		Stop(Result<(), Failure>),
+	}
+
+	// Keep the pull's catalog clone separate so the catalog can finish while a stopped pull is
+	// still pinned. Dropping that pull then finishes its tracks against the finished catalog.
+	let pull_catalog = catalog.clone();
+	let selected = {
+		let mut pull = std::pin::pin!(client.pull_finished(route.broadcast(), &pull_catalog));
+		tokio::select! {
+			end = &mut pull => Selected::Pull(end.map_err(Failure::Session)),
+			err = announce => Selected::Announce(err.map_err(Failure::Local)),
+			() = target.ingest.stop.stopped() => {
+				Selected::Stop(catalog.finish().map_err(|err| Failure::Local(err.into())))
+			},
+		}
 	};
+	drop(pull_catalog);
 	// Closed at once even after a clean end: the pull redials and publishes the next run under a
 	// new identity, so a run's end is not the content's, and a retained run's finished catalog
 	// would tell readers to stop if the next run dropped.
-	let finished = match &end {
-		Ok(_) => catalog.finish(),
-		Err(_) => {
+	let end = match selected {
+		Selected::Pull(Ok((end, _finished))) => {
+			let finished = catalog.finish();
+			drop(_finished);
+			route.broadcast().close();
+			finished.map_err(|err| Failure::Local(err.into()))?;
+			end
+		}
+		Selected::Pull(Err(err)) | Selected::Announce(Err(err)) => {
 			drop(catalog);
-			Ok(())
+			route.broadcast().close();
+			return Err(err);
+		}
+		Selected::Announce(Ok(())) => {
+			drop(catalog);
+			route.broadcast().close();
+			return Err(Failure::Local(anyhow::anyhow!("RTSP announce completed unexpectedly")));
+		}
+		Selected::Stop(result) => {
+			result?;
+			route.broadcast().close();
+			return Ok(moq_rtsp::End::Closed);
 		}
 	};
-	route.broadcast().close();
-	finished.map_err(|err| Failure::Local(err.into()))?;
-	end
+	Ok(end)
 }
+
+#[cfg(test)]
+mod test;

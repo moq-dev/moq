@@ -281,6 +281,6 @@ async fn download(conn: &Connection, urls: &[url::Url]) -> anyhow::Result<()> {
 		}
 		anyhow::Ok(())
 	});
-	futures::future::try_join_all(fetches).await?;
+	futures_util::future::try_join_all(fetches).await?;
 	Ok(())
 }

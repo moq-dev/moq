@@ -62,6 +62,14 @@ impl Export {
 		}
 	}
 
+	/// Wait until the export has drained what it had and awaits the broadcast's return.
+	async fn following(&mut self) {
+		kio::clock::timeout(TIMEOUT, self.settled.take().expect("one interruption per export"))
+			.await
+			.expect("export never drained into its follow")
+			.expect("export stopped before following");
+	}
+
 	/// Wait for the verdict and drain both pipes before inspecting their contents.
 	async fn wait(mut self) -> (std::process::ExitStatus, String) {
 		let status = match kio::clock::timeout(TIMEOUT, self.child.wait()).await {
@@ -114,21 +122,15 @@ async fn relay() -> Relay {
 
 const LITE_07: &str = "moq-lite-07";
 
+/// A killed publisher sends no close, so the relay keeps its route until the QUIC idle timeout:
+/// a short one, as a redundant ingest would run, keeps that outage to seconds.
+const SHORT_IDLE: [&str; 4] = ["--quic-idle-timeout", "2s", "--quic-ping-interval", "500ms"];
+
 fn moq(relay: &Relay, args: &[&str]) -> tokio::process::Command {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	command
 		.args(["--connect", &relay.url, "--connect-tls-insecure", "--broadcast", "demo"])
-		.args(args)
-		.kill_on_drop(true);
+		.args(args);
 	command
 }
 
@@ -264,7 +266,7 @@ fn import_with(relay: &Relay, global: &[&str]) -> (Child, JoinHandle<ChildStdin>
 
 /// [`import_with`] in `format`.
 fn import_as(relay: &Relay, global: &[&str], format: Format) -> (Child, JoinHandle<ChildStdin>) {
-	let mut child = moq(relay, global)
+	let mut child = moq(relay, &[&SHORT_IDLE, global].concat())
 		// A finished import lingers; keep that short so the publisher exits promptly.
 		.args(["import", "--max-age", "1s", "--linger", "1s", format.name])
 		.stdin(Stdio::piped())
@@ -285,17 +287,20 @@ fn feed(mut stdin: ChildStdin, format: Format) -> JoinHandle<ChildStdin> {
 	})
 }
 
-/// End the publisher the way an operator does, which drops the broadcast unfinished.
-async fn interrupt(mut child: Child, stdin: ChildStdin) {
-	let pid = child.id().expect("running").to_string();
-	let status = std::process::Command::new("kill")
-		.args(["-INT", &pid])
-		.status()
-		.expect("kill");
-	assert!(status.success());
-	// Keep stdin open until signal-driven shutdown exits. EOF would instead finish
-	// the broadcast cleanly and hide the interrupted-publication property.
-	assert!(wait(&mut child).await.success());
+/// Kill the publisher, which drops the broadcast unfinished once the relay times its session
+/// out. A SIGINT or SIGTERM would finish the broadcast cleanly instead, as would closing stdin,
+/// so it stays open until the process is gone.
+async fn crash(mut child: Child, stdin: ChildStdin) {
+	child.kill().await.expect("kill the publisher");
+	drop(stdin);
+}
+
+/// Fail the publisher at once on corrupt fMP4 input, which drops the broadcast unfinished
+/// without waiting for the relay to time its session out.
+async fn corrupt(mut child: Child, mut stdin: ChildStdin) {
+	// A box shorter than its own header.
+	stdin.write_all(b"\0\0\0\x04free").await.expect("write stdin");
+	assert_eq!(wait(&mut child).await.code(), Some(1), "corrupt input fails the import");
 	drop(stdin);
 }
 
@@ -352,14 +357,15 @@ async fn a_clean_finish_exits_zero_once_the_follow_expires() {
 #[ignore = "real-time process test: just rs cli-export"]
 async fn a_drop_exits_one_once_the_follow_expires() {
 	let relay = relay().await;
-	let mut export = export(&relay, "1s");
+	let mut export = export(&relay, "3s");
 
 	let (publisher, feeding) = import(&relay);
 	let stdin = feeding.await.unwrap();
 	export.output_past(0).await;
-	// The follow can't start before the interrupt.
-	let interrupted = Instant::now();
-	interrupt(publisher, stdin).await;
+	crash(publisher, stdin).await;
+	export.following().await;
+	// Stamped after the follow started, so the bound below leaves slack for a late wakeup.
+	let following = Instant::now();
 
 	let (status, errors) = export.wait().await;
 	assert_eq!(
@@ -368,7 +374,7 @@ async fn a_drop_exits_one_once_the_follow_expires() {
 		"a drop exits 1, got {status}; exporter stderr: {errors}"
 	);
 	assert!(
-		interrupted.elapsed() >= Duration::from_millis(900),
+		following.elapsed() >= Duration::from_millis(900),
 		"the export waited out its follow rather than failing on the drop; exporter stderr: {errors}"
 	);
 }
@@ -425,17 +431,14 @@ fn unflagged(ts: &[u8]) -> Vec<u16> {
 		.collect()
 }
 
-/// Run `publisher` until it was interrupted, then mark the end of its output once the paced
+/// Run `publisher` until it crashed, then mark the end of its output once the paced
 /// tail has drained.
-async fn interrupted(export: &mut Export, publisher: (Child, JoinHandle<ChildStdin>)) -> usize {
+async fn crashed(export: &mut Export, publisher: (Child, JoinHandle<ChildStdin>)) -> usize {
 	let (publisher, feeding) = publisher;
 	let stdin = feeding.await.unwrap();
 	export.output_past(0).await;
-	interrupt(publisher, stdin).await;
-	kio::clock::timeout(TIMEOUT, export.settled.take().expect("one interruption per export"))
-		.await
-		.expect("export never drained into its follow")
-		.expect("export stopped before following");
+	crash(publisher, stdin).await;
+	export.following().await;
 	let (fence, drained) = tokio::sync::oneshot::channel();
 	export.fence.send(fence).expect("stdout reader is still running");
 	let len = kio::clock::timeout(TIMEOUT, drained)
@@ -454,7 +457,7 @@ async fn a_restarted_publisher_exits_one_without_stitch() {
 	let relay = relay().await;
 	let mut export = export_with(&relay, &[], &["--follow", "20s"]);
 	let output = export.output.clone();
-	let mark = interrupted(&mut export, import(&relay)).await;
+	let mark = crashed(&mut export, import(&relay)).await;
 
 	let (mut publisher, feeding) = import(&relay);
 	let started = Instant::now();
@@ -488,7 +491,7 @@ async fn a_restarted_publisher_is_a_program_switch_with_stitch() {
 	let relay = relay().await;
 	let mut export = export_with(&relay, &[], &["--follow", "4s", "--stitch"]);
 	let output = export.output.clone();
-	let mark = interrupted(&mut export, import(&relay)).await;
+	let mark = crashed(&mut export, import(&relay)).await;
 
 	let (mut publisher, feeding) = import(&relay);
 	let stdin = feeding.await.unwrap();
@@ -787,12 +790,22 @@ async fn import_announced(relay: &Relay, format: Format) -> (Child, JoinHandle<C
 }
 
 /// A route change alone never ends a non-TS export, which cannot mark a break, but the old
-/// route dying does: its tracks end with an error rather than cleanly. The old publisher is
-/// interrupted as soon as the replacement has announced, so the relay is usually still
-/// holding the replacement's restart.
+/// route dying does: its tracks end with an error rather than cleanly.
 #[tokio::test]
 #[ignore = "real-time process test: just rs cli-export"]
 async fn a_replaced_publisher_dying_fails_an_fmp4_export() {
+	replaced_fmp4(crash).await;
+}
+
+/// The same for one failing on its input as soon as the replacement has announced, so the relay
+/// is usually still holding the replacement's restart.
+#[tokio::test]
+#[ignore = "real-time process test: just rs cli-export"]
+async fn a_replaced_publisher_failing_fails_an_fmp4_export() {
+	replaced_fmp4(corrupt).await;
+}
+
+async fn replaced_fmp4(end: impl AsyncFnOnce(Child, ChildStdin)) {
 	let relay = relay().await;
 	let mut export = export_as(&relay, &[], FMP4, &[]);
 	let (old, feeding) = import_as(&relay, &[], FMP4);
@@ -800,7 +813,7 @@ async fn a_replaced_publisher_dying_fails_an_fmp4_export() {
 	let old_stdin = feeding.await.unwrap();
 
 	let (mut new, replacing) = import_announced(&relay, FMP4).await;
-	interrupt(old, old_stdin).await;
+	end(old, old_stdin).await;
 
 	let (status, errors) = export.wait().await;
 	assert!(
@@ -869,19 +882,9 @@ fn redundant_feed() -> (tokio::sync::mpsc::UnboundedSender<ChildStdin>, JoinHand
 	(add, task)
 }
 
-/// Start an importer of the live source on lite-07, with `flags` for `import ts`. A killed
-/// importer sends no close, so the relay keeps its route until the QUIC idle timeout: a short
-/// one, as a redundant ingest would run, keeps that outage to seconds.
+/// Start an importer of the live source on lite-07, with `flags` for `import ts`.
 fn redundant_import(relay: &Relay, feed: &tokio::sync::mpsc::UnboundedSender<ChildStdin>, flags: &[&str]) -> Child {
-	let global = [
-		"--connect-version",
-		LITE_07,
-		"--quic-idle-timeout",
-		"2s",
-		"--quic-ping-interval",
-		"500ms",
-	];
-	let mut child = moq(relay, &global)
+	let mut child = moq(relay, &[&SHORT_IDLE[..], &["--connect-version", LITE_07]].concat())
 		.args(["import", "--max-age", "10s", "--linger", "10s", "ts"])
 		.args(flags)
 		.stdin(Stdio::piped())
@@ -1127,21 +1130,11 @@ async fn a_silent_publisher_yields_to_a_live_one_with_cluster_standby() {
 	// A publisher that starts after the exports, announced for exactly the path, is the newest
 	// route at every node, so it takes the path from the first: this one, until its source freezes.
 	// Started before the exports instead, it would reach each in either order.
-	let mut silent = moq(
-		&relay,
-		&[
-			"--connect-version",
-			LITE_07,
-			"--quic-idle-timeout",
-			"2s",
-			"--quic-ping-interval",
-			"500ms",
-		],
-	)
-	.args(["import", "--max-age", "10s", "--linger", "10s", "ts"])
-	.stdin(Stdio::piped())
-	.spawn()
-	.expect("spawn the importer that stalls");
+	let mut silent = moq(&relay, &[&SHORT_IDLE[..], &["--connect-version", LITE_07]].concat())
+		.args(["import", "--max-age", "10s", "--linger", "10s", "ts"])
+		.stdin(Stdio::piped())
+		.spawn()
+		.expect("spawn the importer that stalls");
 	let (stall, stalling) = tokio::sync::oneshot::channel();
 	let held = stalling_feed(silent.stdin.take().unwrap(), stalling);
 	let second = next_identity(&mut announced).await;
@@ -1275,12 +1268,7 @@ async fn repair_refuses_a_locked_recording() {
 
 /// Run `moq repair mp4` on the file.
 async fn moq_repair(path: &std::path::Path) -> std::process::Output {
-	let output = super::moq()
-		.env_remove("KIO_DENY_HOST_TIMERS")
-		.env_remove("KIO_DENY_HOST_WALL")
-		.args(["repair", "mp4"])
-		.arg(path)
-		.output();
+	let output = super::moq().args(["repair", "mp4"]).arg(path).output();
 	kio::clock::timeout(TIMEOUT, output)
 		.await
 		.expect("repair never exited")

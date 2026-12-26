@@ -94,7 +94,7 @@ mod tests {
 
 	#[kio::test]
 	async fn admission_closes_at_its_last_drop() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		use std::time::Duration;
 
 		let admission = Admission::default();

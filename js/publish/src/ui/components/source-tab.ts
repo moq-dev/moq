@@ -9,13 +9,9 @@ import { sourceOptions } from "./center.ts";
 type SourceValue = SourceType | undefined;
 
 function select(publish: MoqPublish, id: SourceValue) {
-	if (id === undefined) {
-		publish.source = undefined;
-		publish.muted = true;
-		publish.visible = "never";
-		return;
-	}
 	publish.source = id;
+	// Without a source there is nothing to publish, so Off leaves the toggles as they were.
+	if (id === undefined) return;
 	publish.visible = "always";
 	publish.muted = id === "screen";
 }

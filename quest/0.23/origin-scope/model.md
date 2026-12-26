@@ -1,10 +1,10 @@
-# [L] Dynamic revocable origin::Scope in moq-net model
+# [L] Dynamic revocable origin::Scope in moq-net and @moq/net model
 
 ## Goal
 
-Generalize `origin::Producer::scope` and `origin::Consumer::scope` in place to accept either static `Prefixes` (zero watch overhead) or a live, RAII-revocable `origin::Scope` controller whose narrowing, widening, explicit revocation, and drop semantics propagate across origin announcements/routes and cascade into every handed-out `broadcast::Consumer`, `track::Consumer`/`Subscriber`/fetch, `group::Consumer`, `datagram::Consumer`, and `meta::Consumer` (and symmetrically retract/re-attach published routes and abort in-flight published tracks on `origin::Producer`).
+Generalize `origin::Producer::scope` and `origin::Consumer::scope` in place (in both `rs/moq-net` and `js/net` per `AGENTS.md` Cross-Package Sync) to accept either static `Prefixes` (zero watch overhead) or a live, revocable `origin::Scope` / `Origin.Scope` controller whose narrowing, widening, explicit revocation, and drop/close semantics propagate across origin announcements/routes and cascade into every handed-out `broadcast::Consumer`, `track::Consumer`/`Subscriber`/fetch, `group::Consumer`, `datagram::Consumer`, and `meta::Consumer` (and symmetrically retract/re-attach published routes and abort in-flight published tracks on `origin::Producer`).
 
-Non-goals: adding standalone `broadcast::Consumer::revocable()`, moving wire token negotiation into the model, refactoring `Session` / `moq-relay` auth (handled in [session](/quest/0.23/origin-scope/session.md)), updating hand-written `js/net` (retired in `0.23` by [retire-js-protocol-port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md)), or exposing `moq-ffi` bindings.
+Non-goals: adding standalone `broadcast::Consumer::revocable()`, moving wire token negotiation into the model, refactoring `Session` / `moq-relay` / `AuthSession` auth (handled in [session](/quest/0.23/origin-scope/session.md)), or exposing `moq-ffi` bindings.
 
 ## Plan
 
@@ -14,7 +14,11 @@ Settled decisions (2026-12-19, maintainer, `/quest-plan` on [moq-dev/moq#12557](
 - ✅ Expose a single cloneable `origin::Scope` controller (`Scope::new(prefixes)`, `Scope::all()`, `.set(prefixes)`, `.revoke(err)`) backed by a `kio::Producer` channel, and accept static `&Prefixes` / `Prefixes` (zero-overhead static variant) or `&origin::Scope` (minting an internal read-only `kio::Consumer` watch so the caller retains RAII ownership) via a sealed conversion trait into `scope(root, scope)` (rejected: split public `scope::Producer` / `scope::Consumer` types).
 - ✅ Dropping the last clone of a dynamic `origin::Scope` controller revokes access with `Error::Stream(StreamError::Unauthorized)` (RAII, matching `Route`, `Credential`, and `broadcast::Producer`), whereas static `&Prefixes` has no controller and never closes (rejected: drop freezes current prefixes).
 - ✅ Apply dynamic scoping symmetrically to both `origin::Consumer` and `origin::Producer` (rejected: `origin::Consumer` only).
-- ✅ Rust-only in `0.23`; defer `moq-ffi` until a binding caller needs it (rejected: hand-written `js/net` parity or upfront `moq-ffi` bindings).
+- ✅ Defer `moq-ffi` until a binding caller needs it (rejected: upfront `moq-ffi` bindings).
+
+Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782), superseding the 2026-12-19 Rust-only carve-out): ✅ retire `quest/0.23/rust2-wasm/`, keep `js/net` hand-written until a measured `rattle2` replacement exists, and restore `js/net` cross-package parity here (rejected: replacing all JS protocol packages with `snek js` now; deferring changes until `rattle2`'s WasmGC spike reports).
+
+Note 2026-12-24 (maintainer, `/quest-plan` API & boundary redesign audit): [origin-view-and-listing-options-spike](/quest/0.23/origin-view-and-listing-options-spike.md) spikes collapsing `scope`, `scope_exact`, `exclude`, `exclude_hidden`, `mount`, and `mount_exact` into a declarative `origin::View` (`view(View)`) while keeping `scope(root, scope)` as a one-line shorthand; whichever lands second should keep dynamic `&origin::Scope` accepted by both `origin::View` and `scope(root, scope)`.
 
 Implementation guidance:
 
@@ -23,7 +27,7 @@ Implementation guidance:
    - Provide `Scope::new(prefixes: Prefixes)`, `Scope::all()`, `Scope::set(&self, prefixes: Prefixes)` (no-op once revoked), `Scope::revoke(&self, err: Error)` (terminal; first error wins), and `Scope::prefixes(&self)` / `is_revoked(&self)`. Dropping the last `Scope` closes the `kio::Producer`, which readers observe as `Error::Stream(StreamError::Unauthorized)`.
    - Generalize `origin::Producer::scope(&self, root, scope)` and `origin::Consumer::scope(&self, root, scope)` to accept `&Prefixes`, `Prefixes`, or `&origin::Scope`.
    - Static empty prefixes still fail with `StreamError::Unauthorized`; a dynamic `Scope::new(Prefixes::new())` succeeds (starting with no permitted paths so callers can widen it later with `.set(...)`, e.g. when in-band `AUTH` grants arrive).
-   - Composing nested dynamic and static scopes (`scope`, `scope_exact` from [origin-exact-scope-mount](/quest/0.22.x/origin-exact-scope-mount.md), `exclude`, `exclude_hidden`, `mount`, `mount_exact`) must remain strictly monotonic: every effective check intersects the parent chain and never escalates above an ancestor's prefixes, exclusions, or revocation.
+   - Composing nested dynamic and static scopes (`scope`, `scope_exact`, `exclude`, `exclude_hidden`, `mount`, `mount_exact`) must remain strictly monotonic: every effective check intersects the parent chain and never escalates above an ancestor's prefixes, exclusions, or revocation.
    - Note that a `with_unlisted` handler needing per-selection revocation can obtain its `broadcast::Consumer` from a per-selection dynamically-scoped `origin::Consumer` and revoke/drop that `Scope`, covering single-reader revocation on a shared path without adding a separate `broadcast::Consumer::revocable()` API.
 
 2. **Consumer-side cascading revocation (`broadcast`, `track`, `group`, `datagram`, `meta`)**:
@@ -41,16 +45,23 @@ Implementation guidance:
    - When `Scope::revoke(err)` fires or the last `Scope` drops: retract all routes and end the handle permanently.
    - Expose an internal `pub(crate)` watch helper on `origin::Producer` / `origin::Consumer` so `Session`'s `DefaultGrant` (in [session](/quest/0.23/origin-scope/session.md)) can observe effective allowed prefixes as they change.
 
-4. **Verification**:
-   - Unit tests in `rs/moq-net/src/model/origin/tests.rs` covering: static `&Prefixes` zero-change behavior, dynamic narrow/widen/re-announce, explicit `revoke(err)`, RAII drop revocation, two independently scoped `origin::Consumer`s on the same path where revoking one leaves the other untouched, `Unlisted` backed by a dynamically-scoped `origin::Consumer`, demand release on revocation, producer route withhold/re-attach/abort, and monotonic composition with nested `scope`/`scope_exact`/`mount`/`exclude`.
+4. **JavaScript mirror (`js/net/src/origin.ts`, `broadcast.ts`, `track.ts`, `group.ts`, `datagram.ts`, `meta.ts`, `js/net/api/index.api.md`)**:
+   - Mirror `Origin.Scope` (`new Origin.Scope(prefixes)`, `Origin.Scope.all()`, `.set(prefixes)`, `.revoke(err)`, `.close()` for explicit disposal) and generalize `Origin.Producer.scope(root, scope)` and `Origin.Consumer.scope(root, scope)` to accept static `Path.Prefixes` or a dynamic `Origin.Scope`.
+   - Cascade narrowing and revocation monotonically through `Origin.Consumer` announcements/routes, `Broadcast.Consumer`, `Track.Consumer`/`Subscriber`/`Ordered`/fetches, `Group.Consumer`, `Datagram.Consumer`, and `Meta.Consumer`, and symmetrically withhold/re-attach routes and abort in-flight published tracks on `Origin.Producer`.
+   - Update `js/net/api/index.api.md` and add Bun unit tests in `js/net/src/origin.test.ts` covering static/dynamic scoping, monotonic composition, narrowing/widening/re-announce, explicit revocation, and demand release.
+
+5. **Verification**:
+   - Unit tests in `rs/moq-net/src/model/origin/tests.rs` and `js/net/src/origin.test.ts` covering: static `&Prefixes` zero-change behavior, dynamic narrow/widen/re-announce, explicit `revoke(err)`, RAII drop / explicit close revocation, two independently scoped `origin::Consumer`s on the same path where revoking one leaves the other untouched, `Unlisted` backed by a dynamically-scoped `origin::Consumer`, demand release on revocation, producer route withhold/re-attach/abort, and monotonic composition with nested `scope`/`scope_exact`/`mount`/`exclude`.
    - Add a second independent verification: a seeded/property state-machine test stepping random sequences of `set`, `revoke`, `drop`, `route`, `request`, `subscribe`, and `fetch` across nested scopes and asserting monotonic access, prompt demand release, and no resurrection of revoked handles.
    - Run a hot-path read benchmark comparing static (`None`) vs dynamic scope on `group::Consumer` / `track::Subscriber` to confirm `None` adds no measurable regression and dynamic is bounded to a cheap check.
+   - Run `just check` across Rust and JS.
 
-Public API: breaking in `moq-net` (`origin::Scope` added; `origin::Producer::scope` and `origin::Consumer::scope` generalized in place). Wire: none.
+Public API: breaking in `moq-net` and `@moq/net` (`origin::Scope` / `Origin.Scope` added; `origin::Producer::scope` and `origin::Consumer::scope` generalized in place in both Rust and JS). Wire: none.
 
 ## Related
 
 - [moq-dev/moq#12557](https://github.com/moq-dev/moq/issues/12557) - closed by [session](/quest/0.23/origin-scope/session.md) once model scoping and session/relay unification both land
-- [Add local exact-path mount_exact and scope_exact on moq-net Origin](/quest/0.22.x/origin-exact-scope-mount.md) - compose `scope_exact` and `mount_exact` monotonically with dynamic `origin::Scope`
+- [moq-dev/moq#11250](https://github.com/moq-dev/moq/issues/11250) - compose `scope_exact` and `mount_exact` monotonically with dynamic `origin::Scope`
 - [Unify Session and moq-relay live auth onto dynamic origin::Scope](/quest/0.23/origin-scope/session.md) - wires `Session` and `moq-relay` onto this primitive
 - [Require an origin to create broadcasts](/quest/0.23/origin-scope/broadcast-origin.md) - companion `0.23` cleanup making `origin` the sole broadcast owner
+- [Spike: Collapse origin scope/mount methods into origin::View, move listing options off origin::Consumer, and name RouteMeta](/quest/0.23/origin-view-and-listing-options-spike.md) - spikes `origin::View` alongside `scope(root, scope)`

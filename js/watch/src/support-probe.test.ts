@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Effect } from "@moq/signals";
@@ -10,6 +10,7 @@ function first(candidates: Record<string, unknown>): string | undefined {
 }
 
 test("a supported rendition named __proto__ is published as its own ID", async () => {
+	onTestFinished(new Manual().install().close);
 	const probe = new SupportProbe<{ codec: string }>("video", { accepted: async (c) => c.codec, key: (c) => c.codec });
 	const effect = new Effect();
 	// JSON.parse keeps `__proto__` as an own key, as the catalog parser does.
@@ -67,6 +68,7 @@ test("bounds outstanding probes and reports unsupported only after the last verd
 });
 
 test("metadata updates reuse pending checks and publish the latest catalog", async () => {
+	onTestFinished(new Manual().install().close);
 	const verdict = Promise.withResolvers<string>();
 	let calls = 0;
 	const probe = new SupportProbe<{ codec: string; jitter: number }>("video", {
@@ -171,6 +173,7 @@ test("a worker timeout holds startup and only a final rejection reports unsuppor
 test.each([true, false])(
 	"dispatch and menu work scale linearly for immediate answers (supported: %s)",
 	async (supported) => {
+		onTestFinished(new Manual().install().close);
 		const effect = new Effect();
 		const size = 1000;
 		const calls: string[] = [];

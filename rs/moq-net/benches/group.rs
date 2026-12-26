@@ -45,6 +45,10 @@
 //! tracks and overlapping groups, to expose encoder allocation on the update path.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench group`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::{
 	fmt,
@@ -58,7 +62,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::{Timestamp, broadcast, frame, frame::Frame, group, track};
 use swole::bench;
 

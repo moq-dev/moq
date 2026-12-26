@@ -1,56 +1,53 @@
 import * as Catalog from "@moq/hang/catalog";
 import { u53 } from "@moq/hang/catalog";
+import * as Cmaf from "@moq/hang/cmaf";
 import type * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
 import { base64ToBytes } from "./base64.ts";
 
-const DEFAULT_SAMPLE_RATE = 48000;
-const DEFAULT_NUMBER_OF_CHANNELS = 2;
+const MAX_U32 = 0xffff_ffff;
 
-function bytesToHex(bytes: Uint8Array): string {
-	let hex = "";
-	for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
-	return hex;
-}
-
-interface ContainerInfo {
-	container: Catalog.Container;
-	description?: string;
-	// The decoded initData: the codec config itself, except under CMAF.
-	init?: Uint8Array;
-}
+// The codecs that make a track with an unrecognized role text.
+const TEXT_CODECS = ["vtt", "ttml", "utf8", "transcript", "cea608"];
 
 // `packaging` declares how the bytes are framed, not an optional capability, so every value maps to
-// its own container and an unrecognized one drops the rendition. Reading LOC's property block as
-// legacy's VarInt prefix is exactly what a permissive fallback caused.
-function toContainer(track: Msf.Track): ContainerInfo | undefined {
-	let initBytes: Uint8Array | undefined;
-	try {
-		initBytes = track.initData ? base64ToBytes(track.initData) : undefined;
-	} catch {
-		initBytes = undefined;
-	}
-
-	const description = initBytes ? bytesToHex(initBytes) : undefined;
-
+// its own container and an unrecognized one to none. Reading LOC's property block as legacy's VarInt
+// prefix is exactly what a permissive fallback caused.
+function toContainer(track: Msf.Track): Catalog.Container | undefined {
 	switch (track.packaging) {
 		case "cmaf":
-			// Unusable without its init segment, so a missing or malformed one drops the rendition rather
-			// than falling back to a different framing. hang's CMAF path reads the codec metadata from
-			// that segment, so there is no separate description to surface.
-			if (!track.initData || !initBytes) return undefined;
-			return { container: { kind: "cmaf", init: track.initData }, description: undefined };
+			// Unusable without its init segment, so a missing one is a publisher bug to surface.
+			if (track.initData === undefined) throw new Error(`MSF cmaf track ${track.name} missing initData`);
+			return { kind: "cmaf", init: track.initData };
 		case "loc":
-			return { container: { kind: "loc" }, description, init: initBytes };
 		case "legacy":
-			return { container: { kind: "legacy" }, description, init: initBytes };
 		case "raw":
-			return { container: { kind: "raw" }, description, init: initBytes };
 		case "cts":
-			return { container: { kind: "cts" }, description, init: initBytes };
+			return { kind: track.packaging };
 		default:
 			return undefined;
 	}
+}
+
+// The init segment under CMAF, else the codec config itself.
+function decodeInit(track: Msf.Track): Uint8Array | undefined {
+	if (track.initData === undefined) return undefined;
+	try {
+		return base64ToBytes(track.initData);
+	} catch (cause) {
+		throw new Error(`MSF track ${track.name} has malformed initData`, { cause });
+	}
+}
+
+// An unknown codec is kept for the player to skip, but a known one's string must parse.
+function toCodec(
+	track: Msf.Track,
+	schema: typeof Catalog.VideoConfigSchema.shape.codec | typeof Catalog.AudioConfigSchema.shape.codec,
+): string {
+	if (track.codec === undefined) throw new Error(`MSF ${track.role} track ${track.name} missing codec`);
+	if (!schema.safeParse(track.codec).success)
+		throw new Error(`MSF ${track.role} track ${track.name} has malformed codec ${track.codec}`);
+	return track.codec;
 }
 
 // Hang stores delay as whole milliseconds rounded up, and zero means the rendition is not behind.
@@ -74,82 +71,173 @@ function frameRate(value: number): number | undefined {
 	return value;
 }
 
-// A dimension, rate, or channel count hang reads as a whole number of at least one.
+// A dimension, rate, or channel count hang reads as a whole number of at least one, in 32 bits.
 function positive(field: string, value: number): ReturnType<typeof u53> {
-	if (!(value > 0)) throw new Error(`MSF ${field} must be positive: ${value}`);
+	if (!(value > 0 && value <= MAX_U32)) throw new Error(`MSF ${field} must be positive and 32-bit: ${value}`);
 	return u53(value);
 }
 
-function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
-	if (!track.codec) return undefined;
+// The decoder config of a CMAF video track's init segment, as moq-mux reads it: from the first sample
+// entry of the declared codec, whatever track holds it. VP8 has none.
+function cmafDescription(track: Msf.Track, codec: string, init: Uint8Array): string | undefined {
+	const type = codec === "vp8" ? "vp08" : /^(avc1|avc3|hvc1|hev1|av01|vp09)\./.exec(codec)?.[1];
+	const entry = Cmaf.decodeSampleEntries(init).find((entry) => entry.type === type);
+	if (!entry) throw new Error(`MSF video track ${track.name} has no ${codec} in its init segment`);
+	return entry.config && type !== "vp08" ? Catalog.Hex.fromBytes(entry.config) : undefined;
+}
 
-	const info = toContainer(track);
-	if (!info) return undefined;
-	const { container, description } = info;
+function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
+	const container = toContainer(track);
+	if (!container) return undefined;
+	const codec = toCodec(track, Catalog.VideoConfigSchema.shape.codec);
+	const init = decodeInit(track);
+	let description: string | undefined;
+	if (init)
+		description = container.kind === "cmaf" ? cmafDescription(track, codec, init) : Catalog.Hex.fromBytes(init);
 	return {
-		codec: track.codec,
+		codec,
 		container,
 		description,
-		codedWidth: track.width != null ? positive("width", track.width) : undefined,
-		codedHeight: track.height != null ? positive("height", track.height) : undefined,
-		framerate: track.framerate != null ? frameRate(track.framerate) : undefined,
-		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
-		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
-		delay: track.delay != null ? delayMillis(track.delay) : undefined,
+		codedWidth: track.width !== undefined ? positive("width", track.width) : undefined,
+		codedHeight: track.height !== undefined ? positive("height", track.height) : undefined,
+		framerate: track.framerate !== undefined ? frameRate(track.framerate) : undefined,
+		bitrate: track.bitrate !== undefined ? u53(track.bitrate) : undefined,
+		jitter: track.jitter !== undefined ? jitterMillis(track.jitter) : undefined,
+		delay: track.delay !== undefined ? delayMillis(track.delay) : undefined,
 	};
 }
 
-// What an AAC AudioSpecificConfig or Opus OpusHead in `init` decodes to, as moq-mux derives it.
-// Undefined for another codec or a config that doesn't parse.
-function codecAudio(
-	codec: string,
-	init: Uint8Array | undefined,
-): { sampleRate: number; numberOfChannels: number } | undefined {
-	if (!init) return undefined;
-	if (Catalog.Aac.objectType(codec) !== undefined) return Catalog.Aac.parseConfig(init);
+type AudioParams = { sampleRate: number; numberOfChannels: number };
+
+const OPUS_HEAD = new TextEncoder().encode("OpusHead");
+
+// The output channels of an RFC 7845 OpusHead, held to the rules of moq-mux's `opus::Config`.
+// Undefined for a malformed one, trailing bytes included.
+function opusHeadChannels(head: Uint8Array): number | undefined {
+	if (head.length < 19 || !OPUS_HEAD.every((byte, i) => head[i] === byte)) return undefined;
+	// The upper four bits are the major version.
+	if (head[8] > 15) return undefined;
+	const channels = head[9];
+	const family = head[18];
+	if (family === 0) return head.length === 19 && (channels === 1 || channels === 2) ? channels : undefined;
+
+	// Family 3 has a demixing matrix where the others have a mapping table.
+	if (family === 3 || channels === 0 || head.length !== 21 + channels) return undefined;
+	if (family === 1 && channels > 8) return undefined;
+	// Ambisonics of first order and up.
+	if (family === 2 && (channels < 4 || !Number.isInteger(Math.sqrt(channels)))) return undefined;
+	const streams = head[19];
+	const coupled = head[20];
+	const decoded = streams + coupled;
+	if (streams === 0 || coupled > streams || decoded > 255) return undefined;
+	// 255 is silence.
+	return head.subarray(21).every((index) => index === 255 || index < decoded) ? channels : undefined;
+}
+
+const FLAC_MARKER = new TextEncoder().encode("fLaC");
+
+// What a FLAC header's STREAMINFO (RFC 9639 §8.2) decodes to, or undefined for a malformed one.
+function flacParams(header: Uint8Array): AudioParams | undefined {
+	// The marker, a metadata block header, and the 34-byte STREAMINFO. Later blocks are left unread.
+	if (header.length < 42 || !FLAC_MARKER.every((byte, i) => header[i] === byte)) return undefined;
+	if ((header[4] & 0x7f) !== 0) return undefined;
+	return {
+		sampleRate: (header[18] << 12) | (header[19] << 4) | (header[20] >> 4),
+		numberOfChannels: ((header[20] >> 1) & 0x7) + 1,
+	};
+}
+
+// What the codec config in `init` decodes to, as moq-mux derives it. Undefined for another codec or a
+// config that doesn't parse.
+function codecParams(codec: string, init: Uint8Array): AudioParams | undefined {
+	if (codec.startsWith("mp4a.40.")) return Catalog.Aac.parseConfig(init);
+	if (codec === "flac") return flacParams(init);
 	if (codec !== "opus") return undefined;
-	try {
-		// Opus decodes at 48 kHz, whatever rate the OpusHead says the source had.
-		const numberOfChannels = Catalog.Opus.channelCount(init);
-		return numberOfChannels > 0 ? { sampleRate: Catalog.Opus.DEFAULT_SAMPLE_RATE, numberOfChannels } : undefined;
-	} catch {
-		return undefined;
-	}
+	const numberOfChannels = opusHeadChannels(init);
+	// Opus decodes at 48 kHz, whatever rate the OpusHead says the source had.
+	return numberOfChannels ? { sampleRate: Catalog.Opus.DEFAULT_SAMPLE_RATE, numberOfChannels } : undefined;
+}
+
+// What the first AAC or Opus sample entry of an init segment decodes to, as moq-mux derives it.
+function cmafParams(init: Uint8Array): AudioParams | undefined {
+	const entry = Cmaf.decodeSampleEntries(init).find(({ type }) => type === "mp4a" || type === "Opus");
+	if (!entry?.config) return undefined;
+	if (entry.type === "mp4a") return Catalog.Aac.parseConfig(entry.config);
+	return { sampleRate: Catalog.Opus.DEFAULT_SAMPLE_RATE, numberOfChannels: Catalog.Opus.channelCount(entry.config) };
 }
 
 function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
-	if (!track.codec) return undefined;
+	const container = toContainer(track);
+	if (!container) return undefined;
+	const codec = toCodec(track, Catalog.AudioConfigSchema.shape.codec);
+	const init = decodeInit(track);
 
-	const info = toContainer(track);
-	if (!info) return undefined;
-	const { container, description, init } = info;
-
-	// Only a decimal count (with an optional `+`, as Rust's u32 parse takes) is a channel count;
-	// anything else is read from the codec config.
-	const channels =
-		track.channelConfig !== undefined && /^\+?\d+$/.test(track.channelConfig)
-			? positive("channelConfig", Number(track.channelConfig))
-			: undefined;
-	// MSF leaves samplerate and channelConfig optional, so read what's missing from the codec config
-	// before guessing: raw, cts, and legacy time each packet from the rate. A CMAF init stays unread
-	// here, since its parser loads lazily and its fragments carry their own sample durations.
-	const derived = track.samplerate == null || channels === undefined ? codecAudio(track.codec, init) : undefined;
+	// Only a 32-bit decimal count (with an optional `+`, as Rust's u32 parse takes) is a channel
+	// count; anything else is read from the codec config.
+	let sampleRate = track.samplerate;
+	let numberOfChannels = /^\+?\d+$/.test(track.channelConfig ?? "") ? Number(track.channelConfig) : undefined;
+	if (numberOfChannels !== undefined && numberOfChannels > MAX_U32) numberOfChannels = undefined;
+	// MSF leaves both optional, so read what's missing from the codec config. A guess would play at the
+	// wrong speed: raw, cts, and legacy time each packet from the rate.
+	if (sampleRate === undefined || numberOfChannels === undefined) {
+		const derived = init && (container.kind === "cmaf" ? cmafParams(init) : codecParams(codec, init));
+		if (!derived)
+			throw new Error(
+				`MSF audio track ${track.name} has no samplerate and channelConfig, nor initData giving them`,
+			);
+		sampleRate ??= derived.sampleRate;
+		numberOfChannels ??= derived.numberOfChannels;
+	}
 	return {
-		codec: track.codec,
+		codec,
 		container,
-		description,
+		description: init && container.kind !== "cmaf" ? Catalog.Hex.fromBytes(init) : undefined,
 		lang: track.lang,
-		sampleRate: positive("samplerate", track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
-		numberOfChannels: positive(
-			"channelConfig",
-			channels ?? derived?.numberOfChannels ?? DEFAULT_NUMBER_OF_CHANNELS,
-		),
-		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
+		sampleRate: positive("samplerate", sampleRate),
+		numberOfChannels: positive("channelConfig", numberOfChannels),
+		bitrate: track.bitrate !== undefined ? u53(track.bitrate) : undefined,
 		// MSF cannot advertise decoder warmup, so derive Opus's seek pre-roll.
-		warmup: track.codec === "opus" ? u53(Catalog.Opus.WARMUP) : undefined,
-		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
-		delay: track.delay != null ? delayMillis(track.delay) : undefined,
+		warmup: codec === "opus" ? u53(Catalog.Opus.WARMUP) : undefined,
+		jitter: track.jitter !== undefined ? jitterMillis(track.jitter) : undefined,
+		delay: track.delay !== undefined ? delayMillis(track.delay) : undefined,
 	};
+}
+
+// Whether a role is text: a caption or subtitle, or one MSF doesn't define whose codec is.
+function isText({ role, codec }: Msf.Track): boolean {
+	if (role === "caption" || role === "subtitle") return true;
+	if (role === undefined || role === "audiodescription" || role === "signlanguage") return false;
+	return codec !== undefined && TEXT_CODECS.includes(codec);
+}
+
+function toTextConfig(track: Msf.Track): Catalog.TextConfig {
+	// Packaging hang cannot carry, such as `eventtimeline`, stays listed as an unknown container that
+	// a player skips. It may name its payload with `eventType` rather than a codec.
+	const container = toContainer(track) ?? { kind: "unknown", raw: { kind: track.packaging } };
+	const format = track.codec ?? (container.kind === "unknown" ? track.packaging : undefined);
+	if (format === undefined) throw new Error(`MSF text track ${track.name} missing codec`);
+	// Checked here since hang carries the init segment as is.
+	if (container.kind === "cmaf") decodeInit(track);
+	return {
+		format,
+		role: track.role ?? "subtitle",
+		lang: track.lang,
+		label: track.label,
+		container,
+		jitter: track.jitter !== undefined ? jitterMillis(track.jitter) : undefined,
+		delay: track.delay !== undefined ? delayMillis(track.delay) : undefined,
+	};
+}
+
+// The join interval the audio and video tracks' `maxGroupDuration`s promise: the longest, once there
+// is one and every one is positive.
+function joinInterval(groups: (number | undefined)[]): ReturnType<typeof u53> | undefined {
+	let longest = 0;
+	for (const group of groups) {
+		if (!group) return undefined;
+		longest = Math.max(longest, group);
+	}
+	return longest > 0 ? u53(Math.ceil(longest)) : undefined;
 }
 
 // A publisher may repeat the full catalog namespace when the subscriber sees only its tail.
@@ -163,33 +251,46 @@ function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
 }
 
 /**
- * Convert an MSF catalog to a hang catalog, as the player reads it.
+ * Convert an MSF catalog to a hang catalog, as the player reads it and as `moq-mux` does.
  *
  * A track's `role` picks its kind: `video` and `audio` are renditions, and `caption`, `subtitle`,
  * or any other role with a text codec (`vtt`, `ttml`, `utf8`, `transcript`, `cea608`) is text, except `audiodescription`
- * and `signlanguage`. A track without a role, an `audiodescription` track, and a timeline are
- * dropped, as is a track whose packaging is unusable. A later track with a repeated name removes
- * the earlier one, whatever its namespace or role, even when the later track is itself dropped.
+ * and `signlanguage`. Any other track is dropped, as is audio or video whose packaging hang has no
+ * container for, such as a timeline. Text with such packaging is kept under an unknown container,
+ * which a player skips. A later track with a repeated name removes the earlier one, whatever its
+ * namespace or role, even when the later track is itself dropped.
+ *
+ * An audio track's missing `samplerate` or `channelConfig` is read from its `initData`, and a CMAF
+ * video track's decoder config from its init segment. `sync.interval` is the longest
+ * `maxGroupDuration` of the audio and video tracks, once every one declares a positive one.
  *
  * @param msf - The MSF catalog.
  * @param base - The catalog's own broadcast path; required when a track names a `namespace`,
  * so a track in another broadcast can be referenced relative to it.
- * @throws If a track's `namespace` cannot be referenced from the catalog, a text track has no codec,
- * a numeric field is negative or fractional where hang takes a whole number (jitter and delay
- * round up first), or a dimension, sample rate, or channel count is not positive, or a frame rate is negative.
+ * @throws If any track is malformed, refusing the whole catalog: a `namespace` that cannot be
+ * referenced from the catalog, a missing or malformed codec, `initData` that is not padded base64, a
+ * CMAF track without `initData` or whose init segment lacks its codec, audio whose sample rate or
+ * channel count is neither declared nor in its `initData`, a numeric field that is negative or
+ * fractional where hang takes a whole number (jitter and delay round up first), a dimension, sample
+ * rate, or channel count that is not positive, or a negative frame rate.
  */
 export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 	// Track names are untrusted keys; a null prototype keeps `__proto__` an ordinary rendition.
 	const videoRenditions: Record<string, Catalog.VideoConfig> = Object.create(null);
 	const audioRenditions: Record<string, Catalog.AudioConfig> = Object.create(null);
 	const textRenditions: Record<string, Catalog.TextConfig> = Object.create(null);
+	// Each listed audio and video track's `maxGroupDuration`, for the join interval.
+	const groups = new Map<string, number | undefined>();
 
 	for (const track of msf.tracks) {
+		// A multiplex carries the other tracks rather than being one.
+		if (track.packaging === "mpeg2ts") continue;
 		// The track name is the rendition ID, so a later track with the name replaces the earlier
 		// one, whatever namespace or role either has.
 		delete videoRenditions[track.name];
 		delete audioRenditions[track.name];
 		delete textRenditions[track.name];
+		groups.delete(track.name);
 		let broadcast: Path.Relative | undefined;
 		if (track.namespace !== undefined) {
 			if (base === undefined)
@@ -209,32 +310,16 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 		}
 		if (track.role === "video") {
 			const config = toVideoConfig(track);
-			if (config) videoRenditions[track.name] = { ...config, broadcast };
+			if (!config) continue;
+			videoRenditions[track.name] = { ...config, broadcast };
+			groups.set(track.name, track.maxGroupDuration);
 		} else if (track.role === "audio") {
 			const config = toAudioConfig(track);
-			if (config) audioRenditions[track.name] = { ...config, broadcast };
-		} else if (
-			track.role === "caption" ||
-			track.role === "subtitle" ||
-			(track.role &&
-				track.role !== "audiodescription" &&
-				track.role !== "signlanguage" &&
-				["vtt", "ttml", "utf8", "transcript", "cea608"].includes(track.codec ?? ""))
-		) {
-			const info = toContainer(track);
-			// A player selects usable renditions; an optional unsupported track cannot invalidate A/V.
-			if (!info) continue;
-			if (!track.codec) throw new Error(`MSF text track ${track.name} missing codec`);
-			textRenditions[track.name] = {
-				broadcast,
-				format: track.codec,
-				role: track.role,
-				lang: track.lang,
-				label: track.label,
-				container: info.container,
-				jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
-				delay: track.delay != null ? delayMillis(track.delay) : undefined,
-			};
+			if (!config) continue;
+			audioRenditions[track.name] = { ...config, broadcast };
+			groups.set(track.name, track.maxGroupDuration);
+		} else if (isText(track)) {
+			textRenditions[track.name] = { ...toTextConfig(track), broadcast };
 		}
 	}
 
@@ -250,5 +335,8 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 
 	if (Object.keys(textRenditions).length > 0) root.text = { renditions: textRenditions };
 
-	return root;
+	const interval = joinInterval([...groups.values()]);
+	if (interval !== undefined) root.sync = { interval };
+
+	return Catalog.checkRenditions(root);
 }

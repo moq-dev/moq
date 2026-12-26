@@ -17,7 +17,7 @@ const build = await Bun.build({
 	minify: true,
 });
 if (!build.success) throw new AggregateError(build.logs, "ring benchmark failed to bundle");
-const files = new Map(
+const files = new Map<string, string>(
 	await Promise.all(build.outputs.map(async (file) => [`/${basename(file.path)}`, await file.text()] as const)),
 );
 const server = Bun.serve({

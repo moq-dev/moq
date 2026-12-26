@@ -1,6 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { Detector } from "./clicks.ts";
 import { band, detect, dropout, faded, noise, RATE, tone } from "./signal.test-util.ts";
+
+/** The shape of the replays' synthetic syllable that once read as buzz: three harmonics, 150 to 187 Hz, swelling. */
+function glide(): Float32Array {
+	let phase = 0;
+	return new Float32Array(RATE).map((_, i) => {
+		phase += (2 * Math.PI * Math.min(187, 150 + (37 * i) / 1024)) / RATE;
+		const level = 0.03 + 0.2 * Math.sin((Math.PI * i) / RATE) ** 2;
+		return level * (Math.sin(phase) + 0.5 * Math.sin(2 * phase) + 0.25 * Math.sin(3 * phase));
+	});
+}
 
 describe("clean controls", () => {
 	test.each([
@@ -9,6 +20,8 @@ describe("clean controls", () => {
 		["a 440 Hz tone", tone(10, 440)],
 		["a 6 kHz tone", tone(10, 6000, 0.3)],
 		["chords under drums", band(16)],
+		["a tone at half the fold's rate", tone(10, 187.5)],
+		["a voice gliding onto 187 Hz", glide()],
 	])("%s has no click or buzz", (_, signal) => {
 		const detector = detect(signal);
 		expect(detector.clickEvents).toEqual([]);
@@ -96,7 +109,7 @@ test.each(["speech", "music"])("the %s clip has no click or buzz", (clip) => {
 		"-v",
 		"error",
 		"-i",
-		new URL(`../../../clips/${clip}.opus`, import.meta.url).pathname,
+		fileURLToPath(new URL(`../../../clips/${clip}.opus`, import.meta.url)),
 		"-ar",
 		String(RATE),
 		"-f",

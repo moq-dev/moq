@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.11"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
@@ -52,19 +52,25 @@ capture = [
 # building for an older floor can leave it out.
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
-# feature because they are one dependency stack (cudarc + kodecs-nvenc, plus a
-# libloading probe for the driver libs) and one code path: NVDEC hands NVENC a
-# CUDA frame to encode in place, so splitting them saves no build and costs the
-# zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
-# this on still links GPU-less and starts driverless, falling back to the next
-# encoder or decoder.
+# feature because they are one dependency stack (cudarc + kodecs-nvenc) and one
+# code path: NVDEC hands NVENC a CUDA frame to encode in place, so splitting them
+# saves no build and costs the zero-copy transcode path. Everything is dlopen'd at
+# runtime, so a build with this on still links GPU-less and starts driverless,
+# falling back to the next encoder or decoder.
 nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
-# Vulkan Video encoding of external images on Linux. Opt in to compile the
-# compute shader with naga. The driver is loaded at runtime.
-vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
+# Vulkan Video encoding of external images on Linux. The compute shader is
+# precompiled (see encode/backend/vulkan/nv12.wgsl) and the driver is loaded at
+# runtime.
+vulkan-video = ["dep:ash", "dep:bytemuck"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
-# release builds and CI's test jobs enable it; hardware-only builds leave it off.
+# release builds and CI's test jobs enable it; other builds have no software
+# H.264 encoder unless `kodecs-h264-encode` is enabled (H.264 decoding still
+# falls back to the pure-Rust `kodecs-h264`).
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
+# Pure-Rust software H.264 encoder through `kodecs-h264`. Off by default
+# because it is slower than `openh264` and warns when it falls behind real time;
+# `kodecs-h264` decoding stays enabled by default.
+kodecs-h264-encode = ["kodecs-h264/encode"]
 # Software VP8 and VP9 decode through libvpx, on every platform. Off by default
 # because libvpx comes from the build host: libvpx-native-sys finds it through
 # pkg-config (or `VPX_LIB_DIR` + `VPX_VERSION`) and ships pregenerated bindings,
@@ -73,17 +79,17 @@ openh264 = ["dep:openh264", "dep:openh264-sys2"]
 # and VP9 profile 0); anything else is refused rather than converted.
 vpx = ["dep:libvpx-native-sys"]
 # Intel/AMD VAAPI hardware codecs (Linux): the H.264 and H.265 encoders and
-# decoders, and the GPU resize between them. On by default, like `nvidia`:
+# decoders, the AV1 encoder, and the GPU resize. On by default, like `nvidia`:
 # kodecs-vaapi checks its libva bindings in, so the build needs nothing beyond
 # cargo, and libva is dlopen'd at runtime, so the binary carries no NEEDED libva
 # and still starts on a libva-less host, where automatic backend selection falls
-# back to the next candidate.
-vaapi = ["dep:kodecs-vaapi"]
+# back to the next candidate. `ash`, loaded at runtime too, is for the `gpu` monitor.
+vaapi = ["dep:ash", "dep:kodecs-vaapi"]
 # The V4L2 stateful memory-to-memory hardware codecs on Linux: the H.264 encoder
 # and decoder most ARM SoCs expose (a Raspberry Pi's VideoCore, and the
 # equivalent block on Rockchip / Amlogic / Allwinner / Exynos). One feature
-# because they are one dependency and one code path: both drive the same device
-# node through `src/v4l2.rs`, so splitting them would save no build. Both have
+# because they are one dependency and one code path: both drive the same kind of
+# device node through `kodecs_v4l::m2m`, so splitting them would save no build. Both have
 # run on a Raspberry Pi 4 (bcm2835-codec, Raspberry Pi OS Bookworm): the encoder
 # on `/dev/video11` produced Constrained Baseline 640x360 that plays back
 # correctly, and the decoder played a 640x360 stream for a minute without a
@@ -92,7 +98,7 @@ vaapi = ["dep:kodecs-vaapi"]
 # `vaapi` and `nvidia`, and stays a feature as one vendor's hardware path that a
 # consumer can build alone. A host with no M2M codec node fails at open, so
 # automatic backend selection falls through to the next
-# encoder or decoder; `Kind::Named("openh264")` sidesteps it on a board whose
+# encoder or decoder; `Backend::Named("openh264")` sidesteps it on a board whose
 # driver misbehaves.
 v4l2 = ["dep:kodecs-v4l"]
 # GPU rendering of decoded frames (the `render` module): a wgpu pipeline that
@@ -108,6 +114,7 @@ render = [
     "dep:objc2-metal",
     "objc2-core-video/CVMetalTexture",
     "objc2-core-video/CVMetalTextureCache",
+    "objc2-core-video/objc2",
     "objc2-core-video/objc2-metal",
 ]
 # Screen capture on Linux via xdg-desktop-portal + PipeWire (Wayland and X11),
@@ -134,16 +141,18 @@ hang = { workspace = true }
 jpeg-encoder = "0.7.1"
 kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
-# whose backend does not, and the SPS openh264's output order relabels.
-kodecs-h264 = { workspace = true }
+# whose backend does not, and the SPS openh264's output order relabels;
+# also provides the default pure-Rust software H.264 decoder. Encoding is
+# opt-in behind the `kodecs-h264-encode` feature.
+kodecs-h264 = { workspace = true, features = ["decode"] }
 kodecs-h265 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-# Vendored, statically linked software H.264 fallback (no system dependency).
-# Hardware encoders are preferred, but an `openh264` build falls back when
+# Vendored, statically linked software H.264 fallback (no system dependency),
+# faster than `kodecs-h264-encode`. Hardware encoders are preferred, but a build falls back when
 # none is usable (a GPU-less box, or a resolution a hardware encoder rejects).
 openh264 = { version = "0.9.8", optional = true }
 # For the raw `ENCODER_OPTION_BITRATE` set_option: openh264 takes a bitrate only
@@ -161,22 +170,55 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 tracing = { workspace = true }
 # GPU rendering behind the `render` feature. `wgpu::hal` is re-exported by wgpu
 # itself, so the zero-copy import paths reach the platform handles without a
-# separate wgpu-hal dependency that could drift to a different version.
-wgpu = { workspace = true, optional = true }
+# separate wgpu-hal dependency that could drift to a different version. Each
+# target table below adds only the backend its import and export paths use, so an
+# embedder that wants another one (GL as a fallback, say) enables it on its own
+# wgpu dependency.
+wgpu = { workspace = true, optional = true, features = ["parking_lot", "std", "wgsl"] }
 # RGBA -> I420 color conversion (replaces ffmpeg swscale).
 yuv = "0.8.14"
 
 # VideoToolbox codecs and CoreVideo surfaces, shared by macOS and iOS (the
 # `apple` cfg alias in build.rs).
 [target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies]
-objc2-core-foundation = "0.3.2"
-objc2-core-media = { workspace = true }
-objc2-core-video = "0.3.2"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-media = { workspace = true, features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVPixelBufferPool",
+    "CVReturn",
+] }
 # MTLDevice / MTLTexture for the `render` feature's zero-copy CVPixelBuffer
 # import (CVMetalTextureCache aliases the decoder's IOSurface as a Metal texture,
 # which wgpu then adopts).
-objc2-metal = { version = "0.3.2", optional = true }
-objc2-video-toolbox = "0.3.2"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLPixelFormat", "MTLTexture"], optional = true }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "VTCompressionProperties",
+    "VTCompressionSession",
+    "VTDecompressionProperties",
+    "VTDecompressionSession",
+    "VTErrors",
+    "VTPixelTransferSession",
+    "VTSession",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+
+[target.'cfg(not(any(target_vendor = "apple", target_os = "windows")))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["vulkan"] }
 
 [target.'cfg(target_os="android")'.dependencies]
 # MediaCodec (hardware H.264/H.265 encode and decode), ImageReader, and
@@ -192,8 +234,31 @@ ndk = { version = "0.9", optional = true, default-features = false, features = [
 block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
-objc2-av-foundation = { workspace = true, optional = true }
-objc2-foundation = { workspace = true, optional = true }
+objc2-av-foundation = { workspace = true, features = [
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureSessionPreset",
+    "AVCaptureVideoDataOutput",
+    "AVError",
+    "AVMediaFormat",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-quartz-core",
+], optional = true }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSKeyValueObserving",
+    "NSNotification",
+    "NSString",
+    "NSValue",
+    "objc2-core-foundation",
+], optional = true }
 # RPScreenRecorder, capturing this app's own screen in process. Its capture
 # call and sample types sit in the `RPBroadcastExtension` feature.
 objc2-replay-kit = { version = "0.3.2", optional = true, default-features = false, features = [
@@ -230,8 +295,8 @@ ash = { workspace = true, optional = true }
 # portal futures resolve under any runtime, tokio included.
 ashpd = { version = "0.13", optional = true, default-features = false, features = ["async-io", "screencast", "camera"] }
 # The NVIDIA codecs, behind the default-on `nvidia` feature. Everything is
-# dlopen'd at runtime: cudarc loads CUDA, and kodecs-nvenc (moq-dev/kodecs's fork of
-# nvidia-video-codec-sdk) loads libnvidia-encode. So the binary
+# dlopen'd at runtime: cudarc loads CUDA, and kodecs-nvenc (moq-dev/kodecs) loads
+# libnvidia-encode and libnvcuvid. So the binary
 # links on a GPU-less builder and still starts on machines without the NVIDIA
 # driver, falling back to the next encoder (see backend::open). `cuda-12020` pins
 # the CUDA API version so the build needs no CUDA toolkit.
@@ -244,28 +309,23 @@ kodecs-nvenc = { workspace = true, optional = true }
 # codecs. A fork of `v4l` (moq-dev/kodecs) with the videodev2.h
 # bindings checked in, so the build needs no libclang or kernel headers. It
 # streams MMAP buffers; MJPEG cameras are decoded with the pure-Rust `zune-jpeg`
-# (no libjpeg/IJG). The codec backends use its raw layer (`kodecs_v4l::sys` for the
-# videodev2.h structs, `kodecs_v4l::v4l2::vidioc` for the request codes) rather
-# than a second V4L2 crate, so no ioctl struct is hand-rolled.
+# (no libjpeg/IJG). Its safe API covers every ioctl either half needs.
 kodecs-v4l = { workspace = true, optional = true }
-# Intel/AMD VAAPI hardware H.264 and H.265 encoder and decoder, behind the
+# Intel/AMD VAAPI hardware H.264, H.265 and AV1 (encode only) codecs, behind the
 # default `vaapi` feature. libva is dlopen'd at runtime, so the binary carries no
 # NEEDED libva, and the bindings are checked in, so the build needs neither
 # libva-dev nor libclang. A libva-less host still loads: automatic backend
 # selection then falls back to the next candidate instead of failing at load,
 # matching the NVENC and NVDEC backends.
 kodecs-vaapi = { workspace = true, optional = true }
-# Mapping a linear DMA-BUF for the universal CPU I420 fallback, and the V4L2 M2M
-# codec node's poll / mmap flags. Non-linear modifiers stay GPU-only and return
-# an honest error instead of treating tiled memory as rows.
+# Mapping a linear DMA-BUF for the universal CPU I420 fallback. Non-linear
+# modifiers stay GPU-only and return an honest error instead of treating tiled
+# memory as rows.
 libc = { workspace = true }
-# Probe for the NVIDIA driver libraries before calling cudarc / the NVENC SDK,
-# which panic if their library is absent. Lets a GPU-less host fall back to the
-# next encoder instead of crashing.
+# Loads NVML, which the `gpu` monitor reads an NVIDIA device through.
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
-naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # PipeWire video stream for a portal's node or a camera node, behind the
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.
@@ -281,12 +341,66 @@ zune-jpeg = { version = "0.5", optional = true }
 block2 = { workspace = true }
 dispatch2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-av-foundation = { workspace = true }
-objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay"] }
-objc2-foundation = { workspace = true }
-objc2-screen-capture-kit = { workspace = true }
+# The system cursor's image and hotspot, for `capture::Cursor::Separate`.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-graphics",
+    "NSCursor",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+] }
+objc2-av-foundation = { workspace = true, features = [
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureSessionPreset",
+    "AVCaptureVideoDataOutput",
+    "AVError",
+    "AVMediaFormat",
+    "block2",
+    "dispatch2",
+    "objc2-core-media",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDirectDisplay",
+    "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+    "CGRemoteOperation",
+    "CGWindow",
+    "libc",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSKeyValueObserving",
+    "NSNotification",
+    "NSString",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+objc2-screen-capture-kit = { workspace = true, features = [
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
 
 [target.'cfg(target_os="windows")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }
 # Native Media Foundation webcam capture + hardware H.264 encode (replaces
 # nokhwa). An `IMFSourceReader` backed by a D3D11 device hands us NV12 textures
 # that feed a hardware encoder MFT zero-copy; without a GPU it falls back to CPU
@@ -327,6 +441,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["metal"] }
+
 [build-dependencies]
 cfg_aliases = "0.2.2"
 
@@ -334,15 +451,20 @@ cfg_aliases = "0.2.2"
 # Native Vulkan producer for the opt-in Vulkan/CUDA interop hardware exercise.
 ash = { workspace = true }
 # `poll!`, to cancel an `encode::Sink` request exactly where a `select!` would.
-futures = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 # `Manual::install`, a clock the capture-loop tests move while the encoder thread works.
 kio = { path = "../kio", features = ["manual"] }
+klaw = { workspace = true }
 # `clock_gettime`, so the GPU workload test can report CPU time next to wall
 # latency. std has no CPU clock and the dependency is optional at build time.
 libc = { workspace = true }
+# `fuzz::ProbeTarget`, to disable a rung from its own grant as a probing session would.
+moq-net = { path = "../moq-net", features = ["_fuzz"] }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { workspace = true }
 swole = { workspace = true }
+# Stand-ins for the sysfs directories the `gpu` sources read.
+tempfile = { workspace = true }
 # Runs the portal handshake test in a child with the Flatpak's environment.
 test-env = { path = "../test-env" }
 # `start_paused`, so the capture driver tests run on mocked time.
@@ -351,6 +473,10 @@ tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 # Decode published JPEG thumbnails independently of the encoder.
 zune-jpeg = "0.5"
+
+# Mouse motion and presence for the WGC cursor test.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # A static library the SwiftUI shell beside it calls, since iOS capture needs
 # an app; empty off iOS. `examples/ios-capture/run.sh` builds and launches it.

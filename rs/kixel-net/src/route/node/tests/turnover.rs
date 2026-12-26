@@ -1,7 +1,7 @@
 //! Node clones share locks and stream queues. Use the short input prefix as the
 //! exact state key and replay it into a fresh node for each observation.
 
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::*;
 
@@ -97,7 +97,6 @@ impl Turnover {
 					old.finished();
 					old_up = false;
 					if !new_up {
-						draining = false;
 						known = None;
 					}
 				}
@@ -147,23 +146,23 @@ impl Turnover {
 			None
 		};
 		{
-			let state = node.lock();
+			let mut state = node.lock();
+			state.catch_up();
 			let best = state.router.best(id(7));
-			let stale = self.trace.contains(&Stale) && !self.trace.contains(&Fresh);
-			let expected = if new_up && (!old_up || stale) {
+			let demoted = draining || self.trace.contains(&Stale) && !self.trace.contains(&Fresh);
+			let expected = if new_up && (!old_up || demoted) {
 				Some(new())
 			} else {
 				old_up.then_some(old.key())
 			};
 			if best.map(|(key, _)| key) != expected
-				&& !(new_up && old_up && !stale && best.is_some_and(|(key, _)| key == new()))
+				&& !(new_up && old_up && !demoted && best.is_some_and(|(key, _)| key == new()))
 			{
 				return Err("SurvivingRoute");
 			}
-			// A stale session recovers, whereas GOAWAY names the neighbour
-			// on both parallel routes as long as it remains heard.
+			// Either demotes the old session alone, never the replacement beside it.
 			for candidate in state.router.usable(id(7)) {
-				if candidate.offer.draining != (draining || stale && candidate.via == old.key()) {
+				if candidate.offer.draining != (demoted && candidate.via == old.key()) {
 					return Err("Demotion");
 				}
 			}
@@ -275,17 +274,17 @@ fn turnover() {
 			unflushed: false,
 		};
 		assert!(!init.check().unwrap());
-		kla::checker(init.clone())
+		klaw::checker(init.clone())
 			.find(|s, _| s.unflushed)
 			.unwrap()
 			.expect("pending work");
 		for prefix in [witness, &[old[0], old[1], CloseOld, Connect, Offer, Snapshot, Flush]] {
-			kla::checker(init.clone())
+			klaw::checker(init.clone())
 				.find(|s, _| s.trace == prefix)
 				.unwrap()
 				.expect("turnover witness");
 		}
-		kla::checker(init)
+		klaw::checker(init)
 			.live(&[Property::settles("Flushed", |s: &Turnover| !s.unflushed)])
 			.unwrap();
 	}

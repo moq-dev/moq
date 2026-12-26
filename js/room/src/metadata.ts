@@ -21,6 +21,10 @@ import * as z from "zod/mini";
 /** Delivery priority for hang metadata tracks: below the catalog, above audio. */
 export const PRIORITY = 90;
 
+// The most JSON one participant's metadata track may make us hold, in bytes: they are untrusted, and
+// deltas could otherwise grow it without bound. Far above a profile, or an avatar given as a URL.
+const MAX_SIZE = 64 * 1024;
+
 /** The hang catalog tracks this package serves and reads. */
 export const TRACK = {
 	/** The track carrying {@link User}. */
@@ -165,6 +169,9 @@ const servedBroadcasts = new WeakSet<Publish.Broadcast>();
  * Publish the fixed {@link TRACK} names and advertise them in the catalog's
  * `hang` section, preserving app-owned entries.
  *
+ * Keep each track's JSON within 64 KiB: a larger value is logged and not published, leaving the last
+ * one in place, so give a big avatar as a URL instead of inlining it.
+ *
  * @throws If metadata was already served on this broadcast, even if its
  * publication has been closed. Use a new broadcast to serve again.
  */
@@ -242,7 +249,9 @@ function serveSnapshot<T>(
 			track.close();
 		});
 
-		const producer = new Json.Snapshot.Producer<T>({ track });
+		// Readers drop a group past their budget, so never write one: a value that fits again then opens
+		// a fresh group instead of a delta in the dropped one.
+		const producer = new Json.Snapshot.Producer<T>({ track, maxGroupBytes: MAX_SIZE });
 		effect.cleanup(() => producer.finish());
 
 		effect.run((effect) => {
@@ -328,7 +337,8 @@ export function consume(broadcast: Watch.Broadcast): Consumed {
  * Feed each value on `name` that matches `schema` to `update`.
  *
  * A value that does not match ends the subscription, as any failed read does: it never reaches the
- * UI and the last valid one stays.
+ * UI and the last valid one stays. One past `MAX_SIZE` costs only its group, so the next snapshot
+ * is still read.
  */
 function subscribeJson<T>(
 	broadcast: Moq.Broadcast.Consumer,
@@ -337,7 +347,12 @@ function subscribeJson<T>(
 	effect: Effect,
 	update: (value: T) => void,
 ): void {
-	const consumer = new Json.Snapshot.Consumer<T>({ track: broadcast.track(name), schema, priority: PRIORITY });
+	const consumer = new Json.Snapshot.Consumer<T>({
+		track: broadcast.track(name),
+		schema,
+		priority: PRIORITY,
+		maxSize: MAX_SIZE,
+	});
 	effect.cleanup(() => consumer.close());
 
 	effect.spawn(async () => {

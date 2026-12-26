@@ -1,6 +1,6 @@
 //! A broadcast that serves a track on demand, for the tests of how a producer's drop ends it.
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 /// A broadcast serving `name` on demand: a lookup of the track asks its handler for a producer.
 pub(crate) struct OnDemand {

@@ -15,6 +15,13 @@
 //! See the [moq-mux](https://crates.io/crates/moq-mux) crate for importing existing media formats into hang broadcasts.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 mod error;
 mod snapshot;
@@ -22,7 +29,7 @@ mod snapshot;
 /// Publisher media and transport snapshots.
 pub mod stats;
 
-/// Solicited viewer feedback and echo broadcast names.
+/// Solicited viewer feedback and echo broadcast names, replaced by `hang::feedback` in 0.23.0.
 pub mod echo;
 
 /// Client health graded from two consecutive stats or feedback reports.
@@ -38,7 +45,7 @@ pub mod container;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 
-/// Reading a broadcast's latest thumbnail still on demand.
+/// Reading a broadcast's thumbnail stills, live or from its history.
 pub mod thumbnail;
 
 pub use catalog::Catalog;

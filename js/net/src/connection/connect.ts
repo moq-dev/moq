@@ -1,4 +1,4 @@
-import { Duration, Elapsed, sleep, timeout } from "@moq/clock";
+import { Duration, Elapsed, type Instant, now, sleep, timeout } from "@moq/clock";
 import type { Session as Qmux, SessionOptions as QmuxOptions, Version as QmuxVersion } from "@moq/qmux";
 import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
@@ -9,6 +9,7 @@ import {
 	error,
 	fromClose,
 	ProtocolViolation,
+	SETUP_CLOSE_GRACE,
 	SessionCode,
 	SessionError,
 	StreamCode,
@@ -16,6 +17,7 @@ import {
 	sessionCause,
 } from "../error.ts";
 import type { Cost } from "../hop.ts";
+import type { Token } from "../ietf/token.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import * as Lite from "../lite/index.ts";
 import { lines } from "../open.ts";
@@ -61,10 +63,6 @@ const DEFAULT_MAX_STREAMS = 10_000;
 // Match moq-tokio so WebSocket readers have the same bandwidth-delay budget.
 const DEFAULT_RECEIVE_WINDOW = 4 << 20;
 const DEFAULT_STREAM_RECEIVE_WINDOW = 4 << 20;
-
-// RESET_STREAM and CONNECTION_CLOSE are separate transport notifications. Give the latter
-// time to surface its authoritative code without letting a reset-only peer stall SETUP forever.
-const SETUP_CLOSE_GRACE = Duration.millis(100);
 
 /** Tuning for the WebSocket fallback used when WebTransport is unavailable or loses the connect race. */
 export interface WebSocketProps {
@@ -280,6 +278,13 @@ export interface ConnectProps {
 	tokens?: readonly string[];
 
 	/**
+	 * A binary credential presented only in SETUP. Mutually exclusive with `tokens` and
+	 * a `jwt` query parameter on either URL. Requires moq-transport or, for kind zero,
+	 * moq-lite-07 or later.
+	 */
+	setupToken?: Token;
+
+	/**
 	 * Build the session on `auth`, so it presents every token the handle holds and a route
 	 * naming one of its `Credential`s keeps it across a reconnect. Omit to give the session a handle
 	 * of its own, which ends with it.
@@ -404,6 +409,13 @@ export function connect(props: ConnectProps): Promise<Session> {
  */
 export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Opened> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
+	if (props.setupToken !== undefined) {
+		if (props.tokens !== undefined) throw new TypeError("setupToken cannot be combined with tokens");
+		if (url.searchParams.has("jwt") || props.websocket?.url?.searchParams.has("jwt"))
+			throw new TypeError("setupToken cannot be combined with a URL jwt");
+		const { kind, value } = props.setupToken;
+		props.setupToken = { kind, value: new Uint8Array(value) };
+	}
 	const offered = offer(normalizeVersions(props));
 	// A supplied transport is never dialed, so `urlAuth` would drop the credential, and the
 	// session already negotiated past any `versions`.
@@ -420,6 +432,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	if (props.auth) vacant(props.auth);
 	checkCost(props.cost);
 	const limit = connectTimeout(props.timeout);
+	const setupDeadline = limit === null ? undefined : { at: now().saturatingAdd(limit), limit };
 
 	// Resolves on abort or timeout so every in-flight transport tears itself down.
 	const { promise: abort, resolve } = Promise.withResolvers<void>();
@@ -436,7 +449,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
-	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed);
+	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed, setupDeadline);
 	try {
 		// A `pending` rejection propagates unless the abort or timeout beat it to the finish line.
 		const connected = await Promise.race([pending, abort.then(() => undefined)]);
@@ -523,6 +536,7 @@ async function connectInner(
 	abort: Promise<void>,
 	reached?: WebTransport,
 	signed = false,
+	setupDeadline?: { at: Instant; limit: Duration },
 ): Promise<[Opened, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
@@ -532,11 +546,12 @@ async function connectInner(
 		publish: props.publish,
 		handle: props.auth,
 		client: true,
-		token: presented.setup === undefined ? undefined : new TextEncoder().encode(presented.setup),
+		token: props.setupToken ?? presented.setup,
 		carry: carried(presented, signed),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
 		audience: props.allocator && audience(props.allocator),
+		setupDeadline,
 		...link(props),
 	});
 

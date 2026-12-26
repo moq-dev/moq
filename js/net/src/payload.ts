@@ -13,12 +13,10 @@ import type { Cursor, Reader } from "./stream.ts";
 import { received, type Timestamp } from "./time.ts";
 import { MAX_FRAME_BYTES, SEGMENT_BYTES } from "./util/limits.ts";
 
-/** A decoded frame header, and its payload unless that streams in after it. */
+/** A decoded frame header. */
 export interface WirePayload {
 	/** The payload size in bytes. */
 	size: number;
-	/** The payload, or `undefined` past one segment, where it follows the header on the stream. */
-	payload?: Uint8Array;
 	/** The timestamp the wire carried, which a scale-less track's frame lacks. */
 	timestamp?: Timestamp;
 }
@@ -30,7 +28,7 @@ export interface WirePayload {
  */
 export function decodePayload(c: Cursor, size: number): Uint8Array | undefined {
 	if (size > MAX_FRAME_BYTES) throw new FrameTooLarge();
-	return size > SEGMENT_BYTES ? undefined : c.read(size);
+	return size > SEGMENT_BYTES ? undefined : c.payload(size);
 }
 
 /**
@@ -38,17 +36,8 @@ export function decodePayload(c: Cursor, size: number): Uint8Array | undefined {
  * there. A frame the wire carried no timestamp for, on a scale-less track, takes its group's
  * key. Resolves false if the group closed first, which already failed the frame.
  */
-export async function receiveFrame(
-	stream: Reader,
-	producer: group.Producer,
-	frame: WirePayload,
-	inflated?: number,
-): Promise<boolean> {
+export async function receiveFrame(stream: Reader, producer: group.Producer, frame: WirePayload): Promise<boolean> {
 	const timestamp = received(frame.timestamp, producer.start);
-	if (frame.payload) {
-		hooks.writeGroupFrame(producer, { payload: frame.payload, timestamp }, inflated);
-		return true;
-	}
 	const open = producer.createFrame({ size: frame.size, timestamp });
 	while (open.remaining > 0) {
 		const chunk = await race([stream.readChunk(Math.min(open.remaining, SEGMENT_BYTES)), producer.closed]);

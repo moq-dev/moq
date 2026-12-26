@@ -305,9 +305,9 @@ tsp -I file "$SRC" \
     -P sdt --service-id "$SERVICE_ID" --eit-pf 1 --eit-schedule "$([[ -n "$PF_ONLY" ]] && echo 0 || echo 1)" \
     -P eitinject --files "$TMP/epg.xml" --wait-first-batch --time "$TIME_REF" "${EIT_ARGS[@]}" \
     -O file "$OUT" 2>"$TMP/tsp.log" || {
-    sed 's/^/  tsp: /' "$TMP/tsp.log" >&2 || true
-    exit 1
-}
+        sed 's/^/  tsp: /' "$TMP/tsp.log" >&2 || true
+        exit 1
+    }
 
 tstables "$OUT" --pid 0x0012 --json-output "$TMP/eit.json" --no-pager >/dev/null
 python3 - "$TMP/eit.json" "$SERVICE_ID" "$TSID" "$ONID" <<'PY'

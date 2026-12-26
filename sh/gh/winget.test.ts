@@ -1,7 +1,6 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are literal strings.
-// Tests sh/gh/winget.sh against a fake `gh`, and release-winget.yml's step
-// gating: a branch dry run stays read-only, and fork-sync and manifest
-// submission failures report under separate titles.
+// Tests sh/gh/winget.sh against a fake `gh`, and that release-winget.yml's
+// branch dry run stays read-only and never reaches the token.
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -156,10 +155,4 @@ test("a branch dry run never touches WINGET_TOKEN or the publish Environment", (
 			expect(s.if).toContain("steps.gate.outputs.enabled == 'true'");
 		}
 	}
-});
-
-test("the fork syncs in its own step before submission", () => {
-	const ids = job.steps.map((s) => s.id);
-	expect(ids.indexOf("fork")).toBeLessThan(ids.indexOf("submit"));
-	expect(step("fork").run).toBe("just gh winget sync");
 });

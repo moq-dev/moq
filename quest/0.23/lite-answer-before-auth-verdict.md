@@ -22,10 +22,10 @@ Update `startup_rtts.rs` to verify 1 RTT discovery on `moq-lite-08-wip` (leaving
 `moq-lite-07`'s 2 RTT behavior intact). Along with the `AUTH_OK` → `AUTH_GRANT`
 rename in Rust (`rs/moq-net`) and JS (`js/net`), update the auth sections of
 `drafts/draft-lcurley-moq-lite.md` and the `AUTH_OK` references in dependent
-quests (`quest/m4/regrant-route-recheck.md` and `quest/parked/peer-grant-bound.md`).
+quests (`quest/0.24/regrant-route-recheck.md` and `quest/parked/peer-grant-bound.md`).
 
 Public API: none. Wire: `moq-lite-08-wip` and its draft (`drafts/draft-lcurley-moq-lite.md`), plus Rust (`rs/moq-net`) and JS (`js/net`) parity.
 
 ## Required
 
-- [MoQ over Kixel](/quest/0.23/kixel-net/moq-service.md) - re-adds `moq-lite-08-wip` version and ALPN plumbing after the `0.22.0` revert
+- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - re-adds `moq-lite-08-wip` version and ALPN plumbing after the `0.22.0` revert

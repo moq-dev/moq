@@ -227,6 +227,11 @@ impl Waits {
 		self.connected.set();
 	}
 
+	/// Whether the handshake completed, which stays so once the connection is lost
+	pub(crate) fn is_connected(&self) -> bool {
+		self.connected.set
+	}
+
 	/// The handshake was confirmed
 	pub(crate) fn confirmed(&mut self) {
 		self.confirmed.set();

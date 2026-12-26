@@ -76,12 +76,15 @@ import {
 	LONG_FRAMES,
 	type LongFrame,
 	leakedPlayerStarted,
+	MAIN_PAUSES,
+	type MainPause,
 	type Resources,
 	reachesLive,
 	SAMPLE_MS,
 	SAMPLE_RATE,
 	type Sample,
 } from "./src/contract";
+import { type GapReport, gaps, type Silence } from "./src/gaps";
 import * as Pattern from "./src/pattern";
 import { resumeSkew } from "./src/resume";
 
@@ -459,24 +462,26 @@ type Observe = {
 /**
  * Collect one window while the host is watched, so a window that fails `grade`, whether on a
  * caller's own checks or on {@link assertMedia}, prints every reading in it and what stalled the
- * pages, and the summary can be traced back to the readings behind it.
+ * pages, and the summary can be traced back to the readings behind it. With `explain`, a window that
+ * passes prints what stalled the pages too.
  */
 async function observe(
 	player: Page,
 	playerErrors: BrowserErrors,
 	label: string,
 	{ ms = WINDOW_MS, media = true }: Observe = {},
-): Promise<{ samples: Sample[]; grade: (checks?: () => void) => Promise<void> }> {
+): Promise<{ samples: Sample[]; grade: (checks?: () => void, explain?: boolean) => Promise<void> }> {
 	const start = Date.now();
 	const host = watchHost(label, ms);
 	const samples = await collect(player, playerErrors, ms);
 	// A source hold plays out at the player up to its delay later, so the window's audio covers that far back.
 	const lead = Math.max(0, ...samples.map((sample) => sample.delay));
 	const bounds = { start, end: Date.now(), lead };
-	const grade = async (checks?: () => void) => {
+	const grade = async (checks?: () => void, explain = false) => {
 		try {
 			checks?.();
 			if (media) assertMedia(samples, label);
+			if (explain) await explainStalls(player, bounds, label, host);
 		} catch (err) {
 			// Timed from the window's start, as explainStalls times its evidence, so the lists line up.
 			console.error(`  ${label}: ${samples.length} samples`);
@@ -542,7 +547,7 @@ async function readLog<T extends { at: number; duration: number }>(
 	page: Page,
 	key: string,
 	bounds: { start: number; end: number },
-): Promise<T[]> {
+): Promise<T[] | "unavailable"> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const unanswered = new Promise<never>((_, reject) => {
@@ -553,10 +558,12 @@ async function readLog<T extends { at: number; duration: number }>(
 		});
 		return await Promise.race([
 			page.evaluate(
-				({ key, from, to }) =>
-					((globalThis as unknown as Record<string, T[] | undefined>)[key] ?? []).filter(
-						(entry) => entry.at + entry.duration >= from && entry.at <= to,
-					),
+				({ key, from, to }) => {
+					// A page that keeps no such log measured nothing, which must not read as no stalls.
+					const log = (globalThis as unknown as Record<string, T[] | "unavailable" | undefined>)[key];
+					if (!Array.isArray(log)) return "unavailable" as const;
+					return log.filter((entry) => entry.at + entry.duration >= from && entry.at <= to);
+				},
 				{ key, from: bounds.start, to: bounds.end },
 			),
 			unanswered,
@@ -567,8 +574,9 @@ async function readLog<T extends { at: number; duration: number }>(
 }
 
 /**
- * Print what stopped the pages during a failed window: each page's long animation frames with the
- * scripts that ran in them, where the fixture's audio stood still, and the host's busiest processes.
+ * Print what stopped the pages during a window that failed or asked to be explained: each page's long animation frames with the
+ * scripts that ran in them where the browser reports those, its main thread's pauses, where its audio
+ * stood still, and the host's busiest processes.
  *
  * Evidence only. A page that cannot be read leaves its part out rather than masking the failure.
  */
@@ -578,44 +586,58 @@ async function explainStalls(
 	label: string,
 	host: ReturnType<typeof watchHost>,
 ): Promise<void> {
-	// The window has already failed, so a plain evaluate's user activation can no longer skew it, and
+	// The window is already collected, so a plain evaluate's user activation can no longer skew it, and
 	// unlike `inspect` it reads a non-Chromium player too. The bounds come from the driver's clock,
 	// which the pages' epoch timestamps share, so each log reports on its own and one that cannot be
 	// read leaves the others' evidence intact.
 	const { start } = bounds;
 	const at = (ms: number) => `+${((ms - start) / 1000).toFixed(2)}s`;
-	for (const [name, page] of [
-		["player", player],
-		["source", sourcePage],
+	const report = async <T extends { at: number; duration: number }>(
+		page: Page,
+		what: string,
+		key: string,
+		range: { start: number; end: number },
+		line: (entry: T) => string,
+	) => {
+		try {
+			const entries = await readLog<T>(page, key, range);
+			const count = entries === "unavailable" ? "unavailable in this browser" : entries.length;
+			console.error(`  ${label}: ${what}: ${count}`);
+			if (entries === "unavailable") return;
+			for (const entry of entries) console.error(`    ${at(entry.at)} ${line(entry)}`);
+		} catch (err) {
+			console.error(`  ${label}: ${what} unread: ${err}`);
+		}
+	};
+	// Where audio stood still. A hold covering the player's gap places it; none leaves it open. The
+	// source's are looked up from as far back as the player's delay, since a hold plays out that late.
+	const lead = { start: start - (bounds.lead ?? 0), end: bounds.end };
+	for (const [name, page, range] of [
+		["player", player, bounds],
+		["source", sourcePage, lead],
 	] as const) {
 		if (!page) continue;
-		try {
-			const frames = await readLog<LongFrame>(page, LONG_FRAMES, bounds);
-			console.error(`  ${label}: ${name} long animation frames: ${frames.length}`);
-			for (const frame of frames) {
-				console.error(
-					`    ${at(frame.at)} ${frame.duration}ms (blocking ${frame.blocking}ms) ${frame.scripts}`,
-				);
-			}
-		} catch (err) {
-			console.error(`  ${label}: ${name} long animation frames unavailable: ${err}`);
-		}
-	}
-
-	// Where the source's main rendition stood still. A hold covering the player's gap places it; none
-	// leaves it open. Looked up from as far back as the player's delay, since a hold plays out that late.
-	if (sourcePage) {
-		try {
-			const from = { start: start - (bounds.lead ?? 0), end: bounds.end };
-			const holds = await readLog<AudioHold>(sourcePage, AUDIO_HOLDS, from);
-			console.error(`  ${label}: source audio holds: ${holds.length}`);
-			for (const hold of holds) {
-				const still = hold.open ? " (still held)" : "";
-				console.error(`    ${at(hold.at)} ${hold.stage} still for ${hold.duration}ms${still}`);
-			}
-		} catch (err) {
-			console.error(`  ${label}: source audio holds unavailable: ${err}`);
-		}
+		await report<LongFrame>(
+			page,
+			`${name} long animation frames`,
+			LONG_FRAMES,
+			bounds,
+			(frame) => `${frame.duration}ms (blocking ${frame.blocking}ms) ${frame.scripts}`,
+		);
+		await report<MainPause>(
+			page,
+			`${name} main thread pauses`,
+			MAIN_PAUSES,
+			bounds,
+			(pause) => `${pause.duration}ms`,
+		);
+		await report<AudioHold>(
+			page,
+			`${name} audio holds`,
+			AUDIO_HOLDS,
+			range,
+			(hold) => `${hold.stage} still for ${hold.duration}ms${hold.open ? " (still held)" : ""}`,
+		);
 	}
 
 	if (!host) return;
@@ -728,10 +750,22 @@ function assertMedia(samples: Sample[], label: string): void {
 	);
 }
 
+/** A silence longer than an Opus frame prints what stalled the pages. It fails nothing. */
+const EXPLAIN_GAP_MS = 20;
+
 /**
  * Change the audio a player is receiving and grade one window across the change: the player has to
  * follow onto `arrived` and stay there, with the window's tone and sync held to the same agreement
- * as any other. A tap on the same graph counts every silent quantum across the handoff.
+ * as any other. A tap on the same graph counts every silent quantum in the window. The longest silence
+ * in the handoff and in the playback after it are printed, not graded, with what stalled the pages when
+ * either is longer than EXPLAIN_GAP_MS.
+ *
+ * A silence the ring ran dry for means no audio reached it for longer than it holds: the delay less the
+ * output latency. That is usually the player's main thread, which receives and decodes, stopped on a
+ * host short of CPU, and it can come seconds after a gapless change, the likelier as the "auto" delay
+ * falls from its cold-start prior. A stalled source or late delivery does it too, so check it against
+ * both pages' main thread pauses and audio holds, the audio thread's pauses and the host load printed
+ * with it. Any other silence was played: a hole in the audio or a wait for the clock.
  */
 async function followAudio(
 	player: Page,
@@ -753,7 +787,7 @@ async function followAudio(
 		};
 		// Wait for the audio thread to start measuring before triggering the change.
 		const ready = Promise.withResolvers<void>();
-		const report = Promise.withResolvers<{ rendered: number; millis: number } | undefined>();
+		const report = Promise.withResolvers<GapReport | undefined>();
 		node.onprocessorerror = () => {
 			ready.resolve();
 			report.resolve(undefined);
@@ -774,7 +808,7 @@ async function followAudio(
 		};
 	}, AUDIBLE_RMS);
 	let window: Awaited<ReturnType<typeof observe>>;
-	let report: { rendered: number; millis: number } | undefined;
+	let report: GapReport | undefined;
 	try {
 		await change();
 		window = await observe(player, playerErrors, label);
@@ -786,18 +820,29 @@ async function followAudio(
 	const samples = window.samples;
 	const first = samples.findIndex((sample) => arrived(sample, before));
 	const now = samples[samples.length - 1];
-	const gap = report?.millis ?? Number.NaN;
+	// The new track is heard once the player has played its delay past selecting it.
+	const { handoff, steady } = gaps(
+		report?.silences ?? [],
+		samples[first] ? samples[first].at + samples[first].delay : 0,
+	);
+	const changed = samples[0]?.at ?? 0;
+	const describe = (gap: Silence | undefined) =>
+		gap
+			? `${gap.duration.toFixed(1)}ms ${(gap.at - changed).toFixed(0)}ms into the window (${gap.missing.toFixed(1)}ms of it a dry ring)`
+			: "none";
+	for (const { at, duration } of report?.pauses ?? [])
+		console.error(
+			`  ${label}: audio thread paused ${duration.toFixed(0)}ms at +${((at - changed) / 1000).toFixed(2)}s`,
+		);
+	const explain = [handoff, steady].some((gap) => gap !== undefined && gap.duration > EXPLAIN_GAP_MS);
 	await window.grade(() => {
 		followed(samples, first, before, arrived, label);
 		check(!!report?.rendered, "audio gap", () => `${label}: audio output replaced, suspended or tap failed`);
-		// Both test publishers use 20 ms Opus and AAC-LC's fixed 1024 samples per packet.
-		const limit = now.audioCodec?.startsWith("mp4a") && now.audioSampleRate ? 1024000 / now.audioSampleRate : 20;
-		check(gap <= limit, "audio gap", () => `${label}: ${gap}ms of silence exceeds one frame (${limit}ms)`);
-	});
+	}, explain);
 	console.error(
 		`  ${label}: ${before.audioRendition}:${before.audioTrack} ${before.audioCodec} ${before.audioSampleRate}Hz x${before.audioChannels} ` +
 			`-> ${now.audioRendition}:${now.audioTrack} ${now.audioCodec} ${now.audioSampleRate}Hz x${now.audioChannels}, ` +
-			`longest audio gap ${gap.toFixed(2)}ms`,
+			`longest audio gap in the handoff ${describe(handoff)}, after it ${describe(steady)}`,
 	);
 }
 

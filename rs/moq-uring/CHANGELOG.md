@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.6...moq-uring-v0.22.7) - 2026-12-26
+
+### Added
+
+- *(moq-uring)* one UDP port for QUIC, WebRTC, and SRT on io_uring ([#13565](https://github.com/moq-dev/moq/pull/13565))
+- *(shaper)* size sockets like the relay's and count their drops ([#13391](https://github.com/moq-dev/moq/pull/13391))
+- *(quic)* send Retry under load on public listeners ([#12830](https://github.com/moq-dev/moq/pull/12830))
+
+### Fixed
+
+- *(tokio,relay,uring)* reject URL smuggling through Host and CONNECT ([#14182](https://github.com/moq-dev/moq/pull/14182))
+- *(uring)* report a reset or malformed CONNECT stream as an error ([#14166](https://github.com/moq-dev/moq/pull/14166))
+- *(net)* drain the HTTP/3 critical streams instead of pausing them ([#13696](https://github.com/moq-dev/moq/pull/13696))
+- *(net)* keep transport::web::Recv compatible with published 0.22.5 implementors ([#13676](https://github.com/moq-dev/moq/pull/13676))
+- *(kuic)* evict only paused streams over unread data, and drain paced streams ([#13479](https://github.com/moq-dev/moq/pull/13479))
+- *(kuic)* charge the send window for the memory it holds ([#13330](https://github.com/moq-dev/moq/pull/13330))
+- *(kuic)* hold a stream slot until all its state is gone ([#13355](https://github.com/moq-dev/moq/pull/13355))
+- *(net,tokio,uring)* bound WebTransport stream sorting and end a session the peer closed ([#13203](https://github.com/moq-dev/moq/pull/13203))
+- *(kuic)* free a closed connection's buffers and bound its closing period ([#13299](https://github.com/moq-dev/moq/pull/13299))
+- *(kuic)* pace split Initial flights through handshake retries ([#12715](https://github.com/moq-dev/moq/pull/12715))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(transport)* run one contract over every transport backend ([#13921](https://github.com/moq-dev/moq/pull/13921))
+- *(uring)* pace the flood that must not exhaust the receive pool ([#13715](https://github.com/moq-dev/moq/pull/13715))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
+
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.5...moq-uring-v0.22.6) - 2026-12-24
 
 ### Fixed

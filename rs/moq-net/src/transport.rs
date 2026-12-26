@@ -1,7 +1,6 @@
 //! The poll transport interface re-exported from [`kixel_net::transport`], with MoQ receive
 //! window constants and session adapters.
 
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
 pub(crate) use kixel_net::transport::micros;
 #[doc(inline)]
 pub use kixel_net::transport::{

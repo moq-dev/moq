@@ -29,12 +29,8 @@ fn ranges(subscriptions: &[Subscription]) -> Vec<Range> {
 	combine(subscriptions).unwrap().ranges
 }
 
-fn join(min: Duration, max: Option<Duration>) -> Range {
-	Range::from(Start::Live { min: Some(min), max })
-}
-
-fn joining(min: Duration) -> Subscription {
-	Subscription::default().with_ranges([join(min, Some(Duration::ZERO))])
+fn joining(max: Option<Duration>) -> Subscription {
+	Subscription::default().with_ranges([Range::from(Start::live(max))])
 }
 
 /// A legacy span becomes inclusive times: an exclusive end of 0 holds nothing, whatever
@@ -94,9 +90,31 @@ fn bounds_project_the_ranges_for_older_wires() {
 	);
 }
 
+/// `subscribe` takes `None`, a [`Subscription`] with or without `Some`, a [`Range`], or a
+/// [`Start`], directly and through a generic forwarder.
+#[test]
+fn subscribe_accepts_every_short_form() {
+	fn forward(track: &crate::track::Producer, sub: impl Into<Option<Subscription>>) -> Subscription {
+		track.subscribe(sub).subscription()
+	}
+
+	let broadcast = crate::broadcast::Info::new().produce();
+	let track = broadcast.create_track("track", None).unwrap();
+	let sub = Subscription::default().with_ranges([groups(2, 5)]);
+	assert_eq!(forward(&track, None), Subscription::default());
+	assert_eq!(forward(&track, Some(sub.clone())), sub);
+	assert_eq!(forward(&track, sub.clone()), sub);
+	assert_eq!(forward(&track, groups(2, 5)), sub);
+	assert_eq!(
+		forward(&track, Start::Time(2)),
+		Subscription::default().with_ranges([groups(2, None)])
+	);
+	assert_eq!(track.subscribe(Range::ALL).subscription().ranges, [Range::ALL]);
+}
+
 /// The aggregate is the union: overlapping and adjacent time ranges merge, an open range
 /// absorbs what starts inside it, a range from the oldest group absorbs everything, and
-/// live joins of one lag and end merge under their widest `max`.
+/// live joins of one end merge under their widest `max`.
 #[test]
 fn combined_ranges_are_the_union() {
 	let sub = |ranges: &[Range]| Subscription::default().with_ranges(ranges.iter().copied());
@@ -121,42 +139,52 @@ fn combined_ranges_are_the_union() {
 	);
 	assert_eq!(ranges(&[sub(&[groups(2, 5)]), sub(&[Range::ALL])]), vec![Range::ALL]);
 
-	// A live join reaches back only by its lag, so the history beside it stays asked, and
-	// each lag is a range of its own.
+	// A live join gives up groups past its `max`, so the history beside it stays asked. The
+	// joins merge under the widest, and no limit is the widest of all.
 	let two = Duration::from_secs(2);
-	let five = Duration::from_secs(5);
+	let latest = Range::from(Start::LATEST);
 	assert_eq!(
-		ranges(&[sub(&[groups(2, 5)]), joining(two), joining(five), joining(two)]),
-		vec![
-			groups(2, 5),
-			join(two, Some(Duration::ZERO)),
-			join(five, Some(Duration::ZERO))
-		]
+		ranges(&[
+			sub(&[groups(2, 5)]),
+			joining(Some(Duration::ZERO)),
+			joining(Some(Duration::ZERO))
+		]),
+		vec![groups(2, 5), latest]
+	);
+	assert_eq!(
+		ranges(&[
+			joining(Some(Duration::ZERO)),
+			joining(Some(two)),
+			joining(Some(two / 2))
+		]),
+		vec![Range::from(Start::live(Some(two)))]
+	);
+	assert_eq!(
+		ranges(&[joining(Some(two)), joining(None)]),
+		vec![Range::from(Start::live(None))]
+	);
+	// The deprecated `min` keeps none apart.
+	let lagging = |min, max| Range::from(Start::Live { min: Some(min), max });
+	assert_eq!(
+		ranges(&[
+			sub(&[lagging(two, Some(two))]),
+			sub(&[lagging(Duration::ZERO, Some(two / 2))])
+		]),
+		vec![Range::from(Start::live(Some(two)))]
 	);
 	// Unless another reader starts at the oldest group.
 	assert_eq!(
-		ranges(&[sub(&[groups(2, 5)]), joining(two), sub(&[Range::ALL])]),
+		ranges(&[sub(&[groups(2, 5)]), joining(Some(two)), sub(&[Range::ALL])]),
 		vec![Range::ALL]
 	);
-
-	// Joins of one lag land on the same group whatever their `max`, so they merge under
-	// the widest, and no limit is the widest of all.
-	assert_eq!(
-		ranges(&[sub(&[join(two, Some(five))]), joining(two)]),
-		vec![join(two, Some(five))]
-	);
-	assert_eq!(
-		ranges(&[sub(&[join(two, Some(five))]), sub(&[join(two, None)])]),
-		vec![join(two, None)]
-	);
-	// A join's end keeps it apart from an open one of the same lag.
+	// A join's end keeps it apart from an open one.
 	let ended = Range {
 		end: Some(9),
-		..join(two, Some(five))
+		..Range::from(Start::live(Some(two)))
 	};
 	assert_eq!(
-		ranges(&[sub(&[ended]), joining(two)]),
-		vec![join(two, Some(Duration::ZERO)), ended]
+		ranges(&[sub(&[ended]), joining(Some(Duration::ZERO))]),
+		vec![ended, latest]
 	);
 
 	// A range from the oldest group with an end takes in every one ending before it.
@@ -182,10 +210,7 @@ fn combined_ranges_are_the_union() {
 fn a_resolved_live_join_is_asked_placed_with_its_max() {
 	let max = Duration::from_secs(2);
 	let join = |max, end| Range {
-		start: Start::Live {
-			min: Some(Duration::from_millis(2)),
-			max,
-		},
+		start: Start::live(max),
 		end,
 		..Default::default()
 	};

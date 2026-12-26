@@ -22,6 +22,9 @@ use crate::{
 
 use super::{Message, Version};
 
+/// The type lite-07's only datagram begins with, which a Kixel link reads as its context.
+const DATAGRAM: u64 = 0x0;
+
 /// A decoded QUIC datagram body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
@@ -44,7 +47,7 @@ impl Encode<Version> for Datagram {
 		}
 
 		if version.has_datagram_tracks() {
-			w.varint(0x0)?;
+			w.varint(version.stream_type(DATAGRAM))?;
 		}
 		w.varint(self.subscribe)?;
 		if !version.has_datagram_tracks() {
@@ -71,7 +74,7 @@ impl Datagram {
 		}
 
 		let mut r = Decoder::new(&buf, version.into());
-		if version.has_datagram_tracks() && r.varint()? != 0x0 {
+		if version.has_datagram_tracks() && version.read_stream_type(r.varint()?) != Some(DATAGRAM) {
 			return Err(DecodeError::InvalidValue);
 		}
 		let subscribe = r.varint()?;

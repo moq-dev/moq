@@ -10,6 +10,12 @@ use crate::{Access, Rate};
 /// could round to the zero a relay would spin on.
 pub(crate) const MIN_REVALIDATE: Duration = Duration::from_secs(1);
 
+/// The most entries [`Grant::metadata`] may hold.
+const MAX_METADATA_ENTRIES: usize = 64;
+
+/// The most UTF-8 bytes the keys and values of [`Grant::metadata`] may hold together.
+const MAX_METADATA_BYTES: usize = 4096;
+
 /// What a session may do, as the auth server answered.
 ///
 /// A 2xx carrying one of these admits; anything else refuses. A grant that names
@@ -21,8 +27,9 @@ pub(crate) const MIN_REVALIDATE: Duration = Duration::from_secs(1);
 /// later may narrow the grant, and reading past it would widen the session. A server
 /// tells which fields a relay reads from [`Request::relay`](crate::Request::relay).
 ///
-/// Each prefix is written as the subtree pattern a relay before 0.22 reads (`alice/**`,
-/// `**`), and read back alike, as [`Claims`](crate::Claims) are.
+/// Each `publish` and `subscribe` prefix is written as the subtree pattern a relay before
+/// 0.22 reads (`alice/**`, `**`), and read back alike, as [`Claims`](crate::Claims) are.
+/// `dial`, `accept`, `push`, and `listen` stay bare, since no such relay reads them.
 // Do not add routing cost, transport keep-alive or liveness tuning, or other non-auth controls to `Grant`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Grant>", into = "crate::wire::Grant")]
@@ -34,6 +41,34 @@ pub struct Grant {
 	/// What the session may subscribe to, relative to the root. A cap bounds what it
 	/// receives from its subscriptions.
 	pub subscribe: Access,
+
+	/// Where the session may dial 1:1 tunnels, relative to the root. Never implied by
+	/// `publish` or `subscribe`, and written as bare prefixes (`svc`, never `svc/**`).
+	///
+	/// A relay holds [`dial`](Self::dial) and [`accept`](Self::accept) for a transport that
+	/// carries tunnels; a MoQ session has none. A 0.22 relay that predates them, as every
+	/// release up to 0.22.4 does, refuses a grant that names one, and a relay before 0.22
+	/// ignores them, so a server sends them only when [`Request::relay`](crate::Request::relay)
+	/// names a release that carries them.
+	pub dial: Prefixes,
+
+	/// Where the session may accept 1:1 tunnels, relative to the root. Never implied by
+	/// `publish` or `subscribe`.
+	pub accept: Prefixes,
+
+	/// Where the session may push tracks to a listener, relative to the root, as bare prefixes.
+	/// Never implied by another verb, nor implies one: a pusher claims no path.
+	///
+	/// A relay holds [`push`](Self::push) and [`listen`](Self::listen) for a transport that
+	/// carries pushes; a MoQ session has none. A 0.22 relay that predates them, as every
+	/// release up to 0.22.6 does, refuses any grant that names one, and a relay before 0.22
+	/// ignores them, so a server sends them only when
+	/// [`Request::relay`](crate::Request::relay) names a release that reads them.
+	pub push: Prefixes,
+
+	/// Where the session may listen for pushed tracks, relative to the root. Never implied by
+	/// another verb.
+	pub listen: Prefixes,
 
 	/// The path the patterns are relative to, replacing the dialed one. This is how a
 	/// server aliases a slug to a canonical id. Absent means the dialed path.
@@ -57,8 +92,30 @@ pub struct Grant {
 	/// The literal path this session's stats record under, independent of its root. Absent records under the empty label.
 	pub label: Option<String>,
 
-	/// How the session, another relay, links into the cluster; absent for a client. A
-	/// client certificate alone is not a link.
+	/// What the auth server says about the connection, as named text entries of its own
+	/// choosing: a user, a device, or an ID to look up.
+	///
+	/// A tunnel the session dials carries the entries to whoever accepts it, and the relay
+	/// writes them to debug logs; it interprets none and adds none of its own. An empty set
+	/// says nothing about the connection, so never read it as internal or trusted. Never put
+	/// a credential in one, since whoever reads it could use it: send the token's ID, or the
+	/// facts it proved. A server may copy in [`Request::id`](crate::Request::id), to match a
+	/// tunnel's logs on every relay to the connection that opened it.
+	///
+	/// At most 64 entries and 4,096 bytes of keys and values, counted as UTF-8. Keys are not
+	/// empty, and neither keys nor values hold control characters. More refuses the whole
+	/// grant, and on a re-check ends the credential, so trim it before answering.
+	///
+	/// Every relay up to 0.22.4 lacks it, and a 0.22 one refuses the grant: send it only when
+	/// [`Request::relay`](crate::Request::relay) names a release that carries it.
+	pub metadata: BTreeMap<String, String>,
+
+	/// How the session, another relay, links into the cluster. Never set it for a client, or
+	/// for a device that is not a relay; a client certificate alone is not a link.
+	///
+	/// It lifts the session to the relay's limits for peers, shows it hidden routes, and
+	/// drains it after the clients at shutdown. With [`dial`](Self::dial), its word is also
+	/// taken on who opened each tunnel it carries for others.
 	///
 	/// Written beside `peer: true`, which a relay before 0.22 reads in its place, as a plain peer
 	/// even for an upstream: refuse a request with no [`Request::relay`](crate::Request::relay)
@@ -206,12 +263,36 @@ impl Grant {
 		start.checked_add(remaining)
 	}
 
-	/// Refuse a grant that admits nothing, asks to be revalidated without a bound or at
-	/// no interval, names an invalid stats tier or label, names a root or mount a relay
-	/// cannot resolve, or has already expired.
+	/// Refuse a grant that names no path under any verb, asks
+	/// to be revalidated without a bound or at no interval, lists more than 1,024 prefixes in
+	/// one field, names an invalid stats tier or label, holds malformed or too much metadata, names a root or mount a relay cannot
+	/// resolve, or has already expired.
 	pub fn validate(&self) -> crate::Result<()> {
-		if self.publish.path.is_empty() && self.subscribe.path.is_empty() {
+		if [
+			&self.publish.path,
+			&self.subscribe.path,
+			&self.dial,
+			&self.accept,
+			&self.push,
+			&self.listen,
+		]
+		.into_iter()
+		.all(Prefixes::is_empty)
+		{
 			return Err(crate::Error::UselessGrant);
+		}
+		// Parsing refuses these too, but a grant built in process is never parsed.
+		for (field, prefixes) in [
+			("publish", &self.publish.path),
+			("exclude_hidden", &self.publish.exclude_hidden),
+			("subscribe", &self.subscribe.path),
+			("dial", &self.dial),
+			("accept", &self.accept),
+			("push", &self.push),
+			("listen", &self.listen),
+		] {
+			crate::wire::bounded(prefixes.len())
+				.map_err(|err| crate::Error::InvalidGrant(format!("{field}: {err}")))?;
 		}
 		if self.revalidate.is_some() && self.expires.is_none() {
 			return Err(crate::Error::UnboundedRevalidate);
@@ -225,6 +306,7 @@ impl Grant {
 		if let Some(label) = &self.label {
 			label.parse::<moq_net::Prefix>().map_err(crate::Error::InvalidLabel)?;
 		}
+		self.validate_metadata()?;
 		// The paths a relay resolves the session at, refused here as the relay would.
 		let path = |what: &str, path: &str| {
 			moq_net::Path::new(path)
@@ -240,6 +322,27 @@ impl Grant {
 		}
 		if self.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
 			return Err(crate::Error::GrantExpired);
+		}
+		Ok(())
+	}
+
+	/// Check [`metadata`](Self::metadata), naming only the rule broken and never what broke it.
+	fn validate_metadata(&self) -> crate::Result<()> {
+		let refuse = |rule| Err(crate::Error::InvalidMetadata(rule));
+		if self.metadata.len() > MAX_METADATA_ENTRIES {
+			return refuse("more than 64 entries");
+		}
+		let bytes: usize = self.metadata.iter().map(|(key, value)| key.len() + value.len()).sum();
+		if bytes > MAX_METADATA_BYTES {
+			return refuse("more than 4096 bytes of keys and values");
+		}
+		for (key, value) in &self.metadata {
+			if key.is_empty() {
+				return refuse("an empty key");
+			}
+			if key.chars().chain(value.chars()).any(char::is_control) {
+				return refuse("a control character");
+			}
 		}
 		Ok(())
 	}
@@ -259,13 +362,52 @@ mod tests {
 				.with_rate(crate::Rate::from_bps(8_000_000).unwrap())
 				.with_exclude_hidden(prefixes(&["alice/robot"])),
 			subscribe: Access::new(prefixes(&[""])),
+			dial: prefixes(&["svc"]),
+			accept: prefixes(&["alice/shell"]),
+			push: prefixes(&["inbox"]),
+			listen: prefixes(&["alice/inbox"]),
 			root: Some("pid/room".into()),
 			mounts: BTreeMap::new(),
 			expires: Some(Wall::UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
 			revalidate: Some(Duration::from_secs(60)),
 			tier: Some("websocket".into()),
 			label: Some("project/key/123".into()),
+			metadata: BTreeMap::from([("user".into(), "alice".into())]),
 			link: Some(Link::Upstream),
+		}
+	}
+
+	/// A grant built in process holds each of its lists to the limit a parsed one does.
+	#[test]
+	fn a_list_of_too_many_prefixes_is_refused() {
+		let list = |count: usize| -> Prefixes { (0..count).map(|i| format!("a{i}").parse().unwrap()).collect() };
+		let grants = |count: usize| {
+			let all = prefixes(&[""]);
+			let mut dial = Grant::new(all.clone(), all.clone());
+			dial.dial = list(count);
+			let mut accept = Grant::new(all.clone(), all.clone());
+			accept.accept = list(count);
+			let mut push = Grant::new(all.clone(), all.clone());
+			push.push = list(count);
+			let mut listen = Grant::new(all.clone(), all.clone());
+			listen.listen = list(count);
+			let mut hidden = Grant::new(all.clone(), all.clone());
+			hidden.publish.exclude_hidden = list(count);
+			[
+				Grant::new(list(count), all.clone()),
+				Grant::new(all, list(count)),
+				dial,
+				accept,
+				push,
+				listen,
+				hidden,
+			]
+		};
+		for grant in grants(1024) {
+			grant.validate().unwrap();
+		}
+		for grant in grants(1025) {
+			assert!(matches!(grant.validate(), Err(crate::Error::InvalidGrant(_))));
 		}
 	}
 
@@ -309,7 +451,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","link":"upstream","peer":true}"#
+			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
 		);
 	}
 
@@ -392,6 +534,80 @@ mod tests {
 			r#"{"subscribe":{"path":[""],"exclude_hidden":["robot/d"]}}"#,
 		] {
 			assert!(read(json).is_err(), "{json}");
+		}
+	}
+
+	/// A tunnel-only grant admits, round-trips, and says nothing of the verbs it leaves out.
+	#[test]
+	fn a_tunnel_only_grant_is_useful() {
+		for (json, dial, accept) in [
+			(r#"{"dial":["svc"]}"#, &["svc"][..], &[][..]),
+			(r#"{"accept":[""]}"#, &[], &[""]),
+			(r#"{"dial":["a"],"accept":["b"]}"#, &["a"], &["b"]),
+		] {
+			let grant: Grant = serde_json::from_str(json).unwrap();
+			assert_eq!((&grant.dial, &grant.accept), (&prefixes(dial), &prefixes(accept)));
+			assert!(grant.publish.path.is_empty() && grant.subscribe.path.is_empty());
+			grant.validate().unwrap();
+			assert_eq!(serde_json::to_string(&grant).unwrap(), json);
+		}
+
+		// Empty lists are no rights.
+		let grant: Grant = serde_json::from_str(r#"{"dial":[],"accept":[]}"#).unwrap();
+		assert!(matches!(grant.validate(), Err(crate::Error::UselessGrant)));
+		for json in [
+			r#"{"dial":null}"#,
+			r#"{"accept":"svc"}"#,
+			r#"{"dial":["svc/**"]}"#,
+			r#"{"accept":["**"]}"#,
+			r#"{"dial":{"path":["svc"],"rate":1000}}"#,
+		] {
+			assert!(serde_json::from_str::<Grant>(json).is_err(), "{json}");
+		}
+	}
+
+	/// A push-only grant round-trips, and says nothing of the verbs it leaves out.
+	#[test]
+	fn a_push_only_grant_is_useful() {
+		for (json, push, listen) in [
+			(r#"{"push":["inbox"]}"#, &["inbox"][..], &[][..]),
+			(r#"{"listen":[""]}"#, &[], &[""]),
+			(r#"{"push":["a"],"listen":["b"]}"#, &["a"], &["b"]),
+		] {
+			let grant: Grant = serde_json::from_str(json).unwrap();
+			let mut expected = Grant::default();
+			(expected.push, expected.listen) = (prefixes(push), prefixes(listen));
+			assert_eq!(grant, expected);
+			grant.validate().unwrap();
+			assert_eq!(serde_json::to_string(&grant).unwrap(), json);
+		}
+	}
+
+	/// Unreadable metadata refuses the grant without repeating any of it, since the message
+	/// is logged above debug level.
+	#[test]
+	fn refused_metadata_is_never_echoed() {
+		for metadata in [
+			r#""secret""#,
+			r#"["secret"]"#,
+			r#"{"secret":["secret"]}"#,
+			r#"{"user":"secret","user":"secret"}"#,
+			"31337",
+			r#"{"user":31337}"#,
+			"null",
+		] {
+			let json = format!(r#"{{"publish":[""],"metadata":{metadata}}}"#);
+			let err = serde_json::from_str::<Grant>(&json).unwrap_err().to_string();
+			assert!(err.contains("metadata"), "{metadata}: {err}");
+			assert!(!err.contains("secret") && !err.contains("31337"), "{metadata}: {err}");
+		}
+
+		let mut grant = Grant::new(prefixes(&[""]), Prefixes::default());
+		for (key, value) in [("", "secret"), ("secret\n", ""), ("user", "secret\u{85}")] {
+			grant.metadata = BTreeMap::from([(key.into(), value.into())]);
+			let err = grant.validate().unwrap_err();
+			assert!(err.is_final_grant());
+			assert!(!err.to_string().contains("secret"), "{err}");
 		}
 	}
 

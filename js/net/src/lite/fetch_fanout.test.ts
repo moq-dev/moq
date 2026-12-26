@@ -7,12 +7,13 @@ import { expect, test } from "bun:test";
 import { Duration, sleep, timeout } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import type { Consumer as BroadcastConsumer } from "../broadcast.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { ALPN as IETF_ALPN } from "../ietf/version.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -21,6 +22,8 @@ import type { Producer, Subscriber, Subscription } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { DataType, StreamId } from "./stream.ts";
 import { ALPN_07 } from "./version.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -374,8 +377,9 @@ test.each(["session", "front"] as const)(
 test.each([false, true])(
 	"fetch fanout: a moq-transport history copy outlives its last counted reader mid-fill, widened %p",
 	async (widened) => {
-		using clock = manual();
+		// Connected before the manual clock, under which this moq-transport handshake never settles.
 		const chain = await fanned(0, 2, "session", IETF_ALPN.DRAFT_22);
+		using clock = manual();
 		// Created through the handler, which still produces the groups below them.
 		const requests = chain.track.requests();
 		for (let key = 4; key < 10; key++)

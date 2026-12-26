@@ -53,13 +53,23 @@ pub struct Utterance {
 pub struct Observation {
 	/// Where the audio written so far sounds, once anything was written.
 	pub playhead: Option<Playhead>,
-	/// Received audio discarded rather than played, to bound the delay.
+	/// Received audio discarded rather than played, to bound the delay: refused by a
+	/// full sink, or skipped onto the clock by one that reports it
+	/// ([`Sink::trimmed`](super::Sink::trimmed)), as a [`Mix`](super::Mix)'s does. A
+	/// device's own skips are its `playback::Observation`'s. Silence that filled a hole in
+	/// the media counts too.
 	pub trimmed: Duration,
 	/// Spells of discarding: each one jump, however many frames it spans.
 	pub skips: u64,
 	/// Utterances started after a declared silence, including any the
 	/// [`Observer`]'s queue dropped.
 	pub utterances: u64,
+	/// Times a sink ran dry while still being written, other than for a declared
+	/// silence. Counted by the next write, or the end.
+	pub underruns: u64,
+	/// Audio the time stretch removed by playing faster, including silence that filled a
+	/// hole in the media. Inaudible by design, unlike a trim.
+	pub accelerated: Duration,
 }
 
 /// Reads what a [`Playout`](super::Playout) has played. Cheap to clone.
@@ -121,6 +131,11 @@ impl Observing {
 			state: self.state.consume(),
 			utterances: self.utterances.clone(),
 		}
+	}
+
+	/// The state a sink adds its counters to.
+	pub(super) fn state(&self) -> kio::Producer<Observation> {
+		self.state.clone()
 	}
 
 	/// The media written so far ends at `end`, of which `buffered` is still queued at `now`.

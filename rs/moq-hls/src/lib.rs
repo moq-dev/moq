@@ -27,8 +27,17 @@
 
 #![warn(missing_docs)]
 #![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+#![cfg_attr(not(test), warn(clippy::panic))]
+#![recursion_limit = "256"]
+#![cfg_attr(
 	not(feature = "async"),
-	allow(
+	expect(
 		rustdoc::broken_intra_doc_links,
 		reason = "the docs link the gateways, which a poll-only build leaves out"
 	)

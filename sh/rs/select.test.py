@@ -17,7 +17,7 @@ import parallel_tests
 ROOT = Path(__file__).resolve().parents[2]
 DEVICE_FEATURES = (
     "moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback "
-    "moq-audio/filter moq-cli/play moq-cli/openh264"
+    "moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264"
 )
 
 
@@ -44,8 +44,8 @@ def target_features(which="tests"):
 
 
 def dispatch_scope():
-    """The rs module's impact pattern, as sh/dispatch.sh registers it."""
-    return re.search(r"^module rs '([^']*)'", (ROOT / "sh/dispatch.sh").read_text(), re.M).group(1)
+    """The rs module's impact pattern, as sh/dispatch.d/rust.sh registers it."""
+    return re.search(r"^module rs '([^']*)'", (ROOT / "sh/dispatch.d/rust.sh").read_text(), re.M).group(1)
 
 
 def rust_reads():
@@ -79,6 +79,10 @@ def test_calls(calls, kuic_many=False):
 
 
 class SelectTest(unittest.TestCase):
+    # A Rust-only diff skips this suite. A test that such a diff can break, because it
+    # expects something of what the sources under rs/ read, name, or declare, also gets a
+    # line in sh/gh/check.txt, which runs on every diff.
+
     def test_the_workspace_never_resolves_libfuzzer(self):
         # libFuzzer needs nightly and sanitizer flags, so the harness lives in fuzz/'s own
         # workspace and every `--workspace` build here stays on stable.
@@ -227,6 +231,19 @@ class SelectTest(unittest.TestCase):
         self.assertTrue(any(call.split()[:3] == ["rs", "lint", "--workspace"] for call in calls), calls)
         self.assertRegex(".config/hakari.toml", dispatch_scope())
 
+    def test_only_the_gates_recipes_select_the_workspace(self):
+        calls = self.selected("rs/justfile")
+        self.assertTrue(any(call.split()[:3] == ["rs", "lint", "--workspace"] for call in calls), calls)
+        for action in ("lint", "test", "cross", "send-depth"):
+            with self.subTest(action=action):
+                self.assertEqual(self.selected("rs/manual.just", action=action), [])
+        # So the gate must reach no recipe there, by name or as a dependency.
+        manual = set(re.findall(r"^([a-z][\w-]*)[^:\n]*:(?!=)", (ROOT / "rs/manual.just").read_text(), re.M))
+        self.assertIn("kani", manual)
+        for source in ("rs/justfile", "sh/rs/select.sh", "sh/dispatch.d/rust.sh", "rs/xtask/src/jobs.rs"):
+            called = set(re.findall(r"\bjust rs(?: |::)([\w-]+)", (ROOT / source).read_text()))
+            self.assertEqual(called & manual, set(), source)
+
     def test_workspace_clippy_configuration_selects_workspace(self):
         # The root clippy.toml is every crate's lint policy, alone or beside one crate's change.
         for paths in (("clippy.toml",), ("clippy.toml", "rs/moq-stats/src/lib.rs")):
@@ -250,21 +267,127 @@ class SelectTest(unittest.TestCase):
 
     def test_gate_proves_send_depth_for_spawned_tasks(self):
         # Changes to spawned tasks or their dependencies can deepen their Send proofs.
-        # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
-        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "rs/moq-hls/src/lib.rs", "Cargo.lock"):
+        script = (ROOT / "sh/rs/send-depth.sh").read_text()
+        crates = re.search(r"^all=\((.*)\)$", script, re.M).group(1).split()
+        proof = ["rs send-depth " + " ".join(crates)]
+        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
-                self.assertNotIn("rs send-depth", self.selected(path, strict=False))
-                calls = self.selected(path, strict=True)
-                self.assertEqual(calls.count("rs send-depth"), 1, calls)
-        # The script that runs the proof selects moq-net, so an edit to it is proved too.
-        self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
-        # Only the lint phase runs it, so the gate compiles it once.
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-cli/src/main.rs", strict=True))
-        # moq-tokio spawns the driver, so its own changes are proved too.
-        self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
-        # The relay spawns cluster dials and accepted sessions, its deepest futures.
-        self.assertIn("rs send-depth", self.selected("rs/moq-relay/src/cluster.rs", strict=True))
+                self.assertEqual(self.selected(path, action="send-depth"), proof)
+        # Its script and the flake, which pins its nightly, prove every crate, and compile no other.
+        for path in ("sh/rs/send-depth.sh", "flake.lock", "flake.nix"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected(path, action="send-depth"), proof)
+                self.assertEqual(self.selected(path, strict=True), [])
+        # Each crate the script proves follows its own changes, and none it does not reach.
+        for crate in crates:
+            with self.subTest(crate=crate):
+                (call,) = self.selected(f"rs/{crate}/src/lib.rs", action="send-depth")
+                self.assertIn(crate, call.split()[2:])
+        self.assertEqual(self.selected("rs/moq-watch/src/lib.rs", action="send-depth"), ["rs send-depth moq-watch"])
+        # moq-net-tests builds against moq-net without changing it, and its name only starts with moq-net's.
+        for path in ("rs/moq-cli/src/main.rs", "rs/moq-net-tests/tests/integration/main.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected(path, action="send-depth"), [])
+        # Its own module runs it, so the gate compiles it once.
+        for action in ("lint", "test"):
+            calls = self.selected("rs/moq-net/src/lib.rs", action=action, strict=True)
+            self.assertFalse(any(call.startswith("rs send-depth") for call in calls), calls)
+
+    def test_send_depth_refuses_a_crate_it_does_not_prove(self):
+        result = subprocess.run(
+            ["bash", "sh/rs/send-depth.sh", "moq-net", "moq-cli"], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("usage: sh/rs/send-depth.sh", result.stderr)
+
+    def send_depth(self, tmp, *crates, fail="", cpus=64):
+        """Run sh/rs/send-depth.sh on stub tools: the result, and the `cargo check` and `nix` calls."""
+        tmp = Path(tmp)
+        calls = tmp / "calls"
+        calls.write_text("")
+        for path, body in (
+            # `nix build --out-link LINK --print-out-paths ATTR`
+            ("path/nix", f'echo nix >>"{calls}"; ln -sfn "{tmp}/sysroot" "$3"; echo "{tmp}/sysroot"'),
+            ("path/mbx", "exit 0"),
+            ("path/nproc", f"echo {cpus}"),
+            ("sysroot/bin/rustc", "exit 0"),
+            (
+                "sysroot/bin/cargo",
+                f'[[ $1 == check ]] || exit 0; echo "$*" >>"{calls}"; echo "log $*"; '
+                f'[[ -z "{fail}" || "$*" != *"{fail}"* ]]',
+            ),
+        ):
+            path = tmp / path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+            path.chmod(0o755)
+        result = subprocess.run(
+            ["bash", "sh/rs/send-depth.sh", *crates],
+            cwd=ROOT,
+            env={**os.environ, "PATH": f"{tmp}/path:{os.environ['PATH']}", "CARGO_TARGET_DIR": f"{tmp}/target"},
+            capture_output=True,
+            text=True,
+        )
+        lines = calls.read_text().splitlines()
+        return result, [line for line in lines if line != "nix"], lines.count("nix")
+
+    def test_send_depth_proves_each_feature_set_apart(self):
+        # Cargo locks a target directory, so each lane has its own, and a small host just one.
+        for cpus, lanes in ((64, 9), (16, 4), (4, 1), (1, 1)):
+            with self.subTest(cpus=cpus), tempfile.TemporaryDirectory() as tmp:
+                result, checks, _ = self.send_depth(tmp, cpus=cpus)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [re.search(r"-j (\d+) --target-dir (\S+) (.*)$", check).groups() for check in checks]
+                self.assertEqual(
+                    sorted(proof for _, _, proof in calls),
+                    [
+                        "-p moq-audio --lib --tests",
+                        "-p moq-ffi --lib --tests",
+                        "-p moq-hls --lib",
+                        "-p moq-hls --lib --no-default-features --features async",
+                        "-p moq-net --features async --lib --test send",
+                        "-p moq-net --no-default-features --features async --lib --test send",
+                        "-p moq-relay --lib",
+                        "-p moq-tokio --lib",
+                        "-p moq-watch --lib --tests",
+                    ],
+                )
+                self.assertEqual({jobs for jobs, _, _ in calls}, {str(cpus // lanes)})
+                self.assertLessEqual(len({directory for _, directory, _ in calls}), lanes)
+                if lanes == len(calls):
+                    self.assertEqual(len({directory for _, directory, _ in calls}), lanes)
+
+    def test_send_depth_fails_when_one_proof_does(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, checks, _ = self.send_depth(tmp, "moq-net", "moq-tokio", fail="--no-default-features")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("send-depth failed: moq-net-minimal\n", result.stderr)
+        # The others still run, and every log prints.
+        self.assertEqual(len(checks), 3)
+        for check in checks:
+            self.assertIn(f"log {check}", result.stdout)
+
+    def test_send_depth_builds_its_nightly_only_when_the_pin_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+
+            def builds():
+                result, _, count = self.send_depth(tmp, "moq-tokio")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return count
+
+            self.assertEqual(builds(), 1)
+            self.assertEqual(builds(), 0)
+            # Another flake.nix or flake.lock.
+            stamp = target / "nix-rust-nightly.stamp"
+            stamp.write_text("0" + stamp.read_text())
+            self.assertEqual(builds(), 1)
+            # sh/rs/fuzz.sh moved the link to another toolchain.
+            link = target / "nix-rust-nightly"
+            shutil.copytree(Path(tmp) / "sysroot", Path(tmp) / "other")
+            link.unlink()
+            link.symlink_to(Path(tmp) / "other")
+            self.assertEqual(builds(), 1)
 
     def test_gate_proves_kuic_frame_drop(self):
         # kuic and its dependencies can make its receive loop drop a decoded frame whole.
@@ -303,55 +426,69 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/libmoq/src/lib.rs", action="test"))
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/moq-auth/src/lib.rs"))
 
-    def test_media_defaults_are_isolated_from_device_features(self):
-        for path, github_actions in (("rs/moq-audio/src/lib.rs", False), ("Cargo.lock", True)):
-            with self.subTest(path=path, github_actions=github_actions):
-                self.assertNotIn("rs media-defaults", self.selected(path, github_actions=github_actions, strict=False))
-                calls = self.selected(path, github_actions=github_actions, strict=True)
-                self.assertEqual(calls.count("rs media-defaults"), 1, calls)
-        # A crate with no media dependents needs no extra compile.
-        self.assertNotIn("rs media-defaults", self.selected("rs/moq-auth/src/lib.rs", strict=True))
-        # The device-feature test build stays a single build.
-        self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test", strict=True))
+    def test_isolated_feature_builds_run_nightly_not_in_the_gate(self):
+        # Each recompiles moq-net or the media crates in a shape no other build shares.
+        nightly = subprocess.run(
+            ["just", "--show", "rs::features"], cwd=ROOT, check=True, capture_output=True, text=True
+        ).stdout
+        recipes = ("no-async", "net-fuzz", "media-defaults", "wasm")
+        for recipe in recipes:
+            self.assertIn(f"run just rs {recipe}\n", nightly)
+        for path in ("rs/moq-net/src/lib.rs", "rs/moq-audio/src/lib.rs", "Cargo.lock"):
+            for action in ("check", "check-test", "lint", "test", "fix"):
+                with self.subTest(path=path, action=action):
+                    calls = self.selected(path, action=action, strict=True)
+                    self.assertTrue(calls)
+                    for recipe in recipes:
+                        self.assertNotIn(f"rs {recipe}", calls)
+        # Only the features they isolate read net-tree.sh, so an edit to it builds nothing here.
+        self.assertEqual(self.selected("sh/rs/net-tree.sh", strict=True), [])
 
-    def test_gate_builds_net_alone(self):
-        # Every other build unifies `async` and `test-support` back in, so
-        # local check runs `rs no-async` (its doc half stays under CI_STRICT)
-        # while the strict gate also builds `rs net-fuzz`, for moq-net and its
-        # dependencies.
-        recipes = ("rs no-async", "rs net-fuzz")
-        for path, action in (
-            ("rs/moq-net/src/lib.rs", "check"),
-            ("rs/kio/src/lib.rs", "check-test"),
-            ("sh/rs/net-tree.sh", "check"),
-            ("Cargo.lock", "lint"),
-        ):
-            with self.subTest(path=path, action=action):
-                non_strict = self.selected(path, action=action, strict=False)
-                calls = self.selected(path, action=action, strict=True)
-                self.assertEqual(non_strict.count("rs no-async"), 1, non_strict)
-                self.assertNotIn("rs net-fuzz", non_strict)
-                for recipe in recipes:
-                    self.assertEqual(calls.count(recipe), 1, calls)
-        # A crate with no moq-net dependents needs no extra compile, and the
-        # test and fix lanes build the default features only.
-        for path, action in (
-            ("rs/moq-auth/src/lib.rs", "lint"),
-            ("rs/moq-net/src/lib.rs", "test"),
-            ("rs/moq-net/src/lib.rs", "fix"),
-        ):
-            with self.subTest(path=path, action=action):
-                calls = self.selected(path, action=action, strict=True)
-                for recipe in recipes:
-                    self.assertNotIn(recipe, calls)
-        # moq-net-tests builds against moq-net without changing it, and its
-        # name only starts with moq-net's, so it runs none of moq-net's builds.
-        for action in ("lint", "check-test"):
-            with self.subTest(path="rs/moq-net-tests", action=action):
-                calls = self.selected("rs/moq-net-tests/tests/integration/main.rs", action=action, strict=True)
-                self.assertTrue(any("/rs/moq-net-tests#" in call for call in calls), calls)
-                for recipe in recipes + ("rs send-depth",):
-                    self.assertNotIn(recipe, calls)
+    def test_the_cross_lint_builds_no_wasi_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            calls = scratch / "calls"
+            calls.touch()
+            (scratch / "sysroot/bin").mkdir(parents=True)
+            nix = scratch / "nix"
+            nix.write_text(f"#!/bin/sh\necho {scratch}/sysroot\n")
+            cargo = scratch / "sysroot/bin/cargo"
+            cargo.write_text(
+                f'#!/bin/sh\n[ "$1" != metadata ] || exec {shutil.which("cargo")} "$@"\necho "$*" >>{calls}\n'
+            )
+            mbx = scratch / "mbx"
+            mbx.write_text("#!/bin/sh\n")
+            for stub in (nix, cargo, mbx):
+                stub.chmod(0o755)
+            changed = scratch / "changed"
+            changed.write_text("rs/moq-net/src/lib.rs\n")
+            env = dict(
+                os.environ,
+                LOCAL_SUPERVISED="1",
+                PATH=f"{scratch}:{os.environ['PATH']}",
+                BASH_ENV=os.devnull,
+                CARGO_TARGET_DIR=str(scratch / "target"),
+                CI_STRICT="1",
+            )
+
+            def targets(*command):
+                calls.write_text("")
+                result = subprocess.run(["bash", *command], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return set(re.findall(r"--target[= ](\S+)", calls.read_text()))
+
+            self.assertEqual(
+                targets("sh/rs/select.sh", "cross", str(changed)),
+                {"aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-apple-ios"},
+            )
+            # The lint compiles no bench, so the features only benches need stay off.
+            features = re.search(r"--features (moq-cli.*?) --lib", calls.read_text()).group(1).split()
+            self.assertIn("moq-cli/play", features)
+            self.assertIn("moq-net/_fuzz", features)  # Its fuzz-seeds example needs it.
+            self.assertNotIn("moq-relay/test-support", features)
+            self.assertEqual(targets("sh/rs/cross-lint.sh", "--wasm"), {"wasm32-wasip1"})
+            for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
+                self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
 
     def test_every_selection_compiles_the_full_test_build(self):
         # A selection narrows only which tests run, so its crates and their
@@ -402,7 +539,7 @@ class SelectTest(unittest.TestCase):
         build = next(call for call in calls if call.startswith("rs check-test "))
         self.assertIn(build.replace("rs check-test ", "rs test --no-tests=pass ") + kuic, calls)
 
-    def test_a_local_cross_lint_keeps_the_crates_that_name_a_platform(self):
+    def test_the_cross_lint_keeps_the_crates_that_name_a_platform(self):
         def cross(strict):
             with tempfile.TemporaryDirectory() as directory:
                 scratch = Path(directory)
@@ -417,6 +554,7 @@ class SelectTest(unittest.TestCase):
                     LOCAL_SUPERVISED="1",
                     PATH=f"{scratch}:{os.environ['PATH']}",
                     BASH_ENV=os.devnull,
+                    CARGO_TARGET_DIR=str(scratch / "target"),
                     GITHUB_ACTIONS="false",
                     CI_STRICT="1" if strict else "",
                 )
@@ -430,10 +568,61 @@ class SelectTest(unittest.TestCase):
                 return re.search(r"^rs: cross-linting the crates that name a platform: (.*)$", result.stdout, re.M)
 
         # hang names no platform, while moq-mux (a dependent) has macOS tests.
-        kept = cross(strict=False).group(1).split()
-        self.assertIn("moq-mux", kept)
-        self.assertNotIn("hang", kept)
-        self.assertIsNone(cross(strict=True))
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                kept = cross(strict).group(1).split()
+                self.assertIn("moq-mux", kept)
+                self.assertNotIn("hang", kept)
+
+    def cross_lint(self, *args, runs=1, stamp_edit=None, fail=""):
+        """Runs cross-lint.sh with stub tools; returns its last result, the Cargo calls, and the Nix build count."""
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            (scratch / "sysroot/bin").mkdir(parents=True)
+            (scratch / "target").mkdir()
+            calls, builds = scratch / "calls", scratch / "builds"
+            stubs = {
+                "nix": f'echo >>{builds}\nln -sfn {scratch}/sysroot "$3"\necho {scratch}/sysroot',
+                "mbx": "",
+                "sysroot/bin/rustc": "",
+                "sysroot/bin/cargo": f'echo "$*" >>{calls}\ncase "$*" in *--target={fail or "none"}*) exit 7 ;; esac',
+            }
+            for name, body in stubs.items():
+                (scratch / name).write_text(f"#!/bin/sh\n{body}\n")
+                (scratch / name).chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{scratch}:{os.environ['PATH']}",
+                BASH_ENV=os.devnull,
+                CARGO_TARGET_DIR=str(scratch / "target"),
+            )
+            for run in range(runs):
+                if run and stamp_edit:
+                    stamp = scratch / "target/nix-rust-cross.stamp"
+                    stamp.write_text(stamp_edit(stamp.read_text()))
+                result = subprocess.run(
+                    ["bash", "sh/rs/cross-lint.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
+                )
+            return result, calls.read_text().splitlines(), len(builds.read_text().splitlines())
+
+    def test_the_cross_lint_reuses_its_toolchain_until_the_flake_changes(self):
+        args = ("--package", "moq-msf", "--lib")
+        self.assertEqual(self.cross_lint(*args, runs=2)[2], 1)
+        # Another flake's hash, and a link the stamp was not written for.
+        self.assertEqual(self.cross_lint(*args, runs=2, stamp_edit=lambda text: "x" + text[1:])[2], 2)
+        self.assertEqual(self.cross_lint(*args, runs=2, stamp_edit=lambda text: text.rstrip() + "-old\n")[2], 2)
+
+    def test_the_cross_lint_fails_when_either_build_does(self):
+        video = ("--package", "path+file:///x/rs/moq-video#0.1.0", "--lib")
+        result, calls, _ = self.cross_lint(*video)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Cargo locks a target dir for a whole build, so sharing one would serialize them.
+        self.assertEqual(len({re.search(r"--target-dir (\S+)", call).group(1) for call in calls}), 2, calls)
+        for target in ("aarch64-apple-ios", "aarch64-apple-darwin"):
+            with self.subTest(target=target):
+                result, calls, _ = self.cross_lint(*video, fail=target)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(len(calls), 2, calls)
 
     def test_platform_crates_finds_each_platform_guard(self):
         script = (ROOT / "sh/rs/select.sh").read_text()
@@ -448,6 +637,10 @@ class SelectTest(unittest.TestCase):
             "build": ("build.rs", 'fn main() { std::env::var("CARGO_CFG_TARGET_OS").unwrap(); }\n'),
             "manifest": ("Cargo.toml", "[target.'cfg(unix)'.dependencies]\nlibc = \"1\"\n"),
             "triple": ("Cargo.toml", '[target.x86_64-pc-windows-msvc.dependencies]\nwindows = "1"\n'),
+            "libc": ("src/lib.rs", "fn f() {\n\tunsafe { libc::getpid() };\n}\n"),
+            "dependency": ("Cargo.toml", '[dependencies]\nnix = { version = "1" }\n'),
+            "signal": ("src/lib.rs", "use tokio::signal::unix::SignalKind;\n"),
+            "socket": ("src/lib.rs", "use tokio::net::{TcpStream, UnixStream};\n"),
             "plain": ("src/lib.rs", "// Credit windows in unix time.\n#[cfg(test)]\nmod tests {}\n"),
             "width": ("src/lib.rs", '#[cfg(target_pointer_width = "64")]\nfn f() {}\n'),
             "custom": ("Cargo.toml", "[target.'cfg(loom)'.dependencies]\nx = \"1\"\n"),
@@ -466,7 +659,7 @@ class SelectTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             ).stdout.split()
-        self.assertEqual(found, ["attr", "bare", "build", "macro", "manifest", "nested", "os", "split", "triple"])
+        self.assertEqual(found, sorted(crates.keys() - {"plain", "width", "custom"}))
 
     def test_has_lib_matches_a_selection_that_cargo_can_lint_as_a_library(self):
         script = (ROOT / "sh/rs/select.sh").read_text()
@@ -540,6 +733,12 @@ class SelectTest(unittest.TestCase):
             ("doc/concept/audio-jitter/added.json", "moq-audio"),
             ("test/interop/added.ts", "moq-net"),
             ("test/max-age/client.ts", "moq-tokio"),
+            # The pages their specs and routes are checked against.
+            ("doc/bin/cli.md", "moq-cli"),
+            ("doc/bin/cli/added.md", "moq-cli"),
+            ("doc/bin/relay/http.md", "moq-relay"),
+            ("rs/moq-cli/README.md", "moq-cli"),
+            ("rs/moq-relay/README.md", "moq-relay"),
             # A bench module another crate's bench includes, beside a bench-only change.
             ("rs/moq-net/benches/session/added.rs", "moq-relay"),
         ):
@@ -565,7 +764,9 @@ class SelectTest(unittest.TestCase):
                 self.assertTrue(glob, f"{crate} reads the whole repository at {source}; name the files it reads{hint}")
                 for probe in read_probes(glob):
                     self.assertRegex(
-                        probe, scope, f"{crate} reads {glob} at {source}, which sh/dispatch.sh's rs scope misses{hint}"
+                        probe,
+                        scope,
+                        f"{crate} reads {glob} at {source}, which sh/dispatch.d/rust.sh's rs scope misses{hint}",
                     )
         # The lister still finds the read behind moq-dev/moq#8459.
         self.assertIn(("rs/moq-relay", "test/**/*.toml"), [(crate, glob) for crate, glob, _ in reads])
@@ -623,6 +824,37 @@ class SelectTest(unittest.TestCase):
                 [
                     "rs/a rs/fixture.bin rs/a/src/lib.rs:5",
                     "rs/a rs/shared.txt rs/a/src/lib.rs:1",
+                ],
+            )
+
+    def test_reads_lists_proofs_and_docs_inside_the_crate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "rs/a/src").mkdir(parents=True)
+            (repo / "rs/a/Cargo.toml").write_text('[package]\nname = "a"\n')
+            (repo / "rs/a/src/lib.rs").write_text(
+                '#![doc = include_str!("../README.md")]\nconst COMMAND: &str = "verify";\n'
+            )
+            (repo / "rs/a/src/test.rs").write_text(
+                'let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();\n'
+                'Path::new(&root).join("verify").join("One.agda");\n'
+                'Path::new(&root)\n    .join("verify/route");\n'
+                'format!("{root}/verify-two/{name}.txt");\n'
+                'concat!(env!("CARGO_MANIFEST_DIR"), "/MIGRATE.md");\n'
+                'Path::new(&root).join("src/data.txt");\n'
+            )
+            result = subprocess.run(
+                ["bash", str(ROOT / "sh/rs/reads.sh")], cwd=repo, check=True, capture_output=True, text=True
+            )
+            self.assertEqual(
+                result.stdout.splitlines(),
+                [
+                    "rs/a rs/a/MIGRATE.md rs/a/src/test.rs:6",
+                    "rs/a rs/a/README.md rs/a/src/lib.rs:1",
+                    "rs/a rs/a/verify rs/a/src/test.rs:2",
+                    "rs/a rs/a/verify-two/*.txt rs/a/src/test.rs:5",
+                    "rs/a rs/a/verify/route rs/a/src/test.rs:4",
                 ],
             )
 
@@ -691,8 +923,71 @@ class SelectTest(unittest.TestCase):
                 self.assertIn(crate, crates)
                 # moq-cli depends on each of these crates, not on their targets.
                 self.assertNotIn("moq-cli", crates)
-        # A library that reads its own tests/ still reaches its dependents.
-        self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
+        # A library that reads its own tests/ still reaches its dependents: moq-auth's `_fuzz` feature compiles this in.
+        self.assertIn("moq-cli", self.selected_crates("rs/moq-auth/tests/corpus.json"))
+
+    def test_cfg_test_source_modules_only_select_the_owning_crate(self):
+        for path in (
+            "rs/moq-net/src/model/track/test.rs",
+            "rs/moq-net/src/model/track/test/added.rs",
+            "rs/moq-net/src/model/track/track_test.rs",
+            "rs/moq-net/src/model/track/track_tests/added.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(path), {"moq-net"})
+        self.assertIn("kio-macros", self.selected_crates("rs/kio/macros/src/sim_test.rs"))
+        self.assertIn("kio", self.selected_crates("rs/kio/macros/src/sim_test.rs"))
+
+    def test_an_unread_proof_or_doc_selects_nothing(self):
+        # Nothing builds or reads these, the shape of moq-dev/moq#10253.
+        for path in (
+            "rs/moq-net/verify/failover/FailoverChain.tla",
+            "rs/moq-net/verify/added/Added.cfg",
+            "rs/moq-net/verify-verus/README.md",
+            "rs/moq-net/README.md",
+            "rs/moq-net/MIGRATE.md",
+            "rs/kio/macros/CHANGELOG.md",
+        ):
+            for action in ("lint", "test"):
+                with self.subTest(path=path, action=action):
+                    self.assertEqual(self.selected(path, action=action, strict=True), [])
+        # The cross lint runs no recipe to record, so its own report says it skipped.
+        with tempfile.NamedTemporaryFile("w") as changed:
+            changed.write("rs/moq-net/verify/failover/FailoverChain.tla\n")
+            changed.flush()
+            env = dict(os.environ, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull, CI_STRICT="1")
+            report = subprocess.check_output(
+                ["bash", "sh/rs/select.sh", "cross", changed.name], cwd=ROOT, env=env, text=True
+            )
+        self.assertEqual(report, "rs: no crates affected; skipping.\n")
+
+    def test_a_proof_or_doc_selects_only_its_readers(self):
+        # A proof beside a source leaves the source's selection alone.
+        source = "rs/moq-stats/src/lib.rs"
+        self.assertEqual(
+            self.selected_crates("rs/moq-net/verify/failover/FailoverChain.tla", source), self.selected_crates(source)
+        )
+        # kixel-net's route tests read these vectors at run time, and its dependents never do.
+        for path in ("Vectors.agda", "Claim.agda"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(f"rs/kixel-net/verify/route-algebra/{path}"), {"kixel-net"})
+        # kio's library docs include its README.
+        self.assertTrue({"kio", "moq-net"} <= self.selected_crates("rs/kio/README.md"))
+        # Rust and manifests stay a library change, even among proofs.
+        for path in ("rs/moq-net/src/lib.rs", "rs/moq-net/verify-verus/Cargo.toml", "rs/moq-net/verify/added.rs"):
+            with self.subTest(path=path):
+                self.assertTrue({"moq-net", "moq-relay"} <= self.selected_crates(path))
+
+    def test_library_test_modules_are_test_only(self):
+        # sh/rs/select.sh stops a read from a `test` or `tests` module at its crate.
+        declared = 0
+        for source in (ROOT / "rs").glob("**/src/**/*.rs"):
+            text = source.read_text()
+            for module in re.finditer(r"((?:^\s*#\[.*\]\n)*)^\s*(?:pub(?:\(.*?\))? )?mod tests?;", text, re.M):
+                declared += 1
+                with self.subTest(source=source.relative_to(ROOT), line=text[: module.end()].count("\n") + 1):
+                    self.assertRegex(module[1], r"#\[cfg\((all\()?test\b")
+        self.assertGreater(declared, 0)
 
     def test_shared_resume_regressions_select_net(self):
         path = "vectors/resume-model/regressions.json"
@@ -1084,8 +1379,8 @@ class FeatureTest(unittest.TestCase):
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
         boundary = self.trace("media-features")
         exhaustive = self.trace("media-features", "--all")
-        self.assertEqual(sum(call.startswith("check ") for call in boundary), 4)
-        self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 10)
+        self.assertEqual(sum(call.startswith("check ") for call in boundary), 5)
+        self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 11)
         self.assertFalse(any(" --all-targets " in call for call in boundary))
         self.assertTrue(any(" --all-targets " in call for call in exhaustive))
         self.assertEqual(
@@ -1109,6 +1404,10 @@ elif [[ $1 == tree ]]; then
   exit 0
  fi
  echo 'root v1'
+ # The default features a contract pins, by package.
+ if [[ "$*" == *'-p moq-watch'* && "$*" != *'--no-default-features'* ]]; then
+  echo 'kodecs-nvenc v1'
+ fi
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
   *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;

@@ -1,6 +1,10 @@
+import contextlib
 import importlib.util
+import io
 import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("passthrough", pathlib.Path(__file__).with_name("passthrough.py"))
 passthrough = importlib.util.module_from_spec(spec)
@@ -119,6 +123,71 @@ def interval(i):
     return [n for n, pkt in enumerate(PROGRAM) if passthrough.pcr(pkt) == 27_000_000 + i * INTERVAL][0]
 
 
+def marker(following, p, **changes):
+    """The packet declaring a seam on PID `p` ahead of `following`, less what `changes` says."""
+    after = [pkt for pkt in following if passthrough.pid(pkt) == p]
+    first = changes.get("counter", after[0][3] - (after[0][3] >> 4 & 1)) & 0x0F
+    clock = next((pkt[6:12] for pkt in after if passthrough.pcr(pkt) is not None), b"")
+    clock = changes.get("clock", clock)
+    field = bytes([183, 0x90 if clock else 0x80]) + clock
+    return bytes([0x47, p >> 8, p & 0xFF, 0x20 | first]) + field + b"\xff" * (184 - len(field))
+
+
+def stitched(before, after, pids=(0x100, 0, 0x20, 0x101)):
+    """`before` then `after`, the seam declared on `pids`."""
+    return before + [marker(after, p) for p in pids] + after
+
+
+class Seam(unittest.TestCase):
+    def setUp(self):
+        self.before, self.after = PROGRAM[: interval(100)], PROGRAM[interval(120) :]
+        self.gap = (interval(100), interval(120) - interval(100))
+
+    def rejects(self, capture):
+        with self.assertRaises(passthrough.Mismatch):
+            passthrough.place(PROGRAM, capture, 0x100)
+
+    def test_markers_at_a_gap_are_taken_out(self):
+        capture = stitched(self.before, self.after)
+        placement = passthrough.place(PROGRAM, capture, 0x100)
+        self.assertEqual((placement.gaps, placement.tail), ([self.gap], 0))
+        self.assertEqual(placement.markers, [0x100, 0, 0x20, 0x101])
+        with self.assertRaises(passthrough.Mismatch):
+            passthrough.place(PROGRAM, capture)
+
+    def test_markers_anywhere_else_fail(self):
+        # Nothing is missing here, so nothing was stitched.
+        self.rejects(stitched(PROGRAM[: interval(100)], PROGRAM[interval(100) :]))
+        capture = stitched(self.before, self.after)
+        self.rejects(capture + [marker(PROGRAM, 0x100)])
+        # A second seam, and a marker past the replacement's first packets.
+        self.rejects(stitched(capture[:-100], PROGRAM[-50:]))
+        self.rejects(self.before + self.after[:3] + [marker(self.after[3:], 0x101)] + self.after[3:])
+
+    def test_a_flag_set_in_a_source_packet_fails(self):
+        for at in (interval(50), interval(120)):
+            source = PROGRAM[at]
+            flagged = source[:5] + bytes([source[5] | 0x80]) + source[6:]
+            after = [flagged if pkt == source else pkt for pkt in self.after]
+            before = [flagged if pkt == source else pkt for pkt in self.before]
+            self.rejects(stitched(before, after))
+
+    def test_a_malformed_seam_fails(self):
+        others = [marker(self.after, 0x101)]
+        for clock in (
+            [marker(self.after, 0x100, counter=7)],
+            [marker(self.after, 0x100, clock=b"")],
+            [marker(self.after, 0x100, clock=PROGRAM[interval(121)][6:12])],
+            [marker(self.after, 0x100)] * 2,
+            [],
+        ):
+            self.rejects(self.before + clock + others + self.after)
+        # A PID that did not go out before the seam.
+        before = [pkt for pkt in self.before if passthrough.pid(pkt) != 0x101]
+        with self.assertRaises(passthrough.Mismatch):
+            passthrough.check_markers(before, [marker(self.after, 0x100), *others], self.after, 0x100)
+
+
 class Restart(unittest.TestCase):
     def setUp(self):
         # The first import read through interval 102 and a packet; the second from interval 120 on.
@@ -136,12 +205,18 @@ class Restart(unittest.TestCase):
         self.assertAlmostEqual(self.bound.bound, down + 1.0)
 
     def test_a_capture_resuming_at_the_first_group_passes(self):
+        capture = stitched(PROGRAM[: interval(102)], PROGRAM[interval(125) :])
+        placement = passthrough.place(PROGRAM, capture, 0x100)
+        self.assertIsNone(passthrough.restart_shortfall(placement, self.clock, self.bound))
+
+    def test_a_restart_the_capture_does_not_declare_fails(self):
         capture = PROGRAM[: interval(102)] + PROGRAM[interval(125) :]
-        self.assertIsNone(passthrough.restart_shortfall(passthrough.place(PROGRAM, capture), self.clock, self.bound))
+        placement = passthrough.place(PROGRAM, capture, 0x100)
+        self.assertIn("declare", passthrough.restart_shortfall(placement, self.clock, self.bound))
 
     def test_a_capture_resuming_at_the_third_group_fails(self):
-        capture = PROGRAM[: interval(102)] + PROGRAM[interval(175) :]
-        reason = passthrough.restart_shortfall(passthrough.place(PROGRAM, capture), self.clock, self.bound)
+        capture = stitched(PROGRAM[: interval(102)], PROGRAM[interval(175) :])
+        reason = passthrough.restart_shortfall(passthrough.place(PROGRAM, capture, 0x100), self.clock, self.bound)
         self.assertIn("past the", reason)
 
     def test_a_second_gap_or_a_lost_tail_fails(self):
@@ -149,6 +224,35 @@ class Restart(unittest.TestCase):
         self.assertIn("runs", passthrough.restart_shortfall(passthrough.place(PROGRAM, gapped), self.clock, self.bound))
         short = PROGRAM[: interval(102)] + PROGRAM[interval(125) : -10]
         self.assertIn("ends", passthrough.restart_shortfall(passthrough.place(PROGRAM, short), self.clock, self.bound))
+
+    def test_only_the_killed_imports_record_may_end_mid_packet(self):
+        capture = stitched(PROGRAM[: interval(102)], PROGRAM[interval(125) :])
+        records = {
+            "source": b"".join(PROGRAM),
+            "capture": b"".join(capture),
+            "first": b"".join(PROGRAM[: interval(102) + 3])[:-80],
+            "second": b"".join(PROGRAM[interval(120) - 3 :]),
+        }
+
+        def grade(**cut: bytes) -> int:
+            with tempfile.TemporaryDirectory() as tmp:
+                paths = {name: pathlib.Path(tmp, name) for name in records}
+                for name, data in (records | cut).items():
+                    paths[name].write_bytes(data)
+                argv = [
+                    "passthrough.py",
+                    paths["source"],
+                    paths["capture"],
+                    "--restart",
+                    paths["first"],
+                    paths["second"],
+                ]
+                with mock.patch("sys.argv", [str(arg) for arg in argv]), contextlib.redirect_stdout(io.StringIO()):
+                    return passthrough.main()
+
+        self.assertEqual(grade(), 0)
+        self.assertEqual(grade(second=records["second"][:-80]), 1)
+        self.assertEqual(grade(capture=records["capture"][:-80]), 1)
 
     def test_a_capture_missing_the_restart_fails(self):
         # Only the restarted import's output, whole from its first group: nothing before the restart.

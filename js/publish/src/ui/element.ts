@@ -25,7 +25,6 @@ export default class MoqPublishUi extends HTMLElement {
 	#root: ShadowRoot;
 	#publish = new Signal<MoqPublish | undefined>(undefined);
 	#observer: MutationObserver;
-	#initialized = false;
 
 	constructor() {
 		super();
@@ -63,20 +62,6 @@ export default class MoqPublishUi extends HTMLElement {
 	#render(effect: Effect) {
 		const publish = effect.get(this.#publish);
 		if (!publish) return;
-
-		// Start idle (no capture) unless the host was preconfigured via HTML/JS,
-		// so we don't clobber the user's state.
-		if (!this.#initialized) {
-			this.#initialized = true;
-			const pristine =
-				publish.controls.source.peek() === undefined &&
-				!publish.controls.audio.muted.peek() &&
-				publish.controls.video.visible.peek() === "always";
-			if (pristine) {
-				publish.muted = true;
-				publish.visible = "never";
-			}
-		}
 
 		const state: UiState = {
 			chrome: new Signal(true),

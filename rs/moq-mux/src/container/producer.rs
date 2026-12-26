@@ -71,7 +71,10 @@ pub(super) fn finish_group(
 		.and_then(|(end, bound)| moq_net::Timestamp::new(bound, end.scale()?).ok());
 	match end {
 		Some(end) => drop(group.finish_at(end.value())?),
-		None => drop(group.finish()?),
+		None => {
+			#[expect(deprecated, reason = "a group with no usable bound must not fabricate a GROUP_END")]
+			group.finish()?;
+		}
 	}
 	Ok(end)
 }
@@ -210,7 +213,9 @@ pub struct Producer<C: Container, R = ()> {
 /// A frame whose payload streams into its track as it arrives, opened by [`Producer::open`].
 ///
 /// It holds the track's open group until [`Producer::commit`] returns it, so nothing else writes to
-/// the track meanwhile. Dropping it unfinished aborts that group.
+/// the track meanwhile. Dropping it unfinished aborts that group. A cache past its budget may take
+/// the group back first: the rest of the frame is then discarded, and the track resumes at its next
+/// group.
 pub(crate) struct Streamed {
 	payload: Payload,
 	/// The decode timestamp the source gave, which the producer measures; a group start may have
@@ -234,14 +239,28 @@ enum Payload {
 	Written(moq_net::frame::Producer),
 	/// The producer dropped the frame (see [`Producer::write`]); this many bytes are still to come.
 	Dropped(usize),
+	/// The cache took the frame's group back mid-frame; this many bytes are still to come.
+	Lost(usize),
+}
+
+/// Whether the cache gave up the group `frame` is streaming into. Nothing else ends a group while
+/// its only writer holds a frame open.
+pub(super) fn lost(frame: &moq_net::frame::Producer) -> bool {
+	frame.group().poll_closed(&kio::Waiter::noop()).is_ready()
 }
 
 impl Streamed {
 	/// Append payload bytes, readable by subscribers at once.
 	pub fn write(&mut self, chunk: &[u8]) -> crate::Result<()> {
+		// Before the write, so a lost frame stops buffering bytes nobody can read.
+		if let Payload::Written(writer) = &self.payload
+			&& lost(writer)
+		{
+			self.payload = Payload::Lost(writer.remaining());
+		}
 		match &mut self.payload {
 			Payload::Written(writer) => writer.write(chunk)?,
-			Payload::Dropped(remaining) => {
+			Payload::Dropped(remaining) | Payload::Lost(remaining) => {
 				*remaining = remaining.checked_sub(chunk.len()).ok_or(moq_net::Error::WrongSize)?;
 			}
 		}
@@ -252,7 +271,7 @@ impl Streamed {
 	pub fn remaining(&self) -> usize {
 		match &self.payload {
 			Payload::Written(writer) => writer.remaining(),
-			Payload::Dropped(remaining) => *remaining,
+			Payload::Dropped(remaining) | Payload::Lost(remaining) => *remaining,
 		}
 	}
 
@@ -349,14 +368,22 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 	}
 
 	/// Finish a frame [`open`](Self::open) returned once its payload is written, handing its group
-	/// back to the track.
+	/// back to the track. A frame whose group the cache took back is counted as skipped, with those
+	/// after it until a keyframe opens the next group.
 	pub(crate) fn commit(&mut self, frame: Streamed) -> crate::Result<()> {
 		let writer = match frame.payload {
 			Payload::Written(writer) => writer,
 			Payload::Dropped(0) => return Ok(()),
-			Payload::Dropped(_) => return Err(moq_net::Error::WrongSize.into()),
+			Payload::Lost(0) => return self.lose(frame.source),
+			Payload::Dropped(_) | Payload::Lost(_) => return Err(moq_net::Error::WrongSize.into()),
 		};
-		let group = writer.finish()?;
+		if writer.remaining() > 0 {
+			return Err(moq_net::Error::WrongSize.into());
+		}
+		// A whole frame is refused only once its group ended under it.
+		let Ok(group) = writer.finish() else {
+			return self.lose(frame.source);
+		};
 		self.group = Some(Open {
 			key: group.start,
 			created: Some(group),
@@ -374,24 +401,35 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		);
 		Ok(())
 	}
+
+	/// Carry on without the open group, which the cache took back while the frame at `timestamp`
+	/// was streaming into it: the frames that decode from it are dropped until a keyframe.
+	fn lose(&mut self, timestamp: moq_net::Timestamp) -> crate::Result<()> {
+		tracing::debug!(?timestamp, "the cache dropped the group being written");
+		// The frame took the group with it, so this only ends the group's measurements.
+		self.cut_unended()?;
+		self.skipping = true;
+		self.report_skipped(1);
+		Ok(())
+	}
 }
 
 trait Rendition<R>: Send + Sync {
 	fn name(&self) -> &str;
+	fn mark(&mut self, change: crate::catalog::Change);
 	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp>;
 	fn set(&mut self, config: R) -> crate::Result<()>;
 	fn config(&self) -> crate::Result<R>;
 	fn replace(&mut self, config: R) -> crate::Result<()>;
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
-	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()>;
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
-	fn supersede(&mut self);
-	fn fresh(
-		&self,
-		container: crate::catalog::hang::Wire,
-		info: moq_net::track::Info,
-		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>>;
+	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
+	fn measuring(&self) -> bool;
+	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
+	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer;
+	fn move_track(&mut self, config: R) -> crate::Result<()>;
+	fn join(&self, interval: Option<std::time::Duration>) -> crate::catalog::interval::Member;
+	fn estimator(&self) -> crate::catalog::Estimator;
 }
 
 impl<E, R> Rendition<R> for crate::catalog::tracks::Rendition<E, R>
@@ -403,13 +441,24 @@ where
 		self.name()
 	}
 
-	fn fresh(
-		&self,
-		container: crate::catalog::hang::Wire,
-		info: moq_net::track::Info,
-		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>> {
-		self.fresh(container, info, interval)
+	fn mark(&mut self, change: crate::catalog::Change) {
+		self.mark(change)
+	}
+
+	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer {
+		self.fresh_track(info)
+	}
+
+	fn move_track(&mut self, config: R) -> crate::Result<()> {
+		self.move_track(config)
+	}
+
+	fn join(&self, interval: Option<std::time::Duration>) -> crate::catalog::interval::Member {
+		self.join(interval)
+	}
+
+	fn estimator(&self) -> crate::catalog::Estimator {
+		self.estimator()
 	}
 
 	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
@@ -432,16 +481,20 @@ where
 		self.replace_on_drop(config)
 	}
 
-	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()> {
-		self.estimate(reading)
-	}
-
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
 		self.supply_bitrate(bitrate)
 	}
 
-	fn supersede(&mut self) {
-		self.supersede()
+	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		self.raise_jitter(jitter)
+	}
+
+	fn measuring(&self) -> bool {
+		self.measuring()
+	}
+
+	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement) {
+		self.measure(measurement)
 	}
 }
 
@@ -499,6 +552,10 @@ where
 		E: crate::catalog::hang::CatalogExt,
 		R: crate::catalog::RenditionConfig<E>,
 	{
+		Self::with_rendition_box(track, container, Box::new(rendition))
+	}
+
+	fn with_rendition_box(track: moq_net::track::Producer, container: C, rendition: Box<dyn Rendition<R>>) -> Self {
 		Self {
 			inner: track,
 			container,
@@ -526,21 +583,50 @@ where
 			estimator: rendition.estimator(),
 			history: None,
 			bandwidth: None,
-			rendition: Some(Box::new(rendition)),
+			rendition: Some(rendition),
 			sent: None,
 			failed: false,
 		}
 	}
 
-	fn publish_estimate(&mut self) -> crate::Result<()> {
-		let reading = self.estimator.reading();
+	/// Report the longest group measured so far into the broadcast's join interval, and every
+	/// estimate into an initial catalog waiting for them, or not again once the track `ended`.
+	fn report(&mut self, ended: bool) {
 		if let Some(member) = self.member.as_mut() {
-			member.report(reading.interval);
+			member.report(self.estimator.interval());
+			// A track that ended before measuring declares what it saw, and no longer holds the join
+			// interval back.
+			if ended {
+				member.finish(self.estimator.partial_interval());
+				self.member = None;
+			}
 		}
-		if let Some(rendition) = self.rendition.as_mut() {
-			rendition.estimate(reading)?;
+		self.measure(ended);
+	}
+
+	/// Report every estimate, and how much media they cover, into an initial catalog waiting for them.
+	fn measure(&mut self, ended: bool) {
+		if let Some(rendition) = self.rendition.as_mut().filter(|rendition| rendition.measuring()) {
+			rendition.measure(self.estimator.measurement(ended));
 		}
-		Ok(())
+	}
+
+	/// Note the frame at `at` as the next one, so a config set before writing it takes effect there.
+	pub(crate) fn starting(&mut self, at: moq_net::Timestamp) {
+		if let Some(rendition) = &mut self.rendition {
+			rendition.mark(crate::catalog::Change::From(at));
+		}
+	}
+
+	/// Advertise at least `jitter`, which the container says its frames arrive late by.
+	pub(crate) fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
+		rendition.raise_jitter(jitter)
+	}
+
+	/// The config the catalog holds for this track, once one is published.
+	pub(crate) fn config(&self) -> crate::Result<R> {
+		self.rendition.as_ref().ok_or(crate::Error::NotPublished)?.config()
 	}
 
 	/// The catalog key owned by this producer.
@@ -563,12 +649,15 @@ where
 	/// Publish or replace this track's catalog config.
 	///
 	/// Unset jitter and delay keep their published floor; explicitly lowering either is refused.
+	/// If an identity field changes, this returns [`crate::Error::IdentityChanged`]. Use
+	/// [`Self::reconfigure`] to rotate to a fresh track in that case.
 	pub fn set(&mut self, config: R) -> crate::Result<()> {
 		self.rendition.as_mut().ok_or(crate::Error::NotPublished)?.set(config)
 	}
 
-	/// Advertise `bitrate` as the rendition's maximum, such as an encoder's retuned target, which
-	/// later measurement no longer replaces. Every other published field stays as it is.
+	/// Advertise `bitrate` as the rendition's maximum, such as an encoder's retuned target. Every
+	/// other published field stays as it is.
+	#[deprecated(note = "set `bitrate` through `modify()` and commit the guard")]
 	pub fn set_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
 		self.rendition
 			.as_mut()
@@ -578,9 +667,8 @@ where
 
 	/// Modify the published catalog config.
 	///
-	/// Estimate fields the config left to detection at [`set`](Self::set) stay owned by detection:
-	/// an edit to them here is published but replaced by the next measurement, except that jitter
-	/// and delay never drop below the published value. Call `set` with the field filled in to pin it.
+	/// Jitter and delay may not drop below the published value: subscribers sized their buffers for
+	/// it.
 	pub fn modify(&mut self) -> crate::Result<Guard<'_, R>> {
 		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
 		let config = rendition.config()?;
@@ -593,22 +681,53 @@ where
 
 	/// Resolve a timestamp on the broadcast's shared clock: `hint`, or the clock's reading now.
 	///
-	/// A reading comes from the clock rather than media, so one landing on the newest group's start,
-	/// as a burst of untimed frames can, is moved one unit of the track's timescale past it: group
-	/// starts strictly increase.
+	/// A reading comes from the clock rather than media, so one landing inside the newest group
+	/// (or on its start) is moved past its latest frame and declared end so a keyframe still opens
+	/// a fresh group.
 	pub fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
 		match hint {
 			Some(pts) => rendition.timestamp(Some(pts)),
-			None => Ok(crate::start::next(&self.inner, rendition.timestamp(None)?)?.1),
+			None => Ok(crate::start::next_after(&self.inner, rendition.timestamp(None)?, self.newest, self.ended)?.1),
 		}
+	}
+}
+
+impl<R: crate::catalog::Published> Producer<crate::catalog::hang::Wire, R> {
+	/// Point the rendition at `track`, described by `config`, and finish the outgoing one.
+	fn succeed(
+		&mut self,
+		track: moq_net::track::Producer,
+		container: crate::catalog::hang::Wire,
+		config: R,
+	) -> crate::Result<()> {
+		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
+		rendition.move_track(config)?;
+		let member = rendition.join(self.member.as_ref().and_then(|member| member.interval()));
+		// The entry describes the successor now, so finishing must not report into it.
+		let rendition = self.rendition.take().ok_or(crate::Error::NotPublished)?;
+		self.finish_in_place()?;
+		let mut next = Self::with_rendition_box(track, container, rendition);
+		next.buffer_duration = self.buffer_duration;
+		next.member = Some(member);
+		next.bandwidth = self.bandwidth.take();
+		if let Some(claim) = next.bandwidth.as_mut() {
+			claim.rebind(&next.inner.demand());
+		}
+		next.sent = self.sent.take();
+		*self = next;
+		Ok(())
 	}
 }
 
 impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 	/// Publish a decoder change under a fresh raw track name.
-	pub(crate) fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
-		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
+	///
+	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
+	/// field changes, the current track is finished and a numbered successor is created with the
+	/// same measured group interval and buffering configuration.
+	pub fn reconfigure(&mut self, mut config: hang::catalog::VideoConfig) -> crate::Result<()> {
+		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
 		let previous = match rendition.config() {
 			Ok(previous) => previous,
 			Err(crate::Error::NotPublished) => return self.set(config),
@@ -618,13 +737,34 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 			return self.set(config);
 		}
 		let container = crate::catalog::hang::Wire::try_from(&config)?;
-		let interval = self.member.as_ref().and_then(|member| member.interval());
-		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
-		next.buffer_duration = self.buffer_duration;
-		next.set(config)?;
-		rendition.supersede();
-		// The successor holds the catalog entry now, so it stays whether or not the old track ends well.
-		std::mem::replace(self, next).finish_in_place()
+		container.writable()?;
+		let track = rendition.fresh_track(self.inner.info().clone());
+		config.track = Some(track.name().to_string());
+		self.succeed(track, container, config)
+	}
+}
+
+impl Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig> {
+	/// Publish a decoder change under a fresh raw track name.
+	///
+	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
+	/// field changes, the current track is finished and a numbered successor is created with the
+	/// same measured group interval and buffering configuration.
+	pub fn reconfigure(&mut self, mut config: hang::catalog::AudioConfig) -> crate::Result<()> {
+		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
+		let previous = match rendition.config() {
+			Ok(previous) => previous,
+			Err(crate::Error::NotPublished) => return self.set(config),
+			Err(err) => return Err(err),
+		};
+		if previous.same_identity(&config) {
+			return self.set(config);
+		}
+		let container = crate::catalog::hang::Wire::try_from(&config)?;
+		container.writable()?;
+		let track = rendition.fresh_track(self.inner.info().clone());
+		config.track = Some(track.name().to_string());
+		self.succeed(track, container, config)
 	}
 }
 
@@ -703,7 +843,9 @@ where
 
 	/// The jitter, bitrate, delay, and framerate measured from the frames written so far.
 	///
-	/// A catalog-owned producer publishes this automatically.
+	/// The catalog doesn't publish it unless its initial publish
+	/// [waits](crate::catalog::Config::with_estimate_wait): declare a value on the config to
+	/// advertise it.
 	pub fn estimate(&self) -> crate::catalog::Estimate {
 		self.estimator.estimate()
 	}
@@ -725,12 +867,6 @@ where
 	/// age as playout delay for the rest of the track.
 	pub fn history(&mut self, until: moq_net::Timestamp) {
 		self.history = Some(until);
-	}
-
-	/// Record the media duration emitted together by a container importer.
-	pub(crate) fn burst(&mut self, duration: std::time::Duration) -> crate::Result<()> {
-		self.estimator.burst(duration);
-		self.publish_estimate()
 	}
 
 	/// Whether the next [`write`](Self::write) has to be a keyframe, i.e. no group is currently open
@@ -756,7 +892,8 @@ where
 	///
 	/// This is the publisher-side counterpart to the consumer's max delay, and the one
 	/// knob here that genuinely *adds* delay. A batch's oldest frame reaches the transport
-	/// as late as the batch's span, so the catalog advertises that span as `jitter`. A group a
+	/// as late as the batch's span, so the [`estimate`](Self::estimate) reports that span as
+	/// `jitter`; declare it in the config for the catalog to carry it. A group a
 	/// keyframe closes ends only once the next group's first batch flushes or the producer ends,
 	/// since a CMAF fragment may start that group below the keyframe.
 	pub fn with_buffer(mut self, duration: std::time::Duration) -> Self {
@@ -770,7 +907,7 @@ where
 		self
 	}
 
-	/// Claim this track's peak-hold catalog bitrate on `allocator`.
+	/// Claim this track's locally measured peak bitrate on `allocator`.
 	///
 	/// A passthrough track has no configured ceiling, so it reserves the measured
 	/// maximum instead: nothing until the first 1 s window closes, then only
@@ -928,6 +1065,7 @@ where
 			self.present(presentation, source);
 			self.estimator.rate(presentation, frame.payload.len());
 			self.observe_end(source, timestamp, frame.duration);
+			self.mark(presentation, timestamp);
 			self.buffer.push(frame);
 
 			// Flush if the buffered span has reached the buffer duration.
@@ -935,6 +1073,8 @@ where
 				self.flush_buffer(None)?;
 			}
 		}
+		// The group may outlast the wait, which is bounded by the media written rather than cut.
+		self.measure(false);
 
 		Ok(())
 	}
@@ -1125,6 +1265,15 @@ where
 		self.order(presentation);
 		self.count(bytes, keyframe);
 		self.observe_end(source, at, duration);
+		self.mark(presentation, at);
+	}
+
+	/// Tell the rendition of a frame taken, so a later catalog change lands past it however fast the
+	/// media is written.
+	fn mark(&mut self, presentation: moq_net::Timestamp, at: moq_net::Timestamp) {
+		if let Some(rendition) = &mut self.rendition {
+			rendition.mark(crate::catalog::Change::Past(super::later(presentation, at)));
+		}
 	}
 
 	/// Place a written frame in the write order, unless it is history; see [`Self::history`].
@@ -1214,7 +1363,7 @@ where
 	///
 	/// The group ends whole at `whole`, else at a bound the caller knows, such as the next
 	/// keyframe, else at the estimated media end, so a reader can tell the group
-	/// starting there continues it. The catalog's estimate measures to `measured`, the source's
+	/// starting there continues it. The estimate measures to `measured`, the source's
 	/// end, which a moved keyframe can put below `bound`. Returns the group for the `next` one to
 	/// finish, as [`close_group`](Self::close_group) does.
 	fn close(
@@ -1226,7 +1375,7 @@ where
 		next: bool,
 	) -> crate::Result<Option<Closing>> {
 		// Before the flush, which can fail: an unbounded cut leaves the measurement open to fold
-		// into the next group anyway, so cutting often costs the catalog nothing.
+		// into the next group anyway.
 		self.estimator.cut(measured);
 		let end = bound;
 		self.claim();
@@ -1253,19 +1402,11 @@ where
 				// A group that fails to close fails with the cause, rather than staying open for the
 				// next write to continue. The one before it was whole.
 				self.buffer.clear();
-				if let Some(group) = self.take_group() {
-					group.abort();
-				}
+				drop(self.take_group());
 				return Err(err);
 			}
 		};
-		// The closed group still finishes, at its own End, so readers see it whole.
-		if let Err(err) = self.publish_estimate() {
-			if let Some(closing) = closing {
-				self.finish_closing(closing, None)?;
-			}
-			return Err(err);
-		}
+		self.report(false);
 		Ok(closing)
 	}
 
@@ -1315,6 +1456,10 @@ where
 				self.ended = Some(end);
 			}
 			None => {
+				#[expect(
+					deprecated,
+					reason = "drops the writer instead in 0.23, as an unknown bound must not become an end"
+				)]
 				group.finish()?;
 			}
 		}
@@ -1482,6 +1627,10 @@ where
 			)?,
 		}
 		if let Some(group) = group {
+			#[expect(
+				deprecated,
+				reason = "a marker spans to wherever the media resumes, which is unknown here"
+			)]
 			group.finish()?;
 		}
 		Ok(())
@@ -1586,15 +1735,10 @@ where
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
 		drop(self.inner.clone().finish()?);
-		let published = self.publish_estimate();
-		// A track that ended before measuring declares what it saw, and no longer holds the join
-		// interval back.
-		if let Some(mut member) = self.member.take() {
-			member.finish(self.estimator.partial_interval());
-		}
+		self.report(true);
 		// A finished track may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
-		published
+		Ok(())
 	}
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
@@ -1619,9 +1763,7 @@ where
 	pub(crate) fn fail(&mut self) {
 		self.failed = true;
 		self.buffer.clear();
-		if let Some(group) = self.take_group() {
-			group.abort();
-		}
+		drop(self.take_group());
 		self.rendition = None;
 	}
 
@@ -1713,7 +1855,7 @@ mod tests {
 	fn replay() -> moq_net::track::Subscription {
 		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(RECORDING_MAX_DELAY),
+				min: None,
 				max: Some(RECORDING_MAX_DELAY),
 			},
 		)
@@ -1896,6 +2038,54 @@ mod tests {
 		}
 	}
 
+	/// A frame whose group the cache takes back while it streams in is discarded, and the frames
+	/// after it dropped, until a keyframe opens the next group: the producer never fails.
+	#[tokio::test]
+	async fn a_streamed_frame_survives_losing_its_group() {
+		const SIZE: usize = 10_000;
+		// Taken back between the frame's chunks, or once all of it is written.
+		for written in [SIZE / 2, SIZE] {
+			let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+			let route = (origin.with_live_edges(Some(SIZE as u64)))
+				.route("live", moq_net::origin::RouteOptions::default())
+				.unwrap();
+			let broadcast = route.broadcast().clone();
+			let create = |name: &str| {
+				let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+				let track = broadcast.create_track(name, info).unwrap();
+				(track.consume(), Producer::new(track, Wire::legacy(Kind::Video)))
+			};
+			let (consumer, mut producer) = create("lost");
+			let (_other, mut other) = create("other");
+			let mut reader = consumer.subscribe(replay()).await.unwrap();
+
+			let mut streamed = producer.open(frame(0, true), SIZE).unwrap();
+			streamed.write(&vec![0; written]).unwrap();
+			// Past the budget, which only the frame still streaming in can pay.
+			other.write(sized_frame(0, true, 2 * SIZE)).unwrap();
+			streamed.write(&vec![0; SIZE - written]).unwrap();
+			assert_eq!(streamed.remaining(), 0);
+			producer.commit(streamed).unwrap();
+			assert!(producer.needs_keyframe());
+
+			// Decodes from the lost frame, so it goes too.
+			producer.write(frame(40_000, false)).unwrap();
+			producer.write(frame(80_000, true)).unwrap();
+			producer.write(frame(120_000, false)).unwrap();
+			let _finished = producer.finish().unwrap();
+
+			let mut frames = Vec::new();
+			while let Some(mut group) = reader.recv_group().await.unwrap() {
+				while let Ok(Some(read)) = group.read_frame().await {
+					frames.push((group.start, read.timestamp.as_micros().unwrap()));
+				}
+			}
+			assert_eq!(frames.len(), 2, "{frames:?}");
+			assert!(frames.iter().all(|(start, _)| *start == frames[0].0), "{frames:?}");
+			assert_eq!((frames[0].1, frames[1].1), (80_000, 120_000));
+		}
+	}
+
 	type Rendition = Producer<Wire, hang::catalog::VideoConfig>;
 
 	/// Video renditions sharing one catalog, each opened with a keyframe at 0.
@@ -1918,9 +2108,30 @@ mod tests {
 		(broadcast, catalog, tracks)
 	}
 
+	/// A decoder change the catalog can't publish leaves the outgoing track listed and writable.
 	#[test]
-	fn catalog_write_order_measures_delay_across_renditions() {
+	fn a_refused_reconfigure_keeps_the_outgoing_track() {
+		let (_broadcast, mut catalog, mut tracks) = renditions(&["video"]);
+		let track = &mut tracks[0];
+		// Nothing can be stamped past the last timestamp there is, so the entry is valid and only its
+		// publish fails.
+		let last = Timestamp::from_millis((1 << 61) - 1).unwrap();
+		let mut guard = catalog.modify(last).unwrap();
+		guard.video.rotation = Some(90.0);
+		guard.commit().unwrap();
+
+		let next = hang::catalog::VideoConfig::new("avc1.42c01e".parse::<hang::catalog::VideoCodec>().unwrap());
+		track.reconfigure(next).unwrap_err();
+		let kept = track.config().unwrap();
+		assert_eq!((kept.codec, kept.track), (hang::catalog::VideoCodec::VP8, None));
+		assert_eq!(track.demand().name(), "video");
+		track.write(frame(40_000, true)).unwrap();
+	}
+
+	#[test]
+	fn write_order_measures_delay_across_renditions() {
 		let (_broadcast, catalog, mut tracks) = renditions(&["fast", "slow"]);
+		let declared = catalog.snapshot().video;
 
 		// The slow rendition writes each frame after the fast one has written 200ms past it, for longer
 		// than the window delay is measured over.
@@ -1933,10 +2144,10 @@ mod tests {
 		}
 
 		let ms = std::time::Duration::from_millis;
-		let renditions = catalog.snapshot().video.renditions;
-		assert_eq!(renditions["slow"].delay, Some(ms(200)));
-		assert_eq!(renditions["fast"].delay, None);
-		assert_eq!(renditions["slow"].jitter, None, "a constant trail is not jitter");
+		assert_eq!(tracks[1].estimate().delay, Some(ms(200)));
+		assert_eq!(tracks[0].estimate().delay, None);
+		assert_eq!(tracks[1].estimate().jitter, None, "a constant trail is not jitter");
+		assert_eq!(catalog.snapshot().video, declared, "a measurement changed a rendition");
 	}
 
 	#[test]
@@ -1951,14 +2162,24 @@ mod tests {
 			config.coded_height = Some(360);
 			slow.reconfigure(config.clone()).unwrap();
 			let name = slow.name().to_string();
+			assert_eq!(name, "slow");
+			assert_eq!(slow.demand().name(), "slow/1");
 			tracks[1].reorder(std::time::Duration::from_millis(100));
 			for i in 1..40u64 {
 				tracks[0].write(frame(i * 40_000 + 200_000, true)).unwrap();
 				tracks[1].write(frame(i * 40_000, true)).unwrap();
 			}
 			tracks[1].cut(None).unwrap();
-			let measured = catalog.snapshot().video.renditions[&name].clone();
-			assert_eq!((measured.jitter, measured.delay), (Some(ms(100)), Some(ms(200))));
+			assert_eq!(
+				(tracks[1].estimate().jitter, tracks[1].estimate().delay),
+				(Some(ms(100)), Some(ms(200)))
+			);
+			let declared = catalog.snapshot().video.renditions[&name].clone();
+			assert_eq!(
+				(declared.jitter, declared.delay),
+				(None, None),
+				"measured, not declared"
+			);
 
 			// Match an external catalog edit, such as the HLS conformance fixture's raise.
 			let mut edit = tracks[1].modify().unwrap();
@@ -1969,6 +2190,7 @@ mod tests {
 			config.coded_height = Some(720);
 			tracks[1].reconfigure(config.clone()).unwrap();
 			assert_eq!(tracks[1].name(), name);
+			assert_eq!(tracks[1].demand().name(), "slow/1");
 			let current = catalog.snapshot().video.renditions[&name].clone();
 			assert_eq!((current.coded_width, current.coded_height), (Some(1280), Some(720)));
 			assert_eq!((current.jitter, current.delay), (Some(ms(300)), Some(ms(400))));
@@ -1990,8 +2212,9 @@ mod tests {
 			config.jitter = Some(ms(20));
 			config.delay = Some(ms(30));
 			tracks[1].reconfigure(config).unwrap();
-			assert_ne!(tracks[1].name(), name);
-			let current = catalog.snapshot().video.renditions[tracks[1].name()].clone();
+			assert_eq!(tracks[1].name(), name);
+			assert_eq!(tracks[1].demand().name(), "slow/2");
+			let current = catalog.snapshot().video.renditions[&name].clone();
 			assert_eq!((current.jitter, current.delay), (Some(ms(20)), Some(ms(30))));
 		}
 	}
@@ -1999,7 +2222,7 @@ mod tests {
 	/// History caught up behind the live edge is not a late write: only what follows it measures delay.
 	#[test]
 	fn history_measures_no_delay() {
-		let (_broadcast, catalog, mut tracks) = renditions(&["live", "replay"]);
+		let (_broadcast, _catalog, mut tracks) = renditions(&["live", "replay"]);
 		tracks[0].write(frame(2_000_000, true)).unwrap();
 
 		tracks[1].history(moq_net::Timestamp::from_micros(1_960_000).unwrap());
@@ -2007,7 +2230,7 @@ mod tests {
 			tracks[1].write(frame(i * 40_000, true)).unwrap();
 		}
 		tracks[1].cut(None).unwrap();
-		assert_eq!(catalog.snapshot().video.renditions["replay"].delay, None);
+		assert_eq!(tracks[1].estimate().delay, None);
 
 		// Live frames past the history that still trail the other rendition are late writes.
 		for i in 0..40u64 {
@@ -2023,7 +2246,7 @@ mod tests {
 	/// jitter, not delay.
 	#[test]
 	fn a_buffered_rendition_flushes_its_span_as_jitter() {
-		let (_broadcast, catalog, tracks) = renditions(&["live", "buffered"]);
+		let (_broadcast, _catalog, tracks) = renditions(&["live", "buffered"]);
 		let [mut live, buffered] = <[Rendition; 2]>::try_from(tracks).ok().unwrap();
 		let mut buffered = buffered.with_buffer(std::time::Duration::from_secs(1));
 
@@ -2033,9 +2256,9 @@ mod tests {
 		}
 		buffered.cut(None).unwrap();
 
-		let buffered = &catalog.snapshot().video.renditions["buffered"];
+		let measured = buffered.estimate();
 		assert_eq!(
-			(buffered.jitter, buffered.delay),
+			(measured.jitter, measured.delay),
 			(Some(std::time::Duration::from_millis(960)), None)
 		);
 	}
@@ -2151,6 +2374,36 @@ mod tests {
 			Some(moq_net::bandwidth::Rate::from_bps(4_400_000)),
 			"the encoder's grant drops by the passthrough peak (1.6 Mbps)"
 		);
+	}
+
+	/// A decoder change holds the outgoing peak until the successor's first window, which replaces it
+	/// even when lower, so a downgraded source hands its room back.
+	#[test]
+	fn a_decoder_change_remeasures_the_bandwidth_claim() {
+		let (_broadcast, _catalog, mut tracks) = renditions(&["video"]);
+		let mut track = tracks
+			.remove(0)
+			.with_bandwidth(moq_net::bandwidth::Allocator::unlimited());
+		let granted = |track: &Rendition| track.bandwidth_ceiling().map(|rate| rate.as_bps());
+		track.write(sized_frame(0, true, 100_000)).unwrap();
+		track.write(sized_frame(500_000, false, 100_000)).unwrap();
+		track.cut(Some(Timestamp::from_micros(1_000_000).unwrap())).unwrap();
+		let peak = granted(&track).expect("a measured peak");
+
+		let next = hang::catalog::VideoConfig::new("avc1.42c01e".parse::<hang::catalog::VideoCodec>().unwrap());
+		track.reconfigure(next.clone()).unwrap();
+		let mut again = next;
+		again.coded_width = Some(640);
+		again.coded_height = Some(360);
+		again.codec = "avc1.42c01f".parse().unwrap();
+		track.reconfigure(again).unwrap();
+		assert_eq!(granted(&track), Some(peak), "held through changes before any window");
+		track.write(sized_frame(1_000_000, true, 25_000)).unwrap();
+		track.write(sized_frame(1_500_000, false, 25_000)).unwrap();
+		track.cut(Some(Timestamp::from_micros(2_000_000).unwrap())).unwrap();
+		let lower = granted(&track).expect("the successor's peak");
+		assert_eq!(lower, 400_000);
+		assert!(peak > lower, "{peak}");
 	}
 
 	/// One group per frame (how the importer facade drives audio) closes each group with an
@@ -2366,7 +2619,7 @@ mod tests {
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(discontinuity_max_age),
+						min: None,
 						max: Some(discontinuity_max_age),
 					},
 				)]),
@@ -2801,7 +3054,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
 		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
-		producer.burst(std::time::Duration::from_secs(1)).unwrap();
+		producer.reorder(std::time::Duration::from_secs(1));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
 		producer.write(frame(40_000, false)).unwrap();
@@ -3043,9 +3296,117 @@ mod tests {
 	/// Random reordering, splices, and cuts: every frame of a group presents after every frame of
 	/// the groups before it, and a frame is dropped only when it presents at or before a frame
 	/// published ahead of it.
+	///
+	/// Each frame is its offset from a 33ms cadence, whether it is a keyframe, and whether a cut
+	/// precedes it.
+	fn check_groups_never_overlap(frames: Vec<(i64, bool, bool)>) -> proptest::test_runner::TestCaseResult {
+		use proptest::prelude::*;
+
+		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let mut consumer = track.subscribe(replay());
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
+		let mut accepted = Vec::new();
+		for (index, (offset, keyframe, cut)) in frames.into_iter().enumerate() {
+			if cut {
+				producer.cut(None).unwrap();
+			}
+			let timestamp = (1_000_000 + 33_000 * index as i64 + offset) as u64;
+			let written = producer.write(Frame {
+				timestamp: Timestamp::from_micros(timestamp).unwrap(),
+				decode: None,
+				payload: Bytes::copy_from_slice(&(index as u32).to_be_bytes()),
+				keyframe,
+				duration: None,
+			});
+			if written.is_ok() {
+				accepted.push((index as u32, timestamp as u128, keyframe));
+			}
+		}
+		let _finished = producer.finish().unwrap();
+
+		let mut groups: Vec<Vec<(u32, u128)>> = Vec::new();
+		let mut spans = Vec::new();
+		pollster::block_on(async {
+			while let Some(mut group) = consumer.recv_group().await.unwrap() {
+				let mut frames = Vec::new();
+				while let Some(frame) = group.read_frame().await.unwrap() {
+					let decoded = hang::container::Frame::decode(frame.payload).unwrap();
+					if let Ok(index) = <[u8; 4]>::try_from(decoded.payload.as_ref()) {
+						frames.push((u32::from_be_bytes(index), decoded.timestamp.as_micros().unwrap()));
+					}
+				}
+				groups.push(frames);
+				spans.push((group.start, group.end()));
+			}
+		});
+
+		// No group starts inside the span of a group that ended whole.
+		for pair in spans.windows(2) {
+			let ((_, end), (next, _)) = (pair[0], pair[1]);
+			prop_assert!(end.is_none_or(|end| next >= end), "{spans:?}");
+		}
+
+		let mut ceiling = None;
+		for group in &groups {
+			for &(_, timestamp) in group {
+				prop_assert!(ceiling.is_none_or(|ceiling| timestamp > ceiling), "{groups:?}");
+			}
+			ceiling = group.iter().map(|&(_, timestamp)| timestamp).max().max(ceiling);
+		}
+
+		// Published frames are the accepted ones in order, less those at or before a frame
+		// published ahead of them, those after a dropped keyframe until one is published, and
+		// the leading pictures of a keyframe after one of them was dropped.
+		let published: Vec<(bool, u32, u128)> = groups
+			.iter()
+			.flat_map(|group| group.iter().enumerate())
+			.map(|(position, &(index, stamped))| (position == 0, index, stamped))
+			.collect();
+		let mut next = published.iter().peekable();
+		let (mut newest, mut skipping) = (None, false);
+		let (mut latest, mut tainted) = (None, false);
+		// The source and stamped timestamps of the keyframe that opened the latest group.
+		let mut opened = None;
+		for &(index, source, keyframe) in &accepted {
+			let published = next.next_if(|&&(_, published, _)| published == index);
+			if let Some(&(true, _, stamped)) = published {
+				// A keyframe opening a group inside a whole group's span is stamped past it.
+				prop_assert!(keyframe && stamped >= source);
+				opened = Some((source, stamped));
+			}
+			// A frame sharing the opening keyframe's source timestamp moves with it. Any other keeps
+			// its own, even after a keyframe that continues the group.
+			let timestamp = match opened {
+				Some((opening, stamped)) if opening == source => stamped,
+				_ => source,
+			};
+			if let Some(&(_, _, stamped)) = published {
+				prop_assert_eq!(stamped, timestamp, "frame {} from {}", index, source);
+				newest = newest.max(Some(stamped));
+				skipping &= !keyframe;
+				if keyframe {
+					(latest, tainted) = (Some(stamped), false);
+				}
+				prop_assert!(
+					keyframe || !tainted || latest.is_none_or(|latest| timestamp >= latest),
+					"frame {index} at {timestamp} kept after a leading picture of {latest:?} was dropped"
+				);
+			} else {
+				let leading = tainted && !keyframe && latest.is_some_and(|latest| timestamp < latest);
+				prop_assert!(
+					newest.is_some_and(|newest| timestamp <= newest) || (skipping && !keyframe) || leading,
+					"frame {index} at {timestamp} was dropped above {newest:?}"
+				);
+				skipping |= keyframe;
+				tainted |= !keyframe && latest.is_some_and(|latest| timestamp < latest);
+			}
+		}
+		prop_assert!(next.peek().is_none(), "published a frame never accepted");
+		Ok(())
+	}
+
 	#[test]
 	fn groups_never_overlap_on_random_streams() {
-		use proptest::prelude::*;
 		use proptest::test_runner::{Config, TestRunner};
 
 		let mut runner = TestRunner::new(Config {
@@ -3053,8 +3414,6 @@ mod tests {
 			failure_persistence: None,
 			..Default::default()
 		});
-		// Per frame: its offset from a 33ms cadence, whether it is a keyframe, and whether a cut
-		// precedes it.
 		let stream = proptest::collection::vec(
 			(
 				-150_000i64..150_000,
@@ -3063,94 +3422,30 @@ mod tests {
 			),
 			1..120,
 		);
-		runner
-			.run(&stream, |frames| {
-				let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-				let mut consumer = track.subscribe(replay());
-				let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
-				let mut accepted = Vec::new();
-				for (index, (offset, keyframe, cut)) in frames.into_iter().enumerate() {
-					if cut {
-						producer.cut(None).unwrap();
-					}
-					let timestamp = (1_000_000 + 33_000 * index as i64 + offset) as u64;
-					let written = producer.write(Frame {
-						timestamp: Timestamp::from_micros(timestamp).unwrap(),
-						decode: None,
-						payload: Bytes::copy_from_slice(&(index as u32).to_be_bytes()),
-						keyframe,
-						duration: None,
-					});
-					if written.is_ok() {
-						accepted.push((index as u32, timestamp as u128, keyframe));
-					}
-				}
-				let _finished = producer.finish().unwrap();
+		runner.run(&stream, check_groups_never_overlap).unwrap();
+	}
 
-				let mut groups: Vec<Vec<(u32, u128)>> = Vec::new();
-				let mut spans = Vec::new();
-				futures::executor::block_on(async {
-					while let Some(mut group) = consumer.recv_group().await.unwrap() {
-						let mut frames = Vec::new();
-						while let Some(frame) = group.read_frame().await.unwrap() {
-							let decoded = hang::container::Frame::decode(frame.payload).unwrap();
-							if let Ok(index) = <[u8; 4]>::try_from(decoded.payload.as_ref()) {
-								frames.push((u32::from_be_bytes(index), decoded.timestamp.as_micros().unwrap()));
-							}
-						}
-						groups.push(frames);
-						spans.push((group.start, group.end()));
-					}
-				});
-
-				// No group starts inside the span of a group that ended whole.
-				for pair in spans.windows(2) {
-					let ((_, end), (next, _)) = (pair[0], pair[1]);
-					prop_assert!(end.is_none_or(|end| next >= end), "{spans:?}");
-				}
-
-				let mut ceiling = None;
-				for group in &groups {
-					for &(_, timestamp) in group {
-						prop_assert!(ceiling.is_none_or(|ceiling| timestamp > ceiling), "{groups:?}");
-					}
-					ceiling = group.iter().map(|&(_, timestamp)| timestamp).max().max(ceiling);
-				}
-
-				// Published frames are the accepted ones in order, less those at or before a frame
-				// published ahead of them, those after a dropped keyframe until one is published, and
-				// the leading pictures of a keyframe after one of them was dropped.
-				let published: Vec<(u32, u128)> = groups.concat();
-				let mut next = published.iter().peekable();
-				let (mut newest, mut skipping) = (None, false);
-				let (mut latest, mut tainted) = (None, false);
-				for &(index, timestamp, keyframe) in &accepted {
-					if let Some(&(_, stamped)) = next.next_if(|&&(published, _)| published == index) {
-						// A keyframe opening a group past a whole group's End is stamped there.
-						prop_assert!(stamped >= timestamp && (keyframe || stamped == timestamp));
-						newest = newest.max(Some(stamped));
-						skipping &= !keyframe;
-						if keyframe {
-							(latest, tainted) = (Some(stamped), false);
-						}
-						prop_assert!(
-							keyframe || !tainted || latest.is_none_or(|latest| timestamp >= latest),
-							"frame {index} at {timestamp} kept after a leading picture of {latest:?} was dropped"
-						);
-					} else {
-						let leading = tainted && !keyframe && latest.is_some_and(|latest| timestamp < latest);
-						prop_assert!(
-							newest.is_some_and(|newest| timestamp <= newest) || (skipping && !keyframe) || leading,
-							"frame {index} at {timestamp} was dropped above {newest:?}"
-						);
-						skipping |= keyframe;
-						tainted |= !keyframe && latest.is_some_and(|latest| timestamp < latest);
-					}
-				}
-				prop_assert!(next.peek().is_none(), "published a frame never accepted");
-				Ok(())
-			})
-			.unwrap();
+	/// A delta sharing the source timestamp of the keyframe that opened its group moves with it, even
+	/// after another keyframe continued the group.
+	#[test]
+	fn groups_never_overlap_when_a_delta_shares_a_moved_start() {
+		check_groups_never_overlap(vec![
+			(-5492, true, false),
+			(133_673, false, false),
+			(141_878, true, false),
+			(0, false, false),
+			(0, false, false),
+			(0, false, false),
+			(0, false, false),
+			(0, true, false),
+			(0, false, true),
+			(83_042, true, false),
+			(0, false, false),
+			(0, false, false),
+			(0, false, false),
+			(-48_958, false, false),
+		])
+		.unwrap();
 	}
 
 	#[tokio::test]

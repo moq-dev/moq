@@ -19,22 +19,13 @@ jobs:
       contents: read
       id-token: write
 
-  quic-interop:
-    uses: ./.github/workflows/quic-interop.yml
-    permissions:
-      contents: read
-      id-token: write
-
   runner-vm:
     uses: ./.github/workflows/runner-vm.yml
 
-  oss-scanner:
-    uses: ./.github/workflows/oss-scanner.yml
-
   android:
     uses: ./.github/workflows/android.yml
+    permissions:
+      contents: read
+      id-token: write
     with:
       emulator: true
-
-  kani:
-    uses: ./.github/workflows/suite-kani.yml

@@ -33,7 +33,7 @@
 use moq_net::Timestamp;
 
 use super::readback::{self, Readback, extent, finish};
-use crate::{Error, Frame, Size, Surface};
+use crate::{Color, Error, Frame, I420, Size, Surface};
 
 #[cfg(target_os = "windows")]
 mod dx12;
@@ -48,6 +48,20 @@ pub(super) use vulkan::render_node;
 
 fn err(message: impl std::fmt::Display) -> Error {
 	Error::render(anyhow::anyhow!("{message}"))
+}
+
+/// The space to convert `config`'s export into.
+///
+/// The conversions apply a matrix to gamma-encoded RGB and nothing else, and
+/// Metal draws into video-range buffers, so only the two SDR limited-range
+/// spaces come out as labelled.
+fn resolve(config: &crate::encode::Config) -> Result<Color, Error> {
+	match config.resolved_color() {
+		color @ (Color::BT601 | Color::BT709) => Ok(color),
+		color => Err(Error::Unsupported(format!(
+			"the export converts to Color::BT601 or Color::BT709, not the configured {color:?}"
+		))),
+	}
 }
 
 /// An encoder [`Exporter::new`] may settle on.
@@ -74,6 +88,7 @@ pub enum Route {
 pub struct Exporter {
 	device: wgpu::Device,
 	size: Size,
+	color: Color,
 	slots: Slots,
 }
 
@@ -105,19 +120,21 @@ impl Exporter {
 	/// `device` is not on the NVIDIA GPU and settles on an encoder that reads
 	/// frames back, rather than failing.
 	///
-	/// Textures are `config`'s size. The returned config is `config` with its
+	/// Textures are `config`'s size, and their pixels convert into its
+	/// [`color`](crate::encode::Config::color). The returned config is `config` with its
 	/// `backend` naming the encoder this settled on. Open the encoder with it
 	/// so it uses the same device as the probe on Linux and Windows.
 	///
 	/// # Errors
 	///
-	/// Fails when no encoder `config` allows takes this export. One named in
+	/// Fails when no encoder `config` allows takes this export, with
+	/// [`Error::BelowMinimum`] when a driver's minimum size is why. One named in
 	/// [`Backend::Named`](crate::encode::Backend::Named) that reads GPU surfaces fails
 	/// when it cannot read `device`'s, naming what is missing: on Linux open the
 	/// device with [`request_device`](super::request_device), which enables the
 	/// extension that shares a semaphore, on the GPU the encoder runs on. Also
 	/// fails for an [`encode::Config::color`](crate::encode::Config::color) other
-	/// than [`Color::infer`](crate::Color::infer)'s, the space this converts to.
+	/// than [`Color::BT601`] or [`Color::BT709`], the spaces this converts to.
 	pub async fn new(
 		device: &wgpu::Device,
 		queue: &wgpu::Queue,
@@ -143,17 +160,11 @@ impl Exporter {
 		config: &crate::encode::Config,
 		candidates: impl IntoIterator<Item = Candidate>,
 	) -> Result<(Self, crate::encode::Config, hang::catalog::VideoConfig), Error> {
-		let color = crate::Color::infer(config.size());
-		if let Some(configured) = config.color
-			&& configured != color
-		{
-			return Err(Error::Unsupported(format!(
-				"the export converts to {color:?}, not the configured {configured:?}; leave encode::Config::color unset"
-			)));
-		}
-
+		let color = resolve(config)?;
 		let auto = matches!(config.backend, crate::encode::Backend::Auto);
 		let mut refused = Vec::new();
+		// The first, so a picture raised to it opens the encoder preferred here.
+		let mut below = None;
 		for candidate in candidates {
 			let name = candidate.name;
 			let mut attempt = config.clone();
@@ -162,7 +173,7 @@ impl Exporter {
 				true => Route::Gpu,
 				false => Route::Readback,
 			};
-			match Self::probe(device, queue, &mut attempt, route).await {
+			match Self::probe(device, queue, &mut attempt, route, color).await {
 				Ok((exporter, rendition)) => {
 					// Pinned by name, the encoder no longer warns about this itself.
 					if auto && !candidate.hardware && !refused.is_empty() {
@@ -190,10 +201,15 @@ impl Exporter {
 				Err(e) => {
 					tracing::debug!(encoder = name, error = %e, "encoder unavailable, trying next");
 					refused.push(format!("{name}: {e}"));
+					below = below.or_else(|| crate::encode::backend::below(&attempt));
 				}
 			}
 		}
-		Err(Error::NoEncoder(refused.join("; ")))
+		let refused = refused.join("; ");
+		Err(match below {
+			Some(minimum) => minimum.error(config, refused),
+			None => Error::NoEncoder(refused),
+		})
 	}
 
 	/// Export over `route` to the encoder `config` names, proving it encodes a
@@ -203,9 +219,10 @@ impl Exporter {
 		queue: &wgpu::Queue,
 		config: &mut crate::encode::Config,
 		route: Route,
+		color: Color,
 	) -> Result<(Self, hang::catalog::VideoConfig), Error> {
 		let size = config.size();
-		let mut exporter = Self::open(device, queue, size, route)?;
+		let mut exporter = Self::open(device, queue, size, route, color)?;
 		#[cfg(target_os = "linux")]
 		{
 			config.input = exporter.input();
@@ -226,23 +243,25 @@ impl Exporter {
 		Ok((exporter, rendition))
 	}
 
-	/// Export `size` textures over `route`, failing when `device` cannot.
-	fn open(device: &wgpu::Device, queue: &wgpu::Queue, size: Size, route: Route) -> Result<Self, Error> {
+	/// Export `size` textures over `route` in `color`, failing when `device` cannot.
+	fn open(device: &wgpu::Device, queue: &wgpu::Queue, size: Size, route: Route, color: Color) -> Result<Self, Error> {
 		size.validate_nonzero("export")?;
 		let slots = match route {
 			Route::Readback => Slots::Readback(Readback::new(device, queue, size)?),
+			// Handed over as RGBA, which the encoder converts to its own color.
 			#[cfg(target_os = "linux")]
 			Route::Gpu => Slots::Vulkan(Box::new(vulkan::Export::open(device, queue, size)?)),
 			#[cfg(apple)]
-			Route::Gpu => Slots::Metal(metal::Export::open(device, queue, size)?),
+			Route::Gpu => Slots::Metal(metal::Export::open(device, queue, size, color)?),
 			#[cfg(target_os = "windows")]
-			Route::Gpu => Slots::Dx12(dx12::Export::open(device, queue, size)?),
+			Route::Gpu => Slots::Dx12(dx12::Export::open(device, queue, size, color)?),
 			#[cfg(not(any(target_os = "linux", apple, target_os = "windows")))]
 			Route::Gpu => return Err(Error::Unsupported("no GPU export on this platform".into())),
 		};
 		Ok(Self {
 			device: device.clone(),
 			size,
+			color,
 			slots,
 		})
 	}
@@ -295,7 +314,9 @@ impl Exporter {
 		)?;
 
 		let wait = match &mut self.slots {
-			Slots::Readback(readback) => readback.copy(texture)?.map(Wait::Readback),
+			Slots::Readback(readback) => readback
+				.copy(texture)?
+				.map(|pending| Wait::Readback(pending, self.color)),
 			#[cfg(target_os = "linux")]
 			Slots::Vulkan(export) => export.copy(texture)?.map(Wait::Vulkan),
 			#[cfg(apple)]
@@ -319,7 +340,8 @@ pub struct Pending {
 }
 
 enum Wait {
-	Readback(readback::Pending),
+	/// The copy, and the space to convert it into.
+	Readback(readback::Pending, Color),
 	#[cfg(target_os = "linux")]
 	Vulkan(vulkan::Copy),
 	#[cfg(apple)]
@@ -332,9 +354,10 @@ impl Pending {
 	/// Block until the copy lands, then hand back the frame for an encoder.
 	pub fn wait(self) -> Result<Frame, Error> {
 		let surface = match self.wait {
-			Wait::Readback(pending) => {
+			Wait::Readback(pending, color) => {
 				let rgba = pending.wait()?;
-				Surface::rgba(rgba.data(), rgba.size())?
+				let size = rgba.size();
+				Surface::I420(I420::from_rgba(rgba.data(), size.width * 4, size, color)?)
 			}
 			#[cfg(target_os = "linux")]
 			Wait::Vulkan(copy) => copy.wait(&self.device)?,
@@ -543,7 +566,7 @@ pub(crate) mod tests {
 		let (device, queue) = gpu().await.expect("a GPU adapter");
 		let size = Size::new(64, 32);
 		let red = texture(&device, &queue, size, [255, 0, 0, 255]);
-		let mut exporter = Exporter::open(&device, &queue, size, Route::Readback).unwrap();
+		let mut exporter = Exporter::open(&device, &queue, size, Route::Readback, Color::BT601).unwrap();
 		assert_eq!(exporter.route(), Route::Readback);
 
 		let mut held: Vec<_> = (0..Exporter::DEPTH)
@@ -655,17 +678,120 @@ pub(crate) mod tests {
 		);
 	}
 
-	/// The export converts to the space a player assumes for its size, so a
-	/// config labelled otherwise is refused before any encoder opens.
+	/// A picture below an encoder's minimum fails with that minimum, as opening the
+	/// encoder does, whatever else refused before it.
 	#[tokio::test]
 	#[ignore = "needs a GPU; run by just rs render-sw"]
-	async fn refuses_a_color_it_does_not_convert_to() {
+	async fn a_picture_below_the_minimum_names_it() {
+		use crate::encode::backend::probe;
+
 		let (device, queue) = gpu().await.expect("a GPU adapter");
-		let mut config = crate::encode::Config::new(640, 480, crate::FrameRate::new(30, 1).unwrap());
-		config.color = Some(crate::Color::BT709);
-		let Err(err) = Exporter::new(&device, &queue, &config).await else {
-			panic!("exported BT.601 pixels under a BT.709 label");
+		let config = crate::encode::Config::new(64, 64, crate::FrameRate::new(30, 1).unwrap());
+		let candidates = ["missing", probe::MINIMUM].map(|name| Candidate {
+			name,
+			hardware: true,
+			gpu: false,
+		});
+		let Err(err) = Exporter::settle(&device, &queue, &config, candidates).await else {
+			panic!("exported to an encoder that takes no picture this small");
 		};
-		assert!(matches!(err, Error::Unsupported(_)), "{err}");
+		assert!(
+			matches!(
+				&err,
+				Error::BelowMinimum { size, min_width: Some(probe::MIN_WIDTH), min_height: None, tried, .. }
+					if *size == Size::new(64, 64) && tried.contains("missing: ")
+			),
+			"{err:?}"
+		);
+	}
+
+	/// Only the spaces the conversions really produce are taken; any other would
+	/// label pixels as something they are not.
+	#[test]
+	fn converts_to_the_sdr_limited_spaces_alone() {
+		use crate::color::{Matrix, Primaries, Range, Transfer};
+
+		let convert = |height, color| {
+			let mut config = crate::encode::Config::new(640, height, crate::FrameRate::new(30, 1).unwrap());
+			config.color = color;
+			resolve(&config)
+		};
+		for height in [360, 720] {
+			assert_eq!(convert(height, None).unwrap(), Color::infer(Size::new(640, height)));
+			for color in [Color::BT601, Color::BT709] {
+				assert_eq!(convert(height, Some(color)).unwrap(), color);
+			}
+			let bt2020 = Color {
+				matrix: Matrix::Bt2020,
+				primaries: Primaries::Bt2020,
+				..Color::BT709
+			};
+			for color in [
+				Color::BT601.with_range(Range::Full),
+				Color::BT709.with_range(Range::Full),
+				bt2020,
+				Color {
+					transfer: Transfer::Pq,
+					..bt2020
+				},
+				Color {
+					transfer: Transfer::Hlg,
+					..Color::BT709
+				},
+				Color {
+					primaries: Primaries::Bt2020,
+					..Color::BT709
+				},
+				Color {
+					matrix: Matrix::Bt601,
+					..Color::BT709
+				},
+			] {
+				let err = convert(height, Some(color)).unwrap_err();
+				assert!(matches!(err, Error::Unsupported(_)), "{color:?}: {err}");
+			}
+		}
+	}
+
+	/// Red exported in the space its size would not infer comes out in that
+	/// space, and the encoder's SPS declares it.
+	#[cfg(any(apple, target_os = "windows", feature = "openh264"))]
+	pub(crate) async fn exports_the_configured_color(device: wgpu::Device, queue: wgpu::Queue, backend: &str) {
+		use crate::encode::backend::test_util::{BT601_DESCRIBED, BT709_DESCRIBED, declared_color};
+
+		for (size, color, described) in [
+			(Size::new(640, 360), Color::BT709, BT709_DESCRIBED),
+			(Size::new(1280, 720), Color::BT601, BT601_DESCRIBED),
+		] {
+			let mut config = crate::encode::Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(backend.into());
+			config.color = Some(color);
+			let (mut exporter, config, _) = Exporter::new(&device, &queue, &config).await.unwrap();
+
+			let red = texture(&device, &queue, size, [255, 0, 0, 255]);
+			let frame = exporter.copy(&red, Timestamp::ZERO).unwrap().unwrap().wait().unwrap();
+			assert_eq!(frame.surface.color(), Some(color), "{size}");
+
+			let mut encoder = crate::encode::Encoder::new(&config).unwrap();
+			let mut encoded = encoder.encode_all(&frame).unwrap();
+			encoded.extend(encoder.flush_all().unwrap());
+			assert_eq!(declared_color(&encoded[0].payload), Some(described), "{size}");
+
+			let i420 = frame.surface.into_i420().unwrap();
+			let expected = color.coefficients().apply([255, 0, 0]);
+			let actual = [i420.y()[0], i420.u()[0], i420.v()[0]];
+			assert!(
+				actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 3),
+				"{size} {color:?}: {actual:?}, expected {expected:?}"
+			);
+		}
+	}
+
+	#[cfg(feature = "openh264")]
+	#[tokio::test]
+	#[ignore = "needs a GPU and OpenH264; run by just rs render-sw"]
+	async fn the_readback_route_exports_the_configured_color() {
+		let (device, queue) = gpu().await.expect("a GPU adapter");
+		exports_the_configured_color(device, queue, "openh264").await;
 	}
 }

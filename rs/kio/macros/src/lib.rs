@@ -258,7 +258,7 @@ fn expand(args: Args, mut item: ItemImpl) -> syn::Result<TokenStream> {
 		#item
 
 		#[doc = #doc]
-		#[allow(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
+		#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
 		enum #state {
 			/// Not polled yet.
 			Start,
@@ -271,7 +271,7 @@ fn expand(args: Args, mut item: ItemImpl) -> syn::Result<TokenStream> {
 
 		impl #state {
 			/// The wait it is parked at, for logs and drop handlers.
-			#[allow(dead_code, reason = "inspection only")]
+			#[expect(dead_code, reason = "inspection only")]
 			fn name(&self) -> &'static str {
 				match self {
 					#state::Start => "Start",
@@ -485,7 +485,7 @@ fn lower(args: &Args, stmts: &[Stmt]) -> syn::Result<(TokenStream, Vec<Variant>)
 		if let Stmt::Local(local) = &mut segments[k][i] {
 			local
 				.attrs
-				.push(syn::parse_quote!(#[allow(unused_mut, reason = "mutated after a wait")]));
+				.push(syn::parse_quote!(#[expect(unused_mut, reason = "mutated after a wait")]));
 		}
 	}
 
@@ -532,7 +532,7 @@ fn lower(args: &Args, stmts: &[Stmt]) -> syn::Result<(TokenStream, Vec<Variant>)
 			quote! { self.#field = #state::Done; }
 		} else {
 			quote! {
-				#[allow(unused_mut, reason = "mutated after a wait")]
+				#[expect(unused_mut, reason = "mutated after a wait")]
 				let #state::#name(#storage { #(#owned,)* .. }) = ::core::mem::replace(&mut self.#field, #state::Done) else {
 					::core::unreachable!()
 				};
@@ -545,7 +545,7 @@ fn lower(args: &Args, stmts: &[Stmt]) -> syn::Result<(TokenStream, Vec<Variant>)
 		arms.push(quote! {
 			#state::#name(_) => {
 				let #ready = {
-					#[allow(unused_variables, reason = "bound for the poll")]
+					#[expect(unused_variables, reason = "bound for the poll")]
 					let #state::#name(#storage { #(#borrowed,)* .. }) = &mut self.#field else {
 						::core::unreachable!()
 					};

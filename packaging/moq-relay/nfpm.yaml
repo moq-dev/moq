@@ -40,35 +40,41 @@ contents:
     file_info:
       mode: 0644
 
+  # Creates the user the unit runs as; postinstall.sh applies it.
+  - src: packaging/moq-relay/sysusers.conf
+    dst: /usr/lib/sysusers.d/moq-relay.conf
+    file_info:
+      mode: 0644
+
   # Opt-in: copied into moq-relay.service.d to make a restart a handoff.
   - src: packaging/moq-relay/handoff.conf
     dst: /usr/share/moq-relay/handoff.conf
     file_info:
       mode: 0644
 
-# Per-packager overrides for distro-specific runtime dependencies.
+scripts:
+  postinstall: packaging/moq-relay/postinstall.sh
+
+# Per-packager overrides for distro-specific runtime dependencies. `moq` ships
+# moq-auth.service, which the default relay.toml asks about every session; a host
+# with its own auth server can skip recommended packages.
 overrides:
   deb:
     depends:
       - libc6 (>= 2.34)
     recommends:
       - systemd
-    suggests:
       - moq
   rpm:
     depends:
       - glibc >= 2.34
     recommends:
       - systemd
-    suggests:
       - moq
 
 deb:
   fields:
     Bugs: https://github.com/moq-dev/moq/issues
-  triggers:
-    interest:
-      - update-systemd-units
 
 rpm:
   group: Applications/Internet

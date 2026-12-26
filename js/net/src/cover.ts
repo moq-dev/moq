@@ -368,6 +368,18 @@ export class Counts<K extends number | bigint> {
 		return last(this.#root);
 	}
 
+	/** The highest key held below `limit`. */
+	before(limit: K): K | undefined {
+		let found: K | undefined;
+		for (let node = this.#root; node; ) {
+			if (node.key < limit) {
+				found = node.key;
+				node = node.right;
+			} else node = node.left;
+		}
+		return found;
+	}
+
 	/** The keys held at or below `limit`, lowest first, costing those keys and one descent. */
 	through(limit: K): K[] {
 		const keys: K[] = [];

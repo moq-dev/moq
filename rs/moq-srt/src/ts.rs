@@ -11,6 +11,8 @@ use moq_net::origin;
 
 use crate::Result;
 
+mod join;
+
 /// Which programs of a multi-program MPEG-TS an ingest publishes.
 ///
 /// Without one, a semantic ingest whose PAT lists more than one program fails with
@@ -95,7 +97,9 @@ enum Importer {
 }
 
 /// What a finished [`Publisher`] holds to keep serving its broadcasts.
-enum Ended {
+pub(crate) struct Ended(#[expect(dead_code, reason = "held so finished tracks stay servable")] EndedKind);
+
+enum EndedKind {
 	Passthrough {
 		_finished: Box<ts::passthrough::Finished>,
 		_mux: Box<Multiplex>,
@@ -209,43 +213,67 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalogs included, keeping each
 	/// finished broadcast up for `linger`.
-	pub fn finish(self, linger: Duration) -> Result<moq_mux::Linger<impl Sized + Send>> {
+	pub fn finish(self, linger: Duration) -> Result<moq_mux::Linger<Ended>> {
+		self.complete(linger, false)
+	}
+
+	/// Finish already-decoded media on cooperative stop without flushing cut trailing PES or
+	/// failing if no track was declared yet.
+	pub fn finish_partial(self, linger: Duration) -> Result<moq_mux::Linger<Ended>> {
+		self.complete(linger, true)
+	}
+
+	fn complete(self, linger: Duration, partial: bool) -> Result<moq_mux::Linger<Ended>> {
 		let Self {
 			importer, log, span, ..
 		} = self;
 		let (ended, broadcasts, stats) = match importer {
 			Importer::Passthrough(import, mut mux) => {
-				let finished = import.finish()?;
-				if !mux.announce()? {
+				let finished = if partial {
+					import.finish_partial()?
+				} else {
+					import.finish()?
+				};
+				if !partial && !mux.announce()? {
 					return Err(moq_mux::Error::from(ts::Error::Empty("the first passthrough group")).into());
 				}
 				mux.catalog.finish()?;
 				let broadcasts = vec![mux.route.broadcast().clone()];
-				let ended = Ended::Passthrough {
+				let ended = Ended(EndedKind::Passthrough {
 					_finished: Box::new(finished),
 					_mux: mux,
-				};
+				});
 				return Ok(moq_mux::Linger::new(broadcasts, ended, linger));
 			}
 			Importer::One(republish) => {
-				let finished = republish.finish().map_err(moq_mux::Error::from)?;
+				let finished = if partial {
+					republish.finish_partial()
+				} else {
+					republish.finish()
+				}
+				.map_err(moq_mux::Error::from)?;
 				let broadcasts = vec![finished.broadcast().clone()];
 				let stats = finished.stats();
 				(
-					Ended::One {
+					Ended(EndedKind::One {
 						_finished: Box::new(finished),
-					},
+					}),
 					broadcasts,
 					stats,
 				)
 			}
 			Importer::All(programs) => {
-				let finished = programs.finish().map_err(moq_mux::Error::from)?;
+				let finished = if partial {
+					programs.finish_partial()
+				} else {
+					programs.finish()
+				}
+				.map_err(moq_mux::Error::from)?;
 				let (broadcasts, stats) = (finished.broadcasts(), finished.stats());
 				(
-					Ended::All {
+					Ended(EndedKind::All {
 						_finished: Box::new(finished),
-					},
+					}),
 					broadcasts,
 					stats,
 				)
@@ -272,6 +300,20 @@ pub(crate) struct Options {
 	pub follow: Duration,
 	/// Follow another identity replacing the broadcast, as a full program switch.
 	pub stitch: bool,
+	/// Which broadcast to start on.
+	pub join: Join,
+	/// Initial remux padding ceiling from the negotiated rate.
+	pub max_mux_rate: Option<u64>,
+}
+
+/// Which broadcast an egress starts on. One it already plays drains to its end either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Join {
+	/// Whichever serves the path, one that already finished included.
+	#[default]
+	Any,
+	/// One still producing media, waiting past any that finished.
+	Live,
 }
 
 /// Follow the path across publisher changes in either output mode.
@@ -293,24 +335,30 @@ impl Options {
 impl Subscriber {
 	/// Returns `Ok(None)` if the broadcast can never be served (path outside the
 	/// consumer's scope, or the origin closed). Otherwise waits for the broadcast
-	/// to be announced, so a caller may connect before the publisher does.
+	/// to be announced, so a caller may connect before the publisher does, and with
+	/// [`Join::Live`] for one still producing media.
 	pub(crate) async fn new(origin: &origin::Consumer, path: &str, options: Options) -> Result<Option<Self>> {
 		let Ok(mut following) = origin.follow(path, None) else {
 			return Ok(None);
 		};
 
 		// Join the broadcast once announced. The export resolves any referenced sibling
-		// broadcast (the catalog `broadcast` field) through the same origin.
-		let broadcast = match following.available().await {
-			Ok(Some(broadcast)) => broadcast,
-			// The first change is always an identity.
-			Ok(None) => return Ok(None),
-			Err(moq_net::Error::Closed) => return Ok(None),
-			Err(err) => return Err(err.into()),
+		// broadcast (the catalog `broadcast` field) through the same origin. The first identity
+		// followed may be a cold claim's, which the catalog follows onto its job; the follower
+		// governs every change after that.
+		let (source, _probe) = match options.join {
+			Join::Any => match following.available().await {
+				Ok(Some(broadcast)) => (moq_mux::Source::new(origin.clone(), broadcast), None),
+				// The first change is always an identity.
+				Ok(None) => return Ok(None),
+				Err(moq_net::Error::Closed) => return Ok(None),
+				Err(err) => return Err(err.into()),
+			},
+			Join::Live => match join::live(origin, &mut following, options.passthrough).await? {
+				Some(live) => (live.source, Some(live.probe)),
+				None => return Ok(None),
+			},
 		};
-		// The first identity followed may be a cold claim's, which the catalog follows onto its
-		// job; the follower governs every change after that.
-		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let format = moq_mux::catalog::CatalogFormat::Hang;
 		Ok(Some(if options.passthrough {
 			let release = ts::Release::new(source, format, options.latency).await?;
@@ -318,6 +366,10 @@ impl Subscriber {
 		} else {
 			let catalog = source.catalog::<ts::Ext>(format).await?;
 			let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
+			let export = match options.max_mux_rate {
+				Some(rate) => export.with_max_mux_rate(rate),
+				None => export,
+			};
 			Self::Semantic(options.follow(export)?)
 		}))
 	}

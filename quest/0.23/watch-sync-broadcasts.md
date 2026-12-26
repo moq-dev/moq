@@ -24,7 +24,3 @@ Public API: breaking in `@moq/watch` (`PlayerInput.timeline`, `SyncInput.clock`,
 ## Closes
 
 - [#9612](https://github.com/moq-dev/moq/issues/9612) - watch: play sibling broadcasts in sync through `sync.clock`
-
-## Related
-
-- [Data tracks in sync](/quest/parked/watch-data-sync.md) - also registers new kinds of track with `Sync`

@@ -18,9 +18,10 @@ on:
     # or its API shouldn't queue one.
     paths:
       - "rs/**"
+      - "sh/rs/release.sh"
+      - "sh/rs/release-tags.py"
+      - "sh/rs/verify-packages.py"
       # The Nix build plan, which no crate reads.
-      - "!rs/Cargo.nix"
-      - "!rs/crate-hashes.json"
       - "justfile"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -34,9 +35,50 @@ on:
   workflow_dispatch:
 
 jobs:
+  # crates.io's trusted-publishing token expires 30 minutes after release-plz
+  # mints it, too short to also build every tarball. Build them first, in a job
+  # without write credentials; rerunning a failed publish skips this one.
+  verify:
+    name: Verify packages
+    runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
+    permissions:
+      contents: read
+      pull-requests: read
+      # For the Rust cache's read-only key.
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/nix
+
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+
+      # For the merge of a release PR, `release-plz release` publishes the PR's
+      # last commit rather than the merge, whose tree differs if the PR was behind.
+      - name: Check out the commit release-plz publishes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq 'map(select(.head.ref | startswith("release-plz-")))[0].head.sha // empty')
+          if [ -n "$head" ] && git merge-base --is-ancestor "$head" "$GITHUB_SHA"; then
+            git checkout --detach "$head"
+          fi
+
+      - name: Verify packages
+        run: nix develop .#rs --command just rs verify-packages
+
   release:
     name: Plz
 
+    needs: verify
     runs-on: ubuntu-latest
     if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
     # Write credentials live in the `publish` Environment, which only protected
@@ -60,7 +102,7 @@ jobs:
       # Generating a GitHub token, so that PRs and tags created by
       # the release-plz-action can trigger actions workflows.
       - name: Generate GitHub token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: generate-token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -98,6 +140,9 @@ jobs:
         run: nix develop .#rs --command just rs release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+          # The tagger of any tag release-plz left missing.
+          GIT_COMMITTER_NAME: moq-bot[bot]
+          GIT_COMMITTER_EMAIL: 186640430+moq-bot[bot]@users.noreply.github.com
 
       # release-plz updates only the workspace lockfile. Refresh the Nix plan
       # and standalone path dependencies before the release queue checks them.
@@ -121,12 +166,11 @@ jobs:
           git fetch --no-tags origin "refs/heads/$branch"
           git checkout --detach FETCH_HEAD
           # The release-plz branch can predate the named dev shells.
-          nix develop --command just rs cargo-nix
           nix develop --command just version sync-locks
-          git add -u -- rs/Cargo.nix rs/crate-hashes.json '*/Cargo.lock'
+          git add -u -- '*/Cargo.lock'
           if git diff --cached --quiet; then
-            echo "Nix plan and standalone lockfiles are current."
+            echo "Standalone lockfiles are current."
             exit 0
           fi
-          git commit --message "chore: refresh Nix plan and standalone lockfiles"
+          git commit --message "chore: refresh standalone lockfiles"
           git push origin "HEAD:refs/heads/$branch"

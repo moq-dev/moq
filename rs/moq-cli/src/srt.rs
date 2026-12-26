@@ -5,12 +5,29 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use moq_srt::{Encryption, Export, Import, ImportMode, Passphrase, Server};
+use moq_srt::{Encryption, Export, Import, ImportMode, KeySize, Passphrase, Server};
 use moq_tokio::RedactedUrl;
 use url::Url;
 
 use crate::args::TsProgram;
 use crate::moq::{ImportTarget, notify_ready};
+
+/// AES key length in bytes for encrypted SRT (`16`, `24`, or `32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PbKeyLen(pub KeySize);
+
+impl std::str::FromStr for PbKeyLen {
+	type Err = &'static str;
+
+	fn from_str(value: &str) -> Result<Self, Self::Err> {
+		match value {
+			"16" => Ok(Self(KeySize::Aes128)),
+			"24" => Ok(Self(KeySize::Aes192)),
+			"32" => Ok(Self(KeySize::Aes256)),
+			_ => Err("SRT pbkeylen must be 16, 24, or 32"),
+		}
+	}
+}
 
 /// SRT endpoint args: exactly one of `--connect` (dial) / `--listen` (bind).
 #[derive(usage_rs::Args, Clone)]
@@ -30,6 +47,12 @@ pub struct Args {
 	#[usage(long, env = "MOQ_SRT_PASSPHRASE")]
 	pub passphrase: Option<Passphrase>,
 
+	/// AES key length in bytes: 16 (AES-128, default), 24 (AES-192), or 32 (AES-256).
+	/// `--connect` encrypts with it; `--listen` refuses callers with a shorter key.
+	/// Requires a passphrase.
+	#[usage(long, env = "MOQ_SRT_PBKEYLEN", choices("16", "24", "32"))]
+	pub pbkeylen: Option<PbKeyLen>,
+
 	/// Requested SRT latency in both directions. Export uses the larger of this and
 	/// the receiver's requested latency. Only remuxing needs at least a second.
 	#[usage(long, default = "500ms")]
@@ -37,25 +60,58 @@ pub struct Args {
 }
 
 impl Args {
-	/// Resolve the query before starting any stage, even ones preceding this dial.
-	pub fn resolve_passphrase(&mut self) -> anyhow::Result<()> {
-		// Usage treats a non-Unicode environment value as absent. Never let that select plaintext.
+	/// Resolve encryption settings from the environment and `--connect` URL query before starting
+	/// any stage, even ones preceding this dial.
+	pub fn resolve_encryption(&mut self) -> anyhow::Result<()> {
+		// Usage treats a non-Unicode environment value as absent. Never let that select plaintext
+		// or silently fall back to the default key size.
 		anyhow::ensure!(
 			std::env::var_os("MOQ_SRT_PASSPHRASE").is_none_or(|value| value.to_str().is_some()),
 			"MOQ_SRT_PASSPHRASE must be valid UTF-8"
 		);
+		anyhow::ensure!(
+			std::env::var_os("MOQ_SRT_PBKEYLEN").is_none_or(|value| value.to_str().is_some()),
+			"MOQ_SRT_PBKEYLEN must be valid UTF-8"
+		);
 		if let Some(url) = &self.connect {
 			for (key, value) in url.query_pairs() {
-				if key == "passphrase" {
-					anyhow::ensure!(
-						self.passphrase.is_none(),
-						"set the SRT passphrase only once via --passphrase, MOQ_SRT_PASSPHRASE or the URL"
-					);
-					self.passphrase = Some(value.parse()?);
+				match key.as_ref() {
+					"passphrase" => {
+						anyhow::ensure!(
+							self.passphrase.is_none(),
+							"set the SRT passphrase only once via --passphrase, MOQ_SRT_PASSPHRASE or the URL"
+						);
+						self.passphrase = Some(value.parse()?);
+					}
+					"pbkeylen" => {
+						anyhow::ensure!(
+							self.pbkeylen.is_none(),
+							"set the SRT key length only once via --pbkeylen, MOQ_SRT_PBKEYLEN or the URL"
+						);
+						self.pbkeylen = Some(value.parse().map_err(anyhow::Error::msg)?);
+					}
+					_ => {}
 				}
 			}
 		}
+		if self.pbkeylen.is_some() {
+			anyhow::ensure!(
+				self.passphrase.is_some(),
+				"SRT --pbkeylen / MOQ_SRT_PBKEYLEN / pbkeylen requires a passphrase"
+			);
+		}
 		Ok(())
+	}
+
+	/// Build the library encryption config from the resolved passphrase and key length.
+	pub fn encryption(&self) -> Option<Encryption> {
+		self.passphrase.clone().map(|passphrase| {
+			let mut encryption = Encryption::new(passphrase);
+			if let Some(pbkeylen) = self.pbkeylen {
+				encryption.key_size = pbkeylen.0;
+			}
+			encryption
+		})
 	}
 }
 
@@ -141,19 +197,29 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 	let ImportTarget { origin, name, ingest } = target;
 	let program = args.program();
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
-	tracing::info!(%addr, %name, "SRT listening (import)");
+	let mut server = Server::bind(addr, config(args.endpoint.latency.into()))
+		.await
+		.with_context(|| format!("failed to bind SRT listener at {addr}"))?;
+	tracing::info!(addr = %server.local_addr(), %name, "SRT listening (import)");
 	notify_ready();
 
-	while let Some(publish) = server.accept_publish(&name).await {
+	// Each session finishes its tracks once the ingest stops, so they are joined before returning.
+	let mut sessions = tokio::task::JoinSet::new();
+	while let Some(Some(publish)) = crate::moq::until_stopped(&ingest.stop, server.accept_publish(&name)).await {
+		// Reaped as it goes, so a long-lived listener holds only its live sessions.
+		while let Some(result) = sessions.try_join_next() {
+			if let Err(err) = result {
+				tracing::error!(%name, %err, "SRT ingest task failed");
+			}
+		}
 		let origin = origin.clone();
 		let name = name.clone();
 		let ingest = ingest.clone();
-		let passphrase = args.endpoint.passphrase.clone();
-		tokio::spawn(async move {
+		let encryption = args.endpoint.encryption();
+		sessions.spawn(async move {
 			let mut import = Import::new(&origin, name.clone());
 			import.ingest = ingest;
-			import.encryption = passphrase.map(Encryption::new);
+			import.encryption = encryption;
 			import.mode = ImportMode::Semantic(program);
 			if args.passthrough {
 				import.mode = ImportMode::Passthrough;
@@ -163,6 +229,11 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 				tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
 			}
 		});
+	}
+	while let Some(result) = sessions.join_next().await {
+		if let Err(err) = result {
+			tracing::error!(%name, %err, "SRT ingest task failed");
+		}
 	}
 
 	Ok(())
@@ -176,20 +247,22 @@ pub async fn listen_export(
 	args: ExportArgs,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
+	let mut server = Server::bind(addr, config(args.endpoint.latency.into()))
+		.await
+		.with_context(|| format!("failed to bind SRT listener at {addr}"))?;
 	let (follow, stitch) = (args.follow.into(), args.stitch);
-	tracing::info!(%addr, %name, "SRT listening (export)");
+	tracing::info!(addr = %server.local_addr(), %name, "SRT listening (export)");
 	notify_ready();
 
 	while let Some(play) = server.accept_play(&name).await {
 		let origin = origin.clone();
 		let name = name.clone();
-		let passphrase = args.endpoint.passphrase.clone();
+		let encryption = args.endpoint.encryption();
 		tokio::spawn(async move {
 			let mut export = Export::new(&origin, name.clone());
 			export.follow = follow;
 			export.stitch = stitch;
-			export.encryption = passphrase.map(Encryption::new);
+			export.encryption = encryption;
 			export.passthrough = args.passthrough;
 			if let Err(err) = play.accept(export).await {
 				tracing::warn!(%name, %err, "SRT request ended with error");
@@ -202,7 +275,11 @@ pub async fn listen_export(
 
 /// Dial a remote SRT server and pull its stream into the Origin under `target.name` (import).
 pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) -> anyhow::Result<()> {
-	let (addr, resource) = parse_url(&url).await?;
+	let stop = target.ingest.stop.clone();
+	let Some(parsed) = crate::moq::until_stopped(&stop, parse_url(&url)).await else {
+		return Ok(());
+	};
+	let (addr, resource) = parsed?;
 	let name = moq_net::Path::new(&target.name)?;
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pulling");
 	notify_ready();
@@ -214,7 +291,7 @@ pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) ->
 	if args.passthrough {
 		import.mode = ImportMode::Passthrough;
 	}
-	import.encryption = args.endpoint.passphrase.map(Encryption::new);
+	import.encryption = args.endpoint.encryption();
 	client.pull(import).await.map_err(suggest_program)
 }
 
@@ -235,7 +312,7 @@ pub async fn connect_export(
 	export.follow = args.follow.into();
 	export.stitch = args.stitch;
 	export.passthrough = args.passthrough;
-	export.encryption = args.endpoint.passphrase.map(Encryption::new);
+	export.encryption = args.endpoint.encryption();
 	Ok(client.publish(export).await?)
 }
 

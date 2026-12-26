@@ -28,7 +28,9 @@
 //! newly covers, and kept like a replaced copy. A switch asks the same way for the groups
 //! below the boundary that the reader still lacks, from the lowest one no replaced copy holds
 //! under its cap, and again once a replaced copy fails: one late, reordered, or in flight on
-//! the replaced route still arrives within the reader's budget, as it would on one cursor.
+//! the replaced route still arrives within the reader's budget, as it would on one cursor. An
+//! ordered read counts that budget once for each gap, from when a group above it first arrived,
+//! however many routes it is switched through meanwhile.
 //!
 //! A group carries on across the switch through its [`Recover`]: once its copy stalls while
 //! a newer route serves, it continues from the serving route's copy of the same group at the
@@ -69,7 +71,7 @@ use super::idle::{Idle, Walk};
 use super::record::{Pending, Record, Report};
 use super::skips::Skips;
 use super::subscription::{
-	Accounted, Budget, Containing, Cover, Holdings, Joining, Position, Resolved, Subscription, Unheld, Window,
+	Accounted, Budget, Containing, Cover, Holdings, Position, Resolved, Subscription, Unheld, Window,
 };
 use super::track::Failure;
 use crate::ledger;
@@ -125,6 +127,9 @@ struct Route {
 	/// The serving route's copy; `None` while nobody reads the track, between routes, or
 	/// once the front let go.
 	copy: Option<track::Consumer>,
+	/// The last generation whose route was withdrawn: it refuses anything new, while what it
+	/// accepted runs to its end.
+	withdrawn: Option<u64>,
 	/// The copy the front let go of when nobody read the track, until the front serves
 	/// another or its source detaches: a whole group it still caches is served without
 	/// waking the front. A lazy handle, so it keeps neither the copy nor its route alive.
@@ -139,11 +144,34 @@ struct Route {
 	/// The id the next stage takes.
 	next_stage: u64,
 	/// Bumped each time the table moves while the serving route still wins: the news a
-	/// fetched group its route withdrew waits for, as the copy it was asked of stays.
+	/// group its route withdrew waits for, as the copy it was asked of stays.
 	news: u64,
+	/// The `news` when `copy`'s route was asked for it, before its info arrived. A group lost
+	/// after the table moved may already have the news it waits for.
+	served_at: u64,
+	/// The copy the track comes from: the selected route's, unless that has yet to ask for one.
+	/// Not always `copy`, which may drain from the route before.
+	via: Option<track::Consumer>,
 }
 
 impl Route {
+	/// Whether the front stages a copy to replace the serving one, so what that one closed short
+	/// may continue there. A withdrawn one's groups end as with one route instead.
+	fn replacing(&self) -> bool {
+		self.staged.is_some() && self.withdrawn != Some(self.generation)
+	}
+
+	/// The copy a withdrawn route left, serving or the one the track ended on, and its generation.
+	/// It refuses every fetch, so a group that closed ends as it closed once it does.
+	fn settling(&self) -> Option<(u64, track::Consumer)> {
+		let (generation, copy) = match &self.phase {
+			Phase::Finished { last, .. } => last.clone(),
+			_ => (self.generation, self.copy.clone()),
+		};
+		let copy = copy.filter(|copy| self.withdrawn == Some(generation) && !route_lost(copy))?;
+		Some((generation, copy))
+	}
+
 	/// Ready once the route moved past `generation`, or the track ended. Reads only the
 	/// route and `generation`, so a [`kio::Watch`] may skip it while neither changed.
 	fn moved_past(&self, generation: u64) -> Poll<()> {
@@ -259,21 +287,21 @@ impl Producer {
 	/// Subscribe `copy` to the readers' demand, with each reader resuming where it got to,
 	/// lending it the frames held of the group the demand resumes past.
 	pub(super) fn subscribe(&self, copy: &track::Consumer, demand: Subscription, subscribers: usize) -> Held {
-		let (demand, head) = self.asked(demand, subscribers);
+		let (demand, handoff) = self.asked(demand, subscribers);
 		let resume = demand.resume;
 		let mut sub = copy.subscribe(demand);
 		// Until a reader's copy counts what it reads, stand in for them, so a group that lands
 		// first is still owed.
 		sub.stand_in(self.front);
 		// Once subscribed, so the copy's state exists to hold the loan.
-		if let (Some(head), Some(resume)) = (head, resume) {
-			sub.lend_head(resume.group, head);
+		if let (Some(handoff), Some(resume)) = (handoff, resume) {
+			sub.lend_head(resume.group, &handoff);
 		}
 		Held::new(sub)
 	}
 
-	/// [`Self::subscribe`]'s demand, and the head it resumes past.
-	fn asked(&self, mut demand: Subscription, subscribers: usize) -> (Subscription, Option<Arc<group::Head>>) {
+	/// [`Self::subscribe`]'s demand, and the hand-off of the head it resumes past.
+	fn asked(&self, mut demand: Subscription, subscribers: usize) -> (Subscription, Option<Arc<group::Handoff>>) {
 		// A subscription not yet polled still needs the original ranges, so never narrow the
 		// aggregate until every contribution is here.
 		let Some(readers) = self.readers(subscribers) else {
@@ -298,7 +326,7 @@ impl Producer {
 		(demand.ranges, demand.placed) = split(ranges);
 		let resume = resume.lowest();
 		demand.resume = resume.as_ref().map(|(resume, _)| *resume);
-		(demand, resume.map(|(_, head)| head))
+		(demand, resume.map(|(_, handoff)| handoff))
 	}
 
 	/// Keep `held` asking for the readers' demand of `weak`, as [`Self::subscription`] folds
@@ -334,8 +362,8 @@ impl Producer {
 				// Asked whole, it resumes where the readers got to, as a new copy is asked. An edit
 				// keeps that resume, as a reader's own copy does.
 				let resume = resume.lowest();
-				if let Some((resume, head)) = &resume {
-					held.sub.lend_head(resume.group, head.clone());
+				if let Some((resume, handoff)) = &resume {
+					held.sub.lend_head(resume.group, handoff);
 				}
 				let resume = resume.map(|(resume, _)| resume);
 				let (ranges, placed) = split(ranges);
@@ -387,17 +415,18 @@ impl Producer {
 	/// Stage `copy`, whose info is still in flight, for fetches until the returned
 	/// [`Staged`] is spliced with [`Self::splice`] or dropped.
 	pub(super) fn stage(&self, copy: track::Consumer) -> Staged {
-		let id = match self.state.write() {
+		let (id, news) = match self.state.write() {
 			Ok(mut route) => {
 				let id = route.next_stage;
 				route.next_stage += 1;
 				route.staged = Some((id, copy));
-				id
+				(id, route.news)
 			}
-			Err(_) => u64::MAX,
+			Err(_) => (u64::MAX, 0),
 		};
 		Staged {
 			id,
+			news,
 			state: self.state.clone(),
 		}
 	}
@@ -411,13 +440,15 @@ impl Producer {
 	/// Serve the track from `copy`, the one `staged` was made for, subscribing every reader
 	/// to it: what was fetched from it is handed out from here on.
 	pub(super) fn splice(&self, copy: track::Consumer, staged: Staged) {
-		self.serve_from(copy, Some(staged.id));
+		self.serve_from(copy, Some(&staged));
 	}
 
-	fn serve_from(&self, copy: track::Consumer, stage: Option<u64>) {
+	fn serve_from(&self, copy: track::Consumer, staged: Option<&Staged>) {
+		let stage = staged.map(|staged| staged.id);
 		let mut outgoing = None;
 		if let Ok(mut route) = self.state.write() {
 			route.generation += 1;
+			route.served_at = staged.map_or(route.news, |staged| staged.news);
 			let harvest = std::mem::take(&mut route.harvest);
 			outgoing = route
 				.copy
@@ -445,10 +476,33 @@ impl Producer {
 		}
 	}
 
+	/// Name the copy the track comes from; see [`Route::via`].
+	pub(super) fn comes_from(&self, copy: Option<&track::Consumer>) {
+		let same = match (&self.state.read().via, copy) {
+			(Some(held), Some(copy)) => held.same_channel(copy),
+			(held, copy) => held.is_none() && copy.is_none(),
+		};
+		if same {
+			return;
+		}
+		// Dropped once the lock is released.
+		let _old = match self.state.write() {
+			Ok(mut route) => std::mem::replace(&mut route.via, copy.cloned()),
+			Err(_) => return,
+		};
+	}
+
 	/// The table moved while the serving route still wins; see [`Route::news`].
 	pub(super) fn news(&self) {
 		if let Ok(mut route) = self.state.write() {
 			route.news += 1;
+		}
+	}
+
+	/// The serving copy's route was withdrawn; see [`Route::withdrawn`].
+	pub(super) fn withdrew(&self) {
+		if let Ok(mut route) = self.state.write() {
+			route.withdrawn = Some(route.generation);
 		}
 	}
 
@@ -527,6 +581,7 @@ impl Producer {
 		let mut released = None;
 		if let Ok(mut route) = self.state.write() {
 			released = route.copy.take().or(route.parked.take());
+			route.via = None;
 			route.spliced = None;
 			if let Phase::Finished { last: (_, copy), .. } = &mut route.phase {
 				*copy = None;
@@ -556,6 +611,8 @@ impl Drop for Producer {
 /// next route instead.
 pub(super) struct Staged {
 	id: u64,
+	/// The [`Route::news`] when it was staged.
+	news: u64,
 	state: kio::Producer<Route>,
 }
 
@@ -597,6 +654,20 @@ impl Consumer {
 		self.state.read().answering().map(|(_, copy)| copy.clone())
 	}
 
+	/// Wait until a copy serves the track, or it ended and none will. A track nobody read lets
+	/// go of its copy but keeps its info, so a returning reader has the info before a copy.
+	#[cfg(feature = "async")]
+	pub(super) fn poll_served(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let served = self.state.poll(waiter, |route| {
+			match route.answering().is_some() || route.phase.terminal() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		});
+		// Closed: the front is gone, and no copy will come.
+		served.map(|_| ())
+	}
+
 	/// The copy a read goes to first and the generation it serves at (the route's, when
 	/// none), and whether the track ended.
 	pub(super) fn answering(&self) -> (u64, Option<track::Consumer>, bool) {
@@ -606,6 +677,16 @@ impl Consumer {
 			Some((generation, copy)) => (generation, Some(copy.clone()), terminal),
 			None => (route.generation, None, terminal),
 		}
+	}
+
+	/// The copy the track comes from, waking `waiter` once another does; see [`Route::via`].
+	pub(super) fn via(&self, waiter: &kio::Waiter) -> Option<track::Consumer> {
+		let mut via = None;
+		let _ = self.state.poll(waiter, |route| {
+			via = route.via.clone();
+			Poll::<()>::Pending
+		});
+		via
 	}
 
 	/// Whether the front serves `copy` now, and so keeps its skips once it lets go of it.
@@ -656,9 +737,9 @@ impl Consumer {
 		}
 	}
 
-	/// Ready once the serving copy holds a group. Stays pending once the front settled on a
-	/// last copy without one.
-	pub(super) fn poll_grouped(&self, waiter: &kio::Waiter) -> Poll<()> {
+	/// Ready once the serving copy was written past `past`: with `None`, once it holds a group.
+	/// Stays pending once the front settled on a last copy that was not.
+	pub(super) fn poll_past(&self, past: Option<Position>, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			// One read, so a copy served just before the front concluded is the one polled.
 			let (generation, copy, terminal) = {
@@ -669,7 +750,7 @@ impl Consumer {
 					route.phase.terminal(),
 				)
 			};
-			if copy.is_some_and(|copy| copy.poll_grouped(waiter).is_ready()) {
+			if copy.is_some_and(|copy| copy.poll_past(past, waiter).is_ready()) {
 				return Poll::Ready(());
 			}
 			if terminal {
@@ -717,9 +798,9 @@ impl Consumer {
 			let prefs = subscription.read();
 			// Only the ranges: the first sync mirrors the scalars, before it asks any copy.
 			let mut mirrored = Mirrored::default();
-			mirrored.history = prefs.history;
+			mirrored.session = prefs.session;
 			for (key, range) in prefs.ranges() {
-				mirrored.insert(key, range, prefs.joining(key));
+				mirrored.insert(key, range, prefs.placed(key));
 			}
 			(mirrored, prefs.revision)
 		};
@@ -738,6 +819,8 @@ impl Consumer {
 				// A reader normally follows just one route. Each spare slot holds an entire copy.
 				copies: Vec::with_capacity(1),
 				newest: None,
+				first: None,
+				spanned: 0..0,
 				skipped: RangeSet::new(),
 				resumed: None,
 				refused: None,
@@ -745,15 +828,21 @@ impl Consumer {
 				groups: (0, None),
 				capped: kio::WaiterList::new(),
 				groups_read: false,
-				live: Arc::default(),
+				withheld: None,
 				out: Vec::new(),
 				drops: RangeMap::new(),
+				stale_drops: false,
+				rejudged: None,
+				max_age_bound: None,
 				received: RangeSet::new(),
 				received_checked: None,
 				fed: false,
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),
+				waits: Vec::new(),
+				#[cfg(test)]
+				forgets_skips: false,
 				declared: None,
 			}))
 		});
@@ -884,7 +973,7 @@ mod reader;
 mod recover;
 mod subscriber;
 
-use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, raised, route_lost};
+use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, copy_finished, raised, route_lost};
 pub(super) use fetch::Fetching;
 use fold::{AskedRange, Fold, Mirrored, asked, mirrored_window, split, widens};
 #[cfg(test)]

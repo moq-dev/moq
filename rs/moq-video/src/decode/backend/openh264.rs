@@ -3,6 +3,10 @@
 //! The portable fallback when no hardware decoder is available. Accepts Annex-B
 //! H.264 access units (SPS/PPS inline ahead of each keyframe) and returns packed
 //! I420.
+//!
+//! openh264 starts only at an IDR picture. It loses every picture of an open GOP, whose keyframe
+//! is a non-IDR I picture, so `moq-transcode` aborts those groups. The `kodecs-h264`
+//! backend decodes them, but must be named in a build with `openh264`, which is preferred over it.
 
 mod output_order;
 
@@ -108,6 +112,8 @@ pub(crate) struct Openh264 {
 	pending: BinaryHeap<Reverse<Pending>>,
 	/// Access units the decoder has refused since the last picture came out, so
 	/// a run of them logs once rather than once per picture.
+	missing: u64,
+	/// Every picture lost since open, which no recovery or flush resets.
 	lost: u64,
 	/// Whether openh264 holds the current sequence's pictures in its reordering
 	/// buffer, rather than outputting each as it decodes.
@@ -177,6 +183,7 @@ impl Openh264 {
 		Ok(Self {
 			decoder,
 			pending: BinaryHeap::new(),
+			missing: 0,
 			lost: 0,
 			reordering: false,
 			sequences: output_order::Sequences::default(),
@@ -199,7 +206,11 @@ impl Openh264 {
 			return Err(Error::codec(anyhow::anyhow!("openh264 decode: {err}")));
 		}
 
+		// Whatever the reset drops goes with this access unit, which is pending too
+		// unless it held no slice.
+		let mut dropped = 1;
 		if state & DECODER_RESET != 0 {
+			dropped = dropped.max(self.pending.len());
 			self.pending.clear();
 		} else {
 			// The decoder kept every older reordered picture, but refused this
@@ -215,8 +226,9 @@ impl Openh264 {
 				}
 			});
 		}
-		self.lost += 1;
-		if self.lost == 1 {
+		self.missing += 1;
+		self.lost += dropped as u64;
+		if self.missing == 1 {
 			tracing::warn!(
 				decoder = NAME,
 				state = format_args!("{state:#06x}"),
@@ -231,9 +243,9 @@ impl Openh264 {
 	/// Takes the timestamp the next picture out belongs to, reporting a recovery
 	/// on the way if pictures had been going missing.
 	fn picture_out(&mut self) -> Option<Timestamp> {
-		if self.lost > 0 {
-			tracing::info!(decoder = NAME, lost = self.lost, "picture recovered");
-			self.lost = 0;
+		if self.missing > 0 {
+			tracing::info!(decoder = NAME, lost = self.missing, "picture recovered");
+			self.missing = 0;
 		}
 		self.pending.pop().map(|Reverse(Pending(timestamp))| timestamp)
 	}
@@ -287,6 +299,7 @@ impl Openh264 {
 		let unstamped = self.ready.len() - stamped;
 		if unstamped > 0 {
 			self.ready.truncate(stamped);
+			self.lost += unstamped as u64;
 			tracing::warn!(
 				decoder = NAME,
 				dropped = unstamped,
@@ -319,7 +332,7 @@ fn picture(yuv: &impl YUVSource, timestamp: Timestamp) -> Result<Frame, Error> {
 }
 
 impl Backend for Openh264 {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		// Video is timed: pictures are reordered by time, which an unscaled one lacks.
 		if timestamp.scale().is_none() {
 			return Err(moq_net::TimeOverflow.into());
@@ -339,7 +352,10 @@ impl Backend for Openh264 {
 			self.reordering = !immediate;
 		}
 		let access_unit = relabelled.access_unit.unwrap_or(access_unit);
-		self.picture_in(timestamp);
+		// A keyframe owes a picture even when damage left it no slice.
+		if relabelled.coded || keyframe {
+			self.picture_in(timestamp);
+		}
 		// `None` means the decoder took the access unit but has no picture yet:
 		// parameter sets only, or a picture its reordering buffer is holding.
 		// The timestamp is corrected below, once the borrow of the decoder ends.
@@ -365,14 +381,21 @@ impl Backend for Openh264 {
 	/// Queue the reordered pictures still buffered at the end of the stream.
 	fn flush(&mut self) -> Result<(), Error> {
 		let tail = self.drain_tail();
+		// Slices it took without an error and never turned into a picture, such as a
+		// truncated one.
+		self.lost += self.pending.len() as u64;
 		self.pending.clear();
-		self.lost = 0;
+		self.missing = 0;
 		self.reordering = false;
 		// Replaced whatever the drain did, so a failed one does not carry its
 		// state into the next stream. `FlushFrame` also leaks a single-threaded
 		// decoder's picture-pool slots, so a drained decoder is never reused.
 		self.decoder = new_decoder().map_err(|err| Error::CodecGone(format!("openh264 decoder replacement: {err}")))?;
 		tail
+	}
+
+	fn lost(&self) -> u64 {
+		self.lost
 	}
 
 	fn name(&self) -> &str {

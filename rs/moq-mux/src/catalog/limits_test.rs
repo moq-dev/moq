@@ -1,7 +1,7 @@
 use std::task::Poll;
 
 use bytes::Bytes;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use hang::catalog::{AudioCodec, AudioConfig, JsonConfig, Mode, TextConfig, TextFormat, VideoConfig};
 
 use crate::container::Kind;
@@ -131,19 +131,26 @@ fn a_full_catalog_takes_a_decoder_change() {
 	config.coded_height = Some(360);
 	config.codec = "avc3.42c01e".parse().unwrap();
 	videos[7].reconfigure(config).unwrap();
-	assert_eq!(videos[7].name(), "v7/1");
-	for read in read(&broadcast) {
+	assert_eq!(videos[7].name(), "v7");
+	assert_eq!(videos[7].demand().name(), "v7/1");
+	for (format, read) in read(&broadcast).into_iter().enumerate() {
 		assert_eq!(read.video.renditions.len(), 256);
-		assert!(read.video.renditions.contains_key("v7/1"));
-		assert!(!read.video.renditions.contains_key("v7"));
+		match format {
+			0 => {
+				assert_eq!(read.video.renditions["v7"].track.as_deref(), Some("v7/1"));
+				assert!(!read.video.renditions.contains_key("v7/1"));
+			}
+			_ => assert!(read.video.renditions.contains_key("v7/1")),
+		}
 	}
 
 	// One the catalog has no room for leaves the old track listed and writable.
 	let mut config = described(600 * 1024);
 	config.codec = "avc1.42c01e".parse().unwrap();
 	assert!(too_large(videos[7].reconfigure(config).unwrap_err()));
-	assert_eq!(videos[7].name(), "v7/1");
-	assert!(catalog.snapshot().video.renditions.contains_key("v7/1"));
+	assert_eq!(videos[7].name(), "v7");
+	assert_eq!(videos[7].demand().name(), "v7/1");
+	assert_eq!(catalog.snapshot().video.renditions["v7"].track.as_deref(), Some("v7/1"));
 	videos[7].modify().unwrap().commit().unwrap();
 }
 
@@ -269,102 +276,31 @@ fn an_edit_past_a_limit_is_undone() {
 	}
 }
 
-fn frame(ms: u64, keyframe: bool) -> crate::container::Frame {
-	crate::container::Frame {
-		timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
-		decode: None,
-		payload: Bytes::from_static(&[0; 100]),
-		keyframe,
-		duration: None,
-	}
-}
-
-/// A producer whose larger catalog, the MSF one, has `room` bytes left beside `config`, which is
-/// listed as `v`. It buffers until `hold` drops.
-fn nearly_full(
-	config: VideoConfig,
-	room: usize,
-	live: bool,
-) -> (
-	moq_net::broadcast::Producer,
-	super::Producer<hang::catalog::Extra>,
-	Video,
-	Option<super::Reserved<hang::catalog::Extra>>,
-) {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let extra = super::hang::Catalog::<hang::catalog::Extra>::default();
-	let mut catalog = super::Producer::new(&mut broadcast, super::Config::default().with_catalog(extra)).unwrap();
-	let reserved = catalog.reserve();
-	let hold = (!live).then(|| reserved.clone());
-	let track = broadcast.create_track("v", catalog.track_info(1)).unwrap();
-	let wire = super::hang::Wire::legacy(Kind::Video);
-	let video = reserved.video(track, wire, config).unwrap();
-	drop(reserved);
-	let mut pad = |len: usize| {
-		catalog.mutate(
-			|catalog| {
-				let pad = "x".repeat(len).into();
-				catalog.ext.set("com.example.pad", pad).unwrap();
-			},
-			None,
-		)
-	};
-	pad(0).unwrap();
-	// Then as much as fits, found by halving.
-	let (mut fits, mut over) = (0, super::producer::MAX_BYTES);
-	while over - fits > 1 {
-		let middle = (fits + over) / 2;
-		match pad(middle) {
-			Ok(()) => fits = middle,
-			Err(_) => over = middle,
-		}
-	}
-	pad(fits - room).unwrap();
-	(broadcast, catalog, video, hold)
-}
-
-/// A measurement is optional, so one without room leaves the media going.
+/// An entry whose `extra` repeats a field is refused as it is declared, rather than failing the
+/// publish that would write the key twice.
 #[test]
-fn an_estimate_without_room_is_left_out() {
+fn an_entry_repeating_a_key_is_refused() {
 	let _clock = crate::clock::mock();
-	// Shorter in MSF, which writes a description as base64, so the hang catalog is the full one.
-	let config = || described(1_000);
-	for (room, listed) in [(2_000, true), (5, false)] {
-		let (_broadcast, catalog, mut video, _hold) = nearly_full(config(), room, true);
-		for at in 0..100 {
-			video.write(frame(at * 40, at % 25 == 0)).unwrap();
-		}
-		let framerate = catalog.snapshot().video.renditions["v"].framerate;
-		assert_eq!(framerate.is_some(), listed, "{room} bytes of room");
-		drop(video.finish().unwrap());
-		assert!(catalog.closed().is_none());
+	for live in [false, true] {
+		let (broadcast, mut catalog) = producer();
+		let reserved = catalog.reserve();
+		let hold = (!live).then(|| reserved.clone());
+		let _video = video(&broadcast, &reserved, "v", vp8()).unwrap();
+		drop(reserved);
+
+		let mut config = JsonConfig::new(Mode::Stream);
+		config.schema = Some("a".into());
+		config.extra.insert("schema".into(), "b".into());
+		let duplicate = |err| matches!(err, crate::Error::Json(moq_json::Error::DuplicateKey));
+
+		let info = catalog.track_info(hang::catalog::PRIORITY.catalog);
+		let data = broadcast.create_track("data", info).unwrap();
+		let refused = catalog.json_stream::<serde_json::Value>(data, config.clone());
+		assert!(duplicate(refused.err().unwrap()), "live: {live}");
+		let refused = catalog.mutate(|catalog| catalog.json.insert("data", config).unwrap(), None);
+		assert!(duplicate(refused.unwrap_err()), "live: {live}");
+
+		drop(hold);
+		assert!(read(&broadcast)[0].json.is_empty());
 	}
-}
-
-/// What MSF will declare is measured with the edit that declares it, not at the initial publish.
-#[test]
-fn a_withheld_declaration_without_room_is_refused() {
-	let _clock = crate::clock::mock();
-	let (broadcast, catalog, mut video, hold) = nearly_full(vp8(), 0, false);
-	let mut config = vp8();
-	config.bitrate = Some(5_000_000);
-	video.set(config).unwrap_err();
-	drop(hold);
-	assert!(catalog.closed().is_none());
-	assert_eq!(read(&broadcast)[1].video.renditions["v"].bitrate, None);
-}
-
-/// The new track is the listed one even when the old track can't be ended.
-#[test]
-fn a_decoder_change_keeps_a_rendition_when_the_old_track_ended() {
-	let _clock = crate::clock::mock();
-	let (broadcast, catalog) = producer();
-	let mut video = video(&broadcast, &catalog.reserve(), "v", vp8()).unwrap();
-	drop(video.track().clone().finish().unwrap());
-	let mut config = vp8();
-	config.codec = "avc3.42c01e".parse().unwrap();
-	video.reconfigure(config).unwrap_err();
-	assert_eq!(video.name(), "v/1");
-	let listed: Vec<_> = catalog.snapshot().video.renditions.into_keys().collect();
-	assert_eq!(listed, ["v/1"]);
 }

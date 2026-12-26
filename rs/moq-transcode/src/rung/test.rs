@@ -1,43 +1,35 @@
 use super::*;
 use crate::testing::*;
 use moq_net::frame::Frame;
-use moq_video::Output;
 
+/// Pictures that share a timestamp with different ready times report none, since either could be the
+/// one that came out, without costing other pictures theirs. One shared ready time is no guess.
 #[test]
-fn an_ambiguous_timestamp_does_not_pollute_other_frame_timings() {
-	use std::time::Duration;
-
-	let duplicate = moq_net::Timestamp::from_millis(20).unwrap();
-	let other = moq_net::Timestamp::from_millis(10).unwrap();
-	let first = Instant::ZERO;
-	let second = first.saturating_add(Duration::from_millis(1));
-	let third = second.saturating_add(Duration::from_millis(1));
-	let encoded = |timestamp| moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
-
-	let mut encoder = Encoder::default();
-	encoder.remember(duplicate, Some(first));
-	encoder.remember(other, Some(second));
-	encoder.remember(duplicate, Some(third));
-	assert_eq!(encoder.stamp(encoded(other)).ready, Some(second));
-	// Only one of the two pictures made it through. We cannot tell which.
-	assert_eq!(encoder.stamp(encoded(duplicate)).ready, None);
-
-	// A buffered catch-up picture can share a timestamp with the first live one.
-	encoder.remember(other, None);
-	encoder.remember(other, Some(third));
-	assert_eq!(encoder.stamp(encoded(other)).ready, None);
-}
-
-#[test]
-fn a_shared_timestamp_keeps_a_shared_ready_time() {
-	let timestamp = moq_net::Timestamp::from_millis(20).unwrap();
-	let ready = Instant::ZERO;
-	let mut encoder = Encoder::default();
-	encoder.remember(timestamp, Some(ready));
-	encoder.remember(timestamp, Some(ready));
-	for _ in 0..2 {
-		let output = moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
-		assert_eq!(encoder.stamp(output).ready, Some(ready));
+fn an_ambiguous_timestamp_reports_no_ready_time() {
+	let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
+	let [first, second, third] = [0, 1, 2].map(|ms| Instant::ZERO.saturating_add(Duration::from_millis(ms)));
+	// The pictures an encoder is given, then what each it returns reports.
+	for (given, returned) in [
+		// Only one of the two pictures at 20 made it through. We cannot tell which.
+		(
+			vec![(20, Some(first)), (10, Some(second)), (20, Some(third))],
+			vec![(10, Some(second)), (20, None)],
+		),
+		// A buffered catch-up picture can share a timestamp with the first live one.
+		(vec![(10, None), (10, Some(third))], vec![(10, None)]),
+		(
+			vec![(20, Some(first)), (20, Some(first))],
+			vec![(20, Some(first)), (20, Some(first))],
+		),
+	] {
+		let mut encoder = Encoder::default();
+		for (ms, ready) in given {
+			encoder.remember(at(ms), ready);
+		}
+		for (ms, ready) in returned {
+			let output = moq_video::encode::Encoded::new(at(ms), Bytes::new(), false);
+			assert_eq!(encoder.stamp(output).ready, ready, "the picture at {ms}");
+		}
 	}
 }
 
@@ -46,12 +38,7 @@ fn a_shared_timestamp_keeps_a_shared_ready_time() {
 fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sender<bool>) {
 	let source = moq_net::broadcast::Info::default().produce();
 	let broadcast = source.consume();
-	let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
+	let config = picture(320, 240);
 	let (trigger, retire) = Retire::channel();
 	// A catalog that never finishes: a dropped sender fires, so this one lives for the test.
 	let (catalog, ending) = Retire::channel();
@@ -77,6 +64,7 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 			crate::feed::VideoOptions {
 				decoder: moq_video::decode::Config::new(),
 				latest: None,
+				decoded: crate::active::Decoded::default(),
 			},
 		),
 		broadcast,
@@ -86,17 +74,7 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 			anchor: Default::default(),
 			info,
 			config,
-			transcode: crate::Config {
-				encoder: crate::Encoder {
-					backend: moq_video::encode::Backend::Software,
-					..Default::default()
-				},
-				decoder: crate::Decoder {
-					backend: moq_video::decode::Backend::Software,
-					..Default::default()
-				},
-				..Default::default()
-			},
+			transcode: software(&[]),
 			active,
 		},
 		retire,
@@ -105,14 +83,68 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 	(rung, source, trigger)
 }
 
+/// The rung's source track, held so it stays live.
+fn source_track(source: &moq_net::broadcast::Producer) -> moq_net::track::Producer {
+	source.create_track("video", media()).unwrap()
+}
+
+/// The rung's output track, which stays open past its broadcast's handle.
+fn output_track(info: moq_net::track::Info) -> moq_net::track::Producer {
+	let output = moq_net::broadcast::Info::default().produce();
+	output.create_track("video/120p", info).unwrap()
+}
+
+/// A rung's media track, whose max age keeps its history fresh to fill.
+fn media() -> moq_net::track::Info {
+	hang::container::track_info(hang::catalog::PRIORITY.video)
+}
+
+fn media_millis() -> moq_net::track::Info {
+	media().with_timescale(moq_net::Timescale::MILLI)
+}
+
+/// Every group from `start`, in `order`.
+fn from(start: u64, order: moq_net::track::Order) -> moq_net::track::Subscription {
+	use moq_net::track::{Range, Start, Subscription};
+	Subscription::default().with_ranges([Range::from(Start::Time(start)).with_order(order)])
+}
+
+/// Read every group ready now, which is also what asks for the ones that aren't.
+fn read_ready(reader: &mut moq_net::track::Subscriber) {
+	while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&kio::Waiter::noop()) {}
+}
+
+/// One fill at work, as [`fetches`] runs it.
+struct Filling {
+	tasks: tokio::task::JoinSet<()>,
+	drainer: tokio::sync::watch::Sender<bool>,
+}
+
+impl Filling {
+	fn new(rung: Rung, fill: moq_net::track::FillGroups) -> Self {
+		let mut tasks = tokio::task::JoinSet::new();
+		let (drainer, draining) = Retire::channel();
+		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+		Self { tasks, drainer }
+	}
+
+	/// The fill's end, or `None` if it is still waiting on something.
+	async fn ended(&mut self) -> Option<()> {
+		let ended = kio::clock::timeout(WAIT, self.tasks.join_next()).await.ok()?;
+		ended.unwrap().unwrap();
+		Some(())
+	}
+}
+
+/// Long enough for anything but a hang.
+const WAIT: Duration = Duration::from_secs(5);
+
 /// A transcoded frame 0 rides at the source group's key, which a fill's group requires,
 /// even when a composition offset puts its picture later; the prefix keeps the picture's time.
 #[tokio::test(start_paused = true)]
 async fn frame_0_rides_at_the_source_key() {
 	let (rung, _source, _retire) = idle_rung();
-	let timed = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output.create_track("video/120p", timed).unwrap();
+	let track = output_track(media_millis());
 	let fills = track.requests();
 	let mut reader = track.subscribe(
 		moq_net::track::Subscription::default()
@@ -160,43 +192,32 @@ async fn frame_0_rides_at_the_source_key() {
 /// holding it until the group is transcoded.
 #[tokio::test(start_paused = true)]
 async fn a_group_nobody_reads_releases_its_fill() {
-	use std::task::Poll;
 	let (rung, source, _retire) = idle_rung();
 	// A rung's media max age, as `serve` accepts it, so its history is still fresh to fill.
-	let timed = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
 	// Held, so the source track stays live: a fill handler alone keeps none open.
-	let source_track = source.create_track("video", timed.clone()).unwrap();
+	let source_track = source.create_track("video", media_millis()).unwrap();
 	let source_fills = source_track.requests();
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output.create_track("video/120p", timed).unwrap();
+	let track = output_track(media_millis());
 	let fills = track.requests();
-	let ascending = |from| {
-		moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(from))
-				.with_order(moq_net::track::Order::Ascending)])
-	};
+	let ascending = |start| from(start, moq_net::track::Order::Ascending);
 	let mut reader = track.subscribe(ascending(7));
 	let live = fills
 		.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 		.unwrap();
 	live.finish().unwrap();
-	let waiter = kio::Waiter::noop();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	// The reader first asks for the group containing 7. A group starting at 6 covers it, so
 	// the reader starts there and asks for the groups after it.
 	let start = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((start.start().group, start.floor()), (7, 0));
 	start.accept(6, None).unwrap().expect("a fresh group").finish().unwrap();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	let fill = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((fill.start().group, fill.end()), (7, 10));
 
-	let mut tasks = tokio::task::JoinSet::new();
-	let (_drainer, draining) = Retire::channel();
-	spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
-	let wait = std::time::Duration::from_secs(5);
-	let first = kio::clock::timeout(wait, source_fills.requested_fill())
+	let mut filling = Filling::new(rung, fill);
+	let first = kio::clock::timeout(WAIT, source_fills.requested_fill())
 		.await
 		.expect("group 7 is fetched from the source")
 		.unwrap()
@@ -206,53 +227,34 @@ async fn a_group_nobody_reads_releases_its_fill() {
 	// The reader narrows to the live group. A group starting anywhere after 7 could still be
 	// group 7's, so only a start the cache holds narrows past it.
 	reader.update(ascending(10)).unwrap();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
-	kio::clock::timeout(wait, tasks.join_next())
+	read_ready(&mut reader);
+	filling
+		.ended()
 		.await
-		.expect("the fill waited behind group 7, which nobody reads")
-		.unwrap()
-		.unwrap();
+		.expect("the fill waited behind group 7, which nobody reads");
 	assert!(
-		kio::clock::timeout(wait, source_fills.requested_fill()).await.is_err(),
+		kio::clock::timeout(WAIT, source_fills.requested_fill()).await.is_err(),
 		"nothing the fill owed is still wanted"
 	);
 }
 
-/// A fill spanning a long stretch without source groups drops it in one go, rather than
-/// asking the source for every key in it.
+/// A fill spanning a long stretch without source groups drops it in one go, rather than asking the
+/// source for every key in it, and so does a retired rung's drain. Filling newest first, the miss is
+/// the gap's top, and the span below it goes at once too, even past a source group that ended whole
+/// long before the miss, where no group contains it: its floor still places the gap. A source holding
+/// no group yet can't place the gap, so the fill waits for its next one, as any reader would.
 #[tokio::test(start_paused = true)]
 async fn a_fill_drops_a_gap_between_source_groups_at_once() {
-	fill_across_a_gap(moq_net::track::Order::Ascending, false).await;
-}
-
-/// Filling newest first, the miss is the gap's top, and the span below it goes at once too.
-#[tokio::test(start_paused = true)]
-async fn a_descending_fill_drops_a_gap_between_source_groups_at_once() {
-	fill_across_a_gap(moq_net::track::Order::Descending, false).await;
-}
-
-/// A retired rung's drain drops the gap at once too, rather than a key at a time.
-#[tokio::test(start_paused = true)]
-async fn a_retired_fill_drops_a_gap_between_source_groups_at_once() {
-	fill_across_a_gap(moq_net::track::Order::Ascending, true).await;
-}
-
-/// A fill whose source holds no group yet can't place the gap after a miss, so it waits for
-/// the source's next group, as any reader of the source would, and then drops the gap.
-#[tokio::test(start_paused = true)]
-async fn a_fill_over_an_empty_source_drops_the_gap_once_the_source_has_a_group() {
-	fill_across(moq_net::track::Order::Ascending, false, Held::Empty).await;
-}
-
-/// Filling newest first past a source group that ended whole long before the miss, no group
-/// contains the miss. Its floor still places the gap above the preceding group.
-#[tokio::test(start_paused = true)]
-async fn a_descending_fill_drops_a_gap_past_a_paused_group_at_once() {
-	fill_across(moq_net::track::Order::Descending, false, Held::Paused).await;
-}
-
-async fn fill_across_a_gap(order: moq_net::track::Order, retired: bool) {
-	fill_across(order, retired, Held::Groups).await;
+	use moq_net::track::Order::{Ascending, Descending};
+	for (order, retired, held) in [
+		(Ascending, false, Held::Groups),
+		(Descending, false, Held::Groups),
+		(Ascending, true, Held::Groups),
+		(Ascending, false, Held::Empty),
+		(Descending, false, Held::Paused),
+	] {
+		fill_across(order, retired, held).await;
+	}
 }
 
 /// What the source holds below the fill's live group.
@@ -271,34 +273,22 @@ enum Held {
 #[tokio::test(start_paused = true)]
 async fn a_missing_group_fetched_alone_is_answered_at_once() {
 	let (rung, source, _retire) = idle_rung();
-	let video = source
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let video = source_track(&source);
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output
-		.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
 	let consumer = track.consume();
 	let fetching = tokio::spawn(async move { consumer.fetch_group(1, None).await.map(drop) });
 	let fill = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((fill.start().group, fill.end()), (1, 2));
 
-	let mut tasks = tokio::task::JoinSet::new();
-	let (_drainer, draining) = Retire::channel();
-	spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
-	let wait = std::time::Duration::from_secs(5);
-	let fetched = kio::clock::timeout(wait, fetching)
+	let mut filling = Filling::new(rung, fill);
+	let fetched = kio::clock::timeout(WAIT, fetching)
 		.await
 		.expect("the miss is answered at once")
 		.unwrap();
 	assert!(fetched.is_err(), "the source doesn't have it");
-	kio::clock::timeout(wait, tasks.join_next())
-		.await
-		.expect("the fill is done")
-		.unwrap()
-		.unwrap();
+	filling.ended().await.expect("the fill is done");
 	drop(video);
 }
 
@@ -308,9 +298,7 @@ async fn a_missing_group_fetched_alone_is_answered_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_retired_fill_refuses_a_group_past_the_source_edge() {
 	let (rung, source, retire) = idle_rung();
-	let video = source
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let video = source_track(&source);
 	// The source's handler leaves a group it has yet to produce unanswered, as a recording does.
 	let source_fills = video.requests();
 	video
@@ -322,35 +310,22 @@ async fn a_retired_fill_refuses_a_group_past_the_source_edge() {
 		.finish()
 		.unwrap();
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output
-		.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
 	let consumer = track.consume();
 	let fetching = tokio::spawn(async move { consumer.fetch_group(1, None).await.map(drop) });
 	let fill = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((fill.start().group, fill.end()), (1, 2));
 
-	let (drainer, draining) = Retire::channel();
-	let mut tasks = tokio::task::JoinSet::new();
-	spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+	let mut filling = Filling::new(rung, fill);
 	let asked = source_fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!(asked.start().group, 1);
-	let wait = std::time::Duration::from_secs(5);
-	assert!(
-		kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
-		"the fill waits for the source's group"
-	);
+	assert!(filling.ended().await.is_none(), "the fill waits for the source's group");
 
 	retire.send(true).unwrap();
-	drainer.send(true).unwrap();
-	kio::clock::timeout(wait, tasks.join_next())
-		.await
-		.expect("the drain finishes")
-		.unwrap()
-		.unwrap();
-	let fetched = kio::clock::timeout(wait, fetching)
+	filling.drainer.send(true).unwrap();
+	filling.ended().await.expect("the drain finishes");
+	let fetched = kio::clock::timeout(WAIT, fetching)
 		.await
 		.expect("the fetch is answered")
 		.unwrap();
@@ -369,44 +344,35 @@ async fn a_retired_fill_waiting_on_an_unknown_source_edge_ends_once_its_reader_l
 	let (rung, source, retire) = idle_rung();
 	// The source holds nothing yet, so its edge is unknown, and its handler leaves a group it
 	// has yet to produce unanswered.
-	let video = source
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let video = source_track(&source);
 	let source_fills = video.requests();
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output
-		.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
 	let consumer = track.consume();
 	let fetching = tokio::spawn(async move { consumer.fetch_group(25, None).await.map(drop) });
 	let fill = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((fill.start().group, fill.end()), (25, 26));
 
-	let (drainer, draining) = Retire::channel();
-	let mut tasks = tokio::task::JoinSet::new();
-	spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+	let mut filling = Filling::new(rung, fill);
 	let mut asked = source_fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!(asked.start().group, 25);
 
 	retire.send(true).unwrap();
-	drainer.send(true).unwrap();
-	let wait = std::time::Duration::from_secs(60);
+	filling.drainer.send(true).unwrap();
 	assert!(
-		kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
+		filling.ended().await.is_none(),
 		"the drain waits for the source's group while the viewer wants it"
 	);
 
 	fetching.abort();
 	assert!(fetching.await.unwrap_err().is_cancelled());
-	kio::clock::timeout(wait, tasks.join_next())
+	filling
+		.ended()
 		.await
-		.expect("the drain finishes once the viewer leaves")
-		.unwrap()
-		.unwrap();
+		.expect("the drain finishes once the viewer leaves");
 	let withdrawn = async { while asked.wanted_changed().await.is_some() {} };
-	kio::clock::timeout(wait, withdrawn)
+	kio::clock::timeout(WAIT, withdrawn)
 		.await
 		.expect("the source's fill is withdrawn");
 	drop(video);
@@ -418,10 +384,9 @@ async fn stalled_fetch_releases_the_session_and_retries_the_group() {
 	let (mut rung, source, _retire) = idle_rung();
 	rung.media.transcode.sessions = crate::Sessions::new(std::num::NonZeroUsize::MIN);
 	let mut activity = rung.media.active.consume();
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let video = source.create_track("video", info.clone()).unwrap();
+	let video = source_track(&source);
 	let mut group = media_group(&video, Open::Append, frames(0, 1));
-	let track = source.create_track("out", info).unwrap();
+	let track = source.create_track("out", media()).unwrap();
 	let fills = track.requests();
 	let limit = Semaphore::new(1);
 
@@ -430,16 +395,22 @@ async fn stalled_fetch_releases_the_session_and_retries_the_group() {
 	assert_eq!(limit.available_permits(), 0);
 	assert_eq!(rung.media.transcode.sessions.available(), 0);
 	drop(reader);
-	assert!(futures::poll!(&mut serving).is_pending());
+	assert!(futures_util::poll!(&mut serving).is_pending());
 	clock.advance(GROUP_STALL * 2).unwrap();
-	assert!(matches!(futures::poll!(&mut serving), std::task::Poll::Ready(Ok(()))));
+	assert!(matches!(
+		futures_util::poll!(&mut serving),
+		std::task::Poll::Ready(Ok(()))
+	));
 	assert!(!activity.try_next().unwrap().encoding);
 
 	// Retry the same key. A cached partial group would never request another fill.
 	let (mut serving, mut reader) = open_fetch(&rung, &track, &fills, &limit).await;
 	assert!(activity.try_next().unwrap().encoding);
 	clock.advance(GROUP_STALL * 2).unwrap();
-	assert!(futures::poll!(&mut serving).is_pending(), "a reader holds the group");
+	assert!(
+		futures_util::poll!(&mut serving).is_pending(),
+		"a reader holds the group"
+	);
 	extend(&mut group, frames(1, 1));
 	group.finish().unwrap();
 	serving.await.unwrap();
@@ -454,16 +425,14 @@ async fn stalled_fetch_releases_the_session_and_retries_the_group() {
 async fn a_time_start_inside_a_group_serves_the_group_containing_it() {
 	use moq_net::track::{Order, Range, Start, Subscription};
 	let (rung, source, _retire) = idle_rung();
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let video = source.create_track("video", info.clone()).unwrap();
+	let video = source_track(&source);
 	// Media-timed groups: three frames at 0, then the live group two seconds on.
 	let first = media_group(&video, Open::Append, frames(0, 3));
 	first.finish().unwrap();
 	let live = media_group(&video, Open::Append, frames(60, 1));
 	live.finish().unwrap();
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output.create_track("video/120p", info).unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
 	// Between the first group's second and third frames.
 	let time = FRAME + FRAME / 2;
@@ -472,16 +441,13 @@ async fn a_time_start_inside_a_group_serves_the_group_containing_it() {
 			.with_end(None)
 			.with_order(Order::Ascending)]),
 	);
-	let waiter = kio::Waiter::noop();
-	while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	let fill = fills.requested_fill().await.unwrap().expect("a live track");
 	assert!(fill.is_time_start());
 	assert_eq!((fill.start().group, fill.floor(), fill.end()), (time, 0, time + 1));
 
-	let mut tasks = tokio::task::JoinSet::new();
-	let (_drainer, draining) = Retire::channel();
 	let rendition = rung.media.rendition.clone();
-	spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+	let _filling = Filling::new(rung, fill);
 	let mut group = reader
 		.recv_group()
 		.await
@@ -510,9 +476,7 @@ async fn a_time_start_inside_a_group_serves_the_group_containing_it() {
 async fn a_cold_pause_never_walks_history() {
 	for time in [1_200, 1_500] {
 		let (_, source, _retire) = idle_rung();
-		let video = source
-			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-			.unwrap();
+		let video = source_track(&source);
 		let requests = video.requests();
 		stand_in(&video, &requests, 0).finish_at(100).unwrap();
 		stand_in(&video, &requests, 2000).finish().unwrap();
@@ -552,16 +516,14 @@ async fn a_cold_pause_never_walks_history() {
 async fn a_time_start_in_a_pause_starts_at_the_end_of_the_group_before_it() {
 	use moq_net::track::{Order, Range, Start, Subscription};
 	let (rung, source, _retire) = idle_rung();
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let video = source.create_track("video", info.clone()).unwrap();
+	let video = source_track(&source);
 	// A group a second in, ending whole two frames later, then the live group at two seconds.
 	let paused = media_group(&video, Open::Append, frames(30, 2));
 	paused.finish_at(32 * FRAME).unwrap();
 	let live = media_group(&video, Open::Append, frames(60, 1));
 	live.finish().unwrap();
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output.create_track("video/120p", info).unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
 	// The reader's cache already holds an older group at 0.
 	stand_in(&track, &fills, 0).finish().unwrap();
@@ -580,9 +542,7 @@ async fn a_time_start_in_a_pause_starts_at_the_end_of_the_group_before_it() {
 	assert!(fill.is_time_start());
 	assert_eq!((fill.start().group, fill.floor()), (time, 1));
 
-	let mut tasks = tokio::task::JoinSet::new();
-	let (_drainer, draining) = Retire::channel();
-	spawn_fill(&mut tasks, rung.clone(), fill, Arc::new(Semaphore::new(1)), draining);
+	let _filling = Filling::new(rung.clone(), fill);
 	// The fills that follow, as the pause past the group's End.
 	let (_finished, mut finishing) = tokio::sync::watch::channel(None);
 	let serving = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
@@ -598,39 +558,33 @@ async fn a_time_start_in_a_pause_starts_at_the_end_of_the_group_before_it() {
 #[tokio::test]
 async fn a_descending_gap_is_placed_from_the_miss() {
 	use moq_net::track::{Order, Range, Start, Subscription};
-	use std::task::Poll;
 	const HOUR: u64 = 3_600_000_000;
 	let (rung, source, _retire) = idle_rung();
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let video = source.create_track("video", info.clone()).unwrap();
+	let video = source_track(&source);
 	let source_fills = video.requests();
 	// Media-timed groups at two seconds and an hour, with nothing below two seconds held.
 	let held = media_group(&video, Open::Create(&source_fills), frames(60, 1));
 	held.finish().unwrap();
 	stand_in(&video, &source_fills, HOUR).finish().unwrap();
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output.create_track("video/120p", info).unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
 	let mut reader = track.subscribe(
 		Subscription::default().with_ranges([Range::from(Start::Time(1)).with_end(None).with_order(Order::Descending)]),
 	);
 	stand_in(&track, &fills, HOUR).finish().unwrap();
-	let waiter = kio::Waiter::noop();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	let start = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((start.start().group, start.floor()), (1, 0));
 	start.accept(0, None).unwrap().expect("a fresh group").finish().unwrap();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	let fill = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!(
 		(fill.start().group, fill.end(), fill.order()),
 		(1, HOUR, Order::Descending)
 	);
 
-	let mut tasks = tokio::task::JoinSet::new();
-	let (_drainer, draining) = Retire::channel();
-	spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+	let _filling = Filling::new(rung, fill);
 	let miss = source_fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((miss.start().group, miss.is_time_start()), (HOUR - 1, false));
 	miss.drop_groups(HOUR - 1..HOUR);
@@ -654,12 +608,9 @@ async fn a_descending_gap_is_placed_from_the_miss() {
 /// Fill output starts 1 to an hour, with source groups at 0 and an hour, or, when `held` is
 /// empty, none until the fill has waited on the source.
 async fn fill_across(order: moq_net::track::Order, retired: bool, held: Held) {
-	use std::task::Poll;
 	const HOUR: u64 = 3_600_000_000;
 	let (rung, source, retire) = idle_rung();
-	let video = source
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let video = source_track(&source);
 	let empty = held == Held::Empty;
 	if !empty {
 		let first = video
@@ -682,40 +633,27 @@ async fn fill_across(order: moq_net::track::Order, retired: bool, held: Held) {
 			.unwrap();
 	}
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output
-		.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
-	let mut reader = track.subscribe(
-		moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(1)).with_order(order)]),
-	);
+	let mut reader = track.subscribe(from(1, order));
 	stand_in(&track, &fills, HOUR).finish().unwrap();
-	let waiter = kio::Waiter::noop();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	let start = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((start.start().group, start.floor()), (1, 0));
 	start.accept(0, None).unwrap().expect("a fresh group").finish().unwrap();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	let fill = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((fill.start().group, fill.end()), (1, HOUR));
 	assert_eq!(fill.order(), order);
 
+	let mut filling = Filling::new(rung, fill);
 	// A retired rung's fetches drain too.
-	let (drainer, draining) = Retire::channel();
 	if retired {
 		retire.send(true).unwrap();
-		drainer.send(true).unwrap();
+		filling.drainer.send(true).unwrap();
 	}
-	let mut tasks = tokio::task::JoinSet::new();
-	spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
-	let wait = std::time::Duration::from_secs(5);
 	if empty {
-		assert!(
-			kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
-			"nothing places the gap yet"
-		);
+		assert!(filling.ended().await.is_none(), "nothing places the gap yet");
 		// Appended, as a media producer's first group is, saying nothing came before it.
 		video
 			.append_group(Frame::new(
@@ -726,42 +664,32 @@ async fn fill_across(order: moq_net::track::Order, retired: bool, held: Held) {
 			.finish()
 			.unwrap();
 	}
-	kio::clock::timeout(wait, tasks.join_next())
-		.await
-		.expect("the gap is dropped whole")
-		.unwrap()
-		.unwrap();
+	filling.ended().await.expect("the gap is dropped whole");
 	drop(video);
 }
 
-/// Retirement's drain finishes a fill whose reader stopped reading: the groups still owed
-/// are served without waiting for that reader to pick up the last one.
+/// Retirement's drain finishes a fill whose reader stopped reading: the groups still owed are served
+/// without waiting for that reader to pick up the last one. The source catalog ending drains it the
+/// same way once the live path is done, or the rung would wait on that reader before its track could
+/// end. Until then the fill keeps pace with its readers, or a wide fill would evict groups a slow
+/// reader has yet to read.
 #[tokio::test(start_paused = true)]
-async fn retirement_serves_a_fill_past_a_reader_that_stopped() {
-	drain_past_a_reader_that_stopped(false).await;
-}
-
-/// The source catalog ending drains a fill the same way once the live path is done, or the
-/// rung would wait on that reader before its track could end. Until then the fill keeps
-/// pace with its readers, or a wide fill would evict groups a slow reader has yet to read.
-#[tokio::test(start_paused = true)]
-async fn a_finished_catalog_serves_a_fill_past_a_reader_that_stopped() {
-	drain_past_a_reader_that_stopped(true).await;
+async fn a_draining_rung_serves_a_fill_past_a_reader_that_stopped() {
+	for ending in [false, true] {
+		drain_past_a_reader_that_stopped(ending).await;
+	}
 }
 
 /// Drain a fill whose reader stopped, on retirement or, when `ending`, the catalog's end.
 async fn drain_past_a_reader_that_stopped(ending: bool) {
-	use std::task::Poll;
 	let (mut rung, source, retire) = idle_rung();
 	let (catalog, signal) = Retire::channel();
 	rung.ending = signal;
-	let timed = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
 	// Held, so the source track stays live: a fill handler alone keeps none open.
-	let source_track = source.create_track("video", timed.clone()).unwrap();
+	let source_track = source.create_track("video", media_millis()).unwrap();
 	let source_fills = source_track.requests();
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output.create_track("video/120p", timed).unwrap();
+	let track = output_track(media_millis());
 	let fills = track.requests();
 	let mut reader = track.subscribe(moq_net::track::Subscription::default().with_ranges([
 		moq_net::track::Range::from(moq_net::track::Start::Time(7)).with_order(moq_net::track::Order::Ascending),
@@ -770,14 +698,13 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 		.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 		.unwrap();
 	live.finish().unwrap();
-	let waiter = kio::Waiter::noop();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 	// The reader first asks for the group containing 7. A group starting at 6 covers it, so
 	// the reader starts there and asks for the groups after it.
 	let start = fills.requested_fill().await.unwrap().expect("a live track");
 	assert_eq!((start.start().group, start.floor()), (7, 0));
 	start.accept(6, None).unwrap().expect("a fresh group").finish().unwrap();
-	while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
+	read_ready(&mut reader);
 
 	// The live path delivers group 7, and the reader never reads again to pick it up.
 	let seven = fills
@@ -787,9 +714,8 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 
 	let (finished, mut finishing) = tokio::sync::watch::channel(None);
 	let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
-	let wait = std::time::Duration::from_secs(5);
 	assert!(
-		kio::clock::timeout(wait, source_fills.requested_fill()).await.is_err(),
+		kio::clock::timeout(WAIT, source_fills.requested_fill()).await.is_err(),
 		"group 8 waits for a reader to pick up group 7"
 	);
 
@@ -797,14 +723,14 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 		true => {
 			catalog.send(true).unwrap();
 			assert!(
-				kio::clock::timeout(wait, source_fills.requested_fill()).await.is_err(),
+				kio::clock::timeout(WAIT, source_fills.requested_fill()).await.is_err(),
 				"group 8 still waits while the live path serves"
 			);
 			finished.send(Some(Ended::Unfinished)).unwrap();
 		}
 		false => retire.send(true).unwrap(),
 	}
-	let requested = kio::clock::timeout(wait, source_fills.requested_fill())
+	let requested = kio::clock::timeout(WAIT, source_fills.requested_fill())
 		.await
 		.expect("a draining rung serves what its fill still owes")
 		.unwrap()
@@ -820,13 +746,13 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 	requested.drop_groups(8..9);
 	// The live path ends too, as it does beside the drain in `serve`, which ends the refusals.
 	finished.send(Some(Ended::Retired)).unwrap();
-	kio::clock::timeout(wait, &mut running)
+	kio::clock::timeout(WAIT, &mut running)
 		.await
 		.expect("the drain finishes")
 		.unwrap()
 		.unwrap();
 	assert!(
-		kio::clock::timeout(wait, source_fills.requested_fill()).await.is_err(),
+		kio::clock::timeout(WAIT, source_fills.requested_fill()).await.is_err(),
 		"the rest of the fill is refused at once, not fetched a group at a time"
 	);
 	drop(finished);
@@ -838,10 +764,8 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 async fn ended_demand_finishes_the_open_live_group() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let (rung, source, _retire) = idle_rung();
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let video = source.create_track("video", info.clone()).unwrap();
-	let output = moq_net::broadcast::Info::new().produce();
-	let track = output.create_track("out", info).unwrap();
+	let video = source_track(&source);
+	let track = output_track(media());
 	let claims = track.requests();
 	let viewer = track.subscribe(None);
 	let mut running = std::pin::pin!(live(&rung, &track, &claims));
@@ -852,7 +776,7 @@ async fn ended_demand_finishes_the_open_live_group() {
 		_ = async { while edge.largest().await.unwrap().frame != 1 {} } => {}
 	}
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(rung.feed.has_listeners(), "the live path left mid-group");
 	group.finish().unwrap();
 	let demand = video.demand();
@@ -871,10 +795,8 @@ async fn ended_demand_finishes_the_open_live_group() {
 async fn ended_demand_opens_no_new_live_group() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let (rung, source, _retire) = idle_rung();
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let video = source.create_track("video", info.clone()).unwrap();
-	let output = moq_net::broadcast::Info::new().produce();
-	let track = output.create_track("out", info).unwrap();
+	let video = source_track(&source);
+	let track = output_track(media());
 	let claims = track.requests();
 	let mut viewer = track.subscribe(None);
 	let mut running = std::pin::pin!(live(&rung, &track, &claims));
@@ -890,46 +812,42 @@ async fn ended_demand_opens_no_new_live_group() {
 	while !matches!(observer.recv().await.unwrap(), Item::Group(FRAME)) {}
 	drop(observer);
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(!rung.feed.has_listeners());
 	assert_eq!(rung.media.rendition.frames(), 1);
 }
 
+/// Demand for anything but live media, a cached fetch, a track query, or a subscription over past
+/// groups, neither starts a live encode nor prolongs one that is lingering.
 #[tokio::test]
-async fn a_cached_fetch_neither_starts_nor_prolongs_live_encoding() {
-	non_live_demand(|track| {
-		let mut fetch = track.consume().fetch_group(0, None);
-		assert!(matches!(
-			kio::Task::poll(&mut *fetch, &kio::Waiter::noop()),
-			std::task::Poll::Ready(Ok(_))
-		));
-		fetch
-	})
-	.await;
-}
-
-#[tokio::test]
-async fn a_query_neither_starts_nor_prolongs_live_encoding() {
-	non_live_demand(|track| track.consume().info()).await;
-}
-
-#[tokio::test]
-async fn a_past_subscription_neither_starts_nor_prolongs_live_encoding() {
-	use moq_net::track::{Range, Start, Subscription};
-	non_live_demand(|track| {
-		track.subscribe(Subscription::default().with_ranges([Range::from(Start::Time(0)).with_end(1)]))
-	})
-	.await;
-}
-
-async fn non_live_demand<T>(request: impl Fn(&moq_net::track::Producer) -> T) {
+async fn non_live_demand_neither_starts_nor_prolongs_live_encoding() {
+	type Request = fn(&moq_net::track::Producer) -> Box<dyn std::any::Any>;
+	let requests: [Request; 3] = [
+		|track| {
+			let mut fetch = track.consume().fetch_group(0, None);
+			assert!(matches!(
+				kio::Task::poll(&mut *fetch, &kio::Waiter::noop()),
+				std::task::Poll::Ready(Ok(_))
+			));
+			Box::new(fetch)
+		},
+		|track| Box::new(track.consume().info()),
+		|track| {
+			use moq_net::track::{Range, Start, Subscription};
+			Box::new(track.subscribe(Subscription::default().with_ranges([Range::from(Start::Time(0)).with_end(1)])))
+		},
+	];
 	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	for request in requests {
+		non_live_demand(&clock, request).await;
+	}
+}
+
+async fn non_live_demand<T>(clock: &kio::clock::Installed, request: impl Fn(&moq_net::track::Producer) -> T) {
 	let (mut rung, source, _retire) = idle_rung();
 	rung.linger = Duration::from_secs(2);
-	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-	let video = source.create_track("video", info.clone()).unwrap();
-	let output = moq_net::broadcast::Info::new().produce();
-	let track = output.create_track("out", info).unwrap();
+	let video = source_track(&source);
+	let track = output_track(media());
 	let claims = track.requests();
 	stand_in(&track, &claims, 0).finish().unwrap();
 	let mut running = std::pin::pin!(live(&rung, &track, &claims));
@@ -937,10 +855,10 @@ async fn non_live_demand<T>(request: impl Fn(&moq_net::track::Producer) -> T) {
 	media_group(&video, Open::Append, frames(1, 1)).finish().unwrap();
 	let held = request(&track);
 	assert!(track.demand().wanted());
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	let started = rung.feed.has_listeners();
 	drop(held);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert_eq!(rung.media.rendition.frames(), 0);
 
 	// Put the live edge beyond the cached group, then leave and start the idle timer.
@@ -955,14 +873,14 @@ async fn non_live_demand<T>(request: impl Fn(&moq_net::track::Producer) -> T) {
 	}
 	assert_eq!(rung.media.rendition.frames(), 1);
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	clock.advance(rung.linger / 2).unwrap();
 	let _held = request(&track);
 	assert!(track.demand().wanted());
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(rung.feed.has_listeners());
 	clock.advance(rung.linger / 2).unwrap();
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	let prolonged = rung.feed.has_listeners();
 	assert_eq!((started, prolonged), (false, false));
 	until_wanted(&video.demand(), false).await.unwrap();
@@ -1000,14 +918,14 @@ async fn linger_ends_without_another_frame() {
 		let claims = track.requests();
 		let viewer = track.subscribe(None);
 		let mut running = std::pin::pin!(live(&rung, &track, &claims));
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		until_wanted(&demand, true).await.unwrap();
 		drop(viewer);
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		match stop {
 			Stop::Expiry => {
 				clock.advance(rung.linger).unwrap();
-				assert!(futures::poll!(&mut running).is_pending());
+				assert!(futures_util::poll!(&mut running).is_pending());
 				until_wanted(&demand, false).await.unwrap();
 				continue;
 			}
@@ -1021,7 +939,7 @@ async fn linger_ends_without_another_frame() {
 			}
 			Stop::Output => drop(close.finish().unwrap()),
 		}
-		let std::task::Poll::Ready(Ok(ended)) = futures::poll!(&mut running) else {
+		let std::task::Poll::Ready(Ok(ended)) = futures_util::poll!(&mut running) else {
 			panic!("{stop:?} did not end the session immediately");
 		};
 		match stop {
@@ -1037,7 +955,6 @@ async fn linger_ends_without_another_frame() {
 /// wait takes is random, so the race runs many times.
 #[tokio::test(start_paused = true)]
 async fn a_session_freed_as_the_catalog_ends_attaches_no_feed() {
-	use std::future::Future;
 	for _ in 0..64 {
 		let (mut rung, source, _retire) = idle_rung();
 		let (catalog, ending) = Retire::channel();
@@ -1052,16 +969,13 @@ async fn a_session_freed_as_the_catalog_ends_attaches_no_feed() {
 		let claims = track.requests();
 		let mut running = std::pin::pin!(live(&rung, &track, &claims));
 		assert!(
-			running
-				.as_mut()
-				.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-				.is_pending(),
+			futures_util::poll!(&mut running).is_pending(),
 			"the rung waits for the held session"
 		);
 
 		drop(held);
 		catalog.send(true).unwrap();
-		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), running)
+		let ended = kio::clock::timeout(Duration::from_secs(5), running)
 			.await
 			.expect("an ending rung does not serve");
 		assert!(matches!(ended, Ok(Ended::Unfinished)));
@@ -1070,55 +984,72 @@ async fn a_session_freed_as_the_catalog_ends_attaches_no_feed() {
 	}
 }
 
-/// A restarted source cancels the serving future even while a rung waits for media. Its
-/// track drops unfinished, and a subscriber still reading it asks the handler for it again
-/// rather than stalling on the cancelled serve.
+/// A rung that ends without its source finishing drops its track, and a reader still on it asks the
+/// handler for it again rather than stalling: when a restarted source cancels the serving future
+/// waiting for media, when its caller abandons that future without polling it at all (the track is
+/// admitted before it is spawned), and when the rung retires. The handler's refusal of the renewal
+/// reaches the reader, so an HLS segment answers what was never produced as missing rather than as a
+/// server error.
 #[tokio::test(start_paused = true)]
-async fn cancelling_an_idle_rung_asks_for_it_again() {
-	let (rung, source, _retire) = idle_rung();
-	// The subscriber below starts the live path. Without a source track its feed fails
-	// on its own and ends the serve before the cancel lands.
-	let video = source.create_track("video", None).unwrap();
-	let output = moq_net::broadcast::Info::default().produce();
-	let mut dynamic = output.requests();
-	let view = output.consume();
-	let subscribing = tokio::spawn(async move { view.track("rung").unwrap().subscribe(None).await.unwrap() });
-	let request = dynamic.requested_track().await.unwrap();
-	let running = tokio::spawn(serve(rung, request));
-	let mut track = subscribing.await.unwrap();
-	// The track is admitted before `serve` is polled; the feed's subscription proves the
-	// live path is parked waiting for media rather than never started.
-	let mut demand = video.demand();
-	while !demand.wanted_changed().await.unwrap() {}
-	running.abort();
-	assert!(running.await.unwrap_err().is_cancelled());
-	let again = dynamic.requested_track().await.unwrap();
-	assert_eq!(again.name(), "rung");
-	// Refusing the renewal reaches the reader still waiting on the track.
-	again.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-	assert!(matches!(
-		track.recv_group().await,
-		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-	));
+async fn a_rung_that_ends_early_is_asked_for_again() {
+	enum End {
+		Cancelled,
+		Unpolled,
+		Retired,
+	}
+	for end in [End::Cancelled, End::Unpolled, End::Retired] {
+		let (rung, source, retire) = idle_rung();
+		// The subscriber below starts the live path. Without a source track its feed fails
+		// on its own and ends the serve first.
+		let video = source_track(&source);
+		let output = moq_net::broadcast::Info::default().produce();
+		let mut dynamic = output.requests();
+		let view = output.consume().track("rung").unwrap();
+		let subscribing = tokio::spawn(async move { view.subscribe(None).await.unwrap() });
+		let request = dynamic.requested_track().await.unwrap();
+		let serving = serve(rung, request);
+		let mut reader = subscribing.await.unwrap();
+		match end {
+			End::Unpolled => drop(serving),
+			End::Cancelled => {
+				let running = tokio::spawn(serving);
+				// The feed's subscription proves the live path is parked waiting for media rather
+				// than never started.
+				let mut demand = video.demand();
+				while !demand.wanted_changed().await.unwrap() {}
+				running.abort();
+				assert!(running.await.unwrap_err().is_cancelled());
+			}
+			End::Retired => {
+				retire.send(true).unwrap();
+				kio::clock::timeout(WAIT, serving)
+					.await
+					.expect("a retired rung ends")
+					.unwrap();
+			}
+		}
+		let again = dynamic.requested_track().await.unwrap();
+		assert_eq!(again.name(), "rung");
+		// As the ladder answers a name it retired.
+		again.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		assert!(matches!(
+			reader.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
+	}
 }
 
 /// A source ending while the rung idles ends the live path unfinished, leaving the track for
 /// `serve` to drop rather than finishing it.
 #[tokio::test(start_paused = true)]
 async fn an_idle_source_end_leaves_the_rung_unfinished() {
-	use std::future::Future;
 	let (rung, source, _retire) = idle_rung();
 	let output = moq_net::broadcast::Info::default().produce();
 	let track = output.create_track("video/120p", None).unwrap();
 	let claims = track.requests();
 	let ended = {
 		let mut running = std::pin::pin!(live(&rung, &track, &claims));
-		assert!(
-			running
-				.as_mut()
-				.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-				.is_pending()
-		);
+		assert!(futures_util::poll!(&mut running).is_pending());
 		source.close();
 		running.await
 	};
@@ -1131,20 +1062,16 @@ async fn an_idle_source_end_leaves_the_rung_unfinished() {
 #[tokio::test(start_paused = true)]
 async fn a_retired_rung_refuses_a_late_fetch_at_once() {
 	let (rung, _source, retire) = idle_rung();
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output
-		.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let track = output_track(media());
 	let fills = track.requests();
 	retire.send(true).unwrap();
 	let (finished, mut finishing) = tokio::sync::watch::channel(None);
 	let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
 	// Past the drain's pass over what was already queued.
-	kio::clock::sleep(std::time::Duration::from_millis(10)).await;
+	kio::clock::sleep(Duration::from_millis(10)).await;
 
 	let consumer = track.consume();
-	let wait = std::time::Duration::from_secs(5);
-	let fetched = kio::clock::timeout(wait, consumer.fetch_group(5, None))
+	let fetched = kio::clock::timeout(WAIT, consumer.fetch_group(5, None))
 		.await
 		.expect("refused while the live path still runs")
 		.map(drop);
@@ -1154,79 +1081,19 @@ async fn a_retired_rung_refuses_a_late_fetch_at_once() {
 	);
 
 	finished.send(Some(Ended::Retired)).unwrap();
-	kio::clock::timeout(wait, &mut running)
+	kio::clock::timeout(WAIT, &mut running)
 		.await
 		.expect("the drain finishes")
 		.unwrap()
 		.unwrap();
 }
 
-/// A retired rung drops its track, and the handler refuses the retired name when the reader
-/// asks for it again, so a reader (an HLS segment) answers what it never produced as missing
-/// rather than as a server error.
-#[tokio::test(start_paused = true)]
-async fn a_retired_rung_ends_its_track_as_not_found() {
-	let (rung, source, retire) = idle_rung();
-	// Held open with no groups, so the shared feed waits on it rather than dying with NotFound
-	// as soon as its decoder opens, which would end the rung before it is retired.
-	let _video = source
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let output = moq_net::broadcast::Info::default().produce();
-	let mut dynamic = output.requests();
-	let view = output.consume();
-	let subscribing = tokio::spawn(async move { view.track("rung").unwrap().subscribe(None).await.unwrap() });
-	let request = dynamic.requested_track().await.unwrap();
-	let running = tokio::spawn(serve(rung, request));
-	let mut track = subscribing.await.unwrap();
-	retire.send(true).unwrap();
-	let wait = std::time::Duration::from_secs(5);
-	kio::clock::timeout(wait, running)
-		.await
-		.expect("a retired rung ends")
-		.unwrap()
-		.unwrap();
-	// As the ladder answers a name it retired.
-	let again = dynamic.requested_track().await.unwrap();
-	again.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-	assert!(matches!(
-		track.recv_group().await,
-		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-	));
-}
-
-/// The track is admitted before the serving future is spawned, so it also owns cleanup
-/// when its caller abandons that future without polling it at all: the track drops, and a
-/// subscriber still reading it asks the handler for it again.
-#[tokio::test(start_paused = true)]
-async fn an_unpolled_rung_asks_for_it_again() {
-	let (rung, _source, _retire) = idle_rung();
-	let output = moq_net::broadcast::Info::default().produce();
-	let mut dynamic = output.requests();
-	let view = output.consume();
-	let subscribing = tokio::spawn(async move { view.track("rung").unwrap().subscribe(None).await.unwrap() });
-	let request = dynamic.requested_track().await.unwrap();
-	let running = serve(rung, request);
-	let mut track = subscribing.await.unwrap();
-	drop(running);
-	let again = dynamic.requested_track().await.unwrap();
-	assert_eq!(again.name(), "rung");
-	drop(dynamic);
-	drop(again);
-	assert!(matches!(track.recv_group().await, Err(moq_net::Error::Dropped)));
-}
-
 #[tokio::test]
 async fn live_lateness_counts_backlog_after_open() {
-	use std::time::Duration;
-
 	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let (rung, _source, _retire) = idle_rung();
 	let active = rung.media.active.attach(&rung.media.rendition);
-	let output = moq_net::broadcast::Info::default().produce();
-	let track = output
-		.create_track("out", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let track = output_track(media());
 	let mut group = stand_in(&track, &track.requests(), 0);
 	let mut encoder = Encoder::default();
 	let size = rung.media.info.size;
@@ -1290,8 +1157,8 @@ async fn a_color_switch_reopens_the_encoder() {
 	let mut encoder = Encoder::default();
 	encoder.cut().await.unwrap();
 	let first = Instant::now();
-	let second = first.saturating_add(std::time::Duration::from_millis(1));
-	let third = second.saturating_add(std::time::Duration::from_millis(1));
+	let second = first.saturating_add(Duration::from_millis(1));
+	let third = second.saturating_add(Duration::from_millis(1));
 	encoder
 		.encode(&rung, frame(Color::BT709, 0), Some(first))
 		.await
@@ -1368,16 +1235,6 @@ fn before_any_group_only_open_ranges_and_live_joins_reach_live() {
 	assert!(!reaches(Start::Time(3), Some(4), Some(5)));
 }
 
-/// A fetched NVDEC group reaches the encoder at native size when
-/// CPU output is forced, rather than being resized in the decoder first.
-#[test]
-fn forced_cpu_skips_the_decoder_scaler() {
-	let size = moq_video::Size::new(160, 120);
-
-	assert_eq!(scale_hint(size, Output::Cpu), None);
-	assert_eq!(scale_hint(size, Output::Native), Some(size));
-}
-
 /// A frame that reached the group is billable even when a later frame in the
 /// same batch fails: it is on the track and a consumer may already have read
 /// it, so the meters must not lose it with the error.
@@ -1425,12 +1282,12 @@ async fn write_banks_the_frames_that_reached_the_group() {
 		),
 	};
 
-	kio::clock::sleep(std::time::Duration::from_millis(6)).await;
+	kio::clock::sleep(Duration::from_millis(6)).await;
 	write(&mut group, &guard, good).unwrap();
-	kio::clock::sleep(std::time::Duration::from_millis(50)).await;
+	kio::clock::sleep(Duration::from_millis(50)).await;
 	assert!(write(&mut group, &guard, bad).is_err());
 	assert_eq!(rendition.frames(), 1);
-	assert_eq!(rendition.lateness().p99(), Some(std::time::Duration::from_millis(7)));
+	assert_eq!(rendition.lateness().p99(), Some(Duration::from_millis(7)));
 	assert_eq!(rendition.bytes(), 5);
 	// One frame is still a start, so the rendition reads as encoding.
 	assert!(cursor.try_next().expect("edge").encoding);

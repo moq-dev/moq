@@ -1,0 +1,1348 @@
+//! The player through its handles, on mocked time, with a codec that pictures each frame at
+//! once and audio pulled as PCM.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use hang::catalog::{AudioCodec, AudioConfig, VideoCodec, VideoConfig};
+use kio::clock::Instant;
+use moq_mux::catalog::{self, hang::Wire};
+use moq_mux::container::{Frame, Kind};
+use moq_net::bandwidth::{Rate, Viewers};
+
+use super::*;
+use crate::fake::Passthrough;
+
+const SAMPLE_RATE: u32 = 48_000;
+/// Samples per audio packet: 20 ms.
+const PACKET: u64 = 960;
+const PACKET_DURATION: Duration = Duration::from_millis(20);
+const FRAME_DURATION: Duration = Duration::from_millis(40);
+/// Pictures per group, each opened by a keyframe.
+const GOP: u64 = 10;
+
+use super::fakes::Fakes;
+
+/// A broadcast at `room`, announced, with its catalog.
+fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, catalog::Producer) {
+	let route = origin.route("room", moq_net::origin::RouteOptions::hidden()).unwrap();
+	let catalog = catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+	route.announce().unwrap();
+	(route, catalog)
+}
+
+fn video(
+	route: &moq_net::origin::Route,
+	catalog: &catalog::Producer,
+	name: &str,
+	height: u32,
+	bitrate: Option<u64>,
+) -> moq_mux::container::Producer<Wire, VideoConfig> {
+	let track = route
+		.broadcast()
+		.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let mut config = VideoConfig::new(VideoCodec::VP8);
+	config.coded_width = Some(height * 16 / 9);
+	config.coded_height = Some(height);
+	config.bitrate = bitrate;
+	catalog.video(track, Wire::legacy(Kind::Video), config).unwrap()
+}
+
+fn audio(
+	route: &moq_net::origin::Route,
+	catalog: &catalog::Producer,
+) -> moq_mux::container::Producer<Wire, AudioConfig> {
+	let track = route
+		.broadcast()
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	catalog
+		.audio(
+			track,
+			Wire::legacy(Kind::Audio),
+			AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		)
+		.unwrap()
+}
+
+/// The `index`th picture, a keyframe opening each group.
+fn picture(index: u64) -> Frame {
+	let timestamp = moq_net::Timestamp::from_micros(index * FRAME_DURATION.as_micros() as u64).unwrap();
+	Frame::new(timestamp, Bytes::from_static(b"picture")).with_keyframe(index.is_multiple_of(GOP))
+}
+
+/// The `index`th audio packet, every sample set to `sample(index)` so a reader can tell which
+/// packet it hears.
+fn packet(index: u64) -> Frame {
+	let payload: Vec<u8> = std::iter::repeat_n(sample(index).to_le_bytes(), PACKET as usize)
+		.flatten()
+		.collect();
+	Frame::new(
+		moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
+		Bytes::from(payload),
+	)
+	.with_keyframe(true)
+}
+
+/// What every sample of packet `index` carries, never silence.
+fn sample(index: u64) -> f32 {
+	(index + 1) as f32 / 1024.0
+}
+
+/// Pulled mono PCM, held at a fixed `delay` with no stretch.
+fn config(delay: Duration) -> Config {
+	Config {
+		delay: Delay::Fixed(delay),
+		stretch: Duration::ZERO,
+		..Config::new(audio::Output::Pcm(audio::Format {
+			sample_rate: SAMPLE_RATE,
+			layout: moq_audio::Layout::Mono,
+		}))
+	}
+}
+
+/// What a config leaves out of [`config`]: the auto delay, the default stretch, stereo.
+fn pulled() -> Config {
+	Config::new(audio::Output::Pcm(Default::default()))
+}
+
+/// Video alone, claiming its slice of `estimate`.
+fn granted(estimate: &moq_net::bandwidth::Producer) -> Config {
+	Config {
+		select: moq_mux::select::Broadcast::default().video(Default::default()),
+		viewers: Some(Viewers::new(estimate.weak())),
+		..config(Duration::from_millis(100))
+	}
+}
+
+/// Whether the video rendition `name` plays.
+fn playing(name: &str) -> impl Fn(&Player) -> bool {
+	move |player| player.stats().video.is_some_and(|video| video.rendition == name)
+}
+
+/// Whether each half plays as given.
+fn halves(video: bool, audio: bool) -> impl Fn(&Player) -> bool {
+	move |player| {
+		let stats = player.stats();
+		stats.video.is_some() == video && stats.audio.is_some() == audio
+	}
+}
+
+/// A player of `room` on `origin`, its driver running.
+fn play(origin: &moq_net::origin::Producer, config: Config) -> Player {
+	let (player, driver) = start(origin, config);
+	tokio::spawn(driver.run());
+	player
+}
+
+fn start(origin: &moq_net::origin::Producer, config: Config) -> (Player, Driver) {
+	Player::start(origin.consume(), moq_net::Path::new("room").unwrap(), config, Fakes).unwrap()
+}
+
+/// Wait for `done` to hold, reading the player on each change.
+async fn until(player: &mut Player, mut done: impl FnMut(&Player) -> bool) {
+	let wait = async {
+		while !done(player) {
+			player.changed().await;
+		}
+	};
+	kio::clock::timeout(Duration::from_secs(30), wait)
+		.await
+		.expect("the player never got there");
+}
+
+/// Write pictures to every rendition in `video` and packets to `audio` in real time, from 0.
+async fn stream(
+	mut video: Vec<moq_mux::container::Producer<Wire, VideoConfig>>,
+	mut audio: Option<moq_mux::container::Producer<Wire, AudioConfig>>,
+	length: Duration,
+) {
+	let start = Instant::now();
+	let (mut pictures, mut packets) = (0u64, 0u64);
+	loop {
+		let next_picture = FRAME_DURATION * pictures as u32;
+		let next_packet = PACKET_DURATION * packets as u32;
+		let next = match audio {
+			Some(_) => next_picture.min(next_packet),
+			None => next_picture,
+		};
+		if next >= length {
+			return;
+		}
+		kio::clock::sleep_until(start.saturating_add(next)).await;
+		if next_picture == next {
+			for rendition in &mut video {
+				rendition.write(picture(pictures)).unwrap();
+			}
+			pictures += 1;
+		}
+		if next_packet == next
+			&& let Some(audio) = &mut audio
+		{
+			audio.write(packet(packets)).unwrap();
+			packets += 1;
+		}
+	}
+}
+
+/// A headless consumer pulls decoded pictures and PCM, both on the player's one clock: each
+/// picture is handed out as its media time sounds.
+#[tokio::test(start_paused = true)]
+async fn pictures_and_pcm_pull_in_sync() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let rendition = video(&route, &catalog, "video", 360, None);
+	let speech = audio(&route, &catalog);
+	let player = play(&origin, config(Duration::from_millis(200)));
+	let mut frames = player.frames();
+	let mut pcm = player.pcm().expect("pulled PCM");
+	let writer = tokio::spawn(stream(vec![rendition], Some(speech), Duration::from_secs(2)));
+
+	// When each picture was handed out, and when each packet's first sample sounds.
+	let mut shown = Vec::new();
+	let mut heard = Vec::new();
+	let mut last = 0.0;
+	let end = Instant::now().saturating_add(Duration::from_secs(3));
+	loop {
+		tokio::select! {
+			Some(frame) = frames.next() => shown.push((frame.timestamp, Instant::now())),
+			Some(block) = pcm.read() => {
+				for (offset, value) in block.data.iter().enumerate() {
+					if *value != last && *value != 0.0 {
+						let index = (*value * 1024.0).round() as u64 - 1;
+						let at = Duration::from_secs_f64((block.position + offset as u64) as f64 / SAMPLE_RATE as f64);
+						heard.push((PACKET_DURATION * index as u32, pcm.start().saturating_add(at)));
+					}
+					last = *value;
+				}
+			}
+			() = kio::clock::sleep_until(end) => break,
+		}
+	}
+	writer.await.unwrap();
+
+	assert!(shown.len() >= 40, "{} pictures", shown.len());
+	assert!(
+		shown.windows(2).all(|pair| pair[0].0 < pair[1].0),
+		"pictures out of order"
+	);
+	assert!(heard.len() >= 80, "{} packets", heard.len());
+	// Media time against wall time: the same offset for every picture and every packet.
+	let offset =
+		|media: Duration, at: Instant| at.saturating_duration_since(Instant::ZERO).as_secs_f64() - media.as_secs_f64();
+	let (first, at) = heard[heard.len() / 2];
+	let audio = offset(first, at);
+	for (timestamp, at) in &shown[shown.len() / 4..] {
+		let video = offset(Duration::try_from(*timestamp).unwrap(), *at);
+		assert!(
+			(video - audio).abs() <= 0.005,
+			"a picture {:.1} ms off the audio",
+			(video - audio) * 1000.0
+		);
+	}
+	for (media, at) in &heard[heard.len() / 4..] {
+		assert!(
+			(offset(*media, *at) - audio).abs() <= 0.001,
+			"audio drifted {:.1} ms",
+			(offset(*media, *at) - audio) * 1000.0
+		);
+	}
+}
+
+/// A stall longer than the delay runs pulled PCM dry once, and what arrives late after it is caught
+/// up with: sped through with the stretch, trimmed without. Smooth audio counts nothing.
+#[tokio::test(start_paused = true)]
+async fn a_stall_is_counted_in_the_stats() {
+	for stretch in [Duration::ZERO, Duration::from_millis(200)] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog) = publish(&origin);
+		let mut speech = audio(&route, &catalog);
+		let mut config = config(Duration::from_millis(100));
+		config.stretch = stretch;
+		let player = play(&origin, config);
+		let start = Instant::now();
+		let counts = || {
+			let stats = player.stats();
+			(stats.underruns, stats.skips, stats.trimmed, stats.accelerated)
+		};
+		for index in 0..150 {
+			let mut due = PACKET_DURATION * index as u32;
+			if (50..60).contains(&index) {
+				due = PACKET_DURATION * 60;
+			}
+			kio::clock::sleep_until(start.saturating_add(due)).await;
+			if index == 50 {
+				assert_eq!(counts(), (0, 0, Duration::ZERO, Duration::ZERO), "{stretch:?}");
+			}
+			speech.write(packet(index)).unwrap();
+		}
+		let (underruns, skips, trimmed, accelerated) = counts();
+		assert_eq!(underruns, 1, "{stretch:?}");
+		assert_eq!(
+			skips > 0,
+			!trimmed.is_zero(),
+			"{stretch:?}: {skips} skips of {trimmed:?}"
+		);
+		match stretch.is_zero() {
+			true => assert!(
+				!trimmed.is_zero() && accelerated.is_zero(),
+				"{trimmed:?} {accelerated:?}"
+			),
+			false => assert!(!accelerated.is_zero(), "{accelerated:?}"),
+		}
+	}
+}
+
+/// Audio published at another rate than the pulled mix's is decoded to the mix's rate.
+#[tokio::test(start_paused = true)]
+async fn pcm_at_another_rate_pulls_at_the_mix_rate() {
+	const RATE: u32 = 44_100;
+	/// 20 ms at that rate.
+	const SAMPLES: u64 = 882;
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let track = route
+		.broadcast()
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut speech = catalog
+		.audio(
+			track,
+			Wire::legacy(Kind::Audio),
+			AudioConfig::new(AudioCodec::Pcm, RATE, 1),
+		)
+		.unwrap();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let mut pcm = player.pcm().expect("pulled PCM");
+	let writer = tokio::spawn(async move {
+		let start = Instant::now();
+		let payload: Vec<u8> = std::iter::repeat_n(0.5f32.to_le_bytes(), SAMPLES as usize)
+			.flatten()
+			.collect();
+		let mut index = 0u64;
+		loop {
+			kio::clock::sleep_until(start.saturating_add(PACKET_DURATION * index as u32)).await;
+			let timestamp = moq_net::Timestamp::from_scale(index * SAMPLES, u64::from(RATE)).unwrap();
+			speech
+				.write(Frame::new(timestamp, Bytes::from(payload.clone())).with_keyframe(true))
+				.unwrap();
+			index += 1;
+		}
+	});
+
+	until(&mut player, |player| player.stats().audio.is_some()).await;
+	let heard = async {
+		loop {
+			let block = pcm.read().await.expect("the mix ended");
+			if block.data.iter().any(|sample| *sample != 0.0) {
+				return;
+			}
+		}
+	};
+	kio::clock::timeout(Duration::from_secs(3), heard)
+		.await
+		.expect("nothing sounded");
+	writer.abort();
+}
+
+/// Dropping the player, or its driver while the player is still held, ends every handle it gave
+/// out, once each hands over what it holds.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_player_or_its_driver_ends_every_handle() {
+	for held in [false, true] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog) = publish(&origin);
+		let rendition = video(&route, &catalog, "video", 360, None);
+		let (mut player, driver) = start(&origin, config(Duration::from_millis(100)));
+		let driving = tokio::spawn(driver.run());
+		let mut frames = player.frames();
+		let mut pcm = player.pcm().expect("pulled PCM");
+		let mut utterances = player.utterances();
+		let writer = tokio::spawn(stream(vec![rendition], None, Duration::from_secs(10)));
+		until(&mut player, |player| player.stats().video.is_some()).await;
+		assert!(frames.next().await.is_some());
+
+		let player = match held {
+			true => {
+				driving.abort();
+				Some(player)
+			}
+			false => {
+				drop(player);
+				None
+			}
+		};
+		let drained = async {
+			while frames.next().await.is_some() {}
+			while pcm.read().await.is_some() {}
+			assert!(utterances.next().await.is_none());
+		};
+		kio::clock::timeout(Duration::from_secs(5), drained)
+			.await
+			.expect("a handle outlived what it plays");
+		assert!(frames.ended());
+		if let Some(player) = player {
+			assert_eq!(player.status(), Status::Ended);
+		}
+		writer.abort();
+	}
+}
+
+/// Once the origin closes, the run finishes and the PCM ends, while the player and its driver,
+/// polled in place as an owner's task set polls it, are still held.
+#[tokio::test(start_paused = true)]
+async fn a_closed_origin_ends_the_run() {
+	let origin = moq_tokio::origin::spawn();
+	let (player, mut driver) = start(&origin, config(Duration::from_millis(100)));
+	let mut pcm = player.pcm().expect("pulled PCM");
+	drop(origin);
+	let ended = async {
+		kio::wait(|waiter| driver.poll_run(waiter)).await;
+		while pcm.read().await.is_some() {}
+	};
+	kio::clock::timeout(Duration::from_secs(5), ended)
+		.await
+		.expect("the run outlived the origin");
+	assert_eq!(player.status(), Status::Ended);
+}
+
+/// A player needs no runtime until its driver runs, and dropping the driver unrun ends it.
+#[test]
+fn a_player_starts_outside_a_runtime() {
+	let (origin, _served) = moq_net::origin::Producer::new(Default::default());
+	let (player, driver) = start(&origin, config(Duration::from_millis(100)));
+	assert_eq!(player.status(), Status::Offline);
+	drop(driver);
+	assert_eq!(player.status(), Status::Ended);
+	assert!(player.frames().ended());
+}
+
+/// A publisher that restarts comes back as a new identity, which the player follows.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_publisher_plays_again() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	assert_eq!(player.status(), Status::Offline);
+
+	let (route, catalog) = publish(&origin);
+	let rendition = video(&route, &catalog, "video", 360, None);
+	let writer = tokio::spawn(stream(vec![rendition], None, Duration::from_secs(60)));
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	let Status::Online(first) = player.status() else {
+		panic!("not online: {:?}", player.status());
+	};
+	assert!(
+		player
+			.catalog()
+			.is_some_and(|catalog| catalog.video.renditions.contains_key("video"))
+	);
+
+	writer.abort();
+	drop((route, catalog));
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert_eq!(player.stats().video, None);
+
+	let (route, catalog) = publish(&origin);
+	let rendition = video(&route, &catalog, "video", 360, None);
+	let writer = tokio::spawn(stream(vec![rendition], None, Duration::from_secs(60)));
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	let Status::Online(second) = player.status() else {
+		panic!("not online: {:?}", player.status());
+	};
+	assert_ne!(first, second, "the restart is a new identity");
+	writer.abort();
+	drop((route, catalog));
+}
+
+/// Muting stops the audio rendition and pausing both, each resuming once let go.
+#[tokio::test(start_paused = true)]
+async fn mute_and_pause_stop_renditions_until_released() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let rendition = video(&route, &catalog, "video", 360, None);
+	let speech = audio(&route, &catalog);
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let writer = tokio::spawn(stream(vec![rendition], Some(speech), Duration::from_secs(60)));
+	until(&mut player, halves(true, true)).await;
+
+	player.set_muted(true);
+	until(&mut player, halves(true, false)).await;
+	player.set_muted(false);
+	until(&mut player, halves(true, true)).await;
+
+	player.set_paused(true);
+	until(&mut player, halves(false, false)).await;
+	// Unmuting while paused plays nothing.
+	player.set_muted(true);
+	player.set_muted(false);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(halves(false, false)(&player));
+	player.set_paused(false);
+	until(&mut player, halves(true, true)).await;
+	writer.abort();
+}
+
+/// Another identity taking over reports only what it plays, none of what the one before did.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_reports_only_what_it_plays() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, catalog) = publish(&origin);
+	let rendition = video(&route, &catalog, "video", 360, None);
+	let speech = audio(&route, &catalog);
+	let writer = tokio::spawn(stream(vec![rendition], Some(speech), Duration::from_secs(60)));
+	until(&mut player, |player| player.stats().audio.is_some()).await;
+	let Status::Online(first) = player.status() else {
+		panic!("not online: {:?}", player.status());
+	};
+
+	let (next_route, next_catalog) = publish(&origin);
+	let next = video(&next_route, &next_catalog, "video", 360, None);
+	let next_writer = tokio::spawn(stream(vec![next], None, Duration::from_secs(60)));
+	until(&mut player, |player| {
+		matches!(player.status(), Status::Online(online) if online != first) && player.stats().video.is_some()
+	})
+	.await;
+	assert_eq!(player.stats().audio, None);
+	writer.abort();
+	next_writer.abort();
+	drop((route, catalog, next_route, next_catalog));
+}
+
+/// A broadcast with no video, muted throughout, plays nothing for want of trying: its end is no
+/// failure.
+#[tokio::test(start_paused = true)]
+async fn a_muted_broadcast_without_video_ends_unplayed() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	player.set_muted(true);
+	let (route, mut catalog) = publish(&origin);
+	let speech = audio(&route, &catalog);
+	until(&mut player, |player| player.catalog().is_some()).await;
+
+	catalog.finish().unwrap();
+	until(&mut player, |player| !matches!(player.status(), Status::Online(_))).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(player.status(), Status::Offline);
+	drop((route, catalog, speech));
+}
+
+#[tokio::test(start_paused = true)]
+async fn congested_join_restart_and_resume_open_sd_first() {
+	let origin = moq_tokio::origin::spawn();
+	let estimate = moq_net::bandwidth::Producer::new();
+	let config = granted(&estimate);
+	// Stats can coalesce a wrong first pick and a correction in one driver poll.
+	#[derive(Clone, Default)]
+	struct Opens(Arc<Mutex<Vec<u32>>>);
+	impl Decoders for Opens {
+		type Decoder = Passthrough;
+
+		async fn open(&self, config: &VideoConfig, _: &moq_video::decode::Config) -> anyhow::Result<Passthrough> {
+			self.0.lock().unwrap().push(config.coded_height.unwrap());
+			Ok(Passthrough::default())
+		}
+	}
+	let opens = Opens::default();
+	let (mut player, driver) = Player::start(
+		origin.consume(),
+		moq_net::Path::new("room").unwrap(),
+		config,
+		opens.clone(),
+	)
+	.unwrap();
+	tokio::spawn(driver.run());
+	let low = Some(Rate::from_kbps(400));
+	for _ in 0..2 {
+		estimate.set(low).unwrap();
+		let (route, catalog) = publish(&origin);
+		let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+		let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+		hd.write(picture(0)).unwrap();
+		sd.write(picture(0)).unwrap();
+		until(&mut player, |p| p.stats().video.is_some()).await;
+		assert_eq!(std::mem::take(&mut *opens.0.lock().unwrap()), [360]);
+		assert_eq!(player.stats().grant, low);
+
+		estimate.set(Some(Rate::from_mbps(10))).unwrap();
+		until(&mut player, playing("hd")).await;
+		assert_eq!(std::mem::take(&mut *opens.0.lock().unwrap()), [720]);
+		player.set_paused(true);
+		until(&mut player, |p| p.stats().grant.is_none() && p.stats().video.is_none()).await;
+		estimate.set(low).unwrap();
+		player.set_paused(false);
+		until(&mut player, |p| p.stats().video.is_some()).await;
+		assert_eq!(std::mem::take(&mut *opens.0.lock().unwrap()), [360]);
+		assert_eq!(player.stats().grant, low);
+		drop((route, catalog, hd, sd));
+		until(&mut player, |p| p.status() == Status::Offline).await;
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn resizing_a_live_claim_switches_to_the_newly_funded_rendition() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	sd.write(picture(0)).unwrap();
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let config = granted(&estimate);
+	let mut player = play(&origin, config);
+	until(&mut player, playing("sd")).await;
+	assert_eq!(player.stats().grant, Some(Rate::from_kbps(625)));
+
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	hd.write(picture(0)).unwrap();
+	until(&mut player, playing("hd")).await;
+	assert_eq!(player.stats().grant, Some(Rate::from_kbps(2500)));
+}
+
+/// Video plays the best rendition the player's slice of the receive estimate funds: it
+/// switches down within a few seconds of the estimate dropping, and back up once it recovers.
+#[tokio::test(start_paused = true)]
+async fn the_grant_switches_video_down_and_back_up() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	let writer = tokio::spawn(stream(vec![hd, sd], None, Duration::from_secs(60)));
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let config = granted(&estimate);
+	let mut player = play(&origin, config);
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+
+	until(&mut player, playing("hd")).await;
+	// Claimed up to what the best rendition needs over the margin.
+	until(&mut player, |player| {
+		player.stats().grant == Some(Rate::from_bps(2_500_000))
+	})
+	.await;
+
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let dropped = Instant::now();
+	until(&mut player, playing("sd")).await;
+	assert!(dropped.elapsed() <= Duration::from_secs(2), "{:?}", dropped.elapsed());
+
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let recovered = Instant::now();
+	until(&mut player, playing("hd")).await;
+	assert!(
+		recovered.elapsed() <= Duration::from_secs(2),
+		"{:?}",
+		recovered.elapsed()
+	);
+
+	// A gap in the estimate holds what plays.
+	estimate.set(None).unwrap();
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	assert!(playing("hd")(&player));
+	writer.abort();
+	presenter.abort();
+}
+
+/// A switch down that the grant took back before its rendition answered leaves the next drop
+/// free to switch down again.
+#[tokio::test(start_paused = true)]
+async fn a_switch_taken_back_switches_down_again() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let writer = tokio::spawn({
+		let gate = gate.clone();
+		async move {
+			let start = Instant::now();
+			let mut open = false;
+			let mut index = 0u64;
+			loop {
+				kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+				hd.write(picture(index)).unwrap();
+				// The low rendition answers from the first keyframe once the gate opens.
+				open |= gate.load(std::sync::atomic::Ordering::Relaxed) && index.is_multiple_of(GOP);
+				if open {
+					sd.write(picture(index)).unwrap();
+				}
+				index += 1;
+			}
+		}
+	});
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let config = granted(&estimate);
+	let mut player = play(&origin, config);
+	let mut frames = player.frames();
+	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
+	until(&mut player, playing("hd")).await;
+
+	// The switch down waits on a rendition that never answers, until the grant takes it back.
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(playing("hd")(&player));
+
+	gate.store(true, std::sync::atomic::Ordering::Relaxed);
+	kio::clock::sleep(FRAME_DURATION * GOP as u32).await;
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	let dropped = Instant::now();
+	until(&mut player, playing("sd")).await;
+	assert!(dropped.elapsed() <= Duration::from_secs(2), "{:?}", dropped.elapsed());
+	writer.abort();
+	presenter.abort();
+}
+
+/// A fixed delay skips the estimator's 2 s reach, sizing audio's staleness budget to
+/// `delay + stretch`.
+#[test]
+fn a_fixed_delay_sets_the_staleness_budget() {
+	let mut config = pulled();
+	assert_eq!(config.fixed_delay(), None);
+	assert_eq!(config.max_delay(), Duration::from_secs(2));
+	config.delay = Delay::Fixed(Duration::from_millis(500));
+	assert_eq!(config.fixed_delay(), Some(Duration::from_millis(500)));
+	for (stretch, expected) in [(0, 500), (200, 700), (5000, 5500)] {
+		config.stretch = Duration::from_millis(stretch);
+		assert_eq!(config.max_delay(), Duration::from_millis(expected), "{stretch}");
+	}
+	config.delay = Delay::Auto {
+		min: None,
+		max: Some(Duration::from_millis(500)),
+	};
+	config.lookahead = Duration::from_secs(30);
+	assert_eq!(config.max_delay(), Duration::from_secs(30) + Duration::from_millis(500));
+	config.delay = Delay::Auto {
+		min: Some(Duration::from_secs(5)),
+		max: None,
+	};
+	config.lookahead = Duration::ZERO;
+	assert_eq!(config.max_delay(), Duration::from_secs(5) + config.stretch);
+}
+
+/// A config no player can play with is refused before anything opens.
+#[test]
+fn an_unplayable_config_is_refused() {
+	let origin = moq_tokio::origin::spawn();
+	let start = |config: Config| Player::new(origin.consume(), moq_net::Path::new("room").unwrap(), config);
+	let late = Config {
+		delay: Delay::Fixed(moq_mux::container::DELAY_MAX + Duration::from_millis(1)),
+		..pulled()
+	};
+	assert!(matches!(start(late), Err(Error::Config(_))));
+	for delay in [
+		Delay::Auto {
+			min: Some(Duration::from_millis(500)),
+			max: Some(Duration::from_millis(100)),
+		},
+		Delay::Auto {
+			min: Some(moq_mux::container::DELAY_MAX + Duration::from_millis(1)),
+			max: None,
+		},
+	] {
+		assert!(matches!(start(Config { delay, ..pulled() }), Err(Error::Config(_))));
+	}
+	let blind = Config {
+		select: moq_mux::select::Broadcast::default(),
+		..pulled()
+	};
+	assert!(matches!(start(blind), Err(Error::Config(_))));
+	// The pulled mix glides no further than its bus can.
+	let gliding = Config {
+		stretch: moq_audio::bus::MAX_STRETCH + Duration::from_millis(1),
+		..pulled()
+	};
+	assert!(matches!(start(gliding.clone()), Err(Error::Config(_))));
+	// Without audio nothing glides, and nothing is mixed to pull.
+	let silent = Config {
+		select: moq_mux::select::Broadcast::default().video(Default::default()),
+		..gliding
+	};
+	assert!(start(silent).unwrap().0.pcm().is_none());
+}
+
+#[cfg(test)]
+mod shaped;
+
+/// Eight seconds arrive in 1.5 seconds, then the network goes quiet for two seconds.
+#[tokio::test(start_paused = true)]
+async fn lookahead_plays_through_a_blackout() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut speech = audio(&route, &catalog);
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto { min: None, max: None };
+	settings.lookahead = Duration::from_secs(30);
+	let player = play(&origin, settings);
+	let mut pcm = player.pcm().unwrap();
+	let writer = tokio::spawn(async move {
+		let start = Instant::now();
+		for index in 0..400 {
+			kio::clock::sleep_until(start.saturating_add(Duration::from_micros(3750 * index))).await;
+			speech.write(packet(index)).unwrap();
+		}
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(3500))).await;
+		speech.write(packet(400)).unwrap();
+		speech
+	});
+	let mut count = 0;
+	while count < 401 * PACKET && Instant::now() < pcm.start().saturating_add(Duration::from_secs(9)) {
+		let block = pcm.read().await.unwrap();
+		for &value in block.data.iter() {
+			if count == 0 && value == 0.0 {
+				continue;
+			}
+			if count == 401 * PACKET {
+				break;
+			}
+			assert_eq!(value, sample(count / PACKET), "sample {count}");
+			count += 1;
+		}
+	}
+	writer.await.unwrap();
+	assert_eq!(count, 401 * PACKET);
+}
+
+/// Pull PCM until `end`, returning every packet that sounded, in order.
+async fn listen(pcm: &mut audio::Pcm, end: Instant) -> Vec<u64> {
+	let mut heard = Vec::new();
+	while Instant::now() < end {
+		let Some(block) = pcm.read().await else { break };
+		for &value in block.data.iter().filter(|value| **value != 0.0) {
+			let index = (value * 1024.0).round() as u64 - 1;
+			if heard.last() != Some(&index) {
+				heard.push(index);
+			}
+		}
+	}
+	heard
+}
+
+/// Whether `subscription` asks for media further behind the live edge, group `edge`, than any
+/// playout delay in these tests needs, headroom included.
+fn reaches_back(subscription: &moq_net::track::Subscription, edge: u64) -> bool {
+	(subscription.ranges.iter()).any(|range| match range.start {
+		moq_net::track::Start::Live { max: Some(max), .. } => max >= REACH,
+		moq_net::track::Start::Time(start) => u128::from(edge.saturating_sub(start)) >= REACH.as_micros(),
+		_ => true,
+	})
+}
+
+/// Write the first second of an eight second burst, join it, then write the rest, and return
+/// every packet that sounded, in order, with the subscription it joined on.
+async fn join_burst(delay: Delay, lookahead: Duration) -> (Vec<u64>, moq_net::track::Subscription) {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut speech = audio(&route, &catalog);
+	for index in 0..50 {
+		speech.write(packet(index)).unwrap();
+	}
+	let mut settings = config(Duration::ZERO);
+	settings.delay = delay;
+	settings.lookahead = lookahead;
+	let mut player = play(&origin, settings);
+	let mut pcm = player.pcm().unwrap();
+	until(&mut player, |player| player.stats().audio.is_some()).await;
+	let joined = speech.subscription().expect("subscribed");
+	for index in 50..400 {
+		speech.write(packet(index)).unwrap();
+	}
+	let _finished = speech.finish().unwrap();
+
+	let end = pcm.start().saturating_add(Duration::from_secs(10));
+	(listen(&mut pcm, end).await, joined)
+}
+
+/// A buffered player that joins a burst already arriving plays it from its opening.
+#[tokio::test(start_paused = true)]
+async fn lookahead_joins_a_burst_at_its_start() {
+	for delay in [
+		Delay::Auto { min: None, max: None },
+		Delay::Fixed(Duration::from_millis(100)),
+	] {
+		let (heard, _) = join_burst(delay, Duration::from_secs(30)).await;
+		assert_eq!(heard, (0..400).collect::<Vec<_>>(), "{delay:?}");
+	}
+}
+
+/// Without lookahead a player joins at the live edge, skipping the backlog.
+#[tokio::test(start_paused = true)]
+async fn no_lookahead_joins_a_burst_live() {
+	for delay in [
+		Delay::Auto { min: None, max: None },
+		Delay::Fixed(Duration::from_millis(100)),
+	] {
+		let (heard, joined) = join_burst(delay, Duration::ZERO).await;
+		// The clock skips a backlog either way, so check that none was asked for.
+		assert!(!reaches_back(&joined, 49 * 20_000), "{delay:?}: {joined:?}");
+		assert!(heard.first().is_some_and(|first| *first >= 40), "{delay:?}: {heard:?}");
+	}
+}
+
+/// A buffered rendition switch reaches back over media the retired rendition already played, which
+/// it resumes past rather than replay.
+#[tokio::test(start_paused = true)]
+async fn a_lookahead_switch_replays_nothing() {
+	// Longer than any playout delay could reach back ([`moq_mux::container::DELAY_MAX`]).
+	const SWITCH: u64 = 550;
+	const END: u64 = 700;
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let track = route
+		.broadcast()
+		.create_track("other", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let other = catalog
+		.audio(
+			track,
+			Wire::legacy(Kind::Audio),
+			AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		)
+		.unwrap();
+	let mut tracks = vec![("audio", audio(&route, &catalog)), ("other", other)];
+	let mut settings = config(Duration::from_millis(100));
+	settings.lookahead = Duration::from_secs(30);
+	let player = play(&origin, settings);
+	let mut pcm = player.pcm().unwrap();
+	let writer = tokio::spawn(async move {
+		let start = Instant::now();
+		let current = || player.stats().audio.unwrap().rendition;
+		let mut retired = None;
+		for index in 0..END {
+			kio::clock::sleep_until(start.saturating_add(PACKET_DURATION * index as u32)).await;
+			for (_, track) in &mut tracks {
+				track.write(packet(index)).unwrap();
+			}
+			if index == SWITCH {
+				let name = current();
+				catalog
+					.mutate(
+						|catalog| {
+							catalog.audio.renditions.remove(&name);
+						},
+						None,
+					)
+					.unwrap();
+				let at = tracks.iter().position(|(track, _)| *track == name).unwrap();
+				retired = Some((name, tracks.remove(at).1.finish().unwrap()));
+			}
+		}
+		let (name, finished) = retired.unwrap();
+		assert_ne!(name, current(), "never switched");
+		// Held until the last packets sound.
+		(player, tracks, catalog, finished)
+	});
+	let end = pcm.start().saturating_add(PACKET_DURATION * (END as u32 + 50));
+	let heard = listen(&mut pcm, end).await;
+	let _held = writer.await.unwrap();
+	assert_eq!(heard, (0..END).collect::<Vec<_>>());
+}
+
+/// Letting go of a pause or a mute joins at the live edge, rather than ask again for the lookahead
+/// that already played. In process a replay is silent, since the clock times the backlog by when it
+/// was cached, so this reads the subscriptions.
+#[tokio::test(start_paused = true)]
+async fn lookahead_resumes_at_the_live_edge() {
+	for (control, pauses_video) in [
+		(Player::set_paused as fn(&Player, bool), true),
+		(Player::set_muted, false),
+	] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog) = publish(&origin);
+		let mut pictures = video(&route, &catalog, "video", 360, None);
+		let mut speech = audio(&route, &catalog);
+		pictures.write(picture(0)).unwrap();
+		speech.write(packet(0)).unwrap();
+		let mut settings = config(Duration::from_millis(100));
+		settings.lookahead = Duration::from_secs(30);
+		let mut player = play(&origin, settings);
+		until(&mut player, halves(true, true)).await;
+		assert!(reaches_back(&pictures.subscription().unwrap(), 0));
+		assert!(reaches_back(&speech.subscription().unwrap(), 0));
+
+		control(&player, true);
+		until(&mut player, halves(!pauses_video, false)).await;
+		// The subscription goes once its reader does.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		control(&player, false);
+		until(&mut player, halves(true, true)).await;
+		assert!(!reaches_back(&speech.subscription().unwrap(), 0));
+		if pauses_video {
+			assert!(!reaches_back(&pictures.subscription().unwrap(), 0));
+		}
+	}
+}
+
+/// A buffered player joining a burst of both shows its pictures from the opening, in sync with
+/// the audio.
+#[tokio::test(start_paused = true)]
+async fn lookahead_joins_both_halves_at_the_start() {
+	const PICTURES: u64 = 100;
+	for delay in [
+		Delay::Auto { min: None, max: None },
+		Delay::Fixed(Duration::from_millis(100)),
+	] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog) = publish(&origin);
+		let mut rendition = video(&route, &catalog, "video", 360, None);
+		let mut speech = audio(&route, &catalog);
+		for index in 0..PICTURES {
+			rendition.write(picture(index)).unwrap();
+			speech.write(packet(index * 2)).unwrap();
+			speech.write(packet(index * 2 + 1)).unwrap();
+		}
+		let mut settings = config(Duration::ZERO);
+		settings.delay = delay;
+		settings.lookahead = Duration::from_secs(30);
+		let player = play(&origin, settings);
+		let mut frames = player.frames();
+		let mut pcm = player.pcm().unwrap();
+		let start = pcm.start();
+		let presenter = tokio::spawn(async move {
+			let mut shown = Vec::new();
+			while let Ok(Some(frame)) = kio::clock::timeout(Duration::from_secs(5), frames.next()).await {
+				let media = Duration::try_from(frame.timestamp).unwrap();
+				shown.push((media, Instant::now().saturating_duration_since(start)));
+			}
+			shown
+		});
+		let mut opening = None;
+		while opening.is_none() {
+			let block = pcm.read().await.unwrap();
+			opening = (block.data.iter().position(|value| *value != 0.0)).map(|offset| {
+				assert_eq!(block.data[offset], sample(0), "{delay:?}");
+				Duration::from_secs_f64((block.position + offset as u64) as f64 / SAMPLE_RATE as f64)
+			});
+		}
+		let heard = listen(&mut pcm, start.saturating_add(Duration::from_secs(6))).await;
+		assert_eq!(heard.last(), Some(&(PICTURES * 2 - 1)), "{delay:?}");
+		let shown = presenter.await.unwrap();
+		assert_eq!(shown.len() as u64, PICTURES, "{delay:?}");
+		for (media, at) in &shown[1..] {
+			let sounded = opening.unwrap() + *media;
+			assert!(
+				at.abs_diff(sounded) <= Duration::from_millis(20),
+				"{delay:?}: {media:?} shown at {at:?}, heard at {sounded:?}"
+			);
+		}
+	}
+}
+
+/// List a video rendition whose track nothing serves, so subscribing to it fails.
+fn missing(catalog: &mut catalog::Producer, name: &str, height: u32) {
+	let mut config = VideoConfig::new(VideoCodec::VP8);
+	config.container = hang::catalog::Container::Legacy;
+	config.coded_width = Some(height * 16 / 9);
+	config.coded_height = Some(height);
+	catalog
+		.mutate(
+			|catalog| {
+				catalog.video.renditions.insert(name.to_string(), config);
+			},
+			None,
+		)
+		.unwrap();
+}
+
+/// A track failing takes the player offline with the reason, which another publisher clears
+/// once it plays, not as soon as it comes online.
+#[tokio::test(start_paused = true)]
+async fn a_failure_lasts_until_another_publisher_plays() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, catalog) = publish(&origin);
+	let mut rendition = video(&route, &catalog, "video", 360, None);
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	assert_eq!(player.failure(), None);
+
+	drop(rendition);
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert!(player.failure().is_some());
+	drop((route, catalog));
+
+	let (route, catalog) = publish(&origin);
+	let mut rendition = video(&route, &catalog, "video", 360, None);
+	until(&mut player, |player| player.catalog().is_some()).await;
+	assert!(player.failure().is_some(), "nothing played yet");
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| player.failure().is_none()).await;
+	assert!(player.stats().video.is_some());
+	drop((route, catalog));
+}
+
+/// A half whose only rendition failed before its first frame is a failure while the other
+/// plays on, and once it finishes.
+#[tokio::test(start_paused = true)]
+async fn a_half_that_never_opens_is_a_failure() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	missing(&mut catalog, "video", 360);
+	let mut speech = audio(&route, &catalog);
+	speech.write(packet(0)).unwrap();
+	until(&mut player, |player| player.failure().is_some()).await;
+	assert!(player.failure().unwrap().contains("video `video`"));
+	assert!(matches!(player.status(), Status::Online(_)));
+
+	let _finished = speech.finish().unwrap();
+	catalog.finish().unwrap();
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert!(player.failure().is_some());
+}
+
+/// Falling back past a rendition that failed is no failure, nor is a codec nothing decodes or a
+/// container nothing reads.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_or_an_unplayable_rendition_is_no_failure() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	missing(&mut catalog, "high", 1080);
+	let mut low = video(&route, &catalog, "low", 360, None);
+	catalog
+		.mutate(
+			|catalog| {
+				let config = AudioConfig::new(AudioCodec::Unknown("nothing".into()), SAMPLE_RATE, 1);
+				catalog.audio.renditions.insert("codec".to_string(), config);
+				let mut config = AudioConfig::new(AudioCodec::Opus, SAMPLE_RATE, 1);
+				config.container = hang::catalog::Container::Cmaf {
+					init: b"garbage".as_slice().into(),
+				};
+				catalog.audio.renditions.insert("container".to_string(), config);
+			},
+			None,
+		)
+		.unwrap();
+	low.write(picture(0)).unwrap();
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(player.failure(), None);
+
+	let _finished = low.finish().unwrap();
+	catalog.finish().unwrap();
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert_eq!(player.failure(), None);
+}
+
+/// What the catalog does around a rendition that plays to its end.
+#[derive(Clone, Copy)]
+enum Ladder {
+	/// Lists it throughout, beside the other.
+	Kept,
+	/// Drops it before it ends, leaving the other to play on.
+	Replaced,
+	/// Drops it, and then the other too.
+	Retracted,
+}
+
+/// Play one video rendition to its end, with another listed that fails to open once the half
+/// picks again, and return the failure reported. `speech` plays audio throughout.
+async fn after_a_finish(ladder: Ladder, speech: bool) -> Option<String> {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	let speech = speech.then(|| audio(&route, &catalog)).map(|mut speech| {
+		speech.write(packet(0)).unwrap();
+		speech
+	});
+	let mut rendition = video(&route, &catalog, "video", 1080, None);
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| {
+		player.stats().video.is_some() && player.stats().audio.is_some() == speech.is_some()
+	})
+	.await;
+
+	let retract = |catalog: &mut catalog::Producer, name: &str| {
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.remove(name);
+				},
+				None,
+			)
+			.unwrap();
+	};
+	missing(&mut catalog, "other", 360);
+	if !matches!(ladder, Ladder::Kept) {
+		retract(&mut catalog, "video");
+	}
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let _finished = rendition.finish().unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	if matches!(ladder, Ladder::Retracted) {
+		retract(&mut catalog, "other");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+	}
+	let _finished_speech = speech.map(|speech| speech.finish().unwrap());
+	catalog.finish().unwrap();
+	until(&mut player, |player| !matches!(player.status(), Status::Online(_))).await;
+	assert_eq!(player.status(), Status::Offline);
+	player.failure()
+}
+
+/// A rendition that played to its end leaves nothing for the rest of its ladder to lose, unless
+/// the catalog replaced it.
+#[tokio::test(start_paused = true)]
+async fn only_a_replacement_failing_after_a_finish_is_a_failure() {
+	for speech in [false, true] {
+		assert_eq!(after_a_finish(Ladder::Kept, speech).await, None);
+		assert!(after_a_finish(Ladder::Replaced, speech).await.is_some());
+		assert_eq!(after_a_finish(Ladder::Retracted, speech).await, None);
+	}
+}
+
+/// A rendition moved to a track that fails, then back onto the one it still plays, lost nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_move_taken_back_is_no_failure() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	let mut rendition = video(&route, &catalog, "video", 360, None);
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	for track in [Some("nowhere"), None] {
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.get_mut("video").unwrap().track = track.map(Into::into);
+				},
+				None,
+			)
+			.unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+	}
+	assert_eq!(player.failure(), None);
+
+	let _finished = rendition.finish().unwrap();
+	catalog.finish().unwrap();
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert_eq!(player.failure(), None);
+}
+
+/// How far each packet of a clean link sounds behind its arrival, by position on the mix, and
+/// the longest a block took to be read past where its first sample sounds. Packets carry 20 ms
+/// each and arrive `every`.
+async fn clean_link(config: Config, count: u64, every: Duration) -> (Vec<(u64, Duration)>, Duration) {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut speech = audio(&route, &catalog);
+	let player = play(&origin, config);
+	let mut pcm = player.pcm().expect("pulled PCM");
+	// Long enough to subscribe, on a mocked clock.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	let first = Instant::now();
+	let writer = tokio::spawn(async move {
+		for index in 0..count {
+			kio::clock::sleep_until(first.saturating_add(every * index as u32)).await;
+			speech.write(packet(index)).unwrap();
+		}
+		speech
+	});
+
+	let mut heard = Vec::new();
+	let mut read = Duration::ZERO;
+	let mut last = None;
+	let length = (every.max(PACKET_DURATION) * count as u32).saturating_add(Duration::from_millis(500));
+	let end = first.saturating_add(length);
+	while Instant::now() < end {
+		let block = pcm.read().await.unwrap();
+		let sounds = |offset: usize| {
+			let position = (block.position + offset as u64) * 1_000_000 / u64::from(SAMPLE_RATE);
+			pcm.start().saturating_add(Duration::from_micros(position))
+		};
+		// Blocks mixed while subscribing were left queued.
+		if sounds(0) >= first {
+			read = read.max(Instant::now().saturating_duration_since(sounds(0)));
+		}
+		for (offset, &value) in block.data.iter().enumerate().filter(|(_, value)| **value != 0.0) {
+			let index = (value * 1024.0).round() as u64 - 1;
+			if last != Some(index) {
+				last = Some(index);
+				let arrived = first.saturating_add(every * index as u32);
+				heard.push((index, sounds(offset).saturating_duration_since(arrived)));
+			}
+		}
+	}
+	writer.await.unwrap();
+	(heard, read)
+}
+
+/// How long a mix block is, which is all a pulled read adds to where its audio sounds.
+const BLOCK: Duration = Duration::from_millis(10);
+
+/// `Delay::Auto { min: None, max: None }` over a clean link adds the estimator's target and nothing else: its 40 ms cold
+/// start, then the 20 ms bucket it settles on, each plus one packet.
+#[tokio::test(start_paused = true)]
+async fn auto_adds_only_the_measured_target() {
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto { min: None, max: None };
+	let (heard, read) = clean_link(settings, 500, PACKET_DURATION).await;
+	assert_eq!(heard[0], (0, Duration::from_millis(60)));
+	assert!(heard.len() >= 495, "{} packets", heard.len());
+	for &(index, behind) in &heard[heard.len() / 2..] {
+		assert_eq!(behind, Duration::from_millis(40), "packet {index}");
+	}
+	assert!(read <= BLOCK, "read {read:?} late");
+}
+
+/// An automatic minimum keeps a clean stream buffered at least that far behind its arrivals.
+#[tokio::test(start_paused = true)]
+async fn auto_minimum_holds_a_clean_link() {
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto {
+		min: Some(Duration::from_millis(100)),
+		max: None,
+	};
+	let (heard, _) = clean_link(settings, 120, PACKET_DURATION).await;
+	assert!(heard.len() >= 100, "{} packets", heard.len());
+	for &(index, behind) in &heard[heard.len() / 2..] {
+		assert!(
+			behind >= Duration::from_millis(100),
+			"packet {index} was only {behind:?} behind"
+		);
+	}
+}
+
+/// An automatic maximum keeps a clean stream from growing beyond its configured schedule.
+#[tokio::test(start_paused = true)]
+async fn auto_maximum_caps_a_clean_link() {
+	let max = Duration::from_millis(50);
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto {
+		min: None,
+		max: Some(max),
+	};
+	let (heard, _) = clean_link(settings, 120, PACKET_DURATION).await;
+	assert!(heard.len() >= 100, "{} packets", heard.len());
+	for &(index, behind) in &heard[heard.len() / 2..] {
+		assert!(behind <= max + PACKET_DURATION, "packet {index} was {behind:?} behind");
+	}
+}
+
+/// A reply synthesized six times faster than real time starts at the cold-start target, since no
+/// interval has measured the path when it does.
+#[tokio::test(start_paused = true)]
+async fn a_buffered_burst_starts_at_the_cold_start_target() {
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto { min: None, max: None };
+	settings.lookahead = Duration::from_secs(30);
+	let (heard, read) = clean_link(settings, 400, PACKET_DURATION / 6).await;
+	assert_eq!(heard[0], (0, Duration::from_millis(60)));
+	let packets: Vec<u64> = heard.iter().map(|&(index, _)| index).collect();
+	assert_eq!(packets, (0..400).collect::<Vec<_>>());
+	assert!(read <= BLOCK, "read {read:?} late");
+}
+
+/// Pulled PCM holds a fixed delay below the speaker's floor exactly.
+#[tokio::test(start_paused = true)]
+async fn a_short_fixed_delay_is_not_floored() {
+	let delay = Duration::from_millis(20);
+	let (heard, read) = clean_link(config(delay), 50, PACKET_DURATION).await;
+	let expected: Vec<_> = (0..50).map(|index| (index, delay)).collect();
+	assert_eq!(heard, expected);
+	assert!(read <= BLOCK, "read {read:?} late");
+}

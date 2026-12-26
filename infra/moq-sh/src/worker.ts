@@ -1,9 +1,10 @@
 // Cloudflare Worker for moq.sh. Serves install.sh at every path, with the
-// newest moq-cli release baked in as its default version.
+// newest moq-cli and moq-relay releases baked in as its default versions.
 import script from "../install.sh";
 
 interface Env {
-	VERSION: string;
+	MOQ_VERSION: string;
+	RELAY_VERSION: string;
 }
 
 export default {
@@ -12,12 +13,14 @@ export default {
 			return new Response("Method Not Allowed", { status: 405 });
 		}
 
-		if (!/^\d+\.\d+\.\d+$/.test(env.VERSION ?? "")) {
-			return new Response("moq.sh was deployed without a moq-cli version\n", { status: 500 });
+		const versions = [env.MOQ_VERSION, env.RELAY_VERSION];
+		if (!versions.every((version) => /^\d+\.\d+\.\d+$/.test(version ?? ""))) {
+			return new Response("moq.sh was deployed without its release versions\n", { status: 500 });
 		}
 
 		// Browsers get the script too, so anyone can read what they pipe to sh.
-		return new Response(request.method === "HEAD" ? null : script.replace("@MOQ_VERSION@", env.VERSION), {
+		const body = script.replace("@MOQ_VERSION@", env.MOQ_VERSION).replace("@RELAY_VERSION@", env.RELAY_VERSION);
+		return new Response(request.method === "HEAD" ? null : body, {
 			headers: {
 				"Content-Type": "text/plain; charset=utf-8",
 				"Cache-Control": "public, max-age=300",

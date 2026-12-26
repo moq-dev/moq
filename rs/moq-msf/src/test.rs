@@ -120,6 +120,26 @@ fn shared_references_accept_exact_resolved_byte_limit() {
 }
 
 #[test]
+fn writing_refuses_what_the_reader_refuses_for_resolved_init_data() {
+	const TRACKS: usize = 128;
+	// Deduplicated on the wire, so only the resolved limit can refuse it.
+	let payload: Arc<str> = "A".repeat(MAX_INIT_BYTES / TRACKS).into();
+	let track = |name: String, data: Arc<str>| {
+		let mut track = Track::new(name, Packaging::Loc);
+		track.init_data = Some(data);
+		track
+	};
+	let mut catalog = Catalog::new((0..TRACKS).map(|i| track(format!("v{i}"), payload.clone())).collect());
+	let json = catalog.to_json().unwrap();
+	assert_eq!(Catalog::<()>::from_str(&json).unwrap(), catalog);
+
+	catalog.tracks.push(track("extra".to_string(), "A".into()));
+	let expected = "MSF catalog exceeds 33554432 resolved initData bytes";
+	assert_eq!(catalog.to_json().unwrap_err().to_string(), expected);
+	assert_eq!(serde_json::to_value(&catalog).unwrap_err().to_string(), expected);
+}
+
+#[test]
 fn serialized_catalog_byte_limit_is_exact_and_precedes_parsing() {
 	let mut json = r#"{"version":"draft-01","tracks":[]}"#.to_string();
 	json.extend(std::iter::repeat_n(' ', MAX_BYTES - json.len()));
@@ -188,162 +208,86 @@ fn a_catalog_holds_256_renditions() {
 	assert_bound_error_both(value, &error);
 }
 
-#[test]
-fn track_namespace_round_trips() {
-	for version in ["1", "\"draft-01\""] {
-		let wire = format!(
-			r#"{{"version": {version}, "tracks": [{{"name": "video", "namespace": "room/left", "packaging": "loc"}}]}}"#
-		);
-		let catalog = Catalog::<()>::from_str(&wire).unwrap();
-		let encoded: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-		assert_eq!(encoded["tracks"][0]["namespace"], "room/left");
-	}
-}
-
 use super::*;
 
 fn video_track() -> Track {
-	Track {
-		name: "video0".to_string(),
-		namespace: None,
-		packaging: Packaging::Legacy,
-		mpeg2ts_mode: None,
-		mpeg2ts_packet_size: None,
-		mpeg2ts_program_number: None,
-		mpeg2ts_pcr_pid: None,
-		mpeg2ts_random_access: None,
-		mpeg2ts_mux_rate: None,
-		is_live: true,
-		role: Some(Role::Video),
-		label: None,
-		lang: None,
-		codec: Some("avc3.64001f".to_string()),
-		width: Some(1280),
-		height: Some(720),
-		framerate: Some(30.0),
-		samplerate: None,
-		channel_config: None,
-		bitrate: Some(6_000_000),
-		init_data: None,
-		init_ref: None,
-		render_group: Some(1),
-		alt_group: None,
-		max_grp_sap_starting_type: None,
-		max_obj_sap_starting_type: None,
-		jitter: None,
-		delay: None,
-		max_group_duration: None,
-	}
+	let mut track = Track::new("video0", Packaging::Legacy);
+	track.is_live = true;
+	track.role = Some(Role::Video);
+	track.codec = Some("avc3.64001f".to_string());
+	track.width = Some(1280);
+	track.height = Some(720);
+	track.framerate = Some(30.0);
+	track.bitrate = Some(6_000_000);
+	track.render_group = Some(1);
+	track
 }
 
-fn audio_track() -> Track {
-	Track {
-		name: "audio0".to_string(),
-		namespace: None,
-		packaging: Packaging::Legacy,
-		mpeg2ts_mode: None,
-		mpeg2ts_packet_size: None,
-		mpeg2ts_program_number: None,
-		mpeg2ts_pcr_pid: None,
-		mpeg2ts_random_access: None,
-		mpeg2ts_mux_rate: None,
-		is_live: true,
-		role: Some(Role::Audio),
-		label: None,
-		lang: None,
-		codec: Some("opus".to_string()),
-		width: None,
-		height: None,
-		framerate: None,
-		samplerate: Some(48_000),
-		channel_config: Some("2".to_string()),
-		bitrate: Some(128_000),
-		init_data: None,
-		init_ref: None,
-		render_group: Some(1),
-		alt_group: None,
-		max_grp_sap_starting_type: None,
-		max_obj_sap_starting_type: None,
-		jitter: None,
-		delay: None,
-		max_group_duration: None,
-	}
+fn wire(catalog: &Catalog) -> serde_json::Value {
+	serde_json::from_str(&catalog.to_json().unwrap()).unwrap()
 }
 
-fn track_with_sap_and_jitter() -> Track {
-	Track {
-		name: "video0".to_string(),
-		namespace: None,
-		packaging: Packaging::Cmaf,
-		mpeg2ts_mode: None,
-		mpeg2ts_packet_size: None,
-		mpeg2ts_program_number: None,
-		mpeg2ts_pcr_pid: None,
-		mpeg2ts_random_access: None,
-		mpeg2ts_mux_rate: None,
-		is_live: true,
-		role: Some(Role::Video),
-		label: None,
-		lang: None,
-		codec: Some("avc1.640028".to_string()),
-		width: Some(1920),
-		height: Some(1080),
-		framerate: Some(30.0),
-		samplerate: None,
-		channel_config: None,
-		bitrate: Some(5_000_000),
-		init_data: None,
-		init_ref: None,
-		render_group: Some(1),
-		alt_group: None,
-		max_grp_sap_starting_type: Some(1),
-		max_obj_sap_starting_type: Some(2),
-		jitter: Some(Duration::from_millis(15)),
-		delay: None,
-		max_group_duration: None,
+/// Each track and exactly the members it writes: unset fields are absent, names are camelCase,
+/// and durations are milliseconds.
+#[test]
+fn every_track_has_an_exact_wire_form() {
+	let video = serde_json::json!({
+		"name": "video0", "packaging": "legacy", "isLive": true, "role": "video",
+		"codec": "avc3.64001f", "width": 1280, "height": 720, "framerate": 30.0,
+		"bitrate": 6_000_000, "renderGroup": 1,
+	});
+	let mut audio = Track::new("audio0", Packaging::Loc);
+	audio.is_live = true;
+	audio.role = Some(Role::Audio);
+	audio.codec = Some("opus".to_string());
+	audio.samplerate = Some(48_000);
+	audio.channel_config = Some("2".to_string());
+	let mut full = video_track();
+	full.packaging = Packaging::Cmaf;
+	full.namespace = Some("room/left".into());
+	full.alt_group = Some(1);
+	full.max_grp_sap_starting_type = Some(1);
+	full.max_obj_sap_starting_type = Some(2);
+	full.jitter = Some(Duration::from_millis(15));
+	full.delay = Some(Duration::from_millis(200));
+	full.max_group_duration = Some(Duration::from_millis(2000));
+	let mut full_wire = video.clone();
+	for (key, value) in [
+		("packaging", serde_json::json!("cmaf")),
+		("namespace", "room/left".into()),
+		("altGroup", 1.into()),
+		("maxGrpSapStartingType", 1.into()),
+		("maxObjSapStartingType", 2.into()),
+		("jitter", 15.0.into()),
+		("delay", 200.0.into()),
+		("maxGroupDuration", 2000.into()),
+	] {
+		full_wire[key] = value;
+	}
+
+	for (track, expected) in [
+		(video_track(), video),
+		(
+			audio,
+			serde_json::json!({
+				"name": "audio0", "packaging": "loc", "isLive": true, "role": "audio",
+				"codec": "opus", "samplerate": 48_000, "channelConfig": "2",
+			}),
+		),
+		(full, full_wire),
+	] {
+		let catalog = Catalog::new(vec![track]);
+		assert_eq!(
+			wire(&catalog),
+			serde_json::json!({"version": "draft-01", "tracks": [expected]})
+		);
+		assert_eq!(Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap(), catalog);
 	}
 }
 
 #[test]
-fn serialize_video_track() {
-	let catalog = Catalog::new(vec![video_track()]);
-
-	let json = catalog.to_json().unwrap();
-	let parsed = Catalog::<()>::from_str(&json).unwrap();
-	assert_eq!(catalog, parsed);
-
-	// Verify audio fields are not present in JSON.
-	let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-	let track = &value["tracks"][0];
-	assert!(track.get("samplerate").is_none());
-	assert!(track.get("channelConfig").is_none());
-
-	// Verify skip_serializing_none omits the new optional fields when None.
-	assert!(track.get("maxGrpSapStartingType").is_none());
-	assert!(track.get("maxObjSapStartingType").is_none());
-	assert!(track.get("jitter").is_none());
-	assert!(track.get("delay").is_none());
-}
-
-#[test]
-fn serialize_audio_track() {
-	let catalog = Catalog::new(vec![audio_track()]);
-
-	let json = catalog.to_json().unwrap();
-	let parsed = Catalog::<()>::from_str(&json).unwrap();
-	assert_eq!(catalog, parsed);
-
-	// Verify video fields are not present in JSON.
-	let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-	let track = &value["tracks"][0];
-	assert!(track.get("width").is_none());
-	assert!(track.get("height").is_none());
-	assert!(track.get("framerate").is_none());
-}
-
-#[test]
-fn packaging_roundtrip() {
-	for (s, expected) in [
+fn packagings_and_roles_keep_their_names() {
+	for (name, expected) in [
 		("loc", Packaging::Loc),
 		("cmaf", Packaging::Cmaf),
 		("legacy", Packaging::Legacy),
@@ -354,15 +298,10 @@ fn packaging_roundtrip() {
 		("mpeg2ts", Packaging::Mpeg2ts),
 		("custom", Packaging::Unknown("custom".to_string())),
 	] {
-		let packaging: Packaging = s.parse().unwrap();
-		assert_eq!(packaging, expected);
-		assert_eq!(packaging.to_string(), s);
+		let packaging: Packaging = name.parse().unwrap();
+		assert_eq!((packaging.to_string().as_str(), packaging), (name, expected));
 	}
-}
-
-#[test]
-fn role_roundtrip() {
-	for (s, expected) in [
+	for (name, expected) in [
 		("video", Role::Video),
 		("audio", Role::Audio),
 		("audiodescription", Role::AudioDescription),
@@ -371,131 +310,100 @@ fn role_roundtrip() {
 		("signlanguage", Role::SignLanguage),
 		("custom", Role::Unknown("custom".to_string())),
 	] {
-		let role: Role = s.parse().unwrap();
-		assert_eq!(role, expected);
-		assert_eq!(role.to_string(), s);
+		let role: Role = name.parse().unwrap();
+		assert_eq!((role.to_string().as_str(), role), (name, expected));
 	}
 }
 
+/// Any draft's version string decodes, as does draft-00's number 1, however JSON spells it. No
+/// other number ever had a meaning. The newest draft is always what is written.
 #[test]
-fn roundtrip_empty() {
-	let catalog = Catalog::new(vec![]);
-	let json = catalog.to_json().unwrap();
-	let parsed = Catalog::<()>::from_str(&json).unwrap();
-	assert_eq!(catalog, parsed);
+fn versions_decode_to_the_newest_draft() {
+	for version in ["1", "1.0", r#""draft-01""#, r#""draft-99""#] {
+		let json = format!(r#"{{"version":{version},"tracks":[]}}"#);
+		let catalog = Catalog::<()>::from_str(&json).expect(version);
+		assert_eq!(catalog, Catalog::default());
+		assert_eq!(catalog.to_json().unwrap(), r#"{"version":"draft-01","tracks":[]}"#);
+	}
+	for version in ["2", "2.0"] {
+		let json = format!(r#"{{"version":{version},"tracks":[]}}"#);
+		Catalog::<()>::from_str(&json).expect_err(version);
+	}
 }
 
+/// A reference that cannot be resolved to one payload fails the catalog, rather than looking
+/// like a track with no decoder setup or handing two readers different bytes.
 #[test]
-fn cmaf_packaging() {
-	let mut track = track_with_sap_and_jitter();
-	track.name = "hd".to_string();
-	track.alt_group = Some(1);
-	track.max_grp_sap_starting_type = None;
-	track.max_obj_sap_starting_type = None;
-	track.jitter = None;
-	track.init_data = Some("AQID".into());
-
-	let catalog = Catalog::new(vec![track]);
-
-	let json = catalog.to_json().unwrap();
-	assert!(json.contains("\"packaging\":\"cmaf\""));
-	let parsed = Catalog::<()>::from_str(&json).unwrap();
-	assert_eq!(catalog, parsed);
-	assert_eq!(parsed.tracks[0].init_data.as_deref(), Some("AQID"));
+fn unresolvable_init_refs_are_refused() {
+	let inline = |id: &str, data: &str| serde_json::json!({"id": id, "type": "inline", "data": data});
+	for (list, track, expected) in [
+		(vec![inline("v1", "AQID")], serde_json::json!({}), "missing initData"),
+		(
+			vec![serde_json::json!({"id": "v0", "type": "url", "data": "https://example.com/init"})],
+			serde_json::json!({}),
+			"unsupported type",
+		),
+		(
+			vec![inline("v0", "AQID"), inline("v0", "BAUG")],
+			serde_json::json!({}),
+			"duplicate initData",
+		),
+		(
+			vec![inline("v0", "AQID")],
+			serde_json::json!({"initData": "BAUG"}),
+			"conflicting",
+		),
+	] {
+		let mut track = track;
+		track["name"] = "video0".into();
+		track["packaging"] = "cmaf".into();
+		track["initRef"] = "v0".into();
+		let json = serde_json::json!({"version": "draft-01", "initDataList": list, "tracks": [track]});
+		let err = Catalog::<()>::from_str(&json.to_string()).expect_err(expected);
+		assert!(err.to_string().contains(expected), "unexpected error: {err}");
+	}
 }
 
+/// Tracks sharing a payload hold one copy of it, read or written, even when one also repeats it
+/// inline.
 #[test]
-fn serialize_sap_fields() {
-	let catalog = Catalog::new(vec![track_with_sap_and_jitter()]);
-
-	let json = catalog.to_json().unwrap();
-
-	// Verify wire-format field names use the explicit camelCase renames and the
-	// auto-renamed jitter field.
-	let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-	let track = &value["tracks"][0];
-	assert_eq!(track.get("maxGrpSapStartingType"), Some(&serde_json::json!(1)));
-	assert_eq!(track.get("maxObjSapStartingType"), Some(&serde_json::json!(2)));
-	assert_eq!(track.get("jitter").and_then(serde_json::Value::as_f64), Some(15.0));
-
-	// Snake-case names must NOT appear on the wire.
-	assert!(track.get("max_grp_sap_starting_type").is_none());
-	assert!(track.get("max_obj_sap_starting_type").is_none());
-}
-
-#[test]
-fn deserialize_without_sap_fields() {
-	// Backward compatibility: catalogs produced before SAP/jitter were added
-	// must still deserialize, with the new fields defaulting to None.
-	let json = r#"{
-		"version": 1,
-		"tracks": [{
-			"name": "video0",
-			"packaging": "cmaf",
-			"isLive": true,
-			"role": "video",
-			"codec": "avc1.640028",
-			"width": 1920,
-			"height": 1080,
-			"framerate": 30.0,
-			"bitrate": 5000000,
-			"renderGroup": 1
-		}]
-	}"#;
-
-	let catalog = Catalog::<()>::from_str(json).unwrap();
-	let track = &catalog.tracks[0];
-	assert_eq!(track.max_grp_sap_starting_type, None);
-	assert_eq!(track.max_obj_sap_starting_type, None);
-	assert_eq!(track.jitter, None);
-	assert_eq!(track.delay, None);
-}
-
-#[test]
-fn sap_and_jitter_roundtrip() {
-	let original = Catalog::new(vec![track_with_sap_and_jitter()]);
-
-	let json = original.to_json().unwrap();
-	let parsed = Catalog::<()>::from_str(&json).unwrap();
-	assert_eq!(original, parsed);
-	assert_eq!(parsed.tracks[0].max_grp_sap_starting_type, Some(1));
-	assert_eq!(parsed.tracks[0].max_obj_sap_starting_type, Some(2));
-	assert_eq!(parsed.tracks[0].jitter, Some(Duration::from_millis(15)));
-}
-
-#[test]
-fn fractional_jitter_roundtrips() {
-	let json = r#"{
+fn shared_init_data_is_one_payload() {
+	let track = |name: &str, inline: bool| {
+		let mut track = serde_json::json!({"name": name, "packaging": "cmaf", "isLive": true, "initRef": "shared"});
+		if inline {
+			track["initData"] = "AQID".into();
+		}
+		track
+	};
+	let json = serde_json::json!({
 		"version": "draft-01",
-		"tracks": [{
-			"name": "video0",
-			"packaging": "cmaf",
-			"isLive": true,
-			"role": "video",
-			"codec": "avc1.640028",
-			"jitter": 15.0
-		}]
-	}"#;
+		"tracks": [track("a", false), track("b", true), track("c", false)],
+		"initDataList": [{"id": "shared", "type": "inline", "data": "AQID"}],
+	});
+	let catalog = Catalog::<()>::from_str(&json.to_string()).unwrap();
+	let first = catalog.tracks[0].init_data.as_ref().unwrap();
+	assert_eq!(first.as_ref(), "AQID");
+	for track in &catalog.tracks {
+		assert!(Arc::ptr_eq(first, track.init_data.as_ref().unwrap()));
+	}
 
-	let catalog = Catalog::<()>::from_str(json).expect("fractional jitter must decode");
-	assert_eq!(catalog.tracks[0].jitter, Some(Duration::from_millis(15)));
-
-	let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert_eq!(value["tracks"][0]["jitter"].as_f64(), Some(15.0));
-}
-
-#[test]
-fn delay_roundtrips() {
-	let mut track = track_with_sap_and_jitter();
-	track.delay = Some(Duration::from_millis(200));
-	let original = Catalog::new(vec![track]);
-
-	let json = original.to_json().unwrap();
-	let parsed = Catalog::<()>::from_str(&json).unwrap();
-	assert_eq!(parsed.tracks[0].delay, Some(Duration::from_millis(200)));
-
-	let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-	assert_eq!(value["tracks"][0]["delay"].as_f64(), Some(200.0));
+	// Separate copies of the same bytes are written once too, with nothing left inline.
+	let mut copies = catalog.clone();
+	for track in &mut copies.tracks {
+		track.init_data = Some("AQID".into());
+	}
+	for catalog in [&catalog, &copies] {
+		let wire = wire(catalog);
+		let [entry] = &wire["initDataList"].as_array().unwrap()[..] else {
+			panic!("one payload is one entry: {wire}");
+		};
+		assert_eq!((&entry["type"], &entry["data"]), (&"inline".into(), &"AQID".into()));
+		for track in wire["tracks"].as_array().unwrap() {
+			assert_eq!(track["initRef"], entry["id"]);
+			assert!(track.get("initData").is_none());
+		}
+		assert_eq!(Catalog::<()>::from_str(&wire.to_string()).unwrap(), copies);
+	}
 }
 
 /// Parse a one-track catalog whose track carries `maxGroupDuration` as `value`.
@@ -503,38 +411,6 @@ fn parse_max_group_duration(value: &str) -> Result<Catalog, serde_json::Error> {
 	Catalog::from_str(&format!(
 		r#"{{"version":"draft-01","tracks":[{{"name":"v","packaging":"loc","codec":"avc1.640028","maxGroupDuration":{value}}}]}}"#
 	))
-}
-
-#[test]
-fn max_group_duration_roundtrips() {
-	let mut track = track_with_sap_and_jitter();
-	track.max_group_duration = Some(Duration::from_millis(2000));
-	let json = Catalog::new(vec![track]).to_json().unwrap();
-	let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-	assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2000));
-	let parsed = Catalog::<()>::from_str(&json).unwrap();
-	assert_eq!(parsed.tracks[0].max_group_duration, Some(Duration::from_millis(2000)));
-
-	// Absent stays absent.
-	let json = Catalog::new(vec![track_with_sap_and_jitter()]).to_json().unwrap();
-	assert!(!json.contains("maxGroupDuration"));
-}
-
-#[test]
-fn max_group_duration_rounds_up() {
-	let mut track = track_with_sap_and_jitter();
-	track.max_group_duration = Some(Duration::from_micros(2_000_001));
-	let value: serde_json::Value = serde_json::to_value(Catalog::new(vec![track])).unwrap();
-	assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2001));
-
-	// A fraction reads to the nanosecond above it, and writes back as the millisecond above it.
-	let catalog = parse_max_group_duration("2000.0000001").unwrap();
-	assert_eq!(
-		catalog.tracks[0].max_group_duration,
-		Some(Duration::from_millis(2000) + Duration::from_nanos(1))
-	);
-	let value: serde_json::Value = serde_json::to_value(&catalog).unwrap();
-	assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2001));
 }
 
 #[test]
@@ -549,241 +425,130 @@ fn max_group_duration_bounds() {
 		assert_eq!(catalog.tracks[0].max_group_duration, Some(expected), "{value}");
 	}
 
-	for value in ["-1", "-0.5", "9007199254740992", "1e300", r#""2000""#, "[2000]"] {
+	for value in ["-1", "-0.5", "9007199254740992", "1e300", r#""2000""#, "[2000]", "null"] {
 		parse_max_group_duration(value).expect_err(value);
 	}
 
-	// `null` is absent, as for `jitter`, and is written back as an omission.
-	let catalog = parse_max_group_duration("null").unwrap();
-	assert_eq!(catalog.tracks[0].max_group_duration, None);
-	assert!(!catalog.to_json().unwrap().contains("maxGroupDuration"));
+	// A fraction reads to the nanosecond above it, and writes back as the millisecond above it.
+	let catalog = parse_max_group_duration("2000.0000001").unwrap();
+	assert_eq!(
+		catalog.tracks[0].max_group_duration,
+		Some(Duration::from_millis(2000) + Duration::from_nanos(1))
+	);
+	assert_eq!(wire(&catalog)["tracks"][0]["maxGroupDuration"], 2001);
 
 	// Writing refuses what a reader would refuse.
-	let mut track = track_with_sap_and_jitter();
+	let mut track = video_track();
 	track.max_group_duration = Some(Duration::from_millis(MAX_SAFE_INTEGER + 1));
 	Catalog::new(vec![track]).to_json().expect_err("past 2^53 - 1 ms");
 }
 
+/// An optional member MSF defines is absent or holds a value; only an extension's may be `null`.
 #[test]
-fn serialize_emits_draft01_version() {
-	// Callers never set a version; we always emit the newest draft string.
-	let json = Catalog::<()>::default().to_json().unwrap();
-	let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-	assert_eq!(value["version"], serde_json::json!("draft-01"));
-}
-
-#[test]
-fn draft00_numeric_version_decodes_and_normalizes() {
-	// draft-00 put the JSON number 1 in `version`. It must decode, and on
-	// re-serialize we normalize to the current draft string.
-	let catalog = Catalog::<()>::from_str(r#"{"version":1,"tracks":[]}"#).unwrap();
-	assert!(catalog.tracks.is_empty());
-
-	let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert_eq!(value["version"], serde_json::json!("draft-01"));
-}
-
-#[test]
-fn unknown_version_string_is_accepted() {
-	// A future draft we don't specifically recognize still decodes; we don't
-	// expose the version, so callers are unaffected.
-	assert!(Catalog::<()>::from_str(r#"{"version":"draft-99","tracks":[]}"#).is_ok());
-}
-
-#[test]
-fn unsupported_numeric_version_errors() {
-	// Numbers other than 1 never had a defined meaning, so reject them.
-	assert!(Catalog::<()>::from_str(r#"{"version":2,"tracks":[]}"#).is_err());
-}
-
-#[test]
-fn float_numeric_version_is_accepted() {
-	// `1.0` is a valid JSON spelling of the draft-00 version; accept it so we
-	// don't reject a catalog the JS decoder would happily parse.
-	assert!(Catalog::<()>::from_str(r#"{"version":1.0,"tracks":[]}"#).is_ok());
-	assert!(Catalog::<()>::from_str(r#"{"version":2.0,"tracks":[]}"#).is_err());
-}
-
-#[test]
-fn dangling_init_ref_errors() {
-	// A dangling initRef would otherwise look like a track with no init_data.
-	// Reject it so publishers do not silently lose decoder setup bytes.
-	let json = r#"{
-		"version": "draft-01",
-		"initDataList": [
-			{ "id": "v0", "type": "inline", "data": "AQID" }
-		],
-		"tracks": [
-			{ "name": "a", "packaging": "cmaf", "isLive": true, "role": "video",
-			  "codec": "avc1.640028", "initRef": "missing" }
-		]
-	}"#;
-
-	let err = Catalog::<()>::from_str(json).expect_err("dangling initRef must fail");
-	assert!(err.to_string().contains("missing initData"), "unexpected error: {err}");
-}
-
-#[test]
-fn unsupported_init_ref_type_errors() {
-	// Only inline init data can be resolved into Track::init_data. Other
-	// reference types must not become indistinguishable from absent init data.
-	let json = r#"{
-		"version": "draft-01",
-		"initDataList": [
-			{ "id": "v0", "type": "url", "data": "https://example.com/init" }
-		],
-		"tracks": [
-			{ "name": "video0", "packaging": "cmaf", "isLive": true, "role": "video",
-			  "codec": "avc1.640028", "initRef": "v0" }
-		]
-	}"#;
-
-	let err = Catalog::<()>::from_str(json).expect_err("unsupported initRef type must fail");
-	assert!(err.to_string().contains("unsupported type"), "unexpected error: {err}");
-}
-
-#[test]
-fn duplicate_init_data_id_errors() {
-	// Keeping either entry would let two readers hand different init bytes to
-	// different parties for the same broadcast.
-	let json = r#"{
-		"version": "draft-01",
-		"initDataList": [
-			{ "id": "v", "type": "inline", "data": "AQID" },
-			{ "id": "v", "type": "inline", "data": "BAUG" }
-		],
-		"tracks": [
-			{ "name": "video0", "packaging": "cmaf", "isLive": true, "role": "video",
-			  "codec": "avc1.640028", "initRef": "v" }
-		]
-	}"#;
-
-	let err = Catalog::<()>::from_str(json).expect_err("duplicate initData id must fail");
-	assert!(
-		err.to_string().contains("duplicate initData"),
-		"unexpected error: {err}"
-	);
-}
-
-#[test]
-fn inline_init_data_and_init_ref_must_agree() {
-	let json = r#"{
-		"version": "draft-01",
-		"initDataList": [
-			{ "id": "v0", "type": "inline", "data": "AQID" }
-		],
-		"tracks": [
-			{ "name": "video0", "packaging": "cmaf", "isLive": true, "role": "video",
-			  "codec": "avc1.640028", "initData": "BAUG", "initRef": "v0" }
-		]
-	}"#;
-
-	let err = Catalog::<()>::from_str(json).expect_err("conflicting initData/initRef must fail");
-	assert!(err.to_string().contains("conflicting"), "unexpected error: {err}");
-}
-
-#[test]
-fn matching_inline_init_data_and_init_ref_decodes() {
-	let json = r#"{
-		"version": "draft-01",
-		"initDataList": [
-			{ "id": "v0", "type": "inline", "data": "AQID" }
-		],
-		"tracks": [
-			{ "name": "video0", "packaging": "cmaf", "isLive": true, "role": "video",
-			  "codec": "avc1.640028", "initData": "AQID", "initRef": "v0" },
-			{ "name": "video1", "packaging": "cmaf", "isLive": true, "role": "video",
-			  "codec": "avc1.640028", "initData": "AQID", "initRef": "v0" }
-		]
-	}"#;
-
-	let catalog = Catalog::<()>::from_str(json).unwrap();
-	let first = catalog.tracks[0].init_data.as_ref().unwrap();
-	let second = catalog.tracks[1].init_data.as_ref().unwrap();
-	assert_eq!(first.as_ref(), "AQID");
-	// The matching inline copies are dropped in favor of the shared initRef payload.
-	assert!(Arc::ptr_eq(first, second));
-}
-
-#[test]
-fn draft01_init_ref_resolves_to_inline() {
-	// draft-01 carries init data in a root initDataList; tracks reference it by
-	// id via initRef. Parsing must resolve that into inline init_data.
-	let json = r#"{
-		"version": "draft-01",
-		"initDataList": [
-			{ "id": "v0", "type": "inline", "data": "AQID" }
-		],
-		"tracks": [
-			{ "name": "video0", "packaging": "cmaf", "isLive": true, "role": "video",
-			  "codec": "avc1.640028", "initRef": "v0" }
-		]
-	}"#;
-
-	let catalog = Catalog::<()>::from_str(json).unwrap();
-	assert_eq!(catalog.tracks[0].init_data.as_deref(), Some("AQID"));
-}
-
-#[test]
-fn draft01_shared_init_ref_keeps_one_payload() {
-	let data = "A".repeat(64 * 1024);
-	let tracks = (0..32)
-		.map(|n| {
-			serde_json::json!({
-				"name": format!("video{n}"), "packaging": "cmaf",
-				"isLive": true, "role": "video", "initRef": "shared"
-			})
-		})
-		.collect::<Vec<_>>();
-	let json = serde_json::json!({
-		"version": "draft-01",
-		"initDataList": [{ "id": "shared", "type": "inline", "data": data }],
-		"tracks": tracks
-	})
-	.to_string();
-
-	let catalog = Catalog::<()>::from_str(&json).unwrap();
-	let first = catalog.tracks[0].init_data.as_ref().unwrap();
-	assert!(
-		catalog
-			.tracks
-			.iter()
-			.all(|track| Arc::ptr_eq(first, track.init_data.as_ref().unwrap()))
-	);
-	let encoded: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert_eq!(encoded["initDataList"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn serialize_hoists_and_dedups_init_data() {
-	// Two tracks sharing the same init payload must collapse to a single
-	// initDataList entry, with both tracks referencing it via initRef and no
-	// inline initData left on the tracks.
-	let mut a = video_track();
-	a.name = "a".to_string();
-	a.init_data = Some("AQID".into());
-	let mut b = video_track();
-	b.name = "b".to_string();
-	b.init_data = Some("AQID".into());
-
-	let catalog = Catalog::new(vec![a, b]);
-	let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-
-	let list = value["initDataList"].as_array().expect("initDataList present");
-	assert_eq!(list.len(), 1, "identical payloads should dedup to one entry");
-	assert_eq!(list[0]["data"], serde_json::json!("AQID"));
-	assert_eq!(list[0]["type"], serde_json::json!("inline"));
-
-	let id = list[0]["id"].as_str().unwrap();
-	for t in value["tracks"].as_array().unwrap() {
-		assert_eq!(t["initRef"], serde_json::json!(id));
-		assert!(t.get("initData").is_none(), "no inline initData on the wire");
+fn a_null_member_is_refused() {
+	let parse = |root: &str, track: &str| {
+		Catalog::<serde_json::Map<String, serde_json::Value>>::from_str(&format!(
+			r#"{{"version":"draft-01"{root},"tracks":[{{"name":"v","packaging":"loc"{track}}}]}}"#
+		))
+	};
+	for name in ["generatedAt", "isComplete", "initDataList"] {
+		parse(&format!(r#","{name}":null"#), "").expect_err(name);
+	}
+	// Every member `Track` writes, so a new one cannot miss the rule.
+	let mut full = video_track();
+	full.max_grp_sap_starting_type = Some(1);
+	full.max_obj_sap_starting_type = Some(2);
+	full.jitter = Some(Duration::from_millis(15));
+	full.namespace = Some("room".into());
+	full.mpeg2ts_mode = Some("unmodified-program".into());
+	full.mpeg2ts_packet_size = Some(188);
+	full.mpeg2ts_program_number = Some(1);
+	full.mpeg2ts_pcr_pid = Some(256);
+	full.mpeg2ts_random_access = Some(true);
+	full.mpeg2ts_mux_rate = Some(6_000_000);
+	full.role = Some(Role::Video);
+	full.label = Some("label".into());
+	full.lang = Some("en".into());
+	full.codec = Some("vp8".into());
+	(full.width, full.height, full.framerate) = (Some(1), Some(1), Some(1.0));
+	(full.samplerate, full.channel_config, full.bitrate) = (Some(48_000), Some("2".into()), Some(1));
+	full.init_data = Some("AQID".into());
+	full.init_ref = Some("init0".into());
+	(full.render_group, full.alt_group) = (Some(1), Some(1));
+	full.delay = Some(Duration::from_millis(1));
+	full.max_group_duration = Some(Duration::from_millis(1));
+	let serde_json::Value::Object(members) = serde_json::to_value(&full).unwrap() else {
+		panic!("a track is an object");
+	};
+	assert_eq!(members.len(), 29);
+	for name in members
+		.keys()
+		.filter(|name| !["name", "packaging"].contains(&name.as_str()))
+	{
+		parse("", &format!(r#","{name}":null"#)).expect_err(name);
 	}
 
-	// And it round-trips back to inline init_data for both tracks.
-	let parsed = Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert_eq!(parsed.tracks[0].init_data.as_deref(), Some("AQID"));
-	assert_eq!(parsed.tracks[1].init_data.as_deref(), Some("AQID"));
+	let catalog = parse(r#","section":null"#, r#","future":null"#).unwrap();
+	assert_eq!(catalog.ext["section"], serde_json::Value::Null);
+}
+
+/// Integers wider than 32 bits and durations stop at 2^53 - 1, and a PCR PID at 8190, whichever way
+/// the catalog goes.
+#[test]
+fn wide_numbers_are_bounded() {
+	let parse = |member: &str, value: &str| {
+		let track = format!(r#"{{"name":"v","packaging":"loc","{member}":{value}}}"#);
+		Catalog::<()>::from_str(&match member {
+			"generatedAt" => format!(r#"{{"version":"draft-01","generatedAt":{value},"tracks":[]}}"#),
+			_ => format!(r#"{{"version":"draft-01","tracks":[{track}]}}"#),
+		})
+	};
+	for member in ["generatedAt", "bitrate", "mpeg2tsMuxRate", "jitter", "delay"] {
+		let catalog = parse(member, "9007199254740991").expect(member);
+		assert_eq!(
+			catalog,
+			Catalog::from_str(&catalog.to_json().unwrap()).unwrap(),
+			"{member}"
+		);
+		parse(member, "9007199254740992").expect_err(member);
+		parse(member, "-1").expect_err(member);
+	}
+	for (pid, valid) in [("0", false), ("1", true), ("8190", true), ("8191", false)] {
+		assert_eq!(parse("mpeg2tsPcrPid", pid).is_ok(), valid, "{pid}");
+	}
+
+	// Writing refuses what a reader would refuse.
+	let catalog = Catalog::<()> {
+		generated_at: Some(MAX_SAFE_INTEGER + 1),
+		..Default::default()
+	};
+	catalog.to_json().expect_err("generatedAt");
+	let edits: [fn(&mut Track); 5] = [
+		|track| track.bitrate = Some(MAX_SAFE_INTEGER + 1),
+		|track| track.mpeg2ts_mux_rate = Some(u64::MAX),
+		|track| track.mpeg2ts_pcr_pid = Some(0x1fff),
+		|track| track.jitter = Some(Duration::from_millis(MAX_SAFE_INTEGER + 1)),
+		|track| track.delay = Some(Duration::MAX),
+	];
+	for (index, edit) in edits.into_iter().enumerate() {
+		let mut track = Track::new("v", Packaging::Loc);
+		edit(&mut track);
+		Catalog::new(vec![track]).to_json().expect_err(&index.to_string());
+	}
+}
+
+/// A fractional duration keeps its value and its text across a rewrite.
+#[test]
+fn fractional_durations_are_stable() {
+	for value in ["33.333333", "0.000001", "15.5", "20.999999", "1099511627776.25"] {
+		let json = format!(r#"{{"version":"draft-01","tracks":[{{"name":"v","packaging":"loc","jitter":{value}}}]}}"#);
+		let written = Catalog::<()>::from_str(&json).unwrap().to_json().unwrap();
+		assert!(
+			written.contains(&format!(r#""jitter":{value}"#)) || value == "0.000001",
+			"{written}"
+		);
+		assert_eq!(Catalog::<()>::from_str(&written).unwrap().to_json().unwrap(), written);
+	}
 }
 
 #[test]
@@ -868,30 +633,29 @@ fn draft00_example_timeline_tracks_decode() {
 	assert_eq!(catalog.tracks[0].packaging, Packaging::MediaTimeline);
 }
 
+/// Root members the extension does not model are dropped, exactly as the hang catalog drops
+/// sections its extension does not declare, while a map keeps every one verbatim. A finished
+/// broadcast (draft-00's example 9) keeps when it was generated and that it is complete.
 #[test]
-fn draft00_example_complete_decodes() {
-	// Example 9: terminating a live broadcast (isComplete, empty tracks).
-	let json = r#"{
-		"version": 1,
-		"generatedAt": 1746104606044,
-		"isComplete": true,
-		"tracks": []
-	}"#;
-	let catalog = Catalog::<()>::from_str(json).expect("draft-00 completion catalog must decode");
-	assert_eq!(catalog.generated_at, Some(1746104606044));
-	assert!(catalog.is_complete);
-	assert!(catalog.tracks.is_empty());
-
-	let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert_eq!(value["generatedAt"], serde_json::json!(1746104606044u64));
-	assert_eq!(value["isComplete"], serde_json::json!(true));
-}
-
-#[test]
-fn default_catalog_omits_completion_fields() {
-	let value: serde_json::Value = serde_json::from_str(&Catalog::<()>::default().to_json().unwrap()).unwrap();
-	assert!(value.get("generatedAt").is_none());
-	assert!(value.get("isComplete").is_none());
+fn root_members_survive_only_where_modeled() {
+	type Extra = serde_json::Map<String, serde_json::Value>;
+	let members = |ext: &str| {
+		format!(r#"{{"version":"draft-01","generatedAt":1746104606044,"isComplete":true,"tracks":[]{ext}}}"#)
+	};
+	let json = members(r#","mpegts":{"program":{"pmtPid":100}},"somethingElse":[1,2,3]"#);
+	let typed = Catalog::<()>::from_str(&json).unwrap();
+	assert_eq!(typed.generated_at, Some(1746104606044));
+	assert!(typed.is_complete);
+	assert_eq!(
+		wire(&typed),
+		serde_json::from_str::<serde_json::Value>(&members("")).unwrap()
+	);
+	let untyped = Catalog::<Extra>::from_str(&json).unwrap();
+	assert_eq!(untyped.ext.len(), 2);
+	assert_eq!(
+		serde_json::to_value(&untyped).unwrap(),
+		serde_json::from_str::<serde_json::Value>(&json).unwrap()
+	);
 }
 
 /// A typed extension rides the catalog root without the caller touching serde_json.
@@ -950,36 +714,6 @@ fn colliding_extension_fails_to_serialize() {
 	map.insert("generatedAt".into(), serde_json::json!(1));
 	let err = Catalog::with_ext(Vec::new(), map).to_json().unwrap_err();
 	assert!(err.to_string().contains("\"generatedAt\""), "{err}");
-}
-
-/// Root members the extension does not model are dropped, exactly as the hang catalog
-/// drops sections its extension does not declare.
-#[test]
-fn unmodeled_root_members_are_dropped() {
-	let json = r#"{ "version": "draft-01", "tracks": [], "somethingElse": [1, 2, 3] }"#;
-	let catalog = Catalog::<()>::from_str(json).expect("an unknown member must not fail the parse");
-	let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert!(value.get("somethingElse").is_none());
-}
-
-/// The untyped extension: a serde_json map keeps every unmodeled member verbatim, for a
-/// caller that does not know the sections at compile time.
-#[test]
-fn untyped_extension_is_passthrough() {
-	type Extra = serde_json::Map<String, serde_json::Value>;
-
-	let json = r#"{
-		"version": "draft-01",
-		"tracks": [],
-		"mpegts": { "program": { "pmtPid": 100 } },
-		"somethingElse": [1, 2, 3]
-	}"#;
-	let catalog = Catalog::<Extra>::from_str(json).expect("passthrough must decode");
-	assert_eq!(catalog.ext.len(), 2);
-
-	let value: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert_eq!(value["mpegts"]["program"]["pmtPid"], serde_json::json!(100));
-	assert_eq!(value["somethingElse"], serde_json::json!([1, 2, 3]));
 }
 
 #[test]

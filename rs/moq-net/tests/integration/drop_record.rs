@@ -8,7 +8,7 @@ use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use moq_net::track::{Info, Range, Subscription};
+use moq_net::track::{Info, Order, Range, Subscription};
 use moq_net::{Timescale, Timestamp, Version, cache, origin, track};
 
 use crate::support;
@@ -264,6 +264,49 @@ async fn a_relay_eviction_is_filled_by_range_for_every_reader() {
 	})
 	.await
 	.expect("timed out");
+}
+
+/// History the relay evicted is filled around the groups its publisher expired too: a
+/// moq-transport publisher refuses a FETCH spanning one whole, so the relay asks no wider than
+/// the skips between groups.
+#[kio::test]
+async fn a_relay_fills_what_its_publisher_still_holds() {
+	const EXPIRY: Duration = Duration::from_secs(5);
+	const CAPACITY: u64 = 8 * 1024;
+	for version in ["moq-transport-18", "moq-transport-22", LITE07] {
+		for order in [Order::Ascending, Order::Descending] {
+			kio::clock::timeout(TIMEOUT * 30, async {
+				// Room for a few groups.
+				let small = cache::Pool::new(cache::Config::default().with_capacity(CAPACITY));
+				let pools = [expiring(EXPIRY * 6), small, forever()];
+				let chain = Chain::new([version, LITE07], pools).await;
+				// Every other key, so the publisher skips the ones between.
+				let mut live = chain.subscribe_relay(reading(None, [Range::ALL])).await;
+				for key in (0..60).step_by(2) {
+					write(&chain.source, key);
+					assert_eq!(received(&mut live).await, [key].into(), "{version}: the live reader");
+				}
+
+				// The publisher expires what nobody reads there.
+				for _ in 0..4 {
+					let mut read = chain.source.subscribe(reading(None, [support::keys(10..18)]));
+					assert_eq!(received(&mut read).await, [10, 12, 14, 16].into(), "{version}");
+					kio::clock::sleep(EXPIRY * 4).await;
+				}
+
+				// The publisher holds the second half alone, and the relay only the live edge.
+				let past = support::keys(0..18).with_order(order);
+				let mut late = chain.subscribe_relay(reading(None, [past])).await;
+				assert_eq!(
+					received(&mut late).await,
+					[10, 12, 14, 16].into(),
+					"{version} {order:?}"
+				);
+			})
+			.await
+			.unwrap_or_else(|_| panic!("{version} {order:?}: timed out"));
+		}
+	}
 }
 
 /// What settles the run between group 0 and the far group in [`a_huge_run_settles_in_one_step`].
@@ -702,4 +745,49 @@ async fn a_skip_below_the_first_group_learned_after_the_join_reaches_the_viewer(
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	assert!(viewer.is_skipped(0..5), "the viewer learned the skip");
 	chain.assert_open("late skip");
+}
+
+/// A relay whose pool has no room still carries the open live group whole. A lite-06 hop has no
+/// request for part of a group, so a front frame shed before the viewer's session took it is
+/// gone for good, and an idle publisher sends the viewer nothing else.
+#[kio::test]
+async fn a_relay_without_cache_room_carries_the_open_group() {
+	const FRAMES: u64 = 8;
+	const PAYLOAD: usize = 4 * 1024;
+	for version in [LITE06, LITE07, "moq-transport-18"] {
+		let pool = cache::Pool::new(cache::Config::default().with_capacity(0));
+		let chain = Chain::new([version, version], [forever(), pool, forever()]).await;
+		let frame = |index: u64| {
+			let at = Timestamp::from_millis(index * 10).unwrap();
+			Frame::new(at, vec![index as u8; PAYLOAD])
+		};
+		// Written before the viewer joins, so the relay receives every frame at once.
+		let mut open = chain.source.append_group(frame(0)).unwrap();
+		for index in 1..FRAMES {
+			open.write_frame(frame(index)).unwrap();
+		}
+		let mut reader = chain.subscribe(Subscription::default()).await;
+		let mut group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the open group never arrived"))
+			.unwrap()
+			.expect("the track is live");
+		for index in 0..=FRAMES {
+			if index == FRAMES {
+				// The group carries on once the viewer caught up.
+				open.write_frame(frame(index)).unwrap();
+			}
+			let read = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: frame {index} never arrived"))
+				.unwrap_or_else(|err| panic!("{version}: frame {index}: {err}"))
+				.expect("the group is open");
+			assert_eq!(
+				read.payload[..],
+				vec![index as u8; PAYLOAD][..],
+				"{version}: frame {index}"
+			);
+		}
+		chain.assert_open(version);
+	}
 }

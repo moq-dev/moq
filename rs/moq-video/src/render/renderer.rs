@@ -1,8 +1,8 @@
 //! The wgpu pipeline: plane textures in, one RGBA texture out.
 
-use super::color::uniform;
-use super::source::{self, Layout, Source};
-use crate::{Color, Error, Frame, Size, Surface};
+use super::color::Conversion;
+use super::import::{Imported, Importer, Layout, Upload, check_limit};
+use crate::{Color, Error, Frame, Size};
 
 /// Renderer configuration.
 ///
@@ -84,8 +84,6 @@ impl Config {
 pub struct Renderer {
 	device: wgpu::Device,
 	queue: wgpu::Queue,
-	#[cfg(target_os = "linux")]
-	completion: Completion,
 	config: Config,
 
 	shader: Pipelines,
@@ -93,7 +91,8 @@ pub struct Renderer {
 	/// What the uniform buffer currently holds, so a steady stream writes it once.
 	color: Option<Color>,
 
-	source: source::Cache,
+	importer: Importer,
+	upload: Upload,
 	output: Option<wgpu::Texture>,
 }
 
@@ -101,73 +100,9 @@ pub struct Renderer {
 struct Pipelines {
 	layout: wgpu::BindGroupLayout,
 	sampler: wgpu::Sampler,
-	/// Paired with [`Layout::Nv12`], so it exists only where an importer can
-	/// hand back that layout. The shader still declares the entry point
-	/// everywhere, so it stays validated on every platform either way.
-	#[cfg(any(apple, target_os = "linux"))]
-	nv12: wgpu::RenderPipeline,
-	#[cfg(target_os = "linux")]
-	/// Packed RGB or BGR imported from a Linux DMA-BUF.
 	rgba: wgpu::RenderPipeline,
+	nv12: wgpu::RenderPipeline,
 	i420: wgpu::RenderPipeline,
-}
-
-/// Waits for submitted GPU work before releasing its producer-owned surfaces.
-#[cfg(target_os = "linux")]
-struct Completion {
-	device: wgpu::Device,
-	tx: Option<std::sync::mpsc::Sender<(wgpu::SubmissionIndex, Box<dyn Send + Sync>)>>,
-	thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(target_os = "linux")]
-impl Completion {
-	fn new(device: &wgpu::Device) -> Result<Self, Error> {
-		let (tx, rx) = std::sync::mpsc::channel();
-		let worker_device = device.clone();
-		let thread = std::thread::Builder::new()
-			.name("moq-video-gpu-completion".into())
-			.spawn(move || {
-				while let Ok((submission, keepalive)) = rx.recv() {
-					if let Err(err) = worker_device.poll(wgpu::PollType::Wait {
-						submission_index: Some(submission),
-						timeout: None,
-					}) {
-						tracing::warn!(%err, "waiting for imported GPU surface failed");
-					}
-					drop(keepalive);
-				}
-			})
-			.map_err(|err| Error::render(anyhow::anyhow!("start GPU completion worker: {err}")))?;
-
-		Ok(Self {
-			device: device.clone(),
-			tx: Some(tx),
-			thread: Some(thread),
-		})
-	}
-
-	fn submit(&self, submission: wgpu::SubmissionIndex, keepalive: Box<dyn Send + Sync>) {
-		let tx = self.tx.as_ref().expect("completion sender lives until drop");
-		if let Err(err) = tx.send((submission, keepalive)) {
-			let (submission, keepalive) = err.0;
-			let _ = self.device.poll(wgpu::PollType::Wait {
-				submission_index: Some(submission),
-				timeout: None,
-			});
-			drop(keepalive);
-		}
-	}
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Completion {
-	fn drop(&mut self) {
-		drop(self.tx.take());
-		if let Some(thread) = self.thread.take() {
-			let _ = thread.join();
-		}
-	}
 }
 
 impl Renderer {
@@ -186,7 +121,7 @@ impl Renderer {
 		let shader = Pipelines::new(device, config.format)?;
 		let uniform = device.create_buffer(&wgpu::BufferDescriptor {
 			label: Some("moq-video color conversion"),
-			size: std::mem::size_of::<[f32; 16]>() as u64,
+			size: std::mem::size_of_val(&Conversion::default().to_bytes()) as u64,
 			usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
@@ -194,13 +129,12 @@ impl Renderer {
 		Ok(Self {
 			device: device.clone(),
 			queue: queue.clone(),
-			#[cfg(target_os = "linux")]
-			completion: Completion::new(device)?,
 			config,
 			shader,
 			uniform,
 			color: None,
-			source: source::Cache::default(),
+			importer: Importer::new(device, queue),
+			upload: Upload::new(),
 			output: None,
 		})
 	}
@@ -216,17 +150,22 @@ impl Renderer {
 	/// device opened without the feature the import needs, or an import the
 	/// driver refuses. The message names the fix.
 	pub fn render(&mut self, frame: &Frame) -> Result<wgpu::Texture, Error> {
-		let mut source = self.source(frame)?;
+		let imported = self.importer.import(frame, &mut self.upload)?;
+		self.draw(imported, frame.size())
+	}
+
+	/// Draw an imported frame of `size` into the output texture.
+	fn draw(&mut self, source: Imported, size: Size) -> Result<wgpu::Texture, Error> {
 		if let Some(source_color) = source.color {
 			let color = self.config.color.unwrap_or(source_color);
 			if self.color != Some(color) {
 				self.queue
-					.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&uniform(color)));
+					.write_buffer(&self.uniform, 0, &Conversion::new(color).to_bytes());
 				self.color = Some(color);
 			}
 		}
 
-		let output = self.output(frame.size())?;
+		let output = self.output(size)?;
 		let view = output.create_view(&wgpu::TextureViewDescriptor::default());
 
 		let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -243,23 +182,21 @@ impl Renderer {
 				},
 				wgpu::BindGroupEntry {
 					binding: 2,
-					resource: wgpu::BindingResource::TextureView(&source.plane0),
+					resource: wgpu::BindingResource::TextureView(&source.planes[0]),
 				},
 				wgpu::BindGroupEntry {
 					binding: 3,
-					resource: wgpu::BindingResource::TextureView(&source.plane1),
+					resource: wgpu::BindingResource::TextureView(&source.planes[1]),
 				},
 				wgpu::BindGroupEntry {
 					binding: 4,
-					resource: wgpu::BindingResource::TextureView(&source.plane2),
+					resource: wgpu::BindingResource::TextureView(&source.planes[2]),
 				},
 			],
 		});
 
 		let pipeline = match source.layout {
-			#[cfg(target_os = "linux")]
 			Layout::Rgba => &self.shader.rgba,
-			#[cfg(any(apple, target_os = "linux"))]
 			Layout::Nv12 => &self.shader.nv12,
 			Layout::I420 => &self.shader.i420,
 		};
@@ -290,23 +227,9 @@ impl Renderer {
 			pass.draw(0..3, 0..1);
 		}
 		let submission = self.queue.submit([encoder.finish()]);
-		if let Some(keepalive) = source.keepalive.take() {
-			#[cfg(target_os = "linux")]
-			self.completion.submit(submission, keepalive);
-			#[cfg(not(target_os = "linux"))]
-			drop((submission, keepalive));
-		}
+		self.importer.retain(submission, source.keepalive);
 
 		Ok(output)
-	}
-
-	/// Turn a frame into plane textures: an upload for a CPU frame, an import
-	/// for a GPU one.
-	fn source(&mut self, frame: &Frame) -> Result<Source, Error> {
-		match &frame.surface {
-			Surface::I420(i420) => self.source.upload(&self.device, &self.queue, i420),
-			surface => self.source.import(&self.device, surface),
-		}
 	}
 
 	/// The output texture, recreated when the size it should have changes.
@@ -320,6 +243,7 @@ impl Renderer {
 		}
 
 		size.validate_nonzero("render output")?;
+		check_limit(&self.device, size)?;
 
 		// Let the caller reinterpret between the sRGB and non-sRGB siblings,
 		// since the samples are gamma-encoded either way. A format with no
@@ -359,7 +283,7 @@ impl Pipelines {
 	fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Self, Error> {
 		let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
 			label: Some("moq-video yuv"),
-			source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+			source: wgpu::ShaderSource::Wgsl([Conversion::WGSL, include_str!("shader.wgsl")].concat().into()),
 		});
 
 		let plane = |binding: u32| wgpu::BindGroupLayoutEntry {
@@ -447,9 +371,7 @@ impl Pipelines {
 		});
 
 		Ok(Self {
-			#[cfg(target_os = "linux")]
 			rgba: pipeline("rgba"),
-			#[cfg(any(apple, target_os = "linux"))]
 			nv12: pipeline("nv12"),
 			i420: pipeline("i420"),
 			layout,
@@ -459,10 +381,11 @@ impl Pipelines {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use moq_net::Timestamp;
 
 	use super::*;
+	use crate::Surface;
 
 	/// A GPU frame the renderer cannot import is an error that names the fix,
 	/// never a download. A DMA-BUF on a device opened without the import feature
@@ -495,6 +418,10 @@ mod tests {
 			error.to_string().contains("VULKAN_EXTERNAL_MEMORY_DMA_BUF"),
 			"the error names the missing feature: {error}"
 		);
+		assert!(
+			error.to_string().contains("render::output(&device)"),
+			"the error names the fix: {error}"
+		);
 
 		// The renderer is not poisoned: the next CPU frame still draws.
 		renderer
@@ -513,7 +440,7 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
 	async fn the_output_follows_the_device() {
-		use super::super::source::output_with;
+		use super::super::import::output_with;
 
 		let (device, _queue) = gpu().await;
 		let import = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
@@ -591,8 +518,8 @@ mod tests {
 			);
 
 			let imported = renderer
-				.source
-				.import(&device, &frame.surface)
+				.importer
+				.import(&frame, &mut Upload::new())
 				.expect("Vulkan DMA-BUF import");
 			assert_eq!(imported.layout, Layout::Rgba);
 			drop(imported);
@@ -611,7 +538,7 @@ mod tests {
 	/// have (wgpu finds no adapter and `Renderer::new` never gets built). The
 	/// color math itself is covered by [`super::super::color`]'s tests, which
 	/// need no device and do run in CI.
-	async fn gpu() -> (wgpu::Device, wgpu::Queue) {
+	pub(in crate::render) async fn gpu() -> (wgpu::Device, wgpu::Queue) {
 		let instance = crate::render::tests::instance();
 		let adapter = instance
 			.request_adapter(&wgpu::RequestAdapterOptions::default())
@@ -624,7 +551,7 @@ mod tests {
 	}
 
 	/// A solid `rgba` frame of `size`, as a CPU I420 surface.
-	fn solid(size: Size, rgba: [u8; 4]) -> Frame {
+	pub(in crate::render) fn solid(size: Size, rgba: [u8; 4]) -> Frame {
 		let pixels: Vec<u8> = rgba.iter().copied().cycle().take(size.pixels() as usize * 4).collect();
 		let surface = Surface::rgba(&pixels, size).expect("a valid RGBA frame");
 		Frame::new(Timestamp::ZERO, surface)
@@ -632,7 +559,11 @@ mod tests {
 
 	/// Read an RGBA texture back to the CPU, honoring the 256-byte row
 	/// alignment `copy_texture_to_buffer` requires.
-	async fn readback(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
+	pub(in crate::render) async fn readback(
+		device: &wgpu::Device,
+		queue: &wgpu::Queue,
+		texture: &wgpu::Texture,
+	) -> Vec<[u8; 4]> {
 		let (width, height) = (texture.width(), texture.height());
 		let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
 		let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -687,7 +618,7 @@ mod tests {
 		pixels
 	}
 
-	fn assert_close(actual: [u8; 4], expected: [u8; 4]) {
+	pub(in crate::render) fn assert_close(actual: [u8; 4], expected: [u8; 4]) {
 		// Two lossy conversions stack up: RGBA -> I420 on the way in (chroma
 		// subsampling plus 8-bit rounding) and the shader's matrix on the way
 		// out. A few codes of drift is the format, not a bug.
@@ -790,6 +721,67 @@ mod tests {
 				rgba,
 			);
 		}
+	}
+
+	/// A publisher picks its frame size, so one past the device's texture limit is
+	/// an error rather than wgpu's panic, as a source and as an output.
+	#[tokio::test]
+	#[ignore = "needs a GPU; run by just rs render-sw"]
+	async fn an_oversized_frame_is_refused() {
+		let (device, queue) = gpu().await;
+		let limit = device.limits().max_texture_dimension_2d;
+		let mut renderer = Renderer::new(&device, &queue, Config::new()).expect("a renderer");
+
+		let oversized = Size::new(limit + 2, 2);
+		let error = renderer
+			.render(&solid(oversized, [255, 0, 0, 255]))
+			.expect_err("a source past the limit");
+		assert!(error.to_string().contains("max_texture_dimension_2d"), "{error}");
+		renderer.output(oversized).expect_err("an output past the limit");
+
+		renderer
+			.render(&solid(Size::new(8, 8), [255, 0, 0, 255]))
+			.expect("a frame within it after the refusal");
+	}
+
+	/// A packed frame draws opaque whatever its alpha byte holds, since an XRGB
+	/// buffer leaves that byte undefined.
+	#[tokio::test]
+	#[ignore = "needs a GPU; run by just rs render-sw"]
+	async fn packed_frames_ignore_alpha() {
+		let (device, queue) = gpu().await;
+		let config = Config {
+			usage: wgpu::TextureUsages::COPY_SRC,
+			..Config::new()
+		};
+		let mut renderer = Renderer::new(&device, &queue, config).expect("a renderer");
+
+		let texture = device.create_texture(&wgpu::TextureDescriptor {
+			label: None,
+			size: Default::default(),
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: wgpu::TextureFormat::Bgra8Unorm,
+			usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+			view_formats: &[],
+		});
+		queue.write_texture(
+			texture.as_image_copy(),
+			&[30, 20, 10, 0],
+			wgpu::TexelCopyBufferLayout::default(),
+			texture.size(),
+		);
+		let view = texture.create_view(&Default::default());
+		let imported = Imported {
+			layout: Layout::Rgba,
+			color: None,
+			planes: [view.clone(), view.clone(), view],
+			keepalive: None,
+		};
+
+		let output = renderer.draw(imported, Size::new(2, 2)).expect("a rendered frame");
+		assert_eq!(readback(&device, &queue, &output).await, [[10, 20, 30, 255]; 4]);
 	}
 
 	/// The output follows `Config::size` rather than the frame's, so a caller

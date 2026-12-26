@@ -65,7 +65,7 @@ struct Web {
 	header_bi: Bytes,
 	header_datagram: Bytes,
 
-	/// Held so the control streams stay open until the last clone drops.
+	/// Held so our control stream stays open until the last clone drops.
 	settings: Settings,
 
 	/// The send side of the CONNECT stream, which the first close takes to write the
@@ -83,11 +83,10 @@ struct Web {
 }
 
 impl Web {
-	/// The HTTP/3 streams a close must leave open besides the peer's QPACK ones: the CONNECT
-	/// stream, which carries the capsules, and both control streams.
-	fn critical(&self) -> [crate::quic::driver::stream::Id; 3] {
-		let [peer, ours] = self.settings.control_ids();
-		[self.connect_id, peer, ours]
+	/// The HTTP/3 streams a close must leave open besides the peer's critical ones: the CONNECT
+	/// stream, which carries the capsules, and our control stream.
+	fn critical(&self) -> [crate::quic::driver::stream::Id; 2] {
+		[self.connect_id, self.settings.control().id()]
 	}
 }
 
@@ -386,6 +385,9 @@ impl Session {
 	/// share one more `max(3 RTT, 100 ms)` deadline, so a peer withholding flow-control credit or
 	/// acknowledgements cannot hold the connection open; it then sees a plain connection close.
 	///
+	/// Only this sends the capsule: dropping the last [`Session`] handle without calling it ends
+	/// the connection with no capsule, so the peer learns no code or reason.
+	///
 	/// The capsule write and connection close happen asynchronously in a spawned task
 	/// that keeps the session alive until then, so the caller may drop it right away.
 	/// `await` [`Session::closed()`] to learn when the connection is gone. Session
@@ -446,7 +448,7 @@ impl Session {
 		capsule: web_transport_proto::Capsule,
 		code: u32,
 		timeout: std::time::Duration,
-		critical: [crate::quic::driver::stream::Id; 3],
+		critical: [crate::quic::driver::stream::Id; 2],
 	) {
 		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
 
@@ -809,7 +811,7 @@ impl SessionAccept {
 			.map_err(Into::into)
 	}
 
-	/// End every stream either side sends on, sparing `critical` and the QPACK streams, as
+	/// End every stream either side sends on, sparing `critical` and the peer's critical streams, as
 	/// [`Connection::poll_quiesce`](crate::quic::driver::connection::Connection::poll_quiesce)
 	/// does with `code`.
 	///

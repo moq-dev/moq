@@ -14,7 +14,7 @@ use std::{
 	sync::atomic::{AtomicU64, Ordering},
 };
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 static COUNT: AtomicU64 = AtomicU64::new(0);
 

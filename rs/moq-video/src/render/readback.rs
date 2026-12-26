@@ -4,7 +4,8 @@
 //! a virtual camera or a screenshot. [`Readback::copy`] snapshots a texture into
 //! one of a few staging buffers it owns and returns at once, so the caller keeps
 //! drawing into its texture; [`Pending::wait`] then waits for the GPU on whatever
-//! thread consumes the picture, and hands back its pixels.
+//! thread consumes the picture, and hands back its pixels. A consumer reading
+//! every frame passes [`Pending::wait_into`] one buffer to reuse instead.
 //!
 //! The [`export`](super::export) module reads through this when its encoder
 //! takes frames on the CPU.
@@ -136,7 +137,22 @@ pub struct Pending {
 
 impl Pending {
 	/// Block until the copy lands, then hand back its pixels.
-	pub fn wait(mut self) -> Result<Rgba, Error> {
+	///
+	/// This allocates every picture; [`wait_into`](Self::wait_into) reuses a buffer.
+	pub fn wait(self) -> Result<Rgba, Error> {
+		let size = self.size;
+		let mut rgba = Vec::new();
+		self.wait_into(&mut rgba)?;
+		Ok(Rgba::new(size, rgba))
+	}
+
+	/// Block until the copy lands, then replace the contents of `dst` with its
+	/// pixels: tightly packed RGBA8 rows, top to bottom, of [`Readback::size`].
+	///
+	/// `dst` grows when it is too small and never shrinks, so passing the same
+	/// one for every picture allocates only for the first. An error leaves it
+	/// as it was.
+	pub fn wait_into(mut self, dst: &mut Vec<u8>) -> Result<(), Error> {
 		let buffer = self.buffer.as_ref().expect("held until drop");
 		let (send, recv) = std::sync::mpsc::channel();
 		self.mapping = true;
@@ -149,19 +165,20 @@ impl Pending {
 			.map_err(|e| err(format!("mapping the readback: {e}")))?;
 
 		let width = self.size.width as usize * 4;
-		let mut rgba = Vec::with_capacity(width * self.size.height as usize);
 		{
 			let mapped = buffer
 				.slice(..)
 				.get_mapped_range()
 				.map_err(|e| err(format!("reading the readback: {e}")))?;
+			dst.clear();
+			dst.reserve_exact(width * self.size.height as usize);
 			for row in mapped.chunks_exact(self.row as usize) {
-				rgba.extend_from_slice(&row[..width]);
+				dst.extend_from_slice(&row[..width]);
 			}
 		}
 		buffer.unmap();
 		self.mapping = false;
-		Ok(Rgba::new(self.size, rgba))
+		Ok(())
 	}
 }
 
@@ -218,66 +235,4 @@ pub(super) fn extent(size: Size) -> wgpu::Extent3d {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::render::export::tests::gpu;
-	use crate::render::export::texture;
-
-	// The readback lives on the drawing thread and each copy is waited on by the
-	// consuming one.
-	const _: fn() = || {
-		fn send<T: Send>() {}
-		send::<Readback>();
-		send::<Pending>();
-	};
-
-	/// A readback hands back exactly what was drawn, unpadded, and drops copies
-	/// past its depth rather than queuing them.
-	#[tokio::test]
-	#[ignore = "needs a GPU; run by just rs render-sw"]
-	async fn round_trips_and_drops_past_its_depth() {
-		let (device, queue) = gpu().await.expect("a GPU adapter");
-		// 60 pixels is 240 bytes a row, short of the 256-byte copy alignment, so
-		// the staging rows are padded and the unpadding is exercised.
-		let size = Size::new(60, 32);
-		let pixel = [255, 128, 7, 200];
-		let drawn = texture(&device, &queue, size, pixel);
-		let mut readback = Readback::new(&device, &queue, size).unwrap();
-
-		let mut held: Vec<_> = (0..Readback::DEPTH)
-			.map(|_| readback.copy(&drawn).unwrap().expect("a free buffer"))
-			.collect();
-		assert!(readback.copy(&drawn).unwrap().is_none());
-
-		let rgba = held.pop().unwrap().wait().unwrap();
-		assert_eq!(rgba.size(), size);
-		assert_eq!(rgba.data(), pixel.repeat((size.width * size.height) as usize));
-
-		// The waited buffer went back to the pool.
-		assert!(readback.copy(&drawn).unwrap().is_some());
-	}
-
-	/// A texture of another size or format, or one that cannot be copied from, is
-	/// refused rather than misread.
-	#[tokio::test]
-	#[ignore = "needs a GPU; run by just rs render-sw"]
-	async fn refuses_a_mismatched_texture() {
-		let (device, queue) = gpu().await.expect("a GPU adapter");
-		let size = Size::new(64, 32);
-		let mut readback = Readback::new(&device, &queue, size).unwrap();
-		let other = texture(&device, &queue, Size::new(32, 32), [0; 4]);
-		assert!(readback.copy(&other).is_err());
-
-		let unreadable = device.create_texture(&wgpu::TextureDescriptor {
-			label: None,
-			size: extent(size),
-			mip_level_count: 1,
-			sample_count: 1,
-			dimension: wgpu::TextureDimension::D2,
-			format: wgpu::TextureFormat::Rgba8Unorm,
-			usage: wgpu::TextureUsages::TEXTURE_BINDING,
-			view_formats: &[],
-		});
-		assert!(readback.copy(&unreadable).is_err());
-	}
-}
+mod tests;

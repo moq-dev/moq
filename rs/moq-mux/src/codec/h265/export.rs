@@ -22,8 +22,8 @@ impl<S: Stream> Export<S> {
 	/// Subscribe to `source` and emit an Annex-B H.265 byte stream.
 	///
 	/// `catalog` is expected to be narrowed to a single H.265 rendition. If
-	/// multiple H.265 renditions appear in a snapshot, the first by BTreeMap
-	/// order wins and a warning is logged.
+	/// multiple H.265 renditions appear in a snapshot, the best
+	/// ranked wins and a warning is logged.
 	pub fn new(source: crate::Source, catalog: S) -> Self {
 		Self {
 			inner: annexb::Export::new(source, catalog),
@@ -36,6 +36,11 @@ impl<S: Stream> Export<S> {
 	///
 	/// See [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
 	/// Defaults to zero for both (start at the live edge, skip aggressively).
+	///
+	/// Without a max the export writes a recording: each rendition the catalog picked over time, from
+	/// its first keyframe at or past the update that picked it to the one the next pick starts at,
+	/// given a catalog stream that replays its history, such as
+	/// [`Source::catalog_history`](crate::Source::catalog_history).
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
 		self.inner = self.inner.with_delay(delay);
 		self

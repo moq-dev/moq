@@ -1,20 +1,27 @@
 use anyhow::{Result, ensure};
-use clap::Parser;
 use std::process::Command;
 mod harness;
 mod jobs;
 mod ports;
 mod sdk;
 
-#[derive(Parser)]
+#[cfg(test)]
+mod test;
+
+#[derive(usage_rs::Subcommands)]
 enum Task {
 	/// Locate the host binary so callers can stage it before starting children.
 	Path,
-	#[command(subcommand)]
-	Harness(harness::Action),
-	#[command(subcommand)]
-	Jobs(jobs::Pool),
+	Harness(harness::Args),
+	Jobs(jobs::Args),
 	Sdk(sdk::Request),
+}
+
+#[derive(usage_rs::Cli)]
+#[usage(name = "xtask", unknown_flags = "error", args_override_self = false)]
+struct Cli {
+	#[usage(subcommand)]
+	task: Task,
 }
 
 fn run(command: &mut Command) -> Result<()> {
@@ -24,7 +31,7 @@ fn run(command: &mut Command) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-	match Task::parse() {
+	match Cli::parse().task {
 		Task::Path => {
 			println!("{}", std::env::current_exe()?.display());
 			Ok(())

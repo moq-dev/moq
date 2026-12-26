@@ -23,7 +23,8 @@
 //! bound to that one listener and replays nowhere else.
 //!
 //! Without a secret this is discovery only: treat the peer list as a hint and
-//! authenticate the session by other means before trusting it with anything.
+//! authenticate the session by other means before trusting it with anything. At most
+//! 256 peers are reported at once.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -36,8 +37,16 @@ use url::Url;
 
 use crate::secret::Secret;
 
+mod peers;
+
+use peers::Peers;
+
 /// The DNS-SD service MoQ processes advertise under.
 const SERVICE_TYPE: &str = "_moq._udp.local.";
+
+/// The most peers reported at once without a secret. More than the 254 hosts of a /24,
+/// the usual LAN.
+const MAX_UNPROVEN: usize = 256;
 
 /// How long [`Config::advertise`] waits for the daemon to announce on some
 /// interface before giving up.
@@ -46,6 +55,12 @@ const SERVICE_TYPE: &str = "_moq._udp.local.";
 /// writing one multicast packet; the cost of being wrong is refusing to start a
 /// process that would have meshed fine.
 const ANNOUNCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many equal windows [`ANNOUNCE_TIMEOUT`] is split into.
+///
+/// Each window starts when the previous one is seen to end, so a stopped or
+/// suspended process loses one window rather than the whole timeout.
+const ANNOUNCE_WINDOWS: u32 = 10;
 
 /// The TXT key carrying the listener certificate's hex SHA-256 fingerprint.
 const TXT_FINGERPRINT: &str = "fp";
@@ -385,6 +400,18 @@ pub struct Peer {
 }
 
 impl Peer {
+	/// A peer advertising `node`, for a test that has no multicast to discover one.
+	#[cfg(feature = "test-support")]
+	pub fn for_test(node: Url, fingerprint: Option<String>, credential: impl Into<String>) -> Self {
+		Self {
+			id: node.to_string(),
+			addrs: Vec::new(),
+			fingerprint,
+			node: Some(node),
+			credential: credential.into(),
+		}
+	}
+
 	/// Every URL worth trying to reach this peer at, best first.
 	///
 	/// A canonical [`node`](Self::node) URL is the only candidate when there is
@@ -440,11 +467,7 @@ pub struct Discovery {
 	secret: Option<Signer>,
 	/// The per-advertisement credential an inbound peer must present.
 	credential: String,
-	/// Service instance -> peer id, so a `Lost` event can name what a `Found` did.
-	peers: HashMap<String, String>,
-	/// Events produced ahead of the caller asking, since one resolve can retire a
-	/// previous identity and report a new one.
-	pending: std::collections::VecDeque<Event>,
+	peers: Peers,
 	_daemon: Daemon,
 	events: mdns_sd::Receiver<ServiceEvent>,
 }
@@ -542,10 +565,9 @@ impl Discovery {
 			app: config.app,
 			instance,
 			id,
+			peers: Peers::new(secret.is_none().then_some(MAX_UNPROVEN)),
 			secret,
 			credential,
-			peers: HashMap::new(),
-			pending: std::collections::VecDeque::new(),
 			_daemon: daemon,
 			events,
 		})
@@ -570,15 +592,17 @@ impl Discovery {
 	/// A peer already reported may be reported again when its advertisement
 	/// changes or is periodically re-resolved, so compare against what you have
 	/// rather than assuming each [`Event::Found`] is new.
+	///
+	/// Without a secret at most 256 peers are reported at once, and others wait for
+	/// one to be lost. Past 1024 advertisements, a new one is ignored until it is
+	/// resolved again.
 	pub async fn recv(&mut self) -> Option<Event> {
-		// Drained before reading the socket, so a retired identity is reported
-		// before the replacement that displaced it.
-		if let Some(event) = self.pending.pop_front() {
-			return Some(event);
-		}
-
-		while let Ok(event) = self.events.recv_async().await {
-			match event {
+		loop {
+			// Drained before reading the socket: one record can cause several events.
+			if let Some(event) = self.peers.next() {
+				return Some(event);
+			}
+			match self.events.recv_async().await.ok()? {
 				ServiceEvent::ServiceResolved(info) => {
 					let Some(instance) = instance_id(&info.fullname) else {
 						continue;
@@ -626,40 +650,23 @@ impl Discovery {
 					addrs.sort_by_key(|addr| (addr.is_ipv6(), *addr));
 
 					let peer = Peer {
-						id: id.clone(),
+						id,
 						addrs,
 						fingerprint: fingerprint.map(str::to_string),
 						node,
 						credential,
 					};
 
-					// Retire a displaced identity before reporting the replacement, so the
-					// caller drops that dial rather than stranding it.
-					if let Some(old) = retire_previous(&mut self.peers, instance, &id) {
-						self.pending.push_back(Event::Found(peer));
-						return Some(Event::Lost(old));
-					}
-
-					return Some(Event::Found(peer));
+					self.peers.resolved(instance, peer);
 				}
 				ServiceEvent::ServiceRemoved(_ty, fullname) => {
-					let Some(instance) = instance_id(&fullname) else {
-						continue;
-					};
-					let Some(id) = self.peers.remove(instance) else {
-						continue;
-					};
-					// A peer that restarted advertises a fresh instance under the same
-					// node URL, so it is only lost once the last instance goes away.
-					if self.peers.values().any(|other| other == &id) {
-						continue;
+					if let Some(instance) = instance_id(&fullname) {
+						self.peers.removed(instance);
 					}
-					return Some(Event::Lost(id));
 				}
 				_ => continue,
 			}
 		}
-		None
 	}
 
 	/// Whether this process dials `remote`, or waits for `remote` to dial it.
@@ -717,64 +724,50 @@ fn addr_url(addr: SocketAddr) -> Option<Url> {
 /// mDNS (a down VPN adapter, a container bridge with multicast off), and
 /// refusing to start over one of those would be wrong; an error only decides the
 /// outcome if *nothing* announces.
+///
+/// The daemon's thread stops whenever this process does, so time spent paused is
+/// not evidence of silence: only [`ANNOUNCE_WINDOWS`] separate waits are.
 async fn announced(monitor: &mdns_sd::Receiver<mdns_sd::DaemonEvent>) -> Result<()> {
-	let deadline = kio::clock::now().saturating_add(ANNOUNCE_TIMEOUT);
 	// Kept so a total failure reports why rather than just "timed out".
 	let mut failure = None;
 
-	loop {
-		let event = match kio::clock::timeout_at(deadline, monitor.recv_async()).await {
-			Ok(Ok(event)) => event,
-			// The daemon died, or nothing announced in time. Either way the mesh is
-			// not live, which is exactly what the caller is gating on.
-			Ok(Err(_)) | Err(_) => {
-				return Err(Error(match failure {
-					Some(err) => ErrorKind::Interface(err),
-					None => ErrorKind::NoInterface(ANNOUNCE_TIMEOUT),
-				}));
-			}
-		};
+	'gate: for _ in 0..ANNOUNCE_WINDOWS {
+		let deadline = kio::clock::now().saturating_add(ANNOUNCE_TIMEOUT / ANNOUNCE_WINDOWS);
 
-		match event {
-			mdns_sd::DaemonEvent::Announce(service, intf) => {
-				tracing::debug!(%service, %intf, "announced on an interface");
-				return Ok(());
+		while let Ok(event) = kio::clock::timeout_at(deadline, monitor.recv_async()).await {
+			match event {
+				Ok(mdns_sd::DaemonEvent::Announce(service, intf)) => {
+					tracing::debug!(%service, %intf, "announced on an interface");
+					return Ok(());
+				}
+				// Not fatal on its own: another interface may still work. Keep the
+				// first one, since it's the likeliest explanation if none does.
+				Ok(mdns_sd::DaemonEvent::Error(err)) => {
+					tracing::warn!(%err, "an interface could not join the LAN mesh");
+					failure.get_or_insert(err);
+				}
+				Ok(_) => {}
+				// The daemon died, so no later window can hear from it.
+				Err(_) => break 'gate,
 			}
-			// Not fatal on its own: another interface may still work. Keep the
-			// first one, since it's the likeliest explanation if none does.
-			mdns_sd::DaemonEvent::Error(err) => {
-				tracing::warn!(%err, "an interface could not join the LAN mesh");
-				failure.get_or_insert(err);
-			}
-			_ => continue,
 		}
 	}
-}
 
-/// Point `instance` at `id`, returning a previous identity that nothing else
-/// still refers to and which therefore has to be retired.
-///
-/// A service instance is not its identity: the identity is the advertised node
-/// URL when there is one, so an instance that restarts with a different node URL
-/// comes back under a new id. Callers key their dials by id, and the removal
-/// that eventually arrives names only the new one, so overwriting silently would
-/// leave the old dial running forever against an address nobody advertises.
-///
-/// `None` when the identity is unchanged, or when another instance still
-/// advertises the old one, which is the ordinary case of a peer restarting under
-/// a fresh instance while keeping its node URL.
-fn retire_previous(peers: &mut HashMap<String, String>, instance: &str, id: &str) -> Option<String> {
-	let previous = peers.insert(instance.to_string(), id.to_string())?;
-	if previous == id || peers.values().any(|other| other == &previous) {
-		return None;
-	}
-	Some(previous)
+	// The daemon died, or nothing announced in time. Either way the mesh is not
+	// live, which is exactly what the caller is gating on.
+	Err(Error(match failure {
+		Some(err) => ErrorKind::Interface(err),
+		None => ErrorKind::NoInterface(ANNOUNCE_TIMEOUT),
+	}))
 }
 
 /// The instance portion of a DNS-SD fullname like `<instance>._moq._udp.local.`.
 fn instance_id(fullname: &str) -> Option<&str> {
 	fullname.strip_suffix(SERVICE_TYPE)?.strip_suffix('.')
 }
+
+#[cfg(test)]
+mod gate_test;
 
 #[cfg(test)]
 mod tests {
@@ -1166,39 +1159,6 @@ mod tests {
 		}
 	}
 
-	/// An instance that changes identity retires the old one.
-	///
-	/// Without this the caller strands a dial: it keys by peer id, and the removal
-	/// that eventually arrives names only the new id, so the dial opened against
-	/// the old node URL runs forever against an address nobody advertises.
-	#[test]
-	fn a_changed_identity_retires_the_old_one() {
-		let mut peers = HashMap::new();
-
-		// First sighting: nothing to retire.
-		assert_eq!(retire_previous(&mut peers, "aaa", "https://relay.example/"), None);
-		// A periodic re-resolve of the same thing is not a change.
-		assert_eq!(retire_previous(&mut peers, "aaa", "https://relay.example/"), None);
-
-		// The node URL changed across a restart, so the old identity is stranded
-		// unless it comes back out here.
-		assert_eq!(
-			retire_previous(&mut peers, "aaa", "https://relay.example/?cost=5"),
-			Some("https://relay.example/".to_string())
-		);
-
-		// A peer restarting under a fresh instance keeps its node URL, and the old
-		// instance is still advertising it, so nothing is retired yet.
-		peers.clear();
-		retire_previous(&mut peers, "aaa", "https://relay.example/");
-		retire_previous(&mut peers, "bbb", "https://relay.example/");
-		assert_eq!(
-			retire_previous(&mut peers, "bbb", "https://other.example/"),
-			None,
-			"instance aaa still advertises the old identity"
-		);
-	}
-
 	/// Advertise on a port nothing listens on, purely to exercise the record.
 	async fn discovery(app: App, secret: Option<[u8; 32]>, fingerprint: &str) -> Result<Discovery> {
 		let mut config = Config::new(app, 4443).with_fingerprint(fingerprint);
@@ -1232,54 +1192,6 @@ mod tests {
 		kio::clock::timeout(std::time::Duration::from_secs(30), wait)
 			.await
 			.unwrap_or_else(|_| panic!("timed out discovering {fingerprint}"))
-	}
-
-	/// One working interface is enough, even when others failed first.
-	///
-	/// The daemon reports per-interface failures as it goes, and a host routinely
-	/// has interfaces that cannot carry mDNS (a down VPN adapter, a container
-	/// bridge with multicast off). Treating the first error as fatal would refuse
-	/// to start a process whose real NIC was fine.
-	#[tokio::test(start_paused = true)]
-	async fn announce_on_any_interface_is_enough() {
-		let (tx, rx) = flume::unbounded();
-		tx.send(mdns_sd::DaemonEvent::Error(mdns_sd::Error::Msg("eth1 is down".into())))
-			.expect("send");
-		tx.send(mdns_sd::DaemonEvent::Announce(
-			SERVICE_TYPE.to_string(),
-			"eth0".to_string(),
-		))
-		.expect("send");
-
-		announced(&rx).await.expect("one usable interface is enough");
-	}
-
-	/// The whole point of the gate: when nothing announces, advertising fails
-	/// rather than reporting a mesh that is permanently isolated.
-	///
-	/// `ServiceDaemon::new` cannot catch this. It returns before the daemon thread
-	/// opens any socket, so a blocked or unpermitted multicast surfaces only here.
-	#[tokio::test(start_paused = true)]
-	async fn no_usable_interface_fails_the_gate() {
-		// Every interface reported a failure, and none ever announced.
-		let (tx, rx) = flume::unbounded();
-		tx.send(mdns_sd::DaemonEvent::Error(mdns_sd::Error::Msg(
-			"multicast not permitted".into(),
-		)))
-		.expect("send");
-		let err = announced(&rx).await.expect_err("no interface announced");
-		// The per-interface cause, not just "timed out".
-		assert!(format!("{err:#}").contains("no network interface"), "{err}");
-		assert!(
-			std::error::Error::source(&err).is_some(),
-			"the interface failure must be kept as the cause"
-		);
-
-		// And silence is a failure too, not an indefinite wait.
-		let (tx, rx) = flume::unbounded::<mdns_sd::DaemonEvent>();
-		let err = announced(&rx).await.expect_err("silence must not hang");
-		assert!(format!("{err}").contains("within"), "{err}");
-		drop(tx);
 	}
 
 	async fn daemon_probe() -> (Daemon, mdns_sd::Receiver<mdns_sd::DaemonEvent>) {

@@ -35,15 +35,43 @@ check:
     just --justfile ../justfile biome
     python3 ../sh/js/workspace.py check --all
 
+# Run tests, type-checking, and changed-file Biome for one package.
+fast package filter="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root=$(git rev-parse --show-toplevel)
+    uv run --no-project python "$root/sh/js/install.py" frozen
+    cd "$root/js/{{ package }}"
+    bun test {{ filter }}
+    if [[ "{{ package }}" == common ]]; then
+        bun check --no-script -p ../tsconfig.json
+    elif jq -e '.scripts.check // empty' package.json >/dev/null; then
+        bun run check
+    elif [[ -f tsconfig.json ]]; then
+        bun x tsc --noEmit -p tsconfig.json
+    fi
+    cd "$root"
+    changed=$(mktemp)
+    changed_nul="$changed.nul"
+    trap 'rm -f "$changed" "$changed_nul"' EXIT
+    quest changed >"$changed"
+    while IFS= read -r file; do
+        if [[ -f "$file" ]]; then
+            printf '%s\0' "$file"
+        fi
+    done < <(grep -E "^js/{{ package }}/" "$changed" || true) >"$changed_nul"
+    [[ ! -s "$changed_nul" ]] || "$root/sh/js/biome.sh" --files="$changed_nul"
+
 # Type-check and build changed workspace packages and their transitive dependents.
 check-changed list:
     python3 ../sh/js/workspace.py check '{{ list }}'
 
-# Find unused files, exports, types, class members, and dependencies in the whole
-# workspace; .fallowrc.jsonc lists the entry points no plugin finds.
+# Find unused files, exports, types, class members, and dependencies, plus import
+# cycles, in the whole workspace; .fallowrc.jsonc lists the entry points no plugin finds.
 dead-code:
     uv run --no-project python ../sh/js/install.py frozen
-    bun fallow dead-code --root ..
+    uv run --no-project python ../sh/js/workspace.py locked bun fallow dead-code --root ..
+    uv run --no-project python ../sh/js/workspace.py locked bun fallow architecture --root ..
 
 # Validate the Worker deploy bundles outside the Bun workspace.
 workers:
@@ -75,21 +103,15 @@ test-changed list:
 coverage package="":
     python3 ../sh/js/coverage.py '{{ package }}'
 
-# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, initial-listing, watches, or timed-joins.
+# Run one benchmark script: `just js bench hang/jitter` runs js/hang/bench/jitter.ts, and a bare name one of js/net's.
 bench name:
     uv run --no-project python ../sh/js/install.py frozen
-    bun net/bench/{{ name }}.ts
+    bun {{ if name =~ '/' { replace(name, '/', '/bench/') } else { 'net/bench/' + name } }}.ts
 
 # Sweep browser publisher fairness over backlog x viewers using the devShell's Chromium.
 serve-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p net/bench/tsconfig.json
     bun net/bench/serve-browser.ts
-
-# Sweep catalog estimate publishes and subscribe updates over tracks x viewers.
-catalog-bench:
-    uv run --no-project python ../sh/js/install.py frozen
-    bun publish/bench/catalog.ts
 
 # Sweep paced video frame distribution over decoders x readers.
 video-fanout-bench:
@@ -105,6 +127,16 @@ qmux-record-bench:
 qmux-datagrams-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun qmux/bench/datagrams.ts
+
+# Sweep QMux stream sending over concurrent streams x payload size (median of 7 runs).
+qmux-send-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun qmux/bench/send.ts
+
+# Sweep QMux uploads over link rate x send buffer size, for throughput against urgent-frame latency.
+qmux-upload-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun qmux/bench/upload.ts
 
 # Sweep CMAF fragment decode over mdat bytes x declared sample count, including a hostile count.
 cmaf-bench:
@@ -129,7 +161,6 @@ build:
 # Compare eager and cold lazy WebSocket fallback setup in Chromium.
 qmux-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p net/bench/tsconfig.json
     bun net/bench/qmux.ts
 
 # Sweep manual-clock armed timers x due timers, with independent and shared abort scopes.
@@ -140,19 +171,16 @@ clock-bench:
 # Sweep buffered JSON stream reads over record count, payload size, and compression.
 json-stream-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p json/bench/tsconfig.json
     bun json/bench/stream.ts
 
 # Sweep snapshot codec cost over document size and changed keys.
 json-codec-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p json/bench/tsconfig.json
     bun json/bench/codec.ts
 
 # Compare the duplicate-refusing JSON frame parse against bare JSON.parse.
 json-parse-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p json/bench/tsconfig.json
     bun json/bench/parse.ts
 
 # Sweep a slow hang consumer's skipped groups against its warning traffic and catch-up time.
@@ -163,7 +191,6 @@ slow-group-bench:
 # Sweep a hang consumer's buffered groups, frames per group, publishers and players across arrival orders.
 buffered-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p hang/bench/tsconfig.json
     bun hang/bench/buffered.ts
 
 # Sweep the audio jitter estimator's held history against in-order and reordered frames.
@@ -186,15 +213,9 @@ audio-warmup-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun watch/bench/warmup.ts
 
-# Sweep E2EE frame size against writes in flight through the WebCrypto pump.
-e2ee-bench:
-    uv run --no-project python ../sh/js/install.py frozen
-    bun e2ee/bench/pump.ts
-
 # Sweep audio renditions x raw retention through native WebCodecs in Chromium.
 raw-audio-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p publish/bench/tsconfig.json
     bun publish/bench/audio.ts
 
 room-bench:

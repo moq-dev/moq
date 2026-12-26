@@ -4,11 +4,11 @@
  * @module
  */
 import type { Instant } from "@moq/clock";
-import { type Getter, Once, race, Signal } from "@moq/signals";
+import { Once, race, Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "./error.ts";
 import { stored } from "./flate/group.ts";
 import type { Frame, Producer as GroupProducer } from "./group.ts";
-import { hooks } from "./internal.ts";
+import { type Flights, type GroupRecover, hooks, type RecoverCause } from "./internal.ts";
 import { Queue } from "./queue.ts";
 import type { Timestamp } from "./time.ts";
 import { SEGMENT_BYTES } from "./util/limits.ts";
@@ -208,7 +208,6 @@ export class Producer {
 	 * Give the frame and its group up for now, as {@link GroupProducer.abort} does. A no-op once the
 	 * frame finished or aborted. Mirrors the Rust `frame::Producer::abort`.
 	 */
-	// fallow-ignore-next-line unused-class-member
 	abort(): void {
 		this.#fail(new StreamError(StreamCode.Cancel, { message: "frame aborted" }));
 	}
@@ -221,19 +220,18 @@ export class Producer {
 }
 
 /** @internal */
-export let makeConsumer: (index: number, frame: Frame) => Consumer;
-// The next chunk without waiting: `undefined` at the end, or `WAIT` until the next write.
+export type Resume =
+	| { kind: "arriving" }
+	| { kind: "route"; recover: GroupRecover; cause: RecoverCause }
+	| { kind: "flight"; flights: Flights };
+
+type Wait = (frame: Chunked, offset: number, closed?: Promise<void>) => Promise<Frame | undefined>;
+
 /** @internal */
-export let pollChunk: (consumer: Consumer) => Uint8Array | undefined | typeof WAIT;
-// What a waiting chunk read waits on.
-/** @internal */
-export let chunkChanged: (consumer: Consumer) => Getter<unknown>[];
-/** @internal */
-export const WAIT: unique symbol = Symbol("wait");
+export let makeConsumer: (index: number, frame: Frame, resume?: Wait) => Consumer;
 
 // Parts read in order, joined into one buffer, copied only when there is more than one.
-/** @internal */
-export function joined(parts: Uint8Array[], size: number): Uint8Array {
+function joined(parts: Uint8Array[], size: number): Uint8Array {
 	if (parts.length === 1) return parts[0];
 	const out = new Uint8Array(size);
 	let at = 0;
@@ -250,7 +248,7 @@ export function joined(parts: Uint8Array[], size: number): Uint8Array {
  *
  * Chunks are read-only views shared with other readers. A frame larger than its group's
  * retained tail sheds its oldest segments while it is written, so a reader that falls that
- * far behind fails with a `StreamError` of code `Evicted`.
+ * far behind needs a replacement copy or fails with a `StreamError` of code `Evicted`.
  *
  * @public
  */
@@ -264,7 +262,10 @@ export class Consumer {
 	#frame: Frame;
 	#offset = 0;
 
-	private constructor(index: number, frame: Frame) {
+	#resume?: Wait;
+
+	private constructor(index: number, frame: Frame, resume?: Wait) {
+		this.#resume = resume;
 		this.index = index;
 		this.#frame = frame;
 		this.size = payloadBytes(frame);
@@ -272,36 +273,13 @@ export class Consumer {
 	}
 
 	static {
-		makeConsumer = (index, frame) => new Consumer(index, frame);
+		makeConsumer = (index, frame, resume) => new Consumer(index, frame, resume);
 		hooks.readFrameChunk = (consumer, closed) => consumer.#readChunk(closed);
-		pollChunk = (consumer) => consumer.#poll();
-		chunkChanged = (consumer) => {
-			const frame = consumer.#frame;
-			return frame instanceof Chunked ? [frame.written, frame.done] : [];
-		};
 	}
 
 	/** When the frame's last byte landed in this node's group; `undefined` until then. */
 	get created(): Instant | undefined {
 		return this.#frame.created;
-	}
-
-	#poll(): Uint8Array | undefined | typeof WAIT {
-		const frame = this.#frame;
-		if (!(frame instanceof Chunked)) {
-			if (this.#offset >= this.size) return undefined;
-			this.#offset = this.size;
-			return frame.payload;
-		}
-		const done = frame.done.peek();
-		if (done instanceof Error) throw done;
-		if (this.#offset < frame.base) throw evicted();
-		if (this.#offset < frame.written.peek()) {
-			const chunk = frame.chunk(this.#offset);
-			this.#offset += chunk.byteLength;
-			return chunk;
-		}
-		return done === null ? undefined : WAIT;
 	}
 
 	/** The next chunk of the payload, waiting for it to be written; `undefined` once every byte is read. */
@@ -311,11 +289,34 @@ export class Consumer {
 
 	async #readChunk(closed?: Promise<void>): Promise<Uint8Array | undefined> {
 		for (;;) {
-			const chunk = this.#poll();
-			if (chunk !== WAIT) return chunk;
-			const changed = Signal.race(...chunkChanged(this));
+			const frame = this.#frame;
+			if (!(frame instanceof Chunked)) {
+				if (this.#offset >= this.size) return undefined;
+				const out = this.#offset ? frame.payload.subarray(this.#offset) : frame.payload;
+				this.#offset = this.size;
+				return out;
+			}
+			const done = frame.done.peek();
+			if (this.#offset >= frame.base && this.#offset < frame.written.peek() && !(done instanceof Error)) {
+				const chunk = frame.chunk(this.#offset);
+				this.#offset += chunk.byteLength;
+				return chunk;
+			}
+			if (done === null && this.#offset === this.size) {
+				this.#resume = undefined;
+				return undefined;
+			}
+			if (this.#resume) {
+				const next = await this.#resume(frame, this.#offset, closed);
+				if (!next) return undefined;
+				this.#frame = next;
+				if (!(next instanceof Chunked)) this.#resume = undefined;
+				continue;
+			}
+			if (done instanceof Error) throw done;
+			if (this.#offset < frame.base) throw evicted();
+			const changed = Signal.race(frame.written, frame.done);
 			if (closed === undefined) await changed;
-			// A frame changes with a byte count or a verdict; only the stream resolves void.
 			else if ((await race([changed, closed])) === undefined) return undefined;
 		}
 	}

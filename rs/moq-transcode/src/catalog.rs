@@ -170,7 +170,7 @@ pub(crate) fn holds(ladder: &Ladder, rung: &Resolved, source: &VideoConfig, cont
 /// The track name of `revision` of a rung, e.g. `video/360p`, `video/360p-h265`, or
 /// `video/360p.2`. H.264 takes no suffix, so the names a ladder had before it could encode
 /// anything else stay as they were.
-fn name(codec: moq_video::encode::Codec, short_side: u32, revision: u32) -> String {
+pub(crate) fn name(codec: moq_video::encode::Codec, short_side: u32, revision: u32) -> String {
 	let mut name = format!("video/{short_side}p");
 	if codec != moq_video::encode::Codec::H264 {
 		name = format!("{name}-{codec}");
@@ -415,6 +415,7 @@ fn encoded_as(config: &VideoConfig) -> Option<moq_video::encode::Codec> {
 	match &config.codec {
 		VideoCodec::H264(_) => Some(moq_video::encode::Codec::H264),
 		VideoCodec::H265(_) => Some(moq_video::encode::Codec::H265),
+		VideoCodec::AV1(_) => Some(moq_video::encode::Codec::Av1),
 		_ => None,
 	}
 }
@@ -443,6 +444,7 @@ pub(crate) fn resolve_rungs(
 }
 
 /// Resolve configured rungs with the fallback policy from [`crate::Config`].
+#[cfg(test)]
 pub(crate) fn resolve_rungs_with_fallback(
 	ladder: &Ladder,
 	deinterlace: Deinterlace,
@@ -451,7 +453,7 @@ pub(crate) fn resolve_rungs_with_fallback(
 	source: &VideoConfig,
 ) -> Result<Vec<Resolved>, Error> {
 	let resolved = resolve_configured(ladder, deinterlace, codec_fallback, source_name, source)?;
-	Ok(resolved.into_iter().map(|(_, rung)| rung).collect())
+	Ok(resolved.into_iter().filter_map(|(_, rung)| rung.ok()).collect())
 }
 
 /// Whether rungs in `codec` are fallbacks for players that can't decode a source in
@@ -465,14 +467,28 @@ fn fallback(
 	source_codec != Some(codec) && codec_fallback
 }
 
-/// [`resolve_rungs`], each beside the configured rung it came from.
+/// Why a capped rung that fits the source is left out of the ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Withheld {
+	/// The source declares no frame rate to divide.
+	UnknownRate,
+	/// The source's groups are too short for the cap (see [`paces`]).
+	ShortGroups,
+}
+
+/// A configured rung beside what it resolves to.
+pub(crate) type Configured<'a> = (&'a Rung, Result<Resolved, Withheld>);
+
+/// Each configured rung that fits the source, resolved, or why its frame rate cap withholds it.
+/// Rungs the source has no room for are absent. [`Withheld::ShortGroups`] is left to the caller,
+/// which knows the source's groups.
 pub(crate) fn resolve_configured<'a>(
 	ladder: &'a Ladder,
 	deinterlace: Deinterlace,
 	codec_fallback: bool,
 	source_name: &str,
 	source: &VideoConfig,
-) -> Result<Vec<(&'a Rung, Resolved)>, Error> {
+) -> Result<Vec<Configured<'a>>, Error> {
 	let Some((source_width, source_height)) = dimensions(source) else {
 		return Err(Error::SourceDimensions(source_name.to_string()));
 	};
@@ -503,18 +519,21 @@ pub(crate) fn resolve_configured<'a>(
 		{
 			continue;
 		}
-		let Some((framerate, cadence)) = decimate(framerate, rung.max_framerate) else {
-			continue;
-		};
 		let scale = |dimension| ((dimension * side + source_side / 2) / source_side) & !1;
 		let width = scale(source_width);
 		let height = scale(source_height);
 		if width < 2 || height < 2 {
 			continue;
 		}
+		let Some((framerate, cadence)) = decimate(framerate, rung.max_framerate) else {
+			if framerate.is_none() {
+				resolved.push((rung, Err(Withheld::UnknownRate)));
+			}
+			continue;
+		};
 		resolved.push((
 			rung,
-			Resolved {
+			Ok(Resolved {
 				name: name(codec, rung.short_side, 1),
 				short_side: rung.short_side,
 				size: moq_video::Size::new(width as u32, height as u32),
@@ -523,7 +542,7 @@ pub(crate) fn resolve_configured<'a>(
 				framerate,
 				cadence,
 				fallback,
-			},
+			}),
 		));
 	}
 	Ok(resolved)
@@ -617,7 +636,7 @@ pub(crate) fn inherit(rungs: &mut [Published], source: &VideoConfig) {
 /// as they can, in effect for whatever media the reader holds.
 pub(crate) struct Derived {
 	pub(crate) audio: crate::audio::Ladder,
-	producer: moq_mux::catalog::Producer,
+	pub(crate) producer: moq_mux::catalog::Producer,
 	/// Where the source's renditions are referenced from, when they are passed through.
 	source: Option<Relative>,
 	anchor: Anchor,
@@ -654,6 +673,17 @@ impl Derived {
 		self.audio.publish(&mut guard.audio)?;
 		guard.commit()?;
 		self.last = Some(at);
+		Ok(())
+	}
+
+	/// A locally registered still can publish between source updates. Its group is also a
+	/// lower bound for the next source stamp, even on a clockless source.
+	pub(crate) fn observe(&mut self, output: &moq_net::broadcast::Producer) -> Result<(), Error> {
+		let mut track = output.consume().track(hang::Catalog::DEFAULT_NAME)?;
+		if let std::task::Poll::Ready(Some(position)) = track.poll_largest(&kio::Waiter::noop()) {
+			let scale = hang::Catalog::default_track_info().timescale.expect("timed catalog");
+			self.last = Some(moq_net::Timestamp::new(position.group, scale)?);
+		}
 		Ok(())
 	}
 

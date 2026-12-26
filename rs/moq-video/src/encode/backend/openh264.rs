@@ -12,6 +12,11 @@
 //!
 //! It holds that cap by skipping frames, coding a frame that would overshoot to
 //! nothing, unless [`Config::frame_drops`] rules that out.
+//!
+//! The quantizer of a new encoder's first keyframe comes from a table of bits
+//! per pixel, and every later one from what the last keyframe cost. A rung that
+//! opens an encoder per viewer or per fetched group would show that guess at
+//! each group boundary, so the first picture is measured before it is coded.
 
 use std::collections::VecDeque;
 
@@ -23,7 +28,8 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSlices;
 use openh264_sys2::{
-	ENCODER_OPTION_BITRATE, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SBitrateInfo, SEncParamExt, SPATIAL_LAYER_ALL,
+	ENCODER_OPTION_BITRATE, ENCODER_OPTION_RC_FRAME_SKIP, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SBitrateInfo,
+	SEncParamExt, SPATIAL_LAYER_ALL,
 };
 #[cfg(test)]
 use openh264_sys2::{ENCODER_OPTION_COMPLEXITY, LOW_COMPLEXITY, MEDIUM_COMPLEXITY};
@@ -239,6 +245,43 @@ impl Openh264 {
 		Ok(params)
 	}
 
+	/// Let rate control skip frames, or not, without resetting it.
+	fn set_frame_skip(&mut self, mut skip: bool) -> Result<(), Error> {
+		// SAFETY: the live encoder reads one bool.
+		let status = unsafe {
+			let api = self.encoder.raw_api();
+			api.set_option(ENCODER_OPTION_RC_FRAME_SKIP, std::ptr::from_mut(&mut skip).cast())
+		};
+		if status != 0 {
+			return Err(Error::codec(anyhow::anyhow!(
+				"openh264 set frame skipping to {skip}: status {status}"
+			)));
+		}
+		Ok(())
+	}
+
+	/// Code `picture` as a keyframe and discard it, so rate control sizes the
+	/// real one from what the picture costs instead of from its table. The
+	/// discarded bits must not be charged to the stream.
+	fn measure(&mut self, picture: &YUVSlices, flat: &YUVSlices) -> Result<(), Error> {
+		// With skipping off, the pass leaves the buffer that decides skips alone.
+		let skip = self.read_params()?.bEnableFrameSkip;
+		self.set_frame_skip(false)?;
+		// A keyframe inherits the overdraft of the 8-frame budget it interrupts,
+		// here the whole measured picture. The flat keyframe takes that and costs
+		// nothing itself, so the real one starts from a full budget. It hardly
+		// moves the estimate: openh264 scales the last keyframe's cost by how much
+		// more complex the next picture is.
+		for discarded in [picture, flat] {
+			self.encoder.force_intra_frame();
+			self.encoder
+				.encode(discarded)
+				.map_err(|e| Error::codec(anyhow::anyhow!("openh264 measure: {e}")))?;
+		}
+		self.encoder.force_intra_frame();
+		self.set_frame_skip(skip)
+	}
+
 	/// Give the single slice enough room for an incompressible frame.
 	fn configure_buffer(&mut self) -> Result<(), Error> {
 		let mut params = self.read_params()?;
@@ -288,6 +331,7 @@ impl Backend for Openh264 {
 				self.apply_bitrate(bitrate)?;
 			}
 			self.configure_buffer()?;
+			self.measure(&yuv, &blank)?;
 			self.state = State::Started;
 		}
 
@@ -360,6 +404,9 @@ impl Backend for Openh264 {
 		self.applied.clone()
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -591,21 +638,21 @@ mod tests {
 	/// floor rather than the rate (without it, the same scene spent 1.05 Mbit/s);
 	/// a busy one is held to a tight cap on average. Its single seconds overshoot
 	/// by a fifth or more, the floor or not: openh264 holds a rate by skipping
-	/// frames, in bursts. One opening keyframe, so the seconds measured are rate
-	/// control's alone.
+	/// frames, in bursts of about three seconds, so the average spans several. One
+	/// opening keyframe, so the seconds measured are rate control's alone.
 	#[test]
 	fn quality_under_a_cap() {
-		use super::super::test_util::{Scene, spend};
+		use super::super::test_util::{Scene, spend, spend_for};
 
 		let at = |bps: u64| Config {
 			bitrate: Some(moq_net::bandwidth::Rate::from_bps(bps)),
-			join: std::time::Duration::from_secs(10),
+			join: std::time::Duration::from_secs(60),
 			..config()
 		};
 		let calm = spend(&at(4_000_000), Scene::Calm, None).unwrap();
 		assert!(calm.mean < 800_000, "a calm scene filled the cap: {calm:?}");
 
-		let busy = spend(&at(500_000), Scene::Busy, None).unwrap();
+		let busy = spend_for(10, &at(500_000), Scene::Busy, None).unwrap();
 		assert!(
 			(400_000..520_000).contains(&busy.mean),
 			"a busy scene missed the cap: {busy:?}"
@@ -831,7 +878,7 @@ mod tests {
 			for unit in enc.encode_all(&frame, index == 45).unwrap() {
 				assert_eq!(
 					unit.keyframe,
-					super::super::keyframe_annexb(crate::encode::Codec::H264, &unit.payload),
+					super::super::keyframe_unit(crate::encode::Codec::H264, &unit.payload),
 					"frame {index}"
 				);
 				if unit.keyframe {

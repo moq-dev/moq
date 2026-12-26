@@ -16,26 +16,52 @@ spec.loader.exec_module(timing)
 
 
 class Schedule(unittest.TestCase):
-    def test_unpadded_start_is_graded(self):
+    def check(self, first_null=20, unpadded_s=None):
         scan = types.SimpleNamespace(
             pcr=[(index, i * 1_080_000) for i, index in enumerate([0, 10, 20, 120, 220, 320])],
-            first_null=20,
+            first_null=first_null,
             new_base=set(),
             pcr_pid=256,
             other_pcr_pids=set(),
         )
-        args = types.SimpleNamespace(mux_rate=3_760_000, schedule_pct_min=99, schedule_tolerance_pct=1)
-        result = timing.check_schedule(scan, args)
+        args = types.SimpleNamespace(
+            mux_rate=3_760_000, schedule_pct_min=99, schedule_tolerance_pct=1, unpadded_s=unpadded_s
+        )
+        return timing.check_schedule(scan, args)
+
+    def test_unpadded_start_is_graded(self):
+        result = self.check()
         self.assertFalse(result[2], result)
         self.assertEqual(result[4]["count"], 5)
+
+    def test_an_allowed_unpadded_start_is_not_graded(self):
+        result = self.check(unpadded_s=0.08)
+        self.assertTrue(result[2], result)
+        self.assertEqual(result[4]["count"], 3)
+        self.assertEqual(result[4]["unpadded_s"], 0.08)
+        # Padded from the first slot: nothing is left out.
+        self.assertFalse(self.check(first_null=0, unpadded_s=0.08)[2])
+
+    def test_position_leaves_out_an_allowed_unpadded_start(self):
+        scan = types.SimpleNamespace(
+            pcr=[(index, i * 1_080_000) for i, index in enumerate([0, 1, 2, 102, 202, 302])], first_null=2
+        )
+        args = types.SimpleNamespace(adjacent_packets=1, adjacent_pct_max=1.0, unpadded_s=None)
+        self.assertFalse(timing.check_position(scan, args)[2])
+        args.unpadded_s = 4.0
+        self.assertTrue(timing.check_position(scan, args)[2])
+
+    def test_padding_that_comes_late_or_never_fails(self):
+        self.assertFalse(self.check(unpadded_s=0.07)[2])
+        self.assertFalse(self.check(first_null=None, unpadded_s=0.08)[2])
 
 
 class Rate(unittest.TestCase):
     ARGS = types.SimpleNamespace(
         live=True,
         seconds=120,
-        live_cover_pct=50,
-        live_min_pcr=20,
+        cover_pct=50,
+        min_pcr=20,
         release_ms=10,
         release_pct_max=1,
         drift_ms=1000,
@@ -132,26 +158,86 @@ class Evidence(unittest.TestCase):
                 self.assertEqual(status, 0 if scale == 1.0 else 1)
 
 
+def packet(ticks=None):
+    """A null packet, or one on PID 256 carrying `ticks` as its PCR."""
+    if ticks is None:
+        return bytes([timing.SYNC, 0x1F, 0xFF, 0x10]) + bytes(timing.PKT - 4)
+    base = ticks // 300
+    field = [183, 0x10, *(base >> 1).to_bytes(4, "big"), (base & 1) << 7 | 0x7E, ticks % 300]
+    return bytes([timing.SYNC, 0x01, 0x00, 0x20, *field]).ljust(timing.PKT, b"\xff")
+
+
+class Arrivals(unittest.TestCase):
+    """100 s of 25 ms slots, a PCR and three nulls each, with when each was released."""
+
+    SLOTS = 4000
+
+    def grade(self, released, seconds=100, slots=SLOTS):
+        """main's verdicts on a capture whose slot `i` was released at `released(i)` seconds."""
+        slot = 4 * timing.PKT
+        with tempfile.TemporaryDirectory() as directory:
+            capture, arrivals, report = (pathlib.Path(directory) / name for name in ("a.ts", "a.txt", "a.json"))
+            capture.write_bytes(b"".join(packet(i * 675_000) + packet() * 3 for i in range(slots)))
+            arrivals.write_text("".join(f"{(i + 1) * slot} {released(i):.9f}\n" for i in range(slots)))
+            argv = ["pcr-timing.py", str(capture), "--arrivals", str(arrivals), "--seconds", str(seconds)]
+            with patch.object(sys, "argv", [*argv, "--report-json", str(report)]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    status = timing.main()
+            failed = {row["name"] for row in json.loads(report.read_text())["checks"] if not row["ok"]}
+        self.assertEqual(status, 1 if failed else 0)
+        return failed
+
+    def test_a_capture_released_on_its_clock_passes(self):
+        self.assertEqual(self.grade(lambda i: 2 + i * 0.025), set())
+
+    def test_one_late_or_early_release_fails(self):
+        for off in (0.011, -0.011):
+            with self.subTest(off=off):
+                self.assertEqual(self.grade(lambda i: 2 + i * 0.025 + (off if i == 400 else 0)), {"pcr-release-timing"})
+
+    def test_a_drifting_release_fails(self):
+        self.assertEqual(self.grade(lambda i: 2 + i * 0.025 * (1 + 40e-6)), {"pcr-rate"})
+        self.assertEqual(self.grade(lambda i: 2 + i * 0.025 * (1 + 20e-6)), set())
+
+    def test_a_small_step_is_not_rate(self):
+        # One 0.75 ms step two thirds in, where a line fit over 13 s would read 80 ppm.
+        self.assertEqual(self.grade(lambda i: 2 + i * 0.025 + (i >= 2600) * 0.00075), set())
+        self.assertEqual(self.grade(lambda i: 2 + i * 0.025 + (i >= 500) * 0.00075, seconds=20, slots=800), set())
+
+    def test_a_burst_fails(self):
+        self.assertIn("pcr-release-timing", self.grade(lambda i: 2.0))
+
+    def test_a_capture_far_shorter_than_its_source_fails(self):
+        self.assertEqual(self.grade(lambda i: 2 + i * 0.025, seconds=300), {"pcr-release-timing"})
+
+    def test_a_large_run_stays_a_burst(self):
+        # Every 200 ms, eight slots at once.
+        self.assertIn("pcr-release-timing", self.grade(lambda i: 2 + i // 8 * 0.2))
+
+    def test_arrivals_must_cover_the_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture, arrivals = pathlib.Path(directory) / "a.ts", pathlib.Path(directory) / "a.txt"
+            capture.write_bytes(packet() * 4)
+            for text in (f"{timing.PKT * 3} 1.0\n", f"{timing.PKT * 4} 1.0\n{timing.PKT * 4} 2.0\n"):
+                arrivals.write_text(text)
+                with self.assertRaises(SystemExit):
+                    timing.scan_arrivals(capture, arrivals)
+
+
 class Live(unittest.TestCase):
-    def read(self, until_eof):
-        """Packets scan_live counts from a writer that sends 20, falls silent past the 0.2 s window,
-        then sends 20 more and closes, on a simulated clock."""
-        packet = bytes([timing.SYNC, 0x1F, 0xFF, 0x10]) + bytes(timing.PKT - 4)
+    def test_the_window_bounds_a_plain_read(self):
+        """scan_live counts what a writer sends before falling silent past the 0.2 s window."""
         now = [0.0]
-        batches = [io.BytesIO(packet * 20), io.BytesIO(packet * 20)]
+        batches = [io.BytesIO(packet() * 20), io.BytesIO(packet() * 20)]
 
         class Writer:
             def read1(self, n):
-                while batches:
-                    data = batches[0].read1(n)
-                    if data:
-                        if batches[0].tell() == len(batches[0].getbuffer()):
-                            # The batch is spent: the writer stays silent until past the window.
-                            batches.pop(0)
-                            now[0] += 0.4
-                        return data
+                data = batches[0].read1(n)
+                if batches[0].tell() == len(batches[0].getbuffer()):
+                    # The batch is spent: the writer stays silent until past the window.
                     batches.pop(0)
-                return b""
+                    now[0] += 0.4
+                return data
 
         stdin = types.SimpleNamespace(buffer=Writer())
         with (
@@ -159,13 +245,7 @@ class Live(unittest.TestCase):
             patch.object(timing.time, "monotonic", lambda: now[0]),
             patch.object(timing.select, "select", lambda r, w, x, timeout=None: (r, w, x)),
         ):
-            return timing.scan_live(0.2, until_eof).packets
-
-    def test_the_window_bounds_a_plain_read(self):
-        self.assertEqual(self.read(False), 20)
-
-    def test_until_eof_reads_through_the_writers_close(self):
-        self.assertEqual(self.read(True), 40)
+            self.assertEqual(timing.scan_live(0.2).packets, 20)
 
 
 if __name__ == "__main__":

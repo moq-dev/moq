@@ -99,6 +99,12 @@ pub(crate) const fn bound(len: u64) -> u64 {
 	len + (len >> 3) + (len >> 8) + (len >> 9) + 13
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Bytes every [`Decoder`] on this thread inflated, kept or not.
+	pub(super) static INFLATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Inflates a group's slices back into frames, in order.
 pub(super) struct Decoder(Box<Decompress>);
 
@@ -157,6 +163,8 @@ impl Decoder {
 			}
 			let consumed = (self.0.total_in() - before_in) as usize;
 			let produced = (self.0.total_out() - before_out) as usize;
+			#[cfg(test)]
+			INFLATED.set(INFLATED.get() + produced as u64);
 			out.advance(produced)?;
 			input = &input[consumed..];
 

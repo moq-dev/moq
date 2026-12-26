@@ -96,6 +96,11 @@ const WRITE_BOOST: u64 = 1;
 const READ_BOOST: u64 = 2;
 const ACCESS_SHIFT: u32 = 2;
 
+/// Set in [`Access::stamp`] while the group is a sample in the pool's access mean, beside the
+/// stamp so one atomic step sees both. Ticks never reach it (see [`TICK_MS`]).
+const COUNTED: u64 = 1 << 63;
+const STAMP_MASK: u64 = !COUNTED;
+
 /// Finished deflate encoders a pool keeps for its next compressed groups, about 3 MiB at
 /// [`flate::ENCODER_HEAP`] each: enough for the groups a few busy tracks finish and start at
 /// once to reuse one another's, while a track idle between groups holds none.
@@ -196,6 +201,19 @@ pub struct Pool {
 	// Every track and handoff registry reaches back into group state, so the cell
 	// proves `Send` once here instead of inside every origin and broadcast handle.
 	inner: Arc<SendCell<Inner>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct RawCounters {
+	pub used: u64,
+	pub pinned: i64,
+	pub pins: i64,
+	pub floating: i64,
+	pub fill_held: i64,
+	pub recorded: u64,
+	pub access_sum: u64,
+	pub access_count: u64,
 }
 
 impl Default for Pool {
@@ -353,8 +371,23 @@ impl Pool {
 		self.inner.used.load(Ordering::Relaxed)
 	}
 
+	#[cfg(test)]
+	pub(super) fn raw_counters(&self) -> RawCounters {
+		RawCounters {
+			used: self.inner.used.load(Ordering::Relaxed),
+			pinned: self.inner.pinned.load(Ordering::Relaxed),
+			pins: self.inner.pins.load(Ordering::Relaxed),
+			floating: self.inner.floating.load(Ordering::Relaxed),
+			fill_held: self.inner.fill_held.load(Ordering::Relaxed),
+			recorded: self.inner.recorded.load(Ordering::Relaxed),
+			access_sum: self.inner.access_sum.load(Ordering::Relaxed),
+			access_count: self.inner.access_count.load(Ordering::Relaxed),
+		}
+	}
+
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
-	/// track's fixed edge costs, finished non-reflyable edges, unread reflyable windows,
+	/// track's fixed edge costs, finished non-reflyable edges, the unread windows
+	/// of reflyable edges and of those a paced writer grows,
 	/// spare encoders, floors while they are protected, and
 	/// consumer [`Pin`]s.
 	pub fn pinned(&self) -> u64 {
@@ -870,7 +903,10 @@ impl Pool {
 
 	/// Encode the current clock tick and an access-priority tie breaker.
 	fn stamp(&self, boost: u64) -> u64 {
-		self.now().saturating_mul(1 << ACCESS_SHIFT).saturating_add(boost)
+		self.now()
+			.saturating_mul(1 << ACCESS_SHIFT)
+			.saturating_add(boost)
+			.min(STAMP_MASK)
 	}
 
 	/// Mean last-access tick across the evictable population, or `None` when it is
@@ -878,10 +914,11 @@ impl Pool {
 	/// under concurrent updates; eviction only needs a rough frontier.
 	pub(super) fn average(&self) -> Option<u64> {
 		let count = self.inner.access_count.load(Ordering::Relaxed);
-		if count == 0 {
-			return None;
-		}
-		Some(self.inner.access_sum.load(Ordering::Relaxed) / count)
+		// A group removed between a racing access's stamp and its sum update briefly takes out
+		// more than it put in. The sum stays below 2^63 (see [`TICK_MS`]), so a wrapped one
+		// reads as negative: protect every group for that instant rather than none.
+		let sum = i64::try_from(self.inner.access_sum.load(Ordering::Relaxed)).unwrap_or(0);
+		sum.unsigned_abs().checked_div(count)
 	}
 
 	/// A group with last-access tick `ts` joined the evictable population.
@@ -897,7 +934,7 @@ impl Pool {
 	}
 
 	/// An evictable group's last-access tick moved from `old` to `new` (a FETCH hit).
-	pub(super) fn access_refresh(&self, old: u64, new: u64) {
+	fn access_refresh(&self, old: u64, new: u64) {
 		// A single wrapping add keeps the sum exact even under racing refreshes.
 		self.inner
 			.access_sum
@@ -1018,8 +1055,9 @@ const EDGE_SLACK: usize = 64;
 /// lowest priority first, as delivery ranks a track (its subscriber's priority, then its
 /// publisher's), and among equals the edge that moved longest ago, so the cost stays with
 /// the session causing it. Each edge first sheds the frames its readers took, then
-/// everything; the one being written keeps its newest frame. The default is unbounded and
-/// costs nothing.
+/// everything; the one being written keeps its newest frame. Where no handler refills a
+/// track, as for a local publisher's, a taken frame is gone for later readers too, so its
+/// session's edges nobody reads go before it. The default is unbounded and costs nothing.
 ///
 /// The session's floors bill here too: before shedding any live edge, a session past its
 /// limit gives up its floors' protection, leaving their groups to eviction.
@@ -1030,9 +1068,25 @@ pub(crate) struct Edges {
 	link: Link,
 }
 
-/// Where a live edge pays in its session's order: its track's rank, lowest first, then the
-/// session's count of edge moves when it last moved, oldest first.
-type EdgeKey = (i64, u64);
+/// Where a live edge pays in its session's order, lowest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeKey {
+	turn: Turn,
+	// The track's rank.
+	rank: i64,
+	// The session's count of edge moves when the edge last moved, so the oldest pays first.
+	seq: u64,
+}
+
+/// Which whole-edge pass of a reclaim sheds a live edge, the first one first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Turn {
+	/// No handler refills the track and nobody reads it: pays before the frames readers took
+	/// of such tracks, which nothing brings back for a later reader.
+	Unread,
+	/// Pays once no taken frame is left.
+	Owed,
+}
 
 struct EdgesInner {
 	limit: u64,
@@ -1050,7 +1104,7 @@ struct EdgesInner {
 	// The tracks whose readers took a frame their groups still hold, in the order their edges
 	// pay, each listed once until a reclaim visits it: what a reclaim's first pass sheds,
 	// without looking at an edge that has nothing taken. A track's entry moves with its
-	// rank and age, under this lock.
+	// rank and age, under this lock. The tracks a handler refills come first.
 	taken: Mutex<BTreeMap<TakenKey, Weak<Track>>>,
 	// Held through a reclaim, so one that finds no taken frame listed never sheds a whole
 	// edge while another is still shedding the taken frames it popped.
@@ -1063,13 +1117,13 @@ struct EdgesInner {
 	started: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// A track's place among its session's edges with taken frames: its [`EdgeKey`], then its
-/// account's id, which keeps two tracks at one key apart.
-type TakenKey = (EdgeKey, Id);
+/// A track's place among its session's edges with taken frames: whether nothing refills it,
+/// its rank and age as in its [`EdgeKey`], then its account's id, which keeps two tracks at one
+/// key apart.
+type TakenKey = (bool, i64, u64, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "sessions set it"))]
 	pub(crate) fn new(limit: Option<u64>) -> Self {
 		let budget = limit.map(|limit| {
 			Arc::new(EdgesInner {
@@ -1162,6 +1216,13 @@ impl Edges {
 			.map_or(0, |inner| inner.used.load(Ordering::Relaxed).max(0).unsigned_abs())
 	}
 
+	#[cfg(test)]
+	pub(super) fn raw_used(&self) -> i64 {
+		self.budget
+			.as_ref()
+			.map_or(0, |inner| inner.used.load(Ordering::Relaxed))
+	}
+
 	fn add(&self, n: u64) {
 		if let Some(inner) = &self.budget {
 			inner.used.fetch_add(n.cast_signed(), Ordering::Relaxed);
@@ -1181,12 +1242,19 @@ impl Edges {
 		used.checked_sub(inner.limit).filter(|excess| *excess > 0)
 	}
 
-	/// Pay the session's excess with its floors' protection, then its live edges in order,
-	/// lowest rank and oldest first, in two passes. The first sheds the frames readers took, which no reader is owed,
-	/// visiting only the edges a reader took one of since a reclaim last visited them. Only
-	/// once none is left does the second shed every frame of an edge (aborting a copy still
-	/// receiving one), which then leaves the order until it grows again. `writer`'s edge,
-	/// being written, instead sheds its older frames in its turn and stays queued.
+	/// Pay the session's excess with its floors' protection, then its live edges, each step
+	/// lowest rank and oldest first and only once the last left nothing to shed:
+	///
+	/// 1. The frames readers took of tracks a handler refills, which cost no reader for good.
+	/// 2. Every frame of the edges nobody reads on tracks nothing refills.
+	/// 3. The frames readers took of those tracks.
+	/// 4. Every frame of any edge.
+	///
+	/// A taken step visits only the edges a reader took a frame of since a reclaim last visited
+	/// them. A whole-edge step aborts a copy still receiving a frame, and the edge then leaves
+	/// the order until it grows again. `writer`'s edge, being written, instead sheds its older
+	/// frames in its turn and stays queued.
+	///
 	/// Takes track locks: call with none held.
 	fn reclaim(&self, writer: &Track) {
 		let Some(inner) = &self.budget else {
@@ -1198,13 +1266,26 @@ impl Edges {
 		let _reclaiming = inner.reclaiming.lock().unwrap_or_else(PoisonError::into_inner);
 		// Floors go first: giving up their protection costs no reader anything now.
 		self.release_floors();
+		self.shed_listed(inner, false);
+		// The writer pays in its turn, or after every queued edge when it has no entry.
+		let mut paid = self.shed_edges(inner, writer, Turn::Unread);
+		self.shed_listed(inner, true);
+		paid |= self.shed_edges(inner, writer, Turn::Owed);
+		if !paid {
+			writer.shed_own(self);
+		}
+	}
+
+	/// Shed the taken frames of the listed tracks while the session is past its budget, only
+	/// those a handler refills unless `all`.
+	fn shed_listed(&self, inner: &EdgesInner, all: bool) {
 		while self.excess().is_some() {
 			let track = {
 				let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
-				let Some((_, track)) = taken.pop_first() else {
+				let Some(first) = taken.first_entry().filter(|first| all || !first.key().0) else {
 					break;
 				};
-				let Some(track) = track.upgrade() else {
+				let Some(track) = first.remove().upgrade() else {
 					continue;
 				};
 				// Unlisted before the shed, so a frame a reader takes during it lists the
@@ -1215,7 +1296,11 @@ impl Edges {
 			};
 			track.shed_taken();
 		}
-		// The writer pays in its turn, or after every queued edge when it has no entry.
+	}
+
+	/// Shed the edges of `turn` in order while the session is past its budget, returning
+	/// whether `writer`'s was among them.
+	fn shed_edges(&self, inner: &EdgesInner, writer: &Track, turn: Turn) -> bool {
 		let mut paid = false;
 		// Each step resumes after the last key, so an entry is visited once. The pass covers
 		// only the edges that last moved before it started: one a publisher moves meanwhile
@@ -1230,18 +1315,33 @@ impl Edges {
 		if let Some(hook) = inner.started.lock().unwrap().take() {
 			hook();
 		}
-		let mut from = Bound::Unbounded;
+		let mut from = Bound::Included(EdgeKey {
+			turn,
+			rank: i64::MIN,
+			seq: 0,
+		});
 		while offers > 0
 			&& self.excess().is_some()
 			&& let Some((key, track, moves)) = self.next(from)
+			&& key.turn == turn
 		{
 			// Moved since the pass started, as has every later edge at its rank.
-			if key.1 >= start {
-				from = Bound::Included((key.0 + 1, 0));
+			if key.seq >= start {
+				from = Bound::Included(EdgeKey {
+					rank: key.rank + 1,
+					seq: 0,
+					..key
+				});
 				continue;
 			}
 			offers -= 1;
 			from = Bound::Excluded(key);
+			// Nothing tells the order as a handler or a reader of the group alone comes, so an
+			// edge is moved out of the unread ones here, once each time it is queued.
+			if turn == Turn::Unread && track.is_read(moves) {
+				self.queue_as(&track, Turn::Owed);
+				continue;
+			}
 			if std::ptr::eq(Arc::as_ptr(&track), writer) {
 				paid = true;
 				writer.shed_own(self);
@@ -1258,9 +1358,7 @@ impl Edges {
 			track.queued.store(false, Ordering::Relaxed);
 			state.shed_edge_all(moves);
 		}
-		if !paid {
-			writer.shed_own(self);
-		}
+		paid
 	}
 
 	/// List `track` as having taken frames to shed, or with `again`, move its entry to its
@@ -1273,16 +1371,16 @@ impl Edges {
 		};
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		let mut listed = track.listed.lock().unwrap_or_else(PoisonError::into_inner);
-		let at = track.id;
 		match (*listed, again) {
 			(Some(key), true) => {
-				taken.remove(&(key, at));
+				taken.remove(&key);
 			}
 			(None, false) => {}
 			_ => return,
 		}
-		let key = (track.rank(), track.seq.load(Ordering::Relaxed));
-		taken.insert((key, at), Arc::downgrade(track));
+		let EdgeKey { rank, seq, .. } = track.key();
+		let key = (!track.refill.any(), rank, seq, track.id);
+		taken.insert(key, Arc::downgrade(track));
 		*listed = Some(key);
 		track.taken.store(true, Ordering::SeqCst);
 		drop(listed);
@@ -1311,13 +1409,19 @@ impl Edges {
 	/// Queue `track`'s live edge at its rank and last move, replacing nothing: an entry it
 	/// left at another rank or move turns stale.
 	fn queue(&self, track: &Arc<Track>) {
+		self.queue_as(track, track.turn());
+	}
+
+	/// [`Self::queue`] in `turn`, which turns an entry in the other stale.
+	fn queue_as(&self, track: &Arc<Track>, turn: Turn) {
 		let Some(inner) = &self.budget else {
 			return;
 		};
 		let mut order = inner.order.lock().unwrap_or_else(PoisonError::into_inner);
 		// Read under the lock a move updates them under, so the two always match.
 		let moves = track.moves.load(Ordering::Relaxed);
-		let key = (track.rank(), track.seq.load(Ordering::Relaxed));
+		track.unread.store(turn == Turn::Unread, Ordering::Relaxed);
+		let key = track.key();
 		order.insert(key, (Arc::downgrade(track), moves));
 		// Each move or rank change leaves its track's earlier entry behind: drop those once
 		// they clearly outnumber the current ones, which costs a constant per change.
@@ -1359,7 +1463,7 @@ impl Edges {
 		}
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(key) = track.listed.lock().unwrap_or_else(PoisonError::into_inner).take() {
-			taken.remove(&(key, track.id));
+			taken.remove(&key);
 		}
 		track.taken.store(false, Ordering::SeqCst);
 	}
@@ -1389,6 +1493,11 @@ pub(super) struct Report {
 impl Report {
 	pub(super) fn update(&self, change: impl FnOnce(&mut Window)) {
 		self.footprint.update_window(&self.track, change);
+	}
+
+	/// Count the copy's unread window as pinned.
+	pub(super) fn open(&self) {
+		self.footprint.window.get_or_init(Default::default);
 	}
 
 	/// A reader took a frame the group still holds.
@@ -1451,6 +1560,9 @@ pub(super) struct Track {
 	// Gross bytes charged by this track's groups (payload plus overhead), never
 	// decremented here: the track swaps it out as it accrues debt.
 	written: AtomicU64,
+	// Advisory only: demoted bytes in the access mean and whether eviction reached flights.
+	cold: AtomicU64,
+	flight_pressure: AtomicBool,
 
 	// Earliest coarse tick when a frame write may run another expiry scan.
 	next_expiry: AtomicU64,
@@ -1499,6 +1611,11 @@ pub(super) struct Track {
 	// publisher's: the track's rank in `edges`, as delivery ranks it.
 	subscriber: AtomicI8,
 	publisher: AtomicI8,
+	// Whether any subscriber asks for the track, whatever its priority.
+	subscribed: AtomicBool,
+	// Whether the live edge's entry in its session's order is [`Turn::Unread`], changed only
+	// under the order's lock.
+	unread: AtomicBool,
 	// Whether the live edge has an entry in its session's order, so one that a reclaim shed
 	// queues again once it grows.
 	queued: AtomicBool,
@@ -1507,7 +1624,7 @@ pub(super) struct Track {
 	taken: AtomicBool,
 	// Where the session lists this track among its edges with taken frames, if it does.
 	// Changed only under that list's lock.
-	listed: Mutex<Option<EdgeKey>>,
+	listed: Mutex<Option<TakenKey>>,
 
 	// What this track's readers' records and tail ledgers bill, and the eviction debt the
 	// track could not pay itself, which those readers pay; see [`Reader`].
@@ -1521,9 +1638,31 @@ pub(super) struct Track {
 	// without the track lock.
 	spans: Mutex<track::Spans>,
 
-	// Whether a fill handler can refly part of a live group, kept by the track's fills: what
-	// the cache sheds of one is then a performance choice, which it makes more freely.
-	refly: Arc<AtomicBool>,
+	// What the track's fill handlers bring back once shed, kept by the track's fills.
+	refill: Arc<Refill>,
+
+	// The relays the track comes through, on a copy a session feeds.
+	pub(super) via: super::via::Slot,
+}
+
+/// What a track's fill handlers bring back once the cache sheds it, read without the track lock.
+#[derive(Default)]
+pub(super) struct Refill {
+	any: AtomicBool,
+	partial: AtomicBool,
+}
+
+impl Refill {
+	/// Record whether `any` handler serves the track's fills, and one of them `partial` groups.
+	pub(super) fn set(&self, any: bool, partial: bool) {
+		self.any.store(any, Ordering::Relaxed);
+		self.partial.store(partial, Ordering::Relaxed);
+	}
+
+	/// Whether a handler fetches a shed group again, as a relay's does from its upstream.
+	fn any(&self) -> bool {
+		self.any.load(Ordering::Relaxed)
+	}
 }
 
 /// What a track's readers bill for their records, and the debt they owe.
@@ -1630,7 +1769,6 @@ impl Track {
 	}
 
 	/// The source's greatest reported frame position, independent of cached writes.
-	#[cfg(feature = "async")]
 	pub(super) fn reported_largest(&self) -> Option<Position> {
 		self.largest.read().reported
 	}
@@ -1648,8 +1786,10 @@ impl Track {
 	}
 
 	/// The source reported `position` as its largest, its group ended there when `finished`.
-	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) {
+	/// Returns whether that raised [`Self::reported_largest`] to another group.
+	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) -> bool {
 		let mut largest = self.largest.lock();
+		let raised = largest.reported.is_none_or(|reported| position.group > reported.group);
 		largest.reported = largest.reported.max(Some(position));
 		if largest.position.is_none_or(|current| position > current) {
 			largest.advance(position);
@@ -1661,6 +1801,7 @@ impl Track {
 				largest.status = LargestGroup::Finished;
 			}
 		}
+		raised
 	}
 
 	/// End the largest stream once the track ends: no newer frame can follow.
@@ -1741,10 +1882,14 @@ impl Track {
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
+			subscribed: AtomicBool::new(false),
+			unread: AtomicBool::new(false),
 			queued: AtomicBool::new(false),
 			taken: AtomicBool::new(false),
 			listed: Mutex::default(),
 			written: AtomicU64::new(0),
+			cold: AtomicU64::new(0),
+			flight_pressure: AtomicBool::new(false),
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
 			state: None,
@@ -1757,7 +1902,8 @@ impl Track {
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 			spans: Mutex::default(),
-			refly: Arc::default(),
+			refill: Arc::default(),
+			via: Default::default(),
 		})
 	}
 
@@ -1787,15 +1933,32 @@ impl Track {
 		self.spans.try_lock().is_err()
 	}
 
-	/// The flag the track's fills keep [`Self::reflyable`] in.
-	pub(super) fn refly_flag(&self) -> Arc<AtomicBool> {
-		self.refly.clone()
+	/// What the track's fills keep up to date as their handlers come and go.
+	pub(super) fn refill(&self) -> Arc<Refill> {
+		self.refill.clone()
 	}
 
 	/// Whether a fill handler can refly part of a live group: an origin's own, or a relay's
-	/// over a wire that asks for part of one.
+	/// over a wire that asks for part of one. What the cache sheds of one is then a performance
+	/// choice, which it makes more freely.
 	pub(super) fn reflyable(&self) -> bool {
-		self.refly.load(Ordering::Relaxed)
+		self.refill.partial.load(Ordering::Relaxed)
+	}
+
+	/// Leave room for one unsettled batch of writes and the double debt a stale track
+	/// accrues. Cold history can pay first, unless recent payments had to skip it.
+	pub(super) fn flight_window(&self, window: u64) -> u64 {
+		let spare = self.pool.target().saturating_sub(self.pool.used());
+		if spare >= window || self.flight_pressure.load(Ordering::Relaxed) {
+			return window.min(spare);
+		}
+		let cold = self.cold.load(Ordering::Relaxed);
+		window.min(spare.saturating_add((cold / 2).saturating_sub(WRITE_CHARGE_THRESHOLD)))
+	}
+
+	/// A hint for read-ahead only. Eviction always judges the actual candidates again.
+	pub(super) fn flight_pressure(&self, reached: bool) {
+		self.flight_pressure.store(reached, Ordering::Relaxed);
 	}
 
 	/// The pool this track caches into.
@@ -1879,6 +2042,7 @@ impl Track {
 
 	/// The most urgent priority the track's subscribers ask with now, `None` with none.
 	pub(super) fn set_subscriber(self: &Arc<Self>, priority: Option<i8>) {
+		self.subscribed.store(priority.is_some(), Ordering::Relaxed);
 		self.rerank(&self.subscriber, priority.unwrap_or(i8::MIN));
 	}
 
@@ -1903,9 +2067,39 @@ impl Track {
 		i64::from(self.subscriber.load(Ordering::Relaxed)) * 256 + i64::from(self.publisher.load(Ordering::Relaxed))
 	}
 
+	/// The turn the live edge queues in, as far as the track tells: [`Self::is_read`] also
+	/// asks the edge itself.
+	fn turn(&self) -> Turn {
+		match self.refill.any() || self.subscribed.load(Ordering::Relaxed) {
+			true => Turn::Owed,
+			false => Turn::Unread,
+		}
+	}
+
+	/// Where the live edge sits in its session's order, in the turn it was last queued in.
+	fn key(&self) -> EdgeKey {
+		EdgeKey {
+			turn: match self.unread.load(Ordering::Relaxed) {
+				true => Turn::Unread,
+				false => Turn::Owed,
+			},
+			rank: self.rank(),
+			seq: self.seq.load(Ordering::Relaxed),
+		}
+	}
+
 	/// Whether the live edge still sits at `key` after its `moves`th move.
 	fn queued_at(&self, key: EdgeKey, moves: u64) -> bool {
-		self.edge_is(moves) && self.rank() == key.0
+		self.edge_is(moves) && self.key() == key
+	}
+
+	/// Whether a handler refills the track, or a reader follows it or holds the live edge its
+	/// `moves`th move queued. Takes the track lock: call with none held.
+	fn is_read(&self, moves: u64) -> bool {
+		self.turn() == Turn::Owed
+			|| self
+				.track()
+				.is_some_and(|state| state.read().edge_copies(moves).any(group::Handle::owed))
 	}
 
 	/// Pay the session's excess with this track's own live edge, being written: its older
@@ -2030,13 +2224,20 @@ impl Track {
 		}
 	}
 
-	/// Observe reader progress only for session budgets or reflyable windows.
+	/// Observe reader progress only for session budgets or reflyable windows: a writer that
+	/// turns out to pace asks for [`Self::watch`] then.
 	pub(super) fn report(self: &Arc<Self>, charge: &Charge, refly: bool) -> Option<Report> {
 		if refly {
 			charge.footprint.refly(self);
 		} else {
 			self.edges.budget.as_ref()?;
 		}
+		self.watch(charge)
+	}
+
+	/// Observe reader progress on `charge`'s copy, or `None` for one no account bills.
+	pub(super) fn watch(self: &Arc<Self>, charge: &Charge) -> Option<Report> {
+		charge.track.as_ref()?;
 		Some(Report {
 			track: self.clone(),
 			footprint: charge.footprint.clone(),
@@ -2053,7 +2254,6 @@ impl Track {
 			bytes: ENTRY_OVERHEAD,
 			access,
 			demoted: false,
-			counted: false,
 			footprint: Arc::new(Footprint {
 				content: AtomicU64::new(0),
 				fixed: AtomicU64::new(ENTRY_OVERHEAD),
@@ -2100,13 +2300,18 @@ impl Track {
 		*debt -= shifted;
 	}
 
+	/// Whether the pool has room for `bytes` more within its target; see [`Self::hold`].
+	pub(super) fn fits(&self, bytes: u64) -> bool {
+		self.pool.used().saturating_add(bytes) <= self.pool.target()
+	}
+
 	/// Bill `bytes` of a failed group's head while a hand-off holds it for a successor route.
 	///
 	/// Readers that stop polling can hold a hand-off indefinitely, so the head is billed
 	/// like cached content and bounded the same way: `None` when it would take the pool past
 	/// its target, and [`Pool::hold_head`] has the pool reclaim it like idle content.
 	pub(super) fn hold(self: &Arc<Self>, bytes: u64) -> Option<Bill> {
-		if self.pool.used().saturating_add(bytes) > self.pool.target() {
+		if !self.fits(bytes) {
 			return None;
 		}
 		self.pool.add(bytes);
@@ -2478,8 +2683,8 @@ pub(super) struct Window {
 /// edge, which its session's [`Edges`] bill and the [`Pool`] pins.
 ///
 /// Its content bills the session, and is pinned once its group finished: a live edge still
-/// growing sheds its front under pool debt, while a whole one is what a new reader starts
-/// from. Its fixed costs, the [`ENTRY_OVERHEAD`] and codec state, are always pinned; see
+/// growing sheds its front under pool debt, all but the [`Window`] its fastest reader has yet
+/// to take, while a whole one is what a new reader starts from. Its fixed costs, the [`ENTRY_OVERHEAD`] and codec state, are always pinned; see
 /// [`Part`] for what else counts where.
 ///
 /// Each count is one atomic holding its flags in its top bits (no group bills 2^57 bytes),
@@ -2592,6 +2797,8 @@ impl Footprint {
 	/// The group finished, so its content no longer grows.
 	fn finish(&self, track: &Track) {
 		self.flag_part(track, Part::Content, FINAL, true);
+		// Pinned whole now, so its unread window no longer counts apart.
+		self.update_window(track, |_| {});
 	}
 
 	/// A flight refills what this copy sheds, so its content is pinned only within the unread window.
@@ -2761,19 +2968,17 @@ pub(super) struct Charge {
 	// Bytes currently charged, including ENTRY_OVERHEAD, released on drop.
 	bytes: u64,
 	// The group's last-access stamp, shared with the handles that read it during a
-	// track scan. Only ever written here, under the group's state lock.
+	// track scan and the readers that advance it, neither under the group's state lock.
+	// Also says whether the group is a sample in the pool's access mean: it is in the
+	// evictable population and pressure does not always spare it (a consumer pin, or a floor
+	// its session's budget bounds), so old kept groups never drag the mean below every group
+	// pressure may take. An unbudgeted floor or a fill's hold stays sampled: each is spared
+	// only while it fits, and evicted against the mean like any other group past that. Only
+	// this charge changes that, through `&mut self`.
 	access: Arc<Access>,
 	// Whether the group entered the evictable population: demoted from the live edge, or
 	// inserted behind it.
 	demoted: bool,
-	// Whether `access` is currently a sample in the pool's access mean: the group is in the
-	// evictable population and pressure does not always spare it (a consumer pin, or a floor
-	// its session's budget bounds), so old kept groups never drag the mean below every group
-	// pressure may take. An unbudgeted floor or a fill's hold stays sampled: each is spared
-	// only while it fits, and evicted against the mean like any other group past that. A plain bool: it only changes through
-	// `&mut self` and is only read while updating the mean, which the owning state's lock
-	// already serializes.
-	counted: bool,
 	// Every byte the group bills, its extras' included, and whether they bill its session's
 	// live edges.
 	footprint: Arc<Footprint>,
@@ -2796,10 +3001,11 @@ pub(super) struct Charge {
 /// lock inside the other once per candidate.
 ///
 /// Atomic for a second reason on the write side: a kio write guard's release notifies
-/// every parked consumer, and a mere cache access must not wake anyone, so [`Charge`]
-/// stamps this through a shared guard.
+/// every parked consumer, and a mere cache access must not wake anyone. Readers record
+/// theirs here with no guard at all, on every frame they send.
 #[derive(Default)]
 pub(super) struct Access {
+	// The last access's tick and boost, and the [`COUNTED`] flag.
 	stamp: AtomicU64,
 	expires: AtomicU64,
 }
@@ -2814,12 +3020,15 @@ impl Access {
 
 	/// The stamp, tie-breaking bits included.
 	pub(super) fn get(&self) -> u64 {
-		self.stamp.load(Ordering::Relaxed)
+		self.stamp.load(Ordering::Relaxed) & STAMP_MASK
 	}
 
 	/// Clear the expiration timestamp until a cleanup pass observes this access.
-	pub(super) fn touch(&self) {
-		self.expires.store(u64::MAX, Ordering::Relaxed);
+	fn touch(&self) {
+		// Already clear for most frames: leave the line shared among readers.
+		if self.expires.load(Ordering::Relaxed) != u64::MAX {
+			self.expires.store(u64::MAX, Ordering::Relaxed);
+		}
 	}
 
 	/// The last access tick, assigning undated activity only during cleanup.
@@ -2837,16 +3046,62 @@ impl Access {
 		(tick != u64::MAX).then_some(tick)
 	}
 
-	/// Advance to `target` if it is newer, returning the previous stamp.
-	fn bump(&self, target: u64) -> u64 {
+	/// Record a cache read in `pool`, which the group's charge bills, without the group's lock.
+	pub(super) fn refresh(&self, pool: &Pool) {
+		self.advance(pool, READ_BOOST);
+	}
+
+	/// Restart the idle clock and advance the stamp to `pool`'s current tick with `boost`
+	/// priority, moving the group's sample in the access mean along. Returns the tick.
+	///
+	/// The boost breaks ties within one coarse tick: written content outranks
+	/// merely-inserted content, and explicitly read content outranks both, so a
+	/// same-tick access still reads as strictly newer than the population mean of
+	/// weaker accesses. Idempotent within a tick (monotone, never regressing).
+	fn advance(&self, pool: &Pool, boost: u64) -> u64 {
+		// Cleanup assigns the next supplied timestamp to this access.
+		self.touch();
+		let target = pool.stamp(boost);
 		// Most frames share a tick. Avoid a write to the stamp readers share.
-		let current = self.get();
-		if current >= target {
-			return current;
+		let mut current = self.stamp.load(Ordering::Relaxed);
+		while current & STAMP_MASK < target {
+			let counted = current & COUNTED;
+			match self
+				.stamp
+				.compare_exchange_weak(current, counted | target, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				// The swap saw whether the group was sampled and at what stamp, so exactly one
+				// access or transition accounts for each move.
+				Ok(_) => {
+					if counted != 0 {
+						pool.access_refresh(current & STAMP_MASK, target);
+					}
+					break;
+				}
+				Err(actual) => current = actual,
+			}
 		}
-		// `fetch_max` keeps the stamp monotone, and its prior value makes the
-		// paired mean update exact even for back-to-back accesses.
-		self.stamp.fetch_max(target, Ordering::Relaxed)
+		target >> ACCESS_SHIFT
+	}
+
+	/// Whether the group is a sample in the pool's access mean.
+	fn counted(&self) -> bool {
+		self.stamp.load(Ordering::Relaxed) & COUNTED != 0
+	}
+
+	/// Sample the group into `pool`'s access mean, at the stamp the flag was set over.
+	/// Transitions are serialized by the owning [`Charge`]; only accesses race them.
+	fn count(&self, pool: &Pool) {
+		let prior = self.stamp.fetch_or(COUNTED, Ordering::Relaxed);
+		debug_assert_eq!(prior & COUNTED, 0, "sampled twice");
+		pool.access_insert(prior & STAMP_MASK);
+	}
+
+	/// Take the sample back out, at the stamp the flag was cleared from.
+	fn uncount(&self, pool: &Pool) {
+		let prior = self.stamp.fetch_and(!COUNTED, Ordering::Relaxed);
+		debug_assert_ne!(prior & COUNTED, 0, "never sampled");
+		pool.access_remove(prior & STAMP_MASK);
 	}
 }
 
@@ -2868,6 +3123,9 @@ impl Charge {
 			if self.footprint.add(track, n) {
 				track.edge_grew();
 			}
+			if self.access.counted() {
+				track.cold.fetch_add(n, Ordering::Relaxed);
+			}
 			self.bytes += n;
 			self.content += n;
 		}
@@ -2883,6 +3141,9 @@ impl Charge {
 			self.footprint.sub(track, content);
 			self.footprint.sub_fixed(track, n - content);
 			self.content -= content;
+			if self.access.counted() {
+				track.cold.fetch_sub(n, Ordering::Relaxed);
+			}
 			self.bytes -= n;
 		}
 	}
@@ -2894,13 +3155,16 @@ impl Charge {
 
 	/// Move already-accounted payload to a shared content owner without recording a write.
 	pub(super) fn transfer(&mut self, bytes: u64) -> Extra {
-		if self.track.is_none() {
+		let Some(track) = &self.track else {
 			return Extra::default();
-		}
+		};
 		self.bytes = self
 			.bytes
 			.checked_sub(bytes)
 			.expect("transferred payload must already be charged");
+		if self.access.counted() {
+			track.cold.fetch_sub(bytes, Ordering::Relaxed);
+		}
 		// Still in the footprint, now through the extra.
 		self.content = self.content.saturating_sub(bytes);
 		Extra {
@@ -2928,6 +3192,7 @@ impl Charge {
 	}
 
 	/// Tick of the group's last cache access.
+	#[cfg(test)]
 	pub(super) fn accessed(&self) -> u64 {
 		self.access.get()
 	}
@@ -2952,12 +3217,17 @@ impl Charge {
 		let marks = self.marks();
 		let kept = marks & Mark::Pinned.bit() != 0 || (marks & Mark::Floor.bit() != 0 && track.edges.bounded());
 		let counted = self.demoted && !kept;
-		match (self.counted, counted) {
-			(false, true) => track.pool.access_insert(self.accessed()),
-			(true, false) => track.pool.access_remove(self.accessed()),
+		match (self.access.counted(), counted) {
+			(false, true) => {
+				track.cold.fetch_add(self.bytes, Ordering::Relaxed);
+				self.access.count(&track.pool);
+			}
+			(true, false) => {
+				track.cold.fetch_sub(self.bytes, Ordering::Relaxed);
+				self.access.uncount(&track.pool);
+			}
 			_ => {}
 		}
-		self.counted = counted;
 	}
 
 	/// Stop billing the session, as the group leaves the cache, without entering the
@@ -3078,24 +3348,11 @@ impl Charge {
 		self.touch(WRITE_BOOST)
 	}
 
-	/// Advance the last-access stamp to the current clock tick with `boost` priority.
-	///
-	/// The boost breaks ties within one coarse tick: written content outranks
-	/// merely-inserted content, and explicitly read content outranks both, so a
-	/// same-tick access still reads as strictly newer than the population mean of
-	/// weaker accesses. Idempotent within a tick (monotone, never regressing), so
-	/// repeated accesses remain idempotent without advancing the expiry clock.
-	/// Returns the tick it read, or `None` when the charge is detached.
+	/// Advance the last-access stamp to the current clock tick with `boost` priority, returning
+	/// the tick, or `None` when the charge is detached.
 	fn touch(&self, boost: u64) -> Option<u64> {
 		let track = self.track.as_ref()?;
-		// Cleanup assigns the next supplied timestamp to this access.
-		self.access.touch();
-		let target = track.pool.stamp(boost);
-		let prev = self.access.bump(target);
-		if target > prev && self.counted {
-			track.pool.access_refresh(prev, target);
-		}
-		Some(target >> ACCESS_SHIFT)
+		Some(self.access.advance(&track.pool, boost))
 	}
 
 	/// The track account this charge bills, unless it is detached.
@@ -3109,6 +3366,7 @@ impl Charge {
 		self.leave_edge();
 		// Out of the evictable population first, so clearing the marks samples nothing back.
 		self.demoted = false;
+		self.resample();
 		for mark in Mark::ALL {
 			self.mark(mark, false);
 		}

@@ -21,6 +21,8 @@ pub struct Config {
 	/// A connection is handled start to finish by one worker, which trades the
 	/// shared runtime's load balancing for no cross-thread traffic per packet.
 	/// Linux-only; every worker shares the relay's served identity and reloads.
+	/// `auto` means `shared` for a relay with no QUIC listener or with a QUIC-LB
+	/// server ID, which workers cannot serve.
 	#[usage(
 		long = "runtime-workers",
 		env = "MOQ_RUNTIME_WORKERS",
@@ -47,9 +49,9 @@ pub struct Config {
 	/// with `UDP_GRO`, `UDP_SEGMENT` send), userspace timers, and a local task
 	/// set; sessions get every configured version (native raw QUIC and browser
 	/// WebTransport alike), and everything else (HTTP, WebSocket, cluster
-	/// dials, stats) stays on the shared runtime. Requires `runtime-workers` and
-	/// Linux 6.12+ on a 64-bit CPU io-uring has bindings for, and refuses to
-	/// start anywhere it cannot deliver.
+	/// dials, stats) stays on the shared runtime. Requires `listen`,
+	/// `runtime-workers`, and Linux 6.12+ on a 64-bit CPU io-uring has bindings
+	/// for, and refuses to start anywhere it cannot deliver.
 	#[usage(
 		long = "runtime-io-uring",
 		env = "MOQ_RUNTIME_IO_URING",
@@ -65,7 +67,9 @@ pub enum Workers {
 	/// One UDP receive thread and a shared worker pool for connections.
 	#[default]
 	Shared,
-	/// One worker per core this process may use.
+	/// One worker per core this process may use, up to 256.
+	/// A [`Relay`](crate::Relay) without QUIC, or with a QUIC-LB server ID, uses
+	/// [`Shared`](Self::Shared) instead.
 	Auto,
 	/// This many workers.
 	Count(NonZeroU16),
@@ -150,6 +154,7 @@ mod tests {
 	fn workers_spellings() {
 		let parse = |body: &str| toml::from_str::<Config>(body).map(|config| config.workers);
 		assert_eq!(parse("").unwrap(), Workers::Shared);
+		assert_eq!(Config::default().workers, Workers::Shared);
 		assert_eq!(parse("workers = \"shared\"").unwrap(), Workers::Shared);
 		assert_eq!(parse("workers = \"auto\"").unwrap(), Workers::Auto);
 		assert_eq!(

@@ -201,6 +201,130 @@ async fn read_back(version: Version, during_tail: bool) {
 	drop((broadcast, upstream, publisher, relay, written, first, datagrams));
 }
 
+/// A reader asking a relay's finished copy for history its cache expired gets an error, not a
+/// clean end, once the upstream session closes with that history still on its way: nobody told
+/// it those groups are gone. So does one reading through a relay downstream, whose own session
+/// stays up.
+#[kio::test]
+async fn a_finished_copy_whose_session_dies_fails_the_reader_it_owes_history() {
+	for (downstream, ordered) in [(false, false), (false, true), (true, false), (true, true)] {
+		let mut config = origin::Config::new(std::num::NonZeroU64::new(1).unwrap());
+		config.proxy = true;
+		config.pool = moq_net::cache::Pool::unbounded();
+		let (publisher, driver) = origin::Producer::new(config);
+		support::harness::spawn(driver);
+		let broadcast = publisher.route("bcast", origin::RouteOptions::hidden()).unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track(
+				"video",
+				track::Info::default()
+					.with_timescale(moq_net::Timescale::SECOND)
+					.with_max_age(None),
+			)
+			.unwrap();
+		broadcast.announce().unwrap();
+
+		let mut config = origin::Config::new(std::num::NonZeroU64::new(2).unwrap());
+		config.proxy = true;
+		let (relay, driver) = origin::Producer::new(config);
+		support::harness::spawn(driver);
+		let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+		options.server_publish = Some(publisher.consume());
+		options.client_subscribe = Some(relay.clone());
+		let support::harness::MockPair {
+			client: _client,
+			server,
+			client_transport: _client_transport,
+			server_transport,
+			..
+		} = connect_mock(options).await;
+		let history = |origin: &origin::Producer| {
+			let mut followed = origin.consume().follow("bcast", None).unwrap();
+			async move {
+				let remote = followed.available().await.unwrap().unwrap();
+				remote
+					.track("video")
+					.unwrap()
+					.subscribe(Subscription::default().with_ranges([track::Range::ALL]))
+					.await
+					.unwrap()
+			}
+		};
+
+		// The track finishes with its reader handed every group, which the copy then expires.
+		let mut first = history(&relay).await;
+		support::harness::subscribed(&track).await;
+		let written: Vec<_> = (0..20)
+			.map(|start| {
+				let time = Timestamp::new(start, moq_net::Timescale::SECOND).unwrap();
+				let group = track.append_group(Frame::new(time, &b"x"[..])).unwrap();
+				group.finish().unwrap()
+			})
+			.collect();
+		let _ended = track.finish().unwrap();
+		for _ in 0..written.len() {
+			kio::clock::timeout(TIMEOUT, first.recv_group())
+				.await
+				.expect("group timeout")
+				.unwrap()
+				.expect("a group");
+		}
+		let end = kio::clock::timeout(TIMEOUT, first.recv_group())
+			.await
+			.expect("end timeout");
+		assert!(matches!(end, Ok(None)), "the copy finished");
+		kio::clock::sleep(moq_net::cache::DEFAULT_EXPIRY * 2 + Duration::from_secs(2)).await;
+
+		// The relay asks upstream again, whose group streams are held back as the session closes.
+		server_transport.hold_unis();
+		let mut edge = None;
+		if downstream {
+			let mut config = origin::Config::new(std::num::NonZeroU64::new(3).unwrap());
+			config.proxy = true;
+			let (origin, driver) = origin::Producer::new(config);
+			support::harness::spawn(driver);
+			let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+			options.server_publish = Some(relay.consume());
+			options.client_subscribe = Some(origin.clone());
+			edge = Some((connect_mock(options).await, origin));
+		}
+		let second = history(edge.as_ref().map_or(&relay, |(_, origin)| origin)).await;
+		let read = kio::clock::sim::spawn(async move {
+			let mut read = 0;
+			if ordered {
+				let mut second = second.ordered();
+				loop {
+					match second.next_group().await {
+						Ok(Some(_)) => read += 1,
+						end => return (read, end.map(|_| ())),
+					}
+				}
+			}
+			let mut second = second;
+			loop {
+				match second.recv_group().await {
+					Ok(Some(_)) => read += 1,
+					end => return (read, end.map(|_| ())),
+				}
+			}
+		});
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert!(server_transport.held_unis() > 0, "the history is on its way");
+		let _ = kio::clock::timeout(TIMEOUT, server.close())
+			.await
+			.expect("close timeout");
+		let (read, end) = kio::clock::timeout(TIMEOUT, read)
+			.await
+			.expect("the read ends")
+			.unwrap();
+		let case = format!("downstream {downstream}, ordered {ordered}");
+		assert!(read < written.len(), "{case}: read {read}");
+		assert!(end.is_err(), "{case}: a clean end after {read} groups");
+		drop((broadcast, publisher, relay, edge, first));
+	}
+}
+
 /// A lite-07 copy whose publisher finished the track asks upstream for a reader's time start
 /// it cannot place among the groups it holds, as a live copy does, rather than settle it as
 /// though nothing could arrive: here the group containing the time was received and then
@@ -310,11 +434,7 @@ async fn place_time(ask: Ask) {
 
 	// A live reader keeps the copy up without asking for history, which would fill the evicted
 	// groups back in. The copy expires all but the newest group.
-	let mut first = history(track::Range::from(track::Start::Live {
-		min: Some(Duration::ZERO),
-		max: None,
-	}))
-	.await;
+	let mut first = history(track::Range::from(track::Start::Live { min: None, max: None })).await;
 	support::harness::subscribed(&track).await;
 	let mut written: Vec<_> = (0..5).map(|n| write(n * 5)).collect();
 	for _ in 0..5 {

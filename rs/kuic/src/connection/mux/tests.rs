@@ -168,6 +168,8 @@ fn credit_returns_for_unread_and_stopped_streams() {
 	assert!(pair.server.is_established());
 }
 
+/// Bidirectional streams start with the smaller window they are given, and a waiting read brings
+/// the rest
 /// A reader between polls is about to read what arrived meanwhile, so a full connection window
 /// never evicts its stream ([#13449](https://github.com/moq-dev/moq/issues/13449)).
 #[test]
@@ -214,6 +216,33 @@ fn a_stream_window_as_large_as_the_connections_never_evicts() {
 	}
 	assert_eq!(pair.server.streams.credit_stats().evicted, 0);
 	assert!(read > 3 * WINDOW);
+}
+
+#[test]
+fn bidirectional_streams_start_with_their_initial_window() {
+	for &version in Version::ALL {
+		let mut cfg = config(version);
+		cfg.limits.stream_receive_window = NonZeroU64::new(4000);
+		cfg.limits.initial_bidi_window = NonZeroU64::new(500);
+		let mut pair = Pair::new(cfg);
+		let msg = [1u8; 8000];
+
+		let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		assert_eq!(pair.client.send_stream(id).write(&mut &msg[..]).unwrap(), 4000);
+
+		let id = pair.client.streams().open(Dir::Bi, send::Options::default()).unwrap();
+		assert_eq!(pair.client.send_stream(id).write(&mut &msg[..]).unwrap(), 500);
+		pair.drive();
+		assert!(pair.client.send_stream(id).try_write(&mut &msg[..]).is_pending());
+		assert_eq!(read_all(&mut pair.server, id).0.len(), 500);
+		assert!(read_all(&mut pair.server, id).0.is_empty());
+		pair.drive();
+		assert_eq!(
+			pair.client.send_stream(id).write(&mut &msg[..]).unwrap(),
+			4000,
+			"{version:?}"
+		);
+	}
 }
 
 #[test]
@@ -309,6 +338,37 @@ fn rejects_prohibited_frames() {
 					&& close.frame_type == Some(expected_ty)
 		);
 		assert!(server.is_drained());
+	}
+}
+
+/// RFC 9000 section 19.13: the peer can only be blocked on a stream it may send on
+#[test]
+fn stream_data_blocked_names_a_stream_the_peer_sends_on() {
+	let mut limited = config(Version::QMux02);
+	limited.limits.max_streams = std::num::NonZeroU64::new(4);
+	for (initiator, dir, index, expected) in [
+		(Side::Server, Dir::Uni, 0, Some(TransportErrorCode::STREAM_STATE_ERROR)),
+		(Side::Server, Dir::Bi, 0, None),
+		(Side::Server, Dir::Bi, 1, Some(TransportErrorCode::STREAM_STATE_ERROR)),
+		(Side::Client, Dir::Uni, 3, None),
+		(Side::Client, Dir::Uni, 4, Some(TransportErrorCode::STREAM_LIMIT_ERROR)),
+		(Side::Client, Dir::Bi, 3, None),
+		(Side::Client, Dir::Bi, 4, Some(TransportErrorCode::STREAM_LIMIT_ERROR)),
+	] {
+		let mut pair = Pair::new(limited.clone());
+		pair.server.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		pair.server.streams().open(Dir::Bi, send::Options::default()).unwrap();
+
+		let id = StreamId::new(initiator, dir, index);
+		let mut frame = Vec::new();
+		frame.write_var(0x15);
+		frame.write(id);
+		frame.write_var(0);
+		pair.server.handle_record(frame.into(), pair.now);
+		match expected {
+			Some(code) => assert_eq!(transport_error(&mut pair.server).code, code, "{id:?}"),
+			None => assert!(!pair.server.is_closed(), "{id:?}"),
+		}
 	}
 }
 
@@ -878,7 +938,7 @@ fn a_handled_deadline_moves_later_or_closes() {
 	let ms = Duration::from_millis;
 	let start = Instant::now();
 	let mut timer = Timer::new(None, None, start);
-	timer.established(Some(ms(30_000)), Some(ms(1_000)), true, start);
+	timer.established(Some(ms(30_000)), Some(ms(30_000)), Some(ms(1_000)), true, start);
 	timer.set_backpressured(true);
 
 	let mut sent = false;
@@ -1063,6 +1123,67 @@ fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
 		u128::from(pings) <= ms(10_000).as_nanos() / min_gap.as_nanos(),
 		"{pings} pings in 10 s"
 	);
+}
+
+/// A peer advertising a shorter idle timeout is probed sooner but doesn't turn stale sooner: that
+/// follows our own idle timeout or PING interval
+#[test]
+fn a_short_peer_idle_timeout_doesnt_decide_staleness() {
+	let ms = Duration::from_millis;
+	for (idle, ping_interval, stale_after) in [
+		(Some(ms(30_000)), None, None),
+		(None, None, None),
+		(Some(ms(30_000)), Some(ms(10_000)), None),
+		(Some(ms(30_000)), Some(ms(1_000)), Some(ms(2_000))),
+	] {
+		let mut ours = Config {
+			idle_timeout: idle,
+			rtt_interval: None,
+			..config(Version::QMux02)
+		};
+		ours.limits.ping_interval = ping_interval;
+		let short = Config {
+			idle_timeout: Some(ms(5_000)),
+			..ours.clone()
+		};
+		let mut pair = Pair::with(short, ours);
+		pair.drive();
+
+		// The client goes silent, so only the 5 s it advertised closes the session.
+		let (silent, before) = (pair.now, pair.server.next_ping);
+		let mut stale = None;
+		while !pair.server.is_closed() {
+			pair.advance(ms(50));
+			while pair.server.transmit(pair.now).is_some() {}
+			if pair.server.is_stale() {
+				stale.get_or_insert(pair.now - silent);
+			}
+			assert!(pair.now - silent <= ms(7_000), "still open past the idle timeout");
+		}
+		assert_eq!(stale, stale_after, "idle {idle:?}, ping {ping_interval:?}");
+		assert!(pair.server.next_ping > before, "never probed");
+	}
+}
+
+/// Without an idle timeout of our own, a peer advertising a long one can't put our probes off past
+/// the stale deadline, so an idle peer that answers stays live
+#[test]
+fn a_long_peer_idle_timeout_doesnt_put_off_probes() {
+	let ours = Config {
+		idle_timeout: None,
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let long = Config {
+		idle_timeout: Some(Duration::from_secs(600)),
+		..ours.clone()
+	};
+	let mut pair = Pair::with(long, ours);
+	for _ in 0..200 {
+		pair.advance(Duration::from_secs(1));
+		pair.drive();
+		assert!(!pair.server.is_stale() && !pair.client.is_stale());
+	}
 }
 
 /// With neither side's idle timeout, and no configured interval or RTT probe, a quiet session
@@ -1386,4 +1507,60 @@ fn late_writer_reclaims_idle_grant() {
 	c.handle_timeout(expiry);
 	assert_eq!(writer.wakes(), 1);
 	assert_eq!(c.send_stream(late).write(&mut &bytes[..]).unwrap(), bytes.len());
+}
+
+/// Opens wait on this end's own `max_streams` while the transport has not taken the end of the
+/// streams before them, however many the peer allows, and so does the peer's next slot.
+#[test]
+fn unflushed_ends_hold_slots() {
+	for &version in Version::ALL {
+		let mut server = config(version);
+		server.limits.max_streams = NonZeroU64::new(1 << 20);
+		let mut client = config(version);
+		client.limits.max_streams = NonZeroU64::new(8);
+		let mut pair = Pair::with(client, server);
+
+		let open = Counter::new();
+		let mut opened = 0;
+		while let Poll::Ready(id) = pair
+			.client
+			.streams()
+			.poll_open(&open, Dir::Bi, send::Options::default())
+		{
+			let id = id.unwrap();
+			pair.client.send_stream(id).reset(VarInt::from_u32(1)).unwrap();
+			pair.client.send_stream(id).release();
+			pair.client.recv_stream(id).stop(VarInt::from_u32(1)).unwrap();
+			opened += 1;
+			assert!(opened <= 8, "{version:?}");
+		}
+		assert_eq!(opened, 8, "{version:?}");
+
+		// Handed out, but not taken yet
+		let mut records = Vec::new();
+		while let Some(record) = pair.client.take(pair.now) {
+			records.push(record);
+		}
+		for index in 0..8 {
+			let id = StreamId::new(Side::Client, Dir::Bi, index);
+			for record in std::mem::take(&mut records) {
+				pair.server.handle_record(record, pair.now);
+			}
+			assert_eq!(pair.server.streams().accept(Dir::Bi), Some(id));
+			pair.server.send_stream(id).reset(VarInt::from_u32(1)).unwrap();
+			pair.server.send_stream(id).release();
+		}
+		while let Some(record) = pair.server.transmit(pair.now) {
+			pair.client.handle_record(record, pair.now);
+		}
+		assert_eq!(open.wakes(), 0, "{version:?}: not taken yet");
+		assert_eq!(pair.client.streams().open(Dir::Bi, send::Options::default()), None);
+
+		while !pair.client.unconfirmed.is_empty() {
+			pair.client.transmitted();
+		}
+		assert_eq!(open.wakes(), 1, "{version:?}: taken");
+		assert!(pair.client.streams().open(Dir::Bi, send::Options::default()).is_some());
+		assert!(pair.client.error().is_none(), "{version:?}");
+	}
 }

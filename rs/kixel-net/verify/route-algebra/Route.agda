@@ -15,7 +15,8 @@
 -- A route at node i is what i would offer: its path names i first, then i's next
 -- hop, and so on to the forwarding node it leads to. `extra` carries, beside each
 -- link, the session the nearer node holds it on. The link from i to j carries what i and j hold about it and what i
--- knows: closed sessions (floors) and nodes named draining.
+-- knows: closed sessions (floors) and nodes named draining, of which the router names
+-- none.
 --------------------------------------------------------------------------------
 
 open import Data.Bool.Base using (Bool; true; false; _∨_; _∧_; not; if_then_else_)

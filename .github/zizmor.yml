@@ -16,3 +16,4 @@ rules:
     ignore:
       - nightly.yml
       - release-shared-ffi.yml
+      - weekly.yml

@@ -43,30 +43,6 @@ fn leading_ones_spec_examples() {
 	}
 }
 
-#[test]
-fn leading_ones_boundaries_round_trip() {
-	let cases = [
-		((1u64 << 7) - 1, 1usize),
-		(1u64 << 7, 2usize),
-		((1u64 << 14) - 1, 2usize),
-		(1u64 << 14, 3usize),
-		((1u64 << 56) - 1, 8usize),
-		(1u64 << 56, 9usize),
-	];
-
-	for (value, expected_len) in cases {
-		let encoded = encode(value, LEADING_ONES).unwrap();
-		assert_eq!(
-			encoded.len(),
-			expected_len,
-			"unexpected encoded length for value {value}"
-		);
-
-		let (decoded, _) = read(&encoded, LEADING_ONES).expect("leading-ones decode should succeed");
-		assert_eq!(decoded, value, "round-trip mismatch for value {value}");
-	}
-}
-
 /// Every length class of both forms survives a round trip, including the boundaries
 /// of each class.
 #[test]
@@ -107,57 +83,25 @@ fn quic_refuses_past_62_bits() {
 	}
 }
 
+/// Zigzag keeps small magnitudes small, and covers the whole i64 range; only the QUIC form
+/// bounds what goes on the wire.
 #[test]
-fn zigzag_roundtrip_small() {
-	for n in [-3i64, -2, -1, 0, 1, 2, 3, 100, -100] {
-		assert_eq!(unzigzag(zigzag(n)), n, "roundtrip failed for {}", n);
-	}
-}
-
-#[test]
-fn zigzag_small_values_compact() {
-	// First few values should fit in 1 byte (varint range 0..=63 = top-2-bits tag 00).
+fn zigzag_round_trips() {
 	assert_eq!([0, -1, 1, -2, 2].map(zigzag), [0, 1, 2, 3, 4]);
-}
-
-/// Zigzag covers the whole i64 range; only the QUIC form bounds what goes on the wire.
-#[test]
-fn zigzag_roundtrip_boundary() {
-	let mid = (1i64 << 30) + 17;
-
-	for n in [i64::MAX, i64::MIN, (1i64 << 61) - 1, -(1i64 << 61), mid, -mid] {
-		assert_eq!(unzigzag(zigzag(n)), n);
-	}
-
 	assert_eq!(zigzag(i64::MIN), u64::MAX);
-	assert!(zigzag(1i64 << 61) > MAX_QUIC);
 	assert_eq!(zigzag(-(1i64 << 61)), MAX_QUIC);
-}
+	assert!(zigzag(1i64 << 61) > MAX_QUIC);
 
-#[test]
-fn zigzag_quic_varint_roundtrip() {
-	// Encode a zigzag value through the QUIC varint wire format.
-	for n in [-5000i64, 0, 100, -1, 1_000_000, -1_000_000] {
-		let bytes = encode(zigzag(n), Form::Quic).unwrap();
-		let (decoded, _) = read(&bytes, Form::Quic).unwrap();
-		assert_eq!(unzigzag(decoded), n);
+	for bits in 0..64 {
+		for n in [(1u64 << bits) as i64, (1u64 << bits).wrapping_sub(1) as i64] {
+			for n in [n, n.wrapping_neg()] {
+				assert_eq!(unzigzag(zigzag(n)), n);
+				if let Ok(encoded) = encode(zigzag(n), Form::Quic) {
+					assert_eq!(unzigzag(read(&encoded, Form::Quic).unwrap().0), n);
+				}
+			}
+		}
 	}
-}
-
-#[test]
-fn accepts_7_byte_varint() {
-	// Value 0x1234_5678_9ABC encoded as 7-byte leading-ones (1111110x | hi, +6 bytes).
-	let value: u64 = 0x1234_5678_9ABC;
-	let mut bytes = Vec::new();
-	// Prefix byte: 1111110_0 + (value >> 48) bit. Top 1 bit of 49 = bit 48.
-	// value fits in 49 bits, so the 0x01 LSB of prefix encodes bit 48 of value.
-	let hi_bit = ((value >> 48) & 0x01) as u8;
-	bytes.push(0xFC | hi_bit);
-	for shift in (0..48).step_by(8).rev() {
-		bytes.push(((value >> shift) & 0xFF) as u8);
-	}
-	let (decoded, _) = read(&bytes, LEADING_ONES).unwrap();
-	assert_eq!(decoded, value);
 }
 
 fn lite(value: u64, version: lite::Version) -> Vec<u8> {
@@ -197,11 +141,15 @@ fn lite07_uses_leading_ones() {
 	}
 }
 
-/// The 7-byte `1111110x` form is valid on lite-07, as on draft-18+.
+/// The 7-byte `1111110x` form is valid, its lowest prefix bit the value's highest.
 #[test]
-fn lite07_accepts_7_byte_varint() {
-	let wire = [0xFD, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD];
-	assert_eq!(read(&wire, lite::Version::Lite07.into()).unwrap().0, 0x1_2345_6789_ABCD);
+fn accepts_7_byte_varint() {
+	for (wire, value) in [
+		([0xFC, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC], 0x1234_5678_9ABC),
+		([0xFD, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD], 0x1_2345_6789_ABCD),
+	] {
+		assert_eq!(read(&wire, LEADING_ONES).unwrap(), (value, &[][..]));
+	}
 }
 
 /// The Buf-based helpers other crates use read and write the same bytes, even when

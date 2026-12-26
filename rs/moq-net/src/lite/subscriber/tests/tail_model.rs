@@ -7,7 +7,7 @@
 //! stream, as the driver that owns it does.
 use super::accounting::Incoming;
 use super::*;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -87,7 +87,7 @@ impl TailRun {
 						}
 						Slice => {
 							if let Some(entry) = subscriber.subscribes.lock().get_mut(&0) {
-								entry.capped.insert(0);
+								entry.capped.insert(0, None);
 							}
 							incoming.end(None);
 						}
@@ -183,7 +183,7 @@ impl TailRun {
 			let answered = verdict.is_some() || (header && end == 1);
 			assert_eq!(tail.read().covers(0..end), answered, "{:?}", self.events);
 			assert_eq!(
-				settle.poll(waiter, |t| t.answered(0..end)).is_ready(),
+				settle.poll(waiter, |t, now| t.answered(0..end, now)).is_ready(),
 				answered && !self.stalled
 			);
 		}
@@ -239,7 +239,7 @@ impl Explore for TailRun {
 #[cfg_attr(miri, ignore = "replays subscription histories")]
 fn skips_and_teardown_release_their_writers() {
 	use Event::*;
-	let search = || kla::checker(TailRun::default());
+	let search = || klaw::checker(TailRun::default());
 	search().check().unwrap();
 	for trace in [
 		&[Header, Slice, Skip][..],

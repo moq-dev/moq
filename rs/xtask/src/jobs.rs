@@ -1,28 +1,40 @@
 use crate::run;
 use anyhow::{Context, Result, ensure};
-use std::{
-	env, fs,
-	path::Path,
-	process::{Command, Stdio},
-	sync::Mutex,
-	thread,
-};
+use std::{env, fs, process::Command, sync::Mutex, thread};
 
-#[derive(clap::Subcommand)]
+#[derive(usage_rs::Subcommands)]
 pub(crate) enum Pool {
 	Check,
-	StandaloneLocks {
-		#[arg(long)]
-		check: bool,
-	},
 	Test {
-		#[arg(allow_hyphen_values = true)]
-		changed: String,
-	},
-	Lint {
-		#[arg(allow_hyphen_values = true)]
+		#[usage(trailing_var_arg, allow_hyphen_values)]
 		args: Vec<String>,
 	},
+	Lint {
+		#[usage(trailing_var_arg, allow_hyphen_values)]
+		args: Vec<String>,
+	},
+}
+
+#[derive(usage_rs::Args)]
+pub(crate) struct Args {
+	#[usage(subcommand)]
+	pub(crate) pool: Pool,
+}
+
+impl Args {
+	pub(crate) fn run(self) -> Result<()> {
+		self.pool.run()
+	}
+}
+
+/// What sh/gh/tooling-tests.py prints for these arguments.
+fn tooling_tests<'a>(args: impl Iterator<Item = &'a str>) -> Result<String> {
+	let output = Command::new("python3")
+		.arg("sh/gh/tooling-tests.py")
+		.args(args)
+		.output()?;
+	ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	Ok(String::from_utf8(output.stdout)?)
 }
 
 impl Pool {
@@ -31,16 +43,26 @@ impl Pool {
 		let mut jobs = Vec::new();
 		match self {
 			Self::Check | Self::Test { .. } => {
-				let test = matches!(self, Self::Test { .. });
-				let list = fs::read_to_string(if test { "sh/gh/test.txt" } else { "sh/gh/check.txt" })?;
+				let list = match &self {
+					Self::Test { args } => {
+						ensure!(
+							matches!(args.len(), 1 | 2),
+							"jobs test takes a changed-file list or --all, then an optional group"
+						);
+						tooling_tests(["--list"].into_iter().chain(args[1..].iter().map(String::as_str)))?
+					}
+					_ => fs::read_to_string("sh/gh/check.txt")?,
+				};
 				let mut lines: Vec<_> = list.lines().collect();
-				if let Self::Test { changed } = self {
-					limit = env::var("CHECK_TOOLING_JOBS")
-						.ok()
-						.filter(|s| !s.is_empty())
-						.unwrap_or_else(|| "8".into())
-						.parse()
-						.context("CHECK_TOOLING_JOBS must be a positive integer")?;
+				if let Self::Test { args } = &self {
+					limit = if let Some(value) = env::var("CHECK_TOOLING_JOBS").ok().filter(|s| !s.is_empty()) {
+						value.parse().context("CHECK_TOOLING_JOBS must be a positive integer")?
+					} else {
+						thread::available_parallelism()
+							.context("could not determine available parallelism")?
+							.get()
+							.min(16)
+					};
 					ensure!(limit > 0, "CHECK_TOOLING_JOBS must be a positive integer");
 					let files = lines
 						.iter()
@@ -48,19 +70,8 @@ impl Pool {
 						.filter(|word| word.contains(".test."))
 						.map(|word| word.trim_start_matches("./"))
 						.collect::<Vec<_>>();
-					let selected = Command::new("python3")
-						.arg("sh/gh/tooling-tests.py")
-						.arg(changed)
-						.args(&files)
-						.output()?;
-					ensure!(
-						selected.status.success(),
-						"{}",
-						String::from_utf8_lossy(&selected.stderr)
-					);
-					let picked = std::str::from_utf8(&selected.stdout)?
-						.lines()
-						.collect::<std::collections::HashSet<_>>();
+					let selected = tooling_tests([args[0].as_str()].into_iter().chain(files.iter().copied()))?;
+					let picked = selected.lines().collect::<std::collections::HashSet<_>>();
 					eprintln!("gh test: running {} of {} test files", picked.len(), files.len());
 					lines.retain(|line| {
 						line.split_whitespace()
@@ -75,65 +86,86 @@ impl Pool {
 					let mut words = line.split_whitespace();
 					let mut command = Command::new(words.next().context("empty job")?);
 					command.args(words);
-					// Keep the fixture's startup deadline independent of Cargo target lock waits.
-					if line == "python3 bench/relay.test.py" {
-						command.env("BENCH_XTASK", env::current_exe()?);
-					}
 					jobs.push(command);
 				}
 			}
-			Self::StandaloneLocks { check } => {
-				let files = Command::new("git").args(["ls-files", "-z", "**/Cargo.lock"]).output()?;
-				ensure!(files.status.success(), "{}", String::from_utf8_lossy(&files.stderr));
-				// Standalone dependencies can be absent from the root workspace's cache.
-				// Let Cargo fetch them and retain existing pins when repairing the graph.
-				for lock in std::str::from_utf8(&files.stdout)?.split_terminator('\0') {
-					if lock == "Cargo.lock" {
-						continue;
-					}
-					let mut cargo = Command::new("cargo");
-					cargo.args(["metadata", "--format-version", "1"]);
-					if check {
-						cargo.arg("--locked");
-					}
-					cargo
-						.arg("--manifest-path")
-						.arg(Path::new(lock).with_file_name("Cargo.toml"));
-					cargo.stdout(Stdio::null());
-					jobs.push(cargo);
-				}
-			}
 			Self::Lint { args } => {
+				let strict = env::var_os("CI_STRICT").is_some_and(|value| !value.is_empty());
+				let changed = env::var_os("MOQ_CHANGED_FILES").map(|path| {
+					fs::read_to_string(path)
+						.expect("MOQ_CHANGED_FILES must name a readable path")
+						.lines()
+						.map(str::to_owned)
+						.collect::<Vec<_>>()
+				});
+				let touches = |patterns: &[&str]| {
+					changed.as_ref().is_none_or(|paths| {
+						paths.iter().any(|path| {
+							patterns.iter().any(|pattern| {
+								if matches!(*pattern, "Cargo.toml" | "Cargo.lock") {
+									path == *pattern || path.ends_with(&format!("/{pattern}"))
+								} else {
+									path == *pattern || path.starts_with(pattern)
+								}
+							})
+						})
+					})
+				};
 				let mut lint = |script: &str| {
 					let mut cmd = Command::new("bash");
 					cmd.args(["-euo", "pipefail", "-c", script, "lint"]).args(&args);
 					jobs.push(cmd);
 				};
 				lint("python3 sh/rs/stats-docs.py");
+				lint("python3 sh/protocol-registry.py");
 				lint(
 					r#"rc=0
 git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
 [[ $rc == 1 ]] || { echo 'Pass environment down or use test_env::Env' >&2; exit 1; }"#,
 				);
-				lint("cargo fmt --all --check");
-				lint("rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs");
-				if env::var_os("CI_STRICT").is_some_and(|value| !value.is_empty()) {
+				if strict || touches(&[".rustfmt.toml", "rust-toolchain.toml", "flake.lock"]) {
+					lint("cargo fmt --all --check");
+				} else if changed.is_some() {
+					lint("python3 sh/rs/rustfmt-changed.py");
+				} else {
+					lint("cargo fmt --all --check");
+				}
+				if strict || touches(&["fuzz/", ".rustfmt.toml", "rust-toolchain.toml", "flake.lock"]) {
+					lint("rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs");
+				}
+				if strict {
 					lint(r#"python3 sh/rs/c_char.py "$@""#);
 					lint(r#"RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@""#);
 				}
 				lint("cargo shear --deny-warnings");
 				lint("bash sh/rs/sort.sh --check");
-				lint(
-					"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate and just rs cargo-nix' >&2; exit 1; }",
-				);
-				lint(
-					"cp Cargo.lock fuzz/Cargo.lock && cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null",
-				);
-				for check in ["hakari", "crypto", "arch", "spawn"] {
+				if strict
+					|| touches(&[
+						"Cargo.toml",
+						"Cargo.lock",
+						".config/hakari.toml",
+						"flake.nix",
+						"flake.lock",
+					]) {
+					lint(
+						"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate' >&2; exit 1; }",
+					);
+				}
+				if strict || touches(&["fuzz/", "Cargo.toml", "Cargo.lock"]) {
+					lint(
+						"cp Cargo.lock fuzz/Cargo.lock && cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null",
+					);
+				}
+				for check in ["hakari", "arch", "scan"] {
 					lint(&format!("python3 sh/rs/{check}.py"));
 				}
-				lint("just rs bans");
-				lint("just rs crypto-features");
+				if strict || touches(&["Cargo.toml", "Cargo.lock", "deny.toml", ".cargo/"]) {
+					lint("just rs bans");
+				}
+				if strict || touches(&["Cargo.toml", "Cargo.lock", ".cargo/", ".github/workflows/"]) {
+					lint("python3 sh/rs/crypto.py");
+					lint("just rs crypto-features");
+				}
 			}
 		}
 		let workers = limit.min(jobs.len());

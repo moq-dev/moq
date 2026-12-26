@@ -1,0 +1,8 @@
+{
+	"audio": 128000,
+	"video": [
+		{ "width": 640, "height": 480, "bitrate": 1200000 },
+		{ "width": 480, "height": 360, "bitrate": 500000 },
+		{ "width": 320, "height": 240, "bitrate": 200000 }
+	]
+}

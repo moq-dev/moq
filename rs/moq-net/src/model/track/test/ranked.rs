@@ -4,7 +4,7 @@ use super::*;
 
 /// A live join newest first, stale after a second, over the whole history oldest first.
 fn live_over_history(producer: &Producer) -> Subscriber {
-	let live = Range::from(Start::within(Duration::from_secs(1))).with_priority(9);
+	let live = Range::from(Start::live(Some(Duration::from_secs(1)))).with_priority(9);
 	let history = Range::ALL.with_priority(1).with_order(Order::Ascending);
 	producer.subscribe(Subscription::default().with_ranges([live, history]))
 }
@@ -285,4 +285,43 @@ fn ranked_drain_remembers_gaps_in_a_higher_priority() {
 	}
 	// Each group is rejected once at the higher priority and taken once at the lower.
 	assert_eq!(cursor::JUDGED.get(), 128);
+}
+
+/// A read that refused every group behind the one waiting for a stream wakes for a better one
+/// landing, though the one waiting already had newer groups above it.
+#[test]
+fn a_refused_read_wakes_for_a_group_that_outranks_the_waiting_one() {
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
+	for key in 0..4 {
+		write_group(&producer, key);
+	}
+	assert_eq!(ranked(&mut subscriber), Some(3));
+	assert_eq!(ranked(&mut subscriber), Some(2));
+	let (wakes, waiter) = counted();
+	assert!(
+		subscriber.poll_recv_group_above(Some(2), &waiter).is_pending(),
+		"group 1 ranks lower"
+	);
+	let parked = wakes.load(Ordering::SeqCst);
+	write_group(&producer, 4);
+	assert!(wakes.load(Ordering::SeqCst) > parked, "nothing woke the read");
+	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group_above(Some(2), &waiter) else {
+		panic!("the newest outranks the waiting one");
+	};
+	assert_eq!(group.start, 4);
+}
+
+/// A group that lands after a read refused the rest is reported as arrived, so the read looks again
+/// rather than parking past it.
+#[test]
+fn an_arrival_taken_in_is_reported() {
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
+	write_group(&producer, 0);
+	assert_eq!(ranked(&mut subscriber), Some(0));
+	assert!(!subscriber.take_arrivals(&kio::Waiter::noop()));
+	write_group(&producer, 1);
+	assert!(subscriber.take_arrivals(&kio::Waiter::noop()));
+	assert_eq!(ranked(&mut subscriber), Some(1));
 }

@@ -22,6 +22,7 @@
 
 mod export;
 mod import;
+mod metadata;
 
 pub use export::*;
 pub use import::*;
@@ -93,6 +94,8 @@ pub enum Error {
 mod export_test;
 #[cfg(test)]
 mod import_test;
+#[cfg(test)]
+mod metadata_test;
 
 /// FLV tag type: audio.
 const TAG_AUDIO: u8 = 8;
@@ -152,8 +155,9 @@ const VIDEO_PACKET_SEQUENCE_END: u8 = 2;
 const VIDEO_PACKET_CODED_FRAMES_X: u8 = 3;
 const VIDEO_PACKET_METADATA: u8 = 4;
 /// Multitrack framing: the next byte carries the `AvMultitrackType` plus the real
-/// `VideoPacketType`, and each track payload is tagged with its own track id.
-const VIDEO_PACKET_MULTITRACK: u8 = 5;
+/// `VideoPacketType`, and each track payload is tagged with its own track id. Not the audio
+/// value: a video type 5 is `MPEG2TSSequenceStart`.
+const VIDEO_PACKET_MULTITRACK: u8 = 6;
 
 /// Enhanced-RTMP audio signaling: SoundFormat 9 in the high nibble of an audio
 /// tag's first byte switches to a FourCC codec + packet type.
@@ -164,7 +168,7 @@ const AUDIO_PACKET_SEQUENCE_START: u8 = 0;
 const AUDIO_PACKET_CODED_FRAMES: u8 = 1;
 const AUDIO_PACKET_SEQUENCE_END: u8 = 2;
 const AUDIO_PACKET_MULTICHANNEL_CONFIG: u8 = 4;
-/// Multitrack framing, mirroring [`VIDEO_PACKET_MULTITRACK`] for audio.
+/// Multitrack framing, laid out as [`VIDEO_PACKET_MULTITRACK`] is but numbered apart from it.
 const AUDIO_PACKET_MULTITRACK: u8 = 5;
 
 /// `AvMultitrackType` (high nibble of the multitrack framing byte): how the

@@ -7,6 +7,8 @@ After=carla-sim.service
 [Service]
 Type=simple
 Environment=CARLA_REPO=@CARLA_REPO@
+# The launchers read carla.env too; name the directory so they read this one.
+Environment="CARLA_CONFIG_DIR=@ENV_DIR@"
 # MOQ_URL lives here, so a JWT in it stays off the command line.
 EnvironmentFile=@ENV_FILE@
 # After= only orders the container's *start*; the simulator answers RPC seconds

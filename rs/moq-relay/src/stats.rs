@@ -50,6 +50,11 @@ pub struct Config {
 	#[serde(skip)]
 	pub registry: moq_net::stats::Config,
 
+	/// Observe each drained stats report synchronously. Requires `mode = "full"`.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub observer: Option<moq_stats::produce::Observer>,
+
 	/// Select off, aggregate (internal /metrics only), or full (also publish stats).
 	/// Defaults to full when stats-enabled is true, else aggregate when internal-listen
 	/// is set, so /metrics counts traffic, and off otherwise. Only mode=off opts out.
@@ -117,8 +122,9 @@ pub struct Config {
 	/// How long a bucket's stats track stays listed after the bucket's last
 	/// session and traffic leave, e.g. "5m" or "30s". Defaults to 5 minutes. A
 	/// bucket that returns within it keeps its track and counters; one that
-	/// returns after it is a new track instance counted from zero. Only applies
-	/// at `depth` 1 or more. See [`moq_stats::produce::Config::linger`].
+	/// returns after it is a new track instance counted from zero. Applies to
+	/// buckets at `depth` 1 or more, and to a `roots` view being read once its
+	/// root's last session leaves. See [`moq_stats::produce::Config::linger`].
 	#[usage(long = "stats-linger", env = "MOQ_STATS_LINGER", setting = "stats.linger")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub linger: Option<moq_tokio::cli::Duration>,
@@ -130,7 +136,8 @@ pub struct Config {
 	/// paths and the sessions scoped to it or beneath it, and nothing of any other
 	/// root. The relay publishes it at [`moq_stats::root_prefix`] and mounts it there
 	/// read-only, so no session can publish at `<root>/<prefix>` and reading it counts
-	/// as no root's traffic. Requires full publishing.
+	/// as no root's traffic. Each view's tracks are built only while someone reads
+	/// them. Requires full publishing.
 	#[usage(long = "stats-roots", env = "MOQ_STATS_ROOTS", setting = "stats.roots", bool_value)]
 	pub roots: bool,
 }
@@ -143,6 +150,7 @@ impl Default for Config {
 	fn default() -> Self {
 		Self {
 			registry: Default::default(),
+			observer: None,
 			mode: None,
 			enabled: false,
 			prefix: ".stats".into(),
@@ -187,6 +195,10 @@ impl Config {
 	/// Run by both `Config::resolve` and [`Cluster::new`](crate::cluster::Cluster::new),
 	/// which embedders call directly.
 	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<Option<crate::cluster::StatsPaths>> {
+		anyhow::ensure!(
+			self.observer.is_none() || self.mode() == Mode::Full,
+			"stats.observer requires stats.mode=full"
+		);
 		if self.mode() != Mode::Off {
 			self.prefix()?;
 		}
@@ -235,6 +247,10 @@ impl Config {
 		self,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
+		anyhow::ensure!(
+			self.observer.is_none() || self.mode() == Mode::Full,
+			"stats.observer requires stats.mode=full"
+		);
 		if self.mode() == Mode::Off {
 			return Ok((moq_stats::Producer::disabled(), None));
 		}
@@ -262,6 +278,7 @@ impl Config {
 		let depth = self.depth;
 		let linger = self.linger();
 		let roots = self.roots;
+		let observer = self.observer;
 		tracing::info!(%prefix, ?interval, node = ?node, depth, ?linger, roots, "stats publishing enabled");
 		let mut config = moq_stats::produce::Config::new(origin)
 			.with_registry(self.registry)
@@ -269,6 +286,9 @@ impl Config {
 			.with_node(node)
 			.with_depth(depth)
 			.with_roots(roots);
+		if let Some(observer) = observer {
+			config = config.with_observer(observer);
+		}
 		if let Some(interval) = interval {
 			config = config.with_interval(interval);
 		}

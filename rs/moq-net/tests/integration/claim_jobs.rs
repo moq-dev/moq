@@ -81,11 +81,6 @@ impl Worker {
 		Self { claim, outputs, origin }
 	}
 
-	/// The identity of the latest output, a stream of its own.
-	pub(super) fn job(&self) -> Identity {
-		self.outputs.borrow().last().expect("an output").0.identity()
-	}
-
 	/// How many outputs the worker was asked for.
 	pub(super) fn served(&self) -> usize {
 		self.outputs.borrow().len()

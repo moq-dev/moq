@@ -80,6 +80,11 @@ nix-channel *args:
     echo "cli:   $cli"
     RELAY_BIN="$relay/bin/moq-relay" CLI_BIN="$cli/bin/moq" ./smoke.sh {{ args }}
 
+# Fail unless the installed channel serves at least the version `tag` names, e.g.
+# just expect moq-cli-v1.2.3
+expect tag:
+    ./expect.sh {{ quote(tag) }}
+
 # Negative control: no publisher, every subscriber must time out.
 negative *args:
     ./smoke.sh --negative {{ args }}
@@ -103,9 +108,10 @@ check:
     just freshness
     just harness-check
 
-# Offline release discovery and public-relay endpoint/gate checks.
+# Offline release discovery, version, and public-relay endpoint/gate checks.
 harness-check:
     bash tests/release.sh
+    bash tests/expect.sh
     bash tests/relays.sh
 
 # Unit-tests the failure diagnostics first. Linux, needs sudo.
@@ -138,9 +144,10 @@ runner-build:
     docker build -f runner.Dockerfile -t moq-interop-relay:local .
 
 # Run the upstream Docker matrices touching moq-dev and render upstream HTML.
-runner upstream output:
-    python3 runner.py {{ quote(upstream) }} {{ quote(output) }}
+# `--strict-baseline` also fails when a cell in interop-baseline.json regressed.
+runner upstream output *args:
+    python3 runner.py {{ quote(upstream) }} {{ quote(output) }} {{ args }}
 
-# Check dynamic matrix selection and fail-closed coverage validation.
+# Check dynamic matrix selection, coverage validation, and baseline classification.
 runner-check:
     python3 runner.test.py

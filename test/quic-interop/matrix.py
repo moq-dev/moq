@@ -5,9 +5,9 @@
     matrix.py check RESULTS.json...
 
 `prepare` points the runner at kuic's image and the pinned peers and
-simulator, and `peers` lists the peers. `check` fails on every cell whose
-result differs from what cases.toml expects, and deletes the runner's logs of
-every other cell.
+simulator and patches what it logs and judges, and `peers` lists the peers.
+`check` fails on every cell whose result differs from what cases.toml expects,
+and deletes the runner's logs of every other cell.
 """
 
 import argparse
@@ -20,6 +20,41 @@ from pathlib import Path
 
 CONFIG = Path(__file__).with_name("cases.toml")
 SELF = "kuic"
+
+# Replacements in the runner's TestCasePortRebinding.check, which `prepare` explains.
+REBIND_PATCH = [
+    ("        challenges = set()\n", "        challenges = {}\n"),
+    (
+        """                else:
+                    challenges.add(getattr(p["quic"], "path_challenge.data"))
+""",
+        """                challenges[cur] = []
+            if cur in challenges and hasattr(p["quic"], "path_challenge.data"):
+                challenges[cur].append(getattr(p["quic"], "path_challenge.data"))
+""",
+    ),
+    (
+        """        unresponded = [c for c in challenges if c not in responses]
+""",
+        """        received = {
+            getattr(p["quic"], "path_challenge.data")
+            for p in self._client_trace()._get_packets(
+                self._client_trace()._get_direction_filter(Direction.FROM_SERVER)
+                + " quic"
+            )
+            if hasattr(p["quic"], "path_challenge.data")
+        }
+        unresponded = []
+        for path, sent in challenges.items():
+            first = next((c for c in sent if c in received), None)
+            if first is None:
+                logging.info("No PATH_CHALLENGE on %s reached the client: %s", path, sent)
+                return TestResult.FAILED
+            if first not in responses:
+                unresponded.append(first)
+""",
+    ),
+]
 
 
 def load(path=CONFIG):
@@ -110,6 +145,17 @@ def prepare(args):
     if n != 1:
         sys.exit("interop.py no longer passes a test's environment where expected; update the patch")
     interop.write_text(text)
+
+    # The rebind cases want a response to the first challenge on each new path, even when
+    # the simulator's full queue dropped it. The first one that reaches the client is what
+    # it must answer, and a path where none did still fails.
+    testcases = runner / "testcases_quic.py"
+    text = testcases.read_text()
+    for old, new in REBIND_PATCH:
+        if text.count(old) != 1:
+            sys.exit("testcases_quic.py no longer checks path challenges where expected; update the patch")
+        text = text.replace(old, new)
+    testcases.write_text(text)
 
 
 def expected(config, client, server, case):

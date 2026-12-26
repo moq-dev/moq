@@ -1,3 +1,4 @@
 [test]
-# A test fails when a timer fires on the host clock, unless it called hostTime().
-preload = ["../clock/src/preload.ts"]
+# A test fails on a host-clock read or timer unless it installs Manual or calls hostTime().
+# A test's cache pools stop sweeping when it ends.
+preload = ["../clock/src/preload.ts", "./src/cache.test-util.ts"]

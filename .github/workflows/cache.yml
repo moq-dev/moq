@@ -1,30 +1,114 @@
 name: Cache
 
-# Publish the packages Smoke and deploys pin independently of the landing worker's local caches.
-# Every push builds the crates they contain, so it runs on each; the dev shells that Cache warm
-# publishes change rarely, so they have their own workflow.
+# Build runtime packages with the reviewed tree's OIDC-controlled Rust cache, then
+# hand only the resulting Nix closures to a separate signing job. No compiler cache
+# or third-party checkout reaches the cache-write environment.
 permissions:
   contents: read
 
 on:
-  push:
-    branches: [main]
+  schedule:
+    - cron: "0 6 * * *"
   workflow_dispatch:
 
 jobs:
-  runtime:
-    name: Runtime (${{ matrix.runner }})
+  build:
+    name: Runtime build (ubuntu-24.04)
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
-    environment: cache-write
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
-      group: cache-runtime-${{ matrix.runner }}-${{ github.ref }}
+      group: cache-runtime-ubuntu-24.04-${{ github.ref }}
       cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/just
+      - name: Prepare mbx workspace cache
+        run: |
+          export MBX_CACHE_DIR="$RUNNER_TEMP/mbx"
+          install -d -m 0777 "$MBX_CACHE_DIR"
+          echo "MBX_CACHE_DIR=$MBX_CACHE_DIR" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/rust-cache
+      - name: Build runtime closures
+        run: just gh cache-runtime
+      - name: Export runtime closures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cache-runtime"
+          mapfile -t roots < "$RUNNER_TEMP/cache-runtime/roots"
+          mapfile -t requisites < <(nix-store --query --requisites "${roots[@]}")
+          nix-store --export "${requisites[@]}" > "$RUNNER_TEMP/cache-runtime/runtime.nar"
+          cp "$RUNNER_TEMP/cache-runtime/roots" "$RUNNER_TEMP/cache-runtime/runtime.paths"
+      - name: Upload runtime closures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cache-runtime-ubuntu-24.04
+          path: ${{ runner.temp }}/cache-runtime
+          if-no-files-found: error
+          retention-days: 1
+
+  build_arm:
+    name: Runtime build (ubuntu-24.04-arm)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: cache-runtime-ubuntu-24.04-arm-${{ github.ref }}
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/just
+      - name: Prepare mbx workspace cache
+        run: |
+          export MBX_CACHE_DIR="$RUNNER_TEMP/mbx"
+          install -d -m 0777 "$MBX_CACHE_DIR"
+          echo "MBX_CACHE_DIR=$MBX_CACHE_DIR" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/rust-cache
+      - name: Build runtime closures
+        run: just gh cache-runtime
+      - name: Export runtime closures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cache-runtime"
+          mapfile -t roots < "$RUNNER_TEMP/cache-runtime/roots"
+          mapfile -t requisites < <(nix-store --query --requisites "${roots[@]}")
+          nix-store --export "${requisites[@]}" > "$RUNNER_TEMP/cache-runtime/runtime.nar"
+          cp "$RUNNER_TEMP/cache-runtime/roots" "$RUNNER_TEMP/cache-runtime/runtime.paths"
+      - name: Upload runtime closures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cache-runtime-ubuntu-24.04-arm
+          path: ${{ runner.temp }}/cache-runtime
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Runtime publish (ubuntu-24.04)
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: cache-write
+    permissions:
+      contents: read
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,9 +116,56 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/nix
       - uses: ./.github/actions/just
-      - name: Cache pinned packages and dependencies
+      - name: Download runtime closures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cache-runtime-ubuntu-24.04
+          path: ${{ runner.temp }}/cache-runtime
+      - name: Import and publish runtime closures
         env:
           NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.NIX_B2_CI_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.NIX_B2_CI_SECRET_ACCESS_KEY }}
-        run: just gh cache-runtime
+        run: |
+          set -euo pipefail
+          nix-store --import < "$RUNNER_TEMP/cache-runtime/runtime.nar"
+          mapfile -t roots < "$RUNNER_TEMP/cache-runtime/runtime.paths"
+          just infra nix push nix-ci-moq-dev "${roots[@]}"
+          system=$(nix eval --impure --raw --expr builtins.currentSystem)
+          just infra nix roots nix-ci-moq-dev "${GITHUB_SHA:?not set}" "runtime-$system" "${roots[@]}"
+          just infra nix refresh nix-ci-moq-dev "$GITHUB_SHA" "runtime-$system"
+
+  publish_arm:
+    name: Runtime publish (ubuntu-24.04-arm)
+    needs: build_arm
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment: cache-write
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/just
+      - name: Download runtime closures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cache-runtime-ubuntu-24.04-arm
+          path: ${{ runner.temp }}/cache-runtime
+      - name: Import and publish runtime closures
+        env:
+          NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.NIX_B2_CI_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.NIX_B2_CI_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          nix-store --import < "$RUNNER_TEMP/cache-runtime/runtime.nar"
+          mapfile -t roots < "$RUNNER_TEMP/cache-runtime/runtime.paths"
+          just infra nix push nix-ci-moq-dev "${roots[@]}"
+          system=$(nix eval --impure --raw --expr builtins.currentSystem)
+          just infra nix roots nix-ci-moq-dev "${GITHUB_SHA:?not set}" "runtime-$system" "${roots[@]}"
+          just infra nix refresh nix-ci-moq-dev "$GITHUB_SHA" "runtime-$system"

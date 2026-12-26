@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each crate registered in rs/justfile's `kani` recipe, proved in its own job.
+        # Each crate registered in rs/manual.just's `kani` recipe, proved in its own job.
         crate: [kongest, kuic, kuic-sock, moq-uring, moq-auth, moq-net, kixel-net]
     steps:
       - name: Checkout
@@ -22,12 +22,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/nix
-      # Pinned: a Kani release changes what its codegen accepts.
-      - name: Install Kani
-        run: |
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
+      # Not the dev shell: Kani brings its own version and toolchain pin (nix/kani.nix).
       - name: Prove
         env:
           CRATE: ${{ matrix.crate }}
-        run: nix develop .#rs --command just rs kani "$CRATE"
+        run: nix develop .#kani --command just rs kani "$CRATE"

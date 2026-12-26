@@ -127,6 +127,7 @@ pub(crate) fn playlist(data: &[u8]) -> bool {
 /// Assert every rendition the catalog lists is a track the broadcast publishes, so the track a
 /// subscriber picks from it exists. It may hold no group: a track lists once its config is out, and
 /// a source whose init declares a track it never sends ends it empty.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn listed(import: &Import, catalog: &CatalogProducer) {
 	let snapshot = catalog.snapshot();
 	let broadcast = import.sink.broadcast.consume();
@@ -253,6 +254,19 @@ pub(crate) fn seeds() -> Vec<Vec<u8>> {
 	.concat();
 
 	vec![ranges, master, audio]
+}
+
+/// Every playlist the seeds write.
+#[cfg(test)]
+pub(super) fn playlists() -> Vec<Vec<u8>> {
+	let playlists = |seed: Vec<u8>| -> Vec<Vec<u8>> {
+		let files = files(&seed[1..]).into_iter();
+		files
+			.filter(|file| file.name.ends_with(".m3u8"))
+			.map(|file| file.data.to_vec())
+			.collect()
+	};
+	seeds().into_iter().flat_map(playlists).collect()
 }
 
 #[cfg(test)]

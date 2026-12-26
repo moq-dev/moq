@@ -1,6 +1,20 @@
 use super::*;
 use crate::lite::test_transport::{PendingRecv, SinkSession};
 
+/// A session whose peer opens streams, over a transport with these windows that cannot shape
+/// credit.
+fn windowed(connection: Option<u64>, stream: u64) -> Session {
+	let gate = kio::Producer::new(true);
+	let window = ReceiveWindow::new(connection.and_then(std::num::NonZeroU64::new), stream);
+	Session::new(SinkSession::accepted_bi(gate.consume()).with_receive_window(window))
+}
+
+/// [`windowed`] over a transport that reports no window.
+fn windowless() -> Session {
+	let gate = kio::Producer::new(true);
+	Session::new(SinkSession::accepted_bi(gate.consume()))
+}
+
 fn accept(session: &Session) -> RecvStream {
 	let Poll::Ready(Ok((_, recv))) = poll::Session::poll_accept_bi(session, &kio::Waiter::noop()) else {
 		panic!("the sink accepts at once");
@@ -13,11 +27,7 @@ fn accept(session: &Session) -> RecvStream {
 /// resuming or dropped returns its share.
 #[test]
 fn paused_streams_hold_at_most_half_the_connection_window() {
-	let gate = kio::Producer::new(true);
-	let session = Session::new(
-		SinkSession::accepted_bi(gate.consume())
-			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(100), 20)),
-	);
+	let session = windowed(Some(100), 20);
 	let mut streams: Vec<_> = (0..3).map(|_| accept(&session)).collect();
 	assert!(streams[0].pause());
 	assert!(streams[0].pause(), "a paused stream reserves once");
@@ -30,8 +40,7 @@ fn paused_streams_hold_at_most_half_the_connection_window() {
 	assert!(accept(&session).pause(), "so did a dropped one");
 
 	// Without a connection window nothing is shared, so every stream may pause.
-	let session =
-		Session::new(SinkSession::accepted_bi(gate.consume()).with_receive_window(ReceiveWindow::new(None, u64::MAX)));
+	let session = windowed(None, u64::MAX);
 	let mut streams: Vec<_> = (0..3).map(|_| accept(&session)).collect();
 	assert!(streams.iter_mut().all(|stream| stream.pause()));
 }
@@ -105,11 +114,7 @@ const STREAM: u64 = 64 * 1024;
 const CAP: u64 = CONNECTION / 2;
 
 fn shaping_session() -> Session {
-	let gate = kio::Producer::new(true);
-	Session::new(
-		SinkSession::accepted_bi(gate.consume())
-			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(CONNECTION), STREAM)),
-	)
+	windowed(Some(CONNECTION), STREAM)
 }
 
 fn shaping(session: &Session) -> (RecvStream, Arc<Mutex<Vec<u64>>>) {
@@ -190,11 +195,7 @@ fn a_parked_stream_reopens_once_read() {
 	assert!(poll::RecvStream::poll_read_chunk(&mut stream, waiter, 1).is_pending());
 	assert_eq!(*windows.lock().unwrap(), [0, STREAM, CAP / 2, 0, STREAM]);
 
-	let gate = kio::Producer::new(true);
-	let unshaped = Session::new(
-		SinkSession::accepted_bi(gate.consume())
-			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(100), 20)),
-	);
+	let unshaped = windowed(Some(100), 20);
 	let mut stream = accept(&unshaped);
 	stream.park();
 	assert_eq!(stream.window(), 20, "still paces at its credit");
@@ -225,24 +226,23 @@ fn any_number_of_shaped_streams_fit_the_cap() {
 }
 
 /// A stream paces at the credit its session grants it, so a hop holds about what its
-/// peer can have in flight; a transport without windows takes the cap, never pausing.
+/// peer can have in flight; a transport without windows takes the cap, half the live tail. One
+/// accepted while the connection window was held back, such as one buffered before admission,
+/// paces at the window in force once ingest reads it.
 #[test]
 fn a_stream_paces_at_its_credit() {
 	use crate::model::pace::AHEAD;
 
-	let gate = kio::Producer::new(true);
-	let session = Session::new(
-		SinkSession::accepted_bi(gate.consume())
-			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(100), 20)),
-	);
-	assert_eq!(accept(&session).window(), 20, "a transport that cannot shape credit");
+	assert_eq!(accept(&windowed(Some(100), 20)).window(), 20);
+	assert_eq!(accept(&windowed(None, u64::MAX)).window(), AHEAD);
+	assert_eq!(accept(&windowless()).window(), AHEAD);
 
-	let session =
-		Session::new(SinkSession::accepted_bi(gate.consume()).with_receive_window(ReceiveWindow::new(None, u64::MAX)));
-	assert_eq!(accept(&session).window(), AHEAD, "capped at half the live tail");
-
-	let session = Session::new(SinkSession::accepted_bi(gate.consume()));
-	assert_eq!(accept(&session).window(), AHEAD);
+	let session = windowed(Some(10), 20);
+	let mut early = accept(&session);
+	let mut limits = Limits::default();
+	limits.receive_window = std::num::NonZeroU64::new(100);
+	session.set_limits(limits).unwrap();
+	assert_eq!(early.window(), 20);
 }
 
 fn open_group(session: &Session, options: SendOptions<'_, Group>) -> SendStream {
@@ -475,37 +475,13 @@ fn a_listed_stream_ranks_by_its_group() {
 	assert!(session.open_streams()[0].1.acknowledged());
 }
 
-/// A stream accepted while the connection window was held back, such as one buffered
-/// before admission, paces at the window in force once ingest reads it.
-#[test]
-fn a_stream_paces_at_the_window_widened_after_it_arrived() {
-	let gate = kio::Producer::new(true);
-	let session = Session::new(
-		SinkSession::accepted_bi(gate.consume())
-			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(10), 20)),
-	);
-	let mut early = accept(&session);
-	let limits = {
-		let mut limits = Limits::default();
-		limits.receive_window = std::num::NonZeroU64::new(100);
-		limits
-	};
-	session.set_limits(limits).unwrap();
-	assert_eq!(early.window(), 20);
-}
-
 /// A transport that reports no window never pauses a stream, since nothing bounds what
 /// it would hold; nor does a stream that outlived its session.
 #[test]
 fn an_unbounded_stream_never_pauses() {
-	let gate = kio::Producer::new(true);
-	let session = Session::new(SinkSession::accepted_bi(gate.consume()));
-	assert!(!accept(&session).pause());
+	assert!(!accept(&windowless()).pause());
 
-	let session = Session::new(
-		SinkSession::accepted_bi(gate.consume())
-			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(100), 20)),
-	);
+	let session = windowed(Some(100), 20);
 	let mut stream = accept(&session);
 	drop(session);
 	assert!(!stream.pause());

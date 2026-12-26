@@ -1,45 +1,6 @@
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::*;
-
-#[test]
-fn only_sent_checks_are_recorded() {
-	let mut driver = Driver::<()>::new(Instant::ZERO, true);
-	let dst = to_family(DST, true);
-	let id = TransId::new();
-	let mut data = [0; 256];
-	let request = StunMessage::binding_request("local:peer", id, true, 0, 1, false);
-	let hmac = rind_str0m::default_provider().sha1_hmac_provider;
-	let len = request
-		.to_bytes(Some(b"pwd"), &mut data, |k, p| hmac.sha1_hmac(k, p))
-		.unwrap();
-	let request = &data[..len];
-	driver.transmit(request, dst, None, Poll::Ready(Err(std::io::ErrorKind::Other.into())));
-	driver.transmit(request, dst, None, Poll::Pending);
-	driver.complete_send(Err(std::io::ErrorKind::Other.into()));
-	driver.transmit(request, dst, None, Poll::Pending);
-	assert!(driver.recent.is_empty(), "a failed or pending send was recorded");
-	driver.complete_send(Ok(()));
-	let mut reply = [0; 256];
-	let len = StunMessage::binding_reply(id, DST)
-		.to_bytes(Some(b"pwd"), &mut reply, |k, p| hmac.sha1_hmac(k, p))
-		.unwrap();
-	let answer = stun(&reply[..len]).unwrap();
-	driver.receive(&answer, DST);
-	for port in 1..=CHECKS as u16 + 1 {
-		let src = SocketAddr::new(DST.ip(), port);
-		driver.transmit(request, src, None, Poll::Ready(Ok(())));
-		driver.receive(&answer, src);
-		driver.receive(&answer, src);
-	}
-	assert_eq!(driver.recent.len(), CHECKS);
-	assert_eq!(driver.recent[0].1.port(), 2);
-	let confirmed = driver.ice(IceConnectionState::Connected);
-	assert_eq!(confirmed.len(), CHECKS);
-	assert_eq!(confirmed[0], DST);
-	assert_eq!(confirmed[CHECKS - 1].port(), CHECKS as u16 - 1);
-	assert!(driver.ice(IceConnectionState::Completed).is_empty());
-}
 
 /// str0m inputs, independent of the wrapper's ICE phase. ICE can connect
 /// before DTLS/SRTP, and close can produce output before is_alive goes false.
@@ -107,7 +68,7 @@ impl Driver<u8> {
 impl State {
 	fn new() -> Self {
 		Self {
-			driver: Driver::new(Instant::ZERO, false),
+			driver: Driver::new(Instant::ZERO),
 			freeze_clock: false,
 			rtc: RtcState::Checking,
 			now: Instant::ZERO,
@@ -329,12 +290,12 @@ fn lifecycle() {
 			|s| s.reported.is_some(),
 		),
 	];
-	kla::checker(State::new()).exact().live(&properties).unwrap();
+	klaw::checker(State::new()).exact().live(&properties).unwrap();
 	let stalled = State {
 		freeze_clock: true,
 		..State::new()
 	};
-	let Err(kla::Error::Violation(v)) = kla::checker(stalled).live(&properties) else {
+	let Err(klaw::Error::Violation(v)) = klaw::checker(stalled).live(&properties) else {
 		panic!("missed a stalled clock")
 	};
 	assert_eq!(v.rule, "EventuallyConnectsOrFails");
@@ -344,6 +305,6 @@ fn lifecycle() {
 		|s| s.now != Instant::ZERO && s.reported == Some(Error::Timeout),
 	];
 	for goal in goals {
-		assert!(kla::checker(State::new()).find(|s, _| goal(s)).unwrap().is_some());
+		assert!(klaw::checker(State::new()).find(|s, _| goal(s)).unwrap().is_some());
 	}
 }

@@ -31,6 +31,16 @@ pub struct UdpSocket {
 	queue: tokio::sync::Mutex<mpsc::UnboundedReceiver<Arrival>>,
 }
 
+/// The stand-in for `socket::bind`.
+pub async fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
+	UdpSocket::bind(addr).await
+}
+
+/// The queue here is unbounded, so it never drops. `tests/socket.rs` covers real drops.
+pub fn drops(_socket: &UdpSocket) -> Option<u64> {
+	Some(0)
+}
+
 impl UdpSocket {
 	pub async fn bind(mut addr: SocketAddr) -> io::Result<Self> {
 		if addr.port() == 0 {

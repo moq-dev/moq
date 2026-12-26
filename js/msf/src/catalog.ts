@@ -55,41 +55,41 @@ const trackShape = {
 	/** The WebCodecs codec string. */
 	codec: z.optional(z.string()),
 	/** The video frame width in pixels. */
-	width: z.optional(z.number()),
+	width: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
 	/** The video frame height in pixels. */
-	height: z.optional(z.number()),
+	height: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
 	/** The video frame rate, in frames per second. */
 	framerate: z.optional(z.number()),
 	/** The audio sample rate in Hz. */
-	samplerate: z.optional(z.number()),
+	samplerate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
 	/** The audio channel configuration. */
 	channelConfig: z.optional(z.string()),
 	/** The bitrate in bits per second. */
-	bitrate: z.optional(z.number()),
+	bitrate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 	/** Resolved base64 initialization data (draft-01's initRef indirection is resolved away). */
 	initData: z.optional(z.string()),
 	/** Tracks sharing a render group play together, synchronized. */
-	renderGroup: z.optional(z.number()),
+	renderGroup: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
 	/** Tracks sharing an alternate group are alternatives to switch between, such as qualities. */
-	altGroup: z.optional(z.number()),
+	altGroup: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
 	/** The highest SAP type any group starts with (CMSF 3.5.2); 1 means every group starts with a closed-GOP IDR. */
-	maxGrpSapStartingType: z.optional(z.number()),
+	maxGrpSapStartingType: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xff))),
 	/** The highest SAP type any object starts with (CMSF 3.5.2); 1 means every object starts with a closed-GOP IDR. */
-	maxObjSapStartingType: z.optional(z.number()),
+	maxObjSapStartingType: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xff))),
 
 	/**
 	 * Non-standard: maximum delay (ms) between consecutive frames on this track.
 	 * The player's buffer must be at least this large to avoid underruns.
 	 * Mirrors the `jitter` field in the hang catalog.
 	 */
-	jitter: z.optional(z.number().check(z.nonnegative())),
+	jitter: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 
 	/**
 	 * Non-standard: how far this rendition trails the broadcast's earliest, in milliseconds.
 	 * Mirrors hang `delay`. A player holds `delay + jitter` and does not subtract across renditions.
 	 * A rendition cannot trail the earliest by a negative amount, so that is malformed.
 	 */
-	delay: z.optional(z.number().check(z.nonnegative())),
+	delay: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 
 	/** The longest any group of this track lasts, in milliseconds (draft-ietf-moq-msf-02 §5.2.26). */
 	maxGroupDuration: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),

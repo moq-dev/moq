@@ -10,7 +10,7 @@ use crate::{
 	},
 };
 
-use super::{Routed, Subscriber, WireClaim, refile};
+use super::{Routed, Subscriber};
 
 /// The forwarding node the peer declares.
 const PEER: NodeName = NodeName {
@@ -49,6 +49,15 @@ fn route(node: NodeName) -> Wire {
 	}
 }
 
+/// [`route`], which the peer ranks as draining.
+fn draining(node: NodeName) -> Wire {
+	let Wire::Route { mut offer } = route(node) else {
+		unreachable!()
+	};
+	offer.draining = true;
+	Wire::Route { offer }
+}
+
 fn claim(above: u64) -> Claim<Attr> {
 	Claim {
 		item: Attr { epoch: 0, above },
@@ -75,7 +84,7 @@ fn limited(prefix: &str) -> Permit {
 
 /// Send the peer what the node asks of it, which the peer answers at once, then serve
 /// what the node hands the session.
-fn pump(routed: &mut Routed, subscriber: &Subscriber) {
+fn pump(routed: &mut Routed) {
 	let stream = routed.stream();
 	routed.flush();
 	while let Some(msg) = stream.try_wire() {
@@ -86,7 +95,7 @@ fn pump(routed: &mut Routed, subscriber: &Subscriber) {
 	}
 	routed.flush();
 	while let Some(output) = stream.try_serve() {
-		routed.output(subscriber, output);
+		routed.output(output);
 	}
 }
 
@@ -94,20 +103,20 @@ fn pump(routed: &mut Routed, subscriber: &Subscriber) {
 fn asking(subscriber: &Subscriber, permit: &Permit) -> Routed {
 	let mut routed = Routed::new(subscriber, 1, permit, None, None).unwrap();
 	routed.update([Open(Path::empty(), subscriber.origin.snapshot(""))]);
-	pump(&mut routed, subscriber);
+	pump(&mut routed);
 	routed
 }
 
 /// A session with the forwarding node [`PEER`].
 fn routing(subscriber: &Subscriber) -> Routed {
 	let mut routed = Routed::new(subscriber, 1, &Permit::default(), None, Some(PEER)).unwrap();
-	pump(&mut routed, subscriber);
+	pump(&mut routed);
 	routed
 }
 
 /// The claims the session serves into the origin that a route reaches, by path.
 fn served(routed: &Routed) -> Vec<String> {
-	let mut served: Vec<String> = (routed.served.iter())
+	let mut served: Vec<String> = (routed.served.claims.iter())
 		.filter(|(_, served)| served.route.route.available)
 		.map(|((_, path, _), _)| path.to_string())
 		.collect();
@@ -123,30 +132,14 @@ async fn a_claim_is_served_as_it_arrives() {
 	let mut cursor = consumer.routes();
 	let mut routed = asking(&subscriber, &Permit::default());
 	routed.receive(start("room")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["room"]);
 	cursor.expect_next_active("room").await;
 
 	routed.receive(Wire::End { id: 0, lost: false }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty());
 	cursor.expect_next_ended("room").await;
-}
-
-/// The node hears a claim again only where it moved or when it differs from what the node holds.
-#[kio::test]
-async fn an_unchanged_claim_is_not_told_again() {
-	let (subscriber, _consumer) = subscriber();
-	let mut routed = asking(&subscriber, &Permit::default());
-	routed.receive(start("room")).unwrap();
-	pump(&mut routed, &subscriber);
-
-	let wire = routed.claims.get_mut(&0).unwrap();
-	let identity = wire.identity.clone();
-	let filed = wire.filed.clone();
-	let told = |wire: &mut WireClaim, was| refile(wire, &identity, filed.clone(), Some(&was)).len();
-	assert_eq!(told(wire, claim(0)), 0, "nothing changed");
-	assert_eq!(told(wire, Claim { cost: 1, ..claim(0) }), 1, "the cost changed");
 }
 
 /// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes
@@ -269,11 +262,11 @@ async fn disjoint_edit_does_not_hold_an_empty_snapshot() {
 	let reader = a.routes();
 	let mut other = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
 	other.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
-	pump(&mut other, &subscriber);
+	pump(&mut other);
 	let mut request = std::pin::pin!(consumer.request("a", None));
 	routed.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
-	pump(&mut routed, &subscriber);
-	assert!(futures::poll!(request.as_mut()).is_pending());
+	pump(&mut routed);
+	assert!(futures_util::poll!(request.as_mut()).is_pending());
 	routed.update([Open(Path::from_static("b"), subscriber.origin.snapshot("b"))]);
 	let Some(Msg::Ask(edit)) = routed.stream().try_wire() else {
 		panic!("expected b")
@@ -282,11 +275,11 @@ async fn disjoint_edit_does_not_hold_an_empty_snapshot() {
 	routed.receive(Wire::Synced { prefix: 0 }).unwrap();
 	routed.release();
 	assert!(reader.poll_synced(&kio::Waiter::noop()).is_pending());
-	assert!(futures::poll!(request.as_mut()).is_pending());
+	assert!(futures_util::poll!(request.as_mut()).is_pending());
 	other.receive(Wire::Synced { prefix: 0 }).unwrap();
 	other.release();
 	assert!(reader.poll_synced(&kio::Waiter::noop()).is_ready());
-	assert!(futures::poll!(request.as_mut()).is_ready());
+	assert!(futures_util::poll!(request.as_mut()).is_ready());
 	let child = a.scope("child", &crate::Prefixes::all()).unwrap().routes();
 	routed.update([Open(
 		Path::from_static("a/child"),
@@ -303,7 +296,7 @@ async fn cancelling_a_queued_parent_reconsiders_its_child() {
 	let reader = consumer.scope("a/x", &crate::Prefixes::all()).unwrap().routes();
 	let open = |path: &'static str| Open(Path::from_static(path), subscriber.origin.snapshot(path));
 	routed.update([open("a/x")]);
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	routed.update([open("b")]);
 	let Some(Msg::Ask(edit)) = routed.stream().try_wire() else {
 		panic!("expected b")
@@ -326,11 +319,11 @@ async fn an_answered_edit_drops_the_claims_of_a_removed_prefix() {
 	let (subscriber, _consumer) = subscriber();
 	let mut routed = asking(&subscriber, &Permit::default());
 	routed.receive(start("room")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["room"]);
 
 	routed.update([Close(Path::empty())]);
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty());
 	let again = routed.receive(Wire::End { id: 0, lost: false });
 	assert!(matches!(again, Err(Error::ProtocolViolation)), "{again:?}");
@@ -344,7 +337,7 @@ async fn removal_retires_only_the_named_subtree_even_when_the_root_overflows() {
 	for prefix in ["a", "ab"] {
 		routed.update([Open(Path::from_static(prefix), subscriber.origin.snapshot(prefix))]);
 	}
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	for name in ["a", "a/live", "ab/live"] {
 		routed.receive(start(name)).unwrap();
 	}
@@ -358,13 +351,13 @@ async fn removal_retires_only_the_named_subtree_even_when_the_root_overflows() {
 		.unwrap();
 	assert!(routed.claims[&3].path.is_none());
 	routed.update([Close(Path::from_static("a"))]);
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(routed.claims.len(), 1);
 	routed.receive(Wire::End { id: 2, lost: false }).unwrap();
 }
 
-/// What the peer sends counts against the session's announce cap, one slot per live
-/// claim, so the claims held never pass it.
+/// What the peer sends counts against the session's announce cap, one slot per claim filed
+/// at one place, so the claims held never pass it.
 #[kio::test]
 async fn claims_never_pass_the_announce_cap() {
 	let (mut subscriber, _consumer) = subscriber();
@@ -384,6 +377,83 @@ async fn claims_never_pass_the_announce_cap() {
 	routed.receive(start("c")).unwrap();
 }
 
+/// A permit whose limit is each of `prefixes`.
+fn limited_to(prefixes: &[&str]) -> Permit {
+	Permit::limited(
+		(prefixes.iter())
+			.map(|prefix| crate::Prefix::try_from(*prefix).unwrap())
+			.collect(),
+	)
+}
+
+/// What of the session's announce slots and bytes is taken.
+fn taken(subscriber: &Subscriber, slots: usize, bytes: usize) -> (usize, usize) {
+	(
+		slots - subscriber.announces.available(),
+		bytes - subscriber.announce_bytes.available(),
+	)
+}
+
+/// A claim takes a slot, and its path's bytes, for each place it is filed at, and one filed
+/// nowhere takes its own. A permit change moves what each takes, whichever is refiled first.
+#[kio::test]
+async fn a_claim_is_counted_at_each_place_it_is_filed() {
+	const SLOTS: usize = 5;
+	const BYTES: usize = 20;
+	let subscriber = || {
+		let (mut subscriber, consumer) = subscriber();
+		subscriber.announces = crate::session::Slots::new(SLOTS);
+		subscriber.announce_bytes = crate::session::Slots::new(BYTES);
+		(subscriber, consumer)
+	};
+	let (subscriber, _consumer) = subscriber();
+	let taken = || taken(&subscriber, SLOTS, BYTES);
+	let mut routed = asking(&subscriber, &limited_to(&["a/1", "a/2", "a/3", "b/1"]));
+	routed.receive(start("a")).unwrap();
+	assert_eq!(taken(), (3, 9));
+	routed.receive(start("b")).unwrap();
+	assert_eq!(taken(), (4, 12));
+	routed.receive(start("c/d")).unwrap();
+	assert_eq!(taken(), (5, 15));
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["a/1", "a/2", "a/3", "b/1"]);
+
+	// The places move between the claims with every slot taken, and back.
+	for _ in 0..8 {
+		routed.limit(&limited_to(&["a/1", "b/1", "b/2", "b/3"])).unwrap();
+		assert_eq!(taken(), (5, 15));
+		routed.limit(&limited_to(&["a/1", "a/2", "a/3", "b/1"])).unwrap();
+		assert_eq!(taken(), (5, 15));
+	}
+	routed.limit(&Permit::default()).unwrap();
+	assert_eq!(taken(), (3, 5));
+
+	for id in 0..3 {
+		routed.receive(Wire::End { id, lost: false }).unwrap();
+	}
+	assert_eq!(taken(), (0, 0));
+
+	// Filed at more places than are left, it passes the cap, as one claim too many does.
+	routed.limit(&limited_to(&["a/1", "a/2", "a/3"])).unwrap();
+	routed.receive(start("a")).unwrap();
+	assert!(matches!(routed.receive(start("a")), Err(Error::TooManyRequests)));
+	assert_eq!(routed.cause(), Some(crate::stats::RouteClose::Other));
+}
+
+/// A claim above a prefix of the limit that is too deep beneath the session's root is filed at,
+/// and counted at, the others alone.
+#[kio::test]
+async fn a_claim_is_not_filed_too_deep_beneath_the_root() {
+	let (mut subscriber, _consumer) = subscriber();
+	subscriber.origin = subscriber.origin.scope("t", &crate::Prefixes::all()).unwrap();
+	let deep = [r"d\/d"; Path::MAX_PARTS / 2].join("/");
+	let mut routed = asking(&subscriber, &limited_to(&[&deep, "a", "b"]));
+	routed.receive(start("")).unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["t/a", "t/b"]);
+	assert_eq!(taken(&subscriber, usize::MAX, usize::MAX), (2, 2));
+}
+
 /// A limit leaves out the claims it does not admit, and a change of limit brings them
 /// in and out again.
 #[kio::test]
@@ -396,15 +466,15 @@ async fn the_limit_admits_each_claim() {
 	for msg in [start("live/a/public/x"), start("live/a/private/y")] {
 		routed.receive(msg).unwrap();
 	}
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["live/a/public/x"]);
 
 	routed.limit(&everything).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["live/a/private/y", "live/a/public/x"]);
 
 	routed.limit(&public).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["live/a/public/x"]);
 }
 
@@ -416,7 +486,7 @@ async fn a_claim_broader_than_the_limit_is_filed_at_the_limit() {
 	let mut cursor = consumer.routes();
 	let mut routed = asking(&subscriber, &limited("customer"));
 	routed.receive(start("")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["customer"]);
 	assert_eq!(cursor.expect_next_active("customer").await.lane.above, 1);
 
@@ -427,15 +497,15 @@ async fn a_claim_broader_than_the_limit_is_filed_at_the_limit() {
 			.collect(),
 	);
 	routed.limit(&both).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["customer/a/b", "other"]);
 
 	// A claim within the limit stays where it is.
 	routed.receive(start("other/x")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["customer/a/b", "other", "other/x"]);
 	let above = |path: &str| {
-		let ((_, _, _), entry) = (routed.served.iter())
+		let ((_, _, _), entry) = (routed.served.claims.iter())
 			.find(|((_, served, _), _)| served.as_str() == path)
 			.expect("served");
 		entry.route.route.lane.above
@@ -462,7 +532,7 @@ async fn a_reader_waits_for_every_granted_child() {
 	};
 	let parent = watch("room/a");
 	let sibling = watch("room/a!");
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	let synced = |reader: &crate::origin::Routes| reader.poll_synced(&kio::Waiter::noop()).is_ready();
 	for (prefix, expected) in [(1, (false, false)), (0, (true, false)), (2, (true, true))] {
 		routed.receive(Wire::Synced { prefix }).unwrap();
@@ -491,7 +561,7 @@ async fn a_grant_change_unsyncs_only_the_readers_it_can_show_more() {
 	let a = consumer.scope("a", &all).unwrap().routes();
 	let synced = |routes: &crate::origin::Routes| routes.poll_synced(&kio::Waiter::noop()).is_ready();
 	let answer = |routed: &mut Routed, prefix: u64| {
-		pump(routed, &subscriber);
+		pump(routed);
 		routed.receive(Wire::Synced { prefix }).unwrap();
 		routed.release();
 	};
@@ -573,7 +643,7 @@ async fn a_grant_change_under_a_coarsened_ask_holds_the_readers_that_arrive() {
 	for want in wants.iter().cloned() {
 		routed.update([Open(want.clone(), subscriber.origin.snapshot(want))]);
 	}
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	let asked: Vec<u64> = routed.asked.keys().copied().collect();
 	assert_eq!(asked.len(), 1);
 	routed.receive(Wire::Synced { prefix: asked[0] }).unwrap();
@@ -587,7 +657,7 @@ async fn a_grant_change_under_a_coarsened_ask_holds_the_readers_that_arrive() {
 	routed.release();
 	let synced = |routes: &crate::origin::Routes| routes.poll_synced(&kio::Waiter::noop()).is_ready();
 	assert!(!synced(&reader), "the change's answer is still to come");
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	routed.release();
 	assert!(synced(&reader));
 }
@@ -610,7 +680,7 @@ async fn grant_changes_hold_only_what_the_grant_still_shows() {
 	let mut routed = Routed::new(&subscriber, 1, &granting(&held[..1]), None, None).unwrap();
 	routed.update([Open(Path::empty(), subscriber.origin.snapshot(""))]);
 	routed.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	let stream = routed.stream();
 	// The answer never comes.
 	routed.limit(&granting(&held)).unwrap();
@@ -639,11 +709,11 @@ async fn a_routing_neighbours_claims_wait_for_their_floor() {
 	let mut routed = routing(&subscriber);
 	routed.receive(route(PEER)).unwrap();
 	routed.receive(start("live/a")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty(), "no floor closed the batch");
 
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["live/a"]);
 	let shown = cursor.expect_next_active("live/a").await;
 	assert!(shown.available);
@@ -670,14 +740,14 @@ async fn a_batch_keeps_one_change_per_claim() {
 	assert_eq!(routed.pending.changes.len(), 1);
 
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["live/a"]);
 
 	// One the node was told ends at the next floor.
 	routed.receive(Wire::End { id: 0, lost: false }).unwrap();
 	assert_eq!(routed.pending.changes.len(), 1);
 	routed.receive(Wire::Floor { id: 0, revision: 2 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty());
 }
 
@@ -726,9 +796,9 @@ async fn a_route_to_the_same_node_keeps_its_route_id() {
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
 	routed.receive(start("live/b")).unwrap();
 	routed.receive(Wire::Floor { id: 1, revision: 1 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["live/a", "live/b"]);
-	let nodes: std::collections::BTreeSet<NodeName> = routed.served.keys().map(|(node, _, _)| *node).collect();
+	let nodes: std::collections::BTreeSet<NodeName> = routed.served.claims.keys().map(|(node, _, _)| *node).collect();
 	assert_eq!(nodes, [PEER, other].into_iter().collect());
 }
 
@@ -741,11 +811,11 @@ async fn a_route_end_retires_its_claims() {
 	routed.receive(route(PEER)).unwrap();
 	routed.receive(start("live/a")).unwrap();
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), ["live/a"]);
 
 	routed.receive(Wire::RouteEnd { id: 0 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty());
 	for (what, msg) in [
 		("the claim", Wire::End { id: 0, lost: false }),
@@ -780,7 +850,7 @@ async fn a_closed_session_leaves_its_claims_unavailable() {
 	let mut cursor = consumer.routes();
 	let mut routed = asking(&subscriber, &Permit::default());
 	routed.receive(start("room")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(cursor.expect_next_active("room").await.available);
 
 	drop(routed);
@@ -795,7 +865,7 @@ async fn a_torn_down_origin_lets_go_of_what_closed_sessions_left() {
 	let node = subscriber.origin.route_node().downgrade();
 	let mut routed = asking(&subscriber, &Permit::default());
 	routed.receive(start("room")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	drop(routed);
 	assert!(node.alive(), "the origin keeps what the session left");
 
@@ -813,13 +883,13 @@ async fn an_unowned_origin_lets_go_of_a_request_waiting_on_what_closed_sessions_
 	let node = subscriber.origin.route_node().downgrade();
 	let mut routed = asking(&subscriber, &Permit::default());
 	routed.receive(start("room")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	drop(routed);
 
 	let mut request = std::pin::pin!(consumer.request("room", None));
 	kio::clock::sleep(std::time::Duration::from_millis(1)).await;
 	assert!(
-		futures::poll!(request.as_mut()).is_pending(),
+		futures_util::poll!(request.as_mut()).is_pending(),
 		"an owned origin waits for a session to serve the claim again"
 	);
 
@@ -906,7 +976,7 @@ async fn an_unresolved_claim_outlives_another_prefixs_removal() {
 	let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
 	routed.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
 	routed.update([Open(Path::from_static("b"), subscriber.origin.snapshot("b"))]);
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 
 	// A base and a rest that each fit a path, and together do not.
 	let long = "x".repeat(Path::MAX_BYTES - 8);
@@ -930,12 +1000,12 @@ async fn an_unresolved_claim_outlives_another_prefixs_removal() {
 	assert!(routed.claims[&1].relative.is_none() && routed.claims[&2].relative.is_none());
 
 	routed.update([Close(Path::from_static("b"))]);
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	routed.receive(Wire::End { id: 1, lost: false }).unwrap();
 
 	// Once no earlier prefix is left for it to lie in, it goes with the rest.
 	routed.update([Close(Path::from_static("a"))]);
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(routed.claims.is_empty());
 	let ended = routed.receive(Wire::End { id: 2, lost: false });
 	assert!(matches!(ended, Err(Error::ProtocolViolation)), "{ended:?}");
@@ -968,7 +1038,7 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 			.consume()
 			.with_unlisted(|_| panic!("an announced claim still landing its route is not an unlisted miss")),
 	);
-	let (_client, _server) = futures::join!(
+	let (_client, _server) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -979,7 +1049,8 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
-	);
+	)
+	.await;
 
 	// The claim reaches the node, which shows it to the reader, while the session it
 	// arrived on has yet to land its route.
@@ -998,12 +1069,12 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 	// instead, the reader would wait for a route change that never comes.
 	let stream = upstream.stream();
 	while let Some(output) = stream.try_serve() {
-		upstream.output(&subscriber, output);
+		upstream.output(output);
 	}
 	let minted = kio::clock::timeout(
 		TIMEOUT,
 		kio::wait(|waiter| {
-			upstream.poll(&subscriber, waiter);
+			upstream.poll(waiter);
 			subscriber.sources.poll_pop(waiter)
 		}),
 	)
@@ -1045,9 +1116,45 @@ async fn a_claim_outside_the_limit_counts_once() {
 	routed.receive(Wire::Change { id: 1, claim: claim(1) }).unwrap();
 	routed.limit(&limited("live")).unwrap();
 	routed.limit(&public).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	let refused = routes(&registry).refused;
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
+}
+
+/// A claim no broadcast may be named by never reaches the node, so no other session hears of
+/// it, and costs its peer nothing else.
+#[kio::test]
+async fn an_unpublishable_claim_is_refused_alone() {
+	for refused in ["live/a\nb", "live/../b", "live/*"] {
+		let (mut subscriber, _consumer) = forwarding();
+		let registry = counted(&mut subscriber);
+		let mut routed = asking(&subscriber, &Permit::default());
+		for msg in [start("live/a"), start(refused), start("live/c")] {
+			routed.receive(msg).unwrap();
+		}
+		pump(&mut routed);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+		assert!(routed.claims[&1].filed.is_empty(), "{refused:?} reached the node");
+		let counts = routes(&registry).refused;
+		assert_eq!((counts.scope, counts.total()), (1, 1), "{counts:?}");
+		routed.receive(Wire::End { id: 1, lost: false }).unwrap();
+		pump(&mut routed);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+	}
+}
+
+/// A forwarding neighbour's claim under such a name, from a relay that still admits one, is
+/// not served here, and its session stays up.
+#[kio::test]
+async fn a_routing_neighbours_unpublishable_claim_is_not_served() {
+	let (subscriber, _consumer) = forwarding();
+	let mut routed = routing(&subscriber);
+	routed.receive(route(PEER)).unwrap();
+	routed.receive(start("live/a\nb")).unwrap();
+	routed.receive(start("live/c")).unwrap();
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["live/c"]);
 }
 
 /// A routing neighbour's withdrawals count as received, and an input the route layer
@@ -1065,7 +1172,7 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	routed.receive(Wire::Drain { node: far }).unwrap();
 	let hop = Hop { node: PEER, session: 1 };
 	routed.receive(Wire::Dead { hop, far }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	let counted = routes(&registry);
 	assert_eq!((counted.received.drain, counted.received.dead), (1, 1), "{counted:?}");
 	assert_eq!(counted.closed, Default::default());
@@ -1079,6 +1186,42 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
 	// The session's route stream counts the close, by the kind the route layer gave.
 	assert_eq!(routed.closed(), crate::stats::RouteClose::Malformed);
+}
+
+/// An older relay names a neighbour that sent GOAWAY in a DRAIN, which the session takes,
+/// counts, and otherwise ignores: only the relay's own route drains what it serves. One
+/// naming a node on no route it offered closes the session.
+#[kio::test]
+async fn an_older_relays_drain_is_counted_and_ignored() {
+	let (mut subscriber, _consumer) = forwarding();
+	let registry = counted(&mut subscriber);
+	let mut routed = routing(&subscriber);
+	let node = |id| NodeName {
+		relay: crate::NodeId::new(id).unwrap(),
+		..PEER
+	};
+	routed.receive(route(node(8))).unwrap();
+	routed.receive(start("live/a")).unwrap();
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed);
+	let drains = |routed: &Routed| -> Vec<bool> {
+		(routed.served.claims.values())
+			.map(|served| served.route.route.draining)
+			.collect()
+	};
+	assert_eq!(drains(&routed), [false]);
+
+	routed.receive(Wire::Drain { node: node(8) }).unwrap();
+	pump(&mut routed);
+	assert_eq!(drains(&routed), [false]);
+	routed.receive(draining(node(8))).unwrap();
+	pump(&mut routed);
+	assert_eq!(drains(&routed), [true]);
+	let counted = routes(&registry);
+	assert_eq!((counted.received.drain, counted.sent.drain), (1, 0), "{counted:?}");
+
+	let err = routed.receive(Wire::Drain { node: node(9) });
+	assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
 }
 
 /// A peer that declared no Node ID sends no routes: the close it earns is its role's.
@@ -1108,7 +1251,7 @@ async fn a_claim_back_through_this_relay_counts_as_looped() {
 		claim,
 	};
 	routed.receive(start(looped)).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty());
 	let refused = routes(&registry).refused;
 	assert_eq!((refused.looped, refused.total()), (1, 1), "{refused:?}");
@@ -1129,13 +1272,13 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	routed.receive(route(far)).unwrap();
 	routed.receive(start("live/a")).unwrap();
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty());
 	assert_eq!(routes(&registry).refused.scope, 1);
 
 	// The route drains, so the node hands the claim over again with its new rank.
-	routed.receive(Wire::Drain { node: far }).unwrap();
-	pump(&mut routed, &subscriber);
+	routed.receive(draining(far)).unwrap();
+	pump(&mut routed);
 	let refused = routes(&registry).refused;
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
 }
@@ -1165,14 +1308,14 @@ async fn ended_routes_and_claims_give_back_their_room() {
 	}
 	assert_eq!(routed.pending.live.len(), BURST as usize);
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed).len(), BURST as usize);
 
 	for id in 0..BURST {
 		routed.receive(Wire::End { id, lost: false }).unwrap();
 	}
 	routed.receive(Wire::Floor { id: 0, revision: 2 }).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert!(served(&routed).is_empty());
 
 	// Routes to as many other nodes, each ended.
@@ -1186,13 +1329,12 @@ async fn ended_routes_and_claims_give_back_their_room() {
 	for id in 1..=BURST {
 		routed.receive(Wire::RouteEnd { id }).unwrap();
 	}
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 
 	let tables = [
 		("claims", routed.claims.capacity()),
-		("served", routed.served.capacity()),
+		("served", routed.served.claims.capacity()),
 		("batch", routed.pending.live.capacity()),
-		("slots", routed.held.capacity()),
 		("routes", routed.routes.capacity()),
 		("named", routed.named.capacity()),
 	];
@@ -1201,54 +1343,124 @@ async fn ended_routes_and_claims_give_back_their_room() {
 	}
 }
 
+/// A peer's claim on a node limited to exact paths is filed where the origin files a producer's:
+/// at each exact path beneath it that the permit covers and the origin publishes, in the space
+/// of the origin's root. At an exact path, it is filed only there when shown where it was made,
+/// since it may be a broadcast, and at the exact paths beneath too when shown beneath that.
+#[test]
+fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
+	let paths = |paths: &[&str]| paths.iter().map(|path| Path::new(path).unwrap()).collect::<Vec<_>>();
+	let (origin, _driver) =
+		crate::origin::Producer::new(crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()));
+	let filed = |origin: &crate::origin::Producer, permit: &Permit, path: &str, above: u64| {
+		super::filing(
+			origin,
+			origin.root(),
+			&crate::auth::Members::from(origin.allowed()).intersect(&crate::auth::View::from(permit).limit),
+			&Path::new(path).unwrap(),
+			&claim(above),
+		)
+		.iter()
+		.map(ToString::to_string)
+		.collect::<Vec<_>>()
+	};
+
+	// Only what the permit covers.
+	let exact = origin.scope_exact("", &paths(&["room", "lobby"])).unwrap();
+	assert_eq!(filed(&exact, &limited("room"), "", 0), ["room"]);
+	assert_eq!(filed(&exact, &Permit::default(), "", 0), ["lobby", "room"]);
+
+	// Between nested exact paths, at the deeper one; at an exact path, only there, since the
+	// peer's announcement may be a broadcast, unless shown beneath where the claim was made.
+	let nested = origin.scope_exact("t", &paths(&["room", "room/a/b"])).unwrap();
+	assert_eq!(filed(&nested, &Permit::default(), "t/room/a", 0), ["t/room/a/b"]);
+	assert_eq!(filed(&nested, &Permit::default(), "t/room", 0), ["t/room"]);
+	assert_eq!(
+		filed(&nested, &Permit::default(), "t/room", 1),
+		["t/room", "t/room/a/b"]
+	);
+
+	// Not at an exact path the origin no longer publishes.
+	let excluded = nested.exclude("room/a/b").unwrap();
+	assert!(filed(&excluded, &Permit::default(), "t/room/a", 0).is_empty());
+}
+
 /// A limit change re-files only the claims a changed prefix reaches, which leaves every
 /// claim filed where re-filing them all would: checked over seeded runs of claims and limits
-/// drawn from one small tree, so they nest, overlap, and repeat.
+/// drawn from one small tree, so they nest, overlap, and repeat: 128 runs on an origin
+/// without exact paths, then 128 on origins limited to exact paths, with claims shown at or
+/// beneath where they were made, each from its own seed.
 #[kio::test]
 async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 	const PATHS: [&str; 10] = ["a", "a/b", "a/b!", "a/b!/c", "a/b/c", "a/c", "b", "b/a", "b/a/d", "c"];
-	let mut seed: u64 = 0x5eed_f11e;
-	let mut next = move |below: usize| {
-		seed ^= seed << 13;
-		seed ^= seed >> 7;
-		seed ^= seed << 17;
-		(seed % below as u64) as usize
-	};
-	for _ in 0..128 {
-		let (subscriber, _consumer) = subscriber();
-		let mut routed = asking(&subscriber, &Permit::default());
-		for _ in 0..next(12) {
-			let start = Wire::Start {
-				suffix: PathRef::literal(Path::new(PATHS[next(PATHS.len())]).unwrap()),
-				identity: Identity::random(),
-				claim: claim(0),
-			};
-			routed.receive(start).unwrap();
-		}
-		for _ in 0..8 {
-			let permit = match next(4) {
-				0 => Permit::default(),
-				_ => Permit::limited(
-					(0..next(4))
-						.map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap())
-						.collect(),
-				),
-			};
-			routed.limit(&permit).unwrap();
-			let scope = permit.limiting(subscriber.origin.allowed());
-			for wire in routed.claims.values() {
-				let path = wire.path.as_ref().unwrap();
-				let relative = path.strip_prefix(&routed.root).unwrap();
-				let filing: Vec<_> = crate::origin::filed(&scope, &relative, |p| {
-					routed
-						.root
-						.join(p)
-						.is_ok_and(|path| subscriber.origin.publishable(&path))
-				})
-				.into_iter()
-				.map(|(p, _)| routed.root.join(&p).unwrap())
-				.collect();
-				assert_eq!(wire.filed, filing, "{path} under {permit:?}");
+	for (exact, mut seed) in [(false, 0x5eed_f11e_u64), (true, 0x5eed_e8ac)] {
+		let mut next = move |below: usize| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			(seed % below as u64) as usize
+		};
+		for _ in 0..128 {
+			let (mut subscriber, _consumer) = subscriber();
+			if exact {
+				let exact: Vec<Path> = (0..4).map(|_| Path::new(PATHS[next(PATHS.len())]).unwrap()).collect();
+				subscriber.origin = subscriber.origin.scope_exact("", &exact).unwrap();
+			}
+			let mut routed = asking(&subscriber, &Permit::default());
+			for _ in 0..next(12) {
+				let path = Path::new(PATHS[next(PATHS.len())]).unwrap();
+				// Shown beneath where it was made, a claim spreads over the exact paths beneath it.
+				let above = match exact {
+					true => next(path.parts().count() + 1) as u64,
+					false => 0,
+				};
+				let start = Wire::Start {
+					suffix: PathRef::literal(path),
+					identity: Identity::random(),
+					claim: claim(above),
+				};
+				routed.receive(start).unwrap();
+			}
+			for _ in 0..8 {
+				let permit = match next(4) {
+					0 => Permit::default(),
+					_ => Permit::limited(
+						(0..next(4))
+							.map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap())
+							.collect(),
+					),
+				};
+				routed.limit(&permit).unwrap();
+				let scope = permit.limiting(subscriber.origin.allowed());
+				for wire in routed.claims.values() {
+					let path = wire.path.as_ref().unwrap();
+					let relative = path.strip_prefix(&routed.root).unwrap();
+					// Nothing is filed for a path the origin would refuse, and an origin limited to exact
+					// paths files where it files a producer's claim.
+					let covers = |at: &Path| {
+						at.strip_prefix(&routed.root)
+							.is_some_and(|at| scope.matches(at.as_str()))
+					};
+					let spread = wire.claim.item.above > 0;
+					let exact = match subscriber.origin.publishable(path) {
+						true => (subscriber.origin.filed_exact(path, spread, covers))
+							.map(|filed| filed.into_iter().map(|(at, _)| at).collect()),
+						false => Some(Vec::new()),
+					};
+					let mut filing: Vec<_> = exact.unwrap_or_else(|| {
+						crate::origin::filed(&scope, &relative, |p| {
+							routed
+								.root
+								.join(p)
+								.is_ok_and(|path| subscriber.origin.publishable(&path))
+						})
+						.into_iter()
+						.map(|(p, _)| routed.root.join(&p).unwrap())
+						.collect()
+					});
+					filing.sort();
+					assert_eq!(wire.filed, filing, "{path} under {permit:?}");
+				}
 			}
 		}
 	}
@@ -1262,7 +1474,7 @@ async fn a_claim_filed_at_an_escaped_limit_counts_its_segments() {
 	let mut cursor = consumer.routes();
 	let mut routed = asking(&subscriber, &limited(r"a\/b/c"));
 	routed.receive(start("")).unwrap();
-	pump(&mut routed, &subscriber);
+	pump(&mut routed);
 	assert_eq!(served(&routed), [r"a\/b/c"]);
 	assert_eq!(cursor.expect_next_active(r"a\/b/c").await.lane.above, 2);
 }
@@ -1307,4 +1519,417 @@ async fn a_second_live_claim_of_one_broadcast_is_refused() {
 		routed.receive(Wire::End { id: 0, lost: false }).unwrap();
 		routed.receive(start()).unwrap();
 	}
+}
+
+/// The paths a fresh listing of `consumer` shows a route at that a route reaches.
+async fn reachable(consumer: &crate::origin::Consumer) -> Vec<String> {
+	let mut cursor = consumer.routes();
+	listed(&mut cursor, &mut Default::default()).await
+}
+
+/// The paths `cursor` shows a route at that a route reaches, with what it showed before in `shown`.
+async fn listed(
+	cursor: &mut crate::origin::Routes,
+	shown: &mut std::collections::BTreeMap<String, bool>,
+) -> Vec<String> {
+	use crate::origin::RouteKind;
+	while let Ok(Some(event)) = kio::clock::timeout(std::time::Duration::from_secs(1), cursor.next()).await {
+		let prefix = event.announce.prefix.to_string();
+		match event.kind {
+			RouteKind::End | RouteKind::Offline => shown.remove(&prefix),
+			_ => shown.insert(prefix, event.announce.route.available),
+		};
+	}
+	(shown.iter())
+		.filter(|(_, available)| **available)
+		.map(|(prefix, _)| prefix.clone())
+		.collect()
+}
+
+/// A subscriber whose origin is limited to exactly `paths`, with the consumer of the whole origin.
+fn exact(paths: &[&str]) -> (Subscriber, crate::origin::Consumer) {
+	let (mut subscriber, consumer) = subscriber();
+	let paths: Vec<Path> = paths.iter().map(|path| Path::new(path).unwrap()).collect();
+	subscriber.origin = subscriber.origin.scope_exact("", &paths).unwrap();
+	(subscriber, consumer)
+}
+
+/// A claim at `path` from the peer.
+fn started(path: &'static str, claim: Claim<Attr>) -> Wire {
+	Wire::Start {
+		suffix: PathRef::literal(Path::from_static(path)),
+		identity: Identity::random(),
+		claim,
+	}
+}
+
+/// A peer's claim filed between nested exact paths keeps the lowest link priority on its way, as
+/// every claim the node serves does, so a route through a demoted upstream still ranks behind.
+#[kio::test]
+async fn a_claim_between_exact_paths_keeps_its_link_priority() {
+	let (subscriber, consumer) = exact(&["room", "room/a/b"]);
+	let mut cursor = consumer.routes();
+	let mut routed = asking(&subscriber, &Permit::default());
+	routed
+		.receive(started(
+			"room/a",
+			Claim {
+				priority: -3,
+				..claim(0)
+			},
+		))
+		.unwrap();
+	pump(&mut routed);
+	assert_eq!(cursor.expect_next_active("room/a/b").await.lane.above, 1);
+	let [(_, served)] = routed.served.claims.iter().collect::<Vec<_>>()[..] else {
+		panic!("served once");
+	};
+	assert_eq!(served.route.route.lane.priority, Some(-3));
+}
+
+/// A peer's claim first heard unavailable between nested exact paths is not filed at all, as the
+/// node holds back any claim no route was ever heard to reach, so it never shadows a working route.
+#[kio::test]
+async fn an_unavailable_claim_between_exact_paths_shadows_nothing() {
+	let (subscriber, consumer) = exact(&["room", "room/a/b"]);
+	let _working = subscriber.origin.claim("room", Default::default()).unwrap();
+	let mut routed = asking(&subscriber, &Permit::default());
+	routed
+		.receive(started(
+			"room/a",
+			Claim {
+				unavailable: true,
+				..claim(0)
+			},
+		))
+		.unwrap();
+	pump(&mut routed);
+	assert!(served(&routed).is_empty());
+	assert_eq!(reachable(&consumer).await, ["room", "room/a/b"]);
+	let mut listing = consumer.routes();
+	while let Ok(Some(event)) = kio::clock::timeout(std::time::Duration::from_secs(1), listing.next()).await {
+		assert!(event.announce.route.node.is_none(), "{event:?}");
+	}
+}
+
+/// A peer that finished its stream answers nothing more: a later permit change files none of its
+/// claims again, between exact paths or not.
+#[kio::test]
+async fn a_permit_change_after_finish_files_nothing() {
+	let (subscriber, consumer) = exact(&["room/a", "room/b"]);
+	let mut routed = asking(&subscriber, &Permit::default());
+	routed.receive(start("room")).unwrap();
+	pump(&mut routed);
+	assert_eq!(reachable(&consumer).await, ["room/a", "room/b"]);
+
+	routed.finish();
+	pump(&mut routed);
+	assert!(reachable(&consumer).await.is_empty());
+	routed.limit(&limited("room/a")).unwrap();
+	pump(&mut routed);
+	assert!(reachable(&consumer).await.is_empty());
+	routed.limit(&Permit::default()).unwrap();
+	pump(&mut routed);
+	assert!(reachable(&consumer).await.is_empty());
+}
+
+/// A peer that leaves before its initial set is in releases the origin's readers, but the
+/// session never reads as holding that set.
+#[kio::test]
+async fn a_peer_leaving_first_never_syncs_the_session() {
+	let (mut subscriber, _consumer) = exact(&["room"]);
+	let (landing, unsynced) = crate::model::Landing::new();
+	subscriber.origin = subscriber.origin.clone().with_landing(landing);
+	let mut routed = asking(&subscriber, &Permit::default());
+	assert_eq!(*unsynced.read(), 1);
+	routed.finish();
+	routed.finish();
+	routed.release();
+	assert_eq!(*unsynced.read(), 1);
+}
+
+/// A claim of `identity` at `path` from the peer.
+fn started_as(path: &str, identity: &Identity, claim: Claim<Attr>) -> Wire {
+	Wire::Start {
+		suffix: PathRef::literal(Path::new(path).unwrap()),
+		identity: identity.clone(),
+		claim,
+	}
+}
+
+/// What the session serves into the origin that a route reaches: each path and identity with the
+/// Above, epoch and cost of the claim the node holds there.
+fn held(routed: &Routed) -> std::collections::BTreeMap<(Path, Identity), (u8, u64, crate::origin::Cost)> {
+	(routed.served.claims.iter())
+		.filter(|(_, served)| served.route.route.available)
+		.map(|((_, path, identity), served)| {
+			let route = &served.route.route;
+			(
+				(path.clone(), identity.clone()),
+				(route.lane.above, route.epoch, route.cost),
+			)
+		})
+		.collect()
+}
+
+/// A source claiming the root through exact `room` and `room/a/b` shows its claim at both, and a
+/// node limited to those paths files the first at both too. Either claim ending leaves the other
+/// filed at `room/a/b`, and the filing goes only with the last of them.
+#[kio::test]
+async fn overlapping_filings_of_one_identity_outlive_either_claim() {
+	for first in [0, 1] {
+		let (subscriber, _consumer) = exact(&["room", "room/a/b"]);
+		let mut routed = asking(&subscriber, &Permit::default());
+		let identity = Identity::random();
+		routed.receive(started_as("room", &identity, claim(1))).unwrap();
+		routed.receive(started_as("room/a/b", &identity, claim(3))).unwrap();
+		pump(&mut routed);
+		assert_eq!(served(&routed), ["room", "room/a/b"], "{first}");
+
+		// A broadcast takes over one of the source's paths, which moves the claim it showed there:
+		// lost, since the claim itself goes on. An ended claim ends every copy the node holds.
+		routed.receive(Wire::End { id: first, lost: true }).unwrap();
+		pump(&mut routed);
+		let left: &[&str] = match first {
+			0 => &["room/a/b"],
+			_ => &["room", "room/a/b"],
+		};
+		assert_eq!(served(&routed), left, "{first}");
+		let deeper = (Path::from_static("room/a/b"), identity.clone());
+		assert_eq!(held(&routed)[&deeper].0, 3, "{first}");
+
+		routed
+			.receive(Wire::End {
+				id: 1 - first,
+				lost: true,
+			})
+			.unwrap();
+		pump(&mut routed);
+		assert!(served(&routed).is_empty(), "{first}");
+	}
+}
+
+/// The node holds, at each place and for each identity, the claim a fresh look at every live claim
+/// of the peer ranks first, however the peer's claims of one identity overlap as they start,
+/// change and end and as the permit moves: checked over seeded runs on origins limited to exact
+/// paths drawn from one small tree, so they nest, with claims of two identities shown at or
+/// beneath where they were made.
+#[kio::test]
+async fn overlapping_claims_are_held_as_a_fresh_look_would() {
+	const PATHS: [&str; 8] = ["a", "a/b", "a/b/c", "a/b/c/d", "a/c", "b", "b/a", "b/a/d"];
+	let mut seed: u64 = 0x5eed_0f1a;
+	let mut next = move |below: usize| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed % below as u64) as usize
+	};
+	let identities = [Identity::random(), Identity::random()];
+	for _ in 0..128 {
+		let exact: Vec<&str> = (0..4).map(|_| PATHS[next(PATHS.len())]).collect();
+		let (subscriber, _consumer) = self::exact(&exact);
+		let mut routed = asking(&subscriber, &Permit::default());
+		// The live claims by Announce ID: path, identity and claim.
+		let mut live: std::collections::BTreeMap<u64, (Path, Identity, Claim<Attr>)> = Default::default();
+		let mut started = 0;
+		for _ in 0..24 {
+			match next(6) {
+				0..=2 => {
+					let path = Path::new(PATHS[next(PATHS.len())]).unwrap();
+					let identity = identities[next(identities.len())].clone();
+					if live.values().any(|(at, of, _)| *at == path && *of == identity) {
+						continue;
+					}
+					// Of a cost of its own, so the node shows which of two claims tying otherwise it holds.
+					let claim = Claim {
+						item: Attr {
+							epoch: next(2) as u64,
+							above: next(path.parts().count() + 1) as u64,
+						},
+						cost: next(4) as u64,
+						..claim(0)
+					};
+					routed
+						.receive(started_as(path.as_str(), &identity, claim.clone()))
+						.unwrap();
+					live.insert(started, (path, identity, claim));
+					started += 1;
+				}
+				3 if !live.is_empty() => {
+					let id = *live.keys().nth(next(live.len())).unwrap();
+					let (path, _, claim) = live.get_mut(&id).unwrap();
+					claim.item.above = next(path.parts().count() + 1) as u64;
+					let claim = claim.clone();
+					routed.receive(Wire::Change { id, claim }).unwrap();
+				}
+				4 if !live.is_empty() => {
+					let id = *live.keys().nth(next(live.len())).unwrap();
+					live.remove(&id);
+					// Lost, as a claim moved off a path is: an ended one ends every copy of it.
+					routed.receive(Wire::End { id, lost: true }).unwrap();
+				}
+				5 => {
+					let permit = match next(3) {
+						0 => Permit::default(),
+						_ => limited(PATHS[next(PATHS.len())]),
+					};
+					routed.limit(&permit).unwrap();
+				}
+				_ => continue,
+			}
+			pump(&mut routed);
+
+			// Each live claim's filing, and the claim ranking first at each place: the closest to
+			// its own path, then the newest, then the one shown deepest. Its cost carries the link's.
+			let mut expected: std::collections::BTreeMap<(Path, Identity), _> = Default::default();
+			for (path, identity, claim) in live.values() {
+				let depth = path.parts().count();
+				for at in super::filing(&subscriber.origin, &routed.root, &routed.scope, path, claim) {
+					let above = claim.item.above + (at.parts().count() - depth) as u64;
+					let rank = (above, std::cmp::Reverse(claim.item.epoch), std::cmp::Reverse(depth));
+					let held = (above as u8, claim.item.epoch, crate::origin::Cost::new(claim.cost + 1));
+					let first = expected.entry((at, identity.clone())).or_insert((rank, held));
+					if rank < first.0 {
+						*first = (rank, held);
+					}
+				}
+			}
+			let expected: std::collections::BTreeMap<_, _> =
+				(expected.into_iter()).map(|(key, (_, held))| (key, held)).collect();
+			assert_eq!(held(&routed), expected, "exact {exact:?}");
+
+			// Each claim is counted at each place it is filed, or once while it is filed nowhere.
+			let mut counted = (0, 0);
+			for wire in routed.claims.values() {
+				counted.0 += wire.filed.len().max(1);
+				counted.1 += match wire.filed.is_empty() {
+					true => wire.path.as_ref().unwrap().len(),
+					false => wire.filed.iter().map(|at| at.len()).sum(),
+				};
+			}
+			assert_eq!(taken(&subscriber, usize::MAX, usize::MAX), counted, "exact {exact:?}");
+		}
+	}
+}
+
+/// A peer's claim at exact `room` with nested exact `room/a/b` changes how far above `room` it was
+/// made, in the same run: shown where it was made, the filing at `room` serves `room/a/b` too, and
+/// shown beneath, it serves only `room`, whichever way the change goes. A covering listing for a
+/// reader limited to `room/a/b`, open across the change, shows it at `room` only while it serves
+/// that, and a request for `room/a/b` is served through it.
+#[kio::test]
+async fn a_change_of_above_moves_what_an_exact_filing_serves() {
+	const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+	let (subscriber, consumer) = exact(&["room", "room/a/b"]);
+	let deeper = consumer.scope_exact("", &[Path::from_static("room/a/b")]).unwrap();
+	let identity = Identity::random();
+	let change = |above| Wire::Change {
+		id: 0,
+		claim: claim(above),
+	};
+	for (start, then) in [(1, 0), (0, 1)] {
+		let mut routed = asking(&subscriber, &Permit::default());
+		// The peer's initial set is in, so a request no longer waits for it.
+		routed.receive(Wire::Synced { prefix: 0 }).unwrap();
+		routed.release();
+		routed.receive(started_as("room", &identity, claim(start))).unwrap();
+		pump(&mut routed);
+		let mut listing = deeper.clone().covering().routes();
+		let mut shown = Default::default();
+		let before: &[&str] = match start {
+			0 => &["room"],
+			_ => &["room/a/b"],
+		};
+		assert_eq!(listed(&mut listing, &mut shown).await, before);
+		routed.receive(change(then)).unwrap();
+		pump(&mut routed);
+		match then {
+			0 => {
+				assert_eq!(served(&routed), ["room"]);
+				assert_eq!(listed(&mut listing, &mut shown).await, ["room"]);
+				let _request = kio::clock::sim::spawn({
+					let consumer = consumer.clone();
+					async move { consumer.request("room/a/b", None).await.map(|_| ()) }
+				});
+				let minted = kio::clock::timeout(
+					TIMEOUT,
+					kio::wait(|waiter| {
+						routed.poll(waiter);
+						subscriber.sources.poll_pop(waiter)
+					}),
+				)
+				.await
+				.expect("the request reaches the claim at `room`")
+				.unwrap();
+				assert_eq!(minted.path.as_str(), "room/a/b");
+			}
+			_ => {
+				assert_eq!(served(&routed), ["room", "room/a/b"]);
+				assert_eq!(listed(&mut listing, &mut shown).await, ["room/a/b"]);
+			}
+		}
+		routed.receive(Wire::End { id: 0, lost: false }).unwrap();
+		pump(&mut routed);
+		assert!(served(&routed).is_empty());
+	}
+}
+
+#[kio::test]
+async fn initially_unavailable_filing_cannot_hide_a_covering_claim() {
+	let (subscriber, _consumer) = exact(&["room", "room/a/b"]);
+	let mut routed = asking(&subscriber, &Permit::default());
+	let identity = Identity::random();
+	let mut unavailable = claim(3);
+	unavailable.unavailable = true;
+	routed
+		.receive(started_as("room/a/b", &identity, unavailable.clone()))
+		.unwrap();
+	routed.receive(started_as("room", &identity, claim(1))).unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+
+	routed.receive(Wire::Change { id: 0, claim: claim(3) }).unwrap();
+	routed
+		.receive(Wire::Change {
+			id: 0,
+			claim: unavailable,
+		})
+		.unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["room"]);
+
+	// Revoking the filing forgets the run. Widening cannot take it again while unavailable.
+	routed.limit(&limited("elsewhere")).unwrap();
+	routed.limit(&Permit::default()).unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+}
+
+#[kio::test]
+async fn looped_filing_cannot_displace_a_covering_claim() {
+	let (subscriber, _consumer) = exact(&["room", "room/a/b"]);
+	let mut routed = asking(&subscriber, &Permit::default());
+	let identity = Identity::random();
+	routed.receive(started_as("room", &identity, claim(1))).unwrap();
+	let mut looped = claim(3);
+	looped.chain.push(routed.me.relay);
+	routed
+		.receive(started_as("room/a/b", &identity, looped.clone()))
+		.unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+	routed.limit(&limited("elsewhere")).unwrap();
+	routed.limit(&Permit::default()).unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
+
+	let mut clean = claim(3);
+	clean.cost = 7;
+	routed.receive(Wire::Change { id: 1, claim: clean }).unwrap();
+	pump(&mut routed);
+	let deeper = (Path::from_static("room/a/b"), identity);
+	assert_eq!(held(&routed)[&deeper].2, crate::origin::Cost::new(8));
+	routed.receive(Wire::Change { id: 1, claim: looped }).unwrap();
+	pump(&mut routed);
+	assert_eq!(served(&routed), ["room", "room/a/b"]);
 }

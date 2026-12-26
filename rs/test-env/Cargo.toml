@@ -12,7 +12,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-kla = { workspace = true }
+klaw = { workspace = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../workspace-hack" }
+
+[lints]
+workspace = true

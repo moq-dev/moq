@@ -9,17 +9,18 @@ import { Duration, type Instant } from "@moq/clock";
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
-import type { Charge, Pool } from "./cache.ts";
+import type { Charge, Edges, Pool, Shed } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
-import type { Delivered, Judged } from "./delivered.ts";
+import type { Delivered } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
-import type { Flying } from "./fill.ts";
+import type { Flying, Requests } from "./fill.ts";
 import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import type { MessageLocation } from "./ietf/parameters.ts";
+import type { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
@@ -37,7 +38,7 @@ import type {
 	Subscription,
 	WireRecord,
 } from "./track.ts";
-import { max, min, UNBOUNDED } from "./util/key.ts";
+import { max, min } from "./util/key.ts";
 import type { Budget, Holdings, Resolved, Window } from "./window.ts";
 import type { Advertised, Advertisements, FetchState } from "./wire.ts";
 
@@ -111,6 +112,15 @@ export function hiddenBelow(prefix: Path.Valid, path: Path.Valid): boolean {
 }
 
 /**
+ * Those of the `candidates` that serve the absolute path `at`, at or beneath where they are filed:
+ * one whose handle is limited to exact paths serves only those.
+ */
+export function claiming<T extends Advertised>(candidates: readonly T[], at: Path.Valid): readonly T[] {
+	if (candidates.every(({ only }) => only?.admits(at) ?? true)) return candidates;
+	return candidates.filter(({ only }) => only?.admits(at) ?? true);
+}
+
+/**
  * Where each carried route lands under the requested prefix: its suffix beneath the
  * prefix, or the empty suffix for a route above it, where the most specific such route
  * wins the way a request through the prefix would resolve. Only a candidate `shows` admits
@@ -142,7 +152,7 @@ export function presented(
 		if (!carries(covered)) continue;
 		if (Path.hasPrefix(covered, prefix)) {
 			const depth = Path.parts(covered).length;
-			candidates.forEach((candidate, order) => {
+			claiming(candidates, at).forEach((candidate, order) => {
 				if (!shows(candidate, prefix)) return;
 				// Hold the empty suffix's place in the order the table lists its first claim.
 				if (covering.length === 0) out.set(Path.empty(), candidate);
@@ -216,8 +226,8 @@ export function arrival(ref: object): number {
 /**
  * The best of the most specific claims among `filed`, which all cover `path`: a claim shown above
  * its own prefix counts for the shallower prefix it is really at, and claims of one prefix rank
- * against each other wherever each is filed. Only an identity's highest epoch among them (and
- * `others`, of the same claim when `exact`) is eligible; one that `serves` `path` ranks ahead, then
+ * against each other wherever each is filed. Only an identity's highest epoch among them is eligible.
+ * One that `serves` `path` ranks ahead, then
  * {@link compareTier}, then {@link compareTie}. Mirrors `RouteTable::best_route` in rs/moq-net,
  * and with `serves`, `RouteTable::best_at_root`.
  */
@@ -225,18 +235,20 @@ export function bestOfTier<T>(
 	path: Path.Valid,
 	filed: readonly Filed<T>[],
 	options: {
-		others?: (specificity: number) => readonly WireRoute[];
 		serves?: (entry: Filed<T>) => boolean;
 	} = {},
 ): Filed<T> | undefined {
-	const { others = () => [], serves = () => true } = options;
+	const { serves = () => true } = options;
 	const specificity = (entry: Filed<T>) => entry.depth - Number(entry.route.above ?? 0n);
 	// A loop, not a spread: a table may hold more candidates than a call takes arguments.
 	let most = Number.NEGATIVE_INFINITY;
 	for (const entry of filed) most = Math.max(most, specificity(entry));
 	const tier = filed.filter((entry) => specificity(entry) === most);
 	// One claim prefix: an identity's epochs compare across the whole tier.
-	const epochs = new Epochs([...tier.map((entry) => entry.route), ...others(most)], () => 0n);
+	const epochs = new Epochs(
+		tier.map((entry) => entry.route),
+		() => 0n,
+	);
 	let best: Filed<T> | undefined;
 	for (const entry of tier) {
 		if (epochs.supersedes(entry.route)) continue;
@@ -310,7 +322,7 @@ export function within(path: Path.Valid, scopes: Iterable<Path.Prefixes | undefi
  */
 export interface FoldTerms {
 	budget: Budget;
-	ranges: Judged | undefined;
+	ranges: Window | undefined;
 }
 
 export interface Run {
@@ -429,45 +441,40 @@ export function holeError(hole: Hole): Error {
 	}
 }
 
-/** The groups a reader reads, and the exclusive end it stops at; undefined before its ranges resolve. */
+/**
+ * The groups a reader reads, which its memoized walks hold for, and the local exclusive end it is
+ * judged below; undefined before its ranges resolve.
+ */
 export type Coverage = { runs: readonly Run[]; cap?: bigint } | undefined;
 
 /**
  * Whether `run` settles a reader judging under `budget` with `coverage`. Any run but a received
- * stale one does. A stale verdict holds for a reader no wider than the budget it was judged under
- * that reads every group above the run's start: its own successor and edge are then no older than
- * those the verdict was judged against, since a group's verdict looks only above it. An uncapped
- * reader reads them past the live edge; a capped one only when the upstream judged within the very
- * cap it has (`run.cap`), else the verdict may rest on groups above the cap it never sees. A reader
- * whose budget varies by group is held to its widest. Mirrors the Rust `settles`.
+ * stale one does. A stale verdict holds for a reader no wider than the budget it was judged under,
+ * whatever its ranges: it is judged against every group above, as the upstream judged it, and any
+ * group landing since only ages it further. A capped reader has yet to see the groups past its cap,
+ * so it settles only on a verdict judged within that very cap (`run.cap`), and one whose ranges are
+ * not placed yet settles on none. A reader whose budget varies by group is held to its widest over
+ * the run; see {@link settled} for the parts that settle on their own.
+ * Mirrors the Rust `settles`.
  */
 export function settles(run: Run & Hole, budget: Budget, coverage: Coverage): boolean {
 	if (run.maxAge === undefined) return true;
-	if ((budget.isUniform() ? budget.at(run.start) : budget.widest()) > run.maxAge) return false;
-	if (coverage === undefined) return false;
-	const { cap } = coverage;
-	if (cap !== undefined && run.cap !== cap) return false;
-	const above = run.start + 1n;
-	const end = cap ?? UNBOUNDED;
-	if (above >= end) return true;
-	const held = coverage.runs.find((run) => run.start <= above && above < run.end);
-	return held !== undefined && held.end >= end;
+	if (budget.maxIn(run.start, run.end) > run.maxAge) return false;
+	return coverage !== undefined && (coverage.cap === undefined || run.cap === coverage.cap);
 }
 
 /**
- * Where `run` starts settling a reader judging under `budget` with `coverage`: its start, or else
- * the start of one of the reader's ranges inside it, that piece judged as a run of its own, since the
- * keys below it lie outside what the reader reads. Undefined when no part of it settles the reader;
- * see {@link settles}. Mirrors the Rust `settled_from`.
+ * The parts of `run` that settle the reader, lowest first: `run` whole, or cut where its budget
+ * changes, so history beside a live join never has the join ask again for what expired under it.
+ * Everything folding, adopting, or asking past a drop cuts it here, so no part one of them takes as
+ * settled goes unreported by another; see {@link settles}. Mirrors the Rust `settled`.
  */
-export function settledFrom(run: Run & Hole, budget: Budget, coverage: Coverage): bigint | undefined {
-	if (settles(run, budget, coverage)) return run.start;
-	for (const held of coverage?.runs ?? []) {
-		if (held.start <= run.start) continue;
-		if (held.start >= run.end) break;
-		if (settles({ ...run, start: held.start }, budget, coverage)) return held.start;
-	}
-	return undefined;
+export function settled<T extends Run & Hole>(run: T, budget: Budget, coverage: Coverage): T[] {
+	if (run.maxAge === undefined) return [run];
+	return budget
+		.runs(run.start, run.end)
+		.map(([part]) => ({ ...run, ...part }))
+		.filter((part) => settles(part, budget, coverage));
 }
 
 /** A run of keys given up, with why. */
@@ -559,6 +566,18 @@ export function subtractRuns<R extends Run>(runs: readonly R[], cut: readonly Ru
 		if (from < run.end) kept.push({ ...run, start: from, end: run.end });
 	}
 	return kept;
+}
+
+/** Every key in any of `lists` as sorted, disjoint, non-adjacent runs, in one pass over sorted lists. */
+export function mergeRuns(...lists: (readonly Run[])[]): Run[] {
+	const merged: Run[] = [];
+	for (const { start, end } of lists.flat().sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))) {
+		if (start >= end) continue;
+		const last = merged[merged.length - 1];
+		if (last && start <= last.end) last.end = max(last.end, end);
+		else merged.push({ start, end });
+	}
+	return merged;
 }
 
 /**
@@ -671,14 +690,11 @@ export interface ReadGroupFrame {
 }
 
 /**
- * The groups a group moved onto another copy is judged within: its logical reader's window below
- * that reader's cursor cap. Not the copy's own, which a route switch starts at its boundary.
+ * What a group moved onto another copy is judged by: its logical reader's budget and cursor cap.
+ * Not the cap of the copy it moved off, which a route switch puts at its boundary.
  */
 export interface Within {
-	contains: (key: bigint) => boolean;
 	end: () => bigint | undefined;
-	/** Where the reader's window runs past every group from (see `Window.openFrom`). */
-	openFrom: () => bigint | undefined;
 	/** How long each group stays worth delivering, as the logical reader's own ranges set it. */
 	budget: () => Budget;
 	/** What can change either. */
@@ -701,6 +717,39 @@ export interface SkipRunCursor {
 	pop(): Run | undefined;
 }
 
+/**
+ * The oldest group a lite-07 upstream said it holds, answering its live ranges that reach back.
+ * Mirrors the Rust `Oldest`.
+ */
+export interface Oldest {
+	group: bigint;
+	/**
+	 * The last time those ranges reach, undefined while one follows the live edge. A reader past it
+	 * waits for an answer of its own, which names the edge its groups are judged against.
+	 */
+	through?: bigint;
+}
+
+/**
+ * How far the live ranges a lite-07 upstream answered bring what is published next, so the latest
+ * group a copy knows of is the publisher's: one fed bounded history alone stops hearing of it. Mirrors
+ * the Rust `Latest`.
+ */
+export interface Latest {
+	/** The last time those ranges reach, undefined while one never ends. */
+	through?: bigint;
+}
+
+/**
+ * A reader's group cursor: an inclusive start, an exclusive end, and the local cap alone, below which
+ * every group counts toward drift whatever the ranges read.
+ */
+export interface ReadCursor {
+	start: bigint;
+	end?: bigint;
+	cap?: bigint;
+}
+
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
 	/** Whether a containing front judged this arrival stale on another copy. */
@@ -712,18 +761,13 @@ export interface ResumeShell {
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
 	readonly subscription: Getter<Subscription | undefined>;
 	/**
-	 * The join tick each of the reader's ranges was added at, in order, 0 for one that doesn't join
-	 * live: each copy it asks takes an answer recorded since (see `hooks.stampSubscriber`).
-	 */
-	since(): readonly number[];
-	/**
 	 * Whether the reader's ranges last changed by a retune alone, each live join kept where it joined
 	 * under another max: each copy then retunes its own in place, and otherwise is asked whole,
 	 * restated. Mirrors the Rust `Change::Edit` against `Change::All`.
 	 */
 	retuned(): boolean;
-	/** The reader's group cursor: an inclusive start and an exclusive end. */
-	readonly cursor: Getter<{ start: bigint; end?: bigint }>;
+	/** The reader's group cursor. */
+	readonly cursor: Getter<ReadCursor>;
 	/** Settles once the logical track ends. */
 	readonly closed: GetPromise<Error | null>;
 	/** The properties the first copy committed, if any yet. */
@@ -747,7 +791,14 @@ export interface Expiry {
 	 * wakeup on {@link changed} for when it would.
 	 */
 	aged?: (budget: number) => boolean;
+	/** What can change a verdict, whether or not it does. */
 	changed: readonly Getter<unknown>[];
+	/**
+	 * Notifies once {@link expired} turns true, so a parked read sleeps through every change that
+	 * leaves the group fresh. Judge {@link expired} before waiting on it, as with any signal.
+	 * Without it, wait on {@link changed}.
+	 */
+	stale?: Getter<unknown>;
 }
 
 /**
@@ -764,6 +815,8 @@ export type RecoverCause = { kind: "failed"; error: Error } | { kind: "stalled" 
  * `resume::Recover`.
  */
 export interface GroupRecover {
+	/** Local eviction can still use the current route's flights. */
+	servesCopy?(): boolean;
 	/** Release the route held by this group when its consumer closes. */
 	close?(): void;
 	/**
@@ -810,6 +863,8 @@ export interface Flights {
 
 /** A candidate copy of a group, committed only once the read can use it. */
 export interface Replacement {
+	/** Another route took over while this copy was still waiting for its frame header. */
+	superseded?(): boolean;
 	readonly group: GroupConsumer;
 	/** The drift policy of the copy it came from. */
 	readonly expiry: Expiry;
@@ -851,6 +906,18 @@ export type SourceStart =
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
  */
 export interface ResumeSource {
+	/** Freshness bound in milliseconds the serving copy holds readers to, if any. */
+	maxAgeBound(): number | undefined;
+	/** The parts of `[start, end)` the serving copy still holds as a received stale run. */
+	staleHeld(start: bigint, end: bigint): Run[];
+	/** Clamped max-age budget for rejudging stale reports against the serving copy's bound. */
+	gapBudget(): Budget;
+	/** Whether the serving copy's drop queue holds any stale drop that a widening could reopen. */
+	hasStaleDrops(): boolean;
+	/** Bumped if a stale drop narrower than the last gap budget enters the drop queue. */
+	staleDropsRev(): number;
+	/** Reopen stale drops queued on the reader whose judged max age is narrower than `budget`. */
+	rejudgeDrops(budget: Budget): Run[];
 	/** Shared identity of the front's skip history across its subscribers. */
 	readonly route: object;
 	/** Observe a serving copy's abort, including delivery failures a resumable reader waits past. */
@@ -903,13 +970,13 @@ export interface ResumeSource {
 	/** Wake once a read may go differently; fires at most once. */
 	changed(fn: () => void): Dispose;
 	/** Forget the gaps in `delivered` below each group past the budget, as {@link forgetPast} does. */
-	forgetPastBudget(delivered: Delivered): void;
+	forgetPastBudget(delivered: Delivered): DropRun[];
 	/**
 	 * Forget the gaps in `delivered` below each group past the budget of `terms`, an outer reader's
 	 * whose `delivered` this is, judged on the newest copy, but never past a group a replaced copy
 	 * still feeding the reader holds unread, nor past `keep`. Mirrors the Rust `Subscriber::forget_past`.
 	 */
-	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): void;
+	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): DropRun[];
 	/** The lowest group any copy holds unread that `delivered` lacks; see `hooks.lowestBuffered`. */
 	lowestBuffered(delivered: Delivered, fresh?: boolean): bigint | undefined;
 	/** The first key any copy holds past `key`; see `hooks.keyAfter`. */
@@ -921,6 +988,18 @@ export interface ResumeSource {
 	 * for it again reports it again. Mirrors the Rust `Reader::untell`.
 	 */
 	untell(start: bigint, end: bigint): void;
+	/** Take back what every copy settled in `runs`; see `hooks.takeBack`. */
+	takeBack(runs: readonly Run[]): void;
+	/** Mark every copy, current and later, a session's; see `hooks.serves`. */
+	serves(): void;
+	/** Where the reader's live joins started; see `hooks.joined`. */
+	joined(): bigint | undefined;
+	/** Start every copy's live joins at `joined`; see `hooks.joinAt`. */
+	joinAt(joined: bigint): void;
+	/** Whether a copy's budget never gives up group `key`; see `hooks.keeps`. */
+	keeps(key: bigint): boolean;
+	/** The newest group of `[start, end)` a copy keeps that `delivered` lacks; see `hooks.newestKept`. */
+	newestKept(start: bigint, end: bigint | undefined, delivered: Delivered): bigint | undefined;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
 	/** Mark every copy, current and later, a wire fetch or not; see `hooks.fetches`. */
@@ -979,6 +1058,12 @@ export interface ResumeSource {
 	mayLand(land: Land): boolean;
 	/** Whether an ordered read of a copy this reader keeps waits for a group in `[start, end)`; see `hooks.owes`. */
 	owes(start: bigint, end: bigint): boolean;
+	/** The lowest group any copy, held or let go, ever received; see `hooks.firstArrived`. */
+	firstArrived(): bigint | undefined;
+	/** The runs of `[start, end)` a copy received, held or let go; see `hooks.arrivedIn`. */
+	arrivedIn(start: bigint, end: bigint): Run[];
+	/** The runs of `[start, end)` outside every group a copy holds whole; see `hooks.outsideSpans`. */
+	outsideSpans(start: bigint, end: bigint): Run[];
 	/** Whether the serving route's copy names every start on its wire; see `hooks.provenTrack`. */
 	proven(): boolean;
 	/** Where the run of keys from `key` the serving copy says no group arrives at ends; see `hooks.holeEnd`. */
@@ -987,6 +1072,8 @@ export interface ResumeSource {
 	wholeEnd(key: bigint): bigint | undefined;
 	/** The span of the group the serving copy holds whole around `key`; see `hooks.wholeAround`. */
 	wholeAround(key: bigint): Run | undefined;
+	/** The `closed` signal of an open group just below `key` on the serving copy; see `hooks.openAround`. */
+	openAround(key: bigint): Getter<unknown> | undefined;
 	/**
 	 * The exclusive end past every group the serving copy reads: undefined while one of its
 	 * ranges stays open or without a serving copy.
@@ -1004,6 +1091,8 @@ export interface ResumeSource {
 	lowestHeld(from: bigint, below: bigint, servable: boolean): Held | undefined;
 	/** The serving copy's newest actual object, including metadata retained past cache eviction. */
 	objectLargest(): Position | undefined;
+	/** How far the serving copy was written; see `hooks.written`. */
+	written(): Position | undefined;
 	/** The serving copy's largest location now, and whether it can still advance. */
 	peekLargest(): { largest?: Position; ended: boolean };
 	/** Whether `position` is the serving copy's largest and its group ended there. */
@@ -1013,10 +1102,14 @@ export interface ResumeSource {
 	 * or undefined once the logical track ends.
 	 */
 	largest(seen: Position | undefined): Promise<Position | undefined>;
+	/** The serving copy's answer to the subscription; see `Subscriber.answered`. */
+	answered(): Promise<Position | undefined>;
 	/** An independent subscriber to the serving copy. */
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
+	/** As `hooks.resetGroup`, from the newest of this reader's copies that holds one. */
+	resetGroup(key: bigint, index: number): GroupConsumer | undefined;
 	/** As `hooks.cachedTimedId`, from the copies {@link cachedGroup} reads, without mirroring the group. */
 	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined;
 	/** As {@link cachedGroup} from its first frame, judged by the budget of the copy it comes from. */
@@ -1029,6 +1122,8 @@ export interface ResumeSource {
 
 /** Inputs for creating a package-internal track request. */
 export interface TrackRequestOptions {
+	/** Requeue this logical track if the serving application returns it while wanted. */
+	renew?: () => boolean;
 	/** The requested track name. */
 	name: string;
 	/** The producer that will serve the request. */
@@ -1075,8 +1170,32 @@ export function finalKey(end: Position): bigint {
 	return end.group + (end.frame === 0 ? 0n : 1n);
 }
 
+/** Whether `a` is past `b`. */
+export function after(a: Position, b: Position): boolean {
+	return a.group > b.group || (a.group === b.group && a.frame > b.frame);
+}
+
+/** What a copy owes of a run of one group's frames. Mirrors the Rust `Debt`. */
+interface Debt {
+	/**
+	 * The first frame from the run's start on that the copy's readers still wait on, or undefined
+	 * when they wait on none of it: the group finished, was given up, arrived and left the cache, or
+	 * lies below where the copy's feed began.
+	 */
+	lacking: number | undefined;
+	/** Whether the copy committed a frame of the run, rather than giving it all up. */
+	delivered: boolean;
+}
+
 /** The package-internal hooks, each assigned in its owning class's `static {}` block. */
 interface Hooks {
+	/** The other routes of `identity` that could serve `path` on `origin`, as a standby picks among them. */
+	alternateRoutes: (
+		origin: OriginProducer,
+		path: Path.Valid,
+		identity: Identity.Valid,
+		epoch: bigint | undefined,
+	) => readonly object[];
 	/** Read a track listing including internal inventory recovery events. */
 	nextTracksUpdate: (
 		tracks: import("./listing.ts").Tracks,
@@ -1150,6 +1269,12 @@ interface Hooks {
 	 */
 	abortTrack: (producer: Producer, error: Error) => void;
 	/**
+	 * {@link abortTrack} while groups it once settled may be on their way again, as fills of what its
+	 * cache let go: every reader short of its end gets `error`, even past a declared end that settled,
+	 * rather than a clean end that hides what never came. Assigned by `track.ts`.
+	 */
+	cutTrack: (producer: Producer, error: Error) => void;
+	/**
 	 * Refuse a track as a name its broadcast has no track of: its readers fail with `error`, the
 	 * handler's `NotFound` or a generic one, and {@link trackAbsent} says so without reading the
 	 * error. Assigned by `track.ts`.
@@ -1157,10 +1282,15 @@ interface Hooks {
 	absentTrack: (producer: Producer, error?: Error) => void;
 	/** Whether the track was refused as absent; see {@link absentTrack}. Assigned by `track.ts`. */
 	trackAbsent: (track: Producer | Subscriber) => boolean;
-	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
-	poolTrack: (producer: Producer, pool: Pool) => void;
+	/**
+	 * Cache a new track's groups into its broadcast's `pool`, before it caches any, billing its live
+	 * edge to `edges` when a session receives it. Assigned by `track.ts`.
+	 */
+	poolTrack: (producer: Producer, pool: Pool, edges?: Edges) => void;
 	/** How many runs a track's own publisher keeps settled past its last append. Tests only. */
 	producedRuns: (producer: Producer) => number;
+	/** How many exact fill-drop records a track retains. Tests only. */
+	fillDropRuns: (producer: Producer) => number;
 	/** Counts of retained publisher skip runs and freshness deadlines for cache tests. */
 	skipHistory: (producer: Producer) => { fresh: number; retired: number };
 	/**
@@ -1168,6 +1298,13 @@ interface Hooks {
 	 * frame headers alone (see {@link metaGroup}). Assigned by `track.ts`.
 	 */
 	metaTrack: (producer: Producer) => void;
+	/** Undo {@link metaTrack} on a request nobody accepted, so a created track can serve it. Assigned by `track.ts`. */
+	payloadTrack: (producer: Producer) => void;
+	/**
+	 * Move every subscriber and info lookup waiting on `from`, a request nobody accepted, to the
+	 * accepted track `to`. Assigned by `track.ts`.
+	 */
+	handOver: (from: Producer, to: Producer) => void;
 	/**
 	 * Settles once the producer is released (closed or aborted), unlike its public `closed`,
 	 * which also settles on a reached end while the producer keeps serving. Assigned by `track.ts`.
@@ -1303,7 +1440,7 @@ interface Hooks {
 	 * Create a received group at its wire offset before publishing it to readers; `fill` marks one a
 	 * fill's subscription answered, which the feed never promised. Assigned by `track.ts`.
 	 */
-	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: boolean }) => GroupProducer;
+	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: number }) => GroupProducer;
 	/**
 	 * Hold the copy of `key` still arriving, if one is, for a duplicate to wait on: until
 	 * released, that copy's failure leaves its readers open for the duplicate to continue. Assigned
@@ -1312,6 +1449,10 @@ interface Hooks {
 	arrivingGroup: (producer: Producer, key: bigint) => Arriving | undefined;
 	/** The cached groups of `[start, end)` still arriving, by key, costing what the cache holds. Assigned by `track.ts`. */
 	arrivingIn: (producer: Producer, start: bigint, end: bigint) => bigint[];
+	/** The parts of `[start, end)` the track records skipped, never to be produced. Mirrors the Rust `Producer::skipped`. */
+	skippedOn: (producer: Producer, start: bigint, end: bigint) => Run[];
+	/** The parts of `[start, end)` its feed accounted for with no verdict to show: a scoped drop, or a verdict since forgotten. */
+	unprovenOn: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/** The producer's largest reported location and its subsequent changes. */
 	producerLargest: (producer: Producer) => Getter<Position | undefined>;
 
@@ -1346,8 +1487,9 @@ interface Hooks {
 	 * `track.ts`. A null `start` resolves an empty range; without `start`, the SUBSCRIBE still
 	 * waits on its START, as the Rust `request_start`. Only after {@link receiveTrack}: the start
 	 * is that subscription's, and ends with it. `resolved` marks a start the publisher placed
-	 * itself, as the Rust `start_resolved`: every older group stays fillable. `restated` marks a
-	 * start its publisher has since placed afresh, as {@link restateTrack} does.
+	 * itself, as the Rust `start_resolved`: every older group stays fillable. `limited` marks one
+	 * asked under a max age, below which a wider reader may find more, as the Rust `start_limited`.
+	 * `restated` marks a start its publisher has since placed afresh, as {@link restateTrack} does.
 	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver.
 	 */
 	startTrack: (
@@ -1356,6 +1498,7 @@ interface Hooks {
 			start?: bigint | null;
 			requested?: bigint;
 			resolved?: boolean;
+			limited?: boolean;
 			restated?: boolean;
 			feed?: readonly Run[];
 		},
@@ -1380,11 +1523,12 @@ interface Hooks {
 	 */
 	startsAtKeys: (producer: Producer) => void;
 	/**
-	 * Have a received copy's readers place a live join only where its upstream answered a range
-	 * asking it (see `answerJoin`), for a wire whose ranges carry each join and report where each
-	 * starts. Mirrors the Rust `track::Producer::answers_joins`; assigned by `track.ts`.
+	 * Have a lite-07 copy learn from its upstream alone where the live feed is, by
+	 * {@link answerEdge}, which group is the latest, by {@link reportLatest}, and which is the oldest, by
+	 * {@link reportOldest}: a reader's live join waits for whichever it needs. Mirrors the Rust `track::Producer::await_edge`; assigned by
+	 * `track.ts`.
 	 */
-	answersJoins: (producer: Producer) => void;
+	awaitEdge: (producer: Producer) => void;
 	/**
 	 * Record where the upstream publisher started each of a lite-07 copy's live history ranges, as
 	 * `[time, start]` by the time each asked from (0 for the oldest group), `start` undefined for one
@@ -1396,32 +1540,31 @@ interface Hooks {
 	 */
 	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | undefined]>) => void;
 	/**
-	 * Record how the upstream publisher answered the range `id` of a lite-07 copy asking the live join
-	 * `min` milliseconds behind the live edge through the time `end`: at group `start`, or undefined
-	 * for nothing to deliver, asked under at most `budget` milliseconds ({@link NO_MAX_DELAY} for no
-	 * limit). It replaces that range's earlier answer, and places every reader of that join that began
-	 * waiting before now, within the budget. Returns the tick it was recorded at. Mirrors the Rust
-	 * `track::Producer::answer_join`; assigned by `track.ts`.
+	 * Record the oldest group the upstream publisher said it holds, as it answered a live range of a
+	 * lite-07 copy reaching back past every group: where a reader's live join starts. Undefined while
+	 * no live range that was answered does, so one waits. Mirrors the Rust
+	 * `track::Producer::report_oldest`; assigned by `track.ts`.
 	 */
-	answerJoin: (
-		producer: Producer,
-		id: bigint,
-		min: number | null,
-		end: bigint | undefined,
-		start: bigint | undefined,
-		budget: number,
-	) => number;
+	reportOldest: (producer: Producer, oldest: Oldest | undefined) => void;
 	/**
-	 * Forget the answers of the ranges `keep` rejects, by Range ID and the live join each answered: no
-	 * live range asks that join under that ID any more, so its answer is no subscriber's to judge.
-	 * Mirrors the Rust `track::Producer::retain_joins`; assigned by `track.ts`.
+	 * Record how far the live ranges of a lite-07 copy that its upstream answered follow the live edge,
+	 * once the largest each named is recorded: a reader's live join they cover starts at the latest group
+	 * the copy knows of. Undefined while none does, so one waits. Mirrors the Rust
+	 * `track::Producer::report_latest`; assigned by `track.ts`.
 	 */
-	retainJoins: (
-		producer: Producer,
-		keep: (id: bigint, min: number | null, end: bigint | undefined) => boolean,
-	) => void;
+	reportLatest: (producer: Producer, latest: Latest | undefined) => void;
 	/** Mint a track {@link Request}; assigned by `track.ts`. */
 	makeRequest: (options: TrackRequestOptions) => Request;
+	/** Detach cancellation and assign a queued request to its handler. */
+	claimRequest: (request: Request, application: boolean) => void;
+	/** Withdraw a never-claimed request when its last reader leaves. */
+	onTrackIdle: (producer: Producer, withdraw?: () => void) => void;
+	/** A scoped producer for a public request handler. */
+	serveTrack: (producer: Producer, renew: () => boolean, handlers: Set<Requests>) => Producer;
+	/** A wire failure terminates an accepted track as well as a pending request. */
+	failRequest: (request: Request, err: Error) => void;
+	/** Open a fill handler owned by the writer being requested. */
+	requestFills: (producer: Producer, handlers: Set<Requests>) => Requests;
 	/**
 	 * Take a request's producer without resolving its subscribers, so content written before
 	 * {@link StagedTrack.commit} is there when the first reader looks; assigned by `track.ts`.
@@ -1431,12 +1574,13 @@ interface Hooks {
 	cachedLargest: (producer: Producer, timescale?: Timescale) => MessageLocation | undefined;
 	/** Snapshot the publisher’s edge and read its cache without making a live request. */
 	fetchState: (producer: Producer) => FetchState;
+	/** What a producer owes of frames `first..=last` of group `key`; assigned by `track.ts`. */
+	cachedDebt: (producer: Producer, key: bigint, first: number, last: number) => Debt;
 	/**
-	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
-	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
-	 * or lies below where the copy's feed began. Mirrors the Rust `owed_from`; assigned by `track.ts`.
+	 * Call `fn` synchronously whenever a producer commits a frame, gives groups up, or otherwise
+	 * may owe less than it did, with whether it committed a frame, until disposed; assigned by `track.ts`.
 	 */
-	cachedOwed: (producer: Producer, key: bigint, from: number) => number | undefined;
+	watchDebt: (producer: Producer, fn: (committed: boolean) => void) => Dispose;
 	/**
 	 * The newest group a producer holds and how many of its frames it committed, as one comparable
 	 * string, or undefined while that group has none: whether the copy moved. Mirrors the Rust
@@ -1451,6 +1595,14 @@ interface Hooks {
 	finishedTimedFrame: (producer: Producer, key: bigint, id: bigint, timescale: Timescale) => number | undefined;
 	/** A producer's committed {@link Info}, or undefined before it is accepted; assigned by `track.ts`. */
 	acceptedInfo: (producer: Producer) => Info | undefined;
+	/** Whether a queued request would renew its producer with a conflicting immutable info. */
+	requestConflicts: (request: Request, info: Info) => boolean;
+	/** Drop a queued request and close its producer with the appropriate local outcome. */
+	dropRequest: (request: Request) => void;
+	/** The producer owned by a queued request. */
+	queuedRequestProducer: (request: Request) => Producer;
+	/** Call `fn` as `demand().wanted` changes, in the same turn; one listener per producer. Assigned by `track.ts`. */
+	onTrackWanted: (producer: Producer, fn: (wanted: boolean) => void) => void;
 	/** Count an info lookup as the track's demand until the returned release, called once, runs; assigned by `track.ts`. */
 	holdTrack: (producer: Producer) => () => void;
 	/** The publisher priority from a demanded track's committed {@link Info}; assigned by `track.ts`. */
@@ -1479,6 +1631,21 @@ interface Hooks {
 	proveTrack: (producer: Producer) => void;
 	/** Whether {@link proveTrack} marked the copy a subscriber reads, or its serving route's; assigned by `track.ts`. */
 	provenTrack: (subscriber: Subscriber) => boolean;
+	/**
+	 * The lowest key the live feed accounted for on the subscriber's copy, whether or not it still
+	 * holds the group: one cut off or evicted since counts; assigned by `track.ts`.
+	 */
+	firstArrived: (subscriber: Subscriber) => bigint | undefined;
+	/**
+	 * The runs of `[start, end)` the live feed accounted for on the subscriber's copy, whether or not
+	 * it still holds the groups; assigned by `track.ts`.
+	 */
+	arrivedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/**
+	 * The runs of `[start, end)` outside the span of every group the subscriber's copy holds whole,
+	 * where one may still start; assigned by `track.ts`.
+	 */
+	outsideSpans: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
 	/** Snapshot the latest group key for wire positioning; assigned by `track.ts`. */
 	latestKey: (subscriber: Subscriber) => bigint | undefined;
 	/** How many groups arrived on the subscriber's copy so far; assigned by `track.ts`. */
@@ -1502,8 +1669,8 @@ interface Hooks {
 	 */
 	placesAsUpstream: (subscriber: Subscriber) => boolean;
 	/**
-	 * Whether this hop knows where the live feed is: always on a track's own publisher, and on a
-	 * received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay
+	 * Whether this hop knows where the live feed is: on a track's own publisher once it accepted the
+	 * track, and on a received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay
 	 * answers a range following the live edge only then. Mirrors the Rust `poll_live`.
 	 */
 	knowsEdge: (subscriber: Subscriber) => boolean;
@@ -1522,6 +1689,11 @@ interface Hooks {
 	lowestHeld: (subscriber: Subscriber, from: bigint, below: bigint, servable: boolean) => Held | undefined;
 	/** The newest actual object received or reported upstream, independent of cache retention. */
 	objectLargest: (subscriber: Subscriber) => Position | undefined;
+	/**
+	 * How far a subscriber's track was written, rather than reported: its newest group, at the count
+	 * of frames it reached, whatever the cache still holds. Mirrors the Rust `track::Consumer::written`.
+	 */
+	written: (subscriber: Subscriber) => Position | undefined;
 	/** Call `fn` with a group's frame count now and on every change; assigned by `group.ts`. */
 	groupProgress: (group: GroupProducer, fn: (total: number) => void) => Dispose;
 	/**
@@ -1558,6 +1730,11 @@ interface Hooks {
 	 * Assigned by `track.ts`.
 	 */
 	servingRuns: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/**
+	 * Whether a placed range of a subscriber holds group `key` within its local bounds.
+	 * Assigned by `track.ts`.
+	 */
+	servingHolds: (subscriber: Subscriber, key: bigint) => boolean;
 	/**
 	 * Whether a time start still waiting below `end` holds back a gap an ordered read at `at` would
 	 * return. Assigned by `track.ts`.
@@ -1604,6 +1781,11 @@ interface Hooks {
 	 */
 	joinStart: (subscriber: Subscriber, placed: bigint, budget: number, vouch?: boolean) => bigint;
 	/**
+	 * The keys from a live join's `start` up that the track's own handlers could serve but the join's `max`, in
+	 * milliseconds, already expired, which the reader never asks for, each run under the widest max age it is past.
+	 */
+	unasked: (subscriber: Subscriber, start: bigint, end: bigint | undefined, max: number) => (Run & Hole)[];
+	/**
 	 * The first group a subscriber's copy holds from `placed` up that `budget` milliseconds leave
 	 * fresh, whatever keys it has not accounted for. Mirrors the Rust `Subscriber::fresh_start`;
 	 * assigned by `track.ts`.
@@ -1630,12 +1812,6 @@ interface Hooks {
 	 * settled. Mirrors the Rust `Subscriber::restate`. Assigned by `track.ts`.
 	 */
 	restateSubscriber: (subscriber: Subscriber, subscription: Subscription) => void;
-	/**
-	 * Note each of a subscriber's live join ranges keyed in `since` as added at its tick instead: a
-	 * front's reader stamps each copy it asks with the tick it added the range at, so an answer the
-	 * copy recorded since places it. Mirrors the Rust `Preferences::stamp`. Assigned by `track.ts`.
-	 */
-	stampSubscriber: (subscriber: Subscriber, since: Iterable<readonly [bigint, number]>) => void;
 	/**
 	 * A subscriber's preferences, whose scalars and revision read without materializing every
 	 * range as {@link Subscriber.subscription} does. Assigned by `track.ts`.
@@ -1676,6 +1852,31 @@ interface Hooks {
 	 * crate-private `track::Subscriber::parked`. Returns the subscriber.
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
+	/**
+	 * Mark a session's reader, serving its peer: it {@link parked parks}, and its budget sheds the
+	 * groups its peer fell behind on however ready they are, where an application's reader keeps them.
+	 * Mirrors the Rust `Subscription::session`. Returns the subscriber.
+	 */
+	serves: (subscriber: Subscriber) => Subscriber;
+	/** Cap the stale skips a subscriber records at `max`, returning the cap it had. Only for tests. */
+	limitSkips: (subscriber: Subscriber, max: number) => number;
+	/**
+	 * Where a subscriber's live joins started: it keeps every group from there with something to read,
+	 * however far it fell behind. Undefined until known, or with none that gives a group up. Mirrors
+	 * the Rust crate-private `track::Subscriber::live_from`.
+	 */
+	joined: (subscriber: Subscriber) => bigint | undefined;
+	/** Read for live joins that started at `joined` on an earlier route's copy. */
+	joinAt: (subscriber: Subscriber, joined: bigint) => void;
+	/** Whether a subscriber's budget never gives up group `key`; see {@link joined}. */
+	keeps: (subscriber: Subscriber, key: bigint) => boolean;
+	/** The newest unread group of `[start, end)` a subscriber {@link keeps} and may still read, which `delivered` lacks. */
+	newestKept: (
+		subscriber: Subscriber,
+		start: bigint,
+		end: bigint | undefined,
+		delivered: Delivered,
+	) => bigint | undefined;
 	/** Judge arrivals against successors on a containing front's serving copy before hand-out. */
 	superseded: (subscriber: Subscriber, stale: (key: bigint) => boolean, skipped: ResumeShell["skipped"]) => void;
 	/**
@@ -1738,7 +1939,7 @@ interface Hooks {
 	 * resume point, cannot judge by its own, forgetting no gap at or above `keep`. Mirrors the Rust
 	 * `Subscriber::forget_past_budget`.
 	 */
-	forgetPastBudget: (subscriber: Subscriber, delivered: Delivered, terms: FoldTerms, keep?: bigint) => void;
+	forgetPastBudget: (subscriber: Subscriber, delivered: Delivered, terms: FoldTerms, keep?: bigint) => DropRun[];
 	/**
 	 * The lowest unread group another reader's `delivered` lacks on any copy, including one skipped
 	 * under a narrower budget. With `fresh`, only one still fresh at the track's max age.
@@ -1754,6 +1955,14 @@ interface Hooks {
 	/** Forget what a route copy reported of `[start, end)`, which its reader's wire was never told. */
 	untell: (subscriber: Subscriber, start: bigint, end: bigint) => void;
 	/**
+	 * Take back everything a front's copy settled in `runs`, which the front discarded: each group it
+	 * handed out is owed again while cached, each verdict is reported again, and what it gave up is
+	 * judged again. Mirrors the Rust `Subscriber::take_back`.
+	 */
+	takeBack: (subscriber: Subscriber, runs: readonly Run[]) => void;
+	/** Freshness bound in milliseconds the serving copy holds readers to, if any. */
+	maxAgeBound: (subscriber: Subscriber) => number | undefined;
+	/**
 	 * What a lite publisher told its wire about a subscriber's keys, kept in the
 	 * subscriber's own record. Mirrors the Rust crate-private `track::Subscriber::record_mut`.
 	 */
@@ -1761,15 +1970,28 @@ interface Hooks {
 	/**
 	 * Whether this subscriber's budget gives up on `key`, or the publisher's max age alone for a
 	 * `fetched` group, judged by its successor; see {@link expireGroup}. Successors count within
-	 * `within` when given, else within this subscriber's window below its cursor's cap.
+	 * `within` when given, else below this subscriber's own cap.
 	 */
 	staleAt: (subscriber: Subscriber, key: bigint, fetched?: boolean, within?: Within) => Expiry;
+	/**
+	 * When a successor within `within` started the wall clock for `key` on this subscriber's track, if
+	 * one did, as {@link staleAt} judges it. Mirrors the Rust `track::Consumer::superseded_at`.
+	 */
+	supersededAt: (subscriber: Subscriber, key: bigint, within: Within) => Instant | undefined;
 	/** Whether a successor below the copy's cap starts this reader's wall clock for `key`. */
 	hasSuccessor: (subscriber: Subscriber, key: bigint, cap: bigint) => boolean;
 	/** Failed live keys still in the track cache, for recovery from another route. */
 	failedLive: (subscriber: Subscriber) => ReadonlySet<bigint>;
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
+	/**
+	 * A fresh read handle on a group reset short whose copy still holds frame `index` whole, for a
+	 * read already in the group to continue: it reads the frames that arrived before the reset,
+	 * then fails as the copy did. {@link cachedGroup} refuses such a group.
+	 */
+	resetGroup: (subscriber: Subscriber, key: bigint, index: number) => GroupConsumer | undefined;
+	/** Whether {@link resetGroup} may find the group, without making a read handle. */
+	hasReset: (subscriber: Subscriber, key: bigint, index: number) => boolean;
 	/**
 	 * The last Object ID through frame `index` of the group cached at `key`, including GROUP_FIN
 	 * after the final frame. Read directly from {@link cachedGroup}'s copy without mirroring it:
@@ -1805,6 +2027,11 @@ interface Hooks {
 	 */
 	wholeAround: (subscriber: Subscriber, key: bigint) => Run | undefined;
 	/**
+	 * The `closed` signal of the still-open group held just below `key` when its span is not yet
+	 * known; undefined when no open candidate exists below `key`.
+	 */
+	openAround: (subscriber: Subscriber, key: bigint) => Getter<unknown> | undefined;
+	/**
 	 * Where the run of keys from `key` that no group can arrive at on the subscriber's track ends:
 	 * a skip, or with `dropped` a drop given up for good. Mirrors the Rust crate-private
 	 * `track::Subscriber::hole_end`.
@@ -1828,8 +2055,12 @@ interface Hooks {
 	 * asked, undefined while none asked one. Mirrors the Rust `track::Consumer::judged_under`.
 	 */
 	judgedUnder: (subscriber: Subscriber) => number | undefined;
-	/** Whether the cached group was delivered by a fill request. */
-	filled: (subscriber: Subscriber, key: bigint) => boolean;
+	/**
+	 * The budget in milliseconds of the fill that delivered this copy, infinite for one that asked
+	 * under none, or false for the live feed's: what a too-old verdict on it answers. Undefined if no
+	 * track took it. Mirrors the Rust `group::Consumer::filled`.
+	 */
+	groupFilled: (group: GroupConsumer) => number | false | undefined;
 	/** The max age carried by the copy's OLD drop for `key`, if any. */
 	staleDrop: (subscriber: Subscriber, key: bigint) => number | undefined;
 	/**
@@ -1879,10 +2110,12 @@ interface Hooks {
 	/**
 	 * A fetch's group `key`, before it reads: `true` once it is cached or asked of a fill,
 	 * written yet or not, as the Rust `fetch_group` queues one; `false` with no handler to ask;
-	 * `"pending"` while the track awaits its accept, which opens its handler. With `cached`, asks
+	 * `"pending"` while the track awaits its accept with no handler open yet. With `cached`, asks
 	 * no fill: `false` unless the cache holds the group.
 	 */
 	askFetch: (subscriber: Subscriber, key: bigint, cached?: boolean) => boolean | "pending";
+	/** Bumped as a fill handler opens for the subscriber's track, or its last one closes. */
+	fillServing: (subscriber: Subscriber) => Getter<number> | undefined;
 	/**
 	 * Bind a group to its track's info, so a frame whose timestamp doesn't `rescale` to the track
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
@@ -1898,6 +2131,8 @@ interface Hooks {
 	/** Admit a received stored slice without recompressing it. */
 	/** Set a received group's first absolute frame before publishing it. Assigned by `group.ts`. */
 	startGroup: (group: GroupProducer, start: number) => void;
+	/** Shrink every group's live tail to `bytes`, or restore it, so a test sheds without megabytes. Assigned by `group.ts`. */
+	limitTail: (bytes?: number) => void;
 	/** The first absolute frame this source copy began at. Assigned by `group.ts`. */
 	groupOffset: (group: GroupProducer) => number;
 	/** Whether this source copy can no longer serve frame 0: it began past it, or shed it. */
@@ -1942,6 +2177,18 @@ interface Hooks {
 	groupCacheBytes: (group: GroupProducer) => number;
 	/** Record a cached group's accesses to `charge` from now on, or stop with undefined. */
 	chargeGroup: (group: GroupProducer, charge: Charge | undefined) => void;
+	/** Drop a cached group's front frames for its session's live-edge budget. Assigned by `group.ts`. */
+	shedGroup: (group: GroupProducer, options: Shed) => void;
+	/** The index of the oldest frame a group still holds. Assigned by `group.ts`. */
+	groupHeld: (group: GroupProducer) => number;
+	/** Whether a group was reset short while its copy still holds frame `index` whole. */
+	holdsReset: (group: GroupProducer, index: number) => boolean;
+	/** A reader of what a reset copy still holds from frame `index`, or undefined without that frame. */
+	resetReader: (group: GroupProducer, index: number) => GroupConsumer | undefined;
+	/** End a reader of `copy` short of its oldest frame, or fly it past what went. Assigned by `group.ts`. */
+	cutGroup: (group: GroupConsumer, copy: GroupProducer) => void;
+	/** Record what delivers a copy a track takes; see {@link groupFilled}. */
+	markFilled: (group: GroupProducer, filled: number | false) => void;
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**
@@ -2034,6 +2281,8 @@ interface Hooks {
 	groupExpiry: (group: GroupConsumer) => Expiry | undefined;
 	/** The failure that ends a group's reader, as its `closed` would settle, without building that handle. */
 	groupFailed: (group: GroupConsumer) => Error | undefined;
+	/** Whether a group's reader lost its cached front to live-edge shedding. */
+	groupShed: (group: GroupConsumer) => boolean;
 	/**
 	 * Carry a group across its logical track's route changes. Attached before the group is handed
 	 * out, so its `closed` never settles on a failure the recovery continues past.
@@ -2093,6 +2342,8 @@ interface Hooks {
 	 * by `broadcast.ts`.
 	 */
 	serveMeta: (broadcast: BroadcastConsumer) => void;
+	/** Bill the live edges of a broadcast's tracks to its session's `edges`, before it has any. Assigned by `broadcast.ts`. */
+	billBroadcast: (broadcast: BroadcastConsumer, edges: Edges) => void;
 	/** Transfer a metadata-opened request to its session's producer lifetime. */
 	keepRequest: (request: Request) => void;
 	/** Observe the peer's reset without waiting for routed delivery recovery. */
@@ -2150,27 +2401,14 @@ function rendezvousHash(path: string, identity: string): bigint {
 	return fnv(path, new TextEncoder().encode(identity), 0xcbf29ce484222325n);
 }
 
-/**
- * The best claim covering `path`, as `RouteTable::best_route` in rs/moq-net picks it: only the
- * most specific claims compete, a claim shown above its own prefix counting for the shallower
- * prefix it is really at, and they rank against each other wherever each is filed. Of those, only
- * an identity's highest epoch is eligible, an exact claim's `others` (which never win) included,
- * and the rest order by {@link compareTier}, then {@link compareTie}: a claim is new when it
- * starts or restarts (another identity or epoch), and keeps its place through a re-price.
- * `candidates` lists each
- * covering prefix's, newest first, and `advertised` names each one's ref and route. Every
- * selector ranks through this, so the announcements and the consumes of one session never pick
- * apart.
- */
+/** Rank the candidates filed at each covering prefix, newest first, through {@link bestOfTier}. */
 export function mostSpecific<T>(
 	path: Path.Valid,
 	candidates: (prefix: Path.Valid) => Iterable<T>,
 	advertised: (candidate: T) => Advertised,
-	others: readonly WireRoute[] = [],
 ): T | undefined {
 	const filed: Filed<T>[] = [];
 	let depth = Path.parts(path).length;
-	const exact = depth;
 	for (const prefix of coveringPrefixes(path)) {
 		let order = 0;
 		for (const candidate of candidates(prefix)) {
@@ -2179,7 +2417,7 @@ export function mostSpecific<T>(
 		}
 		depth--;
 	}
-	return bestOfTier(path, filed, { others: (specificity) => (specificity === exact ? others : []) })?.candidate;
+	return bestOfTier(path, filed)?.candidate;
 }
 
 /** Covering prefixes, most specific first, including the empty root. */

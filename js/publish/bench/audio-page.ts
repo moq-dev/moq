@@ -91,7 +91,7 @@ async function measure(tracks: number, seconds: number, onDemand: boolean) {
 	const encoders = feeds.map((feed, index) => {
 		const capture = {
 			in: { source: new Signal(undefined) },
-			blocked: new Signal(false),
+			blocked: new Signal(undefined),
 			out: {
 				root: new Signal(undefined),
 				format: new Signal<Format>({ sampleRate: 48_000, channelCount: 2 }),
@@ -131,7 +131,7 @@ async function measure(tracks: number, seconds: number, onDemand: boolean) {
 					ranges: [
 						{
 							start: {
-								live: { min: Duration.millis(seconds * 1000), max: Duration.millis(seconds * 1000) },
+								live: { min: null, max: Duration.millis(seconds * 1000) },
 							},
 						},
 					],

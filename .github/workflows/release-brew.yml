@@ -5,9 +5,9 @@ name: release-brew
 # then pushes the rendered formula to moq-dev/homebrew-tap (which Homebrew
 # exposes as the `moq-dev/tap` tap).
 #
-# Triggered after a per-crate release workflow finishes successfully, so
-# the GitHub Release assets are guaranteed to exist by the time we
-# download them.
+# Dispatched on the release tag by sh/gh/trigger-repo-publish.sh after the
+# per-crate release workflow creates the GitHub Release, so its assets exist by
+# the time we download them.
 #
 # Authenticates as the moq-bot GitHub App. The APP_CLIENT_ID and APP_PRIVATE_KEY
 # repo secrets are already wired (see release-swift-lib.yml). The minted
@@ -15,21 +15,13 @@ name: release-brew
 # hour.
 
 on:
-  # Publishes only a protected release tag at the run's commit; see
-  # "Require a release tag at the run's commit".
-  workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows:
-      - moq-relay
-      - moq-cli
-      - moq-gst
-    types:
-      - completed
+  workflow_dispatch:
 
 # One run pushes to the tap at a time. `queue: max` holds every other, in
 # order, where the default queue cancels all but one pending run, so a release
 # cut tagging moq-cli, moq-relay, and moq-gst together still renders all three.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release-brew
   queue: max
 
 permissions:
@@ -38,44 +30,14 @@ permissions:
 jobs:
   publish:
     name: Publish formula to homebrew-tap
-    # workflow_run has the base repository's privileges and this job checks out
-    # the triggering commit, so accept only a successful tag push in this
-    # repository: a fork PR can rename a workflow and its branch to match. Only
-    # the tag patterns the `release tags` ruleset protects are accepted.
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      (startsWith(github.event.workflow_run.head_branch, 'moq-relay-v') ||
-       startsWith(github.event.workflow_run.head_branch, 'moq-cli-v') ||
-       startsWith(github.event.workflow_run.head_branch, 'moq-gst-v'))
+    if: github.ref_type == 'tag' && (startsWith(github.ref_name, 'moq-relay-v') || startsWith(github.ref_name, 'moq-cli-v') || startsWith(github.ref_name, 'moq-gst-v'))
     runs-on: ubuntu-latest
-    # The moq-bot key lives in the `bot` Environment, which only protected
-    # refs can deploy to; workflow_run runs on `main`.
+    # Only protected release tags can deploy to this environment.
     environment: bot
 
     steps:
-      # head_branch names a branch as readily as a tag, and anyone who can push
-      # may name a branch and a workflow after a release. Only a tag the
-      # `release tags` ruleset protects, at the run's commit, is a release.
-      - name: Require a release tag at the run's commit
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          if [[ "$commit" != "$SHA" ]]; then
-            echo "::error::$TAG is not a release tag at $SHA"
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # workflow_run runs the default branch's file, whose checkout would
-          # otherwise take trunk rather than the tag that was released.
-          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/just
@@ -83,7 +45,7 @@ jobs:
       - name: Parse crate and version
         id: parse
         env:
-          TAG: ${{ github.event.workflow_run.head_branch }}
+          TAG: ${{ github.ref_name }}
         run: |
           if [[ ! "$TAG" =~ ^(.+)-v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?)$ ]]; then
             echo "Tag format not recognized: $TAG" >&2
@@ -147,7 +109,7 @@ jobs:
           cat "rendered/${CRATE}.rb"
 
       - name: Generate moq-bot token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -185,7 +147,7 @@ jobs:
           ```bash
           brew tap moq-dev/tap
           brew install moq-dev/tap/moq-relay
-          brew install moq-dev/tap/moq-cli
+          brew install moq-dev/tap/moq
           brew install moq-dev/tap/moq-gst
           ```
 

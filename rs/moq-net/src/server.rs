@@ -173,6 +173,11 @@ impl Server {
 		self
 	}
 
+	/// The window [`with_receive_window`](Self::with_receive_window) opens, if set.
+	pub fn receive_window(&self) -> Option<NonZeroU64> {
+		self.receive_window
+	}
+
 	/// Price every session this server accepts, as [`Client::with_cost`](crate::Client::with_cost)
 	/// prices a dialed link: added to the route cost of every announcement the client sends,
 	/// and declared in our SETUP so the client adds it to every announcement we send.
@@ -212,89 +217,6 @@ impl Server {
 			.clone()
 			.map(|origin| origin.with_stats(self.stats.clone()));
 		(publish, subscribe)
-	}
-
-	/// Start a lite session on an accepted transport: wire the origins, answer
-	/// with our SETUP, and return the session and its driver. `setup_stream` is the
-	/// negotiation stream a lite-01/02 session continues on.
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "private; each caller passes a different subset"
-	)]
-	fn start_lite(
-		&self,
-		runtime: Deadlines,
-		session: Transport,
-		version: lite::Version,
-		client_setup: Option<lite::AcceptedSetup>,
-		setup_stream: Option<Stream<Transport, Version>>,
-		peer_node: crate::NodeId,
-		auth: crate::auth::Link,
-	) -> Result<(Session, crate::Driver), Error> {
-		let allocator = self.allocator();
-		let (publish, subscribe) = self.stat_tagged_origins(&allocator, &session);
-
-		// We report what the transport actually measures; a server never
-		// advertises a request Path or Role. Versions without a Setup Stream have
-		// nothing to advertise.
-		let our_setup = if version.has_setup_stream() {
-			lite::Setup {
-				probe: lite::ProbeLevel::detect(&session),
-				path: None,
-				role: None,
-				cost: self.cost,
-				// Filled by `lite::start` from the attached origin handles.
-				hop: None,
-				node: None,
-				token: None,
-				track_resync: version.has_tracks(),
-				ietf: self.extensions.ietf && version.has_ietf(),
-				implementation: self.implementation(),
-			}
-		} else {
-			lite::Setup::default()
-		};
-
-		// One registry, which the subscriber sends and the session hands out.
-		let viewers = crate::bandwidth::Viewers::default();
-		let start = lite::start(lite::Config {
-			runtime: runtime.clone(),
-			stats: self.stats.clone(),
-			client: false,
-			limits: self.limits,
-			viewers: viewers.clone(),
-			session: session.clone(),
-			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
-			publish,
-			subscribe,
-			peer_node,
-			version,
-			our_setup,
-			peer_setup: client_setup,
-			auth,
-		})?;
-
-		Ok(Session::new(
-			runtime,
-			session,
-			version.into(),
-			start.recv_bandwidth,
-			crate::driver::Protocol::Lite(Box::new(start.driver)),
-			crate::session::Handles {
-				peer_node,
-				stats: self.stats.clone(),
-				goaway: start.goaway,
-				auth: start.auth,
-				credential: start.credential,
-				estimate: Some(start.estimate),
-				peer_target: Some(start.peer_target),
-				bandwidth: allocator,
-				viewers,
-				peer_implementation: start.peer_implementation,
-				datagrams_unrouted: start.datagrams_unrouted,
-				direct: start.direct,
-			},
-		))
 	}
 
 	/// Pause a handshake once the client's SETUP told us `peer`; `ok()` starts the session.
@@ -608,11 +530,11 @@ impl Handshaking {
 						runtime,
 						client_setup.as_ref().map(Peer::lite).unwrap_or_default(),
 						crate::auth::Link::new(version.has_auth()),
-						PausedHandshake::Lite {
+						PausedHandshake::Lite(PausedLite {
 							session,
 							version,
 							client_setup,
-						},
+						}),
 					)));
 				}
 				AcceptStep::Negotiate {
@@ -702,6 +624,7 @@ impl Handshaking {
 					};
 					self.step = Self::lite_step(runtime, session, version);
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				AcceptStep::Done => panic!("handshake polled after it resolved"),
 			}
 		}
@@ -790,16 +713,84 @@ struct RequestInner {
 /// The handshake state captured at the pause point. Every variant defers its
 /// session start to [`Handshake::ok`] so origins set on the handshake still apply.
 enum PausedHandshake {
-	/// moq-lite 03+: the client's Setup Stream has been read, or `None` on 03/04, which
-	/// have none. `ok()` starts the session, seeding the SETUP back so PROBE gating resolves
-	/// without re-reading the (consumed) Setup Stream.
-	Lite {
-		session: Transport,
-		version: lite::Version,
-		client_setup: Option<lite::AcceptedSetup>,
-	},
+	Lite(PausedLite),
 	Ietf(PausedIetf),
 	Negotiated(PausedNegotiated),
+}
+
+/// moq-lite: the client's Setup Stream has been read, on a version that has one; `ok`
+/// starts the session, seeding the SETUP back so PROBE gating resolves without re-reading
+/// the (consumed) Setup Stream.
+struct PausedLite {
+	session: Transport,
+	version: lite::Version,
+	/// `None` before moq-lite-05, which has no Setup Stream.
+	client_setup: Option<lite::AcceptedSetup>,
+}
+
+impl PausedLite {
+	/// Complete the handshake with the final server config. `setup_stream` is the
+	/// negotiation stream a lite-01/02 session continues on.
+	fn ok(
+		self,
+		server: Server,
+		runtime: Deadlines,
+		peer_node: crate::NodeId,
+		auth: crate::auth::Link,
+		setup_stream: Option<Stream<Transport, Version>>,
+	) -> Result<(Session, crate::Driver), Error> {
+		let Self {
+			session,
+			version,
+			client_setup,
+		} = self;
+		if let Some(client_setup) = &client_setup {
+			server.stats.control(stats::Message::Session, client_setup.size, true);
+		}
+		let allocator = server.allocator();
+		let (publish, subscribe) = server.stat_tagged_origins(&allocator, &session);
+
+		// We report what the transport actually measures; a server never
+		// advertises a request Path or Role. Versions without a Setup Stream have
+		// nothing to advertise.
+		let our_setup = if version.has_setup_stream() {
+			lite::Setup {
+				probe: lite::ProbeLevel::detect(&session),
+				path: None,
+				role: None,
+				cost: server.cost,
+				// Filled by `lite::start` from the attached origin handles.
+				hop: None,
+				node: None,
+				token: None,
+				track_resync: version.has_tracks(),
+				handover: version.has_tracks(),
+				ietf: server.extensions.ietf && version.has_ietf(),
+				implementation: server.implementation(),
+			}
+		} else {
+			lite::Setup::default()
+		};
+
+		let config = lite::Config {
+			runtime,
+			stats: server.stats,
+			client: false,
+			limits: server.limits,
+			viewers: Default::default(),
+			session,
+			link: None,
+			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
+			publish,
+			subscribe,
+			peer_node,
+			version,
+			our_setup,
+			peer_setup: client_setup,
+			auth,
+		};
+		Session::lite(config, allocator)
+	}
 }
 
 /// moq-transport: the client's SETUP (with its request path) has been
@@ -828,16 +819,15 @@ impl PausedIetf {
 		server.stats.control(stats::Message::Session, peer_setup.size, true);
 		let allocator = server.allocator();
 		let (publish, subscribe) = server.stat_tagged_origins(&allocator, &session);
-		let peer_implementation = setup::PeerImplementation::known(peer_setup.options.implementation);
 
 		// The client's SETUP was read at the pause; hand the stream back
 		// for GOAWAY. A server never advertises a path, hence `None`.
-		let (protocol, goaway) = ietf::start(ietf::Config {
-			runtime: runtime.clone(),
-			stats: server.stats.clone(),
+		let config = ietf::Config {
+			runtime,
+			implementation: server.implementation(),
+			stats: server.stats,
 			limits: server.limits,
-			session: session.clone(),
-
+			session,
 			client: false,
 			publish,
 			subscribe,
@@ -849,35 +839,12 @@ impl PausedIetf {
 			token: None,
 			peer_setup_stream: Some(peer_setup.stream),
 			peer_declared: Some(peer_setup.options.declared),
-			auth: auth.clone(),
+			auth,
 			early_unis: peer_setup.early,
 			extensions: server.extensions,
-			implementation: server.implementation(),
-			peer_implementation: peer_implementation.clone(),
-		})?;
-		tracing::debug!(?version, "connected");
-		let direct = protocol.direct();
-		Ok(Session::new(
-			runtime,
-			session,
-			version.into(),
-			None,
-			crate::driver::Protocol::Ietf(Box::new(protocol)),
-			crate::session::Handles {
-				peer_node,
-				stats: server.stats.clone(),
-				goaway,
-				auth,
-				credential: None,
-				estimate: None,
-				peer_target: None,
-				bandwidth: allocator,
-				viewers: Default::default(),
-				peer_implementation,
-				datagrams_unrouted: None,
-				direct,
-			},
-		))
+			peer_implementation: setup::PeerImplementation::known(peer_setup.options.implementation),
+		};
+		Session::ietf(config, allocator, Default::default())
 	}
 }
 
@@ -1068,6 +1035,13 @@ impl Handshake {
 		self.configure(|server| server.limits = limits)
 	}
 
+	/// Share `allocator`'s reservations with this session; see [`Server::with_allocator`].
+	/// Overrides any value from the [`Server`] builder, so a server can share one only with
+	/// the sessions it publishes to.
+	pub fn with_allocator(self, allocator: crate::bandwidth::Allocator) -> Self {
+		self.configure(|server| server.allocator = Some(allocator))
+	}
+
 	/// Price this session's link; see [`Server::with_cost`]. Overrides any value from the
 	/// [`Server`] builder, so a server can price a peer once it knows who it is.
 	pub fn with_cost(self, cost: impl Into<crate::origin::Cost>) -> Self {
@@ -1237,16 +1211,7 @@ impl Answer {
 							self.step = AnswerStep::Reply(Box::new(paused.reply(server, runtime)?));
 							continue;
 						}
-						PausedHandshake::Lite {
-							session,
-							version,
-							client_setup,
-						} => {
-							if let Some(client_setup) = &client_setup {
-								server.stats.control(stats::Message::Session, client_setup.size, true);
-							}
-							server.start_lite(runtime, session, version, client_setup, None, peer_node, auth)
-						}
+						PausedHandshake::Lite(paused) => paused.ok(server, runtime, peer_node, auth, None),
 						PausedHandshake::Ietf(paused) => paused.ok(server, runtime, peer_node, auth),
 					};
 					return Poll::Ready(started);
@@ -1270,15 +1235,12 @@ impl Answer {
 					} = *start;
 					let peer_node = self.handshake.assigned_node;
 					let auth = self.handshake.auth.clone();
-					return Poll::Ready(server.start_lite(
-						runtime,
+					let paused = PausedLite {
 						session,
 						version,
-						None,
-						Some(stream),
-						peer_node,
-						auth,
-					));
+						client_setup: None,
+					};
+					return Poll::Ready(paused.ok(server, runtime, peer_node, auth, Some(stream)));
 				}
 				AnswerStep::Done => return Poll::Ready(Err(Error::Timeout)),
 			}
@@ -1329,7 +1291,7 @@ impl PausedHandshake {
 	/// The transport, and the version whose codes close it.
 	fn transport(&self) -> (Transport, Version) {
 		match self {
-			Self::Lite { session, version, .. } => (session.clone(), (*version).into()),
+			Self::Lite(paused) => (paused.session.clone(), paused.version.into()),
 			Self::Ietf(paused) => (paused.session.clone(), paused.version.into()),
 			Self::Negotiated(paused) => (paused.session.clone(), paused.version.into()),
 		}

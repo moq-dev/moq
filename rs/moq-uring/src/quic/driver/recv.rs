@@ -242,6 +242,14 @@ impl Stream {
 		}
 	}
 
+	/// The code of the peer's reset once a read reached it, else `None`.
+	pub(crate) fn reset_code(&self) -> Option<VarInt> {
+		match self.end {
+			End::Reset(code) => Some(code),
+			End::Reading | End::Finished => None,
+		}
+	}
+
 	/// Whether a read reached the stream's end, which returned its stream credit to the peer.
 	pub(crate) fn is_ended(&self) -> bool {
 		self.end != End::Reading
@@ -290,8 +298,8 @@ impl Stream {
 
 impl Drop for Stream {
 	fn drop(&mut self) {
-		if self.end == End::Reading && self.shared.closed().is_none() {
-			// Fails harmlessly once the stream is gone.
+		if self.end == End::Reading {
+			// Frees the unread data, on a lost connection too. Fails harmlessly once the stream is gone.
 			let _ = self.shared.conn.borrow_mut().recv_stream(self.id).stop(self.drop_stop);
 		}
 		self.shared.release();

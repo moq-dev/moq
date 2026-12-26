@@ -1,4 +1,6 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
+import { Errors as NetError } from "@moq/net";
 import * as z from "zod/mini";
 import { DuplicateKey, MissingSnapshot } from "../error.ts";
 import { key, resetKeys } from "../key.test-util.ts";
@@ -324,6 +326,7 @@ test("the decoder does not expose its live reconstruction", () => {
 // no longer exists. A later update has to surface the closed track rather than a delta with nowhere
 // to put it. (Mirrors the Rust `update_after_finish_errors_instead_of_panicking`.)
 test("update after finish reports the closed track", async () => {
+	onTestFinished(new Manual().install().close);
 	const { Track } = await import("@moq/net");
 	const { Producer } = await import("./producer.ts");
 
@@ -393,4 +396,74 @@ test("a schema-decoded value shares nothing with the decoder", () => {
 	decoder.snapshot(new TextEncoder().encode('{"a":{"b":1}}'));
 	(decoder.decode()?.a as Doc).b = 2;
 	expect(decoder.decode()).toEqual({ a: { b: 1 } });
+});
+
+test("deltas cannot grow the value past maxSize", () => {
+	const bytes = (text: string) => new TextEncoder().encode(text);
+	const decoder = new Decoder<Doc>({ maxSize: 13 });
+	decoder.snapshot(bytes('{"a":1}'));
+	decoder.delta(bytes('{"b":2}')); // exactly 13 bytes
+	expect(decoder.decode()).toEqual({ a: 1, b: 2 });
+	decoder.delta(bytes('{"a":null}')); // a deletion frees budget
+	decoder.delta(bytes('{"c":3}'));
+	expect(() => decoder.delta(bytes('{"d":4}'))).toThrow(NetError.FrameTooLarge);
+	expect(decoder.value).toBeUndefined();
+	expect(() => decoder.delta(bytes("{}"))).toThrow(MissingSnapshot);
+	// A fresh group recovers.
+	decoder.snapshot(bytes("{}"));
+	expect(decoder.decode()).toEqual({});
+});
+
+test("maxSize refuses a frame before parsing it", () => {
+	const bytes = (text: string) => new TextEncoder().encode(text);
+	const decoder = new Decoder<Doc>({ maxSize: 2 });
+	expect(() => decoder.snapshot(bytes("not json"))).toThrow(NetError.FrameTooLarge);
+	decoder.snapshot(bytes("{}"));
+	expect(() => decoder.delta(bytes("not json"))).toThrow(NetError.FrameTooLarge);
+	expect(decoder.value).toBeUndefined();
+});
+
+test("maxSize counts UTF-8 bytes of the value, not UTF-16 units", () => {
+	const bytes = (text: string) => new TextEncoder().encode(text);
+	const patch = bytes('{"b":"\u20ac"}');
+	// `{"a":1,"b":"\u20ac"}` is 15 units and 17 bytes.
+	const fits = new Decoder({ maxSize: 17 });
+	fits.snapshot(bytes('{"a":1}'));
+	fits.delta(patch);
+	expect(fits.decode()).toEqual({ a: 1, b: "\u20ac" });
+	const refused = new Decoder({ maxSize: 16 });
+	refused.snapshot(bytes('{"a":1}'));
+	expect(() => refused.delta(patch)).toThrow(NetError.FrameTooLarge);
+});
+
+test("the default maxSize stops delta growth", () => {
+	const limit = 32 * 1024 * 1024;
+	const member = (key: string, length: number) => new TextEncoder().encode(`{"${key}":"${"x".repeat(length)}"}`);
+	const decoder = new Decoder<Doc>();
+	// `{"a":"...","b":"..."}` takes 15 bytes besides the padding, so this is exactly the limit.
+	decoder.snapshot(member("a", limit / 2));
+	decoder.delta(member("b", limit / 2 - 15));
+	expect(() => decoder.delta(new TextEncoder().encode('{"c":1}'))).toThrow(NetError.FrameTooLarge);
+	expect(decoder.value).toBeUndefined();
+});
+
+// Walking or copying these for each delta would take far longer than the test may run: 50 GB of JSON
+// for the first, and 400 million members for the second.
+test("tiny deltas do not walk the document", () => {
+	const deltas = 50_000;
+	const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+	const rows = Array.from({ length: 16_000 }, () => "x".repeat(64));
+	const nested = new Decoder<Doc>();
+	nested.snapshot(bytes({ n: 0, rows }));
+	const wide = new Decoder<Doc>();
+	wide.snapshot(bytes(Object.fromEntries(rows.map((row, i) => [`k${i}`, row]))));
+	for (let n = 1; n <= deltas; n++) {
+		nested.delta(bytes({ n }));
+		// A new key each time, and the last one deleted.
+		wide.delta(bytes({ [`n${n}`]: n, [`n${n - 1}`]: null }));
+	}
+	expect(nested.decode()).toEqual({ n: deltas, rows });
+	const value = wide.decode();
+	expect(Object.keys(value ?? {}).length).toBe(rows.length + 1);
+	expect(value?.[`n${deltas}`]).toBe(deltas);
 });

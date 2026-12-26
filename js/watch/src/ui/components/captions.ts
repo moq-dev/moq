@@ -2,6 +2,7 @@ import type { Catalog } from "@moq/hang";
 import type { Effect } from "@moq/signals";
 import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element.ts";
+import { renderable } from "../../text/source.ts";
 import { check, icon } from "../icons.ts";
 
 // A readable label for a caption rendition: prefer its label, then a language + role, then the name.
@@ -41,14 +42,14 @@ function captionRow(
 	return row;
 }
 
-/** The Captions tab: turn captions off or pick a text rendition (usually one per language). */
+/** The Captions tab: turn captions off or pick a text rendition the player can render (usually one per language). */
 export function captionsTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = DOM.create("div", { className: "tab-body q-list" });
 
 	parent.run((effect) => {
 		const available = effect.get(watch.text.out.available);
 		const selected = effect.get(watch.controls.text.target);
-		const entries = Object.entries(available);
+		const entries = Object.entries(available).filter(([, config]) => renderable(config));
 
 		container.replaceChildren();
 

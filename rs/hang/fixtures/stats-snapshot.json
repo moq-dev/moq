@@ -8,6 +8,13 @@
 		"uptime": 5000,
 		"age": 5
 	},
+	"ingest": {
+		"rtt": 40,
+		"lostPackets": 12,
+		"retransmittedPackets": 11,
+		"droppedPackets": 1,
+		"buffer": 480
+	},
 	"renditions": {
 		"hd": {
 			"frames": 900,

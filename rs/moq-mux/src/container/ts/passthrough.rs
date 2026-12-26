@@ -314,8 +314,8 @@ impl<E: super::Catalog> Passthrough<E> {
 		let Some(mpegts) = snapshot.ext.mpegts_mut() else {
 			return Err(crate::Error::from(crate::container::ts::Error::NoMpegtsSection));
 		};
-		// A rate the catalog already records measured this multiplex; the meter confirms,
-		// replaces, or clears it.
+		// A rate the catalog already records measured this multiplex; the meter confirms or
+		// replaces it.
 		let measured = mpegts.mux_rate;
 		catalog.count_ext_tracks(|ext: &mut E| ext.mpegts_mut().is_some_and(|mpegts| mpegts.has_track()));
 		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
@@ -403,6 +403,15 @@ impl<E: super::Catalog> Passthrough<E> {
 		Ok(Finished { passthrough: self })
 	}
 
+	/// Finish at the last complete 188-byte packet while cooperatively stopping an import.
+	///
+	/// Unlike [`finish`](Self::finish), this skips short-stream packet-size probing if the input
+	/// stopped before framing settled.
+	pub fn finish_partial(mut self) -> crate::Result<Finished<E>> {
+		self.end_partial()?;
+		Ok(Finished { passthrough: self })
+	}
+
 	/// Publish the rest of the input and finish the track, stopping at the first failure.
 	fn end(&mut self) -> crate::Result<()> {
 		if !self.sized {
@@ -411,6 +420,17 @@ impl<E: super::Catalog> Passthrough<E> {
 		}
 		self.close_object();
 		self.drain_queue()?;
+		self.reservation = None;
+		self.media.finish_in_place()?;
+		Ok(())
+	}
+
+	/// Finish the track with whole packets already framed, skipping EOF packet-size probing.
+	fn end_partial(&mut self) -> crate::Result<()> {
+		if self.sized {
+			self.close_object();
+			self.drain_queue()?;
+		}
 		self.reservation = None;
 		self.media.finish_in_place()?;
 		Ok(())

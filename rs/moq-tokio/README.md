@@ -42,6 +42,10 @@ session determines its redirect policy; unused pinned fallbacks do not restrict 
 To refresh DNS, resolve and apply your address policy again before creating a new
 connection. Address filtering belongs to the caller.
 
+Call `Client::rebind(address)` when the device changes networks: live QUIC sessions move to a
+socket on the new address without a redial, and later dials leave from it. Watching the network
+interfaces belongs to the caller.
+
 Set `listen.tls.provider` and `connect.tls.provider` in Rust to choose a rustls crypto provider
 per listener or dialer. Each QUIC endpoint shares its TLS provider, including after a reconnect.
 A client sharing a listener's socket inherits its provider. An explicit provider must be the

@@ -1,31 +1,38 @@
 name: Smoke
+# A post-release run names its tag; whitespace leaves every other run its default title.
+run-name: ${{ inputs.tag && format('Smoke {0}', inputs.tag) || '' }}
 
 # Installs each moq package from its PUBLIC registry and checks that the
 # published clients interoperate, catching packaging breakage in a release
 # (test/smoke). The in-tree companion, interop.yml, builds from this checkout.
 on:
-  # Manual on-demand runs.
+  # Manual on-demand runs, and apt-repo.yml once it has published a release tag.
   workflow_dispatch:
     inputs:
+      tag:
+        description: Release tag just published (e.g. moq-relay-v1.2.3); a channel still serving an older version fails
+        required: false
       history_url:
         description: Seed the relay report history from this URL instead of the deployed site
         required: false
   # Merges that touch the harness itself (smoke.sh / token.sh / clients) run the
   # matrix against the published packages. The build caches below (mbx, cargo
   # binaries) only save from the default branch's push or dispatch runs, never
-  # from the nightly schedule, so this also keeps them warm.
+  # from the weekly schedule, so this also keeps them warm.
   push:
     branches: [main]
     paths:
       - "test/smoke/**"
       - ".github/workflows/smoke.yml"
-  # Nightly: catches breakage from a freshly published wheel / formula / .deb /
-  # npm / go module that a developer wouldn't notice until a user hit it.
+  # Weekly: catches breakage no release tag announces, such as a freshly published
+  # wheel / npm / go module, or a new head of another implementation.
   schedule:
-    - cron: "0 8 * * *"
+    - cron: "0 8 * * 0"
 
+# Keyed by event and tag too, so neither a push nor the next tag of the same release
+# cancels a run whose result nothing else would report.
 concurrency:
-  group: smoke-${{ github.ref }}
+  group: smoke-${{ github.event_name }}-${{ github.ref }}-${{ inputs.tag }}
   cancel-in-progress: true
 
 permissions:
@@ -60,13 +67,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The Rust binaries ship through three channels that install the same
-          # thing; we test each separately where the OS supports it. The Python /
-          # Go / browser clients always come from their own registries.
+          # Each channel ships its own build of the Rust binaries, so each is
+          # tested. The other clients come from their own registries whatever the
+          # channel, so only the `full` one runs them; the rest check that their
+          # moq-relay and moq work.
           - os: ubuntu-latest
             channel: cargo
           - os: ubuntu-latest
             channel: apt
+            full: true
           # The moq flake is itself a public channel (nix run github:moq-dev/moq).
           - os: ubuntu-latest
             channel: nix
@@ -95,18 +104,24 @@ jobs:
 
       # ── client toolchains ──────────────────────────────────────────────
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.full
         with:
           go-version: stable
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: matrix.full
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.full
         with:
           node-version: "22"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.full
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.full
         with:
           distribution: temurin
           java-version: "21"
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        if: matrix.full
         with:
           gradle-version: "8.14.4"
 
@@ -114,6 +129,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          sudo apt-get install -y ffmpeg curl procps coreutils jq
+
+      - name: Client system deps (Linux)
+        if: matrix.full && runner.os == 'Linux'
+        run: |
           # gcc (cc) for the C client is already on the runner, but g++ isn't:
           # libmoq.a bundles openh264, so static consumers need libstdc++ to link.
           # libva-dev is not a real dependency (kodecs-vaapi dlopen's libva and
@@ -126,7 +146,7 @@ jobs:
           # (filesink) the moq-gst subscriber loads the prebuilt plugin against.
           # pkg-config + cmake drive the c-pkgconfig / c-cmake build variants
           # (they consume the prebuilt libmoq's moq.pc and lib/cmake/moq package).
-          sudo apt-get install -y ffmpeg curl procps coreutils jq pkg-config cmake g++ libva-dev \
+          sudo apt-get install -y pkg-config cmake g++ libva-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 
       - name: System deps (macOS)
@@ -202,7 +222,7 @@ jobs:
 
       - name: Build moq from the flake (nix channel)
         if: matrix.channel == 'nix'
-        # Pin both builds to the newest main commit whose x86_64 Cache job succeeded, so
+        # Pin both builds to the newest main commit whose x86_64 Cache publish job succeeded, so
         # its runtime closures are already on nix.moq.dev: an unpinned ref can
         # resolve a commit whose upload is still running (or was cancelled), and
         # the relay and CLI could even resolve different commits.
@@ -224,6 +244,23 @@ jobs:
             echo "CLI_BIN=$cli/bin/moq"
           } >> "$GITHUB_ENV"
 
+      # docker.yml runs beside the workflow whose .deb started this run, and can
+      # finish after it. Smoke builds no image for the other tags.
+      - name: Wait for the release's image (docker channel)
+        if: matrix.channel == 'docker' && (startsWith(inputs.tag, 'moq-relay-v') || startsWith(inputs.tag, 'moq-cli-v'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          run=""
+          for _ in {1..12}; do
+            run=$(gh run list --workflow docker.yml --branch "$TAG" --event push --limit 1 --json databaseId --jq '.[].databaseId')
+            [[ -n "$run" ]] && break
+            sleep 10
+          done
+          [ -n "$run" ] || { echo "no Docker run found for $TAG after waiting for it to be indexed" >&2; exit 1; }
+          gh run watch "$run" --exit-status --interval 30 --compact
+
       - name: Pull moqdev images (docker channel)
         if: matrix.channel == 'docker'
         # Pull :latest fresh, then point smoke.sh at the wrapper scripts (which
@@ -237,22 +274,33 @@ jobs:
             echo "CLI_BIN=$PWD/clients/docker/moq"
           } >> "$GITHUB_ENV"
 
+      # A registry that still serves the previous version would pass every check below.
+      # The nix channel follows main, which a release tag does not move.
+      - name: Expect the release
+        if: inputs.tag && matrix.channel != 'nix'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: just expect "$TAG"
+
       # ── browser deps (Chromium runtime libs on Linux) ──────────────────
       - name: Playwright system deps (Linux)
-        if: runner.os == 'Linux'
+        if: matrix.full && runner.os == 'Linux'
         run: just playwright-deps
 
       - name: Harness tests
+        if: matrix.full
         run: just harness-check
 
       # Fail loudly if we've drifted off "latest": a committed lock file, a moq
       # package that stopped being requested at latest, or a stale playwright pin.
       - name: Freshness
+        if: matrix.full
         env:
           SMOKE_CHANNEL: ${{ matrix.channel }}
         run: just freshness
 
-      # ── run the full interop matrix ────────────────────────────────────
+      # ── run the interop matrix ─────────────────────────────────────────
+      # rust -> rust, plus every other client on the `full` channel.
       # Publishers: rust, python, go, and the three browser variants publish today;
       # swift/kotlin/c/gst subscribe only. Go builds on Linux against the
       # published moq-go module; gst resolves the latest moq-gst-v* release.
@@ -260,7 +308,13 @@ jobs:
       # Swift needs the Xcode toolchain, so it's a macOS-only subscriber.
       # --timeout 30 gives headless Chromium cold-start headroom.
       - name: Smoke
+        env:
+          FULL: ${{ matrix.full }}
         run: |
+          if [ "$FULL" != true ]; then
+            just smoke --publishers rust --subscribers rust --timeout 30
+            exit 0
+          fi
           browser="js-web,js-esbuild,js-jsdelivr"
           # Both run moq's @moq/web-transport polyfill. node briefly failed on the
           # polyfill's napi CJS named-import; fixed in @moq/web-transport 0.1.2.
@@ -284,7 +338,7 @@ jobs:
 
       # Quick proof the harness can actually report failure.
       - name: Negative control
-        run: just negative --subscribers rust,python
+        run: just negative --subscribers ${{ matrix.full && 'rust,python' || 'rust' }}
 
       # ── token interop ──────────────────────────────────────────────────
       # Independent of the media matrix: prove the published token tooling
@@ -296,15 +350,16 @@ jobs:
       - name: Token interop
         # Independent of the media matrix, so a red media cell mustn't hide it.
         if: ${{ !cancelled() }}
+        env:
+          FULL: ${{ matrix.full }}
         run: |
           # The `rust` impl runs a native `moq auth`, which only the
           # cargo/apt/brew/nix channels install. The docker channel's moq wrapper
           # doesn't mount the token lane's scratch dir, so it exercises the Rust
           # verifier through the rust-docker cell instead of plain `rust`.
-          if [ "${{ matrix.channel }}" = "docker" ]; then
-            impls="js-node,js-bun,rust-docker"
-          else
-            impls="rust,js-node,js-bun"
+          if [ "${{ matrix.channel }}" = "docker" ]; then impls="rust-docker"; else impls="rust"; fi
+          if [ "$FULL" = true ]; then
+            impls="$impls,js-node,js-bun"
             # The Docker cell needs a daemon; GitHub's macOS runners have none, so
             # it's Linux-only. (Docker is preinstalled on the Linux runners.)
             if [ "$RUNNER_OS" = "Linux" ]; then impls="$impls,rust-docker"; fi
@@ -313,6 +368,8 @@ jobs:
 
   relays:
     name: External relay interop
+    # Of a release's tags, only moq-cli's changes a client this publishes with.
+    if: ${{ !inputs.tag || startsWith(inputs.tag, 'moq-cli-v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -346,6 +403,12 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/moq.list
           sudo apt-get update
           sudo apt-get install -y moq
+
+      - name: Expect the release
+        if: inputs.tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: just expect "$TAG"
 
       - name: Playwright system deps
         run: just playwright-deps
@@ -381,7 +444,7 @@ jobs:
           path: test/smoke/_site/
           if-no-files-found: error
 
-  # Publish the relay report from main only (nightly or on demand). moq has one
+  # Publish the relay report from main only. moq has one
   # Pages site, so this stores relays/ in the Pages bucket the weekly benchmark
   # table and the interop reports also write, then deploys every directory the
   # bucket holds (sh/gh/pages-publish.sh). Sharing suite-weekly.yml's concurrency
@@ -429,7 +492,7 @@ jobs:
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - name: Upload site
         id: pages
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           name: pages-relays
           path: ${{ runner.temp }}/pages
@@ -444,10 +507,15 @@ jobs:
 
   cloudflare:
     name: Cloudflare interoperability
+    # A release changes none of what this, moxygen, or interop-runner builds.
+    if: ${{ !inputs.tag }}
+    # Hosted, without an id-token: it compiles unreviewed code (cloudflare/moq-rs's
+    # branch head and the newest crates), which must not reach the caches the
+    # self-hosted runners share with the merge queue, or a key that writes to them.
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # Both projects are built from Git HEAD; the six runtime checks are quick.
+    # Both projects are built from Git HEAD; the eight runtime checks are quick.
     timeout-minutes: 45
     env:
       # The fresh temp checkouts never reuse rustc's incremental state, which
@@ -462,13 +530,13 @@ jobs:
 
       - uses: ./.github/actions/just
 
-      # Both relays build from Git HEAD, so only the tip changes day to day. mbx
+      # Both relays build from Git HEAD, so only the tip changes between runs. mbx
       # (as in .github/actions/rust-cache) caches each compilation; `objects` mode because the
       # checkouts land in fresh temp dirs. The shim routes the scripts' plain
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-${{ github.run_id }}-${{ github.run_attempt }}
@@ -489,6 +557,7 @@ jobs:
 
   moxygen:
     name: Moxygen interoperability
+    if: ${{ !inputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -509,13 +578,13 @@ jobs:
 
       - uses: ./.github/actions/just
 
-      # Both relays build from Git HEAD, so only the tip changes day to day. mbx
+      # Both relays build from Git HEAD, so only the tip changes between runs. mbx
       # (as in .github/actions/rust-cache) caches each compilation; `objects` mode because the
       # checkouts land in fresh temp dirs. The shim routes the scripts' plain
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-${{ github.run_id }}-${{ github.run_attempt }}
@@ -532,6 +601,7 @@ jobs:
 
   interop-runner:
     name: Upstream Docker interoperability
+    if: ${{ !inputs.tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -626,7 +696,7 @@ jobs:
 
       - name: Upload site
         id: pages
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           name: pages-interop-runner
           path: ${{ runner.temp }}/pages

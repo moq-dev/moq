@@ -17,7 +17,8 @@ It is a datagram relay, not an HTTP interceptor or a TCP proxy, neither of which
 moq-relay --listen 127.0.0.1:4443 &
 
 moq-shaper --listen 127.0.0.1:4444 --target 127.0.0.1:4443 \
-    --delay 20ms --jitter 5ms --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
+    --delay 20ms --jitter 5ms --jitter-model gaussian \
+    --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
 ```
 
 Point the client at the shaper's port. The flags build one profile, applied both ways. The seed and
@@ -31,7 +32,7 @@ profile never acted.
 | `--seed` | Seeds every decision; the profile's own, or random, when omitted. |
 | `--delay` | The base one-way delay. |
 | `--jitter` | How far the delay varies: the most either way, or the sigma of a gaussian. |
-| `--jitter-model` | `uniform` (the default) or `gaussian`. See [Jitter](#jitter). |
+| `--jitter-model` | `uniform` or `gaussian`, required once `--jitter` is nonzero. See [Jitter](#jitter). |
 | `--loss` | The probability that a datagram is dropped. |
 | `--reorder` | The probability that a datagram skips the delay, overtaking those in flight. |
 | `--rate`, `--burst`, `--queue` | A token bucket: bits per second, the bytes it lets out ahead after an idle spell (1500), and the longest a datagram waits before it is dropped (100ms). |
@@ -50,6 +51,8 @@ the path down both ways until the `Outage` it returns drops, so a test can sever
 restore it when it chooses rather than on a timer. With the `test` feature, `Shaper::hold` keeps one
 direction's datagrams from leaving until the `Hold` it returns drops, then lets them out in order, so a
 test can see what a sender did before it hears the reply, such as payload before its acknowledgements.
+Also with that feature, `Shaper::rerate` changes one direction's rate limit when the test chooses, as a
+[step](#steps) does at a time fixed up front.
 `Shaper::retarget` forwards to a new target from then
 on, keeping each client's flow, so a restarted server can come back on a fresh port behind the address
 clients already dial. The relay's drills
@@ -66,7 +69,10 @@ the host's scheduling. A test asserting on a replay should assert on the decisio
 
 ## Jitter
 
-The default, `uniform`, draws each datagram's delay on its own within `jitter` either way of `delay`, so a
+The model decides whether datagrams can overtake each other, so the flags and profile files refuse a
+varying delay that names none.
+
+`uniform` draws each datagram's delay on its own within `jitter` either way of `delay`, so a
 later datagram can overtake an earlier one. A drill wants that, and `jitter` may not exceed `delay`.
 
 `gaussian` treats `jitter` as a sigma, clamps the draw at zero, and never lets a datagram leave before the
@@ -189,6 +195,11 @@ shape only the uplink and keep a plain delay on the way back, so the acknowledgm
 | `throttled` | Datagrams that waited for the rate limit. |
 | `delayed` | Datagrams given a nonzero delay, by the profile or by a batch holding them. |
 | `reordered` | Datagrams sent ahead of the delay, overtaking any still in flight. |
+| `socket_dropped` | Datagrams the kernel dropped at the shaper's own receiving sockets. Linux only; null in the report elsewhere. |
+
+A `socket_dropped` datagram is the host's loss, not the path's: the shaper never saw it, so no other
+counter includes it, `packets` too. The shaper asks for the relay's 8 MiB socket buffers to
+avoid these drops, but Linux clamps that to `net.core.rmem_max`, so raise it when a run reports any.
 
 ## Report
 

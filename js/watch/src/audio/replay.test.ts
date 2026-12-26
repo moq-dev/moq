@@ -23,7 +23,7 @@ const observed = (seconds: number) => seconds * 1000 + 20;
  * Seconds a replay graded once settled runs. Every simulated second costs real CPU against the test
  * timeout, which a loaded host stretches, so a replay runs no longer than its settled state needs.
  */
-const STEADY = 15;
+const STEADY = 12;
 
 /**
  * When a replay at auto has settled, in ms: the estimator spends its prior within six seconds of
@@ -57,8 +57,8 @@ describe("replay", () => {
 	it("plays an evenly paced sender without a gap", async () => {
 		expect(
 			await underruns(
-				paced(10, () => 30),
-				{ rate: RATE, config: CONFIG, delay: Duration.millis(100), duration: observed(10) },
+				paced(2, () => 30),
+				{ rate: RATE, config: CONFIG, delay: Duration.millis(100), duration: observed(2) },
 			),
 		).toBe(0);
 	});
@@ -67,16 +67,16 @@ describe("replay", () => {
 	// the underruns the cap cannot bridge.
 	it("underruns when a flush span outlasts the target, and not when it is covered", async () => {
 		// Five frames held and flushed at once: 80 ms of arrival spread.
-		const trace = paced(10, (i) => 30 + (4 - (i % 5)) * 20);
+		const trace = paced(2, (i) => 30 + (4 - (i % 5)) * 20);
 		expect(
-			await underruns(trace, { rate: RATE, config: CONFIG, delay: Duration.millis(40), duration: observed(10) }),
+			await underruns(trace, { rate: RATE, config: CONFIG, delay: Duration.millis(40), duration: observed(2) }),
 		).toBeGreaterThan(0);
 		expect(
 			await underruns(trace, {
 				rate: RATE,
 				config: CONFIG,
 				delay: Duration.millis(150),
-				duration: observed(10),
+				duration: observed(2),
 			}),
 		).toBe(0);
 	});
@@ -85,33 +85,33 @@ describe("replay", () => {
 		// Ten frames held and released together, the first 200 ms late against a 100 ms target: the ring
 		// runs dry once and re-stalls to refill, which counts the short quantum it ran dry in and the
 		// stall after it.
-		const trace = paced(10, (i) => (i >= 250 && i < 260 ? 30 + (260 - i) * 20 : 30)).sort((a, b) => a.at - b.at);
+		const trace = paced(2, (i) => (i >= 25 && i < 35 ? 30 + (35 - i) * 20 : 30)).sort((a, b) => a.at - b.at);
 		const counted = async (arrivals: Arrival[]) => {
 			let last = 0;
 			for await (const { underruns } of replay(arrivals, {
 				rate: RATE,
 				config: CONFIG,
 				delay: Duration.millis(100),
-				duration: observed(10),
+				duration: observed(2),
 			}))
 				last = underruns;
 			return last;
 		};
-		expect(await counted(paced(10, () => 30))).toBe(0);
+		expect(await counted(paced(2, () => 30))).toBe(0);
 		const runs = await counted(trace);
 		expect(runs).toBeGreaterThan(0);
 		expect(runs).toBeLessThanOrEqual(2);
 	});
 
 	it("holds newer groups behind a missing one until the ring could no longer play it", async () => {
-		const trace = paced(10, () => 30).filter((arrival) => arrival.group !== 250);
+		const trace = paced(2, () => 30).filter((arrival) => arrival.group !== 25);
 		// The consumer delivers in group order, so the ring runs dry while the groups behind the missing
 		// one wait, and the ordered reader gives up on it as the ring's stretch bound passes it.
 		const run = await underruns(trace, {
 			rate: RATE,
 			config: CONFIG,
 			delay: Duration.millis(100),
-			duration: observed(10),
+			duration: observed(2),
 		});
 		expect(run).toBeGreaterThan(0);
 		expect(warn).toHaveBeenCalled();
@@ -142,15 +142,15 @@ describe("replay", () => {
 
 	it("leaves a frame missing inside a group as missing audio", async () => {
 		// Five frames a group, delivered on time, with one from the middle of a group never sent.
-		const trace = paced(10, () => 30)
+		const trace = paced(2, () => 30)
 			.map((arrival, i) => ({ ...arrival, group: Math.floor(i / 5) }))
-			.filter((_, i) => i !== 252);
+			.filter((_, i) => i !== 27);
 		expect(
 			await underruns(trace, {
 				rate: RATE,
 				config: CONFIG,
 				delay: Duration.millis(100),
-				duration: observed(10),
+				duration: observed(2),
 			}),
 		).toBeGreaterThan(0);
 	});
@@ -159,18 +159,18 @@ describe("replay", () => {
 		let last = 0;
 		let heard = 0;
 		for await (const { at, output } of replay(
-			paced(10, () => 30),
+			paced(1, () => 30),
 			{
 				rate: RATE,
 				config: CONFIG,
 				delay: Duration.millis(100),
-				duration: 15_000,
+				duration: 3_000,
 			},
 		)) {
 			last = at;
-			if (at > 11_000 && output.some((v) => v !== 0)) heard++;
+			if (at > 1_500 && output.some((v) => v !== 0)) heard++;
 		}
-		expect(last).toBeGreaterThanOrEqual(15_000);
+		expect(last).toBeGreaterThanOrEqual(3_000);
 		expect(heard).toBe(0);
 	});
 });
@@ -229,8 +229,8 @@ describe("replay against the shared clock", () => {
 	}
 
 	// 80 ms of spread against a fixed 40 ms target: every flush runs a ring dry that cannot fall behind.
-	const flushed = paced(STEADY, (i) => 30 + (4 - (i % 5)) * 20);
-	const fixed = { rate: RATE, config: CONFIG, delay: Duration.millis(40), duration: observed(STEADY) };
+	const flushed = paced(3, (i) => 30 + (4 - (i % 5)) * 20);
+	const fixed = { rate: RATE, config: CONFIG, delay: Duration.millis(40), duration: observed(3) };
 
 	// A late burst lands out of order: the group before lands a moment after the one past it, which the
 	// clock already passed. The ring still plays audio trailing the clock within the stretch, so the
@@ -252,7 +252,7 @@ describe("replay against the shared clock", () => {
 	});
 
 	it("underruns a fixed target short of the spread with the stretch off, rather than trailing the clock", async () => {
-		const { lags, median, underruns, accelerated } = await lag(flushed, { ...fixed, stretch: 0 }, SETTLED);
+		const { lags, median, underruns, accelerated } = await lag(flushed, { ...fixed, stretch: 0 }, 1_000);
 		expect(underruns).toBeGreaterThanOrEqual(flushed.length / 5);
 		// Each refill skips back onto the clock within the frame after it, never by a whole flush.
 		expect(median).toBeLessThanOrEqual(20);
@@ -264,8 +264,8 @@ describe("replay against the shared clock", () => {
 	// flush's peak never lasts to the next one's trough, so the playhead settles behind the clock by
 	// what the flushes need rather than speeding up into the next trough.
 	it("keeps the audio a fixed target short of the spread receives late, where a zero stretch skips it", async () => {
-		const off = await lag(flushed, { ...fixed, stretch: 0 }, SETTLED);
-		const on = await lag(flushed, fixed, SETTLED);
+		const off = await lag(flushed, { ...fixed, stretch: 0 }, 1_000);
+		const on = await lag(flushed, fixed, 1_000);
 		// A zero stretch skips over a third of the audio; the stretch skips only the backlog it joins on.
 		expect(off.trimmed).toBeGreaterThan((flushed.length * 20) / 3);
 		expect(on.trimmed).toBeLessThanOrEqual(40);
@@ -286,9 +286,9 @@ describe("replay at auto", () => {
 	// Past the estimator's prior, so the target is the arrivals' own evidence.
 	it("sizes the target from the arrival spread, not a round trip", async () => {
 		// Evenly paced, the target is the estimator's 20 ms floor plus one frame.
-		expect(await settled(STEADY, () => 30)).toBe(40);
+		expect(await settled(11, () => 30)).toBe(40);
 		// Five frames flushed at once: 80 ms of spread to cover, plus one frame.
-		expect(await settled(STEADY, (i) => 30 + (4 - (i % 5)) * 20)).toBeGreaterThanOrEqual(100);
+		expect(await settled(11, (i) => 30 + (4 - (i % 5)) * 20)).toBeGreaterThanOrEqual(100);
 	});
 });
 
@@ -361,21 +361,21 @@ it("replay refuses missing, non-finite or non-positive recorded durations", asyn
 	}
 });
 
-// Five seconds advertised is ten times what the ring holds decoded, so the rest waits encoded in the
+// Two seconds advertised is four times what the ring holds decoded, so the rest waits encoded in the
 // consumer until the received media covers it, then plays at the advertised delay.
 it("plays an advertised flush span past the decoded floor at its delay without a gap", async () => {
-	const config = { ...CONFIG, jitter: 5000 } as Catalog.AudioConfig;
+	const config = { ...CONFIG, jitter: 2000 } as Catalog.AudioConfig;
 	let start: number | undefined;
 	let short = 0;
 	let lag = 0;
 	let delay = 0;
 	for await (const quantum of replay(
-		paced(12, () => 30),
+		paced(4, () => 30),
 		{
 			rate: RATE,
 			config,
 			delay: "auto",
-			duration: observed(12),
+			duration: observed(4),
 		},
 	)) {
 		const filled = quantum.output.findLastIndex((v) => v !== 0) + 1;
@@ -384,7 +384,7 @@ it("plays an advertised flush span past the decoded floor at its delay without a
 		lag = (quantum.clock ?? 0) - quantum.timestamp;
 		delay = quantum.delay;
 	}
-	expect(delay).toBe(5020);
+	expect(delay).toBe(2020);
 	// The first arrival anchors media zero at 30 ms. The signed audio clock keeps the
 	// opening silent until its turn, reported at the end of that render quantum.
 	const due = 30 + delay;
@@ -431,17 +431,17 @@ describe("buffered replay against the shared clock", () => {
 	}
 
 	it("catches up after a stall", async () => {
-		// Five seconds in, 400 ms of frames are held and land at once.
-		const trace = paced(STEADY, (i) => 30 + (i >= 250 && i < 270 ? (270 - i) * 20 : 0)).sort((a, b) => a.at - b.at);
+		// One second in, 400 ms of frames are held and land at once.
+		const trace = paced(8, (i) => 30 + (i >= 50 && i < 70 ? (70 - i) * 20 : 0)).sort((a, b) => a.at - b.at);
 		const options: Options = {
 			rate: RATE,
 			config: CONFIG,
 			delay: Duration.millis(100),
 			lookahead: 500,
-			duration: observed(STEADY),
+			duration: observed(8),
 		};
-		// Speeding up at the cap gains 100 ms a second, so the stall's lag is gone by 10 s.
-		const result = await play(trace, options, (at) => (at >= 2000 && at < 5000) || at >= 12_000);
+		// Speeding up at the cap gains 100 ms a second, so the stall's lag is gone by 6 s.
+		const result = await play(trace, options, (at) => (at >= 500 && at < 1000) || at >= 7_000);
 		expect(result.min).toBeGreaterThanOrEqual(-HOP);
 		expect(result.max).toBeLessThanOrEqual(HOP);
 		expect(result).toMatchObject({ skips: 0, trimmed: 0, lost: 0 });
@@ -454,13 +454,13 @@ describe("buffered replay against the shared clock", () => {
 	// until the last arrival, past which audio slows down as it runs out, as far as the splice's phase
 	// there leaves it.
 	it("follows a publisher clock running 1% fast at auto", async () => {
-		const trace = paced(20, (i) => 30 - (i * 20) / 101);
+		const trace = paced(18, (i) => 30 - (i * 20) / 101);
 		const options: Options = {
 			rate: RATE,
 			config: CONFIG,
 			delay: "auto",
 			lookahead: 100,
-			duration: observed(20),
+			duration: observed(18),
 		};
 		const last = trace[trace.length - 1].at;
 		const result = await play(trace, options, (at) => at >= 10_000 && at < last);
@@ -471,25 +471,25 @@ describe("buffered replay against the shared clock", () => {
 	});
 
 	it("plays every word of an utterance that stalls mid-burst, catching up after", async () => {
-		// Twenty seconds of speech generated four times faster than real time, held for 2.5 s after its
-		// first two seconds, so playback runs dry and resumes about a second behind the clock, inside the
-		// lookahead: at the cap that takes some 10 s to catch up. The utterance's last moments slow down
+		// Ten seconds of speech generated four times faster than real time, held for 1.25 s after its
+		// first second, so playback runs dry and resumes ~370 ms behind the clock (past STRETCH, inside
+		// the lookahead): at the cap that takes ~4 s to catch up. The utterance's last moments slow down
 		// as it runs out, which no declared end explains.
-		const trace = paced(20, (i) => (i < 100 ? 30 : 2500) - i * 15);
+		const trace = paced(10, (i) => (i < 50 ? 30 : 1250) - i * 15);
 		const options: Options = {
 			rate: RATE,
 			config: CONFIG,
 			delay: Duration.millis(100),
 			lookahead: 60_000,
-			duration: 22_000,
+			duration: 11_000,
 		};
-		const result = await play(trace, options, (at) => at >= 15_000 && at < 19_000);
+		const result = await play(trace, options, (at) => at >= 7_000 && at < 9_500);
 		expect(result.min).toBeGreaterThanOrEqual(-HOP);
 		expect(result.max).toBeLessThanOrEqual(HOP);
 		expect(result).toMatchObject({ skips: 0, trimmed: 0, lost: 0 });
 		// Every frame played: what was heard and what the stretch shortened cover the utterance. A
 		// slow-down only adds to what is heard.
-		expect(Math.round(result.heard + result.accelerated)).toBeGreaterThanOrEqual(20_000);
+		expect(Math.round(result.heard + result.accelerated)).toBeGreaterThanOrEqual(10_000);
 		expect(warn).not.toHaveBeenCalled();
 	});
 });

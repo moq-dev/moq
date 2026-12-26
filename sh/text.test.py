@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the tracked-text gate in a real Git repository."""
+"""Exercise the text gate in a real Git repository."""
 
 import os
 import shutil
@@ -60,18 +60,32 @@ class TextTests(unittest.TestCase):
             self.assertIn(location, result.stdout)
         self.assertIn("em dashes are forbidden", result.stderr)
 
-    def test_binary_lockfiles_and_untracked_files_are_excluded(self):
+    def test_binary_lockfiles_and_ignored_files_are_excluded(self):
+        self.write(".gitignore", "ignored.md\n")
+        self.write("ignored.md", EM_DASH)
         self.write("binary.bin", b"\0" + EM_DASH.encode())
         for name in ("Cargo.lock", "nested/bun.lock", "nested/pubspec.lock", "flake.lock"):
             self.write(name, EM_DASH)
-        self.git("add", ".")
-        self.write("untracked.md", EM_DASH)
-        self.write(".gitignore", "ignored.md\n")
-        self.write("ignored.md", EM_DASH)
-        self.git("add", ".gitignore")
+        # Excluded both before and after they are added.
+        for state in ("untracked", "tracked"):
+            with self.subTest(state=state):
+                result = self.check()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.git("add", ".")
+
+    def test_untracked_files_are_checked(self):
+        self.write("quest/new.md", f"new {EM_DASH} text\n")
+        self.write("rs/new/src/lib.rs", "#[doc(hidden)]\n")
+        result = self.check(cwd=self.repo / "sh")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("quest/new.md:1:", result.stdout)
+        self.assertIn("rs/new/src/lib.rs:1:", result.stdout)
+
+    def test_submodule_recurse_config_is_ignored(self):
+        self.git("config", "submodule.recurse", "true")
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "")
 
     def test_hidden_generated_and_extensionless_text_are_checked(self):
         for name in (".github/workflow.yml", "AGENTS.md", "generated/output.ts", "clock.ts", "LICENSE"):

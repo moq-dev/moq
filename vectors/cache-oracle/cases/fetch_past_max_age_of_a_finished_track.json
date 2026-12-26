@@ -1,0 +1,26 @@
+{
+	"pace": { "Racing": { "secs": 0, "nanos": 29000000 } },
+	"relays": 1,
+	"latency": { "secs": 0, "nanos": 14000000 },
+	"max_age": { "secs": 0, "nanos": 0 },
+	"capacity": null,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } },
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": null,
+						"end": { "group": 0, "past": 0 },
+						"tune": { "priority": 0, "ascending": false, "max_age": null, "widen": false }
+					}
+				}
+			}
+		},
+		"Finish",
+		{ "Read": { "hop": 0, "read": { "Fetch": { "at": { "group": 0, "past": 0 }, "priority": 0 } } } }
+	]
+}

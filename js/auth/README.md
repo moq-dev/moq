@@ -13,7 +13,9 @@ scope, `Key.public`, and `GrantSchema`'s output spell each prefix as the subtree
 pattern releases before 0.22 read, `foo/**` or `**`, and read that spelling back. A role is an `Access`:
 its prefixes, or `{"path": [...], "rate": bps}` with a bitrate cap, read and
 written as it is. A grant's `publish` is a `Publish`, whose object form may also name
-`exclude_hidden` prefixes beneath which the session publishes no hidden path.
+`exclude_hidden` prefixes beneath which the session publishes no hidden path. A grant may
+also name where the session may `dial` and `accept` 1:1 tunnels, and grants, tokens,
+and key scopes where it may `push` tracks and `listen` for them. All four stay bare (`svc`).
 
 ## Installation
 
@@ -22,7 +24,7 @@ npm add @moq/auth
 ```
 
 The package has no CLI: to generate keys and sign or verify tokens from a shell, use the
-`moq` binary's `moq auth generate`, `sign`, and `verify` ([CLI docs](../../doc/bin/cli.md)).
+`moq` binary's `moq auth generate`, `sign`, and `verify` ([CLI docs](../../doc/bin/cli/auth.md)).
 
 ## Usage
 

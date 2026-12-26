@@ -1733,20 +1733,16 @@ impl Reader {
 		// ending a broadcast produces for a name nobody served). A publisher that answers neither
 		// leaves this waiting, so racing `cancel` keeps such a reader reapable, and holding the
 		// wait here keeps it off every other rendition.
-		// The catalog warmup reaches that much further back for a decoder to start clean. No min:
-		// the pipeline's own latency is unknown here, so a missing group is waited for the max delay.
+		// The catalog warmup reaches that much further back for a decoder to start clean. The
+		// pipeline's own latency is unknown here, so a missing group is waited for the max delay.
 		let playout =
 			moq_mux::container::Playout::new(moq_mux::container::Delay::default().with_max(max_delay), shape.warmup);
-		let mut range = moq_net::track::Range::ALL;
-		if !max_delay.is_zero() || !shape.warmup.is_zero() {
-			range.order = moq_net::track::Order::Ascending;
-		}
 		let subscriber = tokio::select! {
 			_ = cancel.changed() => return Exit::Done,
 			subscriber = async {
 				identity
 					.track(&shape.track)?
-					.subscribe(playout.subscription(range.into()))
+					.subscribe(playout.subscription(moq_net::track::Range::ALL.into()))
 					.await
 			} => match subscriber {
 				Ok(subscriber) => subscriber,

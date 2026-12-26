@@ -8,15 +8,14 @@
 	},
 	"exports": {
 		"./test": "./globals.test-util.ts",
+		"./css.test": "./css.test-util.ts",
 		"./vite-plugin-worklet": "./vite-plugin-worklet.ts",
-		"./vite-plugin-libav": "./vite-plugin-libav.ts"
+		"./vite-plugin-libav": "./vite-plugin-libav.ts",
+		"./media.test": "./media.test-util.ts"
 	},
 	"dependencies": {
 		"@moq/clock": "workspace:^",
-		"@babel/parser": "^8.1.7",
-		"publint": "^0.3.25",
-		"rolldown": "^1.5.0",
-		"typedoc": "^0.28.20",
-		"vite": "^8.4.3"
+		"rolldown": "^1.6.0",
+		"vite": "^8.4.6"
 	}
 }

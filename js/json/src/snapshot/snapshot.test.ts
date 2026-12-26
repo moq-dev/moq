@@ -1,5 +1,5 @@
-import { beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
@@ -9,7 +9,16 @@ import { Consumer } from "./consumer.ts";
 import { Encoder } from "./encoder.ts";
 import { Producer } from "./producer.ts";
 
-beforeEach(resetKeys);
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	resetKeys();
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 type Value = Record<string, unknown>;
 
@@ -66,6 +75,23 @@ test("a cut makes the next update a snapshot group", async () => {
 	expect(await drain(track)).toEqual([{ a: 1, b: 3 }]);
 });
 
+test("a snapshot consumer ends when its producer closes unfinished", async () => {
+	const track = new Track.Producer("test", { maxAge: null });
+	const producer = new Producer<Value>({ track, deltas: true });
+	producer.update({ value: 1 }, key());
+	const consumer = new Consumer<Value>({ track });
+	try {
+		expect((await consumer.next())?.value).toEqual({ value: 1 });
+		const pending = consumer.next();
+		await yieldNow();
+		producer.close();
+		await expect(pending).rejects.toBeInstanceOf(NetError.Dropped);
+	} finally {
+		consumer.close();
+		producer.close();
+	}
+});
+
 test("a cut republishes an unchanged value", async () => {
 	const track = new Track.Producer("test", { maxAge: null });
 	const producer = new Producer<Value>({ track, deltas: true });
@@ -107,6 +133,16 @@ test("a cut is idempotent", async () => {
 	producer.finish();
 
 	expect(await structure(track.subscribe(HISTORY).ordered())).toEqual([1, 1]);
+});
+
+test("deltas off declares where an untimed snapshot ends", async () => {
+	const track = new Track.Producer("test", {});
+	const producer = new Producer<Value>({ track, deltas: false });
+	producer.update({ a: 1 }, Time.Timestamp.unscaled(0));
+	const group = await track.subscribe().ordered().nextGroup();
+	await group?.readFrame();
+	expect(await group?.readFrame()).toBeUndefined();
+	expect(group?.end).toBe(1n);
 });
 
 test("a cut is inert without deltas", async () => {
@@ -201,10 +237,48 @@ test("next skips every superseded group, whatever budget another reader asks for
 	producer.finish();
 
 	for (const max of [Duration.ZERO, Duration.millis(500), Duration.millis(30_000), null]) {
-		const other = track.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
+		const other = track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] });
 		expect(await drain(track)).toEqual([{ n: 3 }]);
 		other.close();
 	}
+});
+
+// The track hands a reader every group that landed since it joined, so the consumer skips to the newest
+// itself. One reading a window of history it was handed reads every snapshot. Mirrors the Rust
+// `a_reader_that_falls_behind_jumps_to_the_newest_group`.
+test("next jumps to the newest group after falling behind, unless it reads history", async () => {
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
+	const producer = new Producer<Value>({ track, deltas: false });
+	const live = new Consumer<Value>({ track });
+	const sub = track.subscribe(HISTORY);
+	const history = new Consumer<Value>({ track: { subscribe: () => sub } });
+	producer.update({ n: 0 }, Time.Timestamp.fromMillis(0));
+	expect((await live.next())?.value).toEqual({ n: 0 });
+	for (let n = 1; n <= 5; n++) producer.update({ n }, Time.Timestamp.fromMillis(n * 50));
+	producer.finish();
+	expect(await drain(live)).toEqual([{ n: 5 }]);
+	expect(await drain(history)).toEqual([0, 1, 2, 3, 4, 5].map((n) => ({ n })));
+});
+
+test("updates a snapshot consumer's live delay window", () => {
+	const track = new Track.Producer("test", { maxAge: null });
+	const consumer = new Consumer<Value>({ track, delay: Duration.millis(100), priority: 3 });
+	const range = () => track.subscription.peek()?.ranges?.[0];
+	expect(range()).toEqual({
+		start: { live: { min: null, max: Duration.millis(100) } },
+		priority: 3,
+	});
+	consumer.setDelay({ min: Duration.millis(250), max: Duration.millis(1_000) });
+	expect(range()).toEqual({
+		start: { live: { min: null, max: Duration.millis(1_000) } },
+		priority: 3,
+	});
+	consumer.setDelay({ min: Duration.millis(25), max: Duration.millis(75) });
+	expect(range()).toEqual({
+		start: { live: { min: null, max: Duration.millis(75) } },
+		priority: 3,
+	});
+	consumer.close();
 });
 
 // A session-fed track owes the groups between its arrivals. A snapshot reader never waits on one:
@@ -212,13 +286,11 @@ test("next skips every superseded group, whatever budget another reader asks for
 // reader of the track, such as the caller's own, asks for.
 test("reads skip a group the subscription still owes", async () => {
 	// Time never moves, so a read that waited on the owed group would hang the test.
-	const clock = new Manual();
-	const installed = clock.install();
 	try {
 		for (const max of [Duration.ZERO, Duration.millis(1_000), null]) {
 			const track = new Track.Producer("test", { maxAge: null });
 			hooks.receiveTrack(track);
-			const other = track.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
+			const other = track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] });
 			const latest = new Consumer<Value>({ track });
 			const next = new Consumer<Value>({ track });
 			const put = (sequence: bigint) => {
@@ -247,7 +319,6 @@ test("reads skip a group the subscription still owes", async () => {
 			track.close();
 		}
 	} finally {
-		installed.close();
 	}
 });
 
@@ -491,8 +562,6 @@ test("a joiner over the ratio gets a fresh snapshot", async () => {
 // An interval caps how often readers make the producer restate: a subscriber's refresh waits for
 // the newest group to age, then restates without a ratio to outweigh.
 test("a subscriber's refresh restates the value once the interval passes", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	try {
 		const refresh = { interval: Duration.secs(5) };
 		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, refresh, maxAge: null });
@@ -512,7 +581,6 @@ test("a subscriber's refresh restates the value once the interval passes", async
 
 		expect(await structure(track.subscribe(HISTORY).ordered())).toEqual([4, 1]);
 	} finally {
-		installed.close();
 	}
 });
 
@@ -565,7 +633,7 @@ test("a failed refresh stops publishing and releases the track", async () => {
 	}
 	expect(() => producer.update({ n: 4 }, Time.Timestamp.fromMillis(40))).toThrow(failure);
 	expect(() => producer.finish()).toThrow(failure);
-	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(track.closed.peek()).toBeInstanceOf(NetError.Dropped);
 
 	// Closing after the failure changes nothing, and later calls still report the cause.
 	producer.close();
@@ -877,6 +945,31 @@ test("snapshot consumer resyncs from the next group after a frame that fails to 
 	}
 });
 
+test("snapshot consumer skips a group whose deltas grow past maxSize", async () => {
+	const encode = (text: string) => new TextEncoder().encode(text);
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
+	// A held subscription, so `next()` reads the first group instead of skipping to the newest.
+	const consumer = new Consumer<Value>({ track, delay: Duration.millis(30_000), maxSize: 13 });
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		let ms = 0;
+		for (const frames of [['{"a":1}', '{"b":2}', '{"c":3}', '{"a":4}'], ['{"a":5}']]) {
+			const [first, ...rest] = frames.map((text) => ({
+				payload: encode(text),
+				timestamp: Time.Timestamp.fromMillis(++ms),
+			}));
+			const group = track.appendGroup(first);
+			for (const frame of rest) group.writeFrame(frame);
+			group.finish();
+		}
+		track.finish();
+		expect(await drain(consumer)).toEqual([{ a: 1 }, { a: 1, b: 2 }, { a: 5 }]);
+		expect(warn).toHaveBeenCalledTimes(1);
+	} finally {
+		warn.mockRestore();
+	}
+});
+
 test("a value that fails the schema rejects the read", async () => {
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer({ track, schema: z.object({ n: z.number() }) });
@@ -991,5 +1084,5 @@ test("closing a producer ends readers short, and a later finish changes nothing"
 
 	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(consumer.next()).rejects.toBeInstanceOf(NetError.Dropped);
 });

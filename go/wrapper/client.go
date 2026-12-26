@@ -109,7 +109,7 @@ type ClientTLS struct {
 // (ServerConfig.QUIC). Zero and nil fields leave the choice to the library or backend.
 type QUICConfig struct {
 	// MaxStreams caps the concurrent QUIC streams the peer may open toward this
-	// connection; zero keeps the default. MoQ opens a stream per group, and for
+	// connection, and those this end opens; zero keeps the default. MoQ opens a stream per group, and for
 	// a subscriber those arrive from the peer, so an endpoint subscribing to
 	// many tracks wants this raised.
 	MaxStreams uint64
@@ -241,8 +241,8 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 // Backoff is the retry pacing for automatic reconnects: the delay starts at
 // Initial, multiplies by Multiplier after each failed attempt, and caps at Max.
 // After Timeout of consecutive failures the connection gives up for good. It
-// paces only redials of an established session: Dial returns the first dial's
-// error rather than retrying.
+// paces redials of an established session, and of a first dial the relay closed
+// with TOO_MANY_REQUESTS: Dial returns any other first error rather than retrying.
 //
 // A nil duration means the native default (200ms, 5s, and no give-up), so a partial
 // Backoff overrides only what it sets, and zero means zero: Initial or Max of 0
@@ -289,8 +289,9 @@ type Client struct {
 // accepted its credential or drained it with a GOAWAY, or, on moq-lite 03/04, which
 // never answer it, it stayed up 1s. It returns the error instead if the first dial
 // fails or the peer closes the session before then, such as ErrConnect or a refused
-// credential (see IsAuth), and never retries it: call Dial again. Once established,
-// the session reconnects with Backoff unless Once is set. Cancel ctx to abort the dial.
+// credential (see IsAuth), and never retries it: call Dial again. Unless Once is set, a
+// relay out of capacity (TOO_MANY_REQUESTS) is redialed with Backoff, as is an
+// established session. Cancel ctx to abort the dial.
 func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error) {
 	native, err := config.ffi()
 	if err != nil {

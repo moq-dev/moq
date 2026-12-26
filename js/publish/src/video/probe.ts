@@ -14,6 +14,8 @@ export type Probe = {
 	reported: string;
 	// How the encoder reads a per-frame quantizer, when the config runs in quantizer mode.
 	scale?: Scale;
+	// Whether a new constant bitrate applies without costing a keyframe. Firefox emits one for each.
+	retunes: boolean;
 };
 
 /** Request realtime output with parameter sets in band for AVC and HEVC. */
@@ -53,30 +55,38 @@ const LOOKAHEAD_FRAMES = 15;
 //   length-prefixed NAL units with an hvcC description, which no subscriber can decode. A
 //   description means length-prefixed output (per the AVC and HEVC WebCodecs registrations), which
 //   also catches a four-byte length that happens to read as a start code, such as `00 00 01 2c`.
+// - Output smaller than configured, from an encoder that crops to its own alignment.
 export async function probeEncoder(
 	config: Probe["config"],
 	effect: Effect,
 ): Promise<Probe | { refused: string } | undefined> {
 	// Constant quality under the cap where the encoder honors a per-frame quantizer.
 	const quantizer = await probeQuantizer(config, effect);
-	if (!quantizer) return;
+	if (!quantizer || effect.abort.aborted) return;
 	const { scale } = quantizer;
 	if (scale) config = { ...config, bitrateMode: "quantizer" };
 
 	let reported: string | undefined;
+	let cropped: string | undefined;
 	let reordered = false;
 	let last: number | undefined;
 	let first: Uint8Array | undefined;
 	let described = false;
+	let retunes = false;
+	let retuned: number | undefined;
 	// Wakes a probe waiting for the encoder to take a frame, emit, or fail.
 	let wake: (() => void) | undefined;
 	const encoder = new VideoEncoder({
 		output: (chunk, metadata) => {
 			wake?.();
-			reported ??= metadata?.decoderConfig?.codec;
+			const decoder = metadata?.decoderConfig;
+			reported ??= decoder?.codec;
+			const { codedWidth = config.width, codedHeight = config.height } = decoder ?? {};
+			if (codedWidth < config.width || codedHeight < config.height) cropped = `${codedWidth}x${codedHeight}`;
 			if (last !== undefined && chunk.timestamp <= last) reordered = true;
 			last = chunk.timestamp;
-			if (metadata?.decoderConfig?.description) described = true;
+			if (decoder?.description) described = true;
+			if (chunk.timestamp === retuned) retunes = chunk.type === "delta";
 			if (!first) {
 				first = new Uint8Array(chunk.byteLength);
 				chunk.copyTo(first);
@@ -101,18 +111,19 @@ export async function probeEncoder(
 		const data = new Uint8Array((width * height * 3) / 2).fill(0x80);
 		const suspect = looksAhead(config);
 		const most = suspect ? LOOKAHEAD_FRAMES : PROBE_FRAMES;
-		for (let i = 0; i < most && (i < PROBE_FRAMES || !first); i++) {
-			const frame = new VideoFrame(data, {
-				format: "I420",
-				codedWidth: width,
-				codedHeight: height,
-				timestamp: Math.round((i * 1_000_000) / (config.framerate ?? 30)),
-			});
+		const encode = (index: number) => {
+			const timestamp = Math.round((index * 1_000_000) / config.framerate);
+			const frame = new VideoFrame(data, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
 			try {
-				encoder.encode(frame, { keyFrame: i === 0 });
+				encoder.encode(frame, { keyFrame: index === 0 });
 			} finally {
 				frame.close();
 			}
+			return timestamp;
+		};
+		let count = 0;
+		for (; count < most && (count < PROBE_FRAMES || !first); count++) {
+			encode(count);
 
 			while (suspect && encoder.state === "configured" && encoder.encodeQueueSize > 0) {
 				await effect.race([new Promise<void>((resolve) => (wake = resolve))]);
@@ -124,6 +135,12 @@ export async function probeEncoder(
 			return { refused: "its encoder buffers frames despite realtime latency" };
 		}
 
+		// Only once every other test has its frames, since a new bitrate may flush what an encoder held back.
+		if (!scale && encoder.state === "configured") {
+			encoder.configure({ ...config, bitrate: Math.ceil(config.bitrate / 2) });
+			retuned = encode(count);
+		}
+
 		await effect.race([encoder.flush()]);
 		if (effect.abort.aborted) return;
 	} finally {
@@ -131,11 +148,12 @@ export async function probeEncoder(
 	}
 
 	if (!reported) throw new Error(`${config.codec} encoder reported no codec string`);
+	if (cropped) return { refused: `its encoder crops ${config.width}x${config.height} to ${cropped}` };
 	if (reordered) return { refused: "its encoder reorders frames despite realtime latency" };
 	if (requestsAnnexB(config.codec) && (described || !(first && startsWithStartCode(first)))) {
 		return { refused: "its encoder ignored the requested Annex B format" };
 	}
-	return { config, scale, reported: requestsAnnexB(config.codec) ? inBand(reported) : reported };
+	return { config, scale, retunes, reported: requestsAnnexB(config.codec) ? inBand(reported) : reported };
 }
 
 // The codec string for Annex B output, which carries its parameter sets in band: `avc3`/`hev1`
@@ -159,7 +177,7 @@ async function probeQuantizer(config: VideoEncoderConfig, effect: Effect): Promi
 		supported: false,
 	}));
 	const support = await effect.race([supported]);
-	if (!support) return;
+	if (!support || effect.abort.aborted) return;
 	if (!support.supported) return {};
 	return probeScale(config, codec, effect);
 }

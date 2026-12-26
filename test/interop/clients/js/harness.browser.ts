@@ -3,6 +3,7 @@ import { worklet } from "@moq/common/vite-plugin-worklet";
 import type MoqWatch from "@moq/watch/element";
 import type { Locator } from "playwright";
 import { createServer } from "vite";
+import type { Report } from "./audio-blocked/main";
 import { launch, open, pause, waitFor } from "./harness";
 
 test("pause activates its button when a canvas intercepts pointer input", async () => {
@@ -65,6 +66,59 @@ for (const stall of ["audio", "video"]) {
 		}
 	}, 30_000);
 }
+
+test("blocked autoplay plays video behind a sound prompt until a tap", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/audio-blocked`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		page.setDefaultTimeout(10_000);
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		// The page logs its state, since reading it through Playwright grants the user activation withheld here.
+		const until = async (predicate: (report: Report) => boolean): Promise<Report> => {
+			let found: Report | undefined;
+			await page.waitForEvent("console", (message) => {
+				const text = message.text();
+				if (!text.startsWith("report ")) return false;
+				const report: Report = JSON.parse(text.slice("report ".length));
+				if (!predicate(report)) return false;
+				found = report;
+				return true;
+			});
+			if (!found) throw new Error("no report");
+			return found;
+		};
+		await page.goto(server.resolvedUrls?.local[0] ?? "", { waitUntil: "commit" });
+
+		const first = await until((report) => report.video > 0 && !report.spinner && !!report.prompt);
+		expect(first).toMatchObject({ context: "suspended", stalled: true });
+		// Longer than a stall takes to raise the spinner.
+		let spun = false;
+		const later = await until((report) => {
+			spun ||= report.spinner;
+			return report.video > first.video + 1_000;
+		});
+		expect(spun).toBe(false);
+		expect(later.context).toBe("suspended");
+		if (!later.prompt) throw new Error("the sound prompt went away without a tap");
+
+		await page.mouse.click(later.prompt.x, later.prompt.y);
+		const unlocked = await until((report) => report.context === "running" && !report.stalled && !report.spinner);
+		expect(unlocked.prompt).toBeUndefined();
+		await until((report) => report.audio > unlocked.audio + 200);
+		expect(errors).toEqual([]);
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
 
 test("watch mute and volume are independent in either attribute or property order", async () => {
 	const server = await createServer({
@@ -319,6 +373,116 @@ test("watch volume controls retain the level through mute and keep zero independ
 		await page.getByRole("button", { name: "Mute", exact: true }).click();
 		await page.getByRole("button", { name: "Unmute", exact: true }).click();
 		expect(await state()).toEqual({ volume: 0, muted: false });
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
+
+test("page CSS and the hidden attribute win over the watch elements' own display", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/watch-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		await page.waitForFunction(() => !!customElements.get("moq-watch-ui"));
+		const styles = await page.evaluate(async () => {
+			// Layered, as Tailwind's utilities are: the weakest author rule a page can write.
+			const sheet = document.createElement("style");
+			sheet.textContent = "@layer page { .page { display: flex; position: absolute; } }";
+			document.head.append(sheet);
+			const canvas = '<canvas width="64" height="36"></canvas>';
+			const markup = {
+				plain: `<moq-watch>${canvas}</moq-watch>`,
+				hidden: `<moq-watch hidden>${canvas}</moq-watch>`,
+				found: `<moq-watch hidden="until-found">${canvas}</moq-watch>`,
+				page: `<moq-watch class="page">${canvas}</moq-watch>`,
+				inline: `<moq-watch style="display: flex">${canvas}</moq-watch>`,
+				slotted: `<moq-watch-ui><moq-watch>${canvas}</moq-watch></moq-watch-ui>`,
+				slottedHidden: `<moq-watch-ui><moq-watch hidden>${canvas}</moq-watch></moq-watch-ui>`,
+				ui: `<moq-watch-ui><moq-watch>${canvas}</moq-watch></moq-watch-ui>`,
+				uiHidden: `<moq-watch-ui hidden><moq-watch>${canvas}</moq-watch></moq-watch-ui>`,
+			};
+			const entries = await Promise.all(
+				Object.entries(markup).map(async ([name, html]) => {
+					const holder = document.createElement("div");
+					holder.innerHTML = html;
+					document.body.append(holder);
+					// The overlay renders its slot in an effect.
+					await new Promise(requestAnimationFrame);
+					const el = holder.querySelector(name.startsWith("ui") ? "moq-watch-ui" : "moq-watch");
+					if (!el) throw new Error(`missing ${name}`);
+					const { display, position } = getComputedStyle(el);
+					const painted = !!holder.querySelector("canvas")?.checkVisibility();
+					const watch = holder.querySelector<MoqWatch>("moq-watch");
+					holder.remove();
+					watch?.close();
+					return [name, `${display} ${position} ${painted ? "shown" : "hidden"}`] as const;
+				}),
+			);
+			return Object.fromEntries(entries);
+		});
+		expect(styles).toEqual({
+			plain: "block relative shown",
+			hidden: "none relative hidden",
+			found: "block relative hidden",
+			page: "flex absolute shown",
+			inline: "flex relative shown",
+			slotted: "block relative shown",
+			slottedHidden: "none relative hidden",
+			ui: "block relative shown",
+			uiHidden: "none relative hidden",
+		});
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
+
+test("only the fullscreen player offers to exit fullscreen", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/watch-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const [page, errors] = await open(browser, server.resolvedUrls?.local[0] ?? "", "fullscreen");
+		await page.waitForFunction(() => !!customElements.get("moq-watch-ui"));
+		await page.evaluate(() => {
+			const player =
+				'<moq-watch-ui><moq-watch><canvas width="320" height="180"></canvas></moq-watch></moq-watch-ui>';
+			document.body.insertAdjacentHTML("beforeend", `<main style="width: 640px">${player}${player}</main>`);
+		});
+		// Matches either label, so it keeps naming the same button as the label flips.
+		const buttons = page.getByRole("button", { name: /^(Exit fullscreen|Fullscreen)$/ });
+		const labels = () => buttons.evaluateAll((all) => all.map((button) => button.getAttribute("aria-label")));
+		const settled = (first: string, second: string) =>
+			waitFor(page, errors, async () => (await labels()).join(), {
+				deadline: Date.now() + 10_000,
+				description: `buttons to read ${first}, ${second}`,
+				predicate: (read) => read === `${first},${second}`,
+			});
+		await settled("Fullscreen", "Fullscreen");
+		await buttons.nth(1).click();
+		await settled("Fullscreen", "Exit fullscreen");
+		await buttons.nth(1).click();
+		await settled("Fullscreen", "Fullscreen");
+
+		// The page's own fullscreen belongs to neither player, and a player can still take over from it.
+		await page.evaluate(() => document.querySelector("main")?.requestFullscreen());
+		await page.waitForFunction(() => document.fullscreenElement?.localName === "main");
+		await settled("Fullscreen", "Fullscreen");
+		await buttons.nth(0).click();
+		await settled("Exit fullscreen", "Fullscreen");
 	} finally {
 		await browser.close();
 		await server.close();

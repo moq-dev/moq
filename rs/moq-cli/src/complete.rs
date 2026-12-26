@@ -72,18 +72,20 @@ static OVERLAYS: &[CompletionOverlay<'static>] = &[
 #[cfg(not(feature = "capture"))]
 static OVERLAYS: &[CompletionOverlay<'static>] = &[];
 
-/// Answer a shell's completion request, against the grammar the cursor is in.
+/// Parse a shell completion callback from raw argv without starting an async runtime.
 ///
-/// `None` for ordinary argv, which is what tells [`crate::args::Invocation::parse`]
-/// that this is a real invocation.
+/// `None` for ordinary argv, which lets [`crate::main`] parse the real command synchronously.
+pub fn parse(argv: &[OsString]) -> Option<CompletionRequest> {
+	CompletionRequest::parse(argv)
+}
+
+/// Answer an already-parsed shell completion request, against the grammar the cursor is in.
 ///
 /// The root spec is the globals plus the *first* stage. A cursor in a later chunk
 /// answered against it offers `--connect` and the other process-wide flags, which a
 /// stage refuses, so the request is rewritten to the active chunk and handed to
 /// [`Stage`].
-pub async fn answer(argv: &[OsString]) -> Option<String> {
-	let request = CompletionRequest::parse(argv)?;
-
+pub async fn answer_request(request: &CompletionRequest) -> String {
 	// Everything past the cursor says nothing about the word being completed.
 	let words = request.split.walked();
 	// Strictly before the cursor: a cursor sitting *on* a `--` is typing the
@@ -96,14 +98,23 @@ pub async fn answer(argv: &[OsString]) -> Option<String> {
 	// Whatever happens below, the shell gets an answer. `render` of an empty result
 	// is a well-formed "no candidates", which is the right thing to say when a
 	// lookup has outlived the keystroke that asked for it.
-	let mut answer = timeout_at(Instant::now().saturating_add(CEILING), complete(&request, staged))
+	let mut answer = timeout_at(Instant::now().saturating_add(CEILING), complete(request, staged))
 		.await
 		.unwrap_or_default();
 	if request.shell == Shell::PowerShell {
 		quote_for_powershell(&mut answer);
 	}
 
-	Some(render(&answer, request.shell))
+	render(&answer, request.shell)
+}
+
+/// Answer a shell's completion request, against the grammar the cursor is in.
+///
+/// `None` for ordinary argv.
+#[cfg(test)]
+pub async fn answer(argv: &[OsString]) -> Option<String> {
+	let request = parse(argv)?;
+	Some(answer_request(&request).await)
 }
 
 /// Usage quotes what bash and zsh insert but hands PowerShell the raw value, so
@@ -348,7 +359,7 @@ fn microphones(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	})
 }
 
-/// Complete `--app-audio` from the applications that have opened an audio output.
+/// Complete `--app-audio` from the applications whose audio can be captured.
 #[cfg(feature = "capture")]
 fn audio_apps(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {

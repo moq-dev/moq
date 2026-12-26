@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.11...moq-audio-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(cli)* structured play metrics, mono audio files, and audio kind for raw imports ([#13975](https://github.com/moq-dev/moq/pull/13975))
+- *(audio)* per-app audio capture on macOS ([#13381](https://github.com/moq-dev/moq/pull/13381))
+- *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
+- *(watch)* buffer early native playback with bounded lookahead ([#12740](https://github.com/moq-dev/moq/pull/12740))
+
+### Fixed
+
+- *(video,audio)* disable default features on Apple objc2 bindings ([#14107](https://github.com/moq-dev/moq/pull/14107))
+- *(audio)* start automatic playout at 40 ms and honor short fixed delays for pulled PCM ([#13912](https://github.com/moq-dev/moq/pull/13912))
+- *(audio)* anchor the fake playout device's clock when its ring opens ([#13686](https://github.com/moq-dev/moq/pull/13686))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(watch)* play a burst from its opening when joining with lookahead ([#13400](https://github.com/moq-dev/moq/pull/13400))
+- *(audio)* join the terminal flush to the open group ([#13375](https://github.com/moq-dev/moq/pull/13375))
+- *(watch)* ease native video onto higher playout delays ([#12998](https://github.com/moq-dev/moq/pull/12998))
+- *(watch)* count Safari's output latency in lip sync, and check real devices ([#12847](https://github.com/moq-dev/moq/pull/12847))
+- *(audio)* drop the first packet's warmup when the initial skip arrives late ([#12840](https://github.com/moq-dev/moq/pull/12840))
+- *(sync)* preserve the video jitter buffer when audio arrives earlier ([#12702](https://github.com/moq-dev/moq/pull/12702))
+
+### Other
+
+- Consolidate tests in moq-audio, moq-video, moq-transcode, and moq-gst ([#13932](https://github.com/moq-dev/moq/pull/13932))
+- Bounded automatic playback delay in Rust and CLI ([#14000](https://github.com/moq-dev/moq/pull/14000))
+- *(dev)* optimize hot test deps, drop a second windows crate, narrow the js install key ([#13889](https://github.com/moq-dev/moq/pull/13889))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- streamline documentation and add auth, hosting, media, robotics, and framework guides ([#12752](https://github.com/moq-dev/moq/pull/12752))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- *(media)* replay audio and video decode lifecycles with klaw ([#12723](https://github.com/moq-dev/moq/pull/12723))
+
+- `playout::Observation` counts `underruns` and `accelerated`, the audio time-stretching removed to catch up, and `playback::Stats` counts `accelerated` per sink. A `playout::Sink` reports what it drops and speeds up through `skips`, `trimmed`, and `accelerated`, which default to none.
+- A `playout::Mix` channel counts underruns, skips, and trims, which reach the observer and playout feedback as a device's do.
+- `decode` plays AAC-LC up to 7.1 and HE-AAC v1 and v2 signaled in the AudioSpecificConfig on every host through `oxideav-aac`, a pure-Rust codec, where no platform decoder opens them (Linux), instead of refusing them. HE-AAC decodes at its full output rate. Mono and stereo AAC-LC stays on symphonia, which still plays only the core of HE-AAC signaled in band alone.
+- `encode::Codec::Aac` encodes through the platform's AAC-LC encoder, or in software through `oxideav-aac` on hosts without one, such as Linux. On macOS and iOS, AudioToolbox encodes mono, stereo, 3.0, 4.0, 5.0, 5.1, and 7.1, refuses 6.1, and rounds a requested bitrate to one it encodes, which `Encoder::bitrate` and the catalog report. On Windows, Media Foundation encodes mono, stereo, or 5.1; a sample rate, layout, or bitrate outside its table is refused at construction, naming what it offers, and an unset bitrate takes the lowest offered at or above 64 kbps per channel. The software encoder takes the same layouts as AudioToolbox at the standard rates from 8 to 96 kHz, defaults to 64 kbps per channel, retunes live, and caps a bitrate at the 6144 bits per channel a decoder must buffer. The AudioSpecificConfig cannot declare the encoder's priming (2112 samples on AudioToolbox, none on Media Foundation, 1024 in software), so `encode::Producer` stamps each packet that much earlier, and a caller of `encode::Encoder` publishing packets itself does the same. Where that priming would start before zero or before the previous timeline's end, the whole timeline starts up to the delay later, rather than stacking priming packets on one timestamp.
+- `encode::Encoder::flush` on AAC drops the encoder's priming's worth of input, the last 2112 samples on AudioToolbox or 1024 in software, and primes again from the next frame, so a `finish` right after it pads nothing.
+- `capture::Source::App` and `capture::apps` work on macOS through ScreenCaptureKit, with the Screen Recording permission. An application is named by its bundle identifier, as `moq-video` names it. Every copy running when capture opens is mixed in, and capture ends when the last of them exits.
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.10...moq-audio-v0.22.11) - 2026-12-26
 
 ### Other

@@ -747,9 +747,9 @@ pub(crate) struct Owner {
 	/// Held directly: a timer on a dropped worker still has to exist, since
 	/// the driver that owns it is torn down by the same drop that would need
 	/// it.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	deadlines: kio::clock::Deadlines,
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	metrics: std::sync::Arc<crate::metrics::Counters>,
 }
 
@@ -773,7 +773,7 @@ impl Owner {
 	}
 
 	/// The worker's time: the current turn's instant, or the clock's between turns.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn now(&self) -> Instant {
 		self.shared
 			.upgrade()
@@ -782,7 +782,7 @@ impl Owner {
 
 	/// The worker's clock read now, mid-turn, rather than the turn's instant: for pairing with a
 	/// wall clock read at the same moment.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn read_clock(&self) -> Instant {
 		self.shared
 			.upgrade()
@@ -808,7 +808,7 @@ impl Owner {
 	}
 
 	/// Run a `!Send` future on the worker, or drop it if the worker is gone.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn spawn(&self, future: impl Future<Output = ()> + 'static) {
 		if let Some(handle) = self.handle() {
 			handle.spawn(future);
@@ -817,14 +817,14 @@ impl Owner {
 
 	/// The worker's turn count, so a task can budget its work per turn. Zero
 	/// once the worker is gone.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn turn(&self) -> u64 {
 		self.shared.upgrade().map_or(0, |shared| shared.turn.get())
 	}
 
 	/// Wake `waker` once this turn's passes are done, so the task runs again
 	/// after the next reap rather than in a later pass of this turn.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn yield_turn(&self, waker: &Waker) {
 		if let Some(shared) = self.shared.upgrade() {
 			shared.yields.borrow_mut().push(waker.clone());
@@ -832,13 +832,13 @@ impl Owner {
 	}
 
 	/// A disarmed timer on the worker.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn timer(&self) -> crate::Timer {
 		crate::Timer::from_queue(&self.deadlines, self.metrics.clone())
 	}
 
 	/// A timer that expires after `duration`.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn after(&self, duration: Duration) -> crate::Timer {
 		let mut timer = self.timer();
 		timer.set(self.now().checked_add(duration));
@@ -930,6 +930,23 @@ mod tests {
 		let clock = kio::clock::Manual::new().install(runtime.handle());
 		let _entered = runtime.enter();
 		Some((worker()?, clock))
+	}
+
+	/// A socket on a free loopback port, and its address.
+	fn socket(handle: &Handle, config: udp::Config) -> (udp::Socket, std::net::SocketAddr) {
+		let io = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+		let sock = handle.udp(io, config).expect("socket");
+		let addr = sock.local_addr().expect("addr");
+		(sock, addr)
+	}
+
+	/// Check out a send buffer that must be free, holding `len` bytes.
+	fn checkout(sock: &udp::Socket, len: usize) -> udp::TxBuf {
+		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
+			panic!("no tx buffer");
+		};
+		tx.resize(len, 7);
+		tx
 	}
 
 	/// Past on the host clock but ahead of the worker's last turn, so a park
@@ -1074,18 +1091,12 @@ mod tests {
 	fn a_notified_turn_flushes_deferred_completions_without_sqes() {
 		let Some(mut worker) = worker() else { return };
 		let handle = worker.handle();
-		let sock = handle
-			.udp(
-				std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"),
-				udp::Config::default(),
-			)
-			.expect("socket");
+		let (sock, addr) = socket(&handle, udp::Config::default());
 		let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("peer");
 		// Arm the receive before the peer sends, so completion happens outside
 		// the submit syscall and is deferred to a later GETEVENTS enter.
 		worker.shared.ring.borrow_mut().submit().expect("arm receive");
-		peer.send_to(b"deferred", sock.local_addr().expect("addr"))
-			.expect("send");
+		peer.send_to(b"deferred", addr).expect("send");
 		let deadline = worker.shared.clock.now().saturating_add(Duration::from_secs(5));
 		while !worker.shared.ring.borrow_mut().submission().taskrun() {
 			assert!(
@@ -1391,10 +1402,7 @@ mod tests {
 		let sock = handle.udp(bind(), udp::Config::default()).expect("socket");
 		let shared = sock.downgrade();
 		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(1200, 0);
+		let tx = checkout(&sock, 1200);
 		drop(worker);
 
 		// Every path a retained handle can reach fails instead of pending on
@@ -1548,10 +1556,7 @@ mod tests {
 			tx_buffer_len: 2048,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
+		let (sock, to) = socket(&handle, config);
 
 		let mut held = Vec::new();
 		while let Poll::Ready(Ok(tx)) = sock.poll_acquire(&kio::Waiter::noop()) {
@@ -1641,9 +1646,7 @@ mod tests {
 			tx_buffer_len: 4096,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
+		let (sock, _) = socket(&handle, config);
 
 		// Holding every buffer starves the pool, which grows past its initial
 		// floor rather than serializing the caller behind it, and stops at the
@@ -1666,14 +1669,8 @@ mod tests {
 			gso: false,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(64 * 1024, 0);
+		let (sock, to) = socket(&handle, config);
+		let tx = checkout(&sock, 64 * 1024);
 		tx.send(udp::Transmit::new(to, 1000)).expect("send 66 datagrams");
 		drop(worker);
 	}
@@ -1689,14 +1686,8 @@ mod tests {
 			gso: false,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(64 * 1024, 0);
+		let (sock, to) = socket(&handle, config);
+		let tx = checkout(&sock, 64 * 1024);
 		let err = tx
 			.send(udp::Transmit::new(to, 1))
 			.expect_err("65536 datagrams from one buffer");
@@ -1713,9 +1704,7 @@ mod tests {
 			tx_buffer_len: 2048,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
+		let (sock, _) = socket(&handle, config);
 		let acquire = || {
 			let Poll::Ready(Ok(tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
 				panic!("no tx buffer");
@@ -1745,14 +1734,8 @@ mod tests {
 			tx_buffer_len: 2048,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(4096, 0);
+		let (sock, to) = socket(&handle, config);
+		let tx = checkout(&sock, 4096);
 		let err = tx
 			.send(udp::Transmit::new(to, 1024))
 			.expect_err("4096 bytes from a 2048 byte buffer");
@@ -1764,17 +1747,8 @@ mod tests {
 	fn oversized_gso_segment_is_rejected() {
 		let Some(worker) = worker() else { return };
 		let handle = worker.handle();
-		let sock = handle
-			.udp(
-				std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"),
-				udp::Config::default(),
-			)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(60_000, 0);
+		let (sock, to) = socket(&handle, udp::Config::default());
+		let tx = checkout(&sock, 60_000);
 		// `UDP_SEGMENT` is a u16: without validation this would truncate to a
 		// one-byte stride instead of one segment.
 		let err = tx
@@ -1848,19 +1822,10 @@ mod tests {
 		};
 		let Some(mut worker) = worker_with(config) else { return };
 		let handle = worker.handle();
-		let sock = handle
-			.udp(
-				std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"),
-				udp::Config::default(),
-			)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
+		let (sock, to) = socket(&handle, udp::Config::default());
 
 		// One GSO train of four datagrams: one `sendmsg`, four packets.
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(4 * 1200, 7);
+		let tx = checkout(&sock, 4 * 1200);
 		tx.send(udp::Transmit::new(to, 1200)).expect("send");
 
 		// Drive the worker until the loopback delivers, parking on a timer each
@@ -1931,10 +1896,7 @@ mod tests {
 			.expect("socket");
 		let to = sock.local_addr().expect("addr");
 
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(1200, 0);
+		let tx = checkout(&sock, 1200);
 		// The pool is one buffer deep and that one is checked out.
 		assert!(sock.poll_acquire(&kio::Waiter::noop()).is_pending());
 		assert!(sock.poll_acquire(&kio::Waiter::noop()).is_pending());

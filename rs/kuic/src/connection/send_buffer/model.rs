@@ -2,7 +2,7 @@
 //! any subrange, including a late ACK or loss crossing a reliable reset's truncation.
 
 use super::*;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 const DATA: &[u8] = b"abcde";
 
@@ -113,7 +113,7 @@ impl Explore for Buffer {
 fn selective_ack_loss_and_reset() {
 	let mut send = SendBuffer::new();
 	for part in DATA.chunks(3) {
-		send.write(Bytes::from_static(part));
+		send.share(Bytes::from_static(part));
 	}
 	let end = DATA.len() as u64;
 	assert_eq!(send.poll_transmit(16).0, 0..end);
@@ -123,9 +123,9 @@ fn selective_ack_loss_and_reset() {
 		acked: 0,
 		lost: 0,
 	};
-	kla::checker(init.clone()).check().unwrap();
+	klaw::checker(init.clone()).check().unwrap();
 	assert!(
-		kla::checker(init)
+		klaw::checker(init)
 			.find(|s, _| s.lost == 0b101 && s.acked == 0b010 && s.end == 3)
 			.unwrap()
 			.is_some()

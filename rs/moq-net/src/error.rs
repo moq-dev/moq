@@ -446,8 +446,8 @@ pub enum Error {
 	#[error("transport idle timeout")]
 	IdleTimeout,
 
-	/// A lite-07 subscription could not open its streams: the peer stopped returning
-	/// bidirectional stream credit, which its open subscriptions hold. Other versions wait.
+	/// A lite-07 subscription could not open its streams: bidirectional stream credit, the peer's
+	/// or our own, stopped returning because open subscriptions hold it. Other versions wait.
 	#[error("insufficient bidirectional stream credit")]
 	StreamCredit,
 }
@@ -524,6 +524,14 @@ impl Error {
 		}
 	}
 
+	/// Whether the peer closed the session only for lack of capacity
+	/// ([`SessionError::TooManyRequests`]), so the same dial may succeed once some frees up. A
+	/// reconnect policy backs off on it even before its first session. Mirrors `busy` in
+	/// `js/net/src/error.ts`.
+	pub fn busy(&self) -> bool {
+		matches!(self, Self::Session(SessionError::TooManyRequests))
+	}
+
 	/// Whether asking again may succeed, on this route or another.
 	pub(crate) fn retryable(&self) -> bool {
 		self.retry() != Retry::Never
@@ -546,6 +554,12 @@ impl Error {
 	/// Whether a source lost its route to the content: only another route continues it.
 	pub(crate) fn unroutable(&self) -> bool {
 		self.retry() == Retry::Reroute
+	}
+
+	/// Whether the peer failed one stream on a session that serves on, so no route change follows.
+	/// A request dropped here is not one: its session may be going away.
+	pub(crate) fn stream_failed(&self) -> bool {
+		matches!(self, Self::Stream(_)) && self.transient() && !self.closing()
 	}
 
 	/// Whether the same source may deliver a fresh copy.

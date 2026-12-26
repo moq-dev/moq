@@ -89,11 +89,11 @@ export type Visible = "always" | "never";
 export type IdleMode = "hold" | "release";
 
 /**
- * Parse a boolean attribute: absent uses `defaultValue`, bare presence is true, and an explicit
+ * Parse a boolean attribute: absent is false, bare presence is true, and an explicit
  * `"false"`/`"0"` is false. Matches `<moq-watch>`.
  */
-function parseBoolean(value: string | null, defaultValue: boolean): boolean {
-	if (value === null) return defaultValue;
+function parseBoolean(value: string | null): boolean {
+	if (value === null) return false;
 	const normalized = value.trim().toLowerCase();
 	return normalized !== "false" && normalized !== "0";
 }
@@ -158,7 +158,11 @@ export default class MoqPublish extends HTMLElement {
 		announce: new Signal<AnnounceMode>("source"),
 		/** Whether to publish a stats track named in the catalog. */
 		stats: new Signal(false),
-		/** Where viewers may publish feedback, relative to the broadcast, or undefined to solicit none. */
+		/**
+		 * Where viewers may publish feedback, relative to the broadcast, or undefined to solicit none.
+		 *
+		 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH`.
+		 */
 		echoPath: new Signal<Moq.Path.Relative | undefined>(undefined),
 		/** Whether a muted or hidden track keeps its capture open. */
 		idle: new Signal<IdleMode>("hold"),
@@ -540,14 +544,14 @@ export default class MoqPublish extends HTMLElement {
 			else if (name === "name") this.name = newValue ?? "";
 			else if (name === "source") this.source = parseSource(newValue);
 			else if (name === "announce") this.announce = parseAnnounce(newValue);
-			else if (name === "muted") this.muted = parseBoolean(newValue, false);
+			else if (name === "muted") this.muted = parseBoolean(newValue);
 			else if (name === "visible") this.visible = parseVisible(newValue);
 			else if (name === "invisible" && newValue !== null)
 				throw new Error('moq-publish: `invisible` was replaced by `visible="never"`');
 			else if (name === "invisible") this.#accept("invisible");
 			else if (name === "preview") this.preview = parsePreview(newValue);
 			else if (name === "backend") this.backend = parseBackend(newValue);
-			else if (name === "stats") this.stats = parseBoolean(newValue, false);
+			else if (name === "stats") this.stats = parseBoolean(newValue);
 			else if (name === "echo-path") this.echoPath = parseEchoPath(newValue);
 			else if (name === "idle") this.idle = parseIdle(newValue);
 			else {
@@ -839,11 +843,14 @@ export default class MoqPublish extends HTMLElement {
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition reference is (from
 	 * `room/live`, `viewers` is `room/viewers`), mirrored by the `echo-path` attribute. Sets the
 	 * catalog's `echo` section, so a `<moq-watch echo>` publishes its feedback there. Undefined solicits none.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH` (attribute `feedback-path`).
 	 */
 	get echoPath(): Moq.Path.Relative | undefined {
 		return this.controls.echoPath.peek();
 	}
 
+	/** @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH` (attribute `feedback-path`). */
 	set echoPath(value: string | undefined) {
 		this.controls.echoPath.set(parseEchoPath(value ?? null));
 		this.#accept("echo-path");

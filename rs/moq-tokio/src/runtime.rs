@@ -61,7 +61,19 @@ impl Spawner {
 		}
 	}
 
-	/// Run `future` in the background, with nobody to join it.
+	/// Enter the runtime until the guard drops, so what a caller elsewhere registers lands here.
+	/// The simulator has none to enter.
+	pub(crate) fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+		match self {
+			Self::Tokio(handle) => Some(handle.enter()),
+			#[cfg(feature = "test-support")]
+			Self::Sim => None,
+		}
+	}
+
+	/// Run `future` in the background, with nobody to join it. The simulator names a task by the
+	/// caller.
+	#[cfg_attr(feature = "test-support", track_caller)]
 	pub(crate) fn spawn<F>(&self, future: F)
 	where
 		F: Future + Send + 'static,
@@ -69,7 +81,7 @@ impl Spawner {
 	{
 		// Mapped, not awaited in an async block, which would hold the future twice: once as
 		// its capture and once as the awaited value.
-		let task = boxed(futures::FutureExt::map(future, drop));
+		let task = boxed(futures_util::FutureExt::map(future, drop));
 		match self {
 			Self::Tokio(handle) => drop(handle.spawn(task)),
 			#[cfg(feature = "test-support")]

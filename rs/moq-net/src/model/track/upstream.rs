@@ -1,5 +1,41 @@
 use super::*;
 
+/// The oldest group a lite-07 upstream said it holds, answering its live ranges that reach back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Oldest {
+	pub group: u64,
+	/// The last time those ranges reach, `None` while one follows the live edge. A reader past it
+	/// waits for an answer of its own, which names the edge its groups are judged against.
+	pub through: Option<u64>,
+}
+
+impl Oldest {
+	/// Whether the answer covers a live join ending at `end`.
+	pub(super) fn covers(self, end: Option<u64>) -> bool {
+		covers(self.through, end)
+	}
+}
+
+/// How far the live ranges a lite-07 upstream answered bring what is published next, so the latest
+/// group this copy knows of is the publisher's: one fed bounded history alone stops hearing of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Latest {
+	/// The last time those ranges reach, `None` while one never ends.
+	pub through: Option<u64>,
+}
+
+impl Latest {
+	/// Whether it covers a live join ending at `end`.
+	pub(super) fn covers(self, end: Option<u64>) -> bool {
+		covers(self.through, end)
+	}
+}
+
+/// Whether ranges reaching `through` take in one ending at `end`, `None` for no end.
+fn covers(through: Option<u64>, end: Option<u64>) -> bool {
+	through.is_none_or(|through| end.is_some_and(|end| end <= through))
+}
+
 /// Upstream feed state, protocol capabilities, and range-start/join resolution tables for a
 /// copy populated from a remote or session source.
 #[derive(Default)]
@@ -28,11 +64,17 @@ pub(super) struct Upstream {
 	/// publisher starts one at the first group at or after it, and a copy holding part of the
 	/// track cannot tell which earlier group contains the time.
 	pub(super) starts_at_keys: bool,
-	/// Whether readers place a live join only where the upstream answered a range asking it:
-	/// a lite-07 copy, whose ranges carry each join and whose publisher reports where each
-	/// starts. Another copy measures the live edge from what it holds and its upstream's
-	/// Largest.
-	pub(super) answers_joins: bool,
+	/// The oldest group the upstream publisher said it holds, answering a lite-07 copy's live
+	/// range that reaches back as far as its max age allows: where a reader's live join starts.
+	/// `None` while no live range reaches back, or its answer is still out: a feed of the latest
+	/// group alone, or from a group on, says nothing of the ones below it.
+	pub(super) oldest: Option<Oldest>,
+	/// How far the live ranges a lite-07 copy's upstream answered follow the live edge, `None`
+	/// while none does: a live join past it waits for an answer of its own.
+	pub(super) latest: Option<Latest>,
+	/// The live edge when [`Self::latest`] was last answered, `None` for a track with no group
+	/// then: where a live join that waited for that answer starts.
+	pub(super) latest_from: Option<u64>,
 	/// Whether the copy's wire names every start: a lite-07 publisher tells each with a group,
 	/// its GROUP_END, a skip, a drop, or the track's end, so no gap is given up for its age.
 	/// Another copy gives up a gap once its grace passes, as nothing else may ever name it.
@@ -45,13 +87,9 @@ pub(super) struct Upstream {
 	/// asks its upstream with a range of its own (see [`Subscriptions::asks`](demand::Subscriptions::asks)). Replaced whole as
 	/// the ranges change, so it holds at most one entry per time asked from.
 	pub(super) time_starts: BTreeMap<u64, TimeStart>,
-	/// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a
-	/// live join, by the join's lag and end, then the range's Range ID: only those answers place
-	/// a reader's join, the live edge being the upstream's (see
-	/// [`Subscriptions::joins`](demand::Subscriptions::joins)). Ranges asking one join under
-	/// different maxes answer for different readers, so none replaces another's. Holds only the
-	/// live ranges still asking.
-	pub(super) join_answers: BTreeMap<(Option<Duration>, Option<u64>), BTreeMap<u64, JoinAnswer>>,
+	/// The times asked for an ended copy's final group that its upstream answered: the last
+	/// below the end, and the start of each group a later answer reported as the largest.
+	pub(super) tail_answered: BTreeSet<u64>,
 	/// Counts changes to how a time start is placed other than by groups arriving or drops:
 	/// `time_starts`, `anchors`, and `starts_at_keys`. See [`Unplaced::mark`].
 	pub(super) placing: u64,
@@ -68,7 +106,15 @@ pub(super) struct Upstream {
 	/// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
 	/// judges it again.
 	pub(super) fed_revision: u64,
+	/// The groups the demand's ranges may still deliver beside `fed`, each from the lowest its
+	/// range could start at, while the publisher has yet to say where. Set only with `fed`. A
+	/// read never waits for one, but the route owes it, so a standby counts it (see
+	/// [`TrackState::debt`]).
+	pub(super) unplaced: RangeSet<u64>,
 	/// The route's live feed starts past a gap after everything cached, so the cache
 	/// below this group is unjudgeable for readers with a finite delay budget.
 	pub(super) live_floor: Option<u64>,
+	/// The largest group upstream reported, once skipped: never produced, so no live edge, even
+	/// after the cache forgets the skip.
+	pub(super) skipped_largest: Option<u64>,
 }

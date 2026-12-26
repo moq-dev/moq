@@ -98,6 +98,34 @@ async fn monitor_is_cloneable_without_keeping_the_connection_alive() {
 	assert!(monitor.snapshot().is_none());
 }
 
+/// The monitor reads what the serving session's peer says it is, and nothing once none serves.
+#[tokio::test]
+async fn the_monitor_reads_the_peers_implementation() {
+	let (port, _sessions, _task) = spawn_server().await;
+	let url: url::Url = format!("tcp://localhost:{port}/").parse().expect("parse url");
+	let connecting = quick_client(Default::default()).connect(url);
+	let monitor = connecting.monitor();
+	assert_eq!(monitor.peer_implementation(), None, "nothing serves yet");
+	let connection = kio::clock::timeout(Duration::from_secs(10), connecting)
+		.await
+		.expect("dial timed out")
+		.expect("connects");
+	kio::clock::timeout(Duration::from_secs(10), monitor.synced())
+		.await
+		.expect("never synced")
+		.expect("serves");
+	assert_eq!(monitor.peer_implementation().as_deref(), Some(moq_net::IMPLEMENTATION));
+
+	drop(connection);
+	assert!(matches!(
+		kio::clock::timeout(Duration::from_secs(10), monitor.state_changed(monitor.state().revision))
+			.await
+			.expect("the loop never ended"),
+		Ok(_) | Err(moq_tokio::Error::Stopped)
+	));
+	assert_eq!(monitor.peer_implementation(), None, "nothing serves anymore");
+}
+
 /// A stream-only moq server on an ephemeral loopback TCP port.
 ///
 /// Returns the port, a receiver yielding every accepted session (so a test can

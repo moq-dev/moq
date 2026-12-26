@@ -1,4 +1,5 @@
 import { Session, SessionCode } from "../error.ts";
+import { MAX_PROVEN_RUNS } from "../proofs.ts";
 
 /**
  * The largest frame a peer may send, as Rust's `MAX_CACHE_BYTES`: a received frame declaring more
@@ -17,7 +18,7 @@ export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export const SEGMENT_BYTES = 1024 * 1024;
 
 /**
- * How many live requests a peer may hold on one session, as moq-net's `session::Limits`.
+ * How much a peer may make one session hold, as moq-net's `session::Limits`.
  * Subscriptions, FETCHes, and listing PUBLISHes have no cap: each holds a bidi stream, so stream
  * credit bounds them.
  * @internal
@@ -32,6 +33,13 @@ export interface Limits {
 	announceBytes: number;
 	/** Tracks the peer's TRACKS listings of its broadcasts may have us hold at once. */
 	tracks: number;
+	/**
+	 * Bytes the newest group of every track received from the peer may hold in all, which idle
+	 * expiry never takes: past it the session sheds its own live edges (see `cache.Edges`).
+	 */
+	liveEdges: number;
+	/** Runs the proven tails of a moq-lite-07 session may hold together, past the first of each. */
+	provenRuns: number;
 }
 
 /** The default limits, matching moq-net's. @internal */
@@ -39,7 +47,19 @@ export const LIMITS: Readonly<Limits> = Object.freeze({
 	announces: 100_000,
 	announceBytes: 16 << 20,
 	tracks: 100_000,
+	liveEdges: 256 << 20,
+	provenRuns: MAX_PROVEN_RUNS,
 });
+
+/** AUTH streams a peer may hold open on one session, as moq-net's `MAX_AUTH_STREAMS`. @internal */
+export const MAX_AUTH_STREAMS = 32;
+
+/**
+ * Discovery streams (a moq-lite ANNOUNCE_REQUEST, a moq-transport SUBSCRIBE_NAMESPACE) a peer may
+ * hold open on one session, as moq-net's `MAX_DISCOVERY_STREAMS`.
+ * @internal
+ */
+export const MAX_DISCOVERY_STREAMS = 1024;
 
 /** A session's count of live peer requests, which closes the session past its cap. @internal */
 export class Slots {

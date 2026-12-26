@@ -13,7 +13,7 @@ Readiness, publication, adoption, and rollout are distinct stages (decided
 2026-10-13). Each child here is a post-publication proof or adoption step for
 artifacts a cut already shipped, or the recurring on-demand cut itself.
 Post-publication proofs whose artifacts wait on the next breaking cut (such as
-[c-publish](/quest/0.24/c-publish.md)) live in the holding milestone behind
+[c-publish](/quest/parked/c-publish.md)) live in the holding milestone behind
 [the cycle cut](/quest/0.24/cycle-cut.md), which moves them here (into its
 successor fixes milestone's `release/`) once it publishes them.
 

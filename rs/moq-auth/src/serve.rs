@@ -8,7 +8,7 @@
 //! tests run against it in process.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use kio::clock::Instant;
 
-use crate::{Access, Event, Grant, Key, KeyId, KeySet, Link, Permissions, Request, Token};
+use crate::{Access, Event, Grant, Key, KeyId, KeySet, Link, Permissions, Prefixes, Request, Token};
 
 /// Where the signing keys a `jwt` is verified against come from.
 ///
@@ -132,6 +132,7 @@ impl From<RuleLink> for Option<Link> {
 /// What sessions presenting one certificate, or any certificate issued under it, are
 /// granted in place of the server-wide mTLS grant. Each field left `None` inherits
 /// the server-wide value; patterns that are set replace the shared ones, never add to them.
+/// To revoke a certificate, set every role to empty: one left `None` still grants the shared one.
 ///
 /// `#[non_exhaustive]`, so start from [`Rule::default`] and set the fields.
 #[serde_with::skip_serializing_none]
@@ -143,6 +144,10 @@ pub struct Rule {
 	pub publish: Option<Access>,
 	/// What it may subscribe to, rooted at `/`, with an optional bitrate cap.
 	pub subscribe: Option<Access>,
+	/// Where it may push tracks to a listener, rooted at `/`.
+	pub push: Option<Prefixes>,
+	/// Where it may listen for pushed tracks, rooted at `/`.
+	pub listen: Option<Prefixes>,
 	/// Its cluster-link role.
 	pub link: Option<RuleLink>,
 	/// The tier stamped on its grants.
@@ -178,6 +183,9 @@ pub struct Policy {
 	/// empty refuses it.
 	pub mtls: Permissions,
 	/// The cluster-link role granted only to sessions presenting a verified certificate.
+	///
+	/// It covers every certificate no rule names, and a link marks another relay: give a
+	/// device that is not one its own rule with [`RuleLink::None`].
 	pub mtls_link: Option<Link>,
 	/// Rules for particular certificates, keyed by the fingerprint of a certificate in a
 	/// session's [`chain`](crate::Peer::chain). The rule naming the certificate nearest
@@ -318,8 +326,8 @@ pub enum Denial {
 	/// Neither a token nor a certificate was presented, and anonymous access is not granted.
 	#[error("anonymous access is not granted")]
 	NoPublicGrant,
-	/// The token already holds its limit of live sessions.
-	#[error("too many live sessions for this token")]
+	/// The token already holds its limit of live sessions, or its session its limit of attached tokens.
+	#[error("too many live sessions for this token, or tokens attached to this session")]
 	TokenLimit {
 		/// The verified token's root, absent without a token.
 		root: Option<String>,
@@ -361,6 +369,7 @@ impl Denial {
 			Self::Expired { .. } => Reason::Expired,
 			Self::RootMismatch { .. } | Self::NoAccess { .. } => Reason::Forbidden,
 			Self::MalformedToken(_) => Reason::Malformed,
+			Self::TokenLimit { .. } | Self::RemoteLimit { .. } => Reason::Limit,
 			_ => Reason::Refused,
 		};
 		let root = match self {
@@ -416,7 +425,9 @@ impl Policy {
 			let subscribe = rule
 				.subscribe
 				.unwrap_or_else(|| Access::new(self.mtls.subscribe.clone()));
-			let rules = Permissions::new(publish.path, subscribe.path);
+			let rules = Permissions::new(publish.path, subscribe.path)
+				.with_push(rule.push.unwrap_or_else(|| self.mtls.push.clone()))
+				.with_listen(rule.listen.unwrap_or_else(|| self.mtls.listen.clone()));
 			if rules.is_empty() {
 				return Err(Denial::NoMtlsGrant);
 			}
@@ -433,6 +444,7 @@ impl Policy {
 
 		let mut grant = Grant::new(permissions.publish, permissions.subscribe);
 		(grant.publish.rate, grant.subscribe.rate) = rates;
+		(grant.push, grant.listen) = (permissions.push, permissions.listen);
 		grant.expires = match (expires, self.expires) {
 			(Some(expires), _) => Some(expires),
 			(None, Some(bound)) => Some(kio::clock::wall().checked_add(bound).ok_or(Denial::ExpiresOutOfRange)?),
@@ -467,7 +479,7 @@ impl Policy {
 		let keys = self.keys.as_ref().ok_or(Denial::NoKeys)?;
 		// Every key source reads the header first, so a token that is not a JWT fails here
 		// whichever one is configured.
-		let header = jsonwebtoken::decode_header(jwt).map_err(|err| Denial::MalformedToken(err.to_string()))?;
+		let header = crate::key::header(jwt).map_err(|err| Denial::MalformedToken(err.to_string()))?;
 		let set = match keys {
 			Keys::File(path) => self.cache.load(path, Format::Key).await?,
 			Keys::Dir(dir) => {
@@ -500,6 +512,8 @@ fn authorize(rules: &Permissions, path: &str) -> Result<Permissions, Denial> {
 	let claims = crate::Claims {
 		publish: Access::new(rules.publish.clone()),
 		subscribe: Access::new(rules.subscribe.clone()),
+		push: rules.push.clone(),
+		listen: rules.listen.clone(),
 		..Default::default()
 	};
 	// An empty root overlaps every path, so the only refusal is reaching nothing.
@@ -557,92 +571,213 @@ fn remote(request: &Request) -> Option<IpAddr> {
 	request.remote.map(|addr| addr.ip().to_canonical())
 }
 
+/// The most credentials one session may hold attached at once, besides the connection's
+/// own: the same 32 a relay caps a session at, well above the one or two a client renewing
+/// its token holds. It counts a repeated JWT every time, since each ends on its own.
+const MAX_ATTACHED: usize = 32;
+
+/// How many live sessions share each key. A key nobody holds has no entry.
+struct Counts<K>(HashMap<K, usize>);
+
+impl<K> Default for Counts<K> {
+	fn default() -> Self {
+		Self(HashMap::new())
+	}
+}
+
+impl<K: Eq + std::hash::Hash> Counts<K> {
+	fn get(&self, key: &K) -> usize {
+		self.0.get(key).copied().unwrap_or_default()
+	}
+
+	fn add(&mut self, key: K) {
+		*self.0.entry(key).or_default() += 1;
+	}
+
+	fn remove(&mut self, key: K) {
+		if let std::collections::hash_map::Entry::Occupied(mut entry) = self.0.entry(key) {
+			*entry.get_mut() -= 1;
+			if *entry.get() == 0 {
+				entry.remove();
+			}
+		}
+	}
+}
+
+/// One credential a session presented.
+struct Credential {
+	/// The [`hash`] of its JWT, `None` for a session admitted without one.
+	token: Option<u64>,
+	seen: Instant,
+}
+
 /// One live session's share of the limits.
 struct Slot {
-	/// Every JWT presented for this session: its connect, plus each one attached in band.
-	tokens: HashMap<Option<String>, Option<u64>>,
+	/// Every credential presented for this session: its connect under `None`, plus each one
+	/// attached in band, at most [`MAX_ATTACHED`].
+	credentials: HashMap<Option<String>, Credential>,
 	remote: Option<IpAddr>,
 	seen: Instant,
 }
 
-/// The live session table the limits count over.
+impl Slot {
+	fn holds(&self, token: u64) -> bool {
+		self.credentials.values().any(|held| held.token == Some(token))
+	}
+
+	/// Hold `credential` as `auth`, or nothing there, counting its token once per session.
+	fn set(&mut self, tokens: &mut Counts<u64>, auth: Option<String>, credential: Option<Credential>) {
+		if let Some(token) = credential.as_ref().and_then(|credential| credential.token)
+			&& !self.holds(token)
+		{
+			tokens.add(token);
+		}
+		let old = match credential {
+			Some(credential) => self.credentials.insert(auth, credential),
+			None => self.credentials.remove(&auth),
+		};
+		if let Some(token) = old.and_then(|old| old.token)
+			&& !self.holds(token)
+		{
+			tokens.remove(token);
+		}
+	}
+}
+
+/// Whether something last `seen` then has missed two cadences by `now`.
+fn lapsed(seen: Instant, now: Instant, cadence: Duration) -> bool {
+	now.saturating_duration_since(seen) >= cadence.saturating_mul(2)
+}
+
+/// What the session table enforces, present only when a limit needs one.
+#[derive(Clone, Copy)]
+struct Caps {
+	limits: Limits,
+	/// How often each live credential is re-checked, which ages out the rest.
+	cadence: Duration,
+}
+
+/// The live session table the limits count over, indexed so that no request scans it.
 #[derive(Default)]
 struct Sessions {
-	slots: HashMap<String, Slot>,
+	slots: HashMap<Arc<str>, Slot>,
+	/// Every slot by when it was last seen, oldest first. Ordered by that rather than by a
+	/// deadline, so an updated cadence applies to the slots already here.
+	seen: BTreeSet<(Instant, Arc<str>)>,
+	/// Live sessions holding each token.
+	tokens: Counts<u64>,
+	/// Live sessions from each address.
+	remotes: Counts<IpAddr>,
 }
 
 impl Sessions {
 	/// Drop sessions that missed two cadences: their relay died without an `end`.
 	fn sweep(&mut self, cadence: Duration) {
 		let now = Instant::now();
-		self.slots
-			.retain(|_, slot| now.saturating_duration_since(slot.seen) < cadence.saturating_mul(2));
+		while let Some((seen, _)) = self.seen.first()
+			&& lapsed(*seen, now, cadence)
+			&& let Some((_, id)) = self.seen.pop_first()
+		{
+			self.remove(&id);
+		}
 	}
 
 	/// Admit a `connect`, refusing over the cap. A known id is the same session
 	/// attaching another credential: it holds no new remote slot, but a JWT new to
 	/// it counts against that JWT's cap until its last credential ends.
-	fn connect(&mut self, request: &Request, limits: Limits, root: Option<String>) -> Result<(), Denial> {
-		// Decided before counting, so the credential is already known to be one JWT.
-		let token = jwt(request).ok().flatten().as_deref().map(hash);
-		let known = self.slots.get(&request.id);
-		let new_token = token
-			.filter(|token| !known.is_some_and(|slot| slot.tokens.values().any(|value| value.as_ref() == Some(token))));
-		if let (Some(cap), Some(token)) = (limits.token, new_token)
-			&& self
-				.slots
-				.values()
-				.filter(|slot| slot.tokens.values().any(|value| *value == Some(token)))
-				.count() >= cap
+	fn connect(
+		&mut self,
+		request: &Request,
+		token: Option<u64>,
+		caps: Caps,
+		root: Option<String>,
+	) -> Result<(), Denial> {
+		let known = self.slots.get(request.id.as_str());
+		if let (Some(cap), Some(token)) = (caps.limits.token, token)
+			&& !known.is_some_and(|slot| slot.holds(token))
+			&& self.tokens.get(&token) >= cap
 		{
 			return Err(Denial::TokenLimit { root });
 		}
-		if let Some(slot) = self.slots.get_mut(&request.id) {
-			slot.tokens.insert(request.event.auth().map(str::to_owned), token);
-			slot.seen = Instant::now();
-			return Ok(());
-		}
-		let remote = remote(request);
-		if let (Some(cap), Some(remote)) = (limits.remote, remote)
-			&& self.slots.values().filter(|slot| slot.remote == Some(remote)).count() >= cap
+		if let (Some(cap), Some(remote), None) = (caps.limits.remote, remote(request), known)
+			&& self.remotes.get(&remote) >= cap
 		{
 			return Err(Denial::RemoteLimit { root });
 		}
-		self.slots.insert(
-			request.id.clone(),
-			Slot {
-				tokens: [(request.event.auth().map(str::to_owned), token)].into(),
-				remote,
-				seen: Instant::now(),
-			},
-		);
-		Ok(())
+		match self.record(request, token, caps.cadence) {
+			true => Ok(()),
+			false => Err(Denial::TokenLimit { root }),
+		}
 	}
 
-	/// A `revalidate` keeps the slot alive, re-registering one that aged out or was
-	/// lost to a restart. The cap is not enforced here: the session was admitted, and
-	/// which survivor to revoke would be an accident of arrival order.
-	fn revalidate(&mut self, request: &Request) {
-		let token = jwt(request).ok().flatten().as_deref().map(hash);
-		let slot = self.slots.entry(request.id.clone()).or_insert_with(|| Slot {
-			tokens: HashMap::new(),
-			remote: remote(request),
-			seen: Instant::now(),
+	/// Mark the session live and hold the credential, returning whether it had room for it.
+	///
+	/// A `revalidate` calls this alone: it re-registers a slot that aged out or was lost to a
+	/// restart. The limits are not enforced there: the session was admitted, and which
+	/// survivor to revoke would be an accident of arrival order.
+	fn record(&mut self, request: &Request, token: Option<u64>, cadence: Duration) -> bool {
+		let now = Instant::now();
+		let id: Arc<str> = request.id.as_str().into();
+		let slot = self.slots.entry(id.clone()).or_insert_with(|| {
+			let remote = remote(request);
+			if let Some(remote) = remote {
+				self.remotes.add(remote);
+			}
+			Slot {
+				credentials: HashMap::new(),
+				remote,
+				seen: now,
+			}
 		});
-		slot.tokens.insert(request.event.auth().map(str::to_owned), token);
-		slot.seen = Instant::now();
+		self.seen.remove(&(slot.seen, id.clone()));
+		slot.seen = now;
+		self.seen.insert((now, id));
+
+		let auth = request.event.auth().map(str::to_owned);
+		let full = |slot: &Slot| slot.credentials.keys().flatten().count() >= MAX_ATTACHED;
+		if auth.is_some() && !slot.credentials.contains_key(&auth) && full(slot) {
+			// One whose `end` was lost stops re-checking, so it must not hold its place for
+			// the rest of the session.
+			let stale: Vec<_> = slot
+				.credentials
+				.iter()
+				.filter(|(auth, held)| auth.is_some() && lapsed(held.seen, now, cadence))
+				.map(|(auth, _)| auth.clone())
+				.collect();
+			for auth in stale {
+				slot.set(&mut self.tokens, auth, None);
+			}
+			if full(slot) {
+				return false;
+			}
+		}
+		slot.set(&mut self.tokens, auth, Some(Credential { token, seen: now }));
+		true
 	}
 
 	fn end(&mut self, request: &Request) {
 		match request.event.auth() {
 			Some(auth) => {
-				if let Some(slot) = self.slots.get_mut(&request.id) {
-					slot.tokens.remove(&Some(auth.to_owned()));
+				if let Some(slot) = self.slots.get_mut(request.id.as_str()) {
+					slot.set(&mut self.tokens, Some(auth.to_owned()), None);
 				}
 			}
-			None => {
-				self.slots.remove(&request.id);
-			}
+			None => self.remove(&request.id),
+		}
+	}
+
+	/// Drop a session and everything it counts toward.
+	fn remove(&mut self, id: &str) {
+		let Some((id, slot)) = self.slots.remove_entry(id) else {
+			return;
+		};
+		self.seen.remove(&(slot.seen, id));
+		if let Some(remote) = slot.remote {
+			self.remotes.remove(remote);
+		}
+		let tokens: HashSet<u64> = slot.credentials.into_values().filter_map(|held| held.token).collect();
+		for token in tokens {
+			self.tokens.remove(token);
 		}
 	}
 }
@@ -657,6 +792,11 @@ fn hash(token: &str) -> u64 {
 		.map_or(token, |(input, _)| input)
 		.hash(&mut hasher);
 	hasher.finish()
+}
+
+/// The [`hash`] of the JWT a decided `request` presents, so already known to be at most one.
+fn identity(request: &Request) -> Option<u64> {
+	jwt(request).ok().flatten().as_deref().map(hash)
 }
 
 /// The policy behind `POST /`, with the session table the limits need.
@@ -722,9 +862,10 @@ impl Server {
 		Ok(policy)
 	}
 
-	/// Refuse with 401 every request whose HTTP Basic password is not `secret`, so only
-	/// the relays can drive the session table. A relay sends it from its URL's userinfo,
-	/// as in `https://relay:<secret>@auth.example/`.
+	/// Refuse every request whose HTTP Basic password is not `secret`, so only the relays
+	/// can drive the session table. A relay sends it from its URL's userinfo, as in
+	/// `https://relay:<secret>@auth.example/`. The 401 carries `WWW-Authenticate: Basic`,
+	/// which a relay reads as an outage rather than a refusal of its client.
 	///
 	/// Refuses an empty secret, which a relay without userinfo would present.
 	pub fn with_secret(mut self, secret: impl Into<Arc<str>>) -> crate::Result<Self> {
@@ -736,12 +877,14 @@ impl Server {
 		Ok(self)
 	}
 
-	/// The cadence the session table ages out by, or `None` when no limit needs a table.
-	fn cadence(policy: &Policy) -> Option<Duration> {
+	/// The limits and the cadence their session table ages out by, or `None` when no limit
+	/// needs a table.
+	fn caps(policy: &Policy) -> Option<Caps> {
 		let limits = policy.limits;
 		(limits.token.is_some() || limits.remote.is_some())
 			.then_some(policy.revalidate)
 			.flatten()
+			.map(|cadence| Caps { limits, cadence })
 	}
 
 	/// Answer one event: the grant, or why the session is refused.
@@ -750,19 +893,21 @@ impl Server {
 		match request.event {
 			Event::Connect | Event::Attach { .. } => {
 				let (grant, root) = policy.decide_root(request).await?;
-				if let Some(cadence) = Self::cadence(&policy) {
+				if let Some(caps) = Self::caps(&policy) {
+					let token = identity(request);
 					let mut sessions = self.sessions.lock().unwrap();
-					sessions.sweep(cadence);
-					sessions.connect(request, policy.limits, root)?;
+					sessions.sweep(caps.cadence);
+					sessions.connect(request, token, caps, root)?;
 				}
 				Ok(Some(grant))
 			}
 			Event::Revalidate { .. } => {
 				let grant = policy.decide(request).await?;
-				if let Some(cadence) = Self::cadence(&policy) {
+				if let Some(caps) = Self::caps(&policy) {
+					let token = identity(request);
 					let mut sessions = self.sessions.lock().unwrap();
-					sessions.sweep(cadence);
-					sessions.revalidate(request);
+					sessions.sweep(caps.cadence);
+					sessions.record(request, token, caps.cadence);
 				}
 				Ok(Some(grant))
 			}
@@ -784,12 +929,18 @@ impl Server {
 	}
 
 	/// Serve on a TCP listener until the task is dropped.
+	#[deprecated(
+		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
+	)]
 	pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
 		axum::serve(listener, self.router()).await
 	}
 
 	/// Serve on a unix listener until the task is dropped.
 	#[cfg(unix)]
+	#[deprecated(
+		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
+	)]
 	pub async fn serve_unix(&self, listener: tokio::net::UnixListener) -> std::io::Result<()> {
 		axum::serve(listener, self.router()).await
 	}
@@ -824,9 +975,16 @@ async fn guard(
 			next.run(request).await
 		}
 		_ => {
-			// A relay reads this 401 as a refusal, so its log alone cannot tell a wrong secret from a denied token.
-			tracing::debug!(path = %request.uri().path(), presented = password.is_some(), "listen secret mismatch");
-			StatusCode::UNAUTHORIZED.into_response()
+			// The challenge tells a relay that its own secret is wrong, not its client's credential.
+			tracing::warn!(
+				presented = password.is_some(),
+				"listen secret mismatch; check the secret in the relay's --auth-url"
+			);
+			(
+				StatusCode::UNAUTHORIZED,
+				[(axum::http::header::WWW_AUTHENTICATE, "Basic")],
+			)
+				.into_response()
 		}
 	}
 }
@@ -838,7 +996,7 @@ async fn handle(State(server): State<Server>, Json(request): Json<Request>) -> R
 		// The reason rides in the body, so an operator reading the relay's log knows
 		// which rule refused without the server saying anything to the client.
 		Err(denial) => {
-			tracing::debug!(id = ?request.id, path = ?request.path, ?denial, "refused");
+			tracing::info!(id = ?request.id, path = ?request.path, ?denial, "refused");
 			(StatusCode::FORBIDDEN, Json(denial.body(server.policy().tier.clone()))).into_response()
 		}
 	}

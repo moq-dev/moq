@@ -15,20 +15,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn stops_on(signal: libc::c_int) {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	let mut child = command
 		.args(["auth", "serve", "--listen", "127.0.0.1:0"])
 		.env("RUST_LOG", "info")
 		.stderr(Stdio::piped())
-		.kill_on_drop(true)
 		.spawn()
 		.expect("spawn moq");
 

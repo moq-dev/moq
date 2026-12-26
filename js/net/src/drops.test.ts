@@ -99,3 +99,13 @@ test("drops: the keys given up, and those gone for good, from a key on stop wher
 		}
 	}
 });
+
+test("drops: skips cover a span across adjacent skip runs, but stop at another reason", () => {
+	const drops = new DropSet();
+	drops.set(0n, 2n, { reason: "skip" });
+	drops.set(2n, 4n, { reason: "drop" });
+	expect(drops.skipsCover(0n, 4n)).toBe(false);
+	drops.set(2n, 4n, { reason: "skip", received: true });
+	expect(drops.size).toBe(2);
+	expect(drops.skipsCover(0n, 4n)).toBe(true);
+});

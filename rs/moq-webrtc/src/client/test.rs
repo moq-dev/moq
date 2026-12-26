@@ -25,9 +25,10 @@ async fn http_error_redacts_url() {
 }
 
 async fn pull(client: &Client, url: Url) -> crate::Result<()> {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-	client.pull(url, &broadcast, &catalog).await
+	let origin = moq_tokio::origin::spawn();
+	client
+		.pull_ingest(Pull::new(url, &origin, moq_net::Path::from_static("output")))
+		.await
 }
 
 #[tokio::test]
@@ -118,14 +119,53 @@ fn mixed_ice_candidates() {
 		m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
 		a=mid:0\r\na=sendonly\r\na=rtpmap:111 opus/48000/2\r\n\
 		a=candidate:2 1 udp 123 1.1.1.1 5678 typ srflx raddr 10.0.0.1 rport 1234\r\n";
-	let unrestricted = answer(body, &DialPolicy::default()).unwrap();
+	let (unrestricted, _) = answer(body, &DialPolicy::default()).unwrap();
 	assert_eq!(unrestricted.session.ice_candidates().count(), 1);
-	let filtered = answer(body, &DialPolicy::public()).unwrap();
+	let (filtered, _) = answer(body, &DialPolicy::public()).unwrap();
 	assert_eq!(filtered.session.ice_candidates().count(), 0);
 	assert_eq!(
 		filtered.media_lines[0].ice_candidates().next().unwrap().addr(),
 		"1.1.1.1:5678".parse().unwrap()
 	);
+}
+
+/// An answer gives the ICE password str0m reads from it, also when str0m reads only part of it.
+#[test]
+fn an_answer_gives_the_password_str0m_reads() {
+	let session = "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n";
+	let media = |mid: &str, password: &str| {
+		format!(
+			"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\na=sendonly\r\n\
+			a=rtpmap:111 opus/48000/2\r\na=ice-ufrag:u\r\na=ice-pwd:{password}\r\n"
+		)
+	};
+	let password = |body: &str| answer(body, &DialPolicy::default()).unwrap().1;
+
+	let whole = format!("{session}{}", media("0", "section"));
+	assert_eq!(password(&whole).as_deref(), Some("section"));
+
+	let (first, rest) = (media("0", "read"), media("1", "dropped"));
+	let partial =
+		format!("{session}a=group:BUNDLE 1\r\na=ice-ufrag:u\r\na=ice-pwd:session\r\n{first}not sdp\r\n{rest}");
+	assert_eq!(crate::sdp::ice_password(&partial), Some("dropped"));
+	assert_eq!(password(&partial).as_deref(), Some("session"));
+}
+
+/// An answer is bounded as an offer is.
+#[test]
+fn an_answer_with_101_candidates_is_refused() {
+	let parse = |count: u16| {
+		let candidates: String = (0..count)
+			.map(|n| format!("a=candidate:{n} 1 udp 1 1.1.1.1 {} typ host\r\n", 1000 + n))
+			.collect();
+		answer(
+			&format!("v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n{candidates}"),
+			&DialPolicy::default(),
+		)
+	};
+	assert_eq!(parse(100).unwrap().0.session.ice_candidates().count(), 100);
+	let refused = parse(101).err().unwrap();
+	assert!(matches!(refused, Error::InvalidSdp(_)), "{refused:?}");
 }
 
 #[test]

@@ -47,7 +47,11 @@ const DEADLINE: Duration = Duration::from_secs(600);
 
 #[test]
 fn random_workloads() {
-	check(case(link(true), limits()), |_| Ok(()));
+	reaching(["a loss proves spurious", "a probe timeout fires"], || {
+		sweep(case(link(true), limits()), |case| {
+			kio::clock::sim::run(async move { run(&case) }).map(|_| ())
+		})
+	});
 }
 
 /// Only a path that never loses or reorders keeps arrivals in the order the sender chose
@@ -89,9 +93,42 @@ fn handshake_under_loss() {
 		},
 	);
 	let cases = (any::<u64>(), 0u64..=50_000, link.clone(), link);
-	sweep(cases, |(seed, latency, to_server, to_client)| {
-		handshake(seed, Duration::from_micros(latency), to_server, to_client)
+	reaching(["lost handshake CRYPTO is recovered before a probe timeout"], || {
+		sweep(cases, |(seed, latency, to_server, to_client)| {
+			kio::clock::sim::run(async move { handshake(seed, Duration::from_micros(latency), to_server, to_client) })
+		})
 	});
+}
+
+/// A reordered server flight does not add an RTT to handshake startup.
+#[test]
+fn handshake_reordered_server_flight() {
+	entropy::reseed(2);
+	// Split the first flight across datagrams within the anti-amplification limit.
+	let (cert, key) = cert_with_names(130);
+	let mut server = server_config_with_cert(cert.clone(), key);
+	server.transport.initial_rtt = Duration::from_millis(10);
+	let mut pair = Pair::new(Default::default(), server);
+	pair.latency = Duration::from_millis(10);
+	pair.to_client.reorder = 1.0;
+	pair.to_client.reorder_delay = Duration::from_millis(5);
+	let start = pair.time;
+	let client = pair.begin_connect(client_config_with_certs(vec![cert]));
+	// Pacing splits the flight across wakeups. Advance until the first arrival is due without
+	// processing it, since the reordering link can deliver the later Handshake first.
+	while pair.client.inbound.front().is_none_or(|(at, ..)| *at > pair.time) {
+		assert!(pair.step());
+	}
+	let (first, _, data) = &pair.client.inbound[0];
+	let (packet, _) = PartialDecode::new(data.clone(), &FixedLengthConnectionIdParser::new(0), true).unwrap();
+	let last = pair.client.inbound.back().unwrap().0;
+	assert_eq!(packet.space(), Some(SpaceId::Handshake));
+	assert!(*first < last);
+
+	// One round trip includes the link's delay of the Initial. No retransmit can arrive by then.
+	let connected = drive_until(&mut pair, |pair| is_connected(pair.client_conn_mut(client)));
+	assert!(connected <= last);
+	assert!(connected - start <= 2 * pair.latency + pair.to_client.reorder_delay);
 }
 
 fn handshake(seed: u64, latency: Duration, to_server: Link, to_client: Link) -> TestCaseResult {
@@ -176,6 +213,14 @@ fn probability(max: f64) -> impl Strategy<Value = f64> + Clone {
 /// Runs the cases `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick, then `property` on each outcome
 fn check(cases: impl Strategy<Value = Case>, property: impl Fn(&Outcome) -> TestCaseResult) {
 	sweep(cases, |case| property(&run(&case)?));
+}
+
+/// Runs `sweep`, failing unless its runs, each on kio's simulator so the branches it takes count,
+/// take every recovery branch in `sites`
+fn reaching<const N: usize>(sites: [&str; N], sweep: impl FnOnce()) {
+	let mut coverage = kio::clock::sim::Assertions::new(sites);
+	coverage.observe(sweep);
+	coverage.verify();
 }
 
 /// Runs `test` on the cases `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick

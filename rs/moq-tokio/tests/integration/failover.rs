@@ -128,7 +128,7 @@ async fn failover(version: Version) {
 			spawn(driver);
 			session
 		};
-		let (relay_session, session) = futures::join!(accept, connect);
+		let (relay_session, session) = futures_util::future::join(accept, connect).await;
 		relays.push((server, origin, relay_session));
 		sessions.push(session);
 	}
@@ -194,9 +194,10 @@ async fn failover(version: Version) {
 		);
 	};
 
-	futures::select_biased! {
-		() = futures::FutureExt::fuse(check) => {},
-		() = futures::FutureExt::fuse(encode) => panic!("{version}: the encoder stopped"),
+	tokio::select! {
+		biased;
+		() = check => {},
+		() = encode => panic!("{version}: the encoder stopped"),
 	}
 }
 

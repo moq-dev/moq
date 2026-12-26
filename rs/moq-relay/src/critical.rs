@@ -11,7 +11,7 @@
 
 use std::{future::Future, panic::AssertUnwindSafe, task::Poll};
 
-use futures::{FutureExt, future::BoxFuture};
+use futures_util::{FutureExt, future::BoxFuture};
 
 /// A named future polled as a [`kio::Tasks`] child, whose panic becomes an error
 /// instead of unwinding through the owner's poll.

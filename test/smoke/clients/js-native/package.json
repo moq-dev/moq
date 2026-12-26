@@ -7,8 +7,5 @@
 		"@moq/net": "latest",
 		"@moq/web-transport": "latest",
 		"zod": "^4.4.3"
-	},
-	"devDependencies": {
-		"tsx": "^4.23.1"
 	}
 }

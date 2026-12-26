@@ -27,11 +27,11 @@ const FRAMERATES: [f64; 11] = [
 /// rate and its integer neighbour, so no measurement is ambiguous between them.
 const FRAMERATE_TOLERANCE: f64 = 0.0005;
 
-/// The catalog fields a producer measures from the frames written to it.
+/// The per-track catalog fields that describe its timing and rate: what a config declares, or what
+/// a producer measured from the frames written to it.
 ///
-/// An absent field is one to measure: whatever the config already carries when it reaches
-/// [`container::Producer::set`](crate::container::Producer::set) is authoritative and left alone,
-/// and the rest is detected and kept current.
+/// The catalog publishes what the config declares. A measurement never republishes it, and reaches
+/// the initial one only when that [waits for it](super::Config::with_estimate_wait).
 #[derive(Clone, Default, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Estimate {
@@ -78,11 +78,13 @@ impl Estimate {
 	}
 }
 
-/// Measures the catalog jitter, bitrate, delay, and framerate of one track from the frames written
-/// to it, without reading a clock.
+/// Measures the jitter, bitrate, delay, and framerate of one track from the frames written to it,
+/// without reading a clock.
 ///
-/// A [`container::Producer`](crate::container::Producer) created through the catalog owns one,
-/// feeds it as you write, and publishes the result automatically:
+/// A [`container::Producer`](crate::container::Producer) created through the catalog owns one and
+/// feeds it as you write. It probes the track's join interval and claims bandwidth from it, and
+/// [`estimate`](crate::container::Producer::estimate) reads it; the catalog keeps what the config
+/// declared:
 ///
 /// ```no_run
 /// # fn example<E: moq_mux::catalog::hang::CatalogExt>(
@@ -130,6 +132,7 @@ impl Estimator {
 	/// Observe a frame of `bytes` encoded bytes at presentation time `timestamp`, as written by
 	/// [`container::Producer::write`](crate::container::Producer::write). An
 	/// [unscaled](Timestamp::unscaled) timestamp has no time, so it measures nothing.
+	#[cfg(test)]
 	pub fn write(&mut self, timestamp: Timestamp, bytes: usize) {
 		self.rate(timestamp, bytes);
 		self.order(timestamp);
@@ -140,6 +143,16 @@ impl Estimator {
 		let Some(timestamp) = nanos(timestamp) else { return };
 		self.bitrate.write(timestamp, bytes);
 		self.window.write(timestamp);
+	}
+
+	/// Observe one write of `bytes` at `timestamp` holding the frames presenting at `frames`.
+	pub(crate) fn batch(&mut self, timestamp: Timestamp, bytes: usize, frames: impl IntoIterator<Item = Timestamp>) {
+		self.order(timestamp);
+		let Some(timestamp) = nanos(timestamp) else { return };
+		self.bitrate.write(timestamp, bytes);
+		for frame in frames.into_iter().filter_map(nanos) {
+			self.window.write(frame);
+		}
 	}
 
 	/// Place a frame stamped `timestamp` in the write order. It trails by how far the highest
@@ -224,46 +237,30 @@ impl Estimator {
 		self.window.reach = Some(self.window.reach.map_or(end, |reach| reach.max(end)));
 	}
 
-	/// Everything measured so far, with what a catalog rendition needs to decide when to publish it.
-	pub(crate) fn reading(&self) -> Reading {
-		Reading {
+	/// The longest group, once a window has closed: the track's measured join interval.
+	pub(crate) fn interval(&self) -> Option<Duration> {
+		self.window.interval
+	}
+
+	/// Everything measured so far, for a rendition's [`measure`](super::Rendition::measure). It is
+	/// settled once both windows closed, or the track `ended`.
+	pub(crate) fn measurement(&self, ended: bool) -> super::tracks::Measurement {
+		let window = &self.window;
+		let media = window.start.zip(window.high);
+		super::tracks::Measurement {
 			estimate: self.estimate(),
-			period: self.window.shortest,
-			interval: self.window.interval,
+			settled: ended || (self.bitrate.current().is_some() && window.interval.is_some()),
+			media: media.and_then(|(start, high)| elapsed(start, high)).unwrap_or_default(),
 		}
 	}
 
 	/// Everything measured so far.
-	///
-	/// Catalog-owned [`container::Producer`](crate::container::Producer) handles publish this
-	/// automatically when they cut or finish a group.
 	pub fn estimate(&self) -> Estimate {
 		Estimate {
 			jitter: self.jitter.current(),
 			bitrate: self.bitrate.current(),
 			delay: self.window.delay.filter(|delay| !delay.is_zero()),
 			framerate: self.window.framerate,
-		}
-	}
-}
-
-/// An [`Estimate`] with the measurements that pace its publishing.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Reading {
-	pub estimate: Estimate,
-	/// The shortest advance between frames, which a published `jitter` or `delay` rises in whole
-	/// steps of when no framerate says the frame duration.
-	pub period: Option<Duration>,
-	/// The longest group, once a window has closed: the track's measured join interval.
-	pub interval: Option<Duration>,
-}
-
-impl From<Estimate> for Reading {
-	fn from(estimate: Estimate) -> Self {
-		Self {
-			estimate,
-			period: None,
-			interval: None,
 		}
 	}
 }
@@ -390,9 +387,6 @@ struct Window {
 	trail: Option<Duration>,
 	framerate: Option<f64>,
 	delay: Option<Duration>,
-	/// The shortest advance of the highest timestamp: a frame's duration, or a reordered group's
-	/// span of them.
-	shortest: Option<Duration>,
 	/// The highest timestamp at the previous cut, which the next cut's group span is measured from.
 	cut: Option<u128>,
 	/// The longest group span since the window opened.
@@ -408,9 +402,6 @@ struct Window {
 
 impl Window {
 	fn write(&mut self, ts: u128) {
-		if let Some(advance) = self.high.and_then(|high| elapsed(high, ts)) {
-			self.shortest = Some(self.shortest.map_or(advance, |shortest| shortest.min(advance)));
-		}
 		self.high = Some(self.high.map_or(ts, |high| high.max(ts)));
 		self.start = Some(self.start.map_or(ts, |start| start.min(ts)));
 		self.frames += 1;
@@ -472,7 +463,6 @@ impl Window {
 		*self = Self {
 			framerate: self.framerate,
 			delay: self.delay,
-			shortest: self.shortest,
 			interval: self.interval,
 			..Self::default()
 		};
@@ -780,9 +770,9 @@ mod tests {
 			}
 			video.write(micros(i * 20_000), 1);
 			let expected = (i >= 200).then_some(ms(2000));
-			assert_eq!(video.reading().interval, expected, "frame {i}");
+			assert_eq!(video.interval(), expected, "frame {i}");
 		}
-		assert_eq!(audio.reading().interval, Some(ms(20)));
+		assert_eq!(audio.interval(), Some(ms(20)));
 	}
 
 	/// A track ending before its first window closes declares the longest group it saw, else the
@@ -834,9 +824,9 @@ mod tests {
 			}
 		}
 		video.cut(None);
-		assert_eq!(video.reading().interval, Some(ms(3000)));
+		assert_eq!(video.interval(), Some(ms(3000)));
 		video.discontinuity();
-		assert_eq!(video.reading().interval, Some(ms(3000)));
+		assert_eq!(video.interval(), Some(ms(3000)));
 	}
 
 	/// Two renditions of one 50 fps source with two B-frames (I0 P60 B20 B40 P120 B80 B100 …) and

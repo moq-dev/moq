@@ -1,9 +1,19 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { Allocator, allocate, audience, Plan, Viewers, type Want } from "./bandwidth.ts";
 import { hooks } from "./internal.ts";
 import { Producer as TrackProducer } from "./track.ts";
 import { Observed } from "./util/observed.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 /** Priorities matching hang's, which is what the allocator sees in practice. */
 const AUDIO = 80;

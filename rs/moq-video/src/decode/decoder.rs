@@ -43,10 +43,10 @@ pub enum Backend {
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 and libvpx, when their features are enabled).
+	/// Software only (kodecs-h264, plus OpenH264 and libvpx when their features are enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, or `"vpx"`.
+	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, `"kodecs-h264"`, or `"vpx"`.
 	Named(String),
 }
 
@@ -177,6 +177,10 @@ pub struct Decoder {
 	/// the first SPS, infer the space from the catalog's original coded size.
 	sequence: Sequence,
 	deinterlace: Deinterlace,
+	/// Whether the stream ever declared field coding, where two access units may share a picture.
+	fields: bool,
+	/// Access units flushes left without a picture, which the backend dropped unannounced.
+	undecoded: u64,
 	/// Sequence changes, each from that keyframe's presentation timestamp.
 	/// A reordering backend can still be holding pictures from before the
 	/// switch, which keep the old settings until output reaches the keyframe.
@@ -279,10 +283,12 @@ impl Decoder {
 			output: config.output,
 			got_keyframe: false,
 			sequence: Sequence {
-				color: declared(catalog),
+				color: Color::from_catalog(catalog),
 				interlaced: false,
 			},
 			deinterlace: config.deinterlace.for_stream(stream.interlaced),
+			fields: stream.interlaced,
+			undecoded: 0,
 			switches: VecDeque::new(),
 			flushed: false,
 			_thread_bound: PhantomData,
@@ -339,6 +345,7 @@ impl Decoder {
 			self.switches.pop_back();
 		}
 		let Some(sequence) = signalled else { return };
+		self.fields |= sequence.interlaced;
 		if self.switches.back().map_or(self.sequence, |(_, sequence)| *sequence) == sequence {
 			return;
 		}
@@ -355,7 +362,8 @@ impl Decoder {
 	/// Pop the oldest ready raw frame, or `None` while the decoder holds the rest.
 	///
 	/// Call until it returns `None` after each [`decode`](Self::decode) and
-	/// [`flush`](Self::flush).
+	/// [`flush`](Self::flush), failed ones included: either can ready pictures and
+	/// then fail.
 	pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
 		let Some(frame) = self.backend.receive()? else {
 			// The tail is out, so a switch no picture reached still applies.
@@ -377,9 +385,20 @@ impl Decoder {
 	/// accepting the next stream.
 	pub fn flush(&mut self) -> Result<(), Error> {
 		self.got_keyframe = false;
-		self.backend.flush()?;
+		let flushed = self.backend.flush();
+		// Taken from a failed flush too, whose error reports the loss, so the next never does.
+		let undecoded = self.backend.undecoded();
+		flushed?;
+		if !self.fields {
+			self.undecoded += undecoded;
+		}
 		self.flushed = true;
 		Ok(())
+	}
+
+	/// Pictures dropped by calls that still succeeded, as far as the codec reports them, cumulative across recovery and [`flush`](Self::flush).
+	pub fn lost(&self) -> u64 {
+		self.backend.lost() + self.undecoded
 	}
 
 	/// Put a backend picture in the representation [`Config::output`] asked for.
@@ -460,51 +479,6 @@ impl Decoder {
 	}
 }
 
-/// The space the catalog declares for the stream, until a keyframe says.
-///
-/// H.264 and H.265 signal theirs in every keyframe, so this only lasts for
-/// AV1 and VP9 on a backend that reports none. Their codec strings default an
-/// omitted colour to BT.709 limited, so that pairing says nothing and the
-/// coded size's guess stands in; any other was written on purpose.
-fn declared(catalog: &VideoConfig) -> Option<Color> {
-	use crate::color::{CodePoints, Range};
-
-	let coded = catalog
-		.coded_width
-		.zip(catalog.coded_height)
-		.map(|(width, height)| Size::new(width, height));
-	let (primaries, transfer, matrix, full_range) = match &catalog.codec {
-		VideoCodec::VP9(vp9) => (
-			vp9.color_primaries,
-			vp9.transfer_characteristics,
-			vp9.matrix_coefficients,
-			vp9.full_range,
-		),
-		VideoCodec::AV1(av1) => (
-			av1.color_primaries,
-			av1.transfer_characteristics,
-			av1.matrix_coefficients,
-			av1.full_range,
-		),
-		_ => return coded.map(Color::infer),
-	};
-	if (primaries, transfer, matrix, full_range) == (1, 1, 1, false) {
-		return coded.map(Color::infer);
-	}
-	let codes = CodePoints {
-		primaries,
-		transfer,
-		matrix,
-	};
-	let range = match full_range {
-		true => Range::Full,
-		false => Range::Limited,
-	};
-	// An unspecified field among declared ones takes the guess for the coded
-	// size, or for SD when the catalog has none.
-	Color::from_code_points(Some(codes), range, coded.unwrap_or_default())
-}
-
 /// The conversion for an H.264 / H.265 track with no configuration record:
 /// its frames are Annex-B and carry their own parameter sets.
 ///
@@ -569,17 +543,42 @@ fn is_supported_vp9(vp9: &VP9) -> bool {
 	vp9.profile == 0 && vp9.bit_depth == 8 && vp9.chroma_subsampling <= 1
 }
 
+/// Whether a delta access unit should come out as a picture. One of whole NAL units without a
+/// slice, such as SEI alone, never held one; damage too deep to read a header from may have.
+pub(super) fn owes_picture(codec: Codec, access_unit: &[u8]) -> bool {
+	let slice: fn(u8) -> bool = match codec {
+		Codec::H264 => |header| matches!(header & 0x1f, 1..=5),
+		Codec::H265 => |header| (header >> 1) & 0x3f < 32,
+		Codec::Av1 | Codec::Vp8 | Codec::Vp9 => return true,
+	};
+	let mut headers = access_unit
+		.windows(4)
+		.filter(|bytes| bytes.starts_with(&[0, 0, 1]))
+		.map(|bytes| bytes[3])
+		.peekable();
+	// The top bit is always clear in a header that arrived intact.
+	headers.peek().is_none() || headers.any(|header| header & 0x80 != 0 || slice(header))
+}
+
 #[cfg(test)]
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use moq_net::Timestamp;
 
 	use super::backend::{self, Codec, probe};
-	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
+	use crate::encode::Encoder;
+	#[cfg(any(
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		apple,
+		target_os = "windows",
+		all(target_os = "linux", feature = "vaapi")
+	))]
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
 	use crate::frame::I420;
 	use crate::{Frame, Surface};
 
@@ -683,6 +682,15 @@ mod tests {
 		.expect("openh264 encoder")
 	}
 
+	#[cfg(feature = "kodecs-h264-encode")]
+	fn kodecs_h264_encoder(size: crate::Size) -> Encoder {
+		Encoder::new(&EncodeConfig {
+			backend: EncodeBackend::Named("kodecs-h264".into()),
+			..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
+		})
+		.expect("kodecs-h264 encoder")
+	}
+
 	/// The size the gray test stream is encoded at.
 	fn gray_size() -> crate::Size {
 		crate::Size::new(320, 240)
@@ -694,6 +702,17 @@ mod tests {
 		let decoder =
 			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
+	}
+
+	#[test]
+	#[cfg(feature = "kodecs-h264-encode")]
+	fn kodecs_h264_round_trip() {
+		let decoder = backend::open(
+			&Codec::H264.into(),
+			&decode_config(super::Backend::Named("kodecs-h264".into())),
+		)
+		.expect("kodecs-h264 decoder");
+		round_trip(kodecs_h264_encoder(gray_size()), decoder, "kodecs-h264");
 	}
 
 	/// A description-less avc1 track from WebCodecs carries Annex-B payloads with
@@ -874,7 +893,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(std::time::Duration::from_secs(30)),
+						min: None,
 						max: Some(std::time::Duration::from_secs(30)),
 					},
 				)]),
@@ -1045,6 +1064,85 @@ mod tests {
 		let tail = decoder.flush_all().unwrap();
 		assert_eq!(tail[0].timestamp, second);
 		assert_eq!(tail[0].surface.color(), Some(Color::BT601));
+	}
+
+	/// An access unit a flush leaves without a picture is lost, unless the stream declared field
+	/// coding, where two may share one, or the flush failed and said so itself.
+	#[test]
+	fn undecoded_units_are_lost_unless_fields_share_a_picture() {
+		use super::backend;
+
+		/// Leaves one unit undecoded per flush, failing each flush queued as `true`.
+		struct Dropping(Vec<bool>, u64);
+		impl backend::Backend for Dropping {
+			fn decode(&mut self, _: bytes::Bytes, _: Timestamp, _: bool) -> Result<(), crate::Error> {
+				Ok(())
+			}
+			fn receive(&mut self) -> Result<Option<backend::Picture>, crate::Error> {
+				Ok(None)
+			}
+			fn flush(&mut self) -> Result<(), crate::Error> {
+				self.1 += 1;
+				match self.0.pop() {
+					Some(true) => Err(crate::Error::codec(anyhow::anyhow!("flush"))),
+					_ => Ok(()),
+				}
+			}
+			fn undecoded(&mut self) -> u64 {
+				std::mem::take(&mut self.1)
+			}
+			fn name(&self) -> &str {
+				"dropping"
+			}
+		}
+
+		let open = |catalog: &hang::catalog::VideoConfig, fails: Vec<bool>| {
+			let kind = super::Backend::Named(probe::HOLDING_NAME.into());
+			let mut decoder = super::Decoder::new(catalog, &decode_config(kind)).unwrap();
+			decoder.backend = Box::new(Dropping(fails, 0));
+			decoder
+		};
+
+		let mut progressive = open(&probe_catalog(), vec![false, true]);
+		assert!(progressive.flush().is_err());
+		assert_eq!(progressive.lost(), 0);
+		progressive.flush().unwrap();
+		assert_eq!(progressive.lost(), 1);
+
+		let mut catalog = probe_catalog();
+		catalog.interlaced = true;
+		let mut declared = open(&catalog, Vec::new());
+		declared.flush().unwrap();
+		assert_eq!(declared.lost(), 0);
+
+		let mut in_band = open(&probe_catalog(), Vec::new());
+		let fields = bytes::Bytes::from_static(include_bytes!("test_data/1080i.h264"));
+		in_band
+			.decode(&fields, Timestamp::from_micros(0).unwrap(), true)
+			.unwrap();
+		in_band.flush().unwrap();
+		assert_eq!(in_band.lost(), 0);
+	}
+
+	/// Only a delta of whole NAL units without a slice is known to hold no picture.
+	#[test]
+	fn a_unit_without_a_slice_owes_no_picture() {
+		use super::{Codec, owes_picture};
+
+		for (codec, unit, owed) in [
+			(Codec::H264, &b"\0\0\0\x01\x06\x05\x01\0\x80"[..], false),
+			(Codec::H264, b"\0\0\x01\x09\xf0\0\0\x01\x06\x80", false),
+			(Codec::H264, b"\0\0\x01\x06\x80\0\0\x01\x41\x80", true),
+			(Codec::H264, b"\0\0\x01\xff\xff", true),
+			(Codec::H264, b"\xff\xff\xff\xff\xff", true),
+			(Codec::H264, b"", true),
+			(Codec::H265, b"\0\0\x01\x4e\x01\x80", false),
+			(Codec::H265, b"\0\0\x01\x02\x01\x80", true),
+			(Codec::Av1, b"\x12\0", true),
+			(Codec::Vp8, b"\0\0\x01\x06", true),
+		] {
+			assert_eq!(owes_picture(codec, unit), owed, "{codec:?} {unit:x?}");
+		}
 	}
 
 	/// The colour switches a decoder waits on stay bounded whatever a publisher's

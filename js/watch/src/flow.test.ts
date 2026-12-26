@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as Catalog from "@moq/hang/catalog";
 import { explore } from "../../common/bfs.ts";
 import { afterDial } from "../../net/src/connection/goaway.ts";
+import { SessionCode, SessionError } from "../../net/src/error.ts";
 import { choose as audio } from "./audio/selection.ts";
 import { audioStalled, hasTail, status, videoBuffering, videoEnabled } from "./flow.ts";
 import { indicators } from "./ui/indicators.ts";
@@ -39,12 +40,13 @@ test("discovery, catalog updates and independently draining audio and video", ()
 			const synced = s.net === "synced";
 			if (s.net === "connecting") {
 				yield ["connect", { ...s, net: "connected" }];
-				for (const established of [false, true]) {
-					const action = afterDial(established, false);
-					yield [
-						established ? "redial fails" : "first dial refused",
-						{ ...s, net: action === "stop" ? "refused" : "retrying" },
-					];
+				for (const [label, established, err] of [
+					["first dial refused", false, relay],
+					["first dial over capacity", false, new SessionError(SessionCode.TooManyRequests)],
+					["redial fails", true, relay],
+				] as const) {
+					const action = afterDial(established, false, err);
+					yield [label, { ...s, net: action === "stop" ? "refused" : "retrying" }];
 				}
 			}
 			if (s.net === "retrying") yield ["redial", { ...s, net: "connecting" }];
@@ -118,6 +120,7 @@ test("discovery, catalog updates and independently draining audio and video", ()
 				paused: s.paused,
 				videoStalled: videoDry,
 				audioStalled: !s.muted && audioDry,
+				audioBlocked: false,
 				connectionError: s.net === "refused" ? relay : undefined,
 				broadcastError: state === "error" ? broadcast : undefined,
 			});
@@ -134,7 +137,7 @@ test("discovery, catalog updates and independently draining audio and video", ()
 			)
 				throw new Error("NeverFrozenSilently");
 			if (offline && (s.source === "live" || s.net !== "synced")) throw new Error("OfflineMeansOffline");
-			if (s.net === "refused" && (offline || !refused?.includes(relay.message)))
+			if (s.net === "refused" && (offline || refused !== "Could not connect"))
 				throw new Error("RefusalIsExplained");
 			if (
 				finished &&
@@ -169,9 +172,9 @@ test("catalog replacement, explicit overrides and rate changes select only enabl
 		},
 		check(s) {
 			const available = enabledRenditions({ low, high: { ...high, enabled: s.high } });
-			expect(video(undefined, available, s.pin ? { name: "high" } : undefined, s.fast ? 1000 : 150)).toBe(
-				s.high && (s.fast || s.pin) ? "high" : "low",
-			);
+			expect(
+				video(undefined, available, s.pin ? { name: "high" } : undefined, s.fast ? 1000 : 150, new Map()),
+			).toBe(s.high && (s.fast || s.pin) ? "high" : "low");
 			expect(
 				audio(
 					{ en: { ...sound, lang: "en" }, fr: { ...sound, lang: "fr", enabled: !s.muted } },

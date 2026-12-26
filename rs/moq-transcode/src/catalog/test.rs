@@ -1,21 +1,131 @@
-use hang::catalog::H264;
-
 use super::*;
+use crate::testing::{picture, rung, software};
 use crate::{ResolveOptions, Rung};
 use moq_net::bandwidth::Rate;
 use moq_video::Size;
 
+/// An H.264 rendition at 30 fps.
+fn source(width: u32, height: u32, bitrate: Option<u64>) -> VideoConfig {
+	let mut config = picture(width, height);
+	config.bitrate = bitrate;
+	config
+}
+
+/// `source` in another codec.
+fn coded(mut source: VideoConfig, codec: impl Into<VideoCodec>) -> VideoConfig {
+	source.codec = codec.into();
+	source
+}
+
+/// An H.265 rendition at 30 fps.
+fn hevc(width: u32, height: u32) -> VideoConfig {
+	coded(
+		source(width, height, None),
+		hang::catalog::H265 {
+			in_band: true,
+			profile_space: 0,
+			profile_idc: 1,
+			profile_compatibility_flags: [0x60, 0, 0, 0],
+			tier: hang::catalog::Tier::Main,
+			level_idc: 120,
+			constraint_flags: [0x90, 0, 0, 0, 0, 0],
+		},
+	)
+}
+
+fn av1(width: u32, height: u32) -> VideoConfig {
+	coded(source(width, height, None), AV1::default())
+}
+
+/// A rendition whose publisher has yet to open its camera.
+fn unsized_source() -> VideoConfig {
+	let mut config = source(0, 0, None);
+	(config.coded_width, config.coded_height) = (None, None);
+	config
+}
+
+/// A 1080p rendition carrying fields, or not.
 fn video(interlaced: bool) -> VideoConfig {
-	let mut video = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 100,
-		constraints: 0,
-		level: 40,
-	});
-	video.coded_width = Some(1920);
-	video.coded_height = Some(1080);
+	let mut video = source(1920, 1080, None);
 	video.interlaced = interlaced;
 	video
+}
+
+fn renditions<'a>(entries: impl IntoIterator<Item = (&'a str, VideoConfig)>) -> Video {
+	let mut video = Video::default();
+	for (name, config) in entries {
+		video.insert(name, config).unwrap();
+	}
+	video
+}
+
+fn fps(fps: u32) -> moq_video::FrameRate {
+	moq_video::FrameRate::new(fps, 1).unwrap()
+}
+
+/// Every codec the tests build a rendition in.
+fn decodes_all() -> Decoders {
+	Decoders::assume(&[Codec::H264, Codec::H265, Codec::Av1])
+}
+
+/// A target of `short_side` at `bps`, in `codec`, capped at `max` fps.
+fn target(short_side: u32, bps: u64, codec: Option<moq_video::encode::Codec>, max: Option<u32>) -> Rung {
+	let mut rung = rung(short_side, bps);
+	rung.codec = codec;
+	rung.max_framerate = max.map(fps);
+	rung
+}
+
+fn ladder(rungs: impl IntoIterator<Item = Rung>) -> Ladder {
+	Ladder::new(rungs).unwrap()
+}
+
+fn resolve(ladder: &Ladder, source: &VideoConfig) -> Vec<Resolved> {
+	resolve_rungs(ladder, Deinterlace::Auto, "video", source).unwrap()
+}
+
+/// [`resolve`], with every rung outside the source's codec a fallback.
+fn fallbacks(ladder: &Ladder, source: &VideoConfig) -> Vec<Resolved> {
+	resolve_rungs_with_fallback(ladder, Deinterlace::Auto, true, "video", source).unwrap()
+}
+
+fn sides(rungs: &[Resolved]) -> Vec<u32> {
+	rungs.iter().map(|rung| rung.short_side).collect()
+}
+
+/// Each rung's name, and whether it is a fallback.
+fn named(rungs: &[Resolved]) -> Vec<(&str, bool)> {
+	rungs.iter().map(|rung| (rung.name.as_str(), rung.fallback)).collect()
+}
+
+/// A 30 fps H.264 rung of a 16:9 source.
+fn resolved(short_side: u32) -> Resolved {
+	Resolved {
+		name: format!("video/{short_side}p"),
+		short_side,
+		size: Size::new(short_side * 16 / 9, short_side),
+		bitrate: Rate::from_bps(600_000),
+		codec: moq_video::encode::Codec::H264,
+		framerate: Some(fps(30)),
+		cadence: Cadence::All,
+		fallback: false,
+	}
+}
+
+fn publish(rungs: impl IntoIterator<Item = Resolved>) -> Vec<Published> {
+	let entry = |rung: &Resolved| source(rung.size.width, rung.size.height, Some(rung.bitrate.as_bps()));
+	rungs
+		.into_iter()
+		.map(|rung| Published {
+			entry: entry(&rung),
+			rung,
+			anchor: Default::default(),
+		})
+		.collect()
+}
+
+fn clock(at: moq_net::Timestamp) -> Option<hang::catalog::Clock> {
+	Some(hang::catalog::Clock::new(at).unwrap())
 }
 
 #[tokio::test]
@@ -34,7 +144,7 @@ async fn deinterlace_probes_separate_field_and_frame_coding() {
 fn resolve_uses_the_ranked_source_and_its_coded_aspect() {
 	let low = Rung::new(240, Rate::from_bps(350_000));
 	let high = Rung::new(360, Rate::from_bps(600_000));
-	let ladder = Ladder::new([high, low]).unwrap();
+	let ladder = self::ladder([high, low]);
 	let mut catalog = Video::default();
 	let mut off = video(false);
 	off.enabled = false;
@@ -67,7 +177,7 @@ fn resolve_uses_the_ranked_source_and_its_coded_aspect() {
 #[test]
 fn resolve_distinguishes_a_filtered_ladder_from_an_unusable_source() {
 	let rung = Rung::new(1080, Rate::from_bps(4_000_000));
-	let ladder = Ladder::new([rung]).unwrap();
+	let ladder = self::ladder([rung]);
 	let mut catalog = Video::default();
 	let options = ResolveOptions::default();
 	assert!(ladder.resolve(&catalog, &options).is_none());
@@ -85,391 +195,121 @@ fn resolve_distinguishes_a_filtered_ladder_from_an_unusable_source() {
 	assert!(ladder.yields(&catalog).is_empty());
 }
 
+/// What the decoder is given ahead of a keyframe, or does to its pictures, is part of the stream it
+/// decodes, though the codec string and container stay the same: a change rebuilds the decode.
 #[test]
-fn deinterlace_changes_the_stream_and_makes_an_equal_size_rung_useful() {
+fn fields_and_parameter_sets_are_part_of_the_decode_stream() {
 	assert!(!same_stream(&video(false), &video(true)));
-	let rung = Rung::new(1080, Rate::from_bps(4_000_000));
-	let ladder = Ladder::new([rung]).unwrap();
-	let mut catalog = Video::default();
-	catalog.insert("video", video(true)).unwrap();
-	let plan = ladder.resolve(&catalog, &ResolveOptions::default()).unwrap();
-	assert_eq!(plan.rungs[0].size, Size::new(1920, 1080));
-	assert_eq!(ladder.yields(&catalog), [rung]);
+	let mut before = video(false);
+	before.description = Some(bytes::Bytes::from_static(b"old avcC"));
+	let mut after = before.clone();
+	after.description = Some(bytes::Bytes::from_static(b"new avcC"));
+	assert!(same_stream(&before, &before.clone()));
+	assert!(!same_stream(&before, &after));
 }
 
+/// Converting fields to progressive video makes a rung at the source's size useful at any bitrate.
+/// Only that replacement is exempt from the bitrate cap.
 #[test]
-fn deinterlace_only_exempts_the_progressive_replacement_from_the_bitrate_cap() {
-	let ladder = Ladder::new([
-		Rung::new(720, Rate::from_bps(2_000_000)),
-		Rung::new(1080, Rate::from_bps(4_000_000)),
-	])
-	.unwrap();
+fn deinterlace_exempts_only_the_progressive_replacement() {
+	let ladder = self::ladder([rung(720, 2_000_000), rung(1080, 4_000_000)]);
 	let mut input = video(true);
 	input.bitrate = Some(1_000_000);
-	let enabled = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
-	assert_eq!(enabled.len(), 1);
-	assert_eq!(enabled[0].short_side, 1080);
+	let enabled = resolve(&ladder, &input);
+	assert_eq!((enabled.len(), enabled[0].size), (1, Size::new(1920, 1080)));
 	assert!(
 		resolve_rungs(&ladder, Deinterlace::Off, "video", &input)
 			.unwrap()
 			.is_empty()
 	);
+	assert_eq!(ladder.yields(&renditions([("video", input)])), [rung(1080, 4_000_000)]);
 }
 
-fn source(width: u32, height: u32, bitrate: Option<u64>) -> VideoConfig {
-	let mut config = VideoConfig::new(H264 {
-		in_band: true,
-		profile: 0x64,
-		constraints: 0,
-		level: 40,
-	});
-	config.coded_width = Some(width);
-	config.coded_height = Some(height);
-	config.bitrate = bitrate;
-	config.framerate = Some(30.0);
-	config
-}
-
+/// Rungs follow their source's `enabled` and preference, and a source catalog edit that changes only
+/// those carries over to them.
 #[test]
-fn rungs_inherit_a_disabled_source() {
-	let mut source_catalog = moq_mux::catalog::hang::Catalog::default();
-	let mut src = source(1280, 720, Some(2_500_000));
-	src.enabled = false;
-	source_catalog.video.insert("video", src).unwrap();
-
-	let mut published = [Published {
-		rung: Resolved {
-			name: "video/360p".into(),
-			short_side: 360,
-			size: moq_video::Size::new(640, 360),
-			bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
-			codec: moq_video::encode::Codec::H264,
-			framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
-			cadence: crate::catalog::Cadence::All,
-			fallback: false,
-		},
-		entry: source(640, 360, Some(600_000)),
-		anchor: Default::default(),
-	}];
-
-	inherit(&mut published, &source_catalog.video.renditions["video"]);
-	let mut out = moq_mux::catalog::hang::Catalog::default();
-	populate(&mut out, &source_catalog, &published, None).unwrap();
-	assert!(!out.video.renditions["video/360p"].enabled);
-
-	// Following an enabled input re-enables the rungs.
-	let healthy = source(1920, 1080, Some(5_000_000));
-	source_catalog.video.insert("healthy", healthy.clone()).unwrap();
-	inherit(&mut published, &healthy);
-	populate(&mut out, &source_catalog, &published, None).unwrap();
-	assert!(out.video.renditions["video/360p"].enabled);
-}
-
-#[test]
-fn rungs_inherit_the_source_preference() {
-	let mut source_catalog = moq_mux::catalog::hang::Catalog::default();
-	let mut src = source(1280, 720, Some(2_500_000));
-	src.preference = 1;
-	source_catalog.video.insert("video", src).unwrap();
-
-	let mut published = [Published {
-		rung: Resolved {
-			name: "video/360p".into(),
-			short_side: 360,
-			size: moq_video::Size::new(640, 360),
-			bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
-			codec: moq_video::encode::Codec::H264,
-			framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
-			cadence: crate::catalog::Cadence::All,
-			fallback: false,
-		},
-		entry: source(640, 360, Some(600_000)),
-		anchor: Default::default(),
-	}];
-
-	inherit(&mut published, &source_catalog.video.renditions["video"]);
-	let mut out = moq_mux::catalog::hang::Catalog::default();
-	populate(&mut out, &source_catalog, &published, None).unwrap();
-	assert_eq!(out.video.renditions["video/360p"].preference, 1);
-
-	// A source catalog edit that only re-ranks the source carries over to the rungs.
-	source_catalog.video.renditions.get_mut("video").unwrap().preference = -1;
-	inherit(&mut published, &source_catalog.video.renditions["video"]);
-	populate(&mut out, &source_catalog, &published, None).unwrap();
-	assert_eq!(out.video.renditions["video/360p"].preference, -1);
-}
-
-#[test]
-fn rungs_never_upscale() {
-	let rungs = crate::Config::default().ladder;
-	let resolved = resolve_rungs(&rungs, Deinterlace::Auto, "video", &source(854, 480, Some(3_000_000))).unwrap();
-	let names: Vec<_> = resolved.iter().map(|r| r.name.as_str()).collect();
-	// A 480p source keeps only the strictly-lower rungs: the 480p rung is
-	// admitted only because its bitrate (2.3M) undercuts the source (3M).
-	assert_eq!(names, ["video/240p", "video/360p", "video/480p"]);
-}
-
-#[test]
-fn fractional_and_unknown_source_rates_stay_explicit() {
-	let ladder = crate::Config::default().ladder;
-	let mut fractional = source(1280, 720, Some(2_500_000));
-	fractional.framerate = Some(30_000.0 / 1_001.0);
-	let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &fractional).unwrap();
-	assert_eq!(
-		resolved[0].framerate,
-		Some(moq_video::FrameRate::new(30_000, 1_001).unwrap())
-	);
-
-	fractional.framerate = None;
-	let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &fractional).unwrap();
-	assert_eq!(resolved[0].framerate, None);
-}
-
-#[test]
-fn filtering_preserves_order_across_source_changes() {
-	let ladder = Ladder::new([
-		Rung::new(720, moq_net::bandwidth::Rate::from_bps(2_500_000)),
-		Rung::new(241, moq_net::bandwidth::Rate::from_bps(350_000)),
-		Rung::new(480, moq_net::bandwidth::Rate::from_bps(1_200_000)),
-		Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000)),
-	])
-	.unwrap();
-	for (picture, expected) in [
-		(source(1920, 1080, None), vec![240, 360, 480, 720]),
-		(source(1280, 720, Some(1_000_000)), vec![240, 360]),
-		(source(320, 180, None), vec![]),
-		(source(1920, 1080, Some(6_000_000)), vec![240, 360, 480, 720]),
-	] {
-		let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &picture).unwrap();
-		assert_eq!(
-			resolved.iter().map(|rung| rung.short_side).collect::<Vec<_>>(),
-			expected
-		);
-		assert!(resolved.windows(2).all(|pair| pair[0].bitrate < pair[1].bitrate));
+fn rungs_inherit_their_sources_standing() {
+	let mut published = publish([resolved(360)]);
+	for (enabled, preference) in [(false, 0), (true, 1), (true, -1)] {
+		let mut input = source(1280, 720, Some(2_500_000));
+		(input.enabled, input.preference) = (enabled, preference);
+		let mut child = moq_mux::catalog::hang::Catalog::default();
+		child.video.insert("video", input.clone()).unwrap();
+		inherit(&mut published, &input);
+		let mut out = moq_mux::catalog::hang::Catalog::default();
+		populate(&mut out, &child, &published, None).unwrap();
+		let entry = &out.video.renditions["video/360p"];
+		assert_eq!((entry.enabled, entry.preference), (enabled, preference));
 	}
 }
 
-#[test]
-fn same_short_side_needs_lower_bitrate() {
-	let rungs = Ladder::new([Rung::new(480, moq_net::bandwidth::Rate::from_bps(1_200_000))]).unwrap();
-	// Unknown source bitrate: a same-short-side rung can't prove it's below.
-	assert!(
-		resolve_rungs(&rungs, Deinterlace::Auto, "video", &source(854, 480, None))
-			.unwrap()
-			.is_empty()
-	);
-	// Source bitrate below the rung: dropped too.
-	assert!(
-		resolve_rungs(&rungs, Deinterlace::Auto, "video", &source(854, 480, Some(1_000_000)))
-			.unwrap()
-			.is_empty()
-	);
-}
-
-#[test]
-fn rung_geometry_follows_source_aspect() {
-	let resolved = resolve_rungs(
-		&Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000))]).unwrap(),
-		Deinterlace::Auto,
-		"video",
-		&source(1920, 1080, Some(6_000_000)),
-	)
-	.unwrap();
-	assert_eq!(resolved.len(), 1);
-	assert_eq!(resolved[0].size, moq_video::Size::new(640, 360));
-
-	// Vertical video keeps the same pixel count and bitrate as a rotated landscape frame.
-	let resolved = resolve_rungs(
-		&Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000))]).unwrap(),
-		Deinterlace::Auto,
-		"video",
-		&source(1080, 1920, Some(6_000_000)),
-	)
-	.unwrap();
-	assert_eq!(resolved[0].size, moq_video::Size::new(360, 640));
-}
-
-#[test]
-fn portrait_ladders_use_the_coded_short_side_and_keep_rotation() {
-	let ladder = Ladder::new([
-		Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000)),
-		Rung::new(720, moq_net::bandwidth::Rate::from_bps(2_500_000)),
-	])
-	.unwrap();
-	for (width, height, rotation, expected) in [
-		(1080, 1920, None, [(360, 640), (720, 1280)]),
-		(1920, 1080, Some(90.0), [(640, 360), (1280, 720)]),
+/// A source's exact rate carries to its rungs, and one it doesn't declare stays unknown, zero being
+/// hang's unknown rate too. A capped rung waits for a real one while the rest publish.
+#[tokio::test]
+async fn fractional_and_unknown_source_rates_stay_explicit() {
+	let ladder = self::ladder([target(120, 100_000, None, Some(30)), target(180, 200_000, None, None)]);
+	let ntsc = moq_video::FrameRate::new(30_000, 1_001).unwrap();
+	for (declared, sides, rate) in [
+		(Some(30_000.0 / 1_001.0), vec![120, 180], Some(ntsc)),
+		(None, vec![180], None),
+		(Some(0.0), vec![180], None),
 	] {
-		let input = source(width, height, Some(6_000_000));
-		let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
+		let mut input = source(320, 240, None);
+		input.framerate = declared;
+		let resolved = resolve(&ladder, &input);
+		assert_eq!(self::sides(&resolved), sides, "{declared:?}");
+		for rung in &resolved {
+			assert_eq!((rung.framerate, rung.cadence), (rate, Cadence::All), "{declared:?}");
+			let entry = rung_entry(rung, &input, &software(&[])).await.unwrap();
+			assert_eq!(entry.framerate, rate.map(|rate| rate.as_f64()));
+		}
+	}
+}
+
+/// Rungs keep the source's coded aspect and orientation, and never upscale it: a rung no wider than
+/// the coded short side fits, and one at it needs a known bitrate to undercut.
+#[test]
+fn rungs_take_their_geometry_from_the_source() {
+	let ladder = self::ladder([rung(361, 600_000), rung(720, 2_500_000)]);
+	for (width, height, bitrate, expected) in [
+		(1920, 1080, Some(6_000_000), vec![(640, 360), (1280, 720)]),
+		(1080, 1920, Some(6_000_000), vec![(360, 640), (720, 1280)]),
+		(1280, 720, Some(3_000_000), vec![(640, 360), (1280, 720)]),
+		(1280, 720, Some(2_500_000), vec![(640, 360)]),
+		(1280, 720, None, vec![(640, 360)]),
+		(320, 1080, None, vec![]),
+	] {
+		let resolved = resolve(&ladder, &source(width, height, bitrate));
 		let sizes: Vec<_> = resolved
 			.iter()
 			.map(|rung| (rung.size.width, rung.size.height))
 			.collect();
-		assert_eq!(sizes, expected);
-		let mut catalog = moq_mux::catalog::hang::Catalog::default();
-		catalog.video.rotation = rotation;
-		let published: Vec<_> = resolved
-			.into_iter()
-			.map(|rung| Published {
-				entry: source(rung.size.width, rung.size.height, Some(rung.bitrate.as_bps())),
-				rung,
-				anchor: Default::default(),
-			})
-			.collect();
-		let mut output = moq_mux::catalog::hang::Catalog::default();
-		populate(&mut output, &catalog, &published, None).unwrap();
-		assert_eq!(output.video.rotation, rotation);
-		assert_eq!(output.video.renditions.len(), 2);
+		assert_eq!(sizes, expected, "{width}x{height} at {bitrate:?}");
+		assert!(resolved.windows(2).all(|pair| pair[0].bitrate < pair[1].bitrate));
 	}
-	// A narrow portrait cannot admit a rung wider than its coded short side.
-	assert!(
-		resolve_rungs(&ladder, Deinterlace::Auto, "video", &source(320, 1080, None))
-			.unwrap()
-			.is_empty()
-	);
-}
-
-/// A publisher that advertises its codec before opening its camera has no dimensions yet, and
-/// `run` keeps waiting for a snapshot it can use. Choosing that rendition instead would fail on
-/// geometry and terminate the transcode before any rung could create the demand that opens the
-/// camera in the first place.
-/// Every codec the tests build a rendition in.
-fn decodes_all() -> Decoders {
-	Decoders::assume(&[Codec::H264, Codec::H265, Codec::Av1])
-}
-
-/// An H.265 rendition at `width`x`height`.
-fn hevc(width: u32, height: u32) -> VideoConfig {
-	let mut config = VideoConfig::new(hang::catalog::H265 {
-		in_band: true,
-		profile_space: 0,
-		profile_idc: 1,
-		profile_compatibility_flags: [0x60, 0, 0, 0],
-		tier: hang::catalog::Tier::Main,
-		level_idc: 120,
-		constraint_flags: [0x90, 0, 0, 0, 0, 0],
-	});
-	config.coded_width = Some(width);
-	config.coded_height = Some(height);
-	config
-}
-
-#[tokio::test]
-async fn dimensionless_rendition_is_not_a_source_yet() {
-	let mut provisional = source(0, 0, None);
-	provisional.coded_width = None;
-	provisional.coded_height = None;
-
-	let mut video = Video::default();
-	video.renditions.insert("video".to_string(), provisional.clone());
 	assert!(matches!(
-		choose_source(&video, &mut decodes_all()).await,
-		Err(Error::NoSource)
-	));
-
-	// The keyframe fills the geometry in, and the same rendition becomes usable.
-	video.renditions.insert("video".to_string(), source(1920, 1080, None));
-	let (name, chosen) = choose_source(&video, &mut decodes_all()).await.unwrap();
-	assert_eq!(name, "video");
-	assert_eq!(chosen.coded_width, Some(1920));
-}
-
-#[test]
-fn source_needs_dimensions() {
-	let mut config = source(0, 0, Some(1_000_000));
-	config.coded_width = None;
-	config.coded_height = None;
-	assert!(matches!(
-		resolve_rungs(
-			&Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(600_000))]).unwrap(),
-			Deinterlace::Auto,
-			"video",
-			&config
-		),
+		resolve_rungs(&ladder, Deinterlace::Auto, "video", &unsized_source()),
 		Err(Error::SourceDimensions(_))
 	));
 }
 
-/// An out-of-band parameter-set change changes what the decoder injects ahead
-/// of every keyframe, even when the codec string and container stay the same.
-#[test]
-fn a_new_description_is_a_new_decode_stream() {
-	let mut before = source(1920, 1080, Some(6_000_000));
-	let VideoCodec::H264(h264) = &mut before.codec else {
-		unreachable!()
-	};
-	h264.in_band = false;
-	before.description = Some(bytes::Bytes::from_static(b"old avcC"));
-
-	let mut after = before.clone();
-	after.description = Some(bytes::Bytes::from_static(b"new avcC"));
-
-	assert!(!same_stream(&before, &after));
-}
-
-/// A rung's entry describes the rung, not the source: the codec string's level and every
-/// dimension come from what this rung will encode, since a player picks between rungs on
-/// exactly those fields before a single frame exists.
-/// A transcode on openh264, so a probe is deterministic and never touches a hardware backend.
-fn software() -> crate::Config {
-	crate::Config {
-		encoder: crate::Encoder {
-			backend: moq_video::encode::Backend::Software,
-			..Default::default()
-		},
-		..Default::default()
-	}
-}
-
+/// A rung's entry is read out of the encoder that will serve it, so it describes the rung rather than
+/// the source: a player picks between rungs on exactly these fields, before a single frame exists.
 #[tokio::test]
 async fn rung_entry_describes_the_rung() {
-	let rung = Resolved {
-		name: "video/360p".to_string(),
-		short_side: 360,
-		size: moq_video::Size::new(640, 360),
-		bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
-		codec: moq_video::encode::Codec::H264,
-		framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
-		cadence: crate::catalog::Cadence::All,
-		fallback: false,
-	};
 	let mut source = source(1920, 1080, Some(6_000_000));
 	source.optimize_for_latency = Some(true);
+	let entry = rung_entry(&resolved(360), &source, &software(&[])).await.unwrap();
 
-	let entry = rung_entry(&rung, &source, &software()).await.unwrap();
-
-	// Read out of the encoder that will serve this rung, so the entry describes the rung rather
-	// than the source: a player picks between rungs on exactly these fields, before a single
-	// frame of any of them exists.
-	let hang::catalog::VideoCodec::H264(h264) = &entry.codec else {
+	let VideoCodec::H264(h264) = &entry.codec else {
 		panic!("expected H.264, got {}", entry.codec)
 	};
 	assert!(h264.in_band, "an avc3 rung carries its parameter sets in band");
-	assert_eq!(entry.coded_width, Some(640));
-	assert_eq!(entry.coded_height, Some(360));
+	assert_eq!((entry.coded_width, entry.coded_height), (Some(640), Some(360)));
 	assert_eq!(entry.bitrate, Some(600_000));
 	assert_eq!(entry.framerate, Some(30.0));
 	// Inherited from the source: latency is a property of the stream, not the ladder.
 	assert_eq!(entry.optimize_for_latency, Some(true));
-}
-
-#[tokio::test]
-async fn an_unknown_rate_stays_unknown_after_probe() {
-	let rung = Resolved {
-		name: "video/360p".to_string(),
-		short_side: 360,
-		size: moq_video::Size::new(640, 360),
-		bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
-		codec: moq_video::encode::Codec::H264,
-		framerate: None,
-		cadence: crate::catalog::Cadence::All,
-		fallback: false,
-	};
-	let entry = rung_entry(&rung, &source(1920, 1080, Some(6_000_000)), &software())
-		.await
-		.unwrap();
-	assert_eq!(entry.framerate, None);
 }
 
 /// A name is handed out once and never again: a retired rung's replacement
@@ -478,14 +318,8 @@ async fn an_unknown_rate_stays_unknown_after_probe() {
 #[test]
 fn names_are_never_reused() {
 	let rung = |short_side, codec| Resolved {
-		name: String::new(),
-		short_side,
-		size: moq_video::Size::new(short_side * 16 / 9, short_side),
-		bitrate: moq_net::bandwidth::Rate::from_bps(600_000),
 		codec,
-		framerate: None,
-		cadence: crate::catalog::Cadence::All,
-		fallback: false,
+		..resolved(short_side)
 	};
 	use moq_video::encode::Codec::{H264, H265};
 	let mut names = Names::default();
@@ -502,6 +336,9 @@ fn names_are_never_reused() {
 	let reserved = BTreeSet::from(["video/720p".to_string(), "video/720p.2".to_string()]);
 	assert_eq!(names.mint(&rung(720, H264), &reserved), "video/720p.3");
 	assert_eq!(names.mint(&rung(720, H264), &none), "video/720p.4");
+	// Nor does either carry the other's probed entry, which holds the codec string.
+	assert!(rung(360, H264).same_shape(&rung(360, H264)));
+	assert!(!rung(360, H264).same_shape(&rung(360, H265)));
 }
 
 /// [`Ladder::yields`] names exactly the rungs a transcode resolves on a host that
@@ -600,80 +437,65 @@ async fn yields_what_a_transcode_resolves() {
 	}
 }
 
+/// The largest usable rendition is the source. An enabled one wins even when it ranks lower, since a
+/// disabled one sends no frames, and one in another broadcast, or that this host can't decode, never
+/// does: a software-only host decodes H.264 and nothing else, so a taller H.265 rendition loses to it
+/// rather than failing once a rung opens its decoder.
+///
+/// One whose publisher has yet to open its camera has no dimensions, and `run` keeps waiting for a
+/// snapshot it can use. Choosing it instead would fail on geometry before any rung could create the
+/// demand that opens the camera. It will be usable, so an undecodable rendition that already knows its
+/// picture is no reason to refuse: a simulcast publisher fills in each one's geometry separately.
 #[tokio::test]
-async fn chooses_highest_local_rendition() {
-	let mut video = Video::default();
-	video.insert("low", source(640, 360, None)).unwrap();
-	video.insert("high", source(1920, 1080, None)).unwrap();
+async fn chooses_the_best_usable_source() {
+	use Codec::{Av1, H264, H265};
+	let all = &[H264, H265, Av1][..];
+	let low = || ("low", source(640, 360, None));
+	let high = || ("high", source(1920, 1080, None));
+	let disabled = |(name, mut config): (&'static str, VideoConfig)| {
+		config.enabled = false;
+		(name, config)
+	};
 	let mut remote = source(3840, 2160, None);
 	remote.broadcast = Some(Relative::new("./other").unwrap());
-	video.insert("remote", remote).unwrap();
-
-	let (name, config) = choose_source(&video, &mut decodes_all()).await.unwrap();
-	assert_eq!(name, "high");
-	assert_eq!(config.coded_height, Some(1080));
-}
-
-#[tokio::test]
-async fn chooses_av1_source() {
-	let mut video = Video::default();
-	let mut av1 = VideoConfig::new(hang::catalog::AV1::default());
-	av1.coded_width = Some(1920);
-	av1.coded_height = Some(1080);
-	video.insert("av1", av1).unwrap();
-
-	let (name, config) = choose_source(&video, &mut decodes_all()).await.unwrap();
-	assert_eq!(name, "av1");
-	assert!(matches!(config.codec, VideoCodec::AV1(_)));
-}
-
-#[tokio::test]
-async fn skips_unsupported_av1_source() {
-	let mut video = Video::default();
-	let mut av1 = VideoConfig::new(hang::catalog::AV1 {
-		bit_depth: 10,
-		..hang::catalog::AV1::default()
-	});
-	av1.coded_width = Some(3840);
-	av1.coded_height = Some(2160);
-	video.insert("av1", av1).unwrap();
-	video.insert("h264", source(1920, 1080, None)).unwrap();
-
-	let (name, config) = choose_source(&video, &mut decodes_all()).await.unwrap();
-	assert_eq!(name, "h264");
-	assert!(matches!(config.codec, VideoCodec::H264(_)));
-}
-
-/// A software-only host decodes H.264 and nothing else, so a taller H.265
-/// rendition loses to it rather than failing once a rung opens its decoder.
-#[tokio::test]
-async fn skips_a_rendition_this_host_cannot_decode() {
-	let mut video = Video::default();
-	video.insert("hevc", hevc(1920, 1080)).unwrap();
-	video.insert("avc", source(640, 360, None)).unwrap();
-	let mut av1 = VideoConfig::new(hang::catalog::AV1::default());
-	av1.coded_width = Some(3840);
-	av1.coded_height = Some(2160);
-	video.insert("av1", av1).unwrap();
-
-	let mut decoders = Decoders::assume(&[Codec::H264]);
-	let (name, _) = choose_source(&video, &mut decoders).await.unwrap();
-	assert_eq!(name, "avc");
-
-	// Hardware that decodes H.265 keeps the usual pick of the largest it can.
-	let (name, _) = choose_source(&video, &mut Decoders::assume(&[Codec::H264, Codec::H265]))
-		.await
-		.unwrap();
-	assert_eq!(name, "hevc");
+	let ten_bit = coded(
+		source(3840, 2160, None),
+		AV1 {
+			bit_depth: 10,
+			..AV1::default()
+		},
+	);
+	let hevc = ("hevc", self::hevc(1920, 1080));
+	let av1 = ("av1", self::av1(3840, 2160));
+	for (decodes, offered, expected) in [
+		(all, vec![low(), high(), ("remote", remote)], Some("high")),
+		(all, vec![av1.clone(), high()], Some("av1")),
+		(all, vec![("av1", ten_bit), high()], Some("high")),
+		(&[H264], vec![hevc.clone(), low(), av1.clone()], Some("low")),
+		(&[H264, H265], vec![hevc.clone(), low(), av1], Some("hevc")),
+		(all, vec![disabled(high()), low()], Some("low")),
+		(all, vec![disabled(high()), disabled(low())], Some("high")),
+		(all, vec![("video", unsized_source())], None),
+		(&[H264], vec![hevc.clone(), ("low", unsized_source())], None),
+		(&[H264], vec![hevc, low()], Some("low")),
+	] {
+		let offered = renditions(offered);
+		let chosen = choose_source(&offered, &mut Decoders::assume(decodes)).await;
+		match expected {
+			Some(name) => {
+				let (chosen, config) = chosen.unwrap();
+				assert_eq!((chosen.as_str(), &config), (name, &offered.renditions[name]));
+			}
+			None => assert!(matches!(chosen, Err(Error::NoSource)), "{chosen:?}"),
+		}
+	}
 }
 
 /// Nothing on offer decodes here: a refusal carrying why the largest
 /// rendition's decoder refused, rather than waiting on a complete catalog.
 #[tokio::test]
 async fn refuses_when_no_rendition_decodes() {
-	let mut video = Video::default();
-	video.insert("small", hevc(640, 360)).unwrap();
-	video.insert("large", hevc(1920, 1080)).unwrap();
+	let video = renditions([("small", hevc(640, 360)), ("large", hevc(1920, 1080))]);
 
 	let mut config = moq_video::decode::Config::new();
 	config.backend = moq_video::decode::Backend::Named("missing".to_string());
@@ -692,8 +514,7 @@ async fn refuses_when_no_rendition_decodes() {
 /// refusal still cached.
 #[tokio::test]
 async fn a_reopen_that_succeeds_is_the_source() {
-	let mut video = Video::default();
-	video.insert("avc", source(640, 360, None)).unwrap();
+	let video = renditions([("avc", source(640, 360, None))]);
 
 	// Cached as refused without opening, the shape of a probe that failed once.
 	let mut decoders = Decoders::assume(&[]);
@@ -703,88 +524,30 @@ async fn a_reopen_that_succeeds_is_the_source() {
 	assert!(decoders.probe(Codec::H264, &source(640, 360, None)).await);
 }
 
-/// A decodable rendition still waiting on its first keyframe will be usable,
-/// so an undecodable one that already knows its picture is no reason to refuse.
-/// A simulcast publisher fills in each rendition's geometry separately.
-#[tokio::test]
-async fn a_pending_decodable_rendition_defers_the_refusal() {
-	let mut pending = source(0, 0, None);
-	pending.coded_width = None;
-	pending.coded_height = None;
-
-	let mut video = Video::default();
-	video.insert("hevc", hevc(1920, 1080)).unwrap();
-	video.insert("avc", pending).unwrap();
-
-	let mut decoders = Decoders::assume(&[Codec::H264]);
-	assert!(matches!(
-		choose_source(&video, &mut decoders).await,
-		Err(Error::NoSource)
-	));
-
-	video.renditions.insert("avc".to_string(), source(640, 360, None));
-	let (name, _) = choose_source(&video, &mut decoders).await.unwrap();
-	assert_eq!(name, "avc");
-}
-
-/// The current source stays while it is still decodable, even when a taller
-/// rendition appears, and is replaced once its codec changes to one this host
-/// can't decode.
+/// The current source stays while it is still decodable, even when a taller rendition appears, and is
+/// replaced once its codec changes to one this host can't decode. A disabled one gives way to an
+/// enabled rendition, but stays put when every rendition is disabled, so its rungs inherit
+/// `enabled: false` instead of switching.
 #[tokio::test]
 async fn follow_keeps_a_valid_source() {
-	let mut video = Video::default();
-	video.insert("avc", source(640, 360, None)).unwrap();
+	let mut video = renditions([
+		("avc", source(640, 360, None)),
+		("tall", source(1920, 1080, None)),
+		("hevc", hevc(3840, 2160)),
+	]);
 	let mut decoders = Decoders::assume(&[Codec::H264]);
+	let mut follows = async |video: &Video| follow_source(video, "avc", &mut decoders).await.unwrap().0;
+	assert_eq!(follows(&video).await, "avc");
 
-	video.insert("tall", source(1920, 1080, None)).unwrap();
-	video.insert("hevc", hevc(3840, 2160)).unwrap();
-	let (name, _) = follow_source(&video, "avc", &mut decoders).await.unwrap();
-	assert_eq!(name, "avc");
+	for config in video.renditions.values_mut() {
+		config.enabled = false;
+	}
+	assert_eq!(follows(&video).await, "avc");
+	video.renditions.get_mut("tall").unwrap().enabled = true;
+	assert_eq!(follows(&video).await, "tall");
 
 	video.renditions.insert("avc".to_string(), hevc(640, 360));
-	let (name, _) = follow_source(&video, "avc", &mut decoders).await.unwrap();
-	assert_eq!(name, "tall");
-}
-
-/// A disabled rendition sends no frames, so an enabled one wins even when it ranks lower,
-/// and a disabled one is chosen only when nothing enabled is on offer.
-#[tokio::test]
-async fn chooses_an_enabled_source_first() {
-	let mut video = Video::default();
-	let mut high = source(1920, 1080, None);
-	high.enabled = false;
-	video.insert("high", high).unwrap();
-	video.insert("low", source(640, 360, None)).unwrap();
-
-	let (name, _) = choose_source(&video, &mut decodes_all()).await.unwrap();
-	assert_eq!(name, "low");
-
-	video.renditions.get_mut("low").unwrap().enabled = false;
-	let (name, config) = choose_source(&video, &mut decodes_all()).await.unwrap();
-	assert_eq!(name, "high");
-	assert!(!config.enabled);
-}
-
-/// A source that is disabled gives way to an enabled rendition, but stays put when every
-/// rendition is disabled, so its rungs inherit `enabled: false` instead of switching.
-#[tokio::test]
-async fn follow_leaves_a_disabled_source_only_for_an_enabled_one() {
-	let mut video = Video::default();
-	let mut low = source(640, 360, None);
-	low.enabled = false;
-	video.insert("low", low).unwrap();
-	let mut high = source(1920, 1080, None);
-	high.enabled = false;
-	video.insert("high", high).unwrap();
-	let mut decoders = decodes_all();
-
-	let (name, config) = follow_source(&video, "low", &mut decoders).await.unwrap();
-	assert_eq!(name, "low");
-	assert!(!config.enabled);
-
-	video.renditions.get_mut("high").unwrap().enabled = true;
-	let (name, _) = follow_source(&video, "low", &mut decoders).await.unwrap();
-	assert_eq!(name, "high");
+	assert_eq!(follows(&video).await, "tall");
 }
 
 /// Probing opens a real decoder, so each codec is opened once per transcoder
@@ -829,28 +592,19 @@ fn populate_passes_audio_through_untouched() {
 	assert_eq!(out.audio.renditions.len(), 1);
 }
 
+/// A derivative carries its child's clock and rotation, inventing neither for a child without one.
 #[test]
-fn populate_preserves_the_child_clock() {
-	let mut child = moq_mux::catalog::hang::Catalog::<()>::default();
-	child
-		.video
-		.insert("video", source(1920, 1080, Some(6_000_000)))
-		.unwrap();
-	let clock = hang::catalog::Clock::new(moq_net::Timestamp::from_micros(1_751_846_400_000_000).unwrap()).unwrap();
-	child.sync.clock = Some(clock);
-
-	let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
-	populate(&mut out, &child, &[], None).unwrap();
-	assert_eq!(out.sync.clock, Some(clock), "a derivative keeps the child's clock");
-}
-
-#[test]
-fn populate_mirrors_a_clockless_child() {
-	let child = moq_mux::catalog::hang::Catalog::<()>::default();
-	let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
-	out.sync.clock = Some(hang::catalog::Clock::new(moq_net::Timestamp::from_micros(1).unwrap()).unwrap());
-	populate(&mut out, &child, &[], None).unwrap();
-	assert_eq!(out.sync.clock, None, "no clock is invented for a child without one");
+fn populate_mirrors_the_childs_clock_and_rotation() {
+	let at = |micros| clock(moq_net::Timestamp::from_micros(micros).unwrap());
+	for (clock, rotation) in [(at(1_751_846_400_000_000), Some(90.0)), (None, None)] {
+		let mut child = moq_mux::catalog::hang::Catalog::<()>::default();
+		child.sync.clock = clock;
+		child.video.rotation = rotation;
+		let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
+		(out.sync.clock, out.video.rotation) = (at(1), Some(180.0));
+		populate(&mut out, &child, &[], None).unwrap();
+		assert_eq!((out.sync.clock, out.video.rotation), (clock, rotation));
+	}
 }
 
 /// A change keeps the source's stamp while it passes the last publish, compared in the catalog
@@ -884,7 +638,7 @@ fn derived_stamps_follow_the_source_without_rewinding() {
 /// The first snapshot's clock, or lack of one, is the one every later snapshot carries.
 #[test]
 fn anchor_holds_the_first_clock() {
-	let clock = |micros| Some(hang::catalog::Clock::new(moq_net::Timestamp::from_micros(micros).unwrap()).unwrap());
+	let clock = |micros| self::clock(moq_net::Timestamp::from_micros(micros).unwrap());
 	let pinned = |anchor: &mut Anchor, to| {
 		let mut snapshot = moq_mux::catalog::hang::Catalog::<()>::default();
 		snapshot.sync.clock = to;
@@ -900,17 +654,13 @@ fn anchor_holds_the_first_clock() {
 
 	// The same mapping in other units is left as the source wrote it.
 	let mut anchor = Anchor::default();
-	let millis = Some(hang::catalog::Clock::new(moq_net::Timestamp::from_millis(5).unwrap()).unwrap());
+	let millis = self::clock(moq_net::Timestamp::from_millis(5).unwrap());
 	assert_eq!(pinned(&mut anchor, clock(5_000)), clock(5_000));
 	assert_eq!(pinned(&mut anchor, millis), millis);
 	assert_eq!(pinned(&mut anchor, clock(5_001)), clock(5_000));
 	// 5,000.5 microseconds floors to the anchor's microsecond but is a different mapping.
-	let nanos = Some(
-		hang::catalog::Clock::new(
-			moq_net::Timestamp::new(5_000_500, moq_net::Timescale::new(1_000_000_000).unwrap()).unwrap(),
-		)
-		.unwrap(),
-	);
+	let nanos =
+		self::clock(moq_net::Timestamp::new(5_000_500, moq_net::Timescale::new(1_000_000_000).unwrap()).unwrap());
 	assert_eq!(pinned(&mut anchor, nanos), clock(5_000));
 
 	let mut anchor = Anchor::default();
@@ -999,13 +749,6 @@ async fn a_derivative_keeps_its_capture_clock() {
 	assert_eq!(frame.timestamp.as_millis().unwrap(), capture.now().as_millis().unwrap());
 }
 
-fn rung(short_side: u32, bps: u64, codec: Option<moq_video::encode::Codec>, max: Option<u32>) -> Rung {
-	let mut rung = Rung::new(short_side, Rate::from_bps(bps));
-	rung.codec = codec;
-	rung.max_framerate = max.map(|fps| moq_video::FrameRate::new(fps, 1).unwrap());
-	rung
-}
-
 /// One in how many source pictures a cadence keeps.
 fn divisor(cadence: Cadence) -> u32 {
 	match cadence {
@@ -1023,16 +766,15 @@ fn a_compatibility_rung_keeps_the_source_size_at_any_bitrate() {
 	let mut input = hevc(1920, 1080);
 	input.bitrate = Some(6_000_000);
 	input.framerate = Some(60.0);
-	let ladder = Ladder::new([
-		rung(1440, 12_000_000, Some(H264), None),
-		rung(1080, 8_000_000, Some(H264), None),
-		rung(720, 2_500_000, None, Some(30)),
-		rung(1080, 7_000_000, Some(H265), None),
-		rung(720, 3_000_000, Some(H265), None),
-	])
-	.unwrap();
-	let resolved = resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", &input).unwrap();
-	let rate = |fps| Some(moq_video::FrameRate::new(fps, 1).unwrap());
+	let ladder = self::ladder([
+		target(1440, 12_000_000, Some(H264), None),
+		target(1080, 8_000_000, Some(H264), None),
+		target(720, 2_500_000, None, Some(30)),
+		target(1080, 7_000_000, Some(H265), None),
+		target(720, 3_000_000, Some(H265), None),
+	]);
+	let resolved = fallbacks(&ladder, &input);
+	let rate = |fps| Some(self::fps(fps));
 	let shapes: Vec<_> = resolved
 		.iter()
 		.map(|rung| {
@@ -1058,12 +800,22 @@ fn a_compatibility_rung_keeps_the_source_size_at_any_bitrate() {
 	// at its size is the fallback.
 	let mut input = source(1920, 1080, Some(6_000_000));
 	input.framerate = Some(60.0);
-	let names: Vec<_> = resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", &input)
-		.unwrap()
-		.into_iter()
-		.map(|rung| rung.name)
-		.collect();
+	let names: Vec<_> = fallbacks(&ladder, &input).into_iter().map(|rung| rung.name).collect();
 	assert_eq!(names, ["video/720p", "video/720p-h265", "video/1080p-h265"]);
+}
+
+/// An AV1 rung is named after its codec, and one in the source's codec is no fallback.
+#[test]
+fn an_av1_source_ranks_its_own_codec_first() {
+	use moq_video::encode::Codec::{Av1, H265};
+	let ladder = self::ladder([
+		target(480, 1_000_000, Some(Av1), None),
+		target(480, 1_100_000, Some(H265), None),
+	]);
+	let mut input = source(1920, 1080, None);
+	input.codec = VideoCodec::AV1(AV1::default());
+	let resolved = fallbacks(&ladder, &input);
+	assert_eq!(named(&resolved), [("video/480p-av1", false), ("video/480p-h265", true)]);
 }
 
 /// The smallest whole divisor that brings the source within the cap, and the exact rate it
@@ -1102,14 +854,10 @@ fn a_capped_rate_divides_by_the_smallest_whole_number() {
 	assert_eq!(decimate(None, None), Some((None, Cadence::All)));
 	// A cap can't be honored at an unknown rate, so the rung waits for one.
 	assert_eq!(decimate(None, Some(rate(30, 1))), None);
-	let ladder = Ladder::new([rung(120, 100_000, None, Some(30))]).unwrap();
+	let ladder = self::ladder([target(120, 100_000, None, Some(30))]);
 	let mut input = source(320, 240, None);
 	input.framerate = None;
-	assert!(
-		resolve_rungs(&ladder, Deinterlace::Auto, "video", &input)
-			.unwrap()
-			.is_empty()
-	);
+	assert!(resolve(&ladder, &input).is_empty());
 }
 
 /// An explicit codec other than the source's opts its whole codec group, implicit H.264 rungs
@@ -1121,24 +869,12 @@ fn fallback_rungs_share_one_tier_below_the_source() {
 	let mut input = hevc(1920, 1080);
 	input.bitrate = Some(6_000_000);
 	input.framerate = Some(60.0);
-	let ladder = Ladder::new([
-		rung(1080, 8_000_000, Some(H264), None),
-		rung(720, 2_500_000, None, Some(30)),
-		rung(720, 3_000_000, Some(H265), None),
-	])
-	.unwrap();
-	let publish = |input: &VideoConfig| -> Vec<Published> {
-		resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", input)
-			.unwrap()
-			.into_iter()
-			.map(|rung| Published {
-				entry: source(rung.size.width, rung.size.height, Some(rung.bitrate.as_bps())),
-				rung,
-				anchor: Default::default(),
-			})
-			.collect()
-	};
-	let mut published = publish(&input);
+	let ladder = self::ladder([
+		target(1080, 8_000_000, Some(H264), None),
+		target(720, 2_500_000, None, Some(30)),
+		target(720, 3_000_000, Some(H265), None),
+	]);
+	let mut published = publish(fallbacks(&ladder, &input));
 	let codecs: Vec<_> = published
 		.iter()
 		.map(|rung| (rung.rung.codec, rung.rung.fallback))
@@ -1152,11 +888,9 @@ fn fallback_rungs_share_one_tier_below_the_source() {
 	}
 
 	// From an AV1 source, which no rung encodes, every explicitly named codec is a fallback.
-	let mut av1 = VideoConfig::new(hang::catalog::AV1::default());
-	av1.coded_width = Some(1920);
-	av1.coded_height = Some(1080);
+	let mut av1 = self::av1(1920, 1080);
 	av1.framerate = Some(60.0);
-	let mut published = publish(&av1);
+	let mut published = publish(fallbacks(&ladder, &av1));
 	inherit(&mut published, &av1);
 	assert_eq!(published.len(), 3);
 	assert!(published.iter().all(|rung| rung.entry.preference == -1));
@@ -1167,29 +901,16 @@ fn fallback_rungs_share_one_tier_below_the_source() {
 /// source's codec a fallback.
 #[test]
 fn an_implicit_ladder_is_never_a_fallback() {
-	let ladder = Ladder::new([rung(720, 2_500_000, None, None), rung(1080, 8_000_000, None, None)]).unwrap();
+	let ladder = self::ladder([target(720, 2_500_000, None, None), target(1080, 8_000_000, None, None)]);
 	let mut h265 = hevc(1920, 1080);
 	h265.bitrate = Some(6_000_000);
-	let mut av1 = VideoConfig::new(hang::catalog::AV1::default());
-	av1.coded_width = Some(1920);
-	av1.coded_height = Some(1080);
+	let mut av1 = self::av1(1920, 1080);
 	av1.bitrate = Some(6_000_000);
 	for input in [h265, av1] {
-		let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
-		let shapes: Vec<_> = resolved
-			.iter()
-			.map(|rung| (rung.name.as_str(), rung.fallback))
-			.collect();
+		let resolved = resolve(&ladder, &input);
 		// 1080p costs more than the source, so it is dropped as it always was.
-		assert_eq!(shapes, [("video/720p", false)], "{}", input.codec);
-		let mut published: Vec<_> = resolved
-			.into_iter()
-			.map(|rung| Published {
-				entry: source(1280, 720, Some(2_500_000)),
-				rung,
-				anchor: Default::default(),
-			})
-			.collect();
+		assert_eq!(named(&resolved), [("video/720p", false)], "{}", input.codec);
+		let mut published = publish(resolved);
 		let mut input = input;
 		input.preference = 2;
 		inherit(&mut published, &input);
@@ -1197,33 +918,23 @@ fn an_implicit_ladder_is_never_a_fallback() {
 	}
 
 	// Naming a codec does not enable fallback policy or exempt the rung from filtering.
-	let ladder = Ladder::new([
-		rung(720, 2_500_000, None, None),
-		rung(1080, 8_000_000, Some(moq_video::encode::Codec::H264), None),
-	])
-	.unwrap();
+	let ladder = self::ladder([
+		target(720, 2_500_000, None, None),
+		target(1080, 8_000_000, Some(moq_video::encode::Codec::H264), None),
+	]);
 	let mut input = hevc(1920, 1080);
 	input.bitrate = Some(6_000_000);
-	let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
-	let shapes: Vec<_> = resolved
-		.iter()
-		.map(|rung| (rung.name.as_str(), rung.fallback))
-		.collect();
-	assert_eq!(shapes, [("video/720p", false)]);
+	let resolved = resolve(&ladder, &input);
+	assert_eq!(named(&resolved), [("video/720p", false)]);
 
 	// The explicit policy enables fallback behavior when requested.
-	let ladder = Ladder::new([
-		rung(720, 2_500_000, Some(moq_video::encode::Codec::H265), Some(30)),
-		rung(1080, 8_000_000, None, None),
-	])
-	.unwrap();
+	let ladder = self::ladder([
+		target(720, 2_500_000, Some(moq_video::encode::Codec::H265), Some(30)),
+		target(1080, 8_000_000, None, None),
+	]);
 	input.framerate = Some(60.0);
-	let resolved = resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", &input).unwrap();
-	let shapes: Vec<_> = resolved
-		.iter()
-		.map(|rung| (rung.name.as_str(), rung.fallback))
-		.collect();
-	assert_eq!(shapes, [("video/720p-h265", false), ("video/1080p", true)]);
+	let resolved = fallbacks(&ladder, &input);
+	assert_eq!(named(&resolved), [("video/720p-h265", false), ("video/1080p", true)]);
 
 	let mut catalog = Video::default();
 	catalog.insert("video", input).unwrap();
@@ -1236,43 +947,6 @@ fn an_implicit_ladder_is_never_a_fallback() {
 	assert_eq!(plan.rungs.len(), 2);
 	assert_eq!(plan.rungs[1].short_side, 1080);
 	assert_eq!(plan.rungs[1].codec, moq_video::encode::Codec::H264);
-}
-
-/// Two rungs alike but for their codec are different renditions: neither carries the other's
-/// name or probed entry, which holds the codec string.
-#[test]
-fn rungs_in_two_codecs_never_share_a_shape() {
-	use moq_video::encode::Codec::{H264, H265};
-	let ladder = Ladder::new([
-		rung(720, 2_500_000, Some(H264), Some(30)),
-		rung(720, 2_500_000, Some(H265), Some(30)),
-	])
-	.unwrap();
-	let mut input = hevc(1920, 1080);
-	input.framerate = Some(60.0);
-	let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
-	let [h264, h265] = resolved.as_slice() else {
-		panic!("expected both rungs, got {resolved:?}")
-	};
-	assert_eq!((h264.codec, h265.codec), (H264, H265));
-	assert_eq!((h264.size, h264.framerate), (h265.size, h265.framerate));
-	assert!(!h264.same_shape(h265));
-	let mut names = Names::default();
-	assert_ne!(names.mint(h264, &BTreeSet::new()), names.mint(h265, &BTreeSet::new()));
-}
-
-/// Zero is hang's unknown rate: a capped rung waits for a real one while the rest publish.
-#[test]
-fn a_zero_rate_withdraws_only_the_capped_rungs() {
-	let ladder = Ladder::new([rung(120, 100_000, None, Some(30)), rung(180, 200_000, None, None)]).unwrap();
-	let mut input = source(320, 240, None);
-	input.framerate = Some(0.0);
-	let resolved = resolve_rungs(&ladder, Deinterlace::Auto, "video", &input).unwrap();
-	let shapes: Vec<_> = resolved
-		.iter()
-		.map(|rung| (rung.name.as_str(), rung.framerate, rung.cadence))
-		.collect();
-	assert_eq!(shapes, [("video/180p", None, Cadence::All)]);
 }
 
 /// The source keeps its IDs: a rung only a newer snapshot collides with, before the ladder
@@ -1289,24 +963,7 @@ fn a_rung_never_hides_a_source_rendition() {
 	remote.broadcast = Some(Relative::new("../other.hang").unwrap());
 	child.video.insert("video/180p", remote).unwrap();
 
-	let rung = |short_side: u32, width| Resolved {
-		name: format!("video/{short_side}p"),
-		short_side,
-		size: Size::new(width, short_side),
-		bitrate: Rate::from_bps(1_000_000),
-		codec: moq_video::encode::Codec::H264,
-		framerate: None,
-		cadence: Cadence::All,
-		fallback: true,
-	};
-	let published = [720, 360, 180].map(|short_side| {
-		let rung = rung(short_side, short_side * 16 / 9);
-		Published {
-			entry: source(rung.size.width, rung.size.height, Some(1_000_000)),
-			rung,
-			anchor: Default::default(),
-		}
-	});
+	let published = publish([720, 360, 180].map(resolved));
 
 	let rel = Relative::new(".").unwrap();
 	let mut out = moq_mux::catalog::hang::Catalog::<()>::default();
@@ -1332,19 +989,14 @@ fn a_rung_never_hides_a_source_rendition() {
 /// exactly, to within a microsecond of timestamp precision.
 #[test]
 fn a_cap_short_groups_rule_out_leaves_the_rung_out() {
-	let rate = |fps| moq_video::FrameRate::new(fps, 1).unwrap();
+	let rate = self::fps;
 	let capped = |fps, divisor| Resolved {
-		name: "video/120p".to_string(),
-		short_side: 120,
-		size: Size::new(160, 120),
-		bitrate: Rate::from_bps(100_000),
-		codec: moq_video::encode::Codec::H264,
 		framerate: Some(moq_video::FrameRate::new(fps, divisor).unwrap()),
 		cadence: Cadence::Divided {
 			source: rate(fps),
 			divisor: std::num::NonZeroU32::new(divisor).unwrap(),
 		},
-		fallback: false,
+		..resolved(120)
 	};
 	let uncapped = Resolved {
 		cadence: Cadence::All,

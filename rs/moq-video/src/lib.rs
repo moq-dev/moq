@@ -22,9 +22,9 @@
 //!   `capture` feature, which costs the build host nothing on any platform.
 //! - [`encode`] encodes frames with a native backend and publishes them through
 //!   the matching `moq_mux::codec` importer, which handles catalog registration
-//!   and framing. The codec is chosen via [`encode::Codec`]: H.264 (openh264 /
-//!   VideoToolbox / Media Foundation / NVENC / VAAPI / V4L2) or H.265
-//!   (VideoToolbox / Media Foundation / NVENC). Entry points:
+//!   and framing. The codec is chosen via [`encode::Codec`]: H.264 (VideoToolbox /
+//!   Media Foundation / NVENC / VAAPI / V4L2, plus opt-in openh264 or kodecs-h264)
+//!   or H.265 (VideoToolbox / Media Foundation / NVENC). Entry points:
 //!   - `encode::publish_capture` captures a webcam and publishes it (turnkey),
 //!     returning a `Publication` handle and the `Driver` that runs it.
 //!     The track and catalog are advertised up front (the camera opens at
@@ -37,14 +37,15 @@
 //!     following the connection's bandwidth grant between frames when
 //!     `encode::Options::bandwidth` carries the connection's allocator (the
 //!     default holds the configured bitrate). While nobody subscribes, a
-//!     rendition with no `encode::Options::lower` drops writes and closes its
-//!     encoder. The next viewer starts a fresh group on a keyframe.
+//!     rendition drops writes and closes its encoder, unless
+//!     `encode::Options::retain` keeps its recent past for late viewers. The
+//!     next viewer starts a fresh group on a keyframe.
 //!   - [`encode::Encoder`] encodes without publishing, and
 //!     [`encode::Publisher`] publishes frames you encoded yourself.
 //! - [`decode`] subscribes to an H.264, H.265, or AV1 track and decodes it to
 //!   raw frames with a native backend (VideoToolbox on macOS and iOS, Media Foundation /
 //!   DXVA on Windows, NVDEC, VAAPI, or an ARM SoC's V4L2 M2M decoder on Linux,
-//!   with the opt-in `openh264` feature providing software H.264 fallback).
+//!   with software H.264 fallback, faster with the opt-in `openh264` feature).
 //!   [`decode::Consumer`] is the mirror of `moq_audio::decode::Consumer`. An
 //!   [`decode::Config::output`] picks native surfaces (the default: an NVDEC
 //!   frame stays in CUDA memory and feeds [`encode::Encoder::encode`]
@@ -56,6 +57,9 @@
 //! - [`convert`] downloads readback-capable [`Surface`]s to owned, tightly packed
 //!   RGBA pixels for CPU image and UI toolkits, honoring native color metadata.
 //!   Vulkan/CUDA surfaces deliberately expose no CPU pixel fallback.
+//! - `gpu` reports one Linux GPU's codec sessions, memory, engine load, and health
+//!   the same way on NVIDIA, AMD, and Intel, for deciding whether another encode
+//!   or decode fits.
 //! - `render` draws a [`Frame`] on the GPU and hands back a `wgpu` texture to
 //!   present, importing a GPU frame's surface directly where the platform
 //!   allows and uploading I420 otherwise. Behind the opt-in `render` feature,
@@ -81,12 +85,22 @@
 //! explicitly GPU-only `Surface::Vulkan`, so matching stays portable but a
 //! CPU-only consumer can receive [`Error::Unsupported`].
 
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+
 #[cfg(feature = "capture")]
 pub mod capture;
 pub mod color;
 pub mod convert;
 pub mod decode;
 pub mod encode;
+#[cfg(gpu)]
+pub mod gpu;
 #[cfg(feature = "render")]
 pub mod render;
 pub mod resize;
@@ -97,6 +111,9 @@ mod device;
 mod error;
 pub mod frame;
 mod frame_rate;
+// Built for host tests too, so the merge gate runs them.
+#[cfg(any(test, all(target_os = "android", feature = "mediacodec")))]
+mod mediacodec;
 mod output;
 mod size;
 mod worker;
@@ -106,9 +123,6 @@ mod mf;
 
 #[cfg(apple)]
 mod vt;
-
-#[cfg(all(target_os = "linux", feature = "v4l2"))]
-mod v4l2;
 
 pub use color::Color;
 pub use deinterlace::Deinterlace;

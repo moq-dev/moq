@@ -1,7 +1,15 @@
 #![warn(missing_docs)]
 #![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+#![cfg_attr(not(test), warn(clippy::panic))]
+#![cfg_attr(
 	not(feature = "async"),
-	allow(
+	expect(
 		rustdoc::broken_intra_doc_links,
 		reason = "the docs link the async-only functions, which a poll-only build leaves out"
 	)
@@ -41,6 +49,10 @@
 //! The `poll_*` methods are always available. Enable the `async` feature for their generated
 //! async wrappers and the async constructors with no poll of their own; it is off by default.
 
+// The support `tests/` shares with the private tests names this crate as they do.
+#[cfg(test)]
+extern crate self as moq_mux;
+
 #[cfg(any(test, feature = "_fuzz"))]
 mod allocation;
 pub mod catalog;
@@ -65,15 +77,18 @@ mod source;
 mod start;
 mod stats;
 pub mod sync;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 
 pub use clock::Clock;
 pub use error::*;
-pub use ingest::Ingest;
+pub use ingest::{Ingest, Stop};
 pub use linger::Linger;
 pub use pace::Pacer;
 pub use source::{Binding, Source};
 
-/// The track opener a [`Binding`] hands out, awaited through [`kio::Pending`].
+/// What a [`Binding`] hands out: its status, and the track opener awaited through [`kio::Pending`].
 pub mod binding {
-	pub use crate::source::Open;
+	pub use crate::source::{Open, Status};
 }

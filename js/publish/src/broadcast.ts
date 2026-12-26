@@ -6,10 +6,10 @@ import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
-import { Order } from "./order.ts";
-import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
+import { end, type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
+import { thumbnail } from "./video/thumbnail.ts";
 
 // The refresh video tracks advertise: a joiner forces a keyframe once a group's deltas outweigh
 // twice its keyframe. Matches moq-video's capture `REFRESH`; see it for the measurements.
@@ -95,8 +95,13 @@ export type BroadcastInput = {
 	 * reference is: from `room/live`, `viewers` is `room/viewers`. Sets the catalog's `echo` section,
 	 * which solicits it; undefined (the default) solicits none. A path that walks above the root from
 	 * the broadcast name is left out of the catalog with a warning, since every viewer would refuse it.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH`.
 	 */
 	echoPath: Getter<Moq.Path.Relative | undefined>;
+
+	/** Offer JPEG stills on demand from the first enabled video encoder. Defaults to true. */
+	thumbnail?: Getter<boolean>;
 
 	/** Which renditions wait for a subscriber before encoding. Defaults to `"retain"`. */
 	onDemand: Getter<OnDemand>;
@@ -195,12 +200,6 @@ export class Broadcast {
 	/** The network broadcast, the group length it declared, and the registered renditions, read-only. */
 	readonly out: Readonlys<BroadcastOutput> = this.#out;
 
-	/**
-	 * @internal The highest timestamp each rendition has written, which each encoder measures its
-	 * catalog `delay` against. Per broadcast, so a swapped one starts fresh.
-	 */
-	readonly order = new Order();
-
 	// The writable signals backing each Rendition's read-only `track` and `slot`, keyed by name.
 	// A static network track is exposed here while it is open. On-demand gates non-audio tracks
 	// on a subscriber; audio keeps its handle so it can buffer PCM across demand changes.
@@ -215,6 +214,7 @@ export class Broadcast {
 
 	// Each catalog ID in the latest catalog fold, which seeds a new network broadcast's publication.
 	#listed = new Map<string, Listing>();
+	readonly #thumbnailNames = new Set<string>();
 
 	readonly #started = now();
 	#signals = new Effect();
@@ -233,12 +233,43 @@ export class Broadcast {
 			probe: getter(props?.probe),
 			sample: getter(props?.sample),
 			echoPath: getter(props?.echoPath),
+			thumbnail: getter(props?.thumbnail ?? true),
 			onDemand: getter(props?.onDemand ?? "retain"),
 		};
 
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runEcho.bind(this));
 		this.#signals.run(this.#run.bind(this));
+
+		const device = this.#signals.computed((effect) => {
+			if (this.in.thumbnail && !effect.get(this.in.thumbnail)) return;
+			for (const rendition of effect.get(this.#renditions).values()) {
+				const capture = rendition.capture && effect.get(rendition.capture);
+				if (capture) return capture;
+			}
+			return undefined;
+		});
+		let revision = 0;
+		this.#signals.run((effect) => {
+			const active = effect.get(this.out.active);
+			const capture = effect.get(device);
+			if (!active || !capture) return;
+			const taken = this.#reserved();
+			let name: string;
+			do {
+				name = `thumbnail/${++revision}`;
+			} while (taken.has(name) || this.#thumbnailNames.has(name));
+			this.#thumbnailNames.add(name);
+			thumbnail(
+				effect,
+				active,
+				this.catalog,
+				capture,
+				effect.get(this.in.rotation),
+				effect.get(this.in.flip),
+				name,
+			);
+		});
 	}
 
 	/**
@@ -262,7 +293,8 @@ export class Broadcast {
 	 *
 	 * Set the returned rendition's `config` to a {@link Catalog.TextConfig}, then write one cue per
 	 * group into its `track` with `Hang.Container.Legacy.Producer` (each cue is a keyframe, so it opens
-	 * its own group). See the module docs for the cue framing. Stamp cues with `MediaClock.now()` in
+	 * its own group). See the module docs for the cue framing. Call the producer's `cut` with the last
+	 * cue's end before closing the broadcast, which resets a group still open. Stamp cues with `MediaClock.now()` in
 	 * microseconds, the broadcast clock the catalog advertises.
 	 */
 	text(name: string): Rendition<Catalog.TextConfig> {
@@ -273,7 +305,9 @@ export class Broadcast {
 		if (this.#renditions.peek().has(name)) {
 			throw new Error(`rendition already registered: ${name}`);
 		}
-		this.#publication.peek()?.check(name, kind);
+		const publication = this.#publication.peek();
+		publication?.check(name, kind);
+		publication?.take(name);
 
 		const handle = {
 			track: new Signal<Moq.Track.Producer | undefined>(undefined),
@@ -293,7 +327,7 @@ export class Broadcast {
 		const handle = this.#handles.get(name);
 		if (handle) {
 			// The network track stays with the broadcast, so registering the name again continues it.
-			handle.slot.peek()?.discard();
+			this.#publication.peek()?.leave(name);
 			handle.track.set(undefined);
 			handle.slot.set(undefined);
 			this.#handles.delete(name);
@@ -600,9 +634,11 @@ export class Broadcast {
 				if (entry.track && cause) entry.track.close();
 				if (entry.track && entry.track.name !== entry.name) {
 					// The catalog moved this rendition to a new name for new media. End the old track
-					// cleanly on its last identity, so its subscribers follow the catalog.
-					entry.track.finish();
-					entry.track.close();
+					// cleanly on its last identity, so its subscribers follow the catalog. A producer
+					// still encoding it for them ends it instead.
+					if (entry.track !== entry.slot.outgoing) {
+						void end(entry.track, entry.slot.drain?.(entry.track));
+					}
 					entry.track = undefined;
 				} else if (entry.track && entry.track.closed.peek() !== undefined) {
 					// A failure leaves this rendition down until it clears. It then recovers under a fresh

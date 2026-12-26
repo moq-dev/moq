@@ -30,7 +30,8 @@ struct Queue<E> {
 /// GOAWAY's handover, a probe of the preferred transport, or the next address of a walk, so none
 /// presents tokens signed for another. The wait counts against the dial's own deadline.
 ///
-/// Until a session is established, the policy fails fast as with fixed tokens. After that,
+/// Until a session is established, the policy fails fast as with fixed tokens, unless the peer
+/// is [busy](crate::Error::busy). After that,
 /// answering is how it retries: it backs off and asks again, with the reason on
 /// [`Dial::failure`], until a dial is [failed](Dial::fail). To retry a first connect that
 /// failed, attach a fresh queue (with a fresh signer) to a new policy: the failed one keeps

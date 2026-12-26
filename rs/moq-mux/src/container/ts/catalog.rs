@@ -138,8 +138,9 @@ pub struct Mpegts {
 	/// The rate the PCR clock paces the whole multiplex at, in bits per second:
 	/// every PID plus PSI plus null stuffing, measured between PCRs on import. Not a
 	/// sum of elementary streams; each rendition's `bitrate` keeps its codec meaning.
-	/// Present only while the source is constant-rate, so a VBR or file-paced input
-	/// leaves it absent. An export of the full multiplex uses it to size its padding.
+	/// Absent until import has measured the source, and zero once measured as variable-rate,
+	/// as a VBR or file-paced input is. An export of the full multiplex uses it to size its
+	/// padding.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mux_rate: Option<u64>,
 
@@ -258,6 +259,14 @@ impl Mpegts {
 				.values()
 				.flat_map(BTreeMap::values)
 				.any(|entry| !entry.track.is_empty())
+	}
+
+	/// The entry describing elementary stream `id`: a media rendition's is under the track it
+	/// resolves to, an undecoded stream's under its own name.
+	pub(super) fn recorded<E>(&self, catalog: &hang::Catalog<E>, id: &str) -> Option<&Track> {
+		let video = catalog.video.renditions.get(id).map(|config| config.track(id));
+		let audio = || catalog.audio.renditions.get(id).map(|config| config.track(id));
+		self.tracks.get(video.or_else(audio).unwrap_or(id))
 	}
 
 	/// Whether `tracks` or `si` names `track`.

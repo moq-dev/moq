@@ -7,10 +7,33 @@ import type { Broadcast } from "./broadcast.ts";
 import type { Origin, Sync } from "./sync.ts";
 
 /**
- * Open a media subscription at a fixed time or join live at its min delay. Once a seek
- * delivers its first group, keep that placement and apply live expiry there.
- * Updates keep a live join's lag and retune its max, priority, and order where supported.
- * Changing the lag would place the join anew and skip media buffered behind it.
+ * How long the subscription of a reader at `delay` keeps a group: `join` reaches its min delay and the
+ * headroom to fetch it, `caught` is that or its max until it catches up with the join, and `settled`
+ * is its max alone. Zero stays zero, the latest group, since a player at the live edge buffers nothing.
+ */
+function budgets(delay: Container.Delay, warmup: Duration): Record<"join" | "caught" | "settled", Duration | null> {
+	const settled = delay.max === null ? null : (delay.max ?? Duration.ZERO).add(warmup);
+	if ((delay.min ?? null) === null) return { join: settled, caught: settled, settled };
+	const stated = delay.min ?? Duration.ZERO;
+	const min = delay.max === null ? stated : stated.min(delay.max ?? Duration.ZERO);
+	const join = (min.isZero() ? min : min.add(Container.HEADROOM)).add(warmup);
+	return { join, caught: settled === null ? null : settled.max(join), settled };
+}
+
+/** Whether `max` keeps a group longer than `held`, `null` being no limit. */
+function widens(max: Duration | null, held: Duration | null): boolean {
+	return held !== null && (max === null || max.gt(held));
+}
+
+/**
+ * Open a media subscription at a fixed time, or live within reach of its min delay. The delay is the
+ * reader's own: the subscription asks for no min, and keeps groups the headroom longer than the
+ * reader does until it catches up with the join, since the group it starts on is already that old as
+ * it is asked for.
+ *
+ * Once `place` names the group the reader started on, a seek and a max raised past the one asked are
+ * placed there, so live expiry applies without the subscription reaching back for groups the reader passed.
+ * Updates otherwise keep a join where it started and retune its max, priority, and order.
  *
  * @internal
  */
@@ -19,33 +42,63 @@ export function subscribeMedia(
 	props: {
 		broadcast: Moq.Broadcast.Consumer;
 		track: string;
-		/** The group containing this time in the track's timescale, when known. */
-		seek?: { time: bigint; group: Getter<bigint | undefined> };
+		/** Start at the group containing this time in the track's timescale rather than live. */
+		seek?: bigint;
+		/** Where the reader stands: see {@link Container.Consumer.place}. */
+		place?: Getter<Container.Place | undefined>;
 		priority: GetterInit<number>;
 		delay: Getter<Container.Delay>;
+		/** How much further back than its delay the reader starts and reads. */
+		warmup?: GetterInit<Duration>;
 		/** The group order to ask for, the publisher's default (newest first) when omitted. */
 		order?: GetterInit<Moq.Track.Order>;
 	},
 ): Moq.Track.Subscriber | undefined {
 	if (effect.get(props.broadcast.closed) !== undefined) return;
+	const { seek } = props;
 	const priority = getter(props.priority);
+	const warmup = getter(props.warmup ?? Duration.ZERO);
 	const order = props.order === undefined ? undefined : getter(props.order);
-	const initial = { priority: priority.peek(), order: order?.peek(), start: props.seek?.time };
+	// A join placed at a group stays there: taking it back would resolve it anew.
+	let held: bigint | undefined;
+	// The max the subscription carries, once it is asked.
+	let carried: Duration | null | undefined;
+	const asked = (
+		place: Container.Place | undefined,
+		delay: Container.Delay,
+		warmup: Duration,
+		range: Moq.Track.Range,
+	): { delay: Container.Delay; subscription: Moq.Track.Subscription } => {
+		const { join, caught, settled } = budgets(delay, warmup);
+		const max = !place ? join : place.settled ? settled : caught;
+		if (place && (seek !== undefined || widens(max, carried === undefined ? join : carried))) held ??= place.group;
+		carried = max;
+		// A time start has no expiry, so it stays one only until its group is known.
+		const start = held === undefined ? seek : undefined;
+		return {
+			delay: { max },
+			subscription: {
+				ranges: [{ ...range, start }],
+				placed: held === undefined ? undefined : new Map([[0, held]]),
+			},
+		};
+	};
+	const initial = asked(props.place?.peek(), props.delay.peek(), warmup.peek(), {
+		priority: priority.peek(),
+		order: order?.peek(),
+	});
 	const subscriber = props.broadcast
 		.track(props.track)
-		.subscribe(Container.subscription(props.delay.peek(), { ranges: [initial] }));
+		.subscribe(Container.subscription(initial.delay, initial.subscription));
 	effect.cleanup(() => subscriber.close());
 	effect.run((inner) => {
-		// A time start has no expiry. Once resolved, name its group as an already placed
-		// live join so even a zero max can shed stale groups without seeking again.
-		const group = props.seek && inner.get(props.seek.group);
-		const start = group === undefined ? props.seek?.time : undefined;
-		const asked: Moq.Track.Subscription = {
-			ranges: [{ priority: inner.get(priority), order: order && inner.get(order), start }],
-			placed: group === undefined ? undefined : new Map([[0, group]]),
-		};
-		const delay = inner.get(props.delay);
-		subscriber.update(Container.update(delay, subscriber.subscription.peek() ?? {}, asked));
+		const { delay, subscription } = asked(
+			props.place && inner.get(props.place),
+			inner.get(props.delay),
+			inner.get(warmup),
+			{ priority: inner.get(priority), order: order && inner.get(order) },
+		);
+		subscriber.update(Container.update(delay, subscriber.subscription.peek() ?? {}, subscription));
 	});
 
 	return subscriber;
@@ -57,16 +110,25 @@ export function ticksAt(at: Duration, timescale: Time.Timescale): bigint {
 }
 
 /**
- * Whether DVR media still waits for a selection made from the catalog read at the sync's origin, so a
- * seek never subscribes a track, or a track's config, named by the catalog it left. The selection
- * carries the origin of the catalog it came from, which signals compare by value, so unrelated catalog
- * edits never rerun media. Media holds its picture meanwhile.
+ * Whether media still waits for a selection made from `broadcast`'s own catalog, in DVR the one read at
+ * the sync's origin, so a seek or a switch of broadcast never subscribes a track, or a track's config,
+ * named by the catalog it left. The selection carries the broadcast and origin of the catalog it came
+ * from, which signals compare by value, so unrelated catalog edits never rerun media. Media holds its
+ * picture meanwhile.
  * @internal
  */
-export function resolving(effect: Effect, sync: Sync, broadcast: Broadcast, selected: Getter<Origin | undefined>) {
-	if (effect.get(sync.mode) !== "dvr" || effect.get(broadcast.in.sync) !== sync) return false;
+export function resolving(
+	effect: Effect,
+	sync: Sync,
+	broadcast: Broadcast,
+	from: Getter<Broadcast | undefined>,
+	origin: Getter<Origin | undefined>,
+): boolean {
 	if (!effect.get(broadcast.out.active)) return false;
-	return effect.get(selected)?.id !== effect.get(sync.origin).id;
+	if (effect.get(broadcast.in.sync) !== sync) return false;
+	if (effect.get(from) !== broadcast) return true;
+	if (effect.get(sync.mode) !== "dvr") return false;
+	return effect.get(origin)?.id !== effect.get(sync.origin).id;
 }
 
 /**
@@ -198,7 +260,7 @@ export async function nextMedia(consumer: Container.Consumer, signal: AbortSigna
 		if (read || signal.aborted) return read;
 		return { kind: "finish" };
 	} catch (err) {
-		if (!(err instanceof NetError.Stream)) throw err;
+		if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
 		// The subscription is over, even when other tracks on the session are still live.
 		console.debug("media subscription ended", err);
 		return undefined;

@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Run `just rs check|check-test|lint|fix|test` on the crates a diff touches,
 # plus their dependents. `platform` is the Windows and macOS compile on those
-# hosts, and `cross` lints for both from any host.
+# hosts, `cross` lints for both from any host, and `send-depth` proves the
+# selected crates that sh/rs/send-depth.sh covers.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
-# workspace, as is a change to anything every crate is built or tested by. A
+# workspace, as is a change to anything every crate is built or tested by, such
+# as rs/justfile but not rs/manual.just, whose recipes the gate never runs. A
 # root Cargo.toml or Cargo.lock change selects the crates it reaches when
 # CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -21,12 +23,16 @@ cd "$(git rev-parse --show-toplevel)"
 
 # Print `ALL`, nothing (no crate affected), or cargo package ids.
 select_packages() {
-    # The flake pins the cross toolchain and zig.
-    if [[ "$action" == cross && -f "$list" ]] && grep -qE '^flake\.(nix|lock)$' "$list"; then
+    # The flake pins the cross toolchain, zig, and send-depth's nightly.
+    if [[ "$action" =~ ^(cross|send-depth)$ && -f "$list" ]] && grep -qE '^flake\.(nix|lock)$' "$list"; then
         echo ALL
         return
     fi
-    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
+    if [[ "$action" == send-depth && -f "$list" ]] && grep -qx 'sh/rs/send-depth\.sh' "$list"; then
+        echo ALL
+        return
+    fi
+    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|\.rustfmt\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
         echo ALL
         return
     fi
@@ -63,11 +69,14 @@ select_packages() {
     # targets, which no other crate can depend on, so a change there selects
     # that crate alone rather than every dependent, unless its library reads
     # the file (sh/rs/reads.sh lists those reads too).
+    # Its proofs (`verify*/`) and top-level Markdown build nothing, so they select
+    # it only through a read, such as kio's README in its docs. Rust sources and
+    # manifests among them still count as the library's.
     # A crate that reads a file outside itself, such as a fixture, a script its
     # tests run, or another crate's bench module, is a seed when that file
     # changes, or only a target change when the reading source is one of its
-    # targets. sh/rs/reads.sh lists the reads as globs, made regexes here. A
-    # read is followed through the files it reads: a change to a module that an
+    # targets or a `test`/`tests` module, always `cfg(test)`, in its library.
+    # sh/rs/reads.sh lists the reads as globs, made regexes here. A read is followed through the files it reads: a change to a module that an
     # included module includes in turn reaches the crate at the top.
     readers=$(bash sh/rs/reads.sh | jq --binary -nrR --rawfile list "$list" '
         def escape: gsub("(?<c>[.+?^$()\\[\\]{}|\\\\])"; "\\\(.c)");
@@ -81,7 +90,8 @@ select_packages() {
         | "\(.crate) \(.file)"')
     # Each changed path, and each source reading one, belongs to the crate whose
     # directory is its deepest prefix, so a nested crate such as kio-macros (at
-    # rs/kio/macros) owns its own files. Prints `<crate> target|library`.
+    # rs/kio/macros) owns its own files. Prints `<crate> target|library`, or
+    # nothing for a proof or doc.
     local owned
     owned=$(jq --binary -r --rawfile list "$list" --arg readers "$readers" '
         (.workspace_root | sub("/?$"; "/")) as $root
@@ -89,23 +99,28 @@ select_packages() {
         | sort_by(-(.dir | length)) as $crates
         | ($readers | split("\n") | map(select(. != "") | split(" ")
             | select(.[0] + "/" as $dir | any($crates[]; .dir == $dir)) | .[1])) as $sources
-        | ($list | split("\n") | map(select(. != "")) + $sources)[]
-        | . as $path
+        | ($list | split("\n") | map(select(. != "") | {path: ., reads: false})) + ($sources | map({path: ., reads: true}))
+        | .[]
+        | . as {$path, $reads}
         | first($crates[] | select(.dir as $dir | $path | startswith($dir))) // empty
-        | "\(.name) \(if .dir as $dir | $path | ltrimstr($dir) | test("^(benches|tests|examples)/") then "target" else "library" end)"' <<<"$metadata")
+        | .name as $name
+        | .dir as $dir
+        | ($path | ltrimstr($dir))
+        | if test("^(benches|tests|examples)/")
+             or (test("^src/(.*/)?(tests?|[^/]+_tests?)(/|\\.rs$)") and (test("^src/sim_test\\.rs$") | not)) then "\($name) target"
+          elif test("^(verify[^/]*/|[^/]*\\.md$)") and (test("\\.(rs|toml|lock)$") | not) then empty
+          else "\($name) library" end' <<<"$metadata")
     targets=$(sed -n 's/ target$//p' <<<"$owned" | sort -u)
     # A target can also sit outside its crate, as moq-interop's clients
     # under test/interop/clients/rust/ do, so a change in the directory of a
     # target's root file, which holds that file's modules, seeds its crate.
     # Cargo leaves the manifest's `..` in `src_path`, so they are resolved here.
-    # sh/dispatch.sh's `rs` scope must match those directories too; the
+    # sh/dispatch.d/rust.sh's `rs` scope must match those directories too; the
     # selector's tests check that.
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
         [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
-        # Both checks run when moq-net is selected.
-        sed -nE 's#^sh/rs/(send-depth|net-tree)\.sh$#moq-net#p' "$list"
-        # So is its proof that kuic's receive loop drops no decoded frame whole.
+        # The proof that kuic's receive loop drops no decoded frame whole runs with kuic.
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
@@ -219,14 +234,16 @@ seeded() {
 }
 
 # The crates whose source or manifest names a platform: a cfg on the OS,
-# family, environment, vendor, or architecture, an OS-specific `std::os`
-# module, a build script reading the target, or a target-specific dependency.
+# family, environment, vendor, or architecture, an OS-specific module of `std`
+# or Tokio, a Unix socket, a system bindings crate, a build script reading the
+# target, or a target-specific dependency. An unguarded use counts too: that is
+# the error the cross lint is there to find.
 # Target pointer width and endianness are left out: the host and both cross
 # targets are 64-bit little-endian.
 platform_crates() {
     local files rc=0
     files=$(git grep --untracked -lE \
-        'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))' \
+        'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))|signal::(\{.*)?(unix|windows)|Unix(Stream|Listener|Datagram)|(^|[^[:alnum:]_])(libc|nix|rustix|windows_sys)::|^(\[.*dependencies\.)?(libc|nix|rustix|windows(-[a-z]+)*)([[:space:]]*=|[].])' \
         -- 'rs/*.rs' 'rs/*/Cargo.toml') || rc=$?
     ((rc <= 1)) || return "$rc"
     cut -d/ -f2 <<<"$files" | sort -u
@@ -235,7 +252,7 @@ platform_crates() {
 # The `package/feature` pairs named by `required-features` on the targets of
 # the crates in $1 (every crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
-# (`.test`), or `all` for `--all-targets`.
+# (`.test`), `bins-examples` for `--bins --examples`, or `all` for `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -246,6 +263,7 @@ required_features() {
         | select(
             $which == "all"
             or ($which == "tests" and .test)
+            or ($which == "bins-examples" and any(.kind[]; . == "bin" or . == "example"))
         )
         | (.["required-features"] // [])[]
         | "\($name)/\(.)"' | LC_ALL=C sort -u | tr '\n' ' '
@@ -315,8 +333,10 @@ fi
 case "$action" in
     check | check-test | lint)
         fail=0
-        # The isolated feature builds (`just rs features`) stay out of the
-        # gate; the Features workflow runs them nightly.
+        # The isolated feature builds stay out of the gate, `no-async`,
+        # `net-fuzz`, and `media-defaults` among them: each recompiles moq-net or
+        # the media crates in a shape nothing else shares. The Features workflow
+        # runs them nightly (`just rs features`), and queue-build.yml on `release`.
         just rs "$action" "${flags[@]}" || fail=1
         # Lint benches and examples in check mode (no codegen or linking) by
         # naming their targets explicitly, so Cargo does not re-check every
@@ -331,35 +351,18 @@ case "$action" in
                 just rs lint-targets "${target_flags[@]}" || fail=1
             fi
         fi
-        # Heavy isolated compiles run under CI_STRICT (`just ci` and the merge
-        # queue), matching `cargo doc`, so local `just check` stays lean and
-        # runs sequentially without concurrent Cargo oversubscription.
-        # The test build enables device features, which can hide unused items
-        # in the default-feature test cfg. Keep this compile isolated from the
-        # selected dependents, whose features would unify capture back in.
-        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-video|moq-audio)'; then
-            just rs media-defaults || fail=1
-        fi
         # Device code behind the off-by-default `capture` feature. check-test
         # lints it through the test build, as for the default features.
         if [[ "$fail" -eq 0 && "$action" != lint ]] && wants '(moq-video|moq-audio)'; then
             if [[ "$action" == check-test ]]; then just rs capture-test || fail=1; else just rs capture || fail=1; fi
         fi
-        # moq-net without `async`, which every other build unifies back in
-        # (rs/justfile keeps its `cargo doc` half behind CI_STRICT).
-        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
-        # moq-net's `fuzz` module without the `test-support` other builds unify in.
-        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
         # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
         # property that its dependencies can change too (a field gaining drop glue).
+        # Under CI_STRICT (`just ci` and the merge queue), like `cargo doc`, so a
+        # local `just check` stays lean.
         # Matched as a whole name, since `wants` takes `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             just rs frame-drop || fail=1
-        fi
-        # The Send checks run on nightly in its own target dir
-        # (target/send-depth); keep it sequential so it never overlaps cargo doc.
-        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio|moq-relay|moq-hls)'; then
-            just rs send-depth || fail=1
         fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
@@ -393,7 +396,7 @@ case "$action" in
         # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
-        features=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/play moq-cli/openh264 moq-relay/test-support)
+        features=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264 moq-relay/test-support)
         # moq-net's own dev-dependency leaves `async` off so `just rs no-async`
         # still builds without it, yet most of its integration tests open with
         # `#![cfg(feature = "async")]`, so a test-only diff would compile them away.
@@ -435,11 +438,23 @@ case "$action" in
             KUIC_TEST_MAX_PATHS=4 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
         fi
         ;;
+    send-depth)
+        # The crates sh/rs/send-depth.sh proves; select.test.py keeps the two lists equal.
+        crates=()
+        for crate in moq-net moq-tokio moq-relay moq-hls moq-watch moq-ffi moq-audio; do
+            if wants "$crate"; then crates+=("$crate"); fi
+        done
+        if ((${#crates[@]} == 0)); then
+            echo "rs: no spawned futures affected; skipping."
+            exit 0
+        fi
+        just rs send-depth "${crates[@]}"
+        ;;
     platform | cross)
-        # A local cross lint covers only the selected crates that name a
-        # platform, where a macOS- or Windows-only error can hide. `just ci`
-        # (CI_STRICT), which the merge queue runs, lints every selected crate.
-        if [[ "$action" == cross && -z "${CI_STRICT:-}" ]]; then
+        # The cross lint covers only the selected crates that name a platform,
+        # where a macOS- or Windows-only error can hide, and compiles the
+        # libraries they depend on. The nightly native lanes build the rest.
+        if [[ "$action" == cross ]]; then
             if [[ "$packages" == ALL ]]; then
                 packages=$(cargo metadata --locked --format-version 1 --no-deps | jq --binary -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
             fi
@@ -483,13 +498,13 @@ case "$action" in
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
         # Cargo skips a target whose required features are off, such as moq-boy's
         # binary without `openh264`, so turn those on for the selected crates,
-        # as the test build does. They also compile the library code behind
-        # them, which cross-lint.sh must reach even when only a test or bench
-        # needs the feature. moq-gst is never built here.
+        # as the test build does. cross-lint.sh builds no test or bench, so it
+        # leaves off the features only those need. moq-gst is never built here.
+        if [[ "$action" == cross ]]; then built=bins-examples; else built=all; fi
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(
             set -e
-            required_features "$building" all
+            required_features "$building" "$built"
         )
         for feature in $required; do
             [[ "$feature" == moq-gst/* || " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")

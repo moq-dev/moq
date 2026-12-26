@@ -1,41 +1,35 @@
 ---
 title: TypeScript
-description: The browser implementation, published as @moq/* on npm
+description: Browser and JS/TS packages published as @moq/* on npm
 ---
 
 # TypeScript
 
-A from-scratch implementation for browsers, built on WebTransport, WebCodecs,
-and WebAudio. `@moq/net` also runs in Node, Bun, and Deno.
+From-scratch TypeScript implementation built on WebTransport, WebCodecs, and WebAudio (with automatic WebSocket fallback). `@moq/net` also runs in Node, Bun, and Deno.
 
-For a player or publisher, start with the [web components](#web-components).
-For custom data, start with [@moq/net](/lib/js/net); for a meeting, use
-[@moq/room](/lib/js/room). [Examples](/setup/examples) links complete apps and
-small examples. The [API reference](/lib/js/api/) covers the npm packages from
-[`js/`](https://github.com/moq-dev/moq/tree/main/js).
+Start with the [web components](#web-components) for media playback or publishing, [`@moq/room`](/lib/js/room) for multi-party meetings, or [`@moq/net`](/lib/js/net) for custom data. See [Examples](/setup/examples) and the [API reference](/lib/js/api/).
 
 ## Packages
 
-| Package | Does |
+| Package | Purpose |
 | --- | --- |
-| [@moq/net](/lib/js/net) | The pub/sub layer: connections, broadcasts, tracks, groups, frames, discovery. |
-| [@moq/qmux](https://www.npmjs.com/package/@moq/qmux) | WebTransport over WebSockets fallback with QMux framing, used by `@moq/net`. |
-| [@moq/hang](/lib/js/hang) | The media layer: catalog types and containers. |
-| [@moq/libav](/lib/js/api/libav) | libav.js decoding Opus and AAC, which `@moq/watch` and `@moq/publish` load as their WebCodecs fallback in Node, Bun, and browsers without `AudioDecoder`. LGPL-2.1-or-later. |
-| [@moq/watch](/lib/js/watch) | Subscribe, decode, and render. `<moq-watch>` plus an optional UI overlay. |
-| [@moq/publish](/lib/js/publish) | Capture, encode, and publish. `<moq-publish>` plus an optional UI overlay. |
-| [@moq/room](/lib/js/room) | Headless rooms: announce-derived roster, local publish, remote watch, and a chat track. |
-| [@moq/auth](/lib/js/auth) | Validate a relay's request, build its grant, and mint and verify relay JWTs. |
-| [@moq/clock](/lib/js/clock) | Logical monotonic time, wall time, and deterministic timers. |
-| [@moq/signals](/lib/js/signals) | The reactive primitives every package exposes its state through. |
-| [@moq/json](/lib/js/json) | JSON over tracks: snapshots with merge-patch deltas, or append logs. |
-| [@moq/obs](https://github.com/moq-dev/obs/tree/main/js) | Set up OBS on the user's machine from a web page: a MoQ or RTMP(S) destination, live stats, and MoQ Sources (developed in `moq-dev/obs`). |
-| [@moq/e2ee](https://github.com/moq-dev/moq/tree/main/js/e2ee) | Experimental end-to-end encryption of groups, datagrams, and track names, bound to each broadcast and publisher instance, so relays forward content they cannot read. Workspace-only until the browser components use it. |
-| [@moq/msf](/lib/js/api/msf) | The IETF MSF catalog. The LOC container is `@moq/hang/container`'s `Loc`. |
+| [`@moq/net`](/lib/js/net) | Core pub/sub: connections, origins, broadcasts, tracks, groups, frames, discovery. |
+| [`@moq/hang`](/lib/js/hang) | Media catalog schemas, containers (`legacy`, `loc`, `cmaf`), and wall-clock helpers. |
+| [`@moq/watch`](/lib/js/watch) | Subscribe, decode, and render media (`<moq-watch>` + optional UI overlay). |
+| [`@moq/publish`](/lib/js/publish) | Capture, encode, and publish media (`<moq-publish>` + optional UI overlay). |
+| [`@moq/room`](/lib/js/room) | Headless conferencing rooms: roster, local camera/screen, remote players, chat. |
+| [`@moq/json`](/lib/js/json) | JSON tracks: snapshots with merge-patch deltas, append streams, sliding windows. |
+| [`@moq/auth`](/lib/js/auth) | Relay auth contract schemas and JWT signing/verification. |
+| [`@moq/signals`](/lib/js/signals) | Reactive primitives powering all `@moq/*` state. |
+| [`@moq/clock`](/lib/js/clock) | Typed `Duration`, `Instant`, `Wall`, and deterministic test clock. |
+| [`@moq/qmux`](https://www.npmjs.com/package/@moq/qmux) | QMux WebSocket fallback transport (used automatically by `@moq/net`). |
+| [`@moq/libav`](/lib/js/api/libav) | Opus/AAC WebCodecs fallback loaded automatically where `AudioDecoder` is missing (LGPL-2.1+). |
+| [`@moq/msf`](/lib/js/api/msf) | IETF MSF catalog support. |
+| [`@moq/obs`](https://github.com/moq-dev/obs/tree/main/js) | Configure a user's local OBS Studio for MoQ from a web page. |
 
 ## Web components
 
-The fastest way in. No framework, no build step required:
+No framework or build step required:
 
 ```html
 <script type="module">
@@ -52,40 +46,19 @@ The fastest way in. No framework, no build step required:
 </moq-watch>
 ```
 
-With a bundler, `bun add @moq/watch @moq/publish` and import the same
-`/element` entrypoints (the suffix keeps tree-shaking from dropping the
-registration). Add `/ui` for the ready-made control overlays. Every attribute
-is also a typed, reactive JS property, and the elements expose their internal
-pipeline (`broadcast`, `video`, `audio`, `signals`) for apps that want more.
-They work in React, Vue, Solid, and plain HTML alike; see [Signals](./signals) for
-bridging the reactive state into a framework.
-
-## JavaScript API
-
-Below the elements, `Watch.Player` owns a headless playback pipeline,
-`Publish.Broadcast` owns a headless publisher, and `@moq/net` is the protocol itself. Examples:
-[`js/net/examples/`](https://github.com/moq-dev/moq/tree/main/js/net/examples)
-covers connecting, publishing, subscribing, and discovery.
+With a bundler, run `bun add @moq/watch @moq/publish` and import `/element` (and optionally `/ui` for controls). Every HTML attribute mirrors a reactive JS property, and the underlying pipelines (`broadcast`, `video`, `audio`, `signals`) are exposed directly. See [Framework Integration](/lib/js/frameworks) for React, Next.js, Vue, Nuxt, and Svelte examples.
 
 ## Browser support
 
 | Browser | Transport |
 | --- | --- |
-| Chrome, Edge 97+ | WebTransport |
-| Firefox 153+ | WebTransport. Earlier Firefox ships it but allows too few incoming streams, so the client falls back to WebSocket there. |
-| WebKit (Safari, Chrome, Firefox, and Edge on iOS) | WebSocket fallback. Safari 26.4 ships WebTransport, but WebKit bugs stall long sessions, so the client doesn't use it yet. |
-| Anything else | Automatic WebSocket fallback, with TCP's head-of-line blocking |
+| Chrome, Edge 97+ | WebTransport (QUIC) |
+| Firefox 153+ | WebTransport (older Firefox uses WebSocket fallback) |
+| Safari / iOS (WebKit) | Automatic WebSocket fallback |
+| Anything else | Automatic WebSocket fallback (subject to TCP head-of-line blocking) |
 
-WebCodecs support varies per codec and browser; `<moq-watch-support>` and
-`<moq-publish-support>` render what the current browser can do. Outside
-localhost the relay needs a real certificate, or the page must pin its
-fingerprint.
+Outside `localhost`, WebTransport requires a publicly trusted TLS certificate (or pinned fingerprint). Use `<moq-watch-support>` and `<moq-publish-support>` to inspect WebCodecs support at runtime.
 
 ## Server-side
 
-`@moq/net` runs in Bun, Node 21+, and Deno over the WebSocket fallback with no
-changes (older Node needs the `ws` polyfill on `globalThis`). For real QUIC on
-the server, install the native
-[`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport)
-polyfill. `@moq/hang`, `@moq/watch`, and `@moq/publish` are browser-only, so
-server-side media work means raw tracks plus your own encoder.
+`@moq/net` runs in Bun, Node 21+, and Deno over WebSocket out of the box (install [`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport) for native QUIC). `@moq/watch` and `@moq/publish` are browser-only.

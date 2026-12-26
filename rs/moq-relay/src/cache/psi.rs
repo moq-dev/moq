@@ -10,8 +10,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use futures::StreamExt;
-use futures::channel::mpsc;
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 
 /// Fire once some task stalled on memory for 100 ms within a 2 s window. Two seconds
 /// is the shortest window Linux lets an unprivileged process arm (since 6.5; earlier

@@ -2,7 +2,8 @@
 //!
 //! The ScreenCast portal owns screen selection: [`open`] pops the compositor's
 //! picker dialog, the user chooses a monitor or window, and the portal hands us
-//! a PipeWire fd + node id. Cameras are PipeWire nodes too, reached as described in
+//! a PipeWire fd + node id. A caller that already holds a portal session passes
+//! both itself ([`open_session`]). Cameras are PipeWire nodes too, reached as described in
 //! [`camera`]. For either, a dedicated thread then runs the PipeWire main loop,
 //! forwarding DMA-BUF frames without copying when the producer offers them and
 //! converting shared-memory frames to CPU [`I420`] otherwise. It pushes both into
@@ -25,7 +26,7 @@
 //!   every interval, so their channels never repeat.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -44,7 +45,7 @@ use super::mode::Request;
 use super::portal;
 use super::pump::Geometry;
 use super::settle::{Settle, Settled};
-use super::{Config, Stream};
+use super::{Config, Cursor, Stream};
 use crate::color::{Primaries, Range};
 use crate::frame::{DmaBuf, DmaBufFrame, DmaBufLayout, DmaBufPlane, DrmFormat, I420, Surface, wait_dma_buf_readable};
 use crate::{Color, Error, Size};
@@ -69,22 +70,44 @@ fn err(ctx: &str, e: impl std::fmt::Display) -> Error {
 
 pub(super) mod camera;
 mod crop;
+mod cursor;
 
 /// Open a system-picked screen or window and stream frames from a PipeWire thread.
 pub(super) async fn open(config: &Config, selection: &portal::Selection) -> Result<Stream, Error> {
-	let (node_id, fd, session) = portal_negotiate(config.cursor.drawn(), selection).await?;
-	start(
-		config,
-		Capture {
-			kind: Kind::Screen,
-			selection: Some(selection.clone()),
-			remote: Some(fd),
-			target: Target::Node(node_id),
-			label: format!("pipewire:{node_id}"),
-		},
-		Some(session),
-	)
-	.await
+	let (stream, fd, guard) = portal_negotiate(config.cursor, selection).await?;
+	// Every open is granted a node of its own, so none carries anything over.
+	start_screen(config, stream, fd, Arc::default(), Some(selection.clone()), Some(guard)).await
+}
+
+/// Stream frames from a portal session the caller holds, which it alone closes.
+pub(super) async fn open_session(config: &Config, session: &portal::Session) -> Result<Stream, Error> {
+	let stream = session.stream();
+	stream.cursor.check(config.cursor)?;
+	let fd = session.open_remote().await?;
+	start_screen(config, stream.clone(), fd, session.carried(), None, None).await
+}
+
+/// Capture the portal's `stream` through its PipeWire remote `fd`, with what its
+/// earlier opens `carried` over. A session this module opened also passes its
+/// `selection` and `guard`.
+async fn start_screen(
+	config: &Config,
+	stream: portal::Stream,
+	fd: OwnedFd,
+	carried: Arc<portal::Carried>,
+	selection: Option<portal::Selection>,
+	guard: Option<SessionGuard>,
+) -> Result<Stream, Error> {
+	let capture = Capture {
+		kind: Kind::Screen,
+		selection,
+		remote: Some(fd),
+		target: Target::Node(stream.node_id, carried),
+		label: format!("pipewire:{}", stream.node_id),
+	};
+	let mut capture = start(config, capture, guard).await?;
+	capture.portal = Some(stream);
+	Ok(capture)
 }
 
 /// What a capture loop streams, and where it finds it.
@@ -116,8 +139,9 @@ impl Kind {
 
 /// The node a capture loop links to.
 enum Target {
-	/// A node id granted by the ScreenCast portal.
-	Node(u32),
+	/// A node id granted by the ScreenCast portal, and what its earlier opens found
+	/// there. PipeWire gives a removed node's id to another, never its serial.
+	Node(u32, Arc<portal::Carried>),
 	/// A camera by `node.name`, or `None` for the default one, streaming the
 	/// mode nearest the request.
 	Camera(Option<String>, Request),
@@ -131,6 +155,13 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 		Kind::Screen => FrameChannel::repeating(framerate.interval()),
 		Kind::Camera => FrameChannel::new(),
 	};
+	let (follower, cursor) = match &capture.target {
+		Target::Node(_, carried) if config.cursor == Cursor::Separate => {
+			Some(cursor::Follower::new(chan.now(), carried.clone()))
+		}
+		_ => None,
+	}
+	.unzip();
 	let (geo_tx, geo_rx) = tokio::sync::oneshot::channel();
 	let (quit_tx, quit_rx) = pw::channel::channel::<()>();
 	let (return_tx, return_rx) = pw::channel::channel::<Lease>();
@@ -145,6 +176,7 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 				geo_tx: Some(geo_tx),
 				generation: 0,
 				dmabuf_modifier: None,
+				cursor: follower,
 				output: Output::Starting,
 			}));
 			if let Err(e) = run_loop(CaptureLoop {
@@ -215,7 +247,7 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 		"opened PipeWire capture"
 	);
 
-	Ok(Stream::new(
+	let mut stream = Stream::new(
 		chan,
 		geo.width,
 		geo.height,
@@ -223,14 +255,43 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 		geo.label,
 		Some(first),
 		Box::new(guard),
-	))
+	);
+	stream.cursor = cursor;
+	Ok(stream)
+}
+
+/// Our name and the portal's for the mode that delivers a cursor, or why this
+/// portal has none.
+async fn cursor_mode(proxy: &Screencast, cursor: Cursor) -> Result<(portal::CursorMode, CursorMode), Error> {
+	let mode = match cursor {
+		Cursor::Drawn => return Ok((portal::CursorMode::Embedded, CursorMode::Embedded)),
+		Cursor::Hidden => return Ok((portal::CursorMode::Hidden, CursorMode::Hidden)),
+		Cursor::Separate => CursorMode::Metadata,
+	};
+	// The property is as old as the mode. An older portal draws every cursor.
+	let supported = proxy.version() >= 2
+		&& proxy
+			.available_cursor_modes()
+			.await
+			.map_err(|e| err("portal cursor modes", e))?
+			.contains(mode);
+	if !supported {
+		return Err(Error::Unsupported(
+			"reporting the cursor through this desktop's portal, which has no metadata cursor mode".to_string(),
+		));
+	}
+	Ok((portal::CursorMode::Metadata, mode))
 }
 
 /// Ask the ScreenCast portal for a screen or window: create a session, (re)select the
-/// source, and start it, returning the PipeWire node to stream, the fd of the
+/// source, and start it, returning the stream the portal granted, the fd of the
 /// portal's PipeWire remote, and a guard that closes the session on drop.
-async fn portal_negotiate(cursor: bool, selection: &portal::Selection) -> Result<(u32, OwnedFd, SessionGuard), Error> {
+async fn portal_negotiate(
+	cursor: Cursor,
+	selection: &portal::Selection,
+) -> Result<(portal::Stream, OwnedFd, SessionGuard), Error> {
 	let proxy = Screencast::new().await.map_err(|e| err("screencast portal", e))?;
+	let (granted_cursor, cursor) = cursor_mode(&proxy, cursor).await?;
 	let available = proxy
 		.available_source_types()
 		.await
@@ -255,11 +316,7 @@ async fn portal_negotiate(cursor: bool, selection: &portal::Selection) -> Result
 		.select_sources(
 			&session,
 			SelectSourcesOptions::default()
-				.set_cursor_mode(if cursor {
-					CursorMode::Embedded
-				} else {
-					CursorMode::Hidden
-				})
+				.set_cursor_mode(cursor)
 				.set_sources(ashpd::enumflags2::BitFlags::from(requested))
 				.set_multiple(false)
 				// A grant that ends with the process would make a token persisted
@@ -299,13 +356,16 @@ async fn portal_negotiate(cursor: bool, selection: &portal::Selection) -> Result
 		.streams()
 		.first()
 		.ok_or_else(|| Error::codec(anyhow::anyhow!("portal granted no streams")))?;
-	let node_id = stream.pipe_wire_node_id();
+	let mut granted = portal::Stream::new(stream.pipe_wire_node_id(), granted_cursor);
+	granted.mapping_id = stream.mapping_id().map(str::to_string);
+	granted.position = stream.position();
+	granted.size = stream.size();
 
 	let fd = proxy
 		.open_pipe_wire_remote(&session, Default::default())
 		.await
 		.map_err(|e| err("portal pipewire remote", e))?;
-	Ok((node_id, fd, guard))
+	Ok((granted, fd, guard))
 }
 
 /// Closes the portal session when dropped, so the compositor's "screen is being
@@ -338,7 +398,7 @@ struct LoopGuard {
 	handle: Option<JoinHandle<()>>,
 	/// Held so the portal session outlives the loop; dropping it closes the
 	/// session only after the loop thread has been joined above. Cameras have
-	/// no portal session to hold.
+	/// no portal session, and a caller's session is its own to close.
 	_session: Option<SessionGuard>,
 }
 
@@ -363,6 +423,8 @@ struct State {
 	generation: u64,
 	/// Explicit DRM modifier from the negotiated DMA-BUF format.
 	dmabuf_modifier: Option<u64>,
+	/// Only a [`Cursor::Separate`] screen has one.
+	cursor: Option<cursor::Follower>,
 	output: Output,
 }
 
@@ -778,6 +840,27 @@ fn connect(context: &pw::context::ContextRc, remote: Option<OwnedFd>) -> Result<
 	}
 }
 
+/// The serial of node `id`, or `None` when there is no such node.
+fn node_serial(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc, id: u32) -> Result<Option<u64>, Error> {
+	let registry = core.get_registry_rc().map_err(|e| err("pipewire registry", e))?;
+	let serial = Rc::new(Cell::new(None));
+	let _registry = registry
+		.add_listener_local()
+		.global({
+			let serial = serial.clone();
+			move |global| {
+				if global.id == id && global.type_ == pw::types::ObjectType::Node {
+					let props = global.props;
+					serial.set(props.and_then(|props| props.get("object.serial")?.parse().ok()));
+				}
+			}
+		})
+		.register();
+	// The registry announces every existing global before the sync reply.
+	camera::roundtrip(mainloop, core)?;
+	Ok(serial.get())
+}
+
 /// Connect to the target PipeWire node and run until the stream ends, the
 /// consumer drops, or the format changes.
 fn run_loop(args: CaptureLoop) -> Result<(), Error> {
@@ -802,7 +885,19 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 	let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| err("pipewire context", e))?;
 	let core = connect(&context, remote).map_err(|e| err("pipewire connect", e))?;
 	let (node_id, offers) = match target {
-		Target::Node(id) => (id, format_offers(framerate)),
+		Target::Node(id, carried) => {
+			let serial = node_serial(&mainloop, &core, id)?;
+			if serial.is_none_or(|serial| *carried.node.get_or_init(|| serial) != serial) {
+				// As when the node goes mid-stream, forget the grant.
+				if let Some(selection) = &selection {
+					selection.replace_restore(None);
+				}
+				return Err(Error::SourceUnavailable(
+					"the selected screen is no longer available".to_string(),
+				));
+			}
+			(id, format_offers(framerate))
+		}
 		Target::Camera(name, want) => {
 			let (id, mode) = camera::choose(&mainloop, &core, name.as_deref(), want)?;
 			tracing::debug!(node = id, ?mode, "chose PipeWire camera mode");
@@ -838,6 +933,9 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 			*pw::keys::MEDIA_TYPE => "Video",
 			*pw::keys::MEDIA_CATEGORY => "Capture",
 			*pw::keys::MEDIA_ROLE => role,
+			// Fail when the node is gone. WirePlumber otherwise links another
+			// source, so a viewer of a screen could be shown a webcam.
+			"node.dont-fallback" => "true",
 		},
 	)
 	.map_err(|e| err("pipewire stream", e))?;
@@ -953,6 +1051,10 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					if let Some(bytes) = &crop {
 						params.push(spa::pod::Pod::from_bytes(bytes).expect("static crop pod"));
 					}
+					let cursor = state.cursor.is_some().then(cursor::offer);
+					if let Some(bytes) = &cursor {
+						params.push(spa::pod::Pod::from_bytes(bytes).expect("static cursor pod"));
+					}
 					if let Err(e) = stream.update_params(&mut params) {
 						tracing::warn!(error = %e, "DMA-BUF buffer negotiation failed; capture may use shared memory");
 					} else {
@@ -1017,6 +1119,20 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				let Some(mut buffer) = (unsafe { Dequeued::new(stream) }) else {
 					return;
 				};
+				if let Some(cursor) = &mut state.cursor {
+					let observed = match buffer.cursor() {
+						Some(meta) => cursor.observe(chan.now(), meta),
+						None => Err(Error::Unsupported(
+							"reporting the cursor of a compositor that sends no cursor metadata".to_string(),
+						)),
+					};
+					if let Err(error) = observed {
+						if !matches!(state.output, Output::Ended(_)) {
+							state.output = Output::Ended(Some(error));
+						}
+						return;
+					}
+				}
 				let region = if kind == Kind::Screen { buffer.crop() } else { None };
 				let datas = buffer.datas_mut();
 				let [data] = datas else {
@@ -1060,7 +1176,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					ChunkKind::Empty => return,
 					ChunkKind::Invalid => return,
 				}
-				let (skip, layout) = if let Some(region) = region {
+				let (origin, skip, layout) = if let Some(region) = region {
 					let source = state.format.size();
 					let full = FrameLayout {
 						width: source.width,
@@ -1073,7 +1189,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					};
 					cropped
 				} else {
-					(0, layout)
+					((0, 0), 0, layout)
 				};
 				let dimensions = (layout.width, layout.height);
 				match &mut state.output {
@@ -1087,6 +1203,11 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 						}
 					},
 					Output::Ended(_) => return,
+				}
+				if let Some(cursor) = &mut state.cursor {
+					let (x, y) = origin;
+					let size = Size::new(layout.width, layout.height);
+					cursor.frame(chan.now(), cursor::Region { x, y, size });
 				}
 				// A JPEG spans its chunk, whatever its layout would suggest. An
 				// empty one carries no frame.
@@ -1676,22 +1797,10 @@ fn format_offer(framerate: crate::FrameRate, format: VideoFormat, dmabuf: bool) 
 			Id,
 			spa::param::format::MediaSubtype::Raw
 		),
+		// No size, so the producer's own stands. KWin resizes a virtual output to
+		// the size a consumer names, even as a range's default, which would move
+		// the desktop under whoever controls it.
 		spa::pod::property!(spa::param::format::FormatProperties::VideoFormat, Id, format),
-		spa::pod::property!(
-			spa::param::format::FormatProperties::VideoSize,
-			Choice,
-			Range,
-			Rectangle,
-			spa::utils::Rectangle {
-				width: 1920,
-				height: 1080
-			},
-			spa::utils::Rectangle { width: 1, height: 1 },
-			spa::utils::Rectangle {
-				width: 8192,
-				height: 8192
-			}
-		),
 		spa::pod::property!(
 			spa::param::format::FormatProperties::VideoFramerate,
 			Choice,
@@ -1799,3 +1908,6 @@ fn buffer_offer(dmabuf: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod session_test;

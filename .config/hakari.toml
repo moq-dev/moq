@@ -26,12 +26,29 @@ workspace-members = ["kio-macros"]
 # Keep native media dependencies out of unrelated test builds. Final excludes
 # preserve feature unification for their other dependencies.
 third-party = [
+    # moq-watch's `speaker` builds it without the PipeWire and PulseAudio hosts that
+    # moq-audio's own features add; unified, it would link them into every test build.
+    { name = "cpal" },
     { name = "pipewire" },
     { name = "libspa" },
     { name = "clang-sys" },
     { name = "gstreamer" },
     { name = "gstreamer-sys" },
+    # moq-video's `render` enables one wgpu backend per platform and moq-cli's
+    # `play` all of them; unified, every test build would compile wgpu.
+    { name = "gpu-allocator" },
+    { name = "naga" },
+    { name = "wgpu" },
+    { name = "wgpu-core" },
+    { name = "wgpu-core-deps-windows-linux-android" },
+    { name = "wgpu-hal" },
+    { name = "wgpu-types" },
     # Storage consumers declare the backends they need. The full workspace
     # already unifies them through moq-cli; unrelated tests need none.
     { name = "object_store" },
+    # Their consumers hold these below the latest major, and Dependabot bumps the
+    # generated pin anyway, which only adds an unused duplicate to Cargo.lock and
+    # fails the queue's Hakari check. Drop an entry once its consumers catch up.
+    { name = "miniz_oxide" },
+    { name = "num-bigint" },
 ]

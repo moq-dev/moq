@@ -14,9 +14,9 @@ pub struct Args {
 
 impl Args {
 	/// Repair the recording in the named format.
-	pub async fn run(self) -> anyhow::Result<()> {
+	pub fn run(self) -> anyhow::Result<()> {
 		match self.format {
-			Format::Mp4(mp4) => mp4.run().await,
+			Format::Mp4(mp4) => mp4.run(),
 		}
 	}
 }
@@ -40,9 +40,9 @@ struct Mp4 {
 impl Mp4 {
 	/// Index the recording and write its `moov`, or report that it is already finished with
 	/// exactly that `moov`.
-	async fn run(self) -> anyhow::Result<()> {
+	fn run(self) -> anyhow::Result<()> {
 		let path = self.file;
-		let file = std::fs::OpenOptions::new()
+		let mut file = std::fs::OpenOptions::new()
 			.read(true)
 			.write(true)
 			.open(&path)
@@ -56,16 +56,17 @@ impl Mp4 {
 				path.display()
 			)
 		})?;
-		let repaired = tokio::task::spawn_blocking(move || {
-			let mut file = file;
-			let Some(finish) = moq_mux::container::mp4::repair(&mut file, &[])? else {
-				return anyhow::Ok(false);
-			};
-			finish.write(&mut file)?;
-			Ok(true)
-		})
-		.await?
-		.with_context(|| format!("failed to repair {}", path.display()))?;
+		let repaired = match moq_mux::container::mp4::repair(&mut file, &[])
+			.with_context(|| format!("failed to repair {}", path.display()))?
+		{
+			Some(finish) => {
+				finish
+					.write(&mut file)
+					.with_context(|| format!("failed to repair {}", path.display()))?;
+				true
+			}
+			None => false,
+		};
 
 		if repaired {
 			tracing::info!(path = %path.display(), "recording repaired");

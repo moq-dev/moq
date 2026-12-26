@@ -21,6 +21,7 @@ Run from `just rs check`; `--write` rewrites the counts, keeping each listed fil
 import argparse
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -106,8 +107,8 @@ def strip_inline_tests(text: str) -> str:
     return "".join(out)
 
 
-def library_files(root: Path):
-    """Each library source under rs/, relative to `root`, with its code."""
+def library_files(root: Path, word: str | None):
+    """Each library source under rs/ naming `word`, relative to `root`, with its code."""
     for src in sorted(root.glob("rs/**/src")):
         # A library is a crate with a `src/lib.rs`; a binary-only crate is an edge.
         if not (src.parent / "Cargo.toml").is_file() or not (src / "lib.rs").is_file():
@@ -117,12 +118,12 @@ def library_files(root: Path):
         texts = {}
         for path in files:
             raw = path.read_text(errors="replace")
-            # Only a file naming a spawn or a test gate needs its literals told apart.
-            if "spawn" not in raw and "cfg(" not in raw:
+            # Only a file naming `word` or a test gate needs its literals told apart.
+            if word is not None and word not in raw and "cfg(" not in raw:
                 texts[path] = ""
                 continue
             stripped = code(raw)
-            texts[path] = strip_inline_tests(stripped) if "spawn" in raw else ""
+            texts[path] = strip_inline_tests(stripped) if "cfg(" in raw else stripped
             # `mod name;` in `dir/mod.rs`, `lib.rs`, or `main.rs` lives beside it; elsewhere in `dir/file/`.
             base = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
             for name in TEST_MOD_FILE.findall(stripped):
@@ -142,7 +143,7 @@ def library_files(root: Path):
 
 def counts(root: Path) -> dict[str, int]:
     found = {}
-    for rel, text in library_files(root):
+    for rel, text in library_files(root, "spawn"):
         ends = {found.end() for found in SPAWN.finditer(text)}
         if "JoinSet" in text:
             ends |= {found.end() for found in JOIN_SET.finditer(text)}
@@ -179,35 +180,53 @@ HEADER = """\
 """
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def ratchet(
+    doc: str,
+    allow: Path,
+    header: str,
+    found: Callable[[Path], dict[str, int]],
+    noun: str,
+    fix: str,
+    current: dict[str, int] | None = None,
+    root: Path | None = None,
+    write: bool | None = None,
+) -> int:
+    """The command line of a lint holding each file's `noun` count, from `found`, to the list at `allow`."""
+    parser = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--write", action="store_true", help="rewrite the list to the current counts")
     args = parser.parse_args()
-    found = counts(args.root)
-    allow = args.root / ALLOW
-    allowed = read_allow(allow)
-    if args.write:
+    selected_root = args.root if root is None else root
+    should_write = args.write if write is None else write
+    current = found(selected_root) if current is None else current
+    allowed = read_allow(selected_root / allow)
+    if should_write:
         reasons = {file: entry.reason for file, entry in allowed.items()}
-        lines = (f"{file} {n} {reasons.get(file, '')}".rstrip() for file, n in sorted(found.items()))
-        allow.write_text(HEADER + "".join(f"{line}\n" for line in lines))
+        lines = (f"{file} {n} {reasons.get(file, '')}".rstrip() for file, n in sorted(current.items()))
+        (selected_root / allow).write_text(header + "".join(f"{line}\n" for line in lines))
         return 0
     errors = []
-    for file in sorted(found.keys() | allowed.keys()):
-        have, listed = found.get(file, 0), allowed.get(file, Entry(0, "")).count
+    for file in sorted(current.keys() | allowed.keys()):
+        have, listed = current.get(file, 0), allowed.get(file, Entry(0, "")).count
         if have and not allowed.get(file, Entry(0, "x")).reason:
-            errors.append(f"{file}: listed without a reason it keeps its raw tokio spawns in {ALLOW}")
+            errors.append(f"{file}: listed without a reason it keeps its {noun} in {allow}")
         if have > listed:
-            errors.append(
-                f"{file}: {have} raw tokio spawns, {listed} allowed: run the work as a `kio::Tasks` "
-                "child its owner polls, or spawn at a binary's edge"
-            )
+            errors.append(f"{file}: {have} {noun}, {listed} allowed: {fix}")
         elif have < listed:
-            errors.append(f"{file}: {have} raw tokio spawns, {listed} listed: lower its count in {ALLOW}")
+            errors.append(f"{file}: {have} {noun}, {listed} listed: lower its count in {allow}")
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
     return 1 if errors else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(
+        ratchet(
+            __doc__,
+            ALLOW,
+            HEADER,
+            counts,
+            "raw tokio spawns",
+            "run the work as a `kio::Tasks` child its owner polls, or spawn at a binary's edge",
+        )
+    )

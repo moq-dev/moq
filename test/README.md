@@ -10,15 +10,18 @@ questions to a harness. For builds and CI selection, see the
 | --- | --- | --- |
 | [interop](interop/README.md) | `just test interop --all` | clients built from this checkout interoperate; without `--all`, only Rust runs |
 | [wire compatibility](interop/README.md) | `just test wire-compat` | this checkout exchanges data with published versions |
-| [IETF conformance](ietf-conformance/README.md) | `just test ietf-conformance` | pinned Moxygen sections 1-7, under the relay conformance profile, preserve subgroup-zero objects through one relay |
+| [IETF conformance](ietf-conformance/README.md) | `just test ietf-conformance` | pinned Moxygen SUBSCRIBE and ranged FETCH cases, under the relay conformance profile, preserve subgroup-zero objects through one relay and a two-relay cluster |
 | [QUIC interop](quic-interop/README.md) | `just test quic-interop` | kuic, as server and client, passes the QUIC Interop Runner against pinned quic-go, ngtcp2, quiche, and quinn |
 | [registry smoke](smoke/README.md) | `just test smoke` | published packages install and interoperate; see the guide for matrix selection |
 | [browser media](interop/README.md) | `just test media` | browser capture and playback deliver video and audio through publication lifecycle changes |
-| [HLS playback](video/hls.browser.ts) | `just test hls-player` | nightly Chrome playback with hls.js reloads live playlists, adapts to a bottleneck and plays through a resolution change and long GOPs |
+| HLS playback | `just test hls-player` | nightly Chrome playback with hls.js: [whole segments](video/hls.browser.ts) from the default classic playlists adapt to a bottleneck and play through a resolution change and long GOPs; with `low_latency` set, hls.js on an open link plays [part by part](video/ll-hls.browser.ts) through blocking reloads, without a stall and closer to live than `lowLatencyMode: false`; [recorded ranges](video/vod.browser.ts) play through, as do [renditions that start late](video/ladders.browser.ts) and [recorded and live GOPs longer than a segment](video/long-gops.browser.ts) |
 | macOS audio priming | `just test priming-macos` | Chrome and Safari decode published AAC and Opus, and Firefox published Opus, at the capture timestamp. Requires installed Chrome, Firefox, and Safari with remote automation enabled (`sudo safaridriver --enable`). |
 | WHIP and WHEP | `just test whip-whep` | Chromium and Firefox publish fake camera video through the WebRTC gateways and decode it after a relay hop |
+| [transcode](transcode/README.md) | `just test transcode` | RTMP, WHIP and MPEG-TS broadcasts come out of `moq transcode` and a real gateway with the right codec, size, frame rate and lip sync |
 | [failure drills](drill/README.md) | `just test drill` | relay and transport failures terminate or recover as expected |
+| fault schedules | `just test fault-schedules` | simulated relays, publishers and subscribers recover from random partitions, collapsed links, relay restarts and vanished clients, and quiet relays let everything go |
 | [routing simulations](route.md) | `just test route-sweep`, `just test route-bench` | prefix resolution and forwarding after failures, discovery traffic with and without viewers, and track sharing in the warm routing prototype |
+| [cache oracle](../rs/moq-net/tests/integration/cache_oracle/mod.rs) | `just test cache-oracle` | nightly random scripts get the same answers from relays that cached as from ones that never did; a failure prints its shrunk script and seed |
 | [mesh replay](mesh-replay/README.md) | `just test mesh-replay` | how long a mesh of real relays takes to feed every reader again and go quiet after link reopens, a crash, and a roll between the newest release and this checkout, and the control traffic each costs; the guide lists what fails a run |
 | [ts](ts/README.md) | `just test ts` | the subscriber's `export ts` output is IRD-compliant |
 | [native-play](native-play/README.md) | `just test native-play` | the shipped headless player follows overlapping publishers and fallback through decoded PCM on a private Linux null audio device |
@@ -69,7 +72,8 @@ for the original run.
 The reservation root ignores `TMPDIR`: shells may set different temporary
 directories but share the host's ports. The user id avoids ownership conflicts in
 world-writable `/tmp`. An override via `HARNESS_PORT_ROOT` must be the same for every
-run sharing the network. The root must belong to the current user and cannot be
+run sharing the network; `.github/actions/nix` sets one for the self-hosted runners,
+which share a network but not `/tmp`. The root must belong to the current user and cannot be
 a symlink; new roots are private. Runs by different users still need disjoint
 ports.
 
@@ -121,7 +125,7 @@ ports still released: what is kept is evidence, not a live session. Remove it
 with the `rm -rf` the run prints; nothing expires it for you.
 
 In CI the harness writes under `HARNESS_RUNS`, and `interop.yml`
-uploads that directory as a short-lived artifact when the job fails.
+uploads that directory as a short-lived artifact when a job fails.
 
 `HARNESS_RESULTS` names a JSON Lines file a harness appends one record per case to,
 through `harness_result`; `interop.yml` builds its report from it. See

@@ -16,6 +16,9 @@ Settled 2026-12-13 (maintainer, `/quest-plan` recurring API audits):
 
 - Last breaking cut for `0.23`: the `0.22.0` cut commit [`c17e69b04d`](https://github.com/moq-dev/moq/commit/c17e69b04d) (`moq-net-v0.22.0`, `libmoq-v0.22.0`, `moq-ffi-v0.22.0`, `kuic-v0.1.0`, `qmux-v0.8.0`).
 - Intentionally kept additive shapes: none recorded yet.
+- Known cold-start ergonomics inputs to evaluate during this audit (recorded 2026-12-25, maintainer `/quest-plan` cold-start LLM doc audit):
+  - `moq-json` / `@moq/json` consumer constructor asymmetry: `snapshot::Consumer` / `Snapshot.Consumer` takes `Track.Consumer` and subscribes itself, whereas `stream::Consumer` and `window::Consumer` take an already-subscribed `Track.Subscriber` (`rs/moq-json/src/{snapshot,stream,window}/consumer.rs`, `js/json/src/{snapshot,stream,window}/consumer.ts`).
+  - Cross-language `Timestamp.now()` mismatch: `@moq/net`'s `Time.Timestamp.now()` (`js/net/src/time.ts:96`) returns monotonic milliseconds since `Instant.ZERO`, whereas Rust `moq_net::Timestamp` has no `now()` constructor and Rust examples stamp Unix-epoch milliseconds (`rs/moq-tokio/examples/chat.rs:99`).
 
 ### Procedure
 

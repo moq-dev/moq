@@ -55,7 +55,7 @@ else
     export __EGL_VENDOR_LIBRARY_FILENAMES=$egl_vendor
 fi
 
-for library in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ptxjitcompiler.so.1; do
+for library in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ml.so.1 libnvidia-ptxjitcompiler.so.1; do
     [[ -r "$host_lib/$library" ]] || fail "missing $host_lib/$library"
     ln -sf "$host_lib/$library" "$driver_dir/$library"
     loaded+=("$driver_dir/$library")
@@ -89,5 +89,7 @@ export VK_DRIVER_FILES="$icd"
 missing=$(ldd "${loaded[@]}" "$icd_path" | awk '/=> not found/ {print $1}' | sort -u | tr '\n' ' ')
 [[ -z "$missing" ]] || fail "the shell cannot load the driver's dependencies: $missing"
 
+# Each test opens its own CUDA context, so one per CPU thread exhausts an 8 GB GPU.
+export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-4}"
 just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render --lib \
     --run-ignored only -E 'test(/::nvidia::/)'

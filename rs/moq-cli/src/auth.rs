@@ -18,23 +18,17 @@ pub struct Args {
 }
 
 impl Args {
-	/// Run the requested command, writing the key, token, or payload to the chosen
-	/// destination (stdout by default). `serve` runs until SIGINT or SIGTERM.
-	///
-	/// `cli` holds the settings the command line gave, which `serve` layers over its file.
-	pub async fn run(self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
+	/// Whether this subcommand runs a multi-threaded HTTP server (`auth serve`) rather than
+	/// a single-request client call (`sessions` / `revalidate`).
+	pub fn needs_multi_thread(&self) -> bool {
+		matches!(self.command, Command::Serve(_))
+	}
+
+	/// Run purely local synchronous subcommands (`generate`, `sign`, `verify`, `public`) without
+	/// starting a Tokio runtime or initializing rustls. Returns `Ok(Some(self))` for async
+	/// subcommands (`serve`, `sessions`, `revalidate`).
+	pub fn try_run_sync(self) -> anyhow::Result<Option<Self>> {
 		match self.command {
-			// A container runs `moq` as PID 1, where a signal without a handler is
-			// dropped. Only `serve` races one: `sign` and `verify` block on stdin, so a
-			// handler would swallow the signal that used to end them. The handlers are
-			// installed before `serve` logs that it is listening.
-			Command::Serve(serve) => {
-				let mut signals = crate::Signals::new()?;
-				tokio::select! {
-					() = signals.recv() => {}
-					res = serve.run(cli) => res?,
-				}
-			}
 			Command::Generate {
 				algorithm,
 				id,
@@ -45,6 +39,8 @@ impl Args {
 				root,
 				publish,
 				subscribe,
+				push,
+				listen,
 			} => {
 				let id = match id {
 					Some(id) => moq_auth::KeyId::decode(&id)?,
@@ -52,12 +48,16 @@ impl Args {
 				};
 
 				let mut key = moq_auth::Key::generate(algorithm, Some(id.clone()))?;
-				if !publish.is_empty() || !subscribe.is_empty() {
-					key = key.with_scope(moq_auth::Scope::new(
-						root,
-						publish.into_iter().collect::<moq_auth::Prefixes>(),
-						subscribe.into_iter().collect::<moq_auth::Prefixes>(),
-					))?;
+				if [&publish, &subscribe, &push, &listen]
+					.iter()
+					.any(|role| !role.is_empty())
+				{
+					let prefixes = |role: Vec<Prefix>| role.into_iter().collect::<moq_auth::Prefixes>();
+					key = key.with_scope(
+						moq_auth::Scope::new(root, prefixes(publish), prefixes(subscribe))
+							.with_push(prefixes(push))
+							.with_listen(prefixes(listen)),
+					)?;
 				}
 
 				// `-` is stdout, the default for the private key.
@@ -94,6 +94,7 @@ impl Args {
 					out.write(public)?;
 				}
 				output.write(&key)?;
+				Ok(None)
 			}
 
 			Command::Sign {
@@ -101,6 +102,8 @@ impl Args {
 				root,
 				publish,
 				subscribe,
+				push,
+				listen,
 				expires,
 				ttl,
 				unbounded,
@@ -122,12 +125,15 @@ impl Args {
 					.with_root(root)
 					.with_publish(publish)
 					.with_subscribe(subscribe)
+					.with_push(push)
+					.with_listen(listen)
 					.with_expires(expires)
 					.with_issued(issued.map(Into::into))
 					.with_id(id.as_deref().map(moq_auth::TokenId::decode).transpose()?);
 
 				let token = key.sign(&payload)?;
 				println!("{token}");
+				Ok(None)
 			}
 
 			Command::Verify { key, token } => {
@@ -139,6 +145,7 @@ impl Args {
 				let payload = key.verify(&token)?;
 
 				println!("{}", serde_json::to_string_pretty(&payload)?);
+				Ok(None)
 			}
 
 			Command::Public { key, out } => {
@@ -160,10 +167,36 @@ impl Args {
 					anyhow::bail!("--out must not name the private key from --key");
 				}
 				output.write(&public)?;
+				Ok(None)
 			}
 
+			other => Ok(Some(Self { command: other })),
+		}
+	}
+
+	/// Run the requested command, writing the key, token, or payload to the chosen
+	/// destination (stdout by default). `serve` runs until SIGINT or SIGTERM.
+	///
+	/// `cli` holds the settings the command line gave, which `serve` layers over its file.
+	pub async fn run(self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
+		let Some(this) = self.try_run_sync()? else {
+			return Ok(());
+		};
+		match this.command {
+			// A container runs `moq` as PID 1, where a signal without a handler is
+			// dropped. Only `serve` races one: `sign` and `verify` block on stdin, so a
+			// handler would swallow the signal that used to end them. The handlers are
+			// installed before `serve` logs that it is listening.
+			Command::Serve(serve) => {
+				let mut signals = crate::Signals::new()?;
+				tokio::select! {
+					() = signals.recv() => {}
+					res = serve.run(cli) => res?,
+				}
+			}
 			Command::Sessions(filter) => filter.get("/sessions").await?,
 			Command::Revalidate(filter) => filter.post("/sessions/revalidate").await?,
+			_ => unreachable!("synchronous subcommands return in try_run_sync"),
 		}
 
 		Ok(())
@@ -201,7 +234,7 @@ enum Command {
 		#[usage(long, conflicts = "--public", value_hint = usage_rs::ValueHint::DirPath)]
 		public_dir: Option<PathBuf>,
 
-		/// Root path for the optional key scope. Only applied alongside --publish or --subscribe.
+		/// Root path for the optional key scope. Only applied alongside --publish, --subscribe, --push, or --listen.
 		#[usage(long, default = "")]
 		root: String,
 
@@ -212,6 +245,14 @@ enum Command {
 		/// Subscribe prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
 		#[usage(long)]
 		subscribe: Vec<Prefix>,
+
+		/// Push prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
+		#[usage(long)]
+		push: Vec<Prefix>,
+
+		/// Listen prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
+		#[usage(long)]
+		listen: Vec<Prefix>,
 	},
 
 	/// Sign a token, writing it to stdout.
@@ -231,6 +272,14 @@ enum Command {
 		/// Prefixes the user can subscribe to (repeatable); each covers its path and everything beneath it, `""` everything.
 		#[usage(long)]
 		subscribe: Vec<Prefix>,
+
+		/// Prefixes the user can push tracks to a listener at (repeatable); never implied by --publish.
+		#[usage(long)]
+		push: Vec<Prefix>,
+
+		/// Prefixes the user can listen for pushed tracks at (repeatable); never implied by --subscribe.
+		#[usage(long)]
+		listen: Vec<Prefix>,
 
 		/// Expiration time as a unix timestamp, instead of `--ttl` from now.
 		#[usage(long, conflicts("--ttl", "--unbounded"))]
@@ -528,7 +577,7 @@ struct MtlsRules {
 	#[usage(name = "mtls-subscribe", long = "mtls-subscribe", setting = "mtls.subscribe")]
 	subscribe: Vec<Prefix>,
 
-	/// The role verified certificates have on cluster links: peer or upstream.
+	/// The role verified certificates have on cluster links: peer or upstream. It covers every certificate and marks another relay, so give a device that is not one its own rule with `link = "none"`.
 	#[usage(
 		name = "mtls-link",
 		long = "mtls-link",
@@ -586,7 +635,7 @@ impl SessionLimits {
 }
 
 /// Every setting `moq auth serve` merges from its file, declared for the merge's registry.
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
@@ -616,7 +665,7 @@ struct ServeSettings {
 	limits: LimitSettings,
 }
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
@@ -629,7 +678,7 @@ struct PublicSettings {
 	subscribe: Option<Vec<String>>,
 }
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
@@ -644,7 +693,7 @@ struct MtlsSettings {
 	link: Option<String>,
 }
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
@@ -845,7 +894,12 @@ impl Serve {
 					// Log the bound address, so `--listen 127.0.0.1:0` reports the port the OS picked.
 					let addr = listener.local_addr().context("failed to read the bound address")?;
 					tracing::info!(%addr, "auth server listening");
-					server.serve(listener).await?;
+					let listener = listener.into_std().context("failed to serve the auth listener")?;
+					// A relay sends every client's admission from its own address.
+					moq_relay::listener::Server::tcp(listener)
+						.without_source_limit()
+						.serve(server.router())
+						.await?;
 				}
 				#[cfg(unix)]
 				Listen::Unix(path) => {
@@ -853,7 +907,10 @@ impl Serve {
 					let listener = tokio::net::UnixListener::bind(&path)
 						.with_context(|| format!("failed to bind {}", path.display()))?;
 					tracing::info!(path = %path.display(), "auth server listening");
-					server.serve_unix(listener).await?;
+					let listener = listener.into_std().context("failed to serve the auth listener")?;
+					moq_relay::listener::Server::unix(listener)
+						.serve(server.router())
+						.await?;
 				}
 				#[cfg(not(unix))]
 				Listen::Unix(path) => anyhow::bail!("unix sockets are not supported here: {}", path.display()),
@@ -1529,6 +1586,37 @@ link = "none"
 		])
 		.await
 		.unwrap();
+	}
+
+	/// `--push` or `--listen` alone scopes a key, which then signs exactly that role.
+	#[tokio::test(start_paused = true)]
+	async fn push_and_listen_scope_a_key_and_its_tokens() {
+		for role in ["--push", "--listen"] {
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("private.jwk");
+			let key = path.to_str().unwrap();
+			run(&["moq", "auth", "generate", "--out", key, "--root", "demo", role, "inbox"])
+				.await
+				.unwrap();
+			let inbox = || moq_auth::Prefixes::from("inbox".parse::<Prefix>().unwrap());
+			let scope = moq_auth::Scope::default();
+			let mut scope = match role {
+				"--push" => scope.with_push(inbox()),
+				_ => scope.with_listen(inbox()),
+			};
+			scope.root = "demo".into();
+			assert_eq!(moq_auth::Key::from_file(&path).unwrap().scope, Some(scope));
+
+			for (flag, signs) in [
+				(role, true),
+				("--publish", false),
+				("--subscribe", false),
+				(if role == "--push" { "--listen" } else { "--push" }, false),
+			] {
+				let signed = run(&["moq", "auth", "sign", "--key", key, "--root", "demo/inbox", flag, "a"]).await;
+				assert_eq!(signed.is_ok(), signs, "{flag} under {role}");
+			}
+		}
 	}
 
 	#[tokio::test]

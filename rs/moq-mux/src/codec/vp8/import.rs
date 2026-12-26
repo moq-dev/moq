@@ -75,11 +75,14 @@ impl Import {
 		}
 
 		let header = FrameHeader::parse(frame.as_ref())?;
+		let pts = self.track.timestamp(pts)?;
+		if header.keyframe {
+			self.track.starting(pts);
+		}
 		if let Some((width, height)) = header.dimensions {
 			self.init(width, height)?;
 		}
 
-		let pts = self.track.timestamp(pts)?;
 		self.track.write(Frame {
 			timestamp: pts,
 			decode: None,
@@ -94,6 +97,10 @@ impl Import {
 	/// A watch-only handle to this track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.track.track().demand()
+	}
+
+	pub(crate) fn name(&self) -> &str {
+		self.track.name()
 	}
 
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)

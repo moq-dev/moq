@@ -71,7 +71,7 @@ impl Live {
 		let (catalog, _, _track, mut media) =
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		frames(&mut media, 0, 2_800);
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::new(origin.consume(), low_latency());
 		let app = server.router();
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".0.m4s").await;
 		let tag = server
@@ -119,6 +119,94 @@ impl Live {
 	}
 }
 
+// A takeover stops cutting the replaced run's segments, so it wakes a reload held for the last one.
+// Nothing here awaits after the window ends, so its last segment stays uncut.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_wakes_a_held_final_reload() {
+	struct Woken(std::sync::atomic::AtomicBool);
+	impl std::task::Wake for Woken {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+		}
+	}
+
+	let live = Live::new().await;
+	let rendition = live.rendition().await;
+	let _demand = rendition.request(true);
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	// As a track that ends cleanly leaves its window.
+	rendition.end();
+	rendition.close();
+	let woken = Arc::new(Woken(Default::default()));
+	let waker = woken.clone().into();
+	let mut context = Context::from_waker(&waker);
+	let mut held = std::pin::pin!(rendition.last_cut());
+	assert!(held.as_mut().poll(&mut context).is_pending(), "held for the last cut");
+	rendition.cut();
+	assert!(woken.0.load(std::sync::atomic::Ordering::Relaxed));
+	assert!(held.as_mut().poll(&mut context).is_ready());
+}
+
+// The last segment's bytes may never arrive. The final playlist then answers without its parts,
+// rather than failing the reload that was held as the track ended or holding a later one.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_last_cut_still_answers_the_final_playlist() {
+	let live = Live::new().await;
+	let media = format!("/live/@{AT}/video/video0/media.m3u8");
+	let rendition = live.rendition().await;
+	let _demand = rendition.request(true);
+	let next = format!("{media}?_HLS_msn=1");
+	let mut held = std::pin::pin!(oneshot(live.app.clone(), &next));
+	assert!(futures_util::poll!(held.as_mut()).is_pending());
+	// End it just before the reload's own deadline, which must not turn the answer into a 503.
+	let target = Duration::from_secs(rendition.target_duration());
+	kio::clock::sleep(target * 3 - Duration::from_millis(100)).await;
+	assert!(futures_util::poll!(held.as_mut()).is_pending());
+	rendition.stall_cuts();
+	rendition.end();
+	rendition.close();
+	let start = kio::clock::now();
+	let held = held.await;
+	assert!(start.elapsed() <= Duration::from_millis(100), "{:?}", start.elapsed());
+	let start = kio::clock::now();
+	let later = oneshot(live.app.clone(), &media).await;
+	assert_eq!(start.elapsed(), target);
+	for response in [held, later] {
+		assert_eq!(response.status(), StatusCode::OK);
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		assert!(body.ends_with(b"#EXT-X-ENDLIST\n"));
+	}
+}
+
+// Labeling a run after its track ended keeps the listed rows, and their parts with them, so its
+// reloads still answer at once.
+#[tokio::test(start_paused = true)]
+async fn a_generation_after_the_end_keeps_the_final_parts() {
+	let live = Live::new().await;
+	let broadcaster = live.server.broadcaster("live").await.unwrap();
+	broadcaster.set_generation(Some("run-1")).unwrap();
+	let mut media = live.media;
+	frames(&mut media, 3_000, 5_800);
+	let rendition = broadcaster.rendition(Kind::Video, "video0").unwrap();
+	let _demand = rendition.request(true);
+	let _finished = media.finish().unwrap();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	let parts = || {
+		assert!(rendition.poll_last_cut(&kio::Waiter::noop()).is_ready());
+		let low_latency = rendition
+			.known_playlist_target()
+			.map(|hold_back| LowLatency { hold_back, skip: false });
+		let (body, _) = rendition.render_playlist(None, low_latency).unwrap().unwrap();
+		assert!(body.ends_with("#EXT-X-ENDLIST\n"), "{body}");
+		body.lines().filter(|line| line.starts_with("#EXT-X-PART:")).count()
+	};
+	let before = parts();
+	assert!(before > 0);
+	broadcaster.set_generation(Some("run-2")).unwrap();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	assert_eq!(parts(), before);
+}
+
 // A segment still open streams each part as it is cut, and its stream is the segment once listed.
 #[tokio::test(start_paused = true)]
 async fn an_open_segment_streams_part_by_part() {
@@ -138,7 +226,7 @@ async fn an_open_segment_streams_part_by_part() {
 		let mut next = std::pin::pin!(chunk(&mut body));
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert!(
-			futures::poll!(next.as_mut()).is_pending(),
+			futures_util::poll!(next.as_mut()).is_pending(),
 			"the next part isn't cut yet"
 		);
 		frames(&mut live.media, 3_000, 4_200);
@@ -156,7 +244,7 @@ async fn an_open_segment_streams_part_by_part() {
 
 // A range waits for the parts holding its bytes. An open-ended one on an open segment answers
 // the part holding its start, its length still unknown. AVPlayer asks a preload hint's
-// open-ended range with an end of 2^53 - 1: closed, so it waits for the segment to finish.
+// open-ended range with the RFC-recommended end of 2^53 - 1, which has the same behavior.
 #[tokio::test(start_paused = true)]
 async fn a_range_waits_for_its_parts() {
 	let mut live = Live::new().await;
@@ -214,28 +302,23 @@ async fn a_range_waits_for_its_parts() {
 	);
 	let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 	assert_eq!(body, [&first[first.len() - 5..], &second[..10]].concat());
-	kio::clock::sleep(Duration::from_millis(100)).await;
-	assert!(
-		avplayer.iter().all(|request| !request.is_finished()),
-		"a huge end waits for the segment to finish"
-	);
 
-	frames(&mut live.media, 3_400, 4_200);
-	let parts = live.parts(1).await;
-	let whole = parts.concat();
-	let total = whole.len() as u64;
-	assert_eq!(parts[1], second);
 	for request in avplayer {
 		let response = request.await.unwrap();
 		assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
 		assert_eq!(
 			header_of(&response, header::CONTENT_RANGE),
-			Some(format!("bytes {len}-{}/{total}", total - 1).as_str()),
-			"the rest of the finished segment"
+			Some(format!("bytes {len}-{}/*", len + second.len() as u64 - 1).as_str()),
+			"the recommended open range answers the hinted part"
 		);
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-		assert_eq!(body, whole[len as usize..]);
+		assert_eq!(body, second);
 	}
+
+	frames(&mut live.media, 3_400, 4_200);
+	let parts = live.parts(1).await;
+	let whole = parts.concat();
+	let total = whole.len() as u64;
 
 	// Listed, every range knows the length.
 	for (range, first, last) in [

@@ -52,6 +52,8 @@ pub(super) struct Relabelled {
 	/// Whether openh264 outputs the access unit's picture as soon as it
 	/// decodes, by the SPS its first slice uses, or `None` when that is unknown.
 	pub immediate: Option<bool>,
+	/// Whether the access unit holds a slice, so should become a picture.
+	pub coded: bool,
 }
 
 /// The parameter sets seen so far, by ID: how openh264 outputs each SPS, and
@@ -84,10 +86,12 @@ impl Sequences {
 		let data = access_unit.as_ref();
 		let mut relabelled = Vec::new();
 		let mut immediate = None;
+		let mut coded = false;
 		let Some((offset, size)) = annexb::find_start_code(data) else {
 			return Relabelled {
 				access_unit: None,
 				immediate,
+				coded,
 			};
 		};
 		let mut start = offset + size;
@@ -104,13 +108,17 @@ impl Sequences {
 			match header & 0x1f {
 				// The first slice: its PPS names the SPS that sets the output order.
 				1 | 5 => {
+					coded = true;
 					immediate = slice_pps(nal)
 						.and_then(|pps| self.pps[usize::from(pps)])
 						.and_then(|sps| self.sps[usize::from(sps)]);
 					break;
 				}
 				// Data partitions, and the slice extensions of SVC (20) and MVC (21).
-				2..=4 | 20 | 21 => break,
+				2..=4 | 20 | 21 => {
+					coded = true;
+					break;
+				}
 				// An SPS that does not parse is no sequence openh264 would start.
 				SPS => {
 					if let Some(parsed) = parse_sps(nal) {
@@ -139,6 +147,7 @@ impl Sequences {
 			return Relabelled {
 				access_unit: None,
 				immediate,
+				coded,
 			};
 		}
 
@@ -157,6 +166,7 @@ impl Sequences {
 		Relabelled {
 			access_unit: Some(out.into()),
 			immediate,
+			coded,
 		}
 	}
 }
@@ -360,6 +370,7 @@ mod tests {
 			let Relabelled {
 				access_unit: Some(relabelled),
 				immediate,
+				coded: true,
 			} = sequences.relabel(&unit.payload)
 			else {
 				assert!(

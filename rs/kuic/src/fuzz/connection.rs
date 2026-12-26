@@ -459,6 +459,7 @@ struct Wire {
 
 impl Wire {
 	/// Queue what `from` transmitted toward `to`'s side, split into its datagrams.
+	#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 	fn send(&mut self, now: Instant, from: SocketAddr, to: &mut Peer, data: &[u8], transmit: Transmit) {
 		for datagram in data.chunks(transmit.segment_size.unwrap_or(data.len()).max(1)) {
 			if let Err(violation) = self.rules.sent(now, from, transmit.remote, datagram) {
@@ -1121,6 +1122,7 @@ fn datagram_byte(seq: u64, i: u64) -> u8 {
 }
 
 /// Check a datagram against the sender's record and return the sequence number it carries.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_datagram(datagram: &Bytes, sent: &[usize]) -> u64 {
 	let (seq, payload) = datagram
 		.split_first_chunk::<8>()

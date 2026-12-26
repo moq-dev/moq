@@ -128,6 +128,16 @@ class Klv(unittest.TestCase):
             "missing", edit(self.source, at, lambda out, at: out.__setitem__(slice(at, at + tslib.SIZE), null()))
         )
 
+    def test_a_lost_start_fails_unless_the_capture_starts_there(self):
+        # The stream's first 1.5 s gone, from a capture that has everything else from the start.
+        for route, lost in ((klv.ASYNC_PID, 15), (klv.SYNC_PID, 38)):
+            capture = self.source
+            for pes in self.pes[route][:lost]:
+                at = pes.at // tslib.SIZE * tslib.SIZE
+                capture = edit(capture, at, lambda out, at: out.__setitem__(slice(at, at + tslib.SIZE), null()))
+            with self.subTest(route=route):
+                self.assertFails("join", capture)
+
     def test_a_changed_byte_fails(self):
         at = self.pes[klv.ASYNC_PID][1].at + 30
         self.assertFails("bytes", edit(self.source, at, lambda out, at: out.__setitem__(at, out[at] ^ 1)))

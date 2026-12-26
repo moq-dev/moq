@@ -26,6 +26,7 @@ const EDGE: LiveEdge = LiveEdge {
 	latest: Some(100),
 	largest: Some(Location { group: 100, object: 4 }),
 	next: Some(Location { group: 100, object: 5 }),
+	reported: None,
 };
 
 /// A start past the live edge is what the subscriber asked for, so it is used as given.
@@ -44,7 +45,7 @@ async fn a_future_start_is_not_clamped_to_the_live_edge() {
 	let mut subscriber = track.subscribe(None);
 	subscriber.set_range(9..);
 	assert!(
-		futures::poll!(std::pin::pin!(subscriber.recv_group())).is_pending(),
+		futures_util::poll!(std::pin::pin!(subscriber.recv_group())).is_pending(),
 		"a future start must wait for its group rather than serving the live edge"
 	);
 
@@ -52,6 +53,43 @@ async fn a_future_start_is_not_clamped_to_the_live_edge() {
 	track.create_empty(group::Info { start: 9 }).unwrap().finish().unwrap();
 	let group = subscriber.recv_group().await.unwrap().expect("group 9");
 	assert_eq!(group.start, 9);
+}
+
+/// An update's range replaces the held one whole, wherever the two lie: one starting past the
+/// held end keeps its start, rather than asking the route for everything from the oldest group.
+#[test]
+fn an_updated_range_replaces_a_disjoint_one() {
+	let absolute = |start: u64, end: Option<u64>| Filter::Absolute {
+		start: Location {
+			group: start,
+			object: 0,
+		},
+		end: end.map(|group| EndLocation { group, object: None }),
+	};
+	let held = [(4, Some(5)), (4, None)];
+	let updates = [
+		(0, Some(1)),
+		(3, Some(4)),
+		(5, Some(9)),
+		(6, Some(7)),
+		(8, Some(9)),
+		(8, None),
+	];
+	for (from, to) in held {
+		for (start, end) in updates {
+			let mut subscription = Subscription::default().with_span(Some(from), to.map(|to| to + 1));
+			let filter = absolute(start, end);
+			filter_range(filter, EDGE)
+				.unwrap()
+				.request(&mut subscription, filter, EDGE, true, None);
+			let expected = track::Range::from(track::Start::Time(start)).with_end(end);
+			assert_eq!(
+				subscription.ranges,
+				[expected],
+				"from {from}..={to:?} to {start}..={end:?}"
+			);
+		}
+	}
 }
 
 /// An absolute start and end retain their bounds on every draft.
@@ -116,6 +154,7 @@ fn next_object_without_a_precise_edge_waits_for_the_next_group() {
 		latest: Some(100),
 		largest: None,
 		next: Some(Location { group: 101, object: 0 }),
+		reported: None,
 	};
 	let msg = subscribe(Filter::NextObject);
 	assert_eq!(
@@ -170,6 +209,7 @@ fn relative_counts_from_the_largest_group_over_an_empty_newest_group() {
 		latest: Some(1),
 		largest: Some(Location { group: 0, object: 2 }),
 		next: Some(Location { group: 0, object: 3 }),
+		reported: None,
 	};
 	let msg = subscribe(Filter::Relative(1));
 	assert_eq!(
@@ -346,7 +386,7 @@ fn subscribe_ok_reports_a_staged_replay() {
 		let request = broadcast.reserve_track("video").unwrap();
 		let cache = broadcast.consume().track("video").unwrap();
 		let snapshot = std::thread::spawn(move || {
-			futures::executor::block_on(async {
+			pollster::block_on(async {
 				let mut track = cache.subscribe(None).await.unwrap();
 				kio::wait(|waiter| track.poll_live(waiter)).await;
 				live_edge(&cache).largest

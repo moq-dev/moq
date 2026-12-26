@@ -1,14 +1,15 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Session as Qmux } from "@moq/qmux";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept } from "../connection/accept.ts";
 import { connect } from "../connection/connect.ts";
 import { inspect } from "../connection/stats.ts";
 import { defined } from "../defined.test-util.ts";
-import { fromTransport, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
+import { fromTransport, ProtocolViolation, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, frameText, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
+import { MAX_RUNS } from "../ledger.ts";
+import { createMockTransportPair, frameText, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
 import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { acceptBudget, Stream, Writer } from "../stream.ts";
@@ -21,6 +22,7 @@ import { Connection, probeLevel } from "./connection.ts";
 import { Datagrams } from "./datagram.ts";
 import { Goaway } from "./goaway.ts";
 import { Group as GroupMessage } from "./group.ts";
+import { Publisher } from "./publisher.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
 import { DataType, StreamId } from "./stream.ts";
 import {
@@ -30,6 +32,7 @@ import {
 	SubscribeEnd,
 	SubscribeStart,
 } from "./subscribe.ts";
+import { Subscriber } from "./subscriber.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import {
 	ALPN,
@@ -44,6 +47,8 @@ import {
 	Version,
 	versionName,
 } from "./version.ts";
+
+const manual = useManualClock();
 
 /** A transport whose `getStats` behaves as described, or is absent entirely. */
 function transport(getStats?: () => Promise<unknown>): WebTransport {
@@ -335,10 +340,10 @@ function qmuxPair(): { client: WebTransport; server: WebTransport } {
 
 // Holds the one-second close deadline on a manual clock, so a test fires it by hand instead of waiting.
 function mockDeadline() {
-	const clock = new Manual();
+	const clock = manual();
 	return {
 		expire: () => clock.advance(Duration.millis(1000)),
-		installed: clock.install(),
+		installed: { close() {} },
 	};
 }
 
@@ -852,6 +857,99 @@ for (const peerClosed of [true, false]) {
 	});
 }
 
+for (const [name, failure, closeCode] of [
+	["an unexpected error", new Error("accept failed"), SessionCode.Internal],
+	["a session error", new SessionError(SessionCode.Timeout, { reason: "accept failed" }), SessionCode.Timeout],
+	["a protocol violation", new ProtocolViolation("accept failed"), SessionCode.ProtocolViolation],
+] as const) {
+	test(`${name} in the driver closes the transport with code ${closeCode}`, async () => {
+		const pair = createMockTransportPair(ALPN_06);
+		Object.defineProperty(pair.client, "incomingBidirectionalStreams", {
+			value: new ReadableStream({ start: (controller) => controller.error(failure) }),
+		});
+		const logged = spyOn(console, "error").mockImplementation(() => {});
+		const connection = new Connection({
+			url: new URL("https://example.com/"),
+			quic: pair.client,
+			version: Version.DRAFT_06,
+		});
+		try {
+			expect(await pair.server.closed).toMatchObject({ closeCode, reason: failure.message });
+			expect(await connection.closed).toMatchObject({ code: closeCode });
+		} finally {
+			connection.abort();
+			logged.mockRestore();
+		}
+	});
+}
+
+// A native transport can surface a closing peer's streams as code-0 resets before its close arrives.
+test("a stream the leaving peer ended without a code closes the transport cleanly", async () => {
+	const pair = createMockTransportPair(ALPN_06);
+	const failure = Object.assign(new Error("reset"), { source: "stream", streamErrorCode: 0 });
+	Object.defineProperty(pair.client, "incomingBidirectionalStreams", {
+		value: new ReadableStream({ start: (controller) => controller.error(failure) }),
+	});
+	const logged = spyOn(console, "error").mockImplementation(() => {});
+	const connection = new Connection({
+		url: new URL("https://example.com/"),
+		quic: pair.client,
+		version: Version.DRAFT_06,
+	});
+	try {
+		expect(await connection.closed).toBeNull();
+	} finally {
+		connection.abort();
+		logged.mockRestore();
+	}
+});
+
+test("teardown waits for the requests being served before closing the publisher", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN_06);
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const serve = spyOn(Publisher.prototype, "runSubscribe").mockImplementation(() => {
+		reached.resolve();
+		return release.promise;
+	});
+	const ended = spyOn(Subscriber.prototype, "close");
+	const closed = spyOn(Publisher.prototype, "close");
+	const connection = new Connection({
+		url: new URL("https://example.com/"),
+		quic: pair.client,
+		version: Version.DRAFT_06,
+	});
+	try {
+		const request = await Stream.open(pair.server, { version: Version.DRAFT_06 });
+		await request.writer.u53(StreamId.Subscribe);
+		await new Subscribe({
+			id: 0n,
+			broadcast: Path.from("room"),
+			track: "video",
+			priority: 0,
+			maxDelay: 0,
+		}).encode(request.writer, Version.DRAFT_06);
+		await reached.promise;
+
+		pair.server.close();
+		await clock.advance(Duration.ZERO);
+		// The received tracks end without waiting on a request.
+		expect(ended).toHaveBeenCalled();
+		expect(closed).not.toHaveBeenCalled();
+
+		release.resolve();
+		await clock.advance(Duration.ZERO);
+		expect(closed).toHaveBeenCalled();
+	} finally {
+		release.resolve();
+		connection.abort();
+		serve.mockRestore();
+		ended.mockRestore();
+		closed.mockRestore();
+	}
+});
+
 test("a malformed complete GOAWAY closes the session", async () => {
 	for (const [alpn, version] of [
 		[ALPN_04, Version.DRAFT_04],
@@ -1000,6 +1098,39 @@ for (const violation of ["a partial group", "a group past the declared end"] as 
 		},
 	);
 }
+
+// A publisher withholding TRACK_INFO can't park group streams without end: one past the cap fails
+// the subscription and lets go of every stream waiting on it, while the session stays up.
+test("too many groups before a track info fail the subscription and release their streams", async () => {
+	const version = Version.DRAFT_07;
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const pair = createMockTransportPair(ALPN_07);
+	const connection = new Connection({ url: new URL("https://relay.example/"), quic: pair.client, version });
+	try {
+		const track = wireOf(connection).consume(Path.from("room")).track("video").subscribe();
+		const ended = track.recvGroup().catch((err: unknown) => err);
+		let subscribe: bigint | undefined;
+		while (subscribe === undefined) {
+			const stream = await Stream.accept(pair.server, version);
+			if (!stream) throw new Error("the subscriber never subscribed");
+			if ((await stream.reader.u53()) !== StreamId.Subscribe) continue;
+			subscribe = (await Subscribe.decode(stream.reader, version)).id;
+		}
+		const stopped: Promise<unknown>[] = [];
+		for (let key = 0n; key <= BigInt(MAX_RUNS); key++) {
+			const writer = await Writer.open(pair.server, { version });
+			await writer.u53(DataType.Group);
+			await new GroupMessage({ subscribe, key }).encode(writer, version);
+			stopped.push(writer.closed.catch((err: unknown) => err));
+		}
+		await Promise.all(stopped);
+		expect(await ended).toMatchObject({ message: "too many groups before TRACK_INFO" });
+		expect(connection.closed.peek()).toBeUndefined();
+	} finally {
+		connection.abort();
+		warn.mockRestore();
+	}
+});
 
 // Lite-07: each endpoint sends everything it says about discovery and routing on one
 // unidirectional Announce Stream, which the peer may only finish.
@@ -1267,6 +1398,34 @@ test("an Announce Stream the peer stops with code 0 over websocket closes moq-li
 	}
 });
 
+// An answer that fails on its own would leave the peer waiting for claims that never come, so the
+// session closes with it.
+test("a failed answer closes a moq-lite-07 session with INTERNAL", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const down = new Producer();
+	const room = down.route(ROOM);
+	const publish = down.consume();
+	const shows = spyOn(wireOf(publish), "shows").mockImplementation(() => {
+		throw new Error("broken origin");
+	});
+	const url = new URL("https://localhost/test");
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ url, transport: pair.server, publish }),
+	]);
+	const listing = client.announced(ROOM);
+	try {
+		expect((await pair.client.closed).closeCode).toBe(SessionCode.Internal);
+		expect(shows).toHaveBeenCalled();
+	} finally {
+		listing.close();
+		client.abort();
+		server.abort();
+		room.broadcast.close();
+		down.close();
+	}
+});
+
 // The peer finishing its Announce Stream is leaving: its routes end, the session stays, and the
 // prefixes it asked for are still answered.
 test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 answering", async () => {
@@ -1311,6 +1470,49 @@ test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 an
 		cam.broadcast.close();
 		room.broadcast.close();
 		for (const origin of [up, down, fromClient, fromServer]) origin.close();
+	}
+});
+
+// Only a peer that takes nothing for 10 seconds while messages wait is cut off: an idle stream has
+// no deadline, and each message taken starts it over.
+test("a moq-lite-07 session closes once its Announce Stream stalls", async () => {
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07);
+	using clock = manual();
+	const connection = new Connection({ url: new URL("https://relay.example/"), quic: pair.client, version });
+	let closed: WebTransportCloseInfo | undefined;
+	void pair.server.closed.then((info) => {
+		closed = info;
+	});
+	try {
+		const stream = AnnounceStream.of(pair.client, version);
+		await stream.send({ status: "ok" });
+		const unis = pair.server.incomingUnidirectionalStreams.getReader();
+		let peer: ReadableStreamDefaultReader<Uint8Array>;
+		do {
+			peer = defined((await unis.read()).value).getReader();
+		} while (defined((await peer.read()).value)[0] !== DataType.Announce);
+
+		// Every message was taken, so nothing waits.
+		await clock.advance(Duration.secs(60));
+		expect(closed).toBeUndefined();
+
+		// More than the transport buffers for a peer that stopped reading.
+		const sent = stream.send(...Array.from({ length: 1000 }, () => ({ status: "ok" }) as const));
+		sent.catch(() => {});
+		await clock.advance(Duration.millis(9_999));
+		expect(closed).toBeUndefined();
+
+		// The peer takes one message, which starts the deadline over.
+		await peer.read();
+		await clock.advance(Duration.millis(9_999));
+		expect(closed).toBeUndefined();
+		await clock.advance(Duration.millis(1));
+		expect(closed).toEqual({ closeCode: SessionCode.Timeout, reason: "announce stream stalled" });
+		expect(connection.closed.peek()).toMatchObject({ code: SessionCode.Timeout });
+		await expect(sent).rejects.toThrow();
+	} finally {
+		connection.abort();
 	}
 });
 

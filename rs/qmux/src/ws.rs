@@ -1,6 +1,7 @@
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+use crate::pacing::Paced;
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
 use kuic::Side;
@@ -63,8 +64,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates. QMux does not
-	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
+	/// and application protocol, which the handshake negotiates. Set rates through
+	/// [`Session::pacer`]. A rate in kuic limits fails setup with [`Error::InvalidConfig`].
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -108,8 +109,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 			Side::Client => tungstenite::protocol::Role::Client,
 			Side::Server => tungstenite::protocol::Role::Server,
 		};
-		let ws = WebSocketStream::from_raw_socket(self.io, role, Some(capped(&config))).await;
+		let mut io = Paced::new(self.io);
+		io.socket = self.socket_stats.clone();
+		let pacer = io.pacer();
+		let ws = WebSocketStream::from_raw_socket(io, role, Some(capped(&config))).await;
 		let mut transport = WsTransport::new(ws, Address::Uri);
+		transport.pacer = Some(pacer);
 		if let Some(stats) = self.socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
@@ -119,12 +124,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 
 /// A WebSocket carrying a session over `T`, the transport an accepted or upgraded WebSocket
 /// session's [`Driver`] runs.
-pub struct Transport<T>(WsTransport<WebSocketStream<T>>);
+pub struct Transport<T>(WsTransport<WebSocketStream<Box<Paced<T>>>>);
 
 crate::transport::forward!(Transport<T>, AsyncRead + AsyncWrite + Unpin);
 
 /// The WebSocket a [`Client`] dialed, the transport its session's [`Driver`] runs.
-pub struct Dialed(WsTransport<WebSocketStream<MaybeTlsStream<TcpStream>>>);
+pub struct Dialed(WsTransport<WebSocketStream<MaybeTlsStream<Box<Paced<TcpStream>>>>>);
 
 crate::transport::forward!(Dialed);
 
@@ -178,8 +183,8 @@ impl Client {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates. QMux does not
-	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
+	/// and application protocol, which the handshake negotiates. Set rates through
+	/// [`Session::pacer`]. A rate in kuic limits fails setup with [`Error::InvalidConfig`].
 	///
 	/// Establishment waits for the peer's transport parameters and fails with
 	/// [`Error::HandshakeTimeout`] if the configured [`Config::handshake_timeout`]
@@ -225,24 +230,31 @@ impl Client {
 
 		let ws_config = capped(&self.session);
 
-		// `true` disables Nagle: records are already batched, see `Server::accept`.
-		let (ws_stream, response) = {
-			let connector = match (
-				&self.tls,
-				request
-					.uri()
-					.scheme_str()
-					.is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss")),
-			) {
-				(Some(tls), _) => Some(tokio_tungstenite::Connector::Rustls(tls.clone())),
-				(None, true) => Some(tokio_tungstenite::Connector::Rustls(platform_tls()?)),
-				(None, false) => None,
-			};
-			let upgrade = tokio_tungstenite::connect_async_tls_with_config(request, Some(ws_config), true, connector);
-			crate::config::within(deadline, upgrade)
-				.await?
-				.map_err(Error::websocket)?
+		// Install the byte limits before tungstenite takes ownership of the socket.
+		let secure = matches!(
+			tungstenite::client::uri_mode(request.uri()).map_err(Error::websocket)?,
+			tungstenite::stream::Mode::Tls
+		);
+		let connector = match (&self.tls, secure) {
+			(Some(tls), _) => Some(tokio_tungstenite::Connector::Rustls(tls.clone())),
+			(None, true) => Some(tokio_tungstenite::Connector::Rustls(platform_tls()?)),
+			(None, false) => None,
 		};
+		let host = request
+			.uri()
+			.host()
+			.ok_or(Error::InvalidServerName)?
+			.trim_matches(['[', ']']);
+		let port = request.uri().port_u16().unwrap_or(if secure { 443 } else { 80 });
+		let tcp = crate::config::within(deadline, TcpStream::connect((host, port))).await??;
+		let socket_stats = crate::tcp::adopt(&tcp)?;
+		let mut io = Paced::new(tcp);
+		io.socket = socket_stats.clone();
+		let pacer = io.pacer();
+		let upgrade = tokio_tungstenite::client_async_tls_with_config(request, io, Some(ws_config), connector);
+		let (ws_stream, response) = crate::config::within(deadline, upgrade)
+			.await?
+			.map_err(Error::websocket)?;
 
 		let negotiated = response
 			.headers()
@@ -262,16 +274,12 @@ impl Client {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		let (tcp, handshake) = match ws_stream.get_ref() {
-			MaybeTlsStream::Plain(tcp) => (Some(tcp), None),
-			MaybeTlsStream::Rustls(tls) => (
-				Some(tls.get_ref().0),
-				Some(crate::tls::Handshake::new(tls.get_ref().1.peer_certificates(), None)),
-			),
-			_ => (None, None),
+		let handshake = match ws_stream.get_ref() {
+			MaybeTlsStream::Rustls(tls) => Some(crate::tls::Handshake::new(tls.get_ref().1.peer_certificates(), None)),
+			_ => None,
 		};
-		let socket_stats = tcp.map(crate::tcp::adopt).transpose()?.flatten();
 		let mut transport = WsTransport::new(ws_stream, Address::Uri);
+		transport.pacer = Some(pacer);
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
@@ -351,8 +359,8 @@ impl Server {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates. QMux does not
-	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
+	/// and application protocol, which the handshake negotiates. Set rates through
+	/// [`Session::pacer`]. A rate in kuic limits fails setup with [`Error::InvalidConfig`].
 	///
 	/// Establishment waits for the peer's transport parameters and fails with
 	/// [`Error::HandshakeTimeout`] if the configured [`Config::handshake_timeout`]
@@ -447,6 +455,8 @@ impl Server {
 			Ok(response)
 		};
 
+		let socket = Paced::new(socket);
+		let pacer = socket.pacer();
 		let upgrade = tokio_tungstenite::accept_hdr_async_with_config(socket, callback, Some(capped(&self.session)));
 		let ws = crate::config::within(deadline, upgrade).await?;
 		let negotiated = negotiated.lock().unwrap().take();
@@ -462,9 +472,9 @@ impl Server {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		WsTransport::new(ws, Address::Uri)
-			.start(Side::Server, config, Transport)
-			.await
+		let mut transport = WsTransport::new(ws, Address::Uri);
+		transport.pacer = Some(pacer);
+		transport.start(Side::Server, config, Transport).await
 	}
 }
 
@@ -480,7 +490,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn upgraded_draft00_websocket_uses_the_updated_ping_interval() {
-		use futures::{SinkExt, StreamExt};
+		use futures_util::{SinkExt, StreamExt};
 		use tungstenite::{Message, protocol::Role};
 
 		for initial in [None, Some(Duration::from_secs(30))] {

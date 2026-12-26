@@ -3,6 +3,9 @@
 # UndefinedBehaviorSanitizer (Linux), run the probe, and prove each sanitizer still fires on one
 # of the probe's negative controls (its `fault` modes). Nightly runs it.
 #
+# Clang compiles both, so this is also their Clang coverage: `just check` builds them with the dev
+# shell's GCC, and platform.yml with MSVC.
+#
 # The C and C++ wrapper sources are instrumented; the moq-ffi staticlib is not. moq-ffi
 # allocates through the system allocator, which the sanitizer runtime linked into the probe
 # intercepts, so LSan also tracks the Rust objects behind a handle without a nightly toolchain
@@ -33,9 +36,9 @@ fi
 cd "$(dirname "${BASH_SOURCE[0]}")/../$lang"
 
 # -fno-sanitize-recover makes UBSan abort on its first report rather than log and continue.
-# -fstrict-overflow undoes the Nix compiler wrapper's -fno-strict-overflow hardening, which
+# -fno-wrapv undoes the -fwrapv hardening Nix's compiler wrapper adds in the dev shell, which
 # defines signed overflow and so silently drops UBSan's check for it.
-flags="-fsanitize=address,undefined -fno-sanitize-recover=all -fstrict-overflow -fno-omit-frame-pointer -g"
+flags="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-wrapv -fno-omit-frame-pointer -g"
 # Every report exits with this code, which no other failure (an abort, a CHECK) shares.
 reported=86
 export ASAN_OPTIONS="detect_leaks=1:exitcode=$reported"
@@ -43,6 +46,14 @@ export UBSAN_OPTIONS="print_stacktrace=1:exitcode=$reported"
 
 build=moq/build/sanitize
 prefix="$PWD/$build/prefix"
+
+# Clang comes from outside the dev shell, where it would change every other recipe's `cc`. CMake
+# alone gets it, so moq-ffi's C dependencies still build, and cache, as they do elsewhere.
+clang=$(nix build --inputs-from .. --no-link --print-out-paths nixpkgs#clang)
+compilers=(-DCMAKE_CXX_COMPILER="$clang/bin/clang++")
+if [[ "$lang" == c ]]; then
+    compilers+=(-DCMAKE_C_COMPILER="$clang/bin/clang")
+fi
 
 # Cargo under `mbx exec` compiles Rust uncached, so build moq-ffi's shared default
 # (.cargo/config.toml) first, where mbx caches it, as check.sh does.
@@ -57,7 +68,7 @@ if [[ "$lang" == c ]]; then
     package_flags=(-DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags")
 fi
 "${cmake_command[@]}" -S moq -B "$build/package" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_LIBDIR=lib \
-    "${package_flags[@]}"
+    "${compilers[@]}" "${package_flags[@]}"
 "${cmake_command[@]}" --build "$build/package"
 rm -rf "$prefix"
 cmake --install "$build/package" --prefix "$prefix"
@@ -72,7 +83,7 @@ else
     probes=(probe probe-cxx23)
 fi
 "${cmake_command[@]}" -S moq/test -B "$build/test" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$prefix" \
-    "${consumer_flags[@]}" -DCMAKE_EXE_LINKER_FLAGS="$flags"
+    "${compilers[@]}" "${consumer_flags[@]}" -DCMAKE_EXE_LINKER_FLAGS="$flags"
 "${cmake_command[@]}" --build "$build/test" --parallel
 
 # The wrapper objects must carry both sanitizers' checks, or the probe would only test itself.

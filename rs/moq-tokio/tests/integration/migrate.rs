@@ -143,7 +143,7 @@ fn view(origin: &moq_net::origin::Producer, name: &str) -> tokio::sync::mpsc::Un
 		// A budget, so a group the move delays is late rather than skipped.
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(BUDGET),
+				min: None,
 				max: Some(BUDGET),
 			},
 		)]);
@@ -284,7 +284,7 @@ async fn a_predecessor_serves_until_its_last_subscription_leaves() {
 	read(&mut downstream, GROUPS, &mut down).await;
 	assert_contiguous("the client", &down);
 	assert!(
-		futures::FutureExt::now_or_never(old.closed()).is_none(),
+		futures_util::FutureExt::now_or_never(old.closed()).is_none(),
 		"the old session closed while it still served a subscription"
 	);
 
@@ -325,11 +325,11 @@ async fn a_replacement_does_not_check_what_its_predecessor_learned() {
 	read(&mut downstream, GROUPS, &mut down).await;
 	assert_contiguous("the client", &down);
 	assert!(
-		futures::FutureExt::now_or_never(replacement.closed()).is_none(),
+		futures_util::FutureExt::now_or_never(replacement.closed()).is_none(),
 		"the replacement closed while its predecessor served a subscription"
 	);
 	drop(downstream);
 	assert_closes(&old).await;
-	assert!(futures::FutureExt::now_or_never(replacement.closed()).is_none());
+	assert!(futures_util::FutureExt::now_or_never(replacement.closed()).is_none());
 	assert_eq!(connection.connects(), 2, "the client dialed past its replacement");
 }

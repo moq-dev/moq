@@ -34,11 +34,7 @@ const USE_ALIAS = 0x2n;
 /** Use the type and value carried inline. */
 const USE_VALUE = 0x3n;
 
-/**
- * A credential presented in an `AUTHORIZATION TOKEN` option or parameter.
- *
- * @internal
- */
+/** A binary credential with its wire Token Type. */
 export interface Token {
 	/** The wire Token Type, naming how `value` is encoded. */
 	kind: bigint;
@@ -95,11 +91,8 @@ export class MalformedAuthToken extends Error {
  * @internal
  */
 export function unique(tokens: Token[]) {
-	const same = (a: Token, b: Token) =>
-		a.kind === b.kind && a.value.length === b.value.length && a.value.every((byte, i) => byte === b.value[i]);
-	for (let i = 0; i < tokens.length; i++) {
-		if (tokens.slice(0, i).some((prev) => same(prev, tokens[i]))) throw new MalformedAuthToken();
-	}
+	const distinct = new Set(tokens.map(({ kind, value }) => `${kind}:${value.join()}`));
+	if (distinct.size !== tokens.length) throw new MalformedAuthToken();
 }
 
 /**
@@ -157,7 +150,7 @@ function decode(raw: Uint8Array, setup: boolean): Token {
 			if (setup) throw new ProtocolViolation("AUTHORIZATION TOKEN alias in SETUP");
 			// Section 9.1.3: a cache size of 0 prohibits aliases, so none was ever registered.
 			// Section 8.9 rejects the message, but 0x17 is only a session code (section 12.2),
-			// so the session closes; doc/concept/standard.md records the deviation.
+			// so the session closes; rs/moq-net/INTEROP.md records the deviation.
 			throw new ProtocolViolation("unknown AUTHORIZATION TOKEN alias", {
 				code: IetfSessionCode.UnknownAuthTokenAlias,
 			});

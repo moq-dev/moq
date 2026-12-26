@@ -187,6 +187,35 @@ impl Reorder {
 	/// holds more than 16 frames (H.264 A.3.1, HEVC A.4.2).
 	pub(crate) const MAX_DEPTH: u32 = 16;
 
+	/// What the first (base-layer) SPS in `codec`'s avcC or hvcC `description` declares.
+	fn declared(codec: &hang::catalog::VideoCodec, description: &[u8]) -> Option<Self> {
+		use hang::catalog::VideoCodec;
+
+		match codec {
+			VideoCodec::H264(_) => {
+				crate::codec::h264::sps_reorder(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
+			}
+			VideoCodec::H265(_) => crate::codec::h265::sps_reorder(
+				crate::codec::h265::base_sps(&crate::codec::h265::Hvcc::parse(description).ok()?.sps).ok()??,
+			),
+			_ => None,
+		}
+	}
+
+	/// The longest a picture waits to be presented once decoded: the depth in picture periods. `None`
+	/// when nothing reorders, or no fixed rate says how long a picture lasts.
+	pub(crate) fn jitter(self) -> Option<std::time::Duration> {
+		let (units, scale) = self.period?;
+		if self.depth == 0 || self.depth > Self::MAX_DEPTH || units == 0 || scale == 0 {
+			return None;
+		}
+		// Rounded up, since a consumer sizes its buffer from it.
+		let nanos = (u128::from(self.depth) * u128::from(units) * 1_000_000_000).div_ceil(u128::from(scale));
+		let jitter = std::time::Duration::from_nanos(u64::try_from(nanos).ok()?);
+		// Longer than any decode clock holds a frame, so a bogus period, not a buffer to ask for.
+		(jitter <= crate::container::decode::MAX_REORDER_SPAN).then_some(jitter)
+	}
+
 	/// The minimum decode delay and lookahead in 90 kHz ticks.
 	pub(crate) fn timing(self, framerate: Option<f64>) -> (u64, u64) {
 		let period = match self.period {
@@ -199,6 +228,70 @@ impl Reorder {
 		let lookahead = 1u64.checked_shl(self.depth).unwrap_or(u64::MAX).saturating_mul(period);
 		(delay, lookahead)
 	}
+
+	/// [`Self::bound`] for a rendition read under `config` and its avcC or hvcC `description`.
+	pub(crate) fn inferred(
+		config: &hang::catalog::VideoConfig,
+		description: Option<&[u8]>,
+	) -> crate::container::decode::Bound {
+		let declared = description.and_then(|description| Self::declared(&config.codec, description));
+		let fields = description
+			.filter(|_| matches!(config.codec, hang::catalog::VideoCodec::H264(_)))
+			.and_then(|description| {
+				crate::codec::h264::sps_interlaced(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
+			})
+			.unwrap_or(false);
+		Self::bound(declared, fields, CatalogTiming::new(config))
+	}
+
+	/// How an inferred decode clock bounds the reordering of a rendition whose sequence header
+	/// declares `declared`, for one with no catalog `reorder`.
+	///
+	/// The depth at the header's picture period, or else at the catalog `framerate`, bounds it in
+	/// time. Without either, a picture still reorders no deeper than the header declares, or than
+	/// its level allows at its coded size, so the clock counts that many pictures, twice as many
+	/// and one more for `fields` coded apart, which a depth in frames counts in pairs. A depth of
+	/// zero reorders nothing. With no bound at all, only the reordering the clock has seen bounds
+	/// it. The catalog `jitter` never does: it also covers batching, which reorders nothing.
+	pub(crate) fn bound(
+		declared: Option<Self>,
+		fields: bool,
+		catalog: CatalogTiming,
+	) -> crate::container::decode::Bound {
+		use crate::container::decode::{Bound, MAX_REORDER};
+
+		let (floor, lookahead) = declared.map_or((0, 0), |reorder| reorder.timing(catalog.framerate));
+		match declared.map(|reorder| reorder.depth).or(catalog.level_reorder) {
+			Some(depth) if lookahead == 0 && depth > 0 => Bound::Pictures(match fields {
+				true => depth.min(Self::MAX_DEPTH) * 2 + 1,
+				false => depth.min(Self::MAX_DEPTH),
+			}),
+			_ => Bound::Ticks {
+				floor: floor.min(MAX_REORDER),
+				lookahead: lookahead.min(MAX_REORDER),
+			},
+		}
+	}
+}
+
+/// What a catalog declares about a video rendition's timing, which [`Reorder::bound`] reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct CatalogTiming {
+	/// The `framerate`: the picture period for a sequence header that declares no fixed rate.
+	pub framerate: Option<f64>,
+	/// The deepest reordering the codec and level allow at the coded size, when they bound it
+	/// ([`max_reorder`]) and the profile has B slices: H.264 Baseline reorders nothing in practice.
+	pub level_reorder: Option<u32>,
+}
+
+impl CatalogTiming {
+	pub(crate) fn new(config: &hang::catalog::VideoConfig) -> Self {
+		Self {
+			framerate: config.framerate.filter(|fps| fps.is_finite() && *fps > 0.0),
+			level_reorder: level_reorder(config)
+				.filter(|_| !matches!(&config.codec, hang::catalog::VideoCodec::H264(h264) if h264.profile == 66)),
+		}
+	}
 }
 
 /// The deepest catalog `reorder` a rendition's codec and level can reach: what fits the level's
@@ -206,64 +299,70 @@ impl Reorder {
 /// less the current picture), or the codec's largest buffer when the level or size is unknown.
 /// VP8, VP9 and AV1 present in decode order.
 pub(crate) fn max_reorder(config: &hang::catalog::VideoConfig) -> u32 {
+	level_reorder(config).unwrap_or(match config.codec {
+		// MaxDpbSize is at most 16 pictures, one of them the current.
+		hang::catalog::VideoCodec::H265(_) => 15,
+		_ => Reorder::MAX_DEPTH,
+	})
+}
+
+/// [`max_reorder`] where the codec, level and coded size bound it, else `None`.
+fn level_reorder(config: &hang::catalog::VideoConfig) -> Option<u32> {
 	use hang::catalog::VideoCodec;
 
 	match &config.codec {
 		VideoCodec::H264(h264) => {
 			// level_idc 11 with constraint_set3_flag is level 1b for Baseline, Main and Extended.
 			let level_1b = h264.level == 11 && h264.constraints & 0x10 != 0 && matches!(h264.profile, 66 | 77 | 88);
-			let max_dpb_mbs: Option<u64> = match h264.level {
-				_ if level_1b => Some(396),
-				9 | 10 => Some(396),
-				11 => Some(900),
-				12 | 13 | 20 => Some(2_376),
-				21 => Some(4_752),
-				22 | 30 => Some(8_100),
-				31 => Some(18_000),
-				32 => Some(20_480),
-				40 | 41 => Some(32_768),
-				42 => Some(34_816),
-				50 => Some(110_400),
-				51 | 52 => Some(184_320),
-				60..=62 => Some(696_320),
-				_ => None,
+			let max_dpb_mbs: u64 = match h264.level {
+				_ if level_1b => 396,
+				9 | 10 => 396,
+				11 => 900,
+				12 | 13 | 20 => 2_376,
+				21 => 4_752,
+				22 | 30 => 8_100,
+				31 => 18_000,
+				32 => 20_480,
+				40 | 41 => 32_768,
+				42 => 34_816,
+				50 => 110_400,
+				51 | 52 => 184_320,
+				60..=62 => 696_320,
+				_ => return None,
 			};
 			let frame_mbs = config
 				.coded_width
 				.zip(config.coded_height)
-				.map(|(width, height)| u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)));
-			match max_dpb_mbs.zip(frame_mbs.filter(|mbs| *mbs > 0)) {
-				Some((dpb, frame)) => (dpb / frame).min(u64::from(Reorder::MAX_DEPTH)) as u32,
-				None => Reorder::MAX_DEPTH,
-			}
+				.map(|(width, height)| u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)))
+				.filter(|mbs| *mbs > 0)?;
+			Some((max_dpb_mbs / frame_mbs).min(u64::from(Reorder::MAX_DEPTH)) as u32)
 		}
 		VideoCodec::H265(h265) => {
-			let max_luma_ps: Option<u64> = match h265.level_idc {
-				30 => Some(36_864),
-				60 => Some(122_880),
-				63 => Some(245_760),
-				90 => Some(552_960),
-				93 => Some(983_040),
-				120 | 123 => Some(2_228_224),
-				150 | 153 | 156 => Some(8_912_896),
-				180 | 183 | 186 => Some(35_651_584),
-				_ => None,
+			let luma: u64 = match h265.level_idc {
+				30 => 36_864,
+				60 => 122_880,
+				63 => 245_760,
+				90 => 552_960,
+				93 => 983_040,
+				120 | 123 => 2_228_224,
+				150 | 153 | 156 => 8_912_896,
+				180 | 183 | 186 => 35_651_584,
+				_ => return None,
 			};
-			let samples = config
+			let size = config
 				.coded_width
 				.zip(config.coded_height)
-				.map(|(width, height)| u64::from(width) * u64::from(height));
-			let max_dpb_size = match max_luma_ps.zip(samples) {
-				Some((luma, size)) if size <= luma >> 2 => 16,
-				Some((luma, size)) if size <= luma >> 1 => 12,
-				Some((luma, size)) if size <= (3 * luma) >> 2 => 8,
-				Some(_) => 6,
-				None => 16,
+				.map(|(width, height)| u64::from(width) * u64::from(height))?;
+			let max_dpb_size = match size {
+				size if size <= luma >> 2 => 16,
+				size if size <= luma >> 1 => 12,
+				size if size <= (3 * luma) >> 2 => 8,
+				_ => 6,
 			};
-			max_dpb_size - 1
+			Some(max_dpb_size - 1)
 		}
-		VideoCodec::VP8 | VideoCodec::VP9(_) | VideoCodec::AV1(_) => 0,
-		_ => Reorder::MAX_DEPTH,
+		VideoCodec::VP8 | VideoCodec::VP9(_) | VideoCodec::AV1(_) => Some(0),
+		_ => None,
 	}
 }
 
@@ -276,6 +375,13 @@ pub(crate) struct Hrd {
 	pub bit_rate: u64,
 	/// The CPB's size in bits.
 	pub cpb_size: u64,
+}
+
+impl Hrd {
+	/// The maximum bitrate it declares, or `None` past the 2^53 - 1 a catalog carries.
+	pub fn bitrate(&self) -> Option<u64> {
+		(self.bit_rate < 1 << 53).then_some(self.bit_rate)
+	}
 }
 
 /// The catalog-publishing state a video importer overlays onto every config it resolves.
@@ -322,6 +428,12 @@ impl Catalog {
 		}
 	}
 
+	/// Replace the rates the hint states, for every later publish.
+	pub(crate) fn hint_rates(&mut self, framerate: Option<f64>, bitrate: Option<u64>) {
+		self.hint.framerate = framerate;
+		self.hint.bitrate = bitrate;
+	}
+
 	/// The config the hint alone resolves to, for importers that publish the catalog before parsing
 	/// the stream (a hint carrying a codec). `None` if the hint lacks a codec. See [`VideoHint::to_config`].
 	pub(crate) fn initial_config(&self) -> Option<hang::catalog::VideoConfig> {
@@ -365,6 +477,7 @@ impl Catalog {
 				_ => config.reorder = Some(declared),
 			}
 		}
+		self.jitter(track, &mut config);
 		if self.last.as_ref() == Some(&config) {
 			return Ok(());
 		}
@@ -372,6 +485,24 @@ impl Catalog {
 		track.reconfigure(config.clone())?;
 		self.last = Some(config);
 		Ok(())
+	}
+
+	/// Settle the `jitter` of a config about to be published: the reordering its `reorder` allows at a
+	/// `framerate` only the hint knew, and never less than the track already advertises, which a
+	/// consumer may have sized its buffer from.
+	fn jitter(&self, track: &Track, config: &mut hang::catalog::VideoConfig) {
+		if let (Some(depth), Some(framerate)) = (config.reorder.filter(|depth| *depth > 0), config.framerate)
+			&& let Ok(jitter) = std::time::Duration::try_from_secs_f64(f64::from(depth) / framerate)
+			&& !jitter.is_zero()
+			&& jitter <= crate::container::decode::MAX_REORDER_SPAN
+		{
+			config.jitter = config.jitter.max(Some(jitter));
+		}
+		if let Ok(published) = track.config()
+			&& published.same_identity(config)
+		{
+			config.jitter = config.jitter.max(published.jitter);
+		}
 	}
 
 	/// Overlay the HDR metadata a keyframe carried in band, republishing the last config if it changed.
@@ -450,6 +581,39 @@ mod tests {
 	use super::*;
 	use crate::container::Frame;
 
+	/// A hint supplies the frame rate an SPS leaves out, and its own jitter only raises the reordering.
+	#[test]
+	fn a_hinted_framerate_times_the_declared_reorder() {
+		let _clock = crate::clock::mock();
+		let ms = std::time::Duration::from_millis;
+		for (framerate, jitter, expected) in [
+			(Some(50.0), None, Some(ms(40))),
+			(Some(50.0), Some(ms(10)), Some(ms(40))),
+			(Some(50.0), Some(ms(90)), Some(ms(90))),
+			(None, None, None),
+			// Longer than any decoder holds a frame: a bogus rate, not a buffer to ask for.
+			(Some(0.001), None, None),
+		] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+			let raw = broadcast
+				.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+				.unwrap();
+			let wire = crate::catalog::hang::Wire::legacy(crate::container::Kind::Video);
+			let mut track = catalog.video(raw, wire, None).unwrap();
+			let mut config =
+				hang::catalog::VideoConfig::new("avc3.64001f".parse::<hang::catalog::VideoCodec>().unwrap());
+			config.reorder = Some(2);
+			let hint = VideoHint {
+				framerate,
+				jitter,
+				..Default::default()
+			};
+			Catalog::new(hint).publish(&mut track, config).unwrap();
+			assert_eq!(catalog.snapshot().video.renditions["video"].jitter, expected);
+		}
+	}
+
 	#[test]
 	fn decoder_changes_mint_fresh_names_but_size_and_estimates_stay_in_place() {
 		let _clock = crate::clock::mock();
@@ -491,10 +655,11 @@ mod tests {
 		assert_eq!(track.name(), "video");
 		config.description = Some(bytes::Bytes::from_static(b"second"));
 		publishing.publish(&mut track, config.clone()).unwrap();
-		let second = track.name().to_string();
-		assert_ne!(second, "video");
-		assert!(!catalog.snapshot().video.renditions.contains_key("video"));
-		assert_eq!(catalog.snapshot().video.renditions[&second], config);
+		let second = track.demand().name().to_string();
+		assert_eq!(track.name(), "video");
+		assert_eq!(second, "video/1");
+		config.track = Some(second.clone());
+		assert_eq!(catalog.snapshot().video.renditions["video"], config);
 		assert_eq!(old.largest().map(|p| p.group), Some(0));
 		assert!(
 			old.poll_closed(&kio::Waiter::noop()).is_ready(),
@@ -512,8 +677,8 @@ mod tests {
 		assert_eq!(track.track().largest().map(|p| p.group), Some(0));
 		config.description = Some(bytes::Bytes::from_static(b"first"));
 		publishing.publish(&mut track, config).unwrap();
-		assert_ne!(track.name(), "video");
-		assert_ne!(track.name(), second);
+		assert_eq!(track.name(), "video");
+		assert_eq!(track.demand().name(), "video/2");
 		let _finished = track.finish().unwrap();
 	}
 }

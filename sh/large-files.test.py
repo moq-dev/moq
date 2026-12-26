@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_env import real_tool
+
 ROOT = Path(__file__).resolve().parent.parent
 CAP = 500 * 1024
 
@@ -19,12 +21,11 @@ class LargeFilesTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("large-files.sh", "changed.sh"):
-            shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
+        shutil.copy(ROOT / "sh/large-files.sh", self.repo / "sh")
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for command in ("bash", "git", "sort", "wc", "mktemp", "rm", "cp"):
-            (self.bin / command).symlink_to(shutil.which(command))
+        for command in ("bash", "git", "quest", "wc", "mktemp", "rm", "cp"):
+            (self.bin / command).symlink_to(real_tool(command))
         self.env = dict(os.environ, PATH=str(self.bin), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.env.pop("GITHUB_BASE_REF", None)
         self.git("init", "-q", "-b", "main")

@@ -7,7 +7,7 @@
 //!
 //! Run with `cargo bench -p moq-tokio --bench fanout`.
 
-use futures::{StreamExt as _, stream::FuturesUnordered};
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use moq_tokio::quic::driver::{
 	Limits, client,
 	connection::Connection,

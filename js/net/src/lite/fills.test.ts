@@ -1,20 +1,22 @@
 // The rules a lite-07 copy's `RangeFills` settles its fills by. Mirrors the tests in the Rust
 // `lite/subscriber/fills.rs`.
+
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { defined } from "../defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "../error.ts";
-import { hooks, type Run } from "../internal.ts";
+import { hooks, type Run, staleHole } from "../internal.ts";
 import { GRACE, MAX_RUNS } from "../ledger.ts";
-import { manual } from "../mock.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timestamp } from "../time.ts";
 import type { FillGroups, Producer } from "../track.ts";
 import {
 	dropped,
+	MAX_DROPPED,
 	passing,
 	RangeFills,
 	type RecoveryHandle,
@@ -25,6 +27,8 @@ import {
 	stale,
 } from "./fills.ts";
 import { Version } from "./version.ts";
+
+const manual = useManualClock();
 
 test("recovery FIN preserves an OLD the proven tail forgot", () => {
 	const tail = new Tail({ proven: true });
@@ -119,6 +123,60 @@ function recoveries() {
 	};
 	return { opened, recover };
 }
+
+test("a shared recovery keeps the widest budget including history", async () => {
+	using clock = manual();
+	for (const max of [Duration.millis(6000), Duration.millis(2000), null]) {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { maxAge: null }));
+		hooks.createEmpty(track, 4n).finish();
+		const requests = track.requests();
+		const { opened, recover } = recoveries();
+		const ages: (number | null)[] = [];
+		const fills = new RangeFills(track, Version.DRAFT_07, (groups, priority, age) => {
+			ages.push(age);
+			return recover(groups, priority);
+		});
+		fills.finishFeed();
+		const readers = [];
+		for (const [end, budget] of [
+			[1n, max],
+			[3n, Duration.millis(2000)],
+		] as const) {
+			const reader = track.subscribe(withMax({ ranges: [{ end }], delay: { max: budget }, order: "ascending" }));
+			readers.push(reader);
+			void reader
+				.ordered()
+				.nextGroup()
+				.catch(() => undefined);
+			await clock.advance(Duration.ZERO);
+			fills.push(defined(await requests.requestedFill()));
+		}
+		fills.poll(new Tail(), true);
+		expect(ages).toEqual([max?.asMillis() ?? null]);
+		if (max !== null) {
+			// Only the early reader still needs the prefix after the other adopts OLD.
+			hooks.dropTrackGroups(track, 0n, 4n, staleHole(2000));
+			opened[0].refuse({ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) });
+			fills.poll(new Tail(), true);
+			expect(ages).toEqual([max.asMillis()]);
+			await clock.advance(Duration.ZERO);
+			fills.poll(new Tail(), true);
+			// One as narrow as the verdict settles on it too, wherever its range ends.
+			const wider = max.asMillis() > 2000;
+			expect(ages).toEqual(wider ? [max.asMillis(), null] : [max.asMillis()]);
+			if (wider) expect(opened[1].groups).toEqual({ start: 0n, end: 2n });
+			opened[0].finish([{ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) }]);
+			await clock.advance(Duration.ZERO);
+			fills.poll(new Tail(), true);
+			expect(opened).toHaveLength(wider ? 2 : 1);
+		}
+		for (const reader of readers) reader.close();
+		fills.close();
+		requests.close();
+		broadcast.close();
+	}
+});
 
 test("range fills: a fill of more than one group joins the subscription's ranges", async () => {
 	const peer = await missing();
@@ -324,6 +382,8 @@ test("range fills: a lost wait releases what it listened to", async () => {
 	fills.poll(tail, true);
 	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
+	// The parked reader registers again for what the setup woke it with.
+	await yieldNow();
 
 	// Count the change listeners every signal still holds.
 	const original = Signal.prototype.changed;
@@ -709,3 +769,238 @@ test("range fills: a recovery's stream ending wakes the fills", async () => {
 	fills.close();
 	peer.close();
 });
+
+/** `count` separate groups from group 1, with one between each two. */
+const alternating = (count: number): Run[] =>
+	Array.from({ length: count }, (_, i) => ({ start: BigInt(2 * i + 1), end: BigInt(2 * i + 2) }));
+
+// A copy holding group `edge` alone, and the fills of `ranges` its readers ask of it.
+async function filling(ranges: { start: bigint; end?: bigint }[], edge = 100n) {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	hooks.createEmpty(track, edge).finish();
+	const requests = track.requests();
+	const readers: { close(): void }[] = [];
+	const fills: FillGroups[] = [];
+	for (const range of ranges) {
+		const reader = track.subscribe(withMax({ ranges: [range], delay: { max: null }, order: "ascending" }));
+		readers.push(reader);
+		void reader
+			.ordered()
+			.nextGroup()
+			.catch(() => undefined);
+		fills.push(defined(await requests.requestedFill()));
+	}
+	return {
+		track,
+		fills,
+		close() {
+			for (const fill of fills) fill.close();
+			for (const reader of readers) reader.close();
+			requests.close();
+			broadcast.close();
+		},
+	};
+}
+
+test("range fills: a cancelled recovery gives its place to the drops waiting", async () => {
+	const peer = await filling([{ start: 0n }]);
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(peer.track, Version.DRAFT_07, recover);
+	const tail = new Tail({ proven: true });
+	fills.push(peer.fills[0]);
+	fills.poll(tail, true);
+	const runs = alternating(MAX_DROPPED + 2);
+	for (const { start, end } of runs) fills.refuse(start, end, scoped(new NotFound("dropped")));
+	fills.poll(tail, true);
+	expect(opened.map(({ groups }) => groups)).toEqual(runs.slice(0, MAX_DROPPED));
+	// Those waiting stay off the subscription, which dropped them for good.
+	for (const { start } of runs)
+		expect(fills.ask.groups.some((run) => run.start <= start && start < run.end)).toBe(false);
+
+	// Group 1 landed another way, so its recovery is owed nothing.
+	defined(peer.fills[0].accept(1n)).finish();
+	fills.poll(tail, true);
+	expect(opened[0].cancelled).toBe(true);
+	await fills.changed(tail, peer.track.demand());
+	fills.poll(tail, true);
+	expect(opened.map(({ groups }) => groups)).toEqual(runs.slice(0, MAX_DROPPED + 1));
+	fills.close();
+	peer.close();
+});
+
+test("range fills: dropped groups only declared skips part share one recovery", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	hooks.createEmpty(track, 200n).finish();
+	// Far more expired groups than may be recovered at once, each a key apart, the last past keys
+	// nobody accounts for.
+	const runs = alternating(10 * MAX_DROPPED);
+	const last = defined(runs.at(-1));
+	hooks.skipTrackGroups(track, 0n, 1n);
+	for (const { end } of runs.slice(0, -1)) hooks.skipTrackGroups(track, end, end + 1n);
+	const requests = track.requests();
+	const reader = track.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: null }, order: "ascending" }));
+	void reader
+		.ordered()
+		.nextGroup()
+		.catch(() => undefined);
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(track, Version.DRAFT_07, recover);
+	const held: FillGroups[] = [];
+	for (const _ of runs) {
+		held.push(defined(await requests.requestedFill()));
+		fills.push(defined(held.at(-1)));
+	}
+	const tail = new Tail({ proven: true });
+	fills.poll(tail, true);
+	expect(fills.ask.groups).toEqual([{ start: 1n, end: 200n }]);
+
+	const apart = { start: last.end + 5n, end: last.end + 6n };
+	for (const { start, end } of [...runs, apart]) fills.refuse(start, end, scoped(new NotFound("dropped")));
+	fills.poll(tail, true);
+	expect(opened.map(({ groups }) => groups)).toEqual([{ start: 1n, end: last.end }, apart]);
+
+	// Its refusals answer every group it spans.
+	for (const { start, end } of runs) opened[0].refuse({ start, end, refusal: passing(new NotFound("gone")) });
+	fills.poll(tail, true);
+	expect(runs.filter(({ start }) => held.some((fill) => fill.isWanted(start)))).toEqual([]);
+	expect(held.some((fill) => fill.isWanted(apart.start))).toBe(true);
+	expect(opened).toHaveLength(2);
+	fills.close();
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+test("range fills: skips the track forgets meanwhile still join what they part", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	// More skips and drops than a track remembers, together.
+	const runs = alternating(600);
+	const end = defined(runs.at(-1)).end;
+	hooks.createEmpty(track, end + 1n).finish();
+	hooks.skipTrackGroups(track, 0n, 1n);
+	for (const run of runs) hooks.skipTrackGroups(track, run.end, run.end + 1n);
+	const requests = track.requests();
+	const reader = track.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: null }, order: "ascending" }));
+	void reader
+		.ordered()
+		.nextGroup()
+		.catch(() => undefined);
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(track, Version.DRAFT_07, recover);
+	for (const _ of runs) fills.push(defined(await requests.requestedFill()));
+	const tail = new Tail({ proven: true });
+	fills.poll(tail, true);
+	expect(fills.ask.groups).toEqual([{ start: 1n, end }]);
+
+	const owed = runs.slice(0, 100);
+	for (const run of runs.slice(owed.length)) hooks.dropTrackGroups(track, run.start, run.end, { reason: "drop" });
+	expect(hooks.skippedOn(track, 2n, 3n)).toEqual([]);
+	for (const run of owed) fills.refuse(run.start, run.end, scoped(new NotFound("dropped")));
+	fills.poll(tail, true);
+	expect(opened.map(({ groups }) => groups)).toEqual([{ start: 1n, end: defined(owed.at(-1)).end }]);
+	fills.close();
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+test("range fills: a recovery dropping separate stale groups opens a bounded number more", async () => {
+	const peer = await filling([{ start: 0n }]);
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(peer.track, Version.DRAFT_07, recover);
+	const tail = new Tail({ proven: true });
+	fills.push(peer.fills[0]);
+	fills.finishFeed();
+	fills.poll(tail, true);
+	expect(opened.map(({ groups }) => groups)).toEqual([{ start: 0n, end: 100n }]);
+	const old = alternating(20);
+	for (const { start, end } of old) opened[0].refuse({ start, end, refusal: stale(new StreamError(StreamCode.Old)) });
+	for (let pass = 0; pass < 3; pass++) fills.poll(tail, true);
+	expect(opened.slice(1).map(({ groups }) => groups)).toEqual(old.slice(0, MAX_DROPPED));
+	opened[1].finish([{ ...old[0], refusal: passing(new NotFound("gone")) }]);
+	await yieldNow();
+	fills.poll(tail, true);
+	expect(opened.slice(1).map(({ groups }) => groups)).toEqual(old.slice(0, MAX_DROPPED + 1));
+	fills.close();
+	peer.close();
+});
+
+test("range fills: groups dropped before the feed ended stay capped after it", async () => {
+	const peer = await filling([{ start: 0n }]);
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(peer.track, Version.DRAFT_07, recover);
+	const tail = new Tail({ proven: true });
+	fills.push(peer.fills[0]);
+	fills.poll(tail, true);
+	const runs = alternating(20);
+	for (const { start, end } of runs) {
+		tail.drop(start, end, StreamCode.Cancel);
+		fills.refuse(start, end, scoped(new NotFound("dropped")));
+	}
+	fills.poll(tail, true);
+	for (let next = 0; next < runs.length; next++) {
+		opened[next].finish([{ ...opened[next].groups, refusal: passing(new NotFound("gone")) }]);
+		await yieldNow();
+		fills.poll(tail, true);
+	}
+	expect(opened.map(({ groups }) => groups)).toEqual(runs);
+	// The groups between are dropped too, separate as the reader still waits on group 0, and the feed ends.
+	const between = runs.map(({ end }) => ({ start: end, end: end + 1n }));
+	for (const { start, end } of between) tail.drop(start, end, StreamCode.Cancel);
+	fills.finishFeed();
+	for (let pass = 0; pass < 3; pass++) fills.poll(tail, true);
+	// Beside those nobody dropped, which are asked for at once.
+	const again = opened.slice(runs.length).filter(({ groups }) => groups.start > 0n && groups.end <= 41n);
+	expect(again.map(({ groups }) => groups)).toEqual(between.slice(0, MAX_DROPPED));
+	fills.close();
+	peer.close();
+});
+
+test("range fills: the groups between more drops than the ledger remembers stay capped", async () => {
+	const count = MAX_RUNS + 100;
+	const peer = await filling([{ start: 0n }], BigInt(2 * count + 1));
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(peer.track, Version.DRAFT_07, recover);
+	const tail = new Tail({ proven: true });
+	fills.push(peer.fills[0]);
+	fills.poll(tail, true);
+	for (const { start, end } of alternating(count)) {
+		tail.drop(start, end, StreamCode.Cancel);
+		fills.refuse(start, end, scoped(new NotFound("dropped")));
+	}
+	// The tail forgot which of the oldest it was told of, so it takes them all for spent.
+	expect(tail.spent(0n, 1n)).toEqual([{ start: 0n, end: 1n }]);
+	fills.poll(tail, true);
+	expect(opened).toHaveLength(MAX_DROPPED);
+	fills.close();
+	peer.close();
+});
+
+// Only what a publisher gives up waits for a place: a reader's fill never waits on another's.
+for (const [name, version] of [
+	["before lite-07", Version.DRAFT_06],
+	["after a lite-07 feed ends", Version.DRAFT_07],
+	["of evicted history on a live lite-07 feed", Version.DRAFT_07],
+] as const) {
+	test(`range fills: every fill is asked for at once ${name}`, async () => {
+		const ranges = Array.from({ length: 3 * MAX_DROPPED }, (_, i) => ({
+			start: BigInt(4 * i),
+			end: BigInt(4 * i),
+		}));
+		const peer = await filling(ranges);
+		const { opened, recover } = recoveries();
+		const fills = new RangeFills(peer.track, version, recover);
+		const tail = new Tail({ proven: version === Version.DRAFT_07 });
+		// The feed delivered them all, and the cache let them go.
+		if (name.startsWith("of evicted")) tail.account(0n, 100n);
+		else fills.finishFeed();
+		for (const fill of peer.fills) fills.push(fill);
+		fills.poll(tail, true);
+		expect(opened).toHaveLength(ranges.length);
+		fills.close();
+		peer.close();
+	});
+}

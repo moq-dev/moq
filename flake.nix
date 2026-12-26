@@ -33,22 +33,19 @@
     # shares build scripts, proc-macros, and the crates built on them across repositories.
     nixpkgs.follows = "quest/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    rust-overlay.follows = "quest/rust-overlay";
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
-    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
-    # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
+    # swole, which counts each bench's instructions under SwoleSim, its own simulator
+    # (`just rs instructions`). A bump that moves SwoleSim's version, its guest CPU, or
+    # its cycle model starts new Kixel Quest series, since each can count differently.
+    # Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
-      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
-      # would move Valgrind and restart every series.
+      # No `quest` follows: swole's nixpkgs follows its quest, so swole builds from the
+      # inputs its own CI tested.
       inputs.flake-utils.follows = "flake-utils";
     };
   };
@@ -90,6 +87,7 @@
         # workspace MSRV is 1.96, but macOS release builds need at least 1.98
         # for dyld to load stripped proc macros and cdylibs reliably.
         rust-stable = pkgs.rust-bin.stable."1.98.1".minimal;
+        rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
         rust-toolchain = rust-stable.override {
           # `minimal` rather than `default`, which adds 740 MB of offline HTML
           # docs to a closure every CI job downloads.
@@ -109,6 +107,7 @@
 
         # GStreamer dependencies (for moq-gst plugin)
         gstreamerDeps = with pkgs; [
+          glib
           gst_all_1.gstreamer
           gst_all_1.gstreamer.dev
           gst_all_1.gst-plugins-base
@@ -163,7 +162,6 @@
             # bindgen finds libc headers (<errno.h>) on hosts without system
             # headers in /usr/include, e.g. the self-hosted runner.
             rustPlatform.bindgenHook
-            glib
             libressl
             ffmpeg
             # The `vmaf` CLI that scores test/video-quality's frames; it reads Y4M itself.
@@ -321,12 +319,11 @@
             ruff
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
-          # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
-          # check skips: the formatter is not provisioned on aarch64-linux,
-          # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
-          # would compile the whole Swift toolchain for one formatter; macOS uses
-          # Xcode's instead (sh/swift/format.sh).
-          ++ lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [
+          # too; the merge queue is what enforces it. cache.nixos.org stopped
+          # carrying a Darwin swift-format, so a Mac would compile the whole
+          # Swift toolchain for one formatter; macOS uses Xcode's instead
+          # (sh/swift/format.sh).
+          ++ lib.optionals stdenv.hostPlatform.isLinux [
             swift-format
           ];
 
@@ -535,8 +532,11 @@
                   # Without it, stdenv links every binary with an RPATH to
                   # `<checkout>/outputs/out/lib`, which never exists, so the same
                   # code built in two checkouts differs by its path and counts
-                  # different instructions (bench/README.md, Instruction counts).
+                  # different instructions (bench/weekly/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
+                  # uv otherwise prefers its own user-level interpreters, which can
+                  # fail to start under this shell's Python environment.
+                  UV_PYTHON_PREFERENCE = "only-system";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {
@@ -551,6 +551,7 @@
                 }
                 // pkgs.lib.optionalAttrs (rust && pkgs.stdenv.hostPlatform.isLinux) {
                   ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
+                  LLVM_SYMBOLIZER_PATH = pkgs.lib.getExe' pkgs.llvmPackages.llvm "llvm-symbolizer";
                 }
                 // pkgs.lib.optionalAttrs browser {
                   PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
@@ -588,8 +589,8 @@
                 allowUnfree = true;
               };
             };
-            # The NDK android.yml's ubuntu-24.04 runner exported as
-            # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
+            # The NDK the ubuntu-24.04 runner of android.yml's emulator job exported
+            # as ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
             ndkVersion = "27.3.13750724";
             # A read-only SDK, so Gradle can't fetch what AGP asks for: the
             # platform kt/'s compileSdk names, AGP's default build tools, and
@@ -633,7 +634,7 @@
                 sdk.androidsdk
                 pkgs.jdk17
                 # AGP 9 needs Gradle 9; the default shell's Gradle 8 can't
-                # configure the Android target (quest/m4/kt-gradle-9.md).
+                # configure the Android target (quest/0.24/kt-gradle-9.md).
                 pkgs.gradle_9
               ];
               env = {
@@ -709,8 +710,7 @@
           swole = swole.packages.${system}.default;
 
           # `nix develop .#android -c just rs android` cross-compiles and lints the
-          # Android backends locally, as android.yml does on its runner's NDK,
-          # fetching only the NDK (plus `adb` for `just rs android-test` against
+          # Android backends, as android.yml does, fetching only the NDK (plus `adb` for `just rs android-test` against
           # a connected device). Here rather than in devShells so cache-warm
           # never publishes the SDK to nix.moq.dev and `nix flake check` never
           # evaluates it, as for android-test.
@@ -761,6 +761,18 @@
             }
           );
 
+          # `just rs kani` proves the registered harnesses with Kani, in Nightly and
+          # locally. Its own toolchain pin (nix/kani.nix), so neither the dev shell
+          # nor `nix flake check` fetches it; Linux only, as for Verus.
+          kani = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            pkgs.mkShell {
+              packages = [
+                (pkgs.callPackage ./nix/kani.nix { inherit (pkgs) rust-bin; })
+                pkgs.just
+              ];
+            }
+          );
+
           # The QUIC Interop Runner's host tools (`just test quic-interop`): tshark
           # reads its pcaps, OpenSSL makes its certificates (the dev shell's LibreSSL
           # has no config for them), and Compose drives Podman where Docker's plugin is
@@ -778,7 +790,19 @@
           # Pinned so a toolchain release alone never fails that check;
           # bump it on purpose, like the stable toolchain above. Kept out of
           # the dev shell, which every CI job downloads.
-          rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
+          inherit rust-nightly;
+
+          # `nix develop .#tsan -c just rs tsan core`: `.#rs` with that nightly, plus the
+          # source `-Zbuild-std` compiles, ahead of the stable toolchain. Nightly's
+          # ThreadSanitizer lanes run in it, since the self-hosted runners have no rustup.
+          tsan = mkDevShell {
+            rust = true;
+            packages = [
+              (rust-nightly.override { extensions = [ "rust-src" ]; })
+            ]
+            ++ rustDeps
+            ++ gstreamerDeps;
+          };
 
           # The gate's `just rs cross-lint` runs clippy for the macOS, iOS, and
           # Windows targets from Linux with it: the dev shell's compiler plus
@@ -790,32 +814,33 @@
               "aarch64-apple-darwin"
               "aarch64-apple-ios"
               "x86_64-pc-windows-msvc"
+              "wasm32-wasip1"
             ];
           };
         };
 
-        # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
-        # stale rs/Cargo.nix with this, run from the merged tree's root. It
-        # needs no dev shell, only what sh/rs/cargo-nix.sh and cargo metadata
-        # read, crate2nix included, so it runs no nested `nix build`.
-        apps.cargo-nix-land = {
+        # quest.toml's [land.generated] refreshes standalone Cargo.lock files
+        # after a queue drop. The Nix Cargo builder reads the checked-in root
+        # lock directly, so there is no generated per-crate plan to refresh.
+        apps.land-generated = {
           type = "app";
           program = pkgs.lib.getExe (
             pkgs.writeShellApplication {
-              name = "cargo-nix-land";
+              name = "land-generated";
               runtimeInputs = with pkgs; [
                 bash
                 rust-stable
                 cargo-hakari
-                nixfmt
                 git
                 coreutils
                 diffutils
                 gnugrep
                 gnused
+                python3
               ];
-              runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
-              text = "exec bash sh/rs/cargo-nix.sh --land";
+              text = ''
+                python3 sh/rs/standalone-locks.py --land
+              '';
             }
           );
         };
@@ -825,10 +850,12 @@
           rs = mkDevShell {
             rust = true;
             packages = rustDeps ++ gstreamerDeps;
+            env.IN_MOQ_NARROW_SHELL = "rs";
           };
           js = mkDevShell {
             browser = true;
             packages = jsDeps;
+            env.IN_MOQ_NARROW_SHELL = "js";
           };
           ffi = mkDevShell {
             rust = true;
@@ -872,37 +899,11 @@
         # (`.github/actions/rust-cache`); nothing here configures it.
         checks = {
           # The per-crate source filter keeps what moq-video embeds.
-          package-source-assets =
-            let
-              moq-video = pkgs.lib.findFirst (
-                crate: crate.crateName == "moq-video"
-              ) (throw "moq-boy links no moq-video") overlayPkgs.moq-boy.completeDeps;
-            in
-            pkgs.runCommand "package-source-assets" { } ''
-                test -f "${moq-video.src}/src/frame/nv12_resize.ptx"
-              touch "$out"
-            '';
-
-          # nix/target-features.nix matches what the pinned rustc enables.
-          rust-target-features =
-            let
-              table = import ./nix/target-features.nix;
-              lines = pkgs.lib.concatStringsSep "\n" (
-                pkgs.lib.mapAttrsToList (t: fs: "${t} ${pkgs.lib.concatStringsSep "," fs}") table
-              );
-            in
-            pkgs.runCommand "rust-target-features" { nativeBuildInputs = [ rust-stable ]; } ''
-              while read -r target want; do
-                got=$(rustc --print cfg --target "$target" | sed -n 's/^target_feature="\(.*\)"$/\1/p' | sort | paste -sd,)
-                if [ "$got" != "$want" ]; then
-                  echo "nix/target-features.nix: $target lists $want, rustc enables $got" >&2
-                  exit 1
-                fi
-              done <<'EOF'
-              ${lines}
-              EOF
-              touch "$out"
-            '';
+          package-source-assets = pkgs.runCommand "package-source-assets" { } ''
+            test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/frame/nv12_resize.ptx"
+            test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/encode/backend/vulkan/nv12.spv"
+            touch "$out"
+          '';
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # Pure NixOS module evaluation; the VM tests are legacyPackages.runner-vm.

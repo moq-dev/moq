@@ -1,73 +1,50 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kio::clock::Instant;
+use kio::clock::{self, Instant};
+use kuic::sim::udp;
 use moq_net::bandwidth::{Cap, Limit, Rate};
+use str0m::Event;
 use str0m::media::{Direction, MediaKind};
-use str0m::{Candidate, Event};
-use tokio::net::UdpSocket;
 
-use crate::{Server, ice, session, whip};
+use crate::peer::{self, LATENCY, Net, Offer};
+use crate::{ice, session, whep, whip};
 
-async fn peer(
-	direction: Direction,
-	before_loss: Option<Arc<AtomicU64>>,
-	mixed: bool,
-) -> (ice::Agent, str0m::media::Mid, String, str0m::change::SdpPendingOffer) {
-	let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-	let local = udp.local_addr().unwrap();
-	let mut inbound = ice::reader(udp.clone());
-	if let Some(bytes) = before_loss {
-		// Hide exactly one primary from str0m. The next sequence number prompts a
-		// real encrypted NACK, and only an RTX response can complete the frame.
-		let (tx, rx) = tokio::sync::mpsc::channel(ice::INBOX);
-		let mut network = std::mem::replace(&mut inbound.packets, rx);
-		tokio::spawn(async move {
-			let mut seen = 0;
-			while let Some(packet) = network.recv().await {
-				bytes.fetch_add(packet.data.len() as u64, Relaxed);
-				if matches!(packet.data.as_slice(), [128..=191, pt, ..] if !(64..96).contains(&(pt & 127))) {
-					seen += 1;
-					if seen == 2 {
-						continue;
-					}
-				}
-				if tx.send(packet).await.is_err() {
-					break;
-				}
-			}
-		});
-	}
-	let socket = ice::Socket::new(udp, vec![local], inbound).unwrap();
-	let mut codecs = vec![str0m::format::Codec::Vp8];
-	if mixed {
-		codecs.push(str0m::format::Codec::Opus);
-	}
-	let mut rtc = session::rtc_config_with_codecs(&codecs)
-		.set_rtp_mode(direction == Direction::SendOnly)
-		.enable_raw_packets(true)
-		.build(Instant::now().into_std());
-	rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
-	let mut api = rtc.sdp_api();
-	let mid = api.add_media(MediaKind::Video, direction, None, None, None);
-	if mixed {
-		api.add_media(MediaKind::Audio, direction, None, None, None);
-	}
-	let (offer, pending) = api.apply().unwrap();
-	(
-		ice::Agent::with_raw_packets(rtc, socket, true).unwrap(),
-		mid,
-		offer.to_sdp_string(),
-		pending,
-	)
+/// A peer's end of a network that loses its second primary media packet. The next sequence
+/// number prompts a real encrypted NACK, and only an RTX response can complete the frame.
+struct Lossy {
+	udp: Arc<udp::Socket>,
+	primaries: AtomicUsize,
+	/// The bytes that reached the peer, and those lost on the way.
+	bytes: AtomicU64,
 }
 
-// These tests run on a single-thread runtime so the scoped subscriber also
-// observes the spawned server session.
-async fn check_logs(buffer: &'static std::sync::Mutex<Vec<u8>>, uncapped: bool, test: impl Future<Output = ()>) {
+impl ice::Receive for Lossy {
+	async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+		loop {
+			let (len, from) = self.udp.receive(buf).await?;
+			self.bytes.fetch_add(len as u64, Relaxed);
+			let primary = matches!(buf[..len], [128..=191, pt, ..] if !(64..96).contains(&(pt & 127)));
+			if !primary || self.primaries.fetch_add(1, Relaxed) != 1 {
+				return Ok((len, from));
+			}
+		}
+	}
+}
+
+/// Run `test` and check what str0m logged of its raw events: nothing of a packet's payload, and
+/// the other events only in an `uncapped` session. The simulator runs every task on this
+/// thread, so the scoped subscriber also observes the server's session.
+async fn check_logs(uncapped: bool, test: impl Future<Output = ()>) {
+	let buffer: &'static Mutex<Vec<u8>> = Box::leak(Default::default());
 	let dispatch =
 		tracing_test::internal::get_subscriber(tracing_test::internal::MockWriter::new(buffer), "str0m=debug");
+	// With only one dispatcher registered, a callsite the peer's silenced poll reaches first stays off
+	// for the session's too.
+	let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
 	let _guard = tracing::dispatcher::set_default(&dispatch);
 	tracing::debug!(target: "str0m", "capture enabled");
 	test.await;
@@ -75,30 +52,30 @@ async fn check_logs(buffer: &'static std::sync::Mutex<Vec<u8>>, uncapped: bool, 
 	let logs = std::str::from_utf8(&logs).unwrap();
 	assert!(logs.contains("capture enabled"));
 	assert!(!logs.contains("RawPacket(Rtp"));
-	assert_eq!(logs.contains("ICE remote address:"), uncapped);
+	assert_eq!(logs.contains("ICE nominated send from:"), uncapped);
 }
 
-#[tokio::test]
+/// A publisher's packet spends its session's credit as it arrives, though its frame never
+/// completes. An uncapped session charges nothing and keeps str0m's debug events.
+#[kio::test]
 async fn unfinished_whip_packets_spend_credit() {
-	static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-	check_logs(&LOGS, false, send_unfinished_packet(true)).await;
+	for cap in [Some(Cap::new(Rate::from_kbps(1))), None] {
+		check_logs(cap.is_none(), send_unfinished_packet(cap)).await;
+	}
 }
 
-async fn send_unfinished_packet(capped: bool) {
-	kio::clock::host_time();
-	let server = Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
-		.await
-		.unwrap();
+async fn send_unfinished_packet(cap: Option<Cap>) {
+	let net = Net::new().await;
 	let origin = moq_tokio::origin::spawn();
-	let (mut peer, mid, offer, pending) = peer(Direction::SendOnly, None, false).await;
-	let mut request = whip::Request::new(&origin, moq_net::Path::from_static("live"), &offer);
-	let cap = Cap::new(Rate::from_kbps(1));
-	request.rate = capped.then(|| Limit::new(cap));
+	let config = session::rtc_config_with_codecs(&[str0m::format::Codec::Vp8]).set_rtp_mode(true);
+	let (offer, sdp) = Offer::new(config, net.socket(), &[(MediaKind::Video, Direction::SendOnly)]);
+	let (mid, sdp) = (offer.mids[0], sdp.to_sdp_string());
+	let mut request = whip::Request::new(&origin, moq_net::Path::from_static("live"), &sdp);
+	request.rate = cap.map(Limit::new);
 	request.ingest.linger = Duration::ZERO;
-	let response = whip::accept(&server, request).await.unwrap();
-	let answer = str0m::change::SdpAnswer::from_sdp_string(&response.answer).unwrap();
-	peer.rtc_mut().sdp_api().accept_answer(pending, answer).unwrap();
-	let mut session = tokio::spawn(response.run());
+	let response = whip::accept(&net.server, request).await.unwrap();
+	let mut peer = offer.answered(&response);
+	let mut session = clock::sim::spawn(response.run());
 	while !matches!(peer.next().await.unwrap(), Event::Connected) {}
 	let pt = peer.rtc().codec_config().params()[0].pt();
 	// No marker and no first partition. No frame can be charged at depacketization.
@@ -120,50 +97,52 @@ async fn send_unfinished_packet(capped: bool) {
 			event = peer.next() => if event.is_err() { break session.await.unwrap(); }
 		}
 	};
-	if !capped {
-		result.unwrap();
-		return;
+	match cap {
+		Some(cap) => assert!(
+			matches!(result, Err(crate::Error::RateLimited { cap: rate }) if rate == cap.rate),
+			"{result:?}"
+		),
+		None => result.unwrap(),
 	}
-	assert!(
-		matches!(result, Err(crate::Error::RateLimited { cap: rate }) if rate == cap.rate),
-		"{result:?}"
-	);
 }
 
-#[tokio::test]
+/// What a viewer's session has to cope with.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+	Uncapped,
+	/// A frame far larger than the burst, which audio has to overtake.
+	Audio,
+	/// A lost packet, whose repair needs credit too.
+	Loss,
+}
+
+#[kio::test]
 async fn whep_interleaves_audio_while_pacing_an_oversized_frame() {
-	static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-	check_logs(&LOGS, false, view_frame(true, false, Duration::from_millis(20))).await;
+	check_logs(false, view_frame(View::Audio)).await;
 }
 
-#[tokio::test]
+#[kio::test]
 async fn whep_repairs_a_lost_packet_with_credit() {
-	static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-	check_logs(&LOGS, false, view_frame(true, true, Duration::from_secs(1))).await;
+	check_logs(false, view_frame(View::Loss)).await;
 }
 
-#[tokio::test]
-async fn uncapped_whip_keeps_debug_events() {
-	static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-	check_logs(&LOGS, true, send_unfinished_packet(false)).await;
-}
-
-#[tokio::test]
+#[kio::test]
 async fn uncapped_whep_keeps_debug_events() {
-	static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-	check_logs(&LOGS, true, view_frame(false, false, Duration::from_secs(1))).await;
+	check_logs(true, view_frame(View::Uncapped)).await;
 }
 
-async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
+async fn view_frame(view: View) {
 	use crate::codec::Bridge;
-	kio::clock::host_time();
-	let server = Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
-		.await
-		.unwrap();
+	let mixed = view == View::Audio;
+	let burst = if mixed {
+		Duration::from_millis(20)
+	} else {
+		Duration::from_secs(1)
+	};
+	let net = Net::new().await;
 	let origin = moq_tokio::origin::spawn();
 	let route = origin.route("live", Default::default()).unwrap();
 	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
-	let mixed = capped && !lose_second;
 	let mut opus =
 		mixed.then(|| crate::codec::opus::Bridge::new(route.broadcast().clone(), catalog.clone(), 48000, 2).unwrap());
 	let mut vp8 = crate::codec::vp8::Bridge::new(route.broadcast().clone(), catalog).unwrap();
@@ -174,8 +153,22 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 		payload: payload.clone().into(),
 	})
 	.unwrap();
-	let before_loss = lose_second.then(|| Arc::new(AtomicU64::default()));
-	let (mut peer, _, offer, pending) = peer(Direction::RecvOnly, before_loss.clone(), mixed).await;
+
+	let udp = Arc::new(net.bind());
+	let lossy = Arc::new(Lossy {
+		udp: udp.clone(),
+		primaries: AtomicUsize::new(if view == View::Loss { 0 } else { 2 }),
+		bytes: AtomicU64::default(),
+	});
+	let mut codecs = vec![str0m::format::Codec::Vp8];
+	let mut media = vec![(MediaKind::Video, Direction::RecvOnly)];
+	if mixed {
+		codecs.push(str0m::format::Codec::Opus);
+		media.push((MediaKind::Audio, Direction::RecvOnly));
+	}
+	let config = session::rtc_config_with_codecs(&codecs);
+	let (offer, sdp) = Offer::new(config, peer::socket(&udp, lossy.clone()), &media);
+
 	let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
 	let stats = registry
 		.tier(Default::default())
@@ -189,15 +182,15 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 			.map(|(_, _, t)| t.frames)
 			.sum::<u64>()
 	};
-	let mut request = crate::whep::Request::new(&subscriber, moq_net::Path::from_static("live"), &offer);
+	let sdp = sdp.to_sdp_string();
+	let mut request = whep::Request::new(&subscriber, moq_net::Path::from_static("live"), &sdp);
 	let cap = Cap::new(Rate::from_kbps(800)).with_burst(burst);
-	request.rate = capped.then(|| Limit::new(cap));
-	let response = crate::whep::accept(&server, request).await.unwrap();
-	let answer = str0m::change::SdpAnswer::from_sdp_string(&response.answer).unwrap();
-	peer.rtc_mut().sdp_api().accept_answer(pending, answer).unwrap();
+	request.rate = (view != View::Uncapped).then(|| Limit::new(cap));
+	let response = whep::accept(&net.server, request).await.unwrap();
+	let mut peer = offer.answered(&response);
 	let before = frames();
 	let start = Instant::now();
-	let mut session = tokio::spawn(response.run());
+	let mut session = clock::sim::spawn(response.run());
 	let codecs = peer.rtc().codec_config().params();
 	let rtx = codecs.iter().find_map(|p| p.resend()).unwrap();
 	let audio = codecs.iter().find(|p| p.spec().codec.is_audio()).map(|p| p.pt());
@@ -205,7 +198,7 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 	let mut offered = 0;
 	let mut repair = false;
 	let mut received = 0;
-	kio::clock::timeout(Duration::from_secs(5), async {
+	clock::timeout(Duration::from_secs(5), async {
 		loop {
 			let event = tokio::select! {
 				event = peer.next() => event.unwrap(),
@@ -234,16 +227,18 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 							offered += 1;
 						}
 						received += data.len() - if is_rtx { 2 } else { 0 };
-						assert!(
-							received as u128 * 8_000_000_000
-								<= u128::from(cap.rate.as_bps()) * (start.elapsed() + cap.burst).as_nanos()
-						);
+						if view != View::Uncapped {
+							assert!(
+								received as u128 * 8_000_000_000
+									<= u128::from(cap.rate.as_bps()) * (start.elapsed() + cap.burst).as_nanos()
+							);
+						}
 					}
 				}
 				Event::MediaData(data) if data.params.spec().codec.is_video() => {
 					assert_eq!(data.data.as_ref(), &payload);
 					assert!(received >= payload.len());
-					assert_eq!(repair, lose_second);
+					assert_eq!(repair, view == View::Loss);
 					if mixed {
 						assert_eq!(offered, 3);
 					}
@@ -258,10 +253,8 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 	.await
 	.expect("oversized frame stalled");
 	session.abort();
-	if let Some(bytes) = before_loss {
-		// Both the lost primary and its repair crossed the sender's socket.
-		assert!(session.await.unwrap_err().is_cancelled());
-		peer.drain_loopback(&server.mux().socket()).await;
-		assert_eq!(registry.snapshot().sessions()[0].1.wire_tx, bytes.load(Relaxed));
-	}
+	assert!(session.await.unwrap_err().is_cancelled());
+	// Both a lost primary and its repair crossed the sender's socket.
+	clock::sleep(LATENCY * 2).await;
+	assert_eq!(registry.snapshot().sessions()[0].1.wire_tx, lossy.bytes.load(Relaxed));
 }

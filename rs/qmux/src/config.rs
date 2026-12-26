@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+#[cfg(feature = "native")]
 use kio::clock::Instant;
 use kuic::{Limits, VarInt, connection::mux};
 
@@ -47,7 +48,7 @@ pub struct Config {
 
 	/// Flow-control windows and stream counts. Each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data. A rate cap is refused: QMux never paces.
+	/// outgoing data held until acknowledged. A rate cap is refused: use the session pacer instead.
 	pub limits: Limits,
 
 	/// Close the session after this long without hearing from the peer, or `None` to never time
@@ -119,6 +120,7 @@ impl Config {
 	}
 
 	/// This config with the out-of-band negotiation's outcome applied.
+	#[cfg(feature = "native")]
 	pub(crate) fn with_negotiated(self, version: Version, protocol: Option<String>) -> Self {
 		Self {
 			version,
@@ -143,6 +145,7 @@ impl Config {
 	///
 	/// Refuses a zero timeout here, before the transport's own handshake starts, as
 	/// [`to_mux`](Self::to_mux) does for the wait on the peer's parameters.
+	#[cfg(feature = "native")]
 	pub(crate) fn handshake_deadline(&self) -> Result<Option<Instant>, crate::Error> {
 		match self.handshake_timeout {
 			Some(timeout) if timeout.is_zero() => Err(crate::Error::InvalidConfig("zero handshake_timeout")),
@@ -152,6 +155,7 @@ impl Config {
 
 	/// This config with only what is left of `deadline` to wait for the peer's parameters,
 	/// failing as [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once none is left
+	#[cfg(feature = "native")]
 	pub(crate) fn until(mut self, deadline: Option<Instant>) -> Result<Self, crate::Error> {
 		if let Some(deadline) = deadline {
 			let left = deadline.saturating_duration_since(kio::clock::now());
@@ -165,6 +169,7 @@ impl Config {
 
 	/// Refuse this config if any of the `offered` wire-format ALPNs would, before the peer
 	/// picks one
+	#[cfg(feature = "native")]
 	pub(crate) fn check_offered(&self, offered: &[String]) -> Result<(), crate::Error> {
 		for alpn in offered {
 			let (version, _) = crate::alpn::parse(Some(alpn))?;
@@ -216,7 +221,7 @@ impl Config {
 	}
 }
 
-/// Refuse limits a peer would refuse, a rate cap (QMux never paces, so only
+/// Refuse limits a peer would refuse, a rate cap (only
 /// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), and a receive window that cannot fit
 /// the largest unit a moq-net session assembles: incomplete messages hold leased credit, so a
 /// smaller one could stall the session.
@@ -224,9 +229,7 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 	limits.validate()?;
 	let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
 	if capped(limits.receive_rate) || capped(limits.send_rate) {
-		return Err(crate::Error::InvalidConfig(
-			"qmux does not pace, so it takes no rate cap",
-		));
+		return Err(crate::Error::InvalidConfig("use Session::pacer for rate caps"));
 	}
 	if let Some(window) = limits.receive_window
 		&& window.get() < moq_net::transport::MIN_RECEIVE_WINDOW
@@ -240,6 +243,7 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 
 /// Run one step of a handshake bounded by `deadline`, failing as
 /// [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once it passes
+#[cfg(feature = "native")]
 pub(crate) async fn within<F: IntoFuture>(deadline: Option<Instant>, step: F) -> Result<F::Output, crate::Error> {
 	match deadline {
 		Some(deadline) => kio::clock::timeout_at(deadline, step)
@@ -265,73 +269,43 @@ mod tests {
 	}
 
 	#[test]
-	fn datagrams_are_disabled_explicitly() {
-		let disabled = Config {
-			max_datagram_frame_size: None,
-			..Config::default()
-		};
-		assert!(disabled.to_mux().unwrap().max_datagram_frame_size.is_none());
-		let zero = Config {
-			max_datagram_frame_size: Some(0),
-			..Config::default()
-		};
-		assert!(matches!(zero.to_mux(), Err(crate::Error::InvalidConfig(_))));
-	}
+	fn unworkable_values_are_refused() {
+		let cap = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+		let edits: [fn(&mut Config, Option<kuic::Rate>); 6] = [
+			|config, _| config.max_datagram_frame_size = Some(0),
+			|config, _| config.idle_timeout = Some(Duration::ZERO),
+			|config, _| config.rtt_interval = Some(Duration::ZERO),
+			|config, _| config.handshake_timeout = Some(Duration::ZERO),
+			// A rate cap, as `Session::set_limits` refuses it later.
+			|config, cap| config.limits.send_rate = cap,
+			|config, cap| config.limits.receive_rate = cap,
+		];
+		for (index, edit) in edits.into_iter().enumerate() {
+			let mut config = Config::default();
+			edit(&mut config, cap);
+			let refused = config.to_mux();
+			assert!(matches!(refused, Err(crate::Error::InvalidConfig(_))), "edit {index}");
+		}
 
-	#[test]
-	fn zero_timers_are_refused() {
-		let idle = Config {
-			idle_timeout: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert!(matches!(idle.to_mux(), Err(crate::Error::InvalidConfig(_))));
-		let rtt = Config {
-			rtt_interval: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert!(matches!(rtt.to_mux(), Err(crate::Error::InvalidConfig(_))));
-		let handshake = Config {
-			handshake_timeout: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert!(matches!(handshake.to_mux(), Err(crate::Error::InvalidConfig(_))));
-	}
-
-	/// Incomplete messages hold leased credit, so a window that cannot fit the largest unit is
-	/// refused rather than left to stall.
-	#[test]
-	fn a_receive_window_below_the_largest_unit_is_refused() {
 		let min = moq_net::transport::MIN_RECEIVE_WINDOW;
 		let mut config = Config::default();
+		// More streams than a peer would accept.
+		config.limits.max_streams = std::num::NonZeroU64::new((1 << 60) + 1);
+		assert!(matches!(config.to_mux(), Err(crate::Error::Limits(_))));
+		config.limits.max_streams = None;
+		// Incomplete messages hold leased credit, so a window that cannot fit the largest unit
+		// would stall.
 		config.limits.receive_window = std::num::NonZeroU64::new(min - 1);
 		assert!(matches!(
 			config.to_mux(),
 			Err(crate::Error::ReceiveWindowTooSmall(got)) if got == min
 		));
-		config.limits.receive_window = std::num::NonZeroU64::new(min);
-		assert!(config.to_mux().is_ok());
-	}
 
-	/// QMux never paces, so a rate cap is refused at construction as `Session::set_limits` refuses
-	/// it later, while an explicit "no cap" is fine.
-	#[test]
-	fn a_rate_cap_is_refused() {
-		let cap = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
-		let mut config = Config::default();
-		config.limits.send_rate = cap;
-		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
-		config.limits.send_rate = None;
-		config.limits.receive_rate = cap;
-		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		// The least window, an explicit "no cap", and disabled datagrams are all fine.
+		config.limits.receive_window = std::num::NonZeroU64::new(min);
 		config.limits.receive_rate = Some(kuic::Rate::Unlimited);
 		config.limits.send_rate = Some(kuic::Rate::Unlimited);
-		assert!(config.to_mux().is_ok());
-	}
-
-	#[test]
-	fn limits_a_peer_would_refuse_are_refused() {
-		let mut over = Config::default();
-		over.limits.max_streams = std::num::NonZeroU64::new((1 << 60) + 1);
-		assert!(matches!(over.to_mux(), Err(crate::Error::Limits(_))));
+		config.max_datagram_frame_size = None;
+		assert!(config.to_mux().unwrap().max_datagram_frame_size.is_none());
 	}
 }

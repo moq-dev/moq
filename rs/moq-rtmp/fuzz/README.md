@@ -1,7 +1,7 @@
 # Fuzzing moq-rtmp
 
 Coverage-guided fuzzing of the RTMP gateway's own glue around `kodecs-rtmp`, which fuzzes
-its handshake, chunk stream, AMF0, and session state machines itself:
+its handshake, chunk stream, AMF0, and roles itself:
 
 - `rtmp_publish`: a hostile encoder's side of a connection, handshake included, against
   `Request::handshake` and `Publish::accept` on kio's simulated clock. Its audio and video

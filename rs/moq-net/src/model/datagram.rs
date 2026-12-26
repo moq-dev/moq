@@ -193,6 +193,9 @@ struct State {
 	activity: BTreeMap<u64, stats::DatagramActivity>,
 	// The broadcast's listing of a track its producer created, withdrawn once the track ends.
 	listed: Option<broadcast::Unlist>,
+	// The relays the track comes through, on one a session feeds.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	via: super::via::Slot,
 }
 
 /// The datagrams some consumer has yet to read.
@@ -384,6 +387,7 @@ impl Producer {
 			priorities: Default::default(),
 			activity: Default::default(),
 			listed: None,
+			via: Default::default(),
 		};
 		Self {
 			name,
@@ -442,7 +446,7 @@ impl Producer {
 
 	/// [`Self::write`] a datagram a legacy hop delivered under `wire`, so a hop to the same
 	/// kind of peer can send that key again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn write_wire(&mut self, datagram: Datagram, wire: u64) -> Result<()> {
 		self.push(datagram, Some(wire))
 	}
@@ -503,7 +507,6 @@ impl Producer {
 	}
 
 	/// Resolves to [`Self::priority`] once it differs from `last`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_priority(&self, waiter: &kio::Waiter, last: Option<i8>) -> Poll<Option<i8>> {
 		let state = ready!(self.state.poll(waiter, |state| match state.priority() == last {
 			true => Poll::Pending,
@@ -513,7 +516,7 @@ impl Producer {
 	}
 
 	/// Ready once the track has no consumer; see [`Self::close_unused`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unused(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let _state = ready!(self.state.poll(waiter, |state| match state.priorities.is_empty() {
 			true => Poll::Ready(()),
@@ -527,7 +530,7 @@ impl Producer {
 	/// Atomic with a consumer joining, so a session letting an unread track go never strands
 	/// a reader that arrived meanwhile: that reader either keeps the track or finds it ended
 	/// and asks for it again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn close_unused(&self) -> bool {
 		let mut state = self.state.lock();
 		if !state.priorities.is_empty() {
@@ -540,7 +543,7 @@ impl Producer {
 	}
 
 	/// Whether this is the same track as `other`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_clone(&self, other: &Self) -> bool {
 		self.state.is_clone(&other.state)
 	}
@@ -628,14 +631,20 @@ impl Request {
 		self.producer.priority()
 	}
 
+	/// What the track's upstream says of the relays it comes through.
+	#[cfg(feature = "async")]
+	pub(crate) fn told(&self) -> super::via::Told {
+		self.producer.state.read().via.told()
+	}
+
 	/// [`Producer::poll_unused`] for a request.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unused(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.producer.poll_unused(waiter)
 	}
 
 	/// [`Producer::close_unused`] for a request nobody waits for any more.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn close_unused(&self) -> bool {
 		self.producer.close_unused()
 	}
@@ -727,10 +736,16 @@ impl Consumer {
 
 	/// Stop counting datagrams as they are read, and return the scope a wire publisher
 	/// counts each one under once the transport takes it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> stats::Scope {
 		self.delegated = true;
 		self.stats.clone()
+	}
+
+	/// Follows the relays the track comes through.
+	#[cfg(feature = "async")]
+	pub(crate) fn via(&self) -> super::via::Via {
+		super::via::Via::copy(self.state.read().via.told())
 	}
 
 	/// The track's name within its broadcast.
@@ -837,7 +852,7 @@ impl Consumer {
 	}
 
 	/// Another consumer at the same position that adds no demand, until its priority is set.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn observe(&self) -> Self {
 		let slot = self.slot.map(|_| {
 			let mut state = self.state.lock();
@@ -856,7 +871,7 @@ impl Consumer {
 	}
 
 	/// Whether this reads the same track as `other`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_clone(&self, other: &Self) -> bool {
 		self.state.is_clone(&other.state)
 	}

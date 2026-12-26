@@ -32,12 +32,9 @@ impl Importer {
 			.spawn(move || {
 				while let Ok(job) = receiver.recv() {
 					let Reap::Synchronize(stream, completion, signal_queued) = job;
-					// A device loss returns an error here instead of stranding the
-					// producer. This is the dedicated completion worker, never the
-					// producer's render thread. A failed slot is released instead of
-					// being reused with an unsignalled Vulkan semaphore.
-					let reusable = signal_queued && stream.synchronize().is_ok();
-					completion.complete(reusable);
+					// This is the dedicated completion worker, never the producer's
+					// render thread.
+					complete(completion, signal_queued, || stream.synchronize().is_ok());
 				}
 			})
 			.map_err(|e| Error::codec(anyhow::anyhow!("start Vulkan/CUDA completion worker: {e}")))?;
@@ -52,7 +49,10 @@ impl Importer {
 	}
 
 	pub(crate) fn import(&self, frame: &vulkan::Frame) -> Result<Frame, Error> {
-		let imported = frame.import(|| Imported::new(self.backend.clone(), frame.handles()?, frame.image().clone()))?;
+		let imported = frame.import(
+			|_| true,
+			|| Imported::new(self.backend.clone(), frame.handles()?, frame.image().clone()),
+		)?;
 		frame.read(imported.clone())?;
 		Ok(Frame {
 			imported,
@@ -90,6 +90,19 @@ impl Drop for Backend {
 
 enum Reap {
 	Synchronize(Arc<CudaStream>, Box<dyn vulkan::Complete>, bool),
+}
+
+/// Return a slot once `synchronize` has drained its stream and reported whether
+/// the device survived.
+///
+/// The wait on the producer's ready signal is queued even when the completion
+/// signal is not, so the stream drains either way: completing releases the
+/// imports and the producer's own Vulkan objects. A failed slot is released
+/// instead of being reused with an unsignalled Vulkan semaphore, so a device loss
+/// never strands the producer.
+fn complete(completion: Box<dyn vulkan::Complete>, signal_queued: bool, synchronize: impl FnOnce() -> bool) {
+	let synchronized = synchronize();
+	completion.complete(signal_queued && synchronized);
 }
 
 /// One imported image retained alongside its published producer frame.
@@ -180,11 +193,7 @@ impl Imported {
 			return Err(Error::Unsupported("CUDA accepts only OPAQUE_FD Vulkan images".into()));
 		}
 		backend.ctx.bind_to_thread().map_err(cuda("bind CUDA context"))?;
-		let actual = backend.ctx.uuid().map_err(cuda("read CUDA device UUID"))?;
-		// `CUuuid.bytes` is `[c_char; 16]`, which is `i8` on x86_64 and `u8` on
-		// aarch64. Reinterpret per element: an `as u8` cast fails clippy's
-		// `unnecessary_cast` where `c_char` is already `u8`.
-		let actual = actual.bytes.map(|b| u8::from_ne_bytes(b.to_ne_bytes()));
+		let actual = super::cuda::uuid(backend.ctx.cu_device())?;
 		if actual != image.device.device_uuid {
 			return Err(Error::Unsupported(format!(
 				"Vulkan device UUID {} does not match CUDA device UUID {}",
@@ -358,3 +367,7 @@ fn timeline_signal(value: u64) -> sys::CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS {
 fn cuda(action: &'static str) -> impl FnOnce(cudarc::driver::result::DriverError) -> Error {
 	move |error| Error::codec(anyhow::anyhow!("{action}: {error:?}"))
 }
+
+#[cfg(test)]
+#[path = "cuda_vulkan_test.rs"]
+mod test;

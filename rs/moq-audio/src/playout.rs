@@ -2,7 +2,7 @@
 //!
 //! A [`Playout`] reads a [`decode::Consumer`] and places its audio where a
 //! [`sync::Producer`] says each sample is due, so a native player's audio and
-//! video share one clock, as `doc/concept/audio-jitter.md` describes. It holds the
+//! video share one clock, as `doc/concept/audio-jitter/SPEC.md` describes. It holds the
 //! track's jitter target on that clock, anchors each write to when its media is
 //! due, fills holes with silence and skips those too long to fill, plays a
 //! declared silence as comfort noise until the next utterance is due, and resumes
@@ -30,6 +30,10 @@
 //! # Ok(())
 //! # }
 //! ```
+#![cfg_attr(
+	not(test),
+	expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")
+)]
 
 mod mix;
 mod observe;
@@ -97,6 +101,9 @@ pub struct Config {
 	/// How far audio may trail the clock before it skips ahead, [`DEFAULT_STRETCH`]
 	/// by default; zero turns the time stretch off.
 	pub stretch: Duration,
+	/// How far future media may arrive ahead of playback without advancing the clock.
+	/// Defaults to zero. A larger lookahead on the clock takes precedence.
+	pub lookahead: Duration,
 	/// Where the media of the track this one replaces ended, so a join reaching
 	/// back past it resumes there rather than replay what that track already played.
 	pub resume: Option<Duration>,
@@ -110,6 +117,7 @@ impl Default for Config {
 		Self {
 			latency: MIN_LATENCY,
 			stretch: DEFAULT_STRETCH,
+			lookahead: Duration::ZERO,
 			resume: None,
 			report: None,
 		}
@@ -167,7 +175,8 @@ impl Control {
 }
 
 /// What a played-out track leaves: its sink, still holding a delay of audio, and
-/// the media time where what it wrote ends.
+/// the media time where what it wrote ends. Keep the tail alive while finishing
+/// its sink so video follows the automatic delay of the audio still sounding.
 #[non_exhaustive]
 pub struct Tail<S> {
 	/// The last sink, which plays what it holds once [`finish`](Sink::finish)ed
@@ -176,6 +185,7 @@ pub struct Tail<S> {
 	/// Where the media written ends, or the [`Config::resume`] point inherited
 	/// when nothing was written. A replacement on the same timeline resumes here.
 	pub end: Option<Duration>,
+	_track: Option<sync::Track>,
 }
 
 /// Plays one decoded track on a shared clock. See the [module docs](self).
@@ -201,6 +211,9 @@ impl<O: Output> Playout<O> {
 				"a playout reads interleaved f32 (got {format:?})"
 			)));
 		}
+		let mut config = config;
+		config.lookahead = config.lookahead.max(clock.lookahead());
+		let clock = clock.with_lookahead(config.lookahead);
 		Ok(Self {
 			consumer,
 			clock,
@@ -237,10 +250,13 @@ impl<O: Output> Playout<O> {
 		let Config {
 			latency,
 			stretch,
+			lookahead,
 			resume,
 			report,
 		} = config;
 		let latency = latency.max(MIN_LATENCY);
+		let bound = stretch.max(lookahead);
+		let stretch_bound = if stretch.is_zero() { Duration::ZERO } else { bound };
 
 		// The playout delay is the consumer's to size, from how unevenly packets arrive,
 		// and the sink is where it lives: a sample handed over now sounds that much
@@ -256,19 +272,24 @@ impl<O: Output> Playout<O> {
 		let received = kio::Shared::new(Backlog::default());
 		let max_delay = consumer.max_delay();
 		let estimate = consumer.options().estimate;
+		// A fixed target still includes the device floor and explicit catalog delay.
+		// Hold it apart from arrivals so neither can acquire an inter-track offset.
+		let fixed = (!estimate).then(|| presentation.track(moq_mux::container::Kind::Audio));
+		let target_role = fixed.as_ref().unwrap_or(&role);
 		let live = consumer.options().start == decode::Start::Latest;
-		// The furthest this track's Latest join reaches back: its playout delay, which an estimate
-		// keeps within DELAY_MAX, plus a warmup capped at DELAY_MAX.
-		let join_reach = consumer
-			.options()
-			.delay
-			.min
-			.unwrap_or_default()
-			.max(moq_mux::container::DELAY_MAX)
-			+ moq_mux::container::DELAY_MAX;
+		// The furthest this track's join reaches back, plus a warmup capped at DELAY_MAX: a Latest
+		// one by its playout delay, which an estimate keeps within DELAY_MAX, and an Oldest one by
+		// its max delay.
+		let join_reach = match live {
+			true => consumer.options().delay.min.unwrap_or_default(),
+			false => max_delay,
+		}
+		.max(moq_mux::container::DELAY_MAX)
+		.saturating_add(moq_mux::container::DELAY_MAX);
 		let sample_rate = consumer.sample_rate();
 		let layout = consumer.layout();
 		let channels = layout.channels();
+		let clock_cap = presentation.max_bound();
 		let mut stream = Stream {
 			sample_rate,
 			layout,
@@ -277,8 +298,9 @@ impl<O: Output> Playout<O> {
 			// target on each write and let it stretch received PCM to converge.
 			latency,
 			stretch,
+			lookahead,
 		};
-		let mut sink = Reported::new(output.sink(stream.clone())?, report.clone());
+		let mut sink = Reported::new(output.sink(stream.clone())?, report.clone(), &observing);
 
 		// One sample across every channel, the unit a write has to stay aligned to.
 		let stride = channels as usize * size_of::<f32>();
@@ -309,7 +331,7 @@ impl<O: Output> Playout<O> {
 		let mut timeline = Timeline::default();
 		// Freeze the join cutoff. A retired rendition can leave a clock
 		// reference behind which advances even without a live video track.
-		let mut join = if live && resume.is_none() {
+		let mut join = if (live || !lookahead.is_zero()) && resume.is_none() {
 			presentation.consume().position(Instant::now())
 		} else {
 			None
@@ -339,15 +361,25 @@ impl<O: Output> Playout<O> {
 		// the cushion is silence the sink must hold, and a write ahead of its due
 		// time leads it by the device's latency too.
 		let lead = |delay: Duration, device: Option<Duration>| {
-			latency.max(audible(delay, device).min(reach(device)).max(MIN_LATENCY))
+			latency.max(
+				clock_cap
+					.map_or(audible(delay, device), |max| audible(delay, device).min(max))
+					.min(reach(device))
+					.max(MIN_LATENCY),
+			)
 		};
 
 		let schedule = presentation.consume();
+		let bound_delay = |delay: Duration| clock_cap.map_or(delay, |max| delay.min(max));
 		// The consumer decodes a packet once the sink has room for it. Its playhead is
 		// where the shared clock says the last write sounds, rather than what the sink
 		// is sounding: audio follows that clock, so a raised delay holds media encoded
 		// until it is due instead of decoding toward a sink that would play it early.
 		let backpressure = consumer.backpressure();
+		if !lookahead.is_zero() {
+			consumer.oldest_first();
+			backpressure.set_lookahead(lookahead);
+		}
 		let steer = |device, wrote: Option<(moq_net::Timestamp, Duration)>| {
 			let shared = schedule.delay();
 			let ahead = reach(device);
@@ -379,7 +411,14 @@ impl<O: Output> Playout<O> {
 				.ok()
 				.and_then(|end| presentation.due(end))
 			{
-				Some(at) => sink.due(at),
+				Some(at) => {
+					// An explicit automatic cap can be below the device latency. Shift the
+					// schedule by that constant hardware shortfall, while retaining any
+					// additional lateness for skip and catch-up accounting.
+					let hardware = sink.output_latency().unwrap_or(MIN_LATENCY);
+					let offset = clock_cap.map_or(Duration::ZERO, |_| hardware.saturating_sub(schedule.delay()));
+					sink.due(at.saturating_add(offset))
+				}
 				None => Ok(()),
 			}
 		};
@@ -396,12 +435,24 @@ impl<O: Output> Playout<O> {
 				extra: extra.min(moq_mux::container::DELAY_MAX.saturating_sub(network)),
 			}
 		};
+		let publish = |network: Duration, output: Duration, stated: Option<Duration>| {
+			let delay = capped(network, stated.unwrap_or_default().saturating_add(output));
+			*jitter.lock().unwrap() = Some((delay, output));
+			if estimate {
+				target_role.set_estimated_delay(delay, output, Instant::now());
+			} else {
+				target_role.set_delay(delay);
+			}
+		};
 		let retarget = |delay: Option<Duration>| {
-			let Some((network, output)) = *jitter.lock().unwrap() else {
+			let Some((previous, output)) = *jitter.lock().unwrap() else {
 				return;
 			};
-			role.set_delay(capped(network, delay.unwrap_or_default().saturating_add(output)));
+			publish(previous.network, output, delay);
 		};
+		// This is the receiver backlog, separate from the sink's startup cushion.
+		// Even a short lookahead must stop reads once that window is full.
+		let queue_limit = if lookahead.is_zero() { cap } else { lookahead.min(cap) };
 		let receive = async {
 			let mut stated = control.delay();
 			let mut resume = resume;
@@ -414,7 +465,7 @@ impl<O: Output> Playout<O> {
 			let mut paused = None;
 			// Only estimation needs to observe arrivals past the stretch window.
 			// Preserve a caller's explicit larger budget in either mode.
-			let reach = if estimate { REACH } else { stretch };
+			let reach = if estimate { REACH.max(lookahead) } else { bound };
 			let floor = consumer.options().delay.max.unwrap_or_default();
 			let mut asked = floor;
 			// A raised delay can hold packets inside one long read, so what it counted reaches the
@@ -425,13 +476,13 @@ impl<O: Output> Playout<O> {
 				// Until the first frame publishes the audio target the shared
 				// clock can still be zero. Keep the entire live join on both cursors.
 				let delay = if estimate {
-					seen.max(consumer.delay()).max(latency)
+					bound_delay(seen.max(consumer.delay()).max(latency))
 				} else {
 					seen
 				};
 				let max = delay.saturating_add(reach).max(floor);
 				if estimate {
-					consumer.skip_after(delay.saturating_add(stretch));
+					consumer.skip_after(delay.saturating_add(bound));
 				}
 				if max != asked {
 					consumer.set_max_delay(max);
@@ -442,9 +493,10 @@ impl<O: Output> Playout<O> {
 				// without bound. A history subscription may have no age budget, and its
 				// media arrives all at once, so the queue's audio is bounded too: the
 				// rest stays encoded until play takes some.
-				let budget = max_delay.saturating_add(seen);
+				let budget = max_delay.max(lookahead).saturating_add(seen);
 				let stale = |queue: &Backlog| {
-					queue.audio >= cap || queue.items.front().is_some_and(|front| front.queued.elapsed() > budget)
+					queue.audio >= queue_limit
+						|| queue.items.front().is_some_and(|front| front.queued.elapsed() > budget)
 				};
 				if stale(&received.read()) {
 					let changed = kio::wait(|waiter| {
@@ -568,7 +620,7 @@ impl<O: Output> Playout<O> {
 						_ => Duration::ZERO,
 					},
 					item,
-					delay: consumer.delay(),
+					delay: bound_delay(consumer.delay()),
 					queued: consumer.arrival().unwrap_or_else(Instant::now),
 				});
 				if ended {
@@ -667,6 +719,7 @@ impl<O: Output> Playout<O> {
 							Phase::Playing => {
 								sink.silence();
 								phase = Phase::Silent;
+								role.set_silent();
 							}
 						}
 						continue;
@@ -680,7 +733,10 @@ impl<O: Output> Playout<O> {
 				// Never let that backlog move an already running shared clock.
 				if let Some(position) = join {
 					let end = start.saturating_add(Duration::from_secs_f64(length as f64 / sample_rate as f64));
-					if end >= position.saturating_sub(join_reach) && end < position.saturating_sub(stretch) {
+					// An Oldest join reaches back by the lookahead itself, so only the stretch
+					// says how far behind the clock its media may still play.
+					let late = if live { bound } else { stretch };
+					if end >= position.saturating_sub(join_reach) && end < position.saturating_sub(late) {
 						continue;
 					}
 				}
@@ -696,7 +752,7 @@ impl<O: Output> Playout<O> {
 					// stop holding the clock and the playhead starts over.
 					role.reset();
 					observing.restarted();
-					sink = Reported::new(output.sink(stream.clone())?, report.clone());
+					sink = Reported::new(output.sink(stream.clone())?, report.clone(), &observing);
 					// An utterance still starts on the new sink, which places it one cushion out.
 					phase = match phase {
 						Phase::Resuming { declared } => Phase::Resuming { declared },
@@ -717,13 +773,18 @@ impl<O: Output> Playout<O> {
 				// clock holds both while the sink keeps sizing for jitter alone. The
 				// clock holds the whole measured target, which the subscription follows,
 				// though the sink holds no more of it than its cap: the rest stays encoded.
+				// The first latency reading can arrive several writes after a
+				// device opens. It completes the join, even if no rise began yet.
+				let opening = peak.peak().is_none();
 				let device = peak.observe(sink.output_latency(), Instant::now());
+				if opening && device.is_some() {
+					role.set_silent();
+				}
 				let end = start + Duration::from_secs_f64(length as f64 / sample_rate as f64);
 				let ends = moq_net::Timestamp::try_from(end).ok();
 				let output = audible(delay, device).saturating_sub(delay);
-				*jitter.lock().unwrap() = Some((delay, output));
 				stated = control.delay();
-				role.set_delay(capped(delay, stated.unwrap_or_default().saturating_add(output)));
+				publish(delay, output, stated);
 				// The consumer releases media due further out than the sink holds only
 				// when its timeline ends before the media behind it covers the hold, so
 				// that little waits here instead of overflowing the sink: until the frame
@@ -734,22 +795,30 @@ impl<O: Output> Playout<O> {
 				let room = sink.room();
 				let mut held_back = false;
 				loop {
-					let seen = schedule.delay();
+					let seen = schedule.schedule();
 					let starts = presentation
 						.due(frame.timestamp)
 						.and_then(|due| due.checked_sub(reach(device)));
 					let fits = ends
 						.and_then(|end| presentation.due(end))
 						.and_then(|due| due.checked_sub(room));
-					let Some(at) = starts.max(fits).filter(|at| *at > Instant::now()) else {
+					// A stalled device can trail its deadline. Leave room for the next
+					// packet even when the schedule alone would release a whole burst.
+					let drain = (!lookahead.is_zero() && matches!(phase, Phase::Playing))
+						.then(|| sink.buffered().saturating_sub(reach(device)))
+						.and_then(|wait| Instant::now().checked_add(wait));
+					let Some(at) = starts.max(fits).max(drain).filter(|at| *at > Instant::now()) else {
 						break;
 					};
 					held_back = true;
 					let mut sleep = std::pin::pin!(kio::clock::sleep_until(at));
 					let woke = kio::wait(|waiter| {
-						if waiter.poll_future(sleep.as_mut()).is_ready()
-							|| role.poll_delay_changed(waiter, seen).is_ready()
-						{
+						let moved = if lookahead.is_zero() {
+							role.poll_delay_changed(waiter, seen.delay()).is_ready()
+						} else {
+							schedule.poll_changed(waiter, seen).is_ready()
+						};
+						if moved || waiter.poll_future(sleep.as_mut()).is_ready() {
 							return Poll::Ready(Woke::Due);
 						}
 						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {
@@ -820,8 +889,8 @@ impl<O: Output> Playout<O> {
 					quiet -= frames as u64;
 				}
 				let accepted = sink.write(&frame.data)?;
-				sink.fold();
 				anchor(&mut sink, timing.end)?;
+				sink.fold();
 				let trimmed = length.saturating_sub(accepted) as u64;
 				if trimmed > 0 {
 					if let Some(report) = &report {
@@ -852,45 +921,68 @@ impl<O: Output> Playout<O> {
 						Phase::Fresh { silent: true } => Phase::Silent,
 						phase => phase,
 					};
+					match phase {
+						Phase::Playing => {
+							role.set_sounding(stretch_bound, Instant::now().saturating_add(sink.buffered()));
+						}
+						_ => role.set_silent(),
+					}
 				}
-
 				wrote = ends.map(|end| (end, timing.end));
 				steer(peak.peak(), wrote);
 				observing.wrote(timing.end, sink.buffered(), Instant::now());
 			}
 
 			let end = wrote.map(|(end, _)| Duration::try_from(end)).transpose()?;
-			Ok::<_, Error>(Tail {
-				sink: sink.into_inner(),
-				end,
-			})
+			Ok::<_, Error>((sink.into_inner(), end, matches!(phase, Phase::Playing)))
 		};
 
 		// Run both until both finish, or either fails.
-		let mut receive = std::pin::pin!(receive);
-		let mut play = std::pin::pin!(play);
 		let (mut unpassed, mut tail) = (None, None);
-		kio::wait(|waiter| {
-			if unpassed.is_none()
-				&& let Poll::Ready(result) = waiter.poll_future(receive.as_mut())
-			{
-				unpassed = Some(result?);
-			}
-			if tail.is_none()
-				&& let Poll::Ready(result) = waiter.poll_future(play.as_mut())
-			{
-				tail = Some(result?);
-			}
-			match unpassed.is_some() && tail.is_some() {
-				true => Poll::Ready(Ok::<_, Error>(())),
-				false => Poll::Pending,
-			}
-		})
-		.await?;
-		let mut tail = tail.expect("joined");
+		{
+			let mut receive = std::pin::pin!(receive);
+			let mut play = std::pin::pin!(play);
+			kio::wait(|waiter| {
+				if unpassed.is_none()
+					&& let Poll::Ready(result) = waiter.poll_future(receive.as_mut())
+				{
+					unpassed = Some(result?);
+				}
+				if tail.is_none()
+					&& let Poll::Ready(result) = waiter.poll_future(play.as_mut())
+				{
+					tail = Some(result?);
+				}
+				match unpassed.is_some() && tail.is_some() {
+					true => Poll::Ready(Ok::<_, Error>(())),
+					false => Poll::Pending,
+				}
+			})
+			.await?;
+		}
+		let (sink, end, sounding) = tail.expect("joined");
+		// Keep only the delay while draining. Dropping the arrival track
+		// preserves the last reference for queued pictures until another
+		// broadcast anchors its own timeline.
+		let hold = if estimate && !sink.buffered().is_zero() {
+			jitter.into_inner().unwrap().map(|(delay, output)| {
+				let track = presentation.track(moq_mux::container::Kind::Audio);
+				track.set_estimated_delay(delay, output, Instant::now());
+				if sounding {
+					track.set_sounding(stretch_bound, Instant::now().saturating_add(sink.buffered()));
+				}
+				track
+			})
+		} else {
+			None
+		};
+		drop(role);
 		// A replacement that wrote nothing hands on the switch point it inherited.
-		tail.end = tail.end.or(unpassed.flatten());
-		Ok(tail)
+		Ok(Tail {
+			sink,
+			end: end.or(unpassed.flatten()),
+			_track: hold,
+		})
 	}
 }
 
@@ -1009,7 +1101,7 @@ fn resumed(
 	stride: usize,
 ) -> Result<Option<crate::Frame>, Error> {
 	let start = Duration::try_from(frame.timestamp)?;
-	if start >= at || start + reach < at {
+	if start >= at || start < at.saturating_sub(reach) {
 		return Ok(Some(frame));
 	}
 	let length = frame.data.len() / stride;
@@ -1114,37 +1206,81 @@ impl Drop for Reading {
 	}
 }
 
-/// A sink whose underruns reach its rendition's feedback: folded in after each write, on the
-/// report interval while it waits for media, and when it goes, however the track ends.
+/// A sink whose counters reach the playout's [`Observer`]s, and its underruns its rendition's
+/// feedback: folded in after each write, on the report interval while it waits for media, and
+/// when it goes, however the track ends.
 struct Reported<S: Sink> {
 	/// `None` only once [`into_inner`](Self::into_inner) took it.
 	sink: Option<S>,
 	report: Option<Arc<moq_mux::report::Received>>,
-	/// The sink's underruns as of the last fold.
-	underruns: u64,
+	observed: kio::Producer<Observation>,
+	/// The sink's counters as of the last fold.
+	last: Counts,
 }
 
-impl<S: Sink> Reported<S> {
-	fn new(sink: S, report: Option<Arc<moq_mux::report::Received>>) -> Self {
+/// A sink's running counters.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+	underruns: u64,
+	skips: u64,
+	trimmed: Duration,
+	accelerated: Duration,
+}
+
+impl Counts {
+	fn of(sink: &impl Sink) -> Self {
 		Self {
-			sink: Some(sink),
-			report,
-			underruns: 0,
+			underruns: sink.underruns(),
+			skips: sink.skips(),
+			trimmed: sink.trimmed(),
+			accelerated: sink.accelerated(),
 		}
 	}
 
-	/// Add the underruns the sink counted since the last fold.
+	/// What was counted since `last`.
+	fn since(self, last: Self) -> Self {
+		Self {
+			underruns: self.underruns.saturating_sub(last.underruns),
+			skips: self.skips.saturating_sub(last.skips),
+			trimmed: self.trimmed.saturating_sub(last.trimmed),
+			accelerated: self.accelerated.saturating_sub(last.accelerated),
+		}
+	}
+}
+
+impl<S: Sink> Reported<S> {
+	fn new(sink: S, report: Option<Arc<moq_mux::report::Received>>, observing: &Observing) -> Self {
+		Self {
+			sink: Some(sink),
+			report,
+			observed: observing.state(),
+			last: Counts::default(),
+		}
+	}
+
+	/// Add what the sink counted since the last fold.
 	fn fold(&mut self) {
-		let (Some(report), Some(sink)) = (&self.report, &self.sink) else {
+		let Some(sink) = &self.sink else { return };
+		let now = Counts::of(sink);
+		let new = now.since(self.last);
+		// A write wakes every observer, so skip one that changes nothing.
+		if new == Counts::default() {
 			return;
-		};
-		let underruns = sink.underruns();
-		let mut delta = hang::echo::Rendition::default();
-		delta.underruns = underruns.saturating_sub(self.underruns);
-		if delta.underruns != 0 {
+		}
+		self.last = now;
+		if let Some(report) = &self.report
+			&& new.underruns != 0
+		{
+			let mut delta = hang::echo::Rendition::default();
+			delta.underruns = new.underruns;
 			report.add(&delta);
 		}
-		self.underruns = underruns;
+		if let Ok(mut observed) = self.observed.write() {
+			observed.underruns += new.underruns;
+			observed.skips += new.skips;
+			observed.trimmed += new.trimmed;
+			observed.accelerated += new.accelerated;
+		}
 	}
 
 	/// Fold what is left and hand the sink over.

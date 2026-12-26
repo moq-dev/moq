@@ -39,7 +39,8 @@ Per-platform, picked at compile time:
   behind the `pipewire` feature). `capture::Source::Display` is X11-only and
   refuses a Wayland display rather than opening the picker. A portal selection
   keeps its restore token, so its publication's demand-driven reopens don't
-  re-prompt.
+  re-prompt. `capture::Source::PortalSession` captures a stream on a session the
+  caller already started, such as a RemoteDesktop one, without another prompt.
 - **Windows**: native Media Foundation (camera; `IMFSourceReader`) and
   Windows.Graphics.Capture (display and window; Windows 10 2004/build 19041
   or newer). Screen capture honors `Config::cursor` and converts BGRA to an
@@ -81,6 +82,36 @@ while let Some(frame) = capture.read().await? {
 On Wayland, set `Source::Portal(portal::Selection::new(portal::Kind::Screen))`
 instead and keep that selection for the publication's reopens.
 
+To capture the screen a RemoteDesktop session controls, start its screencast
+yourself and pass the stream the portal returned as `Source::PortalSession`. The
+session stays yours to close; `capture::portal::Session` has an example.
+
+A viewer can draw the mouse cursor itself, so it moves without waiting for a
+frame. `Cursor::Separate` leaves it out of the frames and reports it beside them:
+
+```rust
+config.cursor = moq_video::capture::Cursor::Separate;
+
+let capture = moq_video::capture::open(&config).await?;
+let mut cursor = capture.cursor().expect("a separate cursor");
+while let Some(state) = cursor.next().await {
+    // `None` while the pointer is hidden or outside the capture.
+    let Some(pointer) = state.pointer else { continue };
+    // Send `pointer.shape` once per `id()`, and `pointer.position` every time.
+}
+```
+
+| System | How the cursor is followed | What it misses |
+|---|---|---|
+| Windows | Sampled every 8 ms. | Pixels that invert the screen, as in the text cursor, turn black with a white outline. A pointer enlarged in the accessibility settings has softer edges. |
+| macOS | Sampled every 8 ms. | Apple plans to remove the API that names other applications' cursors. The capture then fails to open. |
+| X11 | Shapes by event, position every 8 ms. | A cursor that an application hides through XFixes is still reported. |
+| Wayland | Metadata on the portal's stream. | Moves arrive no faster than the capture's frame rate. |
+
+Elsewhere, opening it fails with `Error::Unsupported` and the reason: XWayland,
+an X server without XFixes, and a portal without the metadata cursor mode, such
+as wlroots'.
+
 The stream retains only the newest unconsumed frame, so a slow encoder adds
 drops rather than latency. `read` ends with `None` when the source stopped for
 a benign reason, such as a window resize, so reopen to follow it. Permission
@@ -99,13 +130,17 @@ remains live.
 On a Windows desktop, `just rs wgc` runs the opt-in WGC hardware exercises.
 They capture each monitor and their own test windows: cursor on and off, an
 odd-sized window, SD/HD color through Media Foundation and openh264 to decoded
-pixels, resize, close, minimize (including during startup), and still-window
-pacing. They open windows and move the mouse, so leave the desktop alone while
-they run. They require a GPU video processor and a hardware H.264 encoder;
+pixels, resize, close, minimize (including during startup), still-window
+pacing, and a separate cursor against a drawn one. They open windows and move
+the mouse, so leave the desktop alone while they run. They require a GPU video processor and a hardware H.264 encoder;
 unsupported hardware fails rather than silently skipping the exercise.
 Multi-monitor and hybrid-GPU machines and the Windows 10 border still need a
 manual run. The conversion workload prints submission time and batch completion
 time including one final readback, not end-to-end latency.
+
+`just rs macos-cursor` compares a separate cursor against a drawn one on an
+unlocked Mac whose terminal may record the screen, and `just rs x11-cursor` does
+so on a virtual X server. The first moves the mouse.
 
 ## Encode
 
@@ -115,12 +150,25 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 (feature `kodecs-h264-encode`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
-H.265), so the matching `moq_mux::codec` importer handles framing and catalog
-registration directly. There is no software H.265 encoder (it's hardware-only).
+H.265), or AV1 OBUs with a sequence header on every keyframe, so the matching
+`moq_mux::codec` importer handles framing and catalog registration directly.
+There is no software H.265 or AV1 encoder (they're hardware-only).
+
+A hardware encoder may refuse a small picture: H.265 under Mesa on RDNA4 has a
+minimum of 384x128. `Auto` moves on to the next encoder, and when none is left
+VA-API's minimum comes back in `Error::BelowMinimum`.
+
+AV1 needs a GPU that encodes it (Intel Arc or Meteor Lake and later, AMD RDNA3
+and later) and fails with `Error::NoEncoder` elsewhere. AV1 cannot crop, so the
+size must be a multiple of the driver's alignment: under Mesa, 8x2 on RDNA4 and
+64x16 on RDNA3. With `Config::resize` set, as capture and `moq-transcode` do, the
+encoder scales to the nearest size below that fits (1920x1072 for 1080p on RDNA3);
+otherwise it refuses. One tile limits it to 4096x2304.
 
 `encode::Encoder::encode` takes a raw `Frame` (a timestamp plus a `Surface`
 holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
@@ -159,22 +207,30 @@ Public entry points:
   connection's bandwidth allocator, it retunes the encoder to its grant between
   frames; given the next lower rendition as `Options::lower`, it is a simulcast
   rung that stops encoding while the grant cannot fund it and resumes on a
-  keyframe. `finish()` drains the encoder and returns a `Finished` that keeps the
-  track published.
+  keyframe. While nobody watches, it closes its encoder unless
+  `Options::retain` keeps it encoding, which a rung does only while its grant
+  funds it. `finish()` drains the encoder and returns a `Finished` that keeps
+  the track published.
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
 The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`.
 Enable `vulkan-video` for Vulkan Video encoding of external images on Linux.
-`openh264` adds the software H.264 fallback, the
-only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
-enable it wherever that fallback is expected. `nvidia` and `vaapi` are
+Every build includes the pure-Rust `kodecs-h264` software H.264 decoder.
+Software H.264 encoding is opt-in: `openh264` selects the faster vendored C++
+OpenH264 encoder/decoder (enable it wherever a GPU-less host is expected), and
+`kodecs-h264-encode` enables the slower pure-Rust `kodecs-h264` encoder (which
+warns when it encodes slower than real time). `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
 (`kodecs-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
 no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
 libvpx comes from the build host through pkg-config (set `VPX_STATIC=1` to link
 the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
-consumers do not compile wgpu.
+consumers do not compile wgpu. It compiles one wgpu backend: Metal on Apple
+platforms, DX12 on Windows, and Vulkan elsewhere. To draw through another, such
+as GL on a machine without a Vulkan driver, enable that feature on your own
+`wgpu` dependency (`cargo add wgpu@30 --no-default-features --features gles`).
+With its default features on, `wgpu` compiles every backend.
 
 ### External Vulkan producers
 
@@ -202,6 +258,18 @@ good, since nothing signalled its timeline, so drop excess captures before
 publishing. Non-exportable application images need a GPU copy into an exportable
 slot. External Vulkan images have no CPU mapping or download fallback.
 
+### Capacity and health
+
+On Linux, `gpu::Monitor::new(&device)` watches the GPU a `frame::vulkan::Device`
+names, and `monitor.snapshot()`, called about once a second, reports what deciding
+on one more encode or decode needs: the codec sessions this crate holds open and
+the memory it may still allocate under `process`, and the model, health, sessions,
+memory, and video engine load across every process under `device`. The caller
+writes no vendor code. A value the driver does not report is `None`: only NVIDIA
+counts every process's encoders, and of Intel's drivers only `i915` reports engine
+load, to a process with `CAP_PERFMON` or where `kernel.perf_event_paranoid` is 0 or
+less. The `gpu` module's docs list which driver reports what.
+
 Run `just rs gpu` for the opt-in hardware tests. On NVIDIA, they check CUDA
 imports, slot reuse, and NVENC renditions. On AMD with both Vulkan Video encode
 extensions, they decode two renditions of each codec and check that wgpu
@@ -220,7 +288,8 @@ downloads it through I420 for you. Every frame carries a `Surface`, a
 or CPU `I420`). Match
 it to take a GPU path for a representation you recognize, and fall back to
 `Surface::into_i420()` for readback-capable surfaces. GPU-only
-`Surface::Vulkan` refuses CPU conversion. On macOS `Surface::into_pixel_buffer()`
+`Surface::Vulkan` refuses CPU conversion. A CUDA consumer copies a `Surface::Cuda`
+frame into its own device memory with `copy_to_device`. On macOS `Surface::into_pixel_buffer()`
 is the mirror: free for a hardware-decoded frame, an upload for a CPU one.
 `Surface::into_i420()` returns typed pixels with size and color intact;
 `I420::into_data()` explicitly extracts the packed bytes. `Surface::to_rgba(config)`
@@ -232,7 +301,7 @@ Backends are tried hardware-first, like encode:
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | NVDEC (feature `nvidia`) | MediaCodec (feature `mediacodec`, when the device provides it) |
 | VP8, VP9 | libvpx (feature `vpx`) | none | none | none | none |
@@ -241,11 +310,11 @@ On macOS and iOS VideoToolbox decodes H.264 and H.265 on hardware, pulling the p
 sets (SPS/PPS, plus VPS for H.265) out of each keyframe to build the format
 description. On Windows the Microsoft decoder MFT runs synchronously with a
 Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
-(NVDEC / Intel / AMD). H.264 falls back to openh264 (with the `openh264` feature) on a GPU-less host; H.265 has
+(NVDEC / Intel / AMD). H.264 falls back to software on a GPU-less host; H.265 has
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
-H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames; AV1 is decode-only and is useful
-for AV1 source to H.264/H.265 transcode rungs. VA-API decodes H.264 and H.265
+H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames. VA-API encodes AV1 but does not
+decode it. VA-API decodes H.264 and H.265
 to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
 Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
 libvpx decodes VP8 and VP9
@@ -262,7 +331,9 @@ and downloads the rest. The renderer refuses any other GPU surface, so a player
 decodes with `render::output(&device)`, which picks `Output::Render` for a
 device that can import and `Output::Cpu` for one that cannot (wgpu's GL
 backend, or Linux without DMA-BUF import). `capture::Config::output` makes the same choice
-for captured frames. `decode::Config::scale_hint` asks a decoder with a hardware scaler
+for captured frames. An application drawing several videos in one pass shares a
+`render::Importer`, which hands back each frame's planes as textures to sample
+itself. `decode::Config::scale_hint` asks a decoder with a hardware scaler
 (NVDEC) to emit that size; it is a hint, so check `Frame::size` and use
 `Frame::resize` for the exact size. `decode::Consumer` takes `decode::Options`,
 which pairs that config with the subscription's `start` and `delay`: the
@@ -280,8 +351,8 @@ playout clock or split latency into network and decode time.
 Common feature sets:
 
 ```bash
-cargo add moq-video                                      # native defaults, no software fallback or renderer
-cargo add moq-video --features openh264                  # add the OpenH264 software fallback
+cargo add moq-video                                      # native defaults, no OpenH264 or renderer
+cargo add moq-video --features openh264                  # add the faster OpenH264 software fallback
 cargo add moq-video --no-default-features --features openh264  # software H.264 only
 cargo add moq-video --no-default-features --features nvidia    # Linux NVIDIA only
 cargo add moq-video --features render                    # add the wgpu renderer

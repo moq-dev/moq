@@ -1,11 +1,11 @@
-import { expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
+import { hostTime, Manual } from "@moq/clock/test";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { Skipped, StreamCode } from "./error.ts";
 import { dropHole, hooks, staleHole } from "./internal.ts";
-import { withMax } from "./subscription.test-util.ts";
+import { superseding, withMax } from "./subscription.test-util.ts";
 import { Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
 
@@ -89,7 +89,7 @@ test("the sweep expires idle groups across tracks without a write", async () => 
 
 // Every run a fresh reader of `producer` is told was given up: what the track still holds.
 function dropsHeld(producer: TrackProducer, max: Duration | null = null): bigint[] {
-	const reader = producer.subscribe(withMax({ delay: { max } }));
+	const reader = producer.subscribe(max === Duration.ZERO ? superseding() : withMax({ delay: { max } }));
 	const held: bigint[] = [];
 	for (let run = hooks.tryDrop(reader); run; run = hooks.tryDrop(reader)) held.push(run.start);
 	reader.close();
@@ -460,8 +460,8 @@ test("publisher skip boundary settles a retired skip inside a lost span", async 
 		requests.close();
 		const reader = producer.subscribe(withMax({ delay: { max: null } }));
 		expect(reader.isSkipped(5n, 6n)).toBe(true);
-		expect(reader.isSkipped(4n, 5n)).toBe(false);
-		expect(reader.isSkipped(6n, 7n)).toBe(false);
+		expect(reader.isSkipped(4n, 5n)).toBe(true);
+		expect(reader.isSkipped(6n, 7n)).toBe(true);
 		reader.close();
 		producer.close();
 	});
@@ -642,6 +642,7 @@ test("a kept local skip expires once the edge passes it, but not once a live-onl
 // A final drop ends a group still arriving, but leaves one that finished here to every reader, as a
 // group arriving after its drop replaces it. Mirrors Rust `a_final_drop_leaves_a_finished_group`.
 test("a final drop leaves a finished group", async () => {
+	onTestFinished(new Manual().install().close);
 	const producer = pooled(new cache.Pool());
 	hooks.receiveTrack(producer);
 	hooks.createEmpty(producer, 0n).finish();
@@ -848,9 +849,9 @@ test("only a whole fill clears an unscoped drop", async () => {
 		for (const hole of [dropHole(), { reason: "old" } as const]) {
 			const producer = new TrackProducer("test", { maxAge: null });
 			hooks.dropTrackGroups(producer, 0n, 1n, hole);
-			hooks.receiveGroup(producer, { start: 0n, offset: 1, fill: true }).finish();
+			hooks.receiveGroup(producer, { start: 0n, offset: 1, fill: Number.POSITIVE_INFINITY }).finish();
 			expect(dropsHeld(producer)).toEqual([0n]);
-			hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: true }).finish();
+			hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: Number.POSITIVE_INFINITY }).finish();
 			expect(dropsHeld(producer)).toEqual([]);
 			expect(await cached(producer)).toEqual([0n]);
 			producer.close();
@@ -872,7 +873,7 @@ for (const [when, elapsed] of [
 			hooks.proveTrack(producer);
 			hooks.startTrack(producer, { start: 0n, resolved: true });
 			const requests = producer.requests();
-			const narrow = producer.subscribe(withMax({ delay: { max: Duration.ZERO } }));
+			const narrow = hooks.serves(producer.subscribe(superseding()));
 			hooks.dropTrackGroups(producer, 0n, 1n, staleHole(0));
 			hooks.createEmpty(producer, 1n).finish();
 			expect(hooks.tryDrop(narrow)).toMatchObject({ start: 0n, end: 1n, reason: "old" });
@@ -914,7 +915,7 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 		for (const key of [0n, 2n]) hooks.receiveGroup(producer, { start: key, offset: 0 }).finish();
 		hooks.abortGroup(
-			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }),
+			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: Number.POSITIVE_INFINITY }),
 			new Error("archive failed"),
 		);
 		hooks.endTrack(producer, { group: 3n, frame: 0 });
@@ -933,11 +934,12 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 // A failed fill answer a reader still holds stays readable, and reclaimable by the pool: it leaves
 // delivery, not the cache, as Rust keeps a spent fetch-only slot until its scan reclaims it.
 test("a held failed fill answer stays readable", async () => {
+	onTestFinished(new Manual().install().close);
 	const pool = new cache.Pool({});
 	const producer = pooled(pool);
 	hooks.receiveTrack(producer);
 	const reader = producer.subscribe({ ranges: [{}] });
-	const answer = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true });
+	const answer = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: Number.POSITIVE_INFINITY });
 	answer.writeFrame({ payload: new Uint8Array(10_000), timestamp: Timestamp.unscaled(answer.start) });
 	const group = await reader.recvGroup();
 	expect(group?.start).toBe(1n);
@@ -947,16 +949,16 @@ test("a held failed fill answer stays readable", async () => {
 	reader.close();
 });
 
-// A received copy that reached its end through a skip stays ended once the pool forgets the skip,
+// A received copy that reached its end through a drop stays ended once the pool forgets the drop,
 // since the forgotten run stays accounted for. Mirrors Rust
 // `a_reached_end_outlives_its_expired_drops`.
-test("a reached end outlives its forgotten skip", async () => {
+test("a reached end outlives its forgotten drop", async () => {
 	await withClock(async (clock) => {
 		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
 		const producer = pooled(pool);
 		hooks.receiveTrack(producer);
 		hooks.createEmpty(producer, 0n).finish();
-		hooks.skipTrackGroups(producer, 1n, 3n);
+		hooks.dropTrackGroups(producer, 1n, 3n, { reason: "drop" });
 		hooks.endTrack(producer, { group: 3n, frame: 0 });
 		const done = (reader: ReturnType<TrackProducer["subscribe"]>) => {
 			for (let recv = hooks.tryRecvGroup(reader, false); ; recv = hooks.tryRecvGroup(reader, false)) {
@@ -974,5 +976,63 @@ test("a reached end outlives its forgotten skip", async () => {
 		expect(done(late)).toBe("done");
 		reader.close();
 		late.close();
+	});
+});
+
+test("the last track out of the pool stops its sweep", async () => {
+	const clock = new Manual();
+	onTestFinished(clock.install().close);
+	const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+	const open = () => {
+		const track = new cache.Track(pool, {
+			protects: () => false,
+			evict: () => {},
+			settle: () => {},
+			shed: () => {},
+			expireDrops: () => false,
+			holdsDrops: () => false,
+		});
+		const entry = { charge: track.charge() };
+		track.insert(entry);
+		return () => track.remove(entry);
+	};
+	const later = sleep(Duration.millis(1_200));
+	const [first, second] = [open(), open()];
+	first();
+	// The other track keeps the sweep, due every half window.
+	expect(await clock.fire()).toEqual(Instant.ZERO.saturatingAdd(Duration.millis(500)));
+	second();
+	expect(await clock.fire()).toEqual(Instant.ZERO.saturatingAdd(Duration.millis(1_200)));
+	await later;
+});
+
+// Each pair leaves a pool sweeping, then outlasts its sweep in a guarded test that installs no
+// clock, which fails if the sweep still runs. See `cache.test-util.ts`.
+describe("a sweep never outlives its test", () => {
+	const leak = () => {
+		const producer = pooled(new cache.Pool({ expiry: Duration.millis(100) }));
+		finished(producer, 1); // may expire
+		finished(producer, 1); // the live edge
+	};
+
+	const manual = new Manual();
+	test("a pool on a Manual clock is left behind", () => {
+		onTestFinished(manual.install().close);
+		leak();
+	});
+	test("a later test outlasts its sweep", async () => {
+		await manual.advance(Duration.secs(1));
+	});
+
+	// Unset when the later test is selected alone: no pool was left behind to outlast.
+	let outlasted: Promise<void> | undefined;
+	test("a pool on the host clock is left behind", () => {
+		hostTime(); // the case under test
+		leak();
+		// Due after the sweep, so the host fires it second.
+		outlasted = sleep(Duration.millis(100));
+	});
+	test("a later test outlasts its host sweep", async () => {
+		await outlasted;
 	});
 });

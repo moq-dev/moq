@@ -13,10 +13,11 @@ cycle cut.
 ## Plan
 
 Lives in the holding milestone because it requires the whole breaking
-milestone (`0.23`), which therefore cannot hold it. It also directly requires
-the per-cycle performance audit in `0.22.x` (this cycle's vendor sync already
-finished), the checks the cut needs that break nothing (decided 2026-12-12, maintainer, /quest-run: no
-separate `cut-gate/` epic). The on-demand patch cut is
+milestone (`0.23`), which therefore cannot hold it. This cycle's performance
+audit, the checks the cut needs that break nothing (decided 2026-12-12,
+maintainer, /quest-run: no separate `cut-gate/` epic), already finished with
+its results in [release-perf.md](/.github/release-perf.md), as did vendor
+sync. The on-demand patch cut is
 [0.22.0/release/cut.md](/quest/0.22.0/release/cut.md); [Releases](/RELEASE.md#releases)
 describes both kinds.
 
@@ -50,17 +51,25 @@ before executing it.
   behavior (not just the text) of every `release`-only fix
   (`git log --no-merges origin/main..origin/release`), with a test of each on
   the candidate.
+- One-time for `0.23` ([#13641](https://github.com/moq-dev/moq/issues/13641)):
+  right after `release` merges into `main`, run `just version --group kuic
+  0.2.0` (so published `moq-net` `0.22` crates cannot resolve the paused-only
+  eviction in `kuic`), and delete the `release` branch's `cfg(any())` `moq-net`
+  guard in `rs/kuic/Cargo.toml` along with its `sh/rs/select.sh` case in the
+  same PR.
 - Advance the shared minor with `just version <v>.0` and verify with
   `just version`. `just version` skips every package off the shared minor (`version.json`
   `exemptions` and `groups`): check each against its registry by hand, move a
   broken group together with `just version --group <group> <minor>`, bump any
   changed exempt package past its newest published version, and raise each
-  workspace requirement to match.
+  workspace requirement to match. If `rs/libmoq` still exists, exempt it first so
+  it stays on [0.22, its final line](/quest/parked/c-retire.md), and pin its
+  baseline to 0.22 in `sh/api-diff/ffi_baseline.py`, since `just api-diff
+  --since-minor` fails when a minor has no `libmoq` release.
   Regenerate `rs/Cargo.nix` with `just rs cargo-nix`.
 - List every package the cut publishes that its registry does not have yet.
-  New crates first-publish through release-plz on `release` with the
-  `CARGO_REGISTRY_TOKEN` secret (confirm it still exists before the cut) and
-  get their trusted publisher afterward. Claim each new npm package with a
+  Claim each new crate and add its trusted publisher before the cut, as
+  [Releases](/RELEASE.md#releases) describes. Claim each new npm package with a
   `0.0.0` placeholder publish, then create its trusted publisher (`npm trust
   github @moq/<name> --file release-js.yml --repository moq-dev/moq
   --environment npm --allow-publish --allow-stage-publish`) no more than about
@@ -69,12 +78,16 @@ before executing it.
 - Re-check each changed package's `MIGRATE.md` `<prev> -> <v>` section on the
   candidate, including breaks from the `release`-to-`main` merge and the
   version bump, and compile-check the new-side examples.
-- Confirm `audit-perf.md`'s and `vendor-sync/`'s results still hold on the
+- Confirm the latest `audit-perf.md` run's results (in
+  [release-perf.md](/.github/release-perf.md)) and `vendor-sync/`'s still hold on the
   candidate, alongside the readiness checks in [Releases](/RELEASE.md#releases)
   (wire compatibility, package dry-runs, draft checks, all-language interop,
   smoke clients updated to the APIs being published, the kuic hardware
   comparison when in scope, and a two-relay rolling upgrade and rollback
   against the last published relay with a reader attached through each roll).
+  Attach the report-only relay instructions comparison against `origin/release`
+  (`just bench-profile instructions` for `chat` and `fanout` at 2 and 16
+  workers), which has no pass/fail threshold.
 - Open the cut PR from a branch pinned at the candidate `main` SHA (such as
   `cut/<v>.0`), attaching each result to that SHA in its body so a later push
   visibly invalidates it, and land it through the `release` merge queue.
@@ -138,4 +151,7 @@ Only `/quest-delete` ends the recurrence.
 ## Required
 
 - [0.23](/quest/0.23/README.md) - the cycle's breaking milestone (`<v>`) finishes or defers its work
-- [Performance audit](/quest/0.22.x/audit-perf.md) - `main` is no slower than `release` before the cut
+
+## Closes
+
+- [#13641](https://github.com/moq-dev/moq/issues/13641)

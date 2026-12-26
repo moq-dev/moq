@@ -30,7 +30,7 @@ const LITE: &[&str] = &["moq-lite-07"];
 
 const TRANSPORT: &[&str] = &["moq-transport-18", "moq-transport-22", "moq-transport-23"];
 
-/// From `start`, or with an unstated Min Age the oldest group still around when there is none.
+/// From `start`, or the oldest group still around when there is none.
 fn floored(start: Option<u64>) -> Range {
 	let start = match start {
 		Some(start) => moq_net::track::Start::Time(start),
@@ -255,28 +255,17 @@ async fn merged(version: &str) -> (Vec<(u64, usize)>, Vec<(u64, usize)>) {
 		.expect("broadcast resolves")
 		.unwrap();
 
-	let subscribe = |range: Range, min: Option<Duration>| {
+	let subscribe = |range: Range| {
 		let track = remote.track("late").unwrap();
 		async move {
-			let range = match (range.start, min) {
-				(moq_net::track::Start::Oldest, Some(min)) => {
-					let mut range = range;
-					range.start = moq_net::track::Start::Live {
-						min: Some(min),
-						max: Some(BUDGET),
-					};
-					range
-				}
-				_ => range,
-			};
-			let subscription = Subscription::default().with_ranges([range]).with_max(BUDGET);
+			let subscription = Subscription::default().with_ranges([range]);
 			kio::clock::timeout(TIMEOUT, track.subscribe(subscription))
 				.await
 				.expect("subscribe timeout")
 				.expect("subscribe")
 		}
 	};
-	let mut live = subscribe(Range::ALL, Some(Duration::ZERO)).await;
+	let mut live = subscribe(Range::from(moq_net::track::Start::LATEST)).await;
 	kio::clock::timeout(TIMEOUT, crate::support::wanted(track.demand()))
 		.await
 		.expect("no subscriber appeared")
@@ -293,7 +282,7 @@ async fn merged(version: &str) -> (Vec<(u64, usize)>, Vec<(u64, usize)>) {
 		.expect("recv_group")
 		.expect("group 1");
 	assert_eq!(first.start, 1000, "{version}: the live reader starts at group 1");
-	let mut oldest = subscribe(floored(Some(0)), None).await;
+	let mut oldest = subscribe(floored(Some(0))).await;
 
 	// Idle time lets the merged demand reach the publisher before the lower group exists.
 	kio::clock::sleep(Duration::from_millis(10)).await;

@@ -114,6 +114,18 @@ impl Identity {
 			route: self.route,
 		})
 	}
+
+	/// Finish already-decoded media and the catalog without announcing a hidden broadcast or
+	/// failing when no track was declared yet.
+	fn finish_partial(mut self) -> Result<Finished> {
+		let import = self.import.finish_partial()?;
+		self.catalog.finish()?;
+		Ok(Finished {
+			import,
+			_catalog: self.catalog,
+			route: self.route,
+		})
+	}
 }
 
 impl Republish {
@@ -266,6 +278,17 @@ impl Republish {
 				Err(err) => return Err(err),
 			}
 		}
+	}
+
+	/// Finish the current identity at the last complete media while cooperatively stopping an
+	/// import.
+	///
+	/// Unlike [`finish`](Self::finish), this discards unfinished PES packets, unclosed video
+	/// access units, and input held after a source step, and succeeds without announcing if the
+	/// current identity has not declared a track yet.
+	pub fn finish_partial(mut self) -> Result<Finished> {
+		self.held.clear();
+		self.identity.finish_partial()
 	}
 }
 

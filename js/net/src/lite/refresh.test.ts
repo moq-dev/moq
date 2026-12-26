@@ -138,8 +138,9 @@ test("a joiner's refresh waits for its join's SUBSCRIBE_START", async () => {
 		await clock.advance(Duration.nanos(0));
 		events.length = 0;
 
-		// The deltas outweigh the snapshot, so the joiner asks for a fresh group.
-		const join = remote.subscribe();
+		// The deltas outweigh the snapshot, so the joiner asks for a fresh group. Its max age reaches
+		// further back than what the copy asked for, so its join is asked upstream too.
+		const join = remote.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.secs(1) } } }] });
 		while (asked.peek() !== 1n) await asked.changed();
 		const refresh = events.indexOf("refresh");
 		expect(events).not.toContain("join+refresh");

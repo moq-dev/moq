@@ -1,4 +1,4 @@
-//! Replay each bounded schedule on fresh handles. Cloning the handles for kla
+//! Replay each bounded schedule on fresh handles. Cloning the handles for klaw
 //! would otherwise share the watches, admission permits and peer table across branches.
 //! Here disconnects are external inputs to the observer. cluster::model::handoff
 //! checks the dial supervisor that produces them.
@@ -9,8 +9,8 @@ use crate::{
 	cluster::{Cluster, Options, PeerKey},
 	session,
 };
-use futures::FutureExt;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use futures_util::FutureExt;
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_tokio::connection::Observation;
 use std::time::Duration;
 
@@ -22,6 +22,8 @@ enum Event {
 	Deadline,
 	Close,
 	Report,
+	/// The HTTP response in flight when the drain starts ends.
+	Respond,
 	Leave,
 }
 
@@ -44,6 +46,8 @@ impl Drain {
 		let (trigger, observer) = Observer::new(window);
 		let (cluster, _driver) = Cluster::new(Options {
 			shutdown: Some(observer.clone()),
+			// The default cache reads host memory, once per replay.
+			cache: Some(crate::cache::Cache::unbounded()),
 			..Default::default()
 		})
 		.unwrap();
@@ -74,6 +78,7 @@ impl Drain {
 		let mut old = Some(connect(1));
 		let mut new = None;
 		let mut client = Some(observer.serve());
+		let mut response = Some(observer.serve_http());
 		let registry = session::Registry::new();
 		let mut registration =
 			Some(registry.register(moq_auth::Request::new("relay", moq_auth::Transport::Quic, "room")));
@@ -103,6 +108,7 @@ impl Drain {
 					client = None;
 					registration = None;
 				}
+				Respond => drop(response.take()),
 				Leave => new = None,
 			}
 		}
@@ -130,8 +136,11 @@ impl Drain {
 			assert_eq!(entry.closed.is_some(), self.saw(Close));
 		}
 		let accepted = !self.saw(Close);
-		assert_eq!(observer.wait_accepted(false).now_or_never().is_some(), !accepted);
-		assert_eq!(observer.wait_accepted(true).now_or_never().is_some(), accepted);
+		// Nothing closes a response at the deadline: the drain just stops waiting for it.
+		let responding = !self.saw(Respond) && !self.saw(Deadline);
+		let serving = accepted || responding;
+		assert_eq!(observer.wait_accepted(false).now_or_never().is_some(), !serving);
+		assert_eq!(observer.wait_accepted(true).now_or_never().is_some(), serving);
 		assert_eq!(observer.tally().open, ids.len() + usize::from(accepted));
 		assert_eq!(
 			observer.tally().ending,
@@ -140,7 +149,7 @@ impl Drain {
 
 		let result = drain.as_mut().now_or_never();
 		if let Some(result) = result {
-			assert!(self.saw(Start) && client.is_none() && ids.is_empty());
+			assert!(self.saw(Start) && client.is_none() && ids.is_empty() && !responding);
 			let before = |a, b| self.history.iter().position(|e| *e == a) < self.history.iter().position(|e| *e == b);
 			assert_eq!(
 				result.ending,
@@ -163,7 +172,9 @@ impl Machine for Drain {
 			Start if !self.saw(Replace) => return Err(Disabled),
 			Deadline if !self.saw(Start) => return Err(Disabled),
 			Report if !self.saw(Close) => return Err(Disabled),
-			Leave if !self.saw(Start) || !(self.saw(Close) || self.saw(Deadline)) => return Err(Disabled),
+			Leave if !self.saw(Start) || !(self.saw(Close) && self.saw(Respond) || self.saw(Deadline)) => {
+				return Err(Disabled);
+			}
 			_ => {}
 		}
 		self.history.push(event);
@@ -174,7 +185,7 @@ impl Machine for Drain {
 
 impl Explore for Drain {
 	fn events(&self, out: &mut Vec<Event>) {
-		out.extend([Replace, Retire, Start, Deadline, Close, Report, Leave]);
+		out.extend([Replace, Retire, Start, Deadline, Close, Report, Respond, Leave]);
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -186,9 +197,10 @@ impl Fair for Drain {
 	type Class = Event;
 
 	// The runtime advances time and services dial cancellation, close and end
-	// reporting. A client need never leave voluntarily before the deadline.
+	// reporting. A client need never leave voluntarily before the deadline, and a
+	// stalled response need never end.
 	fn fairness(&self, event: &Event) -> Option<Event> {
-		(*event != Close || self.saw(Deadline)).then_some(*event)
+		(*event != Respond && (*event != Close || self.saw(Deadline))).then_some(*event)
 	}
 
 	fn strong(_: &Event) -> bool {
@@ -203,7 +215,7 @@ fn replacement_and_drain() {
 	let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 	let _entered = runtime.enter();
 	kio::clock::Manual::new().install(runtime.handle());
-	kla::checker(Drain::default())
+	klaw::checker(Drain::default())
 		.exact()
 		.live(&[Property::<Drain>::leads_to(
 			"shutdown completes",
@@ -216,7 +228,8 @@ fn replacement_and_drain() {
 	for schedule in [
 		&[Replace, Start, Deadline, Leave, Retire, Close, Report][..],
 		&[Retire, Replace, Start, Close, Deadline, Report, Leave][..],
-		&[Replace, Retire, Start, Close, Report, Leave][..],
+		&[Replace, Retire, Start, Close, Report, Respond, Leave][..],
+		&[Replace, Retire, Start, Respond, Close, Leave, Report][..],
 	] {
 		let mut drain = Drain::default();
 		for &event in schedule {

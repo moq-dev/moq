@@ -16,7 +16,7 @@ function toTuple(namespace: Path.Valid): string[] {
  * one path segment and every path returns from its own tuple unchanged. Throws on an empty
  * field, or when the separators and escapes push the path past {@link Path.MAX_BYTES}.
  */
-export function fromTuple(parts: string[]): Path.Valid {
+function fromTuple(parts: string[]): Path.Valid {
 	const escaped = parts.map(Path.escape).join("/");
 	if (tooLong(escaped)) throw new ProtocolViolation(`namespace exceeds ${Path.MAX_BYTES} bytes as a path`);
 	try {

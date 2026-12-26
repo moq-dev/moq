@@ -1,5 +1,5 @@
 {
 	"extends": "../../tsconfig.json",
-	"compilerOptions": { "types": ["bun", "vite/client"], "noEmit": true },
+	"compilerOptions": { "types": ["bun", "vite/client", "mediabunny"], "noEmit": true },
 	"include": ["*.ts", "../../common/worklet.d.ts"]
 }

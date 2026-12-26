@@ -4,6 +4,10 @@
 //! track cache and subscription cursors around that storage: append a complete
 //! group, notify every subscriber, and hand the cached group to each cursor.
 //!
+//! `track_fanout_group` delivers one group per track to every subscriber of each, swept over
+//! the tracks of one broadcast and the subscribers of each: the time per delivered group must
+//! stay flat, so a cost that grows with either table shows up as a slope.
+//!
 //! `track_aborted_scan` isolates the other half of delivery: how much a cached
 //! prefix of aborted groups costs the scan that has to walk past it.
 //!
@@ -64,8 +68,10 @@
 //! and a cost that grows with the groups written beyond that shows up as a slope.
 //!
 //! `track_fanout_frame` writes frames into an open group while every subscriber is parked
-//! on the next one, re-polling whichever reader the write woke: a frame wakes no track
-//! reader, so waking them shows up as a slope over the subscribers.
+//! on the next one, re-polling whichever reader the write woke, swept over the tracks and the
+//! subscribers of each. A frame wakes no track reader, so each write costs the same whatever
+//! the audience: the time per delivered frame falls as the subscribers grow, and stays flat
+//! over the tracks. Waking the readers shows up as a time per frame that stops falling.
 //!
 //! `track_fetch_expiry` polls fetched readers expiring at the track's max age over
 //! independent fanout and retained-history axes, so expiry work that scans either table
@@ -95,8 +101,8 @@
 //! for the groups outside its ranges, so a widening scans only the span it newly covers,
 //! and a scan of the cache or the audience shows up as a slope.
 //!
-//! `track_budget_widening` widens one reader's budget past the cached groups it skipped as
-//! stale, each between two it handed out, swept over the readers beside it, the groups
+//! `track_budget_widening` widens one reader's budget past the cached groups its live join skipped as
+//! stale, each between two its history ranges handed out, swept over the readers beside it, the groups
 //! cached, and the runs it skipped: a widening costs the runs it re-offers, so a scan of the
 //! cache or the audience shows up as a slope.
 //!
@@ -129,7 +135,10 @@
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench track`; `--features async` alone
 //! leaves out `track_subscriber_churn_drops`.
-
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 #![expect(
 	clippy::disallowed_methods,
 	clippy::disallowed_types,
@@ -180,6 +189,29 @@ fn from(start: u64) -> track::Range {
 
 /// Fanout sizes spanning a direct viewer, a small room, and a large room.
 const FANOUT: [usize; 4] = [1, 8, 64, 512];
+
+/// Tracks of one broadcast that each have a fanout of their own.
+const FANOUT_TRACKS: [usize; 3] = [1, 8, 64];
+
+/// The most subscribers a tracks by subscribers cell may hold, which skips only the widest:
+/// its setup alone would dominate the run.
+const FANOUT_SUBSCRIBERS: usize = 4096;
+
+/// Every tracks by subscribers cell, named `<tracks>t/<subscribers>r`.
+fn fanout_cases() -> Vec<Case<(usize, usize)>> {
+	FANOUT_TRACKS
+		.into_iter()
+		.flat_map(|tracks| FANOUT.map(|subscribers| (tracks, subscribers)))
+		.filter(|(tracks, subscribers)| tracks * subscribers <= FANOUT_SUBSCRIBERS)
+		.map(|(tracks, subscribers)| case(format!("{tracks}t/{subscribers}r"), (tracks, subscribers)))
+		.collect()
+}
+
+/// Deliveries one call of a [`fanout_cases`] cell makes.
+fn deliveries(case: Case<(usize, usize)>) -> usize {
+	let (tracks, subscribers) = case.params;
+	tracks * subscribers
+}
 
 /// Aborted-prefix sizes spanning a cache hit through a long stale scan.
 const ABORTED: [usize; 4] = [1, 8, 64, 512];
@@ -294,13 +326,24 @@ struct Fanout {
 
 impl Fanout {
 	fn new(subscribers: usize) -> Self {
+		Self::room(1, subscribers).pop().expect("one track")
+	}
+
+	/// `tracks` tracks of one broadcast, sharing its pool, each with `subscribers` of its own.
+	fn room(tracks: usize, subscribers: usize) -> Vec<Self> {
 		let mut info = broadcast::Info::default();
 		let config = cache::Config::default()
 			.with_capacity(CACHE_CAPACITY)
 			.with_expiry(cache::DEFAULT_EXPIRY);
 		info.pool = cache::Pool::new(config);
 		let broadcast = broadcast::Producer::new(info);
-		let track = broadcast.create_track("bench", timed()).unwrap();
+		(0..tracks)
+			.map(|index| Self::on(broadcast.clone(), index, subscribers))
+			.collect()
+	}
+
+	fn on(broadcast: broadcast::Producer, index: usize, subscribers: usize) -> Self {
+		let track = broadcast.create_track(format!("bench{index}"), timed()).unwrap();
 		let mut subscribers: Vec<_> = (0..subscribers).map(|_| track.subscribe(None)).collect();
 		let waiters: Vec<_> = (0..subscribers.len()).map(|_| kio::Waiter::noop()).collect();
 
@@ -601,7 +644,7 @@ impl Aged {
 				// Ascending, so the first read is the held group under the finished ones.
 				let mut sub = track.subscribe(
 					track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-						min: Some(AGED_BUDGET),
+						min: None,
 						max: Some(AGED_BUDGET),
 					})
 					.with_order(track::Order::Ascending)]),
@@ -715,9 +758,16 @@ mod track_gc {
 	}
 }
 
-#[bench(args = FANOUT, setup = Fanout::new, items = |subscribers| subscribers)]
-fn track_fanout_group(fanout: &mut Fanout) {
-	fanout.cycle();
+fn fanout_room(case: Case<(usize, usize)>) -> Vec<Fanout> {
+	let (tracks, subscribers) = case.params;
+	Fanout::room(tracks, subscribers)
+}
+
+#[bench(args = fanout_cases(), setup = fanout_room, items = deliveries)]
+fn track_fanout_group(room: &mut Vec<Fanout>) {
+	for fanout in room {
+		fanout.cycle();
+	}
 }
 
 /// Groups written between reads in `track_evict_fanout`, each evicting one.
@@ -829,7 +879,7 @@ struct Fired {
 	queue: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
-impl futures::task::ArcWake for Fired {
+impl futures_util::task::ArcWake for Fired {
 	fn wake_by_ref(fired: &Arc<Self>) {
 		fired.queue.lock().unwrap().push(fired.index);
 	}
@@ -845,19 +895,19 @@ struct FanoutFrame {
 }
 
 impl FanoutFrame {
-	fn new(subscribers: usize) -> Self {
+	fn new(fanout: Fanout) -> Self {
 		let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
-		let waiters = (0..subscribers)
+		let waiters = (0..fanout.subscribers.len())
 			.map(|index| {
 				let fired = Arc::new(Fired {
 					index,
 					queue: queue.clone(),
 				});
-				kio::Waiter::new(futures::task::waker(fired))
+				kio::Waiter::new(futures_util::task::waker(fired))
 			})
 			.collect();
 		Self {
-			fanout: Fanout::new(subscribers),
+			fanout,
 			queue,
 			waiters,
 			open: None,
@@ -882,26 +932,42 @@ impl FanoutFrame {
 		}
 		self.queue.lock().unwrap().clear();
 	}
+
+	/// Write one frame, and re-poll each reader it woke, as the reader's task would.
+	fn write(&mut self) {
+		let group = self.open.as_mut().unwrap();
+		let timestamp = at(group.start);
+		group
+			.write_frame(Frame::new(timestamp, self.fanout.payload.clone()))
+			.unwrap();
+		let woken = std::mem::take(&mut *self.queue.lock().unwrap());
+		for index in woken {
+			black_box(
+				self.fanout.subscribers[index]
+					.poll_recv_group(&self.waiters[index])
+					.is_pending(),
+			);
+		}
+		self.written += 1;
+	}
 }
 
-/// Only the frame write and the re-polls it causes are measured, not the group roll.
-#[bench(args = FANOUT, setup = FanoutFrame::new, before = FanoutFrame::roll)]
-fn track_fanout_frame(frame: &mut FanoutFrame) {
-	let group = frame.open.as_mut().unwrap();
-	let timestamp = at(group.start);
-	group
-		.write_frame(Frame::new(timestamp, frame.fanout.payload.clone()))
-		.unwrap();
-	// A woken reader re-polls, as its task would.
-	let woken = std::mem::take(&mut *frame.queue.lock().unwrap());
-	for index in woken {
-		black_box(
-			frame.fanout.subscribers[index]
-				.poll_recv_group(&frame.waiters[index])
-				.is_pending(),
-		);
+fn fanout_frames(case: Case<(usize, usize)>) -> Vec<FanoutFrame> {
+	fanout_room(case).into_iter().map(FanoutFrame::new).collect()
+}
+
+fn roll_all(room: &mut Vec<FanoutFrame>) {
+	for frame in room {
+		frame.roll();
 	}
-	frame.written += 1;
+}
+
+/// Only the frame writes and the re-polls they cause are measured, not the group rolls.
+#[bench(args = fanout_cases(), setup = fanout_frames, before = roll_all, items = deliveries)]
+fn track_fanout_frame(room: &mut Vec<FanoutFrame>) {
+	for frame in room {
+		frame.write();
+	}
 }
 
 /// A track with groups presenting at 0..4 s and the last still open, `readers` fetches of
@@ -1077,6 +1143,26 @@ mod drops {
 	}
 }
 
+#[cfg(feature = "_fuzz")]
+fn empty_reader(empty: u64) -> (moq_net::fuzz::EmptyJoin, u64) {
+	(moq_net::fuzz::EmptyJoin::new(empty), empty)
+}
+
+/// Drain empty groups individually, each judged against the same stamped successor.
+#[cfg(feature = "_fuzz")]
+#[bench(args = [16u64, 256, 4096], setup = empty_reader, items = |empty| empty)]
+fn track_empty_read(setup: &(moq_net::fuzz::EmptyJoin, u64)) {
+	let (join, empty) = setup;
+	let mut reader = join.reader();
+	let waiter = kio::Waiter::noop();
+	for key in (1..=empty + 1).rev() {
+		let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) else {
+			panic!("missing group {key}");
+		};
+		assert_eq!(group.start, key);
+	}
+}
+
 /// One live join over a run of empty groups beneath a stamped edge whose span outruns the
 /// join's budget (built with the `_fuzz` feature, which reaches the crate-private join).
 #[cfg(feature = "_fuzz")]
@@ -1134,7 +1220,7 @@ mod track_subscriber_preferences {
 
 	fn extreme() -> track::Subscription {
 		track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::from_secs(10)),
+			min: None,
 			max: Some(Duration::from_secs(10)),
 		})
 		.with_priority(i8::MAX)])
@@ -1417,7 +1503,7 @@ fn track_parked_read(parked: usize, iterations: Iterations) -> Duration {
 	);
 	let mut sub = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 		track::Start::Live {
-			min: Some(max_delay),
+			min: None,
 			max: Some(max_delay),
 		},
 	)]));
@@ -1500,7 +1586,7 @@ impl Sparse {
 		let track = broadcast.create_track("bench", info.clone()).unwrap();
 		let sub = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 			track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)]));
@@ -1657,7 +1743,7 @@ impl Idle {
 		for _ in 0..readers {
 			let reader = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 				track::Start::Live {
-					min: Some(AGED_BUDGET),
+					min: None,
 					max: Some(AGED_BUDGET),
 				},
 			)]));
@@ -1732,7 +1818,7 @@ impl Expiring {
 			.sub
 			.update(
 				track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-					min: Some(Duration::from_millis(gaps)),
+					min: None,
 					max: Some(Duration::from_millis(gaps)),
 				})]),
 			)
@@ -1792,7 +1878,7 @@ impl GapFlush {
 		let track = broadcast.create_track("bench", timed()).unwrap();
 		let mut sub = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 			track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)]));
@@ -1916,8 +2002,8 @@ fn track_range_widening(widening: &mut RangeWidening) {
 	));
 }
 
-/// One reader holding `runs` cached groups it skipped as stale, each between two it handed
-/// out, in a cache of `cached` groups, beside `readers` idle readers; see
+/// One reader holding `runs` cached groups its live join skipped as stale, each between two its
+/// history ranges handed out, in a cache of `cached` groups, beside `readers` idle readers; see
 /// [`track_budget_widening`].
 struct BudgetWidening {
 	_clock: kio::clock::Entered,
@@ -1925,6 +2011,7 @@ struct BudgetWidening {
 	_track: track::Producer,
 	reader: track::Subscriber,
 	_beside: Vec<track::Subscriber>,
+	cached: u64,
 	runs: u64,
 }
 
@@ -1938,56 +2025,59 @@ impl BudgetWidening {
 		let clock = kio::clock::Deadlines::new(Instant::now()).enter();
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
-		let narrow = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Self::NARROW),
-			max: Some(Self::NARROW),
-		})]);
-		let mut reader = track.subscribe(narrow.clone());
-		let beside = (0..readers).map(|_| track.subscribe(narrow.clone())).collect();
-		let waiter = kio::Waiter::noop();
-		let mut write = |keys: std::ops::Range<u64>| {
-			for key in keys {
-				let group = track
-					.append_group(Frame::new(at(100 * key), Bytes::from_static(b"x")))
-					.unwrap();
-				group.finish().unwrap();
-			}
-			while let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) {
-				black_box(group);
-			}
-		};
-		write(0..1);
-		// Read three at a time, the first is stale: its successor starts a full budget behind
-		// the third. The reader takes the other two, so each skip is a run of its own.
-		for run in 0..runs {
-			write(3 * run + 1..3 * run + 4);
+		for key in 0..cached {
+			let group = track
+				.append_group(Frame::new(at(100 * key), Bytes::from_static(b"x")))
+				.unwrap();
+			group.finish().unwrap();
 		}
-		for key in 3 * runs + 1..cached {
-			write(key..key + 1);
-		}
+		// Joined after the backlog, whose groups the budget still judges.
+		let mut reader = track.subscribe(Self::ranges(cached, runs, Self::NARROW));
+		let live = track::Subscription::default().with_ranges([Self::live(Self::NARROW)]);
+		let beside = (0..readers).map(|_| track.subscribe(live.clone())).collect();
+		assert_eq!(Self::drain(&mut reader), cached - runs);
 		Self {
 			_clock: clock,
 			_broadcast: broadcast,
 			_track: track,
 			reader,
 			_beside: beside,
+			cached,
 			runs,
 		}
 	}
 
-	fn widen(&mut self) {
-		let wide = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(AGED_BUDGET),
-			max: Some(AGED_BUDGET),
-		})]);
-		self.reader.update(wide).unwrap();
+	fn live(max: Duration) -> track::Range {
+		track::Range::from(track::Start::Live {
+			min: None,
+			max: Some(max),
+		})
+	}
+
+	/// A live join of `max` beside history ranges over every group but each third of the first
+	/// `3 * runs`, so each one left out is a run of its own.
+	fn ranges(cached: u64, runs: u64, max: Duration) -> track::Subscription {
+		let history = (0..runs)
+			.map(|run| span(100 * (3 * run + 1), 100 * (3 * run + 2)))
+			.chain([span(100 * 3 * runs, 100 * (cached - 1))]);
+		track::Subscription::default().with_ranges(history.chain([Self::live(max)]))
+	}
+
+	fn drain(reader: &mut track::Subscriber) -> u64 {
 		let waiter = kio::Waiter::noop();
 		let mut offered = 0;
-		while let Poll::Ready(Ok(Some(group))) = self.reader.poll_recv_group(&waiter) {
+		while let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) {
 			black_box(group);
 			offered += 1;
 		}
-		assert_eq!(offered, self.runs);
+		offered
+	}
+
+	fn widen(&mut self) {
+		self.reader
+			.update(Self::ranges(self.cached, self.runs, AGED_BUDGET))
+			.unwrap();
+		assert_eq!(Self::drain(&mut self.reader), self.runs);
 	}
 }
 
@@ -2416,6 +2506,64 @@ fn refused_fill(case: Case<(usize, u64)>) -> (RefusedFill, u64) {
 fn track_fill_refusal(mut input: (RefusedFill, u64)) -> (RefusedFill, u64) {
 	input.0.run(input.1);
 	input
+}
+
+/// Fetches parked on groups the feed still owes, split apart by settled runs. A received copy
+/// keeps at most 1024 skips, so the skipped cells stop there.
+#[cfg(feature = "_fuzz")]
+mod misses {
+	use moq_net::fuzz::MissProbe;
+
+	use super::{Case, case};
+
+	/// Readers, runs, and what splits them.
+	pub(super) type Params = (usize, u64, fn(usize, u64) -> MissProbe);
+
+	fn cases(name: &str, readers: &[usize], split: fn(usize, u64) -> MissProbe) -> Vec<Case<Params>> {
+		let mut cases = Vec::new();
+		for &readers in readers {
+			for runs in [16u64, 128, 960] {
+				cases.push(case(format!("{name}/{readers}r/{runs}"), (readers, runs, split)));
+			}
+		}
+		cases
+	}
+
+	/// Readers probe alike whatever split their runs, so only one kind sweeps the readers.
+	pub(super) fn probes() -> Vec<Case<Params>> {
+		let mut probes = skips();
+		probes.extend(cases("dropped", &[1], MissProbe::dropped));
+		probes.extend(cases("unfed", &[1], MissProbe::unfed));
+		probes
+	}
+
+	pub(super) fn skips() -> Vec<Case<Params>> {
+		cases("skipped", &[1, 16, 256], MissProbe::skipped)
+	}
+
+	pub(super) fn parked(case: Case<Params>) -> MissProbe {
+		let (readers, runs, split) = case.params;
+		split(readers, runs)
+	}
+}
+
+/// One miss probe by each parked fetch, with nothing changed since its last.
+#[cfg(feature = "_fuzz")]
+#[bench(args = misses::probes(), setup = misses::parked, items = |case: Case<misses::Params>| case.params.0)]
+fn track_miss_probe(probe: &mut moq_net::fuzz::MissProbe) {
+	probe.probe();
+}
+
+/// One skip landing among the groups each parked fetch awaits, and the miss probe that takes it in.
+#[cfg(feature = "_fuzz")]
+#[bench(
+	args = misses::skips(),
+	setup = misses::parked,
+	before = moq_net::fuzz::MissProbe::hold,
+	items = |case: Case<misses::Params>| case.params.0,
+)]
+fn track_miss_skip(probe: &mut moq_net::fuzz::MissProbe) {
+	probe.skip();
 }
 
 fn main() {

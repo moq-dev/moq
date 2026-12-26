@@ -10,7 +10,7 @@ costs one loss-detection delay and no extra bytes. Media delivery latency
 (p50 and p99 by priority) is compared against the fastest single path alongside
 aggregate goodput on the bufferbloat cases; any unequal-RTT latency regression
 for latency-critical priorities is recorded with the policy trade-off and
-routed to [redundancy](/quest/m4/quic-multipath-redundancy.md) or a follow-up
+routed to redundancy or a follow-up
 priority-pinning policy rather than silently accepted. Backup paths stay idle
 while an available one lives.
 
@@ -24,7 +24,7 @@ scheduler policy is grounded in the bufferbloat measurements below.
 
 Decided in the [epic](/quest/0.23/quic-multipath/README.md): striping first,
 with the scheduler designed as configurable and
-[redundancy](/quest/m4/quic-multipath-redundancy.md) following. Recommended:
+redundancy following. Recommended:
 the scheduler is an internal seam with this one policy, and no public knob
 appears until the second policy needs one.
 
@@ -43,7 +43,7 @@ What needs judgment, to settle by measurement rather than up front:
   streams such as control and audio to the fastest live path, spilling to slower
   paths only when the fast path is saturated or at group/stream boundaries) on
   the unequal-RTT workloads, so latency-sensitive groups avoid turning 20 ms +
-  80 ms into 80 ms without paying [redundancy](/quest/m4/quic-multipath-redundancy.md)'s
+  80 ms into 80 ms without paying redundancy's
   2x byte overhead.
 - Acknowledgments go on the fastest live path, so one slow path does not
   delay the others' loss detection. Outbound data on an active slower upload

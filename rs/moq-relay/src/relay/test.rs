@@ -47,6 +47,7 @@ async fn clean_drain_logs_once_across_multiple_observers() {
 
 	let expected = Drained {
 		forced: 0,
+		forced_links: 0,
 		ending: 0,
 		elapsed: Duration::from_secs(1),
 	};
@@ -90,6 +91,7 @@ async fn forced_drain_logs_once_across_multiple_observers() {
 
 	let expected = Drained {
 		forced: 1,
+		forced_links: 0,
 		ending: 0,
 		elapsed: window,
 	};
@@ -102,6 +104,7 @@ async fn forced_drain_logs_once_across_multiple_observers() {
 		1,
 		"{text}"
 	);
+	assert!(text.contains("forced_links=0"), "{text}");
 	assert_eq!(text.matches("every session gone").count(), 0, "{text}");
 }
 
@@ -153,4 +156,56 @@ async fn two_phase_drain_logs_each_phase_once() {
 		1,
 		"{text}"
 	);
+}
+
+/// Hold the stream listener unscheduled through the entire socket exchange.
+/// A GOAWAY now would send clients back to an accept loop about to be cancelled.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn taking_the_sockets_does_not_drain_before_streams_stop() {
+	use crate::handoff::{Config, Events, Role, Sockets};
+
+	kio::clock::host_time();
+	let dir = tempfile::tempdir().unwrap();
+	let config = Config {
+		socket: Some(dir.path().join("handoff.sock")),
+		..Default::default()
+	};
+	let mut old = Sockets::open(&config).await.unwrap();
+	let addr = "127.0.0.1:0".parse().unwrap();
+	let mut server = moq_tokio::server::Config::default();
+	server.listen.tcp.bind = Some(addr);
+	server.streams.tcp = old.tcp(Role::Tcp, addr).unwrap();
+	let mut listener = server.init_streams().unwrap().listen().await.unwrap();
+	let old = old.finish().unwrap().unwrap();
+	let (handed, stop) = tokio::sync::watch::channel(false);
+	let (drain, shutdown) = Observer::new(Duration::from_secs(10));
+	let (cluster, _driver) = crate::cluster::Cluster::new(Default::default()).unwrap();
+	let events = Events {
+		cluster,
+		handed,
+		alone: None,
+		drain: drain.clone(),
+		left: None,
+		window: shutdown.drain_timeout,
+	};
+	tokio::select! {
+		result = old.run(events) => panic!("handoff stopped: {result:?}"),
+		() = async {
+			let mut new = Sockets::open(&config).await.unwrap();
+			let inherited = new.tcp(Role::Tcp, addr).unwrap().unwrap();
+			assert_eq!(listener.tcp_local_addr().unwrap(), inherited.local_addr().unwrap());
+			let mut new = new.finish().unwrap().unwrap();
+			new.took(Observer::disabled()).await;
+			super::handed_set(stop).await;
+			// On this current-thread runtime the accept task cannot finish aborting
+			// until we yield. Hold the join pending and check for premature GOAWAY.
+			let retiring = super::retire_streams(&mut listener, &drain);
+			tokio::pin!(retiring);
+			assert!(futures_util::poll!(&mut retiring).is_pending());
+			assert!(shutdown.deadline().is_none(), "drained with the old accept loop still live");
+			retiring.await;
+			assert!(shutdown.deadline().is_some());
+		} => {}
+	}
 }

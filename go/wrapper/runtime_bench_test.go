@@ -20,7 +20,7 @@ import (
 	"moq.dev/moq"
 )
 
-// benchCase is one throughput case of the binding benchmark (see bench/README.md):
+// benchCase is one throughput case of the binding benchmark (see bench/bindings/README.md):
 // publishers tracks, each read by subscribers consumers.
 type benchCase struct{ size, publishers, subscribers int }
 

@@ -21,10 +21,11 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 scratch=.tmp/check-cache
-mkdir -p "$scratch"
-git show "$ref:sh/dispatch.sh" >"$scratch/before.sh"
-cp sh/dispatch.sh "$scratch/after.sh"
-cp sh/jq.sh "$scratch/jq.sh"
+# Each variant is a dispatcher with its own domain files beside it.
+rm -rf "$scratch/before" "$scratch/after"
+mkdir -p "$scratch/before" "$scratch/after"
+git archive "$ref" sh | tar -x -C "$scratch/before" --strip-components=1
+cp -r sh/. "$scratch/after"
 
 declare -A edits=(
     [script]="sh/text.sh"
@@ -59,7 +60,7 @@ for scenario; do
             times=$scratch/$variant-$scenario-$run.times
             status=0
             rm -f "$times"
-            CHECK_TIMES=$times bash "$scratch/$variant.sh" check HEAD >"$scratch/$variant-$scenario-$run.log" 2>&1 || status=$?
+            CHECK_TIMES=$times bash "$scratch/$variant/dispatch.sh" check HEAD >"$scratch/$variant-$scenario-$run.log" 2>&1 || status=$?
             # A dispatch that stops before timing anything, such as at its tool preflight, has no row.
             wall=- cpu=-
             if [[ -s "$times" ]]; then

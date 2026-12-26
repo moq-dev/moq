@@ -7,6 +7,109 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.11...moq-mux-v0.22.12) - 2026-12-26
+
+### Added
+
+- `catalog::History` reads every catalog update in force over a span of a broadcast's timeline, so recorded media can be read under the config it was published with.
+
+- *(mux,hang,cli)* replay catalog history in unbounded fMP4, MP4, H.264, and H.265 exports ([#14019](https://github.com/moq-dev/moq/pull/14019))
+- *(cli)* read MKV and FLV exports from the start unless --delay is set ([#13972](https://github.com/moq-dev/moq/pull/13972))
+- *(hang,srt)* carry SRT ingest link stats in broadcast reports ([#13958](https://github.com/moq-dev/moq/pull/13958))
+- *(hls)* play a recording, or any range of it, as VOD ([#13609](https://github.com/moq-dev/moq/pull/13609))
+- *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
+- *(mux)* size the default export delay from the source and fail empty tracks ([#13364](https://github.com/moq-dev/moq/pull/13364))
+- *(hls,webrtc,cli)* resolve cross-broadcast catalog references in HLS and WHEP export ([#13298](https://github.com/moq-dev/moq/pull/13298))
+- *(net,mux)* bound the live tracks one ingested publisher holds ([#12886](https://github.com/moq-dev/moq/pull/12886))
+- *(mux)* declare static jitter, framerate, and bitrate in the first catalog ([#12862](https://github.com/moq-dev/moq/pull/12862))
+- *(mux)* publish MSF renditions on a shorter suffix namespace ([#12901](https://github.com/moq-dev/moq/pull/12901))
+- *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
+- *(webrtc)* finish WHIP and WHEP imports before detach ([#12756](https://github.com/moq-dev/moq/pull/12756))
+- *(watch)* buffer early native playback with bounded lookahead ([#12740](https://github.com/moq-dev/moq/pull/12740))
+
+### Fixed
+
+- `mkv::Export` and `flv::Export` given `Delay::default().with_max(None)` interleave their tracks in decode order when one arrives behind another, as video does behind audio over a relay, instead of writing each frame as it arrives. A track waits for the others up to a 32 MiB buffer.
+- A TS import or passthrough that loses a datagram within its two-second measurement keeps `mpegts.muxRate` at the source's constant rate, instead of recording it as variable (`0`).
+
+- *(mux)* cover all catalog jitter rises ([#14281](https://github.com/moq-dev/moq/pull/14281))
+- *(mux)* update static catalog fanout benchmark ([#14280](https://github.com/moq-dev/moq/pull/14280))
+- *(moq-hls)* limit what includes and playlists list ([#14259](https://github.com/moq-dev/moq/pull/14259))
+- *(net)* deliver every group a reader already holds, however late ([#13741](https://github.com/moq-dev/moq/pull/13741))
+- *(mux)* don't stall an unbounded export on a live track removed before it wrote a group ([#14167](https://github.com/moq-dev/moq/pull/14167))
+- *(mux)* number enhanced-RTMP video multitrack as packet type 6 ([#14174](https://github.com/moq-dev/moq/pull/14174))
+- *(video,audio)* disable default features on Apple objc2 bindings ([#14107](https://github.com/moq-dev/moq/pull/14107))
+- *(watch,msf,mux)* read MSF catalogs alike in Rust and JavaScript ([#13979](https://github.com/moq-dev/moq/pull/13979))
+- *(audio)* start automatic playout at 40 ms and honor short fixed delays for pulled PCM ([#13912](https://github.com/moq-dev/moq/pull/13912))
+- refuse malformed auth codes, version lists, fills, and LOC timing ([#13869](https://github.com/moq-dev/moq/pull/13869))
+- *(mux)* parse a config record once and hold it to the parameter set limit ([#13746](https://github.com/moq-dev/moq/pull/13746))
+- *(mux)* keep at most 64 KiB of parameter sets per track ([#13736](https://github.com/moq-dev/moq/pull/13736))
+- *(json)* refuse duplicate keys in every encoder ([#13691](https://github.com/moq-dev/moq/pull/13691))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(moq-mux)* keep a constant TS mux rate through light loss and queued tables ([#13448](https://github.com/moq-dev/moq/pull/13448))
+- *(net)* answer NOT_FOUND for an unserved path beneath a broadcast ([#13409](https://github.com/moq-dev/moq/pull/13409))
+- *(moq-mux)* bound a late muxRate's padding wait on tight-delay TS exports ([#13417](https://github.com/moq-dev/moq/pull/13417))
+- *(moq-mux)* start TS exports at once and record variable-rate muxRate as 0 ([#13093](https://github.com/moq-dev/moq/pull/13093))
+- *(moq-mux)* bound TS B-frame decode times when the catalog omits the coded size ([#13390](https://github.com/moq-dev/moq/pull/13390))
+- *(mux)* derive exporter reorder bounds without catalog jitter ([#13344](https://github.com/moq-dev/moq/pull/13344))
+- *(net)* keep a local publisher's catalog last when shedding live edges ([#13323](https://github.com/moq-dev/moq/pull/13323))
+- *(mux)* stream MKV export blocks in unknown-size clusters ([#13317](https://github.com/moq-dev/moq/pull/13317))
+- *(mux)* write the display aspect as pasp in fMP4 and MP4 exports ([#13291](https://github.com/moq-dev/moq/pull/13291))
+- *(mux)* end a TS export cleanly under a route that serves no catalog ([#13183](https://github.com/moq-dev/moq/pull/13183))
+- *(mux)* debounce TS service table retractions ([#13249](https://github.com/moq-dev/moq/pull/13249))
+- *(mux)* scan each decode time pair once and bound the frames held ([#13246](https://github.com/moq-dev/moq/pull/13246))
+- *(mux)* carry video rotation across MP4, fMP4, and MKV ([#13159](https://github.com/moq-dev/moq/pull/13159))
+- *(watch)* ease native video onto higher playout delays ([#12998](https://github.com/moq-dev/moq/pull/12998))
+- *(mux)* import MKV video BlockGroups with fields after their Block ([#13087](https://github.com/moq-dev/moq/pull/13087))
+- *(mux)* keep language, MKV display size, and MKV audio seek points on export ([#13095](https://github.com/moq-dev/moq/pull/13095))
+- *(mux)* continue FLV exports across a codec config change ([#13032](https://github.com/moq-dev/moq/pull/13032))
+- *(moq-mux)* declare TS passthrough stitch seams ahead of the replacement ([#12967](https://github.com/moq-dev/moq/pull/12967))
+- *(moq-mux)* keep MPEG-TS export PCRs byte-accurate when reads run late in an outage ([#12833](https://github.com/moq-dev/moq/pull/12833))
+- *(mux,hls)* time the last frame by its neighbors and name TS as unsupported ([#13039](https://github.com/moq-dev/moq/pull/13039))
+- *(moq-mux)* read only the streams a PMT moves between programs ([#13008](https://github.com/moq-dev/moq/pull/13008))
+- *(moq-mux)* build the PAT only when it changes ([#12991](https://github.com/moq-dev/moq/pull/12991))
+- *(sync)* preserve the video jitter buffer when audio arrives earlier ([#12702](https://github.com/moq-dev/moq/pull/12702))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(mux)* shard black-box tests into four parallel harnesses ([#14213](https://github.com/moq-dev/moq/pull/14213))
+- Keep catalog rendition ID and move track on mid-recording decoder changes in Rust importers ([#13992](https://github.com/moq-dev/moq/pull/13992))
+- *(mux)* allow a delta sharing a moved keyframe's timestamp to move with it ([#14038](https://github.com/moq-dev/moq/pull/14038))
+- Bounded automatic playback delay in Rust and CLI ([#14000](https://github.com/moq-dev/moq/pull/14000))
+- check protocol registries against Rust, JS and drafts ([#14012](https://github.com/moq-dev/moq/pull/14012))
+- Cap catalog-driven MPEG-TS export padding to a host ceiling ([#13959](https://github.com/moq-dev/moq/pull/13959))
+- *(net,mux)* replace num_enum derives with plain conversions ([#13969](https://github.com/moq-dev/moq/pull/13969))
+- *(mux)* consolidate the jitter, consumer and catalog producer tests ([#13914](https://github.com/moq-dev/moq/pull/13914))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(deps)* Bump the cargo group and port moq-mux to mp4-atom 0.18 ([#13464](https://github.com/moq-dev/moq/pull/13464))
+- *(hls,mux,cli)* keep per-rendition work linear in a catalog ([#13326](https://github.com/moq-dev/moq/pull/13326))
+- *(mux)* track the jitter buffer's earliest deadline ([#13235](https://github.com/moq-dev/moq/pull/13235))
+- Deprecate the 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
+- Serve LL-HLS playlists with blocking reload ([#12733](https://github.com/moq-dev/moq/pull/12733))
+- *(srt)* make the slow publisher clock export four times cheaper ([#13003](https://github.com/moq-dev/moq/pull/13003))
+- *(mux)* benchmark media path copies and drop the redundant ones in MKV, FLV and LOC ([#12894](https://github.com/moq-dev/moq/pull/12894))
+- streamline documentation and add auth, hosting, media, robotics, and framework guides ([#12752](https://github.com/moq-dev/moq/pull/12752))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- *(moq-hls)* fuzz HLS export, and check moq-mux exporter timestamp ticks ([#12720](https://github.com/moq-dev/moq/pull/12720))
+- Benchmark moq-rtmp, moq-srt (on simulated UDP), and moq-rtsp TCP ingest on swole ([#12711](https://github.com/moq-dev/moq/pull/12711))
+- *(moq-mux)* check ordered consumer histories on real tracks ([#12721](https://github.com/moq-dev/moq/pull/12721))
+- *(rs)* gate explicit panics in six untrusted-input crates ([#12703](https://github.com/moq-dev/moq/pull/12703))
+- Never serve different bytes under one HLS segment URL across edges ([#12598](https://github.com/moq-dev/moq/pull/12598))
+- Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
+- Expose container::Producer::reconfigure publicly in moq-mux ([#12672](https://github.com/moq-dev/moq/pull/12672))
+
+### Changed
+
+- A TS export no longer waits up to two seconds for `mpegts.muxRate` before it subscribes, which lost the start of a fresh import and delayed every join of a variable-rate source. It starts unpadded and pads once the catalog records a rate, and a delay too short to send audio ahead at that rate, or for the video's HRD, leaves it unpadded with a warning instead of failing the export. MP2, AC-3 or E-AC-3 alone pads without sending audio further ahead when the rate has room for it. A stitched replacement likewise pads once its own catalog records a rate, so a restarted import's starts unpadded. `with_mux_rate` pads from the first byte, across replacements.
+- A TS import or passthrough records `mpegts.muxRate` as `0` once it measures a variable rate, and leaves it absent only until then.
+- The catalog refuses the edit that would take it past 256 renditions, 256 includes, or 1 MiB of JSON, the most readers accept, so an import that declares more fails, and `Guard::commit` refuses one even while the initial publish is withheld. A `reconfigure` to a new track replaces the old one's entry in the same catalog update.
+- MKV and MPEG-TS export cost per frame no longer grows with the length of rendition names, and the jitter buffer's byte budget no longer counts them.
+- MKV import accepts a video `Block` followed by other `BlockGroup` fields, as `ffmpeg -c copy` writes variable-frame-rate video. It holds the block, at most 32 MiB, until its group ends, and refuses a larger one with the new `mkv::Error::HeldBlockTooLarge`. `mkv::Error::TrailingReference` is no longer returned and is deprecated.
+- The MSF catalog lists a rendition whose `broadcast` is a shorter suffix of the catalog's path, such as `composition` from `composition/composition`, instead of leaving it out. Readers before `moq-mux` 0.22.5 and `@moq/watch` 0.22.1 play such a track from the catalog's own broadcast, so upgrade players first.
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.10...moq-mux-v0.22.11) - 2026-12-26
 
 ### Fixed

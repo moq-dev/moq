@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::cli::Duration as CliDuration;
 
 mod backend;
+pub(crate) use backend::PreHandshakePermit;
 pub(crate) use backend::{Client, Closer, Options, Server, accept};
 pub use backend::{Dialer, Error};
 pub mod demux;
@@ -41,7 +42,7 @@ impl Metrics {
 #[cfg(feature = "test-support")]
 pub mod driver;
 #[cfg(not(feature = "test-support"))]
-#[allow(
+#[expect(
 	dead_code,
 	unused_imports,
 	reason = "parts serve only the tests the `test-support` feature publishes it for"
@@ -51,7 +52,7 @@ pub(crate) mod driver;
 #[cfg(feature = "test-support")]
 pub mod web;
 #[cfg(not(feature = "test-support"))]
-#[allow(
+#[expect(
 	dead_code,
 	unused_imports,
 	reason = "parts serve only the tests the `test-support` feature publishes it for"
@@ -117,7 +118,9 @@ pub(crate) struct Forward {
 #[non_exhaustive]
 pub enum CongestionControl {
 	/// KBR, the default: [`Self::Bbr`] that also steps down when a lossless capacity drop builds
-	/// a queue, read from the round trip time, so the queue drains in about 2 s.
+	/// a queue, read from the round trip time. It typically reacts within 1 s when a bulk flow's
+	/// capacity falls to a quarter, but can take about 11 s when it falls to a tenth
+	/// (<https://github.com/moq-dev/moq/issues/13929>).
 	#[default]
 	Kbr,
 	/// BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, which
@@ -310,7 +313,7 @@ const _: () = assert!(DEFAULT_RECEIVE_WINDOW >= moq_net::transport::MIN_RECEIVE_
 /// window, not this, bounds what all of a peer's streams hold together.
 pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 4 << 20;
 
-/// Default cap on unacknowledged outgoing data, used when [`Config::send_window`] is unset.
+/// Default cap on outgoing data held until acknowledged, used when [`Config::send_window`] is unset.
 ///
 /// Matches [`DEFAULT_RECEIVE_WINDOW`], the most a peer with the defaults takes in flight, so
 /// a slow peer's connection buffers no more than it could receive.
@@ -386,7 +389,9 @@ pub struct Config {
 	/// effective idle timeout: the one both ends settle on, but never less than three probe
 	/// timeouts on QUIC or a second on QMux (3s against the 10s default), so changing the idle
 	/// timeout needs no matching change here. The peer counts as stale once unheard for
-	/// twice the interval.
+	/// twice the interval, or on QUIC once it leaves sends unacknowledged that long, of which
+	/// even an idle or receive-only session makes one per interval. A peer's shorter idle timeout
+	/// speeds up probing but not staleness, which follows our own settings.
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner
 	/// that a peer went quiet. A value at or above half the idle timeout leaves no stale window
@@ -467,7 +472,7 @@ pub struct Config {
 	)]
 	pub stream_receive_window: Option<u64>,
 
-	/// Cap on unacknowledged outgoing data, in bytes, regardless of what the peer
+	/// Cap on outgoing data held until acknowledged, in bytes, regardless of what the peer
 	/// allows. Defaults to 4 MiB.
 	///
 	/// This bounds the transport send buffer.
@@ -829,6 +834,7 @@ impl Config {
 			congestion_control: self.congestion_control.clone().unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
 			stream_receive_window: self.stream_receive_window.unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
+			initial_bidi_window: None,
 			send_window: self.send_window.unwrap_or(DEFAULT_SEND_WINDOW),
 			qlog: self.qlog.clone(),
 			keylog: self.keylog.clone(),
@@ -881,7 +887,10 @@ pub struct Resolved {
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
 	pub stream_receive_window: u64,
-	/// Cap on unacknowledged outgoing data in bytes, defaulting to [`DEFAULT_SEND_WINDOW`].
+	/// What a bidirectional stream may receive before anything reads it, in bytes, or `None` for all
+	/// of its window. No setting: whoever runs links over the connection sets it.
+	pub initial_bidi_window: Option<std::num::NonZeroU64>,
+	/// Cap on outgoing data held until acknowledged, in bytes, defaulting to [`DEFAULT_SEND_WINDOW`].
 	pub send_window: u64,
 	/// Directory to write qlog traces into, or `None` to not capture them.
 	pub qlog: Option<PathBuf>,
@@ -903,6 +912,7 @@ impl Resolved {
 		limits.max_streams = NonZeroU64::new(self.max_streams);
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
+		limits.initial_bidi_window = self.initial_bidi_window;
 		limits.send_window = NonZeroU64::new(self.send_window);
 		limits.ping_interval = self.ping_interval;
 		limits

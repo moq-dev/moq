@@ -1,9 +1,15 @@
 //! Intel/AMD VAAPI hardware backend via the `kodecs-vaapi` crate on Linux.
 //!
-//! `kodecs-vaapi` is a focused VA-API H.264 and H.265 encoder forked and trimmed
+//! `kodecs-vaapi` is a focused VA-API H.264, H.265 and AV1 encoder forked and trimmed
 //! from cros-libva + discord/cros-codecs. It emits an Annex-B elementary stream
 //! with the parameter sets in band, matching avc3 and hev1, and labels the color
-//! space in the VUI. H.265 is the Main profile.
+//! space in the VUI. H.265 is the Main profile. AV1 is the Main profile too, as
+//! OBUs with a sequence header on every keyframe, matching av01.
+//!
+//! AV1 cannot crop a padded picture, so a size off the driver's alignment is
+//! rounded down to it when [`Config::resize`] allows scaling, and refused at open
+//! otherwise. A device with no AV1 encoder (before Intel Arc and Meteor Lake, or
+//! AMD RDNA3) refuses at open too.
 //!
 //! libva is `dlopen`'d at runtime, so a VAAPI-enabled build
 //! needs no libva at build time and the binary carries no `NEEDED libva`. A
@@ -11,7 +17,7 @@
 //! driver), makes `Encoder::new` return an error; under automatic selection
 //! [`backend::open`](super::open) then moves on to openh264, like the NVENC backend.
 //! The render node is the one the decoder and the GPU resize share, unless that
-//! one cannot encode H.265, and `Config::device` can name it; see
+//! one cannot encode the codec or the picture's size, and `Config::device` can name it; see
 //! `frame::vaapi::device`.
 //!
 //! A [`Surface::DmaBuf`] is encoded without touching the CPU. An NV12 buffer at
@@ -23,10 +29,11 @@
 //! into the encoder's own surface first. RGB and YUV labelled with another
 //! space are converted into the stream's; unlabelled YUV is taken to be in it.
 //!
-//! When the driver refuses to encode a buffer, the backend says so once and
-//! sends every later buffer of the same format and modifier through the CPU
-//! path. A failure before the driver sees the buffer, such as a producer fence
-//! that times out, affects that frame only.
+//! When the driver refuses a buffer, the backend says so once and sends it and
+//! every later buffer of the same format and modifier through the CPU path. A
+//! failure before the driver sees the buffer, such as a producer fence that
+//! times out, sends that frame alone there. An encode that fails is an error, as
+//! it is for a CPU frame, and says nothing about the next buffer.
 //!
 //! Every other surface takes the CPU path: [`Surface::to_i420`], interleaved to
 //! NV12, and uploaded.
@@ -38,25 +45,33 @@
 //! software one, and was validated on Intel Arrow Lake (iHD 26.1.2). All of
 //! them, ignored ones included, also pass on an AMD RX 9070 with radeonsi (Mesa
 //! 26.2.6). They skip on a machine without a VA-API device, except the ignored
-//! `vaapi_1080p_ladder_stays_on_the_gpu`, which requests hardware explicitly and
-//! fails without it.
+//! `vaapi_gpu` ones, which request hardware explicitly and fail without it.
+//!
+//! `vaapi_gpu` checks AV1 by decoding with FFmpeg. It passes on an RX 9070 (Mesa
+//! 26.3.1), which codes multiples of 8 by 2, and on Intel Arrow Lake (iHD
+//! 26.3.5), which codes any even size. A Radeon 610M (RDNA2) has no AV1 encoder
+//! and refuses at open.
 
 use std::collections::{HashSet, VecDeque};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use bytes::Bytes;
-use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
+use kodecs_vaapi::encode::{Config as VaapiConfig, Encoded as Unit, Encoder, HRD_FRAMES, Limits, RateControl};
 
-use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
+use super::{Backend, Encoded, Minimum};
 use crate::color::Matrix;
 use crate::frame::{DmaBuf, DrmFormat, I420, vaapi};
-use crate::{Color, Error, Frame, Surface};
+use crate::gpu::record as gpu;
+use crate::{Color, Error, Frame, Size, Surface};
 
 pub(crate) const NAME: &str = "vaapi";
 
 pub(crate) struct Vaapi {
 	encoder: Encoder,
 	codec: Codec,
+	size: Size,
 	/// Buffer layouts the driver refused to encode, by format and modifier, so
 	/// each costs one failed attempt rather than one per frame.
 	refused: HashSet<(DrmFormat, u64)>,
@@ -64,6 +79,7 @@ pub(crate) struct Vaapi {
 	/// allocation.
 	nv12: Vec<u8>,
 	ready: VecDeque<Encoded>,
+	gpu: gpu::Session,
 	/// Frames encoded from a DMA-BUF on the GPU, for the tests to tell the two
 	/// paths apart.
 	#[cfg(test)]
@@ -76,37 +92,29 @@ impl Vaapi {
 	}
 
 	fn new(config: &Config) -> Result<Self, Error> {
-		let bitrate = config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32;
+		let bitrate = rate(config.resolved_bitrate().as_bps())?;
 		let interval = config.keyframe_interval();
-		// kodecs-vaapi derives the VUI's primaries and transfer from the matrix, the
-		// way SD and HD video pair them, so any other pairing is refused.
-		let color = config.resolved_color();
-		let paired = match color.matrix {
-			Matrix::Bt601 => Color::BT601,
-			_ => Color::BT709,
+		let color = check(config)?;
+		let codec = va_codec(config.codec);
+		let (min_qp, max_qp) = match config.codec {
+			Codec::Av1 => qindices(config.qp),
+			_ => config.qp.resolve(kodecs_vaapi::encode::DEFAULT_MIN_QP),
 		};
-		if color != paired.with_range(color.range) {
-			return Err(Error::Unsupported(format!("VA-API cannot signal {color:?}")));
-		}
-		let codec = match config.codec {
-			Codec::H264 => kodecs_vaapi::Codec::H264,
-			Codec::H265 => kodecs_vaapi::Codec::H265,
+		// With no node that takes the picture, open the usual one for its reason.
+		let (device, size) = match place(config, vaapi::encoders(codec, config.device.render())) {
+			Some((node, size)) => (Some(node), size),
+			None => (vaapi::device(codec, config.device.render()), config.size()),
 		};
-		let (min_qp, max_qp) = config.qp.resolve(kodecs_vaapi::encode::DEFAULT_MIN_QP);
-		if max_qp == 0 {
-			// libva reads a zero ceiling as none at all.
-			return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
-		}
 		let vaapi = VaapiConfig {
 			codec,
-			width: config.width,
-			height: config.height,
+			width: size.width,
+			height: size.height,
 			framerate: config.framerate.rounded(),
 			bitrate,
-			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-			qp: min_qp..=max_qp,
-			device: vaapi::device(codec, config.device.render()),
-			color: vaapi::color(color)?,
+			gop: NonZeroU32::new(interval).unwrap_or(NonZeroU32::MIN),
+			qp: Some(min_qp..=max_qp),
+			device,
+			color,
 		};
 		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
@@ -114,13 +122,20 @@ impl Vaapi {
 			encoder = NAME,
 			codec = ?config.codec,
 			device = ?encoder.config().device,
-			width = config.width,
-			height = config.height,
+			width = size.width,
+			height = size.height,
 			"opened encoder"
 		);
+		let node = encoder
+			.config()
+			.device
+			.as_deref()
+			.expect("kodecs-vaapi records the node it opened");
 		Ok(Self {
+			gpu: vaapi::context(node)?.session(gpu::Role::Encoder),
 			encoder,
 			codec: config.codec,
+			size,
 			refused: HashSet::new(),
 			nv12: Vec::new(),
 			ready: VecDeque::new(),
@@ -132,29 +147,29 @@ impl Vaapi {
 	/// Encodes `buffer` on the GPU, or returns `None` when it has to go through the CPU instead.
 	///
 	/// Holds the producer's lease until the encode has read the buffer.
-	fn encode_dmabuf(&mut self, buffer: &DmaBuf, cut: bool) -> Option<Vec<u8>> {
+	fn encode_dmabuf(&mut self, buffer: &DmaBuf, cut: bool) -> Result<Option<Unit>, Error> {
 		let key = (buffer.format(), buffer.modifier());
 		if self.refused.contains(&key) {
-			return None;
+			return Ok(None);
 		}
 		let (descriptor, lease) = match vaapi::import(buffer) {
 			Ok(imported) => imported,
 			Err(err) => {
 				tracing::debug!(encoder = NAME, %err, "DMA-BUF export failed; encoding this frame through the CPU");
-				return None;
+				return Ok(None);
 			}
 		};
-		let annexb = self.encoder.encode_dmabuf(descriptor, cut);
+		let unit = self.encoder.encode_dmabuf(descriptor, cut);
 		drop(lease);
-		match annexb {
-			Ok(annexb) => {
+		match unit {
+			Ok(unit) => {
 				#[cfg(test)]
 				{
 					self.gpu_frames += 1;
 				}
-				Some(annexb)
+				Ok(Some(unit))
 			}
-			Err(err) => {
+			Err(kodecs_vaapi::Error::Refused(err)) => {
 				tracing::warn!(
 					encoder = NAME,
 					format = ?key.0,
@@ -163,12 +178,13 @@ impl Vaapi {
 					"VAAPI cannot encode this DMA-BUF layout on the GPU; encoding it through the CPU from now on"
 				);
 				self.refused.insert(key);
-				None
+				Ok(None)
 			}
+			Err(err) => Err(Error::codec(anyhow::Error::from(err).context("VAAPI encode"))),
 		}
 	}
 
-	fn encode_cpu(&mut self, frame: &Frame, cut: bool) -> Result<Vec<u8>, Error> {
+	fn encode_cpu(&mut self, frame: &Frame, cut: bool) -> Result<Unit, Error> {
 		let i420 = frame.surface.to_i420()?;
 		i420_to_nv12(&i420, &mut self.nv12);
 		self.encoder
@@ -180,20 +196,19 @@ impl Vaapi {
 impl Backend for Vaapi {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
 		let gpu = match &frame.surface {
-			Surface::DmaBuf(buffer) => self.encode_dmabuf(buffer, cut),
+			Surface::DmaBuf(buffer) => self.encode_dmabuf(buffer, cut)?,
 			_ => None,
 		};
-		let annexb = match gpu {
-			Some(annexb) => annexb,
+		let unit = match gpu {
+			Some(unit) => unit,
 			None => self.encode_cpu(frame, cut)?,
 		};
+		self.gpu.worked();
 
 		// Submitted and read back within the call, so this is that frame's output.
-		if !annexb.is_empty() {
-			// kodecs-vaapi places the IDRs but reports only the bytes.
-			let keyframe = keyframe_annexb(self.codec, &annexb);
+		if !unit.data.is_empty() {
 			self.ready
-				.push_back(Encoded::new(frame.timestamp, Bytes::from(annexb), keyframe));
+				.push_back(Encoded::new(frame.timestamp, Bytes::from(unit.data), unit.keyframe));
 		}
 		Ok(())
 	}
@@ -211,13 +226,25 @@ impl Backend for Vaapi {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// The rate control parameters go out with every frame, so the new rate
 		// applies from the next one without an IDR.
-		self.encoder
-			.set_bitrate(bitrate.min(u32::MAX as u64) as u32)
-			.map_err(|e| Error::codec(e.context("VAAPI bitrate change")))
+		self.encoder.set_bitrate(rate(bitrate)?);
+		Ok(())
 	}
 
 	fn can_cut(&self) -> bool {
 		true
+	}
+
+	fn rehearsal(&self) -> Option<u32> {
+		// radeonsi's H.264 and H.265. The flat pictures shrink its next AV1 keyframe
+		// to a tenth, and push iHD's H.264 over the bitrate when a still scene wakes.
+		let measured = self.encoder.rate_control() == RateControl::Constant && self.codec != Codec::Av1;
+		// The rehearsed keyframe drains the HRD buffer. With no refill, the pictures
+		// after the opening one starved, up to 17 VMAF points down.
+		measured.then_some(HRD_FRAMES)
+	}
+
+	fn size(&self) -> Option<Size> {
+		Some(self.size)
 	}
 
 	fn name(&self) -> &'static str {
@@ -232,16 +259,134 @@ impl Backend for Vaapi {
 			RateControl::Variable => "VBR",
 			RateControl::Constant => "CBR",
 		};
-		let qp = &self.encoder.config().qp;
+		let qp = self
+			.encoder
+			.config()
+			.qp
+			.as_ref()
+			.expect("Vaapi::new sets an explicit QP range");
+		let scale = match self.codec {
+			Codec::Av1 => "qindex",
+			_ => "QP",
+		};
 		Applied::new(
 			Preset::LowLatency,
 			format!(
-				"IDR/P only, one frame in flight, {rate} within QP {}-{}, {HRD_FRAMES}-frame HRD, no frame skipping",
+				"IDR/P only, one frame in flight, {rate} within {scale} {}-{}, {HRD_FRAMES}-frame HRD, no frame skipping",
 				qp.start(),
 				qp.end()
 			),
 		)
 		.with_frame_drops(FrameDrops::Never)
+	}
+}
+
+fn va_codec(codec: Codec) -> kodecs_vaapi::Codec {
+	match codec {
+		Codec::H264 => kodecs_vaapi::Codec::H264,
+		Codec::H265 => kodecs_vaapi::Codec::H265,
+		Codec::Av1 => kodecs_vaapi::Codec::Av1,
+	}
+}
+
+/// Refuses what no picture size makes VA-API take, and returns the color it signals.
+fn check(config: &Config) -> Result<kodecs_vaapi::Color, Error> {
+	// kodecs-vaapi derives the VUI's primaries and transfer from the matrix, the
+	// way SD and HD video pair them, so any other pairing is refused.
+	let color = config.resolved_color();
+	let paired = match color.matrix {
+		Matrix::Bt601 => Color::BT601,
+		_ => Color::BT709,
+	};
+	if color != paired.with_range(color.range) {
+		return Err(Error::Unsupported(format!("VA-API cannot signal {color:?}")));
+	}
+	if config.qp.max == Some(0) {
+		// libva reads a zero ceiling as none at all.
+		return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
+	}
+	vaapi::color(color)
+}
+
+/// The size a driver with `limits` is asked to encode for `config`.
+fn encoded_size(config: &Config, limits: &Limits) -> Size {
+	match config.codec == Codec::Av1 && config.resize.is_some() {
+		true => align(config.size(), limits.visible_alignment()),
+		false => config.size(),
+	}
+}
+
+/// The first of `encoders` whose driver takes `config`'s picture, and the size it encodes.
+fn place(config: &Config, mut encoders: impl Iterator<Item = (PathBuf, Limits)>) -> Option<(PathBuf, Size)> {
+	encoders.find_map(|(node, limits)| {
+		let size = encoded_size(config, &limits);
+		limits.check(size.width, size.height).is_ok().then_some((node, size))
+	})
+}
+
+/// `bps` as `kodecs-vaapi` takes it, held to the highest rate it can carry.
+fn rate(bps: u64) -> Result<NonZeroU32, Error> {
+	NonZeroU32::new(bps.min(u32::MAX.into()) as u32)
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("VAAPI needs a bitrate above 0")))
+}
+
+/// The minimum that keeps `config`'s picture from the first render node it is too
+/// small for, unless another takes it or [`check`] refuses `config`, since size is then
+/// not why the open failed; see [`Candidate::below`](super::Candidate::below).
+pub(super) fn below(config: &Config) -> Option<Minimum> {
+	check(config).ok()?;
+	let encoders = || vaapi::encoders(va_codec(config.codec), config.device.render());
+	match place(config, encoders()) {
+		Some(_) => None,
+		None => encoders().find_map(|(_, limits)| excluded(config, limits)),
+	}
+}
+
+/// The driver's minimum, when it alone rules out `config`'s picture: `limits` takes
+/// the picture without it. The check compares the coded size, so a picture the
+/// driver pads up to its minimum is not below it.
+fn excluded(config: &Config, limits: Limits) -> Option<Minimum> {
+	let size = encoded_size(config, &limits);
+	let mut unbounded = limits;
+	(unbounded.min_width, unbounded.min_height) = (None, None);
+	let takes = |limits: Limits| limits.check(size.width, size.height).is_ok();
+	(!takes(limits) && takes(unbounded)).then_some(Minimum {
+		width: limits.min_width,
+		height: limits.min_height,
+	})
+}
+
+/// The AV1 floor without a [`Qp::min`]: `kodecs-vaapi`'s own default, which it
+/// measured as the coarsest that kept a 720p30 talking head at VMAF 95 on
+/// radeonsi.
+const DEFAULT_MIN_QINDEX: u8 = 32;
+
+/// The AV1 quantizer index (`base_q_idx`) for each H.264 QP: the 8-bit AC
+/// quantizer step (AV1 spec 7.12.2, in eighths) nearest H.264's
+/// `2^((QP - 4) / 6)`, so a [`Qp`] bound means the same coarseness in every codec
+/// and both scales end at the same step. Never 0, which AV1 codes losslessly.
+const QINDEX: [u8; Qp::LIMIT as usize + 1] = [
+	1, 1, 1, 1, 1, 2, 3, 4, 6, 7, 9, 11, 13, 16, 18, 22, 25, 29, 33, 38, 44, 50, 57, 65, 74, 84, 95, 101, 108, 116,
+	123, 130, 137, 143, 150, 156, 163, 169, 176, 182, 188, 194, 201, 207, 213, 219, 225, 231, 237, 243, 249, 255,
+];
+
+/// The AV1 quantizer indices `qp` bounds, a ceiling pulling the default floor
+/// down to it as [`Qp::resolve`] does.
+fn qindices(qp: Qp) -> (u8, u8) {
+	let index = |qp: u8| QINDEX[usize::from(qp.min(Qp::LIMIT))];
+	let max = qp.max.map_or(u8::MAX, index);
+	(qp.min.map_or(DEFAULT_MIN_QINDEX, index).min(max), max)
+}
+
+/// Rounds `size` down to multiples of `alignment`, or leaves it for the open to
+/// refuse when that is nothing.
+fn align(size: Size, alignment: (u32, u32)) -> Size {
+	// 4:2:0 chroma needs even sides whatever the driver says.
+	let side = |pixels: u32, to: u32| pixels - pixels % to.max(2);
+	let aligned = Size::new(side(size.width, alignment.0), side(size.height, alignment.1));
+	match aligned.width == 0 || aligned.height == 0 {
+		true => size,
+		false => aligned,
 	}
 }
 
@@ -582,7 +727,7 @@ mod tests {
 			}
 			assert!(!backend.encode_all(frame, index == 0).expect("encode").is_empty());
 		}
-		assert_eq!(backend.encoder.config().bitrate, 250_000);
+		assert_eq!(backend.encoder.config().bitrate.get(), 250_000);
 	}
 
 	/// A calm scene spends well under a generous bitrate, held there by the
@@ -844,5 +989,7 @@ mod tests {
 	}
 }
 
+#[cfg(test)]
+mod test;
 #[cfg(test)]
 mod vaapi_gpu;

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::path::Id;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Action {
@@ -82,11 +82,11 @@ impl Fair for Recovery {
 
 #[test]
 fn pto_rearms_until_recovery() {
-	kla::checker(Recovery::default())
+	klaw::checker(Recovery::default())
 		.live(&[Property::eventually("Acked", |s: &Recovery| s.acknowledged)])
 		.unwrap();
 	assert!(
-		kla::checker(Recovery::default())
+		klaw::checker(Recovery::default())
 			.find(|s, _| s.acknowledged && s.actions.len() == 4)
 			.unwrap()
 			.is_some()

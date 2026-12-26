@@ -1,11 +1,27 @@
-import { expect, mock, spyOn, test } from "bun:test";
-import { Duration, wall } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, wall, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import {
+	FakeAudioData,
+	FakeAudioDecoder,
+	FakeEncodedAudioChunk,
+	samplesOf,
+	stubAudioCapture,
+	stubGlobals,
+} from "@moq/common/media.test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
-import { Order } from "../order.ts";
-import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // The capture pulls its processor in as a `?worklet` blob URL, which the bun test loader can't
 // resolve. Stub it so the module imports; the value is only ever passed to our fake addModule.
@@ -22,76 +38,7 @@ async function settle(times = 5): Promise<void> {
 // Models the WebAudio surface the audio Capture touches. The key detail is `AudioContext.close()`: on
 // Firefox and Safari it does NOT synchronously flip `.state` to "closed" (it stays "suspended"), which
 // is exactly the browser behavior the old `context.state === "closed"` guard failed to account for.
-function installFakeWebAudio(userAgent = "Mozilla/5.0 (X11; Linux x86_64)") {
-	// Never resolves during the test, so the spawned worklet load stays pending until teardown.
-	const addModule = () => new Promise<void>(() => {});
-	let audioWorkletNodes = 0;
-	const requested: (AudioContextOptions & { sinkId?: unknown })[] = [];
-
-	// Already running, as after a gesture, so only the pending module load holds the worklet back.
-	class FakeAudioContext extends EventTarget {
-		state: AudioContextState = "running";
-		audioWorklet = { addModule };
-		constructor(options?: AudioContextOptions) {
-			super();
-			requested.push(options ?? {});
-		}
-		resume(): Promise<void> {
-			return Promise.resolve();
-		}
-		close(): Promise<void> {
-			// Firefox/Safari behavior: never flips to "closed" synchronously.
-			return Promise.resolve();
-		}
-	}
-
-	class FakeMediaStream {}
-
-	class FakeGraphNode {
-		channelCount = 2;
-		connect(): void {}
-		disconnect(): void {}
-	}
-
-	class FakeAudioWorkletNode {
-		constructor(_context: unknown, _name: string) {
-			audioWorkletNodes++;
-			// The real constructor throws when the module registration was abandoned mid-load.
-			throw new DOMException("Unknown AudioWorklet name 'capture'", "InvalidStateError");
-		}
-	}
-
-	const globals: Record<string, unknown> = {
-		navigator: { userAgent },
-		document: new EventTarget(),
-		AudioContext: FakeAudioContext,
-		MediaStream: FakeMediaStream,
-		MediaStreamAudioSourceNode: FakeGraphNode,
-		GainNode: FakeGraphNode,
-		AudioWorkletNode: FakeAudioWorkletNode,
-	};
-
-	const originals = new Map<string, PropertyDescriptor | undefined>();
-	for (const [name, value] of Object.entries(globals)) {
-		originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-	}
-
-	return {
-		get audioWorkletNodes() {
-			return audioWorkletNodes;
-		},
-		get requested() {
-			return requested;
-		},
-		[Symbol.dispose]() {
-			for (const [name, original] of originals) {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			}
-		},
-	};
-}
+const installFakeWebAudio = (userAgent?: string) => stubAudioCapture("pending", undefined, userAgent);
 
 function fakeSource(sampleRate: number | undefined = 48_000) {
 	return {
@@ -265,115 +212,13 @@ test("feeds every rendition off one decoded source", async () => {
 
 // Models a browser that gates audio on a gesture: a context built without user activation starts
 // suspended, renders nothing, and `resume()` never settles until the page has been interacted with.
-function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.resolve()) {
-	const page = new EventTarget();
-	let activated = false;
-	const contexts: GatedContext[] = [];
-	const worklets: GatedWorklet[] = [];
-	const roots: FakeGraphNode[] = [];
-
-	class GatedContext extends EventTarget {
-		state: string = "suspended";
-		sampleRate: number;
-		audioWorklet = { addModule };
-		constructor(options?: AudioContextOptions) {
-			super();
-			this.sampleRate = options?.sampleRate ?? 48_000;
-			contexts.push(this);
-		}
-		resume(): Promise<void> {
-			// Safari holds an interrupted context until the interruption ends, whatever the page does.
-			if (!activated || this.state === "interrupted") return new Promise(() => {});
-			this.transition("running");
-			return Promise.resolve();
-		}
-		close(): Promise<void> {
-			return Promise.resolve();
-		}
-		transition(state: string): void {
-			if (this.state === state) return;
-			this.state = state;
-			this.dispatchEvent(new Event("statechange"));
-		}
-	}
-
-	class GatedWorklet {
-		port = Object.assign(new EventTarget(), { start: () => {} });
-		constructor() {
-			worklets.push(this);
-		}
-		connect(): void {}
-		disconnect(): void {}
-		// What the processor posts once the graph renders a quantum, by default now.
-		render(rendered = wall().asUnixMillis(), samples = 128, value = 0): void {
-			const data = { channels: [new Float32Array(samples).fill(value)], rendered };
-			this.port.dispatchEvent(new MessageEvent("message", { data }));
-		}
-	}
-
-	class FakeGraphNode {
-		channelCount = 2;
-		outputs = new Set<unknown>();
-		constructor() {
-			roots.push(this);
-		}
-		connect(node: unknown): void {
-			this.outputs.add(node);
-		}
-		disconnect(node?: unknown): void {
-			if (node === undefined) this.outputs.clear();
-			// As browsers do: there is no such edge to remove.
-			else if (!this.outputs.delete(node)) throw new DOMException("not connected", "InvalidAccessError");
-		}
-	}
-
-	const globals: Record<string, unknown> = {
-		document: page,
-		AudioContext: GatedContext,
-		MediaStream: class {},
-		MediaStreamAudioSourceNode: FakeGraphNode,
-		AudioWorkletNode: GatedWorklet,
-		navigator: {
-			userAgent: "",
-			userActivation: {
-				get hasBeenActive() {
-					return activated;
-				},
-			},
-		},
-	};
-
-	const originals = new Map<string, PropertyDescriptor | undefined>();
-	for (const [name, value] of Object.entries(globals)) {
-		originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-	}
-
-	return {
-		contexts,
-		worklets,
-		roots,
-		// A real click: the page gains user activation, then the event reaches its listeners.
-		gesture() {
-			activated = true;
-			page.dispatchEvent(new Event("pointerdown"));
-		},
-		[Symbol.dispose]() {
-			for (const [name, original] of originals) {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			}
-		},
-	};
-}
+const installGatedWebAudio = (addModule?: () => Promise<void>) => stubAudioCapture("gated", addModule);
 
 // Regression: a source handed over before any gesture (a pre-granted microphone on page load) built a
 // context that stayed suspended forever, since nothing ever resumed it. The worklet never posted, so the
 // format and with it the audio catalog never appeared, even after the user clicked.
 test("captures once a gesture resumes a context built before one", async () => {
 	// On a manual clock, so no host pause between reads can move the stamp.
-	const clock = new Manual();
-	const installed = clock.install();
 	try {
 		using webaudio = installGatedWebAudio();
 
@@ -385,7 +230,7 @@ test("captures once a gesture resumes a context built before one", async () => {
 		expect(webaudio.worklets.length).toBe(0);
 		expect(capture.out.format.peek()).toBeUndefined();
 		// Blocked, so `<moq-publish>` doesn't hold its announce for audio that may never come.
-		expect(capture.blocked.peek()).toBe(true);
+		expect(capture.blocked.peek()).toBe("gesture");
 
 		// The page waits a while for the click.
 		clock.jump(Duration.millis(5_000));
@@ -393,7 +238,7 @@ test("captures once a gesture resumes a context built before one", async () => {
 		await settle();
 
 		expect(webaudio.contexts[0].state).toBe("running");
-		expect(capture.blocked.peek()).toBe(false);
+		expect(capture.blocked.peek()).toBeUndefined();
 		expect(webaudio.worklets.length).toBe(1);
 
 		const effect = new Effect();
@@ -412,7 +257,6 @@ test("captures once a gesture resumes a context built before one", async () => {
 		capture.close();
 		await settle();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -493,7 +337,7 @@ test("drops the format while the context is interrupted", async () => {
 	await settle();
 	expect(capture.out.format.peek()).toBeUndefined();
 	// The page was activated, so the context is expected back without another gesture.
-	expect(capture.blocked.peek()).toBe(false);
+	expect(capture.blocked.peek()).toBeUndefined();
 	expect(capture.out.frames.peek()).toBeUndefined();
 	// The retired worklet is cut from the source, or it keeps posting alongside its replacement.
 	expect(webaudio.roots[0].outputs.size).toBe(0);
@@ -521,8 +365,23 @@ test("blocks when the worklet fails to load", async () => {
 	await settle();
 
 	expect(webaudio.contexts[0].state).toBe("running");
-	expect(capture.blocked.peek()).toBe(true);
+	expect(capture.blocked.peek()).toBe("failed");
 	expect(capture.out.format.peek()).toBeUndefined();
+
+	capture.close();
+	await settle();
+	error.mockRestore();
+});
+
+test("a worklet that fails before the first gesture reports the failure, which no gesture fixes", async () => {
+	using webaudio = installGatedWebAudio(() => Promise.reject(new Error("addModule failed")));
+	const error = spyOn(console, "error").mockImplementation(() => {});
+
+	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
+	await settle();
+
+	expect(webaudio.contexts[0].state).toBe("suspended");
+	expect(capture.blocked.peek()).toBe("failed");
 
 	capture.close();
 	await settle();
@@ -548,13 +407,13 @@ test("blocks when the worklet node can't be built, until its inputs change", asy
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never, channelCount: 64 });
 	while (!capture.blocked.peek()) await capture.blocked.changed();
 	expect(webaudio.contexts[0].state).toBe("running");
-	expect(capture.blocked.peek()).toBe(true);
+	expect(capture.blocked.peek()).toBe("failed");
 
 	// A new channel count rebuilds the graph, so the failure no longer stands.
 	Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, writable: true, value: Working });
 	capture.channelCount.set(1);
 	await settle();
-	expect(capture.blocked.peek()).toBe(false);
+	expect(capture.blocked.peek()).toBeUndefined();
 	expect(webaudio.worklets.length).toBe(1);
 
 	capture.close();
@@ -595,54 +454,18 @@ function installFailableAudioEncoder() {
 		}
 	}
 
-	class FakeAudioDecoder {
-		state: CodecState = "unconfigured";
-		#output: AudioDecoderInit["output"];
-		#rate = 0;
-		constructor(init: AudioDecoderInit) {
-			this.#output = init.output;
-		}
-		configure(config: AudioDecoderConfig): void {
-			this.state = "configured";
-			this.#rate = config.sampleRate;
-		}
-		decode(chunk: EncodedAudioChunk): void {
-			const samples = samplesOf(chunk);
-			const data = new FakeAudioData({
-				format: "f32-planar",
-				sampleRate: this.#rate,
-				numberOfChannels: 1,
-				numberOfFrames: samples.length,
-				timestamp: chunk.timestamp,
-				data: Float32Array.from(samples),
-			});
-			this.#output(data);
-		}
-		async flush(): Promise<void> {}
-		close(): void {
-			this.state = "closed";
-		}
-	}
-
 	// The decoder has to exist, or the encoder loads the Opus polyfill instead.
 	const globals: Record<string, unknown> = {
 		AudioEncoder: FailableAudioEncoder,
 		AudioDecoder: FakeAudioDecoder,
 		AudioData: FakeAudioData,
 	};
-	const originals = new Map<string, PropertyDescriptor | undefined>();
-	for (const [name, value] of Object.entries(globals)) {
-		originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-	}
+	const globalsHandle = stubGlobals(globals);
 
 	return {
 		instances,
 		[Symbol.dispose]() {
-			for (const [name, original] of originals) {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			}
+			globalsHandle[Symbol.dispose]();
 		},
 	};
 }
@@ -671,7 +494,6 @@ test("a failed encoder stays failed until the capture source changes", async () 
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			order: new Order(),
 			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
 		} as never,
 		capture,
@@ -733,8 +555,6 @@ test("a failed encoder stays failed until the capture source changes", async () 
 // backlog as it arrives.
 test("microphone audio takes the media clock's suspend jumps", async () => {
 	// On a manual clock, so the sleep is the only time that passes between the reads.
-	const clock = new Manual();
-	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
@@ -770,7 +590,6 @@ test("microphone audio takes the media clock's suspend jumps", async () => {
 		effect.close();
 		capture.close();
 		await settle();
-		installed.close();
 		// The suspend left the media timeline an hour ahead, and the next Manual clock has the same
 		// origin, so it would continue it: a read on the host clock's own origin starts a new one.
 		MediaClock.now();
@@ -781,8 +600,6 @@ test("microphone audio takes the media clock's suspend jumps", async () => {
 // carries when it was rendered, so the backlog keeps its timeline: neither re-anchored as time no
 // sample covers, nor dropped as audio that ran ahead.
 test("a stalled page keeps the microphone's timeline", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
@@ -822,7 +639,6 @@ test("a stalled page keeps the microphone's timeline", async () => {
 		effect.close();
 		capture.close();
 		await settle();
-		installed.close();
 	}
 });
 
@@ -830,8 +646,6 @@ test("a stalled page keeps the microphone's timeline", async () => {
 // rendered from the moment the host woke, so the timeline takes the jump on the first quantum
 // rendered after the sleep, not on whichever reaches the page first.
 test("a page stalled past a suspend takes the jump where the audio thread woke", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
@@ -880,9 +694,295 @@ test("a page stalled past a suspend takes the jump where the audio thread woke",
 		effect.close();
 		capture.close();
 		await settle();
-		installed.close();
 		// The suspend left the media timeline an hour ahead, and the next Manual clock has the same
 		// origin, so it would continue it: a read on the host clock's own origin starts a new one.
 		MediaClock.now();
+	}
+});
+
+// Chromium's track processor, handing over the blocks a test pushes.
+function installTrackProcessor() {
+	const processors: { options: { maxBufferSize?: number }; push: (data: AudioData) => void; end: () => void }[] = [];
+	const previous = Object.getOwnPropertyDescriptor(globalThis, "MediaStreamTrackProcessor");
+	class Processor {
+		readable: ReadableStream<AudioData>;
+		constructor(options: { maxBufferSize?: number }) {
+			let controller!: ReadableStreamDefaultController<AudioData>;
+			this.readable = new ReadableStream({
+				start(c) {
+					controller = c;
+				},
+			});
+			processors.push({
+				options,
+				push: (data) => controller.enqueue(data),
+				end: () => controller.close(),
+			});
+		}
+	}
+	Object.defineProperty(globalThis, "MediaStreamTrackProcessor", {
+		configurable: true,
+		writable: true,
+		value: Processor,
+	});
+	return {
+		processors,
+		[Symbol.dispose]() {
+			if (previous) Object.defineProperty(globalThis, "MediaStreamTrackProcessor", previous);
+			else Reflect.deleteProperty(globalThis, "MediaStreamTrackProcessor");
+		},
+	};
+}
+
+// Captures through a fake processor, collecting each frame's span in microseconds.
+async function processed(props: { sampleRate?: number; channelCount?: number } = {}) {
+	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never, ...props });
+	await settle();
+	const effect = new Effect();
+	const reader = capture.out.frames.peek()?.subscribe(effect).getReader();
+	if (!reader) throw new Error("no capture frames");
+	const frames: { start: number; end: number; channels: number }[] = [];
+	void (async () => {
+		for (;;) {
+			const { value } = await reader.read();
+			if (!value) return;
+			const start = value.timestamp.asMicros();
+			const rate = capture.out.format.peek()?.sampleRate ?? Number.NaN;
+			const end = start + (value.channels[0].length / rate) * 1_000_000;
+			frames.push({ start, end, channels: value.channels.length });
+		}
+	})();
+	return {
+		capture,
+		frames,
+		gaps: () =>
+			frames
+				.slice(1)
+				.map((frame, i) => frame.start - frames[i].end)
+				.filter((gap) => Math.abs(gap) > 1),
+		async close() {
+			effect.close();
+			capture.close();
+			await settle();
+			// As above: leave the next Manual clock a fresh media timeline.
+			MediaClock.now();
+		},
+	};
+}
+
+// A 10 ms block stamped `timestamp` milliseconds from whatever origin the track counts from.
+function block(timestamp: number, { sampleRate = 48_000, channels = 1 } = {}): AudioData {
+	const numberOfFrames = sampleRate / 100;
+	return new FakeAudioData({
+		format: "f32-planar",
+		sampleRate,
+		numberOfChannels: channels,
+		numberOfFrames,
+		timestamp: timestamp * 1_000,
+		data: new Float32Array(numberOfFrames).fill(0.5),
+	});
+}
+
+const BLOCK = Duration.millis(10);
+
+test("a track processor stamps each block when it arrived, before any gesture", async () => {
+	using webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const arrivals: number[] = [];
+		for (let i = 0; i < 300; i++) {
+			arrivals.push(MediaClock.now().asMicros());
+			chromium.processors[0].push(block(90_000 + i * 10));
+			await settle();
+			clock.jump(BLOCK);
+		}
+		expect(run.frames).toHaveLength(300);
+		expect(run.gaps()).toEqual([]);
+		// The resampler holds its 12 sample lookahead back, so each frame starts that much earlier.
+		for (const [i, { start }] of run.frames.entries()) {
+			if (i > 0) expect(Math.abs(start - (arrivals[i] - (12 / 48_000) * 1_000_000))).toBeLessThan(1);
+		}
+		// The graph waits for its gesture and builds no worklet, yet its head is there to tap.
+		expect(webaudio.contexts[0].state).toBe("suspended");
+		expect(webaudio.worklets).toHaveLength(0);
+		expect<unknown>(run.capture.out.root.peek()).toBe(webaudio.roots[0]);
+		expect(run.capture.blocked.peek()).toBeUndefined();
+		expect(run.capture.out.format.peek()).toEqual({ sampleRate: 48_000, channelCount: 1 });
+	} finally {
+		await run.close();
+	}
+	expect(run.capture.out.root.peek()).toBeUndefined();
+	expect(run.capture.out.format.peek()).toBeUndefined();
+	expect(run.capture.out.frames.peek()).toBeUndefined();
+});
+
+test("a track processor's backlog keeps its timeline through a stalled page", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		let i = 0;
+		const live = async (count: number) => {
+			for (const end = i + count; i < end; i++) {
+				processor.push(block(i * 10));
+				await settle();
+				clock.jump(BLOCK);
+			}
+		};
+		await live(500);
+		// The page stalls five seconds, then reads everything the processor held.
+		clock.jump(Duration.secs(5));
+		for (const end = i + 500; i < end; i++) {
+			processor.push(block(i * 10));
+			await settle();
+		}
+		await live(1);
+		// The backlog drains over several host tasks.
+		for (let task = 0; task < 60; task++) await yieldNow();
+		await live(499);
+		expect(processor.options.maxBufferSize).toBeGreaterThanOrEqual(500);
+		expect(run.frames).toHaveLength(1_500);
+		expect(run.gaps()).toEqual([]);
+		expect(Math.abs((run.frames.at(-1)?.end ?? 0) - MediaClock.now().asMicros())).toBeLessThan(1_000);
+	} finally {
+		await run.close();
+	}
+});
+
+test("a track processor's backlog drains in one burst without losing a block", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		const drained = async () => {
+			for (let i = 0; i < 60; i++) {
+				await yieldNow();
+				clock.jump(Duration.millis(1));
+			}
+		};
+		// The page is busy as the track opens, and later for five seconds.
+		const origin = MediaClock.now().asMicros();
+		clock.jump(Duration.millis(200));
+		for (let i = 0; i <= 20; i++) processor.push(block(i * 10));
+		await drained();
+		expect(run.frames).toHaveLength(21);
+		expect(Math.abs(run.frames[0].start - origin)).toBeLessThan(1_000);
+
+		clock.jump(Duration.millis(5_000 - 60));
+		for (let i = 21; i <= 520; i++) processor.push(block(i * 10));
+		await drained();
+		expect(run.frames).toHaveLength(521);
+		expect(run.gaps()).toEqual([]);
+	} finally {
+		await run.close();
+	}
+});
+
+test("a track processor's blocks held after a stalled page count as captured", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		clock.jump(Duration.millis(200));
+		for (let i = 0; i <= 15; i++) processor.push(block(i * 10));
+		let settled = false;
+		const placed = run.capture.placed().then(() => {
+			settled = true;
+		});
+		await yieldNow();
+		await yieldNow();
+		expect(settled).toBe(false);
+		await clock.advance(Duration.millis(5));
+		await placed;
+		expect(run.frames).toHaveLength(16);
+	} finally {
+		await run.close();
+	}
+});
+
+test("a track processor that delivers nothing still reports a format", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		expect(run.capture.out.format.peek()).toBeUndefined();
+		clock.jump(Duration.secs(1));
+		await settle();
+		expect(run.capture.out.format.peek()).toEqual({ sampleRate: 48_000, channelCount: 1 });
+		chromium.processors[0].push(block(0, { channels: 2 }));
+		await settle();
+		clock.jump(BLOCK);
+		await settle();
+		expect(run.capture.out.format.peek()).toEqual({ sampleRate: 48_000, channelCount: 2 });
+	} finally {
+		await run.close();
+	}
+});
+
+// A page-fed track, such as a voice agent's, delivers nothing between utterances.
+test("a track processor's timeline jumps a sleep or a pause at once", async () => {
+	using _webaudio = installGatedWebAudio();
+	for (const idle of ["sleep", "pause", "uncounted pause"] as const) {
+		using chromium = installTrackProcessor();
+		const run = await processed();
+		try {
+			const [processor] = chromium.processors;
+			// Some pages count samples, so their timestamps stand still through a pause.
+			let samples = 0;
+			const stamp = () => (idle === "uncounted pause" ? samples++ * 10 : MediaClock.now().asMillis());
+			const live = async () => {
+				for (let i = 0; i < 200; i++) {
+					processor.push(block(stamp()));
+					await settle();
+					clock.jump(BLOCK);
+				}
+			};
+			await live();
+			if (idle === "sleep") clock.suspend(Duration.secs(4));
+			else clock.jump(Duration.secs(4));
+			await live();
+			const gaps = run.gaps();
+			expect(gaps).toHaveLength(1);
+			expect(Math.abs(gaps[0] - 4_000_000)).toBeLessThan(1_000);
+			// The gap lands on the first block after it, not a window later.
+			expect(run.frames[200].start - run.frames[199].end).toBe(gaps[0]);
+		} finally {
+			await run.close();
+		}
+	}
+});
+
+test("a track processor converts the rate and layout, live, on one timeline", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		let i = 0;
+		const live = async (options: { sampleRate?: number; channels?: number }) => {
+			for (const end = i + 100; i < end; i++) {
+				processor.push(block(i * 10, options));
+				await settle();
+				clock.jump(BLOCK);
+			}
+			return run.capture.out.format.peek();
+		};
+		// Opus has no 44.1 kHz, which a Bluetooth microphone reports.
+		expect(await live({ sampleRate: 44_100, channels: 2 })).toEqual({ sampleRate: 48_000, channelCount: 2 });
+		run.capture.channelCount.set(1);
+		expect(await live({ sampleRate: 44_100, channels: 2 })).toEqual({ sampleRate: 48_000, channelCount: 1 });
+		run.capture.sampleRate.set(24_000);
+		expect(await live({ sampleRate: 48_000, channels: 1 })).toEqual({ sampleRate: 24_000, channelCount: 1 });
+		expect(chromium.processors).toHaveLength(1);
+
+		// Each new format's filter opens on the old one's end, so only its lookahead can overlap.
+		for (const gap of run.gaps()) expect(Math.abs(gap)).toBeLessThan(1_000);
+		expect(Math.abs((run.frames.at(-1)?.end ?? 0) - MediaClock.now().asMicros())).toBeLessThan(5_000);
+	} finally {
+		await run.close();
 	}
 });

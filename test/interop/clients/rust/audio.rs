@@ -55,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
 			break renditions;
 		}
 	};
-	futures::future::try_join_all(
+	futures_util::future::try_join_all(
 		renditions
 			.iter()
 			.map(|(name, audio)| decode(&source, name, audio, prefix, audio_ms)),
@@ -97,8 +97,11 @@ async fn decode(
 	// of ms, so a runtime starved longer than that skips a group that is only late. This reader
 	// checks delivery between implementations, not a real-time deadline: it holds a playout delay of
 	// the max delay, waiting on a hole for the same budget it grants a late group.
-	options.delay.max = Some(Duration::from_secs(5));
-	options.delay.min = options.delay.max;
+	let budget = Duration::from_secs(5);
+	#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
+	{
+		options.delay = options.delay.with_min(budget).with_max(budget);
+	}
 	let mut decoder = moq_audio::decode::Consumer::new(&rendition, audio, name, options).await?;
 	let rate = decoder.sample_rate();
 	let channels = decoder.layout().channels();

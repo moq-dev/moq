@@ -65,7 +65,6 @@ cpp-default:
 [no-cd]
 [positional-arguments]
 cpp-check *args:
-    python3 {{ quote(justfile_directory() / "sh/cpp/ffi.test.py") }}
     {{ quote(justfile_directory() / "sh/cpp/check.sh") }} "$@"
 
 # Run the C++ package and probe under ASan, LSan, and UBSan on Linux.
@@ -103,7 +102,7 @@ cpp-ffi *args:
 go-default:
     just sdk go-check
 
-# Build moq-ffi, run uniffi-bindgen-go, then `go vet` and `go test -race`.
+# Build moq-ffi, run uniffi-bindgen-go, then `go vet`, `go test -race`, and build the interop client.
 [working-directory("go")]
 go-check:
     bash ../sh/go/check.sh
@@ -180,7 +179,7 @@ kt-fix:
 kt-generate:
     bash ../sh/kt/generate.sh
 
-# Run the binding benchmark's Kotlin runner (see bench/README.md) on a release build.
+# Run the binding benchmark's Kotlin runner (see bench/bindings/README.md) on a release build.
 [working-directory("kt")]
 kt-bench:
     bash ../sh/kt/bench.sh
@@ -219,7 +218,7 @@ py-_develop *args:
     cd .. && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/ffi-testing" bash sh/local.sh uv run --no-sync maturin develop --locked --uv {{ args }}
     uv pip install --no-deps -e moq-rs
 
-# Type-check, editable-build, check the doc samples, and render the docs.
+# Type-check (the interop client included), editable-build, check the doc samples, and render the docs.
 [working-directory("py")]
 py-check:
     uv sync --locked --no-install-workspace
@@ -260,7 +259,7 @@ py-build:
     uv sync --locked --no-install-workspace
     just sdk py-_develop
 
-# Run the binding benchmark's Python runner (see bench/README.md) on a release build.
+# Run the binding benchmark's Python runner (see bench/bindings/README.md) on a release build.
 [working-directory("py")]
 py-bench:
     uv sync --locked --no-install-workspace

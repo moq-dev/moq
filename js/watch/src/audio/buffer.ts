@@ -330,6 +330,9 @@ export class AudioBuffer {
 	/** Whether the ring is stalled (waiting to fill). */
 	readonly stalled: Getter<boolean> = this.#stalled;
 
+	// The context time the worklet first reported rendering at since it last stalled, in seconds.
+	#started?: number;
+
 	readonly #underruns = new Signal<number>(0);
 	/** How many times the ring has run dry mid-playback, cumulative. */
 	readonly underruns: Getter<number> = this.#underruns;
@@ -440,6 +443,8 @@ export class AudioBuffer {
 				this.#observeLead(heard);
 				this.#timestamp.set(this.#heardAt(data, heard));
 				this.#stalled.set(data.stalled);
+				if (data.stalled) this.#started = undefined;
+				else if (data.epoch === this.#epoch) this.#started ??= data.time;
 				this.#underruns.set(data.underruns);
 				this.#skips.set(data.skips);
 				this.#trimmed.set(Duration.millis(data.trimmed));
@@ -476,12 +481,24 @@ export class AudioBuffer {
 		};
 	}
 
+	/** Whether audio reached the speaker since the ring last stalled, not only the output's queue. */
+	get sounding(): boolean {
+		const heard = this.#sounding();
+		return this.#started !== undefined && heard !== undefined && heard >= this.#started;
+	}
+
 	// The context time sounding now, in seconds, or undefined before the output has played anything.
 	// The browser reports its output position with the instant it was heard, on the page's clock.
 	#sounding(): number | undefined {
 		const position = this.#context.getOutputTimestamp?.();
-		if (position?.performanceTime && position.contextTime !== undefined)
-			return position.contextTime + (now().since(Instant.ZERO).asMillis() - position.performanceTime) / 1000;
+		if (position?.performanceTime && position.contextTime !== undefined) {
+			const elapsed = (now().since(Instant.ZERO).asMillis() - position.performanceTime) / 1000;
+			// Safari reports the position its device callback takes rather than the one sounding, which
+			// leaves out the latency after it: 10 ms on a phone's speaker, 200 to 300 on Bluetooth.
+			// Nothing sounds sooner than that after it renders.
+			const heard = this.#context.currentTime - latency(this.#context.outputLatency).asSecs();
+			return Math.min(position.contextTime + elapsed, heard);
+		}
 		// Chromium reports zero until the first audible callback. currentTime still advances,
 		// so account for the complete device latency rather than dropping the clock update.
 		if (!Number.isFinite(this.#context.currentTime) || this.#context.currentTime <= 0) return undefined;
@@ -667,7 +684,10 @@ export class AudioBuffer {
 	}
 
 	#reset(next: boolean): void {
-		if (!next) this.#tail = undefined;
+		if (!next) {
+			this.#tail = undefined;
+			this.#started = undefined;
+		}
 		this.#epoch++;
 		const msg: Reset = {
 			type: "reset",

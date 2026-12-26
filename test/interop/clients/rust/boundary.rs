@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
 
 	// A budget wide enough that no group is given up for being late: a missing one was refused.
 	let live = Range::from(Start::Live {
-		min: Some(Duration::ZERO),
+		min: None,
 		max: Some(Duration::from_secs(10)),
 	});
 	let mut track = broadcast

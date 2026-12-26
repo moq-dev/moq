@@ -227,7 +227,13 @@ impl Writing {
 	}
 
 	fn finish(mut self) -> moq_net::Result<()> {
-		self.0.take().map_or(Ok(()), |group| group.finish().map(drop))
+		self.0.take().map_or(Ok(()), |group| {
+			#[expect(
+				deprecated,
+				reason = "drops the writer instead in 0.23, as a partial group must not claim an end"
+			)]
+			group.finish().map(drop)
+		})
 	}
 
 	fn finish_at(mut self, end: u64) -> moq_net::Result<()> {
@@ -235,9 +241,7 @@ impl Writing {
 	}
 
 	pub(crate) fn abort(self) {
-		if let Some(group) = self.0 {
-			group.abort();
-		}
+		drop(self.0);
 	}
 }
 
@@ -1136,6 +1140,10 @@ impl Media for Video {
 				first = false;
 
 				pipeline.process(frame.payload, timestamp, keyframe).await?;
+				if pipeline.dropped(key) {
+					output.abort();
+					return Ok(());
+				}
 				drain(&mut output, &active, &mut pipeline.encoder)?;
 			}
 		}
@@ -1143,6 +1151,10 @@ impl Media for Video {
 		// One-shot group: drain both codec stages. Each packet keeps the timestamp of
 		// the frame it was encoded from, so the tail stays in step.
 		pipeline.flush().await?;
+		if pipeline.dropped(key) {
+			output.abort();
+			return Ok(());
+		}
 		drain(&mut output, &active, &mut pipeline.encoder)?;
 		Ok(output.close(source.end())?)
 	}
@@ -1263,23 +1275,24 @@ fn encode(encoded: moq_video::encode::Encoded) -> Result<bytes::Bytes, Error> {
 
 /// Decode -> resize -> encode for one fetched group of one rung.
 ///
-/// Unless CPU output is forced, the decoder is asked to emit frames at the
-/// rung's resolution (`decode::Config::scale_hint`). A decoder with a hardware
-/// scaler (NVDEC) does, and its GPU frames feed the encoder in place: the NVDEC
-/// -> NVENC path never touches the CPU. Frames that come back at any other size
-/// are resized by the encoder, on its own thread.
+/// The decoder keeps native source dimensions so the decoded-source meter is
+/// exact. The encoder resizes each frame on its own thread, keeping GPU-backed
+/// frames on the device for the NVDEC -> NVENC path.
 struct Pipeline {
 	decoder: moq_video::decode::Sink,
 	encoder: Encoder,
 	rung: Rung,
+	leading: crate::feed::Leading,
 	/// Counts the one group this pipeline transcodes, as the live path counts each of its groups.
 	decimate: Decimate,
+	decoded: crate::active::Decoded,
 }
 
 impl Pipeline {
 	async fn new(rung: &Rung, session: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self, Error> {
 		let mut decode = rung.media.transcode.decoder();
-		decode.scale_hint = scale_hint(rung.media.info.size, rung.media.transcode.output);
+		// Keep native source dimensions so the decoded-source meter remains exact.
+		decode.scale_hint = None;
 		// A `Sink` for the same reason as the encoder above: a fetch task holds this
 		// pipeline across a group read, so the codec must own its thread.
 		let decoder = moq_video::decode::Sink::open(&rung.media.config, &decode).await?;
@@ -1288,7 +1301,9 @@ impl Pipeline {
 			decoder,
 			encoder: Encoder::new(session),
 			rung: rung.clone(),
+			leading: crate::feed::Leading::new(&rung.media.config),
 			decimate: Decimate::new(rung.media.info.cadence, rung.media.anchor.clone()),
+			decoded: rung.media.active.decoded(),
 		})
 	}
 
@@ -1302,6 +1317,7 @@ impl Pipeline {
 			self.encoder.cut().await?;
 		}
 
+		self.leading.submit(timestamp);
 		self.decoder.decode(payload, timestamp, keyframe).await?;
 		self.transfer().await
 	}
@@ -1314,10 +1330,21 @@ impl Pipeline {
 		self.encoder.flush().await
 	}
 
+	/// Whether the decoder dropped a picture of source group `key` without failing, so the output
+	/// can never be whole.
+	fn dropped(&self, key: u64) -> bool {
+		let dropped = self.decoder.lost();
+		if dropped > 0 {
+			tracing::warn!(dropped, group = key, "the decoder dropped pictures of a fetched group");
+		}
+		dropped > 0
+	}
+
 	/// Fetches produce billable frames, but have no live deadline.
 	async fn transfer(&mut self) -> Result<(), Error> {
 		while let Some(raw) = self.decoder.receive()? {
-			if self.decimate.keep(raw.timestamp)? {
+			self.decoded.record(raw.size());
+			if !self.leading.contains(raw.timestamp) && self.decimate.keep(raw.timestamp)? {
 				self.encoder.encode(&self.rung, raw, None).await?;
 			}
 		}
@@ -1613,11 +1640,6 @@ impl Encoder {
 			.and_then(|(_, ready)| ready);
 		Encoded { frame, ready }
 	}
-}
-
-/// Let a hardware decoder scale only when the caller has not forced the CPU.
-fn scale_hint(size: moq_video::Size, output: moq_video::Output) -> Option<moq_video::Size> {
-	(output != moq_video::Output::Cpu).then_some(size)
 }
 
 #[cfg(test)]

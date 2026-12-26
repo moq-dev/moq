@@ -122,70 +122,108 @@ impl Consumer {
 	/// `Ready(Err(Error::Closed))` once the session closes without one, so a caller can stop
 	/// watching rather than parking forever.
 	pub fn poll(&self, waiter: &kio::Waiter) -> Poll<Result<Goaway, Error>> {
-		match self.state.poll(waiter, |state| match &**state {
-			Some(goaway) => Poll::Ready(goaway.clone()),
-			None => Poll::Pending,
-		}) {
-			Poll::Ready(Ok(goaway)) => Poll::Ready(Ok(goaway)),
-			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Closed)),
-			Poll::Pending => Poll::Pending,
-		}
+		poll_set(&self.state, waiter, Option::clone).map(|goaway| goaway.ok_or(Error::Closed))
 	}
 }
 
-/// The receive-side GOAWAY signal handed to a subscriber.
+/// Ready with what `read` finds once it is set, or `None` once the session closes without it.
+fn poll_set<T, R>(
+	state: &kio::Consumer<T>,
+	waiter: &kio::Waiter,
+	read: impl FnOnce(&T) -> Option<R>,
+) -> Poll<Option<R>> {
+	state
+		.poll(waiter, |state| match read(state) {
+			Some(value) => Poll::Ready(value),
+			None => Poll::Pending,
+		})
+		.map(Result::ok)
+}
+
+/// What this side said of leaving the session.
+#[derive(Default)]
+struct Sending {
+	/// It moves to another session, which the peer is told of some other way.
+	leaving: bool,
+	/// The GOAWAY to send.
+	goaway: Option<Goaway>,
+}
+
+/// The GOAWAY signal handed to a subscriber: set once either side sends one, or this side leaves.
 ///
-/// Carries the flag and the channel together because a subscriber needs both: an
+/// Carries the flags and the channels together because a subscriber needs both: an
 /// atomic load when pricing each received announcement (the hot path, which is
-/// why the flag is not merely a read of the channel), and a wakeup for the
+/// why the flags are not merely a read of the channels), and a wakeup for the
 /// per-source tasks, which have to react to a peer that drains and then goes quiet.
+///
+/// Either side's GOAWAY ranks the session's routes as draining here, so readers move to a
+/// replacement's routes as they land. Neither says anything of the node at the other end,
+/// whose other sessions rank as usual. The two stay apart because only our own also marks what
+/// this side offers over the session as draining.
 #[derive(Clone)]
 pub struct GoingAway {
-	flag: Arc<AtomicBool>,
+	/// Set once the peer's GOAWAY is recorded.
+	peer: Arc<AtomicBool>,
+	/// Set once this side sends its own, or leaves.
+	sent: Arc<AtomicBool>,
 	received: Consumer,
+	trigger: kio::Consumer<Sending>,
 }
 
 impl GoingAway {
-	/// Mark the session as going away, returning whether this was the first time.
+	/// Mark the session as going away by the peer's GOAWAY, returning whether this was the
+	/// first time it sent one.
 	pub(crate) fn set(&self) -> bool {
-		!self.flag.swap(true, Ordering::AcqRel)
+		!self.peer.swap(true, Ordering::AcqRel)
 	}
 
-	/// Whether a GOAWAY has been received.
+	/// Whether the peer's GOAWAY was recorded.
 	pub fn is_set(&self) -> bool {
-		self.flag.load(Ordering::Acquire)
+		self.peer.load(Ordering::Acquire)
+	}
+
+	/// Whether this side sent its own GOAWAY, or [leaves](Handle::leave).
+	pub fn is_sent(&self) -> bool {
+		self.sent.load(Ordering::Acquire)
 	}
 
 	/// Poll for the peer's GOAWAY, so a loop already polling other sources can
 	/// react to a draining peer instead of waiting on a message it may never send.
 	///
-	/// Stays `Ready` once set, so a caller must treat what it does in response as
-	/// idempotent rather than as an edge.
+	/// Stays `Ready` once set.
 	pub fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
-		// Presence only, rather than [`Consumer::poll`]: this stays ready for the rest
-		// of the session, and every wakeup of every per-source task would otherwise
-		// clone the URI just to throw it away.
-		match self.received.state.poll(waiter, |state| match &**state {
-			Some(_) => Poll::Ready(()),
-			None => Poll::Pending,
-		}) {
-			Poll::Ready(Ok(())) => Poll::Ready(()),
-			// The session closed without a GOAWAY. Nothing is draining, and the
-			// caller's own loop is about to end on the same close.
-			Poll::Ready(Err(_)) => Poll::Pending,
-			Poll::Pending => Poll::Pending,
-		}
+		poll_present(&self.received.state, waiter, Option::is_some)
+	}
+
+	/// Poll for this side's own GOAWAY, or its [leaving](Handle::leave). Stays `Ready` once set.
+	pub fn poll_sent(&self, waiter: &kio::Waiter) -> Poll<()> {
+		poll_present(&self.trigger, waiter, |sending| {
+			sending.leaving || sending.goaway.is_some()
+		})
 	}
 }
 
-/// Whether a session's routes rank as draining: the peer sent a GOAWAY, which lasts, or it
-/// went unheard for twice its PING interval, which clears once it is heard again.
+/// Presence only, rather than [`Consumer::poll`]: this stays ready for the rest of the
+/// session, and every wakeup of every per-source task would otherwise clone the URI just to
+/// throw it away.
+fn poll_present<T>(state: &kio::Consumer<T>, waiter: &kio::Waiter, present: impl FnOnce(&T) -> bool) -> Poll<()> {
+	match poll_set(state, waiter, |state| present(state).then_some(())) {
+		Poll::Ready(Some(())) => Poll::Ready(()),
+		// The session closed without one: nothing is draining, and the caller's own loop is
+		// about to end on the same close.
+		Poll::Ready(None) | Poll::Pending => Poll::Pending,
+	}
+}
+
+/// Whether a session's routes rank as draining: either side sent a GOAWAY, which lasts, or
+/// the transport reports the peer stale ([`crate::transport::Liveness`]), which clears once it
+/// is live again.
 ///
 /// A stale peer is demoted the way a draining one is, never closed: it still serves when
-/// nothing else does, and recovers its rank the moment it is heard.
+/// nothing else does, and recovers its rank the moment it is live again.
 #[derive(Clone)]
 pub struct Draining {
-	/// Underlying peer GOAWAY flag and wakeup channel.
+	/// Either side's GOAWAY, as flags and wakeup channels.
 	pub going_away: GoingAway,
 	/// The peer's liveness, on a transport that probes it.
 	liveness: Option<kio::Consumer<crate::transport::Liveness>>,
@@ -199,7 +237,7 @@ impl Draining {
 
 	/// Whether the session's routes rank as draining now.
 	pub fn is_set(&self) -> bool {
-		self.going_away.is_set() || self.stale()
+		self.going_away.is_set() || self.going_away.is_sent() || self.stale()
 	}
 
 	fn stale(&self) -> bool {
@@ -210,7 +248,10 @@ impl Draining {
 	pub fn poll_changed(&self, waiter: &kio::Waiter, last: bool) -> Poll<bool> {
 		loop {
 			let stale = self.stale();
-			let now = self.going_away.poll(waiter).is_ready() || stale;
+			// Both polled, so each registers its wakeup.
+			let peer = self.going_away.poll(waiter).is_ready();
+			let sent = self.going_away.poll_sent(waiter).is_ready();
+			let now = peer || sent || stale;
 			if now != last {
 				return Poll::Ready(now);
 			}
@@ -248,16 +289,19 @@ impl Default for Draining {
 }
 
 /// A detached signal for tests that build a subscriber without a session. Its
-/// channel is already closed, so it never reports a GOAWAY.
+/// channels are already closed, so it never reports a GOAWAY.
 #[cfg(any(test, feature = "test-support", feature = "_fuzz"))]
 impl Default for GoingAway {
 	fn default() -> Self {
 		let received = kio::Producer::new(None);
+		let trigger = kio::Producer::new(Sending::default());
 		Self {
-			flag: Default::default(),
+			peer: Default::default(),
+			sent: Default::default(),
 			received: Consumer {
 				state: received.consume(),
 			},
+			trigger: trigger.consume(),
 		}
 	}
 }
@@ -266,15 +310,15 @@ impl Default for GoingAway {
 #[derive(Clone)]
 pub struct Protocol {
 	/// Awaited by the driver's send path; firing means "encode and send GOAWAY now".
-	trigger: kio::Consumer<Option<Goaway>>,
+	trigger: kio::Consumer<Sending>,
 	/// Written by the driver's receive path when a GOAWAY is decoded.
 	received: kio::Producer<Option<Goaway>>,
-	/// Set alongside `received`; ranks this session's routes last.
+	/// Set alongside `received` or `trigger`; ranks this session's routes last.
 	going_away: GoingAway,
 }
 
 impl Protocol {
-	/// Read-only view of the received GOAWAY signal for this session.
+	/// Read-only view of this session's GOAWAY signal, from either side.
 	pub fn going_away(&self) -> &GoingAway {
 		&self.going_away
 	}
@@ -299,14 +343,7 @@ impl Protocol {
 	/// `None` if the trigger was dropped without firing (the session is closing
 	/// without a drain), so nothing should be sent.
 	pub fn poll_triggered(&self, waiter: &kio::Waiter) -> Poll<Option<Goaway>> {
-		match self.trigger.poll(waiter, |state| match &**state {
-			Some(goaway) => Poll::Ready(goaway.clone()),
-			None => Poll::Pending,
-		}) {
-			Poll::Ready(Ok(goaway)) => Poll::Ready(Some(goaway)),
-			Poll::Ready(Err(_)) => Poll::Ready(None),
-			Poll::Pending => Poll::Pending,
-		}
+		poll_set(&self.trigger, waiter, |state| state.goaway.clone())
 	}
 }
 
@@ -318,7 +355,7 @@ impl Protocol {
 /// window short.
 pub struct Deadline {
 	runtime: crate::clock::Deadlines,
-	trigger: Option<kio::Consumer<Option<Goaway>>>,
+	trigger: Option<kio::Consumer<Sending>>,
 	armed: Option<(crate::clock::Deadline, Duration)>,
 }
 
@@ -326,12 +363,9 @@ impl Deadline {
 	/// Ready with the timeout once it expires, or without one if nothing is to enforce.
 	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Option<Duration>> {
 		if let Some(trigger) = &self.trigger {
-			let timeout = match std::task::ready!(trigger.poll(waiter, |state| match &**state {
-				Some(goaway) => Poll::Ready(goaway.timeout),
-				None => Poll::Pending,
-			})) {
-				Ok(timeout) => timeout,
-				Err(_) => return Poll::Ready(None),
+			let sent = poll_set(trigger, waiter, |state| state.goaway.as_ref().map(Goaway::timeout));
+			let Some(timeout) = std::task::ready!(sent) else {
+				return Poll::Ready(None);
 			};
 			self.trigger = None;
 			self.armed = timeout.map(|timeout| (crate::clock::Deadline::after(&self.runtime, timeout), timeout));
@@ -347,7 +381,9 @@ impl Deadline {
 /// The halves held by a session.
 pub struct Handle {
 	/// Fired once by [`Self::send`].
-	trigger: kio::Producer<Option<Goaway>>,
+	trigger: kio::Producer<Sending>,
+	/// [`GoingAway`]'s flag for this side, set by [`Self::send`] and [`Self::leave`].
+	sent: Arc<AtomicBool>,
 	/// Whether this side may name a redirect URI in its own GOAWAY.
 	redirect: bool,
 	/// Handed out by `draining`.
@@ -359,18 +395,22 @@ impl Handle {
 	///
 	/// `redirect` is whether this side may name a URI in its own GOAWAY.
 	pub fn new(redirect: bool) -> (Self, Protocol) {
-		let trigger = kio::Producer::new(None);
+		let trigger = kio::Producer::new(Sending::default());
 		let received = kio::Producer::new(None);
 		let consumer = Consumer {
 			state: received.consume(),
 		};
+		let sent = Arc::new(AtomicBool::new(false));
 		let going_away = GoingAway {
-			flag: Default::default(),
+			peer: Default::default(),
+			sent: sent.clone(),
 			received: consumer.clone(),
+			trigger: trigger.consume(),
 		};
 
 		let handle = Self {
 			trigger: trigger.clone(),
+			sent,
 			redirect,
 			consumer,
 		};
@@ -396,12 +436,24 @@ impl Handle {
 		}
 		// The session closing first is not an error: there is nothing left to drain.
 		if let Ok(mut state) = self.trigger.write() {
-			if state.is_some() {
+			if state.goaway.is_some() {
 				return Err(Error::Duplicate);
 			}
-			*state = Some(goaway);
+			// Before the write wakes the subscriber, so the routes it prices then read as draining.
+			self.sent.store(true, Ordering::Release);
+			state.goaway = Some(goaway);
 		}
 		Ok(())
+	}
+
+	/// Leave the session for another to the same peer without sending a GOAWAY, which would ask
+	/// the peer to leave too. The session drains here as after [`send`](Self::send), which may
+	/// still follow.
+	pub fn leave(&self) {
+		if let Ok(mut state) = self.trigger.write() {
+			self.sent.store(true, Ordering::Release);
+			state.leaving = true;
+		}
 	}
 
 	/// Watch the local deadline on the driver's `runtime` without holding up the protocol's writes.
@@ -418,9 +470,9 @@ impl Handle {
 		self.consumer.clone()
 	}
 
-	/// Whether either side sent a GOAWAY, so the session is draining.
+	/// Whether either side sent a GOAWAY or this side leaves, so the session is draining.
 	pub fn draining(&self) -> bool {
-		self.trigger.read().is_some() || self.consumer.state.read().is_some()
+		self.sent.load(Ordering::Acquire) || self.consumer.state.read().is_some()
 	}
 }
 

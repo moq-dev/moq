@@ -11,6 +11,9 @@ import {
 	type Root,
 	RootSchema,
 	skipped,
+	TooLarge,
+	TooManyIncludes,
+	TooManyRenditions,
 	UnsupportedVersion,
 	VERSION,
 } from "./root.ts";
@@ -501,8 +504,8 @@ test("a catalog holds 256 renditions across its media sections", () => {
 		return RootSchema.parse({ ...root, include });
 	};
 	encode(checkRenditions(catalog(LIMITS.renditions)));
-	expect(() => checkRenditions(catalog(LIMITS.renditions + 1))).toThrow("more than 256 renditions");
-	expect(() => encode(catalog(LIMITS.renditions + 1))).toThrow("more than 256 renditions");
+	expect(() => checkRenditions(catalog(LIMITS.renditions + 1))).toThrow(TooManyRenditions);
+	expect(() => encode(catalog(LIMITS.renditions + 1))).toThrow(TooManyRenditions);
 });
 
 test("a catalog holds 256 includes", () => {
@@ -511,13 +514,13 @@ test("a catalog holds 256 includes", () => {
 			include: Object.fromEntries(Array.from({ length: count }, (_, i) => [`i${i}`, { broadcast: `./${i}` }])),
 		});
 	encode(checkRenditions(catalog(LIMITS.includes)));
-	expect(() => checkRenditions(catalog(LIMITS.includes + 1))).toThrow("more than 256 includes");
-	expect(() => encode(catalog(LIMITS.includes + 1))).toThrow("more than 256 includes");
+	expect(() => checkRenditions(catalog(LIMITS.includes + 1))).toThrow(TooManyIncludes);
+	expect(() => encode(catalog(LIMITS.includes + 1))).toThrow(TooManyIncludes);
 });
 
 test("encode refuses a catalog over 1 MiB of UTF-8", () => {
 	// Two bytes a character, so UTF-16 units would pass twice the limit.
 	const sized = (bytes: number) => ({ p: `${"\u00e9".repeat((bytes - 8) / 2)}` }) as Root;
 	expect(new TextEncoder().encode(JSON.stringify(encode(sized(LIMITS.bytes)))).byteLength).toBe(LIMITS.bytes);
-	expect(() => encode(sized(LIMITS.bytes + 2))).toThrow("exceeds 1048576 bytes");
+	expect(() => encode(sized(LIMITS.bytes + 2))).toThrow(TooLarge);
 });

@@ -1,4 +1,4 @@
-// A reference implementation of the estimator described in /concept/audio-jitter,
+// A reference implementation of the estimator described in doc/concept/audio-jitter/SPEC.md,
 // used only to generate the conformance corpus beside it.
 //
 // It is not normative and is not shipped in any package. The document is normative:
@@ -30,16 +30,11 @@ const FRESH_MAX = 0.1;
 /** Idle intervals folded at once, purely to bound the work. */
 const IDLE_MAX = 1024;
 
-/** The cold-start distribution, which is also what an idle receiver relaxes back to. */
-function prior(): Float64Array {
-	const out = new Float64Array(BUCKETS);
-	for (let i = 0; i < BUCKETS; i++) {
-		out[i] = 0.5 ** (i + 1);
-	}
-	return out;
-}
+/** The cold-start distribution: a fresh subscription bets on a clean path. */
+const SEED = Float64Array.from({ length: BUCKETS }, (_, i) => 7 * 0.125 ** (i + 1));
 
-const PRIOR = prior();
+/** What an idle receiver relaxes toward, deeper than SEED since a silent path has shown it can stop. */
+const PRIOR = Float64Array.from({ length: BUCKETS }, (_, i) => 0.5 ** (i + 1));
 
 /** One frame as the receiver saw it, in milliseconds. */
 interface Arrival {
@@ -99,9 +94,11 @@ export class Estimator {
 	/** Empty intervals before this one, held until it shows whether they belong to a stall. */
 	#pending = 0;
 
-	#histogram = prior();
-	/** How much of the histogram is still the prior's rather than evidence. */
+	#histogram = Float64Array.from(SEED);
+	/** How much of the histogram is still a guess, SEED or PRIOR, rather than evidence. */
 	#prior = 1;
+	/** How much of #prior is still SEED. */
+	#cold = 1;
 
 	constructor(config: Config) {
 		this.#frame = config.frame;
@@ -279,18 +276,22 @@ export class Estimator {
 
 	// Evidence decays by FORGET and the prior holds the rest, of which an observation
 	// takes up to FRESH_MAX. Once the prior is gone that is `h = f*h + (1-f)*x`. An
-	// interval that held no arrival takes nothing, so its share returns to the prior and
-	// the estimate relaxes toward cold start at the same time constant.
+	// interval that held no arrival takes nothing, so its share goes to PRIOR and the
+	// estimate relaxes toward it at the same time constant. An observation replaces SEED
+	// and PRIOR in proportion to what each holds.
 	#fold(bucket: number | undefined): void {
 		const rest = 1 - FORGET * (1 - this.#prior);
 		const fresh = bucket === undefined ? 0 : Math.min(FRESH_MAX, rest);
 		const left = rest - fresh;
-		const seed = left - FORGET * this.#prior;
+		const cold = (FORGET * this.#cold * left) / rest;
+		const seed = cold - FORGET * this.#cold;
+		const idle = left - cold - FORGET * (this.#prior - this.#cold);
 
 		for (let i = 0; i < BUCKETS; i++) {
-			this.#histogram[i] = FORGET * this.#histogram[i] + seed * PRIOR[i];
+			this.#histogram[i] = FORGET * this.#histogram[i] + seed * SEED[i] + idle * PRIOR[i];
 		}
 		if (bucket !== undefined) this.#histogram[bucket] += fresh;
 		this.#prior = left;
+		this.#cold = cold;
 	}
 }

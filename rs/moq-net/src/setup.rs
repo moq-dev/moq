@@ -14,6 +14,35 @@ use crate::{
 /// The session direction a client advertises in its SETUP (moq-lite-05+).
 pub use crate::lite::Role;
 
+/// The request target a client dialing `url` names in its SETUP, over a transport that carries no
+/// request URI of its own ([`Address::Setup`](crate::transport::Address::Setup)): the URL's path,
+/// plus `?` and the query when there is one (draft-ietf-moq-transport-22, section 9.1.2).
+///
+/// A `unix://` URL names its target in its `?path=` query, since its path is the socket file.
+/// `None` when the target is empty, which means the server's default path: a peer on published
+/// lite-05 rejects an empty value outright.
+#[cfg(feature = "async")]
+pub fn target(url: &url::Url) -> Option<String> {
+	let target = match url.scheme() {
+		// One form-encoded value, so a target with its own `?query` arrives percent-encoded.
+		"unix" => {
+			let mut target = url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned();
+			if !target.is_empty() && !target.starts_with('/') {
+				target.insert(0, '/');
+			}
+			target
+		}
+		// A trailing `?` parses as an empty query, which is not a query: appending it
+		// would spell one target two ways.
+		_ => match url.query().filter(|query| !query.is_empty()) {
+			Some(query) => format!("{}?{}", url.path(), query),
+			None => url.path().to_owned(),
+		},
+	};
+
+	(!target.is_empty()).then(|| lite::encode_target(target))
+}
+
 // SETUP only carries negotiation parameters. Bound it independently of control messages.
 pub(crate) const MAX_SETUP_SIZE: usize = u16::MAX as usize;
 
@@ -39,11 +68,11 @@ pub(crate) fn decode_implementation(bytes: Option<&[u8]>) -> Result<Option<Strin
 /// `None` until then. The protocol holds a clone for the life of its driver, so a
 /// dropped driver closes the channel; `Session::peer_implementation` also watches the
 /// session's end, for a finished driver the caller keeps.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 #[derive(Clone, Default)]
 pub(crate) struct PeerImplementation(kio::Producer<Option<Option<String>>>);
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl PeerImplementation {
 	/// A slot for a SETUP read before the session started, or a version that carries none.
 	pub fn known(value: Option<String>) -> Self {
@@ -64,7 +93,7 @@ impl PeerImplementation {
 	}
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 /// Our Implementation value to send, or `None` when the caller configured it empty.
 pub(crate) fn implementation(value: &str) -> Option<String> {
 	(!value.is_empty()).then(|| value.to_owned())
@@ -216,7 +245,7 @@ impl std::fmt::Debug for Client {
 
 impl Client {
 	/// The moq-lite version a server answers with: the first one offered that `supported` holds.
-	#[cfg_attr(not(any(test, feature = "async")), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(test, feature = "async")), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn select(&self, supported: &crate::Versions) -> Result<lite::Version, crate::Error> {
 		let version = self
 			.versions
@@ -346,3 +375,6 @@ impl<'a> Decode<'a, Version> for Server {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

@@ -1,7 +1,6 @@
-//! [`relay::Router`], the multicast epic's rule as it ships, on the bake-off's network.
+//! [`relay::Router`] on a simulated network.
 //!
-//! [`RelaySim`] wires one router per relay through [`MultiSim`]'s ordered, holdable
-//! queues, so the bake-off's [`Lab`] measures it beside the prototype. The interest
+//! [`RelaySim`] wires one router per relay through ordered, holdable queues. The interest
 //! exchange that opens a session (ANNOUNCE_REQUEST, its marker, and SYNCED) crosses at
 //! once and counts only in [`RelaySim::mesh`]. Everything after it waits its turn.
 //! Each round of deliveries takes [`HOP`] on a mocked clock, which
@@ -17,8 +16,8 @@ use crate::route::node::Attr;
 use crate::route::prefix::within;
 use crate::route::relay::{self, Claim, Msg, Next, NodeName, Port, Role};
 
-use super::bakeoff::{Failure, Row, carries, fail, fail_only, shapes};
-use super::compare::{Arm, Chan, Faults, Held, Lab, Mesh, Net, Sent, churn, run, tally};
+use super::failures::{Failure, carries, fail_only, shapes};
+use super::lab::{Lab, Mesh, churn, run};
 use super::multi::{self, Seen, Tie};
 use super::*;
 
@@ -93,8 +92,7 @@ pub(super) struct RelaySim {
 	histories: BTreeMap<NodeName, Vec<relay::Claims<Id, Attr>>>,
 	/// Whether each router rebuilds its indexes after every input to compare.
 	checked: bool,
-	/// Every router sends what it has after each change to the network, as the bake-off
-	/// runs it; the search flushes each router as a step of its own instead.
+	/// Every router sends what it has after each change to the network; the search flushes each router as a step of its own instead.
 	pub auto: bool,
 }
 
@@ -720,115 +718,14 @@ impl RelaySim {
 	}
 }
 
-impl Net for RelaySim {
-	fn client(&mut self, node: Node) {
-		RelaySim::client(self, node);
-	}
-
-	fn link(&mut self, a: Node, b: Node, cost: Metric, tie: Tie) {
-		RelaySim::link(self, a, b, cost, tie);
-	}
-
-	fn goaway(&mut self, node: Node) {
-		RelaySim::goaway(self, node);
-	}
-
-	fn open(&mut self, a: Node, b: Node) {
-		RelaySim::open(self, a, b);
-	}
-
-	fn close(&mut self, a: Node, b: Node) {
-		RelaySim::close(self, a, b);
-	}
-
-	fn mute(&mut self, node: Node, peer: Node) {
-		self.hold(node, peer);
-		self.hold(peer, node);
-	}
-
-	fn sever(&mut self, node: Node, peer: Node) {
-		RelaySim::sever(self, node, peer);
-	}
-
-	fn reset(&mut self, node: Node) {
-		RelaySim::reset(self, node);
-	}
-
-	fn publish(&mut self, node: Node, id: Id) {
-		RelaySim::publish(self, node, id);
-	}
-
-	fn claim(&mut self, node: Node, claim: &str, live: bool) {
-		RelaySim::claim(self, node, claim, live);
-	}
-
-	fn ready(&self) -> Vec<(Chan, usize)> {
-		RelaySim::ready(self)
-	}
-
-	fn step(&mut self, (from, to): Chan) {
-		self.deliver(from, to);
-	}
-
-	fn tick(&mut self) -> bool {
-		RelaySim::tick(self)
-	}
-
-	fn chase(&self, from: Node, id: Id) -> Option<(Vec<Node>, bool)> {
-		RelaySim::chase(self, from, id, &p(&Mesh::claim(0)))
-	}
-
-	fn showing(&self, node: Node, id: Id, claim: &str) -> Option<bool> {
-		let shown = self.router(node)?.shown().get(&(id, p(claim)))?;
-		Some(shown.available)
-	}
-
-	fn sent(&self) -> Sent {
-		let (offline, unavailable, starts) = tally(self.events.iter().map(|event| event.kind));
-		Sent {
-			msgs: self.stats.route_msgs,
-			items: self.stats.route_items,
-			claims: self.stats.claim_items,
-			offline,
-			unavailable,
-			starts,
-		}
-	}
-
-	fn held(&self) -> Held {
-		let kept = self.kept();
-		Held {
-			routes: kept.used,
-			offers: kept.routes,
-			claims: kept.items + kept.heard + kept.told,
-			pending: kept.pending,
-		}
-	}
-
-	fn floors(&self, nodes: &[Node]) -> usize {
-		(nodes.iter())
-			.filter_map(|&node| self.router(node))
-			.map(|router| router.kept().closed)
-			.sum()
-	}
-
-	fn faults(&self) -> Faults {
-		Faults {
-			false_ends: multi::false_ends(&self.events),
-			revivals: multi::revivals(&self.events),
-		}
-	}
-}
-
-/// It carries every change of the path rule's comparison, and is right whenever it
-/// settles.
+/// It carries every change of [`run`], and is right whenever it settles.
 #[test]
 fn the_router_converges_on_every_shape() {
 	let mut rng = XorShift(0x6d6f_7100);
 	let mut meshes = vec![Mesh::ring(6), Mesh::clique(6, 1), Mesh::clique(4, 3)];
 	meshes.extend((0..8).map(|_| Mesh::sparse(6, &mut rng)));
 	for mesh in &meshes {
-		run(Arm::RELAY, mesh);
+		run(mesh);
 	}
 }
 
@@ -836,25 +733,25 @@ fn the_router_converges_on_every_shape() {
 #[test]
 fn the_router_settles_after_churn() {
 	for two_homes in [false, true] {
-		churn(Arm::RELAY, 0..60, two_homes);
+		churn(0..60, two_homes);
 	}
 }
 
-/// Every failure on every shape of the bake-off: it settles, every relay with a path
+/// Every failure on every shape: it settles, every relay with a path
 /// routes to its publisher, no reader sees an end the publisher never made or a life it
 /// had seen end, nothing waits on another node once it settles, and a failure that brings
 /// nothing back never shows a reader a claim start again (the gate's only check that the
 /// debounce outlasts a failure).
 #[test]
 fn the_router_carries_every_failure_on_every_shape() {
-	carries(Arm::RELAY, 9);
+	carries(9);
 }
 
 /// The same at the quest's largest size, where the debounce still outlasts every failure.
 #[test]
 #[ignore = "a sweep; run nightly by just test route-sweep"]
 fn sweep_the_router_carries_every_failure_at_32_relays() {
-	carries(Arm::RELAY, 32);
+	carries(32);
 }
 
 /// The readers' debounce, a hop for each node a route may cross, outlasts the hunting a
@@ -863,124 +760,13 @@ fn sweep_the_router_carries_every_failure_at_32_relays() {
 /// and takes the claim back on most failures, and on every relay when a publisher moves.
 #[test]
 fn the_debounce_outlasts_a_failure() {
-	let undebounced = Arm::Relay(Duration::ZERO);
 	let restarted = shapes(9, 2).iter().any(|shape| {
-		(fail_only(undebounced, &shape.mesh, false, Some(&[Failure::Move])).iter())
-			.any(|(_, row)| row.cost.sent.starts > 0)
+		(fail_only(Duration::ZERO, &shape.mesh, Some(&[Failure::Move])).iter()).any(|(_, row)| row.cost.sent.starts > 0)
 	});
 	assert!(
 		restarted,
 		"without a debounce, no move showed a reader a claim start again"
 	);
-}
-
-/// What one failure's row says, by field.
-fn routing(row: &Row) -> Vec<(&'static str, String)> {
-	let cost = &row.cost;
-	vec![
-		("route_msgs", format!("{}", cost.sent.msgs)),
-		("claim_items", format!("{}", cost.sent.claims)),
-		("settle_rounds", format!("{}", cost.rounds)),
-		("starts", format!("{}", cost.sent.starts)),
-		("offline", format!("{}", cost.sent.offline)),
-		("fed_rounds", format!("{}", cost.right)),
-		("stale", format!("{}", cost.stale)),
-		("dark", format!("{}", cost.dark)),
-		("loops", format!("{}", cost.loops)),
-		("settled", format!("{}", cost.settled)),
-		("faults", format!("{:?}", row.faults)),
-		("pending", format!("{}", row.pending)),
-		("hops", format!("{}", row.hops)),
-		("right", format!("{:?}", row.right)),
-		("answers", format!("{:?}", row.answers)),
-	]
-}
-
-/// The fields of two rows that differ, each named and shown as the prototype's and this
-/// router's.
-fn differ(kept: &Row, relay: &Row) -> Vec<(&'static str, String)> {
-	(routing(kept).into_iter().zip(routing(relay)))
-		.filter(|((_, a), (_, b))| a != b)
-		.map(|((field, a), (_, b))| match field {
-			"answers" => (field, "answers".to_string()),
-			_ => (field, format!("{field} {a}->{b}")),
-		})
-		.collect()
-}
-
-/// Where the router tells a scoped neighbour a claim unavailable that the prototype
-/// withdraws, by failure and shape.
-const UNAVAILABLE: [(&str, &str); 5] = [
-	("home_dies", "two_meshes_one_grant"),
-	("home_dies", "two_meshes_two_grants"),
-	("home_dies", "three_meshes_chain"),
-	("hub_dies_slowly", "three_meshes_chain"),
-	("home_dies", "three_meshes_ring"),
-];
-
-/// The production router, its readers letting go at once as the prototype's do, gives
-/// the prototype's answers on every shape and failure of the bake-off at the same cost:
-/// the same next hops for every request once it settles, the same route messages, the
-/// same rounds, and the same reader events.
-///
-/// It sends fewer claims in one case. A relay that loses every route to a forwarding node
-/// and then hears a lagging neighbour's copy of its claims within one burst passes them
-/// on in the prototype, at a floor its neighbours already hold, on routes it withdraws
-/// in the same burst (`home_dies` on `tiers`); this router withdraws those routes first.
-///
-/// It differs in more, by design (`UNAVAILABLE`). While a claim is known but no route
-/// reaches it, the router tells a scoped neighbour what its reader shows, the claim
-/// unavailable, where the prototype withdraws it. A relay that loses its last route to
-/// the publisher's home before it hears the home's claims withdrawn therefore tells the
-/// next mesh the claim unavailable and then lost, and the adopter there passes on both.
-/// That costs more claims, and on the two-mesh shapes one more round, and fewer far
-/// readers let go and start the claim again. On the ring of grants, both rules route the
-/// two ends of one grant to each other for a moment, each on the copy of the claim that
-/// came the other way round (`home_dies`); the adopter's unavailable is one more message
-/// delivered while that lasts, and it clears in the same round.
-///
-/// And where a claim moves to another node, the router forwards the new node's route
-/// before the old node's withdrawal at every hop, so some readers never see it offline
-/// and never start it again: fewer of each, by as many.
-///
-/// And a request follows a claim only through a neighbour whose copy of the claimant's
-/// claims holds it, where the prototype follows the route alone. While links flap, a
-/// neighbour's route can arrive before its copy of the claims, and a request through it
-/// would come back: fewer loops.
-#[test]
-fn the_router_gives_the_prototypes_answers() {
-	let mut out = Vec::new();
-	for shape in shapes(9, 2) {
-		let kept = fail(Arm::KEPT, &shape.mesh, false);
-		let relay = fail(Arm::Relay(Duration::ZERO), &shape.mesh, false);
-		assert_eq!(kept.len(), relay.len(), "{}", shape.name);
-		for ((failure, kept), (_, relay)) in kept.iter().zip(&relay) {
-			let (a, b) = (&kept.cost, &relay.cost);
-			let unavailable = UNAVAILABLE.contains(&(failure.as_str(), shape.name));
-			// Each reader that never saw the claim go offline also never started it again.
-			let kept_up = b.sent.starts < a.sent.starts
-				&& a.sent.starts - b.sent.starts == a.sent.offline.saturating_sub(b.sent.offline);
-			let excused = |field: &str| match field {
-				"starts" | "offline" if kept_up => true,
-				"claim_items" if a.sent.claims > b.sent.claims => true,
-				"claim_items" => unavailable,
-				"settle_rounds" => unavailable && b.rounds == a.rounds + 1,
-				"starts" => unavailable && b.sent.starts < a.sent.starts,
-				"offline" => unavailable && b.sent.offline < a.sent.offline,
-				"loops" if b.loops < a.loops => true,
-				"loops" => unavailable && shape.name == "three_meshes_ring" && b.loops == a.loops + 1,
-				_ => false,
-			};
-			let fields: Vec<String> = (differ(kept, relay).into_iter())
-				.filter(|(field, _)| !excused(field))
-				.map(|(_, shown)| shown)
-				.collect();
-			if !fields.is_empty() {
-				out.push(format!("{} on {}: {}", failure.as_str(), shape.name, fields.join(", ")));
-			}
-		}
-	}
-	assert!(out.is_empty(), "{}", out.join("\n"));
 }
 
 /// Deliver and flush round by round, the clock advancing a hop each, until nothing is in
@@ -1088,7 +874,7 @@ fn a_scoped_neighbour_draining_drains_its_claims() {
 
 /// A routing neighbour gone stale drains every route through it, at the relays past it
 /// too, so a request two hops away moves to the path around it; heard again, it takes
-/// the route back, as nothing named it draining to the mesh.
+/// the route back.
 #[test]
 fn a_stale_neighbour_drains_its_routes_until_heard() {
 	// A publisher on 0; 3 reaches it through 1, or dearer through 2, and 4 through 3.
@@ -1288,7 +1074,7 @@ fn a_viewer_is_told_what_the_relay_reads() {
 		assert_eq!(kinds(said(&sim, to, 0)), [Said::Live], "{to} before");
 	}
 
-	// The move the bake-off's `Failure::Move` makes.
+	// The move `Failure::Move` makes.
 	let (told, events) = (sim.told.len(), sim.events.len());
 	sim.close(PUBLISHER, HOME);
 	sim.link(PUBLISHER, NEXT, 1, Tie::Peer);
@@ -1561,7 +1347,7 @@ fn a_relay_that_leaves_for_good_takes_its_floors() {
 	assert!(late.iter().all(|sum| sum <= most), "{sums:?}");
 }
 
-/// What the floors cost on the bake-off's shapes as half the relays restart, one at a
+/// What the floors cost on the failures' shapes as half the relays restart, one at a
 /// time and over and over, each under a new Relay ID: the floor entries a relay of the
 /// other half, which never restarts, holds on average after each round of restarts. A
 /// restart clears a relay's own table, so a restarted relay's says nothing about growth.
@@ -1576,9 +1362,8 @@ fn benchmark_relay_floor_growth() {
 			// among them, stay.
 			let replaced: Vec<Node> = (1..mesh.relays).step_by(2).collect();
 			let lasting: Vec<Node> = (0..mesh.relays).step_by(2).collect();
-			let mut sim = RelaySim::new(mesh.relays + mesh.homes.len(), relay::debounce(HOP));
-			sim.unchecked();
-			let mut lab = Lab::with(Box::new(sim), mesh);
+			let mut lab = Lab::new(mesh);
+			lab.net.unchecked();
 			let mut count = 0;
 			for _ in 0..4 {
 				for &relay in &replaced {
@@ -1588,7 +1373,10 @@ fn benchmark_relay_floor_growth() {
 					lab.settle();
 					count += 1;
 				}
-				let held = lab.net.floors(&lasting);
+				let held: usize = (lasting.iter())
+					.filter_map(|&node| lab.net.router(node))
+					.map(|router| router.kept().closed)
+					.sum();
 				println!(
 					"{},{},{},{count},{:.1}",
 					shape.name,

@@ -1,0 +1,9 @@
+# Interval timers left in library code: `<file> <count> <why it stays>`, which
+# sh/rs/interval.py holds to these counts. Libraries learn of state changes through MoQ, not by
+# polling; a timer stays only for work that is periodic by nature, or as an exception its own
+# row justifies and a reviewer accepts. Remove one and lower its count.
+# `python3 sh/rs/interval.py --write` rewrites the counts, keeping reasons.
+rs/moq-audio/src/playout.rs 2 folds what a long read counted into the playout report on its interval: periodic output, not a state poll
+rs/moq-relay/src/cluster/sources.rs 1 polls the operator's HTTP connect API for the peer list, which MoQ does not carry
+rs/moq-stats/src/produce.rs 1 publishes a stats snapshot each interval: periodic output, not a state poll
+rs/qmux/src/transport/websocket.rs 1 WebSocket keepalive pings, periodic by protocol

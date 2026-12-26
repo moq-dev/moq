@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_auth::{Grant, Prefixes, Role, lease};
 use moq_net::{Path, origin, track};
 use moq_relay::{Config, Relay, activity, auth::Admissions};
@@ -77,6 +77,10 @@ impl Client {
 		}
 	}
 
+	fn row<'a>(&self, snapshot: &'a activity::Snapshot) -> &'a activity::Connection {
+		snapshot.connections.iter().find(|row| row.id == self.id).unwrap()
+	}
+
 	async fn listen(&self, path: &str) -> track::Subscriber {
 		let broadcast = self
 			.origin
@@ -104,7 +108,7 @@ fn reading(snapshot: &activity::Snapshot, id: activity::Id, path: &str) -> bool 
 	snapshot
 		.connections
 		.iter()
-		.any(|row| row.id == id && row.subscriptions == [Path::new(path).unwrap()])
+		.any(|row| row.id == id && matches!(row.streams.as_slice(), [stream] if stream.path.as_str() == path))
 }
 
 #[tokio::test]
@@ -128,6 +132,8 @@ async fn scenario(metered: bool) {
 	let mut config = Config::default();
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.generate = vec!["localhost".into()];
+	// On this test's one thread, so a stats sample polled once is still unanswered.
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
 	config.stats.mode = metered.then_some(moq_relay::stats::Mode::Full);
 	config.stats.registry = config.stats.registry.with_tracks(true);
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
@@ -150,7 +156,7 @@ async fn scenario(metered: bool) {
 		before
 			.connections
 			.iter()
-			.all(|c| c.subscriptions.is_empty() && before.publications(c.id).count() == 0)
+			.all(|c| c.streams.is_empty() && before.publications(c.id).count() == 0)
 	);
 
 	let (first, audio) = a.publish("one", 0);
@@ -186,12 +192,11 @@ async fn scenario(metered: bool) {
 	let mut packets = remote.datagrams("packets").unwrap();
 	packets.set_priority(3);
 	packets.info().await.unwrap();
-	until(&mut handle, |s| reading(s, x.id, "room/one")).await;
+	let packets_snapshot = until(&mut handle, |s| reading(s, x.id, "room/one")).await;
+	let reader = x.row(&packets_snapshot);
+	assert_eq!(reader.streams[0].incarnation.as_ref(), Some(&original.incarnation));
 	drop((packets, remote));
-	until(&mut handle, |s| {
-		s.connections.iter().all(|c| c.subscriptions.is_empty())
-	})
-	.await;
+	until(&mut handle, |s| s.connections.iter().all(|c| c.streams.is_empty())).await;
 
 	let (one, two) = tokio::join!(x.listen("one"), y.listen("two"));
 	until(&mut handle, |s| {
@@ -202,6 +207,9 @@ async fn scenario(metered: bool) {
 	assert!(sample.bytes_sent.unwrap() > 0);
 	assert!(handle.stats(x.id).await.unwrap().at > sample.at);
 
+	let scoped = handle.snapshot_prefix(&path);
+	assert!(reading(&scoped, y.id, "room/two"));
+	assert_eq!(scoped.routes, std::slice::from_ref(original));
 	let (swapped_x, swapped_y) = tokio::join!(x.listen("two"), y.listen("one"));
 	drop((one, two));
 	until(&mut handle, |s| {
@@ -220,7 +228,13 @@ async fn scenario(metered: bool) {
 	})
 	.await;
 
-	let (standby, _spare) = b.publish("one", 100);
+	let scoped = handle.snapshot_prefix(&path);
+	let narrowed = x.row(&scoped);
+	assert!(!narrowed.grant.subscribe.matches("one"));
+	assert!(narrowed.grant.subscribe.matches("two"));
+	assert!(reading(&scoped, x.id, "room/two"));
+
+	let (standby, spare_audio) = b.publish("one", 100);
 	until(&mut handle, |s| s.publications(b.id).count() == 2).await;
 	let candidates = handle.routes(&path);
 	assert_eq!(candidates.selected.as_ref(), Some(original));
@@ -231,12 +245,44 @@ async fn scenario(metered: bool) {
 	assert_eq!(spare.identity, standby.identity());
 	assert_ne!(spare.incarnation, original.incarnation);
 	assert_ne!(spare.id, original.id);
+	// Reprice without withdrawing. The old reader stays on the original stream.
+	let mut follow = y.origin.consume().follow("one", None).unwrap();
+	assert_eq!(
+		follow.available().await.unwrap().unwrap().info().identity.as_ref(),
+		Some(&original.identity)
+	);
+	first.set_cost(200).unwrap();
+	let winner = follow.available().await.unwrap().unwrap();
+	assert_eq!(winner.info().identity.as_ref(), Some(&spare.identity));
+	assert_eq!(handle.routes(&path).selected.as_ref(), Some(spare));
+	let scoped = handle.snapshot_prefix(&path);
+	let held = &y.row(&scoped).streams;
+	assert_eq!(held.len(), 1);
+	assert_eq!(held[0].incarnation.as_ref(), Some(&original.incarnation));
+	assert!(spare_audio.subscription().is_none());
+
+	let fresh = winner.track("audio").unwrap().subscribe(None).await.unwrap();
+	let both = until(&mut handle, |s| y.row(s).streams.len() == 2).await;
+	let active = &y.row(&both).streams;
+	assert!(active.contains(&held[0]));
+	assert!(
+		active
+			.iter()
+			.any(|stream| stream.path == path && stream.incarnation.as_ref() == Some(&spare.incarnation))
+	);
+	#[expect(deprecated, reason = "the legacy view deduplicates paths across incarnations")]
+	let paths = &y.row(&both).subscriptions;
+	assert_eq!(paths, std::slice::from_ref(&path));
+	drop(fresh);
+	until(&mut handle, |s| &y.row(s).streams == held).await;
+	drop((follow, winner));
 	first.withdraw();
 	let replaced = until(&mut handle, |s| {
 		s.publications(a.id).count() == 0 && s.publications(b.id).any(|r| r.id == spare.id)
 	})
 	.await;
 	assert_eq!(replaced.connections.len(), 4);
+	assert_eq!(handle.snapshot_prefix(&path).routes, std::slice::from_ref(spare));
 	assert_eq!(handle.routes(&path).selected.as_ref(), Some(spare));
 
 	let peer = Client::connect(
@@ -261,10 +307,17 @@ async fn scenario(metered: bool) {
 	// Park one sample, then let the connection disappear before polling it again.
 	let observer = handle.clone();
 	let mut pending = std::pin::pin!(observer.stats(x.id));
-	assert!(futures::poll!(&mut pending).is_pending());
+	assert!(futures_util::poll!(&mut pending).is_pending());
 	x.connection.close().await.unwrap();
 	until(&mut handle, |s| s.connections.iter().all(|c| c.id != x.id)).await;
 	assert!(pending.await.is_none());
+	assert!(
+		handle
+			.snapshot_prefix(&path)
+			.connections
+			.iter()
+			.all(|row| row.id != x.id)
+	);
 	assert!(handle.stats(x.id).await.is_none());
 	let new = Client::connect(&url, &mut admissions, &mut handle, Role::Subscriber, None).await;
 	assert_ne!(x.id, new.id);

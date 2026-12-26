@@ -10,18 +10,18 @@ use std::{
 #[cfg(test)]
 mod test;
 
-#[derive(clap::Args)]
+#[derive(usage_rs::Args)]
 pub(crate) struct Reservation {
-	root: PathBuf,
-	owner: u32,
-	run: PathBuf,
-	count: usize,
-	#[arg(long, default_value="4500",value_parser=clap::value_parser!(u16).range(1024..))]
-	base: u16,
-	#[arg(long)]
-	cursor: Option<u16>,
-	#[arg(long,value_parser=clap::value_parser!(u16).range(1024..))]
-	wanted: Option<u16>,
+	pub(crate) root: PathBuf,
+	pub(crate) owner: u32,
+	pub(crate) run: PathBuf,
+	pub(crate) count: usize,
+	#[usage(long, default = "4500")]
+	pub(crate) base: u16,
+	#[usage(long)]
+	pub(crate) cursor: Option<u16>,
+	#[usage(long)]
+	pub(crate) wanted: Option<u16>,
 }
 
 // Use the same identity as worktrees still running the shell allocator.
@@ -88,6 +88,14 @@ fn available(port: u16) -> bool {
 }
 
 impl Reservation {
+	fn validate(&self) -> Result<()> {
+		ensure!(self.base >= 1024, "base must be at least 1024");
+		if let Some(wanted) = self.wanted {
+			ensure!(wanted >= 1024, "wanted must be at least 1024");
+		}
+		Ok(())
+	}
+
 	fn candidates(&self) -> impl Iterator<Item = u16> {
 		let base = self.wanted.unwrap_or(self.base);
 		let last = self.wanted.unwrap_or_else(|| base.saturating_add(8191));
@@ -159,6 +167,7 @@ impl Reservation {
 	}
 
 	pub(crate) fn run(self) -> Result<()> {
+		self.validate()?;
 		for port in self.reserve(|_| {}, available)? {
 			println!("{port}");
 		}

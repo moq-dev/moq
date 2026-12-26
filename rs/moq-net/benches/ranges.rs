@@ -21,6 +21,10 @@
 //!   one time end past the live edge whose cap moves twice per group, as in `ranges_time_cap`.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench ranges`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::hint::black_box;
 use std::task::Poll;

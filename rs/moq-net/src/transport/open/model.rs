@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::{priority, track};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Config {
@@ -204,17 +204,17 @@ impl<const S: usize, const G: usize> World<S, G> {
 		let groups = &self.subs[s].groups;
 		let held = (0..G).filter(|&j| groups[j] == Group::Serving).map(|j| self.rank(s, j));
 		let admit = self.subs[s].cursor.admit(
-			waiting.map(|k| self.rank(s, k)),
+			waiting.map(|k| (k as u64, self.rank(s, k))),
 			held,
 			self.gave || self.config == Config::Mixed,
 		);
 		let next = match admit {
 			Admit::All | Admit::Best => pick,
 			Admit::None => None,
-			Admit::Above(rank) => (0..G)
+			Admit::Above(above) => (0..G)
 				.filter(|&j| groups[j] == Group::Cached)
 				.max_by_key(|&j| self.rank(s, j))
-				.filter(|&j| self.rank(s, j) > rank),
+				.filter(|&j| self.rank(s, j) > self.rank(s, above as usize)),
 		};
 		let Some(k) = next else {
 			self.subs[s].cursor.take_rerank();
@@ -425,7 +425,7 @@ impl<const S: usize, const G: usize> Fair for World<S, G> {
 
 fn check<const S: usize, const G: usize>(config: Config, tlc: usize) {
 	// live performs the exhaustive safety BFS and checks fair cycles on the same graph.
-	let stats = kla::checker(World::<S, G>::new(config))
+	let stats = klaw::checker(World::<S, G>::new(config))
 		.exact()
 		.live(&[Property::settles("Quiet", |w: &World<S, G>| !w.enabled())])
 		.unwrap();
@@ -463,7 +463,7 @@ fn send_credit_mixed() {
 fn witnesses() {
 	type Credit = World<2, 3>;
 	let reaches =
-		|config, goal: fn(&Credit, bool) -> bool| kla::checker(Credit::new(config)).find(goal).unwrap().is_some();
+		|config, goal: fn(&Credit, bool) -> bool| klaw::checker(Credit::new(config)).find(goal).unwrap().is_some();
 	assert!(
 		reaches(Config::Priority, |w, _| w
 			.subs

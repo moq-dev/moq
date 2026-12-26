@@ -4,6 +4,7 @@ import worker, { prefersMarkdown } from "../worker";
 
 const files = new Map([
 	["/concept.md", "# Concepts"],
+	["/concept/standard.md", "# Standards"],
 	["/setup/install.md", "# Install"],
 	["/concept/index.html", "<h1>Concepts</h1>"],
 	["/setup/install.html", "<h1>Install</h1>"],
@@ -103,6 +104,29 @@ test("a moved page redirects whatever the Accept", async () => {
 	const { response } = await get("/setup/linux", "text/markdown");
 	expect(response.status).toBe(301);
 	expect(response.headers.get("Location")).toBe("https://doc.moq.dev/setup/install");
+});
+
+test("a moved page's .md URL redirects to the new page's .md", async () => {
+	for (const [from, to] of [
+		["/setup/linux.md", "/setup/install.md"],
+		["/concept/layer/moq-lite.md", "/concept/moq-lite.md"],
+		["/concept/layer.md", "/concept.md"],
+		["/concept/standard/msf.md", "/concept/standard.md"],
+		["/lib/rs/crate/libmoq.md", "/lib/c.md"],
+		["/lib/rs/crate/moq-tokio.md", "/lib/rs.md"],
+		["/lib/js/@moq/boy.md", "/bin/demo.md"],
+		["/lib/rs/crate/hang.md", "/lib/rs/hang.md"],
+	]) {
+		const { response } = await get(from);
+		expect(response.status).toBe(301);
+		expect(response.headers.get("Location")).toBe(`https://doc.moq.dev${to}`);
+	}
+});
+
+test("a collapsed directory's .md URL is current, so it does not redirect", async () => {
+	const { response, text } = await get("/concept/standard.md");
+	expect(response.status).toBe(200);
+	expect(text).toBe("# Standards");
 });
 
 test("only successful HTML pages advertise agent resources and available Markdown", async () => {

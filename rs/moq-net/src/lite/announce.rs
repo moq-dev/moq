@@ -1,5 +1,3 @@
-use num_enum::{IntoPrimitive, TryFromPrimitive};
-
 use crate::{
 	Hop, Hops, Identity, Path,
 	coding::*,
@@ -114,7 +112,7 @@ pub enum AnnounceBroadcast {
 	/// DEAD (lite-07+): the session `hop` names closed, at the node `far` at its other
 	/// end, which ends every route the sender offered through it.
 	Dead { hop: RouteHop, far: NodeName },
-	/// DRAIN (lite-07+): `node` sent GOAWAY, so every route through it ranks below every available one.
+	/// DRAIN (lite-07+): `node` sent GOAWAY. Legacy: checked and ignored, never sent.
 	Drain { node: NodeName },
 	/// ANNOUNCE_FLOOR (lite-07+): closes the batch of claim messages since the last
 	/// one, which change the claims of the node the route with this id leads to, and
@@ -124,7 +122,7 @@ pub enum AnnounceBroadcast {
 
 /// Route flag: a marked link is on the path, so it is never sent over another.
 const MARKED: u8 = 0x1;
-/// Route and claim flag: a node on the way sent GOAWAY.
+/// Route and claim flag: the way crosses a draining session.
 const DRAINING: u8 = 0x2;
 /// Claim flag: no route reaches the claim from the node that told it.
 const UNAVAILABLE: u8 = 0x1;
@@ -824,7 +822,7 @@ impl<'a> Message<'a> for AnnounceRequest {
 }
 
 /// Send by the publisher, used to determine the message that follows.
-#[derive(Clone, Copy, Debug, IntoPrimitive, TryFromPrimitive)]
+#[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 enum AnnounceStatus {
 	Ended = 0,
@@ -835,11 +833,23 @@ enum AnnounceStatus {
 	Update = 2,
 }
 
+impl TryFrom<u8> for AnnounceStatus {
+	type Error = DecodeError;
+
+	fn try_from(value: u8) -> Result<Self, Self::Error> {
+		Ok(match value {
+			0 => Self::Ended,
+			1 => Self::Active,
+			2 => Self::Update,
+			_ => return Err(DecodeError::InvalidValue),
+		})
+	}
+}
+
 impl<'a> Decode<'a, Version> for AnnounceStatus {
 	fn decode(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
 		r.control = Some(crate::stats::Message::Announce);
-		let status = r.u8()?;
-		status.try_into().map_err(|_| DecodeError::InvalidValue)
+		r.u8()?.try_into()
 	}
 }
 

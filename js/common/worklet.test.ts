@@ -58,6 +58,8 @@ test(
 			rmSync(dir, { recursive: true, force: true });
 		}
 
+		// Windows has no pgrep.
+		if (process.platform === "win32") return;
 		const children = spawnSync("pgrep", ["-l", "-P", String(process.pid)], { encoding: "utf8" });
 		expect(children.stdout).toBe("");
 		expect(children.status).toBe(1);
@@ -76,7 +78,7 @@ test(
 			root: dir,
 			base: "/app/",
 			plugins: [worklet()],
-			server: { port: 0, ws: false },
+			server: { host: "127.0.0.1", port: 0, ws: false },
 		});
 		try {
 			// The space makes the browser request a percent-encoded path.

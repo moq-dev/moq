@@ -63,7 +63,7 @@ fn use_value_round_trips_on_every_draft() {
 	}
 }
 
-/// The same bytes `js/net/src/ietf/token.test.ts` asserts, so the two agree on the wire.
+/// The same bytes `js/net/src/ietf/ietf.test.ts` asserts, so the two agree on the wire.
 #[test]
 fn the_encoding_matches_the_cross_language_vector() {
 	let token = Token {

@@ -1,11 +1,12 @@
-import { Duration } from "@moq/clock";
+import { Duration, type Wall } from "@moq/clock";
 import type { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Rewind } from "./archive.ts";
 import * as Audio from "./audio/index.ts";
-import { Broadcast, type CatalogFormat } from "./broadcast.ts";
+import type { Broadcast, CatalogFormat } from "./broadcast.ts";
 import { collect } from "./feedback.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
 import { type Delay, type Mode, STRETCH, Sync } from "./sync.ts";
@@ -31,6 +32,11 @@ export type PlayerInput = {
 	paused: Getter<boolean>;
 	/** Start at the live edge (default) or the oldest retained media on timed tracks. */
 	mode?: Getter<Mode>;
+	/**
+	 * Path of a broadcast holding this one's history past the live broadcast's max age, relative to the
+	 * origin. DVR playback reads it for the times the live broadcast's cache let go of.
+	 */
+	archive?: Getter<Moq.Path.Valid | undefined>;
 	/** Playback distance from the live edge. */
 	delay: Getter<Delay>;
 	/** Future-dated media held beyond the live edge. */
@@ -106,6 +112,8 @@ export type PlayerOutput = {
 	 * estimate.
 	 */
 	grant: Getter<number | undefined>;
+	/** The broadcast being played: {@link Player.broadcast}, or the archive once DVR playback reads it. */
+	broadcast?: Getter<Broadcast>;
 };
 
 /** Owns the broadcast, synchronized media pipelines, and their download policy. */
@@ -114,7 +122,10 @@ export class Player {
 	readonly in: Readonlys<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & {
 		readonly [K in "video" | "audio" | "text" | "viewer"]: Readonlys<PlayerInput[K]>;
 	};
-	/** Broadcast subscription and effective catalog. */
+	/**
+	 * The live broadcast's subscription and effective catalog. Playback may read the archive instead;
+	 * see `out.broadcast`.
+	 */
 	readonly broadcast: Broadcast;
 	/** Shared audio, video, and caption clock. */
 	readonly sync: Sync;
@@ -139,10 +150,15 @@ export class Player {
 	#captionsEnabled = new Signal(false);
 	#tail = new Signal(false);
 	#starved = new Signal(false);
+	// Whether media being played reached its end and none of it is left, unlike a tail that is only paused
+	// by hiding or muting.
+	#ended = new Signal(false);
+	#rewind: Rewind;
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
 		const mode = getter<Mode>(props.mode ?? "live");
+		const archive = getter<Moq.Path.Valid | undefined>(props.archive);
 		this.in = {
 			origin: getter(props.origin),
 			name: getter(props.name ?? Path.empty()),
@@ -152,6 +168,7 @@ export class Player {
 			catalog: getter(props.catalog),
 			paused: getter(props.paused ?? false),
 			mode,
+			archive,
 			delay: getter(props.delay ?? "auto"),
 			lookahead: getter(props.lookahead ?? Duration.ZERO),
 			stretch: getter(props.stretch ?? STRETCH),
@@ -181,21 +198,27 @@ export class Player {
 		this.sync = new Sync({ mode, delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
 		this.#signals.cleanup(() => this.sync.close());
 
-		this.broadcast = new Broadcast({
+		this.#rewind = new Rewind({
 			...this.in,
+			mode,
+			archive,
 			tail: this.#tail,
 			sync: this.sync,
 			starved: this.#starved,
+			media: { video: this.#videoEnabled, audio: this.#audioEnabled },
+			ended: this.#ended,
 		});
-		this.#signals.cleanup(() => this.broadcast.close());
+		this.#signals.cleanup(() => this.#rewind.close());
+		this.broadcast = this.#rewind.live;
+		const playing = this.#rewind.playing;
 
 		const videoSource = new Video.Source({
-			broadcast: this.broadcast,
+			broadcast: playing,
 			target: this.in.video.target,
 			rate: this.#videoRate,
 		});
 		const audioSource = new Audio.Source({
-			broadcast: this.broadcast,
+			broadcast: playing,
 			target: this.in.audio.target,
 		});
 		this.#signals.cleanup(() => {
@@ -203,13 +226,16 @@ export class Player {
 			audioSource.close();
 		});
 
-		this.text = new Text.Source({ broadcast: this.broadcast, target: this.in.text.target });
+		this.text = new Text.Source({ broadcast: playing, target: this.in.text.target });
 		this.#signals.cleanup(() => this.text.close());
 
 		this.#signals.run((effect) => {
-			this.sync.pause(effect.get(mode) === "dvr" && effect.get(this.in.paused));
+			const paused = effect.get(mode) === "dvr" && effect.get(this.in.paused);
+			const resumed = !paused && this.sync.paused.peek() !== undefined;
+			this.sync.pause(paused);
+			if (resumed) this.#rewind.resume();
 		});
-		const identity = this.#signals.computed((effect) => effect.get(this.broadcast.out.active)?.closed);
+		const identity = this.#signals.computed((effect) => effect.get(effect.get(playing).out.active)?.closed);
 		this.#signals.run((effect) => {
 			if (effect.get(mode) === "dvr" && effect.get(identity)) this.sync.reset();
 		});
@@ -258,7 +284,9 @@ export class Player {
 
 		// Claim only for the media being downloaded, so a hidden or muted player asks for less.
 		const audioBitrate = this.#signals.computed((effect) =>
-			effect.get(this.#audioEnabled) ? (effect.get(audioSource.out.config)?.bitrate ?? 0) : 0,
+			effect.get(this.#audioEnabled) && !effect.get(this.audio.out.error)
+				? (effect.get(audioSource.out.config)?.bitrate ?? 0)
+				: 0,
 		);
 		const max = this.#signals.computed((effect) => {
 			const video = effect.get(this.#videoEnabled);
@@ -269,7 +297,7 @@ export class Player {
 			return video ? (effect.get(videoSource.out.ceiling) ?? 0) + audio : audio;
 		});
 		const grant = holdViewer(this.#signals, this.in.viewer.viewers, max);
-		this.out = { grant };
+		this.out = { grant, broadcast: playing };
 
 		// Video spends what the grant leaves after the audio it covers. A grant that excludes video,
 		// while video isn't downloading, says nothing about it, so selection holds its last rate.
@@ -289,7 +317,7 @@ export class Player {
 		// keeps its session, since it may still play.
 		this.#signals.run((effect) => {
 			if (effect.get(this.sync.mode) !== "dvr" || effect.get(this.sync.anchored)) return;
-			const read = effect.get(this.broadcast.snapshot);
+			const read = effect.get(effect.get(playing).snapshot);
 			if (read === undefined) return;
 			const judged = [
 				{ enabled: effect.get(this.#videoEnabled), exhausted: effect.get(this.video.exhausted) },
@@ -306,18 +334,20 @@ export class Player {
 		});
 
 		// A finished broadcast stays live while the media being played has some of it left, so it reads
-		// offline only once playback reached the end. Media not downloading has nothing to play.
+		// offline only once playback reached the end. Media not downloading, or audio that failed, has nothing to play.
 		this.#signals.run((effect) => {
-			const video =
-				effect.get(this.#videoEnabled) &&
-				effect.get(videoSource.out.config) !== undefined &&
-				!effect.get(this.video.out.ended);
+			const video = effect.get(this.#videoEnabled) && effect.get(videoSource.out.config) !== undefined;
 			const audio =
 				effect.get(this.#audioEnabled) &&
 				!effect.get(this.sync.out.instant) &&
-				effect.get(audioSource.out.config) !== undefined &&
-				!effect.get(this.audio.out.ended);
-			this.#tail.set(hasTail(video, audio));
+				!effect.get(this.audio.out.error) &&
+				effect.get(audioSource.out.config) !== undefined;
+			const tail = hasTail(
+				video && !effect.get(this.video.out.ended),
+				audio && !effect.get(this.audio.out.ended),
+			);
+			this.#tail.set(tail);
+			this.#ended.set((video || audio) && !tail);
 		});
 
 		this.#signals.run((effect) => {
@@ -348,13 +378,13 @@ export class Player {
 	}
 
 	/**
-	 * What this player received and played of each rendition in the current broadcast's catalog,
+	 * What this player received and played of each rendition in the catalog of the broadcast being played,
 	 * keyed by rendition ID: the cumulative counters its feedback report carries. Parse them with the
 	 * connection's transport counters through `Hang.Echo.SnapshotSchema`, and grade two consecutive
 	 * snapshots with `Hang.Health.viewer`.
 	 */
 	feedback(): Record<string, Echo.RenditionInput> {
-		return collect([this.video, this.audio], this.broadcast.in.name.peek());
+		return collect([this.video, this.audio], this.#rewind.playing.peek().in.name.peek());
 	}
 
 	/** Re-anchor buffered playback at a content boundary. */
@@ -364,18 +394,28 @@ export class Player {
 	}
 
 	/**
-	 * Play from `timestamp`, a media time, in DVR mode; throws in live mode.
+	 * Play from `timestamp` in DVR mode; throws in live mode. A `Duration` is a media time on the
+	 * timeline `sync.now()` reports, and a `Wall` is a wall-clock time, which the catalog's `sync.clock`
+	 * places on it.
 	 *
 	 * Each track reads from the group containing `timestamp` and plays from `timestamp` itself, the
 	 * earlier part only priming its decoder, except the picture showing at `timestamp`. A `timestamp` in a gap between groups or before the oldest
 	 * retained one plays from the next group instead; read where playback started from `sync.now()`.
 	 * The catalog in effect at that time selects the renditions, and later catalog updates apply as
 	 * playback reaches them. The picture holds until the new position replaces it, and a paused player
-	 * paints that picture and waits. Each call supersedes the last. Switch `mode` back to `"live"` to
+	 * paints that picture and waits. Each call supersedes the last.
+	 *
+	 * With an `archive`, a time past the live broadcast's max age plays from the archive instead. Both
+	 * broadcasts' `sync.clock` line their timelines up, which are taken as one if either has none, so
+	 * `sync.now()` reports the archive's own timeline while it plays; see `out.broadcast`. A later seek
+	 * the live broadcast still holds moves back to it, as does reaching the archive's end. While either
+	 * is looked up, `sync.now()` is undefined.
+	 *
+	 * Switch `mode` back to `"live"` to
 	 * rejoin the live edge, which needs `mode` passed as a signal the caller can write.
 	 */
-	seek(timestamp: Duration): void {
-		this.sync.seek(timestamp);
+	seek(timestamp: Duration | Wall): void {
+		this.#rewind.seek(timestamp);
 	}
 
 	/** Release all subscriptions and media resources. */

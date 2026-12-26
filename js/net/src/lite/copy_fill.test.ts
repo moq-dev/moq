@@ -5,9 +5,9 @@
 
 import { expect, spyOn, test } from "bun:test";
 import { Duration, sleep, timeout } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { DEFAULT_EXPIRY } from "../cache.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { StreamCode, StreamError } from "../error.ts";
@@ -20,12 +20,14 @@ import { createMockTransportPair } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
-import { everyRange, topPolicy, withMax } from "../subscription.test-util.ts";
+import { everyRange, LATEST, topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { FillGroups, Producer, Subscriber, Subscription } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import * as Lite from "./index.ts";
 import { Subscriber as LiteSubscriber } from "./subscriber.ts";
+
+const manual = useManualClock();
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -146,10 +148,10 @@ test("copy fill: lite-07 fills below a start resolved from the budget, as far as
 	}
 });
 
-// A live join `ms` behind the newest frame, read in order.
+// A live join of every group within `ms` of the newest frame, read in order.
 function joining(ms: number): Subscription {
 	return everyRange(
-		{ ranges: [{ start: { live: { min: Duration.millis(ms), max: null } } }] },
+		{ ranges: [{ start: { live: { min: null, max: Duration.millis(ms) } } }] },
 		{ order: "ascending" },
 	);
 }
@@ -175,11 +177,11 @@ test("copy fill: lite-07 starts an oldest reader and a live join on one copy whe
 	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
-		const live = peer.remote.track("video").subscribe(joining(1500));
 		const oldest = peer.remote.track("video").subscribe(WIDE);
-		// 1.5 s behind the newest frame at 4 s is 2.5 s, which the group from 2 s holds.
-		expect(sorted(await take(live, 3))).toEqual(timed(2_000n));
 		expect(sorted(await take(oldest, 5))).toEqual(timed(0n));
+		// 1.5 s behind the newest frame at 4 s is 2.5 s, which the group from 2 s holds.
+		const live = peer.remote.track("video").subscribe(joining(1500));
+		expect(sorted(await take(live, 3))).toEqual(timed(2_000n));
 		const origin = peer.track.subscribe(joining(1500));
 		expect(sorted(await take(origin, 3))).toEqual(timed(2_000n));
 		live.close();
@@ -191,7 +193,7 @@ test("copy fill: lite-07 starts an oldest reader and a live join on one copy whe
 });
 
 // A live join reaching back past what the copy holds can't be proven from its groups, so the copy
-// asks its upstream with a range of that lag, and the reader starts where the origin does.
+// asks its upstream with a range of that max age, and the reader starts where the origin does.
 test("copy fill: lite-07 asks upstream for a live join reaching back past what the copy holds", async () => {
 	const peer = await peers(Lite.ALPN_07, true);
 	try {
@@ -206,7 +208,7 @@ test("copy fill: lite-07 asks upstream for a live join reaching back past what t
 		expect(sorted(await take(far, 4))).toEqual(timed(1_000n));
 		const asked = peer.track.subscription.peek()?.ranges ?? [];
 		expect(
-			asked.some((range) => typeof range.start === "object" && range.start.live.min?.asMillis() === 2500),
+			asked.some((range) => typeof range.start === "object" && range.start.live.max?.asMillis() === 2500),
 		).toBe(true);
 		const origin = peer.track.subscribe(joining(2500));
 		expect(sorted(await take(origin, 4))).toEqual(timed(1_000n));
@@ -225,19 +227,16 @@ test("copy fill: lite-07 ends a live join answered empty", async () => {
 	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
-		// 1 s behind the newest frame at 4 s is 3 s, past the range's end at 1 s.
-		const bounded = (): Subscription => ({
-			...joining(1000),
-			ranges: [{ start: { live: { min: Duration.millis(1000), max: null } }, end: 1_000n }],
-		});
+		// The latest group starts at 4 s, past the range's end at 1 s.
+		const bounded = (): Subscription => ({ ranges: [{ ...LATEST, end: 1_000n }] });
 		const origin = peer.track.subscribe(bounded());
 		expect(sorted(await take(origin, 1))).toEqual([]);
 		const relayed = peer.remote.track("video").subscribe(bounded());
 		expect(sorted(await take(relayed, 1))).toEqual([]);
-		// That empty answer places no reader whose range reaches past its end: one unbounded, with the
-		// same Min Age, joins where the origin does.
-		const open = peer.remote.track("video").subscribe(joining(1000));
-		expect(sorted(await take(open, 2))).toEqual(timed(3_000n));
+		// That empty answer places no reader whose range reaches past its end: one unbounded joins where
+		// the origin does.
+		const open = peer.remote.track("video").subscribe({ ranges: [LATEST] });
+		expect(sorted(await take(open, 1))).toEqual(timed(4_000n));
 		origin.close();
 		relayed.close();
 		open.close();
@@ -301,11 +300,15 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	},
 );
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
-	"copy fill: %s fills what the copy evicted from the publisher's archive",
-	async (alpn) => {
-		const clock = new Manual();
-		const installed = clock.install();
+for (const [alpn, finite] of [
+	[Lite.ALPN_05, false],
+	[Lite.ALPN_06, false],
+	[Lite.ALPN_07, false],
+	[Lite.ALPN_05, true],
+	[Lite.ALPN_06, true],
+] as const) {
+	test(`copy fill: ${alpn} fills what the copy evicted from the publisher's archive, finite max=${finite}`, async () => {
+		const clock = manual();
 		const peer = await peers(alpn);
 		try {
 			const history: Subscription = withMax({
@@ -324,9 +327,14 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 			expect((await first.recvGroup())?.start).toBe(4n);
 			const before = peer.fetches();
 
-			// The same ranges, so nothing changes upstream: only a fill brings what the copy lost, one
-			// SUBSCRIBE for the run, its groups and its miss.
-			const again = peer.remote.track("video").subscribe(history);
+			// A finite reader sharing the history feed also recovers with a legacy absolute start.
+			const again = peer.remote
+				.track("video")
+				.subscribe(
+					finite
+						? withMax({ delay: { max: DEFAULT_EXPIRY.add(Duration.millis(20_000)) }, order: "ascending" })
+						: history,
+				);
 			const got = await take(again, 4);
 			expect(sorted(got)).toEqual([
 				[0n, "old 0"],
@@ -339,17 +347,15 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 			again.close();
 		} finally {
 			peer.close();
-			installed.close();
 		}
-	},
-);
+	});
+}
 
 // A finished lite-07 copy asks upstream for a time start a reader waits on that the copy can't place,
 // on its own subscription while a different recovery is still out. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_asks_for_a_time_it_cannot_place`.
 test("copy fill: a finished lite-07 copy asks for a time it cannot place", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	let answer = () => {};
 	const peer = await peers(
 		Lite.ALPN_07,
@@ -393,7 +399,6 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 		third.close();
 	} finally {
 		peer.close();
-		installed.close();
 	}
 });
 
@@ -402,8 +407,7 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 // owed, not this, so the run still goes upstream. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
 test.each([Lite.ALPN_07])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const peer = await peers(alpn);
 	try {
 		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
@@ -429,7 +433,6 @@ test.each([Lite.ALPN_07])("copy fill: %s reads back what a finished copy evicted
 		again.close();
 	} finally {
 		peer.close();
-		installed.close();
 	}
 });
 
@@ -464,9 +467,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 	try {
 		// A live reader keeps the copy up, and has read past group 0 before it lands. It never
 		// reads again, so the copy it still buffers is all that is left of it.
-		const reader = remote
-			.track("video")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }] });
+		const reader = remote.track("video").subscribe({ ranges: [LATEST] });
 		expect((await reader.ordered().nextGroup())?.start).toBe(1n);
 		const history = remote
 			.track("video")
@@ -508,8 +509,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 });
 
 test("copy fill: a filled group nobody holds any more stops downloading", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
@@ -533,9 +533,7 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 	const remote = wireOf(client).consume(Path.from("room"));
 	try {
 		// A live reader keeps the copy up. It reads in order, so it lets go of what it passes.
-		const reader = remote
-			.track("video")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }] });
+		const reader = remote.track("video").subscribe({ ranges: [LATEST] });
 		const live = reader.ordered();
 		expect((await live.nextGroup())?.start).toBe(1n);
 		const history = remote
@@ -574,15 +572,13 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 		client.abort();
 		server.abort();
 		origin.close();
-		installed.close();
 	}
 });
 
 // Lite-07: a filled group whose stream the session reset to make room ends with TOO_FAR_BEHIND, which
 // the drop on the copy's subscription, which the fill rides, names too.
 test("copy fill: a group reset to make room ends", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
@@ -607,9 +603,7 @@ test("copy fill: a group reset to make room ends", async () => {
 	})();
 	const remote = wireOf(client).consume(Path.from("room"));
 	try {
-		const reader = remote
-			.track("video")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }] });
+		const reader = remote.track("video").subscribe({ ranges: [LATEST] });
 		const live = await reader.ordered().nextGroup();
 		expect(live?.start).toBe(2n);
 		expect(dec.decode((await live?.readFrame())?.payload)).toBe("live 2");
@@ -652,7 +646,6 @@ test("copy fill: a group reset to make room ends", async () => {
 		client.abort();
 		server.abort();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -850,8 +843,7 @@ test.each([
 	const FRAMES = 30;
 	const GROUPS = 8;
 	const RESET = 3;
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
@@ -916,7 +908,6 @@ test.each([
 		client.abort();
 		server.abort();
 		origin.close();
-		installed.close();
 	}
 });
 

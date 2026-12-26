@@ -1,14 +1,24 @@
-import { expect, test } from "bun:test";
-import { Duration, now } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
-import { Origin, Path, StreamCode, Time, Track } from "@moq/net";
+import { Errors as NetError, Origin, Path, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { serveCatalog } from "./catalog.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Effects and signal writes coalesce onto microtasks, so a chain of registration -> config -> catalog
 // needs a few flushes to settle.
@@ -106,8 +116,6 @@ test("shared Rust stats names survive the publisher's report builder", async () 
 	const fixture = Stats.SnapshotSchema.parse(
 		await Bun.file(new URL("../../../rs/hang/fixtures/stats-snapshot.json", import.meta.url)).json(),
 	);
-	const clock = new Manual();
-	const installed = clock.install();
 	const origin = new Origin.Producer();
 	const broadcast = new Broadcast({ origin, name: Path.from("stats-names.hang"), stats: true });
 	try {
@@ -135,7 +143,6 @@ test("shared Rust stats names survive the publisher's report builder", async () 
 	} finally {
 		broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -660,9 +667,6 @@ test("the catalog track stays fresh as long as the media", async () => {
 });
 
 test("keeps the current catalog snapshot for a reconnecting viewer", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-
 	try {
 		const broadcast = new Broadcast({
 			enabled: true,
@@ -688,7 +692,6 @@ test("keeps the current catalog snapshot for a reconnecting viewer", async () =>
 
 		broadcast.close();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -1010,8 +1013,6 @@ test("identity changes before the first announce take a fresh track name", async
 });
 
 test("stats names a track in the catalog and reports each listed rendition while subscribed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const stats = new Signal(false);
 	const probe = new Signal({ rtt: Duration.millis(12.7) });
 	const broadcast = new Broadcast({
@@ -1063,13 +1064,10 @@ test("stats names a track in the catalog and reports each listed rendition while
 		expect((await readCatalog(broadcast))?.stats).toBeUndefined();
 	} finally {
 		broadcast.close();
-		installed.close();
 	}
 });
 
 test("an unsubscribed stats track writes nothing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		enabled: true,
 		origin: new Origin.Producer(),
@@ -1093,7 +1091,6 @@ test("an unsubscribed stats track writes nothing", async () => {
 		subscriber.close();
 	} finally {
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -1297,7 +1294,7 @@ test("a failed rendition stays down until its failure clears", async () => {
 	const failure = new Error("encoder failed");
 	slot.error.set(failure);
 	await settle();
-	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(track.closed.peek()).toBeInstanceOf(NetError.Dropped);
 	expect(video.track.peek()).toBeUndefined();
 	broadcast.audio("audio").config.set(audioConfig);
 	await settle();
@@ -1319,7 +1316,7 @@ test("closing a rendition's track unfinished fails its slot", async () => {
 	await settle();
 	video.track.peek()?.close();
 	await settle();
-	expect(video.slot.peek()?.error.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(video.slot.peek()?.error.peek()).toBeInstanceOf(NetError.Dropped);
 
 	broadcast.close();
 });
@@ -1347,6 +1344,57 @@ test("a new network broadcast starts each rendition's slot over", async () => {
 	expect(second?.error.peek()).toBeUndefined();
 	expect(video.track.peek()?.name).toBe("video");
 	expect(video.track.peek()?.closed.peek()).toBeUndefined();
+
+	broadcast.close();
+});
+
+// Renaming a track for a new identity drains the old track via `slot.drain` before finishing and
+// closing it, bounded by `Container.DELAY_MAX`, while handing out the replacement track right away.
+test("a renamed track waits for slot.drain before closing", async () => {
+	const broadcast = new Broadcast({ origin: new Origin.Producer(), name: Path.from("drain-rename.hang") });
+	const video = broadcast.video("video");
+	video.config.set(videoConfig);
+	await settle();
+
+	const first = video.track.peek();
+	const slot = video.slot.peek();
+	if (!first || !slot) throw new Error("expected a served rendition");
+
+	const draining = Promise.withResolvers<void>();
+	const drained: Track.Producer[] = [];
+	slot.drain = (ending, taken) => {
+		if (ending !== first || taken) return;
+		drained.push(ending);
+		return draining.promise;
+	};
+
+	video.config.set({ ...videoConfig, codec: "vp8" });
+	await settle();
+
+	expect(drained).toEqual([first]);
+	expect(video.track.peek()?.name).toBe("video/1");
+	expect(first.closed.peek()).toBeUndefined();
+
+	draining.resolve();
+	await settle();
+	expect(first.closed.peek()).toBeNull();
+
+	// A stuck drain still retires the old track after `Container.DELAY_MAX`.
+	const second = video.track.peek();
+	if (!second) throw new Error("expected replacement track");
+	slot.drain = (ending, taken) => {
+		if (ending !== second || taken) return;
+		return new Promise(() => {});
+	};
+
+	video.config.set({ ...videoConfig, codec: "vp9" });
+	await settle();
+	expect(video.track.peek()?.name).toBe("video/2");
+	expect(second.closed.peek()).toBeUndefined();
+
+	await clock.advance(Container.DELAY_MAX);
+	await settle();
+	expect(second.closed.peek()).toBeNull();
 
 	broadcast.close();
 });

@@ -59,7 +59,7 @@ path = "../../test/interop/clients/rust/echo.rs"
 [dependencies]
 anyhow = { workspace = true }
 bytes = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true }
 hang = { workspace = true, features = ["async"] }
 kio = { workspace = true, features = ["runtime"] }
 moq-audio = { workspace = true }
@@ -68,7 +68,7 @@ moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "process", "rt", "rt-multi-thread"] }
 url = { workspace = true }
 
 [dev-dependencies]

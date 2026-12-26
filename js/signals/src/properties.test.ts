@@ -1,8 +1,15 @@
-import { expect, test } from "bun:test";
-import fc from "fast-check";
+import { expect, onTestFinished, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import * as fc from "fast-check";
 import { Computed, Derived, Effect, Once, race, Signal } from "./index.ts";
 
 const settings = { seed: Number(process.env.MOQ_SIGNALS_SEED ?? 0x7369676e), numRuns: 256 };
+
+const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
+async function settle(times = 5): Promise<void> {
+	for (let i = 0; i < times; i++) await flush();
+}
 
 // Class instances compare by identity, so two boxes holding the same value are never equal.
 class Box {
@@ -203,7 +210,7 @@ function apply(m: Model, r: Real, o: Op): void {
 }
 
 // Drains the model's microtask queue, as the real one drains during a flush.
-function settle(m: Model): void {
+function settleModel(m: Model): void {
 	for (let task = m.queue.shift(); task !== undefined; task = m.queue.shift()) {
 		if (task !== "flush") {
 			const effect = m.listeners.get(task);
@@ -249,7 +256,7 @@ class Tick implements fc.AsyncCommand<Model, Real> {
 		for (const o of this.ops) apply(m, r, o);
 
 		for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => queueMicrotask(resolve));
-		settle(m);
+		settleModel(m);
 
 		for (const [id, l] of m.listeners) {
 			const seen = r.seen.get(id) ?? [];
@@ -352,6 +359,7 @@ test("Once settles exactly once and losing races stay settled", async () => {
 });
 
 test("stale async cleanup, reentrant close and queued reruns", async () => {
+	onTestFinished(new Manual().install().close);
 	await fc.assert(
 		fc.asyncProperty(
 			fc.constantFrom("cleanup", "pending", "resumed", "rerun"),
@@ -404,4 +412,70 @@ test("stale async cleanup, reentrant close and queued reruns", async () => {
 		),
 		settings,
 	);
+});
+
+// This is intentionally a graph rather than a collection of isolated signal cases. It exercises
+// the coalescing boundary where a source fans out through two computed nodes and rejoins in one
+// effect, including equal writes that must not create a glitch.
+test("randomized signal/computed/effect DAG stays glitch-free and disposes cleanly", async () => {
+	await fc.assert(
+		fc.asyncProperty(
+			fc.array(fc.integer({ min: -20, max: 20 }), { minLength: 1, maxLength: 24 }),
+			async (writes) => {
+				const source = new Signal(0);
+				const left = new Computed((effect) => effect.get(source) * 2);
+				const right = new Computed((effect) => effect.get(source) + 7);
+				const seen: [number, number][] = [];
+				const effect = new Effect((run) => {
+					const a = run.get(left);
+					const b = run.get(right);
+					if (a !== undefined && b !== undefined) seen.push([a, b]);
+				});
+				try {
+					await settle();
+					for (const value of writes) {
+						source.set(value);
+						await settle();
+						const last = seen.at(-1);
+						expect(last).toBeDefined();
+						if (last === undefined) return;
+						expect(last).toEqual([value * 2, value + 7]);
+					}
+				} finally {
+					effect.close();
+					left.close();
+					right.close();
+				}
+				const before = seen.length;
+				source.set(99);
+				await settle();
+				expect(seen.length).toBe(before);
+			},
+		),
+		settings,
+	);
+});
+
+// A short deterministic cleanup probe protects the self-rearming timer path without relying on
+// host-clock sleeps or a large heap threshold.
+test("self-rearming timer cleanup leaves no pending callback", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const effect = new Effect();
+	let fired = 0;
+	try {
+		const tick = () => {
+			fired++;
+			if (fired < 32) effect.timer(tick, Duration.millis(1));
+		};
+		effect.timer(tick, Duration.millis(1));
+		for (let i = 0; i < 8; i++) await clock.advance(Duration.millis(1));
+		const before = fired;
+		effect.close();
+		await clock.advance(Duration.millis(100));
+		expect(fired).toBe(before);
+	} finally {
+		effect.close();
+		installed.close();
+	}
 });

@@ -29,7 +29,7 @@ pub(super) struct Export {
 	device: wgpu::Device,
 	queue: wgpu::Queue,
 	size: Size,
-	/// The space the conversion writes: what [`Surface::rgba`] would pick.
+	/// The space the conversion writes, limited range as the pool's buffers are.
 	color: Color,
 	pool: CFRetained<CVPixelBufferPool>,
 	/// Makes textures a render pass can draw into.
@@ -48,7 +48,7 @@ unsafe impl Send for Export {}
 impl Export {
 	/// Fails when `device` is not a Metal device, `size` has an odd edge NV12
 	/// cannot hold, or the driver will not draw into a pixel buffer.
-	pub fn open(device: &wgpu::Device, queue: &wgpu::Queue, size: Size) -> Result<Self, Error> {
+	pub fn open(device: &wgpu::Device, queue: &wgpu::Queue, size: Size, color: Color) -> Result<Self, Error> {
 		// SAFETY: only checked for presence, then dropped.
 		if unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_none() {
 			return Err(err("it is not a Metal device; open wgpu on its Metal backend"));
@@ -67,11 +67,11 @@ impl Export {
 			device: device.clone(),
 			queue: queue.clone(),
 			size,
-			color: Color::infer(size),
+			color,
 			pool: pool(size)?,
 			cache: texture_cache(device, Some(textures.as_opaque()))?,
 			threshold,
-			nv12: Nv12::new(device, Color::infer(size)),
+			nv12: Nv12::new(device, color),
 		};
 
 		// Checked once here, so a driver that hands back a texture it cannot draw
@@ -293,8 +293,14 @@ mod tests {
 
 	use super::*;
 	use crate::render::export::Route;
-	use crate::render::export::tests::{center, gpu, near};
+	use crate::render::export::tests::{center, exports_the_configured_color, gpu, near};
 	use crate::render::export::texture;
+
+	#[tokio::test]
+	async fn exports_the_configured_color_to_videotoolbox() {
+		let (device, queue) = gpu().await.expect("a Metal device");
+		exports_the_configured_color(device, queue, "videotoolbox").await;
+	}
 
 	/// VideoToolbox takes the export as the IOSurface it was drawn into, and the
 	/// picture survives the conversion to NV12.

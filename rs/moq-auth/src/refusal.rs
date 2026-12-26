@@ -14,6 +14,8 @@ pub enum Reason {
 	Expired = 1,
 	/// The credential could not be parsed, so presenting it again fails the same way.
 	Malformed = 3,
+	/// The credential or address is at its limit of live sessions, so a later attempt may be admitted.
+	Limit = 4,
 	/// The decider refused the credential or session.
 	#[default]
 	#[serde(other)]
@@ -27,6 +29,7 @@ impl std::fmt::Display for Reason {
 			Self::Forbidden => "forbidden",
 			Self::Expired => "expired",
 			Self::Malformed => "malformed",
+			Self::Limit => "limit",
 		})
 	}
 }
@@ -37,7 +40,7 @@ impl Reason {
 		match self {
 			Self::Forbidden => crate::lease::Reason::Forbidden,
 			Self::Expired => crate::lease::Reason::Expired,
-			Self::Malformed | Self::Refused => crate::lease::Reason::Refused,
+			Self::Malformed | Self::Limit | Self::Refused => crate::lease::Reason::Refused,
 		}
 	}
 }
@@ -198,6 +201,21 @@ mod tests {
 		}
 		let parsed: Refusal = serde_json::from_value(serde_json::json!({"reason": "forbidden"})).unwrap();
 		assert_eq!(parsed.detail, None);
+	}
+
+	#[test]
+	fn a_limit_round_trips_and_an_unknown_reason_reads_as_refused() {
+		let refusal = Refusal {
+			reason: Reason::Limit,
+			..Default::default()
+		};
+		let body = serde_json::to_value(&refusal).unwrap();
+		assert_eq!(body, serde_json::json!({"reason": "limit"}));
+		assert_eq!(serde_json::from_value::<Refusal>(body).unwrap(), refusal);
+		assert_eq!(Reason::Limit.to_string(), "limit");
+
+		let future: Refusal = serde_json::from_value(serde_json::json!({"reason": "future"})).unwrap();
+		assert_eq!(future.reason, Reason::Refused);
 	}
 
 	#[test]

@@ -11,10 +11,6 @@ fn the_version_picks_the_registry() {
 	assert_eq!(lite.encode_stream_code(&StreamError::Old), StreamError::Old.to_code());
 	assert_eq!(ietf.encode_stream_code(&StreamError::Old), ietf::error::INTERNAL_ERROR);
 
-	// Both agree on a cancellation, which is the one code that has to be right.
-	assert_eq!(lite.encode_stream_code(&StreamError::Cancel), ietf::error::CANCELLED);
-	assert_eq!(ietf.encode_stream_code(&StreamError::Cancel), ietf::error::CANCELLED);
-
 	assert_eq!(lite.decode_stream_code(0x4), StreamError::GoingAway);
 	assert_eq!(ietf.decode_stream_code(0x4), StreamError::GoingAway);
 }
@@ -24,9 +20,8 @@ fn the_version_picks_the_registry() {
 /// while every registry we speak agrees on the value, so pin that.
 #[test]
 fn both_registries_agree_about_a_cancellation() {
-	let versions = crate::Versions::default().iter().copied().collect::<Vec<_>>();
-
-	for version in versions {
+	assert_eq!(StreamError::Cancel.to_code(), ietf::error::CANCELLED);
+	for version in crate::Versions::default().iter() {
 		assert_eq!(
 			version.encode_stream_code(&StreamError::Cancel),
 			StreamError::Cancel.to_code(),
@@ -69,44 +64,31 @@ fn a_session_close_keeps_the_session_registry() {
 
 	let version = ietf::Version::Draft22;
 
+	let failed = |session, stream| Failed { session, stream };
+
 	// 0x0 ends a session cleanly, but fails a stream.
 	assert!(matches!(
-		version.transport_error(Failed {
-			session: Some(0x0),
-			stream: None
-		}),
+		version.transport_error(failed(Some(0x0), None)),
 		Error::Session(crate::SessionError::Cancel)
 	));
 	assert!(matches!(
-		version.transport_error(Failed {
-			session: None,
-			stream: Some(0x0)
-		}),
+		version.transport_error(failed(None, Some(0x0))),
 		Error::Stream(StreamError::Internal)
 	));
 
 	// A session-level failure still needs the stream's negotiated protocol.
 	assert!(matches!(
-		version.transport_error(Failed {
-			session: Some(0x30),
-			stream: None
-		}),
+		version.transport_error(failed(Some(0x30), None)),
 		Error::Session(crate::SessionError::Unknown(0x30))
 	));
 	assert!(matches!(
-		lite::Version::Lite07.transport_error(Failed {
-			session: Some(0x30),
-			stream: None
-		}),
+		lite::Version::Lite07.transport_error(failed(Some(0x30), None)),
 		Error::Session(crate::SessionError::Unsupported)
 	));
 
 	// Neither: the transport itself failed.
 	assert!(matches!(
-		version.transport_error(Failed {
-			session: None,
-			stream: None
-		}),
+		version.transport_error(failed(None, None)),
 		Error::Transport(_)
 	));
 }

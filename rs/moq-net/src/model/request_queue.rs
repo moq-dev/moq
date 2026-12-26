@@ -130,6 +130,11 @@ impl<K: Clone + Eq + Hash, V> RequestQueue<K, V> {
 		self.take(key)
 	}
 
+	/// The key of every pending request, queued or already handed out, in no order.
+	pub fn keys(&self) -> impl Iterator<Item = &K> {
+		self.pending.keys()
+	}
+
 	/// Returns `true` if a queued (not yet popped) request exists.
 	pub fn has_queued(&self) -> bool {
 		!self.order.is_empty()

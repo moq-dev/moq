@@ -43,7 +43,7 @@ fn short(dst_cid: &[u8], len: usize) -> Vec<u8> {
 	packet
 }
 
-/// A long-header datagram of type `ty` (0 Initial, 2 Handshake), padded to `len` bytes
+/// A long-header datagram of type `ty` (0 Initial, 1 0-RTT, 2 Handshake), padded to `len` bytes
 fn long(ty: u8, version: u32, dst_cid: &[u8], len: usize) -> Vec<u8> {
 	let mut packet = vec![0xc0 | (ty << 4)];
 	packet.extend_from_slice(&version.to_be_bytes());
@@ -238,13 +238,30 @@ fn zero_length_cid_short_packet_is_dropped() {
 	assert_eq!(answer(&mut server, Instant::ZERO, &short(&[], 100)), Answer::Nothing);
 }
 
-/// Only Initials can start a connection, so another long header for an unknown CID is dropped
+/// A Handshake packet for an unknown CID gets a stateless reset as a short header does, since the
+/// client that sent it holds the CID's token, unless the endpoint could not have issued the CID
 #[test]
-fn long_header_for_unknown_connection_is_dropped() {
+fn unknown_handshake_packet_gets_stateless_reset() {
 	let _guard = subscribe();
 	let now = Instant::ZERO;
-	let packet = long(2, Version::V1.wire(), &valid_cid(), 1200);
+	let cid = valid_cid();
+	let mut server = endpoint(true);
+	let packet = long(2, Version::V1.wire(), &cid, 90);
+	let reset = answer(&mut server, now, &packet);
+	assert!(reset.is_reset_for(&server, cid), "got {reset:?}");
+	let Answer::Response(reset) = reset else { unreachable!() };
+	assert!(reset.len() < packet.len());
+
+	let packet = long(2, Version::V1.wire(), &[0xab; 8], 90);
 	assert_eq!(answer(&mut endpoint(true), now, &packet), Answer::Nothing);
+}
+
+/// Only Initials can start a connection, and a client sends 0-RTT before it has a reset token
+#[test]
+fn zero_rtt_for_unknown_connection_is_dropped() {
+	let _guard = subscribe();
+	let packet = long(1, Version::V1.wire(), &valid_cid(), 1200);
+	assert_eq!(answer(&mut endpoint(true), Instant::ZERO, &packet), Answer::Nothing);
 }
 
 /// An Initial in a datagram under 1200 bytes is dropped before the endpoint derives its keys,

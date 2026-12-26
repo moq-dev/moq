@@ -112,6 +112,19 @@ fn an_unroutable_offer_is_uninterested() {
 	}
 }
 
+/// A token refused for a full session may pass once another is withdrawn.
+#[test]
+fn a_full_session_invites_a_retry() {
+	let err = Error::Session(SessionError::TooManyRequests);
+	for version in ALL {
+		for kind in KINDS {
+			let code = to_code(&err, kind, version);
+			assert_eq!(code, EXCESSIVE_LOAD);
+			assert_ne!(retry_interval(&err, code), 0);
+		}
+	}
+}
+
 #[test]
 fn token_refusals_use_their_codes() {
 	let err = Error::Decode(DecodeError::MalformedAuthToken);

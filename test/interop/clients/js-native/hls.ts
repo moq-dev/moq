@@ -4,7 +4,7 @@
  * harness acknowledges. The harness reads both publishers' interval and groups with
  * `interop-hls read` and requires them identical.
  *
- *     node --import tsx hls.ts URL BROADCAST [VERSION]
+ *     node hls.ts URL BROADCAST [VERSION]
  *
  * Keep the schedule in step with `test/interop/clients/rust/hls.rs`.
  *

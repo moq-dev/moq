@@ -8,13 +8,14 @@
  * it: a drum attack or a consonant raises the residual after it and stays raised, while a step from
  * one smooth waveform to another, or to silence, is a lone spike. A buzz is the residual's energy
  * folded onto the period: noise and music average out across a fold, while a per-period fade carves
- * a dip that every period repeats.
+ * a dip that every period repeats. A waveform that itself repeats every two periods, such as a tone near
+ * a multiple of 187.5 Hz (at 48 kHz, folded at 128 samples), dips there too with nothing modulating it,
+ * so a block whose residual matches itself two periods back is no buzz.
  *
  * Streaming and allocation-free per sample, so the same instance runs in the harness's tap worklet
  * and over a recorded file. It reports counts, plus the first {@link EVENTS} events for diagnosis.
  *
- * Limits: a sustained tone whose residual is periodic at the fold period (multiples of 187.5 Hz at
- * 48 kHz and a 128-sample fold) reads as buzz; a step smaller than {@link Options.floor} is ignored.
+ * Limits: a fade every period over such a tone is not told from the tone; a step smaller than {@link Options.floor} is ignored.
  *
  * @module
  */
@@ -69,6 +70,11 @@ const FOLD = 64;
 const SMOOTH = 5;
 /** A block is buzz when its smoothed envelope dips this deep. Seeded noise and drums read under 0.4, a per-quantum fade 0.99. */
 const DEPTH = 0.7;
+/**
+ * A block matching itself two periods back this well, as a normalized correlation, is a waveform
+ * repeating rather than an envelope. Noise faded every quantum reads 0.02, a vowel gliding onto 187 Hz 0.84.
+ */
+const REPEATS = 0.5;
 /** A block quieter than this residual RMS has no envelope to read. */
 const QUIET = 1e-5;
 
@@ -98,6 +104,11 @@ export class Detector {
 	readonly #period: number;
 	// The period being measured, then the block's periods folded in.
 	readonly #scratch: Float64Array;
+	// The residuals of the last two periods, and how well the block's periods match those two back, summed.
+	readonly #previous: Float64Array;
+	#dot = 0;
+	#older = 0;
+	#match = 0;
 	readonly #bins: Float64Array;
 	#loud = 0;
 
@@ -110,6 +121,7 @@ export class Detector {
 		this.#period = options.period ?? 128;
 		this.#scratch = new Float64Array(this.#period);
 		this.#bins = new Float64Array(this.#period);
+		this.#previous = new Float64Array(2 * this.#period);
 	}
 
 	/** Feed planar channels, mixed to mono; every channel must be the same length. */
@@ -149,6 +161,11 @@ export class Detector {
 
 		const phase = n % this.#period;
 		this.#scratch[phase] = residual * residual;
+		const slot = n % this.#previous.length;
+		const earlier = this.#previous[slot];
+		this.#previous[slot] = residual;
+		this.#dot += residual * earlier;
+		this.#older += earlier * earlier;
 		if (phase === this.#period - 1) {
 			this.#measure();
 			if ((n + 1) % (this.#period * FOLD) === 0) this.#fold(n + 1 - this.#period * FOLD);
@@ -181,7 +198,10 @@ export class Detector {
 		if (Math.sqrt(total / scratch.length) >= QUIET) {
 			for (let i = 0; i < scratch.length; i++) this.#bins[i] += scratch[i] / total;
 			this.#loud++;
+			if (this.#older > 0) this.#match += this.#dot / Math.sqrt(total * this.#older);
 		}
+		this.#dot = 0;
+		this.#older = 0;
 	}
 
 	#fold(at: number): void {
@@ -198,7 +218,7 @@ export class Detector {
 				low = Math.min(low, sum / SMOOTH / this.#loud);
 			}
 			const depth = 1 - low / mean;
-			if (depth >= DEPTH) {
+			if (depth >= DEPTH && this.#match / this.#loud < REPEATS) {
 				const samples = period * FOLD;
 				this.buzz += samples;
 				if (this.buzzEvents.length < EVENTS) this.buzzEvents.push({ at, samples, depth });
@@ -206,5 +226,6 @@ export class Detector {
 		}
 		bins.fill(0);
 		this.#loud = 0;
+		this.#match = 0;
 	}
 }

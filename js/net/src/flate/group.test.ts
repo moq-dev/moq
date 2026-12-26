@@ -1,4 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { StreamCode } from "../error.ts";
 import { Producer as Group } from "../group.ts";
 import { hooks } from "../internal.ts";
@@ -6,6 +8,14 @@ import { Timestamp } from "../time.ts";
 import { Producer as Track } from "../track.ts";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const payload = new TextEncoder().encode("one shared compression window ".repeat(100));
 
@@ -69,32 +79,44 @@ test("a slice that fails to decode fails its open group, which takes no more fra
 	await expect(raw.readFrame()).rejects.toThrow(/declared size/);
 });
 
-test("compressed tails shed dictionary prefixes with both raw and plain readers", async () => {
+test("shedding a received compressed tail inflates nothing it drops", async () => {
 	const bytes = new Uint8Array(1024 * 1024).fill(42);
 	const budget = 32 * 1024 * 1024;
 	const encoder = new Encoder();
 	// Reuse the same dictionary-dependent stream for both reader modes.
 	const slices = Array.from({ length: budget / bytes.length + 4 }, () => encoder.frame(bytes));
 	const last = encoder.frame(bytes);
-	for (const readPlain of [false, true]) {
-		const group = new Group(0n);
-		hooks.bindGroupCompression(group, true);
-		const raw = group.consume();
-		const plain = readPlain ? group.consume() : undefined;
-		const slow = group.consume();
-		const decoder = readPlain ? undefined : new Decoder();
-		for (const slice of slices) {
-			hooks.writeGroupFrame(group, { payload: slice, timestamp: Timestamp.unscaled(0n) }, bytes.length);
-			const frame = await hooks.readGroupFrame(raw, true);
-			expect(frame?.frame.payload).toBe(slice);
-			expect(plain ? (await plain.readFrame())?.payload : decoder?.frame(slice, bytes.length)).toEqual(bytes);
-			expect(hooks.groupCacheBytes(group)).toBeLessThanOrEqual(budget);
+	const inflated = spyOn(Decoder.prototype, "frame");
+	const skipped = spyOn(Decoder.prototype, "skip");
+	try {
+		for (const readPlain of [false, true]) {
+			inflated.mockClear();
+			const group = new Group(0n);
+			hooks.bindGroupCompression(group, true);
+			const raw = group.consume();
+			const plain = readPlain ? group.consume() : undefined;
+			const slow = group.consume();
+			for (const slice of slices) {
+				hooks.writeGroupFrame(group, { payload: slice, timestamp: Timestamp.unscaled(0n) }, bytes.length);
+				const frame = await hooks.readGroupFrame(raw, true);
+				expect(frame?.frame.payload).toBe(slice);
+				if (plain) expect((await plain.readFrame())?.payload).toEqual(bytes);
+				expect(hooks.groupCacheBytes(group)).toBeLessThanOrEqual(budget);
+			}
+			await expect(slow.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
+			hooks.writeGroupFrame(group, { payload: last, timestamp: Timestamp.unscaled(0n) }, bytes.length);
+			// A plain reader that kept up reads on. One arriving after the slices went builds on them.
+			if (plain) expect((await plain.readFrame())?.payload).toEqual(bytes);
+			else await expect(raw.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
+			expect(inflated).toHaveBeenCalledTimes(readPlain ? slices.length + 1 : 0);
+			expect(skipped).toHaveBeenCalledTimes(0);
+			group.finish();
+			// The stored slices still reach a reader that takes them.
+			if (plain) expect((await hooks.readGroupFrame(raw, true))?.frame.payload).toBe(last);
 		}
-		await expect(slow.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
-		hooks.writeGroupFrame(group, { payload: last, timestamp: Timestamp.unscaled(0n) }, bytes.length);
-		// A reader switching to plain still needs the dictionary of the shed slices.
-		expect((await (plain ?? raw).readFrame())?.payload).toEqual(bytes);
-		group.finish();
+	} finally {
+		inflated.mockRestore();
+		skipped.mockRestore();
 	}
 });
 

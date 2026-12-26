@@ -8,6 +8,8 @@ The Rust networking layer for [Media over QUIC](https://moq.dev): real-time pub/
 
 At session setup `moq-net` negotiates one of two wire protocols: the simplified [moq-lite](https://datatracker.ietf.org/doc/draft-lcurley-moq-lite/) protocol (the default) or the full IETF [moq-transport](https://datatracker.ietf.org/group/moq/documents/) protocol. This means clients work with any moq-transport CDN.
 
+`link` runs MoQ over an experimental [Kixel link](https://github.com/moq-dev/moq/tree/main/rs/kixel-net) instead, sharing one connection with 1:1 byte streams.
+
 Live media is built on top of this layer using something like [hang](https://github.com/moq-dev/moq/tree/main/rs/hang).
 
 - **Broadcasts**: Discoverable collections of tracks.

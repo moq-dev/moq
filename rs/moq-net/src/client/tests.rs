@@ -464,7 +464,7 @@ fn lite_session_warns_once_on_transport_failure() {
 		Arc::get_mut(&mut fake.state).unwrap().failure = Some(kind);
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let now = crate::clock::Instant::now();
-		let (session, mut driver) = futures::executor::block_on(client.connect(now, fake)).unwrap();
+		let (session, mut driver) = pollster::block_on(client.connect(now, fake)).unwrap();
 		let warnings = crate::test_tracing::capture(tracing::Level::WARN, || {
 			let _ = driver.poll(now, &kio::Waiter::noop());
 			let _ = driver.poll(now, &kio::Waiter::noop());
@@ -482,7 +482,7 @@ fn driver_is_caller_polled_and_holds_no_session() {
 	let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 
 	let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
-	let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
+	let (session, mut driver) = pollster::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 	assert_eq!(session.version(), Version::lite(lite::Version::Lite04));
 
 	// Construction leaves the driver idle until the caller polls it.
@@ -505,7 +505,7 @@ fn session_clones_share_the_close() {
 	let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 
 	let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
-	let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
+	let (session, mut driver) = pollster::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 	let clone = session.clone();
 
 	// One clone dropping does nothing while another is alive.
@@ -521,7 +521,7 @@ fn session_clones_share_the_close() {
 	// And the machine publishes the transport's terminal error, which is
 	// what `closed()` reports.
 	let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
-	futures::executor::block_on(clone.closed());
+	pollster::block_on(clone.closed());
 
 	// The final drop requests no second close: the handle-side close is once.
 	let closes = fake.state.close_events.read().len();
@@ -546,12 +546,12 @@ fn a_local_close_reports_this_sides_reason() {
 					.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
 			);
 		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
-		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake)).unwrap();
+		let (session, mut driver) = pollster::block_on(client.connect(runtime.now(), fake)).unwrap();
 		session.abort(abort);
 		// One poll closes the transport, the next publishes how it ended.
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
-		let err = futures::executor::block_on(session.closed());
+		let err = pollster::block_on(session.closed());
 		drop((client, session, driver));
 		(err, registry.snapshot().sessions()[0].1.sessions_failed)
 	};
@@ -583,12 +583,12 @@ fn a_task_close_is_the_sessions_reason() {
 		);
 	let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 	let task = Transport::new(FakeSession::new(Some(ALPN_LITE_04), Vec::new()));
-	let (session, mut driver) = futures::executor::block_on(client.connect_boxed(runtime.now(), task.clone())).unwrap();
+	let (session, mut driver) = pollster::block_on(client.connect_boxed(runtime.now(), task.clone())).unwrap();
 	task.close(SessionError::ProtocolViolation.to_code(), "malformed");
 	session.abort(Error::Stream(crate::StreamError::App(7)));
 	let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 	let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
-	let err = futures::executor::block_on(session.closed());
+	let err = pollster::block_on(session.closed());
 	assert!(
 		matches!(err, Error::Session(SessionError::ProtocolViolation)),
 		"{err:?}"
@@ -607,13 +607,13 @@ fn dropped_driver_resolves_closed() {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
-		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake)).unwrap();
+		let (session, mut driver) = pollster::block_on(client.connect(runtime.now(), fake)).unwrap();
 		if polled {
 			assert!(driver.poll(runtime.now(), &kio::Waiter::noop()).is_ok());
 		}
 		drop(driver);
 		assert!(matches!(
-			futures::executor::block_on(session.closed()),
+			pollster::block_on(session.closed()),
 			Error::Session(SessionError::Cancel)
 		));
 	}
@@ -624,7 +624,7 @@ fn driver_panic_is_published_before_the_executor_drops_it() {
 	let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 	let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 	let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
-	let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
+	let (session, mut driver) = pollster::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 	fake.state
 		.panic_on_poll
 		.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -633,7 +633,7 @@ fn driver_panic_is_published_before_the_executor_drops_it() {
 	}));
 	assert!(panic.is_err(), "the owner must still receive the panic");
 	assert!(matches!(
-		futures::FutureExt::now_or_never(session.closed()),
+		futures_util::FutureExt::now_or_never(session.closed()),
 		Some(Error::Transport(message)) if message == "session driver panicked"
 	));
 	// Even a caller that catches the panic cannot resume the damaged session.
@@ -642,10 +642,7 @@ fn driver_panic_is_published_before_the_executor_drops_it() {
 		Err(Error::Transport(_))
 	));
 	drop(driver); // outside unwinding, as an executor's catch_unwind drops a failed future
-	assert!(matches!(
-		futures::executor::block_on(session.closed()),
-		Error::Transport(_)
-	));
+	assert!(matches!(pollster::block_on(session.closed()), Error::Transport(_)));
 }
 
 // `stats()` reads the machine's latest sample and primes the sampler, so a

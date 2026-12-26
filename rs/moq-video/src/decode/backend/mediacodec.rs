@@ -41,6 +41,7 @@ use crate::frame::{
 	Surface,
 	android::{HardwareBuffer, Reader},
 };
+use crate::mediacodec::{Drained, STUCK, Stall};
 use crate::{Error, Frame};
 
 pub(crate) const NAME: &str = "mediacodec";
@@ -84,8 +85,9 @@ const DEFAULT_SIZE: (i32, i32) = (1920, 1080);
 /// frames could have freed.
 const QUEUE_DEPTH: i32 = 8;
 
-/// How long to wait for a free input buffer on each round.
-const INPUT_TIMEOUT: Duration = Duration::from_millis(10);
+/// How long each wait for a free input buffer runs before output is collected
+/// again.
+const INPUT_POLL: Duration = Duration::from_millis(10);
 
 /// Poll for decoded pictures without waiting. [`MediaCodec::decode`] drains on
 /// both sides of every submission, so a picture that is not ready yet is
@@ -96,11 +98,10 @@ const OUTPUT_TIMEOUT: Duration = Duration::ZERO;
 /// rendered image.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// How many rounds a tail drain runs before giving up on a wedged codec.
-const DRAIN_ROUNDS: u32 = 20;
-
-/// How many rounds a submission spends freeing an input buffer before giving up.
-const SUBMIT_ROUNDS: u32 = 20;
+/// How long a tail drain waits for the next rendered picture to reach the
+/// reader. Shorter than [`STUCK`]: the codec already finished these, and none
+/// arrives while the frames already handed out fill the reader's queue.
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) struct MediaCodec {
 	/// Declared first so it is dropped first: the codec writes into the reader's
@@ -128,6 +129,8 @@ pub(crate) struct MediaCodec {
 	submitted: Submitted,
 	/// Pictures acquired from the reader, waiting for `receive`.
 	ready: VecDeque<Frame>,
+	/// Every picture lost since open, which no flush resets.
+	lost: u64,
 }
 
 /// Where the codec's input stands between flushes.
@@ -136,7 +139,8 @@ enum Input {
 	/// Nothing has gone in since the codec started or was last flushed, so
 	/// there is no tail to drain.
 	Idle,
-	/// Access units have gone in, so a flush signals end of stream and drains.
+	/// Access units have gone in, or a call failed, so a flush signals end of
+	/// stream and drains.
 	Fed,
 	/// A flush could not take the codec back out of end of stream, so it
 	/// refuses input for good.
@@ -246,8 +250,9 @@ impl MediaCodec {
 			pending_images: 0,
 			input: Input::Idle,
 			stalled: false,
-			submitted: Submitted::default(),
+			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
+			lost: 0,
 		}))
 	}
 
@@ -256,13 +261,14 @@ impl MediaCodec {
 	/// Waits for a buffer rather than dropping the access unit when the codec has
 	/// none free: a decoder that skips one produces a broken picture until the
 	/// next keyframe, which is a far worse trade than the wait.
-	fn submit(&mut self, access_unit: &[u8], timestamp: Timestamp) -> Result<(), Error> {
+	fn submit(&mut self, access_unit: &[u8], timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let time = self.submitted.key(timestamp)?;
 
-		for _ in 0..SUBMIT_ROUNDS {
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
 			let queued = match self
 				.codec
-				.dequeue_input_buffer(INPUT_TIMEOUT)
+				.dequeue_input_buffer(INPUT_POLL)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				DequeuedInputBufferResult::Buffer(mut buffer) => {
@@ -294,7 +300,7 @@ impl MediaCodec {
 					self.codec
 						.queue_input_buffer(buffer, 0, access_unit.len(), time, 0)
 						.map_err(|e| codec_err("queue an input buffer", e))?;
-					self.submitted.remember(time, timestamp);
+					self.submitted.remember(time, timestamp, access_unit, keyframe);
 					self.input = Input::Fed;
 					true
 				}
@@ -306,17 +312,19 @@ impl MediaCodec {
 
 			// Every input buffer is still with the codec; collecting its output is
 			// what frees one.
-			self.drain(OUTPUT_TIMEOUT)?;
+			let drained = self.drain(OUTPUT_TIMEOUT)?;
+			stall.waited(INPUT_POLL, drained);
 		}
 
 		Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec never freed an input buffer for an access unit"
+			"MediaCodec is stuck: no input buffer for an access unit, or output, in {STUCK:?}"
 		)))
 	}
 
 	/// Render every decoded picture the codec has ready and queue the images
 	/// they turn into.
-	fn drain(&mut self, timeout: Duration) -> Result<bool, Error> {
+	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
+		let mut drained = Drained::Nothing;
 		loop {
 			let ended = match self
 				.codec
@@ -340,7 +348,7 @@ impl MediaCodec {
 				}
 				DequeuedOutputBufferInfoResult::TryAgainLater => {
 					self.collect()?;
-					return Ok(false);
+					return Ok(drained);
 				}
 				// The stream's geometry is read off each image rather than off the
 				// format, and the parameter sets are inline, so neither of these
@@ -354,8 +362,9 @@ impl MediaCodec {
 			// waiting for the next access unit would add a frame of latency.
 			self.collect()?;
 			if ended {
-				return Ok(true);
+				return Ok(Drained::Ended);
 			}
+			drained = Drained::Output;
 		}
 	}
 
@@ -415,29 +424,37 @@ impl MediaCodec {
 	/// Signal end of input and wait until every delayed output buffer is released.
 	fn drain_tail(&mut self) -> Result<(), Error> {
 		self.signal_end_of_input()?;
-		let mut ended = false;
-		for _ in 0..DRAIN_ROUNDS {
-			if self.drain(DRAIN_TIMEOUT)? {
-				ended = true;
+		let mut stall = Stall::new(STUCK);
+		loop {
+			let drained = self.drain(DRAIN_TIMEOUT)?;
+			if drained == Drained::Ended {
 				break;
 			}
-		}
-		if !ended {
-			return Err(Error::codec(anyhow::anyhow!(
-				"MediaCodec did not reach end of stream within {:?}",
-				DRAIN_TIMEOUT * DRAIN_ROUNDS
-			)));
+			stall.waited(DRAIN_TIMEOUT, drained);
+			if stall.stuck() {
+				return Err(Error::codec(anyhow::anyhow!(
+					"MediaCodec is stuck: no output or end of stream in {STUCK:?}"
+				)));
+			}
 		}
 
 		// Releasing an output buffer only schedules the surface render. Wait for the
 		// ImageReader callback so the final pictures are part of this stream rather
 		// than appearing after the next keyframe.
-		for _ in 0..DRAIN_ROUNDS {
+		let mut stall = Stall::new(IMAGE_TIMEOUT);
+		while !stall.stuck() {
 			self.collect()?;
 			if self.pending_images == 0 {
 				break;
 			}
-			self.image_generation = self.images.wait(self.image_generation, DRAIN_TIMEOUT);
+			let seen = self.image_generation;
+			self.image_generation = self.images.wait(seen, DRAIN_TIMEOUT);
+			let arrived = if self.image_generation == seen {
+				Drained::Nothing
+			} else {
+				Drained::Output
+			};
+			stall.waited(DRAIN_TIMEOUT, arrived);
 		}
 		if self.pending_images > 0 {
 			tracing::warn!(
@@ -445,6 +462,9 @@ impl MediaCodec {
 				dropped = self.pending_images,
 				"rendered decoder outputs never arrived at the ImageReader"
 			);
+			// Counted here, where field coding does not hide them, so not as undecoded too.
+			self.lost += self.pending_images as u64;
+			self.submitted.settle_unnamed(self.pending_images);
 			self.pending_images = 0;
 		}
 
@@ -453,10 +473,11 @@ impl MediaCodec {
 
 	/// Queue the empty input buffer that marks the end of a ByteBuffer stream.
 	fn signal_end_of_input(&mut self) -> Result<(), Error> {
-		for _ in 0..DRAIN_ROUNDS {
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
 			let queued = match self
 				.codec
-				.dequeue_input_buffer(INPUT_TIMEOUT)
+				.dequeue_input_buffer(INPUT_POLL)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				DequeuedInputBufferResult::Buffer(buffer) => {
@@ -470,24 +491,31 @@ impl MediaCodec {
 			if queued {
 				return Ok(());
 			}
-			self.drain(OUTPUT_TIMEOUT)?;
+			let drained = self.drain(OUTPUT_TIMEOUT)?;
+			stall.waited(INPUT_POLL, drained);
 		}
 
 		Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec never freed an input buffer for the end of stream"
+			"MediaCodec is stuck: no input buffer for the end of stream, or output, in {STUCK:?}"
 		)))
 	}
 }
 
 impl Backend for MediaCodec {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		self.input.check()?;
 		// Collect what the codec finished while the caller was elsewhere, which is
 		// also what frees the input buffer the submission below needs.
-		self.drain(OUTPUT_TIMEOUT)?;
-		self.submit(&access_unit, timestamp)?;
-		self.drain(OUTPUT_TIMEOUT)?;
-		Ok(())
+		let decoded = self
+			.drain(OUTPUT_TIMEOUT)
+			.and_then(|_| self.submit(&access_unit, timestamp, keyframe))
+			.and_then(|()| self.drain(OUTPUT_TIMEOUT));
+		if decoded.is_err() {
+			// The codec itself may be gone, as when the system reclaims it. A flush
+			// finds that out only if it drains, which an idle codec skips.
+			self.input = Input::Fed;
+		}
+		decoded.map(|_| ())
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
@@ -518,6 +546,14 @@ impl Backend for MediaCodec {
 		// stream would take for its own, so the decoder is not reused.
 		self.input = if tail.is_ok() { Input::Idle } else { Input::Failed };
 		tail
+	}
+
+	fn lost(&self) -> u64 {
+		self.lost
+	}
+
+	fn undecoded(&mut self) -> u64 {
+		self.submitted.undecoded()
 	}
 
 	fn name(&self) -> &str {

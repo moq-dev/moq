@@ -1,10 +1,18 @@
 #![cfg_attr(
 	not(feature = "openh264"),
-	allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+	expect(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
 )]
 
+use super::*;
+use crate::decode::Backend;
+use crate::decode::backend::probe;
+use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder, Publisher as EncodePublisher};
 use bytes::Bytes;
+use moq_mux::container::Container as _;
 use moq_net::Timestamp;
+
+/// One frame per second.
+const SECOND: u64 = 1_000_000;
 
 /// Build an origin producer, spawning its driver on the ambient runtime.
 fn produce_origin() -> moq_net::origin::Producer {
@@ -18,11 +26,254 @@ fn produce_origin() -> moq_net::origin::Producer {
 	}
 	producer
 }
-use super::*;
-use crate::decode::Backend;
-use crate::decode::backend::probe;
-use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder, Publisher as EncodePublisher};
-use moq_mux::container::Container as _;
+
+fn catalog() -> VideoConfig {
+	VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	})
+}
+
+fn live_track() -> (moq_net::broadcast::Producer, moq_net::track::Producer) {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	(broadcast, track)
+}
+
+/// Decoding with the backend named `name`. The buffered probe stamps each picture with its access
+/// unit's own timestamp and holds one back; the plain probe's event log is process-wide.
+fn decoded_by(name: &str) -> Options {
+	Options {
+		decoder: Config {
+			backend: Backend::Named(name.into()),
+			..Config::new()
+		},
+		..Options::new()
+	}
+}
+
+/// [`decoded_by`], with a budget that keeps every group fresh, so nothing is skipped for its age.
+fn roomy(name: &str) -> Options {
+	let mut options = decoded_by(name);
+	options.delay.max = Some(Duration::from_secs(10));
+	options
+}
+
+async fn open(broadcast: &moq_net::broadcast::Producer, options: Options) -> Consumer {
+	Consumer::new(&broadcast.consume(), &catalog(), "video", options)
+		.await
+		.unwrap()
+}
+
+fn legacy(track: moq_net::track::Producer) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
+	moq_mux::container::Producer::new(
+		track,
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
+	)
+}
+
+fn unit(micros: u64) -> moq_mux::container::Frame {
+	moq_mux::container::Frame::new(
+		Timestamp::from_micros(micros).unwrap(),
+		Bytes::from_static(b"access unit"),
+	)
+}
+
+/// Write one group of access units, stamped `stamps` in decode order.
+fn write_group(track: &moq_net::track::Producer, stamps: &[u64]) {
+	let mut group = None;
+	for (index, stamp) in stamps.iter().enumerate() {
+		write_unit(track, &mut group, unit(*stamp).with_keyframe(index == 0));
+	}
+	group.unwrap().finish().unwrap();
+}
+
+fn write_unit(
+	track: &moq_net::track::Producer,
+	group: &mut Option<moq_net::group::Producer>,
+	frame: moq_mux::container::Frame,
+) {
+	moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video)
+		.write(&mut moq_mux::container::Writer::new(track, group), &[frame])
+		.unwrap();
+}
+
+/// Every read until the track is done, as text: a codec error is one read too.
+async fn read_all(consumer: &mut Consumer) -> Vec<String> {
+	let mut reads = Vec::new();
+	loop {
+		reads.push(match consumer.read().await {
+			Ok(Some(Read::Frame(frame))) => format!("frame {}", frame.timestamp.as_micros().unwrap()),
+			Ok(Some(Read::Gap { timestamp, .. })) => format!("gap {}", timestamp.as_micros().unwrap()),
+			Ok(Some(Read::End { end })) => format!("end {}", end.as_micros().unwrap()),
+			Ok(None) => return reads,
+			Err(_) => "error".to_string(),
+		});
+	}
+}
+
+fn frame_micros(read: Result<Option<Frame>, Error>) -> u64 {
+	read.unwrap().expect("a decoded frame").timestamp.as_micros().unwrap() as u64
+}
+
+/// The most recent live join `track`'s publisher was asked for.
+fn live_max(track: &moq_net::track::Producer) -> Option<Duration> {
+	match track.subscription().expect("the consumer subscribed").ranges[..] {
+		[
+			moq_net::track::Range {
+				start: moq_net::track::Start::Live { max, .. },
+				..
+			},
+		] => max,
+		ref ranges => panic!("expected one live join, got {ranges:?}"),
+	}
+}
+
+/// The default start reads every cached group within the delay budget. A latest one, as a player
+/// rebuilding its decoder opens while its first still holds groups, starts at the group covering
+/// the live edge minus its target: from zero it would replay the whole retention at decode speed
+/// before reaching live media. Its skip names no group below that, since the ranges aggregated over
+/// every subscriber tell the publisher what to send, and an older one rewinds the track for all.
+#[tokio::test]
+async fn a_start_reads_only_the_groups_it_covers() {
+	for (start, estimate, first) in [
+		(None, true, 0),
+		(Some(Start::Latest), true, 1),
+		(Some(Start::Latest), false, 2),
+	] {
+		let (broadcast, track) = live_track();
+		let published = track.clone();
+		let mut producer = legacy(track);
+		for index in 0..3 {
+			producer.write(unit(index * SECOND).with_keyframe(true)).unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+
+		let mut options = roomy(probe::BUFFERED_NAME);
+		options.estimate = estimate;
+		let latest = start.is_some();
+		options.start = start.unwrap_or(options.start);
+		let mut consumer = open(&broadcast, options).await;
+		let mut reads = vec![frame_micros(consumer.next_frame().await)];
+		if latest {
+			let start = moq_net::track::Start::Time(first * SECOND);
+			assert_eq!(
+				published.subscription().map(|sub| sub.ranges),
+				Some(vec![
+					moq_net::track::Range::from(start).with_priority(hang::catalog::PRIORITY.video)
+				]),
+				"the publisher was asked to rewind the track",
+			);
+		}
+		for _ in first + 1..3 {
+			reads.push(frame_micros(consumer.next_frame().await));
+		}
+		let expected: Vec<_> = (first..3).map(|index| index * SECOND).collect();
+		assert_eq!(reads, expected, "latest {latest}, estimate {estimate}");
+		assert!(consumer.next_frame().await.unwrap().is_none());
+	}
+}
+
+/// Each picture reports the arrival of its own access unit, looked up by timestamp: not of the unit
+/// that pushed it out, nor in decode order, whether the decoder reorders B-frames or returns them as
+/// fed. The oldest arrivals past the queue's bound are dropped, and a timestamp two held units share
+/// matches either, so those pictures report none rather than a guess. The track's end drains the
+/// decoder once.
+#[tokio::test(start_paused = true)]
+async fn each_picture_reports_its_own_arrival() {
+	const LONG: u64 = ARRIVALS as u64 + 8;
+	let long: Vec<u64> = (0..LONG).collect();
+	let in_order = |from: u64| (0..LONG).map(move |index| (index, (index >= from).then_some(index as usize)));
+	// Access units in decode order, then each picture shown with the unit whose arrival it reports.
+	for (decoder, units, shown) in [
+		(probe::BUFFERED_NAME, vec![0, 1], vec![(0, Some(0)), (1, Some(1))]),
+		(
+			probe::REORDER_NAME,
+			vec![0, 3, 1, 2],
+			vec![(0, Some(0)), (1, Some(2)), (2, Some(3)), (3, Some(1))],
+		),
+		(
+			probe::BUFFERED_NAME,
+			vec![0, 3, 1, 2],
+			vec![(0, Some(0)), (3, Some(1)), (1, Some(2)), (2, Some(3))],
+		),
+		(probe::HOLDING_NAME, long, in_order(LONG - ARRIVALS as u64).collect()),
+		(probe::HOLDING_NAME, vec![0, 0], vec![(0, None), (0, None)]),
+	] {
+		let (broadcast, track) = live_track();
+		let mut consumer = open(&broadcast, roomy(decoder)).await;
+		let mut group = None;
+		let mut landed = Vec::new();
+		for (index, stamp) in units.iter().enumerate() {
+			landed.push(Instant::now());
+			write_unit(&track, &mut group, unit(stamp * 33_333).with_keyframe(index == 0));
+			tokio::time::advance(Duration::from_millis(10)).await;
+		}
+		group.unwrap().finish().unwrap();
+		let _track = track.finish().unwrap();
+
+		assert_eq!(consumer.arrival(), None, "nothing read yet");
+		let mut got = Vec::new();
+		while let Some(frame) = consumer.next_frame().await.unwrap() {
+			assert!(consumer.reader().arrivals.len() <= ARRIVALS);
+			let arrival = (consumer.arrival()).map(|at| landed.iter().position(|landed| *landed == at).unwrap());
+			got.push((frame.timestamp.as_micros().unwrap() as u64 / 33_333, arrival));
+		}
+		assert_eq!(got, shown, "{decoder} fed {units:?}");
+		assert!(
+			consumer.next_frame().await.unwrap().is_none(),
+			"the decoder was drained twice"
+		);
+	}
+}
+
+/// An access unit that fails costs only its own picture: the one due before it comes out on the read
+/// after the error, rather than once a later unit decodes, and the one after it reports its own
+/// arrival, not the refused unit's.
+#[tokio::test(start_paused = true)]
+async fn a_failed_access_unit_costs_only_its_picture() {
+	for (decoder, corrupt) in [(probe::BUFFERED_NAME, 1), (probe::IMMEDIATE_NAME, 0)] {
+		let (broadcast, track) = live_track();
+		let mut consumer = open(&broadcast, roomy(decoder)).await;
+		let mut landed = Vec::new();
+		// A decoder that refused a keyframe drops the deltas behind it, so each opens a group.
+		for index in 0..2 {
+			landed.push(Instant::now());
+			let mut frame = unit(index * SECOND).with_keyframe(true);
+			if index == corrupt {
+				frame.payload = Bytes::from_static(probe::CORRUPT);
+			}
+			let mut group = None;
+			write_unit(&track, &mut group, frame);
+			group.unwrap().finish().unwrap();
+			tokio::time::advance(Duration::from_millis(10)).await;
+		}
+
+		let Err(err) = consumer.next_frame().await else {
+			panic!("the corrupt access unit decoded");
+		};
+		assert!(err.to_string().contains("corrupt"), "unexpected error: {err}");
+		let intact = 1 - corrupt;
+		let frame = if corrupt == 1 {
+			// The track is still live and holds nothing more to decode.
+			let std::task::Poll::Ready(frame) = futures_util::poll!(Box::pin(consumer.next_frame())) else {
+				panic!("the picture waits for another access unit");
+			};
+			frame
+		} else {
+			consumer.next_frame().await
+		};
+		assert_eq!(frame_micros(frame), intact * SECOND);
+		assert_eq!(consumer.arrival(), Some(landed[intact as usize]));
+		if decoder == probe::IMMEDIATE_NAME {
+			assert_eq!(consumer.reader().arrivals.len(), 0, "nothing stays queued");
+		}
+	}
+}
 
 #[tokio::test(start_paused = true)]
 #[cfg(feature = "openh264")]
@@ -60,7 +311,7 @@ async fn reads_cmaf_container_declared_by_catalog() {
 	// the second `next()` would then block forever waiting for a group that was
 	// skipped.
 	let mut export = moq_mux::container::fmp4::Export::new(source, catalog)
-		.with_delay(moq_mux::container::Delay::default().with_max(std::time::Duration::from_secs(30)));
+		.with_delay(moq_mux::container::Delay::default().with_max(Duration::from_secs(30)));
 	let init = export.next().await.unwrap().expect("CMAF init");
 	let fragment = export.next().await.unwrap().expect("CMAF fragment");
 
@@ -93,203 +344,16 @@ async fn reads_cmaf_container_declared_by_catalog() {
 	assert_eq!(frame.size(), crate::Size::new(320, 240));
 }
 
-/// A decoder opened on a track that already holds groups starts at the
-/// group covering the live edge minus its target.
-///
-/// A player rebuilding its decoder (a backend change, a rendition pin) opens
-/// a second consumer while the first still holds the groups it has not
-/// released. Starting those at sequence zero replays the whole retention at
-/// decode speed before the picture reaches live media.
-#[tokio::test]
-async fn a_second_consumer_starts_at_the_live_edge() {
-	for estimate in [true, false] {
-		live_join(estimate).await;
-	}
-}
-
-async fn live_join(estimate: bool) {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	// Kept so the aggregated subscription can be read back below.
-	let published = track.clone();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
-	// A keyframe opens a group, so this is three groups a second apart.
-	for index in 0..3u64 {
-		producer
-			.write(
-				moq_mux::container::Frame::new(
-					Timestamp::from_micros(index * 1_000_000).unwrap(),
-					Bytes::from_static(b"access unit"),
-				)
-				.with_keyframe(true),
-			)
-			.unwrap();
-	}
-	let _finished = producer.finish().unwrap();
-
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&subscriber,
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::BUFFERED_NAME.into()),
-				..Config::new()
-			},
-			start: Start::Latest,
-			estimate,
-			// Wide enough to keep every group fresh: the age budget on its own
-			// delivers only the live edge, which would pass this test without
-			// `Start::Latest` doing anything.
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-
-	// The buffered probe stamps each picture with the access unit's own
-	// timestamp, so this says which group the read started from. It is the
-	// backend to use here rather than the plain probe, whose event log is
-	// process-wide and belongs to the thread-affinity test.
-	let frame = consumer.next_frame().await.unwrap().expect("a decoded frame");
-	assert_eq!(
-		frame.timestamp,
-		Timestamp::from_micros(if estimate { 1_000_000 } else { 2_000_000 }).unwrap(),
-		"a fresh consumer replayed the groups an earlier reader still holds",
-	);
-
-	// The skip names no cached group. The ranges are aggregated across every live
-	// subscriber and tell the publisher what to send, so a start at a cached group would
-	// rewind the track for everyone reading it. A rendition switched away from and back to
-	// is the case that bites, because its cached groups are stale by then and the publisher
-	// resends the broadcast from them. The live join starts from each hop's live edge.
-	assert_eq!(
-		published.subscription().map(|sub| sub.ranges),
-		Some(vec![
-			moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_millis(if estimate { 100 } else { 0 })),
-				max: Some(std::time::Duration::from_secs(10)),
-			})
-			.with_priority(hang::catalog::PRIORITY.video)
-		]),
-		"the publisher was asked to rewind the track",
-	);
-}
-
-/// The default start reads every cached group within the configured delay budget.
-#[tokio::test]
-async fn the_default_reads_every_cached_group() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
-	for index in 0..3u64 {
-		producer
-			.write(
-				moq_mux::container::Frame::new(
-					Timestamp::from_micros(index * 1_000_000).unwrap(),
-					Bytes::from_static(b"access unit"),
-				)
-				.with_keyframe(true),
-			)
-			.unwrap();
-	}
-	let _finished = producer.finish().unwrap();
-
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&subscriber,
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				// The buffered probe rather than the plain one: the plain probe's
-				// event log is process-wide and belongs to the thread-affinity test.
-				backend: Backend::Named(probe::BUFFERED_NAME.into()),
-				..Config::new()
-			},
-			// A budget that keeps every group fresh, so the start policy is the
-			// only thing deciding what is read.
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-
-	let mut seen = Vec::new();
-	while let Some(frame) = consumer.next_frame().await.unwrap() {
-		seen.push(frame.timestamp);
-	}
-	assert_eq!(
-		seen,
-		vec![
-			Timestamp::from_micros(0).unwrap(),
-			Timestamp::from_micros(1_000_000).unwrap(),
-			Timestamp::from_micros(2_000_000).unwrap(),
-		],
-		"the default dropped groups the caller never asked to drop",
-	);
-}
-
 /// The priority reaches the publisher's aggregate subscription at hang's video default, and a
 /// change while a read waits moves that subscription in place: the waiting read still gets
 /// the next picture.
 #[tokio::test]
 async fn priority_reaches_the_subscription_and_moves_in_place() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let (broadcast, track) = live_track();
 	let published = track.clone();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let options = Options {
-		decoder: Config {
-			backend: Backend::Named(probe::BUFFERED_NAME.into()),
-			..Config::new()
-		},
-		..Options::new()
-	};
-	let mut consumer = Consumer::new(&subscriber, &catalog, "video", options).await.unwrap();
+	let mut producer = legacy(track);
+	let options = decoded_by(probe::BUFFERED_NAME);
+	let mut consumer = open(&broadcast, options).await;
 	assert_eq!(
 		published.subscription().map(|sub| sub.ranges[0].priority),
 		Some(hang::catalog::PRIORITY.video)
@@ -300,20 +364,11 @@ async fn priority_reaches_the_subscription_and_moves_in_place() {
 	assert_eq!(consumer.options().priority, 10);
 
 	// Park a read on the empty track, so the reader is held by the read in flight.
-	{
-		let read = consumer.read();
-		tokio::pin!(read);
-		assert!(futures::poll!(read.as_mut()).is_pending());
-	}
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
 	consumer.set_priority(-20);
 	assert_eq!(published.subscription().map(|sub| sub.ranges[0].priority), Some(-20));
 
-	producer
-		.write(
-			moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
-				.with_keyframe(true),
-		)
-		.unwrap();
+	producer.write(unit(0).with_keyframe(true)).unwrap();
 	let _finished = producer.finish().unwrap();
 	let frame = consumer
 		.next_frame()
@@ -331,81 +386,44 @@ async fn a_moved_max_delay_reaches_the_subscription() {
 	let track = broadcast
 		.create_track(
 			"video",
-			hang::container::track_info(hang::catalog::PRIORITY.video).with_max_age(std::time::Duration::from_secs(5)),
+			hang::container::track_info(hang::catalog::PRIORITY.video).with_max_age(Duration::from_secs(5)),
 		)
 		.unwrap();
 	let published = track.clone();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
+	let mut producer = legacy(track);
 	let options = Options {
 		decoder: Config {
 			backend: Backend::Named(probe::BUFFERED_NAME.into()),
 			..Config::new()
 		},
 		delay: Delay {
-			max: Some(std::time::Duration::from_millis(500)),
+			max: Some(Duration::from_millis(500)),
 			..Delay::default()
 		},
 		..Options::new()
 	};
-	let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "video", options)
-		.await
-		.unwrap();
-	let live_max = || match published.subscription().unwrap().ranges[..] {
-		[
-			moq_net::track::Range {
-				start: moq_net::track::Start::Live { max, .. },
-				..
-			},
-		] => max,
-		ref ranges => panic!("expected one live join, got {ranges:?}"),
-	};
-	assert_eq!(consumer.max_delay(), std::time::Duration::from_millis(500));
+	let mut consumer = open(&broadcast, options).await;
+	assert_eq!(consumer.max_delay(), Duration::from_millis(500));
 
-	consumer.set_max_delay(std::time::Duration::from_secs(2));
-	assert_eq!(consumer.max_delay(), std::time::Duration::from_secs(2));
-	assert_eq!(consumer.options().delay.max, Some(std::time::Duration::from_secs(2)));
-	assert_eq!(live_max(), Some(std::time::Duration::from_secs(2)));
+	consumer.set_max_delay(Duration::from_secs(2));
+	assert_eq!(consumer.max_delay(), Duration::from_secs(2));
+	assert_eq!(consumer.options().delay.max, Some(Duration::from_secs(2)));
+	assert_eq!(live_max(&published), Some(Duration::from_secs(2)));
 
-	consumer.set_max_delay(std::time::Duration::from_secs(9));
-	assert_eq!(
-		consumer.max_delay(),
-		std::time::Duration::from_secs(5),
-		"past the max age"
-	);
+	consumer.set_max_delay(Duration::from_secs(9));
+	assert_eq!(consumer.max_delay(), Duration::from_secs(5), "past the max age");
 
 	// Park a read on the empty track, so the reader is held by the read in flight.
-	{
-		let read = consumer.read();
-		tokio::pin!(read);
-		assert!(futures::poll!(read.as_mut()).is_pending());
-	}
-	consumer.set_max_delay(std::time::Duration::from_secs(3));
-	{
-		let read = consumer.read();
-		tokio::pin!(read);
-		assert!(futures::poll!(read.as_mut()).is_pending());
-	}
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
+	consumer.set_max_delay(Duration::from_secs(3));
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
 	assert_eq!(
-		live_max(),
-		Some(std::time::Duration::from_secs(3)),
+		live_max(&published),
+		Some(Duration::from_secs(3)),
 		"the next read retunes before it waits"
 	);
 
-	producer
-		.write(
-			moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
-				.with_keyframe(true),
-		)
-		.unwrap();
+	producer.write(unit(0).with_keyframe(true)).unwrap();
 	let _finished = producer.finish().unwrap();
 	consumer
 		.next_frame()
@@ -418,16 +436,7 @@ async fn a_moved_max_delay_reaches_the_subscription() {
 /// budget it reports, as they were.
 #[tokio::test]
 async fn a_history_subscription_ignores_a_moved_max_delay() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let published = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
+	let (broadcast, published) = live_track();
 	let options = Options {
 		decoder: Config {
 			backend: Backend::Named(probe::BUFFERED_NAME.into()),
@@ -440,12 +449,10 @@ async fn a_history_subscription_ignores_a_moved_max_delay() {
 		},
 		..Options::new()
 	};
-	let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "video", options)
-		.await
-		.unwrap();
+	let mut consumer = open(&broadcast, options).await;
 	let before = published.subscription().unwrap();
 	let budget = consumer.max_delay();
-	consumer.set_max_delay(std::time::Duration::ZERO);
+	consumer.set_max_delay(Duration::ZERO);
 	assert_eq!(consumer.options().delay.max, None);
 	assert_eq!(consumer.max_delay(), budget);
 	assert_eq!(published.subscription().unwrap(), before);
@@ -455,25 +462,9 @@ async fn a_history_subscription_ignores_a_moved_max_delay() {
 /// priority changes pins no demand on the publisher once nothing more is read.
 #[tokio::test]
 async fn an_ended_read_releases_the_subscription() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let subscriber = broadcast.consume();
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let options = Options {
-		decoder: Config {
-			backend: Backend::Named(probe::BUFFERED_NAME.into()),
-			..Config::new()
-		},
-		..Options::new()
-	};
-	let mut consumer = Consumer::new(&subscriber, &catalog, "video", options).await.unwrap();
+	let (broadcast, track) = live_track();
+	let options = decoded_by(probe::BUFFERED_NAME);
+	let mut consumer = open(&broadcast, options).await;
 	assert!(track.subscription().is_some());
 
 	// A truncated varint where the legacy frame's timestamp belongs.
@@ -498,40 +489,22 @@ async fn an_ended_read_releases_the_subscription() {
 #[test]
 fn max_delay_reaches_the_subscription_and_not_the_decoder() {
 	let _probe = probe::native_exclusive();
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let (broadcast, track) = live_track();
 	let published = track.clone();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
-	producer
-		.write(
-			moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
-				.with_keyframe(true),
-		)
-		.unwrap();
+	let mut producer = legacy(track);
+	producer.write(unit(0).with_keyframe(true)).unwrap();
 	let _finished = producer.finish().unwrap();
 
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
 	let decoder = Config {
 		backend: Backend::Named(probe::NATIVE_NAME.into()),
 		output: crate::Output::Cpu,
 		scale_hint: Some(crate::Size::new(160, 120)),
 		..Default::default()
 	};
-	let max_delay = std::time::Duration::from_secs(10);
+	let max_delay = Duration::from_secs(10);
 	let mut consumer = pollster::block_on(Consumer::new(
-		&subscriber,
-		&catalog,
+		&broadcast.consume(),
+		&catalog(),
 		"video",
 		Options {
 			decoder: decoder.clone(),
@@ -544,17 +517,11 @@ fn max_delay_reaches_the_subscription_and_not_the_decoder() {
 	))
 	.unwrap();
 
-	let subscription = published.subscription().expect("the consumer subscribed");
-	let max = match subscription.ranges[..] {
-		[
-			moq_net::track::Range {
-				start: moq_net::track::Start::Live { max, .. },
-				..
-			},
-		] => max,
-		ref ranges => panic!("expected one live join, got {ranges:?}"),
-	};
-	assert_eq!(max, Some(max_delay), "the age budget did not reach the publisher");
+	assert_eq!(
+		live_max(&published),
+		Some(max_delay),
+		"the age budget did not reach the publisher"
+	);
 
 	let opened = probe::native_opened().expect("the decoder opened");
 	assert_eq!(opened.output, decoder.output);
@@ -572,52 +539,9 @@ fn max_delay_reaches_the_subscription_and_not_the_decoder() {
 #[tokio::test]
 async fn leading_pictures_require_a_continuous_previous_group() {
 	tokio::time::pause();
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&broadcast.consume(),
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::BUFFERED_NAME.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-	let write = |stamps: &[u64]| {
-		let mut group = None;
-		let frames: Vec<_> = stamps
-			.iter()
-			.enumerate()
-			.map(|(index, stamp)| {
-				moq_mux::container::Frame::new(
-					Timestamp::from_micros(*stamp).unwrap(),
-					Bytes::from_static(b"access unit"),
-				)
-				.with_keyframe(index == 0)
-			})
-			.collect();
-		wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
-			.unwrap();
-		group.unwrap().finish().unwrap();
-	};
+	let (broadcast, track) = live_track();
+	let mut consumer = open(&broadcast, roomy(probe::BUFFERED_NAME)).await;
+	let write = |stamps: &[u64]| write_group(&track, stamps);
 	write(&[1000, 800, 900, 1100]);
 	write(&[2000, 1800, 1900, 2100]);
 	let mut got = Vec::new();
@@ -653,192 +577,24 @@ async fn leading_pictures_require_a_continuous_previous_group() {
 	);
 }
 
-/// A track ends before a decoder that reorders pictures does. The consumer
-/// drains the backend once and returns its tail before reporting the end,
-/// each picture with the arrival of its own access unit rather than of the
-/// access unit that pushed it out.
+/// A track that ends inside a picture costs that picture, not the read.
 #[tokio::test(start_paused = true)]
-async fn track_end_drains_buffered_decoder() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
-	let mut written = Vec::new();
-	for index in 0..2u64 {
-		written.push(Instant::now());
+async fn track_end_loses_a_partial_picture() {
+	use crate::decode::conformance::{BUFFERED_IDR, PARTIAL_P};
+
+	let (broadcast, track) = live_track();
+	let mut producer = legacy(track);
+	for (index, payload) in [BUFFERED_IDR, PARTIAL_P].into_iter().enumerate() {
+		let timestamp = Timestamp::from_micros(index as u64 * 33_333).unwrap();
 		producer
-			.write(
-				moq_mux::container::Frame::new(
-					Timestamp::from_micros(index * 33_333).unwrap(),
-					Bytes::from_static(b"access unit"),
-				)
-				.with_keyframe(index == 0),
-			)
+			.write(moq_mux::container::Frame::new(timestamp, Bytes::from_static(payload)).with_keyframe(index == 0))
 			.unwrap();
-		tokio::time::advance(std::time::Duration::from_millis(10)).await;
 	}
 	let _finished = producer.finish().unwrap();
 
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&subscriber,
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::BUFFERED_NAME.into()),
-				..Config::new()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-
-	assert_eq!(consumer.arrival(), None, "nothing read yet");
-	let mut timestamps = Vec::new();
-	let mut arrivals = Vec::new();
-	while let Some(frame) = consumer.next_frame().await.unwrap() {
-		timestamps.push(frame.timestamp.as_micros().unwrap());
-		arrivals.push(consumer.arrival());
-	}
-	assert_eq!(timestamps, vec![0, 33_333]);
-	assert_eq!(arrivals, written.into_iter().map(Some).collect::<Vec<_>>());
-	assert!(
-		consumer.next_frame().await.unwrap().is_none(),
-		"the decoder was drained twice"
-	);
-}
-
-/// A decoder that reorders returns pictures in presentation order, so each one's
-/// arrival is looked up by its timestamp rather than taken in decode order.
-#[tokio::test(start_paused = true)]
-async fn arrival_follows_a_reordered_picture() {
-	let (shown, landed) = decode_bframes(probe::REORDER_NAME).await;
-	let expected: Vec<_> = [0, 1, 2, 3].map(|index| (index, Some(landed[&index]))).into();
-	assert_eq!(shown, expected);
-}
-
-/// A pipelined decoder that returns pictures in decode order, so a B-frame's access
-/// unit is fed before the P-frame ahead of it comes out, still maps each picture
-/// to its own access unit.
-#[tokio::test(start_paused = true)]
-async fn arrival_follows_a_picture_in_decode_order() {
-	let (shown, landed) = decode_bframes(probe::BUFFERED_NAME).await;
-	let expected: Vec<_> = [0, 3, 1, 2].map(|index| (index, Some(landed[&index]))).into();
-	assert_eq!(shown, expected);
-}
-
-/// Decode I0 P3 B1 B2 with the decoder named `decoder`, each access unit landing
-/// 10 ms after the last. Returns each picture shown, by frame index, with its
-/// reported arrival, and when each access unit landed.
-async fn decode_bframes(decoder: &str) -> (Vec<(u64, Option<Instant>)>, std::collections::BTreeMap<u64, Instant>) {
-	let (broadcast, track) = live_track();
-	let mut consumer = Consumer::new(
-		&broadcast.consume(),
-		&catalog(),
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(decoder.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-
-	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-	let mut group = None;
-	let mut landed = std::collections::BTreeMap::new();
-	for (index, frame) in [0u64, 3, 1, 2].into_iter().enumerate() {
-		landed.insert(frame, Instant::now());
-		wire.write(
-			&mut moq_mux::container::Writer::new(&track, &mut group),
-			&[moq_mux::container::Frame::new(
-				Timestamp::from_micros(frame * 33_333).unwrap(),
-				Bytes::from_static(b"access unit"),
-			)
-			.with_keyframe(index == 0)],
-		)
-		.unwrap();
-		tokio::time::advance(std::time::Duration::from_millis(10)).await;
-	}
-	group.unwrap().finish().unwrap();
-	let _track = track.finish().unwrap();
-
-	let mut shown = Vec::new();
-	while let Some(frame) = consumer.next_frame().await.unwrap() {
-		let index = u64::try_from(frame.timestamp.as_micros().unwrap()).unwrap() / 33_333;
-		shown.push((index, consumer.arrival()));
-	}
-	(shown, landed)
-}
-
-/// A decoder holding more access units than the queue keeps drops the oldest
-/// arrivals, so their pictures report none rather than a guess.
-#[tokio::test(start_paused = true)]
-async fn arrivals_are_bounded() {
-	const FRAMES: u64 = ARRIVALS as u64 + 8;
-	let (broadcast, track) = live_track();
-	let mut consumer = Consumer::new(
-		&broadcast.consume(),
-		&catalog(),
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::HOLDING_NAME.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-
-	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-	let mut group = None;
-	let frames: Vec<_> = (0..FRAMES)
-		.map(|index| {
-			moq_mux::container::Frame::new(
-				Timestamp::from_micros(index * 33_333).unwrap(),
-				Bytes::from_static(b"access unit"),
-			)
-			.with_keyframe(index == 0)
-		})
-		.collect();
-	wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
-		.unwrap();
-	group.unwrap().finish().unwrap();
-	let _track = track.finish().unwrap();
-
-	let mut sourced = Vec::new();
-	while consumer.next_frame().await.unwrap().is_some() {
-		assert!(consumer.reader().arrivals.len() <= ARRIVALS);
-		sourced.push(consumer.arrival().is_some());
-	}
-	let mut expected = vec![false; FRAMES as usize - ARRIVALS];
-	expected.extend(vec![true; ARRIVALS]);
-	assert_eq!(sourced, expected);
+	let options = decoded_by("kodecs-h264");
+	let mut consumer = open(&broadcast, options).await;
+	assert_eq!(read_all(&mut consumer).await, ["frame 0"]);
 }
 
 /// A declared end drains the decoder, so the stopped encoder's last picture
@@ -846,15 +602,8 @@ async fn arrivals_are_bounded() {
 /// than when the fresh encoder's first picture pushes it through.
 #[tokio::test]
 async fn an_end_drains_the_pictures_before_it() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	);
+	let (broadcast, track) = live_track();
+	let mut producer = legacy(track);
 	let picture = |micros: u64, payload: &'static [u8]| {
 		moq_mux::container::Frame::new(Timestamp::from_micros(micros).unwrap(), Bytes::from_static(payload))
 			.with_keyframe(true)
@@ -864,30 +613,7 @@ async fn an_end_drains_the_pictures_before_it() {
 	producer.cut(None).unwrap();
 	producer.discontinuity().unwrap();
 
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&subscriber,
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::BUFFERED_NAME.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
+	let mut consumer = open(&broadcast, roomy(probe::BUFFERED_NAME)).await;
 
 	let mut reads = Vec::new();
 	let mut read = async |consumer: &mut Consumer| {
@@ -912,40 +638,16 @@ async fn an_end_drains_the_pictures_before_it() {
 	assert_eq!(reads, ["frame 100000", "end 133333", "frame 200000", "none"]);
 }
 
-/// Every read until the track is done, as text: a codec error is one read too.
-async fn read_all(consumer: &mut Consumer) -> Vec<String> {
-	let mut reads = Vec::new();
-	loop {
-		reads.push(match consumer.read().await {
-			Ok(Some(Read::Frame(frame))) => format!("frame {}", frame.timestamp.as_micros().unwrap()),
-			Ok(Some(Read::Gap { timestamp, .. })) => format!("gap {}", timestamp.as_micros().unwrap()),
-			Ok(Some(Read::End { end })) => format!("end {}", end.as_micros().unwrap()),
-			Ok(None) => return reads,
-			Err(_) => "error".to_string(),
-		});
-	}
-}
-
 /// A drain that fails at an end still delivers the pictures it readied ahead
 /// of the end, and the end itself, after reporting the error.
 #[tokio::test]
 async fn a_failed_drain_keeps_its_end() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	);
+	let (broadcast, track) = live_track();
+	let mut producer = legacy(track);
 	let picture = |micros: u64| {
-		moq_mux::container::Frame::new(
-			Timestamp::from_micros(micros).unwrap(),
-			Bytes::from_static(b"access unit"),
-		)
-		.with_keyframe(true)
-		.with_duration(Some(Timestamp::from_micros(33_333).unwrap()))
+		unit(micros)
+			.with_keyframe(true)
+			.with_duration(Some(Timestamp::from_micros(33_333).unwrap()))
 	};
 	producer.write(picture(100_000)).unwrap();
 	producer.cut(None).unwrap();
@@ -953,30 +655,7 @@ async fn a_failed_drain_keeps_its_end() {
 	producer.write(picture(200_000)).unwrap();
 	let _finished = producer.finish().unwrap();
 
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&subscriber,
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::FAILING_FLUSH_NAME.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
+	let mut consumer = open(&broadcast, roomy(probe::FAILING_FLUSH_NAME)).await;
 
 	assert_eq!(
 		read_all(&mut consumer).await,
@@ -988,52 +667,9 @@ async fn a_failed_drain_keeps_its_end() {
 /// readied, and still trims the leading pictures of the recovery group.
 #[tokio::test(start_paused = true)]
 async fn a_failed_drain_keeps_its_gap_and_recovery() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&broadcast.consume(),
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::FAILING_FLUSH_NAME.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-	let write = |stamps: &[u64]| {
-		let mut group = None;
-		let frames: Vec<_> = stamps
-			.iter()
-			.enumerate()
-			.map(|(index, stamp)| {
-				moq_mux::container::Frame::new(
-					Timestamp::from_micros(*stamp).unwrap(),
-					Bytes::from_static(b"access unit"),
-				)
-				.with_keyframe(index == 0)
-			})
-			.collect();
-		wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
-			.unwrap();
-		group.unwrap().finish().unwrap();
-	};
+	let (broadcast, track) = live_track();
+	let mut consumer = open(&broadcast, roomy(probe::FAILING_FLUSH_NAME)).await;
+	let write = |stamps: &[u64]| write_group(&track, stamps);
 	write(&[1000, 1100]);
 	let first = consumer.next_frame().await.unwrap().unwrap();
 	assert_eq!(first.timestamp.as_micros().unwrap(), 1000);
@@ -1065,37 +701,11 @@ async fn a_failed_drain_keeps_its_gap_and_recovery() {
 #[tokio::test]
 async fn a_cancelled_read_resumes_the_flush_in_flight() {
 	probe::prepare_blocking_flush();
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let subscriber = broadcast.consume();
-	let producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
+	let (broadcast, track) = live_track();
+	let producer = legacy(track);
 	let _finished = producer.finish().unwrap();
 
-	let catalog = VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	let mut consumer = Consumer::new(
-		&subscriber,
-		&catalog,
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::BLOCKING_FLUSH_NAME.into()),
-				..Config::new()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
+	let mut consumer = open(&broadcast, decoded_by(probe::BLOCKING_FLUSH_NAME)).await;
 
 	let mut read = Box::pin(consumer.next_frame());
 	let entered = async {
@@ -1104,10 +714,7 @@ async fn a_cancelled_read_resumes_the_flush_in_flight() {
 			_ = probe::flush_entered() => {}
 		}
 	};
-	if kio::clock::timeout(std::time::Duration::from_secs(1), entered)
-		.await
-		.is_err()
-	{
+	if kio::clock::timeout(Duration::from_secs(1), entered).await.is_err() {
 		probe::release_flush();
 		panic!("flush never reached the codec thread");
 	}
@@ -1132,15 +739,8 @@ async fn the_track_ending_drains_the_decoder() {
 	};
 	let catalog = config.probe().await.expect("probe the software encoder");
 
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	let subscriber = broadcast.consume();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
+	let (broadcast, track) = live_track();
+	let mut producer = legacy(track);
 
 	let mut encoder = Encoder::new(&config).unwrap();
 	let rgba = vec![0x80u8; 320 * 240 * 4];
@@ -1162,16 +762,10 @@ async fn the_track_ending_drains_the_decoder() {
 	}
 	let _finished = producer.finish().unwrap();
 
-	let decode = Options {
-		decoder: Config {
-			backend: Backend::Named("vaapi".into()),
-			..Config::new()
-		},
-		..Options::new()
-	};
+	let decode = decoded_by("vaapi");
 	// The hardware gate: no libva, no render node, or no H.264 decode
 	// entrypoint and the named backend refuses to open.
-	let Ok(mut consumer) = Consumer::new(&subscriber, &catalog, "video", decode).await else {
+	let Ok(mut consumer) = Consumer::new(&broadcast.consume(), &catalog, "video", decode).await else {
 		return;
 	};
 
@@ -1195,34 +789,14 @@ async fn the_track_ending_drains_the_decoder() {
 	assert!(consumer.next_frame().await.unwrap().is_none());
 }
 
-/// One frame per second.
-const SECOND: u64 = 1_000_000;
-
-fn catalog() -> VideoConfig {
-	VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	})
-}
-
-fn live_track() -> (moq_net::broadcast::Producer, moq_net::track::Producer) {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
-	(broadcast, track)
-}
-
-/// The first request already states the min delay: a latest start waits for the live edge
-/// with its subscription open, before the container could update it.
+/// The first request already covers the min delay and the headroom to fetch it: a latest start
+/// waits for the live edge with its subscription open, before the container could update it.
 #[tokio::test]
-async fn the_first_subscription_states_the_min_delay() {
+async fn the_first_subscription_covers_the_min_delay() {
 	let (broadcast, mut track) = live_track();
 	let delay = Delay {
-		min: Some(std::time::Duration::from_millis(300)),
-		max: Some(std::time::Duration::from_millis(500)),
+		min: Some(Duration::from_millis(300)),
+		max: Some(Duration::from_millis(500)),
 	};
 	let consume = broadcast.consume();
 	let catalog = catalog();
@@ -1250,8 +824,8 @@ async fn the_first_subscription_states_the_min_delay() {
 		first.map(|sub| sub.ranges),
 		Some(vec![
 			moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_millis(300)),
-				max: delay.max,
+				min: None,
+				max: Some(Duration::from_millis(800)),
 			})
 			.with_priority(hang::catalog::PRIORITY.video)
 		])
@@ -1267,13 +841,7 @@ async fn a_device_refusal_is_an_unsupported_config() {
 		&broadcast.consume(),
 		&catalog(),
 		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::REFUSING_NAME.into()),
-				..Config::new()
-			},
-			..Options::new()
-		},
+		decoded_by(probe::REFUSING_NAME),
 	)
 	.await;
 	match result {
@@ -1283,120 +851,10 @@ async fn a_device_refusal_is_an_unsupported_config() {
 	}
 }
 
-/// A decoder that refuses an access unit never returns its picture, so a later
-/// access unit at the same timestamp reports its own arrival, not the refused one's.
-#[tokio::test(start_paused = true)]
-async fn a_refused_access_unit_does_not_lend_its_arrival() {
-	let (broadcast, track) = live_track();
-	let mut consumer = Consumer::new(
-		&broadcast.consume(),
-		&catalog(),
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::IMMEDIATE_NAME.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-
-	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-	// A group's first frame is its keyframe, and a decoder that refused one drops the
-	// deltas behind it, so each access unit opens a group of its own.
-	let mut landed = Vec::new();
-	for (sequence, payload) in [probe::CORRUPT, b"access unit".as_slice()].into_iter().enumerate() {
-		landed.push(Instant::now());
-		let mut group = None;
-		wire.write(
-			&mut moq_mux::container::Writer::new(&track, &mut group),
-			// Group starts strictly increase, so each access unit presents a second later.
-			&[moq_mux::container::Frame::new(
-				Timestamp::from_micros(sequence as u64 * SECOND).unwrap(),
-				Bytes::from_static(payload),
-			)
-			.with_keyframe(true)],
-		)
-		.unwrap();
-		group.unwrap().finish().unwrap();
-		tokio::time::advance(std::time::Duration::from_millis(10)).await;
-	}
-	let _track = track.finish().unwrap();
-
-	let Err(err) = consumer.next_frame().await else {
-		panic!("the refused access unit did not fail the read");
-	};
-	assert!(err.to_string().contains("corrupt"), "unexpected error: {err}");
-	consumer
-		.next_frame()
-		.await
-		.unwrap()
-		.expect("the next access unit decodes");
-	assert_eq!(consumer.arrival(), Some(landed[1]));
-	assert_eq!(consumer.reader().arrivals.len(), 0, "nothing stays queued");
-}
-
-/// A timestamp two access units share, both still held by the decoder, matches either
-/// of them, so the picture reports none rather than a guess.
-#[tokio::test(start_paused = true)]
-async fn a_repeated_timestamp_reports_no_arrival() {
-	let (broadcast, track) = live_track();
-	let mut consumer = Consumer::new(
-		&broadcast.consume(),
-		&catalog(),
-		"video",
-		Options {
-			decoder: Config {
-				backend: Backend::Named(probe::HOLDING_NAME.into()),
-				..Config::new()
-			},
-			delay: Delay {
-				max: Some(std::time::Duration::from_secs(10)),
-				..Delay::default()
-			},
-			..Options::new()
-		},
-	)
-	.await
-	.unwrap();
-
-	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-	let mut group = None;
-	for keyframe in [true, false] {
-		wire.write(
-			&mut moq_mux::container::Writer::new(&track, &mut group),
-			&[
-				moq_mux::container::Frame::new(Timestamp::ZERO, Bytes::from_static(b"access unit"))
-					.with_keyframe(keyframe),
-			],
-		)
-		.unwrap();
-		tokio::time::advance(std::time::Duration::from_millis(10)).await;
-	}
-	group.unwrap().finish().unwrap();
-	let _track = track.finish().unwrap();
-
-	let mut shown = 0;
-	while consumer.next_frame().await.unwrap().is_some() {
-		assert_eq!(consumer.arrival(), None, "picture {shown} guessed an arrival");
-		shown += 1;
-	}
-	assert!(shown > 0, "the decoder returned no picture");
-}
-
 #[tokio::test(start_paused = true)]
 async fn video_arrivals_move_the_shared_clock() {
 	let (broadcast, track) = live_track();
-	let mut producer = moq_mux::container::Producer::new(
-		track,
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-	);
+	let mut producer = legacy(track);
 	let mut config = catalog();
 	config.framerate = Some(15.0);
 	let mut options = Options::new();
@@ -1408,7 +866,8 @@ async fn video_arrivals_move_the_shared_clock() {
 	let clock = moq_mux::sync::Producer::new(Duration::ZERO);
 	let role = clock.track(moq_mux::container::Kind::Video);
 	let schedule = clock.consume();
-	assert_eq!(consumer.delay(), Duration::from_millis(100));
+	// One frame at the catalog rate, above the 40 ms cold start.
+	assert_eq!(consumer.delay(), Duration::from_millis(67));
 	// Ten seconds paced, then 400 ms flushes. Each access unit is 100 ms apart
 	// on the media timeline, regardless of the catalog's nominal frame rate.
 	for index in 0..200 {
@@ -1436,7 +895,7 @@ async fn video_arrivals_move_the_shared_clock() {
 	}
 	assert!(schedule.delay() >= Duration::from_millis(300), "{:?}", schedule.delay());
 	let held = consumer.delay();
-	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
 	consumer.set_max_delay(Duration::from_secs(1));
 	assert_eq!(consumer.delay(), held);
 }
@@ -1455,15 +914,20 @@ async fn video_delay_floors_and_retention() {
 	config.jitter = Some(Duration::from_millis(150));
 	let mut options = Options::new();
 	options.decoder.backend = Backend::Named(probe::IMMEDIATE_NAME.into());
-	let subscriber = broadcast.consume();
 	for (min, estimate, expected) in [(0, true, 150), (200, true, 200), (40, false, 40)] {
 		options.delay.min = Some(Duration::from_millis(min));
 		options.estimate = estimate;
-		let consumer = Consumer::new(&subscriber, &config, "video", options.clone())
+		let consumer = Consumer::new(&broadcast.consume(), &config, "video", options.clone())
 			.await
 			.unwrap();
 		assert_eq!(consumer.delay(), Duration::from_millis(expected));
 	}
 	options.delay.min = Some(Duration::from_millis(501));
-	assert!(Consumer::new(&subscriber, &config, "video", options).await.is_err());
+	assert!(
+		Consumer::new(&broadcast.consume(), &config, "video", options)
+			.await
+			.is_err()
+	);
 }
+
+mod history;

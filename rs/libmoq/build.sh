@@ -134,9 +134,9 @@ for cmake_file in moq-config.cmake moq-config-version.cmake; do
 done
 
 # The workspace's dual license, plus the notices of Opus (kodecs-opus, through
-# moq-audio) and jpeg-encoder's IJG code (through moq-video) that libmoq links,
+# moq-audio), jpeg-encoder's IJG code, and OpenH264 (through moq-video) that libmoq links,
 # which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG; do
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG LICENSE-OPENH264:LICENSE-OPENH264; do
     cp "$WORKSPACE_DIR/${license%%:*}" "$PACKAGE_DIR/${license##*:}"
 done
 

@@ -12,7 +12,7 @@
 //!
 //! Feeds the driver 8-bit 4:2:0 and takes back Annex-B with in-band SPS/PPS
 //! ahead of every IDR, which is the avc3 shape the H.264 importer expects.
-//! [`Planes`](crate::v4l2::Planes) owns the layout: the driver picks the raw
+//! [`Layout`] owns where the samples go: the driver picks the raw
 //! fourcc, the stride, and the padded row count, and none of the three has to be
 //! what was asked for.
 //!
@@ -36,42 +36,21 @@
 
 use kio::clock::Instant;
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use kodecs_v4l::sys::{
-	V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE, V4L2_CID_MPEG_VIDEO_BITRATE, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-	V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-	V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, V4L2_CID_MPEG_VIDEO_H264_MIN_QP,
-	V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
-	V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP,
-	v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED,
-	v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-	v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED, v4l2_mpeg_video_h264_level,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_3,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
-	v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
-	v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
-};
+use kodecs_v4l::buffer::Flags;
+use kodecs_v4l::control::{self, BitrateMode, Control, FrameSkipMode, H264Level, H264Profile, HeaderMode};
+use kodecs_v4l::m2m::{self, Capture, Dequeue, Encoder, Layout, Output, Queue, Ready, Rect, Request};
+use kodecs_v4l::{Device, Fraction};
 use moq_net::Timestamp;
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Encoded, keyframe_annexb};
-use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
-use crate::{Error, Frame, Size};
+use super::{Backend, Encoded, keyframe_unit};
+use crate::color::{Matrix, Primaries, Range, Transfer};
+use crate::device::v4l2::{self, Node, Role};
+use crate::{Color, Error, Frame, Size};
 
 pub(crate) const NAME: &str = "v4l2";
 
@@ -84,11 +63,11 @@ const ROLE: Role = Role {
 /// Raw frames the driver may hold at once. Enough to keep the hardware fed
 /// while the caller converts the next frame, and no more: every buffer is a
 /// full picture of memory on a board that has little.
-const RAW_BUFFERS: u32 = 4;
+const RAW_BUFFERS: NonZeroU32 = NonZeroU32::new(4).unwrap();
 
 /// Coded buffers. More than [`RAW_BUFFERS`] so a run of large access units
 /// never leaves the encoder with nowhere to write.
-const CODED_BUFFERS: u32 = 8;
+const CODED_BUFFERS: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// How long [`Backend::encode`] waits for the driver to hand a raw buffer back
 /// before giving up on the frame. Reached only if the hardware has stalled:
@@ -113,13 +92,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CARRY_LIMIT: usize = 64 * 1024;
 
 pub(crate) struct V4l2 {
-	device: Device,
+	node: Node,
+	encoder: Encoder,
 	/// The OUTPUT queue: raw frames going in.
-	raw: Queue,
+	raw: Output,
 	/// The CAPTURE queue: coded access units coming back.
-	coded: Queue,
+	coded: Capture,
 	/// Where a raw frame's samples go in a `raw` buffer.
-	planes: Planes,
+	layout: Layout,
+	/// Bytes a raw frame takes in each plane of a `raw` buffer.
+	used: Vec<usize>,
 	size: Size,
 	/// Frames the driver has taken and not yet answered with an access unit.
 	pending: Pending,
@@ -168,40 +150,36 @@ impl V4l2 {
 		let size = config.size();
 		size.validate("V4L2 encode of")?;
 
-		let device = v4l2::open(&ROLE, config.device.video())?;
+		let (node, encoder) = Node::open(&ROLE, config.device.video(), Encoder::new)?;
+		let device = &node.device;
 
 		// Before `VIDIOC_S_FMT`: bcm2835-codec picks its encoder configuration
 		// from the profile and level at format time, and a level set afterwards
 		// does not take.
-		device.set_control(
-			V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-			v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE as i32,
-		)?;
-		device.set_control(V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264_level(config)?)?;
-		device.set_control(
-			V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-			config.keyframe_interval().min(i32::MAX as u32) as i32,
-		)?;
-		set_bitrate(&device, config.resolved_bitrate().as_bps())?;
+		device
+			.set_control(control::H264_PROFILE, H264Profile::ConstrainedBaseline)
+			.map_err(node.err("set the H.264 profile"))?;
+		device
+			.set_control(control::H264_LEVEL, h264_level(config)?)
+			.map_err(node.err("set the H.264 level"))?;
+		device
+			.set_control(
+				control::GOP_SIZE,
+				config.keyframe_interval().min(i32::MAX as u32) as i32,
+			)
+			.map_err(node.err("set the GOP size"))?;
+		set_bitrate(device, config.resolved_bitrate().as_bps()).map_err(node.err("set the bitrate"))?;
 		// Constant rate is what a live uplink wants: the congestion controller
 		// already owns the rate, and a variable-rate encoder would spend it on the
 		// wrong frames.
-		device.try_control(
-			V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-			v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR as i32,
-		);
+		node.try_control(control::BITRATE_MODE, BitrateMode::Cbr);
 		// A driver that skips frames to hold the rate (s5p-mfc's level and buffer
 		// limits) does so by default, so only a request to rule skips out touches
 		// it. Both spellings, since s5p-mfc took the MFC51 one before the generic
 		// one existed. A driver that takes neither may still skip, so it refuses.
 		if config.frame_drops == FrameDrops::Never {
-			let disabled = device.try_control(
-				V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
-				v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
-			) | device.try_control(
-				V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE,
-				v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
-			);
+			let disabled = node.try_control(control::FRAME_SKIP_MODE, FrameSkipMode::Disabled)
+				| node.try_control(control::MFC51_FRAME_SKIP_MODE, FrameSkipMode::Disabled);
 			if !disabled {
 				return Err(super::refuse_frame_drops(
 					NAME,
@@ -210,7 +188,7 @@ impl V4l2 {
 			}
 		}
 		let frame_drops = config.frame_drops;
-		let qp = set_qp(&device, config.qp);
+		let qp = set_qp(&node, config.qp).map_err(node.err("query the quantizer controls"))?;
 
 		// The parameter sets belong in the first access unit rather than on a coded
 		// buffer of their own. A driver left in `HEADER_MODE_SEPARATE`, which is
@@ -218,21 +196,18 @@ impl V4l2 {
 		// timestamp worth publishing them under. Optional because not every driver
 		// has the control, and [`Pending`] carries them into the next access unit
 		// where it does not land.
-		device.try_control(
-			V4L2_CID_MPEG_VIDEO_HEADER_MODE,
-			v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME as i32,
-		);
+		node.try_control(control::HEADER_MODE, HeaderMode::JoinedWithFirstFrame);
 
 		// The two spellings of "repeat the parameter sets", neither of which every
 		// driver has. A subscriber joining at any keyframe needs SPS/PPS in band
 		// ahead of it, so if neither lands the track is only joinable at its first
 		// keyframe and that is worth a warning.
-		let repeat = device.try_control(V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1)
-			| device.try_control(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+		let repeat = node.try_control(control::REPEAT_SEQUENCE_HEADER, true)
+			| node.try_control(control::PREPEND_SPS_PPS_TO_IDR, true);
 		if !repeat {
 			tracing::warn!(
 				encoder = NAME,
-				device = %device.path().display(),
+				device = %node.path().display(),
 				"driver repeats no parameter sets; subscribers can only join at the first keyframe"
 			);
 		}
@@ -240,11 +215,13 @@ impl V4l2 {
 		// A driver without the control keeps to `V4L2_CID_MPEG_VIDEO_GOP_SIZE`
 		// alone, so every group falls on its boundary rather than the caller's.
 		// Said once here; each refused cut then names the backend in its error.
-		let cuts = device.has_control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME);
+		let cuts = device
+			.has_control(control::FORCE_KEY_FRAME)
+			.map_err(node.err("query the keyframe control"))?;
 		if !cuts {
 			tracing::info!(
 				encoder = NAME,
-				device = %device.path().display(),
+				device = %node.path().display(),
 				"driver takes no keyframe request; cuts are refused and groups fall on the GOP boundary"
 			);
 		}
@@ -255,58 +232,66 @@ impl V4l2 {
 		// OUTPUT format from the CAPTURE format it is given, so a raw format
 		// negotiated first is one the driver is free to have replaced by the time
 		// its stride is read.
-		let coded = device.set_format(
-			Dir::Capture,
-			&Request {
-				pixelformat: v4l2::H264,
-				size,
-				sizeimage: Some(coded_size(size)),
-				color: None,
-			},
-		)?;
-		if coded.pixelformat != v4l2::H264 {
+		let coded = encoder
+			.set_format(
+				Queue::Capture,
+				&Request {
+					size: Some(coded_size(size)),
+					..Request::new(size.width, size.height, v4l2::H264)
+				},
+			)
+			.map_err(node.err("set the coded format"))?;
+		if coded.fourcc != v4l2::H264 {
 			return Err(Error::codec(anyhow::anyhow!(
 				"V4L2 encoder answered an H264 request with {}",
-				v4l2::name(coded.pixelformat)
+				coded.fourcc
 			)));
 		}
 
-		let raw = device.set_format(
-			Dir::Output,
-			&Request {
-				pixelformat: v4l2::NV12,
-				size,
-				sizeimage: None,
-				color: Some(config.resolved_color()),
-			},
-		)?;
+		let raw = encoder
+			.set_format(
+				Queue::Output,
+				&Request {
+					color: Some(color(config.resolved_color())?),
+					..Request::new(size.width, size.height, v4l2::NV12)
+				},
+			)
+			.map_err(node.err("set the raw format"))?;
 
 		// Rate control spends the bitrate per unit of time, so it needs to know how
 		// much time a frame is. A driver without the ioctl assumes 30.
-		if let Err(err) = device.set_framerate(Dir::Output, config.framerate) {
+		if let Err(err) = encoder.set_frame_interval(Fraction::new(
+			config.framerate.denominator(),
+			config.framerate.numerator(),
+		)) {
 			tracing::debug!(encoder = NAME, %err, "driver does not take a framerate");
 		}
 
-		let planes = Planes::new(&raw, Rect::whole(size))?;
+		let layout = Layout::new(&raw, Rect::new(size.width, size.height)).map_err(node.err("lay out a raw frame"))?;
+		let used = raw.planes.iter().map(|plane| plane.size as usize).collect();
 
 		tracing::info!(
 			encoder = NAME,
-			device = %device.path().display(),
-			format = v4l2::name(raw.pixelformat),
+			device = %node.path().display(),
+			format = %raw.fourcc,
 			stride = raw.planes[0].stride,
 			width = size.width,
 			height = size.height,
 			"opened H.264 encoder"
 		);
 
-		let raw = Queue::alloc(&device, Dir::Output, raw, RAW_BUFFERS)?;
-		let coded = Queue::alloc(&device, Dir::Capture, coded, CODED_BUFFERS)?;
+		let raw = encoder.output(RAW_BUFFERS).map_err(node.err("allocate raw buffers"))?;
+		let coded = encoder
+			.capture(CODED_BUFFERS)
+			.map_err(node.err("allocate coded buffers"))?;
 
 		Ok(Box::new(Self {
-			device,
+			node,
+			encoder,
 			raw,
 			coded,
-			planes,
+			layout,
+			used,
 			size,
 			pending: Pending::default(),
 			ready: VecDeque::new(),
@@ -341,11 +326,8 @@ impl V4l2 {
 	}
 
 	fn start_queues(&mut self) -> Result<(), Error> {
-		self.raw.stream_on(&self.device)?;
-		while let Some(index) = self.coded.take_free() {
-			self.coded.queue(&self.device, index, &[], Duration::ZERO)?;
-		}
-		self.coded.stream_on(&self.device)
+		self.raw.start().map_err(self.node.err("start the raw queue"))?;
+		self.coded.start().map_err(self.node.err("start the coded queue"))
 	}
 
 	/// Stop both queues, which takes every buffer back from the driver and ends
@@ -359,8 +341,8 @@ impl V4l2 {
 	/// "Reset".
 	fn stop(&mut self) -> Result<(), Error> {
 		self.phase = Phase::Failed;
-		self.raw.stop(&self.device)?;
-		self.coded.stop(&self.device)?;
+		self.raw.stop().map_err(self.node.err("stop the raw queue"))?;
+		self.coded.stop().map_err(self.node.err("stop the coded queue"))?;
 		// Frames the driver handed back unencoded, which no access unit answers,
 		// and a header carried for a stream the reset encoder starts over.
 		self.pending.forget();
@@ -369,22 +351,25 @@ impl V4l2 {
 		Ok(())
 	}
 
-	/// Take a raw buffer, waiting for the driver to release one if it holds them
-	/// all.
-	fn free_buffer(&mut self) -> Result<u32, Error> {
+	/// Wait for the driver to release a raw buffer if it holds them all, for up to
+	/// [`BUFFER_TIMEOUT`].
+	fn wait_free(&mut self) -> Result<(), Error> {
 		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		loop {
 			self.reclaim()?;
-			if let Some(index) = self.raw.take_free() {
-				return Ok(index);
+			if self.raw.buffer().is_some() || Instant::now() >= deadline {
+				return Ok(());
 			}
-			if Instant::now() >= deadline {
-				return Err(Error::codec(anyhow::anyhow!(
-					"V4L2 encoder held every input buffer for {BUFFER_TIMEOUT:?}"
-				)));
-			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::OUTPUT)?;
 		}
+	}
+
+	/// Park until any of `interest` comes, or [`POLL_INTERVAL`] elapses.
+	fn wait(&self, interest: Ready) -> Result<(), Error> {
+		self.encoder
+			.wait(interest, POLL_INTERVAL)
+			.map_err(self.node.err("wait"))?;
+		Ok(())
 	}
 
 	/// Take back every raw buffer the driver has finished reading.
@@ -392,12 +377,11 @@ impl V4l2 {
 	/// A buffer flagged `V4L2_BUF_FLAG_ERROR` is one the driver gave up on, so no
 	/// access unit will ever answer that frame.
 	fn reclaim(&mut self) -> Result<(), Error> {
-		while let Some(buffer) = self.raw.dequeue(&self.device)?.buffer() {
-			if buffer.failed() {
-				tracing::warn!(encoder = NAME, buffer = buffer.index, "V4L2 encoder dropped a frame");
-				self.pending.dropped(buffer.timestamp);
+		while let Some(read) = self.raw.reclaim().map_err(self.node.err("reclaim a raw frame"))? {
+			if read.flags.contains(Flags::ERROR) {
+				tracing::warn!(encoder = NAME, "V4L2 encoder dropped a frame");
+				self.pending.dropped(stamped(read.timestamp));
 			}
-			self.raw.reclaim(buffer.index);
 		}
 		Ok(())
 	}
@@ -411,42 +395,41 @@ impl V4l2 {
 		self.reclaim()?;
 
 		loop {
-			let buffer = match self.coded.dequeue(&self.device)? {
-				Dequeue::Buffer(buffer) => buffer,
+			let frame = match self.coded.dequeue().map_err(self.node.err("dequeue an access unit"))? {
+				Dequeue::Frame(frame) => frame,
 				Dequeue::Empty => return Ok(false),
-				// Past the buffer flagged `V4L2_BUF_FLAG_LAST`, which is the end of a
-				// sequence just as much as the flag itself is.
 				Dequeue::Ended => return Ok(true),
 			};
 
-			let payload = access_unit(self.coded.payload(&buffer, 0), buffer.written(0));
+			let metadata = frame.metadata();
+			let key = stamped(metadata.timestamp);
+			let payload = access_unit(frame.plane(0).unwrap_or_default());
 			// Back to the driver before anything can fail: a coded buffer left out
 			// of the pool is one the encoder never gets to write again.
-			self.coded.queue(&self.device, buffer.index, &[], Duration::ZERO)?;
+			drop(frame);
 
-			if buffer.failed() {
+			if metadata.flags.contains(Flags::ERROR) {
 				// Whatever is in the buffer is not a whole access unit, which is what a
 				// `coded_size` too small for a keyframe produces. Publishing it would
 				// put a truncated NAL in the middle of the track.
 				tracing::warn!(
 					encoder = NAME,
-					buffer = buffer.index,
-					bytes = buffer.bytesused[0],
+					bytes = payload.len(),
 					"V4L2 encoder flagged an access unit bad"
 				);
-				self.pending.dropped(buffer.timestamp);
+				self.pending.dropped(key);
 			} else if !payload.is_empty()
-				&& let Some((payload, timestamp)) = self.pending.matched(buffer.timestamp, payload)
+				&& let Some((payload, timestamp)) = self.pending.matched(key, payload)
 			{
 				// The driver copies the raw buffer's timestamp onto the coded buffer its
 				// work came out on, so this is the picture that was encoded rather than
 				// whatever went in last, and the timestamp is that frame's own.
 				// Read from the bitstream: drivers set `V4L2_BUF_FLAG_KEYFRAME` unevenly.
-				let keyframe = keyframe_annexb(Codec::H264, &payload);
+				let keyframe = keyframe_unit(Codec::H264, &payload);
 				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
-			if buffer.last() {
+			if metadata.flags.contains(Flags::LAST) {
 				return Ok(true);
 			}
 		}
@@ -476,7 +459,7 @@ impl V4l2 {
 		}
 
 		if self.drainable
-			&& let Err(err) = self.device.encoder_cmd(V4L2_ENC_CMD_STOP)
+			&& let Err(err) = self.encoder.drain()
 		{
 			// A driver with no encoder command cannot be asked to stop, so the most
 			// that can be done is to take what it has already finished: complete on a
@@ -522,7 +505,7 @@ impl V4l2 {
 					self.pending.len()
 				)));
 			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::CAPTURE | Ready::OUTPUT)?;
 		}
 
 		if !self.pending.is_empty() {
@@ -539,8 +522,7 @@ impl V4l2 {
 
 		// A stopped encoder accepts OUTPUT buffers but does not process them, so
 		// without this the frames after the boundary would sit in the driver.
-		self.device.encoder_cmd(V4L2_ENC_CMD_START)?;
-		Ok(())
+		self.encoder.resume().map_err(self.node.err("resume after a drain"))
 	}
 
 	/// Take what the codec has already finished, for a driver that cannot be told
@@ -564,7 +546,7 @@ impl V4l2 {
 					self.pending.len()
 				)));
 			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::CAPTURE | Ready::OUTPUT)?;
 		}
 	}
 }
@@ -583,14 +565,15 @@ impl Backend for V4l2 {
 		}
 
 		if cut {
-			// A button control: the value is ignored, the write is the request. It
+			// A button control, whose write is the request. It
 			// applies to the next frame queued, so it goes in ahead of this one, and
 			// before a raw buffer is taken so a refusal strands none. Open already
 			// asked whether the driver has the control, so a refusal here is the
 			// driver going back on its word, which is an error rather than a
 			// quietly mislaid group boundary.
-			self.device
-				.set_control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)
+			self.node
+				.device
+				.set_control(control::FORCE_KEY_FRAME, ())
 				.map_err(|err| {
 					Error::codec(anyhow::anyhow!(
 						"driver refused the keyframe request it advertised: {err}"
@@ -598,19 +581,21 @@ impl Backend for V4l2 {
 				})?;
 		}
 
-		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
 		let key = key(frame.timestamp)?;
+		let stamp = key.try_into().map_err(|_| moq_net::TimeOverflow)?;
 		let i420 = frame.surface.to_i420()?;
 		// Also reclaims finished input buffers, so the codec is drained even when
 		// the caller never asks for output.
-		let index = self.free_buffer()?;
-		if let Err(err) = self.planes.write(&mut self.raw, index, &i420) {
-			self.raw.reclaim(index);
-			return Err(err);
-		}
-
-		let bytesused: Vec<u32> = self.raw.format().planes.iter().map(|plane| plane.sizeimage).collect();
-		self.raw.queue(&self.device, index, &bytesused, key)?;
+		self.wait_free()?;
+		let mut buffer = self.raw.buffer().ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"V4L2 encoder held every input buffer for {BUFFER_TIMEOUT:?}"
+			))
+		})?;
+		i420.write_v4l2(&mut buffer, &self.layout)?;
+		buffer
+			.queue(&self.used, stamp)
+			.map_err(self.node.err("queue a raw frame"))?;
 		self.pending.queued(key, frame.timestamp);
 
 		if self.phase == Phase::Stopped {
@@ -634,7 +619,7 @@ impl Backend for V4l2 {
 		// exactly what the congestion controller wants. A driver that refuses gets
 		// `BitrateUnsupported`, which leaves it encoding at its current rate rather
 		// than stopping it.
-		set_bitrate(&self.device, bitrate).map_err(|err| {
+		set_bitrate(&self.node.device, bitrate).map_err(|err| {
 			tracing::debug!(encoder = NAME, %err, "driver refused a bitrate change");
 			Error::BitrateUnsupported(NAME)
 		})
@@ -676,22 +661,24 @@ impl Backend for V4l2 {
 /// driver has a ceiling control, and is put back when the driver refuses the
 /// ceiling, so a ceiling that does not take leaves the floor as it was. A
 /// floor `qp` asks for itself stays set either way.
-fn set_qp(device: &Device, qp: Qp) -> String {
-	const FLOOR: u32 = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
-	const CEILING: u32 = V4L2_CID_MPEG_VIDEO_H264_MAX_QP;
+fn set_qp(node: &Node, qp: Qp) -> std::io::Result<String> {
+	const FLOOR: Control<i32> = control::H264_MIN_QP;
+	const CEILING: Control<i32> = control::H264_MAX_QP;
+	let device = &node.device;
 	// Writes `value` and names what the driver took, `None` when it refuses.
-	let write = |id: u32, value: u8, name: &str| {
-		device.try_control(id, value.into()).then(|| match device.control(id) {
+	let write = |id: Control<i32>, value: u8, name: &str| {
+		node.try_control(id, value.into()).then(|| match device.control(id) {
 			Ok(took) => format!(", QP {name} {took}"),
 			Err(_) => format!(", QP {name} {value} unconfirmed"),
 		})
 	};
-	let bound = |id: u32, value: Option<u8>, name: &str| {
-		let value = value?;
-		if !device.has_control(id) {
-			return Some(format!(", no QP {name}"));
+	let bound = |id: Control<i32>, value: Option<u8>, name: &str| {
+		let Some(value) = value else { return Ok(None) };
+		if !device.has_control(id)? {
+			return Ok(Some(format!(", no QP {name}")));
 		}
-		Some(write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused")))
+		let wrote = write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused"));
+		Ok::<_, std::io::Error>(Some(wrote))
 	};
 	// The driver's floor, read only when a ceiling might have to lower it.
 	let driver_floor = qp.max.and_then(|_| device.control(FLOOR).ok());
@@ -699,15 +686,15 @@ fn set_qp(device: &Device, qp: Qp) -> String {
 	let (floor, ceiling) = match (qp.min, lowered) {
 		// Only the ceiling asked for, below the driver's floor.
 		(None, Some((max, was))) => {
-			if !device.has_control(CEILING) {
+			if !device.has_control(CEILING)? {
 				(None, Some(", no QP ceiling".to_string()))
 			} else {
-				let floor = bound(FLOOR, Some(max), "floor");
+				let floor = bound(FLOOR, Some(max), "floor")?;
 				match write(CEILING, max, "ceiling") {
 					Some(ceiling) => (floor, Some(ceiling)),
 					None => {
 						let ceiling = Some(format!(", QP ceiling {max} refused"));
-						match device.try_control(FLOOR, was) {
+						match node.try_control(FLOOR, was) {
 							true => (None, ceiling),
 							false => (floor, ceiling),
 						}
@@ -716,15 +703,15 @@ fn set_qp(device: &Device, qp: Qp) -> String {
 			}
 		}
 		(Some(_), Some(_)) => {
-			let floor = bound(FLOOR, qp.min, "floor");
-			(floor, bound(CEILING, qp.max, "ceiling"))
+			let floor = bound(FLOOR, qp.min, "floor")?;
+			(floor, bound(CEILING, qp.max, "ceiling")?)
 		}
 		(_, None) => {
-			let ceiling = bound(CEILING, qp.max, "ceiling");
-			(bound(FLOOR, qp.min, "floor"), ceiling)
+			let ceiling = bound(CEILING, qp.max, "ceiling")?;
+			(bound(FLOOR, qp.min, "floor")?, ceiling)
 		}
 	};
-	[floor, ceiling].into_iter().flatten().collect()
+	Ok([floor, ceiling].into_iter().flatten().collect())
 }
 
 /// The `struct timeval` a frame rides the driver under.
@@ -736,6 +723,12 @@ fn set_qp(device: &Device, qp: Qp) -> String {
 /// [unscaled](Timestamp::unscaled) timestamp, which has no time to carry.
 fn key(timestamp: Timestamp) -> Result<Duration, moq_net::TimeOverflow> {
 	Ok(Duration::from_micros(timestamp.as_micros()? as u64))
+}
+
+/// The [`key`] a buffer came back with. A negative one is no time, so it reads as
+/// zero.
+fn stamped(timestamp: kodecs_v4l::Timestamp) -> Duration {
+	timestamp.try_into().unwrap_or_default()
 }
 
 /// Which frame each coded buffer answers, and what to do with one that answers
@@ -868,8 +861,39 @@ fn join(header: &[u8], payload: &[u8]) -> Bytes {
 	joined.freeze()
 }
 
-fn set_bitrate(device: &Device, bitrate: u64) -> Result<(), Error> {
-	device.set_control(V4L2_CID_MPEG_VIDEO_BITRATE, bitrate.min(i32::MAX as u64) as i32)
+fn set_bitrate(device: &Device, bitrate: u64) -> std::io::Result<()> {
+	device.set_control(control::BITRATE, bitrate.min(i32::MAX as u64) as i32)
+}
+
+/// How V4L2 names a color space, which the encoder may write into the stream so
+/// it says what the pixels actually are.
+///
+/// # Errors
+///
+/// The HLG transfer, which V4L2 has no name for.
+fn color(color: Color) -> Result<m2m::Color, Error> {
+	Ok(m2m::Color {
+		space: match color.primaries {
+			Primaries::Smpte170m => m2m::ColorSpace::Smpte170m,
+			Primaries::Bt470bg => m2m::ColorSpace::Bt470bg,
+			Primaries::Bt709 => m2m::ColorSpace::Bt709,
+			Primaries::Bt2020 => m2m::ColorSpace::Bt2020,
+		},
+		encoding: match color.matrix {
+			Matrix::Bt601 => m2m::Encoding::Bt601,
+			Matrix::Bt709 => m2m::Encoding::Bt709,
+			Matrix::Bt2020 => m2m::Encoding::Bt2020,
+		},
+		transfer: match color.transfer {
+			Transfer::Bt709 => m2m::Transfer::Bt709,
+			Transfer::Pq => m2m::Transfer::Pq,
+			Transfer::Hlg => return Err(Error::Unsupported("V4L2 cannot signal the HLG transfer".into())),
+		},
+		quantization: match color.range {
+			Range::Limited => m2m::Quantization::Limited,
+			Range::Full => m2m::Quantization::Full,
+		},
+	})
 }
 
 /// Whether an Annex-B buffer holds a coded picture.
@@ -885,7 +909,7 @@ fn has_picture(annexb: &[u8]) -> bool {
 
 /// One row of H.264 Table A-1 (level limits), in the units the table uses.
 struct Level {
-	code: v4l2_mpeg_video_h264_level,
+	code: H264Level,
 	/// `MaxMBPS`: macroblocks per second.
 	per_second: u32,
 	/// `MaxFS`: macroblocks per frame.
@@ -894,135 +918,126 @@ struct Level {
 	kbps: u32,
 }
 
-/// The four menu entries added in Linux 5.7, which `videodev2.h` on an older
-/// build host does not have. The values are fixed by the UAPI, so they are
-/// spelled here rather than taken from the bindings.
-const LEVEL_5_2: v4l2_mpeg_video_h264_level = 16;
-const LEVEL_6_0: v4l2_mpeg_video_h264_level = 17;
-const LEVEL_6_1: v4l2_mpeg_video_h264_level = 18;
-const LEVEL_6_2: v4l2_mpeg_video_h264_level = 19;
-
-/// Table A-1, as far as `V4L2_CID_MPEG_VIDEO_H264_LEVEL` spells it. Level 1b
+/// Table A-1, as far as [`H264Level`] spells it. Level 1b
 /// is left out: it fits nothing 1.1 does not.
 const LEVELS: &[Level] = &[
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+		code: H264Level::L1_0,
 		per_second: 1_485,
 		per_frame: 99,
 		kbps: 64,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
+		code: H264Level::L1_1,
 		per_second: 3_000,
 		per_frame: 396,
 		kbps: 192,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
+		code: H264Level::L1_2,
 		per_second: 6_000,
 		per_frame: 396,
 		kbps: 384,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_3,
+		code: H264Level::L1_3,
 		per_second: 11_880,
 		per_frame: 396,
 		kbps: 768,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_0,
+		code: H264Level::L2_0,
 		per_second: 11_880,
 		per_frame: 396,
 		kbps: 2_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_1,
+		code: H264Level::L2_1,
 		per_second: 19_800,
 		per_frame: 792,
 		kbps: 4_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_2,
+		code: H264Level::L2_2,
 		per_second: 20_250,
 		per_frame: 1_620,
 		kbps: 4_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_0,
+		code: H264Level::L3_0,
 		per_second: 40_500,
 		per_frame: 1_620,
 		kbps: 10_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_1,
+		code: H264Level::L3_1,
 		per_second: 108_000,
 		per_frame: 3_600,
 		kbps: 14_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_2,
+		code: H264Level::L3_2,
 		per_second: 216_000,
 		per_frame: 5_120,
 		kbps: 20_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_0,
+		code: H264Level::L4_0,
 		per_second: 245_760,
 		per_frame: 8_192,
 		kbps: 20_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
+		code: H264Level::L4_1,
 		per_second: 245_760,
 		per_frame: 8_192,
 		kbps: 50_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
+		code: H264Level::L4_2,
 		per_second: 522_240,
 		per_frame: 8_704,
 		kbps: 50_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_0,
+		code: H264Level::L5_0,
 		per_second: 589_824,
 		per_frame: 22_080,
 		kbps: 135_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+		code: H264Level::L5_1,
 		per_second: 983_040,
 		per_frame: 36_864,
 		kbps: 240_000,
 	},
 	Level {
-		code: LEVEL_5_2,
+		code: H264Level::L5_2,
 		per_second: 2_073_600,
 		per_frame: 36_864,
 		kbps: 240_000,
 	},
 	Level {
-		code: LEVEL_6_0,
+		code: H264Level::L6_0,
 		per_second: 4_177_920,
 		per_frame: 139_264,
 		kbps: 240_000,
 	},
 	Level {
-		code: LEVEL_6_1,
+		code: H264Level::L6_1,
 		per_second: 8_355_840,
 		per_frame: 139_264,
 		kbps: 480_000,
 	},
 	Level {
-		code: LEVEL_6_2,
+		code: H264Level::L6_2,
 		per_second: 16_711_680,
 		per_frame: 139_264,
 		kbps: 800_000,
 	},
 ];
 
-/// The lowest H.264 level the config fits in, as the
-/// `V4L2_CID_MPEG_VIDEO_H264_LEVEL` menu spells it.
+/// The lowest H.264 level the config fits in.
 ///
 /// All three limits count, not just the frame size: 1080p fits level 4.0 at
 /// 30fps and needs 4.2 at 60, and a level that understates the stream is one a
@@ -1035,7 +1050,7 @@ const LEVELS: &[Level] = &[
 /// A config past level 6.2, which no H.264 level fits and so nothing should be
 /// asked to encode. A driver whose menu stops short of the level chosen refuses
 /// the control instead, which fails the open the same way.
-fn h264_level(config: &Config) -> Result<i32, Error> {
+fn h264_level(config: &Config) -> Result<H264Level, Error> {
 	let size = config.size();
 	let per_frame = size.width.div_ceil(16) * size.height.div_ceil(16);
 	let per_second = (u64::from(per_frame) * u64::from(config.framerate.numerator()))
@@ -1046,7 +1061,7 @@ fn h264_level(config: &Config) -> Result<i32, Error> {
 		.find(|level| {
 			per_frame <= level.per_frame && per_second <= level.per_second as u64 && kbps <= level.kbps as u64
 		})
-		.map(|level| level.code as i32)
+		.map(|level| level.code)
 		.ok_or_else(|| {
 			Error::codec(anyhow::anyhow!(
 				"{size} at {}fps and {kbps} kbit/s exceeds H.264 level 6.2",
@@ -1074,13 +1089,9 @@ fn coded_size(size: Size) -> u32 {
 /// the exact length. Dropping them is only safe because the profile is
 /// constrained baseline, hence CAVLC: a CABAC stream can carry meaningful
 /// `cabac_zero_words` in the same position.
-fn access_unit(buffer: &[u8], bytesused: u32) -> Bytes {
-	let used = (bytesused as usize).min(buffer.len());
-	let end = buffer[..used]
-		.iter()
-		.rposition(|byte| *byte != 0)
-		.map_or(0, |at| at + 1);
-	Bytes::copy_from_slice(&buffer[..end])
+fn access_unit(coded: &[u8]) -> Bytes {
+	let end = coded.iter().rposition(|byte| *byte != 0).map_or(0, |at| at + 1);
+	Bytes::copy_from_slice(&coded[..end])
 }
 
 #[cfg(test)]
@@ -1200,11 +1211,11 @@ mod tests {
 	/// a driver with a different menu ordering still gets a correct level.
 	#[test]
 	fn the_level_clears_the_resolution() {
-		assert_eq!(h264_level(&config(320, 240, 30)).unwrap(), 4); // 1.3
-		assert_eq!(h264_level(&config(640, 480, 30)).unwrap(), 8); // 3.0
-		assert_eq!(h264_level(&config(1280, 720, 30)).unwrap(), 9); // 3.1
-		assert_eq!(h264_level(&config(1920, 1080, 30)).unwrap(), 11); // 4.0
-		assert_eq!(h264_level(&config(3840, 2160, 30)).unwrap(), 15); // 5.1
+		assert_eq!(h264_level(&config(320, 240, 30)).unwrap(), H264Level::L1_3);
+		assert_eq!(h264_level(&config(640, 480, 30)).unwrap(), H264Level::L3_0);
+		assert_eq!(h264_level(&config(1280, 720, 30)).unwrap(), H264Level::L3_1);
+		assert_eq!(h264_level(&config(1920, 1080, 30)).unwrap(), H264Level::L4_0);
+		assert_eq!(h264_level(&config(3840, 2160, 30)).unwrap(), H264Level::L5_1);
 	}
 
 	/// The same picture at twice the rate is twice the macroblocks per second,
@@ -1212,9 +1223,9 @@ mod tests {
 	/// 4.0, and 720p60 is 3.2.
 	#[test]
 	fn the_level_clears_the_framerate() {
-		assert_eq!(h264_level(&config(1920, 1080, 60)).unwrap(), 13); // 4.2
-		assert_eq!(h264_level(&config(1280, 720, 60)).unwrap(), 10); // 3.2
-		assert_eq!(h264_level(&config(320, 240, 60)).unwrap(), 6); // 2.1
+		assert_eq!(h264_level(&config(1920, 1080, 60)).unwrap(), H264Level::L4_2);
+		assert_eq!(h264_level(&config(1280, 720, 60)).unwrap(), H264Level::L3_2);
+		assert_eq!(h264_level(&config(320, 240, 60)).unwrap(), H264Level::L2_1);
 	}
 
 	/// The bitrate is the third column. A 720p30 stream is level 3.1 until it is
@@ -1223,9 +1234,9 @@ mod tests {
 	fn the_level_clears_the_bitrate() {
 		let mut config = config(1280, 720, 30);
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(14_000_000));
-		assert_eq!(h264_level(&config).unwrap(), 9); // 3.1
+		assert_eq!(h264_level(&config).unwrap(), H264Level::L3_1);
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(14_000_001));
-		assert_eq!(h264_level(&config).unwrap(), 10); // 3.2
+		assert_eq!(h264_level(&config).unwrap(), H264Level::L3_2);
 	}
 
 	/// The menu runs to 6.2, and 4K60 is already past 5.1: nothing is quietly
@@ -1233,9 +1244,9 @@ mod tests {
 	/// level to ask for at all.
 	#[test]
 	fn the_level_runs_to_the_end_of_the_menu() {
-		assert_eq!(h264_level(&config(3840, 2160, 60)).unwrap(), 16); // 5.2
-		assert_eq!(h264_level(&config(7680, 4320, 60)).unwrap(), 18); // 6.1
-		assert_eq!(h264_level(&config(7680, 4320, 120)).unwrap(), 19); // 6.2
+		assert_eq!(h264_level(&config(3840, 2160, 60)).unwrap(), H264Level::L5_2);
+		assert_eq!(h264_level(&config(7680, 4320, 60)).unwrap(), H264Level::L6_1);
+		assert_eq!(h264_level(&config(7680, 4320, 120)).unwrap(), H264Level::L6_2);
 		assert!(h264_level(&config(7680, 4320, 240)).is_err());
 	}
 
@@ -1426,10 +1437,8 @@ mod tests {
 	#[test]
 	fn padding_is_not_part_of_the_access_unit() {
 		let buffer = [0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 0];
-		assert_eq!(&access_unit(&buffer, 10)[..], &[0, 0, 0, 1, 0x65, 0x88]);
-		assert!(access_unit(&[0; 8], 8).is_empty());
-		// `bytesused` past the mapping is clamped rather than trusted.
-		assert_eq!(access_unit(&buffer, 64).len(), 6);
+		assert_eq!(&access_unit(&buffer)[..], &[0, 0, 0, 1, 0x65, 0x88]);
+		assert!(access_unit(&[0; 8]).is_empty());
 	}
 
 	/// A driver that took the frame-skip control codes every frame, even under a

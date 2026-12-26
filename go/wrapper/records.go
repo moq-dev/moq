@@ -78,7 +78,7 @@ type DatagramInfo = ffi.MoqDatagramInfo
 
 // Delay is how far behind the live edge a subscriber or decoder plays: where it starts, and
 // how late it may fall. The zero Delay is moq-net's default, no Min and a zero Max, which
-// starts at the newest group and skips a superseded group at once.
+// starts at the newest group and never waits for an older one.
 type Delay struct {
 	// Min is the target latency: the playout or jitter-buffer delay held behind the live edge,
 	// or nil to leave it unstated. Once stated, zero included, a Range with no Start is a live
@@ -86,10 +86,13 @@ type Delay struct {
 	// allows, and a decoder starts it as zero. A range with a Start ignores it, and a missing
 	// group is given up by Max alone. A Min past Max starts a live join no further back than the
 	// group covering the point Max behind the live edge, since the publisher serves no older
-	// group. moq-lite-07 sends it upstream.
+	// group. No subscription carries it.
+	//
+	// Deprecated: state only Max. Delivery, a max delay and an order, replaces Delay in 0.23.
 	Min *time.Duration
-	// Max is how far a non-latest group may fall behind the live edge before it is skipped. Zero
-	// skips immediately; a larger value tolerates that much reordering. With no range Start
+	// Max is how far a non-latest group may fall behind the live edge before a read stops waiting for
+	// it. One already here is still returned, though a media reader passes over it too. Zero never
+	// waits behind a newer group; a larger value tolerates that much reordering. With no range Start
 	// and a nil Min, join this far behind live, or read from the oldest cached group with
 	// MaxUnlimited. A range with a Start is history, delivered in full.
 	Max time.Duration
@@ -118,7 +121,7 @@ func delayFromFFI(d ffi.MoqDelay) Delay {
 }
 
 // Subscription holds subscriber-side delivery preferences: the Delay (where a range with no
-// start begins and how late a non-latest group may fall before it is skipped) and the ranges
+// start begins and how late a non-latest group may fall before a read stops waiting for it) and the ranges
 // of the track to deliver, each with its own priority and order (nil for one Range with no
 // start at priority 0, while an empty non-nil slice asks for nothing). With nil ranges,
 // media readers request buffered or historical groups oldest first, including decoder
@@ -131,7 +134,7 @@ type Subscription struct {
 }
 
 // DefaultSubscription returns moq-net's defaults, whose zero Delay (no Min, a zero Max) starts
-// at the newest group and skips a superseded group at once. A nil *Subscription means the same.
+// at the newest group and never waits for an older one. A nil *Subscription means the same.
 func DefaultSubscription() Subscription {
 	d := ffi.MoqSubscriptionDefaults()
 	var ranges []Range

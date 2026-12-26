@@ -90,6 +90,15 @@ impl Scratch {
 		}
 	}
 
+	/// Refuse what the encoder last wrote to [`next_buffer`](Self::next_buffer) if any object in it
+	/// repeats a key.
+	pub(crate) fn check(&mut self) -> crate::Result<()> {
+		match self.memo.as_mut() {
+			Some(memo) => crate::strict::check(&memo.next.doc, memo.check.get_mut()),
+			None => crate::strict::check(&self.unmemoized, &mut Default::default()),
+		}
+	}
+
 	fn buffer(&mut self, depth: usize) -> &mut Vec<u8> {
 		if self.bytes.len() <= depth {
 			self.bytes.resize_with(depth + 1, Vec::new);
@@ -213,7 +222,7 @@ pub(crate) struct PatchBytes {
 
 /// Diff directly into JSON bytes, reusing child buffers across updates. This never reads or
 /// records the [`Memo`]; an encoder diffs through [`serialized`] instead.
-fn bytes<T: Serialize + ?Sized>(old: &Value, new: &T, scratch: &RefCell<Scratch>) -> Result<PatchBytes, String> {
+fn bytes<T: Serialize + ?Sized>(old: &Value, new: &T, scratch: &RefCell<Scratch>) -> crate::Result<PatchBytes> {
 	let forced = Cell::new(false);
 	let node = new.serialize(Differ {
 		baseline: old,
@@ -234,7 +243,7 @@ fn bytes<T: Serialize + ?Sized>(old: &Value, new: &T, scratch: &RefCell<Scratch>
 /// rather than once per type in every crate that publishes one. A table's rows are serialized once,
 /// an unchanged row costs a byte compare, and only a changed root entry is scanned, or parsed and
 /// diffed as a `Value`. Without a memo, the whole value is parsed and diffed that way.
-pub(crate) fn serialized(old: &Value, scratch: &RefCell<Scratch>) -> Result<PatchBytes, String> {
+pub(crate) fn serialized(old: &Value, scratch: &RefCell<Scratch>) -> crate::Result<PatchBytes> {
 	// Taken for the walk, so the diff below can borrow the rest of the scratch.
 	let (memo, unmemoized) = {
 		let mut scratch = scratch.borrow_mut();
@@ -253,15 +262,17 @@ pub(crate) fn serialized(old: &Value, scratch: &RefCell<Scratch>) -> Result<Patc
 			let node = match memo.next.doc.first() {
 				Some(b'{') => entries(differ, &mut memo),
 				// Any other root forces a snapshot; the diff only says whether it changed.
-				_ => serde_json::from_slice::<Value>(&memo.next.doc)
-					.map_err(|err| Error(err.to_string()))
+				// Checked first, since a parse keeps the last of a repeated key.
+				_ => crate::strict::check(&memo.next.doc, memo.check.get_mut())
+					.and_then(|()| Ok(serde_json::from_slice::<Value>(&memo.next.doc)?))
+					.map_err(Error)
 					.and_then(|new| new.serialize(differ)),
 			};
 			scratch.borrow_mut().memo = Some(memo);
 			patch(old, node, &forced, scratch)
 		}
 		None => serde_json::from_slice::<Value>(&unmemoized)
-			.map_err(|err| err.to_string())
+			.map_err(Into::into)
 			.and_then(|new| bytes(old, &new, scratch)),
 	};
 	scratch.borrow_mut().unmemoized = unmemoized;
@@ -271,7 +282,7 @@ pub(crate) fn serialized(old: &Value, scratch: &RefCell<Scratch>) -> Result<Patc
 /// Diff each root entry of the compact object in `memo.next` against the baseline, recording where
 /// each one lies.
 fn entries(differ: Differ<'_>, memo: &mut Memo) -> Result<Node, Error> {
-	let malformed = || Error("serde_json emitted a malformed object".into());
+	let malformed = || Error::json("serde_json emitted a malformed object");
 	let Memo { current, next, check } = memo;
 	let (current, check, new) = (&*current, &*check, &next.doc);
 	let mut map = differ.serialize_map(None)?;
@@ -311,8 +322,8 @@ fn entries(differ: Differ<'_>, memo: &mut Memo) -> Result<Node, Error> {
 				// Checked first, since a parse keeps the last of a repeated key where the value diff
 				// refuses it.
 				let value = &new[key_end + 1..end];
-				crate::strict::check(value, &mut check.borrow_mut()).map_err(|err| Error(err.to_string()))?;
-				let value: Value = serde_json::from_slice(value).map_err(|err| Error(err.to_string()))?;
+				crate::strict::check(value, &mut check.borrow_mut()).map_err(Error)?;
+				let value: Value = serde_json::from_slice(value).map_err(Error::json)?;
 				let (child, existed) = differ.child(&key);
 				(value.serialize(child)?, existed)
 			}
@@ -369,7 +380,7 @@ fn patch(
 	node: Result<Node, Error>,
 	forced: &Cell<bool>,
 	scratch: &RefCell<Scratch>,
-) -> Result<PatchBytes, String> {
+) -> crate::Result<PatchBytes> {
 	match node {
 		Ok(Node::Same) => Ok(PatchBytes {
 			patch: Vec::new(),
@@ -445,7 +456,7 @@ impl<'a> Differ<'a> {
 		if self.depth == 0 {
 			bytes.reserve(capacity);
 		}
-		serde_json::to_writer(bytes, value).map_err(|err| Error(err.to_string()))?;
+		serde_json::to_writer(bytes, value).map_err(Error::json)?;
 		Ok(Node::Diff)
 	}
 }
@@ -508,7 +519,8 @@ fn lockstep(
 /// left to the value diff rather than parsed (inside an array, or a string, it would be data). So is
 /// a replacement that repeats a key, for the value diff to refuse.
 fn replace(new: &[u8], patch: &mut Vec<u8>, forced: &mut bool, check: &RefCell<crate::strict::Scratch>) -> Option<()> {
-	match new {
+	// A `RawValue` keeps the whitespace around its members.
+	match new.trim_ascii() {
 		b"null" => *forced = true,
 		[b'{', ..] if new.windows(4).any(|window| window == b"null") => return None,
 		[b'{' | b'[', ..] if crate::strict::check(new, &mut check.borrow_mut()).is_err() => return None,
@@ -553,11 +565,17 @@ fn skip(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// Minimal serde error for the diffing serializer. JSON-shaped data never produces one in practice.
 #[derive(Debug)]
-struct Error(String);
+struct Error(crate::Error);
+
+impl Error {
+	fn json(err: impl std::fmt::Display) -> Self {
+		Error(crate::Error::Json(err.to_string()))
+	}
+}
 
 impl std::fmt::Display for Error {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str(&self.0)
+		self.0.fmt(f)
 	}
 }
 
@@ -565,13 +583,13 @@ impl std::error::Error for Error {}
 
 impl serde::ser::Error for Error {
 	fn custom<M: std::fmt::Display>(msg: M) -> Self {
-		Error(msg.to_string())
+		Error::json(msg)
 	}
 }
 
 /// Build a Value with no diffing (used for array elements, which merge patch replaces wholesale).
 fn to_plain<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
-	serde_json::to_value(value).map_err(|e| Error(e.to_string()))
+	serde_json::to_value(value).map_err(Error::json)
 }
 
 impl<'a> Serializer for Differ<'a> {
@@ -803,7 +821,7 @@ impl SeqDiff<'_> {
 			if bytes.len() > 1 {
 				bytes.push(b',');
 			}
-			serde_json::to_writer(&mut *bytes, item).map_err(|err| Error(err.to_string()))?;
+			serde_json::to_writer(&mut *bytes, item).map_err(Error::json)?;
 		}
 		self.changed = true;
 		Ok(())
@@ -839,7 +857,7 @@ impl SerializeSeq for SeqDiff<'_> {
 			if bytes.len() > 1 {
 				bytes.push(b',');
 			}
-			serde_json::to_writer(bytes, value).map_err(|err| Error(err.to_string()))?;
+			serde_json::to_writer(bytes, value).map_err(Error::json)?;
 		}
 		self.len += 1;
 		Ok(())
@@ -912,7 +930,7 @@ impl MapDiff<'_> {
 		} else {
 			bytes.push(b',');
 		}
-		serde_json::to_writer(&mut *bytes, key).map_err(|err| Error(err.to_string()))?;
+		serde_json::to_writer(&mut *bytes, key).map_err(Error::json)?;
 		bytes.push(b':');
 		if let Some(child) = child {
 			let (parents, children) = scratch.bytes.split_at_mut(child);
@@ -936,7 +954,7 @@ impl MapDiff<'_> {
 		let seen = &mut scratch.seen[self.differ.depth];
 		if self.seen_len > 0 {
 			match seen[self.seen_len - 1].as_str().cmp(key) {
-				std::cmp::Ordering::Equal => return Err(Error("duplicate JSON object key".into())),
+				std::cmp::Ordering::Equal => return Err(Error(crate::Error::DuplicateKey)),
 				std::cmp::Ordering::Greater => self.ordered = false,
 				std::cmp::Ordering::Less => {}
 			}
@@ -957,7 +975,7 @@ impl MapDiff<'_> {
 			let seen = &mut scratch.seen[self.differ.depth][..self.seen_len];
 			seen.sort_unstable();
 			if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-				return Err(Error("duplicate JSON object key".into()));
+				return Err(Error(crate::Error::DuplicateKey));
 			}
 		}
 		if let Value::Object(base) = self.differ.baseline
@@ -990,7 +1008,7 @@ impl MapDiff<'_> {
 					} else {
 						out.push(b',');
 					}
-					serde_json::to_writer(&mut *out, key).map_err(|err| Error(err.to_string()))?;
+					serde_json::to_writer(&mut *out, key).map_err(Error::json)?;
 					out.extend_from_slice(b":null");
 					self.entries += 1;
 				}
@@ -1153,22 +1171,22 @@ impl Serializer for KeySer<'_> {
 		value.serialize(self)
 	}
 	fn serialize_f32(self, _v: f32) -> Result<(), Error> {
-		Err(Error("float map key".into()))
+		Err(Error::json("float map key"))
 	}
 	fn serialize_f64(self, _v: f64) -> Result<(), Error> {
-		Err(Error("float map key".into()))
+		Err(Error::json("float map key"))
 	}
 	fn serialize_bytes(self, _v: &[u8]) -> Result<(), Error> {
-		Err(Error("bytes map key".into()))
+		Err(Error::json("bytes map key"))
 	}
 	fn serialize_none(self) -> Result<(), Error> {
-		Err(Error("null map key".into()))
+		Err(Error::json("null map key"))
 	}
 	fn serialize_unit(self) -> Result<(), Error> {
-		Err(Error("unit map key".into()))
+		Err(Error::json("unit map key"))
 	}
 	fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Error> {
-		Err(Error("unit struct map key".into()))
+		Err(Error::json("unit struct map key"))
 	}
 	fn serialize_newtype_variant<T: Serialize + ?Sized>(
 		self,
@@ -1177,16 +1195,16 @@ impl Serializer for KeySer<'_> {
 		_variant: &'static str,
 		_value: &T,
 	) -> Result<(), Error> {
-		Err(Error("newtype variant map key".into()))
+		Err(Error::json("newtype variant map key"))
 	}
 	fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Error> {
-		Err(Error("seq map key".into()))
+		Err(Error::json("seq map key"))
 	}
 	fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Error> {
-		Err(Error("tuple map key".into()))
+		Err(Error::json("tuple map key"))
 	}
 	fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, Error> {
-		Err(Error("tuple struct map key".into()))
+		Err(Error::json("tuple struct map key"))
 	}
 	fn serialize_tuple_variant(
 		self,
@@ -1195,13 +1213,13 @@ impl Serializer for KeySer<'_> {
 		_variant: &'static str,
 		_len: usize,
 	) -> Result<Self::SerializeTupleVariant, Error> {
-		Err(Error("tuple variant map key".into()))
+		Err(Error::json("tuple variant map key"))
 	}
 	fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Error> {
-		Err(Error("map map key".into()))
+		Err(Error::json("map map key"))
 	}
 	fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Error> {
-		Err(Error("struct map key".into()))
+		Err(Error::json("struct map key"))
 	}
 	fn serialize_struct_variant(
 		self,
@@ -1210,510 +1228,9 @@ impl Serializer for KeySer<'_> {
 		_variant: &'static str,
 		_len: usize,
 	) -> Result<Self::SerializeStructVariant, Error> {
-		Err(Error("struct variant map key".into()))
+		Err(Error::json("struct variant map key"))
 	}
 }
 
 #[cfg(test)]
-mod test {
-	use super::*;
-	use serde_json::{Map, json};
-
-	/// A straightforward Value-vs-Value merge-patch diff, used only as a test oracle: the production
-	/// `diff` (the serializer) must agree with it on every case.
-	fn reference(old: &Value, new: &Value) -> Diff {
-		fn objects(
-			old: &Map<String, Value>,
-			new: &Map<String, Value>,
-			patch: &mut Map<String, Value>,
-			forced: &mut bool,
-		) {
-			for key in old.keys() {
-				if !new.contains_key(key) {
-					patch.insert(key.clone(), Value::Null);
-				}
-			}
-			for (key, new_val) in new {
-				let old_val = old.get(key);
-				if old_val == Some(new_val) {
-					continue;
-				}
-				if let (Some(Value::Object(old_obj)), Value::Object(new_obj)) = (old_val, new_val) {
-					let mut sub = Map::new();
-					objects(old_obj, new_obj, &mut sub, forced);
-					if !sub.is_empty() {
-						patch.insert(key.clone(), Value::Object(sub));
-					}
-					continue;
-				}
-				if new_val.is_null() {
-					*forced = true;
-				}
-				patch.insert(key.clone(), new_val.clone());
-			}
-		}
-
-		if let (Value::Object(old_obj), Value::Object(new_obj)) = (old, new) {
-			let mut patch = Map::new();
-			let mut forced = false;
-			objects(old_obj, new_obj, &mut patch, &mut forced);
-			Diff {
-				patch: Value::Object(patch),
-				forced_snapshot: forced,
-			}
-		} else {
-			Diff {
-				patch: new.clone(),
-				forced_snapshot: true,
-			}
-		}
-	}
-
-	/// The serializer must produce the same patch and forced flag as the reference oracle, and (when
-	/// not forced) applying the patch to `old` must reproduce `new`.
-	fn check(old: Value, new: Value) {
-		let want = reference(&old, &new);
-		let got = diff(&old, &new);
-		assert_eq!(got.patch, want.patch, "patch mismatch for {old} -> {new}");
-		assert_eq!(
-			got.forced_snapshot, want.forced_snapshot,
-			"forced mismatch for {old} -> {new}"
-		);
-		if !got.forced_snapshot {
-			let mut applied = old.clone();
-			json_patch::merge(&mut applied, &got.patch);
-			assert_eq!(applied, new, "patch did not roundtrip for {old} -> {new}");
-		}
-	}
-
-	#[test]
-	fn replacing_scalar_with_empty_object_is_a_change() {
-		check(json!({ "value": 1 }), json!({ "value": {} }));
-		check(json!({ "value": null }), json!({ "value": {} }));
-		let result = diff(&json!(1), &json!({}));
-		assert!(result.forced_snapshot);
-		assert_eq!(result.patch, json!({}));
-	}
-
-	#[test]
-	fn duplicate_serialized_map_keys_force_a_snapshot() {
-		struct Duplicate;
-		impl Serialize for Duplicate {
-			fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-				let mut map = serializer.serialize_map(Some(3))?;
-				map.serialize_entry("key", &1)?;
-				map.serialize_entry("other", &2)?;
-				map.serialize_entry("key", &3)?;
-				map.end()
-			}
-		}
-		assert!(diff(&json!({ "key": 1, "other": 2 }), &Duplicate).forced_snapshot);
-	}
-
-	#[test]
-	fn emptying_a_map_removes_every_key() {
-		// No key is serialized at the emptied map's depth, so nothing has sized the
-		// scratch for it yet.
-		check(json!({ "a": 1 }), json!({}));
-		check(json!({ "a": 1, "b": 2 }), json!({}));
-		check(json!({ "x": { "a": 1 } }), json!({ "x": {} }));
-	}
-
-	#[test]
-	fn added_null_key_forces_snapshot() {
-		check(json!({ "a": 1 }), json!({ "a": 1, "x": null }));
-		check(
-			json!({ "items": [{ "a": 1 }] }),
-			json!({ "items": [{ "a": 1, "x": null }] }),
-		);
-	}
-
-	#[test]
-	fn unchanged_object_is_empty_patch() {
-		let result = diff(&json!({ "a": 1, "o": { "x": 1 } }), &json!({ "a": 1, "o": { "x": 1 } }));
-		assert!(!result.forced_snapshot);
-		assert_eq!(result.patch, json!({}));
-	}
-
-	#[test]
-	fn unchanged_array_is_pruned() {
-		let result = diff(&json!({ "a": [1, 2, 3], "b": 1 }), &json!({ "a": [1, 2, 3], "b": 2 }));
-		assert_eq!(
-			result.patch,
-			json!({ "b": 2 }),
-			"an unchanged array stays out of the patch"
-		);
-	}
-
-	#[test]
-	fn nested_array_is_delta() {
-		check(json!({ "o": { "x": 1 } }), json!({ "o": { "x": 1, "list": [1] } }));
-	}
-
-	#[test]
-	fn array_of_objects_replaces_wholesale() {
-		check(
-			json!({ "items": [{ "id": 1, "v": 1 }, { "id": 2, "v": 2 }] }),
-			json!({ "items": [{ "id": 1, "v": 9 }, { "id": 2, "v": 2 }] }),
-		);
-	}
-
-	#[test]
-	fn nested_null_forces_snapshot() {
-		let old = json!({ "o": { "x": 1 } });
-		let new = json!({ "o": { "x": null } });
-		assert!(diff(&old, &new).forced_snapshot);
-		assert_eq!(diff(&old, &new).forced_snapshot, reference(&old, &new).forced_snapshot);
-	}
-
-	#[test]
-	fn replacing_scalar_with_object() {
-		check(json!({ "a": 5 }), json!({ "a": { "x": 1 } }));
-	}
-
-	#[test]
-	fn non_object_root_forces_snapshot() {
-		let result = diff(&json!(1), &json!(2));
-		assert!(result.forced_snapshot);
-		assert_eq!(result.patch, json!(2));
-	}
-
-	#[test]
-	fn array_root_forces_snapshot() {
-		let result = diff(&json!([1, 2]), &json!([1, 2, 3]));
-		assert!(result.forced_snapshot);
-		assert_eq!(result.patch, json!([1, 2, 3]));
-	}
-
-	#[test]
-	fn unchanged_scalar_root_is_not_forced() {
-		// An equal non-object root is a no-op (empty patch), matching the producer's dedup.
-		let result = diff(&json!(7), &json!(7));
-		assert!(!result.forced_snapshot);
-		assert_eq!(result.patch, json!({}));
-	}
-
-	#[test]
-	fn floats_and_bools_and_strings() {
-		check(
-			json!({ "f": 1.5, "b": true, "s": "hi" }),
-			json!({ "f": 2.5, "b": false, "s": "bye" }),
-		);
-	}
-
-	// ---- Typed structs (the serializer's whole point: diff `T` without building its Value) ----
-
-	#[derive(serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
-	struct Doc {
-		#[serde(skip_serializing_if = "Option::is_none")]
-		video: Option<String>,
-		#[serde(skip_serializing_if = "Option::is_none")]
-		scte35: Option<u32>,
-		count: u64,
-		tags: Vec<String>,
-	}
-
-	/// Diff a typed struct against the Value of a prior typed struct; the patch must roundtrip.
-	fn check_struct(old: &Doc, new: &Doc) {
-		let old_value = serde_json::to_value(old).unwrap();
-		let result = diff(&old_value, new);
-
-		// Cross-check against the oracle fed the equivalent Values.
-		let new_value = serde_json::to_value(new).unwrap();
-		let want = reference(&old_value, &new_value);
-		assert_eq!(result.patch, want.patch, "struct patch differs from oracle");
-		assert_eq!(result.forced_snapshot, want.forced_snapshot);
-
-		if !result.forced_snapshot {
-			let mut applied = old_value;
-			json_patch::merge(&mut applied, &result.patch);
-			assert_eq!(applied, new_value, "struct patch did not roundtrip");
-		}
-	}
-
-	#[test]
-	fn struct_field_change() {
-		check_struct(
-			&Doc {
-				count: 1,
-				tags: vec!["a".into()],
-				..Default::default()
-			},
-			&Doc {
-				count: 2,
-				tags: vec!["a".into()],
-				..Default::default()
-			},
-		);
-	}
-
-	#[test]
-	fn struct_option_some_to_none_is_deletion() {
-		// A skipped field (None) must become a null deletion of the previously-present key.
-		let result = diff(
-			&serde_json::to_value(Doc {
-				video: Some("v1".into()),
-				count: 1,
-				..Default::default()
-			})
-			.unwrap(),
-			&Doc {
-				video: None,
-				count: 1,
-				..Default::default()
-			},
-		);
-		assert!(!result.forced_snapshot, "deleting a skipped key is clean");
-		assert_eq!(result.patch, json!({ "video": null }));
-		check_struct(
-			&Doc {
-				video: Some("v1".into()),
-				count: 1,
-				..Default::default()
-			},
-			&Doc {
-				video: None,
-				count: 1,
-				..Default::default()
-			},
-		);
-	}
-
-	#[test]
-	fn struct_option_none_to_some_is_addition() {
-		check_struct(
-			&Doc {
-				count: 1,
-				..Default::default()
-			},
-			&Doc {
-				scte35: Some(42),
-				count: 1,
-				..Default::default()
-			},
-		);
-	}
-
-	#[test]
-	fn struct_unchanged_is_empty_patch() {
-		let doc = Doc {
-			video: Some("v".into()),
-			scte35: Some(1),
-			count: 7,
-			tags: vec!["x".into(), "y".into()],
-		};
-		let result = diff(&serde_json::to_value(&doc).unwrap(), &doc);
-		assert!(!result.forced_snapshot);
-		assert_eq!(result.patch, json!({}));
-	}
-
-	#[test]
-	fn struct_vec_changes_wholesale() {
-		check_struct(
-			&Doc {
-				count: 1,
-				tags: vec!["a".into(), "b".into()],
-				..Default::default()
-			},
-			&Doc {
-				count: 1,
-				tags: vec!["a".into(), "c".into()],
-				..Default::default()
-			},
-		);
-	}
-
-	#[derive(serde::Serialize)]
-	struct Nested {
-		inner: Inner,
-		name: String,
-	}
-	#[derive(serde::Serialize)]
-	struct Inner {
-		a: u32,
-		b: u32,
-	}
-
-	#[test]
-	fn nested_struct_only_changed_field() {
-		let old = serde_json::to_value(Nested {
-			inner: Inner { a: 1, b: 2 },
-			name: "n".into(),
-		})
-		.unwrap();
-		let new = Nested {
-			inner: Inner { a: 1, b: 9 },
-			name: "n".into(),
-		};
-		let result = diff(&old, &new);
-		assert_eq!(result.patch, json!({ "inner": { "b": 9 } }));
-		assert!(!result.forced_snapshot);
-	}
-
-	#[derive(serde::Serialize)]
-	enum Tag {
-		Active,
-		Idle,
-	}
-
-	#[derive(serde::Serialize)]
-	struct Stated {
-		state: Tag,
-		seq: u32,
-	}
-
-	#[test]
-	fn unit_enum_variant_is_string() {
-		// Externally-tagged unit variants serialize as the variant name string.
-		let old = serde_json::to_value(Stated {
-			state: Tag::Active,
-			seq: 1,
-		})
-		.unwrap();
-		assert_eq!(old, json!({ "state": "Active", "seq": 1 }));
-		let result = diff(
-			&old,
-			&Stated {
-				state: Tag::Idle,
-				seq: 1,
-			},
-		);
-		assert!(!result.forced_snapshot);
-		assert_eq!(result.patch, json!({ "state": "Idle" }));
-	}
-
-	/// Diff a typed value against the Value of a prior value: the patch must match the oracle fed the
-	/// equivalent Values, and roundtrip.
-	fn check_typed<T: Serialize>(old: &Value, new: &T) {
-		let new_value = serde_json::to_value(new).unwrap();
-		let want = reference(old, &new_value);
-		let got = diff(old, new);
-		assert_eq!(got.patch, want.patch, "patch differs from oracle");
-		assert_eq!(got.forced_snapshot, want.forced_snapshot, "forced differs from oracle");
-		if !got.forced_snapshot {
-			let mut applied = old.clone();
-			json_patch::merge(&mut applied, &got.patch);
-			assert_eq!(applied, new_value, "patch did not roundtrip");
-		}
-	}
-
-	#[derive(serde::Serialize)]
-	enum Payload {
-		Newtype(u32),
-		Tuple(u32, String),
-		Struct { x: u32, y: u32 },
-	}
-
-	#[derive(serde::Serialize)]
-	struct Holder {
-		payload: Payload,
-		seq: u32,
-	}
-
-	#[test]
-	fn newtype_variant_keeps_its_tag() {
-		// Regression: a newtype variant must serialize as `{ "Newtype": v }`, not collapse to `v`.
-		let old = serde_json::to_value(Holder {
-			payload: Payload::Newtype(1),
-			seq: 0,
-		})
-		.unwrap();
-		assert_eq!(old, json!({ "payload": { "Newtype": 1 }, "seq": 0 }));
-		let result = diff(
-			&old,
-			&Holder {
-				payload: Payload::Newtype(2),
-				seq: 0,
-			},
-		);
-		assert_eq!(result.patch, json!({ "payload": { "Newtype": 2 } }));
-		check_typed(
-			&old,
-			&Holder {
-				payload: Payload::Newtype(2),
-				seq: 0,
-			},
-		);
-	}
-
-	#[test]
-	fn tuple_variant_keeps_its_tag() {
-		let old = serde_json::to_value(Holder {
-			payload: Payload::Tuple(1, "a".into()),
-			seq: 0,
-		})
-		.unwrap();
-		assert_eq!(old, json!({ "payload": { "Tuple": [1, "a"] }, "seq": 0 }));
-		check_typed(
-			&old,
-			&Holder {
-				payload: Payload::Tuple(2, "a".into()),
-				seq: 0,
-			},
-		);
-	}
-
-	#[test]
-	fn struct_variant_keeps_its_tag() {
-		let old = serde_json::to_value(Holder {
-			payload: Payload::Struct { x: 1, y: 2 },
-			seq: 0,
-		})
-		.unwrap();
-		assert_eq!(old, json!({ "payload": { "Struct": { "x": 1, "y": 2 } }, "seq": 0 }));
-		check_typed(
-			&old,
-			&Holder {
-				payload: Payload::Struct { x: 1, y: 9 },
-				seq: 0,
-			},
-		);
-	}
-
-	#[derive(serde::Deserialize)]
-	struct Vector {
-		name: String,
-		old: Value,
-		new: Value,
-		forced: bool,
-		patch: Option<Value>,
-	}
-
-	/// Shared cross-impl fixture: the TS suite (js/json) asserts the same vectors so both
-	/// implementations agree on every snapshot/delta decision and patch shape.
-	#[test]
-	fn golden_vectors() {
-		let vectors: Vec<Vector> = serde_json::from_str(include_str!("../tests/vectors.json")).unwrap();
-		for case in vectors {
-			let result = diff(&case.old, &case.new);
-			assert_eq!(result.forced_snapshot, case.forced, "{}: forced_snapshot", case.name);
-
-			if let Some(expected) = case.patch {
-				assert_eq!(result.patch, expected, "{}: patch", case.name);
-				let mut applied = case.old.clone();
-				json_patch::merge(&mut applied, &result.patch);
-				assert_eq!(applied, case.new, "{}: roundtrip", case.name);
-			}
-		}
-	}
-
-	/// Exercise the diff over a sequence of evolving documents, asserting agreement with the oracle
-	/// and full roundtrip at every step (the way the producer applies deltas).
-	#[test]
-	fn evolving_document_matches_oracle() {
-		let mut docs = Vec::new();
-		for tick in 0u64..40 {
-			docs.push(json!({
-				"id": "device-1",
-				"static": { "model": "x", "tags": ["a", "b", "c"] },
-				"counters": { "n": tick, "errors": tick / 10 },
-				"reading": (tick as f64 * 0.5),
-				"flags": { "online": tick % 2 == 0, "charging": tick % 3 == 0 },
-				"list": [tick, tick + 1],
-			}));
-		}
-		for pair in docs.windows(2) {
-			check(pair[0].clone(), pair[1].clone());
-		}
-	}
-}
+mod test;

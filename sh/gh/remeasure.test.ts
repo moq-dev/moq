@@ -105,20 +105,6 @@ test("publishing attempts remeasure even after a partial publish fails", async (
 	}
 });
 
-test("later publications update one PR and request landing on its new head", async () => {
-	const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/release-remeasure.yml").text());
-	const propose = workflow.jobs.remeasure.steps.find((step: { id?: string }) => step.id === "pr");
-	expect(propose.with.branch).toBe("release-remeasure");
-	// Git cannot hold a branch under another branch's name as a directory.
-	for (const branch of [propose.with.base, ...workflow.on.workflow_run.branches]) {
-		expect(propose.with.branch.startsWith(`${branch}/`)).toBe(false);
-	}
-	expect(propose.with["body-path"]).toBe(".tmp/remeasure/body.md");
-	const landing = workflow.jobs.remeasure.steps.at(-1);
-	expect(landing.run).toContain('quest merge "$PR_URL" --land "$PR_HEAD"');
-	expect(landing.env.PR_HEAD).toBe("${{ steps.pr.outputs.pull-request-head-sha }}");
-});
-
 test("generated PR preserves the resolver report and credits the workflow", () => {
 	mkdirSync(".tmp", { recursive: true });
 	const directory = mkdtempSync(resolve(".tmp/remeasure-test-"));
@@ -158,12 +144,7 @@ test("generated PR preserves the resolver report and credits the workflow", () =
 	}
 });
 
-test("a failed measurement still uploads its logs and none of its binaries", async () => {
-	const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/release-remeasure.yml").text());
-	const upload = workflow.jobs.remeasure.steps.find((step: { name?: string }) => step.name === "Upload measurements");
-	expect(upload.with.path).toBe(".tmp/remeasure");
-	expect(upload.if).toBe("${{ !cancelled() }}");
-
+test("a failed measurement still keeps its logs and none of its binaries", () => {
 	mkdirSync(".tmp", { recursive: true });
 	const directory = mkdtempSync(resolve(".tmp/remeasure-test-"));
 	try {

@@ -754,4 +754,91 @@ fn only_an_mtu_probe_may_be_too_large_quietly() {
 		.expect("worker");
 }
 
+/// Answers hold only their share of the send pool, whatever they queue, so a connection
+/// always finds a buffer, and each answer that completes makes room for one more.
+#[test]
+fn answers_leave_send_buffers_for_connections() {
+	let Some(mut worker) = worker() else { return };
+	let handle = worker.handle();
+	let peer = bind();
+	let to = peer.local_addr().expect("peer addr");
+	// No deeper than the answers' share and one connection.
+	let config = Config {
+		tx_buffers_max: ANSWERS_MAX as u16 + 1,
+		..Default::default()
+	};
+	let sock = handle.udp(bind(), config).expect("socket");
+	let noop = kio::Waiter::noop();
+	let answer = || match sock.poll_acquire_answer(&noop) {
+		Poll::Ready(buf) => Some(buf.expect("live socket")),
+		Poll::Pending => None,
+	};
+
+	let mut held: Vec<_> = (0..ANSWERS_MAX).map(|_| answer().expect("room")).collect();
+	assert!(answer().is_none(), "answers took more than their share");
+	let Poll::Ready(Ok(connection)) = sock.poll_acquire(&noop) else {
+		panic!("answers drained the pool");
+	};
+	assert!(sock.poll_acquire(&noop).is_pending());
+
+	// A connection's buffer coming back is not the answers' to take.
+	drop(connection);
+	assert!(answer().is_none());
+	// Dropped unsent, and sent and completed, each give one back.
+	drop(held.pop());
+	held.push(answer().expect("a dropped answer frees its place"));
+	let mut sent = held.pop().expect("held");
+	sent.extend_from_slice(b"sent");
+	drop(sent.fake_send(to, Payload::Answer));
+	held.push(answer().expect("a completed answer frees its place"));
+	assert!(answer().is_none());
+
+	drop(held);
+	assert_eq!(sock.shared.tx.borrow().answers, 0);
+	worker.block_on(async {}).expect("worker");
+}
+
+/// Another stack's train of datagrams too large for the route fails, and its short last one
+/// alone gets through. That proves nothing about segmentation, which stays on for the
+/// connections, and an answer to an address with no route fails no one.
+#[test]
+fn a_bad_answer_costs_only_itself() {
+	let Some(mut worker) = worker() else { return };
+	let handle = worker.handle();
+	let to = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+	let sock = handle.udp(bind(), Config::default()).expect("socket");
+	sock.route_unreachable();
+	worker
+		.block_on(async {
+			let answer = |code: i32| {
+				let Poll::Ready(Ok(mut tx)) = sock.poll_acquire_answer(&kio::Waiter::noop()) else {
+					panic!("a failed answer keeps the socket");
+				};
+				tx.extend_from_slice(b"answer");
+				let mut op = tx.fake_send(to, Payload::Answer);
+				op.resent = code == 0;
+				let result = match code {
+					0 => op.expect as i32,
+					code => -code,
+				};
+				on_send(
+					op,
+					Cqe {
+						user_data: 0,
+						result,
+						flags: 0,
+					},
+				);
+			};
+			answer(0);
+			assert!(sock.shared.gso.get(), "a resent answer halted segmentation");
+			answer(libc::ENETUNREACH);
+			assert!(sock.take_unreachable().is_none(), "a connection heard of it");
+			answer(libc::EMSGSIZE);
+			sock.acquire().await.expect("the socket still sends");
+		})
+		.expect("worker");
+	assert_eq!(handle.metrics().snapshot().tx_oversized, 1);
+}
+
 mod invariants;

@@ -25,7 +25,7 @@ use windows::core::{BOOL, Interface};
 
 use super::{Blit, Exporter, err, extent, finish};
 use crate::frame::d3d11::{self, Texture};
-use crate::{Error, Size, Surface};
+use crate::{Color, Error, Size, Surface};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
@@ -41,6 +41,7 @@ pub(super) struct Export {
 	/// The encoder's device, on wgpu's adapter.
 	d3d11: ID3D11Device,
 	size: Size,
+	color: Color,
 	blit: Blit,
 	pool: Arc<Mutex<Pool>>,
 }
@@ -64,7 +65,7 @@ struct Slot {
 impl Export {
 	/// Fails when `device` is not a Direct3D12 device, `size` has an odd edge
 	/// NV12 cannot hold, or the adapter cannot convert a shared texture to NV12.
-	pub fn open(device: &wgpu::Device, queue: &wgpu::Queue, size: Size) -> Result<Self, Error> {
+	pub fn open(device: &wgpu::Device, queue: &wgpu::Queue, size: Size, color: Color) -> Result<Self, Error> {
 		// SAFETY: the raw device is retained before the guard drops.
 		let Some(raw) = (unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }).map(|hal| hal.raw_device().clone()) else {
 			return Err(err(
@@ -93,13 +94,14 @@ impl Export {
 			adapter_luid: pack_luid(luid),
 			d3d11,
 			size,
+			color,
 			blit: Blit::new(device, FORMAT),
 			pool: Arc::default(),
 		};
 		// Checked once here, so a driver without the video processor conversion
 		// fails setup rather than the first copy.
 		let slot = export.reserve()?.expect("an unused pool has room");
-		if let Err(e) = Texture::capture(&export.d3d11, &slot.shared, size, None) {
+		if let Err(e) = Texture::capture(&export.d3d11, &slot.shared, size, None, Some(color)) {
 			return Err(err(format!("its adapter cannot convert a shared texture to NV12: {e}")));
 		}
 		export.pool.lock().unwrap().free.push(slot);
@@ -116,6 +118,7 @@ impl Export {
 			submission,
 			device: self.d3d11.clone(),
 			size: self.size,
+			color: self.color,
 			pool: self.pool.clone(),
 		}))
 	}
@@ -235,6 +238,7 @@ pub(super) struct Copy {
 	submission: wgpu::SubmissionIndex,
 	device: ID3D11Device,
 	size: Size,
+	color: Color,
 	pool: Arc<Mutex<Pool>>,
 }
 
@@ -254,7 +258,7 @@ impl Copy {
 
 		finish(device, self.submission.clone())?;
 		let slot = self.slot.as_mut().expect("held until drop");
-		let texture = Texture::capture(&self.device, &slot.shared, self.size, None)?;
+		let texture = Texture::capture(&self.device, &slot.shared, self.size, None, Some(self.color))?;
 		unsafe {
 			context.End(&query);
 			// Submits the conversion now rather than whenever the context next

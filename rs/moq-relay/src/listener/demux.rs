@@ -26,7 +26,7 @@ const RTMP_VERSION: u8 = 0x03;
 pub(crate) const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 /// The bound on a TLS handshake, as `axum_server`'s own rustls acceptor sets.
-const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
+pub(super) const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// A classified connection: the protocol its first bytes named.
 pub(crate) enum Classified {
@@ -165,6 +165,10 @@ impl Stream {
 
 	pub(crate) fn admission(&self) -> Option<super::Admission> {
 		self.accepted().admission.clone()
+	}
+
+	pub(crate) fn pending(&self) -> &super::Pending {
+		&self.accepted().pending
 	}
 }
 

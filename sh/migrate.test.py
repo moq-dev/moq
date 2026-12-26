@@ -19,8 +19,7 @@ class MigrateTests(unittest.TestCase):
         self.repo = Path(self.temp.name)
         (self.repo / "sh").mkdir()
         (self.repo / "rs/pkg").mkdir(parents=True)
-        for script in ("migrate.sh", "changed.sh"):
-            shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
+        shutil.copy(ROOT / "sh/migrate.sh", self.repo / "sh")
         self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.env.pop("GITHUB_BASE_REF", None)
         self.git("init", "-q", "-b", "main")

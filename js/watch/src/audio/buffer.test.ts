@@ -1,5 +1,5 @@
-import { describe, expect, it } from "bun:test";
-import { Duration, Instant, now, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import { STRETCH, Sync } from "../sync.ts";
@@ -8,14 +8,22 @@ import { target } from "./latency.ts";
 import type { Init, Message, State } from "./render.ts";
 import { AudioRingBuffer } from "./ring-buffer.ts";
 
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 const HOUR = 60 * 60 * 1000;
 
 // A manual clock moved past the page's origin, where a performance time of zero means none.
 function started(): { close(): void } {
-	const manual = new Manual();
-	const installed = manual.install();
-	manual.jump(Duration.secs(1));
-	return installed;
+	clock.jump(Duration.secs(1));
+	return { close() {} };
 }
 
 // A context that reports its output position as sounding `sounding` now, or nothing until it is set.
@@ -85,8 +93,6 @@ function open(): {
 }
 
 it("unmutes onto a slow output without freezing video or skipping the audio opening", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.secs(1));
 	const sync = new Sync();
 	const video = sync.track({ target: new Signal(Duration.millis(33)) });
@@ -145,7 +151,6 @@ it("unmutes onto a slow output without freezing video or skipping the audio open
 		channel.port1.close();
 		channel.port2.close();
 		sync.close();
-		installed.close();
 	}
 });
 
@@ -778,10 +783,11 @@ describe("AudioBuffer steering", () => {
 			clock: { position: () => -120, out: { reference: new Signal<number | undefined>(0) } },
 		});
 		try {
+			context.currentTime = 1;
 			context.sounding = 1;
 			state(ms(0), false, 0);
 			expect(sent.filter((msg) => msg.type === "clock")).toEqual([
-				{ type: "clock", timestamp: -1_120_000, time: 0 },
+				{ type: "clock", timestamp: -120_000, time: 1 },
 			]);
 		} finally {
 			buffer.close();
@@ -857,6 +863,68 @@ describe("AudioBuffer steering", () => {
 		}
 	});
 
+	// Safari's getOutputTimestamp names the sample its device callback takes, not the one sounding, so
+	// the reported output latency is still to come. Chrome's position already trails by it.
+	it.each([
+		["at the device callback", 2],
+		["at the speaker", 1.74],
+	])("places the clock at the speaker when the output position is %s", (_, sounding) => {
+		const clock = started();
+		const { buffer, sent, state, context } = fake(300, {
+			clock: { position: () => 5000, out: { reference: new Signal<number | undefined>(0) } },
+		});
+		try {
+			context.baseLatency = 0.01;
+			context.outputLatency = 0.26;
+			context.currentTime = 2;
+			context.sounding = sounding;
+			state(ms(4900), false, 0, 2);
+			expect(buffer.lead.peek()).toEqual(Duration.millis(260));
+			const reading = sent.findLast((msg) => msg.type === "clock");
+			// What renders now sounds 260 ms later, so it must be the media due then.
+			expect(reading).toMatchObject({ type: "clock", time: 2 });
+			expect(reading?.type === "clock" && reading.timestamp).toBeCloseTo(ms(5260));
+		} finally {
+			buffer.close();
+			clock.close();
+		}
+	});
+
+	// Video steps with a slower device only for audio already at the speaker.
+	it("sounds once what it rendered has crossed the output", () => {
+		const { buffer, state, context } = fake(300);
+		try {
+			context.baseLatency = 0.01;
+			context.currentTime = 1;
+			state(ms(0), true, 0, 1);
+			expect(buffer.sounding).toBe(false);
+			// The device first reports its latency along with the first audio, or a callback later.
+			state(ms(0), false, 0, 1);
+			expect(buffer.sounding).toBe(false);
+			context.outputLatency = 0.2;
+			context.currentTime = 1.2;
+			expect(buffer.sounding).toBe(false);
+			context.currentTime = 1.22;
+			expect(buffer.sounding).toBe(true);
+			// Moving established audio to a slower device never silences it.
+			context.currentTime = 5;
+			context.outputLatency = 0.3;
+			state(ms(4000), false, 0, 5);
+			expect(buffer.sounding).toBe(true);
+			// Nothing from before a stall or a flush counts.
+			state(ms(4000), true, 0, 5);
+			expect(buffer.sounding).toBe(false);
+			state(ms(4000), false, 0, 5);
+			context.currentTime = 6;
+			expect(buffer.sounding).toBe(true);
+			buffer.reset();
+			state(ms(4000), false, 0, 6);
+			expect(buffer.sounding).toBe(false);
+		} finally {
+			buffer.close();
+		}
+	});
+
 	// Startup holds only what the ring must from the first message, before any state report.
 	it("holds the delay less the output latency the context reports at construction", () => {
 		const sent: Message[] = [];
@@ -883,6 +951,7 @@ describe("AudioBuffer steering", () => {
 		const clock = started();
 		const { buffer, state, context } = fake(100);
 		try {
+			context.currentTime = 1.005;
 			context.sounding = 1.005;
 			state(ms(5000), false, 0, 1);
 			for (let i = 1; i <= 75; i++) state(ms(5010), true, 0, 1 + i / 75);
@@ -897,6 +966,7 @@ describe("AudioBuffer steering", () => {
 		const clock = started();
 		const { buffer, state, context } = fake(100);
 		try {
+			context.currentTime = 1.2;
 			context.sounding = 1;
 			state(ms(5000), false, 0, 1.1);
 			// Nothing rendered at or before what is sounding: the first report, back by the difference.

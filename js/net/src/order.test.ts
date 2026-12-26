@@ -5,8 +5,9 @@
 // order each stream was assigned is the observable. Every group is left open, so all of their
 // streams stay in flight and ranked against each other.
 
-import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { accept, connect, type Session } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
@@ -22,6 +23,14 @@ import { topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Order, Producer as TrackProducer, Subscriber as TrackSubscriber } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const url = new URL("https://localhost:4443/test");
 

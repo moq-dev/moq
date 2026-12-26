@@ -34,7 +34,6 @@
 
 use std::collections::HashSet;
 use std::hash::Hash;
-use std::task::Poll;
 use std::time::Duration;
 
 use super::standby::{Feed, MAX_DOUBLINGS};
@@ -65,11 +64,6 @@ impl Silence {
 		self.active = now;
 	}
 
-	/// When either identity last showed progress, or the watching began.
-	pub(super) fn active(&self) -> Instant {
-		self.active
-	}
-
 	/// Whether the serving identity showed no progress for `widest` by `now`.
 	pub(super) fn silent(&self, now: Instant, widest: Duration) -> bool {
 		self.heard.saturating_add(widest) <= now
@@ -95,37 +89,35 @@ pub(super) fn patience(widest: Duration, doublings: u32) -> Duration {
 }
 
 /// The serving identity's progress on one probe as last seen.
+#[derive(Clone, Copy)]
 pub(super) struct Seen {
 	progress: Option<(u64, usize)>,
-	/// How many groups had arrived at the copy.
-	arrived: usize,
 }
 
 impl Seen {
 	/// Seeing `copy` as it stands.
-	pub(super) fn new(copy: Option<&track::Consumer>) -> Self {
+	pub(super) fn new(copy: Option<&track::Consumer>, waiter: &kio::Waiter) -> Self {
 		Self {
-			progress: copy.and_then(track::Consumer::progress),
-			arrived: copy.map_or(0, track::Consumer::arrived),
+			progress: copy.and_then(|copy| copy.progress(waiter)),
 		}
 	}
 
-	/// Whether the serving identity showed progress on the probe since last asked: `copy`
-	/// committed a frame, or its standby `owes` one.
-	pub(super) fn heard(&mut self, copy: Option<&track::Consumer>, owes: bool) -> bool {
-		let seen = copy.and_then(track::Consumer::progress);
-		let moved = seen != self.progress;
-		self.progress = seen;
-		self.arrived = copy.map_or(0, track::Consumer::arrived);
-		moved || owes
+	/// A commit must restart the window when it arrives. Sampling only at a rival report
+	/// or the quiet deadline charges a whole extra budget if the last commit came second.
+	pub(super) fn heard(self, previous: Option<Self>, owes: bool) -> bool {
+		owes || self.progress.is_some() && previous.is_some_and(|old| self.progress != old.progress)
 	}
+}
 
-	/// Ready once a group arrived at `copy` since last asked; registers `waiter` for one otherwise.
-	/// What a judge whose patience doubled wakes on, so the serving identity's return brings it back
-	/// to one budget at once.
-	pub(super) fn poll_arrived(&self, copy: Option<&track::Consumer>, waiter: &kio::Waiter) -> Poll<()> {
-		copy.map_or(Poll::Pending, |copy| copy.poll_arrived(self.arrived, waiter))
-	}
+/// What a probe's [`Watch`] saw from the rival on one poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Report {
+	/// The rival reported nothing new; the waiter is registered for its next report.
+	Pending,
+	/// The rival reported a frame before a full budget had elapsed since its feed began reporting.
+	Reported,
+	/// The rival reported a frame at least a full budget after its feed began reporting.
+	Ready,
 }
 
 /// One probe's watch on the rival's copy of its track.
@@ -147,17 +139,17 @@ impl Watch {
 		}
 	}
 
-	/// Read what the rival reported under the readers' `budget` at `now`, after `silence` heard
-	/// what the serving identity showed. Resolves once the rival reported a frame a full budget
-	/// into a window in which `silence` heard nothing; registers `waiter` for the next report
-	/// otherwise.
+	/// Read what the rival reported under the readers' `budget` at `now`. Returns [`Report::Ready`]
+	/// once the rival reported a frame a full budget after its feed began reporting,
+	/// [`Report::Reported`] when it reported sooner, and [`Report::Pending`] otherwise after
+	/// registering `waiter` for the next report.
 	pub(super) fn poll(
 		&mut self,
 		silence: &mut Silence,
 		budget: Duration,
 		now: Instant,
 		waiter: &kio::Waiter,
-	) -> Poll<()> {
+	) -> Report {
 		if budget != self.budget {
 			self.budget = budget;
 			self.feed.update(budget);
@@ -171,9 +163,10 @@ impl Watch {
 		if !reading && self.feed.is_reading() {
 			self.since = Some(now);
 		}
-		match self.since {
-			Some(since) if reported && since.max(silence.heard).saturating_add(budget) <= now => Poll::Ready(()),
-			_ => Poll::Pending,
+		match (reported, self.since) {
+			(true, Some(since)) if since.saturating_add(budget) <= now => Report::Ready,
+			(true, _) => Report::Reported,
+			(false, _) => Report::Pending,
 		}
 	}
 }

@@ -1,5 +1,5 @@
-//! The multicast epic's route rule as a test-only prototype, which
-//! [`relay::Router`](super::super::relay::Router) is checked against. Nothing here ships.
+//! The multicast epic's route rule as a test-only prototype, which the warm routing
+//! simulator runs on. Nothing here ships.
 //!
 //! A route leads to a forwarding node, never to a publisher: an endpoint's claims
 //! belong to the relay it connects to, which announces them under its own Node ID
@@ -10,8 +10,10 @@
 //! says what became of it. There is no hold, no doubt, and no timer: [`Router`] has
 //! no clock.
 //!
-//! [`Tune`] holds what the bake-off kept on top of the rule as written. None is a
-//! timer.
+//! A node keeps, per pair of relays it heard a closed session for, the highest session
+//! known closed, and refuses any path naming that pair at or below it, for good. It
+//! advertises once it has read everything delivered to it, and offers a route to itself
+//! only once it has a claim to announce.
 //!
 //! Across a scoped grant only claims travel: the receiver announces each again
 //! under its own Node ID with the chain of nodes that did so, and refuses one whose
@@ -29,31 +31,6 @@ pub(super) type Identity = Id;
 
 /// What a reader asks for: an Identity at a path.
 pub(super) type Broadcast = (Identity, Path);
-
-/// What the prototype adds to the epic's rule as written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Tune {
-	/// A node keeps, per pair of nodes it heard a closed session for, the highest
-	/// session known closed, and refuses any path naming that pair at or below it,
-	/// for good: sessions between a pair are numbered upward, so the fact carries
-	/// its own order and no stale offer revives the path.
-	pub floor: bool,
-	/// A node advertises once it has read everything delivered to it, not after
-	/// every message.
-	pub batch: bool,
-	/// A node that sent GOAWAY is named once per neighbour, as a closed session is,
-	/// so every route through it ranks as draining at once.
-	pub drain: bool,
-	/// A node offers a route to itself only once it has a claim to announce, its
-	/// endpoints' or one it announces again across a scoped grant, and from then on:
-	/// nothing routes to a node that announces nothing.
-	pub claimed: bool,
-	/// With `floor`: a node's identity carries the relay and how many times it has
-	/// started, the floor is kept per pair of relays, and a session of a later start
-	/// is above every session of an earlier one. A restart then replaces a pair's
-	/// entry where it would add one, so the floor is bounded by pairs of relays.
-	pub epoch: bool,
-}
 
 /// The relay a simulated node identity names and how many times it had started,
 /// as [`hop`] numbers them. A real identity would carry a start that only grows.
@@ -94,9 +71,9 @@ impl Offer {
 		(self.draining, Reverse(self.priority), self.cost)
 	}
 
-	/// The route a node offers to itself, once it has a claim when `tune.claimed`.
-	pub fn own(me: Id, tune: Tune, announced: bool) -> Option<Self> {
-		if tune.claimed && !announced {
+	/// The route a node offers to itself, once it has a claim.
+	pub fn own(me: Id, announced: bool) -> Option<Self> {
+		if !announced {
 			return None;
 		}
 		Some(Self {
@@ -124,10 +101,8 @@ impl Offer {
 /// Everything a node holds that decides whether it takes a route and how it ranks it.
 pub(super) struct Here<'a> {
 	pub me: Id,
-	pub tune: Tune,
 	pub closed: &'a BTreeMap<(Id, Id), (u64, u64)>,
 	pub dead: &'a BTreeMap<Hop, Id>,
-	pub draining: &'a BTreeSet<Id>,
 }
 
 impl Here<'_> {
@@ -135,7 +110,7 @@ impl Here<'_> {
 	/// it stands here; `None` when this node refuses it.
 	pub fn arrive(&self, port: &Port, draining: bool, offer: &Offer) -> Option<Offer> {
 		let floored = offer.path.windows(2).any(|pair| {
-			let (key, at) = floor_of(self.tune, pair[1], pair[0].node);
+			let (key, at) = floor_of(pair[1], pair[0].node);
 			self.closed.get(&key).is_some_and(|highest| at <= *highest)
 		});
 		if floored
@@ -145,10 +120,9 @@ impl Here<'_> {
 		{
 			return None;
 		}
-		let crosses_draining = offer.path.iter().any(|hop| self.draining.contains(&hop.node));
 		Some(Offer {
 			path: offer.path.clone(),
-			draining: offer.draining || draining || crosses_draining,
+			draining: offer.draining || draining,
 			priority: offer.priority.min(port.priority),
 			cost: offer.cost + port.cost,
 			marked: offer.marked || port.upstream,
@@ -174,14 +148,9 @@ pub(super) fn order<N: Key>(best: &Best<N>, current: Option<N>) -> Order<N> {
 
 /// The pair of nodes `hop`'s session joins, as the floor files it, and where the
 /// session stands in that pair's order.
-pub(super) fn floor_of(tune: Tune, hop: Hop, far: Id) -> ((Id, Id), (u64, u64)) {
-	match tune.epoch {
-		true => {
-			let ((near, start), (far, _)) = (started(hop.node), started(far));
-			((near, far), (start, hop.session))
-		}
-		false => ((hop.node, far), (0, hop.session)),
-	}
+pub(super) fn floor_of(hop: Hop, far: Id) -> ((Id, Id), (u64, u64)) {
+	let ((near, start), (far, _)) = (started(hop.node), started(far));
+	((near, far), (start, hop.session))
 }
 
 /// A claim as a forwarding node announces it.
@@ -219,8 +188,6 @@ pub(super) enum Msg {
 	},
 	/// The session `hop` names closed. `far` is the node at its other end.
 	Dead { hop: Hop, far: Id },
-	/// `node` sent GOAWAY.
-	Drain { node: Id },
 	/// Claims from an endpoint, or across a scoped grant: no route comes with them.
 	Foreign { changes: Vec<(Broadcast, Change)> },
 }
@@ -317,33 +284,9 @@ pub(super) struct Event {
 	pub kind: Kind,
 }
 
-/// What a router retains.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Kept {
-	/// Routes heard, one per neighbour offering a forwarding node.
-	pub routes: usize,
-	/// Routes selected, one per forwarding node.
-	pub used: usize,
-	/// Hops on those routes' paths.
-	pub hops: usize,
-	/// Routes sent, one per neighbour and forwarding node.
-	pub sent: usize,
-	/// Claims in the merged view of each forwarding node.
-	pub items: usize,
-	/// Claims in each neighbour's copy.
-	pub heard: usize,
-	/// Claims sent across scoped grants.
-	pub foreign: usize,
-	/// Dead hops and draining nodes.
-	pub pending: usize,
-	/// Pairs of nodes with a session known closed, kept for good.
-	pub closed: usize,
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct Router<N> {
 	me: Id,
-	tune: Tune,
 	sessions: u64,
 	peers: BTreeMap<N, Peer>,
 	heard: BTreeMap<Id, BTreeMap<N, Heard>>,
@@ -352,8 +295,6 @@ pub(super) struct Router<N> {
 	/// The highest session known closed that the first node held to the second, as
 	/// the start of the first and its session.
 	closed: BTreeMap<(Id, Id), (u64, u64)>,
-	/// Nodes named as draining that some heard route still crosses.
-	draining: BTreeSet<Id>,
 	/// Forwarding nodes whose route changed since the neighbours were last told.
 	stale: BTreeSet<Id>,
 	best: BTreeMap<Id, Best<N>>,
@@ -382,16 +323,14 @@ pub(super) struct Router<N> {
 }
 
 impl<N: Key> Router<N> {
-	pub fn new(me: Id, tune: Tune) -> Self {
+	pub fn new(me: Id) -> Self {
 		let mut router = Self {
 			me,
-			tune,
 			sessions: 0,
 			peers: BTreeMap::new(),
 			heard: BTreeMap::new(),
 			dead: BTreeMap::new(),
 			closed: BTreeMap::new(),
-			draining: BTreeSet::new(),
 			stale: BTreeSet::new(),
 			best: BTreeMap::new(),
 			sent: BTreeMap::new(),
@@ -416,10 +355,8 @@ impl<N: Key> Router<N> {
 	fn here(&self) -> Here<'_> {
 		Here {
 			me: self.me,
-			tune: self.tune,
 			closed: &self.closed,
 			dead: &self.dead,
-			draining: &self.draining,
 		}
 	}
 
@@ -439,20 +376,8 @@ impl<N: Key> Router<N> {
 		}
 	}
 
-	/// An input is done: advertise unless a burst is read first, and show readers.
-	fn done(&mut self) {
-		if !self.tune.batch {
-			self.advertise();
-		}
-		self.refresh();
-	}
-
 	pub fn events(&mut self) -> Vec<Event> {
 		std::mem::take(&mut self.events)
-	}
-
-	pub fn shown(&self, broadcast: &Broadcast) -> Option<bool> {
-		self.shown.get(broadcast).copied()
 	}
 
 	pub fn connect(&mut self, peer: N, id: Id, port: Port) {
@@ -481,7 +406,7 @@ impl<N: Key> Router<N> {
 			}
 			Role::Endpoint => {}
 		}
-		self.done();
+		self.refresh();
 	}
 
 	pub fn disconnect(&mut self, peer: N) {
@@ -517,48 +442,7 @@ impl<N: Key> Router<N> {
 			),
 			Role::Scoped | Role::Endpoint => {}
 		}
-		self.done();
-	}
-
-	/// `peer` sent GOAWAY: every route through it ranks as draining.
-	pub fn goaway(&mut self, peer: N) {
-		let peer_key = peer;
-		let Some(peer) = self.peers.get_mut(&peer) else {
-			return;
-		};
-		peer.draining = true;
-		let (node, role) = (peer.id, peer.port.role);
-		if role != Role::Routing {
-			// The claims it gave this node now lead through a draining neighbour.
-			let claims = self.local.get(&peer_key).into_iter().flatten();
-			let broadcasts: Vec<Broadcast> = claims.map(|(broadcast, _)| broadcast.clone()).collect();
-			for broadcast in broadcasts {
-				self.restate(broadcast, Change::Lost);
-			}
-			self.done();
-			return;
-		}
-		match self.tune.drain {
-			true => self.drains(node, None),
-			false => self.reselect_all(),
-		}
-		self.done();
-	}
-
-	/// `node` is draining: `from` said so, or its own GOAWAY when `None`.
-	fn drains(&mut self, node: Id, from: Option<N>) {
-		if !self.draining.insert(node) {
-			return;
-		}
-		let tell: Vec<N> = (self.sent.iter())
-			.filter(|(peer, sent)| Some(**peer) != from && sent.values().flatten().any(|offer| offer.names(node)))
-			.map(|(&peer, _)| peer)
-			.collect();
-		for peer in tell {
-			self.out.push((peer, Msg::Drain { node }));
-		}
-		self.forget();
-		self.reselect_all();
+		self.refresh();
 	}
 
 	pub fn recv(&mut self, from: N, msg: Msg) {
@@ -572,12 +456,11 @@ impl<N: Key> Router<N> {
 				self.claims(from, origin, changes, floor)
 			}
 			Msg::Dead { hop, far } if role == Role::Routing => self.closed(hop, far, Some(from)),
-			Msg::Drain { node } if role == Role::Routing => self.drains(node, Some(from)),
 			Msg::Foreign { changes } if role != Role::Routing => self.adopt(from, changes),
 			// A neighbour sends only what its role allows; anything else would close the session.
 			other => panic!("{other:?} from a {role:?} neighbour"),
 		}
-		self.done();
+		self.refresh();
 	}
 
 	fn route(&mut self, from: N, origin: Id, offer: Option<Offer>) {
@@ -820,11 +703,9 @@ impl<N: Key> Router<N> {
 				heard.ended |= heard.offer.path.contains(&hop);
 			}
 		}
-		if self.tune.floor {
-			let (pair, at) = floor_of(self.tune, hop, far);
-			let highest = self.closed.entry(pair).or_default();
-			*highest = (*highest).max(at);
-		}
+		let (pair, at) = floor_of(hop, far);
+		let highest = self.closed.entry(pair).or_default();
+		*highest = (*highest).max(at);
 		let named = (self.heard.values())
 			.flat_map(BTreeMap::values)
 			.any(|heard| !heard.ended && heard.offer.path.contains(&hop));
@@ -854,26 +735,21 @@ impl<N: Key> Router<N> {
 		self.reselect_all();
 	}
 
-	/// Forget each dead hop and draining node no heard route names.
+	/// Forget each dead hop no heard route names.
 	fn forget(&mut self) {
-		if self.dead.is_empty() && self.draining.is_empty() {
+		if self.dead.is_empty() {
 			return;
 		}
 		let mut hops = BTreeSet::new();
-		let mut nodes = BTreeSet::new();
 		for heard in self
 			.heard
 			.values()
 			.flat_map(BTreeMap::values)
 			.filter(|heard| !heard.ended)
 		{
-			for hop in &heard.offer.path {
-				hops.insert(*hop);
-				nodes.insert(hop.node);
-			}
+			hops.extend(heard.offer.path.iter().copied());
 		}
 		self.dead.retain(|hop, _| hops.contains(hop));
-		self.draining.retain(|node| nodes.contains(node));
 	}
 
 	fn reselect_all(&mut self) {
@@ -931,7 +807,7 @@ impl<N: Key> Router<N> {
 	fn offer_for(&self, origin: Id, peer: N) -> Option<Offer> {
 		let to = self.peers.get(&peer).filter(|to| to.port.role == Role::Routing)?;
 		if origin == self.me {
-			return Offer::own(self.me, self.tune, self.announced);
+			return Offer::own(self.me, self.announced);
 		}
 		let best = self.best.get(&origin)?;
 		// Never back over the session it came on: its sender is the last hop on its
@@ -1135,21 +1011,6 @@ impl<N: Key> Router<N> {
 			},
 		));
 	}
-
-	pub fn kept(&self) -> Kept {
-		let heard = || self.heard.values().flat_map(BTreeMap::values);
-		Kept {
-			routes: heard().count(),
-			used: self.best.len(),
-			hops: heard().map(|heard| heard.offer.path.len()).sum(),
-			sent: self.sent.values().map(BTreeMap::len).sum(),
-			items: self.known.values().map(|known| known.items.len()).sum(),
-			heard: heard().map(|heard| heard.items.len()).sum(),
-			foreign: self.foreign.values().map(BTreeMap::len).sum(),
-			pending: self.dead.len() + self.draining.len(),
-			closed: self.closed.len(),
-		}
-	}
 }
 
 /// What sits at a simulated node.
@@ -1191,7 +1052,6 @@ pub(super) struct Seen {
 /// A network of [`Router`]s and endpoints, with [`Sim`]'s queues.
 #[derive(Clone)]
 pub(super) struct MultiSim {
-	tune: Tune,
 	spots: Vec<Spot>,
 	restarts: Vec<u32>,
 	ports: BTreeMap<(Node, Node), Port>,
@@ -1207,11 +1067,10 @@ pub(super) struct MultiSim {
 }
 
 impl MultiSim {
-	pub fn new(tune: Tune, nodes: usize) -> Self {
+	pub fn new(nodes: usize) -> Self {
 		Self {
-			tune,
 			spots: (0..nodes)
-				.map(|node| Spot::Relay(Box::new(Router::new(hop(node, 0), tune))))
+				.map(|node| Spot::Relay(Box::new(Router::new(hop(node, 0)))))
 				.collect(),
 			restarts: vec![0; nodes],
 			ports: BTreeMap::new(),
@@ -1312,19 +1171,6 @@ impl MultiSim {
 		self.flush();
 	}
 
-	/// `peer` notices its session to `node` closed, which `node` has yet to.
-	pub fn sever(&mut self, node: Node, peer: Node) {
-		self.up.remove(&Self::pair(node, peer));
-		for key in [(node, peer), (peer, node)] {
-			self.queues.remove(&key);
-			self.held.remove(&key);
-		}
-		if let Some(router) = self.relay(peer) {
-			router.disconnect(node);
-		}
-		self.flush();
-	}
-
 	/// The process at `node` exits: its sessions close and its state is lost.
 	pub fn reset(&mut self, node: Node) {
 		for peer in self.peers(node) {
@@ -1332,17 +1178,8 @@ impl MultiSim {
 		}
 		self.restarts[node] += 1;
 		if matches!(self.spots[node], Spot::Relay(_)) {
-			self.spots[node] = Spot::Relay(Box::new(Router::new(hop(node, self.restarts[node]), self.tune)));
+			self.spots[node] = Spot::Relay(Box::new(Router::new(hop(node, self.restarts[node]))));
 		}
-	}
-
-	pub fn goaway(&mut self, node: Node) {
-		for peer in self.peers(node) {
-			if let Some(router) = self.relay(peer) {
-				router.goaway(node);
-			}
-		}
-		self.flush();
 	}
 
 	pub fn client(&mut self, node: Node) {
@@ -1391,7 +1228,7 @@ impl MultiSim {
 
 	fn send(&mut self, from: Node, to: Node, msg: Msg) {
 		match &msg {
-			Msg::Route { .. } | Msg::Dead { .. } | Msg::Drain { .. } => {
+			Msg::Route { .. } | Msg::Dead { .. } => {
 				self.stats.route_msgs += 1;
 				self.stats.route_items += 1;
 			}
@@ -1415,10 +1252,6 @@ impl MultiSim {
 		self.queues.get(&(from, to))?.front().map(|&(at, _)| at)
 	}
 
-	pub fn hold(&mut self, from: Node, to: Node) {
-		self.held.insert((from, to));
-	}
-
 	pub fn ready(&self) -> Vec<((Node, Node), usize)> {
 		(self.queues.iter())
 			.filter(|(key, queue)| !queue.is_empty() && !self.held.contains(key))
@@ -1435,10 +1268,7 @@ impl MultiSim {
 		}
 		self.stats.delivered += 1;
 		// A relay that reads a burst first answers when the round ends.
-		match self.tune.batch {
-			true => self.show(),
-			false => self.flush(),
-		}
+		self.show();
 		true
 	}
 
@@ -1481,57 +1311,6 @@ impl MultiSim {
 				self.events.push(seen);
 			}
 		}
-	}
-
-	/// The nodes a request from `from` for `broadcast` visits, and whether it ended
-	/// at a publisher. `None` when `from` knows no claim it can reach. A chain longer
-	/// than the network loops.
-	pub fn chase(&self, from: Node, broadcast: &Broadcast) -> Option<(Vec<Node>, bool)> {
-		let (mut at, mut named, mut hops) = (from, None, Vec::new());
-		while hops.len() <= self.spots.len() {
-			let router = match &self.spots[at] {
-				Spot::Endpoint { id, claims } => {
-					return Some((hops, *id == Some(broadcast.0) && claims.contains(&broadcast.1)));
-				}
-				Spot::Relay(router) => router,
-			};
-			let Some(origin) = named.or_else(|| router.pick(broadcast)) else {
-				return (!hops.is_empty()).then_some((hops, false));
-			};
-			match router.step(origin, broadcast) {
-				// A request names the forwarding node its first hop chose.
-				Some(Next::Via(next)) => {
-					named = Some(origin);
-					hops.push(next);
-					at = next;
-				}
-				// Past a claim's announcer the next node chooses again.
-				Some(Next::Local(next)) => {
-					named = None;
-					hops.push(next);
-					at = next;
-				}
-				None => return Some((hops, false)),
-			}
-		}
-		Some((hops, false))
-	}
-
-	pub fn kept(&self) -> Kept {
-		let mut out = Kept::default();
-		for router in (0..self.spots.len()).filter_map(|node| self.router(node)) {
-			let kept = router.kept();
-			out.routes += kept.routes;
-			out.used += kept.used;
-			out.hops += kept.hops;
-			out.sent += kept.sent;
-			out.items += kept.items;
-			out.heard += kept.heard;
-			out.foreign += kept.foreign;
-			out.pending += kept.pending;
-			out.closed += kept.closed;
-		}
-		out
 	}
 }
 

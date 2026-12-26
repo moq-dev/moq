@@ -65,6 +65,11 @@
 		]
 	},
 	{
+		"name": "group header with a null checkpoint",
+		"first": true,
+		"frame": "{\"offset\":0,\"start\":null,\"records\":[]}"
+	},
+	{
 		"name": "push",
 		"first": false,
 		"frame": "{\"push\":{\"n\":2}}",

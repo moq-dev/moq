@@ -93,12 +93,54 @@ if [[ -z "$archive" && -z "$ffi_dir" && "$(uname -s)" != MINGW* && "$(uname -s)"
         cat "$build/cross.log" >&2
         exit 1
     }
-    # A target directory named like a triple is still a host build, and reuses cargo's output.
-    # biome.jsonc force-ignores moq/build, since Biome's scanner would follow this link.
-    target_dir=$(cargo metadata --locked --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-    mkdir -p "$build/odd"
-    ln -sfn "$target_dir" "$build/odd/aarch64-unknown-linux-gnu"
-    CARGO_TARGET_DIR="$PWD/$build/odd/aarch64-unknown-linux-gnu" "${cmake_command[@]}" --build "$build/package" --target moq_ffi_cargo
+    # The cargo build above covers real output, so a stub cargo stands in here to vary only where
+    # the library lands, without compiling moq-ffi again.
+    probe="$PWD/$build/target-dir"
+    rm -rf "$probe"
+    mkdir -p "$probe/bin"
+    cat >"$probe/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+    metadata) printf '{"target_directory":"%s"}\n' "$CARGO_TARGET_DIR" ;;
+    build-ffi)
+        lib="$STUB_LIB_DIR/libmoq_ffi"
+        mkdir -p "$STUB_LIB_DIR"
+        echo static >"$lib.a"
+        echo dynamic >"$lib.so"
+        printf '{"reason":"compiler-artifact","target":{"name":"moq_ffi","kind":["lib"]},"filenames":["%s","%s"]}\n' "$lib.a" "$lib.so"
+        ;;
+    *) exit 2 ;;
+esac
+EOF
+    chmod +x "$probe/bin/cargo"
+    # Runs the module's cargo build with target directory $1 and the library in $2 under it.
+    stage_ffi() {
+        rm -rf "$probe/out"
+        PATH="$probe/bin:$PATH" CARGO_TARGET_DIR="$1" STUB_LIB_DIR="$1/$2" \
+            cmake -DWORKSPACE="$PWD/.." -DOUT="$probe/out" -DSTATIC=libmoq_ffi.a \
+            -DDYNAMIC=libmoq_ffi.so -DRELEASE=OFF -P ../cpp/moq/cmake/moq-ffi.cmake
+    }
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    foreign=wasm32-unknown-unknown
+    # A target directory named like a triple is still a host build, as is a build target naming
+    # the host. Each stages the very library cargo reported.
+    for within in "$foreign:debug" "target:$host/debug"; do
+        dir="$probe/${within%%:*}"
+        stage_ffi "$dir" "${within#*:}"
+        for lib in libmoq_ffi.a libmoq_ffi.so; do
+            cmp "$dir/${within#*:}/$lib" "$probe/out/$lib"
+        done
+    done
+    # Any other build target is refused.
+    if stage_ffi "$probe/target" "$foreign/debug" >"$probe/foreign.log" 2>&1; then
+        echo "A moq-ffi built for $foreign staged instead of being refused" >&2
+        exit 1
+    fi
+    grep -q "cargo built moq-ffi for $foreign" "$probe/foreign.log" || {
+        cat "$probe/foreign.log" >&2
+        exit 1
+    }
 fi
 
 run() {

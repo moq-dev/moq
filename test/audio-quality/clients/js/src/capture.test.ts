@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Legacy } from "@moq/hang/container";
@@ -9,6 +9,16 @@ import { Broadcast } from "../../../../../js/watch/src/broadcast.ts";
 import { arrivals, Capture, format } from "./capture.ts";
 import type { Arrival } from "./schema.ts";
 
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 const config = Catalog.AudioConfigSchema.parse({
 	codec: "opus",
 	sampleRate: 48000,
@@ -17,8 +27,6 @@ const config = Catalog.AudioConfigSchema.parse({
 });
 
 test("arrival capture stamps a later group before a stalled earlier group", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.millis(10));
 	const early = new Group.Producer(0n);
 	const late = new Group.Producer(1n);
@@ -50,13 +58,10 @@ test("arrival capture stamps a later group before a stalled earlier group", asyn
 	} finally {
 		early.finish();
 		late.finish();
-		installed.close();
 	}
 });
 
 test("arrival capture keeps a declared end apart from frames", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.millis(5));
 	const group = new Group.Producer(7n);
 	group.writeFrame({
@@ -69,7 +74,6 @@ test("arrival capture keeps a declared end apart from frames", async () => {
 		for await (const arrival of arrivals(group.consume(), { decoder: new Legacy.Format("audio"), config }))
 			captured.push(arrival);
 	} finally {
-		installed.close();
 	}
 	expect(captured).toEqual([[5, 100, 7, 0, true]]);
 });
@@ -102,12 +106,11 @@ test("the observer shares playback demand and closes without ending playback", a
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		// The player's live join: its delay behind the live edge, and a reach of the delay plus the
-		// estimator's 2 s ceiling.
+		// The player's live join, reaching the delay plus the estimator's 2 s ceiling.
 		const join = {
 			ranges: [
 				{
-					start: { live: { min: Duration.millis(250), max: Duration.millis(2250) } },
+					start: { live: { min: null, max: Duration.millis(2250) } },
 					priority: Catalog.PRIORITY.audio,
 				},
 			],
@@ -154,9 +157,9 @@ test("the observer asks for the decoder's delay plus its stretch and warmup, not
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		// The live join starts the delay plus the warmup back, and reaches that plus the stretch.
+		// The live join reaches back the delay plus the warmup and the stretch.
 		expect(track.subscription.peek()).toMatchObject({
-			ranges: [{ start: { live: { min: Duration.millis(180), max: Duration.millis(2180) } } }],
+			ranges: [{ start: { live: { min: null, max: Duration.millis(2180) } } }],
 		});
 	} finally {
 		await capture.close();

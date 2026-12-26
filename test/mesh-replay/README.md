@@ -184,7 +184,7 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
   to that sample. The media readers pull through
   the event counts too, so compare one event across builds; a sweep with `--follow`
   small and `--broadcasts` large keeps that media small beside the routes a fault moves.
-- **Changed**, **Rewritten**, **DEAD**, **DRAIN**: the route counters
+- **Changed**, **Rewritten**, **DEAD**, **DRAIN** (sent only by older builds): the route counters
   (`moq_relay_route_*`, see `doc/concept/stats.md`), sent and received. They count only
   moq-lite-07 sessions, so relays with no link on it before or after the event are left
   out, and the column reads n/a when none had one.
@@ -193,11 +193,11 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
   groups **missed** within one identity.
 
 For a roll or removal it also reports, per link of the drained relay, whether the neighbour heard a
-GOAWAY before the link closed (DRAIN) or only saw it close (DEAD), read from the
+GOAWAY before the link closed or only saw it close, read from the
 neighbour's log and, on the new build, its GOAWAY counter. A link the drained relay
 dialed is starred: a release that predates
 [moq-dev/moq#9158](https://github.com/moq-dev/moq/pull/9158) drains only the sessions it
-accepted, so its starred links read DEAD.
+accepted, so its starred links read as closed only.
 
 Each link's version is the one its accepting relay logged negotiating on the newest
 session there, not yet ended, that the dialer's running process opened (`down` when none,

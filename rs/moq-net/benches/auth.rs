@@ -18,7 +18,7 @@ mod support;
 use std::{fmt, time::Duration};
 
 use bytes::Bytes;
-use futures::future::join_all;
+use futures_util::future::join_all;
 use moq_net::{Session, Version, auth, origin};
 use support::{harness, mock::create_mock_session_pair};
 use swole::bench;
@@ -59,6 +59,10 @@ fn unheld(rt: &tokio::runtime::Runtime) -> origin::Producer {
 /// and only rides the requests that name it, so no AUTH request ever reaches the peer.
 const INBAND: &str = "moq-lite-07";
 
+/// The most tokens one session presents at once: it serves 32 AUTH streams, and the one it
+/// opens at setup holds the first.
+const MAX_TOKENS: usize = 31;
+
 struct Pair {
 	client: Session,
 	_server: Session,
@@ -96,7 +100,7 @@ async fn pair(origins: Option<Origins<'_>>) -> Pair {
 		harness::spawn(driver);
 		(session, requests)
 	};
-	let (client, (server, mut requests)) = futures::join!(client, server);
+	let (client, (server, mut requests)) = futures_util::future::join(client, server).await;
 	let initial = requests.next().await.unwrap().accept(match origins {
 		Some(_) => auth::Grant::default(),
 		None => auth::Grant::all(),
@@ -120,7 +124,7 @@ impl Pair {
 			}
 			issued
 		};
-		let (tokens, issued) = futures::join!(present, accept);
+		let (tokens, issued) = futures_util::future::join(present, accept).await;
 		let tokens: Vec<_> = tokens.into_iter().map(Result::unwrap).collect();
 		drop(tokens);
 		join_all(issued.iter().map(auth::Issued::closed)).await;
@@ -141,7 +145,7 @@ fn admitting(Case(sessions, tokens): Case) -> Admission {
 	Admission { pairs, tokens, rt }
 }
 
-#[bench(args = cases([1, 16, 64], [1, 16, 128]), setup = admitting, items = |Case(sessions, tokens)| sessions * tokens)]
+#[bench(args = cases([1, 16, 64], [1, 16, MAX_TOKENS]), setup = admitting, items = |Case(sessions, tokens)| sessions * tokens)]
 fn admission(input: &mut Admission) {
 	let tokens = input.tokens;
 	input
@@ -182,7 +186,7 @@ async fn publisher(origin: &origin::Producer) -> (Session, Session, auth::Reques
 		harness::spawn(driver);
 		(session, requests)
 	};
-	let (client, (server, requests)) = futures::join!(client, server);
+	let (client, (server, requests)) = futures_util::future::join(client, server).await;
 	(client, server, requests, subscribe)
 }
 
@@ -319,7 +323,7 @@ fn waiting_setup(Case(tokens, paths): Case) -> Waiting {
 	}
 }
 
-#[bench(args = cases([1, 16, 128], [1, 16, 128]), setup = waiting_setup, items = |Case(_, paths)| paths)]
+#[bench(args = cases([1, 16, MAX_TOKENS], [1, 16, 128]), setup = waiting_setup, items = |Case(_, paths)| paths)]
 fn waiting(input: &mut Waiting) {
 	let Waiting {
 		publish,
@@ -334,7 +338,7 @@ fn waiting(input: &mut Waiting) {
 	rt.block_on(async {
 		let handle = pair.client.auth();
 		let mut presenting = std::pin::pin!(join_all((0..tokens).map(|_| added(&handle, "pending"))));
-		assert!(futures::poll!(presenting.as_mut()).is_pending());
+		assert!(futures_util::poll!(presenting.as_mut()).is_pending());
 		let mut pending = Vec::with_capacity(tokens);
 		for _ in 0..tokens {
 			pending.push(pair.requests.next().await.unwrap());

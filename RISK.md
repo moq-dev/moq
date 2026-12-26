@@ -34,7 +34,7 @@ counts, since the next cut publishes it. Also high:
 Medium is a change to shipped code that keeps its API and wire format,
 such as a fix or an additive API, which the next cut publishes as a patch.
 Also a change to what the merge gate selects (`sh/dispatch.sh`,
-`sh/changed.sh`), since a selection that misses a package lets a break
+`sh/dispatch.d/`, `sh/quest.sh`), since a selection that misses a package lets a break
 reach `main`, and a change to agent instructions that keeps what agents may
 do on their own.
 

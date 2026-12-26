@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.11...moq-webrtc-v0.22.12) - 2026-12-26
+
+### Added
+
+- `server::Config::max_sessions` limits the connected sessions, past which an offer fails with the new `Error::SessionLimit` (HTTP 503). It is unlimited by default.
+- `server::Config::policy` restricts the peer addresses a server's sessions exchange datagrams with. It allows any by default.
+- `server::Response::connected` returns a cloneable `server::Connected` handle whose `wait` returns `true` once the session's ICE connects, or `false` if it ended first.
+- `Server::feed` serves WHIP and WHEP on a UDP port shared with other stacks, from a QUIC listener's `moq_tokio::quic::demux::WebRtc` (`moq_relay::Relay::webrtc`): replies leave from that port, its address is advertised for a candidate with port 0, and each session pins the remote its ICE selected to WebRTC until it ends or ICE moves. Once the feed ends, every session closes and new ones are refused.
+
+- *(webrtc)* serve WHIP and WHEP as ICE-lite with bounded pending sessions ([#14215](https://github.com/moq-dev/moq/pull/14215))
+- *(moq-uring)* one UDP port for QUIC, WebRTC, and SRT on io_uring ([#13565](https://github.com/moq-dev/moq/pull/13565))
+- *(webrtc)* fall back to reachable catalog renditions in WHEP egress ([#13412](https://github.com/moq-dev/moq/pull/13412))
+- *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
+- *(hls,webrtc,cli)* resolve cross-broadcast catalog references in HLS and WHEP export ([#13298](https://github.com/moq-dev/moq/pull/13298))
+- *(net,mux)* bound the live tracks one ingested publisher holds ([#12886](https://github.com/moq-dev/moq/pull/12886))
+- *(webrtc)* tell an embedder when an accepted session connects ([#12882](https://github.com/moq-dev/moq/pull/12882))
+- *(webrtc)* finish WHIP and WHEP imports before detach ([#12756](https://github.com/moq-dev/moq/pull/12756))
+- *(webrtc)* serve WHIP and WHEP on a QUIC listener's shared port ([#12710](https://github.com/moq-dev/moq/pull/12710))
+
+### Fixed
+
+- *(webrtc)* learn at most 100 addresses of a peer in one session ([#13755](https://github.com/moq-dev/moq/pull/13755))
+- *(webrtc)* move a media address only to a peer that proved it ([#13740](https://github.com/moq-dev/moq/pull/13740))
+- *(webrtc)* take at most 100 ICE candidates in a description ([#13734](https://github.com/moq-dev/moq/pull/13734))
+- *(webrtc)* let browsers play WHEP sound in time with the picture ([#13325](https://github.com/moq-dev/moq/pull/13325))
+- *(webrtc,hls)* keep FFmpeg WHIP in sync, and test broadcast transcodes end to end ([#13123](https://github.com/moq-dev/moq/pull/13123))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- Consolidate moq-webrtc tests ([#14125](https://github.com/moq-dev/moq/pull/14125))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(rs)* drop the nested Clippy policies ([#12817](https://github.com/moq-dev/moq/pull/12817))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- *(webrtc)* measure WHIP ingest, WHEP fanout and session setup over seeded UDP ([#12772](https://github.com/moq-dev/moq/pull/12772))
+- Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
+
+### Changed
+
+- The WHIP and WHEP server is an ICE-lite agent (`a=ice-lite`). It never contacts the addresses in an offer, and sends an address media only once the peer answered a check there. An ICE-lite offer is refused with `Error::InvalidSdp` (HTTP 400). A wildcard bind now advertises loopback and the host's routed addresses by default.
+- At most 1,024 WHIP and WHEP sessions wait for ICE to connect. Past that, a new offer ends the oldest one from the IPv4 address or IPv6 /64 with the most.
+- An offer over 256 media sections, counting ones the answer refuses, or 400 candidate lines is refused before it is parsed.
+- WHEP and WHIP-push egress plays the best reachable catalog rendition: one whose referenced broadcast is refused, unannounced or offline, or whose track fails or ends, yields to the next at once, and a better one coming online takes the line at a keyframe.
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.10...moq-webrtc-v0.22.11) - 2026-12-26
 
 ### Fixed

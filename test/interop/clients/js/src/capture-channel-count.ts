@@ -46,7 +46,8 @@ window.captureMatrix = async () => {
 			// Samples delivered after the first frame, against the wall time they took to arrive.
 			let samples = 0;
 			let start: number | undefined;
-			for (let i = 0; i < 512; i++) {
+			// About 1.4 s, whatever size of block the engine captures.
+			while (samples < 65_536) {
 				const { value: frame } = await reader.read();
 				if (!frame) throw new Error("capture ended");
 				if (start === undefined) start = performance.now();

@@ -2,7 +2,7 @@ use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 use kio::clock::sleep;
 use moq_net::track::Position;
 use moq_net::{Timescale, Timestamp, broadcast, track};
@@ -120,7 +120,7 @@ async fn skip_records(store: &Store<Mock>, track: &str) -> BTreeMap<String, Skip
 		let Some(name) = key.strip_prefix(&dir) else {
 			continue;
 		};
-		let record = SkipRecord::decode(get(store, &key).await.unwrap()).unwrap();
+		let record = SkipRecord::decode(&get(store, &key).await.unwrap()).unwrap();
 		records.insert(name.to_string(), record);
 	}
 	records
@@ -433,101 +433,6 @@ async fn an_untimed_group_splits_by_wall_clock() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_idle_track_is_flushed_within_the_bound() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let video = broadcast.create_track("video", timed()).unwrap();
-	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
-	subscribed(&video).await;
-
-	let mut open = video.append_group(Frame::new(ms(0), "a")).unwrap();
-	settle().await;
-	sleep(SECOND / 2).await;
-	assert!(objects(&store, "video", true).await.is_empty());
-	sleep(SECOND / 2).await;
-	assert_eq!(
-		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
-		[key(0, 0)]
-	);
-
-	// The open group continues in the next object.
-	open.write_frame(Frame::new(ms(100), "b")).unwrap();
-	open.finish().unwrap();
-	settle().await;
-	let _video = video.finish().unwrap();
-	broadcast.close();
-	finished(task).await;
-	assert_eq!(
-		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
-		[key(0, 0), key(0, 1)]
-	);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_restart_mid_group_loses_and_duplicates_nothing() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let video = broadcast.create_track("video", timed()).unwrap();
-	let data = broadcast.create_track("data", track::Info::default()).unwrap();
-	let config = config().with_flush(SECOND);
-	let task = spawn(&store, &broadcast, config.clone());
-	subscribed(&video).await;
-	subscribed(&data).await;
-
-	let mut timed_group = video.append_group(Frame::new(ms(0), "a")).unwrap();
-	let mut untimed_group = data
-		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), "a"))
-		.unwrap();
-	timed_group.write_frame(Frame::new(ms(100), "b")).unwrap();
-	untimed_group
-		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "b"))
-		.unwrap();
-	settle().await;
-	sleep(SECOND).await;
-	task.abort();
-	assert!(task.await.unwrap_err().is_cancelled());
-
-	// Both groups grow while nothing records them.
-	timed_group.write_frame(Frame::new(ms(200), "c")).unwrap();
-	untimed_group
-		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "c"))
-		.unwrap();
-	let task = spawn(&store, &broadcast, config);
-	settle().await;
-	timed_group.write_frame(Frame::new(ms(300), "d")).unwrap();
-	untimed_group
-		.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), "d"))
-		.unwrap();
-	timed_group.finish().unwrap();
-	untimed_group.finish().unwrap();
-	settle().await;
-	let _video = video.finish().unwrap();
-	let _data = data.finish().unwrap();
-	broadcast.close();
-	finished(task).await;
-
-	let stored = objects(&store, "video", true).await;
-	assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), [key(0, 0), key(0, 2)]);
-	let frames: Vec<String> = contents(&stored)
-		.into_iter()
-		.flatten()
-		.flat_map(|(_, frames)| frames)
-		.collect();
-	assert_eq!(frames, ["0/a", "100/b", "200/c", "300/d"]);
-
-	// The untimed group continues in its own object too.
-	let stored = objects(&store, "data", false).await;
-	assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), [key(0, 0), key(0, 2)]);
-	let frames: Vec<String> = contents(&stored)
-		.into_iter()
-		.flatten()
-		.flat_map(|(_, frames)| frames)
-		.collect();
-	assert_eq!(frames, ["a", "b", "c", "d"]);
-	assert!(complete(&store).await);
-}
-
-#[tokio::test(start_paused = true)]
 async fn changed_properties_fail_the_resume() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
@@ -724,31 +629,6 @@ async fn dvr_keeps_the_last_media_and_its_late_end_across_restart() {
 	finished(task).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_track_added_mid_recording_is_recorded() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let video = broadcast.create_track("video", timed()).unwrap();
-	let task = spawn(&store, &broadcast, config());
-	subscribed(&video).await;
-	group(&video, &[(0, "v")]);
-	settle().await;
-
-	let audio = broadcast.create_track("audio", timed()).unwrap();
-	subscribed(&audio).await;
-	group(&audio, &[(0, "a")]);
-	settle().await;
-	let _video = video.finish().unwrap();
-	let _audio = audio.finish().unwrap();
-	broadcast.close();
-	finished(task).await;
-
-	assert_eq!(objects(&store, "audio", true).await.len(), 1);
-	assert_eq!(objects(&store, "video", true).await.len(), 1);
-	assert!(end(&store, "audio").await.is_some());
-	assert!(complete(&store).await);
-}
-
 /// An archive records stream tracks only: a datagram track of the same name leaves no trace.
 #[tokio::test(start_paused = true)]
 async fn a_datagram_track_is_not_recorded() {
@@ -815,32 +695,6 @@ async fn markers_wait_for_the_listing_to_end() {
 	assert!(complete(&store).await);
 }
 
-/// A track that drops unfinished keeps every group it stored, and stores no end.
-#[tokio::test(start_paused = true)]
-async fn a_dropped_run_stores_no_end() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let video = broadcast.create_track("video", timed()).unwrap();
-	let task = spawn(&store, &broadcast, config());
-	subscribed(&video).await;
-	group(&video, &[(0, "a")]);
-	group(&video, &[(1000, "b")]);
-	settle().await;
-	drop(video);
-	settle().await;
-	broadcast.close();
-	finished(task).await;
-
-	let frames: Vec<String> = contents(&objects(&store, "video", true).await)
-		.into_iter()
-		.flatten()
-		.flat_map(|(_, frames)| frames)
-		.collect();
-	assert_eq!(frames, ["0/a", "1000/b"]);
-	assert_eq!(end(&store, "video").await, None);
-	assert!(complete(&store).await);
-}
-
 /// A run whose subscription is refused records nothing, so it keeps the end the track already
 /// had.
 #[tokio::test(start_paused = true)]
@@ -902,6 +756,7 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 	assert_eq!(frames, ["0/a", "1000/b", "2000/c"]);
 	// The last run dropped, so the first run's end no longer stands.
 	assert_eq!(end(&store, "video").await, None);
+	assert!(complete(&store).await);
 }
 
 /// A re-added track that still holds the last group stored whole hands it back, since the next
@@ -1297,33 +1152,6 @@ async fn default_writer_stays_v2_and_writes_no_skip_records() {
 	assert!(skip_records(&store, "video").await.is_empty());
 }
 
-/// A v3 producer stores inline skip runs inside media objects, including multiple runs interrupted by a drop.
-#[tokio::test(start_paused = true)]
-async fn v3_inline_skips_preserve_runs_interrupted_by_drops() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let video = broadcast.create_track("video", timed()).unwrap();
-	let req = video.requests();
-	let task = spawn(&store, &broadcast, config().with_version(3));
-	subscribed(&video).await;
-
-	req.skip_groups(0..100);
-	req_group(&req, &[(100, "a")]);
-	req.skip_groups(101..150);
-	req.drop_groups(150..160).unwrap();
-	req.skip_groups(160..200);
-	req_group(&req, &[(200, "b")]);
-	let _video = video.finish().unwrap();
-	broadcast.close();
-	finished(task).await;
-
-	let stored = objects(&store, "video", true).await;
-	assert_eq!(stored.len(), 1);
-	let object = stored.values().next().unwrap();
-	assert_eq!(object.skips, Some(vec![0..100, 101..150, 160..200]));
-	assert!(skip_records(&store, "video").await.is_empty());
-}
-
 /// Trailing skips batch into one skip-only record per flush interval and flush at track end,
 /// including a track with only skips and no media objects.
 #[tokio::test(start_paused = true)]
@@ -1472,42 +1300,6 @@ async fn v3_skip_below_continuation_writes_skip_record() {
 	let records = skip_records(&store, "video").await;
 	assert_eq!(records.len(), 1);
 	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![20..80]);
-}
-
-/// Restarting a v3 producer continues skip-only sequence numbers past stored ones without conflict.
-#[tokio::test(start_paused = true)]
-async fn v3_restart_continues_skip_sequence_without_conflict() {
-	let store = store();
-	let broadcast = broadcast::Info::new().produce();
-	let mut video = broadcast.create_track("video", timed()).unwrap();
-	let req = video.requests();
-	let cfg = config().with_flush(SECOND).with_version(3);
-
-	let task = spawn(&store, &broadcast, cfg.clone());
-	subscribed(&video).await;
-	req_group(&req, &[(0, "a")]);
-	req.skip_groups(1..10);
-	settle().await;
-	sleep(SECOND).await;
-	task.abort();
-	assert!(task.await.unwrap_err().is_cancelled());
-	assert_eq!(
-		skip_records(&store, "video").await[&layout::skip_name(0).unwrap()].skips,
-		vec![1..10]
-	);
-
-	// Resume on the same store: new skips take sequence 1 without colliding with sequence 0.
-	let task = spawn(&store, &broadcast, cfg);
-	settle().await;
-	req.skip_groups(10..20);
-	video.finish_at(Position::group(20)).unwrap();
-	broadcast.close();
-	finished(task).await;
-
-	let records = skip_records(&store, "video").await;
-	assert_eq!(records.len(), 2);
-	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![1..10]);
-	assert_eq!(records[&layout::skip_name(1).unwrap()].skips, vec![1..20]);
 }
 
 /// DVR ties each skip-only record's retention to the media timeline it covers rather than

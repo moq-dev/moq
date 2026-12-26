@@ -38,13 +38,13 @@ impl Session {
 	}
 
 	fn grant_credential(&self) {
-		self.link.grant(self.credential(), Grant::all());
+		self.link.grant(self.credential(), Grant::moq());
 	}
 
 	/// The peer refuses or revokes the token presented as `id`, as the driver reports it.
 	fn refuse(&self, id: u64, code: SessionError) {
 		let reply = crate::lite::AuthError {
-			code: crate::lite::error::to_session_code(&code).into(),
+			code: crate::lite::error::to_session_code(&code),
 			reason: String::new(),
 		};
 		let err = Error::Session(code);
@@ -77,7 +77,7 @@ fn held(set: &Tokens) -> Vec<String> {
 }
 
 fn presented(set: &Tokens, id: u64) -> bool {
-	set.handle.state.read().tokens.contains_key(&id)
+	set.handle.state.read().tokens.get(&id).is_some()
 }
 
 fn answered(set: &Tokens) -> Poll<Result<()>> {
@@ -113,14 +113,14 @@ fn a_replacement_retires_what_it_replaced_once_answered() {
 	let session = dial(&set, true, false);
 	session.grant_credential();
 	let old = id(&set, "old");
-	session.link.grant(old, Grant::all());
+	session.link.grant(old, Grant::moq());
 	ok(&set);
 
 	set.set(tokens(&["connection", "new"]));
 	assert!(answered(&set).is_pending(), "answered before the replacement was");
 	assert!(presented(&set, old), "withdrawn before its replacement was answered");
 
-	session.link.grant(id(&set, "new"), Grant::all());
+	session.link.grant(id(&set, "new"), Grant::moq());
 	ok(&set);
 	assert!(!presented(&set, old), "the replaced token was never withdrawn");
 }
@@ -154,7 +154,7 @@ fn a_signed_set_is_judged_apart_from_the_set_it_replaced() {
 		"the replaced set's refusal answered the new one"
 	);
 	second.grant_credential();
-	second.link.granted(open_extra(&second.link, "extra-2"), Grant::all());
+	second.link.granted(open_extra(&second.link, "extra-2"), Grant::moq());
 	ok(&set);
 }
 
@@ -172,7 +172,7 @@ fn signed_extras_stay_on_their_session_across_failed_and_successful_handovers() 
 	let first = signed(&set, &["first", "old"]);
 	first.grant_credential();
 	let old = open_extra(&first.link, "old");
-	first.link.granted(old, Grant::all());
+	first.link.granted(old, Grant::moq());
 	ok(&set);
 	// A clone used by an unsigned reconnect must not replay either signed value.
 	let unsigned = set.preview(&"moqt://relay.example.com/".parse().unwrap());
@@ -195,13 +195,13 @@ fn signed_extras_stay_on_their_session_across_failed_and_successful_handovers() 
 	set.connect(link.id(), None);
 	let watch = set.watch(&"two".parse().unwrap());
 	set.set(tokens(&["ignored"]));
-	link.granted(open_extra(&link, "one"), Grant::all());
+	link.granted(open_extra(&link, "one"), Grant::moq());
 	assert!(answered(&set).is_pending());
 	assert!(watch.peek().verdict.is_none());
-	link.granted(open_extra(&link, "two"), Grant::all());
+	link.granted(open_extra(&link, "two"), Grant::moq());
 	ok(&set);
 	assert!(matches!(watch.peek().verdict, Some(Ok(()))));
-	assert_eq!(watch.peek().grant, Some(Grant::all()));
+	assert_eq!(watch.peek().grant, Some(Grant::moq()));
 	assert!(link.poll_opening(&kio::Waiter::noop()).is_pending());
 	assert!(first.link.poll_withdrawn(old, &kio::Waiter::noop()).is_pending());
 	assert!(set.watch(&"old".parse().unwrap()).peek().grant.is_none());
@@ -216,7 +216,7 @@ fn a_preview_leaves_the_live_grant_alone() {
 	session.grant_credential();
 	set.set(tokens(&["second", "extra"]));
 	let second = id(&set, "second");
-	session.link.grant(second, Grant::all());
+	session.link.grant(second, Grant::moq());
 
 	let url = "moqt://relay.example.com/".parse().unwrap();
 	let preview = set.preview(&url);
@@ -239,7 +239,7 @@ fn an_unanswered_replacement_is_withdrawn_when_replaced() {
 	let session = dial(&set, true, false);
 	session.grant_credential();
 	let old = id(&set, "old");
-	session.link.grant(old, Grant::all());
+	session.link.grant(old, Grant::moq());
 
 	set.set(tokens(&["connection", "first"]));
 	let first = id(&set, "first");
@@ -252,7 +252,7 @@ fn an_unanswered_replacement_is_withdrawn_when_replaced() {
 		[(tokens(&["old"]).remove(0), old)]
 	);
 
-	session.link.grant(id(&set, "second"), Grant::all());
+	session.link.grant(id(&set, "second"), Grant::moq());
 	ok(&set);
 	assert!(!presented(&set, old));
 }
@@ -267,11 +267,11 @@ fn a_token_granted_after_a_requests_answer_retires() {
 	first.lost();
 	let session = dial(&set, true, false);
 	session.grant_credential();
-	session.link.grant(old, Grant::all());
+	session.link.grant(old, Grant::moq());
 
 	set.set(tokens(&["connection", "new"]));
 	assert!(presented(&set, old), "withdrawn before its replacement was answered");
-	session.link.grant(id(&set, "new"), Grant::all());
+	session.link.grant(id(&set, "new"), Grant::moq());
 	assert!(!presented(&set, old));
 }
 
@@ -283,7 +283,7 @@ fn a_refused_replacement_still_retires_what_it_replaced() {
 	let session = dial(&set, true, false);
 	session.grant_credential();
 	let old = id(&set, "old");
-	session.link.grant(old, Grant::all());
+	session.link.grant(old, Grant::moq());
 
 	set.set(tokens(&["connection", "new"]));
 	session.refuse(id(&set, "new"), SessionError::Unauthorized);
@@ -300,7 +300,7 @@ fn a_refused_replacement_still_retires_what_it_replaced() {
 fn the_connection_credential_answers_for_itself() {
 	let set = Tokens::new(tokens(&["connection", "a"]));
 	let session = dial(&set, true, false);
-	session.link.grant(id(&set, "a"), Grant::all());
+	session.link.grant(id(&set, "a"), Grant::moq());
 	assert!(answered(&set).is_pending(), "answered before the credential was");
 
 	session.refuse(session.credential(), SessionError::Unauthorized);
@@ -328,12 +328,12 @@ fn a_granted_set_keeps_its_answer_when_revoked_before_it_is_read() {
 	let set = Tokens::new(tokens(&["connection", "a"]));
 	let session = dial(&set, true, false);
 	session.grant_credential();
-	session.link.grant(id(&set, "a"), Grant::all());
+	session.link.grant(id(&set, "a"), Grant::moq());
 	session.refuse(id(&set, "a"), SessionError::Unauthorized);
 	ok(&set);
 
 	set.set(tokens(&["connection", "b"]));
-	session.link.grant(id(&set, "b"), Grant::all());
+	session.link.grant(id(&set, "b"), Grant::moq());
 	set.handle().abort(Error::Session(SessionError::Unauthorized));
 	ok(&set);
 }
@@ -396,8 +396,8 @@ fn a_kept_credential_revoked_after_its_grant_refuses_the_next_set() {
 	let set = Tokens::new(tokens(&["connection", "a", "b"]));
 	let session = dial(&set, true, false);
 	session.grant_credential();
-	session.link.grant(id(&set, "a"), Grant::all());
-	session.link.grant(id(&set, "b"), Grant::all());
+	session.link.grant(id(&set, "a"), Grant::moq());
+	session.link.grant(id(&set, "b"), Grant::moq());
 	ok(&set);
 
 	session.refuse(session.credential(), SessionError::Unauthorized);
@@ -411,8 +411,8 @@ fn a_kept_token_revoked_after_its_grant_refuses_the_next_set() {
 	let set = Tokens::new(tokens(&["connection", "a", "b"]));
 	let session = dial(&set, true, false);
 	session.grant_credential();
-	session.link.grant(id(&set, "a"), Grant::all());
-	session.link.grant(id(&set, "b"), Grant::all());
+	session.link.grant(id(&set, "a"), Grant::moq());
+	session.link.grant(id(&set, "b"), Grant::moq());
 	ok(&set);
 
 	session.refuse(id(&set, "a"), SessionError::Unauthorized);
@@ -427,8 +427,8 @@ fn a_kept_set_answers_at_once_on_a_session_without_auth() {
 	let set = Tokens::new(tokens(&["connection", "a", "b"]));
 	let first = dial(&set, true, false);
 	first.grant_credential();
-	first.link.grant(id(&set, "a"), Grant::all());
-	first.link.grant(id(&set, "b"), Grant::all());
+	first.link.grant(id(&set, "a"), Grant::moq());
+	first.link.grant(id(&set, "b"), Grant::moq());
 	first.lost();
 
 	let _second = dial(&set, false, true);
@@ -454,7 +454,7 @@ fn a_kept_token_is_judged_only_by_refusal() {
 
 	let second = dial(&set, true, false);
 	second.grant_credential();
-	second.link.grant(id(&set, "a"), Grant::all());
+	second.link.grant(id(&set, "a"), Grant::moq());
 	set.set(tokens(&["connection", "a"]));
 	ok(&set);
 }
@@ -484,12 +484,12 @@ fn a_granted_token_keeps_its_verdict_as_the_next_credential() {
 	let first = dial(&set, true, false);
 	first.grant_credential();
 	set.set(tokens(&["new", "pending"]));
-	first.link.grant(id(&set, "new"), Grant::all());
+	first.link.grant(id(&set, "new"), Grant::moq());
 	first.lost();
 
 	let second = dial(&set, true, false);
 	assert_eq!(held(&set), ["pending"]);
-	second.link.grant(id(&set, "pending"), Grant::all());
+	second.link.grant(id(&set, "pending"), Grant::moq());
 	ok(&set);
 }
 

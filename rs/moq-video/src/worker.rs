@@ -77,16 +77,29 @@ impl<I> Ready<I> {
 	}
 }
 
-/// What dropping a [`Worker`] waits for.
+/// What dropping a [`Worker`], or cancelling its [`open`](Worker::open), waits for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Teardown {
 	/// Join the thread, so the codec's teardown (COM uninit, a hardware
 	/// session's release) completes before drop returns. A codec wedged in a
-	/// call stalls the drop, the same tradeoff as the capture pump.
+	/// call, or still opening, stalls the drop, the same tradeoff as the capture
+	/// pump.
 	Join,
 	/// Leave the thread to finish its current call and drop the codec on its
 	/// own, so the dropping thread (usually an executor worker) never waits on it.
 	Detach,
+}
+
+/// The codec's thread and the channel to it, torn down on drop.
+///
+/// Apart from [`Worker`] so it owns the thread from the moment it spawns, before
+/// the codec has reported anything.
+struct Thread<R> {
+	/// `Option` so `Drop` can drop the sender (signalling the thread to exit)
+	/// before joining.
+	tx: Option<mpsc::UnboundedSender<R>>,
+	handle: Option<JoinHandle<()>>,
+	teardown: Teardown,
 }
 
 /// A codec running on its own thread, and the channel to it.
@@ -94,11 +107,7 @@ pub(crate) enum Teardown {
 /// `R` is the request type the codec's serve loop matches on, and `I` what the
 /// codec reported resolving to when it opened.
 pub(crate) struct Worker<R, I> {
-	/// `Option` so `Drop` can drop the sender (signalling the thread to exit)
-	/// before joining.
-	tx: Option<mpsc::UnboundedSender<R>>,
-	handle: Option<JoinHandle<()>>,
-	teardown: Teardown,
+	thread: Thread<R>,
 	info: I,
 	/// Set between queueing a request and taking its reply, so a cancelled call
 	/// is caught rather than silently skipped. See [`Worker::request`].
@@ -108,7 +117,8 @@ pub(crate) struct Worker<R, I> {
 impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 	/// Spawn `run` on a thread called `thread_name` and wait for it to report
 	/// its codec open, so a bad config surfaces here rather than on first use.
-	/// `teardown` is what dropping the worker waits for.
+	/// `teardown` is what dropping the worker waits for, and dropping this future
+	/// once it has spawned the thread, or a failed open, waits for the same.
 	///
 	/// `run` owns the whole thread: build the codec, report through [`Ready`],
 	/// then serve requests until the receiver closes. Everything it builds is
@@ -126,20 +136,21 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 			.spawn(move || run(Ready(ready_tx), req_rx))
 			.map_err(|err| Error::CodecGone(format!("failed to spawn the {thread_name} thread: {err}")))?;
 
-		match ready_rx.await {
-			Ok(Ok(info)) => Ok(Self {
-				tx: Some(req_tx),
-				handle: Some(handle),
-				teardown,
-				info,
-				abandoned: false,
-			}),
-			Ok(Err(err)) => Err(err),
-			Err(_) => {
-				let _ = handle.join();
-				Err(Error::CodecGone(format!("{thread_name} thread exited before opening")))
-			}
-		}
+		// Built before the await, so a cancelled open tears the thread down too.
+		let thread = Thread {
+			tx: Some(req_tx),
+			handle: Some(handle),
+			teardown,
+		};
+
+		let info = ready_rx
+			.await
+			.map_err(|_| Error::CodecGone(format!("{thread_name} thread exited before opening")))??;
+		Ok(Self {
+			thread,
+			info,
+			abandoned: false,
+		})
 	}
 
 	/// What the codec reported resolving to when it opened.
@@ -150,7 +161,7 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 	/// Queue a request without waiting for it, mapping a dead thread onto an
 	/// error. For work with nothing to report back.
 	pub(crate) fn send(&self, req: R) -> Result<(), Error> {
-		self.tx.as_ref().ok_or_else(gone)?.send(req).map_err(|_| gone())
+		self.thread.tx.as_ref().ok_or_else(gone)?.send(req).map_err(|_| gone())
 	}
 
 	/// Queue a request built around a fresh oneshot and await its reply, mapping
@@ -181,7 +192,7 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 	}
 }
 
-impl<R, I> Drop for Worker<R, I> {
+impl<R> Drop for Thread<R> {
 	fn drop(&mut self) {
 		// Drop the sender so the thread's `blocking_recv` returns `None` and it
 		// exits, dropping the codec on its own thread.
@@ -189,11 +200,13 @@ impl<R, I> Drop for Worker<R, I> {
 		let Some(handle) = self.handle.take() else {
 			return;
 		};
+		// A reply can resume its caller inline on the codec thread, which cannot join itself.
+		let own = handle.thread().id() == std::thread::current().id();
 		match self.teardown {
-			Teardown::Join => {
+			Teardown::Join if !own => {
 				let _ = handle.join();
 			}
-			Teardown::Detach => detached::push(handle),
+			Teardown::Join | Teardown::Detach => detached::push(handle),
 		}
 	}
 }
@@ -243,12 +256,4 @@ fn abandoned() -> Error {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[tokio::test]
-	async fn an_init_that_drops_its_reply_is_a_worker_failure() {
-		let result = Worker::<(), ()>::open("test-codec", Teardown::Join, |_, _| {}).await;
-		assert!(matches!(result, Err(Error::CodecGone(_))));
-	}
-}
+mod test;

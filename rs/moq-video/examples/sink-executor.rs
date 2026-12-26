@@ -162,7 +162,7 @@ async fn decode(clip: &[Unit], streams: usize, output: Output) -> anyhow::Result
 		}
 		anyhow::Ok((pictures, lateness))
 	});
-	let results = futures::future::try_join_all(tasks).await?;
+	let results = futures_util::future::try_join_all(tasks).await?;
 	let (host, wall) = (thread_cpu() - host, start.elapsed());
 
 	let mut report = Report {

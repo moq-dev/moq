@@ -2,8 +2,17 @@
 //!
 //! Each `tests/*.rs` file is its own crate that links this package and its
 //! dependencies again, so add new integration tests here as a module.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+
+#[macro_use]
+#[path = "../contract/mod.rs"]
+mod contract;
 
 mod backend;
+mod backends;
 mod broadcast;
 mod close_code;
 mod congestion;
@@ -18,6 +27,7 @@ mod max_age;
 mod migrate;
 mod peer_identity;
 mod provider;
+mod rebind;
 mod receive_credit;
 mod reconnect;
 mod relay_fill;
@@ -28,9 +38,11 @@ mod sim_client;
 mod stream_code;
 mod stream_limits;
 mod subscription_end_integrity;
+mod support;
 mod tokens;
 mod track_stats;
 mod unannounce;
+mod websocket_upgrade;
 mod worker;
 
 /// Wait until some subscriber wants the track.

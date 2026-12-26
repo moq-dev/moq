@@ -13,20 +13,20 @@
 #
 # Usage: sh/migrate.sh [BASE]
 #
-# BASE resolves as in sh/changed.sh. RELEASE (default origin/release) names the
+# BASE resolves as in `quest changed`. RELEASE (default origin/release) names the
 # published branch.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
-base=$(sh/changed.sh --merge-base "${1:-}")
+base=$(quest changed --merge-base "${1:-}")
 release=${RELEASE:-origin/release}
 
 guides=()
 while IFS= read -r -d '' path; do
     dir=$(dirname "$path")
     if [[ -n "$(git diff --name-only --no-renames --diff-filter=A "$base" -- "$path")" &&
-    -n "$(git diff --name-only --no-renames --diff-filter=A "$base" -- "$dir/Cargo.toml" "$dir/package.json")" ]]; then
+        -n "$(git diff --name-only --no-renames --diff-filter=A "$base" -- "$dir/Cargo.toml" "$dir/package.json")" ]]; then
         continue
     fi
     guides+=("$path")

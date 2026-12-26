@@ -126,36 +126,14 @@ impl Client {
 		self.url.as_ref()
 	}
 
-	/// The request target our SETUP carries: the dialed URL's path, plus `?` and the
-	/// query when there is one (draft-ietf-moq-transport-22, section 9.1.2).
-	///
-	/// `None` on a transport that carries its own request URI, where a SETUP path is a
-	/// protocol violation, and when the target is empty, which means the server's
-	/// default path: a peer on published lite-05 rejects an empty value outright.
+	/// The request target our SETUP carries. `None` on a transport that carries its own request
+	/// URI, where a SETUP path is a protocol violation.
 	fn setup_path(&self, address: crate::transport::Address) -> Option<String> {
 		let url = self
 			.url
 			.as_ref()
 			.filter(|_| address == crate::transport::Address::Setup)?;
-
-		let target = match url.scheme() {
-			// One form-encoded value, so a target with its own `?query` arrives percent-encoded.
-			"unix" => {
-				let mut target = url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned();
-				if !target.is_empty() && !target.starts_with('/') {
-					target.insert(0, '/');
-				}
-				target
-			}
-			// A trailing `?` parses as an empty query, which is not a query: appending it
-			// would spell one target two ways.
-			_ => match url.query().filter(|query| !query.is_empty()) {
-				Some(query) => format!("{}?{}", url.path(), query),
-				None => url.path().to_owned(),
-			},
-		};
-
-		(!target.is_empty()).then(|| lite::encode_target(target))
+		crate::setup::target(url)
 	}
 
 	/// The URI authority our SETUP carries, which a raw-QUIC `moqt://` client must send
@@ -242,7 +220,7 @@ impl Client {
 	}
 
 	/// The Implementation our SETUP carries, or `None` to omit it.
-	fn implementation(&self) -> Option<String> {
+	pub(crate) fn implementation(&self) -> Option<String> {
 		setup::implementation(self.implementation.as_deref().unwrap_or(crate::IMPLEMENTATION))
 	}
 
@@ -354,7 +332,8 @@ impl Client {
 
 	/// Start a lite session on an already-negotiated version: build our SETUP,
 	/// wire the origins, and return the session and its driver. `setup_stream` is the
-	/// negotiation stream a lite-01/02 session continues on.
+	/// negotiation stream a lite-01/02 session continues on, and `link` the one whose service
+	/// `session` is.
 	fn start_lite(
 		&self,
 		runtime: Deadlines,
@@ -362,6 +341,7 @@ impl Client {
 		version: lite::Version,
 		peer_node: crate::NodeId,
 		setup_stream: Option<Stream<Transport, Version>>,
+		link: Option<lite::link::Linking>,
 	) -> Result<(Session, crate::Driver), Error> {
 		let allocator = self.allocator();
 		let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
@@ -372,7 +352,15 @@ impl Client {
 		// can reject a token that lacks the matching scope during the handshake
 		// instead of silently carrying no media. Versions without a Setup Stream
 		// have nothing to advertise.
-		let our_setup = if version.has_setup_stream() {
+		let our_setup = if let Some(link) = &link {
+			// The link's own SETUP says the rest.
+			lite::Setup {
+				track_resync: true,
+				handover: true,
+				ietf: link.link.node().is_some(),
+				..Default::default()
+			}
+		} else if version.has_setup_stream() {
 			lite::Setup {
 				probe: lite::ProbeLevel::detect(&session),
 				path: self.setup_path(session.address()),
@@ -384,6 +372,7 @@ impl Client {
 				// Older versions carry the credential in the URL query instead.
 				token: self.setup_token.clone().filter(|_| version.has_auth()),
 				track_resync: version.has_tracks(),
+				handover: version.has_tracks(),
 				ietf: self.extensions.ietf && version.has_ietf(),
 				implementation: self.implementation(),
 			}
@@ -391,15 +380,14 @@ impl Client {
 			lite::Setup::default()
 		};
 
-		// One registry, which the subscriber sends and the session hands out.
-		let viewers = self.viewers();
-		let start = lite::start(lite::Config {
-			runtime: runtime.clone(),
+		let config = lite::Config {
+			runtime,
 			stats: self.stats.clone(),
-			client: true,
+			client: link.as_ref().is_none_or(|link| link.link.dialed()),
 			limits: self.limits,
-			viewers: viewers.clone(),
-			session: session.clone(),
+			viewers: self.viewers(),
+			session,
+			link,
 			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
 			publish,
 			subscribe,
@@ -408,29 +396,45 @@ impl Client {
 			our_setup,
 			peer_setup: None,
 			auth: self.link(version.has_auth(), false)?,
-		})?;
+		};
+		Session::lite(config, allocator)
+	}
 
-		Ok(Session::new(
-			runtime,
-			session,
-			version.into(),
-			start.recv_bandwidth,
-			crate::driver::Protocol::Lite(Box::new(start.driver)),
-			crate::session::Handles {
-				peer_node,
-				stats: self.stats.clone(),
-				goaway: start.goaway,
-				auth: start.auth,
-				credential: start.credential,
-				estimate: Some(start.estimate),
-				peer_target: Some(start.peer_target),
-				bandwidth: allocator,
-				viewers,
-				peer_implementation: start.peer_implementation,
-				datagrams_unrouted: start.datagrams_unrouted,
-				direct: start.direct,
-			},
-		))
+	/// The origins the session reads from and writes to.
+	pub(crate) fn handles(&self) -> (Option<&origin::Consumer>, Option<&origin::Producer>) {
+		(self.publish.as_ref(), self.subscribe.as_ref())
+	}
+
+	/// What the client says the connection costs.
+	pub(crate) fn cost(&self) -> Option<u64> {
+		self.cost
+	}
+
+	/// The connection credential.
+	pub(crate) fn token(&self) -> Option<&setup::Token> {
+		self.setup_token.as_ref()
+	}
+
+	/// Where the session's traffic is counted.
+	pub(crate) fn stats(&self) -> &stats::Session {
+		&self.stats
+	}
+
+	/// What the peer can make the session hold.
+	pub(crate) fn limits(&self) -> crate::session::Limits {
+		self.limits
+	}
+
+	/// Start the session that is a link's MoQ service.
+	pub(crate) fn start_link(
+		&self,
+		now: Instant,
+		session: Transport,
+		link: lite::link::Linking,
+	) -> Result<(Session, crate::Driver), Error> {
+		let runtime = Deadlines::new(now);
+		let peer_node = self.assigned_node();
+		self.start_lite(runtime, session, lite::Version::Kixel, peer_node, None, Some(link))
 	}
 
 	/// Perform the MoQ handshake, returning the [`Session`] and its [`Driver`](crate::Driver).
@@ -483,7 +487,7 @@ impl Client {
 
 		match version.0 {
 			crate::Draft::Lite(version) => self
-				.start_lite(runtime, session, version, peer_node, None)
+				.start_lite(runtime, session, version, peer_node, None, None)
 				.map(|started| Connect::Started(Box::new(started))),
 			crate::Draft::Ietf(draft) => {
 				let allocator = self.allocator();
@@ -509,12 +513,10 @@ impl Client {
 						auth.carry(jwt, pinned);
 					}
 				}
-				let peer_implementation = setup::PeerImplementation::default();
-				let (protocol, goaway) = ietf::start(ietf::Config {
-					runtime: runtime.clone(),
+				let config = ietf::Config {
+					runtime,
 					stats: self.stats.clone(),
 					limits: self.limits,
-					session: session.clone(),
 					client: true,
 					publish,
 					subscribe,
@@ -526,36 +528,15 @@ impl Client {
 					token: self.setup_token.clone(),
 					peer_setup_stream: None,
 					peer_declared: None,
-					auth: auth.clone(),
+					auth,
 					early_unis: Vec::new(),
 					extensions: self.extensions,
 					implementation: self.implementation(),
-					peer_implementation: peer_implementation.clone(),
-				})?;
-
-				tracing::debug!(?version, "connected");
-				let direct = protocol.direct();
-				Ok(Connect::Started(Box::new(Session::new(
-					runtime,
+					peer_implementation: Default::default(),
 					session,
-					version,
-					None,
-					crate::driver::Protocol::Ietf(Box::new(protocol)),
-					crate::session::Handles {
-						peer_node,
-						stats: self.stats.clone(),
-						goaway,
-						auth,
-						credential: None,
-						estimate: None,
-						peer_target: None,
-						bandwidth: allocator,
-						viewers: self.viewers(),
-						peer_implementation,
-						datagrams_unrouted: None,
-						direct,
-					},
-				))))
+				};
+				let started = Session::ietf(config, allocator, self.viewers())?;
+				Ok(Connect::Started(Box::new(started)))
 			}
 		}
 	}
@@ -671,7 +652,14 @@ impl Connect {
 							peer_node,
 							..
 						} = negotiation;
-						return Poll::Ready(client.start_lite(runtime, session, version, peer_node, Some(stream)));
+						return Poll::Ready(client.start_lite(
+							runtime,
+							session,
+							version,
+							peer_node,
+							Some(stream),
+							None,
+						));
 					}
 					*self = Self::HandOff {
 						negotiation,
@@ -697,8 +685,9 @@ impl Connect {
 						peer_node,
 						..
 					} = negotiation;
-					return Poll::Ready(client.start_lite(runtime, session, version, peer_node, None));
+					return Poll::Ready(client.start_lite(runtime, session, version, peer_node, None, None));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("handshake polled after it resolved"),
 			}
 		}

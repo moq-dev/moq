@@ -5,7 +5,7 @@
  * The player half is `js/watch/src/audio/replay.test-util.ts`: the real container consumer and ring on a
  * simulated clock, at the delay a real `Sync` resolves from the playout target it measures, rendered
  * through the worklet's own fades and comfort noise. This half reads its quanta through the same
- * classifier and click detector the page's output tap runs, and samples the ring
+ * classifier, click detector, and peak meter the page's output tap runs, and samples the ring
  * every 250 ms of simulated time, as the probe samples a page. Every profile is the trace's name at
  * the "auto" delay a viewer gets by default.
  *
@@ -21,6 +21,7 @@ import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import type * as Catalog from "@moq/hang/catalog";
 import { Detector } from "./src/clicks.ts";
+import { Peak } from "./src/peak.ts";
 import { classify, Ledger } from "./src/quantum.ts";
 import {
 	type Environment,
@@ -106,6 +107,7 @@ for (const { row, trace } of rows) {
 
 	const ledger = new Ledger(rate, SILENCE_RMS);
 	const detector = new Detector({ rate });
+	const peak = new Peak();
 	const samples: Sample[] = [];
 	let stalls: Stall[] = [];
 	let stalled = true;
@@ -143,6 +145,8 @@ for (const { row, trace } of rows) {
 			quiet: ledger.counts.quiet,
 			clicks: detector.clicks,
 			buzz: (detector.buzz / rate) * 1000,
+			clipped: peak.clipped,
+			truePeak: peak.take(),
 			gaps: gaps.length > 0 ? gaps : undefined,
 			stalls: stalls.length > 0 ? stalls : undefined,
 		});
@@ -161,6 +165,7 @@ for (const { row, trace } of rows) {
 		// is the ring's own count; what the listener heard, the rendered quantum.
 		ledger.add(frame, quantum.output.length, classify([quantum.rendered], quantum.output.length, quantum.missing));
 		detector.push([quantum.rendered]);
+		peak.push([quantum.rendered], quantum.rendered.length);
 		frame += quantum.output.length;
 		if (quantum.stalled !== stalled) {
 			stalled = quantum.stalled;

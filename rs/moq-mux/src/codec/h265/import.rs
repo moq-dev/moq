@@ -73,6 +73,11 @@ impl Import {
 		Ok(import)
 	}
 
+	/// See [`Catalog::hint_rates`](crate::codec::video::Catalog::hint_rates).
+	pub(crate) fn hint_rates(&mut self, framerate: Option<f64>, bitrate: Option<u64>) {
+		self.catalog.hint_rates(framerate, bitrate);
+	}
+
 	/// Resolve the codec config from the codec's leading bytes.
 	///
 	/// - **hvcC** (no leading start code): parsed as an `HEVCDecoderConfigurationRecord`,
@@ -123,8 +128,7 @@ impl Import {
 		Ok(())
 	}
 
-	/// The MoQ track name this importer publishes on, which a decoder identity change replaces
-	/// with a newly minted one.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> &str {
 		self.track.name()
 	}
@@ -202,6 +206,11 @@ impl Import {
 		Ok(())
 	}
 
+	/// Note the next frame's timestamp so a catalog edit before writing it takes effect there.
+	pub(crate) fn starting(&mut self, at: moq_net::Timestamp) {
+		self.track.starting(at);
+	}
+
 	/// Report frames the encoder feeding this track skipped. See
 	/// [`Producer::report_skipped`](crate::container::Producer::report_skipped).
 	pub fn report_skipped(&self, frames: u64) {
@@ -214,9 +223,12 @@ impl Import {
 		self.track.report_bitrate(bitrate);
 	}
 
-	/// Record a frame's reorder delay (`PTS - DTS`) so the catalog `jitter` reflects the
-	/// B-frame reorder depth (the decode buffer a transmuxer/player must hold). The
-	/// container supplies this since the elementary stream alone carries no decode time.
+	/// Record a frame's reorder delay (`PTS - DTS`) so the track's
+	/// [`estimate`](crate::container::Producer::estimate) `jitter` reflects the B-frame reorder
+	/// depth (the decode buffer a transmuxer/player must hold). It reaches the catalog only when that
+	/// [waits for estimates](crate::catalog::Config::with_estimate_wait), else the `jitter` its
+	/// config declares stands. The container supplies this since the elementary stream alone carries
+	/// no decode time.
 	pub fn observe_reorder(&mut self, reorder: std::time::Duration) -> crate::Result<()> {
 		self.track.reorder(reorder);
 		Ok(())
@@ -242,7 +254,7 @@ impl Import {
 	}
 
 	/// Write split frames to the track, resolving the config from the first
-	/// keyframe's inline SPS and refining the catalog jitter as it goes.
+	/// keyframe's inline SPS.
 	fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		for frame in frames {
 			// A delta between a new record and its keyframe decodes against neither, so it never
@@ -275,6 +287,7 @@ impl Import {
 		if !frame.keyframe {
 			return Ok(());
 		}
+		self.track.starting(frame.timestamp);
 		let hdr = crate::codec::color::access_unit(&frame.payload, self.length_size, 2, |h| {
 			NalType::of(h) == NalType::PREFIX_SEI
 		});
@@ -302,7 +315,7 @@ impl Import {
 	}
 
 	/// Publish split frames, resolving the config from the first keyframe's inline
-	/// SPS and refining the catalog jitter as it goes.
+	/// SPS.
 	pub fn decode(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		self.write_frames(frames)
 	}
@@ -385,8 +398,9 @@ mod tests {
 		import
 			.initialize(&annexb(&[fixtures::VPS, fixtures::SPS, fixtures::PPS]))
 			.unwrap();
-		assert_eq!(import.name(), "video/1");
-		assert_eq!(color("video/1"), None);
+		assert_eq!(import.name(), "video");
+		assert_eq!(import.demand().name(), "video/1");
+		assert_eq!(color("video"), None);
 	}
 
 	/// An HDR10 keyframe publishes its VUI colour and the static HDR metadata its SEI carries.
@@ -457,6 +471,23 @@ mod tests {
 		let mut pyramid = vec![0, 0, 0, 1];
 		pyramid.extend_from_slice(fixtures::SPS_PYRAMID);
 		assert_eq!(config(&pyramid).unwrap().reorder, Some(2));
+		assert_eq!(
+			config(&pyramid).unwrap().jitter,
+			Some(std::time::Duration::from_millis(80))
+		);
+	}
+
+	/// The SPS's HRD at its highest sub-layer caps the bitrate, in band and in an hvcC.
+	#[test]
+	fn config_declares_the_sps_hrd_bitrate() {
+		let expected = super::super::sps_hrd(fixtures::SPS_PYRAMID).unwrap().bit_rate;
+		let mut pyramid = vec![0, 0, 0, 1];
+		pyramid.extend_from_slice(fixtures::SPS_PYRAMID);
+		assert_eq!(config(&pyramid).unwrap().bitrate, Some(expected));
+
+		let mut plain = vec![0, 0, 0, 1];
+		plain.extend_from_slice(fixtures::SPS);
+		assert_eq!(config(&plain).unwrap().bitrate, None);
 	}
 
 	/// Square samples carry no display aspect, so the picture is shown at its own size.

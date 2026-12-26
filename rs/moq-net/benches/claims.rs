@@ -14,8 +14,12 @@
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
-//! `reader` resolves the stacked path once, through a viewer's split horizon. `limit` narrows
-//! and restores our scope while keeping all stacked claims. `grant` adds and removes a peer
+//! `reader` resolves the stacked path once, through a viewer's split horizon. `serves` asks
+//! whether one of the stacked claims serves a path a lite-07 peer may ask for, as an answer does
+//! for each claim it tells: it should not grow with how many share the path. `limit` narrows
+//! and restores our scope while keeping all stacked claims. `nested` changes the cost of one claim
+//! on an origin limited to exact paths, filed at each of the paths beneath it, which keeps it
+//! filed at each: the cost should grow with the paths no faster than telling each of the change. `grant` adds and removes a peer
 //! grant region beside the one holding every interest, each asked of the peer. Both pairs start
 //! with the computed permit, after the session combines tokens.
 //!
@@ -34,6 +38,10 @@
 //! `token` re-grants one of the session's tokens, each granted its own region, with a region
 //! another token already covers added or dropped, so the union stays put; `token_moving` adds
 //! and drops one no token covers, so the union moves each time.
+//!
+//! `listing` connects viewers that each list every broadcast of one origin, swept over both. It
+//! returns them, so swole's `retained_bytes` per item is the steady-state heap one viewer holds
+//! for one broadcast, which should not grow along either axis.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench claims`.
 
@@ -133,9 +141,20 @@ fn reader(bench: &mut ClaimBench) {
 	std::hint::black_box(bench.reader());
 }
 
+#[bench(args = CLAIMS, setup = stacked)]
+fn serves(bench: &mut ClaimBench) {
+	std::hint::black_box(bench.serves());
+}
+
 #[bench(args = CLAIMS, setup = stacked, items = |_: usize| 2)]
 fn limit(bench: &mut ClaimBench) {
 	bench.limit();
+}
+
+/// Exact paths beneath one claim, each a filing of it.
+#[bench(args = CLAIMS, setup = ClaimBench::nested, items = |paths: usize| paths)]
+fn nested(bench: &mut ClaimBench) {
+	bench.reprice();
 }
 
 /// Interests the session asks the peer for, each a prefix of its own: up to about the most that
@@ -207,6 +226,62 @@ fn revoke(bench: &mut GrantBench) {
 #[bench(args = CLAIMS, setup = GrantBench::new, items = |_: usize| 2)]
 fn narrow(bench: &mut GrantBench) {
 	bench.narrow();
+}
+
+/// Peers of one origin.
+const SESSIONS: [usize; 3] = [1, 10, 100];
+
+fn limited_by_sessions(sessions: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(sessions, 100))
+}
+
+/// One change to a route limited to exact paths, moving two claims of each peer.
+#[bench(args = SESSIONS, setup = limited_by_sessions, items = |sessions: usize| 2 * sessions)]
+fn limited_sessions(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn limited_by_claims(claims: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(1, claims))
+}
+
+/// The same change for one peer, over the unrelated claims it was told.
+#[bench(args = CLAIMS, setup = limited_by_claims, items = |_: usize| 2)]
+fn limited_claims(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+/// Viewers of one origin, and the broadcasts each lists, named `<viewers>v_<broadcasts>b`.
+#[derive(Clone, Copy)]
+struct Listing {
+	viewers: usize,
+	broadcasts: usize,
+}
+
+impl fmt::Display for Listing {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}v_{}b", self.viewers, self.broadcasts)
+	}
+}
+
+/// Each axis swept alone, over the middle of the other: the full product costs its largest case many
+/// times over, and says no more of either slope.
+fn listings() -> Vec<Listing> {
+	[(1, 100), (10, 100), (100, 100), (10, 10), (10, 1_000)]
+		.into_iter()
+		.map(|(viewers, broadcasts)| Listing { viewers, broadcasts })
+		.collect()
+}
+
+fn unlisted(case: Listing) -> Box<dyn FnOnce() -> Vec<GrantBench>> {
+	Box::new(GrantBench::listing(case.viewers, case.broadcasts))
+}
+
+/// Every viewer connects and is sent every broadcast. Returns the viewers, so tearing them down
+/// stays unmeasured and `retained_bytes` is what they hold.
+#[bench(args = listings(), setup = unlisted, items = |case: Listing| case.viewers * case.broadcasts)]
+fn listing(connect: Box<dyn FnOnce() -> Vec<GrantBench>>) -> Vec<GrantBench> {
+	connect()
 }
 
 fn main() {

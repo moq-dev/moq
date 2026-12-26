@@ -95,3 +95,6 @@ export class ServerSetup {
 		return new ServerSetup(version);
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export { MAX_VERSIONS };

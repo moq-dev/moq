@@ -7,10 +7,18 @@
 //! fall as frames grow, and a copy would show as bytes allocated per byte holding steady
 //! rather than falling as the frame size grows.
 //!
+//! There is no viewer axis: a memory transport is one session pair, so its axes are the streams
+//! and frame size. Fan-out over publishers and viewers is relay work, which
+//! `session_delivery_scale` and `session_delivery_paced` in the `session` target sweep.
+//!
 //! Everything runs on one current-thread runtime, so the only work measured is the
 //! protocol, model, and transport code, never scheduling across threads.
 //!
 //! Run with `cargo bench -p moq-net --features async --bench memory`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::fmt;
 
@@ -111,7 +119,7 @@ impl Link {
 			.with_subscriber(subscriber.clone());
 		// Each driver runs as soon as its handshake resolves, since the server's waits on
 		// the client's driver.
-		let sessions = futures::join!(
+		let sessions = futures_util::future::join(
 			async {
 				let (session, driver) = client_config.connect(now(), client).await.unwrap();
 				tokio::spawn(moq_net::clock::run(driver));
@@ -121,8 +129,9 @@ impl Link {
 				let (session, driver) = server_config.accept(now(), server).await.unwrap();
 				tokio::spawn(moq_net::clock::run(driver));
 				session
-			}
-		);
+			},
+		)
+		.await;
 
 		let broadcast = publisher
 			.route("bench", moq_net::origin::RouteOptions::hidden())

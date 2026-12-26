@@ -5,6 +5,70 @@ use std::{
 
 use super::*;
 
+fn path(path: &'static str) -> Path {
+	Path::from_static(path)
+}
+
+fn named(tier: &'static str) -> Tier {
+	Tier::new(path(tier))
+}
+
+fn info(label: &'static str) -> SessionInfo {
+	SessionInfo::new(path(label))
+}
+
+fn test_stats() -> Registry {
+	Registry::new(Config::new().with_exclude(".stats".parse().unwrap()))
+}
+
+/// A registry whose sessions keep their egress tracks apart.
+fn tracked_stats() -> Registry {
+	Registry::new(Config::new().with_exclude(".stats".parse().unwrap()).with_tracks(true))
+}
+
+/// A session of the default tier.
+fn open(stats: &Registry, label: &'static str) -> Session {
+	stats.tier(Tier::default()).session(info(label))
+}
+
+fn drain(stats: &Registry) -> Report {
+	let mut report = Report::default();
+	stats.report(&mut report, Instant::now());
+	report
+}
+
+/// The tier's counters for `demo/bbb`, creating the tier slot if absent.
+fn tier_counters(stats: &Registry, tier: &Tier) -> Arc<TierCounters> {
+	stats.entry(path("demo/bbb"), &Path::empty(), tier).expect("entry")
+}
+
+/// The tier's egress of `demo/bbb`.
+fn egress(stats: &Registry, tier: &Tier) -> Traffic {
+	tier_counters(stats, tier).publisher.snapshot()
+}
+
+/// The [`Presence`] for `(tier, label)`, or `None` if absent.
+fn session_snapshot(stats: &Registry, tier: &Tier, label: &'static str) -> Option<Presence> {
+	let sessions = stats.shared().sessions.lock();
+	let counters = sessions.get(tier)?.get(&(Path::empty(), path(label)))?;
+	Some(counters.snapshot(Instant::ZERO).0)
+}
+
+/// The sessions `(tier, label)` started and ended.
+fn started_ended(stats: &Registry, tier: &Tier, label: &'static str) -> Option<(u64, u64)> {
+	session_snapshot(stats, tier, label).map(|presence| (presence.sessions_started, presence.sessions_ended))
+}
+
+/// The snapshot's presence for `tier`.
+fn presence(stats: &Registry, tier: &Tier) -> Presence {
+	let sessions = stats.snapshot().sessions();
+	sessions.into_iter().find(|(at, _)| at == tier).expect("sessions row").1
+}
+
+fn wire_bytes(row: &Presence) -> (u64, u64) {
+	(row.wire_tx, row.wire_rx)
+}
+
 fn counters(sent: u64, received: u64) -> crate::transport::Wire {
 	let wire = crate::transport::Wire::new();
 	wire.set_sent_bytes(sent);
@@ -12,32 +76,35 @@ fn counters(sent: u64, received: u64) -> crate::transport::Wire {
 	wire
 }
 
+fn json(value: impl serde::Serialize) -> serde_json::Value {
+	serde_json::to_value(value).unwrap()
+}
+
+fn parse<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> T {
+	serde_json::from_value(json).unwrap()
+}
+
 #[test]
 fn wire_deltas_follow_label_and_tier_changes() {
 	let registry = test_stats();
-	let old = Tier::new(crate::Path::from_static("old"));
-	let new = Tier::new(crate::Path::from_static("new"));
-	let session = registry
-		.tier(old.clone())
-		.session(SessionInfo::new(crate::Path::from_static("room")));
+	let old = named("old");
+	let new = named("new");
+	let session = registry.tier(old.clone()).session(info("room"));
 	let bytes = counters(10, 20);
 	let _wire = session.wire(bytes.clone());
 	let report = drain(&registry);
 	assert_eq!(report.sessions.len(), 1);
 	assert_eq!(report.sessions[0].label.as_str(), "room");
 	assert_eq!(report.sessions[0].tier, old);
-	assert_eq!(
-		(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
-		(10, 20)
-	);
+	assert_eq!(wire_bytes(&report.sessions[0].presence), (10, 20));
 	bytes.set_sent_bytes(15);
 	bytes.set_received_bytes(27);
-	let ms = std::time::Duration::from_millis;
+	let ms = Duration::from_millis;
 	bytes.set_credit_stalls(2, ms(3));
 	bytes.set_credit_held(ms(4), ms(1));
 	bytes.set_lost_bytes(3);
 	bytes.set_congestion_blocked(ms(6), ms(2));
-	session.retag(new.clone(), crate::Path::from_static("hall"));
+	session.retag(new.clone(), path("hall"));
 	bytes.set_sent_bytes(25);
 	bytes.set_received_bytes(50);
 	bytes.set_credit_stalls(5, ms(10));
@@ -54,7 +121,7 @@ fn wire_deltas_follow_label_and_tier_changes() {
 			.iter()
 			.find(|row| row.tier == tier && row.label.as_str() == label)
 			.unwrap();
-		assert_eq!((row.presence.wire_tx, row.presence.wire_rx), expected);
+		assert_eq!(wire_bytes(&row.presence), expected);
 		assert_eq!((row.presence.credit_stalls, row.presence.credit_stalled_us), stalls);
 		let presence = &row.presence;
 		assert_eq!((presence.credit_held_readers_us, presence.credit_held_evicted_us), held);
@@ -66,40 +133,21 @@ fn wire_deltas_follow_label_and_tier_changes() {
 #[test]
 fn a_wire_counter_reset_never_lowers_presence() {
 	let registry = test_stats();
-	let session = registry
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("room")));
+	let session = open(&registry, "room");
 	let bytes = crate::transport::Wire::new();
 	let _wire = session.wire(bytes.clone());
 	for (reading, expected) in [((20, 30), (20, 30)), ((3, 4), (20, 30)), ((8, 10), (25, 36))] {
 		bytes.set_sent_bytes(reading.0);
 		bytes.set_received_bytes(reading.1);
 		let report = drain(&registry);
-		assert_eq!(
-			(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
-			expected
-		);
+		assert_eq!(wire_bytes(&report.sessions[0].presence), expected);
 	}
-}
-
-#[test]
-fn disabled_wire_collection_reports_nothing() {
-	let registry = Registry::disabled();
-	let session = registry
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let wire = session.wire(counters(5, 7));
-	assert!(drain(&registry).sessions.is_empty());
-	drop(wire);
-	assert!(drain(&registry).sessions.is_empty());
 }
 
 #[test]
 fn wire_guards_hold_the_session_until_the_final_reading() {
 	let registry = test_stats();
-	let session = registry
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("room")));
+	let session = open(&registry, "room");
 	let wire = session.wire(counters(19, 23));
 	drop(session);
 	assert_eq!(drain(&registry).sessions[0].presence.active(), 1);
@@ -107,10 +155,7 @@ fn wire_guards_hold_the_session_until_the_final_reading() {
 	let report = drain(&registry);
 	assert!(report.sessions[0].closed);
 	assert_eq!(report.sessions[0].presence.active(), 0);
-	assert_eq!(
-		(report.sessions[0].presence.wire_tx, report.sessions[0].presence.wire_rx),
-		(19, 23)
-	);
+	assert_eq!(wire_bytes(&report.sessions[0].presence), (19, 23));
 }
 
 /// A source's counts, which nothing pushes, are pulled by each report, by a retag so the
@@ -127,21 +172,19 @@ fn a_wire_source_is_read_on_each_report_retag_and_close() {
 	}
 
 	let registry = test_stats();
-	let session = registry
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("old")));
+	let session = open(&registry, "old");
 	let kernel = Arc::new(std::sync::atomic::AtomicU64::new(5));
 	let wire = session.wire(crate::transport::Wire::from_source(Kernel(kernel.clone())));
 	let row = |report: &Report, label: &str| {
 		let row = report.sessions.iter().find(|row| row.label.as_str() == label).unwrap();
-		(row.presence.wire_tx, row.presence.wire_rx)
+		wire_bytes(&row.presence)
 	};
 	assert_eq!(row(&drain(&registry), "old"), (5, 10));
 	kernel.store(9, Relaxed);
 	assert_eq!(row(&drain(&registry), "old"), (9, 18));
 
 	kernel.store(12, Relaxed);
-	session.retag(Tier::default(), crate::Path::from_static("new"));
+	session.retag(Tier::default(), path("new"));
 	kernel.store(20, Relaxed);
 	let report = drain(&registry);
 	assert_eq!(row(&report, "old"), (12, 24));
@@ -152,88 +195,19 @@ fn a_wire_source_is_read_on_each_report_retag_and_close() {
 	assert_eq!(row(&drain(&registry), "new"), (9, 18));
 }
 
-/// A label that never routed writes no `routes` and reads back as zeros, and one count
-/// writes the whole readout.
-#[test]
-fn presence_routes_stay_off_the_wire_until_counted() {
-	let mut presence = Presence::default();
-	let output = serde_json::to_value(presence).unwrap();
-	assert!(output.get("routes").is_none(), "{output}");
-	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-
-	presence.routes.closed.other = 1;
-	let output = serde_json::to_value(presence).unwrap();
-	assert_eq!(output["routes"]["closed"]["other"], 1);
-	assert_eq!(output["routes"]["changed"], 0);
-	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-}
-
-/// A zero credit counter stays off the wire and reads back as zero; a nonzero one is written.
-#[test]
-fn presence_credit_counters_stay_off_the_wire_while_zero() {
-	let mut presence = Presence::default();
-	let output = serde_json::to_value(presence).unwrap();
-	for key in [
-		"credit_stalls",
-		"credit_stalled_us",
-		"credit_held_readers_us",
-		"credit_held_evicted_us",
-		"wire_lost",
-		"cwnd_blocked_us",
-		"pacing_blocked_us",
-	] {
-		assert!(output.get(key).is_none(), "{output}");
-	}
-	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-
-	presence.credit_held_evicted_us = 5;
-	let output = serde_json::to_value(presence).unwrap();
-	assert_eq!(output["credit_held_evicted_us"], 5);
-	assert!(output.get("credit_stalls").is_none(), "{output}");
-	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), presence);
-}
-
-/// `transmitted_bytes` round-trips, an older node's frame without it reads as unknown rather
-/// than zero, and a sum that mixes in an unknown stays unknown.
-#[test]
-fn presence_transmitted_bytes_tells_an_older_node_apart() {
-	let known = Presence {
-		transmitted_bytes: Some(5),
-		..Default::default()
-	};
-	let output = serde_json::to_value(known).unwrap();
-	assert_eq!(output["transmitted_bytes"], 5);
-	assert_eq!(output["subscribers"], 0);
-	assert_eq!(serde_json::from_value::<Presence>(output).unwrap(), known);
-
-	let older: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
-	assert_eq!(older.transmitted_bytes, None);
-	assert_eq!(older.subscribers, None);
-	assert_eq!(Presence::default().transmitted_bytes, Some(0), "nothing counts as zero");
-
-	let mut sum = Presence::default();
-	sum.add(known);
-	assert_eq!(sum.transmitted_bytes, Some(5));
-	sum.add(older);
-	assert_eq!(sum.transmitted_bytes, None);
-	assert_eq!(sum.subscribers, None);
-}
-
 #[test]
 fn credit_only_counters_exclude_payload_from_wire_overhead() {
 	let registry = test_stats();
-	let session = registry
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let session = open(&registry, "root");
 	let wire = crate::transport::Wire::without_bytes();
 	let _wire = session.wire(wire.clone());
 	wire.set_sent_bytes(13);
 	wire.set_received_bytes(17);
 	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
-	let us = std::time::Duration::from_micros;
+	let us = Duration::from_micros;
 	wire.set_credit_stalls(2, us(30));
 	wire.set_credit_held(us(40), us(10));
-	session.egress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
+	session.egress(path("demo/bbb")).meter().bytes(7);
 	let report = drain(&registry);
 	let row = &report.sessions[0].presence;
 	assert_eq!((row.credit_stalls, row.credit_stalled_us), (2, 30));
@@ -246,9 +220,7 @@ fn credit_only_counters_exclude_payload_from_wire_overhead() {
 fn shared_context_pairs_payload_with_its_own_connection() {
 	for measured_first in [true, false] {
 		let registry = test_stats();
-		let session = registry
-			.tier(Tier::default())
-			.session(SessionInfo::new(Path::from_static("root")));
+		let session = open(&registry, "root");
 		let measured = counters(11, 0);
 		let credit = crate::transport::Wire::without_bytes();
 		let publisher = session.clone().with_wire(Some(measured.clone()));
@@ -258,8 +230,8 @@ fn shared_context_pairs_payload_with_its_own_connection() {
 		} else {
 			[session.wire(credit), session.wire(measured)]
 		};
-		publisher.egress(Path::from_static("demo")).meter().bytes(5);
-		other.egress(Path::from_static("demo")).meter().bytes(7);
+		publisher.egress(path("demo")).meter().bytes(5);
+		other.egress(path("demo")).meter().bytes(7);
 		let report = drain(&registry);
 		let row = &report.sessions[0].presence;
 		assert_eq!((row.wire_tx, row.sent_bytes, row.transmitted_bytes), (11, 12, Some(5)));
@@ -272,11 +244,11 @@ fn shared_context_pairs_payload_with_its_own_connection() {
 fn transmitted_bytes_counts_only_beside_a_wire() {
 	let registry = test_stats();
 	let tier = registry.tier(Tier::default());
-	let request = tier.request(SessionInfo::new(crate::Path::from_static("root")));
-	request.egress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
-	let session = tier.session(SessionInfo::new(crate::Path::from_static("root")));
+	let request = tier.request(info("root"));
+	request.egress(path("demo/bbb")).meter().bytes(7);
+	let session = tier.session(info("root"));
 	let _wire = session.wire(crate::transport::Wire::new());
-	session.egress(crate::Path::from_static("demo/bbb")).meter().bytes(5);
+	session.egress(path("demo/bbb")).meter().bytes(5);
 	let report = drain(&registry);
 	let row = report.sessions.iter().find(|row| row.label.as_str() == "root").unwrap();
 	assert_eq!((row.presence.sent_bytes, row.presence.transmitted_bytes), (12, Some(5)));
@@ -285,19 +257,19 @@ fn transmitted_bytes_counts_only_beside_a_wire() {
 #[kio::test]
 async fn outcomes_follow_the_final_label_and_end_once() {
 	let registry = test_stats();
-	let label = Path::from_static("room");
+	let label = path("room");
 	let handle = registry.tier(Tier::default());
 	let mut outcomes = registry.outcomes(&label).unwrap();
 	let endpoint = Endpoint::new("/live", "quic");
 	drop(handle.session(SessionInfo::new(&label)));
-	let session = handle.session(SessionInfo::new(Path::empty()).with_endpoint(endpoint.clone()));
+	let session = handle.session(info("").with_endpoint(endpoint.clone()));
 	let clone = session.clone();
 	session.retag(Tier::default(), &label);
 	session.end(&crate::Error::IdleTimeout);
 	drop(session);
 	let noop = kio::Waiter::noop();
 	assert!(outcomes.poll_next(&noop).is_pending());
-	kio::clock::sleep(std::time::Duration::from_millis(250)).await;
+	kio::clock::sleep(Duration::from_millis(250)).await;
 	drop(clone);
 	let std::task::Poll::Ready(Outcome::Failed {
 		reason,
@@ -319,129 +291,85 @@ async fn outcomes_follow_the_final_label_and_end_once() {
 #[test]
 fn outcomes_survive_clones_tier_changes_and_pruning() {
 	let stats = test_stats();
-	let handle = stats.tier(Tier::new(crate::Path::from_static("gateway")));
-	handle.refuse(Refusal::new(crate::Path::from_static("root"), RefusalKind::Forbidden));
-	let session = handle.session(SessionInfo::new(crate::Path::from_static("root")));
+	let handle = stats.tier(named("gateway"));
+	handle.refuse(Refusal::new(path("root"), RefusalKind::Forbidden));
+	let session = handle.session(info("root"));
 	let clone = session.clone();
-	session.retag(
-		Tier::new(crate::Path::from_static("next")),
-		crate::Path::from_static("root"),
-	);
+	session.retag(named("next"), path("root"));
 	// A reconnect's later end replaces an earlier one.
 	clone.end(&crate::Error::Transport("lost".into()));
 	session.end(&crate::Error::IdleTimeout);
 	drop(clone);
 	drop(session);
 	let before = stats.snapshot();
-	let gateway = before
-		.sessions()
-		.into_iter()
-		.find(|(tier, _)| tier.as_str() == "gateway")
-		.unwrap()
-		.1;
+	let gateway = presence(&stats, &named("gateway"));
 	assert_eq!(gateway.sessions_refused.forbidden, 1);
 	assert_eq!(gateway.sessions_failed, Failures::default());
-	let next = before
-		.sessions()
-		.into_iter()
-		.find(|(tier, _)| tier.as_str() == "next")
-		.unwrap()
-		.1;
+	let next = presence(&stats, &named("next"));
 	assert_eq!(next.sessions_failed.idle_timeout, 1);
 	assert_eq!(next.sessions_failed.transport, 0);
 	assert_eq!(next.active(), 0);
 	drain(&stats);
 	let after = stats.snapshot();
 	assert_eq!(before.sessions(), after.sessions(), "retirement keeps outcomes once");
-	let disabled = Registry::disabled();
-	disabled
-		.tier(Tier::default())
-		.refuse(Refusal::new(crate::Path::from_static("root"), RefusalKind::Refused));
-	disabled
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")))
-		.end(&crate::Error::Expired);
-	assert!(disabled.snapshot().sessions().is_empty());
 }
 
+/// A disconnected session is counted as ended, with its failure, while clones of its context
+/// live on, and neither their drop nor a late tier change counts it again.
+#[cfg(feature = "_relay")]
 #[test]
-fn outcome_wire_fields_default_and_roundtrip_without_changing_live_count() {
-	let old: Presence = serde_json::from_str(r#"{"sessions_started":4,"sessions_ended":2}"#).unwrap();
-	assert_eq!(old.sessions_refused, Refusals::default());
-	assert_eq!(old.sessions_failed, Failures::default());
-	let mut current = old;
-	current.sessions_refused.request = 3;
-	current.sessions_failed.expired = 1;
-	assert_eq!(current.active(), 2);
-	assert_eq!(
-		serde_json::from_str::<Presence>(&serde_json::to_string(&current).unwrap()).unwrap(),
-		current
-	);
-	let mut sum = current;
-	sum.add(current);
-	assert_eq!(sum.sessions_refused.request, 6);
-	assert_eq!(sum.sessions_failed.expired, 2);
-}
-
-#[test]
-fn default_tier_has_empty_label() {
-	let tier = Tier::default();
-	assert_eq!(tier.as_str(), "");
-	assert_eq!(tier.to_string(), "");
-}
-
-#[test]
-fn traffic_add_includes_datagrams() {
-	let mut total = Traffic {
-		datagrams: u64::MAX - 1,
-		..Default::default()
-	};
-	total.add(Traffic {
-		datagrams: 2,
-		..Default::default()
-	});
-	assert_eq!(total.datagrams, u64::MAX);
-}
-
-/// Counters for `(path, tier)`, creating the tier slot if absent.
-fn tier_counters(stats: &Registry, path: &str, tier: &Tier) -> Arc<TierCounters> {
-	stats
-		.entry(Path::new(path).unwrap(), &Path::empty(), tier)
-		.expect("entry")
-}
-
-/// The [`Presence`] for `(tier, label)`, or `None` if absent.
-fn session_snapshot(stats: &Registry, tier: &Tier, label: &str) -> Option<Presence> {
-	stats.shared().sessions.lock().get(tier).and_then(|labels| {
-		labels
-			.get(&(crate::Path::empty(), crate::Path::try_from(label.to_string()).unwrap()))
-			.map(|c| c.snapshot(Instant::ZERO).0)
-	})
-}
-
-fn test_stats() -> Registry {
-	Registry::new(Config::new().with_exclude(".stats".parse().unwrap()))
-}
-
-#[test]
-fn default_and_named_tiers_are_independent() {
+fn a_disconnect_ends_the_session_once() {
 	let stats = test_stats();
-	let default = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let regional = stats
-		.tier(Tier::new(crate::Path::from_static("region/sjc")))
-		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let session = open(&stats, "root");
+	let held = session.clone();
+	session.end(&crate::Error::IdleTimeout);
+	session.disconnect();
+	session.disconnect();
+	drop(session);
 
-	default.egress(crate::Path::from_static("demo/bbb")).meter().bytes(100);
-	regional.ingress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
+	let ended = |stats: &Registry| {
+		let sessions = stats.snapshot().sessions();
+		assert_eq!(sessions.len(), 1);
+		let presence = sessions[0].1;
+		let failed = presence.sessions_failed.idle_timeout;
+		(presence.sessions_started, presence.sessions_ended, failed)
+	};
+	assert_eq!(ended(&stats), (1, 1, 1));
+	held.retag(named("next"), path("root"));
+	drop(held);
+	assert_eq!(ended(&stats), (1, 1, 1));
+}
 
-	let default_counters = tier_counters(&stats, "demo/bbb", &Tier::default());
-	let regional_counters = tier_counters(&stats, "demo/bbb", &Tier::new(crate::Path::from_static("region/sjc")));
-	assert_eq!(default_counters.publisher.bytes.load(Relaxed), 100);
-	assert_eq!(default_counters.subscriber.bytes.load(Relaxed), 0);
-	assert_eq!(regional_counters.publisher.bytes.load(Relaxed), 0);
-	assert_eq!(regional_counters.subscriber.bytes.load(Relaxed), 7);
+#[test]
+fn every_refusal_kind_counts_and_round_trips() {
+	let registry = Registry::new(Default::default());
+	let handle = registry.tier(Tier::default());
+	for (index, kind) in RefusalKind::ALL.iter().copied().enumerate() {
+		for _ in 0..=index {
+			handle.refuse(Refusal::new(crate::Path::empty(), kind));
+		}
+	}
+	let counts = registry.snapshot().sessions()[0].1.sessions_refused;
+	let mut sum = counts;
+	sum.add(counts);
+	for (index, kind) in RefusalKind::ALL.iter().copied().enumerate() {
+		let count = index as u64 + 1;
+		assert_eq!(counts.count(kind), count, "{kind:?}");
+		assert_eq!(sum.count(kind), 2 * count, "{kind:?}");
+
+		let name = serde_json::json!(kind.as_str());
+		assert_eq!(json(kind), name);
+		assert_eq!(parse::<RefusalKind>(name), kind);
+
+		// The struct's fields are named as its kinds, and each going backwards alone is a reset.
+		let mut less = json(counts);
+		less[kind.as_str()] = (count - 1).into();
+		let less: Refusals = parse(less);
+		assert_eq!(less.count(kind), count - 1);
+		assert!(less.regressed(&counts), "{kind:?}");
+		assert!(!counts.regressed(&less), "{kind:?}");
+	}
+	assert_eq!(parse::<RefusalKind>("future".into()), RefusalKind::Refused);
 }
 
 /// Each label's sessions row carries the most any one of its sessions held against each
@@ -453,31 +381,31 @@ fn sessions_report_their_peaks_against_the_caps() {
 
 	let stats = test_stats();
 	let tier = stats.tier(Tier::default());
-	let (s1, s2) = (
-		tier.session(SessionInfo::new(crate::Path::from_static("acme"))),
-		tier.session(SessionInfo::new(crate::Path::from_static("acme"))),
-	);
+	let (s1, s2) = (tier.session(info("acme")), tier.session(info("acme")));
 	let announces = Slots::new(10).with_stats(&s1, Cap::Announces);
 	let subscriptions = Slots::new(10).with_stats(&s2, Cap::Subscriptions);
+	let tracks = Slots::new(10).with_stats(&s2, Cap::Tracks);
 	let other = Slots::new(10).with_stats(&s2, Cap::Announces);
 
 	let held: Vec<_> = (0..3).map(|_| announces.acquire().unwrap()).collect();
 	drop(held);
 	let _one = announces.acquire().unwrap();
 	let _subs: Vec<_> = (0..5).map(|_| subscriptions.acquire().unwrap()).collect();
+	let _tracks: Vec<_> = (0..7).map(|_| tracks.acquire().unwrap()).collect();
 	let _two: Vec<_> = (0..2).map(|_| other.acquire().unwrap()).collect();
 
-	let (_, presence) = stats
-		.snapshot()
-		.sessions()
-		.into_iter()
-		.find(|(t, _)| *t == Tier::default())
-		.expect("sessions row");
+	let presence = presence(&stats, &Tier::default());
 	assert_eq!(presence.announces_peak, 3, "the peak of one session, not the sum");
 	assert_eq!(presence.subscriptions_peak, 5);
+	assert_eq!(presence.tracks_peak, 7);
 
-	let json = serde_json::to_string(&presence).unwrap();
-	assert_eq!(serde_json::from_str::<Presence>(&json).unwrap(), presence);
+	let mut lower = Presence {
+		tracks_peak: 4,
+		..Default::default()
+	};
+	lower.add(presence);
+	assert_eq!(lower.tracks_peak, 7);
+	assert_eq!(parse::<Presence>(json(presence)), presence);
 }
 
 /// A session moving tiers brings the slots it still holds to the new tier's peak, but
@@ -488,120 +416,34 @@ fn a_tier_change_carries_the_slots_still_held() {
 	use crate::session::Slots;
 
 	let stats = test_stats();
-	let session = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
+	let session = open(&stats, "acme");
 	let subscriptions = Slots::new(10).with_stats(&session, Cap::Subscriptions);
 	let mut held: Vec<_> = (0..5).map(|_| subscriptions.acquire().unwrap()).collect();
 	held.truncate(3);
 
-	let gold = Tier::new(crate::Path::from_static("gold"));
-	session.retag(gold.clone(), crate::Path::from_static("acme"));
+	let gold = named("gold");
+	session.retag(gold.clone(), path("acme"));
 
-	let peak = |tier: &Tier| {
-		let (_, presence) = stats
-			.snapshot()
-			.sessions()
-			.into_iter()
-			.find(|(t, _)| t == tier)
-			.expect("sessions row");
-		presence.subscriptions_peak
-	};
-	assert_eq!(peak(&Tier::default()), 5);
-	assert_eq!(peak(&gold), 3, "the new tier sees what is still held");
-}
-
-#[test]
-fn snapshot_rolls_up_by_tier_role_and_sessions() {
-	let stats = test_stats();
-	let default = stats.tier(Tier::default());
-	let regional = stats.tier(Tier::new(crate::Path::from_static("region/sjc")));
-
-	// Two default-tier sessions under one label, one regional; presence sums them.
-	let s1 = default.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let _s2 = default.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let s3 = regional.session(SessionInfo::new(crate::Path::from_static("peer")));
-
-	// Default-tier egress across two broadcasts; the snapshot sums them.
-	{
-		let mut m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
-		m.bytes(100);
-		m.frames(1);
-		m.group();
-	}
-	s1.egress(crate::Path::from_static("demo/bbb")).meter().bytes(50);
-	// Regional ingress on a different tier/role stays isolated.
-	s3.ingress(crate::Path::from_static("demo/aaa")).meter().bytes(7);
-
-	let snap = stats.snapshot();
-
-	let slot = |tier, role| {
-		snap.traffic()
-			.into_iter()
-			.find(|(t, r, _)| *t == tier && *r == role)
-			.map(|(_, _, c)| c)
-			.expect("row present")
-	};
-
-	let default_publisher = slot(Tier::default(), Role::Publisher);
-	assert_eq!(
-		default_publisher.bytes, 150,
-		"default egress bytes sum across broadcasts"
-	);
-	assert_eq!(default_publisher.frames, 1);
-	assert_eq!(default_publisher.groups, 1);
-
-	let regional_subscriber = slot(Tier::new(crate::Path::from_static("region/sjc")), Role::Subscriber);
-	assert_eq!(regional_subscriber.bytes, 7, "regional ingress isolated by tier/role");
-	assert_eq!(slot(Tier::default(), Role::Subscriber).bytes, 0);
-	assert_eq!(
-		slot(Tier::new(crate::Path::from_static("region/sjc")), Role::Publisher).bytes,
-		0
-	);
-
-	let sessions = |tier| {
-		snap.sessions()
-			.into_iter()
-			.find(|(t, _)| *t == tier)
-			.map(|(_, s)| s)
-			.expect("tier present")
-	};
-	let default_sessions = sessions(Tier::default());
-	assert_eq!(
-		default_sessions.sessions_started, 2,
-		"two default-tier sessions under one label"
-	);
-	assert_eq!(default_sessions.sessions_ended, 0, "guards still held");
-	assert_eq!(
-		sessions(Tier::new(crate::Path::from_static("region/sjc"))).sessions_started,
-		1
-	);
-}
-
-fn drain(stats: &Registry) -> Report {
-	let mut report = Report::default();
-	stats.report(&mut report, crate::clock::Instant::now());
-	report
+	assert_eq!(presence(&stats, &Tier::default()).subscriptions_peak, 5);
+	let held = presence(&stats, &gold).subscriptions_peak;
+	assert_eq!(held, 3, "the new tier sees what is still held");
 }
 
 #[test]
 fn report_reuses_capacity() {
 	// A reused report is cleared, not appended to, and keeps its buffers.
 	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let ctx = open(&stats, "root");
 	let _scopes: Vec<_> = (0..8)
 		.map(|i| ctx.egress(crate::Path::new(format!("b/{i}").as_str()).unwrap()))
 		.collect();
 
-	let mut report = Report::default();
-	stats.report(&mut report, crate::clock::Instant::now());
+	let mut report = drain(&stats);
 	assert_eq!(report.traffic.len(), 8);
 	assert_eq!(report.sessions.len(), 1);
 	let (traffic, sessions) = (report.traffic.as_ptr(), report.sessions.as_ptr());
 
-	stats.report(&mut report, crate::clock::Instant::now());
+	stats.report(&mut report, Instant::now());
 	assert_eq!(report.traffic.len(), 8, "refilled, not appended");
 	assert_eq!(report.sessions.len(), 1);
 	assert_eq!(report.traffic.as_ptr(), traffic, "traffic buffer reused");
@@ -609,149 +451,22 @@ fn report_reuses_capacity() {
 }
 
 #[test]
-fn report_returns_detail_and_prunes() {
-	// report() surfaces per-broadcast rows while a guard is held, keeps the
-	// entry across drains while live, and prunes it on the first drain
-	// after the last guard drops (returning the final values that once).
-	let stats = test_stats();
-	let key = crate::Path::from_static("foo/bar");
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let scope = ctx.egress(crate::Path::from_static("foo/bar"));
-	let sub = scope.subscribe();
-	scope.meter().bytes(42);
-
-	let report = drain(&stats);
-	let row = report
-		.traffic
-		.iter()
-		.find(|row| row.path == key)
-		.expect("live entry present");
-	assert_eq!(row.publisher.bytes, 42);
-	assert_eq!(row.publisher.subscriptions_started, 1);
-	assert!(!row.publisher.is_idle(), "subscription guard still open");
-	assert!(!row.closed, "a held entry is not final");
-	assert!(
-		stats.shared().entries.lock().contains_key(&key),
-		"live entry kept across drains"
-	);
-
-	drop(sub);
-	drop(scope);
-
-	// The drain after the last guard drops still returns the final values,
-	// then prunes the entry.
-	let report = drain(&stats);
-	let row = report
-		.traffic
-		.iter()
-		.find(|row| row.path == key)
-		.expect("closing values still reported once");
-	assert_eq!(row.publisher.subscriptions_ended, 1);
-	assert!(row.publisher.is_idle());
-	assert!(row.closed, "the closing readout is marked final");
-	assert!(
-		!stats.shared().entries.lock().contains_key(&key),
-		"fully-closed entry pruned"
-	);
-	assert!(drain(&stats).traffic.is_empty(), "nothing left after the prune");
-}
-
-#[kio::test]
-async fn report_keeps_idle_but_announced_entry() {
-	// A broadcast with a live announce guard but no traffic must stay in
-	// the registry indefinitely: announces_started != announces_ended means a
-	// subscription could still begin at any moment.
-	let stats = test_stats();
-	let key = crate::Path::from_static("foo/bar");
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let scope = ctx.egress(crate::Path::from_static("foo/bar"));
-	let guard = scope.announce();
-
-	for _ in 0..3 {
-		let report = drain(&stats);
-		assert!(
-			report.traffic.iter().any(|row| row.path == key),
-			"announced-but-idle broadcast stays while the guard is held"
-		);
-	}
-
-	drop(guard);
-	drop(scope);
-	let report = drain(&stats);
-	let row = report.traffic.iter().find(|row| row.path == key).expect("final report");
-	assert!(row.publisher.is_idle());
-	assert!(!stats.shared().entries.lock().contains_key(&key));
-}
-
-#[test]
-fn report_prunes_empty_session_labels() {
-	// Once the last session under a label disconnects, the label leaves the
-	// registry on the drain that reports its final gauge.
-	let stats = test_stats();
-	let session = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-
-	let report = drain(&stats);
-	let row = report
-		.sessions
-		.iter()
-		.find(|row| row.label.as_str() == "acme")
-		.expect("root present");
-	assert_eq!(row.presence.active(), 1);
-	assert!(!row.closed);
-
-	drop(session);
-	let report = drain(&stats);
-	let row = report
-		.sessions
-		.iter()
-		.find(|row| row.label.as_str() == "acme")
-		.expect("final gauge reported once");
-	assert_eq!(row.presence.active(), 0);
-	assert!(row.closed, "the final gauge is marked closed");
-	assert!(drain(&stats).sessions.is_empty(), "root pruned after the last drain");
-	assert!(session_snapshot(&stats, &Tier::default(), "acme").is_none());
-}
-
-#[test]
 fn control_body_totals_follow_retags_and_survive_retirement() {
 	let registry = Registry::new(Default::default());
-	let first = Tier::new(crate::Path::from_static("internal"));
-	let second = Tier::new(crate::Path::from_static("edge"));
-	let context = registry
-		.tier(first.clone())
-		.session(SessionInfo::new(crate::Path::from_static("")));
+	let first = named("internal");
+	let second = named("edge");
+	let context = registry.tier(first.clone()).session(info(""));
 	context.control(Message::Announce, 17, false);
-	context.retag(second.clone(), crate::Path::from_static(""));
+	context.retag(second.clone(), path(""));
 	context.control(Message::TrackInfo, 23, true);
-	let expected = vec![
-		(
-			second,
-			Message::TrackInfo,
-			Totals {
-				rx: 23,
-				rx_messages: 1,
-				..Default::default()
-			},
-		),
-		(
-			first,
-			Message::Announce,
-			Totals {
-				tx: 17,
-				tx_messages: 1,
-				..Default::default()
-			},
-		),
-	];
+	let mut received = Totals::default();
+	(received.rx, received.rx_messages) = (23, 1);
+	let mut sent = Totals::default();
+	(sent.tx, sent.tx_messages) = (17, 1);
+	let expected = vec![(second, Message::TrackInfo, received), (first, Message::Announce, sent)];
 	assert_eq!(registry.snapshot().control(), expected);
 	drop(context);
-	registry.report(&mut Report::default(), crate::clock::Instant::now());
+	registry.report(&mut Report::default(), Instant::now());
 	assert_eq!(registry.snapshot().control(), expected);
 	assert_eq!(registry.snapshot().control(), expected, "scrapes do not drain totals");
 }
@@ -760,16 +475,12 @@ fn control_body_totals_follow_retags_and_survive_retirement() {
 fn snapshot_preserves_retired_counters() {
 	let stats = test_stats();
 	let tier = Tier::default();
-	let live = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(crate::Path::from_static("live")));
-	let scope = live.egress(crate::Path::from_static("live/video"));
+	let live = open(&stats, "live");
+	let scope = live.egress(path("live/video"));
 	let _live_sub = scope.subscribe();
 	for _ in 0..2 {
-		let session = stats
-			.tier(tier.clone())
-			.session(SessionInfo::new(crate::Path::from_static("retired")));
-		let scope = session.egress(crate::Path::from_static("retired/video"));
+		let session = open(&stats, "retired");
+		let scope = session.egress(path("retired/video"));
 		let sub = scope.subscribe();
 		scope.meter().bytes(100);
 		drop(sub);
@@ -789,7 +500,7 @@ fn snapshot_preserves_retired_counters() {
 	assert_eq!(traffic.bytes, 200);
 	assert_eq!(traffic.subscriptions_started, 3);
 	assert_eq!(traffic.subscriptions_ended, 2);
-	let sessions = snap.sessions().into_iter().find(|(label, _)| label == &tier).unwrap().1;
+	let sessions = presence(&stats, &tier);
 	assert_eq!(sessions.sessions_started, 3);
 	assert_eq!(sessions.sessions_ended, 2);
 	assert_eq!(stats.shared().entries.lock().len(), 1, "retired paths are still pruned");
@@ -857,30 +568,14 @@ fn snapshot_and_report_transfer_counters_once() {
 }
 
 #[test]
-fn paths_under_exclude_are_no_op() {
-	// Our own stats broadcasts (and any sibling category under the same
-	// prefix) must not feed back into the registry.
-	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let scope = ctx.egress(crate::Path::from_static(".stats/node/sjc"));
-	scope.meter().bytes(100);
-	let _guard = scope.announce();
-	let _sub = scope.subscribe();
-	assert!(stats.shared().entries.lock().is_empty());
-}
-
-#[test]
 fn excluded_egress_isolated_by_prefix_side_and_tier() {
-	let path = Path::from_static;
 	let tier = Tier::default();
 	let mut config = Config::new().with_tracks(true);
 	let all = config.track_excluded_egress(".stats".parse().unwrap(), tier.clone());
 	let node = config.track_excluded_egress(".stats/node".parse().unwrap(), tier.clone());
 	let observed = node.clone();
 	let stats = Registry::new(config);
-	let session = stats.tier(tier.clone()).session(SessionInfo::new(path("peer")));
+	let session = open(&stats, "peer");
 	let mut scope = session.egress(path(".stats/node")).track("data");
 	let _subscription = scope.subscribe();
 	let _announce = scope.announce();
@@ -895,7 +590,7 @@ fn excluded_egress_isolated_by_prefix_side_and_tier() {
 	bill.deliver(11);
 	assert_eq!(observed.bytes(), 11);
 	session.egress(path(".stats/other")).meter().bytes(5);
-	session.retag(Tier::new(path("other")), path("peer"));
+	session.retag(named("other"), path("peer"));
 	bill.deliver(400);
 	assert_eq!((all.bytes(), node.bytes()), (16, 11));
 	assert!(session.tracks().is_empty());
@@ -919,10 +614,8 @@ fn aggregate_retags_excluded_egress_without_reopening_the_session() {
 	let mut config = Config::new();
 	let total = config.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
 	let stats = Registry::aggregate(config);
-	let session = stats
-		.tier(Tier::new(Path::from_static("other")))
-		.session(SessionInfo::new(Path::empty()));
-	let scope = session.egress(Path::from_static(".stats/node"));
+	let session = stats.tier(named("other")).session(info(""));
+	let scope = session.egress(path(".stats/node"));
 	scope.meter().bytes(10);
 	session.retag(Tier::default(), Path::empty());
 	scope.meter().bytes(3);
@@ -934,115 +627,39 @@ fn aggregate_retags_excluded_egress_without_reopening_the_session() {
 	);
 }
 
+/// A disabled registry, like a default session, allocates no shared state: every handle is
+/// empty, and each count, wire reading, refusal, and failure is dropped.
 #[test]
 fn disabled_stats_are_noop() {
-	// A disabled registry, like a default session, allocates no shared state; every
-	// handle is empty and bumps are dropped.
-	let stats = Registry::default();
-	assert!(!stats.is_enabled());
-	let session = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
+	assert!(!Registry::default().is_enabled());
 	assert!(Session::default().inner.is_none());
-	for ctx in [session, Session::default()] {
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
+	let stats = Registry::disabled();
+	stats
+		.tier(Tier::default())
+		.refuse(Refusal::new(path("root"), RefusalKind::Refused));
+	for ctx in [open(&stats, "root"), Session::default()] {
+		let scope = ctx.egress(path("demo/bbb"));
 		scope.meter().bytes(100);
 		let _guard = scope.announce();
 		let _sub = scope.subscribe();
 		scope.fetch();
+		let wire = ctx.wire(counters(5, 7));
+		assert!(drain(&stats).sessions.is_empty());
+		drop(wire);
+		ctx.end(&crate::Error::Expired);
 	}
-	assert!(drain(&stats).traffic.is_empty());
-	assert!(stats.snapshot().traffic().is_empty());
-}
-
-#[test]
-fn session_counts_by_label() {
-	// session() counts connected sessions per label, independent of any
-	// broadcast: open bumps `sessions_started`, drop bumps `sessions_ended`.
-	let stats = test_stats();
-	let ext = stats.tier(Tier::default());
-
-	let snap =
-		|label: &str| session_snapshot(&stats, &Tier::default(), label).map(|p| (p.sessions_started, p.sessions_ended));
-
-	let a1 = ext.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let a2 = ext.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let b1 = ext.session(SessionInfo::new(crate::Path::from_static("globex")));
-	assert_eq!(snap("acme"), Some((2, 0)), "two sessions under one label");
-	assert_eq!(snap("globex"), Some((1, 0)), "a distinct label is counted separately");
-
-	drop(a1);
-	assert_eq!(snap("acme"), Some((2, 1)));
-	drop(a2);
-	drop(b1);
-	assert_eq!(snap("acme"), Some((2, 2)));
-	assert_eq!(snap("globex"), Some((1, 1)));
-}
-
-#[test]
-fn traffic_parses_with_missing_and_unknown_fields() {
-	// Wire forward/backward compat: a frame entry from an older publisher
-	// (missing fields) or a newer one (extra fields) must still parse.
-	let old: Traffic = serde_json::from_str(r#"{"announces_started":1,"bytes":5}"#).expect("older shape parses");
-	assert_eq!(old.announces_started, 1);
-	assert_eq!(old.bytes, 5);
-	assert_eq!(old.announced_bytes, 0, "missing fields default to zero");
-
-	let new: Traffic = serde_json::from_str(r#"{"announces_started":1,"announces_ended":1,"future_counter":9}"#)
-		.expect("newer shape parses");
-	assert!(new.is_idle());
-}
-
-#[test]
-fn context_presence_closes_on_last_clone() {
-	// The reshaped Session context bumps `sessions_started` once at creation and
-	// `sessions_ended` only when the last clone drops.
-	let stats = test_stats();
-	let snap =
-		|label: &str| session_snapshot(&stats, &Tier::default(), label).map(|p| (p.sessions_started, p.sessions_ended));
-
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-	assert_eq!(snap("acme"), Some((1, 0)));
-
-	let clone = ctx.clone();
-	// A clone shares the Arc: no extra `sessions_started`, and dropping one does nothing.
-	assert_eq!(snap("acme"), Some((1, 0)));
-	drop(ctx);
-	assert_eq!(snap("acme"), Some((1, 0)));
-	drop(clone);
-	assert_eq!(snap("acme"), Some((1, 1)));
-}
-
-#[test]
-fn retag_moves_presence() {
-	let stats = test_stats();
-	let gold = Tier::new(crate::Path::from_static("gold"));
-	let snap = |tier: &Tier| session_snapshot(&stats, tier, "acme").map(|p| (p.sessions_started, p.sessions_ended));
-
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-	ctx.retag(Tier::default(), crate::Path::from_static("acme"));
-	assert_eq!(snap(&Tier::default()), Some((1, 0)), "the same tier is a no-op");
-
-	ctx.retag(gold.clone(), crate::Path::from_static("acme"));
-	assert_eq!(snap(&Tier::default()), Some((1, 1)));
-	assert_eq!(snap(&gold), Some((1, 0)));
-
-	drop(ctx);
-	assert_eq!(snap(&gold), Some((1, 1)), "the session closes on its current tier");
+	let report = drain(&stats);
+	assert!(report.traffic.is_empty() && report.sessions.is_empty());
+	let snap = stats.snapshot();
+	assert!(snap.traffic().is_empty() && snap.sessions().is_empty());
 }
 
 #[kio::test]
 async fn retag_moves_subsequent_traffic() {
 	let stats = test_stats();
-	let gold = Tier::new(crate::Path::from_static("gold"));
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
+	let gold = named("gold");
+	let ctx = open(&stats, "acme");
+	let scope = ctx.egress(path("demo/bbb"));
 	let clone = scope.clone();
 
 	let before = scope.meter();
@@ -1050,7 +667,7 @@ async fn retag_moves_subsequent_traffic() {
 	let announce = scope.announce();
 	before.bytes(10);
 
-	ctx.retag(gold.clone(), crate::Path::from_static("acme"));
+	ctx.retag(gold.clone(), path("acme"));
 	// A meter handed out earlier keeps its tier; everything after moves.
 	before.bytes(1);
 	scope.meter().bytes(5);
@@ -1062,8 +679,8 @@ async fn retag_moves_subsequent_traffic() {
 	drop(sub2);
 	drop(announce);
 
-	let old = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-	let new = tier_counters(&stats, "demo/bbb", &gold).publisher.snapshot();
+	let old = egress(&stats, &Tier::default());
+	let new = egress(&stats, &gold);
 	let old_presence = session_snapshot(&stats, &Tier::default(), "acme").unwrap();
 	let new_presence = session_snapshot(&stats, &gold, "acme").unwrap();
 	assert_eq!(old_presence.sent_bytes, 10);
@@ -1083,41 +700,14 @@ async fn retag_moves_subsequent_traffic() {
 	assert!(old.is_idle() && new.is_idle());
 }
 
-#[test]
-fn retag_moves_presence_between_labels_on_one_tier() {
-	let stats = test_stats();
-	let tier = Tier::default();
-	let session = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(crate::Path::from_static("project/root")));
-	session
-		.egress(crate::Path::from_static("project/live"))
-		.meter()
-		.bytes(5);
-
-	session.retag(tier.clone(), crate::Path::from_static("project/key/123"));
-	session
-		.egress(crate::Path::from_static("project/live"))
-		.meter()
-		.bytes(7);
-
-	let root = session_snapshot(&stats, &tier, "project/root").unwrap();
-	let key = session_snapshot(&stats, &tier, "project/key/123").unwrap();
-	assert_eq!((root.sessions_started, root.sessions_ended, root.sent_bytes), (1, 1, 5));
-	assert_eq!((key.sessions_started, key.sessions_ended, key.sent_bytes), (1, 0, 7));
-}
-
 /// A rooted exclusion skips the subtree under the counting session's own root
 /// and no other, and a session's rows stay under its root across a retag.
 #[test]
 fn rooted_exclusion_follows_the_session_root() {
 	let stats = Registry::new(Config::new().with_exclude_rooted(".stats".parse().unwrap()));
 	let tier = Tier::default();
-	let path = crate::Path::from_static;
-	let rooted = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(path("x")).with_root(path("a")));
-	let unrooted = stats.tier(tier.clone()).session(SessionInfo::new(path("x")));
+	let rooted = stats.tier(tier.clone()).session(info("x").with_root(path("a")));
+	let unrooted = open(&stats, "x");
 	rooted.egress(path("a/.stats/node")).meter().bytes(1);
 	rooted.egress(path("a/b/.stats/node")).meter().bytes(2);
 	unrooted.egress(path(".stats/node")).meter().bytes(4);
@@ -1125,8 +715,7 @@ fn rooted_exclusion_follows_the_session_root() {
 	rooted.retag(tier.clone(), path("y"));
 	rooted.egress(path("a/live")).meter().bytes(16);
 
-	let mut report = Report::default();
-	stats.report(&mut report, Instant::now());
+	let report = drain(&stats);
 	let mut traffic: Vec<_> = report
 		.traffic
 		.iter()
@@ -1147,14 +736,12 @@ fn rooted_exclusion_follows_the_session_root() {
 fn retag_back_counts_bytes_once() {
 	let stats = test_stats();
 	let tier = Tier::default();
-	let session = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(crate::Path::from_static("a")));
-	let meter = session.ingress(crate::Path::from_static("a/live")).meter();
+	let session = open(&stats, "a");
+	let meter = session.ingress(path("a/live")).meter();
 	meter.bytes(1);
-	session.retag(tier.clone(), crate::Path::from_static("b"));
+	session.retag(tier.clone(), path("b"));
 	meter.bytes(2);
-	session.retag(tier.clone(), crate::Path::from_static("a"));
+	session.retag(tier.clone(), path("a"));
 	meter.bytes(4);
 
 	let received = |label| session_snapshot(&stats, &tier, label).unwrap().received_bytes;
@@ -1165,20 +752,17 @@ fn retag_back_counts_bytes_once() {
 fn session_bytes_outlive_the_session() {
 	let stats = test_stats();
 	let tier = Tier::default();
-	let session = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let meter = session.egress(crate::Path::from_static("acme/live")).meter();
+	let session = open(&stats, "acme");
+	let meter = session.egress(path("acme/live")).meter();
 	meter.bytes(3);
 	drop(session);
 
-	let mut report = Report::default();
-	stats.report(&mut report, crate::clock::Instant::now());
+	let mut report = drain(&stats);
 	assert!(!report.sessions[0].closed, "a live meter keeps its label's row open");
 	meter.datagram(4);
 	drop(meter);
 
-	stats.report(&mut report, crate::clock::Instant::now());
+	stats.report(&mut report, Instant::now());
 	assert_eq!(report.sessions[0].presence.sent_bytes, 7);
 	assert!(report.sessions[0].closed);
 	assert_eq!(
@@ -1192,21 +776,15 @@ fn session_bytes_outlive_the_session() {
 fn activity_follows_recent_payload() {
 	let stats = test_stats();
 	let tier = Tier::default();
-	let at = |secs| Instant::ZERO.saturating_add(std::time::Duration::from_secs(secs));
+	let at = |secs| Instant::ZERO.saturating_add(Duration::from_secs(secs));
 	let activity = |secs| stats.snapshot_at(at(secs)).activity[&tier];
 	let both = |idle, active| Activity { idle, active };
 
-	let quiet = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let busy = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-	let _request = stats
-		.tier(tier.clone())
-		.request(SessionInfo::new(crate::Path::from_static("acme")));
-	let meter = busy.egress(crate::Path::from_static("acme/live")).meter();
-	let _held = quiet.ingress(crate::Path::from_static("acme/other")).meter();
+	let quiet = open(&stats, "acme");
+	let busy = open(&stats, "acme");
+	let _request = stats.tier(tier.clone()).request(info("acme"));
+	let meter = busy.egress(path("acme/live")).meter();
+	let _held = quiet.ingress(path("acme/other")).meter();
 	assert_eq!(
 		activity(0),
 		both(2, 0),
@@ -1223,9 +801,9 @@ fn activity_follows_recent_payload() {
 	assert_eq!(activity(11), both(2, 0), "the window ends");
 
 	meter.bytes(1);
-	busy.retag(tier.clone(), crate::Path::from_static("other"));
+	busy.retag(tier.clone(), path("other"));
 	assert_eq!(activity(12), both(1, 1), "a move before a retag is still seen after it");
-	busy.retag(tier.clone(), crate::Path::from_static("acme"));
+	busy.retag(tier.clone(), path("acme"));
 	assert_eq!(activity(13), both(1, 1), "a retag keeps recent activity");
 
 	meter.datagram(1);
@@ -1242,80 +820,18 @@ fn activity_follows_recent_payload() {
 }
 
 #[test]
-fn excluded_paths_skip_session_bytes() {
-	let stats = test_stats();
-	let tier = Tier::default();
-	let session = stats
-		.tier(tier.clone())
-		.session(SessionInfo::new(crate::Path::from_static("acme")));
-	session.egress(crate::Path::from_static(".stats/node")).meter().bytes(9);
-	assert_eq!(session_snapshot(&stats, &tier, "acme").unwrap().sent_bytes, 0);
-}
-
-#[test]
-fn meter_bumps_the_right_side() {
-	// A payload meter records on its own side only.
-	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-
-	let mut egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
-	egress.group();
-	egress.frames(3);
-	egress.bytes(100);
-
-	let mut ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
-	ingress.group();
-	ingress.frames(1);
-	ingress.bytes(7);
-
-	let counters = tier_counters(&stats, "demo/bbb", &Tier::default());
-	let pub_ = counters.publisher.snapshot();
-	let sub = counters.subscriber.snapshot();
-	assert_eq!((pub_.groups, pub_.frames, pub_.bytes), (1, 3, 100));
-	assert_eq!((sub.groups, sub.frames, sub.bytes), (1, 1, 7));
-}
-
-#[test]
-fn egress_subscribe_drives_subscriptions_and_viewers() {
-	// An egress subscription bumps `subscriptions_started` and, being the context's first
-	// for the broadcast, `broadcasts_started`. Dropping closes both.
-	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-
-	let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-	let s1 = scope.subscribe();
-	let s2 = scope.subscribe();
-	let r = raw();
-	assert_eq!(r.subscriptions_started, 2, "two track subs");
-	assert_eq!(r.broadcasts_started, 1, "one context => one viewer");
-	assert_eq!(r.broadcasts_ended, 0);
-
-	drop(s1);
-	assert_eq!(raw().broadcasts_ended, 0, "context still has a sub open");
-	drop(s2);
-	let r = raw();
-	assert_eq!(r.subscriptions_ended, 2);
-	assert_eq!(r.broadcasts_ended, 1, "last sub closed => one broadcasts_ended");
-}
-
-#[test]
 fn subscribers_follow_sessions_across_broadcasts_and_retags() {
 	let stats = test_stats();
 	let tier = stats.tier(Tier::default());
-	let info = || SessionInfo::new(Path::from_static("room"));
+	let info = || info("room");
 	let count = |label| session_snapshot(&stats, &Tier::default(), label).unwrap().subscribers;
 	let a = tier.session(info());
 	let b = tier.session(info());
-	let first = Path::from_static("room/one");
-	let second = Path::from_static("room/two");
+	let first = path("room/one");
+	let second = path("room/two");
 	let _publishing = a.ingress(first.clone()).subscribe();
 	let _request = tier.request(info()).egress(first.clone()).subscribe();
-	let _excluded = b.egress(Path::from_static(".stats/node")).subscribe();
+	let _excluded = b.egress(path(".stats/node")).subscribe();
 	assert_eq!(count("room"), Some(0));
 
 	let audio = a.egress(first.clone()).subscribe();
@@ -1326,56 +842,26 @@ fn subscribers_follow_sessions_across_broadcasts_and_retags() {
 	assert_eq!(count("room"), Some(2));
 	drop((audio, other));
 	assert_eq!(count("room"), Some(2));
-	a.retag(Tier::default(), Path::from_static("new"));
+	a.retag(Tier::default(), path("new"));
 	assert_eq!((count("room"), count("new")), (Some(1), Some(1)));
 	drop((video, peer));
 	assert_eq!((count("room"), count("new")), (Some(0), Some(0)));
 }
 
 #[test]
-fn distinct_contexts_are_distinct_viewers() {
-	// Two contexts (sessions) subscribing to the same broadcast are two viewers.
-	let stats = test_stats();
-	let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-
-	let v1 = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("a")))
-		.egress(crate::Path::from_static("demo/bbb"))
-		.subscribe();
-	assert_eq!(raw().broadcasts_started, 1);
-	let v2 = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("b")))
-		.egress(crate::Path::from_static("demo/bbb"))
-		.subscribe();
-	assert_eq!(raw().broadcasts_started, 2, "two distinct contexts => two viewers");
-
-	drop(v1);
-	assert_eq!(raw().active_broadcasts(), 1);
-	drop(v2);
-	assert_eq!(raw().broadcasts_ended, 2);
-}
-
-#[test]
 fn a_track_lists_while_its_session_holds_and_uses_it() {
 	let stats = tracked_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let path = crate::Path::from_static("demo/bbb");
-	let _ingress = ctx.ingress(path.clone()).track("data").subscribe();
-	let _excluded = ctx
-		.egress(crate::Path::from_static(".stats/node"))
-		.track("data")
-		.subscribe();
+	let ctx = open(&stats, "root");
+	let key = path("demo/bbb");
+	let _ingress = ctx.ingress(key.clone()).track("data").subscribe();
+	let _excluded = ctx.egress(path(".stats/node")).track("data").subscribe();
 	assert!(ctx.tracks().is_empty(), "ingress and excluded paths list nothing");
 
 	// A lookup alone, as a peer asking about the track holds, lists nothing.
-	let scope = ctx.egress(path.clone()).track("data");
-	assert_eq!(ctx.track(&path, "data"), None);
+	let scope = ctx.egress(key.clone()).track("data");
+	assert_eq!(ctx.track(&key, "data"), None);
 	let subscription = scope.subscribe();
-	let entry = ctx.track(&path, "data").expect("subscribed");
+	let entry = ctx.track(&key, "data").expect("subscribed");
 	assert_eq!((entry.path.as_str(), &*entry.name), ("demo/bbb", "data"));
 	assert_eq!(
 		entry.egress,
@@ -1384,14 +870,14 @@ fn a_track_lists_while_its_session_holds_and_uses_it() {
 			..Default::default()
 		}
 	);
-	assert_eq!(ctx.track(&path, "other"), None);
+	assert_eq!(ctx.track(&key, "other"), None);
 	assert_eq!(ctx.tracks(), vec![entry]);
 
 	let mut meter = scope.meter().with_group();
 	meter.frames(2);
 	meter.bytes(10);
 	drop(subscription);
-	let egress = ctx.track(&path, "data").expect("sent on, and still held").egress;
+	let egress = ctx.track(&key, "data").expect("sent on, and still held").egress;
 	assert_eq!(
 		egress,
 		TrackTraffic {
@@ -1409,9 +895,9 @@ fn a_track_lists_while_its_session_holds_and_uses_it() {
 	assert!(tracks.lock().unwrap().is_empty(), "the session forgets the track");
 
 	// A later subscription starts from zero.
-	let scope = ctx.egress(path.clone()).track("data");
+	let scope = ctx.egress(key.clone()).track("data");
 	let _subscription = scope.subscribe();
-	assert_eq!(ctx.track(&path, "data").unwrap().egress.bytes, 0);
+	assert_eq!(ctx.track(&key, "data").unwrap().egress.bytes, 0);
 }
 
 /// A held track lists only while it has an open subscription or has sent payload: one whose
@@ -1419,19 +905,17 @@ fn a_track_lists_while_its_session_holds_and_uses_it() {
 #[test]
 fn a_held_track_lists_only_once_it_sent_after_its_subscription_closed() {
 	let stats = tracked_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let path = crate::Path::from_static("demo/bbb");
-	let idle = ctx.egress(path.clone()).track("idle");
+	let ctx = open(&stats, "root");
+	let key = path("demo/bbb");
+	let idle = ctx.egress(key.clone()).track("idle");
 	drop(idle.subscribe());
-	let sent = ctx.egress(path.clone()).track("sent");
+	let sent = ctx.egress(key.clone()).track("sent");
 	let subscription = sent.subscribe();
 	sent.meter().bytes(10);
 	drop(subscription);
 
-	assert_eq!(ctx.track(&path, "idle"), None, "held, but nothing open or sent");
-	let entry = ctx.track(&path, "sent").expect("held, and sent on");
+	assert_eq!(ctx.track(&key, "idle"), None, "held, but nothing open or sent");
+	let entry = ctx.track(&key, "sent").expect("held, and sent on");
 	assert_eq!(
 		entry.egress,
 		TrackTraffic {
@@ -1447,19 +931,17 @@ fn a_held_track_lists_only_once_it_sent_after_its_subscription_closed() {
 #[test]
 fn stream_and_datagram_readers_of_a_name_share_one_entry() {
 	let stats = tracked_stats();
-	let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let path = crate::Path::from_static("demo/bbb");
-	let broadcast = ctx.egress(path.clone());
+	let raw = || egress(&stats, &Tier::default());
+	let ctx = open(&stats, "root");
+	let key = path("demo/bbb");
+	let broadcast = ctx.egress(key.clone());
 	let stream = broadcast.track("audio");
 	let datagrams = broadcast.track("audio");
 
 	let _subscription = stream.subscribe();
 	let reading = datagrams.read_datagrams();
 	datagrams.meter().datagram(7);
-	let egress = ctx.track(&path, "audio").unwrap().egress;
+	let egress = ctx.track(&key, "audio").unwrap().egress;
 	assert_eq!((egress.subscriptions, egress.datagrams, egress.bytes), (2, 1, 7));
 	assert_eq!(ctx.tracks().len(), 1);
 	// A datagram reader is no subscription or viewer of the broadcast's traffic.
@@ -1468,53 +950,7 @@ fn stream_and_datagram_readers_of_a_name_share_one_entry() {
 	assert_eq!(traffic.datagrams, 1);
 
 	drop(reading);
-	assert_eq!(ctx.track(&path, "audio").unwrap().egress.subscriptions, 1);
-}
-
-#[test]
-fn each_session_counts_its_own_tracks() {
-	let stats = tracked_stats();
-	let path = crate::Path::from_static("demo/bbb");
-	let sessions: Vec<_> = ["a", "b"]
-		.map(|label| {
-			stats
-				.tier(Tier::default())
-				.session(SessionInfo::new(crate::Path::from_static(label)))
-		})
-		.into();
-	let scopes: Vec<_> = sessions
-		.iter()
-		.map(|ctx| ctx.egress(path.clone()).track("data"))
-		.collect();
-	scopes[0].meter().bytes(3);
-	scopes[1].meter().bytes(5);
-	assert_eq!(sessions[0].track(&path, "data").unwrap().egress.bytes, 3);
-	assert_eq!(sessions[1].track(&path, "data").unwrap().egress.bytes, 5);
-}
-
-#[test]
-fn a_track_lookup_never_lists_unless_tracks_are_kept_apart() {
-	let path = crate::Path::from_static("demo/bbb");
-	for ctx in [
-		Session::default(),
-		Registry::disabled()
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("a"))),
-		test_stats()
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("a"))),
-	] {
-		let scope = ctx.egress(path.clone()).track("data");
-		let _subscription = scope.subscribe();
-		scope.meter().bytes(3);
-		assert!(scope.carried().is_none());
-		assert!(ctx.tracks().is_empty());
-	}
-}
-
-/// A registry whose sessions keep their egress tracks apart.
-fn tracked_stats() -> Registry {
-	Registry::new(Config::new().with_exclude(".stats".parse().unwrap()).with_tracks(true))
+	assert_eq!(ctx.track(&key, "audio").unwrap().egress.subscriptions, 1);
 }
 
 /// The broadcast traffic and session totals one egress workload leaves, kept apart by track
@@ -1522,11 +958,9 @@ fn tracked_stats() -> Registry {
 #[test]
 fn keeping_tracks_apart_leaves_every_total_unchanged() {
 	let run = |stats: Registry| {
-		let ctx = stats
-			.tier(Tier::default())
-			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let path = crate::Path::from_static("demo/bbb");
-		let broadcast = ctx.egress(path.clone());
+		let ctx = open(&stats, "root");
+		let key = path("demo/bbb");
+		let broadcast = ctx.egress(key.clone());
 		let video = broadcast.track("video");
 		let audio = broadcast.track("audio");
 		let subscriptions = (video.subscribe(), audio.subscribe());
@@ -1537,11 +971,11 @@ fn keeping_tracks_apart_leaves_every_total_unchanged() {
 		audio.meter().datagram(7);
 		let mut delegated = video.meter().with_group();
 		let mut delivery = Delivery::new(delegated.delegate());
-		delivery.frame(0, 5, None);
+		delivery.frame(0, 5, None, false);
 		delivery.deliver(5);
 		drop((subscriptions, reading, meter, delegated, delivery));
 		let kept = ctx.tracks().len();
-		let traffic = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+		let traffic = egress(&stats, &Tier::default());
 		let presence = session_snapshot(&stats, &Tier::default(), "root").expect("session");
 		(kept, traffic, presence.sent_bytes)
 	};
@@ -1555,61 +989,17 @@ fn keeping_tracks_apart_leaves_every_total_unchanged() {
 	);
 }
 
-/// Off by default, a session holds no track map, and narrowing a lookup hands out the
-/// broadcast's own scope, so the per-track path allocates nothing.
-#[test]
-fn the_default_keeps_no_per_track_state() {
-	let ctx = test_stats()
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	assert!(ctx.inner.as_ref().expect("tagged").tracks.is_none());
-	let scope = ctx.egress(crate::Path::from_static("demo/bbb")).track("data");
-	assert!(scope.carried().is_none());
-	assert!(scope.meter().track().is_none());
-	assert!(scope.read_datagrams().0.is_none());
-}
-
-#[test]
-fn ingress_subscription_has_no_viewer() {
-	// An ingress (producer-lifetime) subscription bumps subscriptions but never
-	// the viewer refcount, which is egress-only.
-	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let guard = ctx.ingress(crate::Path::from_static("demo/bbb")).subscribe();
-	let sub = tier_counters(&stats, "demo/bbb", &Tier::default())
-		.subscriber
-		.snapshot();
-	assert_eq!(sub.subscriptions_started, 1);
-	assert_eq!(sub.broadcasts_started, 0, "ingress has no viewer refcount");
-	drop(guard);
-	assert_eq!(
-		tier_counters(&stats, "demo/bbb", &Tier::default())
-			.subscriber
-			.snapshot()
-			.subscriptions_ended,
-		1
-	);
-}
-
 #[test]
 fn request_admission_survives_clones_retiering_and_retirement_without_presence() {
 	let stats = test_stats();
-	let request = stats
-		.tier(Tier::new(crate::Path::from_static("old")))
-		.request(SessionInfo::new(crate::Path::from_static("root")));
+	let request = stats.tier(named("old")).request(info("root"));
 	let clone = request.clone();
-	request.egress(crate::Path::from_static("root/video")).meter().bytes(7);
-	request.retag(
-		Tier::new(crate::Path::from_static("new")),
-		crate::Path::from_static("root"),
-	);
-	clone.egress(crate::Path::from_static("root/video")).meter().bytes(11);
+	request.egress(path("root/video")).meter().bytes(7);
+	request.retag(named("new"), path("root"));
+	clone.egress(path("root/video")).meter().bytes(11);
 	drop(request);
 	drop(clone);
-	let mut report = Report::default();
-	stats.report(&mut report, crate::clock::Instant::now());
+	let mut report = drain(&stats);
 	for (label, requests, bytes) in [("old", 1, 7), ("new", 0, 11)] {
 		let tier = Tier::new(crate::Path::new(label).unwrap());
 		let presence = report.sessions.iter().find(|entry| entry.tier == tier).unwrap();
@@ -1631,46 +1021,10 @@ fn request_admission_survives_clones_retiering_and_retirement_without_presence()
 			bytes
 		);
 	}
-	stats.report(&mut report, crate::clock::Instant::now());
+	stats.report(&mut report, Instant::now());
 	assert!(report.sessions.is_empty());
 	let totals = stats.snapshot().sessions();
 	assert_eq!(totals.iter().map(|(_, p)| p.requests).sum::<u64>(), 1);
-}
-
-#[test]
-fn request_counter_is_additive_and_compatible_with_old_frames() {
-	let old: Presence = serde_json::from_str(r#"{"sessions_started":2,"sessions_ended":1}"#).unwrap();
-	assert_eq!(old.requests, 0);
-	let mut requests = Presence {
-		requests: 3,
-		..Default::default()
-	};
-	requests.add(old);
-	assert_eq!(
-		serde_json::from_str::<Presence>(&serde_json::to_string(&requests).unwrap()).unwrap(),
-		requests
-	);
-	assert_eq!(
-		(requests.requests, requests.sessions_started, requests.sessions_ended),
-		(3, 2, 1)
-	);
-	assert!(serde_json::from_str::<Presence>(r#"{"requests":null}"#).is_err());
-}
-
-#[test]
-fn fetch_counts_separately_from_subscriptions() {
-	// A fetch bumps `fetches`, not `subscriptions_started` or the viewer refcount.
-	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-	scope.fetch();
-	scope.fetch();
-	let r = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
-	assert_eq!(r.fetches, 2);
-	assert_eq!(r.subscriptions_started, 0);
-	assert_eq!(r.broadcasts_started, 0);
 }
 
 #[kio::test]
@@ -1678,19 +1032,17 @@ async fn announce_guard_records_bytes_on_open_and_close() {
 	// The announce guard bumps `announces_started` + the path length on open, and
 	// `announces_ended` + the path length again on drop.
 	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let ctx = open(&stats, "root");
 	let path_len = "demo/bbb".len() as u64;
 
-	let guard = ctx.egress(crate::Path::from_static("demo/bbb")).announce();
-	let r = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+	let guard = ctx.egress(path("demo/bbb")).announce();
+	let r = egress(&stats, &Tier::default());
 	assert_eq!(r.announces_started, 1);
 	assert_eq!(r.announces_ended, 0);
 	assert_eq!(r.announced_bytes, path_len);
 
 	drop(guard);
-	let r = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+	let r = egress(&stats, &Tier::default());
 	assert_eq!(r.announces_ended, 1);
 	assert_eq!(
 		r.announced_bytes,
@@ -1702,10 +1054,8 @@ async fn announce_guard_records_bytes_on_open_and_close() {
 #[kio::test]
 async fn announced_holds_the_start_while_any_guard_does() {
 	let stats = test_stats();
-	let ctx = stats
-		.tier(Tier::default())
-		.session(SessionInfo::new(crate::Path::from_static("root")));
-	let scope = ctx.ingress(crate::Path::from_static("demo/bbb"));
+	let ctx = open(&stats, "root");
+	let scope = ctx.ingress(path("demo/bbb"));
 	let announced = |stats: &Registry| {
 		let report = drain(stats);
 		let row = report
@@ -1721,18 +1071,18 @@ async fn announced_holds_the_start_while_any_guard_does() {
 
 	let first = scope.announce();
 	let start = kio::clock::wall();
-	kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+	kio::clock::sleep(Duration::from_secs(5)).await;
 	// A second route overlapping the first keeps the start, after the first ends too.
 	let second = scope.announce();
 	assert_eq!(announced(&stats), Some(start));
 	drop(first);
-	kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+	kio::clock::sleep(Duration::from_secs(5)).await;
 	assert_eq!(announced(&stats), Some(start), "the overlap keeps the start");
 
 	drop(second);
 	assert_eq!(announced(&stats), None, "nothing held, nothing announced");
 
-	kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+	kio::clock::sleep(Duration::from_secs(5)).await;
 	let _third = scope.announce();
 	assert_eq!(
 		announced(&stats),
@@ -1750,23 +1100,23 @@ fn aggregate_reclaims_churn_without_a_scrape() {
 	let count = if cfg!(miri) { 4 } else { 4096 };
 	let mut guards = Vec::new();
 	for i in 0..count {
-		let path = Path::new(&format!("room/{i}")).unwrap();
-		let handle = registry.tier(Tier::new(path.clone()));
-		let info = || SessionInfo::new(path.clone()).with_root(path.clone());
+		let room = Path::new(&format!("room/{i}")).unwrap();
+		let handle = registry.tier(Tier::new(room.clone()));
+		let info = || SessionInfo::new(room.clone()).with_root(room.clone());
 		let session = handle.session(info());
 		let wire = session.wire(counters(3, 4));
-		session.egress(Path::from_static(".stats/node/peer")).meter().bytes(13);
+		session.egress(path(".stats/node/peer")).meter().bytes(13);
 		session.route_changed(2);
 		session.control(Message::Session, 5, false);
 		session.retag(Tier::default(), Path::empty());
 		assert_eq!(session.inner.as_ref().unwrap().generation.load(Relaxed), 0);
-		let scope = session.egress(&path);
+		let scope = session.egress(&room);
 		let a = scope.subscribe();
 		let b = scope.subscribe();
 		scope.meter().bytes(7);
 		drop((a, b));
-		drop(session.ingress(&path).announce());
-		handle.request(info()).ingress(&path).meter().bytes(11);
+		drop(session.ingress(&room).announce());
+		handle.request(info()).ingress(&room).meter().bytes(11);
 		guards.push(wire);
 	}
 	assert_eq!(total.sessions.bytes().live.len(), count);
@@ -1798,7 +1148,7 @@ fn aggregate_reclaims_churn_without_a_scrape() {
 	assert_eq!(traffic.subscriptions_started, 2 * count);
 	assert!(registry.outcomes(Path::empty()).is_none());
 	let full = test_stats();
-	drop(full.tier(Tier::default()).session(SessionInfo::new(Path::empty())));
+	drop(full.tier(Tier::default()).session(info("")));
 	let mut report = drain(&full);
 	assert!(!report.sessions.is_empty());
 	registry.report(&mut report, Instant::now());
@@ -1809,22 +1159,22 @@ fn aggregate_reclaims_churn_without_a_scrape() {
 async fn selected_activity_windows() {
 	use kio::clock::sim::advance;
 	let secs = Duration::from_secs;
-	let other = Tier::new(Path::from_static("other"));
-	let ignored = Tier::new(Path::from_static("ignored"));
+	let other = named("other");
+	let ignored = named("ignored");
 	let start = Instant::now();
 	let registry = Registry::new(Config::new().with_activity_windows([Tier::default(), other.clone()], 1));
 	let windows = registry.activity_windows().unwrap();
-	let session = |tier| registry.tier(tier).session(SessionInfo::new(Path::empty()));
-	let path = Path::from_static("live");
+	let session = |tier| registry.tier(tier).session(info(""));
+	let key = path("live");
 	let default = session(Tier::default());
 	let named = session(other);
 	let excluded = session(ignored);
-	let _noise = excluded.egress(&path).track("noise").subscribe();
-	let _same = excluded.egress(&path).track("video").subscribe();
+	let _noise = excluded.egress(&key).track("noise").subscribe();
+	let _same = excluded.egress(&key).track("video").subscribe();
 	advance(secs(1)).await;
-	let first = default.egress(&path).track("video").subscribe();
+	let first = default.egress(&key).track("video").subscribe();
 	advance(secs(2)).await;
-	let second = named.egress(&path).track("video").subscribe();
+	let second = named.egress(&key).track("video").subscribe();
 	advance(secs(1)).await;
 	drop(first);
 	let live = windows.snapshot().unwrap();
@@ -1833,7 +1183,7 @@ async fn selected_activity_windows() {
 	assert_eq!(live.wall, kio::clock::wall());
 	assert_eq!(live.windows.len(), 1);
 	let row = &live.windows[0];
-	assert_eq!((&row.path, row.name.as_ref()), (&path, "video"));
+	assert_eq!((&row.path, row.name.as_ref()), (&key, "video"));
 	assert_eq!((row.start, row.end), (start.saturating_add(secs(1)), None));
 	advance(secs(1)).await;
 	drop(second);
@@ -1854,8 +1204,8 @@ async fn activity_windows_bound_history_and_recover_from_omissions() {
 	use kio::clock::sim::advance;
 	let registry = Registry::new(Config::new().with_activity_windows([Tier::default()], 1));
 	let windows = registry.activity_windows().unwrap();
-	let session = registry.tier(Tier::default()).session(SessionInfo::new(Path::empty()));
-	let live = session.egress(Path::from_static("live"));
+	let session = open(&registry, "");
+	let live = session.egress(path("live"));
 	let tick = Duration::from_secs(1);
 	let a = live.track("a").subscribe();
 	advance(tick).await;
@@ -1896,13 +1246,11 @@ async fn activity_windows_are_scoped_to_the_registry_run() {
 	assert!(Registry::new(Config::new()).activity_windows().is_none());
 	let first = Registry::new(config.clone());
 	let old = first.activity_windows().unwrap();
-	let ctx = first
-		.tier(Tier::new(Path::from_static("other")))
-		.session(SessionInfo::new(Path::empty()));
-	let track = ctx.egress(Path::from_static("live")).track("video");
+	let ctx = first.tier(named("other")).session(info(""));
+	let track = ctx.egress(path("live")).track("video");
 	ctx.retag(Tier::default(), Path::empty());
 	let reader = track.subscribe();
-	ctx.retag(Tier::new(Path::from_static("other")), Path::empty());
+	ctx.retag(named("other"), Path::empty());
 	advance(Duration::from_secs(2)).await;
 	drop((reader, track, ctx));
 	let previous = old.snapshot().unwrap();
@@ -1923,14 +1271,7 @@ async fn activity_windows_align_overlapping_nodes_at_different_sample_times() {
 	let config = Config::new().with_activity_windows([Tier::default()], 1);
 	let a = Registry::new(config.clone());
 	let b = Registry::new(config);
-	let subscribe = |registry: &Registry| {
-		registry
-			.tier(Tier::default())
-			.session(SessionInfo::new(Path::empty()))
-			.egress(Path::from_static("live"))
-			.track("video")
-			.subscribe()
-	};
+	let subscribe = |registry: &Registry| open(registry, "").egress(path("live")).track("video").subscribe();
 	let interval = |registry: &Registry| {
 		let snapshot = registry.activity_windows().unwrap().snapshot().unwrap();
 		let window = &snapshot.windows[0];
@@ -1947,4 +1288,342 @@ async fn activity_windows_align_overlapping_nodes_at_different_sample_times() {
 	let (b_start, b_end) = interval(&b);
 	assert_eq!(a_end.checked_duration_since(b_start), Some(Duration::from_secs(1)));
 	assert_eq!(b_end.checked_duration_since(a_start), Some(Duration::from_secs(5)));
+}
+
+#[cfg(all(feature = "_relay", feature = "async"))]
+#[test]
+fn observed_streams_distinguish_unknown_readers_and_restarts() {
+	let changes = Changes::new();
+	let revision = changes.subscribe();
+	let observation = Arc::new(Observation::new(changes));
+	let session = Session {
+		observation: Some(observation.clone()),
+		..Default::default()
+	};
+	let key = path("room/one");
+	let scope = session.egress(&key);
+	let before = *revision.read();
+	let audio = scope.track("audio").subscribe();
+	let video = scope.track("video").subscribe();
+	assert_ne!(*revision.read(), before);
+	drop(audio);
+	assert_eq!(observation.streams(), [(key.clone(), None)]);
+
+	let open = |epoch| {
+		let incarnation = crate::origin::RouteInfo::new()
+			.with_identity("live".parse().unwrap(), epoch)
+			.incarnation();
+		let mut resolved = scope.clone();
+		resolved.bind(&incarnation);
+		let before = *revision.read();
+		let reader = resolved.track("audio").subscribe();
+		assert_ne!(*revision.read(), before);
+		assert!(observation.streams().contains(&(key.clone(), Some(incarnation))));
+		reader
+	};
+	let first = open(1);
+	let second = open(2);
+	assert_eq!(observation.streams().len(), 3);
+	let active = *revision.read();
+	drop((first, second));
+	assert_ne!(*revision.read(), active);
+	assert_eq!(observation.streams(), [(key, None)]);
+	drop(video);
+	assert!(observation.streams().is_empty());
+}
+
+/// A counter an idle label never bumped stays off the wire and reads back as zero, and one
+/// count writes its whole field.
+#[test]
+fn presence_counters_stay_off_the_wire_while_zero() {
+	let five = serde_json::json!(5);
+	let counted = [
+		("routes", serde_json::json!({"closed": {"other": 1}})),
+		("credit_stalls", five.clone()),
+		("credit_stalled_us", five.clone()),
+		("credit_held_readers_us", five.clone()),
+		("credit_held_evicted_us", five.clone()),
+		("wire_lost", five.clone()),
+		("cwnd_blocked_us", five.clone()),
+		("pacing_blocked_us", five),
+	];
+	let idle = json(Presence::default());
+	assert_eq!(parse::<Presence>(idle.clone()), Presence::default());
+	for (key, value) in &counted {
+		assert!(idle.get(key).is_none(), "{idle}");
+		let mut input = idle.clone();
+		input[key] = value.clone();
+		let presence: Presence = parse(input);
+		let output = json(presence);
+		for (other, _) in &counted {
+			assert_eq!(output.get(other).is_some(), other == key, "{output}");
+		}
+		assert_eq!(parse::<Presence>(output.clone()), presence);
+		match *key {
+			"routes" => {
+				assert_eq!(output["routes"]["closed"]["other"], 1);
+				assert_eq!(output["routes"]["changed"], 0);
+			}
+			_ => assert_eq!(output[key], 5),
+		}
+	}
+}
+
+/// An older node's presence reads what it never counted as zero, or as unknown where zero
+/// would mislead, and a sum that mixes in an unknown stays unknown.
+#[test]
+fn an_older_presence_parses_and_adds() {
+	let older: Presence = serde_json::from_str(r#"{"sessions_started":4,"sessions_ended":2}"#).unwrap();
+	assert_eq!((older.active(), older.requests, older.tracks_peak), (2, 0, 0));
+	assert_eq!(older.sessions_refused, Refusals::default());
+	assert_eq!(older.sessions_failed, Failures::default());
+	assert_eq!((older.transmitted_bytes, older.subscribers), (None, None));
+	assert_eq!(Presence::default().transmitted_bytes, Some(0), "nothing counts as zero");
+
+	let mut known = Presence {
+		transmitted_bytes: Some(5),
+		requests: 3,
+		..Default::default()
+	};
+	known.sessions_refused.request = 3;
+	known.sessions_failed.expired = 1;
+	let output = json(known);
+	assert_eq!(
+		(&output["transmitted_bytes"], &output["subscribers"]),
+		(&5.into(), &0.into())
+	);
+	assert_eq!(parse::<Presence>(output), known);
+
+	let mut sum = Presence::default();
+	sum.add(known);
+	sum.add(known);
+	assert_eq!((sum.transmitted_bytes, sum.requests), (Some(10), 6));
+	assert_eq!((sum.sessions_refused.request, sum.sessions_failed.expired), (6, 2));
+	sum.add(older);
+	assert_eq!((sum.transmitted_bytes, sum.subscribers), (None, None));
+	assert_eq!((sum.requests, sum.sessions_started, sum.sessions_ended), (6, 4, 2));
+	assert!(serde_json::from_str::<Presence>(r#"{"requests":null}"#).is_err());
+}
+
+/// A traffic row from an older publisher (missing fields) or a newer one (extra fields) still
+/// parses, and a sum saturates.
+#[test]
+fn traffic_parses_across_versions_and_saturates() {
+	let old: Traffic = serde_json::from_str(r#"{"announces_started":1,"bytes":5}"#).unwrap();
+	assert_eq!((old.announces_started, old.bytes, old.announced_bytes), (1, 5, 0));
+	assert!(!old.is_idle());
+	let new = r#"{"announces_started":1,"announces_ended":1,"future_counter":9}"#;
+	assert!(serde_json::from_str::<Traffic>(new).unwrap().is_idle());
+
+	let datagrams = |datagrams| Traffic {
+		datagrams,
+		..Default::default()
+	};
+	let mut total = datagrams(u64::MAX - 1);
+	total.add(datagrams(2));
+	assert_eq!(total, datagrams(u64::MAX));
+}
+
+#[test]
+fn snapshot_rolls_up_by_tier_role_and_sessions() {
+	let stats = test_stats();
+	let (default, region) = (Tier::default(), named("region/sjc"));
+	assert_eq!((default.as_str(), default.to_string()), ("", String::new()));
+	let first = open(&stats, "acme");
+	let _second = open(&stats, "acme");
+	let regional = stats.tier(region.clone()).session(info("peer"));
+
+	let mut sent = first.egress(path("demo/aaa")).meter();
+	sent.bytes(100);
+	sent.frames(1);
+	sent.group();
+	first.egress(path("demo/bbb")).meter().bytes(50);
+	let mut received = regional.ingress(path("demo/aaa")).meter();
+	received.bytes(7);
+	received.frames(3);
+	received.group();
+
+	let rows = stats.snapshot().traffic();
+	let traffic = |tier: &Tier, role| {
+		let row = rows.iter().find(|(at, of, _)| at == tier && *of == role);
+		let traffic = row.expect("row present").2;
+		(traffic.bytes, traffic.frames, traffic.groups)
+	};
+	assert_eq!(
+		traffic(&default, Role::Publisher),
+		(150, 1, 1),
+		"summed across broadcasts"
+	);
+	assert_eq!(traffic(&default, Role::Subscriber), (0, 0, 0));
+	assert_eq!(traffic(&region, Role::Publisher), (0, 0, 0));
+	assert_eq!(traffic(&region, Role::Subscriber), (7, 3, 1));
+	for (tier, started) in [(&default, 2), (&region, 1)] {
+		let presence = presence(&stats, tier);
+		assert_eq!((presence.sessions_started, presence.sessions_ended), (started, 0));
+	}
+}
+
+/// A broadcast's row is reported while anything holds it, even an announcement with no
+/// traffic, then once more with its final values before it is pruned.
+#[kio::test]
+async fn a_report_prunes_a_broadcast_once_nothing_holds_it() {
+	for announced in [false, true] {
+		let stats = test_stats();
+		let ctx = open(&stats, "root");
+		let scope = ctx.egress(path("demo/bbb"));
+		let guards = match announced {
+			true => (Some(scope.announce()), None),
+			false => (None, Some(scope.subscribe())),
+		};
+		scope.meter().bytes(42);
+		for _ in 0..3 {
+			let report = drain(&stats);
+			let [row] = &report.traffic[..] else {
+				panic!("one live row: {:?}", report.traffic.len());
+			};
+			assert_eq!((row.path.as_str(), row.publisher.bytes), ("demo/bbb", 42));
+			assert_eq!(row.publisher.subscriptions_started, u64::from(!announced));
+			assert!(!row.publisher.is_idle() && !row.closed, "announced={announced}");
+		}
+
+		drop((guards, scope));
+		let report = drain(&stats);
+		let row = &report.traffic[0];
+		assert_eq!(row.publisher.subscriptions_ended, u64::from(!announced));
+		assert!(row.publisher.is_idle() && row.closed, "announced={announced}");
+		assert!(stats.shared().entries.lock().is_empty());
+		assert!(drain(&stats).traffic.is_empty());
+	}
+}
+
+/// A label counts each session once, until the last clone of its context drops, and leaves the
+/// registry on the drain that reports its final gauge.
+#[test]
+fn a_label_counts_its_sessions_until_their_last_clone() {
+	let stats = test_stats();
+	let count = |label| started_ended(&stats, &Tier::default(), label);
+	let first = open(&stats, "acme");
+	let second = open(&stats, "acme");
+	let other = open(&stats, "globex");
+	assert_eq!((count("acme"), count("globex")), (Some((2, 0)), Some((1, 0))));
+
+	let clone = first.clone();
+	drop(first);
+	assert_eq!(count("acme"), Some((2, 0)), "a clone still holds it");
+	drop(clone);
+	assert_eq!(count("acme"), Some((2, 1)));
+	drop(second);
+	assert_eq!((count("acme"), count("globex")), (Some((2, 2)), Some((1, 0))));
+
+	let row = |report: &Report, label: &str| {
+		let row = report.sessions.iter().find(|row| row.label.as_str() == label);
+		row.map(|row| (row.presence.active(), row.closed))
+	};
+	let report = drain(&stats);
+	assert_eq!(row(&report, "acme"), Some((0, true)));
+	assert_eq!(row(&report, "globex"), Some((1, false)));
+	assert_eq!(count("acme"), None, "pruned once reported");
+	assert_eq!(row(&drain(&stats), "acme"), None);
+	drop(other);
+}
+
+/// A retag ends the session under its old tier and label and starts it under the new.
+#[test]
+fn retag_moves_presence() {
+	let stats = test_stats();
+	let (default, gold) = (Tier::default(), named("gold"));
+	let session = open(&stats, "root");
+	session.egress(path("live")).meter().bytes(5);
+	session.retag(default.clone(), path("root"));
+	assert_eq!(started_ended(&stats, &default, "root"), Some((1, 0)), "nothing changed");
+
+	session.retag(default.clone(), path("key"));
+	session.egress(path("live")).meter().bytes(7);
+	session.retag(gold.clone(), path("key"));
+	session.egress(path("live")).meter().bytes(9);
+	drop(session);
+	for (tier, label, sent) in [(&default, "root", 5), (&default, "key", 7), (&gold, "key", 9)] {
+		assert_eq!(started_ended(&stats, tier, label), Some((1, 1)), "{tier} {label}");
+		assert_eq!(session_snapshot(&stats, tier, label).unwrap().sent_bytes, sent);
+	}
+}
+
+/// Our own stats broadcasts, and anything beside them, never feed back into the registry.
+#[test]
+fn excluded_paths_count_nothing() {
+	let stats = test_stats();
+	let ctx = open(&stats, "root");
+	let scope = ctx.egress(path(".stats/node/sjc"));
+	scope.meter().bytes(100);
+	let _guards = (scope.announce(), scope.subscribe());
+	assert!(stats.shared().entries.lock().is_empty());
+	assert_eq!(
+		session_snapshot(&stats, &Tier::default(), "root").unwrap().sent_bytes,
+		0
+	);
+}
+
+/// Each session subscribed to a broadcast is one viewer of it, however many tracks it reads. A
+/// fetch, or a producer's own subscription, is none.
+#[test]
+fn a_viewer_is_a_session_subscribed_to_a_broadcast() {
+	let stats = test_stats();
+	let raw = || egress(&stats, &Tier::default());
+	let viewers = || (raw().broadcasts_started, raw().broadcasts_ended);
+	let (a, b) = (open(&stats, "a"), open(&stats, "b"));
+	let scope = a.egress(path("demo/bbb"));
+	scope.fetch();
+	scope.fetch();
+	assert_eq!((raw().fetches, raw().subscriptions_started, viewers()), (2, 0, (0, 0)));
+
+	let first = scope.subscribe();
+	let second = scope.subscribe();
+	assert_eq!((raw().subscriptions_started, viewers()), (2, (1, 0)));
+	let other = b.egress(path("demo/bbb")).subscribe();
+	assert_eq!((raw().active_broadcasts(), viewers()), (2, (2, 0)));
+	drop(first);
+	assert_eq!(viewers(), (2, 0), "the session still has a subscription open");
+	drop(second);
+	assert_eq!((raw().active_broadcasts(), viewers()), (1, (2, 1)));
+	drop(other);
+	assert_eq!((raw().subscriptions_ended, viewers()), (3, (2, 2)));
+
+	drop(a.ingress(path("demo/bbb")).subscribe());
+	let ingress = tier_counters(&stats, &Tier::default()).subscriber.snapshot();
+	assert_eq!((ingress.subscriptions_started, ingress.subscriptions_ended), (1, 1));
+	assert_eq!(ingress.broadcasts_started, 0);
+}
+
+#[test]
+fn each_session_counts_its_own_tracks() {
+	let stats = tracked_stats();
+	let live = path("demo/bbb");
+	let sessions = ["a", "b"].map(|label| open(&stats, label));
+	let scopes = sessions.each_ref().map(|ctx| ctx.egress(live.clone()).track("data"));
+	scopes[0].meter().bytes(3);
+	scopes[1].meter().bytes(5);
+	assert_eq!(
+		sessions.map(|ctx| ctx.track(&live, "data").unwrap().egress.bytes),
+		[3, 5]
+	);
+}
+
+/// Off by default, a session holds no track map, and narrowing a lookup hands out the
+/// broadcast's own scope, so the per-track path allocates nothing.
+#[test]
+fn the_default_keeps_no_per_track_state() {
+	for ctx in [
+		Session::default(),
+		open(&Registry::disabled(), "a"),
+		open(&test_stats(), "a"),
+	] {
+		assert!(ctx.inner.as_ref().is_none_or(|inner| inner.tracks.is_none()));
+		let scope = ctx.egress(path("demo/bbb")).track("data");
+		let _subscription = scope.subscribe();
+		scope.meter().bytes(3);
+		assert!(scope.carried().is_none());
+		assert!(scope.meter().track().is_none());
+		assert!(scope.read_datagrams().0.is_none());
+		assert!(ctx.tracks().is_empty());
+	}
 }

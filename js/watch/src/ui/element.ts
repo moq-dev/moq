@@ -8,15 +8,18 @@
 
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
+import { isFullscreen } from "@moq/ui";
 import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../element.ts";
 import { bufferingIndicator } from "./components/buffering-indicator.ts";
 import { centerPlay } from "./components/center-play.ts";
 import { controlBar } from "./components/control-bar.ts";
+import { failedIndicator } from "./components/failed-indicator.ts";
 import { hiddenIndicator } from "./components/hidden-indicator.ts";
 import { offlineIndicator } from "./components/offline-indicator.ts";
 import { refusedIndicator } from "./components/refused-indicator.ts";
 import { settingsPanel } from "./components/settings-panel.ts";
+import { tapForSound } from "./components/tap-for-sound.ts";
 import { unsupportedIndicator } from "./components/unsupported-indicator.ts";
 import { observeIndicators } from "./indicators.ts";
 import type { Tab, UiState } from "./state.ts";
@@ -24,20 +27,6 @@ import styles from "./styles/index.css?inline";
 
 // How long the chrome lingers after the pointer stops moving (while playing).
 const HIDE = Duration.millis(2800);
-
-// Whether `el` is the element the browser has actually put fullscreen. Unlike
-// `document.fullscreenElement`, this is not retargeted to the shadow host. `matches` throws on a
-// pseudo-class the engine can't parse, so each is tried separately.
-function matchesFullscreen(el: HTMLElement): boolean {
-	for (const selector of [":fullscreen", ":-webkit-full-screen"]) {
-		try {
-			if (el.matches(selector)) return true;
-		} catch {
-			// Unsupported selector on this engine.
-		}
-	}
-	return false;
-}
 
 /** The `<moq-watch-ui>` element: playback controls around the `<moq-watch>` it wraps. */
 export default class MoqWatchUi extends HTMLElement {
@@ -95,15 +84,17 @@ export default class MoqWatchUi extends HTMLElement {
 		// The slotted <moq-watch> (canvas/video) sits at the base of the stack.
 		player.appendChild(DOM.create("slot"));
 
-		// Center affordances: play prompt + buffering spinner + offline / refused / unsupported / hidden notices.
+		// Center affordances: play prompt + buffering spinner + offline / refused / unsupported / failed / hidden notices + sound prompt.
 		const center = DOM.create("div", { className: "center" });
 		center.append(
 			centerPlay(effect, watch),
 			bufferingIndicator(effect, state.indicators),
 			offlineIndicator(effect, state.indicators),
-			refusedIndicator(effect, state.indicators),
+			refusedIndicator(effect, watch, state.indicators),
 			unsupportedIndicator(effect, state.indicators),
+			failedIndicator(effect, watch, state.indicators),
 			hiddenIndicator(effect, watch),
+			tapForSound(effect, watch, state.indicators),
 		);
 
 		// Top scrim keeps the bottom bar legible and hosts ambient gradient.
@@ -125,27 +116,11 @@ export default class MoqWatchUi extends HTMLElement {
 		this.#wireChrome(effect, watch, state, player, chrome, panel);
 	}
 
-	#fullscreen(player: HTMLElement): boolean {
-		const doc = document as Document & { webkitFullscreenElement?: Element | null };
-		// Firefox reports shadow fullscreen on the shadow root.
-		const root = this.#root as ShadowRoot & { fullscreenElement?: Element | null };
-		return (
-			root.fullscreenElement === player ||
-			document.fullscreenElement === player ||
-			doc.webkitFullscreenElement === player ||
-			// Safari exposes neither: `document.fullscreenElement` is retargeted to the shadow host, and
-			// `ShadowRoot.fullscreenElement` is absent. `:fullscreen` still matches the real fullscreen
-			// element inside the shadow tree. `matches` throws on a pseudo-class the engine can't parse.
-			matchesFullscreen(player) ||
-			player.classList.contains("player--pseudo-fullscreen")
-		);
-	}
-
 	#fitMedia(effect: Effect, watch: MoqWatch, player: HTMLElement) {
 		const apply = () => {
 			const media = watch.querySelector("canvas, video") as HTMLElement | null;
 			if (!media) return;
-			const fullscreen = this.#fullscreen(player);
+			const fullscreen = isFullscreen(player);
 
 			watch.style.width = "100%";
 			watch.style.height = fullscreen ? "100%" : "";
@@ -228,7 +203,7 @@ export default class MoqWatchUi extends HTMLElement {
 
 		effect.event(player, "pointerdown", (event) => {
 			if (interactive(event)) return;
-			if (this.#fullscreen(player)) {
+			if (isFullscreen(player)) {
 				state.chrome.update((shown) => !shown);
 			} else {
 				state.chrome.set(true);

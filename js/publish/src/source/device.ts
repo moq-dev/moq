@@ -45,6 +45,15 @@ export type DeviceOutput = {
 export let captureDevice: (device: Device<"audio" | "video">, deviceId: string | undefined) => Dispose;
 
 /**
+ * Re-enumerate before opening the pinned `deviceId`, returning whether it is still the one to open.
+ *
+ * An unplugged device's track can end before `devicechange` updates the list, and opening a pin that
+ * is gone fails for good. False means `effect` was cancelled or `out.requested` moved on, which
+ * reruns whichever effect reads it.
+ */
+export let confirmDevice: (device: Device<"audio" | "video">, effect: Effect, deviceId: string) => Promise<boolean>;
+
+/**
  * The available capture devices of one {@link kind}, and which of them to use.
  *
  * Owned by a source ({@link Camera}, {@link Microphone}), which reports the device backing its live
@@ -109,6 +118,13 @@ export class Device<Kind extends "audio" | "video"> {
 
 	static {
 		captureDevice = (device, deviceId) => device.#capture(deviceId);
+		confirmDevice = (device, effect, deviceId) => device.#confirm(effect, deviceId);
+	}
+
+	async #confirm(effect: Effect, deviceId: string): Promise<boolean> {
+		// Discovery that is switched off keeps its last values.
+		if (this.in.enabled.peek()) await this.#enumerate(effect);
+		return !effect.abort.aborted && this.out.requested.peek() === deviceId;
 	}
 
 	#capture(deviceId: string | undefined): Dispose {
@@ -124,10 +140,13 @@ export class Device<Kind extends "audio" | "video"> {
 		// Force a reload of the devices list if we don't have permission.
 		// We still try anyway.
 		effect.get(this.out.permission);
+		await this.#enumerate(effect);
+	}
 
+	async #enumerate(effect: Effect): Promise<void> {
 		// Ignore permission errors for now.
 		let devices = await effect.race([navigator.mediaDevices.enumerateDevices().catch(() => undefined)]);
-		if (!devices) return; // cancelled, keep stale values
+		if (!devices || effect.abort.aborted) return;
 
 		devices = devices.filter((d) => d.kind === `${this.kind}input`);
 

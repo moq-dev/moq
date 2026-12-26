@@ -31,17 +31,16 @@ export async function readLength(reader: Reader): Promise<number> {
 	return Number(size);
 }
 
-// Encodes a message with its Message Length, after its type `id` if given. The whole message
+// Encodes a message with its Message Length. The whole message
 // goes out in one write, so an oversized one leaves nothing on the stream.
-export async function encode(writer: Writer, f: (w: Writer) => Promise<void>, id?: number) {
+export async function encode(writer: Writer, f: (w: Writer) => Promise<void>) {
 	const body = await Writer.collect(writer.version, f);
 	if (body.byteLength > MAX_CONTROL_MESSAGE_SIZE) {
 		throw new Error(`Message too large: ${body.byteLength} bytes (max ${MAX_CONTROL_MESSAGE_SIZE})`);
 	}
 
 	const size = lengthBytes(body.byteLength, writer.version);
-	const parts = id === undefined ? [size, body] : [encodeVarint(id, writer.version), size, body];
-	await writer.write(concat(parts));
+	await writer.write(concat([size, body]));
 }
 
 /** A message that encodes everything but its type. */

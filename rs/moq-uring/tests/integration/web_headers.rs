@@ -2,12 +2,11 @@
 
 #![cfg(feature = "quic")]
 
-use std::net::UdpSocket;
 use std::thread::JoinHandle;
 
-use moq_uring::{Config, Worker, quic, udp};
+use moq_uring::{Config, Worker, quic};
 
-use crate::support;
+use crate::support::{self, listen, server_config};
 
 enum Command {
 	Round(tokio::sync::oneshot::Sender<()>),
@@ -32,14 +31,11 @@ impl Fixture {
 		kio::clock::host_time();
 		let mut worker = Worker::new(Config::default()).expect("worker");
 		let handle = worker.handle();
-		let certs = support::certs().expect("certificates");
-		let mut server = quic::server::Config::new(certs.server(&["h3"]));
-		server.transport.limits.max_streams = std::num::NonZeroU64::new((pending + ready + 4) as u64);
-		let socket = handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket");
-		let endpoint =
-			quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), socket).expect("endpoint");
+		let mut server = server_config("h3");
+		// Each side's own limit covers the streams it opens as well as the ones it accepts.
+		let max_streams = std::num::NonZeroU64::new((pending + ready + 4) as u64);
+		server.transport.limits.max_streams = max_streams;
+		let endpoint = listen(&handle, server);
 		let address = endpoint.local_addr();
 		let (start_tx, mut start_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
 		let (acked, acknowledgement) = tokio::sync::oneshot::channel();
@@ -53,9 +49,9 @@ impl Fixture {
 				let request = moq_tokio::quic::web::ConnectRequest::new(
 					url::Url::parse(&format!("https://{address}/headers")).unwrap(),
 				);
-				let session = support::web_connect(request, Default::default())
-					.await
-					.expect("connect");
+				let mut transport = moq_tokio::quic::driver::transport::Config::default();
+				transport.limits.max_streams = max_streams;
+				let session = support::web_connect(request, transport).await.expect("connect");
 				let mut uni = Vec::new();
 				let mut bi = Vec::new();
 				for _ in 0..pending {
@@ -156,7 +152,6 @@ impl Fixture {
 	}
 
 	/// Complete every pending partial-header stream and verify its payload arrives intact.
-	#[allow(dead_code, reason = "called by the integration test; benchmarks drop after rounds")]
 	pub fn finish(mut self) {
 		let start = self.start.take().expect("fixture active");
 		let acked = self.acked.take().expect("fixture active");
@@ -192,10 +187,6 @@ impl Drop for Fixture {
 }
 
 /// Serve ready uni and bi streams while other streams hold partial headers, then finish them.
-#[allow(
-	dead_code,
-	reason = "called by the integration test; benchmarks use Fixture directly"
-)]
 pub fn run(pending: usize, ready: usize, iterations: u64) {
 	let mut fixture = Fixture::new(pending, ready);
 	for _ in 0..iterations {

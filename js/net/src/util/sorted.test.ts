@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { Sorted } from "./sorted.ts";
 
 type Op = { insert: boolean; key: number };
@@ -34,8 +34,8 @@ function bound(keys: number[], key: number, inclusive: boolean): number {
 }
 
 // The model is a sorted array of keys, so a lookup is a bisection rather than a scan.
-test("agrees with a sorted array on every lookup after any inserts and deletes", () => {
-	fc.assert(
+test("agrees with a sorted array on every lookup after any inserts and deletes", async () => {
+	await fc.assert(
 		fc.property(ops, fc.integer({ min: -1, max: 3001 }), (ops: Op[], probe) => {
 			const sorted = new Sorted<number, { key: number }>(
 				(value) => value.key,
@@ -75,7 +75,7 @@ test("agrees with a sorted array on every lookup after any inserts and deletes",
 	);
 });
 
-test("draining in any order empties every chunk", () => {
+test("draining in any order empties every chunk", async () => {
 	const sorted = new Sorted<number, number>(
 		(value) => value,
 		(a, b) => a - b,

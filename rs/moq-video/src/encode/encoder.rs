@@ -1,24 +1,27 @@
 //! Video encoder front end.
 //!
 //! Accepts raw [`Frame`]s and delegates the actual encode to a
-//! [`Backend`](super::backend::Backend). The resulting frames carry Annex-B in
-//! the framing the catalog importer for [`Config::codec`] expects: H.264
-//! (`moq_mux::codec::h264`) or H.265 (`moq_mux::codec::h265`).
+//! [`Backend`](super::backend::Backend). The resulting frames carry the framing
+//! the catalog importer for [`Config::codec`] expects: Annex-B for H.264
+//! (`moq_mux::codec::h264`) and H.265 (`moq_mux::codec::h265`), or OBUs for AV1
+//! (`moq_mux::codec::av1`).
 
 use std::marker::PhantomData;
 use std::rc::Rc;
 
 use super::Encoded;
 use super::backend;
-use crate::{Color, Device, Error, Frame, FrameRate, Size};
+use crate::{Color, Device, Error, Frame, FrameRate, I420, Size, Surface};
 
 /// Output video codec. `#[non_exhaustive]` so new codecs can be added without
 /// breaking external `match`es.
 ///
-/// Not every codec has a backend on every platform: H.265 is hardware-only
-/// (VideoToolbox on macOS and iOS today). Building an [`Encoder`] returns
+/// Not every codec has a backend on every platform: H.265 and AV1 are
+/// hardware-only. Building an [`Encoder`] returns
 /// [`Error::NoEncoder`](crate::Error::NoEncoder) when nothing can encode the
-/// requested codec on this machine.
+/// requested codec on this machine, or
+/// [`Error::BelowMinimum`](crate::Error::BelowMinimum) when the picture is smaller
+/// than a driver encodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
@@ -30,6 +33,13 @@ pub enum Codec {
 	/// H.265 / HEVC, Annex-B with in-band VPS/SPS/PPS, published as hev1
 	/// with no description.
 	H265,
+	/// AV1 Main profile, low-overhead OBUs with a sequence header on every
+	/// keyframe, published as av01 with no description. Hardware-only
+	/// (VA-API on Linux).
+	///
+	/// AV1 cannot crop, so an encoder that codes whole blocks refuses a size
+	/// that is not a multiple of them.
+	Av1,
 }
 
 impl Codec {
@@ -38,14 +48,7 @@ impl Codec {
 		match self {
 			Self::H264 => "h264",
 			Self::H265 => "h265",
-		}
-	}
-
-	/// What this codec needs against H.264 for the same picture, which scales the default cap.
-	fn bitrate_scale(self) -> f64 {
-		match self {
-			Self::H264 => 1.0,
-			Self::H265 => 0.7,
+			Self::Av1 => "av1",
 		}
 	}
 }
@@ -64,6 +67,7 @@ impl std::str::FromStr for Codec {
 		match s {
 			"h264" => Ok(Self::H264),
 			"h265" => Ok(Self::H265),
+			"av1" => Ok(Self::Av1),
 			other => Err(Error::UnsupportedConfig(format!("unknown video codec: {other}"))),
 		}
 	}
@@ -74,16 +78,16 @@ impl std::str::FromStr for Codec {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Backend {
-	/// Prefer a platform hardware encoder, falling back to OpenH264 when the
-	/// `openh264` feature is enabled.
+	/// Prefer a platform hardware encoder, falling back to software for H.264.
 	#[default]
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 for H.264 when its feature is enabled).
+	/// Software only, for H.264: OpenH264 (`openh264` feature), or the slower
+	/// pure-Rust kodecs-h264 (`kodecs-h264-encode` feature).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, or `"openh264"`.
+	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, `"openh264"`, or `"kodecs-h264"`.
 	Named(String),
 }
 
@@ -187,14 +191,15 @@ impl Applied {
 	}
 
 	/// A report that `preset` took effect through `controls`.
-	#[cfg_attr(
-		not(any(
-			feature = "openh264",
-			apple,
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
-		)),
-		allow(dead_code, reason = "only the encoder backends report a preset")
-	)]
+	#[cfg(any(
+		apple,
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		all(
+			target_os = "linux",
+			any(feature = "nvidia", feature = "vaapi", feature = "vulkan-video")
+		)
+	))]
 	pub(crate) fn new(preset: Preset, controls: impl Into<String>) -> Self {
 		Self {
 			preset: Some(preset),
@@ -222,21 +227,22 @@ impl Applied {
 	}
 
 	/// The same report, stating whether rate control may drop a frame.
-	#[cfg_attr(
-		not(any(
-			feature = "openh264",
-			apple,
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2"))
-		)),
-		allow(dead_code, reason = "only these backends rule frame drops out")
-	)]
+	#[cfg(any(
+		apple,
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+		test
+	))]
 	pub(crate) fn with_frame_drops(self, frame_drops: FrameDrops) -> Self {
 		Self { frame_drops, ..self }
 	}
 }
 
 /// The quantizers an encoder's rate control may pick between, on the H.264 and
-/// H.265 scale of 0 (finest) to 51 (coarsest).
+/// H.265 scale of 0 (finest) to 51 (coarsest) for every codec. An AV1 encoder
+/// takes the index on its own 0 to 255 scale whose step is nearest, never the
+/// lossless 0.
 ///
 /// The rate control holds the stream to [`Config::bitrate`] by moving the
 /// quantizer; these bounds stop it short on either side. The floor
@@ -275,7 +281,8 @@ impl Applied {
 /// - NVENC: the minimum and maximum QP for every frame type, under its constant
 ///   quality target.
 /// - VA-API: the rate control parameters' minimum and maximum QP. It refuses
-///   a ceiling of 0, which libva reads as no ceiling.
+///   a ceiling of 0, which libva reads as no ceiling. [`Applied`] names AV1's
+///   bounds as `qindex`.
 /// - V4L2: `V4L2_CID_MPEG_VIDEO_H264_MIN_QP` and `MAX_QP`, read back from the
 ///   driver, which may clamp them to its range.
 /// - MediaCodec: `video-qp-min` and `video-qp-max`, which Android 12 (API 31)
@@ -289,7 +296,8 @@ pub struct Qp {
 	/// The finest quantizer the rate control may pick, or `None` for the
 	/// backend's own floor, tuned so a talking head stays transparent under the
 	/// cap: 22 for openh264, 25 (H.264) or 23 (H.265) for VideoToolbox, 24 for
-	/// Media Foundation and VA-API. NVENC holds a constant quality target
+	/// Media Foundation and VA-API (an index of 32 on AV1's own scale).
+	/// NVENC holds a constant quality target
 	/// instead, and V4L2 and MediaCodec keep the driver's floor.
 	///
 	/// Lower it to let the rate control code a picture finer when the cap
@@ -352,9 +360,9 @@ impl Qp {
 			feature = "openh264",
 			apple,
 			target_os = "windows",
-			all(target_os = "linux", feature = "vaapi")
+			all(target_os = "linux", any(feature = "vaapi", feature = "vulkan-video"))
 		)),
-		allow(dead_code, reason = "only the backends with a floor of their own resolve one")
+		expect(dead_code, reason = "only the backends with a floor of their own resolve one")
 	)]
 	pub(crate) fn resolve(&self, floor: u8) -> (u8, u8) {
 		let max = self.max.unwrap_or(Self::LIMIT).min(Self::LIMIT);
@@ -407,9 +415,12 @@ pub struct Config {
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
 	pub qp: Qp,
-	/// The color space of the input frames, written into the bitstream's VUI so a
-	/// decoder doesn't have to guess. `None` uses [`Color::infer`] for the encoder
-	/// size, as [`Surface::rgba`](crate::Surface::rgba) does for its input size.
+	/// The color space of the input frames, declared in the bitstream's VUI so a
+	/// decoder doesn't have to guess. Media Foundation fills it in for H.264 when
+	/// the driver omits it; its H.265 drivers may still leave the decoder to infer
+	/// the space from the picture size. `None` uses
+	/// [`Color::infer`] for the encoder size, as
+	/// [`Surface::rgba`](crate::Surface::rgba) does for its input size.
 	///
 	/// Before opening the encoder, set this to the first frame's
 	/// [`Surface::color`](crate::Surface::color) when known. Decoded, resized,
@@ -429,6 +440,10 @@ pub struct Config {
 	/// with what [`Color::infer`] guesses for its original size. Set
 	/// [`color`](Self::color) to match, or a frame scaled across 576 lines is
 	/// refused with [`Error::ColorMismatch`].
+	///
+	/// It also lets an encoder that cannot code this exact size settle on the
+	/// nearest one below that it can, which [`Encoder::size`] reports: AV1 has no
+	/// cropping, so a GPU that codes whole blocks refuses other sizes otherwise.
 	pub resize: Option<crate::resize::Config>,
 	/// External Vulkan input device, required before opening a GPU-only encoder.
 	/// `None` retains selection for CPU and native decoder/capture surfaces.
@@ -527,7 +542,8 @@ impl Config {
 		}
 		// Mid-gray, since the picture only has to make the encoder emit its parameter sets.
 		let size = self.size();
-		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?;
+		// Labelled, since a backend that settles on another size scales it.
+		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?.with_color(self.resolved_color());
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0)?, crate::Surface::I420(i420));
 		self.probe_sink(&mut sink, frame).await
 	}
@@ -548,25 +564,26 @@ impl Config {
 		// No cut: the first picture out of a fresh encoder is a keyframe on every backend, which
 		// is what carries the parameter sets, and a backend that cannot cut still probes.
 		sink.encode(frame).await?;
-		let mut annexb = Vec::new();
+		let mut bitstream = Vec::new();
 		while let Some(encoded) = sink.receive()? {
-			annexb.extend_from_slice(&encoded.payload);
+			bitstream.extend_from_slice(&encoded.payload);
 		}
 		// A backend that pipelines holds the first frame, so drain it rather than reading nothing.
-		if annexb.is_empty() {
+		if bitstream.is_empty() {
 			sink.flush().await?;
 			while let Some(encoded) = sink.receive()? {
-				annexb.extend_from_slice(&encoded.payload);
+				bitstream.extend_from_slice(&encoded.payload);
 			}
 		}
 
-		self.probed_rendition(sink, &annexb)
+		self.probed_rendition(sink, &bitstream)
 	}
 
-	fn probed_rendition(&self, sink: &super::Sink, annexb: &[u8]) -> Result<hang::catalog::VideoConfig, Error> {
+	fn probed_rendition(&self, sink: &super::Sink, bitstream: &[u8]) -> Result<hang::catalog::VideoConfig, Error> {
 		let parsed = match self.codec {
-			Codec::H264 => moq_mux::codec::h264::config(annexb),
-			Codec::H265 => moq_mux::codec::h265::config(annexb),
+			Codec::H264 => moq_mux::codec::h264::config(bitstream),
+			Codec::H265 => moq_mux::codec::h265::config(bitstream),
+			Codec::Av1 => moq_mux::codec::av1::config(bitstream),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::codec(anyhow::anyhow!(
@@ -575,16 +592,16 @@ impl Config {
 			))
 		})?;
 
-		// Neither is in the bitstream: the target bitrate is nowhere in it, and the framerate only
-		// rides in an optional VUI. Fill them from the config that produced the rest.
-		rendition.bitrate.get_or_insert(self.resolved_bitrate().as_bps());
+		// The target bitrate is nowhere in the bitstream, whose HRD only bounds the decoder's buffer, and
+		// the framerate only rides in an optional VUI. Fill them from the config that produced the rest.
+		rendition.bitrate = Some(self.resolved_bitrate().as_bps());
 		rendition.framerate.get_or_insert(self.framerate.as_f64());
 		rendition.reorder = sink.applied().reorder(rendition.reorder);
 		rendition.delay = sink.applied().delay();
 		Ok(rendition)
 	}
 
-	/// The color space backends write into the VUI and expect on input frames.
+	/// The color space backends request in the VUI and expect on input frames.
 	pub(crate) fn resolved_color(&self) -> Color {
 		self.color.unwrap_or_else(|| Color::infer(self.size()))
 	}
@@ -604,7 +621,8 @@ impl Config {
 	/// The default is `7.2 Mbps x Mpx / (1 + Mpx / 1.38)`, which levels off toward 10 Mbps, for
 	/// H.264 at 30 fps: 720p30 is 4 Mbps and 1080p30 is 6 Mbps. Frame rate scales it by
 	/// `(30 + (fps - 30) / 2) / 30`, since delta frames make it less than linear, and the codec by
-	/// its efficiency against H.264 (H.265 is 0.7). The JS publisher derives the same default.
+	/// its efficiency against H.264 (H.265 is 0.7, AV1 0.6): [`hang::catalog::typical_bitrate`], which the JS
+	/// publisher derives too.
 	pub fn resolved_bitrate(&self) -> moq_net::bandwidth::Rate {
 		self.bitrate
 			.unwrap_or_else(|| default_bitrate(self.size(), self.framerate, self.codec))
@@ -613,10 +631,12 @@ impl Config {
 
 /// The cap an unconfigured encode resolves to; see [`Config::resolved_bitrate`].
 pub(crate) fn default_bitrate(size: Size, framerate: FrameRate, codec: Codec) -> moq_net::bandwidth::Rate {
-	let megapixels = size.pixels() as f64 / 1e6;
-	let frames = (30.0 + (framerate.as_f64() - 30.0) / 2.0) / 30.0;
-	let bps = 7.2e6 * megapixels / (1.0 + megapixels / 1.38) * frames * codec.bitrate_scale();
-	moq_net::bandwidth::Rate::from_bps(bps as u64)
+	let kind = match codec {
+		Codec::H264 => hang::catalog::VideoCodecKind::H264,
+		Codec::H265 => hang::catalog::VideoCodecKind::H265,
+		Codec::Av1 => hang::catalog::VideoCodecKind::AV1,
+	};
+	moq_net::bandwidth::Rate::from_bps(hang::catalog::typical_bitrate(size.pixels(), framerate.as_f64(), kind))
 }
 
 /// Video encoder. Build one with [`Encoder::new`], submit raw [`Frame`]s via
@@ -644,6 +664,9 @@ pub struct Encoder {
 	/// rather than applied immediately because the caller decides a group
 	/// boundary before it has the frame that opens it.
 	pending_cut: bool,
+	/// How to rehearse the first frame, until it is in; see
+	/// [`Backend::rehearsal`](backend::Backend::rehearsal).
+	rehearsal: Option<u32>,
 	/// Where [`Config::join`] cuts a source slower than its frame rate.
 	join: Join,
 	/// How to scale a frame at another size, if at all; see [`Config::resize`].
@@ -674,9 +697,10 @@ impl Encoder {
 		let applied = backend.applied();
 		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, frame_drops = ?applied.frame_drops, controls = %applied.controls, "encoder preset");
 		Ok(Self {
+			size: backend.size().unwrap_or(size),
+			rehearsal: backend.rehearsal(),
 			backend,
 			codec: config.codec,
-			size,
 			bitrate: config.resolved_bitrate(),
 			color: config.resolved_color(),
 			pending_cut: false,
@@ -865,12 +889,34 @@ impl Encoder {
 		// Video is timed: an unscaled frame has no time to space keyframes by.
 		let timestamp = std::time::Duration::try_from(frame.timestamp)?;
 		let cut = self.pending_cut || (self.backend.can_cut() && self.join.due(timestamp));
-		self.backend.encode(frame, cut)?;
+		if let Some(flat) = self.rehearsal {
+			self.rehearse(frame, flat)?;
+		}
+		// A rehearsed picture is coded again as the keyframe it already was.
+		self.backend.encode(frame, cut || self.rehearsal.is_some())?;
+		self.rehearsal = None;
 		// Cleared only once the frame is through: a failed encode produced no
 		// picture, so the request still belongs to whatever comes next rather than
 		// being swallowed. The size check above returns early for the same reason.
 		self.pending_cut = false;
 		self.join.encoded(timestamp, cut);
+		Ok(())
+	}
+
+	/// Code the first picture, then `flat` flat ones, and discard them all.
+	fn rehearse(&mut self, frame: &Frame, flat: u32) -> Result<(), Error> {
+		// Discarded one by one, so a failure leaves none of them for the caller to receive.
+		let mut discard = |frame: &Frame, cut| {
+			self.backend.encode(frame, cut)?;
+			while self.backend.receive()?.is_some() {}
+			Ok::<_, Error>(())
+		};
+		discard(frame, true)?;
+		let gray = I420::new(self.size, vec![128; I420::len(self.size)?])?;
+		let gray = Frame::new(frame.timestamp, Surface::I420(gray));
+		for _ in 0..flat {
+			discard(&gray, false)?;
+		}
 		Ok(())
 	}
 
@@ -982,1585 +1028,7 @@ impl Join {
 }
 
 #[cfg(test)]
-mod tests {
-	#![cfg_attr(
-		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
-	)]
-
-	use std::collections::VecDeque;
-
-	use super::*;
-
-	use crate::{I420, Surface};
-
-	#[test]
-	fn codec_names_round_trip() {
-		for codec in [Codec::H264, Codec::H265] {
-			assert_eq!(codec.to_string().parse::<Codec>().unwrap(), codec);
-		}
-		assert!(matches!("vp9".parse::<Codec>(), Err(Error::UnsupportedConfig(_))));
-	}
-
-	#[test]
-	fn reorder_is_declared_only_for_confirmed_controls() {
-		for preset in [Preset::LowLatency, Preset::Balanced, Preset::Quality] {
-			let applied = Applied {
-				preset: Some(preset),
-				..Applied::default()
-			};
-			assert_eq!(applied.reorder(None), Some(0));
-			assert_eq!(applied.reorder(Some(3)), Some(0));
-		}
-		let unconfirmed = Applied::default();
-		assert_eq!(unconfirmed.reorder(None), None);
-		assert_eq!(unconfirmed.reorder(Some(3)), Some(3));
-	}
-
-	#[test]
-	fn delay_is_a_known_zero_only_for_confirmed_controls() {
-		for preset in [Preset::LowLatency, Preset::Balanced, Preset::Quality] {
-			let applied = Applied {
-				preset: Some(preset),
-				..Applied::default()
-			};
-			assert_eq!(applied.delay(), Some(std::time::Duration::ZERO));
-		}
-		assert_eq!(Applied::default().delay(), None);
-	}
-
-	/// A mid-gray RGBA buffer: encodable without a camera.
-	fn gray_rgba(width: u32, height: u32) -> Vec<u8> {
-		vec![0x80u8; width as usize * height as usize * 4]
-	}
-
-	/// The `index`th frame of a mid-gray 30fps stream, so a round-tripped
-	/// timestamp identifies the frame it came from.
-	fn gray_frame(width: u32, height: u32, index: u64) -> Frame {
-		let surface = Surface::rgba(&gray_rgba(width, height), Size::new(width, height)).unwrap();
-		Frame::new(at(index), surface)
-	}
-
-	/// The presentation time of frame `index` at 30fps.
-	fn at(index: u64) -> moq_net::Timestamp {
-		moq_net::Timestamp::from_micros(index * 33_333).unwrap()
-	}
-
-	/// The payloads of some encoded frames, for the Annex-B assertions.
-	fn payloads(frames: &[Encoded]) -> Vec<bytes::Bytes> {
-		frames.iter().map(|f| f.payload.clone()).collect()
-	}
-
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn software_encoder_emits_annexb() {
-		let config = Config {
-			backend: Backend::Software,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).expect("openh264 is vendored, always available");
-		assert_eq!(encoder.name(), "openh264");
-
-		let mut frames = Vec::new();
-		for i in 0..30 {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			frames.extend(encoder.encode_all(&gray_frame(320, 240, i)).unwrap());
-		}
-		frames.extend(encoder.flush_all().unwrap());
-
-		assert!(!frames.is_empty(), "encoder produced no packets");
-
-		// Every encoded frame carries the timestamp of the raw frame it came from,
-		// so the stream stays in step even if a backend buffers.
-		let micros: Vec<u128> = frames.iter().map(|f| f.timestamp.as_micros().unwrap()).collect();
-		assert!(
-			micros.windows(2).all(|w| w[0] < w[1]),
-			"encoded timestamps not strictly increasing: {micros:?}"
-		);
-		assert!(
-			micros.iter().all(|&t| t % 33_333 == 0 && t < 30 * 33_333),
-			"encoded timestamp outside the fed set: {micros:?}"
-		);
-
-		// The first packet must start with an Annex-B start code so the Annex-B
-		// importer can find the inline SPS/PPS.
-		let packets = payloads(&frames);
-		let first = &packets[0];
-		let has_start_code = first.starts_with(&[0, 0, 0, 1]) || first.starts_with(&[0, 0, 1]);
-		assert!(
-			has_start_code,
-			"first packet is not Annex-B: {:02x?}",
-			&first[..first.len().min(8)]
-		);
-	}
-
-	/// The same path starting from planar I420 the caller already has.
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn encode_i420_surface_emits_annexb() {
-		let config = Config {
-			backend: Backend::Software,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-
-		// A mid-gray I420 frame: flat 0x80 across all three planes.
-		let size = Size::new(320, 240);
-		let i420 = I420::new(size, vec![0x80u8; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(at(0), Surface::I420(i420));
-		let mut frames = encoder.encode_all(&frame).unwrap();
-		frames.extend(encoder.flush_all().unwrap());
-		assert!(!frames.is_empty());
-		let packets = payloads(&frames);
-		assert!(packets[0].starts_with(&[0, 0, 0, 1]) || packets[0].starts_with(&[0, 0, 1]));
-	}
-
-	/// A frame that isn't the encoder's size must error rather than encode its
-	/// top-left corner.
-	#[test]
-	fn encode_rejects_dimension_mismatch() {
-		let Ok(mut encoder) = Encoder::new(&Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())) else {
-			return;
-		};
-		assert!(matches!(
-			encoder.encode_all(&gray_frame(640, 480, 0)),
-			Err(Error::Codec(_))
-		));
-	}
-
-	/// An encoder told to resize scales a frame at another size itself, so a
-	/// [`Sink`](super::super::Sink) does that work on its own thread.
-	#[test]
-	fn encode_resizes_when_configured() {
-		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.resize = Some(crate::resize::Config::default());
-		let Ok(mut encoder) = Encoder::new(&config) else {
-			return;
-		};
-		let mut frames = encoder.encode_all(&gray_frame(640, 480, 0)).unwrap();
-		frames.extend(encoder.flush_all().unwrap());
-		assert!(!frames.is_empty());
-	}
-
-	/// A transposed frame is why the encoder compares the shape rather than the
-	/// byte count: 240x320 and 320x240 hold the same number of bytes, so a length
-	/// check alone would accept this and encode garbage.
-	#[test]
-	fn encode_rejects_transposed_frame() {
-		let Ok(mut encoder) = Encoder::new(&Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())) else {
-			return;
-		};
-
-		let transposed = gray_frame(240, 320, 0);
-		assert_eq!(
-			gray_rgba(240, 320).len(),
-			gray_rgba(320, 240).len(),
-			"the byte counts must collide"
-		);
-		assert!(matches!(encoder.encode_all(&transposed), Err(Error::Codec(_))));
-	}
-
-	#[test]
-	fn unknown_named_encoder_errors() {
-		let config = Config {
-			backend: Backend::Named("definitely_not_a_codec".into()),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		// Not `NoEncoder`: that reads "no usable video encoder found (tried: )"
-		// and describes a machine with no encoder rather than a name that is not
-		// one. The name asked for and the names available are both here.
-		let err = Encoder::new(&config).err().expect("an unknown name cannot open");
-		assert!(
-			matches!(&err, Error::UnknownEncoder { name, .. } if name == "definitely_not_a_codec"),
-			"unexpected error: {err:?}",
-		);
-	}
-
-	/// Exercises the hand-rolled VideoToolbox backend end to end on macOS:
-	/// synthetic frames through the real `VTCompressionSession`, asserting the
-	/// AVCC -> Annex-B conversion produces a self-contained IDR (SPS+PPS+slice).
-	#[cfg(apple)]
-	#[test]
-	fn videotoolbox_emits_annexb_keyframe() {
-		let config = Config {
-			backend: Backend::Named("videotoolbox".into()),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).expect("videotoolbox is available on macOS");
-		assert_eq!(encoder.name(), "videotoolbox");
-
-		let mut frames = Vec::new();
-		for i in 0..10 {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			frames.extend(encoder.encode_all(&gray_frame(320, 240, i)).unwrap());
-		}
-		frames.extend(encoder.flush_all().unwrap());
-
-		assert!(!frames.is_empty(), "encoder produced no packets");
-		// VideoToolbox completes each frame before returning, so the timestamps come
-		// back one per input frame, in order.
-		let micros: Vec<u128> = frames.iter().map(|f| f.timestamp.as_micros().unwrap()).collect();
-		assert!(
-			micros.windows(2).all(|w| w[0] < w[1]),
-			"encoded timestamps not strictly increasing: {micros:?}"
-		);
-
-		let packets = payloads(&frames);
-		let first = &packets[0];
-		assert!(
-			first.starts_with(&[0, 0, 0, 1]) || first.starts_with(&[0, 0, 1]),
-			"first packet is not Annex-B"
-		);
-
-		// The first access unit must be a self-contained IDR: SPS (7), PPS (8),
-		// IDR slice (5), all spliced in-band by the AVCC -> Annex-B conversion.
-		let types = nal_types(first);
-		assert!(types.contains(&7), "no SPS in first packet: {types:?}");
-		assert!(types.contains(&8), "no PPS in first packet: {types:?}");
-		assert!(types.contains(&5), "first packet is not an IDR: {types:?}");
-	}
-
-	/// HEVC via VideoToolbox: synthetic frames through the real
-	/// `VTCompressionSession` with `kCMVideoCodecType_HEVC`, asserting the
-	/// HVCC -> Annex-B conversion produces a self-contained IRAP (VPS+SPS+PPS+IDR).
-	#[cfg(apple)]
-	#[test]
-	fn videotoolbox_emits_annexb_keyframe_h265() {
-		let config = Config {
-			codec: Codec::H265,
-			backend: Backend::Named("videotoolbox".into()),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).expect("videotoolbox HEVC is available on macOS");
-		assert_eq!(encoder.name(), "videotoolbox");
-		assert_eq!(encoder.codec(), Codec::H265);
-
-		let mut frames = Vec::new();
-		for i in 0..10 {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			frames.extend(encoder.encode_all(&gray_frame(320, 240, i)).unwrap());
-		}
-		frames.extend(encoder.flush_all().unwrap());
-
-		assert!(!frames.is_empty(), "encoder produced no packets");
-		let packets = payloads(&frames);
-		let first = &packets[0];
-		assert!(
-			first.starts_with(&[0, 0, 0, 1]) || first.starts_with(&[0, 0, 1]),
-			"first packet is not Annex-B"
-		);
-
-		// The first access unit must be a self-contained IRAP: VPS (32), SPS (33),
-		// PPS (34), and an IDR slice (16..=23), spliced in-band by the conversion.
-		let types = hevc_nal_types(first);
-		assert!(types.contains(&32), "no VPS in first packet: {types:?}");
-		assert!(types.contains(&33), "no SPS in first packet: {types:?}");
-		assert!(types.contains(&34), "no PPS in first packet: {types:?}");
-		assert!(
-			types.iter().any(|t| (16..=23).contains(t)),
-			"first packet is not an IRAP: {types:?}"
-		);
-	}
-
-	/// HEVC NAL unit types in an Annex-B buffer (type = `(byte >> 1) & 0x3f`).
-	#[cfg(apple)]
-	fn hevc_nal_types(annexb: &[u8]) -> Vec<u8> {
-		let mut types = Vec::new();
-		let mut i = 0;
-		while i + 3 < annexb.len() {
-			if annexb[i..i + 3] == [0, 0, 1] {
-				types.push((annexb[i + 3] >> 1) & 0x3f);
-				i += 3;
-			} else {
-				i += 1;
-			}
-		}
-		types
-	}
-
-	/// Feed a GPU surface (NV12 `CVPixelBuffer`) straight into VideoToolbox:
-	/// the zero-copy capture -> encode path, no I420 round-trip.
-	#[cfg(apple)]
-	#[test]
-	fn videotoolbox_encodes_surface_zero_copy() {
-		let config = Config {
-			backend: Backend::Named("videotoolbox".into()),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-
-		let mut frames = Vec::new();
-		for i in 0..10 {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			let frame = Frame::new(at(i), Surface::PixelBuffer(nv12_surface(320, 240)));
-			frames.extend(encoder.encode_all(&frame).unwrap());
-		}
-		frames.extend(encoder.flush_all().unwrap());
-
-		assert!(!frames.is_empty());
-		let packets = payloads(&frames);
-		let types = nal_types(&packets[0]);
-		assert!(
-			types.contains(&7) && types.contains(&8) && types.contains(&5),
-			"no IDR: {types:?}"
-		);
-	}
-
-	/// A software encoder must download a GPU surface to I420 first. Exercises
-	/// the NV12 -> I420 fallback path.
-	#[cfg(all(apple, feature = "openh264"))]
-	#[test]
-	fn openh264_downloads_surface() {
-		let config = Config {
-			backend: Backend::Software,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-
-		encoder.cut().unwrap();
-		let frame = Frame::new(at(0), Surface::PixelBuffer(nv12_surface(320, 240)));
-		let mut frames = encoder.encode_all(&frame).unwrap();
-		frames.extend(encoder.flush_all().unwrap());
-
-		assert!(!frames.is_empty());
-		let packets = payloads(&frames);
-		assert!(packets[0].starts_with(&[0, 0, 0, 1]) || packets[0].starts_with(&[0, 0, 1]));
-	}
-
-	/// A mid-gray NV12 `CVPixelBuffer`, the format AVFoundation/ScreenCaptureKit
-	/// hand us. Y and interleaved UV planes filled with 128.
-	#[cfg(apple)]
-	fn nv12_surface(width: u32, height: u32) -> crate::frame::apple::PixelBuffer {
-		use std::ptr::{self, NonNull};
-
-		use objc2_core_foundation::CFRetained;
-		use objc2_core_video::{
-			CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-			CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-			kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-		};
-
-		let mut raw: *mut CVPixelBuffer = ptr::null_mut();
-		let status = unsafe {
-			CVPixelBufferCreate(
-				None,
-				width as usize,
-				height as usize,
-				kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-				None,
-				NonNull::new(&mut raw).unwrap(),
-			)
-		};
-		assert_eq!(status, 0, "CVPixelBufferCreate failed");
-		let buffer = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
-
-		let flags = CVPixelBufferLockFlags(0);
-		assert_eq!(unsafe { CVPixelBufferLockBaseAddress(&buffer, flags) }, 0);
-		for (plane, rows) in [(0usize, height as usize), (1usize, height as usize / 2)] {
-			let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane) as *mut u8;
-			let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
-			unsafe { ptr::write_bytes(base, 128, stride * rows) };
-		}
-		unsafe { CVPixelBufferUnlockBaseAddress(&buffer, flags) };
-
-		crate::frame::apple::PixelBuffer::new(buffer, width, height)
-	}
-
-	/// NAL unit types in an Annex-B buffer, found via 3-byte start codes (a
-	/// 4-byte `00 00 00 01` code contains `00 00 01` too, so this catches both).
-	fn nal_types(annexb: &[u8]) -> Vec<u8> {
-		let mut types = Vec::new();
-		let mut i = 0;
-		while i + 3 < annexb.len() {
-			if annexb[i..i + 3] == [0, 0, 1] {
-				types.push(annexb[i + 3] & 0x1f);
-				i += 3;
-			} else {
-				i += 1;
-			}
-		}
-		types
-	}
-
-	/// CPU path: synthetic RGBA through the Media Foundation hardware encoder
-	/// (I420 -> system-memory NV12 upload). Ignored: needs a hardware encoder MFT,
-	/// which GPU-less CI runners lack. Run with `--ignored`.
-	#[cfg(target_os = "windows")]
-	#[test]
-	#[ignore = "needs a Media Foundation hardware encoder; see quest/parked/video-hardware.md"]
-	fn mediafoundation_cpu_rgba() {
-		let config = Config {
-			backend: Backend::Named("mediafoundation".into()),
-			..Config::new(640, 480, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).expect("hardware H.264 encoder available");
-		assert_eq!(encoder.name(), "mediafoundation");
-
-		let mut frames = Vec::new();
-		for i in 0..30 {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			frames.extend(encoder.encode_all(&gray_frame(640, 480, i)).unwrap());
-		}
-		frames.extend(encoder.flush_all().unwrap());
-
-		assert!(!frames.is_empty(), "encoder produced no packets");
-		// The MFT buffers, so packets come back stamped with the frame they were
-		// encoded from rather than whichever frame was going in at the time.
-		let micros: Vec<u128> = frames.iter().map(|f| f.timestamp.as_micros().unwrap()).collect();
-		assert!(
-			micros.windows(2).all(|w| w[0] < w[1]),
-			"encoded timestamps not strictly increasing: {micros:?}"
-		);
-		assert!(
-			micros.iter().all(|&t| t % 33_333 == 0 && t < 30 * 33_333),
-			"encoded timestamp outside the fed set: {micros:?}"
-		);
-
-		let packets = payloads(&frames);
-		let types = nal_types(&packets[0]);
-		assert!(types.contains(&7), "no SPS in first packet: {types:?}");
-		assert!(types.contains(&8), "no PPS in first packet: {types:?}");
-		assert!(types.contains(&5), "first packet is not an IDR: {types:?}");
-	}
-
-	/// Full zero-copy path: real camera -> D3D11 NV12 texture -> hardware encoder
-	/// via the DXGI device manager, no CPU round-trip. Ignored: needs a camera and
-	/// a GPU. Run with `--ignored`.
-	#[cfg(all(target_os = "windows", feature = "capture"))]
-	#[tokio::test]
-	#[ignore = "needs a Windows camera and GPU; see quest/parked/video-hardware.md"]
-	async fn mediafoundation_camera_texture() {
-		let mut camera = crate::capture::open(&crate::capture::Config::default())
-			.await
-			.expect("open default camera");
-		let (w, h) = (camera.width(), camera.height());
-
-		let config = Config {
-			backend: Backend::Named("mediafoundation".into()),
-			..Config::new(w, h, camera.framerate().unwrap_or(crate::FrameRate::integer(30)))
-		};
-		let mut encoder = Encoder::new(&config).expect("hardware H.264 encoder available");
-
-		let mut frames = Vec::new();
-		let mut textures = 0;
-		for i in 0..30 {
-			let frame = camera
-				.read()
-				.await
-				.expect("read camera frame")
-				.expect("frame, not end of stream");
-			if matches!(frame.surface, Surface::Texture(_)) {
-				textures += 1;
-			}
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			frames.extend(encoder.encode_all(&frame).unwrap());
-		}
-		frames.extend(encoder.flush_all().unwrap());
-
-		// On a GPU this exercises the zero-copy texture path; the assert guards
-		// against silently testing only the CPU fallback.
-		assert!(textures > 0, "capture never produced a GPU texture");
-		assert!(!frames.is_empty(), "encoder produced no packets");
-		let packets = payloads(&frames);
-		let types = nal_types(&packets[0]);
-		assert!(
-			types.contains(&7) && types.contains(&8) && types.contains(&5),
-			"no IDR: {types:?}"
-		);
-	}
-
-	/// The openh264 retune goes through the raw `set_option` FFI, so this covers
-	/// both that the call is accepted and that the encoder keeps producing after
-	/// it. A wrong option id or a bad `SBitrateInfo` layout would fail here.
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn set_bitrate_retunes_software_encoder() {
-		let config = Config {
-			backend: Backend::Software,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-
-		let opened = encoder.bitrate();
-		assert_eq!(opened, config.resolved_bitrate());
-
-		// Encode first: this is the live-retune path, once the encoder exists.
-		encoder.encode_all(&gray_frame(320, 240, 0)).unwrap();
-
-		let halved = opened.scaled(0.5);
-		encoder.set_bitrate(halved).unwrap();
-		assert_eq!(encoder.bitrate(), halved);
-
-		// The retuned encoder must still emit a decodable keyframe, not wedge.
-		let frames = encoder.encode_all(&gray_frame(320, 240, 1)).unwrap();
-		assert!(!frames.is_empty(), "encoder produced nothing after a retune");
-		let packets = payloads(&frames);
-		assert!(packets[0].starts_with(&[0, 0, 0, 1]) || packets[0].starts_with(&[0, 0, 1]));
-	}
-
-	/// Regression: openh264 creates its encoder lazily on the first frame and
-	/// rejects `SetOption` with `cmInitExpected` until then. A retune before any
-	/// frame must be deferred to the first encode, not reported as a failure.
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn set_bitrate_before_the_first_frame_is_deferred() {
-		let config = Config {
-			backend: Backend::Software,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-
-		let halved = encoder.bitrate().scaled(0.5);
-		encoder.set_bitrate(halved).expect("a retune before the first frame");
-		assert_eq!(encoder.bitrate(), halved);
-
-		// The deferred rate is applied during this encode, which must still work.
-		let frames = encoder.encode_all(&gray_frame(320, 240, 0)).unwrap();
-		assert!(!frames.is_empty());
-
-		// And the encoder is live now, so a further retune takes the direct path.
-		encoder.set_bitrate(halved.scaled(0.5)).unwrap();
-		assert!(encoder.encode_all(&gray_frame(320, 240, 1)).is_ok());
-	}
-
-	#[test]
-	fn default_bitrate_scales_with_resolution() {
-		let small = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap()).resolved_bitrate();
-		let large = Config::new(1920, 1080, crate::FrameRate::new(30, 1).unwrap()).resolved_bitrate();
-		assert!(large > small);
-		assert!(small > moq_net::bandwidth::Rate::ZERO);
-	}
-
-	/// The anchors the formula was fit to (720p30 = 4 Mbps, 720p60 = 6 Mbps) and the 16:9 ladder it
-	/// derives, in kbps at 30 fps H.264.
-	#[test]
-	fn default_bitrate_follows_the_formula() {
-		let cap = |width, height, fps, codec| {
-			let mut config = Config::new(width, height, crate::FrameRate::new(fps, 1).unwrap());
-			config.codec = codec;
-			config.resolved_bitrate().as_bps() as f64 / 1e6
-		};
-		let h264 = Codec::H264;
-		for (width, height, mbps) in [
-			(426, 240, 0.69),
-			(640, 360, 1.4),
-			(854, 480, 2.3),
-			(1280, 720, 4.0),
-			(1920, 1080, 6.0),
-			(2560, 1440, 7.3),
-			(3840, 2160, 8.6),
-		] {
-			let got = cap(width, height, 30, h264);
-			assert!((got - mbps).abs() < 0.1, "{height}p30: {got} Mbps, want {mbps}");
-		}
-		assert!((cap(1280, 720, 60, h264) - 6.0).abs() < 0.05);
-		// Half the frames still cost more than half: 15 fps is 3/4 of 30.
-		assert!((cap(1280, 720, 15, h264) / cap(1280, 720, 30, h264) - 0.75).abs() < 1e-3);
-		assert!((cap(1280, 720, 30, Codec::H265) / cap(1280, 720, 30, h264) - 0.7).abs() < 1e-3);
-		// It levels off below 10 Mbps at 30 fps however large the picture.
-		assert!(cap(16384, 8640, 30, h264) < 10.0);
-	}
-
-	/// A backend that holds each frame back by one, like the Media Foundation MFT:
-	/// `encode` readies the *previous* frame's access unit and `flush` the last.
-	/// The payload is the frame's timestamp in microseconds, so a test can tell
-	/// which frame a packet came from independently of what it's stamped with.
-	#[derive(Default)]
-	struct Delayed {
-		held: Option<Encoded>,
-		ready: VecDeque<Encoded>,
-	}
-
-	impl backend::Backend for Delayed {
-		fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-			let payload = bytes::Bytes::from(frame.timestamp.as_micros().unwrap().to_string());
-			self.ready
-				.extend(self.held.replace(Encoded::new(frame.timestamp, payload, cut)));
-			Ok(())
-		}
-
-		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-			Ok(self.ready.pop_front())
-		}
-
-		fn flush(&mut self) -> Result<(), Error> {
-			self.ready.extend(self.held.take());
-			Ok(())
-		}
-
-		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn can_cut(&self) -> bool {
-			true
-		}
-
-		fn name(&self) -> &'static str {
-			"delayed"
-		}
-	}
-
-	/// An encoder over a hand-built backend, so a test can pick the buffering
-	/// behavior rather than take whatever this machine's hardware does.
-	fn encoder_with(backend: Box<dyn backend::Backend>, config: &Config) -> Encoder {
-		Encoder {
-			backend,
-			codec: config.codec,
-			size: config.size(),
-			bitrate: config.resolved_bitrate(),
-			color: config.resolved_color(),
-			pending_cut: false,
-			join: Join::new(config),
-			resize: config.resolved_resize(),
-			#[cfg(target_os = "linux")]
-			input: None,
-			_thread_bound: PhantomData,
-		}
-	}
-
-	/// Scales every surface itself, the way NVENC scales CUDA frames into its
-	/// input, and records the size each frame reached it at.
-	struct Scaling {
-		sizes: std::sync::Arc<std::sync::Mutex<Vec<Size>>>,
-	}
-
-	impl backend::Backend for Scaling {
-		fn encode(&mut self, frame: &Frame, _cut: bool) -> Result<(), Error> {
-			self.sizes.lock().unwrap().push(frame.size());
-			Ok(())
-		}
-
-		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-			Ok(None)
-		}
-
-		fn flush(&mut self) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn can_cut(&self) -> bool {
-			true
-		}
-
-		fn scales(&self, _surface: &crate::Surface) -> bool {
-			true
-		}
-
-		fn name(&self) -> &'static str {
-			"scaling"
-		}
-	}
-
-	/// A backend that scales the frame itself is handed it at its own size, but
-	/// the frame is held to the space it would have after `Frame::resize`: an
-	/// unlabelled 720p frame is BT.709, which a 480p encoder would label BT.601.
-	#[test]
-	fn a_frame_the_backend_scales_keeps_its_implied_color() {
-		use crate::Color;
-
-		let unlabelled = |size: Size| {
-			let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-			Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420))
-		};
-		let mut config = Config::new(640, 480, crate::FrameRate::new(30, 1).unwrap());
-		config.resize = Some(crate::resize::Config::default());
-		let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let mut encoder = encoder_with(Box::new(Scaling { sizes: sizes.clone() }), &config);
-
-		let err = encoder
-			.encode(&unlabelled(Size::new(1280, 720)))
-			.expect_err("an implied BT.709 frame is refused");
-		assert!(
-			matches!(
-				err,
-				Error::ColorMismatch {
-					frame: Color::BT709,
-					encoder: Color::BT601
-				}
-			),
-			"{err}"
-		);
-
-		// Within the same space, the backend gets the frame unscaled.
-		encoder.encode(&unlabelled(Size::new(704, 576))).unwrap();
-		encoder.encode(&unlabelled(Size::new(640, 480))).unwrap();
-		assert_eq!(*sizes.lock().unwrap(), [Size::new(704, 576), Size::new(640, 480)]);
-	}
-
-	/// Records the cut flag each frame reached the codec with, so a test can
-	/// check what the encoder actually asked for. `cuts` is whether it claims to
-	/// honor one, the way a V4L2 driver without the force-keyframe control does
-	/// not.
-	struct Recorder {
-		log: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
-		cuts: bool,
-	}
-
-	impl backend::Backend for Recorder {
-		fn encode(&mut self, _frame: &Frame, cut: bool) -> Result<(), Error> {
-			self.log.lock().unwrap().push(cut);
-			Ok(())
-		}
-
-		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-			Ok(None)
-		}
-
-		fn flush(&mut self) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn can_cut(&self) -> bool {
-			self.cuts
-		}
-
-		fn name(&self) -> &'static str {
-			"recorder"
-		}
-	}
-
-	/// Group boundaries are automatic, so an untouched encoder forces none. A cut
-	/// is held until a frame arrives (callers decide a group boundary before they
-	/// have the frame that opens it), collapses if made twice, and clears
-	/// afterwards rather than cutting every frame from then on.
-	#[test]
-	fn a_cut_waits_for_the_next_frame_then_clears() {
-		let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		let backend = Recorder {
-			log: log.clone(),
-			cuts: true,
-		};
-		let mut encoder = encoder_with(Box::new(backend), &config);
-
-		// Nothing asked for: `Config::join` places the boundaries on its own.
-		encoder.encode_all(&gray_frame(320, 240, 0)).unwrap();
-
-		// Asked twice before a frame exists: one cut, on the next frame.
-		encoder.cut().unwrap();
-		encoder.cut().unwrap();
-		encoder.encode_all(&gray_frame(320, 240, 1)).unwrap();
-
-		// And it does not carry into the frame after.
-		encoder.encode_all(&gray_frame(320, 240, 2)).unwrap();
-
-		assert_eq!(*log.lock().unwrap(), vec![false, true, false]);
-	}
-
-	/// Repeated boundaries each reach the codec: a cut per group is what a
-	/// transcode rung asks for, and a request that only worked once would leave
-	/// every later group opening on a delta frame.
-	#[test]
-	fn every_cut_reaches_the_codec() {
-		let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		let backend = Recorder {
-			log: log.clone(),
-			cuts: true,
-		};
-		let mut encoder = encoder_with(Box::new(backend), &config);
-
-		for i in 0..6 {
-			if i % 3 == 0 {
-				encoder.cut().unwrap();
-			}
-			encoder.encode_all(&gray_frame(320, 240, i)).unwrap();
-		}
-
-		assert_eq!(*log.lock().unwrap(), vec![true, false, false, true, false, false]);
-	}
-
-	/// A backend that cannot force a boundary refuses the cut itself, up front,
-	/// rather than queueing a request its codec would ignore. The V4L2 backend
-	/// used to disable the request quietly and let groups fall on the driver's
-	/// own interval, which only the subscriber could tell apart from a cut that
-	/// worked.
-	#[test]
-	fn a_backend_that_cannot_cut_refuses_up_front() {
-		let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		let backend = Recorder {
-			log: log.clone(),
-			cuts: false,
-		};
-		let mut encoder = encoder_with(Box::new(backend), &config);
-
-		let err = encoder.cut().expect_err("the backend cannot cut");
-		assert!(
-			matches!(err, Error::CutUnsupported("recorder")),
-			"unexpected error: {err:?}"
-		);
-		assert!(!encoder.pending_cut, "a refused cut must not be queued");
-
-		// The refusal names the backend, so a log line says which one to blame.
-		assert!(err.to_string().contains("recorder"), "{err}");
-
-		// Encoding carries on at the backend's own boundaries; the refusal is the
-		// caller's to act on, not a broken encoder.
-		encoder.encode_all(&gray_frame(320, 240, 0)).unwrap();
-		assert_eq!(*log.lock().unwrap(), vec![false]);
-	}
-
-	/// A 320x240 gray frame at `micros`, for a source whose rate varies.
-	fn gray_at(micros: u64) -> Frame {
-		let surface = Surface::rgba(&gray_rgba(320, 240), Size::new(320, 240)).unwrap();
-		Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), surface)
-	}
-
-	/// A source slower than the configured rate (a camera dropping frames in low
-	/// light) still opens a group every join, by its timestamps: no group holds a
-	/// frame a join past its keyframe, so it overshoots by less than one of its
-	/// frames, and none closes more than half a configured frame early. A backend
-	/// that cannot cut is never asked to.
-	#[test]
-	fn a_slow_source_keys_by_time() {
-		let config = Config {
-			join: std::time::Duration::from_secs(1),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		// 30 fps, then 20, then 12.5, then 24, the rates a camera drifts through as
-		// the light changes.
-		let mut times = Vec::new();
-		let mut micros = 0u64;
-		for (interval, count) in [(33_333, 45), (50_000, 50), (80_000, 30), (41_667, 60)] {
-			for _ in 0..count {
-				times.push(micros);
-				micros += interval;
-			}
-		}
-
-		for cuts in [true, false] {
-			let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-			let backend = Recorder { log: log.clone(), cuts };
-			let mut encoder = encoder_with(Box::new(backend), &config);
-			for &micros in &times {
-				encoder.encode_all(&gray_at(micros)).unwrap();
-			}
-			let log = log.lock().unwrap();
-			if !cuts {
-				assert!(log.iter().all(|cut| !cut), "a backend that cannot cut was asked to");
-				continue;
-			}
-
-			let mut key = times[0];
-			for (&micros, &cut) in times.iter().zip(log.iter()).skip(1) {
-				if cut {
-					assert!(
-						micros - key + 16_667 >= 1_000_000,
-						"the group at {key}us closed at {micros}us"
-					);
-					key = micros;
-				} else {
-					assert!(
-						micros - key < 1_000_000,
-						"the group at {key}us holds a frame at {micros}us"
-					);
-				}
-			}
-		}
-	}
-
-	/// A source at the configured rate keys on the same frames as the backend's
-	/// own count, however its timestamps jitter, so measuring by time adds none.
-	#[test]
-	fn a_jittery_source_at_the_configured_rate_keys_on_the_count() {
-		let config = Config {
-			join: std::time::Duration::from_secs(1),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let backend = Recorder {
-			log: log.clone(),
-			cuts: true,
-		};
-		let mut encoder = encoder_with(Box::new(backend), &config);
-
-		// Up to a quarter frame either way, so neither end of a group can pull it
-		// past half a frame.
-		let jitter = [0, 8_000, -8_000, 5_000, -5_000];
-		for i in 0..120u64 {
-			let micros = (i * 33_333)
-				.checked_add_signed(jitter[i as usize % jitter.len()])
-				.unwrap();
-			encoder.encode_all(&gray_at(micros)).unwrap();
-		}
-
-		let log = log.lock().unwrap();
-		let cuts: Vec<usize> = (0..log.len()).filter(|&i| log[i]).collect();
-		assert_eq!(cuts, [30, 60, 90]);
-	}
-
-	/// Keys on its own every `interval` frames, restarting the count at a cut the
-	/// way a real codec's GOP does, and records the cut flag each frame came with.
-	struct Counting {
-		log: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
-		interval: u32,
-		count: u32,
-		ready: VecDeque<Encoded>,
-	}
-
-	impl backend::Backend for Counting {
-		fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-			self.log.lock().unwrap().push(cut);
-			let keyframe = cut || self.count.is_multiple_of(self.interval);
-			self.count = if keyframe { 1 } else { self.count + 1 };
-			self.ready
-				.push_back(Encoded::new(frame.timestamp, bytes::Bytes::new(), keyframe));
-			Ok(())
-		}
-
-		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-			Ok(self.ready.pop_front())
-		}
-
-		fn flush(&mut self) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn can_cut(&self) -> bool {
-			true
-		}
-
-		fn name(&self) -> &'static str {
-			"counting"
-		}
-	}
-
-	/// A source faster than the configured rate reaches the backend's count before
-	/// the join, and each keyframe the backend places restarts the clock, so the
-	/// encoder forces none between them.
-	#[test]
-	fn a_fast_source_keys_on_the_backend_count() {
-		let config = Config {
-			join: std::time::Duration::from_secs(1),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let backend = Counting {
-			log: log.clone(),
-			interval: config.keyframe_interval(),
-			count: 0,
-			ready: VecDeque::new(),
-		};
-		let mut encoder = encoder_with(Box::new(backend), &config);
-
-		// Three seconds at 60 fps: the backend keys every half second.
-		for i in 0..180 {
-			encoder.encode_all(&gray_at(i * 16_667)).unwrap();
-		}
-		assert!(log.lock().unwrap().iter().all(|cut| !cut));
-	}
-
-	/// A timestamp behind the last keyframe starts a new timeline: the next
-	/// keyframe comes a join after the jump, not once the source catches up with
-	/// where it was.
-	#[test]
-	fn a_jump_back_restarts_the_join() {
-		let config = Config {
-			join: std::time::Duration::from_secs(1),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let backend = Recorder {
-			log: log.clone(),
-			cuts: true,
-		};
-		let mut encoder = encoder_with(Box::new(backend), &config);
-
-		for i in 0..20 {
-			encoder.encode_all(&gray_at(10_000_000 + i * 33_333)).unwrap();
-		}
-		for i in 0..40 {
-			encoder.encode_all(&gray_at(i * 33_333)).unwrap();
-		}
-
-		let log = log.lock().unwrap();
-		let cuts: Vec<usize> = (0..log.len()).filter(|&i| log[i]).collect();
-		assert_eq!(cuts, [50], "a join after the jump at frame 20");
-	}
-
-	/// openh264 keys where the join asks and restarts its own count there, so a
-	/// 20 fps source on a 30 fps config keys every 20 frames, with no stray IDR
-	/// on the 30-frame count in between.
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn openh264_keys_a_slow_source_by_time() {
-		let config = Config {
-			backend: Backend::Software,
-			join: std::time::Duration::from_secs(1),
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-
-		let mut keys = Vec::new();
-		for i in 0..70 {
-			for encoded in encoder.encode_all(&gray_at(i * 50_000)).unwrap() {
-				if encoded.keyframe {
-					keys.push(encoded.timestamp.as_micros().unwrap() / 50_000);
-				}
-			}
-		}
-		assert_eq!(keys, [0, 20, 40, 60]);
-	}
-
-	/// A join of zero opens no group, so it is refused at open rather than
-	/// handed to a backend, each of which would do something different with it
-	/// (openh264 keys every frame, V4L2 rejects the control, VideoToolbox reads
-	/// it as unlimited).
-	#[test]
-	fn a_zero_join_is_refused() {
-		let config = Config {
-			join: std::time::Duration::ZERO,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let Err(err) = Encoder::new(&config) else {
-			panic!("an empty group cannot open");
-		};
-		assert!(matches!(err, Error::ZeroJoin), "unexpected error: {err:?}");
-	}
-
-	/// A quantizer past 51 or a floor above the ceiling is refused at open,
-	/// before any backend reads it, and the bounds every backend takes open.
-	#[test]
-	fn an_invalid_qp_is_refused() {
-		let at = |qp| Config {
-			backend: Backend::Named("definitely_not_a_codec".into()),
-			qp,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		for qp in [
-			Qp::default().with_min(52),
-			Qp::default().with_max(52),
-			Qp::default().with_min(35).with_max(34),
-		] {
-			let err = Encoder::new(&at(qp)).err().expect("refused");
-			assert!(matches!(err, Error::UnsupportedConfig(_)), "{qp:?}: {err:?}");
-		}
-		for qp in [
-			Qp::default(),
-			Qp::default().with_min(0).with_max(51),
-			Qp::default().with_min(34).with_max(34),
-		] {
-			// Past the check, to the backend lookup that fails on the name.
-			let err = Encoder::new(&at(qp)).err().expect("no such backend");
-			assert!(matches!(err, Error::UnknownEncoder { .. }), "{qp:?}: {err:?}");
-		}
-	}
-
-	/// The catalog declares the join after rounding to whole frames, since that
-	/// is the spacing the stream actually has: a fractional frame rate stretches
-	/// the default two seconds, and a positive join shorter than a frame rounds
-	/// up to one frame rather than down to none. Nanoseconds round up too, so
-	/// the declaration never undercuts the stream.
-	#[test]
-	fn the_effective_join_is_whole_frames() {
-		let join = |ms, framerate| {
-			let config = Config {
-				join: std::time::Duration::from_millis(ms),
-				..Config::new(320, 240, framerate)
-			};
-			(config.keyframe_interval(), config.effective_join())
-		};
-		let ntsc = crate::FrameRate::new(30_000, 1001).unwrap();
-		let thirty = crate::FrameRate::new(30, 1).unwrap();
-		assert_eq!(join(2000, ntsc), (60, std::time::Duration::from_millis(2002)));
-		assert_eq!(join(2000, thirty), (60, std::time::Duration::from_secs(2)));
-		assert_eq!(join(1, thirty), (1, std::time::Duration::from_nanos(33_333_334)));
-	}
-
-	/// `cut()` has to reach the codec on a *warm* encoder, which is the case that
-	/// matters: a fresh one emits an IDR on its first frame regardless, so only a
-	/// mid-stream request proves the plumbing works. Runs on openh264, so this
-	/// holds on every platform rather than only where hardware exists.
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn a_mid_stream_cut_emits_an_idr() {
-		let config = Config {
-			backend: Backend::Software,
-			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		// A join far longer than the run, so any IDR here was asked for rather than
-		// inserted on schedule.
-		let mut encoder = Encoder::new(&Config {
-			join: std::time::Duration::from_secs(60),
-			..config
-		})
-		.unwrap();
-
-		let mut per_frame = Vec::new();
-		for i in 0..6 {
-			// Frame 0 opens the stream; ask again at frame 3, mid-stream.
-			if i == 3 {
-				encoder.cut().unwrap();
-			}
-			let encoded = encoder.encode_all(&gray_frame(320, 240, i)).unwrap();
-			let joined: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
-			per_frame.push(nal_types(&joined));
-		}
-
-		// The requested frame is a self-contained IDR: SPS (7) and PPS (8) inline
-		// ahead of an IDR slice (5), which is what avc3 promises a joining subscriber.
-		let asked = &per_frame[3];
-		assert!(asked.contains(&5), "the requested frame is not an IDR: {asked:?}");
-		assert!(asked.contains(&7), "no SPS with the requested IDR: {asked:?}");
-		assert!(asked.contains(&8), "no PPS with the requested IDR: {asked:?}");
-
-		// And the frames around it stay delta frames, so the request keyed exactly
-		// one: keying every frame would pass the assertions above while destroying
-		// the bitrate.
-		for i in [1, 2, 4, 5] {
-			assert!(
-				!per_frame[i].contains(&5),
-				"frame {i} was keyed without being asked: {:?}",
-				per_frame[i]
-			);
-		}
-	}
-
-	/// A backend whose every encode fails, to pin what survives one.
-	struct Failing;
-
-	impl backend::Backend for Failing {
-		fn encode(&mut self, _frame: &Frame, _cut: bool) -> Result<(), Error> {
-			Err(Error::codec(anyhow::anyhow!("no")))
-		}
-
-		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-			Ok(None)
-		}
-
-		fn flush(&mut self) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
-			Ok(())
-		}
-
-		fn can_cut(&self) -> bool {
-			true
-		}
-
-		fn name(&self) -> &'static str {
-			"failing"
-		}
-	}
-
-	/// A cut outlives an encode that produced no picture, whether it was rejected
-	/// up front (wrong size) or failed in the backend. Dropping it would leave the
-	/// next frame unkeyed, so a subscriber waits out a whole GOP for a starting
-	/// point the caller already asked for.
-	#[test]
-	fn a_failed_encode_keeps_the_cut() {
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-
-		let mut encoder = encoder_with(Box::new(Failing), &config);
-		encoder.cut().unwrap();
-		assert!(encoder.encode_all(&gray_frame(320, 240, 0)).is_err());
-		assert!(encoder.pending_cut, "the backend error swallowed the request");
-
-		// Rejected before the backend ever sees it, for the same reason.
-		let mut encoder = encoder_with(Box::new(Delayed::default()), &config);
-		encoder.cut().unwrap();
-		assert!(encoder.encode_all(&gray_frame(640, 480, 0)).is_err());
-		assert!(encoder.pending_cut, "the size check swallowed the request");
-
-		// ...and the next frame that does go through claims it.
-		encoder.encode_all(&gray_frame(320, 240, 1)).unwrap();
-		assert!(!encoder.pending_cut);
-	}
-
-	/// Regression: a backend that buffers hands back an earlier frame's access
-	/// unit, so the timestamp has to ride through the encoder with the picture.
-	/// Stamping output with whatever frame is going in at the time (or the tail
-	/// with one arbitrary time) shifts every packet by the encoder delay and
-	/// collapses the drained tail onto a single instant.
-	#[test]
-	fn a_buffering_backend_keeps_each_frames_timestamp() {
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		let mut encoder = encoder_with(Box::new(Delayed::default()), &config);
-
-		// The packet handed back while frame `i` goes in belongs to frame `i - 1`, so
-		// it has to be stamped one frame back. Stamping at the call site (the only
-		// option when encode just returned bytes) would shift the whole stream.
-		for i in 0..5 {
-			let encoded = encoder.encode_all(&gray_frame(320, 240, i)).unwrap();
-			if i == 0 {
-				assert!(encoded.is_empty(), "the first frame is still buffered");
-				continue;
-			}
-			assert_eq!(encoded.len(), 1);
-			assert_eq!(encoded[0].timestamp, at(i - 1));
-			// And the packet really is the earlier frame's, not a mis-stamped copy of
-			// the one going in.
-			assert_eq!(
-				&encoded[0].payload[..],
-				at(i - 1).as_micros().unwrap().to_string().as_bytes()
-			);
-		}
-
-		// The tail: frame 4 never came back from an encode call, so `flush` drains
-		// it, still carrying its own time rather than one the caller picks.
-		let tail = encoder.flush_all().unwrap();
-		assert_eq!(tail.len(), 1);
-		assert_eq!(tail[0].timestamp, at(4));
-		assert!(
-			encoder_with(Box::new(Delayed::default()), &config)
-				.flush_all()
-				.unwrap()
-				.is_empty()
-		);
-	}
-
-	/// A group has to contain its own frames. A codec that pipelines is still
-	/// holding the last of them when the group ends, so the boundary flushes it;
-	/// without that they surface in the *next* group, ahead of its keyframe, where
-	/// a subscriber joining there cannot decode them.
-	///
-	/// The encoder stays usable afterwards: a live track flushes at every group
-	/// and keeps going.
-	#[test]
-	fn a_flush_empties_a_pipelined_backend_and_leaves_it_running() {
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		let mut encoder = encoder_with(Box::new(Delayed::default()), &config);
-
-		let mut group = Vec::new();
-		for i in 0..3 {
-			group.extend(encoder.encode_all(&gray_frame(320, 240, i)).unwrap());
-		}
-		group.extend(encoder.flush_all().unwrap());
-
-		// All three frames land in the group they belong to, in order.
-		let times: Vec<_> = group.iter().map(|packet| packet.timestamp).collect();
-		assert_eq!(times, vec![at(0), at(1), at(2)], "the group lost or reordered frames");
-
-		// The next group starts clean: nothing carried over, and the encoder still
-		// takes frames.
-		let mut next = encoder.encode_all(&gray_frame(320, 240, 3)).unwrap();
-		assert!(next.is_empty(), "frame 3 is buffered, so nothing comes back yet");
-		next.extend(encoder.flush_all().unwrap());
-		let times: Vec<_> = next.iter().map(|packet| packet.timestamp).collect();
-		assert_eq!(times, vec![at(3)], "the flush left something behind");
-	}
-
-	/// The hardware encoder states the color space too, and states the one the
-	/// pixels were actually converted into. VideoToolbox takes the three
-	/// properties as a request, so read the SPS back rather than trusting that it
-	/// honored them.
-	#[cfg(apple)]
-	#[test]
-	fn videotoolbox_sps_declares_the_color_space() {
-		use super::backend::test_util::{BT601_DESCRIBED, BT709_DESCRIBED, declared_color};
-
-		for (size, described) in [
-			(Size::new(640, 480), BT601_DESCRIBED),
-			(Size::new(1920, 1080), BT709_DESCRIBED),
-		] {
-			let config = Config {
-				backend: Backend::Named("videotoolbox".into()),
-				..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
-			};
-			let mut encoder = Encoder::new(&config).expect("videotoolbox is available on macOS");
-
-			let rgba = [255u8, 0, 0, 255].repeat(size.pixels() as usize);
-			let surface = crate::frame::Surface::rgba(&rgba, size).unwrap();
-			encoder.cut().unwrap();
-			let frames = encoder
-				.encode_all(&Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), surface))
-				.unwrap();
-
-			let keyframe = frames.first().expect("a keyframe");
-			assert_eq!(declared_color(&keyframe.payload), Some(described), "{size} SPS");
-		}
-	}
-
-	/// Resizing across the standard-definition boundary keeps the pixels' color
-	/// space but moves the encoder into another one, which would emit BT.709
-	/// pixels under a BT.601 label. The encoder refuses that frame, and
-	/// `Config::color` pins the real space so the bitstream says so.
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn config_color_pins_the_space_a_resize_carried() {
-		use super::backend::test_util::{BT709_DESCRIBED, declared_color};
-		use crate::Color;
-
-		let big = Size::new(1280, 720);
-		let small = Size::new(640, 480);
-
-		// Converted at 720p, so the samples are BT.709.
-		let rgba = vec![0x80u8; big.pixels() as usize * 4];
-		let frame = Frame::new(
-			moq_net::Timestamp::from_micros(0).unwrap(),
-			crate::frame::Surface::rgba(&rgba, big).unwrap(),
-		);
-		let scaled = frame.resize(small, &crate::resize::Config::default()).unwrap();
-		assert_eq!(scaled.surface.color(), Some(Color::BT709), "resize keeps the space");
-
-		// Left to infer, a 480p encoder would write BT.601 over those BT.709
-		// samples, so it refuses them instead.
-		let config = Config {
-			backend: Backend::Software,
-			..Config::new(small.width, small.height, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-		encoder.cut().unwrap();
-		let err = encoder.encode_all(&scaled).expect_err("a mismatched frame is refused");
-		assert!(
-			matches!(
-				err,
-				Error::ColorMismatch {
-					frame: Color::BT709,
-					encoder: Color::BT601
-				}
-			),
-			"{err}"
-		);
-
-		// Declaring the real space fixes the label.
-		let config = Config {
-			backend: Backend::Software,
-			color: Some(Color::BT709),
-			..Config::new(small.width, small.height, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let mut encoder = Encoder::new(&config).unwrap();
-		encoder.cut().unwrap();
-		let frames = encoder.encode_all(&scaled).expect("a declared space encodes");
-
-		let keyframe = frames.first().expect("a keyframe");
-		assert_eq!(declared_color(&keyframe.payload), Some(BT709_DESCRIBED));
-	}
-
-	/// A transcode takes the space from the source's SPS, not from either size.
-	/// The decoder (openh264, which reports none) labels its pictures with the
-	/// signalled space, even where the source's size would guess another: they
-	/// convert back to the red they started as. A rung whose size guesses a
-	/// different space re-signals the source's, or refuses to mislabel it,
-	/// BT.2020 PQ and HLG included.
-	#[test]
-	#[cfg(feature = "openh264")]
-	fn transcode_keeps_the_space_the_source_signalled() {
-		use super::backend::test_util::{Described, declared_color};
-		use crate::Color;
-		use crate::color::{Matrix, Primaries, Range, Transfer};
-
-		let hdr = |transfer| Color {
-			matrix: Matrix::Bt2020,
-			range: Range::Limited,
-			primaries: Primaries::Bt2020,
-			transfer,
-		};
-		let rate = crate::FrameRate::new(30, 1).unwrap();
-		let red = [255u8, 0, 0];
-		// Only the height picks the guess, so the frames are narrow to keep the codec and the
-		// scaler cheap.
-		for (source, rung, color) in [
-			// The source's own guess, scaled across 576 lines.
-			(Size::new(160, 720), Size::new(80, 480), Color::BT709),
-			// Spaces neither size would guess.
-			(Size::new(160, 720), Size::new(240, 1080), Color::BT601),
-			(
-				Size::new(80, 480),
-				Size::new(160, 720),
-				Color::BT709.with_range(Range::Full),
-			),
-			// HDR survives the round trip with its primaries and curve.
-			(Size::new(160, 720), Size::new(80, 480), hdr(Transfer::Pq)),
-			(
-				Size::new(80, 480),
-				Size::new(160, 720),
-				hdr(Transfer::Hlg).with_range(Range::Full),
-			),
-		] {
-			let codes = color.code_points();
-			let described = || Described {
-				primaries: codes.primaries,
-				transfer: codes.transfer,
-				matrix: codes.matrix,
-				full_range: color.range == Range::Full,
-			};
-
-			// Solid red, converted in `color` rather than in the size guess.
-			let [y, u, v] = color.coefficients().apply(red);
-			let luma = source.pixels() as usize;
-			let mut data = vec![y; luma];
-			data.extend(std::iter::repeat_n(u, luma / 4));
-			data.extend(std::iter::repeat_n(v, luma / 4));
-			let frame = Frame::new(at(0), Surface::I420(I420::new(source, data).unwrap().with_color(color)));
-
-			let config = Config {
-				backend: Backend::Software,
-				color: Some(color),
-				..Config::new(source.width, source.height, rate)
-			};
-			let mut encoder = Encoder::new(&config).unwrap();
-			encoder.cut().unwrap();
-			let mut encoded = encoder.encode_all(&frame).unwrap();
-			encoded.extend(encoder.flush_all().unwrap());
-			assert_eq!(
-				declared_color(&encoded[0].payload),
-				Some(described()),
-				"{source} source SPS"
-			);
-
-			let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				in_band: true,
-				profile: 0x42,
-				constraints: 0xc0,
-				level: 0x1f,
-			});
-			let mut decode = crate::decode::Config::new();
-			decode.backend = crate::decode::Backend::Software;
-			let mut decoder = crate::decode::Decoder::new(&catalog, &decode).unwrap();
-			let mut decoded = Vec::new();
-			for unit in &encoded {
-				decoded.extend(
-					decoder
-						.decode_all(&unit.payload, unit.timestamp, unit.keyframe)
-						.unwrap(),
-				);
-			}
-			decoded.extend(decoder.flush_all().unwrap());
-			let picture = decoded.first().expect("a decoded picture");
-			assert_eq!(picture.surface.color(), Some(color), "{source} decoded label");
-
-			// The label is the one the samples were made in, so they read back as red.
-			let rgba = picture.surface.to_rgba(&crate::convert::Config::default()).unwrap();
-			let center = (rgba.stride() * source.height as usize / 2) + source.width as usize / 2 * 4;
-			for (channel, expected) in red.iter().enumerate() {
-				let actual = rgba.data()[center + channel];
-				assert!(
-					actual.abs_diff(*expected) <= 8,
-					"{source} {color:?} channel {channel}: {actual}, expected {expected}"
-				);
-			}
-
-			let scaled = picture.resize(rung, &crate::resize::Config::default()).unwrap();
-			assert_eq!(scaled.surface.color(), Some(color), "{rung} rung label");
-
-			// Left to the rung's size guess, the encoder refuses rather than mislabel.
-			let mut guessed = Encoder::new(&Config {
-				backend: Backend::Software,
-				..Config::new(rung.width, rung.height, rate)
-			})
-			.unwrap();
-			assert!(matches!(
-				guessed.encode_all(&scaled),
-				Err(Error::ColorMismatch { frame, .. }) if frame == color
-			));
-
-			// Opened from the frame's label, the rung signals the source's space.
-			let mut encoder = Encoder::new(&Config {
-				backend: Backend::Software,
-				color: scaled.surface.color(),
-				..Config::new(rung.width, rung.height, rate)
-			})
-			.unwrap();
-			encoder.cut().unwrap();
-			let encoded = encoder.encode_all(&scaled).unwrap();
-			assert_eq!(
-				declared_color(&encoded[0].payload),
-				Some(described()),
-				"{rung} rung SPS"
-			);
-		}
-	}
-
-	#[cfg(all(target_os = "windows", feature = "capture", feature = "openh264"))]
-	#[test]
-	#[ignore = "requires Windows WGC video processing and a Media Foundation hardware H.264 encoder"]
-	fn wgc_nv12_encodes_with_matching_color_on_gpu_and_software() {
-		use crate::frame::d3d11;
-
-		let device = d3d11::create_device(None).expect("D3D11 hardware device");
-		for (size, color) in [
-			(Size::new(640, 480), crate::Color::BT601),
-			(Size::new(1280, 720), crate::Color::BT709),
-		] {
-			let pixels = [0, 0, 255, 255].repeat(size.pixels() as usize);
-			let source = d3d11::upload_bgra(&device, size, &pixels);
-			for backend in ["mediafoundation", "openh264"] {
-				let texture = d3d11::Texture::capture(&device, &source, size, None).expect("BGRA to NV12");
-				let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::Texture(texture));
-				let config = Config {
-					backend: Backend::Named(backend.into()),
-					color: frame.surface.color(),
-					..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
-				};
-				let mut encoder = Encoder::new(&config).expect("requested encoder must be available");
-				assert_eq!(encoder.name(), backend);
-				let mut encoded = encoder.encode_all(&frame).expect("encode WGC texture");
-				encoded.extend(encoder.flush_all().unwrap());
-				assert!(!encoded.is_empty(), "{backend} must produce a frame");
-				// Without a description the decoder would infer the same space from the
-				// size, so the decoded label proves nothing unless the SPS names one.
-				assert!(
-					encoded
-						.iter()
-						.any(|unit| super::backend::test_util::declared_color(&unit.payload).is_some()),
-					"{backend} {size}: the SPS must describe its color"
-				);
-
-				// Decode rather than compare SPS code points: Media Foundation names
-				// BT.601 with one enum, which a driver may write as matrix 5 or 6
-				// (the same matrix), so only the space a decoder reads is portable.
-				let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-					in_band: true,
-					profile: 0x42,
-					constraints: 0xc0,
-					level: 0x1f,
-				});
-				let mut decode = crate::decode::Config::new();
-				decode.backend = crate::decode::Backend::Software;
-				let mut decoder = crate::decode::Decoder::new(&catalog, &decode).unwrap();
-				let mut decoded = Vec::new();
-				for unit in &encoded {
-					decoded.extend(
-						decoder
-							.decode_all(&unit.payload, unit.timestamp, unit.keyframe)
-							.unwrap(),
-					);
-				}
-				decoded.extend(decoder.flush_all().unwrap());
-				let picture = decoded.first().expect("a decoded picture");
-				assert_eq!(picture.surface.color(), Some(color), "{backend} {size} decoded label");
-				let rgba = picture.surface.to_rgba(&crate::convert::Config::default()).unwrap();
-				let center = (rgba.stride() * size.height as usize / 2) + size.width as usize / 2 * 4;
-				for (channel, expected) in [255u8, 0, 0].iter().enumerate() {
-					let actual = rgba.data()[center + channel];
-					assert!(
-						actual.abs_diff(*expected) <= 8,
-						"{backend} {size} channel {channel}: {actual}, expected {expected}"
-					);
-				}
-			}
-		}
-	}
-}
+mod tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod external_tests {

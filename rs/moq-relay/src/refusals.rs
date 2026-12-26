@@ -7,14 +7,18 @@ use moq_net::{
 	stats::{Registry, Tier},
 };
 
-/// LAN membership puts the proof in the path itself, even on failed admission.
-pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
-	let path = if crate::cluster::Cluster::is_lan_path(&request.path) {
+/// The dialed path without its credential: LAN membership puts the proof in the path
+/// itself, even on failed admission.
+pub(crate) fn dialed(request: &moq_auth::Request) -> &str {
+	if crate::cluster::Cluster::is_lan_path(&request.path) {
 		"/.cluster"
 	} else {
 		&request.path
-	};
-	moq_net::stats::Endpoint::new(path, request.transport.as_str())
+	}
+}
+
+pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
+	moq_net::stats::Endpoint::new(dialed(request), request.transport.as_str())
 }
 
 impl From<&auth::Error> for RefusalKind {
@@ -24,6 +28,7 @@ impl From<&auth::Error> for RefusalKind {
 			auth::Error::Refused(refusal) => match refusal.reason {
 				moq_auth::refusal::Reason::Forbidden => RefusalKind::Forbidden,
 				moq_auth::refusal::Reason::Expired => RefusalKind::Expired,
+				moq_auth::refusal::Reason::Limit => RefusalKind::Limit,
 				_ => RefusalKind::Refused,
 			},
 			auth::Error::Unavailable(_) => RefusalKind::Unavailable,
@@ -107,6 +112,7 @@ mod tests {
 			moq_auth::refusal::Reason::Refused,
 			moq_auth::refusal::Reason::Forbidden,
 			moq_auth::refusal::Reason::Expired,
+			moq_auth::refusal::Reason::Limit,
 		] {
 			for root in [None, Some("tenant/a"), Some("tenant/b")] {
 				for tier in [None, Some("edge")] {
@@ -132,10 +138,12 @@ mod tests {
 			assert_eq!(presence.sessions_refused.refused, 2);
 			assert_eq!(presence.sessions_refused.forbidden, 2);
 			assert_eq!(presence.sessions_refused.expired, 2);
+			assert_eq!(presence.sessions_refused.limit, 2);
 		}
 		registry.report(&mut report, moq_net::clock::Instant::now());
 		assert!(report.sessions.is_empty());
 		assert_eq!(refusals.count(RefusalKind::Expired), 12);
+		assert_eq!(refusals.count(RefusalKind::Limit), 12);
 	}
 
 	/// Nothing prunes a private registry, so it keeps one entry whatever names

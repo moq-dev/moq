@@ -82,10 +82,10 @@ async function measure(t: Arrival[], budget: (target: Duration) => Duration): Pr
 	const installed = clock.install();
 	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	// One budget for both, as the decoder keeps: the container skips at the max delay its live join
-	// asks. The join is at the live edge, so it places on the first group written.
+	// asks.
 	const delay = new Signal<Container.Delay>({ max: budget(Duration.ZERO) });
 	const joining = (max: Duration): Track.Subscription => ({
-		ranges: [{ start: { live: { min: Duration.ZERO, max } } }],
+		ranges: [{ start: { live: { min: null, max } } }],
 	});
 	const subscriber = track.subscribe(joining(budget(Duration.ZERO)));
 	const consumer = new Container.Consumer(subscriber, {

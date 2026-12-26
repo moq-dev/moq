@@ -1,4 +1,6 @@
-// RFC 7396 JSON Merge Patch: generate a patch between two values, and apply one.
+// RFC 7396 JSON Merge Patch: generate a patch between two values. `merge.ts` applies one.
+
+import { isObject, type Obj, set } from "./object.ts";
 
 /** The result of diffing two values. */
 export interface Diff {
@@ -13,21 +15,6 @@ export interface Diff {
 	 * snapshot.
 	 */
 	forcedSnapshot: boolean;
-}
-
-type Obj = Record<string, unknown>;
-
-function isObject(value: unknown): value is Obj {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-// Assignment to __proto__ invokes an inherited setter; JSON requires an own data field.
-function set(object: Obj, key: string, value: unknown): void {
-	if (key === "__proto__") {
-		Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true });
-	} else {
-		object[key] = value;
-	}
 }
 
 /**
@@ -80,26 +67,6 @@ function diffObjects(oldObj: Obj, newObj: Obj, patch: Obj, forced: { value: bool
 // replaces an array wholesale.
 function hasNullMember(value: unknown): boolean {
 	return isObject(value) && Object.values(value).some((v) => v === null || hasNullMember(v));
-}
-
-/**
- * Apply an RFC 7396 merge patch to a target value, returning the result.
- *
- * Objects merge recursively; a null patch value deletes that key; any other patch value
- * (scalar or array) replaces the target wholesale.
- */
-export function merge(target: unknown, patch: unknown): unknown {
-	if (!isObject(patch)) return patch;
-
-	const base: Obj = isObject(target) ? { ...target } : {};
-	for (const [key, value] of Object.entries(patch)) {
-		if (value === null) {
-			delete base[key];
-		} else {
-			set(base, key, merge(Object.hasOwn(base, key) ? base[key] : undefined, value));
-		}
-	}
-	return base;
 }
 
 /** Structural equality for JSON values. */

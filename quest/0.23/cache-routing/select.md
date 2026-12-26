@@ -488,10 +488,10 @@ models verification on demand. Measure that combination before porting it.
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
   - Replace `rs/kixel-net/verify/warm/` (`WarmSettle.tla`) and
-    `.agents/skills/verify-warm/` with a pure `kla` liveness proof
-    (`kla::live` checking `PullsQuiet` / `EventuallyFed` over bounded
+    `.agents/skills/verify-warm/` with a pure `klaw` liveness proof
+    (`klaw::live` checking `PullsQuiet` / `EventuallyFed` over bounded
     topologies including `Drones`, `Flap`, and `Mesh503`, plus negative
-    witnesses matching the rejected `Pick` and `Orderless` rules). `kla`
+    witnesses matching the rejected `Pick` and `Orderless` rules). `klaw`
     replaced the planned `kio::model` liveness checker (decided 2026-12-01,
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
@@ -618,7 +618,7 @@ here, rather than as a separate quest):
 Public API: report any relay configuration added, such as a warm cost per
 link. Wire, originally targeting the first wip version after lite-07 as decided
 2026-11-20, and retargeted 2026-12-06 (maintainer, `/quest-plan` on
-[kixel-net](/quest/0.23/kixel-net/moq-service.md)) to `kixel-00-wip` since
+kixel-net) to `kixel-00-wip` since
 `moq-lite-08-wip` strips relay routing:
 an opt-in multicast-demand advert on Kixel's Route Stream carrying an Instance's
 offer, path, mark, and rank, and its withdrawal, in order with the route messages
@@ -636,11 +636,8 @@ Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build 
 
 - kixel-ai/kixel.ai: the deployment routes by latency link costs instead of hop count. Check: the deployed relay config prices links by measured latency.
 
-## Required
-
-- [MoQ service](/quest/0.23/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
-
 ## Related
 
+- [moq-dev/moq#13471](https://github.com/moq-dev/moq/pull/13471) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Routing invariants](https://github.com/moq-dev/moq/issues/12045) - sibling `kla` verification issue; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Routing invariants](https://github.com/moq-dev/moq/issues/12045) - sibling `klaw` verification issue; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

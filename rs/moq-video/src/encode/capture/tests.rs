@@ -1,12 +1,54 @@
 #![cfg_attr(
 	not(feature = "openh264"),
-	allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+	expect(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
 )]
 
 use moq_mux::catalog::Stream as _;
 
 use super::*;
 use crate::encode::Config;
+
+fn publication() -> (moq_net::broadcast::Producer, moq_mux::catalog::Producer) {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	(broadcast, catalog)
+}
+
+fn fps(numerator: u32, denominator: u32) -> crate::FrameRate {
+	crate::FrameRate::new(numerator, denominator).unwrap()
+}
+
+/// The size and rate of the synthetic cameras.
+fn small() -> Config {
+	Config::new(320, 240, fps(30, 1))
+}
+
+/// Capture through the vendored encoder.
+fn software() -> Capture {
+	Capture {
+		backend: encoder::Backend::Software,
+		..Capture::default()
+	}
+}
+
+/// A live subscription with room to replay `max` of what the track holds, oldest first if `ordered`.
+fn behind(max: std::time::Duration, ordered: bool) -> moq_net::track::Subscription {
+	let live = moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: None,
+		max: Some(max),
+	});
+	let range = match ordered {
+		true => live.with_order(moq_net::track::Order::Ascending),
+		false => live,
+	};
+	moq_net::track::Subscription::default().with_ranges([range])
+}
+
+async fn until(done: impl Fn() -> bool) {
+	while !done() {
+		tokio::task::yield_now().await;
+	}
+}
 
 /// A producer for `config` on `track`, publishing the rendition the software encoder probes,
 /// with no encoder open until the capture opens one.
@@ -22,46 +64,12 @@ async fn producer(
 	Producer::with_track(track, catalog, config, rendition, bandwidth, None).unwrap()
 }
 
-/// A rendition takes a fraction strictly between nothing and the whole picture, under a name
-/// that is one track segment.
-#[test]
-fn a_rendition_refuses_what_it_cannot_publish() {
-	for (name, scale) in [
-		("sd", 0.0),
-		("sd", 1.0),
-		("sd", -0.5),
-		("sd", f64::NAN),
-		("", 0.5),
-		("a/b", 0.5),
-	] {
-		assert!(Rendition::new(name, scale).is_err(), "{name:?} at {scale}");
-	}
-	let parsed: Rendition = "sd=0.25".parse().unwrap();
-	assert_eq!(parsed, Rendition::new("sd", 0.25).unwrap());
-	assert_eq!(parsed.track(), "video/sd");
-	for arg in ["sd", "sd=", "sd=quarter", "=0.25", "sd=2"] {
-		assert!(arg.parse::<Rendition>().is_err(), "{arg}");
-	}
-}
-
-/// A scale is a fraction of the pixels, so each side takes its square root, rounded down to
-/// even, and a source too small to scale is refused rather than encoded at nothing.
-#[test]
-fn a_rendition_scales_its_pixels() {
-	let quarter = Rendition::new("sd", 0.25).unwrap();
-	assert_eq!(quarter.size(Size::new(1920, 1080)).unwrap(), Size::new(960, 540));
-	assert_eq!(quarter.size(Size::new(1279, 721)).unwrap(), Size::new(638, 360));
-	let half = Rendition::new("hd", 0.5).unwrap();
-	assert_eq!(half.size(Size::new(1920, 1080)).unwrap(), Size::new(1356, 762));
-	assert!(Rendition::new("tiny", 0.01).unwrap().size(Size::new(10, 10)).is_err());
-}
-
 /// The ladder's encoders run smallest first with the captured size last, each scaled one at
 /// its own default bitrate in the source's color space, and a captured ceiling that a scaled
 /// one reaches is refused.
 #[test]
 fn the_ladder_derives_each_rung() {
-	let framerate = crate::FrameRate::new(30, 1).unwrap();
+	let framerate = fps(30, 1);
 	let source = Size::new(1920, 1080);
 	let mut options = Capture {
 		bitrate: Some(moq_net::bandwidth::Rate::from_mbps(5)),
@@ -87,8 +95,7 @@ fn the_ladder_derives_each_rung() {
 /// Two renditions under one name would publish one track twice.
 #[tokio::test(start_paused = true)]
 async fn a_repeated_rendition_name_is_refused() {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let (broadcast, catalog) = publication();
 	let options = Capture {
 		renditions: vec![Rendition::new("sd", 0.25).unwrap(), Rendition::new("sd", 0.5).unwrap()],
 		..Capture::default()
@@ -96,17 +103,28 @@ async fn a_repeated_rendition_name_is_refused() {
 	assert!(publish_capture(broadcast, catalog, options).is_err());
 }
 
+/// Frames without the cursor and no word of it would lose the pointer silently.
+#[tokio::test(start_paused = true)]
+async fn a_separate_cursor_is_refused() {
+	let (broadcast, catalog) = publication();
+	let mut options = Capture::default();
+	options.capture.cursor = capture::Cursor::Separate;
+	let Err(error) = publish_capture(broadcast, catalog, options) else {
+		panic!("published without the cursor");
+	};
+	assert!(matches!(error, Error::UnsupportedConfig(_)), "{error}");
+}
+
 /// The ladder registers in order: each scaled track at `video/<name>`, smallest first and
 /// funded first, then the captured one.
 #[tokio::test(start_paused = true)]
 async fn the_ladder_registers_smallest_first() {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let (broadcast, catalog) = publication();
 	let mut options = Capture {
 		renditions: vec![Rendition::new("sd", 0.25).unwrap(), Rendition::new("ld", 0.1).unwrap()],
 		..Capture::default()
 	};
-	options.renditions.sort_by(|a, b| a.scale.total_cmp(&b.scale));
+	options.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
 	let tracks = capture_tracks(broadcast, &catalog, &options).unwrap();
 	let names: Vec<_> = tracks.iter().map(|track| track.name().to_string()).collect();
 	assert_eq!(&names[..2], ["video/ld", "video/sd"]);
@@ -134,6 +152,7 @@ mod clock {
 	use kio::clock::Wall;
 	use std::time::Duration;
 
+	use hang::catalog::Reference;
 	use kio::clock::{Instant, Manual};
 
 	use super::*;
@@ -197,7 +216,7 @@ mod clock {
 				)
 				.unwrap();
 
-			let mut probe = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+			let mut probe = small();
 			probe.backend = encoder::Backend::Software;
 			let mut producer =
 				super::producer(track, &catalog, probe, moq_net::bandwidth::Allocator::unlimited()).await;
@@ -214,8 +233,9 @@ mod clock {
 					..Capture::default()
 				};
 				let state = starting();
+				let finish = moq_mux::Stop::default();
 				tokio::select! {
-					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state) => res?,
+					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state, None, &finish) => res?,
 					_ = stopped => {}
 				}
 				producer.finish().await.map(drop)
@@ -239,18 +259,12 @@ mod clock {
 			let snapshot = self.catalog.snapshot();
 			let (name, rendition) = snapshot.video.renditions.iter().next().expect("the probed rendition");
 			let container = moq_mux::catalog::hang::Wire::try_from(rendition).unwrap();
+			let track_name = rendition.track(name);
 			let track = self
 				.consumer
-				.track(name)
+				.track(track_name)
 				.unwrap()
-				.subscribe(
-					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-						moq_net::track::Start::Live {
-							min: Some(RETAIN),
-							max: Some(RETAIN),
-						},
-					)]),
-				)
+				.subscribe(behind(RETAIN, false))
 				.await
 				.unwrap();
 			moq_mux::container::Consumer::new(track, container)
@@ -263,16 +277,14 @@ mod clock {
 
 		/// Plug in a camera that reports its turn, as an iPhone's does, for the loop to open next.
 		fn camera_turning(&self) -> Synthetic {
-			let (camera, stream) =
-				Synthetic::open_turning(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap());
+			let (camera, stream) = Synthetic::open_turning(Size::new(320, 240), fps(30, 1));
 			self.opens.send(stream).unwrap();
 			camera
 		}
 
 		/// Plug in a camera of another mode for the loop to open next.
 		fn camera_sized(&self, width: u32, height: u32) -> Synthetic {
-			let (camera, stream) =
-				Synthetic::open(crate::Size::new(width, height), crate::FrameRate::new(30, 1).unwrap());
+			let (camera, stream) = Synthetic::open(Size::new(width, height), fps(30, 1));
 			self.opens.send(stream).unwrap();
 			camera
 		}
@@ -336,152 +348,190 @@ mod clock {
 		}
 	}
 
-	/// Each frame maps onto the broadcast clock as it reads then, so a stream follows the clock's
-	/// slew toward a stepped wall clock rather than the offset it had when the camera opened.
-	#[tokio::test]
-	async fn frames_follow_the_broadcast_clocks_slew() {
+	/// Run `test` against a capture loop on a broadcast that began `behind` ago, then end it cleanly.
+	async fn on_clock(behind: Duration, test: impl AsyncFnOnce(&mut Fixture)) {
 		tokio::task::LocalSet::new()
 			.run_until(async {
-				let fixture = Fixture::start(Duration::from_secs(5), Manual::WALL_START).await;
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
-				camera.push_at(surface(), Instant::now());
-				let first = read(&mut track).await;
-
-				// Ten seconds of wall step, slewed at 500 ppm: 50 ms over the next 100 s.
-				fixture.time.step_wall(fixture.time.wall() + Duration::from_secs(10));
-				fixture.time.advance(Duration::from_secs(100)).unwrap();
-				camera.push_at(surface(), Instant::now());
-				let published = read(&mut track).await;
-
-				assert!(
-					(published - first).abs_diff(100_050_000) <= ROUNDING,
-					"{}us apart",
-					published - first
-				);
+				let mut fixture = Fixture::start(behind, Manual::WALL_START).await;
+				test(&mut fixture).await;
 				fixture.finish().await;
 			})
 			.await
 	}
 
 	/// A camera whose first frame arrives long after the broadcast began stamps it at its
-	/// acquisition: not zero, and not the later instant the loop dequeued it.
+	/// acquisition: not zero, and not the later instant the loop dequeued it. A wall step then
+	/// leaves the mapping the catalog advertises pinned: timestamps follow the monotonic epoch.
 	#[tokio::test]
-	async fn a_late_first_frame_publishes_its_acquisition() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let fixture = Fixture::start(Duration::from_secs(5), Manual::WALL_START).await;
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
+	async fn a_frame_publishes_its_acquisition() {
+		on_clock(Duration::from_secs(5), async |fixture| {
+			let advertised = fixture.catalog.snapshot().sync.clock;
+			assert_eq!(advertised, fixture.clock.wall());
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera();
+			let captured = Instant::now();
+			// Delivered well after acquisition: dequeue time must not leak into the timestamp.
+			fixture.time.advance(Duration::from_millis(50)).unwrap();
+			camera.push_at(surface(), captured);
+			let published = read(&mut track).await;
+			fixture.assert_acquired(published, captured);
 
-				let captured = Instant::now();
-				// Delivered well after acquisition: dequeue time must not leak into the timestamp.
-				fixture.time.advance(Duration::from_millis(50)).unwrap();
-				camera.push_at(surface(), captured);
-				let published = read(&mut track).await;
-
-				assert!(published >= 4_000_000, "{published}us restarted the broadcast at zero");
-				fixture.assert_acquired(published, captured);
-				fixture.finish().await;
-			})
-			.await
+			fixture.time.step_wall(fixture.time.wall() + Duration::from_secs(3600));
+			let captured = Instant::now();
+			camera.push_at(surface(), captured);
+			let published = read(&mut track).await;
+			fixture.assert_acquired(published, captured);
+			let mapped = advertised.unwrap().wall_clock(us(published)).unwrap();
+			assert_eq!(mapped, Manual::WALL_START + Duration::from_micros(published));
+			assert_eq!(fixture.clock.wall(), advertised);
+			assert_eq!(fixture.catalog.snapshot().sync.clock, advertised);
+		})
+		.await;
 	}
 
-	/// The catalog's stats carry the encoder's target and every frame the camera replaced
-	/// before the loop read it, once the loop has read its first.
-	#[tokio::test]
-	async fn stats_report_the_target_and_skipped_frames() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
-
-				// Replaced before the first read, while the encoder was still opening: not a skip.
-				camera.push_at(surface(), Instant::now());
-				camera.push_at(surface(), Instant::now());
-				read(&mut track).await;
-				// Back to back once encoding, so the loop only ever sees the second.
-				camera.push_at(surface(), Instant::now());
-				camera.push_at(surface(), Instant::now());
-				read(&mut track).await;
-
-				let stats = fixture.catalog.stats().remove("video").expect("the video rendition");
-				assert_eq!(stats.skipped, 1);
-				let ceiling = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap()).resolved_bitrate();
-				assert_eq!(stats.bitrate, Some(ceiling.as_bps()));
-				fixture.finish().await;
-			})
-			.await
-	}
-
-	/// Frames the camera replaced after the last read still count when the last viewer
+	/// The catalog's stats carry the encoder's target and every frame the camera replaced before
+	/// the loop read it, once the loop has read its first, including those left when the last viewer
 	/// leaves before another read.
 	#[tokio::test]
-	async fn stats_report_skips_left_when_the_viewer_leaves() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
+	async fn stats_report_the_target_and_skipped_frames() {
+		on_clock(Duration::from_secs(1), async |fixture| {
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera();
+			let burst = || (0..2).for_each(|_| camera.push_at(surface(), Instant::now()));
+			let stats = || fixture.catalog.stats().remove("video").expect("the video rendition");
+
+			// Replaced before the first read, while the encoder was still opening: not a skip.
+			burst();
+			read(&mut track).await;
+			// Back to back once encoding, so the loop only ever sees the second.
+			burst();
+			read(&mut track).await;
+			assert_eq!(stats().skipped, 1);
+			assert_eq!(stats().bitrate, Some(small().resolved_bitrate().as_bps()));
+
+			// The viewer leaves, then the camera replaces a frame before the loop runs again.
+			drop(track);
+			burst();
+			until(|| camera.released()).await;
+			assert_eq!(stats().skipped, 2);
+		})
+		.await;
+	}
+
+	/// A phone that turns writes the turn to the catalog before the frame that first shows it, and
+	/// an upright phone leaves it out, as browser capture does. The turn leaves with the capture, so
+	/// a screen share published next on the same catalog does not play sideways, unless the
+	/// application wrote its own since. A camera that reports no turn, as every one off iOS does,
+	/// leaves the rotation to the application throughout.
+	#[test]
+	fn a_capture_owns_the_rotation_only_while_its_camera_turns() {
+		for (before, turns, edited, after) in [
+			(None, &[90.0, 270.0, 0.0][..], None, None),
+			(Some(270.0), &[90.0], None, Some(270.0)),
+			(Some(270.0), &[90.0], Some(180.0), Some(180.0)),
+			(Some(180.0), &[], None, Some(180.0)),
+		] {
+			// Each case installs its own clock, which a runtime takes once.
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap();
+			let left = tokio::task::LocalSet::new().block_on(&runtime, async {
+				let mut fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
+				let rotate = |fixture: &mut Fixture, to| {
+					let mut set = fixture.catalog.modify(None).unwrap();
+					set.video.rotation = to;
+					set.commit().unwrap();
+				};
+				rotate(&mut fixture, before);
 				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
-				camera.push_at(surface(), Instant::now());
-				read(&mut track).await;
-
-				// The viewer leaves, then the camera replaces a frame before the loop runs again.
-				drop(track);
-				camera.push_at(surface(), Instant::now());
-				camera.push_at(surface(), Instant::now());
-				while !camera.released() {
-					tokio::task::yield_now().await;
+				let camera = match turns {
+					[] => fixture.camera(),
+					_ => fixture.camera_turning(),
+				};
+				for turn in turns {
+					camera.turn(*turn);
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					let shown = (*turn != 0.0).then_some(*turn);
+					assert_eq!(fixture.catalog.snapshot().video.rotation, shown);
 				}
+				if turns.is_empty() {
+					camera.push_at(surface(), Instant::now());
+					read(&mut track).await;
+					assert_eq!(fixture.catalog.snapshot().video.rotation, before);
+				}
+				if edited.is_some() {
+					rotate(&mut fixture, edited);
+				}
+				fixture.finish().await.0.snapshot().video.rotation
+			});
+			assert_eq!(left, after, "{before:?} {turns:?} {edited:?}");
+		}
+	}
 
-				let stats = fixture.catalog.stats().remove("video").expect("the video rendition");
-				assert_eq!(stats.skipped, 1);
-				fixture.finish().await;
-			})
-			.await
+	/// Each frame maps onto the broadcast clock as it reads then, so a stream follows the clock's
+	/// slew toward a stepped wall clock rather than the offset it had when the camera opened.
+	#[tokio::test]
+	async fn frames_follow_the_broadcast_clocks_slew() {
+		on_clock(Duration::from_secs(5), async |fixture| {
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera();
+			camera.push_at(surface(), Instant::now());
+			let first = read(&mut track).await;
+
+			// Ten seconds of wall step, slewed at 500 ppm: 50 ms over the next 100 s.
+			fixture.time.step_wall(fixture.time.wall() + Duration::from_secs(10));
+			fixture.time.advance(Duration::from_secs(100)).unwrap();
+			camera.push_at(surface(), Instant::now());
+			let published = read(&mut track).await;
+
+			assert!(
+				(published - first).abs_diff(100_050_000) <= ROUNDING,
+				"{}us apart",
+				published - first
+			);
+		})
+		.await;
 	}
 
 	/// A device clock that restarts at zero, mid-stream or across a reopen, continues the
 	/// broadcast forward with the device's spacing instead of rewinding it.
 	#[tokio::test]
 	async fn a_device_clock_restart_continues_forward() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
+		on_clock(Duration::from_secs(1), async |fixture| {
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera();
 
-				// The device numbers from zero, and the clock keeps pace with it.
-				camera.push_native(surface(), us(0));
-				let first = read(&mut track).await;
-				fixture.time.advance(Duration::from_millis(40)).unwrap();
-				camera.push_native(surface(), us(40_000));
-				let second = read(&mut track).await;
-				assert_eq!(second - first, 40_000, "the device's spacing survives");
+			// The device numbers from zero, and the clock keeps pace with it.
+			camera.push_native(surface(), us(0));
+			let first = read(&mut track).await;
+			fixture.time.advance(Duration::from_millis(40)).unwrap();
+			camera.push_native(surface(), us(40_000));
+			let second = read(&mut track).await;
+			assert_eq!(second - first, 40_000, "the device's spacing survives");
 
-				// The device restarts its clock without the stream ending, re-anchoring just past
-				// the last timestamp and so ahead of the clock.
-				camera.push_native(surface(), us(0));
-				let restarted = read(&mut track).await;
-				assert!(restarted >= second, "{restarted}us rewound behind {second}us");
-				fixture.time.advance(Duration::from_millis(40)).unwrap();
-				camera.push_native(surface(), us(40_000));
-				let resumed = read(&mut track).await;
-				assert_eq!(resumed - restarted, 40_000, "the device's spacing resumes");
+			// The device restarts its clock without the stream ending, re-anchoring just past
+			// the last timestamp and so ahead of the clock.
+			camera.push_native(surface(), us(0));
+			let restarted = read(&mut track).await;
+			assert!(restarted >= second, "{restarted}us rewound behind {second}us");
+			fixture.time.advance(Duration::from_millis(40)).unwrap();
+			camera.push_native(surface(), us(40_000));
+			let resumed = read(&mut track).await;
+			assert_eq!(resumed - restarted, 40_000, "the device's spacing resumes");
 
-				// The device goes away and comes back numbering from zero again.
-				camera.close();
-				let camera = fixture.camera();
-				camera.push_native(surface(), us(0));
-				let reopened = read(&mut track).await;
-				// With the clock still pinned, the previous frame occupies its tick,
-				// the discontinuity takes the next, and the keyframe follows it.
-				assert_eq!(resumed, fixture.at(Instant::now()) + 1);
-				assert_eq!(reopened, resumed + 2);
-				fixture.finish().await;
-			})
-			.await
+			// The device goes away and comes back numbering from zero again.
+			camera.close();
+			let camera = fixture.camera();
+			camera.push_native(surface(), us(0));
+			let reopened = read(&mut track).await;
+			// With the clock still pinned, the previous frame occupies its tick,
+			// the discontinuity takes the next, and the keyframe follows it.
+			assert_eq!(resumed, fixture.at(Instant::now()) + 1);
+			assert_eq!(reopened, resumed + 2);
+		})
+		.await;
 	}
 
 	/// Releasing the camera while nobody watches keeps the broadcast clock running: the
@@ -501,9 +551,7 @@ mod clock {
 				fixture.assert_acquired(before, captured);
 				drop(track);
 				// The loop releases the camera before the idle gap starts.
-				while !camera.released() {
-					tokio::task::yield_now().await;
-				}
+				until(|| camera.released()).await;
 				drop(camera);
 
 				fixture.time.advance(idle).unwrap();
@@ -570,179 +618,55 @@ mod clock {
 	/// there reopens the camera on it.
 	#[tokio::test]
 	async fn a_reopen_onto_a_new_level_follows_the_new_track() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
-				let probed = fixture
-					.catalog
-					.snapshot()
-					.video
-					.renditions
-					.keys()
-					.next()
-					.unwrap()
-					.clone();
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
-				camera.push_native(surface(), us(0));
-				read(&mut track).await;
+		on_clock(Duration::from_secs(1), async |fixture| {
+			let probed = fixture
+				.catalog
+				.snapshot()
+				.video
+				.renditions
+				.keys()
+				.next()
+				.unwrap()
+				.clone();
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera();
+			camera.push_native(surface(), us(0));
+			read(&mut track).await;
 
-				// The device goes away and comes back in a mode four times the size.
-				camera.close();
-				// Reopening takes the device a while, so its first frame is newer than the last.
-				fixture.time.advance(Duration::from_millis(40)).unwrap();
-				let camera = fixture.camera_sized(640, 480);
-				camera.push_native(surface_sized(640, 480), us(40_000));
-				// The probed track ends without the reopened camera's frames.
-				while let Some(read) = track.read().await.unwrap() {
-					assert!(
-						!matches!(read, moq_mux::container::Read::Frame { .. }),
-						"the reopened camera publishes on the probed track"
-					);
-				}
+			// The device goes away and comes back in a mode four times the size.
+			camera.close();
+			// Reopening takes the device a while, so its first frame is newer than the last.
+			fixture.time.advance(Duration::from_millis(40)).unwrap();
+			let camera = fixture.camera_sized(640, 480);
+			camera.push_native(surface_sized(640, 480), us(40_000));
+			// The probed track ends without the reopened camera's frames.
+			while let Some(read) = track.read().await.unwrap() {
+				assert!(
+					!matches!(read, moq_mux::container::Read::Frame { .. }),
+					"the reopened camera publishes on the probed track"
+				);
+			}
 
-				let mut moved = fixture.subscribe().await;
-				let name = fixture
-					.catalog
-					.snapshot()
-					.video
-					.renditions
-					.keys()
-					.next()
-					.unwrap()
-					.clone();
-				assert_eq!(name, format!("{probed}/1"));
-				// Another reopen, another while.
-				fixture.time.advance(Duration::from_millis(40)).unwrap();
-				let camera = fixture.camera_sized(640, 480);
-				camera.push_native(surface_sized(640, 480), us(80_000));
-				let first = read(&mut moved).await;
-				let second = read_new(&mut moved, &[first]).await;
-				assert!(second > first, "the new track carries the reopened camera");
-				fixture.finish().await;
-			})
-			.await
-	}
-
-	/// A phone that turns writes the turn to the catalog before the frame that first shows it,
-	/// and an upright phone leaves it out, as browser capture does.
-	#[tokio::test]
-	async fn a_turning_camera_writes_its_rotation_to_the_catalog() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera_turning();
-				assert_eq!(fixture.catalog.snapshot().video.rotation, None);
-
-				camera.turn(90.0);
-				camera.push_at(surface(), Instant::now());
-				read(&mut track).await;
-				assert_eq!(fixture.catalog.snapshot().video.rotation, Some(90.0));
-
-				camera.turn(270.0);
-				camera.push_at(surface(), Instant::now());
-				read(&mut track).await;
-				assert_eq!(fixture.catalog.snapshot().video.rotation, Some(270.0));
-
-				camera.turn(0.0);
-				camera.push_at(surface(), Instant::now());
-				read(&mut track).await;
-				assert_eq!(fixture.catalog.snapshot().video.rotation, None);
-				fixture.finish().await;
-			})
-			.await
-	}
-
-	/// Turn a camera to 90 over a catalog rotated 270, let the application write `edited`
-	/// over it if any, end the capture, and return the rotation left behind.
-	async fn rotation_after_capture(edited: Option<f64>) -> Option<f64> {
-		let mut fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
-		let mut set = fixture.catalog.modify(None).unwrap();
-		set.video.rotation = Some(270.0);
-		set.commit().unwrap();
-
-		let mut track = fixture.subscribe().await;
-		let camera = fixture.camera_turning();
-		camera.turn(90.0);
-		camera.push_at(surface(), Instant::now());
-		read(&mut track).await;
-		assert_eq!(fixture.catalog.snapshot().video.rotation, Some(90.0));
-		if let Some(edited) = edited {
-			let mut set = fixture.catalog.modify(None).unwrap();
-			set.video.rotation = Some(edited);
-			set.commit().unwrap();
-		}
-		let (catalog, _) = fixture.finish().await;
-		catalog.snapshot().video.rotation
-	}
-
-	/// A turn a capture wrote leaves with it, so a screen share published next on the same
-	/// catalog does not play sideways.
-	#[tokio::test]
-	async fn an_ended_capture_restores_the_rotation_it_replaced() {
-		let left = tokio::task::LocalSet::new()
-			.run_until(rotation_after_capture(None))
-			.await;
-		assert_eq!(left, Some(270.0));
-	}
-
-	/// A rotation the application wrote after the capture's stays when the capture ends.
-	#[tokio::test]
-	async fn an_ended_capture_keeps_a_later_rotation() {
-		let left = tokio::task::LocalSet::new()
-			.run_until(rotation_after_capture(Some(180.0)))
-			.await;
-		assert_eq!(left, Some(180.0));
-	}
-
-	/// A camera that reports no turn, as every one off iOS does, leaves the catalog's rotation
-	/// to the application.
-	#[tokio::test]
-	async fn a_camera_without_a_turn_leaves_the_rotation_alone() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let mut fixture = Fixture::start(Duration::from_secs(1), Manual::WALL_START).await;
-				let mut set = fixture.catalog.modify(None).unwrap();
-				set.video.rotation = Some(180.0);
-				set.commit().unwrap();
-
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
-				camera.push_at(surface(), Instant::now());
-				read(&mut track).await;
-				assert_eq!(fixture.catalog.snapshot().video.rotation, Some(180.0));
-				fixture.finish().await;
-			})
-			.await
-	}
-
-	/// A wall step leaves the advertised mapping pinned.
-	#[tokio::test]
-	async fn a_wall_step_preserves_the_advertised_mapping() {
-		tokio::task::LocalSet::new()
-			.run_until(async {
-				let wall = Manual::WALL_START;
-				let fixture = Fixture::start(Duration::from_secs(1), wall).await;
-				let advertised = fixture.catalog.snapshot().sync.clock;
-				assert_eq!(advertised, fixture.clock.wall());
-				fixture.time.step_wall(fixture.time.wall() + Duration::from_secs(3600));
-
-				let mut track = fixture.subscribe().await;
-				let camera = fixture.camera();
-				let captured = Instant::now();
-				camera.push_at(surface(), captured);
-				let published = read(&mut track).await;
-
-				// Timestamps follow the monotonic epoch and map to walls under the pinned mapping.
-				fixture.assert_acquired(published, captured);
-				let mapped = advertised.unwrap().wall_clock(us(published)).unwrap();
-				assert_eq!(mapped, wall + Duration::from_micros(published));
-				assert_eq!(fixture.clock.wall(), advertised);
-				assert_eq!(fixture.catalog.snapshot().sync.clock, advertised);
-				fixture.finish().await;
-			})
-			.await
+			let mut moved = fixture.subscribe().await;
+			let name = fixture
+				.catalog
+				.snapshot()
+				.video
+				.renditions
+				.keys()
+				.next()
+				.unwrap()
+				.clone();
+			assert_eq!(name, probed);
+			// Another reopen, another while.
+			fixture.time.advance(Duration::from_millis(40)).unwrap();
+			let camera = fixture.camera_sized(640, 480);
+			camera.push_native(surface_sized(640, 480), us(80_000));
+			let first = read(&mut moved).await;
+			let second = read_new(&mut moved, &[first]).await;
+			assert!(second > first, "the new track carries the reopened camera");
+		})
+		.await;
 	}
 }
 
@@ -787,13 +711,7 @@ mod publish {
 	}
 
 	fn camera() -> (Synthetic, capture::Stream) {
-		Synthetic::open(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap())
-	}
-
-	async fn until(done: impl Fn() -> bool) {
-		while !done() {
-			tokio::task::yield_now().await;
-		}
+		Synthetic::open(Size::new(320, 240), fps(30, 1))
 	}
 
 	/// [`publish_capture`] from `source` rather than a device.
@@ -847,19 +765,17 @@ mod publish {
 
 		let started = kio::clock::Instant::now();
 		let result = local(async {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let (broadcast, catalog) = publication();
 			let consumer = broadcast.consume();
-			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let options = Capture {
-				backend: encoder::Backend::Software,
 				// Room for noise, which rate control would otherwise skip frames of.
 				bitrate: Some(moq_net::bandwidth::Rate::from_mbps(4)),
-				..Capture::default()
+				..software()
 			};
 			// Ten nominal fps makes the default two-second GOP twenty frames, which every
 			// script below stays inside. The capture keeps the probe's camera.
-			let rate = crate::FrameRate::new(10, 1).unwrap();
-			let (camera, stream) = Synthetic::open(crate::Size::new(320, 240), rate);
+			let rate = fps(10, 1);
+			let (camera, stream) = Synthetic::open(Size::new(320, 240), rate);
 			let run = tokio::task::spawn_local(publish_from(
 				broadcast.clone(),
 				catalog,
@@ -967,8 +883,7 @@ mod publish {
 			(encoder::Backend::Software, Some(REFRESH)),
 			(encoder::Backend::Named(probe::NO_CUT.into()), None),
 		] {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
-			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let (broadcast, catalog) = publication();
 			let options = Capture {
 				backend: kind,
 				..Capture::default()
@@ -1009,76 +924,282 @@ mod publish {
 		}
 	}
 
-	/// Nobody watching, the capture still encodes, from the probe's camera rather than a
-	/// second open, and a subscriber arriving later reads what it wrote meanwhile.
+	/// The driver holds the catalog from [`publish_capture`] until its probe registers the
+	/// rendition, so the lone hinted video opens it with its join interval declared at once, before
+	/// any frame is captured, rather than waiting a window it won't fill without a viewer.
 	#[tokio::test(start_paused = true)]
-	async fn an_unwatched_capture_keeps_its_past() {
+	async fn a_capture_declares_its_join_interval_in_the_first_catalog() {
 		local(async {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
-			let consumer = broadcast.consume();
-			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-			let mut options = Capture {
-				backend: encoder::Backend::Software,
-				..Capture::default()
+			let (broadcast, catalog) = publication();
+			let options = Capture {
+				on_demand: true,
+				..software()
 			};
-			// Half a frame per second rounds the default two-second GOP down to one frame, so
-			// every frame opens a group.
-			options.capture.framerate = Some(crate::FrameRate::new(1, 2).unwrap());
-			let (camera, stream) = camera();
-			let source = Streams::new([stream]);
-			let opens = source.opens.clone();
-			let run = tokio::task::spawn_local(publish_from(broadcast.clone(), catalog, options, source));
-
-			let name = rendition_name(&consumer).await;
-			let mut track = consumer.track(&name).unwrap();
-			// Each frame opens a group of its own, starting at the frame's pts.
-			camera.push_native(surface(), us(0));
-			let first = track.largest().await.expect("the track is live").group;
-			camera.push_native(surface(), us(2_000_000));
-			while track.largest().await.expect("the track is live").group < first + 2_000_000 {}
-			assert_eq!(
-				opens.load(Ordering::SeqCst),
-				1,
-				"the capture reopened the probe's camera"
+			let (_probed, probe) = camera();
+			let source = Streams::new([probe]);
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+			let snapshot = catalog.snapshot();
+			assert_eq!(snapshot.video.renditions.len(), 1);
+			assert!(
+				snapshot.sync.interval.is_some(),
+				"the join interval waits for no window"
 			);
-			assert!(!camera.released(), "the capture released its camera");
-
-			let mut subscriber = consumer
-				.track(&name)
-				.unwrap()
-				.subscribe(
-					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(5)),
-							max: Some(Duration::from_secs(5)),
-						},
-					)
-					.with_order(moq_net::track::Order::Ascending)]),
-				)
-				.await
-				.unwrap();
-			// The groups start their frames' pts apart, wherever the capture's timeline begins.
-			let first = subscriber.recv_group().await.unwrap().expect("a cached group").start;
-			let second = subscriber.recv_group().await.unwrap().expect("a cached group").start;
-			assert_eq!(second - first, 2_000_000);
-
-			assert!(!run.is_finished(), "the capture ended early: {:?}", run.await);
 			run.abort();
 		})
+		.await;
+	}
+
+	/// Cancelling the driver while its probe waits on a camera nobody grants releases the catalog it
+	/// held: a viewer's first catalog lists the audio published meanwhile, and no video.
+	#[tokio::test(start_paused = true)]
+	async fn cancelling_a_stalled_probe_releases_the_catalog_to_concurrent_audio() {
+		local(async {
+			let (broadcast, catalog) = publication();
+			let consumer = broadcast.consume();
+			let options = Capture {
+				on_demand: true,
+				..software()
+			};
+			let source = Streams::new([]);
+			let opens = source.opens.clone();
+			let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			until(|| opens.load(Ordering::SeqCst) == 1).await;
+
+			// Audio joins while the probe stalls.
+			let reserved = catalog.reserve().with_interval(Duration::from_millis(20));
+			let track = broadcast
+				.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			let _audio = reserved
+				.audio(
+					track,
+					moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+					hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+				)
+				.unwrap();
+			drop(reserved);
+
+			let first = tokio::task::spawn_local(async move {
+				let mut catalogs =
+					moq_mux::catalog::Consumer::<()>::new(&consumer, moq_mux::catalog::CatalogFormat::Hang)
+						.await
+						.unwrap();
+				catalogs.next().await.unwrap().expect("a catalog").value
+			});
+			for _ in 0..100 {
+				tokio::task::yield_now().await;
+			}
+			assert!(!first.is_finished(), "the stalled probe withholds the catalog");
+
+			run.abort();
+			assert!(run.await.unwrap_err().is_cancelled());
+			let first = first.await.unwrap();
+			assert_eq!(
+				first.audio.renditions.keys().collect::<Vec<_>>(),
+				["audio"],
+				"the first catalog lists the audio"
+			);
+			assert!(first.video.renditions.is_empty(), "and no video: {:?}", first.video);
+		})
+		.await;
+	}
+
+	/// Finishing a live capture ends its track cleanly after what it already encoded, on demand
+	/// without returning to waiting, and repeating the request changes nothing.
+	#[tokio::test(start_paused = true)]
+	async fn a_finished_capture_ends_its_track_cleanly() {
+		for on_demand in [false, true] {
+			local(async {
+				let (broadcast, catalog) = publication();
+				let consumer = broadcast.consume();
+				// On demand, the viewer opens the second camera.
+				let (cameras, streams): (Vec<_>, Vec<_>) = (0..1 + usize::from(on_demand)).map(|_| camera()).unzip();
+				let options = Capture {
+					on_demand,
+					..software()
+				};
+				let (mut publication, driver) = publish_capture(broadcast.clone(), catalog, options).unwrap();
+				let run = tokio::task::spawn_local(driver.run_from(Streams::new(streams)));
+
+				let name = rendition_name(&consumer).await;
+				let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+				cameras.last().unwrap().push_native(surface(), us(0));
+				assert!(subscriber.recv_group().await.unwrap().is_some());
+				status(&mut publication, |status| matches!(status, Status::Live)).await;
+
+				publication.finish();
+				publication.finish();
+				run.await.unwrap().unwrap();
+				while subscriber.recv_group().await.expect("finished cleanly").is_some() {}
+				let ended = publication.changed().await.expect("ended state");
+				assert!(matches!(ended.status(), Status::Ended));
+				assert!(publication.changed().await.is_none());
+			})
+			.await
+		}
+	}
+
+	/// Finishing a capture whose camera never opens ends it at once rather than waiting on
+	/// the open.
+	#[tokio::test(start_paused = true)]
+	async fn finishing_a_stalled_open_ends_the_capture() {
+		local(async {
+			let (broadcast, catalog) = publication();
+			let options = software();
+			let (publication, driver) = publish_capture(broadcast, catalog, options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([])));
+			tokio::task::yield_now().await;
+			publication.finish();
+			run.await.unwrap().unwrap();
+		})
 		.await
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn thumbnail_alone_wakes_and_releases_capture() {
+		local(async {
+			let (broadcast, catalog) = publication();
+			let options = Capture {
+				on_demand: true,
+				thumbnail: true,
+				..software()
+			};
+			let (probed, probe) = camera();
+			let (camera, stream) = Synthetic::open_turning(Size::new(320, 240), fps(30, 1));
+			let source = Streams::new([probe, stream]);
+			let opens = source.opens.clone();
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			status(&mut publication, |s| matches!(s, Status::Waiting)).await;
+			assert!(probed.released());
+			assert_eq!(opens.load(Ordering::SeqCst), 1);
+			let snapshot = catalog.snapshot();
+			let (name, config) = snapshot.thumbnail.renditions.iter().next().unwrap();
+			assert_eq!(config.mime, "image/jpeg");
+			let mut reader = broadcast.consume().track(name).unwrap().subscribe(None).await.unwrap();
+			status(&mut publication, |s| matches!(s, Status::Live)).await;
+			camera.push_native(surface(), us(0));
+			let mut group = reader.recv_group().await.unwrap().unwrap();
+			assert!(
+				group
+					.read_frame()
+					.await
+					.unwrap()
+					.unwrap()
+					.payload
+					.starts_with(&[0xff, 0xd8])
+			);
+			assert!(group.read_frame().await.unwrap().is_none());
+			camera.turn(90.0);
+			camera.push_native(surface(), us(33_333));
+			assert!(reader.recv_group().await.unwrap().is_none());
+			let turned = catalog.snapshot();
+			assert!(!turned.thumbnail.renditions.contains_key(name));
+			let preview = turned.thumbnail.renditions.values().next().unwrap();
+			assert_eq!((preview.width, preview.height), (240, 320));
+			drop(reader);
+			status(&mut publication, |s| matches!(s, Status::Waiting)).await;
+			assert!(camera.released());
+			run.abort();
+			assert!(run.await.unwrap_err().is_cancelled());
+		})
+		.await;
+	}
+
+	/// Reading the orientation follows live flips and rotations under the camera's own turn, and
+	/// publishes nothing itself.
+	#[tokio::test(start_paused = true)]
+	async fn reading_the_preview_orientation_publishes_nothing() {
+		let (_broadcast, mut catalog) = publication();
+		let mut reader = catalog.consume().unwrap();
+		let size = Size::new(320, 240);
+		let read = |catalog: &mut moq_mux::catalog::Producer, degrees| {
+			let options = Preview::options(catalog, size, degrees).unwrap();
+			(options.rotation, options.flip)
+		};
+		use thumbnail::Rotation;
+
+		assert_eq!(read(&mut catalog, None), (Rotation::R0, false));
+		assert!(futures_util::poll!(std::pin::pin!(reader.next())).is_pending());
+
+		catalog
+			.mutate(
+				|catalog| {
+					// The video section goes out only with a rendition to describe.
+					let codec: hang::catalog::VideoCodec = "avc3.42c00d".parse().unwrap();
+					let config = hang::catalog::VideoConfig::new(codec);
+					catalog.video.renditions.insert("video".to_string(), config);
+					catalog.video.rotation = Some(180.0);
+					catalog.video.flip = Some(true);
+				},
+				None,
+			)
+			.unwrap();
+		assert_eq!(reader.next().await.unwrap().unwrap().value.video.flip, Some(true));
+
+		assert_eq!(read(&mut catalog, None), (Rotation::R180, true));
+		assert_eq!(read(&mut catalog, Some(90)), (Rotation::R90, true));
+		// An upright camera is a turn too.
+		assert_eq!(read(&mut catalog, Some(0)), (Rotation::R0, true));
+		assert!(futures_util::poll!(std::pin::pin!(reader.next())).is_pending());
+	}
+
+	/// A flip moves the thumbnail to a fresh track mid-capture. Once the catalog has closed, the
+	/// capture runs on with the track it has, even if the camera turns.
+	#[tokio::test(start_paused = true)]
+	async fn a_closed_catalog_keeps_the_thumbnail() {
+		local(async {
+			let (broadcast, mut catalog) = publication();
+			let options = Capture {
+				thumbnail: true,
+				..software()
+			};
+			let (camera, stream) = Synthetic::open_turning(Size::new(320, 240), fps(30, 1));
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([stream])));
+			status(&mut publication, |s| matches!(s, Status::Live)).await;
+			let still = |catalog: &moq_mux::catalog::Producer| {
+				let snapshot = catalog.snapshot();
+				assert_eq!(snapshot.thumbnail.renditions.len(), 1);
+				snapshot.thumbnail.renditions.into_keys().next().unwrap()
+			};
+
+			let upright = still(&catalog);
+			catalog.mutate(|catalog| catalog.video.flip = Some(true), None).unwrap();
+			camera.push_native(surface(), us(0));
+			until(|| still(&catalog) != upright).await;
+
+			let flipped = still(&catalog);
+			catalog.finish().unwrap();
+			camera.turn(90.0);
+			camera.push_native(surface(), us(33_333));
+			// The loop follows the turn in the same poll that takes the frame.
+			until(|| camera.taken()).await;
+			assert_eq!(still(&catalog), flipped);
+			assert!(matches!(publication.state().status(), Status::Live));
+			let track = broadcast.consume().track(&flipped).unwrap();
+			let mut reader = track.subscribe(None).await.unwrap();
+			let group = reader.recv_group().await.unwrap();
+			assert!(group.is_some(), "the thumbnail outlives the catalog");
+
+			publication.finish();
+			run.await.unwrap().unwrap();
+		})
+		.await;
 	}
 
 	/// On demand, the probe's camera closes at once, and only a viewer opens it again.
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_a_viewer() {
 		local(async {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let (broadcast, catalog) = publication();
 			let consumer = broadcast.consume();
-			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let options = Capture {
-				backend: encoder::Backend::Software,
 				on_demand: true,
-				..Capture::default()
+				..software()
 			};
 			let (probed, probe) = camera();
 			let (camera, stream) = camera();
@@ -1140,13 +1261,11 @@ mod publish {
 		}
 
 		local(async {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let (broadcast, catalog) = publication();
 			let consumer = broadcast.consume();
-			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let options = Capture {
-				backend: encoder::Backend::Software,
 				on_demand: true,
-				..Capture::default()
+				..software()
 			};
 			let (_probed, probe) = camera();
 			let (publication, driver) = publish_capture(broadcast.clone(), catalog, options).unwrap();
@@ -1208,13 +1327,12 @@ mod publish {
 		estimate.set(Some(Rate::from_mbps(1))).unwrap();
 		let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
 
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let (broadcast, catalog) = publication();
 		let track = broadcast
 			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let watched = track.clone();
-		let mut rendition = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let mut rendition = small();
 		rendition.bitrate = Some(ceiling);
 		let mut producer = producer(track, &catalog, rendition, bandwidth.clone()).await;
 
@@ -1228,12 +1346,15 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			None,
+			&finish
 		));
 		let mut micros = 0;
 
@@ -1287,15 +1408,7 @@ mod publish {
 		consumer
 			.track(name)
 			.unwrap()
-			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
-						max: Some(Duration::from_secs(60)),
-					},
-				)
-				.with_order(moq_net::track::Order::Ascending)]),
-			)
+			.subscribe(behind(Duration::from_secs(60), true))
 			.await
 			.unwrap()
 	}
@@ -1306,24 +1419,19 @@ mod publish {
 	#[tokio::test(start_paused = true)]
 	async fn a_scaled_rendition_encodes_only_while_watched() {
 		local(async {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let (broadcast, catalog) = publication();
 			let consumer = broadcast.consume();
-			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let mut options = Capture {
-				backend: encoder::Backend::Software,
 				renditions: vec![Rendition::new("sd", 0.25).unwrap()],
-				..Capture::default()
+				..software()
 			};
 			// Half a frame per second rounds the default two-second GOP down to one frame, so
 			// every frame opens a group starting at its pts.
-			options.capture.framerate = Some(crate::FrameRate::new(1, 2).unwrap());
+			options.capture.framerate = Some(fps(1, 2));
 			let (camera, stream) = camera();
-			let run = tokio::task::spawn_local(publish_from(
-				broadcast.clone(),
-				catalog,
-				options,
-				Streams::new([stream]),
-			));
+			let source = Streams::new([stream]);
+			let opens = source.opens.clone();
+			let run = tokio::task::spawn_local(publish_from(broadcast.clone(), catalog, options, source));
 
 			let renditions = renditions(&consumer, 2).await;
 			let sd = &renditions["video/sd"];
@@ -1364,6 +1472,20 @@ mod publish {
 				"the scaled rendition encoded unwatched: {starts:?}"
 			);
 
+			// A viewer arriving now still reads everything the captured rendition wrote, from the
+			// probe's camera rather than a second open.
+			let mut late = watch(&consumer, captured).await;
+			for index in 0..4 {
+				let group = late.recv_group().await.unwrap().expect("a cached group");
+				assert_eq!(group.start, first + index * 2_000_000);
+			}
+			assert_eq!(
+				opens.load(Ordering::SeqCst),
+				1,
+				"the capture reopened the probe's camera"
+			);
+			assert!(!camera.released(), "the capture released its camera");
+
 			assert!(!run.is_finished(), "the capture ended early: {:?}", run.await);
 			run.abort();
 		})
@@ -1381,16 +1503,15 @@ mod publish {
 		tokio::task::JoinHandle<Result<(), Error>>,
 		String,
 	) {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let (broadcast, catalog) = publication();
 		let consumer = broadcast.consume();
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let mut options = Capture {
 			backend: encoder::Backend::Named(probe::PIPELINED.into()),
 			on_demand,
 			renditions: vec![Rendition::new("sd", 0.25).unwrap()],
 			..Capture::default()
 		};
-		options.capture.framerate = Some(crate::FrameRate::new(1, 2).unwrap());
+		options.capture.framerate = Some(fps(1, 2));
 		let (camera, stream) = camera();
 		let run = tokio::task::spawn_local(publish_from(broadcast, catalog, options, Streams::new([stream])));
 		let captured = renditions(&consumer, 2)
@@ -1527,16 +1648,14 @@ mod publish {
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_any_rendition() {
 		local(async {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let (broadcast, catalog) = publication();
 			let consumer = broadcast.consume();
-			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let mut options = Capture {
-				backend: encoder::Backend::Software,
 				on_demand: true,
 				renditions: vec![Rendition::new("sd", 0.25).unwrap()],
-				..Capture::default()
+				..software()
 			};
-			options.capture.framerate = Some(crate::FrameRate::new(1, 2).unwrap());
+			options.capture.framerate = Some(fps(1, 2));
 			let (probed, probe) = camera();
 			let (camera, stream) = camera();
 			let source = Streams::new([probe, stream]);
@@ -1586,15 +1705,14 @@ mod publish {
 		estimate.set(Some(Rate::from_mbps(4))).unwrap();
 		let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
 
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let (broadcast, catalog) = publication();
 		let options = Capture {
 			backend: encoder::Backend::Named(probe::NAME.into()),
 			bandwidth: bandwidth.clone(),
 			renditions: vec![Rendition::new("sd", 0.25).unwrap()],
 			..Capture::default()
 		};
-		let framerate = crate::FrameRate::new(30, 1).unwrap();
+		let framerate = fps(30, 1);
 		let configs = options.encoders(Size::new(320, 240), framerate, None).unwrap();
 		let ceilings: Vec<_> = configs.iter().map(encoder::Config::resolved_bitrate).collect();
 		let mut producers: Vec<Producer> = Vec::new();
@@ -1615,12 +1733,15 @@ mod publish {
 		let mut source = Streams::new([stream]);
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			&mut producers,
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			None,
+			&finish
 		));
 		let mut micros = 0;
 		let mut accepted = Vec::new();
@@ -1667,13 +1788,12 @@ mod publish {
 	async fn a_backend_that_cannot_cut_still_captures() {
 		let _probe = probe::exclusive();
 
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let (broadcast, catalog) = publication();
 		let track = broadcast
 			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let _subscriber = track.subscribe(None);
-		let rendition = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let rendition = small();
 		let mut producer = producer(track, &catalog, rendition, moq_net::bandwidth::Allocator::unlimited()).await;
 
 		let (camera, stream) = camera();
@@ -1684,12 +1804,15 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			None,
+			&finish
 		));
 
 		// The probe holds its first frame back, so this one reaches the codec but not the track.
@@ -1710,12 +1833,11 @@ mod publish {
 	async fn a_source_end_publishes_the_frames_the_encoder_holds() {
 		// A failed drain another test asks for would otherwise land on this test's flush.
 		let _probe = probe::exclusive();
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let (broadcast, catalog) = publication();
 		let track = broadcast
 			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let rendition = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let rendition = small();
 		let mut producer = producer(track, &catalog, rendition, moq_net::bandwidth::Allocator::unlimited()).await;
 		let snapshot = catalog.snapshot();
 		let container =
@@ -1724,14 +1846,7 @@ mod publish {
 			.consume()
 			.track("video")
 			.unwrap()
-			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(600)),
-						max: Some(Duration::from_secs(600)),
-					},
-				)]),
-			)
+			.subscribe(behind(Duration::from_secs(600), false))
 			.await
 			.unwrap();
 		let mut published = moq_mux::container::Consumer::new(subscriber, container);
@@ -1745,12 +1860,15 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let run = capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
 			&state,
+			None,
+			&finish,
 		);
 
 		// Held back by one, the only frame reaches the track through the drain alone.

@@ -18,6 +18,12 @@ pub const WIDTH: u32 = 160;
 /// Game Boy native screen height.
 pub const HEIGHT: u32 = 144;
 
+/// Gain from raw APU levels to 16-bit PCM.
+///
+/// The APU emits the sum of four 4-bit channels (at most 60), not full-scale audio.
+/// Boytacean's web player treats 100 as full scale.
+const AUDIO_GAIN: i16 = i16::MAX / 100;
+
 /// Game Boy button inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -126,9 +132,14 @@ impl Emulator {
 		rgba
 	}
 
-	/// Drain accumulated 16-bit PCM audio samples from the APU.
+	/// Drain accumulated audio from the APU, scaled to 16-bit PCM.
 	pub fn audio_samples(&mut self) -> Vec<i16> {
-		let samples: Vec<i16> = self.gb.audio_buffer().iter().copied().collect();
+		let samples = self
+			.gb
+			.audio_buffer()
+			.iter()
+			.map(|sample| sample.saturating_mul(AUDIO_GAIN))
+			.collect();
 		self.gb.clear_audio_buffer();
 		samples
 	}

@@ -21,8 +21,8 @@ pub(crate) enum Admit {
 	All,
 	/// Refill by rank after a give-back or when policies differ between ranges.
 	Best,
-	/// Take the best cached group only if it outranks the stuck open.
-	Above(track::Rank),
+	/// Take the best cached group only if the track ranks it above the stuck open's, keyed here.
+	Above(u64),
 }
 
 impl Cursor {
@@ -34,9 +34,10 @@ impl Cursor {
 		self == Self::Open
 	}
 
+	/// `waiting` is the stuck open's key and, as each of `held`, where its stream ranks.
 	pub(crate) fn admit(
 		self,
-		waiting: Option<track::Rank>,
+		waiting: Option<(u64, track::Rank)>,
 		mut held: impl Iterator<Item = track::Rank>,
 		ranked: bool,
 	) -> Admit {
@@ -44,7 +45,7 @@ impl Cursor {
 			None if ranked => Admit::Best,
 			None => Admit::All,
 			// With no streams of our own, a better group may still preempt another subscription.
-			Some(rank) if held.all(|other| other > rank) => Admit::Above(rank),
+			Some((key, rank)) if held.all(|other| other > rank) => Admit::Above(key),
 			Some(_) => Admit::None,
 		}
 	}

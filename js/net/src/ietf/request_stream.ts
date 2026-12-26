@@ -44,7 +44,7 @@ async function writeRefusal(w: Writer, version: IetfVersion, kind: RequestKind, 
 	// request open too: UNINTERESTED is a verdict on an offer, as are the rest. Our own
 	// publisher still offers a namespace refused with 0 again on a slow backoff, since 0 is
 	// also all a relay can say while another session holds the name.
-	const open = errorCode === 0x0 || errorCode === 0x6 || errorCode === 0x10;
+	const open = errorCode === 0x0 || errorCode === 0x6 || errorCode === 0x9 || errorCode === 0x10;
 	const err = new RequestError({
 		errorCode,
 		reasonPhrase: refusal.reasonPhrase,
@@ -189,10 +189,10 @@ export class RequestStream {
 	static open(
 		session: Session,
 		deadline: Deadline,
-		options: { quic?: WebTransport; signal?: AbortSignal } = {},
+		options: { quic?: WebTransport; signal?: AbortSignal; stall?: boolean } = {},
 	): Promise<RequestStream> {
 		return deadline.open(
-			session.openBi({ signal: options.signal }),
+			session.openBi({ signal: options.signal, stall: options.stall }),
 			(stream) => new RequestStream(stream, session, options.quic),
 		);
 	}

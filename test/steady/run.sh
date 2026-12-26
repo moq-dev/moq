@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # One steady broadcast through the passthrough chain, judged for memory growth after warm-up, over
-# lite-07 and then lite-06 unless `--version` picks one.
+# lite-07 unless `--version` picks another.
 #
 #   ffmpeg (live, every frame a keyframe) | moq import ts --passthrough -> moq-relay
 #       -> moq export ts --passthrough > /dev/null
 #
-# `--semantic` runs the demultiplexing chain instead, its PMT and SDT revised every 10 s, over
-# lite-07 on jemalloc and then on the system allocator:
+# `--semantic` runs the demultiplexing chain instead, its PMT and SDT revised every 10 s, on
+# jemalloc and then on the system allocator:
 #
 #   ffmpeg (live, every frame a keyframe, with audio) | revise.py | moq import ts -> moq-relay
 #       -> moq export ts > /dev/null
@@ -15,25 +15,19 @@
 # second. See README.md.
 set -euo pipefail
 
-# One run for each version and allocator not picked: without `--version`, lite-07 then lite-06,
-# which clients still negotiate by default, on jemalloc; with `--semantic`, lite-07 on jemalloc
-# then on the system allocator. `--version` and `--allocator` each pick one. A usage error (2) or a
-# signal (128 and up) stops the loop, so neither repeats nor starts the next run.
-versions=(moq-lite-07 moq-lite-06)
+# One run on jemalloc, or with `--semantic` one on jemalloc then one on the system allocator, unless
+# `--allocator` picks one. A usage error (2) or a signal (128 and up) stops the loop, so neither
+# repeats nor starts the next run.
 allocators=(jemalloc)
 prev=
 for arg in "$@"; do
-    case "$prev" in
-        --version) versions=("$arg") ;;
-        --allocator) allocators=("$arg") ;;
-    esac
-    [[ "$arg" == --semantic && " $* " != *" --version "* ]] && versions=(moq-lite-07)
+    [[ "$prev" == --allocator ]] && allocators=("$arg")
     [[ "$arg" == --semantic && " $* " != *" --allocator "* ]] && allocators=(jemalloc system)
     prev="$arg"
 done
-if ((${#versions[@]} * ${#allocators[@]} > 1)); then
+if ((${#allocators[@]} > 1)); then
     # A prebuilt binary carries the one allocator it was built with.
-    if ((${#allocators[@]} > 1)) && [[ -n "${RELAY_BIN:-}${MOQ_BIN:-}" ]]; then
+    if [[ -n "${RELAY_BIN:-}${MOQ_BIN:-}" ]]; then
         echo "error: RELAY_BIN and MOQ_BIN carry one allocator; pass --allocator to run on it alone" >&2
         exit 2
     fi
@@ -53,19 +47,17 @@ if ((${#versions[@]} * ${#allocators[@]} > 1)); then
     }
     trap 'stop 130' INT
     trap 'stop 143' TERM
-    for version in "${versions[@]}"; do
-        for allocator in "${allocators[@]}"; do
-            echo "── $version on $allocator ──"
-            "${BASH_SOURCE[0]}" "$@" --version "$version" --allocator "$allocator" &
-            child=$!
-            code=0
-            wait "$child" || code=$?
-            child=
-            if ((code != 0)); then
-                ((code == 2 || code >= 128)) && exit "$code"
-                status=1
-            fi
-        done
+    for allocator in "${allocators[@]}"; do
+        echo "── $allocator ──"
+        "${BASH_SOURCE[0]}" "$@" --allocator "$allocator" &
+        child=$!
+        code=0
+        wait "$child" || code=$?
+        child=
+        if ((code != 0)); then
+            ((code == 2 || code >= 128)) && exit "$code"
+            status=1
+        fi
     done
     exit $status
 fi
@@ -78,8 +70,8 @@ source "$STEADY_DIR/../lib/harness.sh"
 
 RERUN="$(harness_env STEADY_PROFILE RELAY_BIN MOQ_BIN)just test steady$(harness_argv "$@")"
 
-# The one run the matrix above resolved to; the flags below repeat it.
-VERSION="${versions[0]}"
+VERSION=moq-lite-07
+# The one allocator the loop above resolved to; `--allocator` below repeats it.
 ALLOCATOR="${allocators[0]}"
 SEMANTIC=""
 

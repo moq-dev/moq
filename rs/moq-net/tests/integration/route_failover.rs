@@ -23,13 +23,13 @@ use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::{Error, Prefixes, Timestamp, group, origin, stats, track};
 use support::Kind;
 use support::harness::{MockConnectOptions, MockPair, connect_mock, peer_with_latency};
 
 /// How often a publisher writes a frame.
-const STEP: Duration = Duration::from_millis(20);
+pub(super) const STEP: Duration = Duration::from_millis(20);
 
 /// How often a publisher writes a frame to the mesh's 33 readers: often enough that a
 /// reader's gap shows, rarely enough that the mesh fixtures stay cheap.
@@ -137,7 +137,7 @@ impl Churn {
 
 /// A broadcast's `video` track, written one frame every step, each payload naming the
 /// frame's index.
-struct Feed {
+pub(super) struct Feed {
 	track: track::Producer,
 	/// How often it writes a frame.
 	step: Duration,
@@ -148,7 +148,7 @@ struct Feed {
 }
 
 impl Feed {
-	fn new(track: track::Producer, start: kio::clock::Instant, step: Duration) -> Self {
+	pub(super) fn new(track: track::Producer, start: kio::clock::Instant, step: Duration) -> Self {
 		Self {
 			track,
 			step,
@@ -159,7 +159,7 @@ impl Feed {
 	}
 
 	/// Write `count` frames, one every step.
-	async fn run(&mut self, count: u64) {
+	pub(super) async fn run(&mut self, count: u64) {
 		for _ in 0..count {
 			let index = self.written.len() as u64;
 			let timestamp = Timestamp::from_millis(index * self.step.as_millis() as u64).unwrap();
@@ -184,10 +184,14 @@ impl Feed {
 }
 
 /// A frame a reader got, by index, and when; or the error that ended its subscription.
-type Got = moq_net::Result<(u64, Duration)>;
+pub(super) type Got = moq_net::Result<(u64, Duration)>;
 
 /// Read every frame of `video` at `path` through `node`, following it from the start.
-async fn reader(node: &origin::Producer, path: &str, start: kio::clock::Instant) -> mpsc::UnboundedReceiver<Got> {
+pub(super) async fn reader(
+	node: &origin::Producer,
+	path: &str,
+	start: kio::clock::Instant,
+) -> mpsc::UnboundedReceiver<Got> {
 	reader_of(node, path, "video", start).await
 }
 
@@ -242,7 +246,7 @@ async fn reader_of(
 /// What a reader got of a feed: frames it missed, frames out of order or twice, the error
 /// that ended it, and the longest any frame took to reach it.
 #[derive(Debug, Default)]
-struct Liveness {
+pub(super) struct Liveness {
 	lost: u64,
 	misordered: u64,
 	ended: Option<Error>,
@@ -250,7 +254,7 @@ struct Liveness {
 }
 
 impl Liveness {
-	fn of(rx: &mut mpsc::UnboundedReceiver<Got>, feed: &Feed) -> Self {
+	pub(super) fn of(rx: &mut mpsc::UnboundedReceiver<Got>, feed: &Feed) -> Self {
 		let mut live = Self::default();
 		let mut next = 0;
 		while let Ok(got) = rx.try_recv() {
@@ -274,7 +278,7 @@ impl Liveness {
 	}
 
 	/// Every frame arrived, once and in order, and the subscription stands.
-	fn seamless(&self) -> bool {
+	pub(super) fn seamless(&self) -> bool {
 		self.lost == 0 && self.misordered == 0 && self.ended.is_none()
 	}
 }
@@ -296,11 +300,14 @@ impl Links {
 		let mut options = MockConnectOptions::new(lite07());
 		options.server_publish = Some(from.consume());
 		options.client_subscribe = Some(to.clone());
-		options.server_stats = self
-			.registry
-			.tier(stats::Tier::new(moq_net::Path::from_static(name)))
-			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+		options.server_stats = self.session(name);
 		options
+	}
+
+	fn session(&self, name: &'static str) -> stats::Session {
+		self.registry
+			.tier(stats::Tier::new(moq_net::Path::from_static(name)))
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("")))
 	}
 
 	async fn link(&self, name: &'static str, from: &origin::Producer, to: &origin::Producer, cost: u64) -> MockPair {
@@ -372,7 +379,7 @@ fn delta(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u64>) -> BTree
 }
 
 /// Close a session at both ends, as a dropped connection does.
-fn cut(pair: &MockPair) {
+pub(super) fn cut(pair: &MockPair) {
 	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
 	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
@@ -380,6 +387,88 @@ fn cut(pair: &MockPair) {
 /// How long the moves in [`next_hop_moves_keep_a_live_reader`] take to land: past the new
 /// next hop's upstream latency both ways.
 const MOVE: u64 = 75;
+
+/// A learns P's claim through B. A direct request from B must not get that
+/// claim back, even on the session that did not deliver it.
+#[kio::test]
+async fn sibling_sessions_share_a_split_horizon() {
+	let [p, a, b] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	broadcast.announce().unwrap();
+	let _pb = peer_with_latency(lite07(), &p, &b, Duration::ZERO).await;
+	let ab = peer_with_latency(lite07(), &a, &b, Duration::ZERO).await;
+	let ba = peer_with_latency(lite07(), &b, &a, Duration::ZERO).await;
+	let mut feed = Feed::new(track, kio::clock::now(), STEP);
+	feed.run(5).await;
+	let remote = a.consume().request("live", None).await.unwrap();
+	let mut reader = remote.track("video").unwrap().subscribe(None).await.unwrap();
+	reader.recv_group().await.unwrap().unwrap();
+	for session in [&ab.server, &ba.client] {
+		let echo = session.consume_broadcast("live").unwrap();
+		assert!(
+			echo.track("video").unwrap().subscribe(None).await.is_err(),
+			"A served B its own route"
+		);
+	}
+}
+
+/// The direct publisher dies before the survivors hear each other's withdrawals.
+/// Even on separate sessions the two ends must recognize the same neighbour.
+#[kio::test]
+async fn a_two_relay_loop_ends_with_its_routes() {
+	for dual in [false, true] {
+		for stagger in [0, 12] {
+			let [p, a, b] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
+			let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+			let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+			broadcast.announce().unwrap();
+			let latency = Duration::from_millis(5);
+			let pa = peer_with_latency(lite07(), &p, &a, latency).await;
+			let pb = peer_with_latency(lite07(), &p, &b, latency).await;
+			let links = Links::new();
+			let mut between = Vec::new();
+			for (from, to) in [(&a, &b), (&b, &a)].into_iter().take(if dual { 2 } else { 1 }) {
+				let from = from.clone().with_link(origin::Link::Peer);
+				let to = to.clone().with_link(origin::Link::Peer);
+				let mut options = MockConnectOptions::new(lite07());
+				options.server_stats = links.session("between");
+				options.client_subscribe = Some(to.clone());
+				options.server_publish = Some(from.consume().with_hidden(true));
+				options.client_publish = Some(to.consume().with_hidden(true));
+				options.server_subscribe = Some(from);
+				options.client_stats = links.session("between");
+				options.latency = latency;
+				between.push(connect_mock(options).await);
+			}
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			let mut readers = Vec::new();
+			for node in [&a, &b] {
+				let remote = node.consume().request("live", None).await.unwrap();
+				let sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
+				readers.push((remote, sub));
+			}
+			let mut feed = Feed::new(track, kio::clock::now(), STEP);
+			feed.run(10).await;
+			for (_, sub) in &mut readers {
+				sub.recv_group().await.unwrap().unwrap();
+			}
+			for link in &between {
+				link.client_transport.delay_unis(Duration::from_millis(100));
+			}
+			cut(&pa);
+			kio::clock::sleep(Duration::from_millis(stagger)).await;
+			cut(&pb);
+			kio::clock::sleep(Duration::from_millis(2500)).await;
+			drop(readers);
+			kio::clock::sleep(Duration::from_secs(35)).await;
+			if stagger > 0 {
+				assert!(links.subscriptions()["between"] > 0, "no failover attempt");
+			}
+			assert_eq!(links.open()["between"], 0, "dual={dual}, stagger={stagger}");
+		}
+	}
+}
 
 /// `P` publishes `live` to `A` and `B`, and the relay `R` pulls both, preferring `A`. A
 /// reader on `D`, one hop past `R`, follows `live` while `R`'s route to `P` moves four
@@ -496,7 +585,7 @@ async fn a_narrower_next_hop_fails_over_to_a_wider_route() {
 		}
 	}
 	let run = async |feeds: &mut Vec<Feed>, count| {
-		futures::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
+		futures_util::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
 	};
 	run(&mut feeds, MOVE).await;
 	let before = links.sent();
@@ -558,8 +647,9 @@ const PUBLISHERS: [usize; 5] = [5, 13, 22, 26, 32];
 /// deliver a longer path first, so setup may step in place onto cheaper paths. A route can
 /// also arrive before the claim behind it, so a reader first follows another neighbour
 /// already holding the claim, then moves onto the chosen route's next hop at the same cost
-/// once its claim lands: never back onto a next hop it left. With the links' estimated
-/// latency, this is
+/// once its claim lands. It never moves onto a dearer path while a cheaper one stands, nor
+/// back onto one it left: a next hop it left at a higher cost may since have found a cheaper
+/// path of its own, which is a new one. With the links' estimated latency, this is
 /// `mesh_withdraw::partial_mesh_withdraw_retracts_once`.
 #[kio::test]
 async fn live_mesh_withdraw_retracts_once_without_latency() {
@@ -585,12 +675,12 @@ async fn live_mesh_withdraw_retracts_once_without_latency() {
 					.is_some_and(|first| first.kind == Kind::Start && first.available),
 				"publisher {publisher}, relay {relay}: {seen:?}"
 			);
-			// Each update moves onto a cheaper path, or onto a next hop it never left at the
-			// same cost, available throughout.
+			// Each update moves onto a cheaper path, or at the same cost onto a next hop it
+			// never followed at that cost, available throughout.
 			assert!(
 				seen.windows(2).enumerate().all(|(i, pair)| {
 					let (was, now) = (pair[0], pair[1]);
-					let fresh = seen[..=i].iter().all(|earlier| earlier.peer != now.peer);
+					let fresh = (seen[..=i].iter()).all(|earlier| (earlier.peer, earlier.cost) != (now.peer, now.cost));
 					now.kind == Kind::Update
 						&& now.available && (now.cost < was.cost || (now.cost == was.cost && fresh))
 				}),
@@ -985,7 +1075,7 @@ async fn a_request_into_a_routing_loop_follows_the_routes_out() {
 	let mut feeds = [Feed::new(video, start, STEP), Feed::new(audio, start, STEP)];
 	let run = async |feeds: &mut [Feed; 2], count| {
 		let [video, audio] = feeds;
-		futures::join!(video.run(count), audio.run(count));
+		futures_util::future::join(video.run(count), audio.run(count)).await;
 	};
 	let mut readers = Vec::new();
 	for (name, node) in [("A", &a), ("B", &b)] {
@@ -1001,7 +1091,7 @@ async fn a_request_into_a_routing_loop_follows_the_routes_out() {
 		let at_b = reader_of(&b, "live", "audio", start).await;
 		[("A", 1, at_a), ("B", 1, at_b)]
 	};
-	let (asked, ()) = futures::join!(asked, run(&mut feeds, MOVE));
+	let (asked, ()) = futures_util::future::join(asked, run(&mut feeds, MOVE)).await;
 	readers.extend(asked);
 	kio::clock::sleep(Duration::from_secs(1)).await;
 
@@ -1081,7 +1171,7 @@ async fn a_name_announced_back_over_moq_transport_waits_without_retrying() {
 	let looped = r.consume().request("live", None).await.unwrap();
 	let mut looped = looped.track("video").unwrap().subscribe(None);
 	let run = async |feeds: &mut Vec<Feed>, count| {
-		futures::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
+		futures_util::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
 	};
 	run(&mut feeds, MOVE).await;
 	let (control, subscriptions) = (links.control(), links.subscriptions());
@@ -1289,3 +1379,10 @@ async fn restored_bridged_case(latency: Duration, gap: Duration) -> bool {
 	drop(broadcast);
 	!gone
 }
+
+over_a_link!(
+	a_move_overlaps_the_routes_until_the_new_one_delivers,
+	a_route_back_within_its_debounce_strands_no_reader,
+	a_two_relay_loop_ends_with_its_routes,
+	sibling_sessions_share_a_split_horizon,
+);

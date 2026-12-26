@@ -6,6 +6,7 @@ import { Signal } from "@moq/signals";
 import type * as Announce from "./announced.ts";
 import { Allocator } from "./bandwidth.ts";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import {
 	type AcceptProps,
 	accept as acceptSession,
@@ -24,6 +25,7 @@ import {
 	StreamError,
 	TooFarBehind,
 } from "./error.ts";
+import type { Consumer as GroupConsumer } from "./group.ts";
 import * as Ietf from "./ietf/index.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { RequestError } from "./ietf/request.ts";
@@ -32,19 +34,21 @@ import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
 import { Routed } from "./lite/routed.ts";
-import { createMockTransportPair, frameText, manual, settlesWithin, textFrame, waitFor } from "./mock.ts";
+import { createMockTransportPair, frameText, settlesWithin, textFrame, waitFor } from "./mock.ts";
 import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Front } from "./resume.ts";
 import { Reader, Stream } from "./stream.ts";
-import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
+import { everyRange, LATEST, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
-import type { Position, Producer as TrackProducer } from "./track.ts";
+import type { Position, Subscription, Producer as TrackProducer } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
 import { MAX_FRAME_BYTES, SEGMENT_BYTES } from "./util/limits.ts";
 import { withTimeout } from "./util/timeout.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 function publish(origin: OriginProducer, path: Path.Valid) {
 	const broadcastRoute = origin.route(path);
@@ -90,13 +94,13 @@ function withoutDiscovery(): () => number {
 
 afterEach(() => mock.restore());
 
-/** The table's route for `path`, cloned because a request only borrows; a request resolves synchronously. */
-async function routed(origin: OriginConsumer, path: Path.Valid): Promise<BroadcastConsumer | undefined> {
+/** The table's route for `path` once its sessions report their initial routes, cloned because a request only borrows. */
+async function routed(origin: OriginConsumer, path: Path.Valid): Promise<BroadcastConsumer> {
 	const request = origin.request(path);
-	await yieldNow();
+	const front = defined(await waitFor(request.active, (front) => front !== undefined));
 	// The handle is the request's logical front, which ends with the request, so the request
 	// stays open for the test.
-	return request.active.peek()?.clone();
+	return front.clone();
 }
 
 async function runPublishSubscribeFlow(protocol: string, versions?: string[]) {
@@ -272,10 +276,10 @@ test.each([Ietf.ALPN.DRAFT_22])("integration: %s carries no subscriber max age",
 	const remote = wireOf(client).consume(Path.from("test"));
 	const subscriber = remote
 		.track("video")
-		.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(250) } } }] });
+		.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.millis(250) } } }] });
 	const producer = await accepted;
-	// A live join whose groups only the publisher's max age expires.
-	expect(producer.subscription.peek()?.ranges).toEqual([{ start: { live: { min: Duration.ZERO, max: null } } }]);
+	// A live join at the latest group, whatever the reader's max age: the wire has none to carry.
+	expect(producer.subscription.peek()?.ranges).toEqual([LATEST]);
 
 	subscriber.close();
 	remote.close();
@@ -490,23 +494,23 @@ test("integration: lite-07 serves sparse ranges and a live join", async () => {
 
 	const broadcast = publish(origin, Path.from("test"));
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	for (let key = 0; key < 10; key++) hooks.appendNext(producer).finish();
+	for (let key = 0; key < 10; key++) {
+		const group = hooks.appendNext(producer);
+		group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.fromMillis(key) });
+		group.finish();
+	}
 
 	const remote = wireOf(client).consume(Path.from("test"));
 	try {
 		const reader = remote
 			.track("video")
-			.subscribe(
-				withMax({
-					// The join starts 2 ms behind the newest group, which starts at 9 ms.
-					delay: { max: null },
-					order: "ascending",
-					ranges: [
-						{ start: 1n, end: 2n },
-						{ start: { live: { min: Duration.millis(2), max: Duration.ZERO } }, end: 8n },
-					],
-				}),
-			)
+			.subscribe({
+				ranges: [
+					{ start: 1n, end: 2n, order: "ascending" },
+					// Group 9, past the end, still ages it: 7 superseded 6 two milliseconds before it.
+					{ start: { live: { min: null, max: Duration.millis(2) } }, end: 8n, order: "ascending" },
+				],
+			})
 			.ordered();
 		// Covering the ranges ends the subscription upstream, and the read with its window.
 		const got: bigint[] = [];
@@ -522,7 +526,46 @@ test("integration: lite-07 serves sparse ranges and a live join", async () => {
 	}
 });
 
-// A publisher starts a zero Min Age live join at its newest group, which may hold no frame yet and
+// A subscriber hears its publisher's answer on a track with no group yet, which nothing else tells from
+// groups on their way. moq-lite says nothing of one before lite-07, nor to a live join on it, so its
+// first group answers there. Mirrors the Rust `subscribe_answered` tests.
+test.each([
+	[Lite.ALPN_07, "oldest", true],
+	[Lite.ALPN_07, "latest", false],
+	[Lite.ALPN_06, "oldest", false],
+	[Ietf.ALPN.DRAFT_18, "oldest", true],
+	[Ietf.ALPN.DRAFT_22, "oldest", true],
+	[Ietf.ALPN.DRAFT_23, "oldest", true],
+] as const)("integration: %s answers an empty track read from the %s group: %p", async (alpn, start, says) => {
+	const clock = manual();
+	const pair = createMockTransportPair(alpn);
+	const origin = new OriginProducer();
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client }),
+		accept(pair.server, url, { publish: origin.consume() }),
+	]);
+	const broadcast = publish(origin, Path.from("test"));
+	const producer = defined(broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+	const remote = wireOf(client).consume(Path.from("test"));
+	try {
+		const reader = remote.track("audio").subscribe({ ranges: [start === "oldest" ? {} : LATEST] });
+		const empty = reader.answered();
+		expect(await settlesWithin(empty, clock, Duration.secs(1))).toBe(says);
+		const group = hooks.appendNext(producer);
+		group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.fromMillis(0) });
+		group.finish();
+		expect((await reader.largest())?.group).toBe(0n);
+		expect((await empty)?.group).toBe(says ? undefined : 0n);
+		expect((await reader.answered())?.group).toBe(0n);
+	} finally {
+		remote.close();
+		broadcast.close();
+		client.abort();
+		server.abort();
+	}
+});
+
+// A publisher starts a live join at the latest group at its newest one, which may hold no frame yet and
 // so counts neither in the largest it reports nor where the copy resolves the start. The copy keeps
 // the publisher's start, so a reader waiting on each group in sequence starts there rather than
 // waiting below it for groups that never arrive. Mirrors the Rust
@@ -547,10 +590,7 @@ test("integration: lite-07 starts an ordered read at a live join over a frameles
 	const newest = hooks.appendNext(producer);
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscription = withMax({
-		delay: { max: null },
-		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
-	});
+	const subscription: Subscription = { ranges: [LATEST] };
 	const reader = remote.track("video").subscribe(subscription).ordered();
 	const sibling = remote.track("video").subscribe(subscription);
 	try {
@@ -587,10 +627,7 @@ test("integration: lite-07 joins a late live join at the live edge", async () =>
 	hooks.appendNext(producer).finish();
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscription = withMax({
-		delay: { max: null },
-		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
-	});
+	const subscription: Subscription = { ranges: [LATEST] };
 	const first = remote.track("video").subscribe(subscription);
 	let late: ReturnType<typeof first.ordered> | undefined;
 	try {
@@ -978,7 +1015,7 @@ test("integration: a locally raised group error reaches the peer as its own code
 	server.abort();
 });
 
-test("integration: subscribing to an unserved broadcast is refused as NotFound", async () => {
+test("integration: subscribing to a broadcast already gone is refused as Unroutable", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const origin = new OriginProducer();
 
@@ -996,7 +1033,7 @@ test("integration: subscribing to an unserved broadcast is refused as NotFound",
 	const track = remote.track("video").subscribe();
 	const err = await withTimeout(Promise.resolve(track.closed), Duration.millis(1000), "track never closed");
 	expect(err).toBeInstanceOf(StreamError);
-	expect((err as StreamError).code).toBe(StreamCode.NotFound);
+	expect((err as StreamError).code).toBe(StreamCode.Unroutable);
 
 	remote.close();
 	client.abort();
@@ -1922,7 +1959,7 @@ test("integration: a blind handle picks up a publisher that arrives late", async
 	// Nobody publishes the path yet, so a subscribe is how the caller finds out. That kills the
 	// track, not the handle: a consumed broadcast is scoped to the path, not to one publisher.
 	await expect(blind.track("video").subscribe().ordered().readFrame().then(frameText)).rejects.toMatchObject({
-		code: StreamCode.NotFound,
+		code: StreamCode.Unroutable,
 	});
 	expect(watched.active.peek()).toBe(blind);
 
@@ -2055,7 +2092,6 @@ async function runOriginFlow(protocol: string, versions?: string[]) {
 
 	// Consuming through the origin reaches the wire.
 	const remote = await routed(reader, Path.from("test"));
-	if (!remote) throw new Error("expected the origin to route the broadcast");
 	const track = remote.track("video").subscribe().ordered();
 	expect(await track.readFrame().then(frameText)).toBe("hello");
 
@@ -2104,8 +2140,7 @@ test("origin: remote entries retract when the session dies, local ones survive",
 
 	// The local publish is not the session's to take.
 	const local = await routed(reader, Path.from("mine"));
-	expect(local).toBeDefined();
-	local?.close();
+	local.close();
 
 	watching.close();
 	mine.close();
@@ -2144,7 +2179,6 @@ test("origin: one origin on both directions consumes locally and never echoes", 
 	defined(mine.createTrack("chat", { timescale: Timescale.MILLI }));
 	const reader = shared.consume();
 	const loopback = await routed(reader, Path.from("from-client"));
-	if (!loopback) throw new Error("expected a local route");
 	const track = loopback.track("chat").subscribe();
 	expect(track).toBeDefined();
 	track.close();
@@ -2598,7 +2632,6 @@ test("origin: overlapping sessions carrying one path fail over", async () => {
 	await clock.advance(Duration.millis(50));
 
 	const remote = await routed(reader, Path.from("redundant"));
-	if (!remote) throw new Error("route black-holed despite a live session");
 	const track = remote.track("chat").subscribe().ordered();
 	expect(await track.readFrame().then(frameText)).toBe("still here");
 
@@ -2978,7 +3011,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 				await yieldNow();
 			}
 			const group = frame.finish();
-			group.writeFrame(textFrame("after"));
+			group.writeFrame(textFrame("after", Timestamp.fromMillis(6)));
 			group.finish();
 		})();
 
@@ -3412,3 +3445,74 @@ test.each([Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 		backup.allocator.close();
 	},
 );
+
+// A live reader sharing a cold copy with a reader of all history gets only the groups within its max age
+// of the largest its upstream reported, however the older ones land: each is the newest held when it
+// lands oldest first. One whose end has yet to land is handed out rather than held, and expires once its end
+// or a successor does. Mirrors the Rust
+// `a_live_reader_sharing_a_cold_copy_with_history_gets_only_fresh_groups`.
+test("lite-07 a live reader sharing a cold copy with history gets only fresh groups", async () => {
+	const starts = [0n, 1000n, 2000n, 3000n, 4000n];
+	for (const end of ["next", "short", "unsaid"]) {
+		for (const burst of [false, true]) {
+			for (const liveFirst of [false, true]) {
+				const label = `end=${end}, burst=${burst}, liveFirst=${liveFirst}`;
+				using clock = manual();
+				const pair = createMockTransportPair(Lite.ALPN_07);
+				const origin = new OriginProducer();
+				const [client, server] = await Promise.all([
+					connect(url, { transport: pair.client }),
+					accept(pair.server, url, { publish: origin.consume() }),
+				]);
+				const broadcast = publish(origin, Path.from("live"));
+				const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+				for (const start of starts) {
+					const group = hooks.appendEmpty(track, Timestamp.fromMillis(Number(start)));
+					group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(start))));
+					if (end === "unsaid") group.finish();
+					else group.finishAt(start + (end === "next" ? 1000n : 10n));
+				}
+				// The sessions' own streams go through first.
+				await clock.advance(Duration.millis(1000));
+				pair.server.holdUnis();
+				const remote = wireOf(client).consume(Path.from("live"));
+				const readers: { close(): void }[] = [];
+				const read = async (max: Duration | null) => {
+					const reader = remote.track("video").subscribe(withMax({ order: "ascending", delay: { max } }));
+					readers.push(reader);
+					const got: GroupConsumer[] = [];
+					void (async () => {
+						for (let group = await reader.recvGroup(); group; group = await reader.recvGroup())
+							got.push(group);
+					})().catch(() => {});
+					await clock.advance(Duration.millis(10));
+					return got;
+				};
+				const live = Duration.millis(1500);
+				const first = await read(liveFirst ? live : null);
+				const second = await read(liveFirst ? null : live);
+				const [fresh, all] = liveFirst ? [first, second] : [second, first];
+				while (!burst && pair.server.heldUnis() > 0) {
+					pair.server.releaseOldestUni();
+					await clock.advance(Duration.millis(10));
+				}
+				pair.server.release();
+				// Within the budget still, so only media time expires a group held.
+				await clock.advance(Duration.millis(500));
+				const sorted = (groups: GroupConsumer[]) =>
+					groups
+						.filter((group) => group.expired.peek() === undefined)
+						.map((group) => group.start)
+						.sort((a, b) => Number(a - b));
+				expect(sorted(fresh), `${label}: live`).toEqual(starts.slice(end === "short" ? 3 : 2));
+				expect(sorted(all), `${label}: history`).toEqual(starts);
+				for (const group of [...fresh, ...all]) group.close();
+				for (const reader of readers) reader.close();
+				remote.close();
+				broadcast.close();
+				client.abort();
+				server.abort();
+			}
+		}
+	}
+});

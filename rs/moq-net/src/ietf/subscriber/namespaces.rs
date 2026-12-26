@@ -211,6 +211,7 @@ impl kio::Task for Exchange {
 						ExchangeState::Running(NamespaceSubscription::new(subscriber, stream, prefix, snapshot, live));
 				}
 				ExchangeState::Running(request) => break ready!(request.poll(waiter)),
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				ExchangeState::Done => panic!("Exchange polled after it finished"),
 			}
 		};

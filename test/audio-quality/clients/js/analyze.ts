@@ -4,8 +4,9 @@
  * Reads what the row left: `<tag>.ndjson` and `<tag>.page.json` from the driver, and the shaper's log,
  * exit status, and start from run.sh. A row shaped by a profile file whose downlink rate steps, as the
  * A/V rows are, names it with `--shaper-profile`, and its video is graded against those steps.
+ * `--ladder` names what an A/V row's publisher encoded, for the bitrates its catalog leaves out.
  *
- *     bun analyze.ts --run <run dir> --row <tag> [--warmup 5] [--shaper-profile <profile.toml>]
+ *     bun analyze.ts --run <run dir> --row <tag> [--warmup 5] [--shaper-profile <profile.toml>] [--ladder <ladder.json>]
  *
  * @module
  */
@@ -14,6 +15,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { analyze } from "./src/analyze.ts";
 import {
+	type Encoded,
 	type Environment,
 	METRICS,
 	type Ms,
@@ -32,10 +34,13 @@ const { values } = parseArgs({
 		row: { type: "string" },
 		warmup: { type: "string", default: "5" },
 		"shaper-profile": { type: "string" },
+		ladder: { type: "string" },
 	},
 });
 if (!values.run || !values.row) {
-	console.error("usage: analyze.ts --run <run dir> --row <tag> [--warmup 5] [--shaper-profile <profile.toml>]");
+	console.error(
+		"usage: analyze.ts --run <run dir> --row <tag> [--warmup 5] [--shaper-profile <profile.toml>] [--ladder <ladder.json>]",
+	);
 	process.exit(2);
 }
 const run = values.run;
@@ -64,12 +69,13 @@ function shaperOf(): Shaper | null {
 	const counters = (direction: "up" | "down"): ShaperCounters | null => {
 		const match = log.match(
 			new RegExp(
-				`${direction}: (\\d+) packets, (\\d+) lost, (\\d+) overflowed, (\\d+) throttled, (\\d+) delayed, (\\d+) reordered`,
+				`${direction}: (\\d+) packets, (\\d+) lost, (\\d+) overflowed, (\\d+) throttled, (\\d+) delayed, (\\d+) reordered(?:, (\\d+) dropped at the socket)?`,
 			),
 		);
 		if (!match) return null;
-		const [packets, lost, overflowed, throttled, delayed, reordered] = match.slice(1).map(Number) as number[];
-		return { packets, lost, overflowed, throttled, delayed, reordered } as ShaperCounters;
+		const [packets, lost, overflowed, throttled, delayed, reordered] = match.slice(1, 7).map(Number) as number[];
+		const socketDropped = match[7] === undefined ? null : Number(match[7]);
+		return { packets, lost, overflowed, throttled, delayed, reordered, socketDropped } as ShaperCounters;
 	};
 	const seed = log.match(/seed (\d+)/)?.[1];
 	return {
@@ -122,6 +128,7 @@ const summary = analyze({
 	notes: page?.notes ?? [],
 	shaper: shaperOf(),
 	schedule: scheduleOf(values["shaper-profile"], page?.environment?.timeOrigin),
+	encoded: values.ladder === undefined ? undefined : (JSON.parse(readFileSync(values.ladder, "utf8")) as Encoded),
 	warmupMs: Number.parseFloat(values.warmup) * 1000,
 });
 await Bun.write(join(run, `${tag}.summary.json`), JSON.stringify(summary, null, 1));

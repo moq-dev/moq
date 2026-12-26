@@ -81,8 +81,9 @@ public final class Client: Sendable {
     /// it stayed up 1s.
     ///
     /// Throws the first dial's error instead, such as `MoqError.Connect` or a refused credential
-    /// (see `isAuth`), and never retries it: call again to retry. Once established, the session
-    /// reconnects with backoff unless `once` is set. Cancelling the surrounding `Task`, or
+    /// (see `isAuth`), and never retries it: call again to retry. Unless `once` is set, a relay
+    /// out of capacity (`TOO_MANY_REQUESTS`) is redialed with backoff, as is an established
+    /// session. Cancelling the surrounding `Task`, or
     /// `cancel()`, stops the dial.
     public func connect(to url: String) async throws -> Session {
         Session(try await ffi.connect(url: url))

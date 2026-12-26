@@ -525,3 +525,50 @@ fn track_resync_needs_two_empty_offers() {
 		}
 	}
 }
+
+/// A handover is offered by one endpoint alone, for what it serves, and is off until its SETUP
+/// says so.
+#[test]
+fn handover_is_the_peers_empty_offer() {
+	let version = Version::Lite07;
+	let offer = Setup {
+		handover: true,
+		..Default::default()
+	};
+	let wire = offer.encode_bytes(version).unwrap();
+	assert_eq!(&wire[..], [3, 1, 9, 0]);
+	assert_eq!(Setup::decode_slice(&wire, version).unwrap().0, offer);
+	assert!(Setup::decode_slice(&[4, 1, 9, 1, 1], version).is_err());
+	assert!(offer.encode_bytes(Version::Lite06).is_err());
+	for handover in [false, true] {
+		let peer = PeerSetup::new(false, crate::transport::Address::Setup);
+		assert!(!peer.handover());
+		peer.set(Setup {
+			handover,
+			..Default::default()
+		})
+		.unwrap();
+		assert_eq!(peer.handover(), handover);
+	}
+}
+
+/// Leaving a session sends no GOAWAY while the peer may be a relay, an older one taking it for
+/// the whole node draining, and sends one to a peer known to be a leaf.
+#[test]
+fn leaving_spares_only_a_possible_relay_a_goaway() {
+	let node = Some(crate::route::NodeName::new(crate::NodeId::new(7).unwrap()));
+	for (declared, sends) in [(None, false), (Some(node), false), (Some(None), true)] {
+		let peer = PeerSetup::new(false, crate::transport::Address::Setup);
+		let (handle, protocol) = crate::goaway::Handle::new(true);
+		let handle = handle.with_relay(peer.relay());
+		if let Some(node) = declared {
+			peer.set(Setup {
+				node,
+				..Default::default()
+			})
+			.unwrap();
+		}
+		handle.leave().unwrap();
+		assert_eq!(protocol.poll_triggered(&kio::Waiter::noop()).is_ready(), sends);
+	}
+}

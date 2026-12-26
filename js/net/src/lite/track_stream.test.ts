@@ -3,9 +3,10 @@
 
 import { describe, expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { useManualClock } from "../clock.test-util.ts";
 import { SessionCode } from "../error.ts";
 import { randomHop } from "../hop.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, settlesWithin } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream } from "../stream.ts";
@@ -19,6 +20,8 @@ import { encodeSubscribeResponse, Subscribe, SubscribeStart } from "./subscribe.
 import { Subscriber } from "./subscriber.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import { ALPN_05, hasRanges, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (version) => {
 	/** A subscriber whose publisher the test plays by hand, up to the SUBSCRIBE. */

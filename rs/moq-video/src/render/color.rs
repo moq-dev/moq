@@ -3,14 +3,62 @@
 use crate::Color;
 use crate::color::Range;
 
-/// The uniform the shader multiplies each sample by: a column-major 3x3 matrix
-/// padded to WGSL's 16-byte column stride, then the offsets to subtract from
-/// (Y, U, V) before the multiply.
+/// The YUV to RGB conversion for one color space, as a shader uniform.
+///
+/// [`WGSL`](Self::WGSL) declares the matching struct and the function that
+/// applies it, so a shader sampling an [`Imported`](super::Imported) frame's
+/// planes converts exactly as [`Renderer`](super::Renderer) does. The default is
+/// the identity, for a [`Layout::Rgba`](super::Layout::Rgba) frame that needs
+/// something bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Conversion {
+	/// A column-major 3x3 matrix padded to WGSL's 16-byte column stride, then
+	/// the offsets to subtract from (Y, U, V) before the multiply.
+	uniform: [f32; 16],
+}
+
+impl Default for Conversion {
+	fn default() -> Self {
+		#[rustfmt::skip]
+		let uniform = [
+			1.0, 0.0, 0.0, 0.0,
+			0.0, 1.0, 0.0, 0.0,
+			0.0, 0.0, 1.0, 0.0,
+			0.0, 0.0, 0.0, 0.0,
+		];
+		Self { uniform }
+	}
+}
+
+impl Conversion {
+	/// WGSL declaring `struct MoqConversion` and
+	/// `fn moq_yuv_to_rgb(yuv: vec3<f32>, conversion: MoqConversion) -> vec3<f32>`,
+	/// to prepend to a shader of your own.
+	///
+	/// The function takes normalized samples as the plane textures return them
+	/// and gives gamma-encoded RGB clamped to `0..=1`.
+	pub const WGSL: &'static str = include_str!("color.wgsl");
+
+	/// The conversion from `color` to full-range RGB.
+	pub fn new(color: Color) -> Self {
+		Self {
+			uniform: uniform(color),
+		}
+	}
+
+	/// The bytes of a WGSL `MoqConversion`, to write into a uniform or storage
+	/// buffer at an offset aligned to 16.
+	pub fn to_bytes(self) -> [u8; 64] {
+		bytemuck::cast(self.uniform)
+	}
+}
+
+/// The matrix and offsets of a [`Conversion`].
 ///
 /// Deriving the matrix from `kr`/`kb` rather than pasting the usual table of
 /// magic constants means a new color space is two numbers, and the limited
 /// range scaling stays in one place.
-pub(super) fn uniform(color: Color) -> [f32; 16] {
+fn uniform(color: Color) -> [f32; 16] {
 	let (kr, kb) = color.matrix.weights();
 	let kg = 1.0 - kr - kb;
 	// The inverse of the RGB -> YCbCr matrix, which is fully determined by
@@ -49,78 +97,4 @@ pub(super) fn uniform(color: Color) -> [f32; 16] {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// Convert one YUV triple through the same math the shader runs, so the
-	/// expectations below read as pixels rather than matrix entries.
-	fn convert(color: Color, yuv: [f32; 3]) -> [f32; 3] {
-		let u = uniform(color);
-		let offset = [u[12], u[13], u[14]];
-		let (y, cb, cr) = (yuv[0] - offset[0], yuv[1] - offset[1], yuv[2] - offset[2]);
-		[
-			u[0] * y + u[4] * cb + u[8] * cr,
-			u[1] * y + u[5] * cb + u[9] * cr,
-			u[2] * y + u[6] * cb + u[10] * cr,
-		]
-	}
-
-	fn assert_rgb(actual: [f32; 3], expected: [f32; 3]) {
-		for (a, e) in actual.iter().zip(expected.iter()) {
-			assert!((a - e).abs() < 0.01, "got {actual:?}, expected {expected:?}");
-		}
-	}
-
-	#[test]
-	fn limited_range_black_and_white_reach_the_full_rgb_range() {
-		// The whole point of the range scaling: code 16 is black, 235 is white.
-		for color in [Color::BT601, Color::BT709] {
-			assert_rgb(convert(color, [16.0 / 255.0, 0.5, 0.5]), [0.0, 0.0, 0.0]);
-			assert_rgb(convert(color, [235.0 / 255.0, 0.5, 0.5]), [1.0, 1.0, 1.0]);
-		}
-	}
-
-	#[test]
-	fn full_range_maps_zero_and_one_straight_through() {
-		for color in [
-			Color::BT601.with_range(Range::Full),
-			Color::BT709.with_range(Range::Full),
-		] {
-			assert_rgb(convert(color, [0.0, 0.5, 0.5]), [0.0, 0.0, 0.0]);
-			assert_rgb(convert(color, [1.0, 0.5, 0.5]), [1.0, 1.0, 1.0]);
-		}
-	}
-
-	#[test]
-	fn primaries_round_trip_through_the_matrix() {
-		// Encode each primary to YUV with the forward matrix, then check the
-		// shader's inverse brings it back. Catches a transposed or mis-scaled
-		// column, which a grayscale-only test would miss.
-		for color in [
-			Color::BT601.with_range(Range::Full),
-			Color::BT709.with_range(Range::Full),
-			Color::BT709,
-		] {
-			let (kr, kb) = color.matrix.weights();
-			let kg = 1.0 - kr - kb;
-			let (scale, offset) = match color.range {
-				Range::Limited => (219.0 / 255.0, 16.0 / 255.0),
-				Range::Full => (1.0, 0.0),
-			};
-			let chroma_scale = match color.range {
-				Range::Limited => 224.0 / 255.0,
-				Range::Full => 1.0,
-			};
-
-			for rgb in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.3, 0.6, 0.9]] {
-				let luma = kr * rgb[0] + kg * rgb[1] + kb * rgb[2];
-				let yuv = [
-					luma * scale + offset,
-					(rgb[2] - luma) / (2.0 * (1.0 - kb)) * chroma_scale + 0.5,
-					(rgb[0] - luma) / (2.0 * (1.0 - kr)) * chroma_scale + 0.5,
-				];
-				assert_rgb(convert(color, yuv), rgb);
-			}
-		}
-	}
-}
+mod tests;

@@ -14,12 +14,12 @@ cache-rev:
     set -euo pipefail
     api=repos/moq-dev/moq/actions
     for ((page=1; ; page++)); do
-        runs=$(gh api "$api/workflows/cache.yml/runs?branch=main&event=push&per_page=100&page=$page" \
-            --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
+        runs=$(gh api "$api/workflows/cache.yml/runs?branch=main&per_page=100&page=$page" \
+            --jq '.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch") | [.id, .head_sha] | @tsv')
         [[ -n "$runs" ]] || break
         while IFS=$'\t' read -r run rev; do
             published=$(gh api "$api/runs/$run/jobs" \
-                --jq 'any(.jobs[]; .name == "Runtime (ubuntu-24.04)" and .conclusion == "success")')
+                --jq 'any(.jobs[]; (.name == "Runtime publish (ubuntu-24.04)" or .name == "Runtime (ubuntu-24.04)") and .conclusion == "success")')
             if [[ "$published" == true ]]; then
                 echo "$rev"
                 exit 0
@@ -63,22 +63,27 @@ action-smoke:
     set -euo pipefail
     just --version
 
-# Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, that every benchmark test Nightly filters on still exists in the Rust sources, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
+# Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, and that the Rust selector still holds for the live Rust sources.
 check:
     sh/xtask jobs check
 
-# Repository tooling tests: all of them, or given CHANGED, a file listing the
-# paths the merge gate's `tooling` module matched, those sh/gh/tooling-tests.py
-# picks. Nightly's full gate runs them all.
-test changed="--all":
-    sh/xtask jobs test {{ quote(changed) }}
+# Repository tooling tests, which sh/gh/tooling-tests.py finds: all of them, or
+# given CHANGED, a file listing the paths the merge gate's `tooling` module
+# matched, those it picks. GROUP keeps to one of quest.toml's `tooling` tasks.
+# Nightly's full gate runs them all.
+test changed="--all" group="":
+    sh/xtask jobs test -- {{ quote(changed) }} {{ if group == "" { "" } else { quote(group) } }}
+
+# Run comma-separated recipes in turn, each even when an earlier one fails: `just gh recipes "rs multicast, test drain"`.
+recipes list:
+    bash sh/gh/recipes.sh {{ quote(list) }}
 
 # Release workflow helpers, e.g. `just gh release parse-version moq-cli`.
 [positional-arguments]
 release *args:
     sh/gh/release.sh "$@"
 
-# Post a failed run to Discord, file a failed publish as an issue, or check alert coverage.
+# Post a failed run to Discord, file a failed publish or Weekly release Gate as an issue, or check alert coverage.
 [positional-arguments]
 alert *args:
     sh/gh/alert.sh "$@"
@@ -130,12 +135,17 @@ gst-formula *args:
 nightly group:
     sh/gh/nightly.sh {{ quote(group) }}
 
+# Post a CI job's status, tests, and benchmarks to Kixel Quest.
+[positional-arguments]
+ci-post *args:
+    sh/gh/ci-post.sh "$@"
+
 # Convert, validate, and stage nightly benchmark history.
 [positional-arguments]
 benchmark-report *args:
     python3 sh/gh/bench-report.py "$@"
 
-# Select shared native artifacts or check an upstream FFI publisher.
+# Select and stage shared native artifacts for the FFI publishers.
 [positional-arguments]
 ffi *args:
     python3 sh/gh/ffi.py "$@"

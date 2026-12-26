@@ -23,7 +23,7 @@ export function codecKey(codec: string): Codec | undefined {
 // Seconds of the budget the bucket holds: the most a link at exactly the budget queues, short of a
 // scene cut, which no prediction sees coming. Measured in Chrome on 720p30 VP9 and AV1, 0.25 s keeps
 // a high-motion clip at 1.10x its cap over any second (0.5 s: 1.24x) for half a QP of quality.
-const WINDOW = 0.25;
+export const WINDOW = 0.25;
 
 // The bucket level a run of delta frames settles at, leaving the rest for keyframes.
 const TARGET = 0.5;
@@ -52,6 +52,25 @@ const KEY_RATIO = 2;
 // A frame inside the encoder: its timestamp, QP, and predicted size in bits.
 type Pending = { timestamp: number; qp: number; bits: number };
 
+/** A leaky bucket of what an encoder spent, draining at its budget. */
+export class Bucket {
+	/** What it holds, as of the last {@link drain}. */
+	level = 0;
+	// In microseconds.
+	#at?: number;
+
+	/** Empty the bucket by `rate` per second up to `timestamp`, in microseconds. */
+	drain(timestamp: number, rate: number): void {
+		if (this.#at !== undefined && timestamp > this.#at) this.fill((-rate * (timestamp - this.#at)) / 1_000_000);
+		this.#at = timestamp;
+	}
+
+	/** Add `amount`, or take it back when negative. */
+	fill(amount: number): void {
+		this.level = Math.max(0, this.level + amount);
+	}
+}
+
 /**
  * Per-frame QP for WebCodecs' quantizer mode: a constant quality QP, raised only as far as keeps the
  * output under a hard peak at the budget.
@@ -68,9 +87,7 @@ export class Quantizer {
 	// The QP increase that halves a frame.
 	readonly #halving: number;
 
-	// Bits in the bucket, as of `#at` microseconds.
-	#level = 0;
-	#at?: number;
+	readonly #bucket = new Bucket();
 	// The microseconds between the last two encoded frames, and the last one's timestamp.
 	#interval = 1_000_000 / 30;
 	#encoded?: number;
@@ -102,13 +119,13 @@ export class Quantizer {
 	 * grant is zero, so the backlog never passes the window by more than a frame.
 	 */
 	admit(timestamp: number, bitrate: number): boolean {
-		this.#drain(timestamp, bitrate);
-		return this.#level < bitrate * WINDOW;
+		this.#bucket.drain(timestamp, bitrate);
+		return this.#bucket.level < bitrate * WINDOW;
 	}
 
 	/** The QP for an admitted frame at `timestamp`, under a budget of `bitrate` bits per second. */
 	next(timestamp: number, key: boolean, bitrate: number): number {
-		this.#drain(timestamp, bitrate);
+		this.#bucket.drain(timestamp, bitrate);
 		// Between encoded frames, not every frame offered: a capped frame rate or a held frame drops some.
 		if (this.#encoded !== undefined && timestamp > this.#encoded) this.#interval = timestamp - this.#encoded;
 		this.#encoded = timestamp;
@@ -116,8 +133,8 @@ export class Quantizer {
 		const capacity = bitrate * WINDOW;
 		const share = (bitrate * this.#interval) / 1_000_000;
 		const allowance = key
-			? share + Math.max(0, capacity * KEY_FILL - this.#level)
-			: Math.max(share / 8, share + (capacity * TARGET - this.#level) / CATCHUP);
+			? share + Math.max(0, capacity * KEY_FILL - this.#bucket.level)
+			: Math.max(share / 8, share + (capacity * TARGET - this.#bucket.level) / CATCHUP);
 
 		const complexity = key ? Math.max(this.#key, (this.#delta ?? 0) * KEY_RATIO) : (this.#delta ?? this.#key);
 		let qp = Math.max(Math.ceil(this.#halving * Math.log2(complexity / allowance)), this.#base);
@@ -127,7 +144,7 @@ export class Quantizer {
 
 		const bits = complexity * 2 ** (-qp / this.#halving);
 		this.#pending.push({ timestamp, qp, bits });
-		this.#level += bits;
+		this.#bucket.fill(bits);
 		return qp;
 	}
 
@@ -136,11 +153,11 @@ export class Quantizer {
 		// A frame the encoder dropped never outputs; forget its prediction.
 		while (this.#pending.length > 0 && this.#pending[0].timestamp < timestamp) {
 			const dropped = this.#pending.shift();
-			if (dropped) this.#level = Math.max(0, this.#level - dropped.bits);
+			if (dropped) this.#bucket.fill(-dropped.bits);
 		}
 		const frame = this.#pending[0]?.timestamp === timestamp ? this.#pending.shift() : undefined;
 		const bits = bytes * 8;
-		this.#level = Math.max(0, this.#level + bits - (frame?.bits ?? 0));
+		this.#bucket.fill(bits - (frame?.bits ?? 0));
 		if (!frame) return;
 
 		// By what the encoder made, which may be a keyframe nobody asked for.
@@ -148,14 +165,6 @@ export class Quantizer {
 		if (key) this.#key = complexity;
 		else if (this.#delta === undefined || complexity > this.#delta) this.#delta = complexity;
 		else this.#delta += (complexity - this.#delta) * SMOOTH;
-	}
-
-	// Empty the bucket at `bitrate` up to `timestamp`.
-	#drain(timestamp: number, bitrate: number): void {
-		if (this.#at !== undefined && timestamp > this.#at) {
-			this.#level = Math.max(0, this.#level - (bitrate * (timestamp - this.#at)) / 1_000_000);
-		}
-		this.#at = timestamp;
 	}
 }
 
@@ -211,7 +220,7 @@ export async function probeScale(
 					() => false,
 				),
 			]);
-			if (flushed === undefined) return;
+			if (flushed === undefined || effect.abort.aborted) return;
 			if (!flushed) break;
 			sizes.push(size);
 		}

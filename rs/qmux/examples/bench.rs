@@ -9,7 +9,7 @@
 //! and receiving alike.
 //!
 //! It reports process CPU time (user plus system), not wall clock, so it still means
-//! something under a profiler; `bench/README.md` shows how to run and profile it.
+//! something under a profiler; `bench/rust/README.md` shows how to run and profile it.
 //!
 //! ```bash
 //! cargo run --release --manifest-path rs/qmux/Cargo.toml --example bench -- --transport ws,wss --sessions 1,64 --size 300

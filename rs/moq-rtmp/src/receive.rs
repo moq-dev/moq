@@ -352,7 +352,7 @@ mod tests {
 		assert_eq!(receive.read(&mut media).await.unwrap(), 1);
 
 		let mut next = Box::pin(receive.read(&mut media[1..]));
-		assert!(futures::poll!(&mut next).is_pending(), "the burst is spent");
+		assert!(futures_util::poll!(&mut next).is_pending(), "the burst is spent");
 		tokio::time::advance(Duration::from_secs(1)).await;
 		assert_eq!(next.await.unwrap(), 1, "the cap earns one more byte");
 

@@ -1,4 +1,6 @@
 import { Queue } from "./queue.ts";
+import { Ready, type Waiter } from "./ready.ts";
+
 /** Prioritized send scheduler for a QMux session.
  *
  * A single writer loop owns the socket. Frames are written in priority order:
@@ -7,6 +9,10 @@ import { Queue } from "./queue.ts";
  * convention - larger value is sent first), with round-robin among equal
  * priorities. Prioritization only bites under backpressure; when the sink has
  * room every frame is written as soon as it's queued.
+ *
+ * On the record-framed drafts, whatever is queued when the sink has room shares
+ * one record, still in priority order, saving a WebSocket frame (and its mask and
+ * TLS record) for each one. Nothing ever waits for company.
  *
  * The backpressure source is abstracted behind {@link SendSink}: the ponyfill
  * reports its `bufferedAmount` backlog itself, while {@link BacklogSink} counts
@@ -18,10 +24,9 @@ export interface SendSink {
 	/** Resolve once the sink can accept another write without exceeding its
 	 *  high-water mark. Rejects if the socket is closed/errored. */
 	ready(): Promise<void>;
-	/** Write bytes to the socket, resolving once the write is accepted. Rejects
-	 *  if the write fails - the scheduler must observe this rather than resolve
-	 *  the frame's promise as if it succeeded. */
-	write(bytes: Uint8Array): Promise<void>;
+	/** Hand bytes to the socket, which `ready` then waits on. A failure surfaces
+	 *  there and in `closed`. */
+	write(bytes: Uint8Array): void;
 	/** Synchronous backpressure probe: true when the sink can take a write now
 	 *  without buffering past its high-water mark. Used to drop datagrams the
 	 *  instant the transport starts queuing, rather than letting them pile up
@@ -40,6 +45,8 @@ export interface SendSink {
  *  (resizable) high-water mark. Each write resolves once the socket holds it. */
 export class WritableStreamSink implements SendSink {
 	#writer: WritableStreamDefaultWriter<Uint8Array>;
+	// Settles once the socket holds every write so far.
+	#written: Promise<void> = Promise.resolve();
 
 	constructor(writable: WritableStream<Uint8Array>) {
 		this.#writer = writable.getWriter();
@@ -53,9 +60,10 @@ export class WritableStreamSink implements SendSink {
 		return this.#writer.ready;
 	}
 
-	write(bytes: Uint8Array): Promise<void> {
-		// Propagate failures so the scheduler can reject the frame's promise.
-		return this.#writer.write(bytes);
+	write(bytes: Uint8Array): void {
+		this.#written = this.#writer.write(bytes);
+		// Reported by `ready`, `closed`, and `flush`.
+		this.#written.catch(() => {});
 	}
 
 	wantsMore(): boolean {
@@ -66,8 +74,8 @@ export class WritableStreamSink implements SendSink {
 	}
 
 	flush(): Promise<void> {
-		// A resolved write is already in the socket, which flushes it before closing.
-		return Promise.resolve();
+		// Writes finish in order, and the socket flushes what it holds before closing.
+		return this.#written;
 	}
 }
 
@@ -107,8 +115,7 @@ export class BacklogSink implements SendSink {
 		}
 	}
 
-	write(bytes: Uint8Array): Promise<void> {
-		if (this.#error) return Promise.reject(this.#error);
+	write(bytes: Uint8Array): void {
 		const size = bytes.byteLength;
 		this.#pending += size;
 		this.#writer.write(bytes).then(
@@ -121,7 +128,6 @@ export class BacklogSink implements SendSink {
 				this.#notify();
 			},
 		);
-		return this.ready();
 	}
 
 	wantsMore(): boolean {
@@ -142,26 +148,32 @@ export class BacklogSink implements SendSink {
 	}
 }
 
-/** One stream's single in-flight frame, awaiting its turn on the wire. */
-interface Waiter {
-	seq: number;
-	bytes: Uint8Array;
-	resolve: () => void;
-	reject: (err: Error) => void;
-}
-
 export interface SchedulerOptions {
 	/** The connection's opening frame, written before anything else. A close
 	 *  never drops it, since the peer rejects any other frame first. */
 	first?: Uint8Array;
-	/** Called after each frame is actually written (to track send activity). */
+	/** Called after each write, once the sink has room again (to track send activity). */
 	onActivity?: () => void;
 	/** Called once if the sink fails, after which nothing more is sent. */
 	onFail?: (err: Error) => void;
 	/** Encodes the next pending update (MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA), or
 	 *  returns undefined once none is owed. Polled after {@link SendScheduler.notify}. */
 	pending?: () => Uint8Array | undefined;
+	/** The most bytes of frames to pack into one write, read before each; a larger frame
+	 *  goes alone. Omit it to write every frame alone. */
+	maxRecordSize?: () => number;
 }
+
+/** Frames bound for one write, and the streams it finishes, to tell once the sink has it. */
+interface Batch {
+	frames: Uint8Array[];
+	size: number;
+	waiters: Waiter[];
+}
+
+/** The largest window update {@link SchedulerOptions.pending} encodes: a one-byte type, a
+ *  stream ID, and a limit. Taking one commits to sending it, so there must be room first. */
+const MAX_UPDATE_SIZE = 1 + 8 + 8;
 
 /** Default `sendOrder` for streams that don't set one. */
 export const DEFAULT_SEND_ORDER = 0;
@@ -188,6 +200,7 @@ export class SendScheduler {
 	// `#pending` for the newest values when it next writes, so one is owed at most per
 	// window however often credit returns.
 	#pending: () => Uint8Array | undefined;
+	#maxRecordSize: () => number;
 	#notified = false;
 
 	// Control frames where only the newest matters (QX_PING requests and
@@ -198,14 +211,14 @@ export class SendScheduler {
 	// Datagrams: serviced after control, ahead of stream data. Bounded and lossy
 	// (unlike #control) since unreliable datagrams are meant to be droppable -
 	// shed on transport backpressure or a full lane.
-	#datagrams: Uint8Array[] = [];
+	#datagrams = new Queue<Uint8Array>();
 
 	// Per-stream send priority and the single pending frame per ready stream.
-	// Invariant: a stream has at most one Waiter at a time, because its writer
-	// task awaits each enqueue before producing the next frame. This keeps
-	// per-stream byte order (offsets) sequential.
+	// Invariant: a stream has at most one Waiter at a time: its later frames are
+	// pulled through `next` as each is taken, and its writer task awaits each
+	// enqueue. This keeps per-stream byte order (offsets) sequential.
 	#sendOrders = new Map<bigint, number>();
-	#ready = new Map<bigint, Waiter>();
+	#ready = new Ready();
 	#seq = 0;
 
 	// Resolver for the loop when it's parked with no work.
@@ -218,6 +231,7 @@ export class SendScheduler {
 		this.#onActivity = options?.onActivity ?? (() => {});
 		this.#onFail = options?.onFail ?? (() => {});
 		this.#pending = options?.pending ?? (() => undefined);
+		this.#maxRecordSize = options?.maxRecordSize ?? (() => 0);
 		// Start the writer loop. It never rejects - failures are captured by #fail.
 		void this.#run(options?.first);
 		// A write the sink already accepted can fail while the loop is parked.
@@ -268,16 +282,18 @@ export class SendScheduler {
 	}
 
 	/** Set (or update) a stream's send priority. Takes effect immediately,
-	 *  including for the stream's already-queued frame (priority is read at
-	 *  selection time), so promoting a stream lets it jump a lower-priority
+	 *  including for the stream's already-queued frame, so promoting a stream lets it jump a lower-priority
 	 *  backlog without reordering its own bytes. */
 	setSendOrder(streamId: bigint, order: number): void {
 		this.#sendOrders.set(streamId, order);
+		this.#ready.reorder(streamId, order);
 	}
 
-	/** Queue a stream-data frame. Resolves once the sink accepts the bytes;
-	 *  rejects if the session closes or the stream is dropped first. */
-	enqueueStream(streamId: bigint, bytes: Uint8Array): Promise<void> {
+	/** Queue a stream-data frame, and whatever `next` returns as each frame is taken for
+	 *  a write, so a stream with more to send never misses its turn to a lower priority.
+	 *  Resolves once the sink takes the last of them, whether or not the socket has
+	 *  drained them. Rejects if the session closes or the stream is dropped first. */
+	enqueueStream(streamId: bigint, bytes: Uint8Array, next?: () => Uint8Array | undefined): Promise<void> {
 		if (this.#closed) return Promise.reject(this.#closed);
 		// Enforce the one-frame-per-stream invariant: a producer must await each
 		// enqueue before the next. A duplicate would orphan the previous promise.
@@ -285,7 +301,8 @@ export class SendScheduler {
 			return Promise.reject(new Error(`stream ${streamId} already has a queued frame`));
 		}
 		return new Promise<void>((resolve, reject) => {
-			this.#ready.set(streamId, { seq: this.#seq++, bytes, resolve, reject });
+			const order = this.#sendOrders.get(streamId) ?? DEFAULT_SEND_ORDER;
+			this.#ready.push({ id: streamId, order, seq: this.#seq++, bytes, next, resolve, reject });
 			this.#signal();
 		});
 	}
@@ -293,11 +310,7 @@ export class SendScheduler {
 	/** Drop a stream's pending data (reset / abort). Rejects its in-flight frame. */
 	dropStream(streamId: bigint, err: Error): void {
 		this.#sendOrders.delete(streamId);
-		const waiter = this.#ready.get(streamId);
-		if (waiter) {
-			this.#ready.delete(streamId);
-			waiter.reject(err);
-		}
+		this.#ready.remove(streamId)?.reject(err);
 	}
 
 	/** Forget a stream that finished cleanly (its FIN is already queued/sent).
@@ -314,14 +327,13 @@ export class SendScheduler {
 	close(err: Error, final?: Uint8Array): Promise<void> {
 		if (this.#closed) return this.#done.promise;
 		this.#closed = err;
-		for (const waiter of this.#ready.values()) waiter.reject(err);
-		this.#ready.clear();
+		this.#ready.clear(err);
 		this.#sendOrders.clear();
 		// Nothing queued means anything once closed, so the close frame goes next.
 		this.#control.clear();
 		this.#notified = false;
 		this.#latest.clear();
-		this.#datagrams.length = 0;
+		this.#datagrams.clear();
 		if (final) this.#control.push(final);
 		this.#signal();
 		return this.#done.promise;
@@ -335,29 +347,57 @@ export class SendScheduler {
 		}
 	}
 
-	/** Pick the next stream to service: highest sendOrder, oldest seq to break
-	 *  ties (round-robin, since a stream re-arms with a fresh seq each frame). */
-	#pickStream(): bigint {
-		let bestId: bigint | undefined;
-		let bestOrder = Number.NEGATIVE_INFINITY;
-		let bestSeq = Number.POSITIVE_INFINITY;
-		for (const [id, waiter] of this.#ready) {
-			const order = this.#sendOrders.get(id) ?? DEFAULT_SEND_ORDER;
-			if (order > bestOrder || (order === bestOrder && waiter.seq < bestSeq)) {
-				bestOrder = order;
-				bestSeq = waiter.seq;
-				bestId = id;
-			}
+	/** Take the queued frames that share the next write, highest priority first: control,
+	 *  window updates, pings, datagrams, then streams by sendOrder, oldest seq to break
+	 *  ties (round-robin, since a stream re-arms with a fresh seq each frame). Stops at
+	 *  the first that doesn't fit rather than let a lower-priority frame pass it. */
+	#take(): Batch {
+		const max = this.#maxRecordSize();
+		const batch: Batch = { frames: [], size: 0, waiters: [] };
+		const fits = (size: number) => batch.frames.length === 0 || batch.size + size <= max;
+		const add = (bytes: Uint8Array) => {
+			batch.frames.push(bytes);
+			batch.size += bytes.byteLength;
+		};
+
+		for (let bytes = this.#control.peek(); bytes; bytes = this.#control.peek()) {
+			if (!fits(bytes.byteLength)) return batch;
+			this.#control.shift();
+			add(bytes);
 		}
-		// Non-null: only called when #ready is non-empty.
-		return bestId as bigint;
+		while (this.#notified) {
+			if (!fits(MAX_UPDATE_SIZE)) return batch;
+			const bytes = this.#pending();
+			if (bytes) add(bytes);
+			else this.#notified = false;
+		}
+		for (const [key, bytes] of this.#latest) {
+			if (!fits(bytes.byteLength)) return batch;
+			this.#latest.delete(key);
+			add(bytes);
+		}
+		for (let bytes = this.#datagrams.peek(); bytes; bytes = this.#datagrams.peek()) {
+			if (!fits(bytes.byteLength)) return batch;
+			this.#datagrams.shift();
+			add(bytes);
+		}
+		for (let waiter = this.#ready.peek(); waiter; waiter = this.#ready.peek()) {
+			if (!fits(waiter.bytes.byteLength)) return batch;
+			this.#ready.remove(waiter.id);
+			add(waiter.bytes);
+			const bytes = waiter.next?.();
+			if (bytes) this.#ready.push({ ...waiter, seq: this.#seq++, bytes });
+			else batch.waiters.push(waiter);
+		}
+		return batch;
 	}
 
 	async #run(first?: Uint8Array): Promise<void> {
 		try {
 			if (first) {
 				await this.#sink.ready();
-				await this.#sink.write(first);
+				this.#sink.write(first);
+				await this.#sink.ready();
 				this.#onActivity();
 			}
 
@@ -380,56 +420,14 @@ export class SendScheduler {
 				// that arrives during backpressure is considered before we commit.
 				await this.#sink.ready();
 
-				if (this.#control.length > 0) {
-					const bytes = this.#control.shift() as Uint8Array;
-					await this.#sink.write(bytes);
-					this.#onActivity();
-					continue;
-				}
-
-				if (this.#notified) {
-					const bytes = this.#pending();
-					if (bytes) {
-						await this.#sink.write(bytes);
-						this.#onActivity();
-					} else {
-						this.#notified = false;
-					}
-					continue;
-				}
-
-				const latest = this.#latest.entries().next();
-				if (!latest.done) {
-					const [key, bytes] = latest.value;
-					this.#latest.delete(key);
-					await this.#sink.write(bytes);
-					this.#onActivity();
-					continue;
-				}
-
-				if (this.#datagrams.length > 0) {
-					const bytes = this.#datagrams.shift() as Uint8Array;
-					await this.#sink.write(bytes);
-					this.#onActivity();
-					continue;
-				}
-
-				if (this.#closed) break; // closed with only stream frames left (already rejected)
-				if (this.#ready.size === 0) continue;
-
-				const id = this.#pickStream();
-				const waiter = this.#ready.get(id) as Waiter;
-				this.#ready.delete(id);
-				try {
-					await this.#sink.write(waiter.bytes);
-				} catch (err) {
-					// The frame never made it; reject this stream's promise (it's no
-					// longer in #ready, so #fail wouldn't) and tear down the rest.
-					waiter.reject(err instanceof Error ? err : new Error(String(err)));
-					throw err;
-				}
+				const batch = this.#take();
+				if (batch.frames.length === 0) continue; // dropped, or no update was owed
+				this.#sink.write(join(batch));
+				// Before waiting for room again, so a stream with another write can compete for it.
+				for (const waiter of batch.waiters) waiter.resolve();
+				// A write stuck behind a dead peer is not activity.
+				await this.#sink.ready();
 				this.#onActivity();
-				waiter.resolve();
 			}
 			// Closed: the close frame counts as sent only once the socket holds it.
 			await this.#sink.flush();
@@ -444,12 +442,23 @@ export class SendScheduler {
 		if (this.#failed) return;
 		this.#failed = true;
 		this.#closed ??= err;
-		for (const waiter of this.#ready.values()) waiter.reject(err);
-		this.#ready.clear();
+		this.#ready.clear(err);
 		this.#control.clear();
 		this.#notified = false;
 		this.#latest.clear();
-		this.#datagrams.length = 0;
+		this.#datagrams.clear();
 		this.#onFail(err);
 	}
+}
+
+/** The batch as one buffer: its only frame, or a copy of them all. */
+function join({ frames, size }: Batch): Uint8Array {
+	if (frames.length === 1) return frames[0];
+	const record = new Uint8Array(size);
+	let offset = 0;
+	for (const frame of frames) {
+		record.set(frame, offset);
+		offset += frame.byteLength;
+	}
+	return record;
 }

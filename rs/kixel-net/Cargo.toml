@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -24,7 +24,12 @@ unsafe = ["kio/unsafe"]
 async = ["kio/async", "kio/runtime"]
 
 # Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
-_fuzz = ["async", "kio/sim"]
+_fuzz = ["_kixel", "async", "kio/sim"]
+
+# The `link`, `stream`, and `datagram` modules and `ALPN`, over the unpublished `kixel-00-wip` wire. Exempt
+# from semver for outside users, but a change must keep released moq crates building, which find
+# this one by a caret range. Off by default and left out of docs.rs.
+_kixel = []
 
 # `identity::wire` constructors, private to MoQ wire sessions (moq-net). Off by default
 # and left out of docs.rs.
@@ -40,18 +45,35 @@ kio = { workspace = true, features = ["macros"] }
 rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
-kla = { workspace = true }
+# This crate's own link, for its tests.
+kixel-net = { path = ".", default-features = false, features = ["_kixel"] }
+klaw = { workspace = true }
 serde_json = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
+
+# Runs whole networks on the simulated clock.
+[[test]]
+name = "stream"
+path = "tests/stream/main.rs"
+required-features = ["async"]
 
 # Not the workspace's lints: `cargo kani` sets `kani` for the route proofs. The clippy lints repeat the workspace's.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 await_holding_lock = "deny"
 await_holding_invalid_type = "deny"

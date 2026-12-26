@@ -2,7 +2,9 @@
 // version that can carry them, as a third-party moq-transport publisher's or a fine timescale's start
 // ticks may be. Their groups carry no frames: a frame's timestamp holds a scale-less key only
 // through `Number.MAX_SAFE_INTEGER`, so JS refuses one past it.
-import { expect, test } from "bun:test";
+
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
@@ -61,6 +63,7 @@ async function forward(input: BroadcastConsumer): Promise<BroadcastProducer> {
 
 for (const wire of WIRES) {
 	test(`${wire.name}: group IDs past 2^53 cross a JS relay hop`, async () => {
+		onTestFinished(new Manual().install().close);
 		const upstream = createMockTransportPair(wire.protocol);
 		const downstream = createMockTransportPair(wire.protocol);
 		const source = new OriginProducer();
@@ -112,6 +115,7 @@ for (const wire of WIRES) {
 }
 
 test("a group sequence that is not a non-negative bigint is refused where a caller passes one", async () => {
+	onTestFinished(new Manual().install().close);
 	const track = defined(new BroadcastProducer().createTrack("video"));
 	// A plain JS caller can still pass a number, which would otherwise mix with bigints later.
 	expect(() => hooks.createEmpty(track, 1 as unknown as bigint)).toThrow(TypeError);

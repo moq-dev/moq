@@ -92,7 +92,7 @@ for vendor in "${!vendors[@]}"; do
                 echo "Testing VA-API $driver on $node"
                 LD_LIBRARY_PATH="$loader/lib:$va/lib" VK_DRIVER_FILES="${icd[0]}" \
                     LIBVA_DRIVERS_PATH="$media/lib/dri" LIBVA_DRIVER_NAME="$driver" VAAPI_TEST_DEVICE="$node" \
-                    just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render --lib \
+                    just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render,moq-video/vulkan-video --lib \
                     --run-ignored only -E "$va_tests"
             done
             ;;

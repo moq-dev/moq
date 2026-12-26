@@ -190,7 +190,7 @@ type TrackProducer struct {
 	inner *ffi.MoqTrackProducer
 }
 
-// Demand returns a watch-only handle to the track's name and the group its subscribers want.
+// Demand returns a watch-only handle to the track's name, its subscribers, and their group requests.
 func (t *TrackProducer) Demand() (*TrackDemand, error) {
 	inner, err := t.inner.Demand()
 	if err != nil {
@@ -222,6 +222,8 @@ func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
 
 // WriteFrame writes frame as a single-frame group, which starts at its timestamp: on a
 // scale-less track, moq.Unscaled at the new group's key.
+//
+// Deprecated: use AppendGroup and GroupProducer.FinishAt to declare the group's exclusive end.
 func (t *TrackProducer) WriteFrame(frame Frame) error {
 	return t.inner.WriteFrame(frame)
 }
@@ -234,9 +236,9 @@ func (t *TrackProducer) Largest() (*Position, error) {
 
 // Close releases the producer on the calling goroutine without finishing its track: a track nobody
 // wants ends cleanly, and a reader that joined since reads Dropped, unless this track served a
-// request and a request handler is live, which the next request for it then serves. The producer is
-// unusable afterwards.
-func (t *TrackProducer) Close() { t.inner.Destroy() }
+// request and a request handler is live, which the next request for it then serves. Later calls
+// fail with ErrClosed; closing again does nothing.
+func (t *TrackProducer) Close() { t.inner.Close() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
 // (delivery priority, group range); pass nil for defaults.
@@ -302,6 +304,10 @@ func (g *GroupProducer) WriteFrame(frame Frame) error {
 }
 
 // Finish marks the group complete. The handle remains so Abort can still run.
+//
+// Deprecated: use FinishAt, which declares where the group ends: its key plus one on a scale-less
+// track, else the next group's start, or its last frame's timestamp if it is the track's last group.
+// Closing an earlier group there makes later time seeks pass it by.
 func (g *GroupProducer) Finish() error {
 	return g.inner.Finish()
 }
@@ -320,8 +326,10 @@ func (g *GroupProducer) Abort() error {
 }
 
 // Skip gives up the group for good: it will never be produced. Its readers end with a
-// skip, and creating it again fails. A finished group was produced after all, so it fails
-// with Closed.
+// skip, and creating it again fails while fresh Max Age and the bounded retired skip history
+// retain the verdict. Once both indexes forget it, an old group may be admitted again. Keep a
+// sufficiently long history handler authoritative for retired read verdicts and preserve skipped
+// keys across replay. A finished group was produced after all, so it fails with Closed.
 func (g *GroupProducer) Skip() error {
 	return g.inner.Skip()
 }
@@ -364,9 +372,11 @@ func (d *TrackRequests) CreateGroup(frame Frame) (*GroupProducer, error) {
 }
 
 // SkipGroups declares that groups start up to the exclusive end, below the newest group
-// or not, will never be produced, so readers move past them. A skip is final: creating a
-// group there then fails, while a group already finished keeps what it is and one still
-// being written ends skipped.
+// or not, will never be produced, so readers move past them. A fresh skip is protected through
+// the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both
+// indexes forget it, creating a group there may succeed again. A group already finished keeps
+// what it is and one still being written ends skipped. Keep a sufficiently long history handler
+// authoritative for retired read verdicts and preserve skipped keys across replay.
 func (d *TrackRequests) SkipGroups(start, end uint64) error {
 	return d.inner.SkipGroups(start, end)
 }

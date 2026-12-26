@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 
 use super::*;
 
@@ -9,7 +9,7 @@ type WsResult = Result<Message, tungstenite::Error>;
 /// A WebSocket whose peer is a channel. Holding the sender keeps it open but silent; dropping
 /// it ends the stream. Sent messages are kept for inspection.
 struct Mock {
-	rx: futures::channel::mpsc::UnboundedReceiver<WsResult>,
+	rx: futures_channel::mpsc::UnboundedReceiver<WsResult>,
 	sent: Vec<Message>,
 	/// The socket has no room, so writes and flushes wait.
 	full: bool,
@@ -64,8 +64,8 @@ impl Sink<Message> for Mock {
 fn transport(
 	ping: Option<Ping>,
 	max_record_size: u64,
-) -> (futures::channel::mpsc::UnboundedSender<WsResult>, WsTransport<Mock>) {
-	let (tx, rx) = futures::channel::mpsc::unbounded();
+) -> (futures_channel::mpsc::UnboundedSender<WsResult>, WsTransport<Mock>) {
+	let (tx, rx) = futures_channel::mpsc::unbounded();
 	let mut transport = WsTransport::new(
 		Mock {
 			rx,

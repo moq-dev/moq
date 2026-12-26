@@ -55,8 +55,13 @@ JS = {
     "renamed": {"@moq/new": False, "@moq/old": True},
 }
 RUST = {"net", "media", "relay", "qmux", "kio"}
-EVERYTHING = {"rust": RUST, "js": {"@moq/net", "@moq/watch", "@moq/qmux", "@moq/gone", "@moq/old"}, "ffi": True}
-NOTHING = {"rust": set(), "js": set(), "ffi": False}
+EVERYTHING = {
+    "rust": RUST,
+    "js": {"@moq/net", "@moq/watch", "@moq/qmux", "@moq/gone", "@moq/old"},
+    "ffi": True,
+    "floors": True,
+}
+NOTHING = {"rust": set(), "js": set(), "ffi": False, "floors": False}
 
 
 def unexpected():
@@ -92,12 +97,12 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(pick("js/qmux/api/index.api.md")["js"], {"@moq/qmux"})
 
     def test_workspace_hack_selects_nothing(self):
-        self.assertEqual(pick("rs/workspace-hack/Cargo.toml"), NOTHING)
+        self.assertEqual(pick("rs/workspace-hack/Cargo.toml"), {**NOTHING, "floors": True})
 
     def test_js_selects_packages_whose_reports_or_manifest_moved(self):
         self.assertEqual(pick("js/net/src/connection.ts"), NOTHING)
         self.assertEqual(pick("js/net/api/index.api.md", "js/watch/package.json")["js"], {"@moq/net", "@moq/watch"})
-        self.assertEqual(pick("js/common/package.json"), NOTHING)
+        self.assertEqual(pick("js/common/package.json"), {**NOTHING, "floors": True})
         self.assertEqual(pick("js/gone/package.json")["js"], {"@moq/gone"})
         # The published name a rename drops, so its removal is diffed.
         self.assertEqual(pick("js/renamed/package.json")["js"], {"@moq/old"})
@@ -120,6 +125,19 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(pick("Cargo.lock", lock=lambda: ["moq-ffi"]), {**NOTHING, "ffi": True})
         self.assertEqual(pick("Cargo.toml", "Cargo.lock", lock=lambda: "ALL"), EVERYTHING)
 
+    def test_floors_follow_every_manifest_that_declares_one(self):
+        for path in (
+            "pyproject.toml",
+            "py/moq-rs/pyproject.toml",
+            "Cargo.toml",
+            "rs/net/Cargo.toml",
+            "rs/kio/macros/Cargo.toml",
+            "js/net/package.json",
+        ):
+            self.assertTrue(pick(path, lock=lambda: [])["floors"], path)
+        for path in ("demo/carla/sim/pyproject.toml", "package.json", "Cargo.lock", "rs/net/src/lib.rs"):
+            self.assertFalse(pick(path, lock=lambda: [])["floors"], path)
+
     def test_flake_lock_selects_everything_unless_only_toolless_inputs_moved(self):
         self.assertEqual(pick("flake.lock", flake=lambda: {"quest"}), NOTHING)
         self.assertEqual(pick("flake.lock", flake=lambda: {"quest", "nixpkgs"}), EVERYTHING)
@@ -129,7 +147,7 @@ class ScopeTest(unittest.TestCase):
         for path in (
             "sh/api-diff/run.sh",
             "sh/api-diff/breaks.awk",
-            "sh/changed.sh",
+            "sh/quest.sh",
             "sh/rs/lock-seeds.py",
             "sh/flake-inputs.py",
             "flake.nix",
@@ -199,7 +217,7 @@ class CommandTest(unittest.TestCase):
             ["python3", "sh/api-diff/scope.py", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True
         ).stdout
         for line in printed.splitlines():
-            self.assertRegex(line, r"^(rust [a-z0-9-]+|js @moq/[a-z0-9-]+|ffi)$")
+            self.assertRegex(line, r"^(rust [a-z0-9-]+|js @moq/[a-z0-9-]+|ffi|floors)$")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 import contextlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -12,13 +13,12 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 import parallel_tests
-from test_env import dispatch_env
+from test_env import dispatch_env, real_tool
 
 ROOT = Path(__file__).resolve().parent.parent
-JQ = shutil.which("jq")
 # A stub's body that appends its name and arguments to $LISTED, reading out a
 # `--files=LIST` (NUL-separated) or an absolute path (a changed-path list), so a
 # test sees the files each lint was given after dispatch deletes the lists.
@@ -35,13 +35,15 @@ done
 printf '%s %s\n' "${0##*/}" "${words[*]}" >>"$LISTED"
 """
 
-# The pinned quest: records its arguments, and for `quest test` runs each task
+# Keep `quest changed` real. Record other calls, and for `quest test` run each task
 # --only names with the `run` script quest.toml gives it, as quest would on a
 # cache miss, so a test sees the recipes behind each task. QUEST_FAIL names
 # tasks that fail with status 3 instead.
 QUEST = """#!{python}
 import os, subprocess, sys, tomllib
 args = sys.argv[1:]
+if args[:1] == ["changed"]:
+    os.execv({quest!r}, sys.argv)
 with open(os.environ["CALLS"], "a") as calls:
     calls.write("pinned quest " + " ".join(args) + "\\n")
 if args[:1] == ["test"]:
@@ -64,8 +66,11 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py", "jq.sh"):
+        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
+        shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
+        (self.repo / "sh/api-diff").mkdir()
+        shutil.copy(ROOT / "sh/api-diff/additive.sh", self.repo / "sh/api-diff")
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
         # The stubs belong in the base so they do not widen every test's diff.
         shell = self.repo / "sh/shell.sh"
@@ -85,6 +90,8 @@ class QueryTests(unittest.TestCase):
         for command in (
             "bash",
             "git",
+            "quest",
+            "jq",
             "sort",
             "mktemp",
             "rm",
@@ -100,10 +107,12 @@ class QueryTests(unittest.TestCase):
             "mv",
             "realpath",
             "ps",
+            "seq",
             "tail",
+            "tee",
             "python3",
         ):
-            (self.bin / command).symlink_to(shutil.which(command))
+            (self.bin / command).symlink_to(real_tool(command))
         self.env = dispatch_env(
             LOCAL_SUPERVISED="1",
             PATH=str(self.bin),
@@ -112,6 +121,7 @@ class QueryTests(unittest.TestCase):
             BASH_ENV=os.devnull,
             CI_STRICT="1",
         )
+        self.cpus(8)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "test")
         self.git("config", "user.email", "test@example.com")
@@ -120,6 +130,12 @@ class QueryTests(unittest.TestCase):
         self.git("commit", "-qm", "base")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.git("update-ref", "refs/remotes/origin/release", "HEAD")
+
+    def cpus(self, count):
+        """Gives the host this many CPUs."""
+        getconf = self.bin / "getconf"
+        getconf.write_text(f"#!{shutil.which('bash')}\necho {count}\n")
+        getconf.chmod(0o755)
 
     def git(self, *args):
         return subprocess.run(
@@ -151,25 +167,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("missing", result.stderr)
         self.assertNotIn("skipping", result.stderr)
 
-    def test_quest_only_has_no_tests_but_keeps_repository_lints(self):
-        self.change("quest/m1/example.md")
-        self.expect(True, rust=True)
-
-    def test_quest_check_uses_path(self):
-        self.change("quest/m1/example.md")
-        calls = self.run_ci()
-        self.assertIn("pinned quest check", calls)
-
-    def test_biome_checks_files_outside_the_js_impact_map(self):
-        for path in ("cpp/moq/FFI_SHA256.json", "sh/gh/setup.test.ts"):
-            with self.subTest(path=path):
-                self.change(path)
-                calls = self.run_ci()
-                self.assertTrue(any(call.split()[0] == "biome" for call in calls), calls)
-                self.assertFalse(any(call.startswith("pinned quest test --only js-") for call in calls), calls)
-                (self.repo / path).unlink()
-
-    def test_host_toolchains_run_modules_without_quest(self):
+    def test_host_toolchains_run_modules_without_quest_test(self):
         # quest test needs the dev shell's quest and Nix; a host toolchain runs each module's own command.
         self.change("js/net/src/index.ts")
         self.change("go/example.go")
@@ -187,41 +185,6 @@ class QueryTests(unittest.TestCase):
         self.assertFalse(any(call.startswith("pinned quest test") for call in calls), calls)
         self.assertTrue(any(call.startswith("js check-changed ") for call in calls), calls)
         self.assertIn("go check", calls)
-
-    def test_rust_cache_follows_modules_that_compile_rust(self):
-        # The always-on gh check runs xtask. Exclude it and tooling to exercise
-        # whether the selected language itself needs the Rust cache.
-        self.env["CHECK_MODULES"] = "-gh -tooling"
-        for path, rust in (
-            ("rs/moq-net/src/lib.rs", True),
-            ("py/moq-rs/example.py", True),
-            ("js/net/src/index.ts", False),
-            ("kt/example.kt", True),
-            ("infra/moq-sh/install.sh", False),
-            (".github/workflows/queue.yml", False),
-        ):
-            with self.subTest(path=path):
-                self.change(path)
-                self.expect(True, rust=rust)
-                (self.repo / path).unlink()
-        self.expect(True, base="--all", rust=True)
-
-    def test_cargo_configuration_selects_rust(self):
-        for path in (".cargo/config.toml", ".cargo/config"):
-            with self.subTest(path=path):
-                self.change(path)
-                self.expect(True, rust=True)
-                calls = self.run_ci()
-                self.assertTrue(any(call.startswith("rs lint-changed ") for call in calls), calls)
-                self.assertTrue(any(call.startswith("rs test-changed ") for call in calls), calls)
-                (self.repo / path).unlink()
-
-    def test_generator_pin_checks_the_bindings_it_renders(self):
-        self.change("rs/uniffi-bindgen/Cargo.toml")
-        calls = self.run_ci()
-        for module in ("py", "kt", "swift"):
-            self.assertIn(f"{module} check", calls)
-        self.assertNotIn("go check", calls)
 
     def test_selected_tests_do_not_depend_on_installed_tools(self):
         for path in (
@@ -261,11 +224,19 @@ class QueryTests(unittest.TestCase):
         self.expect(True, base="origin/main", rust=True)
         self.expect(True, base="origin/release")
 
+    def test_query_without_base_uses_land_base(self):
+        self.env.update(QUEST_LAND_BASE="origin/main", GITHUB_BASE_REF="missing")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "--query"], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["needed=true", "rust=true"])
+
     def test_invalid_base_fails_instead_of_reporting_no_work(self):
         result = self.run_query(base="missing")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("needed=", result.stdout)
-        self.assertIn("cannot resolve merge-base", result.stderr)
+        self.assertIn("cannot find the merge base of missing and HEAD", result.stderr)
 
     def test_execution_still_requires_dev_shell(self):
         result = subprocess.run(
@@ -323,39 +294,11 @@ class QueryTests(unittest.TestCase):
         path = self.bin / "just"
         path.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$CALLS"\n' + just)
         path.chmod(0o755)
-        # The bridge reaches rs/dep, which reaches rs/deep; rs/dev is only a
-        # dev-dependency of rs/dep, and rs/other is unrelated.
-        # Exercise native Cargo paths even when the gate runs on Linux.
-        root = PureWindowsPath("C:/repo")
-        bridge = {"packages": [{"dependencies": [{"kind": None, "path": str(root / "rs/dep")}]}]}
-        workspace = {
-            "workspace_root": str(root),
-            "packages": [
-                {
-                    "manifest_path": str(root / "rs/dep/Cargo.toml"),
-                    "dependencies": [
-                        {"kind": None, "path": str(root / "rs/deep")},
-                        {"kind": "dev", "path": str(root / "rs/dev")},
-                    ],
-                },
-                {"manifest_path": str(root / "rs/deep/Cargo.toml"), "dependencies": []},
-                {"manifest_path": str(root / "rs/other/Cargo.toml"), "dependencies": []},
-            ],
-        }
-        cargo = self.bin / "cargo"
-        cargo.write_text(
-            "#!/usr/bin/env bash\n"
-            f"case \"$*\" in *--manifest-path*) echo '{json.dumps(bridge)}' ;; "
-            f"*) echo '{json.dumps(workspace)}' ;; esac\n"
-        )
-        jq = self.bin / "jq"
-        jq.unlink(missing_ok=True)
-        jq.symlink_to(JQ)
         nix = self.bin / "nix"
         nix.write_text('#!/usr/bin/env bash\nprintf "nix %s\\n" "$*" >>"$CALLS"\n')
         nix.chmod(0o755)
         quest = self.bin / "quest"
-        quest.write_text(QUEST.format(python=sys.executable))
+        quest.write_text(QUEST.format(python=sys.executable, quest=real_tool("quest")))
         quest.chmod(0o755)
         self.env.update(IN_MOQ_DEV_SHELL="1", CALLS=str(self.root / "calls"))
         (self.root / "calls").unlink(missing_ok=True)
@@ -367,55 +310,6 @@ class QueryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return (self.root / "calls").read_text().splitlines()
-
-    def test_deny_policy_alone_runs_its_bans_without_the_rust_build(self):
-        self.change("deny.toml")
-        calls = self.run_ci()
-        self.assertIn("rs bans", calls)
-        self.assertFalse(any(call.startswith(("rs lint-changed", "rs test-changed")) for call in calls), calls)
-
-    def test_carla_bridge_follows_the_rs_crates_it_builds(self):
-        for path, checked in (
-            ("demo/carla/bridge/src/main.rs", True),
-            ("demo/justfile", True),
-            ("rs/dep/src/lib.rs", True),
-            ("rs/deep/src/lib.rs", True),
-            ("rs/dev/src/lib.rs", False),
-            ("clippy.toml", True),
-            ("rust-toolchain.toml", True),
-            ("Cargo.toml", True),
-        ):
-            with self.subTest(path=path):
-                self.change(path)
-                self.assertEqual("carla bridge-check" in self.run_ci(), checked)
-                (self.repo / path).unlink()
-
-    def test_relay_free_checks_follow_producer_and_demo_changes(self):
-        for path, rust, smoke in (
-            ("demo/relay-free/src/main.rs", True, True),
-            ("demo/relay-free/src/main.ts", False, True),
-            ("demo/justfile", True, True),
-            ("rs/deep/src/lib.rs", True, False),
-            ("rs/other/src/lib.rs", False, False),
-            ("js/watch/src/video/decoder.ts", False, False),
-        ):
-            with self.subTest(path=path):
-                self.change(path)
-                calls = self.run_ci()
-                self.assertEqual("relay-free rust-check" in calls, rust)
-                self.assertEqual("relay-free smoke" in calls, smoke)
-                (self.repo / path).unlink()
-
-    def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
-        for path, checked in (
-            ("py/moq-rs/moq/__init__.py", {"carla check"}),
-            ("demo/python/python.sh", {"carla check"}),
-            ("py/moq-ffi/README.md", set()),
-        ):
-            with self.subTest(path=path):
-                self.change(path)
-                self.assertEqual({call for call in self.run_ci() if call in ("carla check",)}, checked)
-                (self.repo / path).unlink()
 
     def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
         self.stub_ci()
@@ -524,6 +418,39 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("go check", calls)
         self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
 
+    def test_a_slow_non_blocking_reader_delays_the_output_instead_of_failing_it(self):
+        # The pipe starts full, and stays full while the run starts its lanes and
+        # after that while it prints a log larger than the 1 MiB a pipe can grow
+        # to, since GNU cat enlarges the pipe it writes to.
+        self.stub_ci('case "$*" in "cpp check") printf "%03000000d\\nlast line\\n" 0 ;; "go check") exit 3 ;; esac\n')
+        self.change("rs/moq-ffi/src/lib.rs")
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        filler = 0
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                filler += os.write(writer, b"." * 4096)
+        run = subprocess.Popen(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"], cwd=self.repo, env=self.env, stdout=writer, stderr=writer
+        )
+        os.close(writer)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run.wait(timeout=2)
+        output = b""
+        while chunk := os.read(reader, 65536):
+            output += chunk
+            time.sleep(0.005)
+        text = output[filler:].decode()
+        self.assertEqual(run.wait(timeout=60), 3, text[-2000:])
+        # Lanes announce their phases between chunks of the log, so it is not contiguous.
+        self.assertGreaterEqual(text.count("0"), 3000000)
+        self.assertIn("\nlast line\n", text)
+        self.assertIn("ci: check cpp passed in ", text)
+        self.assertIn("  check go (failed)\n", text)
+        self.assertIn("  whole run\n", text)
+        self.assertIn("ci: check go failed\n", text)
+
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.
         self.stub_ci('case "$*" in "gh check") i=0; while ((i < 300000)); do i=$((i + 1)); done ;; esac\n')
@@ -563,23 +490,24 @@ class QueryTests(unittest.TestCase):
     def test_failure_continues_independent_modules_in_the_same_lane(self):
         for jobs in ("1", "3"):
             with self.subTest(jobs=jobs):
-                self.stub_ci('case "$*" in "js dead-code") exit 4 ;; esac\n')
-                self.change("js/net/src/index.ts")
+                self.stub_ci('case "$*" in "rs lint-changed "*) exit 3 ;; "rs cross-lint-changed "*) exit 4 ;; esac\n')
+                self.change("rs/moq-net/src/lib.rs")
                 self.change("kt/Example.kt")
                 result = subprocess.run(
                     ["bash", "sh/dispatch.sh", "ci", "origin/main"],
                     cwd=self.repo,
-                    env=dict(self.env, CHECK_JOBS=jobs, QUEST_FAIL="js-check"),
+                    env=dict(self.env, CHECK_JOBS=jobs),
                     text=True,
                     capture_output=True,
                 )
+                # The lane reports its first failure.
                 self.assertEqual(result.returncode, 3, result.stderr)
-                self.assertIn("ci: check js failed", result.stderr)
-                self.assertIn("ci: check dead_code failed", result.stderr)
+                self.assertIn("ci: check rs failed", result.stderr)
+                self.assertIn("ci: check rs_cross failed", result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
-                self.assertIn("js dead-code", calls)
                 self.assertIn("kt check", calls)
-                self.assertFalse(any(call.startswith("pinned quest test --only js-test ") for call in calls))
+                # A failed phase skips the rest of its own module.
+                self.assertFalse(any(call.startswith("rs test-changed ") for call in calls), calls)
 
     def test_check_skips_a_memo_phase_that_passed_on_the_same_inputs(self):
         self.env.pop("CI_STRICT")
@@ -597,12 +525,14 @@ class QueryTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 5 if fail else 0, result.stderr)
-            return {" ".join(call.split(" ")[:2]) for call in calls.read_text().splitlines()} & rust_all
+            return {
+                " ".join(call.split(" ")[:2]) for call in (calls.read_text() if calls.exists() else "").splitlines()
+            } & rust_all
 
-        rust_local = {"rs lint-changed", "rs test-changed", "carla bridge-check"}
-        rust_all = rust_local | {"rs cross-lint-changed"}
+        rust_local = {"rs lint-changed", "rs test-changed"}
+        rust_all = rust_local | {"rs cross-lint-changed", "rs send-depth-changed"}
         self.change("rs/dep/src/lib.rs")
-        # Local `just check` skips strict-only rs_cross; each phase that passed
+        # Local `just check` skips strict-only modules; each phase that passed
         # is remembered, and a failure never is.
         self.assertEqual(run(fail=True), rust_local)
         self.assertEqual(run(), {"rs test-changed"})
@@ -639,7 +569,7 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(run(), rust_local)
         self.assertEqual(run(CHECK_RERUN="1"), rust_local)
         # CI_STRICT stays in the key, so `just ci` never reuses a non-strict
-        # `just check` pass and runs rs_cross too.
+        # `just check` pass and runs the strict-only modules too.
         self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all)
         # Matching CI_STRICT reuses the strict pass even when NEXTEST_PROFILE
         # (`default` vs `ci`) or action (`check` vs `ci`) differs, while other
@@ -668,13 +598,15 @@ class QueryTests(unittest.TestCase):
         self.change("rs/dep/src/lib.rs")
         env = dict(self.env)
         env.pop("CI_STRICT")
-        # Local `just check` skips rs_cross.
+        (self.repo / "version.json").write_text('{"phase":"additive"}')
+        # Local `just check` skips the strict-only modules.
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "check", "origin/main"], cwd=self.repo, env=env, text=True, capture_output=True
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
-        self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
+        strict = ("rs cross-lint-changed ", "rs send-depth-changed ", "api-diff ")
+        self.assertFalse(any(call.startswith(strict) for call in calls), calls)
         # Explicitly naming rs_cross in CHECK_MODULES runs it even without CI_STRICT.
         (self.root / "calls").unlink()
         result = subprocess.run(
@@ -692,48 +624,20 @@ class QueryTests(unittest.TestCase):
         self.change("flake.lock")
         self.expect(True, rust=True)
 
-    def test_local_check_runs_the_full_flake_without_a_probe(self):
-        self.stub_ci()
-        self.change("flake.nix")
-        self.env.pop("CI_STRICT")
-        result = subprocess.run(
-            ["bash", "sh/dispatch.sh", "check", "origin/main"],
-            cwd=self.repo,
-            env=self.env,
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("(skipped)", result.stderr)
-        calls = (self.root / "calls").read_text().splitlines()
-        self.assertIn("nix flake check --print-build-logs", calls)
-        self.assertFalse(any(call.startswith("nix build ") for call in calls), calls)
-
-    def test_strict_ci_runs_the_full_flake(self):
-        self.change("flake.nix")
-        calls = self.run_ci()
-        self.assertIn("nix flake check --print-build-logs", calls)
-        self.assertFalse(any(call.startswith("nix build ") for call in calls))
-        nix = self.bin / "nix"
-        nix.write_text(nix.read_text() + "exit 77\n")
-        result = subprocess.run(
-            ["bash", "sh/dispatch.sh", "ci", "origin/main"], cwd=self.repo, env=self.env, text=True, capture_output=True
-        )
-        self.assertEqual(result.returncode, 77, result.stderr)
-        self.assertNotIn("(skipped)", result.stderr)
-        self.assertIn("ci: check flake failed", result.stderr)
+    def command(self, pid):
+        args = ["ps", "-o", "args=", "-p", pid.read_text().strip() or "0"]
+        return subprocess.run(args, text=True, capture_output=True).stdout.strip()
 
     def test_terminating_the_run_stops_the_running_phase(self):
-        started = self.root / "started"
-        os.mkfifo(started)
         pid = self.root / "pid"
         self.stub_ci(f'''case "$*" in
-    "rs lint-changed "*) echo $$ >"{pid}"; echo "waiting for a lock"; echo >"{started}"; exec sleep 600 ;;
+    "rs lint-changed "*) echo "waiting for a lock"; echo $$ >"{pid}"; exec sleep 600 ;;
 esac
 ''')
         self.change("rs/kio/src/clock/mod.rs")
         for jobs in ("1", "3"):
             with self.subTest(jobs=jobs):
+                pid.unlink(missing_ok=True)
                 run = subprocess.Popen(
                     ["bash", "sh/dispatch.sh", "ci", "origin/main"],
                     cwd=self.repo,
@@ -741,12 +645,11 @@ esac
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                started.read_text()
-                # The stub announces itself before it execs sleep, which the
-                # process tree below must show, so wait for that exec.
-                stub = ["ps", "-o", "args=", "-p", pid.read_text().strip()]
+                # The process tree below must show the stub's sleep, so wait for that
+                # exec, or fail once the run ends without reaching it.
                 deadline = time.monotonic() + 60
-                while subprocess.run(stub, text=True, capture_output=True).stdout.strip() != "sleep 600":
+                while not pid.exists() or self.command(pid) != "sleep 600":
+                    self.assertIsNone(run.poll(), "the run ended before its phase started")
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.01)
                 # A job timeout can kill the run without a signal it traps, so
@@ -783,12 +686,12 @@ esac
         # kills it, so the TERM is pending when the shell would fork rs's lint.
         # Signalling the group rather than the dispatcher keeps the dispatcher's
         # own lane-launch window out of this test.
-        script = (self.repo / "sh/dispatch.sh").read_text().splitlines()
-        line = next(n for n, text in enumerate(script, 1) if text.lstrip().startswith("check:rs)"))
+        script = (self.repo / "sh/dispatch.d/rust.sh").read_text().splitlines()
+        line = next(n for n, text in enumerate(script, 1) if text.startswith("check_rs()"))
         hook = self.root / "hook.sh"
         hook.write_text(f"""exec 9>/dev/null
 BASH_XTRACEFD=9
-declare -A hook=([dispatch.sh:{line}]=1)
+declare -A hook=([rust.sh:{line}]=1)
 PS4='${{hook[${{BASH_SOURCE##*/}}:$LINENO]:+$(kill -TERM 0; exec sleep 600)}}'
 set -x
 """)
@@ -821,17 +724,6 @@ esac
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int(pid.read_text()), 0)
 
-    def test_formatters_get_the_listed_files(self):
-        # A deleted tracked file is listed by git but skipped.
-        self.change("justfile")
-        self.change("demo/justfile")
-        self.git("add", "demo/justfile")
-        self.git("commit", "-qm", "demo")
-        (self.repo / "demo/justfile").unlink()
-        calls = self.run_ci()
-        self.assertIn("--fmt --check --justfile justfile", calls)
-        self.assertFalse(any("demo/justfile" in call for call in calls), calls)
-
     def test_ci_runs_one_lint_preamble_and_one_test_pass(self):
         self.change("rs/kio/src/clock/mod.rs")
         calls = self.run_ci()
@@ -844,53 +736,84 @@ esac
             next(i for i, call in enumerate(calls) if call.startswith("rs test-changed ")),
         )
 
-    def test_rust_lane_serializes_rs_cross_and_carla_bridge(self):
+    def test_api_diff_follows_phase_and_resolved_base(self):
+        version = self.repo / "version.json"
+        self.change("rs/dep/src/lib.rs")
+        self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci()))
+        version.write_text('{"phase":"breaking"}')
+        self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci()))
+        version.write_text('{"phase":"additive"}')
+        for base in ("--all", "origin/release"):
+            self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci(base)))
+        self.env["GITHUB_BASE_REF"] = "release"
+        self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci("")))
+        # An explicit queue base wins. Widening other checks after a root
+        # orchestration edit still leaves the API diff scoped to that commit.
+        self.change("justfile")
+        sha = self.git("rev-parse", "HEAD")
+        calls = self.run_ci(
+            sha, just='if [[ $1 == api-diff ]]; then [[ $CARGO_TARGET_DIR == "$PWD/target/api-diff-build" ]]; fi'
+        )
+        self.assertEqual([c for c in calls if c.startswith("api-diff ")], [f"api-diff --deny --changed={sha}"])
+
+    def rust_ci(self, just="", **env):
+        """Runs ci over every Rust module."""
         self.change("rs/dep/src/inner.rs")
-        calls = [call for call in self.run_ci() if call.startswith(("rs ", "carla "))]
-        # rs, rs_cross, and carla_bridge share lane=rust, so they run in strict order.
-        kinds = [" ".join(call.split()[:2]) for call in calls]
+        self.change("demo/justfile")
+        (self.repo / "version.json").write_text('{"phase":"additive"}')
+        self.env.update(
+            env, CHECK_MODULES="rs rs_cross rs_send_depth api_diff carla_bridge relay_free_rust relay_free_smoke"
+        )
+        return [" ".join(call.split()[:2]) for call in self.run_ci(just=just)]
+
+    def test_rust_lane_serializes_every_rust_module(self):
+        # They share lane=rust, so they run in strict order.
         self.assertEqual(
-            kinds,
-            ["rs lint-changed", "rs test-changed", "rs cross-lint-changed", "carla bridge-check"],
+            self.rust_ci(CHECK_JOBS="6"),
+            [
+                "rs lint-changed",
+                "rs test-changed",
+                "rs cross-lint-changed",
+                "rs send-depth-changed",
+                "api-diff --deny",
+                "carla bridge-check",
+                "relay-free rust-check",
+                "relay-free smoke",
+            ],
         )
 
-    def test_the_cross_lint_follows_its_flake_pinned_toolchain(self):
-        for path, expected in (("flake.lock", True), ("flake.nix", True), ("js/net/src/index.ts", False)):
-            with self.subTest(path=path):
-                self.change(path)
-                calls = self.run_ci()
-                (self.repo / path).unlink()
-                self.assertEqual(any(call.startswith("rs cross-lint-changed ") for call in calls), expected)
+    def test_parallel_rust_gives_each_target_directory_a_lane(self):
+        self.env["CHECK_PARALLEL_RUST"] = "1"
+        self.assert_parallel_rust(CHECK_JOBS="6")
 
-    def test_tooling_tests_follow_what_they_read(self):
-        for path, expected in (
-            ("sh/rs/select.sh", True),
-            ("bench/compare.py", True),
-            ("test/smoke/runner.py", True),
-            (".github/workflows/queue.yml", True),
-            (".cargo/config.toml", True),
-            (".release-plz.toml", True),
-            ("rs/moq-ffi/build.sh", True),
-            ("go/wrapper/VERSION", True),
-            ("Cargo.lock", True),
-            (".config/hakari.toml", True),
-            ("packaging/moq-cli/nfpm.yaml", True),
-            ("package.json", True),
-            ("bun.lock", True),
-            ("rs/moq-net/verify/resume/ThreeRoutes.cfg", True),
-            ("js/net/bench/fills.ts", True),
-            ("js/justfile", True),
-            ("flake.lock", True),
-            ("rs/moq-net/src/lib.rs", False),
-        ):
-            with self.subTest(path=path):
-                self.change(path)
-                calls = self.run_ci()
-                (self.repo / path).unlink()
-                self.assertEqual(any(call.startswith("pinned quest test --tag tooling ") for call in calls), expected)
-                # The workflow lints and repository-wide policy still gate every diff.
-                self.assertIn("gh check", calls)
-        self.assertIn("pinned quest test --tag tooling --all", self.run_ci("--all"))
+    def test_a_host_the_size_of_the_queue_runner_runs_rust_lanes_in_parallel(self):
+        self.cpus(64)
+        self.assert_parallel_rust()
+
+    def assert_parallel_rust(self, **env):
+        # The first recipe of each lane waits for the others' to start, so a serial run hangs here
+        # until the wait gives up. smoke builds in relay_free_rust's target, so it must come after.
+        started = self.root / "started"
+        started.mkdir()
+        calls = self.rust_ci(
+            f"""case "$*" in
+    "rs test-changed "*) ;;
+    "relay-free smoke") sleep 0.1 ;;
+    *)
+        : >"{started}/$1-${{2%% *}}"
+        for _ in $(seq 600); do
+            set -- "{started}"/*
+            [ "$#" -lt 6 ] || break
+            sleep 0.05
+        done
+        [ "$#" -eq 6 ] ;;
+esac
+""",
+            **env,
+        )
+        self.assertEqual(len(calls), 8, calls)
+        self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
+        self.assertLess(calls.index("relay-free rust-check"), calls.index("relay-free smoke"))
 
     def commit_base(self, *paths):
         for path in paths:
@@ -915,17 +838,17 @@ esac
         return listed.read_text().splitlines() if listed.exists() else []
 
     def test_repository_lints_check_only_the_changed_files_they_cover(self):
-        self.commit_base("doc/a.md", "doc/b.md", "c.toml", "d.nix", "e.json", "f.ts", "g.yml")
-        for path in ("doc/a.md", "c.toml", "d.nix", "e.json"):
+        self.commit_base("doc/a.md", "doc/b.md", "c.toml", "d.nix", "e.json", "f.ts", "g.yml", "js/common/x.allow")
+        for path in ("doc/a.md", "c.toml", "d.nix", "e.json", "js/common/x.allow"):
             self.change(path)
         calls = self.run_lints()
         self.assertIn("rumdl check --quiet -- doc/a.md", calls)
         self.assertIn("taplo format --check c.toml", calls)
         self.assertIn("nixfmt --check d.nix", calls)
         # Biome reads data one file at a time, and finds nothing to check in Markdown.
-        self.assertIn("just biome e.json", calls)
+        self.assertIn("just biome e.json js/common/x.allow", calls)
         # Any file can be an extensionless script; shell.sh asks shfmt which are.
-        self.assertIn("shell.sh check c.toml d.nix doc/a.md e.json", calls)
+        self.assertIn("shell.sh check c.toml d.nix doc/a.md e.json js/common/x.allow", calls)
         self.assertFalse(any(call.startswith("just --fmt") for call in calls), calls)
 
     def test_a_lint_checks_every_file_when_its_config_or_pin_changes(self):
@@ -933,8 +856,8 @@ esac
         for path, expected in (
             (".rumdl.toml", ["rumdl check --quiet -- doc/a.md doc/b.md"]),
             ("flake.lock", ["rumdl check --quiet -- doc/a.md doc/b.md", "nixfmt --check d.nix"]),
-            # A script change can break a type-aware rule in an unchanged caller.
-            ("f.ts", ["just biome"]),
+            # Local source changes stay on the changed-file fast path.
+            ("f.ts", ["just biome f.ts"]),
             ("biome.jsonc", ["just biome"]),
             ("sh/shell.sh", ["shell.sh check"]),
             (".editorconfig", ["shell.sh check"]),
@@ -984,16 +907,23 @@ esac
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
-                # standalone_locks, cargo_nix, rs_cross, and deny run recipes of rs/justfile.
+                # These modules run recipes of rs/justfile too.
+                others = ("standalone-locks", "cross-lint-changed", "send-depth-changed", "bans")
                 rs = [
                     call
                     for call in calls
-                    if call.startswith("rs ")
-                    and not call.startswith(("rs standalone-locks", "rs cargo-nix", "rs cross-lint-changed", "rs bans"))
+                    if call.startswith("rs ") and not call.startswith(tuple(f"rs {recipe}" for recipe in others))
                 ]
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.
                 self.assertEqual("gh check" in calls, filter.startswith("-"))
+        # The js tests run in a lane of their own, yet a filter naming js still covers them.
+        for filter in ("js", "-js"):
+            with self.subTest(filter=filter):
+                self.env["CHECK_MODULES"] = filter
+                calls = self.run_ci("--all")
+                for task in ("js-check", "js-test"):
+                    self.assertEqual(any(f"--only {task} " in call for call in calls), filter == "js", calls)
         self.env["CHECK_MODULES"] = "rs_shapes"
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "--all"], cwd=self.repo, env=self.env, text=True, capture_output=True
@@ -1001,33 +931,147 @@ esac
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("CHECK_MODULES names 'rs_shapes'", result.stderr)
 
-    def test_flake_checks_follow_nix_inputs_instead_of_rust_source(self):
+    def test_each_path_selects_the_modules_that_read_it(self):
+        # Each module's command, named by the module.
+        watched = {
+            "biome": "biome",
+            "bans": "rs bans",
+            "bridge": "carla bridge-check",
+            "carla": "carla check",
+            "cpp": "cpp check",
+            "cross": "rs cross-lint-changed",
+            "depth": "rs send-depth-changed",
+            "flake": "nix flake check --print-build-logs",
+            "go": "go check",
+            "kt": "kt check",
+            "locks": "rs standalone-locks --check",
+            "py": "py check",
+            "relay_free": "relay-free rust-check",
+            "rust": "rs test-changed",
+            "smoke": "relay-free smoke",
+            "snippets": "python3 doc/lib/snippets/check.py rust",
+            "swift": "swift check",
+            "tooling": "pinned quest test --tag tooling",
+        }
         for path, expected in (
-            (".cargo/config.toml", True),
-            ("rs/moq-net/src/lib.rs", False),
-            ("rs/moq-net/Cargo.toml", True),
-            ("Cargo.lock", True),
-            ("rust-toolchain.toml", True),
-            ("flake.lock", True),
-            ("nix/runner/hog.py", True),
-            ("infra/example.nix", True),
+            (".cargo/config", "cross depth flake rust snippets tooling"),
+            (".cargo/config.toml", "bridge cpp cross depth flake go kt relay_free rust snippets swift tooling"),
+            (".config/hakari.toml", "cross depth rust tooling"),
+            (".github/workflows/queue.yml", "biome"),
+            (".release-plz.toml", "tooling"),
+            ("Cargo.lock", "cross depth flake locks rust tooling"),
+            ("Cargo.toml", "bridge cross depth flake locks relay_free rust snippets tooling"),
+            ("bench/compare.py", "tooling"),
+            ("bun.lock", "biome tooling"),
+            ("clippy.toml", "bridge cross depth relay_free rust"),
+            ("cpp/moq/FFI_SHA256.json", "biome cpp"),
+            ("demo/carla/bridge/src/main.rs", "bridge"),
+            ("demo/justfile", "bridge carla relay_free smoke tooling"),
+            ("demo/python/python.sh", "carla"),
+            ("demo/relay-free/src/main.rs", "relay_free smoke"),
+            ("demo/relay-free/src/main.ts", "biome smoke"),
+            ("deny.toml", "bans"),
+            ("doc/lib/rs/index.md", "snippets"),
+            ("doc/lib/snippets/rust.txt", "snippets"),
+            ("flake.lock", "cross depth flake swift tooling"),
+            ("flake.nix", "cross depth flake tooling"),
+            ("go/wrapper/VERSION", "go tooling"),
+            ("infra/example.nix", "flake"),
+            ("js/common/no-double-cast.allow", "biome"),
+            ("js/justfile", "tooling"),
+            ("js/net/src/index.ts", "biome"),
+            ("js/watch/src/video/decoder.ts", "biome"),
+            ("new/workspace/Cargo.toml", "locks"),
+            ("nix/overlay.nix", "flake tooling"),
+            ("nix/runner/hog.py", "flake tooling"),
+            ("package.json", "biome tooling"),
+            ("packaging/moq-cli/nfpm.yaml", "biome tooling"),
+            ("py/moq-ffi/README.md", "py"),
+            ("py/moq-rs/moq/__init__.py", "carla py"),
+            ("quest/m1/example.md", ""),
+            ("rs/dep/Cargo.toml", "cross depth flake locks rust tooling"),
+            ("rs/dep/src/lib.rs", "cross depth rust"),
+            ("rs/kio/macros/README.md", "cross depth rust snippets"),
+            ("rs/libmoq/native-libs/linux.txt", "cpp cross depth flake rust tooling"),
+            ("rs/moq-gst/smoke.sh", "cross depth rust tooling"),
+            ("rs/moq-net/README.md", "cross depth rust snippets"),
+            ("rs/moq-net/src/session.rs", "cross depth rust"),
+            ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake kt locks py rust swift tooling"),
+            ("rust-toolchain.toml", "bridge cross depth flake relay_free rust snippets"),
+            ("sh/rs/select.sh", "cross depth rust tooling"),
+            ("test/interop/clients/cpp/client", "cpp"),
+            ("test/interop/clients/go/client", "go"),
+            ("test/interop/clients/python/client", "py"),
+            ("test/interop/interop.sh", "tooling"),
+            ("test/lib/harness.sh", "tooling"),
+            ("test/smoke/runner.py", "tooling"),
         ):
             with self.subTest(path=path):
                 self.change(path)
-                calls = self.run_ci()
+                self.stub_ci()
+                python = self.bin / "python3"
+                python.write_text(python.read_text() + 'echo "python3 $*" >>"$CALLS"\n')
+                result = subprocess.run(
+                    ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+                    cwd=self.repo,
+                    env=self.env,
+                    text=True,
+                    capture_output=True,
+                )
                 (self.repo / path).unlink()
-                self.assertEqual("nix flake check --print-build-logs" in calls, expected)
-        self.assertIn("nix flake check --print-build-logs", self.run_ci("--all"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (self.root / "calls").read_text().splitlines()
+                selected = {name for name, call in watched.items() if any(c.startswith(call) for c in calls)}
+                self.assertEqual(selected, set(expected.split()))
+                # The workflow lints gate every diff.
+                self.assertIn("gh check", calls)
+
+    def test_a_domain_file_selects_only_the_modules_it_registers(self):
+        # The modules whose scope is a diff's own paths, beyond those every diff runs or sh/ selects.
+        every = {"api_diff", "gh", "shell", "large_files", "text", "tooling"}
+        files = sorted((ROOT / "sh/dispatch.d").glob("*.sh"))
+        self.assertEqual(
+            {file.name for file in files},
+            {"rust.sh", "ffi.sh", "js.sh", "demo.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
+        )
+        for file in files:
+            with self.subTest(file=file.name):
+                registered = set(re.findall(r"^module (\w+)", file.read_text(), re.M))
+                self.assertTrue(registered)
+                path = f"sh/dispatch.d/{file.name}"
+                self.change(path)
+                self.stub_ci()
+                times = self.root / "times"
+                result = subprocess.run(
+                    ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+                    cwd=self.repo,
+                    env=dict(self.env, CHECK_TIMES=str(times)),
+                    text=True,
+                    capture_output=True,
+                )
+                self.git("checkout", "--", path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("running everything", result.stderr)
+                ran = {line.split()[3] for line in times.read_text().splitlines()[:-1]}
+                self.assertEqual(ran, registered | every)
+                calls = (self.root / "calls").read_text()
+                self.assertNotIn("--all", calls)
+        # The runner itself still widens to every module.
+        self.change("sh/dispatch.sh")
+        self.assertIn("rs lint-changed --all", self.run_ci())
 
     def test_a_narrow_flake_bump_selects_only_the_modules_reading_it(self):
         lock = json.loads((ROOT / "flake.lock").read_text())
         (self.repo / "flake.lock").write_text(json.dumps(lock))
         self.commit_base()
+        # Lock node names shift as inputs nest; nixpkgs is a follows path, not a node.
+        root = lock["nodes"]["root"]["inputs"]
+        names = {"quest": root["quest"], "swole": root["swole"], "nixpkgs": "nixpkgs"}
         for nodes in (("quest",), ("swole",), ("nixpkgs",)):
             with self.subTest(nodes=nodes):
                 bumped = json.loads(json.dumps(lock))
                 for node in nodes:
-                    bumped["nodes"][node]["locked"]["rev"] = "0" * 40
+                    bumped["nodes"][names[node]]["locked"]["rev"] = "0" * 40
                 (self.repo / "flake.lock").write_text(json.dumps(bumped))
                 calls = self.run_ci()
                 (self.repo / "flake.lock").write_text(json.dumps(lock))
@@ -1037,46 +1081,17 @@ esac
                 self.assertEqual(js, nodes == ("nixpkgs",), calls)
                 self.assertEqual("pinned quest check" in calls, nodes != ("swole",), calls)
                 self.assertEqual("nix flake check --print-build-logs" in calls, nodes != ("quest",), calls)
-                # swole's binary must match its Cargo.lock pin, which a tooling test checks.
                 self.assertEqual(
                     any(call.startswith("pinned quest test --tag tooling ") for call in calls),
-                    nodes != ("quest",),
+                    nodes == ("nixpkgs",),
                     calls,
                 )
-                if nodes == ("swole",):
-                    (self.repo / "flake.lock").write_text(json.dumps(bumped))
-                    self.env["GITHUB_ACTIONS"] = "true"
-                    self.assertIn("just gh test flake.lock", self.run_lints())
-                    del self.env["GITHUB_ACTIONS"]
-                    (self.repo / "flake.lock").write_text(json.dumps(lock))
         # A bump that also moves the nixpkgs moq follows from quest is a nixpkgs bump.
         bumped = json.loads(json.dumps(lock))
         for node in ("quest", "nixpkgs"):
             bumped["nodes"][node]["locked"]["rev"] = "0" * 40
         (self.repo / "flake.lock").write_text(json.dumps(bumped))
         self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in self.run_ci()))
-
-    def test_standalone_locks_follow_manifests_outside_rs(self):
-        self.change("new/workspace/Cargo.toml")
-        self.assertIn("rs standalone-locks --check", self.run_ci())
-        self.stub_ci()
-        subprocess.run(["bash", "sh/dispatch.sh", "fix", "origin/main"], cwd=self.repo, env=self.env, check=True)
-        self.assertIn("rs standalone-locks", (self.root / "calls").read_text().splitlines())
-
-    def test_cargo_nix_follows_what_crate2nix_reads(self):
-        for path, expected in (
-            ("Cargo.lock", True),
-            ("rs/moq-net/src/lib.rs", True),
-            ("rs/moq-net/src/session.rs", False),
-            ("rs/Cargo.nix", True),
-            ("flake.lock", True),
-        ):
-            with self.subTest(path=path):
-                self.change(path)
-                calls = self.run_ci()
-                (self.repo / path).unlink()
-                self.assertEqual("rs cargo-nix --check" in calls, expected)
-        self.assertIn("rs cargo-nix --check", self.run_ci("--all"))
 
 
 if __name__ == "__main__":

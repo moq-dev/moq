@@ -2,10 +2,9 @@ name: Cache warm
 
 # Publish the dev shells and @moq/libav that CI builds from, for each hosted platform. They
 # change only with the flake, the libav package, or this pipeline, so a push runs this only
-# then (GitHub runs it anyway for a diff too large to filter) and Cache publishes the
-# packages Smoke pins on every push. The dev shells' objects expire 7 to 14 days after the last
-# run, so a quiet fortnight leaves them to rebuild from source until the next such push or a
-# manual dispatch republishes them.
+# then, and Cache publishes the packages Smoke pins when their own inputs change. The dev
+# shells' objects expire 7 to 14 days after the last run, so a quiet fortnight leaves them to
+# rebuild from source until the next such push or a manual dispatch republishes them.
 permissions:
   contents: read
 

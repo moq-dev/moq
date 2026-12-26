@@ -232,7 +232,7 @@ def measurement_unit(column):
     # Named exactly: other benchmarks print frame and stream counts as workload dimensions.
     if column == "delivered_frames":
         return "frames"
-    if column in ("evicted_streams", "announce_streams"):
+    if column in ("evicted_streams", "announce_streams", "recovery_subscriptions", "peak_recoveries"):
         return "streams"
     # The video-quality rows' grade: a VMAF score, and the worst GoP boundary's pop ratio.
     if column in ("vmaf_mean", "vmaf_min"):
@@ -541,39 +541,6 @@ def record(path, report, commit, timestamp, date=None):
     save(path, stored)
 
 
-# Labels that moved from rust-extra to rust-standalone keep their stored history. Temporary:
-# delete with migrate once gh-pages is gone.
-MOVED = {
-    f"bench-rust-extra/rust/{label}/": f"bench-rust-standalone/rust/{label}/"
-    for label in ("qmux", "msf", "gst", "auth")
-}
-DATA_PREFIX = "window.BENCHMARK_DATA = "
-
-
-def renamed(name):
-    for old, new in MOVED.items():
-        if name.startswith(old):
-            return new + name[len(old) :]
-    return name
-
-
-def migrate(sources, path):
-    """Convert github-action-benchmark's data.js files into the compact history. Temporary: delete with gh-pages."""
-    runs = []
-    for source in sources:
-        text = source.read_text()
-        if not text.startswith(DATA_PREFIX):
-            raise ValueError(f"unrecognized benchmark history: {source}")
-        for stored_runs in json.loads(text[len(DATA_PREFIX) :])["entries"].values():
-            runs += stored_runs
-    stored = {"commits": {}, "series": {}}
-    # Oldest run first, so a re-run's later points replace its earlier ones.
-    for run in sorted(runs, key=lambda run: order({"timestamp": run["commit"]["timestamp"], "date": run["date"]})):
-        entries = [{**bench, "name": renamed(bench["name"])} for bench in run["benches"]]
-        store(stored, run["commit"]["id"], run["commit"]["timestamp"], run["date"], entries)
-    save(path, stored)
-
-
 def history(path):
     """Read the stored history into each series' points, oldest first."""
     stored = load(path)
@@ -692,12 +659,12 @@ PAIRED_SECTIONS = [
 
 
 def paired_section(path):
-    """Render the night's paired comparisons: its commit against the previous nightly's, per source."""
+    """Render the run's paired comparisons, its commit against its base, per source; empty when unpaired."""
     if path is None:
         return ""
     sources = json.loads(path.read_text())["sources"]
     if not sources:
-        return '<h2>Paired comparison</h2><p class="muted">No paired comparison finished on the latest weekly run.</p>'
+        return ""
     cases, notes = [], []
     for source, comparison in sorted(sources.items()):
         commit, base = comparison["commit"], comparison["base"]
@@ -709,7 +676,7 @@ def paired_section(path):
     threshold = comparison["threshold_pct"]
     parts = [
         f"""<h2>Paired comparison</h2>
-<p>Each source built the previous benchmark's commit beside this one and timed both on one runner with swole,
+<p>Each source built the base commit beside this one and timed both on one runner with swole,
 in alternating pairs of samples. A change is the median of the pairs' ratios with its 95% interval, and fails
 the weekly run when the whole interval is more than {threshold}% slower. A label whose pair failed lists its head's
 times alone, as unpaired, and fails the weekly run too. {"; ".join(notes)}</p>"""
@@ -786,7 +753,7 @@ td{{font-variant-numeric:tabular-nums}}polyline{{fill:none;stroke:#555}}.worse{{
 of {sum(map(len, sections.values())) + len(flagged)} series. Each series compares its newest point with the median
 of its previous {BASELINE}. Red is worse and green is better by more than 10% and 3 times that window's median
 absolute deviation. Grey rows lack history or come from a source missing from this run.
-<a href="https://github.com/moq-dev/moq/blob/main/bench/README.md#weekly-trends">Metrics and local
+<a href="https://github.com/moq-dev/moq/blob/main/bench/weekly/README.md">Metrics and local
 reproduction</a></p>
 <input id="filter" type="search" placeholder="Filter series">
 {paired_section(paired_path)}{"".join(parts)}
@@ -868,9 +835,6 @@ def main():
     sub.add_argument("--paired", type=Path, help="the night's prepared paired comparisons")
     sub = commands.add_parser("root", help="write the site's landing page")
     sub.add_argument("site", type=Path)
-    sub = commands.add_parser("migrate", help="convert github-action-benchmark data.js files into the history")
-    sub.add_argument("history", type=Path)
-    sub.add_argument("sources", type=Path, nargs="+")
     args = parser.parse_args()
     if args.command == "rust":
         write(args.output, rust(args.directory))
@@ -904,10 +868,8 @@ def main():
         record(args.history, args.report, args.commit, args.timestamp)
     elif args.command == "index":
         index(args.history, args.output, args.commit, args.paired)
-    elif args.command == "root":
-        root(args.site)
     else:
-        migrate(args.sources, args.history)
+        root(args.site)
 
 
 if __name__ == "__main__":

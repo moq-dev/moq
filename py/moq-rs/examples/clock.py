@@ -10,6 +10,7 @@ frame per second.
 
 import argparse
 import asyncio
+import sys
 from datetime import datetime, timezone
 
 import moq
@@ -34,7 +35,8 @@ async def publish(url: str, broadcast_name: str, track_name: str, insecure: bool
                 await asyncio.sleep(1 - datetime.now(timezone.utc).microsecond / 1_000_000)
                 now = datetime.now(timezone.utc).replace(microsecond=0)
 
-            group.finish()
+            # `now` starts the next group, where this one ends, in the track's microseconds.
+            group.finish_at(int(now.timestamp()) * 1_000_000)
 
 
 async def subscribe(url: str, broadcast_name: str, track_name: str, insecure: bool) -> None:
@@ -48,11 +50,16 @@ async def subscribe(url: str, broadcast_name: str, track_name: str, insecure: bo
 
         async for group in track:
             prefix: bytes | None = None
-            async for frame in group:
-                if prefix is None:
-                    prefix = frame.payload
-                    continue
-                print(f"{prefix.decode()}{frame.payload.decode()}")
+            try:
+                async for frame in group:
+                    if prefix is None:
+                        prefix = frame.payload
+                        continue
+                    print(f"{prefix.decode()}{frame.payload.decode()}")
+            except moq.Error as err:  # pyright: ignore[reportGeneralTypeIssues]
+                # A group can fail alone, such as when a newer one supersedes it before its
+                # end arrives. Iterating `track` raises the track's own error.
+                print(f"failed to read minute: {err}", file=sys.stderr)
 
 
 def main() -> None:

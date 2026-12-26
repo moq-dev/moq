@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 bytes = "1"
-futures = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt", "time"] }
 kio = { path = "../../../rs/kio" }
 moq-net = { path = "../../../rs/moq-net", features = ["async"] }

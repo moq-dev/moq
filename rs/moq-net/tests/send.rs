@@ -64,7 +64,7 @@ trait Unsynced {
 impl<T> Unsynced for &Probe<T> {}
 
 #[test]
-#[allow(
+#[expect(
 	clippy::needless_borrow,
 	reason = "the borrow picks which candidate method resolution tries first"
 )]

@@ -38,6 +38,11 @@ export class SendHalf {
 	 *  the peer to grant some, and count them as sent. Rejects once the half is reset,
 	 *  the session closes, or `signal` aborts. */
 	async claim(desired: bigint, conn: Credit, signal: AbortSignal): Promise<bigint> {
+		signal.throwIfAborted();
+		this.throwIfReset();
+		// With credit in hand, which is most frames, skip what waiting for it costs.
+		const ready = this.tryClaim(desired, conn);
+		if (ready > 0n) return ready;
 		const ended = AbortSignal.any([signal, this.#reset.signal]);
 		for (;;) {
 			// Like kuic, count a connection stall even if stream credit is also exhausted.
@@ -45,16 +50,22 @@ export class SendHalf {
 			await this.credit.wait(ended);
 			ended.throwIfAborted();
 			// Another stream may have spent the connection credit while this waited.
-			const stream = this.credit.available;
-			const shared = conn.available;
-			let n = desired < stream ? desired : stream;
-			if (shared < n) n = shared;
-			if (n === 0n) continue;
-			this.credit.tryClaim(n);
-			conn.tryClaim(n);
-			this.#offset += n;
-			return n;
+			const n = this.tryClaim(desired, conn);
+			if (n > 0n) return n;
 		}
+	}
+
+	/** Take up to `desired` bytes of whatever credit both hold now, counting them as sent,
+	 *  or 0n if either is exhausted. */
+	tryClaim(desired: bigint, conn: Credit): bigint {
+		const stream = this.credit.available;
+		const shared = conn.available;
+		let n = desired < stream ? desired : stream;
+		if (shared < n) n = shared;
+		this.credit.tryClaim(n);
+		conn.tryClaim(n);
+		this.#offset += n;
+		return n;
 	}
 
 	/** Throw the reset's reason once the half is reset, as a write that claimed credit

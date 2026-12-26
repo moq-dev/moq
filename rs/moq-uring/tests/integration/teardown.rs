@@ -12,7 +12,7 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support::{self, worker};
+use crate::support::{dial_config, dialer, listen, server_config, socket, worker};
 
 use std::net::UdpSocket;
 use std::time::Duration;
@@ -36,9 +36,7 @@ fn a_send_staged_on_the_way_out_still_goes() {
 		.expect("read timeout");
 	let peer_addr = peer.local_addr().expect("peer addr");
 
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
+	let sock = socket(&handle);
 
 	// Nothing re-enters the ring after this: the future resolves on the same
 	// turn that stages the send, and `block_on` returns without pumping.
@@ -57,14 +55,6 @@ fn a_send_staged_on_the_way_out_still_goes() {
 	assert_eq!(&buf[..len], b"bye");
 }
 
-fn server_config(certs: &support::Certs) -> quic::server::Config {
-	quic::server::Config::new(certs.server(&[ALPN]))
-}
-
-fn dial_config() -> quic::client::Config {
-	quic::client::Config::new(support::client_tls(&[ALPN]))
-}
-
 /// The one-shot client shape: dial, close, wait for the close to be published,
 /// then stop the runtime outright. The peer must learn the application code
 /// rather than idle out, which is what a lost CONNECTION_CLOSE would look
@@ -74,7 +64,6 @@ fn a_published_close_has_already_left_the_client() {
 	let Some(mut client_worker) = worker("teardown") else {
 		return;
 	};
-	let certs = support::certs().expect("certificates");
 
 	let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind server");
 	let server_addr = server_sock.local_addr().expect("server addr");
@@ -87,11 +76,8 @@ fn a_published_close_has_already_left_the_client() {
 		let mut worker = Worker::new(Config::default()).expect("server worker");
 		let handle = worker.handle();
 		let sock = handle.udp(server_sock, udp::Config::default()).expect("server socket");
-		let endpoint = quic::Endpoint::new(
-			quic::endpoint::Config::default().with_server(server_config(&certs)),
-			sock,
-		)
-		.expect("endpoint");
+		let endpoint = quic::Endpoint::new(quic::endpoint::Config::default().with_server(server_config(ALPN)), sock)
+			.expect("endpoint");
 		ready.send(()).expect("test alive");
 		worker
 			.block_on(async move {
@@ -103,18 +89,13 @@ fn a_published_close_has_already_left_the_client() {
 	started.recv().expect("the server thread failed to start");
 
 	let handle = client_worker.handle();
-	let sock = handle
-		.udp(
-			UdpSocket::bind("127.0.0.1:0").expect("bind client"),
-			udp::Config::default(),
-		)
-		.expect("client socket");
+	let sock = socket(&handle);
 	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default(), sock).expect("client endpoint");
 
 	client_worker
 		.block_on(async move {
 			let conn = endpoint
-				.connect(&dial_config(), server_addr, "localhost")
+				.connect(&dial_config(ALPN), server_addr, "localhost")
 				.await
 				.expect("dial");
 			conn.close(CLOSE_CODE.into(), CLOSE_REASON);
@@ -155,23 +136,13 @@ fn handles_outliving_the_worker_fail() {
 
 	let Some(mut worker) = worker("teardown") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
-	let socket = || {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
-	};
-	let server = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		socket(),
-	)
-	.expect("server endpoint");
-	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket()).expect("client endpoint");
+	let server = listen(&handle, server_config(ALPN));
+	let client = dialer(&handle);
 
 	let (conn, mut send, mut recv) = worker
 		.block_on(async move {
 			let dialed = client
-				.connect(&dial_config(), server.local_addr(), "localhost")
+				.connect(&dial_config(ALPN), server.local_addr(), "localhost")
 				.await
 				.expect("dial");
 			let conn = server.accept().await.expect("accept");
@@ -224,17 +195,11 @@ fn a_driver_that_never_ran_fails_its_handshake() {
 
 	let Some(worker) = worker("teardown") else { return };
 	let handle = worker.handle();
-	let client = quic::Endpoint::new(
-		quic::endpoint::Config::default(),
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket"),
-	)
-	.expect("client endpoint");
+	let client = dialer(&handle);
 	// Nobody answers, and the worker never turns to look.
 	let silent = UdpSocket::bind("127.0.0.1:0").expect("bind silent peer");
 
-	let config = dial_config();
+	let config = dial_config(ALPN);
 	let remote = silent.local_addr().expect("silent addr");
 	let mut dial = std::pin::pin!(client.connect(&config, remote, "localhost"));
 	let wakes = std::sync::Arc::new(Wakes::default());
@@ -263,17 +228,10 @@ fn shutdown_wakes_socket_and_endpoint_waiters() {
 
 	let Some(worker) = worker("teardown") else { return };
 	let handle = worker.handle();
-	let socket = || {
-		let mut config = udp::Config::default();
-		config.tx_buffers_max = 1;
-		handle.udp(UdpSocket::bind("127.0.0.1:0").unwrap(), config).unwrap()
-	};
-	let server = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&support::certs().unwrap())),
-		socket(),
-	)
-	.unwrap();
-	let raw = socket();
+	let mut config = udp::Config::default();
+	config.tx_buffers_max = 1;
+	let raw = handle.udp(UdpSocket::bind("127.0.0.1:0").unwrap(), config).unwrap();
+	let server = listen(&handle, server_config(ALPN));
 	let std::task::Poll::Ready(Ok(_held)) = raw.poll_acquire(&kio::Waiter::noop()) else {
 		panic!("one slot")
 	};

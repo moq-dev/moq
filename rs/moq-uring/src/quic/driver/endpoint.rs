@@ -23,7 +23,7 @@ use rustc_hash::FxHashMap;
 
 use super::super::{Error, endpoint::Config};
 use super::connection;
-use crate::quic::{Connecting, Connection};
+use crate::quic::{Connecting, Connection, demux::Serving};
 use crate::shared::Shared;
 use crate::udp;
 use crate::worker::Owner;
@@ -124,6 +124,9 @@ impl Endpoint {
 			return Err(Error::Io(Shared::gone_error().to_string()));
 		};
 		let local = socket.local_addr().map_err(|err| Error::Io(err.to_string()))?;
+		if let Some(port) = &config.demux {
+			port.check(&socket).map_err(|err| Error::Io(err.to_string()))?;
+		}
 		socket.route_unreachable();
 		let server = match &config.server {
 			Some(server) => {
@@ -139,10 +142,10 @@ impl Endpoint {
 		// Every `udp::Socket` refuses to fragment, so a probe too large for the
 		// path is lost rather than delivered in pieces, and discovery can trust
 		// what arrives. Each connection's transport still decides whether to probe.
-		let endpoint = kuic::endpoint::Endpoint::new(
-			super::endpoint_config(socket.shard(), config.reset_secret, server, config.provider),
-			true,
-		)?;
+		let mut endpoint = super::endpoint_config(socket.shard(), config.reset_secret, server, config.provider);
+		// The demux recognizes QUIC by its fixed bit.
+		endpoint.grease_quic_bit &= config.demux.is_none();
+		let endpoint = kuic::endpoint::Endpoint::new(endpoint, true)?;
 
 		let inner = Rc::new(Inner {
 			admission: config.admission,
@@ -166,7 +169,14 @@ impl Endpoint {
 		});
 
 		let task = inner.clone();
-		handle.spawn(async move { kio::wait(|waiter| task.poll_run(waiter)).await });
+		let port = match config.demux {
+			Some(port) => Some(
+				port.serve(&task.owner, task.socket.clone())
+					.ok_or_else(|| Error::Io(format!("the demux port on {local} already served an endpoint")))?,
+			),
+			None => None,
+		};
+		handle.spawn(async move { kio::wait(|waiter| task.poll_run(waiter, port.as_ref())).await });
 
 		Ok(Self { inner })
 	}
@@ -304,7 +314,7 @@ impl Inner {
 	}
 
 	/// The demux task: receive, route, and stop once nothing needs us.
-	fn poll_run(self: &Rc<Self>, waiter: &kio::Waiter) -> Poll<()> {
+	fn poll_run(self: &Rc<Self>, waiter: &kio::Waiter, port: Option<&Serving>) -> Poll<()> {
 		// Handle drops and connection teardowns re-check the exit condition.
 		waiter.register(&mut self.task_waiters.borrow_mut());
 
@@ -317,7 +327,7 @@ impl Inner {
 				return Poll::Ready(());
 			}
 			match self.socket.poll_recv(waiter) {
-				Poll::Ready(Ok(packet)) => self.demux(&packet),
+				Poll::Ready(Ok(packet)) => self.demux(&packet, port),
 				Poll::Ready(Err(err)) => {
 					self.fail(Error::Io(err.to_string()));
 					return Poll::Ready(());
@@ -328,7 +338,18 @@ impl Inner {
 	}
 
 	/// Route every datagram in one receive, then kick the connections fed.
-	fn demux(self: &Rc<Self>, packet: &udp::Packet) {
+	fn demux(self: &Rc<Self>, packet: &udp::Packet, port: Option<&Serving>) {
+		// kuic takes each datagram as an owned `BytesMut`: copy the whole
+		// completion out of the receive pool once and split it per datagram.
+		// The last one is taken whole, since a split makes the allocation
+		// shared, which a lone datagram has no use for.
+		let mut payload = match port {
+			Some(port) => quic_only(packet, port),
+			None => BytesMut::from(packet.payload()),
+		};
+		if payload.is_empty() {
+			return;
+		}
 		let from = packet.from();
 		let dst_ip = packet.dst_ip();
 		let ecn = packet.ecn().map(super::ecn_to_quic);
@@ -340,10 +361,6 @@ impl Inner {
 		// Every datagram in this receive opens under one DIT toggle rather than one per rind call.
 		let _dit = moq_crypto::cpu::Dit::hold();
 
-		// kuic takes each datagram as an owned `BytesMut`: copy the whole
-		// completion out of the receive pool once and split it per datagram.
-		// The last one is taken whole, since a split makes the allocation
-		// shared, which a lone datagram has no use for.
 		let now = self.owner.now();
 		// The clocks read together, since the turn's instant may be well behind the wall clock
 		let read = self.owner.read_clock();
@@ -354,7 +371,6 @@ impl Inner {
 		// coalesce, so only its first datagram reports an arrival.
 		let mut arrival = Some(packet.timestamp().and_then(|at| wall.map(at)).unwrap_or(read));
 
-		let mut payload = BytesMut::from(packet.payload());
 		let stride = packet.stride();
 		while !payload.is_empty() {
 			let segment = match payload.len() > stride {
@@ -635,6 +651,28 @@ impl Inner {
 		let mut waiters = self.accept_waiters.borrow_mut().take();
 		waiters.wake();
 	}
+}
+
+/// Copy out the QUIC datagrams of one receive, leaving the rest to `port`.
+///
+/// Only a receive's last datagram may be short, and the kept ones stay in order, so they keep
+/// its stride.
+fn quic_only(packet: &udp::Packet, port: &Serving) -> BytesMut {
+	let payload = packet.payload();
+	let mut quic = BytesMut::new();
+	// Everything before here is settled; the datagrams since are QUIC's, copied as one run.
+	let mut settled = 0;
+	let mut start = 0;
+	while start < payload.len() {
+		let end = payload.len().min(start + packet.stride().max(1));
+		if port.divert(packet.from(), packet.dst_ip(), &payload[start..end]) {
+			quic.extend_from_slice(&payload[settled..start]);
+			settled = end;
+		}
+		start = end;
+	}
+	quic.extend_from_slice(&payload[settled..]);
+	quic
 }
 
 /// The connections one receive fed, each once, in the order first fed.

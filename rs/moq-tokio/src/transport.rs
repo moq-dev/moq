@@ -1,5 +1,21 @@
 //! The network transport carrying a MoQ session.
 
+/// The application protocols a link offers, ahead of every MoQ version. None without `_kixel`.
+#[cfg(feature = "_kixel")]
+pub(crate) const LINKS: &[&str] = &[kixel_net::ALPN];
+#[cfg(not(feature = "_kixel"))]
+pub(crate) const LINKS: &[&str] = &[];
+
+/// A session that whichever protocol it negotiated can run over.
+#[cfg(feature = "_kixel")]
+pub(crate) trait Carries: moq_net::transport::poll::Boxable + Into<crate::link::Session> {}
+#[cfg(feature = "_kixel")]
+impl<S: moq_net::transport::poll::Boxable + Into<crate::link::Session>> Carries for S {}
+#[cfg(not(feature = "_kixel"))]
+pub(crate) trait Carries: moq_net::transport::poll::Boxable {}
+#[cfg(not(feature = "_kixel"))]
+impl<S: moq_net::transport::poll::Boxable> Carries for S {}
+
 /// The network transport carrying a MoQ session, on either side of it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

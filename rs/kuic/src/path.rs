@@ -9,7 +9,7 @@
 //! [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
 #![cfg_attr(
 	not(any(test, feature = "_fuzz")),
-	allow(dead_code, reason = "crate-private until the public path API lands")
+	expect(dead_code, reason = "crate-private until the public path API lands")
 )]
 
 use std::{fmt, net::SocketAddr};
@@ -81,7 +81,7 @@ impl Open {
 	/// An available path from `local` to `remote`
 	#[cfg_attr(
 		not(any(test, feature = "_fuzz")),
-		allow(dead_code, reason = "crate-private until the public path API lands")
+		expect(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	pub(crate) fn new(local: Local, remote: SocketAddr) -> Self {
 		Self {

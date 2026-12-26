@@ -22,6 +22,9 @@
 //! delivering a connection's packets to the worker that owns it. Dials
 //! through the endpoint carry it too, which is what steers a cluster peer's
 //! responses back to the dialing worker.
+//!
+//! With [`Config::demux`] the socket also carries WebRTC and SRT, which the endpoint hands to
+//! their stacks; see [`demux`](super::demux).
 
 use super::server;
 
@@ -67,6 +70,14 @@ pub struct Config {
 	/// Every dial's TLS config must be built on the same handle, so set it to the one a client-only
 	/// endpoint's dials use.
 	pub provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
+
+	/// Share the socket with WebRTC and SRT, or `None` to read every datagram as QUIC.
+	///
+	/// The [`Port`](super::demux::Port) must be made from the same socket, and serves one
+	/// endpoint. The socket needs more than 32 send buffers of 64 KiB, which the default
+	/// [`udp::Config`](crate::udp::Config) gives it, so that answers leave QUIC some. The endpoint
+	/// then never greases the QUIC bit, which tells the protocols apart.
+	pub demux: Option<super::demux::Port>,
 }
 
 // By hand, so the reset secret never reaches a log.
@@ -79,6 +90,7 @@ impl std::fmt::Debug for Config {
 			.field("handshake", &self.handshake)
 			.field("reset_secret", &self.reset_secret.map(|_| "[redacted]"))
 			.field("provider", &self.provider)
+			.field("demux", &self.demux)
 			.finish()
 	}
 }
@@ -92,6 +104,7 @@ impl Default for Config {
 			handshake: Default::default(),
 			reset_secret: None,
 			provider: None,
+			demux: None,
 		}
 	}
 }

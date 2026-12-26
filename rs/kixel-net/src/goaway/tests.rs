@@ -38,10 +38,26 @@ fn only_the_first_send_wins() {
 	assert!(matches!(err, Error::Duplicate));
 
 	assert_eq!(
-		protocol.trigger.read().as_ref().map(|g| g.uri.as_str()),
+		protocol.trigger.read().goaway.as_ref().map(|g| g.uri.as_str()),
 		Some("https://first.example/"),
 		"the peer must not see a URI replaced out from under it"
 	);
+}
+
+/// Leaving drains the session here without a GOAWAY to encode, and one may still follow.
+#[test]
+fn leaving_sends_nothing() {
+	let (handle, protocol) = Handle::new(false);
+	let noop = kio::Waiter::noop();
+	assert!(protocol.going_away().poll_sent(&noop).is_pending());
+	handle.leave();
+	assert!(handle.draining());
+	assert!(!protocol.going_away().is_set() && protocol.going_away().is_sent());
+	assert!(Draining::new(protocol.going_away().clone(), None).is_set());
+	assert!(protocol.going_away().poll_sent(&noop).is_ready());
+	assert!(protocol.poll_triggered(&noop).is_pending());
+	handle.send(Goaway::new()).unwrap();
+	assert!(protocol.poll_triggered(&noop).is_ready());
 }
 
 /// A moq-transport client cannot tell a server where to reconnect, so naming a

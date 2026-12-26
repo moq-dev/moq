@@ -145,7 +145,7 @@ async fn a_shared_id_keeps_each_registration_apart() {
 
 #[tokio::test(start_paused = true)]
 async fn a_push_wakes_the_registration_once() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let registry = Registry::new();
 	let request = request("abc", "/room", "127.0.0.1:1");
@@ -156,4 +156,183 @@ async fn a_push_wakes_the_registration_once() {
 		.await
 		.expect("the registration woke");
 	assert!(reg.nudged().now_or_never().is_none(), "a single push wakes once");
+}
+
+/// A push while the decider is still being asked waits for the session, which lists once admitted.
+#[kio::test]
+async fn a_push_during_admission_reaches_the_admitted_session() {
+	use futures_util::FutureExt;
+
+	let registry = Registry::new();
+	let registration = registry.admitting(request("abc", "/room", "127.0.0.1:1"));
+	assert!(registry.list(&Filter::default()).is_empty());
+	assert_eq!(registry.revalidate(&Filter::default()), ["abc"]);
+
+	registration.admitted();
+	assert_eq!(registry.list(&Filter::default()).len(), 1);
+	assert!(registration.nudged().now_or_never().is_some());
+
+	drop(registry.admitting(request("refused", "/room", "127.0.0.1:1")));
+	assert_eq!(registry.revalidate(&Filter::default()), ["abc"]);
+}
+
+/// An in-memory session accepted at `root`, with its undriven accepting half.
+async fn accepted(
+	root: &str,
+) -> (
+	crate::auth::Lease,
+	crate::connection::Session,
+	impl moq_net::clock::Driver + Unpin,
+	moq_net::Session,
+) {
+	use moq_auth::{Grant, Prefixes, lease};
+	use moq_net::transport::memory;
+
+	let grant = Grant::new(Prefixes::all(), Prefixes::all());
+	let lease = crate::auth::Lease::new(root, lease::Consumer::fixed(grant)).unwrap();
+	let mut config = memory::Config::default();
+	config.protocol = Some(moq_net::ALPNS[0].to_string());
+	let (client, server) = memory::pair(config);
+	let now = moq_net::clock::Instant::now();
+	let dial = moq_net::Client::new();
+	let accept = moq_net::Server::new();
+	// Lite can return the client before the server finishes SETUP.
+	let dialing = async {
+		let (client, driver) = dial.connect(now, client).await.unwrap();
+		tokio::spawn(moq_net::clock::run(driver));
+		client
+	};
+	let (client, server) = tokio::join!(dialing, accept.accept(now, server));
+	let (session, driver) = server.unwrap();
+	(lease, session.into(), driver, client)
+}
+
+/// No `Relay::activity` here, as on every standalone relay.
+#[tokio::test]
+async fn list_samples_only_established_sessions() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let registry = Registry::new();
+	let stats = || registry.list(&Filter::default()).remove(0).stats;
+
+	let registration = registry.register(request("abc", "/room", "127.0.0.1:1"));
+	assert_eq!(stats(), None, "admitted");
+
+	let (lease, session, driver, _client) = accepted("room").await;
+	registration.established(&session, &lease);
+	assert_eq!(stats().expect("established").age, Duration::ZERO);
+
+	// Nothing drives the session yet, so its sample only ages.
+	clock.advance(Duration::from_secs(2)).unwrap();
+	assert_eq!(stats().unwrap().age, Duration::from_secs(2));
+	let json = serde_json::to_value(registry.list(&Filter::default()).remove(0)).unwrap();
+	assert_eq!(json["stats"]["sampled_seconds_ago"], 2.0);
+
+	// The reads above asked for a fresh sample, which the driver takes once it runs.
+	tokio::spawn(moq_net::clock::run(driver));
+	while stats().unwrap().age > Duration::ZERO {
+		tokio::task::yield_now().await;
+	}
+
+	registration.closed();
+	assert_eq!(stats(), None, "closed");
+}
+
+/// The table never keeps a session open: its owner's drop ends it while still listed.
+#[tokio::test]
+async fn a_registration_holds_no_session() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let registry = Registry::new();
+	let registration = registry.register(request("abc", "/room", "127.0.0.1:1"));
+	let (lease, session, driver, client) = accepted("room").await;
+	registration.established(&session, &lease);
+	assert!(registry.list(&Filter::default())[0].stats.is_some());
+
+	let weak = session.downgrade();
+	drop(session);
+	assert!(weak.upgrade().is_none());
+	tokio::spawn(moq_net::clock::run(driver));
+	client.closed().await;
+
+	let list = registry.list(&Filter::default());
+	assert_eq!(list.len(), 1);
+	assert_eq!(list[0].stats, None);
+	drop(registration);
+}
+
+/// `None` is "not reported", which must stay apart from zero for a reader.
+#[test]
+fn stats_omit_what_the_transport_does_not_report() {
+	let mut sample = moq_net::session::Stats::default();
+	sample.rtt = Some(Duration::from_millis(25));
+	sample.estimated_send_rate = Some(moq_net::bandwidth::Rate::from_mbps(8));
+	sample.bytes_lost = Some(0);
+	sample.credit_stalled = Some(Duration::from_millis(1500));
+	let mut stats = Stats::new(sample);
+	stats.age = Duration::from_millis(500);
+	let json = serde_json::to_value(&stats).unwrap();
+	assert_eq!(
+		json,
+		serde_json::json!({
+			"sampled_seconds_ago": 0.5,
+			"rtt_seconds": 0.025,
+			"estimated_send_rate": 8_000_000,
+			"bytes_lost": 0,
+			"credit_stalled_seconds": 1.5,
+		})
+	);
+	assert_eq!(serde_json::from_value::<Stats>(json).unwrap(), stats);
+}
+
+#[tokio::test]
+async fn scoped_activity_matches_filtered_inventory() {
+	use futures_util::FutureExt;
+	use moq_net::{Path, origin};
+
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let registry = Registry::new();
+	let (origin, driver) = origin::Producer::new(Default::default());
+
+	// Established before anything observed the relay, so listed but never in the activity.
+	let early = registry.register(request("early", "/a", "127.0.0.1:1"));
+	let (lease, session, _early_driver, _early_client) = accepted("a").await;
+	early.established(&session, &lease);
+	assert!(registry.list(&Filter::default())[0].stats.is_some());
+
+	let mut handle = activity::Handle::new(&registry, &driver.inspection());
+	let mut live = Vec::new();
+	for root in ["", "a", "a/b", "a/b", "a/b/c", "a/b!", "a/bc", "z"] {
+		let registration = registry.register(request("same", "/alias", "127.0.0.1:1"));
+		let (lease, session, driver, client) = accepted(root).await;
+		registration.established(&session, &lease);
+		let route = origin.route(root, Default::default()).unwrap();
+		live.push((registration, route, session, driver, client));
+	}
+	let check = |handle: &mut activity::Handle| {
+		let full = handle.snapshot();
+		for path in ["", "a", "a/b", "a/b/c", "a/b/missing", "other"] {
+			let prefix = Path::new(path).unwrap();
+			let overlaps = |p: &Path| p.has_prefix(&prefix) || prefix.has_prefix(p);
+			let mut scoped = handle.snapshot_prefix(&prefix);
+			let mut connections: Vec<_> = full.connections.iter().filter(|c| overlaps(&c.root)).cloned().collect();
+			let routes: Vec<_> = full.routes.iter().filter(|r| overlaps(&r.prefix)).cloned().collect();
+			scoped.connections.sort_by_key(|c| c.id);
+			connections.sort_by_key(|c| c.id);
+			assert_eq!(scoped.connections, connections, "{path}");
+			assert_eq!(scoped.routes, routes, "{path}");
+		}
+	};
+	assert_eq!(handle.snapshot().connections.len(), live.len());
+	check(&mut handle);
+	assert!(handle.changed().now_or_never().is_none());
+	live[2].1.withdraw();
+	live[2].0.closed();
+	drop(live.pop());
+	assert!(handle.changed().await);
+	check(&mut handle);
+	assert_eq!(handle.snapshot().connections.len(), live.len() - 1);
+	handle.snapshot_prefix(&Path::from_static("a/b"));
+	drop(live.pop());
+	assert!(handle.changed().await);
+	assert!(handle.changed().now_or_never().is_none());
+	check(&mut handle);
 }

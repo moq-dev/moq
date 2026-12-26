@@ -12,11 +12,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use moq_mux::catalog::{CatalogFormat, Stream};
 use moq_mux::container::ts;
+use moq_net::bandwidth::Rate;
 use moq_tokio::connection::Monitor;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
+
+use crate::inbound::Inbound;
 
 /// How often a report is written: about once a second, as the hang draft asks of a producer.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
@@ -53,7 +58,7 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 			Direction::Receive => None,
 		};
 		transport.rtt = stats.rtt;
-		transport.rate = rate.map(moq_net::bandwidth::Rate::as_bps);
+		transport.rate = rate.map(Rate::as_bps);
 		transport.lost_bytes = stats.bytes_lost;
 		transport.lost_packets = stats.packets_lost;
 		// The session is driven on this runtime's clock, which stamped the sample.
@@ -65,12 +70,33 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 	transport
 }
 
-/// Sample one MoQ connection for every catalog published by its gateway.
-pub async fn gateway(reports: moq_mux::report::Reports, monitor: Option<Monitor>) -> anyhow::Result<()> {
+/// What a publisher's media goes out over, for its reports to measure.
+#[derive(Clone, Default)]
+pub struct Uplink {
+	/// The dialed connection, which every transport measurement but the rate comes from.
+	pub connection: Option<Monitor>,
+	/// The listener's inbound sessions, when its encoders follow them.
+	pub(crate) inbound: Option<Inbound>,
+}
+
+impl Uplink {
+	/// The transport measurements now. The rate is the lowest estimate of any connection the
+	/// media crosses, as the encoders follow: a viewer's, when dialing and listening, can be
+	/// lower than the dialed connection's, which the rest describe.
+	pub(crate) fn transport(&self) -> hang::stats::Transport {
+		let mut transport = transport(self.connection.as_ref(), Direction::Send);
+		let inbound = self.inbound.as_ref().and_then(Inbound::lowest).map(Rate::as_bps);
+		transport.rate = transport.rate.into_iter().chain(inbound).min();
+		transport
+	}
+}
+
+/// Sample one MoQ uplink for every catalog published by its gateway.
+pub async fn gateway(reports: moq_mux::report::Reports, uplink: Uplink) -> anyhow::Result<()> {
 	let mut interval = kio::clock::interval(INTERVAL);
 	loop {
 		interval.tick().await;
-		reports.update(transport(monitor.as_ref(), Direction::Send));
+		reports.update(uplink.transport());
 	}
 }
 
@@ -90,10 +116,10 @@ impl Sections {
 }
 
 /// An import's stats track: what each of its tracks has written, from its catalog's counters,
-/// the connection's transport, and any MPEG-TS sections.
+/// the uplink's transport, and any MPEG-TS sections.
 pub struct Stats {
 	writer: moq_mux::report::Stats<ts::stats::Report>,
-	connection: Option<Monitor>,
+	uplink: Uplink,
 	sections: Sections,
 }
 
@@ -101,11 +127,11 @@ impl Stats {
 	pub fn new<E: moq_mux::catalog::hang::CatalogExt>(
 		broadcast: &mut moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer<E>,
-		connection: Option<Monitor>,
+		uplink: Uplink,
 	) -> anyhow::Result<Self> {
 		Ok(Self {
 			writer: moq_mux::report::Stats::new(broadcast, catalog)?,
-			connection,
+			uplink,
 			sections: Sections::default(),
 		})
 	}
@@ -118,18 +144,12 @@ impl Stats {
 		let mut interval = kio::clock::interval(INTERVAL);
 		loop {
 			interval.tick().await;
-			self.writer.update(
-				transport(self.connection.as_ref(), Direction::Send),
-				self.sections.get(),
-			);
+			self.writer.update(self.uplink.transport(), self.sections.get());
 		}
 	}
 
 	pub fn finish(&mut self) {
-		self.writer.finish(
-			transport(self.connection.as_ref(), Direction::Send),
-			self.sections.get(),
-		);
+		self.writer.finish(self.uplink.transport(), self.sections.get());
 	}
 }
 
@@ -163,6 +183,19 @@ pub struct EchoTarget {
 	pub name: EchoName,
 	/// The connection whose transport the feedback reports, when one was dialed.
 	pub connection: Option<Monitor>,
+	/// The session's grant once it settles, which warns of feedback it leaves out.
+	pub grant: Option<Shared<BoxFuture<'static, Arc<moq_net::auth::Watch>>>>,
+}
+
+/// The [`EchoTarget::grant`] of a dialed `connection` presenting `tokens`.
+pub(crate) fn echo_grant(
+	connection: &moq_tokio::Connecting,
+	tokens: &[moq_net::auth::Token],
+) -> Shared<BoxFuture<'static, Arc<moq_net::auth::Watch>>> {
+	crate::settled_grant(connection.clone(), tokens.to_vec())
+		.map(Arc::new)
+		.boxed()
+		.shared()
 }
 
 /// The feedback broadcast in force: where it is published and its snapshot tracks.
@@ -184,6 +217,8 @@ pub struct Echo {
 	format: CatalogFormat,
 	sections: Sections,
 	feedback: Option<Feedback>,
+	/// The session's grant, once it has settled.
+	grant: Option<Arc<moq_net::auth::Watch>>,
 	/// When the export started, which each snapshot's uptime counts from.
 	started: kio::clock::Instant,
 }
@@ -197,6 +232,7 @@ impl Echo {
 			format,
 			sections: Sections::default(),
 			feedback: None,
+			grant: None,
 			started: kio::clock::now(),
 		}
 	}
@@ -208,6 +244,7 @@ impl Echo {
 
 	/// Follow the catalog's `echo` section and write a snapshot every interval, for as long as the
 	/// export runs beside it.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub async fn run(&mut self) -> Infallible {
 		let mut catalog = match self.source.catalog::<()>(self.format).await {
 			Ok(catalog) => Some(catalog),
@@ -217,8 +254,13 @@ impl Echo {
 			}
 		};
 		let mut interval = kio::clock::interval(INTERVAL);
+		let mut settling = self.target.grant.clone();
 		loop {
 			tokio::select! {
+				grant = settled(&mut settling) => {
+					self.grant = Some(grant);
+					self.warn_uncovered();
+				},
 				update = next(&mut catalog) => match update {
 					Ok(Some(update)) => self.reconcile(update.echo.as_ref()),
 					// The export still writes what it has read once the catalog ends, so the
@@ -235,6 +277,7 @@ impl Echo {
 	}
 
 	/// Publish at the path `echo` resolves to, retracting a broadcast at any other.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub(crate) fn reconcile(&mut self, echo: Option<&hang::catalog::Echo>) {
 		let target = echo.and_then(|echo| {
 			let prefix = self.source.resolve_reference(Some(&echo.path));
@@ -259,9 +302,20 @@ impl Echo {
 			Ok(feedback) => {
 				tracing::info!(path = %path.as_str(), "publishing feedback");
 				self.feedback = Some(feedback);
+				self.warn_uncovered();
 				self.write();
 			}
 			Err(err) => tracing::warn!(%err, path = %path.as_str(), "failed to publish feedback"),
+		}
+	}
+
+	/// Warn if the settled grant leaves out the feedback in force.
+	fn warn_uncovered(&self) {
+		if let Some(feedback) = &self.feedback
+			&& let Some(grant) = self.grant.as_ref().and_then(|grant| grant.peek())
+			&& !grant.publish.matches(feedback.path.as_str())
+		{
+			tracing::warn!(broadcast = %feedback.path, "optional viewer feedback is outside our publish grant");
 		}
 	}
 
@@ -310,6 +364,16 @@ impl Drop for Echo {
 	fn drop(&mut self) {
 		self.retire();
 	}
+}
+
+/// The grant once it settles, then never again.
+async fn settled<F: Future + Unpin>(settling: &mut Option<F>) -> F::Output {
+	let Some(future) = settling else {
+		return std::future::pending().await;
+	};
+	let grant = future.await;
+	*settling = None;
+	grant
 }
 
 /// The next catalog update, or never once there is no catalog to read.
@@ -398,11 +462,12 @@ async fn follow_report(
 ) -> anyhow::Result<()> {
 	let mut stdout = tokio::io::stdout();
 	let served = moq_net::Path::new(&path)?;
-	let Some(source) = crate::follow::serving(&origin, served, CatalogFormat::Hang, stop.cancelled_owned()).await?
+	let Some((source, catalog)) =
+		crate::follow::serving(&origin, served, CatalogFormat::Hang, stop.cancelled_owned()).await?
 	else {
 		return Ok(());
 	};
-	let mut catalog = Some(source.catalog::<()>(CatalogFormat::Hang).await?);
+	let mut catalog = Some(catalog);
 	// The catalog's answer settled the source, so the stats track and the observer read the
 	// identity that supplied it.
 	let broadcast = source.broadcast();
@@ -462,6 +527,7 @@ pub async fn print_echo(
 }
 
 /// [`print_echo`] to any writer.
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 async fn write_echo(
 	origin: moq_net::origin::Consumer,
 	prefix: String,
@@ -629,7 +695,7 @@ mod tests {
 				moq_net::Timestamp::unscaled(0),
 			)
 			.unwrap();
-		assert!(futures::FutureExt::now_or_never(read.next()).is_none());
+		assert!(futures_util::FutureExt::now_or_never(read.next()).is_none());
 
 		report.cut().unwrap();
 		report

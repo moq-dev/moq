@@ -40,10 +40,10 @@ impl Scenario for Step {
 	fn replay(trace: &[Self], enabled: &mut Vec<Self>) -> bool {
 		use Step::*;
 		run_seeded(0, async {
-			let (ready, result) = futures::channel::oneshot::channel();
+			let (ready, result) = futures_channel::oneshot::channel();
 			let mut ready = Some(ready);
 			let mut join = spawn(async { result.await.unwrap() });
-			// Take the runnable task from the simulator before yielding. kla now
+			// Take the runnable task from the simulator before yielding. klaw now
 			// chooses when its executor services it or drops it at end of run.
 			let mut task = Some(expect_current().spawned.borrow_mut().pop().unwrap().1);
 			let (driver, waker) = Signal::new();

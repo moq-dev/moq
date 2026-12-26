@@ -37,9 +37,8 @@ field on kuic's `Recv`, `Stop::Quiesce` and `Held::UntilQuiesced` on its
 the `ended` list on an accept, an acknowledgment, and a reset dropping
 unacknowledged data, the `ended` waiter list itself, the close's
 classification of the peer's streams (`Classifying` in moq-tokio), and their
-tests (`tests/quiesce.rs`,
-`close_waits_for_the_peer_to_reset_its_streams` in moq-tokio, and
-`a_close_waits_for_the_peer_to_reset_its_streams` in moq-uring), unless
+tests (`tests/quiesce.rs` and the transport contract's
+`a_close_waits_for_the_peer_to_reset_its_streams`), unless
 something else uses them by then. Run the reproduction against that Chrome
 before deleting.
 
@@ -51,7 +50,3 @@ every user still on an affected release.
 - Chromium: fixes [issue 589817008](https://issues.chromium.org/issues/589817008)
   and the fix reaches Chrome stable. Check the issue's status and its fixed-in
   milestone, then run the reproduction on that stable release.
-
-## Related
-
-- [A Chromium patch stops a WebTransport close from crashing the tab](/quest/m4/browser-fixes/chromium-close-crash.md) - the fix we write for issue 589817008

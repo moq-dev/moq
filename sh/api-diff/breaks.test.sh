@@ -114,6 +114,66 @@ new='export const AudioConfigSchema: ZodMiniObject<{
 }>;'
 check additions js "an optional zod field added to a schema"
 
+old='export const Video: {
+	ranked: (renditions: Record<string, VideoConfig>) => [string, VideoConfig][];
+};'
+new='export const Video: {
+	expectedBitrate: (config: VideoConfig) => number | undefined;
+	ranked: (renditions: Record<string, VideoConfig>) => [string, VideoConfig][];
+};'
+check additions js "a function property added to an exported const object"
+
+new='export const Video: {
+	expectedBitrate: (config: VideoConfig) => number | undefined;
+};'
+check break js "a property removed from an exported const object"
+
+old='export const Subscription: {
+	default(): Track.Subscription;
+};'
+new='export const Subscription: {
+	default(): Track.Subscription;
+	from(id: number): Track.Subscription;
+};'
+check additions js "a method added to an exported const object"
+
+old='export const MissedTickBehavior: {
+	readonly Burst: "burst";
+	readonly Delay: "delay";
+	readonly Skip: "skip";
+};
+export type MissedTickBehavior = typeof MissedTickBehavior[keyof typeof MissedTickBehavior];'
+new='export const MissedTickBehavior: {
+	readonly Burst: "burst";
+	readonly Delay: "delay";
+	readonly Pause: "pause";
+	readonly Skip: "skip";
+};
+export type MissedTickBehavior = typeof MissedTickBehavior[keyof typeof MissedTickBehavior];'
+check break js "a literal property added to an exported const enum object"
+
+old='export namespace Paths {
+	export const KIND: {
+		readonly camera: "camera";
+		readonly screen: "screen";
+	};
+	export type Kind = typeof Paths.KIND[keyof typeof Paths.KIND];
+}'
+new='export namespace Paths {
+	export const KIND: {
+		readonly audio: "audio";
+		readonly camera: "camera";
+		readonly screen: "screen";
+	};
+	export type Kind = typeof Paths.KIND[keyof typeof Paths.KIND];
+}'
+check break js "a literal property added to a namespaced const enum object"
+
+old='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+
 new='export const AudioConfigSchema: ZodMiniObject<{
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	lang: ZodMiniString<string>;
@@ -348,6 +408,83 @@ check break js "a static readonly property made a getter"
 old='export function decode(bytes: Uint8Array): Frame;'
 new='export function decode(bytes: Uint8Array, offset?: number): Frame;'
 check additions js "an optional parameter appended to a function"
+
+old='export class Decoder<T> {
+	constructor(config?: Pick<Config<T>, "schema">);
+	decode(): T;
+}'
+new='export class Decoder<T> {
+	constructor(config?: Pick<Config<T>, "schema"> & {
+		maxDepth?: number;
+		maxSize?: number;
+	});
+	decode(): T;
+}'
+check additions js "optional properties intersected with a parameter's picked options"
+
+new='export class Decoder<T> {
+	constructor(config?: Pick<Config<T>, "schema"> & {
+		maxDepth?: number;
+		maxSize: number;
+	});
+	decode(): T;
+}'
+check break js "a required property intersected with a parameter's picked options"
+
+new='export class Decoder<T> {
+	constructor(config?: Pick<Config<T>, "schema"> & {
+		schema?: Strict<T>;
+	});
+	decode(): T;
+}'
+check break js "a picked key narrowed by an intersection"
+
+new='export class Decoder<T> {
+	constructor(config?: Pick<Other<T>, "schema"> & {
+		maxSize?: number;
+	});
+	decode(): T;
+}'
+check break js "a parameter's picked options swapped beside an intersection"
+
+new='export class Decoder<T> {
+	constructor(config?: Pick<Config<T>, "schema"> & {
+		maxSize?: number;
+	});
+}'
+check break js "another member removed beside an intersected parameter"
+
+old='export class Decoder<T> {
+	constructor(config?: Config<T>);
+	decode(): T;
+}'
+new='export class Decoder<T> {
+	constructor(config?: Config<T> & {
+		maxSize?: number;
+	});
+	decode(): T;
+}'
+check break js "an intersection over a type whose keys the line does not show"
+
+old='export interface Codec<T> {
+	decode(config: Pick<Config<T>, "schema">): T;
+}'
+new='export interface Codec<T> {
+	decode(config: Pick<Config<T>, "schema"> & {
+		maxSize?: number;
+	}): T;
+}'
+check break js "an intersected parameter of an interface's method"
+
+old='export class Codec<T> {
+	config(): Pick<Config<T>, "schema">;
+}'
+new='export class Codec<T> {
+	config(): Pick<Config<T>, "schema"> & {
+		maxSize?: number;
+	};
+}'
+check break js "an intersected return type"
 
 old='export class Session {
 	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);

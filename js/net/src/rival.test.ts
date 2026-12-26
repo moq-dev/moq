@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { Duration, Instant, now, sleepUntil, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { type Dispose, type Getter, Signal } from "@moq/signals";
 import type * as broadcast from "./broadcast.ts";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
@@ -30,12 +30,7 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-function manual(): Manual {
-	const clock = new Manual();
-	const installed = clock.install();
-	cleanups.push(() => installed.close());
-	return clock;
-}
+const manual = useManualClock();
 
 /** One publisher's copy of the track `name` in `broadcast` and the groups it is writing. */
 class Copy {
@@ -133,6 +128,18 @@ test("an advancing copy is never silent", async () => {
 		t.rival.write(BigInt(tick));
 		t.copy.write(BigInt(tick));
 		expect(await at(tick * 100)).toBe(false);
+	}
+});
+
+test("a copy committing between reports is never silent, though each finds only a group's header", async () => {
+	const { tracks, open, at } = fixture();
+	open();
+	const [t] = tracks;
+	for (let tick = 0; tick < 60; tick++) {
+		const group = hooks.createEmpty(t.copy.track, BigInt(tick));
+		t.rival.write(BigInt(tick));
+		expect(await at(tick * 100)).toBe(false);
+		group.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.unscaled(BigInt(tick)) });
 	}
 });
 
@@ -339,7 +346,7 @@ async function publishers(standby: boolean, alternate = false) {
 		if (active === reading) return;
 		reading = active;
 		sub?.close();
-		sub = active?.track("video").subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: BUDGET } } }] });
+		sub = active?.track("video").subscribe({ ranges: [{ start: { live: { min: null, max: BUDGET } } }] });
 	};
 	cleanups.push(() => sub?.close());
 	const unsubscribe = following.active.subscribe(follow);
@@ -576,7 +583,7 @@ class Follower {
 		if (!active || this.#paused || this.#reads === "none") return;
 		for (const name of this.#tracks) {
 			const subscription: track.Subscription = {
-				ranges: [{ start: { live: { min: Duration.ZERO, max: this.#max } } }],
+				ranges: [{ start: { live: { min: null, max: this.#max } } }],
 			};
 			if (this.#reads === "meta") this.#subs.push(active.meta(name).subscribe(subscription));
 			else {
@@ -594,7 +601,7 @@ class Follower {
 
 	/** Ask `max` of every payload subscription from here on, as a reader editing its budget does. */
 	narrow(max: Duration): void {
-		for (const sub of this.#payload) sub.update({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
+		for (const sub of this.#payload) sub.update({ ranges: [{ start: { live: { min: null, max } } }] });
 	}
 
 	/** Stop reading, still following. */

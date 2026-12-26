@@ -69,9 +69,9 @@ cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTAL
 cmake --build "$BUILD_DIR" --config Release
 cmake --install "$BUILD_DIR" --config Release --prefix "$PACKAGE_DIR"
 
-# The workspace's dual license, plus the notices of Opus (kodecs-opus) and jpeg-encoder's
-# IJG code that the moq-ffi staticlib links, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG; do
+# The workspace's dual license, plus the notices of Opus (kodecs-opus), jpeg-encoder's
+# IJG code, and OpenH264 that the moq-ffi staticlib links, which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG LICENSE-OPENH264:LICENSE-OPENH264; do
     cp "$SCRIPT_DIR/../../${license%%:*}" "$PACKAGE_DIR/${license##*:}"
 done
 

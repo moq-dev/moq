@@ -2,8 +2,6 @@
 	"extends": "../../js/tsconfig.json",
 	"compilerOptions": {
 		"noEmit": true,
-		"jsx": "preserve",
-		"jsxImportSource": "solid-js",
 		"types": ["bun"]
 	},
 	"include": ["src"],

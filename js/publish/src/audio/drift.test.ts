@@ -218,4 +218,28 @@ describe("Stamper", () => {
 			for (let i = 1; i < stamps.length; i++) expect(stamps[i]).toBeGreaterThanOrEqual(ends[i - 1] - 1e-6);
 		}
 	});
+
+	// Converting the rate happens in the same pass, so the count stays on the output's clock.
+	test("converts the rate while it follows the clock", () => {
+		for (const [from, to] of [
+			[44_100, 48_000],
+			[48_000, 24_000],
+		]) {
+			const stamper = new Stamper(from, to);
+			const samples = from / 100;
+			let end: number | undefined;
+			let error = 0;
+			for (let i = 0; i < 6_000; i++) {
+				// A device 300 ppm slow of the media clock.
+				const captured = 1e6 + i * 10_000 * (1 + 300e-6);
+				const frame = stamper.push([new Float32Array(samples)], captured, 0);
+				if (!frame) continue;
+				const start = frame.timestamp.asMicros();
+				if (end !== undefined) expect(Math.abs(start - end)).toBeLessThan(1);
+				end = start + (frame.channels[0].length / to) * 1e6;
+				if (i > 3_000) error = Math.max(error, Math.abs(end - (captured + 10_000)));
+			}
+			expect(error / 1e3).toBeLessThan(FRAME);
+		}
+	});
 });

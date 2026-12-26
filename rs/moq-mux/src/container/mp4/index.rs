@@ -1322,6 +1322,7 @@ pub(super) mod tests {
 					language: "und".into(),
 					..Default::default()
 				},
+				elng: None,
 				hdlr: mp4_atom::Hdlr {
 					handler: b"soun".into(),
 					name: String::new(),

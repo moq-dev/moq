@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.6"
+version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
@@ -23,6 +23,7 @@ client = [
     "dep:reqwest",
     "dep:moq-crypto",
     "moq-crypto/provider",
+    "moq-net/_loopback",
     "dep:rustls",
     "dep:rustls-platform-verifier",
     "dep:tokio",
@@ -70,7 +71,6 @@ tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-test = { workspace = true }
-wiremock = "0.6"
 workspace-hack = { path = "../workspace-hack" }
 
 # Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default

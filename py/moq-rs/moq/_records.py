@@ -205,12 +205,17 @@ class Delay:
     far behind the live edge. ``None`` leaves it unstated: such a range reaches back as far as
     ``max`` allows, and a decoder starts it as zero. A ``min`` past ``max`` starts a live join
     no further back than the group covering the point ``max`` behind the live edge.
-    ``max`` is how far a non-latest group may fall behind before it is skipped, and how far newer
-    media may run past a missing group before a decoder gives it up; zero
-    skips at once, and ``None`` sets no subscriber limit and leaves the publisher's max age
-    alone to bound it. It bounds only ranges with no start; a range with a start is history.
+    ``max`` is how far a non-latest group may fall behind before a read stops waiting for it, and
+    how far newer media may run past a missing group before a decoder gives it up. One already
+    here is still returned, though a decoder passes over it too. Zero never waits, and ``None``
+    sets no subscriber limit and leaves the publisher's max age alone to bound it. It bounds
+    only ranges with no start; a range with a start is history.
 
     A bare ``Delay()`` is moq-net's default: no ``min`` and a zero ``max``.
+
+    .. deprecated:: 0.22
+        ``min``, which no subscription carries: state only ``max``. ``Delivery``, a max delay and
+        an order, replaces this class in 0.23.
     """
 
     min: timedelta | None = None
@@ -229,7 +234,7 @@ class Subscription:
     """Subscriber-side delivery preferences, mirroring moq-net's ``track::Subscription``.
 
     ``delay`` is where a range with no start begins and how far a non-latest group may fall
-    behind before it is skipped. ``ranges`` are the spans of the track to deliver, each with its
+    behind before a read stops waiting for it. ``ranges`` are the spans of the track to deliver, each with its
     own priority and order, ``None`` for one :class:`Range` with no start. With ``None``,
     media readers request buffered or historical groups oldest first, including decoder
     warmup. Live-edge joins and ordinary track subscriptions default to newest first.
@@ -339,8 +344,8 @@ def _track_info(info: TrackInfo | None) -> MoqTrackInfo | None:
 class Backoff:
     """Retry pacing for the automatic reconnect.
 
-    It paces only redials of an established session: the first connect raises its error
-    rather than retrying.
+    It paces redials of an established session, and of a first connect the relay closed with
+    ``TOO_MANY_REQUESTS``: any other first connect raises its error rather than retrying.
 
     The delay starts at ``initial``, multiplies by ``multiplier`` after each failed
     attempt, and caps at ``max``; ``max_unlimited=True`` lifts the cap instead. After
@@ -406,8 +411,8 @@ class QuicConfig:
     and ``ping_interval``, with a 30 s idle timeout when ``idle_timeout`` is ``None`` and
     ``idle_timeout_unlimited`` is false.
 
-    ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
-    (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
+    ``max_streams`` caps the concurrent streams the peer may open toward this endpoint, and
+    those this endpoint opens (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
     raised. ``idle_timeout`` is how long an idle connection survives (``None`` keeps each transport's
     own default, which ``idle_timeout_defaults()`` reports; set, it governs the WebSocket fallback
     too), and

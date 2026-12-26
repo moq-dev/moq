@@ -39,8 +39,8 @@ echo "${FAKE_ROSETTA:-0}"
 EOF
 chmod +x "$tmp/fake/uname" "$tmp/fake/getconf" "$tmp/fake/sysctl"
 
-# Publish a fake moq-cli release with one tarball per target, laid out as
-# release-binary.yml does.
+# release CRATE BIN VERSION TARGET...: publish a fake release with one tarball per
+# target, laid out as release-binary.yml does.
 releases="$tmp/releases"
 checksums() {
     # Git Bash marks binary files with *, unlike the release manifest.
@@ -51,14 +51,16 @@ checksums() {
     fi | sed 's| [ *]\./|  |' >SHA256SUMS
 }
 release() {
-    version=$1
-    tag="moq-cli-v$version"
+    bin=$2
+    version=$3
+    tag="$1-v$version"
+    shift 3
     mkdir -p "$releases/$tag"
-    for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf; do
+    for target in "$@"; do
         root="$tmp/build/$tag-$target"
         mkdir -p "$root/bin"
-        printf '#!/bin/sh\necho "moq %s"\n' "$version" >"$root/bin/moq"
-        chmod +x "$root/bin/moq"
+        printf '#!/bin/sh\necho "%s %s"\n' "$bin" "$version" >"$root/bin/$bin"
+        chmod +x "$root/bin/$bin"
         tar -czf "$releases/$tag/$tag-$target.tar.gz" -C "$tmp/build" "$tag-$target"
     done
     (
@@ -66,8 +68,13 @@ release() {
         checksums
     )
 }
-release 1.0.0
-release 1.1.0
+targets="aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
+for version in 1.0.0 1.1.0; do
+    # shellcheck disable=SC2086 # One argument per target.
+    release moq-cli moq "$version" $targets armv7-unknown-linux-gnueabihf
+done
+# shellcheck disable=SC2086
+release moq-relay moq-relay 2.0.0 $targets
 
 # Native Windows curl needs a drive letter in file:///C:/... URLs.
 if command -v cygpath >/dev/null 2>&1; then
@@ -77,8 +84,8 @@ else
     releases_url="file://$releases"
 fi
 
-# The script as moq.sh serves it, with 1.1.0 as the default.
-sed 's/@MOQ_VERSION@/1.1.0/' "$script" >"$tmp/served.sh"
+# The script as moq.sh serves it, with these defaults.
+sed 's/@MOQ_VERSION@/1.1.0/; s/@RELAY_VERSION@/2.0.0/' "$script" >"$tmp/served.sh"
 
 failures=0
 url=
@@ -140,6 +147,17 @@ suite() {
     ok "upgrade to the default" "$tmp/served.sh" --dir "$dir"
     installed 1.1.0
 
+    # moq-relay has its own versions and builds, and installs beside moq.
+    ok "relay" "$tmp/served.sh" --dir "$dir" --package moq-relay
+    got=$("$dir/moq-relay" 2>&1 || true)
+    [ "$got" = "moq-relay 2.0.0" ] || fail "want moq-relay 2.0.0 installed, got '$got'"
+    installed 1.1.0
+    refuse "relay version" "moq-relay 1.1.0 not found" "$tmp/served.sh" --dir "$dir" --package moq-relay --version 1.1.0
+    refuse "unknown package" "unknown package" "$tmp/served.sh" --dir "$dir" --package moq-cli
+    host Linux armv7l 2.36
+    refuse "relay on armv7" "no moq-relay build for 32-bit" "$tmp/served.sh" --dir "$dir" --package moq-relay
+    host Linux x86_64 2.35
+
     # The documented form: the script arrives on stdin.
     piped="$tmp/piped/bin"
     PATH="$tmp/fake:$PATH" MOQ_RELEASES_URL="$releases_url" \
@@ -168,6 +186,7 @@ suite() {
     refuse "unknown option" "unknown option" "$tmp/served.sh" --nope
     refuse "missing value" "needs a value" "$tmp/served.sh" --dir
     refuse "empty value" "needs a value" "$tmp/served.sh" --dir ""
+    refuse "empty version" "needs a value" "$tmp/served.sh" --version ""
     home=$HOME
     unset HOME
     refuse "no HOME" "HOME is not set" "$tmp/served.sh"

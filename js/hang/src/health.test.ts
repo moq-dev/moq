@@ -72,7 +72,8 @@ test("a rendition named __proto__ is graded like any other", () => {
 });
 
 test("a bitrate past u64 is absent, as Rust's is", () => {
-	const snapshot = (bytes: number) => Stats.SnapshotSchema.parse({ renditions: { video: { bytes } } });
+	const snapshot = (bytes: number) =>
+		Stats.SnapshotSchema.parse({ transport: { sentBytes: bytes }, renditions: { video: { bytes } } });
 	const observer = cases[0].current.observer;
 	const health = Health.publisher({
 		previous: { observer, snapshot: snapshot(0) },
@@ -81,6 +82,8 @@ test("a bitrate past u64 is absent, as Rust's is", () => {
 		age: Duration.ZERO,
 	});
 	expect(health.renditions.video.bitrate).toBeUndefined();
+	expect(health.transport.bitrate).toBeUndefined();
+	expect(health.transport.span?.asMillis()).toBe(1);
 });
 
 test("a fractional interval serializes as whole milliseconds, as Rust's does", () => {

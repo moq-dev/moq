@@ -1,4 +1,4 @@
-The `/js` Bun workspace (`@moq/<package>`). Run recipes via `just js <recipe>`. Generic TS rules live in `quest context ts`.
+Run recipes via `just js <recipe>`. Generic TS rules live in `quest context ts`.
 
 # Signals (`@moq/signals`)
 
@@ -15,4 +15,4 @@ Read `signals/src/index.ts` before touching reactive code.
 - Custom elements use no framework; invalid attribute values throw instead of defaulting, and unit attributes require units (`delay="100ms"`).
 - Entrypoints give a `@module` block and re-export public deps under namespaces (`Net`, `Signals`, `Hang`); keep side-effectful `./element`, `./ui`, `./support` out of main entries. Hide deprecated exports with `@internal` or drop them.
 - Only browser performance counts (small node/bun-only regressions are acceptable). `<moq-watch>` renders black in background tabs unless `visible="always"`.
-- Delete what `just js dead-code` (in `just check`) reports, unless it is an intentional uncalled public member (annotate it with `// fallow-ignore-next-line unused-class-member`) or a script/Rust entrypoint (add it to `.fallowrc.jsonc`).
+- Delete what `just js dead-code` reports, unless it is an intentional uncalled public member (annotate it with `// fallow-ignore-next-line unused-class-member`) or a script/Rust entrypoint (add it to `.fallowrc.jsonc`). Strict CI runs this workspace-wide check when its inputs change.

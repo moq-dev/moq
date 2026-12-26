@@ -250,11 +250,16 @@ fn calculates_rtt_from_transport_feedback() {
         /*send_time=*/ current_time,
     );
     controller.on_transport_packets_feedback(&feedback);
-    // The propagation RTT discounts each packet's wait behind the newest one received.
-    assert!(!controller.bandwidth_estimation.is_rtt_above_limit());
+    let _ = controller.on_process_interval(ProcessInterval {
+        at_time: feedback.feedback_time,
+        ..Default::default()
+    });
+    // The window spans the feedback's round trip past the queue it allows.
+    let round_trip = 2 * one_way_delay + TimeDelta::from_millis(100);
+    let queue = TimeDelta::from_millis(350);
     assert_eq!(
-        controller.feedback_max_rtts.back(),
-        Some(&(2 * one_way_delay.ms() + 100))
+        controller.congestion_window(),
+        Some(INITIAL_BITRATE * (round_trip + queue))
     );
 }
 
@@ -268,7 +273,6 @@ fn triggers_target_rate_update_when_bandwidth_limited_changes() {
         ..Default::default()
     });
     assert!(update.target_rate.is_some());
-    assert!(controller.last_is_bandwidth_limited);
 
     // Send packet to initialize ALR detector
     let mut sent_packet = SentPacket {
@@ -294,7 +298,6 @@ fn triggers_target_rate_update_when_bandwidth_limited_changes() {
             .target_rate
             .is_some();
     assert!(alr_detected);
-    assert!(!controller.last_is_bandwidth_limited);
 
     // Now send a large burst of packets to leave ALR.
     let mut bandwidth_limited_detected = false;
@@ -315,5 +318,4 @@ fn triggers_target_rate_update_when_bandwidth_limited_changes() {
             .is_some();
     }
     assert!(bandwidth_limited_detected);
-    assert!(controller.last_is_bandwidth_limited);
 }

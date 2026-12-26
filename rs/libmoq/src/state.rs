@@ -74,9 +74,7 @@ impl<T> Shared<T> {
 		self.lock().take()
 	}
 
-	/// How many callers hold this handle right now: the slab plus whoever has
-	/// resolved it. Lets a test tell that a blocking call has made it past the
-	/// global lock and is inside the resource's own.
+	/// Counts handles held while a test waits for a call to enter its resource lock.
 	#[cfg(test)]
 	pub fn holders(&self) -> usize {
 		Arc::strong_count(&self.0)

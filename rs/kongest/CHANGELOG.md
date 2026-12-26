@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/moq-dev/moq/compare/kongest-v0.1.4...kongest-v0.1.5) - 2026-12-26
+
+### Fixed
+
+- *(kongest)* do not read a stalled host as a capacity drop ([#14129](https://github.com/moq-dev/moq/pull/14129))
+- *(kongest)* stop GoogCC subtracting one observation twice ([#14044](https://github.com/moq-dev/moq/pull/14044))
+- *(kongest)* recover KBR's bandwidth after a collapsed link heals ([#13316](https://github.com/moq-dev/moq/pull/13316))
+- *(kongest)* drop a Chrome viewer's bandwidth estimate promptly when its link slows ([#12826](https://github.com/moq-dev/moq/pull/12826))
+
+### Other
+
+- *(kongest)* correct how fast KBR follows a lossless capacity drop ([#14148](https://github.com/moq-dev/moq/pull/14148))
+- *(kongest)* replace white-box BBR3 and GCC tests with a black-box simulator ([#13915](https://github.com/moq-dev/moq/pull/13915))
+- Step KBR down within a round of a lossless capacity drop ([#12726](https://github.com/moq-dev/moq/pull/12726))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+
 ## [0.1.4](https://github.com/moq-dev/moq/compare/kongest-v0.1.3...kongest-v0.1.4) - 2026-12-24
 
 ### Other

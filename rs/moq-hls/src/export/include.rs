@@ -12,6 +12,9 @@ use moq_mux::catalog::hang::Catalog;
 use super::Kind;
 use super::{Rendition, driver, limit, master, renditions, route};
 
+mod settling;
+use settling::Settling;
+
 #[derive(Clone)]
 pub(super) struct Producer {
 	state: kio::Producer<State>,
@@ -68,6 +71,7 @@ struct State {
 	/// Each broadcast some entry names, by path, or `None` for the references that name none. So
 	/// including one again costs only its lines in a playlist.
 	broadcasts: BTreeMap<Option<moq_net::Path>, Followed>,
+	settling: Settling,
 }
 
 struct Entry {
@@ -78,6 +82,7 @@ struct Entry {
 
 struct Followed {
 	current: kio::Producer<Current>,
+	settling: kio::TaskKey,
 	_owner: Option<driver::Owner>,
 }
 
@@ -90,7 +95,7 @@ enum Current {
 	Failed(
 		#[cfg_attr(
 			not(feature = "server"),
-			allow(dead_code, reason = "only the `server` feature answers a lookup")
+			expect(dead_code, reason = "only the `server` feature answers a lookup")
 		)]
 		crate::Error,
 	),
@@ -144,7 +149,11 @@ impl Producer {
 		{
 			*root = current;
 		}
-		let State { entries, broadcasts } = &mut *state;
+		let State {
+			entries,
+			broadcasts,
+			settling,
+		} = &mut *state;
 		entries.retain(|id, entry| catalog.include.get(id) == Some(&entry.reference));
 		for (id, reference) in &catalog.include {
 			if entries.contains_key(id) || !master::is_path_segment(id) {
@@ -155,13 +164,23 @@ impl Producer {
 				let (current, owner) = (self.context)
 					.follow(source, reference, path.clone())
 					.unwrap_or_else(|err| (kio::Producer::new(Current::Failed(err)), None));
-				Followed { current, _owner: owner }
+				Followed {
+					settling: settling.insert(current.clone()),
+					current,
+					_owner: owner,
+				}
 			});
 			let reference = reference.clone();
 			entries.insert(id.clone(), Entry { reference, path });
 		}
 		let named: BTreeSet<_> = entries.values().map(|entry| &entry.path).collect();
-		broadcasts.retain(|path, _| named.contains(path));
+		broadcasts.retain(|path, followed| {
+			let kept = named.contains(path);
+			if !kept {
+				settling.remove(followed.settling);
+			}
+			kept
+		});
 	}
 
 	/// Stop following every include for good. Closing the state under the same lock
@@ -176,30 +195,11 @@ impl Producer {
 	}
 
 	/// Whether the root declares any includes, once all of them have settled.
-	pub fn poll_advertised(&self, waiter: &kio::Waiter, mut listable: bool) -> Poll<bool> {
+	pub fn poll_advertised(&self, waiter: &kio::Waiter, listable: bool) -> Poll<bool> {
 		self.state
 			.poll_ref(waiter, |state| {
-				let mut offline = false;
-				let mut pending = false;
-				for followed in state.broadcasts.values() {
-					let _ = followed.current.poll_ref(waiter, |current| {
-						match &**current {
-							Current::Pending => pending = true,
-							Current::Unannounced | Current::Offline => offline = true,
-							Current::Failed(_) => return Poll::Ready(()),
-							Current::Online(identity) => match identity.renditions.poll_included(waiter) {
-								Poll::Pending => pending = true,
-								Poll::Ready(listed) => {
-									listable |= listed;
-									return Poll::Ready(());
-								}
-							},
-						}
-						// A new identity can replace a pending catalog or supply the only variant.
-						Poll::Pending
-					});
-				}
-				if pending || (offline && !listable) {
+				let settled = state.settling.poll(waiter);
+				if settled.pending > 0 || (settled.offline > 0 && !listable && settled.listable == 0) {
 					Poll::Pending
 				} else {
 					Poll::Ready(!state.entries.is_empty())
@@ -208,14 +208,8 @@ impl Producer {
 			.map(|result| result.unwrap_or(false))
 	}
 
-	/// How many broadcasts it follows.
-	#[cfg(all(test, feature = "server"))]
-	pub fn held(&self) -> usize {
-		self.state.read().broadcasts.len()
-	}
-
 	/// Every rendition a master lists, with how its URL names the include.
-	pub fn listed(&self) -> Vec<(Arc<Rendition>, Arc<route::Include>)> {
+	pub fn listed(&self, recorded: bool) -> Vec<(Arc<Rendition>, Arc<route::Include>)> {
 		let mut listed = Vec::new();
 		let share = self.context.root.read().share;
 		let state = self.state.read();
@@ -235,9 +229,10 @@ impl Producer {
 				// A rendition whose binding is still resolving may yet be denied, so it waits; one
 				// whose binding failed has no media to serve.
 				let noop = kio::Waiter::noop();
-				if !rendition.is_enabled()
+				let refused = rendition.poll_refused(&noop).is_ready() && !(recorded && rendition.is_recorded());
+				if !(rendition.is_enabled() || recorded)
 					|| rendition.poll_resolved(&noop) != Poll::Ready(true)
-					|| rendition.poll_refused(&noop).is_ready()
+					|| refused
 				{
 					continue;
 				}
@@ -304,8 +299,11 @@ impl Context {
 			return Ok((kio::Producer::new(self.online(parent)), None));
 		}
 		let current = kio::Producer::new(Current::Pending);
+		let identities =
+			(self.origin.follow(&path, None)).inspect_err(|err| tracing::warn!(%err, %path, "include refused"))?;
 		let owner = self.spawner.spawn(FollowIdentities {
-			identities: self.origin.follow(path, None)?,
+			identities,
+			path,
 			current: current.clone(),
 			context: self.clone(),
 		});
@@ -321,7 +319,7 @@ impl Context {
 		}
 		let id = identity.map_or_else(|| super::token(&moq_net::Identity::random()), super::token);
 		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
-		let renditions = renditions::Producer::lazy(self.window, self.spawner.clone());
+		let renditions = renditions::Producer::lazy(self.window, self.spawner.clone(), self.named);
 		let format = super::catalog_format(self.catalog_format, &broadcast);
 		let owner = self.spawner.lead(super::WatchCatalog::new(
 			source,
@@ -345,6 +343,7 @@ impl Context {
 /// Follows an include's identities into its [`Current`], watching each one's catalog.
 struct FollowIdentities {
 	identities: moq_net::origin::Following,
+	path: moq_net::Path,
 	current: kio::Producer<Current>,
 	context: Context,
 }
@@ -358,7 +357,11 @@ impl kio::Task for FollowIdentities {
 				// A never-announced path has no offline event. Discovery sync distinguishes it
 				// from a claim still answering its first request.
 				Poll::Pending => match (&*self.current.read(), self.identities.poll_synced(waiter)) {
-					(Current::Pending, Poll::Ready(())) => Current::Unannounced,
+					(Current::Pending, Poll::Ready(())) => {
+						// A relay leaves what the session may not read unannounced.
+						tracing::warn!(path = %self.path, "include is not announced, or this session may not read it");
+						Current::Unannounced
+					}
 					(Current::Unannounced, Poll::Pending) => Current::Pending,
 					_ => return Poll::Pending,
 				},
@@ -366,7 +369,7 @@ impl kio::Task for FollowIdentities {
 				Poll::Ready(Ok(None)) => Current::Offline,
 				// An authorization refusal is final: the include stays out and its URLs answer 403.
 				Poll::Ready(Err(err @ moq_net::Error::Stream(moq_net::StreamError::Unauthorized))) => {
-					tracing::debug!(%err, "include refused");
+					tracing::warn!(%err, path = %self.path, "include refused");
 					if let Ok(mut state) = self.current.write() {
 						*state = Current::Failed(err.into());
 					}
@@ -381,7 +384,7 @@ impl kio::Task for FollowIdentities {
 				// Not routed yet, or refused otherwise: wait for the path's next announcement, which
 				// the follower hands out, however long it takes. Until then nothing is listed.
 				Poll::Ready(Err(err)) => {
-					tracing::debug!(%err, "include not routed; waiting for its next announcement");
+					tracing::debug!(%err, path = %self.path, "include not routed; waiting for its next announcement");
 					match &*self.current.read() {
 						Current::Pending | Current::Unannounced => Current::Offline,
 						_ => continue,
@@ -449,7 +452,8 @@ mod tests {
 			.broadcast()
 			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 			.unwrap();
-		let mut json = moq_json::snapshot::Producer::new(track, Default::default());
+		let mut json =
+			moq_json::snapshot::Producer::new(track, moq_json::snapshot::Config::default().with_deltas(false));
 		json.update(&catalog, moq_net::Timestamp::ZERO).unwrap();
 		catalog.video.renditions.clear();
 		catalog.include.insert(
@@ -474,7 +478,7 @@ mod tests {
 		};
 		let mut lookup = Box::pin(include.rendition(&at, Kind::Video, "v"));
 		// The catalog has been read, but the driver has not yet polled its follow task.
-		assert!(futures::poll!(lookup.as_mut()).is_pending());
+		assert!(futures_util::poll!(lookup.as_mut()).is_pending());
 		let running = tokio::spawn(driver.run());
 		let Lookup::Found(rendition) = lookup.await.unwrap() else {
 			panic!("expected include rendition to be found");

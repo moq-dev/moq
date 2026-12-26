@@ -1,12 +1,16 @@
 // What an ordered read returns from nextItem: groups in key order, and a gap for every group it gives up on.
 // Ports the Rust `track::Ordered` item tests, so both read the same.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Duration, now, sleep } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
+import { Signal } from "@moq/signals";
+import { DEFAULT_EXPIRY } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
+import { DropSet } from "./drops.ts";
 import { ProtocolViolation, Skipped, StreamCode, StreamError } from "./error.ts";
 import { hooks, staleHole } from "./internal.ts";
-import { manual, settlesWithin, textFrame } from "./mock.ts";
-import { withMax } from "./subscription.test-util.ts";
+import { settlesWithin, textFrame } from "./mock.ts";
+import { LATEST, superseding, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { type Ordered, Producer as TrackProducer } from "./track.ts";
 
@@ -29,6 +33,14 @@ function unanchoredTrack() {
 function put(producer: TrackProducer, key: bigint, timed = true) {
 	const group = hooks.createEmpty(producer, key);
 	group.writeFrame(textFrame("x", timed ? Timestamp.fromMillis(Number(key)) : Timestamp.unscaled(key)));
+	group.finish();
+}
+
+// A finished one-frame group a received copy fetched, which marks no live edge. Mirrors the Rust
+// `write_fetched`.
+function putFetched(producer: TrackProducer, key: bigint) {
+	const group = hooks.createFetched(producer, key);
+	group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
 	group.finish();
 }
 
@@ -59,14 +71,10 @@ function items(ordered: Ordered): string[] {
 	}
 }
 
+const manual = useManualClock();
+
 function withClock(fn: (clock: Manual) => void) {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		fn(clock);
-	} finally {
-		installed.close();
-	}
+	fn(manual());
 }
 
 test("an ordered read reports what it gives up, in key order, but no skip", () => {
@@ -462,19 +470,19 @@ test("a group held past a gap, under a cap lowered off it, still sees the read e
 	expect(ended).toBe("ended");
 });
 
-test("a stale group passes the owed holes below it as gaps", () =>
+test("an overtaken group passes the owed holes below it as gaps", () =>
 	withClock((clock) => {
 		const producer = unanchoredTrack();
 		const ordered = producer.subscribe(withMax({ delay: { max: Duration.millis(50) } })).ordered();
 		put(producer, 0n, false);
 		expect(items(ordered)).toEqual(["group 0"]);
-		// Group 1 is owed; group 3 lands, then group 2 after it, which turns stale while the wall
-		// clock still spares the hole at 1.
+		// Group 1 is owed; group 3 lands, then group 2 after it, which falls past the budget while
+		// the wall clock still spares the hole at 1: only that hole would make the read wait.
 		put(producer, 3n, false);
 		clock.jump(Duration.millis(30));
 		put(producer, 2n, false);
 		clock.jump(Duration.millis(30));
-		expect(items(ordered)).toEqual(["gap 1..3 (old)", "group 3"]);
+		expect(items(ordered)).toEqual(["gap 1..2 (old)", "group 2", "group 3"]);
 	}));
 
 test("an ordered read's record holds only what lies ahead of it", () => {
@@ -498,7 +506,7 @@ test("an ordered read's record holds only what lies ahead of it", () => {
 test("a session-fed key-order read folds without losing the keys it passed", () =>
 	withClock((clock) => {
 		const producer = unanchoredTrack();
-		const sub = producer.subscribe(withMax({ delay: { max: Duration.millis(50) } }));
+		const sub = hooks.serves(producer.subscribe(withMax({ delay: { max: Duration.millis(50) } })));
 		const read = () => {
 			const out: string[] = [];
 			for (let drop = hooks.tryDrop(sub); drop; drop = hooks.tryDrop(sub))
@@ -605,9 +613,9 @@ test("an answered time start places whatever the budget", () => {
 
 // Mirrors the Rust `a_stale_drop_places_no_time_start_past_a_held_group`.
 test("a stale drop places no time start past a held group", () => {
-	const producer = receivedTrack();
-	put(producer, 1000n, false);
-	put(producer, 2000n, false);
+	const producer = anchoredTrack();
+	put(producer, 1000n);
+	put(producer, 2000n);
 	hooks.skipTrackGroups(producer, 1001n, 1400n);
 	hooks.dropTrackGroups(producer, 1400n, 1401n, staleHole(100));
 	hooks.skipTrackGroups(producer, 1401n, 2000n);
@@ -690,68 +698,36 @@ test("a held group waiting on a time start keeps a read at its cap waiting for t
 test("a closed track releases the groups past a held group its live join never placed", () => {
 	const producer = receivedTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
-	put(producer, 0n, false);
+	putFetched(producer, 0n);
 	drop(producer, 1n, 2n);
-	put(producer, 2n, false);
+	putFetched(producer, 2n);
 	hooks.skipTrackGroups(producer, 3n, 4n);
-	put(producer, 4n, false);
+	putFetched(producer, 4n);
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
-	// Lagging further than any group here has aged, so only upstream may place it.
-	const join = { start: { live: { min: Duration.secs(60) } } };
-	ordered.update(withMax({ delay: { max: null }, ranges: [join, { start: 4n }] }));
+	// Its upstream has yet to say which group is the latest, so the join may start at group 2.
+	hooks.awaitEdge(producer);
+	ordered.update({ ranges: [LATEST, { start: 4n }] });
 	expect(items(ordered)).toEqual([]);
 	producer.finishAt({ group: 5n, frame: 0 });
 	producer.close();
 	expect(items(ordered)).toEqual(["group 4"]);
 });
 
-// Mirrors the Rust `a_closed_track_hands_out_nothing_past_a_held_group_its_join_never_placed`.
-test("a closed track hands out nothing past a held group its live join never placed", async () => {
-	using clock = manual();
-	const producer = receivedTrack();
-	const sub = producer.subscribe(withMax({ delay: { max: null } }));
-	const ordered = sub.ordered();
-	put(producer, 0n, false);
-	drop(producer, 1n, 2n);
-	put(producer, 2n, false);
-	hooks.skipTrackGroups(producer, 3n, 4n);
-	put(producer, 4n, false);
-	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
-	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
-	const join = { start: { live: { min: Duration.secs(60) } } };
-	ordered.update(withMax({ delay: { max: null }, ranges: [join] }));
-	expect(items(ordered)).toEqual([]);
-	producer.finishAt({ group: 5n, frame: 0 });
-	producer.close();
-	// Group 4 is neither read ahead of group 2 nor taken and lost: the read ends, leaving it buffered.
-	const end = ordered.nextItem();
-	expect(await settlesWithin(end, clock)).toBe(true);
-	expect(await end).toBeUndefined();
-	expect(hooks.keyAfter(sub, 2n)).toBe(4n);
-	// Kept through the end, so ranges widened back over it read it ahead of group 4.
-	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 2n }] }));
-	expect(items(ordered)).toEqual(["group 2", "group 4"]);
-});
-
-// Mirrors the Rust `a_closed_track_keeps_a_held_group_its_fills_never_placed`.
-test("a closed track keeps a held group its fills never placed", () => {
+// As the Rust `a_closed_track_keeps_a_held_group_its_fills_never_placed`, with a join ending below the
+// latest group in place of one never placed: a fetched group marks the live edge here.
+test("a closed track keeps a held group no range takes", () => {
 	const producer = receivedTrack();
 	const sub = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
 	const ordered = sub.ordered();
-	for (const key of [0n, 2n, 4n]) {
-		const group = hooks.createFetched(producer, key);
-		group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
-		group.finish();
-	}
+	for (const key of [0n, 2n, 4n]) putFetched(producer, key);
 	drop(producer, 1n, 2n);
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
-	const join = { start: { live: { min: Duration.secs(60) } } };
-	ordered.update(withMax({ delay: { max: null }, ranges: [join] }));
+	ordered.update({ ranges: [{ ...LATEST, end: 1n }] });
 	producer.finishAt({ group: 5n, frame: 0 });
 	producer.close();
-	// Group 4 stays buffered behind group 2: the read ends as the track did.
+	// Both groups stay buffered: the read ends as the track did.
 	expect(items(ordered)).toEqual([]);
 	expect(hooks.keyAfter(sub, 2n)).toBe(4n);
 	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
@@ -762,15 +738,11 @@ test("a track closed with an error keeps a held group for a widening", () => {
 	const producer = receivedTrack();
 	const sub = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
 	const ordered = sub.ordered();
-	for (const key of [0n, 2n, 4n]) {
-		const group = hooks.createFetched(producer, key);
-		group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
-		group.finish();
-	}
+	for (const key of [0n, 2n, 4n]) putFetched(producer, key);
 	drop(producer, 1n, 2n);
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
-	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: { live: { min: Duration.secs(60) } } }] }));
+	ordered.update({ ranges: [{ ...LATEST, end: 1n }] });
 	const error = new StreamError(StreamCode.NotFound);
 	hooks.abortTrack(producer, error);
 	expect(() => ordered.tryNextItem()).toThrow(error);
@@ -910,6 +882,7 @@ test("a waiting time start below an ordered read's own floor holds nothing", () 
 
 test("a waiting time start holds no gap once nothing from the read's floor through it may land", () => {
 	const producer = receivedTrack();
+	put(producer, 1000n, false);
 	put(producer, 2000n, false);
 	const ordered = () =>
 		producer
@@ -969,8 +942,9 @@ function anchoredTrack() {
 
 // A stale verdict within a capped live join's budget settles none of its keys either: the cap keeps
 // it from the newer groups the verdict rests on. The read asks the run again, and a gap above the
-// time the join lands at holds until that answer comes.
-test("a capped read asks a stale run again before passing a time start", async () => {
+// it holds until that answer comes. Mirrors the Rust
+// `a_capped_read_asks_a_stale_run_again_before_passing_a_gap_above`.
+test("a capped read asks a stale run again before passing a gap above", async () => {
 	const producer = anchoredTrack();
 	const requests = producer.requests();
 	put(producer, 900n);
@@ -978,9 +952,8 @@ test("a capped read asks a stale run again before passing a time start", async (
 	hooks.skipTrackGroups(producer, 901n, 1000n);
 	hooks.dropTrackGroups(producer, 1000n, 1500n, staleHole(10_000));
 	hooks.dropTrackGroups(producer, 1500n, 1600n, { reason: "drop" });
-	// Half a second behind the live edge at 2000 is time 1500.
 	const ordered = producer
-		.subscribe({ ranges: [{ start: { live: { min: Duration.millis(500), max: Duration.secs(1) } } }] })
+		.subscribe(withMax({ delay: { max: Duration.secs(1) } }))
 		.withRange({ start: { included: 900n }, end: { excluded: 1600n } })
 		.ordered();
 	expect(items(ordered)).toEqual(["group 900"]);
@@ -1123,7 +1096,11 @@ test("a skip is no group to place a waiting time start from", () => {
 	put(producer, 2000n, false);
 	const ordered = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 1500n }] })).ordered();
 	expect(items(ordered)).toEqual([]);
-	put(producer, 1000n, false);
+	const open = hooks.createEmpty(producer, 1000n);
+	open.writeFrame(textFrame("x", Timestamp.unscaled(1000n)));
+	// The skip rules out intermediate starts, but the open group may still end before 1500.
+	expect(items(ordered)).toEqual([]);
+	open.finish();
 	expect(items(ordered)).toEqual(["group 1000", "group 2000"]);
 });
 
@@ -1252,10 +1229,7 @@ test("a stale group waits behind a looked-up time start", async () => {
 	clock.jump(Duration.secs(2));
 	const ordered = producer
 		.subscribe({
-			ranges: [
-				{ start: 10n, end: 20n },
-				{ start: { live: { min: Duration.millis(4934), max: Duration.secs(1) } } },
-			],
+			ranges: [{ start: 10n, end: 20n }, { start: { live: { min: null, max: Duration.secs(1) } } }],
 		})
 		.ordered();
 	expect(items(ordered)).toEqual([]);
@@ -1264,7 +1238,8 @@ test("a stale group waits behind a looked-up time start", async () => {
 	const group = fill?.accept(10n);
 	group?.writeFrame(textFrame("x", Timestamp.fromMillis(10)));
 	group?.finish();
-	expect(items(ordered)[0]).toBe("group 10");
+	// The keys below it, which only the live join reaches, are stale under its budget, as in Rust.
+	expect(items(ordered).slice(0, 2)).toEqual(["gap 0..10 (old)", "group 10"]);
 	requests.close();
 });
 
@@ -1300,8 +1275,8 @@ test("a local ordered reader ends its wait however a handler answers", async () 
 
 // A bounded range judges its last group against the track's max age past its end, as a fetch of it
 // does: one with no end of its own whose successor puts it past the max age is old, though nothing
-// in the range follows it. One within the max age is served, and the reader's own budget still
-// judges only within its range. Mirrors the Rust `a_bounded_range_refuses_its_last_group_past_max_age`.
+// in the range follows it. One within the max age is served. The reader's own budget judges past its
+// range too, but not past its local cap. Mirrors the Rust `a_bounded_range_refuses_its_last_group_past_max_age`.
 test("a bounded range refuses its last group past max age", () => {
 	for (const [edge, want] of [
 		[2500, "gap 0..1 (old)"],
@@ -1324,10 +1299,13 @@ test("a bounded range refuses its last group past max age", () => {
 			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }, { start: 2n }] }))
 			.ordered();
 		expect(items(tail)).toEqual([want, "group 2"]);
-		// The reader's own budget still judges only within its range: a live join reaching group 0
-		// under a zero budget, as the Rust `within(Duration::ZERO, 0)`.
-		const zero = producer.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ end: 0n }] })).ordered();
-		expect(items(zero)).toEqual([want]);
+		const zero = producer.subscribe(superseding(0n)).ordered();
+		expect(items(zero)).toEqual(["gap 0..1 (old)"]);
+		const capped = producer
+			.subscribe(superseding())
+			.withRange({ end: { excluded: 1n } })
+			.ordered();
+		expect(items(capped)).toEqual([want]);
 	}
 });
 
@@ -1434,10 +1412,12 @@ test("nextSkip alone resolves Start::Time via fill handler and received open gro
 	const recvReq = received.requests();
 	const open = hooks.createEmpty(received, 1000n);
 	open.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
-	recvReq.skipGroups(1001n, 1500n);
-	recvReq.dropGroups(1500n, 1501n);
+	recvReq.skipGroups(1001n, 1501n);
 
-	const recvOrdered = received.subscribe({ ranges: [{ start: 1500n, order: "ascending" }] }).ordered();
+	const recvOrdered = received
+		.subscribe({ ranges: [{ start: 1500n, order: "ascending" }] })
+		.withRange({ end: { excluded: 1500n } })
+		.ordered();
 	expect(recvOrdered.tryNextSkip()).toBeUndefined();
 	const pending = recvOrdered.nextSkip();
 	open.writeFrame(textFrame("y", Timestamp.fromMillis(1600)));
@@ -1446,3 +1426,54 @@ test("nextSkip alone resolves Start::Time via fill handler and received open gro
 	recvReq.close();
 	received.close();
 });
+
+// A verdict the upstream subscription repeats changes nothing, so it touches no signal a reader
+// waits on nor scans the track's runs, until saying it again would keep its record longer. An
+// unrelated group changes neither. Mirrors the Rust
+// `a_repeated_verdict_wakes_no_reader`.
+test.each(["loseTrackGroups", "dropTrackGroups", "skipTrackGroups"] as const)(
+	"a repeated %s wakes no reader",
+	async (verdict) => {
+		const producer = anchoredTrack();
+		hooks.startTrack(producer, { start: 0n });
+		const readers = Array.from({ length: 4 }, () => producer.subscribe({ ranges: [{ start: 0n }] }).ordered());
+		hooks.timeStarts(producer, [[0n, 0n]]);
+		for (const key of [0n, 2n, 4n]) put(producer, key);
+		const say = (start: bigint, end: bigint) =>
+			verdict === "dropTrackGroups"
+				? hooks.dropTrackGroups(producer, start, end, staleHole(500))
+				: hooks[verdict](producer, start, end);
+		const park = async () => {
+			for (const reader of readers) items(reader);
+			const waiting = readers.map((reader) => reader.nextItem().catch(() => undefined));
+			expect(await settlesWithin(Promise.race(waiting), manual())).toBe(false);
+		};
+		const spies = (["set", "update", "mutate"] as const).map((name) => spyOn(Signal.prototype, name));
+		const scans = spyOn(DropSet.prototype, "overlapping");
+		const changes = (start: bigint, end: bigint) => {
+			for (const spy of spies) spy.mockClear();
+			scans.mockClear();
+			say(start, end);
+			return spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+		};
+		try {
+			await park();
+			expect(changes(0n, 9n)).toBeGreaterThan(0);
+			expect(changes(0n, 9n)).toBe(0);
+			expect(changes(7n, 8n)).toBe(0);
+			put(producer, 20n);
+			expect(changes(0n, 9n)).toBe(0);
+			expect(scans).not.toHaveBeenCalled();
+			expect(changes(0n, 10n)).toBeGreaterThan(0);
+			if (verdict === "dropTrackGroups") {
+				manual().jump(Duration.millis(DEFAULT_EXPIRY.asMillis() / 2));
+				expect(changes(0n, 10n)).toBeGreaterThan(0);
+				expect(changes(0n, 10n)).toBe(0);
+			}
+		} finally {
+			for (const spy of [...spies, scans]) spy.mockRestore();
+			for (const reader of readers) reader.close();
+			producer.close();
+		}
+	},
+);

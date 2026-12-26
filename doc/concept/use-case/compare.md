@@ -23,7 +23,7 @@ description: Compare live streaming latency, fan-out costs, ingest, Safari and d
 For MoQ, the [player's delay](/lib/js/watch#attributes) is only part of
 the time from camera to screen. To measure encoding through presentation
 on one machine, run `nix develop --command just bench-browser --scenarios media`
-in the [repository](https://github.com/moq-dev/moq/tree/main/bench#browser).
+in the [repository](https://github.com/moq-dev/moq/tree/main/bench/browser).
 The test matches frames painted in one Chromium tab to frames displayed in
 another over WebTransport. Measure your own network and devices before
 setting a latency target.
@@ -47,7 +47,7 @@ If `AudioDecoder` is missing, the player loads `@moq/libav` for Opus and AAC.
 Without `VideoDecoder`, serve [classic HLS](/bin/hls) with `moq export hls`,
 or build a native app with the [Swift SDK](/lib/swift/) on iOS 16+.
 The exporter needs a declared join interval and player-compatible codecs.
-It serves whole segments and doesn't produce LL-HLS parts.
+It serves classic HLS playlists, or low-latency ones with `--low-latency`.
 
 **WebRTC** ships in major desktop and mobile browsers, including Safari.
 On smart TVs and consoles, check the specific model for WebRTC or the APIs

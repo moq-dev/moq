@@ -193,8 +193,9 @@ pub struct moq_audio_init {
 /// Optional catalog fields for [moq_audio_init::hint].
 ///
 /// Zero the struct and set only the `has_*` flags you want. A supplied field is
-/// published as given and is never re-estimated. An absent one is measured from
-/// the frames, as without a hint. A flag set with a 0 value is an invalid config.
+/// published as given. An absent bitrate is left out of the catalog, and an
+/// absent join is measured from the frames. A flag set with a 0 value is an
+/// invalid config.
 ///
 /// New optional fields are appended so existing initializers keep their meaning.
 #[repr(C)]
@@ -287,8 +288,8 @@ pub struct moq_video_init {
 ///
 /// Zero the struct and set only the `has_*` flags you want. Hints fill gaps the
 /// bitstream leaves (especially bitrate); a value the stream detects later wins
-/// for dimensions. The MSF catalog declares a bitrate or frame rate only when
-/// it is hinted here.
+/// for dimensions. The catalog declares a bitrate only when it is hinted here,
+/// since nothing measures one.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct moq_video_hint {
@@ -911,21 +912,23 @@ pub enum moq_refresh {
 /// late it may fall.
 ///
 /// A zeroed struct is moq-net's default, and so is a null pointer where one is taken: no stated
-/// minimum and a zero max, which starts at the newest group and skips a superseded one at once.
+/// minimum and a zero max, which starts at the newest group and never waits for an older one.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct moq_delay {
-	/// The target latency in microseconds: the playout or jitter-buffer delay held behind the
-	/// live edge, read only when `min_stated` is set. A range with no start is a live join once
-	/// it is stated, zero included: it starts at the group containing the live edge minus this.
-	/// A range with a start ignores it, and a missing group is given up by the max alone.
-	/// moq-lite-07 sends it upstream. A `min_us` past the max starts a live join no further back
-	/// than the group covering the point the max behind the live edge, since the publisher
-	/// serves no older group.
+	/// Deprecated: state only the max. `Delivery { max_delay, order }` replaces this struct in
+	/// 0.23.
+	///
+	/// The playout or jitter-buffer delay held behind the live edge, in microseconds, read only
+	/// when `min_stated` is set. No subscription carries it, but a range with no start still
+	/// joins live by it, zero included: it starts at the group containing the live edge minus
+	/// this, then keeps later groups as the max says. A range with a start ignores it, and a
+	/// missing group is given up by the max alone. A `min_us` past the max starts a live join no
+	/// further back than the max.
 	pub min_us: u64,
-	/// How far a non-latest group may fall behind the live edge before it is skipped, in
-	/// microseconds. Zero skips immediately. Enforced by the publisher's cache and by any
-	/// local buffering. It bounds only ranges with no start: a range with a start is history,
+	/// How far a non-latest group may fall behind the live edge before a read stops waiting for
+	/// it, in microseconds. Zero never waits. One already here is still returned, though a media
+	/// consumer passes over it too. It bounds only ranges with no start: a range with a start is history,
 	/// delivered in full and bounded only by the publisher's max age. For `MOQ_DECODE_START_OLDEST`, it also sets
 	/// how far back decoding starts, plus any audio warmup.
 	/// Ignored when `max_unlimited` is set.
@@ -937,6 +940,7 @@ pub struct moq_delay {
 	pub min_stated: bool,
 }
 
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 impl From<moq_delay> for moq_mux::container::Delay {
 	fn from(delay: moq_delay) -> Self {
 		Self {
@@ -946,6 +950,7 @@ impl From<moq_delay> for moq_mux::container::Delay {
 	}
 }
 
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 impl From<moq_mux::container::Delay> for moq_delay {
 	fn from(delay: moq_mux::container::Delay) -> Self {
 		Self {
@@ -973,7 +978,7 @@ pub(crate) unsafe fn parse_delay(delay: *const moq_delay) -> moq_mux::container:
 #[repr(C)]
 pub struct moq_subscription {
 	/// How far behind the live edge this subscriber plays: where a range with no start begins,
-	/// and how late a non-latest group may fall before it is skipped.
+	/// and how late a non-latest group may fall before a read stops waiting for it.
 	pub delay: moq_delay,
 
 	/// The spans of the track to deliver, or NULL for one range with no start. A non-NULL
@@ -1568,7 +1573,7 @@ pub unsafe extern "C" fn moq_versions(dst: *mut moq_string, count: usize) -> i32
 }
 
 /// A [moq_subscription] with moq-net's defaults, whose `delay` states no minimum and a zero
-/// max, which starts at the newest group and skips a superseded one at once. A NULL
+/// max, which starts at the newest group and never waits for an older one. A NULL
 /// subscription pointer or a zeroed struct means the same; start from this struct to change a
 /// field.
 ///
@@ -4070,8 +4075,11 @@ pub unsafe extern "C" fn moq_publish_requests_create_group(
 /// that its track will never produce groups `start` up to the exclusive `end`, below the newest
 /// group or not.
 ///
-/// Readers waiting on them move past without ending. The skip is final: creating a group there
-/// with [moq_publish_requests_create_group] then fails, though a group already written stays.
+/// Readers waiting on them move past without ending. A fresh skip is protected through the
+/// publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both indexes
+/// forget it, an old group may be admitted again. Keep a sufficiently long history handler
+/// authoritative for retired read verdicts and preserve skipped keys across replay. A group already
+/// written stays.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -4464,7 +4472,10 @@ pub extern "C" fn moq_publish_group_abort(group: u32) -> i32 {
 }
 
 /// Give up a raw group for good: it will never be produced. Its readers end with a skip, and
-/// creating it again fails. Consumes the handle.
+/// creating it again fails while fresh Max Age and the bounded retired skip history retain the
+/// verdict. Once both indexes forget it, an old group may be admitted again. Keep a sufficiently
+/// long history handler authoritative for retired read verdicts and preserve skipped keys across
+/// replay. Consumes the handle.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]

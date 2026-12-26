@@ -152,8 +152,20 @@ name = "playlist"
 path = "fuzz_targets/moq-hls/playlist.rs"
 
 [[bin]]
+name = "hls_export"
+path = "fuzz_targets/moq-hls/hls_export.rs"
+
+[[bin]]
+name = "hls_media"
+path = "fuzz_targets/moq-hls/hls_media.rs"
+
+[[bin]]
 name = "rtsp"
 path = "fuzz_targets/moq-rtsp/rtsp.rs"
+
+[[bin]]
+name = "rtsp_describe"
+path = "fuzz_targets/moq-rtsp/rtsp_describe.rs"
 
 [[bin]]
 name = "lite"
@@ -211,8 +223,25 @@ path = "fuzz_targets/moq-uring/uring_cmsg.rs"
 name = "qmux"
 path = "fuzz_targets/qmux/qmux.rs"
 
+[[bin]]
+name = "kixel_wire"
+path = "fuzz_targets/kixel-net/kixel_wire.rs"
+
+[[bin]]
+name = "kixel_link"
+path = "fuzz_targets/kixel-net/kixel_link.rs"
+
+[[bin]]
+name = "kixel_claims"
+path = "fuzz_targets/kixel-net/kixel_claims.rs"
+
+[[bin]]
+name = "kixel_tunnels"
+path = "fuzz_targets/kixel-net/kixel_tunnels.rs"
+
 [dependencies]
 hang = { path = "../rs/hang", features = ["_fuzz"] }
+kixel-net = { path = "../rs/kixel-net", features = ["_fuzz"] }
 kuic = { path = "../rs/kuic", default-features = false, features = ["_fuzz"] }
 kuic-sock = { path = "../rs/kuic-sock", features = ["_fuzz"] }
 # Exact: the root lockfile that seeds this one does not hold it, so nothing else pins it.

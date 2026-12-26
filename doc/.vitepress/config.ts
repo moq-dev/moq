@@ -1,22 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-	copyFileSync,
-	cpSync,
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-} from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type DefaultTheme, defineConfig } from "vitepress";
-import llmstxt from "vitepress-plugin-llms";
+import { type DefaultTheme, defineConfig, type HeadConfig } from "vitepress";
 import { syncDrafts } from "./drafts";
 import { brokenFragments } from "./fragments";
+import { markdownPath, writeLlms } from "./llms";
 import { deadSidebarLinks } from "./sidebar";
 import { publishSkill } from "./skill";
 
@@ -74,6 +64,8 @@ async function pythonReference() {
 			"uv.lock",
 			"pyproject.toml",
 			"doc/lib/py/build-api.sh",
+			"flake.nix",
+			"flake.lock",
 		],
 		{ cwd: root, encoding: "utf8" },
 	);
@@ -81,7 +73,7 @@ async function pythonReference() {
 		const path = join(root, file);
 		if (existsSync(path)) hash.update(`${file}\0`).update(createHash("sha256").update(readFileSync(path)).digest());
 	}
-	const entry = process.env.GITHUB_ACTIONS === "true" ? undefined : join(cache, hash.digest("hex"));
+	const entry = join(cache, hash.digest("hex"));
 	if (entry && existsSync(join(entry, "index.html"))) {
 		console.log("Python API reference: inputs unchanged");
 		return entry;
@@ -108,11 +100,9 @@ function installPythonReference(source: string, output: string) {
 	cpSync(source, output, { recursive: true });
 	// Keep just this checkout's latest successful render. Concurrent staging
 	// directories belong to other builds and have a different name.
-	if (process.env.GITHUB_ACTIONS !== "true") {
-		for (const name of readdirSync(dirname(source))) {
-			if (/^[a-f0-9]{64}$/.test(name) && name !== basename(source))
-				rmSync(join(dirname(source), name), { recursive: true, force: true });
-		}
+	for (const name of readdirSync(dirname(source))) {
+		if (/^[a-f0-9]{64}$/.test(name) && name !== basename(source))
+			rmSync(join(dirname(source), name), { recursive: true, force: true });
 	}
 }
 
@@ -196,13 +186,60 @@ export default defineConfig({
 						{ text: "Quick start", link: "/setup/" },
 						{ text: "Examples", link: "/setup/examples" },
 						{ text: "Install", link: "/setup/install" },
-						{ text: "Development", link: "/setup/dev" },
-						{ text: "Repository map", link: "/setup/repository" },
-						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
+						{ text: "Hosting & proxies", link: "/setup/hosting" },
 						{ text: "Production", link: "/setup/prod" },
 						{ text: "Redundant ingest", link: "/setup/redundancy" },
 						{ text: "Upgrade", link: "/setup/upgrade" },
+						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
 						{ text: "Coding agents", link: "/setup/agent" },
+					],
+				},
+				{
+					text: "Guides",
+					items: [
+						{ text: "Authentication", link: "/guide/auth" },
+						{ text: "Media & latency", link: "/guide/media" },
+					],
+				},
+				{
+					text: "Contributing",
+					collapsed: true,
+					items: [
+						{ text: "Development", link: "/setup/dev" },
+						{ text: "Repository map", link: "/setup/repository" },
+					],
+				},
+			],
+
+			"/guide/": [
+				{
+					text: "Guides",
+					items: [
+						{ text: "Authentication", link: "/guide/auth" },
+						{ text: "Media & latency", link: "/guide/media" },
+					],
+				},
+				{
+					text: "Setup",
+					link: "/setup/",
+					items: [
+						{ text: "Quick start", link: "/setup/" },
+						{ text: "Examples", link: "/setup/examples" },
+						{ text: "Install", link: "/setup/install" },
+						{ text: "Hosting & proxies", link: "/setup/hosting" },
+						{ text: "Production", link: "/setup/prod" },
+						{ text: "Redundant ingest", link: "/setup/redundancy" },
+						{ text: "Upgrade", link: "/setup/upgrade" },
+						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
+						{ text: "Coding agents", link: "/setup/agent" },
+					],
+				},
+				{
+					text: "Contributing",
+					collapsed: true,
+					items: [
+						{ text: "Development", link: "/setup/dev" },
+						{ text: "Repository map", link: "/setup/repository" },
 					],
 				},
 			],
@@ -215,26 +252,32 @@ export default defineConfig({
 						{ text: "Overview", link: "/concept/" },
 						{ text: "Transport", link: "/concept/transport" },
 						{ text: "moq-lite", link: "/concept/moq-lite" },
-						{ text: "Addressing by time", link: "/concept/time-addressing" },
-						{ text: "Identity and recovery", link: "/concept/identity" },
-						{ text: "Routing and federation", link: "/concept/routing" },
 						{ text: "hang", link: "/concept/hang" },
-						{ text: "Archives", link: "/concept/archives" },
-						{ text: "Audio jitter", link: "/concept/audio-jitter" },
-						{ text: "Compressed tracks", link: "/concept/compression" },
-						{ text: "Stats", link: "/concept/stats" },
-						{ text: "Standards", link: "/concept/standard" },
 						{
 							text: "Use cases",
 							link: "/concept/use-case/",
 							items: [
-								{ text: "MoQ, WebRTC, or LL-HLS?", link: "/concept/use-case/compare" },
-								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
-								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
-								{ text: "IP camera dashboards", link: "/concept/use-case/cameras" },
-								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
+								{ text: "Distribution (vs HLS/DASH)", link: "/concept/use-case/distribution" },
+								{ text: "Conferencing (vs WebRTC)", link: "/concept/use-case/conferencing" },
+								{ text: "Contribution (vs RTMP/SRT)", link: "/concept/use-case/contribution" },
 								{ text: "Interactive live video", link: "/concept/use-case/interactive" },
-								{ text: "For AI", link: "/concept/use-case/ai" },
+								{ text: "IP camera dashboards", link: "/concept/use-case/cameras" },
+								{ text: "Voice and video AI", link: "/concept/use-case/ai" },
+								{ text: "MoQ, WebRTC, or LL-HLS?", link: "/concept/use-case/compare" },
+							],
+						},
+						{
+							text: "Deep dives",
+							collapsed: true,
+							items: [
+								{ text: "Addressing by time", link: "/concept/time-addressing" },
+								{ text: "Identity and recovery", link: "/concept/identity" },
+								{ text: "Routing and federation", link: "/concept/routing" },
+								{ text: "Archives", link: "/concept/archives" },
+								{ text: "Audio jitter", link: "/concept/audio-jitter" },
+								{ text: "Compressed tracks", link: "/concept/compression" },
+								{ text: "Stats", link: "/concept/stats" },
+								{ text: "Standards", link: "/concept/standard" },
 							],
 						},
 					],
@@ -269,6 +312,15 @@ export default defineConfig({
 							text: "moq-cli",
 							link: "/bin/cli",
 							items: [
+								{ text: "Import", link: "/bin/cli/import" },
+								{ text: "Capture", link: "/bin/cli/capture" },
+								{ text: "Export", link: "/bin/cli/export" },
+								{ text: "Play", link: "/bin/cli/play" },
+								{ text: "Transcode", link: "/bin/cli/transcode" },
+								{ text: "Archive", link: "/bin/cli/archive" },
+								{ text: "Announced and fetch", link: "/bin/cli/inspect" },
+								{ text: "Reports and feedback", link: "/bin/cli/reports" },
+								{ text: "Auth", link: "/bin/cli/auth" },
 								{ text: "MPEG-TS", link: "/bin/ts" },
 								{ text: "Inspect a relay", link: "/bin/inspect" },
 							],
@@ -329,6 +381,7 @@ export default defineConfig({
 								{ text: "@moq/signals", link: "/lib/js/signals" },
 								{ text: "@moq/clock", link: "/lib/js/clock" },
 								{ text: "@moq/json", link: "/lib/js/json" },
+								{ text: "Frameworks", link: "/lib/js/frameworks" },
 								{ text: "API reference", link: "/lib/js/api/" },
 							],
 						},
@@ -396,8 +449,6 @@ export default defineConfig({
 		lineNumbers: true,
 	},
 
-	// Serves /llms.txt (an index), /llms-full.txt (every page inline), and a
-	// .md twin of every page so agents can read the docs without the HTML.
 	vite: {
 		plugins: [
 			{
@@ -416,28 +467,31 @@ export default defineConfig({
 					}
 				},
 			},
-			llmstxt({
-				domain: "https://doc.moq.dev",
-				// Static files are already served verbatim.
-				ignoreFiles: ["public/**"],
-				// llms.txt still indexes the API reference and each page has its .md twin,
-				// but inlining its 1.2 MB of signatures would more than double llms-full.txt.
-				ignoreFilesPerOutput: { llmsFullTxt: ["lib/js/api/**"] },
-			}),
 		],
 	},
 
-	// Keep instructions and verbatim public assets out of the page tree.
-	srcExclude: ["AGENTS.md", "public/**"],
+	// Keep instructions, contributor specs, and verbatim public assets out of the page tree.
+	srcExclude: ["AGENTS.md", "public/**", "concept/audio-jitter/SPEC.md"],
+
+	// Points agents at each page's Markdown twin and the index of them, which buildEnd writes.
+	transformHead: ({ page }) => [
+		...(page === "404.md"
+			? []
+			: [
+					[
+						"link",
+						{ rel: "alternate", type: "text/markdown", href: `/${markdownPath(page)}` },
+					] satisfies HeadConfig,
+				]),
+		["link", { rel: "describedby", href: "/llms.txt" }],
+	],
 
 	// A build writes into its own output so a running dev server keeps its reference.
 	async buildEnd(site) {
-		const { outDir, mpa } = site;
+		const { outDir } = site;
 		const dead = deadSidebarLinks(site);
 		if (dead.length) throw new Error(`sidebar links name no page: ${dead.join(", ")}`);
-		// The home page is a Vue layout. Its Markdown equivalent is the docs index, which the client
-		// build writes; a local check renders only on the server (`--mpa`), skipping it.
-		if (!mpa) copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
+		if (!process.argv.includes("--mpa")) writeLlms(site);
 		publishSkill(outDir);
 		installPythonReference(await (python ?? pythonReference()), join(outDir, "lib/py/api"));
 		// VitePress checks that a linked page exists, not the section within it.

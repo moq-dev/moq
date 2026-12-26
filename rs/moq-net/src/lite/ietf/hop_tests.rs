@@ -5,6 +5,15 @@ use crate::{Timestamp, frame, model::ProduceTest, track};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Every hop [`test_hop`] crosses, over moq-lite 07 or a Kixel link: who offers the extension.
+const HOPS: [(bool, [bool; 2]); 6] = [
+	(false, [true, true]),
+	(false, [true, false]),
+	(false, [false, true]),
+	(true, [true, true]),
+	(true, [true, false]),
+	(true, [false, true]),
+];
 /// Prior Object ID Gap.
 const GAP: u64 = 0x3e;
 
@@ -96,7 +105,7 @@ async fn recv(subscriber: &mut track::Subscriber) -> group::Consumer {
 /// moq-transport egress restates as Track Properties crosses either way.
 #[kio::test]
 async fn relayed_state_crosses_while_the_group_is_open() {
-	for offer in [[true, true], [true, false], [false, true]] {
+	for (link, offer) in HOPS {
 		let negotiated = offer == [true, true];
 		let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
 		let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
@@ -129,7 +138,7 @@ async fn relayed_state_crosses_while_the_group_is_open() {
 		group.mark_gap(6, Some(6)).unwrap();
 		group = write(group, 0, Some(first.clone()), b"a");
 
-		let (downstream, _sessions) = test_hop(&upstream, "room", offer).await;
+		let (downstream, _sessions) = test_hop(&upstream, "room", link, offer).await;
 		let (copy, mut subscriber) = subscribe(&downstream).await;
 		let mut received = recv(&mut subscriber).await;
 
@@ -139,14 +148,18 @@ async fn relayed_state_crosses_while_the_group_is_open() {
 		assert_eq!(frame.timestamp, ts(0));
 		match negotiated {
 			true => {
-				assert_eq!(fields(&frame), Some((first.id, first.properties.clone())), "{offer:?}");
+				assert_eq!(
+					fields(&frame),
+					Some((first.id, first.properties.clone())),
+					"link={link} {offer:?}"
+				);
 				let wire = received.wire().expect("relay state");
 				assert!(wire.first_object && wire.extensions && wire.has_end);
 				assert_eq!(wire.first_id, 6);
 			}
 			false => {
-				assert!(frame.fields.is_none(), "{offer:?}");
-				assert!(received.wire().is_none(), "{offer:?}");
+				assert!(frame.fields.is_none(), "link={link} {offer:?}");
+				assert!(received.wire().is_none(), "link={link} {offer:?}");
 			}
 		}
 
@@ -180,7 +193,7 @@ async fn relayed_state_crosses_while_the_group_is_open() {
 				9,
 				crate::track::Refresh::default().with_ratio(0)
 			),
-			"{offer:?}"
+			"link={link} {offer:?}"
 		);
 		match negotiated {
 			true => {
@@ -212,7 +225,7 @@ async fn subscribe_across_info(info: track::Info) -> Result<(), crate::Error> {
 	let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
 	let _track = broadcast.broadcast().received_track("video", info).unwrap();
 
-	let (downstream, _sessions) = test_hop(&upstream, "room", [true, true]).await;
+	let (downstream, _sessions) = test_hop(&upstream, "room", false, [true, true]).await;
 	let broadcast = kio::clock::timeout(TIMEOUT, downstream.consume().request("room", None))
 		.await
 		.expect("no broadcast")
@@ -323,69 +336,73 @@ async fn forwarded_track_properties_leave_room_for_track_info() {
 /// relay state appears on the way, nor a moq-transport draft.
 #[kio::test]
 async fn plain_media_crosses_unchanged() {
-	let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
-	let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
-	let track = broadcast
-		.broadcast()
-		.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
-		.unwrap();
-	let (downstream, sessions) = test_hop(&upstream, "room", [true, true]).await;
-	let (copy, mut subscriber) = subscribe(&downstream).await;
-	let info = kio::clock::timeout(TIMEOUT, copy.info()).await.unwrap().unwrap();
-	assert!(info.properties.is_none());
+	for link in [false, true] {
+		let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
+		let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
+			.unwrap();
+		let (downstream, sessions) = test_hop(&upstream, "room", link, [true, true]).await;
+		let (copy, mut subscriber) = subscribe(&downstream).await;
+		let info = kio::clock::timeout(TIMEOUT, copy.info()).await.unwrap().unwrap();
+		assert!(info.properties.is_none());
 
-	let mut group = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
-	let mut received = recv(&mut subscriber).await;
-	let frame = next(&mut received).await.unwrap();
-	assert_eq!(
-		(frame.timestamp, &frame.payload.contiguous(0)[..]),
-		(ts(5), &b"key"[..])
-	);
-	assert!(frame.fields.is_none() && received.wire().is_none());
-	group.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
-	group.finish().unwrap();
-	let frame = next(&mut received).await.unwrap();
-	assert_eq!(
-		(frame.timestamp, &frame.payload.contiguous(0)[..]),
-		(ts(6), &b"delta"[..])
-	);
-	assert!(frame.fields.is_none());
-	assert!(next(&mut received).await.is_none());
-	assert!(received.end_object().is_none());
-	drop(sessions);
+		let mut group = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
+		let mut received = recv(&mut subscriber).await;
+		let frame = next(&mut received).await.unwrap();
+		assert_eq!(
+			(frame.timestamp, &frame.payload.contiguous(0)[..]),
+			(ts(5), &b"key"[..])
+		);
+		assert!(frame.fields.is_none() && received.wire().is_none());
+		group.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
+		group.finish().unwrap();
+		let frame = next(&mut received).await.unwrap();
+		assert_eq!(
+			(frame.timestamp, &frame.payload.contiguous(0)[..]),
+			(ts(6), &b"delta"[..])
+		);
+		assert!(frame.fields.is_none());
+		assert!(next(&mut received).await.is_none());
+		assert!(received.end_object().is_none());
+		drop(sessions);
+	}
 }
 
 /// A group of a moq-lite publisher's track fetched across a negotiated hop is as plain
 /// as one subscribed: the FETCH response carries no Group State or records either.
 #[kio::test]
 async fn plain_media_fetches_unchanged() {
-	let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
-	let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
-	let track = broadcast
-		.broadcast()
-		.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
-		.unwrap();
-	let mut first = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
-	first.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
-	first.finish().unwrap();
-	let (downstream, sessions) = test_hop(&upstream, "room", [true, true]).await;
-	let broadcast = downstream.consume().request("room", None).await.unwrap();
-	let copy = broadcast.track("video").unwrap();
-	let mut fetched = kio::clock::timeout(TIMEOUT, copy.fetch_group(5, None))
-		.await
-		.unwrap()
-		.unwrap();
-	for (millis, payload) in [(5, &b"key"[..]), (6, b"delta")] {
-		let frame = next(&mut fetched).await.unwrap();
-		assert_eq!(
-			(frame.timestamp, &frame.payload.contiguous(0)[..]),
-			(ts(millis), payload)
-		);
-		assert!(frame.fields.is_none());
+	for link in [false, true] {
+		let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
+		let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
+			.unwrap();
+		let mut first = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
+		first.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
+		first.finish().unwrap();
+		let (downstream, sessions) = test_hop(&upstream, "room", link, [true, true]).await;
+		let broadcast = downstream.consume().request("room", None).await.unwrap();
+		let copy = broadcast.track("video").unwrap();
+		let mut fetched = kio::clock::timeout(TIMEOUT, copy.fetch_group(5, None))
+			.await
+			.unwrap()
+			.unwrap();
+		for (millis, payload) in [(5, &b"key"[..]), (6, b"delta")] {
+			let frame = next(&mut fetched).await.unwrap();
+			assert_eq!(
+				(frame.timestamp, &frame.payload.contiguous(0)[..]),
+				(ts(millis), payload)
+			);
+			assert!(frame.fields.is_none());
+		}
+		assert!(next(&mut fetched).await.is_none());
+		assert!(fetched.wire().is_none());
+		drop(sessions);
 	}
-	assert!(next(&mut fetched).await.is_none());
-	assert!(fetched.wire().is_none());
-	drop(sessions);
 }
 
 /// Every hop carries IETF times, and provenance survives a hop that negotiated the
@@ -393,7 +410,7 @@ async fn plain_media_fetches_unchanged() {
 /// SUBSCRIBE and FETCH must agree with TRACK_INFO.
 #[kio::test]
 async fn ietf_timestamps_keep_their_provenance_across_a_hop() {
-	for offer in [[true, true], [true, false], [false, true]] {
+	for (link, offer) in HOPS {
 		let negotiated = offer == [true, true];
 		let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
 		let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
@@ -404,7 +421,7 @@ async fn ietf_timestamps_keep_their_provenance_across_a_hop() {
 		let track = broadcast.broadcast().received_track("video", info).unwrap();
 		let head = track.append_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
 		head.finish().unwrap();
-		let (downstream, sessions) = test_hop(&upstream, "room", offer).await;
+		let (downstream, sessions) = test_hop(&upstream, "room", link, offer).await;
 		let broadcast = downstream.consume().request("room", None).await.unwrap();
 		// A listing carries no provenance, so it lists the track as native lite.
 		let mut tracks = broadcast.tracks().unwrap();
@@ -421,15 +438,15 @@ async fn ietf_timestamps_keep_their_provenance_across_a_hop() {
 		assert_eq!(
 			(listed.timescale, listed.ietf()),
 			(Some(Timescale::MILLI), None),
-			"{offer:?}"
+			"link={link} {offer:?}"
 		);
 		let copy = broadcast.track("video").unwrap();
 		let info = kio::clock::timeout(TIMEOUT, copy.info()).await.unwrap().unwrap();
-		assert_eq!(info.timescale, Some(Timescale::MILLI), "{offer:?}");
+		assert_eq!(info.timescale, Some(Timescale::MILLI), "link={link} {offer:?}");
 		assert_eq!(
 			info.ietf(),
 			negotiated.then_some(crate::ietf::Version::Draft22),
-			"{offer:?}"
+			"link={link} {offer:?}"
 		);
 		// Before any subscription, this must fetch the head over the hop, rather
 		// than reading an already subscribed copy's cache.
@@ -449,7 +466,7 @@ async fn ietf_timestamps_keep_their_provenance_across_a_hop() {
 		let mut received = recv(&mut subscriber).await;
 		assert_eq!(received.start, 150);
 		let frame = next(&mut received).await.unwrap();
-		assert_eq!(frame.timestamp, ts(150), "{offer:?}");
+		assert_eq!(frame.timestamp, ts(150), "link={link} {offer:?}");
 		assert_eq!(&frame.payload.contiguous(0)[..], b"frame");
 		assert!(next(&mut received).await.is_none());
 		// Provenance exempts nothing from the rewind check.
@@ -466,29 +483,31 @@ async fn ietf_timestamps_keep_their_provenance_across_a_hop() {
 /// follows its Object Record.
 #[kio::test]
 async fn compressed_media_crosses_a_negotiated_hop() {
-	let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
-	let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
-	let info = track::Info::timed()
-		.with_timescale(Timescale::MILLI)
-		.with_compression(crate::track::Compression::Deflate);
-	let track = broadcast.broadcast().create_track("video", info).unwrap();
-	let (downstream, sessions) = test_hop(&upstream, "room", [true, true]).await;
-	let (_copy, mut subscriber) = subscribe(&downstream).await;
-	assert_eq!(subscriber.info().compression, crate::track::Compression::Deflate);
+	for link in [false, true] {
+		let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
+		let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
+		let info = track::Info::timed()
+			.with_timescale(Timescale::MILLI)
+			.with_compression(crate::track::Compression::Deflate);
+		let track = broadcast.broadcast().create_track("video", info).unwrap();
+		let (downstream, sessions) = test_hop(&upstream, "room", link, [true, true]).await;
+		let (_copy, mut subscriber) = subscribe(&downstream).await;
+		assert_eq!(subscriber.info().compression, crate::track::Compression::Deflate);
 
-	let payload = |n: u8| vec![n; 300];
-	let mut group = track.append_group(Frame::new(ts(5), payload(1))).unwrap();
-	group.write_frame(Frame::new(ts(6), payload(2))).unwrap();
-	group.finish().unwrap();
-	let mut received = recv(&mut subscriber).await;
-	for (millis, n) in [(5, 1), (6, 2)] {
-		let frame = next(&mut received).await.unwrap();
-		assert_eq!(
-			(frame.timestamp, &frame.payload.contiguous(0)[..]),
-			(ts(millis), &payload(n)[..])
-		);
-		assert!(frame.fields.is_none());
+		let payload = |n: u8| vec![n; 300];
+		let mut group = track.append_group(Frame::new(ts(5), payload(1))).unwrap();
+		group.write_frame(Frame::new(ts(6), payload(2))).unwrap();
+		group.finish().unwrap();
+		let mut received = recv(&mut subscriber).await;
+		for (millis, n) in [(5, 1), (6, 2)] {
+			let frame = next(&mut received).await.unwrap();
+			assert_eq!(
+				(frame.timestamp, &frame.payload.contiguous(0)[..]),
+				(ts(millis), &payload(n)[..])
+			);
+			assert!(frame.fields.is_none());
+		}
+		assert!(next(&mut received).await.is_none());
+		drop(sessions);
 	}
-	assert!(next(&mut received).await.is_none());
-	drop(sessions);
 }

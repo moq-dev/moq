@@ -5,11 +5,19 @@ import type { Origin } from "../sync.ts";
 
 // The cue formats the renderer knows how to display. Renditions in any other format (e.g. "ttml")
 // are still listed in `available` for a picker, but selecting one warns and renders nothing.
-const RENDERABLE = new Set(["vtt", "utf8", "transcript", "cea608"]);
+const FORMATS = new Set(["vtt", "utf8", "transcript", "cea608"]);
 
-/** Whether the renderer can display a text rendition's cue format. */
+// The containers the renderer reads a cue payload from.
+const CONTAINERS = new Set(["legacy", "loc", "raw", "cts"]);
+
+/** Allow late recognition results before the publisher advertises a rendition delay.
+ * @internal
+ */
+export const DEFAULT_DELAY_MS = 3000;
+
+/** Whether the renderer can display a text rendition: it knows the cue format and reads the container. */
 export function renderable(config: Catalog.TextConfig): boolean {
-	return RENDERABLE.has(config.format);
+	return FORMATS.has(config.format) && CONTAINERS.has(config.container.kind);
 }
 
 /** Signals the source reads. */
@@ -56,11 +64,14 @@ export class Source {
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<SourceOutput> = this.#out;
-	// The timeline origin of the catalog `available` came from.
-	readonly #available = new Signal<Origin | undefined>(undefined);
+	// The broadcast and timeline origin of the catalog `available` came from.
+	readonly #available = new Signal<{ from?: Broadcast; origin?: Origin }>({});
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	/** The broadcast whose catalog the selection came from, set with it. @internal */
+	readonly from: Getter<Broadcast | undefined> = this.#from;
 
 	#signals = new Effect();
 
@@ -80,12 +91,14 @@ export class Source {
 
 		effect.set(this.#out.catalog, catalog);
 		this.#out.available.set(catalog?.renditions ?? {});
-		this.#available.set(broadcast ? effect.get(broadcast.origin) : undefined);
+		this.#available.set({ from: broadcast, origin: broadcast && effect.get(broadcast.origin) });
 	}
 
 	#runSelected(effect: Effect): void {
 		const available = effect.get(this.#out.available);
-		effect.set(this.#origin, effect.get(this.#available));
+		const { from, origin } = effect.get(this.#available);
+		effect.set(this.#from, from);
+		effect.set(this.#origin, origin);
 		const target = effect.get(this.in.target);
 
 		const config = target ? available[target] : undefined;
@@ -96,7 +109,11 @@ export class Source {
 		}
 
 		if (!renderable(config)) {
-			console.warn(`captions: unsupported format ${JSON.stringify(config.format)} for track ${target}`);
+			const { container } = config;
+			const kind = container.kind === "unknown" ? container.raw.kind : container.kind;
+			console.warn(
+				`captions: unsupported format ${JSON.stringify(config.format)} or container ${JSON.stringify(kind)} for track ${target}`,
+			);
 		}
 
 		effect.set(this.#out.track, target);

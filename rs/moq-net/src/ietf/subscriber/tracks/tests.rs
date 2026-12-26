@@ -30,19 +30,12 @@ fn harness_with(version: Version, config: memory::Config) -> Harness {
 	let (session, peer) = memory::pair(config);
 	let (tasks, mut task_set) = TaskSet::new();
 	let driver = kio::clock::sim::spawn(async move { kio::wait(|waiter| task_set.poll(waiter)).await });
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
+	let subscriber = Subscriber::new(SubscriberConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::declared(peer::Peer::default()),
-		crate::Hop::new(1).unwrap(),
-		None,
 		version,
 		tasks,
-		Default::default(),
-	);
+	));
 	let broadcast = crate::broadcast::Info::default().produce();
 	let lister = Arc::new(broadcast.requests().lister().unwrap());
 	let tracks = broadcast.consume().tracks().unwrap();
@@ -699,6 +692,45 @@ async fn a_track_ending_before_its_resume_resubscribes() {
 	.unwrap();
 	let (id, _) = read(&mut stream).await;
 	assert_eq!(id, ietf::Subscribe::ID);
+}
+
+/// Resuming a held track sends a range, so once the peer refused one on any track, a reader
+/// takes a new SUBSCRIBE instead: after the held subscription is cancelled, since draft-18
+/// allows one per track.
+#[kio::test]
+async fn a_peer_refusing_range_updates_is_not_resumed() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let mut h = harness(version);
+		let _listing = h.establish().await;
+		let mut video = h.publish("video", 1).await;
+		h.subscriber.state.lock().refuses_ranges = true;
+
+		let (_track, reader, _serving) = h.read_track("video").await;
+		assert!(
+			!matches!(video.reader.varint_maybe().await, Ok(Some(_))),
+			"{version}: the held subscription is cancelled, not resumed"
+		);
+		let accept = async {
+			loop {
+				let mut peer = crate::driver::Transport::new(h.peer.clone());
+				let mut stream = Stream::accept(&mut peer, version).await.unwrap();
+				if read(&mut stream).await.0 == ietf::Subscribe::ID {
+					return stream;
+				}
+			}
+		};
+		let mut stream = kio::clock::timeout(TIMEOUT, accept).await.expect("no SUBSCRIBE");
+		let ok = ietf::SubscribeOk {
+			track_alias: 7,
+			largest: None,
+			properties: Default::default(),
+		};
+		write(&mut stream, ietf::SubscribeOk::ID, &ok).await;
+		kio::clock::timeout(TIMEOUT, reader)
+			.await
+			.expect("never accepted")
+			.unwrap();
+	}
 }
 
 /// A paused track's upstream failing aborts the copy a reader left lingering, rather

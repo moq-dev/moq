@@ -25,6 +25,7 @@ impl Logs {
 			.with(
 				tracing_subscriber::filter::Targets::new()
 					.with_target("moq_relay::connection", tracing::Level::INFO)
+					.with_target("moq_relay::auth", tracing::Level::WARN)
 					.with_target("moq_relay::cluster", tracing::Level::INFO)
 					.with_target("moq_relay::nodes", tracing::Level::INFO)
 					.with_target("moq_relay::relay", tracing::Level::WARN),

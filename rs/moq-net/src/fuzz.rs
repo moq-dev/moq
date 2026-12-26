@@ -11,6 +11,11 @@
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
 
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+
 macro_rules! lite_message {
 	($kind:expr, $version:expr, $visit:ident) => {
 		match $kind {
@@ -108,7 +113,7 @@ pub use crate::lite::{ClaimBench, ClaimShape, GrantBench, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 #[cfg(feature = "_fuzz")]
-pub use crate::model::SkipSwitch;
+pub use crate::model::{HeadSwitch, SkipSwitch};
 
 use bytes::Bytes;
 
@@ -116,6 +121,7 @@ use crate::{
 	Hops, Path, broadcast, cache, coding,
 	coding::{Decode, Decoder, Encode, Encoder, Form, varint},
 	frame, group, ietf, lite,
+	model::track::MissRuns,
 	path::Relative,
 	track,
 };
@@ -378,6 +384,45 @@ impl RankedDrain {
 	}
 }
 
+/// Fetches parked on groups a subscription still feeds, for the track bench.
+pub struct MissProbe(crate::model::track::MissBench);
+
+impl MissProbe {
+	/// `readers` fetches, each awaiting groups that `runs` skipped keys split apart.
+	pub fn skipped(readers: usize, runs: u64) -> Self {
+		Self::new(readers, runs, MissRuns::Skipped)
+	}
+
+	/// [`Self::skipped`], split by keys the feed dropped for itself alone.
+	pub fn dropped(readers: usize, runs: u64) -> Self {
+		Self::new(readers, runs, MissRuns::Dropped)
+	}
+
+	/// [`Self::skipped`], split by keys the feed's ranges leave out.
+	pub fn unfed(readers: usize, runs: u64) -> Self {
+		Self::new(readers, runs, MissRuns::Unfed)
+	}
+
+	fn new(readers: usize, runs: u64, kind: MissRuns) -> Self {
+		Self(crate::model::track::MissBench::new(readers, runs, kind))
+	}
+
+	/// Run every reader's miss probe with nothing changed since its last.
+	pub fn probe(&mut self) {
+		self.0.probe()
+	}
+
+	/// Skip one more awaited group, and have every reader's miss probe take it in.
+	pub fn skip(&mut self) {
+		self.0.skip()
+	}
+
+	/// Restore the runs `new` was given once skips grow them by a sixteenth.
+	pub fn hold(&mut self) {
+		self.0.hold()
+	}
+}
+
 /// A track whose live join judges a run of empty groups, for the track bench.
 pub struct EmptyJoin(crate::model::track::JoinBench);
 
@@ -385,6 +430,11 @@ impl EmptyJoin {
 	/// `empty` empty groups beneath a stamped edge whose span outruns the join's budget.
 	pub fn new(empty: u64) -> Self {
 		Self(crate::model::track::JoinBench::new(empty))
+	}
+
+	/// Read from the first empty group, newest first.
+	pub fn reader(&self) -> track::Subscriber {
+		self.0.reader()
 	}
 
 	/// Place a live join at the oldest group, returning where it starts.
@@ -508,6 +558,7 @@ const IETF_SETUP_KIND: u8 = 26;
 ///
 /// `scratch` holds our own encoding while the second decode borrows it, as the first
 /// borrows `data`.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn roundtrip<'a, T, V>(data: &'a [u8], scratch: &'a mut Vec<u8>, version: V) -> bool
 where
 	T: Decode<'a, V> + Encode<V>,
@@ -543,6 +594,7 @@ where
 /// Assert the invariant every path holds once built: its spelling parses back to it under
 /// the strict constructor, and so does every run of its leading segments, which is what
 /// stats grouping and announce compression derive from it.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn assert_strict(path: &Path) {
 	let reparsed = Path::new(path.as_str()).unwrap_or_else(|err| panic!("{path:?} is refused: {err}"));
 	assert_eq!(reparsed, *path, "{path:?} did not parse back to itself");
@@ -822,7 +874,9 @@ pub fn update_route(dynamic: &crate::origin::Claim, route: crate::origin::RouteI
 
 /// A session's snapshot of its peer's initial announcements, for the synced bench.
 /// Drop it to land the snapshot.
-pub struct Snapshot(#[allow(dead_code, reason = "held for its drop, which lands the snapshot")] crate::model::Snapshot);
+pub struct Snapshot(
+	#[expect(dead_code, reason = "held for its drop, which lands the snapshot")] crate::model::Snapshot,
+);
 
 /// Start a snapshot under `prefix`, as a session requesting announcements there does.
 pub fn snapshot(origin: &crate::origin::Producer, prefix: &str) -> Snapshot {
@@ -944,7 +998,7 @@ pub struct RouteRelay {
 	// Dropped first: a stream disconnects from its node on drop.
 	receive: Vec<crate::route::node::Stream>,
 	answer: Vec<crate::route::node::Stream>,
-	#[allow(dead_code, reason = "held so the streams keep a node to talk to")]
+	#[expect(dead_code, reason = "held so the streams keep a node to talk to")]
 	node: crate::route::Node,
 	identity: crate::Identity,
 	claims: usize,
@@ -1120,7 +1174,7 @@ impl RouteRelay {
 /// A lite-07 route node asking one peer for many prefixes, as a viewer session holding
 /// many announce prefixes does, for the routes bench.
 pub struct RouteFollower {
-	#[allow(dead_code, reason = "held so the stream keeps a node to talk to")]
+	#[expect(dead_code, reason = "held so the stream keeps a node to talk to")]
 	node: crate::route::Node,
 	stream: crate::route::node::Stream,
 	identity: crate::Identity,
@@ -1203,6 +1257,115 @@ impl RouteFollower {
 	}
 }
 
+/// One origin's lite-07 route node answering a stream that asks for many prefixes beneath the
+/// same claims, for the routes bench.
+pub struct RouteAsker {
+	// Dropped first: a stream disconnects from its node on drop.
+	stream: crate::route::node::Stream,
+	/// Another relay, which claims what the node's own first claim does, dearer.
+	far: crate::route::node::Stream,
+	node: crate::route::Node,
+	identities: Vec<crate::Identity>,
+	/// Bumped by each change, so none repeats the last.
+	rev: u64,
+}
+
+impl RouteAsker {
+	/// The far relay's identity, and the least it charges.
+	const FAR: u64 = 9;
+	const DEARER: u64 = 1 << 32;
+
+	/// A node holding `claims` claims of its own at one path, each of its own identity, whose
+	/// stream asks for nothing yet.
+	pub fn new(claims: usize) -> Self {
+		let node = crate::route::Node::new(route_id(1), true, route_clock());
+		let identities: Vec<_> = (0..claims).map(|_| crate::Identity::random()).collect();
+		let far = route_id(Self::FAR);
+		let port = route_port(crate::route::relay::Role::Routing(far));
+		let relay = node.connect(1, port).unwrap();
+		relay.recv(crate::route::node::Msg::Edited).unwrap();
+		let hop = crate::route::relay::Hop { node: far, session: 0 };
+		let offer = crate::route::relay::Offer {
+			path: [hop].into(),
+			draining: false,
+			priority: i8::MAX,
+			cost: 0,
+			marked: false,
+		};
+		let route = crate::route::node::Msg::Route {
+			origin: far,
+			offer: Some(offer),
+		};
+		relay.recv(route).unwrap();
+		let stream = node.connect(2, route_leaf()).unwrap();
+		let mut asker = Self {
+			stream,
+			far: relay,
+			node,
+			identities,
+			rev: 0,
+		};
+		for claim in 0..claims {
+			asker.own(claim);
+		}
+		asker.outbid();
+		asker
+	}
+
+	fn above() -> Path {
+		Path::new("room/live").unwrap()
+	}
+
+	/// The node's own claim `claim` changes.
+	fn own(&mut self, claim: usize) {
+		self.rev += 1;
+		let live = crate::route::relay::Change::Live(route_claim(0, self.rev));
+		let broadcast = (Self::above(), self.identities[claim].clone());
+		self.node.own(Default::default(), broadcast, live);
+	}
+
+	/// The stream asks for `prefixes` prefixes beneath every claim and reads what answers it,
+	/// returning how many messages did.
+	pub fn ask(&mut self, prefixes: usize) -> usize {
+		let add = (0..prefixes).map(|i| Path::new(&format!("room/live/{i}")).unwrap());
+		let edit = crate::route::relay::Edit {
+			remove: Vec::new(),
+			add: add.collect(),
+		};
+		self.stream.recv(crate::route::node::Msg::Ask(edit)).unwrap();
+		self.stream.flush();
+		route_drain([&self.stream])
+	}
+
+	/// The node's first claim changes, returning how many messages tell the stream so.
+	pub fn reclaim(&mut self) -> usize {
+		self.own(0);
+		route_drain([&self.far]);
+		route_drain([&self.stream])
+	}
+
+	/// The far relay's claim of the first broadcast changes, returning how many messages tell the
+	/// stream so.
+	pub fn outbid(&mut self) -> usize {
+		self.rev += 1;
+		let live = crate::route::relay::Change::Live(route_claim(0, Self::DEARER + self.rev));
+		let claims = crate::route::node::Msg::Claims {
+			origin: route_id(Self::FAR),
+			changes: vec![((Self::above(), self.identities[0].clone()), live)],
+			floor: self.rev,
+		};
+		self.far.recv(claims).unwrap();
+		self.far.flush();
+		route_drain([&self.far]);
+		route_drain([&self.stream])
+	}
+
+	/// Close the stream.
+	pub fn leave(self) {
+		drop(self.stream);
+	}
+}
+
 /// What a client session fed into an origin hears it should ask its peer about, for
 /// the interests bench.
 pub struct Interests(crate::model::Interests);
@@ -1220,6 +1383,33 @@ impl Interests {
 			changes += 1;
 		}
 		changes
+	}
+}
+
+/// One session's announcement streams, all watching one prefix, for the feeds bench.
+pub struct Feeds(Vec<crate::origin::Feed>);
+
+/// Open `streams` streams of one session, each watching everything in `origin`.
+pub fn feeds(origin: &crate::origin::Consumer, streams: usize) -> Feeds {
+	let feeds = crate::origin::Feeds::default();
+	let open = |_| {
+		let key = crate::origin::FeedKey {
+			prefix: crate::Path::empty(),
+			exclude: crate::Hop::UNKNOWN,
+			hidden: false,
+		};
+		feeds.open(key, origin)
+	};
+	Feeds((0..streams).map(open).collect())
+}
+
+impl Feeds {
+	/// Have every stream take what it has not heard, returning how many changes that was.
+	pub fn drain(&mut self) -> usize {
+		self.0
+			.iter_mut()
+			.map(|feed| std::iter::from_fn(|| feed.try_next()).count())
+			.sum()
 	}
 }
 
@@ -1261,6 +1451,7 @@ impl ProbeTarget {
 
 /// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
 /// counts the subscription as its own reader, for the bandwidth bench.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn watch(track: &crate::track::Producer, allocator: &crate::bandwidth::Allocator) -> crate::track::Subscriber {
 	let scope = crate::stats::Session::default()
 		.with_audience(allocator.audience())
@@ -1477,6 +1668,7 @@ impl LiteSample {
 				max_delay: Some(std::time::Duration::from_secs(10)),
 				ranges: vec![lite::Range::OPEN],
 				meta: false,
+				continues: None,
 			}
 			.encode(w, version)
 			.unwrap(),
@@ -1663,6 +1855,7 @@ impl Default for Messages {
 					..lite::Range::OPEN
 				}],
 				meta: false,
+				continues: None,
 			},
 			lite_update: lite::SubscribeUpdate {
 				wanted_group: None,
@@ -1842,6 +2035,7 @@ pub fn encode_subscribe(broadcast: &Path, track: &str, ietf: bool, out: &mut Vec
 			ranges: vec![lite::Range::OPEN],
 			order: track::Order::Descending,
 			meta: false,
+			continues: None,
 		}
 		.encode(w, BENCH_LITE)
 		.unwrap(),
@@ -1888,6 +2082,7 @@ pub fn decode_subscribe(data: &[u8], ietf: bool) -> (Path, usize) {
 /// The input is UTF-8, split at the first newline into a target path and a base. The
 /// base doubles as a prefix and as a relative reference, so one input drives prefix
 /// matching, joining, and the [`Path::relative`] / [`Path::resolve`] inverse pair.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn path(data: &[u8]) -> bool {
 	let Ok(text) = std::str::from_utf8(data) else {
 		return false;

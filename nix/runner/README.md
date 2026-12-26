@@ -102,7 +102,7 @@ reads its caches from disk.
 The guest has no swap, so earlyoom kills the largest process once available memory
 drops below 10%, rather than letting a job that fills memory thrash the disk.
 MoQ's main pull requests land through GitHub's merge queue, whose `merge_group`
-builds run on the `public` runners; no CI runs on pull requests, and
+builds run on moq-dev's self-hosted runners; no CI runs on pull requests, and
 Nightly runs on hosted runners.
 
 The hosted workflow uses `just gh runner-vm-ci` to load a temporary AppArmor

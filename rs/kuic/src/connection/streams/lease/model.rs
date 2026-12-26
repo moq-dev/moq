@@ -10,7 +10,7 @@ mod budget;
 use super::*;
 use crate::connection::waits::Counter;
 use crate::{Dir, Side, frame};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Scenario {
@@ -200,7 +200,10 @@ impl<const N: usize> Credit<N> {
 					lease.lent = len.into();
 				} else if len > 0 {
 					lease.len = len.into();
-					lease.chunks.push_back(Bytes::from_static(&[0; 8][..len as usize]));
+					lease
+						.chunks
+						.queue
+						.push_back(Bytes::from_static(&[0; 8][..len as usize]));
 				}
 				lease.end = (g.filled == c.len).then_some(End::Fin);
 				lease.want = g.want.then_some(1);
@@ -305,7 +308,7 @@ impl<const N: usize> Credit<N> {
 						fin: g.arrived + 1 == c.len,
 						data: Bytes::from_static(&[0]),
 					},
-					1,
+					&mut pending,
 				)
 				.unwrap();
 			}
@@ -397,7 +400,10 @@ impl<const N: usize> Credit<N> {
 					id,
 					tag: stream.state.tag,
 					len,
-					chunks: VecDeque::from([Bytes::from_static(&[0; 8][..len])]),
+					chunks: Chunks {
+						queue: VecDeque::from([Bytes::from_static(&[0; 8][..len])]),
+						spent: 0,
+					},
 					fin: g.filled == c.len,
 					window: None,
 				};
@@ -607,12 +613,12 @@ fn check<const N: usize>(c: Scenario) {
 	// before any byte arrives, independently on every stream.
 	let init = initial::<N>(c);
 	assert!(
-		kla::checker(init)
+		klaw::checker(init)
 			.find(|s, _| s.groups.iter().all(|g| g.task == Task::Out))
 			.unwrap()
 			.is_some()
 	);
-	let check = kla::checker(init);
+	let check = klaw::checker(init);
 	let stats = if c.reopen {
 		// A reader can alternate pass-over and renewed interest forever.
 		check.check()
@@ -654,7 +660,7 @@ fn mixed_guards() {
 		|s: &Credit<2>| s.groups.iter().any(|g| g.taken == 1 && g.held > 0),
 		|s: &Credit<2>| s.debt == Some(0) && s.limit > 2,
 	] {
-		assert!(kla::checker(init).find(|s, _| witness(s)).unwrap().is_some());
+		assert!(klaw::checker(init).find(|s, _| witness(s)).unwrap().is_some());
 	}
 }
 
@@ -664,7 +670,7 @@ fn owed() {
 	check::<2>(BASE);
 	// What was granted drains into the tail until nothing is left in kuic.
 	assert!(
-		kla::checker(initial::<2>(BASE))
+		klaw::checker(initial::<2>(BASE))
 			.find(|s, _| s
 				.groups
 				.iter()
@@ -682,7 +688,7 @@ fn parked() {
 	let c = Scenario { tail: 2, ..BASE };
 	check::<2>(c);
 	assert!(
-		kla::checker(initial::<2>(c))
+		klaw::checker(initial::<2>(c))
 			.find(|s, _| s
 				.groups
 				.iter()
@@ -702,7 +708,7 @@ fn reopen() {
 	check::<2>(c);
 	// Then parked streams can fill the window between them, and one gives way.
 	assert!(
-		kla::checker(initial::<2>(c))
+		klaw::checker(initial::<2>(c))
 			.find(|s, _| s
 				.groups
 				.iter()
@@ -739,7 +745,7 @@ fn segments() {
 	};
 	check::<2>(c);
 	assert!(
-		kla::checker(initial::<2>(Scenario { reopen: true, ..c }))
+		klaw::checker(initial::<2>(Scenario { reopen: true, ..c }))
 			.find(|s, _| s
 				.groups
 				.iter()

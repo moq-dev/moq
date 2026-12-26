@@ -34,7 +34,7 @@ impl Stream<'_> {
 		let hash_map::Entry::Occupied(mut entry) = self.state.recv.entry(self.id) else {
 			return Err(Error::Closed);
 		};
-		let stream = get_or_insert_recv(entry.get_mut(), self.state.initial_stream_receive_window);
+		let stream = get_or_insert_recv(entry.get_mut(), &self.state.initial_window, self.id);
 
 		// An eviction already discarded the buffer, leaving the peer and the bytes the reader
 		// took to this stop. Send STOP_SENDING if the final size is still unknown or if gaps
@@ -49,8 +49,11 @@ impl Stream<'_> {
 				(false, read_credits, stop_sending)
 			}
 		};
+		self.pending.drop_max_stream_data(self.id);
 		let mut lease = std::mem::take(&mut stream.lease);
-		if stop_sending {
+		// A quiesce may have asked already, and the peer stops for the first it hears.
+		if stop_sending && stream.asked == Asked::No {
+			stream.asked = Asked::Owed;
 			self.pending.stop_sending.push(frame::StopSending {
 				id: self.id,
 				error_code,
@@ -58,8 +61,8 @@ impl Stream<'_> {
 		}
 
 		// We need to keep stopped streams around until they're finished or reset so we can update
-		// connection-level flow control to account for discarded data. Otherwise, we can discard
-		// state immediately.
+		// connection-level flow control to account for discarded data, and until the peer
+		// acknowledges their STOP_SENDING.
 		if !stream.final_offset_unknown() {
 			let recv = entry.remove().expect("must have recv when stopping");
 			// The lease was taken out above, so this returns no credit.
@@ -139,8 +142,20 @@ pub(super) struct Recv {
 	/// connection's stream receive window, zero while it is paused; see
 	/// [`Stream::set_window`](super::lease).
 	window: Option<u64>,
-	/// Whether a quiesce asked the peer to stop, which leaves the reader reading
-	pub(super) quiesced: bool,
+	/// Whether STOP_SENDING went to the peer, from a stop or from a quiesce, which leaves the
+	/// reader reading
+	pub(super) asked: Asked,
+}
+
+/// Where a receive stream's one STOP_SENDING stands
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Asked {
+	#[default]
+	No,
+	/// Queued or in flight, in exactly one place, which holds the stream's state and so its slot
+	Owed,
+	/// Acknowledged
+	Acked,
 }
 
 /// Whether the application still reads a receive stream
@@ -175,7 +190,7 @@ impl Recv {
 			reader: Reader::Reading,
 			lease: Leased::default(),
 			window: None,
-			quiesced: false,
+			asked: Asked::No,
 		})
 	}
 
@@ -185,7 +200,6 @@ impl Recv {
 	pub(super) fn ingest(
 		&mut self,
 		mut frame: frame::Stream,
-		payload_len: usize,
 		received: u64,
 		max_data: u64,
 	) -> Result<(u64, bool), TransportError> {
@@ -225,7 +239,7 @@ impl Recv {
 		// Don't bother storing data or releasing stream-level flow control credit if the stream's
 		// already stopped
 		if self.reader == Reader::Reading && !frame.data.is_empty() {
-			self.assembler.insert(frame.offset, frame.data, payload_len);
+			self.assembler.insert(frame.offset, &frame.data);
 		}
 
 		Ok((new_bytes, frame.fin && self.reader != Reader::Reading))
@@ -298,7 +312,10 @@ impl Recv {
 		let short = self.sent_max_stream_data < limit(taken + wanted);
 		// At least a byte, so a tiny window never resends an unchanged limit.
 		let threshold = (stream_receive_window / 8).max(1);
-		let transmit = self.can_send_flow_control() && (diff >= threshold || short);
+		// A stream that started with less than its window keeps to that while its reader only
+		// looked at a header, and has yet to say what window it wants.
+		let begun = || self.window.is_some() || taken >= self.sent_max_stream_data / 8;
+		let transmit = self.can_send_flow_control() && (diff >= threshold && begun() || short);
 		(max_stream_data, transmit)
 	}
 
@@ -571,7 +588,6 @@ mod tests {
 					fin: false,
 					data: Bytes::from_static(&[0; INITIAL_BYTES as usize]),
 				},
-				123,
 				data_recvd,
 				data_recvd + 1024,
 			)
@@ -604,7 +620,6 @@ mod tests {
 					fin: false,
 					data: Bytes::from_static(&[0; 1]),
 				},
-				123,
 				data_recvd,
 				data_recvd + 1024,
 			)
@@ -629,7 +644,6 @@ mod tests {
 					fin: false,
 					data: Bytes::from_static(&[0; INITIAL_OFFSET as usize]),
 				},
-				123,
 				data_recvd,
 				data_recvd + 1024,
 			)

@@ -1,4 +1,4 @@
-import { type Caption, COLUMNS, type Color, ROWS } from "./cea608/index.ts";
+import { type Caption, COLUMNS, type Color, ROWS } from "./cea608/decoder.ts";
 
 // The CEA-608 palette, as CSS colors.
 const CSS: Record<Color, string> = {

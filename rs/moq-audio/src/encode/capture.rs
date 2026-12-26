@@ -359,7 +359,7 @@ impl Publication {
 }
 
 /// Publishing a consumer can be spawned independently of the device's platform affinity.
-#[allow(dead_code, reason = "a compile-time `Send` assertion, never called")]
+#[expect(dead_code, reason = "a compile-time `Send` assertion, never called")]
 fn assert_driver_send(driver: Driver) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&driver.run());
@@ -770,7 +770,7 @@ mod tests {
 	async fn subscribe(broadcast: &moq_net::broadcast::Consumer, max: Duration) -> Track<Wire> {
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(max),
+				min: None,
 				max: Some(max),
 			},
 		)]);

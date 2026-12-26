@@ -9,12 +9,15 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
+usage-rs = { workspace = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../workspace-hack" }
+
+[lints]
+workspace = true

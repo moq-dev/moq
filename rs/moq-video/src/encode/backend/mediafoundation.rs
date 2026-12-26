@@ -26,6 +26,7 @@
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::ptr;
 
 use bytes::Bytes;
@@ -36,7 +37,7 @@ use windows::Win32::Media::MediaFoundation::{
 	CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
 	CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
 	CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager,
-	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
 	METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
 	MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE,
 	MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
@@ -57,7 +58,8 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantCl
 use windows::core::{GUID, Interface};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::sps_color::SpsColor;
+use super::{Backend, Encoded, keyframe_unit};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
 use crate::mf::{ComGuard, Locked, allocated_string, create_attributes, memory_buffer, mf_err, pack_2x32};
@@ -83,7 +85,8 @@ const MIN_QP: u8 = 24;
 const BUFFER_FRAMES: u32 = 3;
 
 pub(crate) struct MediaFoundation {
-	transform: IMFTransform,
+	/// Declared before `_com`, which ends Media Foundation, so it shuts down first.
+	transform: Activated,
 	events: IMFMediaEventGenerator,
 	codec_api: ICodecAPI,
 	/// The MFT's friendly name, which says whose silicon encodes on a host
@@ -98,9 +101,11 @@ pub(crate) struct MediaFoundation {
 	rate: Rate,
 	/// Keyframe interval in frames.
 	gop: u32,
-	/// The color space of the input frames, stamped onto both media types so the
-	/// encoder writes it into the bitstream's VUI.
+	/// The color space of the input frames, stamped onto both media types to
+	/// request it in the bitstream's VUI. See [`Self::set_color`].
 	color: Color,
+	/// Fills in the color an H.264 MFT leaves out of its SPS; `None` for H.265.
+	sps_color: Option<SpsColor>,
 	phase: Phase,
 	sample_index: i64,
 	/// Frames handed to the MFT that haven't come back out, oldest first: the
@@ -163,7 +168,7 @@ impl MediaFoundation {
 				"no codec property governs the MFT's frame skipping",
 			));
 		}
-		let format = OutputFormat::for_codec(config.codec);
+		let format = OutputFormat::for_codec(config.codec)?;
 		let com = ComGuard::new()?;
 		let (transform, mft) = enumerate_encoder(format.subtype, config.adapter_luid)?;
 
@@ -183,6 +188,7 @@ impl MediaFoundation {
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
 		let rate = Rate::probe(&codec_api, config.qp)?;
 
+		let color = config.resolved_color();
 		let encoder = Self {
 			transform,
 			events,
@@ -195,7 +201,8 @@ impl MediaFoundation {
 			bitrate: clamp_u32(config.resolved_bitrate().as_bps()),
 			rate,
 			gop: config.keyframe_interval(),
-			color: config.resolved_color(),
+			color,
+			sps_color: (config.codec == Codec::H264).then(|| SpsColor::new(color)),
 			phase: Phase::Unstarted,
 			sample_index: 0,
 			pending: VecDeque::new(),
@@ -388,8 +395,10 @@ impl MediaFoundation {
 
 	/// Stamp the color space onto a media type. Media Foundation takes these as a
 	/// request rather than a guarantee, so a driver may still emit an untagged
-	/// stream; the conversion picks the matrix an untagged stream implies, which
-	/// is what keeps that case correct.
+	/// stream, as Intel's Quick Sync H.264 does. For H.264, [`SpsColor`] then
+	/// fills in the VUI whenever the SPS parses. An untagged H.265 stream plays
+	/// right only when the space is the one the picture size implies
+	/// ([`Color::infer`]).
 	fn set_color(&self, media: &IMFMediaType) -> Result<(), Error> {
 		let primaries = match self.color.primaries {
 			Primaries::Smpte170m => MFVideoPrimaries_SMPTE170M,
@@ -430,7 +439,7 @@ impl MediaFoundation {
 	}
 
 	fn set_output_type(&self) -> Result<(), Error> {
-		let format = OutputFormat::for_codec(self.codec);
+		let format = OutputFormat::for_codec(self.codec)?;
 		let media = unsafe { MFCreateMediaType().map_err(|e| mf_err("create output type", e))? };
 		unsafe {
 			media
@@ -512,7 +521,7 @@ impl MediaFoundation {
 				buffer
 			},
 			Surface::I420(_) => self.upload_nv12(frame)?,
-			#[allow(
+			#[expect(
 				unreachable_patterns,
 				reason = "the other surfaces exist only on some platforms and features"
 			)]
@@ -699,10 +708,13 @@ impl MediaFoundation {
 
 		let Some(sample) = sample else { return Ok(None) };
 		let sample_time = unsafe { sample.GetSampleTime() }.ok();
-		let payload = sample_to_bytes(&sample)?;
+		let mut payload = sample_to_bytes(&sample)?;
+		if let Some(sps_color) = &mut self.sps_color {
+			payload = sps_color.declare(payload, &self.mft);
+		}
 		// Read from the bitstream rather than `MFSampleExtension_CleanPoint`, which a
 		// hardware MFT is not required to set.
-		let keyframe = keyframe_annexb(self.codec, &payload);
+		let keyframe = keyframe_unit(self.codec, &payload);
 		Ok(Some(Encoded::new(self.take_timestamp(sample_time), payload, keyframe)))
 	}
 
@@ -1080,9 +1092,32 @@ fn buffer_bytes(bitrate: u32, framerate: crate::FrameRate) -> u32 {
 	bytes.clamp(1, u64::from(u32::MAX)) as u32
 }
 
+/// An MFT this process activated, which Media Foundation makes the caller shut
+/// down before releasing it: that stops an asynchronous MFT's event queue. Drop
+/// it before the [`ComGuard`] it was activated under, on the same thread.
+struct Activated(IMFTransform);
+
+impl Deref for Activated {
+	type Target = IMFTransform;
+
+	fn deref(&self) -> &IMFTransform {
+		&self.0
+	}
+}
+
+impl Drop for Activated {
+	fn drop(&mut self) {
+		// SAFETY: the MFT is live, and its `ComGuard` outlives this guard.
+		let shutdown = self.0.cast::<IMFShutdown>().and_then(|mft| unsafe { mft.Shutdown() });
+		if let Err(error) = shutdown {
+			tracing::warn!(%error, "failed to shut down the encoder MFT");
+		}
+	}
+}
+
 /// Pick a hardware encoder MFT (NV12 in, `subtype` out) on the export adapter, if
 /// any, returning it with its friendly name.
-fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<(IMFTransform, String), Error> {
+fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<(Activated, String), Error> {
 	let input = MFT_REGISTER_TYPE_INFO {
 		guidMajorType: MFMediaType_Video,
 		guidSubtype: MFVideoFormat_NV12,
@@ -1135,7 +1170,9 @@ fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<(IMFTra
 			// SAFETY: the activation object is live and COM is initialized at open.
 			let name = unsafe { allocated_string(&activate, &MFT_FRIENDLY_NAME_Attribute) }
 				.unwrap_or_else(|_| "unnamed MFT".into());
-			transform = Some((unsafe { activate.ActivateObject::<IMFTransform>() }, name));
+			// SAFETY: as above. The guard takes the only reference to the new MFT.
+			let activated = unsafe { activate.ActivateObject::<IMFTransform>() }.map(Activated);
+			transform = Some((activated, name));
 		}
 	}
 	// SAFETY: all COM references have been released from this task-allocated array.
@@ -1159,8 +1196,8 @@ struct OutputFormat {
 }
 
 impl OutputFormat {
-	fn for_codec(codec: Codec) -> Self {
-		match codec {
+	fn for_codec(codec: Codec) -> Result<Self, Error> {
+		Ok(match codec {
 			Codec::H264 => Self {
 				subtype: MFVideoFormat_H264,
 				profile: eAVEncH264VProfile_High.0 as u32,
@@ -1171,7 +1208,8 @@ impl OutputFormat {
 				profile: eAVEncH265VProfile_Main_420_8.0 as u32,
 				label: "H.265",
 			},
-		}
+			Codec::Av1 => return Err(super::refuse_codec(NAME, codec)),
+		})
 	}
 }
 

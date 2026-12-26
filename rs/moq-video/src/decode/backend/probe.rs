@@ -21,7 +21,8 @@ use crate::{Error, Frame, I420, Size, Surface};
 
 pub(crate) const NAME: &str = "probe";
 
-/// A test decoder that holds one picture until the next call or a flush.
+/// A test decoder that holds one picture until the next call or a flush. It fails
+/// [`CORRUPT`], which still readies that picture.
 pub(crate) const BUFFERED_NAME: &str = "probe-buffered";
 
 /// A test decoder that holds one picture like [`BUFFERED_NAME`], whose flush
@@ -40,7 +41,7 @@ pub(crate) const HOLDING_NAME: &str = "probe-holding";
 /// It refuses [`CORRUPT`].
 pub(crate) const IMMEDIATE_NAME: &str = "probe-immediate";
 
-/// An access unit the immediate probe fails to decode.
+/// An access unit the immediate and buffered probes fail to decode.
 pub(crate) const CORRUPT: &[u8] = b"corrupt";
 
 /// A test decoder whose flush waits until the test releases it.
@@ -370,7 +371,11 @@ impl Backend for BlockingFlush {
 }
 
 impl Backend for Buffered {
-	fn decode(&mut self, _access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+		if access_unit == CORRUPT {
+			self.ready.extend(self.held.take());
+			return Err(Error::Codec("probe: corrupt access unit".into()));
+		}
 		// A contrasting second row makes field interpolation observable
 		// even for streams the software decoder cannot decode.
 		let mut pixels = vec![0x80; I420::len(SIZE)?];

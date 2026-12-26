@@ -1,15 +1,16 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
+import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
+import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
 import { mediaOrder, nextMedia, resolving, subscribeDvr, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import * as Cea608 from "./cea608/index.ts";
-import * as Grid from "./grid.ts";
-import { renderable, type Source } from "./source.ts";
-import { DEFAULT_DELAY_MS, TranscriptOverlay } from "./transcript.ts";
+import type * as Cea608 from "./cea608/index.ts";
+import { rendition } from "./cea608/model.ts";
+import { DEFAULT_DELAY_MS, renderable, type Source } from "./source.ts";
+import type { TranscriptOverlay } from "./transcript.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -48,23 +49,18 @@ export type CueStore = {
 };
 
 /**
- * Neutralize a cue payload before the renderer splices it into `innerHTML`.
+ * Neutralize a plain-text `utf8` cue before the renderer splices it into `innerHTML`.
  *
  * [media-captions](https://github.com/vidstack/captions) decodes a fixed set of HTML entities in
  * cue text *after* tokenizing it, then concatenates the result into an HTML string and assigns that
  * to `innerHTML`. So `&amp;lt;img src=x onerror=…&amp;gt;` never presents a literal `<` for the
  * tokenizer to intercept, gets decoded once it is too late, and becomes a live element whose
- * `onerror` runs script in the page's origin. Its tag allowlist does not help, and
- * `pointer-events: none` does not stop a load handler. Annotation values (`<v Name>`) are also
- * interpolated into attributes without quote escaping.
+ * `onerror` runs script in the page's origin.
  *
  * Escaping one level deeper than usual means that single decode pass lands on the ordinary escape,
  * so the text renders exactly as the publisher wrote it and no markup survives. `&amp;` becomes
  * `&amp;amp;amp;`, decodes to `&amp;amp;`, and displays as `&amp;`. Since no raw `<` is left, no tags
- * are built and the attribute hole closes with it.
- *
- * VTT styling tags are lost, which is the same trade the publish side already makes when it escapes
- * outgoing cues. Rendering an allowlist of WebVTT elements as real DOM nodes is the upgrade path.
+ * are built. `utf8` has no markup, so a literal `<b>` is text; WebVTT cues go through `parseVtt`.
  *
  * @internal
  */
@@ -273,7 +269,7 @@ export class Renderer {
 			if (!config || !renderable(config)) return undefined;
 			const { broadcast, track, format, container } = config;
 			// A `cea608` track decodes the channel it names, which a catalog update may change.
-			const channel = format === "cea608" ? Cea608.rendition(config) : undefined;
+			const channel = format === "cea608" ? rendition(config) : undefined;
 			return { broadcast, track, format, container, channel };
 		});
 		this.#signals.run(this.#run.bind(this));
@@ -289,7 +285,7 @@ export class Renderer {
 		]);
 		if (!values) return;
 		const [_enabled, container, track, config, broadcast] = values;
-		if (resolving(effect, this.sync, broadcast, this.source.origin)) return;
+		if (resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) return;
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source broadcast.
 		const active = broadcast.relativeBroadcast(effect, config.broadcast);
@@ -298,8 +294,7 @@ export class Renderer {
 		// A new track gets its own chance to complain about its clock.
 		this.#skewWarned = false;
 
-		// Pick the frame container. Text uses `legacy`, `loc`, `raw`, or `cts`; anything else
-		// (e.g. `cmaf`) would misread the cue payload, so skip it rather than render garbage.
+		// Pick the frame container.
 		let format: Container.Format;
 		if (config.container.kind === "legacy") {
 			format = new Container.Legacy.Format("data");
@@ -310,7 +305,7 @@ export class Renderer {
 		} else if (config.container.kind === "cts") {
 			format = new Container.Cts.Format("data");
 		} else {
-			console.warn(`captions: unsupported container "${config.container.kind}" for track ${track}`);
+			// `renderable` refused it: reading another container as one of these renders garbage.
 			return;
 		}
 
@@ -318,25 +313,36 @@ export class Renderer {
 		// A seek reads the captions again from its origin.
 		if (dvr) effect.get(this.sync.origin);
 		const props = { broadcast: active, track: Catalog.track(config, track), priority: Catalog.PRIORITY.text };
-		// Recognition can trail live audio. Widen only the subscription's tolerance, keeping the
-		// live join and shared playout clock at the media delay.
+		// Recognition can trail live audio. Widen only how late a cue may be, keeping where the
+		// captions start and the shared playout clock at the media delay.
 		const delay = new Derived([this.sync.out.maxDelay, this.source.out.config], (min, current) => {
 			if (dvr || current?.format !== "transcript") return { min, max: min };
 			return { min, max: min.max(Duration.millis(current.delay ?? DEFAULT_DELAY_MS)) };
 		});
 		const order = new Derived([this.sync.out.buffered], mediaOrder);
+		// A late transcript is within its tolerance as the captions join too.
+		const reach = new Derived([delay], ({ max }) => ({ min: max, max }));
+		const place = new Signal<Container.Place | undefined>(undefined);
+		const consume = (sub: Moq.Track.Subscriber, refill: Container.ConsumerProps["refill"]) => {
+			const consumer = new Container.Consumer(sub, { format, delay, refill });
+			effect.cleanup(() => consumer.close());
+			effect.run((inner) => place.set(inner.get(consumer.place)));
+			return consumer;
+		};
 		const subscribe = async () => {
 			if (dvr) return subscribeDvr(effect, this.sync, props);
-			return { sub: subscribeMedia(effect, { ...props, delay, order }), refill: undefined };
+			return { sub: subscribeMedia(effect, { ...props, place, delay: reach, order }), refill: undefined };
 		};
 
 		if (config.format === "cea608") {
 			effect.spawn(async () => {
+				// Each format's decoder and renderer load only once a track selects it.
+				const { Feed, Grid } = await import("./cea608/index.ts");
+				if (effect.abort.aborted) return;
 				const { sub, refill } = await subscribe();
 				if (!sub || effect.abort.aborted) return;
-				const consumer = new Container.Consumer(sub, { format, delay, refill });
-				effect.cleanup(() => consumer.close());
-				this.#runCea608(effect, container, config.channel, consumer);
+				const consumer = consume(sub, refill);
+				this.#runCea608(effect, container, new Feed(config.channel), Grid, consumer);
 			});
 			return;
 		}
@@ -360,6 +366,8 @@ export class Renderer {
 			if (config.format === "transcript") {
 				overlay.style.cssText +=
 					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
+				const { TranscriptOverlay } = await import("./transcript.ts");
+				if (abort.aborted) return;
 				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
 			} else {
 				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
@@ -401,7 +409,7 @@ export class Renderer {
 				let opened = false;
 				for (;;) {
 					const group = await sub.recvGroup().catch((err) => {
-						if (!(err instanceof NetError.Stream)) throw err;
+						if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
 						console.debug("captions subscription ended", err);
 						return undefined;
 					});
@@ -417,7 +425,7 @@ export class Renderer {
 							for (;;) {
 								// A stream error is the group ending, as routine as a clean end.
 								const frame = await group.readFrame().catch((err) => {
-									if (!(err instanceof NetError.Stream)) throw err;
+									if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
 									return undefined;
 								});
 								if (!frame) break;
@@ -468,14 +476,13 @@ export class Renderer {
 	#runCea608(
 		effect: Effect,
 		container: HTMLElement,
-		channel: Cea608.Channel | undefined,
+		feed: Cea608.Feed,
+		Grid: typeof Cea608.Grid,
 		consumer: Container.Consumer,
 	): void {
 		const grid = Grid.create();
 		container.appendChild(grid);
 		effect.cleanup(() => grid.remove());
-
-		const feed = new Cea608.Feed(channel);
 
 		let shown: Cea608.Caption | undefined;
 		const tick = () => {
@@ -528,7 +535,7 @@ export class Renderer {
 	// Parse one cue payload into the cue/region store. The frame timestamp is the authoritative cue
 	// start on the media clock; a VTT payload also carries its own absolute timing.
 	async #ingest(format: string, sample: Container.Frame, store: CueStore): Promise<void> {
-		const { VTTCue, parseText } = await import("./captions.ts");
+		const { VTTCue, parseVtt } = await import("./captions.ts");
 		const text = new TextDecoder().decode(sample.payload);
 		const start = sample.timestamp.asSecs();
 
@@ -549,9 +556,9 @@ export class Renderer {
 		if (text.length === 0) return;
 
 		// vtt: a self-contained WEBVTT segment. `strict: false` (the default) tolerates a missing header.
-		let parsed: Awaited<ReturnType<typeof parseText>>;
+		let cues: VTTCue[];
 		try {
-			parsed = await parseText(text, { type: "vtt" });
+			cues = await parseVtt(text);
 		} catch (err) {
 			console.warn("captions: failed to parse VTT cue", err);
 			return;
@@ -560,7 +567,7 @@ export class Renderer {
 		// The spec requires the payload's timing to be absolute on the same clock as the frame
 		// timestamp. A publisher emitting segment-relative times (the usual WebVTT-in-fMP4 habit)
 		// would otherwise place every cue silently wrong, so say so once rather than never.
-		const first = parsed.cues.at(0);
+		const first = cues.at(0);
 		if (!this.#skewWarned && first && Math.abs(first.startTime - start) > SKEW_TOLERANCE.asSecs()) {
 			this.#skewWarned = true;
 			console.warn(
@@ -569,9 +576,7 @@ export class Renderer {
 			);
 		}
 
-		// The payload is untrusted, and the renderer builds HTML out of this text.
-		for (const cue of parsed.cues) cue.text = sanitizeCue(cue.text);
-		insertCues(store, parsed.cues);
+		insertCues(store, cues);
 	}
 
 	/** Stop and release everything this holds. */

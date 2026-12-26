@@ -43,7 +43,7 @@ fn at(key: u64) -> Timestamp {
 }
 
 /// What a publisher does: before any reader looks, then once the readers parked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
 	/// Create a group through the publisher's held `Requests` handle, below the head or not.
 	Create(u64),
@@ -63,6 +63,8 @@ enum Step {
 	Ignore,
 	/// Keep a `Requests` handle that creates every fill's groups.
 	Serve,
+	/// Have a reader ask for these keys alone and learn that they are not found.
+	Ask(u64, u64),
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
 	/// Have the publisher's pool pay what pressure owes now, as a resize to its own capacity
@@ -133,13 +135,27 @@ impl Publisher {
 			match step {
 				// A pool polled on schedule keeps an idle group up to twice its window.
 				Step::Expire => kio::clock::sleep(2 * EXPIRY + SETTLE).await,
+				Step::Ask(start, end) => self.ask(*start, *end).await,
 				step => self.apply(*step).unwrap_or_else(|err| panic!("{step:?}: {err}")),
 			}
 		}
 	}
 
-	/// Take one step, or the error the publisher refused it with. [`Step::Expire`] waits
-	/// nothing out here.
+	async fn ask(&self, start: u64, end: u64) {
+		let subscription = Subscription::default()
+			.with_ranges([keys(start..end)])
+			.with_max(Duration::from_secs(3600))
+			.ordered(Order::Ascending);
+		let mut reader = (self.producer.as_ref().expect("an open producer"))
+			.subscribe(subscription)
+			.ordered();
+		let item = kio::clock::timeout(TIMEOUT, reader.next_item()).await;
+		let item = item.expect("the fill is answered").unwrap().expect("a gap");
+		assert_eq!(describe(&item), format!("gap {start}..{end} not found"));
+	}
+
+	/// Take one step, or the error the publisher refused it with. [`Step::Expire`] and
+	/// [`Step::Ask`] wait nothing out here.
 	fn apply(&mut self, step: Step) -> moq_net::Result<()> {
 		match step {
 			Step::Create(key) => {
@@ -193,7 +209,7 @@ impl Publisher {
 				let pool = &self.producer.as_ref().ok_or(moq_net::Error::Closed)?.broadcast().pool;
 				pool.resize(pool.capacity());
 			}
-			Step::Expire => {}
+			Step::Expire | Step::Ask(..) => {}
 		}
 		Ok(())
 	}
@@ -357,10 +373,11 @@ async fn read(
 		kio::clock::sleep(SETTLE).await;
 	}
 	source.run(case.after).await;
-	let (ordered_done, arrival_done) = futures::join!(
+	let (ordered_done, arrival_done) = futures_util::future::join(
 		kio::clock::timeout(TIMEOUT, async { ordered_task.await.unwrap() }),
 		kio::clock::timeout(TIMEOUT, async { arrival_task.await.unwrap() }),
-	);
+	)
+	.await;
 	let mut ordered = items.lock().unwrap().clone();
 	let mut arrived = arrivals.lock().unwrap().clone();
 	if ordered_done.is_err() {
@@ -856,9 +873,10 @@ async fn a_time_start_between_appended_groups() {
 	.await;
 }
 
-/// A pool that holds only the newest two of these groups.
+/// A pool that holds only the newest two of these groups, with room to spare so a small change
+/// to what the cache bills for each still leaves two.
 fn two() -> cache::Pool {
-	cache::Pool::new(cache::Config::default().with_capacity(5000))
+	cache::Pool::new(cache::Config::default().with_capacity(5400))
 }
 
 /// A time start past a group the publisher's cache evicted, with no fill handler to bring
@@ -1196,13 +1214,45 @@ async fn a_live_join_ignores_fresh_expired_groups() {
 	.await;
 }
 
+/// Separate fill drops the pool forgot stay not found once an append passes them, while the keys
+/// between them, which no reader asked for, are skipped. A track keeps 64 such drops: one more
+/// joins them all into a single span, whose keys are all not found.
+#[kio::test]
+async fn an_append_skips_between_fill_drops_the_pool_forgot() {
+	for (drops, joined) in [(2, false), (64, false), (65, true)] {
+		let mut before = vec![Step::Create(1000), Step::Drop];
+		before.extend((1..=drops).map(|n| Step::Ask(3 * n, 3 * n + 1)));
+		before.extend([Step::Expire, Step::Append(2000)]);
+		let mut early: Vec<_> = match joined {
+			true => vec![format!("gap 3..{} not found", 3 * drops + 1)],
+			false => (1..=drops)
+				.map(|n| format!("gap {}..{} not found", 3 * n, 3 * n + 1))
+				.collect(),
+		};
+		early.extend(["group 1000".to_string(), "group 2000".to_string()]);
+		let early: Vec<_> = early.iter().map(String::as_str).collect();
+		check(Case {
+			name: "separate fill drops",
+			pool: expiring,
+			time: None,
+			until: None,
+			before: &before,
+			after: &[Step::Finish],
+			early: &early,
+			ordered: &[&early[..], &["end"]].concat(),
+			join: None,
+		})
+		.await;
+	}
+}
+
 /// A pool whose groups expire once nobody touched them for [`EXPIRY`].
 fn expiring() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_expiry(EXPIRY))
 }
 
 /// Every publisher history over a few keys, read directly and through relay copies cold,
-/// warmed, and evicting, checked with [`kla`]: each copy reads what the publisher does.
+/// warmed, and evicting, checked with [`klaw`]: each copy reads what the publisher does.
 ///
 /// A history is publisher steps with the readers subscribing somewhere among them. Each is
 /// read from the publisher's own track, then through one hop with an unbounded pool and two
@@ -1210,12 +1260,12 @@ fn expiring() -> cache::Pool {
 /// relay pool with no room for one held group beside the live edges is left out: it gives up
 /// what it cannot hold for a reader rather than fetch it forever (`held.rs`).
 mod parity {
-	use kla::{Disabled, Explore, Machine};
+	use klaw::{Disabled, History};
 
 	use super::*;
 
 	/// What happens next: a publisher step, or the readers subscribing.
-	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 	enum Event {
 		Step(Step),
 		Read,
@@ -1224,7 +1274,7 @@ mod parity {
 	/// The publisher's pool. One evicting under byte pressure is left out: the source has no
 	/// upstream to ask again, so which groups it loses depends on who read what when, which a
 	/// relay changes by design. Expiry evicts only at [`Step::Expire`], whoever reads.
-	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 	enum Source {
 		Unbounded,
 		Expiring,
@@ -1239,31 +1289,18 @@ mod parity {
 		}
 	}
 
-	/// The events a history accepted, up to `depth` of them, from `alphabet`.
-	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-	struct History {
-		events: Vec<Event>,
-		depth: usize,
+	#[derive(Clone, Copy)]
+	struct Copies {
 		source: Source,
 		alphabet: &'static [Step],
 		/// Whether copies are read warmed by a latest-group reader first, or cold.
 		warm: bool,
 	}
 
-	impl History {
-		fn new(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> Self {
-			Self {
-				events: Vec::new(),
-				depth,
-				source,
-				alphabet,
-				warm,
-			}
-		}
-
+	impl Copies {
 		/// The steps before and after the readers subscribe, once they have.
-		fn split(&self) -> Option<(Vec<Step>, Vec<Step>)> {
-			let read = self.events.iter().position(|event| *event == Event::Read)?;
+		fn split(events: &[Event]) -> Option<(Vec<Step>, Vec<Step>)> {
+			let read = events.iter().position(|event| *event == Event::Read)?;
 			let steps = |events: &[Event]| {
 				(events.iter())
 					.filter_map(|event| match event {
@@ -1272,17 +1309,17 @@ mod parity {
 					})
 					.collect()
 			};
-			Some((steps(&self.events[..read]), steps(&self.events[read + 1..])))
+			Some((steps(&events[..read]), steps(&events[read + 1..])))
 		}
 
 		/// Whether the history may have dropped `key` already, by a drop or a fill handler: a group
 		/// created after its drop reaches only the readers the drop has not settled yet, which on
 		/// the publisher's own track may include one a relay's drop already settled, as
 		/// `Requests::drop_groups` documents (moq-dev/moq#10454).
-		fn recreates(&self, key: u64) -> bool {
-			let below = (self.events.iter())
+		fn recreates(events: &[Event], key: u64) -> bool {
+			let below = (events.iter())
 				.any(|event| matches!(event, Event::Step(Step::Append(held) | Step::Create(held)) if *held > key));
-			(self.events.iter()).any(|event| match event {
+			(events.iter()).any(|event| match event {
 				Event::Step(Step::DropGroups(start, end)) => (*start..*end).contains(&key),
 				// A handler drops whatever a fill asks below the newest group.
 				Event::Step(Step::Drop | Step::Refuse | Step::Ignore) => below,
@@ -1291,8 +1328,8 @@ mod parity {
 		}
 
 		/// Whether the publisher accepts every step, applied to a bare track.
-		fn accepted(&self) -> bool {
-			let steps: Vec<Step> = (self.events.iter())
+		fn accepted(events: &[Event]) -> bool {
+			let steps: Vec<Step> = (events.iter())
 				.filter_map(|event| match event {
 					Event::Step(step) => Some(*step),
 					Event::Read => None,
@@ -1316,7 +1353,7 @@ mod parity {
 
 		/// Obligations independent of what any reader observed. Appends and the last writer's
 		/// release skip unproduced keys below the head. A dropping handler answers them as gaps.
-		fn progress(&self, ordered: &[String], arrived: &[String]) -> Result<(), String> {
+		fn progress(&self, events: &[Event], ordered: &[String], arrived: &[String]) -> Result<(), String> {
 			use std::collections::BTreeSet;
 
 			let mut groups = BTreeSet::new();
@@ -1324,7 +1361,7 @@ mod parity {
 			let mut skipped_to = 0;
 			let mut dropping = false;
 			let mut reading = false;
-			for event in &self.events {
+			for event in events {
 				match *event {
 					Event::Read => reading = true,
 					Event::Step(Step::Append(key)) => {
@@ -1350,7 +1387,7 @@ mod parity {
 			}
 
 			// Finish skips the tail between the newest group and any higher drop.
-			let finished = self.events.contains(&Event::Step(Step::Finish));
+			let finished = events.contains(&Event::Step(Step::Finish));
 			let end = if finished {
 				groups.last().copied().unwrap_or(0)
 			} else {
@@ -1358,8 +1395,7 @@ mod parity {
 			};
 			let owed = (skipped_to..end).find(|k| !dropping && !groups.contains(k) && !gaps.contains(k));
 			if finished {
-				let blocked = self
-					.events
+				let blocked = events
 					.iter()
 					.any(|e| matches!(e, Event::Step(Step::Refuse | Step::Ignore)));
 				if !blocked && owed.is_none() && ordered.iter().chain(arrived).any(|item| item == "hang") {
@@ -1391,8 +1427,8 @@ mod parity {
 		}
 
 		/// Every stalled read or divergence from the publisher's own read.
-		fn differing(&self) -> Vec<String> {
-			let Some((before, after)) = self.split() else {
+		fn differing(&self, events: &[Event]) -> Vec<String> {
+			let Some((before, after)) = Self::split(events) else {
 				return Vec::new();
 			};
 			let case = Case {
@@ -1419,7 +1455,7 @@ mod parity {
 				let mut direct = None;
 				for (links, relay) in [(0, unbounded as fn() -> cache::Pool), (1, unbounded), (2, two)] {
 					let observed = read(&case, links, warm, relay).await;
-					if let Err(reason) = self.progress(&observed.1, &observed.2) {
+					if let Err(reason) = self.progress(events, &observed.1, &observed.2) {
 						wrong.push(format!("{links} links, warm {warm}: {reason}: {observed:?}"));
 					}
 					if let Some(source) = &direct {
@@ -1438,70 +1474,46 @@ mod parity {
 		}
 	}
 
-	impl Machine for History {
+	impl History for Copies {
 		type Event = Event;
-		type Output = ();
+		type Observation = Vec<String>;
 
-		fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-			if event == Event::Read && self.events.contains(&Event::Read) {
-				return Err(Disabled);
-			}
-			// Known divergence: a group created after its drop reaches only the readers the drop
-			// has not settled, as documented (moq-dev/moq#10454).
-			if let Event::Step(Step::Append(key) | Step::Create(key)) = event
-				&& self.recreates(key)
-			{
-				return Err(Disabled);
-			}
-			self.events.push(event);
-			if let Event::Step(_) = event
-				&& !self.accepted()
-			{
-				self.events.pop();
-				return Err(Disabled);
-			}
-			Ok(())
-		}
-
-		fn invariant(&self) -> Result<(), &'static str> {
-			match self.differing().is_empty() {
-				true => Ok(()),
-				false => Err("CopiesReadAsTheSource"),
-			}
-		}
-	}
-
-	impl Explore for History {
-		/// Only the depth bound ends a history: every shorter one has an event left to take.
-		fn quiet(&self) -> Result<(), &'static str> {
-			if self.events.len() >= self.depth {
-				Ok(())
-			} else {
-				Err("Deadlock")
-			}
-		}
-
-		fn events(&self, out: &mut Vec<Event>) {
-			if self.events.len() >= self.depth {
-				return;
-			}
+		fn events(&self, _: &[Event], _: &Self::Observation, out: &mut Vec<Event>) {
 			out.push(Event::Read);
 			out.extend(self.alphabet.iter().map(|step| Event::Step(*step)));
+		}
+
+		fn replay(&self, events: &[Event]) -> Result<Self::Observation, Disabled> {
+			if let Some((&event, prior)) = events.split_last() {
+				match event {
+					Event::Read if prior.contains(&Event::Read) => return Err(Disabled),
+					// Exclude the documented divergence for a group created after its drop.
+					Event::Step(Step::Append(key) | Step::Create(key)) if Self::recreates(prior, key) => {
+						return Err(Disabled);
+					}
+					Event::Step(_) if !Self::accepted(events) => return Err(Disabled),
+					_ => {}
+				}
+			}
+			Ok(self.differing(events))
+		}
+
+		fn invariant(&self, wrong: &Self::Observation) -> Result<(), &'static str> {
+			if wrong.is_empty() {
+				Ok(())
+			} else {
+				Err("CopiesReadAsTheSource")
+			}
 		}
 	}
 
 	/// Check every history, printing the shortest one any copy reads differently.
-	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> kla::Stats {
-		match kla::checker(History::new(source, depth, alphabet, warm)).check() {
+	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> klaw::Stats {
+		let model = Copies { source, alphabet, warm };
+		match klaw::history(model, depth).check() {
 			Ok(stats) => stats,
-			Err(kla::Error::Violation(violation)) => {
-				let history = &violation.trace.replay().finish();
-				panic!(
-					"{} after {:?}: {:#?}",
-					violation.rule,
-					history.events,
-					history.differing()
-				);
+			Err(klaw::history::Error::Broken(violation)) => {
+				panic!("{violation}: {:#?}", model.differing(&violation.events));
 			}
 			Err(err) => panic!("{err:?}"),
 		}

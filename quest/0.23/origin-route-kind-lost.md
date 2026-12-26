@@ -20,7 +20,7 @@ Guidance:
 2. **Workspace-wide Rust matcher audit (`rs/`)**:
    - Because `RouteKind` is `#[non_exhaustive]`, the compiler will not catch wildcard arms. Audit every `RouteKind::Offline` match across the entire `rs/` workspace, specifically updating:
      - `rs/moq-stats/src/aggregate.rs` (`apply_announce` departure arm so a `Lost` stats route enters grace/age-out instead of falling through to the no-op catch-all), plus `rs/moq-stats/src/{consume.rs,produce.rs}`.
-     - `rs/moq-relay/src/{cluster.rs,internal.rs}`, `rs/moq-gst/src/source/imp.rs`, and `rs/moq-net/src/` (`auth.rs`, `model/origin.rs`, `model/follow.rs`, `model/announced.rs`, `lite/publisher.rs`, `lite/replay.rs`, `ietf/publisher.rs`).
+     - `rs/moq-relay/src/{cluster.rs,cluster/,internal.rs}`, `rs/moq-gst/src/source/imp.rs`, and `rs/moq-net/src/` (`auth.rs`, `model/origin.rs`, `model/follow.rs`, `model/announced.rs`, `lite/publisher.rs`, `lite/replay.rs`, `ietf/publisher.rs`).
      - Test helpers and benchmarks across `rs/moq-net`, `rs/moq-relay`, `rs/moq-tokio`, and `rs/moq-cli`.
 3. **JS (`js/net`)**:
    - Mirror the variant in the `@internal` `RouteEvent` type in `js/net/src/announced.ts` (`"start" | "update" | "restart" | "end" | "lost" | "offline"`), `js/net/src/lite/routed.ts`, and `js/net/src/origin.ts`.

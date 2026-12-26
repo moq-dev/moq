@@ -168,7 +168,7 @@ async fn embedded_live_prefixes() {
 				grant
 			};
 			let (owner, initial) = moq_auth::lease::Producer::new(grant("a"));
-			let (lease, ()) = futures::future::join(auth.admit(request.clone()), async {
+			let (lease, ()) = futures_util::future::join(auth.admit(request.clone()), async {
 				admissions.next().await.unwrap().grant(initial);
 			})
 			.await;
@@ -748,7 +748,7 @@ async fn runner_backs_off_and_drains_the_connected_peer() {
 	kio::wait(|waiter| session.draining().poll(waiter))
 		.await
 		.expect("shutdown GOAWAY");
-	assert!(futures::poll!(Box::pin(session.closed())).is_pending());
+	assert!(futures_util::poll!(Box::pin(session.closed())).is_pending());
 	drop(accepted);
 	runner.stop(&node).await;
 	session.closed().await;
@@ -765,7 +765,7 @@ async fn runner_replaces_a_draining_peer_before_retiring_it() {
 	old.goaway(moq_net::goaway::Goaway::redirect("https://other.example/".to_string()))
 		.unwrap();
 	let next = runner.next().await;
-	assert!(futures::poll!(Box::pin(old.closed())).is_pending());
+	assert!(futures_util::poll!(Box::pin(old.closed())).is_pending());
 	let replacement = answer(next, &second).await;
 	routed(&second.cluster.origin, "live/switch").await;
 	old.closed().await;
@@ -843,7 +843,7 @@ async fn runner_stops_during_an_overlapping_handshake() {
 	kio::wait(|waiter| old.draining().poll(waiter))
 		.await
 		.expect("predecessor GOAWAY");
-	assert!(futures::poll!(Box::pin(old.closed())).is_pending());
+	assert!(futures_util::poll!(Box::pin(old.closed())).is_pending());
 	drop(accepted);
 	runner.stop(&node).await;
 	old.closed().await;
@@ -860,7 +860,7 @@ async fn runner_yields_to_shutdown_even_without_backoff() {
 		assert!(std::mem::take(&mut first), "retried without yielding");
 		std::future::ready(Err(anyhow::anyhow!("offline")))
 	}));
-	assert!(futures::poll!(&mut run).is_pending());
+	assert!(futures_util::poll!(&mut run).is_pending());
 	node.trigger.start();
 	run.await.unwrap();
 	assert_eq!(node.shutdown.drained().await.forced, 0);
@@ -876,7 +876,7 @@ async fn runner_waits_out_a_young_peer_even_when_goaway_names_a_uri() {
 		.unwrap();
 	// A redial would have completed its initial backoff by now.
 	kio::clock::sleep(moq_net::reconnect::Backoff::default().initial).await;
-	assert!(futures::poll!(Box::pin(runner.next())).is_pending());
+	assert!(futures_util::poll!(Box::pin(runner.next())).is_pending());
 	session.abort(moq_net::Error::Closed);
 	let pending = runner.next().await;
 	runner.stop(&node).await;
@@ -898,7 +898,7 @@ async fn runner_yields_after_an_immediately_closed_session() {
 		assert!(std::mem::take(&mut first), "redialed without yielding");
 		std::future::ready(Ok(session.clone()))
 	}));
-	assert!(futures::poll!(&mut run).is_pending());
+	assert!(futures_util::poll!(&mut run).is_pending());
 	node.trigger.start();
 	run.await.unwrap();
 	assert_eq!(node.shutdown.drained().await.forced, 0);
@@ -926,7 +926,7 @@ async fn viewer(
 	let received = moq_relay::sim::origin();
 	let mut routes = received.consume().with_hidden(true).routes();
 	let client = moq_net::Client::new().with_subscriber(received);
-	let (session, ()) = futures::future::join(crate::memory::connect(client, version, cluster, &auth), async {
+	let (session, ()) = futures_util::future::join(crate::memory::connect(client, version, cluster, &auth), async {
 		admissions.next().await.unwrap().grant(lease);
 	})
 	.await;

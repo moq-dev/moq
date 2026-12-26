@@ -128,7 +128,7 @@ export class PublishNamespace {
  * The publisher sends one when a forwarded route's price or hop chain moves behind the same
  * original publisher.
  */
-export class PublishNamespaceUpdate {
+export class PublishNamespaceUpdate implements Message.Encode {
 	static id = 0x02;
 
 	/** The update's own Request ID; every REQUEST_UPDATE consumes one. */

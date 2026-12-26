@@ -30,15 +30,6 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 /// finished broadcast up for `linger` after EOF.
 fn import(url: &str, fingerprint: &str, linger: &str) -> Child {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
-	for (var, _) in std::env::vars_os() {
-		if var.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(var);
-		}
-	}
 	command
 		.args([
 			"--connect",
@@ -53,7 +44,6 @@ fn import(url: &str, fingerprint: &str, linger: &str) -> Child {
 			"ts",
 		])
 		.stdin(Stdio::piped())
-		.kill_on_drop(true)
 		.spawn()
 		.expect("spawn moq")
 }

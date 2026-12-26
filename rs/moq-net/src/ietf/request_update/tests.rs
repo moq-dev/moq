@@ -20,3 +20,12 @@ fn advertised_only_on_draft_22() {
 		"{version} has no MAX_REQUEST_UPDATES option to advertise"
 	);
 }
+
+#[test]
+fn queue_rejects_the_update_past_its_bound() {
+	let mut renewal = Renewal::default();
+	for update in 0..(MAX_REQUEST_UPDATES - 1) {
+		assert!(renewal.queue(update).is_ok(), "update {update} fits the bound");
+	}
+	assert!(renewal.queue(MAX_REQUEST_UPDATES).is_err());
+}

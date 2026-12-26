@@ -7,15 +7,17 @@ only when something names them:
   as in `#[ignore = "needs Bun; run by just test interop"]`, and CI calls that
   recipe; a test named `benchmark_*` may instead be selected by a `test(...)`
   filter beside its `-p PACKAGE` in a Nightly group (sh/gh/nightly.sh);
-- a Cargo bench target is named in a Nightly group, by `--bench NAME`,
-  `--bench '*'`, or `--benches` on one command with its `-p PACKAGE` or
-  `--manifest-path` (which may start at a `$VARIABLE`);
-- a JS bench script (`js/*/bench/*.ts`) is named by its full path, by the
-  bench that loads it, by a Nightly group, or by a recipe CI calls;
+- a Cargo bench target is in a run sh/gh/benches.py finds for a Nightly group a
+  workflow calls, by `--bench NAME` beside its `-p PACKAGE` or `--manifest-path`,
+  or is one sh/rs/instructions.sh counts, which CI calls as `just rs instructions`;
+- a JS bench script (`js/*/bench/*.ts`) is in such a run, or is named by its
+  full path (as benches.py names those run only by hand), by the bench that
+  loads it, or by a recipe CI calls;
 - a cargo-fuzz target is in a fuzz job's `matrix.target`;
 - a standalone test script (`*.test.py`, `*.test.sh`, `*.browser.ts`, or a
-  `*.test.ts` no package's `bun test` script discovers) is named by some
-  justfile, workflow, or script, by path or by a file name no other test shares.
+  `*.test.ts` no package's `bun test` script discovers) is one
+  sh/gh/tooling-tests.py finds, or is named by some justfile, workflow, or
+  script, by path or by a file name no other test shares.
 
 CI calls a recipe that a workflow step, a workflow matrix's `recipe:`, or a
 Nightly group names as `just MODULE RECIPE` outside a comment or `--no-run`
@@ -42,6 +44,7 @@ from collections import Counter
 from pathlib import Path
 
 import yaml
+from benches import counted
 
 NIGHTLY = "sh/gh/nightly.sh"
 IGNORE = re.compile(r'^[ \t]*#\[ignore(?:\s*=\s*"((?:[^"\\]|\\.)*)")?\]', re.M)
@@ -112,9 +115,14 @@ def commands(text: str) -> list[str]:
     return found
 
 
-def groups(nightly: str, workflows: dict[str, str]) -> str:
-    """The parts of nightly.sh outside its `case` branches or in a group a workflow runs."""
-    scheduled = set(re.findall(r"\bgh nightly ([\w-]+)", "\n".join(map("\n".join, map(commands, workflows.values())))))
+def listed(root: Path, script: str) -> list[str]:
+    """What a discovery script of this tree prints under --list, by line."""
+    command = [sys.executable, script, "--list"]
+    return subprocess.run(command, cwd=root, check=True, stdout=subprocess.PIPE, text=True).stdout.splitlines()
+
+
+def groups(nightly: str, scheduled: set[str]) -> str:
+    """The parts of nightly.sh outside its `case` branches or in a scheduled group."""
     kept, labels = [], None
     for line in nightly.splitlines():
         if branch := re.fullmatch(r"    ([\w-]+(?: \| [\w-]+)*)\)", line):
@@ -166,7 +174,13 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
     """Every target that breaks the convention as {key: where}, and errors in the inputs."""
     bodies = recipes(root)
     workflows = tracked(root, ".github/workflows/*.yml", ".github/actions/*/action.yml")
-    nightly = groups((root / NIGHTLY).read_text() if (root / NIGHTLY).is_file() else "", workflows)
+    # The Nightly groups a workflow runs.
+    scheduled = set(re.findall(r"\bgh nightly ([\w-]+)", "\n".join(map("\n".join, map(commands, workflows.values())))))
+    nightly = groups((root / NIGHTLY).read_text(), scheduled)
+    runs = [run.split("\t") for run in listed(root, "sh/gh/benches.py")]
+    runs = [run for run in runs if run[0] in scheduled]
+    timed = [" ".join(run[2:]) for run in runs if run[0] != "js"]
+    scripts_timed = {"js/{}/bench/{}.ts".format(*run[2].split("/")) for run in runs if run[0] == "js"}
     ci = called([*workflows.values(), nightly], bodies)
     lines = commands(nightly)
     manifests = tracked(root, "Cargo.toml", "*/Cargo.toml")
@@ -180,7 +194,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
         return next((packages[str(parent)] for parent in Path(path).parents if str(parent) in packages), "")
 
     def selects(line: str, name: str, manifest: str) -> bool:
-        path = rf"""|--manifest-path ['"]?(\$\{{?\w+\}}?/)?{re.escape(manifest)}""" if manifest else ""
+        path = rf"|--manifest-path {re.escape(str(root / manifest))}" if manifest else ""
         return bool(re.search(rf"(-p|--package) {re.escape(name)}(\s|$){path}", line))
 
     orphans: dict[str, str] = {}
@@ -202,9 +216,12 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             if not benched and not any(resolve(*call, bodies) in ci for call in CALL.findall(reason)):
                 orphans[f"ignore {name}::{test}"] = f"{name}:{text.count(chr(10), 0, match.start()) + 1}"
 
+    exempt = counted(root) if "rs::instructions" in ci else set()
     for crate, target, manifest in bench_targets(root, manifests):
-        bench = re.compile(rf"--bench ['\"]?({re.escape(target)}|\*)['\"]?(\s|$)|--benches(\s|$)")
-        if not any(selects(line, crate, manifest) and bench.search(line) for line in lines):
+        if (crate, target) in exempt:
+            continue
+        bench = re.compile(rf"--bench {re.escape(target)}(\s|$)")
+        if not any(selects(line, crate, manifest) and bench.search(line) for line in timed):
             orphans[f"bench {crate}::{target}"] = manifest
 
     fuzzed = set()
@@ -219,7 +236,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             orphans[f"fuzz {Path(name).stem}"] = name
 
     sources = tracked(
-        root, "sh/gh/*.txt", "*justfile", "*.sh", "*.py", "*.ts", "*.mts", "*.js", "*.yml", "*package.json"
+        root, "sh/gh/*.txt", "*justfile", "*.just", "*.sh", "*.py", "*.ts", "*.mts", "*.js", "*.yml", "*package.json"
     )
     reached = "\n".join(bodies[name] for name in ci)
     for name in tracked(root, "js/*/bench/*.ts", "js/*/bench/**/*.ts"):
@@ -233,8 +250,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             for other, text in sources.items()
             if other != name
         )
-        stem = re.search(rf"\b{re.escape(path.stem)}\b", nightly) and bench == "js/net/bench/"
-        if not (loaded or stem or str(path.relative_to("js")) in reached):
+        if not (loaded or name in scripts_timed or str(path.relative_to("js")) in reached):
             orphans[f"script {name}"] = name
     # A package whose own `bun test` script runs, or a Worker sh/js/workers.sh tests by
     # its lockfile once it has a `src/*.test.ts`, discovers every `*.test.ts` under it.
@@ -252,8 +268,11 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
         for name in tracked(root, "*.test.py", "*.test.sh", "*.browser.ts", "*.test.ts", "*.test.js")
         if not (name.endswith((".test.ts", ".test.js")) and any(name.startswith(f"{d}/") for d in discovering))
     ]
+    tooling = {line.split()[-1].removeprefix("./") for line in listed(root, "sh/gh/tooling-tests.py")}
     names = Counter(Path(name).name for name in scripts)
     for name in scripts:
+        if name in tooling:
+            continue
         file = Path(name).name
         if not any(
             file in text and (names[file] == 1 or name in text or os.path.relpath(name, Path(other).parent) in text)
@@ -264,7 +283,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
 
     errors = []
     for name, text in tracked(
-        root, "sh/gh/*.txt", "*justfile", "*.sh", ".github/workflows/*.yml", "*package.json"
+        root, "sh/gh/*.txt", "*justfile", "*.just", "*.sh", ".github/workflows/*.yml", "*package.json"
     ).items():
         for match in BUN_TEST.finditer(text):
             for word in match.group(1).split():

@@ -13,9 +13,13 @@ fn relay_default() -> String {
 }
 
 /// A relay on a loopback TCP listener, configured by `set`, whose admissions the test decides.
-async fn spawn_relay(set: impl FnOnce(&mut Config)) -> (u16, moq_relay::auth::Admissions, tokio::task::JoinHandle<()>) {
+async fn spawn_relay(
+	linked: bool,
+	set: impl FnOnce(&mut Config),
+) -> (u16, moq_relay::auth::Admissions, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
-	let mut config = Config::default();
+	let mut config = crate::relay_config();
+	config.kixel.enabled = linked;
 	config.listen.version = vec!["moq-lite-07".parse().expect("lite-07")];
 	config.connect.version = config.listen.version.clone();
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
@@ -41,22 +45,50 @@ async fn admit_next(admissions: &mut moq_relay::auth::Admissions) -> Option<Stri
 	implementation
 }
 
-/// A client advertising its own value reaches the auth server with it, and reads back
-/// the relay's: the default, an override, or nothing once configured empty.
 #[tokio::test]
 async fn the_relay_and_client_exchange_implementations() {
-	// Real sockets, whose dials wait on real time.
-	kio::clock::host_time();
-	for (configured, expected) in [
-		(None, Some(relay_default())),
-		(Some("edge/1"), Some("edge/1".to_string())),
-		(Some(""), None),
-	] {
-		let (port, mut admissions, relay) = spawn_relay(|config| {
-			config.listen.implementation = configured.map(str::to_owned);
-		})
-		.await;
+	exchange(false).await;
+}
 
+#[tokio::test]
+async fn the_relay_and_a_linked_client_exchange_implementations() {
+	exchange(true).await;
+}
+
+/// Check the client-facing SETUP and use the same default and overridden
+/// listeners to check what the cluster dial advertises to its upstream.
+async fn exchange(linked: bool) {
+	kio::clock::host_time();
+	let (port, mut upstream, server) = spawn_relay(linked, |_| {}).await;
+	check_client(linked, port, &mut upstream, Some(relay_default())).await;
+
+	let (edge, mut admissions, downstream) = spawn_relay(linked, |config| {
+		config.listen.implementation = Some("edge/1".to_string());
+		config.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("tcp://127.0.0.1:{port}"))];
+	})
+	.await;
+	assert_eq!(admit_next(&mut upstream).await.as_deref(), Some("edge/1"));
+	check_client(linked, edge, &mut admissions, Some("edge/1".to_string())).await;
+	downstream.abort();
+	server.abort();
+
+	let (port, mut admissions, relay) =
+		spawn_relay(linked, |config| config.listen.implementation = Some(String::new())).await;
+	check_client(linked, port, &mut admissions, None).await;
+	relay.abort();
+}
+
+async fn check_client(linked: bool, port: u16, admissions: &mut moq_relay::auth::Admissions, expected: Option<String>) {
+	let (session, driver) = if linked {
+		let url: url::Url = format!("tcp://127.0.0.1:{port}").parse().expect("url");
+		let dialed = kio::clock::timeout(TIMEOUT, crate::client().link(url, Default::default()))
+			.await
+			.expect("dial timeout")
+			.expect("dial a link");
+		let moq = moq_net::link::Service::new().with_implementation("app/1 moq-net-rs/9");
+		let link = dialed.start(moq.config().expect("config")).expect("start the link");
+		moq.start(&link, kio::clock::now()).expect("start MoQ")
+	} else {
 		let (transport, driver) = qmux::tcp::connect(("127.0.0.1", port), {
 			let mut config = qmux::Config::new(qmux::Version::QMux01);
 			config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-07".into()]);
@@ -65,38 +97,22 @@ async fn the_relay_and_client_exchange_implementations() {
 		.await
 		.expect("connect TCP");
 		tokio::spawn(driver);
-		let (session, driver) = moq_net::Client::new()
+		moq_net::Client::new()
 			.with_versions("moq-lite-07".parse::<moq_net::Version>().expect("lite-07").into())
 			.with_implementation("app/1 moq-net-rs/9")
 			.connect(moq_net::clock::Instant::now(), transport)
 			.await
-			.expect("client handshake");
-		tokio::spawn(moq_net::clock::run(driver));
+			.expect("client handshake")
+	};
+	tokio::spawn(moq_net::clock::run(driver));
 
-		assert_eq!(
-			admit_next(&mut admissions).await.as_deref(),
-			Some("app/1 moq-net-rs/9"),
-			"{configured:?}"
-		);
-		let seen = kio::clock::timeout(TIMEOUT, session.peer_implementation())
-			.await
-			.expect("relay SETUP timeout");
-		assert_eq!(seen, expected, "{configured:?}");
-		relay.abort();
-	}
-}
-
-/// A relay's cluster dials advertise the same value its listener does.
-#[tokio::test]
-async fn cluster_dials_advertise_the_relay() {
-	let (port, mut admissions, upstream) = spawn_relay(|_| {}).await;
-	let (_, _downstream_admissions, downstream) = spawn_relay(|config| {
-		config.listen.implementation = Some("edge/1".to_string());
-		config.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("tcp://127.0.0.1:{port}"))];
-	})
-	.await;
-
-	assert_eq!(admit_next(&mut admissions).await.as_deref(), Some("edge/1"));
-	downstream.abort();
-	upstream.abort();
+	assert_eq!(
+		admit_next(admissions).await.as_deref(),
+		Some("app/1 moq-net-rs/9"),
+		"{expected:?}"
+	);
+	let seen = kio::clock::timeout(TIMEOUT, session.peer_implementation())
+		.await
+		.expect("relay SETUP timeout");
+	assert_eq!(seen, expected, "{expected:?}");
 }

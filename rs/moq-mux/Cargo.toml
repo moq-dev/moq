@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.11"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
@@ -41,7 +41,6 @@ moq-msf = { workspace = true }
 moq-net = { workspace = true }
 mp4-atom = { workspace = true, features = ["tokio", "bytes", "serde"] }
 mpeg2ts = "0.6.0"
-num_enum = { workspace = true }
 roxmltree = "0.21.1"
 rustc-hash = { workspace = true }
 scuffle-av1 = { version = "0.1.4" }
@@ -55,31 +54,41 @@ webm-iterable = "0.7"
 
 [dev-dependencies]
 anyhow = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 # The tests await hang's catalog subscription.
 hang = { path = "../hang", features = ["async"] }
 kio = { path = "../kio", features = ["sim"] }
+klaw = { workspace = true }
 # The report tests await the stats track's snapshots.
 moq-json = { path = "../moq-json", features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
 moq-mux = { path = ".", features = ["async"] }
-# Evicts a finished group in a test, as the cache pool does.
-moq-net = { path = "../moq-net", features = ["test-support"] }
+# Evicts a finished group in a test, as the cache pool does, and leaves a track's live edge
+# unanswered, as an archive does before it lists its store.
+moq-net = { path = "../moq-net", features = ["_archive", "test-support"] }
+pollster = { workspace = true }
 proptest = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
-# The ts_schedule bench pins glibc's heap.
+# The ts_schedule and media_paths benches pin glibc's heap.
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
 libc = { workspace = true }
 
 # Reads a finished file's chapters the way Apple's players do.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 block2 = { workspace = true }
-objc2-av-foundation = { workspace = true, features = ["objc2-core-media"] }
-objc2-foundation = { workspace = true }
+objc2-av-foundation = { workspace = true, features = [
+    "AVAsset",
+    "AVMetadataFormat",
+    "AVMetadataItem",
+    "AVTimedMetadataGroup",
+    "block2",
+    "objc2-core-media",
+] }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "NSError", "NSString", "NSURL"] }
 
 # Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
@@ -90,6 +99,10 @@ required-features = ["_fuzz"]
 
 [[bench]]
 name = "catalog"
+harness = false
+
+[[bench]]
+name = "catalog_limits"
 harness = false
 
 [[bench]]
@@ -114,6 +127,10 @@ harness = false
 
 [[bench]]
 name = "containers"
+harness = false
+
+[[bench]]
+name = "media_paths"
 harness = false
 
 [[bench]]

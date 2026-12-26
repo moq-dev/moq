@@ -11,7 +11,7 @@
 //! two ends meet there.
 
 use std::{
-	collections::VecDeque,
+	collections::{BTreeMap, VecDeque},
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
@@ -40,16 +40,22 @@ fn deliver(task: impl Future<Output = ()> + Send + 'static) {
 /// One direction of a stream, shared by the knobs on its writer and its reader.
 #[derive(Default)]
 struct Line {
+	/// Unidirectional, so [`Conn::uni_delay`] applies.
+	uni: bool,
 	/// When each write, then the FIN, reaches the reader: its send time plus the latency.
 	arrivals: Mutex<VecDeque<Instant>>,
 	/// When the reset reaches the reader.
 	reset: Mutex<Option<Instant>>,
+	/// Whether this side finished or reset the stream, retained after the peer reads it.
+	ended: AtomicBool,
 	/// The send order last set, for [`MockSession::release_unis_by_priority`].
 	priority: AtomicI64,
 	/// Opened while its opener held streams back.
 	held: bool,
 	/// Once released, delivers what follows the first write; see [`MockSession::split_unis`].
 	split: Option<Arc<kio::Shared<bool>>>,
+	/// Where its writer logs what it writes; see [`MockSession::bidi_replies`].
+	log: Option<WriteLog>,
 }
 
 /// State shared by both sides of a pair.
@@ -65,6 +71,8 @@ struct Conn {
 	ack_fins: AtomicBool,
 	/// One-way delay for stream data and STOP_SENDING in each direction. Zero by default.
 	latency: Mutex<Duration>,
+	/// Extra one-way delay for writes on unidirectional streams. Zero by default.
+	uni_delay: Mutex<Duration>,
 }
 
 impl Conn {
@@ -73,7 +81,122 @@ impl Conn {
 	}
 
 	fn arrival(&self) -> Instant {
-		now().saturating_add(self.latency())
+		self.lands(now())
+	}
+
+	/// When what leaves at `departure` reaches the peer.
+	fn lands(&self, departure: Instant) -> Instant {
+		departure.saturating_add(self.latency())
+	}
+}
+
+/// The most one write puts on a [`Pipe`], a few packets, so streams share it.
+const BURST: usize = 2048;
+
+/// A side's bottleneck: bytes leave at a rate behind a bounded queue, as a bufferbloated link
+/// holds what its sender's congestion window put there. A writer finding the queue full waits, and
+/// the streams waiting go in send order.
+#[derive(Default)]
+struct Pipe {
+	/// Bits per second, and how much delay the queue holds.
+	limit: Mutex<Option<(u64, Duration)>>,
+	/// When the last byte accepted leaves.
+	busy: Mutex<Option<Instant>>,
+	/// Each stream waiting for room, by line.
+	waiting: Mutex<BTreeMap<usize, Waiting>>,
+}
+
+/// A stream waiting for room in a [`Pipe`].
+struct Waiting {
+	/// Its send order.
+	order: i64,
+	/// When it next looks for room, if the line does not change first, and who that wakes.
+	retry: Option<(Instant, std::task::Waker)>,
+}
+
+impl Pipe {
+	fn id(line: &Arc<Line>) -> usize {
+		Arc::as_ptr(line) as usize
+	}
+
+	/// How many bytes `line` may write now.
+	fn poll_admit(&self, waiter: &kio::Waiter, line: &Arc<Line>) -> Poll<usize> {
+		let Some((rate, queue)) = *self.limit.lock().unwrap() else {
+			return Poll::Ready(usize::MAX);
+		};
+		let mut waiting = self.waiting.lock().unwrap();
+		let order = line.priority.load(Ordering::Relaxed);
+		waiting
+			.entry(Self::id(line))
+			.or_insert(Waiting { order, retry: None })
+			.order = order;
+		let now = now();
+		let full = (*self.busy.lock().unwrap()).filter(|busy| *busy > now.saturating_add(queue));
+		let retry = match full {
+			Some(busy) => busy.saturating_sub(queue),
+			// Room goes to the stream first in line, which gets a burst's time to take it.
+			None if waiting.values().any(|other| other.order > order) => now.saturating_add(Self::time(BURST, rate)),
+			None => {
+				drop(waiting);
+				self.forget(line);
+				return Poll::Ready(BURST);
+			}
+		};
+		let scheduled = &mut waiting.get_mut(&Self::id(line)).expect("inserted above").retry;
+		// A look already due by then does: polling a waiting stream again schedules nothing more.
+		let due =
+			|(at, waker): &(Instant, std::task::Waker)| now < *at && *at <= retry && waker.will_wake(waiter.waker());
+		if !scheduled.as_ref().is_some_and(due) {
+			let waker = waiter.waker().clone();
+			*scheduled = Some((retry, waker.clone()));
+			deliver(async move {
+				kio::clock::sleep_until(retry).await;
+				waker.wake();
+			});
+		}
+		Poll::Pending
+	}
+
+	/// Have every waiting stream look again, now that the line has changed.
+	fn changed(&self) {
+		for waiting in self.waiting.lock().unwrap().values() {
+			if let Some((_, waker)) = &waiting.retry {
+				waker.wake_by_ref();
+			}
+		}
+	}
+
+	fn time(size: usize, rate: u64) -> Duration {
+		Duration::from_nanos(size as u64 * 8 * 1_000_000_000 / rate)
+	}
+
+	/// When `size` bytes accepted now have left.
+	fn departs(&self, size: usize) -> Instant {
+		let Some((rate, _)) = *self.limit.lock().unwrap() else {
+			return now();
+		};
+		let mut busy = self.busy.lock().unwrap();
+		let from = busy.map_or(now(), |busy| busy.max(now()));
+		*busy.insert(from.saturating_add(Self::time(size, rate)))
+	}
+
+	/// Stop `line` waiting, which may leave another stream first.
+	fn forget(&self, line: &Arc<Line>) {
+		let waited = self.waiting.lock().unwrap().remove(&Self::id(line));
+		if waited.is_some() {
+			self.changed();
+		}
+	}
+
+	/// Move `line` to `order` if it waits, which may leave another stream first.
+	fn rank(&self, line: &Arc<Line>, order: i64) {
+		let moved = match self.waiting.lock().unwrap().get_mut(&Self::id(line)) {
+			Some(waiting) => std::mem::replace(&mut waiting.order, order) != order,
+			None => false,
+		};
+		if moved {
+			self.changed();
+		}
 	}
 }
 
@@ -177,7 +300,7 @@ impl Link {
 /// An outgoing bidi becomes identifiable at its first successful write.
 enum Bidi {
 	New(Arc<History>),
-	Started(Arc<History>, u8),
+	Started(Arc<History>, u8, Option<usize>),
 }
 
 /// Every byte written on one stream, shared with the session that opened it.
@@ -187,7 +310,9 @@ type WriteLog = Arc<Mutex<Vec<u8>>>;
 pub struct MockSendStream {
 	inner: memory::SendStream,
 	line: Arc<Line>,
+	peer: Option<Arc<Line>>,
 	conn: Arc<Conn>,
+	pipe: Arc<Pipe>,
 	/// Waits for the session close while FIN acknowledgements are held.
 	session: memory::Session,
 	/// Every code the owning side reset a stream with.
@@ -203,6 +328,16 @@ pub struct MockSendStream {
 	/// Where to log every byte written (see [`MockSession::uni_writes`] and
 	/// [`MockSession::bidi_writes`]).
 	log: Option<WriteLog>,
+	/// The groups this side cuts short, for a uni stream (see [`MockSession::cut_group`]).
+	cuts: Option<Cuts>,
+	/// Reset by the mock, so whatever the session writes next is swallowed.
+	cut: bool,
+	/// This side's [`MockSession::lose_groups`] count when a group stream opened, `None` for any
+	/// other stream.
+	losses: Option<usize>,
+	side_losses: Arc<AtomicUsize>,
+	/// What to say ahead of the session's next write (see [`MockSession::interject`]).
+	interjected: Interjected,
 	/// Finished or reset.
 	done: bool,
 	/// Finished, so the FIN is acknowledged when [`Self::ack`] says so.
@@ -213,6 +348,38 @@ pub struct MockSendStream {
 }
 
 impl MockSendStream {
+	fn record_reset(&self, code: u32) {
+		self.resets.lock().unwrap().push(code);
+		if code == moq_net::StreamError::Cancel.to_code()
+			&& self
+				.peer
+				.as_ref()
+				.is_none_or(|peer| !peer.ended.load(Ordering::Relaxed))
+			&& let Some(Bidi::Started(history, _, Some(index))) = &self.bidi
+		{
+			let mut sent = history.sent.lock().unwrap();
+			sent[*index].1 = Some(sent.len());
+		}
+	}
+
+	fn record_end(&self) {
+		if let Some(Bidi::Started(history, _, Some(index))) = &self.bidi {
+			let mut sent = history.sent.lock().unwrap();
+			sent[*index].2 = Some(sent.len());
+		}
+	}
+
+	/// What to say ahead of the write at hand, once, on a stream already under way.
+	fn interjected(&self) -> Option<Vec<u8>> {
+		let mut interjected = self.interjected.lock().unwrap();
+		let (kind, _) = interjected.as_ref()?;
+		let first = *self.log.as_ref()?.lock().unwrap().first()?;
+		(lite_kind(&self.session, first) == *kind)
+			.then(|| interjected.take())
+			.flatten()
+			.map(|(_, bytes)| bytes)
+	}
+
 	/// Log the first byte, then stamp each accepted write with its arrival.
 	fn wrote(
 		&mut self,
@@ -227,11 +394,21 @@ impl MockSendStream {
 			&& size > 0
 		{
 			if let Some(Bidi::New(history)) = &self.bidi {
-				let kind = first.expect("non-empty write");
+				let kind = lite_kind(&self.session, first.expect("non-empty write"));
 				history.opened.lock().push(kind);
-				self.bidi = Some(Bidi::Started(history.clone(), kind));
+				let index = self.log.as_ref().map(|log| {
+					let mut sent = history.sent.lock().unwrap();
+					let index = sent.len();
+					sent.push((log.clone(), None, None));
+					index
+				});
+				self.bidi = Some(Bidi::Started(history.clone(), kind, index));
 			}
-			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
+			let mut arrival = self.conn.lands(self.pipe.departs(size));
+			if self.line.uni {
+				arrival = arrival.saturating_add(*self.conn.uni_delay.lock().unwrap());
+			}
+			self.line.arrivals.lock().unwrap().push_back(arrival);
 		}
 		written
 	}
@@ -251,9 +428,47 @@ impl poll::SendStream for MockSendStream {
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
+		if self.cut {
+			return Poll::Ready(Ok(buf.len()));
+		}
+		if self
+			.losses
+			.is_some_and(|seen| seen != self.side_losses.load(Ordering::Relaxed))
+		{
+			poll::SendStream::reset(self, moq_net::StreamError::TooFarBehind.to_code());
+			self.cut = true;
+			return Poll::Ready(Ok(buf.len()));
+		}
+		let kind = buf.first().map(|first| lite_kind(&self.session, *first));
+		// Taken by the first write, the only one that starts with the stream's type.
+		let cuts = (self.cuts.take()).filter(|_| kind == Some(super::lite07::GROUP_STREAM));
+		if cuts.is_some() {
+			self.losses = Some(self.side_losses.load(Ordering::Relaxed));
+		}
+		if let Some(header) = cuts.and_then(|cuts| cut_header(&cuts, buf)) {
+			let written = ready!(self.inner.poll_write(waiter, &buf[..header]))?;
+			assert_eq!(written, header, "the stream takes a GROUP header whole");
+			let _ = self.wrote(buf.first().copied(), Poll::Ready(Ok(written)));
+			self.cut = true;
+			let offset = poll::SendStream::offset(self);
+			poll::SendStream::reset_at(self, &offset, moq_net::StreamError::TimestampMismatch.to_code());
+			*self.line.reset.lock().unwrap() = Some(self.conn.arrival());
+			return Poll::Ready(Ok(buf.len()));
+		}
 		if self.conn.hold_writes.load(Ordering::Relaxed) {
 			let written = poll::Session::poll_closed(&self.session, waiter).map(Err);
 			return self.wrote(buf.first().copied(), written);
+		}
+		let room = ready!(self.pipe.poll_admit(waiter, &self.line));
+		let buf = &buf[..buf.len().min(room)];
+		if let Some(mut bytes) = self.interjected() {
+			let more = bytes.len();
+			bytes.extend_from_slice(buf);
+			let written = ready!(self.inner.poll_write(waiter, &bytes))?;
+			assert_eq!(written, bytes.len(), "the stream takes what is interjected whole");
+			// Arrives as one, and the session counts only what it wrote.
+			let _ = self.wrote(bytes.first().copied(), Poll::Ready(Ok(written)));
+			return Poll::Ready(Ok(written - more));
 		}
 		let written = self.inner.poll_write(waiter, buf);
 		if let (Some(log), Poll::Ready(Ok(size))) = (&self.log, &written) {
@@ -268,8 +483,9 @@ impl poll::SendStream for MockSendStream {
 			let written = poll::Session::poll_closed(&self.session, waiter).map(Err);
 			return self.wrote(first, written);
 		}
-		// A logged stream writes one chunk at a time, so the log sees each byte.
-		if self.log.is_some() {
+		// A logged stream writes one chunk at a time, so the log sees each byte, and one behind a
+		// bottleneck a burst at a time.
+		if self.log.is_some() || self.pipe.limit.lock().unwrap().is_some() {
 			let written = poll::SendStream::poll_write(self, waiter, buf.chunk());
 			if let Poll::Ready(Ok(size)) = written {
 				buf.advance(size);
@@ -282,6 +498,7 @@ impl poll::SendStream for MockSendStream {
 
 	fn set_priority(&mut self, order: i64) {
 		self.line.priority.store(order, Ordering::Relaxed);
+		self.pipe.rank(&self.line, order);
 		self.inner.set_priority(order);
 	}
 
@@ -290,6 +507,9 @@ impl poll::SendStream for MockSendStream {
 	}
 
 	fn finish(&mut self) -> Result<(), Self::Error> {
+		if self.cut {
+			return Ok(());
+		}
 		if self
 			.withhold_fin
 			.as_ref()
@@ -301,15 +521,21 @@ impl poll::SendStream for MockSendStream {
 		self.inner.finish()?;
 		self.done = true;
 		self.finished = true;
-		self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
+		self.line.ended.store(true, Ordering::Relaxed);
+		self.record_end();
+		let arrival = self.conn.lands(self.pipe.departs(0));
+		self.line.arrivals.lock().unwrap().push_back(arrival);
 		self.conn.finishes.fetch_add(1, Ordering::Relaxed);
 		Ok(())
 	}
 
 	fn reset(&mut self, code: u32) {
+		self.pipe.forget(&self.line);
 		if !self.done {
 			self.done = true;
-			self.resets.lock().unwrap().push(code);
+			self.record_reset(code);
+			self.line.ended.store(true, Ordering::Relaxed);
+			self.record_end();
 			*self.line.reset.lock().unwrap() = Some(self.conn.arrival());
 			self.inner.reset(code);
 		}
@@ -318,7 +544,9 @@ impl poll::SendStream for MockSendStream {
 	fn reset_at(&mut self, offset: &u64, code: u32) {
 		if !self.done {
 			self.done = true;
-			self.resets.lock().unwrap().push(code);
+			self.record_reset(code);
+			self.line.ended.store(true, Ordering::Relaxed);
+			self.record_end();
 			*self.line.reset.lock().unwrap() = Some(self.conn.arrival());
 			self.inner.reset_at(offset, code);
 		}
@@ -337,14 +565,49 @@ impl poll::SendStream for MockSendStream {
 
 impl Drop for MockSendStream {
 	fn drop(&mut self) {
-		if let Some(Bidi::Started(history, kind)) = &self.bidi {
+		self.pipe.forget(&self.line);
+		if let Some(Bidi::Started(history, kind, _)) = &self.bidi {
 			history.retired.lock().push(*kind);
 		}
 		// A withheld FIN goes out when the stream does, as a peer that only finishes on teardown.
 		if self.withheld && poll::SendStream::finish(&mut self.inner).is_ok() {
+			self.line.ended.store(true, Ordering::Relaxed);
+			self.record_end();
 			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
 		}
 	}
+}
+
+/// The moq-lite-07 type of the stream `first` begins, which a Kixel link shifts into its MoQ
+/// service's range. The link's own Route and PROBE Streams count as the Announce and PROBE Streams
+/// they stand in for, and the rest as no moq-lite type.
+fn lite_kind(session: &memory::Session, first: u8) -> u8 {
+	let moq = kixel_net::link::Service::Moq.types();
+	match poll::Session::protocol(session) {
+		Some(kixel_net::ALPN) if moq.contains(&u64::from(first)) => first - *moq.start() as u8,
+		Some(kixel_net::ALPN) if matches!(first, super::lite07::ANNOUNCE_STREAM | 4) => first,
+		Some(kixel_net::ALPN) => first | 0x80,
+		_ => first,
+	}
+}
+
+/// The kind of uni stream to say something on, and what.
+type Interjected = Arc<Mutex<Option<(u8, Vec<u8>)>>>;
+
+/// How many more streams of each group a side cuts short, by group start.
+type Cuts = Arc<Mutex<BTreeMap<u64, usize>>>;
+
+/// How many bytes of `buf`, a uni stream's first write, are its lite-07 GROUP header, if
+/// `cuts` has that group cut short once more.
+fn cut_header(cuts: &Cuts, buf: &[u8]) -> Option<usize> {
+	let mut cuts = cuts.lock().unwrap();
+	if cuts.is_empty() {
+		return None;
+	}
+	let (start, header) = super::lite07::group_header(buf)?;
+	let left = cuts.get_mut(&start).filter(|left| **left > 0)?;
+	*left -= 1;
+	Some(header)
 }
 
 // ── RecvStream ──────────────────────────────────────────────────────
@@ -492,16 +755,31 @@ impl Drop for MockChunks {
 /// The stream reset codes one side has sent.
 type Resets = Arc<Mutex<Vec<u32>>>;
 
+/// Positions in one opener's recorded first writes. A CANCEL at position n
+/// precedes the write at n, since exactly n streams had started at cancellation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BidiSpan {
+	pub start: usize,
+	pub cancelled: Option<usize>,
+	pub ended: Option<usize>,
+}
+
 /// Stream types in first-write and sender-drop order.
+type Sent = (WriteLog, Option<usize>, Option<usize>);
+
 #[derive(Default)]
 struct History {
 	opened: kio::Shared<Vec<u8>>,
 	retired: kio::Shared<Vec<u8>>,
+	/// Recorded requests in first-write order, with how many had started at each CANCEL.
+	sent: Mutex<Vec<Sent>>,
 }
 
 /// One side's knobs.
 struct Side {
 	conn: Arc<Conn>,
+	/// What this side sends through; see [`MockSession::set_bottleneck`].
+	pipe: Arc<Pipe>,
 	/// Streams this side opens.
 	out: Arc<Link>,
 	/// Streams the peer opens.
@@ -515,10 +793,15 @@ struct Side {
 	history: Arc<History>,
 	/// What this side wrote on each uni stream it opened.
 	uni_writes: Mutex<Vec<WriteLog>>,
-	/// What this side wrote on each bidi stream it opened since [`MockSession::record_bidi_writes`].
-	bidi_writes: Mutex<Option<Vec<WriteLog>>>,
+	/// What each side wrote on each bidi stream this one opened since
+	/// [`MockSession::record_bidi_writes`], this side first.
+	bidi_writes: Mutex<Option<Vec<[WriteLog; 2]>>>,
 	/// Stream resets sent by this side.
 	resets: Resets,
+	/// See [`MockSession::cut_group`].
+	cuts: Cuts,
+	/// How many times [`MockSession::lose_groups`] was called.
+	losses: Arc<AtomicUsize>,
 	/// What [`poll::Session::metrics`] reports.
 	stats: Mutex<MockStats>,
 	/// How many times the stats were read.
@@ -539,6 +822,8 @@ struct Side {
 	withhold_close: AtomicBool,
 	/// Whether this side closed the transport.
 	closed_here: AtomicBool,
+	/// See [`MockSession::interject`].
+	interjected: Interjected,
 }
 
 /// The connection statistics a [`MockSession`] reports. Unavailable by default.
@@ -571,18 +856,25 @@ pub struct MockSession {
 }
 
 impl MockSession {
-	fn send(&self, inner: memory::SendStream, line: Arc<Line>) -> MockSendStream {
+	fn send(&self, inner: memory::SendStream, line: Arc<Line>, peer: Option<Arc<Line>>) -> MockSendStream {
 		MockSendStream {
 			inner,
+			log: line.log.clone(),
 			line,
+			peer,
 			conn: self.side.conn.clone(),
+			pipe: self.side.pipe.clone(),
 			session: self.inner.clone(),
 			resets: self.side.resets.clone(),
 			withhold_fin: None,
 			withheld: false,
 			bidi: None,
 			blocked: false,
-			log: None,
+			cuts: None,
+			cut: false,
+			losses: None,
+			side_losses: self.side.losses.clone(),
+			interjected: self.side.interjected.clone(),
 			done: false,
 			finished: false,
 			ack: false,
@@ -610,7 +902,10 @@ impl poll::Session for MockSession {
 	fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
 		let err = self.side.inc.route(&self.inner, waiter);
 		if let Poll::Ready(Ok(((send, back), (recv, forward)))) = self.side.inc.ready_bi.poll_pop(waiter) {
-			return Poll::Ready(Ok((self.send(send, back), self.recv(recv, forward))));
+			return Poll::Ready(Ok((
+				self.send(send, back, Some(forward.clone())),
+				self.recv(recv, forward),
+			)));
 		}
 		err.map_or(Poll::Pending, |err| Poll::Ready(Err(err)))
 	}
@@ -624,27 +919,32 @@ impl poll::Session for MockSession {
 		let mut lines = link.bi.lock().unwrap();
 		let (send, recv) = ready!(self.inner.poll_open_bi(waiter, Default::default()))?;
 		let held = link.held_bi.lock().unwrap().is_some();
+		let [forward_log, back_log] = match self.side.bidi_writes.lock().unwrap().as_mut() {
+			Some(logs) => {
+				let log: [WriteLog; 2] = Default::default();
+				logs.push(log.clone());
+				log.map(Some)
+			}
+			None => [None, None],
+		};
 		let forward = Arc::new(Line {
 			held,
+			log: forward_log,
 			..Default::default()
 		});
 		let back = Arc::new(Line {
 			split: self.side.inc.split_responses.lock().unwrap().clone(),
+			log: back_log,
 			..Default::default()
 		});
 		lines.push_back([forward.clone(), back.clone()]);
 		drop(lines);
 
-		let mut send = self.send(send, forward);
+		let mut send = self.send(send, forward, Some(back.clone()));
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.withhold_fin = Some(self.side.withhold_bidi_fins.clone());
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
 			send.bidi = Some(Bidi::New(self.side.history.clone()));
-		}
-		if let Some(logs) = self.side.bidi_writes.lock().unwrap().as_mut() {
-			let log = Arc::new(Mutex::new(Vec::new()));
-			logs.push(log.clone());
-			send.log = Some(log);
 		}
 		Poll::Ready(Ok((send, self.recv(recv, back))))
 	}
@@ -662,6 +962,7 @@ impl poll::Session for MockSession {
 		let mut lines = link.uni.lock().unwrap();
 		let send = ready!(self.inner.poll_open_uni(waiter, Default::default()))?;
 		let line = Arc::new(Line {
+			uni: true,
 			held: link.held_uni.lock().unwrap().is_some(),
 			split: link.split.lock().unwrap().clone(),
 			..Default::default()
@@ -669,9 +970,10 @@ impl poll::Session for MockSession {
 		lines.push_back(line.clone());
 		drop(lines);
 
-		let mut send = self.send(send, line);
+		let mut send = self.send(send, line, None);
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.ack = send.line.held;
+		send.cuts = Some(self.side.cuts.clone());
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
 			let log = Arc::new(Mutex::new(Vec::new()));
 			self.side.uni_writes.lock().unwrap().push(log.clone());
@@ -763,7 +1065,6 @@ impl poll::Session for MockSession {
 	}
 }
 
-#[allow(dead_code, reason = "only some test binaries steer delivery")]
 impl MockSession {
 	/// Stop saving bytes and stream types for new streams in either direction.
 	pub fn stop_recording(&self) {
@@ -898,6 +1199,17 @@ impl MockSession {
 		link.held_uni.lock().unwrap().as_ref().map_or(0, Vec::len)
 	}
 
+	/// Drop overflow from the tail of the stalled stream queue, keeping the oldest streams.
+	pub fn trim_unis(&self, capacity: usize) -> usize {
+		let link = &self.side.out;
+		link.settle();
+		let mut held = link.held_uni.lock().unwrap();
+		let queue = held.as_mut().expect("not holding");
+		let before = queue.len();
+		queue.truncate(capacity);
+		before - queue.len()
+	}
+
 	/// Deliver only the oldest held uni stream, and keep holding the rest.
 	pub fn release_oldest_uni(&self) {
 		let link = &self.side.out;
@@ -956,6 +1268,16 @@ impl MockSession {
 		}
 	}
 
+	/// Deliver only the newest held bidi stream, and keep holding the rest.
+	pub fn release_newest_bidi(&self) {
+		let link = &self.side.out;
+		link.settle();
+		let newest = link.held_bi.lock().unwrap().as_mut().expect("not holding").pop();
+		if let Some(stream) = newest {
+			let _ = link.ready_bi.try_push(stream);
+		}
+	}
+
 	/// Deliver the held bidi streams newest first, and stop holding.
 	pub fn release_bidis_reversed(&self) {
 		let link = &self.side.out;
@@ -1004,6 +1326,24 @@ impl MockSession {
 			*gate.lock() = true;
 		}
 	}
+
+	/// Reset the next `times` lite-07 group streams this side opens for the group starting at
+	/// `start` right after their GROUP header, as a publisher that keeps failing one group.
+	pub fn cut_group(&self, start: u64, times: usize) {
+		self.side.cuts.lock().unwrap().insert(start, times);
+	}
+
+	/// Reset every lite-07 group stream this side has open at its next write, as a publisher
+	/// making room for a higher priority one does.
+	pub fn lose_groups(&self) {
+		self.side.losses.fetch_add(1, Ordering::Relaxed);
+	}
+
+	/// How many more streams of the group starting at `start` will be cut.
+	pub fn cuts_left(&self, start: u64) -> usize {
+		self.side.cuts.lock().unwrap().get(&start).copied().unwrap_or(0)
+	}
+
 	/// Report no datagram support from now on, as qmux or WebSocket does.
 	pub fn disable_datagrams(&self) {
 		self.side.no_datagrams.store(true, Ordering::Relaxed);
@@ -1014,6 +1354,16 @@ impl MockSession {
 	/// through it without sleeping.
 	pub fn set_latency(&self, latency: Duration) {
 		*self.side.conn.latency.lock().unwrap() = latency;
+	}
+
+	/// Send at `rate` bits per second from now on, behind a queue holding up to `queue` of delay.
+	pub fn set_bottleneck(&self, rate: u64, queue: Duration) {
+		*self.side.pipe.limit.lock().unwrap() = Some((rate, queue));
+	}
+
+	/// Delay subsequent unidirectional writes so bidirectional requests can overtake them.
+	pub fn delay_unis(&self, delay: Duration) {
+		*self.side.conn.uni_delay.lock().unwrap() = delay;
 	}
 
 	/// The code and reason the connection was closed with, once either side closed it.
@@ -1031,14 +1381,31 @@ impl MockSession {
 		self.side.history.opened.read().clone()
 	}
 
+	/// How many bidi streams of `kind` this side opened and still sends on.
+	pub fn open_bidis(&self, kind: u8) -> usize {
+		let count = |types: &kio::Shared<Vec<u8>>| types.read().iter().filter(|typ| **typ == kind).count();
+		count(&self.side.history.opened) - count(&self.side.history.retired)
+	}
+
+	/// Whether it carries a Kixel link rather than a session of its own.
+	pub fn is_link(&self) -> bool {
+		poll::Session::protocol(&self.inner) == Some(kixel_net::ALPN)
+	}
+
 	/// What this side wrote, after the stream type, on each uni stream it opened whose
 	/// first byte is `kind`.
 	pub fn uni_writes(&self, kind: u8) -> Vec<Vec<u8>> {
-		Self::writes(&self.side.uni_writes.lock().unwrap(), kind)
+		self.writes(&self.side.uni_writes.lock().unwrap(), kind)
 	}
 
-	/// Log what this side writes on each bidi stream it opens from now on (see
-	/// [`Self::bidi_writes`]).
+	/// Say `bytes` on the uni stream of `kind` this side has open, ahead of what its session next
+	/// writes there, as a peer that breaks the protocol.
+	pub fn interject(&self, kind: u8, bytes: &[u8]) {
+		*self.side.interjected.lock().unwrap() = Some((kind, bytes.to_vec()));
+	}
+
+	/// Log what each side writes on each bidi stream this one opens from now on (see
+	/// [`Self::bidi_writes`] and [`Self::bidi_replies`]).
 	pub fn record_bidi_writes(&self) {
 		self.side.bidi_writes.lock().unwrap().get_or_insert_default();
 	}
@@ -1046,17 +1413,54 @@ impl MockSession {
 	/// What this side wrote, after the stream type, on each bidi stream it opened since
 	/// [`Self::record_bidi_writes`] whose first byte is `kind`.
 	pub fn bidi_writes(&self, kind: u8) -> Vec<Vec<u8>> {
-		Self::writes(
-			self.side.bidi_writes.lock().unwrap().as_deref().unwrap_or_default(),
-			kind,
-		)
+		let logs = self.side.bidi_writes.lock().unwrap();
+		let sent = logs.iter().flatten().map(|[sent, _]| sent.clone()).collect::<Vec<_>>();
+		self.writes(&sent, kind)
 	}
 
-	fn writes(streams: &[WriteLog], kind: u8) -> Vec<Vec<u8>> {
+	/// Only a CANCEL by the opener ends a span, even if the writer has gone away.
+	pub fn bidi_spans(&self, kind: u8) -> Vec<(Vec<u8>, BidiSpan)> {
+		self.side
+			.history
+			.sent
+			.lock()
+			.unwrap()
+			.iter()
+			.enumerate()
+			.filter_map(|(start, (log, cancelled, ended))| {
+				let bytes = log.lock().unwrap();
+				self.is_kind(&bytes, kind).then(|| {
+					(
+						bytes[1..].to_vec(),
+						BidiSpan {
+							start,
+							cancelled: *cancelled,
+							ended: *ended,
+						},
+					)
+				})
+			})
+			.collect()
+	}
+
+	/// What the peer wrote back on each stream [`Self::bidi_writes`] counts.
+	pub fn bidi_replies(&self, kind: u8) -> Vec<Vec<u8>> {
+		let logs = self.side.bidi_writes.lock().unwrap();
+		(logs.iter().flatten())
+			.filter(|[sent, _]| self.is_kind(&sent.lock().unwrap(), kind))
+			.map(|[_, reply]| reply.lock().unwrap().clone())
+			.collect()
+	}
+
+	fn is_kind(&self, bytes: &[u8], kind: u8) -> bool {
+		(bytes.first()).is_some_and(|first| lite_kind(&self.inner, *first) == kind)
+	}
+
+	fn writes(&self, streams: &[WriteLog], kind: u8) -> Vec<Vec<u8>> {
 		streams
 			.iter()
 			.map(|stream| stream.lock().unwrap().clone())
-			.filter(|bytes| bytes.first() == Some(&kind))
+			.filter(|bytes| self.is_kind(bytes, kind))
 			.map(|bytes| bytes[1..].to_vec())
 			.collect()
 	}
@@ -1110,6 +1514,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 		inner,
 		side: Arc::new(Side {
 			conn: conn.clone(),
+			pipe: Default::default(),
 			out: out.clone(),
 			inc: inc.clone(),
 			withheld: Default::default(),
@@ -1119,6 +1524,8 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			uni_writes: Default::default(),
 			bidi_writes: Default::default(),
 			resets: Default::default(),
+			cuts: Default::default(),
+			losses: Default::default(),
 			stats: Default::default(),
 			stats_reads: Default::default(),
 			panic_on_stats: Default::default(),
@@ -1129,6 +1536,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			probe: Default::default(),
 			withhold_close: Default::default(),
 			closed_here: Default::default(),
+			interjected: Default::default(),
 		}),
 	};
 

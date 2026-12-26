@@ -1,9 +1,9 @@
-//! Group spans and frame timestamps checked exhaustively with [`kla`].
+//! Group spans and frame timestamps checked exhaustively with [`klaw`].
 //!
-//! A state is the history of producer calls a track accepted, timed or scale-less (whose
-//! frames each sit at their group's key, so only an end makes a span past it). Each step replays that
-//! history on a fresh track through the real [`track::Producer`] and [`group::Producer`] and
-//! adds one more call, which is disabled when the producer refuses it. Groups are opened as a
+//! A history records producer calls on a track, timed or scale-less (whose
+//! frames each sit at their group's key, so only an end makes a span past it). Each candidate
+//! replays on a fresh track through the real [`track::Producer`] and [`group::Producer`].
+//! A refused call disables the candidate. Groups are opened as a
 //! publisher does and as a lite session opens a whole received group, so a peer's
 //! overlapping spans are explored too: every reachable history replays without a panic. A
 //! refused call may abort its group, which only removes a span; the model drops that side
@@ -18,7 +18,7 @@
 //! [`track::Rule::Received`]).
 
 use bytes::Bytes;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, History};
 
 use crate::{Timestamp, broadcast, frame::Frame, group, track};
 
@@ -26,7 +26,7 @@ use crate::{Timestamp, broadcast, frame::Frame, group, track};
 const TIMES: [u64; 3] = [1, 2, 3];
 
 /// One producer call, naming a group by the order the history created it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
 	/// [`track::Producer::append_group`] with frame 0 at the time.
 	Append(u64),
@@ -110,42 +110,20 @@ fn replay(ops: &[Op], timed: bool) -> Option<Vec<Span>> {
 	Some(spans)
 }
 
-/// The accepted calls, the deepest history explored, and whether the track is timed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Spans {
-	ops: Vec<Op>,
-	depth: usize,
 	timed: bool,
 }
 
-impl Spans {
-	fn new(depth: usize, timed: bool) -> Self {
-		Self {
-			ops: Vec::new(),
-			depth,
-			timed,
-		}
-	}
-}
-
-impl Machine for Spans {
+impl History for Spans {
 	type Event = Op;
-	type Output = ();
+	type Observation = Vec<Span>;
 
-	fn step(&mut self, op: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.ops.push(op);
-		match replay(&self.ops, self.timed) {
-			Some(_) => Ok(()),
-			None => {
-				self.ops.pop();
-				Err(Disabled)
-			}
-		}
+	fn replay(&self, ops: &[Op]) -> Result<Self::Observation, Disabled> {
+		replay(ops, self.timed).ok_or(Disabled)
 	}
 
-	fn invariant(&self) -> Result<(), &'static str> {
-		let spans = replay(&self.ops, self.timed).ok_or("HistoryReplays")?;
-		for span in &spans {
+	fn invariant(&self, spans: &Self::Observation) -> Result<(), &'static str> {
+		for span in spans {
 			if span.frames.first() != Some(&span.start) || !span.frames.is_sorted() {
 				return Err("FramesOrdered");
 			}
@@ -153,8 +131,8 @@ impl Machine for Spans {
 				return Err("EndCoversFrames");
 			}
 		}
-		for a in &spans {
-			for b in &spans {
+		for a in spans {
+			for b in spans {
 				if a.end.is_some_and(|end| a.start < b.start && b.start < end) {
 					return Err("StartOutsideSpans");
 				}
@@ -167,27 +145,9 @@ impl Machine for Spans {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Spans {
-	/// Only the depth bound ends a history: every shorter one has an event left to take.
-	fn quiet(&self) -> Result<(), &'static str> {
-		if self.ops.len() >= self.depth {
-			Ok(())
-		} else {
-			Err("Deadlock")
-		}
-	}
-
-	fn events(&self, out: &mut Vec<Op>) {
-		if self.ops.len() >= self.depth {
-			return;
-		}
-		let groups = self
-			.ops
-			.iter()
-			.filter(|op| matches!(op, Op::Append(_) | Op::Create(_) | Op::Receive(_)))
-			.count();
+	fn events(&self, _: &[Op], spans: &Self::Observation, out: &mut Vec<Op>) {
+		let groups = spans.len();
 		for time in TIMES {
 			out.extend([Op::Append(time), Op::Create(time), Op::Receive(time)]);
 			for index in 0..groups {
@@ -202,7 +162,7 @@ impl Explore for Spans {
 #[test]
 #[cfg_attr(miri, ignore = "replays tens of thousands of histories")]
 fn spans_never_overlap() {
-	let stats = kla::checker(Spans::new(4, true)).check().unwrap();
+	let stats = klaw::history(Spans { timed: true }, 4).check().unwrap();
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -233,18 +193,15 @@ fn only_a_received_group_shares_the_next_start() {
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of histories")]
 fn scale_less_spans_never_overlap() {
-	let stats = kla::checker(Spans::new(4, false)).check().unwrap();
+	let stats = klaw::history(Spans { timed: false }, 4).check().unwrap();
 	assert!(stats.distinct > 100, "{stats:?}");
 }
 
 /// Apply `ops` from the empty history of a track, timed or scale-less, each one accepted, then
 /// return whether the producer takes `last`.
 fn takes(timed: bool, ops: &[Op], last: Op) -> bool {
-	let mut state = Spans::new(ops.len() + 1, timed);
-	for &op in ops {
-		state.step(op, &mut Vec::new()).expect("accepted");
-	}
-	state.step(last, &mut Vec::new()).is_ok()
+	assert!(replay(ops, timed).is_some(), "accepted prefix: {ops:?}");
+	replay(&[ops, &[last]].concat(), timed).is_some()
 }
 
 /// The shortest overlaps the search found before producers enforced the span rule, each now

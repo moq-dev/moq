@@ -200,6 +200,7 @@ fn ingest(mut data: &[u8]) -> bool {
 				};
 				data = rest;
 				let offset = i64::from(i32::from_le_bytes(*ntp));
+				#[expect(clippy::disallowed_types, reason = "str0m sender reports carry SystemTime")]
 				let start = std::time::SystemTime::from(kio::clock::Manual::WALL_START);
 				let ntp_time = match offset.is_negative() {
 					true => start.checked_sub(std::time::Duration::from_millis(offset.unsigned_abs())),

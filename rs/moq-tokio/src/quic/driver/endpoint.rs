@@ -40,7 +40,7 @@ pub use kuic::endpoint::{CidGenerator, Config, ConnectError};
 
 /// How long [`Endpoint::close`] waits on its connections before it logs which ones.
 ///
-/// A closing period is three PTOs, so a close this slow is not a peer that is merely slow to answer.
+/// A closing period is at most three PTOs, so a close this slow is not a peer that is merely slow to answer.
 pub(super) const CLOSE_STALL: Duration = Duration::from_secs(5);
 
 /// The UDP socket an [`Endpoint`] runs on: a std [`UdpSocket`](std::net::UdpSocket), or an
@@ -55,6 +55,14 @@ enum SocketKind {
 }
 
 impl Socket {
+	/// Whether an IPv6 socket reaches IPv4 too, which only a real one is asked
+	fn is_dual_stack(&self) -> bool {
+		match &self.0 {
+			SocketKind::Std(socket) => crate::bind::udp_is_dual_stack(socket),
+			SocketKind::Custom(_) => false,
+		}
+	}
+
 	/// Register a real socket with the QUIC reactor
 	fn into_async(self) -> io::Result<Box<dyn AsyncUdpSocket>> {
 		match self.0 {
@@ -76,7 +84,15 @@ impl From<Box<dyn AsyncUdpSocket>> for Socket {
 	}
 }
 
-/// Why an [`Endpoint`] could not start or switch sockets
+/// Where an [`Endpoint`]'s socket is bound
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Local {
+	pub(crate) addr: SocketAddr,
+	/// Whether an IPv6 socket reaches IPv4 destinations as well as its own family
+	pub(crate) dual_stack: bool,
+}
+
+/// Why an [`Endpoint`] could not start
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -113,6 +129,43 @@ impl WeakEndpoint {
 	}
 }
 
+/// A socket ready for an [`Endpoint`] to switch to, which still runs on its own until
+/// [`commit`](Self::commit)
+pub(crate) struct Rebind {
+	endpoint: Endpoint,
+	socket: Box<dyn AsyncUdpSocket>,
+	local: Local,
+}
+
+impl Rebind {
+	/// Move the endpoint and every connection on it to the socket, or drop the socket and return
+	/// `false` if the endpoint closed, since nothing would read it
+	///
+	/// Each live connection sends a PING at once, so the peer follows it without waiting for the
+	/// application or the keep-alive to send. Incoming connections, and connections to peers the
+	/// new address cannot reach, are lost.
+	#[must_use]
+	pub(crate) fn commit(self) -> bool {
+		let endpoint = &self.endpoint.inner;
+		let mut state = endpoint.state.lock();
+		if !state.recv_state.connections.lifecycle.is_running() {
+			return false;
+		}
+		state.prev_socket = endpoint.slot.replace(self.socket);
+		state.local = self.local;
+
+		for sender in state.recv_state.connections.senders.values() {
+			// Ignoring errors from dropped connections
+			let _ = sender.send(ConnectionEvent::Rebind);
+		}
+		if let Some(driver) = state.driver.take() {
+			// Ensure the driver can register for wake-ups from the new socket
+			driver.wake();
+		}
+		true
+	}
+}
+
 impl Endpoint {
 	pub(crate) fn downgrade(&self) -> WeakEndpoint {
 		WeakEndpoint(Arc::downgrade(&self.inner.0))
@@ -139,15 +192,19 @@ impl Endpoint {
 			SocketKind::Std(_) => runtime.quic_io()?,
 			SocketKind::Custom(_) => runtime.clone(),
 		};
+		let dual_stack = socket.is_dual_stack();
 		let socket = wrap(socket.into_async()?);
-		let addr = socket.local_addr()?;
+		let local = Local {
+			addr: socket.local_addr()?,
+			dual_stack,
+		};
 		let allow_mtud = !socket.may_fragment();
 		let max_receive_segments = socket.max_receive_segments();
 		let max_udp_payload_size = config.max_udp_payload_size;
 		let rc = EndpointRef::new(
 			Slot::new(socket),
 			kuic::endpoint::Endpoint::new(config, allow_mtud)?,
-			addr,
+			local,
 			max_udp_payload_size,
 			max_receive_segments,
 			runtime,
@@ -213,14 +270,11 @@ impl Endpoint {
 		if !endpoint.recv_state.connections.lifecycle.is_running() {
 			return Err(ConnectError::EndpointStopping);
 		}
-		if addr.is_ipv6() && !endpoint.ipv6 {
+		let ipv6 = endpoint.local.addr.is_ipv6();
+		if addr.is_ipv6() && !ipv6 {
 			return Err(ConnectError::InvalidRemoteAddress(addr));
 		}
-		let addr = if endpoint.ipv6 {
-			SocketAddr::V6(ensure_ipv6(addr))
-		} else {
-			addr
-		};
+		let addr = if ipv6 { SocketAddr::V6(ensure_ipv6(addr)) } else { addr };
 
 		let dial = kuic::endpoint::Dial {
 			config,
@@ -235,38 +289,43 @@ impl Endpoint {
 			.insert(ch, conn, slot, &self.inner.runtime))
 	}
 
-	/// Switch to a new UDP socket
+	/// Register `socket` for this endpoint to switch to with [`Rebind::commit`]
 	///
-	/// Allows the endpoint's address to be updated live, affecting all active connections. Incoming
-	/// connections and connections to servers unreachable from the new address will be lost.
-	///
-	/// On error, the old UDP socket is retained. Only tests switch sockets: on a closed endpoint
-	/// this would bind a port that nothing reads.
+	/// On error, or without a commit, the endpoint keeps the socket it has.
+	pub(crate) fn prepare_rebind(&self, socket: impl Into<Socket>) -> io::Result<Rebind> {
+		let socket = socket.into();
+		let dual_stack = socket.is_dual_stack();
+		// The caller may run elsewhere, on a runtime that ends before the endpoint does.
+		let _runtime = self.inner.runtime.enter();
+		let socket = socket.into_async()?;
+		let local = Local {
+			addr: socket.local_addr()?,
+			dual_stack,
+		};
+		Ok(Rebind {
+			endpoint: self.clone(),
+			socket,
+			local,
+		})
+	}
+
+	/// Switch to `socket`, failing if it cannot be registered or the endpoint closed
 	#[cfg(test)]
-	pub(crate) fn rebind(&self, socket: impl Into<Socket>) -> Result<(), Error> {
-		let socket = socket.into().into_async()?;
-		let addr = socket.local_addr()?;
-		let mut inner = self.inner.state.lock();
-		inner.prev_socket = self.inner.slot.replace(socket);
-		inner.local_addr = addr;
-		inner.ipv6 = addr.is_ipv6();
-
-		// Update connection socket references
-		for sender in inner.recv_state.connections.senders.values() {
-			// Ignoring errors from dropped connections
-			let _ = sender.send(ConnectionEvent::Rebind);
+	pub(crate) fn rebind(&self, socket: impl Into<Socket>) -> io::Result<()> {
+		match self.prepare_rebind(socket)?.commit() {
+			true => Ok(()),
+			false => Err(io::ErrorKind::NotConnected.into()),
 		}
-		if let Some(driver) = inner.driver.take() {
-			// Ensure the driver can register for wake-ups from the new socket
-			driver.wake();
-		}
-
-		Ok(())
 	}
 
 	/// Get the local `SocketAddr` the underlying socket is bound to
 	pub fn local_addr(&self) -> SocketAddr {
-		self.inner.state.lock().local_addr
+		self.local().addr
+	}
+
+	/// Where the socket is bound and what it reaches, read together since a rebind moves both
+	pub(crate) fn local(&self) -> Local {
+		self.inner.state.lock().local
 	}
 
 	/// Whether the endpoint still accepts new dials.
@@ -654,12 +713,11 @@ pub(crate) struct State {
 	/// During an active migration, abandoned_socket receives traffic
 	/// until the first packet arrives on the new socket.
 	prev_socket: Option<Box<dyn AsyncUdpSocket>>,
-	/// The address the current socket is bound to, kept once the socket is released
-	local_addr: SocketAddr,
+	/// Where the current socket is bound, kept once the socket is released
+	local: Local,
 	inner: kuic::endpoint::Endpoint,
 	recv_state: RecvState,
 	driver: Option<Waker>,
-	ipv6: bool,
 	events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
 	/// Connections in the process of being accepted
 	pending_accepts: usize,
@@ -697,9 +755,10 @@ impl State {
 		)?;
 		// Give forwards their own turn even when the public socket is still readable.
 		let forwards = match self.forward.as_mut() {
-			Some(forward) => self
-				.recv_state
-				.poll_forwards(cx, &mut self.inner, forward, self.ipv6, slot)?,
+			Some(forward) => {
+				self.recv_state
+					.poll_forwards(cx, &mut self.inner, forward, self.local.addr.is_ipv6(), slot)?
+			}
 			None => false,
 		};
 		if poll_res.received_connection_packet {
@@ -917,7 +976,7 @@ impl EndpointRef {
 	pub(crate) fn new(
 		slot: Slot,
 		inner: kuic::endpoint::Endpoint,
-		local_addr: SocketAddr,
+		local: Local,
 		max_udp_payload_size: u16,
 		max_receive_segments: usize,
 		runtime: crate::runtime::Spawner,
@@ -936,9 +995,8 @@ impl EndpointRef {
 				idle_waiters: kio::WaiterList::new(),
 				all_draining_waiters: kio::WaiterList::new(),
 				prev_socket: None,
-				local_addr,
+				local,
 				inner,
-				ipv6: local_addr.is_ipv6(),
 				events,
 				driver: None,
 				recv_state,

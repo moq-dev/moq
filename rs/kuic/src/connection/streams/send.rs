@@ -78,6 +78,7 @@ impl Send {
 		if let Some(stop) = self.stopped {
 			Err(Error::Stopped(stop.code()))
 		} else if self.state == SendState::Ready {
+			self.pending.finish();
 			self.state = SendState::DataSent {
 				finish_acked: false,
 				fin_pending: true,
@@ -89,10 +90,10 @@ impl Send {
 	}
 
 	/// Queue as much of `data` as `limit` and the stream's flow control allow, or `None` when
-	/// neither has room.
+	/// either has no room.
 	///
-	/// Each chunk is taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes) source
-	/// splits off without copying.
+	/// All but small chunks are taken with [`Buf::copy_to_bytes`], which a
+	/// [`Bytes`](bytes::Bytes) source splits off without copying.
 	pub(super) fn write(&mut self, data: &mut impl Buf, limit: u64) -> Result<Option<usize>, Error> {
 		// A stop wins over the finish or reset it interrupted, as in `end`
 		if let Some(stop) = self.stopped {
@@ -109,19 +110,8 @@ impl Send {
 		if budget == 0 || limit == 0 {
 			return Ok(None);
 		}
-		let mut limit = usize::try_from(limit.min(budget)).unwrap_or(usize::MAX);
-
-		let mut written = 0;
-		while limit > 0 {
-			let take = data.chunk().len().min(limit);
-			if take == 0 {
-				break;
-			}
-			self.pending.write(data.copy_to_bytes(take));
-			limit -= take;
-			written += take;
-		}
-		Ok(Some(written))
+		let limit = usize::try_from(limit.min(budget)).unwrap_or(usize::MAX);
+		Ok(Some(self.pending.write(data, limit)))
 	}
 
 	/// How the stream ended, if it has: a peer's stop, or a quiesce's, wins over the end it
@@ -458,12 +448,11 @@ impl<'a> Stream<'a> {
 
 	/// Queue as much of `data` as the stream and connection accept now, returning how many bytes
 	///
-	/// Each chunk is taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes) source
-	/// splits off without copying. Pending registers `waiter` until flow control or the send
-	/// buffer has room, the peer stops the stream, or it is finished, reset, or released. Fails
-	/// with [`Error::Stopped`] and the code from then until [`Self::release`] once the stream
-	/// was stopped, even if it was since reset, and with [`Error::ConnectionLost`] once the
-	/// connection is lost.
+	/// All but small chunks are taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes)
+	/// source splits off without copying. Pending registers `waiter` until flow control or the send
+	/// buffer has room, the peer stops the stream, or it is finished, reset, or released. Fails with
+	/// [`Error::Stopped`] and the code from then until [`Self::release`] once the stream was stopped,
+	/// even if it was since reset, and with [`Error::ConnectionLost`] once the connection is lost.
 	///
 	/// Use `&kio::Waiter::noop()` to poll without waiting. A blocked poll can still queue
 	/// DATA_BLOCKED or STREAM_DATA_BLOCKED for the peer.
@@ -545,6 +534,13 @@ impl<'a> Stream<'a> {
 			}
 		};
 		let Some(written) = written else {
+			// Report both limits before sleeping. Either can rise without waking the writer
+			// while the other still blocks it.
+			if stream.offset() == stream.max_data && stream.data_blocked_limit != Some(stream.max_data) {
+				stream.data_blocked_limit = Some(stream.max_data);
+				self.pending.stream_data_blocked.insert(self.id);
+				self.state.waits.wake_transmit();
+			}
 			if limit == 0 {
 				trace!(
 					stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
@@ -576,10 +572,6 @@ impl<'a> Stream<'a> {
 						self.state.waits.wake_transmit();
 					}
 				}
-			} else if stream.data_blocked_limit != Some(stream.max_data) {
-				stream.data_blocked_limit = Some(stream.max_data);
-				self.pending.stream_data_blocked.insert(self.id);
-				self.state.waits.wake_transmit();
 			}
 			return Ok(None);
 		};
@@ -692,6 +684,7 @@ impl<'a> Stream<'a> {
 		};
 		let was_pending = stream.is_pending();
 		stream.finish()?;
+		self.pending.drop_stream_data_blocked(self.id);
 		if !was_pending {
 			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
 		}
@@ -887,6 +880,7 @@ impl<'a> Stream<'a> {
 		// credit based on the final offset communicated in the RESET_STREAM frame we send.
 		let buffered = stream.pending.buffered();
 		let send = stream.reset(error_code, reliable_size, ahead);
+		self.pending.drop_stream_data_blocked(self.id);
 		self.state.admission.remove(self.id, &mut stream.blocked);
 		self.state.buffered_data -= buffered - stream.pending.buffered();
 		// The reset may drop the last of what the peer had yet to acknowledge, which a quiesce
@@ -898,7 +892,7 @@ impl<'a> Stream<'a> {
 			self.state.pending.remove(&mut stream.slot);
 		}
 		if let Some(reliable_size) = send {
-			self.pending.reset_stream.push((self.id, reliable_size));
+			self.pending.reset_stream.insert(self.id, reliable_size);
 			self.state.waits.wake_transmit();
 		}
 		if waiting {

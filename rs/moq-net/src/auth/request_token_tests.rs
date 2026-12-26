@@ -1,5 +1,5 @@
 use super::*;
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 fn token(value: &[u8], kind: u64) -> crate::setup::Token {
 	crate::setup::Token {

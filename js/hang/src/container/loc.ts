@@ -7,6 +7,9 @@
  * length-prefixed bytes. Only 0x08 (Timescale) and 0x10 (Timestamp) are read; every other
  * property is skipped on decode and never written on encode.
  *
+ * Timestamps and timescales are held as a `number`, so {@link decode} refuses one above
+ * `Number.MAX_SAFE_INTEGER` (2^53 - 1) rather than rounding it. The wire allows 62 bits.
+ *
  * @module
  */
 
@@ -64,7 +67,10 @@ function micros(frame: Frame): Duration {
 
 /** A LOC frame: the codec bitstream plus its timing properties. */
 export interface Frame {
-	/** Presentation timestamp, in units of {@link timescale}, or of the catalog's default when it is absent. */
+	/**
+	 * Presentation timestamp, in units of {@link timescale}, or of the catalog's default when it is absent.
+	 * At most `Number.MAX_SAFE_INTEGER`.
+	 */
 	timestamp: number;
 	/** Per-frame timescale override (property 0x08), absent when the frame relies on the catalog's default. */
 	timescale?: Time.Timescale;
@@ -86,7 +92,10 @@ const PROP_TIMESTAMP_ID = BigInt(PROP_TIMESTAMP);
 const PROP_TIMESTAMP_DRAFT03_ID = BigInt(PROP_TIMESTAMP_DRAFT03);
 const U64_MAX = 2n ** 64n - 1n;
 
-/** Decode one LOC frame. Throws on malformed input or a missing timestamp. */
+/**
+ * Decode one LOC frame. Throws on malformed input, a missing or repeated timestamp, a repeated
+ * timescale, or either one above `Number.MAX_SAFE_INTEGER`.
+ */
 export function decode(buf: Uint8Array): Frame {
 	const [propsLen, afterLen] = Varint.decode(buf);
 	if (afterLen.byteLength < propsLen) {
@@ -108,8 +117,10 @@ export function decode(buf: Uint8Array): Frame {
 		cursor = afterDelta;
 
 		if (abs === PROP_TIMESTAMP_ID || abs === PROP_TIMESTAMP_DRAFT03_ID) {
+			if (timestamp !== undefined) throw new Error("loc: repeated timestamp property");
 			[timestamp, cursor] = Varint.decode(cursor);
 		} else if (abs === PROP_TIMESCALE_ID) {
+			if (timescale !== undefined) throw new Error("loc: repeated timescale property");
 			let value: number;
 			[value, cursor] = Varint.decode(cursor);
 			// A zero timescale would divide by zero.

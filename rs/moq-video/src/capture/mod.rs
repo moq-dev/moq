@@ -21,6 +21,8 @@ use crate::{Error, Frame, FrameRate, Output};
 mod channel;
 use channel::FrameChannel;
 
+pub mod cursor;
+
 /// Type-erased keep-alive for a capture backend, dropped to release the device.
 #[cfg(not(target_os = "ios"))]
 type Keepalive = Box<dyn std::any::Any + Send>;
@@ -51,7 +53,6 @@ mod x11;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pipewire;
 
-/// System-picked screen or window selection and its restore grant.
 #[cfg(any(all(target_os = "linux", feature = "pipewire"), test))]
 pub mod portal;
 
@@ -111,7 +112,7 @@ pub enum Source {
 	/// The id is the opaque value [`displays`] reports. Linux supports X11
 	/// displays only, including XWayland's `x11:` ids; on Wayland the main
 	/// display and any other id are refused, so ask the system picker with
-	/// [`Source::Portal`] instead.
+	/// `Source::Portal` instead.
 	///
 	/// On iOS the main display is this app's own screen, captured through
 	/// ReplayKit after the user agrees to a system prompt; no other id exists.
@@ -134,6 +135,16 @@ pub enum Source {
 	/// Restoration depends on compositor support.
 	#[cfg(all(target_os = "linux", feature = "pipewire"))]
 	Portal(portal::Selection),
+
+	/// A screen or window on a Linux portal session the caller already started,
+	/// so one consent dialog can cover both seeing and controlling it.
+	///
+	/// [`Config::cursor`] must match the session's
+	/// [cursor mode](portal::CursorMode): [`Cursor::Drawn`] needs `Embedded`,
+	/// [`Cursor::Hidden`] needs `Hidden` or `Metadata`, and [`Cursor::Separate`]
+	/// needs `Metadata`.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	PortalSession(portal::Session),
 }
 
 /// The default camera, matching the historical `Config::default()`.
@@ -164,6 +175,8 @@ impl Source {
 			Self::App(id) => format!("app:{id}"),
 			#[cfg(all(target_os = "linux", feature = "pipewire"))]
 			Self::Portal(selection) => format!("portal:{:?}", selection.kind()),
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			Self::PortalSession(session) => format!("portal:{}", session.stream().node_id),
 		}
 	}
 }
@@ -307,8 +320,8 @@ pub struct Config {
 	pub height: Option<u32>,
 	/// Preferred exact frame rate.
 	pub framerate: Option<FrameRate>,
-	/// What happens to the mouse cursor. Screen/window/app sources only;
-	/// ignored by cameras. Defaults to [`Cursor::Drawn`].
+	/// What happens to the mouse cursor. Cameras have none, so they ignore it but
+	/// refuse [`Cursor::Separate`]. Defaults to [`Cursor::Drawn`].
 	pub cursor: Cursor,
 	/// Where captured pixels live. Defaults to [`Output::Native`]: whatever the
 	/// platform captures into, a GPU surface or CPU pixels.
@@ -337,6 +350,20 @@ pub enum Cursor {
 	Drawn,
 	/// Left out of the frames.
 	Hidden,
+	/// Left out of the frames and reported beside them, through
+	/// [`Stream::cursor`], so a viewer can draw it without waiting for a frame.
+	///
+	/// [`open`] fails with [`Error::Unsupported`] where the system cannot report
+	/// the cursor's position and shape:
+	/// - A camera, and iOS, have no cursor.
+	/// - On X11, the server needs the XFixes extension. XWayland's `x11:` ids are
+	///   refused, since it only sees the pointer over its own windows.
+	/// - A desktop portal needs the metadata cursor mode, which GNOME and KDE
+	///   have and wlroots does not. A caller's own session must have been started
+	///   with it.
+	/// - macOS reports other applications' cursors only through a deprecated API,
+	///   so a later version may refuse this.
+	Separate,
 }
 
 impl Cursor {
@@ -346,7 +373,7 @@ impl Cursor {
 	pub(crate) fn drawn(self) -> bool {
 		match self {
 			Self::Drawn => true,
-			Self::Hidden => false,
+			Self::Hidden | Self::Separate => false,
 		}
 	}
 }
@@ -374,6 +401,14 @@ pub struct Stream {
 	/// The turn that shows the pictures upright, as the backend follows it, or
 	/// `None` when the backend reports none.
 	rotation: Option<Arc<Rotation>>,
+	/// The pointer of a [`Cursor::Separate`] capture.
+	cursor: Option<cursor::Consumer>,
+	/// Follows that pointer, on a system whose frames do not carry it.
+	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+	_sampler: Option<cursor::Sampler>,
+	/// The stream the portal described, for a portal capture.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	portal: Option<portal::Stream>,
 	/// Keeps the backend alive and releases it on drop. Type-erased because it
 	/// differs per platform (objc session + delegate, or pump-thread guard).
 	_backend: Keepalive,
@@ -387,7 +422,10 @@ pub(crate) struct Rotation(std::sync::atomic::AtomicU8);
 impl Rotation {
 	/// Follow a clockwise turn in degrees, rounded to the nearest quarter. A
 	/// non-finite angle, which no system reports, is ignored.
-	#[cfg_attr(not(ios_capture), allow(dead_code, reason = "only iOS backends report a turn"))]
+	#[cfg_attr(
+		not(any(ios_capture, test)),
+		expect(dead_code, reason = "only iOS backends report a turn")
+	)]
 	pub(crate) fn set(&self, degrees: f64) {
 		if !degrees.is_finite() {
 			return;
@@ -424,15 +462,33 @@ impl Stream {
 			output: Output::Native,
 			pending,
 			rotation: None,
+			cursor: None,
+			#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+			_sampler: None,
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			portal: None,
 			_backend: backend,
 		}
 	}
 
 	/// Report the turn `rotation` follows.
-	#[cfg_attr(not(apple_capture), allow(dead_code, reason = "only Apple backends report a turn"))]
+	#[cfg(any(apple_capture, all(test, feature = "openh264")))]
 	fn with_rotation(mut self, rotation: Arc<Rotation>) -> Self {
 		self.rotation = Some(rotation);
 		self
+	}
+
+	/// Report the pointer by sampling it, for a system whose frames do not carry
+	/// it. `open` runs on the sampling thread and returns the sampling function.
+	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+	async fn sample_cursor<S>(mut self, open: impl FnOnce() -> Result<S, Error> + Send + 'static) -> Result<Self, Error>
+	where
+		S: FnMut() -> Result<Option<cursor::Pointer>, Error>,
+	{
+		let (sampler, cursor) = cursor::Sampler::spawn(self.chan.clone(), open).await?;
+		self.cursor = Some(cursor);
+		self._sampler = Some(sampler);
+		Ok(self)
 	}
 
 	/// The clockwise turn in degrees (0, 90, 180, or 270) that shows the
@@ -492,6 +548,24 @@ impl Stream {
 	/// Human-readable label for the selected capture source.
 	pub fn label(&self) -> &str {
 		&self.label
+	}
+
+	/// The pointer over the captured area, in the frames' pixels and on their
+	/// timeline. `None` unless [`Config::cursor`] is [`Cursor::Separate`].
+	///
+	/// It moves between frames, so read it from a task of its own.
+	pub fn cursor(&self) -> Option<cursor::Consumer> {
+		self.cursor.clone()
+	}
+
+	/// The portal's description of the captured stream, whose
+	/// [`mapping_id`](portal::Stream::mapping_id),
+	/// [`position`](portal::Stream::position), and [`size`](portal::Stream::size)
+	/// place the frames in the compositor's coordinate space. `None` unless the
+	/// source is [`Source::Portal`] or [`Source::PortalSession`].
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	pub fn portal(&self) -> Option<&portal::Stream> {
+		self.portal.as_ref()
 	}
 
 	/// Current time in this stream's private capture timeline.
@@ -573,6 +647,14 @@ pub async fn open(config: &Config) -> Result<Stream, Error> {
 }
 
 async fn open_source(config: &Config) -> Result<Stream, Error> {
+	// Every screen backend decides for itself whether it can report the cursor.
+	if config.cursor == Cursor::Separate {
+		if let Source::Camera(_) = config.source {
+			return Err(Error::Unsupported("a camera has no cursor to report".to_string()));
+		}
+		#[cfg(target_os = "ios")]
+		return Err(Error::Unsupported("iOS has no cursor to report".to_string()));
+	}
 	match &config.source {
 		Source::Camera(device) => {
 			let _ = device;
@@ -652,6 +734,8 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 		}
 		#[cfg(all(target_os = "linux", feature = "pipewire"))]
 		Source::Portal(selection) => pipewire::open(config, selection).await,
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		Source::PortalSession(session) => pipewire::open_session(config, session).await,
 		Source::App(id) => {
 			let _ = id;
 			#[cfg(target_os = "macos")]
@@ -807,10 +891,11 @@ fn assert_capture_send(config: &Config, stream: Stream) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&open(config));
 	is_send(&stream);
+	is_send(&stream.cursor());
 }
 
 /// Listing futures must stay spawnable on a multi-threaded runtime on every backend.
-#[allow(dead_code, reason = "compile-time Send assertions, never called")]
+#[expect(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_listing_send() {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&cameras());

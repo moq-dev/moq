@@ -55,6 +55,7 @@ for crate in openh264 openh264-sys2 wgpu cpal; do
     forbid_crate "$minimal" "$crate" "moq-video minimal"
 done
 run cargo nextest run --locked -p moq-video --no-default-features
+run cargo nextest run --locked -p moq-video --no-default-features --features kodecs-h264-encode -E 'test(/kodecs_h264/)'
 
 # The Vulkan Video shader compiler stays out of default builds.
 defaults=$(tree -p moq-video)
@@ -94,7 +95,8 @@ run cargo nextest run --locked -p moq-video --no-default-features --features pip
 if ((all)); then check -p moq-video --no-default-features --features render; fi
 render=$(tree -p moq-video --no-default-features --features render)
 require_crate "$render" wgpu "moq-video rendering"
-for crate in openh264 openh264-sys2; do
+# Only the platform's own wgpu backend: glow and khronos-egl are the GL one.
+for crate in openh264 openh264-sys2 glow khronos-egl; do
     forbid_crate "$render" "$crate" "moq-video rendering"
 done
 
@@ -114,6 +116,20 @@ transcode_native=$(tree -p moq-transcode --no-default-features --features nvidia
 require_crate "$transcode_native" kodecs-nvenc "moq-transcode native-only"
 for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$transcode_native" "$crate" "moq-transcode native-only"
+done
+
+check -p moq-watch --no-default-features
+watch_minimal=$(tree -p moq-watch --no-default-features)
+for crate in openh264 openh264-sys2 wgpu cpal kodecs-nvenc; do
+    forbid_crate "$watch_minimal" "$crate" "moq-watch minimal"
+done
+
+# The player decodes on the host's hardware out of the box, and links no software
+# codec, renderer, or audio device unless asked.
+watch_defaults=$(tree -p moq-watch)
+require_crate "$watch_defaults" kodecs-nvenc "moq-watch defaults"
+for crate in openh264 openh264-sys2 wgpu cpal; do
+    forbid_crate "$watch_defaults" "$crate" "moq-watch defaults"
 done
 
 check -p moq-audio --no-default-features --features pipewire

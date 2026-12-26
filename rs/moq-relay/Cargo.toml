@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.6"
+version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
@@ -30,6 +30,11 @@ path = "src/main.rs"
 doc = false
 
 [features]
+# The library side of `[kixel]`: the `kixel` module, `Config::kixel`, `cluster::Options::kixel`,
+# `Cluster::tunnels`, and the fixtures that take links. They run the unpublished `kixel-00-wip`
+# wire, so they are exempt from semver: any release may change or remove them. The binary has its
+# flags without it. Off by default and left out of docs.rs.
+_kixel = []
 # A programmatic relay fixture with generated TLS and ephemeral ports, the `sim`
 # network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
 # that routes peer dials over in-memory links or binds them on a simulated QUIC host.
@@ -42,39 +47,36 @@ axum = { workspace = true }
 axum-server = { workspace = true, features = ["tls-rustls-no-provider"] }
 bytes = { workspace = true }
 bytesize = "2.4.2"
-futures = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true }
 http-body = { workspace = true }
-# A 1.0 prerelease: the latest stable (0.16) is still on reqwest 0.12 and
-# reqwest-middleware 0.4, while this line matches reqwest 0.13 below.
-http-cache-reqwest = { version = "1.0.0-alpha.6", features = ["manager-moka", "reqwest-middleware", "url-standard"], default-features = false }
 # Reclaims the socket under a WebSocket upgrade.
 hyper = { workspace = true }
-# `server-auto` reclaims the socket from under the auto builder `axum_server` serves with.
-hyper-util = { workspace = true, features = ["server-auto"] }
+# `server-auto` serves the web listeners, and reclaims the socket from under a WebSocket upgrade.
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
 kio = { workspace = true, features = ["runtime", "serde"] }
+kixel-net = { workspace = true, features = ["_kixel", "async"] }
 # The flow-control limits both QUIC runtimes take, for widening a peer's connection.
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
-moq-net = { workspace = true }
-moq-stats = { workspace = true, features = ["async"] }
-# `_relay` offers the lite-07 `ietf` extension on the relay's own links.
-moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }
+moq-net = { workspace = true, features = ["_kixel", "_loopback"] }
+# `_relay` for `Publisher::hold`, which a relay beside the one it replaces takes.
+moq-stats = { workspace = true, features = ["_relay", "async"] }
+# `_kixel` runs `[kixel]`, and `_relay` offers the lite-07 `ietf` extension on the relay's own links.
+moq-tokio = { workspace = true, features = ["_kixel", "_relay", "env-filter", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
 prometheus-client = "0.26.0"
-qmux = { workspace = true }
+qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
-reqwest-middleware = "0.5"
 rind = { workspace = true }
 rustls = { version = "0.23", features = ["std"], default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["json", "base64"] }
-socket2 = { workspace = true }
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { workspace = true }
 # The upgrade's accept key; qmux runs the frames after it.
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
@@ -92,18 +94,23 @@ moq-uring = { workspace = true, features = ["quic"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # The reuseport group and descriptor passing a handoff carries the sockets with.
 kuic-sock = { workspace = true }
-# `geteuid`, so a handoff only trusts a relay of the same user.
-libc = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+# Signals, polling, and `geteuid` on Linux, and the host's memory on macOS.
+libc = { workspace = true }
 sd-notify = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# The host's memory.
+windows-sys = { version = "0.101", features = ["Win32_System_SystemInformation"] }
+
 [dev-dependencies]
+futures-util = { workspace = true, features = ["async-await"] }
 # An HTTP/2 client, so the admission bench can hold many requests on one connection.
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
 kio = { path = "../kio", features = ["manual", "sim"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 kongest = { path = "../kongest" }
 # relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
 kuic = { path = "../kuic", features = ["_retransmits"] }
@@ -111,10 +118,14 @@ moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
 moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }
+# This crate's own tunnels, for its tests and benches.
+moq-relay = { path = ".", features = ["_kixel"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 pem = { workspace = true }
+pollster = { workspace = true }
+proptest = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }
@@ -135,10 +146,9 @@ moq-uring = { path = "../moq-uring", default-features = false, features = ["_man
 # relay closed its own without rebinding a port another test could take.
 socket2 = { workspace = true, features = ["all"] }
 
-# `raise(SIGINT)` at ourselves, so the shutdown test exercises the real signal
-# path rather than the trigger behind it.
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
+[[bench]]
+name = "activity"
+harness = false
 
 [[bench]]
 name = "http_idle"

@@ -16,6 +16,7 @@
 #[cfg(test)]
 mod test;
 mod watch;
+mod x509;
 
 use crate::provider as crypto;
 use rustls::pki_types::pem::PemObject;
@@ -133,12 +134,12 @@ pub enum Error {
 	IncompleteClientAuth,
 
 	/// The server was given a different number of certificates than keys. They pair by index.
-	#[error("must provide both cert and key")]
+	#[error("certificate and key counts differ")]
 	CertKeyCountMismatch,
 
 	/// The server has no certificate to serve: no cert/key pair, no hostnames to
 	/// generate one for, no in-memory identity, and no resolver.
-	#[error("must provide at least one cert/key pair or generate entry")]
+	#[error("must provide at least one certificate/key pair or generate entry")]
 	NoCertSource,
 
 	/// [`Serve::resolver`] was given a policy with another certificate source.
@@ -284,18 +285,15 @@ fn load_key_pair(
 pub(crate) struct Certified {
 	/// The chain and its rustls signer, in leaf-first order.
 	pub rustls: Arc<rustls::sign::CertifiedKey>,
-	/// The leaf's SHA-256 fingerprint, hex encoded, on the provider that loaded the key, or `None`
-	/// when that provider has no TLS 1.3 SHA-256 suite.
-	pub fingerprint: Option<String>,
+	/// The leaf's details, fingerprinted on the provider that loaded the key.
+	pub details: Certificate,
 }
 
 impl Certified {
 	/// Wrap a loaded signer, fingerprinting its leaf on `provider`.
 	fn signed(provider: &crypto::Provider, rustls: Arc<rustls::sign::CertifiedKey>) -> Self {
-		let fingerprint = sha(provider)
-			.ok()
-			.map(|sha| hex::encode(sha.hash(rustls.cert[0].as_ref())));
-		Self { rustls, fingerprint }
+		let details = Certificate::new(&rustls.cert[0], sha(provider).ok().as_ref());
+		Self { rustls, details }
 	}
 
 	/// The leaf certificate, which is what a fingerprint identifies.
@@ -1166,6 +1164,9 @@ impl Connect {
 	/// server did not send it. A chain the system store verified reaches only the roots
 	/// the server sent. The chain is traced here, once, so call this as the handshake
 	/// completes, and only with a chain that handshake accepted.
+	///
+	/// [`PeerIdentity::expiry`] is the leaf's own `notAfter`, so it can outlast an
+	/// intermediate the handshake relied on.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> Option<PeerIdentity> {
 		if self.insecure.unwrap_or_default() {
 			return None;
@@ -1477,6 +1478,8 @@ impl Listen {
 		certs.load_certs(self)?;
 		let ClientAuth { verifier, roots } = self.client_auth(provider, source)?;
 		let reload = Reload::spawn(certs.clone(), self.clone(), source)?;
+		// Once the watch's own read is done, so startup warns once about what it ended up serving.
+		certs.warn_expired();
 		Ok(Serve(Arc::new(Serving {
 			certs,
 			resolver: self.resolver.clone(),
@@ -1744,6 +1747,18 @@ impl Serve {
 		Certificates::new(self.0.certs.info.clone())
 	}
 
+	/// The leaf certificate a client asking for `server_name` is served, for whoever ties a
+	/// credential to the connection it is presented on.
+	///
+	/// `None` with a [`Listen::resolver`], whose choice it cannot know. Right after a reload it may
+	/// name a newer certificate than the handshake that just ended was served.
+	pub fn certificate(&self, server_name: Option<&str>) -> Option<CertificateDer<'static>> {
+		match self.0.resolver {
+			Some(_) => None,
+			None => Some(self.0.certs.select(server_name)?.leaf().clone()),
+		}
+	}
+
 	/// Build a TLS policy with these ALPNs and the shared identity and client verifier.
 	pub fn config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
 		// The provider that loaded the keys.
@@ -1809,7 +1824,7 @@ enum Verdict {
 struct Trace {
 	/// The leaf's fingerprint, then each ancestor's, nearest first.
 	lineage: Vec<String>,
-	/// The earliest `notAfter` among them, aside from a trusted root ending its path.
+	/// When the leaf stops being trusted, as [`PeerIdentity::expiry`] documents.
 	expiry: kio::clock::Wall,
 }
 
@@ -1860,22 +1875,8 @@ impl PeerIdentity {
 	/// The peer's name: the leaf's first SAN DNS name, else its CN, else its
 	/// fingerprint, so it is never empty for a chain that parses.
 	pub fn name(&self) -> Option<String> {
-		let leaf = self.chain.first()?;
-		let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
-		let san = cert.subject_alternative_name().ok().flatten().and_then(|san| {
-			san.value.general_names.iter().find_map(|name| match name {
-				x509_parser::extensions::GeneralName::DNSName(dns) => Some((*dns).to_string()),
-				_ => None,
-			})
-		});
-		let cn = || {
-			cert.subject()
-				.iter_common_name()
-				.next()
-				.and_then(|cn| cn.as_str().ok())
-				.map(str::to_string)
-		};
-		san.or_else(cn).or_else(|| self.fingerprint())
+		let cert = x509::Certificate::parse(self.chain.first()?).ok()?;
+		cert.subject_name().or_else(|| self.fingerprint())
 	}
 
 	/// The leaf's SHA-256 fingerprint, then each certificate the leaf provably descends
@@ -1888,8 +1889,7 @@ impl PeerIdentity {
 	/// sent them in does not matter. A client of a listener with [`Listen::root`] lists
 	/// only paths that end at one of those roots.
 	///
-	/// Traced once, when the identity was built, so it is the same on every call. It holds
-	/// until [`expiry`](Self::expiry).
+	/// Traced once, when the identity was built, so it is the same on every call.
 	///
 	/// Fails when the chain is empty, when no path ends at a root the listener requires, or
 	/// when there are more candidates than tracing allows, which a chain a CA issued never
@@ -1905,24 +1905,25 @@ impl PeerIdentity {
 
 	/// The leaf certificate's serial in lowercase hex without leading zeros, or "0" for zero.
 	pub fn serial(&self) -> Option<String> {
-		let leaf = self.chain.first()?;
-		let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
-		Some(cert.serial.to_str_radix(16))
+		Some(x509::Certificate::parse(self.chain.first()?).ok()?.serial())
 	}
 
 	/// The leaf certificate's issuer, as a distinguished name.
 	pub fn issuer(&self) -> Option<String> {
-		let leaf = self.chain.first()?;
-		let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
-		Some(cert.issuer().to_string())
+		Some(x509::Certificate::parse(self.chain.first()?).ok()?.issuer())
 	}
 
-	/// When the chain ends: the earliest `notAfter` among the certificates
-	/// [`lineage`](Self::lineage) lists, saturated to the wall range.
+	/// When the certificate stops vouching for the peer, saturated to the wall range.
 	///
-	/// A configured root's dates count only where it sits below another root, as TLS trusts
-	/// the root a path ends at whatever its dates. `None` when [`lineage`](Self::lineage)
-	/// fails.
+	/// For a client of a listener with [`Listen::root`], the earliest `notAfter` among the
+	/// certificates [`lineage`](Self::lineage) lists. A configured root's dates count only
+	/// where it sits below another root, as TLS trusts the root a path ends at whatever its
+	/// dates.
+	///
+	/// Otherwise the leaf's own `notAfter`: an issuer the peer also sent, even one already
+	/// expired, does not shorten it.
+	///
+	/// `None` when [`lineage`](Self::lineage) fails.
 	pub fn expiry(&self) -> Option<kio::clock::Wall> {
 		match &self.verdict {
 			Verdict::Traced(trace) => Some(trace.expiry),
@@ -1937,7 +1938,8 @@ impl PeerIdentity {
 const MAX_ISSUERS: usize = 16;
 
 /// Trace `chain`, leaf first, as of `now`. When `rooted`, every path must end at one of
-/// `roots`; otherwise a path may also end at any certificate the peer sent.
+/// `roots`; otherwise a path may also end at any certificate the peer sent, and only the
+/// leaf's dates count.
 fn trace(
 	provider: &crypto::Provider,
 	chain: &[CertificateDer<'static>],
@@ -2055,9 +2057,11 @@ fn trace(
 	// Stable, so certificates at one depth keep the order they were found in.
 	certs.sort_by_key(|cert| cert.depth);
 	let mut expiry = wall(u64::MAX);
-	for cert in certs.iter().filter(|cert| cert.dated) {
-		match x509_parser::parse_x509_certificate(&cert.der) {
-			Ok((_, cert)) => expiry = expiry.min(not_after(&cert)),
+	// Unrooted, an issuer the peer also sent may be one nothing relied on, so only the leaf
+	// (depth 0) counts.
+	for cert in certs.iter().filter(|cert| cert.dated && (rooted || cert.depth == 0)) {
+		match x509::Certificate::parse(&cert.der) {
+			Ok(cert) => expiry = expiry.min(wall(cert.not_after())),
 			Err(err) => return Verdict::Untraced(err.to_string()),
 		}
 	}
@@ -2078,8 +2082,7 @@ fn issued(
 	roots: &[CertificateDer<'static>],
 ) -> Vec<CertificateDer<'static>> {
 	fn parse<'a>(der: &'a CertificateDer<'static>) -> Option<Parsed<'a>> {
-		let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
-		Some((der, cert))
+		Some((der, x509::Certificate::parse(der).ok()?))
 	}
 	let mut pending: Vec<Parsed<'_>> = presented.iter().filter_map(parse).collect();
 	let mut issuers: Vec<Parsed<'_>> = roots.iter().filter_map(parse).collect();
@@ -2089,7 +2092,7 @@ fn issued(
 		let issuer = &issuers[next].1;
 		let (signed, rest): (Vec<_>, Vec<_>) = pending
 			.into_iter()
-			.partition(|(_, cert)| signed_by(provider, cert, issuer));
+			.partition(|(_, cert)| cert.signed_by(provider, issuer));
 		issuers.extend(signed);
 		pending = rest;
 		next += 1;
@@ -2097,54 +2100,50 @@ fn issued(
 	issuers.drain(trusted..).map(|(der, _)| der.clone()).collect()
 }
 
-type Parsed<'a> = (
-	&'a CertificateDer<'static>,
-	x509_parser::certificate::X509Certificate<'a>,
-);
-
-/// Whether `issuer`'s key signed `cert`, and `cert` names it as the issuer.
-fn signed_by(
-	provider: &crypto::Provider,
-	cert: &x509_parser::certificate::X509Certificate<'_>,
-	issuer: &x509_parser::certificate::X509Certificate<'_>,
-) -> bool {
-	if cert.issuer().as_raw() != issuer.subject().as_raw() {
-		return false;
-	}
-	let oid = cert.signature_algorithm.algorithm.as_bytes();
-	provider
-		.signature_verification_algorithms
-		.all
-		.iter()
-		// The identifier's DER opens with the OID's own tag and length.
-		.filter(|alg| alg.signature_alg_id().get(2..).is_some_and(|id| id.starts_with(oid)))
-		.any(|alg| {
-			alg.verify_signature(
-				&issuer.public_key().subject_public_key.data,
-				cert.tbs_certificate.as_ref(),
-				&cert.signature_value.data,
-			)
-			.is_ok()
-		})
-}
-
-/// The certificate's `notAfter`, saturated to the wall range.
-fn not_after(cert: &x509_parser::certificate::X509Certificate<'_>) -> kio::clock::Wall {
-	// Before 1970 reads as the epoch and past 2554 as the last wall time: no
-	// representable now compares differently against the saturated value.
-	wall(u64::try_from(cert.validity().not_after.timestamp()).unwrap_or(0))
-}
+type Parsed<'a> = (&'a CertificateDer<'static>, x509::Certificate<'a>);
 
 /// The wall time `secs` after the Unix epoch, saturated to the wall range.
 fn wall(secs: u64) -> kio::clock::Wall {
 	kio::clock::Wall::UNIX_EPOCH.saturating_add(std::time::Duration::from_secs(secs))
 }
 
-/// The certificates a server is currently serving, and their fingerprints.
+/// One certificate a server is serving, reported by [`Certificates::served`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Certificate {
+	/// The first SAN DNS name, else the CN, else the fingerprint, as [`PeerIdentity::name`] reports
+	/// it. `None` when the certificate does not parse or the fingerprint is also missing.
+	pub name: Option<String>,
+	/// The SHA-256 fingerprint, hex encoded, or `None` when the crypto provider has no TLS 1.3
+	/// SHA-256 suite.
+	pub fingerprint: Option<String>,
+	/// When the certificate expires (`notAfter`), saturated to the wall range, or `None` when it
+	/// does not parse.
+	pub expiry: Option<kio::clock::Wall>,
+}
+
+impl Certificate {
+	fn new(der: &CertificateDer<'_>, sha: Option<&crypto::Sha256>) -> Self {
+		let fingerprint = sha.map(|sha| hex::encode(sha.hash(der.as_ref())));
+		let parsed = x509::Certificate::parse(der).ok();
+		Self {
+			name: parsed
+				.as_ref()
+				.and_then(|cert| cert.subject_name().or_else(|| fingerprint.clone())),
+			expiry: parsed.as_ref().map(|cert| wall(cert.not_after())),
+			fingerprint,
+		}
+	}
+}
+
+/// The certificates a server is currently serving, and how their reloads have gone.
 #[derive(Debug, Default)]
 pub(crate) struct Info {
 	pub(crate) certs: Vec<Arc<Certified>>,
-	pub(crate) fingerprints: Vec<String>,
+	/// What [`Certificates`] reports: one per entry of `certs`, or the fixed set from
+	/// [`Certificates::from_pem`], which has no keys to serve.
+	served: Vec<Certificate>,
+	reload_failures: u64,
 }
 
 /// A live handle to the certificates a MoQ server is serving.
@@ -2180,10 +2179,9 @@ impl Certificates {
 			return Err(Error::Empty);
 		}
 		let sha = sha(&crypto::provider())?;
-		let fingerprints = certs.iter().map(|cert| hex::encode(sha.hash(cert.as_ref()))).collect();
 		Ok(Self::new(Arc::new(RwLock::new(Info {
-			certs: Vec::new(),
-			fingerprints,
+			served: certs.iter().map(|cert| Certificate::new(cert, Some(&sha))).collect(),
+			..Default::default()
 		}))))
 	}
 
@@ -2197,10 +2195,34 @@ impl Certificates {
 	/// SHA-256 suite. Re-read this per use rather than caching it: a cert rotation on disk changes
 	/// the values.
 	pub fn fingerprints(&self) -> Vec<String> {
+		self.read()
+			.served
+			.iter()
+			.filter_map(|cert| cert.fingerprint.clone())
+			.collect()
+	}
+
+	/// The certificates being served right now, in configuration order.
+	///
+	/// Covers the same certificates as [`Self::fingerprints`], so it is empty for a listener with
+	/// no TLS or only a [`Listen::resolver`]. An expired certificate is still served and listed.
+	pub fn served(&self) -> Vec<Certificate> {
+		self.read().served.clone()
+	}
+
+	/// How many times reloading the certificates from disk has failed, each of which kept the
+	/// previous set.
+	///
+	/// Counts reloads, not rotations: files written in place, or a certificate and key replaced
+	/// one at a time, can fail in between and then succeed. Always 0 for [`Self::from_pem`], which never reloads.
+	pub fn reload_failures(&self) -> u64 {
+		self.read().reload_failures
+	}
+
+	fn read(&self) -> std::sync::RwLockReadGuard<'_, Info> {
 		// A panicking writer can't leave the cert list half-updated (it is
 		// replaced wholesale), so a poisoned lock is still safe to read.
-		let info = self.info.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-		info.fingerprints.clone()
+		self.info.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
 }
 
@@ -2571,11 +2593,37 @@ impl ServeCerts {
 
 	// Replace the certificates
 	pub fn set_certs(&self, certs: Vec<Arc<Certified>>) {
-		let fingerprints = certs.iter().filter_map(|ck| ck.fingerprint.clone()).collect();
+		let served = certs.iter().map(|ck| ck.details.clone()).collect();
 
 		let mut info = self.info.write().expect("info write lock poisoned");
 		info.certs = certs;
-		info.fingerprints = fingerprints;
+		info.served = served;
+	}
+
+	/// Load `config` again, counting a failure, which keeps serving the previous set.
+	fn reload(&self, config: &Listen) -> Result<()> {
+		self.load_certs(config).inspect_err(|_| {
+			self.info.write().expect("info write lock poisoned").reload_failures += 1;
+		})
+	}
+
+	/// Warn about each loaded certificate that has expired. It is served anyway: refusing it
+	/// would turn an expired certificate into a harder outage.
+	fn warn_expired(&self) {
+		// The host's clock, like rustls's own validity checks.
+		let now = wall(UnixTime::now().as_secs());
+		for cert in Certificates::new(self.info.clone()).served() {
+			if let Some(expiry) = cert.expiry
+				&& expiry < now
+			{
+				tracing::warn!(
+					name = cert.name,
+					fingerprint = cert.fingerprint,
+					not_after = expiry.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_secs(),
+					"serving an expired TLS certificate"
+				);
+			}
+		}
 	}
 
 	/// The certificate to serve for `server_name`, or the first configured one when
@@ -2656,8 +2704,9 @@ impl Reload {
 		let watcher = source.watch(&paths, move || {
 			let Some(certs) = weak.upgrade() else { return };
 			tracing::info!("reloading server certificates");
-			if let Err(err) = certs.load_certs(&reload) {
-				tracing::warn!(%err, "failed to reload server certificates");
+			match certs.reload(&reload) {
+				Ok(()) => certs.warn_expired(),
+				Err(err) => tracing::warn!(%err, "failed to reload server certificates"),
 			}
 		})?;
 
@@ -2665,7 +2714,7 @@ impl Reload {
 		// landed in between produced no event and would sit unseen until the next
 		// unrelated change. Read once more now that nothing further can be missed.
 		if source.resync()
-			&& let Err(err) = certs.load_certs(&config)
+			&& let Err(err) = certs.reload(&config)
 		{
 			// The previously loaded set is still being served, so this is not fatal:
 			// a rotation caught mid-write reloads again on the event it will emit.

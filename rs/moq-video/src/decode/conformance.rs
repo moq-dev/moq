@@ -1,8 +1,3 @@
-#![cfg_attr(
-	not(feature = "openh264"),
-	allow(dead_code, reason = "only the `openh264` feature uses it")
-)]
-
 //! H.264 conformance decode: bitstreams nothing in this crate produced.
 //!
 //! Every other decode test here encodes its own input first, so an encoder and a
@@ -43,7 +38,20 @@
 //! Main, CABAC, one reference frame, 5 pictures (I P P P P), its parameter sets
 //! sent twice ahead of the IDR.
 //!
-//! Every fixture ends on an IDR, which is what keeps the picture counts
+//! `open_gop_64x64_pattern_29f.h264` is no conformance fixture either: the lost-picture tests
+//! here and in `moq-transcode` use it, with [`open_gop`] giving its order. Its second GOP opens
+//! on a non-IDR I picture with a recovery point, followed by three leading B pictures that
+//! reference the GOP before:
+//!
+//! ```text
+//! ffmpeg -f lavfi -i "testsrc2=s=64x64:r=30" -frames:v 48 -c:v libx264 -profile:v high \
+//!     -pix_fmt yuv420p -f h264 -x264-params \
+//!     "open-gop=1:keyint=16:min-keyint=16:scenecut=0:bframes=3:b-adapt=0:ref=2" out.h264
+//! ```
+//!
+//! cut after its first 29 pictures.
+//!
+//! Every other fixture ends on an IDR, which is what keeps the picture counts
 //! assertable. [`Backend`] has no drain, and a decoder that bumps its DPB only
 //! when the buffer fills rather than at the reorder depth the VUI declares would
 //! otherwise still be sitting on part of a short stream when it ended. A closing
@@ -67,7 +75,7 @@ use moq_mux::codec::annexb;
 use moq_net::Timestamp;
 
 use super::backend::{self, Backend, Codec};
-use super::{Backend as Choice, Config};
+use super::{Backend as Choice, Config, Decoder};
 use crate::Frame;
 use crate::frame::I420;
 
@@ -142,6 +150,7 @@ const VECTORS: &[&Vector] = &[&IDR_BLUE, &SEQ_PATTERN, &MAIN_YELLOW, &NON_SQUARE
 /// one is actually usable is settled at runtime by [`decoders`].
 const CANDIDATES: &[&str] = &[
 	"openh264",
+	"kodecs-h264",
 	#[cfg(apple)]
 	"videotoolbox",
 	#[cfg(target_os = "windows")]
@@ -170,7 +179,12 @@ fn open(name: &str) -> Result<Box<dyn Backend>, crate::Error> {
 /// per backend from quietly self-skipping altogether.
 fn decoders() -> Vec<&'static str> {
 	let open: Vec<&'static str> = CANDIDATES.iter().copied().filter(|name| open(name).is_ok()).collect();
-	assert!(open.contains(&"openh264"), "the software H.264 decoder would not open");
+	assert!(
+		open.contains(&"kodecs-h264"),
+		"the software H.264 decoder would not open"
+	);
+	#[cfg(feature = "openh264")]
+	assert!(open.contains(&"openh264"), "the OpenH264 decoder would not open");
 	open
 }
 
@@ -395,16 +409,152 @@ fn check_pictures(name: &str, vector: &Vector) {
 /// Intra-only decode: two IDR pictures, each with its own parameter sets, and a
 /// saturated color that fixes both chroma planes.
 #[test]
-#[cfg(feature = "openh264")]
 fn idr_only_baseline() {
 	check(&IDR_BLUE);
+}
+
+// libx264 black 32x32 at 30 fps, slices=2:bframes=1:b-adapt=0, SEI removed.
+// The IDR is held for reordering. The P picture ends after its first slice.
+pub(super) const BUFFERED_IDR: &[u8] = b"\
+	\x00\x00\x00\x01\x67\x64\x00\x0a\xac\xe4\x25\xb0\x11\x00\x00\x03\
+	\x00\x01\x00\x00\x03\x00\x3c\x0f\x12\x25\x12\x00\x00\x00\x01\x68\
+	\xeb\xe3\xcb\x22\xc0\x00\x00\x01\x65\x88\x84\x00\xbf\xfe\xf6\xae\
+	\xfc\xcb\x2b\x74\x7e\x95\x2f\x81\x00\x00\x01\x65\x62\x21\x00\x2f\
+	\xff\xfe\xf6\xae\xfc\xcb\x2b\x74\x7e\x95\x2f\x81";
+pub(super) const PARTIAL_P: &[u8] = b"\x00\x00\x00\x01\x41\x9a\x29\xb1\x09\xff\xfe\x70";
+
+#[test]
+fn kodecs_h264_retains_timestamp_after_a_bad_trailing_nal() {
+	let mut decoder = open("kodecs-h264").unwrap();
+	let stamp = Timestamp::from_scale(123, 90_000).unwrap();
+	let payload = [BUFFERED_IDR, &[0, 0, 1, 0xff]].concat();
+	assert!(decoder.decode_all(payload.into(), stamp, true).unwrap().is_empty());
+	let frames = decoder.flush_all().unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, stamp);
+}
+
+#[test]
+fn kodecs_h264_releases_complete_picture_on_incomplete_flush() {
+	let mut decoder = open("kodecs-h264").unwrap();
+	let stamp = Timestamp::from_millis(1).unwrap();
+	decoder.decode(Bytes::from_static(BUFFERED_IDR), stamp, true).unwrap();
+	decoder
+		.decode(Bytes::from_static(PARTIAL_P), Timestamp::from_millis(3).unwrap(), false)
+		.unwrap();
+	assert!(decoder.receive().unwrap().is_none());
+	let frames = decoder.flush_all().unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, stamp);
+	assert_eq!(decoder.lost(), 1, "the unfinished picture was lost");
+}
+
+#[test]
+fn kodecs_h264_recovers_picture_and_timestamp_after_truncated_input() {
+	let mut decoder = open("kodecs-h264").expect("kodecs-h264 decoder");
+	let units = access_units(&IDR_BLUE);
+	let truncated = units[0].payload.slice(..units[0].payload.len() - 1);
+	let refused = decoder.decode_all(truncated, Timestamp::from_micros(0).unwrap(), true);
+	assert!(refused.unwrap().is_empty(), "the truncated slice costs its picture");
+	let mut recovered = decoder
+		.decode_all(units[1].payload.clone(), Timestamp::from_micros(33_333).unwrap(), true)
+		.unwrap();
+	recovered.extend(decoder.flush_all().unwrap());
+	assert_eq!(recovered.len(), 1);
+	assert_eq!(recovered[0].timestamp.as_micros().unwrap(), 33_333);
+	let picture = recovered[0].surface.to_i420().unwrap();
+	assert_eq!((picture.width(), picture.height()), (64, 64));
+	assert!(picture.y().iter().all(|&sample| sample == 41));
+	assert!(picture.u().iter().all(|&sample| sample == 240));
+	assert!(picture.v().iter().all(|&sample| sample == 110));
+}
+
+#[test]
+fn kodecs_h264_invalid_header() {
+	check_refusal(b"\0\0\0\x01\xff");
+}
+
+#[test]
+fn kodecs_h264_idr_header_only() {
+	check_refusal(b"\0\0\0\x01\x65");
+}
+
+#[test]
+fn kodecs_h264_invalid_slice_body() {
+	check_refusal(b"\0\0\0\x01\x65\x80\x80");
+}
+
+fn check_refusal(corrupt: &'static [u8]) {
+	let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	});
+	let config = Config {
+		backend: Choice::Named("kodecs-h264".into()),
+		..Config::new()
+	};
+	let sequence = access_units(&SEQ_PATTERN);
+	let [idr, delta, _, _, recovery] = sequence.as_slice() else {
+		panic!("fixture split")
+	};
+	assert!(idr.keyframe && !delta.keyframe && recovery.keyframe);
+	let primed = || {
+		let mut decoder = Decoder::new(&catalog, &config).unwrap();
+		let first = decoder.decode_all(&idr.payload, idr.timestamp, true).unwrap();
+		assert_eq!(first.len(), 1);
+		decoder
+	};
+	let control = primed().decode_all(&delta.payload, delta.timestamp, false).unwrap();
+	assert_eq!(control.len(), 1);
+	assert_eq!(control[0].timestamp, delta.timestamp);
+
+	let mut decoder = primed();
+	assert!(
+		decoder
+			.decode_all(&Bytes::from_static(corrupt), Timestamp::from_micros(1).unwrap(), true)
+			.unwrap()
+			.is_empty()
+	);
+	assert!(
+		decoder
+			.decode_all(&delta.payload, delta.timestamp, false)
+			.unwrap()
+			.is_empty()
+	);
+	let frames = decoder.decode_all(&recovery.payload, recovery.timestamp, true).unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, recovery.timestamp);
+}
+
+#[test]
+fn kodecs_h264_keeps_picture_completed_before_slice_error() {
+	let units = access_units(&IDR_BLUE);
+	let payload = [units[0].payload.as_ref(), &[0xff]].concat();
+	let mut raw = kodecs_h264::Decoder::new();
+	let mut input = payload.as_slice();
+	while let Some(nal) = kodecs_h264::split_annex_b(&mut input, usize::MAX).unwrap() {
+		let result = raw.unit(0).finish_with(nal);
+		if input.is_empty() {
+			assert!(result.is_err());
+		} else {
+			result.unwrap();
+		}
+	}
+	assert!(raw.next_picture().is_some());
+	let mut decoder = open("kodecs-h264").unwrap();
+	let stamp = Timestamp::from_scale(123, 90_000).unwrap();
+	let frames = decoder.decode_all(payload.into(), stamp, true).unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, stamp);
+	assert!(decoder.flush_all().unwrap().is_empty());
 }
 
 /// Inter prediction: three P pictures between the opening and closing IDR, each
 /// moving the content, so a decoder that stops applying residuals after the
 /// keyframe diverges from the reference.
 #[test]
-#[cfg(feature = "openh264")]
 fn multi_frame_baseline() {
 	check(&SEQ_PATTERN);
 }
@@ -412,7 +562,6 @@ fn multi_frame_baseline() {
 /// Main profile, which is CABAC rather than the Baseline fixtures' CAVLC: a
 /// different entropy decoder reaching the same pixels.
 #[test]
-#[cfg(feature = "openh264")]
 fn main_profile_cabac() {
 	check(&MAIN_YELLOW);
 }
@@ -421,7 +570,6 @@ fn main_profile_cabac() {
 /// A decoder that hands back the coded size, or crops from the wrong edge, fails
 /// on the size or on the pixels.
 #[test]
-#[cfg(feature = "openh264")]
 fn non_square_cropped() {
 	check(&NON_SQUARE);
 }
@@ -435,7 +583,6 @@ fn non_square_cropped() {
 /// Self-skips on a host with one usable decoder, which is every CI runner today
 /// and any box without a GPU.
 #[test]
-#[cfg(feature = "openh264")]
 fn backends_agree() {
 	let backends = decoders();
 	if backends.len() < 2 {
@@ -471,22 +618,27 @@ const BFRAMES_PRESENTATION: [u64; 30] = [
 	0, 4, 2, 1, 3, 6, 5, 9, 7, 8, 12, 10, 11, 14, 13, 15, 19, 17, 16, 18, 23, 21, 20, 22, 24, 26, 25, 28, 27, 29,
 ];
 
-/// Decode the B-frame fixture with `decoder`, each access unit stamped with its
-/// presentation time, and check that the pictures come out in presentation
-/// order, flush included, each with its own access unit's timestamp.
-pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
+/// The B-frame fixture's access units, in decode order, each stamped with its
+/// presentation time.
+pub(super) fn b_frames() -> Vec<AccessUnit> {
 	let mut units = split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264"));
 	assert_eq!(units.len(), BFRAMES_PRESENTATION.len(), "the fixture split wrongly");
 	for (unit, place) in units.iter_mut().zip(BFRAMES_PRESENTATION) {
 		unit.timestamp = Timestamp::from_micros(place * FRAME_MICROS).expect("fixture timestamp");
 	}
+	units
+}
 
+/// Decode the B-frame fixture with `decoder`, each access unit stamped with its
+/// presentation time, and check that the pictures come out in presentation
+/// order, flush included, each with its own access unit's timestamp.
+pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
 	// Only timestamps are kept, so each picture's surface returns to its
 	// backend's pool (MediaCodec has a few) as soon as it is read. Timestamps
 	// have no total order across scales, so they compare as microseconds.
 	let micros = |frames: Vec<Frame>| frames.into_iter().map(|frame| frame.timestamp.as_micros().unwrap());
 	let mut got: Vec<u128> = Vec::new();
-	for unit in units {
+	for unit in b_frames() {
 		got.extend(micros(
 			decoder
 				.decode_all(unit.payload, unit.timestamp, unit.keyframe)
@@ -507,11 +659,107 @@ pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
 /// Every backend returns the pictures of a stream with B-frames in presentation
 /// order, which is what [`Decoder`](super::Decoder) and its callers rely on.
 #[test]
-#[cfg(feature = "openh264")]
 fn b_frames_come_out_in_presentation_order() {
 	for name in decoders() {
 		let mut decoder = open(name).unwrap_or_else(|e| panic!("open {name}: {e}"));
 		check_presentation_order(name, decoder.as_mut());
+	}
+}
+
+/// Reuse one decoder across every way `units` (a keyframe, then deltas) can arrive damaged,
+/// flushing after each as the transcode feed does, and check that `units` then decodes to what a
+/// decoder that never saw damage returns. Returns how many damaged units the backend refused.
+pub(super) fn check_reset(codec: Codec, config: &Config, units: &[AccessUnit]) -> usize {
+	let open = || backend::open(&codec.into(), config).unwrap_or_else(|e| panic!("open {:?}: {e}", config.backend));
+	let picture = |frame: Frame| {
+		let pixels = frame.surface.to_i420().unwrap().into_owned();
+		(frame.timestamp, pixels.width(), pixels.data().to_vec())
+	};
+	let clean = |decoder: &mut dyn Backend| {
+		let mut frames = Vec::new();
+		for unit in units {
+			frames.extend(decoder.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)?);
+		}
+		frames.extend(decoder.flush_all()?);
+		Ok::<_, crate::Error>(frames.into_iter().map(picture).collect::<Vec<_>>())
+	};
+	let want = clean(open().as_mut()).unwrap();
+	assert_eq!(want.len(), units.len(), "the stream lost pictures undamaged");
+
+	let truncated = |payload: &Bytes| payload.slice(..payload.len() / 2);
+	let flipped = |payload: &Bytes| {
+		let middle = payload.len() / 2;
+		let bytes = payload.iter().enumerate();
+		bytes
+			.map(|(at, byte)| if at < middle { *byte } else { byte ^ 0x5a })
+			.collect::<Bytes>()
+	};
+	let head = |payload: &Bytes| payload.slice(..payload.len().min(6));
+	let garbage = |payload: &Bytes| Bytes::from(vec![0xff; payload.len()]);
+	let unparsed = |_: &Bytes| Bytes::from_static(b"\0\0\0\x01\xff\0\0\0\x01\x65\x80\x80");
+	let damages: [&dyn Fn(&Bytes) -> Bytes; 5] = [&truncated, &flipped, &head, &garbage, &unparsed];
+
+	let mut decoder = open();
+	let mut refused = 0;
+	for (case, damage) in damages.into_iter().enumerate() {
+		for damaged in 0..units.len().min(4) {
+			// Later than the clean stream, so a leftover timestamp or picture shows up as one.
+			let late = |index: usize| Timestamp::from_micros((1000 + index as u64) * FRAME_MICROS).unwrap();
+			for (index, unit) in units[..=damaged].iter().enumerate() {
+				let payload = if index == damaged {
+					damage(&unit.payload)
+				} else {
+					unit.payload.clone()
+				};
+				if decoder.decode(payload, late(index), unit.keyframe).is_err() {
+					refused += 1;
+				}
+			}
+			let reset = decoder.flush().and_then(|()| {
+				while decoder.receive()?.is_some() {}
+				Ok(())
+			});
+			reset.unwrap_or_else(|e| {
+				panic!(
+					"{} damage {case} at unit {damaged}: the reset failed: {e}",
+					decoder.name()
+				)
+			});
+			let got = clean(decoder.as_mut())
+				.unwrap_or_else(|e| panic!("{} damage {case} at unit {damaged}: {e}", decoder.name()));
+			let stamps = |pictures: &[(Timestamp, u32, Vec<u8>)]| pictures.iter().map(|p| p.0).collect::<Vec<_>>();
+			assert_eq!(
+				stamps(&got),
+				stamps(&want),
+				"{} damage {case} at unit {damaged}",
+				decoder.name()
+			);
+			assert!(
+				got == want,
+				"{} damage {case} at unit {damaged}: wrong pixels",
+				decoder.name()
+			);
+		}
+	}
+	refused
+}
+
+/// The H.264 streams [`check_reset`] runs: one without reordering, and one whose decoder holds
+/// pictures back when the damage arrives.
+pub(super) fn check_h264_reset(config: &Config) -> usize {
+	check_reset(Codec::H264, config, &access_units(&SEQ_PATTERN)) + check_reset(Codec::H264, config, &b_frames())
+}
+
+/// A decoder that met damaged input decodes a clean stream exactly once flushed, so a caller
+/// keeps its hardware session across a corrupt group.
+#[test]
+fn a_flush_recovers_from_damaged_input() {
+	for name in decoders() {
+		let config = Config {
+			backend: Choice::Named(name.to_owned()),
+			..Config::new()
+		};
+		check_h264_reset(&config);
 	}
 }
 
@@ -520,7 +768,6 @@ fn b_frames_come_out_in_presentation_order() {
 /// microseconds has to give back the instant it was handed, not a truncation of
 /// it, or a frame on a 90 kHz or nanosecond track lands below its group's start.
 #[test]
-#[cfg(feature = "openh264")]
 fn timestamps_keep_their_scale() {
 	for name in decoders() {
 		check_timestamps(name);
@@ -576,6 +823,21 @@ mod nvidia {
 		}
 	}
 
+	/// NVDEC skips a damaged access unit without an error, and the leading pictures of an open GOP
+	/// it starts at too, which are not lost.
+	#[test]
+	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+	fn nvdec_accounts_for_every_access_unit() {
+		check_losses("nvdec");
+		let [first, second] = open_gop();
+		let mut decoder = open("nvdec").unwrap();
+		for (units, from) in [(&second, 16), (&first, 0), (&second, 16)] {
+			let to = from + 13;
+			assert_eq!(places(decoder.as_mut(), units), (from..to).collect::<Vec<u128>>());
+			assert_eq!(decoder.undecoded(), 0);
+		}
+	}
+
 	#[test]
 	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
 	fn nvdec_keeps_timestamp_scale() {
@@ -584,8 +846,184 @@ mod nvidia {
 
 	#[test]
 	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+	fn nvdec_flush_recovers_from_damaged_input() {
+		let config = Config {
+			backend: Choice::Named("nvdec".to_owned()),
+			..Config::new()
+		};
+		check_h264_reset(&config);
+	}
+
+	#[test]
+	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
 	fn nvdec_b_frames_come_out_in_presentation_order() {
 		let mut decoder = open("nvdec").unwrap_or_else(|e| panic!("open nvdec: {e}"));
 		check_presentation_order("nvdec", decoder.as_mut());
 	}
+}
+
+/// The open-GOP fixture's two GOPs, each access unit stamped with its presentation time: an IDR
+/// GOP presenting 0 to 12, then one whose I picture presents at 16 and is followed by the
+/// leading pictures 14, 13 and 15.
+fn open_gop() -> [Vec<AccessUnit>; 2] {
+	let mut units = split(include_bytes!("test_data/open_gop_64x64_pattern_29f.h264"));
+	assert_eq!(units.len(), 29, "the fixture split wrongly");
+	for (index, unit) in units.iter_mut().enumerate() {
+		// Each mini-GOP of four codes its last picture first, then the middle one.
+		let place = index.checked_sub(1).map_or(0, |at| at / 4 * 4 + [4, 2, 1, 3][at % 4]);
+		unit.timestamp = Timestamp::from_micros(place as u64 * FRAME_MICROS).unwrap();
+		unit.keyframe = index == 0 || index == 13;
+	}
+	let second = units.split_off(13);
+	[units, second]
+}
+
+/// Decode `units` and the tail, returning the places the pictures present at.
+fn places(decoder: &mut dyn Backend, units: &[AccessUnit]) -> Vec<u128> {
+	let mut frames = Vec::new();
+	for unit in units {
+		frames.extend(
+			decoder
+				.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
+				.unwrap(),
+		);
+	}
+	frames.extend(decoder.flush_all().unwrap());
+	let place = |frame: &Frame| frame.timestamp.as_micros().unwrap() / u128::from(FRAME_MICROS);
+	frames.iter().map(place).collect()
+}
+
+/// A backend able to start at an open GOP loses nothing by starting there: its leading pictures
+/// reference a GOP a new or flushed decoder never held, so they are skipped rather than lost.
+///
+/// OpenH264 starts only at an IDR, so it loses the whole GOP and says so. A flush leaves
+/// kodecs-h264 its references, so it decodes the leading pictures too.
+#[test]
+fn an_open_gop_loses_only_what_a_backend_cannot_start_at() {
+	let [first, second] = open_gop();
+	let clean: Vec<u128> = (0..13).collect();
+	let led: Vec<u128> = (13..29).collect();
+	let started: Vec<u128> = (16..29).collect();
+	for name in decoders() {
+		let (new, flushed) = match name {
+			"openh264" => (&[][..], &[][..]),
+			"kodecs-h264" => (&started[..], &led[..]),
+			#[cfg(apple)]
+			"videotoolbox" => (&started[..], &started[..]),
+			// Its driver's to say.
+			_ => continue,
+		};
+		let mut decoder = open(name).unwrap();
+		assert_eq!(places(decoder.as_mut(), &second), new, "{name}, new");
+		assert_eq!(decoder.lost(), if new.is_empty() { 16 } else { 0 }, "{name}, new");
+
+		let mut decoder = open(name).unwrap();
+		assert_eq!(places(decoder.as_mut(), &first), clean, "{name}");
+		assert_eq!(decoder.lost(), 0, "{name}");
+		assert_eq!(places(decoder.as_mut(), &second), flushed, "{name}, flushed");
+		assert_eq!(
+			decoder.lost(),
+			if flushed.is_empty() { 16 } else { 0 },
+			"{name}, flushed"
+		);
+	}
+}
+
+#[test]
+fn a_lost_picture_is_never_silent() {
+	for name in decoders() {
+		check_losses(name);
+	}
+}
+
+/// A clean stream counts nothing. Every access unit that does not become a picture is counted or
+/// refused, whatever the damage. The count only grows: neither the recovery at the next keyframe
+/// nor a flush resets it.
+fn check_losses(name: &str) {
+	type Damage = fn(&Bytes) -> Bytes;
+	let truncated = |payload: &Bytes| payload.slice(..payload.len() - payload.len() / 4);
+	let garbage = |payload: &Bytes| Bytes::from(vec![0xff; payload.len()]);
+	let header = |_: &Bytes| Bytes::from_static(b"\0\0\0\x01\x65\x80\x80");
+	let damages: [(&str, Damage); 3] = [("truncated", truncated), ("garbage", garbage), ("header", header)];
+	let streams = [
+		split(SEQ_PATTERN.bitstream),
+		split(MAIN_YELLOW.bitstream),
+		split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264")),
+	];
+
+	for (index, units) in streams.iter().enumerate() {
+		let mut decoder = open(name).unwrap();
+		assert_eq!(places(decoder.as_mut(), units).len(), units.len(), "{name} {index}");
+		assert_eq!(decoder.lost(), 0, "{name} lost a picture of clean stream {index}");
+		assert_eq!(
+			decoder.undecoded(),
+			0,
+			"{name} left one of clean stream {index} undecoded"
+		);
+
+		for (what, damage) in damages {
+			for at in [0, 2] {
+				let case = format!("{name} stream {index} {what} at {at}");
+				let mut decoder = open(name).unwrap();
+				let mut before = 0;
+				let (mut out, mut refused) = (0, 0);
+				for (place, unit) in units.iter().enumerate() {
+					let payload = if place == at {
+						damage(&unit.payload)
+					} else {
+						unit.payload.clone()
+					};
+					match decoder.decode_all(payload, unit.timestamp, unit.keyframe) {
+						Ok(frames) => out += frames.len(),
+						Err(_) => refused += 1,
+					}
+					assert!(decoder.lost() >= before, "{case}: the count went back");
+					before = decoder.lost();
+				}
+				out += decoder.flush_all().unwrap().len();
+				let lost = decoder.lost();
+				assert!(lost >= before, "{case}: the flush reset the count");
+				// Hardware may conceal the damage and still show the picture.
+				let conceals = !matches!(name, "openh264" | "kodecs-h264" | "videotoolbox");
+				assert!(conceals || out < units.len(), "{case}: nothing was damaged");
+				let undecoded = decoder.undecoded();
+				assert_eq!(out as u64 + refused + lost + undecoded, units.len() as u64, "{case}");
+
+				// The next stream recovers, and adds nothing to the count.
+				assert_eq!(places(decoder.as_mut(), units).len(), units.len(), "{case}");
+				assert_eq!(decoder.lost(), lost, "{case}: the recovery changed the count");
+				assert_eq!(decoder.undecoded(), 0, "{case}: the recovery left one undecoded");
+			}
+		}
+	}
+
+	// Metadata sent as a unit of its own never held a picture, so none is lost with it.
+	let units = &streams[0];
+	let config = Config {
+		backend: Choice::Named(name.to_owned()),
+		..Config::new()
+	};
+	let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	});
+	let mut decoder = super::decoder::Decoder::new(&catalog, &config).unwrap();
+	let mut out = 0;
+	for (place, unit) in units.iter().enumerate() {
+		decoder.decode(&unit.payload, unit.timestamp, unit.keyframe).unwrap();
+		if place == 0 {
+			let sei = Bytes::from_static(b"\0\0\0\x01\x06\x05\x01\x00\x80");
+			decoder.decode(&sei, Timestamp::from_micros(1).unwrap(), false).unwrap();
+		}
+		out += std::iter::from_fn(|| decoder.receive().unwrap()).count();
+	}
+	decoder.flush().unwrap();
+	out += std::iter::from_fn(|| decoder.receive().unwrap()).count();
+	assert_eq!(
+		(out, decoder.lost()),
+		(units.len(), 0),
+		"{name}: metadata alone was lost"
+	);
 }

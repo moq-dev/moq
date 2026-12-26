@@ -1,7 +1,8 @@
 //! Two ordered streams race around a common remote hop. Keep a copy at
-//! session 1 on the second stream while the first names session 2 dead.
+//! session 1 on the second stream while the first names session 2 dead. A drain an older
+//! relay names on the way changes nothing.
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use super::*;
 
@@ -102,7 +103,6 @@ impl Machine for Race {
 			r.recv(via, msg).unwrap();
 		}
 		let dead = self.0.contains(&Dead);
-		let draining = self.0.contains(&Drain);
 		let mut want = Vec::new();
 		if !dead || self.0.contains(&Reopen) {
 			want.push(2);
@@ -114,11 +114,8 @@ impl Machine for Race {
 		if ways.iter().map(|way| way.next).ne(want.iter().copied().map(Next::Via)) {
 			return Err("SessionFloorOrHopLimit");
 		}
-		if ways
-			.iter()
-			.any(|way| way.claim.cost != MAX_COST || way.claim.draining != draining)
-		{
-			return Err("SaturatedCostOrNamedDrain");
+		if ways.iter().any(|way| way.claim.cost != MAX_COST || way.claim.draining) {
+			return Err("SaturatedCostOrIgnoredDrain");
 		}
 		if r.best(origin).map(|(via, _)| via) != want.first().copied() {
 			return Err("SelectedRoute");
@@ -143,10 +140,10 @@ impl Explore for Race {
 fn remote_floor_drain_and_limits() {
 	let init = Race::default();
 	for prefix in [&[Dead, Drain, Reopen][..], &[Drain, Longest, TooLong, Short]] {
-		kla::checker(init.clone())
+		klaw::checker(init.clone())
 			.find(|s, _| s.0 == prefix)
 			.unwrap()
 			.expect("boundary reached");
 	}
-	kla::checker(init).check().unwrap();
+	klaw::checker(init).check().unwrap();
 }

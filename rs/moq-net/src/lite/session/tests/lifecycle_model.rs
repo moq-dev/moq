@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::lite::test_transport::Close;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, Ordering},
@@ -166,7 +166,7 @@ impl Explore for Presentation {
 
 #[test]
 fn a_presentation_never_outlives_withdrawal() {
-	let search = || kla::checker(Presentation::default());
+	let search = || klaw::checker(Presentation::default());
 	search().check().unwrap();
 	assert!(
 		search()

@@ -988,6 +988,20 @@ impl Programs {
 		Ok(Finished { programs: self })
 	}
 
+	/// Finish each running program at the last complete media while cooperatively stopping an
+	/// import.
+	///
+	/// Unlike [`finish`](Self::finish), this discards unfinished PES packets and unclosed video
+	/// access units, leaves unannounced programs hidden, and succeeds if the input stopped before
+	/// its PAT or before any program declared a track.
+	pub fn finish_partial(mut self) -> Result<Finished> {
+		if let Err(err) = self.end_partial() {
+			self.fail(err.clone().into());
+			return Err(err);
+		}
+		Ok(Finished { programs: self })
+	}
+
 	/// Finish every program, stopping at the first failure.
 	fn end(&mut self) -> Result<()> {
 		self.demux.finish();
@@ -1002,6 +1016,16 @@ impl Programs {
 		}
 		if !announced {
 			return Err(Error::Empty("any program declared a track"));
+		}
+		Ok(())
+	}
+
+	/// Finish every started program at its last complete unit without announcing hidden ones.
+	fn end_partial(&mut self) -> Result<()> {
+		self.demux.finish();
+		for program in &mut self.programs {
+			program.import.finish_partial_in_place()?;
+			program.catalog.finish()?;
 		}
 		Ok(())
 	}
@@ -2670,6 +2694,31 @@ mod test {
 				before - skew <= wall && wall <= after + skew,
 				"{path} is live on arrival: {wall:?} not in {before:?}..={after:?}"
 			);
+		}
+	}
+
+	/// Cooperatively stopping before the PAT or before any program declares a track succeeds
+	/// cleanly without returning `Error::Empty` or announcing an empty broadcast.
+	#[tokio::test(start_paused = true)]
+	async fn partial_finish_before_pat_or_tracks_is_clean() {
+		let input = two_programs();
+		for prefix in [&input[..100], &input[..3 * 188]] {
+			let origin = crate::source::produce_origin();
+			let mut announced = origin.consume().announced();
+			let mut programs = Programs::new(
+				origin,
+				moq_net::Path::from_static("event.hang"),
+				catalog::Config::default(),
+			);
+			programs.decode_at(prefix, None).unwrap();
+			let finished = programs.finish_partial().unwrap();
+			assert!(
+				kio::clock::timeout(std::time::Duration::from_millis(50), announced.next())
+					.await
+					.is_err(),
+				"an empty partial finish must not announce any broadcast"
+			);
+			drop(finished);
 		}
 	}
 }

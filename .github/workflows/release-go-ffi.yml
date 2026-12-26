@@ -165,7 +165,6 @@ jobs:
         run: just go link-test "go-out/moq-ffi-${BUILD_VERSION}-go.tar.gz"
 
   publish:
-    # sh/gh/ffi.py finds the Go publisher by this name.
     name: Publish to Go module mirror
     needs: [ffi, package, link]
     runs-on: ubuntu-latest

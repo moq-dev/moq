@@ -36,6 +36,45 @@ pub(crate) fn frames(first: u64, count: u64) -> Vec<hang::container::Frame> {
 	frames
 }
 
+/// The catalog entry of a 30 fps avc3 source at 1 Mbps.
+pub(crate) fn picture(width: u32, height: u32) -> hang::catalog::VideoConfig {
+	let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	});
+	video.coded_width = Some(width);
+	video.coded_height = Some(height);
+	video.bitrate = Some(1_000_000);
+	video.framerate = Some(30.0);
+	video
+}
+
+/// A rung of `short_side` at `bps`.
+pub(crate) fn rung(short_side: u32, bps: u64) -> crate::Rung {
+	crate::Rung::new(short_side, moq_net::bandwidth::Rate::from_bps(bps))
+}
+
+/// Software codecs, serving a rung of each short side at a bitrate that undercuts [`picture`]'s.
+pub(crate) fn software(sides: &[u32]) -> crate::Config {
+	let mut config = crate::Config::default();
+	config.encoder.backend = moq_video::encode::Backend::Software;
+	config.decoder.backend = moq_video::decode::Backend::Software;
+	let rungs = sides.iter().map(|side| {
+		let bps = match side {
+			..=60 => 50_000,
+			..=120 => 100_000,
+			..=180 => 200_000,
+			..=240 => 300_000,
+			_ => 900_000,
+		};
+		rung(*side, bps)
+	});
+	config.ladder = crate::Ladder::new(rungs).unwrap();
+	config
+}
+
 /// How the first frame opens its group.
 #[derive(Clone, Copy)]
 pub(crate) enum Open<'a> {
@@ -90,23 +129,13 @@ pub(crate) fn video_feed(
 	source: &moq_net::broadcast::Producer,
 	latest: Option<crate::decoded::Writer>,
 ) -> crate::feed::Feed {
-	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	config.coded_width = Some(320);
-	config.coded_height = Some(240);
-	let decoder = crate::Config {
-		decoder: crate::Decoder {
-			backend: moq_video::decode::Backend::Software,
-			..Default::default()
-		},
-		..Default::default()
-	}
-	.decoder();
-	let options = crate::feed::VideoOptions { decoder, latest };
+	let config = picture(320, 240);
+	let decoder = software(&[]).decoder();
+	let options = crate::feed::VideoOptions {
+		decoder,
+		latest,
+		decoded: crate::active::Decoded::default(),
+	};
 	crate::feed::Feed::new(source.consume(), "video".into(), config, options)
 }
 

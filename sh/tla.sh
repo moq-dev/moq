@@ -2,9 +2,10 @@
 # Model-check every TLA+ config under the given paths (default: all of them)
 # through the `tla` recipes. A config with a `\* Open finding:` line must break
 # a rule (a deadlock, invariant, property, or assertion), so a fix that should
-# promote its rule is noticed; every other config must pass. A config with a
-# `\* Simulate:` line is too large to exhaust: TLC samples it at random with the
-# arguments that line gives.
+# promote its rule is noticed. A `\* Negative control:` config must violate
+# an invariant, so list only the intended invariants in that config. Every
+# other config must pass. A config with a `\* Simulate:` line is too large
+# to exhaust: TLC samples it at random with the arguments that line gives.
 #
 # With `TLA_CACHE` naming a directory, a config that exhausts its model or pins
 # `-seed` runs once per input: it leaves a marker keyed by a hash of its spec, its
@@ -57,8 +58,6 @@ for cfg in "${configs[@]}"; do
         failed+=("$cfg: no single spec in $dir")
         continue
     fi
-    finding=false
-    ! grep -q '^\\\* Open finding:' "$cfg" || finding=true
     read -ra simulate < <(sed -n 's/^\\\* Simulate: //p' "$cfg") || true
 
     # The marker of a result the same inputs always give; none for a simulation
@@ -85,7 +84,13 @@ for cfg in "${configs[@]}"; do
 
     # TLC exits 11 to 14 for a deadlock, a violated invariant, a violated
     # property, and a failed assertion; anything else nonzero is an error.
-    if $finding; then
+    if grep -q '^\\\* Negative control:' "$cfg"; then
+        case $status in
+            12) ;;
+            0) failed+=("$cfg: passes, so its negative control is ineffective") ;;
+            *) failed+=("$cfg: exit $status, expected an invariant violation") ;;
+        esac
+    elif grep -q '^\\\* Open finding:' "$cfg"; then
         case $status in
             11 | 12 | 13 | 14) ;;
             0) failed+=("$cfg: passes, so its finding is fixed: promote its rule as the config says") ;;

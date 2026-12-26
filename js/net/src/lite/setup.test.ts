@@ -1,10 +1,20 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation } from "../error.ts";
 import { toHop } from "../hop.ts";
 import { encodeVarint, Reader, Writer } from "../stream.ts";
 import * as Varint from "../varint.ts";
 import { ProbeLevel, Role, Setup } from "./setup.ts";
 import { Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Parameter ids, duplicated from setup.ts so a typo there fails a test rather than
 // silently agreeing with itself.
@@ -212,6 +222,38 @@ test("SETUP rejects a path with malformed UTF-8", async () => {
 	await expect(decodeParam(PARAM_PATH, new Uint8Array([0xc3, 0x28]))).rejects.toThrow();
 });
 
+// Mirrors the Rust `setup_request_target_syntax`.
+test("SETUP path decodes only an RFC 3986 request target", async () => {
+	const decode = (path: string) => decodeParam(PARAM_PATH, new TextEncoder().encode(path), Version.DRAFT_07);
+	for (const valid of [
+		"",
+		"?a",
+		"?a:b",
+		"/room:1",
+		"/a:b@c/!$&'()*+,;=~%20?x=/??%af",
+		"room",
+		"room/a:b",
+		"room/live?auth=a",
+	]) {
+		expect((await decode(valid)).path).toBe(valid);
+	}
+	for (const invalid of [
+		"/#frag",
+		"/a b",
+		"/%fa%",
+		"/%aZ",
+		"/a?x=[",
+		"/é",
+		"https://host",
+		"room:1",
+		"/a\\b",
+		"a\nb",
+		"/a\n",
+	]) {
+		await expect(decode(invalid)).rejects.toThrow(ProtocolViolation);
+	}
+});
+
 test("SETUP encode stops at the 65,535-byte receive limit", async () => {
 	// Count, id, and a 4-byte length varint precede the path.
 	const atLimit = 65_535 - 6;
@@ -288,5 +330,16 @@ test("track resync is an empty offer on lite-07", async () => {
 	expect((await roundTrip(msg, version)).trackResync).toBe(true);
 	expect((await roundTrip(new Setup(), version)).trackResync).toBe(false);
 	await expect(decodeParam(8n, new Uint8Array([1]), version)).rejects.toThrow();
+	await expect(roundTrip(msg, Version.DRAFT_06)).rejects.toThrow();
+});
+
+test("handover is an empty offer on lite-07", async () => {
+	const version = Version.DRAFT_07;
+	const msg = new Setup({ handover: true });
+	expect([...(await bytes((w) => msg.encode(w, version), version))]).toEqual([3, 1, 9, 0]);
+	expect((await roundTrip(msg, version)).handover).toBe(true);
+	expect((await roundTrip(new Setup(), version)).handover).toBe(false);
+	await expect(decodeParam(9n, new Uint8Array([1]), version)).rejects.toThrow();
+	expect((await decodeParam(9n, new Uint8Array([1]), Version.DRAFT_06)).handover).toBe(false);
 	await expect(roundTrip(msg, Version.DRAFT_06)).rejects.toThrow();
 });

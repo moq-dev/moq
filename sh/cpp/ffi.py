@@ -46,9 +46,9 @@ def stage(release, target, library, output):
     for filename in (static, metadata):
         shutil.copyfile(library / filename, output / "lib" / filename)
     shutil.copyfile(ROOT / f"rs/libmoq/native-libs/{platform}.txt", output / "native-libs.txt")
-    # The library links Opus (kodecs-opus) and jpeg-encoder's IJG code, whose notices binary
-    # redistributions must carry.
-    for notice in ("LICENSE-OPUS", "LICENSE-IJG"):
+    # The library links Opus (kodecs-opus), jpeg-encoder's IJG code, and OpenH264, whose
+    # notices binary redistributions must carry.
+    for notice in ("LICENSE-OPUS", "LICENSE-IJG", "LICENSE-OPENH264"):
         shutil.copyfile(ROOT / notice, output / notice)
     (output / "manifest.json").write_text(
         json.dumps(

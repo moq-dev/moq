@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
-use futures::channel::mpsc;
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 use moq_net::transport::memory;
 
 use crate::{Accepted, auth, cluster};

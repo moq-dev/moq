@@ -52,5 +52,10 @@ export const HVCC = [
 
 /** A video init segment whose hvc1 entry carries {@link HVCC}. */
 export function hevcInit(): Uint8Array {
-	return moov("vide", box("hvc1", new Uint8Array(78), box("hvcC", new Uint8Array(HVCC))));
+	return videoInit("hvc1", box("hvcC", new Uint8Array(HVCC)));
+}
+
+/** A video init segment whose sample entry of `type` holds the `children` boxes. */
+export function videoInit(type: string, ...children: Uint8Array[]): Uint8Array {
+	return moov("vide", box(type, new Uint8Array(78), ...children));
 }

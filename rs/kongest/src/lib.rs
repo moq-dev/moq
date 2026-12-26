@@ -52,7 +52,7 @@ pub trait Controller: Send + Sync {
     /// limits. Receiver credit counts as application-limited: for MoQ, peer flow control is a
     /// configuration limit rather than a measure of path capacity. A controller that agrees marks
     /// `delivery` with [`Delivery::mark_app_limited`].
-    #[allow(
+    #[expect(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
@@ -64,7 +64,7 @@ pub trait Controller: Send + Sync {
     /// Reports the poll [`Controller::on_app_limited`] would have reported without the probe,
     /// with `in_flight` bytes outstanding. A controller that probes decides which of its
     /// decisions the duplicates may inform, marking `delivery` for those they may not.
-    #[allow(
+    #[expect(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
@@ -107,7 +107,7 @@ pub trait Controller: Send + Sync {
     ///
     /// Controllers can use this to refine estimates that depend on peer ACK behavior (e.g.
     /// BBR's offload budget).
-    #[allow(
+    #[expect(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
@@ -170,7 +170,7 @@ pub trait Controller: Send + Sync {
     /// The transport reports it to each controller it builds and whenever it changes. A
     /// controller that sizes its own probes, as GoogCC does, may aim them at it.
     #[cfg(feature = "lab")]
-    #[allow(
+    #[expect(
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
@@ -459,3 +459,5 @@ mod tests {
 
 #[cfg(test)]
 mod invariants;
+#[cfg(test)]
+mod sim;

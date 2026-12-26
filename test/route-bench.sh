@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly prints the route benchmarks' tables; split from route-sweep.sh so each fits its job's hour.
+# Weekly prints the route benchmarks' tables; split from route-sweep.sh so each fits its job's hour.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

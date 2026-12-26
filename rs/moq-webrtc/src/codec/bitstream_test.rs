@@ -8,7 +8,7 @@
 //! Inline (rather than under `tests/`) because they exercise the crate-private
 //! `codec` module directly.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use moq_mux::catalog::Stream as _;
 
 use crate::codec::{self, Bridge, Frame, Track};
@@ -18,100 +18,115 @@ fn timed() -> moq_net::track::Info {
 	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
 }
 
-const START_CODE_4: &[u8] = &[0, 0, 0, 1];
+/// An Opus packet.
+const OPUS: &[u8] = &[0xfc, 0xff, 0xfe];
 
-fn annexb(nals: &[&[u8]]) -> Bytes {
-	let mut buf = BytesMut::new();
-	for nal in nals {
-		buf.extend_from_slice(START_CODE_4);
-		buf.extend_from_slice(nal);
-	}
-	buf.freeze()
+/// A broadcast and its catalog, for a bridge to publish to.
+fn publish() -> (moq_net::broadcast::Producer, moq_mux::catalog::Producer) {
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut producer, Default::default()).expect("catalog");
+	(producer, catalog)
 }
 
+fn push(bridge: &mut impl Bridge, timestamp_us: u64, payload: &'static [u8]) {
+	let payload = Bytes::from_static(payload);
+	bridge.push(Frame { timestamp_us, payload }).expect("push");
+}
+
+/// The track `name` as an egress reads it.
+async fn subscribe(producer: &moq_net::broadcast::Producer, name: &str) -> moq_net::track::Subscriber {
+	let track = producer.consume().track(name).expect("track");
+	track.subscribe(None).await.expect("subscribe")
+}
+
+/// An H.264 frame is cataloged by the SPS inside it, and an egress sends that Annex-B as is.
 #[tokio::test(start_paused = true)]
-async fn h264_annexb_frame_publishes_catalog_entry() {
-	// Real SPS+PPS pair lifted from moq-mux's avc3 catalog test. Anything
-	// shorter and the SPS parser runs out of bytes reading
-	// vui_parameters; not worth synthesizing a smaller one by hand.
-	let sps: &[u8] = &[
-		0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe9, 0xb8, 0x08, 0x08, 0x0a, 0x00, 0x00, 0x07, 0xd0, 0x00,
-		0x01, 0xd4, 0xc0, 0x80,
+async fn h264_is_cataloged_and_egressed_as_sent() {
+	// A real SPS and PPS lifted from moq-mux's avc3 catalog test, as the SPS parser reads through
+	// vui_parameters, and an IDR.
+	const FRAME: &[u8] = &[
+		0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe9, 0xb8, 0x08, 0x08, 0x0a, 0x00, 0x00, 0x07,
+		0xd0, 0x00, 0x01, 0xd4, 0xc0, 0x80, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
 	];
-	let pps: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
-	let idr: &[u8] = &[0x65, 0x88, 0x84, 0x21];
-
-	let frame = annexb(&[sps, pps, idr]);
-
-	let broadcast = moq_net::broadcast::Info::new();
-	let mut producer = broadcast.produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).expect("catalog");
-
-	let mut bridge = codec::h264::Bridge::new(producer, catalog.clone()).expect("bridge");
-
-	let codec_frame = Frame {
-		timestamp_us: 0,
-		payload: frame,
-	};
-	Bridge::push(&mut bridge, codec_frame).expect("push");
+	let (producer, catalog) = publish();
+	let mut bridge = codec::h264::Bridge::new(producer.clone(), catalog.clone()).expect("bridge");
+	push(&mut bridge, 0, FRAME);
 
 	let snapshot = catalog.snapshot();
-	assert_eq!(
-		snapshot.video.renditions.len(),
-		1,
-		"one video rendition must land in catalog"
-	);
-
-	let cfg = snapshot.video.renditions.values().next().unwrap();
-	let hang::catalog::VideoCodec::H264(h264) = &cfg.codec else {
-		panic!("expected H.264 video config, got {:?}", cfg.codec);
+	assert_eq!(snapshot.video.renditions.len(), 1);
+	let (name, config) = snapshot.video.renditions.iter().next().unwrap();
+	let hang::catalog::VideoCodec::H264(h264) = &config.codec else {
+		panic!("expected H.264 video config, got {:?}", config.codec);
 	};
 	assert!(h264.in_band, "WHIP path uses Avc3 (inline SPS/PPS)");
-	assert_eq!(h264.profile, sps[1], "profile_idc from SPS");
-	assert_eq!(h264.level, sps[3], "level_idc from SPS");
+	assert_eq!((h264.profile, h264.level), (0x42, 0x1f), "the SPS's own");
+
+	let mut track = Track::video(subscribe(&producer, name).await, config).expect("h264 track");
+	let frame = track.next().await.expect("ok").expect("frame");
+	assert_eq!(frame.payload.as_ref(), FRAME);
 }
 
+/// An Opus packet is cataloged as negotiated, and an egress sends it as is.
 #[tokio::test(start_paused = true)]
-async fn opus_frame_publishes_catalog_entry() {
-	let broadcast = moq_net::broadcast::Info::new();
-	let mut producer = broadcast.produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).expect("catalog");
-
-	let mut bridge = codec::opus::Bridge::new(producer, catalog.clone(), 48_000, 2).expect("bridge");
-
-	let payload = Bytes::from_static(&[0xfc, 0xff, 0xfe]); // arbitrary 3-byte Opus packet
-	let codec_frame = Frame {
-		timestamp_us: 20_000,
-		payload,
-	};
-	Bridge::push(&mut bridge, codec_frame).expect("push");
+async fn opus_is_cataloged_and_egressed_as_sent() {
+	let (producer, catalog) = publish();
+	let mut bridge = codec::opus::Bridge::new(producer.clone(), catalog.clone(), 48_000, 2).expect("bridge");
+	push(&mut bridge, 20_000, OPUS);
 
 	let snapshot = catalog.snapshot();
 	assert_eq!(snapshot.audio.renditions.len(), 1);
-	let cfg = snapshot.audio.renditions.values().next().unwrap();
-	assert_eq!(cfg.sample_rate, 48_000);
-	assert_eq!(cfg.channel_count, 2);
-	assert!(matches!(cfg.codec, hang::catalog::AudioCodec::Opus));
+	let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
+	assert_eq!((config.sample_rate, config.channel_count), (48_000, 2));
+	assert!(matches!(config.codec, hang::catalog::AudioCodec::Opus));
+
+	let mut track = Track::opus(subscribe(&producer, name).await, config).expect("opus track");
+	let frame = track.next().await.expect("ok").expect("frame");
+	assert_eq!(frame.timestamp_us, 20_000);
+	assert_eq!(frame.payload.as_ref(), OPUS);
 }
 
+/// VP8 and VP9 are cataloged by their first keyframe, with its dimensions, and an interframe
+/// after it extends the group.
+#[tokio::test(start_paused = true)]
+async fn vpx_is_cataloged_by_its_first_keyframe() {
+	fn check(
+		bridge: &mut impl Bridge,
+		catalog: &moq_mux::catalog::Producer,
+		keyframe: &'static [u8],
+		delta: &'static [u8],
+	) {
+		assert!(catalog.snapshot().video.renditions.is_empty());
+		push(bridge, 0, keyframe);
+		push(bridge, 33_000, delta);
+		let snapshot = catalog.snapshot();
+		let sizes: Vec<_> = (snapshot.video.renditions.values())
+			.map(|config| (config.coded_width, config.coded_height))
+			.collect();
+		assert_eq!(sizes, [(Some(320), Some(240))]);
+	}
+
+	let (producer, catalog) = publish();
+	let mut vp8 = codec::vp8::Bridge::new(producer, catalog.clone()).expect("vp8 bridge");
+	let keyframe = &[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00];
+	check(&mut vp8, &catalog, keyframe, &[0x11, 0x00, 0x00]);
+
+	let (producer, catalog) = publish();
+	let mut vp9 = codec::vp9::Bridge::new(producer, catalog.clone()).expect("vp9 bridge");
+	// Profile 0: a keyframe header, then frame_marker=10, show_existing=0, frame_type=1.
+	let keyframe = &[0x82, 0x49, 0x83, 0x42, 0x20, 0x13, 0xf0, 0x0e, 0xf0, 0x00];
+	check(&mut vp9, &catalog, keyframe, &[0x84, 0x00, 0x00]);
+}
+
+/// A video bridge that never gets a frame holds back no other's catalog.
 #[tokio::test(start_paused = true)]
 async fn idle_video_bridges_do_not_gate_audio_catalog() {
-	let broadcast = moq_net::broadcast::Info::new();
-	let mut producer = broadcast.produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).expect("catalog");
+	let (producer, catalog) = publish();
 	let mut updates = catalog.consume().expect("catalog consumer");
 
 	let _vp8 = codec::vp8::Bridge::new(producer.clone(), catalog.clone()).expect("vp8 bridge");
 	let _vp9 = codec::vp9::Bridge::new(producer.clone(), catalog.clone()).expect("vp9 bridge");
 	let mut opus = codec::opus::Bridge::new(producer, catalog, 48_000, 2).expect("opus bridge");
-	Bridge::push(
-		&mut opus,
-		Frame {
-			timestamp_us: 0,
-			payload: Bytes::from_static(&[0xfc, 0xff, 0xfe]),
-		},
-	)
-	.expect("push opus");
+	push(&mut opus, 0, OPUS);
 
 	let snapshot = kio::clock::timeout(std::time::Duration::from_millis(1), updates.next())
 		.await
@@ -123,93 +138,6 @@ async fn idle_video_bridges_do_not_gate_audio_catalog() {
 	assert!(snapshot.video.renditions.is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn vp9_keyframe_publishes_dimensions_and_starts_group() {
-	let broadcast = moq_net::broadcast::Info::new();
-	let mut producer = broadcast.produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).expect("catalog");
-
-	let mut bridge = codec::vp9::Bridge::new(producer, catalog.clone()).expect("bridge");
-
-	Bridge::push(
-		&mut bridge,
-		Frame {
-			timestamp_us: 0,
-			// VP9 profile 0 keyframe header for 320x240.
-			payload: Bytes::from_static(&[0x82, 0x49, 0x83, 0x42, 0x20, 0x13, 0xf0, 0x0e, 0xf0, 0x00]),
-		},
-	)
-	.expect("keyframe accepted");
-
-	// A non-keyframe right after a keyframe must not panic; the underlying
-	// container Producer requires keyframes start groups, and a stray
-	// inter-frame following a keyframe should extend the current group.
-	Bridge::push(
-		&mut bridge,
-		Frame {
-			timestamp_us: 33_000,
-			// frame_marker=10, profile=0, show_existing=0, frame_type=1.
-			payload: Bytes::from_static(&[0x84, 0x00, 0x00]),
-		},
-	)
-	.expect("interframe accepted");
-
-	let snapshot = catalog.snapshot();
-	assert_eq!(snapshot.video.renditions.len(), 1, "vp9 rendition announced");
-	let config = snapshot.video.renditions.values().next().unwrap();
-	assert_eq!(config.coded_width, Some(320));
-	assert_eq!(config.coded_height, Some(240));
-}
-
-// ── Egress (RTP-out) round-trip tests ─────────────────────────────────────
-//
-// Each test feeds the *ingest* bridge with a representative codec frame,
-// then sets up an `EgressSource` against the same broadcast and walks the
-// catalog rendition through `codec::Track::next()`. Verifies that the
-// emitted payload is in the shape str0m's Frame API expects:
-//
-// - Opus / VP8 / VP9: passthrough.
-// - H.264 with avc3 storage (inline SPS/PPS): passthrough.
-// - H.264 with avc1 storage: length-prefix -> start-code with SPS+PPS
-//   prefixed on every keyframe (regression in moq-mux already covers this;
-//   this test confirms moq-webrtc's wrapper plumbs through correctly).
-
-#[tokio::test(start_paused = true)]
-async fn egress_opus_passthrough() {
-	// Build an opus broadcast via the ingest bridge.
-	let broadcast = moq_net::broadcast::Info::new();
-	let mut producer = broadcast.produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).expect("catalog");
-	let mut bridge = codec::opus::Bridge::new(producer.clone(), catalog.clone(), 48_000, 2).expect("bridge");
-
-	let payload = Bytes::from_static(&[0xfc, 0xff, 0xfe]);
-	Bridge::push(
-		&mut bridge,
-		Frame {
-			timestamp_us: 20_000,
-			payload: payload.clone(),
-		},
-	)
-	.expect("push");
-
-	// Snapshot the catalog while the bridge is still alive (Drop tears down
-	// the rendition entry). Open the egress track from the snapshot first.
-	let snapshot = catalog.snapshot();
-	let (name, config) = snapshot.audio.renditions.iter().next().expect("rendition");
-	let consumer = producer.consume();
-	let track = consumer
-		.track(name)
-		.expect("track")
-		.subscribe(None)
-		.await
-		.expect("subscribe");
-	let mut track = Track::opus(track, config).expect("opus track");
-
-	let frame = track.next().await.expect("ok").expect("frame");
-	assert_eq!(frame.timestamp_us, 20_000);
-	assert_eq!(frame.payload.as_ref(), payload.as_ref());
-}
-
 /// An Opus rendition in LOC is read as LOC, not as the legacy varint-timestamp format.
 #[tokio::test(start_paused = true)]
 async fn egress_opus_reads_the_rendition_container() {
@@ -218,7 +146,7 @@ async fn egress_opus_reads_the_rendition_container() {
 		producer.create_track("audio", timed()).expect("track"),
 		moq_mux::catalog::hang::Wire::loc(moq_mux::container::Kind::Audio),
 	);
-	let payload = Bytes::from_static(&[0xfc, 0xff, 0xfe]);
+	let payload = Bytes::from_static(OPUS);
 	writer
 		.write(
 			moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(20_000).unwrap(), payload.clone())
@@ -228,70 +156,12 @@ async fn egress_opus_reads_the_rendition_container() {
 
 	let mut config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 	config.container = hang::catalog::Container::Loc;
-	let track = producer
-		.consume()
-		.track("audio")
-		.expect("track")
-		.subscribe(None)
-		.await
-		.expect("subscribe");
+	let track = subscribe(&producer, "audio").await;
 	let mut track = Track::opus(track, &config).expect("opus track");
 
 	let frame = track.next().await.expect("ok").expect("frame");
 	assert_eq!(frame.timestamp_us, 20_000);
 	assert_eq!(frame.payload.as_ref(), payload.as_ref());
-}
-
-#[tokio::test(start_paused = true)]
-async fn egress_h264_avc3_passthrough() {
-	let sps: &[u8] = &[
-		0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe9, 0xb8, 0x08, 0x08, 0x0a, 0x00, 0x00, 0x07, 0xd0, 0x00,
-		0x01, 0xd4, 0xc0, 0x80,
-	];
-	let pps: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
-	let idr: &[u8] = &[0x65, 0x88, 0x84, 0x21];
-
-	let broadcast = moq_net::broadcast::Info::new();
-	let mut producer = broadcast.produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).expect("catalog");
-
-	let mut bridge = codec::h264::Bridge::new(producer.clone(), catalog.clone()).expect("bridge");
-	Bridge::push(
-		&mut bridge,
-		Frame {
-			timestamp_us: 0,
-			payload: annexb(&[sps, pps, idr]),
-		},
-	)
-	.expect("push");
-
-	let snapshot = catalog.snapshot();
-	let (name, config) = snapshot.video.renditions.iter().next().expect("rendition");
-	let consumer = producer.consume();
-	let track = consumer
-		.track(name)
-		.expect("track")
-		.subscribe(None)
-		.await
-		.expect("subscribe");
-	let mut track = Track::video(track, config).expect("h264 track");
-
-	let frame = track.next().await.expect("ok").expect("frame");
-	// avc3 storage means catalog `description` is empty; the egress track
-	// is passthrough, so the bitstream is whatever the ingest bridge wrote
-	// (Annex-B with SPS/PPS prepended ahead of the IDR).
-	assert!(
-		frame.payload.windows(4).any(|w| w == [0, 0, 0, 1]),
-		"Annex-B start codes preserved"
-	);
-	assert!(
-		frame.payload.windows(sps.len()).any(|w| w == sps),
-		"SPS NAL present in egress frame"
-	);
-	assert!(
-		frame.payload.windows(idr.len()).any(|w| w == idr),
-		"IDR NAL present in egress frame"
-	);
 }
 
 /// An avc1 keyframe goes out as Annex-B with the parameter sets prepended, but counts only
@@ -329,13 +199,7 @@ async fn egress_h264_avc1_counts_the_payload_as_read() {
 	});
 	config.description = Some(Bytes::from(avcc));
 	config.container = hang::catalog::Container::Legacy;
-	let track = producer
-		.consume()
-		.track("video")
-		.expect("track")
-		.subscribe(None)
-		.await
-		.expect("subscribe");
+	let track = subscribe(&producer, "video").await;
 	let mut track = Track::video(track, &config).expect("h264 track");
 
 	let frame = track.next().await.expect("ok").expect("frame");

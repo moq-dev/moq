@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { announcedView } from "../announced.test-util";
 import * as Ietf from "../ietf/index.ts";
 import * as Lite from "../lite/index.ts";
@@ -12,6 +13,7 @@ import { connect } from "./connect.ts";
 
 for (const protocol of [Lite.ALPN_07, Ietf.ALPN.DRAFT_18]) {
 	test(`scoped origins discover multiple prefixes over ${protocol}`, async () => {
+		onTestFinished(new Manual().install().close);
 		const pair = createMockTransportPair(protocol);
 		const url = new URL("https://localhost/test");
 		const source = new Producer();

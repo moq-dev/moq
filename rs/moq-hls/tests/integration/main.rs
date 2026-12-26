@@ -3,11 +3,14 @@
 
 #![cfg(feature = "server")]
 
+mod burst;
 mod conformance;
 mod disconnect;
 mod finish;
 mod import;
+mod open_segment;
 mod player;
+mod recording;
 mod restart;
 mod server;
 mod support;

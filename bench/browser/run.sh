@@ -9,8 +9,11 @@
 #   copy     this checkout with one extra copy of every received stream chunk
 #   base     BASE's checkout, when given
 #
+# --smoke checks correctness only, so it drops the aa and copy controls and
+# runs each micro benchmark once.
+#
 # The run directory is always kept: report.json, gzipped Chrome traces, and the
-# relay log and page consoles. See bench/README.md.
+# relay log and page consoles. See bench/browser/README.md.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -23,10 +26,12 @@ RERUN="$(harness_env BENCH_PROFILE RELAY_BIN BROWSER_BIN)just bench-browser$(har
 
 ARGS=("$@")
 BASE=
+SMOKE=
 DRIVER=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --smoke)
+            SMOKE=1
             DRIVER+=(--smoke)
             shift
             ;;
@@ -92,14 +97,20 @@ uv run --no-project python sh/js/install.py frozen
 # BROWSER_BIN overrides the Chromium provided by the root devShell.
 
 cd "$HERE"
-# The in-memory paths share Chromium installation and artifact retention with this lane.
-for benchmark in frames drift ledger bandwidth replay resume-history buffered; do
-    bun micro.ts --bench "$benchmark" --rounds 1 --out "$HARNESS_RUN/$benchmark.json" \
-        current="$WORKSPACE" aa="$WORKSPACE"
-done
-bun test ./fixture.test.ts ./summary.test.ts ./consoles.browser.ts
+# The controls only calibrate timing, which smoke never reads.
+micro=(--rounds 1 current="$WORKSPACE" aa="$WORKSPACE")
 variants=(current="$WORKSPACE" aa="$WORKSPACE" copy="$WORKSPACE:copy")
 names=current,aa,copy
+if [[ -n $SMOKE ]]; then
+    micro=(--smoke current="$WORKSPACE")
+    variants=(current="$WORKSPACE")
+    names=current
+fi
+# The in-memory paths share Chromium installation and artifact retention with this lane.
+for benchmark in frames drift ledger bandwidth replay resume-history buffered; do
+    bun micro.ts --bench "$benchmark" --out "$HARNESS_RUN/$benchmark.json" "${micro[@]}"
+done
+bun test ./fixture.test.ts ./summary.test.ts ./consoles.browser.ts
 if [[ -n $BASE_COMMIT ]]; then
     # Bundled then removed at once: the run directory keeps evidence, not a checkout.
     base="$HARNESS_RUN/base"
@@ -109,7 +120,7 @@ if [[ -n $BASE_COMMIT ]]; then
         (cd "$base" && bun install --frozen-lockfile >/dev/null)
         bun build.ts "$HARNESS_RUN/dist" base="$base"
     )
-    names=base,current,aa,copy
+    names="base,$names"
 fi
 bun build.ts "$HARNESS_RUN/dist" "${variants[@]}"
 

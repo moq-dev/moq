@@ -1,5 +1,5 @@
-//! The binary end to end: a profile by name and the
-//! counters it reports while it runs and when it stops.
+//! The binary end to end: a profile by name, the counters it reports while it
+//! runs and when it stops, and the flags it refuses.
 #![cfg(unix)]
 
 use std::{
@@ -92,4 +92,48 @@ fn a_zero_report_interval_is_refused_before_binding() {
 	assert!(!result.status.success());
 	assert!(result.stdout.is_empty(), "bound before refusing the interval");
 	assert!(String::from_utf8_lossy(&result.stderr).contains("report interval must be positive"));
+}
+
+#[test]
+fn a_nonzero_jitter_has_to_name_its_model() {
+	// The start line is the first thing on stdout, so its absence is a refusal.
+	let start = |args: &[&str]| {
+		let mut child =
+			Command::new(std::env::var_os("CARGO_BIN_EXE_moq-shaper").expect("cargo sets CARGO_BIN_EXE_moq-shaper"))
+				.env_remove("KIO_DENY_HOST_TIMERS")
+				.env_remove("KIO_DENY_HOST_WALL")
+				.args(["--listen", "127.0.0.1:0", "--target", "127.0.0.1:9", "--delay", "5ms"])
+				.args(args)
+				.stdout(Stdio::piped())
+				.stderr(Stdio::piped())
+				.spawn()
+				.unwrap();
+		let mut line = String::new();
+		BufReader::new(child.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		if !line.is_empty() {
+			child.kill().unwrap();
+		}
+		(line, child.wait_with_output().unwrap())
+	};
+
+	let (line, output) = start(&["--jitter", "5ms"]);
+	assert!(line.is_empty(), "bound before refusing the jitter: {line}");
+	assert!(!output.status.success());
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	for name in ["--jitter-model", "uniform", "gaussian"] {
+		assert!(stderr.contains(name), "{name} missing: {stderr}");
+	}
+
+	for args in [
+		&["--jitter", "5ms", "--jitter-model", "uniform"][..],
+		&["--jitter", "5ms", "--jitter-model", "gaussian"],
+		// No jitter to draw, so no model to name.
+		&["--jitter", "0s"],
+	] {
+		let (line, output) = start(args);
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		assert!(line.starts_with("shaper: "), "{args:?} did not start: {stderr}");
+	}
 }

@@ -74,7 +74,7 @@ The simplest way to publish a stream:
 | `backend`   | string  | `"auto"` | Graphics API for a `<canvas>` preview: `"auto"`, `"webgpu"`, `"2d"` |
 | `announce`  | string  | `"source"` | When to advertise: `"always"` or `"source"` (once media is captured). A camera source waits for every enabled track, and `"source"` waits until each captured track's config resolves or fails, so the first catalog lists every rendition. After its first announcement, a camera stays announced until deselected or disconnected, including mute, hide, device swaps, and capture retries. The broadcast is created while connected either way. To keep it out of discovery, use a hidden name with a `.`-prefixed segment; it is still subscribable by name. |
 | `stats`     | boolean | false    | Publish a `stats.json` track, named in the catalog, reporting what each rendition sent and the PROBE round-trip time |
-| `echo-path` | string  | -        | Solicit viewer feedback under this path, relative to the broadcast (from `room/live`, `viewers` is `room/viewers`) |
+| `echo-path` | string  | -        | Solicit viewer feedback under this path, relative to the broadcast (from `room/live`, `viewers` is `room/viewers`). Deprecated: 0.23.0 replaces it with `feedback-path`. |
 
 Property and built-in UI changes reflect into attributes. Invalid URLs, version lists, and
 source/preview/backend/announce modes are refused: their property setters throw, and malformed markup
@@ -95,6 +95,11 @@ error in the source picker, where you can retry or choose another source.
 Permission denials and microphone failures appear in the status badge. Once the
 camera broadcast goes live, losing the camera keeps the source selected for
 recovery and the badge reports any failure.
+
+The badge reads `LIVE` (or `VIDEO ONLY` / `AUDIO ONLY` with a track off) only while a viewer could play
+every enabled track. Otherwise it names what is missing, such as `NAME NOT ALLOWED` when the session's
+grant does not cover the broadcast, `VIDEO FAILED` when no codec works, or `CLICK TO ENABLE AUDIO` when
+the browser holds audio for a gesture, and it recovers once that clears.
 
 ## JavaScript API
 
@@ -148,6 +153,9 @@ audio.volume.set(0.8);
 audio.config.set({ codec: { mime: "opus", bitrate: 64_000 } });
 ```
 
+A video encoder that fails sets `hd.out.error` and stops until its capture or settings
+change; call `hd.retry()` to restart it with the same ones.
+
 Video encoders prefer hardware encoding, including on Firefox 143 and newer. AV1 is only
 considered with hardware acceleration; software selection starts with H.264.
 Screen capture passes `{ track, get scale() { ... } }` as its video source, reading
@@ -180,6 +188,8 @@ underlying producer, and advertise them with `broadcast.catalog.mutate(...)`.
 ```
 
 The `<moq-publish-ui>` element automatically discovers the nested `<moq-publish>` element and wires up reactive controls.
+
+The player's corners are rounded by default. Set `border-radius` on the element to change them, such as `moq-publish-ui { border-radius: 0; }`. Fullscreen is always square.
 
 ## Features
 

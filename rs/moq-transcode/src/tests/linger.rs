@@ -37,13 +37,13 @@ async fn stalled_open_group_releases_the_unwatched_encoder_and_decode() {
 			.await
 			.unwrap();
 		drop(viewer);
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		clock.advance(linger).unwrap();
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		assert!(demand.wanted());
 		assert!(active.try_next().is_none());
 		clock.advance(Duration::from_secs(8)).unwrap();
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		assert!(!active.try_next().expect("stalled encoder still active").encoding);
 		rung::until_wanted(&demand, false).await.unwrap();
 	}
@@ -75,11 +75,11 @@ async fn a_budgeted_group_reader_can_finish_after_retirement() {
 		group = viewer.recv_group() => group.unwrap().unwrap(),
 	};
 	retire.send(true).unwrap();
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	clock.advance(Duration::from_secs(10)).unwrap();
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	extend(&mut open, [tail]);
 	open.finish().unwrap();
 	running.await.unwrap();
@@ -118,7 +118,7 @@ async fn linger_keeps_encoding_across_gaps_and_finishes_the_last_group() {
 	}
 	assert!(active.try_next().unwrap().encoding);
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	clock.advance(second).unwrap();
 	first.finish().unwrap();
 	let second_group = media_group(video, Open::Append, frames(1, 1));
@@ -132,9 +132,9 @@ async fn linger_keeps_encoding_across_gaps_and_finishes_the_last_group() {
 	// Return before expiry, then leave again. The original deadline must
 	// neither stop this session nor shorten the new idle interval.
 	let viewer = edge.subscribe(None).await.unwrap();
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	clock.advance(second).unwrap();
 	second_group.finish().unwrap();
 	let mut pictures = frames(2, 2);
@@ -148,7 +148,7 @@ async fn linger_keeps_encoding_across_gaps_and_finishes_the_last_group() {
 	assert!(active.try_next().is_none(), "encoder stopped during the gap");
 
 	clock.advance(second).unwrap();
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(demand.wanted());
 	// The group can outlast the stall interval as long as frames keep arriving.
 	clock.advance(5 * second).unwrap();
@@ -158,7 +158,7 @@ async fn linger_keeps_encoding_across_gaps_and_finishes_the_last_group() {
 		position = edge.largest() => assert_eq!(position.unwrap().frame, 1),
 	}
 	clock.advance(5 * second).unwrap();
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(active.try_next().is_none(), "abandoned a progressing group");
 	last.finish().unwrap();
 	let _next = media_group(video, Open::Append, frames(4, 1));
@@ -203,9 +203,9 @@ async fn default_and_budgeted_rungs_stop_at_the_open_group() {
 		}
 		assert!(active.try_next().unwrap().encoding);
 		drop(viewer);
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		let viewer = edge.subscribe(None).await.unwrap();
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		first.finish().unwrap();
 		let last = media_group(&source._track, Open::Append, frames(1, 1));
 		tokio::select! {
@@ -213,7 +213,7 @@ async fn default_and_budgeted_rungs_stop_at_the_open_group() {
 			position = edge.largest() => assert_eq!(position.unwrap().group, FRAME),
 		}
 		drop(viewer);
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		assert!(active.try_next().is_none());
 		last.finish().unwrap();
 		tokio::select! {
@@ -223,9 +223,11 @@ async fn default_and_budgeted_rungs_stop_at_the_open_group() {
 	}
 }
 
-async fn video(mut config: Config) -> (Source, pipeline::Pipeline) {
-	config.ladder = Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap();
-	config.encoder.backend = moq_video::encode::Backend::Software;
-	config.decoder.backend = moq_video::decode::Backend::Software;
+async fn video(config: Config) -> (Source, pipeline::Pipeline) {
+	let config = Config {
+		linger: config.linger,
+		sessions: config.sessions,
+		..software(&[120])
+	};
 	live_ladder(config).await
 }

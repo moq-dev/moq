@@ -1,6 +1,9 @@
 //! The lite-05+ SETUP message: each endpoint advertises its capabilities once, as
 //! the sole message on a unidirectional Setup Stream, then closes it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::coding::*;
 
 use super::{Message, Parameters, Version};
@@ -21,6 +24,8 @@ const PARAM_IMPLEMENTATION: u64 = 0x6;
 const PARAM_TOKEN: u64 = 0x7;
 /// An empty offer to report loss and recovery of a Tracks Stream's sync.
 const PARAM_TRACK_RESYNC: u64 = 0x8;
+/// An empty offer to accept a SUBSCRIBE that continues another.
+const PARAM_HANDOVER: u64 = 0x9;
 /// Setup Parameter id offering the `ietf` extension (draft-lcurley-moq-ietf): "IETF" in ASCII.
 const PARAM_IETF: u64 = 0x4945_5446;
 
@@ -214,6 +219,9 @@ pub struct Setup {
 	pub ietf: bool,
 	/// Whether this endpoint offers track resync (lite-07+).
 	pub track_resync: bool,
+	/// Whether this endpoint accepts a SUBSCRIBE that continues another (lite-07+). Either
+	/// endpoint offers it alone, for the subscriptions it serves.
+	pub handover: bool,
 	/// The sender's implementation, as space-separated `name/version` product tokens
 	/// (`moq-net-rs/0.3.10`). Opaque; `None` omits the parameter.
 	pub implementation: Option<String>,
@@ -235,6 +243,7 @@ impl std::fmt::Debug for Setup {
 			.field("token", &self.token)
 			.field("ietf", &self.ietf)
 			.field("track_resync", &self.track_resync)
+			.field("handover", &self.handover)
 			.field("implementation", &self.implementation)
 			.finish()
 	}
@@ -305,6 +314,12 @@ impl<'a> Message<'a> for Setup {
 				return Err(EncodeError::Version);
 			}
 			params.set_bytes(PARAM_TRACK_RESYNC, Vec::new());
+		}
+		if self.handover {
+			if !version.has_tracks() {
+				return Err(EncodeError::Version);
+			}
+			params.set_bytes(PARAM_HANDOVER, Vec::new());
 		}
 		if self.ietf {
 			// The framing it changes is unpublished, so a published version cannot offer it.
@@ -425,11 +440,13 @@ impl<'a> Message<'a> for ReceivedSetup {
 			}),
 			_ => None,
 		};
-		let track_resync = match params.get_bytes(PARAM_TRACK_RESYNC) {
-			Some([]) if version.has_tracks() => true,
-			Some(_) if version.has_tracks() => return Err(DecodeError::InvalidValue),
-			_ => false,
+		let offered = |param| match params.get_bytes(param) {
+			Some([]) if version.has_tracks() => Ok(true),
+			Some(_) if version.has_tracks() => Err(DecodeError::InvalidValue),
+			_ => Ok(false),
 		};
+		let track_resync = offered(PARAM_TRACK_RESYNC)?;
+		let handover = offered(PARAM_HANDOVER)?;
 		let ietf = match params.get_bytes(PARAM_IETF) {
 			Some(value) if version.has_ietf() => match value.is_empty() {
 				true => true,
@@ -450,6 +467,7 @@ impl<'a> Message<'a> for ReceivedSetup {
 				token,
 				ietf,
 				track_resync,
+				handover,
 				implementation,
 			},
 		})
@@ -479,6 +497,8 @@ struct PeerSetupState {
 	implementation: crate::setup::PeerImplementation,
 	/// The session's auth link to tell once the peer's SETUP accepts the connection.
 	accept: Option<crate::auth::Link>,
+	/// Whether the peer may be a relay: until its SETUP arrives, then if it declared a Node ID.
+	relay: Arc<AtomicBool>,
 	/// Unique to the session, so the route layer tells its streams' sessions apart.
 	tag: u64,
 }
@@ -499,6 +519,7 @@ impl PeerSetupState {
 			return Err(crate::Error::ProtocolViolation);
 		}
 		self.implementation.set(setup.implementation.clone());
+		self.relay.store(setup.node.is_some(), Ordering::Release);
 		self.peer = Peer::Received(Box::new(setup));
 		Ok(())
 	}
@@ -512,14 +533,13 @@ impl PeerSetupState {
 	}
 }
 
-/// A tag no other session holds: every route stream of one session shares it.
-pub(crate) fn session_tag() -> u64 {
-	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-	NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 impl PeerSetup {
 	pub fn new(client: bool, address: crate::transport::Address) -> Self {
+		Self::tagged(client, address, crate::route::session_tag())
+	}
+
+	/// As [`Self::new`], for a session the route layer already knows as `tag`.
+	pub fn tagged(client: bool, address: crate::transport::Address, tag: u64) -> Self {
 		Self(kio::Shared::new(PeerSetupState {
 			client,
 			address,
@@ -528,7 +548,8 @@ impl PeerSetup {
 			peer: Peer::Waiting,
 			implementation: Default::default(),
 			accept: None,
-			tag: session_tag(),
+			relay: Arc::new(AtomicBool::new(true)),
+			tag,
 		}))
 	}
 
@@ -540,6 +561,12 @@ impl PeerSetup {
 	/// Poll for the Node ID the peer's SETUP declared (lite-07), waiting until it arrives.
 	pub fn poll_node(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::route::NodeName>> {
 		self.poll_get(waiter, |setup| setup.node)
+	}
+
+	/// Whether the peer may be a relay, so far as its SETUP tells: true until it arrives, then
+	/// whether it declared a Node ID.
+	pub fn relay(&self) -> Arc<AtomicBool> {
+		self.0.read().relay.clone()
 	}
 
 	/// Tell `link` once the peer's SETUP arrives that it accepted the connection credential.
@@ -583,6 +610,11 @@ impl PeerSetup {
 			return std::task::Poll::Ready(false);
 		}
 		self.poll_get(waiter, |setup| setup.track_resync)
+	}
+
+	/// Whether the peer accepts a SUBSCRIBE that continues another, false until its SETUP says so.
+	pub fn handover(&self) -> bool {
+		self.0.read().setup().is_some_and(|setup| setup.handover)
 	}
 
 	/// Note whether our own SETUP offers the `ietf` extension, before any stream depends on it.
@@ -638,10 +670,13 @@ impl PeerSetup {
 		self.poll_get(waiter, |setup| setup.cost)
 	}
 
-	/// Poll for the [`Hop`](crate::Hop) id the peer declared in its SETUP `Hop`
-	/// parameter. `None` when it declared none: a leaf with no identity worth excluding.
+	/// Poll for the identity the peer declared in its SETUP, the same on every session to it:
+	/// its `Hop`, or since lite-07 the relay of its Node ID. `None` when it declared none: a
+	/// leaf with no identity worth excluding.
 	pub fn poll_hop(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::Hop>> {
-		self.poll_get(waiter, |setup| setup.hop)
+		self.poll_get(waiter, |setup| {
+			setup.hop.or_else(|| setup.node.map(|node| node.relay.into()))
+		})
 	}
 
 	/// Poll for a field of the peer's SETUP.
@@ -660,3 +695,6 @@ impl PeerSetup {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

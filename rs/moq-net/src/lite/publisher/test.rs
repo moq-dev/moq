@@ -8,7 +8,7 @@ use crate::frame::Frame;
 /// request to replay the whole cache.
 #[test]
 fn a_pre06_wire_is_pinned_to_the_live_edge() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let producer = track_producer("test");
 	for second in 0..3 {
@@ -60,7 +60,7 @@ fn a_pre06_wire_is_pinned_to_the_live_edge() {
 /// [`explicit_floor_delivers_a_late_lower_group`].
 #[kio::test]
 async fn start_floor_suppresses_late_lower_arrivals() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let mut producer = track_producer("test");
 	let mut subscriber = producer.subscribe(None);
@@ -169,7 +169,7 @@ async fn recv_next_reports_future_boundary_before_finished() {
 /// must still deliver it; a key cursor would skip it permanently.
 #[kio::test]
 async fn recv_next_serves_late_arrival_after_newer_group() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let mut producer = track_producer("test");
 	let mut subscriber = producer.subscribe(track::Subscription::default().with_max(Duration::from_secs(5)));

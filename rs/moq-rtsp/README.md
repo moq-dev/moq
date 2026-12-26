@@ -35,13 +35,16 @@ identity.
 let client = moq_rtsp::Client::new("rtsp://admin:secret@192.168.1.64/stream1".parse()?, Default::default())?;
 
 loop {
+	// Bound what the newest groups of this camera's tracks hold in cache.
+	let origin = origin.clone().with_live_edges(Some(256 << 20));
 	// Each route mints a fresh identity.
 	let route = origin.route("camera", moq_net::origin::RouteOptions::default())?;
 	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default())?;
 
-	// A failed pull aborted its tracks: return, which drops the catalog unfinished too.
-	client.pull(route.broadcast(), &catalog).await?;
+	// Keep finished renditions listed until the catalog closes.
+	let (_end, _finished) = client.pull_finished(route.broadcast(), &catalog).await?;
 	catalog.finish()?;
+	drop(_finished);
 	route.broadcast().close();
 }
 ```
@@ -67,12 +70,16 @@ the next keyframe.
 A clock fixed before the session, by a shared catalog or
 `Config::with_clock`, is shifted onto. Two sessions, such as a camera's SD and
 HD URLs, can publish renditions of one broadcast by sharing its catalog: their
-frames line up by wall time. Run both pulls, and when either returns, stop the
+frames line up by wall time. Run both `pull_finished` futures, and when either returns, keep its
+`Finished` and the unfinished sibling future alive across `catalog.finish()`, then drop both and
+stop the
 other and restart both on a fresh broadcast and catalog: a jumped timeline is new
 content.
 
 Credentials ride the URL's userinfo, as every RTSP tool takes them; they are
-taken out of the URL before dialing and never logged.
+taken out of the URL before dialing and never logged. Errors drop the query of
+every URL they quote and any SDP they fail to parse, since a camera's may hold a
+token.
 
 Pure Rust: RTSP and RTP depacketizing come from
 [`retina`](https://github.com/scottlamb/retina).

@@ -9,14 +9,15 @@ use super::*;
 ///
 /// # Age and skipping
 ///
-/// A live join applies the same [budget](Start::Live) as the arrival cursor.
+/// A live join applies the same [budget](Start::Live) as the arrival cursor, and only to avoid
+/// blocking: a group that landed since the join is delivered in order however far newer ones ran
+/// ahead, and one the read would wait for is given up once it is past the budget.
 /// The wall clock starts at the next arrival. Media time measures from a whole
 /// group's end or the lowest known timestamp in any higher group, even across holes.
-/// A backlog inside the budget is still delivered whole, in order.
-///
 ///
 /// The same budget follows a group already handed out: once newer content pulls that far
-/// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor moves on.
+/// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor
+/// moves on. Frames already here are read first.
 ///
 /// # Gaps
 ///
@@ -46,8 +47,9 @@ use super::*;
 /// [`Self::is_skipped`] answers for them.
 ///
 /// The budget is updatable mid-stream through [`Self::control`]. [`Duration::ZERO`] (the
-/// default) keeps only what nothing newer has superseded, so a consumer that stalls and
-/// resumes rejoins the live edge instead of replaying at 1x.
+/// default) never waits behind a newer group. A consumer that pauses and resumes reads what
+/// landed meanwhile, up to the publisher's [`Info::max_age`] and what the cache still holds, so
+/// one that plays media at 1x drops what is too late itself.
 pub struct Ordered {
 	pub(super) inner: Subscriber,
 	/// A group read and not yet returned, because a gap below it goes first.
@@ -260,7 +262,8 @@ impl Ordered {
 	///
 	/// Returns `Ok(Some(item))` when a group or gap is available, `Ok(None)` when the track is
 	/// finished (including a session reset after its declared end settled) or the ranges are
-	/// read, or the error when the track ended short of its end.
+	/// read, or the error when the track ended short of its end or history this reader was owed
+	/// could not be recovered.
 	/// Every gap below the declared end is returned before the end, even a clean one.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {
@@ -459,28 +462,10 @@ impl Ordered {
 	/// they exclude waits, in case they widen again, and so does one only a range still to be
 	/// placed may name, as a held group does.
 	pub(super) fn lowest_gap(&mut self) -> Option<(u64, ops::Range<u64>)> {
-		// The fields borrow apart, so the map is walked in place and the walk stops at the
-		// first gap the ranges cover.
-		let mut budget = None;
-		loop {
-			let (at, mut span, stale) = self.gaps.iter().find_map(|(start, (end, hole))| {
-				let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
-				Some((*start, span, hole.stale_budget()))
-			})?;
-			// A front can buffer several of its copy's OLD reports before returning any of
-			// them. The copy has already moved past those keys, so it cannot withdraw them
-			// for us as a plain cursor does. Judge the head again before returning it.
-			if let (Some(stale), Inner::Resume(resume, logical)) = (stale, &mut self.inner.inner) {
-				let (within, end) = budget.get_or_insert_with(|| resume.gap_budget()).stretch(span.start);
-				span.end = end.map_or(span.end, |end| span.end.min(end));
-				if within > stale {
-					logical.record.untell(span.clone());
-					self.cut_gap(at, span.start, span.end);
-					continue;
-				}
-			}
-			return Some((at, span));
-		}
+		self.gaps.iter().find_map(|(start, (end, _))| {
+			let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
+			Some((*start, span))
+		})
 	}
 
 	/// Take `given` from the gap `lowest_gap` found, as an item. What lies from `resume` on stays
@@ -591,7 +576,7 @@ impl Ordered {
 	/// read in key order never goes back, so lowering the floor below a group it already
 	/// returned offers nothing.
 	#[cfg(test)]
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self
@@ -642,6 +627,13 @@ impl Ordered {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		self.inner.poll_largest(waiter)
+	}
+
+	/// The publisher's answer to the subscription: the largest location, or `None` for a track with
+	/// no group yet; see [`Subscriber::poll_answered`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_answered(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Position>>> {
+		self.inner.poll_answered(waiter)
 	}
 
 	/// Whether the publisher declared every start in `groups` skipped, never to be produced

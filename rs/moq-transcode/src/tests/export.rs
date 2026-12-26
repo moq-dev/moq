@@ -15,19 +15,13 @@ impl moq_mux::catalog::Stream for Catalog {
 	}
 }
 
+/// An export follows a rung's replacement whether its catalog or the retirement arrives first, and
+/// fails when the rung ends while still listed.
 #[tokio::test(start_paused = true)]
-async fn rung_ends_first() {
-	replace(Order::RungFirst).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn catalog_arrives_first() {
-	replace(Order::CatalogFirst).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn still_listed_is_a_failure() {
-	replace(Order::StillListed).await;
+async fn an_export_follows_a_replaced_rung() {
+	for order in [Order::RungFirst, Order::CatalogFirst, Order::StillListed] {
+		replace(order).await;
+	}
 }
 
 enum Order {
@@ -38,40 +32,26 @@ enum Order {
 
 async fn replace(order: Order) {
 	let mut source = source_catalog(320, 240);
-	let config = Config {
-		ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-		encoder: Encoder {
-			backend: moq_video::encode::Backend::Software,
-			..Default::default()
-		},
-		decoder: Decoder {
-			backend: moq_video::decode::Backend::Software,
-			..Default::default()
-		},
-		..Default::default()
-	};
-	let output = moq_net::broadcast::Info::default().produce();
-	let consumer = output.consume();
-	let transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
-	let driver = tokio::spawn(transcoder.run());
-	let mut catalogs = moq_mux::catalog::Consumer::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
-	let mut first = await_timed(&mut catalogs, |c| c.video.renditions.contains_key("video/120p")).await;
+	let mut run = Running::start(&source.broadcast, software(&[120]));
+	let mut first = await_timed(&mut run.catalogs, |c| c.video.renditions.contains_key("video/120p")).await;
 	first.value.video.renditions.retain(|name, _| name == "video/120p");
 	let (send, recv) = tokio::sync::mpsc::channel(1);
 	send.try_send(first.clone()).unwrap();
 	let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
-	let input = moq_mux::Source::pinned(origin.consume(), consumer.clone());
+	let input = moq_mux::Source::pinned(origin.consume(), run.output.clone());
 	let mut export = Export::new(input, Catalog(recv), Duration::ZERO);
 	let group = media_group(&source._track, Open::Append, frames(0, 12));
 	assert!(export.next().await.unwrap().unwrap().keyframe);
-	let mut retired = subscribe(&consumer, "video/120p").await;
+	let mut retired = subscribe(&run.output, "video/120p").await;
 	let mut avc = moq_mux::codec::h264::Avc1::new();
 	let mut replacement = frames(12, 12);
 	for frame in &mut replacement {
 		frame.payload = avc.transform(frame.payload.clone()).unwrap().unwrap();
 	}
-	source.describe(Some(avc.avcc().unwrap().clone()));
-	let mut next = await_timed(&mut catalogs, |c| c.video.renditions.contains_key("video/120p.2")).await;
+	let mut described = source.video();
+	described.description = Some(avc.avcc().unwrap().clone());
+	source.publish("video", described);
+	let mut next = await_timed(&mut run.catalogs, |c| c.video.renditions.contains_key("video/120p.2")).await;
 	assert!(!next.value.video.renditions.contains_key("video/120p"));
 	next.value.video.renditions.retain(|name, _| name == "video/120p.2");
 
@@ -92,7 +72,6 @@ async fn replace(order: Order) {
 		if matches!(order, Order::StillListed) {
 			drop(send);
 			assert!(export.next().await.is_err());
-			driver.abort();
 			return;
 		}
 		send.try_send(next).unwrap();
@@ -104,7 +83,6 @@ async fn replace(order: Order) {
 			break;
 		}
 	}
-	driver.abort();
 }
 
 fn drain(export: &mut Export<Catalog>) {

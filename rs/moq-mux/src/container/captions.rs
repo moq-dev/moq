@@ -49,7 +49,7 @@ struct Unit {
 type Track = crate::container::Producer<Wire, hang::catalog::TextConfig>;
 
 /// Publishes the track for a channel.
-type Open = Box<dyn Fn(usize) -> crate::Result<Track> + Send + Sync>;
+type Open = Box<dyn Fn(usize, moq_net::Timestamp) -> crate::Result<Track> + Send + Sync>;
 
 /// Which caption source publishes each channel of one broadcast, and the channel's track, shared by
 /// every clone of its catalog producer. A channel keeps its track when another source takes it
@@ -166,7 +166,7 @@ impl Captions {
 	pub fn new<E: CatalogExt>(catalog: crate::catalog::Producer<E>, codec: Codec) -> Self {
 		let broadcast = catalog.broadcast();
 		let owners = catalog.caption_owners();
-		let open = move |channel: usize| open(&broadcast, &catalog, channel);
+		let open = move |channel: usize, start: moq_net::Timestamp| open(&broadcast, &catalog, channel, start);
 		Self {
 			open: Box::new(open),
 			id: owners.join(),
@@ -360,7 +360,7 @@ impl Captions {
 				Some(Writer::Ended) | None => {
 					*slot = Some(Channel {
 						state: Writer::Free,
-						track: (self.open)(index)?,
+						track: (self.open)(index, unit.pts)?,
 						written: None,
 					})
 				}
@@ -505,11 +505,12 @@ impl Drop for Captions {
 	}
 }
 
-/// Publish the track for `channel` (0 to 3 for `CC1` to `CC4`).
+/// Publish the track for `channel` (0 to 3 for `CC1` to `CC4`), starting at `start`.
 fn open<E: CatalogExt>(
 	broadcast: &moq_net::broadcast::Producer,
 	catalog: &crate::catalog::Producer<E>,
 	channel: usize,
+	start: moq_net::Timestamp,
 ) -> crate::Result<Track> {
 	let name = format!("CC{}", channel + 1);
 	let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Cea608);
@@ -521,7 +522,10 @@ fn open<E: CatalogExt>(
 		&format!(".{}", name.to_lowercase()),
 		catalog.track_info(hang::catalog::PRIORITY.text),
 	);
-	catalog.text(track, wire, config)
+	let mut track = catalog.text(track, wire, None)?;
+	track.starting(start);
+	track.set(config)?;
+	Ok(track)
 }
 
 /// Every `cea608` track in a catalog's `text` section, by channel: its frames as (microseconds, payload).

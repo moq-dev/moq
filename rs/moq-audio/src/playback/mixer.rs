@@ -52,6 +52,8 @@ pub(super) const MAX_SINKS: usize = 64;
 pub(super) struct Gain {
 	/// Contiguous playout gaps, read by [`Sink::stats`](super::Sink::stats).
 	underruns: AtomicU64,
+	/// Nanoseconds of audio the stretch removed, read by [`Sink::stats`](super::Sink::stats).
+	accelerated: AtomicU64,
 	/// Volume the audio thread ramps toward.
 	target: AtomicU32,
 	/// Loudest sample this sink contributed since the last [`Gain::peak`].
@@ -62,6 +64,7 @@ impl Gain {
 	pub(super) fn new() -> Self {
 		Self {
 			underruns: AtomicU64::new(0),
+			accelerated: AtomicU64::new(0),
 			target: AtomicU32::new(1.0f32.to_bits()),
 			peak: AtomicU32::new(0),
 		}
@@ -70,6 +73,11 @@ impl Gain {
 	/// Contiguous playout gaps counted so far.
 	pub(super) fn underruns(&self) -> u64 {
 		self.underruns.load(Ordering::Relaxed)
+	}
+
+	/// The audio the stretch removed so far.
+	pub(super) fn accelerated(&self) -> Duration {
+		Duration::from_nanos(self.accelerated.load(Ordering::Relaxed))
 	}
 
 	pub(super) fn set_volume(&self, volume: f32) {
@@ -147,7 +155,7 @@ pub(super) struct Entry {
 ///
 /// Nothing reads these payloads, which is the point: they exist so the driver
 /// thread is the one that drops them.
-#[allow(
+#[expect(
 	dead_code,
 	reason = "nothing reads the payloads; they exist so the driver thread drops them"
 )]
@@ -420,6 +428,11 @@ impl Mixer {
 					skips += jumps;
 					trimmed += cut as usize;
 					accelerated += sped as usize;
+					if sped > 0 {
+						// In time, since a rebuilt device may run at another rate.
+						let nanos = (sped as f64 * 1e9 / *rate as f64).round() as u64;
+						entry.gain.accelerated.fetch_add(nanos, Ordering::Relaxed);
+					}
 				}
 				match read {
 					Some(read) if entry.completion.writing() => {
@@ -692,6 +705,33 @@ mod tests {
 		let entry = &harness.mixer.entries[0];
 		assert_eq!(entry.cons.accelerated(), 0);
 		assert_eq!(entry.cons.skips(), 0);
+	}
+
+	/// What a sink's stretch removes reaches its own count as well as the device's.
+	#[test]
+	fn a_sink_counts_what_it_sped_up() {
+		let mut harness = Harness::new(Layout::Stereo);
+		let gain = Arc::new(Gain::new());
+		let (_, mut prod) = harness.add_corrected(gain.clone(), ring::Correction::Stretch);
+		let mut observer = observe::Observer::new(harness.observe.clone()).unwrap();
+		let mut now = ring::host();
+		let mut out = [0.0; 480 * STEREO];
+		harness.mixer.fill(&mut out, Duration::ZERO, now);
+		let tone: Vec<f32> = (0..RATE as usize / 2)
+			.flat_map(|i| [(i as f32 * std::f32::consts::TAU * 200.0 / RATE as f32).sin() * 0.25; STEREO])
+			.collect();
+		assert_eq!(prod.push(&tone), Push::Ok);
+		// Due as it would play, then, once it plays, 100 ms sooner: within the stretch.
+		let end = now + prod.buffered();
+		for early in [Duration::ZERO, Duration::from_millis(100)] {
+			prod.due(end - early, Duration::from_secs(1));
+			for _ in 0..15 {
+				harness.mixer.fill(&mut out, Duration::ZERO, now);
+				now += Duration::from_millis(10);
+			}
+		}
+		assert!(gain.accelerated() > Duration::ZERO);
+		assert_eq!(gain.accelerated(), observer.read().unwrap().accelerated);
 	}
 
 	#[test]

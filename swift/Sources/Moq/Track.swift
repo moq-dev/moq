@@ -273,6 +273,7 @@ public final class TrackProducer: Sendable {
 
     /// Write a single-frame group with a presentation timestamp. A scale-less track has no time,
     /// so there the timestamp is `Timestamp.unscaled(key)`, naming the new group's key.
+    @available(*, deprecated, message: "Use appendGroup and GroupProducer.finish(at:) instead")
     public func writeFrame(_ payload: Data, timestamp: Timestamp) throws {
         try ffi.writeFrame(frame: Frame(payload: payload, timestamp: timestamp))
     }
@@ -340,6 +341,11 @@ public final class GroupProducer: Sendable {
     }
 
     /// Mark the group complete. No more frames can be written.
+    ///
+    /// Pass `finish(at:)` where the group ends: its key plus one on a scale-less track, else the next
+    /// group's start, or its last frame's timestamp if it is the track's last group. Closing an
+    /// earlier group there makes later time seeks pass it by.
+    @available(*, deprecated, message: "Use finish(at:) to declare the group's exclusive end")
     public func finish() throws {
         try ffi.finish()
     }
@@ -358,7 +364,10 @@ public final class GroupProducer: Sendable {
     }
 
     /// Give up the group for good: it will never be produced. Its readers end with a skip, and
-    /// creating it again throws. A finished group was produced after all, so it throws `closed`.
+    /// creating it again throws while fresh Max Age and the bounded retired skip history retain
+    /// the verdict. Once both indexes forget it, an old group may be admitted again. Keep a
+    /// sufficiently long history handler authoritative for retired read verdicts and preserve
+    /// skipped keys across replay. A finished group was produced after all, so it throws `closed`.
     public func skip() throws {
         try ffi.skip()
     }

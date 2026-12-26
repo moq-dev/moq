@@ -80,8 +80,8 @@ pub enum Error {
 	#[error(transparent)]
 	Key(#[from] KeyError),
 
-	/// The token grants neither publish nor subscribe.
-	#[error("no publish or subscribe allowed; token is useless")]
+	/// The token grants nothing under any role.
+	#[error("no publish, subscribe, push, or listen allowed; token is useless")]
 	UselessToken,
 
 	/// A root being minted into a token or key scope is not spelled as a path must be.
@@ -96,8 +96,8 @@ pub enum Error {
 	#[error("token grants no access to path {0:?}")]
 	NoAccess(String),
 
-	/// The key scope allows neither publish nor subscribe.
-	#[error("no publish or subscribe allowed; key scope is useless")]
+	/// The key scope allows nothing under any role.
+	#[error("no publish, subscribe, push, or listen allowed; key scope is useless")]
 	UselessScope,
 
 	/// The token claims more than the key's scope allows.
@@ -151,6 +151,11 @@ pub enum Error {
 	/// A stats tier is not `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`.
 	#[error("invalid stats tier {0:?}: use segments of ASCII letters, digits, '.', '_', and '-' joined by '/'")]
 	InvalidTier(String),
+
+	/// A grant's metadata is malformed or over a limit, named by the rule it breaks: never by
+	/// its content, which only debug logs may show.
+	#[error("invalid grant metadata: {0}")]
+	InvalidMetadata(&'static str),
 
 	/// A refusal detail is not 1 to 32 of `a-z`, `0-9`, `_`, and `-`.
 	#[error("invalid refusal detail {0:?}: use 1 to 32 of 'a-z', '0-9', '_', and '-'")]
@@ -241,6 +246,7 @@ impl Error {
 				| Self::GrantExpired
 				| Self::InvalidLabel(_)
 				| Self::InvalidTier(_)
+				| Self::InvalidMetadata(_)
 		)
 	}
 

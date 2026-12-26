@@ -25,7 +25,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 use crate::connect::DEFAULT_RESOLUTION_DELAY;
 
@@ -243,6 +243,12 @@ impl Candidates {
 				Err(_) => domain,
 			},
 		};
+
+		// Never left to a resolver, which may answer with another host. Only a special scheme
+		// lowercases its host, so `moqt://LocalHost/` arrives as spelled.
+		if domain.eq_ignore_ascii_case(moq_net::loopback::NAME) {
+			return Self::fixed(moq_net::loopback::ADDRS.map(|addr| SocketAddr::new(addr.ip(), port)));
+		}
 
 		#[cfg(test)]
 		if let Some(addrs) = hosts::lookup(domain) {
@@ -887,13 +893,47 @@ mod tests {
 		assert_eq!(dialed.flowinfo(), 7);
 	}
 
+	/// `localhost` is this host however it is spelled, and no resolver is asked.
+	#[tokio::test]
+	async fn localhost_is_pinned_to_loopback() {
+		for url in [
+			"https://localhost:4443/",
+			"https://LocalHost:4443/",
+			"moqt://localhost:4443/",
+			"moqt://LocalHost:4443/",
+		] {
+			let parsed = url::Url::parse(url).unwrap();
+			let candidates =
+				Candidates::resolve(parsed.host().unwrap(), parsed.port().unwrap(), DEFAULT_RESOLUTION_DELAY);
+			assert!(
+				!candidates.full.pending() && !candidates.ipv4.pending(),
+				"{url} was looked up"
+			);
+			assert_eq!(
+				drain(candidates).await,
+				addrs(&["127.0.0.1:4443", "[::1]:4443"]),
+				"{url}"
+			);
+		}
+
+		// Only the name itself is pinned.
+		let url = url::Url::parse("moqt://relay.localhost/").unwrap();
+		let candidates = Candidates::resolve(url.host().unwrap(), 443, DEFAULT_RESOLUTION_DELAY);
+		assert!(candidates.full.pending());
+	}
+
 	/// The end-to-end path through the real resolver: localhost is in
 	/// `/etc/hosts` on every platform, so this exercises `getaddrinfo` without
-	/// needing a network.
+	/// needing a network. The queries start directly, since
+	/// [`Candidates::resolve`] never looks localhost up.
 	#[tokio::test]
-	async fn resolves_localhost() {
-		let url = url::Url::parse("https://localhost").unwrap();
-		let candidates = Candidates::resolve(url.host().unwrap(), 443, DEFAULT_RESOLUTION_DELAY);
+	async fn the_system_resolver_answers() {
+		kio::clock::host_time(); // the real resolver
+		let candidates = Candidates {
+			full: Query::start("localhost", 443, Lookup::Full),
+			ipv4: Query::start("localhost", 443, Lookup::Ipv4),
+			..Default::default()
+		};
 		let addrs = drain(candidates).await;
 
 		assert!(!addrs.is_empty(), "localhost resolved to nothing");

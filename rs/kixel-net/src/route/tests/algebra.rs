@@ -164,6 +164,7 @@ struct Link {
 struct State {
 	closed: BTreeMap<(Id, Id), u64>,
 	dead: BTreeMap<Hop, NodeName>,
+	/// The router names none, but [`Here::draining`] stays public.
 	draining: BTreeSet<NodeName>,
 }
 

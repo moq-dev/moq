@@ -399,6 +399,7 @@ export class Producer {
 			this.#group.finishAt(at);
 			this.#ended = at;
 		} else {
+			// Nothing bounds a reordered or empty tail, so this declares no end.
 			this.#group.finish();
 		}
 		this.#group = undefined;
@@ -423,7 +424,6 @@ export class Producer {
 	 * Give up the current group and release the track unfinished, so readers see it end short. A
 	 * no-op after {@link finish}: the track is already complete.
 	 */
-	// fallow-ignore-next-line unused-class-member
 	close() {
 		this.#group?.abort();
 		this.#group = undefined;

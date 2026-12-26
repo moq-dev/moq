@@ -19,16 +19,14 @@ use std::sync::Mutex;
 
 use super::delivered::Delivered;
 use super::idle;
-use super::record::{Beside, Pending, Record, Report, SkipEnd, SkipLookup, Standing};
+use super::record::{Beside, Gap, Pending, Record, Report, SkipEnd, SkipLookup, Standing};
 use crate::ledger::{self, Ledger};
 
 use super::subscription;
 pub(crate) use super::subscription::Policy;
 pub(crate) use super::subscription::Resolved;
-use super::subscription::{
-	Accounted, Budget, Containing, Cover, Found, Holdings, Join, Joining, Unplaced, Window, minus,
-};
-pub(crate) use super::subscription::{JoinAsk, live_millis};
+pub(crate) use super::subscription::live_millis;
+use super::subscription::{Accounted, Budget, Containing, Cover, Found, Holdings, Reach, Unplaced, Window};
 pub use super::subscription::{Order, Position, Range, Start, Subscription};
 #[cfg(feature = "async")]
 pub(crate) use super::subscription::{budget, max_of};
@@ -53,12 +51,6 @@ pub(crate) use demand::Edit;
 pub(super) use demand::Preferences;
 use demand::{Seat, SubscriptionsLock};
 
-/// Move the process-wide join tick, as another track's answer to a live join does.
-#[cfg(all(test, feature = "async"))]
-pub(crate) fn answer_elsewhere() {
-	demand::answered();
-}
-
 mod admits;
 pub(super) use admits::{Admits, Front};
 mod fill;
@@ -70,8 +62,9 @@ pub(super) use fill::Asking;
 pub use fill::FillGroups;
 use fill::FillState;
 pub(crate) use hole::Hole;
+pub(super) use miss::Failed;
 
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(unused_imports, reason = "async-only"))]
 pub(crate) use fill::{GroupFill, Readers as FillReaders};
 
 use std::{
@@ -281,7 +274,6 @@ pub struct Info {
 	///
 	/// Relay-only: moq-lite carries them only between relays, with the `ietf` extension.
 	/// Shared, since every group holds a copy of the info.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) properties: Option<Arc<crate::model::object::TrackProperties>>,
 }
 
@@ -479,7 +471,7 @@ enum Feed {
 	},
 	/// The upstream subscription ended with the copy still held, so how stale the cache
 	/// is cannot be told until the route answers again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Idle {
 		/// The newest group cached when the track went idle: what the route's answer is
 		/// judged against, whatever lands before it.
@@ -490,7 +482,7 @@ enum Feed {
 	},
 	/// The route answered that its feed reaches group `from`, which the cache cannot show
 	/// yet: until it can, the newest group cached would read as the live edge.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Answered { from: u64 },
 }
 
@@ -521,10 +513,16 @@ enum EdgeSource {
 	/// A lite-07 copy: a SUBSCRIBE_START says where the live feed is, or that it holds nothing
 	/// (`answered`), once the copy recorded what it said.
 	Answer { answered: bool },
-	/// A lite copy before lite-07, whose answers say nothing of the edge: its first live group
-	/// does. A group starting writes no track state, so the first to start on a feed writes
+	/// A lite copy before lite-07, whose answers say nothing of the edge, or an archive's whose
+	/// feed has yet to read its store: its first live group does. A group starting writes no track state, so the first to start on a feed writes
 	/// `shown` to wake the readers waiting on the edge.
 	FirstGroup { shown: bool },
+	/// An archive copy waits for its store refresh to establish the edge.
+	#[cfg_attr(
+		not(feature = "_archive"),
+		expect(dead_code, reason = "constructed by the optional archive feature")
+	)]
+	Archive { shown: bool },
 }
 
 /// How far a track got toward a live [`Producer`]; each step replaces the last.
@@ -610,7 +608,7 @@ impl Refusal {
 	}
 
 	/// How long the upstream refusing the request asked to wait before asking again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn retry(&self) -> Option<Duration> {
 		match self {
 			Self::Absent => None,
@@ -619,14 +617,14 @@ impl Refusal {
 	}
 
 	/// Whether the source has no track of the name.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_absent(&self) -> bool {
 		matches!(self, Self::Absent)
 	}
 
 	/// The refusal of a lookup answered `err`. One inviting a retry after `retry` is a failure,
 	/// since the name may yet resolve.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn new(err: Error, retry: Option<Duration>) -> Self {
 		match retry {
 			None => err.into(),
@@ -777,7 +775,12 @@ enum FeedStart {
 	/// The first group the live feed serves, which its publisher resolved from its
 	/// subscriber's budget (a lite-06+ SUBSCRIBE_START): it may sit above history a reader
 	/// can still fill.
-	Resolved(u64),
+	Resolved {
+		start: u64,
+		/// Whether the subscription asked under a max age, so its publisher may still hold the
+		/// groups below the start that it left out as stale.
+		limited: bool,
+	},
 }
 
 impl FeedStart {
@@ -786,7 +789,7 @@ impl FeedStart {
 		match self {
 			Self::Unknown => None,
 			Self::Pending(floor) => floor,
-			Self::Declared(start) | Self::Resolved(start) => Some(start),
+			Self::Declared(start) | Self::Resolved { start, .. } => Some(start),
 		}
 	}
 }
@@ -801,13 +804,13 @@ pub(crate) enum Fed {
 	All,
 	/// Only these groups. None when its session holds no subscription for it, so nothing
 	/// reaches it but what fills answer.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Groups(RangeSet<u64>),
 }
 
 impl Fed {
 	/// No subscription feeds the copy.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn none() -> Self {
 		Self::Groups(RangeSet::new())
 	}
@@ -818,10 +821,21 @@ impl Fed {
 	}
 
 	/// Whether a subscription feeds group `key` to the copy.
-	fn covers(&self, key: u64) -> bool {
+	pub(crate) fn covers(&self, key: u64) -> bool {
 		match self {
 			Self::All => true,
 			Self::Groups(groups) => groups.contains(&key),
+		}
+	}
+
+	/// Whether a subscription feeds the copy any group `window` reads.
+	fn feeds_any(&self, window: &Window) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => (groups.iter()).any(|run| {
+				let mut read = window.runs(run.start);
+				read.next().is_some_and(|read| *read.start() < run.end)
+			}),
 		}
 	}
 
@@ -879,20 +893,6 @@ pub(crate) enum SourceStart {
 	Empty,
 }
 
-/// How a received lite-07 copy's publisher answered one range asking a live join.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct JoinAnswer {
-	/// The group the join starts at, `None` for nothing to deliver.
-	start: Option<u64>,
-	/// The narrowest `max` the range was asked under before its answer, as a budget: a relay
-	/// answering it starts no lower than the groups its own copy's max age bound expired, a bound
-	/// that `max` may have set, so the start holds only for a reader within it.
-	budget: Duration,
-	/// When it was recorded, by the join tick (see [`demand::Prefs::since`]): a reader that
-	/// began waiting later takes only a newer answer, since the live edge moved on.
-	tick: u64,
-}
-
 /// How a received copy's publisher answered the ranges asked from one time.
 ///
 /// The publisher starts a history range at the group containing the time, or the oldest it
@@ -941,6 +941,9 @@ pub(crate) struct CacheState {
 	// So a handler failing every time is asked again at most once per reader join, whatever
 	// the cache holds. Atomic so a join refills it under the read lock it already takes.
 	renewal_spent: AtomicBool,
+	// The created track that took over this queued metadata request, set as it closes: every
+	// handle still waiting here reads that track instead (see [`Request::hand_over`]).
+	successor: Option<kio::ConsumerPassive<TrackState>>,
 
 	// Ingress stats scope, inherited from a tagged [`broadcast::Producer`] or [`Request`].
 	// Every group written into the track meters against it, whether the publisher wrote
@@ -958,6 +961,9 @@ pub(crate) struct CacheState {
 	// The keys in `lookup` the live feed holds ([`Slot::visible`]): the searches for
 	// live content walk these, so fetched backfill between them costs nothing.
 	visible: BTreeSet<u64>,
+	// First verified timestamps of cached groups, plus the lowest departed stamp per cache gap.
+	// A first frame publishes under a shared track guard so it wakes only affected readers.
+	stamps: std::sync::RwLock<BTreeMap<u64, Stamp>>,
 	contents: group::Contents,
 
 	// Out-of-cache copies: detached writers, shed-frame flights, re-offer holds, and lent heads.
@@ -1088,18 +1094,6 @@ pub(super) use routed::{RouteProducer, RouteRequest};
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
-	/// The lowest-keyed stamped group among it and those gone above it before the next cached
-	/// group, and its first timestamp, which bounds the reach of the groups below it. Keyed by
-	/// its own group, so a reader not serving that group never judges by it.
-	first: Option<(u64, Timestamp)>,
-}
-
-impl Departed {
-	/// Keep the lower-keyed of this record's stamped group and `other`, so no merge order can
-	/// lose or raise the bound.
-	fn keep_lowest(&mut self, other: Option<(u64, Timestamp)>) {
-		self.first = self.first.into_iter().chain(other).min_by_key(|&(key, _)| key);
-	}
 }
 
 /// A publisher-produced group in [`CacheState::arrival`].
@@ -1145,30 +1139,30 @@ use production::Production;
 use proven::Basis;
 use proven::Proven;
 use upstream::Upstream;
+pub(crate) use upstream::{Latest, Oldest};
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
-#[cfg(any(feature = "async", test))]
-use cursor::Pick;
 pub(crate) use cursor::Rank;
-use cursor::{
-	Above, Admitted, Cursor, DropCursor, Edge, Filter, Judge, LiveWalk, PresentationEdge, Published, Servable, Walk,
-	WholeEdge, since_of,
-};
-pub(super) use cursor::{FoldTerms, Live, Peeked, Scan};
 #[cfg(test)]
-use cursor::{Walked, below};
-pub(super) use expiry::{Coverage, settles};
-use expiry::{
-	Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settled_from, settling,
+use cursor::Walked;
+use cursor::{
+	Admitted, Cursor, DropCursor, Edge, EdgeFrom, Filter, LiveWalk, PresentationEdge, Published, Walk, WholeEdge,
+	placed_of,
 };
-use flight::{Admit, OpenGroups, commit_abort, is_stale, largest_ended, largest_live, poll_largest};
+pub(super) use cursor::{FoldTerms, Joined, Pick, Ranking, Reservation, Scan, Servable};
+use expiry::settled;
+pub(super) use expiry::settles;
+use expiry::{Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded};
+use flight::{Admit, OpenGroups, commit_abort, commit_cut, is_stale, largest_ended, largest_live, poll_largest};
 pub(super) use flight::{
 	Board, Boarding, Bounds, Deferred, Failure, Refly, board, first_open, flies, flight_failed, hand_over, successor,
 };
 pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
-use futures::FutureExt;
+use futures_util::FutureExt;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use miss::{MissBench, MissRuns};
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
@@ -1182,7 +1176,7 @@ pub(super) use producer::{DemandState, TrackWeak};
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
-use slot::{Lent, Slot, reached};
+use slot::{Lent, Slot, Stamp, StampFrom, reached};
 pub(super) use spans::{Rule, Spans};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};

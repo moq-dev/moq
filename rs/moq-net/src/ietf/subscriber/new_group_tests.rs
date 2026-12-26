@@ -23,21 +23,18 @@ struct Relay {
 
 /// Serve one track upstream, for a first subscriber still waiting on its answer.
 async fn relay() -> (Relay, kio::Pending<track::Subscribing>) {
+	relay_on(VERSION).await
+}
+
+async fn relay_on(version: Version) -> (Relay, kio::Pending<track::Subscribing>) {
 	let (session, peer) = memory::pair(memory::Config::default());
 	let (tasks, task_set) = TaskSet::new();
-	let mut subscriber = Subscriber::new(
-		crate::clock::sim(),
+	let mut subscriber = Subscriber::new(SubscriberConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::declared(peer::Peer::default()),
-		crate::Hop::new(1).unwrap(),
-		None,
-		VERSION,
+		version,
 		tasks,
-		Default::default(),
-	);
+	));
 	let broadcast = crate::broadcast::Info::default().produce();
 	let mut dynamic = broadcast.requests();
 	let track = broadcast.consume().track("video").unwrap();
@@ -155,7 +152,7 @@ async fn answer(stream: &mut PeerStream) {
 async fn quiet(stream: &mut PeerStream) {
 	settle().await;
 	assert!(
-		futures::poll!(std::pin::pin!(stream.reader.varint_maybe())).is_pending(),
+		futures_util::poll!(std::pin::pin!(stream.reader.varint_maybe())).is_pending(),
 		"the relay sent another message"
 	);
 }
@@ -482,7 +479,7 @@ async fn superseded_fill_headers_cannot_claim_the_new_request() {
 	let mut early = header(old.request_id).await;
 	let mut receiving = relay.probe.clone();
 	let mut early = std::pin::pin!(receiving.recv_fill(&mut early));
-	assert!(futures::poll!(early.as_mut()).is_pending());
+	assert!(futures_util::poll!(early.as_mut()).is_pending());
 	stream
 		.writer
 		.encode_message(&ietf::RequestOk {
@@ -603,4 +600,164 @@ async fn a_replaced_failed_fill_keeps_its_group_headless() {
 		"a stream opening after either replacement does too: group 5 is below the watermark"
 	);
 	relay.serving.abort();
+}
+
+const DRAFTS: [Version; 4] = [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23];
+
+/// The next SUBSCRIBE, or `None` once nothing but FETCHes went up. Every other stream is kept
+/// in `held`, open and unanswered.
+async fn next_subscribe(
+	relay: &Relay,
+	version: Version,
+	held: &mut Vec<PeerStream>,
+) -> Option<(PeerStream, ietf::Filter)> {
+	loop {
+		let mut peer = crate::driver::Transport::new(relay.peer.clone());
+		let accept = Stream::accept(&mut peer, version);
+		let mut stream = kio::clock::timeout(Duration::from_secs(1), accept).await.ok()?.unwrap();
+		let (id, body) = read(&mut stream).await;
+		if id == ietf::Subscribe::ID {
+			let msg = ietf::Subscribe::decode_msg(&mut body.decoder(version), version).unwrap();
+			return Some((stream, msg.filter));
+		}
+		assert_eq!(id, ietf::Fetch::ID, "{version}");
+		held.push(stream);
+	}
+}
+
+/// Refuse the REQUEST_UPDATE the relay sends, as a publisher that cannot change a range does:
+/// with a REQUEST_ERROR when `answered`, then the PUBLISH_DONE that ends the subscription.
+async fn refuse_update(stream: &mut PeerStream, version: Version, answered: bool) {
+	let (id, body) = read(stream).await;
+	assert_eq!(id, ietf::SubscribeUpdate::ID, "{version}");
+	let msg = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(version), version).unwrap();
+	assert!(msg.filter.is_some(), "{version}: the update changes the range");
+	if answered {
+		stream.writer.varint(ietf::RequestError::ID).await.unwrap();
+		let refusal = ietf::RequestError {
+			error_code: request::NOT_SUPPORTED,
+			reason_phrase: "refused".into(),
+			retry_interval: 0,
+		};
+		stream.writer.encode(&refusal).await.unwrap();
+	}
+	stream.writer.varint(ietf::PublishDone::ID).await.unwrap();
+	let done = ietf::PublishDone {
+		status_code: ietf::PublishDoneStatus::UpdateFailed.code(),
+		stream_count: 0,
+		reason_phrase: "update failed".into(),
+	};
+	stream.writer.encode(&done).await.unwrap();
+}
+
+/// The groups `reader` gets, up to `last`.
+async fn receive_through(reader: &mut track::Subscriber, last: u64) {
+	loop {
+		let group = kio::clock::timeout(Duration::from_secs(1), reader.recv_group())
+			.await
+			.expect("the reader stalled")
+			.expect("the copy failed")
+			.expect("the track ended");
+		if group.start == last {
+			return;
+		}
+	}
+}
+
+/// A publisher that refuses a wider range ends the subscription, not the track: the readers
+/// already on the copy keep it, and one SUBSCRIBE asks for all they want.
+#[kio::test]
+async fn a_refused_widening_subscribes_again() {
+	for version in DRAFTS {
+		for answered in [true, false] {
+			let mut held = Vec::new();
+			let (mut relay, first) = relay_on(version).await;
+			let (mut stream, _) = next_subscribe(&relay, version, &mut held).await.unwrap();
+			accept(&mut stream, false, 5).await;
+			let mut live = first.await.unwrap();
+			relay.land(6, false);
+			receive_through(&mut live, 6).await;
+
+			let all = track::Subscription::default().with_ranges([track::Range::ALL]);
+			let mut oldest = relay.track.subscribe(all).await.unwrap();
+			refuse_update(&mut stream, version, answered).await;
+
+			let (mut again, filter) = next_subscribe(&relay, version, &mut held).await.expect("no SUBSCRIBE");
+			assert_eq!(filter, ietf::Filter::Unfiltered, "{version}");
+			accept(&mut again, false, 6).await;
+			relay.land(7, false);
+			receive_through(&mut live, 7).await;
+			receive_through(&mut oldest, 7).await;
+
+			// The new subscription covers whatever a reader widens to.
+			live.update(track::Subscription::default().with_range(3..)).unwrap();
+			quiet(&mut again).await;
+			assert!(next_subscribe(&relay, version, &mut held).await.is_none(), "{version}");
+			relay.serving.abort();
+		}
+	}
+}
+
+/// Once a publisher refused a range update, a wider range takes one new SUBSCRIBE and never
+/// another update, and a narrower one takes nothing.
+#[kio::test]
+async fn a_peer_refusing_range_updates_is_sent_no_more() {
+	let start = |group| ietf::Filter::Absolute {
+		start: ietf::Location { group, object: 0 },
+		end: None,
+	};
+	for version in DRAFTS {
+		let mut held = Vec::new();
+		let (relay, first) = relay_on(version).await;
+		let (mut stream, _) = next_subscribe(&relay, version, &mut held).await.unwrap();
+		accept(&mut stream, false, 5).await;
+		let mut reader = first.await.unwrap();
+
+		reader.update(track::Subscription::default().with_range(4..)).unwrap();
+		refuse_update(&mut stream, version, true).await;
+		let (mut stream, filter) = next_subscribe(&relay, version, &mut held).await.expect("no SUBSCRIBE");
+		assert_eq!(filter, start(4), "{version}");
+		accept(&mut stream, false, 5).await;
+
+		reader.update(track::Subscription::default().with_range(5..)).unwrap();
+		quiet(&mut stream).await;
+
+		reader.update(track::Subscription::default().with_range(3..)).unwrap();
+		let (mut again, filter) = next_subscribe(&relay, version, &mut held).await.expect("no SUBSCRIBE");
+		assert_eq!(filter, start(3), "{version}");
+		assert!(
+			!matches!(stream.reader.varint_maybe().await, Ok(Some(_))),
+			"{version}: the replaced subscription is cancelled, not updated"
+		);
+		accept(&mut again, false, 5).await;
+
+		quiet(&mut again).await;
+		assert!(next_subscribe(&relay, version, &mut held).await.is_none(), "{version}");
+		relay.serving.abort();
+	}
+}
+
+/// A live join beside older history is asked for whole of a peer that refuses range updates:
+/// joining live first would take a second SUBSCRIBE as soon as the first is answered.
+#[kio::test]
+async fn a_peer_refusing_range_updates_is_asked_for_history_at_once() {
+	for version in DRAFTS {
+		let mut held = Vec::new();
+		let (relay, mut first) = relay_on(version).await;
+		relay.probe.state.lock().refuses_ranges = true;
+		let live = track::Range {
+			start: track::Start::LATEST,
+			..Default::default()
+		};
+		let history = track::Range::from(track::Start::Time(1));
+		first
+			.update(track::Subscription::default().with_ranges([live, history]))
+			.unwrap();
+		let (mut stream, filter) = next_subscribe(&relay, version, &mut held).await.unwrap();
+		assert_eq!(filter, ietf::Filter::Unfiltered, "{version}");
+		accept(&mut stream, false, 5).await;
+		quiet(&mut stream).await;
+		assert!(next_subscribe(&relay, version, &mut held).await.is_none(), "{version}");
+		relay.serving.abort();
+	}
 }

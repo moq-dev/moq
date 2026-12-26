@@ -6,11 +6,12 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { Duration, Elapsed, timeout } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import * as cache from "../cache.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { StreamCode, toStreamCode } from "../error.ts";
 import { holeError, hooks, type Recv, staleHole } from "../internal.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import type { Reader } from "../stream.ts";
@@ -20,6 +21,8 @@ import type { Subscription, Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { SubscribeDrop, SubscribeOld, SubscribeSkip, SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
 import { ALPN_06, ALPN_07, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -447,7 +450,8 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		// Asking from the oldest group also exposes the missing keys between 3 and 6.
 		rest.push(...(await drain(clock, reader)));
 
-		// A shrink sends no drops upstream, nor any new one downstream.
+		// A shrink sends no drops upstream, and downstream only names again what the first budget gave
+		// up, or the missing keys nothing had named, which it puts past the budget.
 		fresh.close();
 		const heard = wire.heard.length;
 		const updates = wire.updates.length;
@@ -455,7 +459,7 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		await until(clock, () => wire.updates.length >= updates + 2);
 		rest.push(...(await drain(clock, reader)));
 		expect(wire.on("up", heard)).toEqual([]);
-		for (const row of wire.on("down", heard)) expect([row[1], row[2]]).toEqual([1n, 3n]);
+		for (const row of wire.on("down", heard)) expect(["1..3", "4..6"]).toContain(`${row[1]}..${row[2]}`);
 		chained.track.finish();
 		expect([...rest, ...(await drain(clock, reader))]).toEqual([["drop", 4n, 6n, StreamCode.Old], ["done"]]);
 		expect(chained.ended()).toBe(false);
@@ -487,9 +491,10 @@ test("through a lite-06 upstream, a group reported dropped as it lands reaches a
 	chained.write(7000);
 	expect(groupsOf(await drain(clock, first))).toEqual([]);
 
-	// Widening alone recovers group 7, before another reader joins.
+	// Widening alone takes back group 7 and every group below the start that the budget expired, before
+	// another reader joins.
 	first.update(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, first))).toEqual([7000n]);
+	expect(groupsOf(await drain(clock, first))).toEqual([0n, 1000n, 2000n, 3000n, 4000n, 7000n]);
 	const second = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
@@ -534,10 +539,12 @@ test("a lite-06 upstream leaves history open when a wider lite-07 reader joins",
 	const wide = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(6500) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, wide))).toEqual(expect.arrayContaining([6000n, 7000n, 8000n, 9000n]));
+	const reached = [2000n, 3000n, 4000n, 5000n, 6000n, 7000n, 8000n, 9000n];
+	expect(groupsOf(await drain(clock, wide))).toEqual(reached);
 	expect(wire.main("up")).toEqual([]);
-	// The re-offered groups are stale for the narrow reader.
-	expect(groupsOf(await drain(clock, narrow))).toEqual([]);
+	// A lite-06 copy carries no timescale and ages a group by when it arrived, so the narrow reader is
+	// offered the groups re-sent just now too.
+	expect(groupsOf(await drain(clock, narrow))).toEqual([2000n, 3000n, 4000n, 5000n]);
 
 	chained.track.finish();
 	narrow.close();
@@ -570,7 +577,15 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 	// Past the pool's idle window the relay's copy and the viewer's forget the run.
 	await clock.advance(cache.DEFAULT_EXPIRY.mul(2));
 	chained.write(6100, 64 * 1024);
-	expect(settled(await next(reader))).toEqual(["group", 6100n]);
+	// It ages out the keys between the groups too, which no hop ever named, so the reader hears of them.
+	const aged: unknown[][] = [];
+	while (aged.length < 4) aged.push(settled(await next(reader)));
+	expect(aged.filter((row) => row[0] !== "drop")).toEqual([["group", 6100n]]);
+	expect(aged.filter((row) => row[0] === "drop")).toEqual([
+		["drop", 1n, 1000n, StreamCode.Old],
+		["drop", 1001n, 2000n, StreamCode.Old],
+		["drop", 2001n, 3000n, StreamCode.Old],
+	]);
 	const before = chained.fetches();
 	const heard = wire.heard.length;
 
@@ -578,7 +593,17 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 		if (name === "wide") {
 			const wide = chained.remote.track("video").subscribe(WIDE);
 			const filled = await drain(clock, wide);
-			expect(filled.filter((row) => row[0] !== "group")).toEqual([]);
+			// The keys between the groups, given up as old for the narrower budget, are asked again:
+			// the publisher never had them.
+			const missing = filled.filter((row) => row[0] !== "group");
+			expect(missing).toHaveLength(3);
+			expect(missing).toEqual(
+				expect.arrayContaining([
+					["drop", 1n, 1000n, StreamCode.NotFound],
+					["drop", 1001n, 2000n, StreamCode.NotFound],
+					["drop", 2001n, 3000n, StreamCode.NotFound],
+				]),
+			);
 			expect(groupsOf(filled)).toEqual(expect.arrayContaining([1000n, 2000n]));
 			expect(chained.fetches().up).toBeGreaterThan(before.up);
 			wide.close();
@@ -722,3 +747,36 @@ test("through a lite-06 upstream, a warm relay serves every widened newcomer wha
 	for (const reader of [narrow, ...newcomers]) reader.close();
 	await chained.close();
 });
+
+// A lite-06 upstream starts at the oldest group its max age leaves and names none below it, so a relay
+// reports its viewers a lower start. A viewer reading in order still waits on nothing below the first
+// group it wants, whether the publisher left those out as stale or never held them. Mirrors the Rust
+// `an_ordered_viewer_behind_a_lite_06_upstream_waits_on_nothing_below_its_first_group`.
+test.each([
+	[0, 3500, 5],
+	[0, 7500, 1],
+	[4, 3500, 5],
+	[4, 7500, 4],
+])(
+	"through a lite-06 upstream, an ordered viewer of a track held from group %i waits on nothing below its first group within %i ms",
+	async (held, budget, first) => {
+		using clock = manual();
+		// One group per tick, so no key between two of them is owed.
+		const chained = await chain(Version.DRAFT_06, Version.DRAFT_07, Timescale.SECOND);
+		for (let key = held; key < 10; key++) chained.write(key * 1000);
+		const viewer = chained.remote
+			.track("video")
+			.subscribe(withMax({ delay: { max: Duration.millis(budget) }, order: "ascending" }))
+			.ordered();
+		const joined = clock.now();
+		for (let key = first; key < 10; key++) {
+			const group = viewer.nextGroup();
+			await clock.drive(group);
+			expect((await group)?.start).toBe(BigInt(key));
+		}
+		// Nothing waited out a grace for a group nobody sends.
+		expect(clock.now().since(joined).lt(Duration.millis(500))).toBe(true);
+		viewer.close();
+		await chained.close();
+	},
+);

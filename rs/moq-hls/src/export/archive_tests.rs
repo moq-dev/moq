@@ -3,16 +3,17 @@
 //! A source broadcast, catalog included, is recorded by an [`moq_archive::Producer`] and served
 //! back by an [`moq_archive::Consumer`], so the exporter serves the archived catalog exactly like a
 //! live broadcast, numbering every rendition's groups on the catalog's join interval. These tests
-//! pin the storage traffic that composition produces: a segment GETs only objects of the requested
-//! rendition, and a cached one none.
+//! pin the storage traffic that composition produces, to the byte: playlists download only the
+//! tables of a metadata-indexed rendition, a segment only its own groups, and a cached one nothing.
 
 use moq_net::frame::Frame;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures::stream::BoxStream;
+use futures_util::stream::BoxStream;
 use moq_archive::Store;
 use moq_net::{Timescale, Timestamp, track};
 use object_store::memory::InMemory;
@@ -24,17 +25,42 @@ use object_store::{
 
 use super::*;
 
-/// In-memory store that records every GET path.
+mod history;
+mod vod;
+
+/// The path and bytes of one GET.
+type Download = (String, Range<u64>);
+
+/// In-memory store that records every GET.
 #[derive(Debug, Clone, Default)]
 struct Counting {
 	inner: Arc<InMemory>,
-	gets: Arc<Mutex<Vec<String>>>,
+	gets: Arc<Mutex<Vec<Download>>>,
+	/// The paths whose GETs fail.
+	broken: Arc<Mutex<Vec<String>>>,
 }
 
 impl Counting {
-	/// Every GET since the last call.
+	/// Fail every GET of an object whose path contains one of `paths`.
+	fn fail(&self, paths: &[String]) {
+		*self.broken.lock().unwrap() = paths.to_vec();
+	}
+
+	/// The path of every GET since the last call.
 	fn take(&self) -> Vec<String> {
+		self.downloads().into_iter().map(|(path, _)| path).collect()
+	}
+
+	/// Every GET since the last call.
+	fn downloads(&self) -> Vec<Download> {
 		std::mem::take(&mut *self.gets.lock().unwrap())
+	}
+
+	/// Every GET of a media object since the last call.
+	fn media(&self) -> Vec<Download> {
+		let mut downloads = self.downloads();
+		downloads.retain(|(path, _)| is_media(path));
+		downloads
 	}
 }
 
@@ -64,8 +90,20 @@ impl ObjectStore for Counting {
 	}
 
 	async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-		self.gets.lock().unwrap().push(location.to_string());
-		self.inner.get_opts(location, options).await
+		let path = location.to_string();
+		if self.broken.lock().unwrap().iter().any(|broken| path.contains(broken)) {
+			let source = "outage".into();
+			return Err(object_store::Error::Generic {
+				store: "Counting",
+				source,
+			});
+		}
+		let got = self.inner.get_opts(location, options).await?;
+		self.gets
+			.lock()
+			.unwrap()
+			.push((location.to_string(), got.range.clone()));
+		Ok(got)
 	}
 
 	fn delete_stream(
@@ -109,8 +147,18 @@ impl Recording {
 		Self::with_catalog(catalog()).await
 	}
 
-	/// Record a source publishing `source` as its catalog.
+	/// Record a source publishing `source` as its catalog using the default archive format version.
 	async fn with_catalog(source: hang::Catalog) -> Self {
+		Self::with_config(source, Default::default()).await
+	}
+
+	/// Record as [`Self::with_catalog`] does, with objects cut as `config` says.
+	async fn with_config(source: hang::Catalog, config: moq_archive::producer::Config) -> Self {
+		Self::stamped(source, Timestamp::ZERO, config).await
+	}
+
+	/// Record as [`Self::with_config`] does, the catalog stamped `at`.
+	async fn stamped(source: hang::Catalog, at: Timestamp, config: moq_archive::producer::Config) -> Self {
 		let counting = Counting::default();
 		let store = Store::new(counting.clone(), "rec");
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -120,7 +168,7 @@ impl Recording {
 		let mut json = moq_json::snapshot::Config::default();
 		json.deltas = false;
 		let mut catalog = moq_json::snapshot::Producer::new(track, json);
-		catalog.update(&source, Timestamp::ZERO).unwrap();
+		catalog.update(&source, at).unwrap();
 
 		let mut sources = HashMap::new();
 		for name in ["360p", "1080p", "audio"] {
@@ -134,7 +182,7 @@ impl Recording {
 			sources.insert(name.to_string(), Source { media });
 		}
 
-		let config = moq_archive::producer::Config::default().with_flush(Duration::from_millis(100));
+		let config = config.with_flush(Duration::from_millis(100));
 		let recorder = tokio::spawn(moq_archive::Producer::new(store.clone(), broadcast.consume(), config).run());
 		// Subscribed before anything is published, so every group is recorded live.
 		for source in sources.values() {
@@ -152,10 +200,11 @@ impl Recording {
 		}
 	}
 
-	/// Publish `groups` on `track`, each a list of frame timestamps in micros, starting at its first.
-	fn add(&mut self, track: &str, groups: &[&[u64]]) {
+	/// Publish `groups` on `track`, each a `(frames, end)` pair of frame timestamps in micros and
+	/// an optional declared GROUP_END (in micros), starting at its first frame.
+	fn add_ended(&mut self, track: &str, groups: &[(&[u64], Option<u64>)]) {
 		let source = self.sources.get_mut(track).unwrap();
-		for &frames in groups {
+		for &(frames, end) in groups {
 			let mut group = source
 				.media
 				.append_group(Frame::new(
@@ -169,8 +218,17 @@ impl Recording {
 					.write_frame(Frame::new(timestamp, legacy(track, micros, false)))
 					.unwrap();
 			}
-			group.finish().unwrap();
+			match end {
+				Some(end) => drop(group.finish_at(end).unwrap()),
+				None => drop(group.finish().unwrap()),
+			}
 		}
+	}
+
+	/// Publish `groups` on `track` without declared GROUP_ENDs.
+	fn add(&mut self, track: &str, groups: &[&[u64]]) {
+		let groups: Vec<_> = groups.iter().map(|frames| (*frames, None)).collect();
+		self.add_ended(track, &groups);
 	}
 
 	/// Wait until the recorder subscribed to every track and stored what was published.
@@ -228,15 +286,43 @@ fn catalog() -> hang::Catalog {
 	catalog
 }
 
-/// An archive served back through an origin by a consumer, and a broadcaster exporting it.
-struct Replay {
-	broadcaster: Broadcaster,
-	/// Keeps the served broadcast's origin open.
-	_origin: moq_net::origin::Producer,
+/// An archive served back through an origin by a consumer.
+struct Served {
+	origin: moq_net::origin::Producer,
 	/// Keeps the served broadcast announced.
 	_route: moq_net::origin::Route,
 	consumer: tokio::task::JoinHandle<moq_archive::Result<()>>,
 	driver: tokio::task::JoinHandle<moq_net::Error>,
+}
+
+impl Served {
+	async fn open(store: &Store<Counting>, cache: u64) -> Self {
+		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+		let driver = tokio::spawn(moq_net::clock::run(driver));
+		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let serving = moq_archive::consumer::Config::default().with_cache(cache);
+		let consumer = moq_archive::Consumer::open(store.clone(), broadcast.broadcast().clone(), serving)
+			.await
+			.unwrap();
+		let consumer = tokio::spawn(consumer.run());
+		broadcast.announce().unwrap();
+		Self {
+			origin,
+			_route: broadcast,
+			consumer,
+			driver,
+		}
+	}
+
+	async fn source(&self) -> moq_mux::Source {
+		crate::resolved(&self.origin, "rec").await
+	}
+}
+
+/// A served archive and a broadcaster exporting it.
+struct Replay {
+	broadcaster: Broadcaster,
+	served: Served,
 }
 
 impl Replay {
@@ -250,25 +336,9 @@ impl Replay {
 
 	/// Serve `store` back, exporting it with `config` without waiting for a rendition.
 	async fn serve(store: &Store<Counting>, cache: u64, config: Config) -> Self {
-		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		let driver = tokio::spawn(moq_net::clock::run(driver));
-		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
-		let serving = moq_archive::consumer::Config::default().with_cache(cache);
-		let consumer = moq_archive::Consumer::open(store.clone(), broadcast.broadcast().clone(), serving)
-			.await
-			.unwrap();
-		let consumer = tokio::spawn(consumer.run());
-		broadcast.announce().unwrap();
-
-		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "rec").await, config);
-
-		Self {
-			broadcaster,
-			_origin: origin,
-			_route: broadcast,
-			consumer,
-			driver,
-		}
+		let served = Served::open(store, cache).await;
+		let broadcaster = Broadcaster::spawned(served.source().await, config);
+		Self { broadcaster, served }
 	}
 
 	fn rendition(&self, kind: Kind, name: &str) -> Arc<Rendition> {
@@ -299,7 +369,7 @@ impl Replay {
 	}
 }
 
-impl Drop for Replay {
+impl Drop for Served {
 	fn drop(&mut self) {
 		self.consumer.abort();
 		self.driver.abort();
@@ -322,14 +392,34 @@ async fn segments(count: u64) -> Recording {
 	recording
 }
 
+async fn segments_ended(count: u64, ended: bool) -> Recording {
+	let mut recording = Recording::new().await;
+	for segment in 0..count {
+		if ended {
+			add_segment(&mut recording, segment);
+		} else {
+			let pts = segment * 2_000_000;
+			for video in ["360p", "1080p"] {
+				recording.add(video, &[&[pts, pts + 1_000_000]]);
+			}
+			let audio: Vec<[u64; 1]> = (0..4).map(|i| [pts + i * 500_000]).collect();
+			let audio: Vec<&[u64]> = audio.iter().map(|frames| &frames[..]).collect();
+			recording.add("audio", &audio);
+		}
+	}
+	recording
+}
+
 fn add_segment(recording: &mut Recording, segment: u64) {
 	let pts = segment * 2_000_000;
 	for video in ["360p", "1080p"] {
-		recording.add(video, &[&[pts, pts + 1_000_000]]);
+		recording.add_ended(video, &[(&[pts, pts + 1_000_000], Some(pts + 2_000_000))]);
 	}
-	let audio: Vec<[u64; 1]> = (0..4).map(|i| [pts + i * 500_000]).collect();
-	let audio: Vec<&[u64]> = audio.iter().map(|frames| &frames[..]).collect();
-	recording.add("audio", &audio);
+	let audio: Vec<([u64; 1], Option<u64>)> = (0..4)
+		.map(|i| ([pts + i * 500_000], Some(pts + (i + 1) * 500_000)))
+		.collect();
+	let audio: Vec<(&[u64], Option<u64>)> = audio.iter().map(|(frames, end)| (&frames[..], *end)).collect();
+	recording.add_ended("audio", &audio);
 }
 
 #[tokio::test(start_paused = true)]
@@ -341,15 +431,24 @@ async fn renditions_share_the_grid_and_segments_get_their_own_objects() {
 	let master = replay.broadcaster.master_playlist(None);
 	assert!(master.contains("video/360p/media.m3u8") && master.contains("video/1080p/media.m3u8"));
 
-	// Every rendition numbers its segments on the one grid. The newest waits for a later group.
-	for (kind, name) in [(Kind::Video, "1080p"), (Kind::Video, "360p"), (Kind::Audio, "audio")] {
+	// Every rendition numbers its segments on the one grid. Video's line-aligned segment 2 closes
+	// on its declared GROUP_END, while audio's final 5.5 s group still waits in `pending` for a
+	// successor or track end.
+	for (kind, name, expected) in [
+		(Kind::Video, "1080p", 3),
+		(Kind::Video, "360p", 3),
+		(Kind::Audio, "audio", 2),
+	] {
 		let tag = replay.broadcaster.rendition(kind, name).unwrap().tag().to_string();
+		let last = expected - 1;
 		let playlist = replay
-			.playlist_until(kind, name, |playlist| playlist.contains(&format!("seg/{tag}.1.m4s\n")))
+			.playlist_until(kind, name, |playlist| {
+				playlist.contains(&format!("seg/{tag}.{last}.m4s\n"))
+			})
 			.await;
 		for segment in 0..3 {
 			let line = format!("seg/{tag}.{segment}.m4s\n");
-			assert_eq!(playlist.contains(&line), segment < 2, "{name}: {playlist}");
+			assert_eq!(playlist.contains(&line), segment < expected, "{name}: {playlist}");
 		}
 		assert!(!playlist.contains("#EXT-X-ENDLIST"), "the recording is still growing");
 	}
@@ -392,18 +491,90 @@ async fn renditions_share_the_grid_and_segments_get_their_own_objects() {
 	assert_eq!(recording.gets(), Vec::<String>::new());
 }
 
+/// Default archive recordings with declared `GROUP_END` replay every segment complete, while
+/// default recordings lacking `GROUP_END` (and v3 skips) conservatively refuse unprovable slots
+/// as `EXT-X-GAP` rather than serving truncated media.
+#[tokio::test(start_paused = true)]
+async fn default_archive_replays_group_end_segments_and_refuses_unended_holes() {
+	let ended = segments_ended(3, true).await.finish().await;
+	let unended = segments_ended(3, false).await.finish().await;
+
+	let complete = Replay::open(&ended, 64 * 1024 * 1024).await;
+	let bare = Replay::open(&unended, 64 * 1024 * 1024).await;
+
+	let project = |segments: &[playlist::Segment]| {
+		segments
+			.iter()
+			.map(|s| {
+				(
+					s.segment,
+					s.tag.clone(),
+					s.map.clone(),
+					s.duration,
+					s.gap,
+					s.discontinuity,
+				)
+			})
+			.collect::<Vec<_>>()
+	};
+
+	for name in ["360p", "1080p", "audio"] {
+		let kind = if name == "audio" { Kind::Audio } else { Kind::Video };
+		for replay in [&complete, &bare] {
+			replay
+				.playlist_until(kind, name, |playlist| playlist.contains("#EXT-X-ENDLIST"))
+				.await;
+		}
+		let c = project(&complete.rendition(kind, name).snapshot().segments);
+		let b = project(&bare.rendition(kind, name).snapshot().segments);
+
+		assert_eq!(c.len(), 3, "{name} default archive with GROUP_END lists all segments");
+		assert!(
+			c.iter().all(|segment| !segment.4),
+			"{name} default archive replay is complete: {c:?}"
+		);
+		// Without GROUP_END or v3 skips, the inter-group holes after segments 0 and 1 cannot be
+		// proven empty, so neither segment 0 nor segment 1 is served as media.
+		assert!(
+			!b.iter().any(|segment| segment.0 < 2 && !segment.4),
+			"{name} unended archive without skips refuses unprovable segments: {b:?}"
+		);
+		for segment in 0..3 {
+			let media = complete
+				.rendition(kind, name)
+				.listed_segment(segment)
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(&media[4..8], b"moof");
+		}
+	}
+}
+
 /// A pause and an overrun leave grid slots no group starts a segment in, listed as gaps without a
 /// discontinuity, since the timestamps never broke.
 #[tokio::test(start_paused = true)]
 async fn skipped_grid_slots_are_gaps() {
 	let mut recording = Recording::new().await;
 	// 1080p: two 2s groups, a pause, then content resumes at 10s.
-	recording.add("1080p", &[&[0, 1_000_000], &[2_000_000, 3_000_000]]);
-	recording.add("1080p", &[&[10_000_000, 11_000_000]]);
+	recording.add_ended(
+		"1080p",
+		&[
+			(&[0, 1_000_000], Some(2_000_000)),
+			(&[2_000_000, 3_000_000], Some(4_000_000)),
+		],
+	);
+	recording.add_ended("1080p", &[(&[10_000_000, 11_000_000], Some(12_000_000))]);
 	// 360p overruns its first group to 3.5s, so it starts segment 2 there, and pauses too.
-	recording.add("360p", &[&[0, 1_000_000], &[3_500_000, 4_500_000]]);
-	recording.add("360p", &[&[10_000_000, 11_000_000]]);
-	recording.add("audio", &[&[0, 1_000_000]]);
+	recording.add_ended(
+		"360p",
+		&[
+			(&[0, 1_000_000], Some(3_500_000)),
+			(&[3_500_000, 4_500_000], Some(6_000_000)),
+		],
+	);
+	recording.add_ended("360p", &[(&[10_000_000, 11_000_000], Some(12_000_000))]);
+	recording.add_ended("audio", &[(&[0, 1_000_000], Some(2_000_000))]);
 	let counting = recording.counting.clone();
 	let store = recording.finish().await;
 
@@ -506,12 +677,70 @@ async fn a_durable_recording_lists_the_window() {
 		.to_string();
 	let playlist = replay
 		.playlist_until(Kind::Video, "1080p", |playlist| {
-			playlist.contains(&format!("seg/{tag}.11.m4s\n"))
+			playlist.contains(&format!("seg/{tag}.12.m4s\n"))
 		})
 		.await;
-	// Eight 2s segments cover the window.
-	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:4\n"), "{playlist}");
-	assert!(!playlist.contains(&format!("seg/{tag}.3.m4s\n")), "{playlist}");
+	// Eight 2s segments cover the window (5..=12).
+	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:5\n"), "{playlist}");
+	assert!(!playlist.contains(&format!("seg/{tag}.4.m4s\n")), "{playlist}");
+}
+
+/// A window longer than a live reader's backlog budget still lists in full from a recording made
+/// before the export joined, whether it is still growing or finished, and a cursor reads it all.
+#[tokio::test(start_paused = true)]
+async fn a_recording_lists_a_long_window() {
+	let config = Config {
+		window: Duration::from_secs(60),
+		..Config::default()
+	};
+	let renditions = [(Kind::Video, "1080p"), (Kind::Audio, "audio")];
+
+	let recording = segments(45).await;
+	recording.stored().await;
+	let replay = Replay::serve(&recording.store, 64 * 1024 * 1024, config.clone()).await;
+	kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+		.await
+		.expect("a rendition becomes playable");
+	// Audio's last segment stays open until a later group or the end of the track.
+	for ((kind, name), last) in renditions.into_iter().zip([44, 43]) {
+		let tag = replay.rendition(kind, name).tag().to_string();
+		let playlist = replay
+			.playlist_until(kind, name, |playlist| {
+				playlist.contains(&format!("seg/{tag}.{last}.m4s\n"))
+			})
+			.await;
+		// Thirty 2s segments cover the window.
+		let first = last - 29;
+		assert!(
+			playlist.contains(&format!("#EXT-X-MEDIA-SEQUENCE:{first}\n")),
+			"{name}: {playlist}"
+		);
+		assert!(!playlist.contains("#EXT-X-ENDLIST"), "{name}: {playlist}");
+	}
+
+	let store = recording.finish().await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, config).await;
+	kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+		.await
+		.expect("a rendition becomes playable");
+	for (kind, name) in renditions {
+		let playlist = replay
+			.playlist_until(kind, name, |playlist| playlist.contains("#EXT-X-ENDLIST"))
+			.await;
+		assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:15\n"), "{name}: {playlist}");
+
+		let mut cursor = replay.rendition(kind, name).segments();
+		let mut read = Vec::new();
+		while let Some(segment) = kio::clock::timeout(Duration::from_secs(5), cursor.next())
+			.await
+			.expect("a listed segment is served")
+			.unwrap()
+		{
+			assert!(segment.media.is_some(), "{name}: segment {} is a gap", segment.segment);
+			read.push(segment.segment);
+		}
+		assert_eq!(read, (15..45).collect::<Vec<_>>(), "{name}");
+	}
 }
 
 /// A finished three-segment recording whose catalog declares `interval`, if any.
@@ -600,4 +829,109 @@ async fn a_declared_interval_wins_over_the_fallback() {
 		replay.rendition(Kind::Video, "1080p").interval(),
 		Duration::from_secs(2)
 	);
+}
+
+/// The most a read of a table downloads before knowing how long the table is.
+const TABLE_READ: u64 = 4096;
+
+/// Group `micros` of avc1 `track`: two access units, a `size`-byte IDR then a delta.
+fn avc_group(track: &track::Producer, micros: u64, size: usize) -> u64 {
+	let unit = |kind: u8, size: usize| {
+		let mut unit = (size as u32 + 1).to_be_bytes().to_vec();
+		unit.push(kind);
+		unit.resize(size + 5, 0x88);
+		unit
+	};
+	let mut bytes = 0;
+	let mut frame = |micros, payload: Vec<u8>| {
+		let timestamp = Timestamp::from_micros(micros).unwrap();
+		let mut encoded = BytesMut::new();
+		let frame = hang::container::Frame {
+			timestamp,
+			payload: payload.into(),
+		};
+		frame.encode(&mut encoded).unwrap();
+		bytes += encoded.len() as u64;
+		Frame::new(timestamp, encoded.freeze())
+	};
+	let mut group = track.append_group(frame(micros, unit(0x65, size))).unwrap();
+	group.write_frame(frame(micros + 1_000_000, unit(0x41, 100))).unwrap();
+	drop(group.finish_at(micros + 2_000_000).unwrap());
+	bytes
+}
+
+/// Everything a viewer needs before its first segment comes from tables alone, and that segment
+/// downloads the payload of its own groups and nothing else, from objects holding several.
+#[tokio::test(start_paused = true)]
+async fn playlists_download_no_media_and_segments_only_their_own() {
+	let mut source = catalog();
+	for config in source.video.renditions.values_mut() {
+		*config = tests::avc::avc1();
+	}
+	let config = moq_archive::producer::Config::default().with_duration(Duration::from_secs(8));
+	let mut recording = Recording::with_config(source, config).await;
+	let mut size = 0;
+	for segment in 0..6 {
+		let pts = segment * 2_000_000;
+		for video in ["360p", "1080p"] {
+			size = avc_group(&recording.sources[video].media, pts, 200_000);
+		}
+		let audio: Vec<([u64; 1], Option<u64>)> = (0..4)
+			.map(|i| ([pts + i * 500_000], Some(pts + (i + 1) * 500_000)))
+			.collect();
+		let audio: Vec<(&[u64], Option<u64>)> = audio.iter().map(|(frames, end)| (&frames[..], *end)).collect();
+		recording.add_ended("audio", &audio);
+	}
+	let counting = recording.counting.clone();
+	let store = recording.finish().await;
+	counting.downloads();
+
+	let replay = Replay::open(&store, 64 * 1024 * 1024).await;
+	let master = replay.broadcaster.master_playlist(None);
+	assert!(master.contains("video/360p/media.m3u8") && master.contains("video/1080p/media.m3u8"));
+	for name in ["360p", "1080p"] {
+		let playlist = replay
+			.playlist_until(Kind::Video, name, |playlist| playlist.contains("#EXT-X-ENDLIST"))
+			.await;
+		assert_eq!(playlist.matches("#EXTINF:2.00000").count(), 6, "{playlist}");
+	}
+	let mut indexed = counting.media();
+	indexed.retain(|(path, _)| !path.contains("audio"));
+	assert!(
+		indexed.iter().all(|(_, range)| *range == (0..TABLE_READ)),
+		"indexing downloads tables alone: {indexed:?}"
+	);
+	// Six groups of two seconds, four to an object.
+	assert_eq!(indexed.len(), 4, "one read per object: {indexed:?}");
+
+	for (name, segment) in [("360p", 1), ("360p", 2), ("360p", 5), ("1080p", 5)] {
+		let rendition = replay.rendition(Kind::Video, name);
+		assert_eq!(rendition.probes.load(std::sync::atomic::Ordering::Relaxed), 0);
+		let media = rendition.listed_segment(segment).await.unwrap().unwrap();
+		assert_eq!(&media[4..8], b"moof");
+		let downloads = counting.media();
+		assert!(
+			downloads
+				.iter()
+				.all(|(path, _)| path.starts_with(&format!("rec/{name}/"))),
+			"{downloads:?}"
+		);
+		let bytes: u64 = downloads.iter().map(|(_, range)| range.end - range.start).sum();
+		assert_eq!(bytes, size, "exactly the group read: {downloads:?}");
+	}
+
+	// Every segment is served, whatever order a player asks in, the first ones included.
+	for order in [[0, 1, 2, 3, 4, 5], [4, 0, 1, 2, 3, 5], [5, 4, 3, 2, 1, 0]] {
+		let replay = Replay::open(&store, 64 * 1024 * 1024).await;
+		for (kind, name) in [(Kind::Audio, "audio"), (Kind::Video, "360p"), (Kind::Video, "1080p")] {
+			let ended = |playlist: &str| playlist.contains("#EXT-X-ENDLIST");
+			replay.playlist_until(kind, name, ended).await;
+			let rendition = replay.rendition(kind, name);
+			for segment in order {
+				let media = kio::clock::timeout(Duration::from_secs(5), rendition.listed_segment(segment)).await;
+				let media = media.unwrap_or_else(|_| panic!("{name} segment {segment} of {order:?} stalled"));
+				assert_eq!(&media.unwrap().unwrap()[4..8], b"moof");
+			}
+		}
+	}
 }

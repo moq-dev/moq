@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.11...moq-rtmp-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(rtmp)* add a per-track HeaderCache and Message keyframe helpers ([#13954](https://github.com/moq-dev/moq/pull/13954))
+- *(net,mux)* bound the live tracks one ingested publisher holds ([#12886](https://github.com/moq-dev/moq/pull/12886))
+- *(mux)* declare static jitter, framerate, and bitrate in the first catalog ([#12862](https://github.com/moq-dev/moq/pull/12862))
+- *(rtmp)* watch a pending publish and keep a forward's remote when the import fails ([#12893](https://github.com/moq-dev/moq/pull/12893))
+
+### Fixed
+
+- *(rtmp)* evict the heaviest source from a full pending table ([#14184](https://github.com/moq-dev/moq/pull/14184))
+- *(mux)* number enhanced-RTMP video multitrack as packet type 6 ([#14174](https://github.com/moq-dev/moq/pull/14174))
+- *(mux)* parse a config record once and hold it to the parameter set limit ([#13746](https://github.com/moq-dev/moq/pull/13746))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(rtmp)* consolidate the moq-rtmp server and dial tests ([#14124](https://github.com/moq-dev/moq/pull/14124))
+- Adopt kodecs-rtmp's role-based server and client API ([#13421](https://github.com/moq-dev/moq/pull/13421))
+- Benchmark moq-rtmp, moq-srt (on simulated UDP), and moq-rtsp TCP ingest on swole ([#12711](https://github.com/moq-dev/moq/pull/12711))
+- Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.10...moq-rtmp-v0.22.11) - 2026-12-26
 
 ### Other

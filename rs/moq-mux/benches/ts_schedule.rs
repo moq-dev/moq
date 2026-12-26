@@ -11,10 +11,11 @@ use swole::bench;
 
 mod export {
 	pub const PCR_INTERVAL: Duration = Duration::from_millis(25);
+	pub const PSI_INTERVAL: Duration = Duration::from_millis(500);
 	use std::time::Duration;
 }
 #[path = "../src/container/ts/schedule.rs"]
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]

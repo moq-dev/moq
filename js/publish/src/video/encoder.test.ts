@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed, sleep } from "@moq/clock";
+import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { FakeVideoEncoder, FakeVideoFrame, stubGlobals } from "@moq/common/media.test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
@@ -9,13 +10,12 @@ import { Effect, Signal } from "@moq/signals";
 import { Distributor } from "@moq/video";
 import { Broadcast } from "../broadcast.ts";
 import { serveCatalog } from "../catalog.ts";
-import { Estimator, Order } from "../order.ts";
 import { Slot } from "../publication.ts";
 import { type Config, Encoder } from "./encoder.ts";
 
 // A live join reaching `ms` back, whose groups stay wanted that long.
 const within = (ms: number): Moq.Track.Subscription => ({
-	ranges: [{ start: { live: { min: Duration.millis(ms), max: Duration.millis(ms) } } }],
+	ranges: [{ start: { live: { min: null, max: Duration.millis(ms) } } }],
 });
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
@@ -32,181 +32,20 @@ beforeEach(() => {
 });
 afterEach(() => installed?.close());
 
-class FakeVideoEncoder {
-	static instances: FakeVideoEncoder[] = [];
-	// How many times the hardware has been probed, so a test can assert it isn't re-probed.
-	static probes = 0;
-
-	// Every accepted probe, so a test can assert a published config was actually validated.
-	static accepted: { codec: string; width: number; height: number }[] = [];
-
-	// The codec string the encoder reports in its output for a configured one. Echoes by default,
-	// like Chrome and Firefox.
-	static report: (codec: string) => string | undefined = (codec) => codec;
-
-	// Whether the encoder emits a configured codec's chunks out of presentation order, as Firefox's
-	// software H.264 does for High and Main.
-	static reorders: (codec: string) => boolean = () => false;
-
-	// The first NAL unit's size when the encoder ignores a configured codec's requested Annex B
-	// format and emits length-prefixed NAL units with a description instead, as Safari 26's HEVC
-	// encoder does. Undefined for Annex B.
-	static lengthPrefixed: (codec: string) => number | undefined = () => undefined;
-
-	// How the encoder treats a per-frame quantizer: refuses quantizer mode, as Chrome's software
-	// H.264 does; accepts the mode and ignores the value, as Firefox does; or honors it.
-	static quantizer: "refused" | "ignored" | "honored" = "refused";
-
-	// How many probe pictures a configured codec's encoder holds before emitting the oldest, each
-	// taken a microtask after encode() as a hardware encoder takes it. Infinite holds every picture
-	// until flush, as Firefox's software H.264 does under realtime latency.
-	static delay: (codec: string) => number = () => Number.POSITIVE_INFINITY;
-
-	state: CodecState = "unconfigured";
-	encodeQueueSize = 0;
-	// An accessor, like WebCodecs' event handler attribute, so the prototype reports it.
-	#ondequeue: (() => void) | null = null;
-	get ondequeue(): (() => void) | null {
-		return this.#ondequeue;
-	}
-	set ondequeue(handler: (() => void) | null) {
-		this.#ondequeue = handler;
-	}
-	// Every config and encode option this instance took, oldest first.
-	configs: VideoEncoderConfig[] = [];
-	options: VideoEncoderEncodeOptions[] = [];
-	#output: VideoEncoderInit["output"];
-	#codec?: string;
-	#error: VideoEncoderInit["error"];
-	// Probe pictures taken but not yet emitted, and whether any came out.
-	#held: number[] = [];
-	#emitted = false;
-
-	constructor(init: VideoEncoderInit) {
-		this.#output = init.output;
-		this.#error = init.error;
-		FakeVideoEncoder.instances.push(this);
-	}
-
-	fail(error: Error): void {
-		this.state = "closed";
-		this.#error(error as DOMException);
-	}
-
-	static async isConfigSupported(config: VideoEncoderConfig): Promise<{ supported: boolean }> {
-		FakeVideoEncoder.probes++;
-		// Pretend the GPU takes a while, like a real probe under load.
-		await sleep(PROBE);
-
-		const supported =
-			config.codec.startsWith("avc1") &&
-			(config.framerate === undefined || config.framerate > 0) &&
-			(config.bitrateMode !== "quantizer" || FakeVideoEncoder.quantizer !== "refused");
-		if (supported)
-			FakeVideoEncoder.accepted.push({ codec: config.codec, width: config.width, height: config.height });
-		return { supported };
-	}
-
-	configure(config: VideoEncoderConfig): void {
-		// As browsers do: a bitrate must be positive.
-		if (config.bitrate === 0) throw new TypeError("invalid bitrate");
-		this.state = "configured";
-		this.#codec = config.codec;
-		this.configs.push(config);
-	}
-
-	encode(frame: unknown, options: VideoEncoderEncodeOptions): void {
-		this.options.push(options);
-		const delay = FakeVideoEncoder.delay(this.#codec ?? "");
-		if (!(frame instanceof FakeVideoFrame) || !Number.isFinite(delay)) return;
-		this.encodeQueueSize++;
-		queueMicrotask(() => {
-			if (this.state !== "configured") return;
-			this.encodeQueueSize--;
-			this.#held.push(frame.timestamp);
-			const oldest = this.#held.length > delay ? this.#held.shift() : undefined;
-			if (oldest !== undefined) this.#emit(oldest);
-			this.ondequeue?.();
-		});
-	}
-
-	// Only the probe flushes, so only it sees an output; the live encoder holds every frame.
-	async flush(): Promise<void> {
-		// Take every queued picture first, then emit what the encoder still holds.
-		await null;
-		for (const timestamp of this.#held.splice(0)) this.#emit(timestamp);
-		if (!this.#emitted) this.#emit(0);
-		if (this.#codec && FakeVideoEncoder.reorders(this.#codec)) {
-			for (const timestamp of [66_666, 33_333]) this.#emit(timestamp, "delta");
-		}
-		this.#emitted = false;
-	}
-
-	#emit(timestamp: number, type: "key" | "delta" = "key"): void {
-		this.#emitted = true;
-		const codec = this.#codec && FakeVideoEncoder.report(this.#codec);
-		// A slice NAL unit behind an Annex B start code, or behind Safari's four-byte big-endian length.
-		const size = this.#codec ? FakeVideoEncoder.lengthPrefixed(this.#codec) : undefined;
-		const data = size === undefined ? new Uint8Array([0, 0, 0, 1, 0x26, 0x01]) : new Uint8Array(4 + size);
-		if (size !== undefined) {
-			new DataView(data.buffer).setUint32(0, size);
-			data.set([0x26, 0x01], 4);
-		}
-		const description = size === undefined ? undefined : new Uint8Array([1]);
-		// A keyframe that halves every 6 QP when the encoder honors a quantizer.
-		const quantizer = this.options.at(-1)?.avc?.quantizer;
-		const padding =
-			FakeVideoEncoder.quantizer === "honored" && quantizer != null
-				? Math.round(100_000 * 2 ** (-quantizer / 6))
-				: 0;
-		const chunk = {
-			type,
-			timestamp,
-			byteLength: data.byteLength + padding,
-			copyTo: (dest: Uint8Array) => dest.set(data),
-		};
-		const metadata = type === "key" && codec ? { decoderConfig: { codec, description } } : {};
-		this.#output(chunk as never, metadata as never);
-	}
-
-	close(): void {
-		this.state = "closed";
-	}
-}
-
-class FakeVideoFrame {
-	timestamp: number;
-	constructor(_data?: unknown, init?: { timestamp?: number }) {
-		this.timestamp = init?.timestamp ?? 0;
-	}
-	close(): void {}
-}
-
 function installFakeVideoEncoder() {
 	FakeVideoEncoder.instances = [];
-	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoEncoder");
-	const frame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
-	Object.defineProperty(globalThis, "VideoEncoder", {
-		configurable: true,
-		value: FakeVideoEncoder,
-		writable: true,
-	});
-	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: FakeVideoFrame, writable: true });
-
+	const globals = stubGlobals({ VideoEncoder: FakeVideoEncoder, VideoFrame: FakeVideoFrame });
 	return {
 		[Symbol.dispose]() {
 			FakeVideoEncoder.report = (codec) => codec;
 			FakeVideoEncoder.reorders = () => false;
 			FakeVideoEncoder.lengthPrefixed = () => undefined;
 			FakeVideoEncoder.quantizer = "refused";
+			FakeVideoEncoder.rekeys = true;
+			FakeVideoEncoder.coded = () => undefined;
+			FakeVideoEncoder.size = undefined;
 			FakeVideoEncoder.delay = () => Number.POSITIVE_INFINITY;
-			if (original) {
-				Object.defineProperty(globalThis, "VideoEncoder", original);
-			} else {
-				Reflect.deleteProperty(globalThis, "VideoEncoder");
-			}
-			if (frame) Object.defineProperty(globalThis, "VideoFrame", frame);
-			else Reflect.deleteProperty(globalThis, "VideoFrame");
+			globals[Symbol.dispose]();
 		},
 	};
 }
@@ -264,7 +103,7 @@ test("encoding tracks encoder config in its child effect", async () => {
 			track.close();
 		},
 	};
-	const broadcast = { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } };
+	const broadcast = { video: () => rendition, out: { join: new Signal(undefined) } };
 	const capture = {
 		in: { source: new Signal(undefined) },
 		out: {
@@ -317,7 +156,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 
@@ -382,7 +221,7 @@ test("a bandwidth estimate updates the bitrate without blanking the config or re
 
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -462,7 +301,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 		const encoder = new Encoder("video", {
 			enabled: true,
-			broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+			broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 			capture: capture as never,
 			bandwidth,
 		});
@@ -569,6 +408,201 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 	});
 }
 
+/** An encoder serving one subscriber through a constant-bitrate fake, with a frame to feed it. */
+async function constantMode() {
+	let controller!: ReadableStreamDefaultController<VideoFrame>;
+	const source = new ReadableStream<VideoFrame>({
+		start: (c) => {
+			controller = c;
+		},
+	});
+	const fanout = new Distributor(source, { clone: (frame) => frame, release: () => {} });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI, priority: 60 });
+	const sub = track.subscribe();
+	const rendition = {
+		slot: new Signal(undefined),
+		config: new Signal(undefined),
+		stats: new Signal(undefined),
+		track: new Signal<Moq.Track.Producer | undefined>(track),
+		join: new Signal(undefined),
+		close: () => track.close(),
+	};
+	const estimate = new Signal<number | undefined>(100_000_000);
+	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+	const display = new Signal<{ width: number; height: number } | undefined>({ width: 640, height: 480 });
+	const encoder = new Encoder("video", {
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		capture: {
+			in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+			out: { display, frames: new Signal(fanout) },
+		} as never,
+		bandwidth,
+	});
+	await settle();
+	const live = FakeVideoEncoder.instances.find((instance) => instance.state === "configured");
+	if (!live) throw new Error("expected a live video encoder");
+	let index = 0;
+	return {
+		display,
+		encoder,
+		estimate,
+		live,
+		/** Capture `count` frames at 30 fps. */
+		async capture(count: number) {
+			for (let i = 0; i < count; i++) {
+				const timestamp = Math.round((index++ * 1_000_000) / 30);
+				controller.enqueue({ timestamp, close: () => {} } as unknown as VideoFrame);
+				await settle();
+			}
+		},
+		[Symbol.dispose]() {
+			encoder.close();
+			fanout.close();
+			bandwidth.close();
+			sub.close();
+		},
+	};
+}
+
+for (const rekeys of [true, false]) {
+	const when = rekeys ? "waits for the keyframe" : "is followed at once";
+	test(`a grant ${when} where a new bitrate ${rekeys ? "costs" : "costs no"} keyframe`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		FakeVideoEncoder.rekeys = rekeys;
+		using session = await constantMode();
+		const { live, estimate, encoder } = session;
+		await session.capture(2);
+		const cap = live.configs[0].bitrate;
+		for (const grant of [500_000, 300_000, 400_000]) {
+			estimate.set(grant);
+			await settle();
+			await session.capture(1);
+		}
+		expect(live.options.filter(({ keyFrame }) => keyFrame)).toHaveLength(1);
+		const rates = live.configs.map(({ bitrate }) => bitrate);
+		expect(rates).toEqual(rekeys ? [cap] : [cap, 500_000, 300_000, 400_000]);
+		expect(encoder.out.stats.peek().bitrate).toBe(rekeys ? cap : 400_000);
+	});
+}
+
+test("an encoder that can't get down to its grant drops frames to stay on it", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	// 480 kbps at 30 fps, whatever the encoder is told.
+	FakeVideoEncoder.size = 2_000;
+	using session = await constantMode();
+	const { estimate, encoder } = session;
+
+	// Overrunning its own cap costs nothing while no grant limits it.
+	encoder.config.set({ maxBitrate: 100_000 });
+	await session.capture(150);
+	expect(encoder.out.stats.peek().skipped).toBe(0);
+	encoder.config.set(undefined);
+
+	// Nor does it count against the first grant.
+	estimate.set(120_000);
+	await settle();
+	const before = encoder.out.stats.peek().frames;
+	await session.capture(30);
+	expect(encoder.out.stats.peek().frames - before).toBeGreaterThan(5);
+	const { bytes } = encoder.out.stats.peek();
+	await session.capture(300);
+	const rate = ((encoder.out.stats.peek().bytes - bytes) * 8) / 10;
+	expect(rate).toBeGreaterThan(100_000);
+	expect(rate).toBeLessThan(140_000);
+
+	// A grant it can meet takes every frame again.
+	estimate.set(700_000);
+	await session.capture(30);
+	const { skipped } = encoder.out.stats.peek();
+	await session.capture(150);
+	expect(encoder.out.stats.peek().skipped).toBe(skipped);
+});
+
+test("a grant that waits for the keyframe holds no frames until then", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = true;
+	using session = await constantMode();
+	const { estimate, encoder, live } = session;
+	estimate.set(500_000);
+	await settle();
+	// 480 kbps, then a grant for half that.
+	FakeVideoEncoder.size = 2_000;
+	await session.capture(10);
+	estimate.set(240_000);
+	await settle();
+	await session.capture(50);
+	expect(encoder.out.stats.peek()).toMatchObject({ frames: 60, skipped: 0 });
+
+	// The next group takes it, and the overrun with it.
+	await session.capture(60);
+	expect(live.configs.at(-1)?.bitrate).toBe(240_000);
+	expect(encoder.out.stats.peek().skipped).toBeGreaterThan(10);
+});
+
+test("a frame encoded before a grant doesn't count against it", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	using session = await constantMode();
+	const { estimate, encoder } = session;
+	// Far over what any grant allows in its window.
+	FakeVideoEncoder.size = 200_000;
+	await session.capture(2);
+	FakeVideoEncoder.size = 500;
+	estimate.set(300_000);
+	await settle();
+	await session.capture(5);
+	expect(encoder.out.stats.peek().frames).toBe(7);
+	expect(encoder.out.stats.peek().skipped).toBe(0);
+});
+
+test("a zero grant holds every frame while the capture has no size", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	FakeVideoEncoder.size = 500;
+	using session = await constantMode();
+	const { estimate, encoder, display } = session;
+	await session.capture(1);
+	estimate.set(0);
+	await settle();
+	display.set(undefined);
+	await settle();
+	await session.capture(90);
+	expect(encoder.out.error.peek()).toBeUndefined();
+	expect(encoder.out.stats.peek().frames).toBe(1);
+
+	display.set({ width: 640, height: 480 });
+	estimate.set(500_000);
+	await settle();
+	await session.capture(5);
+	expect(encoder.out.stats.peek().frames).toBe(6);
+});
+
+test("a grant that rises pays off an overrun sooner", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	using session = await constantMode();
+	const { estimate, encoder } = session;
+	const encoded = async (frames: number) => {
+		const before = encoder.out.stats.peek().frames;
+		await session.capture(frames);
+		return encoder.out.stats.peek().frames - before;
+	};
+
+	// A 240 kb keyframe is 4 s of a 60 kbps grant.
+	estimate.set(60_000);
+	await settle();
+	FakeVideoEncoder.size = 30_000;
+	expect(await encoded(1)).toBe(1);
+	FakeVideoEncoder.size = 1_000;
+	expect(await encoded(30)).toBe(0);
+
+	// But what is left of it is under a quarter second of a 1.2 Mbps one.
+	estimate.set(1_200_000);
+	await settle();
+	expect(await encoded(30)).toBe(30);
+});
+
 test("a browser that throws on quantizer mode runs a constant bitrate", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	// Safari 26 rejects the enum value instead of reporting it unsupported.
@@ -667,7 +701,7 @@ test("every published config fits a probe for its own codec", async () => {
 
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -706,7 +740,7 @@ test("every published config fits a probe for its own codec", async () => {
 		capture.out.display.set({ width: 1920, height: 1080 });
 		estimate.set(4_000_000);
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080 });
 
 		expect(violations).toEqual([]);
 	} finally {
@@ -742,6 +776,48 @@ test("hardware encoding takes priority over software H.264", async () => {
 	}
 });
 
+// The held config keeps `settled` true through both, so only `failed` tells a slow probe from a refused one.
+test("a re-enabled encoder reports a refused probe as failed, not a running one", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const enabled = new Signal(true);
+	const encoder = new Encoder("video", { enabled, capture: stillCapture() as never });
+	const probe = spyOn(FakeVideoEncoder, "isConfigSupported");
+	try {
+		await settle();
+		expect(encoder.out.catalog.peek()?.enabled).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+
+		enabled.set(false);
+		await settle();
+		const pending = Promise.withResolvers<{ supported: boolean }>();
+		probe.mockImplementation(() => pending.promise as never);
+		enabled.set(true);
+		await settle();
+		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
+		expect(encoder.failed.peek()).toBe(false);
+
+		pending.resolve({ supported: false });
+		await settle();
+		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
+		expect(encoder.failed.peek()).toBe(true);
+		expect(encoder.out.error.peek()?.message).toBe("no supported codec");
+
+		// Hiding and showing the video again probes once more.
+		probe.mockRestore();
+		enabled.set(false);
+		await settle();
+		enabled.set(true);
+		await settle();
+		expect(encoder.failed.peek()).toBe(false);
+		expect(encoder.out.catalog.peek()?.enabled).toBeUndefined();
+	} finally {
+		encoder.close();
+		probe.mockRestore();
+		error.mockRestore();
+	}
+});
+
 test("an encoder that reorders frames is skipped for the next codec", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	FakeVideoEncoder.reorders = (codec) => codec === "avc1.640028" || codec === "avc1.4D401F";
@@ -760,6 +836,154 @@ test("an encoder that reorders frames is skipped for the next codec", async () =
 		warn.mockRestore();
 	}
 });
+
+// A camera or screen of `width`x`height`.
+function sizedCapture(width: number, height: number) {
+	return {
+		in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+		out: { display: new Signal({ width, height }) },
+	};
+}
+
+for (const [from, config, to] of [
+	[[1920, 1080], {}, [1920, 1080]],
+	[[1280, 720], { maxScale: 0.25 }, [640, 360]],
+	[[1920, 1080], { maxScale: 0.25 }, [960, 540]],
+	[[1080, 1920], { maxPixels: 720 * 1280 }, [720, 1280]],
+	// The square root's float error must not cost a step.
+	[[1920, 1080], { maxPixels: 1664 * 936 }, [1664, 936]],
+	[[1281, 721], {}, [1280, 720]],
+	// Exactly scaled, padding to macroblocks would exceed H.264 level 4.0.
+	[[2560, 1600], { maxPixels: 1920 * 1080 }, [1808, 1130]],
+] as [[number, number], Config, [number, number]][]) {
+	test(`${from.join("x")} with ${JSON.stringify(config)} encodes at ${to.join("x")}`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		const encoder = new Encoder("video", { capture: sizedCapture(...from) as never, config });
+		try {
+			await settle();
+			const [width, height] = to;
+			expect(encoder.out.resolved.peek()).toMatchObject({ width, height });
+			expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: width, codedHeight: height });
+		} finally {
+			encoder.close();
+		}
+	});
+}
+
+test("a size that rounds to nothing is refused", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const encoder = new Encoder("video", { capture: sizedCapture(1920, 1080) as never, config: { maxPixels: 4 } });
+	try {
+		await settle();
+		expect(encoder.out.error.peek()?.message).toContain("too small");
+		expect(encoder.settled.peek()).toBe(true);
+		expect(encoder.out.catalog.peek()).toBeUndefined();
+
+		encoder.config.set({});
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080 });
+	} finally {
+		encoder.close();
+		error.mockRestore();
+	}
+});
+
+for (const [name, userAgent, touch, full, scaled] of [
+	["Android Chromium", "Mozilla/5.0 (Linux; Android 16) Chrome/151.0.0.0 Mobile Safari/537.36", 5, 1072, 352],
+	["Android desktop site mode", "Mozilla/5.0 (X11; Linux x86_64) Chrome/151.0.0.0 Safari/537.36", 5, 1072, 352],
+	["desktop Linux Chromium", "Mozilla/5.0 (X11; Linux x86_64) Chrome/151.0.0.0 Safari/537.36", 0, 1080, 360],
+	["Android Firefox", "Mozilla/5.0 (Android 16; Mobile; rv:157.0) Gecko/157.0 Firefox/157.0", 5, 1080, 360],
+] as const) {
+	test(`${name} encodes 1080p at ${full} rows`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		const original = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+		Object.defineProperty(navigator, "userAgent", { configurable: true, value: userAgent });
+		Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: touch });
+		FakeVideoEncoder.delay = () => 0;
+		const capture = sizedCapture(1920, 1080);
+		const encoder = new Encoder("video", { capture: capture as never });
+		try {
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: full });
+			capture.out.display.set({ width: 640, height: 360 });
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: scaled });
+		} finally {
+			encoder.close();
+			Reflect.deleteProperty(navigator, "maxTouchPoints");
+			if (original) Object.defineProperty(navigator, "userAgent", original);
+			else Reflect.deleteProperty(navigator, "userAgent");
+		}
+	});
+}
+
+// An encoder that needs multiples of 16 may refuse the config, fail the encode, or silently crop.
+for (const [failure, first] of [
+	["refuses", 1080],
+	["fails", 1080],
+	["crops", 1080],
+	// A first size that is a multiple of 16 doesn't show the need until a resize.
+	["refuses", 1072],
+	["fails", 1072],
+	["crops", 1072],
+] as const) {
+	test(`an encoder that ${failure} other sizes gets multiples of 16 from 1920x${first}`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		const unaligned = ({ width, height }: { width: number; height: number }) => width % 16 > 0 || height % 16 > 0;
+		const flush = FakeVideoEncoder.prototype.flush;
+		const mocks = [spyOn(console, "warn").mockImplementation(() => {})] as { mockRestore(): void }[];
+		if (failure === "refuses") {
+			mocks.push(
+				spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+					supported: config.codec.startsWith("avc1") && !unaligned(config),
+				})),
+			);
+		} else if (failure === "fails") {
+			mocks.push(
+				spyOn(FakeVideoEncoder.prototype, "flush").mockImplementation(async function (this: FakeVideoEncoder) {
+					if (this.configs.some(unaligned)) throw new Error("encoding error");
+					return flush.call(this);
+				}),
+			);
+		} else {
+			FakeVideoEncoder.coded = ({ width, height }) => ({
+				codedWidth: width - (width % 16),
+				codedHeight: height - (height % 16),
+			});
+		}
+		const capture = sizedCapture(1920, first);
+		const encoder = new Encoder("video", { capture: capture as never });
+		const live: string[] = [];
+		const unsubscribe = encoder.out.resolved.subscribe((config) => {
+			if (config && unaligned(config)) live.push(`${config.width}x${config.height}`);
+		});
+		try {
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+			const before = encoder.out.catalog.peek();
+			expect(before).toMatchObject({ codedWidth: 1920, codedHeight: 1072 });
+
+			// Resizing in band keeps the alignment, though the re-probed ceiling is a multiple of 16 itself.
+			capture.out.display.set({ width: 640, height: 360 });
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: 352 });
+			expect(encoder.out.catalog.peek()).toEqual(before);
+
+			capture.out.display.set({ width: 1920, height: 1080 });
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+			expect(encoder.out.catalog.peek()).toEqual(before);
+			// The live encoder never saw a size it can't take, even while that was being tested.
+			expect(live).toEqual([]);
+		} finally {
+			unsubscribe();
+			encoder.close();
+			for (const mock of mocks) mock.mockRestore();
+		}
+	});
+}
 
 // Run `fn` as Firefox 157, whose encoders only work in software here, with H.264 and VP8 available.
 async function asFirefox(fn: () => Promise<void>): Promise<void> {
@@ -800,6 +1024,10 @@ test("Firefox software H.264 that emits nothing before flush is skipped for VP8"
 			await settle();
 			expect(encoder.out.resolved.peek()?.codec).toBe("vp8");
 			expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("avc1.42E01E"));
+			// Trying a new bitrate first could flush what they held back, and hide it.
+			const refused = FakeVideoEncoder.instances.filter(({ configs }) => configs[0]?.codec.startsWith("avc1"));
+			expect(refused.length).toBeGreaterThan(0);
+			expect(refused.filter(({ configs }) => configs.length > 1)).toEqual([]);
 		} finally {
 			encoder.close();
 		}
@@ -1082,7 +1310,7 @@ test("screen encoders default to logical pixels without scaling an already reduc
 		expect(encoder.out.resolved.peek()).toMatchObject({ width: 5120, height: 2880 });
 		encoder.config.set({ maxPixels: 1920 * 1080 });
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080 });
 	} finally {
 		encoder.close();
 	}
@@ -1130,7 +1358,7 @@ test("frame sources retain their dimensions and nominal frame rate", async () =>
 	const encoder = new Encoder("video", { enabled: true, capture: capture as never });
 	try {
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072, framerate: 24 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080, framerate: 24 });
 	} finally {
 		encoder.close();
 		await frames.cancel();
@@ -1240,10 +1468,9 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		out: { display: new Signal({ width: 640, height: 480 }), frames: new Signal(fanout) },
 	};
 	const enabled = new Signal(true);
-	const order = new Order();
 	const encoder = new Encoder("video", {
 		enabled,
-		broadcast: { video: () => rendition, order, out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 
@@ -1265,8 +1492,6 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 			{ timestamp: 66_000 + 33_333, keyFrame: true, black: true },
 		]);
 		expect(encoder.out.active.peek()).toBe(false);
-		// The black keyframe is written during teardown, which must not seat the stopped rendition again.
-		expect(new Estimator().write(0, order, true)).toBe(false);
 
 		// Muting releases the capture; the rendition keeps advertising what it last published.
 		source.set(undefined);
@@ -1414,7 +1639,7 @@ test("the probe encodes with the frame rate and bitrate ceiling", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -1608,10 +1833,8 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			join: new Signal(undefined),
 			close: () => {},
 		};
-		const order = new Order();
 		const broadcast = new Signal<Broadcast | undefined>({
 			video: () => rendition,
-			order,
 			out: { join: new Signal(undefined) },
 		} as never);
 		const encoder = new Encoder("video", {
@@ -1621,7 +1844,6 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 		});
 		const pending = Promise.withResolvers<void>();
 		const closed = spyOn(RecordingVideoEncoder.prototype, "close");
-		const leave = spyOn(order, "leave");
 		let flush: ReturnType<typeof spyOn<RecordingVideoEncoder, "flush">> | undefined;
 		try {
 			await settle();
@@ -1630,8 +1852,6 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			enabled.set(false);
 			await settle();
 			expect(flush).toHaveBeenCalledTimes(1);
-			// Muting releases sibling catalog delay even while the cosmetic flush is pending.
-			expect(leave).toHaveBeenCalled();
 			const before = closed.mock.calls.length;
 			enabled.set(false, true);
 			await settle();
@@ -1644,7 +1864,6 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			else enabled.set(true);
 			await settle();
 			expect(closed.mock.calls.length).toBeGreaterThan(before);
-			expect(leave).toHaveBeenCalled();
 			if (stop === "resume") {
 				await recording.send(300);
 				expect(recording.keys).toContain(300);
@@ -1655,12 +1874,198 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			track.close();
 			flush?.mockRestore();
 			closed.mockRestore();
-			leave.mockRestore();
 			pending.resolve();
 			await settle();
 		}
 	});
 }
+
+// Closing the broadcast ends its tracks before the encoder hears of it, and most hardware encoders
+// still hold a frame then.
+for (const [name, order] of [
+	["the broadcast", ["broadcast"]],
+	["the broadcast, then the encoder,", ["broadcast", "encoder"]],
+	["the encoder, then the broadcast,", ["encoder", "broadcast"]],
+] as const) {
+	for (const codec of ["idle", "holding a frame", "failing", "stuck"] as const) {
+		test(`closing ${name} ends the open group with its codec ${codec}`, async () => {
+			using recording = await installRecording();
+			const broadcast = new Broadcast({
+				origin: new Moq.Origin.Producer(),
+				name: Moq.Path.from("close.hang"),
+				thumbnail: false,
+			});
+			const encoder = new Encoder("video", { enabled: true, capture: recording.capture as never, broadcast });
+			let viewer: Moq.Track.Subscriber | undefined;
+			let held: (() => void) | undefined;
+			let encode: ReturnType<typeof spyOn<RecordingVideoEncoder, "encode">> | undefined;
+			let flush: ReturnType<typeof spyOn<RecordingVideoEncoder, "flush">> | undefined;
+			try {
+				await settle();
+				viewer = broadcast.out.active
+					.peek()
+					?.track("video")
+					.subscribe({ ranges: [{}] });
+				await settle();
+				await recording.send(0);
+				await recording.send(100);
+				const group = await viewer?.recvGroup();
+				if (!group) throw new Error("expected the open group");
+
+				if (codec !== "idle") {
+					const original = RecordingVideoEncoder.prototype.encode;
+					encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(function (
+						this: RecordingVideoEncoder,
+						...args
+					) {
+						held = () => original.apply(this, args);
+					});
+					await recording.send(200);
+				}
+				flush = spyOn(RecordingVideoEncoder.prototype, "flush").mockImplementation(async () => {
+					if (codec === "failing") throw new Error("flush");
+					if (codec === "stuck") await new Promise(() => {});
+					held?.();
+				});
+				expect(group.closed.peek()).toBeUndefined();
+
+				for (const target of order) (target === "broadcast" ? broadcast : encoder).close();
+				await settle();
+
+				if (codec === "stuck") {
+					expect(group.closed.peek()).toBeUndefined();
+					await clock.advance(Container.DELAY_MAX);
+					await settle();
+				}
+				const whole = codec === "idle" || codec === "holding a frame";
+				if (!whole) {
+					expect(group.closed.peek()).toBeInstanceOf(Error);
+					expect(group.end).toBeUndefined();
+					return;
+				}
+				const frames = codec === "idle" ? 2 : 3;
+				for (let i = 0; i < frames; i++) {
+					const frame = await group.readFrame();
+					expect(frame && Moq.Varint.decode(frame.payload)[0]).toBe(i * 100_000);
+				}
+				expect(await group.readFrame()).toBeUndefined();
+				expect(group.end).toBe(BigInt(frames * 100_000));
+				expect(await viewer?.recvGroup()).toBeUndefined();
+				expect(await viewer?.finished()).toBeDefined();
+			} finally {
+				viewer?.close();
+				encoder.close();
+				broadcast.close();
+				encode?.mockRestore();
+				flush?.mockRestore();
+				await settle();
+			}
+		});
+	}
+}
+
+// The broadcast lives on, so the group ends right after the last picture written, never past one the
+// codec still held.
+for (const stop of ["close", "demand gap"] as const) {
+	test(`a ${stop} with a frame still in the codec ends the group at the last one written`, async () => {
+		using recording = await installRecording();
+		const onDemand = new Signal<"all" | "retain">("retain");
+		const broadcast = new Broadcast({
+			origin: new Moq.Origin.Producer(),
+			name: Moq.Path.from("alone.hang"),
+			thumbnail: false,
+			onDemand,
+		});
+		const encoder = new Encoder("video", { enabled: true, capture: recording.capture as never, broadcast });
+		let viewer: Moq.Track.Subscriber | undefined;
+		let encode: ReturnType<typeof spyOn<RecordingVideoEncoder, "encode">> | undefined;
+		try {
+			await settle();
+			viewer = broadcast.out.active
+				.peek()
+				?.track("video")
+				.subscribe({ ranges: [{}] });
+			await settle();
+			await recording.send(0);
+			await recording.send(100);
+			let group = await viewer?.recvGroup();
+			if (!group) throw new Error("expected the open group");
+			encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(() => {});
+			await recording.send(200);
+			expect(encode).toHaveBeenCalledTimes(1);
+
+			if (stop === "close") encoder.close();
+			else {
+				viewer?.close();
+				onDemand.set("all");
+			}
+			await settle();
+			if (stop === "demand gap") {
+				viewer = broadcast.out.active
+					.peek()
+					?.track("video")
+					.subscribe({ ranges: [{ start: 0n }] });
+				// The break's marker is delivered first.
+				do group = await viewer?.recvGroup();
+				while (group && group.start !== 0n);
+				if (!group) throw new Error("expected the ended group");
+			}
+			for (const at of [0, 100_000]) {
+				const frame = await group.readFrame();
+				expect(frame && Moq.Varint.decode(frame.payload)[0]).toBe(at);
+			}
+			expect(await group.readFrame()).toBeUndefined();
+			expect(group.end).toBe(100_001n);
+		} finally {
+			viewer?.close();
+			encoder.close();
+			broadcast.close();
+			encode?.mockRestore();
+			await settle();
+		}
+	});
+}
+
+test("disabling along with the broadcast ends on the last picture, not a black one", async () => {
+	using recording = await installRecording();
+	const enabled = new Signal(true);
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("stop.hang"),
+		enabled,
+		thumbnail: false,
+	});
+	const encoder = new Encoder("video", { enabled, capture: recording.capture as never, broadcast });
+	let viewer: Moq.Track.Subscriber | undefined;
+	let flush: ReturnType<typeof spyOn<RecordingVideoEncoder, "flush">> | undefined;
+	const encode = spyOn(RecordingVideoEncoder.prototype, "encode");
+	try {
+		await settle();
+		viewer = broadcast.out.active
+			.peek()
+			?.track("video")
+			.subscribe({ ranges: [{}] });
+		await settle();
+		await recording.send(0);
+		await recording.send(100);
+		const group = await viewer?.recvGroup();
+		flush = spyOn(RecordingVideoEncoder.prototype, "flush").mockImplementation(async () => {});
+		encode.mockClear();
+
+		enabled.set(false);
+		await settle();
+		expect(encode).not.toHaveBeenCalled();
+		expect(group?.end).toBe(200_000n);
+		expect(await viewer?.recvGroup()).toBeUndefined();
+	} finally {
+		viewer?.close();
+		encoder.close();
+		broadcast.close();
+		encode.mockRestore();
+		flush?.mockRestore();
+		await settle();
+	}
+});
 
 async function recordKeyframes(
 	info: Moq.Track.InfoInit,
@@ -1686,7 +2091,7 @@ async function recordKeyframes(
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: recording.capture as never,
 	});
 
@@ -2026,7 +2431,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		const failure = new Error("GPU encoder failed");
 		live.fail(failure);
 		await flush();
-		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
+		expect(subscriber.closed.peek()).toBeInstanceOf(Moq.Errors.Dropped);
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
 		expect((await catalog.latest())?.value.video?.renditions["video/hd"]?.enabled).toBe(false);
@@ -2092,6 +2497,129 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		announced?.close();
 		broadcast.close();
 	}
+});
+
+test("retry restarts a failed video encoder on a fresh track with the same capture and settings", async () => {
+	using recording = await installRecording();
+	// Refuses to encode while set, as a GPU process that died does.
+	let failure: Error | undefined;
+	const encode = RecordingVideoEncoder.prototype.encode;
+	using _encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(function (
+		this: RecordingVideoEncoder,
+		...args
+	) {
+		if (failure && args[0] instanceof Frame) throw failure;
+		encode.apply(this, args);
+	});
+	using probe = spyOn(RecordingVideoEncoder, "isConfigSupported");
+	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("retry.hang") });
+	const config: Config = { maxPixels: 640 * 480 };
+	const encoder = new Encoder("video/hd", { broadcast, capture: recording.capture as never, config });
+	let first: Moq.Track.Subscriber | undefined;
+	let second: Moq.Track.Subscriber | undefined;
+	let catalog: Json.Snapshot.Consumer<Catalog.Root> | undefined;
+	try {
+		await settle();
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected network broadcast");
+		catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
+		first = net.track("video/hd").subscribe();
+		await recording.send(0);
+		expect(encoder.out.stats.peek().frames).toBe(1);
+
+		// Healthy, so there is nothing to retry: no probe, and the track carries on.
+		const probes = probe.mock.calls.length;
+		encoder.retry();
+		await settle();
+		expect(probe).toHaveBeenCalledTimes(probes);
+		expect(first.closed.peek()).toBeUndefined();
+		await recording.send(33);
+		expect(encoder.out.stats.peek().frames).toBe(2);
+		expect(recording.keys).toEqual([0]);
+
+		failure = new Error("GPU encoder failed");
+		await recording.send(66);
+		await settle();
+		expect(encoder.out.error.peek()).toBe(failure);
+		expect(encoder.out.active.peek()).toBe(false);
+		expect(first.closed.peek()).toBeDefined();
+		// It stays down until asked.
+		failure = undefined;
+		await recording.send(100);
+		expect(encoder.out.stats.peek().frames).toBe(2);
+
+		encoder.retry();
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.out.active.peek()).toBe(true);
+		expect(encoder.config.peek()).toBe(config);
+		expect(broadcast.out.active.peek()).toBe(net);
+		const rendition = (await catalog.latest())?.value.video?.renditions["video/hd"];
+		expect(rendition?.enabled).not.toBe(false);
+		if (!rendition?.track) throw new Error("expected a fresh track name");
+		expect(rendition.track).not.toBe("video/hd");
+		second = net.track(rendition.track).subscribe();
+		await recording.send(133);
+		expect(encoder.out.stats.peek().frames).toBe(3);
+		expect(recording.keys).toEqual([0, 133]);
+		expect(second.closed.peek()).toBeUndefined();
+	} finally {
+		first?.close();
+		second?.close();
+		catalog?.close();
+		encoder.close();
+		broadcast.close();
+	}
+});
+
+test("a failed codec probe reports its error and runs again only on retry", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	let supported = false;
+	using probe = spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+		supported: supported && config.bitrateMode !== "quantizer",
+	}));
+	const encoder = new Encoder("video", { capture: stillCapture() as never });
+	try {
+		await settle();
+		const failure = encoder.out.error.peek();
+		expect(failure?.message).toBe("no supported codec");
+		expect(encoder.failed.peek()).toBe(true);
+		const probes = probe.mock.calls.length;
+		await settle();
+		expect(probe).toHaveBeenCalledTimes(probes);
+
+		// Still unsupported: one more pass over the codecs, then it reports the new failure.
+		encoder.retry();
+		await settle();
+		expect(probe).toHaveBeenCalledTimes(probes * 2);
+		expect(encoder.out.error.peek()?.message).toBe("no supported codec");
+		expect(encoder.out.error.peek()).not.toBe(failure);
+
+		supported = true;
+		encoder.retry();
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+		expect(encoder.out.catalog.peek()).toBeDefined();
+	} finally {
+		encoder.close();
+	}
+});
+
+test("a closed video encoder ignores retry", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	using probe = spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async () => ({ supported: false }));
+	const encoder = new Encoder("video", { capture: stillCapture() as never });
+	await settle();
+	expect(encoder.out.error.peek()).toBeDefined();
+	encoder.close();
+	const probes = probe.mock.calls.length;
+	encoder.retry();
+	await settle();
+	expect(encoder.out.error.peek()).toBeUndefined();
+	expect(probe).toHaveBeenCalledTimes(probes);
 });
 
 // A failure belongs to the network broadcast's track, so a new network broadcast starts without it,
@@ -2228,7 +2756,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 	});
 	const send = async (millis: number) => {
@@ -2245,7 +2773,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 
 		capture.out.display.set({ width: 640, height: 360 });
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: 352 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: 360 });
 		expect(encoder.out.catalog.peek()).toEqual(before);
 		await send(200);
 		await send(300);
@@ -2267,7 +2795,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		// Outgrowing the ceiling advertises a larger one.
 		capture.out.display.set({ width: 1920, height: 1080 });
 		await settle();
-		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1072 });
+		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1080 });
 	} finally {
 		encoder.close();
 		fanout.close();
@@ -2305,7 +2833,7 @@ test("the catalog bitrate and frame rate only rise", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -2356,7 +2884,7 @@ test("each slot keeps its own ceiling and maxima", async () => {
 			join: new Signal(undefined),
 			close: () => {},
 		});
-		return { video: rendition, order: new Order(), out: { join: new Signal(undefined) } };
+		return { video: rendition, out: { join: new Signal(undefined) } };
 	};
 	const first = fake();
 	const broadcast = new Signal<unknown>(first);
@@ -2377,7 +2905,7 @@ test("each slot keeps its own ceiling and maxima", async () => {
 		encoder.config.set({ frameRate: 30 });
 		capture.out.display.set({ width: 1280, height: 720 });
 		await settle();
-		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1072, framerate: 60 });
+		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1080, framerate: 60 });
 		const bitrate = encoder.out.catalog.peek()?.bitrate ?? 0;
 
 		broadcast.set(fake());
@@ -2393,7 +2921,7 @@ test("each slot keeps its own ceiling and maxima", async () => {
 		await settle();
 		expect(encoder.out.catalog.peek()).toMatchObject({
 			codedWidth: 1920,
-			codedHeight: 1072,
+			codedHeight: 1080,
 			framerate: 60,
 			bitrate,
 		});
@@ -2460,7 +2988,7 @@ test("an unsupported ceiling growth keeps the accepted ceiling", async () => {
 		await settle();
 		expect(warn).toHaveBeenCalled();
 		expect(encoder.out.catalog.peek()).toEqual(before);
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 704 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 720 });
 
 		capture.out.display.set({ width: 1280, height: 720 });
 		await settle();
@@ -2499,7 +3027,7 @@ test("an unsupported ceiling growth while disabled keeps the accepted ceiling", 
 		enabled.set(true);
 		await settle();
 		expect(encoder.out.catalog.peek()).toEqual(before);
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 704 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 720 });
 	} finally {
 		encoder.close();
 		probe.mockRestore();
@@ -2526,7 +3054,7 @@ test("an unsupported codec fails even after a refused ceiling growth", async () 
 		await settle();
 		capture.out.display.set({ width: 1920, height: 1080 });
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 704 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 720 });
 
 		encoder.config.set({ codec: "av01" });
 		await settle();
@@ -2610,6 +3138,276 @@ test("ceiling growth updates the served track in place", async () => {
 	} finally {
 		catalog.close();
 		encoder.close();
+		broadcast.close();
+	}
+});
+
+// Changing a video rendition's codec identity (either an explicit codec change or a resize whose
+// re-probe reports a different codec level string) drains the old encoder's open group whole onto
+// the old track instead of reconfiguring in place, while the restarted encoder begins on the new
+// track under the new identity.
+for (const trigger of ["explicit codec change", "resize changing codec level"] as const) {
+	for (const codec of ["holding a frame", "failing", "stuck"] as const) {
+		test(`${trigger} ends the old track's open group with its codec ${codec}`, async () => {
+			using recording = await installRecording();
+			const originalEncode = RecordingVideoEncoder.prototype.encode;
+			const originalConfigure = RecordingVideoEncoder.prototype.configure;
+			const originalFlush = RecordingVideoEncoder.prototype.flush;
+			const configs = new Map<RecordingVideoEncoder, VideoEncoderConfig[]>();
+			let live: RecordingVideoEncoder | undefined;
+			let held: (() => void) | undefined;
+
+			const support = spyOn(RecordingVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+				supported:
+					config.bitrateMode !== "quantizer" &&
+					(config.codec.startsWith("avc1") ||
+						(trigger === "explicit codec change" && config.codec === "vp8")),
+			}));
+			const configure = spyOn(RecordingVideoEncoder.prototype, "configure").mockImplementation(function (
+				this: RecordingVideoEncoder,
+				config: VideoEncoderConfig,
+			) {
+				const seen = configs.get(this) ?? [];
+				seen.push(config);
+				configs.set(this, seen);
+				originalConfigure.call(this, config);
+			});
+			const encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(function (
+				this: RecordingVideoEncoder,
+				frame: VideoFrame,
+				options?: VideoEncoderEncodeOptions,
+			) {
+				if (frame instanceof Frame) {
+					live ??= this;
+					if (this === live && frame.timestamp === 200_000) {
+						held = () => originalEncode.call(this, frame, options);
+						return;
+					}
+				}
+				originalEncode.call(this, frame, options);
+			});
+			const flush = spyOn(RecordingVideoEncoder.prototype, "flush").mockImplementation(async function (
+				this: RecordingVideoEncoder,
+			) {
+				if (this === live) {
+					if (codec === "failing") throw new Error("flush");
+					if (codec === "stuck") await new Promise(() => {});
+					held?.();
+					return;
+				}
+				if (trigger === "resize changing codec level") {
+					const config = configs.get(this)?.at(-1);
+					if (config) {
+						const reported = config.width > 640 ? "avc1.640028" : "avc1.64001f";
+						originalConfigure.call(this, { ...config, codec: reported });
+					}
+				}
+				await originalFlush.call(this);
+			});
+
+			const broadcast = new Broadcast({
+				origin: new Moq.Origin.Producer(),
+				name: Moq.Path.from("codec-change.hang"),
+				thumbnail: false,
+			});
+			const encoder = new Encoder("video", {
+				enabled: true,
+				capture: recording.capture as never,
+				broadcast,
+				config: trigger === "explicit codec change" ? { codec: "avc1" } : undefined,
+			});
+			let firstViewer: Moq.Track.Subscriber | undefined;
+			let secondViewer: Moq.Track.Subscriber | undefined;
+			try {
+				await settle();
+				const net = broadcast.out.active.peek();
+				if (!net) throw new Error("expected a network broadcast");
+				firstViewer = net.track("video").subscribe({ ranges: [{}] });
+				await settle();
+
+				await recording.send(0);
+				await recording.send(100);
+				await recording.send(200);
+				const group = await firstViewer.recvGroup();
+				if (!group) throw new Error("expected the open group");
+				if (!live) throw new Error("expected the live encoder");
+				expect(group.closed.peek()).toBeUndefined();
+
+				if (trigger === "explicit codec change") {
+					encoder.config.set({ codec: "vp8" });
+				} else {
+					recording.capture.out.display.set({ width: 1920, height: 1080 });
+				}
+				await settle();
+
+				const expectedCodec = trigger === "explicit codec change" ? "vp8" : "avc3.640028";
+				expect(encoder.out.catalog.peek()?.codec).toBe(expectedCodec);
+				const catalog = await readCatalog(broadcast);
+				expect(catalog?.video?.renditions.video).toMatchObject({
+					codec: expectedCodec,
+					track: "video/1",
+				});
+
+				// The old VideoEncoder was never reconfigured for the new codec identity.
+				const oldConfigs = configs.get(live) ?? [];
+				expect(oldConfigs.every((c) => c.codec.startsWith("avc1") && c.width <= 640)).toBe(true);
+
+				// The restarted encoder starts cleanly on the new track even if the old codec is stuck.
+				secondViewer = net.track("video/1").subscribe({ ranges: [{}] });
+				await settle();
+				await recording.send(300);
+				const nextGroup = await secondViewer.recvGroup();
+				if (!nextGroup) throw new Error("expected the new track's first group");
+				expect(nextGroup.start).toBe(300_000n);
+				const nextFrame = await nextGroup.readFrame();
+				expect(nextFrame && Moq.Varint.decode(nextFrame.payload)[0]).toBe(300_000);
+
+				if (codec === "stuck") {
+					expect(group.closed.peek()).toBeUndefined();
+					await clock.advance(Container.DELAY_MAX);
+					await settle();
+				}
+
+				if (codec === "holding a frame") {
+					for (let i = 0; i < 3; i++) {
+						const frame = await group.readFrame();
+						expect(frame && Moq.Varint.decode(frame.payload)[0]).toBe(i * 100_000);
+					}
+					expect(await group.readFrame()).toBeUndefined();
+					expect(group.end).toBe(300_000n);
+					expect(await firstViewer.recvGroup()).toBeUndefined();
+					expect(await firstViewer.finished()).toBeDefined();
+				} else {
+					expect(group.closed.peek()).toBeInstanceOf(Error);
+					expect(group.end).toBeUndefined();
+				}
+			} finally {
+				firstViewer?.close();
+				secondViewer?.close();
+				encoder.close();
+				broadcast.close();
+				support.mockRestore();
+				configure.mockRestore();
+				encode.mockRestore();
+				flush.mockRestore();
+				await settle();
+			}
+		});
+	}
+}
+
+test("device thumbnails sample only on a join or a due refresh", async () => {
+	using recording = await installRecording();
+	const original = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+	const draws: number[] = [];
+	let canvases = 0;
+	class Canvas {
+		constructor() {
+			canvases++;
+		}
+		getContext() {
+			return {
+				drawImage(frame: VideoFrame) {
+					draws.push(frame.timestamp);
+				},
+				translate() {},
+				scale() {},
+				rotate() {},
+				setTransform() {},
+			};
+		}
+		async convertToBlob({ type }: ImageEncodeOptions) {
+			return new Blob(["image"], { type });
+		}
+	}
+	Object.defineProperty(globalThis, "OffscreenCanvas", { configurable: true, value: Canvas });
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("device.hang"),
+		onDemand: "all",
+	});
+	const enabled = new Signal(true);
+	const encoder = new Encoder("video", { broadcast, enabled, capture: recording.capture as never });
+	try {
+		await settle();
+		const entries = Object.entries((await readCatalog(broadcast))?.thumbnail?.renditions ?? {});
+		expect(entries).toHaveLength(1);
+		const [name, config] = entries[0];
+		expect(config).toEqual({ mime: "image/jpeg", width: Catalog.u53(320), height: Catalog.u53(240) });
+		expect(canvases).toBe(0);
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("no broadcast");
+		const reader = net.track(name).subscribe();
+		await settle();
+		await recording.send(1);
+		await settle();
+		expect(draws).toEqual([1000]);
+		// A fetch reads the newest still to its group's end, so that must not wait for the next one.
+		const still = await reader.recvGroup();
+		expect(await still?.readFrame()).toBeDefined();
+		expect(still?.done).toBe(true);
+		const refresh = reader.refresh();
+		await recording.send(2);
+		await clock.advance(Duration.secs(4));
+		expect(draws).toEqual([1000]);
+		await clock.advance(Duration.secs(1));
+		await recording.send(5002);
+		await refresh;
+		expect(draws).toEqual([1000, 5002000]);
+		reader.close();
+		await settle();
+		await recording.send(6000);
+		expect(draws).toHaveLength(2);
+		enabled.set(false);
+		await settle();
+		expect((await readCatalog(broadcast))?.thumbnail).toBeUndefined();
+	} finally {
+		encoder.close();
+		broadcast.close();
+		if (original) Object.defineProperty(globalThis, "OffscreenCanvas", original);
+		else Reflect.deleteProperty(globalThis, "OffscreenCanvas");
+	}
+});
+
+test("thumbnail false leaves device video alone", async () => {
+	using recording = await installRecording();
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("device.hang"),
+		thumbnail: false,
+	});
+	const encoder = new Encoder("video", { broadcast, capture: recording.capture as never });
+	try {
+		await settle();
+		const catalog = await readCatalog(broadcast);
+		expect(catalog?.video).toBeDefined();
+		expect(catalog?.thumbnail).toBeUndefined();
+	} finally {
+		encoder.close();
+		broadcast.close();
+	}
+});
+
+test("simulcast shares one upright thumbnail across encoder removal", async () => {
+	using recording = await installRecording();
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("portrait.hang"),
+		rotation: 90,
+	});
+	const props = { broadcast, capture: recording.capture as never };
+	const first = new Encoder("video/hd", props);
+	const second = new Encoder("video/sd", props);
+	try {
+		await settle();
+		const entries = Object.values((await readCatalog(broadcast))?.thumbnail?.renditions ?? {});
+		expect(entries.map(({ width, height }) => [width, height])).toEqual([[Catalog.u53(240), Catalog.u53(320)]]);
+		first.close();
+		await settle();
+		expect(Object.values((await readCatalog(broadcast))?.thumbnail?.renditions ?? {})).toEqual(entries);
+	} finally {
+		first.close();
+		second.close();
 		broadcast.close();
 	}
 });

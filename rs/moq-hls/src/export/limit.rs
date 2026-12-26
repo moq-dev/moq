@@ -21,6 +21,11 @@ const CATALOGS: usize = 16;
 /// A full catalog's names are listed once within 4 MiB even percent-encoded, which leaves as much
 /// for the query on each entry.
 pub const MASTER: usize = 8 * 1024 * 1024;
+/// The longest media playlist, in bytes. A longer one is refused, since a player can't tell that
+/// segments are missing.
+///
+/// It leaves each segment of the longest recording one playlist lists 512 bytes, query included.
+pub const MEDIA: usize = 64 * 1024 * 1024;
 /// The longest query a playlist repeats, in bytes: the length of a URI every HTTP server should
 /// support (RFC 9110 4.1).
 #[cfg(feature = "server")]
@@ -79,7 +84,7 @@ impl std::io::Write for Count {
 }
 
 /// The room left for a playlist's entries.
-pub(super) struct Room {
+pub(crate) struct Room {
 	left: usize,
 	/// How many entries didn't fit.
 	refused: usize,

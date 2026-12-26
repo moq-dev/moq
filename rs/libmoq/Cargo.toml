@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>", "Brian Medley <bpm@bmedley.org>"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.11"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
@@ -17,7 +17,7 @@ name = "moq"
 crate-type = ["staticlib"]
 
 [features]
-# The OpenH264 software H.264 fallback (vendored C++). Off for development and
+# The faster OpenH264 software H.264 fallback (vendored C++). Off for development and
 # linting; `build.sh`, the nix package, and CI's tests turn it on.
 openh264 = ["moq-video/openh264"]
 
@@ -49,13 +49,10 @@ cbindgen = "0.29"
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["manual"] }
-# A peer without MoQ Solicit.
 moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they
 # turn it on without the `openh264` feature.
 moq-video = { path = "../moq-video", features = ["openh264"] }
-# Runs the tests that need a variable set or unset in a child process given it.
-test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }
 workspace-hack = { path = "../workspace-hack" }
 

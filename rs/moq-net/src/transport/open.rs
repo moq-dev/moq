@@ -6,15 +6,15 @@
 //! ranked exactly as the transport will send their streams, and only the first in line asks
 //! the transport for credit, so returning credit goes to the most important open.
 //!
-//! A transport's open waits only for the peer's credit, writing anything it puts in front of a
-//! stream, such as a WebTransport header, as the stream's first data. So a pending head of the
-//! line means the peer's credit has run out.
+//! A transport's open waits only for that credit or for its own stream limit, writing anything
+//! it puts in front of a stream, such as a WebTransport header, as the stream's first data. So a
+//! pending head of the line means one of the two has run out, and ending a stream refills both.
 //!
 //! The session also lists the group streams it has open, each with its rank and whether the
 //! peer has acknowledged everything written to it. A unidirectional open waiting for the peer's
 //! credit resets the lowest-ranked one it preempts to make room: one in a lower-priority group,
 //! or an older one of its own group, never a tied group's. At most one reset is in flight per
-//! waiting open, since each frees credit only once the peer's MAX_STREAMS arrives.
+//! waiting open, since each frees credit only once the peer answers it.
 //!
 //! Each line counts the opens it admits, so an open that must not wait on credit the peer
 //! never returns can tell a slow return from none: see [`Stall`].
@@ -279,7 +279,7 @@ impl Driver {
 		}
 	}
 
-	/// Say that the line starts waiting for the peer's stream credit, and what the session's open
+	/// Say that the line starts waiting for stream credit, and what the session's open
 	/// group streams could make room with.
 	fn start(lines: &Lines) {
 		if !tracing::enabled!(tracing::Level::DEBUG) {
@@ -293,7 +293,7 @@ impl Driver {
 			open_streams,
 			acknowledged,
 			?lowest,
-			"out of the peer's stream credit: opens wait in priority order"
+			"out of stream credit: opens wait in priority order"
 		);
 	}
 }
@@ -461,7 +461,7 @@ impl Drop for Open {
 /// in waves as their temporary streams retire, so this spans many round trips.
 pub(crate) const STALL: Duration = Duration::from_secs(5);
 
-/// Watches an open for a peer whose stream credit stopped returning: its line admitted no
+/// Watches an open for stream credit, the peer's or our own, that stopped returning: its line admitted no
 /// open for [`STALL`] while it waited.
 ///
 /// The line is checked when the deadline fires, so it gives up between one and two [`STALL`]s

@@ -33,7 +33,7 @@ impl Connecting {
 		let request = web_transport_proto::ConnectRequest::read(&mut recv)
 			.await
 			.map_err(super::Error::connect)?;
-		let request = ConnectRequest::from_proto(request);
+		let request = ConnectRequest::from_proto(request).map_err(super::Error::connect)?;
 		tracing::debug!(request = ?Request(&request), "received CONNECT request");
 
 		// The request was successfully decoded, so we can send a response.

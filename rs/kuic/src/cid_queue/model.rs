@@ -2,7 +2,7 @@
 //! The sequence domain spans a wrap and a jump bigger than the entire ring.
 
 use super::*;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -112,9 +112,9 @@ fn wraps_without_reviving_retired_ids() {
 		ring: CidQueue::new(cid(0)),
 		known: BTreeSet::from([0]),
 	};
-	kla::checker(init.clone()).check().unwrap();
+	klaw::checker(init.clone()).check().unwrap();
 	assert!(
-		kla::checker(init)
+		klaw::checker(init)
 			.find(|s, _| s.ring.active_seq() > CidQueue::LEN as u64 && s.known.len() == CidQueue::LEN)
 			.unwrap()
 			.is_some()

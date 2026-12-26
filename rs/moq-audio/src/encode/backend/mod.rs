@@ -11,8 +11,8 @@
 //! that does not emit the codec, and refuses when none opens. Which backend
 //! encodes a codec stays the library's choice. The platform tier is AudioToolbox
 //! on macOS and iOS and Media Foundation's AAC encoder on Windows. The software
-//! tier is libopus for Opus and a passthrough for PCM. AAC has no software
-//! encoder, so it is only as available as the platform's.
+//! tier is libopus for Opus, a passthrough for PCM, and oxideav-aac for AAC on hosts
+//! with no platform encoder.
 
 use super::Encoded;
 use super::encoder::{Backend as Choice, Codec, Config};
@@ -23,6 +23,8 @@ mod audiotoolbox;
 mod libopus;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+mod oxideav_aac;
 mod pcm;
 
 #[cfg(test)]
@@ -97,6 +99,12 @@ const PLATFORM: &[Candidate] = &[
 ];
 
 const SOFTWARE: &[Candidate] = &[
+	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+	Candidate {
+		name: oxideav_aac::NAME,
+		codecs: &[Codec::Aac],
+		open: oxideav_aac::OxideavAac::open,
+	},
 	Candidate {
 		name: libopus::NAME,
 		codecs: &[Codec::Opus],
@@ -294,24 +302,25 @@ mod tests {
 		);
 	}
 
-	/// Where no platform AAC encoder is compiled in, `Auto` refuses at
-	/// construction and says there is nothing to fall back to.
+	/// AAC encodes in software where no platform encoder is compiled in.
 	#[test]
 	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
-	fn aac_without_a_platform_encoder_is_refused() {
-		let err = open(&aac(Choice::Auto)).err().expect("no AAC encoder on this host");
-		let message = err.to_string();
-		assert!(message.contains("aac") && message.contains("none"), "{message}");
+	fn aac_uses_software_without_a_platform_encoder() {
+		assert_eq!(open(&aac(Choice::Auto)).unwrap().name(), "oxideav-aac");
 	}
 
-	/// The stub stands in for the platform tier only, so `Software` still refuses
-	/// AAC with it installed.
+	/// The stub stands in for the platform tier only, so `Software` never opens it.
 	#[test]
 	fn stub_is_not_software() {
 		let _stub = stub::install();
 		assert_eq!(open(&aac(Choice::Auto)).unwrap().name(), stub::NAME);
 
-		let err = open(&aac(Choice::Software)).err().expect("no software AAC encoder");
-		assert!(err.to_string().contains("no software aac"), "{err}");
+		let software = open(&aac(Choice::Software));
+		if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows")) {
+			let err = software.err().expect("no software AAC encoder");
+			assert!(err.to_string().contains("no software aac"), "{err}");
+		} else {
+			assert_eq!(software.unwrap().name(), "oxideav-aac");
+		}
 	}
 }

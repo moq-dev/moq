@@ -44,7 +44,7 @@ impl From<Error> for DecodeError {
 	fn from(err: Error) -> Self {
 		match err {
 			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
-			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
+			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation | Error::ControlChar => {
 				DecodeError::InvalidValue
 			}
 			// `kixel_net::path::Error` is `#[non_exhaustive]`; map any new variants explicitly above.
@@ -61,6 +61,12 @@ impl From<Error> for DecodeError {
 /// gone, the limit counts every `/`, which is never fewer than the segments.
 pub(crate) fn wire_depth(path: &Path) -> usize {
 	path.as_str().split_terminator('/').count()
+}
+
+/// `rest` rooted at `base`, or `None` when no path this node can hold is that long or deep:
+/// each may fit alone where the two together do not.
+pub(crate) fn reroot(base: &Path, rest: &Path) -> Option<Path> {
+	(base.join(rest).ok()).filter(|path| wire_depth(path) <= Path::MAX_PARTS)
 }
 
 impl From<Error> for crate::Error {
@@ -99,9 +105,6 @@ impl<V> Encode<V> for Prefixes {
 	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
 		w.varint(self.len() as u64)?;
 		for prefix in self {
-			if prefix.as_str().len() > Path::MAX_BYTES {
-				return Err(EncodeError::BoundsExceeded);
-			}
 			w.string(prefix.as_str())?;
 		}
 		Ok(())
@@ -115,11 +118,8 @@ impl<'a, V> Decode<'a, V> for Prefixes {
 		// is what bounds how many prefixes actually fit.
 		let mut prefixes = Vec::new();
 		for _ in 0..count {
-			// A wildcard is refused like any other malformed prefix.
+			// A wildcard or an overlong prefix is refused like any other malformed one.
 			let text = r.str()?;
-			if text.len() > Path::MAX_BYTES {
-				return Err(DecodeError::InvalidValue);
-			}
 			let prefix = Prefix::try_from(text).map_err(|_| DecodeError::InvalidValue)?;
 			prefixes.push(prefix);
 		}
@@ -129,91 +129,4 @@ impl<'a, V> Decode<'a, V> for Prefixes {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn test_decode_refuses_empty_segments() {
-		use crate::lite::Version;
-
-		for s in ["/foo", "foo/", "foo//bar"] {
-			let mut buf = Vec::new();
-			Encoder::new(&mut buf, Version::Lite04.into()).string(s).unwrap();
-			assert!(matches!(
-				crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v)),
-				Err(DecodeError::InvalidValue)
-			));
-		}
-	}
-
-	#[test]
-	fn test_wire_max_parts() {
-		use crate::lite::Version;
-
-		let ok = (0..Path::MAX_PARTS)
-			.map(|i| i.to_string())
-			.collect::<Vec<_>>()
-			.join("/");
-		let too_deep = format!("{ok}/extra");
-
-		let mut buf = Vec::new();
-		Path::new(&ok)
-			.unwrap()
-			.encode(&mut Encoder::new(&mut buf, Version::Lite04.into()), Version::Lite04)
-			.unwrap();
-		assert_eq!(Path::new(&too_deep).err(), Some(Error::TooDeep));
-
-		let decoded =
-			crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v))
-				.unwrap();
-		assert_eq!(decoded.as_str(), ok);
-
-		let mut buf = Vec::new();
-		Encoder::new(&mut buf, Version::Lite04.into())
-			.string(too_deep.as_str())
-			.unwrap();
-		assert!(matches!(
-			crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v)),
-			Err(DecodeError::BoundsExceeded)
-		));
-
-		let escaped = (0..Path::MAX_PARTS)
-			.map(|i| format!(r"{i}\/{i}"))
-			.collect::<Vec<_>>()
-			.join("/");
-		let escaped = Path::new(&escaped).unwrap();
-		assert_eq!(escaped.parts().count(), Path::MAX_PARTS);
-		assert!(matches!(
-			escaped.encode_bytes(Version::Lite07),
-			Err(EncodeError::BoundsExceeded)
-		));
-	}
-
-	#[test]
-	fn test_wire_max_len() {
-		use crate::lite::Version;
-
-		let longest = "a".repeat(Path::MAX_BYTES);
-		let longer = format!("{longest}b");
-
-		let mut buf = Path::new(&longest).unwrap().encode_bytes(Version::Lite04).unwrap();
-		let decoded = crate::coding::decode_buf(&mut buf, Version::Lite04, |r, v| Path::decode(r, v)).unwrap();
-		assert_eq!(decoded.as_str(), longest);
-
-		let tracks = crate::lite::Tracks {
-			broadcast: Path::new(&longest).unwrap(),
-			identity: None,
-			node: None,
-		};
-		let buf = tracks.encode_bytes(Version::Lite07).unwrap();
-		let (decoded, _) = crate::lite::Tracks::decode_slice(&buf, Version::Lite07).unwrap();
-		assert_eq!(decoded.broadcast.as_str(), longest);
-
-		let mut buf = Vec::new();
-		Encoder::new(&mut buf, Version::Lite04.into()).string(&longer).unwrap();
-		assert!(matches!(
-			crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v)),
-			Err(DecodeError::BoundsExceeded)
-		));
-	}
-}
+mod tests;

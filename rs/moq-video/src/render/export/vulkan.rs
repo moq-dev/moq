@@ -690,7 +690,7 @@ mod tests {
 	async fn export_round_trips() {
 		let (device, queue) = gpu().await.expect("a GPU adapter");
 		let size = Size::new(64, 32);
-		let mut exporter = Exporter::open(&device, &queue, size, Route::Gpu).unwrap();
+		let mut exporter = Exporter::open(&device, &queue, size, Route::Gpu, crate::Color::BT601).unwrap();
 		let identity = exporter.input().expect("a Vulkan exporter names its device");
 
 		let mut held = Vec::new();

@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept } from "./connection/accept.ts";
 import { connect } from "./connection/connect.ts";
 import { ConnectTimeout } from "./error.ts";
@@ -11,6 +11,8 @@ import { ALPN_03, ALPN_04, Version } from "./lite/version.ts";
 import { createMockTransportPair, frameJson, frameText } from "./mock.ts";
 import { Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
+
+const manual = useManualClock();
 
 test("group read handles independently replay buffered and future frames", async () => {
 	const group = new GroupProducer(0n);
@@ -67,8 +69,7 @@ for (const [version, alpn] of [
 	[Version.DRAFT_04, ALPN_04],
 ] as const) {
 	test(`${alpn} two-Connection peers receive PROBE without waiting for nonexistent SETUP`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const pair = createMockTransportPair(alpn, { stats: { estimatedSendRate: 8_000_000, smoothedRtt: 12 } });
 		const props = { url: new URL("https://example.com"), version };
 		const client = new LiteConnection({ ...props, quic: pair.client });
@@ -83,14 +84,12 @@ for (const [version, alpn] of [
 			dispose();
 			client.abort();
 			server.abort();
-			installed.close();
 		}
 	});
 }
 
 test("accept applies its default handshake deadline and releases a silent transport", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair("moqt-18");
 	let outcome: unknown;
 	const pending = accept({ transport: pair.server, url: new URL("https://example.com") }).then(
@@ -111,7 +110,6 @@ test("accept applies its default handshake deadline and releases a silent transp
 		pair.client.close();
 		pair.server.close();
 		await pending;
-		installed.close();
 	}
 });
 
@@ -152,8 +150,7 @@ test("malformed SETUP closes the accepted transport", async () => {
 });
 
 test("zero accept timeout waits for caller cancellation and preserves its reason", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair("moqt-18");
 	const controller = new AbortController();
 	const reason = new Error("caller cancelled SETUP");
@@ -182,7 +179,6 @@ test("zero accept timeout waits for caller cancellation and preserves its reason
 		pair.client.close();
 		pair.server.close();
 		await pending;
-		installed.close();
 	}
 });
 
@@ -203,8 +199,7 @@ test("pre-aborted accept options never take ownership of the transport", async (
 });
 
 test.each([ALPN_04, "moqt-18"])("accepted %s sessions outlive their handshake timeout and signal", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(alpn);
 	const controller = new AbortController();
 	const closing = spyOn(pair.server, "close");
@@ -222,6 +217,5 @@ test.each([ALPN_04, "moqt-18"])("accepted %s sessions outlive their handshake ti
 		closing.mockRestore();
 		client.abort();
 		server.abort();
-		installed.close();
 	}
 });

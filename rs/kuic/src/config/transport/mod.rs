@@ -60,7 +60,7 @@ pub struct Config {
 	/// Flow-control windows, stream counts, and the PING interval
 	///
 	/// Each `None` takes its default: 100 streams of each direction, a 1.25 MB window per
-	/// stream, a 4 MiB connection window, 10 MB of unacknowledged outgoing data, and a PING
+	/// stream, a 4 MiB connection window, 10 MB of outgoing data held until acknowledged, and a PING
 	/// interval derived from the effective idle timeout.
 	///
 	/// Worst-case memory use is directly proportional to `max_streams * stream_receive_window`,
@@ -74,6 +74,9 @@ pub struct Config {
 	/// millisecond and fit a QUIC varint in milliseconds, since the wire's zero means none. Defaults to 30 seconds, as
 	/// RFC 9308 section 3.2 recommends.
 	///
+	/// An established connection's closing period lasts no longer than this either, or than
+	/// [`handshake_timeout`](Self::handshake_timeout) with no idle timeout.
+	///
 	/// **WARNING**: If a peer or its network path malfunctions or acts maliciously, an infinite
 	/// idle timeout can result in permanently hung futures!
 	pub idle_timeout: Option<Duration>,
@@ -85,7 +88,8 @@ pub struct Config {
 	/// after a single probe. It applies whether the idle timeout is shorter, longer, or disabled,
 	/// and whatever idle timeout the peer advertises. Defaults to 30 seconds, the default idle
 	/// timeout: under heavy loss a client backs its probes off past 10 seconds, and a half-open
-	/// handshake costs no more than an idle connection.
+	/// handshake costs no more than an idle connection. No probe timeout extends it, and a
+	/// connection closed before its handshake completes is forgotten within it too.
 	pub handshake_timeout: Duration,
 
 	/// Whether to implement fair queuing for send streams having the same priority, on by default
@@ -291,12 +295,18 @@ impl Config {
 		varint(self.limits.stream_receive_window, STREAM_RWND.into())
 	}
 
+	/// The receive window each bidirectional stream starts with
+	pub(crate) fn initial_bidi_window(&self) -> VarInt {
+		let window = self.stream_receive_window();
+		varint(self.limits.initial_bidi_window, window.into_inner()).min(window)
+	}
+
 	/// The receive window across every stream
 	pub(crate) fn receive_window(&self) -> VarInt {
 		varint(self.limits.receive_window, RECEIVE_WINDOW)
 	}
 
-	/// The unacknowledged outgoing data to buffer across every stream
+	/// The outgoing data to hold until acknowledged, across every stream
 	pub(crate) fn send_window(&self) -> u64 {
 		self.limits
 			.send_window

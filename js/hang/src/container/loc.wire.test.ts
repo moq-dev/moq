@@ -111,6 +111,19 @@ test("decode reads the draft-03 timestamp property", () => {
 	expect(decode(buildFrame(props, new Uint8Array([0x01]))).timestamp).toBe(4242);
 });
 
+test("decode rejects a repeated timestamp or timescale", () => {
+	const read = (...ids: number[]) => {
+		const props = ids.flatMap((id, i) => [Varint.encode(id - (ids[i - 1] ?? 0)), Varint.encode(1000)]);
+		return decode(buildFrame(concat(...props), new Uint8Array([0xaa])));
+	};
+	expect(() => read(PROP_TIMESCALE, PROP_TIMESCALE, PROP_TIMESTAMP)).toThrow(/repeated timescale/);
+	expect(() => read(PROP_TIMESTAMP, PROP_TIMESTAMP)).toThrow(/repeated timestamp/);
+	expect(() => read(PROP_TIMESTAMP_DRAFT03, PROP_TIMESTAMP_DRAFT03)).toThrow(/repeated timestamp/);
+	expect(() => read(PROP_TIMESTAMP_DRAFT03, PROP_TIMESTAMP)).toThrow(/repeated timestamp/);
+	// A repeated property we don't read is still skipped.
+	expect(read(0x02, 0x02, PROP_TIMESTAMP).timestamp).toBe(1000);
+});
+
 test("decode throws when the timestamp property is missing", () => {
 	const props = concat(Varint.encode(PROP_TIMESCALE), Varint.encode(1000));
 	expect(() => decode(buildFrame(props, new Uint8Array([0xff])))).toThrow(/timestamp/);

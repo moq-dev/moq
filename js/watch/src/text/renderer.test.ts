@@ -1,6 +1,8 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import type * as Catalog from "@moq/hang/catalog";
+import { u53 } from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
 import { Sync } from "../sync.ts";
@@ -295,7 +297,13 @@ describe("sanitizeCue", () => {
 
 describe("Renderer", () => {
 	test("holds the selected rendition's catalog delay in the shared clock while it can render", async () => {
-		const config = new Signal<Catalog.TextConfig | undefined>({ format: "vtt", delay: 300 } as Catalog.TextConfig);
+		onTestFinished(new Manual().install().close);
+		const config = new Signal<Catalog.TextConfig | undefined>({
+			format: "vtt",
+			role: "caption",
+			container: { kind: "loc" },
+			delay: u53(300),
+		});
 		const source = {
 			in: { broadcast: new Signal(undefined) },
 			out: { config, track: new Signal(undefined) },
@@ -321,8 +329,18 @@ describe("Renderer", () => {
 			container.set({} as HTMLElement);
 			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
 			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
-			config.set({ format: "ttml", delay: 500 } as Catalog.TextConfig);
-			await waitFor(sync.out.delay, (value) => value.isZero());
+			// Nor does a rendition it cannot render, for its format or its container.
+			const loc = { kind: "loc" } as const;
+			const events = { kind: "unknown", raw: { kind: "eventtimeline" } } as const;
+			for (const [format, container] of [
+				["ttml", loc],
+				["vtt", events],
+			] as const) {
+				config.set({ format, role: "caption", container, delay: u53(500) });
+				await waitFor(sync.out.delay, (value) => value.isZero());
+				config.set({ format: "vtt", role: "caption", container: loc, delay: u53(300) });
+				await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
+			}
 			config.set(undefined);
 			await waitFor(sync.out.delay, (value) => value.isZero());
 			expect(sync.out.delay.peek()).toEqual(Duration.ZERO);

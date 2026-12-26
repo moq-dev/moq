@@ -232,20 +232,26 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
 /// Write one single-frame group per `interval`, carrying the sequence and Unix production time.
 async fn produce(track: track::Producer, interval: Duration) -> anyhow::Result<()> {
+	// Missed ticks catch up, so the stream returns to its cadence after a stall.
 	let mut ticker = kio::clock::interval(interval);
-	ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
-	let mut previous: Option<u64> = None;
+	// Groups are stamped on the cadence rather than the clock, so each one's end, where the next
+	// starts, is known when it is written.
+	let base = millis();
+	let at = |group: u64| base + (interval.as_nanos() * u128::from(group) / 1_000_000) as u64;
+	let mut start = base;
 	for sequence in 0u64.. {
 		ticker.tick().await;
-		// Group starts strictly increase, so one in the same millisecond starts a millisecond later.
-		let start = previous.map_or(millis(), |previous| millis().max(previous + 1));
-		previous = Some(start);
-		let start = moq_net::Timestamp::from_millis(start)?;
 		let mut payload = [0; 16];
 		payload[..8].copy_from_slice(&sequence.to_be_bytes());
 		payload[8..].copy_from_slice(&millis_wall().to_be_bytes());
-		let group = track.append_group(Frame::new(start, Bytes::copy_from_slice(&payload)))?;
-		group.finish()?;
+		let group = track.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(start)?,
+			Bytes::copy_from_slice(&payload),
+		))?;
+		// Starts strictly increase, so an interval under a millisecond still moves on by one.
+		let end = at(sequence + 1).max(start + 1);
+		group.finish_at(end)?;
+		start = end;
 	}
 	Ok(())
 }

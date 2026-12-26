@@ -3,7 +3,7 @@
 In GitHub Actions, `just check` and `just ci` pass the dispatcher’s JS-impacting paths to
 `just js check-changed|test-changed`. In the dev shell they run `quest.toml`'s `js-check`,
 `js-test`, and `js-doc` tasks instead: `quest test` selects packages the same way, skips each
-one whose inputs match a pass recorded on this host, and hands the rest to
+one whose inputs match a recorded pass, and hands the rest to
 `workspace.py check|test --units NAME...`. The selector reads the root Bun workspace
 list and each package manifest, then selects changed packages and their
 transitive dependents across runtime, development, peer and optional dependencies.
@@ -21,11 +21,13 @@ An input outside every current workspace selects all packages, including shared
 inputs such as `js/justfile`, `test/tsconfig.json`, `drafts/`, Rust's shared JSON
 vectors, and the root manifest and lockfile. So does `js/common/`: it is the
 `@moq/common` workspace, but every package runs its build scripts by path.
-Biome is not part of this selection: the dispatcher's `biome` module runs
-`just biome` over the whole repository on any script, `tsconfig`, manifest,
-lockfile, or `biome.jsonc` change, since its type-aware rules read across files,
-and over just the changed files for data (JSON, CSS, HTML, YAML). Biome's full HTML support
-counts Vue template reads as uses; its HTML formatter stays opt-in.
+Biome is a separate selection: the dispatcher's `biome` module runs on changed
+files locally and runs `just biome` over the whole repository in strict CI for
+scripts, `tsconfig`, manifests, lockfiles, and `biome.jsonc`, since its type-aware
+rules read across files. Data files (JSON, CSS, HTML, YAML) run on the changed
+files. The shrinking lists it holds, `js/common/*.allow`, select neither a package
+nor the whole-repository run. Biome's full HTML support counts Vue template reads
+as uses; its HTML formatter stays opt-in.
 Unrelated paths are filtered by the dispatcher first.
 `just js check`, `just js test` and `just js build` explicitly select all packages.
 
@@ -47,25 +49,26 @@ package once it and its workspace dependencies have built, resolving each publis
 declarations its build emitted, as a consumer installs them. A failed build leaves its dependents
 unreported.
 
-Local checks reuse successful work in `node_modules/.cache/`. The merge gate
-(`GITHUB_ACTIONS`) runs every check afresh.
+Scoped checks reuse content-addressed API and site entries in `node_modules/.cache/` on persistent
+runners. The full gate uses a full SPA build, while scoped checks render the server-only MPA build.
 Packaging reuses its import scan and publint result for identical files and tools
 (`moq-package`). `js/common/api.ts` reuses a package's API reports while every file its
 last render loaded is unchanged, keyed under `node_modules/.cache/moq-api/`. Those are its
 dependencies' built declarations rather than their sources, so an internal edit re-renders no
 dependent's report. The `moq-doc`
 site build is skipped while its pages, drafts, Python reference, shared configuration, and
-the documented packages are unchanged since its last local pass (`node_modules/.cache/moq-doc-site`).
+the documented packages are unchanged since its last local pass (`node_modules/.cache/moq-doc-site-mpa`
+or `moq-doc-site-full`, keyed separately by build mode).
 A documented package built in the same run counts by the declaration text reachable
 from its published entrypoints, including TSDoc. An internal export alone can skip the site.
 A rebuild reuses unchanged TypeDoc models and Sphinx HTML under `node_modules/.cache/moq-models`
 and `node_modules/.cache/moq-sphinx`. The changed packages convert on one shared parse and skip
 TypeDoc's TypeScript 6 compiler diagnostics; each selected package's `check` script type-checks the
-same sources with `bun check` (TypeScript 7), and the merge gate still runs TypeDoc's diagnostics.
-A local check renders the site on the server alone (`vitepress build --mpa`): every page, with its
-dead-link, sidebar-link and TypeDoc warning checks, but without the client bundle, search index and
-`llms.txt`, into `node_modules/.cache/moq-doc-check` rather than the previewable `doc/.vitepress/dist`.
-The merge gate builds the whole site after the packages. Run `python3 bench/js-loop.py` to time
+same sources with `bun check` (TypeScript 7), which is the diagnostics path in every environment.
+Scoped checks render the site on the server alone (`vitepress build --mpa`): every page, with its
+dead-link, sidebar-link and TypeDoc warning checks, but without the client bundle and
+search index, into `node_modules/.cache/moq-doc-check` rather than the previewable `doc/.vitepress/dist`.
+`--all`, `just gate`, or `MOQ_DOC_FULL_BUILD=1` builds the whole site after the packages. Run `python3 bench/js-loop.py` to time
 implementation, internal declaration and public TSDoc edits, and a clean build.
 
 The root devShell supplies Chromium and exports its Playwright version. Checks

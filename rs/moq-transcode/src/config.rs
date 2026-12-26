@@ -10,12 +10,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::Ladder;
 
 /// An audio target offered for each language and label in the source catalog.
-/// AAC requires a platform encoder on macOS or Windows. Linux supports Opus and uncompressed
-/// PCM. Linux AAC support awaits the clean-room `kodecs-aac` encoder.
+/// AAC uses the platform encoder on macOS and Windows, and a pure-Rust one elsewhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AudioRung {
-	/// Output codec. AAC requires a platform encoder.
+	/// Output codec.
 	pub codec: moq_audio::encode::Codec,
 	/// Target bits per second, or the encoder's default.
 	pub bitrate: Option<moq_net::bandwidth::Rate>,
@@ -40,6 +39,9 @@ impl AudioRung {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
+	/// Offer JPEG previews from the shared video decode on demand. Off by default.
+	pub thumbnail: bool,
+
 	/// Candidate output renditions, lowest first. Never upscale. Rungs must
 	/// undercut the known source bitrate, and at equal size need a known bitrate
 	/// to undercut, except when converting fields to progressive video. A codec
@@ -100,8 +102,8 @@ pub struct Config {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Decoder {
-	/// The decoder implementation. The default prefers hardware and falls back to OpenH264 when
-	/// enabled (H.264 only; H.265 sources need a hardware decoder).
+	/// The decoder implementation. The default prefers hardware and falls back to
+	/// software (H.264 only; H.265 sources need a hardware decoder).
 	pub backend: moq_video::decode::Backend,
 
 	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
@@ -114,7 +116,8 @@ pub struct Decoder {
 #[non_exhaustive]
 pub struct Encoder {
 	/// The encoder implementation. The default prefers hardware (NVENC on Linux, VideoToolbox on
-	/// macOS, Media Foundation on Windows) and falls back to OpenH264 when enabled.
+	/// macOS, Media Foundation on Windows) and falls back to software for H.264 when a software
+	/// encoder feature (`openh264` or `kodecs-h264-encode`) is enabled.
 	pub backend: moq_video::encode::Backend,
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).
@@ -218,8 +221,8 @@ impl Sessions {
 
 /// Run `open`, which opens a codec, holding `session`, and hand both back.
 ///
-/// A codec keeps opening on its own thread after its open future drops, so under a budget the
-/// open runs as a task holding the session: a caller that leaves lets it finish, and the codec
+/// Dropping an encoder's open future blocks until its codec thread exits, so under a budget the
+/// open runs as a task holding the session: a caller that leaves returns at once, and the codec
 /// it opened closes, joining its thread, before the session returns to the budget.
 pub(crate) async fn opening<T: Send + 'static>(
 	session: Option<OwnedSemaphorePermit>,
@@ -244,8 +247,8 @@ async fn acquire(semaphore: Arc<Semaphore>) -> OwnedSemaphorePermit {
 mod tests {
 	use super::*;
 
-	/// A caller that leaves while a codec opens returns its session only once the open ends,
-	/// as the codec's own thread keeps opening after the future drops.
+	/// A caller that leaves while a codec opens neither waits for it nor returns its session
+	/// before the open ends.
 	#[tokio::test]
 	async fn an_abandoned_open_holds_its_session_until_it_ends() {
 		let sessions = Sessions::new(NonZeroUsize::MIN);

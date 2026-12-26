@@ -1,6 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import {
 	type Credential,
 	Duplicate,
@@ -11,6 +10,7 @@ import {
 	type Requests,
 	Unsupported,
 } from "./auth.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { establish } from "./connection/connect.ts";
 import { accept as acceptSession, connect as connectSession, type Session } from "./connection/index.ts";
 import type { Opened } from "./connection/session.ts";
@@ -21,13 +21,15 @@ import * as Ietf from "./ietf/index.ts";
 import { AuthMessage as LiteAuthMessage, LiteAuthWire } from "./lite/auth.ts";
 import * as Lite from "./lite/index.ts";
 import * as LiteMessage from "./lite/message.ts";
-import { createMockTransportPair, type MockTransport, manual, settlesWithin, waitFor } from "./mock.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin, waitFor } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream, Writer } from "./stream.ts";
 import { abandoned } from "./util/demand.ts";
 import { withTimeout } from "./util/timeout.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 /** Wait for a token's first answer, returning it as `add` returned it. */
 async function answered<T extends Credential>(token: T): Promise<T> {
@@ -56,7 +58,7 @@ function grant(publish: string[], subscribe: string[]): Grant {
 }
 
 /** Arm one wait at a time before triggering the peer, even for the same warning on a retry. */
-function nextLog(method: "warn" | "debug") {
+function nextLog(method: "error" | "warn" | "debug") {
 	const spy = spyOn(console, method).mockImplementation(() => {});
 	return {
 		next(prefix: string) {
@@ -66,6 +68,15 @@ function nextLog(method: "warn" | "debug") {
 			});
 			return event.promise;
 		},
+		[Symbol.dispose]: () => spy.mockRestore(),
+	};
+}
+
+/** Capture every broadcast reported as published outside our grant. */
+function refusals() {
+	const spy = spyOn(console, "error").mockImplementation(() => {});
+	return {
+		lines: () => spy.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("outside our grant")),
 		[Symbol.dispose]: () => spy.mockRestore(),
 	};
 }
@@ -141,8 +152,7 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 	});
 
 	test("a shared handle presents a token whose stream is lost again on the same session", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const warned = spyOn(console, "warn").mockImplementation(() => {});
 		// The server's side of each AUTH stream carrying our token, in arrival order.
 		const Wire = LiteAuthWire;
@@ -176,13 +186,11 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			warned.mockRestore();
 			client.abort();
 			server.abort();
-			installed.close();
 		}
 	});
 
 	test("a token whose peer resets only its sending half ends that stream before presenting again", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const warned = spyOn(console, "warn").mockImplementation(() => {});
 		const Wire = LiteAuthWire;
 		const original = Wire.prototype.accept;
@@ -224,7 +232,6 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			warned.mockRestore();
 			client.abort();
 			server.abort();
-			installed.close();
 		}
 	});
 
@@ -299,7 +306,9 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		}
 	});
 
-	test("an out-of-scope broadcast closes the session and names the path", async () => {
+	test("an out-of-scope broadcast is withheld and names the path", async () => {
+		using clock = manual();
+		using logged = nextLog("error");
 		const origin = new OriginProducer();
 		const { client, server, transport } = await connect({ publish: origin, protocol });
 		const requests = server.auth.requests();
@@ -313,16 +322,65 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		})();
 
 		await waitFor(client.auth.grant, (g) => g !== undefined);
+		const announced = server.wireRoutes();
+		const error = logged.next("publishing outside our grant: broadcast=foo/bar");
 		origin.route(Path.from("baz/ok"), { hidden: true }).announce();
 		origin.route(Path.from("foo/bar"), { hidden: true }).announce();
 
-		const info = await transport.closed;
-		expect(info.closeCode).toBe(SessionCode.Unauthorized);
-		expect(info.reason).toBe("unauthorized: foo/bar");
+		const first = await nextRoute(announced);
+		expect(first?.prefix).toBe(Path.from("baz/ok"));
+		expect(first?.kind).toBe("start");
+		await error;
+		expect(await settlesWithin(transport.closed, clock, Duration.millis(10))).toBe(false);
+		announced.close();
+		client.abort();
 		server.abort();
 	});
 
-	test("a broadcast withdrawn while its token waits is not refused", async () => {
+	test("a withheld broadcast reaches the peer once a later token widens the grant", async () => {
+		using clock = manual();
+		using logged = refusals();
+		const origin = new OriginProducer();
+		const { client, server, transport } = await connect({ publish: origin, protocol });
+		const issued = answer(server.auth.requests(), (token) => grant([token ? "foo" : "baz"], []));
+		try {
+			await waitFor(client.auth.grant, (g) => g !== undefined);
+			const announced = server.wireRoutes();
+			const withheld = origin.route(Path.from("foo/bar"), { hidden: true });
+			withheld.announce();
+			// The covered sibling crosses, and the withheld broadcast announced before it has not.
+			origin.route(Path.from("baz/ok"), { hidden: true }).announce();
+			expect(await nextRoute(announced)).toMatchObject({ prefix: Path.from("baz/ok"), kind: "start" });
+			await clock.advance(Duration.secs(1));
+			const once = ["publishing outside our grant: broadcast=foo/bar"];
+			expect(logged.lines()).toEqual(once);
+			// Still withheld, still reported once, however often its route is updated.
+			for (const cost of [1n, 2n]) {
+				withheld.setCost(cost);
+				await clock.advance(Duration.secs(1));
+			}
+			expect(logged.lines()).toEqual(once);
+
+			await answered(client.auth.add("wider"));
+			expect(await nextRoute(announced)).toMatchObject({ prefix: Path.from("foo/bar"), kind: "start" });
+
+			// Shrinking withdraws it like any other broadcast, with nothing more to report.
+			issued[1]?.update(grant(["other"], []));
+			expect(await nextRoute(announced)).toMatchObject({ prefix: Path.from("foo/bar"), kind: "offline" });
+			withheld.setCost(3n);
+			await clock.advance(Duration.secs(1));
+			expect(logged.lines()).toEqual(once);
+			expect(await settlesWithin(transport.closed, clock, Duration.millis(10))).toBe(false);
+			announced.close();
+		} finally {
+			client.abort();
+			server.abort();
+		}
+	});
+
+	test("a withdrawn broadcast is skipped while its token waits", async () => {
+		using clock = manual();
+		using logged = refusals();
 		const origin = new OriginProducer();
 		const { client, server, transport } = await connect({ publish: origin, protocol });
 		const requests = server.auth.requests();
@@ -335,16 +393,18 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			const unanswered = await requests.next();
 			if (!unanswered) throw new Error("missing token");
 			const withdrawn = origin.route(Path.from("foo/bar"));
-			await yieldNow();
+			withdrawn.announce();
+			origin.route(Path.from("still-bad"), { hidden: true }).announce();
+			await clock.advance(Duration.secs(1));
+			expect(logged.lines()).toEqual([]);
 			withdrawn.withdraw();
 			await yieldNow();
 			const issued = unanswered.accept(grant(["other"], []));
 			await adding;
-			// Still enforcing: the next uncovered broadcast is the one named.
-			origin.route(Path.from("still-bad"), { hidden: true }).announce();
-			const info = await transport.closed;
-			expect(info.closeCode).toBe(SessionCode.Unauthorized);
-			expect(info.reason).toBe("unauthorized: still-bad");
+			// The broadcast still published is withheld and logged, without closing the session.
+			await clock.advance(Duration.secs(1));
+			expect(logged.lines()).toEqual(["publishing outside our grant: broadcast=still-bad"]);
+			expect(await settlesWithin(transport.closed, clock, Duration.millis(10))).toBe(false);
 			issued.close();
 		} finally {
 			initial.close();
@@ -584,8 +644,7 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 	});
 
 	test("a request waits for its token and survives union renewal", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const logged = spyOn(console, "debug");
 		const origin = new OriginProducer();
 		const broadcastRoute = origin.route(Path.from("room/x"));
@@ -637,7 +696,6 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			server.abort();
 			await adding.catch(() => void 0);
 			logged.mockRestore();
-			installed.close();
 		}
 	});
 
@@ -839,8 +897,7 @@ test("closing a session settles its unanswered setup token", async () => {
 
 // moq-transport's AUTH_ERROR carries no code that may pass, so only lite retries.
 test("lite-07 presents a transiently refused token again after a backoff", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	using warned = nextLog("warn");
 	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	const requests = server.auth.requests();
@@ -893,15 +950,13 @@ test("lite-07 presents a transiently refused token again after a backoff", async
 	} finally {
 		client.abort();
 		server.abort();
-		installed.close();
 	}
 });
 
 // The peer replied to the first presentation, so it knows AUTH: a reset is a lost stream,
 // presented again after the doubled backoff.
 test("lite-07 presents a shared token again when its retry stream is reset", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	using warned = nextLog("warn");
 	const handle = new Handle();
 	const { client, server } = await connect({
@@ -940,7 +995,6 @@ test("lite-07 presents a shared token again when its retry stream is reset", asy
 		read?.mockRestore();
 		client.abort();
 		server.abort();
-		installed.close();
 	}
 });
 
@@ -1078,8 +1132,7 @@ test("lite-07 ignores a draining session's late refusal once its successor grant
 });
 
 test("lite-07 ignores a draining session's late refusal while its successor retries", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	using warned = nextLog("warn");
 	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
@@ -1136,7 +1189,6 @@ test("lite-07 ignores a draining session's late refusal while its successor retr
 		server.abort();
 		next.client.abort();
 		next.server.abort();
-		installed.close();
 	}
 });
 

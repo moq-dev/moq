@@ -1,8 +1,9 @@
 {
-	"about": "After learning a path, switch again during a backlog. Dropping the open join interval yields 20 ms, a fresh estimator 100 ms.",
+	"about": "After learning a path, switch again during a backlog. Dropping the open join interval yields 40 ms, as does a fresh estimator.",
 	"every": 20,
 	"warm": 201,
-	"joining": 35,
+	"joining": 360,
 	"replacement": 26,
-	"expected": 40
+	"learned": 20,
+	"expected": 60
 }

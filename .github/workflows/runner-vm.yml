@@ -13,12 +13,14 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/just
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - run: just gh runner-vm-ci
+      - uses: ./.github/actions/nix
+      # Ubuntu's AppArmor restricts the user namespaces the image build needs, so a
+      # hosted runner loads a temporary profile first. The NixOS runners need none.
+      - run: just gh ${{ runner.environment == 'self-hosted' && 'runner-vm' || 'runner-vm-ci' }}

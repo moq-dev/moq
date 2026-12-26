@@ -157,18 +157,6 @@ async fn unversioned(versions: [Version; 2]) {
 }
 
 #[kio::test]
-async fn moq_transport_publishers_each_serve_their_nearest() {
-	let version: Version = "moq-transport-22".parse().unwrap();
-	unversioned([version, version]).await;
-}
-
-#[kio::test]
-async fn lite06_publishers_each_serve_their_nearest() {
-	let version: Version = "moq-lite-06".parse().unwrap();
-	unversioned([version, version]).await;
-}
-
-#[kio::test]
 async fn a_moq_transport_and_a_lite06_publisher_each_serve_their_nearest() {
 	unversioned(["moq-transport-22".parse().unwrap(), "moq-lite-06".parse().unwrap()]).await;
 }

@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { Duration, Instant, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
+import { StreamCode, StreamError } from "./error.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
@@ -25,12 +26,7 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-function manual(): Manual {
-	const clock = new Manual();
-	const installed = clock.install();
-	cleanups.push(() => installed.close());
-	return clock;
-}
+const manual = useManualClock();
 
 /** Run `standby` against `copy`, reporting quiet no sooner than `settle`, reading its verdict so far. */
 function judge(
@@ -62,14 +58,19 @@ class Copy {
 		cleanups.push(() => this.broadcast.close());
 	}
 
-	/** Write the next frame of the group starting at `start`. */
-	write(start: bigint): void {
+	/** Open the group starting at `start`, if it is not yet, leaving it only a header. */
+	open(start: bigint): GroupProducer {
 		let group = this.#groups.get(start);
 		if (!group) {
 			group = hooks.createEmpty(this.track, start);
 			this.#groups.set(start, group);
 		}
-		group.writeFrame({ payload: enc.encode(`${start}`), timestamp: Timestamp.unscaled(start) });
+		return group;
+	}
+
+	/** Write the next frame of the group starting at `start`. */
+	write(start: bigint): void {
+		this.open(start).writeFrame({ payload: enc.encode(`${start}`), timestamp: Timestamp.unscaled(start) });
 	}
 
 	finish(start: bigint): void {
@@ -121,6 +122,102 @@ test("a copy keeping up never lags", async () => {
 			alternate.write(start);
 		}
 		expect(await at(Number(tick) * 100 + 50)).toBe("pending");
+	}
+});
+
+test("an older group's frame ends the stall while the newest group is only a header", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(1n);
+	copy.open(1n);
+	copy.open(2n);
+	expect(await at(1_950)).toBe("pending");
+	copy.write(1n);
+	alternate.write(2n);
+	expect(await at(3_949)).toBe("pending");
+	expect(await at(3_950)).toBe("lagged");
+});
+
+test("a frame given up after it was delivered ends the stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(1n);
+	expect(await at(1_950)).toBe("pending");
+	copy.write(1n);
+	copy.open(2n);
+	hooks.dropTrackGroups(copy.track, 1n, 2n, staleHole(0));
+	alternate.write(2n);
+	expect(await at(3_949)).toBe("pending");
+	expect(await at(3_950)).toBe("lagged");
+});
+
+test("a frame delivered before its report ends the carried stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(1_000)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	copy.write(1n);
+	copy.open(2n);
+	expect(await at(1_500)).toBe("pending");
+	alternate.write(1n);
+	alternate.write(2n);
+	expect(await at(3_499)).toBe("pending");
+	expect(await at(3_500)).toBe("lagged");
+});
+
+test("a delivery past an owed group ends the stall carried from a dropped one", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(500)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	alternate.write(1n);
+	alternate.write(2n);
+	copy.open(1n);
+	copy.open(2n);
+	copy.open(3n);
+	expect(await at(1_000)).toBe("pending");
+	copy.write(2n);
+	expect(await at(2_499)).toBe("pending");
+	expect(await at(2_500)).toBe("lagged");
+});
+
+test("a brief gap between a stale drop and the next report keeps the stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(1_000)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	expect(await at(1_040)).toBe("pending");
+	alternate.write(1n);
+	expect(await at(1_999)).toBe("pending");
+	expect(await at(2_000)).toBe("lagged");
+});
+
+test.each(["given up", "ended empty"])("a debt-free budget runs from when the owed group was %s", async (how) => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	if (how === "ended empty") {
+		copy.open(0n);
+		copy.open(1n);
+	}
+	expect(await at(500)).toBe("pending");
+	if (how === "ended empty") copy.finish(0n);
+	else hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	expect(await at(3_000)).toBe("pending");
+	alternate.write(1n);
+	expect(await at(4_999)).toBe("pending");
+	expect(await at(5_000)).toBe("lagged");
+});
+
+test("single-frame groups reported after their header never lag", async () => {
+	const { alternate, copy, at } = fixture(4);
+	for (let group = 0n; group < 250n; group++) {
+		const start = Number(group) * 20;
+		copy.open(group);
+		expect(await at(start + 1)).toBe("pending");
+		alternate.write(group);
+		alternate.finish(group);
+		expect(await at(start + 3)).toBe("pending");
+		copy.write(group);
+		copy.finish(group);
+		expect(await at(start + 20)).toBe("pending");
 	}
 });
 
@@ -211,7 +308,7 @@ function serve(origin: Producer, source: BroadcastProducer, cost: bigint): () =>
 /** Two routes of one identity, the cheaper serving, each with its copy of the track. */
 async function routes(
 	standby: boolean,
-	prefs: track.Subscription = { ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] },
+	prefs: track.Subscription = { ranges: [{ start: { live: { min: null, max: null } } }] },
 ) {
 	const clock = manual();
 	const origin = new Producer({ standby });
@@ -281,7 +378,8 @@ test("a default reader moves after two seconds even as stalled groups go stale",
 	await clock.advance(Duration.millis(959));
 	expect(await read()).toEqual([]);
 	await clock.advance(Duration.millis(1));
-	expect(await read()).toEqual(["2:2"]);
+	// The standby's route holds group 1 whole, both frames.
+	expect(await read()).toEqual(["2:2", "1:1", "1:1"]);
 	pricey.write(3n);
 	expect(await read()).toEqual(["3:3"]);
 });
@@ -346,6 +444,67 @@ test("a moved track stays while its new route delivers, and returns once that ro
 	expect(await read()).toEqual(["6:6"]);
 });
 
+/**
+ * {@link routes} with the track moved off its stalled route onto the standby's, then a cheaper
+ * third route taking over, which answers the first request for the track with `err`.
+ */
+async function beaten(err: Error) {
+	const moved = await routes(true);
+	const { clock, origin, cheap, pricey, read } = moved;
+	cheap.write(0n);
+	pricey.write(0n);
+	await clock.advance(Duration.millis(100));
+	expect(await read()).toEqual(["0:0"]);
+	pricey.write(1n);
+	await clock.advance(Duration.millis(2_100));
+	expect(await read()).toEqual(["1:1"]);
+
+	const better = new BroadcastProducer();
+	cleanups.push(() => better.close());
+	const asked = wireOf(better).requested();
+	cleanups.push(serve(origin, better, 0n));
+	await clock.advance(Duration.ZERO);
+	defined(await asked).reject(err);
+	await clock.advance(Duration.millis(100));
+	// The copy it moved to keeps feeding it.
+	pricey.write(2n);
+	expect(await read()).toEqual(["2:2"]);
+	return { ...moved, better };
+}
+
+// Mirrors the Rust front's `a_refused_takeover_reports_once_its_alternate_refuses`.
+test("a refused takeover reports the refusal once the standby's route it left fails", async () => {
+	const refusal = new StreamError(StreamCode.NotSupported);
+	const { clock, pricey, sub } = await beaten(refusal);
+	expect(sub.closed.peek()).toBeUndefined();
+	hooks.abortTrack(pricey.track, new StreamError(StreamCode.Internal));
+	const ended = sub.recvGroup().then(
+		() => undefined,
+		(err: unknown) => err,
+	);
+	await clock.advance(Duration.secs(20));
+	expect(sub.closed.peek()).toBe(refusal);
+	expect(await ended).toBe(refusal);
+});
+
+// Mirrors the Rust front's `a_takeover_serving_on_retry_keeps_a_standby`.
+test("a takeover that lost the track once, then serves it, still yields to a standby", async () => {
+	const { clock, origin, better, pricey, read } = await beaten(new StreamError(StreamCode.Unroutable));
+	const track = defined(better.createTrack("video", { maxAge: null }));
+	// The table moves with the same route winning: it is asked again, and serves.
+	cleanups.push(serve(origin, new BroadcastProducer(), 50n));
+	await clock.advance(Duration.millis(100));
+	hooks.createEmpty(track, 3n).writeFrame({ payload: enc.encode("better"), timestamp: Timestamp.unscaled(3n) });
+	expect(await read()).toEqual(["3:better"]);
+
+	// It stalls while the standby's route delivers, which takes the track again once the standby
+	// gives up on the first stalled route.
+	pricey.write(3n);
+	pricey.write(4n);
+	await clock.advance(Duration.secs(20));
+	expect(await read()).toEqual(["4:4"]);
+});
+
 test("a stalled route still yields to its standby once the publisher's epoch moves", async () => {
 	const { clock, origin, cheap, pricey, read, routes: closers } = await routes(true);
 	cheap.write(0n);
@@ -377,3 +536,55 @@ test("a stalled route still yields to its standby once the publisher's epoch mov
 	await clock.advance(Duration.millis(2_100));
 	expect(await read()).toEqual(["2:2"]);
 });
+
+// A standby asks a claim filed at nested exact paths through one filing; the claim's other filing
+// shares its server, so a route coming and going there leaves the standby's request standing.
+test.each(["", "room"])(
+	"a standby's request through an exact claim on %p outlives a route coming and going at its other filing",
+	async (at) => {
+		const clock = manual();
+		const origin = new Producer({ standby: true });
+		cleanups.push(() => origin.close());
+		const nested = Path.from("room/a/b");
+		const primary = new Copy();
+		const handle = wireOf(origin).receive(nested, WireRoute.normalize({ identity: IDENTITY, cost: 1n }));
+		cleanups.push(() => handle.close());
+		void (async () => {
+			for await (const request of handle.requested()) request.serve(primary.broadcast.consume());
+		})();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), nested])
+			.claim(Path.from(at), { identity: { id: IDENTITY, epoch: 0n }, cost: 5n });
+		cleanups.push(() => claim.close());
+		const asked: { unwanted: boolean }[] = [];
+		void (async () => {
+			// Held unanswered, so the request stays pending on the claim.
+			for await (const request of claim.requested()) {
+				const seen = { unwanted: false };
+				asked.push(seen);
+				void request.unwanted().then(() => {
+					seen.unwanted = true;
+				});
+			}
+		})();
+		const request = origin.consume().request(nested);
+		cleanups.push(() => request.close());
+		await clock.advance(Duration.ZERO);
+		const sub = defined(request.active.peek())
+			.track("video")
+			.subscribe({ ranges: [{ start: { live: { min: null, max: null } } }] });
+		cleanups.push(() => sub.close());
+		await clock.advance(Duration.millis(10));
+		expect({ at, asked: asked.length }).toEqual({ at, asked: 1 });
+
+		// Another identity's route at the claim's filing at `room` comes and goes.
+		const other = wireOf(origin).receive(
+			Path.from("room"),
+			WireRoute.normalize({ identity: Identity.random(), cost: 9n }),
+		);
+		await clock.advance(Duration.millis(10));
+		other.close();
+		await clock.advance(Duration.millis(10));
+		expect({ at, asked: asked.length, unwanted: asked[0]?.unwanted }).toEqual({ at, asked: 1, unwanted: false });
+	},
+);

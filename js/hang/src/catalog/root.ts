@@ -62,7 +62,11 @@ const BaseSchema = z.looseObject({
 	sync: z.optional(TimelineSchema),
 	/** The broadcast's stats track. */
 	stats: z.optional(StatsSchema),
-	/** Where viewers may publish feedback to the broadcast. */
+	/**
+	 * Where viewers may publish feedback to the broadcast.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+	 */
 	echo: z.optional(EchoSchema),
 	/** The caption and subtitle renditions. */
 	text: z.optional(TextSchema),
@@ -291,13 +295,67 @@ const MAX_RENDITIONS = 256;
 /** The most includes a catalog may list, since a reader may open a catalog for each. */
 const MAX_INCLUDES = 256;
 
+/** A catalog's JSON is over the most bytes any reader accepts. */
+export class TooLarge extends Error {
+	/** The most bytes a catalog may take. */
+	readonly limit: number;
+
+	constructor(limit: number) {
+		super(`catalog JSON exceeds ${limit} bytes`);
+		this.name = "TooLarge";
+		this.limit = limit;
+	}
+}
+
+/**
+ * A catalog lists more video, audio, text, and thumbnail renditions than any reader accepts.
+ *
+ * Includes are counted separately ({@link TooManyIncludes}), since each names a catalog of its own.
+ */
+export class TooManyRenditions extends Error {
+	/** The most renditions a catalog may list. */
+	readonly limit: number;
+
+	constructor(limit: number) {
+		super(`catalog lists more than ${limit} renditions`);
+		this.name = "TooManyRenditions";
+		this.limit = limit;
+	}
+}
+
+/** A catalog lists more includes than any reader accepts. */
+export class TooManyIncludes extends Error {
+	/** The most includes a catalog may list. */
+	readonly limit: number;
+
+	constructor(limit: number) {
+		super(`catalog lists more than ${limit} includes`);
+		this.name = "TooManyIncludes";
+		this.limit = limit;
+	}
+}
+
+/**
+ * How `Json.Snapshot.Consumer` reads a catalog track: one snapshot per group, refused before it is
+ * parsed when over the size limit.
+ *
+ * @internal
+ */
+export const SNAPSHOT = {
+	schema: RootSchema,
+	priority: PRIORITY.catalog,
+	snapshotOnly: true,
+	check: (frame: Uint8Array) => {
+		if (frame.byteLength > MAX_BYTES) throw new TooLarge(MAX_BYTES);
+	},
+} as const;
+
 /** Refuse more than 256 renditions or 256 includes, conflicting rendition IDs, or conflicting MPEG-TS track metadata. */
 export function checkRenditions(root: Root): Root {
 	const sections = [root.video, root.audio, root.text, root.thumbnail];
 	const count = sections.reduce((sum, section) => sum + Object.keys(section?.renditions ?? {}).length, 0);
-	if (count > MAX_RENDITIONS) throw new Error(`catalog lists more than ${MAX_RENDITIONS} renditions`);
-	if (Object.keys(root.include ?? {}).length > MAX_INCLUDES)
-		throw new Error(`catalog lists more than ${MAX_INCLUDES} includes`);
+	if (count > MAX_RENDITIONS) throw new TooManyRenditions(MAX_RENDITIONS);
+	if (Object.keys(root.include ?? {}).length > MAX_INCLUDES) throw new TooManyIncludes(MAX_INCLUDES);
 	const audio = root.audio?.renditions ?? {};
 	const duplicate = Object.keys(root.video?.renditions ?? {}).find((id) => Object.hasOwn(audio, id));
 	if (duplicate !== undefined) throw new DuplicateRendition(duplicate);
@@ -314,9 +372,11 @@ export function checkRenditions(root: Root): Root {
  * Takes the parsed catalog, never this function's own output: an unknown container or projection
  * is written as its original object, which no longer reads as the parsed wrapper.
  *
- * Throws over 256 renditions, 256 includes, or 1 MiB of JSON, {@link DuplicateRendition} for
- * conflicting IDs, an error for invalid MPEG-TS metadata, or a schema error for malformed entries,
- * including invalid frame rates.
+ * Publish each result as its own group: a reader takes one snapshot per group, so a
+ * `Json.Snapshot.Producer` serving a catalog needs `deltas: false`.
+ *
+ * Throws {@link TooManyRenditions} over 256 renditions, {@link TooManyIncludes} over 256 includes, {@link TooLarge} over 1 MiB of JSON,
+ * {@link DuplicateRendition} for conflicting IDs, an error for invalid MPEG-TS metadata, or a schema error for malformed entries, including invalid frame rates.
  */
 export function encode(root: Root): Root {
 	checkRenditions(root);
@@ -351,8 +411,7 @@ export function encode(root: Root): Root {
 	// Check what the reader sees after recomputing versions. Returning the parsed copy
 	// would wrap unknown kinds again and strip extension fields.
 	RootSchema.parse(value);
-	if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_BYTES)
-		throw new Error(`catalog JSON exceeds ${MAX_BYTES} bytes`);
+	if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_BYTES) throw new TooLarge(MAX_BYTES);
 	return value;
 }
 
@@ -406,20 +465,20 @@ export type WatchConfig = {
  *
  * Without a `delay`, it reads only the newest catalog, for a caller that applies each on arrival. A
  * caller that holds updates passes its playout delay and reads, in order, every update it may still
- * need: one stays deliverable until it falls `delay` behind the live edge.
+ * need: it starts at the updates within `delay` of the live edge, and reads every one that lands from
+ * then on.
  *
- * Throws {@link UnsupportedVersion}, {@link DuplicateRendition}, or {@link EscapingBroadcast} on an
- * update that fails validation. Invalid MPEG-TS metadata and over 256 renditions or includes also
- * throw. `broadcast` references are checked against the handle's `path` and
+ * Throws {@link UnsupportedVersion}, {@link TooLarge}, {@link TooManyRenditions}, {@link TooManyIncludes},
+ * {@link DuplicateRendition}, or
+ * {@link EscapingBroadcast} on an update that fails validation. Invalid MPEG-TS metadata also throws. `broadcast` references are checked against the handle's `path` and
  * yielded unresolved.
  */
 export async function* watch(broadcast: Moq.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Moq.Timed<Root>> {
 	const delay = config?.delay ?? Duration.ZERO;
 	const holds = !delay.isZero();
 	const consumer = new Json.Snapshot.Consumer<Root>({
+		...SNAPSHOT,
 		track: broadcast.track(TRACK),
-		schema: RootSchema,
-		priority: PRIORITY.catalog,
 		delay,
 	});
 	try {

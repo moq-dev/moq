@@ -48,6 +48,8 @@ const PYRAMID_DELAY: u64 = 2;
 const AUDIO_GROUP: u64 = 28;
 
 const DELAY: Duration = Duration::from_millis(500);
+/// How long the clock inferred from [`Live::reorder`]'s SPS holds a frame: four frame periods.
+const VIDEO_HOLD: Duration = Duration::from_micros(4 * VIDEO_US);
 /// 34 packets in every 25 ms slot: room for the first slot's keyframe and tables, which have no
 /// earlier slot to spread into, and a whole number of packets per slot, so that only
 /// [`two_legs_pad_the_same_slots_at_a_fractional_rate`] depends on how a slot's share of a
@@ -90,6 +92,8 @@ struct Live {
 	reorder: bool,
 	/// Payload bytes in each non-key video frame.
 	delta_size: usize,
+	/// How far each leg's export holds the media.
+	delay: Duration,
 	/// Added to every timestamp written, in µs: changing it steps the timeline with no marker.
 	offset: i64,
 	start: Instant,
@@ -175,6 +179,7 @@ impl Live {
 			audio_lag,
 			reorder: false,
 			delta_size: 400,
+			delay: DELAY,
 			offset: 0,
 			start: kio::clock::now(),
 			tick: 0,
@@ -199,19 +204,11 @@ impl Live {
 		(self.sent(video).saturating_add(v), self.sent(audio).saturating_add(a))
 	}
 
-	/// Declare that video decodes up to `jitter` before it is presented, as a deep B-pyramid's
-	/// catalog would, so a receiver holds that much of it for its DTS.
-	fn declare_video_jitter(&mut self, jitter: Duration) {
-		let mut catalog = self.catalog.modify(None).unwrap();
-		for config in catalog.video.renditions.values_mut() {
-			config.jitter = Some(jitter);
-		}
-	}
-
 	/// Send video as a B-pyramid in decode order, each frame [`PYRAMID_DELAY`] frames after its
-	/// tick, under an SPS that declares the depth, and declare that depth in the catalog, so each
-	/// group decodes on its own.
-	fn reorder(&mut self) {
+	/// tick, under an SPS that declares the depth at 25 fps. With `declared`, the catalog declares
+	/// that depth too, so each group decodes on its own. Without, the clock inferred from the SPS
+	/// holds each frame until one four frames past it is read.
+	fn reorder(&mut self, declared: bool) {
 		use crate::codec::h264::fixtures::{PPS as PYRAMID_PPS, SPS_PYRAMID};
 
 		let description =
@@ -220,7 +217,7 @@ impl Live {
 		let mut catalog = self.catalog.modify(None).unwrap();
 		for config in catalog.video.renditions.values_mut() {
 			config.description = Some(description.clone());
-			config.reorder = Some(2);
+			config.reorder = declared.then_some(2);
 		}
 		self.reorder = true;
 	}
@@ -238,7 +235,7 @@ impl Live {
 
 	/// A receiver joining now.
 	async fn join(&self, every: Duration) -> Leg {
-		let export = super::export_test::open_export(self.source.clone(), DELAY)
+		let export = super::export_test::open_export(self.source.clone(), self.delay)
 			.await
 			.unwrap()
 			.with_mux_rate(self.rate)
@@ -926,7 +923,7 @@ async fn an_unmarked_step_keeps_the_export_rendering() {
 		for lag in [0, LAGS[0], LAGS[1]] {
 			let mut live = Live::new(1.0, lag).await;
 			if declared {
-				live.reorder();
+				live.reorder(true);
 			}
 			let mut leg = live.join(Duration::ZERO).await;
 			live.run(8 * GOP + GOP / 2, &mut [&mut leg], |_| false);
@@ -964,7 +961,7 @@ async fn an_unmarked_step_while_acquiring_keeps_the_export_rendering() {
 			// Far enough into the timeline that the step stays on it.
 			live.offset = 10_000_000;
 			if declared {
-				live.reorder();
+				live.reorder(true);
 			}
 			let mut leg = live.join(Duration::ZERO).await;
 			live.run(4, &mut [&mut leg], |_| false);
@@ -1068,17 +1065,12 @@ async fn the_pcr_keeps_leaving_during_a_media_hole() {
 /// schedule had stopped, as in the field.
 #[tokio::test(start_paused = true)]
 async fn frames_held_through_a_silence_drop_as_late() {
-	let jitter = Duration::from_millis(300);
-	// The frames presented within the jitter of the last one read before the silence.
-	let held = jitter.as_micros() as u64 / VIDEO_US + 1;
+	// The frames presented within the pyramid's four frames of the last one read before the silence.
+	let held = 5;
 	for declared in [false, true] {
 		for lag in [0, LAGS[0], LAGS[1]] {
 			let mut live = Live::new(1.0, lag).await;
-			if declared {
-				live.reorder();
-			} else {
-				live.declare_video_jitter(jitter);
-			}
+			live.reorder(declared);
 			let mut leg = live.join(Duration::ZERO).await;
 			let tail = if declared { 2 } else { 5 };
 			live.run(8 * GOP + tail, &mut [&mut leg], |_| false);
@@ -1119,11 +1111,7 @@ async fn a_cut_judges_held_video_when_the_loss_is_observed() {
 			// A PCR slot of audio skew puts held video at the schedule's next slot.
 			let mut live = Live::new(1.0, 25_000).await;
 			live.delta_size = 1_000;
-			if declared {
-				live.reorder();
-			} else {
-				live.declare_video_jitter(Duration::from_millis(400));
-			}
+			live.reorder(declared);
 			let mut leg = live.join(Duration::ZERO).await;
 			// The declared clock holds only the group's first depth frames.
 			let tail = if declared { 2 } else { 8 };
@@ -1159,11 +1147,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 	for declared in [false, true] {
 		for restart in [false, true] {
 			let mut live = Live::new(1.0, 25_000).await;
-			if declared {
-				live.reorder();
-			} else {
-				live.declare_video_jitter(Duration::from_millis(400));
-			}
+			live.reorder(declared);
 			let mut leg = live.join(Duration::ZERO).await;
 			let tail = if declared { 2 } else { 8 };
 			live.run(8 * GOP + tail, &mut [&mut leg], |_| false);
@@ -1200,11 +1184,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 async fn a_clean_group_end_settles_held_video_before_a_silence() {
 	for declared in [false, true] {
 		let mut live = Live::new(1.0, 25_000).await;
-		if declared {
-			live.reorder();
-		} else {
-			live.declare_video_jitter(Duration::from_millis(400));
-		}
+		live.reorder(declared);
 		let mut leg = live.join(Duration::ZERO).await;
 		let tail = if declared { 2 } else { 8 };
 		live.run(8 * GOP + tail, &mut [&mut leg], |_| false);
@@ -1222,7 +1202,8 @@ async fn a_clean_group_end_settles_held_video_before_a_silence() {
 async fn video_held_for_most_of_the_delay_drops_nothing() {
 	for lag in [0, LAGS[0], LAGS[1]] {
 		let mut live = Live::new(1.0, lag).await;
-		live.declare_video_jitter(DELAY * 4 / 5);
+		live.reorder(false);
+		live.delay = VIDEO_HOLD * 5 / 4;
 		let mut leg = live.join(Duration::ZERO).await;
 		live.run(20 * GOP, &mut [&mut leg], |_| false);
 		assert_eq!(leg.export.dropped(), 0, "lag {lag}: frames dropped on a clean source");
@@ -1237,11 +1218,7 @@ async fn the_video_held_at_the_end_goes_out() {
 	for declared in [false, true] {
 		for lag in [0, LAGS[0], LAGS[1]] {
 			let mut live = Live::new(1.0, lag).await;
-			if declared {
-				live.reorder();
-			} else {
-				live.declare_video_jitter(Duration::from_millis(300));
-			}
+			live.reorder(declared);
 			let mut leg = live.join(Duration::ZERO).await;
 			let last = 8 * GOP + if declared { 2 } else { 5 };
 			live.run(last, &mut [&mut leg], |_| false);
@@ -1417,6 +1394,43 @@ async fn a_blocked_sink_skips_overdue_slots_during_a_hole() {
 		assert!(
 			quiet_after - quiet_before >= Duration::from_secs(3),
 			"{rate} b/s: {quiet_before:?} to {quiet_after:?}"
+		);
+	}
+}
+
+/// Reads late by less than the budget during a source outage catch up on the nulls they owe, so
+/// every PCR through the recovery stays on its byte position (`PCR_accuracy_error`, 500 ns),
+/// which a skip breaks even where it is flagged.
+#[tokio::test(start_paused = true)]
+async fn late_reads_during_an_outage_keep_the_pcr_on_its_bytes() {
+	let mut live = Live::new(1.0, 0).await;
+	let mut leg = live.join(Duration::ZERO).await;
+	live.run(8 * GOP, &mut [&mut leg], |_| false);
+	let from = kio::clock::now();
+	live.fall_silent(3 * DELAY, &mut [&mut leg]);
+	for late in [2 * PCR_INTERVAL, 4 * PCR_INTERVAL, BUDGET - PCR_INTERVAL] {
+		leg.busy = Some(kio::clock::now().saturating_add(late));
+		live.fall_silent(2 * DELAY, &mut [&mut leg]);
+	}
+	let resume = kio::clock::now();
+	live.run(live.tick + 3 * GOP, &mut [&mut leg], |_| false);
+	assert!(
+		leg.units()
+			.iter()
+			.any(|unit| unit.sent > resume && unit.pid == VIDEO_PID),
+		"video resumed"
+	);
+
+	assert_eq!(flagged(&leg, from), 0);
+	let ts: Vec<u8> = leg.out.iter().flat_map(|(_, frame)| frame.payload.to_vec()).collect();
+	let pcrs = super::export_test::pcr_positions(&ts);
+	let (first, base) = pcrs[0];
+	for &(index, pcr) in &pcrs {
+		let at = (index - first) as u128 * 188 * 8 * 27_000_000 / u128::from(MUX_RATE);
+		let off = u128::from(pcr - base).abs_diff(at);
+		assert!(
+			off <= 13,
+			"the PCR at packet {index} is {off} ticks off its byte position"
 		);
 	}
 }
@@ -1712,7 +1726,7 @@ async fn declared_legs_author_the_same_dts() {
 	let stall = |tick: u64| (2 * GOP + 8..3 * GOP).contains(&tick);
 	for join in [JOIN, 4 * GOP + 2] {
 		let mut live = Live::new(1.0, 0).await;
-		live.reorder();
+		live.reorder(true);
 		let mut a = live.join(Duration::ZERO).await;
 		live.run(join, &mut [&mut a], stall);
 		let mut b = live.join(Duration::from_millis(100)).await;

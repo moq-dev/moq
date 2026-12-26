@@ -2,6 +2,7 @@ package moq
 
 import (
 	"errors"
+	"slices"
 
 	ffi "moq.dev/moq-ffi/moq"
 )
@@ -93,8 +94,10 @@ var (
 // (Cancelled or Closed) rather than an actual failure. It's the value to check
 // when a stream ends because its consumer was cancelled or the session closed.
 func IsShutdown(err error) bool {
-	native, ok := nativeError(err)
-	return ok && ffi.MoqErrorIsShutdown(native)
+	if native, ok := nativeError(err); ok {
+		return ffi.MoqErrorIsShutdown(native)
+	}
+	return isSentinel(err, ErrCancelled, ErrClosed)
 }
 
 // IsAuth reports whether err is an authentication/authorization failure
@@ -102,8 +105,10 @@ func IsShutdown(err error) bool {
 // Expired session close, or a track revocation). Retrying without new
 // credentials won't help, so surface these rather than reconnect.
 func IsAuth(err error) bool {
-	native, ok := nativeError(err)
-	return ok && ffi.MoqErrorIsAuth(native)
+	if native, ok := nativeError(err); ok {
+		return ffi.MoqErrorIsAuth(native)
+	}
+	return isSentinel(err, ErrUnauthorized, ErrForbidden, ErrExpired)
 }
 
 // Retry is what to do after a request failed, as RetryOf answers it.
@@ -122,14 +127,48 @@ const (
 )
 
 // RetryOf reports what to do after a request failed with err, or false if err
-// did not come from moq. It judges the request, not the session: a session
+// is not a moq error. It judges the request, not the session: a session
 // closed with any code answers RetrySame, so check IsAuth before reconnecting.
 func RetryOf(err error) (Retry, bool) {
-	native, ok := nativeError(err)
-	if !ok {
+	if native, ok := nativeError(err); ok {
+		return ffi.MoqErrorRetry(native), true
+	}
+	switch {
+	case isSentinel(err, retrySameSentinels...):
+		return RetrySame, true
+	case isSentinel(err, retryNeverSentinels...):
+		return RetryNever, true
+	default:
 		return 0, false
 	}
-	return ffi.MoqErrorRetry(native), true
+}
+
+// retrySameSentinels and retryNeverSentinels split every exported sentinel by the answer
+// moq-ffi gives its native error. ErrProtocol carries no code to judge, so it is never retried.
+var (
+	retrySameSentinels = []error{
+		ErrTransport, ErrConnect, ErrBusy, ErrClosed, ErrDropped, ErrCancelled,
+	}
+	retryNeverSentinels = []error{
+		ErrProtocol, ErrInternal, ErrMedia, ErrMux, ErrJSONTrack, ErrAudio, ErrVideo, ErrURL,
+		ErrTimeOverflow, ErrLogLevel, ErrTask, ErrJSON, ErrBind, ErrAlreadyResponded, ErrCodec,
+		ErrUnauthorized, ErrForbidden, ErrExpired, ErrNotFound, ErrUnsupported,
+		ErrUnsupportedConfig, ErrAlreadyCommitted, ErrInvalidIdentity, ErrInvalidPrefix,
+		ErrUnresolvableBroadcast, ErrUnsupportedCatalog, ErrLog, ErrConfig, ErrOutOfRange,
+	}
+)
+
+// isSentinel reports whether err is or wraps one of the bare sentinels, which hold no native
+// error for moq-ffi to classify.
+func isSentinel(err error, sentinels ...error) bool {
+	// errors.Is panics unwrapping a nil *ffi.MoqError.
+	var native *ffi.MoqError
+	if errors.As(err, &native) {
+		return false
+	}
+	return slices.ContainsFunc(sentinels, func(sentinel error) bool {
+		return errors.Is(err, sentinel)
+	})
 }
 
 // nativeError finds the error moq-ffi returned in err's chain, for moq-ffi to classify.

@@ -450,6 +450,7 @@ test("a hole is waited for the max delay, as an arrived group plays up to it", a
 	try {
 		// A stalled group 500 ms behind the newest content is still within the max delay.
 		const stalled = write(0n, 0, false);
+		await flush();
 		write(1n, 500);
 		await flush();
 		await clock.advance(Duration.millis(500));

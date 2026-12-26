@@ -9,9 +9,9 @@
 // the case's expected items.
 import { expect, test } from "bun:test";
 import { Duration, Elapsed, timeout } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
@@ -24,6 +24,8 @@ import { everyRange, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Finished, Item, Producer, Requests, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const TIMEOUT = Duration.millis(10_000);
 // Long enough for every reader to park on whatever it still waits for, past a relay's arrival
@@ -53,7 +55,9 @@ type Step =
 	// Keep a `Requests` handle that lets every fill go unanswered.
 	| "ignore"
 	// Wait out the pool's idle window and the sweep trailing it, so the cache keeps only the live edge.
-	| "expire";
+	| "expire"
+	// Have a reader ask for `[start, end)` alone and learn that it is not found.
+	| { ask: [number, number] };
 
 type Case = {
 	name: string;
@@ -91,16 +95,32 @@ class Publisher {
 	writer?: Requests;
 	handlers: Requests[] = [];
 
-	#expire: () => Promise<void>;
+	#clock: ReturnType<typeof manual>;
+	#expiry: Duration;
 
-	constructor(producer: Producer, expire: () => Promise<void>) {
+	constructor(producer: Producer, clock: ReturnType<typeof manual>, expiry: Duration) {
 		this.producer = producer;
-		this.#expire = expire;
+		this.#clock = clock;
+		this.#expiry = expiry;
+	}
+
+	async #ask(start: number, end: number): Promise<void> {
+		const range = { start: BigInt(start), end: BigInt(end - 1) };
+		const reader = defined(this.producer)
+			.subscribe(everyRange(withMax({ ranges: [range], delay: { max: HOUR } }), { order: "ascending" }))
+			.ordered();
+		try {
+			const item = await this.#clock.drive(timeout(TIMEOUT, reader.nextItem()));
+			expect(item ? describe(item) : "end").toBe(`gap ${start}..${end} not found`);
+		} finally {
+			reader.close();
+		}
 	}
 
 	async run(steps: Step[]): Promise<void> {
 		for (const step of steps) {
-			if (step === "expire") await this.#expire();
+			if (step === "expire") await this.#clock.advance(this.#expiry.mul(2).add(Duration.millis(2_000)));
+			else if (typeof step === "object" && "ask" in step) await this.#ask(...step.ask);
 			else if (typeof step === "object" && "create" in step) {
 				this.writer ??= (this.producer ?? defined(this.finished)).requests();
 				this.writer.createGroup(frame(step.create)).finish();
@@ -214,15 +234,14 @@ function relay(serve: () => BroadcastConsumer, cleanup: (() => void)[]): OriginP
 
 // The ordered reads before and after `after`, and the arrival reader's groups.
 async function read(c: Case, links: number, warm: boolean): Promise<[string[], string[], string[]]> {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const cleanup: (() => void)[] = [];
 	const origin = new OriginProducer();
 	const route = origin.route(path);
 	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
 	hooks.poolTrack(producer, new cache.Pool({ expiry: c.expiry ?? cache.DEFAULT_EXPIRY }));
 	const expiry = c.expiry ?? cache.DEFAULT_EXPIRY;
-	const source = new Publisher(producer, () => clock.advance(expiry.mul(2).add(Duration.millis(2_000))));
+	const source = new Publisher(producer, clock, expiry);
 	try {
 		await source.run(c.before);
 
@@ -300,27 +319,35 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 		for (const close of cleanup.reverse()) close();
 		route.broadcast.close();
 		origin.close();
-		installed.close();
 	}
 }
 
-async function check(c: Case): Promise<void> {
-	const wrong: string[] = [];
-	const wantArrived = (c.join?.arrived ?? c.ordered)
-		.filter((item) => item.startsWith("group") || item === "end")
-		.sort();
-	for (const links of [0, 1, 2]) {
-		for (const warm of [false, true]) {
-			const [early, ordered, arrived] = await read(c, links, warm);
-			const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
-			if (!same(early, c.early) || !same(ordered, c.ordered) || !same(arrived, wantArrived)) {
-				wrong.push(
-					`${links} links, warm ${warm}: early ${JSON.stringify(early)}, ordered ${JSON.stringify(ordered)}, arrived ${JSON.stringify(arrived)}`,
-				);
-			}
-		}
-	}
-	expect(wrong, `${c.name}: want early ${JSON.stringify(c.early)}, ordered ${JSON.stringify(c.ordered)}`).toEqual([]);
+async function check(c: Case, links: number, warm: boolean): Promise<void> {
+	const arrived = (c.join?.arrived ?? c.ordered).filter((item) => item.startsWith("group") || item === "end").sort();
+	expect(await read(c, links, warm)).toEqual([c.early, c.ordered, arrived]);
+}
+
+function fillDrops(drops: number, joined: boolean): Case {
+	const starts = Array.from({ length: drops }, (_, n) => 3 * (n + 1));
+	const gaps = joined
+		? [`gap 3..${3 * drops + 1} not found`]
+		: starts.map((start) => `gap ${start}..${start + 1} not found`);
+	// The append takes the live edge from the created group, which is idle long enough to expire.
+	const early = [...gaps, "gap 1000..1001 not found", "group 2000"];
+	return {
+		name: `${drops} separate fill drops`,
+		expiry: Duration.millis(60_000),
+		before: [
+			{ create: 1000 },
+			"drop",
+			...starts.map((start): Step => ({ ask: [start, start + 1] })),
+			"expire",
+			{ append: 2000 },
+		],
+		after: ["finish"],
+		early,
+		ordered: [...early, "end"],
+	};
 }
 
 const cases: Case[] = [
@@ -386,6 +413,12 @@ const cases: Case[] = [
 		early: ["gap 2..4 not found", "group 6"],
 		ordered: ["gap 2..4 not found", "group 6", "end"],
 	},
+	// Separate fill drops the pool forgot stay not found once an append passes them, while the keys
+	// between them, which no reader asked for, are skipped. A track keeps 64 such drops: one more
+	// joins them all into a single span, whose keys are all not found.
+	fillDrops(2, false),
+	fillDrops(64, false),
+	fillDrops(65, true),
 	// A fill handler dropping every key is what a reader learns of each missed key.
 	{
 		name: "dropping handler",
@@ -600,10 +633,15 @@ const cases: Case[] = [
 	},
 ];
 
+// A test per path, so the longest case stays far below Bun's timeout on a busy host.
 for (const c of cases) {
-	test(`publisher accounting: ${c.name}`, async () => {
-		await check(c);
-	});
+	for (const links of [0, 1, 2]) {
+		for (const warm of [false, true]) {
+			test(`publisher accounting: ${c.name} (${links} links, ${warm ? "warm" : "cold"})`, async () => {
+				await check(c, links, warm);
+			});
+		}
+	}
 }
 
 // A track that finished and closed before the pool expired its only group: a late read through any
@@ -690,41 +728,26 @@ test.each([0, 1, 2])("publisher accounting: forgotten gap stays not found after 
 
 // A long-lived publisher whose newest group was created rather than appended, dropping one
 // scattered fill miss per reader and letting the pool expire each drop: the forgotten drops stay in
-// its one dropped span, so its settled state does not grow with the misses.
+// its bounded fill-drop records, so its settled state does not grow with the misses.
 test("publisher accounting: scattered fill drops a pool forgets keep bounded state", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const origin = new OriginProducer();
 	const route = origin.route(path);
 	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
 	const expiry = Duration.millis(1_000);
 	hooks.poolTrack(producer, new cache.Pool({ expiry }));
-	const source = new Publisher(producer, () => clock.advance(expiry.mul(2).add(Duration.millis(2_000))));
+	const source = new Publisher(producer, clock, expiry);
 	try {
 		await source.run([{ create: 100_000 }, "drop"]);
-		for (let n = 0; n < 50; n++) {
-			const key = BigInt(n * 2);
-			const reader = producer
-				.subscribe(
-					everyRange(withMax({ ranges: [{ start: key, end: key }], delay: { max: HOUR } }), {
-						order: "ascending",
-					}),
-				)
-				.ordered();
-			try {
-				const item = await clock.drive(timeout(TIMEOUT, reader.nextItem()));
-				expect(item ? describe(item) : "end").toBe(`gap ${key}..${key + 1n} not found`);
-			} finally {
-				reader.close();
-			}
-			await source.run(["expire"]);
+		for (let n = 0; n < 80; n++) {
+			await source.run([{ ask: [2 * n, 2 * n + 1] }, "expire"]);
 		}
 		expect(hooks.producedRuns(producer)).toBeLessThanOrEqual(2);
+		expect(hooks.fillDropRuns(producer)).toBeLessThanOrEqual(64);
 	} finally {
 		source.close();
 		route.broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -732,14 +755,13 @@ test("publisher accounting: scattered fill drops a pool forgets keep bounded sta
 // releases every `Requests` handle and lets the pool expire the drop: no handler is left to create
 // the key, so a fresh bounded read of it still learns it is gone before ending.
 test("publisher accounting: a released fill drop the pool forgot is still not found", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const origin = new OriginProducer();
 	const route = origin.route(path);
 	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
 	const expiry = Duration.millis(1_000);
 	hooks.poolTrack(producer, new cache.Pool({ expiry }));
-	const source = new Publisher(producer, () => clock.advance(expiry.mul(2).add(Duration.millis(2_000))));
+	const source = new Publisher(producer, clock, expiry);
 	const readKey0 = async (): Promise<string[]> => {
 		const reader = producer
 			.subscribe(
@@ -767,6 +789,5 @@ test("publisher accounting: a released fill drop the pool forgot is still not fo
 		source.close();
 		route.broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });

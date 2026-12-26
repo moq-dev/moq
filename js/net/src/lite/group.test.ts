@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import { Encoder } from "../flate/encoder.ts";
 import { Producer } from "../group.ts";
@@ -11,6 +13,14 @@ import * as Varint from "../varint.ts";
 import { frameDecoder, Group, readFrames, type WireFrame } from "./group.ts";
 import { frameHeader } from "./publisher.ts";
 import { hasLengthFirst, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const SCALE = 1000;
 
@@ -400,4 +410,38 @@ test("a lite-07 frame numbered past the safe integer range is refused", async ()
 	);
 	expect(err).toBeInstanceOf(ProtocolViolation);
 	expect(producer.consume().frameCount).toBe(Number.MAX_SAFE_INTEGER);
+});
+
+// Mirrors the Rust `Group::MAX_SIZE` test.
+test("a GROUP header is capped at three of the longest varints", async () => {
+	const decode = (body: Uint8Array) => {
+		const wire = concat([encodeVarint(body.byteLength, Version.DRAFT_07), body]);
+		return Group.decode(new Reader(undefined, wire, Version.DRAFT_07), Version.DRAFT_07);
+	};
+	// Each field spelled as a 9-byte varint, its lead byte all ones.
+	const field = [0xff, 0, 0, 0, 0, 0, 0, 0, 5];
+	const longest = await decode(new Uint8Array([...field, ...field, ...field]));
+	expect([longest.subscribe, longest.key, longest.frameStart]).toEqual([5n, 5n, 5]);
+	// Refused at the length prefix, before the body is read.
+	await expect(decode(new Uint8Array(28))).rejects.toThrow("message too large: 28 bytes (max 27)");
+});
+
+test.each(["none", "deflate"] as const)("a cached %s frame keeps none of its chunk", async (compression) => {
+	const compress = compression === "deflate";
+	const producer = new Producer(0n);
+	hooks.bindGroupCompression(producer, compress);
+	const consumer = producer.consume();
+	const plain = new Uint8Array(8).fill(7);
+	const encoder = new Encoder();
+	const payloads = [0, 1].map(() => (compress ? encoder.frame(plain) : plain));
+	const chunk = concat(
+		payloads.flatMap((payload) => [new Uint8Array([...(compress ? [plain.length] : []), payload.length]), payload]),
+	);
+	await readFrames(streamOf([chunk]), producer, { scale: 0, compress });
+	for (const payload of payloads) {
+		const read = await hooks.readGroupFrame(consumer, compress);
+		expect(read?.frame.payload).toEqual(payload);
+		expect(read?.frame.payload.buffer.byteLength).toBe(payload.length);
+	}
+	consumer.close();
 });

@@ -489,6 +489,47 @@ pub(super) enum IncomingConnectionBehavior {
 	Wait,
 }
 
+/// The destination and source connection IDs of the long header `datagram` starts with
+pub(super) fn cids(datagram: &[u8]) -> (Vec<u8>, Vec<u8>) {
+	let (dst_len, rest) = datagram[5..].split_first().unwrap();
+	let (dst_cid, rest) = rest.split_at(usize::from(*dst_len));
+	let (src_len, rest) = rest.split_first().unwrap();
+	(dst_cid.to_vec(), rest[..usize::from(*src_len)].to_vec())
+}
+
+/// An Initial that `from` sent with packet number `number`, carrying `frames`
+///
+/// Its keys derive from the destination of the client's first Initial, which travels in the clear,
+/// so anyone who observes the handshake can seal one.
+pub(super) fn seal_initial(
+	from: Side,
+	orig_dst_cid: ConnectionId,
+	header: InitialHeader,
+	number: u64,
+	frames: &[u8],
+) -> BytesMut {
+	let version = Version::from_wire(header.version).unwrap();
+	let keys = server_config().crypto.initial_keys(version, orig_dst_cid).unwrap();
+	let (header_key, packet_key) = match from {
+		Side::Server => (keys.header.local, keys.packet.local),
+		Side::Client => (keys.header.remote, keys.packet.remote),
+	};
+	let mut packet = Vec::new();
+	let partial = Header::Initial(header).encode(&mut packet, INITIAL_MTU.into());
+	let header_len = packet.len();
+	packet.extend_from_slice(frames);
+	// PADDING, so that the packet is long enough for header protection sampling
+	packet.resize(packet.len().max(header_len + 16), 0);
+	// Room for the AEAD tag
+	packet.resize(packet.len() + packet_key.tag_len(), 0);
+	partial.finish(
+		&mut packet,
+		header_key.as_ref(),
+		Some((crate::path::Id::ZERO, number, packet_key.as_ref())),
+	);
+	BytesMut::from(&packet[..])
+}
+
 pub(super) fn validate_incoming(incoming: &Incoming) -> IncomingConnectionBehavior {
 	if incoming.remote_address_validated() {
 		IncomingConnectionBehavior::Accept
@@ -1117,7 +1158,7 @@ pub(super) fn client_crypto_with_alpn(protocols: Vec<Vec<u8>>) -> rustls::Client
 	client_crypto_inner(None, Some(protocols))
 }
 
-fn client_crypto_inner(
+pub(super) fn client_crypto_inner(
 	certs: Option<Vec<CertificateDer<'static>>>,
 	alpn: Option<Vec<Vec<u8>>>,
 ) -> rustls::ClientConfig {

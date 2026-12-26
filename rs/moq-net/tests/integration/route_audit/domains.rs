@@ -7,26 +7,27 @@ use crate::support::Kind;
 
 use moq_net::origin;
 
-/// A scoped link at cost 1: the claim crosses, announced again by the receiving relay.
-fn scoped() -> Join {
+/// A scoped link at cost 1, whose acceptor takes the dialer as `link`: the claim crosses,
+/// announced again by the receiving relay.
+fn scoped(link: origin::Link) -> Join {
 	Join {
 		cost: 1,
 		link: origin::Link::Peer,
-		scoped: true,
+		scoped: Some(link),
 	}
 }
 
 /// Three meshes of two relays each, `M0` = `R0`-`R1`, `M1` = `R2`-`R3`, `M2` = `R4`-`R5`,
 /// joined by scoped links `R1`->`R2` and `R3`->`R4`, and in a ring also `R5`->`R0`.
-async fn meshes(ring: bool) -> Mesh {
+async fn meshes(ring: bool, link: origin::Link) -> Mesh {
 	let mut mesh = Mesh::new(6);
 	for i in [0, 2, 4] {
 		mesh.join(i, i + 1, Join::peer(1)).await;
 	}
-	mesh.join(1, 2, scoped()).await;
-	mesh.join(3, 4, scoped()).await;
+	mesh.join(1, 2, scoped(link)).await;
+	mesh.join(3, 4, scoped(link)).await;
 	if ring {
-		mesh.join(5, 0, scoped()).await;
+		mesh.join(5, 0, scoped(link)).await;
 	}
 	mesh
 }
@@ -34,9 +35,10 @@ async fn meshes(ring: bool) -> Mesh {
 /// [`meshes`], with a publisher on `R0`. Every relay shows its claim under its Identity and
 /// reads it, nothing changes once settled (no claim circles the ring of meshes), and no
 /// link carries a group twice. Ended at its source, the claim ends everywhere, never
-/// left to go offline.
-async fn joined_meshes(ring: bool) {
-	let mesh = meshes(ring).await;
+/// left to go offline, and at once: but in a ring of clients, whose chains do not say which
+/// claims are copies of one, a copy may show for a moment until its own end arrives.
+async fn joined_meshes(ring: bool, link: origin::Link) {
+	let mesh = meshes(ring, link).await;
 	let source = Source::new(1, None);
 	let _feed = Feed::start(vec![source.track.clone()], "P");
 	let _push = source.push(&mesh.relays[0], lite07(), 1).await;
@@ -68,7 +70,13 @@ async fn joined_meshes(ring: bool) {
 	for (i, watch) in watched.iter_mut().enumerate() {
 		let seen = watch.seen();
 		let kinds: Vec<_> = seen.iter().map(|seen| seen.kind).collect();
-		assert_eq!(kinds, [Kind::End], "ring {ring}: R{i} ends once: {seen:?}");
+		match ring && link == origin::Link::Local {
+			true => {
+				let ends = kinds.last() == Some(&Kind::End) && !kinds.contains(&Kind::Offline);
+				assert!(ends, "ring {ring}: R{i} ends: {seen:?}");
+			}
+			false => assert_eq!(kinds, [Kind::End], "ring {ring}: R{i} ends once: {seen:?}"),
+		}
 		eprintln!(
 			"measured scoped meshes (ring {ring}), withdrawn at R0, R{i} ended after {:?}",
 			seen[0].at.saturating_duration_since(ended)
@@ -78,20 +86,26 @@ async fn joined_meshes(ring: bool) {
 
 #[kio::test]
 async fn a_chain_of_meshes_carries_a_claim_and_its_end() {
-	joined_meshes(false).await;
+	joined_meshes(false, origin::Link::Peer).await;
+	joined_meshes(false, origin::Link::Local).await;
 }
 
 #[kio::test]
 async fn a_ring_of_meshes_carries_a_claim_and_its_end_without_circling() {
-	joined_meshes(true).await;
+	joined_meshes(true, origin::Link::Peer).await;
+	joined_meshes(true, origin::Link::Local).await;
 }
 
 /// A ring of meshes, a publisher on `R0`, and one scoped link closes: the meshes past it
 /// reach the claim the other way round. Every reader reads on in the broadcast it had.
 #[kio::test]
 async fn a_ring_of_meshes_reaches_round_a_closed_scoped_link() {
-	for (a, b) in [(5, 0), (1, 2)] {
-		let mut mesh = meshes(true).await;
+	let links = [origin::Link::Peer, origin::Link::Local];
+	for ((a, b), link) in [(5, 0), (1, 2)]
+		.into_iter()
+		.flat_map(|cut| links.map(|link| (cut, link)))
+	{
+		let mut mesh = meshes(true, link).await;
 		let source = Source::new(1, None);
 		let _feed = Feed::start(vec![source.track.clone()], "P");
 		let _push = source.push(&mesh.relays[0], lite07(), 1).await;
@@ -128,7 +142,7 @@ async fn an_edge_passes_its_clients_and_its_cores_but_never_core_to_core() {
 			let join = Join {
 				cost: 1,
 				link,
-				scoped: false,
+				scoped: None,
 			};
 			mesh.join(2, core, join).await;
 		}

@@ -68,6 +68,8 @@ const room = new Room({ origin: connection.origin, viewers: connection.viewers, 
 
 `Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
 
+A browser can fail to encode video while the device itself stays live. `local.camera.error` and `local.screen.error` report the failure, and their `retry()` restarts the failed renditions without reopening the device.
+
 If you render your own media, use `Roster` in place of `Room`. It watches announcements without opening players or subscribing to metadata. Observe `participants` for joins and leaves and each participant's `camera` and `screen` signals for path changes. A participant listed before the connection dropped, whose broadcast stays live, is kept across the reconnect on protocol versions that report an initial set. On others it may leave and rejoin.
 
 ```ts

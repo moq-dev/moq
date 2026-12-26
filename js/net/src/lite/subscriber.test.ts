@@ -1,14 +1,13 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, Elapsed, Instant, timeout, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { RouteOptions } from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { GrantView, Tally } from "../auth_tally.ts";
 import { Viewers } from "../bandwidth.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
-import { answered } from "../demand.ts";
 import {
 	error,
 	fromTransport,
@@ -27,13 +26,13 @@ import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
-import { GRACE } from "../ledger.ts";
+import { GRACE, MAX_RUNS } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import { type Producer, Producer as TrackProducer } from "../track.ts";
+import type { Producer } from "../track.ts";
 import { fakeTransport } from "../transport.test-util.ts";
 import { RESERVED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
@@ -50,7 +49,6 @@ import {
 	ownClaim,
 } from "./announce.ts";
 import { closeViolation } from "./error.ts";
-import * as Fit from "./fit.ts";
 import { Group } from "./group.ts";
 import { Probe } from "./probe.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
@@ -68,10 +66,13 @@ import {
 	SubscribeSkip,
 	SubscribeStart,
 	SubscribeUpdate,
+	type WireRange,
 } from "./subscribe.ts";
-import { fittedReasks, joinProbes, Minted, Subscriber, wantedProbes } from "./subscriber.ts";
+import { Minted, oldest, Subscriber } from "./subscriber.ts";
 import { Track, TrackInfo } from "./track.ts";
 import { hasLengthFirst, hasRanges, hasTrackStream, Version, versionName } from "./version.ts";
+
+const manual = useManualClock();
 
 /**
  * The SUBSCRIBE_START answering range `id` at `start`: on lite-07 with `largest`, by default that
@@ -81,99 +82,48 @@ function answer(version: Version, start: bigint | undefined, id = 0n, largest: E
 	return new SubscribeStart({ id, start, largest: hasRanges(version) ? largest : "unknown" });
 }
 
-// A probe answered before its reader began waiting again, under a narrower max than the reader now
-// waits with, is asked afresh even though its fresh probe asks another max: a retune would keep the
-// old answer, which places no reader that began after it. Mirrors the Rust
-// `a_probe_answered_before_a_restate_is_asked_afresh`.
-test("a reasked probe is renewed whatever max its fresh probe asks", () => {
-	const join = (max: number) => ({ start: { live: { min: 1000, max } } });
-	const live = new LiveRanges(Version.DRAFT_07, [join(120), join(120)]);
-	expect(fittedReasks([1n], live, [join(300)])).toEqual(new Set([1n]));
-	// A fresh probe for another join renews nothing.
-	expect(fittedReasks([1n], live, [{ start: { live: { min: 2000, max: 300 } } }])).toEqual(new Set());
-});
+/** A lite-07 live range asking every group within `max` milliseconds, or every group for `null`. */
+const live = (max: number | null): WireRange => ({ start: { live: { latest: max === 0, max } } });
 
-// A live demand range retuned wider before its answer may still be answered under the max it was
-// asked with until then, which places no reader waiting with the wider one, so the join goes out on
-// a probe of its own. Mirrors the Rust `a_join_range_retuned_wider_before_its_answer_is_probed`.
-test("a join range retuned wider before its answer is probed", () => {
-	const join = { min: 1000, end: undefined, budget: 300, since: 0 };
-	const demand = { start: { live: { min: 1000, max: 300 } } };
-	const entry = {
-		live: new LiveRanges(Version.DRAFT_07, [demand]),
-		// Asked at 120 ms, then retuned to the reader's 300 ms, still unanswered.
-		joinBudgets: new Map([[0n, 120]]),
-		joinTicks: new Map(),
-		starts: new Map(),
-		fillIds: new Set(),
-		probeIds: new Set(),
-	} as unknown as Parameters<typeof joinProbes>[0];
-	expect(joinProbes(entry, [join], [demand])).toEqual({ probes: [demand], reasked: [] });
-});
+// The oldest group the upstream says it holds places every live join, so the copy hears it from any
+// answered live range reaching back, whatever its max age, and from none asking the latest group
+// alone, a bounded history, or nothing answered yet. Mirrors the Rust
+// `the_oldest_group_is_what_a_live_range_reaching_back_starts_at`.
+test("the oldest group is what a live range reaching back starts at", () => {
+	const at = (ranges: WireRange[], starts: [bigint, bigint | undefined][]) =>
+		oldest({ live: new LiveRanges(Version.DRAFT_07, ranges), starts: new Map(starts) });
+	expect(at([live(0)], [[0n, 9n]])).toBeUndefined();
+	expect(at([{ start: { time: 3n } }], [[0n, 3n]])).toBeUndefined();
+	expect(at([live(0), live(5000)], [[0n, 9n]])).toBeUndefined();
+	expect(
+		at(
+			[live(0), live(5000)],
+			[
+				[0n, 9n],
+				[1n, 4n],
+			],
+		),
+	).toEqual({ group: 4n, through: undefined });
+	expect(at([live(null)], [[0n, 2n]])).toEqual({ group: 2n, through: undefined });
+	expect(at([{}], [[0n, 0n]])).toEqual({ group: 0n, through: undefined });
+	// An open one says nothing until a group lands.
+	expect(at([live(5000)], [[0n, undefined]])).toBeUndefined();
 
-// A wider probe and a narrower demand range asking one live join, both answered in one burst, each
-// keep their answer: the narrower one processed last places no reader waiting with the wider max,
-// which only the probe's answer does, while `joinProbes` already counts the probe answered and asks no
-// fresh one. The burst is recorded as `#reportStarts` records it, in Range ID order. Mirrors the Rust
-// `a_narrower_answer_in_the_same_burst_keeps_the_wider_probes`.
-test("a narrower answer in the same burst keeps the wider probe's", () => {
-	const asked = (max: number) => ({ start: { live: { min: 0, max } } });
-	const [wide, narrow] = [asked(100), asked(0)];
-	const producer = new TrackProducer("video", { maxAge: null });
-	hooks.receiveTrack(producer);
-	hooks.answersJoins(producer);
-	try {
-		const reader = producer.subscribe({
-			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(100) } } }],
-		});
-		const [{ since }] = hooks.requested(producer).joins();
-		// The widened probe goes first, then the demand range asking the join under 0 ms.
-		const entry = {
-			live: new LiveRanges(Version.DRAFT_07, [wide, narrow]),
-			joinBudgets: new Map<bigint, number>(),
-			joinTicks: new Map<bigint, number>(),
-			starts: new Map([
-				[0n, 10n],
-				[1n, 20n],
-			]),
-			fillIds: new Set(),
-			probeIds: new Set([0n]),
-		};
-		for (const [id, at] of entry.starts) {
-			const budget = id === 0n ? 100 : 0;
-			entry.joinBudgets.set(id, budget);
-			entry.joinTicks.set(id, hooks.answerJoin(producer, id, 0, undefined, at, budget));
-		}
-		const join = { min: 0, end: undefined, budget: 100, since };
-		const probes = joinProbes(entry as unknown as Parameters<typeof joinProbes>[0], [join], [narrow]);
-		// The probe counts as answered, so none is asked afresh.
-		expect(probes.reasked).toEqual([]);
-		// Placed by the probe's answer.
-		expect(hooks.servingResolved(reader).map((range) => range?.start)).toEqual([10n]);
-		reader.close();
-	} finally {
-		producer.close();
-	}
-});
-
-// A flood of time starts the copy's readers wait on leaves room for a live join's probe, so a reader
-// joining live is not held behind history readers, nor they behind joins. Mirrors the Rust
-// `time_probes_leave_room_for_a_join`.
-test("time probes leave room for a join", () => {
-	const asks = Array.from({ length: 10_000 }, (_, n) => BigInt(n));
-	const join = { min: 1000, end: undefined, budget: 300, since: 0 };
-	const entry = {
-		live: new LiveRanges(Version.DRAFT_07, []),
-		joinBudgets: new Map(),
-		joinTicks: new Map(),
-		starts: new Map(),
-		fillIds: new Set(),
-		probeIds: new Set(),
-	} as unknown as Parameters<typeof wantedProbes>[0];
-	const { probes } = wantedProbes(entry, asks, [join], []);
-	const fitted = Fit.fitAfter(Fit.budget(0, 0n, probes.length), [], probes);
-	expect(fitted.length).toBeLessThan(asks.length);
-	expect(fitted).toContainEqual({ start: { live: { min: 1000, max: 300 } } });
+	// A bounded range says so of the readers it covers, beside an open one still unanswered.
+	const bounded: WireRange = { ...live(5000), end: { time: 7n } };
+	expect(at([bounded, live(5000)], [[0n, 4n]])).toEqual({ group: 4n, through: 7n });
+	// Holding nothing through its end, the oldest group is past it.
+	expect(at([bounded, live(5000)], [[0n, undefined]])).toEqual({ group: 8n, through: 7n });
+	// The open one answers every reader.
+	expect(
+		at(
+			[bounded, live(5000)],
+			[
+				[0n, undefined],
+				[1n, 5n],
+			],
+		),
+	).toEqual({ group: 5n, through: undefined });
 });
 
 test("closing the subscriber suppresses probe stream warnings", async () => {
@@ -783,7 +733,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	subscriber.close();
 });
 
-test("a lite-07 grant gaining a prefix too long for a path keeps every reader synced", async () => {
+test("a lite-07 grant gaining a prefix no path can name keeps every reader synced", async () => {
 	const v = Version.DRAFT_07;
 	const subscribe = (...paths: string[]): Grant => ({
 		publish: new Path.Prefixes(),
@@ -798,8 +748,8 @@ test("a lite-07 grant gaining a prefix too long for a path keeps every reader sy
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
 
-	// A prefix no path can name covers nothing the peer could answer.
-	grant.set(subscribe("a", `b${"x".repeat(Path.MAX_BYTES)}`));
+	// Its escaped slashes count against the wire depth, so this covers nothing the peer could answer.
+	grant.set(subscribe("a", `b${"\\/x".repeat(32)}`));
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
 
@@ -1606,8 +1556,7 @@ test.each([
 	["lite-06 subscribe waiting on the TRACK_INFO", Version.DRAFT_06],
 	["lite-07 subscribe waiting on the TRACK_INFO", Version.DRAFT_07],
 ] as const)("a %s abandoned before its answer leaves nothing behind", async (_, version) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -1637,15 +1586,13 @@ test.each([
 	} finally {
 		subscriber.close();
 		warn.mockRestore();
-		installed.close();
 	}
 });
 
 // Waiting for a stream slot is waiting its turn: the SUBSCRIBE goes out once credit returns,
 // however long that takes.
 test("a lite subscribe waiting on a stream slot for the SUBSCRIBE outlasts the deadline", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession([1]);
 	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
@@ -1665,7 +1612,6 @@ test("a lite subscribe waiting on a stream slot for the SUBSCRIBE outlasts the d
 	} finally {
 		subscriber.close();
 		warn.mockRestore();
-		installed.close();
 	}
 });
 
@@ -1760,8 +1706,7 @@ test("a lite subscribe whose readers leave while it waits for a stream gives up 
 // A SUBSCRIBE write blocked on flow control may never let the setup settle, so abandonment
 // lets go of the held TRACK stream without waiting for it.
 test("a lite subscribe abandoned while its SUBSCRIBE write stalls closes its TRACK stream", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession([], [1]);
 	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
@@ -1779,7 +1724,6 @@ test("a lite subscribe abandoned while its SUBSCRIBE write stalls closes its TRA
 	} finally {
 		subscriber.close();
 		warn.mockRestore();
-		installed.close();
 	}
 });
 
@@ -1844,7 +1788,7 @@ test("lite-07: each range carries its own policy, retuned alone", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const live = { start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, priority: 7 } as const;
+	const live = { start: { live: { min: null, max: Duration.ZERO } }, priority: 7 } as const;
 	const history = { start: 0n, end: 9n, priority: -2, order: "ascending" } as const;
 	const track = subscriber
 		.consume(Path.from("room"))
@@ -1918,6 +1862,59 @@ test("a group that beats its track info waits for it", async () => {
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([0]));
 	} finally {
 		track.close();
+		subscriber.close();
+	}
+});
+
+// Group streams for groups 0 to `count`, all handed to subscription `subscribe` at once.
+async function parkGroups(subscriber: Subscriber, subscribe: bigint, count: number) {
+	const streams = await Promise.all(Array.from({ length: count }, () => groupStream(0)));
+	const running = streams.map((stream, key) =>
+		subscriber.runGroup(new Group({ subscribe, key: BigInt(key) }), stream),
+	);
+	return { running: Promise.all(running) };
+}
+
+test("as many groups as may wait for a track info all deliver", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe({ ranges: [{}] });
+	try {
+		const info = await opened(0);
+		await (await opened(1)).writing;
+		const { running } = await parkGroups(subscriber, 0n, MAX_RUNS);
+		await answerTrackInfo(info, version, 1000);
+		const keys = new Set<bigint>();
+		while (keys.size < MAX_RUNS) {
+			const group = await track.recvGroup();
+			if (!group) break;
+			keys.add(group.start);
+			group.close();
+		}
+		expect(keys.size).toBe(MAX_RUNS);
+		await running;
+	} finally {
+		track.close();
+		subscriber.close();
+	}
+});
+
+test("a fetch fails once too many groups wait for its track info", async () => {
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
+	try {
+		const fetched = subscriber.fetchGroup(Path.from("room"), "video", 0n).catch((err: unknown) => err);
+		const info = await opened(0);
+		await info.reading;
+		const { running } = await parkGroups(subscriber, 0n, MAX_RUNS + 1);
+		await running;
+		expect(await fetched).toMatchObject({ message: "too many groups before TRACK_INFO" });
+		await info.aborted;
+	} finally {
 		subscriber.close();
 	}
 });
@@ -2078,8 +2075,6 @@ test.each([
 // delivers accounts for the group. The subscription's end then waits on nothing, not even the grace.
 // Mirrors the Rust `lite07_a_reset_after_the_header_delivers_it_and_names_nothing`.
 test("lite-07: a group reset after its header settles the end without a drop", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2113,7 +2108,6 @@ test("lite-07: a group reset after its header settles the end without a drop", a
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2122,8 +2116,7 @@ test("lite-07: a group reset after its header settles the end without a drop", a
 // grace passed with the stream delivering nothing, the group ends with an error a reader can fetch
 // from, and the subscription ends; a stream still delivering within each grace is waited for.
 test("lite-06: a group stream silent for the grace after the end is ended with an error", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const version = Version.DRAFT_06;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2181,15 +2174,12 @@ test("lite-06: a group stream silent for the grace after the end is ended with a
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
 // Lite-05 specified an inclusive SUBSCRIBE_END, which @moq/net 0.1.3 to 0.1.9 sent, so a recovery there
 // keeps owing its end group, which may still be in flight.
 test("lite-05: a recovery keeps owing its inclusive end group", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_05;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2218,15 +2208,13 @@ test("lite-05: a recovery keeps owing its inclusive end group", async () => {
 		expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
 	} finally {
 		subscriber.close();
-		installed.close();
 	}
 });
 
 // Lite-06: a Group Stream still delivering past the subscription's end, each frame within the grace of
 // the one before, is waited for and finishes whole.
 test("lite-06: a group stream still delivering after the end finishes whole", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const version = Version.DRAFT_06;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2266,7 +2254,6 @@ test("lite-06: a group stream still delivering after the end finishes whole", as
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2377,6 +2364,148 @@ test("a wider reader recovers a code-less reset after the GROUP header", async (
 	}
 });
 
+// The publisher resets group 1 whenever it serves it, each time while the reader is busy with a newer
+// group, so nothing takes the copy before its reset. The reader asks again once and reads on, and a
+// group reset once arrives by its recovery. Mirrors the Rust integration tests in `group_reset.rs`.
+test.each([
+	["plain", 1],
+	["plain", Number.POSITIVE_INFINITY],
+	["routed", 1],
+	["routed", Number.POSITIVE_INFINITY],
+] as const)(
+	"lite-07: a group its publisher keeps resetting is recovered once (%s, %d resets)",
+	async (kind, resets) => {
+		const clock = manual();
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const source = subscriber.consume(Path.from("room"));
+		const front = new Front();
+		front.serve(source);
+		const track = (kind === "routed" ? front.consumer : source).track("video").subscribe({ ranges: [{}] });
+		let served = 0;
+		const serve = async (subscribe: bigint, key: bigint) => {
+			const stream = handStream(version);
+			if (key === 1n && served++ < resets) stream.reset(StreamCode.TimestampMismatch);
+			else {
+				stream.write(await liteFrame(new Uint8Array([Number(key)])));
+				stream.finish();
+			}
+			await subscriber.runGroup(new Group({ subscribe, key }), stream.reader);
+		};
+		const got: bigint[] = [];
+		const read = async () => {
+			const group = await track.recvGroup();
+			if (group) got.push(group.start);
+		};
+		try {
+			await answerTrackInfo(await opened(0), version, 1000);
+			const live = await opened(1);
+			await live.reading;
+			await respond(live, version, [{ start: answer(version, 0n) }]);
+			for (const key of [0n, 1n, 2n]) await serve(0n, key);
+			await read();
+			await read();
+
+			// Rounds in which a repeated recovery would go out and be reset again.
+			let seen = streams.length;
+			const recoveries: FakeStream[] = [];
+			for (let round = 0; round < 10; round++) {
+				const reading = read();
+				await drainReactions();
+				await clock.advance(Duration.millis(100));
+				await drainReactions();
+				await serve(0n, BigInt(3 + round));
+				await reading;
+				for (; seen < streams.length; seen++) {
+					const recovery = streams[seen];
+					recoveries.push(recovery);
+					const sent = new Reader(recovery.outbound, undefined, version);
+					expect(await sent.u53()).toBe(StreamId.Subscribe);
+					const ask = await Subscribe.decode(sent, version);
+					await respond(recovery, version, [{ start: answer(version, 1n) }]);
+					await serve(ask.id, 1n);
+					recovery.inbound.close();
+				}
+			}
+			expect(recoveries).toHaveLength(1);
+			expect(served).toBe(2);
+			expect(got.includes(1n)).toBe(resets === 1);
+		} finally {
+			track.close();
+			front.consumer.close();
+			source.close();
+			subscriber.close();
+		}
+	},
+);
+
+// A Group Stream reset while it waits for its subscription's TRACK_INFO still opens and fails its
+// group once the info lands, so the reader recovers it like any other reset. Mirrors the Rust
+// integration tests in `group_reset.rs`.
+test.each(["ordered", "unordered"] as const)(
+	"lite-07: a group reset before TRACK_INFO is recovered (%s)",
+	async (kind) => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const source = subscriber.consume(Path.from("room"));
+		const track = source.track("video").subscribe({ ranges: [{}] });
+		const ordered = kind === "ordered" ? track.ordered() : undefined;
+		const got: bigint[] = [];
+		const read = async () => {
+			while (got.length < 3) {
+				const group = await (ordered ? ordered.nextGroup() : track.recvGroup());
+				if (!group) return;
+				expect((await group.readFrame())?.payload).toEqual(new Uint8Array([Number(group.start)]));
+				got.push(group.start);
+			}
+		};
+		const serve = async (subscribe: bigint, key: bigint, reset: boolean) => {
+			const stream = handStream(version);
+			if (reset) stream.reset(StreamCode.Internal);
+			else {
+				stream.write(await liteFrame(new Uint8Array([Number(key)])));
+				stream.finish();
+			}
+			return { running: subscriber.runGroup(new Group({ subscribe, key }), stream.reader) };
+		};
+		try {
+			const info = await opened(0);
+			const live = await opened(1);
+			await live.writing;
+			const parked = [await serve(0n, 0n, false), await serve(0n, 1n, true), await serve(0n, 2n, false)];
+			const reading = read();
+			await drainReactions();
+			expect(got).toEqual([]);
+
+			await answerTrackInfo(info, version, 1000);
+			await respond(live, version, [
+				{ start: answer(version, 0n, 0n, { position: { group: 2n, frame: 1 }, ended: true }) },
+			]);
+			await Promise.all(parked.map(({ running }) => running));
+
+			const recovery = await opened(2);
+			const sent = new Reader(recovery.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			const ask = await Subscribe.decode(sent, version);
+			expect(ask.ranges?.[0].start?.absolute).toBe(1n);
+			await respond(recovery, version, [{ start: answer(version, 1n) }]);
+			await (await serve(ask.id, 1n, false)).running;
+			recovery.inbound.close();
+
+			await reading;
+			if (kind === "unordered") got.sort();
+			expect(got).toEqual([0n, 1n, 2n]);
+			expect(streams).toHaveLength(3);
+		} finally {
+			track.close();
+			source.close();
+			subscriber.close();
+		}
+	},
+);
+
 // Lite-07: a fetch's Group Stream reset to make room competes for the same cap. When Firefox drops
 // the reset's code, the drop the publisher names the group in ends it as not found here, before or
 // after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one
@@ -2440,8 +2569,6 @@ test.each([
 	["final", "before"],
 	["final", "after"],
 ] as const)("a drop lets go of a stream whose reset was lost (%s drop %s its header)", async (kind, order) => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2493,7 +2620,6 @@ test.each([
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2501,8 +2627,6 @@ test.each([
 // on the copy its subscription shares. A drop that lands during that wait lets go of the stream,
 // whose reset the browser may lose, so the subscription's end waits out no timer.
 test("a drop during a duplicate wait lets go of a stream whose reset was lost", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2545,7 +2669,6 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2628,8 +2751,7 @@ test("a duplicate wait does not hold the end", async () => {
 // Lite-07: a header that arrives after the grace gave up on its gap is covered by the tail, but
 // no drop accounts for it, so its stream is still delivering and holds the end until it is read.
 test("a stream whose gap the grace gave up on still holds the end", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2668,7 +2790,6 @@ test("a stream whose gap the grace gave up on still holds the end", async () => 
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -4017,9 +4138,10 @@ test("a widened range's SUBSCRIBE_START resolves the feed's start", async () => 
 		// The widened range retires Range ID 0 and takes the next one.
 		expect(update.remove).toEqual([0n]);
 		expect(update.ranges).toHaveLength(1);
-		await respond(request, version, [{ start: answer(version, 1n, 1n) }]);
+		// Nothing the reader names lies under it, which a fill would be asked for at once.
+		await respond(request, version, [{ start: answer(version, 0n, 1n) }]);
 		await drainReactions();
-		expect(hooks.sourceStart(track)).toBe(1n);
+		expect(hooks.sourceStart(track)).toBe(0n);
 	} finally {
 		track.close();
 		broadcast.close();
@@ -4177,38 +4299,46 @@ test("a range added past the feed start keeps it declared", async () => {
 	}
 });
 
-// A live join answered under the max it was first asked with, before the update retuning it wider
-// went out, places no reader waiting with the wider max, so that join goes out on a probe of its
-// own. Mirrors the Rust `a_join_answered_before_its_retune_is_probed`.
-test("a join answered before its retune goes out is probed", async () => {
+// A live range asking the latest group alone is never widened in place: the answer it holds names
+// nothing older, and a 0.22.x publisher pins the range there, so reaching back takes a Range of its
+// own. One already reaching back is retuned, keeping its answer. Mirrors the Rust
+// `a_latest_range_widened_is_asked_afresh`.
+test("a latest range widened is asked afresh", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
-	const asked = (max: Duration) => ({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
-	const track = broadcast.track("video").subscribe(asked(Duration.ZERO));
+	const within = (max: number) => ({ ranges: [{ start: { live: { min: null, max: Duration.millis(max) } } }] });
+	const track = broadcast.track("video").subscribe(within(0));
 	try {
 		await opened(0);
 		await answerTrackInfo(streams[0], version);
 		const request = await opened(1);
 		const sent = new Reader(request.outbound, undefined, version);
 		expect(await sent.u53()).toBe(StreamId.Subscribe);
-		await Subscribe.decode(sent, version);
+		expect((await Subscribe.decode(sent, version)).ranges).toEqual([live(0)]);
 		await request.reading;
-		// The reader waits on its join and widens its max, and the answer to the first max lands
-		// before the retune goes out.
-		const reading = track.recvGroup().catch(() => undefined);
-		track.update(asked(Duration.millis(100)));
-		await respond(request, version, [
-			{ start: answer(version, 20n, 0n, { position: { group: 20n, frame: 1 }, ended: false }) },
-		]);
-		const retune = await SubscribeUpdate.decode(sent, version);
-		expect(retune.retune).toEqual([[0n, { priority: 0, order: "descending", max: 100 }]]);
-		// Without the probe nothing more goes out, and the reader waits on its join for good.
-		const probe = await SubscribeUpdate.decode(sent, version);
-		expect(probe.ranges).toEqual([{ start: { live: { min: 0, max: 100 } } }]);
-		track.close();
-		await reading;
+		const largest: Edge = { position: { group: 20n, frame: 1 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 20n, 0n, largest) }]);
+		await drainReactions();
+		const start = () => hooks.servingResolved(track)[0]?.start;
+		expect(start()).toBe(20n);
+
+		track.update(within(100));
+		const widened = await SubscribeUpdate.decode(sent, version);
+		expect([widened.remove, widened.ranges, widened.retune]).toEqual([[0n], [live(100)], []]);
+		// The latest group is not the oldest.
+		expect(start()).toBeUndefined();
+		await respond(request, version, [{ start: answer(version, 18n, 1n, largest) }]);
+		await drainReactions();
+		expect(start()).toBe(18n);
+
+		track.update(within(500));
+		const retuned = await SubscribeUpdate.decode(sent, version);
+		expect([retuned.remove, retuned.ranges]).toEqual([[], []]);
+		expect(retuned.retune).toEqual([[1n, { priority: 0, order: "descending", max: 500 }]]);
+		// Its answer names every group held.
+		expect(start()).toBe(18n);
 	} finally {
 		track.close();
 		broadcast.close();
@@ -4238,7 +4368,7 @@ for (const [max, retuned] of [
 			timeStarts(producer, starts);
 		};
 		const asked = (max: Duration | null) => ({
-			ranges: [{ start: { live: { min: Duration.ZERO, max } } }],
+			ranges: [{ start: { live: { min: null, max } } }],
 			placed: new Map([[0, 10n]]),
 		});
 		const track = broadcast.track("video").subscribe(asked(retuned ? Duration.ZERO : max));
@@ -4338,15 +4468,14 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 		expect(entry.tail.covers(1n, 5n)).toBe(true);
 		// A stream of our subscription parked on another copy stops on OLD without
 		// taking that copy over or aborting it.
-		const other = arrive(5n);
+		const other = hooks.receiveGroup(entry.track, { start: 5n, offset: 0 });
 		const parked = handStream(version);
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), parked.reader);
 		await send(old(5n));
 		expect(parked.stopped()).toMatchObject({ code: StreamCode.Old });
 		await running;
-		expect(other.group.closed.peek()).toBeUndefined();
-		other.group.finish();
-		other.read.done();
+		expect(other.closed.peek()).toBeUndefined();
+		other.finish();
 		expect(two.group.closed.peek()).toBeUndefined();
 		expect(three.group.closed.peek()).toBeUndefined();
 		two.read.done();
@@ -4801,8 +4930,7 @@ test("an empty fill START leaves the same keys owed to the demand range", async 
 test.each(
 	[Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_04].map((v) => [versionName(v), v] as const),
 )("a %s publisher FIN finishes the track", async (_, version) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { quic, streams, opened, closes } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -4828,7 +4956,6 @@ test.each(
 		track.close();
 		broadcast.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -4866,6 +4993,40 @@ test.each(
 	}
 });
 
+// Before lite-05 a publisher may reset a group's stream and serve the group again. The new stream
+// can land before the reset does, so it waits for the first and takes over. Mirrors the Rust
+// `a_group_served_again_on_lite_04_takes_over`.
+test.each(
+	[Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_04].map((v) => [versionName(v), v] as const),
+)("a group served again on %s takes over", async (_, version) => {
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe();
+	try {
+		const stream = await opened(0);
+		await stream.reading;
+		await respond(stream, version, [{ ok: new SubscribeOk({}) }]);
+		const first = handStream(version);
+		const again = handStream(version);
+		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), first.reader);
+		await drainReactions();
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), again.reader);
+		again.write(new Uint8Array([1, 7]));
+		again.finish();
+		await drainReactions();
+		expect(again.stopped()).toBeUndefined();
+		first.reset(StreamCode.Cancel);
+		await running;
+		const group = await track.recvGroup();
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([7]));
+	} finally {
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
 // A session that dies once the publisher ended the track, but before the tail settled, cuts it
 // off: the track ends with the session's error unless the declared end settled first. That end
 // is SUBSCRIBE_END on lite-05+, and the FIN before it.
@@ -4875,7 +5036,6 @@ test.each([
 	["lite-05 ends clean with its last group finished", Version.DRAFT_05, true],
 	["lite-05 aborts with its last group still owed", Version.DRAFT_05, false],
 ] as const)("a session death before the tail settles: %s", async (_, version, settled) => {
-	const installed = new Manual().install();
 	const { quic, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -4914,7 +5074,6 @@ test.each([
 		track.close();
 		broadcast.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -5144,8 +5303,7 @@ test("announce init is the initial set", async () => {
 
 // A FETCH waits for its answer, or a slot a transport queued it for, until its caller leaves.
 test.each(["answer", "credit"] as const)("FETCH waiting for %s ends with its caller", async (stage) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { quic, streams, opened } = fakeSession(stage === "credit" ? [1] : []);
 	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 	const cancel = new AbortController();
@@ -5180,7 +5338,6 @@ test.each(["answer", "credit"] as const)("FETCH waiting for %s ends with its cal
 		}
 	} finally {
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -5247,9 +5404,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 // The viewers' sum reaches the peer as its PROBE target: only once nonzero, on every change,
 // and retracted with a zero, while an opt-out sends nothing at all.
 test("the PROBE stream sends the viewers' target to an Increase peer", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	using _clock = { [Symbol.dispose]: () => installed.close() };
+	const clock = manual();
 	const { subscriber, sent, version, finish } = probeTargetHarness(ProbeLevel.Increase);
 	const viewers = new Viewers();
 	viewers.setTarget(0);
@@ -5318,9 +5473,7 @@ test("ending the probe resets a stalled PROBE target write", async () => {
 // A peer that stops reading holds one target: the changes made meanwhile queue nothing
 // behind it, and only the latest is sent once the write drains.
 test("a stalled PROBE writer sends only the latest target once it drains", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	using _clock = { [Symbol.dispose]: () => installed.close() };
+	const clock = manual();
 	const { subscriber, sent, version, stalled, release, finish } = probeTargetHarness(ProbeLevel.Increase, {
 		stallTarget: true,
 	});
@@ -5593,6 +5746,23 @@ test.each(["lost route", "stream FIN"] as const)("a lite-07 claim goes offline a
 	if (cause === "lost route") await send({ status: "endedId", id: 0n, lost: true });
 	else subscriber.announceFinished();
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
+	announced.close();
+	subscriber.close();
+});
+
+test("a looped lite-07 claim stays out of the ranking until its chain clears", async () => {
+	const { subscriber, announced, send } = await routedStream();
+	const room = Path.from("room");
+	const looped = claimOf({ chain: [7n, 8n, 7n] });
+	const good = Identity.parse("good");
+	const bad = Identity.parse("bad");
+	await send({ status: "start", suffix: room, identity: bad, claim: looped });
+	await send({ status: "start", suffix: room, identity: good, claim: claimOf({ cost: 1n }) });
+	expect(await announced.next()).toMatchObject({ route: { identity: good } });
+	await send({ status: "change", id: 0n, claim: claimOf() });
+	expect(await announced.next()).toMatchObject({ route: { identity: bad } });
+	await send({ status: "change", id: 0n, claim: looped });
+	expect(await announced.next()).toMatchObject({ route: { identity: good } });
 	announced.close();
 	subscriber.close();
 });
@@ -5910,16 +6080,18 @@ test.each([
 	subscriber.close();
 });
 
-// Readers joining while the probe for their live join is unanswered send no update, though each
-// joins after another track's answer moved the join tick: the pending probe answers them all.
-// Mirrors the Rust `refresh_joins_coalesce_upstream`.
-test("a lite-07 copy coalesces joins its unanswered probe already asks", async () => {
+// Readers joining a copy whose live range already covers their max age send nothing upstream, before
+// its answer or after: the one answer places them all, whatever each max age. One wider than any
+// before it retunes that range, once.
+test("a lite-07 copy asks upstream once for every live join its range covers", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
-	const join = { ranges: [{ start: { live: { min: Duration.millis(500), max: Duration.secs(2) } } }] };
-	const readers = [broadcast.track("video").subscribe(join)];
+	const join = (max: number) =>
+		broadcast.track("video").subscribe({ ranges: [{ start: { live: { min: null, max: Duration.millis(max) } } }] });
+	const readers = [join(2000)];
+	const starts = () => readers.map((reader) => hooks.servingResolved(reader)[0]?.start);
 	try {
 		await opened(0);
 		await answerTrackInfo(streams[0], version);
@@ -5927,14 +6099,67 @@ test("a lite-07 copy coalesces joins its unanswered probe already asks", async (
 		await request.reading;
 		await drainReactions();
 		const established = request.written.length;
-		for (let i = 0; i < 4; i++) {
-			answered();
-			readers.push(broadcast.track("video").subscribe(join));
-			await drainReactions();
-		}
+		readers.push(join(2000), join(500));
+		await drainReactions();
+		expect(starts()).toEqual([undefined, undefined, undefined]);
+		const largest: Edge = { position: { group: 20n, frame: 1 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 18n, 0n, largest) }]);
+		readers.push(join(2000), join(1000), join(0));
+		await drainReactions();
+		expect(starts()).toEqual([18n, 18n, 18n, 18n, 18n, 20n]);
 		expect(request.written.length).toBe(established);
+
+		readers.push(join(5000), join(5000));
+		while (request.written.length === established) await drainReactions();
+		const update = await SubscribeUpdate.decode(
+			new Reader(undefined, new Uint8Array(Buffer.concat(request.written.slice(established))), version),
+			version,
+		);
+		expect([update.remove, update.ranges]).toEqual([[], []]);
+		expect(update.retune).toEqual([[0n, { priority: 0, order: "descending", max: 5000 }]]);
+		expect(request.written.length).toBe(established + 1);
+		expect(starts().slice(-2)).toEqual([18n, 18n]);
 	} finally {
 		for (const reader of readers) reader.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// A live join widened before the track's first group starts on the one answer to the range it retuned
+// in place, asking nothing more. Mirrors the Rust
+// `lite07_a_join_retuned_before_the_first_group_starts_on_its_answer`.
+test("a lite-07 join retuned before the first group starts on its answer", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const within = (max: number) => ({ ranges: [{ start: { live: { min: null, max: Duration.millis(max) } } }] });
+	const track = broadcast.track("audio").subscribe(within(10_000));
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const request = await opened(1);
+		const sent = new Reader(request.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		expect((await Subscribe.decode(sent, version)).ranges).toEqual([live(10_000)]);
+		await request.reading;
+
+		track.update(within(10_140));
+		const update = await SubscribeUpdate.decode(sent, version);
+		expect([update.remove, update.ranges]).toEqual([[], []]);
+		expect(update.retune).toEqual([[0n, { priority: 0, order: "descending", max: 10_140 }]]);
+		await drainReactions();
+		const written = request.written.length;
+		expect(hooks.servingResolved(track)[0]).toBeUndefined();
+
+		const largest: Edge = { position: { group: 20n, frame: 0 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 20n, 0n, largest) }]);
+		await drainReactions();
+		expect(hooks.servingResolved(track)[0]?.start).toBe(20n);
+		expect(request.written.length).toBe(written);
+	} finally {
+		track.close();
 		broadcast.close();
 		subscriber.close();
 	}
@@ -6009,13 +6234,14 @@ test.each([
 		const first = await track.recvGroup();
 		// The marker, an empty legacy frame, then the End at its own time.
 		const close = async () => {
-			lower.write(await delta(1n + past, new Uint8Array([0])));
-			lower.write(
-				await Writer.collect(version, async (w) => {
-					await w.u53(0);
-					await w.u62(0n);
-				}),
-			);
+			const marker = await delta(1n + past, new Uint8Array([0]));
+			const end = await Writer.collect(version, async (w) => {
+				await w.u53(0);
+				await w.u62(0n);
+			});
+			// All in one turn: a frame past the start fails the group, which closes the stream.
+			lower.write(marker);
+			lower.write(end);
 			lower.finish();
 			await running;
 		};

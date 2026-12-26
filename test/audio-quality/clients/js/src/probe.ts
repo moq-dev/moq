@@ -196,6 +196,8 @@ export function probe(watch: MoqWatch, capture = false, record = false): Probe {
 			quiet: counts?.quiet,
 			clicks: counts?.clicks,
 			buzz: counts?.buzz,
+			clipped: counts?.clipped,
+			truePeak: current?.truePeak(),
 			gaps: gaps.length > 0 ? gaps : undefined,
 			stalls: taken.length > 0 ? taken : undefined,
 			frames: pictures.length > 0 ? pictures : undefined,

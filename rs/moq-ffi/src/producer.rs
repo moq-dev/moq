@@ -9,7 +9,7 @@ use moq_mux::catalog::hang::Extra;
 use crate::consumer::{MoqBroadcastConsumer, MoqGroupConsumer, MoqOrder, MoqSubscription, MoqTrackConsumer};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
-use crate::ffi::{Background, OneShot, Polled};
+use crate::ffi::{Background, OneShot, Poisonable, Polled};
 use crate::media::MoqFrame;
 
 /// A location within a track, mirroring [`moq_net::track::Position`].
@@ -262,7 +262,7 @@ impl Children {
 	/// Register a new child so a close releases it. Once the broadcast closed, the child is
 	/// released and refused with `Closed`.
 	pub(crate) fn adopt<T: Child + 'static>(&self, child: Arc<T>) -> Result<Arc<T>, MoqError> {
-		let mut family = self.family.lock().unwrap();
+		let mut family = self.family.lock().checked()?;
 		match &mut *family {
 			Family::Open { open, .. } => {
 				open.retain(|child| child.strong_count() > 0);
@@ -281,20 +281,20 @@ impl Children {
 
 	/// Whether the broadcast closed, ending its children.
 	fn is_closed(&self) -> bool {
-		matches!(*self.family.lock().unwrap(), Family::Closed)
+		matches!(*self.family.lock().recover(), Family::Closed)
 	}
 
 	/// Keep a finished producer until the broadcast ends, or drop it now if it already has.
 	pub(crate) fn keep(&self, producer: impl Send + 'static) {
 		let producer: Box<dyn Send> = Box::new(producer);
-		if let Family::Open { kept, .. } = &mut *self.family.lock().unwrap() {
+		if let Family::Open { kept, .. } = &mut *self.family.lock().recover() {
 			kept.push(producer);
 		}
 	}
 
 	/// Release every open child, then let go of the finished ones.
 	fn close(&self) {
-		let family = std::mem::replace(&mut *self.family.lock().unwrap(), Family::Closed);
+		let family = std::mem::replace(&mut *self.family.lock().recover(), Family::Closed);
 		if let Family::Open { open, kept, .. } = family {
 			// Outside the lock: a child's own finish keeps into it while holding the child's lock.
 			let (handlers, producers): (Vec<_>, Vec<_>) = open
@@ -310,7 +310,7 @@ impl Children {
 
 	/// Let go of the finished producers, leaving open children to end on their own.
 	fn release(&self) {
-		let mut family = self.family.lock().unwrap();
+		let mut family = self.family.lock().recover();
 		if matches!(*family, Family::Open { .. }) {
 			let released = std::mem::replace(&mut *family, Family::Released);
 			drop(family);
@@ -437,7 +437,7 @@ impl MoqBroadcastProducer {
 		// Declared before the lock so it drops after: a reader `f` wakes, such as through a catalog
 		// edit, may resume inline and call back into this broadcast.
 		let _hold = kio::hold();
-		let mut guard = self.state.lock().unwrap();
+		let mut guard = self.state.lock().checked()?;
 		let state = guard.open().ok_or(MoqError::Closed)?;
 		state.driver.check()?;
 		let result = f(state);
@@ -528,10 +528,10 @@ impl MoqBroadcastProducer {
 		let mut guard = self
 			.closed
 			.wait_while(
-				self.state.lock().unwrap(),
+				self.state.lock().recover(),
 				|state| matches!(state, BroadcastState::Closing(id) if *id != owner),
 			)
-			.unwrap();
+			.recover();
 		if !matches!(*guard, BroadcastState::Open(_)) {
 			return Ok(());
 		}
@@ -540,7 +540,7 @@ impl MoqBroadcastProducer {
 		struct Complete<'a>(&'a MoqBroadcastProducer);
 		impl Drop for Complete<'_> {
 			fn drop(&mut self) {
-				*self.0.state.lock().unwrap() = BroadcastState::Closed;
+				*self.0.state.lock().recover() = BroadcastState::Closed;
 				self.0.closed.notify_all();
 			}
 		}
@@ -549,6 +549,8 @@ impl MoqBroadcastProducer {
 			unreachable!()
 		};
 		drop(guard);
+		// A call that panicked mid-edit may have torn the catalog, but the broadcast still ends.
+		let poisoned = self.state.is_poisoned();
 
 		// The broadcast first, so a track it releases next reads to its readers as the broadcast
 		// leaving rather than as a renewal to wait on, then its children, so none outlives it, and
@@ -556,6 +558,7 @@ impl MoqBroadcastProducer {
 		state.broadcast.close();
 		state.children.close();
 		let result = match state.ended {
+			_ if poisoned => Err(crate::ffi::panic_error()),
 			true => Ok(()),
 			false => state.catalog.finish().map_err(Into::into),
 		};
@@ -681,8 +684,11 @@ impl MoqTrackRequests {
 	/// newest group or not.
 	///
 	/// Readers waiting on them move past without ending, and a relay forwards the skip. A skip is
-	/// final: creating a group there is then refused. A group already finished keeps what it is,
-	/// and one still being written ends skipped.
+	/// protected while fresh by the publisher's finite Max Age, then up to 1,024 retired skip runs
+	/// are retained. Once both indexes forget it, creating a group there may succeed again. A group
+	/// already finished keeps what it is, and one still being written ends skipped. Keep a
+	/// sufficiently long history handler authoritative for retired read verdicts and preserve
+	/// skipped keys across replay.
 	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.with_requests(|requests| requests.skip_groups(start..end))
@@ -1020,7 +1026,7 @@ impl Child for MoqTrackProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
 		// Taken under the lock, dropped outside it: the release wakes the track's readers.
-		let phase = std::mem::take(&mut *self.phase.lock().unwrap());
+		let phase = std::mem::take(&mut *self.phase.lock().recover());
 		drop(phase);
 	}
 }
@@ -1031,7 +1037,7 @@ impl Drop for MoqTrackProducer {
 		// Released, so a track that served a request is asked for again rather than failing a
 		// reader that joined since. A finished track lives on in its broadcast, and may still take
 		// groups below its end.
-		drop(std::mem::take(self.phase.get_mut().unwrap()));
+		drop(std::mem::take(self.phase.get_mut().recover()));
 	}
 }
 
@@ -1048,7 +1054,7 @@ impl MoqTrackProducer {
 	}
 
 	pub(crate) fn track_demand(&self) -> Result<moq_net::track::Demand, MoqError> {
-		Ok(self.phase.lock().unwrap().raw()?.demand())
+		Ok(self.phase.lock().checked()?.raw()?.demand())
 	}
 
 	/// Hand the track to a typed writer that `f` builds (a JSON producer, say), closing this
@@ -1063,7 +1069,7 @@ impl MoqTrackProducer {
 		// Taken for the whole construction, so a racing adopt finds the handle closed. `f` runs
 		// outside the lock: it may wake readers that call back into this handle.
 		let (raw, phase) = {
-			let mut guard = self.phase.lock().unwrap();
+			let mut guard = self.phase.lock().checked()?;
 			let raw = guard.raw()?.clone();
 			(raw, std::mem::replace(&mut *guard, TrackPhase::Adopting))
 		};
@@ -1073,7 +1079,7 @@ impl MoqTrackProducer {
 		};
 		let result = f(raw, family.as_ref());
 		let restore = {
-			let mut guard = self.phase.lock().unwrap();
+			let mut guard = self.phase.lock().checked()?;
 			match (&result, &*guard) {
 				(Err(_), TrackPhase::Adopting) => {
 					*guard = phase;
@@ -1115,7 +1121,7 @@ impl MoqTrackProducer {
 	/// served. Without a live dynamic handler, a missing group fails with `NotFound`.
 	pub fn requests(&self) -> Result<Arc<MoqTrackRequests>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let requests = self.phase.lock().unwrap().raw()?.requests();
+		let requests = self.phase.lock().checked()?.raw()?.requests();
 		MoqTrackRequests::child(requests, &self.family)
 	}
 
@@ -1130,11 +1136,18 @@ impl MoqTrackProducer {
 	/// tunes delivery priority, group range, and staleness; omit for defaults.
 	pub fn consume(&self, subscription: Option<MoqSubscription>) -> Result<Arc<MoqTrackConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
+		let mut phase = self.phase.lock().checked()?;
 		let raw = phase.raw()?;
-		let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
+		let (subscription, delay) = subscription
+			.unwrap_or_else(crate::consumer::moq_subscription_defaults)
+			.join()?;
 		let track = raw.subscribe(subscription);
-		Ok(Arc::new(MoqTrackConsumer::new(track, Background::default())))
+		Ok(Arc::new(MoqTrackConsumer::new(
+			track,
+			true,
+			delay,
+			Background::default(),
+		)))
 	}
 
 	/// Append the next group, whose first frame is `frame`, returning a producer for writing the
@@ -1148,7 +1161,7 @@ impl MoqTrackProducer {
 	pub fn append_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
-		let mut phase = self.phase.lock().unwrap();
+		let mut phase = self.phase.lock().checked()?;
 		let raw = phase.raw()?;
 		let group = raw.append_group(Frame::new(timestamp, frame.payload))?;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
@@ -1156,14 +1169,17 @@ impl MoqTrackProducer {
 
 	/// Write `frame` as a single-frame group.
 	///
+	/// Deprecated: use `append_group` and finish the group with `finish_at`.
+	///
 	/// A timestamp at another scale than the track's is converted to it, rounding down. The frame must
 	/// match its track's timedness, otherwise it is refused with
 	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
 	pub fn write_frame(&self, frame: MoqFrame) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
-		let mut phase = self.phase.lock().unwrap();
+		let mut phase = self.phase.lock().checked()?;
 		// The group starts at its frame's time, or its unscaled key on a scale-less track.
+		#[expect(deprecated, reason = "backs the deprecated binding method")]
 		phase.raw()?.write_frame(Frame::new(timestamp, frame.payload))?;
 		Ok(())
 	}
@@ -1175,7 +1191,7 @@ impl MoqTrackProducer {
 	/// is already served by a group it wrote.
 	pub fn largest(&self) -> Result<Option<MoqPosition>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
+		let mut phase = self.phase.lock().checked()?;
 		let raw = phase.raw()?;
 		Ok(raw.largest().map(MoqPosition::from))
 	}
@@ -1197,7 +1213,7 @@ impl MoqTrackProducer {
 	/// keeps the finished track until it closes.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
+		let mut phase = self.phase.lock().checked()?;
 		*phase = match std::mem::take(&mut *phase) {
 			TrackPhase::Open { raw, family } => {
 				// The kept handle stays a producer, whose appends the end refuses.
@@ -1229,7 +1245,7 @@ impl MoqTrackProducer {
 	/// the remaining groups.
 	pub fn finish_at(&self, final_start: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
+		let mut phase = self.phase.lock().checked()?;
 		let raw = phase.raw()?;
 		raw.finish_at(moq_net::track::Position::group(final_start))?;
 		Ok(())
@@ -1341,12 +1357,20 @@ impl MoqGroupProducer {
 
 	/// Mark the group as complete. No more frames can be written.
 	///
+	/// Deprecated: use `finish_at`, which declares where the group ends: its key plus one on a
+	/// scale-less track, else the next group's start, or its last frame's timestamp if it is the
+	/// track's last group. Closing an earlier group there makes later time seeks pass it by.
+	///
 	/// The handle remains so a later [`abort`](Self::abort) can still run.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock();
 		match std::mem::take(&mut *guard) {
-			GroupPhase::Writing(group) => *guard = GroupPhase::Finished(group.finish()?),
+			GroupPhase::Writing(group) => {
+				#[expect(deprecated, reason = "backs the deprecated binding method")]
+				let finished = group.finish()?;
+				*guard = GroupPhase::Finished(finished);
+			}
 			GroupPhase::Finished(group) => *guard = GroupPhase::Finished(group),
 			GroupPhase::Closed => return Err(MoqError::Closed),
 		}
@@ -1378,7 +1402,7 @@ impl MoqGroupProducer {
 		// Taken before ending it, so a call the abort wakes inline can lock the phase.
 		let phase = std::mem::take(&mut *self.inner.lock());
 		match phase {
-			GroupPhase::Writing(group) => group.abort(),
+			GroupPhase::Writing(group) => drop(group),
 			GroupPhase::Finished(_) => {}
 			GroupPhase::Closed => return Err(MoqError::Closed),
 		}
@@ -1386,8 +1410,11 @@ impl MoqGroupProducer {
 	}
 
 	/// Give up the group for good: it will never be produced. Its readers end with a skip, and
-	/// creating it again is refused. A finished group was produced after all, so it is refused
-	/// with `Closed`.
+	/// creating it again is refused while fresh Max Age and the bounded retired skip history retain
+	/// the verdict. Once both indexes forget it, an old group may be admitted again. Keep a
+	/// sufficiently long history handler authoritative for retired read verdicts and preserve
+	/// skipped keys across replay. A finished group was produced after all, so it is refused with
+	/// `Closed`.
 	pub fn skip(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		// Taken before ending it, so a call the skip wakes inline can lock the phase.

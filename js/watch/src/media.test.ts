@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Derived, Effect, Once, Signal } from "@moq/signals";
@@ -9,7 +10,7 @@ import { mediaOrder, nextMedia, subscribeDvr, subscribeMedia } from "./media.ts"
 import { Sync } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
-test("media joins live at its min delay, retunes only the join's max, and updates its priority", async () => {
+test("media joins within reach of its min delay, then keeps the reader's own max", async () => {
 	let initial: Moq.Track.Subscription | undefined;
 	const updates: Moq.Track.Subscription[] = [];
 	const current = new Signal<Moq.Track.Subscription | undefined>(undefined);
@@ -32,36 +33,67 @@ test("media joins live at its min delay, retunes only the join's max, and update
 		}),
 	} as unknown as Moq.Broadcast.Consumer;
 	const delay = new Signal<Container.Delay>({ min: Duration.millis(100), max: Duration.millis(250) });
+	const place = new Signal<Container.Place | undefined>(undefined);
 	const priority = new Signal(7);
 	const effect = new Effect();
-
-	subscribeMedia(effect, { broadcast, track: "media", priority, delay });
-	// A live join its min delay behind the live edge, under its max, at the media's priority.
 	const live = (max: number, priority = 7) => [
-		{ start: { live: { min: Duration.millis(100), max: Duration.millis(max) } }, priority },
+		{ start: { live: { min: null, max: Duration.millis(max) } }, priority },
 	];
-	expect(initial).toEqual({ ranges: live(250) });
 
-	delay.set({ min: Duration.millis(100), max: Duration.millis(500) });
-	await waitFor(current, (value) => value?.ranges?.[0]?.start !== undefined && updates.length > 0);
-	expect(updates.at(-1)).toEqual({ ranges: live(500) });
-
-	// A new min moves no join: the range resolves once, and placing it anew would skip media
-	// buffered behind the new start.
-	delay.set({ min: Duration.millis(300), max: Duration.millis(500) });
-	// Changing only the minimum should leave the last subscription update unchanged.
+	// The min delay and the headroom to fetch it, whatever the max, and no min.
+	subscribeMedia(effect, { broadcast, track: "media", priority, delay, place });
+	expect(initial).toEqual({ ranges: live(600) });
+	delay.set({ min: Duration.millis(300), max: Duration.millis(1000) });
 	await yieldNow();
-	expect(updates.at(-1)).toEqual({ ranges: live(500) });
+	expect(updates.at(-1)).toEqual({ ranges: live(800) });
+
+	// Started, it keeps the wider max from there on rather than reaching below.
+	place.set({ group: 40n, settled: false });
+	await yieldNow();
+	expect(updates.at(-1)).toEqual({ ranges: live(1000), placed: new Map([[0, 40n]]) });
 
 	priority.set(-3);
-	await waitFor(current, (value) => value?.ranges?.[0]?.priority === -3);
-	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
+	await yieldNow();
+	expect(updates.at(-1)).toEqual({ ranges: live(1000, -3), placed: new Map([[0, 40n]]) });
+
+	// A placed join stays placed however short its max gets.
+	delay.set({ min: Duration.millis(100), max: Duration.millis(100) });
+	await yieldNow();
+	expect(updates.at(-1)).toEqual({ ranges: live(600, -3), placed: new Map([[0, 40n]]) });
+	// Caught up, the headroom has nothing left to fetch.
+	place.set({ group: 40n, settled: true });
+	await yieldNow();
+	expect(updates.at(-1)).toEqual({ ranges: live(100, -3), placed: new Map([[0, 40n]]) });
 	effect.close();
+
+	// Raising the delay soon after the start reaches no further back either, though a join at it would.
+	const raised = new Effect();
+	const started = new Signal<Container.Place | undefined>(undefined);
+	subscribeMedia(raised, { broadcast, track: "raised", priority: 0, delay, place: started });
+	started.set({ group: 50n, settled: false });
+	await yieldNow();
+	expect(updates.at(-1)).toEqual({ ranges: live(600, 0) });
+	delay.set({ min: Duration.millis(2000), max: Duration.millis(2000) });
+	await yieldNow();
+	expect(updates.at(-1)).toEqual({ ranges: live(2500, 0), placed: new Map([[0, 50n]]) });
+	raised.close();
+
+	// A player at the live edge buffers nothing: the latest group alone, throughout.
+	const instant = new Effect();
+	const at = new Signal<Container.Place | undefined>(undefined);
+	delay.set({ min: Duration.ZERO, max: Duration.ZERO });
+	subscribeMedia(instant, { broadcast, track: "instant", priority: 0, delay, place: at });
+	const latest = { ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, priority: 0 }] };
+	expect(initial).toEqual(latest);
+	at.set({ group: 40n, settled: true });
+	await yieldNow();
+	expect(updates.at(-1)).toEqual(latest);
+	instant.close();
 
 	// A replacement stays at the same media time even when its delay changes.
 	const replacement = new Effect();
-	const group = new Once<bigint>();
-	subscribeMedia(replacement, { broadcast, track: "replacement", seek: { time: 375n, group }, priority, delay });
+	const began = new Signal<Container.Place | undefined>(undefined);
+	subscribeMedia(replacement, { broadcast, track: "replacement", seek: 375n, place: began, priority, delay });
 	expect(initial?.ranges).toEqual([{ start: 375n, priority: -3 }]);
 	delay.set({ max: Duration.millis(200) });
 	priority.set(5);
@@ -69,18 +101,13 @@ test("media joins live at its min delay, retunes only the join's max, and update
 	expect(updates.at(-1)?.ranges).toEqual([{ start: 375n, priority: 5 }]);
 
 	// Once the containing group arrives, restore expiry there without resolving a new lag.
-	group.set(300n);
+	began.set({ group: 300n, settled: true });
 	await yieldNow();
-	expect(updates.at(-1)?.placed?.get(0)).toBe(300n);
-	expect(updates.at(-1)?.ranges).toEqual([
-		{ start: { live: { min: Duration.millis(200), max: Duration.millis(200) } }, priority: 5 },
-	]);
+	expect(updates.at(-1)).toEqual({ ranges: live(200, 5), placed: new Map([[0, 300n]]) });
 	delay.set({ max: Duration.ZERO });
 	await yieldNow();
-	expect(updates.at(-1)?.placed?.get(0)).toBe(300n);
-	expect(updates.at(-1)?.ranges).toEqual([
-		{ start: { live: { min: Duration.millis(200), max: Duration.ZERO } }, priority: 5 },
-	]);
+	expect(updates.at(-1)?.placed).toEqual(new Map([[0, 300n]]));
+	expect(updates.at(-1)?.ranges?.[0].start).toEqual({ live: { min: null, max: Duration.ZERO } });
 	replacement.close();
 });
 
@@ -113,7 +140,7 @@ test("media asks its group order on the request and carries a change of it in an
 			delay,
 			order: new Derived([buffered], mediaOrder),
 		});
-		const start = { live: { min: Duration.millis(100), max: Duration.millis(250) } };
+		const start = { live: { min: null, max: Duration.millis(600) } };
 		expect(initial).toEqual({ ranges: [{ start, priority: 1, order: "ascending" }] });
 
 		// Going live keeps the join where it started and only turns the order newest first.
@@ -129,16 +156,19 @@ for (const end of [
 	new Moq.Errors.Stream(Moq.StreamCode.Cancel),
 	new Moq.Errors.Stream(Moq.StreamCode.Internal),
 	new Moq.Errors.Stream(Moq.StreamCode.app(1170)),
+	new Moq.Errors.Dropped(),
 	new Moq.Errors.Session(Moq.SessionCode.Internal),
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
+		onTestFinished(new Manual().install().close);
 		const track = new Moq.Track.Producer("test", {});
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
 			hooks.abortTrack(track, end);
-			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
+			if (end instanceof Moq.Errors.Stream || end instanceof Moq.Errors.Dropped)
+				expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {
 			consumer.close();
@@ -148,6 +178,7 @@ for (const end of [
 
 // Only the publisher's clean finish says the media ended; its owner closing the reader does not.
 test("media reads a clean finish, but not its own close, as the end", async () => {
+	onTestFinished(new Manual().install().close);
 	const track = new Moq.Track.Producer("test", {});
 	const finished = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 	const owner = new AbortController();

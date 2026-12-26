@@ -1,7 +1,17 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { Device } from "./device.ts";
 import { Microphone } from "./microphone.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Android's Chromium enumerates communication devices (output routes) as audioinput, and lists the
 // earpiece first. The "default" alias carries a groupId of its own, matching nothing.
@@ -95,6 +105,30 @@ test.each(["prompt", "granted"])("empty device inventory preserves %s permission
 		device.close();
 		if (original) Object.defineProperty(navigator, "permissions", original);
 		else Reflect.deleteProperty(navigator, "permissions");
+	}
+});
+
+test("disabling discovery as enumeration resolves keeps the previous outputs", async () => {
+	using media = install(DESKTOP);
+	const inventory = Promise.withResolvers<MediaDeviceInfo[]>();
+	media.enumerateDevices = () => {
+		media.enumerations++;
+		return inventory.promise;
+	};
+	const enabled = new Signal(true);
+	const device = new Device("audio", { enabled });
+	try {
+		await settle();
+		expect(media.enumerations).toBe(1);
+		inventory.resolve(DESKTOP);
+		enabled.set(false);
+		await settle();
+
+		expect(device.out.available.peek()).toBeUndefined();
+		expect(device.out.default.peek()).toBeUndefined();
+		expect(device.out.permission.peek()).toBe(false);
+	} finally {
+		device.close();
 	}
 });
 

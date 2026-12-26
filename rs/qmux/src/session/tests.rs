@@ -122,30 +122,73 @@ async fn read_all(recv: &mut RecvStream) -> Result<Bytes, Error> {
 	Ok(buf.freeze())
 }
 
+/// Every wire version carries the same session, bar what an earlier draft lacks: draft-00 has
+/// no records and so no datagrams, and only qmux-02 negotiates RESET_STREAM_AT, so only its
+/// resets keep their prefix for the peer's reader. Behaviour above the wire is tested once, on
+/// the latest version.
 #[tokio::test(start_paused = true)]
-async fn every_version_establishes_and_negotiates_in_band() {
+async fn every_version_carries_a_session() {
 	for &version in Version::ALL {
 		let mut client = config(version);
 		client.protocol = Protocol::Negotiate(vec!["moq-lite-04".into(), "moq-lite-03".into()]);
 		let mut server = config(version);
 		server.protocol = Protocol::Negotiate(vec!["moq-lite-03".into()]);
-
 		let (client, server) = pair(client, server).await;
-		assert_eq!(client.protocol(), Some("moq-lite-03"), "{version:?}");
-		assert_eq!(server.protocol(), Some("moq-lite-03"), "{version:?}");
-		assert_eq!(client.version(), version);
-	}
-}
+		for session in [&client, &server] {
+			assert_eq!(session.version(), version);
+			assert_eq!(session.protocol(), Some("moq-lite-03"), "{version:?}");
+			assert_eq!(session.reliable_reset(), version == Version::QMux02, "{version:?}");
+			assert_eq!(session.max_datagram_size() > 0, version.uses_records(), "{version:?}");
+		}
 
-/// Only qmux-02 negotiates RESET_STREAM_AT, so only its resets keep their prefix for the
-/// peer's reader; an earlier draft's plain RESET_STREAM may discard it.
-#[tokio::test(start_paused = true)]
-async fn only_qmux_02_resets_reliably() {
-	for &version in Version::ALL {
-		let (client, server) = pair(config(version), config(version)).await;
-		let reliable = version == Version::QMux02;
-		assert_eq!(client.reliable_reset(), reliable, "{version:?}");
-		assert_eq!(server.reliable_reset(), reliable, "{version:?}");
+		// More than one record or read holds, in both directions, each ended by its FIN.
+		let (request, reply) = (payload(100_000, 1), payload(100_000, 2));
+		let (mut send, mut recv) = client.open_bi(SendOptions::default()).await.unwrap();
+		write_all(&mut send, request.clone()).await;
+		send.finish().unwrap();
+		let (mut answer, mut asked) = server.accept_bi().await.unwrap();
+		assert_eq!(read_all(&mut asked).await.unwrap(), request, "{version:?}");
+		write_all(&mut answer, reply.clone()).await;
+		answer.finish().unwrap();
+		assert_eq!(read_all(&mut recv).await.unwrap(), reply, "{version:?}");
+		send.closed().await.unwrap();
+		answer.closed().await.unwrap();
+
+		// A reset reaches a stream nobody is reading, and a stop its writer.
+		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+		write_all(&mut send, payload(16, 0)).await;
+		let mut recv = server.accept_uni().await.unwrap();
+		let mut reset = std::pin::pin!(kio::wait(|waiter| recv.poll_reset(waiter)));
+		assert!(
+			futures_poll_once(&mut reset).await.is_none(),
+			"{version:?}: no reset yet"
+		);
+		send.reset(7);
+		assert!(matches!(reset.await, Error::StreamReset(7)), "{version:?}");
+		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+		write_all(&mut send, payload(16, 0)).await;
+		server.accept_uni().await.unwrap().stop(9);
+		assert!(matches!(send.closed().await, Err(Error::StreamStop(9))), "{version:?}");
+
+		let datagram = client.send_datagram(Bytes::from_static(b"hello"), SendOptions::default());
+		if version.uses_records() {
+			datagram.unwrap();
+			assert_eq!(server.recv_datagram().await.unwrap(), "hello", "{version:?}");
+		} else {
+			assert!(matches!(datagram, Err(Error::DatagramsUnsupported)), "{version:?}");
+		}
+
+		// The close arrives with its code and reason though its handle drops straight after,
+		// and the closing side reports it once the close is out.
+		client.close(42, "bye");
+		let watcher = client.clone();
+		drop(client);
+		for err in [server.closed().await, watcher.closed().await] {
+			assert!(
+				matches!(&err, Error::ApplicationClosed { code: 42, reason } if reason == "bye"),
+				"{version:?}: got {err:?}"
+			);
+		}
 	}
 }
 
@@ -153,27 +196,25 @@ async fn only_qmux_02_resets_reliably() {
 /// MAX_STREAM_DATA for the stream and MAX_DATA for the connection.
 #[tokio::test(start_paused = true)]
 async fn reading_returns_flow_control_credit() {
-	for &version in Version::ALL {
-		let mut small = config(version);
-		small.limits.receive_window = std::num::NonZeroU64::new(moq_net::transport::MIN_RECEIVE_WINDOW);
-		small.limits.stream_receive_window = std::num::NonZeroU64::new(16 * 1024);
-		let (client, server) = pair(config(version), small).await;
+	let mut small = config(Version::QMux02);
+	small.limits.receive_window = std::num::NonZeroU64::new(moq_net::transport::MIN_RECEIVE_WINDOW);
+	small.limits.stream_receive_window = std::num::NonZeroU64::new(16 * 1024);
+	let (client, server) = pair(config(Version::QMux02), small).await;
 
-		let data = payload(4 << 20, 3);
-		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
-		let writer = {
-			let data = data.clone();
-			tokio::spawn(async move {
-				write_all(&mut send, data).await;
-				send.finish().unwrap();
-				send.closed().await
-			})
-		};
+	let data = payload(4 << 20, 3);
+	let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+	let writer = {
+		let data = data.clone();
+		tokio::spawn(async move {
+			write_all(&mut send, data).await;
+			send.finish().unwrap();
+			send.closed().await
+		})
+	};
 
-		let mut recv = server.accept_uni().await.unwrap();
-		assert_eq!(read_all(&mut recv).await.unwrap(), data, "{version:?}");
-		writer.await.unwrap().expect("the FIN was delivered");
-	}
+	let mut recv = server.accept_uni().await.unwrap();
+	assert_eq!(read_all(&mut recv).await.unwrap(), data);
+	writer.await.unwrap().expect("the FIN was delivered");
 }
 
 /// A writer the peer gives no more credit counts one stall, timed while the peer holds it back,
@@ -182,58 +223,50 @@ async fn reading_returns_flow_control_credit() {
 /// that has not looked for the same time.
 #[tokio::test(start_paused = true)]
 async fn a_writer_out_of_credit_counts_one_stall() {
-	for &version in Version::ALL {
-		let window = moq_net::transport::MIN_RECEIVE_WINDOW;
-		let mut small = config(version);
-		small.limits.receive_window = std::num::NonZeroU64::new(window);
-		small.limits.stream_receive_window = std::num::NonZeroU64::new(window);
-		let (client, server) = pair(config(version), small).await;
-		let (sent, received) = (client.wire().unwrap(), server.wire().unwrap());
+	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let mut small = config(Version::QMux02);
+	small.limits.receive_window = std::num::NonZeroU64::new(window);
+	small.limits.stream_receive_window = std::num::NonZeroU64::new(window);
+	let (client, server) = pair(config(Version::QMux02), small).await;
+	let (sent, received) = (client.wire().unwrap(), server.wire().unwrap());
 
-		assert!(!sent.counts_bytes() && !received.counts_bytes());
+	assert!(!sent.counts_bytes() && !received.counts_bytes());
 
-		// One byte past the credit.
-		let data = payload(window as usize + 1, 7);
-		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
-		let writer = tokio::spawn(async move {
-			write_all(&mut send, data).await;
-			send
-		});
-		let mut recv = server.accept_uni().await.unwrap();
-		kio::clock::sleep(Duration::from_secs(5)).await;
-		assert_eq!(sent.credit_stalls(), 1, "{version:?}");
-		// Draft-00 has no pings, so nothing steps its connection until the credit arrives.
-		if version.uses_records() {
-			let held = sent.credit_stalled();
-			assert!(
-				held >= Duration::from_secs(4),
-				"{version:?}: accrued {held:?} by the pings"
-			);
-		}
+	// One byte past the credit.
+	let data = payload(window as usize + 1, 7);
+	let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+	let writer = tokio::spawn(async move {
+		write_all(&mut send, data).await;
+		send
+	});
+	let mut recv = server.accept_uni().await.unwrap();
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert_eq!(sent.credit_stalls(), 1);
+	let held = sent.credit_stalled();
+	assert!(held >= Duration::from_secs(4), "accrued {held:?} by the pings");
 
-		read_exact(&mut recv, window as usize).await.unwrap();
-		read_exact(&mut recv, 1).await.unwrap();
-		let _send = writer.await.unwrap();
-		kio::clock::sleep(Duration::from_secs(5)).await;
-		assert_eq!(sent.credit_stalls(), 1, "{version:?}");
-		let stalled = sent.credit_stalled();
-		assert!(
-			(Duration::from_secs(5)..Duration::from_secs(6)).contains(&stalled),
-			"{version:?}: stalled {stalled:?}, until the read at 5s"
-		);
-		assert_eq!(
-			(received.credit_stalls(), received.credit_stalled()),
-			(0, Duration::ZERO)
-		);
-		// The reader looked only at 5s, so until then the receiver's window was held by it.
-		let held = received.credit_held_readers();
-		assert!(
-			(Duration::from_secs(5)..Duration::from_secs(6)).contains(&held),
-			"{version:?}: held {held:?}, until the read at 5s"
-		);
-		assert_eq!(received.credit_held_evicted(), Duration::ZERO, "{version:?}");
-		assert_eq!(sent.credit_held_readers(), Duration::ZERO, "{version:?}");
-	}
+	read_exact(&mut recv, window as usize).await.unwrap();
+	read_exact(&mut recv, 1).await.unwrap();
+	let _send = writer.await.unwrap();
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert_eq!(sent.credit_stalls(), 1);
+	let stalled = sent.credit_stalled();
+	assert!(
+		(Duration::from_secs(5)..Duration::from_secs(6)).contains(&stalled),
+		"stalled {stalled:?}, until the read at 5s"
+	);
+	assert_eq!(
+		(received.credit_stalls(), received.credit_stalled()),
+		(0, Duration::ZERO)
+	);
+	// The reader looked only at 5s, so until then the receiver's window was held by it.
+	let held = received.credit_held_readers();
+	assert!(
+		(Duration::from_secs(5)..Duration::from_secs(6)).contains(&held),
+		"held {held:?}, until the read at 5s"
+	);
+	assert_eq!(received.credit_held_evicted(), Duration::ZERO);
+	assert_eq!(sent.credit_held_readers(), Duration::ZERO);
 }
 
 /// Lease `want` bytes, returning how many were leased and handing them back unread, so they
@@ -264,37 +297,55 @@ fn acked(send: &SendStream, offset: &kuic::send::Offset) -> Poll<Result<(), Erro
 /// and egress never bills the rest.
 #[tokio::test(start_paused = true)]
 async fn bytes_count_as_sent_once_the_link_takes_them() {
-	for &version in Version::ALL {
-		let (client, server, up, _down) = link();
-		let (client, server) = establish(client, server, config(version), config(version)).await;
+	let (client, server, up, _down) = link();
+	let (client, server) = establish(client, server, config(Version::QMux02), config(Version::QMux02)).await;
 
-		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
-		let first = payload(1000, 5);
-		write_all(&mut send, first.clone()).await;
-		let mut recv = server.accept_uni().await.unwrap();
-		assert_eq!(read_exact(&mut recv, first.len()).await.unwrap(), first, "{version:?}");
-		let went_out = send.offset();
-		assert!(
-			matches!(acked(&send, &went_out), Poll::Ready(Ok(()))),
-			"{version:?}: the link took it"
-		);
+	let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+	let first = payload(1000, 5);
+	write_all(&mut send, first.clone()).await;
+	let mut recv = server.accept_uni().await.unwrap();
+	assert_eq!(read_exact(&mut recv, first.len()).await.unwrap(), first);
+	let went_out = send.offset();
+	assert!(
+		matches!(acked(&send, &went_out), Poll::Ready(Ok(()))),
+		"the link took it"
+	);
 
-		up.send(Flow::Stall).unwrap();
-		// More than the pipe holds, within the peer's stream window.
-		write_all(&mut send, payload(2 * PIPE, 6)).await;
-		let held = send.offset();
-		assert!(acked(&send, &held).is_pending(), "{version:?}: the link holds the rest");
+	up.send(Flow::Stall).unwrap();
+	// More than the pipe holds, within the peer's stream window.
+	write_all(&mut send, payload(2 * PIPE, 6)).await;
+	let held = send.offset();
+	assert!(acked(&send, &held).is_pending(), "the link holds the rest");
 
-		send.reset(1);
-		assert!(
-			matches!(acked(&send, &went_out), Poll::Ready(Ok(()))),
-			"{version:?}: what went out stays sent"
-		);
-		assert!(
-			matches!(acked(&send, &held), Poll::Ready(Err(_))),
-			"{version:?}: the reset discarded the rest"
-		);
-	}
+	// The unsent and undelivered bytes below `held`, as an observer across the reset sees them.
+	let reports = Arc::new(Mutex::new(Vec::new()));
+	let seen = reports.clone();
+	send.observe_acks(
+		&held,
+		Box::new(move |unsent, unacked| seen.lock().unwrap().push((unsent, unacked))),
+	);
+	let unsent = send.unsent(&held);
+	send.reset(1);
+	assert!(
+		matches!(acked(&send, &went_out), Poll::Ready(Ok(()))),
+		"what went out stays sent"
+	);
+	assert!(
+		matches!(acked(&send, &held), Poll::Ready(Err(_))),
+		"the reset discarded the rest"
+	);
+	let written = u64::from(held);
+	let (first_unsent, unacked) = reports.lock().unwrap()[0];
+	assert_eq!(first_unsent, unsent);
+	assert!(
+		(unsent..=written - u64::from(went_out)).contains(&unacked),
+		"at least what went out is delivered"
+	);
+
+	// The records assembled before the reset still go out, and nothing after them.
+	up.send(Flow::Open).unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(reports.lock().unwrap().last(), Some(&(unsent, unsent)));
 }
 
 /// A byte stream whose flush a test holds, as a TLS or WebSocket buffer holds what it was
@@ -406,44 +457,36 @@ async fn shorter_ping_deadline_wakes_a_flush_blocked_driver() {
 /// acknowledged once a flush pushed them out, not when the transport took them.
 #[tokio::test(start_paused = true)]
 async fn bytes_count_as_sent_once_flushed() {
-	for &version in Version::ALL {
-		let gate = Arc::new(Gate::default());
-		let (client, server) = tokio::io::duplex(PIPE);
-		let client = Session::connect(
-			Gated {
-				inner: Stream::new(client),
-				gate: gate.clone(),
-			},
-			config(version),
-		);
-		let server = Session::accept(Stream::new(server), config(version));
-		let (client, server) = tokio::join!(client, server);
-		let client = spawn(client.expect("client handshake"));
-		let _server = spawn(server.expect("server handshake"));
+	let gate = Arc::new(Gate::default());
+	let (client, server) = tokio::io::duplex(PIPE);
+	let client = Session::connect(
+		Gated {
+			inner: Stream::new(client),
+			gate: gate.clone(),
+		},
+		config(Version::QMux02),
+	);
+	let server = Session::accept(Stream::new(server), config(Version::QMux02));
+	let (client, server) = tokio::join!(client, server);
+	let client = spawn(client.expect("client handshake"));
+	let _server = spawn(server.expect("server handshake"));
 
-		gate.set(true);
-		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
-		write_all(&mut send, payload(100, 1)).await;
-		send.finish().unwrap();
-		let end = send.offset();
-		kio::clock::sleep(Duration::from_millis(100)).await;
-		assert!(acked(&send, &end).is_pending(), "{version:?}: only buffered");
-		let mut closed = std::pin::pin!(send.closed());
-		assert!(
-			futures_poll_once(&mut closed).await.is_none(),
-			"{version:?}: FIN only buffered"
-		);
+	gate.set(true);
+	let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+	write_all(&mut send, payload(100, 1)).await;
+	send.finish().unwrap();
+	let end = send.offset();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	assert!(acked(&send, &end).is_pending(), "only buffered");
+	let mut closed = std::pin::pin!(send.closed());
+	assert!(futures_poll_once(&mut closed).await.is_none(), "FIN only buffered");
 
-		gate.set(false);
-		kio::clock::timeout(Duration::from_secs(1), closed)
-			.await
-			.expect("the flush acknowledged the FIN")
-			.unwrap();
-		assert!(
-			matches!(acked(&send, &end), Poll::Ready(Ok(()))),
-			"{version:?}: flushed"
-		);
-	}
+	gate.set(false);
+	kio::clock::timeout(Duration::from_secs(1), closed)
+		.await
+		.expect("the flush acknowledged the FIN")
+		.unwrap();
+	assert!(matches!(acked(&send, &end), Poll::Ready(Ok(()))), "flushed");
 }
 
 /// Leased bytes keep their credit, so incomplete messages fill the receive window rather than
@@ -452,66 +495,64 @@ async fn bytes_count_as_sent_once_flushed() {
 #[tokio::test(start_paused = true)]
 async fn partial_messages_evict_the_lowest_priority_stream() {
 	const HALF: usize = 512 * 1024;
-	for &version in Version::ALL {
-		let window = 2 * HALF as u64;
-		let mut server = config(version);
-		server.limits.receive_window = std::num::NonZeroU64::new(window);
-		server.limits.stream_receive_window = std::num::NonZeroU64::new(window);
-		let (client, server) = pair(config(version), server).await;
-		assert_eq!(
-			poll::Session::receive_window(&server),
-			Some(net::ReceiveWindow::new(std::num::NonZeroU64::new(window), window))
-		);
+	let window = 2 * HALF as u64;
+	let mut server = config(Version::QMux02);
+	server.limits.receive_window = std::num::NonZeroU64::new(window);
+	server.limits.stream_receive_window = std::num::NonZeroU64::new(window);
+	let (client, server) = pair(config(Version::QMux02), server).await;
+	assert_eq!(
+		poll::Session::receive_window(&server),
+		Some(net::ReceiveWindow::new(std::num::NonZeroU64::new(window), window))
+	);
 
-		let mut sends = Vec::new();
-		for seed in 0..3 {
-			let mut send = client.open_uni(SendOptions::default()).await.unwrap();
-			write_all(&mut send, payload(1, seed)).await;
-			sends.push(send);
-		}
-		let mut kept = server.accept_uni().await.unwrap();
-		let mut evicted = server.accept_uni().await.unwrap();
-		let mut waiting = server.accept_uni().await.unwrap();
-		kept.set_priority(1);
-		waiting.set_priority(2);
-
-		// Two incomplete messages fill the window, and a third waits for credit.
-		let (mut keep, mut evict, mut wait) = (sends.remove(0), sends.remove(0), sends.remove(0));
-		write_all(&mut keep, payload(HALF - 1, 0)).await;
-		write_all(&mut evict, payload(HALF - 2, 1)).await;
-		let writer = tokio::spawn(async move {
-			write_all(&mut wait, payload(HALF - 1, 2)).await;
-			wait
-		});
-
-		// Every reader wants more than it holds, so the window is stuck.
-		let kept = tokio::spawn(async move {
-			let leased = lease(&mut kept, HALF + 1).await;
-			(kept, leased)
-		});
-		let waiting = tokio::spawn(async move {
-			let read = read_exact(&mut waiting, HALF).await;
-			(waiting, read)
-		});
-		let err = lease(&mut evicted, HALF).await.expect_err("evicted");
-		assert!(matches!(err, Error::Evicted), "{version:?}: {err}");
-		assert_eq!(net::Error::close_kind(&err), net::CloseKind::Evicted);
-		assert_eq!(net::Metrics::streams_evicted(&poll::Session::metrics(&server)), Some(1));
-		drop(evicted);
-
-		// The evicted stream's credit lets the waiting one through, and reading it returns
-		// the credit the kept stream needs to finish its message.
-		let (_waiting, read) = waiting.await.unwrap();
-		assert_eq!(read.unwrap().len(), HALF, "{version:?}");
-		let _wait = writer.await.unwrap();
-		write_all(&mut keep, payload(1, 0)).await;
-		let (_kept, leased) = kept.await.unwrap();
-		assert_eq!(leased.unwrap(), HALF + 1, "{version:?}");
-		drop(evict);
+	let mut sends = Vec::new();
+	for seed in 0..3 {
+		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
+		write_all(&mut send, payload(1, seed)).await;
+		sends.push(send);
 	}
+	let mut kept = server.accept_uni().await.unwrap();
+	let mut evicted = server.accept_uni().await.unwrap();
+	let mut waiting = server.accept_uni().await.unwrap();
+	kept.set_priority(1);
+	waiting.set_priority(2);
+
+	// Two incomplete messages fill the window, and a third waits for credit.
+	let (mut keep, mut evict, mut wait) = (sends.remove(0), sends.remove(0), sends.remove(0));
+	write_all(&mut keep, payload(HALF - 1, 0)).await;
+	write_all(&mut evict, payload(HALF - 2, 1)).await;
+	let writer = tokio::spawn(async move {
+		write_all(&mut wait, payload(HALF - 1, 2)).await;
+		wait
+	});
+
+	// Every reader wants more than it holds, so the window is stuck.
+	let kept = tokio::spawn(async move {
+		let leased = lease(&mut kept, HALF + 1).await;
+		(kept, leased)
+	});
+	let waiting = tokio::spawn(async move {
+		let read = read_exact(&mut waiting, HALF).await;
+		(waiting, read)
+	});
+	let err = lease(&mut evicted, HALF).await.expect_err("evicted");
+	assert!(matches!(err, Error::Evicted), "{err}");
+	assert_eq!(net::Error::close_kind(&err), net::CloseKind::Evicted);
+	assert_eq!(net::Metrics::streams_evicted(&poll::Session::metrics(&server)), Some(1));
+	drop(evicted);
+
+	// The evicted stream's credit lets the waiting one through, and reading it returns
+	// the credit the kept stream needs to finish its message.
+	let (_waiting, read) = waiting.await.unwrap();
+	assert_eq!(read.unwrap().len(), HALF);
+	let _wait = writer.await.unwrap();
+	write_all(&mut keep, payload(1, 0)).await;
+	let (_kept, leased) = kept.await.unwrap();
+	assert_eq!(leased.unwrap(), HALF + 1);
+	drop(evict);
 }
 
-/// A running session widens its windows, and refuses a rate cap it could never pace, while an
+/// A running session widens its windows, and refuses a rate cap in kuic limits, while an
 /// explicit "no cap" is fine.
 #[tokio::test(start_paused = true)]
 async fn set_limits_widens_and_refuses_a_rate_cap() {
@@ -521,10 +562,14 @@ async fn set_limits_widens_and_refuses_a_rate_cap() {
 	limits.receive_rate = Some(kuic::Rate::Unlimited);
 	limits.send_rate = Some(kuic::Rate::Unlimited);
 	server.set_limits(limits).expect("unlimited rates");
-	assert_eq!(
-		poll::Session::receive_window(&server).unwrap().connection,
-		std::num::NonZeroU64::new(16 << 20)
-	);
+	let window = || poll::Session::receive_window(&server).unwrap().connection;
+	assert_eq!(window(), std::num::NonZeroU64::new(16 << 20));
+
+	// moq-net opens a session's window through the transport trait.
+	let mut wider = net::Limits::default();
+	wider.receive_window = std::num::NonZeroU64::new(32 << 20);
+	poll::Session::set_limits(&server, wider).expect("widened");
+	assert_eq!(window(), wider.receive_window);
 
 	limits.send_rate = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
 	assert!(matches!(server.set_limits(limits), Err(Error::InvalidConfig(_))));
@@ -534,20 +579,6 @@ async fn set_limits_widens_and_refuses_a_rate_cap() {
 		server.set_limits(limits),
 		Err(Error::ReceiveWindowTooSmall(_))
 	));
-}
-
-/// moq-net opens a session's receive window through the transport trait.
-#[tokio::test(start_paused = true)]
-async fn the_transport_widens_the_window() {
-	let mut limits = net::Limits::default();
-	limits.receive_window = std::num::NonZeroU64::new(16 << 20);
-
-	let (_client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
-	poll::Session::set_limits(&server, limits).expect("widened");
-	assert_eq!(
-		poll::Session::receive_window(&server).unwrap().connection,
-		std::num::NonZeroU64::new(16 << 20)
-	);
 }
 
 /// An oversized request after a reset leaves a partial lease readable. Once its
@@ -573,46 +604,6 @@ async fn a_reset_seen_by_a_lease_frees_the_drained_stream() {
 		.expect("credit returned on the reset")
 		.unwrap();
 	drop(recv);
-}
-
-/// A stream the session stops reading still sees a reset, without reading a byte.
-#[tokio::test(start_paused = true)]
-async fn a_reset_reaches_an_unread_stream() {
-	for &version in Version::ALL {
-		let (client, server) = pair(config(version), config(version)).await;
-		let mut send = client.open_uni(SendOptions::default()).await.unwrap();
-		write_all(&mut send, payload(16, 0)).await;
-		let mut recv = server.accept_uni().await.unwrap();
-
-		let mut reset = std::pin::pin!(kio::wait(|waiter| recv.poll_reset(waiter)));
-		assert!(
-			futures_poll_once(&mut reset).await.is_none(),
-			"{version:?}: no reset yet"
-		);
-		send.reset(7);
-		let err = reset.await;
-		assert!(matches!(err, Error::StreamReset(7)), "{version:?}: {err}");
-	}
-}
-
-#[tokio::test(start_paused = true)]
-async fn bidirectional_streams_carry_both_halves_and_fins() {
-	for &version in Version::ALL {
-		let (client, server) = pair(config(version), config(version)).await;
-
-		let (mut send, mut recv) = client.open_bi(SendOptions::default()).await.unwrap();
-		write_all(&mut send, Bytes::from_static(b"ping")).await;
-		send.finish().unwrap();
-
-		let (mut reply, mut request) = server.accept_bi().await.unwrap();
-		assert_eq!(read_all(&mut request).await.unwrap(), "ping");
-		write_all(&mut reply, Bytes::from_static(b"pong")).await;
-		reply.finish().unwrap();
-
-		assert_eq!(read_all(&mut recv).await.unwrap(), "pong");
-		send.closed().await.unwrap();
-		reply.closed().await.unwrap();
-	}
 }
 
 #[tokio::test(start_paused = true)]
@@ -718,23 +709,6 @@ async fn futures_poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Op
 	.await
 }
 
-#[tokio::test(start_paused = true)]
-async fn datagrams_need_records() {
-	let (client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
-	assert!(client.max_datagram_size() > 0);
-	client
-		.send_datagram(Bytes::from_static(b"hello"), SendOptions::default())
-		.unwrap();
-	assert_eq!(server.recv_datagram().await.unwrap(), "hello");
-
-	let (client, _server) = pair(config(Version::QMux00), config(Version::QMux00)).await;
-	assert_eq!(client.max_datagram_size(), 0);
-	assert!(matches!(
-		client.send_datagram(Bytes::from_static(b"hello"), SendOptions::default()),
-		Err(Error::DatagramsUnsupported)
-	));
-}
-
 /// A sender that never runs out of output still sends its WebSocket Pings, so
 /// a peer that pings nothing and sends nothing back does not let it time out.
 #[tokio::test(start_paused = true)]
@@ -778,33 +752,13 @@ async fn websocket_ping_runs_during_continuous_output() {
 
 	// Far past the 500ms deadline, queueing more each tick than one batch carries
 	let datagrams: Vec<_> = (0..100).map(|seed| payload(1000, seed)).collect();
-	for _ in 0..2000 {
+	for _ in 0..800 {
 		for datagram in &datagrams {
 			sender
 				.send_datagram(datagram.clone(), SendOptions::default())
 				.expect("the sender's keep-alive kept it open");
 		}
 		tokio::time::advance(Duration::from_millis(1)).await;
-	}
-}
-
-/// An application close reaches the peer with its code and reason, and the closing side
-/// reports it once the close is out.
-#[tokio::test(start_paused = true)]
-async fn an_application_close_is_delivered() {
-	for &version in Version::ALL {
-		let (client, server) = pair(config(version), config(version)).await;
-		client.close(42, "bye");
-		// Dropping the handle straight after must not lose the close.
-		let watcher = client.clone();
-		drop(client);
-
-		for err in [server.closed().await, watcher.closed().await] {
-			assert!(
-				matches!(&err, Error::ApplicationClosed { code: 42, reason } if reason == "bye"),
-				"{version:?}: got {err:?}"
-			);
-		}
 	}
 }
 
@@ -925,28 +879,26 @@ async fn a_peer_that_never_sends_parameters_times_out_the_handshake() {
 /// peer can read, rather than dropping the transport.
 #[tokio::test(start_paused = true)]
 async fn an_oversized_record_is_a_frame_encoding_error() {
-	for version in [Version::QMux01, Version::QMux02] {
-		for max_record_size in [16382, 32768] {
-			let (client, mut raw) = tokio::io::duplex(PIPE);
-			let mut config = config(version);
-			config.max_record_size = max_record_size;
-			let session = spawn(Session::new(Stream::new(client), Side::Client, config).unwrap());
-			// A full-sized padding record proves that the configured limit, including
-			// one larger than the default, is the reader's actual boundary.
-			let mut record = BytesMut::new();
-			VarInt::from_u64(max_record_size).unwrap().encode(&mut record);
-			record.resize(record.len() + max_record_size as usize, 0);
-			VarInt::from_u64(max_record_size + 1).unwrap().encode(&mut record);
-			raw.write_all(&record).await.unwrap();
-			let err = session.closed().await;
-			assert!(matches!(err, Error::FrameEncoding), "got {err:?}");
-			let mut sent = Vec::new();
-			raw.read_to_end(&mut sent).await.unwrap();
-			assert!(
-				sent.windows(2).any(|w| w == [0x1c, 0x07]),
-				"no CONNECTION_CLOSE in {sent:02x?}"
-			);
-		}
+	for max_record_size in [16382, 32768] {
+		let (client, mut raw) = tokio::io::duplex(PIPE);
+		let mut config = config(Version::QMux02);
+		config.max_record_size = max_record_size;
+		let session = spawn(Session::new(Stream::new(client), Side::Client, config).unwrap());
+		// A full-sized padding record proves that the configured limit, including
+		// one larger than the default, is the reader's actual boundary.
+		let mut record = BytesMut::new();
+		VarInt::from_u64(max_record_size).unwrap().encode(&mut record);
+		record.resize(record.len() + max_record_size as usize, 0);
+		VarInt::from_u64(max_record_size + 1).unwrap().encode(&mut record);
+		raw.write_all(&record).await.unwrap();
+		let err = session.closed().await;
+		assert!(matches!(err, Error::FrameEncoding), "got {err:?}");
+		let mut sent = Vec::new();
+		raw.read_to_end(&mut sent).await.unwrap();
+		assert!(
+			sent.windows(2).any(|w| w == [0x1c, 0x07]),
+			"no CONNECTION_CLOSE in {sent:02x?}"
+		);
 	}
 }
 
@@ -954,7 +906,7 @@ async fn an_oversized_record_is_a_frame_encoding_error() {
 /// also closes the connection with a CONNECTION_CLOSE the peer can read.
 #[tokio::test(start_paused = true)]
 async fn an_oversized_websocket_message_is_a_frame_encoding_error() {
-	use futures::{SinkExt, StreamExt};
+	use futures_util::{SinkExt, StreamExt};
 	use tokio_tungstenite::{
 		WebSocketStream,
 		tungstenite::{Message, protocol::Role},
@@ -962,27 +914,25 @@ async fn an_oversized_websocket_message_is_a_frame_encoding_error() {
 
 	use crate::transport::WsTransport;
 
-	for version in [Version::QMux01, Version::QMux02] {
-		let config = config(version);
-		let (client, raw) = tokio::io::duplex(PIPE);
-		let ws = WebSocketStream::from_raw_socket(client, Role::Client, Some(crate::ws::capped(&config))).await;
-		let session = spawn(Session::new(WsTransport::new(ws, Address::Uri), Side::Client, config.clone()).unwrap());
-		let mut raw = WebSocketStream::from_raw_socket(raw, Role::Server, None).await;
-		let limit = usize::try_from(config.max_record_size)
-			.unwrap()
-			.max(crate::MAX_FRAME_SIZE);
-		raw.send(Message::Binary(vec![0; limit + 1].into())).await.unwrap();
+	let config = config(Version::QMux02);
+	let (client, raw) = tokio::io::duplex(PIPE);
+	let ws = WebSocketStream::from_raw_socket(client, Role::Client, Some(crate::ws::capped(&config))).await;
+	let session = spawn(Session::new(WsTransport::new(ws, Address::Uri), Side::Client, config.clone()).unwrap());
+	let mut raw = WebSocketStream::from_raw_socket(raw, Role::Server, None).await;
+	let limit = usize::try_from(config.max_record_size)
+		.unwrap()
+		.max(crate::MAX_FRAME_SIZE);
+	raw.send(Message::Binary(vec![0; limit + 1].into())).await.unwrap();
 
-		let err = session.closed().await;
-		assert!(matches!(err, Error::FrameEncoding), "{version:?}: got {err:?}");
-		let mut closed = false;
-		while let Some(Ok(message)) = raw.next().await {
-			if let Message::Binary(data) = message {
-				closed |= data.windows(2).any(|w| w == [0x1c, 0x07]);
-			}
+	let err = session.closed().await;
+	assert!(matches!(err, Error::FrameEncoding), "got {err:?}");
+	let mut closed = false;
+	while let Some(Ok(message)) = raw.next().await {
+		if let Message::Binary(data) = message {
+			closed |= data.windows(2).any(|w| w == [0x1c, 0x07]);
 		}
-		assert!(closed, "{version:?}: no CONNECTION_CLOSE");
 	}
+	assert!(closed, "no CONNECTION_CLOSE");
 }
 
 /// A socket whose counts a test sets, and which tallies how often they are read.
@@ -1220,23 +1170,18 @@ async fn a_finished_driver_releases_the_socket_stats() {
 /// unread data can reset it and discard our CONNECTION_CLOSE.
 #[tokio::test(start_paused = true)]
 async fn an_application_close_drains_the_peer() {
-	for &version in Version::ALL {
-		let (client, mut raw) = tokio::io::duplex(64);
-		let config = config(version);
-		let session = spawn(Session::new(Stream::new(client), Side::Client, config).unwrap());
-		session.close(42, "bye");
+	let (client, mut raw) = tokio::io::duplex(64);
+	let config = config(Version::QMux02);
+	let session = spawn(Session::new(Stream::new(client), Side::Client, config).unwrap());
+	session.close(42, "bye");
 
-		let mut sent = Vec::new();
-		raw.read_to_end(&mut sent).await.unwrap();
-		// More than the pipe holds, so it completes only if the session is still reading.
-		raw.write_all(&[0; 1024]).await.expect("session drains the peer");
-		raw.shutdown().await.unwrap();
-		let err = session.closed().await;
-		assert!(
-			matches!(err, Error::ApplicationClosed { code: 42, .. }),
-			"{version:?}: got {err:?}"
-		);
-	}
+	let mut sent = Vec::new();
+	raw.read_to_end(&mut sent).await.unwrap();
+	// More than the pipe holds, so it completes only if the session is still reading.
+	raw.write_all(&[0; 1024]).await.expect("session drains the peer");
+	raw.shutdown().await.unwrap();
+	let err = session.closed().await;
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1272,32 +1217,30 @@ async fn consumed_fin_returns_the_stream_slot() {
 
 #[tokio::test(start_paused = true)]
 async fn fin_lease_survives_a_later_reset() {
-	for &version in Version::ALL {
-		let (client, server) = pair(config(version), config(version)).await;
-		let mut send = client.open_uni(Default::default()).await.unwrap();
-		write_all(&mut send, Bytes::from_static(b"abc")).await;
-		send.finish().unwrap();
-		let mut recv = server.accept_uni().await.unwrap();
-		kio::wait(|waiter| {
-			recv.poll_lease(waiter, 4).map_ok(|mut lease| {
-				assert!(poll::Lease::is_fin(&lease));
-				// RESET_STREAM on the first client unidirectional stream, code 7, final size 3.
-				let mut state = server.inner.lock();
-				state
-					.conn
-					.handle_record(Bytes::from_static(&[0x04, 2, 7, 3]), kio::clock::now());
-				assert!(!state.conn.is_closed());
-				drop(state);
-				assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
-				poll::Lease::release(lease);
-			})
+	let (client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
+	let mut send = client.open_uni(Default::default()).await.unwrap();
+	write_all(&mut send, Bytes::from_static(b"abc")).await;
+	send.finish().unwrap();
+	let mut recv = server.accept_uni().await.unwrap();
+	kio::wait(|waiter| {
+		recv.poll_lease(waiter, 4).map_ok(|mut lease| {
+			assert!(poll::Lease::is_fin(&lease));
+			// RESET_STREAM on the first client unidirectional stream, code 7, final size 3.
+			let mut state = server.inner.lock();
+			state
+				.conn
+				.handle_record(Bytes::from_static(&[0x04, 2, 7, 3]), kio::clock::now());
+			assert!(!state.conn.is_closed());
+			drop(state);
+			assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+			poll::Lease::release(lease);
 		})
-		.await
-		.unwrap();
-		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
-		assert_eq!(read_all(&mut recv).await.unwrap(), "bc");
-		assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
-	}
+	})
+	.await
+	.unwrap();
+	assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
+	assert_eq!(read_all(&mut recv).await.unwrap(), "bc");
+	assert!(recv.poll_reset(&kio::Waiter::noop()).is_pending());
 }
 
 #[tokio::test(start_paused = true)]

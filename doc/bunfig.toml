@@ -1,3 +1,3 @@
 [test]
-# A test fails when a timer fires on the host clock, unless it called hostTime().
+# A test fails on a host-clock read or timer unless it installs Manual or calls hostTime().
 preload = ["../js/clock/src/preload.ts"]

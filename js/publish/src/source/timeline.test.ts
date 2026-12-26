@@ -1,6 +1,15 @@
-import { describe, expect, test } from "bun:test";
-import { Duration, Instant } from "@moq/clock";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Duration, type Installed, Instant } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Timeline } from "./timeline.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const micro = (value: number): Duration => Duration.micros(value);
 // A point on the clock, `value` microseconds past its origin.

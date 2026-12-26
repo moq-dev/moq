@@ -1,13 +1,13 @@
 //! Rotate the dial's token over a live simulated peer. Race shutdown with
 //! replacement SETUP and with retirement of the predecessor.
 use crate::{
-	cluster::{Cluster, Credential, DialTarget},
+	cluster::{Cluster, DialTarget, token::Credential},
 	shutdown::Observer,
 	sim,
 };
-use futures::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt};
 use kio::clock::sim::{idle, run_seeded, spawn};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -54,15 +54,15 @@ impl Handoff {
 		drop(spawn(async move { driver.run().await.unwrap() }));
 		let cluster = cluster.with_connect(Default::default(), Default::default());
 		let target = DialTarget::parse(&net.url("b")).unwrap();
-		let own = tokio::sync::watch::Sender::new(Some("old".to_owned()));
-		let credential = Credential::new(
-			&target,
-			own.subscribe(),
-			&tokio::sync::watch::Sender::new(None).subscribe(),
-		);
+		let key = target.key.clone();
+		let own = tokio::sync::watch::Sender::new(DialTarget {
+			token: Some("old".to_owned()),
+			..target
+		});
+		let credential = Credential::new(own.subscribe(), &tokio::sync::watch::Sender::new(None).subscribe());
 		let nodes = &cluster.shared.nodes;
-		let dial = nodes.dial(&target.key);
-		let supervisor = spawn(cluster.clone().supervise_remote(credential, target, dial));
+		let dial = nodes.dial(&key);
+		let supervisor = spawn(cluster.clone().supervise_remote(credential, dial));
 		let old = accept(setup().await.0).await;
 		idle().await;
 		let connections = || {
@@ -83,7 +83,7 @@ impl Handoff {
 		// Removing the only token requires a fresh connection on every version.
 		let mut events = self.history.iter().copied().peekable();
 		assert_eq!(events.next(), Some(Rotate));
-		own.send_replace(None);
+		own.send_modify(|target| target.token = None);
 		let (pending, link) = setup().await;
 		assert!(!link.is_closed());
 		// Keep the unanswered handshake alive through drain so the server
@@ -170,7 +170,7 @@ fn dial_replacement_and_shutdown() {
 	std::thread::Builder::new()
 		.stack_size(32 * 1024 * 1024)
 		.spawn(|| {
-			kla::checker(Handoff::default())
+			klaw::checker(Handoff::default())
 				.exact()
 				.live(&[
 					Property::<Handoff>::leads_to("old session leaves", |s| s.history.contains(&Rotate), |s| s.retired),

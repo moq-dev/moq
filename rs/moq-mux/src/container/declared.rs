@@ -215,6 +215,11 @@ impl<T> DeclaredClock<T> {
 		self.highest.last().map(|&(tick, _)| tick)
 	}
 
+	/// The frame held longest, the next in decode order.
+	pub(crate) fn front(&self) -> Option<&T> {
+		self.held.front().map(|(item, _)| item)
+	}
+
 	/// The newest frame still waiting for its decode slot.
 	pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
 		self.held.back_mut().map(|(item, _)| item)

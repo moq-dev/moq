@@ -54,7 +54,8 @@ use threaded::Inner;
 /// mid-decode never parks the executor that dropped it behind VideoToolbox.
 /// Elsewhere drop blocks until that teardown completes, so the Windows COM
 /// apartment and any hardware session are released by the time it returns. A
-/// codec wedged in a call stalls the drop there.
+/// codec wedged in a call stalls the drop there. Cancelling
+/// [`open`](Self::open) follows the same rule.
 pub struct Sink(Inner);
 
 impl Sink {
@@ -83,7 +84,8 @@ impl Sink {
 	/// Pop the oldest ready frame, or `None` while the decoder holds the rest.
 	///
 	/// Call until it returns `None` after each [`decode`](Self::decode) and
-	/// [`flush`](Self::flush).
+	/// [`flush`](Self::flush), failed ones included: either can ready pictures and
+	/// then fail.
 	pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
 		self.0.receive()
 	}
@@ -95,6 +97,11 @@ impl Sink {
 	/// thread like [`decode`](Self::decode).
 	pub async fn flush(&mut self) -> Result<(), Error> {
 		self.0.flush().await
+	}
+
+	/// [`Decoder::lost`](super::Decoder::lost) as of the last [`decode`](Self::decode) or [`flush`](Self::flush).
+	pub fn lost(&self) -> u64 {
+		self.0.lost()
 	}
 }
 
@@ -114,11 +121,19 @@ mod threaded {
 			payload: Bytes,
 			timestamp: Timestamp,
 			keyframe: bool,
-			resp: oneshot::Sender<Result<(), Error>>,
+			resp: oneshot::Sender<Result<Served, Error>>,
 		},
 		Flush {
-			resp: oneshot::Sender<Result<(), Error>>,
+			resp: oneshot::Sender<Result<Served, Error>>,
 		},
+	}
+
+	/// What a request left behind: its own outcome, and [`Decoder::lost`] after it.
+	///
+	/// The count travels beside the outcome, so a failed request reports it too.
+	struct Served {
+		outcome: Result<(), Error>,
+		lost: u64,
 	}
 
 	/// Move everything the decoder has ready into `queue`.
@@ -158,17 +173,24 @@ mod threaded {
 					keyframe,
 					resp,
 				} => {
-					let decoded = decoder
-						.decode(&payload, timestamp, keyframe)
-						.and_then(|()| collect(&mut decoder, &queue));
-					let _ = resp.send(decoded);
+					// Collected even when the decode failed, so a stream whose every access unit
+					// fails leaves no pictures piling up in the decoder.
+					let decoded = decoder.decode(&payload, timestamp, keyframe);
+					let collected = collect(&mut decoder, &queue);
+					let _ = resp.send(Ok(Served {
+						outcome: decoded.and(collected),
+						lost: decoder.lost(),
+					}));
 				}
 				Request::Flush { resp } => {
 					// Collected even when the flush failed, so the pictures it readied come out
 					// ahead of whatever the caller queues behind the drain.
 					let flushed = decoder.flush();
 					let collected = collect(&mut decoder, &queue);
-					let _ = resp.send(flushed.and(collected));
+					let _ = resp.send(Ok(Served {
+						outcome: flushed.and(collected),
+						lost: decoder.lost(),
+					}));
 				}
 			}
 		}
@@ -179,6 +201,8 @@ mod threaded {
 	pub struct Inner {
 		worker: Worker<Request, String>,
 		queue: Queue<Frame>,
+		/// [`Decoder::lost`] as of the last request served.
+		lost: u64,
 	}
 
 	impl Inner {
@@ -193,7 +217,7 @@ mod threaded {
 				run(catalog, config, filled, ready, requests)
 			})
 			.await?;
-			Ok(Self { worker, queue })
+			Ok(Self { worker, queue, lost: 0 })
 		}
 
 		pub fn name(&self) -> &str {
@@ -201,14 +225,25 @@ mod threaded {
 		}
 
 		pub async fn decode(&mut self, payload: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
-			self.worker
+			let served = self
+				.worker
 				.request(|resp| Request::Decode {
 					payload,
 					timestamp,
 					keyframe,
 					resp,
 				})
-				.await
+				.await?;
+			self.served(served)
+		}
+
+		fn served(&mut self, served: Served) -> Result<(), Error> {
+			self.lost = served.lost;
+			served.outcome
+		}
+
+		pub fn lost(&self) -> u64 {
+			self.lost
 		}
 
 		pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
@@ -216,7 +251,8 @@ mod threaded {
 		}
 
 		pub async fn flush(&mut self) -> Result<(), Error> {
-			self.worker.request(|resp| Request::Flush { resp }).await
+			let served = self.worker.request(|resp| Request::Flush { resp }).await?;
+			self.served(served)
 		}
 	}
 }
@@ -309,6 +345,49 @@ mod tests {
 		);
 	}
 
+	/// The sink reports its decoder's count as of each call, a mid-stream join adds nothing to it,
+	/// and neither a flush nor the next keyframe resets it.
+	#[test]
+	fn lost_pictures_are_counted_across_recovery_and_flush() {
+		let mut config = Config::new();
+		config.backend = Backend::Named("kodecs-h264".into());
+		let units = super::super::conformance::split(include_bytes!("test_data/seq_64x64_pattern_5f.h264"));
+		let mut sink = pollster::block_on(Sink::open(&probe_catalog(), &config)).unwrap();
+		let decode = |sink: &mut Sink, index: usize, payload: Bytes| {
+			pollster::block_on(sink.decode(payload, at(index as u64), units[index].keyframe)).unwrap();
+			sink.lost()
+		};
+		let clean = |index: usize| units[index].payload.clone();
+
+		assert_eq!(
+			decode(&mut sink, 1, clean(1)),
+			0,
+			"a delta before any keyframe is a join"
+		);
+		assert_eq!(decode(&mut sink, 0, clean(0)), 0);
+		assert_eq!(decode(&mut sink, 1, clean(1).slice(..12)), 1);
+		assert_eq!(decode(&mut sink, 2, clean(2)), 2, "its reference is missing");
+		assert_eq!(decode(&mut sink, 4, clean(4)), 2, "the next keyframe recovers");
+		pollster::block_on(sink.flush()).unwrap();
+		assert_eq!(sink.lost(), 2, "a flush resets nothing");
+	}
+
+	/// The pictures a failed decode readied come out with its error, so a stream whose every
+	/// access unit fails holds none of them in the decoder.
+	#[test]
+	fn a_failed_decode_hands_over_its_pictures() {
+		let mut config = Config::new();
+		config.backend = Backend::Named(probe::BUFFERED_NAME.into());
+		let mut sink = pollster::block_on(Sink::open(&probe_catalog(), &config)).unwrap();
+		let mut decode = |payload: &'static [u8], index| {
+			let decoded = pollster::block_on(sink.decode(Bytes::from_static(payload), at(index), true));
+			(decoded.is_ok(), sink.receive().unwrap().map(|frame| frame.timestamp))
+		};
+
+		assert_eq!(decode(b"au", 0), (true, None));
+		assert_eq!(decode(probe::CORRUPT, 1), (false, Some(at(0))));
+	}
+
 	/// Regression: a reader closed mid-decode drops its sink on whichever
 	/// executor thread ran it. On macOS and iOS that drop returns at once rather
 	/// than waiting out the codec's current call, which would park the binding's
@@ -323,7 +402,10 @@ mod tests {
 
 		pollster::block_on(async {
 			let mut flush = Box::pin(sink.flush());
-			assert!(futures::poll!(flush.as_mut()).is_pending(), "the flush should be held");
+			assert!(
+				futures_util::poll!(flush.as_mut()).is_pending(),
+				"the flush should be held"
+			);
 			probe::flush_entered().await;
 		});
 

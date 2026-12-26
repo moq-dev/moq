@@ -56,6 +56,9 @@ pub(super) struct Candidate {
 	/// through its debounce once its session closes (see [`Front::waiting`]) and updates
 	/// in place on route moves, so an `Unroutable` answer strands even when minted.
 	pub claim: bool,
+	/// Whether the route drains ([`RouteInfo::draining`](crate::origin::RouteInfo::draining)),
+	/// so no standby watches it: the subscription would hold up the relay leaving.
+	pub draining: bool,
 }
 
 /// Why an upstream request through a route did not produce a source.
@@ -141,6 +144,17 @@ pub(super) enum Event {
 	/// `track`'s standby examined the route it watches for a judge's sweep ([`super::rival`]):
 	/// on to the next, with its patience as it stands.
 	Sweep { track: track::Key },
+}
+
+/// The route a track comes from; see [`Front::upstream`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Upstream {
+	/// It was asked, and has no source yet.
+	Asked,
+	/// Its source, by id.
+	Source(u64),
+	/// None is left.
+	None,
 }
 
 /// What the driver does in the world.
@@ -318,8 +332,8 @@ pub(super) struct Front {
 	/// route lost waits for.
 	moves: u64,
 	/// How many of those moves left the serving route winning with no takeover pending and its
-	/// claim still holding the path: the news a fetched group its route lost waits for, as it
-	/// has no copy of its own for [`Self::unstrand`] to ask again.
+	/// claim still holding the path: the news a group its route lost waits for, as
+	/// [`Self::unstrand`] asks again only for whole tracks.
 	news: u64,
 	/// Routes excluded from selection: their source ended while still advertised.
 	excluded: HashSet<u64>,
@@ -353,6 +367,49 @@ pub(super) struct Front {
 	/// How many tracks use each alternate route, for a standby, a detour, or a copy they ask or
 	/// read: an alternate is held exactly while one does.
 	uses: BTreeMap<u64, usize>,
+}
+
+impl Event {
+	/// The track it is about, if one.
+	pub(super) fn track(&self) -> Option<&track::Key> {
+		match self {
+			Self::TrackAssigned { track, .. }
+			| Self::TrackInfo { track, .. }
+			| Self::TrackEnded { track, .. }
+			| Self::Wanted { track }
+			| Self::Unwanted { track, .. }
+			| Self::Forgotten { track }
+			| Self::Lagged { track }
+			| Self::Quiet { track }
+			| Self::Sweep { track } => Some(track),
+			Self::Selected { .. }
+			| Self::Resolved { .. }
+			| Self::SourceClosed { .. }
+			| Self::Deadline { .. }
+			| Self::Held
+			| Self::Unheld
+			| Self::Retired
+			| Self::Closed
+			| Self::Alternates { .. }
+			| Self::AlternateResolved { .. } => None,
+		}
+	}
+}
+
+impl Action {
+	/// The track whose copy it moves, if one.
+	pub(super) fn moves(&self) -> Option<&track::Key> {
+		match self {
+			Self::Query { track, .. }
+			| Self::Splice { track, .. }
+			| Self::Park { track }
+			| Self::Reroute { track, .. }
+			| Self::Conclude { track }
+			| Self::Finish { track }
+			| Self::Abort { track, .. } => Some(track),
+			_ => None,
+		}
+	}
 }
 
 impl Front {
@@ -434,6 +491,19 @@ impl Front {
 	/// The route an upstream request is in flight through, if any.
 	pub(super) fn asking(&self) -> Option<u64> {
 		self.upstream.map(|upstream| upstream.route)
+	}
+
+	/// The source `name` comes from now that a route is selected: its detour's, or the serving
+	/// one, whose copy may have yet to replace the one its readers read. While another route is
+	/// asked to replace that, it has none.
+	pub(super) fn upstream(&self, name: &track::Key) -> Upstream {
+		let source = self.tracks.get(name).and_then(|track| self.track_source(track));
+		let detoured = self.tracks.get(name).is_some_and(|track| track.detour.is_some());
+		match source {
+			_ if self.upstream.is_some() && !detoured => Upstream::Asked,
+			Some(source) => Upstream::Source(source),
+			None => Upstream::None,
+		}
 	}
 
 	/// How many times the table moved while the serving route still won; see the field.
@@ -643,6 +713,9 @@ impl Front {
 		self.superseded = superseded;
 		self.moves += 1;
 		let serving_route = self.serving.map(|(_, serving)| serving.route);
+		if let Some(best) = &best {
+			self.refresh_draining(best);
+		}
 		match best {
 			// The serving route is still the best one. The table moved, which is the
 			// evidence a track it lost waits for: ask it again, as for a track that waited
@@ -714,6 +787,7 @@ impl Front {
 
 	fn attach(&mut self, source: u64, candidate: Candidate, actions: &mut Vec<Action>) {
 		if let Some((old, _)) = self.serving.take() {
+			kio::sim_sometimes!("a route is replaced while it serves");
 			actions.push(Action::Detach {
 				source: old,
 				drain: false,
@@ -1045,10 +1119,6 @@ impl Front {
 		let strands = self.strands();
 		let claim_lost = self.claim_lost();
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
-		// A draining copy read again is read from its own route.
-		let back = (self.tracks.get(&name))
-			.and_then(|track| track.draining)
-			.and_then(|draining| self.alternate_route(draining));
 		let track = self.tracks.get_mut(&name).expect("refusing a known track");
 		track.state = TrackState::Idle;
 		// A closing source's answer is not a verdict: it is on its way out and its
@@ -1065,17 +1135,14 @@ impl Front {
 		// else of the identity answers for it. A track that delivered still waits, as
 		// [`Self::refuse_stranded`] leaves it.
 		if refusal.error().unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
-			if let Some(draining) = track.draining {
-				track.state = TrackState::Spliced { source: draining };
-				track.detour = back;
-			} else if !serving {
-				self.redispatch(name, actions);
-				return;
-			}
 			if serving {
 				// Kept for the track's end, should the route's identity lose the path.
 				track.refusal = Some(refusal);
-				self.strand(name, source, actions);
+				self.read_back(&name);
+				self.strand(name.clone(), source, actions);
+				self.escape(name, actions);
+			} else if !self.read_back(&name) {
+				self.redispatch(name, actions);
 			}
 			return;
 		}
@@ -1086,12 +1153,47 @@ impl Front {
 		});
 		// A source being replaced still serves it: keep reading that copy, and the
 		// refusal stands once it runs out.
-		if let Some(draining) = track.draining {
-			track.state = TrackState::Spliced { source: draining };
-			track.detour = back;
-			return;
+		if !self.read_back(&name) {
+			self.fail_over(name, actions);
 		}
-		self.fail_over(name, actions);
+	}
+
+	/// Move `name`, stranded with no copy left to read, to the first alternate its standby may take
+	/// that is attached, if any, rather than wait for the table to move.
+	fn escape(&mut self, name: track::Key, actions: &mut Vec<Action>) {
+		let track = self.tracks.get(&name).expect("moving a known track");
+		let (TrackState::Idle, Some(from)) = (&track.state, self.serving_route()) else {
+			return;
+		};
+		let alternate = (self.standby_routes(&name, track).into_iter())
+			.find_map(|route| self.alternate_source(route).map(|source| (route, source)));
+		if let Some((route, source)) = alternate {
+			self.detour(name, from, route, source, actions);
+		}
+	}
+
+	/// Return `name`, whose query failed, to the copy it left, if that still drains: read again on
+	/// the route it came from, which is no longer demoted. A copy whose source is still held, on
+	/// an alternate route or as the serving one, drains no longer, so its end is the track's to
+	/// recover from; a detached one still runs out. Whether there was one.
+	fn read_back(&mut self, name: &track::Key) -> bool {
+		let track = self.tracks.get(name).expect("returning a known track");
+		let Some(source) = track.draining else {
+			return false;
+		};
+		let detour = self.alternate_route(source);
+		let held = detour.is_some() || self.serving() == Some(source);
+		let route = detour.or(self.serving_route());
+		let track = self.tracks.get_mut(name).expect("returning a known track");
+		track.state = TrackState::Spliced { source };
+		track.detour = detour;
+		if held {
+			track.draining = None;
+		}
+		if let Some(route) = route {
+			track.demoted.remove(&route);
+		}
+		true
 	}
 
 	/// A copy of `name` failed: while a switch to another route is under way, the
@@ -1225,16 +1327,18 @@ impl Front {
 		}
 	}
 
-	/// Ask the serving `source` again for `name`, stranded on it. One still read from a
-	/// draining copy keeps reading it until the answer, as during any handover.
+	/// Ask the serving `source` again for `name`, stranded on it. One read from another copy
+	/// leaves its detour and drains that copy until the answer, as during any handover.
 	fn ask_again(&mut self, name: track::Key, source: u64, actions: &mut Vec<Action>) {
 		let serving_closing = self.serving_closing;
 		let track = self.tracks.get_mut(&name).expect("asking a known track again");
 		track.stranded = None;
 		match track.state {
-			TrackState::Spliced { source: draining }
-				if track.draining == Some(draining) && track.wanted && track.ended.is_none() && !serving_closing =>
+			TrackState::Spliced { source: copy }
+				if copy != source && track.wanted && track.ended.is_none() && !serving_closing =>
 			{
+				track.draining = Some(copy);
+				track.detour = None;
 				track.state = TrackState::Querying { source };
 				actions.push(Action::Query { track: name, source });
 			}
@@ -1270,15 +1374,26 @@ impl Front {
 		}
 	}
 
+	/// Take whether `route` drains now, if it is the serving route or the one being asked: each
+	/// was copied from the table when selected, and may start draining since.
+	fn refresh_draining(&mut self, route: &Candidate) {
+		let serving = self.serving.as_mut().map(|(_, serving)| serving);
+		for held in serving.into_iter().chain(self.upstream.as_mut()) {
+			if held.route == route.route {
+				held.draining = route.draining;
+			}
+		}
+	}
+
 	/// The route `track` keeps a standby on: the best route of the identity other than the one
-	/// it reads, past those whose source refused it, moved on once per [`Event::Quiet`]. A
-	/// track that moved off the serving route watches it like any other. A route it moved off
-	/// comes last, never excluded: comparison alone keeps the track where it is while the route
-	/// it reads delivers, and a track whose new route stalls too can still move back. Only a
-	/// read payload track has one, while a serving source stands: a metadata reader never
-	/// branches into standbys of its own. The driver subscribes the standby only while the
-	/// track has a payload subscription, so a relay whose only reader of the track is a
-	/// downstream standby, which holds the track for its info alone, subscribes none.
+	/// it reads, past those that drain or whose source refused it, moved on once per
+	/// [`Event::Quiet`]. A track that moved off the serving route watches it like any other. A
+	/// route it moved off comes last, never excluded: comparison alone keeps the track where it
+	/// is while the route it reads delivers, and a track whose new route stalls too can still
+	/// move back. Only a read payload track has one, while a serving source stands: a metadata
+	/// reader never branches into standbys of its own. The driver subscribes the standby only
+	/// while the track has a payload subscription, so a relay whose only reader of the track is
+	/// a downstream standby, which holds the track for its info alone, subscribes none.
 	fn standby_route(&self, name: &track::Key, track: &Track) -> Option<u64> {
 		let candidates = self.standby_routes(name, track);
 		let index = usize::try_from(track.turn).unwrap_or(usize::MAX) % candidates.len().max(1);
@@ -1290,12 +1405,14 @@ impl Front {
 		if !self.standby || name.meta || !track.wanted || track.ended.is_some() || self.serving_closing {
 			return Vec::new();
 		}
-		let Some(serving) = self.serving_route() else {
+		let Some((_, serving)) = &self.serving else {
 			return Vec::new();
 		};
-		let reading = track.detour.unwrap_or(serving);
+		let reading = track.detour.unwrap_or(serving.route);
 		let (fresh, demoted): (Vec<u64>, Vec<u64>) = std::iter::once(serving)
-			.chain((self.alternates.iter().map(|candidate| candidate.route)).filter(|route| *route != serving))
+			.chain((self.alternates.iter()).filter(|candidate| candidate.route != serving.route))
+			.filter(|candidate| !candidate.draining)
+			.map(|candidate| candidate.route)
 			.filter(|route| *route != reading && !track.shunned.contains(route))
 			.filter(|route| self.held_alternates.get(route) != Some(&Alternate::Spent))
 			.partition(|route| !track.demoted.contains(route));
@@ -1344,6 +1461,9 @@ impl Front {
 	/// go, its detours returning to the serving source, and a route no longer standing is no
 	/// longer demoted nor shunned.
 	fn set_alternates(&mut self, routes: Vec<Candidate>, actions: &mut Vec<Action>) {
+		for route in &routes {
+			self.refresh_draining(route);
+		}
 		self.alternates = routes;
 		let standing: BTreeSet<u64> = (self.alternates.iter().map(|candidate| candidate.route))
 			.chain(self.serving_route())
@@ -1415,6 +1535,12 @@ impl Front {
 		if let TrackState::Spliced { source: spliced } = track.state {
 			track.draining = Some(spliced);
 		}
+		self.detour(name, from, route, source, actions);
+	}
+
+	/// Ask `source`, the alternate `route`'s, for `name`, which leaves the route `from`.
+	fn detour(&mut self, name: track::Key, from: u64, route: u64, source: u64, actions: &mut Vec<Action>) {
+		let track = self.tracks.get_mut(&name).expect("moving a known track");
 		// A route it moves back to, on the same evidence, is demoted no longer.
 		track.demoted.remove(&route);
 		track.demoted.insert(from);
@@ -1509,29 +1635,14 @@ impl Front {
 	/// asked again.
 	fn revert(&mut self, name: track::Key, source: u64, actions: &mut Vec<Action>) {
 		let route = self.alternate_route(source);
-		let track = self.tracks.get(&name).expect("reverting a known track");
-		let back = track.draining.map(|draining| self.alternate_route(draining));
-		let serving = self.serving;
 		let track = self.tracks.get_mut(&name).expect("reverting a known track");
 		track.shunned.extend(route);
-		match (track.draining, back) {
-			(Some(draining), Some(back)) => {
-				track.state = TrackState::Spliced { source: draining };
-				track.detour = back;
-				// Read again as the copy of its route; a detached one still runs out.
-				if back.is_some() || serving.is_some_and(|(serving, _)| serving == draining) {
-					track.draining = None;
-				}
-				if let Some(route) = back.or(serving.map(|(_, candidate)| candidate.route)) {
-					track.demoted.remove(&route);
-				}
-			}
-			_ => {
-				track.state = TrackState::Idle;
-				track.detour = None;
-				track.demoted.clear();
-				self.redispatch(name, actions);
-			}
+		if !self.read_back(&name) {
+			let track = self.tracks.get_mut(&name).expect("reverting a known track");
+			track.state = TrackState::Idle;
+			track.detour = None;
+			track.demoted.clear();
+			self.redispatch(name, actions);
 		}
 	}
 
@@ -1549,14 +1660,6 @@ impl Front {
 		};
 		// A move still asking it is dropped below, so nothing waits on its queries.
 		actions.push(Action::Detach { source, drain: false });
-		// The routes of the alternate copies a track may return to.
-		let routes: BTreeMap<u64, u64> = (self.held_alternates.iter())
-			.filter_map(|(route, held)| match held {
-				Alternate::Attached { source } => Some((*source, *route)),
-				Alternate::Asking | Alternate::Spent => None,
-			})
-			.collect();
-		let serving = self.serving();
 		let mut idle = Vec::new();
 		for (name, track) in &mut self.tracks {
 			if track.watching.is_some_and(|(_, watched)| watched == Some(source)) {
@@ -1572,28 +1675,21 @@ impl Front {
 				TrackState::Spliced { source: spliced } if spliced == source => {
 					track.draining = Some(source);
 					track.state = TrackState::Idle;
-					idle.push(name.clone());
+					idle.push((name.clone(), false));
 				}
 				// A move in flight: the copy it left still serves, from its own route, and the
 				// serving source is asked again once that is all there is.
-				TrackState::Querying { source: asked } if asked == source => match track.draining {
-					Some(draining) => {
-						track.state = TrackState::Spliced { source: draining };
-						track.detour = routes.get(&draining).copied();
-						if track.detour.is_some() || serving == Some(draining) {
-							track.draining = None;
-						}
-					}
-					None => {
-						track.state = TrackState::Idle;
-						idle.push(name.clone());
-					}
-				},
+				TrackState::Querying { source: asked } if asked == source => {
+					track.state = TrackState::Idle;
+					idle.push((name.clone(), true));
+				}
 				_ => {}
 			}
 		}
-		for name in idle {
-			self.redispatch(name, actions);
+		for (name, asking) in idle {
+			if !(asking && self.read_back(&name)) {
+				self.redispatch(name, actions);
+			}
 		}
 	}
 
@@ -1660,8 +1756,9 @@ impl Front {
 		}
 	}
 
-	/// Each track's counted uses are what it uses now, each used route is held, and a track
-	/// asking or reading a source does so on that source's route.
+	/// Each track's counted uses are what it uses now, each used route is held, a track asking or
+	/// reading a source does so on that source's route, and a copy read from a source still held
+	/// is not also draining.
 	#[cfg(test)]
 	fn assert_standbys(&self) {
 		let mut uses = BTreeMap::new();
@@ -1678,10 +1775,18 @@ impl Front {
 				);
 			}
 			if let TrackState::Querying { source } | TrackState::Spliced { source } = track.state {
-				if let Some(route) = self.alternate_route(source) {
-					assert_eq!(track.detour, Some(route), "{name:?} reads route {route} off its detour");
-				} else if self.serving() == Some(source) {
-					assert_eq!(track.detour, None, "{name:?} reads the serving source on a detour");
+				let route = self.alternate_route(source);
+				assert_eq!(
+					track.detour, route,
+					"{name:?} asks or reads source {source} off its route"
+				);
+				if track.state == (TrackState::Spliced { source })
+					&& (route.is_some() || self.serving() == Some(source))
+				{
+					assert_eq!(
+						track.draining, None,
+						"{name:?} drains a copy while reading source {source}"
+					);
 				}
 			}
 		}
@@ -1790,6 +1895,7 @@ impl StandbyBench {
 			local: false,
 			carried: true,
 			claim: false,
+			draining: false,
 		};
 		let mut front = Front::new(Duration::from_secs(30)).with_standby(true);
 		front.step(Event::Selected {

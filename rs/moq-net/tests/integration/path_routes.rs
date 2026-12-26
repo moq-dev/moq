@@ -13,7 +13,7 @@ use support::AppendNext;
 
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::{Error, Prefix, Prefixes, Version, auth::Grant, origin};
 use support::harness::{MockConnectOptions, MockPair, connect_mock, peer};
 
@@ -440,3 +440,16 @@ async fn an_endpoint_closing_its_broadcast_ends_it_for_its_reader() {
 		"the reader is shown one end: {seen:?}"
 	);
 }
+
+over_a_link!(
+	a_claim_without_a_route_goes_offline_after_the_debounce,
+	a_dead_relay_reaches_every_neighbour_as_withdrawals,
+	a_detour_avoiding_the_far_end_is_taken_at_once,
+	a_detour_through_the_far_end_is_taken_at_once,
+	a_flapping_link_keeps_a_dual_homed_publisher_routed,
+	a_path_at_the_hop_limit_is_refused,
+	a_peer_that_stops_reading_is_closed,
+	a_scoped_peers_dead_leaves_other_sessions_routes_alone,
+	an_endpoint_closing_its_broadcast_ends_it_for_its_reader,
+	an_unknown_hop_in_a_dead_changes_nothing,
+);

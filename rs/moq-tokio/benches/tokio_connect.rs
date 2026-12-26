@@ -14,6 +14,10 @@
 //! closed session leaks.
 //!
 //! Run with `cargo bench -p moq-tokio --bench tokio_connect`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::{
 	future::IntoFuture as _,
@@ -21,7 +25,8 @@ use std::{
 	time::Duration,
 };
 
-use futures::{StreamExt as _, channel::mpsc, stream::FuturesUnordered};
+use futures_channel::mpsc;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use moq_net::{Timescale, Timestamp, frame::Frame, origin, track};
 use moq_tokio::quic::driver::sim::{Link, Network, Path};
 
@@ -334,9 +339,10 @@ mod goaway {
 				connection.close().await.expect("close");
 			};
 
-			futures::select_biased! {
-				() = futures::FutureExt::fuse(handover) => {}
-				() = futures::FutureExt::fuse(publish) => unreachable!(),
+			tokio::select! {
+				biased;
+				() = handover => {}
+				() = publish => unreachable!(),
 			}
 		});
 	}

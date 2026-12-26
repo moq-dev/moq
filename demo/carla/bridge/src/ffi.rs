@@ -10,9 +10,12 @@ use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Once;
 
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 
 use crate::{Bridge, Device, Format, Previous, Size, Source};
 
@@ -21,6 +24,9 @@ static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
 thread_local! {
 	static ERROR: RefCell<CString> = RefCell::new(CString::default());
 }
+
+/// The header's `CARLA_BRIDGE_ABI_VERSION`.
+const ABI_VERSION: u32 = 1;
 
 /// Opaque to C.
 pub struct CarlaBridgeSource(Source);
@@ -38,6 +44,23 @@ pub struct CarlaBridgeAcquired {
 const SLOT_FRESH: u32 = 0;
 const SLOT_ENCODED: u32 = 1;
 const SLOT_SKIPPED: u32 = 2;
+
+/// Log to the simulator's stderr as `RUST_LOG` says, else at info.
+///
+/// Unreal installs no subscriber, and without one every event is dropped. A
+/// Rust host that installed its own keeps it.
+fn init_log() {
+	static INIT: Once = Once::new();
+	INIT.call_once(|| {
+		let filter = EnvFilter::builder()
+			.with_default_directive(LevelFilter::INFO.into())
+			.from_env_lossy();
+		let _ = tracing_subscriber::fmt()
+			.with_env_filter(filter)
+			.with_writer(std::io::stderr)
+			.try_init();
+	});
+}
 
 fn guard<T>(failed: T, body: impl FnOnce() -> Result<T>) -> T {
 	let error = match catch_unwind(AssertUnwindSafe(body)) {
@@ -79,6 +102,12 @@ unsafe fn source<'a>(source: *const CarlaBridgeSource) -> Result<&'a Source> {
 		.ok_or_else(|| anyhow!("source is NULL"))
 }
 
+/// The C ABI version this library implements; matches `CARLA_BRIDGE_ABI_VERSION` in `include/carla_bridge.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn carla_bridge_abi_version() -> u32 {
+	ABI_VERSION
+}
+
 /// Register a camera; see `include/carla_bridge.h`.
 ///
 /// # Safety
@@ -96,6 +125,7 @@ pub unsafe extern "C" fn carla_bridge_source_open(
 	slots: u32,
 ) -> *mut CarlaBridgeSource {
 	guard(std::ptr::null_mut(), || {
+		init_log();
 		// SAFETY: forwarded from the caller.
 		let socket = unsafe { text(socket, "socket") }?;
 		// SAFETY: forwarded from the caller.
@@ -258,3 +288,6 @@ pub unsafe extern "C" fn carla_bridge_source_close(source_: *mut CarlaBridgeSour
 pub extern "C" fn carla_bridge_error() -> *const c_char {
 	ERROR.with(|slot| slot.borrow().as_ptr())
 }
+
+#[cfg(test)]
+mod test;

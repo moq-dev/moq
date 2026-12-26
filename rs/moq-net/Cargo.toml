@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.6"
+version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
@@ -17,12 +17,12 @@ features = ["async"]
 
 [features]
 default = ["unsafe"]
-# Lock-free log reads and zero-copy reads of in-progress frames.
+# Zero-copy reads of in-progress frames, and kio's and kixel-net's own unsafe storage.
 unsafe = ["kio/unsafe", "kixel-net/unsafe"]
 # The Lite/IETF sessions, runtime-backed helpers, and the generated async wrappers for the
 # poll methods. Off by default: enable it where you connect, accept, or `.await`. The poll
 # methods and explicit-time model drivers stay available without it.
-async = ["dep:futures", "dep:slab", "kio/async", "kio/runtime", "kixel-net/async"]
+async = ["dep:futures-util", "dep:slab", "kio/async", "kio/runtime", "kixel-net/async"]
 
 # Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, live-edge, and standby benches,
 # session views of an origin to the viewers bench, the lite publisher's run loop to the
@@ -32,6 +32,15 @@ _fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
 
 # Object-store cache deadlines private to moq-archive.
 _archive = []
+
+# With async, the `link` module and `Session::link`, which run MoQ over the unpublished
+# `kixel-00-wip` wire. Exempt from semver for outside users, but a change must keep released
+# moq-tokio and moq-relay building. Off by default and left out of docs.rs.
+_kixel = []
+
+# The `loopback` module, the one definition of a loopback URL that moq-auth, moq-relay, and
+# moq-tokio share. Private to them. Off by default and left out of docs.rs.
+_loopback = []
 
 # `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
 # private to moq-relay's own links. Off by default and left out of docs.rs.
@@ -48,17 +57,20 @@ _web = ["async"]
 # left out of docs.rs.
 test-support = ["kixel-net/test-support"]
 
+# The reconnect model's inputs newer than the published `Event`, which is exhaustive, so a
+# variant without this feature would break it. Private to moq-tokio's lifecycle checks.
+_model = ["async", "test-support"]
+
 [dependencies]
 arrayvec = "0.7"
 bytes = { workspace = true }
 # zlib-rs, not the default miniz_oxide: miniz_oxide 0.9.1 can return from a sync flush with output
 # space left but the flush unfinished, silently truncating the frame.
 flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
-futures = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
-kixel-net = { workspace = true, features = ["_wire"] }
-num_enum = { workspace = true }
+kixel-net = { workspace = true, features = ["_kixel", "_wire"] }
 rand = { workspace = true }
 rangemap = { workspace = true }
 serde = { workspace = true }
@@ -68,18 +80,18 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-# Holds a read open so the pool tests see the group log defer its frees, and runs the
-# deferred frees around the `backing` bench's `evicted` calls.
-crossbeam-epoch = "0.9.21"
-futures = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 # The tests' executor, with simulated time and the installed manual clock.
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
 kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
 # The exhaustive model checker for the state-machine tests.
-kla = { workspace = true }
+klaw = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
-moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
+moq-net = { path = ".", default-features = false, features = ["_kixel", "_relay", "test-support"] }
+pollster = { workspace = true }
 proptest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 swole = { workspace = true }
 # The benches run on tokio, the session fanout bench across worker threads. test-util
@@ -126,6 +138,12 @@ required-features = ["_fuzz"]
 # Reaches the crate-private session snapshot through the `fuzz` module.
 [[bench]]
 name = "synced"
+harness = false
+required-features = ["_fuzz"]
+
+# Reaches the crate-private shared announce cursors through the `fuzz` module.
+[[bench]]
+name = "feeds"
 harness = false
 required-features = ["_fuzz"]
 
@@ -274,7 +292,7 @@ name = "path"
 harness = false
 required-features = ["_fuzz"]
 
-# Uses private weak-index ownership rather than timing deferred log retirement.
+# Reads private weak-index ownership through the `fuzz` module.
 [[bench]]
 name = "canonical"
 harness = false
@@ -307,6 +325,7 @@ required-features = ["_fuzz"]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
 
 [lints.clippy]
+allow_attributes = "warn"
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
 # A guard held across an `.await` blocks every other task on its lock while this one sleeps,

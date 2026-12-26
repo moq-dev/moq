@@ -1,5 +1,6 @@
 use super::super::conformance::fixture;
 use super::*;
+use crate::ring::test::Random;
 
 /// Samples in one decoded 5.1 syncframe of the fixtures.
 const SURROUND_FRAME: usize = 1536 * 6;
@@ -290,17 +291,8 @@ fn speakers_follow_acmod_and_lfeon() {
 /// transform, never panic, never end the decoder, never decode to a non-finite sample,
 /// and never cost an intact packet its output. A hostile frame may make the decoder hold
 /// the next period for its look-ahead, so outputs are counted once the flush releases it.
-#[tokio::test(start_paused = true)]
-async fn survives_hostile_syncframes() {
-	const ROUNDS: usize = 400;
-	// Xorshift, so every run mutates the same way.
-	let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-	let mut next = move |bound: usize| {
-		state ^= state << 13;
-		state ^= state >> 7;
-		state ^= state << 17;
-		(state % bound as u64) as usize
-	};
+async fn hostile_syncframes(seed: u64, rounds: u64) {
+	let mut random = Random::new(seed);
 	for name in VECTORS {
 		let (config, packets) = fixture(name).await;
 		for packet in &packets {
@@ -319,15 +311,15 @@ async fn survives_hostile_syncframes() {
 				outputs += 1;
 			}
 		};
-		for _ in 0..ROUNDS {
-			let good = &packets[next(packets.len())];
+		for _ in 0..rounds {
+			let good = &packets[random.below(packets.len())];
 			let mut hostile = good.to_vec();
 			// Past the header and, for AC-3, past the span crc1 guards, so only crc2 needs resealing.
 			let start = oxideav_ac3::crc::crc1_boundary_bytes(good.len())
 				.filter(|_| name == "ac3-surround")
 				.unwrap_or(8);
-			for _ in 0..1 + next(16) {
-				let bit = start * 8 + next((good.len() - 2 - start) * 8);
+			for _ in 0..1 + random.below(16) {
+				let bit = start * 8 + random.below((good.len() - 2 - start) * 8);
 				hostile[bit / 8] ^= 0x80 >> (bit % 8);
 			}
 			seal(&mut hostile);
@@ -346,4 +338,18 @@ async fn survives_hostile_syncframes() {
 		// The CRC passes, so mutations reach the transform rather than the parser's refusal.
 		assert!(hostile_accepted > 0, "{name}: every hostile syncframe was refused");
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn survives_hostile_syncframes() {
+	hostile_syncframes(1, 40).await;
+}
+
+/// Mutates far more than a pull request's run, differently each time: a failure names its seed.
+#[tokio::test(start_paused = true)]
+#[ignore = "deep randomized sweep; run by just rs audio-sweep"]
+async fn hostile_sweep() {
+	let seed = u64::from(rand::random::<u32>());
+	println!("seed {seed}");
+	hostile_syncframes(seed, 30_000).await;
 }

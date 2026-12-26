@@ -20,6 +20,7 @@ harness_browser_tests := '''
     ./audio-unsupported.browser.ts
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
+    ./decoder-recovery.browser.ts
     ./encoded-preview.browser.ts
     ./harness.browser.ts
     ./net-cleanups.browser.ts
@@ -58,6 +59,7 @@ harness:
     python3 interop/report.test.py
     python3 interop/tone.test.py
     python3 mesh-replay/replay.test.py
+    python3 quic-interop/matrix.test.py
     python3 video-quality/analyze.test.py
     cd .. && bun test {{ replace(harness_compat_tests, "\n", " ") }}
     uv run --no-project python ../sh/js/install.py frozen
@@ -86,7 +88,7 @@ interop *args:
 
 # Render interop case records as a static HTML report.
 [positional-arguments]
-interop-report results out *args:
+interop-report out *args:
     python3 interop/report.py "$@"
 
 # Nightly main vs newest installable registry releases: tokens, moq-lite session
@@ -96,7 +98,11 @@ interop-report results out *args:
 wire-compat *args:
     ./interop/compat.sh "$@"
 
-# Pinned Moxygen sections 1-7, subgroup zero, through one relay under the conformance profile.
+# Build this checkout's wire-compat binaries into DIR, for WIRE_COMPAT_BIN.
+wire-compat-build dir:
+    ./interop/compat/build.sh {{ quote(dir) }}
+
+# Pinned Moxygen SUBSCRIBE and FETCH cases, subgroup zero, through one relay and a cluster.
 [positional-arguments]
 ietf-conformance *args:
     ./ietf-conformance/run.sh "$@"
@@ -120,6 +126,12 @@ smoke *args:
 # Paint a short-side transcode rung from a coded portrait through moq-watch.
 portrait:
     ./portrait/run.sh
+
+# Transcode live broadcasts between real gateways and grade what comes out. With no rows, the
+# three that need no GPU. See transcode/README.md.
+[positional-arguments]
+transcode *rows:
+    ./transcode/run.sh "$@"
 
 # Publish the generated CEA-608 fixture and check moq-watch draws its extracted CC1 track on time.
 cc608:
@@ -207,15 +219,6 @@ push-to-talk:
 audio-quality-record *args:
     ./audio-quality/record.sh "$@"
 
-# Removes one recovery behavior at a time in a disposable copy of the tree and
-# requires the drill covering it to fail, for the reason the mutation names. The
-# checkout is never modified. `--list` shows the mutations.
-
-# Prove the drills fail without the fixes they cover.
-[positional-arguments]
-drill-sensitivity *args:
-    ./drill/sensitivity.sh "$@"
-
 # A mesh of real relays through link reopens, a crash, and a roll between the newest
 # release and this checkout, reporting what each costs. See mesh-replay/README.md.
 [positional-arguments]
@@ -226,8 +229,8 @@ mesh-replay *args:
 # ts` output with FFmpeg, TSDuck and a custom analyzer (the T-STD buffer model, PCR
 # spacing and byte schedule). Flags: `--analyze-only file.ts`
 # (skip the round-trip), `--strict` (fail on shape warnings), `--source file.ts`
-# (use a real capture), `--live` (grade PCR release timing and byte position off
-# the pipe instead, which a capture cannot carry; nightly runs this arm),
+# (use a real capture), `--sim` (the round-trip on simulated time, which also grades
+# when each PCR was released; nightly runs this arm),
 # `--open-gop` (an open-GOP clip whose orphan leading pictures are trimmed), `--hrd`
 # (1080p video filling a broadcast-sized CPB), `--mpeg2` (MPEG-2 video carried whole,
 # decoded from the capture), `--delay 2s` (the exporter's), `--passthrough
@@ -245,10 +248,11 @@ ts-passthrough-capture *args:
     ./ts/run.sh --passthrough --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts "$@"
 
 # Demultiplex the hardware encoder captures into tracks and mux them anew: the T-STD model and
-# TSDuck grade each round-trip.
+# TSDuck grade each round-trip. Each exports at the capture's own rate plus the 60,160 b/s an
+# export adds, as captures this short mostly go out before the import has measured it.
 ts-captures:
-    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts
-    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts --export-rate 2633605
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts --export-rate 2560160
 
 # Table-placement grader: acquisition, interleave, phase, drift and missing-table controls.
 ts-pair-controls:
@@ -300,7 +304,7 @@ soak backend="both":
 
 # One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
 # --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
-# warm-up. Runs lite-07, then lite-06; `--version` picks one. `--semantic` demultiplexes instead,
+# warm-up. Runs lite-07 unless `--version` picks another. `--semantic` demultiplexes instead,
 # its PMT and SDT revised every 10 s, on jemalloc then the system allocator. See steady/README.md.
 
 # Memory growth on one steady broadcast.
@@ -323,10 +327,10 @@ mixed-cache *args:
 stream-credit *args:
     ./stream-credit/run.sh {{ args }}
 
-# Play the live HLS conformance ladder in Chrome over a rate-limited link.
+# Play HLS in Chrome: the conformance ladder over a rate-limited link, low latency, and a recording.
 hls-player:
     uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-hls --test integration --run-ignored only -E 'test(=player::playback)'
+    just rs test -p moq-hls --test integration --run-ignored only --test-threads 1 -E 'test(/^player::/)'
 
 # The @moq/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
 video:
@@ -338,9 +342,12 @@ video:
 # limits over WebSocket, relay fills through a JavaScript relay, and receive credit recovery.
 js-peers:
     uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-archive --lib dvr_interop --run-ignored only
+    # Run both suites even when the first fails, so one failure never hides the other.
+    status=0; \
+    just rs test -p moq-archive --lib dvr_interop --run-ignored only || status=1; \
     bash ../sh/local.sh cargo nextest run --locked --no-fail-fast -p moq-tokio -p moq-uring --test integration --run-ignored only \
-        -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)'
+        -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)' || status=1; \
+    exit $status
 
 # Cross-language subscription termination over in-memory transports.
 bare-fin:
@@ -359,6 +366,10 @@ json-properties: audio-properties
 # Check resume against its model of one logical track from a fresh replayable seed.
 resume-model:
     bash ../sh/local.sh bash resume-model.sh
+
+# Search every history of a resumed reader within its model's whole scopes, or only `evicted`, `evicted_ordered`, `edited` or the `rest`.
+resume-reader *scope:
+    bash ../sh/local.sh bash resume-reader.sh {{ scope }}
 
 # Fuzz js/hang's binary parsers from a fresh replayable seed.
 hang-fuzz:
@@ -383,6 +394,25 @@ route-bench:
 # Race a lite-07 relay's session tasks in seeded orders from a fresh replayable seed.
 route-race:
     bash ../sh/local.sh bash route-race.sh
+
+# Compare what relays that cached answer against ones that did not, over random scripts from a fresh replayable seed.
+cache-oracle:
+    bash ../sh/local.sh bash cache-oracle.sh
+
+# Sweep the route rules, route races and kuic's simulation from fresh seeds at a tenth of their full
+# cases. Nightly runs it; Weekly release runs each in full.
+seed-smoke:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ../sh/checks.sh
+    run env MOQ_ROUTE_CASES=50 just test route-sweep
+    run env MOQ_RACE_ROUNDS=1000 just test route-race
+    run env MOQ_QUIC_CASES=410 just rs quic-sim
+    finish
+
+# Run fault schedules against a simulated cluster from a fresh replayable seed.
+fault-schedules:
+    bash ../sh/local.sh bash fault-schedules.sh
 
 # The TypeScript qmux peer as client and server against the in-tree Rust qmux
 # interop examples, per draft. The manifest path names the in-tree crate, which

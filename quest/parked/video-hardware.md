@@ -11,16 +11,17 @@ Every item here is blocked on a physical machine rather than on code, which is
 why they stay parked together. Decided in the 2026-09-30 audit:
 the KDE DMA-BUF capture and PipeWire camera validations fold in here, and the
 V4L2 `VIDIOC_EXPBUF` source is dropped with the export itself (see
-[#2819](/quest/m4/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md)).
+#2819).
 
 Decided 2026-10-08: the VAAPI low-power entrypoint check is dropped. Neither
 Meteor Lake nor the Arrow Lake test host exposes `EncSliceLP`, so no machine
 on hand reaches that fallback. A render node other than the first is checked
-by [VA-API external images](/quest/parked/vaapi-vulkan-import.md).
+by VA-API external images.
 
 Decided 2026-11-15 (maintainer, /quest-complete): ✅ split the items the
 `windows` host (RTX 2070, no camera) can run today, the Windows GPU probes and
-the two dx12 export tests, into [Windows GPU tests](/quest/0.22.x/windows-gpu-tests.md)
+the two dx12 export tests, finished in
+[moq-dev/moq#11806](https://github.com/moq-dev/moq/pull/11806)
 (rejected: splitting them into the lab; keeping everything here until the
 whole hardware set is on hand).
 
@@ -30,16 +31,6 @@ whole hardware set is on hand).
   arrives and the last leaves. NV12 delivery from MJPEG and YUY2 cameras,
   and the ignored `mediafoundation_camera_texture` encode test, which needs
   a camera and a GPU.
-- **Media Foundation on multiple GPUs**: on Windows with two Direct3D12
-  GPUs that both encode H.264, run
-  `just rs test -p moq-video --features render,openh264 --run-ignored only media_foundation_encodes_on_each_adapter`.
-  Each adapter must encode its own export on the GPU through the probe
-  and a newly opened encoder. In
-  [moq-dev/moq#11893](https://github.com/moq-dev/moq/pull/11893), Intel
-  Graphics 32.0.101.9033 passed. The RTX 5060 Ti (621.14) enumerated
-  NVIDIA's H.264 MFT alone, but `ActivateObject` returned `0x8000FFFF`
-  with and without adapter filtering. Recheck on a machine where both
-  MFTs activate.
 - **Media Foundation texture encode on Intel and AMD**:
   [moq-dev/moq#10565](https://github.com/moq-dev/moq/pull/10565) moved
   `MFT_MESSAGE_SET_D3D_MANAGER` to the first frame, after the output type is
@@ -59,6 +50,10 @@ whole hardware set is on hand).
   have no poll to fall back on, so confirm the stream fails rather than
   repeating its last frame. On a Windows 10 2004+ machine, confirm the
   yellow capture border appears (no borderless access there).
+- **A separate cursor on a scaled display**: run `just rs wgc` on a Windows
+  monitor above 100% scaling, and `just rs macos-cursor` on an unlocked Retina
+  Mac whose terminal may record the screen. Both compare the pointer that
+  `capture::Cursor::Separate` reports with a drawn one, so far only at 1x.
 - **A GPU export on a Mac**: the [studio](https://github.com/moq-dev/studio),
   the export's main consumer, confirms in its own repository that its Output
   panel reports no readback on an Apple Silicon Mac.
@@ -107,9 +102,3 @@ is not a bug any amount of review finds.
 ## Required
 
 - [Video validation hardware is on hand](/quest/parked/video-hardware-access.md) - the machines to run it on
-
-## Related
-
-- [Windows GPU tests](/quest/0.22.x/windows-gpu-tests.md) - the Windows GPU probes and dx12 export tests split out to run on the `windows` host
-- [#2819](/quest/m4/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md) - the DMA-BUF import validation this capture feeds
-- [Embedded video path](/quest/parked/video-embedded.md) - presenting on a Pi, which is a different gap

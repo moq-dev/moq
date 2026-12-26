@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
@@ -48,12 +48,23 @@ class FakeMediaDevices extends EventTarget {
 		return this.devices;
 	}
 
+	// Devices that are physically gone, and the error opening one gives.
+	unplugged = new Set<string>();
+	absent = "OverconstrainedError";
+
 	// Every capture attempt, including the ones that never produce a track. `tracks` can't stand in:
 	// a missing device rejects without pushing one.
 	attempts = 0;
 
-	async getUserMedia(): Promise<MediaStream> {
+	// The deviceId each attempt pinned, or undefined when it left the choice to the browser.
+	pins: (string | undefined)[] = [];
+
+	async getUserMedia({ audio, video }: MediaStreamConstraints): Promise<MediaStream> {
 		this.attempts += 1;
+		const pin = ((video ?? audio) as { deviceId?: { exact: string } }).deviceId?.exact;
+		this.pins.push(pin);
+		// The hardware answers for itself, however stale the enumerated list is.
+		if (pin !== undefined && this.unplugged.has(pin)) throw new DOMException("no such device", this.absent);
 		const error = this.errors.shift();
 		if (error) throw error;
 		if (this.denied) throw new DOMException("Permission denied", "NotAllowedError");
@@ -105,8 +116,8 @@ class FakeScreenDevices extends EventTarget {
 	}
 }
 
-function device(deviceId: string): MediaDeviceInfo {
-	return { deviceId, label: deviceId, groupId: deviceId, kind: "videoinput", toJSON: () => ({}) };
+function device(deviceId: string, kind: MediaDeviceKind = "videoinput"): MediaDeviceInfo {
+	return { deviceId, label: deviceId, groupId: deviceId, kind, toJSON: () => ({}) };
 }
 
 function install<T extends EventTarget>(media: T): T & Disposable {
@@ -194,6 +205,90 @@ for (const [kind, create] of [
 	["camera", (enabled: Signal<boolean>) => new Camera({ enabled })],
 	["microphone", (enabled: Signal<boolean>) => new Microphone({ enabled })],
 ] as const) {
+	const input = kind === "camera" ? "videoinput" : "audioinput";
+
+	for (const absent of ["OverconstrainedError", "NotFoundError"]) {
+		test(`${kind} falls back when its pinned device is unplugged before devicechange (${absent})`, async () => {
+			using time = fakeTime();
+			using media = install(new FakeMediaDevices());
+			media.absent = absent;
+			media.devices = [device("usb", input), device("builtin", input)];
+			const enabled = new Signal(false);
+			const source = create(enabled);
+			try {
+				source.device.preferred.set("usb");
+				await settle();
+				enabled.set(true);
+				await settle();
+				expect(media.pins).toEqual(["usb"]);
+				expect(published(source.out.source.peek())).toBe(media.latest());
+
+				// The browser knows the device is gone, but devicechange never fires.
+				media.unplugged.add("usb");
+				media.devices = [device("builtin", input)];
+				media.latest().end();
+				await settle();
+				expect(source.out.state.peek().kind).toBe("prompting");
+				await backoff(time);
+
+				expect(media.pins).toEqual(["usb", undefined]);
+				expect(published(source.out.source.peek())).toBe(media.latest());
+				// The choice survives, so the device is pinned again once it returns.
+				expect(source.device.preferred.peek()).toBe("usb");
+			} finally {
+				source.close();
+			}
+		});
+
+		test(`${kind} reports ${absent} from its first open as terminal`, async () => {
+			using time = fakeTime();
+			using media = install(new FakeMediaDevices());
+			media.absent = absent;
+			media.devices = [device("usb", input), device("builtin", input)];
+			// Listed but impossible to open.
+			media.unplugged.add("usb");
+			const enabled = new Signal(false);
+			const source = create(enabled);
+			try {
+				source.device.preferred.set("usb");
+				await settle();
+				enabled.set(true);
+				await settle();
+				expect((ending(source) as Error | undefined)?.name).toBe(absent);
+				await time.advance(Duration.millis(Retry.SETTLED));
+				await settle();
+				expect(media.pins).toEqual(["usb"]);
+			} finally {
+				source.close();
+			}
+		});
+	}
+
+	test(`${kind} reopens the same pinned device when it is still listed, within its budget`, async () => {
+		using time = fakeTime();
+		using media = install(new FakeMediaDevices());
+		// Browsers hand out a new list each time, which must not read as a device change.
+		spyOn(media, "enumerateDevices").mockImplementation(async () => [device("usb", input)]);
+		const enabled = new Signal(false);
+		const source = create(enabled);
+		try {
+			source.device.preferred.set("usb");
+			await settle();
+			enabled.set(true);
+			await settle();
+			for (let i = 0; i < Retry.LIMIT; i++) {
+				media.latest().end();
+				await backoff(time);
+			}
+			media.latest().end();
+			await waitSpent(media, time);
+			expect(media.pins).toEqual(Array(Retry.LIMIT + 1).fill("usb"));
+			expect((ending(source) as Error | undefined)?.name).toBe("AbortError");
+		} finally {
+			source.close();
+		}
+	});
+
 	for (const name of ["NotAllowedError", "NotReadableError"]) {
 		test(`${kind} retry() immediately reopens after ${name}`, async () => {
 			using _time = fakeTime();
@@ -513,6 +608,7 @@ test("a camera re-opens when its track dies", async () => {
 });
 
 test("a camera reports the turn a portrait screen needs", async () => {
+	onTestFinished(new Manual().install().close);
 	using _media = install(new FakeMediaDevices());
 	using display = installOrientation("portrait-primary");
 	const turn = (type: OrientationType) => {
@@ -575,6 +671,7 @@ test("running out of retries clears the source instead of publishing a corpse", 
 });
 
 test("a track that arrives dead is not published", async () => {
+	onTestFinished(new Manual().install().close);
 	using media = install(new FakeMediaDevices());
 	media.bornDead = true;
 
@@ -672,6 +769,7 @@ test("changing the constraints revives a capture whose retries all failed", asyn
 });
 
 test("unrelated device churn does not disturb a healthy capture", async () => {
+	onTestFinished(new Manual().install().close);
 	using media = install(new FakeMediaDevices());
 
 	const camera = new Camera({ enabled: true });

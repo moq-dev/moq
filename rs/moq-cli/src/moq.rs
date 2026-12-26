@@ -35,3 +35,37 @@ pub fn notify_ready() {
 		let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 	}
 }
+
+/// Run `work` unless `stop` fires first, returning `None` then.
+pub async fn until_stopped<T>(stop: &moq_mux::Stop, work: impl std::future::Future<Output = T>) -> Option<T> {
+	tokio::select! {
+		biased;
+		() = stop.stopped() => None,
+		done = work => Some(done),
+	}
+}
+
+#[cfg(test)]
+pub(crate) mod test {
+	use std::time::Duration;
+
+	/// Whether the publisher at `path` still caches its catalog and its first rendition's newest group
+	/// once it settles, looked for until `wait`. With a budget of nothing, each frame written sheds
+	/// what the other tracks hold.
+	pub async fn cached(origin: &moq_net::origin::Consumer, path: &str, wait: Duration) -> bool {
+		async fn first(broadcast: &moq_net::broadcast::Consumer, name: &str) -> Option<bytes::Bytes> {
+			let mut track = broadcast.track(name).ok()?.subscribe(None).await.ok()?;
+			let frame = track.recv_group().await.ok()??.read_frame().await.ok()??;
+			Some(frame.payload)
+		}
+		let probe = async {
+			let broadcast = origin.follow(path, None).ok()?.available().await.ok()??;
+			kio::clock::sleep(Duration::from_millis(300)).await;
+			let listed = first(&broadcast, hang::Catalog::DEFAULT_NAME).await?;
+			let catalog = hang::Catalog::<()>::from_slice(&listed).unwrap();
+			let mut names = catalog.video.renditions.keys().chain(catalog.audio.renditions.keys());
+			first(&broadcast, names.next()?).await
+		};
+		matches!(kio::clock::timeout(wait, probe).await, Ok(Some(_)))
+	}
+}

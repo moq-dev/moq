@@ -76,7 +76,7 @@ async fn first_subscribe(version: &str, publish: bool) {
 			None
 		}
 	};
-	let (result, _route) = futures::join!(read, handler);
+	let (result, _route) = futures_util::future::join(read, handler).await;
 	if publish {
 		assert!(
 			result.is_err(),

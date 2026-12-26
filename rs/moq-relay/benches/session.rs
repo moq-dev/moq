@@ -8,7 +8,7 @@ mod session;
 use std::fmt;
 use std::sync::Arc;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_auth::{Grant, Prefix, lease};
 use moq_net::{cache, origin};
 use moq_relay::{Accepted, Connection, auth, cluster, stats};
@@ -203,6 +203,17 @@ impl Backend for Relay {
 }
 
 session::benches!(Relay);
+
+/// Viewers joining a track an audience already watches.
+#[bench(
+	args = session::audiences(),
+	setup = session::watching::<Relay>,
+	after = session::leave_watched::<Relay>,
+	items = session::Audience::joins
+)]
+fn relay_join_audience(fixture: &mut session::Running<session::Watched<Relay>>) {
+	session::join_watched(fixture);
+}
 
 fn main() {
 	swole::main();

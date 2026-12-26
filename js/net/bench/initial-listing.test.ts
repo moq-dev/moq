@@ -1,10 +1,12 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as Identity from "../src/identity.ts";
 import { ownClaim } from "../src/lite/announce.ts";
 import * as Path from "../src/path.ts";
 import { prepare } from "./initial-listing-browser.ts";
 
 test("a buffered initial listing syncs before live withdrawals and reannouncements", async () => {
+	onTestFinished(new Manual().install().close);
 	const count = 1000;
 	const prefix = Path.from("room/0");
 	const bench = await prepare(count, [

@@ -333,7 +333,7 @@ fn sei_has_recovery_point(nal: &[u8]) -> bool {
 		})
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, num_enum::TryFromPrimitive)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Avc3NalType {
 	Unspecified = 0,
@@ -353,6 +353,33 @@ enum Avc3NalType {
 	Prefix = 14,
 	SubsetSps = 15,
 	DepthParameterSet = 16,
+}
+
+impl TryFrom<u8> for Avc3NalType {
+	type Error = ();
+
+	fn try_from(value: u8) -> std::result::Result<Self, Self::Error> {
+		Ok(match value {
+			0 => Self::Unspecified,
+			1 => Self::NonIdrSlice,
+			2 => Self::DataPartitionA,
+			3 => Self::DataPartitionB,
+			4 => Self::DataPartitionC,
+			5 => Self::IdrSlice,
+			6 => Self::Sei,
+			7 => Self::Sps,
+			8 => Self::Pps,
+			9 => Self::Aud,
+			10 => Self::EndOfSeq,
+			11 => Self::EndOfStream,
+			12 => Self::Filler,
+			13 => Self::SpsExt,
+			14 => Self::Prefix,
+			15 => Self::SubsetSps,
+			16 => Self::DepthParameterSet,
+			_ => return Err(()),
+		})
+	}
 }
 
 #[cfg(test)]

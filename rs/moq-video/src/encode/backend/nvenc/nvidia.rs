@@ -100,6 +100,22 @@ fn nvenc_h264_sps_declares_no_reordering() {
 	assert_eq!(super::super::test_util::declared_reorder(&keyframe), Some(0));
 }
 
+/// A picture too small for the GPU is refused by the size it needs, which the
+/// driver itself does not say.
+#[test]
+#[ignore = "requires NVIDIA NVENC; run just rs nvidia"]
+fn nvenc_refusal_names_the_minimum() {
+	for codec in [Codec::H264, Codec::H265] {
+		let config = crate::encode::Config {
+			codec,
+			..crate::encode::Config::new(64, 32, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let error = Nvenc::open(&config).err().expect("64x32 is below every NVENC minimum");
+		eprintln!("{error}");
+		assert!(error.to_string().contains("minimum of"), "{codec:?}: {error}");
+	}
+}
+
 /// Every preset opens a session for both codecs on real hardware, and none
 /// holds a frame: each packet comes back from the call that submitted it,
 /// which is what lets the presets differ in effort alone.
@@ -186,6 +202,28 @@ fn nvenc_quality_under_a_cap() {
 		assert!(
 			(200_000..=262_500).contains(&moved.peak),
 			"{codec:?}: the peak did not follow set_bitrate: {moved:?}"
+		);
+	}
+}
+
+/// A new session's opening keyframe is the size a running one codes the same
+/// picture at. Unrehearsed, it was half again to twice that, spending the VBV the
+/// pictures after it needed; rehearsed with no refill, it was under half.
+#[test]
+#[ignore = "requires NVIDIA NVENC; run just rs nvidia"]
+fn nvenc_opens_on_the_keyframe_a_running_session_codes() {
+	use super::super::test_util::openings;
+
+	for codec in [Codec::H264, Codec::H265] {
+		let mut config = crate::encode::Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named(NAME.into());
+		config.codec = codec;
+		config.join = std::time::Duration::from_secs(8);
+		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(2_500_000));
+		let [running, opening] = openings(&config);
+		assert!(
+			opening[0].abs_diff(running[0]) * 5 < running[0],
+			"{codec:?}: opened with {opening:?} bytes against {running:?}"
 		);
 	}
 }
@@ -358,9 +396,9 @@ fn gradient_rgba(width: u32, height: u32) -> Vec<u8> {
 
 /// End-to-end pitch check with no external decoder: encode a spatial gradient
 /// through NVENC, decode it with the in-crate openh264 software decoder, and
-/// assert the result matches the input. NVENC's input buffer pitch exceeds the
-/// width (e.g. 512 for 320), so a flat copy would shear the image; this guards
-/// the pitched write in [`Nvenc::encode`]. Uses a width that is not a multiple
+/// assert the result matches the input. The input buffer's pitch exceeds the
+/// width (e.g. 512 for 300), so a flat copy would shear the image; this guards
+/// the write in [`cuda::Target::upload`]. Uses a width that is not a multiple
 /// of 64 so pitch != width is actually exercised.
 #[test]
 #[ignore = "requires NVIDIA NVENC; run just rs nvidia"]

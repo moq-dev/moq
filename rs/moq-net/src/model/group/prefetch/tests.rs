@@ -55,7 +55,10 @@ async fn inflation_failure_truncates_the_batch() {
 	let mut prefetch = Prefetch::default();
 	let job = {
 		let state = group.handle.state.read();
-		prefetch.fill(&state, 0, Prefetch::CAP, false).unwrap().unwrap()
+		prefetch
+			.fill(&state, 0, Prefetch::CAP, false, &mut InflateBudget::default())
+			.unwrap()
+			.unwrap()
 	};
 	assert_eq!(prefetch.buffered().0, 3);
 	prefetch.inflate(&job, 0, &stats::Meter::default()).unwrap();

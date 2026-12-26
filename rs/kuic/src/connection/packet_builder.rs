@@ -1,10 +1,10 @@
 use bytes::Bytes;
 use rand::RngExt;
-use tracing::{debug, trace, trace_span};
+use tracing::{trace, trace_span};
 
 use super::{Conn, Route, SentFrames, paths::PathState, spaces::SentPacket};
 use crate::{
-	ConnectionId, Instant, TransportError, TransportErrorCode, congestion,
+	ConnectionId, Instant, TransportError, congestion,
 	connection::ConnectionSide,
 	frame::{self, Close, FrameStruct},
 	packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
@@ -30,12 +30,35 @@ pub(super) struct PacketBuilder<P> {
 	pub(super) _span: tracing::span::EnteredSpan,
 }
 
-/// Close a connection whose peer keeps eliciting ACKs but acknowledges none of ours
+/// Close the connection for `err`, found while building a packet
 #[cold]
-fn close_unacked<R: Route>(conn: &mut Conn<R>, now: Instant) {
-	let err = TransportError::PROTOCOL_VIOLATION("too many unacknowledged packets");
+fn close_for<R: Route>(conn: &mut Conn<R>, now: Instant, err: TransportError) {
 	conn.lose(err.clone().into());
 	conn.close_inner(now, Close::Connection(err.into()));
+}
+
+/// Whether `space`'s keys may seal another packet within the AEAD's confidentiality limit (RFC 9001
+/// section 6.6)
+///
+/// The last one they may seal is kept for the CONNECTION_CLOSE: a packet that would take it closes
+/// the connection instead, and empties `buffer` so the caller can build the close there. Past the
+/// limit nothing more can be sent, so the connection ends silently.
+fn keys_can_seal<R: Route>(conn: &mut Conn<R>, now: Instant, space: SpaceId, buffer: &mut Vec<u8>) -> bool {
+	let packets = &conn.spaces[space];
+	let limit = packets.crypto.as_ref().unwrap().packet.local.confidentiality_limit();
+	// A skipped packet number counts too, so the count can step over any one value
+	let left = limit.saturating_sub(packets.sent_with_keys);
+	if left > 1 || (left == 1 && conn.state.is_closed()) {
+		return true;
+	}
+	let err = TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached");
+	if left == 1 {
+		close_for(conn, now, err);
+		buffer.clear();
+	} else {
+		conn.kill(err.into());
+	}
+	false
 }
 
 impl<P: Copy> PacketBuilder<P> {
@@ -43,7 +66,9 @@ impl<P: Copy> PacketBuilder<P> {
 	///
 	/// Marks the connection drained and returns `None` if the confidentiality limit would be
 	/// violated, the packet number cannot be encoded, or an Initial token leaves insufficient space
-	/// for frames. Closes the connection once too many packets go unacknowledged.
+	/// for frames. Closes the connection and returns `None`, with `buffer` emptied, when only the
+	/// CONNECTION_CLOSE still fits within the confidentiality limit. Closes the connection once too
+	/// many packets go unacknowledged.
 	#[expect(
 		clippy::too_many_arguments,
 		reason = "private plumbing; a single-use argument struct would only rename the parameters"
@@ -60,36 +85,12 @@ impl<P: Copy> PacketBuilder<P> {
 		conn: &mut Conn<R>,
 	) -> Option<Self> {
 		let version = conn.version.wire();
-		// Initiate key update if we're approaching the confidentiality limit
-		let sent_with_keys = conn.spaces[space_id].sent_with_keys;
-		if space_id == SpaceId::Data {
-			if sent_with_keys >= conn.key_phase_size {
-				debug!("routine key update due to phase exhaustion");
-				conn.force_key_update();
-			}
-		} else {
-			let confidentiality_limit = conn.spaces[space_id]
-				.crypto
-				.as_ref()
-				.unwrap()
-				.packet
-				.local
-				.confidentiality_limit();
-			if sent_with_keys.saturating_add(1) == confidentiality_limit {
-				// We still have time to attempt a graceful close
-				conn.close_inner(
-					now,
-					Close::Connection(frame::ConnectionClose {
-						error_code: TransportErrorCode::AEAD_LIMIT_REACHED,
-						frame_type: None,
-						reason: "confidentiality limit reached".to_string(),
-					}),
-				)
-			} else if sent_with_keys > confidentiality_limit {
-				// Confidentiality limited violated and there's nothing we can do
-				conn.kill(TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into());
-				return None;
-			}
+		// A 1-RTT key phase that is used up updates its keys. Only one that cannot yet goes on toward
+		// the confidentiality limit, as the Initial and Handshake keys, which never update, always do.
+		let spent = space_id != SpaceId::Data
+			|| (conn.spaces.data.sent_with_keys >= conn.key_phase_size && !conn.force_key_update());
+		if spent && !keys_can_seal(conn, now, space_id, buffer) {
+			return None;
 		}
 
 		// Only a space with keys sends, which no discard has freed
@@ -183,7 +184,11 @@ impl<P: Copy> PacketBuilder<P> {
 		}
 		debug_assert!(max_size >= min_size);
 		if unacked_limit && !conn.state.is_closed() {
-			close_unacked(conn, now);
+			close_for(
+				conn,
+				now,
+				TransportError::PROTOCOL_VIOLATION("too many unacknowledged packets"),
+			);
 		}
 
 		Some(Self {
@@ -282,6 +287,9 @@ impl<P: Copy> PacketBuilder<P> {
 			// The probe paces only the data path, which alone resends data to probe
 			if R::id(path) == R::id(R::data_path(conn)) {
 				conn.bandwidth_probe.on_transmit(size);
+				if ack_eliciting && space_id == SpaceId::Data {
+					conn.liveness.on_sent(now);
+				}
 			}
 			if sent.bandwidth_probe {
 				let stats = &mut conn.paths[path].stats;

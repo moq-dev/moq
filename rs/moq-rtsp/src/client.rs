@@ -3,12 +3,13 @@
 use std::sync::Arc;
 use std::task::Poll;
 
-use futures::StreamExt;
-use futures::future::{Either, select};
+use futures_util::StreamExt;
+use futures_util::future::{Either, select};
 use moq_mux::codec::{aac, h264, h265};
 use moq_tokio::RedactedUrl;
 use retina::client::{
-	Credentials, Demuxed, Described, PlayOptions, Session, SessionGroup, SessionOptions, SetupOptions, Transport,
+	Credentials, Demuxed, Described, PlayOptions, Session, SessionGroup, SessionOptions, SetupOptions, TeardownPolicy,
+	Transport,
 };
 use retina::codec::{
 	CodecItem, FrameFormat, ParameterSetInsertion, ParametersRef, VideoParameters, VideoParametersCodec,
@@ -87,6 +88,23 @@ pub enum End {
 	Jumped,
 }
 
+type FinishedVideo = moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
+type FinishedAudio = moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::AudioConfig>;
+
+#[expect(dead_code, reason = "the opaque finished handle retains each codec's catalog owner")]
+enum FinishedTrack {
+	H264(FinishedVideo),
+	H265(FinishedVideo),
+	Aac(FinishedAudio),
+}
+
+/// Finished RTSP renditions kept alive until the caller finishes the catalog.
+#[must_use = "dropping it releases the finished RTSP renditions"]
+pub struct Finished {
+	#[expect(dead_code, reason = "the opaque handle exists to retain finished renditions")]
+	tracks: Vec<FinishedTrack>,
+}
+
 /// When a [`Client`] pulls media and how it detects a stalled camera.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -133,8 +151,6 @@ pub struct Client {
 	timeout: std::time::Duration,
 	/// [`Config::keyframe_timeout`].
 	keyframe_timeout: std::time::Duration,
-	/// [`MAX_FORWARD`], shortened by tests.
-	max_forward: std::time::Duration,
 	/// [`REPORT_INTERVAL`], shortened by tests.
 	report_wait: std::time::Duration,
 }
@@ -182,7 +198,6 @@ impl Client {
 			on_demand,
 			timeout,
 			keyframe_timeout,
-			max_forward: MAX_FORWARD,
 			report_wait: REPORT_INTERVAL,
 		})
 	}
@@ -206,6 +221,10 @@ impl Client {
 	/// renditions, then tears down the session whenever no media track is wanted. Demand for
 	/// any rendition resumes the camera on the same tracks and clock, at fresh keyframes.
 	///
+	/// The broadcast's route fixes what the camera may hold in cache: open it on an origin handle
+	/// from [`with_live_edges`](moq_net::origin::Producer::with_live_edges) to bound the newest
+	/// groups of all its tracks.
+	///
 	/// Never retries a failure or server close. The caller owns the broadcast and decides
 	/// whether to retry, using a fresh broadcast and catalog after [`End::Jumped`].
 	/// Dropping the future stops the session and finishes its tracks; a failure aborts them.
@@ -214,6 +233,19 @@ impl Client {
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer,
 	) -> Result<End> {
+		self.pull_finished(broadcast, catalog).await.map(|(end, _)| end)
+	}
+
+	/// Pull from `url`, returning finished rendition handles with the session end.
+	///
+	/// Keep the returned [`Finished`] alive until after `catalog.finish()` so the finished
+	/// renditions remain listed for late subscribers. Dropping this future still finishes its
+	/// tracks when the stop is clean, and aborts them on a failure.
+	pub async fn pull_finished(
+		&self,
+		broadcast: &moq_net::broadcast::Producer,
+		catalog: &moq_mux::catalog::Producer,
+	) -> Result<(End, Finished)> {
 		let group = Arc::new(SessionGroup::default());
 		let (session, tracks) = self.describe(&group, true).await?;
 		let mut ingest = Ingest::new(self, &tracks, broadcast, catalog)?;
@@ -275,13 +307,21 @@ impl Client {
 				return Err(err);
 			}
 		};
-		ingest.finish()?;
-		Ok(end)
+		let finished = ingest.finish()?;
+		Ok((end, finished))
 	}
 
 	async fn describe(&self, group: &Arc<SessionGroup>, initial: bool) -> Result<(Session<Described>, Vec<Source>)> {
+		// retina retries a TEARDOWN on fresh connections to whatever host the camera's Content-Base
+		// names. Only on-demand needs one, to free a single-session camera before the next SETUP:
+		// otherwise closing the connection ends the session.
+		let teardown = match self.on_demand {
+			true => TeardownPolicy::default(),
+			false => TeardownPolicy::Never,
+		};
 		let options = SessionOptions::default()
 			.session_group(group.clone())
+			.teardown(teardown)
 			.creds(self.creds.clone())
 			.user_agent(concat!("moq-rtsp/", env!("CARGO_PKG_VERSION")).to_string());
 		let session = self.within(Session::describe(self.url.clone(), options)).await??;
@@ -518,13 +558,13 @@ impl Track {
 	}
 
 	/// End the track cleanly. It leaves the broadcast with this handle.
-	fn finish(self) -> moq_mux::Result<()> {
+	fn finish(self) -> moq_mux::Result<FinishedTrack> {
 		match self {
 			Self::Video(video) => match *video {
-				Video::H264 { import, .. } => import.finish().map(drop),
-				Video::H265 { import, .. } => import.finish().map(drop),
+				Video::H264 { import, .. } => import.finish().map(FinishedTrack::H264),
+				Video::H265 { import, .. } => import.finish().map(FinishedTrack::H265),
 			},
-			Self::Aac { import, .. } => import.finish().map(drop),
+			Self::Aac { import, .. } => import.finish().map(FinishedTrack::Aac),
 		}
 	}
 }
@@ -656,12 +696,12 @@ impl Stream {
 
 	/// Whether a frame `elapsed` units of `rate` Hz in, which arrived at `received`, landed too far
 	/// from the stream's previous frame: a camera resetting its RTP clock.
-	fn jumped(&self, elapsed: i64, rate: u32, received: kio::clock::Instant, max_forward: std::time::Duration) -> bool {
+	fn jumped(&self, elapsed: i64, rate: u32, received: kio::clock::Instant) -> bool {
 		let Some((last, arrived)) = self.last else {
 			return false;
 		};
 		let delta = i128::from(elapsed) - i128::from(last);
-		let slack = max_forward + received.saturating_duration_since(arrived);
+		let slack = MAX_FORWARD + received.saturating_duration_since(arrived);
 		let forward = slack.as_micros() as i128 * i128::from(rate) / 1_000_000;
 		delta < -backward(rate) || delta > forward
 	}
@@ -759,8 +799,6 @@ struct Ingest {
 	video: bool,
 	/// Whether any video stream published its first keyframe.
 	started: bool,
-	/// [`MAX_FORWARD`], or a test's override.
-	max_forward: std::time::Duration,
 	/// Every stream's timestamp base, so the session shifts onto the catalog's clock by one offset.
 	timebase: moq_mux::catalog::Timebase,
 	catalog: moq_mux::catalog::Producer,
@@ -961,7 +999,6 @@ impl Ingest {
 			streams: Vec::new(),
 			video: tracks.iter().any(|track| !matches!(track.kind, Kind::Aac(_))),
 			started: false,
-			max_forward: client.max_forward,
 			timebase: catalog.timebase(),
 			catalog: catalog.clone(),
 			timing: Timing::waiting(catalog, client.report_wait),
@@ -1050,7 +1087,7 @@ impl Ingest {
 					let (elapsed, rate) = (timestamp.elapsed(), timestamp.clock_rate().get());
 					// Checked as each frame arrives, held or not, so a reset during a report wait
 					// neither evicts what was held nor moves the stream's placement.
-					if stream.jumped(elapsed, rate, received, self.max_forward) {
+					if stream.jumped(elapsed, rate, received) {
 						// What came before the jump still publishes.
 						self.expire(true)?;
 						return Ok(Some(Jump));
@@ -1347,12 +1384,16 @@ impl Ingest {
 	}
 
 	/// Flush every track and end it cleanly, reporting the first failure.
-	fn finish(&mut self) -> Result<()> {
+	fn finish(&mut self) -> Result<Finished> {
 		let mut result = Ok(());
+		let mut tracks = Vec::new();
 		for stream in self.streams.drain(..).flatten() {
-			result = result.and(stream.track.finish().map_err(Error::from));
+			match stream.track.finish() {
+				Ok(track) => tracks.push(track),
+				Err(err) => result = Err(Error::from(err)),
+			}
 		}
-		result
+		result.map(|()| Finished { tracks })
 	}
 }
 

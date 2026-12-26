@@ -1,7 +1,9 @@
 // The OfflineMeansOffline and RefusalIsExplained paths in `flow.test.ts`: the player reads
 // "connecting" rather than "offline" until a session could have announced the broadcast, so the
-// viewer is never told OFFLINE about its own connection, and a refused token says why.
-import { expect, test } from "bun:test";
+// viewer is never told OFFLINE about its own connection, and a refused token reads as a failed connection.
+
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Origin, Path } from "@moq/net";
@@ -15,6 +17,7 @@ import { defined } from "./defined.test-util.ts";
 import type MoqWatch from "./element.ts";
 import { offlineIndicator } from "./ui/components/offline-indicator.ts";
 import { refusedIndicator } from "./ui/components/refused-indicator.ts";
+import { fake, stubDocument } from "./ui/dom.test-util.ts";
 import { observeIndicators } from "./ui/indicators.ts";
 import type { Tab } from "./ui/state.ts";
 import { waitFor } from "./wait-for.test-util.ts";
@@ -22,6 +25,7 @@ import { waitFor } from "./wait-for.test-util.ts";
 const url = new URL("https://relay.example/room");
 
 test("a live broadcast reads connecting until connected and again once the connection drops", async () => {
+	onTestFinished(new Manual().install().close);
 	// The publisher is live on the relay until the end.
 	const relay = new Origin.Producer();
 	const name = Path.from("live.hang");
@@ -78,46 +82,29 @@ test("a live broadcast reads connecting until connected and again once the conne
 	}
 });
 
-test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refused token says why", async () => {
-	// The only DOM these components touch.
-	const made: { style: { display?: string }; dataset: Record<string, string>; textContent: string }[] = [];
-	const original = globalThis.document;
-	globalThis.document = {
-		createElement: () => {
-			const element = {
-				style: {},
-				dataset: {},
-				textContent: "",
-				className: "",
-				type: "",
-				title: "",
-				setAttribute: () => {},
-				append: () => {},
-				appendChild: () => {},
-				addEventListener: () => {},
-				removeEventListener: () => {},
-			};
-			made.push(element);
-			return element;
-		},
-	} as unknown as Document;
+test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refused token as a failed connection", async () => {
+	using _document = stubDocument();
 
 	// A connection that is redialing, or that stopped on a refused token: no session, so the
 	// broadcast reads connecting.
+	const connection = {
+		url: new Signal(url),
+		status: new Signal<string>("connecting"),
+		error: new Signal<Error | undefined>(undefined),
+	};
 	const watch = {
-		connection: {
-			url: new Signal(url),
-			status: new Signal<string>("connecting"),
-			error: new Signal<Error | undefined>(undefined),
-		},
+		connection,
+		out: { connection: new Signal(connection) },
 		controls: { paused: new Signal(false) },
 		video: {
+			out: { error: new Signal(undefined) },
 			source: {
 				out: { catalog: new Signal(undefined), config: new Signal(undefined), error: new Signal(undefined) },
 			},
 		},
 		audio: {
 			in: { enabled: new Signal(false) },
+			blocked: new Signal(false),
 			source: { out: { catalog: new Signal(undefined), error: new Signal(undefined) } },
 		},
 		broadcast: { out: { status: new Signal("connecting"), error: new Signal(undefined) } },
@@ -130,19 +117,20 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 	const { liveBadge } = await import("./ui/components/live-badge.ts");
 
 	const effect = new Effect();
-	type Made = (typeof made)[number];
 	try {
 		const indicators = observeIndicators(effect, watch);
-		const badge = liveBadge(effect, watch, {
-			indicators,
-			tab: new Signal<Tab>("latency"),
-			panel: new Signal(false),
-			chrome: new Signal(true),
-		}) as unknown as Made;
-		const offline = offlineIndicator(effect, indicators) as unknown as Made;
-		const refused = refusedIndicator(effect, indicators) as unknown as Made;
+		const badge = fake(
+			liveBadge(effect, watch, {
+				indicators,
+				tab: new Signal<Tab>("latency"),
+				panel: new Signal(false),
+				chrome: new Signal(true),
+			}),
+		);
+		const offline = fake(offlineIndicator(effect, indicators));
+		const refused = fake(refusedIndicator(effect, watch, indicators));
 		for (const status of ["connecting", "disconnected"]) {
-			(watch.connection.status as Signal<string>).set(status);
+			connection.status.set(status);
 			await waitFor(
 				() =>
 					badge.dataset.variant === (status === "connecting" ? "connecting" : "error") &&
@@ -155,7 +143,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 		}
 
 		// Connected, with the relay's announcements still on their way.
-		(watch.connection.status as Signal<string>).set("connected");
+		connection.status.set("connected");
 		await waitFor(
 			() => badge.dataset.variant === "connecting" && offline.style.display === "none",
 			(value) => value,
@@ -164,19 +152,17 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 		expect(offline.style.display).toBe("none");
 
 		// The relay refused the token, so the loop stopped.
-		(watch.connection.status as Signal<string>).set("disconnected");
-		(watch.connection.error as Signal<Error | undefined>).set(new Error("unauthorized"));
+		connection.status.set("disconnected");
+		connection.error.set(new Error("unauthorized"));
 		await waitFor(
-			() =>
-				refused.style.display === "" && made.some((el) => el.textContent === "Could not connect: unauthorized"),
+			() => refused.shown("span") !== undefined,
 			(value) => value,
 		);
-		expect(refused.style.display).toBe("");
-		expect(made.some((el) => el.textContent === "Could not connect: unauthorized")).toBe(true);
+		expect(refused.shown("span")?.textContent).toBe("Could not connect");
+		expect(refused.shown("button")).toBeDefined();
 		expect(offline.style.display).toBe("none");
 	} finally {
 		effect.close();
-		globalThis.document = original;
 		globalThis.HTMLElement = element;
 	}
 });

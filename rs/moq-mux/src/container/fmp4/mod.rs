@@ -26,12 +26,14 @@ pub use parts::{Part, Parts};
 /// The error fragmented and regular MP4 share, which [`isobmff`](crate::container::isobmff) names.
 pub use crate::container::isobmff::{Error, Result};
 
-/// The largest text sample [`Import`] holds whole.
+/// The largest text sample [`Import`] holds whole, and the largest video Block the
+/// [MKV import](crate::container::mkv::Import) does.
 ///
 /// A text sample is rewritten only once its last byte arrives, so a larger one is refused before
 /// any of it is staged. It matches moq-net's 32 MiB frame bound,
 /// which the rewritten sample must fit.
-/// Media samples stream into their frames and have no such bound.
+/// An MKV video Block is held when fields after it decide whether it is a keyframe.
+/// Other media samples stream into their frames and have no such bound.
 pub(crate) const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 
 /// The largest metadata box body parsed on import or from received CMAF.
@@ -80,6 +82,8 @@ pub(crate) const MAX_TRACKS: usize = 256;
 
 #[cfg(test)]
 mod export_test;
+#[cfg(test)]
+mod history_test;
 #[cfg(test)]
 pub(super) mod import_test;
 
@@ -666,6 +670,37 @@ fn vpcc_color(mut vpcc: mp4_atom::VpcC, color: Option<&hang::catalog::Color>) ->
 	vpcc
 }
 
+/// The coded size and `pasp` box of a video sample entry, or `None` for any other codec.
+fn visual_pasp(codec: &mut mp4_atom::Codec) -> Option<(&mp4_atom::Visual, &mut Option<mp4_atom::Pasp>)> {
+	Some(match codec {
+		mp4_atom::Codec::Avc1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Avc3(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Hvc1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Hev1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Av01(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Vp08(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Vp09(entry) => (&entry.visual, &mut entry.pasp),
+		_ => return None,
+	})
+}
+
+/// Write the catalog's display aspect into a sample entry that has no `pasp`, unless its samples
+/// are square.
+fn fill_pasp(codec: &mut mp4_atom::Codec, config: &VideoConfig) {
+	let Some((visual, pasp @ None)) = visual_pasp(codec) else {
+		return;
+	};
+	let (Some(width), Some(height)) = (config.display_aspect_width, config.display_aspect_height) else {
+		return;
+	};
+	*pasp = crate::codec::video::reduce_aspect(
+		u128::from(width) * u128::from(visual.height),
+		u128::from(height) * u128::from(visual.width),
+	)
+	.filter(|(horizontal, vertical)| horizontal != vertical)
+	.map(|(h_spacing, v_spacing)| mp4_atom::Pasp { h_spacing, v_spacing });
+}
+
 pub(crate) fn synthesize_video_trak(
 	track_id: u32,
 	timescale: u64,
@@ -705,7 +740,7 @@ pub(crate) fn synthesize_video_trak(
 	let require_description = || description.ok_or_else(|| Error::MissingVideoDescription(config.codec.to_string()));
 
 	let colr = color_colr(config.color.as_ref()).into_iter().collect();
-	let sample_entry = match &config.codec {
+	let mut sample_entry = match &config.codec {
 		VideoCodec::H264(h264) => {
 			let mut cursor = std::io::Cursor::new(require_description()?);
 			let avcc = mp4_atom::Avcc::decode_body(&mut cursor).map_err(Error::mp4)?;
@@ -771,6 +806,7 @@ pub(crate) fn synthesize_video_trak(
 		}),
 		other => unreachable!("unsupported codecs rejected before geometry synthesis: {other:?}"),
 	};
+	fill_pasp(&mut sample_entry, config);
 
 	Ok(build_video_trak(
 		track_id,
@@ -942,13 +978,14 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 		other => return Err(Error::UnsupportedSynthesis(format!("audio codec {:?}", other))),
 	};
 
-	Ok(build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry))
+	let mut trak = build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry);
+	trak.mdia.mdhd.language = crate::container::lang::terminology(config.lang.as_deref());
+	Ok(trak)
 }
 
-/// All-ones: the ISO/IEC 14496-12 spelling of "duration not known up front", which is always
-/// the case for the live fragmented streams synthesized here. Zero reads as an empty file to a
-/// strict parser, and VLC refuses to play one.
-const UNKNOWN_DURATION: u64 = u64::MAX;
+/// A duration not known up front, which is always the case for the live fragmented streams
+/// synthesized here. Zero reads as an empty file to a strict parser, and VLC refuses to play one.
+const UNKNOWN_DURATION: Option<u64> = None;
 
 fn build_video_trak(
 	track_id: u32,
@@ -1077,8 +1114,13 @@ fn build_mdia(timescale: u32, handler: &[u8; 4], is_video: bool, sample_entry: m
 	mp4_atom::Mdia {
 		mdhd: mp4_atom::Mdhd {
 			timescale,
+			// The samples this init indexes: none, since they all follow in fragments.
+			duration: Some(0),
+			// An empty language packs to 0, the old Macintosh code for English.
+			language: crate::container::lang::UNDETERMINED.into(),
 			..Default::default()
 		},
+		elng: None,
 		hdlr: mp4_atom::Hdlr {
 			handler: mp4_atom::FourCC::new(handler),
 			name: String::new(),
@@ -1220,24 +1262,8 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 	a
 }
 
-/// The decode timeline a fragment actually carries: its `tfdt` and each sample's composition
-/// offset. This is what a player reads, as opposed to the PTS [`decode`] reconstructs from it.
 #[cfg(test)]
-pub(crate) fn timeline(fragment: &Bytes) -> (u64, Vec<i64>) {
-	let traf = first_traf(fragment);
-	let cts = traf.trun[0].samples.iter().map(|e| e.cts.unwrap_or_default()).collect();
-	(traf.tfdt.as_ref().unwrap().base_media_decode_time, cts)
-}
-
-/// How long each sample in a fragment claims to last, as written into its `trun`.
-#[cfg(test)]
-pub(crate) fn sample_durations(fragment: &Bytes) -> Vec<Option<u32>> {
-	first_traf(fragment).trun[0]
-		.samples
-		.iter()
-		.map(|e| e.duration)
-		.collect()
-}
+pub(crate) use crate::test_support::{first_traf, sample_durations, timeline};
 
 /// One case of `test_data/sample-defaults.json`, which `js/hang` decodes too.
 #[cfg(test)]
@@ -1282,19 +1308,6 @@ pub(crate) fn fixtures() -> Vec<Fixture> {
 	}
 	let file: File = serde_json::from_str(include_str!("test_data/sample-defaults.json")).unwrap();
 	file.cases
-}
-
-#[cfg(test)]
-fn first_traf(fragment: &Bytes) -> mp4_atom::Traf {
-	use mp4_atom::DecodeMaybe;
-
-	let mut cursor = std::io::Cursor::new(fragment.as_ref());
-	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
-		if let mp4_atom::Any::Moof(moof) = atom {
-			return moof.traf.into_iter().next().expect("a traf");
-		}
-	}
-	panic!("no moof");
 }
 
 #[cfg(test)]
@@ -1433,12 +1446,17 @@ mod tests {
 	#[test]
 	fn synthesized_init_declares_unknown_duration() {
 		let trak = synthesize_audio_trak(1, 44_100, &aac_config(None)).unwrap();
-		assert_eq!(trak.tkhd.duration, u64::MAX);
+		assert_eq!(trak.tkhd.duration, None);
 
 		let init = encode_init(None, vec![trak], Vec::new()).unwrap();
 		let moov = moov(&init);
-		assert_eq!(moov.mvhd.duration, u64::MAX);
-		assert_eq!(moov.trak[0].tkhd.duration, u64::MAX);
+		assert_eq!(moov.mvhd.duration, None);
+		assert_eq!(moov.trak[0].tkhd.duration, None);
+		assert_eq!(
+			moov.trak[0].mdia.mdhd.duration,
+			Some(0),
+			"every sample follows in fragments"
+		);
 	}
 
 	/// Opus media time counts priming; Hang time places the first kept sample at the
@@ -1475,7 +1493,7 @@ mod tests {
 						)
 						.unwrap();
 						let mut traks = Vec::new();
-						extract_init(&Bytes::from(init), 1, &mut None, &mut traks, &mut Vec::new()).unwrap();
+						extract_init(&Bytes::from(init), 1, None, &mut None, &mut traks, &mut Vec::new()).unwrap();
 						trak = traks.pop().unwrap();
 					}
 					let init = encode_init(None, vec![trak], Vec::new()).unwrap();
