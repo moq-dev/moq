@@ -4105,10 +4105,17 @@ fn serve_over(session: impl crate::transport::poll::Boxable, version: Version) -
 	}
 }
 
+/// A session pair whose streams stay in flight, so a reset after a FIN would replace it.
+fn slow_pair() -> (crate::transport::memory::Session, crate::transport::memory::Session) {
+	let mut config = crate::transport::memory::Config::default();
+	config.latency = Duration::from_millis(1);
+	crate::transport::memory::pair(config)
+}
+
 #[kio::test]
 async fn held_track_drop_preserves_fin() {
 	let version = Version::Lite07;
-	let (session, mut peer) = crate::transport::memory::pair(Default::default());
+	let (session, mut peer) = slow_pair();
 	let serve = serve_over(session, version);
 	let mut stream = Stream::open(&serve.subscriber.session, version).await.unwrap();
 	stream.writer.encode(&lite::ControlType::Track).await.unwrap();
@@ -4127,7 +4134,7 @@ async fn held_track_drop_preserves_fin() {
 #[kio::test]
 async fn recovery_drop_before_start_preserves_fin() {
 	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-		let (session, mut peer) = crate::transport::memory::pair(Default::default());
+		let (session, mut peer) = slow_pair();
 		let serve = serve_over(session, version);
 		let copy = track::Producer::new(Default::default(), "video", track::Info::default());
 		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0, Duration::MAX);

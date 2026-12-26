@@ -618,18 +618,18 @@ pub struct SendStream {
 	buffer: usize,
 	/// See [`Config::latency`].
 	latency: Duration,
-	/// This side's send state. A finished stream remains resettable until its FIN is
-	/// acknowledged, as on the real transports.
 	state: SendState,
 	/// The credit of a bidi stream the peer opened, held until this side is done.
 	credit: Option<Credit>,
 }
 
+/// How this side ended a [`SendStream`].
 enum SendState {
 	Open,
+	/// Finished, which a reset still replaces while the finish is in flight.
 	Finished,
-	Reset,
-	Acked,
+	/// Reset, or finished past replacing.
+	Closed,
 }
 
 impl poll::SendStream for SendStream {
@@ -741,21 +741,21 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn reset_at(&mut self, offset: &u64, code: u32) {
-		if matches!(self.state, SendState::Reset | SendState::Acked) {
+		if matches!(self.state, SendState::Closed) {
 			return;
 		}
 		// A closed session leaves its streams as they were, so the peer drains them. The
 		// close is checked under the channel lock so a concurrent close can't land between.
 		let mut channel = self.channel.lock();
-		// The channel records the acknowledgement as the reader drains it.
-		if matches!(self.state, SendState::Finished) && channel.sent().is_ready() {
-			self.state = SendState::Acked;
-			return;
-		}
-		if closed(&self.close).is_none() {
+		// A real transport acknowledges what arrives, read or not, so a reset replaces a finish
+		// only until it lands.
+		let landed = match std::mem::replace(&mut self.state, SendState::Closed) {
+			SendState::Finished => channel.finished.is_none_or(|lands| lands <= kio::clock::now()),
+			_ => false,
+		};
+		if !landed && closed(&self.close).is_none() {
 			channel.abort(*offset, End::Reset(code, landing(self.latency)));
 		}
-		self.state = SendState::Reset;
 		drop(channel);
 		self.credit = None;
 	}
