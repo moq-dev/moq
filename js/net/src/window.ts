@@ -592,6 +592,8 @@ export interface Holdings {
 	 * expires: to the oldest group for a hop without this. Mirrors the Rust `Holdings::reach`.
 	 */
 	reach?(end: bigint | undefined): Reach;
+	/** The time at the live edge minus a finite budget, when this hop can resolve it locally. */
+	liveTime?(latest: bigint, budget: number, end?: bigint): bigint | undefined;
 	/**
 	 * Whether an upstream has yet to say which group is the latest for a live join ending at `end`: no
 	 * answer so far follows the live edge that far, or the track ended with its final group unknown
@@ -1376,12 +1378,23 @@ export class Window {
 		// Placed already where an earlier copy resolved it, or at an exact group (lite-07 Position): never
 		// an earlier group.
 		const group = this.#placed.get(key);
-		const at = group === undefined ? rangeTime(range) : undefined;
+		const liveAt =
+			group === undefined &&
+			isLive(range) &&
+			!isLatest(range) &&
+			latest !== undefined &&
+			holdings.resolves() &&
+			!holdings.defers?.()
+				? holdings.liveTime?.(latest, budget, range.end)
+				: undefined;
+		const at = group === undefined ? (liveAt ?? rangeTime(range)) : undefined;
 		const start: Placed =
 			group !== undefined
 				? { group, floored: true }
 				: isLive(range)
-					? live(range, latest, holdings)
+					? liveAt !== undefined
+						? startOf(liveAt, latest, budget, holdings)
+						: live(range, latest, holdings)
 					: startOf(at, latest, budget, holdings);
 		if (start === "pending" || start === "reaching") {
 			(start === "pending" ? this.#pending : this.#reaching).add(key);

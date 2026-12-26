@@ -7138,6 +7138,21 @@ export class Subscriber {
 			complete: () => state.closed.peek() !== undefined,
 			// A received copy's handler is its session, which fetches by group alone.
 			looksUp: () => !receivedCopy(producer) && fillsOf(producer).serving,
+			liveTime: (latest, budget, end) => {
+				const scale = state.info.peek()?.timescale;
+				if (
+					scale == null ||
+					!holdings.looksUp?.() ||
+					anchors.atKeys ||
+					state.dropsAnchors.peek() ||
+					budget <= 0 ||
+					budget >= NO_MAX_DELAY
+				)
+					return undefined;
+				const edge = end === undefined ? latest : min(latest, end);
+				const ticks = (BigInt(budget) * BigInt(scale) + 999n) / 1000n;
+				return edge > ticks ? edge - ticks : 0n;
+			},
 			// A lite-07 copy holds only the groups its feed brought, so its upstream says which is the
 			// oldest, and it reaches back over what it holds only once nothing more can say.
 			reach: (end) => {

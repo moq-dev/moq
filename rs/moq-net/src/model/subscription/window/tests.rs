@@ -17,6 +17,8 @@ struct Keys {
 	reach: Option<Reach>,
 	/// Whether an upstream has yet to say which group is the latest.
 	awaits_latest: bool,
+	/// A locally resolved live time cutoff, when present.
+	live_time: Option<u64>,
 }
 
 impl Keys {
@@ -58,6 +60,10 @@ impl Holdings for Keys {
 
 	fn reach(&self, _end: Option<u64>) -> Reach {
 		self.reach.unwrap_or(Reach::Held(None))
+	}
+
+	fn live_time(&self, _: u64, _: Duration, _: Option<u64>) -> Option<u64> {
+		self.live_time
 	}
 
 	fn awaits_latest(&self, _end: Option<u64>) -> bool {
@@ -371,6 +377,15 @@ fn a_live_join_reaches_back_whatever_its_max_age() {
 		let latest = Window::new(&[Start::Live { min, max }.into()], Some(99), &keys);
 		assert_eq!(covered(&latest, [0, 33, 66, 99]), vec![99]);
 	}
+}
+
+#[test]
+fn a_finite_live_join_uses_a_local_time_cutoff_for_history() {
+	let mut keys = Keys::new([0, 90_000]);
+	keys.looks_up = true;
+	keys.live_time = Some(70_000);
+	let window = Window::new(&[live(Duration::from_secs(30), None)], Some(100_000), &keys);
+	assert_eq!(window.lookups().collect::<Vec<_>>(), vec![(70_000, 1)]);
 }
 
 /// On a copy whose upstream says how far back it reaches, a live join starts at the oldest

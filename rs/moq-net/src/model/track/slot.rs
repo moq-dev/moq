@@ -312,6 +312,26 @@ impl Holdings for TrackState {
 		}
 	}
 
+	fn live_time(&self, latest: u64, budget: Duration, end: Option<u64>) -> Option<u64> {
+		let scale = self.timescale()?;
+		if !self.looks_up()
+			|| self.data.upstream.starts_at_keys
+			|| self.data.upstream.anchors == Anchors::Refused
+			|| budget.is_zero()
+			|| budget == Duration::MAX
+		{
+			return None;
+		}
+		let edge = end.map_or(latest, |cap| latest.min(cap));
+		let ticks = budget
+			.as_nanos()
+			.checked_mul(u128::from(scale.as_u64()))
+			.map_or(u64::MAX, |value| {
+				value.div_ceil(1_000_000_000).min(u64::MAX as u128) as u64
+			});
+		Some(edge.saturating_sub(ticks))
+	}
+
 	/// Only times [`Self::containing`] can't place, but those `time_starts` places directly.
 	fn unplaced(&self) -> Option<Unplaced> {
 		let none = Unplaced::NONE;

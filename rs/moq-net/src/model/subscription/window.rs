@@ -90,6 +90,12 @@ pub(in crate::model) trait Holdings {
 		Reach::Held(None)
 	}
 
+	/// The time at the live edge minus a finite budget, when this hop can resolve it locally.
+	fn live_time(&self, latest: u64, budget: Duration, end: Option<u64>) -> Option<u64> {
+		let _ = (latest, budget, end);
+		None
+	}
+
 	/// Whether an upstream has yet to say which group is the latest for a live join ending at
 	/// `end`: no answer so far follows the live edge that far, or the track ended with its final
 	/// group unknown here.
@@ -1483,13 +1489,22 @@ impl Window {
 		let group = self.placed.get(&key).copied();
 		// Placed already where an earlier copy resolved it, or at an exact group (lite-07
 		// Position): never an earlier group.
-		let anchor = range.time().filter(|_| group.is_none());
+		let mut anchor = range.time().filter(|_| group.is_none());
 		let placed = match (group, range.start) {
 			(Some(group), _) => Placed::At(group, true),
 			// Nothing sits below group 0, so the oldest start needs no latest group.
 			(None, Start::Oldest) => Placed::At(0, false),
 			(None, Start::Time(time)) => start(time, latest, budget, holdings),
-			(None, Start::Live { .. }) => live(&range, latest, holdings),
+			(None, Start::Live { .. }) => match (range.is_latest(), latest) {
+				(false, Some(latest)) => match holdings.live_time(latest, budget, range.end) {
+					Some(time) => {
+						anchor = Some(time);
+						start(time, Some(latest), budget, holdings)
+					}
+					None => live(&range, Some(latest), holdings),
+				},
+				_ => live(&range, latest, holdings),
+			},
 		};
 		let (start, floored) = match placed {
 			Placed::At(start, floored) => (start, floored),
