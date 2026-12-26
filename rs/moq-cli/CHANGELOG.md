@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `moq import webrtc --listen` and `moq export webrtc --listen` take `--max-sessions` (`MOQ_WEBRTC_MAX_SESSIONS`), past which offers are answered 503.
 - `moq play --output-audio-channels <mono|stereo>` sets the channels of the `--output-audio` file, stereo by default.
 - `moq play --metrics` records monotonic times (`at`) beside the wall ones, the peer's `peer_implementation`, and the file audio's `skips`, `trimmed`, `underruns`, and `accelerated`.
 - `moq import raw --audio-kind <music|voice>` picks how the audio is encoded, `music` by default.
@@ -26,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The WebRTC gateways are ICE-lite and never contact the addresses in an offer. The default UDP bind advertises loopback and the host's routed addresses so local Firefox and LAN peers can connect without `--public-addr`.
 - `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start by default: a whole recording, however long its server has been up, or a live broadcast from the oldest group still held. Pass `--max-delay 500ms` for the previous default, a live join that skips stale groups.
 - `moq export mkv` and `flv` read from the start by default too, as fast as the media arrives, with audio and video interleaved in decode order. Pass `--delay 500ms`, or more than the source's declared `delay + jitter`, for the previous paced live output.
 - The HLS recorder rewrites its master playlist only when a rendition it lists changes, not after every segment.

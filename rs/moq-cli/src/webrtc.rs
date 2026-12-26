@@ -32,9 +32,15 @@ pub struct Args {
 	pub udp_bind: SocketAddr,
 
 	/// Public UDP address(es) advertised as ICE host candidates, as given (repeatable).
-	/// Port 0 advertises the `--udp-bind` port.
+	/// Port 0 uses the bound port. By default the gateway advertises the bound address,
+	/// or loopback and the host's routed addresses on a wildcard bind.
 	#[usage(long, requires = "--listen")]
 	pub public_addr: Vec<SocketAddr>,
+
+	/// The most WebRTC sessions connected at once, past which an offer is answered 503.
+	/// Unlimited by default.
+	#[usage(long, requires = "--listen", env = "MOQ_WEBRTC_MAX_SESSIONS")]
+	pub max_sessions: Option<usize>,
 
 	/// Browser CORS policy for the WHIP/WHEP listener.
 	#[usage(flatten)]
@@ -51,6 +57,9 @@ pub struct Listen {
 
 	/// Public UDP addresses advertised as ICE host candidates.
 	pub public_addr: Vec<SocketAddr>,
+
+	/// The most sessions connected at once, if limited.
+	pub max_sessions: Option<usize>,
 
 	/// Browser CORS policy for the HTTP listener.
 	pub cors: crate::web::Cors,
@@ -140,6 +149,7 @@ pub async fn connect_export(
 async fn bind(listen: &Listen) -> anyhow::Result<moq_webrtc::Server> {
 	let mut config = moq_webrtc::server::Config::default();
 	config.ice_candidates.clone_from(&listen.public_addr);
+	config.max_sessions = listen.max_sessions;
 	moq_webrtc::Server::bind(listen.udp_bind, config)
 		.await
 		.with_context(|| format!("failed to bind --udp-bind {}", listen.udp_bind))

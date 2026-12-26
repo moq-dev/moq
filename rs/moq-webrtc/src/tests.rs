@@ -1,6 +1,7 @@
 mod clean_end;
 mod connected;
 mod ffmpeg;
+mod lite;
 mod references;
 mod shared_port;
 mod sync;

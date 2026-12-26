@@ -9,13 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `server::Config::max_sessions` limits the connected sessions, past which an offer fails with the new `Error::SessionLimit` (HTTP 503). It is unlimited by default.
+- `server::Config::policy` restricts the peer addresses a server's sessions exchange datagrams with. It allows any by default.
 - `server::Response::connected` returns a cloneable `server::Connected` handle whose `wait` returns `true` once the session's ICE connects, or `false` if it ended first.
 - `Server::feed` serves WHIP and WHEP on a UDP port shared with other stacks, from a QUIC listener's `moq_tokio::quic::demux::WebRtc` (`moq_relay::Relay::webrtc`): replies leave from that port, its address is advertised for a candidate with port 0, and each session pins the remote its ICE selected to WebRTC until it ends or ICE moves. Once the feed ends, every session closes and new ones are refused.
 
 ### Changed
 
+- The WHIP and WHEP server is an ICE-lite agent (`a=ice-lite`). It never contacts the addresses in an offer, and sends an address media only once the peer answered a check there. An ICE-lite offer is refused with `Error::InvalidSdp` (HTTP 400). A wildcard bind now advertises loopback and the host's routed addresses by default.
+- At most 1,024 WHIP and WHEP sessions wait for ICE to connect. Past that, a new offer ends the oldest one from the IPv4 address or IPv6 /64 with the most.
+- An offer over 256 media sections, counting ones the answer refuses, or 400 candidate lines is refused before it is parsed.
 - WHEP and WHIP-push egress plays the best reachable catalog rendition: one whose referenced broadcast is refused, unannounced or offline, or whose track fails or ends, yields to the next at once, and a better one coming online takes the line at a keyframe.
-- A WHIP offer over 256 audio and video sections is refused with `Error::InvalidSdp` (HTTP 400) before a session starts, as its catalog could list no more tracks.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.3...moq-webrtc-v0.22.4) - 2026-12-13
 

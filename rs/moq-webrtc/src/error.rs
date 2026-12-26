@@ -77,6 +77,12 @@ pub enum Error {
 	#[error("the reference origin has another root than the subscriber")]
 	ReferenceRoot,
 
+	/// The server has no room for the session: it holds
+	/// [`server::Config::max_sessions`](crate::server::Config::max_sessions), or a newer offer took
+	/// the place of this one before its ICE connected. Try again later.
+	#[error("the server has no room for the session")]
+	SessionLimit,
+
 	/// The dial policy refused the destination. Do not retry this URL.
 	#[error("dial refused by policy")]
 	DialRefused,

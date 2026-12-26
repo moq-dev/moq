@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A connection lease revoked with `Reason::Reconnect` drains its session as a shutdown does, with a GOAWAY back to this relay, while the relay keeps running: the session keeps its grant until the client leaves or the deadline passes, `drain_timeout` from the revocation or the deadline of a shutdown already under way. An in-band credential revoked with it is withdrawn like any other unless it is the last one holding the session, which drains the same way; a shutdown starting mid-drain counts the session in its `Drained` summary. Otherwise `connection::supervise` aborts the session for every other reason.
 - `shutdown::Observer::forced_by_tier` reports how many accepted sessions the drain deadline force-closed under each grant tier, counting a session whose tier a re-check moved under the new one.
 - `web::Https::acme_tls_alpn01` answers ACME's TLS-ALPN-01 challenge (RFC 8737) on the HTTPS listener: a ClientHello offering `acme-tls/1` completes its handshake on the resolver's certificate under a config that offers only that ALPN and never resumes a session, then closes. It needs `web::Https::resolver` and is programmatic only.
+- Routes served by `listener::Server::tcp` can extract the client's address as `ConnectInfo<SocketAddr>`.
 
 ### Changed
 

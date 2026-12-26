@@ -1243,6 +1243,7 @@ fn spawn_import(
 							addr,
 							udp_bind: webrtc.udp_bind,
 							public_addr: webrtc.public_addr,
+							max_sessions: webrtc.max_sessions,
 							cors: webrtc.cors,
 						},
 					));
@@ -1385,6 +1386,7 @@ fn spawn_export(
 							addr,
 							udp_bind: webrtc.udp_bind,
 							public_addr: webrtc.public_addr,
+							max_sessions: webrtc.max_sessions,
 							cors: webrtc.cors,
 						},
 					));

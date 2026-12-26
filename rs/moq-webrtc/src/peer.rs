@@ -23,6 +23,11 @@ pub(crate) struct Net {
 impl Net {
 	/// Must run inside `#[kio::test]`.
 	pub(crate) async fn new() -> Self {
+		Self::with_config(Default::default()).await
+	}
+
+	/// The same, with a gateway set up by `config`.
+	pub(crate) async fn with_config(config: crate::server::Config) -> Self {
 		// str0m 0.26 takes a write as due only past its process epoch, which the simulator
 		// starts long before.
 		#[expect(
@@ -35,7 +40,7 @@ impl Net {
 
 		let network = udp::Network::new(1);
 		let socket = network.bind(([10, 0, 0, 1], 5000).into()).unwrap();
-		let server = Server::simulated(socket).unwrap();
+		let server = Server::simulated_with(socket, config).unwrap();
 		Self { network, server }
 	}
 

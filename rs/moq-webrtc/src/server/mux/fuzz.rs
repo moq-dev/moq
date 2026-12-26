@@ -164,7 +164,7 @@ pub(crate) fn stun(mut data: &[u8]) -> bool {
 			registry
 				.lock()
 				.unwrap()
-				.register(&creds, Some(password.clone()), sender);
+				.register(&creds, Some(password.clone()), None, sender);
 			let registration = Registration {
 				ufrag: creds.ufrag.clone(),
 				registry: registry.clone(),
@@ -310,6 +310,14 @@ fn earned(
 			.position(|peer| peer.creds.ufrag == entry.ufrag)
 			.expect("a fuzzed session")
 	};
+	for session in registry.by_ufrag.values() {
+		let model = &peers[peer(&session.entry)];
+		assert!(
+			model.inbox.is_none() || model.connected != registry.pending.contains_key(&session.entry.order),
+			"{} is pending once connected, or neither",
+			session.entry.ufrag
+		);
+	}
 	for (addr, hold) in &registry.by_addr {
 		match hold {
 			Hold::Signed(holder) => assert!(peers[peer(holder)].signed.contains(addr), "{addr} was not asked for"),
@@ -343,6 +351,15 @@ fn earned(
 
 /// Assert the registry's indexes agree.
 fn consistent(registry: &Registry) {
+	for (order, pending) in &registry.pending {
+		let session = registry.by_ufrag.get(&pending.ufrag);
+		assert_eq!(
+			session.map(|session| session.entry.order),
+			Some(*order),
+			"{} is pending but not registered",
+			pending.ufrag
+		);
+	}
 	for (ufrag, session) in &registry.by_ufrag {
 		assert!(
 			session.addrs.len() <= MAX_ADDRS && session.checks.len() <= CHECKS,

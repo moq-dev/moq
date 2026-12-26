@@ -25,6 +25,7 @@ async fn a_whep_viewer_plays_a_publisher_on_its_own_port() {
 
 	let config = server::Config {
 		ice_candidates: vec!["127.0.0.1:0".parse().unwrap()],
+		..Default::default()
 	};
 	let feed = relay.relay.webrtc().expect("the workers share their port");
 	let server = Server::feed(feed, config).unwrap();
