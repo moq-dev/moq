@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.7.2"
+version = "0.7.5"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "kixel-net"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "arrayvec",
  "bytes",
