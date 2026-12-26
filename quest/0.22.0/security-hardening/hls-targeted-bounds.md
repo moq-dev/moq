@@ -31,7 +31,13 @@ without starting upstream work. Release the slot and remove the pending entry on
 success, timeout, error, and future drop or cancellation, including races that find a
 new listing while installing the result. Map that outcome in
 `rs/moq-hls/src/server/routes.rs:959-970` to `503` through the existing `no-store`
-refusal helper. `Server::broadcaster` already maps an unsuccessful lookup to `None`.
+refusal helper. The pending entry owns the shared resolution independently of the
+first handler, so one dropped waiter cannot cancel or restart work needed by another.
+Track waiters and cancel only when the last one drops. On completion, each caller
+must take its own `Followed::lease()` so the per-request `Lease::served` flag is not
+shared. `Server::broadcaster` already maps an unsuccessful lookup to `None`; the
+server-wide 64-slot refusal and the absence of fairness buckets are the maintainer's
+settled narrow bound for this quest.
 
 `Followed::adopt` (`rs/moq-hls/src/server/mod.rs:435-450`) currently copies every
 open entry from `Identities::by_id` (`:212-226`), while `forget_closed` (`:452-458`)
