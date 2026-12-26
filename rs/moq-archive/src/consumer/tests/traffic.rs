@@ -488,10 +488,9 @@ async fn a_time_past_the_newest_group_never_reads_it() {
 	}
 }
 
-/// A live join within an age budget starts at the newest group, which holds more than the budget,
-/// rather than in the history below it.
+/// A live join within an age budget starts at the group containing its time cutoff.
 #[tokio::test(start_paused = true)]
-async fn a_budgeted_live_join_starts_at_the_newest_group() {
+async fn a_budgeted_live_join_starts_at_the_time_cutoff() {
 	let long = |sequence: u64, frames: Range<u64>, end: bool| Entry {
 		sequence: sequence * 1000,
 		end: end.then_some((sequence + 9) * 1000),
@@ -525,10 +524,11 @@ async fn a_budgeted_live_join_starts_at_the_newest_group() {
 		let subscription = Subscription::default().with_ranges([live]);
 		let mut reader = track.subscribe(subscription).await.unwrap().ordered();
 		let context = format!("finished {finished}, ended {ended}, split {split}");
-		assert_eq!(sequence(&mut reader).await, Some(20_000), "{context}");
+		assert_eq!(sequence(&mut reader).await, Some(10_000), "{context}");
 		let reads = archive.store.inner().downloads();
 		assert!(
-			(reads.iter()).all(|(path, read)| path.contains("20000") || read.end <= PREFIX),
+			(reads.iter())
+				.all(|(path, read)| { path.contains("10000") || path.contains("20000") || read.end <= PREFIX }),
 			"{context}: {reads:?}"
 		);
 	}

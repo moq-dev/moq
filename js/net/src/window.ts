@@ -900,7 +900,8 @@ export class Window {
 			// as it now does, and any range whose policy alone moved keeps where it resolved; one added
 			// again unchanged resolves afresh.
 			const kept = isLive(range)
-				? this.#placed.has(key) || !isLatest(old) || isLatest(range)
+				? (this.#spans.get(key)?.at === undefined || rangeBudget(range) <= rangeBudget(old)) &&
+					(this.#placed.has(key) || !isLatest(old) || isLatest(range))
 				: rangeKey(old) !== rangeKey(range);
 			if (kept) retuned.add(key);
 		}
@@ -1377,16 +1378,11 @@ export class Window {
 		const budget = rangeBudget(range);
 		// Placed already where an earlier copy resolved it, or at an exact group (lite-07 Position): never
 		// an earlier group.
-		const group = this.#placed.get(key);
 		const liveAt =
-			group === undefined &&
-			isLive(range) &&
-			!isLatest(range) &&
-			latest !== undefined &&
-			holdings.resolves() &&
-			!holdings.defers?.()
+			isLive(range) && !isLatest(range) && latest !== undefined && holdings.resolves() && !holdings.defers?.()
 				? holdings.liveTime?.(latest, budget, range.end)
 				: undefined;
+		const group = liveAt === undefined ? this.#placed.get(key) : undefined;
 		const at = group === undefined ? (liveAt ?? rangeTime(range)) : undefined;
 		const start: Placed =
 			group !== undefined

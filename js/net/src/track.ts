@@ -7141,6 +7141,8 @@ export class Subscriber {
 			liveTime: (latest, budget, end) => {
 				const scale = state.info.peek()?.timescale;
 				if (
+					this.#session ||
+					keys.length > 0 ||
 					scale == null ||
 					!holdings.looksUp?.() ||
 					anchors.atKeys ||

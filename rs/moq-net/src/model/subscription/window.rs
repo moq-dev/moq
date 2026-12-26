@@ -658,7 +658,12 @@ impl Window {
 				let at = placed(*key);
 				let kept = |old: &Range| match range.is_live() {
 					// Placed already, or reaching at least as far back as it now does.
-					true => at.is_some() || !old.is_latest() || range.is_latest(),
+					true => {
+						self.spans
+							.get(key)
+							.is_none_or(|span| span.anchor.is_none() || range.budget() <= old.budget())
+							&& (at.is_some() || !old.is_latest() || range.is_latest())
+					}
 					false => old != range,
 				};
 				(self.ranges.get(key)).is_some_and(|old| old.retunes(range) && kept(old))
@@ -1486,24 +1491,26 @@ impl Window {
 		let budget = range.budget();
 		// Every end includes its group.
 		let end = range.end.and_then(|end| end.checked_add(1));
-		let group = self.placed.get(&key).copied();
+		let live_time =
+			(range.is_live() && !range.is_latest() && latest.is_some() && holdings.resolves() && !holdings.defers())
+				.then(|| latest.and_then(|latest| holdings.live_time(latest, budget, range.end)))
+				.flatten();
+		let group = if live_time.is_some() {
+			None
+		} else {
+			self.placed.get(&key).copied()
+		};
 		// Placed already where an earlier copy resolved it, or at an exact group (lite-07
 		// Position): never an earlier group.
-		let mut anchor = range.time().filter(|_| group.is_none());
+		let anchor = live_time.or_else(|| range.time().filter(|_| group.is_none()));
 		let placed = match (group, range.start) {
 			(Some(group), _) => Placed::At(group, true),
 			// Nothing sits below group 0, so the oldest start needs no latest group.
 			(None, Start::Oldest) => Placed::At(0, false),
 			(None, Start::Time(time)) => start(time, latest, budget, holdings),
-			(None, Start::Live { .. }) => match (range.is_latest(), latest) {
-				(false, Some(latest)) => match holdings.live_time(latest, budget, range.end) {
-					Some(time) => {
-						anchor = Some(time);
-						start(time, Some(latest), budget, holdings)
-					}
-					None => live(&range, Some(latest), holdings),
-				},
-				_ => live(&range, latest, holdings),
+			(None, Start::Live { .. }) => match live_time {
+				Some(time) => start(time, latest, budget, holdings),
+				None => live(&range, latest, holdings),
 			},
 		};
 		let (start, floored) = match placed {
