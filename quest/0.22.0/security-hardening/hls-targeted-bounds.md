@@ -37,7 +37,10 @@ Track waiters and cancel only when the last one drops. On completion, each calle
 must take its own `Followed::lease()` so the per-request `Lease::served` flag is not
 shared. `Server::broadcaster` already maps an unsuccessful lookup to `None`; the
 server-wide 64-slot refusal and the absence of fairness buckets are the maintainer's
-settled narrow bound for this quest.
+settled narrow bound for this quest. The maintainer's closing decision on
+[#14269](https://github.com/moq-dev/moq/issues/14269#issuecomment-8103325047)
+explicitly selects single-flight and bounded cold resolution as one of the three
+narrow gaps for this minimal targeted quest.
 
 `Followed::adopt` (`rs/moq-hls/src/server/mod.rs:435-450`) currently copies every
 open entry from `Identities::by_id` (`:212-226`), while `forget_closed` (`:452-458`)
@@ -72,6 +75,6 @@ cold-claim, identity, and segment tests.
 
 ## Related
 
-- [#14269](https://github.com/moq-dev/moq/issues/14269) - closed proposal for a server-wide HLS broadcast limit; this quest replaces it with three targeted bounds.
+- [#14269](https://github.com/moq-dev/moq/issues/14269#issuecomment-8103325047) - maintainer decision closing the server-wide proposal and selecting three targeted bounds.
 - [#14259](https://github.com/moq-dev/moq/pull/14259) - existing per-catalog and per-playlist HLS limits that remain in force.
 - [/quest/0.22.0/security-hardening/README.md](/quest/0.22.0/security-hardening/README.md) - parent security-hardening milestone.
