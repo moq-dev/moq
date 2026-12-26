@@ -1,4 +1,4 @@
-import { expect, mock, onTestFinished, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, now, sleepUntil, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { JOIN, Legacy, MAX_AGE } from "@moq/hang/container";
@@ -9,23 +9,20 @@ import type { Frame, RateStep } from "../../../test/audio-quality/clients/js/src
 import { video } from "../../../test/audio-quality/clients/js/src/video.ts";
 import recorded from "../../../test/audio-quality/traces/relay-mic-stall.json";
 import { Reload } from "../../net/src/connection/reload.ts";
+import { fixture } from "../../net/src/fixture.test-util.ts";
 import { ALPN_07 } from "../../net/src/lite/version.ts";
 import { createMockTransportPair, type MockTransport } from "../../net/src/mock.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { QUANTUM } from "./audio/replay.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { Echo } from "./echo.ts";
-import { fixture } from "./fixture.test-util.ts";
 import { browser, DECODE, mediaOf, type Output, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
+import { Player } from "./player.ts";
 import { type Delay, STRETCH } from "./sync.ts";
 import { type Indicators, observeIndicators } from "./ui/indicators.ts";
 import * as playhead from "./video/playhead.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubGlobals } from "./webcodecs.test-util.ts";
-
-// Skip only the Vite URL loader. The node runs the actual processor.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:render" }));
-const { Player } = await import("./player.ts");
 
 const LINK = 2; // one-way mock transport delay, in ms
 const FRAME = 40;

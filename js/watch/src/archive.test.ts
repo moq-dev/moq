@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, onTestFinished, spyOn, test } from "bun:test";
+import { afterEach, expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Origin, Path } from "@moq/net";
@@ -8,11 +8,8 @@ import * as Lite from "../../net/src/lite/index.ts";
 import { createMockTransportPair, manual } from "../../net/src/mock.ts";
 import { defined } from "./defined.test-util.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
+import { Player } from "./player.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record } from "./recording.test-util.ts";
-
-// Skip only the Vite URL loader. The node runs the actual processor.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:render" }));
-const { Player } = await import("./player.ts");
 
 const ARCHIVE = Path.from("archive/recording");
 // The live broadcast keeps 2 s behind its edge at 6 s, whose newest group starts at 5 s.

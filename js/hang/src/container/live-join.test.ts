@@ -2,12 +2,13 @@
 // https://github.com/moq-dev/moq/issues/13269. Pairs `rs/moq-net-tests`'s `live_join`.
 
 import { expect, onTestFinished, spyOn, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { Duration } from "@moq/clock";
 import * as Net from "@moq/net";
 import { accept } from "../../../net/src/connection/accept.ts";
 import { connect } from "../../../net/src/connection/connect.ts";
+import { fixture } from "../../../net/src/fixture.test-util.ts";
 import * as Lite from "../../../net/src/lite/index.ts";
-import { type Bottleneck, createMockTransportPair, manual } from "../../../net/src/mock.ts";
+import { type Bottleneck, createMockTransportPair } from "../../../net/src/mock.ts";
 import { Consumer, type Delay, subscription } from "./consumer.ts";
 import { Format, Producer } from "./legacy.ts";
 
@@ -33,8 +34,8 @@ async function sweep(
 	seconds: number,
 	offset: number,
 ): Promise<[number, number[]][]> {
-	using clock = manual();
-	const origin = new Net.Origin.Producer();
+	const { scope, clock, during } = fixture();
+	const origin = scope.adopt(new Net.Origin.Producer(), (origin) => origin.close());
 	const route = origin.route(Net.Path.from("live"));
 	const track = route.broadcast.createTrack("video", {
 		timescale: Net.Time.Timescale.MICRO,
@@ -45,30 +46,31 @@ async function sweep(
 	const payload = new Uint8Array(SIZE).fill(1);
 
 	const joins: [number, number[]][] = [];
-	const cleanup: (() => void)[] = [];
 	const join = async (joined: number) => {
 		const read: number[] = [];
 		joins.push([joined, read]);
 		const pair = createMockTransportPair(Lite.ALPN_07, { latency: LATENCY, bottleneck });
-		const viewer = new Net.Origin.Producer();
-		const [client, server] = await Promise.all([
-			connect({ url: URL_, transport: pair.client, consume: viewer }),
-			accept({ url: URL_, transport: pair.server, publish: origin.consume() }),
-		]);
+		const viewer = scope.adopt(new Net.Origin.Producer(), (viewer) => viewer.close());
+		scope.defer(() => {
+			pair.client.close();
+			pair.server.close();
+		});
+		await during(
+			Promise.all([
+				connect({ url: URL_, transport: pair.client, consume: viewer }),
+				accept({ url: URL_, transport: pair.server, publish: origin.consume() }),
+			]),
+		);
 		const request = viewer.consume().request(Net.Path.from("live"));
-		while (!request.active.peek()) await request.active.changed();
+		while (!request.active.peek()) await during(request.active.changed());
 		const broadcast = request.active.peek();
 		if (!broadcast) throw new Error("offline");
 		const sub = broadcast.track("video").subscribe(subscription(delay));
-		const consumer = new Consumer(sub, { format: new Format("video"), delay });
-		cleanup.push(() => {
-			consumer.close();
-			client.close();
-			server.close();
-			viewer.close();
-		});
+		const consumer = scope.adopt(new Consumer(sub, { format: new Format("video"), delay }), (consumer) =>
+			consumer.close(),
+		);
 		for (;;) {
-			const next = await consumer.next();
+			const next = await during(consumer.next());
 			if (!next) return;
 			if (next.kind === "frame") read.push(Math.round(next.frame.timestamp.asMillis() / FRAME));
 		}
@@ -85,9 +87,6 @@ async function sweep(
 			),
 		);
 	}
-	for (const close of cleanup) close();
-	origin.close();
-	await yieldNow();
 	return joins;
 }
 

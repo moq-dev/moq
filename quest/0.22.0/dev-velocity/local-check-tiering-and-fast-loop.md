@@ -45,4 +45,3 @@ Public API: none. Wire: none.
 
 - [Narrow test rs builds off --workspace and deduplicate check rs passes](/quest/0.22.0/dev-velocity/rs-select-narrow-tests-and-dedup-checks.md) - complementary `sh/rs/select.sh` and `check rs` lane deduplication
 - [Replace crate2nix and rs/Cargo.nix with pure-Nix Cargo and mbx cache reuse](/quest/0.22.0/dev-velocity/nix-cargo-mbx-builder.md) - runs in parallel on disjoint `sh/dispatch.d/nix.sh`
-- [Isolate @moq/net and @moq/watch test shards](/quest/0.22.0/dev-velocity/js-test-shard-isolation.md) - parallel JS test velocity work

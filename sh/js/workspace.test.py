@@ -375,12 +375,17 @@ class SelectionTest(unittest.TestCase):
         self.write()
         calls = self.calls(["doc/index.md"], "test")
         shards = [call for call in calls if call[:2] == ["bun", "test"]]
-        self.assertEqual(len(shards), min(8, os.cpu_count() or 1))
+        self.assertEqual(len(shards), selector.shard_count(16))
         self.assertTrue(all(call[2] == "--only-failures" for call in shards))
         self.assertEqual(
             sorted(file for call in shards for file in call[3:-1]),
             [f"./case-{index:02d}.test.ts" for index in range(16)],
         )
+
+    def test_shards_leave_cpus_for_other_packages(self):
+        for cpus, files, expected in ((None, 16, 1), (1, 16, 1), (4, 16, 2), (8, 16, 4), (64, 177, 8), (64, 3, 3)):
+            with self.subTest(cpus=cpus, files=files), patch.object(selector.os, "cpu_count", return_value=cpus):
+                self.assertEqual(selector.shard_count(files), expected)
 
     def test_owned_package_without_scripts_keeps_harness_check(self):
         self.packages["doc"].pop("scripts")

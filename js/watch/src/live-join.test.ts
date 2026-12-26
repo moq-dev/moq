@@ -1,20 +1,17 @@
 // A player joining live at every point of a group, on a link that takes time to carry one:
 // https://github.com/moq-dev/moq/issues/13269. Pairs `@moq/hang`'s `container/live-join`.
 
-import { expect, mock, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { Duration, sleep } from "@moq/clock";
 import { Origin } from "@moq/net";
 import { accept } from "../../net/src/connection/accept.ts";
 import { connect } from "../../net/src/connection/connect.ts";
+import { fixture } from "../../net/src/fixture.test-util.ts";
 import * as Lite from "../../net/src/lite/index.ts";
 import { type Bottleneck, createMockTransportPair } from "../../net/src/mock.ts";
-import { fixture } from "./fixture.test-util.ts";
 import { browser } from "./playback.test-util.ts";
+import { Player } from "./player.ts";
 import { FRAME, GOP, NAME, record, watch } from "./recording.test-util.ts";
-
-// Skip only the Vite URL loader. The node runs the actual processor.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:render" }));
-const { Player } = await import("./player.ts");
 
 const SIZE = 1000;
 /** Bytes per second of video. */

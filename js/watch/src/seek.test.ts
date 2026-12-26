@@ -1,16 +1,15 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { afterAll, expect, mock, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Origin, Track } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
+import { fixture } from "../../net/src/fixture.test-util.ts";
 import { defined } from "./defined.test-util.ts";
-import { fixture } from "./fixture.test-util.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
+import { Player } from "./player.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record, watch } from "./recording.test-util.ts";
-
-// Skip only the Vite URL loader. The node runs the actual processor.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:render" }));
+import * as captions from "./text/captions.ts";
 
 // Captions render through media-captions, which needs a real DOM: note what each frame shows instead.
 const shown: { at: number; text: string[] }[] = [];
@@ -25,11 +24,13 @@ class Captions {
 	}
 	destroy() {}
 }
+// A module mock outlives its file, so put the real module back for the next one.
+const real = { ...captions };
+afterAll(() => mock.module("./text/captions.ts", () => real));
 mock.module("./text/captions.ts", () => ({ CaptionsRenderer: Captions, OVERLAY_CSS: "", VTTCue, parseText }));
 
 // Just enough of an element to hold a caption overlay.
 const element = () => ({ style: {}, appendChild() {}, remove() {} });
-const { Player } = await import("./player.ts");
 
 type Options = RecordOptions & {
 	/** Play the timed MSF catalog the recording also publishes, instead of the hang one. */

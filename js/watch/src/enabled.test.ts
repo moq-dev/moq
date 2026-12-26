@@ -1,10 +1,5 @@
-import { expect, mock, test } from "bun:test";
-
-// Bun cannot load the blob-URL worklet import used by the audio decoder. This default-input test
-// never creates an AudioContext or reaches the worklet implementation.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
-
-const Watch = await import("./index.ts");
+import { expect, test } from "bun:test";
+import * as Watch from "./index.ts";
 
 type Mode = "omitted" | boolean | undefined;
 

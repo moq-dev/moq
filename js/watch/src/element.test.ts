@@ -1,4 +1,4 @@
-import { afterAll, expect, mock, onTestFinished, spyOn, test } from "bun:test";
+import { afterAll, expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
@@ -44,9 +44,6 @@ const globals = stubGlobals({
 	ResizeObserver: Observer,
 });
 afterAll(() => globals[Symbol.dispose]());
-
-// The audio worklet is inlined by a bundler plugin, which the test runner has no equivalent for.
-mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:worklet" }));
 
 // A framework binds the raw node (Svelte's `bind:this`, React's ref) and reads properties from it.
 // Until the browser upgrades that node, every field the class sets is absent, so `el.broadcast` is

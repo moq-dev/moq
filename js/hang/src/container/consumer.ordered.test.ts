@@ -5,6 +5,7 @@ import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Time, Track } from "@moq/net";
 import { Signal } from "@moq/signals";
+import { fixture } from "../../../net/src/fixture.test-util.ts";
 import { hooks } from "../../../net/src/internal.ts";
 import { u53 } from "../catalog/integers.ts";
 import { within } from "../subscription.test-util.ts";
@@ -20,8 +21,7 @@ const OPUS = new Uint8Array([0xf8]);
 // consumer whose ordered reader waits `wait` for a hole and whose arrival subscription reaches 2 s.
 // Frames state no duration unless `opus`.
 function setup(wait: number, opus = false) {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { scope, clock } = fixture();
 	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const requests = track.requests();
 	const ordered = track.subscribe(subscription({ min: Duration.ZERO, max: Duration.millis(wait) })).ordered();
@@ -36,6 +36,11 @@ function setup(wait: number, opus = false) {
 			: new Format("audio"),
 		delay: { max: Duration.secs(2) },
 		ordered,
+	});
+	scope.defer(() => {
+		consumer.close();
+		requests.close();
+		track.close();
 	});
 	const reads: Read[] = [];
 	const reading = (async () => {
@@ -77,7 +82,7 @@ function setup(wait: number, opus = false) {
 			try {
 				await reading;
 			} finally {
-				installed.close();
+				clock[Symbol.dispose]();
 			}
 		},
 	};
@@ -255,8 +260,7 @@ test("an open group that never delivers a frame is passed once the reader's wait
 // Keys the ordered reader gave up on below an open GOP lose nothing when its leading pictures continue
 // the timeline, so the keyframe waits for them rather than read behind a gap.
 test("an open GOP past keys the reader gave up on waits for its leading picture", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { scope, clock } = fixture();
 	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const requests = track.requests();
 	const ordered = track.subscribe(subscription({ min: Duration.ZERO, max: Duration.millis(100) })).ordered();
@@ -264,6 +268,11 @@ test("an open GOP past keys the reader gave up on waits for its leading picture"
 		format: new Format("video"),
 		delay: { min: Duration.ZERO, max: Duration.secs(2) },
 		ordered,
+	});
+	scope.defer(() => {
+		consumer.close();
+		requests.close();
+		track.close();
 	});
 	const reads: string[] = [];
 	const reading = (async () => {
@@ -307,6 +316,6 @@ test("an open GOP past keys the reader gave up on waits for its leading picture"
 		track.finish();
 		track.close();
 		await reading;
-		installed.close();
+		clock[Symbol.dispose]();
 	}
 });

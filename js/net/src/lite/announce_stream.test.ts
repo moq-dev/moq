@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { Duration } from "@moq/clock";
 import { useManualClock } from "../clock.test-util.ts";
 import * as Identity from "../identity.ts";
 import { createMockTransportPair } from "../mock.ts";
@@ -191,11 +191,13 @@ test("a peer withholding stream credit stalls the stream", async () => {
 // one is refused rather than queued.
 test("claims churning against a stalled peer break the stream past its outbox", async () => {
 	const writes: Uint8Array[] = [];
+	const writing = Promise.withResolvers<void>();
 	const quic = fakeTransport({
 		createUnidirectionalStream: async () =>
 			new WritableStream<Uint8Array>({
 				write: (chunk) => {
 					writes.push(chunk);
+					writing.resolve();
 					return new Promise(() => {});
 				},
 			}),
@@ -215,7 +217,7 @@ test("claims churning against a stalled peer break the stream past its outbox", 
 				})
 			: stream.send({ status: "endedId", id: BigInt(i >> 1), lost: false });
 	for (let i = 0; i < OUTBOX; i++) void churn(i);
-	await yieldNow();
+	await writing.promise;
 	expect(broken).toBeUndefined();
 	for (let i = 0; i < 1000; i++) await expect(churn(i)).rejects.toThrow("too much waits");
 	expect(broken).toMatchObject({ kind: "failed" });

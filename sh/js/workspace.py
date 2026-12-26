@@ -30,9 +30,6 @@ LINT_LISTS = "js/common/*.allow"
 # .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs), so
 # rebuilding them here would only repeat that work.
 INSTALL_BUILT = frozenset({"@moq/libav"})
-# These suites use a shared simulated relay and cross-file runtime state. Running their files in
-# separate processes needs harness-level isolation that this runner cannot provide safely.
-UNSAFE_SHARD = frozenset({"@moq/net", "@moq/watch"})
 # The doc site, whose build also renders the API reference of the packages its reference workspace declares.
 SITE = "moq-doc"
 SITE_REFERENCE = "moq-doc-api"
@@ -182,6 +179,16 @@ def node_loaded(manifest):
     """Whether a published package emits its JS with `tsc` rather than vite, so Node must load it as published."""
     build = manifest.get("scripts", {}).get("build", "")
     return not manifest.get("private") and bool(TSC.search(build)) and "vite build" not in build
+
+
+def shard_count(files):
+    """How many processes a package's test FILES split over.
+
+    `quest test` runs each package as its own concurrent run, so nothing shares a limit between them. With a
+    shard per CPU, three large packages on 8 cores pushed simulated-clock tests past Bun's 5 s limit, while
+    half as many took no longer overall and kept every test under 2.5 s.
+    """
+    return max(1, min(8, (os.cpu_count() or 1) // 2, files))
 
 
 def closure(manifests, names, fields=("dependencies", "peerDependencies")):
@@ -352,9 +359,9 @@ def run(action, plan):
         directory = ROOT / plan["directories"][name]
         # Bun reads a path without `./` as a substring filter, which could match another shard's file.
         files = sorted(f"./{path.relative_to(directory).as_posix()}" for path in directory.rglob("*.test.ts"))
-        if name in UNSAFE_SHARD or len(files) < 16 or command[:2] != ["bun", "test"]:
+        if len(files) < 16 or command[:2] != ["bun", "test"]:
             return script("test", name)
-        workers = min(8, os.cpu_count() or 1, len(files))
+        workers = shard_count(len(files))
         shards = [files[index::workers] for index in range(workers)]
 
         def run_shard(index, shard):

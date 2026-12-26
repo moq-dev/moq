@@ -1,6 +1,6 @@
 import { onTestFinished } from "bun:test";
 import { Duration } from "@moq/clock";
-import { manual } from "../../net/src/mock.ts";
+import { manual } from "./mock.ts";
 
 /**
  * A test's clock and resources, released the moment it ends. Bun starts the next test while a timed-out

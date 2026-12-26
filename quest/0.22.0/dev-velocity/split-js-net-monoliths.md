@@ -27,7 +27,3 @@ Implementation:
    - Run `just js check`, `just biome`, and `just ci`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Isolate @moq/net and @moq/watch test shards](/quest/0.22.0/dev-velocity/js-test-shard-isolation.md) - complementary JS test shard isolation

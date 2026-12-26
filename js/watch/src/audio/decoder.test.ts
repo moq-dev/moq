@@ -16,6 +16,7 @@ import { Source as VideoSource } from "../video/source.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { FakeAudioData, stubGlobals, stubSupport } from "../webcodecs.test-util.ts";
 import { AudioBuffer } from "./buffer.ts";
+import { Decoder } from "./decoder.ts";
 import type { Message, State, Terms } from "./render.ts";
 import { AudioRingBuffer } from "./ring-buffer.ts";
 import { Source } from "./source.ts";
@@ -30,10 +31,6 @@ beforeEach(() => {
 afterEach(() => {
 	installed.close();
 });
-
-// Bun cannot load the blob-URL worklet import.
-mock.module("./render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
-const { Decoder } = await import("./decoder.ts");
 
 // Every context built, and a gate the worklet module load waits on.
 let contexts: FakeContext[] = [];
