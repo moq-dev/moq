@@ -57,6 +57,9 @@ const COMPETING_CUBIC_SEEDS: ops::RangeInclusive<u64> = 1..=32;
 /// 1..=512. At 128 pairs the mean's standard error is about 1.1 frames, a quarter of
 /// the 4.5-frame budget on this 900-frame trace.
 const COMPETING_BBR_SEEDS: ops::RangeInclusive<u64> = 1..=128;
+/// Simulcast recovery had a standard deviation of 2.1s over seeds 1..=128. The mean's
+/// standard error is about 0.19s, under half the interval between rung picks ([`PICK`]).
+const SIMULCAST_SEEDS: ops::RangeInclusive<u64> = 1..=128;
 /// The seed the merge gate runs
 const GATE: ops::RangeInclusive<u64> = 1..=1;
 
@@ -1576,7 +1579,7 @@ fn simulcast_reopens_top_rung() {
 	let (down, up) = (Duration::from_secs(10), Duration::from_secs(30));
 	let top = LADDER.len() - 1;
 	let mut rises = Vec::new();
-	for seed in SEEDS {
+	for seed in SIMULCAST_SEEDS {
 		let scenario = Scenario { seed, ..simulcast() };
 		let probing = run(&scenario);
 		probing.report(&format!("simulcast seed {seed} probing"));
