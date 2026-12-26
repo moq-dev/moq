@@ -33,6 +33,11 @@ pub(super) struct Slot {
 	// the group before it (see [`CacheState::arrival`]). Read on the pool's clock.
 	pub(super) arrived: crate::clock::Instant,
 
+	// Whether this incarnation of a received copy sat here whole for the track's max age with
+	// nothing to judge it by, before a feed or a successor could again: a new read asks upstream
+	// for it (see [`TrackState::mark_lapsed`]).
+	pub(super) lapsed: bool,
+
 	// A fetched copy of a live `group` that the feed started past the frames a fetch
 	// asked for. One that runs to the end of the group is served in the live group's
 	// place while it lasts; `group` stays the slot, still written by the feed,

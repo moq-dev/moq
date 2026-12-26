@@ -5,25 +5,71 @@ impl TrackState {
 	/// nothing that would ever judge it against the publisher's live edge: no subscription feeds
 	/// this copy past it and no successor arrived. Upstream may since have
 	/// moved on, so the group expires from new lookups into a miss rather than this copy
-	/// answering `Old` for it. Judged for a lookup made at `opened`: a group that arrived since
+	/// answering `Old` for it. A feed or a successor since does not make it fresh again (see
+	/// [`Self::mark_lapsed`]). Judged for a lookup made at `opened`: a group that arrived since
 	/// may be the answer to it, so it stays, as does one a fill holds for a reader that has yet
 	/// to take it.
-	///
-	/// Only a copy whose wire answers a range by its start can ask for the group again: over an
-	/// older wire, a subscription starts at the latest group, so a miss would lose it instead.
 	fn unfed_expired(&self, key: u64, opened: crate::clock::Instant) -> bool {
-		let c = &self.data;
-		let (Some(slot), Some(bound)) = (c.lookup.get(&key), self.max_age_bound()) else {
+		let Some(slot) = self.data.lookup.get(&key).filter(|slot| slot.arrived < opened) else {
 			return false;
 		};
-		c.upstream.anchors == Anchors::Wire
-			&& slot.arrived < opened
-			&& slot.finished_whole()
-			&& !c.upstream.fed.feeds_from(key)
-			&& self.aged(slot.arrived, bound)
-			&& self.arrival(key, &Servable::ALL).is_none()
-			&& self.departed_above(key, &Servable::ALL, None).is_none()
+		(slot.lapsed || (self.arrived_above(key, &Servable::ALL).is_none() && self.lapses(key, slot)))
 			&& !self.fill_held(key)
+	}
+
+	/// Whether held group `key` is past the track's max age now: since its successor arrived, or
+	/// since it did with no successor and no feed past it.
+	///
+	/// Only on a copy whose wire answers a range by its start, which can ask for the group again:
+	/// over an older wire, a subscription starts at the latest group, so a miss would lose it
+	/// instead. One still arriving is the feed's to finish.
+	fn lapses(&self, key: u64, slot: &Slot) -> bool {
+		let upstream = &self.data.upstream;
+		let Some(bound) = self.max_age_bound().filter(|_| upstream.anchors == Anchors::Wire) else {
+			return false;
+		};
+		slot.finished_whole()
+			&& match self.arrived_above(key, &Servable::ALL) {
+				Some((_, above)) => self.aged(above, bound),
+				None => !upstream.fed.feeds_from(key) && self.aged(slot.arrived, bound),
+			}
+	}
+
+	/// Remember which groups held below `below` are past the track's max age, before a group
+	/// landing there or a new feed starts their clock over. Costs only the groups whose successor
+	/// a landing at `below` becomes.
+	pub(in crate::model::track) fn mark_lapsed(&mut self, below: u64) {
+		if self.data.upstream.anchors != Anchors::Wire || self.max_age_bound().is_none() {
+			return;
+		}
+		let mut lapsed = Vec::new();
+		for (&key, slot) in self.data.lookup.range(..below).rev() {
+			if !slot.lapsed && self.lapses(key, slot) {
+				lapsed.push(key);
+			}
+			if slot.succeeds() {
+				break;
+			}
+		}
+		for key in lapsed {
+			self.data.lookup.get_mut(&key).expect("a cached group").lapsed = true;
+		}
+	}
+
+	/// Whether a closed copy no longer answers a new read for held group `key`, which goes
+	/// upstream instead: the group is past the track's max age by what reached the copy. Nothing
+	/// feeds it any more, so one with no successor counts from its own arrival.
+	pub(in crate::model::track) fn lapsed(&self, key: u64) -> bool {
+		let Some(bound) = self.max_age_bound() else {
+			return false;
+		};
+		let Some(slot) = self.data.lookup.get(&key) else {
+			return false;
+		};
+		self.data.upstream.anchors == Anchors::Wire
+			&& (slot.lapsed
+				|| self.drifted(key, &self.drift_edge(&Servable::ALL), bound)
+				|| (self.arrived_above(key, &Servable::ALL).is_none() && self.aged(slot.arrived, bound)))
 	}
 
 	/// Archive deadlines also apply to unbounded reads. A reader already holding
@@ -65,8 +111,9 @@ impl TrackState {
 
 	/// [`Self::expire_unfed`] on the track `cache` accounts for, which [`Self::expiring`] found
 	/// due. Call with no lock held: reaching the track takes its lock. Returns whether the group
-	/// left the cache, which a closed track's does only while its broadcast keeps it for later
-	/// lookups: otherwise nothing could ask for it again.
+	/// left the cache. A closed track's leaves only past its archive deadline: nothing could ask
+	/// for it again. [`super::TrackWeak::answers`] keeps a new read of a lapsed one from getting
+	/// here, except on a finished track some reader still holds, which serves what it ended with.
 	pub(in crate::model::track) fn expire(
 		cache: Option<Arc<cache::Track>>,
 		key: u64,
@@ -78,7 +125,7 @@ impl TrackState {
 		let expire = |mut track: kio::Mut<'_, Self>| (track.expire_unfed(key, opened), track.deferred());
 		let expired = match cache.track() {
 			Some(track) => track.write().ok().map(expire),
-			None => cache.kept(expire),
+			None => (cache.kept(|track| track.archive_expired(key).then(|| expire(track)))).flatten(),
 		};
 		let Some((expired, deferred)) = expired else {
 			return false;

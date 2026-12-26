@@ -2009,7 +2009,10 @@ interface Hooks {
 	 * only one held from its first frame.
 	 */
 	holdsGroup: (subscriber: Subscriber, key: bigint, whole?: boolean) => boolean;
-	/** Whether `producer`'s cache currently holds a non-aborted group `key` (optionally whole). */
+	/**
+	 * Whether `producer`'s cache currently holds a non-aborted group `key`; with `whole`, only one
+	 * held from its first frame and not marked past the publisher's max age.
+	 */
 	producerHoldsGroup: (producer: Producer, key: bigint, whole?: boolean) => boolean;
 	/**
 	 * When the latest group the subscriber's track caches in `[start, end)` landed, undefined when
