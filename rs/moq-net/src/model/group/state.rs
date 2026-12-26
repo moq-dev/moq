@@ -490,13 +490,13 @@ impl Handoff {
 			state: None,
 			salvaged: Mutex::new(Some(Salvage { head, bill })),
 		});
-		cache.pool().expire_later(Arc::downgrade(&handoff) as _);
+		cache.pool().hold_head(&handoff);
 		Some(handoff)
 	}
-}
 
-impl cache::Expire for Handoff {
-	fn expire(&self, reclaim: bool) -> bool {
+	/// Drop the held head when `reclaim`, or once the pool's idle window passed, returning
+	/// whether none is held any more.
+	pub(in crate::model) fn expire(&self, reclaim: bool) -> bool {
 		let mut salvaged = self.salvaged.lock().unwrap_or_else(PoisonError::into_inner);
 		if salvaged
 			.as_ref()
@@ -1874,7 +1874,7 @@ impl GroupState {
 			};
 			*handoff.salvaged.lock().unwrap_or_else(PoisonError::into_inner) = Some(salvage);
 			// Only once it is held: a sweep finding the hand-off empty forgets it.
-			track.pool().expire_later(Arc::downgrade(&handoff) as _);
+			track.pool().hold_head(&handoff);
 		}
 	}
 }

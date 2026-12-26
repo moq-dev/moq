@@ -1137,8 +1137,7 @@ mod state;
 mod subscriber;
 mod upstream;
 
-pub(super) use carry::Carries;
-use carry::Carry;
+pub(super) use carry::{Carries, Carry};
 use copies::Copies;
 use drops::Drops;
 pub(super) use drops::MAX_FINAL_RUNS;

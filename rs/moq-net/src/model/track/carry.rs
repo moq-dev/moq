@@ -53,7 +53,7 @@ impl Carries {
 }
 
 /// One track's record, billed to the pool until it sits idle for the pool's expiry.
-pub(super) struct Carry {
+pub(in super::super) struct Carry {
 	pool: cache::Pool,
 	this: Weak<Self>,
 	kept: Mutex<Kept>,
@@ -86,7 +86,7 @@ impl Carry {
 		};
 		// Outside the lock, which the pool takes under its own.
 		if register {
-			self.pool.expire_later(self.this.clone());
+			self.pool.expire_carry(self.this.clone());
 		}
 	}
 
@@ -106,6 +106,19 @@ impl Carry {
 		self.lock().arrivals.len()
 	}
 
+	/// Forget every group once the pool's idle window passed since the last change, returning
+	/// whether none is left, so the pool forgets this too. Pressure frees nothing here: a full
+	/// pool is a relay's steady state, and the caps already bound this below what the groups it
+	/// names were billed.
+	pub(in super::super) fn expire(&self) -> bool {
+		let mut kept = self.lock();
+		if self.pool.now().saturating_sub(kept.at) >= self.pool.expiry_ticks() {
+			self.empty(&mut kept);
+		}
+		kept.registered = !kept.arrivals.is_empty();
+		!kept.registered
+	}
+
 	fn empty(&self, kept: &mut Kept) {
 		let billed = std::mem::take(&mut kept.arrivals).len() as u64 * OVERHEAD;
 		self.pool.sub(billed);
@@ -113,19 +126,6 @@ impl Carry {
 
 	fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
 		self.kept.lock().unwrap_or_else(PoisonError::into_inner)
-	}
-}
-
-impl cache::Expire for Carry {
-	/// Pressure frees nothing here: a full pool is a relay's steady state, and the caps already
-	/// bound this below what the groups it names were billed.
-	fn expire(&self, _: bool) -> bool {
-		let mut kept = self.lock();
-		if self.pool.now().saturating_sub(kept.at) >= self.pool.expiry_ticks() {
-			self.empty(&mut kept);
-		}
-		kept.registered = !kept.arrivals.is_empty();
-		!kept.registered
 	}
 }
 

@@ -244,3 +244,14 @@ fn a_broadcast_forgets_the_track_served_longest_ago() {
 	drop(carries);
 	assert_eq!(pool.used(), 0);
 }
+
+/// A relay's cache is full in its steady state, so pressure frees no record.
+#[test]
+fn a_full_pool_keeps_its_records() {
+	let pool = cache::Pool::new(cache::Config::default().with_capacity(1));
+	let carry = Carries::default().join(&Key::payload("video"), &pool);
+	carry.keep(1, pool.now_wall());
+	assert!(pool.excess().is_some());
+	pool.reclaim_held();
+	assert_eq!(carry.len(), 1);
+}
