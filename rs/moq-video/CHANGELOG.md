@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-video-v0.22.9...moq-video-v0.22.10) - 2026-12-25
+
+### Fixed
+
+- *(video)* copy the parameter sets the VideoToolbox decoder keeps
+
 ## [0.22.9](https://github.com/moq-dev/moq/compare/moq-video-v0.22.8...moq-video-v0.22.9) - 2026-12-24
 
 ### Other
