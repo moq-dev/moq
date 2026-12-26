@@ -252,7 +252,7 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_budget_varies() {
 	};
 	let ranges = [(0, join(budget)), (1, join(budget * 2))];
 	let placed = |key| Some(if key == 0 { 1 } else { 4 });
-	let varied = Window::keyed_placed(ranges, placed, None, &Unheld).budget();
+	let varied = Window::keyed_placed(ranges, placed, false, None, &Unheld).budget();
 	assert!(!varied.is_uniform() && varied.at(1) == budget && varied.widest() == budget * 2);
 	let varied = drift(varied);
 	let run: RangeSet<u64> = std::iter::once(1..3).collect();
@@ -1296,7 +1296,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 				}
 				let placed = [next(KEYS), next(KEYS)];
 				let joining = |key: u64| Some(placed[key as usize]);
-				Window::keyed_placed(ranges, joining, None, &Unheld).budget()
+				Window::keyed_placed(ranges, joining, false, None, &Unheld).budget()
 			}
 		};
 		let runs = |count: u64| -> Vec<_> {

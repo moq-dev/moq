@@ -7162,21 +7162,29 @@ export class Subscriber {
 			complete: () => state.closed.peek() !== undefined,
 			// A received copy's handler is its session, which fetches by group alone.
 			looksUp: () => !receivedCopy(producer) && fillsOf(producer).serving,
-			liveTime: (latest, budget, end) => {
+			cutoff: (latest, budget, end) => {
 				const scale = state.info.peek()?.timescale;
 				if (
+					// A session's peer reads where its live join starts as the oldest group, whatever max its
+					// later readers ask.
 					this.#session ||
-					keys.length > 0 ||
 					scale == null ||
 					!holdings.looksUp?.() ||
 					anchors.atKeys ||
 					state.dropsAnchors.peek() ||
-					budget <= 0 ||
 					budget >= NO_MAX_DELAY
 				)
 					return undefined;
-				const edge = end === undefined ? latest : min(latest, end);
-				const ticks = (BigInt(budget) * BigInt(scale) + 999n) / 1000n;
+				let edge = latest;
+				if (end !== undefined && end < latest) edge = end;
+				else {
+					// Expiry judges by the newest frame of the latest group read, which one past `end` is not.
+					const group = this.#held(latest);
+					const newest = group && hooks.groupLatest(group);
+					if (newest !== undefined) edge = max(edge, BigInt(Math.floor(newest.as(scale))));
+				}
+				// Rounded up, so the group right at the budget is looked up too.
+				const ticks = BigInt(Math.ceil((budget * scale) / 1000));
 				return edge > ticks ? edge - ticks : 0n;
 			},
 			// A lite-07 copy holds only the groups its feed brought, so its upstream says which is the
@@ -7259,8 +7267,9 @@ export class Subscriber {
 	}
 
 	// Ask a fill for the group containing each time start the window can't resolve from the cache,
-	// once, and take in the answers. A refused one fails the reads until the ranges change. Returns
-	// whether the groups in range moved. Mirrors the Rust `Cursor::look_up`.
+	// once, and take in the answers. A refused one fails the reads until the ranges change, but for a live
+	// join, which starts by the groups held instead, as it does once its budget gives up on the answer.
+	// Returns whether the groups in range moved. Mirrors the Rust `Cursor::look_up`.
 	#lookUp(): boolean {
 		if (this.#refusal || this.#left) return false;
 		let moved = false;
@@ -7305,6 +7314,22 @@ export class Subscriber {
 				const answer =
 					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
 				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
+					// The group a live join waits for is stale once the cutoff itself is, answered or not, as
+					// one an ordered read waits on is.
+					const budget = this.#window.joining(time);
+					if (
+						budget !== undefined &&
+						this.#staleAt(time, { ...this.#drift(), budget: Budget.uniform(budget) }, true) &&
+						this.#window.found(time, { kind: "gaveUp" }, this.#holdings())
+					) {
+						moved = true;
+						// A time start may still wait on it.
+						if (!this.#window.lookups().some((want) => want.time === time)) {
+							this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+							leaveLook(stage);
+							continue;
+						}
+					}
 					// A fill's group needs its own probe, even when already in the cache.
 					if (!producer || lookup.floor !== 0n) continue;
 					const keys = keysOf(producer);
@@ -7342,8 +7367,10 @@ export class Subscriber {
 			leaveLook(lookup.stage);
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so the
 			// reads fail rather than guess from the cache. The ranges resolve afresh once they change,
-			// asking again.
+			// asking again. A live join named no time to serve exactly, so it reads on.
 			if (start instanceof Error) {
+				if (this.#window.found(time, { kind: "gaveUp" }, this.#holdings())) moved = true;
+				if (!this.#window.lookups().some((want) => want.time === time)) continue;
 				this.#refusal = start;
 				return { moved: true, again: false };
 			}
@@ -8534,8 +8561,11 @@ export class Subscriber {
 			return subscriber;
 		};
 		hooks.serves = (subscriber) => {
+			const joins = !subscriber.#session && subscriber.#window.liveBudget() !== undefined;
 			subscriber.#session = true;
 			subscriber.#joined = undefined;
+			// Its live joins were placed as a local reader's: see the `cutoff` of its holdings.
+			if (joins && !subscriber.#resume) subscriber.#resolve();
 			subscriber.#resume?.serves();
 			return hooks.parked(subscriber);
 		};

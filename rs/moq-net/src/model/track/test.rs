@@ -19960,6 +19960,159 @@ fn a_looked_up_time_range_reads_the_history() {
 	assert_eq!(read, [5, 7, 6]);
 }
 
+/// Answer every fill asked for so far as `answer` does.
+#[cfg(feature = "async")]
+fn answer_fills(requests: &Requests, answer: impl Fn(&FillGroups)) {
+	while let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) {
+		answer(&fill);
+	}
+}
+
+/// A live join with history behind it looks up the group containing its cutoff, whatever the
+/// cache holds, and reads nothing below it.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_join_starts_at_the_group_containing_its_cutoff() {
+	for ordered in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		write_group(&producer, 90_000);
+		write_group(&producer, 100_000);
+		let mut reader = producer.subscribe(within(Duration::from_secs(30), None));
+		let mut read = read_all(&mut reader, ordered);
+		// The groups after the cutoff are in range whichever group it falls in.
+		assert_eq!(read, if ordered { vec![] } else { vec![90_000, 100_000] });
+
+		let Poll::Ready(Ok(Some(lookup))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+			panic!("ordered: {ordered}: the cutoff is looked up");
+		};
+		assert_eq!(
+			(lookup.start().group, lookup.floor()),
+			(70_000, 0),
+			"ordered: {ordered}"
+		);
+		// Still open, so its key alone says it contains the cutoff.
+		let mut found = lookup.accept(65_000, None).unwrap().unwrap();
+		for at in [65_000, 71_000] {
+			found
+				.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), &b"x"[..]))
+				.unwrap();
+		}
+		drop(lookup);
+		for _ in 0..3 {
+			read.extend(read_all(&mut reader, ordered));
+			answer_fills(&requests, |fill| {
+				assert!(fill.start().group >= 65_000, "ordered: {ordered}: {:?}", fill.start());
+				fill.drop_groups(fill.start().group..fill.end());
+			});
+		}
+		read.extend(read_all(&mut reader, ordered));
+		read.sort_unstable();
+		assert_eq!(read, [65_000, 90_000, 100_000], "ordered: {ordered}");
+	}
+}
+
+/// The cutoff lies behind the newest frame, as expiry judges, not where the newest group starts,
+/// and behind a range's end below that.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_joins_cutoff_lies_behind_the_newest_frame() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	let mut open = producer.create_empty(group::Info { start: 20_000 }).unwrap();
+	for at in [20_000, 28_000] {
+		open.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), &b"x"[..]))
+			.unwrap();
+	}
+	let max = Duration::from_secs(2);
+	let mut reader = producer.subscribe(within(max, None));
+	assert_eq!(read_all(&mut reader, true), [20_000]);
+	answer_fills(&requests, |fill| panic!("asked from {:?}", fill.start()));
+
+	let mut bounded = producer.subscribe(within(max, 10_000));
+	assert!(read_all(&mut bounded, true).is_empty());
+	let Poll::Ready(Ok(Some(lookup))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("the cutoff is looked up");
+	};
+	assert_eq!((lookup.start().group, lookup.floor()), (8000, 0));
+}
+
+/// A session's live join reaches back to the oldest group whatever its budget: its peer reads
+/// its start as the oldest group held, for readers asking for more too.
+#[test]
+#[cfg(feature = "async")]
+fn a_sessions_live_join_has_no_cutoff() {
+	let producer = track_producer("test", Info::timed());
+	let _requests = producer.requests();
+	write_group(&producer, 100_000);
+	for max in [2, 30] {
+		let mut reader = producer.subscribe(as_session(within(Duration::from_secs(max), None)));
+		let resolved = reader.resolved_keys([0])[0].expect("placed at once");
+		assert_eq!(resolved.start, 0, "max: {max}");
+	}
+}
+
+/// A refused lookup costs a live join only the history it asked for: it reads on.
+#[test]
+#[cfg(feature = "async")]
+fn a_refused_cutoff_leaves_the_live_groups_readable() {
+	for ordered in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		write_group(&producer, 90_000);
+		write_group(&producer, 100_000);
+		let mut reader = producer.subscribe(within(Duration::from_secs(30), None));
+		let mut read = Vec::new();
+		for _ in 0..3 {
+			read.extend(read_all(&mut reader, ordered));
+			answer_fills(&requests, |fill| {
+				assert!(fill.start().group >= 70_000, "nothing below the cutoff");
+				fill.refuse_groups(fill.start().group..fill.end(), Error::Stream(StreamError::Internal));
+			});
+		}
+		if ordered {
+			// The feed may still deliver what a fill refused, until the budget gives up on it.
+			assert!(read.is_empty());
+			elapse(&producer, Duration::from_secs(30));
+		}
+		read.extend(read_all(&mut reader, ordered));
+		assert_eq!(read, [90_000, 100_000], "ordered: {ordered}");
+	}
+}
+
+/// A handler nobody reads holds a live join no longer than its budget, by either clock, and an
+/// arrival read not at all.
+#[test]
+#[cfg(feature = "async")]
+fn an_unread_handler_holds_a_live_join_within_its_budget() {
+	let max = Duration::from_millis(1500);
+	for live in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let _requests = producer.requests();
+		for key in 1..=10 {
+			write_group(&producer, key * 1000);
+		}
+		let mut arrival = producer.subscribe(within(max, None));
+		let mut ordered = producer.subscribe(within(max, None));
+		assert_eq!(read_all(&mut arrival, false), [9000, 10_000]);
+		assert!(
+			read_all(&mut ordered, true).is_empty(),
+			"the cutoff's group comes first"
+		);
+		match live {
+			true => {
+				write_group(&producer, 10_500);
+				// Fresh when the join was made, so kept.
+				assert_eq!(read_all(&mut ordered, true), [8000, 9000]);
+			}
+			false => {
+				elapse(&producer, max);
+				assert_eq!(read_all(&mut ordered, true).last(), Some(&10_000));
+			}
+		}
+	}
+}
+
 /// A group accepted unverified below the eviction watermark before any handler serves the
 /// track's history still places a time range over it once one registers, as with the handler
 /// registered first: a time start resolves against group keys, never a start indexed when the
@@ -21391,8 +21544,8 @@ fn an_eviction_waits_only_for_readers_that_judged_it_cached() {
 	evict(&producer, 0);
 	assert!(held().is_empty(), "no reader judged group 0");
 
-	let mut stalled = producer.subscribe(replay());
-	let mut active = producer.subscribe(replay());
+	let mut stalled = producer.subscribe(as_session(replay()));
+	let mut active = producer.subscribe(as_session(replay()));
 	drain_groups(&mut stalled);
 	drain_groups(&mut active);
 	// Late groups below the stalled reader's newest, cached after it judged.
@@ -23976,7 +24129,8 @@ fn a_fold_writes_off_only_keys_stale_by_their_own_successor() {
 fn a_stalled_fill_judges_the_gap_after_a_finished_group_by_its_own_successor() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(within(Duration::from_millis(30), None));
+	// A session's join misses everything below the edge, where a local one looks its cutoff up.
+	let mut subscriber = producer.subscribe(as_session(within(Duration::from_millis(30), None)));
 	producer.start_at(100).unwrap();
 	write_group(&producer, 100);
 	let waiter = kio::Waiter::noop();

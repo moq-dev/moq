@@ -488,9 +488,10 @@ async fn a_time_past_the_newest_group_never_reads_it() {
 	}
 }
 
-/// A live join within an age budget starts at the group containing its time cutoff.
+/// A live join within an age budget starts at the newest group, which holds more than the budget,
+/// rather than in the history below it.
 #[tokio::test(start_paused = true)]
-async fn a_budgeted_live_join_starts_at_the_time_cutoff() {
+async fn a_budgeted_live_join_starts_at_the_newest_group() {
 	let long = |sequence: u64, frames: Range<u64>, end: bool| Entry {
 		sequence: sequence * 1000,
 		end: end.then_some((sequence + 9) * 1000),
@@ -524,11 +525,10 @@ async fn a_budgeted_live_join_starts_at_the_time_cutoff() {
 		let subscription = Subscription::default().with_ranges([live]);
 		let mut reader = track.subscribe(subscription).await.unwrap().ordered();
 		let context = format!("finished {finished}, ended {ended}, split {split}");
-		assert_eq!(sequence(&mut reader).await, Some(10_000), "{context}");
+		assert_eq!(sequence(&mut reader).await, Some(20_000), "{context}");
 		let reads = archive.store.inner().downloads();
 		assert!(
-			(reads.iter())
-				.all(|(path, read)| { path.contains("10000") || path.contains("20000") || read.end <= PREFIX }),
+			(reads.iter()).all(|(path, read)| path.contains("20000") || read.end <= PREFIX),
 			"{context}: {reads:?}"
 		);
 	}
@@ -537,7 +537,7 @@ async fn a_budgeted_live_join_starts_at_the_time_cutoff() {
 /// A cold archive live join starts at the time cutoff, without reading older object tables.
 #[tokio::test(start_paused = true)]
 async fn a_cold_budgeted_live_join_starts_at_the_time_cutoff() {
-	let archive = archive((0..=20).map(|sequence| vec![heavy(sequence, &[60_000])])).await;
+	let archive = archive((0..=20).map(|sequence| vec![heavy(sequence, &[60])])).await;
 	let (broadcast, _run) = serve(&archive.store).await;
 	let track = broadcast.consume().track("video").unwrap();
 	let live = track::Range::from(track::Start::Live {
@@ -548,11 +548,13 @@ async fn a_cold_budgeted_live_join_starts_at_the_time_cutoff() {
 	let subscription = Subscription::default().with_ranges([live]);
 	let mut reader = track.subscribe(subscription).await.unwrap().ordered();
 	assert_eq!(sequence(&mut reader).await, Some(18_000));
+	// Each object fits its first read, so any read of an older one counts, not only its payload.
 	let reads = archive.store.inner().downloads();
+	let window = ["18000", "19000", "20000"];
 	assert!(
-		reads.iter().all(|(path, read)| {
-			path.contains("18000") || path.contains("19000") || path.contains("20000") || read.end <= PREFIX
-		}),
+		(reads.iter())
+			.filter(|(path, _)| !path.ends_with(layout::TRACK_INFO) && !path.ends_with(layout::TRACK_END))
+			.all(|(path, _)| window.iter().any(|start| path.contains(start))),
 		"{reads:?}"
 	);
 }

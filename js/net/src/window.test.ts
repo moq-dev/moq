@@ -71,8 +71,8 @@ class Keys implements Holdings {
 	dropped = 0n;
 	// Undefined for every group held.
 	back?: Reach;
-	// A locally resolved live time cutoff, when present.
-	cutoff?: bigint;
+	// Where a finite live join's cutoff falls, if a handler can look it up.
+	cutoffAt?: bigint;
 	// Whether an upstream has yet to say which group is the latest.
 	awaits = false;
 
@@ -107,8 +107,8 @@ class Keys implements Holdings {
 		return this.back ?? { held: "oldest" };
 	}
 
-	liveTime(): bigint | undefined {
-		return this.cutoff;
+	cutoff(): bigint | undefined {
+		return this.cutoffAt;
 	}
 
 	awaitsLatest(): boolean {
@@ -231,7 +231,7 @@ describe("Window", () => {
 	test("a finite live join uses a local time cutoff for history", () => {
 		const held = new Keys([0n, 90_000n]);
 		held.looks = true;
-		held.cutoff = 70_000n;
+		held.cutoffAt = 70_000n;
 		const window = new Window([live(30_000)], 100_000n, held);
 		expect(window.lookups()).toEqual([{ time: 70_000n, floor: 1n }]);
 	});

@@ -312,24 +312,29 @@ impl Holdings for TrackState {
 		}
 	}
 
-	fn live_time(&self, latest: u64, budget: Duration, end: Option<u64>) -> Option<u64> {
+	fn cutoff(&self, latest: u64, budget: Duration, end: Option<u64>) -> Option<u64> {
 		let scale = self.timescale()?;
 		if !self.looks_up()
 			|| self.data.upstream.starts_at_keys
 			|| self.data.upstream.anchors == Anchors::Refused
-			|| budget.is_zero()
 			|| budget == Duration::MAX
 		{
 			return None;
 		}
-		let edge = end.map_or(latest, |cap| latest.min(cap));
+		// Expiry judges by the newest frame of the latest group read, which one past `end` is not.
+		let edge = match end {
+			Some(end) if end < latest => end,
+			_ => (self.data.lookup.get(&latest))
+				.and_then(Slot::latest)
+				.and_then(|newest| newest.convert(scale).ok())
+				.map_or(latest, |newest| newest.value().max(latest)),
+		};
+		// Rounded up, so the group right at the budget is looked up too.
 		let ticks = budget
 			.as_nanos()
-			.checked_mul(u128::from(scale.as_u64()))
-			.map_or(u64::MAX, |value| {
-				value.div_ceil(1_000_000_000).min(u64::MAX as u128) as u64
-			});
-		Some(edge.saturating_sub(ticks))
+			.saturating_mul(scale.as_u64().into())
+			.div_ceil(1_000_000_000);
+		Some(edge.saturating_sub(ticks.try_into().unwrap_or(u64::MAX)))
 	}
 
 	/// Only times [`Self::containing`] can't place, but those `time_starts` places directly.
