@@ -22,8 +22,6 @@ async def main():
     async with moq.Client("https://cdn.moq.dev/anon") as client:
         # Lists `live` and every path beneath it; prefixes stay origin-relative.
         async for event in client.announced("live"):
-            # A path stays present across publisher restarts: hold client.follow(path) to
-            # be handed each new run, or None once it goes offline.
             if not isinstance(event, moq.AnnounceEventPresent):
                 continue  # AnnounceEventAbsent
             announcement = event.announce
@@ -39,6 +37,32 @@ async def main():
 
 asyncio.run(main())
 ```
+
+To read one known broadcast instead, follow its path. This prints the JSON that the publisher below writes to `status`, and moves to the new run when the publisher restarts:
+
+```python
+import asyncio, moq
+
+async def read(broadcast: moq.BroadcastConsumer):
+    async for status in moq.json.SnapshotConsumer(broadcast, "status"):
+        print(status.value)
+
+async def main():
+    async with moq.Client("https://cdn.moq.dev/anon") as client:
+        reader = None
+        async with client.follow("my-stream.hang") as following:
+            while True:
+                # Each new run, or None while offline. Keep waiting here while reading: a
+                # publisher that crashed can leave its last run open after the next one starts.
+                broadcast = await following.available()
+                if reader:
+                    reader.cancel()
+                reader = asyncio.create_task(read(broadcast)) if broadcast else None
+
+asyncio.run(main())
+```
+
+`SnapshotConsumer` skips to the newest state. For a log where every record matters, pair `moq.json.StreamProducer` with `moq.json.StreamConsumer`.
 
 ## Publish
 
@@ -95,6 +119,7 @@ See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/l
 - **Timestamps**: exact `moq.Timestamp(value, scale)` records (or `Timestamp.unscaled(key)` on untimed tracks); use `CatalogProducer.now()` for the broadcast clock.
 - **Every message**: by default a raw track serves only its newest group, so a chat or event log silently loses most messages. To deliver them all, set both sides: `TrackInfo(max_age=None)` on the publisher and `Subscription(ranges=[moq.Range(start=moq.Timestamp.unscaled(0))])` on the subscriber, a range starting at time 0 on any track. Iterate the track and read every frame of each group for publish order: the track's `read_frame()` returns only a group's first frame, and `recv_group()` returns held groups newest first. Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.
 - **Stats**: `session.stats()` reports `version`, `rtt`, `estimated_send_rate_bps`, `bytes_sent`, `bytes_received`, `bytes_lost`, `packets_sent`, `packets_received`, `packets_lost`, and `datagrams_unrouted` (`None` when unavailable). Use `session.recv_bandwidth()` or `session.viewers()` for receive-rate estimates.
+- **Refused publishes**: a broadcast whose name is outside your token's grant never reaches subscribers, and no call raises. The only sign is a native log line, and native logs are off by default: call `moq.log_level("warn")` once at startup.
 - **Errors**: check `moq.is_auth(err)` and `moq.retry(err)` (`Retry.SAME`, `Retry.REROUTE`, `Retry.NEVER`); inspect `err.reason` and `err.details`. Exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKind.TOO_MANY_REQUESTS`.
 
 ## Reference

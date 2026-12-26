@@ -33,6 +33,11 @@ import * as Publish from "@moq/publish";
 declare const broadcast: Publish.Broadcast;
 @@ doc/lib/js/room.md#1
 declare const key: import("@moq/auth").Key;
+@@ doc/lib/js/room.md#2
+import type { Local } from "@moq/room";
+declare const local: Local;
+declare const form: HTMLFormElement;
+declare const input: HTMLInputElement;
 @@ doc/lib/js/watch.md#1
 declare const el: import("@moq/watch/element").default;
 declare function handler(): void;

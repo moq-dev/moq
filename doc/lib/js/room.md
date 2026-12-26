@@ -40,7 +40,44 @@ const room = new Room({
 - **Local media**: `Local` wraps [`@moq/publish`](/lib/js/publish#encoding) (camera HD/SD simulcast, mic with mute-as-comfort-noise, screen share, optional stats/echo). Viewers need publish access under `echoPath`: a prefix like `viewers` is shared by camera and screen, so give each player its own echo name, while `""` keeps feedback under each broadcast's own path. `echoPath` is deprecated: 0.23.0 replaces it with `feedbackPath`.
 - **Encoder failures**: `local.camera.error` and `local.screen.error` report video that stopped encoding while the device stays live; call `local.camera.retry()` or `local.screen.retry()` to restart it.
 - **Remote participants**: `room.out.remotes` maps each participant ID to a `Remote` exposing `out.camera` and `out.screen` members (`member.canvas.set(canvas)`, `member.muted.set(true)`, and `member.player` for stats).
-- **Chat**: `Chat` adds a text chat track with short retained history.
+- **Chat**: `Chat` adds a text chat track with ten seconds of history; see [Chat](#chat).
 - **Strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#strict-csp) and [publish](/lib/js/publish#strict-csp).
 
-Working demo: [`demo/web/src/meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts). Full API: [`js/room/README.md`](https://github.com/moq-dev/moq/blob/main/js/room/README.md).
+## Chat
+
+Chat is one more track on the broadcast that carries your camera, so it needs no extra token grant. Messages carry no sender: whose broadcast they arrive on says who wrote them.
+
+```ts
+import { Chat, type Remote } from "@moq/room";
+import { Effect } from "@moq/signals";
+
+const ui = new Effect();
+
+// Send on your own broadcast.
+ui.run((effect) => {
+    const broadcast = effect.get(local.camera.broadcast.out.active);
+    if (!broadcast) return;
+    const chat = Chat.Producer.create(broadcast);
+    effect.cleanup(() => chat.close());
+    effect.event(form, "submit", (event) => {
+        event.preventDefault();
+        chat.send(input.value);
+    });
+});
+
+// Read each remote's. Run this once per remote: a new subscription repeats the retained messages.
+function read(effect: Effect, remote: Remote) {
+    const camera = effect.get(remote.out.camera);
+    const broadcast = camera && effect.get(camera.player.broadcast.out.active);
+    if (!broadcast) return;
+    const chat = Chat.Consumer.subscribe(broadcast);
+    effect.cleanup(() => chat.close());
+    effect.spawn(async () => {
+        for (let next; (next = await chat.next()); ) {
+            if ("push" in next.value) console.log(remote.user.name.peek(), next.value.push.value);
+        }
+    });
+}
+```
+
+Working demo, without chat: [`demo/web/src/meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts). Full API: [`js/room/README.md`](https://github.com/moq-dev/moq/blob/main/js/room/README.md).
