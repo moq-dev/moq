@@ -14,7 +14,7 @@ JSON over [`moq-net`](/lib/rs/moq-net) tracks in three modes (see [hang data tra
 - **`stream`**: lossless append log in one group (32 MiB retained tail; records over 32 MiB are rejected). A reader that joins after the front was dropped, or falls behind it, fails with `Evicted`, so use `window` for logs that outgrow it.
 - **`window`**: bounded sliding window of records that late joiners can enter mid-stream (raw tracks only).
 
-Enable `Compression::Deflate` on the track info for smaller payloads. Every write takes an explicit `Timestamp`, and consumers yield `Timed<T>` (`value` + `at`). Pass `consumer::Config::delay` on a snapshot consumer if syncing updates with delayed media playout.
+Enable `Compression::Deflate` on the track info for smaller payloads. Every write takes an explicit `Timestamp`, and consumers yield `Timed<T>` (`value` + `at`). Pass `consumer::Config::delay` on a snapshot consumer if syncing updates with delayed media playout. A value that deltas grow past `max_size` (default 32 MiB) costs its group, which is skipped; lower it when the publisher is untrusted.
 
 ```bash
 cargo add moq-json --features async

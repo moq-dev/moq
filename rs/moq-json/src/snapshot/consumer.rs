@@ -11,15 +11,14 @@ use crate::Result;
 ///
 /// Build from [`Default`] and override fields (the struct is `#[non_exhaustive]`, so new options
 /// stay additive).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Config {
 	/// Maximum bytes in a frame or the compact JSON of the reconstructed value.
 	///
-	/// Unset, only the transport's own frame limit applies, so a group of deltas can grow the value
-	/// without bound. Set it when the publisher isn't trusted, at the cost of re-measuring the value
-	/// after every delta. A [`Consumer`] skips a group that exceeds it,
-	/// like any frame that fails to decode, logging a warning.
+	/// Defaults to 32 MiB, the most a producer puts in a group. `None` leaves only the transport's own
+	/// frame limit, so a group of deltas can grow the value without bound. A [`Consumer`] skips a
+	/// group that exceeds it, like any frame that fails to decode, logging a warning.
 	pub max_size: Option<usize>,
 
 	/// Delivery priority of the consumer's subscription, higher first, as
@@ -33,6 +32,16 @@ pub struct Config {
 	/// snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may
 	/// still need stays deliverable that long and [`Consumer::poll_next`] yields it.
 	pub delay: std::time::Duration,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			max_size: Some(crate::MAX_GROUP_BYTES as usize),
+			priority: 0,
+			delay: std::time::Duration::ZERO,
+		}
+	}
 }
 
 /// A live join window for a snapshot reader.
@@ -150,6 +159,8 @@ impl<T: DeserializeOwned> Consumer<T> {
 
 	/// Get the next state and its exact frame timestamp, or `None` once the track ends.
 	///
+	/// Deserializes a whole `T` for each state; [`latest`](Self::poll_latest) does so once per read.
+	///
 	/// Skips every group a newer one has superseded. Finish the current group's buffered frames
 	/// before taking the next. A group that fails, whatever with, or holds a frame that fails to
 	/// decode, resynchronizes from a later snapshot (logging a warning); only the track's own error,
@@ -161,7 +172,8 @@ impl<T: DeserializeOwned> Consumer<T> {
 
 	/// Get the newest state and its timestamp, discarding superseded groups and intermediate yields.
 	///
-	/// Frames inside the newest group are still decoded in order. What this skips is gone;
+	/// Frames inside the newest group are still applied in order, each at the cost of its own size
+	/// rather than the document's; only the state returned is deserialized as `T`. What this skips is gone;
 	/// a subsequent `next` resumes after it. On a scale-less track `at` is the group key. A frame
 	/// that fails to decode drops its whole group, frames already applied included, and the read
 	/// waits for the next snapshot.

@@ -127,7 +127,7 @@ export class Consumer<T> {
 	 * Get the next state in order, or `undefined` once the track ends.
 	 *
 	 * Yields one state per frame from the group it is reading, and skips every group a newer one
-	 * supersedes. Use {@link latest} to skip straight to the head. A state already yielded is not
+	 * supersedes. Each yield copies the whole state; use {@link latest} to skip straight to the head. A state already yielded is not
 	 * yielded again when its group is read again.
 	 */
 	next(): Promise<Timed<T> | undefined> {
@@ -139,8 +139,9 @@ export class Consumer<T> {
 	 *
 	 * Skips to the newest group and applies every frame already buffered in it, yielding only the
 	 * last: a late joiner (or any consumer that has fallen behind) catches up to the head in one
-	 * step instead of replaying every superseded state. Frames are still decoded in order (the
-	 * merge patches are sequential); only the per-frame yield is skipped. Blocks
+	 * step instead of replaying every superseded state. Frames are still applied in order (the
+	 * merge patches are sequential), each at the cost of its own size rather than the state's; only
+	 * the state yielded is copied. Blocks
 	 * when nothing newer than the last yield has arrived. A frame that fails to decode drops its
 	 * whole group, frames already applied included, and the read waits for the next snapshot.
 	 */
@@ -366,10 +367,9 @@ export namespace Consumer {
 		/**
 		 * Maximum bytes in a frame or the compact JSON of the reconstructed value.
 		 *
-		 * Unset, only the transport's own frame limit applies, so a group of deltas can grow the value
-		 * without bound. Set it when the publisher isn't trusted, at the cost of re-measuring the value
-		 * after every delta. A {@link Consumer} skips a group that exceeds it, like any frame that fails
-		 * to decode, logging a warning.
+		 * Defaults to 32 MiB, the most a producer puts in a group. `Infinity` leaves only the transport's
+		 * own frame limit, so a group of deltas can grow the value without bound. A {@link Consumer} skips
+		 * a group that exceeds it, like any frame that fails to decode, logging a warning.
 		 */
 		maxSize?: number;
 		/** Delivery priority of the consumer's subscription, higher first; defaults to 0. */

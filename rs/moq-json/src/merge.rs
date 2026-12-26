@@ -8,26 +8,110 @@ use crate::strict::{Key, Scratch};
 
 /// Validate the complete frame before changing the retained value, then apply its patch in place.
 /// Existing object keys and numeric values are reused instead of building a patch tree.
-pub(crate) fn apply_bytes(target: &mut Value, bytes: &[u8], scratch: &mut Scratch) -> crate::Result<()> {
+///
+/// `size`, when given, is the target's [`compact_len`] and is kept exact by measuring only the
+/// members the patch touches.
+pub(crate) fn apply_bytes(
+	target: &mut Value,
+	size: Option<&mut usize>,
+	bytes: &[u8],
+	scratch: &mut Scratch,
+) -> crate::Result<()> {
 	crate::strict::check(bytes, scratch)?;
-	Ok(apply_generated_bytes(target, bytes)?)
+	Ok(apply(target, Size(size), bytes)?)
 }
 
 /// Apply a patch emitted by our serializer, whose keys and syntax were already checked.
 pub(crate) fn apply_generated_bytes(target: &mut Value, bytes: &[u8]) -> serde_json::Result<()> {
+	apply(target, Size(None), bytes)
+}
+
+fn apply(target: &mut Value, size: Size, bytes: &[u8]) -> serde_json::Result<()> {
 	use serde::de::DeserializeSeed;
 	let mut decoder = serde_json::Deserializer::from_slice(bytes);
 	Patch {
 		target,
+		size,
 		deletion: false,
 	}
 	.deserialize(&mut decoder)?;
 	Ok(())
 }
 
+/// The bytes `value` takes as compact JSON, counted without allocating them.
+pub(crate) fn compact_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+	struct Count(usize);
+
+	impl std::io::Write for Count {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0 += bytes.len();
+			Ok(bytes.len())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	let mut count = Count(0);
+	serde_json::to_writer(&mut count, value).expect("a JSON value always serializes");
+	count.0
+}
+
+/// The compact JSON length of the whole document being patched, or `None` when nobody needs it.
+struct Size<'a>(Option<&'a mut usize>);
+
+impl Size<'_> {
+	fn reborrow(&mut self) -> Size<'_> {
+		Size(self.0.as_deref_mut())
+	}
+
+	fn grow<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
+		if let Some(size) = &mut self.0 {
+			**size += compact_len(value);
+		}
+	}
+
+	fn shrink<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
+		if let Some(size) = &mut self.0 {
+			**size -= compact_len(value);
+		}
+	}
+
+	/// Count a new member's key and delimiters, in an object that held `others` members.
+	fn insert(&mut self, key: &str, others: usize) {
+		if let Some(size) = &mut self.0 {
+			**size += member_overhead(key, others);
+		}
+	}
+
+	/// Uncount a member's key and delimiters, leaving its object `others` members.
+	fn remove(&mut self, key: &str, others: usize) {
+		if let Some(size) = &mut self.0 {
+			**size -= member_overhead(key, others);
+		}
+	}
+}
+
+/// What a member takes besides its value: the key, a colon, and a comma beside any `others`.
+fn member_overhead(key: &str, others: usize) -> usize {
+	compact_len(key) + 1 + usize::from(others > 0)
+}
+
 struct Patch<'a> {
 	target: &'a mut Value,
+	size: Size<'a>,
+	/// Whether a null deletes the target, which the caller then drops.
 	deletion: bool,
+}
+
+impl Patch<'_> {
+	/// Replace the target wholesale.
+	fn replace(mut self, value: Value) {
+		self.size.shrink(self.target);
+		self.size.grow(&value);
+		*self.target = value;
+	}
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for Patch<'_> {
@@ -45,11 +129,13 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 		formatter.write_str("a JSON merge patch")
 	}
 
-	fn visit_unit<E: serde::de::Error>(self) -> Result<bool, E> {
+	/// Whether the target is deleted, in which case its value is no longer counted.
+	fn visit_unit<E: serde::de::Error>(mut self) -> Result<bool, E> {
 		if self.deletion {
+			self.size.shrink(self.target);
 			Ok(true)
 		} else {
-			*self.target = Value::Null;
+			self.replace(Value::Null);
 			Ok(false)
 		}
 	}
@@ -59,32 +145,32 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 	}
 
 	fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<bool, E> {
-		*self.target = Value::Bool(value);
+		self.replace(Value::Bool(value));
 		Ok(false)
 	}
 
 	fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<bool, E> {
-		*self.target = Value::from(value);
+		self.replace(Value::from(value));
 		Ok(false)
 	}
 
 	fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<bool, E> {
-		*self.target = Value::from(value);
+		self.replace(Value::from(value));
 		Ok(false)
 	}
 
 	fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<bool, E> {
-		*self.target = Value::from(value);
+		self.replace(Value::from(value));
 		Ok(false)
 	}
 
 	fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<bool, E> {
-		*self.target = Value::from(value);
+		self.replace(Value::from(value));
 		Ok(false)
 	}
 
 	fn visit_string<E: serde::de::Error>(self, value: String) -> Result<bool, E> {
-		*self.target = Value::String(value);
+		self.replace(Value::String(value));
 		Ok(false)
 	}
 
@@ -93,31 +179,42 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 		while let Some(value) = seq.next_element()? {
 			values.push(value);
 		}
-		*self.target = Value::Array(values);
+		self.replace(Value::Array(values));
 		Ok(false)
 	}
 
 	fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-		if !self.target.is_object() {
-			*self.target = Value::Object(Map::new());
+		let Self { target, mut size, .. } = self;
+		if !target.is_object() {
+			let empty = Value::Object(Map::new());
+			size.shrink(target);
+			size.grow(&empty);
+			*target = empty;
 		}
-		let object = self.target.as_object_mut().expect("target is an object");
+		let object = target.as_object_mut().expect("target is an object");
 		let mut deleted = HashSet::new();
 		while let Some(key) = map.next_key_seed(Key)? {
+			// Members leave `object` only after the patch, but stop counting as they are deleted.
+			let members = object.len() - deleted.len();
 			if let Some(value) = object.get_mut(key.as_ref()) {
 				let remove = map.next_value_seed(Patch {
 					target: value,
+					size: size.reborrow(),
 					deletion: true,
 				})?;
 				if remove {
+					size.remove(&key, members - 1);
 					deleted.insert(key);
 				}
 			} else {
 				let mut value = Value::Null;
+				size.grow(&value);
 				if !map.next_value_seed(Patch {
 					target: &mut value,
+					size: size.reborrow(),
 					deletion: true,
 				})? {
+					size.insert(&key, members);
 					object.insert(key.into_owned(), value);
 				}
 			}
@@ -133,95 +230,4 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 }
 
 #[cfg(test)]
-mod test {
-	use super::*;
-	use serde_json::json;
-
-	#[test]
-	fn agrees_with_merge_patch_for_nested_additions_and_deletions() {
-		for (mut target, patch) in [
-			(
-				json!({"same": 1, "old": {"gone": 1, "keep": 2}}),
-				json!({"old": {"gone": null, "new": 3}}),
-			),
-			(json!({"old": 1}), json!({"new": {"absent": null, "kept": 1}})),
-			(json!(1), json!({"nested": {"absent": null, "kept": 1}})),
-			(json!({"old": 1}), json!([1, 2, 3])),
-		] {
-			let mut expected = target.clone();
-			json_patch::merge(&mut expected, &patch);
-			apply_bytes(
-				&mut target,
-				serde_json::to_string(&patch).unwrap().as_bytes(),
-				&mut Scratch::default(),
-			)
-			.unwrap();
-			assert_eq!(target, expected);
-		}
-	}
-
-	#[test]
-	fn malformed_patch_does_not_change_the_baseline() {
-		let mut target = json!({"a": 1, "b": 2});
-		assert!(apply_bytes(&mut target, br#"{"a":3,"b":[]"#, &mut Scratch::default()).is_err());
-		assert_eq!(target, json!({"a": 1, "b": 2}));
-	}
-
-	#[test]
-	fn empty_object_patch_does_not_panic() {
-		let mut target = json!({ "value": 1 });
-		apply_bytes(&mut target, br#"{"value":{}}"#, &mut Scratch::default()).unwrap();
-		assert_eq!(target, json!({ "value": {} }));
-	}
-
-	#[test]
-	fn duplicate_keys_are_rejected_before_mutating_the_baseline() {
-		let mut target = json!({ "outer": { "x": 1 }, "tail": 2 });
-		let patch = br#"{"tail":3,"outer":{"x":2,"x":4}}"#;
-		let err = apply_bytes(&mut target, patch, &mut Scratch::default()).unwrap_err();
-		assert!(matches!(err, crate::Error::DuplicateKey), "{err}");
-		assert_eq!(target, json!({ "outer": { "x": 1 }, "tail": 2 }));
-	}
-
-	#[test]
-	fn escaped_keys_and_array_nulls_match_merge_patch() {
-		let mut target = json!({r#"escaped"key"#: 1, "array": [1]});
-		let patch = br#"{"escaped\"key":2,"array":[null,3]}"#;
-		let mut expected = target.clone();
-		json_patch::merge(&mut expected, &serde_json::from_slice(patch).unwrap());
-		apply_bytes(&mut target, patch, &mut Scratch::default()).unwrap();
-		assert_eq!(target, expected);
-	}
-
-	#[test]
-	fn deletion_preserves_remaining_member_order() {
-		let mut target: Value = serde_json::from_str(r#"{"a":1,"b":2,"c":3}"#).unwrap();
-		apply_bytes(&mut target, br#"{"a":null}"#, &mut Scratch::default()).unwrap();
-		assert_eq!(serde_json::to_string(&target).unwrap(), r#"{"b":2,"c":3}"#);
-
-		let mut target: Value = serde_json::from_str(r#"{"a":1,"b":2,"c":3,"d":4}"#).unwrap();
-		apply_bytes(
-			&mut target,
-			br#"{"c":null,"e":5,"a":null,"b":6}"#,
-			&mut Scratch::default(),
-		)
-		.unwrap();
-		assert_eq!(serde_json::to_string(&target).unwrap(), r#"{"b":6,"d":4,"e":5}"#);
-	}
-
-	/// A patch walks the object once, however many members it deletes.
-	#[test]
-	fn a_patch_deletes_many_members_in_one_pass() {
-		const KEYS: usize = 200_000;
-		let mut target: Value = (0..KEYS).map(|n| (n.to_string(), Value::from(n))).collect();
-		let patch: Value = (1..KEYS).rev().map(|n| (n.to_string(), Value::Null)).collect();
-
-		apply_bytes(
-			&mut target,
-			serde_json::to_string(&patch).unwrap().as_bytes(),
-			&mut Scratch::default(),
-		)
-		.unwrap();
-		assert_eq!(target, json!({ "0": 0 }));
-	}
-}
+mod test;

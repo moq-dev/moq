@@ -27,6 +27,10 @@ use crate::{Error, Result};
 /// patches are sequential), but a consumer catching up on a backlog only
 /// wants the value at the head, so it applies every frame and calls [`decode`](Self::decode) once.
 /// A caller that wants a value per frame just calls it every time.
+///
+/// Applying a delta costs its own size, not the document's: the budget is kept by measuring only what
+/// the patch touches. (A deletion also walks the members of the object it edits.) Only
+/// [`decode`](Self::decode) walks the whole value.
 pub struct Decoder<T> {
 	max_size: Option<usize>,
 
@@ -34,9 +38,16 @@ pub struct Decoder<T> {
 	check: crate::strict::Scratch,
 
 	/// The reconstructed value, `None` until the first snapshot.
-	current: Option<Value>,
+	current: Option<Current>,
 
 	_marker: PhantomData<fn() -> T>,
+}
+
+/// A reconstructed value and its size.
+struct Current {
+	value: Value,
+	/// The bytes `value` takes as compact JSON, tracked only under a budget.
+	size: Option<usize>,
 }
 
 impl<T> Decoder<T> {
@@ -55,72 +66,43 @@ impl<T> Decoder<T> {
 	/// Call this at every group boundary, not only the first.
 	pub fn snapshot(&mut self, payload: &[u8]) -> Result<()> {
 		self.current = None;
-		if let Some(limit) = self.max_size
-			&& payload.len() > limit
-		{
-			return Err(Error::TooLarge(limit));
-		}
+		self.check_size(payload.len())?;
 		crate::strict::check(payload, &mut self.check)?;
-		self.current = Some(serde_json::from_slice(payload)?);
-		self.check_size()
+		let value = serde_json::from_slice(payload)?;
+		let size = self.max_size.map(|_| crate::merge::compact_len(&value));
+		self.accept(Current { value, size })
 	}
 
 	/// Apply a merge patch, refusing frames or reconstructed state beyond the configured budget.
 	/// A failed patch invalidates the baseline; start a new snapshot before applying more deltas.
 	pub fn delta(&mut self, payload: &[u8]) -> Result<()> {
-		if self.current.is_none() {
-			return Err(Error::MissingSnapshot);
-		}
-		let result = (|| {
-			if let Some(limit) = self.max_size
-				&& payload.len() > limit
-			{
-				return Err(Error::TooLarge(limit));
-			}
-			crate::merge::apply_bytes(
-				self.current.as_mut().expect("a snapshot precedes any delta"),
-				payload,
-				&mut self.check,
-			)?;
-			self.check_size()
-		})();
-		if result.is_err() {
-			self.current = None;
-		}
-		result
+		// Restored only once the patch applied within budget.
+		let mut current = self.current.take().ok_or(Error::MissingSnapshot)?;
+		self.check_size(payload.len())?;
+		crate::merge::apply_bytes(&mut current.value, current.size.as_mut(), payload, &mut self.check)?;
+		self.accept(current)
 	}
 
-	fn check_size(&mut self) -> Result<()> {
-		let Some(limit) = self.max_size else { return Ok(()) };
-		// Count the compact representation without allocating another full snapshot.
-		// A patch and the prior state are each bounded, and an oversized result is
-		// released before it can be materialized or used by another patch.
-		if serde_json::to_writer(Budget(limit), self.current.as_ref().unwrap()).is_err() {
-			self.current = None;
-			return Err(Error::TooLarge(limit));
+	/// Keep a value that fits the budget. A patch and the prior state are each bounded, so an
+	/// oversized result is too, and it is released before another patch can grow it.
+	fn accept(&mut self, current: Current) -> Result<()> {
+		if let Some(size) = current.size {
+			self.check_size(size)?;
 		}
+		self.current = Some(current);
 		Ok(())
+	}
+
+	fn check_size(&self, size: usize) -> Result<()> {
+		match self.max_size {
+			Some(limit) if size > limit => Err(Error::TooLarge(limit)),
+			_ => Ok(()),
+		}
 	}
 
 	/// The reconstructed value as raw JSON, or `None` before the first snapshot.
 	pub fn value(&self) -> Option<&Value> {
-		self.current.as_ref()
-	}
-}
-
-struct Budget(usize);
-
-impl std::io::Write for Budget {
-	fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-		if bytes.len() > self.0 {
-			return Err(std::io::Error::other("JSON size budget exceeded"));
-		}
-		self.0 -= bytes.len();
-		Ok(bytes.len())
-	}
-
-	fn flush(&mut self) -> std::io::Result<()> {
-		Ok(())
+		self.current.as_ref().map(|current| &current.value)
 	}
 }
 
@@ -132,7 +114,7 @@ impl<T: DeserializeOwned> Decoder<T> {
 	/// field instead. Without it a rejected field deep in a document reports only its own complaint,
 	/// with nothing to say where it came from.
 	pub fn decode(&self) -> Result<Option<T>> {
-		let Some(current) = self.current.as_ref() else {
+		let Some(current) = self.value() else {
 			return Ok(None);
 		};
 

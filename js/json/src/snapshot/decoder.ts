@@ -1,10 +1,9 @@
 import { Errors as NetError } from "@moq/net";
-import { merge } from "../diff.ts";
 import { MissingSnapshot } from "../error.ts";
+import { MAX_FRAME_BYTES } from "../limits.ts";
+import { Merged } from "../merge.ts";
 import { parse } from "../parse.ts";
 import type { Config } from "./encoder.ts";
-
-const utf8 = new TextEncoder();
 
 /**
  * Reconstructs a JSON value from the snapshot and delta frames of a group.
@@ -17,21 +16,25 @@ const utf8 = new TextEncoder();
  * patches are sequential), but a consumer catching up on a backlog only
  * wants the value at the head, so it applies every frame and calls {@link decode} once. A caller
  * that wants a value per frame just calls it every time.
+ *
+ * Applying a delta costs its own size, not the document's: it is merged in place, and `maxSize` is
+ * kept by measuring only what the patch touches. Only {@link decode} and {@link value} copy the whole
+ * value.
  */
 export class Decoder<T> {
 	#schema?: Config<T>["schema"];
-	#maxSize?: number;
+	#maxSize: number;
 	// The reconstructed value, `undefined` until the first snapshot.
-	#current?: unknown;
+	#current?: Merged;
 
 	constructor(
 		config: Pick<Config<T>, "schema"> & {
-			/** Maximum bytes in a frame or the compact JSON of the reconstructed value; unset, neither is limited. */
+			/** Maximum bytes in a frame or the compact JSON of the reconstructed value; defaults to 32 MiB, and `Infinity` lifts it. */
 			maxSize?: number;
 		} = {},
 	) {
 		this.#schema = config.schema;
-		this.#maxSize = config.maxSize;
+		this.#maxSize = config.maxSize ?? MAX_FRAME_BYTES;
 	}
 
 	/**
@@ -42,8 +45,8 @@ export class Decoder<T> {
 	 */
 	snapshot(payload: Uint8Array): void {
 		this.#current = undefined;
-		this.#checkFrame(payload);
-		this.#current = this.#checkValue(parse(payload));
+		this.#checkSize(payload.byteLength);
+		this.#accept(new Merged(parse(payload)));
 	}
 
 	/**
@@ -57,21 +60,19 @@ export class Decoder<T> {
 		const current = this.#current;
 		if (current === undefined) throw new MissingSnapshot();
 		this.#current = undefined;
-		this.#checkFrame(payload);
-		this.#current = this.#checkValue(merge(current, parse(payload)));
+		this.#checkSize(payload.byteLength);
+		current.merge(parse(payload));
+		this.#accept(current);
 	}
 
-	// Refuse an oversized frame before spending anything on parsing it.
-	#checkFrame(payload: Uint8Array): void {
-		if (this.#maxSize !== undefined && payload.byteLength > this.#maxSize) throw new NetError.FrameTooLarge();
+	// Keep a value within the budget, so small patches can't grow it without bound.
+	#accept(value: Merged): void {
+		this.#checkSize(value.size);
+		this.#current = value;
 	}
 
-	// Refuse a value whose compact JSON is past the budget, so small patches can't grow it without bound.
-	#checkValue(value: unknown): unknown {
-		if (this.#maxSize !== undefined && utf8.encode(JSON.stringify(value)).byteLength > this.#maxSize) {
-			throw new NetError.FrameTooLarge();
-		}
-		return value;
+	#checkSize(size: number): void {
+		if (size > this.#maxSize) throw new NetError.FrameTooLarge();
 	}
 
 	/**
@@ -81,7 +82,7 @@ export class Decoder<T> {
 	 * mutating it would change fields no frame ever carried.
 	 */
 	get value(): unknown {
-		return this.#current === undefined ? undefined : structuredClone(this.#current);
+		return this.#current === undefined ? undefined : structuredClone(this.#current.value);
 	}
 
 	/**
@@ -92,7 +93,7 @@ export class Decoder<T> {
 	 */
 	decode(): T | undefined {
 		if (this.#current === undefined) return undefined;
-		const value = structuredClone(this.#current);
+		const value = structuredClone(this.#current.value);
 		return this.#schema ? this.#schema.parse(value) : (value as T);
 	}
 }

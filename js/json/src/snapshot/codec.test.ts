@@ -435,3 +435,35 @@ test("maxSize counts UTF-8 bytes of the value, not UTF-16 units", () => {
 	refused.snapshot(bytes('{"a":1}'));
 	expect(() => refused.delta(patch)).toThrow(NetError.FrameTooLarge);
 });
+
+test("the default maxSize stops delta growth", () => {
+	const limit = 32 * 1024 * 1024;
+	const member = (key: string, length: number) => new TextEncoder().encode(`{"${key}":"${"x".repeat(length)}"}`);
+	const decoder = new Decoder<Doc>();
+	// `{"a":"...","b":"..."}` takes 15 bytes besides the padding, so this is exactly the limit.
+	decoder.snapshot(member("a", limit / 2));
+	decoder.delta(member("b", limit / 2 - 15));
+	expect(() => decoder.delta(new TextEncoder().encode('{"c":1}'))).toThrow(NetError.FrameTooLarge);
+	expect(decoder.value).toBeUndefined();
+});
+
+// Walking or copying these for each delta would take far longer than the test may run: 50 GB of JSON
+// for the first, and 400 million members for the second.
+test("tiny deltas do not walk the document", () => {
+	const deltas = 50_000;
+	const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+	const rows = Array.from({ length: 16_000 }, () => "x".repeat(64));
+	const nested = new Decoder<Doc>();
+	nested.snapshot(bytes({ n: 0, rows }));
+	const wide = new Decoder<Doc>();
+	wide.snapshot(bytes(Object.fromEntries(rows.map((row, i) => [`k${i}`, row]))));
+	for (let n = 1; n <= deltas; n++) {
+		nested.delta(bytes({ n }));
+		// A new key each time, and the last one deleted.
+		wide.delta(bytes({ [`n${n}`]: n, [`n${n - 1}`]: null }));
+	}
+	expect(nested.decode()).toEqual({ n: deltas, rows });
+	const value = wide.decode();
+	expect(Object.keys(value ?? {}).length).toBe(rows.length + 1);
+	expect(value?.[`n${deltas}`]).toBe(deltas);
+});

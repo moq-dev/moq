@@ -134,3 +134,32 @@ fn a_rejected_field_names_its_path() {
 		"json: invalid type: string \"not a map\", expected a map"
 	);
 }
+
+/// A reader that configures nothing still refuses deltas that grow the value without bound.
+#[test]
+fn the_default_budget_stops_delta_growth() {
+	let limit = crate::MAX_GROUP_BYTES as usize;
+	let member = |key: &str, len: usize| format!(r#"{{"{key}":"{}"}}"#, "x".repeat(len)).into_bytes();
+	let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+	// `{"a":"…","b":"…"}` takes 15 bytes besides the padding, so this is exactly the limit.
+	decoder.snapshot(&member("a", limit / 2)).unwrap();
+	decoder.delta(&member("b", limit / 2 - 15)).unwrap();
+	assert!(decoder.value().is_some());
+	assert!(matches!(decoder.delta(br#"{"c":1}"#), Err(Error::TooLarge(max)) if max == limit));
+	assert!(decoder.value().is_none());
+}
+
+/// Catching up on tiny deltas costs their own size: walking a 1 MiB value for each of these would
+/// write 50 GB, far past the test runner's limit.
+#[test]
+fn tiny_deltas_do_not_walk_the_document() {
+	const DELTAS: usize = 50_000;
+	let mut value = json!({ "n": 0, "rows": vec!["x".repeat(64); 1024 * 1024 / 67] });
+	let mut decoder = Decoder::<Value>::new(ConsumerConfig::default());
+	decoder.snapshot(&serde_json::to_vec(&value).unwrap()).unwrap();
+	for n in 1..=DELTAS {
+		decoder.delta(format!(r#"{{"n":{n}}}"#).as_bytes()).unwrap();
+	}
+	value["n"] = json!(DELTAS);
+	assert_eq!(decoder.decode().unwrap(), Some(value));
+}

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { diff, merge } from "./diff.ts";
+import { diff } from "./diff.ts";
+import { merge } from "./merge.test-util.ts";
 
 // Shared cross-impl fixture, owned by the reference Rust crate. Both suites assert the same
 // vectors so the two implementations agree on every snapshot/delta decision and patch shape.

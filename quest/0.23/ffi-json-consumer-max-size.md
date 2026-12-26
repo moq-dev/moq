@@ -30,7 +30,3 @@ Verification:
 - Run `quest gate just check`.
 
 Public API: breaking in `0.23` (`MoqJsonSnapshotConsumerConfig` and `MoqJson{Stream,Window}Consumer::new` across `moq-ffi` + wrappers; `moq_consume_json_*` signatures in `libmoq`). Wire: none.
-
-## Related
-
-- [Default JSON snapshot max_size to 32 MiB and enforce size check incrementally in moq-json and @moq/json](/quest/0.22.0/security-hardening/json-snapshot-default-cap-and-incremental-sizing.md) - establishes the `32 MiB` default and incremental size-check accounting in `0.22.0`
