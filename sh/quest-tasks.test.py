@@ -122,7 +122,7 @@ class QuestTasksTest(unittest.TestCase):
     def test_the_queue_regenerates_every_standalone_lock(self):
         generated = tomllib.loads((ROOT / "quest.toml").read_text())["land"]["generated"]["paths"]
         locks = [path for path in self.files if path.endswith("/Cargo.lock")]
-        self.assertCountEqual(generated, ["rs/Cargo.nix", *locks])
+        self.assertCountEqual(generated, locks)
 
     def test_every_task_has_a_module(self):
         self.assertEqual(set(self.tests), set(self.tooling) | {task for tasks in MODULES.values() for task in tasks})

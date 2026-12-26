@@ -23,47 +23,33 @@ let
     ln -s ${final.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-certificates.crt"
   '';
 
-  # The packages .github/workflows/cache.yml publishes, built together so they
-  # share dependency crates.
-  runtime = crates.buildAll {
-    rustflags = framePointers;
-    roots = {
-      moq-relay = {
-        features = [ "jemalloc" ];
-        rootAttrs.postInstall = caBundle;
-      };
-
-      moq-cli = {
-        features = [ "jemalloc" ];
-        rootAttrs = {
-          # moq links Opus (kodecs-opus) through moq-audio and jpeg-encoder's IJG code
-          # through moq-video; their notices must ship.
-          postInstall = caBundle + ''
-            install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq/LICENSE-OPUS
-            install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq/LICENSE-IJG
-          '';
-          # The crate is `moq-cli`, but its `[[bin]]` ships as `moq`.
-          meta.mainProgram = "moq";
-        };
-      };
-
-      moq-boy = {
-        # moq-boy encodes 160x144, below every hardware encoder's minimum.
-        features = [
-          "jemalloc"
-          "openh264"
-        ];
-        # moq-boy links Opus (kodecs-opus) through moq-audio, and jpeg-encoder's IJG code
-        # and OpenH264 through moq-video; their notices must ship.
-        rootAttrs.postInstall = ''
-          install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-boy/LICENSE-OPUS
-          install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq-boy/LICENSE-IJG
-          install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/moq-boy/LICENSE-OPENH264
-        '';
-      };
-
-      moq-shaper = { };
-    };
+  # The packages .github/workflows/cache.yml publishes. Each output is a
+  # regular Cargo derivation and can be substituted independently.
+  runtime = {
+    moq-relay = crates.outputs.moq-relay.overrideAttrs (_: {
+      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+      postInstall = caBundle;
+    });
+    moq-cli = crates.outputs.moq-cli.overrideAttrs (_: {
+      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+      postInstall = caBundle + ''
+        install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq/LICENSE-OPUS
+        install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq/LICENSE-IJG
+      '';
+      meta.mainProgram = "moq";
+    });
+    moq-boy = crates.outputs.moq-boy.overrideAttrs (_: {
+      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+      postInstall = ''
+        install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-boy/LICENSE-OPUS
+        install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq-boy/LICENSE-IJG
+        install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/moq-boy/LICENSE-OPENH264
+      '';
+    });
+    moq-shaper = crates.outputs.moq-shaper.overrideAttrs (_: {
+      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+    });
+    moq-bench = crates.outputs.moq-bench;
   };
 
   # The native libraries an external linker must pass alongside libmoq.a.
@@ -96,15 +82,9 @@ let
     };
 
   # Releases carry the OpenH264 software fallback, which is opt-in.
-  libmoqCrate = crates.build {
-    root = "libmoq";
-    features = [ "openh264" ];
-    # Cargo.toml's `[lib] name`, which crate2nix drops for a staticlib-only
-    # crate, so the archive would be liblibmoq.
-    rootAttrs.libName = "moq";
-  };
+  libmoqCrate = crates.outputs.libmoq;
 
-  moqGstCrate = crates.build { root = "moq-gst"; };
+  moqGstCrate = crates.outputs.moq-gst;
 in
 {
   # Named after the crate, so the overlay's moq-cli is the flake's `moq`.
@@ -116,7 +96,7 @@ in
     moq-shaper
     ;
 
-  moq-bench = crates.build { root = "moq-bench"; };
+  moq-bench = runtime.moq-bench;
 
   # Lay out the artifact tree the way release tarballs and downstream
   # `find_package(moq)` consumers already expect.
@@ -125,17 +105,14 @@ in
     inherit (libmoqCrate) version;
     dontUnpack = true;
     nativeBuildInputs = [ final.pkg-config ];
-    passthru = { inherit (libmoqCrate) deps; };
 
     installPhase = ''
       runHook preInstall
 
       mkdir -p $out/lib/pkgconfig $out/include $out/lib/cmake/moq
 
-      # buildRustCrate suffixes the archive with the crate's metadata hash, and
-      # keeps build.rs's OUT_DIR, where it writes the header.
-      cp ${libmoqCrate.lib}/lib/libmoq-*.a $out/lib/libmoq.a
-      cp ${libmoqCrate.lib}/lib/libmoq.out/include/moq.h $out/include/
+      cp ${libmoqCrate}/lib/libmoq.a $out/lib/libmoq.a
+      cp ${libmoqCrate}/include/moq.h $out/include/
       # libmoq links Opus (kodecs-opus) through moq-audio, and jpeg-encoder's IJG code
       # and OpenH264 through moq-video; their notices must ship.
       install -Dm644 ${../LICENSE-OPUS} $out/share/doc/libmoq/LICENSE-OPUS
@@ -184,12 +161,13 @@ in
     pname = "moq-gst-plugin";
     inherit (moqGstCrate) version;
     dontUnpack = true;
-    passthru = { inherit (moqGstCrate) deps; };
 
     installPhase = ''
       runHook preInstall
       mkdir -p $out/lib/gstreamer-1.0
-      cp ${moqGstCrate.lib}/lib/libgstmoq-*${final.stdenv.hostPlatform.extensions.sharedLibrary} \
+      plugin=$(find ${moqGstCrate}/lib -maxdepth 1 -type f -name 'libgstmoq*' -print -quit)
+      test -n "$plugin"
+      cp "$plugin" \
         $out/lib/gstreamer-1.0/libgstmoq${final.stdenv.hostPlatform.extensions.sharedLibrary}
       # The plugin links Opus (kodecs-opus) through moq-audio; its BSD notice must ship.
       install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-gst/LICENSE-OPUS

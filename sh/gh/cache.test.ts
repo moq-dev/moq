@@ -23,10 +23,10 @@ test("Cache runs for every input of the runtime packages", async () => {
 	expect(await Bun.file("flake.nix").text()).toContain("overlays.default = import ./nix/overlay.nix;");
 	const inputs = await nixInputs("nix/overlay.nix");
 	// The walk reached each file that names inputs, and the crates themselves.
-	for (const path of ["nix/crates.nix", "nix/target-features.nix", "rs/Cargo.nix", "Cargo.toml", "rs/moq-relay"]) {
+	for (const path of ["nix/crates.nix", "Cargo.lock", "Cargo.toml", "rs"]) {
 		expect([...inputs]).toContain(path);
 	}
-	const steps = cache.jobs.runtime.steps as { uses?: string }[];
+	const steps = cache.jobs.build.steps as { uses?: string }[];
 	const actions = steps.flatMap(({ uses }) => (uses?.startsWith("./") ? [uses.slice(2)] : []));
 	const machinery = [
 		".github/workflows/cache.yml",

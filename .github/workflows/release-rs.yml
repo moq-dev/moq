@@ -22,8 +22,6 @@ on:
       - "sh/rs/release-tags.py"
       - "sh/rs/verify-packages.py"
       # The Nix build plan, which no crate reads.
-      - "!rs/Cargo.nix"
-      - "!rs/crate-hashes.json"
       - "justfile"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -168,12 +166,11 @@ jobs:
           git fetch --no-tags origin "refs/heads/$branch"
           git checkout --detach FETCH_HEAD
           # The release-plz branch can predate the named dev shells.
-          nix develop --command just rs cargo-nix
           nix develop --command just version sync-locks
-          git add -u -- rs/Cargo.nix rs/crate-hashes.json '*/Cargo.lock'
+          git add -u -- '*/Cargo.lock'
           if git diff --cached --quiet; then
-            echo "Nix plan and standalone lockfiles are current."
+            echo "Standalone lockfiles are current."
             exit 0
           fi
-          git commit --message "chore: refresh Nix plan and standalone lockfiles"
+          git commit --message "chore: refresh standalone lockfiles"
           git push origin "HEAD:refs/heads/$branch"
