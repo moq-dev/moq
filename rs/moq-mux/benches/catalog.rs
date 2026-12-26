@@ -132,7 +132,7 @@ impl Fanout {
 			publishes += p;
 			updates += u;
 		};
-		for frame in 0..RISES {
+		for frame in 1..=RISES {
 			self.rise(frame);
 			tally(self.receive());
 		}
