@@ -368,6 +368,15 @@ impl SubStream {
 		}
 	}
 
+	/// Whether the publisher holds back where the live join or time start of `range` falls, having
+	/// answered a range asked after it. It waits on an open group below, or a group yet to come,
+	/// for as long as that takes, which no other read may wait out.
+	fn withheld(&self, id: u64, range: &lite::Range) -> bool {
+		matches!(range.start, Some(lite::Anchor::Live { .. } | lite::Anchor::Time(_)))
+			&& !self.starts.contains_key(&id)
+			&& self.starts.last_key_value().is_some_and(|(&answered, _)| answered > id)
+	}
+
 	/// Where each bounded range delivers, as its reported start resolved it, up to its end.
 	/// `None` when a range is open, or nothing says yet where one starts.
 	fn spans(&self) -> Option<Vec<std::ops::Range<u64>>> {
@@ -426,15 +435,21 @@ impl SubStream {
 	/// The groups the demand's ranges feed the copy, each from where it delivers, or from the
 	/// oldest while nothing says yet, so a read of history waits for the feed rather than ask
 	/// a fill for a group it may still deliver. An absolute floor feeds from itself: a group
-	/// created below the first served one still arrives.
+	/// created below the first served one still arrives. So does a time not placed yet: its
+	/// publisher may answer only once a later group lands, which a read below it can't wait for.
 	pub(super) fn fed(&self) -> track::Fed {
 		let mut groups = rangemap::RangeSet::new();
 		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
 			let start = match range.start {
+				_ if self.withheld(id, range) => continue,
 				Some(lite::Anchor::Absolute(start)) => start.group,
-				_ => match self.range_start(id, range).unwrap_or(Some(0)) {
-					Some(start) => start,
-					None => continue,
+				_ => match self.range_start(id, range) {
+					Some(Some(start)) => start,
+					Some(None) => continue,
+					None => match range.start {
+						Some(lite::Anchor::Time(time)) => time,
+						_ => 0,
+					},
 				},
 			};
 			let end = match range.end {
@@ -569,7 +584,8 @@ impl SubStream {
 		}
 		let (edit, added) = self.live.edit_keyed(&keyed, kind_of)?;
 		let live = &self.live;
-		self.starts.retain(|id, _| live.get(*id).is_some());
+		let last = self.starts.last_key_value().map(|(&id, _)| id);
+		self.starts.retain(|id, _| Some(*id) == last || live.get(*id).is_some());
 		self.join_budgets.retain(|id, _| live.get(*id).is_some());
 		if self.started.is_some() {
 			self.fill_ids.retain(|id| live.get(*id).is_some());

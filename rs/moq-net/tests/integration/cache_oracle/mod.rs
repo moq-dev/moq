@@ -63,18 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 7] = [
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14198",
-		cases: &[
-			("bounded_beside_waiting_feed", &[Rule::Lost, Rule::Ended]),
-			("fetch_beside_a_waiting_fetch", &[Rule::Cached]),
-			("lookup_beside_a_live_join", &[Rule::Woken]),
-			("miss_under_pending_start", &[Rule::Lost]),
-			("unplaced_time_feeds_from_itself", &[Rule::Lost, Rule::Ended]),
-			("withheld_time", &[Rule::Lost, Rule::Ended]),
-		],
-	},
+const KNOWN: [Known; 6] = [
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14199",
 		cases: &[
@@ -115,7 +104,6 @@ const KNOWN: [Known; 7] = [
 			("drop_past_publisher_max_age", &[Rule::Old]),
 			("partly_received_drop", &[Rule::Ended]),
 			("told_drop_widened", &[Rule::Named]),
-			("verdict_outside_what_was_given_up", &[Rule::Agreed]),
 			("written_off_group_evicted", &[Rule::Named]),
 		],
 	},

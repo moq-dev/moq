@@ -417,10 +417,10 @@ impl TrackState {
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
-	/// subscription feeds, whose groups in the window are the groups themselves however old
-	/// its live edge is. An open window still waits for the feed.
+	/// subscription feeds a group in it, whose groups here are the groups themselves however old
+	/// the live edge is. An open window still waits for the feed.
 	pub(in crate::model::track) fn serves_bounded(&self, window: &Window) -> bool {
-		self.readable() || self.data.upstream.fed.is_none() && window.end().is_some()
+		self.readable() || window.end().is_some() && !self.data.upstream.fed.feeds_any(window)
 	}
 
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up

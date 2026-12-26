@@ -408,6 +408,25 @@ async fn an_open_range_answered_empty_places_its_time() {
 	assert_eq!(read, Some(66), "no group at or before time 40 is left");
 }
 
+/// An unanswered time range feeds only groups at or after its requested time.
+#[kio::test]
+async fn an_unplaced_time_does_not_feed_older_groups() {
+	let tail = kio::Producer::new(Tail::default());
+	let Sub::Active(mut active) = feed_sub(&tail).await else {
+		unreachable!("feed_sub is active")
+	};
+	active.live = lite::LiveRanges::new(
+		Version::Lite07,
+		&[lite::Range {
+			start: Some(lite::Anchor::Time(10)),
+			end: None,
+			..lite::Range::OPEN
+		}],
+	);
+	assert!(!active.fed().covers(9));
+	assert!(active.fed().covers(10));
+}
+
 /// A placed join under a max age may be answered past groups the publisher still holds,
 /// stale for it alone, so its answer places no history reader at its group; one with no
 /// max age skips nothing, so it does, unless it was asked under one before a retune.

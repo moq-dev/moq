@@ -8,7 +8,6 @@ Clear the 33 cache-oracle regressions filed in [#14198](https://github.com/moq-d
 
 The 33 regressions split cleanly by root-cause subsystem into 5 child quests under this epic (31 cases) plus [#14203](https://github.com/moq-dev/moq/issues/14203) (2 cases) folded into [reopen-folded-old-groups](/quest/0.22.0/reopen-folded-old-groups.md):
 
-1. [unplaced-read-interference](/quest/0.22.0/cache-oracle-bugs/unplaced-read-interference.md) (`[M]`, 6 cases): reads beside a subscription or fetch whose start is not placed yet (`state/lifecycle.rs`, `lite/subscriber/subscribe.rs`, `miss.rs`).
 2. [route-handover-verdicts](/quest/0.22.0/cache-oracle-bugs/route-handover-verdicts.md) (`[M]`, 4 cases): reads hanging or losing verdicts across route replacement/handover (`origin/front.rs`, `resume/reader.rs`).
 3. [warm-relay-max-age](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md) (`[M]`, 6 cases): warm relays serving groups past their max age or hanging on fetches (`track/producer.rs`, `state/expiry.rs`).
 4. [start-placement](/quest/0.22.0/cache-oracle-bugs/start-placement.md) (`[L]`, 9 cases): placing `Time`, `Oldest`, and `Live` starts across Rust, JS (`js/net`), and `drafts/draft-lcurley-moq-lite.md` (with the settled 2026-12-25 rule dropping `Joined`-answer-places-`Time`).
@@ -16,7 +15,6 @@ The 33 regressions split cleanly by root-cause subsystem into 5 child quests und
 
 Suggested execution order to minimize merge conflicts on shared `miss.rs` and `lite/publisher/run.rs` files:
 
-- Sequence [unplaced-read-interference](/quest/0.22.0/cache-oracle-bugs/unplaced-read-interference.md) -> [given-up-group-verdicts](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) -> [start-placement](/quest/0.22.0/cache-oracle-bugs/start-placement.md).
 - Run [route-handover-verdicts](/quest/0.22.0/cache-oracle-bugs/route-handover-verdicts.md) and [warm-relay-max-age](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md) in parallel with that chain.
 
 Each child removes its own cases from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs`.

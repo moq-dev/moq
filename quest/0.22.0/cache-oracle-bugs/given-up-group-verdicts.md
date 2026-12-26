@@ -39,5 +39,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prevent unplaced reads from stalling or hiding held groups on the same track](/quest/0.22.0/cache-oracle-bugs/unplaced-read-interference.md) - shares `rs/moq-net/src/model/track/miss.rs`
 - [Fix Time, Oldest, and Live start placement across Rust, JS, and the lite draft](/quest/0.22.0/cache-oracle-bugs/start-placement.md) - shares `rs/moq-net/src/lite/publisher/run.rs`

@@ -1418,6 +1418,7 @@ impl Misses {
 		// up to its bound, since nothing will produce a group to judge them below; those a
 		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
+		let window_ends = bound.is_some();
 		let ends = bound.map(|bound| bound.end);
 		let (bound, awaited_at) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
@@ -1425,9 +1426,12 @@ impl Misses {
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
 		// upstream range waiting past the live edge holds back none of them. A group the
 		// subscription already dropped can also be filled.
+		let lost = &state.data.eviction.lost;
+		let any = RangeSet::new();
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
-			(super::FeedStart::Pending(_), _) => return asks,
+			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !window_ends => return asks,
+			(super::FeedStart::Pending(_), _) => Some(&any),
 			_ => None,
 		};
 		if !state.readable() && bound.is_none() {
@@ -1497,7 +1501,7 @@ impl Misses {
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
-				for covered in state.data.eviction.lost.not_dropped(&run) {
+				for covered in lost.not_dropped(&run) {
 					set.remove(covered.start..=covered.end - 1);
 				}
 			}
