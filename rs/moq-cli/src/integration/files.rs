@@ -2,7 +2,7 @@
 //! device on either side: the publisher paces a Y4M and a WAV file through the software H.264
 //! and Opus encoders, and the player writes what it presents back to files with its metrics.
 //!
-//! Run both directly, the player dialing the publisher's listener, and through a relay.
+//! Run combined and audio-only pairs directly over Unix sockets and through a relay.
 #![cfg(all(unix, any(feature = "openh264", feature = "kodecs-h264-encode")))]
 
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+use crate::wav::test::{PLAYBACK_DELAY, PLAYBACK_STRETCH, Playback};
 use crate::{wav, y4m};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -88,12 +89,7 @@ fn inputs(directory: &Path) -> (PathBuf, PathBuf) {
 
 	let audio = directory.join("in.wav");
 	let mut writer = wav::Writer::new(std::fs::File::create(&audio).unwrap(), 2).unwrap();
-	let tone: Vec<f32> = (0..SAMPLES)
-		.flat_map(|n| {
-			let sample = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * n as f32 / wav::SAMPLE_RATE as f32).sin();
-			[sample, sample]
-		})
-		.collect();
+	let tone: Vec<f32> = (0..SAMPLES).flat_map(|n| [wav::test::tone(n); 2]).collect();
 	writer.write(&tone).unwrap();
 	writer.finish().unwrap();
 	(video, audio)
@@ -120,163 +116,205 @@ async fn exits(what: &str, mut child: tokio::process::Child, output: tokio::task
 	output
 }
 
-/// Play back what `publisher` publishes, dialing with `connection`, and check what the player
-/// wrote. `transport` is the session transport the manifest should report, and `layout` the
-/// channels asked of the audio file.
-async fn round_trip(
-	directory: &Path,
-	publisher: tokio::process::Child,
-	published: tokio::task::JoinHandle<String>,
-	connection: &[String],
-	transport: &str,
-	layout: moq_audio::Layout,
-) {
-	let (video, audio, metrics) = (
-		directory.join("out.y4m"),
-		directory.join("out.wav"),
-		directory.join("out.ndjson"),
-	);
-	let mut player = moq("warn")
-		.args(connection)
-		.args(["--broadcast", "demo", "play", "--output-video"])
-		.arg(&video)
+/// Use a separate demand-driven publisher for each player. Even on the same relay,
+/// starting the combined tracks cannot start the isolated audio before its reader joins.
+async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &Path) {
+	let directory = tempfile::tempdir().unwrap();
+	let socket = directory.path().join("moq.sock");
+	let wav = directory.path().join("out.wav");
+	let metrics = directory.path().join("out.ndjson");
+	let (transport, layout) = match relay {
+		Some(_) => ("webtransport", moq_audio::Layout::Stereo),
+		None => ("unix", moq_audio::Layout::Mono),
+	};
+	let broadcast = if video.is_some() { "combined" } else { "audio-only" };
+	let context = format!("{transport} {broadcast} player");
+	let mut publish = moq("info");
+	let mut play = moq("warn");
+	if let Some(relay) = relay {
+		publish.args(relay.connect());
+		play.args(relay.connect());
+	} else {
+		publish
+			.arg("--listen-unix-bind")
+			.arg(&socket)
+			.args(["--auth-public", ""]);
+		play.arg(format!("--connect=unix://{}", socket.display()));
+	}
+	publish
+		.args(["--broadcast", broadcast, "import", "--linger"])
+		.arg(format!("{}s", TIMEOUT.as_secs()))
+		.args(["raw", "--software", "--demand", "--audio-file"])
+		.arg(audio);
+	play.args(["--broadcast", broadcast, "play"])
+		.arg(format!("--delay={}ms", PLAYBACK_DELAY.as_millis()))
+		.arg(format!("--stretch={}ms", PLAYBACK_STRETCH.as_millis()))
 		.arg("--output-audio")
-		.arg(&audio)
-		// Stereo is the default.
+		.arg(&wav)
 		.args((layout == moq_audio::Layout::Mono).then_some("--output-audio-channels=mono"))
 		.arg("--metrics")
-		.arg(&metrics)
+		.arg(&metrics);
+	let y4m = directory.path().join("out.y4m");
+	if let Some(video) = video {
+		publish.arg("--video-file").arg(video);
+		play.arg("--output-video").arg(&y4m);
+	} else {
+		play.args(["--video", "off"]);
+	}
+	let mut publisher = publish
 		.spawn()
-		.unwrap();
+		.unwrap_or_else(|err| panic!("{context}: publisher: {err}"));
+	let published = match relay {
+		Some(_) => stderr(&mut publisher),
+		None => listening(&mut publisher, &context).await,
+	};
+	let mut player = play.spawn().unwrap_or_else(|err| panic!("{context}: {err}"));
 	let played = stderr(&mut player);
-	exits("the player", player, played).await;
-	// The player samples the connected transport when it writes the final
-	// manifest. Only now can the listening publisher leave its linger.
+	exits(&context, player, played).await;
+	// Keep the publisher connected through the player's final manifest.
 	let pid = publisher.id().expect("publisher still serving") as libc::pid_t;
 	// SAFETY: our child has not been reaped, so its PID cannot have been reused.
-	assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-	let published = exits("the publisher", publisher, published).await;
-	// openh264 or kodecs-h264, depending on which software encoder feature is enabled. The log may
-	// be colored, so match the line's words rather than its field syntax.
-	let encoder = published
-		.lines()
-		.find(|line| line.contains("encoding the video file"))
-		.unwrap_or_else(|| panic!("the video encoder never opened: {published}"));
-	assert!(
-		encoder.contains("\"kodecs-h264\"") || encoder.contains("\"openh264\""),
-		"not the software encoder: {encoder}"
+	assert_eq!(
+		unsafe { libc::kill(pid, libc::SIGTERM) },
+		0,
+		"{context}: stopping publisher"
 	);
+	let published = exits(&format!("{transport} {broadcast} publisher"), publisher, published).await;
 
-	// Every picture is one the publisher sent, at its size.
-	let mut reader = y4m::Reader::new(std::io::BufReader::new(std::fs::File::open(&video).unwrap())).unwrap();
-	assert_eq!(reader.header().size, moq_video::Size::new(WIDTH, HEIGHT));
-	assert_eq!(reader.header().framerate, moq_video::FrameRate::new(FPS, 1).unwrap());
-	// Which source picture each written one is, read back from its stamp.
-	let mut indices = Vec::new();
-	while let Some(picture) = reader.next().unwrap() {
-		indices.push(stamped(picture.data()));
-	}
-	let pictures = indices.len() as u64;
-	assert!(indices.is_sorted_by(|a, b| a < b), "pictures out of order: {indices:?}");
-	// Ending drains what the player still held, so the clip's last picture is written.
-	assert_eq!(indices.last(), Some(&(FRAMES - 1)), "the tail was cut: {indices:?}");
-	// The player presents the newest picture due and skips any it passed, as when the first
-	// two decode before it looks, so a few may be missing, as a screen would miss them.
-	assert!((1..=FRAMES).contains(&pictures), "{pictures} pictures");
-
-	let mut reader = wav::Reader::new(std::fs::File::open(&audio).unwrap()).unwrap();
-	assert_eq!(reader.header().layout, layout);
-	let mut samples = 0u64;
-	let mut loudest = 0i16;
-	while let Some(block) = reader.next(4800).unwrap() {
-		samples += (block.len() / reader.header().frame_len()) as u64;
-		for sample in block.as_chunks::<2>().0 {
-			loudest = loudest.max(i16::from_le_bytes(*sample).saturating_abs());
-		}
-	}
-	// The file runs from the player's start, so it holds the whole tone after its lead-in.
-	assert!(
-		samples >= SAMPLES,
-		"{samples} sample frames, short of the {SAMPLES} sent"
-	);
-	// The tone survived the Opus round trip: silence would be a broken path.
-	assert!(loudest > i16::MAX / 8, "the audio peaks at {loudest}");
-
-	// One frame line per picture, in presentation order, then the manifest.
-	let metrics = std::fs::read_to_string(&metrics).unwrap();
+	let metrics =
+		std::fs::read_to_string(&metrics).unwrap_or_else(|err| panic!("{context}: metrics {metrics:?}: {err}"));
 	let lines: Vec<serde_json::Value> = metrics
 		.lines()
-		.map(|line| serde_json::from_str(line).unwrap())
+		.map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{context}: metrics {line}: {err}")))
 		.collect();
-	let (manifest, frames) = lines.split_last().expect("no metrics");
-	assert_eq!(frames.len() as u64, pictures);
-	let mut last = None;
-	let mut presented = 0;
-	for (index, frame) in frames.iter().enumerate() {
-		assert_eq!(frame["type"], "frame");
-		assert_eq!(frame["index"], index as u64);
-		let pts = frame["pts"].as_u64().unwrap();
-		assert!(last.is_none_or(|last| pts > last), "PTS {pts} after {last:?}");
-		last = Some(pts);
-		let at = frame["at"].as_u64().unwrap();
-		assert!(at >= presented, "presented at {at} after {presented}");
-		presented = at;
-	}
-	assert_eq!(manifest["type"], "manifest", "{manifest}");
-	assert_eq!(manifest["transport"], transport, "{manifest}");
-	assert!(manifest["version"].is_string(), "{manifest}");
+	let (manifest, frames) = lines.split_last().unwrap_or_else(|| panic!("{context}: no metrics"));
+	assert_eq!(manifest["type"], "manifest", "{context}: {manifest}");
+	assert_eq!(manifest["transport"], transport, "{context}: {manifest}");
+	assert!(manifest["version"].is_string(), "{context}: {manifest}");
 	// A relay names itself ahead of the library.
 	assert!(
 		manifest["peer_implementation"]
 			.as_str()
 			.is_some_and(|peer| peer.ends_with(moq_net::IMPLEMENTATION)),
-		"{manifest}"
+		"{context}: {manifest}"
 	);
-	assert!(manifest["clock"].is_u64(), "{manifest}");
-	assert_eq!(manifest["video"]["frames"], pictures, "{manifest}");
-	assert!(
-		manifest["video"]["codec"].as_str().unwrap().starts_with("avc"),
-		"{manifest}"
+	assert!(manifest["clock"].is_u64(), "{context}: {manifest}");
+
+	if video.is_some() {
+		check_video(&y4m, &published, frames, manifest, &format!("{context} video {y4m:?}"));
+	} else {
+		assert!(
+			frames.is_empty() && manifest["video"].is_null(),
+			"{context}: unexpected video: {manifest}"
+		);
+	}
+
+	let context = format!("{context} audio {wav:?}");
+	let playback = Playback::read(&wav, layout, &context);
+	playback.check(SAMPLES, &format!("{context}: {manifest}"));
+	assert_eq!(manifest["audio"]["codec"], "opus", "{context}: {manifest}");
+	assert!(manifest["audio"]["decoder"].is_string(), "{context}: {manifest}");
+	assert_eq!(manifest["audio"]["frames"], playback.frames, "{context}: {manifest}");
+	assert_eq!(
+		manifest["audio"]["sample_rate"],
+		wav::SAMPLE_RATE,
+		"{context}: {manifest}"
 	);
-	assert!(manifest["video"]["decoder"].is_string(), "{manifest}");
-	assert!(manifest["video"]["rendition"].is_string(), "{manifest}");
-	assert_eq!(manifest["audio"]["codec"], "opus", "{manifest}");
-	assert!(manifest["audio"]["decoder"].is_string(), "{manifest}");
-	assert_eq!(manifest["audio"]["frames"], samples, "{manifest}");
-	assert_eq!(manifest["audio"]["sample_rate"], wav::SAMPLE_RATE, "{manifest}");
-	assert_eq!(manifest["audio"]["channels"], layout.channels(), "{manifest}");
+	assert_eq!(
+		manifest["audio"]["channels"],
+		layout.channels(),
+		"{context}: {manifest}"
+	);
 	for count in ["at", "skips", "trimmed", "underruns", "accelerated"] {
-		assert!(manifest["audio"][count].is_u64(), "no {count}: {manifest}");
+		assert!(manifest["audio"][count].is_u64(), "{context}: no {count}: {manifest}");
 	}
 }
 
-/// Start once watched and serve the finished files through the player's time budget.
-fn raw(video: &Path, audio: &Path) -> Vec<std::ffi::OsString> {
-	let linger = format!("{}s", TIMEOUT.as_secs());
-	let mut args: Vec<std::ffi::OsString> = ["--broadcast", "demo", "import", "--linger", &linger, "raw"]
-		.map(Into::into)
-		.into();
-	args.extend(["--software", "--demand", "--video-file"].map(Into::into));
-	args.push(video.into());
-	args.push("--audio-file".into());
-	args.push(audio.into());
-	args
+fn check_video(
+	video: &Path,
+	published: &str,
+	frames: &[serde_json::Value],
+	manifest: &serde_json::Value,
+	context: &str,
+) {
+	// openh264 or kodecs-h264, depending on which software encoder feature is enabled. The log may
+	// be colored, so match the line's words rather than its field syntax.
+	let encoder = published
+		.lines()
+		.find(|line| line.contains("encoding the video file"))
+		.unwrap_or_else(|| panic!("{context}: the video encoder never opened: {published}"));
+	assert!(
+		encoder.contains("\"kodecs-h264\"") || encoder.contains("\"openh264\""),
+		"{context}: not the software encoder: {encoder}"
+	);
+
+	// Every picture is one the publisher sent, at its size.
+	let mut reader = y4m::Reader::new(std::io::BufReader::new(
+		std::fs::File::open(video).unwrap_or_else(|err| panic!("{context}: video {video:?}: {err}")),
+	))
+	.unwrap_or_else(|err| panic!("{context}: video {video:?}: {err}"));
+	assert_eq!(reader.header().size, moq_video::Size::new(WIDTH, HEIGHT), "{context}");
+	assert_eq!(
+		reader.header().framerate,
+		moq_video::FrameRate::new(FPS, 1).unwrap(),
+		"{context}"
+	);
+	// Which source picture each written one is, read back from its stamp.
+	let mut indices = Vec::new();
+	while let Some(picture) = reader
+		.next()
+		.unwrap_or_else(|err| panic!("{context}: video {video:?}: {err}"))
+	{
+		indices.push(stamped(picture.data()));
+	}
+	let pictures = indices.len() as u64;
+	assert!(
+		indices.is_sorted_by(|a, b| a < b),
+		"{context}: pictures out of order: {indices:?}"
+	);
+	// Ending drains what the player still held, so the clip's last picture is written.
+	assert_eq!(
+		indices.last(),
+		Some(&(FRAMES - 1)),
+		"{context}: the tail was cut: {indices:?}"
+	);
+	// The player presents the newest picture due and skips any it passed, as when the first
+	// two decode before it looks, so a few may be missing, as a screen would miss them.
+	assert!((1..=FRAMES).contains(&pictures), "{context}: {pictures} pictures");
+
+	assert_eq!(frames.len() as u64, pictures, "{context}");
+	let mut last = None;
+	let mut presented = 0;
+	for (index, frame) in frames.iter().enumerate() {
+		assert_eq!(frame["type"], "frame", "{context}");
+		assert_eq!(frame["index"], index as u64, "{context}");
+		let pts = frame["pts"]
+			.as_u64()
+			.unwrap_or_else(|| panic!("{context}: missing pts: {frame}"));
+		assert!(
+			last.is_none_or(|last| pts > last),
+			"{context}: PTS {pts} after {last:?}"
+		);
+		last = Some(pts);
+		let at = frame["at"]
+			.as_u64()
+			.unwrap_or_else(|| panic!("{context}: missing at: {frame}"));
+		assert!(at >= presented, "{context}: presented at {at} after {presented}");
+		presented = at;
+	}
+	assert_eq!(manifest["video"]["frames"], pictures, "{context}: {manifest}");
+	assert!(
+		manifest["video"]["codec"]
+			.as_str()
+			.is_some_and(|codec| codec.starts_with("avc")),
+		"{context}: {manifest}"
+	);
+	assert!(manifest["video"]["decoder"].is_string(), "{context}: {manifest}");
+	assert!(manifest["video"]["rendition"].is_string(), "{context}: {manifest}");
 }
 
-/// Give each path its own demand-driven import so one player cannot start
-/// the files before the other has joined.
-#[tokio::test]
-async fn files_play_back_directly_and_through_a_relay() {
-	let directory = tempfile::tempdir().unwrap();
-	let (video, audio) = inputs(directory.path());
-	let socket = directory.path().join("moq.sock");
-
-	let mut publish = moq("info");
-	publish
-		.args(["--listen-unix-bind", socket.to_str().unwrap(), "--auth-public", ""])
-		.args(raw(&video, &audio));
-	let mut publisher = publish.spawn().unwrap();
-	// Wait for the listener before the player dials it.
+/// Wait for the Unix listener before the player dials it, keeping all of stderr.
+async fn listening(publisher: &mut tokio::process::Child, context: &str) -> tokio::task::JoinHandle<String> {
 	let mut lines = BufReader::new(publisher.stderr.take().unwrap());
 	let mut log = String::new();
 	kio::clock::timeout(TIMEOUT, async {
@@ -285,7 +323,7 @@ async fn files_play_back_directly_and_through_a_relay() {
 			assert_ne!(
 				lines.read_line(&mut line).await.unwrap(),
 				0,
-				"moq stopped before listening: {log}"
+				"{context}: moq stopped before listening: {log}"
 			);
 			log.push_str(&line);
 			if line.contains("listening (unix)") {
@@ -294,32 +332,22 @@ async fn files_play_back_directly_and_through_a_relay() {
 		}
 	})
 	.await
-	.expect("listener never bound");
-	let published = tokio::spawn(async move {
+	.unwrap_or_else(|_| panic!("{context}: listener never bound"));
+	tokio::spawn(async move {
 		lines.read_to_string(&mut log).await.unwrap();
 		log
-	});
-	let direct = [format!("--connect=unix://{}", socket.display())];
-	let local = round_trip(
-		directory.path(),
-		publisher,
-		published,
-		&direct,
-		"unix",
-		moq_audio::Layout::Mono,
-	);
+	})
+}
 
-	let connection = super::Relay::start(moq_relay::test_config()).await.connect();
-	let relayed = tempfile::tempdir().unwrap();
-	let mut publisher = moq("info").args(&connection).args(raw(&video, &audio)).spawn().unwrap();
-	let published = stderr(&mut publisher);
-	let remote = round_trip(
-		relayed.path(),
-		publisher,
-		published,
-		&connection,
-		"webtransport",
-		moq_audio::Layout::Stereo,
+#[tokio::test]
+async fn files_play_back_directly_and_through_a_relay() {
+	let directory = tempfile::tempdir().unwrap();
+	let (video, audio) = inputs(directory.path());
+	let relay = super::Relay::start(moq_relay::test_config()).await;
+	tokio::join!(
+		round_trip(None, Some(&video), &audio),
+		round_trip(None, None, &audio),
+		round_trip(Some(&relay), Some(&video), &audio),
+		round_trip(Some(&relay), None, &audio),
 	);
-	tokio::join!(local, remote);
 }
