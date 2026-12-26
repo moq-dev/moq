@@ -43,7 +43,3 @@ Public API: none. Wire: draft relay-caching rule update only (no wire message fo
 ## Closes
 
 - [#14201](https://github.com/moq-dev/moq/issues/14201)
-
-## Related
-
-- [Name given-up groups accurately once with the right cause](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) - shares `rs/moq-net/src/lite/publisher/run.rs`

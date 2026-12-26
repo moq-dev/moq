@@ -269,6 +269,9 @@ pub(super) enum GroupState {
 	},
 	/// Finished, or failed in a way the control stream names in a drop.
 	Done,
+	/// Lite-07: failed as [`Self::Done`], but after its GROUP_END went out, which a reset may lose
+	/// with the header.
+	Cut,
 	/// Lite-07: failed, but the stream still accounts for its group (see `accounts`), so no
 	/// drop names it.
 	Accounted,
@@ -1004,7 +1007,7 @@ impl GroupServe {
 						tracing::debug!(key = self.key, "finished group");
 					}));
 				}
-				GroupState::Done | GroupState::Accounted => return Poll::Ready(Ok(())),
+				GroupState::Done | GroupState::Cut | GroupState::Accounted => return Poll::Ready(Ok(())),
 			}
 		}
 	}
@@ -1043,9 +1046,10 @@ impl GroupServe {
 	/// Leave the machine failed, `Accounted` when the stream on `writer`, failing now, still
 	/// accounts for its group.
 	fn settle_reset(&mut self, writer: &mut Writer<crate::transport::boxed::SendStream, Version>, ended: Option<u64>) {
-		self.state = match accounts(self.ctx.version, writer) {
-			true => GroupState::Accounted,
-			false => GroupState::Done,
+		self.state = match (accounts(self.ctx.version, writer), ended) {
+			(true, _) => GroupState::Accounted,
+			(false, Some(_)) => GroupState::Cut,
+			(false, None) => GroupState::Done,
 		};
 		// The header arrives, but the reset may cut the GROUP_END after it, so the starts it
 		// told are named again. A drop of a group whose header never arrived names its span.
@@ -1075,7 +1079,7 @@ impl GroupServe {
 			return;
 		}
 		let span = span(self.key, self.group.end());
-		let failed = match self.group.expired_under() {
+		let cause = match self.group.expired_under() {
 			Some(budget) => GroupDrop::Verdict(Hole::stale(budget)),
 			None if failed == Hole::superseded() && self.ctx.version.has_skip() => {
 				let narrowest = self.ctx.steer.read().narrowest;
@@ -1086,6 +1090,7 @@ impl GroupServe {
 			}
 			None => GroupDrop::Verdict(failed),
 		};
-		self.ctx.outcomes.dropped.lock().unwrap().push((span, failed));
+		let ended = matches!(self.state, GroupState::Cut);
+		(self.ctx.outcomes.dropped.lock().unwrap()).push(Dropped { span, ended, cause });
 	}
 }
