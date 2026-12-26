@@ -35,13 +35,15 @@ done
 printf '%s %s\n' "${0##*/}" "${words[*]}" >>"$LISTED"
 """
 
-# The pinned quest: records its arguments, and for `quest test` runs each task
+# Keep `quest changed` real. Record other calls, and for `quest test` run each task
 # --only names with the `run` script quest.toml gives it, as quest would on a
 # cache miss, so a test sees the recipes behind each task. QUEST_FAIL names
 # tasks that fail with status 3 instead.
 QUEST = """#!{python}
 import os, subprocess, sys, tomllib
 args = sys.argv[1:]
+if args[:1] == ["changed"]:
+    os.execv({quest!r}, sys.argv)
 with open(os.environ["CALLS"], "a") as calls:
     calls.write("pinned quest " + " ".join(args) + "\\n")
 if args[:1] == ["test"]:
@@ -64,7 +66,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
         (self.repo / "sh/api-diff").mkdir()
@@ -88,6 +90,7 @@ class QueryTests(unittest.TestCase):
         for command in (
             "bash",
             "git",
+            "quest",
             "jq",
             "sort",
             "mktemp",
@@ -164,7 +167,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("missing", result.stderr)
         self.assertNotIn("skipping", result.stderr)
 
-    def test_host_toolchains_run_modules_without_quest(self):
+    def test_host_toolchains_run_modules_without_quest_test(self):
         # quest test needs the dev shell's quest and Nix; a host toolchain runs each module's own command.
         self.change("js/net/src/index.ts")
         self.change("go/example.go")
@@ -221,11 +224,19 @@ class QueryTests(unittest.TestCase):
         self.expect(True, base="origin/main", rust=True)
         self.expect(True, base="origin/release")
 
+    def test_query_without_base_uses_land_base(self):
+        self.env.update(QUEST_LAND_BASE="origin/main", GITHUB_BASE_REF="missing")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "--query"], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["needed=true", "rust=true"])
+
     def test_invalid_base_fails_instead_of_reporting_no_work(self):
         result = self.run_query(base="missing")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("needed=", result.stdout)
-        self.assertIn("cannot resolve merge-base", result.stderr)
+        self.assertIn("cannot find the merge base of missing and HEAD", result.stderr)
 
     def test_execution_still_requires_dev_shell(self):
         result = subprocess.run(
@@ -287,7 +298,7 @@ class QueryTests(unittest.TestCase):
         nix.write_text('#!/usr/bin/env bash\nprintf "nix %s\\n" "$*" >>"$CALLS"\n')
         nix.chmod(0o755)
         quest = self.bin / "quest"
-        quest.write_text(QUEST.format(python=sys.executable))
+        quest.write_text(QUEST.format(python=sys.executable, quest=real_tool("quest")))
         quest.chmod(0o755)
         self.env.update(IN_MOQ_DEV_SHELL="1", CALLS=str(self.root / "calls"))
         (self.root / "calls").unlink(missing_ok=True)

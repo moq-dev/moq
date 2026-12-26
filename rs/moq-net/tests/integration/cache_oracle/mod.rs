@@ -63,18 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 5] = [
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14198",
-		cases: &[
-			("bounded_beside_waiting_feed", &[Rule::Lost, Rule::Ended]),
-			("fetch_beside_a_waiting_fetch", &[Rule::Cached]),
-			("lookup_beside_a_live_join", &[Rule::Woken]),
-			("miss_under_pending_start", &[Rule::Lost]),
-			("unplaced_time_feeds_from_itself", &[Rule::Lost, Rule::Ended]),
-			("withheld_time", &[Rule::Lost, Rule::Ended]),
-		],
-	},
+const KNOWN: &[Known] = &[
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14200",
 		cases: &[
@@ -97,10 +86,6 @@ const KNOWN: [Known; 5] = [
 			("time_answered_by_nothing", &[Rule::Ended]),
 			("time_in_retracted_group", &[Rule::Owed]),
 		],
-	},
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14202",
-		cases: &[("verdict_outside_what_was_given_up", &[Rule::Agreed])],
 	},
 	Known {
 		// The successor arrived on an earlier copy, then again as the live reader joined.
@@ -240,7 +225,7 @@ fn a_racing_cache_stays_lawful() {
 fn found_bugs_stay_fixed() {
 	let replay = replay();
 	let mut known = BTreeMap::new();
-	for Known { issue, cases } in &KNOWN {
+	for Known { issue, cases } in KNOWN {
 		known.extend(cases.iter().map(|(case, rules)| (*case, (*issue, *rules))));
 	}
 	let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");

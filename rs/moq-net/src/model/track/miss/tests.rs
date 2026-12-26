@@ -562,6 +562,80 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 	assert!(!misses.refused.contains(&2), "its arrival lifted the refusal");
 }
 
+/// An eviction remains retryable while another subscription's start is pending. The feed may
+/// never report that group again, so the pending-start filter must leave it in the ask.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
+	let broadcast = crate::broadcast::Info::default().produce();
+	let mut track = broadcast
+		.create_track("pending-evicted", crate::track::Info::default())
+		.unwrap();
+	let budget = Duration::from_secs(5);
+	let _reader = track.subscribe(Subscription::default().with_max(budget));
+	for key in [4, 1, 0] {
+		track
+			.create_empty(crate::group::Info { start: key })
+			.unwrap()
+			.finish()
+			.unwrap();
+	}
+	track.request_start(None).unwrap();
+	track
+		.create_empty(crate::group::Info { start: 2 })
+		.unwrap()
+		.finish()
+		.unwrap();
+
+	let state = track.state.read();
+	let drift = Drift {
+		asked: Budget::uniform(budget),
+		budget: Budget::uniform(budget),
+		naming: None,
+		bound: None,
+		edge: state.drift_edge(&Servable::ALL),
+		judged: None,
+	};
+	let mut misses = Misses::default();
+	let mut given_up = Vec::new();
+	let noop = kio::Waiter::noop();
+	misses.judge(
+		&state,
+		(0, 0, None),
+		None,
+		None,
+		Some(Bound { end: 3, fetch: true }),
+		|span| [span].into_iter().collect(),
+		&Delivered::default(),
+		&RangeSet::new(),
+		&drift,
+		&mut given_up,
+		&noop,
+	);
+	drop(state);
+	track.set_fed(crate::track::Fed::Groups(std::iter::once(0..3).collect()));
+	track.modify().unwrap().evict_for_debt(2);
+	let state = track.state.read();
+	let asks = misses.judge(
+		&state,
+		(0, 0, None),
+		None,
+		None,
+		Some(Bound { end: 3, fetch: true }),
+		|span| [span].into_iter().collect(),
+		&Delivered::default(),
+		&RangeSet::new(),
+		&drift,
+		&mut given_up,
+		&noop,
+	);
+	assert!(
+		asks.contains(&2),
+		"the evicted group remains retryable during a pending start"
+	);
+	assert!(!asks.contains(&1), "a group covered by the pending feed is not asked");
+}
+
 /// A peer repeating a drop of the same run costs one entry, not one per message, and a
 /// wider repeat records what it adds.
 #[test]

@@ -14,7 +14,7 @@ Non-goals: replacing hand-written `rs/kio` or `rs/kixel-net` with Rattle codegen
   - `rattle/kixel_net` (`deps = ["kio", "paths"]`; ports `rs/kixel-net/src/{auth,identity,node,rate}.rs` and `rs/kixel-net/src/path/{mod,prefix}.rs`).
   - Do not duplicate `rattle/record`; standalone `snek` provides `record` as a built-in toolchain crate so `moq` needs no reverse dependency on `rattle2`.
 - **Re-check drift before moving:**
-  - At `5f37ac6f4f`, `rs/kio/src/clock/*`, `rs/kixel-net/src/{auth,identity,node,rate}.rs`, `rs/kixel-net/src/path/*`, and `rs/moq-auth/src/path/strip.rs` had zero commits since `rattle2`'s pins (`e54eebe875` / `e0c7a57fbd`). Re-run `git log` on those files against `rattle2`'s pins when starting this quest and reconcile any intervening `0.23` changes in `.rt` sources and proofs.
+  - At `5f37ac6f4f`, `rs/kio/src/clock/*`, `rs/kixel-net/src/{auth,identity,node,rate}.rs`, `rs/kixel-net/src/path/*`, and `rs/moq-auth/src/path/strip.rs` had zero commits since `rattle2`'s pins (`e54eebe875` / `e0c7a57fbd`). Re-run `git log` on those files against `rattle2`'s pins when starting this quest and reconcile any intervening changes in `.rt` sources and proofs.
 - **Copy sources and clean up `rattle2`-only metadata:**
   - Move `src/`, `specs/`, `proofs/`, `snek.toml`, and `mir/{program.sha256,interface.txt,sources.sha256}` (plus `paths/cases.json` if referenced by tests) into `rattle/{kio,paths,kixel_net}/`.
   - Replace `[oracle.files."moq.*"]` external-checkout pins with an in-tree drift check (repointing source-hash pins to the local `rs/kio/src/clock/*`, `rs/kixel-net/src/{auth,identity,node,rate}.rs`, `rs/kixel-net/src/path/*`, and `rs/moq-auth/src/path/strip.rs` files) and include those `rs/` paths in `sh/dispatch.sh`'s `rattle` scope so edits to hand-written `rs/kio` or `rs/kixel-net` cannot silently drift from `rattle/`. Never commit `.mir.zst` blobs into Git; keep committed metadata text-only under `mir/`.
@@ -28,7 +28,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.23/moq-auth-rattle/toolchain-and-ci.md) - provides root `snek.toml`, `snek` in `flake.nix`, and `sh/dispatch.sh` `rattle` verification
+- [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.22.x/moq-auth-rattle/toolchain-and-ci.md) - provides root `snek.toml`, `snek` in `flake.nix`, and `sh/dispatch.sh` `rattle` verification
 
 ## Related
 

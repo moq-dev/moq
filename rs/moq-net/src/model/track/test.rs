@@ -31277,6 +31277,20 @@ fn an_unfed_copy_serves_a_bounded_read_from_its_cache() {
 	assert_eq!(read_now(&mut open, false), None, "the cache is not the live edge");
 }
 
+/// A bounded read can serve groups held before a placed join's answer reaches the cache, while
+/// missing groups remain the feed's to deliver or the fill's to answer.
+#[test]
+fn a_placed_unanswered_join_does_not_hide_held_bounded_groups() {
+	let mut producer = idle_copy();
+	producer
+		.set_live(Some(Position::group(8)), Some(false), Some(4))
+		.unwrap();
+	producer.set_fed(Fed::Groups(std::iter::once(0..u64::MAX).collect()));
+	let mut bounded = producer.subscribe(replay().ordered(Order::Ascending).with_range(0..2));
+	assert_eq!(read_now(&mut bounded, false), Some(Some(0)));
+	assert_eq!(read_now(&mut bounded, false), Some(Some(1)));
+}
+
 /// A long bounded read that writes a group off as stale between each it hands out
 /// remembers a write-off only while its group is cached, since only then can a wider
 /// budget offer it again, and still ends.

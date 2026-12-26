@@ -375,6 +375,26 @@ fn an_ended_copy_still_owes_its_unfinished_group() {
 	);
 }
 
+/// A copy whose publisher answered a history range before the live join asked ahead of it owes
+/// the groups that join may start at, so a route stalled there lags once another reports one.
+/// Neither the resolved start nor what the history range feeds says so.
+#[test]
+fn an_unplaced_join_beside_answered_history_owes_the_live_edge() {
+	let mut fixture = Fixture::new(4);
+	let history = || track::Fed::Groups(std::iter::once(0..3).collect());
+	fixture.copy.track.start_at(0).unwrap();
+	fixture.copy.track.set_fed(history());
+	fixture.alternate.write(100);
+	assert_eq!(fixture.at(0), Poll::Pending);
+	assert_eq!(fixture.at(2_000), Poll::Pending, "no live range owes group 100");
+
+	(fixture.copy.track).set_fed_beside(history(), std::iter::once(0..u64::MAX).collect());
+	fixture.alternate.write(101);
+	assert_eq!(fixture.at(3_000), Poll::Pending);
+	assert_eq!(fixture.at(4_999), Poll::Pending);
+	assert_eq!(fixture.at(5_000), Poll::Ready(Verdict::Lagged));
+}
+
 /// Silence on both routes is never a lag: it reports quiet after the patience from its feed's
 /// acceptance, then after twice that.
 #[test]
