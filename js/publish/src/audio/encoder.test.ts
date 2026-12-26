@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import * as Browser from "@moq/browser";
 import { Duration, type Installed, Instant, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeAudioData, FakeAudioDecoder, FakeAudioEncoder, samplesOf, stubGlobals } from "@moq/common/media.test";
@@ -203,6 +204,7 @@ function fakeCapture(feed: Feed) {
 			frames: new Signal({ subscribe: () => feed.stream }),
 		},
 		blocked: new Signal(undefined),
+		failure: new Signal(undefined),
 		placed: () => yieldNow(),
 	};
 }
@@ -1660,6 +1662,7 @@ test("settles when the codec settings can't resolve", async () => {
 		await settle();
 		expect(encoder.out.catalog.peek()).toBeUndefined();
 		expect(encoder.settled.peek()).toBe(true);
+		expect(encoder.out.error.peek()?.message).toContain("15");
 		expect(error).toHaveBeenCalled();
 
 		// A valid duration resolves, and the config keeps it settled.
@@ -1669,8 +1672,35 @@ test("settles when the codec settings can't resolve", async () => {
 		await settle();
 		expect(encoder.out.catalog.peek()).toBeDefined();
 		expect(encoder.settled.peek()).toBe(true);
+		expect(encoder.out.error.peek()).toBeUndefined();
 	} finally {
 		encoder.close();
+		error.mockRestore();
+	}
+});
+
+// A polyfill whose files 404 left the encoder failed without saying why.
+test("reports a codec fallback that failed to load, until new settings load it", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const failure = new Error("failed to load the libav audio fallback");
+	const polyfill = spyOn(Browser.Libav, "polyfill").mockRejectedValueOnce(failure);
+	const encoder = new Encoder("audio", { capture: fakeCapture(new Feed()) as never });
+	try {
+		await settle();
+		expect(encoder.out.error.peek()).toBe(failure);
+		expect(encoder.failed.peek()).toBe(true);
+		expect(encoder.out.catalog.peek()).toBeUndefined();
+
+		const ready = encoder.out.catalog.changed();
+		encoder.config.set({ codec: { mime: "opus", bitrate: 64_000 } });
+		await ready;
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+	} finally {
+		encoder.close();
+		polyfill.mockRestore();
 		error.mockRestore();
 	}
 });
@@ -1744,6 +1774,7 @@ test("settles while the capture waits on a gesture", async () => {
 		in: { source: new Signal(undefined) },
 		out: { root: new Signal(undefined), format: new Signal(undefined), frames: new Signal(undefined) },
 		blocked: new Signal<"gesture" | undefined>("gesture"),
+		failure: new Signal(undefined),
 	};
 	const encoder = new Encoder("audio", { capture: capture as never });
 

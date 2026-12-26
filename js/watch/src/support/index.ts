@@ -116,9 +116,9 @@ export async function isSupported(): Promise<Full> {
 		webtransport: Connection.isWebTransportSupported() ? "full" : "partial",
 		audio: {
 			decoding: {
-				// The libav fallback decodes AAC only where it installs, which is wherever AudioDecoder is missing.
+				// The libav fallback decodes only where it installs, which is wherever AudioDecoder is missing.
 				aac: (await audioDecoderSupported("aac")) ? "full" : globalThis.AudioDecoder ? "none" : "partial",
-				opus: (await audioDecoderSupported("opus")) ? "full" : "partial",
+				opus: (await audioDecoderSupported("opus")) ? "full" : globalThis.AudioDecoder ? "none" : "partial",
 			},
 			render: typeof AudioContext !== "undefined" && typeof AudioWorkletNode !== "undefined",
 		},

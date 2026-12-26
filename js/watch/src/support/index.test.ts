@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { stubGlobals } from "@moq/common/test";
 import { isSupported } from "./index.ts";
 
 test("playback probes the rendering path and trusts Firefox hardware probes from 143", async () => {
@@ -38,4 +39,21 @@ test("playback probes the rendering path and trusts Firefox hardware probes from
 			}
 		}
 	}
+});
+
+class NoOpus {
+	static async isConfigSupported(config: AudioDecoderConfig) {
+		return { supported: false, config };
+	}
+}
+
+// The libav fallback leaves a native decoder in place, so it can't add the codecs that one lacks.
+test.each([
+	["both native codecs", { AudioDecoder: NoOpus, AudioEncoder: class {} }, "none"],
+	["a native decoder alone", { AudioDecoder: NoOpus, AudioEncoder: undefined }, "none"],
+	["a native encoder alone", { AudioDecoder: undefined, AudioEncoder: class {} }, "partial"],
+	["neither native codec", { AudioDecoder: undefined, AudioEncoder: undefined }, "partial"],
+] as const)("Opus decoding without native support: %s", async (_name, codecs, level) => {
+	using _globals = stubGlobals({ ...codecs, VideoDecoder: undefined, HTMLCanvasElement: undefined });
+	expect((await isSupported()).audio.decoding.opus).toBe(level);
 });

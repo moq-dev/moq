@@ -1,9 +1,10 @@
 import * as Browser from "@moq/browser";
 import { Duration, now, sleep, wall, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
-import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { Distributor, type Fanout } from "@moq/video";
 import { hosted } from "../assets.ts";
+import { asError } from "../error.ts";
 import * as MediaClock from "../media-clock.ts";
 import { follow } from "../media-timeline.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
@@ -167,9 +168,15 @@ export class Capture {
 	// Whether the track's context is suspended until the page's first click or keypress.
 	readonly #waiting = new Signal(false);
 
-	// How many graph-building runs threw for their current inputs, so no format is coming until one
-	// reruns.
-	readonly #failures = new Signal(0);
+	// The graph-building runs that threw for their current inputs, oldest first, so no format is coming
+	// from them until one reruns.
+	readonly #failures = new Signal<{ error: Error }[]>([]);
+
+	/**
+	 * @internal Why a graph failed to build for its current inputs. The graph before it may still be
+	 * capturing: see `out.format`.
+	 */
+	readonly failure: Getter<Error | undefined> = new Derived([this.#failures], (failures) => failures[0]?.error);
 
 	/**
 	 * @internal Why a track's format can't arrive until something outside the capture changes: the page's
@@ -191,7 +198,7 @@ export class Capture {
 		this.channelCount = Signal.from<number | undefined>(props?.channelCount);
 		this.blocked = this.#signals.computed((effect) => {
 			// A gesture can't fix a broken graph.
-			if (effect.get(this.#failures) > 0) return "failed";
+			if (effect.get(this.failure)) return "failed";
 			return effect.get(this.#waiting) ? "gesture" : undefined;
 		});
 
@@ -205,15 +212,16 @@ export class Capture {
 			try {
 				fn(effect);
 			} catch (err) {
-				this.#fail(effect);
+				this.#fail(effect, err);
 				throw err;
 			}
 		};
 	}
 
-	#fail(effect: Effect): void {
-		this.#failures.update((n) => n + 1);
-		effect.cleanup(() => this.#failures.update((n) => n - 1));
+	#fail(effect: Effect, cause: unknown): void {
+		const failure = { error: asError(cause) };
+		this.#failures.update((failures) => [...failures, failure]);
+		effect.cleanup(() => this.#failures.update((failures) => failures.filter((other) => other !== failure)));
 	}
 
 	#run(effect: Effect): void {
@@ -514,7 +522,7 @@ export class Capture {
 				if (ok && !abort.aborted) loaded.set(true);
 			} catch (err) {
 				if (abort.aborted) return;
-				this.#fail(effect);
+				this.#fail(effect, err);
 				throw err;
 			}
 		});

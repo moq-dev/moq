@@ -203,9 +203,14 @@ el.mode = "live"; // back to the live edge
 
 `seek` takes a wall-clock `Clock.Wall`, placed by the catalog's `sync.clock`, or a media time as a `Clock.Duration` on the timeline `el.sync.now()` reports. The clock also aligns an archive whose timeline differs from the live one; without a clock on both, they are taken to share one. `el.out.broadcast` is the broadcast being played.
 
-## Strict CSP
+## Hosted assets
 
-Audio worklets load via `blob:` URLs by default. If your Content Security Policy disallows `blob:`, copy `node_modules/@moq/watch/assets/*` to a static folder on your origin (re-copy on upgrades) and configure the base URL before playback:
+Host the package's assets on your origin when either applies:
+
+- **Bundled apps** (Vite, Next.js, webpack, esbuild, Bun) that support browsers without native `AudioDecoder`. Bundlers leave the libav fallback's worker and WebAssembly files behind, so its audio fails to load.
+- **Strict CSP** that disallows `blob:`, which audio worklets load from by default.
+
+Copy `node_modules/@moq/watch/assets/*` to a static folder (re-copy on upgrades) and configure the base URL before playback:
 
 ```ts
 import * as Watch from "@moq/watch";
@@ -213,4 +218,4 @@ import * as Watch from "@moq/watch";
 Watch.assets("/moq/");
 ```
 
-If browsers without native `AudioDecoder` use the libav WebAssembly fallback, also allow `'wasm-unsafe-eval'` in `script-src`.
+For the libav fallback under a strict CSP, also allow `'wasm-unsafe-eval'` in `script-src`.

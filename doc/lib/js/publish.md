@@ -159,9 +159,14 @@ cues.run((effect) => {
 });
 ```
 
-## Strict CSP
+## Hosted assets
 
-If your CSP disallows `blob:` in `script-src`/`worker-src`, copy `node_modules/@moq/publish/assets/*` to a static folder on your origin (re-copy on upgrades) and set the base URL before starting capture:
+Host the package's assets on your origin when either applies:
+
+- **Bundled apps** (Vite, Next.js, webpack, esbuild, Bun) that support browsers without native `AudioEncoder` or `AudioDecoder`. Bundlers leave the libav fallback's worker and WebAssembly files behind, so its audio fails to load.
+- **Strict CSP** that disallows `blob:` in `script-src`/`worker-src`, which worklets and workers load from by default.
+
+Copy `node_modules/@moq/publish/assets/*` to a static folder (re-copy on upgrades) and set the base URL before starting capture:
 
 ```ts
 import * as Publish from "@moq/publish";
@@ -169,4 +174,4 @@ import * as Publish from "@moq/publish";
 Publish.assets("/moq/");
 ```
 
-If browsers without native `AudioEncoder` use the libav WebAssembly fallback, also allow `'wasm-unsafe-eval'` in `script-src`.
+For the libav fallback under a strict CSP, also allow `'wasm-unsafe-eval'` in `script-src`.

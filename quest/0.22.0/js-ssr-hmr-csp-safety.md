@@ -4,7 +4,7 @@
 
 Make `@moq/browser`, `@moq/watch`, and `@moq/publish` safe to import under SSR and Web Workers, safe to re-evaluate under Vite HMR and Next.js Fast Refresh, and compliant with strict `style-src 'self'` Content Security Policies across `<moq-watch-ui>`, `<moq-publish-ui>`, and `<moq-watch>` captions.
 
-Non-goals: adding new public APIs or changing wire behavior; modifying `js/publish/src/source/*` or `js/browser/src/libav.ts` (owned by [js-publish-capture-and-libav-errors](/quest/0.22.0/js-publish-capture-and-libav-errors.md)); or refactoring `@moq/watch` subpaths (owned by [watch-lazy-subpaths](/quest/0.22.x/watch-lazy-subpaths.md)).
+Non-goals: adding new public APIs or changing wire behavior; modifying `js/publish/src/source/*` or `js/browser/src/libav.ts` (owned by js-publish-capture-and-libav-errors); or refactoring `@moq/watch` subpaths (owned by [watch-lazy-subpaths](/quest/0.22.x/watch-lazy-subpaths.md)).
 
 ## Plan
 
@@ -48,5 +48,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Guard insecure-context capture, surface @moq/publish audio errors, and clarify @moq/libav asset failures](/quest/0.22.0/js-publish-capture-and-libav-errors.md) - companion browser consumer-DX fixes
 - [Expose MoqPublish.cameraError, ship framework JSX types, and document bundler asset setup](/quest/0.22.x/js-publish-camera-error-and-framework-dx.md) - framework integration guide and JSX types
