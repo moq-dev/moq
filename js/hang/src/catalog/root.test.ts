@@ -20,6 +20,9 @@ import { track } from "./track.ts";
 // (`json`/`binary`). Applications add their own root sections (e.g. `scte35`) without modifying
 // hang, relying on the loose schema to pass them through.
 
+// The limits every hang and MSF catalog implementation shares.
+const LIMITS = await Bun.file(new URL("../../../../rs/hang/fixtures/catalog-limits.json", import.meta.url)).json();
+
 test("base catalog preserves unknown sections", () => {
 	const extended = { video: { renditions: {} }, scte35: { spliceId: 42 } };
 	const parsed = RootSchema.parse(extended);
@@ -474,4 +477,47 @@ test("a publisher cannot add a conflicting MPEG-TS track after parsing", () => {
 	const root = RootSchema.parse({ video: { renditions: { ts: avc } } });
 	root.mpegts = { passthrough: { track: "ts", randomAccess: false } };
 	expect(() => encode(root)).toThrow();
+});
+
+test("a catalog holds 256 renditions across its media sections", () => {
+	const container = { kind: "loc" };
+	const entries = [
+		["video", { codec: "vp8", container }],
+		["audio", { codec: "opus", sampleRate: 48000, numberOfChannels: 2, container }],
+		["text", { format: "vtt", role: "caption", container }],
+		["thumbnail", { mime: "image/jpeg", width: 320, height: 180 }],
+	] as const;
+	const catalog = (count: number) => {
+		const root: Record<string, { renditions: Record<string, unknown> }> = {};
+		for (let i = 0; i < count; i++) {
+			const [section, entry] = entries[i % entries.length];
+			root[section] ??= { renditions: {} };
+			root[section].renditions[`r${i}`] = entry;
+		}
+		// Includes have a count of their own.
+		const include = Object.fromEntries(
+			Array.from({ length: LIMITS.includes }, (_, i) => [`i${i}`, { broadcast: `./${i}` }]),
+		);
+		return RootSchema.parse({ ...root, include });
+	};
+	encode(checkRenditions(catalog(LIMITS.renditions)));
+	expect(() => checkRenditions(catalog(LIMITS.renditions + 1))).toThrow("more than 256 renditions");
+	expect(() => encode(catalog(LIMITS.renditions + 1))).toThrow("more than 256 renditions");
+});
+
+test("a catalog holds 256 includes", () => {
+	const catalog = (count: number) =>
+		RootSchema.parse({
+			include: Object.fromEntries(Array.from({ length: count }, (_, i) => [`i${i}`, { broadcast: `./${i}` }])),
+		});
+	encode(checkRenditions(catalog(LIMITS.includes)));
+	expect(() => checkRenditions(catalog(LIMITS.includes + 1))).toThrow("more than 256 includes");
+	expect(() => encode(catalog(LIMITS.includes + 1))).toThrow("more than 256 includes");
+});
+
+test("encode refuses a catalog over 1 MiB of UTF-8", () => {
+	// Two bytes a character, so UTF-16 units would pass twice the limit.
+	const sized = (bytes: number) => ({ p: `${"\u00e9".repeat((bytes - 8) / 2)}` }) as Root;
+	expect(new TextEncoder().encode(JSON.stringify(encode(sized(LIMITS.bytes)))).byteLength).toBe(LIMITS.bytes);
+	expect(() => encode(sized(LIMITS.bytes + 2))).toThrow("exceeds 1048576 bytes");
 });

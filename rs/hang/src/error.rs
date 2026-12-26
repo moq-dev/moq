@@ -17,6 +17,21 @@ pub enum Error {
 	#[error("catalog rendition ID is both video and audio: {0}")]
 	DuplicateRendition(String),
 
+	/// A catalog's JSON is over this many bytes, the most any reader accepts.
+	#[error("catalog JSON exceeds {0} bytes")]
+	TooLarge(usize),
+
+	/// A catalog lists more than this many renditions, the most any reader accepts.
+	///
+	/// Counted across video, audio, text, and thumbnails. Includes are counted
+	/// [separately](Self::TooManyIncludes), since each names a catalog of its own.
+	#[error("catalog lists more than {0} renditions")]
+	TooManyRenditions(usize),
+
+	/// A catalog lists more than this many includes, the most any reader accepts.
+	#[error("catalog lists more than {0} includes")]
+	TooManyIncludes(usize),
+
 	/// A catalog needs a newer moq-hang draft than this reader implements.
 	#[error("unsupported catalog version {0}: upgrade to read it")]
 	UnsupportedVersion(u64),

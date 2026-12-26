@@ -28,13 +28,11 @@ pub fn msf(data: &[u8]) -> bool {
 	let Ok(catalog) = Catalog::<()>::from_str(text) else {
 		return false;
 	};
-	let json = catalog
-		.to_json()
-		.unwrap_or_else(|err| panic!("{catalog:?} does not serialize: {err}"));
-	// Upgrading draft-00 can grow a catalog past the wire limit. Only the input is peer data.
+	// Upgrading draft-00 can grow a catalog past the wire limit, which `to_json` refuses.
+	let json = serde_json::to_string(&catalog).unwrap_or_else(|err| panic!("{catalog:?} does not serialize: {err}"));
 	let again: Catalog<()> = serde_json::from_str(&json).expect("the serialized catalog parses");
 	assert_eq!(again, catalog, "{json}");
-	assert_eq!(again.to_json().expect("it serialized once"), json);
+	assert_eq!(serde_json::to_string(&again).expect("it serialized once"), json);
 	true
 }
 
@@ -89,7 +87,7 @@ mod tests {
 	fn upgrading_at_the_wire_limit_can_grow_the_catalog() {
 		let prefix = r#"{"version":1,"tracks":[{"name":"v","packaging":"loc","label":""#;
 		let suffix = r#""}]}"#;
-		let label = "x".repeat(crate::MAX_CATALOG_BYTES - prefix.len() - suffix.len());
+		let label = "x".repeat(crate::MAX_BYTES - prefix.len() - suffix.len());
 		assert!(msf(format!("{prefix}{label}{suffix}").as_bytes()));
 	}
 

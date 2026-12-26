@@ -177,6 +177,15 @@ struct Wire<E> {
 	skipped: crate::catalog::Skipped,
 }
 
+/// The most JSON a catalog may take, in bytes.
+pub(crate) const MAX_BYTES: usize = 1024 * 1024;
+
+/// The most renditions a catalog may list across video, audio, text, and thumbnails.
+const MAX_RENDITIONS: usize = 256;
+
+/// The most includes a catalog may list, since a reader may open a catalog for each.
+const MAX_INCLUDES: usize = 256;
+
 /// The root members this specification defines: `version` and each [`Wire`] section.
 pub(crate) const RESERVED: [&str; 11] = [
 	"version",
@@ -365,13 +374,15 @@ impl Catalog<()> {
 }
 
 impl<E> Catalog<E> {
-	/// Refuse a catalog with an ID naming both a video and an audio rendition, or with a
-	/// rendition field out of range, such as a zero sample rate or a projection out of bounds.
+	/// Refuse a catalog with over 256 renditions or 256 includes, an ID naming both a video and an audio
+	/// rendition, or a rendition field out of range, such as a zero sample rate or a projection out of
+	/// bounds.
 	///
 	/// Decoding already runs this, so it catches a catalog built by hand.
 	pub fn check_renditions(&self) -> Result<()> {
 		use crate::catalog::Entry;
 
+		self.check_count()?;
 		if let Some(id) = self
 			.video
 			.renditions
@@ -388,6 +399,22 @@ impl<E> Catalog<E> {
 		}
 		for config in self.thumbnail.renditions.values() {
 			config.check()?;
+		}
+		Ok(())
+	}
+
+	/// Refuse more renditions or includes than any reader accepts. Each include is a catalog of its own,
+	/// so its renditions don't count here.
+	fn check_count(&self) -> Result<()> {
+		let count = self.video.renditions.len()
+			+ self.audio.renditions.len()
+			+ self.text.renditions.len()
+			+ self.thumbnail.renditions.len();
+		if count > MAX_RENDITIONS {
+			return Err(crate::Error::TooManyRenditions(MAX_RENDITIONS));
+		}
+		if self.include.len() > MAX_INCLUDES {
+			return Err(crate::Error::TooManyIncludes(MAX_INCLUDES));
 		}
 		Ok(())
 	}
@@ -454,11 +481,14 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 		Ok(consumer)
 	}
 
-	/// Parse a catalog from a slice of bytes.
+	/// Parse a catalog from a slice of bytes, refusing one over 1 MiB before reading any of it.
 	///
 	/// Fails with [`Error::UnsupportedVersion`](crate::Error::UnsupportedVersion) if the catalog
 	/// needs a newer moq-hang draft than this crate reads.
 	pub fn from_slice(v: &[u8]) -> Result<Self> {
+		if v.len() > MAX_BYTES {
+			return Err(crate::Error::TooLarge(MAX_BYTES));
+		}
 		// Probed straight from the bytes first, so an unsupported root `version` is reported before
 		// any other fault; `deserialize_strict` then refuses a repeated member, which a `Value` would collapse.
 		Probe::from_slice(v)?.check()?;
@@ -468,13 +498,19 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 		Self::from_value(value)
 	}
 
-	/// Parse a catalog from a reader.
+	/// Parse a catalog from a reader, refusing one over 1 MiB without reading the rest of it.
 	///
 	/// Fails with [`Error::UnsupportedVersion`](crate::Error::UnsupportedVersion) if the catalog
 	/// needs a newer moq-hang draft than this crate reads.
-	pub fn from_reader(mut reader: impl std::io::Read) -> Result<Self> {
+	pub fn from_reader(reader: impl std::io::Read) -> Result<Self> {
+		use std::io::Read;
+
 		let mut buf = Vec::new();
-		reader.read_to_end(&mut buf).map_err(serde_json::Error::io)?;
+		// One byte past the limit, so `from_slice` can tell a longer catalog from one that fits.
+		reader
+			.take(MAX_BYTES as u64 + 1)
+			.read_to_end(&mut buf)
+			.map_err(serde_json::Error::io)?;
 		Self::from_slice(&buf)
 	}
 
@@ -500,18 +536,68 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 
 impl<E: Serialize> Catalog<E> {
 	/// Serialize the catalog to a JSON string.
+	///
+	/// Fails as [`to_writer`](Self::to_writer) does.
 	pub fn to_json(&self) -> Result<String> {
-		Ok(serde_json::to_string(self)?)
+		let json = self.to_vec()?;
+		Ok(String::from_utf8(json).expect("serde_json writes UTF-8"))
 	}
 
 	/// Serialize the catalog to a vector of bytes.
+	///
+	/// Fails as [`to_writer`](Self::to_writer) does.
 	pub fn to_vec(&self) -> Result<Vec<u8>> {
-		Ok(serde_json::to_vec(self)?)
+		let mut json = Vec::new();
+		self.to_writer(&mut json)?;
+		Ok(json)
 	}
 
 	/// Serialize the catalog to a writer.
+	///
+	/// Fails with [`Error::TooManyRenditions`](crate::Error::TooManyRenditions),
+	/// [`Error::TooManyIncludes`](crate::Error::TooManyIncludes), or
+	/// [`Error::TooLarge`](crate::Error::TooLarge) on a catalog every reader refuses, the latter once
+	/// `writer` holds the part that fits.
 	pub fn to_writer(&self, writer: impl std::io::Write) -> Result<()> {
-		Ok(serde_json::to_writer(writer, self)?)
+		self.check_count()?;
+		write_limited(writer, self)
+	}
+}
+
+/// Write `value` as JSON, refusing one over [`MAX_BYTES`].
+pub(super) fn write_limited(writer: impl std::io::Write, value: &impl Serialize) -> Result<()> {
+	let mut writer = Limited {
+		writer,
+		remaining: MAX_BYTES,
+		exceeded: false,
+	};
+	let written = serde_json::to_writer(&mut writer, value);
+	match writer.exceeded {
+		true => Err(crate::Error::TooLarge(MAX_BYTES)),
+		false => Ok(written?),
+	}
+}
+
+/// Refuses to write a catalog past what a reader accepts.
+struct Limited<W> {
+	writer: W,
+	remaining: usize,
+	exceeded: bool,
+}
+
+impl<W: std::io::Write> std::io::Write for Limited<W> {
+	fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+		if bytes.len() > self.remaining {
+			self.exceeded = true;
+			return Err(std::io::Error::other("catalog too large"));
+		}
+		let written = self.writer.write(bytes)?;
+		self.remaining -= written;
+		Ok(written)
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		self.writer.flush()
 	}
 }
 

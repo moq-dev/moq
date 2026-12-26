@@ -1,6 +1,6 @@
 //! Catalog-only include discovery for the HTTP HLS master.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -9,8 +9,8 @@ use hang::catalog::Include;
 use moq_mux::catalog::hang::Catalog;
 
 #[cfg(feature = "server")]
-use super::Rendition;
-use super::{Kind, driver, master, renditions};
+use super::Kind;
+use super::{Rendition, driver, limit, master, renditions, route};
 
 #[derive(Clone)]
 pub(super) struct Producer {
@@ -49,18 +49,34 @@ struct Context {
 	/// The root's grid, which an include's renditions are numbered on too.
 	grid: super::Grid,
 	spawner: driver::Spawner,
-	/// The root catalog's `sync`. An include is part of the root broadcast, so its
-	/// renditions share the root's timeline and segment on the root's grid.
-	root: kio::Producer<hang::catalog::Timeline>,
+	root: kio::Producer<Root>,
+}
+
+/// What every include takes from the root catalog.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Root {
+	/// An include is part of the root broadcast, so its renditions share the root's timeline and
+	/// segment on the root's grid.
+	pub sync: hang::catalog::Timeline,
+	/// The most each include may cost: one over it is left out.
+	pub share: limit::Cost,
 }
 
 #[derive(Default)]
 struct State {
 	entries: BTreeMap<String, Entry>,
+	/// Each broadcast some entry names, by path, or `None` for the references that name none. So
+	/// including one again costs only its lines in a playlist.
+	broadcasts: BTreeMap<Option<moq_net::Path>, Followed>,
 }
 
 struct Entry {
 	reference: Include,
+	/// Its key in [`State::broadcasts`].
+	path: Option<moq_net::Path>,
+}
+
+struct Followed {
 	current: kio::Producer<Current>,
 	_owner: Option<driver::Owner>,
 }
@@ -118,32 +134,34 @@ impl Producer {
 
 	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) {
 		let Ok(mut state) = self.state.write() else { return };
-		// Republished estimates leave the root sync section as is, so only a change wakes the children.
-		if *self.context.root.read() != catalog.sync
+		// A catalog edit that leaves these as they are wakes no children.
+		let current = Root {
+			sync: catalog.sync,
+			share: limit::Cost::share(catalog.include.len()),
+		};
+		if *self.context.root.read() != current
 			&& let Ok(mut root) = self.context.root.write()
 		{
-			*root = catalog.sync;
+			*root = current;
 		}
-		state
-			.entries
-			.retain(|id, entry| catalog.include.get(id) == Some(&entry.reference));
+		let State { entries, broadcasts } = &mut *state;
+		entries.retain(|id, entry| catalog.include.get(id) == Some(&entry.reference));
 		for (id, reference) in &catalog.include {
-			if state.entries.contains_key(id) || !master::is_path_segment(id) {
+			if entries.contains_key(id) || !master::is_path_segment(id) {
 				continue;
 			}
-			let (current, owner) = self
-				.context
-				.follow(source, reference)
-				.unwrap_or_else(|err| (kio::Producer::new(Current::Failed(err)), None));
-			state.entries.insert(
-				id.clone(),
-				Entry {
-					reference: reference.clone(),
-					current,
-					_owner: owner,
-				},
-			);
+			let path = source.resolve_reference(Some(&reference.broadcast));
+			broadcasts.entry(path.clone()).or_insert_with(|| {
+				let (current, owner) = (self.context)
+					.follow(source, reference, path.clone())
+					.unwrap_or_else(|err| (kio::Producer::new(Current::Failed(err)), None));
+				Followed { current, _owner: owner }
+			});
+			let reference = reference.clone();
+			entries.insert(id.clone(), Entry { reference, path });
 		}
+		let named: BTreeSet<_> = entries.values().map(|entry| &entry.path).collect();
+		broadcasts.retain(|path, _| named.contains(path));
 	}
 
 	/// Stop following every include for good. Closing the state under the same lock
@@ -151,7 +169,7 @@ impl Producer {
 	/// state closed and cannot re-add entries or spawn follow tasks.
 	pub fn clear(&self) {
 		if let Ok(mut state) = self.state.write() {
-			state.entries.clear();
+			*state = State::default();
 			state.close();
 		}
 		let _ = self.context.root.close();
@@ -163,8 +181,8 @@ impl Producer {
 			.poll_ref(waiter, |state| {
 				let mut offline = false;
 				let mut pending = false;
-				for entry in state.entries.values() {
-					let _ = entry.current.poll_ref(waiter, |current| {
+				for followed in state.broadcasts.values() {
+					let _ = followed.current.poll_ref(waiter, |current| {
 						match &**current {
 							Current::Pending => pending = true,
 							Current::Unannounced | Current::Offline => offline = true,
@@ -190,19 +208,30 @@ impl Producer {
 			.map(|result| result.unwrap_or(false))
 	}
 
-	pub fn variants(
-		&self,
-		parent: &str,
-		query: Option<&str>,
-		sources: &mut super::Sources,
-	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>) {
+	/// How many broadcasts it follows.
+	#[cfg(all(test, feature = "server"))]
+	pub fn held(&self) -> usize {
+		self.state.read().broadcasts.len()
+	}
+
+	/// Every rendition a master lists, with how its URL names the include.
+	pub fn listed(&self) -> Vec<(Arc<Rendition>, Arc<route::Include>)> {
+		let mut listed = Vec::new();
+		let share = self.context.root.read().share;
 		let state = self.state.read();
-		let mut video = Vec::new();
-		let mut audio = Vec::new();
 		for (id, entry) in &state.entries {
-			let current = entry.current.read();
+			let current = state.broadcasts[&entry.path].current.read();
 			let Current::Online(identity) = &*current else { continue };
-			for rendition in identity.renditions.snapshot() {
+			let at = Arc::new(route::Include {
+				id: id.clone(),
+				token: identity.id.to_string(),
+			});
+			let renditions = identity.renditions.snapshot();
+			// An ended catalog keeps its renditions under a share that shrank since.
+			if renditions.len() > share.renditions {
+				continue;
+			}
+			for rendition in renditions {
 				// A rendition whose binding is still resolving may yet be denied, so it waits; one
 				// whose binding failed has no media to serve.
 				let noop = kio::Waiter::noop();
@@ -212,21 +241,10 @@ impl Producer {
 				{
 					continue;
 				}
-				rendition.add_sources(sources);
-				let uri = master::include_uri(parent, id, &identity.id, &rendition, query);
-				match rendition.kind {
-					Kind::Video => video.push(master::VideoVariant {
-						uri,
-						bandwidth: rendition.bandwidth(),
-						width: rendition.width,
-						height: rendition.height,
-						codec: rendition.codec.clone(),
-					}),
-					Kind::Audio => audio.push(rendition.audio_variant(uri, Some(id))),
-				}
+				listed.push((rendition, at.clone()));
 			}
 		}
-		(video, audio)
+		listed
 	}
 
 	#[cfg(feature = "server")]
@@ -247,7 +265,7 @@ impl Producer {
 				Lookup::Unknown
 			}));
 		};
-		match entry.current.poll_ref(waiter, |current| {
+		match state.broadcasts[&entry.path].current.poll_ref(waiter, |current| {
 			let identity = match &**current {
 				Current::Pending | Current::Unannounced => return Poll::Pending,
 				Current::Failed(err) => return Poll::Ready(Err(err.clone())),
@@ -274,9 +292,10 @@ impl Context {
 		&self,
 		source: &moq_mux::Source,
 		reference: &Include,
+		path: Option<moq_net::Path>,
 	) -> crate::Result<(kio::Producer<Current>, Option<driver::Owner>)> {
 		let parent = source.broadcast();
-		let path = source.resolve_reference(Some(&reference.broadcast)).ok_or_else(|| {
+		let path = path.ok_or_else(|| {
 			let rel = reference.broadcast.as_str();
 			tracing::error!(rel, catalog = %parent.info().path, "broadcast reference escapes the root");
 			moq_mux::Error::EscapingBroadcast(rel.into())

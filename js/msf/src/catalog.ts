@@ -176,9 +176,22 @@ const WireCatalogSchema = z.object({
 	initDataList: z.optional(z.array(InitDataSchema)),
 });
 
-// Mirrors `moq-msf`: the most serialized catalog bytes, and the most initData bytes summed across
-// resolved tracks, that `decode` accepts and `encode` emits.
-const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
+/** The most serialized catalog bytes, as for a hang catalog. */
+const MAX_BYTES = 1024 * 1024;
+
+/**
+ * The most renditions, as for a hang catalog: the tracks with a role, less any MPEG-TS multiplex,
+ * which carries the others rather than adding one.
+ */
+const MAX_RENDITIONS = 256;
+
+/** The most initData bytes summed across resolved tracks, which may share one entry. */
+const MAX_INIT_BYTES = 32 * 1024 * 1024;
+
+function checkRenditions(tracks: { role?: string; packaging: string }[]): void {
+	const count = tracks.filter((track) => track.role !== undefined && track.packaging !== "mpeg2ts").length;
+	if (count > MAX_RENDITIONS) throw new Error(`MSF catalog lists more than ${MAX_RENDITIONS} renditions`);
+}
 
 // The bytes `TextEncoder` writes for `value`, counted like Rust's `str::len` without allocating.
 function utf8Length(value: string): number {
@@ -201,11 +214,12 @@ function utf8Length(value: string): number {
 
 /**
  * Serialize a catalog to its JSON wire representation (draft-01).
- * Throws if the catalog fails `CatalogSchema`, or exceeds either 32 MiB limit `decode` enforces.
+ * Throws if the catalog fails `CatalogSchema` or exceeds a limit `decode` enforces.
  */
 export function encode(catalog: Catalog): Uint8Array {
 	// Refuse what `decode` would reject, so a publisher fails here instead of its subscribers.
 	CatalogSchema.parse(catalog);
+	checkRenditions(catalog.tracks);
 
 	// Hoist inline init payloads into a shared, deduplicated initDataList and
 	// reference each from its track via initRef (the draft-01 wire shape).
@@ -228,8 +242,8 @@ export function encode(catalog: Catalog): Uint8Array {
 		resolved += entry.bytes;
 		return { ...wireTrack, initRef: entry.id };
 	});
-	if (resolved > MAX_CATALOG_BYTES) {
-		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} resolved initData bytes`);
+	if (resolved > MAX_INIT_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_INIT_BYTES} resolved initData bytes`);
 	}
 
 	// Null prototype: a `__proto__` member of the extension must land as an own property.
@@ -254,23 +268,25 @@ export function encode(catalog: Catalog): Uint8Array {
 	}
 
 	const raw = new TextEncoder().encode(JSON.stringify(wire));
-	if (raw.byteLength > MAX_CATALOG_BYTES) {
-		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} serialized bytes`);
+	if (raw.byteLength > MAX_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_BYTES} serialized bytes`);
 	}
 	return raw;
 }
 
 /**
  * Parse and validate a catalog from its JSON wire representation.
- * Throws if invalid, over 32 MiB, or resolving to over 32 MiB of initData summed across tracks.
+ * Throws if invalid, over 1 MiB or 256 renditions, or resolving to over 32 MiB of initData summed
+ * across tracks.
  */
 export function decode(raw: Uint8Array): Catalog {
 	// A catalog is peer input: refuse an oversized one before parsing any of it.
-	if (raw.byteLength > MAX_CATALOG_BYTES) {
-		throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} serialized bytes`);
+	if (raw.byteLength > MAX_BYTES) {
+		throw new Error(`MSF catalog exceeds ${MAX_BYTES} serialized bytes`);
 	}
 	const root = new Json.Stream.Decoder().decode(raw);
 	const wire = WireCatalogSchema.parse(root);
+	checkRenditions(wire.tracks ?? []);
 
 	// Every root member MSF itself does not define belongs to the extension, kept verbatim.
 	// Null prototype for the same reason as `encode`, and so a `__proto__` member of an
@@ -303,8 +319,8 @@ export function decode(raw: Uint8Array): Catalog {
 		} else if (track.initRef !== undefined) {
 			resolved += entryBytes.get(track.initRef) ?? 0;
 		}
-		if (resolved > MAX_CATALOG_BYTES) {
-			throw new Error(`MSF catalog exceeds ${MAX_CATALOG_BYTES} resolved initData bytes`);
+		if (resolved > MAX_INIT_BYTES) {
+			throw new Error(`MSF catalog exceeds ${MAX_INIT_BYTES} resolved initData bytes`);
 		}
 	}
 

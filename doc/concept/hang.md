@@ -24,6 +24,8 @@ the decoder config for each. It updates live as tracks come and go, and is a
 [compressed track](/concept/compression), so a reader sees plain JSON
 whether or not its session carries the compression.
 
+A catalog holds at most 1 MiB of JSON and 256 video, audio, text, and thumbnail renditions. Publishers refuse the rendition that would pass either limit, and readers refuse a catalog over it, though browser players check only the counts. An `include` isn't a rendition: a catalog lists at most 256 of them, and each one's broadcast has a catalog with limits of its own.
+
 ```json
 {
   "video": {

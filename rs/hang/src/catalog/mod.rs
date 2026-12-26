@@ -249,3 +249,6 @@ where
 		(id, Versioned { version, config })
 	}))
 }
+
+#[cfg(test)]
+mod limits_test;

@@ -4,15 +4,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { defined } from "../defined.test-util.ts";
 import { TRACK } from "./format";
-import {
-	checkRenditions,
-	checkResolvable,
-	EscapingBroadcast,
-	type Root,
-	UnsupportedVersion,
-	VERSION,
-	watch,
-} from "./root";
+import { checkResolvable, EscapingBroadcast, type Root, UnsupportedVersion, VERSION, watch } from "./root";
 
 function catalog(count: number): Root {
 	return {
@@ -27,9 +19,8 @@ function catalog(count: number): Root {
 	} as Root;
 }
 
-test("the rendition count is the publisher's to choose", () => {
-	expect(Object.keys(checkRenditions(catalog(1000)).audio?.renditions ?? {})).toHaveLength(1000);
-});
+// The limits every hang and MSF catalog implementation shares.
+const LIMITS = await Bun.file(new URL("../../../../rs/hang/fixtures/catalog-limits.json", import.meta.url)).json();
 
 test("the shared containment check covers every section carrying a broadcast reference", () => {
 	// @moq/watch runs this same check on the hang, MSF, and manual catalogs, so a section left
@@ -56,14 +47,16 @@ test("the shared containment check covers every section carrying a broadcast ref
 	expect(checkResolvable(include("../x"), base)).toBeDefined();
 });
 
-test("watch yields a catalog with many renditions", async () => {
+test("watch yields a catalog of 256 renditions and refuses one more", async () => {
 	const broadcast = new Moq.Broadcast.Producer();
 	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
 	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: false });
 	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
-	producer.update(catalog(1000), Moq.Time.Timestamp.now());
+	producer.update(catalog(LIMITS.renditions), Moq.Time.Timestamp.fromMillis(1));
 	const next = await consumer.next();
-	expect(Object.keys(next.value?.value.audio?.renditions ?? {})).toHaveLength(1000);
+	expect(Object.keys(next.value?.value.audio?.renditions ?? {})).toHaveLength(LIMITS.renditions);
+	producer.update(catalog(LIMITS.renditions + 1), Moq.Time.Timestamp.fromMillis(2));
+	await expect(consumer.next()).rejects.toThrow("more than 256 renditions");
 	producer.finish();
 	broadcast.close();
 });

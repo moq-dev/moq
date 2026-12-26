@@ -77,6 +77,8 @@
 
 #[cfg(test)]
 mod include_tests;
+#[cfg(test)]
+mod limit_tests;
 mod range;
 mod routes;
 

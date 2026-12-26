@@ -2,20 +2,107 @@
 
 use std::task::{Poll, ready};
 
-use moq_net::Path;
+use bytes::Bytes;
+use moq_json::snapshot::Decoder;
+use moq_net::frame::Frame;
+use moq_net::{Path, Timestamp};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use super::Catalog;
+use super::root::{MAX_BYTES, write_limited};
 use crate::Result;
 
 /// Reads typed catalog roots from a catalog track, subscribing to it at catalog priority.
+///
+/// A group is a snapshot and any merge patches after it. One that holds invalid JSON is skipped with
+/// a warning, and the reader waits for the next group.
 pub struct Consumer<E = ()> {
-	// Decoded in two steps, so a catalog needing a newer reader fails with a typed error.
-	inner: moq_json::snapshot::Consumer<serde_json::Value>,
+	track: Track,
+	group: Option<Group>,
 	base: Path,
 	// Whether the reader holds each update until its timestamp, so it reads every one in order.
 	holds: bool,
 	_ext: std::marker::PhantomData<E>,
+}
+
+/// The consumer's own subscription, resolved by the first read.
+enum Track {
+	Subscribing(moq_net::track::Subscribing),
+	// Boxed: the reader dwarfs the pending subscription.
+	Ordered(Box<moq_net::track::Ordered>),
+}
+
+impl Track {
+	/// The resolved subscription, waiting for it first.
+	fn poll_ordered(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<&mut moq_net::track::Ordered>> {
+		if let Self::Subscribing(pending) = self {
+			*self = Self::Ordered(Box::new(ready!(pending.poll_ok(waiter))?.ordered()));
+		}
+		let Self::Ordered(track) = self else {
+			unreachable!("resolved above")
+		};
+		Poll::Ready(Ok(track))
+	}
+
+	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+		ready!(self.poll_ordered(waiter))?.poll_next_group(waiter)
+	}
+}
+
+/// The group being read.
+struct Group {
+	frames: moq_net::group::Consumer,
+	/// The catalog as of the last read, which the next patch applies to. `None` before the snapshot.
+	///
+	/// Kept as JSON, which is smaller than the parsed value.
+	json: Option<Bytes>,
+}
+
+/// The catalog one read has put together, parsed only for as long as that takes.
+struct Applied {
+	value: Decoder<Value>,
+	/// Its JSON, or `None` once a patch changed it.
+	json: Option<Bytes>,
+	/// The bytes of patches since its size was last measured.
+	patched: usize,
+	at: Timestamp,
+}
+
+impl Applied {
+	fn snapshot(json: Bytes, at: Timestamp) -> moq_json::Result<Self> {
+		let mut value = Decoder::new(Default::default());
+		value.snapshot(&json)?;
+		Ok(Self {
+			value,
+			json: Some(json),
+			patched: 0,
+			at,
+		})
+	}
+
+	fn patch(&mut self, patch: &[u8], at: Timestamp) -> moq_json::Result<()> {
+		self.value.delta(patch)?;
+		self.json = None;
+		self.patched += patch.len();
+		self.at = at;
+		Ok(())
+	}
+
+	/// The catalog's JSON, refusing one over the size limit.
+	fn measure(&mut self) -> Result<Bytes> {
+		self.patched = 0;
+		if let Some(json) = &self.json {
+			return Ok(json.clone());
+		}
+		let mut json = Vec::new();
+		write_limited(&mut json, self.value.value().expect("a snapshot was applied"))?;
+		// Kept while the group is open, so without the room it grew by.
+		json.shrink_to_fit();
+		let json = Bytes::from(json);
+		self.json = Some(json.clone());
+		Ok(json)
+	}
 }
 
 impl<E: DeserializeOwned + Default> Consumer<E> {
@@ -25,14 +112,28 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// the newest catalog, for a reader that applies each on arrival. A reader that holds each update
 	/// until its media reaches the update's timestamp passes its playout delay instead, and reads
 	/// every update in order that it may still need: an update stays deliverable until it falls
-	/// `delay` behind the live edge. See [`moq_json::snapshot::Consumer::new`].
+	/// `delay` behind the live edge.
 	pub fn new(track: moq_net::track::Consumer, delay: std::time::Duration) -> Self {
-		let mut config = moq_json::snapshot::consumer::Config::default();
-		config.priority = crate::catalog::PRIORITY.catalog;
-		config.delay = delay;
+		let base = track.broadcast().path.clone();
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(delay),
+				max: Some(delay),
+			},
+		)
+		.with_priority(crate::catalog::PRIORITY.catalog)]);
+		let mut track = Track::Subscribing(track.subscribe(subscription).into_inner());
+		// Join now when the track already resolves, as an in-process one does, so the publisher sees
+		// the reader before its first read. An error stays for that read to report.
+		if let Track::Subscribing(pending) = &mut track
+			&& let Poll::Ready(Ok(subscriber)) = pending.poll_ok(&kio::Waiter::noop())
+		{
+			track = Track::Ordered(Box::new(subscriber.ordered()));
+		}
 		Self {
-			base: track.broadcast().path.clone(),
-			inner: moq_json::snapshot::Consumer::new(track, config),
+			track,
+			group: None,
+			base,
 			holds: !delay.is_zero(),
 			_ext: std::marker::PhantomData,
 		}
@@ -41,10 +142,10 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// Wait for the consumer's subscription to resolve, returning the catalog track's info.
 	///
 	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing, on the
-	/// same subscription the reads use; see [`moq_json::snapshot::Consumer::poll_info`].
+	/// same subscription the reads use.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
-		Poll::Ready(ready!(self.inner.poll_info(waiter)).map_err(json_error))
+		Poll::Ready(Ok(ready!(self.track.poll_ordered(waiter))?.info().clone()))
 	}
 
 	/// Get the next catalog update and its timestamp, or `None` when the track ends.
@@ -60,28 +161,113 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// consumer cannot name. The whole catalog is rejected rather than the one rendition: a
 	/// publisher that emits one has a bug (or is hostile), and silently serving the rest hides
 	/// that from the operator while the missing rendition surfaces much later as a track that
-	/// never fills.
+	/// never fills. A catalog over 1 MiB of JSON, patches applied, or over 256 renditions or includes
+	/// fails the same way, with [`Error::TooLarge`](crate::Error::TooLarge),
+	/// [`Error::TooManyRenditions`](crate::Error::TooManyRenditions), or
+	/// [`Error::TooManyIncludes`](crate::Error::TooManyIncludes).
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		let next = match self.holds {
-			true => ready!(self.inner.poll_next(waiter)),
-			false => ready!(self.inner.poll_latest(waiter)),
-		};
-		let next = next.map_err(json_error)?;
-		let Some(moq_json::Timed { value, at }) = next else {
+		let Some(moq_json::Timed { value, at }) = ready!(self.poll_value(waiter))? else {
 			return Poll::Ready(Ok(None));
 		};
 		let catalog = Catalog::from_value(value)?;
 		check_resolvable(&self.base, &catalog)?;
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
 	}
+
+	/// The next frame's catalog, or the newest one for a reader that doesn't hold them.
+	///
+	/// A group that fails, or holds a frame that isn't valid JSON, is that group's gap. The track's own
+	/// error ends the reader, as does a catalog over the size limit.
+	fn poll_value(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Value>>>> {
+		if !self.holds {
+			// Jump to the newest group; a newer one supersedes the rest.
+			while let Poll::Ready(Some(frames)) = self.track.poll_next_group(waiter)? {
+				self.group = Some(Group { frames, json: None });
+			}
+		}
+		let mut applied: Option<Applied> = None;
+		let mut finished = false;
+		loop {
+			let Some(group) = &mut self.group else {
+				match self.track.poll_next_group(waiter)? {
+					Poll::Ready(Some(frames)) => self.group = Some(Group { frames, json: None }),
+					Poll::Ready(None) => {
+						finished = true;
+						break;
+					}
+					Poll::Pending => break,
+				}
+				continue;
+			};
+			let start = group.frames.start;
+			let refused = match group.frames.poll_read_frame(waiter) {
+				Poll::Ready(Ok(Some(frame))) if frame.payload.len() > MAX_BYTES => {
+					self.group = None;
+					return Poll::Ready(Err(crate::Error::TooLarge(MAX_BYTES)));
+				}
+				Poll::Ready(Ok(Some(frame))) => match group.apply(applied.take(), frame) {
+					Ok(mut next) => {
+						// Measured once for each read, not after each patch.
+						if next.patched > MAX_BYTES
+							&& let Err(err) = next.measure()
+						{
+							self.group = None;
+							return Poll::Ready(Err(err));
+						}
+						applied = Some(next);
+						if self.holds {
+							break;
+						}
+						continue;
+					}
+					Err(err) => err,
+				},
+				Poll::Ready(Ok(None)) => {
+					self.group = None;
+					continue;
+				}
+				Poll::Ready(Err(err)) => err.into(),
+				Poll::Pending => break,
+			};
+			tracing::warn!(group = start, error = ?refused, "catalog group refused; waiting for a newer one");
+			self.group = None;
+		}
+		let Some(mut applied) = applied else {
+			return match finished {
+				true => Poll::Ready(Ok(None)),
+				false => Poll::Pending,
+			};
+		};
+		let json = applied.measure().inspect_err(|_| self.group = None)?;
+		// A group taken after this catalog's has no snapshot yet.
+		if let Some(group) = &mut self.group
+			&& group.json.is_some()
+		{
+			group.json = Some(json);
+		}
+		let value = applied
+			.value
+			.decode()
+			.map_err(|err| crate::Error::Json(err.to_string()))?;
+		Poll::Ready(Ok(value.map(|value| moq_json::Timed::new(value, applied.at))))
+	}
 }
 
-pub(crate) fn json_error(err: moq_json::Error) -> crate::Error {
-	match err {
-		// A transport failure stays typed so callers can tell a lost source from a bad catalog.
-		moq_json::Error::Net(err) => crate::Error::Moq(err),
-		err => crate::Error::Json(err.to_string()),
+impl Group {
+	/// Apply `frame` to what this read already `applied`, or else to the catalog of the last read.
+	fn apply(&mut self, applied: Option<Applied>, frame: Frame) -> moq_json::Result<Applied> {
+		let Some(json) = &self.json else {
+			let applied = Applied::snapshot(frame.payload, frame.timestamp)?;
+			self.json = applied.json.clone();
+			return Ok(applied);
+		};
+		let mut applied = match applied {
+			Some(applied) => applied,
+			None => Applied::snapshot(json.clone(), frame.timestamp)?,
+		};
+		applied.patch(&frame.payload, frame.timestamp)?;
+		Ok(applied)
 	}
 }
 
@@ -123,7 +309,6 @@ fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use moq_net::frame::Frame;
 	use std::str::FromStr;
 
 	#[test]
