@@ -4,6 +4,7 @@ import { race } from "@moq/signals";
 import * as fc from "fast-check";
 import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
+import { defined } from "./defined.test-util.ts";
 import { Delivered } from "./delivered.ts";
 import { Runs } from "./drops.ts";
 import {
@@ -54,6 +55,68 @@ test("a cached transport tail covers only positions it actually holds", async ()
 	subscriber.close();
 	producer.finish();
 	producer.close();
+});
+
+test("a reset group is continued only from a frame its copy still holds whole", async () => {
+	const producer = new TrackProducer("test", { maxAge: null });
+	const subscriber = producer.subscribe({ ranges: [] });
+	const write = (key: bigint) => {
+		const group = hooks.createEmpty(producer, key);
+		for (let i = 0; i < 2; i++)
+			group.writeFrame({ payload: new Uint8Array([i]), timestamp: Timestamp.unscaled(key) });
+		return group;
+	};
+	const at = (key: bigint) => [0, 1, 2, 3].filter((index) => hooks.hasReset(subscriber, key, index));
+
+	// Open, it is read as any other group.
+	const cut = write(0n);
+	expect(at(0n)).toEqual([]);
+	// The frame the reset cut short is never handed out, nor anything past it.
+	cut.createFrame({ size: 2, timestamp: Timestamp.unscaled(0n) }).write(new Uint8Array([2]));
+	cut.abort();
+	expect(at(0n)).toEqual([0, 1]);
+	expect(hooks.resetGroup(subscriber, 0n, 2)).toBeUndefined();
+	const reader = defined(hooks.resetGroup(subscriber, 0n, 1));
+	expect(await reader.readFrameIndex()).toMatchObject({ index: 1, payload: new Uint8Array([1]) });
+	// A partial group never reads as whole, however often it is asked.
+	for (let i = 0; i < 2; i++) await expect(reader.readFrame()).rejects.toThrow("group aborted");
+	expect(await reader.closed).toBeInstanceOf(Error);
+
+	write(1n).skip();
+	expect(at(1n)).toEqual([]);
+	write(2n).finish();
+	expect(at(2n)).toEqual([]);
+	// Every other reader still refuses it.
+	expect(hooks.cachedGroup(subscriber, 0n)).toBeUndefined();
+	expect(hooks.holdsGroup(subscriber, 0n)).toBe(false);
+	subscriber.close();
+	producer.close();
+});
+
+test("a reset group whose copy shed its head is continued from what it still holds", async () => {
+	hooks.limitTail(4);
+	try {
+		const producer = new TrackProducer("test", { maxAge: null });
+		const subscriber = producer.subscribe({ ranges: [] });
+		const group = hooks.createEmpty(producer, 0n);
+		for (let i = 0; i < 8; i++)
+			group.writeFrame({ payload: new Uint8Array([i, i]), timestamp: Timestamp.unscaled(0n) });
+		const held = hooks.groupHeld(group);
+		expect(held).toBeGreaterThan(0);
+		group.abort();
+		for (let index = 0; index < 9; index++) {
+			const reader = hooks.resetGroup(subscriber, 0n, index);
+			expect(reader !== undefined).toBe(index >= held && index < 8);
+			if (!reader) continue;
+			for (let at = index; at < 8; at++)
+				expect(await reader.readFrameIndex()).toMatchObject({ index: at, payload: new Uint8Array([at, at]) });
+			await expect(reader.readFrame()).rejects.toThrow("group aborted");
+		}
+		subscriber.close();
+		producer.close();
+	} finally {
+		hooks.limitTail();
+	}
 });
 
 const manual = useManualClock();

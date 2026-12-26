@@ -4621,6 +4621,42 @@ test("a group cut short by a loss after the table moved continues on the route a
 	a.close();
 });
 
+// Each copy was reset with its next frame cut short: the read takes every frame some copy holds whole
+// once, then fails for good rather than trading the group between them.
+for (const lagging of [false, true]) {
+	test(`a group reset on every route ends past its last whole frame (lagging=${lagging})`, async () => {
+		const front = new Front();
+		const sources = [0, 1, 2].map(() => new BroadcastProducer());
+		const groups: GroupProducer[] = [];
+		let group: GroupConsumer | undefined;
+		let sub: track.Subscriber | undefined;
+		const read = async () => dec.decode((await defined(group).readFrame())?.payload);
+		for (const [at, source] of sources.entries()) {
+			const open = copy(source).write(0n, at + 1, false);
+			groups.push(open);
+			front.serve(source.consume());
+			sub ??= front.consumer.track("seq").subscribe({ ranges: [{ start: { live: { min: null, max: null } } }] });
+			await settle();
+			group ??= defined(await sub.recvGroup());
+			if (at === 0 || !lagging) expect(await read()).toBe(`0.${at}`);
+		}
+		for (const [at, open] of groups.entries()) {
+			const next = enc.encode(`0.${at + 1}`);
+			const cut = open.createFrame({ size: next.length, timestamp: Timestamp.unscaled(0n) });
+			cut.write(next.subarray(0, 1));
+			open.abort();
+		}
+		await settle();
+		if (lagging) for (const at of [1, 2]) expect(await read()).toBe(`0.${at}`);
+		for (let i = 0; i < 2; i++) await expect(defined(group).readFrame()).rejects.toBeInstanceOf(Error);
+		expect(await defined(group).closed).toBeInstanceOf(Error);
+
+		sub?.close();
+		front.consumer.close();
+		for (const source of sources) source.close();
+	});
+}
+
 // A track's properties asked outside any read follow the same rule: a loss after the table moved
 // since the ask is asked again at once.
 test("a properties request lost after the table moved asks the route again at once", async () => {

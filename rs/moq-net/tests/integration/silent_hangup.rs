@@ -238,6 +238,58 @@ async fn a_finished_track_ends_past_a_newer_session_gone_silent() {
 	}
 }
 
+/// A group with `held` frames over the first session and one over the last, reset with the track
+/// finished. Returns the log while the first session is silent, and once every session died.
+async fn reset_group(behind: Duration, redial: bool, held: u64, close: bool) -> [Vec<String>; 2] {
+	let (call, audio) = Call::start(behind).await;
+	let mut group = audio.append_group(frame(0)).unwrap();
+	for n in 1..held {
+		group.write_frame(frame(n)).unwrap();
+	}
+	kio::clock::sleep(TRIP * 5).await;
+	let mut second = None;
+	if redial {
+		silence(&call.first);
+		second = Some(call.redial().await);
+		kio::clock::sleep(TRIP * 10).await;
+	}
+	group.write_frame(frame(held)).unwrap();
+	kio::clock::sleep(TRIP * 5).await;
+	drop(group);
+	drop(audio.finish().unwrap());
+	if close {
+		call.route.broadcast().close();
+	}
+	kio::clock::sleep(SETTLED).await;
+	let settled = call.log();
+	for session in std::iter::once(&call.first).chain(&second) {
+		session.client.abort(Error::Stream(StreamError::Cancel));
+		session.server.abort(Error::Stream(StreamError::Cancel));
+	}
+	kio::clock::sleep(SETTLED).await;
+	[settled, call.log()]
+}
+
+#[kio::test]
+async fn a_reset_group_spanning_a_reconnect_ends_as_over_one_session() {
+	for behind in [Duration::ZERO, BEHIND] {
+		for close in [false, true] {
+			for held in 1..=3 {
+				// A reset drops the frames of that copy still unread, but none of those held over
+				// the first session.
+				let read = if behind.is_zero() { held + 1 } else { held };
+				let mut want: Vec<_> = (0..read).map(|n| n.to_string()).collect();
+				want.extend(["cut".into(), "end".into()]);
+				for redial in [false, true] {
+					let logs = reset_group(behind, redial, held, close).await;
+					let case = format!("behind={behind:?} held={held} close={close} redial={redial}");
+					assert_eq!(logs, [want.clone(), want.clone()], "{case}");
+				}
+			}
+		}
+	}
+}
+
 /// How long a lagging reader spends on its first frame: past every event of its call.
 const BEHIND: Duration = Duration::from_secs(5);
 

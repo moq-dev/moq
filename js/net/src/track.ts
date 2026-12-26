@@ -1266,6 +1266,9 @@ function legacyDrop(hole: Hole | undefined, producer?: Producer): boolean {
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
+// As `cachedMirror`, for a group reset short whose copy still holds frame `index` whole.
+let resetMirror: (producer: Producer, key: bigint, index: number) => GroupConsumer | undefined;
+let resetHolds: (producer: Producer, key: bigint, index: number) => boolean;
 let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
 // Whether the producer still caches a group that has not failed, with `whole` only one held from
 // its first frame; assigned in its static block.
@@ -3031,6 +3034,18 @@ export class Producer {
 		cachedSource = (producer, key) => {
 			const entry = producer.#cached.get(key);
 			return entry && !(entry.group.closed.peek() instanceof Error) ? entry.group : undefined;
+		};
+		resetHolds = (producer, key, index) => {
+			const entry = producer.#cached.get(key);
+			return entry !== undefined && hooks.holdsReset(entry.group, index);
+		};
+		resetMirror = (producer, key, index) => {
+			const entry = producer.#cached.get(key);
+			const mirror = entry && hooks.resetReader(entry.group, index);
+			if (!mirror) return undefined;
+			hooks.arriveGroup(mirror, entry.arrived);
+			entry.charge.touch();
+			return mirror;
 		};
 		cachedMirror = (producer, key, from) => {
 			const entry = producer.#cached.get(key);
@@ -8776,6 +8791,15 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.cachedGroup(key, from);
 			const producer = subscriber.#state.producer;
 			return producer && cachedMirror(producer, key, from);
+		};
+		hooks.resetGroup = (subscriber, key, index) => {
+			if (subscriber.#resume) return subscriber.#resume.resetGroup(key, index);
+			const producer = subscriber.#state.producer;
+			return producer && resetMirror(producer, key, index);
+		};
+		hooks.hasReset = (subscriber, key, index) => {
+			const producer = subscriber.#state.producer;
+			return producer !== undefined && resetHolds(producer, key, index);
 		};
 		hooks.cachedTimedId = (subscriber, key, index, timescale) => {
 			if (subscriber.#resume) return subscriber.#resume.cachedTimedId(key, index, timescale);

@@ -1107,6 +1107,8 @@ export interface ResumeSource {
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
+	/** As `hooks.resetGroup`, from the newest of this reader's copies that holds one. */
+	resetGroup(key: bigint, index: number): GroupConsumer | undefined;
 	/** As `hooks.cachedTimedId`, from the copies {@link cachedGroup} reads, without mirroring the group. */
 	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined;
 	/** As {@link cachedGroup} from its first frame, judged by the budget of the copy it comes from. */
@@ -1982,6 +1984,14 @@ interface Hooks {
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
 	/**
+	 * A fresh read handle on a group reset short whose copy still holds frame `index` whole, for a
+	 * read already in the group to continue: it reads the frames that arrived before the reset,
+	 * then fails as the copy did. {@link cachedGroup} refuses such a group.
+	 */
+	resetGroup: (subscriber: Subscriber, key: bigint, index: number) => GroupConsumer | undefined;
+	/** Whether {@link resetGroup} may find the group, without making a read handle. */
+	hasReset: (subscriber: Subscriber, key: bigint, index: number) => boolean;
+	/**
 	 * The last Object ID through frame `index` of the group cached at `key`, including GROUP_FIN
 	 * after the final frame. Read directly from {@link cachedGroup}'s copy without mirroring it:
 	 * a join reads it, so its cost must not grow with the group. Undefined when that copy cannot
@@ -2168,6 +2178,10 @@ interface Hooks {
 	shedGroup: (group: GroupProducer, options: Shed) => void;
 	/** The index of the oldest frame a group still holds. Assigned by `group.ts`. */
 	groupHeld: (group: GroupProducer) => number;
+	/** Whether a group was reset short while its copy still holds frame `index` whole. */
+	holdsReset: (group: GroupProducer, index: number) => boolean;
+	/** A reader of what a reset copy still holds from frame `index`, or undefined without that frame. */
+	resetReader: (group: GroupProducer, index: number) => GroupConsumer | undefined;
 	/** End a reader of `copy` short of its oldest frame, or fly it past what went. Assigned by `group.ts`. */
 	cutGroup: (group: GroupConsumer, copy: GroupProducer) => void;
 	/** Record what delivers a copy a track takes; see {@link groupFilled}. */

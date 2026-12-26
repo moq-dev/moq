@@ -389,17 +389,20 @@ impl Recover {
 			}
 			// The serving route failed too, or will not fetch the rest while its subscription
 			// will not deliver it either, and no front is left to replace it, or it finished the
-			// track, so no route holds more. A route going away gives no verdict, a withdrawn copy
-			// was never asked, and a fetch without a reader still moves to the next route.
-			let last = done
-				|| settles.is_some()
-				|| (self.reader.is_some()
-					&& failed.is_some()
+			// track, so no route holds more. The latter is final even for a read stalled on the
+			// copy that route replaced, whose silent session may never say so, if that route took
+			// the group over: one below its start is still the replaced copy's to finish. A route
+			// going away gives no verdict, a withdrawn copy was never asked, and a fetch without a
+			// reader still moves to the next route.
+			let refused = self.refused(generation, &serving);
+			let last = (settled && (done || settles.is_some()))
+				|| (refused
+					&& self.reader.is_some()
+					&& (failed.is_some() || (matches!(cause, Cause::Stalled) && self.took_over(generation)))
 					&& withdrawn.is_none()
-					&& generation == self.generation
 					&& !matches!(&self.fetch, Some((_, Fetch::Refused(err))) if err.closing())
-					&& copy_finished(&self.copy, waiter));
-			if res.is_pending() && settled && last && (copy_failed(&serving) || self.refused(generation, &serving)) {
+					&& copy_finished(&serving, waiter));
+			if res.is_pending() && last && (refused || copy_failed(&serving)) {
 				let fallback = match cause {
 					Cause::Cut => Error::Stream(StreamError::Evicted),
 					_ => Error::Stream(StreamError::NotFound),
@@ -438,6 +441,18 @@ impl Recover {
 	pub(super) fn refused(&self, generation: u64, serving: &track::Consumer) -> bool {
 		matches!(&self.fetch, Some((asked, Fetch::Refused(_))) if *asked == generation)
 			&& (generation == self.generation || serving.poll_group(self.key, &kio::Waiter::noop()).is_ready())
+	}
+
+	/// Whether route `generation`'s own subscription was asked for the group, so the copy it
+	/// replaced was stopped at what that route continues. A backfill asks only for what is missing.
+	fn took_over(&self, generation: u64) -> bool {
+		let Some(reader) = self.reader.as_ref().and_then(Weak::upgrade) else {
+			return false;
+		};
+		let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+		(reader.copies.iter())
+			.filter(|copy| copy.generation == generation && !copy.backfill && !copy.fills)
+			.any(|copy| copy.floor.is_some_and(|floor| floor <= self.key))
 	}
 
 	/// The group from the newest of the reader's other copies that still holds it unfailed,

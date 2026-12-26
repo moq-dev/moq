@@ -1804,6 +1804,93 @@ fn a_refused_fetch_of_the_rest_ends_a_failed_group_only_with_a_verdict() {
 	}
 }
 
+/// A read stalled on a replaced copy ends once the serving route finished the track and refused
+/// the rest, but one that failed instead gives no verdict: a third route, staged meanwhile, still
+/// continues the group (moq-dev/moq#14238).
+#[test]
+#[cfg(feature = "async")]
+fn a_stalled_group_ends_with_its_finished_route_but_outlives_a_failed_one() {
+	for finished in [true, false] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, Duration::from_secs(10));
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+		open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let mut reading = recv(&mut sub);
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+		let b = copy();
+		let requests = b.requests();
+		let reset = b.create_empty(group::Info { start: 0 }).unwrap();
+		reset.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		routes.serve(b.consume());
+		assert!(reading.read_frame().now_or_never().is_none(), "asked for the rest");
+		let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+		request.reject(Error::Stream(StreamError::NotFound));
+		assert!(reading.read_frame().now_or_never().is_none(), "the track may go on");
+
+		let c = copy();
+		let staged = routes.stage(c.consume());
+		if finished {
+			let _finished = b.finish().unwrap();
+			let res = reading.read_frame().now_or_never().map(|res| res.err());
+			assert!(
+				matches!(res, Some(Some(Error::Stream(StreamError::NotFound)))),
+				"{res:?}"
+			);
+			continue;
+		}
+		drop((requests, b));
+		let res = reading.read_frame().now_or_never();
+		assert!(res.is_none(), "the staged route may hold the rest: {res:?}");
+
+		let mut whole = c.create_empty(group::Info { start: 0 }).unwrap();
+		whole.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		whole.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+		whole.finish().unwrap();
+		routes.splice(c.consume(), staged);
+		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+		assert_eq!(read(&mut reading), None);
+	}
+}
+
+/// A group below where the route that took over starts is still the replaced copy's to finish: that
+/// route finishing the track and refusing the group says nothing of what is in flight there.
+#[test]
+#[cfg(feature = "async")]
+fn a_stalled_group_below_its_finished_route_reads_on_from_the_replaced_one() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(10));
+	let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+	open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+	let _newer = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	let requests = b.requests();
+	routes.serve(b.consume());
+	assert!(reading.read_frame().now_or_never().is_none(), "asked for the rest");
+	let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+	request.reject(Error::Stream(StreamError::NotFound));
+	b.create_empty(group::Info { start: 1 }).unwrap().finish().unwrap();
+	// Gone, as a publisher that leaves, so nothing more lands there.
+	drop((b.finish().unwrap(), requests));
+	let res = reading.read_frame().now_or_never();
+	assert!(res.is_none(), "the replaced route still delivers it: {res:?}");
+
+	open.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+	// Whole, as a copy received with its GROUP_END is.
+	open.finish_at(1).unwrap();
+	assert_eq!(read(&mut reading), None);
+}
+
 /// A copy whose route became unroutable waits for another route rather than asking its own
 /// again, which could only replace the withdrawal's cause with a refusal. It keeps that
 /// cause once no route will come.
