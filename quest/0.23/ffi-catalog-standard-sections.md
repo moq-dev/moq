@@ -26,6 +26,5 @@ Public API: breaking (`0.23` in-place `standard_sections` field added to `MoqCat
 
 ## Related
 
-- [Classify exported Go error sentinels in IsAuth, IsShutdown, and RetryOf](/quest/0.22.0/go-error-sentinel-classification.md) - `0.22.0` Go error-helper bug fix
 - [Polish FFI wrapper ergonomics, Swift macOS floor, and Python wheel coverage](/quest/0.22.x/ffi-wrapper-ergonomics-and-packaging.md) - sibling binding ergonomics work
 - [Retire the hand-written libmoq crate](/quest/parked/c-retire.md) - confirms `rs/libmoq` stays frozen

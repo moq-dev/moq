@@ -30,7 +30,6 @@ Public API: additive (`__enter__`/`__exit__` on Python `DecodedFrame` and `Conta
 
 ## Related
 
-- [Classify exported Go error sentinels in IsAuth, IsShutdown, and RetryOf](/quest/0.22.0/go-error-sentinel-classification.md) - sibling `0.22.0` Go error-helper bug fix
 - [Expose standard hang::Catalog sections in-place on MoqCatalog in 0.23](/quest/0.23/ffi-catalog-standard-sections.md) - `0.23` FFI catalog section exposure
 - [Zero-copy reads across moq-ffi](/quest/parked/ffi-zero-copy-reads.md) - deeper zero-copy buffer architecture across UniFFI
 - [Native GPU surfaces and AEC in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - Android/Linux/Windows hardware surfaces

@@ -176,8 +176,8 @@ the session closed, i.e. not a real failure), `moq.IsAuth(err)` (HTTP
 401/403, an expired or malformed token, or a protocol refusal), and
 `moq.RetryOf(err)` (`RetrySame`, `RetryReroute`, or `RetryNever`: whether asking
 again may succeed). `moq.ProtocolErrorOf(err)` returns the peer's protocol code.
-These ask moq-ffi, so every binding classifies alike; a bare sentinel is not a
-native error and matches none of them.
+These ask moq-ffi, so every binding classifies alike, and a sentinel you return
+yourself, bare or wrapped with `%w`, gets the same answer as the native error.
 
 Every call that can block takes a `context.Context` and aborts cleanly when it is
 cancelled, leaving nothing running in the background. A one-shot call (a subscribe,

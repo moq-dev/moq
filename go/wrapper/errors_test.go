@@ -64,55 +64,94 @@ func TestErrorMessage(t *testing.T) {
 	}
 }
 
-func TestErrorSentinels(t *testing.T) {
-	tests := []struct {
-		name     string
-		err      error
-		sentinel error
-	}{
-		{"Protocol", ffi.NewMoqErrorProtocol(ffi.MoqProtocolError{}), moq.ErrProtocol},
-		{"Internal", ffi.NewMoqErrorInternal(""), moq.ErrInternal},
-		{"Transport", ffi.NewMoqErrorTransport(""), moq.ErrTransport},
-		{"Media", ffi.NewMoqErrorMedia(""), moq.ErrMedia},
-		{"Mux", ffi.NewMoqErrorMux(""), moq.ErrMux},
-		{"JsonTrack", ffi.NewMoqErrorJsonTrack(""), moq.ErrJSONTrack},
-		{"Audio", ffi.NewMoqErrorAudio(""), moq.ErrAudio},
-		{"Video", ffi.NewMoqErrorVideo(""), moq.ErrVideo},
-		{"Url", ffi.NewMoqErrorUrl(""), moq.ErrURL},
-		{"TimeOverflow", ffi.NewMoqErrorTimeOverflow(), moq.ErrTimeOverflow},
-		{"LogLevel", ffi.NewMoqErrorLogLevel(""), moq.ErrLogLevel},
-		{"Task", ffi.NewMoqErrorTask(""), moq.ErrTask},
-		{"Json", ffi.NewMoqErrorJson(""), moq.ErrJSON},
-		{"Cancelled", ffi.NewMoqErrorCancelled(), moq.ErrCancelled},
-		{"Closed", ffi.NewMoqErrorClosed(), moq.ErrClosed},
-		{"Dropped", ffi.NewMoqErrorDropped(), moq.ErrDropped},
-		{"Busy", ffi.NewMoqErrorBusy(), moq.ErrBusy},
-		{"Connect", ffi.NewMoqErrorConnect(""), moq.ErrConnect},
-		{"Bind", ffi.NewMoqErrorBind(""), moq.ErrBind},
-		{"AlreadyResponded", ffi.NewMoqErrorAlreadyResponded(), moq.ErrAlreadyResponded},
-		{"Codec", ffi.NewMoqErrorCodec(""), moq.ErrCodec},
-		{"Unauthorized", ffi.NewMoqErrorUnauthorized(), moq.ErrUnauthorized},
-		{"Forbidden", ffi.NewMoqErrorForbidden(), moq.ErrForbidden},
-		{"Expired", ffi.NewMoqErrorExpired(), moq.ErrExpired},
-		{"NotFound", ffi.NewMoqErrorNotFound(), moq.ErrNotFound},
-		{"Unsupported", ffi.NewMoqErrorUnsupported(), moq.ErrUnsupported},
-		{"UnsupportedConfig", ffi.NewMoqErrorUnsupportedConfig("description"), moq.ErrUnsupportedConfig},
-		{"OutOfRange", ffi.NewMoqErrorOutOfRange("viewer"), moq.ErrOutOfRange},
-		{"InvalidPrefix", ffi.NewMoqErrorInvalidPrefix(""), moq.ErrInvalidPrefix},
-		{"InvalidIdentity", ffi.NewMoqErrorInvalidIdentity(""), moq.ErrInvalidIdentity},
-		{"UnresolvableBroadcast", ffi.NewMoqErrorUnresolvableBroadcast(""), moq.ErrUnresolvableBroadcast},
-		{"UnsupportedCatalog", ffi.NewMoqErrorUnsupportedCatalog(5), moq.ErrUnsupportedCatalog},
-		{"AlreadyCommitted", ffi.NewMoqErrorAlreadyCommitted(), moq.ErrAlreadyCommitted},
-		{"Log", ffi.NewMoqErrorLog(""), moq.ErrLog},
-		{"Config", ffi.NewMoqErrorConfig(""), moq.ErrConfig},
-	}
+// errorSentinels pairs each native error with its exported sentinel.
+var errorSentinels = []struct {
+	name     string
+	err      error
+	sentinel error
+}{
+	// A code that judges the request; ErrProtocol alone names none.
+	{"Protocol", ffi.NewMoqErrorProtocol(ffi.MoqProtocolError{
+		Scope: moq.ErrorScopeStream, Code: 0x33, Kind: moq.ProtocolKindNotFound, Message: "not found",
+	}), moq.ErrProtocol},
+	{"Internal", ffi.NewMoqErrorInternal(""), moq.ErrInternal},
+	{"Transport", ffi.NewMoqErrorTransport(""), moq.ErrTransport},
+	{"Media", ffi.NewMoqErrorMedia(""), moq.ErrMedia},
+	{"Mux", ffi.NewMoqErrorMux(""), moq.ErrMux},
+	{"JsonTrack", ffi.NewMoqErrorJsonTrack(""), moq.ErrJSONTrack},
+	{"Audio", ffi.NewMoqErrorAudio(""), moq.ErrAudio},
+	{"Video", ffi.NewMoqErrorVideo(""), moq.ErrVideo},
+	{"Url", ffi.NewMoqErrorUrl(""), moq.ErrURL},
+	{"TimeOverflow", ffi.NewMoqErrorTimeOverflow(), moq.ErrTimeOverflow},
+	{"LogLevel", ffi.NewMoqErrorLogLevel(""), moq.ErrLogLevel},
+	{"Task", ffi.NewMoqErrorTask(""), moq.ErrTask},
+	{"Json", ffi.NewMoqErrorJson(""), moq.ErrJSON},
+	{"Cancelled", ffi.NewMoqErrorCancelled(), moq.ErrCancelled},
+	{"Closed", ffi.NewMoqErrorClosed(), moq.ErrClosed},
+	{"Dropped", ffi.NewMoqErrorDropped(), moq.ErrDropped},
+	{"Busy", ffi.NewMoqErrorBusy(), moq.ErrBusy},
+	{"Connect", ffi.NewMoqErrorConnect(""), moq.ErrConnect},
+	{"Bind", ffi.NewMoqErrorBind(""), moq.ErrBind},
+	{"AlreadyResponded", ffi.NewMoqErrorAlreadyResponded(), moq.ErrAlreadyResponded},
+	{"Codec", ffi.NewMoqErrorCodec(""), moq.ErrCodec},
+	{"Unauthorized", ffi.NewMoqErrorUnauthorized(), moq.ErrUnauthorized},
+	{"Forbidden", ffi.NewMoqErrorForbidden(), moq.ErrForbidden},
+	{"Expired", ffi.NewMoqErrorExpired(), moq.ErrExpired},
+	{"NotFound", ffi.NewMoqErrorNotFound(), moq.ErrNotFound},
+	{"Unsupported", ffi.NewMoqErrorUnsupported(), moq.ErrUnsupported},
+	{"UnsupportedConfig", ffi.NewMoqErrorUnsupportedConfig("description"), moq.ErrUnsupportedConfig},
+	{"OutOfRange", ffi.NewMoqErrorOutOfRange("viewer"), moq.ErrOutOfRange},
+	{"InvalidPrefix", ffi.NewMoqErrorInvalidPrefix(""), moq.ErrInvalidPrefix},
+	{"InvalidIdentity", ffi.NewMoqErrorInvalidIdentity(""), moq.ErrInvalidIdentity},
+	{"UnresolvableBroadcast", ffi.NewMoqErrorUnresolvableBroadcast(""), moq.ErrUnresolvableBroadcast},
+	{"UnsupportedCatalog", ffi.NewMoqErrorUnsupportedCatalog(5), moq.ErrUnsupportedCatalog},
+	{"AlreadyCommitted", ffi.NewMoqErrorAlreadyCommitted(), moq.ErrAlreadyCommitted},
+	{"Log", ffi.NewMoqErrorLog(""), moq.ErrLog},
+	{"Config", ffi.NewMoqErrorConfig(""), moq.ErrConfig},
+}
 
-	for _, test := range tests {
+func TestErrorSentinels(t *testing.T) {
+	for _, test := range errorSentinels {
 		t.Run(test.name, func(t *testing.T) {
 			if !errors.Is(test.err, test.sentinel) {
 				t.Fatalf("errors.Is(%v, %v) = false", test.err, test.sentinel)
 			}
 		})
+	}
+}
+
+// A sentinel, bare or wrapped, classifies as the native error it stands for.
+func TestSentinelsClassifyLikeNative(t *testing.T) {
+	for _, test := range errorSentinels {
+		t.Run(test.name, func(t *testing.T) {
+			wantRetry, ok := moq.RetryOf(test.err)
+			if !ok {
+				t.Fatalf("RetryOf(%v) has no answer", test.err)
+			}
+			for _, err := range []error{test.sentinel, fmt.Errorf("wrap: %w", test.sentinel)} {
+				if got, want := moq.IsAuth(err), moq.IsAuth(test.err); got != want {
+					t.Errorf("IsAuth(%v) = %v, want %v", err, got, want)
+				}
+				if got, want := moq.IsShutdown(err), moq.IsShutdown(test.err); got != want {
+					t.Errorf("IsShutdown(%v) = %v, want %v", err, got, want)
+				}
+				if got, ok := moq.RetryOf(err); !ok || got != wantRetry {
+					t.Errorf("RetryOf(%v) = %v, %v, want %v", err, got, ok, wantRetry)
+				}
+			}
+		})
+	}
+}
+
+func TestUnrelatedErrorsAreUnclassified(t *testing.T) {
+	var typedNil *moq.Error
+	for _, err := range []error{nil, typedNil, context.Canceled, errors.New("closed")} {
+		if moq.IsAuth(err) || moq.IsShutdown(err) {
+			t.Errorf("%T classified as a moq error", err)
+		}
+		if _, ok := moq.RetryOf(err); ok {
+			t.Errorf("%T has a retry answer", err)
+		}
 	}
 }
 
