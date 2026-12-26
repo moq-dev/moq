@@ -35,6 +35,42 @@ pub(super) struct Refused {
 	pub(super) lost: track::Failed,
 }
 
+/// A verdict queued by a subscription on the serving route.
+struct Verdict {
+	run: std::ops::Range<u64>,
+	hole: track::Hole,
+	/// A stale run held by the route came from upstream and can be superseded.
+	received: bool,
+}
+
+impl Verdict {
+	fn new(sub: &track::Subscriber, run: std::ops::Range<u64>, hole: track::Hole) -> Option<Self> {
+		// Losing the route says nothing about the group.
+		if hole == track::Hole::Drop && sub.route_failed() {
+			return None;
+		}
+		let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
+		Some(Self { run, hole, received })
+	}
+
+	/// Probe the live edge at most once, then take just what the subscription queued.
+	fn drain(copy: &mut Copy, mut probe: bool, waiter: &kio::Waiter, out: &mut Vec<Self>) {
+		let Sub::Ready(sub) = &mut copy.sub else { return };
+		loop {
+			let polled = match std::mem::take(&mut probe) {
+				true => sub.poll_drop(waiter),
+				false => sub.poll_queued_drop(waiter),
+			};
+			let Poll::Ready((run, hole)) = polled else { break };
+			// The serving copy already reports the route's skips below its resume
+			// point through Reader::keep_floor_skips, even before a backfill opens.
+			if !copy.fills || hole != track::Hole::Skip {
+				out.extend(Self::new(sub, run, hole));
+			}
+		}
+	}
+}
+
 /// Each of `keys` with what `resolved` holds in its place, leaving out the unresolved.
 pub(super) fn keyed_resolution(
 	keys: impl IntoIterator<Item = u64>,
@@ -93,7 +129,7 @@ pub(super) struct Reader {
 	/// The local floor and exclusive cap; see [`track::Subscriber::with_range`].
 	pub(super) groups: (u64, Option<u64>),
 	/// The groups moved onto another copy, which judge their expiry within [`Self::groups`]'
-	/// cap ([`Recover::window`]), woken when it moves. The ranges wake them through
+	/// cap ([`Recover::cap`]), woken when it moves. The ranges wake them through
 	/// [`Self::subscription`].
 	pub(super) capped: kio::WaiterList,
 	/// Whether groups were ever asked for; until then the reader keeps no replaced copy.
@@ -101,12 +137,9 @@ pub(super) struct Reader {
 	/// The group the last ordered read parked before handing out, since a fill owed one below
 	/// it. A front reading this one as a copy counts it as owed; see [`Subscriber::owes`].
 	pub(super) withheld: Option<u64>,
-	/// The index of the serving copy's live groups its replaced copies are judged by; see
-	/// [`Serving`].
-	pub(super) live: Arc<track::Live>,
 	/// The groups handed out, by key, held while each is read.
 	pub(super) out: Vec<(u64, Weak<()>)>,
-	/// Runs the serving copy gave up that the reader has yet to report; see
+	/// Runs the serving route gave up that the reader has yet to report; see
 	/// [`Reader::poll_drop`].
 	pub(super) drops: RangeMap<u64, track::Hole>,
 	/// Conservative hint: true while [`Self::drops`] may hold a stale drop that a widening could reopen.
@@ -777,6 +810,7 @@ impl Reader {
 		let newest = self.copies.last().map(|copy| copy.track.clone());
 		let asking = self.asking(delivered, waiter);
 		let serving = self.copies.last().filter(|copy| !copy.replaced);
+		let current = serving.is_some_and(|copy| Some(copy.generation) == self.generation);
 		let asked = asking.zip(serving).and_then(|(key, serving)| {
 			(self.copies.iter().enumerate())
 				.filter(|(_, copy)| copy.replaced && copy.asked_for(&serving.track, key))
@@ -814,9 +848,7 @@ impl Reader {
 			groups_read: self.groups_read,
 			serving: Serving {
 				track: newest.as_ref(),
-				groups: self.window.groups(),
 				cap: self.groups.1,
-				live: &self.live,
 			},
 			delivered,
 			out: &self.out,
@@ -827,6 +859,7 @@ impl Reader {
 		};
 		let mut waits = false;
 		let mut gave_up = false;
+		let mut verdicts = Vec::new();
 		// The serving copy, or one between routes with nothing replacing it yet, stays.
 		for (index, mut copy) in std::mem::take(&mut self.copies).into_iter().enumerate() {
 			let mut retains = copy.replaced.then(|| copy.retains(&reader));
@@ -849,8 +882,15 @@ impl Reader {
 					}
 					// Including what it learned since it was replaced, under its cap or not.
 					copy.keep_skips(&self.route.skips);
+					// The fill can run out on the last verdict before the next drop poll.
+					if current && copy.fills && newest.as_ref().is_some_and(|track| copy.track.same_channel(track)) {
+						Verdict::drain(&mut copy, false, &kio::Waiter::noop(), &mut verdicts);
+					}
 				}
 			}
+		}
+		for verdict in verdicts {
+			self.insert_drop(verdict);
 		}
 		// A copy let go with a group a walk left it to drain gave that group up by its own
 		// verdict: the serving route is asked for it after all, as when the copy's cache loses it.
@@ -1223,13 +1263,11 @@ impl Reader {
 	}
 
 	/// What judges the groups the replaced copies still hold: the newest copy, or the last one
-	/// between routes. Within the window as last settled.
+	/// between routes.
 	pub(super) fn serving(&self) -> Serving<'_> {
 		Serving {
 			track: self.copies.last().map(|copy| &copy.track),
-			groups: self.window.groups(),
 			cap: self.groups.1,
-			live: &self.live,
 		}
 	}
 
@@ -1323,10 +1361,7 @@ impl Reader {
 		}
 		let serving = self.serving();
 		let since = (self.copies.iter())
-			.filter_map(|copy| {
-				let within = Some((serving.groups.cloned(), serving.cap));
-				copy.track.superseded_at(key - 1, within, serving.live)
-			})
+			.filter_map(|copy| copy.track.superseded_at(key - 1, serving.cap))
 			.min();
 		let mut since = since.unwrap_or_else(|| offering.now());
 		// Past the bound the newest step grows, on the later clock, so no key waits short.
@@ -1573,7 +1608,6 @@ impl Reader {
 			filled,
 			priority: self.mirrored.policy().priority,
 			attempts: None,
-			live: Arc::default(),
 			stale_under: None,
 		})
 	}
@@ -2259,8 +2293,8 @@ impl Reader {
 		}
 	}
 
-	/// The next run the serving copy gave up that `delivered` lacks and no other copy may
-	/// still deliver. Only the serving copy's verdicts count, and a route failure is none:
+	/// The next run the serving route gave up that `delivered` lacks and no other copy may
+	/// still deliver. Only that route's verdicts count, and a route failure is none:
 	/// another route may still deliver the group, and a failed group it buffered continues
 	/// through its [`Recover`]. A copy it replaced may still deliver what is under its bound,
 	/// so a run there waits until that copy no longer feeds.
@@ -2304,7 +2338,7 @@ impl Reader {
 		}
 	}
 
-	/// Queue what the serving copy gave up since the last look, judging its live edge first
+	/// Queue what the serving route gave up since the last look, judging its live edge first
 	/// only when `probe`, for a key-order reader when `key_order`.
 	pub(super) fn collect_drops(&mut self, key_order: bool, probe: bool, waiter: &kio::Waiter) {
 		if !matches!(self.poll_serving(waiter), Poll::Ready(Some(_))) {
@@ -2312,30 +2346,25 @@ impl Reader {
 		}
 		self.forget_superseded_drops();
 		let mut given_up = Vec::new();
-		if let Some(Sub::Ready(sub)) = self.copies.last_mut().map(|copy| &mut copy.sub) {
+		// The serving copy's subscription, borrowed apart from the received runs it checks.
+		if let Some((serving, copies)) = self.copies.split_last_mut()
+			&& let Sub::Ready(sub) = &mut serving.sub
+		{
 			if key_order && !std::mem::replace(&mut self.fed, true) {
 				sub.feed_fresh_order();
 			}
-			// The live edge is judged once; the rest are the runs that judgement gave up.
-			let mut probe = probe;
-			loop {
-				let polled = match std::mem::take(&mut probe) {
-					true => sub.poll_drop(waiter),
-					false => sub.poll_queued_drop(waiter),
-				};
-				let Poll::Ready((run, hole)) = polled else { break };
-				// A drop from a copy whose route failed is the route's, not the group's.
-				if hole == track::Hole::Drop && sub.route_failed() {
-					continue;
+			Verdict::drain(serving, probe, waiter, &mut given_up);
+			// The serving subscription starts at the resume point. Only its route's
+			// backfills hear the verdicts for the groups below it. Drain what
+			// their reads learned without judging the live edge again.
+			for copy in copies {
+				if copy.fills && copy.track.same_channel(&serving.track) {
+					Verdict::drain(copy, false, waiter, &mut given_up);
 				}
-				// A stale run the copy holds came from its upstream, which a new upstream
-				// subscription may supersede.
-				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-				given_up.push((run, hole, received));
 			}
 		}
-		for (run, hole, received) in given_up {
-			self.insert_drop(run, hole, received);
+		for verdict in given_up {
+			self.insert_drop(verdict);
 		}
 	}
 
@@ -2383,23 +2412,21 @@ impl Reader {
 				refused.extend(sub.refused_below(below));
 			}
 			for (run, hole) in sub.take_queued_drops(below) {
-				// As in `collect_drops`.
-				if hole == track::Hole::Drop && route_failed {
-					continue;
-				}
-				// As in `collect_drops`: a stale run the copy holds may be superseded later.
-				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-				given_up.push((run, hole, received));
+				given_up.extend(Verdict::new(sub, run, hole));
 			}
 		}
 		// A refusal says nothing of a key another route declared skipped.
 		for run in refused {
 			for open in self.skipped_in(run.clone(), &kio::Waiter::noop()).gaps(&run) {
-				given_up.push((open, track::Hole::Drop, false));
+				given_up.push(Verdict {
+					run: open,
+					hole: track::Hole::Drop,
+					received: false,
+				});
 			}
 		}
-		for (run, hole, received) in given_up {
-			self.insert_drop(run, hole, received);
+		for verdict in given_up {
+			self.insert_drop(verdict);
 		}
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
 		let budget = self.budget().clamped(bound);
@@ -2741,7 +2768,7 @@ impl Reader {
 
 	/// Record a queued copy drop, marking `stale_drops` and invalidating `rejudged` if a stale
 	/// drop enters narrower than the last rejudged budget.
-	fn insert_drop(&mut self, run: std::ops::Range<u64>, hole: track::Hole, received: bool) {
+	fn insert_drop(&mut self, Verdict { run, hole, received }: Verdict) {
 		match received {
 			true => self.received.insert(run.clone()),
 			false => self.received.remove(run.clone()),

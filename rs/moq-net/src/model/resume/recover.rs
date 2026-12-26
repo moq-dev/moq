@@ -44,10 +44,6 @@ pub(in super::super) struct Recover {
 	pub(super) priority: i8,
 	/// Charge at issue, even when a reset arrives before the first frame.
 	pub(super) attempts: Option<(u64, u8)>,
-	/// The index of the serving copy's live groups a pending recovery's expiry searches
-	/// within the reader's window, kept across polls so each costs the groups that arrived
-	/// since; see [`Self::window`].
-	pub(super) live: Arc<super::super::track::Live>,
 	/// The budget the group went stale under while waiting for a copy to continue it, which
 	/// names its drop as a stale one.
 	pub(super) stale_under: Option<Duration>,
@@ -78,7 +74,6 @@ impl Clone for Recover {
 			filled: self.filled,
 			priority: self.priority,
 			attempts: self.attempts,
-			live: self.live.clone(),
 			stale_under: None,
 		}
 	}
@@ -220,9 +215,14 @@ impl Recover {
 		};
 		let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
 		let budget = reader.budget();
-		let cap = reader.groups.1;
-		let coverage = reader.window().groups().cloned().map(|groups| (groups, cap));
-		!track::settles(&budget, &coverage, self.key, &track::Hole::stale(judged))
+		let end = reader.groups.1;
+		let against = (!reader.window().is_pending()).then_some(track::Servable { end });
+		!track::settles(
+			&budget,
+			against,
+			self.key..self.key.saturating_add(1),
+			&track::Hole::stale(judged),
+		)
 	}
 
 	/// A local pool eviction stays on a flight until this copy or its route fails or moves.
@@ -419,15 +419,13 @@ impl Recover {
 	}
 
 	/// Poll for the group falling past the reader's budget on `copy`, resolving to the budget
-	/// the verdict is named by. Judged within the reader's window, as a moved group is: the
-	/// serving copy's subscription starts at the boundary, and newer groups it holds for others
-	/// outside the window supersede nothing of the reader's. A group with no reader has no
-	/// reader budget, so it waits for the stage to splice in or drop.
+	/// the verdict is named by. Judged below the reader's local cap, as a moved group is. A group
+	/// with no reader has no reader budget, so it waits for the stage to splice in or drop.
 	pub(super) fn poll_old(&self, copy: &track::Consumer, waiter: &kio::Waiter) -> Poll<Duration> {
 		let Some(budget) = self.poll_budget(waiter) else {
 			return Poll::Pending;
 		};
-		copy.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
+		copy.poll_stale(self.key, budget.at(self.key), self.cap(waiter), waiter)
 	}
 
 	/// The budget the group went stale under while waiting for a copy to continue it.
@@ -679,17 +677,14 @@ impl Recover {
 		Some(reader.budget())
 	}
 
-	/// The groups the reader's ranges resolve to, `None` while a live join waits on a first
-	/// group, and its local exclusive cap: what a group moved onto another copy is judged
-	/// within, since that copy's own subscription starts at the switch's boundary, and the copy
-	/// the group moved off is capped there. `None` once the reader is gone. Registers `waiter`
-	/// for a move of the cap; [`Self::poll_budget`] already did for the ranges.
-	pub(in super::super) fn window(&self, waiter: &kio::Waiter) -> Option<(Option<Cover>, Option<u64>)> {
+	/// The reader's local exclusive cap, which a group moved onto another copy is judged below:
+	/// the copy it moved off is capped at the switch's boundary instead. `None` without one, or
+	/// once the reader is gone. Registers `waiter` for a move of the cap.
+	pub(in super::super) fn cap(&self, waiter: &kio::Waiter) -> Option<u64> {
 		let reader = self.reader.as_ref()?.upgrade()?;
 		let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
 		waiter.register(&mut reader.capped);
-		let cap = reader.groups.1;
-		Some((reader.window().groups().cloned(), cap))
+		reader.groups.1
 	}
 
 	/// The track can expose the answer through its cache before the pending

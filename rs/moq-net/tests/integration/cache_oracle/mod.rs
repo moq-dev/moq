@@ -63,7 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 7] = [
+const KNOWN: [Known; 6] = [
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14198",
 		cases: &[
@@ -76,15 +76,6 @@ const KNOWN: [Known; 7] = [
 		],
 	},
 	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14199",
-		cases: &[
-			("backfill_verdicts_after_handover", &[Rule::Cached]),
-			("group_taken_before_handover", &[Rule::Cached, Rule::Owed]),
-			("history_reader_handover", &[Rule::Cached]),
-			("oldest_range_after_handover", &[Rule::Cached]),
-		],
-	},
-	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14200",
 		cases: &[
 			("copy_past_its_max_age", &[Rule::Ended, Rule::Waiting]),
@@ -92,7 +83,6 @@ const KNOWN: [Known; 7] = [
 			("lapsed_copy_read_from_a_time", &[Rule::Expired]),
 			("lapsed_copy_served", &[Rule::Expired]),
 			("supersession_across_refetch", &[Rule::Expired]),
-			("verdict_behind_open_group", &[Rule::Expired]),
 		],
 	},
 	Known {
@@ -111,11 +101,7 @@ const KNOWN: [Known; 7] = [
 	},
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14202",
-		cases: &[
-			("drop_past_publisher_max_age", &[Rule::Old]),
-			("partly_received_drop", &[Rule::Ended]),
-			("verdict_outside_what_was_given_up", &[Rule::Agreed]),
-		],
+		cases: &[("verdict_outside_what_was_given_up", &[Rule::Agreed])],
 	},
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14203",

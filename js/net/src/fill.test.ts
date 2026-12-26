@@ -1871,6 +1871,55 @@ test("fill: an answer evicted again before its reader takes it is asked again", 
 	broadcast.close();
 });
 
+// A verdict outlives the group: asked again, a full cache would let the answer go and the reader
+// write it off without end. Mirrors the Rust
+// `a_refill_written_off_as_stale_is_not_asked_again_once_evicted`.
+test("fill: an answer written off as stale is not asked again once evicted", async () => {
+	using clock = manual();
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const write = (group: GroupProducer) => {
+		group.writeFrame({ payload: enc.encode("g"), timestamp: Timestamp.fromMillis(Number(group.start)) });
+		group.finish();
+	};
+	for (const key of [0n, 8n]) write(hooks.createEmpty(track, key));
+	const requests = track.requests();
+	const max = Duration.millis(500);
+	// A session's reader keeps no group past its budget.
+	const reader = hooks.serves(track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] }));
+	const drain = () => {
+		const got: bigint[] = [];
+		for (let group = reader.tryRecvGroup(); group; group = reader.tryRecvGroup()) got.push(group.start);
+		return got;
+	};
+	const asked = () => Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
+	drain();
+	const fill = defined(await asked());
+	expect([fill.start, fill.end]).toEqual([1n, 8n]);
+	write(defined(fill.accept(5n)));
+	fill.close();
+	expect(hooks.producerHoldsGroup(track, 5n)).toBe(true);
+
+	// Two seconds of media past it, over the reader's half second.
+	write(hooks.createEmpty(track, 2000n));
+	expect(drain()).toEqual([2000n]);
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	write(hooks.createEmpty(track, 2001n));
+	expect(hooks.producerHoldsGroup(track, 5n)).toBe(false);
+	expect(drain()).toEqual([2001n]);
+	// The gap below the new edge is asked, and nothing at or below the verdict.
+	const starts: bigint[] = [];
+	for (let next = await asked(); next; next = await asked()) {
+		starts.push(next.start);
+		next.close();
+	}
+	expect(starts.filter((start) => start < 9n)).toEqual([]);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 // A time in the pause past a whole group starts where it would with that group cached: the handler
 // answers with the group, the reader waits for it to end, and its End places the time past it, so
 // the group is never read. Mirrors the Rust `a_looked_up_group_ending_before_the_time_starts_past_it`.

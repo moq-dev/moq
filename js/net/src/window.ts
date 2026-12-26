@@ -1168,11 +1168,6 @@ export class Window {
 		return this.#named.first();
 	}
 
-	/** Where the run in range reaching past every group starts, undefined when none does. A live join that waits runs from 0. */
-	openFrom(): bigint | undefined {
-		return this.pending ? 0n : this.#groups.openFrom();
-	}
-
 	/** The exclusive end past every group in range, undefined when one stays open or a start waits. Nothing in range ends at 0. */
 	end(): bigint | undefined {
 		if (!this.settled) return undefined;
@@ -1513,6 +1508,17 @@ export class Budget {
 	/** The widest budget any group gets, counting a range not yet placed. */
 	widest(): number {
 		return this.#widest;
+	}
+
+	/** The widest budget any group in `[start, end)` gets. */
+	maxIn(start: bigint, end: bigint): number {
+		let widest = this.at(start);
+		for (let at = start; ; ) {
+			const [budget, next] = this.stretch(at);
+			widest = Math.max(widest, budget);
+			if (next === undefined || next >= end) return widest;
+			at = next;
+		}
 	}
 
 	/** Whether every group gets the same budget. */

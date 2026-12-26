@@ -1230,10 +1230,9 @@ fn a_nested_front_wakes_a_stale_check_on_each_switch() {
 	let routes = Producer::new();
 	let front = logical(&routes);
 	let track = front.consume();
-	let live = Arc::default();
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
-	let stale = || track.poll_stale(0, Duration::ZERO, None, &live, &waiter);
+	let stale = || track.poll_stale(0, Duration::ZERO, None, &waiter);
 	assert!(stale().is_pending());
 	let a = copy();
 	routes.serve(a.consume());
@@ -3177,6 +3176,68 @@ fn dropped(sub: &mut track::Subscriber) -> Vec<(std::ops::Range<u64>, StreamErro
 		runs.push((run, hole.error()));
 	}
 	runs
+}
+
+/// Only the backfill reads below the new route's resume point. Its answer must
+/// reach the reader once, whether a group still holds the fill or it already ran out.
+#[test]
+fn a_backfills_drop_reaches_the_reader_across_handover() {
+	for held in [false, true] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let mut sub = unlimited(&logical);
+		write(&a, 0);
+		assert_eq!(recv(&mut sub).start, 0);
+		write(&a, 5);
+		assert_eq!(recv(&mut sub).start, 5);
+		let b = wire_copy();
+		write(&b, 5);
+		routes.serve(b.consume());
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		write(&b, 3);
+		b.skip_groups(4..5);
+		let group = recv(&mut sub);
+		assert_eq!(group.start, 3);
+		if !held {
+			drop(group);
+		}
+		b.drop_groups(1..3);
+		assert!(sub.poll_recv_group(&fresh()).is_pending());
+		let mut runs = dropped(&mut sub);
+		runs.sort_by_key(|(run, _)| run.start);
+		assert_eq!(runs, [(1..3, StreamError::NotFound), (4..5, StreamError::Skip)]);
+		assert!(dropped(&mut sub).is_empty());
+	}
+}
+
+#[test]
+fn a_failed_backfill_cannot_give_up_the_next_routes_group() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = wire_copy();
+	routes.serve(a.consume());
+	let mut sub = unlimited(&logical);
+	write(&a, 0);
+	assert_eq!(recv(&mut sub).start, 0);
+	write(&a, 3);
+	assert_eq!(recv(&mut sub).start, 3);
+	let b = wire_copy();
+	write(&b, 3);
+	routes.serve(b.consume());
+	assert!(sub.poll_recv_group(&fresh()).is_pending());
+	b.drop_groups(1..3);
+	b.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+		.unwrap();
+	assert_eq!(dropped(&mut sub), []);
+	let c = wire_copy();
+	write(&c, 1);
+	write(&c, 2);
+	routes.serve(c.consume());
+	assert_eq!(drain(&mut sub, false), [2, 1]);
+	assert_eq!(dropped(&mut sub), []);
 }
 
 /// A switch caps the copy it replaces, which narrows that copy's ranges, so its record
@@ -10366,6 +10427,9 @@ async fn a_late_skip_on_a_kept_copy_wakes_the_read() {
 	let mut sub = sub.with_range(3..7);
 	assert_eq!(drain(&mut sub, false), [6]);
 	kio::clock::sleep(HOUR).await;
+	// 6 has superseded 2 for its whole budget. A closer successor starts 2's clock over.
+	write(&b, 3);
+	assert_eq!(drain(&mut sub, false), [3]);
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
 	assert!(sub.poll_recv_group(&waiter).is_pending(), "2 is still owed");

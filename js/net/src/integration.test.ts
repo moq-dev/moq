@@ -506,15 +506,15 @@ test("integration: lite-07 serves sparse ranges and a live join", async () => {
 			.subscribe({
 				ranges: [
 					{ start: 1n, end: 2n, order: "ascending" },
-					// The newest group starts at 9 ms, and 7 superseded 6 two milliseconds before it.
+					// Group 9, past the end, still ages it: 7 superseded 6 two milliseconds before it.
 					{ start: { live: { min: null, max: Duration.millis(2) } }, end: 8n, order: "ascending" },
 				],
 			})
 			.ordered();
 		// Covering the ranges ends the subscription upstream, and the read with its window.
 		const got: bigint[] = [];
-		for (let i = 0; i < 5; i++) got.push((await reader.nextGroup())?.start ?? -1n);
-		expect(got).toEqual([1n, 2n, 6n, 7n, 8n]);
+		for (let i = 0; i < 4; i++) got.push((await reader.nextGroup())?.start ?? -1n);
+		expect(got).toEqual([1n, 2n, 7n, 8n]);
 		expect(await reader.nextGroup()).toBeUndefined();
 		reader.close();
 	} finally {

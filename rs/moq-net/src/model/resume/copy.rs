@@ -682,27 +682,20 @@ pub(super) struct Retain<'a> {
 	pub(super) waiter: &'a kio::Waiter,
 }
 
-/// The serving copy's track, which judges the groups a copy it replaced still holds: within the
-/// reader's window and local cap, as a group moved onto it is (see [`Recover::poll_old`]). Its
-/// newer groups outside them, held for other readers, supersede nothing of the reader's.
+/// The serving copy's track, which judges the groups a copy it replaced still holds: below the
+/// reader's local cap, as a group moved onto it is (see [`Recover::poll_old`]).
 pub(super) struct Serving<'a> {
 	pub(super) track: Option<&'a track::Consumer>,
-	/// The reader's window's groups, `None` while a live join waits on a first group.
-	pub(super) groups: Option<&'a Cover>,
 	/// The reader's local exclusive cap.
 	pub(super) cap: Option<u64>,
-	/// The reader's index of the serving copy's live groups, kept across polls.
-	pub(super) live: &'a Arc<track::Live>,
 }
 
 impl Serving<'_> {
 	/// Whether group `key` fell a full `budget` behind the serving copy's live edge, as a reader
 	/// would judge it there, whether that copy holds it or not. Parks `waiter` until it may.
 	pub(super) fn stale(&self, key: u64, budget: Duration, waiter: &kio::Waiter) -> bool {
-		self.track.is_some_and(|track| {
-			let within = Some((self.groups.cloned(), self.cap));
-			track.poll_stale(key, budget, within, self.live, waiter).is_ready()
-		})
+		self.track
+			.is_some_and(|track| track.poll_stale(key, budget, self.cap, waiter).is_ready())
 	}
 }
 

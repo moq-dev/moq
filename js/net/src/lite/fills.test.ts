@@ -156,18 +156,20 @@ test("a shared recovery keeps the widest budget including history", async () => 
 		expect(ages).toEqual([max?.asMillis() ?? null]);
 		if (max !== null) {
 			// Only the early reader still needs the prefix after the other adopts OLD.
-			hooks.dropTrackGroups(track, 0n, 4n, staleHole(2000, 4n));
+			hooks.dropTrackGroups(track, 0n, 4n, staleHole(2000));
 			opened[0].refuse({ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) });
 			fills.poll(new Tail(), true);
 			expect(ages).toEqual([max.asMillis()]);
 			await clock.advance(Duration.ZERO);
 			fills.poll(new Tail(), true);
-			expect(ages).toEqual([max.asMillis(), null]);
-			expect(opened[1].groups).toEqual({ start: 0n, end: 2n });
+			// One as narrow as the verdict settles on it too, wherever its range ends.
+			const wider = max.asMillis() > 2000;
+			expect(ages).toEqual(wider ? [max.asMillis(), null] : [max.asMillis()]);
+			if (wider) expect(opened[1].groups).toEqual({ start: 0n, end: 2n });
 			opened[0].finish([{ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) }]);
 			await clock.advance(Duration.ZERO);
 			fills.poll(new Tail(), true);
-			expect(opened).toHaveLength(2);
+			expect(opened).toHaveLength(wider ? 2 : 1);
 		}
 		for (const reader of readers) reader.close();
 		fills.close();

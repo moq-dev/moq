@@ -829,7 +829,6 @@ impl Consumer {
 				capped: kio::WaiterList::new(),
 				groups_read: false,
 				withheld: None,
-				live: Arc::default(),
 				out: Vec::new(),
 				drops: RangeMap::new(),
 				stale_drops: false,

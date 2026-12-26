@@ -191,7 +191,7 @@ pub struct Control {
 	pub(super) target: Passive,
 }
 
-/// What a [`Control`] needs to republish a plain cursor's [`Published`] window.
+/// What a [`Control`] needs to republish a plain cursor's [`Published`] budget.
 #[derive(Clone)]
 pub(super) struct Republish {
 	pub(super) state: kio::ConsumerPassive<TrackState>,
@@ -199,8 +199,8 @@ pub(super) struct Republish {
 }
 
 impl Republish {
-	/// Resolve the ranges in `preferences` as the cursor will, and publish them under the
-	/// cap the cursor holds then, unless the cursor already published them or newer.
+	/// Resolve the ranges in `preferences` as the cursor will, and publish their budget, unless
+	/// the cursor already published them or newer.
 	pub(super) fn publish(&self, preferences: &Preferences) {
 		let Some(published) = self.published.upgrade() else {
 			return;
@@ -217,11 +217,11 @@ impl Republish {
 		let placed = |key: u64| placed.get(&key).copied();
 		let window = Window::keyed_placed(ranges, placed, state.latest_live(), &*state);
 		drop(state);
-		let runs = Servable::of(&window, &Arc::default());
 		if let Ok(mut current) = published.write()
 			&& current.revision < revision
 		{
-			*current = Published::new(runs, window.budget(), revision, current.cap);
+			current.budget = window.budget();
+			current.revision = revision;
 		}
 	}
 }
@@ -822,7 +822,7 @@ impl Subscriber {
 			(Inner::Plain(cursor), Reserved::Plain(peeked)) => {
 				let key = peeked.group.start;
 				cursor.advance_arrival(&peeked.group, peeked.arrival.expect("an unordered reservation"));
-				if let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) {
+				if let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable(), &kio::Waiter::noop()) {
 					cursor.write_off_stale(key, peeked.group.content(), &drift, Stale::Budget);
 				}
 			}
@@ -1057,14 +1057,16 @@ impl Subscriber {
 				let window = &cursor.filter.window;
 				let from = window.start().map_or(0, |start| start.max(cursor.min_key));
 				let state = &cursor.state;
+				let ranges = window
+					.is_settled()
+					.then(|| window.groups().map(std::borrow::Cow::Borrowed))
+					.flatten();
+				let placed = window.held();
 				let reader = Standing {
 					from,
 					handed,
 					held,
-					ranges: window
-						.is_settled()
-						.then(|| window.groups().map(std::borrow::Cow::Borrowed))
-						.flatten(),
+					ranges,
 					reports: cursor.drops.is_some(),
 				};
 				let skips: Option<&dyn SkipLookup> = cursor.drops.is_none().then_some(state);
@@ -1079,7 +1081,7 @@ impl Subscriber {
 				if cursor.record.crowded() {
 					let mut gaps = cursor.record.gaps();
 					cursor.look_up_gaps(&mut gaps);
-					cursor.record.judge_gaps(gaps, cursor.drops.is_some());
+					cursor.record.judge_gaps(gaps, cursor.drops.is_some(), Some(placed));
 				}
 			}
 			Inner::Resume(resume, logical) => {
@@ -1088,6 +1090,22 @@ impl Subscriber {
 				resume.settle_record(handed, held, reports, &mut logical.record, || {
 					state.read().cache.clone()
 				});
+			}
+		}
+	}
+
+	/// Judge the gaps against the current placed ranges before a publisher edits them.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "used by async publisher runs"))]
+	pub(crate) fn judge_current_gaps(&mut self, reports: bool) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let placed = cursor.filter.window.held();
+				let mut gaps = cursor.record.gaps();
+				cursor.look_up_gaps(&mut gaps);
+				cursor.record.judge_gaps(gaps, reports, Some(placed));
+			}
+			Inner::Resume(resume, logical) => {
+				resume.judge_current_gaps(&mut logical.record, reports);
 			}
 		}
 	}
@@ -1208,7 +1226,7 @@ impl Subscriber {
 		let budget = asked.clone().clamped(state.max_age_bound());
 		let local = unread
 			.after_expiry
-			.map(|waiter| (cursor.servable.below(unread.end), waiter));
+			.map(|waiter| (cursor.servable().below(unread.end), waiter));
 		let eligible = |key: u64| {
 			key >= floor
 				&& super::super::subscription::before_end(key, unread.end)
@@ -1222,7 +1240,7 @@ impl Subscriber {
 						&& state
 							.poll_stale(
 								key,
-								&cursor.servable,
+								&cursor.servable(),
 								match state.keeps(key, cursor.filter.joined.at()) {
 									true => state.max_age_bound().unwrap_or(Duration::MAX),
 									false => budget.at(key),
@@ -1869,7 +1887,7 @@ impl Subscriber {
 
 	/// The first drop of `run` this subscriber's track holds that settles it, with why, which a
 	/// start lowered to it owes once [`Self::untell`] forgot it: a stale one only under the
-	/// budget and coverage its drop scan judges by. A front's reader reads its retained skips and
+	/// budget and groups its drop scan judges by. A front's reader reads its retained skips and
 	/// its serving copy's drops, less what another copy may still deliver, as its polls report
 	/// them. Looked up one at a time, so a caller walking a long history holds none of it.
 	/// Pending, parking `waiter`, while a front's serving route has yet to answer: no verdict is
@@ -1882,10 +1900,9 @@ impl Subscriber {
 	) -> Poll<Option<(ops::Range<u64>, Hole)>> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
-				let coverage = cursor.coverage();
 				let state = cursor.state.read();
 				let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
-				Poll::Ready(state.next_settled_drop(run, &budget, &coverage))
+				Poll::Ready(state.next_settled_drop(run, &budget, cursor.judged()))
 			}
 			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered, waiter),
 		}
@@ -1973,7 +1990,7 @@ impl Subscriber {
 		match &self.inner {
 			Inner::Plain(cursor) => {
 				let state = cursor.state.read();
-				state.find_servable(&cursor.servable.below(cap), 0, true, |slot| {
+				state.find_servable(&cursor.servable().below(cap), 0, true, |slot| {
 					slot.succeeds().then_some(slot.group.start)
 				})
 			}
@@ -1984,7 +2001,11 @@ impl Subscriber {
 	/// Whether a successor below the copy's cap starts this reader's wall clock for `key`.
 	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().arrival(key, &cursor.servable.below(cap)).is_some(),
+			Inner::Plain(cursor) => cursor
+				.state
+				.read()
+				.arrival(key, &cursor.servable().below(cap))
+				.is_some(),
 			Inner::Resume(resume, _) => resume.has_successor(key, cap),
 		}
 	}
@@ -1993,7 +2014,7 @@ impl Subscriber {
 	/// taken now, so a walk over many keys resolves the edge once; see [`Taking::may_take`].
 	pub(in super::super) fn taking(&self) -> Taking<'_> {
 		let drift = match &self.inner {
-			Inner::Plain(cursor) => match cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) {
+			Inner::Plain(cursor) => match cursor.poll_drift(&cursor.servable(), &kio::Waiter::noop()) {
 				Poll::Ready(Ok(drift)) => Some(drift),
 				_ => None,
 			},
@@ -2071,6 +2092,16 @@ impl Subscriber {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().max_age_bound(),
 			Inner::Resume(resume, _) => resume.max_age_bound(),
+		}
+	}
+
+	/// The local cache ceiling, when it rather than the publisher's max age is what bounds this
+	/// reader: a verdict under it is this hop's own, since upstream may still hold the group.
+	#[cfg(feature = "async")]
+	pub(crate) fn ceiling(&self) -> Option<Duration> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().stale_naming_bound(),
+			Inner::Resume(resume, _) => resume.ceiling(),
 		}
 	}
 
@@ -2443,7 +2474,7 @@ impl Subscriber {
 		if keys.is_empty() {
 			return None;
 		}
-		let edge = state.drift_edge(&cursor.servable);
+		let edge = state.drift_edge(&cursor.servable());
 		state.walked(keys).rev().map(|(&key, _)| key).find(|&key| {
 			!delivered.contains(key)
 				&& cursor.filter.window.contains(key)

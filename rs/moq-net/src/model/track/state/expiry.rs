@@ -204,10 +204,9 @@ impl TrackState {
 	/// every candidate below it and above none at or past it. Recomputing per candidate
 	/// would make walking a backlog of N groups off in one poll cost O(N^2).
 	///
-	/// Bounded because a group can only be late relative to data that would actually be
-	/// served in its place: a reader capped by [`Subscriber::with_range`] can't jump past
-	/// the cap, and one reading disjoint ranges never reads the gap between them, so the
-	/// groups it still wants aren't stale just because the track ran on.
+	/// Bounded only by the cap: a reader held below one by [`Subscriber::with_range`] can't jump
+	/// past it, so the groups it still wants aren't stale just because the track ran on. The
+	/// subscription's own ranges bound nothing, however soon they end.
 	/// Fetched backfill is absent from `arrival`, so it cannot age subscription content
 	/// as though it were a live replacement.
 	pub(in crate::model::track) fn live_edge(&self, servable: &Servable) -> Option<PresentationEdge> {
@@ -234,7 +233,7 @@ impl TrackState {
 		Edge {
 			presentation: WholeEdge::default(),
 			whole: WholeEdge::default(),
-			servable: servable.clone(),
+			servable: *servable,
 		}
 	}
 
@@ -309,8 +308,7 @@ impl TrackState {
 	}
 
 	/// The first live-feed group at or above `from` that `servable` covers for which `f`
-	/// answers, lowest first or, with `rev`, highest first: one lookup for a single run, and
-	/// the reader's index of the live groups among several.
+	/// answers, lowest first or, with `rev`, highest first.
 	pub(in crate::model::track) fn find_servable<'a, R>(
 		&'a self,
 		servable: &Servable,
@@ -318,34 +316,15 @@ impl TrackState {
 		rev: bool,
 		mut f: impl FnMut(&'a Slot) -> Option<R>,
 	) -> Option<R> {
-		match servable {
-			Servable::Run { start, end } => {
-				let from = from.max(*start);
-				// A range ending before it starts would panic, and holds nothing anyway.
-				if end.is_some_and(|end| end < from) {
-					return None;
-				}
-				let end = end.map_or(Bound::Unbounded, Bound::Excluded);
-				let mut live = self.live((Bound::Included(from), end));
-				match rev {
-					true => live.rev().find_map(|(_, slot)| f(slot)),
-					false => live.find_map(|(_, slot)| f(slot)),
-				}
-			}
-			Servable::Runs(several) => {
-				let hi = match several.cap {
-					Some(cap) => cap.checked_sub(1)?,
-					None => u64::MAX,
-				};
-				if from > hi {
-					return None;
-				}
-				// Through the reader's index of the live groups among its runs.
-				several
-					.live
-					.find(self, &several.groups, from, hi, rev, &mut f)
-					.map(|(_, found)| found)
-			}
+		// A range ending before it starts would panic, and holds nothing anyway.
+		if servable.end.is_some_and(|end| end < from) {
+			return None;
+		}
+		let end = servable.end.map_or(Bound::Unbounded, Bound::Excluded);
+		let mut live = self.live((Bound::Included(from), end));
+		match rev {
+			true => live.rev().find_map(|(_, slot)| f(slot)),
+			false => live.find_map(|(_, slot)| f(slot)),
 		}
 	}
 
@@ -410,25 +389,12 @@ impl TrackState {
 	) -> Option<(u64, Timestamp)> {
 		self.timescale()?;
 		let from = key.checked_add(1)?;
-		let (from, end) = match servable {
-			Servable::Run { start, end } => (from.max(*start), *end),
-			Servable::Runs(runs) => (from, runs.cap),
-		};
-		if end.is_some_and(|end| end <= from) {
+		if servable.end.is_some_and(|end| end <= from) {
 			return None;
 		}
-		let hi = end.map_or(Bound::Unbounded, Bound::Excluded);
+		let hi = servable.end.map_or(Bound::Unbounded, Bound::Excluded);
 		let stamps = self.data.stamps.read().unwrap_or_else(PoisonError::into_inner);
-		let mut candidates = stamps.range((Bound::Included(from), hi));
-		while let Some((&at, &stamp)) = candidates.next() {
-			// Jump between the two indexes so neither excluded stamps nor empty runs cost a scan.
-			if let Servable::Runs(runs) = servable
-				&& !runs.groups.contains(at)
-			{
-				let next = runs.groups.first(at, end.map_or(u64::MAX, |cap| cap - 1))?;
-				candidates = stamps.range((Bound::Included(*next.start()), hi));
-				continue;
-			}
+		for (&at, &stamp) in stamps.range((Bound::Included(from), hi)) {
 			// A fetched copy leaves the live departure at its key intact.
 			if let Some(slot) = self.data.lookup.get(&at).filter(|slot| slot.visible)
 				&& (!slot.succeeds()
@@ -624,13 +590,12 @@ impl TrackState {
 	}
 
 	/// Whether group `key` is past the track's max age against the whole track, where the
-	/// edge's window stops short of it: a reader whose drift is measured within a window that
-	/// ends before the track does, such as a bounded range, still never gets a group a fetch of
-	/// it refuses as old. Its own budget only ever judges within its window; the max age is the
-	/// publisher's, and holds whatever follows the window. Within it, the reader's budget, never
-	/// wider than the max age, already judges what this would.
+	/// reader's cap stops short of it: its own budget only ever judges below its cap, but the max
+	/// age is the publisher's, and holds whatever follows the cap, so the reader never gets a
+	/// group a fetch of it refuses as old. Below the cap, the reader's budget, never wider than
+	/// the max age, already judges what this would.
 	pub(in crate::model::track) fn aged_past(&self, key: u64, edge: &Edge) -> bool {
-		let Some(bound) = self.max_age_past(key, &edge.servable) else {
+		let Some(bound) = self.max_age_past(&edge.servable) else {
 			return false;
 		};
 		let all = Edge {
@@ -643,10 +608,10 @@ impl TrackState {
 		self.drifted(key, &all, bound)
 	}
 
-	/// The track's max age, when `servable` stops short of the whole track past `key`, so that
-	/// judging against the rest of it may convict more; see [`Self::aged_past`].
-	pub(in crate::model::track) fn max_age_past(&self, key: u64, servable: &Servable) -> Option<Duration> {
-		servable.short(key).then(|| self.max_age_bound()).flatten()
+	/// The track's max age, when `servable` stops short of the whole track, so that judging
+	/// against the rest of it may convict more; see [`Self::aged_past`].
+	pub(in crate::model::track) fn max_age_past(&self, servable: &Servable) -> Option<Duration> {
+		servable.end.and_then(|_| self.max_age_bound())
 	}
 
 	/// Whether `budget` gave up group `key`, whose head a fill still owes, parking `waiter` on
@@ -746,18 +711,18 @@ impl TrackState {
 			.unwrap_or(0)
 	}
 
-	/// The first drop of `run` this track holds that settles a reader within `budget` reading
-	/// `coverage`, with why. Clip stale runs to the suffix the reader's drop scan reports.
+	/// The first drop of `run` this track holds that settles a reader within `budget`
+	/// judging against `judged`, with why; see [`settled`].
 	pub(in crate::model::track) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,
 		budget: &Budget,
-		coverage: &Coverage,
+		judged: Option<Servable>,
 	) -> Option<(ops::Range<u64>, Hole)> {
 		self.data.drops.map.overlapping(&run).find_map(|(held, hole)| {
 			let part = held.start.max(run.start)..held.end.min(run.end);
-			let start = settled_from(budget, coverage, &part, hole)?;
-			Some((start..part.end, hole.clone()))
+			let part = settled(budget, judged, part, hole).into_iter().next()?;
+			Some((part, hole.clone()))
 		})
 	}
 
@@ -897,7 +862,7 @@ impl TrackState {
 		// Past the track's max age against the whole track, as [`Self::aged_past`] judges it.
 		// Parked on the whole track's successor and edge, which a landing above `key` the
 		// caller parks on reaches too.
-		if let Some(bound) = self.max_age_past(key, servable)
+		if let Some(bound) = self.max_age_past(servable)
 			&& self.poll_drifted_wall(key, &Servable::ALL, bound, None, waiter, wall)
 		{
 			return Some(Stale::MaxAge);

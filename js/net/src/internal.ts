@@ -38,7 +38,7 @@ import type {
 	Subscription,
 	WireRecord,
 } from "./track.ts";
-import { max, min, UNBOUNDED } from "./util/key.ts";
+import { max, min } from "./util/key.ts";
 import type { Budget, Holdings, Resolved, Window } from "./window.ts";
 import type { Advertised, Advertisements, FetchState } from "./wire.ts";
 
@@ -441,45 +441,40 @@ export function holeError(hole: Hole): Error {
 	}
 }
 
-/** The groups a reader reads, and the exclusive end it stops at; undefined before its ranges resolve. */
+/**
+ * The groups a reader reads, which its memoized walks hold for, and the local exclusive end it is
+ * judged below; undefined before its ranges resolve.
+ */
 export type Coverage = { runs: readonly Run[]; cap?: bigint } | undefined;
 
 /**
  * Whether `run` settles a reader judging under `budget` with `coverage`. Any run but a received
- * stale one does. A stale verdict holds for a reader no wider than the budget it was judged under
- * that reads every group above the run's start: its own successor and edge are then no older than
- * those the verdict was judged against, since a group's verdict looks only above it. An uncapped
- * reader reads them past the live edge; a capped one only when the upstream judged within the very
- * cap it has (`run.cap`), else the verdict may rest on groups above the cap it never sees. A reader
- * whose budget varies by group is held to its widest. Mirrors the Rust `settles`.
+ * stale one does. A stale verdict holds for a reader no wider than the budget it was judged under,
+ * whatever its ranges: it is judged against every group above, as the upstream judged it, and any
+ * group landing since only ages it further. A capped reader has yet to see the groups past its cap,
+ * so it settles only on a verdict judged within that very cap (`run.cap`), and one whose ranges are
+ * not placed yet settles on none. A reader whose budget varies by group is held to its widest over
+ * the run; see {@link settled} for the parts that settle on their own.
+ * Mirrors the Rust `settles`.
  */
 export function settles(run: Run & Hole, budget: Budget, coverage: Coverage): boolean {
 	if (run.maxAge === undefined) return true;
-	if ((budget.isUniform() ? budget.at(run.start) : budget.widest()) > run.maxAge) return false;
-	if (coverage === undefined) return false;
-	const { cap } = coverage;
-	if (cap !== undefined && run.cap !== cap) return false;
-	const above = run.start + 1n;
-	const end = cap ?? UNBOUNDED;
-	if (above >= end) return true;
-	const held = coverage.runs.find((run) => run.start <= above && above < run.end);
-	return held !== undefined && held.end >= end;
+	if (budget.maxIn(run.start, run.end) > run.maxAge) return false;
+	return coverage !== undefined && (coverage.cap === undefined || run.cap === coverage.cap);
 }
 
 /**
- * Where `run` starts settling a reader judging under `budget` with `coverage`: its start, or else
- * the start of one of the reader's ranges inside it, that piece judged as a run of its own, since the
- * keys below it lie outside what the reader reads. Undefined when no part of it settles the reader;
- * see {@link settles}. Mirrors the Rust `settled_from`.
+ * The parts of `run` that settle the reader, lowest first: `run` whole, or cut where its budget
+ * changes, so history beside a live join never has the join ask again for what expired under it.
+ * Everything folding, adopting, or asking past a drop cuts it here, so no part one of them takes as
+ * settled goes unreported by another; see {@link settles}. Mirrors the Rust `settled`.
  */
-export function settledFrom(run: Run & Hole, budget: Budget, coverage: Coverage): bigint | undefined {
-	if (settles(run, budget, coverage)) return run.start;
-	for (const held of coverage?.runs ?? []) {
-		if (held.start <= run.start) continue;
-		if (held.start >= run.end) break;
-		if (settles({ ...run, start: held.start }, budget, coverage)) return held.start;
-	}
-	return undefined;
+export function settled<T extends Run & Hole>(run: T, budget: Budget, coverage: Coverage): T[] {
+	if (run.maxAge === undefined) return [run];
+	return budget
+		.runs(run.start, run.end)
+		.map(([part]) => ({ ...run, ...part }))
+		.filter((part) => settles(part, budget, coverage));
 }
 
 /** A run of keys given up, with why. */
@@ -695,15 +690,11 @@ export interface ReadGroupFrame {
 }
 
 /**
- * The groups a group moved onto another copy is judged within: its logical reader's window below
- * that reader's cursor cap. Not the copy's own, which a route switch starts at its boundary.
+ * What a group moved onto another copy is judged by: its logical reader's budget and cursor cap.
+ * Not the cap of the copy it moved off, which a route switch puts at its boundary.
  */
 export interface Within {
-	next: (from: bigint) => bigint | undefined;
-	contains: (key: bigint) => boolean;
 	end: () => bigint | undefined;
-	/** Where the reader's window runs past every group from (see `Window.openFrom`). */
-	openFrom: () => bigint | undefined;
 	/** How long each group stays worth delivering, as the logical reader's own ranges set it. */
 	budget: () => Budget;
 	/** What can change either. */
@@ -749,6 +740,16 @@ export interface Latest {
 	through?: bigint;
 }
 
+/**
+ * A reader's group cursor: an inclusive start, an exclusive end, and the local cap alone, below which
+ * every group counts toward drift whatever the ranges read.
+ */
+export interface ReadCursor {
+	start: bigint;
+	end?: bigint;
+	cap?: bigint;
+}
+
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
 	/** Whether a containing front judged this arrival stale on another copy. */
@@ -765,8 +766,8 @@ export interface ResumeShell {
 	 * restated. Mirrors the Rust `Change::Edit` against `Change::All`.
 	 */
 	retuned(): boolean;
-	/** The reader's group cursor: an inclusive start and an exclusive end. */
-	readonly cursor: Getter<{ start: bigint; end?: bigint }>;
+	/** The reader's group cursor. */
+	readonly cursor: Getter<ReadCursor>;
 	/** Settles once the logical track ends. */
 	readonly closed: GetPromise<Error | null>;
 	/** The properties the first copy committed, if any yet. */
@@ -1969,7 +1970,7 @@ interface Hooks {
 	/**
 	 * Whether this subscriber's budget gives up on `key`, or the publisher's max age alone for a
 	 * `fetched` group, judged by its successor; see {@link expireGroup}. Successors count within
-	 * `within` when given, else within this subscriber's window below its cursor's cap.
+	 * `within` when given, else below this subscriber's own cap.
 	 */
 	staleAt: (subscriber: Subscriber, key: bigint, fetched?: boolean, within?: Within) => Expiry;
 	/**

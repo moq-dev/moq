@@ -256,17 +256,18 @@ async fn drain(reader: &mut track::Subscriber, got: &mut BTreeSet<u64>) {
 	}
 }
 
+/// The end bounds what is delivered, not what ages it: the budget still reaches back from group 9.
 #[kio::test]
-async fn a_bounded_live_join_ignores_newer_groups_beyond_its_end() {
+async fn a_bounded_live_join_expires_against_newer_groups_beyond_its_end() {
 	let chain = Chain::new(VERSION, false).await;
 	let mut live = chain.subscribe(NARROW).await;
 	assert_eq!(received(&mut live).await, (6..GROUPS).collect());
 	let mut bounded = chain
-		.read(Subscription::default().with_ranges([keys(..=4)]).with_max(NARROW))
+		.read(Subscription::default().with_ranges([keys(..=7)]).with_max(NARROW))
 		.await;
 	let mut got = BTreeSet::new();
 	drain(&mut bounded, &mut got).await;
-	assert_eq!(got, (1..5).collect());
+	assert_eq!(got, (6..8).collect());
 	assert!(bounded.recv_group().await.unwrap().is_none());
 }
 

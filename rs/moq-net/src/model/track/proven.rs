@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ops;
-use std::sync::Arc;
 use std::time::Duration;
 
 use rangemap::RangeInclusiveSet;
@@ -50,24 +49,15 @@ pub(super) struct Basis {
 }
 
 impl Basis {
-	/// Whether the window and edges still support the same verdicts.
+	/// Whether the cap and edges still support the same verdicts.
 	fn holds(&self, now: &Self) -> bool {
-		same(&self.servable, &now.servable)
+		self.servable == now.servable
 			&& self.bound == now.bound
 			&& self.floor == now.floor
 			&& self.rankings == now.rankings
 			&& self.owed == now.owed
 			&& ahead(self.edge, now.edge)
 			&& ahead(self.whole, now.whole)
-	}
-}
-
-/// Whether `a` and `b` are the same servable groups, the window's snapshot compared only
-/// when it was taken again.
-fn same(a: &Servable, b: &Servable) -> bool {
-	match (a, b) {
-		(Servable::Runs(a), Servable::Runs(b)) if Arc::ptr_eq(a, b) => true,
-		_ => a == b,
 	}
 }
 

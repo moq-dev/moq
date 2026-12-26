@@ -1275,8 +1275,8 @@ test("a local ordered reader ends its wait however a handler answers", async () 
 
 // A bounded range judges its last group against the track's max age past its end, as a fetch of it
 // does: one with no end of its own whose successor puts it past the max age is old, though nothing
-// in the range follows it. One within the max age is served, and the reader's own budget still
-// judges only within its range. Mirrors the Rust `a_bounded_range_refuses_its_last_group_past_max_age`.
+// in the range follows it. One within the max age is served. The reader's own budget judges past its
+// range too, but not past its local cap. Mirrors the Rust `a_bounded_range_refuses_its_last_group_past_max_age`.
 test("a bounded range refuses its last group past max age", () => {
 	for (const [edge, want] of [
 		[2500, "gap 0..1 (old)"],
@@ -1299,9 +1299,13 @@ test("a bounded range refuses its last group past max age", () => {
 			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }, { start: 2n }] }))
 			.ordered();
 		expect(items(tail)).toEqual([want, "group 2"]);
-		// The reader's own budget still judges only within its range.
 		const zero = producer.subscribe(superseding(0n)).ordered();
-		expect(items(zero)).toEqual([want]);
+		expect(items(zero)).toEqual(["gap 0..1 (old)"]);
+		const capped = producer
+			.subscribe(superseding())
+			.withRange({ end: { excluded: 1n } })
+			.ordered();
+		expect(items(capped)).toEqual([want]);
 	}
 });
 
