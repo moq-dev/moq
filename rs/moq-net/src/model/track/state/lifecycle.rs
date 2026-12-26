@@ -420,7 +420,10 @@ impl TrackState {
 	/// subscription feeds a group in it, whose groups here are the groups themselves however old
 	/// the live edge is. An open window still waits for the feed.
 	pub(in crate::model::track) fn serves_bounded(&self, window: &Window) -> bool {
-		self.readable() || window.end().is_some() && !self.data.upstream.fed.feeds_any(window)
+		self.readable()
+			|| window.end().is_some()
+				&& (!self.data.upstream.fed.feeds_any(window)
+					|| matches!(self.data.upstream.feed, Feed::Answered { .. }))
 	}
 
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up

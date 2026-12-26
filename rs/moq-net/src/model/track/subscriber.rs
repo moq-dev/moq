@@ -493,6 +493,15 @@ impl Subscriber {
 			Inner::Plain(cursor) => cursor.parked(idle::Walk::new(scan.ordered()), waiter),
 			Inner::Resume(resume, _) => resume.parked(idle::Walk::new(scan.ordered()), waiter),
 		};
+		if parked {
+			if let Inner::Plain(cursor) = &self.inner
+				&& cursor.stale != stats::Content::default()
+				&& self.stats.is_tagged()
+			{
+				self.count_stale(&self.stats.meter());
+			}
+			return Poll::Pending;
+		}
 		let res = self.poll_group_unsettled(scan, admit, waiter);
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
@@ -503,9 +512,7 @@ impl Subscriber {
 			}
 			_ => None,
 		};
-		if !parked {
-			self.settle_record(handed);
-		}
+		self.settle_record(handed);
 		// Nothing would wake a parked read for what this settle found.
 		match self.exceeded() {
 			Some(err) if res.is_pending() => Poll::Ready(Err(err)),
