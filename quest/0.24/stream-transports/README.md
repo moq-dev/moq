@@ -22,7 +22,7 @@ Facts from the 2026-10-22 audit, so quests don't re-litigate them:
   qmux micro-bench (`rs/qmux/examples/bench.rs`) echoes one message at a time
   over loopback, swept over transport x sessions x message size, and reports
   process CPU per message, which is one record up to the 16382-byte default
-  maximum record size. `bench/README.md` covers both.
+  maximum record size. `bench/workloads/README.md` and `bench/rust/README.md` cover them.
 - The relay accepts WebSocket through axum and hyper (`axum-server`,
   tokio-rustls), answers the upgrade itself, and hands the upgraded socket to
   qmux (`rs/moq-relay/src/websocket.rs`). Since
@@ -146,7 +146,7 @@ Decided 2026-10-31 (maintainer), in
 - **`just bench-relay` keeps all five transports by default, `tls` included.** A base
   without `listen.tcp.tls`, such as `origin/release` today, fails at its first
   `tls` case, so pass `"quic ws wss tcp"` until a release includes it
-  (`bench/README.md`). Probing the base relay first would mean building it
+  (`bench/workloads/README.md`). Probing the base relay first would mean building it
   before its rounds, and a QUIC-only default would hide the transports this line
   measures.
 - **The longer bench is accepted.** The relay phase grew from 2 cases to 11,

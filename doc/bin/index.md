@@ -29,7 +29,7 @@ Each ships inside `moq-cli` as `moq import <gateway>`, and all but RTSP as `moq 
 | [SRT](/bin/srt) | Accept SRT contribution; serve SRT to players; pull from or push to a remote SRT endpoint. |
 | [WebRTC](/bin/webrtc) | WHIP ingest and WHEP playback in either HTTP role. |
 | [HLS](/bin/hls) | Serve HLS and DASH once the catalog declares a join interval, or import a live HLS playlist. |
-| [RTSP](/bin/cli#import) | Pull an IP camera's H.264/H.265 and AAC from its own network. |
+| [RTSP](/bin/cli/import) | Pull an IP camera's H.264/H.265 and AAC from its own network. |
 
 ## Plugins
 

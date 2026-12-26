@@ -12,7 +12,7 @@ neither is reachable today: every distribution builds default features, and
 Nix (`cargoExtraArgs = "-p moq-cli"`), Docker, winget, and
 `cargo install moq-cli` all build defaults, so `moq import capture` and
 `moq play` are unreachable for everyone who does not build from source. That
-is a packaging gap, not a documentation one: `doc/bin/cli.md` already
+is a packaging gap, not a documentation one: `doc/bin/cli/capture.md` already
 documents the `--features capture` build.
 
 Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit), superseding the
@@ -25,7 +25,7 @@ libraries at runtime, keeping individual opt-out flags for minimal
 `default-features = false` builds (rejected: keeping defaults lean and requiring
 `--features full`). Every distribution (`cargo install moq-cli`, Nix, Docker,
 winget, Homebrew, and release binaries) therefore ships capture and playback out
-of the box without a separate `full` feature. Update `doc/bin/cli.md`
+of the box without a separate `full` feature. Update `doc/bin/cli/capture.md`
 accordingly.
 
 The individual sub-features stay, so a self-compiler can still pick a subset
@@ -57,7 +57,7 @@ from the implementing host, split or record the Pi 4 hardware run as a
 once `capture` and `play` are in `default`, `release-binary.yml` needs no extra
 feature flag for them.
 
-Add a board hardware note to `doc/bin/cli.md` next to the capture build
+Add a board hardware note to `doc/bin/cli/capture.md` next to the capture build
 instructions: Raspberry Pi 5 has no video encoder and Jetson Orin Nano ships
 without NVENC; Pi 4, CM4, and Zero 2 W encode through kernel V4L2 M2M, while
 Jetson Orin NX and above require NVIDIA's userspace `libnvv4l2`/NVMM path

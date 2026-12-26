@@ -55,7 +55,7 @@ Steps:
     `--connect-websocket-enabled`, `--web-ws`) overridable with `=false`.
 - **Docs, migration, and tests**:
   - Update `rs/moq-cli/MIGRATE.md`, `rs/moq-relay/MIGRATE.md`,
-    `rs/moq-tokio/MIGRATE.md`, and CLI/relay docs (`doc/bin/cli.md`,
+    `rs/moq-tokio/MIGRATE.md`, and CLI/relay docs (`doc/bin/cli.md`, `doc/bin/cli/*.md`,
     `doc/bin/relay/config.md`).
   - Mark the PR with `!` and document the removed `moq` flags and unified
     boolean flag syntax under `## Impact`.

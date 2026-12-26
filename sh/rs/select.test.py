@@ -735,6 +735,7 @@ class SelectTest(unittest.TestCase):
             ("test/max-age/client.ts", "moq-tokio"),
             # The pages their specs and routes are checked against.
             ("doc/bin/cli.md", "moq-cli"),
+            ("doc/bin/cli/added.md", "moq-cli"),
             ("doc/bin/relay/http.md", "moq-relay"),
             ("rs/moq-cli/README.md", "moq-cli"),
             ("rs/moq-relay/README.md", "moq-relay"),

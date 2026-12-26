@@ -8,7 +8,7 @@ if [[ $# != 1 ]]; then
     exit 2
 fi
 # The measured groups write a report for the benchmark site; bindings run as an
-# unmeasured smoke check (see bench/README.md).
+# unmeasured smoke check (see bench/bindings/README.md).
 case "$1" in
     bindings) report= ;;
     rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-relay-burst | rust-relay-sim | rust-gateways | rust-extra | rust-standalone | rust-uring) report=rust ;;
@@ -69,7 +69,7 @@ fi
 source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
 
 # Time one label's benchmarks with swole, paired with the base when there is one, keeping
-# every measure in its report (see bench/README.md). When a pair fails, as when the base's
+# every measure in its report (see bench/weekly/README.md). When a pair fails, as when the base's
 # benchmark panics, the head is timed alone: if that passes, the label is listed in
 # `unpaired` so the night keeps its trend points and the gate fails after the upload.
 swole() {
@@ -137,7 +137,7 @@ fi
 case "$1" in
     # Ignored benchmark tests under nextest, all in release builds and one at a time, so
     # none measures beside another. Each prints CSV tables whose unit-suffixed columns
-    # the report records (see bench/README.md). A release build links every test binary
+    # the report records (see bench/weekly/README.md). A release build links every test binary
     # with fat LTO, so each group is one build of only the targets holding its benchmarks,
     # and the transport stack and the crates above it split across jobs.
     rust-test)

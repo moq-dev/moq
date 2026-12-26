@@ -21,7 +21,7 @@ Steps:
    - Ensure software H.264 encoding works out of the box when no hardware encoder is available (evaluate enabling pure-Rust `kodecs-h264-encode` in `default` and check binary size impact with `just rs` / `sh/size/`; keep `default-features = false` minimal).
    - Add a round-trip test publishing `import testsrc` through an in-process relay and decoding frames via `play` / `export`.
 3. **Update docs**:
-   - Document `import testsrc` and default terminal playback in `doc/bin/cli.md`, `rs/moq-cli/README.md`, and `README.md` (and note `play-terminal` in `quest/parked/cli-packaging.md` once it is free of PR conflicts).
+   - Document `import testsrc` and default terminal playback in `doc/bin/cli/import.md`, `doc/bin/cli/play.md`, `rs/moq-cli/README.md`, and `README.md` (and note `play-terminal` in `quest/parked/cli-packaging.md` once it is free of PR conflicts).
    - Verify with `just ci` (including cross-lint for macOS/Windows).
 
 Public API: none (`moq-cli` is a binary crate; additive `play-terminal` Cargo feature and additive `import testsrc` subcommand). Wire: none.

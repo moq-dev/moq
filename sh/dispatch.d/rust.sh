@@ -10,7 +10,7 @@
 # last: the relay's configs, unit, and NixOS module, the pages their
 # specs are checked against, the scripts the tests run, and the vectors the
 # tests share with JS and the docs.
-module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|doc/bin/(cli|relay/(config|http))\.md$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$)' \
+module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|doc/bin/cli/|doc/bin/(cli|relay/(config|http))\.md$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
 # A crate change can break a fence too, but selecting every rs/ diff cost the

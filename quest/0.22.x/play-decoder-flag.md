@@ -16,7 +16,7 @@ Decided 2026-12-25 (maintainer): ✅ add `--decoder <auto|hardware|software|NAME
 2. **Tests (`rs/moq-cli/src/play/args/test.rs`)**:
    - Verify parsing `auto` (default), `hardware`, `software`, and named backends (e.g. `kodecs-h264`), that `Args::config` sets `config.video.backend` accordingly, that unknown backend names and `--decoder software --video-codec h265|av1` fail validation, and that `--decoder software` / `--decoder kodecs-h264` does not conflict with `--vaapi-device` / `MOQ_VAAPI_DEVICE` or `--v4l2-decoder` / `MOQ_V4L2_DECODER`.
 3. **Docs and checks**:
-   - Document `--decoder` for `moq play` in `doc/bin/cli.md`, including that software decoding covers H.264, plus VP8/VP9 when built with the `vpx` feature.
+   - Document `--decoder` for `moq play` in `doc/bin/cli/play.md`, including that software decoding covers H.264, plus VP8/VP9 when built with the `vpx` feature.
    - Run `just api-diff --deny` and `just check`.
 
 Public API: additive CLI flag (`moq play --decoder`). Wire: none.

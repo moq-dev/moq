@@ -179,7 +179,7 @@ kt-fix:
 kt-generate:
     bash ../sh/kt/generate.sh
 
-# Run the binding benchmark's Kotlin runner (see bench/README.md) on a release build.
+# Run the binding benchmark's Kotlin runner (see bench/bindings/README.md) on a release build.
 [working-directory("kt")]
 kt-bench:
     bash ../sh/kt/bench.sh
@@ -259,7 +259,7 @@ py-build:
     uv sync --locked --no-install-workspace
     just sdk py-_develop
 
-# Run the binding benchmark's Python runner (see bench/README.md) on a release build.
+# Run the binding benchmark's Python runner (see bench/bindings/README.md) on a release build.
 [working-directory("py")]
 py-bench:
     uv sync --locked --no-install-workspace

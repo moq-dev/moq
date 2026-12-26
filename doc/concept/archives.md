@@ -7,7 +7,7 @@ description: Record broadcasts into object storage and serve them back over MoQ
 
 `moq-archive` records broadcasts into any [`object_store`](https://docs.rs/object_store) backend (local files, S3, GCS, Azure) and serves them back as ordinary [moq-lite](/concept/moq-lite) broadcasts. Because it stores raw tracks without parsing payloads, media, catalogs, captions, and JSON data all record and replay identically.
 
-Use [`moq export archive` and `moq import archive`](/bin/cli#archive) out of the box, or embed the [`moq-archive`](https://docs.rs/moq-archive) Rust crate.
+Use [`moq export archive` and `moq import archive`](/bin/cli/archive) out of the box, or embed the [`moq-archive`](https://docs.rs/moq-archive) Rust crate.
 
 ## Discover and record
 

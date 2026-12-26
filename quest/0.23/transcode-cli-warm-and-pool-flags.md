@@ -18,8 +18,8 @@ Guidance:
    - Add `--decoder-pool <N>` (`Option<std::num::NonZeroUsize>`) and wire `if let Some(max_idle) = args.decoder_pool { config.decoder.pool = Some(moq_video::decode::Pool::new(moq_video::decode::PoolConfig::new(max_idle))); }`.
    - In the `--decoder-pool` flag help comment, document that pooled NVDEC decoders allocate buffers for coded pictures up to 1920x1088 by default (portrait 1080x1920 and larger streams bypass the pool and open their own decoder).
    - Note: [moq-dev/moq#12846](https://github.com/moq-dev/moq/pull/12846) also edits `rs/moq-cli/src/transcode.rs`; rebase or merge cleanly against whichever lands first.
-2. **Update CLI docs (`doc/bin/cli.md`)**:
-   - Document `--encoder-warm` (noting it conflicts with `--encoder-sessions`) and `--decoder-pool <N>` (including the 1920x1088 default frame cap and NVDEC pooling scope) under `## Transcode`.
+2. **Update CLI docs (`doc/bin/cli/transcode.md`)**:
+   - Document `--encoder-warm` (noting it conflicts with `--encoder-sessions`) and `--decoder-pool <N>` (including the 1920x1088 default frame cap and NVDEC pooling scope).
 3. **Tests**:
    - Add CLI arg parsing tests in `rs/moq-cli/src/transcode.rs` verifying `--encoder-warm`, `--decoder-pool 2`, rejection of `--decoder-pool 0`, and parse-time conflict rejection of `--encoder-warm --encoder-sessions 2`.
 

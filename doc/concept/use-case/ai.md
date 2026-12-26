@@ -21,7 +21,7 @@ A TTS model emits a whole sentence in a burst with timestamps in the future.
 WebRTC keeps buffering and playout inside its media engine; MoQ exposes the
 timestamped burst to the application, and the player paces it. Set a
 `lookahead` on [`<moq-watch>`](/lib/js/watch#buffered-playback), or pass
-`--lookahead` to [`moq play`](/bin/cli#play), to play ahead of the live edge.
+`--lookahead` to [`moq play`](/bin/cli/play), to play ahead of the live edge.
 In the browser, call `reset()` on an interruption. A
 buffered player joins each track `delay + lookahead` behind its newest frame
 and asks for it oldest group first, so a reply published as a fresh track plays

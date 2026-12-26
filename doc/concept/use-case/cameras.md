@@ -6,7 +6,7 @@ description: Stream RTSP cameras to a low-latency browser grid with moq import r
 # IP camera dashboards
 
 You can build a live surveillance dashboard for hundreds of RTSP cameras
-without uploading every feed. Run [`moq import rtsp`](/bin/cli#import) on
+without uploading every feed. Run [`moq import rtsp`](/bin/cli/import) on
 the camera LAN and let the browser pull the feeds it needs through a
 [relay](/bin/relay/).
 

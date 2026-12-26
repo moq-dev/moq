@@ -14,7 +14,7 @@ order, digits before letters), so finished version directories retire with
 - [0](/quest/0/README.md) (permanent first milestone, replacing `0-urgent` and
   retired `m0`): release blockers and urgent fixes that block every release
   (broken release checks, regressions and flakes found in release-check suites
-  by a release check or Nightly batch, [kuic landing-count](/bench/README.md#kuic)
+  by a release check or Nightly batch, [kuic landing-count](/bench/kuic/README.md)
   control regressions and failed counts, and fixes that cannot wait for their milestone, breaking or not).
   `quest land` currently files merge-queue `flaky/` disables into the first
   milestone in `comparePaths` order (`0`, via

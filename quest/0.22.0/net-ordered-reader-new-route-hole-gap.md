@@ -24,10 +24,6 @@ Non-goals: public API or wire changes (`phase = "additive"`, `just api-diff --de
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Bound an ordered reader's total gap wait across route switches](/quest/0.22.0/net-ordered-read-total-gap-budget.md) - edits `rs/moq-net/src/model/resume/reader.rs` and adds `a_hole_in_the_next_routes_feed_keeps_its_own_budget` in `rs/moq-net/src/model/resume/test.rs` ([PR #14231](https://github.com/moq-dev/moq/pull/14231))
-
 ## Closes
 
 - [#14243](https://github.com/moq-dev/moq/issues/14243)

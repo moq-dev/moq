@@ -13,7 +13,7 @@
 # runs each micro benchmark once.
 #
 # The run directory is always kept: report.json, gzipped Chrome traces, and the
-# relay log and page consoles. See bench/README.md.
+# relay log and page consoles. See bench/browser/README.md.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

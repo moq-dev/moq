@@ -13,7 +13,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ ship the Head
 Steps:
 
 1. **Headline Scorecard on `git.moq.dev/bench/` (`sh/gh/bench-report.py`)**:
-   - Extract a concise top-of-page **Headline Scorecard** block above the internal weekly regression tables in `regressions()` using **only series already recorded in weekly `history.json`** (`bench/README.md:1227`): consumer JS first-load bundle bytes (`size/js/{net,hang,watch,watch-ui,publish}/{raw,gzip,brotli}`), shipping `moq-relay`/`moq` binary sizes (`size/...`), representative Rust relay/session swole throughput/fanout series, and video-quality VMAF rows (`video-quality/...`). Do not add new weekly CI jobs or pull unrecorded `bench-relay` / `bench-browser` runs into `regressions()`.
+   - Extract a concise top-of-page **Headline Scorecard** block above the internal weekly regression tables in `regressions()` using **only series already recorded in weekly `history.json`** (`bench/weekly/README.md`): consumer JS first-load bundle bytes (`size/js/{net,hang,watch,watch-ui,publish}/{raw,gzip,brotli}`), shipping `moq-relay`/`moq` binary sizes (`size/...`), representative Rust relay/session swole throughput/fanout series, and video-quality VMAF rows (`video-quality/...`). Do not add new weekly CI jobs or pull unrecorded `bench-relay` / `bench-browser` runs into `regressions()`.
    - Emit `headline.json` alongside `index.html` in `index()` so docs and release notes can cite stable keys; add unit tests in `sh/gh/bench-report.test.py`.
 2. **Add `doc/benchmarks.md` and wire into `doc/.vitepress/config.ts`**:
    - Present verified, dated tables with exact commit/host disclosure and copy-paste reproduction commands:

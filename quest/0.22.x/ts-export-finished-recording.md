@@ -52,9 +52,9 @@ For an already-finished recording, track subscriptions must read from `Start::Ol
   - In `SiTrack::poll` (`ts/export.rs:1815-1823`, `1863-1928`), live SI tracks subscribe with `Start::Live { min: Some(max_age), max: Some(max_age) }` and non-clock tables (`!self.clock`, such as EIT/SDT/NIT) drain all queued groups immediately to the newest revision. If replay simply switches SI subscriptions to `Range::ALL`, an EIT now/next update at 30 minutes would be drained at second 0 and emitted for the entire first half hour.
   - In replay mode, subscribe SI tracks with `Range::ALL` (`Start::Oldest`, `Order::Ascending`) AND stage **every** SI track's revisions one group at a time behind `self.future` until `advance(timestamp)` reaches `revision.timestamp` (reusing the exact single-lookahead `self.pending` -> `self.future` / `advance` path that `self.clock` TDT/TOT tables already use at lines 1864-1955, promoting any initial revision at or before the first media timestamp immediately so time 0 carries the initial SI and mid-recording EIT/SDT/NIT changes take effect at their media timestamps).
 
-### 3. Docs and CLI help (`rs/moq-cli/src/args.rs`, `doc/bin/cli.md`, `doc/bin/ts.md`)
+### 3. Docs and CLI help (`rs/moq-cli/src/args.rs`, `doc/bin/cli/export.md`, `doc/bin/ts.md`)
 
-- Update `Transport::delay` help text (`rs/moq-cli/src/args.rs:1523`), `doc/bin/cli.md` (`Retention and latency`, lines 242-243), and `doc/bin/ts.md` (`Export`, lines 45-47) to note that finished recordings export from the start at real-time pace anchored on the first frame (and `--delay 0s` exports a finished recording unpaced from the start), while live exports join at the live edge and stay paced.
+- Update `Transport::delay` help text (`rs/moq-cli/src/args.rs:1523`), `doc/bin/cli/export.md` (`Latency`), and `doc/bin/ts.md` (`Export`, lines 45-47) to note that finished recordings export from the start at real-time pace anchored on the first frame (and `--delay 0s` exports a finished recording unpaced from the start), while live exports join at the live edge and stay paced.
 - Check whether `rs/moq-cli/MIGRATE.md` needs a brief note (additive fix for finished recordings; live `export ts` behavior is unchanged, so no migration action is required).
 
 ### 4. Verification

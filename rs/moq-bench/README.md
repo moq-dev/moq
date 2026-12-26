@@ -160,7 +160,7 @@ targets at once. Start a measurement window on the first `ready` line. It stays
 true after a later loss; use each resource's `established` count to see
 established work ending.
 
-With [churn](../../bench/README.md), planned absences can keep `ready` false.
+With [churn](../../bench/workloads/README.md#churn), planned absences can keep `ready` false.
 Use the runner's final throughput window instead. Media joins at the live
 edge and still waits up to `--max-delay` for late groups. `messages` counts
 delivered chat groups and `groups_recovered` counts the subset served by

@@ -115,7 +115,7 @@ pub unsafe extern "C" fn moq_ffi_test_clock_now(nanos: *mut u64) -> bool {
 #[cfg(test)]
 mod test;
 
-// The binding benchmark's Rust baselines; ignored unless a run asks for them (see bench/README.md).
+// The binding benchmark's Rust baselines; ignored unless a run asks for them (see bench/bindings/README.md).
 #[cfg(all(test, unix))]
 #[expect(
 	clippy::disallowed_methods,

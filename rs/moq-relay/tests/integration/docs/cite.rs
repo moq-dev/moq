@@ -10,10 +10,10 @@ use usage_rs::{Error, Event, Parser};
 /// The programs these pages cite whose specs a test here can read.
 const PROGRAMS: [&str; 2] = ["moq", "moq-relay"];
 
-/// A doc page, from `include_str!` so `sh/rs/reads.sh` runs its tests when it changes.
-pub struct Page {
-	pub path: &'static str,
-	pub text: &'static str,
+/// A doc page, read through a path literal so `sh/rs/reads.sh` runs its tests when it changes.
+pub struct Page<'a> {
+	pub path: &'a str,
+	pub text: &'a str,
 }
 
 /// A program that pages cite.
@@ -57,7 +57,7 @@ impl Program<'_> {
 	///
 	/// A page about the program (`own`) also owes it every flag and variable cited
 	/// without a command, and every default it states.
-	pub fn audit(&self, page: &Page, own: bool) -> Vec<String> {
+	pub fn audit(&self, page: &Page<'_>, own: bool) -> Vec<String> {
 		let mut wrong = Vec::new();
 		let mut report = |line: usize, what: String| wrong.push(format!("{}:{line}: {what}", page.path));
 

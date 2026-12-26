@@ -300,7 +300,7 @@ gst-smoke *args:
 # (x86-64 Linux), as CI's nightly count does: `just rs instructions run --out metrics.json`,
 # `just rs instructions compare <base>` for each bench's change since a commit, `just rs
 # instructions inspect <benchmark> [<base>]` for where its cost is, or `just rs instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
-# benchmarks it names; bench/README.md has the rest.
+# benchmarks it names; bench/weekly/README.md has the rest.
 [positional-arguments]
 instructions *args:
     sh/rs/instructions.sh "$@"

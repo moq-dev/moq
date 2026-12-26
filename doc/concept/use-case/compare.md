@@ -23,7 +23,7 @@ description: Compare live streaming latency, fan-out costs, ingest, Safari and d
 For MoQ, the [player's delay](/lib/js/watch#attributes) is only part of
 the time from camera to screen. To measure encoding through presentation
 on one machine, run `nix develop --command just bench-browser --scenarios media`
-in the [repository](https://github.com/moq-dev/moq/tree/main/bench#browser).
+in the [repository](https://github.com/moq-dev/moq/tree/main/bench/browser).
 The test matches frames painted in one Chromium tab to frames displayed in
 another over WebTransport. Measure your own network and devices before
 setting a latency target.

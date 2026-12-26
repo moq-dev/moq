@@ -1,4 +1,4 @@
-// The same in-process rounds as the other binding benchmark runners (see bench/README.md).
+// The same in-process rounds as the other binding benchmark runners (see bench/bindings/README.md).
 #include <moq/moq.hpp>
 
 #include <algorithm>

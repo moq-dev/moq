@@ -36,7 +36,7 @@ Public API: none (reuses existing `Backend::Named("v4l2")` and `Backend::Auto`).
 ## Related
 
 - [AV1 hardware encoding](/quest/parked/av1-encode/README.md) - adds `Codec::Av1` for Orin AV1 encode
-- [CLI packaging](/quest/parked/cli-packaging.md) - board hardware notes in `doc/bin/cli.md`
+- [CLI packaging](/quest/parked/cli-packaging.md) - board hardware notes in `doc/bin/cli/capture.md`
 
 ## Closes
 

@@ -52,7 +52,7 @@ its load-time libpipewire link).
   guards and their tests to Linux `capture`, and verify both flags on a
   `capture`-only build; moq-cli's `pipewire` keeps only its moq-audio half.
 - Update the feature comments in `rs/moq-video/Cargo.toml` and
-  `rs/moq-cli/Cargo.toml`, `doc/bin/cli.md`'s "links libpipewire" note, and
+  `rs/moq-cli/Cargo.toml`, `doc/bin/cli/capture.md`'s "links libpipewire" note, and
   `flake.nix`'s comment on why the dev shell carries pipewire (bindgen and
   pkg-config no longer need it; tests may still load it).
 - Verify: `readelf -d` on a `capture` build lists no

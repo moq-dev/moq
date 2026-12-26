@@ -20,7 +20,7 @@ Decided 2026-12-25 (maintainer): ✅ add additive `moq import raw --metrics <PAT
 3. **Tests (`rs/moq-cli/src/publish/file/test.rs`)**: add mocked-clock tests verifying that:
    - with `--demand`, nothing is written before a subscriber demands a track (and nothing is written if stopped before demand arrives);
    - once demand arrives, the `start` record is flushed immediately while playback is still running, `start.pts` equals frame 0's PTS, and `start.clock` matches the catalog's PTS-zero wall time in Unix microseconds.
-4. **Docs and checks**: document `--metrics` under `## Raw files` in `doc/bin/cli.md`, then run `just api-diff --deny` and `just check`.
+4. **Docs and checks**: document `--metrics` under `## Raw files` in `doc/bin/cli/import.md`, then run `just api-diff --deny` and `just check`.
 
 ## Closes
 

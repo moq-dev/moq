@@ -46,12 +46,12 @@ bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
 
 # Measure a kuic change's instruction counts against its merge-base (`just bench-kuic count`,
 # as rs/kuic/AGENTS.md asks), or run the code-size and hardware pass (`just bench-kuic compare
-# --hardware --base <rev>` for nightly/pre-release runs; see bench/README.md's kuic section).
+# --hardware --base <rev>` for nightly/pre-release runs; see bench/kuic/README.md).
 [positional-arguments]
 bench-kuic *args:
     python3 bench/kuic.py "$@"
 
-# Compare admitted suites across checkouts and worker counts; see bench/README.md.
+# Compare admitted suites across checkouts and worker counts; see bench/local/README.md.
 [positional-arguments]
 bench-local *args:
     python3 bench/local.py "$@"
@@ -81,7 +81,7 @@ bench-profile $MODES $WORKLOAD="fanout" $WORKERS="1 4 16" $RUNTIME="tokio-worker
 
 # Count the chat fan-out's instructions per delivered group on one thread, through the model
 # alone and through a relay over the in-memory transport, for each revision in BASE and the
-# current tree. The counts don't move with host load: see the Fan-out section of bench/README.md.
+# current tree. The counts don't move with host load: see bench/fanout/README.md.
 bench-fanout $BASE="" $SCENARIOS="model session" $SUBSCRIBERS="1 64 512":
     BENCH_BASE="$BASE" BENCH_FANOUT_SCENARIOS="$SCENARIOS" BENCH_FANOUT_SUBSCRIBERS="$SUBSCRIBERS" bench/run.sh --fanout
 

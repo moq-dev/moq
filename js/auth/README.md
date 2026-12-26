@@ -24,7 +24,7 @@ npm add @moq/auth
 ```
 
 The package has no CLI: to generate keys and sign or verify tokens from a shell, use the
-`moq` binary's `moq auth generate`, `sign`, and `verify` ([CLI docs](../../doc/bin/cli.md)).
+`moq` binary's `moq auth generate`, `sign`, and `verify` ([CLI docs](../../doc/bin/cli/auth.md)).
 
 ## Usage
 

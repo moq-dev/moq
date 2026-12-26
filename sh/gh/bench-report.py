@@ -753,7 +753,7 @@ td{{font-variant-numeric:tabular-nums}}polyline{{fill:none;stroke:#555}}.worse{{
 of {sum(map(len, sections.values())) + len(flagged)} series. Each series compares its newest point with the median
 of its previous {BASELINE}. Red is worse and green is better by more than 10% and 3 times that window's median
 absolute deviation. Grey rows lack history or come from a source missing from this run.
-<a href="https://github.com/moq-dev/moq/blob/main/bench/README.md#weekly-trends">Metrics and local
+<a href="https://github.com/moq-dev/moq/blob/main/bench/weekly/README.md">Metrics and local
 reproduction</a></p>
 <input id="filter" type="search" placeholder="Filter series">
 {paired_section(paired_path)}{"".join(parts)}

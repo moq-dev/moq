@@ -33,6 +33,24 @@ const RELAY: [Page; 3] = [
 	},
 ];
 
+/// The guide's page per verb, as (path, text), listed so a new page is checked too.
+fn verbs() -> Vec<(String, String)> {
+	let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+	let mut pages: Vec<_> = std::fs::read_dir(root.join("../../doc/bin/cli"))
+		.expect("the guide's pages")
+		.map(|entry| entry.expect("a readable entry").path())
+		.filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+		.map(|path| {
+			let name = path.file_name().expect("a file name").to_string_lossy();
+			let text = std::fs::read_to_string(&path).expect("a readable page");
+			(format!("doc/bin/cli/{name}"), text)
+		})
+		.collect();
+	assert!(!pages.is_empty(), "doc/bin/cli has no pages");
+	pages.sort();
+	pages
+}
+
 /// The defaults that live in a runtime constant, so the spec declares none.
 fn runtime() -> [(&'static str, String); 4] {
 	let ingest = moq_mux::Ingest::default();
@@ -59,10 +77,12 @@ fn moq<'a>(runtime: &'a [(&'static str, String)]) -> Program<'a> {
 fn pages_match_the_spec() {
 	let runtime = runtime();
 	let moq = moq(&runtime);
-	let own = [GUIDE, README];
-	let wrong: Vec<_> = own
-		.iter()
-		.flat_map(|page| moq.audit(page, true))
+	let verbs = verbs();
+	let verbs = verbs.iter().map(|(path, text)| Page { path, text });
+	let wrong: Vec<_> = [GUIDE, README]
+		.into_iter()
+		.chain(verbs)
+		.flat_map(|page| moq.audit(&page, true))
 		.chain(RELAY.iter().flat_map(|page| moq.audit(page, false)))
 		.collect();
 	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -72,12 +92,15 @@ fn pages_match_the_spec() {
 #[test]
 fn runtime_defaults_are_stated() {
 	let runtime = runtime();
-	let claims = claims(GUIDE.text);
+	let verbs = verbs();
+	let claims: Vec<_> = std::iter::once(GUIDE.text)
+		.chain(verbs.iter().map(|(_, text)| text.as_str()))
+		.flat_map(claims)
+		.collect();
 	for (name, default) in &runtime {
 		assert!(
 			claims.iter().any(|claim| claim.flag == *name),
-			"{} no longer states a default for `{name}`",
-			GUIDE.path
+			"the guide no longer states a default for `{name}`"
 		);
 
 		let flags = moq(&runtime).flags(&[]);

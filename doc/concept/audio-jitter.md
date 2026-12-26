@@ -9,7 +9,7 @@ Network packets arrive in bursts. Playing audio the instant it arrives causes ga
 
 ## Automatic delay
 
-By default (`delay="auto"` on [`<moq-watch>`](/lib/js/watch) and `--delay auto` on [`moq play`](/bin/cli#play)), the player measures how unevenly frames arrive and sizes the buffer automatically, up to 10 seconds. It grows quickly when jitter spikes and shrinks gradually once the path settles.
+By default (`delay="auto"` on [`<moq-watch>`](/lib/js/watch) and `--delay auto` on [`moq play`](/bin/cli/play)), the player measures how unevenly frames arrive and sizes the buffer automatically, up to 10 seconds. It grows quickly when jitter spikes and shrinks gradually once the path settles.
 
 Set a fixed duration instead (for example `delay="300ms"`) when you want a predictable ceiling, or `delay="instant"` on `<moq-watch>` to paint video immediately with no audio.
 

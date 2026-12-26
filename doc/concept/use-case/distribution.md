@@ -42,5 +42,5 @@ the media as CMAF, so the player must support the original codecs.
 ## How to build it
 
 - **Relay & CDN**: run [moq-relay](/setup/prod) (or a [cluster](/bin/relay/cluster)) behind UDP+TCP 443, or use a managed MoQ CDN ([Hosting](/setup/hosting)).
-- **Playback & ABR**: embed [`<moq-watch>`](/lib/js/watch) in the browser (add [`moq transcode`](/bin/cli#transcode) for on-demand ABR ladders, and [`moq export hls`](/bin/hls) for legacy HTTP players).
+- **Playback & ABR**: embed [`<moq-watch>`](/lib/js/watch) in the browser (add [`moq transcode`](/bin/cli/transcode) for on-demand ABR ladders, and [`moq export hls`](/bin/hls) for legacy HTTP players).
 - **Tuning**: see [Media & latency](/guide/media) for codecs, GOP sizing, and `delay` settings.

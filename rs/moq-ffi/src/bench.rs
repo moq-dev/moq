@@ -1,4 +1,4 @@
-//! The Rust baselines for the binding benchmark (see `bench/README.md`).
+//! The Rust baselines for the binding benchmark (see `bench/bindings/README.md`).
 //!
 //! Every wrapper runs the same loop, so dividing a wrapper's numbers by these isolates
 //! what it adds: `rust-ffi` calls the exported API without crossing the FFI, and `rust-net`
@@ -336,7 +336,7 @@ async fn rust_net() {
 }
 
 #[tokio::test]
-#[ignore = "benchmark: see bench/README.md"]
+#[ignore = "benchmark: see bench/bindings/README.md"]
 async fn benchmark_ffi() {
 	crate::ffi::start_host_clock();
 	rust_ffi().await;

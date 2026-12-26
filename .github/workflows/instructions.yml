@@ -3,7 +3,7 @@ name: Instructions
 # Nightly instruction counts for the deterministic benches, under
 # SwoleSim, swole's simulator (`just rs instructions`). Kixel Quest reads them
 # and bisects a regression to its landing; nothing gates on them, and Weekly
-# times only the benches left out here. See bench/README.md.
+# times only the benches left out here. See bench/weekly/README.md.
 on:
   schedule:
     - cron: "0 7 * * *"

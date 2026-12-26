@@ -30,7 +30,7 @@ Start with **H.264 + Opus** if you want playback everywhere without transcoding.
 | --- | --- | --- |
 | **Browser simulcast** | [`@moq/publish`](/lib/js/publish#without-the-element) or [`@moq/room`](/lib/js/room) | Conferencing and browser publishing; adds SD/HD encoders in the tab. |
 | **OBS simulcast** | [OBS plugin](/bin/obs#simulcast-renditions) + `@moq/obs` | Creator streaming when the publisher has enough upload bandwidth. |
-| **On-demand transcoding** | [`moq transcode`](/bin/cli#transcode) (or [moq.pro](https://moq.pro)) | Single high-bitrate uplink (RTMP/SRT/OBS/camera) with ABR rungs encoded only while viewers subscribe. |
+| **On-demand transcoding** | [`moq transcode`](/bin/cli/transcode) (or [moq.pro](https://moq.pro)) | Single high-bitrate uplink (RTMP/SRT/OBS/camera) with ABR rungs encoded only while viewers subscribe. |
 
 Because MoQ is pull-based, an unwatched rendition costs zero downstream bandwidth, and with `moq transcode` (or `--video demand` in `moq import capture`) it costs zero encoder CPU/GPU until someone subscribes.
 
@@ -69,7 +69,7 @@ Different knobs control different parts of the pipeline:
 
 Turn on publisher reports and viewer feedback to measure glass-to-glass health instead of guessing:
 
-- **CLI**: publish with `--report --echo-path viewers`, then inspect live grades with `moq ... export health` and `moq ... export echo` ([CLI reports](/bin/cli#reports-and-feedback)).
+- **CLI**: publish with `--report --echo-path viewers`, then inspect live grades with `moq ... export health` and `moq ... export echo` ([CLI reports](/bin/cli/reports)).
 - **Browser**: set `stats` and `echo-path="viewers"` on `<moq-publish>`, set `echo="<viewer-id>"` on `<moq-watch>`, or read `player.feedback()` locally ([Stats](/concept/stats#media-reports)).
 
 `.echo` feedback is deprecated: 0.23.0 replaces it with `feedback` over `LISTEN`/`PUBLISH`.

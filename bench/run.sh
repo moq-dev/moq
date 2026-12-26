@@ -6,7 +6,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../sh/jq.sh"
 # Runs the local relay workloads: video over QUIC, and chat and fanout over each of
 # BENCH_TRANSPORTS. With a base commit, the relay summary prints the base/current delta.
 # BENCH_WORKLOAD=churn selects the publisher/viewer matrix on each requested transport.
-# The Cargo bench targets are swole's to time (see bench/README.md).
+# The Cargo bench targets are swole's to time (see bench/rust/README.md).
 # `--runtime` instead compares one multi-threaded Tokio
 # runtime with the same number of independent Tokio/epoll and io_uring workers
 # on the current tree. The current load generator drives every relay so the

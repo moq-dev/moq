@@ -31,7 +31,7 @@ moq --connect https://ingest-b.example.com/anon --broadcast event.hang \
 
 - **How selection works**: relays rank both identities deterministically (lowest route cost wins; ties break consistently across the mesh). When the active publisher disconnects, followers switch cleanly to the backup as a new broadcast.
 - **Frozen source detection**: if a publisher's source freezes while its connection stays up, enable `--cluster-standby` (`cluster.standby = true`) on the reading relay or client so it monitors the backup's frame headers and fails over automatically when the primary goes silent. Every hop from each publisher to that node must speak `moq-lite-07`.
-- **MPEG-TS output**: pass `--stitch --follow 10s` on `moq export ts` to transition across a replacement publisher as a marked discontinuity instead of exiting ([retention and latency](/bin/cli#retention-and-latency)).
+- **MPEG-TS output**: pass `--stitch --follow 10s` on `moq export ts` to transition across a replacement publisher as a marked discontinuity instead of exiting ([export latency](/bin/cli/export#latency)).
 
 ## Independent publishers on separate paths
 

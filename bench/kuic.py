@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a kuic change against a base commit (see rs/kuic/AGENTS.md and bench/README.md).
+"""Measure a kuic change against a base commit (see rs/kuic/AGENTS.md and bench/kuic/README.md).
 
     bench/kuic.py count   [--base REV]   # per-PR instruction counts of every counted row, and their bounds
     bench/kuic.py compare [--base REV] [--hardware] [--copies N] [--repetitions N] [--cpu N]
@@ -33,7 +33,7 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # A counted row has no instruction bound against its base, rows that negotiate an opt-in
 # extension (multipath's `*_negotiated*`) included: the PR explains each row that rose and
 # reports how much it changed (rs/kuic/AGENTS.md).
-# Hardware pass bounds below come from bench/README.md.
+# Hardware pass bounds below come from bench/kuic/README.md.
 # A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, a
 # `*_negotiated4` row at four, and a `*_negotiated4_backup` row at four with a second path open as
 # an idle backup. Each is also shown against the one-path row of its workload at the head, the row
@@ -85,7 +85,7 @@ REPEAT_LIMIT = 0.03
 # swole (kixel-ai/swole#276), so a run with no arguments calls each of the target's rows once after
 # its setup: a count holds every row and setup, and compares only as a ratio between copies.
 COUNTER_TARGETS = ("receive", "streams", "endpoint")
-# The rows `swole bench` times paired (bench/README.md), by swole name.
+# The rows `swole bench` times paired (bench/kuic/README.md), by swole name.
 TIMING_ROWS = tuple(
     f"rs/kuic/benches/{name}"
     for name in (

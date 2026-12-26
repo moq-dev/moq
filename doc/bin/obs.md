@@ -20,7 +20,7 @@ Download prebuilt archives for macOS (Apple Silicon) and Windows (x64) from the 
 
 OBS can publish multiple MoQ renditions directly by configuring OBS's `moq_service` and `WHIPSimulcastTotalLayers` over obs-websocket, or automatically from a web page using [`@moq/obs`](https://github.com/moq-dev/obs/tree/main/js) (which creates a dedicated **MoQ** OBS profile, configures simulcast/low-latency settings, and exposes live stats). Higher rungs automatically pause under uplink congestion so lower rungs stay smooth.
 
-Alternatively, publish a single high-quality rendition (e.g. the dock's 8 Mbps Quality profile) and run [`moq transcode`](/bin/cli#transcode) (or a managed CDN like [moq.pro](https://moq.pro)) to generate an on-demand ladder beside it at `{broadcast}/transcode.hang`.
+Alternatively, publish a single high-quality rendition (e.g. the dock's 8 Mbps Quality profile) and run [`moq transcode`](/bin/cli/transcode) (or a managed CDN like [moq.pro](https://moq.pro)) to generate an on-demand ladder beside it at `{broadcast}/transcode.hang`.
 
 ## Advanced settings
 

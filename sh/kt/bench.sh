@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run the binding benchmark's Kotlin runner (see bench/README.md) on a release
+# Run the binding benchmark's Kotlin runner (see bench/bindings/README.md) on a release
 # moq-ffi. The runner is a JVM test that skips itself without MOQ_BENCH_DIR, so
 # `just kt check` never pays for it.
 

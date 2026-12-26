@@ -14,7 +14,7 @@ MoQ publishes operational telemetry over MoQ itself, with no separate polling pi
 
 A publisher can advertise a stats track (`stats: { track }`) and solicit viewer feedback (`echo: { path }`) in its `hang` catalog. Both use shared JSON snapshot schemas (`hang::{stats, echo}::Snapshot` in Rust, `Hang.{Stats, Echo}.SnapshotSchema` in `@moq/hang`) mapping catalog rendition IDs to cumulative counters plus optional transport metrics (RTT, loss, bitrate estimate).
 
-- **CLI**: `moq import --report` and `--echo-path <path>`; `moq export --echo <name>` or `moq play --echo <name>`; read them with `moq export report`, `moq export health`, and `moq export echo`. See [Reports and feedback](/bin/cli#reports-and-feedback).
+- **CLI**: `moq import --report` and `--echo-path <path>`; `moq export --echo <name>` or `moq play --echo <name>`; read them with `moq export report`, `moq export health`, and `moq export echo`. See [Reports and feedback](/bin/cli/reports).
 - **Browser**: `<moq-publish stats echo-path="...">` and `<moq-watch echo="...">`.
 
 `.echo` feedback broadcasts are deprecated: 0.23.0 replaces them with `feedback` over `LISTEN`/`PUBLISH`. Publisher stats and health grading stay.
