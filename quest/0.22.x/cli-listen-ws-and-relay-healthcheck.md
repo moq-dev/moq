@@ -4,7 +4,7 @@
 
 `moq --listen` terminates TLS on its TCP web listener when real `--listen-tls-cert`/`--listen-tls-key` files are configured and upgrades WebSocket (`qmux`) connections so Safari/iOS and Firefox `< 153` clients can connect directly without hitting `404 Not found`, and `moq-relay` provides a built-in healthcheck probe so `FROM scratch` Docker images support `HEALTHCHECK` without grafting BusyBox.
 
-Non-goals: changing `moq-relay` first-run auth/TLS validation (tracked in [relay-first-run-auth-and-tls](/quest/0.22.0/relay-first-run-auth-and-tls.md)), adding built-in ACME (tracked in [relay-standalone-acme](/quest/0.22.x/relay-standalone-acme.md)), or changing any library public API or wire format.
+Non-goals: changing `moq-relay` first-run auth/TLS validation, adding built-in ACME (tracked in [relay-standalone-acme](/quest/0.22.x/relay-standalone-acme.md)), or changing any library public API or wire format.
 
 ## Plan
 
@@ -26,5 +26,4 @@ Public API: none (binary CLI behavior only). Wire: none.
 
 ## Related
 
-- [Fail fast on missing moq-relay auth and let web.https share generated TLS certs](/quest/0.22.0/relay-first-run-auth-and-tls.md) - sibling `0.22.0` relay bug fixes
 - [Add built-in TLS-ALPN-01 ACME certificate provisioning to standalone moq-relay](/quest/0.22.x/relay-standalone-acme.md) - automated TLS provisioning on UDP/TCP 443

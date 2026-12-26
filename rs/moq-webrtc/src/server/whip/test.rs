@@ -39,6 +39,7 @@ async fn an_advertised_candidate_keeps_its_port() {
 	kio::clock::host_time(); // real sockets
 	let config = crate::server::Config {
 		ice_candidates: vec!["203.0.113.1:5000".parse().unwrap(), "[2001:db8::1]:0".parse().unwrap()],
+		..Default::default()
 	};
 	let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
 	let bound = server.local_addr().port();

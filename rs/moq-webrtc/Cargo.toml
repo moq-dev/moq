@@ -68,6 +68,7 @@ moq-webrtc = { path = ".", default-features = false, features = ["test-support"]
 rind = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util", "time"] }
+tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

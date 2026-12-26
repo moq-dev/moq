@@ -44,14 +44,22 @@
 //! end removes its entries without a sweep. An address that proved nothing goes first, so a
 //! request never costs the peer the address it is at.
 //!
+//! A server session runs ICE-lite, so str0m sends no check of its own. Its agent sends one back to
+//! each request instead ([`crate::ice`]'s `lite`), and everything above holds for those.
+//!
+//! A session is pending until its ICE connects. At most [`MAX_PENDING`] are, since anyone who can
+//! post an offer makes one: the next evicts the oldest of the source with the most. Connected
+//! sessions are never evicted, and count only against the server's own limit, if any.
+//!
 //! The socket is either bound by the mux, or a port shared with other stacks that
 //! feeds the mux the WebRTC media path ([`Feed`]), such as a QUIC listener's
 //! [`moq_tokio::quic::demux::WebRtc`]. A feed that ends closes every session and
 //! refuses new ones, since nothing will reach them again.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -65,19 +73,23 @@ use socket2::{Domain, Protocol, Socket, Type};
 use str0m::ice::{IceCreds, StunMessage, TransId};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::Result;
-use crate::session::advertised_candidates;
+use crate::{Error, Result};
 
 /// The most addresses one session keeps at once. A peer has a handful of candidates
 /// (host per interface, reflexive, relayed), and its consent checks keep the address in
 /// use the most recent.
 const MAX_ADDRS: usize = 16;
 
-/// The most unanswered checks one session keeps. str0m paces a new check every 50 ms, so
-/// this spans the last few seconds of checks and their retransmits.
-const CHECKS: usize = 64;
+/// The most unanswered checks one session keeps. An agent answers each request with a check, from
+/// at most [`crate::ice::MAX_CANDIDATES`] sources, so one replayed from all of them does not push
+/// out the check its peer is about to answer.
+const CHECKS: usize = 128;
+
+/// The most sessions whose ICE has yet to connect. Each lasts at most 30 s, so this is over 34
+/// abandoned offers a second, while a peer connects within a few round trips.
+pub(super) const MAX_PENDING: usize = 1_024;
 
 /// How long an answer proves that a session's peer is at an address, against an older session it
 /// answers too. RFC 7675 section 5.1 has consent expire after as long. A peer that is still there
@@ -99,10 +111,32 @@ struct Registry {
 	by_addr: HashMap<SocketAddr, Hold>,
 	/// Unanswered check -> the session that sent it, the only one its answer goes to.
 	checks: HashMap<Check, Arc<Entry>>,
+	/// The sessions whose ICE has yet to connect, by [`Entry::order`], so oldest first. Every other
+	/// one in `by_ufrag` connected, so an address that proves its peer moves to it at once.
+	pending: BTreeMap<u64, Pending>,
+	/// The most connected sessions, if limited.
+	max_sessions: Option<usize>,
 	/// How many sessions ever registered, which tells the newer of two.
 	registered: u64,
 	/// The feed ended: every session was dropped, and no new one registers.
 	closed: bool,
+}
+
+/// A session whose ICE has yet to connect.
+struct Pending {
+	ufrag: String,
+	/// Who offered it, as [`source_key`] tells sources apart. Offers from an unknown address
+	/// count as one source.
+	source: Option<IpAddr>,
+}
+
+/// What one source of offers is: an IPv4 address, or the IPv6 /64 a single host picks its addresses
+/// from.
+fn source_key(ip: IpAddr) -> IpAddr {
+	match ip.to_canonical() {
+		IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
+		ip => ip,
+	}
 }
 
 /// Which session an address belongs to, and how sure that is.
@@ -162,8 +196,8 @@ impl Hold {
 /// A registered session, the addresses it holds and the checks it sent.
 struct Session {
 	entry: Arc<Entry>,
-	/// Its ICE connected, so an address that proves its peer moves to it at once.
-	connected: bool,
+	/// Tells the agent why its inbox ended, if the mux gives the session up.
+	failed: oneshot::Sender<crate::ice::Error>,
 	/// Every key in `by_addr` naming `entry`, least recently signed or proved first.
 	addrs: VecDeque<SocketAddr>,
 	/// Every key in `checks` naming `entry`, oldest first.
@@ -191,8 +225,7 @@ pub(crate) struct Mux {
 	/// The address the shared socket is bound to.
 	local: SocketAddr,
 	registry: Arc<Mutex<Registry>>,
-	/// ICE host candidates to advertise: the configured addresses (or the
-	/// bound address if none).
+	/// ICE host candidates chosen once at startup.
 	candidates: Vec<SocketAddr>,
 	/// The task reading the socket or feed, which holds it open until aborted.
 	demux: crate::task::Task<()>,
@@ -215,16 +248,7 @@ pub(crate) struct Registration {
 
 impl Drop for Registration {
 	fn drop(&mut self) {
-		let mut registry = self.registry.lock().unwrap();
-		let Some(session) = registry.by_ufrag.remove(&self.ufrag) else {
-			return;
-		};
-		for addr in session.addrs {
-			registry.release(&session.entry, addr);
-		}
-		for check in session.checks {
-			registry.checks.remove(&check);
-		}
+		self.registry.lock().unwrap().remove(&self.ufrag);
 	}
 }
 
@@ -295,9 +319,10 @@ impl Route {
 	}
 
 	/// The session's ICE connected: every address that already proved its peer moves to it, and
-	/// one that does later moves at once.
-	pub(crate) fn connect(&self) {
-		self.registry.lock().unwrap().connect(&self.ufrag);
+	/// one that does later moves at once. `false` if that would exceed the server's session limit,
+	/// and the session is gone.
+	pub(crate) fn connect(&self) -> bool {
+		self.registry.lock().unwrap().connect(&self.ufrag)
 	}
 }
 
@@ -308,6 +333,8 @@ impl Registry {
 			by_ufrag: HashMap::new(),
 			by_addr: HashMap::new(),
 			checks: HashMap::new(),
+			pending: BTreeMap::new(),
+			max_sessions: None,
 			registered: 0,
 			closed: false,
 		}
@@ -319,10 +346,64 @@ impl Registry {
 		self.by_ufrag.clear();
 		self.by_addr.clear();
 		self.checks.clear();
+		self.pending.clear();
 	}
 
-	fn register(&mut self, creds: &IceCreds, peer: Option<String>, sender: mpsc::Sender<Packet>) {
+	/// Whether every connected session the server allows is.
+	fn full(&self) -> bool {
+		(self.max_sessions).is_some_and(|max| self.by_ufrag.len() - self.pending.len() >= max)
+	}
+
+	/// Remove session `ufrag`, its checks and every address it holds.
+	fn remove(&mut self, ufrag: &str) -> Option<Session> {
+		let mut session = self.by_ufrag.remove(ufrag)?;
+		self.pending.remove(&session.entry.order);
+		for addr in session.addrs.drain(..) {
+			self.release(&session.entry, addr);
+		}
+		for check in session.checks.drain(..) {
+			self.checks.remove(&check);
+		}
+		Some(session)
+	}
+
+	/// End the oldest pending session of the source with the most, or of all if several have as many.
+	fn evict(&mut self) {
+		let mut sources: HashMap<Option<IpAddr>, (usize, Reverse<u64>)> = HashMap::new();
+		for (order, pending) in &self.pending {
+			sources.entry(pending.source).or_insert((0, Reverse(*order))).0 += 1;
+		}
+		let Some((_, Reverse(oldest))) = sources.into_values().max() else {
+			return;
+		};
+		let ufrag = self.pending[&oldest].ufrag.clone();
+		tracing::debug!(%ufrag, "evicted a pending session for a newer one");
+		if let Some(session) = self.remove(&ufrag) {
+			let _ = session.failed.send(crate::ice::Error::Full);
+		}
+	}
+
+	/// Add a session offered from `source`, evicting one if too many are pending. Returns what
+	/// tells its agent why the session ended early.
+	fn register(
+		&mut self,
+		creds: &IceCreds,
+		peer: Option<String>,
+		source: Option<IpAddr>,
+		sender: mpsc::Sender<Packet>,
+	) -> oneshot::Receiver<crate::ice::Error> {
+		if self.pending.len() >= MAX_PENDING {
+			self.evict();
+		}
+		let (failed, failure) = oneshot::channel();
 		self.registered += 1;
+		self.pending.insert(
+			self.registered,
+			Pending {
+				ufrag: creds.ufrag.clone(),
+				source: source.map(source_key),
+			},
+		);
 		let entry = Arc::new(Entry {
 			order: self.registered,
 			ufrag: creds.ufrag.clone(),
@@ -334,11 +415,12 @@ impl Registry {
 			creds.ufrag.clone(),
 			Session {
 				entry,
-				connected: false,
+				failed,
 				addrs: VecDeque::new(),
 				checks: VecDeque::new(),
 			},
 		);
+		failure
 	}
 
 	/// The sessions a datagram from `src` goes to, and whether the first one's peer signed it.
@@ -427,14 +509,24 @@ impl Registry {
 		}
 	}
 
-	/// Session `ufrag`'s ICE connected: take every address that waited for it.
-	fn connect(&mut self, ufrag: &str) {
-		let Some(session) = self.by_ufrag.get_mut(ufrag) else {
-			return;
+	/// Session `ufrag`'s ICE connected: take every address that waited for it. `false` if that
+	/// would exceed the limit, and it was removed.
+	fn connect(&mut self, ufrag: &str) -> bool {
+		let full = self.full();
+		let Some(session) = self.by_ufrag.get(ufrag) else {
+			// It ended meanwhile, which its inbox tells the agent.
+			return true;
 		};
-		session.connected = true;
-		let entry = session.entry.clone();
-		for src in session.addrs.clone() {
+		let (entry, addrs) = (session.entry.clone(), session.addrs.clone());
+		if !self.pending.contains_key(&entry.order) {
+			return true;
+		}
+		if full {
+			self.remove(ufrag);
+			return false;
+		}
+		self.pending.remove(&entry.order);
+		for src in addrs {
 			if let Some(Hold::Proved { next: Some(next), .. }) = self.by_addr.get(&src)
 				&& Arc::ptr_eq(&next.entry, &entry)
 			{
@@ -442,15 +534,17 @@ impl Registry {
 				self.prove(next.clone(), src);
 			}
 		}
+		true
 	}
 
 	/// `src` gave a session `proof` that its peer is there: the session takes the address from one that
 	/// never proved it, and once its ICE connected from one it outranks.
 	fn prove(&mut self, proof: Proof, src: SocketAddr) {
 		let entry = proof.entry.clone();
-		let Some(connected) = self.by_ufrag.get(&entry.ufrag).map(|session| session.connected) else {
+		if !self.by_ufrag.contains_key(&entry.ufrag) {
 			return;
-		};
+		}
+		let connected = !self.pending.contains_key(&entry.order);
 		let before = self.hold(src).cloned();
 		let after = match &before {
 			None | Some(Hold::Signed(_)) => Hold::Proved {
@@ -563,11 +657,54 @@ impl<'a> Datagram<'a> {
 	}
 }
 
+/// Ask the kernel which source it would use for a documentation address.
+/// UDP connect sends no packet. An offline host can still serve loopback.
+fn routed_ip(destination: IpAddr) -> Option<IpAddr> {
+	let bind = match destination {
+		IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+		IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+	};
+	let socket = std::net::UdpSocket::bind((bind, 0)).ok()?;
+	socket.connect((destination, 9)).ok()?;
+	Some(socket.local_addr().ok()?.ip())
+}
+
+/// Keep loopback for local peers and include the routed address of each family
+/// the wildcard socket serves. Firefox does not pair its LAN address with loopback.
+fn server_candidates(
+	advertise: &[SocketAddr],
+	local: SocketAddr,
+	route: impl Fn(IpAddr) -> Option<IpAddr>,
+) -> Result<Vec<SocketAddr>> {
+	let mut candidates = crate::session::advertised_candidates(advertise, local)?;
+	if !advertise.is_empty() || !local.ip().is_unspecified() {
+		return Ok(candidates);
+	}
+
+	let mut add = |destination| {
+		if let Some(ip) = route(destination)
+			&& !ip.is_loopback()
+			&& !matches!(ip, IpAddr::V4(v4) if v4.is_link_local())
+			&& !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+		{
+			let addr = SocketAddr::new(ip, local.port());
+			if str0m::Candidate::host(addr, "udp").is_ok() {
+				candidates.push(addr);
+			}
+		}
+	};
+	add(Ipv4Addr::new(192, 0, 2, 1).into());
+	if local.is_ipv6() {
+		add(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
+	}
+	Ok(candidates)
+}
+
 impl Mux {
 	/// Bind the shared socket to `udp_bind` and spawn the demux task. The
 	/// advertised candidates are `ice_candidates` as given (a port of 0 taking
 	/// the bound port), or the bound address when none are configured. An
-	/// unspecified bind falls back to loopback for local testing.
+	/// unspecified bind advertises loopback and the host's routed addresses.
 	pub(crate) async fn bind(udp_bind: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
 		let socket = Socket::new(Domain::for_address(udp_bind), Type::DGRAM, Some(Protocol::UDP))?;
 		// Windows defaults to IPv6-only. A wildcard mux must also accept IPv4 peers.
@@ -579,7 +716,7 @@ impl Mux {
 		let socket = Arc::new(UdpSocket::from_std(socket.into())?);
 		let local = socket.local_addr()?;
 		let state = Arc::new(UdpSocketState::new(socket.as_ref().into())?);
-		let candidates = advertised_candidates(ice_candidates, local)?;
+		let candidates = server_candidates(ice_candidates, local, routed_ip)?;
 
 		tracing::info!(?candidates, bound = %local, "webrtc media mux listening");
 		let link = Link::Udp {
@@ -613,11 +750,24 @@ impl Mux {
 	pub(crate) fn assert_idle(&self) {
 		let registry = self.registry.lock().unwrap();
 		assert!(registry.by_ufrag.is_empty() && registry.by_addr.is_empty() && registry.checks.is_empty());
+		assert!(registry.pending.is_empty());
+	}
+
+	/// The source of each pending session, oldest first.
+	#[cfg(all(test, feature = "server"))]
+	pub(crate) fn pending_sources(&self) -> Vec<Option<IpAddr>> {
+		let registry = self.registry.lock().unwrap();
+		registry.pending.values().map(|pending| pending.source).collect()
+	}
+
+	/// Allow at most `max` connected sessions, or any number.
+	pub(crate) fn limit(&self, max: Option<usize>) {
+		self.registry.lock().unwrap().max_sessions = max;
 	}
 
 	/// Serve the datagrams `feed` delivers, sending through it, on a port bound at `local`.
 	fn fed<F: Feed>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
-		let candidates = advertised_candidates(ice_candidates, local)?;
+		let candidates = server_candidates(ice_candidates, local, routed_ip)?;
 		tracing::info!(?candidates, shared = %local, "webrtc media mux fed from a shared port");
 		let link = Link::Shared(feed.clone());
 		Ok(Self::start(link, local, candidates, move |registry| {
@@ -650,19 +800,27 @@ impl Mux {
 	}
 
 	/// Mint ICE credentials for a new session and register its inbox. `peer` is the
-	/// peer's ICE password from its offer, which it signs its answers with. Returns
+	/// peer's ICE password from its offer, which it signs its answers with, and `source` the
+	/// address it posted the offer from, if known. Returns
 	/// the credentials (set on the session's [`Rtc`](str0m::Rtc) so the demux's
 	/// ufrag lookup matches), the inbox receiver the session reads from, and a
 	/// [`Registration`] guard the session task must hold for its lifetime. Fails
-	/// once a feed ended.
-	pub(crate) fn register(&self, peer: Option<String>) -> Result<(IceCreds, Inbound, Registration)> {
+	/// once a feed ended, or while the server is at its session limit.
+	pub(crate) fn register(
+		&self,
+		peer: Option<String>,
+		source: Option<IpAddr>,
+	) -> Result<(IceCreds, Inbound, Registration)> {
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
 		let mut registry = self.registry.lock().unwrap();
 		if registry.closed {
 			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the webrtc feed ended").into());
 		}
-		registry.register(&creds, peer, tx);
+		if registry.full() {
+			return Err(Error::SessionLimit);
+		}
+		let failure = registry.register(&creds, peer, source, tx);
 		drop(registry);
 		let registration = Registration {
 			ufrag: creds.ufrag.clone(),
@@ -676,7 +834,7 @@ impl Mux {
 		let inbound = Inbound {
 			packets: rx,
 			route: Some(route),
-			failure: None,
+			failure: Some(failure),
 		};
 		Ok((creds, inbound, registration))
 	}
@@ -686,7 +844,7 @@ impl Mux {
 		self.link.clone()
 	}
 
-	/// ICE host candidates to advertise in the SDP answer, defaulting to the bound address or loopback.
+	/// ICE host candidates to advertise in the SDP answer.
 	pub(crate) fn candidates(&self) -> &[SocketAddr] {
 		&self.candidates
 	}
@@ -806,6 +964,12 @@ pub(crate) mod fuzz;
 mod reply;
 
 #[cfg(test)]
+mod candidates;
+
+#[cfg(test)]
+mod pending;
+
+#[cfg(test)]
 mod proof;
 
 #[cfg(test)]
@@ -858,8 +1022,8 @@ mod tests {
 	#[tokio::test]
 	async fn routes_per_peer_until_unregistered() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (a, mut inbound_a, registration_a) = mux.register(None).unwrap();
-		let (b, mut inbound_b, _registration_b) = mux.register(None).unwrap();
+		let (a, mut inbound_a, registration_a) = mux.register(None, None).unwrap();
+		let (b, mut inbound_b, _registration_b) = mux.register(None, None).unwrap();
 		let unknown = IceCreds::new();
 		let (request_a, request_b, request_unknown) =
 			(binding_request(&a), binding_request(&b), binding_request(&unknown));
@@ -969,7 +1133,7 @@ mod tests {
 		};
 		// The victim's peer proved it is there, so only another proof can move the address.
 		let password = "victim".to_string();
-		let (victim, victim_inbound, _victim_registration) = mux.register(Some(password.clone())).unwrap();
+		let (victim, victim_inbound, _victim_registration) = mux.register(Some(password.clone()), None).unwrap();
 		deliver(&binding_request(&victim), held);
 		let id = TransId::new();
 		victim_inbound.route.as_ref().unwrap().check(id, held);
@@ -977,7 +1141,7 @@ mod tests {
 
 		let now = Instant::now().into_std();
 		let peer = IceCreds::new();
-		let (creds, inbound, _registration) = mux.register(Some(peer.pass.clone())).unwrap();
+		let (creds, inbound, _registration) = mux.register(Some(peer.pass.clone()), None).unwrap();
 		let session = creds.clone();
 		let mut answerer = crate::session::rtc_config().set_local_ice_credentials(creds).build(now);
 		answerer.add_local_candidate(Candidate::host(local, "udp").unwrap());
@@ -1105,8 +1269,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_session_holds_its_most_recent_addresses() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (spoofer, _spoofer_inbound, spoofer_registration) = mux.register(None).unwrap();
-		let (other, _other_inbound, _other_registration) = mux.register(None).unwrap();
+		let (spoofer, _spoofer_inbound, spoofer_registration) = mux.register(None, None).unwrap();
+		let (other, _other_inbound, _other_registration) = mux.register(None, None).unwrap();
 		let (request, request_other) = (binding_request(&spoofer), binding_request(&other));
 		let addr = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 		let held_by = |registry: &Registry, port: u16| {
@@ -1158,7 +1322,7 @@ mod tests {
 		];
 		let mux = Mux::bind(bind, &advertise).await.expect("dual-stack bind");
 		let port = mux.local_addr().port();
-		let (creds, mut rx, registration) = mux.register(None).unwrap();
+		let (creds, mut rx, registration) = mux.register(None, None).unwrap();
 
 		// Dial the mux over IPv4, which a dual-stack socket accepts as v4-mapped.
 		let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

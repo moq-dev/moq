@@ -122,6 +122,11 @@ fn stage_flags() {
 			// The WebRTC media socket belongs to the listener.
 			("import webrtc --listen 127.0.0.1:8443 --public-addr 1.2.3.4:5", Runs),
 			("export webrtc --listen 127.0.0.1:8443 --udp-bind [::]:5000", Runs),
+			("export webrtc --listen 127.0.0.1:8443 --max-sessions 100", Runs),
+			(
+				"export webrtc --connect http://host/whip --max-sessions 100",
+				Refused(NEEDS_LISTEN),
+			),
 			(
 				"import webrtc --connect http://host/whep --udp-bind [::]:5000",
 				Refused(NEEDS_LISTEN),

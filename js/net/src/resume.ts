@@ -1923,6 +1923,25 @@ class Reader implements ResumeSource {
 		return undefined;
 	}
 
+	/**
+	 * The newest copy other than `except` whose track holds group `key` reset short, with a fresh
+	 * reader of it: it still delivers the frames that arrived before the reset, from `index`.
+	 */
+	reset(key: bigint, index: number, except?: Copy): { copy: Copy; group: GroupConsumer } | undefined {
+		const copies = [...this.#copies, ...this.#rerouted];
+		for (let at = copies.length - 1; at >= 0; at--) {
+			const copy = copies[at];
+			const group = copy === except ? undefined : hooks.resetGroup(copy.sub, key, index);
+			if (group) return { copy, group };
+		}
+		return undefined;
+	}
+
+	resetGroup(key: bigint, index: number): GroupConsumer | undefined {
+		const reset = this.reset(key, index);
+		return reset && this.#handOut(reset.copy, reset.group);
+	}
+
 	// A frame's moq-timestamp Object ID follows from the group's content alone, so any copy that
 	// proves it gives the same answer: read from each copy's cached group, newest copy first,
 	// never mirrored, since a mirror replays every frame the group holds.
@@ -3251,7 +3270,7 @@ class Reader implements ResumeSource {
 	#backs(copy: Copy, lands: boolean, wait: Duration | undefined): boolean {
 		for (const recover of this.out) {
 			const key = recover.key;
-			if (hooks.holdsGroup(copy.sub, key)) return true;
+			if (hooks.holdsGroup(copy.sub, key) || hooks.hasReset(copy.sub, key, recover.index)) return true;
 			// A group at or past where it was asked to start may land even before its first
 			// arrival; without a floor, only what follows its first arrival can.
 			const asked = copy.floor !== undefined && (copy.backfill || copy.floor <= key);
@@ -4424,6 +4443,11 @@ class Recover implements GroupRecover {
 		if (wake || freed) this.#reader.freed();
 	}
 
+	/** The frame the group reads next. */
+	get index(): number {
+		return hooks.groupIndex(this.#group);
+	}
+
 	get changed(): Getter<unknown> {
 		return this.#reader.route.changed;
 	}
@@ -4585,6 +4609,13 @@ class Recover implements GroupRecover {
 				const held = reader.holding(this.key, current)[0];
 				const cached = held && hooks.cachedGroup(held.sub, this.key, index);
 				if (cached) return this.#replacement(cached, held);
+			}
+			// A copy reset short still delivers the frames that arrived before it, as over one session.
+			// It holds the very next one whole, so every such move makes progress: no two trade the
+			// group back and forth. Once read, the group fails as that copy did.
+			const reset = reader.reset(this.key, index, current);
+			if (reset) return this.#replacement(reset.group, reset.copy);
+			if (failed) {
 				// A verdict would repeat from the route that gave it.
 				if (generation === this.#generation && !this.#undelivered(failed, current)) throw failed;
 			}

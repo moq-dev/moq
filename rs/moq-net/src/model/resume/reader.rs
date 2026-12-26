@@ -138,6 +138,9 @@ pub(super) struct Reader {
 	/// When an ordered read began waiting for the groups below a held one, each step for the keys
 	/// under its `end` past the step before, lowest first; see [`Self::clock_gaps`].
 	pub(super) waits: Vec<GapWait>,
+	/// Breaks [`Reader::let_go`] for a model to catch: each replaced copy waits by its own skips.
+	#[cfg(test)]
+	pub(super) forgets_skips: bool,
 }
 
 /// Since when an ordered read waits for the keys below `end`, up to the [`GapWait`] before it.
@@ -799,6 +802,10 @@ impl Reader {
 		// walk of each copy.
 		if let Some(end) = capped.filter(|_| self.declared.is_some()) {
 			self.settle_spans(&mut skipped, self.groups.0..end, delivered, waiter);
+		}
+		#[cfg(test)]
+		if self.forgets_skips {
+			skipped = RangeSet::new();
 		}
 		let reader = Retain {
 			groups: self.groups,
@@ -2438,9 +2445,10 @@ impl Reader {
 		taken
 	}
 
-	/// The keys below `below` a route change left owed that the reader lacks: those under where
-	/// the serving copy resumed, which only a backfill or a replaced copy delivers, and every one
-	/// while no route replaced a dead copy. However the read stopped waiting for one, by its
+	/// The keys below `below` a route change left owed that the reader lacks: those up to the group
+	/// the serving copy resumed at, which a backfill or a replaced copy delivers, and every one
+	/// while no route replaced a dead copy. The serving copy judges the keys above, but a route that
+	/// never held the group it resumed at takes it for history before the track's start. However the read stopped waiting for one, by its
 	/// budget, a refusal, or a failure, passing it is a gap. A reader following one live route has
 	/// none: its copy judges what it passes.
 	fn lost_below(&mut self, below: u64, delivered: &Delivered) -> RangeSet<u64> {
@@ -2449,7 +2457,7 @@ impl Reader {
 		};
 		let end = match copy_failed(&copy.track) {
 			true => below,
-			false => copy.floor.unwrap_or(0).min(below),
+			false => copy.floor.map_or(0, |floor| floor.saturating_add(1)).min(below),
 		};
 		let start = delivered.floor().max(self.groups.0);
 		if start >= end {

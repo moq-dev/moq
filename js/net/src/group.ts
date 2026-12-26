@@ -496,6 +496,13 @@ export class Producer {
 			const state = group.#state;
 			return state.flate ? new Derived([state.total, state.open], () => state.frameCount) : state.total;
 		};
+		hooks.holdsReset = (group, index) => group.#resets(index);
+		hooks.resetReader = (group, index) => {
+			const state = group.#resets(index)
+				? group.#mirrorAt(index, group.#state.compressed === true, true)
+				: undefined;
+			return state && makeConsumer(state);
+		};
 		hooks.groupHeadless = (group) => group.#state.index > 0 || headShed(group.#state.frames.peek().first);
 		hooks.holdGroup = (group) => {
 			group.#holds++;
@@ -728,15 +735,25 @@ export class Producer {
 		return this.#appended - start <= tailBytes / 2;
 	}
 
+	// Whether this copy was reset short while it still holds frame `index` whole, rather than shed or
+	// cut short, so a reader there gets at least that frame before it fails.
+	#resets(index: number): boolean {
+		const { closed, frames, index: held } = this.#state;
+		const frame = frames.peek().at(index - held);
+		if (!(closed.peek() instanceof Error) || frame === undefined || headShed(frame)) return false;
+		return !(frame instanceof Chunked) || frame.done.peek() === null;
+	}
+
 	// A mirror holding what this copy still buffers from frame `from`, teeing in later writes, for a
 	// reader boarding there. It never buffers the frames before it, so a copy written from below
 	// sheds the reader only once it sheds the reader's own frame. A `compressed` copy must still hold
 	// frame 0, since its decoder inflates every frame as it is written. Undefined once the copy no
-	// longer holds what the reader needs whole, or failed.
-	#mirrorAt(from: number, compressed: boolean): GroupState | undefined {
+	// longer holds what the reader needs whole, or failed: only a read continuing a group takes one
+	// `reset`, and fails with it once it read what is held.
+	#mirrorAt(from: number, compressed: boolean, reset = false): GroupState | undefined {
 		const state = this.#state;
 		const closed = state.closed.peek();
-		if (closed instanceof Error) return undefined;
+		if (closed instanceof Error && !reset) return undefined;
 		const first = compressed ? 0 : from;
 		if (state.index > first || (state.index === first && headShed(state.frames.peek().first))) return undefined;
 		const dst = new GroupState(this.start);
@@ -756,10 +773,8 @@ export class Producer {
 		dst.total.set(state.index);
 		for (const frame of state.frames.peek()) appendFrame(dst, frame);
 		dst.total.set(state.total.peek());
-		if (closed === null) {
-			dst.end = state.end;
-			dst.closed.set(null);
-		} else this.#attach(dst, true);
+		if (closed !== undefined) dst.closed.set(closed);
+		else this.#attach(dst, true);
 		return dst;
 	}
 

@@ -27,7 +27,7 @@ The earlier commits from closed [moq-dev/moq#12828](https://github.com/moq-dev/m
 - Delete all 4 entries from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm:
   - `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
 - Add focused unit tests in `rs/moq-net/src/model/resume/test.rs` and `rs/moq-net/src/model/origin/`.
-- Run `verify-resume` and `verify-failover` (`rs/moq-net/verify/failover/FailoverChain.tla`), plus the `klaw` resume model from [PR #13987](https://github.com/moq-dev/moq/pull/13987) if merged first.
+- Run the resumed reader checks (`rs/moq-net/verify/README.md`) and `verify-failover` (`rs/moq-net/verify/failover/FailoverChain.tla`).
 - Run `just check` and `just api-diff --deny --changed=origin/main`.
 
 Public API: none. Wire: none.
@@ -38,4 +38,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [moq-dev/moq#13987](https://github.com/moq-dev/moq/pull/13987) - `klaw` resume model to run alongside `verify-resume` if merged first
+- [moq-dev/moq#13987](https://github.com/moq-dev/moq/pull/13987) - the `klaw` resume model

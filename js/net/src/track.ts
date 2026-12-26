@@ -1266,6 +1266,9 @@ function legacyDrop(hole: Hole | undefined, producer?: Producer): boolean {
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
+// As `cachedMirror`, for a group reset short whose copy still holds frame `index` whole.
+let resetMirror: (producer: Producer, key: bigint, index: number) => GroupConsumer | undefined;
+let resetHolds: (producer: Producer, key: bigint, index: number) => boolean;
 let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
 // Whether the producer still caches a group that has not failed, with `whole` only one held from
 // its first frame; assigned in its static block.
@@ -2924,6 +2927,11 @@ export class Producer {
 				largest,
 				reported: producer.#copy ? state.largest.peek() : undefined,
 				skippedBelow: (key) => skippedBelow(state, key),
+				sourced: fillsOf(producer).serving,
+				keys: (start, end) => {
+					const keys = keysOf(producer);
+					return keys.slice(keyIndex(keys, start), keyIndex(keys, end));
+				},
 				group: (key) => cachedSource(producer, key),
 			};
 		};
@@ -3031,6 +3039,18 @@ export class Producer {
 		cachedSource = (producer, key) => {
 			const entry = producer.#cached.get(key);
 			return entry && !(entry.group.closed.peek() instanceof Error) ? entry.group : undefined;
+		};
+		resetHolds = (producer, key, index) => {
+			const entry = producer.#cached.get(key);
+			return entry !== undefined && hooks.holdsReset(entry.group, index);
+		};
+		resetMirror = (producer, key, index) => {
+			const entry = producer.#cached.get(key);
+			const mirror = entry && hooks.resetReader(entry.group, index);
+			if (!mirror) return undefined;
+			hooks.arriveGroup(mirror, entry.arrived);
+			entry.charge.touch();
+			return mirror;
 		};
 		cachedMirror = (producer, key, from) => {
 			const entry = producer.#cached.get(key);
@@ -7923,11 +7943,13 @@ export class Subscriber {
 	}
 
 	// Ask a fill for a fetch's group at once, written yet or not, as the Rust `fetch_group` queues
-	// one; a group the live feed writes meanwhile answers it. `false` with no handler to ask; `"pending"` until the track is accepted.
+	// one; a group the live feed writes meanwhile answers it. `false` with no handler to ask;
+	// `"pending"` until a handler opens or the track is accepted.
 	#askFetch(key: bigint, cached = false): boolean | "pending" {
 		const producer = this.#state.producer;
 		if (!producer) return false;
-		if (this.#state.info.peek() === undefined && this.#state.closed.peek() === undefined) return "pending";
+		const known = this.#state.info.peek() !== undefined || this.#state.closed.peek() !== undefined;
+		if (!known && !fillsOf(producer).serving) return "pending";
 		if (cachedHolds(producer, key) && !this.#expires(key)) return true;
 		// Let the receive path report a known drop or skip without opening another fill.
 		const hole = this.#state.drops.at(key);
@@ -8777,6 +8799,15 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && cachedMirror(producer, key, from);
 		};
+		hooks.resetGroup = (subscriber, key, index) => {
+			if (subscriber.#resume) return subscriber.#resume.resetGroup(key, index);
+			const producer = subscriber.#state.producer;
+			return producer && resetMirror(producer, key, index);
+		};
+		hooks.hasReset = (subscriber, key, index) => {
+			const producer = subscriber.#state.producer;
+			return producer !== undefined && resetHolds(producer, key, index);
+		};
 		hooks.cachedTimedId = (subscriber, key, index, timescale) => {
 			if (subscriber.#resume) return subscriber.#resume.cachedTimedId(key, index, timescale);
 			// The group itself, not a mirror of it: mirroring replays every frame it holds.
@@ -8989,6 +9020,10 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key, cached) => subscriber.#askFetch(key, cached);
+		hooks.fillServing = (subscriber) => {
+			const producer = subscriber.#state.producer;
+			return producer && fillsOf(producer).servingChanged;
+		};
 		hooks.asFetch = (subscriber, recovering) => {
 			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;

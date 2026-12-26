@@ -19,6 +19,7 @@ use std::sync::LazyLock;
 
 mod agent;
 mod answer;
+mod lite;
 mod sources;
 #[cfg(test)]
 pub(crate) use sources::MAX_CANDIDATES;

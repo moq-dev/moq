@@ -37,5 +37,4 @@ Public API: additive (top-level `[acme]` field/flags on `moq_relay::Config` and 
 
 ## Related
 
-- [Fail fast on missing moq-relay auth and let web.https share generated TLS certs](/quest/0.22.0/relay-first-run-auth-and-tls.md) - sibling standalone relay TLS fixes
 - [Move moq_relay::Config programmatic hooks onto a builder and simplify tls::Listen client auth](/quest/0.23/relay-programmatic-builder.md) - moves embedder `resolver`/`acme_tls_alpn01` hooks off `Config` in `0.23` while serializable `[acme]` remains on `Config`

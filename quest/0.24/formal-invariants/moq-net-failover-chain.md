@@ -4,7 +4,7 @@
 
 `moq-net`'s multi-hop relay failover, standby demotion, and source-closure-versus-copy-failure state machines (`rs/moq-net/src/model/{front,origin,standby,resume,group,track}.rs` and `rs/moq-net/src/lite/subscriber.rs`) run directly as pure `klaw` / `klaw::live` checks in `cargo nextest` covering every safety and liveness case of `FailoverChain.tla` plus source-closure-before-copy-failure ordering, every unverified implicit invariant on this path is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/failover/` plus `.claude/skills/verify-failover/` are deleted only once the `klaw` replacement passes.
 
-Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization; `js/net` relies on shared vectors and interop until a measured `rattle2` replacement exists); no new TLA+ models; coordinate with [route-forward-states](/quest/0.24/route-forward-states.md) rather than duplicating its refactor; leave `ResumeReader.tla` and `.claude/skills/verify-resume/` untouched.
+Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization; `js/net` relies on shared vectors and interop until a measured `rattle2` replacement exists); no new TLA+ models; coordinate with [route-forward-states](/quest/0.24/route-forward-states.md) rather than duplicating its refactor.
 
 ## Plan
 
@@ -26,7 +26,7 @@ Reusable commits from closed [moq-dev/moq#12660](https://github.com/moq-dev/moq/
 Retirement checklist (only after the `klaw` / `klaw::live` checks and their mutants/witnesses pass):
 - Delete `rs/moq-net/verify/failover/{FailoverChain.tla,FailoverChain.cfg,Leave.cfg,Deaths.cfg,Standby.cfg,Return.cfg,EndedRead.cfg,Mesh.cfg}` and `.claude/skills/verify-failover/SKILL.md`.
 - Update `rs/moq-net/verify/README.md` and `rs/moq-net/tests/integration/failover_chain.rs` references from `FailoverChain.tla` to the new Rust `klaw` check.
-- Also remove the now-empty `rest` leg from `.github/workflows/suite-weekly.yml` (keeping `warm`, and `resume` if still present) so `sh/tla.sh` never runs an empty matrix leg.
+- Also remove the now-empty `rest` leg from `.github/workflows/suite-weekly.yml` (keeping `warm`) so `sh/tla.sh` never runs an empty matrix leg.
 
 Public API: none. Wire: none.
 
@@ -34,4 +34,3 @@ Public API: none. Wire: none.
 
 - [Writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - replaces per-viewer `resume::Reader` with writer-side `TrackLog` failover; retarget this multi-hop `klaw` check onto `TrackLog` if that quest lands first
 - [A route's forwarding and advertising decide reachability in one place](/quest/0.24/route-forward-states.md) - extends this failover machine with disappearing claims and returning routes
-- [Prove moq-net resume reader invariants with klaw and retire ResumeReader.tla](/quest/0.22.0/moq-net-resume-reader.md) - sibling quest retiring `ResumeReader.tla`

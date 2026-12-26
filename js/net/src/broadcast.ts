@@ -3,7 +3,7 @@
  *
  * @module
  */
-import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
+import { type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import * as cache from "./cache.ts";
 import * as datagram from "./datagram.ts";
@@ -481,12 +481,16 @@ async function fetchGroup(
 	hooks.asFetch(subscriber, options.recovering);
 	try {
 		// Judged in this turn when the track is known, so a cached group is taken before anything
-		// else can change it. A track requested on demand opens its handler once accepted, so its
-		// miss is judged then.
+		// else can change it. A track requested on demand judges its miss once its handler opens,
+		// which may be before it is accepted.
 		let asked = hooks.askFetch(subscriber, key, options.cached);
-		if (asked === "pending") {
-			await untilAborted(subscriber.info(), options.signal);
+		while (asked === "pending") {
+			const serving = hooks.fillServing(subscriber);
+			const opened = serving ? [Signal.race(serving)] : [];
+			await untilAborted(race([subscriber.info(), ...opened]), options.signal);
 			asked = hooks.askFetch(subscriber, key, options.cached);
+			// A refused track fails with its own error, not a miss.
+			if (asked === false) await untilAborted(subscriber.info(), options.signal);
 		}
 		if (asked !== true) throw new NotFound(`group ${key}`);
 		for (;;) {

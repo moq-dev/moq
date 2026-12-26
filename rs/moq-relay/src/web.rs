@@ -97,7 +97,7 @@ pub struct Https {
 	#[serde(skip)]
 	pub provider: Option<moq_tokio::crypto::Provider>,
 
-	/// Socket address to bind the HTTPS listener to, serving `cert`/`key`.
+	/// Socket address to bind the HTTPS listener to.
 	#[usage(
 		long = "web-https-listen",
 		name = "web-https-listen",
@@ -106,7 +106,8 @@ pub struct Https {
 	)]
 	pub listen: Option<net::SocketAddr>,
 
-	/// Load certificate chains from disk. The relay defaults both files to listen.tls unless a resolver is set.
+	/// Load certificate chains from disk. Without `cert`, `key`, or a resolver, the relay serves the
+	/// listen.tls files, or the certificate listen.tls generated.
 	///
 	/// In config files, accepts either a single string or a TOML array.
 	#[usage(
@@ -177,6 +178,11 @@ pub struct Https {
 	#[usage(skip)]
 	#[serde(skip)]
 	pub acme_tls_alpn01: bool,
+
+	/// The `listen.tls.generate` certificate, set while resolving when this listener has none of its own.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub(crate) generated: Option<moq_tokio::tls::Identity>,
 }
 
 // These settings only forward the provider and resolver to the TLS builder.
@@ -463,8 +469,8 @@ impl Web {
 		configured.then(|| self.health.clone())
 	}
 
-	/// A live handle to the certificates the HTTPS listener serves from
-	/// [`Https::cert`], or `None` before [`bind`](Self::bind) or without `https.listen`.
+	/// A live handle to the certificates the HTTPS listener loaded, without any a
+	/// [`resolver`](Https::resolver) picks, or `None` before [`bind`](Self::bind) or without `https.listen`.
 	pub fn https_certificates(&self) -> Option<moq_tokio::tls::Certificates> {
 		self.https_tls.as_ref().map(|tls| tls.serve.certificates())
 	}
@@ -699,7 +705,7 @@ fn acme_tls_config(serve: &moq_tokio::tls::Serve) -> anyhow::Result<Arc<rustls::
 /// handshake before the files do.
 fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
 	anyhow::ensure!(
-		!https.cert.is_empty() || https.resolver.is_some(),
+		!https.cert.is_empty() || https.resolver.is_some() || https.generated.is_some(),
 		"web.https.cert must include at least one certificate when web.https.listen is configured"
 	);
 	anyhow::ensure!(
@@ -713,6 +719,7 @@ fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, A
 	tls.key = https.key.clone();
 	tls.root = https.root.clone();
 	tls.resolver = https.resolver.clone();
+	tls.identity = https.generated.clone();
 
 	let serve = tls
 		.load()

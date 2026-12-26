@@ -20,6 +20,8 @@ use std::time::Duration;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 
+mod history;
+
 use super::origin::{Producer, RouteInfo};
 use crate::{Error, Hop, Hops, Identity, SessionError, StreamError, Timestamp, broadcast, group, origin, track};
 
@@ -67,7 +69,7 @@ enum Budget {
 	Short,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
 	/// Key order through [`track::Ordered`] rather than arrival order.
@@ -87,7 +89,7 @@ impl Spec {
 	}
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Op {
 	/// The route announces itself to the origin.
@@ -346,6 +348,9 @@ struct Reader {
 	/// The part of `served` an ordered read passed as it handed out one above, less what its
 	/// ranges and bounds then kept out: owed as gaps, however they move since.
 	passed_over: BTreeSet<u64>,
+	/// Groups an ordered read passed as it reported a gap above them, since its ranges or bounds
+	/// then kept them out: not owed once they take one in, as it never goes back.
+	barred: BTreeSet<u64>,
 	/// Only groups past this one are owed: older ones were cached history at join, or
 	/// may have expired.
 	floor: Option<u64>,
@@ -439,6 +444,10 @@ impl Reader {
 			}
 		}
 		let range = range.start..range.end.min(GROUPS);
+		if self.spec.ordered {
+			let barred: Vec<u64> = (0..range.start).filter(|group| !self.covers(*group)).collect();
+			self.barred.extend(barred);
+		}
 		self.seen.extend(range.clone().map(Seen::Gap));
 		self.dropped.extend(range);
 		Ok(())
@@ -473,6 +482,8 @@ struct Model {
 	consumer: origin::Consumer,
 	identities: [Publisher; IDENTITIES],
 	readers: [Option<Reader>; READERS],
+	/// Whether a route refused to fetch a group.
+	refused: bool,
 }
 
 impl Model {
@@ -490,6 +501,7 @@ impl Model {
 			origin,
 			identities: Default::default(),
 			readers: Default::default(),
+			refused: false,
 		}
 	}
 
@@ -752,6 +764,7 @@ impl Model {
 						let written = publisher.written.get(&group).copied().unwrap_or(0);
 						let held = copy.groups.get(&group).into_iter().flatten();
 						if copy.given_up.contains(&group) {
+							self.refused = true;
 							fill.refuse_groups(group..group + 1, Error::Stream(GIVE_UP));
 						} else if written == 0 || written < from || held.into_iter().any(|part| part.from <= from) {
 							fill.refuse_groups(group..group + 1, Error::Stream(StreamError::NotFound));
@@ -835,6 +848,7 @@ impl Model {
 			seen: Vec::new(),
 			served: BTreeSet::new(),
 			passed_over: BTreeSet::new(),
+			barred: BTreeSet::new(),
 			floor: self.identities[identity].newest(),
 			doomed: false,
 			expires: spec.expires(spec.range),
@@ -913,7 +927,7 @@ impl Model {
 					if reader.spec.ordered {
 						let from = (reader.handed.last().copied().max(reader.floor)).map_or(0, |last| last + 1);
 						let passed: Vec<u64> = (reader.served.range(from..key.max(from)).copied())
-							.filter(|group| reader.covers(*group))
+							.filter(|group| reader.covers(*group) && !reader.barred.contains(group))
 							.collect();
 						reader.passed_over.extend(passed);
 					}
@@ -1163,7 +1177,7 @@ impl Model {
 		if reader.spec.ordered {
 			owed.retain(|group| before.is_none_or(|before| *group > before));
 			// What it returned as a gap it never returns, even once a later route carries it.
-			owed.retain(|group| !reader.dropped.contains(group));
+			owed.retain(|group| !reader.dropped.contains(group) && !reader.barred.contains(group));
 		}
 		match reader.end {
 			Some(Ok(())) => owed.retain(|group| reader.carried.contains(group)),

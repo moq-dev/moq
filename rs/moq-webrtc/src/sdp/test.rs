@@ -149,7 +149,7 @@ fn a_refused_section_lends_the_media_its_transport() {
 /// to name, or no audio or video section at all.
 #[test]
 fn an_offer_the_answer_cannot_match_is_refused() {
-	let audio = format!("{SESSION}{AUDIO}");
+	let audio = format!("{SESSION}a=ice-ufrag:u\r\na=ice-pwd:p\r\n{AUDIO}");
 	let unnamed = AUDIO.replace("a=mid:a\r\n", "");
 	let whole = format!("{audio}{ICE}{FINGERPRINT}");
 	for (offer, every, first) in [
@@ -210,14 +210,14 @@ fn an_offer_gives_its_ice_password() {
 		(&bundled, "bundled"),
 	] {
 		let parsed = parse_offer(offer, Lines::Every).unwrap();
-		assert_eq!(parsed.password.as_deref(), Some(password), "{offer}");
+		assert_eq!(parsed.password, password, "{offer}");
 	}
 	let unmatched = "v=0\r\na=ice-ufrag:u\r\na=ice-pwd:session\r\na=group:BUNDLE none\r\nm=audio 9\r\na=mid:0\r\n";
 	assert_eq!(ice_password(unmatched), Some("session"));
 }
 
-/// An offer has at most as many media sections as a catalog lists renditions, and a data
-/// channel beside them is not one.
+/// An offer has at most as many media sections as a catalog lists renditions, counting ones
+/// the answer refuses, such as a data channel.
 #[test]
 fn an_offer_with_257_media_sections_is_refused() {
 	let limits = include_str!("../../../hang/fixtures/catalog-limits.json");
@@ -227,9 +227,41 @@ fn an_offer_with_257_media_sections_is_refused() {
 		let (_, offer, _) = offered(&vec![(MediaKind::Audio, Direction::SendOnly); count], true);
 		parse_offer(&offer, Lines::Every)
 	};
-	assert_eq!(parse(256).unwrap().sdp.media_lines.len(), 256);
-	let refused = parse(257).err().unwrap();
+	assert_eq!(parse(255).unwrap().sdp.media_lines.len(), 255);
+	let refused = parse(256).err().unwrap();
 	assert!(matches!(refused, Error::InvalidSdp(_)), "{refused:?}");
+}
+
+/// Media sections and candidate lines are counted before anything parses the offer, so this one,
+/// which would not parse, is refused for its size.
+#[test]
+fn an_oversized_offer_is_refused_unparsed() {
+	let refused = |body: String| match parse_offer(&body, Lines::FirstOfKind) {
+		Err(Error::InvalidSdp(err)) => err,
+		result => panic!("{:?}", result.err()),
+	};
+	for section in ["m=application\r\n", "m=text\n", "m=audio\r\n"] {
+		assert!(refused(section.repeat(MAX_SECTIONS + 1)).contains("media sections"));
+		assert!(!refused(section.repeat(MAX_SECTIONS)).contains("media sections"));
+	}
+	let line = "a=candidate:nonsense\r\n";
+	assert!(refused(line.repeat(MAX_CANDIDATE_LINES + 1)).contains("candidate lines"));
+	assert!(!refused(line.repeat(MAX_CANDIDATE_LINES)).contains("candidate lines"));
+}
+
+/// The server is ICE-lite, and two such agents would each wait for the other.
+#[test]
+fn an_ice_lite_offer_is_refused() {
+	let mut rtc = crate::session::rtc_config()
+		.set_ice_lite(true)
+		.build(kio::clock::now().into_std());
+	let mut api = rtc.sdp_api();
+	api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+	let offer = api.apply().unwrap().0.to_sdp_string();
+	assert!(offer.contains("a=ice-lite\r\n"));
+	let refused = parse_offer(&offer, Lines::Every).err().unwrap();
+	assert!(matches!(refused, Error::InvalidSdp(_)), "{refused:?}");
+	assert!(parse_offer(&offer.replace("a=ice-lite\r\n", ""), Lines::Every).is_ok());
 }
 
 /// An offer has at most as many candidates as an ICE agent checks pairs, and one repeated in

@@ -181,8 +181,8 @@ pub struct Socket {
 	/// Must not be empty.
 	pub(super) locals: Vec<SocketAddr>,
 	pub(super) packets: mpsc::Receiver<Packet>,
-	/// Why the queue ended, when a socket the agent owns failed to receive.
-	pub(super) failure: Option<oneshot::Receiver<std::io::Error>>,
+	/// Why the queue ended early: a socket the agent owns failed, or the mux gave the session up.
+	pub(super) failure: Option<oneshot::Receiver<super::Error>>,
 }
 
 /// The pacer can send while the agent waits for incoming datagrams.
@@ -302,9 +302,8 @@ pub struct Inbound {
 	/// Where a shared socket routes them, which the agent tells of its checks and its ICE
 	/// connecting. `None` for a socket the agent owns.
 	pub(crate) route: Option<crate::server::Route>,
-	/// Receives the error that ended `packets` early. `None` for a shared socket,
-	/// whose routes end only when the session or the server does.
-	pub(crate) failure: Option<oneshot::Receiver<std::io::Error>>,
+	/// Receives the error that ended `packets` early.
+	pub(crate) failure: Option<oneshot::Receiver<super::Error>>,
 }
 
 /// A client socket, with one reader per ICE agent.
@@ -335,7 +334,7 @@ pub fn reader(socket: Arc<impl Receive>) -> Inbound {
 					}
 					Err(err) => {
 						// Sent before `tx` drops, so the agent finds it once the queue ends.
-						let _ = failed.send(err);
+						let _ = failed.send(super::Error::Socket(super::SocketError(Arc::new(err))));
 						break;
 					}
 				},

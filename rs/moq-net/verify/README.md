@@ -36,6 +36,22 @@ then check the cache before retrying. The model supplies the peer and cache. The
 tests cover the boundary, including wake delivery, registration, cancellation, listing
 streams under the lock and returning displaced groups unread.
 
+## Resumed reader
+
+One reader of a logical track, served across route switches, gets each group once, ends cleanly only when complete, and leaks no copies. Run it after changing switch boundaries, copy caps, backfill, copy retention, skips, or track-end ordering.
+
+```sh
+quest gate just rs test -p moq-net --lib --features async -E 'test(reader_model) | test(release_model) | test(resume_model)'
+quest gate just test resume-reader
+```
+
+- [`reader_model`](../src/model/resume/test/reader_model.rs) replays every order of deliveries, skips, ends, failures, evictions and switches on the real front, tracks and one persistent subscriber, in arrival and group order. Its header states each rule and what is left out. The first command searches each scope's first four events; the second searches the scopes whole, in about 4 hours of CPU, and Weekly release runs it. Two scopes are too large for that, so it searches a smaller bound of each and takes 200,000 random walks through the rest, from a fresh seed it prints: a skip over three routes, and three groups held across two switches. The latter last passed whole on 2026-12-25, over 12.1M states in 5 hours of CPU.
+- [`resume_model::history`](../src/model/resume_model/history.rs) covers what that model leaves out: ranges and bounds a reader edits as it goes, groups a route gives up or refuses, the drops reported for them, and expiry, across a switch. The oracle is one plain cursor on the track. The first command plays every history of two events, the second of five, in about an hour of CPU. Add a counterexample to the [cases](../../../vectors/resume-model/regressions.json) Rust and JS both replay.
+- `every_fault_breaks_its_rule` records what broken code would have: a drain lost to an eviction not asked of the serving route, a skip forgotten with the copy that told it, a group offered twice, and a replaced copy uncapped or capped late.
+- [`release_model`](../src/model/resume/test/release_model.rs) has the cache let go of a group past its max age: a reader holding it reads on, and a new one asks the serving route again.
+
+A new field the reader can observe belongs in `Seen`, the key histories merge on: one left out hides whatever follows from it.
+
 ## Stale-copy recovery
 
 A copy's too-old (`OLD`) verdict ends a reader's group only when the reader's own request upstream would be answered the same. Run it after changing `Recover`, how a route's asked budgets or `OLD` drops are recorded, or how a fill lands.

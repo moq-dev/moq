@@ -22611,6 +22611,11 @@ rec {
             ];
           }
           {
+            name = "tower";
+            packageId = "tower";
+            features = [ "util" ];
+          }
+          {
             name = "tracing-test";
             packageId = "tracing-test";
           }

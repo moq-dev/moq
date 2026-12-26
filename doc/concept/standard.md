@@ -28,7 +28,7 @@ Intentional limits (our `moq-transport` layer enforces `moq-lite`'s simpler prod
 
 - **Pull only**: unsolicited single-track `PUBLISH` offers and `SUBSCRIBE_TRACKS` are refused. Rust does accept the paused `PUBLISH`es that answer its own `SUBSCRIBE_TRACKS`.
 - **One publisher per path**: a `SUBSCRIBE` resolves to the single winning route rather than fanning out to every matching publisher.
-- **Fetch and subgroups**: Rust serves ascending multi-group `FETCH`; JavaScript serves one group at a time. Descending ranges and non-zero subgroups are refused.
+- **Fetch and subgroups**: Rust and JavaScript serve ascending multi-group `FETCH`. Descending ranges and non-zero subgroups are refused.
 - **No publisher identity or PROBE**: `moq-transport` carries neither stream identities (so cross-route failover restarts instead of resuming) nor bandwidth `PROBE`.
 
 [`INTEROP.md`](https://github.com/moq-dev/moq/blob/main/rs/moq-net/INTEROP.md) lists everything a third-party peer observes, including where we deliberately deviate from the drafts.

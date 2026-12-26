@@ -4777,6 +4777,7 @@ dependencies = [
  "swole",
  "thiserror 2.0.24",
  "tokio",
+ "tower",
  "tracing",
  "tracing-test",
  "url",

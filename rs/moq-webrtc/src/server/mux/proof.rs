@@ -24,7 +24,7 @@ struct Session {
 impl Session {
 	fn new(mux: &Mux, name: &'static str) -> Self {
 		let password = format!("{name}'s password");
-		let (creds, inbound, registration) = mux.register(Some(password.clone())).unwrap();
+		let (creds, inbound, registration) = mux.register(Some(password.clone()), None).unwrap();
 		Self {
 			name,
 			creds,

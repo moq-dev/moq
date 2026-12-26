@@ -294,7 +294,7 @@ async fn a_shared_datagram_counts_once() {
 	};
 	let registry = stats::Registry::new(stats::Config::new());
 	let register = |label: &'static str| {
-		let (creds, inbound, registration) = mux.register(Some("pass".into())).unwrap();
+		let (creds, inbound, registration) = mux.register(Some("pass".into()), None).unwrap();
 		let stats = registry
 			.tier(stats::Tier::new(moq_net::Path::from_static(label)))
 			.session(stats::SessionInfo::new(moq_net::Path::empty()));
@@ -418,7 +418,8 @@ async fn a_queued_socket_error_wins_over_the_establishment_deadline() {
 		tx.try_send(Packet::new(vec![0xff; 4], "127.0.0.1:9".parse().unwrap()))
 			.unwrap();
 	}
-	failed.send(std::io::Error::from_raw_os_error(111)).unwrap();
+	let err = std::io::Error::from_raw_os_error(111);
+	failed.send(Error::Socket(SocketError(Arc::new(err)))).unwrap();
 	drop(tx);
 
 	let err = ended(&mut agent).await;

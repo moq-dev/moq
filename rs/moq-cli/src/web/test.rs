@@ -83,3 +83,30 @@ fn a_wildcard_cannot_join_an_allowlist() {
 	let error = cors(&["*", A]).layer(Router::new(), &[Method::GET]).unwrap_err();
 	assert!(error.to_string().contains("cannot be combined"), "{error}");
 }
+
+/// The WebRTC gateway shares its pending sessions out by client address, so its routes need it
+/// through the CORS layer and the listener that serves them.
+#[tokio::test]
+async fn served_routes_see_the_client_address() {
+	use axum::extract::ConnectInfo;
+	use std::net::SocketAddr;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	kio::clock::host_time(); // real sockets
+	let route = get(async |ConnectInfo(remote): ConnectInfo<SocketAddr>| remote.to_string());
+	let app = cors(&["*"])
+		.layer(Router::new().route("/", route), &[Method::GET])
+		.unwrap();
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let addr = listener.local_addr().unwrap();
+	let serving = tokio::spawn(serve(listener, app, None));
+
+	let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+	let local = client.local_addr().unwrap().to_string();
+	let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+	client.write_all(request).await.unwrap();
+	let mut response = String::new();
+	client.read_to_string(&mut response).await.unwrap();
+	assert!(response.ends_with(&local), "{response}");
+	serving.abort();
+}
