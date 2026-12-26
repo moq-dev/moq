@@ -255,9 +255,10 @@ impl TrackState {
 	///
 	/// A dead (aborted or evicted) copy holds nothing, and neither does one that starts
 	/// above `frame_start`: it cannot answer a request from there. A fetched backfill never
-	/// holds the key against the feed: subscribers read only the feed's groups.
+	/// holds the key against the feed: subscribers read only the feed's groups. Nor does one
+	/// that lapsed, which the feed sending it again proves fresh.
 	pub(in crate::model::track) fn holding_group(&self, key: u64, frame_start: u64) -> Option<&group::Handle> {
-		self.data.lookup.get(&key).filter(|slot| slot.visible)?;
+		self.data.lookup.get(&key).filter(|slot| slot.visible && !slot.lapsed)?;
 		self.covering_group(key, frame_start)
 	}
 
@@ -270,6 +271,9 @@ impl TrackState {
 	/// reports its first frame or finish.
 	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
 		let visible = placement != Placement::Backfill;
+		if visible {
+			self.mark_lapsed(group.start);
+		}
 		self.latch_settled();
 		let key = group.start;
 		self.data.eviction.lost.cached(key);
@@ -351,6 +355,7 @@ impl TrackState {
 				cached,
 				visible,
 				arrived: now,
+				lapsed: false,
 				#[cfg(feature = "_archive")]
 				expires: None,
 				#[cfg(feature = "_archive")]

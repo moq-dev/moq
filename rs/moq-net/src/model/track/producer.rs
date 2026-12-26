@@ -1236,6 +1236,8 @@ impl Producer {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
+			// What sat here unfed may be long past at the publisher, whatever this feed brings.
+			state.mark_lapsed(u64::MAX);
 			state.data.upstream.fed = fed;
 			state.data.upstream.fed_revision += 1;
 		}
@@ -2838,7 +2840,7 @@ impl TrackWeak {
 	/// origin front asking again once a read failed refuses a replay itself, which reaches no
 	/// further than the copy that failed (see [`super::Consumer::written`]). A received copy
 	/// holds only what reached it, proving no gap: it answers only a read of groups it holds
-	/// whole, any other being upstream's.
+	/// whole within the publisher's max age, any other being upstream's.
 	pub(in super::super) fn answers(&self, read: Read<'_>, handler: bool) -> bool {
 		let Backend::Cached(copy) = &self.state else {
 			return true;
@@ -2854,7 +2856,7 @@ impl TrackWeak {
 					&& (history
 						|| state.data.lookup.get(&key).is_some_and(|slot| match own {
 							true => !slot.is_aborted(),
-							false => slot.holds_whole(),
+							false => slot.holds_whole() && !state.lapsed(key),
 						}))
 			}
 			Read::Subscribe(subscription) => {

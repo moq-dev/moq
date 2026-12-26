@@ -32807,3 +32807,136 @@ fn fill_max_delay_mixed_range_subscription_is_conservative() {
 	assert_eq!((fill.start().group, fill.end()), (1_000, 41_000));
 	assert_eq!(fill.max_delay(), None);
 }
+
+/// A lite-07 copy nothing feeds, of a track whose publisher keeps groups for `max_age`, holding
+/// groups 0 and 1000 whole.
+#[cfg(feature = "async")]
+fn unfed_copy(max_age: impl Into<Option<Duration>>) -> Producer {
+	let mut producer = received_producer(Info::timed().with_max_age(max_age));
+	producer.anchored();
+	producer.proven();
+	producer.start_resolved(0).unwrap();
+	producer.set_fed(Fed::none());
+	for key in [0, 1000] {
+		land(&producer, key);
+	}
+	producer
+}
+
+/// Land group `key` whole, a frame long.
+#[cfg(feature = "async")]
+fn land(producer: &Producer, key: u64) {
+	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+		.unwrap();
+	group.finish_at(key + 1).unwrap();
+}
+
+/// A read of groups 0 through `end`, placed at 0 as a lite-07 Position is.
+#[cfg(feature = "async")]
+fn placed_through(end: u64) -> Subscription {
+	let mut subscription = Subscription::default().with_range(0..end + 1);
+	subscription.placed = [(0, 0)].into();
+	subscription
+}
+
+/// A closed copy leaves a new read of a group past the publisher's max age to upstream, whether a
+/// successor or its own arrival dates it, but still serves a read that reached it in time.
+#[test]
+#[cfg(feature = "async")]
+fn a_closed_copy_answers_only_within_the_max_age() {
+	const SECOND: Duration = Duration::from_secs(1);
+	for (max_age, at_once) in [(None, true), (Some(SECOND), true), (Some(Duration::ZERO), false)] {
+		let producer = unfed_copy(max_age);
+		// Skipped, so the bounded read below is owed nothing between the groups.
+		producer.skip_groups(1..1000);
+		let (weak, consumer) = (producer.weak(), producer.consume());
+		drop(producer.finish().unwrap());
+		assert!(!crate::model::weak_cache::WeakEntry::is_live(&weak), "the copy closed");
+		let answers = |label: &str, expected: bool| {
+			for key in [0, 1000] {
+				let answered = weak.answers(Read::Fetch(key), true);
+				assert_eq!(answered, expected, "{max_age:?}, {label}: a fetch of {key}");
+			}
+			let read = placed_through(1000);
+			let answered = weak.answers(Read::Subscribe(&read), true);
+			assert_eq!(answered, expected, "{max_age:?}, {label}: a bounded read");
+		};
+		answers("at once", at_once);
+		let pool = consumer.with_state(|state| state.unwrap().read().cache.pool().clone());
+		pool.step(SECOND - Duration::from_millis(1));
+		answers("just before", at_once);
+		pool.step(Duration::from_millis(1));
+		answers("after", max_age.is_none());
+
+		// Nothing could ask for it again, so a read already here takes what the copy holds.
+		let mut fetch = consumer.fetch_group(1000, None);
+		let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *fetch, &kio::Waiter::noop()) else {
+			panic!("{max_age:?}: the group held is served");
+		};
+		assert_eq!(group.start, 1000);
+	}
+}
+
+/// What starts the clock over for a group held, in [`a_lapsed_group_stays_lapsed`].
+#[derive(Clone, Copy, Debug)]
+#[cfg(feature = "async")]
+enum Restart {
+	/// A live feed that would bring its successor.
+	Feed,
+	/// A successor.
+	Successor,
+	/// The successor it had, sent again.
+	Refetched,
+}
+
+/// A group past the max age with nothing feeding the copy stays past it: neither a feed nor a
+/// successor landing since makes it fresh, so a new read misses it, and the feed may send it again.
+#[test]
+#[cfg(feature = "async")]
+fn a_lapsed_group_stays_lapsed() {
+	const SECOND: Duration = Duration::from_secs(1);
+	let peek = |producer: &Producer, key: u64| producer.consume().peek_group(key).is_some();
+	for restart in [Restart::Feed, Restart::Successor, Restart::Refetched] {
+		for lapsed in [false, true] {
+			for open in [false, true] {
+				let label = format!("{restart:?}, lapsed={lapsed}, open={open}");
+				let producer = unfed_copy(SECOND);
+				let _requests = producer.requests();
+				elapse(&producer, SECOND - Duration::from_millis(if lapsed { 0 } else { 500 }));
+				let key = match restart {
+					Restart::Feed => {
+						producer.set_fed(Fed::All);
+						1000
+					}
+					Restart::Successor => {
+						land(&producer, 2000);
+						1000
+					}
+					Restart::Refetched => {
+						land(&producer, 1000);
+						0
+					}
+				};
+				let held = producer.state.read().holding_group(key, 0).is_some();
+				assert_eq!(held, !lapsed, "{label}: holds it against the feed");
+				elapse(&producer, Duration::from_millis(1));
+				let mut reader = match open {
+					true => producer.subscribe(replay().with_range(key..)),
+					false => producer.subscribe(replay().with_range(key..key + 1)),
+				};
+				let first = ready_groups(&mut reader).contains(&key);
+				assert_eq!(first, !lapsed, "{label}: served");
+				assert_eq!(peek(&producer, key), !lapsed, "{label}: cached");
+				if lapsed {
+					land(&producer, key);
+					assert!(
+						ready_groups(&mut reader).contains(&key),
+						"{label}: served once sent again"
+					);
+				}
+			}
+		}
+	}
+}

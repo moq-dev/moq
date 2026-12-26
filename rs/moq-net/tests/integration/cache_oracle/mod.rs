@@ -63,7 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 6] = [
+const KNOWN: [Known; 5] = [
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14198",
 		cases: &[
@@ -73,15 +73,6 @@ const KNOWN: [Known; 6] = [
 			("miss_under_pending_start", &[Rule::Lost]),
 			("unplaced_time_feeds_from_itself", &[Rule::Lost, Rule::Ended]),
 			("withheld_time", &[Rule::Lost, Rule::Ended]),
-		],
-	},
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14200",
-		cases: &[
-			("copy_past_its_max_age", &[Rule::Ended, Rule::Waiting]),
-			("fetch_past_max_age_of_a_finished_track", &[Rule::Waiting]),
-			("lapsed_copy_read_from_a_time", &[Rule::Expired]),
-			("lapsed_copy_served", &[Rule::Expired]),
 		],
 	},
 	Known {

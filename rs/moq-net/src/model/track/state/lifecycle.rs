@@ -941,8 +941,9 @@ impl TrackState {
 
 	/// Whether this copy answers `subscription` whole from what it holds, with nothing to fill it:
 	/// an [exact bounded](Subscription::exact_bounded) read whose every group up to each range's
-	/// end, or the track's declared end, it holds whole or knows was never produced. Walks only
-	/// the groups held and the runs given up, so a wide range costs no more than the cache holds.
+	/// end, or the track's declared end, it holds whole within the publisher's max age or knows
+	/// was never produced. Walks only the groups held and the runs given up, so a wide range
+	/// costs no more than the cache holds.
 	pub(in crate::model) fn holds_read(&self, subscription: &Subscription) -> bool {
 		let last = |end: u64| {
 			self.final_key()
@@ -958,7 +959,7 @@ impl TrackState {
 				};
 				while at <= end {
 					// A group held whole spans every time up to its end, where the next begins.
-					at = match self.data.lookup.get(&at).filter(|slot| slot.holds_whole()) {
+					at = match (self.data.lookup.get(&at)).filter(|slot| slot.holds_whole() && !self.lapsed(at)) {
 						Some(slot) => match slot.end().filter(|&next| next > at).or_else(|| at.checked_add(1)) {
 							Some(next) => next,
 							None => return true,
