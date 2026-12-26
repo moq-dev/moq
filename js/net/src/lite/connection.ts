@@ -153,6 +153,9 @@ export class Connection implements Session {
 	// The received unidirectional streams still being read, which a closing session drains.
 	#unis = new Set<Promise<void>>();
 
+	// The peer's bidirectional streams still being served, which end before the publisher does.
+	#bidis = new Set<Promise<void>>();
+
 	/** The peer's PROBE estimates; see {@link Session.probe}. */
 	readonly probe: Getter<Probe>;
 
@@ -451,13 +454,25 @@ export class Connection implements Session {
 		this.#closeTransport();
 	}
 
-	#closeTransport(): void {
+	#closeTransport(info?: WebTransportCloseInfo): void {
 		try {
 			// TODO: For whatever reason, this try/catch doesn't seem to work..?
-			this.#quic.close();
+			this.#quic.close(info);
 		} catch {
 			// ignore
 		}
+	}
+
+	// Close over a failed task, telling the peer why. Does nothing to a transport already closed.
+	#closeFatal(err: Error): void {
+		if (closeViolation(this.#quic, err)) return;
+		// A native peer that ended the stream with no code of its own is leaving, not failing.
+		if (peerEnded(this.#quic, err)) {
+			this.#closeTransport();
+			return;
+		}
+		const closeCode = err instanceof SessionError ? err.code : SessionCode.Internal;
+		this.#closeTransport({ closeCode, reason: closeReason(err.message) });
 	}
 
 	// End the received tracks with the session's end, then tear down the rest.
@@ -468,7 +483,8 @@ export class Connection implements Session {
 
 	async #run(): Promise<void> {
 		const unis = this.#runUnis();
-		const tasks: Promise<void>[] = [this.#runSession(), this.#runBidis(), unis];
+		const bidis = this.#runBidis();
+		const tasks: Promise<void>[] = [this.#runSession(), bidis, unis];
 
 		if (this.#ourProbe !== undefined) {
 			tasks.push(this.#sendSetup(this.#ourProbe));
@@ -507,15 +523,22 @@ export class Connection implements Session {
 			const err = fatal ?? (await closeError(this.#quic));
 			// A failed task can end the session over a live transport. Closing it first ends
 			// every read the drain waits on.
-			this.#closeTransport();
+			if (fatal) this.#closeFatal(fatal);
+			else this.#closeTransport();
 			// The peer's close can overtake the group streams and SUBSCRIBE FIN it sent first.
 			// Read what already arrived, so a track its publisher ended finishes rather than aborts.
 			// Accepting yields to the host, so take the streams still queued before draining.
 			await unis.catch(() => {});
 			await Promise.all([...this.#unis, this.#subscriber.drain()]);
 			// The session ended under every track it was receiving, so they end with its
-			// error: a clean close from either side reads as a cancelled session.
-			this.#fail(err);
+			// error: a clean close from either side reads as a cancelled session. Before the wait
+			// below, since a request may be serving one of them.
+			this.#subscriber.close(err);
+			// The closed transport ends every request the peer made. Let them finish with the
+			// publisher before releasing it.
+			await bidis.catch(() => {});
+			await Promise.all(this.#bidis);
+			this.abort();
 		}
 	}
 
@@ -578,7 +601,7 @@ export class Connection implements Session {
 			const stream = await Stream.accept(this.#quic, this.#version);
 			if (!stream) break;
 
-			this.#runBidi(stream)
+			const task = this.#runBidi(stream)
 				.catch((err: unknown) => {
 					stream.writer.reset(err);
 					stream.reader.stop(err);
@@ -589,7 +612,9 @@ export class Connection implements Session {
 				})
 				.finally(() => {
 					stream.writer.close();
+					this.#bidis.delete(task);
 				});
+			this.#bidis.add(task);
 		}
 	}
 

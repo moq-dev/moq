@@ -6,7 +6,7 @@ import { accept } from "../connection/accept.ts";
 import { connect } from "../connection/connect.ts";
 import { inspect } from "../connection/stats.ts";
 import { defined } from "../defined.test-util.ts";
-import { fromTransport, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
+import { fromTransport, ProtocolViolation, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
 import { MAX_RUNS } from "../ledger.ts";
 import { createMockTransportPair, frameText, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
@@ -22,6 +22,7 @@ import { Connection, probeLevel } from "./connection.ts";
 import { Datagrams } from "./datagram.ts";
 import { Goaway } from "./goaway.ts";
 import { Group as GroupMessage } from "./group.ts";
+import { Publisher } from "./publisher.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
 import { DataType, StreamId } from "./stream.ts";
 import {
@@ -31,6 +32,7 @@ import {
 	SubscribeEnd,
 	SubscribeStart,
 } from "./subscribe.ts";
+import { Subscriber } from "./subscriber.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import {
 	ALPN,
@@ -854,6 +856,99 @@ for (const peerClosed of [true, false]) {
 		}
 	});
 }
+
+for (const [name, failure, closeCode] of [
+	["an unexpected error", new Error("accept failed"), SessionCode.Internal],
+	["a session error", new SessionError(SessionCode.Timeout, { reason: "accept failed" }), SessionCode.Timeout],
+	["a protocol violation", new ProtocolViolation("accept failed"), SessionCode.ProtocolViolation],
+] as const) {
+	test(`${name} in the driver closes the transport with code ${closeCode}`, async () => {
+		const pair = createMockTransportPair(ALPN_06);
+		Object.defineProperty(pair.client, "incomingBidirectionalStreams", {
+			value: new ReadableStream({ start: (controller) => controller.error(failure) }),
+		});
+		const logged = spyOn(console, "error").mockImplementation(() => {});
+		const connection = new Connection({
+			url: new URL("https://example.com/"),
+			quic: pair.client,
+			version: Version.DRAFT_06,
+		});
+		try {
+			expect(await pair.server.closed).toMatchObject({ closeCode, reason: failure.message });
+			expect(await connection.closed).toMatchObject({ code: closeCode });
+		} finally {
+			connection.abort();
+			logged.mockRestore();
+		}
+	});
+}
+
+// A native transport can surface a closing peer's streams as code-0 resets before its close arrives.
+test("a stream the leaving peer ended without a code closes the transport cleanly", async () => {
+	const pair = createMockTransportPair(ALPN_06);
+	const failure = Object.assign(new Error("reset"), { source: "stream", streamErrorCode: 0 });
+	Object.defineProperty(pair.client, "incomingBidirectionalStreams", {
+		value: new ReadableStream({ start: (controller) => controller.error(failure) }),
+	});
+	const logged = spyOn(console, "error").mockImplementation(() => {});
+	const connection = new Connection({
+		url: new URL("https://example.com/"),
+		quic: pair.client,
+		version: Version.DRAFT_06,
+	});
+	try {
+		expect(await connection.closed).toBeNull();
+	} finally {
+		connection.abort();
+		logged.mockRestore();
+	}
+});
+
+test("teardown waits for the requests being served before closing the publisher", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN_06);
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const serve = spyOn(Publisher.prototype, "runSubscribe").mockImplementation(() => {
+		reached.resolve();
+		return release.promise;
+	});
+	const ended = spyOn(Subscriber.prototype, "close");
+	const closed = spyOn(Publisher.prototype, "close");
+	const connection = new Connection({
+		url: new URL("https://example.com/"),
+		quic: pair.client,
+		version: Version.DRAFT_06,
+	});
+	try {
+		const request = await Stream.open(pair.server, { version: Version.DRAFT_06 });
+		await request.writer.u53(StreamId.Subscribe);
+		await new Subscribe({
+			id: 0n,
+			broadcast: Path.from("room"),
+			track: "video",
+			priority: 0,
+			maxDelay: 0,
+		}).encode(request.writer, Version.DRAFT_06);
+		await reached.promise;
+
+		pair.server.close();
+		await clock.advance(Duration.ZERO);
+		// The received tracks end without waiting on a request.
+		expect(ended).toHaveBeenCalled();
+		expect(closed).not.toHaveBeenCalled();
+
+		release.resolve();
+		await clock.advance(Duration.ZERO);
+		expect(closed).toHaveBeenCalled();
+	} finally {
+		release.resolve();
+		connection.abort();
+		serve.mockRestore();
+		ended.mockRestore();
+		closed.mockRestore();
+	}
+});
 
 test("a malformed complete GOAWAY closes the session", async () => {
 	for (const [alpn, version] of [

@@ -218,8 +218,7 @@ export class Stream {
 			if (pause !== undefined) await pause;
 			const reader =
 				quic.incomingBidirectionalStreams.getReader() as ReadableStreamDefaultReader<WebTransportBidirectionalStream>;
-			const next = await reader.read();
-			reader.releaseLock();
+			const next = await reader.read().finally(() => reader.releaseLock());
 
 			if (next.done) return;
 			const { readable, writable } = next.value;
@@ -317,9 +316,13 @@ export class Reader {
 
 		// Every read of this stream funnels through here, so decoding the peer's reset code
 		// once is enough to keep the raw transport error out of every caller (and every app).
-		const result = await reader.read().catch((err: unknown) => {
-			throw fromTransport(err, { version: asIetf(this.version) });
-		});
+		// An empty chunk is neither data nor the end, so read past it.
+		let result: Awaited<ReturnType<typeof reader.read>>;
+		do {
+			result = await reader.read().catch((err: unknown) => {
+				throw fromTransport(err, { version: asIetf(this.version) });
+			});
+		} while (!result.done && result.value.byteLength === 0);
 
 		if (result.done) {
 			// The transport already finished the stream. Drop the reader so a later stop
@@ -330,10 +333,6 @@ export class Reader {
 				this.#stream = undefined;
 			}
 			return false;
-		}
-
-		if (result.value.byteLength === 0) {
-			throw new Error("unexpected empty chunk");
 		}
 
 		this.#chunks.push(result.value);

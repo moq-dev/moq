@@ -135,6 +135,17 @@ test("late groups dropped from the start hold no join open", async () => {
 	expect(dropped).toBe(lost);
 });
 
+/** `target` with `overrides` in place of its own members. */
+function proxy<T extends object>(target: T, overrides: Record<string, unknown>): T {
+	return new Proxy(target, {
+		get(target, key) {
+			if (typeof key === "string" && key in overrides) return overrides[key];
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
 /**
  * A track whose ordered read's info resolves once `answer` is called, and whose largest is what
  * `largest` says when asked. Its feed owes every key from `from`, as a session's would.
@@ -149,14 +160,6 @@ function joining(from: bigint, largest: () => bigint | Promise<bigint>) {
 	const answered = new Promise<void>((resolve) => {
 		answer = resolve;
 	});
-	const proxy = <T extends object>(target: T, overrides: Record<string, unknown>): T =>
-		new Proxy(target, {
-			get(target, key) {
-				if (typeof key === "string" && key in overrides) return overrides[key];
-				const value = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
 	const ordered = () =>
 		proxy(subscriber.ordered(), {
 			info: () => answered.then(() => ({})),
@@ -311,6 +314,60 @@ test("a gap given up before the join's boundary is known still tells the estimat
 		track.close();
 	}
 });
+
+// A peer can feed gaps for as long as it withholds the boundary and any group to play. They land ever
+// later, so none makes another redundant: only the cap bounds what is held.
+for (const { name, joined, expected } of [
+	{ name: "past them all", joined: 4999n, expected: 4999 },
+	{ name: "within those held", joined: 4500n, expected: 4500 },
+	{ name: "below those held", joined: 100n, expected: undefined },
+]) {
+	test(`a flood of gaps before the join is bounded, with the boundary ${name}`, async () => {
+		const GAPS = 5000;
+		const base = now();
+		const at = (index: number) => base.saturatingAdd(Duration.millis(index));
+		const known = Promise.withResolvers<bigint>();
+		const { track, subscriber } = joining(0n, () => known.promise);
+		const flooded = Promise.withResolvers<void>();
+		let sent = 0;
+		const feed = proxy(subscriber.ordered(), {
+			info: async () => ({}),
+			largest: async () => (sent > GAPS ? undefined : { group: await known.promise, frame: 0 }),
+			tryNextItem: () => undefined,
+			nextItem: async () => {
+				if (sent < GAPS) {
+					const start = BigInt(sent);
+					return { kind: "gap", start, end: start + 1n, error: new Error("old"), landed: at(sent++) };
+				}
+				sent++;
+				flooded.resolve();
+				return new Promise(() => {});
+			},
+		});
+		const reported: number[] = [];
+		const backlog = spyOn(Jitter.prototype, "backlog").mockImplementation((arrival: number) => {
+			reported.push(arrival);
+		});
+		const consumer = new Consumer(proxy(subscriber, { ordered: () => feed }), {
+			format: new Format("audio"),
+			delay: { max: Duration.millis(2000) },
+		});
+		try {
+			await flooded.promise;
+			known.resolve(joined);
+			await clock.advance(Duration.ZERO);
+			expect(reported.length).toBeLessThanOrEqual(1024);
+			expect(reported.at(-1)).toBe(
+				expected === undefined ? undefined : at(expected).since(Instant.ZERO).asMillis(),
+			);
+		} finally {
+			backlog.mockRestore();
+			consumer.close();
+			track.finish();
+			track.close();
+		}
+	});
+}
 
 test("a range capped below the largest still delivers", async () => {
 	// The track holds groups 0 to 5, and the subscriber's range ends before 3, so it never reports a

@@ -223,6 +223,11 @@ export type Read =
 // The default max buffer: one group at the transport's size cap. Mirrors Rust's.
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;
 
+// The most gaps held until the join's boundary is known, which a peer could otherwise grow without bound.
+// Twice the 20 ms audio groups in DELAY_MAX, the deepest backlog a join reaches. Past it the oldest is
+// forgotten, which only matters to a boundary below every gap still held.
+const MAX_UNJOINED = 1024;
+
 // Rough sizes of a buffered frame's and a group's own objects, charged to the max buffer alongside
 // payload bytes. JS cannot measure them; these only need to be the right order of magnitude.
 const FRAME_COST = 64;
@@ -329,7 +334,8 @@ export class Consumer {
 	// The ordered read gave up on groups since the last one it returned.
 	#gap = false;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
-	// the estimate once the boundary is known. Only gaps ahead of the first group are kept, which bounds it.
+	// the estimate once the boundary is known. Only gaps ahead of the first group are kept, the newest
+	// MAX_UNJOINED at most, with ends and landings both ascending.
 	#unjoined?: { end: bigint; landed: Instant }[] = [];
 	#format: Format;
 	#delay: Getter<Delay>;
@@ -675,8 +681,14 @@ export class Consumer {
 	#backlog(end: bigint, landed: Instant): void {
 		if (this.#observation === "owned" || this.#observation === "external") return;
 		if (this.#joined === undefined) {
-			// Only gaps ahead of the first group wait for it, which bounds the list a peer can grow.
-			if (this.#active === undefined) this.#unjoined?.push({ end, landed });
+			// Only gaps ahead of the first group wait for it.
+			if (this.#active !== undefined || !this.#unjoined) return;
+			// The estimate keeps the latest landing at or below the boundary. Gaps come in key order, so
+			// one that landed no later than the gap below it never decides that.
+			const last = this.#unjoined.at(-1);
+			if (last && landed.le(last.landed)) return;
+			this.#unjoined.push({ end, landed });
+			if (this.#unjoined.length > MAX_UNJOINED) this.#unjoined.shift();
 			return;
 		}
 		if (end - 1n <= this.#joined) this.#jitter.backlog(landed.since(Instant.ZERO).asMillis());

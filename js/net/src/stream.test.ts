@@ -1041,6 +1041,33 @@ test("Reader u53 decodes every size in both formats, one byte per chunk", async 
 	}
 });
 
+test("a Reader skips empty chunks", async () => {
+	const empty = new Uint8Array();
+	const reader = new Reader(
+		new ReadableStream({
+			start(controller) {
+				for (const chunk of [empty, new Uint8Array([1]), empty, empty, new Uint8Array([2]), empty])
+					controller.enqueue(chunk);
+				controller.close();
+			},
+		}),
+		undefined,
+		QUIC,
+	);
+	expect(await reader.read(2)).toEqual(new Uint8Array([1, 2]));
+	expect(await reader.done()).toBe(true);
+});
+
+test("a failed accept releases its reader", async () => {
+	const failure = new Error("accept failed");
+	const incomingBidirectionalStreams = new ReadableStream({
+		pull: (controller) => controller.error(failure),
+	});
+	const quic = fakeTransport({ incomingBidirectionalStreams });
+	await expect(Stream.accept(quic, QUIC)).rejects.toBe(failure);
+	expect(incomingBidirectionalStreams.locked).toBe(false);
+});
+
 // A peer keeping streams ready must not hold the host for as long as they keep arriving:
 // each accept resolves in a microtask, so only a yield lets a sibling task run in between.
 // The CPU slice is stubbed to pass on every check, so the yield does not depend on load.
