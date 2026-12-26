@@ -63,16 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 5] = [
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14199",
-		cases: &[
-			("backfill_verdicts_after_handover", &[Rule::Cached]),
-			("group_taken_before_handover", &[Rule::Cached, Rule::Owed]),
-			("history_reader_handover", &[Rule::Cached]),
-			("oldest_range_after_handover", &[Rule::Cached]),
-		],
-	},
+const KNOWN: &[Known] = &[
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14200",
 		cases: &[
@@ -241,7 +232,7 @@ fn a_racing_cache_stays_lawful() {
 fn found_bugs_stay_fixed() {
 	let replay = replay();
 	let mut known = BTreeMap::new();
-	for Known { issue, cases } in &KNOWN {
+	for Known { issue, cases } in KNOWN {
 		known.extend(cases.iter().map(|(case, rules)| (*case, (*issue, *rules))));
 	}
 	let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");

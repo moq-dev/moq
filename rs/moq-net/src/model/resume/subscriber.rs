@@ -1232,6 +1232,11 @@ impl Held {
 		self.sub.rejoin();
 	}
 
+	/// Whether any range still asks for groups after resuming the readers on this copy.
+	pub(in super::super) fn wants_groups(&self) -> bool {
+		self.sub.preferences().read().wants_groups()
+	}
+
 	/// Resolve the copy's info with this subscription registered.
 	pub(in super::super) fn info(&self) -> track::Resolving {
 		self.sub.info()
