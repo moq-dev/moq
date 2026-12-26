@@ -1785,6 +1785,12 @@ impl Misses {
 			}
 			for part in target(run.start..=run.end - 1).iter() {
 				for gap in taken.gaps(*part.start()..*part.end() + 1) {
+					// A pending feed kept these groups out of the previous judgement.
+					// Eviction can put them in the target for the first time.
+					if has_unresolved {
+						refills.insert(gap);
+						continue;
+					}
 					for judged in self.judged.overlapping(&gap) {
 						refills.insert(judged.start.max(gap.start)..judged.end.min(gap.end));
 					}

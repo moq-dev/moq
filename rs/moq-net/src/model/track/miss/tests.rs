@@ -566,6 +566,8 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 /// never report that group again, so the pending-start filter must leave it in the ask.
 #[kio::test]
 async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
+	use super::super::Fed;
+
 	let broadcast = crate::broadcast::Info::default().produce();
 	let mut track = broadcast
 		.create_track("pending-evicted", crate::track::Info::default())
@@ -580,6 +582,9 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 			.unwrap();
 	}
 	track.request_start(None).unwrap();
+	track.set_fed(Fed::Groups(std::iter::once(1..3).collect()));
+	// A fill handler makes the gap at 1 a miss immediately unless the pending feed covers it.
+	let _requests = track.requests();
 	track
 		.create_empty(crate::group::Info { start: 2 })
 		.unwrap()
@@ -598,12 +603,12 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 	let mut misses = Misses::default();
 	let mut given_up = Vec::new();
 	let noop = kio::Waiter::noop();
-	misses.judge(
+	let first = misses.judge(
 		&state,
 		(0, 0, None),
 		None,
 		None,
-		Some(Bound { end: 3, fetch: false }),
+		Some(Bound { end: 3, fetch: true }),
 		|span| [span].into_iter().collect(),
 		&Delivered::default(),
 		&RangeSet::new(),
@@ -611,6 +616,7 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 		&mut given_up,
 		&noop,
 	);
+	assert!(!first.contains(&1), "the pending feed still owes group 1");
 	drop(state);
 	track.modify().unwrap().evict_for_debt(2);
 	let state = track.state.read();
@@ -619,7 +625,7 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 		(0, 0, None),
 		None,
 		None,
-		Some(Bound { end: 3, fetch: false }),
+		Some(Bound { end: 3, fetch: true }),
 		|span| [span].into_iter().collect(),
 		&Delivered::default(),
 		&RangeSet::new(),
@@ -631,6 +637,7 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 		asks.contains(&2),
 		"the evicted group remains retryable during a pending start"
 	);
+	assert!(!asks.contains(&1), "the pending feed still owes group 1");
 }
 
 /// A peer repeating a drop of the same run costs one entry, not one per message, and a
