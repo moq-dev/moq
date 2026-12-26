@@ -30,7 +30,7 @@ Previous run: [moq-dev/moq#12746](https://github.com/moq-dev/moq/pull/12746)
 - Stored wall-clock history (B2, read by the Benchmark site) stops at
   `19b68cf50a` (2026-12-13) until
   [moq-dev/moq#12749](https://github.com/moq-dev/moq/issues/12749) restores the
-  Weekly upload; read any newer weekly paired comparison first.
+  Weekly upload. Weekly times only the targets the counts below leave out, unpaired.
 - The Instructions workflow's counts (`ubuntu-24.04`), which `quest query` reads
   as job `instructions`, are the regression signal. Counts compare only within one
   swole fingerprint (the simulated CPU changed between 2026-12-13 and

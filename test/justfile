@@ -219,15 +219,6 @@ push-to-talk:
 audio-quality-record *args:
     ./audio-quality/record.sh "$@"
 
-# Removes one recovery behavior at a time in a disposable copy of the tree and
-# requires the drill covering it to fail, for the reason the mutation names. The
-# checkout is never modified. `--list` shows the mutations.
-
-# Prove the drills fail without the fixes they cover.
-[positional-arguments]
-drill-sensitivity *args:
-    ./drill/sensitivity.sh "$@"
-
 # A mesh of real relays through link reopens, a crash, and a roll between the newest
 # release and this checkout, reporting what each costs. See mesh-replay/README.md.
 [positional-arguments]
@@ -313,7 +304,7 @@ soak backend="both":
 
 # One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
 # --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
-# warm-up. Runs lite-07, then lite-06; `--version` picks one. `--semantic` demultiplexes instead,
+# warm-up. Runs lite-07 unless `--version` picks another. `--semantic` demultiplexes instead,
 # its PMT and SDT revised every 10 s, on jemalloc then the system allocator. See steady/README.md.
 
 # Memory growth on one steady broadcast.

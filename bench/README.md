@@ -40,7 +40,8 @@ arguments through. Without Cargo arguments, `bench/targets.py` selects every ben
 target in the workspace by name, with the features each requires, from both sides'
 manifests when there is a base, so a target only the base has reads as removed:
 Cargo's own defaults would leave out `moq-gst` (outside the default members) and
-every target behind `required-features`, most of moq-net's among them. The Weekly groups split the same targets into jobs:
+every target behind `required-features`, most of moq-net's among them. The Weekly groups split
+the targets the [instruction counts](#instruction-counts) leave out into jobs:
 `BENCH_BASE=<commit> just gh nightly <group>` pairs one group with a commit. A
 benchmark is named by its file, module, function, and argument, such as
 `rs/moq-net/benches/varint.rs::lite_varint::encode[Video/moq-lite-07]`; `--benchmarks <file>` times
@@ -196,8 +197,8 @@ request arrives, before admission), and `queue_drops`, which change with `Backof
 defaults or redial jitter. Its time covers only the crash to full recovery.
 Fleets of 100, 1,000 and 10,000 clients run by default, a 10,000-client call
 taking about half a minute and 4 GiB; `RECONNECT_BURST_CLIENTS=100` picks fleets.
-Weekly pairs the 100-client fleet in `rust-relay` and times the larger two alone
-in `rust-relay-burst`, since they would not fit the hour twice. A seed replays
+Weekly times the 100-client fleet in `rust-relay` and the larger two in
+`rust-relay-burst`, which is never paired, since they would not fit the hour twice. A seed replays
 every simulated measure exactly; `KIO_SIM_SEED` picks another.
 
 Relays serve on simulated QUIC hosts the same way, each call one seeded run whose access
@@ -1122,7 +1123,7 @@ size up to a whole `AUTH_OK`) and `moq-mux`'s
 `containers` (CMAF and Annex-B import/export). Container cases vary frame count
 and payload size; CMAF also varies track count, with rates in frames.
 Fixture generation, publisher setup and destruction stay outside timing.
-Weekly times `prefixes` in the `rust-bench` group and `containers` in `rust-shared`.
+The nightly [instruction counts](#instruction-counts) cover both targets.
 
 ## Media path copies
 
@@ -1139,7 +1140,7 @@ where fixed costs vanish, `alloc_bytes/byte` reads as how many times a path allo
 payload. Copies into a buffer it reuses show only in instructions. `sim` on x86-64 Linux gives
 both exactly; `bench` counts no allocations on ARM Linux. Frames are captures from the
 repository's fixtures, plus the same frames or synthetic H.264 padded to 4 and 64 KiB, and every
-setup checks the path's whole output. Weekly times it in `rust-extra`.
+setup checks the path's whole output. The nightly [instruction counts](#instruction-counts) cover it.
 
 ## Auth verification
 
@@ -1195,11 +1196,10 @@ uploaded artifact's ID, so re-running its job in place deploys that attempt's up
 
 The table includes these measurements:
 
-- Each Rust bench target's benchmarks, timed by swole: the median wall-clock
+- The benchmarks of each Rust bench target the instruction counts leave out, timed by swole: the median wall-clock
   nanoseconds per call at this commit (a self-timed benchmark's is the
-  duration it returns, which kuic's `receive` and `receive_bursts` targets
-  measure as the server's thread CPU), named `rust/<label>/<benchmark>`, such
-  as `rust/net/rs/moq-net/benches/varint.rs::lite_varint::encode[Video/moq-lite-07]`. The label is
+  duration it returns), named `rust/<label>/<benchmark>`, such
+  as `rust/net/rs/moq-net/benches/<target>.rs::<module>::<function>[<argument>]`. The label is
   the group's swole run, so a workspace of its own (`qmux`, `auth`) stays
   apart. A label that times no benchmark at this commit fails its group. The
   paired comparison below assesses a change.
@@ -1222,8 +1222,8 @@ The table includes these measurements:
   each row's mean and minimum VMAF (unit `vmaf`, higher is better) and its worst
   GoP pop ratio (`x`, lower is better), recorded even when a budget breach fails the job.
 
-Hosted runners vary across nights, so a trend flag prompts a look at the paired
-comparison rather than proving a regression.
+Hosted runners vary across weeks, so a trend flag prompts a [paired
+comparison](#paired-comparison) rather than proving a regression.
 Malformed, empty, nonfinite, or duplicate measurements fail validation. The
 weekly artifacts retain the reports, raw JS output, nextest JUnit reports, and
 each swole run's `--report` JSON, with every measure it took (CPU time, page
@@ -1272,12 +1272,13 @@ the table requires no new renderer or history file. A source's `paired.json`, as
 
 ### Paired comparison
 
-Weekly's Rust bench groups (`rust-bench`, `rust-session`, `rust-track`,
+Scheduled Weekly runs time each group's commit alone. A dispatched run's
+`bench-base` input instead pairs the Rust bench groups (`rust-bench`, `rust-session`, `rust-track`,
 `rust-shared`, `rust-relay`, `rust-gateways`, `rust-extra`, `rust-standalone` and `rust-uring`;
-`rust-relay-burst` is timed alone, as its reconnect-burst section says)
-run `swole bench` paired with the last
-scheduled commit that ran that group, on the same runner, so week-to-week runner
-variance drops out. swole builds the base in its own worktree, then times each
+`rust-relay-burst` and `rust-relay-sim` would not fit the hour twice)
+with that revision on the same runner, so runner variance drops out. It must be in
+`main`'s history (the job refuses any other, since it holds an OIDC token); the
+run's own commit on `main` gives an A/A run. swole builds the base in its own worktree, then times each
 benchmark both sides have in two processes alive together, alternating which
 side samples first in each pair. A change is the median of the pairs' ratios
 (head/base) with a 95% interval from the order statistics around it. A
@@ -1299,20 +1300,14 @@ Pairing cancels load common to both samples of a pair, but not load that slows
 one side more, which a hosted runner's neighbors can; the 10% bar leaves room
 for that until A/A runs on the hosted runner measure how far it reaches.
 
-The table page shows the latest comparison above the trend: regressions,
+The table page shows a paired run's comparison above the trend until the next run: regressions,
 faster benchmarks, those measured on one side only, and the rest.
-`bench/paired.json` on the site holds every benchmark. A dispatched Weekly run's
-`bench-base` input compares against another revision in `main`'s history (the
-job refuses any other, since it holds an OIDC token); its own commit on `main`
-gives an A/A run.
+`bench/paired.json` on the site holds every benchmark.
 
-Reproduce a paired group locally against any revision; `previous-nightly`
-uses `gh` to find the last scheduled Weekly run that reached the group's workload.
-It also checks historical Nightly runs during the transition. Set `BENCH_JOB` to
-the group name in `.github/workflows/suite-weekly.yml`.
+Pair a group locally against any revision:
 
 ```bash
-nix develop --command env BENCH_JOB='Rust bench targets' BENCH_BASE=previous-nightly just gh nightly rust-bench
+nix develop --command env BENCH_BASE=origin/main just gh nightly rust-bench
 nix develop --command just gh benchmark-report gate target/bench/nightly/rust-bench
 ```
 
@@ -1332,7 +1327,7 @@ each count, swole writes its estimated cycles, which weigh SwoleSim's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and
 holds whatever another thread ran beside the call, which swole counts five
 times to take the median, so `sh/rs/instructions.sh` selects only
-single-threaded targets without real I/O, and Weekly keeps timing every bench.
+single-threaded targets without real I/O, and Weekly times only the rest.
 Nothing gates on it.
 
 Instruction builds bypass the `mbx` Cargo shim, including both sides of a

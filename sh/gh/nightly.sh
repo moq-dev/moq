@@ -21,15 +21,12 @@ case "$1" in
 esac
 
 # BENCH_BASE pairs every Rust benchmark with its build at that revision, timed on the same
-# machine; `previous-nightly` is the commit of the last scheduled run of this group on main.
+# machine. Without it, as on Weekly's schedule, this commit is timed alone.
 base=
 if [[ -n ${BENCH_BASE:-} ]]; then
     if [[ $report != rust ]]; then
         echo "nightly: BENCH_BASE applies only to the Rust bench groups" >&2
         exit 2
-    fi
-    if [[ $BENCH_BASE == previous-nightly ]]; then
-        BENCH_BASE=$(bash "$(dirname "${BASH_SOURCE[0]}")/previous-nightly.sh") || exit 1
     fi
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
         # Weekly builds and runs the base in a job holding `id-token: write`, whose OIDC token
@@ -142,35 +139,31 @@ case "$1" in
             -E 'test(benchmark_mixer_callbacks) | test(benchmark_resampler) | test(benchmark_chain_per_source) | test(benchmark_raw_audio) | test(benchmark_damage_pid_fanout) | test(benchmark_pes_staging) | test(benchmark_handles) | test(benchmark_stream_import) | test(benchmark_timebase_reservation_fanout)'
         ;;
     # Cargo bench targets of swole's harness. A paired run builds and times each group
-    # twice, so the groups split across jobs to fit an hour each.
-    # moq-net's session and track targets hold most of its benchmarks, many with setups of
-    # seconds that each side's process runs, so each takes a job of its own.
+    # twice, so the groups split across jobs to fit an hour each. They leave out the
+    # single-threaded targets without I/O that sh/rs/instructions.sh counts exactly instead.
+    # moq-net's session and contended targets run many setups of seconds in each side's
+    # process, so each takes a job of its own.
     rust-bench)
-        # `_fuzz` exposes moq-net's codec benches, and kuic's plaintext crypto in rust-shared.
+        # `_fuzz` exposes the internals moq-net's benches time, and kuic's plaintext crypto in
+        # rust-extra.
         swole net -p moq-net --features moq-net/_fuzz \
-            --bench origin --bench viewers --bench announce --bench synced --bench interests \
-            --bench routes --bench codec --bench parameters --bench varint --bench frame --bench ranges \
-            --bench backing --bench claims --bench group --bench tracks --bench demand --bench tail --bench publisher \
-            --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
-            --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
-            --bench edges --bench standby --bench fill --bench rivals
-        swole kio -p kio --bench tasks --bench task_capacity --bench waiter --bench channel --bench contended
+            --bench origin --bench routes --bench parameters --bench ranges --bench group --bench demand \
+            --bench publisher --bench refresh --bench memory --bench path --bench edges --bench standby \
+            --bench fill --bench rivals
+        swole kio -p kio --bench task_capacity --bench channel --bench contended
         ;;
     rust-session)
         swole net-session -p moq-net --features moq-net/_fuzz --bench session
         ;;
     rust-track)
-        swole net-track -p moq-net --features moq-net/_fuzz --bench track --bench contended
+        swole net-track -p moq-net --features moq-net/_fuzz --bench contended
         ;;
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
         # independently for each target. Keep the explicit targets: --benches would add coverage.
-        swole shared -p moq-relay -p moq-stats -p moq-mux -p moq-uring \
-            -p kuic --features moq-stats/bench,kuic/_fuzz \
+        swole shared -p moq-relay -p moq-stats -p moq-uring --features moq-stats/bench \
             --bench http_idle --bench auth --bench http_auth --bench producer_tick --bench decode --bench aggregate \
-            --bench catalog --bench ts_schedule --bench export --bench containers \
-            --bench worker_turns \
-            --bench streams --bench receive --bench endpoint --bench wire
+            --bench worker_turns
         ;;
     rust-relay)
         RECONNECT_BURST_CLIENTS=100 swole relay -p moq-relay --features test-support \
@@ -200,12 +193,11 @@ case "$1" in
     # unified build and audio-capture, and rust-standalone's targets that each need a
     # build of their own.
     rust-extra)
-        swole extra -p moq-json -p moq-archive -p moq-watch -p moq-mux -p moq-audio \
+        swole extra -p moq-archive -p moq-watch -p moq-mux -p moq-audio \
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
-            --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
-            --bench codec --bench table --bench allocations --bench window \
-            --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video --bench media_paths \
-            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench simulation --bench tokio_connect --bench include --bench catalog_limits \
+            --features kuic/_fuzz,moq-video/openh264 \
+            --bench producer --bench archive_consumer --bench play_buffer \
+            --bench admission --bench batches --bench demux --bench ladder --bench fanout --bench simulation --bench tokio_connect --bench include --bench catalog_limits \
             --bench crypto --bench frames --bench mux --bench dos \
             --bench openh264 --bench convert
         swole audio-capture -p moq-audio --features capture --bench capture
@@ -223,7 +215,7 @@ case "$1" in
         fixture=$(mktemp -d)
         trap 'rm -rf "$fixture"' EXIT
         export VERIFY_FIXTURE=$fixture/verify
-        swole auth --manifest-path "$root/rs/moq-auth/Cargo.toml" --bench verify --bench jwt
+        swole auth --manifest-path "$root/rs/moq-auth/Cargo.toml" --bench verify
         ;;
     rust-uring)
         # One run per target makes an unsupported/skipped ring fail report

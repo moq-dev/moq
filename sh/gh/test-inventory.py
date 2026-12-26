@@ -9,7 +9,8 @@ only when something names them:
   filter beside its `-p PACKAGE` in a Nightly group (sh/gh/nightly.sh);
 - a Cargo bench target is named in a Nightly group, by `--bench NAME`,
   `--bench '*'`, or `--benches` on one command with its `-p PACKAGE` or
-  `--manifest-path` (which may start at a `$VARIABLE`);
+  `--manifest-path` (which may start at a `$VARIABLE`), or is a `"PACKAGE TARGET"`
+  that sh/rs/instructions.sh counts, which CI calls as `just rs instructions`;
 - a JS bench script (`js/*/bench/*.ts`) is named by its full path, by the
   bench that loads it, by a Nightly group, or by a recipe CI calls;
 - a cargo-fuzz target is in a fuzz job's `matrix.target`;
@@ -44,6 +45,7 @@ from pathlib import Path
 import yaml
 
 NIGHTLY = "sh/gh/nightly.sh"
+INSTRUCTIONS = "sh/rs/instructions.sh"
 IGNORE = re.compile(r'^[ \t]*#\[ignore(?:\s*=\s*"((?:[^"\\]|\\.)*)")?\]', re.M)
 # The test an attribute marks; a macro's `fn $name` goes by its enclosing module.
 FUNCTION = re.compile(r"\bfn\s+(\$?\w+)")
@@ -145,6 +147,15 @@ def called(texts: list[str], bodies: dict[str, str]) -> set[str]:
     return seen
 
 
+def counted_targets(root: Path, ci: set[str]) -> set[tuple[str, str]]:
+    """The (package, target) benches instructions.sh counts, when CI runs it."""
+    path = root / INSTRUCTIONS
+    if "rs::instructions" not in ci or not path.is_file():
+        return set()
+    targets = re.search(r"^targets=\(\n(.*?)^\)", path.read_text(), re.M | re.S)
+    return set(re.findall(r'"([\w-]+) ([\w-]+)"', targets[1])) if targets else set()
+
+
 def bench_targets(root: Path, manifests: dict[str, str]) -> list[tuple[str, str, str]]:
     """Each Cargo bench target as (package, target, manifest), as Cargo discovers them."""
     found = []
@@ -202,7 +213,10 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             if not benched and not any(resolve(*call, bodies) in ci for call in CALL.findall(reason)):
                 orphans[f"ignore {name}::{test}"] = f"{name}:{text.count(chr(10), 0, match.start()) + 1}"
 
+    counted = counted_targets(root, ci)
     for crate, target, manifest in bench_targets(root, manifests):
+        if (crate, target) in counted:
+            continue
         bench = re.compile(rf"--bench ['\"]?({re.escape(target)}|\*)['\"]?(\s|$)|--benches(\s|$)")
         if not any(selects(line, crate, manifest) and bench.search(line) for line in lines):
             orphans[f"bench {crate}::{target}"] = manifest

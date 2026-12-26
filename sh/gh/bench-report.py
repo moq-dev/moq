@@ -659,12 +659,12 @@ PAIRED_SECTIONS = [
 
 
 def paired_section(path):
-    """Render the night's paired comparisons: its commit against the previous nightly's, per source."""
+    """Render the run's paired comparisons, its commit against its base, per source; empty when unpaired."""
     if path is None:
         return ""
     sources = json.loads(path.read_text())["sources"]
     if not sources:
-        return '<h2>Paired comparison</h2><p class="muted">No paired comparison finished on the latest weekly run.</p>'
+        return ""
     cases, notes = [], []
     for source, comparison in sorted(sources.items()):
         commit, base = comparison["commit"], comparison["base"]
@@ -676,7 +676,7 @@ def paired_section(path):
     threshold = comparison["threshold_pct"]
     parts = [
         f"""<h2>Paired comparison</h2>
-<p>Each source built the previous benchmark's commit beside this one and timed both on one runner with swole,
+<p>Each source built the base commit beside this one and timed both on one runner with swole,
 in alternating pairs of samples. A change is the median of the pairs' ratios with its 95% interval, and fails
 the weekly run when the whole interval is more than {threshold}% slower. A label whose pair failed lists its head's
 times alone, as unpaired, and fails the weekly run too. {"; ".join(notes)}</p>"""

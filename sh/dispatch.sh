@@ -308,9 +308,6 @@ module gh '' \
 # keep the uncached xtask runner.
 module tooling '^(rs/moq-net/INTEROP\.md$|rs/xtask/|quest\.toml$|sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|test/interop/(staging\.test\.py|(interop|run|compat)\.sh|compat/container\.rs)$|test/lib/(harness|release)\.sh$|rs/moq-gst/smoke\.sh$|rs/libmoq/native-libs/|packaging/|nix/|\.github/workflows/(cache|release-(remeasure|winget))\.yml$|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|go/wrapper/|infra/maven/|infra/go/|rs/[^/]+/Cargo\.toml$|js/[^/]+/package\.json$|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo cc release-plz dpkg-deb nfpm rpm shellcheck shfmt' compiles=check
-# The drill mutations patch Rust source, so a Rust change can move the code
-# they target. Only nightly runs the drills; this catches a stale patch.
-module drill '^(rs/|test/drill/)'
 # Workers with lockfiles outside the Bun workspace.
 module workers '^(infra/|demo/pub/|sh/js/workers\.sh$)' \
     tools='bun'
@@ -626,7 +623,6 @@ step() {
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:audio_properties) run just test audio-properties ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
-        check:drill) run just test drill-sensitivity --apply-only ;;
         check:flake)
             # Full build logs name a failing check; Nix otherwise keeps only
             # the last 25 lines.

@@ -28,9 +28,8 @@
 //! nothing publishing must report failure, so a drill that passes because no
 //! data ever moved cannot hide here.
 //!
-//! See `test/drill/README.md` for the recipe, the sensitivity proof that each
-//! drill fails when its recovery behavior is removed, and the fuzz targets
-//! covering the wire underneath.
+//! See `test/drill/README.md` for the recipe and the fuzz targets covering the
+//! wire underneath.
 #![expect(
 	deprecated,
 	reason = "tests and benches end groups without a declared end until 0.23 removes the call"

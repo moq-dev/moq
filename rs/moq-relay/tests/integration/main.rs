@@ -2,8 +2,7 @@
 //!
 //! Each `tests/*.rs` file is its own crate that links this package and its
 //! dependencies again, so add new integration tests here as a module.
-//! `drills.rs` stays apart so each drill sensitivity mutation rebuilds only
-//! the drills.
+//! `drills.rs` stays apart so `just test drill` builds only the drills.
 //! Relay fixtures opt out of process signals with `with_signals(false)`: only
 //! `shutdown_signal` owns those signals, which reach every listener in this process.
 #![expect(

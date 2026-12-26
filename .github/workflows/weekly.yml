@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       bench-base:
-        description: Revision in main's history the paired Rust benchmarks compare against (any other is refused); the run's own commit on main gives an A/A run. Empty is the previous scheduled benchmark's commit.
+        description: Revision in main's history to pair the Rust benchmarks with (any other is refused); the run's own commit on main gives an A/A run. Empty times this commit alone.
         type: string
         default: ""
   schedule:

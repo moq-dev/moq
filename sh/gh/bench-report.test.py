@@ -472,11 +472,11 @@ class ReportTest(unittest.TestCase):
         self.assertIn("+40.0% to +60.0%", page)
         # The trend table still reads only its own rows.
         self.assertEqual(self.rows("c2")[1], {"bench-rust/rust/kio/lock[4]": "muted"})
-        # A night without a finished comparison replaces the published one.
+        # An unpaired run replaces the published comparison and drops its section.
         (source / "outcome.json").write_text('{"status":"failure"}')
         report.prepare(self.root / "inputs", reports)
         report.index(self.root / "history.json", site, "c3", reports / "paired.json")
-        self.assertIn("No paired comparison finished", (site / "index.html").read_text())
+        self.assertNotIn("Paired comparison", (site / "index.html").read_text())
         self.assertEqual(json.loads((site / "paired.json").read_text()), {"sources": {}})
 
     def test_only_successful_sources_are_published(self):

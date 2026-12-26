@@ -38,7 +38,6 @@ The final `moq-net` nextest run had 4,951 passing tests and 15 skipped. The comp
 
 ## Related
 
-- [Trim redundant and over-scheduled CI](/quest/0.22.0/ci-trim/README.md) - sibling CI cost & tooling meta-test epic
 - [Prune and consolidate redundant unit tests](/quest/0.24/prune-tests/README.md) - prior pruning epic (`model/`+`lite/` in `moq-net`)
 - [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.24/prune-tests-moq-mux-ts.md) - gated on `kodecs-mpegts`
 - [Prune redundant moq-ffi and binding tests](/quest/0.24/prune-ffi-binding-tests.md) - rebased onto UniFFI

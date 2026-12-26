@@ -105,11 +105,11 @@ jobs:
           # The runner user is not in the video group.
           sudo chmod a+rw /dev/video*
       # Inside the job's timeout, so a recipe that overruns fails the job, where the
-      # failure-based triage sees it, instead of cancelling it. `test steady` builds, then
-      # samples for about 31 minutes, so it and its job get longer.
+      # failure-based triage sees it, instead of cancelling it. `test steady --semantic`
+      # builds twice and samples for about 31 minutes, so it and its job get longer.
       - name: Test
         id: test
-        timeout-minutes: ${{ startsWith(matrix.recipe, 'test steady') && 80 || 55 }}
+        timeout-minutes: ${{ matrix.recipe == 'test steady --semantic' && 80 || 55 }}
         run: nix develop ${{ matrix.shell }} --command just gh recipes "$RECIPES"
         env:
           RECIPES: ${{ matrix.recipe }}
@@ -183,22 +183,19 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: ${{ startsWith(matrix.recipe, 'test steady') && 115 || 90 }}
+    timeout-minutes: ${{ matrix.recipe == 'test steady --semantic' && 115 || 90 }}
     strategy:
       fail-fast: false
       matrix:
         # `test fault-schedules` cuts links, collapses them, and kills relays and clients of a simulated cluster from a fresh seed; PRs run a fixed 2.
         # `test route-bench` measures anycast, multicast, discovery, track sharing and warmth.
-        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
-        # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
-        # (see test/steady). `test steady --semantic` demultiplexes it instead, its PMT and SDT
+        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes and fails on
+        # a heap slope after warm-up, too long for a pull request (see test/steady). `test steady --semantic` demultiplexes it instead, its PMT and SDT
         # revised every 10 s, on jemalloc and then on the system allocator's resident set.
         include:
           - recipe: test fault-schedules
             shell: .#rs
           - recipe: test soak
-            shell: .#rs
-          - recipe: test drill-sensitivity
             shell: .#rs
           - recipe: test route-bench
             shell: .#rs

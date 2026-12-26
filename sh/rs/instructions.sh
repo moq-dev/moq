@@ -53,8 +53,8 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${cargo_home%/}=/cargo"
 
 # Only single-threaded targets without real I/O, since a count holds what other threads ran beside a
-# call, which swole counts five times over, and none of a syscall's kernel work. Nightly still
-# times them all. A self-timed benchmark's count covers its whole call, such as kuic's client
+# call, which swole counts five times over, and none of a syscall's kernel work. Weekly's
+# wall-clock groups (sh/gh/nightly.sh) time only the targets left out here. A self-timed benchmark's count covers its whole call, such as kuic's client
 # side beside the server work its timing keeps.
 targets=(
     "kio tasks" "kio waiter"

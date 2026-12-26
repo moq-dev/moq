@@ -39,5 +39,4 @@ Public API: none. Wire: none (per-session resource limits only).
 ## Related
 
 - [Index moq auth serve sessions in O(1) and deduplicate attached tokens](/quest/0.22.0/security-hardening/auth-serve-session-index.md) - eliminates the auth-server half of token-attach amplification
-- [Guard AnnounceStream open stall, bound outbox, and drain open.ts on close](/quest/0.22.0/js-net-announce-stream-and-open-teardown.md) - companion JS `lite-07` AnnounceStream bounds
 - [Open independent lite-08 watches on shared announcement streams](/quest/0.23/announce-watches.md) - `lite-08` watch bounds

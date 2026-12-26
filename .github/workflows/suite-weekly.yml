@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       bench-base:
-        description: Revision in main's history the paired Rust benchmarks compare against (any other is refused); the run's own commit on main gives an A/A run. Empty is the previous scheduled benchmark's commit.
+        description: Revision in main's history to pair the Rust benchmarks with (any other is refused); the run's own commit on main gives an A/A run. Empty times this commit alone.
         type: string
         default: ""
 
@@ -17,17 +17,16 @@ jobs:
   # compiled. The Rust benchmarks outgrew one hour, so they split by harness:
   # nextest's ignored benchmark tests and cargo's bench targets share few builds.
   # The benchmark tests split again by layer, since fat LTO links each test binary.
-  # A paired group also builds and runs the previous benchmark's commit beside this
-  # one on the same runner, which is what fails the job on a regression; the
-  # cross-night history on the benchmark site stays informational.
+  # Each times this commit alone for the benchmark site's history, which stays
+  # informational. A dispatch naming a `bench-base` also builds and runs that commit
+  # beside this one in every pairable group, and fails the job on a regression.
+  # Targets the Instructions workflow counts are left out (sh/rs/instructions.sh).
   nightly:
     name: Nightly (${{ matrix.name }})
     runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     permissions:
       contents: read
-      # Paired groups look up the previous scheduled benchmark's commit.
-      actions: read
       id-token: write
     strategy:
       fail-fast: false
@@ -56,43 +55,43 @@ jobs:
             artifact: bench-rust
             artifact-path: target/bench/nightly/rust-bench
             benchmark: true
-            paired: true
+            pairable: true
           - name: moq-net session benchmarks
             recipe: gh nightly rust-session
             shell: .#rs
             artifact: bench-rust-session
             artifact-path: target/bench/nightly/rust-session
             benchmark: true
-            paired: true
+            pairable: true
           - name: moq-net track benchmarks
             recipe: gh nightly rust-track
             shell: .#rs
             artifact: bench-rust-track
             artifact-path: target/bench/nightly/rust-track
             benchmark: true
-            paired: true
+            pairable: true
           - name: Rust shared bench targets
             recipe: gh nightly rust-shared
             shell: .#rs
             artifact: bench-rust-shared
             artifact-path: target/bench/nightly/rust-shared
             benchmark: true
-            paired: true
+            pairable: true
           - name: Relay session benchmarks
             recipe: gh nightly rust-relay
             shell: .#rs
             artifact: bench-rust-relay
             artifact-path: target/bench/nightly/rust-relay
             benchmark: true
-            paired: true
-          # Not paired: its 1,000 and 10,000-client fleets would not fit the hour twice.
+            pairable: true
+          # Not pairable: its 1,000 and 10,000-client fleets would not fit the hour twice.
           - name: Relay reconnect burst benchmarks
             recipe: gh nightly rust-relay-burst
             shell: .#rs
             artifact: bench-rust-relay-burst
             artifact-path: target/bench/nightly/rust-relay-burst
             benchmark: true
-          # Unpaired, since a paired run of its seconds-long calls outgrows the hour, and on
+          # Not pairable, since a paired run of its seconds-long calls outgrows the hour, and on
           # x86-64, where swole counts allocations, so `retained_bytes` is reported.
           - name: Simulated relay benchmarks
             recipe: gh nightly rust-relay-sim
@@ -107,28 +106,28 @@ jobs:
             artifact: bench-rust-gateways
             artifact-path: target/bench/nightly/rust-gateways
             benchmark: true
-            paired: true
+            pairable: true
           - name: Rust supplemental benchmarks
             recipe: gh nightly rust-extra
             shell: .#rs
             artifact: bench-rust-extra
             artifact-path: target/bench/nightly/rust-extra
             benchmark: true
-            paired: true
+            pairable: true
           - name: Rust standalone benchmarks
             recipe: gh nightly rust-standalone
             shell: .#rs
             artifact: bench-rust-standalone
             artifact-path: target/bench/nightly/rust-standalone
             benchmark: true
-            paired: true
+            pairable: true
           - name: io_uring benchmarks
             recipe: gh nightly rust-uring
             shell: .#rs
             artifact: bench-rust-uring
             artifact-path: target/bench/nightly/rust-uring
             benchmark: true
-            paired: true
+            pairable: true
           - name: JS benchmarks
             recipe: gh nightly js
             shell: .#js
@@ -217,9 +216,7 @@ jobs:
         run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: default
-          BENCH_JOB: ${{ matrix.name }}
-          BENCH_BASE: ${{ matrix.paired && (inputs.bench-base || 'previous-nightly') || '' }}
-          GH_TOKEN: ${{ matrix.paired && github.token || '' }}
+          BENCH_BASE: ${{ matrix.pairable && inputs.bench-base || '' }}
 
       - name: Record benchmark outcome
         if: ${{ matrix.benchmark && !cancelled() }}
@@ -234,10 +231,10 @@ jobs:
           include-hidden-files: ${{ matrix.hidden-files || false }}
           retention-days: 45
 
-      # After the upload, so the benchmark site still records tonight's history and
-      # publishes the comparison that failed this job before the alert links to it.
+      # After the upload, so the benchmark site still records this run's history and
+      # publishes the comparison that failed this job.
       - name: Fail on paired regressions
-        if: ${{ matrix.paired && steps.workload.outcome == 'success' }}
+        if: ${{ matrix.pairable && inputs.bench-base && steps.workload.outcome == 'success' }}
         run: nix develop .#base --command just gh benchmark-report gate "${{ matrix.artifact-path }}"
 
   # moq has one Pages site, and each directory has one writer: this job owns bench/

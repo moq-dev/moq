@@ -1,8 +1,7 @@
 //! QUIC's rules an on-path observer can check, judged from the datagrams alone
 //!
 //! It parses headers itself rather than through the crate's decoder, so a bug in that decoder
-//! cannot hide a bug in what it judges. Each rule has a mutation under `test/drill/mutations/`
-//! that breaks it and a test the checker then fails.
+//! cannot hide a bug in what it judges.
 //!
 //! Left out, and why:
 //!
