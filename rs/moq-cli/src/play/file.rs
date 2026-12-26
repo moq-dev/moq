@@ -11,7 +11,9 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -222,6 +224,7 @@ struct AudioFile {
 	/// When position 0 sounded.
 	start: Stamp,
 	channels: u16,
+	#[cfg(test)]
 	trace: Option<AudioTrace>,
 }
 
@@ -237,6 +240,7 @@ pub(super) async fn run(
 		metrics: start.args.metrics.clone(),
 		format: start.args.format(),
 		start: Instant::now(),
+		#[cfg(test)]
 		audio_trace: None,
 	};
 	let config = start.config(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(outputs.format));
@@ -255,6 +259,7 @@ struct Outputs {
 	/// When playback started, before the player did.
 	start: Instant,
 	/// Optional test diagnostics for every block handed to the WAV writer.
+	#[cfg(test)]
 	audio_trace: Option<AudioTrace>,
 }
 
@@ -274,6 +279,7 @@ async fn record(
 		metrics,
 		format,
 		start,
+		#[cfg(test)]
 		audio_trace,
 	} = outputs;
 	let mut frames = video.is_some().then(|| player.frames());
@@ -288,6 +294,7 @@ async fn record(
 					at: micros(pcm.start().saturating_duration_since(start)),
 				},
 				channels,
+				#[cfg(test)]
 				trace: audio_trace,
 			};
 			(Some(pcm), Some(file))
@@ -359,8 +366,10 @@ struct Presenting {
 	start: Instant,
 }
 
+#[cfg(test)]
 type AudioTrace = Arc<Mutex<Vec<AudioBlock>>>;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct AudioBlock {
 	position: u64,
@@ -683,6 +692,7 @@ impl Writers {
 		let audio = self.audio.as_mut().context("no audio file")?;
 		let skipped = block.position.saturating_sub(audio.next);
 		let frames = block.frames() as u64;
+		#[cfg(test)]
 		if let Some(trace) = &audio.trace {
 			trace.lock().unwrap().push(AudioBlock {
 				position: block.position,
