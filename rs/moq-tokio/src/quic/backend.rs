@@ -158,11 +158,15 @@ pub enum Error {
 	NoDnsEntries,
 
 	/// The insecure `http://` fingerprint fetch failed to reach the server.
-	#[error("failed to fetch fingerprint: {0}")]
+	#[error(
+		"failed to fetch the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning: {0}; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
+	)]
 	FetchFingerprint(String),
 
 	/// The server returned a non-success status for the fingerprint request.
-	#[error("fingerprint request failed with status {0}")]
+	#[error(
+		"the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning returned status {0}; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
+	)]
 	FingerprintStatus(u16),
 
 	/// The fingerprint response body could not be read.

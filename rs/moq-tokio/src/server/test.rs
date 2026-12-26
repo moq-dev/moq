@@ -9,6 +9,14 @@ async fn tcp_tls_exposes_its_certificate_without_quic() {
 	assert_eq!(server.certificates().fingerprints().len(), 1);
 }
 
+#[test]
+fn mtls_unsupported_names_rust_fields_and_cli_flags() {
+	assert_eq!(
+		crate::Error::MtlsUnsupported.to_string(),
+		"mTLS needs a QUIC listener (listen.bind / --listen) or a TLS TCP listener (listen.tcp.tls / --listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
+	);
+}
+
 /// The relay can finish its drain while close_streams is awaiting an accept loop.
 #[cfg(unix)]
 #[tokio::test]

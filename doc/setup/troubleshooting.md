@@ -34,3 +34,15 @@ OS and browser, the command or smallest example, what you expected, and the
 relevant error. Remove JWTs, private URLs, and credentials from logs. Use
 [GitHub issues](https://github.com/moq-dev/moq/issues) for a reproducible bug
 or [Discord](https://discord.moq.dev) for help finding the right starting point.
+
+## Rust client TLS
+
+Rust clients use `http://` only for local development relays. `moq-relay`
+serves `/certificate.sha256` over HTTP so `moq_tokio` can pin its self-signed
+certificate before opening QUIC. A standalone `moq_tokio::Server` serves QUIC
+only, so its `http://` bootstrap fails. Use `https://` or `moql://` and set
+`connect.tls.fingerprint` from `server.certificates().fingerprints()` instead.
+
+For a relay or server signed by a private CA, set `connect.tls.root` to its PEM
+certificate. Minimal Linux containers also need the `ca-certificates` package
+when `connect.tls` uses the system roots.

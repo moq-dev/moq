@@ -85,7 +85,7 @@ pub enum Error {
 
 	/// Nothing is configured that could ever verify a server certificate.
 	#[error(
-		"no trusted roots: provide --connect-tls-root, enable --connect-tls-system-roots, or use --connect-tls-fingerprint / --connect-tls-insecure"
+		"no trusted roots: set tls.root, enable tls.system_roots, or use tls.fingerprint / tls.insecure (--connect-tls-root, --connect-tls-system-roots, --connect-tls-fingerprint, or --connect-tls-insecure)"
 	)]
 	NoRoots,
 
@@ -100,19 +100,19 @@ pub enum Error {
 	/// Fingerprint pinning was combined with CA roots. Pinning bypasses the chain, so one of
 	/// the two would be silently ignored.
 	#[error(
-		"--connect-tls-fingerprint cannot be combined with --connect-tls-root or --connect-tls-system-roots: fingerprint pinning bypasses CA verification"
+		"tls.fingerprint cannot be combined with tls.root or tls.system_roots (--connect-tls-fingerprint with --connect-tls-root or --connect-tls-system-roots): fingerprint pinning bypasses CA verification"
 	)]
 	FingerprintWithRoots,
 
 	/// An in-memory client identity was combined with a certificate from disk.
 	#[error(
-		"a client Identity cannot be combined with --connect-tls-cert or --connect-tls-key: only one client certificate can be presented"
+		"tls.identity cannot be combined with tls.cert or tls.key (--connect-tls-cert or --connect-tls-key): only one client certificate can be presented"
 	)]
 	ConflictingClientAuth,
 
 	/// Trust material was configured alongside the flag that ignores all of it.
 	#[error(
-		"--connect-tls-insecure cannot be combined with --connect-tls-fingerprint, --connect-tls-root or --connect-tls-system-roots: it accepts every certificate, so the trust material would be ignored"
+		"tls.insecure cannot be combined with tls.fingerprint, tls.root, or tls.system_roots (--connect-tls-insecure with --connect-tls-fingerprint, --connect-tls-root, or --connect-tls-system-roots): it accepts every certificate, so the trust material would be ignored"
 	)]
 	DisableVerifyWithTrust,
 
@@ -130,7 +130,7 @@ pub enum Error {
 	AndroidInit(#[source] jni::errors::Error),
 
 	/// Only one half of the mTLS client identity was given; it needs both a cert and a key.
-	#[error("both --connect-tls-cert and --connect-tls-key must be provided")]
+	#[error("both tls.cert and tls.key (--connect-tls-cert and --connect-tls-key) must be provided")]
 	IncompleteClientAuth,
 
 	/// The server was given a different number of certificates than keys. They pair by index.

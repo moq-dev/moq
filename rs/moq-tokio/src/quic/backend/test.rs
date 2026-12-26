@@ -562,8 +562,25 @@ async fn http_dial_needs_no_installed_provider() {
 	.await
 	.expect("dial timed out");
 	assert!(
-		matches!(result, Err(Error::FingerprintStatus(404))),
+		matches!(&result, Err(Error::FingerprintStatus(404))),
 		"the fetch should reach the server"
+	);
+	let error = match result {
+		Err(error) => error,
+		Ok(_) => panic!("the fetch should fail on the 404 response"),
+	};
+	assert_eq!(
+		error.to_string(),
+		"the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning returned status 404; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
+	);
+}
+
+#[test]
+fn fingerprint_fetch_error_explains_http_bootstrap() {
+	let error = Error::FetchFingerprint("connection refused".into());
+	assert_eq!(
+		error.to_string(),
+		"failed to fetch the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning: connection refused; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
 	);
 }
 

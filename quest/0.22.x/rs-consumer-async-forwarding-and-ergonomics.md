@@ -54,7 +54,6 @@ Public API: additive (`FromStr` on `moq_tokio::connect::Addr` / `Addrs`, optiona
 
 ## Related
 
-- [Make moq-tokio and moq-crypto TLS and dial errors actionable for Rust library consumers](/quest/0.22.0/rs-tokio-tls-and-connect-diagnostics.md) - companion Rust consumer-DX quest
 - [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - `0.23` counterpart for already-published `moq-video` and `moq-transcode`
 - [Make async unconditional and drop the no-async feature matrix](/quest/0.23/drop-no-async-feature.md) - removes `async` features in `0.23`
 - [Narrow public crate roots in moq-relay, moq-tokio, moq-net, and moq-auth](/quest/0.23/narrow-rust-crate-roots.md) - curates root re-exports in `0.23`

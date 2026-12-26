@@ -239,7 +239,7 @@ pub enum Error {
 
 	/// Client authentication was configured without a QUIC or `tls://` listener.
 	#[error(
-		"mTLS needs a QUIC listener (--listen) or a TLS TCP listener (--listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
+		"mTLS needs a QUIC listener (listen.bind / --listen) or a TLS TCP listener (listen.tcp.tls / --listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
 	)]
 	MtlsUnsupported,
 
