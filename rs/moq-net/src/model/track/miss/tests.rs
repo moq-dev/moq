@@ -641,7 +641,6 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 		.unwrap()
 		.finish()
 		.unwrap();
-	track.modify().unwrap().evict_for_debt(2);
 
 	let state = track.state.read();
 	let drift = Drift {
@@ -652,7 +651,10 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 		edge: state.drift_edge(&Servable::ALL),
 		coverage: None,
 	};
-	let asks = Misses::default().judge(
+	let mut misses = Misses::default();
+	let mut given_up = Vec::new();
+	let noop = kio::Waiter::noop();
+	misses.judge(
 		&state,
 		(0, 0, None),
 		None,
@@ -662,8 +664,24 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 		&Delivered::default(),
 		&RangeSet::new(),
 		&drift,
-		&mut Vec::new(),
-		&kio::Waiter::noop(),
+		&mut given_up,
+		&noop,
+	);
+	drop(state);
+	track.modify().unwrap().evict_for_debt(2);
+	let state = track.state.read();
+	let asks = misses.judge(
+		&state,
+		(0, 0, None),
+		None,
+		None,
+		Some(Bound { end: 3, fetch: false }),
+		|span| [span].into_iter().collect(),
+		&Delivered::default(),
+		&RangeSet::new(),
+		&drift,
+		&mut given_up,
+		&noop,
 	);
 	assert!(
 		asks.contains(&2),

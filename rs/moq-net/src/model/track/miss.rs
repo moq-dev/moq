@@ -1427,12 +1427,11 @@ impl Misses {
 		// upstream range waiting past the live edge holds back none of them. A group the
 		// subscription already dropped can also be filled.
 		let lost = &state.data.eviction.lost;
-		let mut any = RangeSet::new();
-		any.insert(0..u64::MAX);
+		let any = (!window_ends && !lost.dropped.is_empty()).then(|| RangeSet::from_iter(std::iter::once(0..u64::MAX)));
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
 			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !window_ends => return asks,
-			(super::FeedStart::Pending(_), _) => Some(&any),
+			(super::FeedStart::Pending(_), _) if !window_ends => any.as_ref(),
 			_ => None,
 		};
 		if !state.readable() && bound.is_none() {

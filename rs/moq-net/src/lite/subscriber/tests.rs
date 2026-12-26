@@ -427,6 +427,28 @@ async fn an_unplaced_time_does_not_feed_older_groups() {
 	assert!(active.fed().covers(10));
 }
 
+/// An unanswered joined range starts at its resumed group, so it cannot hold back older
+/// bounded reads while the publisher waits to answer it.
+#[kio::test]
+async fn an_unanswered_join_does_not_feed_older_groups() {
+	let tail = kio::Producer::new(Tail::default());
+	let Sub::Active(mut active) = feed_sub(&tail).await else {
+		unreachable!("feed_sub is active")
+	};
+	active.live = lite::LiveRanges::new(
+		Version::Lite07,
+		&[lite::Range {
+			start: Some(lite::Anchor::Joined {
+				at: track::Position { group: 10, frame: 0 },
+				max: None,
+			}),
+			..lite::Range::OPEN
+		}],
+	);
+	assert!(!active.fed().covers(9));
+	assert!(active.fed().covers(10));
+}
+
 /// A placed join under a max age may be answered past groups the publisher still holds,
 /// stale for it alone, so its answer places no history reader at its group; one with no
 /// max age skips nothing, so it does, unless it was asked under one before a retune.

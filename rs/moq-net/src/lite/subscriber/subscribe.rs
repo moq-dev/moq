@@ -448,6 +448,7 @@ impl SubStream {
 					Some(None) => continue,
 					None => match range.start {
 						Some(lite::Anchor::Time(time)) => time,
+						Some(lite::Anchor::Joined { at, .. }) => at.group,
 						_ => 0,
 					},
 				},
