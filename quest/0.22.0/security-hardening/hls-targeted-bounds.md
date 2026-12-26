@@ -26,9 +26,14 @@ catalog subscription, or `Inner::serve` work. The pending entry must outlive any
 handler, track its waiters, and cancel and remove itself only when the last waiter
 drops or when resolution completes, times out, or errors. Each completed waiter must
 take its own `Followed::lease()` so the per-request `Lease::served` flag is not
-shared. Keep the existing lingering fallback and `RESOLVE_TIMEOUT`; do not add a
-capacity outcome, HTTP `503`, a `no-store` capacity refusal, or a change to
-`Server::broadcaster`'s `Option` semantics.
+shared. Hold an internal lease on an installed `Followed` until every waiter has
+taken or dropped its own lease, and perform that handoff plus pending-entry removal
+under the `broadcasts` lock. Remove a pending entry only when its `Arc` still
+matches the map entry, so a late drop cannot delete a newer resolve for the same
+path. Keep one `RESOLVE_TIMEOUT` deadline owned by the shared resolve, so late
+joiners inherit the remaining time. Do not add a capacity outcome, HTTP `503`, a
+`no-store` capacity refusal, or a change to `Server::broadcaster`'s `Option`
+semantics.
 
 `grid::Groups` (`rs/moq-hls/src/export/grid.rs:78-158`) uses the global
 `MAX_LISTED = MAX_SEGMENT_GROUPS + 1` (`:91-92`) whenever `push` appends a group.
@@ -42,6 +47,15 @@ the `Groups` shape consumed by segment rows and open segments in
 `rs/moq-hls/src/export/segments.rs:126-139` and `:251-263`, and update the focused
 grid/model constructors and tests as needed. A unit test must show a 2-second
 rendition uses 2,001 listed starts and that the upper clamp remains 65,537.
+
+The VOD scan has a separate `placed` deque bound at
+`rs/moq-hls/src/export/rendition/vod.rs:1083-1103`; leave that independent
+`MAX_SEGMENT_GROUPS` bound unchanged because this quest sizes `Groups::starts`, not
+the scan's placement records. Audit the `Groups::last()` callers in
+`vod.rs:1123-1153` and `rendition/follow.rs:518-545` so a truncated listed prefix
+cannot change gap timing or a retired cut. An overfull segment remains unservable
+as a gap, and tests must cover that behavior with a rendition-specific listed
+bound.
 
 Keep the implementation local to `moq-hls`, with no new `Config` field, server-wide
 broadcast limit, fair-share bucket, byte ledger, predecessor cap, LRU policy, or
