@@ -6,6 +6,8 @@ import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
 import { fixture } from "../../net/src/fixture.test-util.ts";
 import { defined } from "./defined.test-util.ts";
+// Loaded up front: the MSF catalog reader imports the CMAF parser on first use, which a Manual clock cannot wait out.
+import "./msf.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
 import { Player } from "./player.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record, watch } from "./recording.test-util.ts";
