@@ -1855,6 +1855,8 @@ interface Hooks {
 	 * Mirrors the Rust `Subscription::session`. Returns the subscriber.
 	 */
 	serves: (subscriber: Subscriber) => Subscriber;
+	/** Cap the stale skips a subscriber records at `max`, returning the cap it had. Only for tests. */
+	limitSkips: (subscriber: Subscriber, max: number) => number;
 	/**
 	 * Where a subscriber's live joins started: it keeps every group from there with something to read,
 	 * however far it fell behind. Undefined until known, or with none that gives a group up. Mirrors

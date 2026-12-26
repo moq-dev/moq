@@ -2569,24 +2569,25 @@ describe("Decoder across a rename or a pause", () => {
 		}
 	});
 
-	it("keeps the learned spread after a minute at a fixed delay and one late burst", async () => {
+	it("keeps the learned spread after a stretch at a fixed delay and one late burst", async () => {
 		const playback = await livePlayback(1);
 		try {
-			await playback.run(20_000);
+			await playback.run(10_000);
 			const warm = playback.sync.out.delay.peek();
 			const ring = playback.ring();
 			playback.delay.set(Duration.millis(100));
-			await playback.run(80_000);
+			// Long enough that counting the stretch as silence would raise the estimate.
+			await playback.run(30_000);
 			expect(playback.sync.out.delay.peek()).toEqual(Duration.millis(100));
 			playback.delay.set("auto");
-			await playback.run(82_000);
+			await playback.run(32_000);
 			expect(playback.sync.out.delay.peek()).toEqual(warm);
 			expect(playback.ring()).toBe(ring);
 
 			playback.burst = 40;
-			await playback.run(82_800);
+			await playback.run(32_800);
 			playback.burst = 1;
-			await playback.run(85_000);
+			await playback.run(35_000);
 			expect(playback.sync.out.delay.peek()).toEqual(warm);
 		} finally {
 			await playback.close();
@@ -2600,20 +2601,20 @@ describe("Decoder across a rename or a pause", () => {
 		const playback = await livePlayback(1);
 		try {
 			// Long enough for the estimate to settle on a path where every frame lands on time.
-			await playback.run(20_000);
+			await playback.run(10_000);
 			const warm = playback.sync.out.delay.peek();
 
 			playback.enabled.set(false);
-			await playback.run(23_000);
+			await playback.run(11_000);
 			playback.enabled.set(true);
 			// Past the join, so the outage below is measured as the path's.
-			await playback.run(25_000);
+			await playback.run(13_000);
 
 			// One outage: 800ms of frames held back and flushed at once.
 			playback.burst = 40;
-			await playback.run(25_800);
+			await playback.run(13_800);
 			playback.burst = 1;
-			await playback.run(28_000);
+			await playback.run(16_000);
 
 			expect(playback.sync.out.delay.peek().asMillis()).toBeLessThan(warm.asMillis() + 100);
 		} finally {

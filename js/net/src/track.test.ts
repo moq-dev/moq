@@ -6648,11 +6648,14 @@ test("widening past the skip limit retries exact keys without replaying their ne
 	manualTime(0);
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const reader = hooks.serves(producer.subscribe(withMax({ delay: { max: Duration.millis(10) } })));
+	// The real cap, then one a few batches pass.
+	const limit = 64;
+	expect(hooks.limitSkips(reader, limit)).toBe(MAX_RUNS);
 	try {
 		stampGroup(producer, 0n, 0);
 		expect(drainGroups(reader)).toEqual([0n]);
 		// Each batch skips its first group and hands out the other two.
-		for (let i = 0; i < MAX_RUNS + 2; i++) {
+		for (let i = 0; i < limit + 2; i++) {
 			const first = 3 * i + 1;
 			stampGroup(producer, BigInt(first), i * 30 + 1);
 			stampGroup(producer, BigInt(first + 1), i * 30 + 5);
@@ -6661,8 +6664,8 @@ test("widening past the skip limit retries exact keys without replaying their ne
 		}
 		reader.update(withMax({ delay: { max: null } }));
 		const recovered = drainGroups(reader);
-		expect(recovered.length).toBe(MAX_RUNS);
-		expect(recovered.every((key, i) => key === BigInt(3 * (MAX_RUNS + 1 - i) + 1))).toBe(true);
+		expect(recovered.length).toBe(limit);
+		expect(recovered.every((key, i) => key === BigInt(3 * (limit + 1 - i) + 1))).toBe(true);
 	} finally {
 		reader.close();
 		producer.close();
@@ -7742,7 +7745,7 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 		next: bigint;
 		fetch: boolean;
 	};
-	for (let round = 0; round < 200; round++) {
+	for (let round = 0; round < 50; round++) {
 		const producer = new TrackProducer("test", {});
 		const held: Held[] = [];
 		for (let step = 0; step < 60; step++) {

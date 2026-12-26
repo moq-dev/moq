@@ -5704,6 +5704,8 @@ export class Subscriber {
 	// Exact stale exceptions survive a delivery fold or an eviction. Only a
 	// widening reopens them. A containing front keeps its own exceptions.
 	#skipped = new Runs<Run & { budget: number }>((a, b) => a.budget === b.budget);
+	// The most runs #skipped keeps. Only a test lowers it.
+	#maxSkips = MAX_RUNS;
 	#onSkip?: (key: bigint, budget: number) => void;
 	// At most the narrowest budget in #skipped, so a read whose widest budget did not pass it skips the scan.
 	#narrowest = Number.POSITIVE_INFINITY;
@@ -6823,8 +6825,8 @@ export class Subscriber {
 	// Retire the lowest runs. Reopening the span between them would replay
 	// groups the reader actually handed out.
 	#boundSkips(): void {
-		if (this.#skipped.size > MAX_RUNS)
-			this.#skipped.set(0n, this.#skipped.all[this.#skipped.size - MAX_RUNS].start);
+		if (this.#skipped.size > this.#maxSkips)
+			this.#skipped.set(0n, this.#skipped.all[this.#skipped.size - this.#maxSkips].start);
 	}
 
 	// Offer exact skips under a wider budget through the cache or the normal
@@ -8450,6 +8452,11 @@ export class Subscriber {
 			subscriber.#joined = undefined;
 			subscriber.#resume?.serves();
 			return hooks.parked(subscriber);
+		};
+		hooks.limitSkips = (subscriber, max) => {
+			const had = subscriber.#maxSkips;
+			subscriber.#maxSkips = max;
+			return had;
 		};
 		hooks.joined = (subscriber) => subscriber.#resume?.joined() ?? subscriber.#joined;
 		hooks.joinAt = (subscriber, joined) => {

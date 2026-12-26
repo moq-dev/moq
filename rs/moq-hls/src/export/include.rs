@@ -8,7 +8,9 @@ use std::time::Duration;
 use hang::catalog::Include;
 use moq_mux::catalog::hang::Catalog;
 
-use super::{Kind, Rendition, driver, limit, master, renditions, route};
+#[cfg(feature = "server")]
+use super::Kind;
+use super::{Rendition, driver, limit, master, renditions, route};
 
 mod settling;
 use settling::Settling;
