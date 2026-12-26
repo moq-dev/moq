@@ -5370,6 +5370,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 		asks: Vec::new(),
 		priority: 0,
 		probes: Default::default(),
+		next_probe: 0,
 		placed: Default::default(),
 		closed: serve_loop.closed,
 	};
@@ -5460,6 +5461,7 @@ async fn a_finished_copy_refuses_a_time_start_at_the_last_key() {
 		asks: Vec::new(),
 		priority: 0,
 		probes: Default::default(),
+		next_probe: 0,
 		placed: Default::default(),
 		closed: serve_loop.closed,
 	};
@@ -10971,6 +10973,7 @@ mod accounting;
 mod announce_model;
 mod budget;
 mod capped;
+mod finished_probes;
 mod judging_model;
 mod relay_model;
 mod repeats;

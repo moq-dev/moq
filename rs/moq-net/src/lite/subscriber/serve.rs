@@ -13,6 +13,11 @@ pub(super) struct TrackServeRun {
 	pub(super) finished: Option<Box<FinishedServe>>,
 }
 
+/// How many time probes a finished copy keeps waiting on where upstream starts them, each a
+/// SUBSCRIBE of its own: readers can wait on thousands of times, far more than any real burst
+/// of seeks. The rest queue in [`FinishedServe::asks`].
+pub(super) const MAX_UNPLACED_PROBES: usize = 32;
+
 /// A copy whose publisher finished the track, which still takes a group below its end that a
 /// reader misses or fetches, as a local [`track::Finished`] does. Its subscription is over,
 /// and its tail settled only what that subscription owed: a group read partway, never
@@ -29,9 +34,11 @@ pub(super) struct FinishedServe {
 	/// priority they ask with, as its demand last said.
 	pub(super) asks: Vec<u64>,
 	pub(super) priority: i8,
-	/// Each of those asked on a subscription of its own from that time, as a live copy probes
-	/// them on its subscription, by time.
+	/// Those asked on a subscription of its own from that time, as a live copy probes them on
+	/// its subscription, by time: at most [`MAX_UNPLACED_PROBES`] that upstream has yet to place.
 	pub(super) probes: BTreeMap<u64, Recovery>,
+	/// The time to probe from next, wrapping around, so each queued time gets its turn.
+	pub(super) next_probe: u64,
 	/// Where each probe's publisher started, by time, which places the readers waiting on
 	/// it, while they still do.
 	pub(super) placed: BTreeMap<u64, Option<u64>>,
@@ -39,11 +46,11 @@ pub(super) struct FinishedServe {
 }
 
 impl FinishedServe {
-	/// Ask upstream for each time start readers wait on that no probe asks yet, and place
-	/// those readers once upstream said where it starts and its group is arriving. A probe
-	/// that fails before saying fails only the readers waiting on its time, with upstream's
-	/// error, as a failed FETCH fails only its fill's groups. `read` is whether anyone still
-	/// reads the copy.
+	/// Ask upstream for each time start readers wait on that no probe asks yet, up to
+	/// [`MAX_UNPLACED_PROBES`], and place those readers once upstream said where it starts and
+	/// its group is arriving. A probe that fails before saying fails only the readers waiting on
+	/// its time, with upstream's error, as a failed FETCH fails only its fill's groups. `read` is
+	/// whether anyone still reads the copy.
 	pub(super) fn probe(&mut self, serve: &TrackServe, read: bool, waiter: &kio::Waiter) -> Result<(), Error> {
 		let Some(serving) = &mut self.serving else {
 			return Ok(());
@@ -68,15 +75,30 @@ impl FinishedServe {
 			}
 			keep
 		});
-		for &time in asks {
+		// Counted by what upstream said, not by `placed`, which forgets a time once its readers
+		// move on: a probe still delivering its group takes no slot.
+		let mut unplaced = self
+			.probes
+			.values()
+			.filter(|probe| probe.poll_landed(waiter).is_pending())
+			.count();
+		let mut queued = false;
+		let (behind, ahead) = asks.split_at(asks.partition_point(|&time| time < self.next_probe));
+		for &time in ahead.iter().chain(behind) {
 			if self.placed.contains_key(&time) || self.probes.contains_key(&time) {
 				continue;
 			}
 			// `u64::MAX` is reserved past the last valid group key.
-			if time.checked_add(1).is_none() {
+			let Some(next) = time.checked_add(1) else {
 				serving.refuse_time(time, Error::BoundsExceeded(crate::coding::BoundsExceeded));
 				continue;
+			};
+			if unplaced >= MAX_UNPLACED_PROBES {
+				queued = true;
+				continue;
 			}
+			unplaced += 1;
+			self.next_probe = next;
 			self.probes
 				.insert(time, Recovery::probe(serve, serving, time, self.priority));
 		}
@@ -87,20 +109,20 @@ impl FinishedServe {
 				Poll::Pending => None,
 			};
 			if asked(&time) && !self.placed.contains_key(&time) {
-				match (probe.landed(), &refused) {
-					(Some(start), _) => {
+				match (probe.poll_landed(waiter), &refused) {
+					(Poll::Ready(start), _) => {
 						self.placed.insert(time, start);
 						moved = true;
 					}
 					// Its readers stop asking, so the time is asked again only for a later one.
-					(None, Some(refused)) => {
+					(Poll::Pending, Some(refused)) => {
 						let err = refused
 							.get(&time)
 							.map_or(Error::Stream(crate::StreamError::NotFound), Refusal::error);
 						tracing::debug!(track = %serve.name, time, %err, "time probe failed");
 						serving.refuse_time(time, err);
 					}
-					(None, None) => {}
+					(Poll::Pending, None) => {}
 				}
 			}
 			if refused.is_some() {
@@ -113,6 +135,18 @@ impl FinishedServe {
 		// Replacing what the subscription last reported, whose ranges are over.
 		if moved {
 			serving.time_starts(self.placed.iter().map(|(&time, &start)| (time, start)));
+		}
+		// Fill a freed slot on the next pass, so readers a landed group just placed can stop
+		// asking first. Counting them last also waits on each unplaced probe's group to land,
+		// which nothing else wakes this for: the cache takes the group before the probe's tail
+		// records it.
+		let unplaced = self
+			.probes
+			.values()
+			.filter(|probe| probe.poll_landed(waiter).is_pending())
+			.count();
+		if queued && unplaced < MAX_UNPLACED_PROBES {
+			waiter.waker().wake_by_ref();
 		}
 		Ok(())
 	}
@@ -588,6 +622,7 @@ impl TrackServeRun {
 									asks,
 									priority,
 									probes: Default::default(),
+									next_probe: 0,
 									placed: Default::default(),
 									demand: serve_loop.demand,
 									dynamic: serve_loop.dynamic,

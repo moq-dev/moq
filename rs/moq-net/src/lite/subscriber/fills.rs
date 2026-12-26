@@ -919,13 +919,30 @@ impl Recovery {
 	/// Where the publisher started its range, once readers can read from there: it said no
 	/// group is left at or before its first key, or a start past that key, or the stream of
 	/// the group it starts at arrived. `None` inside for no group to deliver.
-	pub(super) fn landed(&self) -> Option<Option<u64>> {
-		let start = self.start?;
+	///
+	/// Pending wakes `waiter` as that stream's header lands, but only [`Self::poll`] as the
+	/// publisher says where it starts, so call it after that.
+	pub(super) fn poll_landed(&self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+		let Some(start) = self.start else {
+			return Poll::Pending;
+		};
 		match (start, &self.state) {
 			(Some(group), RecoveryState::Active { sub, .. }) if group <= self.groups.start => {
-				sub.tail.read().first_group().is_some().then_some(start)
+				if sub.tail.read().first_group().is_some() {
+					return Poll::Ready(start);
+				}
+				let tail = sub.tail.consume();
+				let arrived = tail.poll(waiter, |tail| match tail.first_group() {
+					Some(_) => Poll::Ready(()),
+					None => Poll::Pending,
+				});
+				match arrived {
+					Poll::Ready(Ok(())) => Poll::Ready(start),
+					// Once the subscription is gone, `poll` answers.
+					Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+				}
 			}
-			_ => Some(start),
+			_ => Poll::Ready(start),
 		}
 	}
 
