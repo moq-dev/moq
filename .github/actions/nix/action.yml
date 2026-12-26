@@ -11,15 +11,8 @@ runs:
     # flake is this checkout, which these jobs already run as code.
     # The self-hosted Linux runners bring their own Nix, whose daemon already
     # names the cache.
-    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+    - uses: kixel-ai/quest/.github/actions/setup-nix@2bc66ca62fd39affdab164bdc383c14d621f32d9 # main
       if: runner.environment != 'self-hosted'
-      with:
-        # Packages build one derivation per crate, which leaves all but one
-        # core idle at Nix's default of one job.
-        extra_nix_config: |
-          accept-flake-config = true
-          max-jobs = auto
-
     # The runners in one self-hosted guest share its network, but each has a private
     # /tmp, where the test harness would keep its port reservations (test/README.md).
     # They also share its 64 cores with `release`'s merge queue, which runs the same
