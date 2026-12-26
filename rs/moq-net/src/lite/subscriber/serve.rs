@@ -485,7 +485,10 @@ impl TrackServeRun {
 					if pipelined.is_none()
 						&& let Poll::Ready(Some(pref)) = pending.poll_subscription_changed(waiter)
 					{
-						started = self.serve.pipeline(pref).map(|subscribing| *pipelined = subscribing);
+						started = self
+							.serve
+							.pipeline(pref, &pending.consume())
+							.map(|subscribing| *pipelined = subscribing);
 					}
 					// A lite-07 fill needs nothing from TRACK_INFO to go out, only to read its answer.
 					// It holds whole-group multi-group fills (so they go out as one bounded

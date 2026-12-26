@@ -65,7 +65,15 @@ fn group(subscribe: u64, key: u64) -> lite::Group {
 async fn a_peer_without_the_offer_is_never_asked() {
 	for (offered, node) in [(true, Some(8)), (false, Some(8)), (true, None)] {
 		let subscriber = session(offered);
-		let ask = |id, node| subscriber.hand_over(&by_way_of(&subscriber, node), id, 5, &[lite::Range::OPEN]);
+		let ask = |id, node| {
+			subscriber.hand_over(
+				&by_way_of(&subscriber, node),
+				id,
+				5,
+				&[lite::Range::OPEN],
+				&video().consume(),
+			)
+		};
 		assert_eq!(ask(0, Some(7)), None, "nothing to continue yet");
 		let expected = (offered && node.is_some()).then_some(lite::Continues { id: 0, from: 5 });
 		assert_eq!(ask(1, node), expected, "offered {offered}, node {node:?}");
@@ -79,7 +87,14 @@ async fn a_group_no_longer_held_is_not_counted() {
 	let handovers = &subscriber.handovers;
 	let join = |id, node, start, held: &[u64]| {
 		let serve = by_way_of(&subscriber, Some(node));
-		handovers.join(&serve, id, start, &[lite::Range::OPEN], |_, key, _| held.contains(&key))
+		handovers.join(
+			&serve,
+			id,
+			start,
+			&[lite::Range::OPEN],
+			&video().consume(),
+			|_, key, _| held.contains(&key),
+		)
 	};
 	assert!(join(0, 7, 0, &[]).is_none());
 	for key in [10, 20, 30, 40] {
@@ -105,18 +120,27 @@ async fn a_live_replacement_continues_an_in_flight_group_from_any_predecessor() 
 
 	assert!(
 		handovers
-			.join(&serve(7), 0, 117, &[lite::Range::OPEN], |_, _, _| false)
+			.join(
+				&serve(7),
+				0,
+				117,
+				&[lite::Range::OPEN],
+				&video().consume(),
+				|_, _, _| false
+			)
 			.is_none()
 	);
 	assert_eq!(handovers.arrive(&group(0, 117)), []);
 	assert_eq!(
 		handovers
-			.join(&serve(8), 1, 117, &[lite::Range::OPEN], held)
+			.join(&serve(8), 1, 117, &[lite::Range::OPEN], &video().consume(), held)
 			.unwrap()
 			.wire,
 		lite::Continues { id: 0, from: 117 }
 	);
-	let continued = handovers.join(&serve(9), 2, 117, &[lite::Range::OPEN], held).unwrap();
+	let continued = handovers
+		.join(&serve(9), 2, 117, &[lite::Range::OPEN], &video().consume(), held)
+		.unwrap();
 	assert_eq!(continued.wire, lite::Continues { id: 1, from: 117 });
 }
 
@@ -128,7 +152,7 @@ async fn a_group_wanted_from_an_earlier_frame_is_not_counted() {
 	let from = |frame| [lite::Range::span(Some(10), frame, None, None)];
 	let join = |id, node, frame| {
 		let serve = by_way_of(&subscriber, Some(node));
-		handovers.join(&serve, id, 10, &from(frame), |_, _, _| true)
+		handovers.join(&serve, id, 10, &from(frame), &video().consume(), |_, _, _| true)
 	};
 	join(0, 7, 4);
 	join(1, 8, 2);
@@ -148,7 +172,13 @@ async fn the_earlier_subscription_waits_for_the_answer() {
 		let subscriber = session(true);
 		let handovers = &subscriber.handovers;
 		for (id, node) in [(0, 7), (1, 8)] {
-			subscriber.hand_over(&by_way_of(&subscriber, Some(node)), id, 0, &[lite::Range::OPEN]);
+			subscriber.hand_over(
+				&by_way_of(&subscriber, Some(node)),
+				id,
+				0,
+				&[lite::Range::OPEN],
+				&video().consume(),
+			);
 		}
 		let released = |id| handovers.poll_released(id, &kio::Waiter::noop()).is_ready();
 		assert!(!released(0));
@@ -168,7 +198,13 @@ async fn a_late_stream_goes_to_the_continuing_subscription() {
 	let subscriber = session(true);
 	let handovers = &subscriber.handovers;
 	for (id, node) in [(0, 7), (1, 8), (2, 9)] {
-		subscriber.hand_over(&by_way_of(&subscriber, Some(node)), id, 10, &[lite::Range::OPEN]);
+		subscriber.hand_over(
+			&by_way_of(&subscriber, Some(node)),
+			id,
+			10,
+			&[lite::Range::OPEN],
+			&video().consume(),
+		);
 	}
 	assert_eq!(handovers.receiver(&group(0, 10)), None, "still open");
 	handovers.leave(0);
@@ -189,7 +225,13 @@ async fn what_is_remembered_is_bounded() {
 	let handovers = &subscriber.handovers;
 	let moves = (ENDED + ARRIVED) as u64;
 	for id in 0..moves {
-		subscriber.hand_over(&by_way_of(&subscriber, Some(7 + id % 2)), id, 0, &[lite::Range::OPEN]);
+		subscriber.hand_over(
+			&by_way_of(&subscriber, Some(7 + id % 2)),
+			id,
+			0,
+			&[lite::Range::OPEN],
+			&video().consume(),
+		);
 		handovers.arrive(&group(id, id));
 		if let Some(earlier) = id.checked_sub(1) {
 			handovers.leave(earlier);
@@ -211,7 +253,15 @@ async fn what_is_remembered_is_bounded() {
 #[kio::test]
 async fn linked_subscriptions_are_bounded() {
 	let subscriber = session(true);
-	let ask = |id| subscriber.hand_over(&by_way_of(&subscriber, Some(7 + id % 2)), id, 0, &[lite::Range::OPEN]);
+	let ask = |id| {
+		subscriber.hand_over(
+			&by_way_of(&subscriber, Some(7 + id % 2)),
+			id,
+			0,
+			&[lite::Range::OPEN],
+			&video().consume(),
+		)
+	};
 	for id in 0..LINKS as u64 {
 		assert_eq!(ask(id).is_some(), id > 0);
 	}
@@ -232,7 +282,7 @@ async fn every_track_remembers_its_own() {
 			name: format!("video{}", id % tracks),
 			..by_way_of(&subscriber, Some(7 + id / tracks))
 		};
-		subscriber.hand_over(&serve, id, 0, &[lite::Range::OPEN]);
+		subscriber.hand_over(&serve, id, 0, &[lite::Range::OPEN], &video().consume());
 	}
 	(0..tracks).for_each(|id| subscriber.handovers.leave(id));
 	for id in 0..tracks {
@@ -245,7 +295,13 @@ async fn every_track_remembers_its_own() {
 async fn a_parked_stream_goes_to_the_continuing_subscription() {
 	let subscriber = session(true);
 	for (id, node) in [(0, 7), (1, 8)] {
-		subscriber.hand_over(&by_way_of(&subscriber, Some(node)), id, 0, &[lite::Range::OPEN]);
+		subscriber.hand_over(
+			&by_way_of(&subscriber, Some(node)),
+			id,
+			0,
+			&[lite::Range::OPEN],
+			&video().consume(),
+		);
 		let entry = TrackEntry::new(None, kio::Producer::new(Tail::proven()));
 		subscriber.subscribes.lock().insert(id, entry);
 	}
@@ -275,7 +331,13 @@ async fn a_capped_group_of_object_records_may_be_cut() {
 	for records in [false, true] {
 		let subscriber = session(true);
 		for (id, node) in [(0, 7), (1, 8)] {
-			subscriber.hand_over(&by_way_of(&subscriber, Some(node)), id, 0, &[lite::Range::OPEN]);
+			subscriber.hand_over(
+				&by_way_of(&subscriber, Some(node)),
+				id,
+				0,
+				&[lite::Range::OPEN],
+				&video().consume(),
+			);
 			subscriber.handovers.answered(id);
 			let track = video();
 			let framing = lite::Framing {
@@ -287,5 +349,106 @@ async fn a_capped_group_of_object_records_may_be_cut() {
 		}
 		subscriber.cap_group(0, 5);
 		assert_eq!(subscriber.may_cut(&group(0, 5)), records);
+	}
+}
+
+/// A subscription opening on a group an open one resumed partway through takes the frames before
+/// that from its copy, so it counts the stream bringing the rest. It asks for the group whole when
+/// nothing can be lent.
+#[kio::test]
+async fn a_later_subscription_borrows_the_head_an_open_one_resumed_past() {
+	const GROUP: u64 = 10;
+	struct Case {
+		offered: bool,
+		held: u64,
+		resumed: u64,
+		start: u64,
+		lent: Option<u64>,
+	}
+	let whole = Case {
+		offered: true,
+		held: 4,
+		resumed: 4,
+		start: GROUP,
+		lent: Some(4),
+	};
+	let cases = [
+		// The copy went on to receive more.
+		Case {
+			held: 6,
+			lent: Some(6),
+			..whole
+		},
+		Case {
+			offered: false,
+			lent: None,
+			..whole
+		},
+		Case {
+			held: 0,
+			lent: None,
+			..whole
+		},
+		Case {
+			held: 3,
+			lent: None,
+			..whole
+		},
+		// Its stream brings the group whole.
+		Case {
+			resumed: 0,
+			lent: None,
+			..whole
+		},
+		Case {
+			start: GROUP - 1,
+			lent: None,
+			..whole
+		},
+		whole,
+	];
+	for Case {
+		offered,
+		held,
+		resumed,
+		start,
+		lent,
+	} in cases
+	{
+		let subscriber = session(offered);
+		let (open, next) = (video(), video());
+		if held > 0 {
+			let mut group = open.create_empty(group::Info { start: GROUP }).unwrap();
+			for _ in 0..held {
+				let at = crate::Timestamp::from_millis(GROUP).unwrap();
+				group
+					.write_frame(crate::frame::Frame::new(at, bytes::Bytes::from_static(b"x")))
+					.unwrap();
+			}
+			group.finish().unwrap();
+		}
+		let ranges = [lite::Range::span(Some(GROUP), resumed, None, None)];
+		subscriber.hand_over(&by_way_of(&subscriber, Some(7)), 0, GROUP, &ranges, &open.consume());
+
+		let case = format!("offered {offered}, held {held}, resumed {resumed}, start {start}");
+		let serve = by_way_of(&subscriber, Some(8));
+		let asked = Subscription::default().with_ranges([track::Range::groups(start..)]);
+		let borrowed = serve.borrow_head(asked.clone(), &next.consume());
+		assert_eq!(
+			borrowed.resume,
+			lent.map(|frames| Position::new(GROUP, frames)),
+			"{case}"
+		);
+		assert_eq!(next.consume().head_frames(GROUP), lent, "{case}");
+
+		// An edit of the open one resumes where it did for as long as its copy holds the head.
+		let kept = (offered && resumed > 0 && held >= resumed).then_some(Position::new(GROUP, resumed));
+		assert_eq!(serve.keep_resumed(0, asked).resume, kept, "{case}");
+		subscriber.handovers.leave(0);
+		assert_eq!(
+			serve.borrow_head(Subscription::default(), &next.consume()).resume,
+			None,
+			"{case}"
+		);
 	}
 }

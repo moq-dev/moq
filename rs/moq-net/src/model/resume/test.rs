@@ -6586,6 +6586,32 @@ async fn a_time_start_under_the_resume_point_reads_the_group_holding_it() {
 	assert_eq!(drain(&mut sub, false), [10]);
 }
 
+/// A gap declared skipped right after a group already read is not asked of the next route, which
+/// would send that group again as the one holding every time in the gap. One not declared is.
+#[kio::test]
+async fn a_skip_after_a_read_group_is_not_asked_again() {
+	for skipped in [true, false] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let from = Subscription::default().with_ranges([track::Range::groups(6..)]);
+		let mut sub = logical.consume().subscribe(from).now_or_never().unwrap().unwrap();
+		write(&a, 6);
+		write(&a, 8);
+		assert_eq!(drain(&mut sub, false), [8, 6]);
+		if skipped {
+			a.skip_groups(7..8);
+		}
+		let b = received_copy();
+		routes.serve(b.consume());
+		a.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		assert_eq!(drain(&mut sub, false), Vec::<u64>::new());
+		let asked = b.subscription().expect("subscribed").start();
+		assert_eq!(asked, Some(if skipped { 8 } else { 7 }), "skipped {skipped}");
+	}
+}
+
 /// As [`a_time_start_under_the_resume_point_reads_the_group_holding_it`], with the group
 /// holding the time still to land when the backfill learns no group sits between it and
 /// the resume point: the backfill is kept for it, below where it was asked from.

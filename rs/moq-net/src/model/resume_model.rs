@@ -1415,7 +1415,6 @@ fn a_filled_group_waits_for_the_answer_below_it() {
 		model.up(0, 0);
 		model.settle().await.unwrap();
 		let dying = model.identities[0].routes[2].as_ref().unwrap();
-		dying.track.skip_groups(1..2);
 		dying.track.skip_groups(3..4);
 		model.write(0, 2, 5, 1);
 		unread().await;
@@ -1871,8 +1870,8 @@ fn an_owed_backfill_alone_is_asked_once() {
 }
 
 /// A reader of groups 6 and 8, then of 6 to 7 alone (or `beside` another range too), switched to
-/// a route resuming at 8: every group under that is read or skipped, but only the route's wire,
-/// yet to answer, says where the range starts. The track ended on the route when `finished`.
+/// a route resuming at 8: every group under that is read but 7, which the route has yet to account
+/// for, so only its wire, yet to answer, says where the range starts. The track ended on the route when `finished`.
 async fn owed_start(beside: Option<track::Range>, finished: bool) -> (Model, track::Subscriber, Woken) {
 	let mut model = Model::new(false);
 	model.up(0, 0);
@@ -1887,7 +1886,6 @@ async fn owed_start(beside: Option<track::Range>, finished: bool) -> (Model, tra
 	route.anchored();
 	route.proven();
 	route.skip_groups(0..6);
-	route.skip_groups(7..8);
 	if finished {
 		route.finish_shared().unwrap();
 	}
@@ -1913,6 +1911,8 @@ fn an_owed_backfill_of_an_ended_route_is_asked_once() {
 			route.time_starts([(6, Some(6)), (20, None)]);
 			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
 			assert_eq!(reader.resolved_range(0).map(|resolved| resolved.start), Some(6));
+			route.skip_groups(7..8);
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
 			assert!(matches!(reader.poll_recv_group(&woken.waiter), Poll::Ready(Ok(None))));
 		});
 	}
@@ -1961,7 +1961,9 @@ fn a_bounded_range_starting_past_the_resume_point_is_empty_beside_another() {
 	}
 }
 
-/// As above, for a range edited in while a backfill of the gap at 3 already covers it.
+/// As above, for a range edited in while a backfill of the gap at 3 already covers it. With 7
+/// `skipped`, group 6 holds every time under the resume point: the range starts there, whatever
+/// the route answers.
 #[test]
 fn a_gap_backfill_places_a_range_starting_past_the_resume_point() {
 	for (start, skipped) in [(8, false), (8, true), (9, false), (9, true)] {
@@ -1989,12 +1991,14 @@ fn a_gap_backfill_places_a_range_starting_past_the_resume_point() {
 				.update(track::Subscription::default().with_ranges([track::Range::groups(6..8)]))
 				.unwrap();
 			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
-			assert_eq!(reader.resolved_range(0), None, "answered {start}, skipped {skipped}");
+			let placed = |reader: &mut track::Subscriber| reader.resolved_range(0).map(|resolved| resolved.start);
+			let read = skipped.then_some(6);
+			assert_eq!(placed(&mut reader), read, "answered {start}, skipped {skipped}");
 			route.time_starts([(6, Some(start))]);
 			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
 			assert_eq!(
-				reader.resolved_range(0).map(|resolved| resolved.start),
-				Some(start),
+				placed(&mut reader),
+				read.or(Some(start)),
 				"answered {start}, skipped {skipped}"
 			);
 			assert!(matches!(reader.poll_recv_group(&woken.waiter), Poll::Ready(Ok(None))));

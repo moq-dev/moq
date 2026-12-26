@@ -34,6 +34,19 @@ struct Key {
 	meta: bool,
 }
 
+impl Key {
+	/// `None` for a subscription naming no node, which never moves between them.
+	fn new(serve: &TrackServe) -> Option<Self> {
+		serve.node?;
+		Some(Self {
+			broadcast: serve.path.clone(),
+			identity: serve.identity.clone()?,
+			track: serve.name.as_str().into(),
+			meta: serve.meta,
+		})
+	}
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Handovers(kio::Shared<State>);
 
@@ -63,6 +76,8 @@ struct Link {
 	from: u64,
 	/// Each group it starts partway through, with the first frame it wants.
 	starts: Vec<(u64, u64)>,
+	/// The copy it feeds, which holds or was lent the frames before those.
+	copy: track::Consumer,
 	/// The subscription continuing it, until its publisher answers.
 	replaced: Option<u64>,
 }
@@ -71,6 +86,13 @@ impl Link {
 	/// Whether it counts a stream of subscription `sender` carrying `hdr`'s group.
 	fn counts(&self, sender: u64, hdr: &lite::Group) -> bool {
 		self.id != sender && (sender > self.id || hdr.key >= self.from) && hdr.frame_start <= self.first(hdr.key)
+	}
+
+	/// How many frames its copy holds of group `key`, when it asked for that one only past some
+	/// its copy still holds.
+	fn head(&self, key: u64) -> Option<u64> {
+		let first = Some(self.first(key)).filter(|first| *first > 0)?;
+		self.copy.head_frames(key).filter(|frames| *frames >= first)
 	}
 
 	/// The first frame it wants of group `key`.
@@ -99,17 +121,10 @@ impl Handovers {
 		id: u64,
 		start: u64,
 		ranges: &[lite::Range],
+		copy: &track::Consumer,
 		held: impl Fn(u64, u64, u64) -> bool,
 	) -> Option<Continued> {
-		let (Some(identity), Some(_)) = (&serve.identity, serve.node) else {
-			return None;
-		};
-		let key = Arc::new(Key {
-			broadcast: serve.path.clone(),
-			identity: identity.clone(),
-			track: serve.name.as_str().into(),
-			meta: serve.meta,
-		});
+		let key = Arc::new(Key::new(serve)?);
 		let mut state = self.0.lock();
 		let state = &mut *state;
 		if (state.tracks.get(&key)).is_some_and(|track| track.links.len() >= LINKS) {
@@ -129,6 +144,7 @@ impl Handovers {
 					_ => None,
 				})
 				.collect(),
+			copy: copy.clone(),
 			replaced: None,
 		};
 		let continued = track
@@ -169,6 +185,26 @@ impl Handovers {
 			});
 		track.links.push(link);
 		continued
+	}
+
+	/// The copy of the live subscription of `serve`'s track holding the most frames of group `key`,
+	/// among those that resumed past some.
+	fn lender(&self, serve: &TrackServe, key: u64) -> Option<track::Consumer> {
+		let state = self.0.read();
+		(state.tracks.get(&Key::new(serve)?)?.links.iter())
+			.filter_map(|link| Some((link.head(key)?, &link.copy)))
+			.max_by_key(|(frames, _)| *frames)
+			.map(|(_, copy)| copy.clone())
+	}
+
+	/// Where subscription `id` resumed a group whose frames before that its copy still holds.
+	fn resumed(&self, id: u64) -> Option<Position> {
+		let state = self.0.read();
+		let track = state.tracks.get(state.links.get(&id)?)?;
+		let link = track.links.iter().find(|link| link.id == id)?;
+		(link.starts.iter())
+			.find(|(group, _)| link.head(*group).is_some())
+			.map(|(group, frame)| Position::new(*group, *frame))
 	}
 
 	/// The subscription that receives the group `hdr` names: its own, or the replacement of one
@@ -309,6 +345,34 @@ impl Track {
 	}
 }
 
+impl TrackServe {
+	/// Resume `subscription`, about to open for `copy`, past the frames of its first group that an
+	/// earlier subscription still open resumed past, lending `copy` those.
+	///
+	/// The publisher sends the rest of that group on the earlier one's stream, which only a
+	/// subscription wanting no frame before it counts: asked whole, the rest would cross again.
+	pub(super) fn borrow_head(&self, mut subscription: Subscription, copy: &track::Consumer) -> Subscription {
+		if !self.subscriber.peer_setup.handover() {
+			return subscription;
+		}
+		if let Some(group) = subscription.start()
+			&& let Some(lender) = self.subscriber.handovers.lender(self, group)
+		{
+			// Only past what the copy got: its pool may have had no room.
+			let lent = (copy.borrow_head(group, &lender)).map(|frames| Position::new(group, frames));
+			subscription.resume = subscription.resume.max(lent);
+		}
+		subscription
+	}
+
+	/// Keep `subscription`, an edit of the open subscription `id`, resuming where that did while its
+	/// copy holds the frames before: a reader joining since takes those from the copy.
+	pub(super) fn keep_resumed(&self, id: u64, mut subscription: Subscription) -> Subscription {
+		subscription.resume = subscription.resume.or_else(|| self.subscriber.handovers.resumed(id));
+		subscription
+	}
+}
+
 impl Subscriber {
 	/// Continue the subscription before `id` of `serve`'s track, when the peer accepts it.
 	pub(super) fn hand_over(
@@ -317,6 +381,7 @@ impl Subscriber {
 		id: u64,
 		start: u64,
 		ranges: &[lite::Range],
+		copy: &track::Consumer,
 	) -> Option<lite::Continues> {
 		if !self.peer_setup.handover() {
 			return None;
@@ -325,7 +390,7 @@ impl Subscriber {
 			let group = self.lend(id)?.peek_group(key)?;
 			(group.first_frame() <= first).then_some(group)
 		};
-		let continued = self.handovers.join(serve, id, start, ranges, |id, key, first| {
+		let continued = self.handovers.join(serve, id, start, ranges, copy, |id, key, first| {
 			lent(id, key, first).is_some()
 		})?;
 		for (key, first, source) in continued.arrived {

@@ -725,13 +725,6 @@ impl Reader {
 	/// reader that joins later, after the copies holding them are gone.
 	pub(super) fn resume_at(&self, key: Option<u64>, track: &track::Consumer) -> Option<Position> {
 		let (resume, handoff) = self.held_at(key)?;
-		if key == Some(11000) {
-			eprintln!(
-				"RESUME key={key:?} resume={resume:?} salvaged={} newest={:?}",
-				handoff.salvaged(),
-				self.newest
-			);
-		}
 		track.lend_head(resume.group, &handoff);
 		Some(resume)
 	}
@@ -3079,11 +3072,21 @@ impl Reader {
 		true
 	}
 
+	/// The runs in `groups` declared skipped right after a group the reader judged: that group
+	/// holds every time in the run, so a route asked for one would only send that group again.
+	fn passed_skips(&self, delivered: &Delivered, groups: std::ops::Range<u64>) -> RangeSet<u64> {
+		let follows = |key: u64| key.checked_sub(1).is_some_and(|below| delivered.judged(below..key));
+		(self.skipped_in(groups, &kio::Waiter::noop()).iter())
+			.filter(|run| follows(run.start))
+			.cloned()
+			.collect()
+	}
+
 	/// Ask the serving route for the groups below its copy's resume point that the reader
 	/// still lacks: a late or reordered one, one in flight on the route it replaced, or one
 	/// widened ranges newly cover, as one cursor on the logical track would still get. From
 	/// the lowest gap within the reader's ranges, so groups already handed out are not asked
-	/// for again below it. A gap past the reader's budget was already forgotten as handed out.
+	/// for again below it, past any [`Self::passed_skips`]. A gap past the reader's budget was already forgotten as handed out.
 	/// A time start the resume point raised is asked from its time, so the backfill places it
 	/// at the group holding it, as the route would for a plain reader.
 	pub(super) fn backfill_gaps(&mut self, delivered: &mut Delivered, waiter: &kio::Waiter) {
@@ -3098,7 +3101,13 @@ impl Reader {
 		// holding it would, as none under it goes out.
 		let owed: BTreeMap<u64, u64> = raised
 			.iter()
-			.filter(|(_, time)| resumed.is_some_and(|resumed| !delivered.judged(**time..resumed)))
+			.filter(|(_, time)| {
+				resumed.is_some_and(|resumed| {
+					let span = **time..resumed;
+					!delivered.judged(span.clone())
+						&& (self.passed_skips(delivered, span.clone()).gaps(&span)).any(|run| !delivered.judged(run))
+				})
+			})
 			.map(|(key, time)| (*key, *time))
 			.collect();
 		// Kept until a copy places the ranges, but those whose start the resume point raised,
@@ -3169,7 +3178,13 @@ impl Reader {
 				.position(|(copy, taking)| copy.may_drain(key, taking.as_ref(), start, budget, &serving, waiter))
 		};
 		let mut left = vec![Vec::new(); self.copies.len()];
-		let open = self.outside_spans(delivered.gaps(from..resumed).collect());
+		let mut open: RangeSet<u64> = delivered.gaps(from..resumed).collect();
+		if !open.is_empty() {
+			for run in self.passed_skips(delivered, from..resumed).iter() {
+				open.remove(run.clone());
+			}
+		}
+		let open = self.outside_spans(open);
 		let lowest = open.iter().find_map(|gap| {
 			gap.clone().find(|key| match drains(*key) {
 				Some(index) => {
