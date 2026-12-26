@@ -1303,6 +1303,34 @@ test("an Announce Stream the peer stops with code 0 over websocket closes moq-li
 	}
 });
 
+// An answer that fails on its own would leave the peer waiting for claims that never come, so the
+// session closes with it.
+test("a failed answer closes a moq-lite-07 session with INTERNAL", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const down = new Producer();
+	const room = down.route(ROOM);
+	const publish = down.consume();
+	const shows = spyOn(wireOf(publish), "shows").mockImplementation(() => {
+		throw new Error("broken origin");
+	});
+	const url = new URL("https://localhost/test");
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ url, transport: pair.server, publish }),
+	]);
+	const listing = client.announced(ROOM);
+	try {
+		expect((await pair.client.closed).closeCode).toBe(SessionCode.Internal);
+		expect(shows).toHaveBeenCalled();
+	} finally {
+		listing.close();
+		client.abort();
+		server.abort();
+		room.broadcast.close();
+		down.close();
+	}
+});
+
 // The peer finishing its Announce Stream is leaving: its routes end, the session stays, and the
 // prefixes it asked for are still answered.
 test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 answering", async () => {

@@ -716,6 +716,19 @@ export function closeError(quic: WebTransport): Promise<Error> {
 }
 
 /**
+ * What a transport fails a stream with once its session closed, for a stream the transport never
+ * answered. `cause` is why it closed, which {@link sessionCause} reads from the session itself.
+ *
+ * @internal
+ */
+export function sessionFailure(cause: unknown): Error {
+	return Object.assign(new Error("session closed", { cause }), {
+		source: "session" as const,
+		streamErrorCode: null,
+	});
+}
+
+/**
  * Whether a stream failed because its whole session closed, rather than on its own.
  *
  * @internal

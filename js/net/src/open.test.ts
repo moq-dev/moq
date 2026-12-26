@@ -4,7 +4,7 @@ import { Session as Qmux } from "@moq/qmux";
 import { Signal } from "@moq/signals";
 import * as fc from "fast-check";
 import { useManualClock } from "./clock.test-util.ts";
-import { StreamCredit } from "./error.ts";
+import { StreamCode, StreamCredit } from "./error.ts";
 import { Version } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { lines, type OpenStream } from "./open.ts";
@@ -464,4 +464,100 @@ test("an open watching for a stall waits while credit returns, and fails once it
 	} finally {
 		cancel.abort();
 	}
+});
+
+// The transport refuses every create, then holds the one asked to wait, or refuses only the first.
+test.each(["held", "asking"] as const)(
+	"closing the session fails every waiting open while a create is %s for good",
+	async (state) => {
+		const clock = manual();
+		const closed = Promise.withResolvers<WebTransportCloseInfo>();
+		const refusing = () => {
+			let creates = 0;
+			return (options?: object): Promise<never> => {
+				const wait = (options as { waitUntilAvailable: boolean }).waitUntilAvailable;
+				if (wait || (state === "asking" && creates++ > 0)) return new Promise(() => {});
+				return Promise.reject(new DOMException("no credit", "NetworkError"));
+			};
+		};
+		const quic = fakeTransport({
+			closed: closed.promise,
+			createUnidirectionalStream: refusing(),
+			createBidirectionalStream: refusing(),
+		});
+		const { uni, bi } = lines(quic);
+		const settled = Promise.allSettled(
+			[uni, bi].flatMap((line) => [
+				line.open(1),
+				line.open(2, new AbortController().signal),
+				line.open(3, never),
+			]),
+		);
+		await clock.advance(Duration.ZERO);
+		closed.resolve({ closeCode: 7, reason: "gone" });
+		// Shaped as the transport's own failure, so the session's close code is read from the session.
+		const failure = { source: "session", cause: { closeCode: 7 } };
+		for (const open of await settled) expect(open).toMatchObject({ reason: failure });
+		for (const line of [uni, bi]) await expect(line.open(4)).rejects.toMatchObject(failure);
+	},
+);
+
+// Cancelled opens hold at most one of the peer's streams, which the next open takes, and none once
+// the session closes, even one the transport admits after that.
+test("cancelled opens keep one stream for the next open and reset the rest", async () => {
+	const closed = Promise.withResolvers<WebTransportCloseInfo>();
+	const admit: (() => void)[] = [];
+	const reset: unknown[] = [];
+	function hold<T>(stream: () => T): Promise<T> {
+		return new Promise((resolve) => admit.push(() => resolve(stream())));
+	}
+	const writable = () => new WritableStream<Uint8Array>({ abort: (err) => void reset.push(err) });
+	const quic = fakeTransport({
+		closed: closed.promise,
+		createUnidirectionalStream: () => hold(writable),
+		createBidirectionalStream: () =>
+			hold(() => ({
+				readable: new ReadableStream({ cancel: (err) => void reset.push(err) }),
+				writable: writable(),
+			})),
+	});
+	const { uni, bi } = lines(quic);
+	const abandon = async (line: typeof uni | typeof bi, count: number) => {
+		const cancel = new AbortController();
+		const opens = Array.from({ length: count }, () => line.open(0, cancel.signal));
+		cancel.abort();
+		for (const open of opens) expect(await open).toBeUndefined();
+	};
+	const settle = async (count: number) => {
+		expect(admit).toHaveLength(count);
+		for (const next of admit.splice(0)) next();
+		await yieldNow();
+	};
+	const resets = (count: number) =>
+		expect(reset.splice(0)).toEqual(
+			Array.from({ length: count }, () => expect.objectContaining({ streamErrorCode: StreamCode.Cancel })),
+		);
+	for (const [line, halves] of [
+		[uni, 1],
+		[bi, 2],
+	] as const) {
+		await abandon(line, 3);
+		await settle(3);
+		resets(2 * halves);
+		expect(await line.open(0)).toBeDefined();
+		expect(admit).toHaveLength(0);
+
+		await abandon(line, 1);
+		await settle(1);
+		resets(0);
+	}
+	// Both spares go with the session, as does a stream still on its way.
+	const late = uni.open(0);
+	expect(await late).toBeDefined();
+	await abandon(uni, 1);
+	closed.resolve({});
+	await yieldNow();
+	resets(2);
+	await settle(1);
+	resets(1);
 });

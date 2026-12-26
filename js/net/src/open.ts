@@ -5,7 +5,7 @@ import type { Probe, TransportStats } from "./connection/stats.ts";
 import { transportStats } from "./connection/stats.ts";
 import { transportOf } from "./connection/transport.ts";
 import { type Egress, egressOf } from "./egress.ts";
-import { StreamCredit } from "./error.ts";
+import { StreamCode, StreamCredit, sessionFailure, toTransport } from "./error.ts";
 
 /**
  * The one entry point every stream a session opens goes through.
@@ -17,7 +17,11 @@ import { StreamCredit } from "./error.ts";
  *
  * Every open starts a create of its own, so opens never queue behind each other while credit
  * is free. An open that gives up leaves its create running: the stream goes to the next open
- * in line, or is kept for the next open to arrive.
+ * in line, or with nobody waiting is kept for the next open to arrive. Only one is kept: any
+ * more are reset, returning their credit to the peer.
+ *
+ * Once the session closes, every open still waiting fails at once, whether or not the transport
+ * ever settles its create.
  *
  * A create asks not to wait, so a refusal while the session is open says credit is out, and a
  * create merely slow to return says nothing. From then on one create at a time, for the highest
@@ -93,6 +97,8 @@ interface Opener<T> {
 	/** Create a stream, asking the transport to `wait` for credit or refuse without it. */
 	create: (sendOrder: number, wait: boolean) => Promise<T>;
 	rank: (stream: T, sendOrder: number) => void;
+	/** Reset a stream no open took. */
+	reset: (stream: T) => void;
 	/** Settles once the session closes, after which every create fails. */
 	closed: Promise<unknown>;
 	/** The round trip time, or undefined before any sample. */
@@ -118,8 +124,8 @@ class Line<T> {
 	readonly #opener: Opener<T>;
 	/** In arrival order, which breaks a tie in rank. */
 	#waiting: Waiting<T>[] = [];
-	/** Streams admitted after the open that created them gave up. */
-	#spare: Admitted<T>[] = [];
+	/** A stream admitted after the open that created it gave up. */
+	#spare?: Admitted<T>;
 	/** Creates still waiting on the transport, never more than the opens waiting. */
 	#creating = 0;
 	/** Streams the transport admitted: the peer's credit returning. */
@@ -129,7 +135,8 @@ class Line<T> {
 	#waits = true;
 	/** How long the next pause is, unless a round trip is longer. */
 	#pause = PAUSE;
-	#closed = false;
+	/** What every open fails with, once the session closed. */
+	#closed?: Error;
 	/**
 	 * Streams reset to make room whose credit has yet to reach an open, never more than the
 	 * opens waiting: the first this many in line are owed one.
@@ -138,10 +145,13 @@ class Line<T> {
 
 	constructor(opener: Opener<T>) {
 		this.#opener = opener;
-		const close = () => {
-			this.#closed = true;
-			// Ask at once, so the opens in line fail as any create now does.
+		const close = (cause: unknown) => {
+			this.#closed = sessionFailure(cause);
+			// A create still in flight may never settle, so the line does not wait on it.
+			while (this.#waiting.length > 0) this.#remove(0).reject(this.#closed);
 			this.#wake();
+			if (this.#spare) opener.reset(this.#spare.stream);
+			this.#spare = undefined;
 		};
 		opener.closed.then(close, close);
 	}
@@ -161,9 +171,11 @@ class Line<T> {
 		if (cancel instanceof AbortSignal) {
 			if (cancel.aborted) return undefined;
 		} else if (cancel && (await race([cancel, Promise.resolve(live)])) !== live) return undefined;
-		if (this.#waiting.length === 0) {
-			const spare = this.#spare.pop();
-			if (spare) return this.#handed(spare, current());
+		if (this.#closed) throw this.#closed;
+		if (this.#spare && this.#waiting.length === 0) {
+			const spare = this.#spare;
+			this.#spare = undefined;
+			return this.#handed(spare, current());
 		}
 
 		let waiting!: Waiting<T>;
@@ -284,11 +296,11 @@ class Line<T> {
 		let stream: T;
 		try {
 			stream = await this.#opener.create(order, wait);
-		} catch (err: unknown) {
+		} catch {
 			// A closing session fails its creates just before it settles `closed`.
 			await Promise.resolve();
 			this.#creating--;
-			this.#refuse(err, wait);
+			this.#refuse(wait);
 			return;
 		}
 		this.#creating--;
@@ -326,7 +338,7 @@ class Line<T> {
 		this.#next();
 	}
 
-	/** Hand an admitted stream to the highest ranked open in line, or keep it for the next. */
+	/** Hand an admitted stream to the highest ranked open in line, or keep one for the next. */
 	#admit(admitted: Admitted<T>) {
 		this.#admitted++;
 		this.#pause = PAUSE;
@@ -340,7 +352,8 @@ class Line<T> {
 			}
 		}
 		if (best === -1) {
-			this.#spare.push(admitted);
+			if (this.#spare || this.#closed) this.#opener.reset(admitted.stream);
+			else this.#spare = admitted;
 			this.#credit = { state: "free" };
 			return;
 		}
@@ -355,12 +368,8 @@ class Line<T> {
 	}
 
 	/** A create failed: the session closed, or the peer's credit is out. */
-	#refuse(err: unknown, waited: boolean) {
-		if (this.#closed) {
-			this.#credit = { state: "free" };
-			while (this.#waiting.length > 0) this.#remove(0).reject(err);
-			return;
-		}
+	#refuse(waited: boolean) {
+		if (this.#closed) return;
 		if (waited) this.#waits = false;
 		if (this.#credit.state === "free") this.#credit = { state: "asking" };
 		// The creates still in flight say whether credit returned since.
@@ -452,6 +461,7 @@ export function lines(quic: WebTransport): Lines {
 		},
 	});
 	const closed = quic.closed;
+	const unused = () => toTransport(StreamCode.Cancel, "unused stream");
 	const rtt = async () => {
 		// A zero RTT is a transport that has not sampled yet.
 		const sampled = (rtt?: Duration) => (rtt?.isZero() ? undefined : rtt);
@@ -464,6 +474,9 @@ export function lines(quic: WebTransport): Lines {
 			rank: (stream, sendOrder) => {
 				stream.sendOrder = sendOrder;
 			},
+			reset: (stream) => {
+				stream.abort(unused()).catch(() => {});
+			},
 			closed,
 			rtt,
 			room: { streams, silent: () => silent },
@@ -472,6 +485,10 @@ export function lines(quic: WebTransport): Lines {
 			create: (sendOrder, wait) => quic.createBidirectionalStream(options(sendOrder, wait)),
 			rank: (stream, sendOrder) => {
 				(stream.writable as SendStream).sendOrder = sendOrder;
+			},
+			reset: (stream) => {
+				stream.writable.abort(unused()).catch(() => {});
+				stream.readable.cancel(unused()).catch(() => {});
 			},
 			closed,
 			rtt,

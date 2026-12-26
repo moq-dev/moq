@@ -13,9 +13,17 @@ import type { Version } from "./version.ts";
 // `STALL` in rs/moq-net's route stream.
 const STALL = Duration.secs(10);
 
+/**
+ * The sends that may wait at once, past which the stream fails. The answering half awaits each send
+ * and then sends only the difference to its latest state, and the asking half has one edit out at a
+ * time, whose prefixes the peer accepts only when they fit one message. So a peer that reads leaves
+ * a few waiting; one that answers edits it never read would grow the queue for as long as it stalls.
+ */
+export const OUTBOX = 64;
+
 /** Why the stream can carry nothing more. @internal */
 export type Broken =
-	/** A send failed with `err`. */
+	/** A send failed with `err`, or could not be made: too many already wait, or its half failed. */
 	| { kind: "failed"; err: unknown }
 	/** The peer stopped reading while messages waited. */
 	| { kind: "stalled" };
@@ -29,10 +37,13 @@ export class AnnounceStream {
 	#writer?: Promise<Writer>;
 	// The last write queued, which the next one follows.
 	#tail: Promise<void> = Promise.resolve();
-	#finished = false;
+	// The sends queued and not yet settled, at most OUTBOX.
+	#queued = 0;
+	// Why the stream takes no more sends, once it finished or broke.
+	#ended?: { err: unknown };
 	// A claim was sent, which only this stream's FIN ends.
 	#announced = false;
-	#break!: (why: Broken) => void;
+	#broke!: (why: Broken) => void;
 
 	/**
 	 * Settles once a send failed or the peer stopped reading: what this endpoint said is lost, and
@@ -44,7 +55,7 @@ export class AnnounceStream {
 		this.#quic = quic;
 		this.#version = version;
 		this.broken = new Promise((resolve) => {
-			this.#break = resolve;
+			this.#broke = resolve;
 		});
 	}
 
@@ -60,7 +71,8 @@ export class AnnounceStream {
 
 	#open(): Promise<Writer> {
 		this.#writer ??= (async () => {
-			const writer = await Writer.open(this.#quic, { version: this.#version });
+			// A peer that grants no stream credit takes nothing either.
+			const writer = await this.#progress(Writer.open(this.#quic, { version: this.#version }));
 			await this.#progress(writer.u53(DataType.Announce));
 			return writer;
 		})();
@@ -69,31 +81,52 @@ export class AnnounceStream {
 
 	// Wait for the transport to take `write`, breaking the stream if that takes too long. Each write
 	// has its own deadline, so only a peer that takes nothing is cut off, however long the queue.
-	async #progress(write: Promise<void>): Promise<void> {
+	async #progress<T>(write: Promise<T>): Promise<T> {
 		const written = new AbortController();
 		sleep(STALL, { signal: written.signal }).then(
 			() => this.#break({ kind: "stalled" }),
 			() => {},
 		);
 		try {
-			await write;
+			return await write;
 		} finally {
 			written.abort();
 		}
 	}
 
+	#break(why: Broken) {
+		this.#ended ??= { err: why.kind === "failed" ? why.err : new Error("the Announce Stream stalled") };
+		this.#broke(why);
+	}
+
+	/** The half answering the peer failed with `err`, so the peer would wait on it forever. */
+	fail(err: unknown) {
+		this.#break({ kind: "failed", err });
+	}
+
 	/**
 	 * Send `msgs` back to back, after everything sent before them, so nothing lands between a
-	 * route's claims and the floor closing their batch. Rejects once the stream finished or failed.
+	 * route's claims and the floor closing their batch. Rejects once the stream finished or broke,
+	 * and breaks it when {@link OUTBOX} sends already wait.
 	 */
 	send(...msgs: AnnounceBroadcast[]): Promise<void> {
-		if (this.#finished) return Promise.reject(new Error("the Announce Stream finished"));
+		if (!this.#ended && this.#queued >= OUTBOX) this.fail(new Error("too much waits on the Announce Stream"));
+		if (this.#ended) return Promise.reject(this.#ended.err);
+		this.#queued++;
 		if (msgs.some((msg) => msg.status === "start")) this.#announced = true;
 		const sent = this.#tail.then(async () => {
 			const writer = await this.#open();
 			for (const msg of msgs) await this.#progress(encodeAnnounceBroadcast(writer, msg, this.#version));
 		});
-		this.#tail = sent.catch((err: unknown) => this.#break({ kind: "failed", err }));
+		this.#tail = sent.then(
+			() => {
+				this.#queued--;
+			},
+			(err: unknown) => {
+				this.#queued--;
+				this.fail(err);
+			},
+		);
 		return sent;
 	}
 
@@ -103,7 +136,7 @@ export class AnnounceStream {
 	 * leaves. A stream that never opened stays unopened.
 	 */
 	finish(): Promise<void> {
-		this.#finished = true;
+		this.#ended ??= { err: new Error("the Announce Stream finished") };
 		const done = this.#tail.then(async () => {
 			// Read once the sends queued before finishing are written, which may have opened it.
 			const opened = this.#writer;

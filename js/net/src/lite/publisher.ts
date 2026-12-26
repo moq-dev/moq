@@ -1139,9 +1139,9 @@ export class Publisher {
 		const answering = this.#answer.request(more, remove, add);
 		if (!started) return;
 		this.#answering = this.#withdrawal.track(answering);
-		// The session is ending under it, or its Announce Stream broke, which closes it: its close
-		// says why.
-		this.#answering.catch((err: unknown) => console.debug("announce stream failed:", err));
+		// The peer would wait on answers that never come, so the session fails with it, unless the
+		// session is already ending or its Announce Stream broke first.
+		this.#answering.catch((err: unknown) => AnnounceStream.of(this.#quic, this.version).fail(err));
 	}
 
 	#announce(): void {

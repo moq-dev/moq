@@ -21,7 +21,3 @@ Verification:
 - Run `quest gate just js check` and `quest gate just js test`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Guard AnnounceStream open stall, bound outbox, and drain open.ts on close](/quest/0.22.0/js-net-announce-stream-and-open-teardown.md) - also edits `js/net/src/lite/publisher.ts` (alongside [moq-dev/moq#13741](https://github.com/moq-dev/moq/pull/13741))
