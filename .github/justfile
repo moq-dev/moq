@@ -8,14 +8,16 @@ cache:
 cache-runtime:
     bash sh/gh/cache-runtime.sh
 
-# Smoke needs only the x86_64 upload, even while ARM is still running.
+# Smoke needs only the x86_64 upload, even while ARM is still running. Accept
+# every trusted repository trigger so a successful upload remains usable while
+# the workflow moves between push, scheduled, and manual runs.
 cache-rev:
     #!/usr/bin/env bash
     set -euo pipefail
     api=repos/moq-dev/moq/actions
     for ((page=1; ; page++)); do
         runs=$(gh api "$api/workflows/cache.yml/runs?branch=main&per_page=100&page=$page" \
-            --jq '.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch") | [.id, .head_sha] | @tsv')
+            --jq '.workflow_runs[] | select((.event == "push" or .event == "schedule" or .event == "workflow_dispatch") and .head_repository.full_name == "moq-dev/moq") | [.id, .head_sha] | @tsv')
         [[ -n "$runs" ]] || break
         while IFS=$'\t' read -r run rev; do
             published=$(gh api "$api/runs/$run/jobs" \
