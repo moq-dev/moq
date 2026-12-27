@@ -146,13 +146,11 @@ impl Machine for Window {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive history replay")]
 fn checkpoints() {
-	let search = || klaw::checker(Window::default());
-	search().check().unwrap();
-	assert!(search().find(|w| w.0 == [Push, Roll, Push]).unwrap().is_some());
-	assert!(
-		search()
-			.find(|w| w.0 == [Push, Lose, Push, Pop(2), Roll] && w.replay(Config::default()) == Ok(true))
-			.unwrap()
-			.is_some()
-	);
+	klaw::checker(Window::default())
+		.cover("push after a roll", |w| w.0 == [Push, Roll, Push])
+		.cover("lost records skipped", |w| {
+			w.0 == [Push, Lose, Push, Pop(2), Roll] && w.replay(Config::default()) == Ok(true)
+		})
+		.check()
+		.unwrap();
 }

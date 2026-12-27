@@ -128,13 +128,12 @@ impl Machine for History {
 #[test]
 fn migration_conserves_flight() {
 	use Event::*;
-	klaw::checker(History::default()).check().unwrap();
-	assert!(
-		klaw::checker(History::default())
-			.find(|s| s.0 == [Data, Migrate, Padding, RemoveFirst, Discard])
-			.unwrap()
-			.is_some()
-	);
+	klaw::checker(History::default())
+		.cover("discard with both paths in flight", |s| {
+			s.0 == [Data, Migrate, Padding, RemoveFirst, Discard]
+		})
+		.check()
+		.unwrap();
 }
 
 /// An ACK padded to the MTU counts against its original address until

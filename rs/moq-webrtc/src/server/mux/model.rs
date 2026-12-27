@@ -734,31 +734,33 @@ impl Machine for State {
 	}
 }
 
-#[test]
-fn routing() {
-	klaw::checker(State::new(Fault::None)).check().unwrap();
-}
-
 /// The rules cover the states that matter only if the search gets there.
 #[test]
-fn goals_are_reached() {
-	let initial = State::new(Fault::None);
+fn routing() {
 	let fresh = |by| Proven { by, age: 0 };
-	let goals: [&dyn Fn(&State) -> bool; 5] = [
+	klaw::checker(State::new(Fault::None))
 		// A peer proved its new session while its old one holds the address and a third has asked.
-		&|s| s.held == Held::Proved(fresh(0), Some(fresh(2))) && s.sessions[1].connected && !s.sessions[1].proved,
+		.cover("proved behind a holder", |s| {
+			s.held == Held::Proved(fresh(0), Some(fresh(2))) && s.sessions[1].connected && !s.sessions[1].proved
+		})
 		// The newer session took it.
-		&|s| s.held == Held::Proved(fresh(1), None) && s.sessions[0].open && s.sessions[0].connected,
+		.cover("taken by the newer session", |s| {
+			s.held == Held::Proved(fresh(1), None) && s.sessions[0].open && s.sessions[0].connected
+		})
 		// A session without proof holds it beside one that proves itself next.
-		&|s| s.held == Held::Signed(1) && s.sessions[0].open && s.sessions[0].sent,
+		.cover("held without proof", |s| {
+			s.held == Held::Signed(1) && s.sessions[0].open && s.sessions[0].sent
+		})
 		// An older session waits for its ICE to take it from one that stopped answering.
-		&|s| s.held == Held::Proved(Proven { by: 1, age: 1 }, Some(fresh(0))) && s.sessions[1].connected,
+		.cover("next behind a silent holder", |s| {
+			s.held == Held::Proved(Proven { by: 1, age: 1 }, Some(fresh(0))) && s.sessions[1].connected
+		})
 		// And its proof grows old meanwhile, but does not lose its lead.
-		&|s| s.held == Held::Proved(Proven { by: 1, age: 2 }, Some(Proven { by: 0, age: 1 })),
-	];
-	for goal in goals {
-		assert!(klaw::checker(initial.clone()).find(goal).unwrap().is_some());
-	}
+		.cover("next with an aging proof", |s| {
+			s.held == Held::Proved(Proven { by: 1, age: 2 }, Some(Proven { by: 0, age: 1 }))
+		})
+		.check()
+		.unwrap();
 }
 
 #[test]

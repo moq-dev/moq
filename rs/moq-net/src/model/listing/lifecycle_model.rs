@@ -170,8 +170,10 @@ impl Fair for Listing {
 
 #[test]
 fn churn_cannot_starve_a_synced_mark() {
-	let search = || klaw::checker(Listing::default());
-	search()
+	klaw::checker(Listing::default())
+		.cover("sync lost behind a full queue", |m| {
+			matches!(m.state.mark, Mark::Lost(Some(_))) && m.state.pending.len() == 2
+		})
 		.live(&[
 			Property::leads_to(
 				"Sync",
@@ -185,10 +187,4 @@ fn churn_cannot_starve_a_synced_mark() {
 			),
 		])
 		.unwrap();
-	assert!(
-		search()
-			.find(|m| matches!(m.state.mark, Mark::Lost(Some(_))) && m.state.pending.len() == 2)
-			.unwrap()
-			.is_some()
-	);
 }

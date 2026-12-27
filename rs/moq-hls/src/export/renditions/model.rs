@@ -194,18 +194,18 @@ impl Machine for Model {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive rendition search")]
 fn discontinuities_never_go_back() {
-	let stats = klaw::checker(Model::new()).check().unwrap().stats;
-	assert!(stats.distinct > 1_000, "{stats:?}");
-	// A predecessor a cursor holds stamps after its replacement did, and a replacement stamps
-	// after a restart.
-	let found = klaw::checker(Model::new())
-		.find(|m| {
+	let stats = klaw::checker(Model::new())
+		// A predecessor a cursor holds stamps after its replacement did, and a replacement
+		// stamps after a restart.
+		.cover("stamps past a replacement and a restart", |m| {
 			m.identities.len() >= 2
 				&& m.identities[0].held
 				&& !m.identities[0].listed
 				&& m.restarts > 0
 				&& m.stamps >= 3
 		})
-		.unwrap();
-	assert!(found.is_some());
+		.check()
+		.unwrap()
+		.stats;
+	assert!(stats.distinct > 1_000, "{stats:?}");
 }

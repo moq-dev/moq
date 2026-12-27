@@ -227,8 +227,27 @@ fn lease_changes_propagate() {
 	);
 	kio::clock::Manual::new().install(runtime.handle());
 	RUNTIME.set(Rc::downgrade(&runtime));
-	let check = || klaw::checker(Watch::default());
-	check()
+	let mut checker = klaw::checker(Watch::default());
+	for (name, events, seen) in [
+		("narrowed", &[Poll, Narrow, Poll][..], Seen::Narrower),
+		(
+			"expired after a revocation",
+			&[Poll, Revoke, Poll, Expire, Poll],
+			Seen::Revoked,
+		),
+		(
+			"narrowed after an expiry",
+			&[Poll, Expire, Poll, Narrow, Poll],
+			Seen::Expired,
+		),
+		("revoked past a narrowing", &[Narrow, Revoke, Poll], Seen::Revoked),
+		("expired once narrowed", &[Narrow, Poll, Expire, Poll], Seen::Expired),
+		("expired past a narrowing", &[Expire, Narrow, Poll], Seen::Expired),
+		("expired past a renewal", &[Poll, Expire, Renew, Poll], Seen::Expired),
+	] {
+		checker = checker.cover(name, move |s| s.history == events && s.seen == seen);
+	}
+	checker
 		.live(&[
 			Property::<Watch>::leads_to(
 				"refresh reaches watcher",
@@ -239,21 +258,4 @@ fn lease_changes_propagate() {
 			Property::<Watch>::leads_to("expiry reaches watcher", |s| s.saw(Expire), Watch::ended),
 		])
 		.unwrap();
-	for (events, seen) in [
-		(&[Poll, Narrow, Poll][..], Seen::Narrower),
-		(&[Poll, Revoke, Poll, Expire, Poll][..], Seen::Revoked),
-		(&[Poll, Expire, Poll, Narrow, Poll][..], Seen::Expired),
-		(&[Narrow, Revoke, Poll][..], Seen::Revoked),
-		(&[Narrow, Poll, Expire, Poll][..], Seen::Expired),
-		(&[Expire, Narrow, Poll][..], Seen::Expired),
-		(&[Poll, Expire, Renew, Poll][..], Seen::Expired),
-	] {
-		assert!(
-			check()
-				.find(|s| s.history == events && s.seen == seen)
-				.unwrap()
-				.is_some(),
-			"{events:?}"
-		);
-	}
 }

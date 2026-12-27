@@ -110,11 +110,10 @@ fn wraps_without_reviving_retired_ids() {
 		ring: CidQueue::new(cid(0)),
 		known: BTreeSet::from([0]),
 	};
-	klaw::checker(init.clone()).check().unwrap();
-	assert!(
-		klaw::checker(init)
-			.find(|s| s.ring.active_seq() > CidQueue::LEN as u64 && s.known.len() == CidQueue::LEN)
-			.unwrap()
-			.is_some()
-	);
+	klaw::checker(init)
+		.cover("full after wrapping", |s| {
+			s.ring.active_seq() > CidQueue::LEN as u64 && s.known.len() == CidQueue::LEN
+		})
+		.check()
+		.unwrap();
 }

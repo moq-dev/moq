@@ -266,17 +266,12 @@ fn turnover() {
 			unflushed: false,
 		};
 		assert!(!init.check().unwrap());
-		klaw::checker(init.clone())
-			.find(|s| s.unflushed)
-			.unwrap()
-			.expect("pending work");
-		for prefix in [witness, &[old[0], old[1], CloseOld, Connect, Offer, Snapshot, Flush]] {
-			klaw::checker(init.clone())
-				.find(|s| s.trace == prefix)
-				.unwrap()
-				.expect("turnover witness");
-		}
 		klaw::checker(init)
+			.cover("pending work", |s| s.unflushed)
+			.cover("overlapping turnover", |s| s.trace == witness)
+			.cover("turnover after the old session closed", |s| {
+				s.trace == [old[0], old[1], CloseOld, Connect, Offer, Snapshot, Flush]
+			})
 			.live(&[Property::settles("Flushed", |s: &Turnover| !s.unflushed)])
 			.unwrap();
 	}

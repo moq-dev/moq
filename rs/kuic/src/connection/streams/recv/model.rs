@@ -114,10 +114,9 @@ impl Machine for History {
 
 #[test]
 fn immutable_final_size() {
-	klaw::checker(History::default()).check().unwrap();
-	assert!(
-		klaw::checker(History::default())
-			.find(|s| matches!(
+	klaw::checker(History::default())
+		.cover("resets shrink the reliable prefix of a finished stream", |s| {
+			matches!(
 				s.0.as_slice(),
 				[
 					Frame::Data {
@@ -128,10 +127,10 @@ fn immutable_final_size() {
 					Frame::Reset { end: 3, reliable: 2 },
 					Frame::Reset { end: 3, reliable: 1 }
 				]
-			))
-			.unwrap()
-			.is_some()
-	);
+			)
+		})
+		.check()
+		.unwrap();
 }
 
 // Only receive credit is relevant to the in-order lease model. Rebuild its contiguous

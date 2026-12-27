@@ -418,64 +418,53 @@ impl<const S: usize, const G: usize> Fair for World<S, G> {
 	}
 }
 
-fn check<const S: usize, const G: usize>(config: Config, tlc: usize) {
+fn search<const S: usize, const G: usize>(config: Config) -> klaw::Checker<'static, World<S, G>> {
+	klaw::checker(World::new(config))
+}
+
+/// The goals of `search` keep a missing environment event from making a rule pass just by
+/// removing its premise.
+fn check<const S: usize, const G: usize>(search: klaw::Checker<'_, World<S, G>>, tlc: usize) {
 	// live performs the exhaustive safety BFS and checks fair cycles on the same graph.
-	let stats = klaw::checker(World::<S, G>::new(config))
+	let stats = search
 		.live(&[Property::settles("Quiet", |w: &World<S, G>| !w.enabled())])
 		.unwrap()
 		.stats;
-	assert_eq!(stats.distinct, tlc, "{config:?} {stats:?}");
+	assert_eq!(stats.distinct, tlc, "{stats:?}");
 }
 
 #[test]
 fn send_credit() {
-	check::<2, 3>(Config::Base, 88_290);
+	check(
+		search::<2, 3>(Config::Base)
+			.cover("waits", |w| !w.state.line.waiting.is_empty())
+			.cover("gives way", |w| w.gave),
+		88_290,
+	);
 }
 
 #[test]
 fn send_credit_live() {
-	check::<2, 3>(Config::Live, 44_924);
+	check(
+		search::<2, 3>(Config::Live).cover_quiet("blocked", |w| w.subs.iter().any(|s| s.opening().is_some())),
+		44_924,
+	);
 }
 
 #[test]
 fn send_credit_priority() {
-	check::<2, 3>(Config::Priority, 101_912);
+	check(
+		search::<2, 3>(Config::Priority).cover("preempts", |w| w.subs.iter().any(|s| s.groups.contains(&Group::Reset))),
+		101_912,
+	);
 }
 
 #[test]
 fn send_credit_streams() {
-	check::<2, 3>(Config::Streams, 330_928);
+	check(search::<2, 3>(Config::Streams), 330_928);
 }
 
 #[test]
 fn send_credit_mixed() {
-	check::<1, 4>(Config::Mixed, 5_881);
-}
-
-/// Reach the four counterexamples to the model's Never* witnesses, so a missing
-/// environment event cannot make a rule pass just by removing its premise.
-#[test]
-fn witnesses() {
-	type Credit = World<2, 3>;
-	let search = |config| klaw::checker(Credit::new(config));
-	let reaches = |config, goal: fn(&Credit) -> bool| search(config).find(goal).unwrap().is_some();
-	assert!(
-		reaches(Config::Priority, |w| w
-			.subs
-			.iter()
-			.any(|s| s.groups.contains(&Group::Reset))),
-		"NeverPreempts"
-	);
-	assert!(
-		reaches(Config::Base, |w| !w.state.line.waiting.is_empty()),
-		"NeverWaits"
-	);
-	assert!(reaches(Config::Base, |w| w.gave), "NeverGivesWay");
-	assert!(
-		search(Config::Live)
-			.find_quiet(|w| w.subs.iter().any(|s| s.opening().is_some()))
-			.unwrap()
-			.is_some(),
-		"NeverBlocked"
-	);
+	check(search::<1, 4>(Config::Mixed), 5_881);
 }

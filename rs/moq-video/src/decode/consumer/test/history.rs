@@ -154,12 +154,12 @@ fn lifecycle() {
 		start,
 		runtime: &runtime,
 	};
-	for start in [Start::Oldest, Start::Latest] {
-		klaw::history(video(start)).up_to(3).check().unwrap();
-	}
 	klaw::history(video(Start::Oldest))
-		.up_to(2)
-		.find(|_, items| items.ends_with(&[Item::End(200), Item::Frame(300)]))
-		.unwrap()
-		.expect("a frame after an end");
+		.up_to(3)
+		.cover("a frame after an end", |_, items| {
+			items.ends_with(&[Item::End(200), Item::Frame(300)])
+		})
+		.check()
+		.unwrap();
+	klaw::history(video(Start::Latest)).up_to(3).check().unwrap();
 }

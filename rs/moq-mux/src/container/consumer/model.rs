@@ -342,49 +342,30 @@ impl klaw::History for Case {
 #[test]
 fn ordered_consumer() {
 	use Case::*;
-	let warm = Backlog { min: 0, warmup: 50 };
 	// The longest stream interleaving has three group starts, a packet,
 	// a trailing marker, a read, a group close and a track outcome.
-	const DEPTH: usize = 8;
-	for case in [
-		Order,
-		Hole,
-		Expiry,
-		Backlog { min: 0, warmup: 0 },
-		warm,
-		Backlog { min: 60, warmup: 50 },
-	] {
-		klaw::history(case).up_to(DEPTH).check().unwrap();
-	}
+	let search = |case| klaw::history(case).up_to(8);
 	const I: Item = Picture(0, 0, b'I');
 	const N: Item = Picture(100, 100, b'N');
-	klaw::history(Order)
-		.up_to(DEPTH)
-		.find(|_, t| t.ops.starts_with(&[Next, Open]) && t.items == [I, N])
-		.unwrap()
-		.expect("the next group first");
-	klaw::history(Order)
-		.up_to(DEPTH)
-		.find(|_, t| {
-			t.ops.contains(&Cut)
-				&& t.ops.contains(&ReadPair)
-				&& t.items == [I, Picture(0, 30, b'P'), Picture(0, 10, b'B'), Gap, N]
-		})
-		.unwrap()
-		.expect("a cut after a pair");
-	klaw::history(Order)
-		.up_to(DEPTH)
-		.find(|_, t| t.items == [I, N, End(200, 200), Eof])
-		.unwrap()
-		.expect("a clean end");
-	klaw::history(warm)
-		.up_to(DEPTH)
-		.find(|_, t| t.items == [N, Picture(200, 200, b'T')])
-		.unwrap()
-		.expect("a warm start at the next group");
-	klaw::history(Expiry)
-		.up_to(DEPTH)
-		.find(|_, t| t.items == [I, Gap, N, Picture(100, 130, b'A')])
-		.unwrap()
-		.expect("an expired gap");
+	for search in [
+		search(Order)
+			.cover("the next group first", |_, t| {
+				t.ops.starts_with(&[Next, Open]) && t.items == [I, N]
+			})
+			.cover("a cut after a pair", |_, t| {
+				t.ops.contains(&Cut)
+					&& t.ops.contains(&ReadPair)
+					&& t.items == [I, Picture(0, 30, b'P'), Picture(0, 10, b'B'), Gap, N]
+			})
+			.cover("a clean end", |_, t| t.items == [I, N, End(200, 200), Eof]),
+		search(Hole),
+		search(Expiry).cover("an expired gap", |_, t| t.items == [I, Gap, N, Picture(100, 130, b'A')]),
+		search(Backlog { min: 0, warmup: 0 }),
+		search(Backlog { min: 0, warmup: 50 }).cover("a warm start at the next group", |_, t| {
+			t.items == [N, Picture(200, 200, b'T')]
+		}),
+		search(Backlog { min: 60, warmup: 50 }),
+	] {
+		search.check().unwrap();
+	}
 }

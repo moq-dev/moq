@@ -135,12 +135,11 @@ impl Machine for Race {
 
 #[test]
 fn remote_floor_drain_and_limits() {
-	let init = Race::default();
-	for prefix in [&[Dead, Drain, Reopen][..], &[Drain, Longest, TooLong, Short]] {
-		klaw::checker(init.clone())
-			.find(|s| s.0 == prefix)
-			.unwrap()
-			.expect("boundary reached");
-	}
-	klaw::checker(init).check().unwrap();
+	klaw::checker(Race::default())
+		.cover("drain before a reopen", |s| s.0 == [Dead, Drain, Reopen])
+		.cover("drain before the hop limit", |s| {
+			s.0 == [Drain, Longest, TooLong, Short]
+		})
+		.check()
+		.unwrap();
 }

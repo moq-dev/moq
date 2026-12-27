@@ -281,22 +281,19 @@ impl History for Session {
 	}
 }
 
-/// Every history of three events leaves the reader with every start it is owed.
+/// Every history of three events leaves the reader with every start it is owed, including where
+/// a live join moves past the only written group after it was aborted.
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of sessions")]
 fn the_reader_gets_every_start() {
-	let stats = klaw::history(Session).up_to(3).check().unwrap().stats;
-	assert!(stats.distinct > 500, "{stats:?}");
-}
-
-/// A live join may move past the only written group after it was aborted.
-#[test]
-#[cfg_attr(miri, ignore = "replays sessions")]
-fn narrowing_after_abort_is_reachable() {
-	let witness = klaw::history(Session)
+	let report = klaw::history(Session)
 		.up_to(3)
-		.find(|_, observation| observation.narrowed_after_abort)
-		.unwrap()
+		.cover("narrowing after an abort", |_, observation| {
+			observation.narrowed_after_abort
+		})
+		.check()
 		.unwrap();
+	assert!(report.stats.distinct > 500, "{:?}", report.stats);
+	let witness = report.witness("narrowing after an abort").unwrap();
 	assert_eq!(witness, [Op::Open, Op::Abort, Op::Update(Ranges::Narrow)]);
 }

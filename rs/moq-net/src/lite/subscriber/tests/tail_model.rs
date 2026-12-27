@@ -238,15 +238,14 @@ impl Machine for TailRun {
 #[cfg_attr(miri, ignore = "replays subscription histories")]
 fn skips_and_teardown_release_their_writers() {
 	use Event::*;
-	let search = || klaw::checker(TailRun::default());
-	search().check().unwrap();
-	for trace in [
-		&[Header, Slice, Skip][..],
-		&[Skip, Header],
-		&[Header, Extend, Unsubscribe, Whole],
-		&[Header, Fin, Skip],
-		&[Header, Abort],
-	] {
-		assert!(search().find(|m| m.events == trace).unwrap().is_some(), "{trace:?}");
-	}
+	klaw::checker(TailRun::default())
+		.cover("skip during a frame", |m| m.events == [Header, Slice, Skip])
+		.cover("skip before the header", |m| m.events == [Skip, Header])
+		.cover("frame after an unsubscribe", |m| {
+			m.events == [Header, Extend, Unsubscribe, Whole]
+		})
+		.cover("skip after the end", |m| m.events == [Header, Fin, Skip])
+		.cover("abort mid-group", |m| m.events == [Header, Abort])
+		.check()
+		.unwrap();
 }

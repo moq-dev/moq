@@ -118,8 +118,6 @@ struct Window {
 	next: u64,
 	reader: Option<Reader>,
 	cut: Option<Frozen>,
-	/// Whether the readers' witnesses tell states apart.
-	witness: bool,
 	/// Whether a pause may grow it past [`MAX_SEGMENTS`] rows.
 	pause: bool,
 	/// Witness: the cut window refused a row.
@@ -179,7 +177,7 @@ fn reader(state: &State) -> Reader {
 }
 
 impl Window {
-	fn new(duration: Duration, pause: bool, witness: bool) -> Self {
+	fn new(duration: Duration, pause: bool) -> Self {
 		let live = Producer::new(0);
 		let state = live.state.read().clone();
 		Self {
@@ -192,7 +190,6 @@ impl Window {
 			base: 0,
 			next: 0,
 			cut: None,
-			witness,
 			pause,
 			refused: false,
 		}
@@ -364,7 +361,7 @@ impl Window {
 			match reader {
 				None => key.push(u64::MAX),
 				// A finished cursor reads no further.
-				Some(reader) if reader.done && !self.witness => key.push(u64::MAX - 1),
+				Some(reader) if reader.done => key.push(u64::MAX - 1),
 				Some(reader) => key.extend([
 					epoch(reader.epoch),
 					epoch(reader.cursor.resets),
@@ -377,16 +374,7 @@ impl Window {
 					at(reader.expected),
 					reader.emitted.map_or(u64::MAX, segment),
 					reader.read as u64,
-					reader.done as u64,
 				]),
-			}
-			if let Some(reader) = reader
-				&& self.witness
-			{
-				key.extend([reader.retained as u64, reader.skipped as u64, reader.lagged as u64]);
-			}
-			if self.witness {
-				key.push(self.refused as u64);
 			}
 		}
 		let mut run: Option<(u64, u64, u64)> = None;
@@ -512,9 +500,9 @@ struct Model {
 }
 
 impl Model {
-	fn new(duration: Duration, pause: bool, witness: bool) -> Self {
+	fn new(duration: Duration, pause: bool) -> Self {
 		Self {
-			window: Window::new(duration, pause, witness),
+			window: Window::new(duration, pause),
 			growth_limit: if pause { 3 } else { GROWTH },
 			growth: 0,
 			broken: None,
@@ -587,54 +575,54 @@ impl Machine for Model {
 
 /// Each window: one evicting by duration, one evicting only past [`MAX_SEGMENTS`] rows after a
 /// pause, and one listing a single row, since its media expires, while a recording keeps more.
-fn models(witness: bool) -> [Model; 3] {
-	let mut expiring = Model::new(Duration::from_secs(4), false, witness);
+fn models() -> [Model; 3] {
+	let mut expiring = Model::new(Duration::from_secs(4), false);
 	expiring.window.expiry = Some(Expiry {
 		max_age: LENGTH,
 		segment: LENGTH,
 	});
 	[
-		Model::new(Duration::from_secs(4), false, witness),
-		Model::new(Duration::from_secs(3_600), true, witness),
+		Model::new(Duration::from_secs(4), false),
+		Model::new(Duration::from_secs(3_600), true),
 		expiring,
 	]
 }
 
+/// The rules hold, and the search reaches each case they are about.
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive window search")]
 fn windows_and_cursors() {
-	for model in models(false) {
-		let stats = klaw::checker(model).check().unwrap().stats;
+	/// The key leaves witnesses out, so ask each step that may set one, not just the states kept.
+	fn reads(goal: fn(&Reader, &Window) -> bool) -> impl Fn(&Model, &Op, &Model) -> bool {
+		move |_, _, m| m.window.reader.as_ref().is_some_and(|r| goal(r, &m.window))
+	}
+	let [short, paused, expiring] = models().map(klaw::checker);
+	let short = short
+		.cover_step("a cursor reads media that left the playlist", reads(|r, _| r.retained))
+		.cover_step(
+			"a cursor is refused lost media",
+			reads(|r, w| r.lagged && w.state.resets == 0),
+		)
+		.cover_step("a late cursor skips an unserved listed row", reads(|r, _| r.skipped))
+		.cover_step("a cut window refuses later rows", |_, _, m| m.window.refused);
+	let paused = paused
+		.cover_step(
+			"a pause jumps a cursor past expired gaps",
+			reads(|r, _| r.emitted.is_some_and(|e| e > MAX_SEGMENTS as u64)),
+		)
+		.cover("the window lists past the grid's jump", |m| {
+			let state = &m.window.state;
+			let first = state.produced - state.rows.len() as u64;
+			state.rows.front().is_some_and(|row| row.segment > first)
+		});
+	let expiring = expiring.cover_step(
+		"a late cursor reads media that left the playlist",
+		reads(|r, w| r.retained && r.opened == w.state.produced),
+	);
+	for checker in [short, paused, expiring] {
+		let stats = checker.check().unwrap().stats;
 		assert!(stats.distinct > 1_000, "{stats:?}");
 	}
-}
-
-/// The search reaches each case its rules are about.
-#[test]
-#[cfg_attr(miri, ignore = "exhaustive window search")]
-fn the_search_reaches_each_case() {
-	let found = |name: &str, model: usize, f: fn(&Reader, &Window) -> bool| {
-		let found = klaw::checker(models(true)[model].clone())
-			.find(move |m| m.window.reader.as_ref().is_some_and(|r| f(r, &m.window)))
-			.unwrap();
-		assert!(found.is_some(), "{name}");
-	};
-	found("a cursor reads media that left the playlist", 0, |r, _| r.retained);
-	found("a cursor is refused lost media", 0, |r, w| {
-		r.lagged && w.state.resets == 0
-	});
-	found("a late cursor skips an unserved listed row", 0, |r, _| r.skipped);
-	found("a late cursor reads media that left the playlist", 2, |r, w| {
-		r.retained && r.opened == w.state.produced
-	});
-	found("a pause jumps a cursor past expired gaps", 1, |r, _| {
-		r.emitted.is_some_and(|e| e > MAX_SEGMENTS as u64)
-	});
-	found("a cut window refuses later rows", 0, |_, w| w.refused);
-	found("the window lists past the grid's jump", 1, |_, w| {
-		let first = w.state.produced - w.state.rows.len() as u64;
-		w.state.rows.front().is_some_and(|row| row.segment > first)
-	});
 }
 
 /// What moves a window's removed rows through their grace.
@@ -952,31 +940,24 @@ fn graced() -> [Graced; 2] {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive window search")]
 fn removed_rows_keep_their_grace() {
-	for model in graced() {
-		let stats = klaw::checker(model).check().unwrap().stats;
+	let [plain, expiring] = graced().map(klaw::checker);
+	let plain = plain
+		// Alone in leaving, a row one long was last listed by a playlist at most two long.
+		.cover("a shorter playlist listed a removed row last", |m| {
+			let mut left = m.known.iter().filter(|known| known.left == Some(m.now));
+			left.next()
+				.is_some_and(|known| known.lasts == 1 && known.listed > LENGTH * 2)
+				&& left.next().is_none()
+		})
+		.cover("a pause removes several rows at once", |m| {
+			m.known.iter().filter(|known| known.left == Some(m.now)).count() > 1
+				&& m.state.rows.iter().all(|row| row.stop)
+		})
+		.cover("a replacement removes rows", |m| m.closed && !m.known.is_empty());
+	for checker in [plain, expiring] {
+		let stats = checker.check().unwrap().stats;
 		assert!(stats.distinct > 1_000, "{stats:?}");
 	}
-}
-
-/// The search reaches rows whose longest playlist was not their last, and rows a pause removed.
-#[test]
-#[cfg_attr(miri, ignore = "exhaustive window search")]
-fn the_grace_search_reaches_each_case() {
-	let found = |name: &str, f: fn(&Graced) -> bool| {
-		let [model, _] = graced();
-		assert!(klaw::checker(model).find(f).unwrap().is_some(), "{name}");
-	};
-	// Alone in leaving, a row one long was last listed by a playlist at most two long.
-	found("a shorter playlist listed a removed row last", |m| {
-		let mut left = m.known.iter().filter(|known| known.left == Some(m.now));
-		left.next()
-			.is_some_and(|known| known.lasts == 1 && known.listed > LENGTH * 2)
-			&& left.next().is_none()
-	});
-	found("a pause removes several rows at once", |m| {
-		m.known.iter().filter(|known| known.left == Some(m.now)).count() > 1 && m.state.rows.iter().all(|row| row.stop)
-	});
-	found("a replacement removes rows", |m| m.closed && !m.known.is_empty());
 }
 
 /// One reader may read before or after the grid places more groups. The catalog can

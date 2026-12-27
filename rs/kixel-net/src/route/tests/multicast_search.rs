@@ -574,12 +574,12 @@ const ONE: Bounds = Bounds {
 
 fn run(mesh: Mesh, bounds: &Bounds) {
 	let search = Search::new(&mesh, bounds);
-	verify(search.start(mesh));
+	verify(klaw::checker(search.start(mesh)));
 }
 
-fn verify(init: World<'_>) {
+fn verify<'a>(checker: klaw::Checker<'a, World<'a>>) -> klaw::Report<'a, World<'a>> {
 	// No fairness on churn: it can stop at any prefix, even before the first change.
-	let report = klaw::checker(init)
+	let report = checker
 		// Keeping each world to match it exactly takes four times the memory, and half as much
 		// CPU again.
 		.fingerprint()
@@ -589,6 +589,7 @@ fn verify(init: World<'_>) {
 		])
 		.unwrap();
 	eprintln!("{:?}", report.stats);
+	report
 }
 
 /// The triangle from its publisher's first claim, in the merge gate.
@@ -648,18 +649,14 @@ fn two_cuts_form_a_transient_loop() {
 		..ONE
 	};
 	let search = Search::new(&mesh, &bounds);
-	let init = search.start(mesh);
-	let trace = klaw::checker(init.clone())
-		.find(|s| s.loops())
-		.unwrap()
-		.expect("transient loop");
+	// QuietLoop and Settles together require this cycle to clear.
+	let report = verify(klaw::checker(search.start(mesh)).cover("transient loop", World::loops));
+	let trace = report.witness("transient loop").unwrap();
 	assert_eq!(trace.events, [Step::Close(0, 1), Step::Close(0, 2)]);
 	let looped = trace.replay().finish();
 	for node in [1, 2] {
 		assert_eq!(looped.sim.chase(node, 100, &p("x")), Some((vec![3 - node], false)));
 	}
-	// QuietLoop and Settles together require this cycle to clear.
-	verify(init);
 }
 
 /// A smaller mesh can exhaust two changes per path in the ordinary gate.
@@ -684,23 +681,20 @@ fn claim_lifetimes_and_progress_witnesses() {
 	let search = Search::new(&mesh, &bounds);
 	let init = search.start(mesh);
 	assert!(!init.settled() && !init.delivered());
-	let reached = |goal: fn(&World) -> bool| {
-		klaw::checker(init.clone())
-			.find(goal)
-			.unwrap()
-			.expect("reachable")
-			.replay()
-			.finish()
-	};
-	let ready = reached(|s| s.settled() && s.delivered() && s.changes == 0 && s.flaps == 0);
+	let report = verify(
+		klaw::checker(init)
+			.cover("delivered", |s| {
+				s.settled() && s.delivered() && s.changes == 0 && s.flaps == 0
+			})
+			.cover("debounced", |s| s.sim.timers().contains(&1))
+			.cover("republished", |s| {
+				s.ended.contains(&(1, p("x"), 100, 0))
+					&& s.settled() && s.delivered()
+					&& s.sim.router(1).unwrap().shown().contains_key(&(101, p("x")))
+			}),
+	);
+	let reached = |goal| report.witness(goal).unwrap().replay().finish();
+	let ready = reached("delivered");
 	assert!(ready.burst > 0 && !ready.sim.router(1).unwrap().copies().is_empty());
-	let waiting = reached(|s| s.sim.timers().contains(&1));
-	assert!(waiting.flaps > 0);
-	reached(|s| {
-		s.ended.contains(&(1, p("x"), 100, 0))
-			&& s.settled()
-			&& s.delivered()
-			&& s.sim.router(1).unwrap().shown().contains_key(&(101, p("x")))
-	});
-	verify(init);
+	assert!(reached("debounced").flaps > 0);
 }

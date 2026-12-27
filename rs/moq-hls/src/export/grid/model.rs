@@ -486,53 +486,48 @@ impl Machine for Stream {
 
 const CONTENTS: [Content; 3] = [Content::Key, Content::Frame, Content::Early];
 
+/// The rules hold on every stream, and the search reaches the cases each is about.
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive stream search")]
 fn edges_agree_on_every_stream() {
-	let stats = klaw::checker(Stream::default()).check().unwrap().stats;
-	assert!(stats.distinct > 1_000, "{stats:?}");
-}
-
-/// The search reaches the cases each rule is about.
-#[test]
-#[cfg_attr(miri, ignore = "exhaustive stream search")]
-fn the_search_reaches_each_case() {
-	let find = |name: &str, f: fn(&Stream) -> bool| {
-		let found = klaw::checker(Stream::default()).find(f).unwrap();
-		assert!(found.is_some(), "{name}");
-	};
-	// A segment completed by its GROUP_END before the next group started.
-	find("early completion", |s| {
-		s.groups.len() >= 2 && s.edge(0, Profile::Early, LENGTH).len() > s.edge(0, Profile::Successor, LENGTH).len()
-	});
-	// Gaps after an overrun, and fewer of them than the slots it skipped.
-	find("gaps", |s| {
-		s.edge(0, Profile::Successor, LENGTH)
-			.iter()
-			.any(|l| matches!(l.slot, Slot::Gap { .. }))
-	});
-	// A late joiner whose first segment isn't whole, beside one that is.
-	find("partial join", |s| {
-		s.groups.len() >= 2
-			&& s.edge(1, Profile::Successor, LENGTH)
-				.iter()
-				.any(|l| matches!(l.slot, Slot::Media { whole: false, .. }))
-			&& s.edge(0, Profile::Successor, LENGTH)
-				.iter()
-				.filter(|l| matches!(l.slot, Slot::Media { .. }))
-				.count() >= 2
-	});
-	// A rewind starting a new timeline.
-	find("rewind", |s| {
-		s.rewinds(s.groups.len().saturating_sub(1)) > 0 && s.tail.is_some()
-	});
-	// A final segment overrunning twice the length, listed intact.
-	find("final overrun", |s| {
-		s.edge(0, Profile::Successor, LENGTH).iter().any(|l| match &l.slot {
-			Slot::Media { start, end, .. } => l.last && millis(*end) - millis(*start) > 2 * LENGTH,
-			_ => false,
+	let stats = klaw::checker(Stream::default())
+		// A segment completed by its GROUP_END before the next group started.
+		.cover("early completion", |s| {
+			s.groups.len() >= 2 && s.edge(0, Profile::Early, LENGTH).len() > s.edge(0, Profile::Successor, LENGTH).len()
 		})
-	});
+		// Gaps after an overrun, and fewer of them than the slots it skipped.
+		.cover("gaps", |s| {
+			s.edge(0, Profile::Successor, LENGTH)
+				.iter()
+				.any(|l| matches!(l.slot, Slot::Gap { .. }))
+		})
+		// A late joiner whose first segment isn't whole, beside one that is.
+		.cover("partial join", |s| {
+			s.groups.len() >= 2
+				&& s.edge(1, Profile::Successor, LENGTH)
+					.iter()
+					.any(|l| matches!(l.slot, Slot::Media { whole: false, .. }))
+				&& s.edge(0, Profile::Successor, LENGTH)
+					.iter()
+					.filter(|l| matches!(l.slot, Slot::Media { .. }))
+					.count() >= 2
+		})
+		// A rewind starting a new timeline.
+		.cover("rewind", |s| {
+			s.rewinds(s.groups.len().saturating_sub(1)) > 0 && s.tail.is_some()
+		})
+		// A final segment overrunning twice the length, listed intact.
+		.cover("final overrun", |s| {
+			s.edge(0, Profile::Successor, LENGTH).iter().any(|l| match &l.slot {
+				Slot::Media { start, end, .. } => l.last && millis(*end) - millis(*start) > 2 * LENGTH,
+				_ => false,
+			})
+		})
+		.cover("final GROUP_END heard first", diverges)
+		.check()
+		.unwrap()
+		.stats;
+	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
 /// Edges on different lengths disagree: the agreement check has teeth even where the grid is
@@ -566,16 +561,14 @@ fn edges_on_different_lengths_disagree() {
 /// An edge hearing the final group's GROUP_END before the track's end closes the final segment at
 /// its line, so it disagrees with one listing that segment intact
 /// (<https://github.com/moq-dev/moq/issues/12381>). The proof leaves that order out until the fix
-/// lands; this keeps the counterexample executable, and fails once it no longer reproduces.
+/// lands; [`edges_agree_on_every_stream`] requires a counterexample, and fails once none reproduces.
+fn diverges(s: &Stream) -> bool {
+	let heard = index(&s.edge(0, Profile::EarlyFinal, LENGTH));
+	s.tail.is_some() && agree(&heard, &index(&s.edge(0, Profile::Successor, LENGTH))).is_err()
+}
+
 #[test]
-#[cfg_attr(miri, ignore = "exhaustive stream search")]
 fn a_final_group_end_heard_first_diverges() {
-	fn diverges(s: &Stream) -> bool {
-		let heard = index(&s.edge(0, Profile::EarlyFinal, LENGTH));
-		s.tail.is_some() && agree(&heard, &index(&s.edge(0, Profile::Successor, LENGTH))).is_err()
-	}
-	let found = klaw::checker(Stream::default()).find(diverges).unwrap();
-	assert!(found.is_some());
 	// The issue's overrun: a last group at 0 whose content runs to 5.3 s.
 	let overrun = Stream {
 		groups: vec![Group {

@@ -127,21 +127,19 @@ fn every_remote_wake_reaches_a_poll() {
 		kick: false,
 		owed: false,
 	};
-	klaw::checker(initial)
+	let mut checker = klaw::checker(initial);
+	for (name, worker, wait, kick) in [
+		("woken before parking", Worker::Commit, Futex::Idle, false),
+		("kicked before waiting", Worker::Enter, Futex::Idle, true),
+		("woken asleep", Worker::Sleep, Futex::Complete, false),
+		("kicked asleep", Worker::Sleep, Futex::Queued, true),
+		("kicked entering an armed wait", Worker::Enter, Futex::Queued, true),
+	] {
+		checker = checker.cover(name, move |s| {
+			s.owed && (s.worker, s.wait, s.kick) == (worker, wait, kick)
+		});
+	}
+	checker
 		.live(&[Property::leads_to("Repoll", |s: &Park| s.owed, |s| !s.owed)])
 		.unwrap();
-	for (worker, wait, kick) in [
-		(Worker::Commit, Futex::Idle, false),
-		(Worker::Enter, Futex::Idle, true),
-		(Worker::Sleep, Futex::Complete, false),
-		(Worker::Sleep, Futex::Queued, true),
-		(Worker::Enter, Futex::Queued, true),
-	] {
-		assert!(
-			klaw::checker(initial)
-				.find(|s| s.owed && (s.worker, s.wait, s.kick) == (worker, wait, kick))
-				.unwrap()
-				.is_some()
-		);
-	}
 }

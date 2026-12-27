@@ -121,11 +121,10 @@ fn selective_ack_loss_and_reset() {
 		acked: 0,
 		lost: 0,
 	};
-	klaw::checker(init.clone()).check().unwrap();
-	assert!(
-		klaw::checker(init)
-			.find(|s| s.lost == 0b101 && s.acked == 0b010 && s.end == 3)
-			.unwrap()
-			.is_some()
-	);
+	klaw::checker(init)
+		.cover("lost around a selective ack", |s| {
+			s.lost == 0b101 && s.acked == 0b010 && s.end == 3
+		})
+		.check()
+		.unwrap();
 }

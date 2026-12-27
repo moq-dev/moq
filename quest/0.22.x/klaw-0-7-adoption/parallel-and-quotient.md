@@ -13,7 +13,7 @@ Non-goals: enabling `.threads(n)` / `.parallel()` on fast tests where threading 
 Reference the [klaw 0.7.0 changelog](https://github.com/kixel-ai/klaw/blob/v0.7.0/CHANGELOG.md) and [klaw 0.7.0 SKILL.md](https://github.com/kixel-ai/klaw/blob/v0.7.0/skills/klaw/SKILL.md).
 
 1. **Benchmark `.threads(n)` / `.parallel()` on the heaviest model and history suites**:
-   - Measure wall-clock runtimes of workspace `.live()`, `.properties()`, and `klaw::history()` tests after [cover-single-pass](/quest/0.22.x/klaw-0-7-adoption/cover-single-pass.md) and [properties-fairness-and-tasks](/quest/0.22.x/klaw-0-7-adoption/properties-fairness-and-tasks.md), including:
+   - Measure wall-clock runtimes of workspace `.live()`, `.properties()`, and `klaw::history()` tests after [properties-fairness-and-tasks](/quest/0.22.x/klaw-0-7-adoption/properties-fairness-and-tasks.md), including:
      - `rs/kixel-net/src/route/relay/tests/copies.rs`
      - `rs/kixel-net/src/route/tests/multicast_search.rs`
      - `rs/kuic/src/connection/streams/lease/model.rs`
@@ -30,7 +30,6 @@ Reference the [klaw 0.7.0 changelog](https://github.com/kixel-ai/klaw/blob/v0.7.
 
 ## Required
 
-- [Collapse duplicate .find() model searches into single-pass .cover()](/quest/0.22.x/klaw-0-7-adoption/cover-single-pass.md)
 - [Adopt fair-free Checker::properties(), overlapping Fair::fairness, and klaw::tasks::Tasks](/quest/0.22.x/klaw-0-7-adoption/properties-fairness-and-tasks.md)
 
 ## Closes
