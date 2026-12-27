@@ -5,7 +5,7 @@
 //! inputs in `moq_uring::udp::fuzz` rather than whatever was generated last. The
 //! target exists only on 64-bit Linux, so elsewhere this writes nothing.
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(uring, target_pointer_width = "64"))]
 fn main() {
 	let root = std::env::args().nth(1).expect("usage: fuzz-seeds <dir>");
 	let root = std::path::Path::new(&root);
@@ -24,7 +24,7 @@ fn main() {
 	println!("wrote {} seeds to {}", seeds.len(), root.display());
 }
 
-#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+#[cfg(not(all(uring, target_pointer_width = "64")))]
 fn main() {
 	eprintln!("the fuzz targets run only on 64-bit Linux");
 }

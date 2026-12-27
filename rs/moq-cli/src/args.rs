@@ -579,7 +579,9 @@ pub struct MoqSide {
 	#[usage(flatten, help_heading = "Tuning")]
 	pub quic: moq_tokio::quic::Config,
 
-	/// Drain accepted sessions for up to this long after SIGINT or SIGTERM; defaults to 10s.
+	/// Drain accepted sessions for up to this long after SIGINT or SIGTERM on Unix, or Ctrl-C,
+	/// Ctrl-Break, console close, or system shutdown on Windows; defaults to 10s. Windows may
+	/// terminate after about 5s for console close or system shutdown.
 	#[usage(long, env = "MOQ_DRAIN_TIMEOUT", help_heading = "Tuning", hide_short_help)]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
 }
@@ -1626,7 +1628,7 @@ pub struct Recorded {
 	pub fragmented: Fragmented,
 
 	/// The file to record to, which must not exist yet. It plays as fragmented MP4 while
-	/// recording; the broadcast's end or the first SIGINT/SIGTERM finishes it as a regular
+	/// recording; the broadcast's end or the first platform shutdown signal finishes it as a regular
 	/// MP4, and a second signal exits at once, leaving it fragmented for `moq repair mp4`.
 	#[usage(long, value_name = "FILE", value_hint = usage_rs::ValueHint::FilePath)]
 	pub output: PathBuf,

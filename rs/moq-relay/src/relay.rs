@@ -97,7 +97,7 @@ pub struct Relay {
 	addr: Option<std::net::SocketAddr>,
 	shutdown: shutdown::Observer,
 	shutdown_trigger: shutdown::Trigger,
-	/// Whether [`Self::run`] drains on SIGINT/SIGTERM itself, or leaves that to
+	/// Whether [`Self::run`] drains on the platform's shutdown signals itself, or leaves that to
 	/// the embedder firing [`Self::shutdown_trigger`].
 	signals: bool,
 	/// Replacement for the default public router. `None` serves [`web::Web::routes`].
@@ -645,9 +645,11 @@ impl Relay {
 		self
 	}
 
-	/// Whether [`Self::run`] starts the drain on SIGINT/SIGTERM. Defaults to
+	/// Whether [`Self::run`] starts the drain on the platform's shutdown signals. Defaults to
 	/// `true`; pass `false` when the application owns the signals and fires
 	/// [`Self::shutdown_trigger`] itself, e.g. after withdrawing the node from DNS.
+	/// Unix listens for SIGINT and SIGTERM. Windows listens for Ctrl-C, Ctrl-Break,
+	/// console close, and system shutdown through [`shutdown::Signals`].
 	///
 	/// `run` installs the handlers just before it serves, once its startup can no
 	/// longer fail, so a signal before that takes its default action.
@@ -764,9 +766,9 @@ impl Relay {
 		// before it: an unsupported kernel, a refused ring, or a certificate
 		// identity rustls will not load fails here, and reporting ready first would
 		// release the units depending on a relay that is about to exit.
-		#[cfg(all(uring, feature = "jemalloc"))]
+		#[cfg(all(uring, feature = "jemalloc", unix))]
 		let worker_metrics = uring.as_ref().map(crate::uring::Workers::metrics);
-		#[cfg(feature = "jemalloc")]
+		#[cfg(all(feature = "jemalloc", unix))]
 		let worker_runtimes = workers.as_ref().map(moq_tokio::worker::Workers::runtimes);
 
 		#[cfg(uring)]
@@ -828,7 +830,7 @@ impl Relay {
 			let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 		}
 
-		#[cfg(feature = "jemalloc")]
+		#[cfg(all(feature = "jemalloc", unix))]
 		let jemalloc = async move {
 			#[cfg(uring)]
 			if let Some(workers) = worker_metrics {
@@ -842,7 +844,7 @@ impl Relay {
 				None => moq_tokio::jemalloc::run().await,
 			}
 		};
-		#[cfg(not(feature = "jemalloc"))]
+		#[cfg(not(all(feature = "jemalloc", unix)))]
 		let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
 		#[cfg(uring)]

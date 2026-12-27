@@ -1110,7 +1110,7 @@ mod tests {
 
 	/// The kernel measured a connected socket during its handshake, so its RTT is readable
 	/// from the capture, which is what lets the Probe capability be decided at SETUP.
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 	#[tokio::test]
 	async fn captured_socket_reports_rtt_immediately() {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

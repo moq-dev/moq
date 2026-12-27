@@ -91,7 +91,7 @@ test-changed $LIST:
 
 # Runs the `#[cfg(windows)]` code past the compiler, which the Linux gate
 # skips; platform.yml runs it on a Windows runner over every package. Default
-# features, since jemalloc doesn't build on MSVC.
+# features are used because jemalloc's allocator and profiler hooks are Unix-only.
 
 # Compile what the branch changed since BASE on a Windows host, or everything with `--all`.
 windows $BASE="":

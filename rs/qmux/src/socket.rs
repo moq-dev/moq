@@ -75,5 +75,9 @@ pub type SharedSocketStats = Arc<dyn SocketStats>;
 mod native;
 #[cfg(feature = "native")]
 pub(crate) use native::TcpStats;
-#[cfg(all(test, feature = "native", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+	test,
+	feature = "native",
+	any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")
+))]
 pub(crate) use native::unsent_bound;

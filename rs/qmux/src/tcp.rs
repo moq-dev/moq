@@ -35,7 +35,7 @@ async fn finish(
 /// so Nagle has nothing left to coalesce and would only hold a batch's tail until
 /// the peer's delayed ACK. A session started with the returned handle holds the
 /// kernel's unsent queue to about one congestion window (`TCP_NOTSENT_LOWAT` on
-/// Linux, a send buffer of two windows on macOS), so what it has not sent yet
+/// Linux and Android, a send buffer of two windows on macOS and iOS), so what it has not sent yet
 /// stays where a reset stream can still drop it.
 ///
 /// For a socket whose session starts elsewhere, such as
@@ -47,9 +47,10 @@ pub fn adopt(stream: &TcpStream) -> std::io::Result<Option<crate::SharedSocketSt
 
 /// The kernel's view of a TCP socket, read through a duplicate of its descriptor so it
 /// outlives whatever takes the socket, such as TLS or an HTTP server's upgrade. `None` if
-/// duplication fails. Outside Linux and macOS this only supports send buffer tuning.
+/// duplication fails. Outside Linux, Android, macOS, and iOS this only supports send buffer
+/// tuning.
 ///
-/// The kernel already tracks the socket's RTT (and, on Linux, its delivery rate) from the TCP
+/// The kernel already tracks the socket's RTT (and, on Linux and Android, its delivery rate) from the TCP
 /// handshake, so a session handed this reports both at once rather than waiting on its own
 /// QX_PING round trip, and holds the kernel's unsent queue to about one congestion window.
 pub fn stats(stream: &TcpStream) -> Option<crate::SharedSocketStats> {
@@ -87,7 +88,7 @@ mod tests {
 		let _server = server.unwrap();
 		for probe in probes {
 			assert!(probe.nodelay().unwrap());
-			#[cfg(any(target_os = "linux", target_os = "macos"))]
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 			{
 				// The kernel's default bounds nothing (Linux) or autotunes well below it (macOS).
 				// The window the bound came from moves slightly once the handshake settles the
@@ -100,7 +101,7 @@ mod tests {
 
 	/// As a wire source, a socket's statistics fill the counters with what the kernel says
 	/// each side carried, the TCP payload without headers.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn socket_statistics_refresh_wire_counters() {
 		use moq_net::transport::{Wire, WireSource};

@@ -9,13 +9,13 @@ use super::*;
 /// window. With no new usable sample the last estimate stands: an app-limited flow
 /// is no evidence that the path got slower. A zero rate is no sample at all.
 #[derive(Debug, Default)]
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) struct RateFilter {
 	/// Strictly decreasing rates from front to back; the front is the maximum.
 	samples: std::collections::VecDeque<(kio::clock::Instant, u64)>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 impl RateFilter {
 	/// About ten round trips on a WAN path, as in BBR.
 	pub(crate) const WINDOW: Duration = Duration::from_secs(10);
@@ -43,7 +43,7 @@ impl RateFilter {
 #[derive(Debug, Default)]
 struct SendBuffer {
 	restore: Option<usize>,
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 	window: Option<u32>,
 }
 
@@ -59,7 +59,7 @@ impl SendBuffer {
 		// Linux doubles the requested size and permanently disables autotuning.
 		// On lift, request the kernel maximum instead of the small initial buffer.
 		let max = i32::MAX as usize;
-		let (size, restore) = if cfg!(target_os = "linux") {
+		let (size, restore) = if cfg!(any(target_os = "linux", target_os = "android")) {
 			(bytes.div_ceil(2), max)
 		} else {
 			(
@@ -76,13 +76,13 @@ impl SendBuffer {
 	}
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 pub(crate) struct TcpStats {
 	socket: socket2::Socket,
 	buffer: std::sync::Mutex<SendBuffer>,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 impl TcpStats {
 	pub(crate) fn new(socket: &tokio::net::TcpStream) -> std::io::Result<Self> {
 		Ok(Self {
@@ -92,7 +92,7 @@ impl TcpStats {
 	}
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 impl SocketStats for TcpStats {
 	fn limit_send_buffer(&self, burst: Option<usize>) -> std::io::Result<()> {
 		self.buffer
@@ -106,12 +106,15 @@ impl SocketStats for TcpStats {
 	}
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 pub(crate) use unix::TcpStats;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+	test,
+	any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")
+))]
 pub(crate) use unix::unsent_bound;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 mod unix {
 	use super::*;
 	use std::io;
@@ -131,7 +134,7 @@ mod unix {
 	pub(crate) struct TcpStats {
 		fd: OwnedFd,
 		/// Delivery-rate samples, filtered so app-limited ones cannot lower the estimate.
-		#[cfg(target_os = "linux")]
+		#[cfg(any(target_os = "linux", target_os = "android"))]
 		rate: std::sync::Mutex<RateFilter>,
 		buffer: std::sync::Mutex<SendBuffer>,
 	}
@@ -141,7 +144,7 @@ mod unix {
 		pub(crate) fn new<S: AsFd>(socket: &S) -> io::Result<Self> {
 			Ok(Self {
 				fd: socket.as_fd().try_clone_to_owned()?,
-				#[cfg(target_os = "linux")]
+				#[cfg(any(target_os = "linux", target_os = "android"))]
 				rate: Default::default(),
 				buffer: Default::default(),
 			})
@@ -152,7 +155,7 @@ mod unix {
 		}
 	}
 
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	mod sys {
 		use super::*;
 
@@ -282,7 +285,7 @@ mod unix {
 		}
 	}
 
-	#[cfg(target_os = "macos")]
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
 	mod sys {
 		use super::*;
 
@@ -387,13 +390,13 @@ mod unix {
 			// A successful `getsockopt` on a connected socket is a measurement, so
 			// report it even at zero. macOS counts in whole milliseconds, and a
 			// loopback round trip genuinely rounds to zero there.
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "android"))]
 			{
 				let offset = std::mem::offset_of!(sys::TcpInfo, rtt);
 				sys::has_field(len, offset, size_of::<u32>()).then(|| Duration::from_micros(info.rtt as u64))
 			}
 
-			#[cfg(target_os = "macos")]
+			#[cfg(any(target_os = "macos", target_os = "ios"))]
 			{
 				let offset = std::mem::offset_of!(sys::TcpInfo, srtt);
 				sys::has_field(len, offset, size_of::<u32>()).then(|| Duration::from_millis(info.srtt as u64))
@@ -404,7 +407,7 @@ mod unix {
 			// Only Linux measures a delivery rate. macOS exposes a congestion window
 			// but no rate, and cwnd/rtt is a poor stand-in, so report nothing there
 			// rather than a figure callers would mistake for a measurement.
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "android"))]
 			{
 				let (info, len) = sys::tcp_info(self.borrow())?;
 				let offset = std::mem::offset_of!(sys::TcpInfo, delivery_rate);
@@ -418,7 +421,7 @@ mod unix {
 				filter.update(kio::clock::now(), rate, app_limited)
 			}
 
-			#[cfg(not(target_os = "linux"))]
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
 			{
 				None
 			}
@@ -427,7 +430,7 @@ mod unix {
 		fn bytes(&self) -> Option<SocketBytes> {
 			// Only Linux is read: macOS counts too, but nothing here needs it yet. A Linux before
 			// 4.19 stops short of `bytes_sent`, and `bytes_received` precedes it.
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "android"))]
 			{
 				let (info, len) = sys::tcp_info(self.borrow())?;
 				let offset = std::mem::offset_of!(sys::TcpInfo, bytes_sent);
@@ -437,7 +440,7 @@ mod unix {
 				})
 			}
 
-			#[cfg(not(target_os = "linux"))]
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
 			{
 				None
 			}
@@ -452,7 +455,7 @@ mod unix {
 			let mut buffer = self.buffer.lock().unwrap();
 			if buffer.window != Some(window) {
 				// macOS uses SO_SNDBUF for both. Save the latest window for when the cap lifts.
-				#[cfg(target_os = "macos")]
+				#[cfg(any(target_os = "macos", target_os = "ios"))]
 				if buffer.restore.is_some() {
 					buffer.restore = Some(sys::unsent_bound(u64::from(window)).min(i32::MAX as u64) as usize);
 					buffer.window = Some(window);
@@ -472,7 +475,7 @@ mod unix {
 				let fd = self.fd.as_raw_fd();
 				let result = libc::shutdown(fd, libc::SHUT_RDWR);
 				// After peer FIN, macOS can reject SHUT_RDWR before sending our FIN.
-				if cfg!(target_os = "macos") && result != 0 {
+				if cfg!(any(target_os = "macos", target_os = "ios")) && result != 0 {
 					libc::shutdown(fd, libc::SHUT_WR);
 				}
 			}
@@ -523,7 +526,7 @@ mod unix {
 	#[cfg(test)]
 	mod tests {
 		/// Offsets from `linux/tcp.h`.
-		#[cfg(target_os = "linux")]
+		#[cfg(any(target_os = "linux", target_os = "android"))]
 		#[test]
 		fn linux_tcp_info_layout() {
 			assert_eq!(std::mem::offset_of!(super::sys::TcpInfo, rtt), 68);
@@ -539,7 +542,7 @@ mod unix {
 		}
 
 		/// Offsets from macOS `netinet/tcp.h`.
-		#[cfg(target_os = "macos")]
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
 		#[test]
 		fn macos_tcp_connection_info_layout() {
 			assert_eq!(std::mem::offset_of!(super::sys::TcpInfo, srtt), 44);

@@ -58,7 +58,7 @@ use moq_relay::shutdown::Signals;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix))]
 #[global_allocator]
 static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
 
@@ -612,9 +612,9 @@ pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pi
 }
 
 async fn run_network(moq: MoqSide, mut stages: Vec<Command>, net: Net) -> anyhow::Result<()> {
-	#[cfg(feature = "jemalloc")]
+	#[cfg(all(feature = "jemalloc", unix))]
 	let jemalloc = moq_tokio::jemalloc::run();
-	#[cfg(not(feature = "jemalloc"))]
+	#[cfg(not(all(feature = "jemalloc", unix)))]
 	let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
 	let run = boxed(move || async move {

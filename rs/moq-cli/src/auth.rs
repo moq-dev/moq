@@ -175,7 +175,7 @@ impl Args {
 	}
 
 	/// Run the requested command, writing the key, token, or payload to the chosen
-	/// destination (stdout by default). `serve` runs until SIGINT or SIGTERM.
+	/// destination (stdout by default). `serve` runs until a platform shutdown signal.
 	///
 	/// `cli` holds the settings the command line gave, which `serve` layers over its file.
 	pub async fn run(self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {

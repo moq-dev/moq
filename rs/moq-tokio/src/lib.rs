@@ -35,7 +35,7 @@ pub mod connection;
 pub mod crypto;
 mod error;
 pub mod failover;
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix))]
 pub mod jemalloc;
 #[cfg(feature = "_kixel")]
 pub mod link;
