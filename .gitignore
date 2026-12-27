@@ -34,6 +34,8 @@ result
 *.tsbuildinfo
 node_modules
 /.direnv
+# The macOS dev shell's link to .cargo/macos.toml.
+/.cargo/host.toml
 
 # Don't leak dev stuff
 *.mp4

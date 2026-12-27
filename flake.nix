@@ -503,6 +503,16 @@
                 unset remap
               fi
             ''
+            # Turn on this checkout's macOS-only Cargo profiles, which .cargo/config.toml
+            # includes when the link exists. An existing link stays, so a running build
+            # never sees it missing.
+            + pkgs.lib.optionalString (rust && pkgs.stdenv.hostPlatform.isDarwin) ''
+              cargoDir=$(git rev-parse --show-toplevel 2>/dev/null || true)/.cargo
+              if [ -f "$cargoDir/macos.toml" ] && [ ! -L "$cargoDir/host.toml" ]; then
+                ln -s macos.toml "$cargoDir/host.toml" || true
+              fi
+              unset cargoDir
+            ''
             # Names the checkout this shell was entered for, so `quest test` runs
             # quest.toml's tasks here instead of entering the shell again; quest
             # itself checks that the toolchain matches that checkout's shell. A

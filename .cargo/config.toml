@@ -1,3 +1,6 @@
+# The dev shell links `host.toml` to macos.toml on macOS, and no other host has one.
+include = [{ path = "host.toml", optional = true }]
+
 # `cargo moq <args>` runs the moq-cli binary. Bare `cargo run` can't be pointed
 # at it: cargo has no workspace-level `default-run`, and an `[alias] run` is
 # ignored because it shadows a built-in. Narrowing `default-members` to moq-cli

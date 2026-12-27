@@ -1,0 +1,33 @@
+# Dev and test profile overrides for macOS alone, where the dev shell links this file as
+# `host.toml` (flake.nix), which config.toml includes. Cargo has no per-target profiles, and `z`
+# takes a workspace crate 3 to 5 times the CPU to compile, which other hosts need not pay.
+#
+# Apple's linker warns, which the strict test build denies, once a binary's `__eh_frame` passes
+# 16 MB, and the `moq` test binary's reached 27 MB. AArch64 functions whose unwind tables describe
+# their epilogues have no compact encoding, so each takes a DWARF record there. LLVM leaves
+# epilogues out only at `z`, where panics still unwind and backtraces still reach their callers.
+# These bring it to 14 MB. moq-net, moq-mux, moq-relay, and moq-tokio stay out: `z` takes
+# moq-net's own test build from 77 to 342 CPU-seconds, and the others are the next most edited.
+[profile.dev.package."*"]
+opt-level = "z"
+
+[profile.dev.package.kixel-net]
+opt-level = "z"
+
+[profile.dev.package.kuic]
+opt-level = "z"
+
+[profile.dev.package.moq-audio]
+opt-level = "z"
+
+[profile.dev.package.moq-auth]
+opt-level = "z"
+
+[profile.dev.package.moq-cli]
+opt-level = "z"
+
+[profile.dev.package.moq-hls]
+opt-level = "z"
+
+[profile.dev.package.moq-video]
+opt-level = "z"

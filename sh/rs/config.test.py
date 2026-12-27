@@ -1,9 +1,11 @@
 """Exercise Cargo's config inheritance without building the workspace."""
 
+import json
 import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -44,6 +46,35 @@ class ConfigTest(unittest.TestCase):
                     result = subprocess.run(["cargo", "moq", *args], cwd=inner, env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(result.stdout.splitlines(), args, result.stderr)
+
+    def test_macos_profiles_need_the_link(self):
+        macos = tomllib.loads((ROOT / ".cargo/macos.toml").read_text())
+        env = dict(os.environ, RUSTC_BOOTSTRAP="1")
+
+        def cargo(*args, cwd):
+            result = subprocess.run(["cargo", *args], cwd=cwd, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        # Outside the checkout, whose own link Cargo would inherit on macOS.
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            (checkout / ".cargo").mkdir()
+            for name in ("config.toml", "macos.toml"):
+                shutil.copyfile(ROOT / ".cargo" / name, checkout / ".cargo" / name)
+
+            def packages():
+                config = cargo("config", "get", "-Zunstable-options", "--format=json", cwd=checkout)
+                return config.get("profile", {}).get("dev", {}).get("package", {})
+
+            self.assertEqual(packages(), {})
+            shutil.copyfile(ROOT / ".cargo/macos.toml", checkout / ".cargo/host.toml")
+            self.assertEqual(packages(), macos["profile"]["dev"]["package"])
+
+        # Cargo ignores a configured profile that names no package.
+        members = cargo("metadata", "--no-deps", "--locked", "--format-version=1", cwd=ROOT)["packages"]
+        named = macos["profile"]["dev"]["package"].keys() - {"*"}
+        self.assertLessEqual(named, {package["name"] for package in members})
 
 
 if __name__ == "__main__":
