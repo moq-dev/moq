@@ -147,8 +147,6 @@ pub(super) struct WatchCatalog {
 	format: catalog::CatalogFormat,
 	/// The next retry's backoff, before jitter.
 	delay: Duration,
-	/// The latest catalog timestamp, also used when a root update re-admits an include.
-	at: Option<u128>,
 	state: Watch,
 }
 
@@ -200,7 +198,6 @@ impl WatchCatalog {
 			broadcast,
 			format,
 			delay: CATALOG_RETRY_MIN,
-			at: None,
 			state,
 		}
 	}
@@ -211,13 +208,7 @@ impl WatchCatalog {
 			unreachable!("reading the catalog");
 		};
 		consumer.poll_next(waiter).map(|next| {
-			next.map(|next| {
-				next.map(|timed| {
-					self.at = timed.at.as_nanos().ok();
-					timed.value
-				})
-			})
-			.map_err(|err| {
+			next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
 				err.into()
 			})
@@ -264,7 +255,7 @@ impl WatchCatalog {
 		};
 		// A catalog that numbers nothing, such as one listing no media yet, leaves a later
 		// declaration free to take over.
-		if self.renditions.sync_at(&self.source, &catalog, self.at) {
+		if self.renditions.sync(&self.source, &catalog) {
 			grid.numbered(catalog.sync.interval);
 		}
 		if let (Role::Include { .. }, Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
@@ -286,7 +277,7 @@ impl WatchCatalog {
 		let Role::Include { root, .. } = &self.role else { return };
 		let mut empty = catalog::hang::Catalog::default();
 		empty.sync = root.read().sync;
-		self.renditions.sync_at(&self.source, &empty, self.at);
+		self.renditions.sync(&self.source, &empty);
 		// Not kept for an ended broadcast to list again either.
 		self.renditions.clear();
 		if let Watch::Reading { latest, .. } = &mut self.state {
@@ -386,7 +377,6 @@ impl kio::Task for WatchCatalog {
 								matches!(self.role, Role::Root { include: Some(_), .. }) && !catalog.include.is_empty();
 							if includes || !catalog.video.renditions.is_empty() || !catalog.audio.renditions.is_empty()
 							{
-								self.at = update.at.as_nanos().ok();
 								*last = self
 									.role
 									.admit(&self.broadcast.info().path, catalog)

@@ -2,13 +2,11 @@
 
 ## Goal
 
-Operators and benchmark harnesses can observe which congestion control algorithm a QUIC session is actually running (including runtime overrides via `with_congestion`) on relay `/sessions`, in `moq play` metrics, and in `moq import raw --metrics`, without guessing from CLI flags or config files.
+Operators and benchmark harnesses can observe which congestion control algorithm a QUIC session is actually running (including runtime overrides via `with_congestion`) on relay `/sessions` and in `moq play` metrics, without guessing from CLI flags or config files.
 
 ## Plan
 
-Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) -> &'static str` (defaulting to `"custom"` for embedder controllers, overridden by built-in controllers to match `[quic]` config keys), carry it through `kuic` stats and `moq_net::session::Stats`, and expose optional `congestion_control` on relay `/sessions`, `moq play` `Manifest` and runtime metrics, and `moq import raw`'s `start` NDJSON record; omit the field on non-QUIC transports (WebSocket, TCP, TLS, Unix).
-
-Amended 2026-12-27: [the gateway and CLI revert](/quest/0/revert-gateways-cli-and-relay-push.md) removes `moq import raw --metrics` (`#14382`), so skip every `moq import raw` item here unless [the unified `--metrics` schema](/quest/0.23/hls-history-ts-recording-and-cli-metrics.md) brings import metrics back. Put the `moq play` fields in that schema if it lands first.
+Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) -> &'static str` (defaulting to `"custom"` for embedder controllers, overridden by built-in controllers to match `[quic]` config keys), carry it through `kuic` stats and `moq_net::session::Stats`, and expose optional `congestion_control` on relay `/sessions`, and `moq play` `Manifest` and runtime metrics; omit the field on non-QUIC transports (WebSocket, TCP, TLS, Unix). `moq import raw` has no metrics output since `#14382` was reverted, so its half moved to the [0.23 metrics redesign](/quest/0.23/hls-history-ts-recording-and-cli-metrics.md). Put the `moq play` fields in that schema if it lands first.
 
 1. **Name congestion controllers (`rs/kongest/`)**:
    - Add a defaulted method `fn name(&self) -> &'static str { "custom" }` to `kongest::Controller` (`rs/kongest/src/lib.rs:34`).
@@ -23,12 +21,11 @@ Amended 2026-12-27: [the gateway and CLI revert](/quest/0/revert-gateways-cli-an
    - Implement `congestion_control()` on `moq-tokio` (`rs/moq-tokio/src/quic/web/session.rs:914`, backed by `kuic` stats) and `moq-uring` (`rs/moq-uring/src/quic/driver/connection.rs:766` / `rs/moq-uring/src/quic/web.rs:651`). Leave non-QUIC transports (qmux WebSocket, TCP, TLS, Unix) returning `None`.
 3. **Expose on relay `/sessions` (`rs/moq-relay/src/session.rs`)**:
    - Add `pub congestion_control: Option<String>` to `moq_relay::session::Stats` (`rs/moq-relay/src/session.rs:621`, `#[non_exhaustive]`, `#[serde_with::skip_serializing_none]`), populated from `stats.congestion_control.map(str::to_string)` in `Stats::new`, so `View.stats` reports it for QUIC sessions and omits it for non-QUIC transports.
-4. **Expose in `moq play` and `moq import raw` metrics (`rs/moq-cli/`)**:
+4. **Expose in `moq play` metrics (`rs/moq-cli/`)**:
    - `rs/moq-cli/src/play/file.rs:90-115,315-323`: add `#[serde(skip_serializing_if = "Option::is_none")] congestion_control: Option<&'static str>` to `Manifest`, populated from `monitor.stats().and_then(|s| s.congestion_control)`.
    - `rs/moq-cli/src/play/mod.rs:64-78`, `rs/moq-cli/src/play/headless.rs`, and `rs/moq-cli/src/play/metrics.rs:33-60`: pass `monitor` through `devices()` into `headless::run` and include optional `congestion_control` on `Sample` (omitted when `None`; serialized as `congestionControl` under `#[serde(rename_all = "camelCase")]`, keeping `test/audio-quality/clients/js/src/schema.ts` in sync).
-   - `rs/moq-cli/src/publish/file.rs:96-99` + `rs/moq-cli/src/main.rs:1284`: wire the connection monitor into `moq import raw` and include optional `congestion_control` (omitted on non-QUIC transports) on the `start` NDJSON record added by cli-import-raw-metrics when the session is already connected (e.g. under `--demand`). Because playback without `--demand` starts before the dial finishes (so `Monitor::stats()` is still `None` at `start`), also emit a flushed `session` record once `Monitor` reports `Connected` with `congestion_control` if it was absent on `start`.
 5. **Tests and checks**:
-   - Unit and integration tests covering built-in controller names (`kbr`, `bbr`, `cubic`, `unlimited`), custom controllers (`"custom"`), runtime switches via `with_congestion`, omission on non-QUIC transports, relay `/sessions`, `moq play` `Manifest` and runtime metrics, and `moq import raw --metrics`.
+   - Unit and integration tests covering built-in controller names (`kbr`, `bbr`, `cubic`, `unlimited`), custom controllers (`"custom"`), runtime switches via `with_congestion`, omission on non-QUIC transports, relay `/sessions`, and `moq play` `Manifest` and runtime metrics.
    - Run `just api-diff --deny` and `just check`.
 
 Public API: additive Rust API (`kongest::Controller::name`, `kuic::connection::PathStats::congestion_control`, `moq_net::session::Stats::congestion_control`, `moq_relay::session::Stats::congestion_control`) and additive optional JSON/metrics `congestion_control` field. Wire: none.

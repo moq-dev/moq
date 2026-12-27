@@ -628,7 +628,7 @@ impl ColdWorker {
 	}
 }
 
-/// A session over memory carrying `from`'s broadcasts into `to`, open while held.
+/// A lite-07 session over memory carrying `from`'s broadcasts into `to`, open while held.
 pub(crate) struct Link {
 	pub(crate) _sessions: (moq_net::Session, moq_net::Session),
 	pub(crate) gate: Gate,
@@ -644,59 +644,9 @@ impl Link {
 	/// [`open`](Self::open), as a network can deliver one group stream well ahead of the
 	/// rest. SETUP and the Announce Stream take the first two.
 	pub(crate) async fn held(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer, uni: usize) -> Self {
-		Self::protocol(from, to, uni, "moq-lite-07").await
-	}
-
-	/// Publisher and viewer protocols and whether the relay already holds the track.
-	/// Two cold moq-transport hops lose the skips between sparse groups (#14397).
-	pub(crate) const REPLAYS: [(&str, &str, bool); 5] = [
-		("moq-lite-07", "moq-lite-07", false),
-		("moq-lite-06", "moq-lite-06", false),
-		("moq-lite-07", "moq-transport-22", false),
-		("moq-transport-22", "moq-lite-07", false),
-		("moq-transport-22", "moq-transport-22", true),
-	];
-
-	/// Read a broadcast through two memory sessions, optionally warming a track at the relay.
-	pub(crate) async fn relayed(
-		from: &moq_net::origin::Producer,
-		upstream: &str,
-		version: &str,
-		warm: Option<&str>,
-	) -> ([Self; 2], Option<moq_net::track::Ordered>, moq_mux::Source) {
-		let (relay, to) = (origin(), origin());
-		let publish = Self::protocol(from, &relay, usize::MAX, upstream).await;
-		let cached = if let Some(name) = warm {
-			use moq_net::track::{Range, Subscription};
-			let remote = relay.consume().request("live", None).await.unwrap();
-			let track = remote.track(name).unwrap();
-			let mut reader = track
-				.subscribe(Subscription::default().with_ranges([Range::ALL]))
-				.await
-				.unwrap()
-				.ordered();
-			while let Some(mut group) = reader.next_group().await.unwrap() {
-				while group.read_frame().await.unwrap().is_some() {}
-			}
-			Some(reader)
-		} else {
-			None
-		};
-		let pull = Self::pull(&relay, &to, true, version).await;
-		let consumer = to.consume();
-		let remote = consumer.request("live", None).await.unwrap();
-		([publish, pull], cached, moq_mux::Source::new(consumer, remote))
-	}
-
-	pub(crate) async fn protocol(
-		from: &moq_net::origin::Producer,
-		to: &moq_net::origin::Producer,
-		uni: usize,
-		version: &str,
-	) -> Self {
 		use moq_net::transport::memory;
 
-		let version: moq_net::Version = version.parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let mut config = memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = memory::pair(config);
@@ -743,18 +693,9 @@ impl Link {
 	/// A lazily discovering client session subscribing into `to` from a server publishing
 	/// `from`. A server that never `answers` accepts no request stream, as a stalled peer.
 	pub(crate) async fn lazy(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer, answers: bool) -> Self {
-		Self::pull(from, to, answers, "moq-lite-07").await
-	}
-
-	async fn pull(
-		from: &moq_net::origin::Producer,
-		to: &moq_net::origin::Producer,
-		answers: bool,
-		version: &str,
-	) -> Self {
 		use moq_net::transport::memory;
 
-		let version: moq_net::Version = version.parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let mut config = memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = memory::pair(config);

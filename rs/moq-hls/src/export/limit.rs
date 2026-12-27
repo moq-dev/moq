@@ -6,7 +6,7 @@
 use moq_mux::catalog::hang::Catalog;
 
 /// The most renditions one catalog lists, which hang enforces.
-pub(super) const RENDITIONS: usize = 256;
+const RENDITIONS: usize = 256;
 /// Twice the most JSON one catalog takes, which hang enforces: a [`Cost`] counts the catalog as
 /// written again, which can take a little more.
 const BYTES: usize = 2 * 1024 * 1024;
