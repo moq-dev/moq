@@ -4,7 +4,7 @@
 //! relay would: the widened SUBSCRIBE_UPDATE has the publisher re-offer the cached groups
 //! it skipped as stale, below where the copy started.
 //!
-//! Lite-06 relies on that re-offer alone: its FETCH carries no max age, so a reader asks no
+//! While live, lite-06 relies on that re-offer alone: its FETCH carries no max age, so a reader asks no
 //! fills below the start the publisher resolved from the budget.
 
 use crate::{WithMax as _, support::keys};
@@ -180,6 +180,33 @@ async fn a_fresh_reader_fills_nothing_below_its_start() {
 			if version.starts_with("moq-lite") {
 				assert_eq!(chain.fetches(), 0, "{version} relay={relay}: fetched below the start");
 			}
+		}
+	}
+}
+
+/// A live probe that discovers the recording ended must not pin a new history
+/// reader to the same last group. The feed has ended, so only a fill can go back.
+#[kio::test]
+async fn history_after_a_finished_live_join_reads_from_the_start() {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-18", "moq-transport-22"] {
+		for relay in [false, true] {
+			let chain = Chain::new(version, relay).await;
+			let _finished = chain.source.clone().finish().unwrap();
+			let mut probe = chain.read(Subscription::default()).await.ordered();
+			assert_eq!(probe.answered().await.unwrap().unwrap().group, GROUPS - 1);
+			assert_eq!(probe.finished().await.unwrap().group, GROUPS);
+			drop(probe);
+			let mut history = chain
+				.read(Subscription::default().with_ranges([Range::ALL]))
+				.await
+				.ordered();
+			let mut keys = Vec::new();
+			while let Some(mut group) = history.next_group().await.unwrap() {
+				keys.push(group.start);
+				assert!(group.read_frame().await.unwrap().is_some());
+				assert!(group.read_frame().await.unwrap().is_none());
+			}
+			assert_eq!(keys, (0..GROUPS).collect::<Vec<_>>(), "{version} relay={relay}");
 		}
 	}
 }

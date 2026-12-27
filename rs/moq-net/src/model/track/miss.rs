@@ -1857,7 +1857,22 @@ impl Misses {
 				&& state.data.upstream.anchors.received()
 				&& named.is_none_or(|named| named >= start);
 		if unasked && start > 0 {
-			candidates.remove(0..start);
+			// A finished feed cannot re-offer history on an update. An unlimited
+			// reader can fetch what a previous live join left out even on a wire
+			// whose fills carry no budget. Keep finite ranges behind that start.
+			if state.final_key().is_some()
+				&& matches!(
+					state.data.upstream.start,
+					super::FeedStart::Declared(_) | super::FeedStart::Resolved { limited: true, .. }
+				) {
+				for (run, budget) in drift.asked.runs(0..start) {
+					if budget != Duration::MAX {
+						candidates.remove(run);
+					}
+				}
+			} else {
+				candidates.remove(0..start);
+			}
 		}
 		// History left unasked stays unjudged, so a start that changes judges it again.
 		for run in candidates.iter() {

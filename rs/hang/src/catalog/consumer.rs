@@ -188,14 +188,21 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// published, or the track ended.
 	///
 	/// Drive it beside [`Self::poll_next`], which alone moves the reader on. An update that can't be
-	/// read counts once `poll_next` passes over it. A track that is live but holds no update yet has
-	/// not caught up.
+	/// read counts once `poll_next` passes over it. A history reader waits for a first update or the end.
+	/// A latest-only reader is also caught up when its publisher answers with no update yet.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		// The failed subscription ends the reader, as its next read says.
 		let Ok(track) = ready!(self.track.poll_ordered(waiter)) else {
 			return Poll::Ready(());
 		};
+		if !self.holds
+			&& self.group.is_none()
+			&& self.edge.largest.is_none()
+			&& matches!(track.poll_answered(waiter), Poll::Ready(Ok(None)))
+		{
+			return Poll::Ready(());
+		}
 		ready!(self.edge.poll(track, waiter));
 		match self.group {
 			// Handed out but not read yet, which the read parked on it wakes for.

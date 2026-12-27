@@ -231,13 +231,20 @@ impl<T> DecodeClock<T> {
 	/// the frame held longest goes out, and the delay counts every frame held, as the B-frames
 	/// already read may be what sets it.
 	pub(crate) fn settle(&self, bound: Bound, latest: Instant, delay: Duration, max_bytes: usize) -> Settle {
+		match self.buffered(max_bytes) {
+			Settle::Due if self.overdue(bound, delay).is_some_and(|overdue| latest >= overdue) => Settle::Front,
+			settle => settle,
+		}
+	}
+
+	/// A recording has no arrival deadline. The same frame and byte limits
+	/// bound the lookahead while waiting for reordered pictures.
+	pub(crate) fn buffered(&self, max_bytes: usize) -> Settle {
 		let held = self.held.len();
 		if held > MAX_HELD_FRAMES || (self.bytes >= max_bytes && held > MAX_REORDER_FRAMES) {
-			return Settle::All;
-		}
-		match self.overdue(bound, delay).is_some_and(|overdue| latest >= overdue) {
-			true => Settle::Front,
-			false => Settle::Due,
+			Settle::All
+		} else {
+			Settle::Due
 		}
 	}
 

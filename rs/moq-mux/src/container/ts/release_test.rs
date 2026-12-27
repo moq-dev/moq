@@ -132,6 +132,8 @@ fn republish_cut(
 
 /// How a republished track ends once its objects are out.
 enum Ending {
+	/// The catalog has already ended and the recorded groups are still in flight.
+	Recording,
 	/// Finished, its broadcast staying up.
 	Finish,
 	/// Silent, as a killed publisher whose route lingers until its session times out.
@@ -173,12 +175,27 @@ fn publish(
 	catalog
 		.mutate(|catalog| catalog.ext.mpegts.passthrough = Some(passthrough), None)
 		.unwrap();
+	// A recording can still have earlier groups in flight after the last
+	// group has arrived and proved the track ended.
+	let mut objects = objects;
+	let requests = track.requests();
+	if matches!(ending, Ending::Recording) {
+		let last = objects.last().unwrap().group;
+		let mut tail = Lazy::creating(&track, &requests);
+		for object in objects.drain(objects.partition_point(|object| object.group < last)..) {
+			tail.write_frame(object.transport, object.payload).unwrap();
+		}
+		tail.finish().unwrap();
+		for run in &skips {
+			requests.skip_groups(run.clone());
+		}
+		let _ = track.clone().finish().unwrap();
+		catalog.finish().unwrap();
+	}
 	let consumer = broadcast.consume();
 	let start = Instant::now();
 	let task = tokio::spawn(async move {
 		let _keep = (&broadcast, &keep);
-		// A relay's copy creates what arrives, at any start.
-		let requests = track.requests();
 		let mut group: Option<(u64, Lazy)> = None;
 		let mut skips = skips.into_iter().peekable();
 		let mut due = Duration::ZERO;
@@ -212,8 +229,8 @@ fn publish(
 				let _finished = track.finish().unwrap();
 				std::future::pending::<()>().await
 			}
-			// Held unfinished, so its route lingers.
-			Ending::Silent => {
+			// Keep the route after the last delivery.
+			Ending::Silent | Ending::Recording => {
 				let _track = track;
 				std::future::pending::<()>().await
 			}
@@ -2260,4 +2277,159 @@ async fn a_return_while_the_follower_is_built_is_followed() {
 	};
 	assert!(matches!(end, Ok(None)), "the return's finish ends it: {end:?}");
 	assert!(payloads(&released) == bytes(objects.iter().map(|object| &object.payload)));
+}
+
+/// One PCR per object, 25 objects per group. A random access point on the
+/// first PCR makes the whole multiplex after the leading PAT/PMT admissible.
+fn multiplex(seconds: u64) -> Vec<u8> {
+	let mut mux = fixture::Mux::default();
+	fixture::program(&mut mux, 0x100);
+	for i in 0..25 * seconds {
+		let clock = fixture::Flags::pcr((1000 + i * 40) * fixture::MS);
+		mux.packet(0x100, if i % 25 == 0 { clock.random_access() } else { clock });
+	}
+	mux.bytes()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_replays_a_finished_multiplex() {
+	use crate::container::test_util::{Link, origin};
+	let data = multiplex(40);
+	for (upstream, version, warm) in Link::REPLAYS {
+		for (delay, open) in [
+			(Duration::from_secs(1), false),
+			(Duration::ZERO, false),
+			(Duration::ZERO, true),
+		] {
+			let publisher = origin();
+			let route = publisher
+				.route("live", moq_net::origin::RouteOptions::hidden())
+				.unwrap();
+			let mut catalog =
+				crate::catalog::Producer::new(&mut route.broadcast().clone(), config().with_max_age(None)).unwrap();
+			let mut pass = Passthrough::new(route.broadcast().clone(), catalog.reserve())
+				.unwrap()
+				.with_pcr_pid(0x100);
+			let name = pass.track().to_string();
+			pass.decode(&data).unwrap();
+			let _pass = pass.finish().unwrap();
+			if !open {
+				catalog.finish().unwrap();
+			}
+			route.announce().unwrap();
+			let (_links, _cache, source) = Link::relayed(&publisher, upstream, version, warm.then_some(&name)).await;
+			let release = Release::new(source, CatalogFormat::Hang, delay).await.unwrap();
+			let (released, release) = drain(release).await;
+			assert!(
+				payloads(&released) == data[2 * 188..],
+				"{upstream} to {version} {delay:?} open={open}: {} runs",
+				released.len()
+			);
+			assert_eq!(release.dropped(), 0);
+			for (index, (at, _)) in released.iter().enumerate() {
+				let due = if delay.is_zero() {
+					Duration::ZERO
+				} else {
+					Duration::from_millis(index as u64 * 40)
+				};
+				assert!(
+					at.duration_since(released[0].0).abs_diff(due) <= TOLERANCE,
+					"{upstream} to {version} {delay:?} at {index}, expected {due:?}"
+				);
+			}
+		}
+	}
+}
+
+/// A finished media track under a still-open catalog replays even if the sink
+/// pauses. A new identity with a live track only serves its newest group.
+#[tokio::test(start_paused = true)]
+async fn a_recorded_multiplex_can_stitch_to_live() {
+	use super::follower::sealed::Followed;
+
+	let data = multiplex(6);
+	for delay in [Duration::from_secs(1), Duration::ZERO] {
+		let mut first = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut first, config()).unwrap();
+		let mut pass = Passthrough::new(first.clone(), catalog.reserve())
+			.unwrap()
+			.with_pcr_pid(0x100);
+		pass.decode(&data).unwrap();
+		let _pass = pass.finish().unwrap();
+		let source = crate::source::announced(&first.consume()).await;
+		let mut release = Release::new(source, CatalogFormat::Hang, delay).await.unwrap();
+		let head = release.next().await.unwrap().unwrap();
+		kio::clock::sleep(Duration::from_secs(3)).await;
+		let (tail, mut release) = drain(release).await;
+		assert!([head.payload.to_vec(), payloads(&tail)].concat() == data[2 * 188..]);
+		assert_eq!(release.dropped(), 0);
+
+		let mut live = moq_net::broadcast::Info::new().produce();
+		let mut catalog = crate::catalog::Producer::new(&mut live, config()).unwrap();
+		let mut pass = Passthrough::new(live.clone(), catalog.reserve())
+			.unwrap()
+			.with_pcr_pid(0x100);
+		pass.decode(&data).unwrap();
+		release
+			.followed(&live.consume(), catalog.consume().unwrap(), Duration::ZERO)
+			.unwrap();
+		let mut frames = Vec::new();
+		while let std::task::Poll::Ready(next) = release.poll_next(&kio::Waiter::noop()) {
+			frames.push((Instant::now(), next.unwrap().unwrap()));
+		}
+		let _live = pass.finish().unwrap();
+		catalog.finish().unwrap();
+		let (tail, _) = drain(release).await;
+		frames.extend(tail);
+		let (runs, markers) = unseam(&frames);
+		assert_eq!(markers.len(), 1);
+		assert!(
+			payloads(&runs) == data[data.len() - 25 * 188..],
+			"live join at {delay:?}: {} runs",
+			runs.len()
+		);
+	}
+}
+
+/// The clock may pause any number of times. When the path catches up, it plays out
+/// the rest of the multiplex at its original PCR rate.
+#[tokio::test(start_paused = true)]
+async fn a_recorded_multiplex_waits_through_fetch_stalls() {
+	let mut mux = fixture::Mux::default();
+	fixture::program(&mut mux, 0x100);
+	fixture::paced(&mut mux, 0x100, 0, 250, 25, 2);
+	let imported = import(&mux.bytes()).await;
+	let objects = &imported.objects;
+	let first = objects[0].micros;
+	for slow in [false, true] {
+		let route = crate::source::produce_origin();
+		let published = republish_route(
+			&route,
+			moq_net::origin::RouteOptions::default(),
+			objects.clone(),
+			move |_, object| {
+				let media = Duration::from_micros(object.micros - first);
+				let paused = if slow {
+					media.min(Duration::from_secs(4))
+				} else if media >= Duration::from_secs(3) {
+					Duration::from_secs(3)
+				} else {
+					Duration::ZERO
+				};
+				media + paused
+			},
+			Ending::Recording,
+		);
+		let source = crate::source::announced(&published.consumer).await;
+		let release = Release::new(source, CatalogFormat::Hang, Duration::from_secs(1))
+			.await
+			.unwrap();
+		let (released, release) = drain(release).await;
+		assert!(payloads(&released) == bytes(objects.iter().map(|obj| &obj.payload)));
+		assert_eq!(release.dropped(), 0);
+		assert!(released.last().unwrap().0.duration_since(released[0].0) > Duration::from_secs(11));
+		let from = objects.iter().position(|obj| obj.micros - first >= 5_000_000).unwrap();
+		// Each synthetic object fits one seven-packet run.
+		assert_paced(&released[from..], &[&objects[from..]]);
+	}
 }
