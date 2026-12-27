@@ -1189,7 +1189,7 @@ fn take_connect(buf: &mut BytesMut) -> Result<Option<ConnectRequest>, Error> {
 		Ok(request) => {
 			let consumed = buf.len() - peek.len();
 			buf.advance(consumed);
-			ConnectRequest::from_proto(request).map(Some).map_err(Error::connect)
+			Ok(Some(ConnectRequest::from_proto(request)))
 		}
 		Err(proto::ConnectError::UnexpectedEnd) => Ok(None),
 		Err(err) => Err(Error::connect(err)),
@@ -1408,22 +1408,23 @@ mod tests {
 		}
 	}
 
-	/// Userinfo or a fragment means `:authority` or `:path` hid part of the other.
+	/// `:authority` and `:path` are joined into one URL, so neither may hide part of the other.
 	#[test]
-	fn connect_refuses_userinfo_and_fragments() {
-		for (url, refused) in [
-			("https://relay.example/anon", false),
-			("https://user@relay.example/anon", true),
-			("https://:pass@relay.example/anon", true),
-			// `!` becomes a `#` on the wire, since a URL never encodes a fragment.
-			("https://relay.example/anon?jwt=x!y", true),
+	fn connect_refuses_smuggled_pseudo_headers() {
+		// `!` becomes `mark` on the wire, where a parsed URL would never encode it.
+		for (url, mark, refused) in [
+			("https://relay.example/anon", b'!', false),
+			("https://user@relay.example/anon", b'!', true),
+			("https://:pass@relay.example/anon", b'!', true),
+			("https://relay.example/anon?jwt=x!y", b'#', true),
+			("https://relay.example!jwt=x/anon", b'?', true),
 		] {
 			let mut buf = BytesMut::new();
 			proto::ConnectRequest::new(url::Url::parse(url).unwrap())
 				.encode(&mut buf)
 				.expect("encode");
-			if let Some(mark) = buf.iter().position(|&b| b == b'!') {
-				buf[mark] = b'#';
+			if let Some(at) = buf.iter().position(|&b| b == b'!') {
+				buf[at] = mark;
 			}
 			assert_eq!(take_connect(&mut buf).is_err(), refused, "{url}");
 		}

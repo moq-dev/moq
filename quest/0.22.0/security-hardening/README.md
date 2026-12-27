@@ -8,4 +8,4 @@ Non-goals: breaking `0.22` public APIs or frozen wire formats (breaking FFI/C ov
 
 ## Plan
 
-Every child quest targets disjoint files and crates so all fixes can land in parallel on `main` and ship in the next `0.22.x` additive cut without `release` backport quests. Upstream HTTP/3 WebTransport `CONNECT` URL validation is tracked separately in [moq-dev/web-transport#732](https://github.com/moq-dev/web-transport/issues/732).
+Every child quest targets disjoint files and crates so all fixes can land in parallel on `main` and ship in the next `0.22.x` additive cut without `release` backport quests.

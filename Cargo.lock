@@ -4594,7 +4594,7 @@ dependencies = [
  "tracing-test",
  "url",
  "usage-rs",
- "web-transport-proto 0.8.0",
+ "web-transport-proto 0.8.1",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]
@@ -4665,7 +4665,7 @@ dependencies = [
  "tracing-subscriber",
  "tracing-test",
  "url",
- "web-transport-proto 0.8.0",
+ "web-transport-proto 0.8.1",
  "workspace-hack",
 ]
 
@@ -9078,9 +9078,9 @@ dependencies = [
 
 [[package]]
 name = "web-transport-proto"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9882a38c0aea281fb10f26baadbed8622fed444291c3c9ed8b60a3fd98923ffa"
+checksum = "62814fc862b6a20a437159206f0059f31cf22310cfbe707305747eb1b3d675cd"
 dependencies = [
  "bytes",
  "http",

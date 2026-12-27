@@ -97,37 +97,99 @@ async fn connect_credentials_stay_out_of_traces() {
 	}
 }
 
-/// Userinfo or a fragment means `:authority` or `:path` hid part of the other.
-#[tokio::test]
-async fn connect_refuses_userinfo_and_fragments() {
-	for (url, accepted) in [
-		("https://localhost/room?jwt=x", true),
-		("https://user@localhost/room", false),
-		("https://:pass@localhost/room", false),
-		// `!` becomes a `#` on the wire, since a URL never encodes a fragment.
-		("https://localhost/room?jwt=x!y", false),
+/// A HEADERS frame carrying a CONNECT with these exact pseudo-headers, which our own encoder
+/// can't produce because it derives them from a parsed URL.
+fn raw_connect(authority: &str, path: &str) -> Vec<u8> {
+	// The empty QPACK prefix: no dynamic table references.
+	let mut section = vec![0, 0];
+	for (name, value) in [
+		(":method", "CONNECT"),
+		(":scheme", "https"),
+		(":authority", authority),
+		(":path", path),
+		(":protocol", "webtransport"),
 	] {
-		let (client, server, _endpoints) = pair().await;
-		let mut request = Vec::new();
-		web_transport_proto::ConnectRequest::new(url.parse::<url::Url>().unwrap())
-			.encode(&mut request)
-			.unwrap();
-		if let Some(mark) = request.iter().position(|&b| b == b'!') {
-			request[mark] = b'#';
+		// RFC 9204 section 4.5.6: a literal name with a 3-bit length prefix, then a literal
+		// value with a 7-bit one, neither Huffman coded.
+		assert!(value.len() < 127);
+		match name.len() as u8 {
+			len @ ..7 => section.push(0x20 | len),
+			len => section.extend([0x27, len - 7]),
 		}
-		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
-		send.write_all(&request[..]).await.unwrap();
-		let accept = crate::quic::web::Connecting::accept(&server).await;
-		if accepted {
-			assert_eq!(accept.unwrap().url.as_str(), url);
-		} else {
-			assert!(
-				matches!(
-					accept,
-					Err(Error::Handshake(crate::quic::web::HandshakeError::Connect(_)))
-				),
-				"{url}"
-			);
+		section.extend(name.bytes());
+		section.push(value.len() as u8);
+		section.extend(value.bytes());
+	}
+	// The HEADERS type, then a two-byte varint length.
+	let mut frame = vec![0x01];
+	frame.extend((0x4000 | section.len() as u16).to_be_bytes());
+	frame.extend(section);
+	frame
+}
+
+/// Accept a CONNECT with these raw pseudo-headers over a real connection.
+async fn accept_raw(authority: &str, path: &str) -> Result<crate::quic::web::Connecting, Error> {
+	let (client, server, _endpoints) = pair().await;
+	let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
+	send.write_all(&raw_connect(authority, path)[..]).await.unwrap();
+	crate::quic::web::Connecting::accept(&server).await
+}
+
+#[tokio::test]
+async fn connect_accepts_raw_pseudo_headers() {
+	for (authority, path, url) in [
+		(
+			"relay.example.com",
+			"/allowed?jwt=T",
+			"https://relay.example.com/allowed?jwt=T",
+		),
+		("relay.example.com:8443", "/", "https://relay.example.com:8443/"),
+		("[::1]:8443", "/allowed", "https://[::1]:8443/allowed"),
+		// Only `:authority` bars these; a path may hold them.
+		(
+			"relay.example.com",
+			"/a@b?x=/c?d",
+			"https://relay.example.com/a@b?x=/c?d",
+		),
+	] {
+		let request = accept_raw(authority, path).await.unwrap();
+		assert_eq!(request.url.as_str(), url);
+	}
+}
+
+/// `:authority` and `:path` are joined into one URL, so neither may hold a delimiter that moves
+/// the boundary and serves a different path, query, or host than the peer's headers name.
+#[tokio::test]
+async fn connect_refuses_smuggled_pseudo_headers() {
+	for (authority, path) in [
+		// A query in `:authority` swallows `:path`.
+		("relay.example.com/other-tenant?jwt=T&x=", "/allowed"),
+		("relay.example.com?jwt=T&x=", "/allowed"),
+		// So does a path, which prefixes it.
+		("relay.example.com/other-tenant", "/allowed"),
+		("relay.example.com\\other-tenant", "/allowed"),
+		("user@relay.example.com", "/allowed"),
+		("user:pass@relay.example.com", "/allowed"),
+		(":pass@relay.example.com", "/allowed"),
+		("@relay.example.com", "/allowed"),
+		("relay.example.com#", "/allowed"),
+		("relay.example.com/other-tenant#", "/allowed"),
+		("relay.example.com", "/allowed#fragment"),
+		("relay.example.com", "/allowed?jwt=T#fragment"),
+		("relay.example.com", "#/allowed"),
+		// Without a leading slash, `:path` extends the host or port.
+		("relay.example.com", "allowed"),
+		("relay.example.com", ".evil.example/allowed"),
+		("relay.example.com", ":8443/allowed"),
+		("relay.example.com", "@evil.example/allowed"),
+		("relay.example.com", "?jwt=T"),
+		("relay.example.com", "*"),
+		("relay.example.com", ""),
+	] {
+		match accept_raw(authority, path).await {
+			Err(Error::Handshake(crate::quic::web::HandshakeError::Connect(_))) => {}
+			Err(err) => panic!("{authority:?} {path:?} failed outside the decoder: {err}"),
+			Ok(request) => panic!("{authority:?} {path:?} accepted as {}", request.url),
 		}
 	}
 }
