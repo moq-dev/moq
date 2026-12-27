@@ -836,7 +836,7 @@ paths run beside it, and `just rs ts-recovery` runs two minutes of the same faul
 in CI, failing if the latency drifts and keeping a failing arm's export and
 ledgers under `$HARNESS_RUNS/ts-recovery/`.
 
-Semantic loss also has paused-clock wire checks in `export_test.rs` and
+Semantic loss also has paused-clock wire checks in `export_test/` and
 `recovery.rs`:
 
 | Case | Contract | Test |

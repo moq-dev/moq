@@ -1,4 +1,4 @@
-//! Helpers shared by the `export` tests here and the private ones in `src/container/ts/export_test.rs`.
+//! Helpers shared by the `export` tests here and the private ones in `src/container/ts/export_test/`.
 
 use super::PCR_INTERVAL;
 use super::ts_fixture::length_prefixed;

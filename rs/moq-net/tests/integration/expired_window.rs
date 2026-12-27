@@ -82,7 +82,7 @@ async fn read_expired(groups: u64) -> [usize; 2] {
 #[kio::test]
 async fn a_window_of_expired_groups_drains() {
 	let few = 16;
-	// The unit tests in `src/model/track/test.rs` go past how many verdicts a track records.
+	// The unit tests in `src/model/track/test/` go past how many verdicts a track records.
 	for groups in [few, 128] {
 		let asked = read_expired(groups).await;
 		assert!(

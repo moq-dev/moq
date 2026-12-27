@@ -90,9 +90,9 @@ Baseline (2026-12-19, `origin/main` `6b7e4e562d`, measured on `azure-arm`):
     uses `Option<crate::ietf::Version>`, `lite/ietf.rs:23,135,142,192` uses
     `ietf::object::{MAX_BLOCK, check}` and `ietf::properties::MAX_FORWARDED_BYTES`,
     and `lite/publisher.rs:2378,3522` calls `ietf::flate::{egress, egress_object}`.
-  - Tests additionally reference Lite in `model/track/test.rs:19015`
+  - Tests additionally reference Lite in `model/track/test/fills.rs`
     (`SubscribeResponse`, `Version`) and `model/track/demand/tests/fold_model.rs:65`
-    (`scheduled`), and IETF in `model/track/test.rs:16,1916-1919`,
+    (`scheduled`), and IETF in `model/track/test/{writes,live_joins}.rs`,
     `model/resume/test.rs:7532`, and `model/group/test.rs:336`.
   Replace the IETF-typed slots in `model/object.rs`, `model/track.rs`, and `model/group.rs`
   with an opaque, version-agnostic wire-metadata slot exposed across crates as

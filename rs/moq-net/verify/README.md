@@ -52,7 +52,7 @@ quest gate just test resume-reader
 
 A live reader can join after a reset and drain a settled tail even when the whole copy fails.
 This needs no transition in `reader_model`, where groups arrive whole.
-[`a_received_end_settles_only_past_an_unfinished_group`](../src/model/track/test.rs) checks the
+[`a_received_end_settles_only_past_an_unfinished_group`](../src/model/track/test/endings.rs) checks the
 two readers across cache expiry. [The QUIC relay test](../../moq-relay/tests/integration/quic_sim.rs)
 checks the reset and clean close on the wire.
 

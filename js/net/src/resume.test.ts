@@ -370,7 +370,7 @@ test("a withdrawn route failing before it delivers leaves the track to its fallb
 	expect((await finished).group).toBe(2n);
 });
 
-// Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track/test.rs: a pending
+// Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track/test/routes.rs: a pending
 // refresh outlives the copy it asked, and only the logical track closing rejects it.
 test("a pending refresh moves to the next copy when the one it asked closes", async () => {
 	const { clock } = manual();

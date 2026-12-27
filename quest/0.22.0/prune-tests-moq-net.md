@@ -10,11 +10,11 @@ Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics;
 
 Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ promote this quest out of `0.24/prune-tests/` into `0.22.0` (retiring the otherwise empty `0.24/prune-tests/` epic) so `moq-net`'s ~328K test LOC is pruned now ahead of `0.23` rather than waiting behind `0.23`.
 
-Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ **delete `cargo-mutants` entirely**: prune `rs/moq-net`'s `model/` and `lite/` unit tests by direct behavioral/property/model consolidation rather than running a 4-hour/module `cargo-mutants` kill-matrix campaign (rejected: keeping `cargo-mutants` for `model/`, `lite/`, or `ietf/`). Pruning `rs/moq-net/tests/integration/`, `rs/moq-net/src/ietf/`, and redundant cases inside `rs/moq-net-tests/` is tracked independently in [moq-net-integration-and-ietf](https://github.com/moq-dev/moq/pull/14009), and the two hardcoded cap loops in `model/group/test.rs` and `model/track/test.rs` are already parameterized.
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ **delete `cargo-mutants` entirely**: prune `rs/moq-net`'s `model/` and `lite/` unit tests by direct behavioral/property/model consolidation rather than running a 4-hour/module `cargo-mutants` kill-matrix campaign (rejected: keeping `cargo-mutants` for `model/`, `lite/`, or `ietf/`). Pruning `rs/moq-net/tests/integration/`, `rs/moq-net/src/ietf/`, and redundant cases inside `rs/moq-net-tests/` is tracked independently in [moq-net-integration-and-ietf](https://github.com/moq-dev/moq/pull/14009), and the two hardcoded cap loops in `model/group/test.rs` and `model/track/test/` are already parameterized.
 
 [moq-dev/moq#11278](https://github.com/moq-dev/moq/pull/11278) trimmed the integration sweeps' first slice, and [moq-dev/moq#11319](https://github.com/moq-dev/moq/pull/11319) trimmed `model/resume/test.rs` and `kixel-net`'s `route::{relay,node}` unit tests. Apply direct behavioral consolidation to the remaining `model/` and `lite/` test piles, largest first:
 
-- `model/track/test.rs` (32k lines, 931 tests) against track properties, `gaps_model.rs`, `spans_model.rs`, `pool_model.rs`, and `resume_model.rs`.
+- `model/track/test/` (34k lines, 1,000 tests by topic) against track properties, `gaps_model.rs`, `spans_model.rs`, `pool_model.rs`, and `resume_model.rs`.
 - `model/origin/tests.rs` (14k lines, 367 tests), `model/resume/test.rs` (11.8k lines, 277 tests), and `model/group/test.rs` (4.2k lines).
 - `lite/subscriber/tests.rs` (11.0k lines), `lite/publisher/serve_group_test.rs` (9.0k lines), and `lite/publisher/tests.rs` (3.4k lines) against the `lite` accounting `klaw` models (`lite/accounting_model.rs`, `lite/publisher/accounting_model.rs`) and the `lite`/`session_lite`/`ingest`/`request` fuzz targets.
 
@@ -27,10 +27,6 @@ Report before/after test compile time, test CPU, test count, test lines, and pro
 Progress in this PR: converted `route_audit::failures::failures_at_one_instant` and `catalog_churn` to `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES`, and added them to `test/route-sweep.sh` at 1/20 scale under the `sweep` profile. The remaining `model/` and `lite/` slices proceed directly by behavioral/model consolidation above without `cargo-mutants`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Split top Rust merge-conflict test and fuzz files (moq-net track, moq-ffi, moq-mux TS export, moq-net fuzz)](/quest/0.22.0/dev-velocity/split-rust-hot-test-monoliths.md) - splits `rs/moq-net/src/model/track/test.rs` into topic submodules first so concurrent `0.22.0` PRs do not collide on the 1.2 MB monolith
 
 ## Related
 
