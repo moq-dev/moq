@@ -36,7 +36,7 @@ Steps (expand before contract):
 4. **Contract (`merge_group` removal, `release` first then `main`)**:
    - First port the contract removal onto `release`: remove `on.merge_group` and `jobs.nvidia` (which calls `queue-nvidia.yml@main`) from `release`'s `.github/workflows/queue.yml`, remove `merge_group` / `gh-readonly-queue/*` from `release`'s `.github/actions/rust-cache/action.yml`, and update `release`'s `sh/gh/queue.test.ts` and `sh/gh/setup.test.ts`.
    - Only after `release`'s `queue.yml` no longer references `queue-nvidia.yml@main`, remove `merge_group` triggers, guards, and branches from `main`'s `.github/workflows/queue.yml` (including `jobs.nvidia`), `.github/workflows/queue-build.yml` (including `NVIDIA test scope`), `.github/workflows/queue-nvidia.yml` (`merge_group` arm only; keep its `workflow_call` path used by `quest/0.24/gpu-ci.md` and `quest/0.24/release-checks.md`), and `.github/actions/rust-cache/action.yml`.
-   - Update `sh/gh/workflow-security.test.ts`, `sh/gh/alert.test.ts`, `RELEASE.md`, and `quest/0.24/release-checks.md` (retargeting its `release` candidate selection and `Release checks` evidence lookup from `merge_group` to `push` on `quest-queue/release/candidate`, plus `quest/0.24/gpu-ci.md`'s wording) to reflect guarded-candidate landings with no `merge_group` workflows remaining. Run `just gh check`.
+   - Update `sh/gh/workflow-security.test.ts`, `sh/gh/alert.test.ts`, `RELEASE.md`, and `quest/0.24/gpu-ci.md` (if any `merge_group` wording remains) to reflect guarded-candidate landings with no `merge_group` workflows remaining. Run `just gh check`.
 
 ## Waiting
 

@@ -40,7 +40,7 @@ package.
 
 ## Waiting
 
-- Maintainer: after the cut publishes, deploy moq.dev:
+- Maintainer (action): after the cut publishes, deploy moq.dev:
   - The auth server's anonymous rules match `demo/relay/prod.toml` as the two
     demo quests leave it: publish under the viewer prefix (`demo/viewer/**`
     unless a demo quest narrowed it), and no `.client/*` or `.server/**`

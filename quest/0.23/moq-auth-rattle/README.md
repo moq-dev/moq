@@ -8,7 +8,7 @@ Non-goals: graduating `js/net`, `moq-net`, `moq-mux`, or `kuic` in `0.23`, chang
 
 ## Plan
 
-This `[XL]` epic commits `0.23` to graduating `auth` only from `kixel-ai/rattle2` (retiring `rust2-wasm`), accepting the 107.8 kB gzipped JS auth bundle unconditionally and allowing public Rust API changes in `0.23` where the generated core prefers them.
+This `[XL]` epic commits `0.23` to graduating `auth` only from `kixel-ai/rattle2` (retiring `rust2-wasm`), cutting `@moq/auth` over to `rattle2`'s WasmGC web backend (~54.9 kB gzipped Wasm via ESM top-level `await load()`, half the 107.8 kB plain-JS bundle accepted on 2026-12-25) and allowing public Rust API changes in `0.23` where the generated core prefers them.
 
 Decided 2026-12-26 (maintainer):
 - ✅ Move the two non-breaking setup quests (`toolchain-and-ci.md` and `foundation-crates.md`, both `Public API: none. Wire: none.`) into [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.22.x/moq-auth-rattle/README.md) so `0.22.x` can execute them as soon as upstream `rattle2`/`kodecs` waits clear, keeping the `0.23`-breaking cutovers here (rejected: parking all four quests behind `phase = "breaking"`).
@@ -16,7 +16,7 @@ Decided 2026-12-26 (maintainer):
 Remaining `0.23` breaking cutovers (after [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.22.x/moq-auth-rattle/README.md)):
 
 1. Move `moq_auth` into `rattle/moq_auth`, cut `rs/moq-auth` over via a std-only zero-`build-dep` `build.rs`, and wire publish-time `.rs` materialization (`snek rs materialize`) into `crates.io` releases.
-2. Cut `js/auth` (`@moq/auth`) over via `rattle2`'s WasmGC web backend (`kixel-ai/rattle2#484` landed `quest/m14/web-cores.md` on `rattle2` `main`, replacing retired `snek js` / `mir2js` removed in `b5e988b06`; `js-cutover.md` remains held on a `Maintainer:` re-plan for WasmGC) with self-contained npm packaging, closing [#13783](https://github.com/moq-dev/moq/issues/13783).
+2. Cut `js/auth` (`@moq/auth`) over via `rattle2`'s WasmGC web backend (`snek js` / `mir2wasmgc`, ~54.9 kB gzipped Wasm loaded via ESM top-level `await load()`) with self-contained npm packaging, closing [#13783](https://github.com/moq-dev/moq/issues/13783).
 
 Every graduated package documents the explicit trust boundary: Rattle proves the MIR (64-bit `core`/`alloc`), while `mir2rs`, the selected `rattle2` web backend (WasmGC via `web-cores`; `mir2js` was removed in `b5e988b06`), `rustc`, JS/Wasm runtimes, and downstream tests are tested only.
 

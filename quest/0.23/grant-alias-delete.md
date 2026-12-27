@@ -14,6 +14,13 @@ Decided 2026-11-20 (maintainer, on moq-dev/moq#9251): ✅ a temporary read alias
 write alias releases before 0.22 need to read the same subtrees (rejected: shipping strict and
 upgrading an auth server with the relays it answers together).
 
+Decided 2026-12-27 (maintainer, `/quest-plan` audit of `Maintainer:` waits): ✅ delete the
+`/**` read alias everywhere in step 2 - including JWK key scopes written by `0.22` and
+non-expiring tokens - failing loudly at load with a migration note to edit `foo/**` to `foo`
+in the JWK (plain JSON) or regenerate keys and re-mint unbounded tokens before upgrading
+(rejected: keeping the `/**` read alias for JWK key scopes alone, which keeps a wildcard
+spelling alive indefinitely).
+
 The alias is `alias` in `rs/moq-auth/src/wire.rs`. In JS it is `readPrefix`, `readPrefixes`,
 `WirePrefixListSchema`, `WireAccessSchema`, `WirePublishSchema`, `writtenAccess`, `writtenPublish`,
 and `writtenScope` in `js/auth/src/wire.ts`, with their uses: `WrittenAccessSchema` and
@@ -32,7 +39,18 @@ and `writtenScope` in `js/auth/src/wire.ts`, with their uses: `WrittenAccessSche
    `public = ""`, and rewrites this quest to step 2.
 2. **Delete the read** in the version migration after that: `foo/**` and `**` are refused in
    tokens, key scopes, and grants like every other wildcard, with the message naming the
-   prefix to write. Tokens 0.22 minted with an `exp` have expired by then. Delete this quest.
+   prefix to write. `moq auth sign` caps no lifetime, so the migration note covers every token
+   still valid at the upgrade, not only unbounded ones: re-mint each that carries the alias, and
+   each still-needed token signed by a key that was regenerated. Editing a key's scope in place
+   keeps its `kid` and secret, so its bare-prefix tokens stay valid. `moq auth generate` writes
+   base64url-encoded JSON, so the note says to decode the file first; the decoded JSON can be
+   saved as is, since `Key::from_str` reads both. In `moq auth serve`
+   (`rs/moq-auth/src/serve.rs:244`), `Format::Key::parse` currently maps key parse errors to
+   `Denial::UnknownKey` and `Server::new` does not pre-check key files; validate configured
+   `--key` / `--key-dir` / `--key-set` files at startup (or log the parse error with the file path
+   and refused `/**` scope rather than returning an opaque `UnknownKey`) and add a test covering
+   a key file carrying a legacy `foo/**` scope so the refusal is genuinely loud to operators.
+   Delete this quest.
 
 `Prefix` (in `moq-net` and `@moq/net` since
 [moq-dev/moq#9800](https://github.com/moq-dev/moq/pull/9800)) refuses any `*` so a pattern
@@ -43,14 +61,7 @@ the alias: lifting them together makes `*` an ordinary path byte.
 
 ## Waiting
 
-- Maintainer: open the breaking phase of the cycle after 0.22, before step 1 lands. A
+- Maintainer (action): open the breaking phase of the cycle after 0.22, before step 1 lands. A
   change landed in that cycle's additive phase would ship in a 0.22 patch, which a relay or
   verifier from before 0.22 reads narrower. Check: `version.json` reads `"minor": "0.22"`
   and `"phase"` is `"breaking"`.
-- Maintainer: decide what step 2 does with a `/**` spelling nothing re-mints. A key scope
-  0.22 wrote, or a token it signed with no `exp`, keeps `foo/**` until someone rewrites it,
-  and deleting the read refuses it. Recommended: delete the read everywhere, with a
-  migration note to regenerate such keys (or edit `foo/**` to `foo` in the JWK, which is
-  plain JSON) and re-mint unbounded tokens before upgrading; the refusal is loud at load.
-  Rejected: keeping the read for key scopes alone, which keeps a wildcard spelling alive in
-  the one place it is never rewritten. Check: this item is answered in the Plan.
