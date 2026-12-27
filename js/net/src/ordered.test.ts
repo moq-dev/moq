@@ -1077,6 +1077,33 @@ test.each(["scoped", "stale"])("%s: an open-ended read asks a group its quiet fe
 	requests.close();
 });
 
+// A drop speaks for the live feed alone, so it leaves a copy a fetch still brings. The feed is done with
+// the group though, so a reader asks again if that copy fails rather than wait on the feed.
+test.each([false, true])("a feed's drop leaves a fetched copy still arriving, fails=%p", async (fails) => {
+	const producer = anchoredTrack();
+	const requests = producer.requests();
+	hooks.startTrack(producer, { start: 0n });
+	const ordered = producer.subscribe({ ranges: [{ start: 0n }] }).ordered();
+	hooks.timeStarts(producer, [[0n, 0n]]);
+	put(producer, 0n);
+	const fetched = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: Number.POSITIVE_INFINITY });
+	hooks.dropTrackGroups(producer, 1n, 2n, { reason: "drop" });
+	expect(fetched.closed.peek()).toBeUndefined();
+	if (fails) {
+		hooks.abortGroup(fetched, new Error("reset"));
+		expect(items(ordered)).toEqual(["group 0"]);
+		const asked = requests.requestedFill();
+		expect(await settlesWithin(asked, manual())).toBe(true);
+		(await asked)?.accept(1n)?.finish();
+		expect(items(ordered)).toEqual(["group 1"]);
+	} else {
+		fetched.finish();
+		expect(items(ordered)).toEqual(["group 0", "group 1"]);
+	}
+	ordered.close();
+	requests.close();
+});
+
 // A subscription keeps only so many of the runs it dropped, but its arrivals still say the feed is
 // past the ones it forgot: a wire fetch asks for one rather than await it forever, and awaits the
 // group between them, which the feed owes. Mirrors the Rust

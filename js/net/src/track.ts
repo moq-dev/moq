@@ -3464,6 +3464,8 @@ export class Producer {
 		// An upstream drop the runs already carry says nothing new either, so no reader wakes.
 		if (open) runs = subtractRuns(runs, this.#carrying(start, end, hole));
 		const arriving: GroupProducer[] = [];
+		const fetching: bigint[] = [];
+		const final = open === "abort" && hole.maxAge === undefined;
 		// A group still arriving may yet fail, which makes a later verdict on it news.
 		let settled = open !== undefined;
 		if (open && hole.reason !== "skip") {
@@ -3474,11 +3476,13 @@ export class Producer {
 				// A final drop ends a group still arriving, but one that finished here stays whole, as a
 				// re-sent copy the subscriber refused leaves it: naming it given up would hide it from
 				// every reader. A stale drop settles only the readers its budget covers, so it leaves a
-				// group arriving too, which another subscription sharing the copy may be delivering.
-				if (open === "abort" && hole.maxAge === undefined && closed === undefined) arriving.push(entry.group);
+				// group arriving too, which another subscription sharing the copy may be delivering. A
+				// drop speaks for the live feed alone, so a fetched copy still arriving may yet complete.
+				if (final && closed === undefined && !entry.fetched) arriving.push(entry.group);
 				else {
 					runs = removeRun(runs, key, key + 1n);
 					if (closed === undefined) settled = false;
+					if (final && closed === undefined) fetching.push(key);
 				}
 			}
 		}
@@ -3487,6 +3491,8 @@ export class Producer {
 		if (hole.maxAge === undefined) this.#fills.dropped(start, end, holeError(hole));
 		for (const run of runs) this.#setDrops(run.start, run.end, hole, source);
 		for (const group of arriving) hooks.abortGroup(group, legacyDrop(hole) ? new LegacyDrop() : holeError(hole));
+		// The feed is done with these, so a reader asks again if the fetched copy fails.
+		for (const key of fetching) this.#arrive(key);
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
 		// run out while it is held, as in Rust: arriving it would open a gap below it, dated now,
 		// which folds before a group still landing there arrives.

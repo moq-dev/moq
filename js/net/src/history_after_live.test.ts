@@ -12,11 +12,15 @@ import type { Session } from "./connection/session.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound } from "./error.ts";
 import * as Ietf from "./ietf/index.ts";
+import { Publisher } from "./ietf/publisher.ts";
+import { RangeFetch } from "./ietf/range.ts";
+import { Subscriber } from "./ietf/subscriber.ts";
 import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair, type MockTransport } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
+import { Reader } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Ordered, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -107,6 +111,7 @@ async function chain({ hops, groups, passthrough = false, maxAge = null, empty =
 		origin = next;
 	}
 	return {
+		track,
 		publish,
 		/** The broadcast as the session of each hop reads it, publisher first. */
 		remotes,
@@ -376,6 +381,169 @@ for (const [name, alpn] of [
 				expect(await read(clock, remotes[1], ALL)).toEqual(whole(25));
 			} finally {
 				close();
+			}
+		});
+	}
+}
+
+/** `stream`'s bytes, with its end held until `end` settles. */
+async function heldOpen(stream: Reader, end: Promise<void>) {
+	const bytes = await stream.readAll();
+	const rest = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			await end;
+			controller.close();
+		},
+	});
+	return new Reader(rest, bytes, stream.version);
+}
+
+// A range FETCH asked before SUBSCRIBE_OK can take the live group's key ahead of the join's fill. The
+// fill is then a duplicate, so the live tail has no head to continue, which gives up nothing the range
+// FETCH brings: whether its copy finished by then, and whichever of the fill and the tail comes first.
+for (const passthrough of [false, true]) {
+	for (const finished of [false, true]) {
+		for (const first of ["fill", "tail"] as const) {
+			test(`a draft-22 range FETCH keeps the group its join lost, passthrough=${passthrough}, finished=${finished}, first=${first}`, async () => {
+				const clock = manual();
+				const { remotes, close } = await chain({ hops: [D22, L7], groups: 25, passthrough });
+				const taken = Promise.withResolvers<void>();
+				const end = Promise.withResolvers<void>();
+				const done = { range: Promise.withResolvers<void>(), fill: Promise.withResolvers<void>() };
+				const tailed = Promise.withResolvers<void>();
+				let filling = false;
+				const { receive } = RangeFetch.prototype;
+				const { runSubscribe } = Publisher.prototype;
+				const { handleFetch, handleGroup } = Subscriber.prototype;
+				const spies = [
+					spyOn(RangeFetch.prototype, "receive").mockImplementation(async function (
+						this: RangeFetch,
+						stream,
+					) {
+						const held = await heldOpen(stream, end.promise);
+						// Every object is buffered, so the group is written up to the held end here.
+						const receiving = receive.call(this, held);
+						filling = true;
+						taken.resolve();
+						await receiving;
+						done.range.resolve();
+					}),
+					spyOn(Publisher.prototype, "runSubscribe").mockImplementation(async function (
+						this: Publisher,
+						...args
+					) {
+						await taken.promise;
+						return runSubscribe.apply(this, args);
+					}),
+					spyOn(Subscriber.prototype, "handleFetch").mockImplementation(async function (
+						this: Subscriber,
+						stream,
+					) {
+						// Only the join's fill follows the range FETCH.
+						if (!filling) return handleFetch.call(this, stream);
+						if (first === "tail") await tailed.promise;
+						await handleFetch.call(this, stream);
+						done.fill.resolve();
+					}),
+					spyOn(Subscriber.prototype, "handleGroup").mockImplementation(async function (
+						this: Subscriber,
+						...args
+					) {
+						if (first === "fill") await done.fill.promise;
+						if (finished) {
+							end.resolve();
+							await done.range.promise;
+						}
+						const handling = handleGroup.apply(this, args);
+						tailed.resolve();
+						await handling;
+						end.resolve();
+					}),
+				];
+				try {
+					expect(await read(clock, remotes[1], LATEST)).toEqual(whole(25, 24));
+					for (const spy of spies) expect(spy).toHaveBeenCalled();
+				} finally {
+					for (const gate of [taken, end, done.range, done.fill, tailed]) gate.resolve();
+					close();
+					for (const spy of spies) spy.mockRestore();
+				}
+			});
+		}
+	}
+}
+
+// The head of a live group is the join's own until its tail continues it, wherever the head has got to
+// when the tail arrives: not here yet, still being written, or written and waiting.
+for (const [name, alpn] of [
+	["draft-18", D18],
+	["draft-22", D22],
+] as [string, Alpn][]) {
+	for (const head of ["pending", "writing", "ready"] as const) {
+		test(`a live tail continues its joining head, ${name}, head=${head}`, async () => {
+			const clock = manual();
+			const { track, remotes, close } = await chain({ hops: [alpn], groups: 0, empty: true });
+			const start = Promise.withResolvers<void>();
+			const end = Promise.withResolvers<void>();
+			const landed = Promise.withResolvers<void>();
+			const tail = Promise.withResolvers<void>();
+			const { handleFetch, handleGroup } = Subscriber.prototype;
+			const fetched = spyOn(Subscriber.prototype, "handleFetch").mockImplementation(async function (
+				this: Subscriber,
+				stream,
+			) {
+				await start.promise;
+				await handleFetch.call(this, await heldOpen(stream, end.promise));
+				landed.resolve();
+			});
+			// The tail's header arrives as soon as the subscription does.
+			const tailed = spyOn(Subscriber.prototype, "handleGroup").mockImplementation(async function (
+				this: Subscriber,
+				...args
+			) {
+				await tail.promise;
+				return handleGroup.apply(this, args);
+			});
+			const at = (millis: number) => new Timestamp(FIRST + millis * 1000, Timescale.MICRO);
+			const group = track.appendGroup({ payload, timestamp: at(0) });
+			group.writeFrame({ payload, timestamp: at(1) });
+			const reader = remotes[0].track("video").subscribe(LATEST).ordered();
+			try {
+				await clock.drive(timeout(STALL, reader.info()));
+				const next = reader.nextGroup();
+				if (head !== "pending") {
+					start.resolve();
+					// Held from before the tail lands, so a copy fetched again could not stand in for it.
+					await clock.drive(timeout(STALL, next));
+				}
+				if (head === "ready") {
+					end.resolve();
+					await clock.drive(timeout(STALL, landed.promise));
+				}
+				tail.resolve();
+				// The rest of the group is all its live stream carries.
+				group.writeFrame({ payload, timestamp: at(2) });
+				group.finish();
+				track.finish();
+				await clock.drive(sleep(Duration.millis(10)));
+				start.resolve();
+				end.resolve();
+				const got = defined(await clock.drive(timeout(STALL, next)));
+				for (let frame = 0; frame < 3; frame++)
+					expect(await clock.drive(timeout(STALL, got.readFrame()))).toBeDefined();
+				expect(await clock.drive(timeout(STALL, got.readFrame()))).toBeUndefined();
+				expect(await clock.drive(timeout(STALL, reader.nextGroup()))).toBeUndefined();
+				got.close();
+				expect(fetched).toHaveBeenCalledTimes(1);
+				expect(tailed).toHaveBeenCalled();
+			} finally {
+				start.resolve();
+				end.resolve();
+				tail.resolve();
+				reader.close();
+				close();
+				fetched.mockRestore();
+				tailed.mockRestore();
 			}
 		});
 	}
