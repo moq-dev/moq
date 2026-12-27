@@ -63,8 +63,9 @@ They take effect on a relay that has [tunnels](/bin/relay/cluster#tunnels) enabl
 They count only on a connection that carries [pushes](/bin/relay/cluster#pushes). A MoQ session has none, and one granted nothing else is refused.
 
 - They take bare prefixes and no bitrate cap, and no verb implies another.
-- Unlike tunnel rights, JWT claims, key scopes, and `moq auth serve` policies can hold them: `moq auth sign --push inbox`.
-- Relays up to 0.22.6 do not know these fields: 0.22 releases refuse a grant naming one, and `moq auth serve` does not check. Sign tokens with them only once your relays, auth servers, and other verifiers are newer.
+- JWT claims and key scopes can grant these rights, as in `moq auth sign --push inbox`.
+- In `moq auth serve`, use `--public-push` and `--public-listen` for anonymous sessions or `--mtls-push` and `--mtls-listen` for verified certificates. In TOML, set `push` and `listen` under `[public]` or `[mtls]`.
+- Relays 0.22.0 through 0.22.6 refuse the entire grant if it includes either field. Earlier relays ignore them. Upgrade relays, auth servers, and verifiers before granting these rights. `moq auth serve` does not check relay versions.
 
 ### Connection metadata
 
@@ -193,7 +194,9 @@ cert = "/etc/moq/relay.pem"
 key = "/etc/moq/relay.key"
 ```
 
-With `moq auth serve`, set default mTLS rights via flags (`--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh) or per-certificate rules in a watched TOML file keyed by SHA-256 hash of any certificate in the verified chain (leaf, intermediate, or root):
+In the TOML file watched by `moq auth serve`, key each certificate rule by the SHA-256 hash of a leaf, intermediate, or root. The match nearest the leaf wins. Each omitted role inherits its server-wide `[mtls]` grant. Set a role to `[]` to deny it, or all four to `[]` to revoke the certificate.
+
+The `push` and `listen` keys in certificate rules require `moq` (`moq-cli`) 0.22.12 or later. On older versions, omit both keys or the server will reject the file on reload.
 
 ```toml
 # moq auth serve /etc/moq/auth.toml
@@ -208,12 +211,16 @@ link = "peer"
 [mtls.certificates.3f2a...]    # Scope an intermediate CA or specific leaf
 publish = { path = ["affiliate-a"], rate = 20000000 }
 subscribe = ["affiliate-a"]
+push = []
+listen = []
 link = "none"
 tier = "affiliate-a"
 
 [mtls.certificates.9c41...]    # Revoke a single leaf certificate
 publish = []
 subscribe = []
+push = []
+listen = []
 ```
 
 `link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial`, trusts it on who opened the tunnels it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.
