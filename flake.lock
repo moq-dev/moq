@@ -52,6 +52,22 @@
     },
     "nixpkgs_2": {
       "locked": {
+        "lastModified": 1744536153,
+        "narHash": "sha256-awS2zRgF4uTwrOKwwiJcByDzDOdo3Q1rPZbiHQg/N38=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "18dd725c29603f582cf1900e0d25f9f1063dbf11",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_3": {
+      "locked": {
         "lastModified": 1796122893,
         "narHash": "sha256-yWdn0ZJynCd2MH6Phnh4CBRNBgvkEQt07eGAvPh0yQ8=",
         "owner": "NixOS",
@@ -96,7 +112,7 @@
           "swole",
           "flake-utils"
         ],
-        "nixpkgs": "nixpkgs_2",
+        "nixpkgs": "nixpkgs_3",
         "nixpkgs-bun": "nixpkgs-bun",
         "rust-overlay": "rust-overlay_2",
         "token-max": "token-max_2",
@@ -133,17 +149,14 @@
     },
     "rust-overlay": {
       "inputs": {
-        "nixpkgs": [
-          "quest",
-          "nixpkgs"
-        ]
+        "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1798188568,
-        "narHash": "sha256-zR9G53h4TAvsmN52sMBS+rL/vtlmomckxqg9Fj0D1aY=",
+        "lastModified": 1798273644,
+        "narHash": "sha256-oU9IMC79Amgv5Jl6PtP6srMdS56c/ApC9rKzVBIEIxg=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "cd348bd66904e06aa4b086710f02488146d47b65",
+        "rev": "88bc42d9c5909c2ef279c8231f6f128805dae3a8",
         "type": "github"
       },
       "original": {
