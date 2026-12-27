@@ -66,7 +66,9 @@ const room = new Room({ origin: connection.origin, viewers: connection.viewers, 
 // the playing timestamps and receive stats.
 ```
 
-`Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
+Both broadcasts default to `onDemand: "retain"`. Video encodes while published, so late viewers can fetch recent frames. Audio retains raw samples until someone listens. Set `onDemand` to `"off"` to encode both continuously or `"all"` to encode video only when watched. These modes leave capture open. Override either broadcast with `camera.onDemand` or `screen.onDemand`.
+
+For example, pass `screen: { onDemand: "all", video: { renditions: { slides: { frameRate: 15 } } } }` to `Local` for a single on-demand video track. The map replaces `video/hd` (1080p) and `video/sd` (540p). The picker requests at most 1920×1080 and prefers 30 fps unless you provide `screen.video.constraints`. See the [three-rendition example](https://moq.dev/lib/js/room#screen-sharing-and-on-demand-encoding).
 
 A browser can fail to encode video while the device itself stays live. `local.camera.error` and `local.screen.error` report the failure, and their `retry()` restarts the failed renditions without reopening the device.
 

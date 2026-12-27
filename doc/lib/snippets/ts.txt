@@ -26,6 +26,11 @@ declare const broadcast: Publish.Broadcast, englishTrack: Publish.Audio.StreamTr
 import * as Publish from "@moq/publish";
 declare const broadcast: Publish.Broadcast;
 @@ doc/lib/js/room.md#2
+import { Local } from "@moq/room";
+import { Path } from "@moq/net";
+declare const connection: import("@moq/net").Connection;
+declare const shareButton: HTMLButtonElement;
+@@ doc/lib/js/room.md#3
 import type { Local } from "@moq/room";
 declare const local: Local;
 declare const form: HTMLFormElement;

@@ -48,6 +48,36 @@ const room = new Room({
 - **Chat**: `Chat` adds a text chat track with ten seconds of history; see [Chat](#chat).
 - **Bundled apps and strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#hosted-assets) and [publish](/lib/js/publish#hosted-assets).
 
+## Screen sharing and on-demand encoding
+
+By default, both broadcasts use `onDemand: "retain"`. Video encodes continuously while published, so late viewers can fetch recent frames. Audio waits for a subscriber and retains raw samples. Choose `"off"` to encode both continuously or `"all"` to make video wait too. With `"all"`, viewers miss video from before the first subscription. Capture stays open in every mode.
+
+Set `onDemand` on `Local` or override it per broadcast with `camera.onDemand` or `screen.onDemand`. Each accepts a value or a signal. For example, keep the camera on the default and let viewers request a detailed screen image for text or smoother motion at a lower resolution.
+
+```ts
+const local = new Local({
+    origin: connection.origin,
+    bandwidth: connection.allocator,
+    identity: Path.from("alice"),
+    screen: {
+        onDemand: "all",
+        video: {
+            constraints: { width: { max: 3840 }, height: { max: 2160 }, frameRate: { ideal: 60 } },
+            renditions: {
+                "video/uhd": { maxPixels: 3840 * 2160, frameRate: 15 },
+                "video/hd": { maxPixels: 1920 * 1080, frameRate: 60 },
+                "video/sd": { maxPixels: 960 * 540, frameRate: 30 },
+            },
+        },
+    },
+});
+local.enabled.set(true);
+// Call from a user gesture to open the picker.
+shareButton.onclick = () => local.screen.enabled.set(true);
+```
+
+The picker normally requests at most 1920×1080 and prefers 30 fps. All renditions share that capture, so their resolution and frame rate depend on the selected surface and browser. A custom map replaces the default `video/hd` (1080p) and `video/sd` (540p) tracks. Supply at least one nonempty name and avoid `audio` and `catalog.json`.
+
 ## Chat
 
 Chat is one more track on the broadcast that carries your camera, so it needs no extra token grant. Messages carry no sender: whose broadcast they arrive on says who wrote them.
