@@ -29,12 +29,9 @@ Implementation steps (`kodecs-mpegts` 0.2.0 is published on crates.io, [moq-dev/
 
 Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error>` stays until `0.23.0`). Wire: none.
 
-## Required
-
-- [Schedule MPEG-TS slots as they are read](/quest/0.22.x/ts-schedule.md) - security fixes to `schedule.rs` land before `kodecs-mpegts` moves it
-
 ## Related
 
+- Schedule MPEG-TS slots as they are read (ts-schedule, landed in [#14631](https://github.com/moq-dev/moq/pull/14631)) - its security fixes to `schedule.rs` and `ts_schedule` burst benchmark have to be ported to `kodecs-mpegts` before the local copy goes
 - Fix semantic TS import corruption, unbounded SI, and broadcast resilience (ts-import-bugs, landed in #10982) - ready `m3` PRs land before extraction starts
 - TS SI tables repeat on the schedule's grid (ts-si-grid, landed in #10987) - ready `m3` PR lands before extraction starts
 - Harden TS passthrough memory, stall shedding, warm stitch, and follower priming (ts-passthrough-hardening, landed in #10986) - ready `m3` PR lands before extraction starts

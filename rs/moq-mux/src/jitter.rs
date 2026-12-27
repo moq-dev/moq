@@ -573,7 +573,8 @@ pub(crate) struct Ready<K, T> {
 	pub deadline: Instant,
 	/// Whether it is the first frame of its track to go out.
 	pub first: bool,
-	bytes: usize,
+	/// What it held of its track's byte budget ([`Arrival::cost`]).
+	pub bytes: usize,
 	place: Place,
 }
 

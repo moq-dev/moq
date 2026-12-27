@@ -60,7 +60,8 @@ async fn reexport(spans: &[Span<'_>], intervals: u64) -> Vec<Table> {
 enum Feed {
 	/// Publish each span at its time on the source clock.
 	Live,
-	/// Push revisions as soon as the export waits, so they can replace unsettled tables.
+	/// Push revisions as soon as the first tables are queued, before any slot goes out, so they can
+	/// replace them.
 	Buffered { rate: u64 },
 }
 
@@ -133,9 +134,20 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u6
 					Feed::Buffered { rate } => opened.with_mux_rate(rate).unwrap(),
 				};
 				let export = export.insert(opened.with_replay());
-				// The first frame out carries the tables built from this span alone.
-				let first = kio::clock::timeout(DELAY * 2, export.next()).await;
-				frames.push(first.expect("a first frame").unwrap().unwrap());
+				match feed {
+					// The first frame out carries the tables built from this span alone.
+					Feed::Live => {
+						let first = kio::clock::timeout(DELAY * 2, export.next()).await;
+						frames.push(first.expect("a first frame").unwrap().unwrap());
+					}
+					Feed::Buffered { .. } => {
+						while !export.queued() {
+							let out = kio::clock::timeout(Duration::from_millis(1), export.next()).await;
+							assert!(out.is_err(), "a slot went out before the tables were seen queued");
+						}
+						continue;
+					}
+				}
 				export
 			}
 		};
@@ -1529,18 +1541,13 @@ async fn a_pmt_moved_before_its_tables_go_out_moves_every_copy() {
 	let span = Span {
 		streams: &[(AUDIO, AUDIO_PID, &[])],
 	};
-	// The slow multiplex its span measures: the audio's own floor lets the first copies out before
-	// the move lands.
-	// Whether the first unit out already leads with the tables depends on where its pack starts
-	// against the join, so the first assert checks the opening leaves them queued behind it.
 	let frames = reexport_frames(
 		&[(PMT_PID, &span), (MOVED_PMT_PID, &span)],
 		OPENING,
 		25,
-		Feed::Buffered { rate: 75_200 },
+		Feed::Buffered { rate: 150_400 },
 	)
 	.await;
-	assert!(pats(&frames[..1]).is_empty(), "the tables went out before the move");
 	assert_eq!(pats(&frames), [(0, MOVED_PMT_PID)]);
 	assert_eq!(
 		layouts(&tables(&frames, MOVED_PMT_PID)),

@@ -4243,12 +4243,24 @@ fn publish_sdt_within(
 	catalog: &mut crate::catalog::Producer<tscat::Ext>,
 	limit: Duration,
 ) -> moq_net::track::Producer {
+	publish_sdt_sections(broadcast, catalog, limit, &[&[0xaa; 8]])
+}
+
+/// [`publish_sdt_within`] of a section for each of `bodies`.
+pub(super) fn publish_sdt_sections(
+	broadcast: &mut moq_net::broadcast::Producer,
+	catalog: &mut crate::catalog::Producer<tscat::Ext>,
+	limit: Duration,
+	bodies: &[&[u8]],
+) -> moq_net::track::Producer {
+	let last = bodies.len() as u8 - 1;
+	let sections = (0..)
+		.zip(bodies)
+		.map(|(number, body)| make_long_section(0x42, 1, 0, number, last, body));
+	let sections: Vec<u8> = sections.flatten().collect();
 	let mut track = broadcast.create_track("0x0011-0x42.si", timed()).unwrap();
 	track
-		.write_frame(moq_net::frame::Frame::new(
-			Timestamp::ZERO,
-			Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8])),
-		))
+		.write_frame(moq_net::frame::Frame::new(Timestamp::ZERO, Bytes::from(sections)))
 		.unwrap();
 	catalog
 		.modify(None)

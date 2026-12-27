@@ -105,12 +105,17 @@ const MAX_MUX_RATE: u64 = 1_000_000_000;
 /// Default catalog padding ceiling, based on the DVB-ASI 270 Mb/s line rate.
 pub const DEFAULT_MAX_MUX_RATE: u64 = 270_000_000 * 8 / 10 * 188 / 190;
 
+/// The slowest multiplex an export pads to: two packets a slot, the clock's and one more, or what
+/// it carries would never go out.
+const MIN_MUX_RATE: u64 = 2 * schedule::PACKET;
+
 /// The multiplex a source that recorded `rate` is padded to: a packet a slot more, for the
-/// export's own framing. Every slot carries a clock, and a PES holds no more than the decoder
-/// buffer, where a source may clock only each PES and pack more: FFmpeg's default audio has no
-/// nulls and a clock only every 186 ms, so its recorded rate has no room for either.
+/// export's own framing, and at least [`MIN_MUX_RATE`]. Every slot carries a clock, and a PES
+/// holds no more than the decoder buffer, where a source may clock only each PES and pack more:
+/// FFmpeg's default audio has no nulls and a clock only every 186 ms, so its recorded rate has no
+/// room for either.
 fn padded(rate: u64) -> u64 {
-	rate.saturating_add(schedule::PACKET)
+	rate.saturating_add(schedule::PACKET).max(MIN_MUX_RATE)
 }
 
 /// The multiplex a padded export needs when its delay is too short to send audio a slot ahead:
@@ -311,6 +316,8 @@ where
 	/// SI muxed with frames still packed, which rides ahead of the next unit queued, so it
 	/// goes out in the order it was written.
 	tables: Vec<u8>,
+	/// What [`Self::tables`] hold of their tracks' budgets.
+	tables_held: Vec<schedule::Charge>,
 	/// The program tables are due ahead of the next unit queued.
 	psi_due: bool,
 	/// The program tables changed, so the next frame muxed is a tune-in point that leads with them.
@@ -357,6 +364,8 @@ where
 	/// Output bytes ready to hand out, one frame per grid slot, each with what it tells
 	/// [`Export::stats`] once returned.
 	queue: VecDeque<(Frame, Tally)>,
+	/// The slots still to lay behind [`Self::queue`], laid as it is read ([`Export::lay`]).
+	laying: Option<Laying>,
 	/// The rate to pad the output to with null packets, in bits per second: the
 	/// builder override when set, else the catalog's recorded multiplex rate, else
 	/// none and the output is unpadded ([`Schedule`]).
@@ -400,6 +409,26 @@ where
 	/// Warns while the video is rotated.
 	rotation: crate::container::rotation::Unsupported,
 }
+
+/// Settled slots still to be laid ([`Export::lay`]).
+#[derive(Clone, Copy)]
+struct Laying {
+	/// The first slot a frame still to be muxed could be due in, `None` when nothing more is coming.
+	known: Option<u128>,
+	/// The program clock runs through slots without media.
+	continuous: bool,
+	/// Every source had ended when they settled, so a unit may go out late.
+	ended: bool,
+}
+
+/// How many slots [`Export::lay`] keeps queued: the one going out, and the one after it, which it
+/// is spread up to.
+const LAID: usize = 2;
+
+/// How many frames a track may have in the schedule, which goes over every unit it holds to lay a
+/// slot. A frame enters only once it may go out, so the 10 s of video a receiver may hold at 300
+/// frames a second fit.
+const MAX_QUEUED: usize = 4_096;
 
 struct Loss {
 	tracks: Vec<(Name, crate::Error)>,
@@ -491,6 +520,8 @@ struct Queued {
 	pes: Option<PesStart>,
 	/// Counts its payload once the unit carrying it goes out.
 	bill: moq_net::stats::Bill,
+	/// What it holds of [`Track::budget`] once the jitter buffer let it go.
+	held: schedule::Held,
 }
 
 /// The PES an audio frame may share ([`Track::pack_start`]): the place of its first frame on
@@ -590,6 +621,13 @@ struct Track {
 	decode_floor: Floor,
 	/// The largest frame payload read, which sizes an [`AudioFloor`] and a [`Self::demand`].
 	largest: usize,
+	/// What its frames hold from the jitter buffer until the output carrying them has gone out,
+	/// charged as they were there: payload and parameter sets, which a keyframe writes out in full.
+	/// Each counts for a [`MAX_QUEUED`]th at least, and the SI muxed ahead of it on its own.
+	budget: schedule::Budget,
+	/// What its [`Self::parked`] frames hold, apart from [`Self::budget`], which they join as they
+	/// join the schedule.
+	waiting: schedule::Budget,
 	/// How long the last frame muxed lasts, if it may share a PES ([`Self::samples`]).
 	cadence: Option<Duration>,
 	/// How far its program's schedule runs ahead of the media's timeline ([`Schedule::origin`]).
@@ -659,6 +697,8 @@ impl Track {
 			released: None,
 			decode_floor: EARLIEST_DTS,
 			largest: 0,
+			budget: schedule::Budget::default(),
+			waiting: schedule::Budget::default(),
 			cadence: None,
 			origin,
 		}
@@ -684,6 +724,11 @@ impl Track {
 
 	fn failed(&self) -> bool {
 		self.read == Read::Ended && self.source.lost()
+	}
+
+	/// Whether its frames in the schedule hold as much as the jitter buffer lets a track hold.
+	fn over_budget(&self) -> bool {
+		self.budget.held() >= jitter::MAX_BYTES
 	}
 
 	/// The avcC/hvcC the source reads video under, parsed only when the source replaces it, since
@@ -850,7 +895,12 @@ impl Track {
 		// The source has nothing more to read right now, rather than more held back for room.
 		let mut silent = false;
 		loop {
-			if !input.waiting_for_header && input.jitter.full(&self.key, waiter) {
+			// What the schedule sends makes room, on the timer of the slot that does. A default
+			// multiplex at its ceiling holds less over the longest a level's CPB reaches.
+			if !input.waiting_for_header
+				&& (input.jitter.full(&self.key, waiter)
+					|| self.budget.held() + self.waiting.held() >= jitter::MAX_BYTES)
+			{
 				let _ = self.source.poll_received(waiter);
 				break;
 			}
@@ -977,7 +1027,7 @@ impl Track {
 	/// The receiver's buffers for the track's PID, if the T-STD gives it any.
 	fn buffer(&self) -> Option<Buffer> {
 		match self.kind {
-			Kind::Video(_) => self.timing.buffer(),
+			Kind::Video(_) => self.timing.buffer(self.padded),
 			_ => self.buffer,
 		}
 	}
@@ -1258,6 +1308,10 @@ impl Track {
 		};
 		// Two's complement, so the 33-bit mask wraps a DTS before zero as it would a later one.
 		let dts = dts.map(|ticks| ticks as u64);
+		if let Some(record) = &record {
+			let sets = if frame.keyframe { record.prefix.len() } else { 0 };
+			self.timing.load(nanos(decode), frame.payload.len() + sets);
+		}
 		let (key, pes) = self.release_key(decode, jitter, &pending)?;
 		let Pending {
 			frame,
@@ -1327,6 +1381,7 @@ impl Track {
 				record,
 				pes,
 				bill: self.source.bill(),
+				held: self.budget.hold(0),
 			},
 		};
 		if jitter.push(self.key.clone(), arrival)? == Push::Late {
@@ -1359,6 +1414,19 @@ struct Timing {
 	reorder: Option<usize>,
 	/// The HRD its SPS declares.
 	hrd: Option<Hrd>,
+	/// The pictures read since the SPS declared it.
+	load: Load,
+}
+
+/// How far the pictures read under an HRD have filled its rate.
+#[derive(Default)]
+struct Load {
+	/// When Rx has passed on the last of them, in nanoseconds on the schedule's timeline.
+	free: u128,
+	/// When the last decodes.
+	decode: Option<u128>,
+	/// One could not be passed on by its decode time however far ahead it went.
+	over: bool,
 }
 
 impl Timing {
@@ -1398,32 +1466,72 @@ impl Timing {
 		self.declared = description.and_then(|d| declared_reorder(stream_type, d));
 		self.fields = description.is_some_and(|d| declared_fields(stream_type, d));
 		self.hrd = description.and_then(|d| declared_hrd(stream_type, d));
+		self.load = Load::default();
 		tracing::debug!(track = %name, reorder = ?self.bound(), "video reordering declared");
+	}
+
+	/// Count a picture of `bytes` decoding at `decode` nanoseconds against the HRD's Rx: its packets
+	/// go out no sooner than the HRD's buffer delay, or the picture before it, lets them.
+	fn load(&mut self, decode: u128, bytes: usize) {
+		let (Some(hrd), Some(level)) = (self.hrd, self.level) else {
+			return;
+		};
+		// A timeline that stepped back starts over.
+		let last = self.load.decode.replace(decode).filter(|&last| last <= decode);
+		if last.is_none() {
+			self.load.free = 0;
+		}
+		// The slot it is released in opens up to two slots ahead of that.
+		let ahead = fill(hrd.cpb_size, hrd.bit_rate).as_nanos() + 2 * PCR_INTERVAL.as_nanos();
+		let start = decode.min(last.unwrap_or(decode)).saturating_sub(ahead);
+		// Its PES header and stuffing are left out, so this never overstates what it sends.
+		let packets = bytes.div_ceil(schedule::PAYLOAD).max(1) as u128;
+		let passed = packets * TsPacket::SIZE as u128 * 8 * 1_000_000_000 / u128::from(level.rx(hrd.bit_rate).max(1));
+		self.load.free = self.load.free.max(start) + passed;
+		if self.load.free > decode && !std::mem::replace(&mut self.load.over, true) {
+			tracing::debug!(bit_rate = hrd.bit_rate, "the HRD's rate cannot drain the video");
+		}
+	}
+
+	/// The HRD a padded output keeps to: none whose rate cannot drain the stream, as its pictures
+	/// overrun it ([`Self::load`]) or it passes on less than two packets a slot, the clock's and
+	/// one more. A padded output spaces every packet at Rx, so it would never catch up.
+	fn drained(&self) -> Option<Hrd> {
+		let level = self.level?;
+		(self.hrd).filter(|hrd| !self.load.over && level.rx(hrd.bit_rate) >= MIN_MUX_RATE)
 	}
 
 	/// The receiver's buffers (H.222.0 2.14.3.1, 2.17.2): EB is the HRD's CPB, else the
 	/// level's; the transport buffer drains at Rx, scaled from the HRD's BitRate or else the
 	/// level's; and MB passes payload on into EB at the level's Rbx whatever the HRD declares.
 	/// EB reaches the HRD's buffer delay ahead, else what the level's CPB holds at its top rate.
-	fn buffer(&self) -> Option<Buffer> {
+	/// A `padded` output keeps to the HRD only while it drains ([`Self::drained`]).
+	fn buffer(&self, padded: bool) -> Option<Buffer> {
 		let level = self.level?;
-		let (bit_rate, cpb) = match self.hrd {
+		let hrd = match padded {
+			true => self.drained(),
+			false => self.hrd,
+		};
+		let (bit_rate, cpb) = match hrd {
 			Some(hrd) => (hrd.bit_rate, hrd.cpb_size),
 			None => (level.bit_rate, level.cpb),
 		};
 		Some(Buffer {
-			rate: bit_rate.saturating_mul(level.factor.0) / level.factor.1,
+			rate: level.rx(bit_rate),
 			leak: Some(level.leak),
 			size: Some(usize::try_from(cpb / 8).unwrap_or(usize::MAX)),
 			transport: 512,
-			reach: self.buffer_delay().unwrap_or_else(|| fill(level.cpb, level.leak)),
+			reach: match hrd {
+				Some(hrd) => fill(hrd.cpb_size, hrd.bit_rate),
+				None => fill(level.cpb, level.leak),
+			},
 		})
 	}
 
-	/// How long the HRD's CPB takes to fill at its rate: how far ahead of its decode time the
-	/// source may send a picture, so the export has to as well.
+	/// How long the CPB of the HRD a padded output keeps to takes to fill at its rate: how far
+	/// ahead of its decode time the source may send a picture, so the export has to as well.
 	fn buffer_delay(&self) -> Option<Duration> {
-		self.hrd.map(|hrd| fill(hrd.cpb_size, hrd.bit_rate))
+		self.drained().map(|hrd| fill(hrd.cpb_size, hrd.bit_rate))
 	}
 
 	/// How the decode clock bounds the reordering, from the SPS and the catalog
@@ -2015,6 +2123,20 @@ impl<S: Stream> Program<S>
 where
 	S::Ext: catalog::Catalog,
 {
+	/// The SI waiting for the next unit queued, which holds its budget from here on.
+	fn take_tables(&mut self) -> Vec<u8> {
+		for held in self.tables_held.drain(..) {
+			self.schedule.bill(held);
+		}
+		std::mem::take(&mut self.tables)
+	}
+
+	/// Whether no frame may join the schedule until some of it goes out: a track holds its whole
+	/// budget there.
+	fn full(&self) -> bool {
+		self.tracks.values().any(Track::over_budget) && !self.schedule.is_empty()
+	}
+
 	/// The largest frame track `name` has read.
 	fn largest(&self, name: &Name) -> u64 {
 		self.tracks.get(name).map_or(0, |track| track.largest as u64)
@@ -2117,6 +2239,7 @@ where
 			pat_version: VersionNumber::default(),
 			flagged: None,
 			tables: Vec::new(),
+			tables_held: Vec::new(),
 			psi_due: false,
 			revised: false,
 			delay,
@@ -2140,6 +2263,7 @@ where
 			slot_timer: None,
 			replay: false,
 			queue: VecDeque::new(),
+			laying: None,
 			liveness: Default::default(),
 			rotation: Default::default(),
 			video_start: None,
@@ -2286,7 +2410,8 @@ where
 	/// constant-rate source, and for as long as the delay is too short to send audio ahead at it.
 	///
 	/// This explicit rate takes precedence over the catalog padding ceiling. Use zero for unpadded output. Returns an error for a nonzero rate at or below one PCR
-	/// packet per slot (60,160 b/s) or above 1 Gb/s.
+	/// packet per slot (60,160 b/s) or above 1 Gb/s. A rate under two packets per slot (120,320 b/s)
+	/// pads to that, room for the clock and one more.
 	pub fn with_mux_rate(mut self, rate: u64) -> crate::Result<Self> {
 		ensure_supported!(
 			rate == 0 || (schedule::PACKET + 1..=MAX_MUX_RATE).contains(&rate),
@@ -2294,7 +2419,7 @@ where
 			schedule::PACKET + 1
 		);
 		self.program.mux_rate_override = Some(rate);
-		let rate = (rate != 0).then_some(rate);
+		let rate = (rate != 0).then_some(rate.max(MIN_MUX_RATE));
 		self.program.mux_rate = rate;
 		self.program.lead_rate(rate);
 		self.program.schedule.set_rate(rate);
@@ -2347,7 +2472,7 @@ where
 
 	fn poll_frame(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
 		if self.spread.is_some() {
-			return self.poll_output(waiter).map(Ok);
+			return self.poll_output(waiter);
 		}
 		if self.pending.is_some() {
 			self.stop_old(waiter)?;
@@ -2433,10 +2558,24 @@ where
 			}
 		}
 		loop {
-			if let Some(out) = ready!(self.poll_output(waiter)) {
+			if let Some(out) = ready!(self.poll_output(waiter)?) {
 				return Poll::Ready(Ok(Some(out)));
 			}
 			self.settle()?;
+			// Nothing more joins the schedule while a track holds its whole budget. Its slots go out on
+			// their timer, or where only a frame settles them, as without a delay, one by one here:
+			// that track reads none until some do. What still comes for them goes out late.
+			if self.program.full() {
+				if self.slot_due().is_some() {
+					break;
+				}
+				if let Some((_, known)) = self.program.schedule.upcoming(false) {
+					self.lay(Some(known))?;
+				}
+				if !self.program.queue.is_empty() {
+					continue;
+				}
+			}
 			let ready = match self.held.take() {
 				Some(ready) => ready,
 				None => match self.hold_for_video().poll_next(waiter) {
@@ -2484,23 +2623,28 @@ where
 				self.jitter.discard(&ready);
 			} else {
 				let decode = nanos(ready.item.decode);
-				self.lay_before(nanos(ready.item.key))?;
-				match self.list(&name)? {
-					true => self.mux(&name, ready.item)?,
-					false => self
-						.program
-						.tracks
-						.get_mut(&name)
-						.expect("a listed track")
-						.parked
-						.push_back(ready.item),
+				if !self.lay_before(nanos(ready.item.key))? {
+					self.held = Some(ready);
+					continue;
+				}
+				let mut item = ready.item;
+				let bytes = ready.bytes.max(jitter::MAX_BYTES / MAX_QUEUED);
+				let listed = self.list(&name)?;
+				let track = self.program.tracks.get_mut(&name).context("missing track")?;
+				if listed {
+					item.held = track.budget.hold(bytes);
+					self.mux(&name, item)?;
+				} else {
+					item.held = track.waiting.hold(bytes);
+					track.parked.push_back(item);
 				}
 				if self.program.delay.is_zero() {
 					// Without a clock to lay slots on, a frame settles every slot before its own: a
 					// later frame decodes no earlier, so it can be due no earlier than this, less the
 					// longest drain of any track.
 					let drain = self.max_drain();
-					self.lay(Some(schedule::slot(decode.saturating_sub(drain.as_nanos()))))?;
+					let known = schedule::slot(decode.saturating_sub(drain.as_nanos()));
+					self.lay(Some(known))?;
 				}
 			}
 			if self.program.queue.is_empty() && !self.jitter.is_committed() {
@@ -2538,10 +2682,16 @@ where
 		// running on an empty schedule nothing else would send it on before it is due.
 		if self.program.schedule.is_empty() {
 			self.flush_packs(|_, _| true)?;
+		} else if !self.clock_running()
+			&& let Some(index) = self.program.schedule.skip()
+		{
+			// Nor would a clock skipping to a unit due after it.
+			let lead = schedule::slot(self.budget().as_nanos());
+			self.flush_packs(|_, due| due <= index + lead)?;
 		}
 		self.lay_due(waiter)?;
 		self.settle()?;
-		if let Some(out) = ready!(self.poll_output(waiter)) {
+		if let Some(out) = ready!(self.poll_output(waiter)?) {
 			return Poll::Ready(Ok(Some(out)));
 		}
 
@@ -2562,7 +2712,7 @@ where
 			if self.slot_due().is_none() {
 				self.lay(None)?;
 			}
-			if let Some(out) = ready!(self.poll_output(waiter)) {
+			if let Some(out) = ready!(self.poll_output(waiter)?) {
 				return Poll::Ready(Ok(Some(out)));
 			}
 			if !self.program.schedule.is_empty() {
@@ -2639,10 +2789,11 @@ where
 	}
 
 	/// Write the next run, keeping the current slot on its own clock until it has gone out.
-	fn poll_output(&mut self, waiter: &kio::Waiter) -> Poll<Option<Frame>> {
+	fn poll_output(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
 		if self.spread.is_none() {
+			self.relay()?;
 			let Some((frame, tally)) = self.program.queue.pop_front() else {
-				return Poll::Ready(None);
+				return Poll::Ready(Ok(None));
 			};
 			let index = tally.index;
 			let following = self
@@ -2682,8 +2833,8 @@ where
 		let sent = spread.sent() / TsPacket::SIZE;
 		while tally.charges.front().is_some_and(|(through, _)| *through <= sent) {
 			let (_, charges) = tally.charges.pop_front().expect("a completed unit");
-			for (bill, bytes) in charges {
-				bill.deliver(bytes);
+			for charge in charges {
+				charge.bill.deliver(charge.bytes);
 			}
 		}
 		self.program.last_output = Some(run.timestamp);
@@ -2692,7 +2843,7 @@ where
 			..run
 		};
 		if spread.deadline().is_some() {
-			return Poll::Ready(Some(run));
+			return Poll::Ready(Ok(Some(run)));
 		}
 
 		let (_, tally) = self.spread.take().expect("the finished slot");
@@ -2704,7 +2855,7 @@ where
 		for pid in tally.units {
 			self.program.liveness.delivered(pid, 1);
 		}
-		Poll::Ready(Some(run))
+		Poll::Ready(Ok(Some(run)))
 	}
 
 	/// The trailing SI frame for end of stream. Ordinary tables repeat once; clock
@@ -3210,7 +3361,7 @@ where
 			(self.program.mux_rate_override.is_none() && catalog_rate != 0 && self.program.delay < 2 * PCR_INTERVAL)
 				.then(|| AudioFloor::new(padded(catalog_rate), &catalog, &mut self.program.names));
 		let mux_rate = match (self.program.mux_rate_override, &self.program.audio_floor) {
-			(Some(rate), _) => (rate != 0).then_some(rate),
+			(Some(rate), _) => (rate != 0).then_some(rate.max(MIN_MUX_RATE)),
 			(None, Some(floor)) => Some(floor.rate(|name| self.program.largest(name))),
 			(None, None) => (catalog_rate != 0).then_some(catalog_rate).map(padded),
 		};
@@ -3900,6 +4051,12 @@ where
 		Some(pid)
 	}
 
+	/// Whether the schedule holds units still to go out.
+	#[cfg(test)]
+	pub(super) fn queued(&self) -> bool {
+		self.program.schedule.queued()
+	}
+
 	#[cfg(test)]
 	pub(super) fn holding_replacement(&self) -> bool {
 		self.held
@@ -4288,6 +4445,7 @@ where
 			flagged.clear();
 		}
 		self.program.queue.clear();
+		self.program.laying = None;
 		self.program.video_pts = None;
 		self.program.last_pts = None;
 		self.program.last_psi = None;
@@ -4301,6 +4459,7 @@ where
 		self.program.video_start = None;
 		self.program.pcr_discontinuity = true;
 		self.program.tables.clear();
+		self.program.tables_held.clear();
 		if let Some(psi) = &mut self.program.psi {
 			psi.sending.clear();
 			psi.laid = psi.out.clone();
@@ -4633,15 +4792,15 @@ where
 	}
 
 	/// List `name` in the PMT ahead of its first frame: `false` while it waits for its PID,
-	/// which a stream the catalog dropped still holds. That stream is no longer read, so only
-	/// what it already holds drains ahead of this one ([`Self::settle`]).
+	/// which a stream the catalog dropped still holds, or behind frames that did. That stream is
+	/// no longer read, so only what it already holds drains ahead of this one ([`Self::settle`]).
 	fn list(&mut self, name: &Name) -> Result<bool> {
 		let track = self.program.tracks.get(name).context("missing track")?;
-		if track.listed {
-			return Ok(true);
-		}
 		if !track.parked.is_empty() {
 			return Ok(false);
+		}
+		if track.listed {
+			return Ok(true);
 		}
 		let pid = track.pid;
 		if let Some((holder, track)) = self
@@ -4664,9 +4823,10 @@ where
 	}
 
 	/// Retire PIDs after failed or withdrawn tracks drain, and list the tracks waiting
-	/// for those PIDs ([`Self::list`]).
+	/// for those PIDs ([`Self::list`]). Their parked frames join the schedule while it has room.
 	fn settle(&mut self) -> Result<()> {
-		if self.program.psi.is_none() {
+		// Nothing is muxed behind slots still to be laid.
+		if self.program.psi.is_none() || self.program.laying.is_some() {
 			return Ok(());
 		}
 		let gone: Vec<Name> = self
@@ -4721,27 +4881,32 @@ where
 			.filter(|t| t.listed)
 			.map(|t| t.pid)
 			.collect();
-		let mut free = Vec::new();
-		for (_, name, pid) in waiting {
-			if !claimed.contains(&pid) {
-				claimed.push(pid);
-				free.push(name.clone());
+		let waiting: Vec<(Name, u16)> = (waiting.into_iter())
+			.map(|(_, name, pid)| (name.clone(), pid))
+			.collect();
+		for (name, pid) in &waiting {
+			if !claimed.contains(pid) {
+				claimed.push(*pid);
+				self.program.tracks.get_mut(name).expect("collected above").listed = true;
+				self.program.liveness.register(*pid);
+				changed = true;
 			}
-		}
-		for name in &free {
-			let track = self.program.tracks.get_mut(name).expect("collected above");
-			track.listed = true;
-			self.program.liveness.register(track.pid);
-			changed = true;
 		}
 		if changed {
 			self.revise()?;
 			// A move may have waited for a stream that just retired.
 			self.follow_pmt()?;
 		}
-		for name in free {
-			let parked = std::mem::take(&mut self.program.tracks.get_mut(&name).expect("collected above").parked);
-			for queued in parked {
+		for (name, _) in waiting {
+			while !self.program.full() {
+				let track = self.program.tracks.get_mut(&name).expect("collected above");
+				if !track.listed {
+					break;
+				}
+				let Some(mut queued) = track.parked.pop_front() else {
+					break;
+				};
+				queued.held = queued.held.join(&track.budget);
 				self.mux(&name, queued)?;
 			}
 		}
@@ -4853,10 +5018,15 @@ where
 			record,
 			pes,
 			bill,
+			held,
 			..
 		} = queued;
 		self.program.last_pts = Some(frame.timestamp);
-		let charge = (bill, frame.payload.len() as u64);
+		let charge = schedule::Charge {
+			bill,
+			bytes: frame.payload.len() as u64,
+			held,
+		};
 		let track = self.program.tracks.get(name).context("missing track")?;
 		let kind = &track.kind;
 		let is_video = matches!(kind, Kind::Video(_));
@@ -4936,16 +5106,28 @@ where
 					.set_si(key, super::schedule::Si { packets, period });
 			}
 		}
+		// The SI holds the budget of the track it leads for as long as it is queued, which may be
+		// apart from the frame, and counts as none of its payload.
+		let mut si = None;
+		if !out.is_empty() {
+			let track = self.program.tracks.get(name).context("missing track")?;
+			si = Some(schedule::Charge {
+				bill: Default::default(),
+				bytes: 0,
+				held: track.budget.hold(out.len()),
+			});
+		}
 		// A reader drops SI it cannot place on the program clock, so while the opening's PCR
 		// interval may still be ahead of the unit this frame goes in, the schedule holds the SI
 		// for it rather than the media it would lead.
 		if self.program.schedule.clocking() {
-			self.program.schedule.push_clocked(std::mem::take(&mut out));
+			self.program.schedule.push_clocked(std::mem::take(&mut out), si.take());
 		}
 
 		// The tables lead the unit that carries this frame, behind whatever went before it.
 		if kind.placed() {
 			self.program.psi_due |= psi;
+			self.program.tables_held.extend(si);
 			return self.place(name, (&frame, charge), out);
 		}
 		match es_payload {
@@ -4969,12 +5151,13 @@ where
 						name,
 						unit,
 						decode,
-						(psi, out),
+						(psi, out, si),
 						(es_payload, charge),
 						(samples, rate, pes),
 					);
 				}
 				self.flush(name)?;
+				self.program.tables_held.extend(si);
 				self.program.psi_due |= psi;
 				self.write_pes(&mut out, &unit, &es_payload)?;
 			}
@@ -5025,7 +5208,7 @@ where
 			_ => Vec::new(),
 		};
 		let buffer = track.buffer();
-		let mut out = std::mem::take(&mut self.program.tables);
+		let mut out = self.program.take_tables();
 		out.extend_from_slice(&tables);
 		let prefix = match pes {
 			Some(_) => {
@@ -5073,7 +5256,7 @@ where
 		name: &Name,
 		unit: PesUnit,
 		decode: Timestamp,
-		(psi, tables): (bool, Vec<u8>),
+		(psi, tables, si): (bool, Vec<u8>, Option<schedule::Charge>),
 		(payload, charge): (Vec<u8>, schedule::Charge),
 		(samples, rate, start): (u64, u32, Option<PesStart>),
 	) -> Result<()> {
@@ -5096,6 +5279,7 @@ where
 		}
 		self.program.psi_due |= psi;
 		self.program.tables.extend_from_slice(&tables);
+		self.program.tables_held.extend(si);
 		let track = self.program.tracks.get_mut(name).context("missing track")?;
 		let pack = track.pack.get_or_insert(Pack {
 			unit,
@@ -5171,7 +5355,7 @@ where
 		keyframe: bool,
 		frames: Vec<(u128, usize)>,
 	) -> Result<()> {
-		let mut tables = std::mem::take(&mut self.program.tables);
+		let mut tables = self.program.take_tables();
 		let out = match tables.is_empty() {
 			true => out,
 			false => {
@@ -5290,9 +5474,12 @@ where
 
 	/// Lay out every grid slot settled before a frame keyed `key` in the jitter buffer goes
 	/// out, so frames and slots follow each other in the same order however often the
-	/// exporter is polled.
-	fn lay_before(&mut self, key: u128) -> Result<()> {
+	/// exporter is polled. Returns whether it got there, or the output has slots to read first.
+	fn lay_before(&mut self, key: u128) -> Result<bool> {
 		while let Some((known, _)) = self.slot_settled().filter(|&(_, settled)| settled < key) {
+			if self.program.queue.len() >= LAID {
+				return Ok(false);
+			}
 			if self.program.schedule.is_empty() && !self.packing() {
 				// The real-time slot timer owns empty intervals. Walking them up to an
 				// input frame's timestamp would backfill a gap in one burst.
@@ -5300,7 +5487,7 @@ where
 			}
 			self.lay(Some(known))?;
 		}
-		Ok(())
+		Ok(true)
 	}
 
 	/// Half the delay: how long a PES of packed frames may span, and how far a padded output may
@@ -5398,6 +5585,10 @@ where
 	/// the first slot a frame still to be muxed could be due in, or `None` when nothing
 	/// more is coming.
 	///
+	/// How many there are follows the timestamps the publisher declares, not the media it sent, so
+	/// only [`LAID`] are laid at once and the rest as those are read ([`Self::relay`]). Nothing is
+	/// muxed until all are.
+	///
 	/// Each frame opens with its slot's PCR: at a multiplex rate, in the adaptation field of
 	/// the clock PID's packet when one can go out there, else in a clock packet of its own.
 	/// At a multiplex rate its value is the time of its own byte position at the rate, so a
@@ -5417,7 +5608,41 @@ where
 		if known.is_none() {
 			self.flush_packs(|_, _| true)?;
 		}
-		let continuous = known.is_some() && self.clock_running();
+		debug_assert!(
+			self.program.laying.is_none(),
+			"slots settled over others still to be laid"
+		);
+		self.program.laying = Some(Laying {
+			known,
+			continuous: known.is_some() && self.clock_running(),
+			ended: self.program.schedule.ended(),
+		});
+		self.relay()
+	}
+
+	/// Lay the next slots [`Self::lay`] left, while the output has room for them.
+	fn relay(&mut self) -> Result<()> {
+		let Some(Laying {
+			known,
+			continuous,
+			ended,
+		}) = self.program.laying
+		else {
+			return Ok(());
+		};
+		// A source that resumed since holds its own deadlines, not those of the tail before it.
+		let current = self.program.schedule.ended();
+		self.program.schedule.set_ended(ended);
+		let laid = self.lay_slots(known, continuous);
+		self.program.schedule.set_ended(current);
+		if laid? {
+			self.program.laying = None;
+		}
+		Ok(())
+	}
+
+	/// Lay slots before `known` while the output has room for them. Returns whether none is left.
+	fn lay_slots(&mut self, known: Option<u128>, continuous: bool) -> Result<bool> {
 		let lead = schedule::slot(self.budget().as_nanos());
 		loop {
 			// A PES of packed frames goes out half the delay before its first is due, so it
@@ -5427,8 +5652,11 @@ where
 			{
 				self.flush_packs(|_, due| due <= index + lead)?;
 			}
+			if self.program.queue.len() >= LAID {
+				return Ok(self.program.schedule.settled(known, continuous).is_none());
+			}
 			let Some(mut slot) = self.program.schedule.advance(known, continuous)? else {
-				break;
+				return Ok(true);
 			};
 			let clock = adaptation_packet(
 				slot.clock.context("a slot without a clock PID")?,
@@ -5479,7 +5707,6 @@ where
 			// The copies a move waited for may have finished.
 			self.follow_pmt()?;
 		}
-		Ok(())
 	}
 
 	/// Number the continuity counters of packets about to go out. A packet without a
@@ -6087,6 +6314,13 @@ struct Level {
 	/// Rx over an HRD's BitRate, as (numerator, denominator): 1.2 for H.264, CpbBrNalFactor /
 	/// CpbBrVclFactor for H.265, which HbrFactor cancels out of.
 	factor: (u64, u64),
+}
+
+impl Level {
+	/// How fast the transport buffer of a stream at `bit_rate` drains, Rx.
+	fn rx(&self, bit_rate: u64) -> u64 {
+		bit_rate.saturating_mul(self.factor.0) / self.factor.1
+	}
 }
 
 /// A video rendition's level limits from its catalog codec (H.264 Tables A-1 and A-2, H.265
@@ -7843,6 +8077,7 @@ mod tests {
 						record: None,
 						pes: None,
 						bill: Default::default(),
+						held: super::schedule::Budget::default().hold(0),
 					},
 				},
 			)

@@ -2,6 +2,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mpeg2ts::ts::TsPacket;
@@ -73,6 +75,10 @@ pub(super) const PAYLOAD: usize = TsPacket::SIZE - 4;
 /// this the media had an outage rather than a coarse cadence, and a dense clock history for
 /// a span that carried no bytes only stalls anything pacing on the asserted values.
 const BACKFILL: u128 = 40;
+/// The longest a receiver may hold any stream before it decodes, which H.222.0 allows AVC and
+/// HEVC (2.4.2.6 allows the rest 1 s): how long a clock runs slot by slot with nothing able to go
+/// out, before it skips ahead ([`Schedule::index`]).
+const DECODER_DELAY: Duration = Duration::from_secs(10);
 /// The longest a transport buffer may go without emptying (ISO 13818-1 2.4.2.3).
 const TB_EMPTY: Duration = Duration::from_secs(1);
 /// How many slots after the one its first program tables finish in a timeline that
@@ -611,8 +617,53 @@ struct Unit {
 	charges: Vec<Charge>,
 }
 
-/// A frame's payload bytes, counted against its bill once the unit carrying it goes out.
-pub(super) type Charge = (moq_net::stats::Bill, u64);
+/// What a frame counts once the unit carrying it goes out, and holds until then.
+pub(super) struct Charge {
+	pub bill: moq_net::stats::Bill,
+	/// Its payload bytes, counted against the bill.
+	pub bytes: u64,
+	/// What it holds of its track's budget.
+	#[expect(dead_code, reason = "held only to give the bytes back once it drops")]
+	pub held: Held,
+}
+
+/// The bytes a track's frames hold from leaving the jitter buffer until they have gone out.
+#[derive(Clone, Default)]
+pub(super) struct Budget(Arc<AtomicUsize>);
+
+impl Budget {
+	/// Hold `bytes` until the guard drops, as the frame goes out or is discarded.
+	pub fn hold(&self, bytes: usize) -> Held {
+		self.0.fetch_add(bytes, Ordering::Relaxed);
+		Held {
+			budget: self.clone(),
+			bytes,
+		}
+	}
+
+	pub fn held(&self) -> usize {
+		self.0.load(Ordering::Relaxed)
+	}
+}
+
+/// Bytes held of a [`Budget`].
+pub(super) struct Held {
+	budget: Budget,
+	bytes: usize,
+}
+
+impl Held {
+	/// Hold its bytes of `budget` instead.
+	pub fn join(self, budget: &Budget) -> Held {
+		budget.hold(self.bytes)
+	}
+}
+
+impl Drop for Held {
+	fn drop(&mut self) {
+		self.budget.0.fetch_sub(self.bytes, Ordering::Relaxed);
+	}
+}
 
 /// What a unit of program tables puts in force once it has gone out ([`Tables`]).
 struct Program {
@@ -733,6 +784,21 @@ impl Unit {
 		self.count() - self.sent
 	}
 
+	/// The runs into TBsys it has still to finish.
+	fn pending_runs(&self) -> impl Iterator<Item = &Run> {
+		self.runs.iter().filter(|run| run.sent(self.sent) < run.at.len())
+	}
+
+	/// Whether it has packets still to go into TBsys.
+	fn tabled(&self) -> bool {
+		self.pending_runs().next().is_some()
+	}
+
+	/// Whether it has begun one of its runs into TBsys.
+	fn table_begun(&self) -> bool {
+		self.runs.iter().any(|run| run.sent(self.sent) > 0)
+	}
+
 	/// A copy of the program tables, led by the media or repeated by the grid.
 	fn is_tables(&self) -> bool {
 		self.tables.is_some() || self.repeat.is_some()
@@ -742,9 +808,45 @@ impl Unit {
 		pid(&self.packets[packet * TsPacket::SIZE..])
 	}
 
+	/// The PID of each packet still to go out.
+	fn pids(&self) -> impl Iterator<Item = u16> {
+		(self.sent..self.count()).map(|packet| self.pid_at(packet))
+	}
+
 	/// How many of the packets in `range` are on `pid`.
 	fn packets_on(&self, range: std::ops::Range<usize>, pid: u16) -> usize {
 		range.filter(|&k| self.pid_at(k) == pid).count()
+	}
+}
+
+/// Where the queued units let the clock skip to ([`Schedule::first`]).
+struct First {
+	/// The first slot any of them is released in.
+	released: u128,
+	/// The first slot any of them can go out in, waiting behind the units before it, the tables
+	/// that hold it back and its decoder buffer.
+	ready: u128,
+}
+
+/// The two distinct tables that go last on a PID, each with the slot it goes in, the later first.
+type LastTables<'a> = [Option<(&'a [u8], u128)>; 2];
+
+/// Note a unit carrying `table` that goes out in slot `at` among the `last`.
+fn last_tables<'a>(last: &mut LastTables<'a>, table: &'a [u8], at: u128) {
+	let slot = match last {
+		[Some((first, _)), _] if *first == table => 0,
+		[Some(_), Some((second, _))] if *second == table => 1,
+		[Some(_), None] => 1,
+		[Some(_), Some((_, second))] if *second >= at => return,
+		[Some(_), Some(_)] => 1,
+		[None, _] => 0,
+	};
+	let at = last[slot].map_or(at, |(held, before)| if held == table { at.max(before) } else { at });
+	last[slot] = Some((table, at));
+	if let [Some((_, first)), Some((_, second))] = last
+		&& second > first
+	{
+		last.swap(0, 1);
 	}
 }
 
@@ -763,34 +865,89 @@ impl Run {
 	}
 }
 
-/// Whether unit `i`'s next table packet must wait. One unit's tables go out at a time, so a
-/// section spanning packets reassembles, and none overtakes a different table muxed ahead of
-/// it on a PID it also carries, so a changed version follows the one it replaces. A copy of
-/// the same tables may go first, as its unit may be due sooner. The unit going out is never
-/// held back, nor, while none is, the first holding tables.
-fn held_back(units: &VecDeque<Unit>, i: usize) -> bool {
-	// Tables begun finish, whatever a revision restated ahead of them since.
-	if units[i].runs.iter().any(|run| run.sent(units[i].sent) > 0) {
-		return false;
+/// The units with packets still to go into TBsys, in push order, which decide whose go next.
+struct Tabled {
+	pending: VecDeque<usize>,
+	/// Those that have begun one of their runs.
+	begun: Vec<usize>,
+}
+
+impl Tabled {
+	fn new(units: &VecDeque<Unit>) -> Self {
+		let pending: VecDeque<usize> = (0..units.len()).filter(|&i| units[i].tabled()).collect();
+		let begun = pending.iter().copied().filter(|&i| units[i].table_begun()).collect();
+		Self { pending, begun }
 	}
-	units.iter().enumerate().any(|(j, unit)| {
-		let mut pending = unit
-			.runs
-			.iter()
-			.filter(|run| run.sent(unit.sent) < run.at.len())
-			.peekable();
-		if j == i || pending.peek().is_none() {
+
+	/// Follow unit `i` after it sent a packet or was dropped where it stands.
+	fn update(&mut self, units: &VecDeque<Unit>, i: usize) {
+		self.begun.retain(|&j| j != i);
+		if !units[i].tabled() {
+			if let Ok(at) = self.pending.binary_search(&i) {
+				self.pending.remove(at);
+			}
+		} else if units[i].table_begun() {
+			self.begun.push(i);
+		}
+	}
+
+	/// Whether unit `i`'s next table packet must wait. One unit's tables go out at a time, so a
+	/// section spanning packets reassembles, and none overtakes a different table muxed ahead of
+	/// it on a PID it also carries, so a changed version follows the one it replaces. A copy of
+	/// the same tables may go first, as its unit may be due sooner. The unit going out is never
+	/// held back, nor, while none is, the first holding tables.
+	fn hold_back(&self, units: &VecDeque<Unit>, i: usize) -> bool {
+		// Tables begun finish, whatever a revision restated ahead of them since.
+		if units[i].table_begun() {
 			return false;
 		}
-		unit.runs.iter().any(|run| run.sent(unit.sent) > 0)
-			|| (j < i
-				&& pending.any(|run| {
+		!self.begun.is_empty()
+			|| self.pending.iter().take_while(|&&j| j < i).any(|&j| {
+				units[j].pending_runs().any(|run| {
 					units[i]
 						.runs
 						.iter()
 						.any(|own| own.pid == run.pid && own.table != run.table)
-				}))
-	})
+				})
+			})
+	}
+}
+
+/// The program tables still to go out, by each PID they hold back, the first pushed first: a unit
+/// on one, pushed after those tables, waits for them.
+struct Holding(FxHashMap<u16, VecDeque<u64>>);
+
+impl Holding {
+	fn new(units: &VecDeque<Unit>) -> Self {
+		let mut held: FxHashMap<u16, VecDeque<u64>> = FxHashMap::default();
+		for unit in units.iter().filter(|unit| unit.remaining() > 0) {
+			for &pid in unit.tables.iter().flat_map(|program| &program.holds) {
+				held.entry(pid).or_default().push_back(unit.seq);
+			}
+		}
+		Self(held)
+	}
+
+	/// Whether tables pushed before `unit` still hold it back.
+	fn holds(&self, unit: &Unit) -> bool {
+		(self.0.get(&unit.pid))
+			.and_then(VecDeque::front)
+			.is_some_and(|&seq| seq < unit.seq)
+	}
+
+	/// Release what `unit`, whose tables have gone out, holds back.
+	fn release(&mut self, unit: &Unit) {
+		for pid in unit.tables.iter().flat_map(|program| &program.holds) {
+			let Some(held) = self.0.get_mut(pid) else {
+				continue;
+			};
+			// Tables go out in order, so theirs is the front.
+			match held.front() {
+				Some(&front) if front == unit.seq => drop(held.pop_front()),
+				_ => held.retain(|&seq| seq != unit.seq),
+			}
+		}
+	}
 }
 
 /// The section a packet starting one carries, from its pointer field on.
@@ -841,6 +998,9 @@ pub(super) fn pcr_field(ticks: u64) -> [u8; 6] {
 		extension as u8,
 	]
 }
+
+/// The most payload a PCR moves on out of the packet that carries it: a whole adaptation field.
+const PCR_ROOM: usize = 8;
 
 /// `packets`, the rest of a PES on one PID, rewritten so the first carries the PCR `ticks` in
 /// its adaptation field: the payload moves on by the field's bytes, into the stuffing of the
@@ -1162,6 +1322,8 @@ pub(super) struct Schedule {
 	/// Packets a reader places on the program clock, held until the opening's PCR interval is
 	/// out ([`Self::push_clocked`]).
 	unclocked: Vec<u8>,
+	/// What [`Self::unclocked`] hold of their tracks' budgets.
+	unclocked_held: Vec<Charge>,
 	/// The unit held packets last went out in, by `seq`: what is muxed after them waits until it
 	/// has finished, as it rides a lane of its own.
 	deferred: Option<u64>,
@@ -1201,6 +1363,7 @@ impl Schedule {
 			opening: false,
 			clocked: 0,
 			unclocked: Vec::new(),
+			unclocked_held: Vec::new(),
 			deferred: None,
 			charges: Vec::new(),
 		}
@@ -1230,8 +1393,9 @@ impl Schedule {
 
 	/// Hold `packets`, which a reader places on the program clock and which ride no unit of their
 	/// own, until the opening's PCR interval is out: they then go out first, as soon as they can.
-	pub fn push_clocked(&mut self, packets: Vec<u8>) {
+	pub fn push_clocked(&mut self, packets: Vec<u8>, held: Option<Charge>) {
 		self.unclocked.extend(packets);
+		self.unclocked_held.extend(held);
 	}
 
 	/// Whether every source has ended, so what is queued still goes out, late if it must.
@@ -1383,7 +1547,7 @@ impl Schedule {
 			// A repeat not yet begun would follow the new tables out with the old.
 			self.units.retain(|unit| unit.repeat.is_none() || unit.sent > 0);
 		}
-		self.retable();
+		self.retable(0);
 	}
 
 	/// Repeat the SI table `key` (its PID and table ID) as `si` states it on the grid, as
@@ -1420,14 +1584,14 @@ impl Schedule {
 	}
 
 	/// Lay the tables as they stand in each unit of them still to begin, the first flagging
-	/// the break when they do ([`Psi::flagged`]).
-	fn retable(&mut self) {
+	/// the break when they do ([`Psi::flagged`]). Units before `from` already lay them.
+	fn retable(&mut self, from: usize) {
 		let Some(psi) = &self.psi else {
 			return;
 		};
 		let mut flagged = psi.flagged.as_ref();
 		let mut units = std::mem::take(&mut self.units);
-		for unit in units.iter_mut().filter(|unit| unit.sent == 0) {
+		for unit in units.iter_mut().skip(from).filter(|unit| unit.sent == 0) {
 			let Some(program) = &mut unit.tables else {
 				continue;
 			};
@@ -1520,7 +1684,13 @@ impl Schedule {
 
 	fn queue_tables(&mut self, pid: u16, lead: Timing, tables: Tables, late: bool) -> Result<()> {
 		let pmt = self.pmt.ok_or(Error::Unset)?;
-		let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
+		let psi = self.psi.as_ref().ok_or(Error::Unset)?;
+		let clock = psi.clock;
+		// Only the first copy still to begin flags a break, so without one the rest stand.
+		let from = match psi.flagged {
+			Some(_) => 0,
+			None => self.units.len(),
+		};
 		// Later tables wait too, so each version follows the one before it.
 		let mut holds = tables.added;
 		holds.extend([pid, pmt]);
@@ -1536,7 +1706,7 @@ impl Schedule {
 		let last = self.last;
 		self.enqueue(pmt, lead, Vec::new(), Some(program)).late |= late;
 		self.last = last;
-		self.retable();
+		self.retable(from);
 		Ok(())
 	}
 
@@ -1646,22 +1816,6 @@ impl Schedule {
 		self.units.back_mut().expect("the unit just pushed")
 	}
 
-	/// The PIDs the program tables still to go out hold back, each with the first of them that
-	/// does: a unit on one, pushed after those tables, waits for them. `left` is how many
-	/// packets each unit has still to send.
-	fn holding(&self, left: impl Fn(usize) -> usize) -> FxHashMap<u16, u64> {
-		let mut held = FxHashMap::default();
-		for (i, unit) in self.units.iter().enumerate() {
-			let Some(program) = unit.tables.as_ref().filter(|_| left(i) > 0) else {
-				continue;
-			};
-			for &pid in &program.holds {
-				held.entry(pid).or_insert(unit.seq);
-			}
-		}
-		held
-	}
-
 	/// Put in force what the tables of unit `i` carry, as their last packet goes out in slot
 	/// `index`, if it is one.
 	fn enforce(&mut self, i: usize, index: u128) -> bool {
@@ -1680,6 +1834,18 @@ impl Schedule {
 			self.clocked = self.clocked.max(index + OPENING);
 		}
 		true
+	}
+
+	/// How many units are queued.
+	#[cfg(test)]
+	pub fn len(&self) -> usize {
+		self.units.len()
+	}
+
+	/// The bytes of the packets queued.
+	#[cfg(test)]
+	pub fn bytes(&self) -> usize {
+		self.units.iter().map(|unit| unit.packets.len()).sum()
 	}
 
 	/// Whether a unit, or packets held for the opening's clock, are still to go out.
@@ -1747,6 +1913,7 @@ impl Schedule {
 		// for the next timeline to continue.
 		self.clocked = 0;
 		self.unclocked.clear();
+		self.unclocked_held.clear();
 		self.deferred = None;
 	}
 
@@ -1776,27 +1943,120 @@ impl Schedule {
 	}
 
 	/// The slot [`Self::next`] lays out next, with `known` as it would be given.
+	///
+	/// Skips the empty slots of a long gap, keeping the second before the next release. A unit
+	/// released may still have to wait, behind one before it or for its decoder buffer, and the
+	/// clock runs on to the last decode time once every unit has gone: a publisher's timestamps
+	/// place either, so past what a conforming stream asks for ([`Self::run`]) those skip too.
 	fn index(&self, known: Option<u128>) -> Option<u128> {
-		let first = self
-			.units
-			.iter()
-			.filter(|unit| !unit.idle())
-			.map(|unit| self.release(unit))
-			.min();
-		match (self.next, first) {
-			(None, None) => None,
-			(None, Some(first)) => Some(first),
-			// Skip the empty slots of a long gap, keeping the second before what comes next.
-			(Some(next), first) => {
-				let mut target = first.or(known);
-				// The opening's PCR interval runs slot by slot to its gate, so what it holds goes
-				// out on a clock the reader has measured.
-				if self.opening || !self.unclocked.is_empty() {
-					target = target.map(|target| target.min(self.clocked));
+		let first = self.first();
+		let Some(next) = self.next else {
+			return first.map(|first| first.released.max(first.ready.saturating_sub(self.run())));
+		};
+		let mut near = first.as_ref().map(|first| first.released).or(known).unwrap_or(0);
+		let mut far = first.map(|first| first.ready).or(known).or(self.horizon).unwrap_or(0);
+		// The opening's PCR interval runs slot by slot to its gate, so what it holds goes
+		// out on a clock the reader has measured.
+		if self.opening || !self.unclocked.is_empty() {
+			near = near.min(self.clocked);
+			far = far.min(self.clocked);
+		}
+		Some(
+			next.max(near.saturating_sub(BACKFILL))
+				.max(far.saturating_sub(self.run())),
+		)
+	}
+
+	/// How many slots in a row the clock runs with nothing able to go out: as far ahead of its
+	/// last decode as a unit may go out, its PES spanning at most as long again, and no less than
+	/// a receiver may hold a stream ([`DECODER_DELAY`]).
+	fn run(&self) -> u128 {
+		slot(DECODER_DELAY.as_nanos()).max(2 * self.window)
+	}
+
+	/// Where the queued units let the clock skip to, stopping at the first that can go out in the
+	/// next slot. Never later than the first really goes out: a wait it leaves out only runs the
+	/// clock slot by slot.
+	fn first(&self) -> Option<First> {
+		let next = self.next.unwrap_or(0);
+		let mut first: Option<First> = None;
+		// The slot the last unit on each PID can go out in, and the last tables holding each back.
+		let mut lanes: FxHashMap<u16, u128> = FxHashMap::default();
+		let mut holds: FxHashMap<u16, u128> = FxHashMap::default();
+		// The last slot any unit carrying each table still goes into TBsys in, for the two
+		// distinct tables that go last on each PID.
+		let mut tables: FxHashMap<u16, LastTables> = FxHashMap::default();
+		let mut dues = None;
+		for (i, unit) in self.units.iter().enumerate().filter(|(_, unit)| !unit.idle()) {
+			let released = self.release(unit);
+			let mut ready = match lanes.get(&unit.pid) {
+				Some(&lane) => released.max(lane),
+				None => released.max(self.room(unit)),
+			};
+			ready = ready.max(holds.get(&unit.pid).copied().unwrap_or(0));
+			if !unit.table_begun() {
+				for run in &unit.runs {
+					let others = tables.get(&run.pid).into_iter().flatten().flatten();
+					let held = others.filter(|(table, _)| *table != run.table).map(|&(_, at)| at);
+					ready = ready.max(held.max().unwrap_or(0));
 				}
-				Some(next.max(target.map_or(0, |target| target.saturating_sub(BACKFILL))))
+			}
+			lanes.insert(unit.pid, ready);
+			for &pid in unit.tables.iter().flat_map(|program| &program.holds) {
+				let held = holds.entry(pid).or_default();
+				*held = ready.max(*held);
+			}
+			for run in unit.pending_runs() {
+				last_tables(tables.entry(run.pid).or_default(), &run.table, ready);
+			}
+			// Unpadded, a unit goes out by its due slot whatever it waits behind.
+			if self.pace.is_none() && ready > next {
+				let due = dues.get_or_insert_with(|| self.dues())[i];
+				ready = ready.min(due.max(released));
+			}
+			let so_far = first.get_or_insert(First { released, ready });
+			so_far.released = so_far.released.min(released);
+			so_far.ready = so_far.ready.min(ready);
+			if self.next.is_some() && ready <= next {
+				break;
 			}
 		}
+		first
+	}
+
+	/// The first slot the decoder buffer may have room for the next packet of `unit`, the first on
+	/// its PID, going by what of its PID still has to decode.
+	fn room(&self, unit: &Unit) -> u128 {
+		let Some(size) = self.buffers.get(&unit.pid).and_then(|buffer| buffer.size) else {
+			return 0;
+		};
+		let packet = unit.packets.as_chunks::<{ TsPacket::SIZE }>().0.get(unit.sent);
+		let Some(packet) = packet.filter(|packet| pid(*packet) == unit.pid) else {
+			return 0;
+		};
+		// Padded, one that carries its slot's PCR moves on the payload under its field.
+		let clocked = self.clock == Some(unit.pid);
+		let bytes = match self.pace {
+			Some(_) => payload(packet).len().saturating_sub(if clocked { PCR_ROOM } else { 0 }),
+			None => PAYLOAD,
+		};
+		let mut held: Vec<(u128, usize)> = (self.decoding.iter())
+			.filter(|(pid, ..)| *pid == unit.pid)
+			.map(|&(_, decode, held)| (decode, held))
+			.chain(unit.leaving().into_iter().map(|(_, decode, held)| (decode, held)))
+			.collect();
+		let mut full = held.iter().map(|&(_, held)| held).sum::<usize>() + bytes;
+		if full <= size {
+			return 0;
+		}
+		held.sort_unstable();
+		for (decode, held) in held {
+			full -= held;
+			if full <= size {
+				return slot(decode);
+			}
+		}
+		0
 	}
 
 	/// The next slot to lay out, and the first slot a unit still to be pushed could go out in
@@ -1805,6 +2065,12 @@ impl Schedule {
 	pub fn upcoming(&self, continuous: bool) -> Option<(u128, u128)> {
 		let index = self.next.filter(|_| continuous).or_else(|| self.index(None))?;
 		Some((index, index + 1))
+	}
+
+	/// The slot the clock skips to with nothing more coming, if it leaves any out.
+	pub fn skip(&self) -> Option<u128> {
+		let next = self.next?;
+		self.index(None).filter(|&index| index > next)
 	}
 
 	/// The earliest slot for tables leading the next unit, including the backfill
@@ -1856,21 +2122,24 @@ impl Schedule {
 		self.advance(known, false)
 	}
 
+	/// The slot [`Self::advance`] lays out next, if it is settled.
+	pub fn settled(&self, known: Option<u128>, continuous: bool) -> Option<u128> {
+		if known.is_none() && self.is_empty() {
+			return None;
+		}
+		let index = self.next.filter(|_| continuous).or_else(|| self.index(known))?;
+		known.is_none_or(|known| index < known).then_some(index)
+	}
+
 	/// Lay out the next slot, if it is settled.
 	///
 	/// `known` is the first slot a unit still to be pushed could go out in ([`Self::release`]),
 	/// which settles every slot before it; `None` means nothing more is coming, so every
 	/// queued unit goes out and the clock runs on to the last decode time.
 	pub fn advance(&mut self, known: Option<u128>, continuous: bool) -> Result<Option<Slot>> {
-		if known.is_none() && self.is_empty() {
-			return Ok(None);
-		}
-		let Some(index) = self.next.filter(|_| continuous).or_else(|| self.index(known)) else {
+		let Some(index) = self.settled(known, continuous) else {
 			return Ok(None);
 		};
-		if known.is_some_and(|known| index >= known) {
-			return Ok(None);
-		}
 		// The first tables finish in the first slot unless their buffers hold them back, and a
 		// placed unit beside them there would go out ahead of its clock.
 		if self.opening && self.next.is_none() {
@@ -1879,11 +2148,13 @@ impl Schedule {
 		// Those held behind earlier ones wait for them to finish.
 		if !self.opening && index >= self.clocked && !self.unclocked.is_empty() && !self.deferring() {
 			let packets = std::mem::take(&mut self.unclocked);
+			let held = std::mem::take(&mut self.unclocked_held);
 			let by = (index + 1) * PCR_INTERVAL.as_nanos();
 			// They follow no unit, so the next one pushed keeps its own start.
 			let last = self.last;
 			let unit = self.enqueue(pid(&packets), Timing { by, decode: by }, packets, None);
 			unit.late = true;
+			unit.charges = held;
 			self.deferred = Some(unit.seq);
 			self.last = last;
 		}
@@ -1910,15 +2181,12 @@ impl Schedule {
 			.zip(self.dues())
 			.map(|(unit, due)| due <= index && self.release(unit) <= index)
 			.collect();
-		for j in (0..self.units.len()).rev() {
-			if !forced[j] {
-				continue;
-			}
-			let pid = self.units[j].pid;
-			for (unit, forced) in self.units.iter().zip(forced.iter_mut()).take(j) {
-				if unit.tables.as_ref().is_some_and(|program| program.holds.contains(&pid)) {
-					*forced = true;
-				}
+		// Back to front, so tables taken along take those ahead of them that hold theirs back.
+		let mut pids: FxHashSet<u16> = FxHashSet::default();
+		for (unit, forced) in self.units.iter().zip(forced.iter_mut()).rev() {
+			*forced |= (unit.tables.as_ref()).is_some_and(|program| program.holds.iter().any(|pid| pids.contains(pid)));
+			if *forced {
+				pids.insert(unit.pid);
 			}
 		}
 		// A copy of the tables forced out goes whole, so every other copy on its way finishes
@@ -1930,16 +2198,21 @@ impl Schedule {
 		}
 		// A unit forced out takes its sections whole, so a grid copy of SI on their PID that it
 		// would interrupt goes whole first.
-		for i in 0..self.units.len() {
-			let unit = &self.units[i];
-			if let Some((pid, _)) = unit.si
-				&& !forced[i]
-				&& (unit.sent > 0 || take[i] > 0)
-				&& (0..self.units.len()).any(|j| {
-					let other = &self.units[j];
-					j != i && forced[j] && other.packets_on(other.sent..other.count(), pid) > 0
-				}) {
-				forced[i] = true;
+		if self.units.iter().any(|unit| unit.si.is_some()) {
+			let mut pids: FxHashSet<u16> = FxHashSet::default();
+			for (unit, forced) in self.units.iter().zip(&forced) {
+				if *forced {
+					pids.extend(unit.pids());
+				}
+			}
+			for (i, unit) in self.units.iter().enumerate() {
+				if let Some((pid, _)) = unit.si
+					&& !forced[i] && (unit.sent > 0 || take[i] > 0)
+					&& pids.contains(&pid)
+				{
+					forced[i] = true;
+					pids.extend(unit.pids());
+				}
 			}
 		}
 		for ((unit, take), forced) in self.units.iter_mut().zip(take.iter_mut()).zip(forced) {
@@ -1963,7 +2236,9 @@ impl Schedule {
 			.filter(|i| tables(i) && self.units[*i].sent > 0)
 			.collect();
 		copies.extend(admitted.iter().filter(|i| tables(i) && self.units[**i].sent == 0));
-		copies.extend((0..self.units.len()).filter(|i| tables(i) && !admitted.contains(i) && self.units[*i].sent == 0));
+		let mut left = vec![true; self.units.len()];
+		admitted.iter().for_each(|&i| left[i] = false);
+		copies.extend((0..self.units.len()).filter(|i| tables(i) && left[*i] && self.units[*i].sent == 0));
 		let mut order = Vec::new();
 		for i in 0..self.units.len() {
 			if !tables(&i) {
@@ -2227,7 +2502,8 @@ impl Schedule {
 			charges: Vec::new(),
 		};
 		let clock = self.clock.filter(|pid| self.buffers.contains_key(pid));
-		let mut holding = self.holding(|i| self.units[i].remaining());
+		let mut holding = Holding::new(&self.units);
+		let mut tabled = Tabled::new(&self.units);
 		// A new multiplex rate changes Rsys from this slot on, and Bsys keeps the bytes it holds.
 		let rsys = system_rate(rate);
 		if let Some((empty, before)) = self.system
@@ -2316,21 +2592,22 @@ impl Schedule {
 				let unit = &self.units[i];
 				// First tables that finish past the first slot hold back what was released beside
 				// them.
-				if holding.get(&unit.pid).is_some_and(|&seq| seq < unit.seq) || self.release(unit) > index {
+				if holding.holds(unit) || self.release(unit) > index {
 					passed.push(Reverse((by, lane)));
 					continue;
 				}
 				// A copy of tables the receiver still holds in Bsys adds nothing: it is done where
 				// it stands, so copies of one version go out at least a Bsys drain apart.
-				if unit.sent == 0 && self.covered(i, now) && !held_back(&self.units, i) {
+				if unit.sent == 0 && self.covered(i, now) && !tabled.hold_back(&self.units, i) {
 					let unit = &mut self.units[i];
 					unit.packets.clear();
 					unit.runs.clear();
 					out.begun += usize::from(unit.tables.is_some());
+					tabled.update(&self.units, i);
 					lanes[lane].pop_front();
 					if self.enforce(i, index) {
 						out.tables += 1;
-						holding = self.holding(|i| self.units[i].remaining());
+						holding.release(&self.units[i]);
 					}
 					if let Some(&i) = lanes[lane].front()
 						&& self.release(&self.units[i]) <= index
@@ -2373,7 +2650,7 @@ impl Schedule {
 					(TsPacket::SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(buffer.rate))
 				});
 				let tb = self.transport_buffer(pid);
-				if (tb == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
+				if (tb == 0 && tabled.hold_back(&self.units, i)) || self.si_held(i, pid) {
 					passed.push(Reverse((by, lane)));
 					continue;
 				}
@@ -2536,8 +2813,11 @@ impl Schedule {
 					lanes[lane].pop_front();
 					if self.enforce(i, index) {
 						out.tables += 1;
-						holding = self.holding(|i| self.units[i].remaining());
+						holding.release(&self.units[i]);
 					}
+				}
+				if tb == 0 {
+					tabled.update(&self.units, i);
 				}
 				if let Some(&i) = lanes[lane].front() {
 					let unit = &self.units[i];
@@ -2732,7 +3012,8 @@ impl Schedule {
 		let mut stopped: Vec<u16> = Vec::new();
 		let mut parted = false;
 		let mut admitted = Vec::new();
-		let mut holding = self.holding(|i| self.units[i].remaining());
+		let mut holding = Holding::new(&self.units);
+		let tabled = Tabled::new(&self.units);
 		for i in order {
 			let unit = &self.units[i];
 			if budget == 0 {
@@ -2743,12 +3024,11 @@ impl Schedule {
 			}
 			let size = self.buffers.get(&unit.pid).and_then(|buffer| buffer.size);
 			let mut n = 0;
-			let held = holding.get(&unit.pid).is_some_and(|&seq| seq < unit.seq);
-			if !held && self.release(unit) <= index {
+			if !holding.holds(unit) && self.release(unit) <= index {
 				while n < unit.remaining() && budget > 0 {
 					let pid = unit.pid_at(unit.sent + n);
 					// As padded, tables wait for any others already on their way.
-					if (self.transport_buffer(pid) == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
+					if (self.transport_buffer(pid) == 0 && tabled.hold_back(&self.units, i)) || self.si_held(i, pid) {
 						break;
 					}
 					let cap = self
@@ -2780,8 +3060,7 @@ impl Schedule {
 				stopped.push(unit.pid);
 				parted |= n > 0 && unit.is_tables();
 			} else if unit.tables.is_some() {
-				take[i] = n;
-				holding = self.holding(|j| self.units[j].remaining() - take[j]);
+				holding.release(unit);
 			}
 			take[i] = n;
 		}
@@ -3136,7 +3415,7 @@ mod tests {
 			schedule.set_buffer(1, VIDEO);
 			schedule.set_buffer(0x11, Buffer::SYSTEM);
 			schedule.open();
-			schedule.push_clocked(unit(0x11, 1));
+			schedule.push_clocked(unit(0x11, 1), None);
 			schedule.lead(Tables { rate, added: vec![1] });
 			schedule.push(1, timing(10), unit(1, 3), true).unwrap();
 			assert!(schedule.clocking());
@@ -3167,7 +3446,7 @@ mod tests {
 			schedule.set_buffer(1, VIDEO);
 			schedule.set_buffer(0x11, Buffer::SYSTEM);
 			schedule.open();
-			schedule.push_clocked(unit(0x11, 1));
+			schedule.push_clocked(unit(0x11, 1), None);
 			schedule.lead(Tables { rate, added: vec![1] });
 			schedule.push(1, timing(10), unit(1, 1), true).unwrap();
 			// The next frame is ten seconds out, far past a skip.
@@ -3864,7 +4143,7 @@ mod tests {
 			schedule.set_buffer(1, VIDEO);
 			schedule.set_buffer(0x11, Buffer::SYSTEM);
 			schedule.open();
-			schedule.push_clocked(unit(0x11, 100));
+			schedule.push_clocked(unit(0x11, 100), None);
 			schedule.lead(Tables { rate, added: vec![1] });
 			schedule.push(1, timing(10), unit(1, 3), true).unwrap();
 			let mut sent = 0;
@@ -5225,6 +5504,11 @@ mod tests {
 		packets.extend(unit(100, 1));
 		packets.extend(unit(1, 1));
 		packets.extend(unit(3, 4));
+		let charge = |bytes| Charge {
+			bill: Default::default(),
+			bytes,
+			held: Budget::default().hold(0),
+		};
 		let mut slot = Slot {
 			discontinuity: false,
 			index: 0,
@@ -5239,7 +5523,7 @@ mod tests {
 			clock: None,
 			tables: 0,
 			begun: 0,
-			charges: vec![(2, vec![(Default::default(), 2)]), (3, vec![(Default::default(), 3)])],
+			charges: vec![(2, vec![charge(2)]), (3, vec![charge(3)])],
 		};
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
@@ -5248,7 +5532,7 @@ mod tests {
 		assert_eq!(laid, [1, 0, 100, 3, 0x1fff, 3, 3, 1, 0x1fff, 3]);
 		let completions: Vec<_> = charges
 			.into_iter()
-			.map(|(through, charges)| (through, charges[0].1))
+			.map(|(through, charges)| (through, charges[0].bytes))
 			.collect();
 		assert_eq!(completions, [(4, 3), (8, 2)]);
 	}

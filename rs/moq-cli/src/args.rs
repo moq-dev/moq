@@ -1497,7 +1497,8 @@ pub struct Transport {
 	/// the export's own clock and framing, and below 50 ms of `--delay` at least two
 	/// AAC frames a slot. Use 0 to leave the output unpadded, even with a catalog rate.
 	/// Catalog-driven padding is capped at about 213.7 Mb/s by default. Padded rates must be
-	/// greater than 60,160 b/s and at most 1,000,000,000 b/s.
+	/// greater than 60,160 b/s and at most 1,000,000,000 b/s, and one under 120,320 b/s (two
+	/// packets a slot) pads to that.
 	#[usage(long)]
 	pub mux_rate: Option<u64>,
 

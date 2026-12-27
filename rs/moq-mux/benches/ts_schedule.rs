@@ -1,5 +1,5 @@
 //! TS admission and layout across PID count and access units per PID, and padded layout
-//! across queued tracks and access-unit size.
+//! across queued tracks and access-unit size, and a burst due at once across its size.
 //!
 //! Run with `cargo bench -p moq-mux --bench ts_schedule`.
 
@@ -178,6 +178,76 @@ fn ts_schedule_tables(&Case { a: tracks, b: size }: &Tables) {
 	while let Some(mut slot) = schedule.next(None).unwrap() {
 		black_box(slot.layout(&packet(1), 100, &packet(0x1fff)).0);
 	}
+}
+
+/// Units due at once, each with a copy of the tables ahead of it.
+fn bursts() -> Vec<usize> {
+	vec![1_000, 4_000, 16_000]
+}
+
+/// A burst on one PID, a copy of an SI section ahead of its last unit.
+fn burst(units: usize, rate: Option<u64>) {
+	const SI: u16 = 0x12;
+	let mut schedule = schedule::Schedule::new(Duration::from_millis(200));
+	schedule.set_rate(rate);
+	schedule.set_clock(1);
+	schedule.set_tables(0x1000);
+	schedule.set_psi(schedule::Psi {
+		packets: [packet(0), packet(0x1000)].concat(),
+		flagged: None,
+		clock: 1,
+	});
+	schedule.set_buffer(SI, schedule::Buffer::SYSTEM);
+	let mut section = packet(SI).repeat(20);
+	section[1] |= 0x40;
+	schedule.set_si(
+		(SI, 0x42),
+		schedule::Si {
+			packets: section.clone(),
+			period: Duration::from_millis(500),
+		},
+	);
+	let at = 1_000_000_000;
+	for unit in 1..=units {
+		schedule.lead(schedule::Tables {
+			rate,
+			added: Vec::new(),
+		});
+		let mut packets = Vec::new();
+		if unit == units {
+			packets.extend(&section);
+		}
+		packets.extend(packet(1).repeat(2));
+		schedule
+			.push_frames(
+				1,
+				schedule::Timing {
+					by: at,
+					decode: at + 1_000_000,
+				},
+				packets,
+				true,
+				Vec::new(),
+			)
+			.unwrap();
+	}
+	// The source has ended, so what the rate cannot carry in time goes out late.
+	schedule.set_ended(true);
+	while let Some(mut slot) = schedule.next(None).unwrap() {
+		black_box(slot.layout(&packet(1), 100, &packet(0x1fff)).0);
+	}
+}
+
+/// Every unit goes out in one slot.
+#[bench(args = bursts(), setup = held)]
+fn ts_schedule_burst(&units: &usize) {
+	burst(units, None);
+}
+
+/// The units drain at the multiplex rate.
+#[bench(args = bursts(), setup = held)]
+fn ts_schedule_burst_padded(&units: &usize) {
+	burst(units, Some(100_000_000));
 }
 
 fn main() {

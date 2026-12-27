@@ -168,3 +168,190 @@ fn announcing_no_streams_keeps_a_queued_rate() {
 		assert_eq!(schedule.rate(), queued);
 	}
 }
+
+/// A second, in nanoseconds.
+const SECOND: u128 = 1_000_000_000;
+/// How far ahead of its placement the PTS of a PES can read: half of the 33-bit wrap.
+const FAR: u128 = 47_721 * SECOND;
+
+/// `count` packets on `pid`, the first starting a PES or section.
+fn on(pid: u8, count: usize) -> Vec<u8> {
+	let mut packets = audio(count * PAYLOAD - HEADER);
+	for packet in packets.as_chunks_mut::<{ TsPacket::SIZE }>().0 {
+		packet[2] = pid;
+	}
+	packets
+}
+
+/// Every slot laid until nothing is left: its index, whether it flags a jump, and the PIDs in it.
+fn drain(schedule: &mut Schedule) -> Vec<(u128, bool, Vec<u16>)> {
+	let mut slots = Vec::new();
+	while let Some(slot) = schedule.next(None).unwrap() {
+		let packets = slot.packets.as_chunks::<{ TsPacket::SIZE }>().0;
+		slots.push((
+			slot.index,
+			slot.discontinuity,
+			packets.iter().map(|packet| pid(packet)).collect(),
+		));
+		assert!(
+			slots.len() < 5_000,
+			"the clock runs on through what the publisher declared"
+		);
+	}
+	slots
+}
+
+/// However far off a publisher places a decode time, the clock skips to it rather than lay every
+/// slot before it, and flags the jump: with nothing left to send, and with a unit waiting behind
+/// it on its PID, behind the tables that lead it, or for its decoder buffer to empty.
+#[test]
+fn a_decode_time_hours_off_is_skipped_to() {
+	const RATE: u64 = 40 * PACKET;
+	let near = 5 * SECOND;
+	type Push = fn(&mut Schedule, u128);
+	let nothing: Push = |schedule, near| {
+		let times = (near, near + FAR);
+		schedule.push_placed(7, times, 0, on(7, 2), false, Vec::new()).unwrap();
+	};
+	let its_pid: Push = |schedule, near| {
+		for place in [near + FAR, near + SECOND] {
+			let times = (place, place);
+			schedule.push_placed(7, times, 0, on(7, 2), false, Vec::new()).unwrap();
+		}
+	};
+	let tables: Push = |schedule, near| {
+		schedule.lead(Tables {
+			rate: schedule.rate(),
+			added: vec![8],
+		});
+		for (pid, place) in [(7, near + FAR), (8, near + SECOND)] {
+			let times = (place, place);
+			schedule
+				.push_placed(pid.into(), times, 0, on(pid, 2), false, Vec::new())
+				.unwrap();
+		}
+	};
+	let buffer: Push = |schedule, near| {
+		for place in [near, near + SECOND] {
+			let times = (place, place + FAR);
+			schedule.push_placed(9, times, 0, on(9, 20), false, Vec::new()).unwrap();
+		}
+	};
+	for (name, push, packets) in [
+		("nothing", nothing, 2),
+		("its PID", its_pid, 4),
+		("tables", tables, 4),
+		("its decoder buffer", buffer, 40),
+	] {
+		for rate in [None, Some(RATE)] {
+			let mut schedule = Schedule::new(Duration::from_secs(1));
+			schedule.set_rate(rate);
+			schedule.set_tables(100);
+			set_psi(&mut schedule);
+			schedule.set_clock(1);
+			schedule.set_buffer(
+				9,
+				Buffer {
+					rate: 2_000_000,
+					leak: None,
+					size: Some(5_696),
+					transport: 512,
+					reach: Duration::from_millis(23),
+				},
+			);
+			// The clock starts on a unit of its own.
+			let start = Timing { by: near, decode: near };
+			schedule.push(1, start, on(1, 1), true).unwrap();
+			push(&mut schedule, near);
+			let slots = drain(&mut schedule);
+			let sent = slots.iter().flat_map(|(.., pids)| pids);
+			assert_eq!(
+				sent.filter(|pid| [7, 8, 9].contains(*pid)).count(),
+				packets,
+				"{name} at {rate:?}: every packet goes out"
+			);
+			assert!(slots.last().unwrap().0 >= slot(near + FAR), "{name} at {rate:?}");
+			for pair in slots.windows(2) {
+				assert_eq!(
+					pair[1].1,
+					pair[1].0 != pair[0].0 + 1,
+					"{name} at {rate:?}: a jump is flagged"
+				);
+			}
+		}
+	}
+}
+
+/// A receiver may hold AVC and HEVC up to ten seconds before they decode, so a clock running to a
+/// decode time that far off skips nothing.
+#[test]
+fn a_ten_second_decoder_delay_skips_nothing() {
+	for rate in [None, Some(40 * PACKET)] {
+		let mut schedule = Schedule::new(Duration::ZERO);
+		schedule.set_rate(rate);
+		let times = (SECOND, SECOND + DECODER_DELAY.as_nanos());
+		schedule.push_placed(7, times, 0, on(7, 2), false, Vec::new()).unwrap();
+		let slots = drain(&mut schedule);
+		assert_eq!(slots.last().unwrap().0, slot(times.1));
+		assert!(slots.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1), "{rate:?}");
+	}
+}
+
+/// Units forced out in one unpadded slot take along the tables that hold them back, however many
+/// tables lead them, and the grid's copy of SI on a PID they carry goes whole ahead of them.
+#[test]
+fn a_burst_forced_out_takes_its_tables_along() {
+	const UNITS: usize = 20_000;
+	const SI: u8 = 0x12;
+	let mut schedule = Schedule::new(Duration::ZERO);
+	schedule.set_tables(100);
+	set_psi(&mut schedule);
+	schedule.set_clock(1);
+	schedule.set_buffer(SI.into(), Buffer::SYSTEM);
+	let si = Si {
+		packets: on(SI, 20),
+		period: Duration::from_millis(50),
+	};
+	schedule.set_si((SI.into(), 0x42), si);
+	let at = |ms: u128| Timing {
+		by: ms * 1_000_000,
+		decode: ms * 1_000_000,
+	};
+	// A copy of the SI puts it in force, and a silence past its period leaves the next to the grid.
+	schedule
+		.push(1, at(1_000), [on(SI, 20), on(1, 1)].concat(), true)
+		.unwrap();
+	schedule.push(1, at(1_500), on(1, 1), true).unwrap();
+	drain(&mut schedule);
+	for _ in 0..UNITS {
+		schedule.lead(Tables {
+			rate: None,
+			added: Vec::new(),
+		});
+		schedule.push(1, at(1_600), on(1, 1), false).unwrap();
+	}
+	schedule
+		.push(1, at(1_600), [on(SI, 20), on(1, 1)].concat(), false)
+		.unwrap();
+	let mut laid = Vec::new();
+	let mut tables = 0;
+	while let Some(slot) = schedule.next(None).unwrap() {
+		tables += slot.tables;
+		laid.extend(
+			slot.packets
+				.as_chunks::<{ TsPacket::SIZE }>()
+				.0
+				.iter()
+				.map(|packet| pid(packet)),
+		);
+	}
+	assert_eq!(tables, UNITS, "every copy finishes");
+	assert_eq!(laid.iter().filter(|&&pid| pid == 1).count(), UNITS + 1);
+	assert_eq!(
+		laid.iter().filter(|&&pid| pid == u16::from(SI)).count() % 20,
+		0,
+		"whole sections"
+	);
+	let first = |pid: u16| laid.iter().position(|&laid| laid == pid).unwrap();
+	assert!(first(100) < first(1), "the tables lead the media they hold back");
+}
