@@ -130,6 +130,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		start: None,
 		priority: 0,
 		requested: None,
+		requested_cap: None,
 		reopened: false,
 		live: lite::LiveRanges::new(Version::Lite04, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
@@ -589,6 +590,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			start: Some(floor),
 			priority: 0,
 			requested: Some(floor),
+			requested_cap: None,
 			reopened: false,
 			live: lite::LiveRanges::new(Version::Lite04, &[lite::Range::span(Some(floor), 0, None, None)]),
 			demand: Some(Subscription::default()),
@@ -1161,6 +1163,7 @@ async fn the_owed_floor_follows_the_demand() {
 		start: Some(2),
 		priority: 0,
 		requested: Some(2),
+		requested_cap: None,
 		reopened: false,
 		live: lite::LiveRanges::new(VERSION, &[lite::Range::span(Some(2), 0, None, None)]),
 		demand: Some(Subscription::default()),
@@ -1288,6 +1291,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		start: Some(4),
 		priority: 0,
 		requested: Some(4),
+		requested_cap: None,
 		reopened: false,
 		live: lite::LiveRanges::new(Version::Lite07, &[demand]),
 		demand: Some(Subscription::default()),
@@ -1366,6 +1370,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		start: Some(4),
 		priority: 0,
 		requested: Some(4),
+		requested_cap: None,
 		reopened: false,
 		live: lite::LiveRanges::new(Version::Lite07, &[first]),
 		demand: Some(Subscription::default()),
@@ -3480,6 +3485,7 @@ async fn serving_over(
 		start: None,
 		priority: 0,
 		requested: None,
+		requested_cap: None,
 		reopened: false,
 		live: lite::LiveRanges::new(version, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
@@ -6895,6 +6901,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		start: None,
 		priority: 0,
 		requested: None,
+		requested_cap: None,
 		reopened: false,
 		live: lite::LiveRanges::new(version, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
@@ -8609,6 +8616,113 @@ async fn an_update_the_publisher_stopped_reading_defers_to_its_end() {
 				"{end:?}"
 			),
 		}
+	}
+}
+
+/// A publisher FINing a subscription bounded below its track's end accounts for that range alone:
+/// its reader ends, and a wider one on the same copy subscribes again, though nothing was served
+/// and however long after. One FINing at the end of the range ended the whole track.
+#[kio::test]
+async fn a_finished_bounded_feed_ends_only_its_range() {
+	for (version, end, late) in [Version::Lite05, Version::Lite06]
+		.into_iter()
+		.flat_map(|version| [(version, 8, false), (version, 8, true), (version, 2, false)])
+	{
+		let case = format!("{version:?} ending at {end}, late {late}");
+		let responses = encode_responses(
+			version,
+			[lite::SubscribeResponse::End(lite::SubscribeEnd { group: end })],
+		);
+		let session = crate::lite::test_transport::ScriptedSession::per_stream_eof(vec![responses.clone(), responses]);
+		let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
+		let serve = TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber,
+			path: Path::from_static("room"),
+			identity: None,
+			node: None,
+			name: "video".into(),
+			meta: false,
+			share: None,
+			told: None,
+		};
+		let broadcast = crate::broadcast::Info::new().produce();
+		let serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
+		let copy = serving.serving.clone();
+		let mut bounded = copy.subscribe(Subscription::default().with_range(0..2)).ordered();
+		let gate = serve.gate();
+		let mut running = TrackServeRun {
+			serve,
+			state: TrackRunState::Serve(serving),
+			gate,
+			datagrams: None,
+			finished: None,
+		};
+		let mut read = async |reader: &mut track::Ordered| {
+			let read = kio::wait(|waiter| {
+				let _ = poll_run(&mut running, waiter);
+				reader.poll_next_group(waiter)
+			});
+			let timeout = crate::tail::GRACE * 2;
+			let group = kio::clock::timeout(timeout, read).await.expect("the read stalled");
+			assert!(group.unwrap().is_none(), "nothing was served");
+		};
+		read(&mut bounded).await;
+		assert_eq!(session.log.bi_opens(), 1, "{case}: a settled range is asked once");
+		if late {
+			kio::clock::sleep(crate::tail::GRACE * 2).await;
+		}
+
+		let mut wide = copy.subscribe(Subscription::default().with_range(0..)).ordered();
+		read(&mut wide).await;
+		let asked = session.log.bi_opens();
+		assert_eq!(asked, if end == 2 { 1 } else { 2 }, "{case}");
+		if asked == 2 {
+			let (msg, _) = sent_subscribe(&sent(&session.log, 1), version);
+			assert_eq!(msg.ranges[0].end, None, "{case}");
+		}
+		read(&mut bounded).await;
+	}
+}
+
+/// An end declared after an update widened an empty bounded feed says nothing of the range first
+/// asked: the feed is delivering the wider one, whose open groups it never sends again.
+#[kio::test]
+async fn an_end_after_a_widening_keeps_the_feed_live() {
+	for version in [Version::Lite05, Version::Lite06] {
+		let (serve, mut serving, _tail, _broadcast) = serving_at(version, Duration::from_millis(500)).await;
+		let Sub::Active(active) = &mut serving.sub else {
+			unreachable!("the helper opens a subscription");
+		};
+		let bounded = Subscription::default().with_range(1..3);
+		active.live = lite::LiveRanges::new(version, &[lite::Range::span(Some(1), 0, Some(2), None)]);
+		(active.start, active.requested, active.requested_cap) = (Some(1), Some(1), Some(3));
+		active.demand = Some(bounded.clone());
+		let _bounded = serving.serving.subscribe(bounded);
+		let start = lite::SubscribeStart {
+			id: 0,
+			start: Some(3),
+			largest: lite::Edge::Unknown,
+		};
+		serving
+			.apply_response(&serve, lite::SubscribeResponse::Start(start))
+			.unwrap();
+
+		let _wide = serving.serving.subscribe(Subscription::default().with_range(1..));
+		let wide = serving.serving.subscription();
+		serving.begin(&serve, wide).unwrap();
+		let mut group = serving.serving.create_empty(group::Info { start: 5 }).unwrap();
+		group.write_frame(Frame::new(group.key_time(), &b"x"[..])).unwrap();
+		assert!(serving.serving.consume().peek_group(5).is_some(), "{version}: widened");
+
+		let end = lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6 });
+		serving.apply_response(&serve, end).unwrap();
+		assert!(
+			serving.serving.consume().peek_group(5).is_some(),
+			"{version}: still arriving"
+		);
 	}
 }
 

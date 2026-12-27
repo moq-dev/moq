@@ -5,7 +5,7 @@
  *
  * @module
  */
-import { Enabled, follow } from "@moq/browser";
+import { HTMLElement as BrowserHTMLElement, Enabled, follow, stylesheet } from "@moq/browser";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, readonlys, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
@@ -18,7 +18,7 @@ import * as Video from "./video/index.ts";
 import { normalizeSource } from "./video/types.ts";
 
 /** Importable without a DOM. Keep the native base in declarations. @internal */
-const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+const HTMLElement = globalThis.HTMLElement ?? BrowserHTMLElement;
 
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-publish: invalid ${name}="${value}", expected ${expected}`);
@@ -418,12 +418,15 @@ export default class MoqPublish extends HTMLElement {
 					const root = inner.get(this.#root);
 					if (!root) return;
 					// CSSOM styles need no inline-style permission. Reattach in the current root on reconnect.
-					const view = this.ownerDocument.defaultView as Window & typeof globalThis;
-					const sheet = new view.CSSStyleSheet();
-					sheet.replaceSync(`canvas.${hidden} { display: none !important; }`);
-					root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+					const sheet = stylesheet(this.ownerDocument, `canvas.${hidden} { display: none !important; }`);
+					if (sheet) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
 					inner.cleanup(() => {
-						root.adoptedStyleSheets = root.adoptedStyleSheets.filter((current) => current !== sheet);
+						if (!sheet) return;
+						const adopted = [...root.adoptedStyleSheets];
+						const index = adopted.indexOf(sheet);
+						if (index < 0) return;
+						adopted.splice(index, 1);
+						root.adoptedStyleSheets = adopted;
 					});
 				});
 				effect.run((inner) => {

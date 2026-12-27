@@ -6,7 +6,7 @@
  * @module
  */
 
-import { Enabled, follow } from "@moq/browser";
+import { HTMLElement as BrowserHTMLElement, Enabled, follow, stylesheet } from "@moq/browser";
 import { Duration, Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
@@ -21,7 +21,7 @@ import type * as Text from "./text/index.ts";
 import type * as Video from "./video/index.ts";
 
 /** Importable without a DOM. Keep the native base in declarations. @internal */
-const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+const HTMLElement = globalThis.HTMLElement ?? BrowserHTMLElement;
 
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-watch: invalid ${name}="${value}", expected ${expected}`);
@@ -478,11 +478,9 @@ export default class MoqWatch extends HTMLElement {
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
-		// Constructed, since a strict CSP refuses a <style>. Per mount, since a sheet serves one document.
-		const view = this.ownerDocument.defaultView as Window & typeof globalThis;
-		const sheet = new view.CSSStyleSheet();
-		sheet.replaceSync(STYLES);
-		this.#root.adoptedStyleSheets = [sheet];
+		// Constructed, since a strict CSP refuses a <style>. Reuse it across mounts in one document.
+		const sheet = stylesheet(this.ownerDocument, STYLES);
+		if (sheet) this.#root.adoptedStyleSheets = [sheet];
 
 		// Create the caption overlay once, on first connect (the constructor may not add children).
 		if (!this.#captionsOverlayEl) {

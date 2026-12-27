@@ -102,6 +102,34 @@ boy-list:
     uv run --no-project python ../../sh/js/install.py update
     bun wrangler r2 object list "rom-moq-dev"
 
+# Run a local relay, the reference world, and the web player.
+[working-directory("world")]
+world-default:
+    uv run --no-project python ../../sh/js/install.py update
+    bun ../../sh/demo/parallel.ts relay,world,web \
+        "just relay" \
+        "just wait && just world-producer" \
+        "just wait && just world-web"
+
+# Render the reference world. Extra arguments reach moq-world, like `--fps 60`.
+[positional-arguments]
+[working-directory("world")]
+world-producer url='http://localhost:4443' *args:
+    url="$1"; shift; cargo run --release --bin moq-world --features openh264 -- --connect "$url" "$@"
+
+# Host the web player.
+[working-directory("world")]
+world-web url='http://localhost:4443':
+    VITE_RELAY_URL="{{ url }}" bun --bun vite --open
+
+# Steer a real world from Chromium through a private relay.
+[working-directory("world")]
+world-smoke:
+    uv run --no-project python ../../sh/js/install.py update
+    cargo build --bin moq-relay
+    cargo build --bin moq-world --features openh264
+    bun run smoke.ts
+
 carla_dev := "uv run --project ../../.. --isolated --only-group dev"
 
 # Run a local relay, both trucks, and the web player.

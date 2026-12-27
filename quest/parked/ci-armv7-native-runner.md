@@ -4,7 +4,7 @@
 
 Execute targeted Rust tests and a real publish/subscribe smoke test of the cross-compiled `armv7-unknown-linux-gnueabihf` `moq` binary natively on the trusted-ref `public-aarch32` Raspberry Pi runner on Nightly/post-land runs.
 
-Non-goals: running untrusted pull-request code on self-hosted runners, wiring `public-aarch32` into `release-checks.yml` immediately, testing `v4l2` H.264 hardware encode (Pi 5 lacks an H.264 encoder), or Android `armeabi-v7a` chroot execution (separate follow-up).
+Non-goals: running untrusted pull-request code on self-hosted runners, wiring `public-aarch32` into the `release-gate` tier immediately, testing `v4l2` H.264 hardware encode (Pi 5 lacks an H.264 encoder), or Android `armeabi-v7a` chroot execution (separate follow-up).
 
 ## Plan
 

@@ -558,6 +558,52 @@ async fn lite06_shared_datagrams_end_with_their_subscription() {
 	assert!(matches!(end, Err(Error::Stream(StreamError::Internal))), "{end:?}");
 }
 
+/// On lite-05/06 a stream track finished past the bounded range read of it still ends the
+/// datagrams that subscription carried cleanly, though its reader keeps the copy.
+#[kio::test]
+async fn shared_datagrams_end_with_a_track_read_short_of_its_end() {
+	for version in ["moq-lite-05", "moq-lite-06"] {
+		for (end, groups) in [(500, 0), (1500, 1)] {
+			let case = format!("{version} through {end}");
+			let chain = Chain::new(&[version]).await;
+			let info = moq_net::track::Info::default()
+				.with_timescale(Timescale::MILLI)
+				.with_max_age(None);
+			let mut track = chain.publication.broadcast().create_track(TRACK, info).unwrap();
+			for ms in [1000, 2000] {
+				track.write_frame(Frame::new(millis(ms), &b"frame"[..])).unwrap();
+			}
+			let producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
+			let remote = chain.remote().await;
+			let bounded = moq_net::track::Subscription::default().with_ranges([support::keys(0..end)]);
+			let mut subscriber = kio::clock::timeout(TIMEOUT, remote.track(TRACK).unwrap().subscribe(bounded))
+				.await
+				.expect("subscribe timeout")
+				.unwrap_or_else(|err| panic!("{case}: {err:?}"))
+				.ordered();
+			kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(0)))
+				.await
+				.unwrap_or_else(|_| panic!("{case}: the subscription never carried the datagrams"));
+			let mut consumer = remote.datagrams(TRACK).unwrap();
+			kio::clock::timeout(TIMEOUT, consumer.info())
+				.await
+				.expect("info timeout")
+				.unwrap_or_else(|err| panic!("{case}: {err:?}"));
+
+			let _track = track.finish().unwrap();
+			let read = async {
+				let mut got = 0;
+				while subscriber.next_group().await.unwrap().is_some() {
+					got += 1;
+				}
+				got
+			};
+			assert_eq!(kio::clock::timeout(TIMEOUT, read).await.expect(&case), groups, "{case}");
+			assert!(recv(&mut consumer).await.unwrap().is_none(), "{case}");
+		}
+	}
+}
+
 /// A lite-05/06 subscriber reads a name as a stream track, as one predating datagram tracks
 /// does, so the datagram fallback ends with SUBSCRIBE_END ahead of its FIN: a FIN alone
 /// is a protocol violation there.

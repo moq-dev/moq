@@ -125,6 +125,21 @@ async function fetchWhole(clock: Manual, remote: BroadcastConsumer, key: bigint)
 	expect(await clock.drive(timeout(STALL, group.readFrame()))).toBeUndefined();
 }
 
+// A completed lite-06 fetch can be repeated after its first reader closes. The relay retires the
+// old feed but must keep serving the completed group from its copy.
+test.each([ALPN_06, ALPN_07])("fetch fanout: repeated complete fetch through a %s relay", async (up) => {
+	using clock = manual();
+	const chain = await fanned(2, 1, "session", up);
+	try {
+		await fetchWhole(clock, chain.viewers[0], 0n);
+		await clock.advance(SECOND);
+		await fetchWhole(clock, chain.viewers[0], 0n);
+		await fetchWhole(clock, chain.viewers[0], 1n);
+	} finally {
+		await chain.close();
+	}
+});
+
 /** Read `count` groups from `reader`, failing on a stall, returning their keys in order. */
 async function readGroups(clock: Manual, reader: Subscriber, count: number): Promise<bigint[]> {
 	const got: bigint[] = [];

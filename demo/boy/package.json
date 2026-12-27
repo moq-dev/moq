@@ -5,6 +5,9 @@
 	"version": "0.2.0",
 	"description": "MoQ Boy Demo - Crowd-controlled Game Boy streaming",
 	"license": "(MIT OR Apache-2.0)",
+	"exports": {
+		"./element": "./src/element.ts"
+	},
 	"scripts": {
 		"dev": "vite --open",
 		"build": "vite build",

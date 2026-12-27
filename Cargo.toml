@@ -42,6 +42,7 @@ default-members = [
     "rs/moq-video",
     "rs/moq-watch",
     "rs/moq-webrtc",
+    "rs/moq-world",
     "rs/qmux",
     "rs/test-env",
     # Maturin runs the workspace's `uniffi-bindgen` binary from the root to

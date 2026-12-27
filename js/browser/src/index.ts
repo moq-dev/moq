@@ -17,3 +17,5 @@ export * as Hacks from "./hacks.ts";
 /** The libav WebCodecs polyfill. */
 export * as Libav from "./libav.ts";
 export { Resampler } from "./resampler.ts";
+/** @internal */
+export { HTMLElement, stylesheet } from "./style.ts";

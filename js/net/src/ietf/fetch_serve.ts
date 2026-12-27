@@ -102,6 +102,14 @@ export function selectFetch(bounds: Bounds, state?: FetchState): FetchRange | Re
 		return state?.group(start.group)
 			? { condition: "invalid_range", reasonPhrase: "start past Largest Object" }
 			: { condition: "does_not_exist", reasonPhrase: "group past Largest Object" };
+	if (state?.isLive && state.finalKey === undefined && state.sourced && bounds.start.group !== bounds.end.group) {
+		const knownGroup = [edge?.group, state.latestKey, state.reported?.group].reduce<bigint | undefined>(
+			(known, group) => (group === undefined ? known : known === undefined ? group : max(known, group)),
+			undefined,
+		);
+		if (knownGroup === undefined || bounds.end.group > knownGroup)
+			return { condition: "not_supported", reasonPhrase: "explicit FETCH past the live edge" };
+	}
 	return bounds;
 }
 

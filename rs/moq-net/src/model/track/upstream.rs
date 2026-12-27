@@ -31,6 +31,39 @@ impl Latest {
 	}
 }
 
+/// The one range a feed asked for, every group of it accounted for, though the track may hold
+/// others. Bounds are as its wire asked them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Settled {
+	/// The first group, `None` for a range that named none.
+	pub start: Option<u64>,
+	/// The exclusive end.
+	pub end: u64,
+	/// The budget it was asked under, which may have left older groups out.
+	pub budget: Duration,
+	/// Whether the track ended, so no group is produced within it any more.
+	pub ended: bool,
+}
+
+impl Settled {
+	/// Whether a reader of the groups from `floor` up to `end`, within `budget`, reads no other.
+	pub(super) fn holds(&self, floor: u64, end: u64, budget: Duration) -> bool {
+		// A range naming no start reached back as far as its budget did.
+		let start = self.start.or_else(|| (self.budget == Duration::MAX).then_some(0));
+		start.is_some_and(|start| floor >= start) && end <= self.end && budget <= self.budget
+	}
+
+	/// Whether it accounted for all that a feed asking these would bring, always so for the same
+	/// ask.
+	pub(super) fn covers(&self, start: Option<u64>, end: u64, budget: Duration) -> bool {
+		let from = match (start, self.start) {
+			(Some(wanted), Some(start)) => wanted >= start,
+			(wanted, start) => wanted == start,
+		};
+		from && end <= self.end && budget <= self.budget
+	}
+}
+
 /// Whether ranges reaching `through` take in one ending at `end`, `None` for no end.
 fn covers(through: Option<u64>, end: Option<u64>) -> bool {
 	through.is_none_or(|through| end.is_some_and(|end| end <= through))
@@ -105,6 +138,9 @@ pub(super) struct Upstream {
 	/// reached that no subscription feeds are misses at once, with nothing to wait for (see
 	/// [`TrackState::immediate_misses`] and `Misses::judge`).
 	pub(super) fed: Fed,
+	/// What the last feed that ended short of the track accounted for: see
+	/// [`Producer::settle_range`](super::Producer::settle_range).
+	pub(super) settled: Option<Settled>,
 	/// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
 	/// judges it again.
 	pub(super) fed_revision: u64,

@@ -123,6 +123,28 @@ test("a card keeps its nodes while other games come and go, and releases its but
 		element.find("boy__video")[1].dispatchEvent(new Event("click"));
 		await settle();
 		expect(element.find("boy__controls")).toHaveLength(1);
+		// Keyboard input reaches the expanded card alone and releases on key-up.
+		for (const [key, button] of Object.entries({ w: "up", a: "left", s: "down", d: "right" })) {
+			for (const alias of [key, key.toUpperCase(), `Arrow${button[0].toUpperCase()}${button.slice(1)}`]) {
+				document.dispatchEvent(Object.assign(new Event("keydown"), { key: alias }));
+				expect(b.localButtons.peek()).toEqual([button]);
+				expect(a.localButtons.peek()).toEqual([]);
+				document.dispatchEvent(Object.assign(new Event("keyup"), { key: alias }));
+				expect(b.localButtons.peek()).toEqual([]);
+			}
+		}
+		for (const modifier of ["ctrlKey", "metaKey", "altKey"]) {
+			const shortcut = Object.assign(new Event("keydown", { cancelable: true }), { key: "s", [modifier]: true });
+			expect(document.dispatchEvent(shortcut)).toBe(true);
+			expect(b.localButtons.peek()).toEqual([]);
+		}
+		document.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowUp" }));
+		document.dispatchEvent(Object.assign(new Event("keydown"), { key: "w" }));
+		document.dispatchEvent(Object.assign(new Event("keyup"), { key: "W", ctrlKey: true }));
+		expect(b.localButtons.peek()).toEqual(["up"]);
+		document.dispatchEvent(Object.assign(new Event("keyup"), { key: "ArrowUp" }));
+		expect(b.localButtons.peek()).toEqual([]);
+
 		const press = element.find("boy__ab-btn")[0];
 		press.dispatchEvent(new Event("mousedown"));
 		await settle();

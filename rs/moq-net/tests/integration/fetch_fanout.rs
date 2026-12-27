@@ -91,6 +91,15 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 	}
 }
 
+#[kio::test]
+async fn repeated_complete_fetch_through_lite06_relay() {
+	let fanned = fanned("moq-lite-06", "moq-lite-07", 2, 1).await;
+	fetch_whole(&fanned.viewers[0], 0, "moq-lite-06").await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	fetch_whole(&fanned.viewers[0], 0, "moq-lite-06").await;
+	fetch_whole(&fanned.viewers[0], 1, "moq-lite-06").await;
+}
+
 /// A relay asks its upstream once for each group a viewer fetches the moment it is written,
 /// past what the relay's copy knows: the request the read makes, never a fill beside it.
 #[kio::test]

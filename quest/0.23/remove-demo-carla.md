@@ -2,7 +2,7 @@
 
 ## Goal
 
-Remove `demo/carla/` (~19.2k LOC robotics teleoperation demo, bridge, sim, web UI, standalone `demo/carla/bridge/Cargo.lock`, and CI/dispatch/Nix hooks) from `moq` once its sources and hosted demo deploy are owned by `moq-dev/carla`, ending its workspace/lockfile churn and aligning the repository with `AGENTS.md` (*"Ask before work a large live-media platform would not use (robotics...)"*).
+Remove `demo/carla/` (~19.2k LOC robotics teleoperation demo, bridge, sim, web UI, standalone `demo/carla/bridge/Cargo.lock`, and CI/dispatch/Nix hooks) from `moq` once its sources and hosted demo deploy are owned by `moq-dev/carla`, ending its workspace/lockfile churn.
 
 Non-goals: porting `demo/carla` into `moq-dev/carla` from this PR (cross-repository work lives in `moq-dev/carla` first), or touching `demo/web` or `demo/boy`.
 

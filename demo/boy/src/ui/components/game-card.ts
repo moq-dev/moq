@@ -49,7 +49,10 @@ export function gameCard(parent: Effect, game: Game): HTMLElement {
 function keyboard(parent: Effect, { game, expanded }: CardState) {
 	const isActive = () => expanded.peek() || game.hovered.peek();
 
+	// An arrow and its WASD alias can hold the same direction at once.
+	const held = new Map<string, string>();
 	const release = () => {
+		held.clear();
 		if (game.heldButtons.size === 0) return;
 		game.heldButtons.clear();
 		game.sendButtons();
@@ -57,11 +60,13 @@ function keyboard(parent: Effect, { game, expanded }: CardState) {
 
 	parent.event(document, "keydown", (e) => {
 		if (!isActive()) return;
+		if (e.ctrlKey || e.metaKey || e.altKey) return;
 
 		const button = KEY_MAP[e.key];
 		if (button) {
 			e.preventDefault();
 			if (e.repeat) return;
+			held.set(e.code || e.key.toLowerCase(), button);
 			game.heldButtons.add(button);
 			game.sendButtons();
 		} else if (e.key === "Escape" && expanded.peek()) {
@@ -73,12 +78,14 @@ function keyboard(parent: Effect, { game, expanded }: CardState) {
 	parent.event(document, "keyup", (e) => {
 		if (!isActive()) return;
 
-		const button = KEY_MAP[e.key];
-		if (button) {
-			game.heldButtons.delete(button);
-			game.sendButtons();
-			e.preventDefault();
-		}
+		const key = e.code || e.key.toLowerCase();
+		const button = held.get(key);
+		if (!button) return;
+		e.preventDefault();
+		held.delete(key);
+		if ([...held.values()].includes(button)) return;
+		game.heldButtons.delete(button);
+		game.sendButtons();
 	});
 
 	parent.event(window, "blur", release);

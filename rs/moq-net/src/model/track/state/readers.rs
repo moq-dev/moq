@@ -244,14 +244,18 @@ impl TrackState {
 	/// its upstream reported, and that group too once it was held whole, even if the cache let
 	/// it go since: a read that counted on fills for it may be what expired it. The newest group
 	/// may still be growing, which only a feed delivers, and a key past it may yet be produced.
+	/// A range a feed settled is history too, though it held no group.
 	pub(in crate::model::track) fn reached_end(&self) -> Option<u64> {
 		let c = &self.data;
 		let newest = (c.max_key)
 			.max(c.newest_produced)
 			.max(self.cache.largest().map(|largest| largest.group))
-			.max(c.upstream.object_edge.map(|((group, _), _)| group))?;
-		let whole = c.eviction.departed_whole == Some(newest) || self.whole_group(newest);
-		Some(newest.saturating_add(whole.into()))
+			.max(c.upstream.object_edge.map(|((group, _), _)| group))
+			.map(|newest| {
+				let whole = c.eviction.departed_whole == Some(newest) || self.whole_group(newest);
+				newest.saturating_add(whole.into())
+			});
+		newest.max(c.upstream.settled.map(|settled| settled.end))
 	}
 
 	/// Whether the cache holds group `key` from its first frame through its end.
@@ -435,13 +439,29 @@ impl TrackState {
 		// TODO once we have drop notifications, check if index == final_key.
 		// A track cut off ends the walk too: the read decides how by how far it reaches (see
 		// `Self::read_end`), once no fill below the cut owes it a group.
-		if (self.is_complete() && !self.awaits_time_answer(window)) || self.outcome.cut().is_some() {
+		let ended = self.is_complete() || self.settled_in(min_key, window);
+		if (ended && !self.awaits_time_answer(window)) || self.outcome.cut().is_some() {
 			Poll::Ready(Ok(false))
 		} else if let Some(err) = self.outcome.aborted() {
 			Poll::Ready(Err(err.clone()))
 		} else {
 			Poll::Pending
 		}
+	}
+
+	/// Whether the feed settled a range of a track that ended.
+	pub(in crate::model::track) fn source_ended(&self) -> bool {
+		self.data.upstream.settled.is_some_and(|settled| settled.ended)
+	}
+
+	/// Whether the track ended and its feed accounted for every group `window` reads from `floor`
+	/// on, though the track may hold others.
+	fn settled_in(&self, floor: u64, window: &Window) -> bool {
+		let settled = self.data.upstream.settled.filter(|settled| settled.ended);
+		settled.zip(window.end()).is_some_and(|(settled, end)| {
+			let floor = floor.max(window.start().unwrap_or(0));
+			settled.holds(floor, end, window.budget().widest())
+		})
 	}
 
 	/// The cached groups [`Self::poll_next_in_range`] hands out from `next_key` on, lowest

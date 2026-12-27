@@ -32,7 +32,7 @@ deploying, since each re-decides its grant rather than restoring it blindly.
 The cut publishes no MoQ Boy package
 ([moq-dev/moq#8446](https://github.com/moq-dev/moq/pull/8446), 2026-11-10):
 the `moq-boy` crate is `publish = false` and the element lives in the private
-`demo/boy` (`@moq/demo-boy`), which has no `exports`. The site builds the
+`demo/boy` (`@moq/demo-boy`), which exports `./element`. The site builds the
 element from its `moq` submodule, and on 2026-11-12 it still lists the
 `moq/js/moq-boy` workspace and imports `@moq/boy/element`, both gone at the
 cut. The demo hosts keep building the emulator from the flake's `moq-boy`
@@ -40,7 +40,7 @@ package.
 
 ## Waiting
 
-- Maintainer: after the cut publishes, deploy moq.dev:
+- Maintainer (action): after the cut publishes, deploy moq.dev:
   - The auth server's anonymous rules match `demo/relay/prod.toml` as the two
     demo quests leave it: publish under the viewer prefix (`demo/viewer/**`
     unless a demo quest narrowed it), and no `.client/*` or `.server/**`
@@ -50,7 +50,7 @@ package.
     subscribes `viewer/carla/**`, each under the relay's `demo` root.
   - The site's `moq` submodule moves to the cut, its `moq/js/moq-boy`
     workspace becomes `moq/demo/boy`, and `src/components/boy.tsx` imports
-    the element from there (`src/element.ts`), keeping `prefix-viewer`.
+    `@moq/demo-boy/element`, keeping `prefix-viewer`.
 
   Then open both demos in a browser and drive a truck and a game; an agent can
   drive Chrome for that check.

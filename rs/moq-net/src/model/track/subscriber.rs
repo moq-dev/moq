@@ -2286,6 +2286,16 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether the source ended its track having settled only a range of it, which may leave
+	/// [`Self::poll_finished`] pending for good; see [`Producer::settle_range`].
+	#[cfg(feature = "async")]
+	pub(crate) fn source_ended(&self) -> bool {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().source_ended(),
+			Inner::Resume(resume, _) => resume.source_ended(),
+		}
+	}
+
 	/// Whether `accounted` holds every group from `from` on that this subscriber's ranges
 	/// and [`Self::with_range`] bounds name, once every range has a resolved end: `false`
 	/// while one stays open, counts back from a group not seen yet, or ends at a time not

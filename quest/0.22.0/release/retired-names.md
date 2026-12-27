@@ -72,4 +72,4 @@ doing nothing).
 
 ## Waiting
 
-- Maintainer: publish the stubs and run the deprecations once the cut's packages are on their registries; an agent has no crates.io or npm publish rights. Done when `cargo info moq-rtc` and `npm view @moq/boy deprecated` (and likewise each name above) name the replacement.
+- Maintainer (action): publish the stubs and run the deprecations once the cut's packages are on their registries; an agent has no crates.io or npm publish rights. Done when `cargo info moq-rtc` and `npm view @moq/boy deprecated` (and likewise each name above) name the replacement.

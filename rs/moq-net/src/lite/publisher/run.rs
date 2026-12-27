@@ -1462,7 +1462,16 @@ impl TrackRun {
 		// is handed out, so none holds back one ranked higher: the backlog waits in the cache,
 		// which ages and evicts it. Behind a group that can make room, it waits there too.
 		let admit = self.stuck();
-		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, waiter);
+		let polled = match poll_recv_next(&mut self.track, admit, emit_boundary, waiter) {
+			// A relay's copy may have settled the range without learning where the track ends, which
+			// lite-07 has no answer for: each group is named as it is given up.
+			Poll::Ready(Ok(Recv::Finished))
+				if self.ctx.version.has_ranges() && self.track.poll_finished(waiter).is_pending() =>
+			{
+				Poll::Pending
+			}
+			polled => polled,
+		};
 		// The read may have placed a range, which bounds the frames of the group it took.
 		let restopped = self.place_frames();
 		// A boundary or a skipped group leaves the next contender unexamined. Complete
@@ -1597,6 +1606,35 @@ impl TrackRun {
 							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
 							false => Poll::Pending,
 						};
+					}
+					// The groups a range asks for before lite-07 are all accounted for, though the track
+					// holds others, or a relay's copy never learned where it ends. The stream stays
+					// open: a FIN would cut off an update raising the end to those groups, and says
+					// the end is known. A start past the range says none of it exists.
+					if !self.ctx.version.has_ranges()
+						&& self.ctx.version.has_track_stream()
+						&& let Some(end) = self.requested.end().filter(|end| *end > 0)
+					{
+						let fin = match self.track.poll_finished(waiter) {
+							Poll::Ready(fin) => Some(final_key(fin?)),
+							Poll::Pending => None,
+						};
+						match &self.answer {
+							Answer::Single(Single::Waiting { .. }) if fin.is_none_or(|fin| end < fin) => {
+								if self.track.poll_start(waiter).is_pending() {
+									return Poll::Pending;
+								}
+								self.resolve(end, writer)?;
+								return Poll::Ready(Ok(ControlFlow::Continue(())));
+							}
+							Answer::Single(Single::Started(from)) if fin.is_none_or(|_| *from >= end) => {
+								return match forwarded {
+									true => Poll::Ready(Ok(ControlFlow::Continue(()))),
+									false => Poll::Pending,
+								};
+							}
+							_ => {}
+						}
 					}
 					// Lite-07 sends no FIN to say nothing was served, so name the start
 					// before accounting for all unserved groups below a nonempty end.

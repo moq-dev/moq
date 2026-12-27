@@ -1,3 +1,4 @@
+import { stylesheet } from "@moq/browser";
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -354,7 +355,9 @@ export class Renderer {
 		const abort = effect.abort;
 		effect.spawn(async () => {
 			// A fresh overlay per selection, so cleanup is just removing it.
-			const host = document.createElement("div");
+			const ownerDocument = container.ownerDocument ?? globalThis.document;
+			if (!ownerDocument) return;
+			const host = ownerDocument.createElement("div");
 			host.style.position = "absolute";
 			host.style.inset = "0";
 			host.style.pointerEvents = "none";
@@ -376,15 +379,14 @@ export class Renderer {
 				let styledDocument: Document | undefined;
 				const captionRoot = host.attachShadow({ mode: "open" });
 				adoptCaptionStyles = () => {
-					if (styledDocument === host.ownerDocument) return;
-					const view = host.ownerDocument.defaultView as Window & typeof globalThis;
-					const sheet = new view.CSSStyleSheet();
-					sheet.replaceSync(OVERLAY_CSS);
-					captionRoot.adoptedStyleSheets = [sheet];
-					styledDocument = host.ownerDocument;
+					const currentDocument = host.ownerDocument ?? ownerDocument;
+					if (styledDocument === currentDocument) return;
+					const sheet = stylesheet(currentDocument, OVERLAY_CSS);
+					if (sheet) captionRoot.adoptedStyleSheets = [sheet];
+					styledDocument = currentDocument;
 				};
 				adoptCaptionStyles();
-				const overlay = captionRoot.appendChild(host.ownerDocument.createElement("div"));
+				const overlay = captionRoot.appendChild(ownerDocument.createElement("div"));
 				renderer = new CaptionsRenderer(overlay);
 				effect.cleanup(() => renderer?.destroy());
 			}

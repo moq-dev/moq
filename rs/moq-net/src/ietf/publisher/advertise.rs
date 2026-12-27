@@ -1395,8 +1395,12 @@ impl TrackServe {
 						return Poll::Pending;
 					}
 					// Exhausting an updated filter does not end the track. Keep the
-					// request updatable once its current range runs out.
-					if self.range.end.is_some() && self.track.poll_finished(waiter).is_pending() {
+					// request updatable once its current range runs out, unless the source ended
+					// without saying where: nothing follows, so the peer asks afresh for more.
+					if self.range.end.is_some()
+						&& self.track.poll_finished(waiter).is_pending()
+						&& !self.track.source_ended()
+					{
 						let _ = self.children.poll(waiter);
 						return Poll::Pending;
 					}

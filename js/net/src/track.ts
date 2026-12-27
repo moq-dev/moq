@@ -2986,7 +2986,7 @@ export class Producer {
 		};
 		hooks.requestFills = (producer, handlers) => requestsOf(producer.#fills, handlers);
 		hooks.serveTrack = (producer, renew, handlers) => producer.#serve(renew, handlers);
-		hooks.releaseTrack = (producer) => producer.#close(undefined);
+		hooks.releaseTrack = (producer) => producer.#close(undefined, true);
 		hooks.abortTrack = (producer, error) => producer.#close(error);
 		hooks.cutTrack = (producer, error) => producer.#close(error, false, true);
 		hooks.absentTrack = (producer, error) => {
@@ -3827,6 +3827,8 @@ export class Producer {
 			const dispose = sink.closed.subscribe((c) => {
 				if (c === undefined) return;
 				this.#sinks.delete(sink);
+				this.#apart.delete(sink);
+				this.#counted.delete(sink);
 				if (sink.asker) this.#fills.leave(sink.asker);
 				for (const asker of sink.keptOut) this.#fills.leave(asker);
 				dispose();
@@ -3977,6 +3979,11 @@ export class Producer {
 	#history(sink: TrackState, history: boolean): void {
 		if (history) {
 			if (sink.closed.peek() !== undefined || !this.#reached(sink.update.peek()?.ranges ?? [{}])) return;
+			if (!this.#counted.has(sink) && !this.#apart.has(sink)) {
+				this.#apart.add(sink);
+				this.#reportWanted();
+				return;
+			}
 			this.#apart.add(sink);
 			this.#unlive(sink);
 			this.#settle();
@@ -4081,7 +4088,7 @@ export class Producer {
 	// join at the live edge copies none of the history below it.
 	#replay(sink: TrackState): void {
 		// A reader handed over from another track placed its window already, so nothing is deferred.
-		const defer = sink.reads === undefined;
+		const defer = sink.reads === undefined && !this.#servesHistory && this.#state.closed.peek() === undefined;
 		let first: bigint | undefined;
 		let last = 0n;
 		for (const key of this.#keys) {
@@ -5566,6 +5573,7 @@ export class Producer {
 	// `cut` abort ends readers with its error even once the end settled.
 	#close(abort: Error | undefined, released = false, cut = false) {
 		if (this.#state.closed.peek() !== undefined) return;
+		const home = this.#home;
 		this.#broadcastClosed = undefined;
 		// Cut where its publisher left it: at its end, or past its newest group or its own drop above
 		// that, as `finish` would have ended it. Its history is served below that while its broadcast
@@ -5573,7 +5581,6 @@ export class Producer {
 		const declared = this.#state.end.peek();
 		const next = this.#received;
 		this.#edge = declared ? finalKey(declared.at) : max(next, this.#ownDroppedEnd(next) ?? next);
-		const home = this.#home;
 		this.#servesHistory =
 			released && home !== undefined && home.peek() === undefined && !this.#copy && this.#fills.handled;
 		if (this.#servesHistory) {
@@ -5688,11 +5695,13 @@ export class Producer {
 		if (!history && ![...this.#cache].some(({ group }) => !(group.closed.peek() instanceof Error))) return false;
 		if (read === undefined) return true;
 		// Where a release cut it off, or, once it finished, its declared end.
-		const cut = this.#state.closed.peek() instanceof Error ? (this.#edge ?? 0n) : undefined;
+		const cut = this.#edge;
 		const own = !this.#copy;
 		switch (read.kind) {
 			case "info":
-				return history || !handled;
+				// A retained complete group keeps the track's immutable info, so a route can reattach
+				// to this cache before opening a replacement copy.
+				return true;
 			case "fetch":
 				return (
 					(cut === undefined || read.key < cut) &&

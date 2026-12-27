@@ -4796,6 +4796,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-world"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "kio",
+ "moq-json",
+ "moq-mux",
+ "moq-net",
+ "moq-tokio",
+ "moq-video",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "usage-rs",
+ "workspace-hack",
+]
+
+[[package]]
 name = "mp4-atom"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -2,7 +2,7 @@
 
 ## Goal
 
-`release-checks.yml` ([release checks](/quest/0.24/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. The checks run on our self-hosted `public` runner class rather than GitHub-hosted runners, except the macOS legs, which stay hosted. They hit the shared `mbx` remote compile cache, Quest's task-result cache, and the Nix binary cache, and shard every suite longer than the target. Every other suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/0.24/nightly-batch.md) (except `cache.yml`, which stays on `push: [main]` per [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296)).
+`quest test --tier release-gate --all` ([release checks](/quest/0.24/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. The checks run on our self-hosted `public` runner class rather than GitHub-hosted runners, except the macOS legs, which stay hosted. They hit the shared `mbx` remote compile cache, Quest's task-result cache, and the Nix binary cache, and shard every suite longer than the target. Every other suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/0.24/nightly-batch.md) (except `cache.yml`, which stays on `push: [main]` per [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296)).
 
 ## Plan
 
@@ -14,7 +14,7 @@ Decided 2026-12-01 (maintainer, cross-repo release model, [kixel-ai/quest#1154](
 
 Carried from 2026-11-30 (maintainer, [kixel-ai/quest#1150](https://github.com/kixel-ai/quest/pull/1150)): the Windows PC takes public release candidates' Windows legs, and macOS release legs stay on hosted runners.
 
-Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ keep the plan: signal-only batches (daily since 2026-12-23), and one reusable `release-checks.yml` of about 20 minutes that `release`'s merge queue and the publishers run on every candidate (rejected: dropping it and keeping today's `nightly.yml` and `release-gate.yml`). This quest closes the issue once the release checks, the batches, Cache's cadence, and the x86_64 macOS drop it requires have landed.
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ keep the plan: signal-only batches (daily since 2026-12-23), and release checks of about 20 minutes that the release branch's queue and the publishers verify on every candidate (retargeted on 2026-12-27 from a moq-owned `release-checks.yml` to `quest.toml`'s `release-gate` tier on `stable`; rejected: dropping it and keeping today's `nightly.yml` and `release-gate.yml`). This quest closes the issue once the release checks, the batches, Cache's cadence, and the x86_64 macOS drop it requires have landed.
 
 Agent: m3, in the ci epic, since a slow release check blocks no release. Features finishes inside its job limit stayed in m0, since a Features run cancelled at its limit fails every candidate.
 
@@ -56,7 +56,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Every release candidate runs moq's release checks](/quest/0.24/release-checks.md) - the workflow this speeds up
+- [Every release candidate runs moq's release checks](/quest/0.24/release-checks.md) - the `release-gate` tier this speeds up
 - [Nightly batches scoped to what changed](/quest/0.24/nightly-batch.md) - the tiers the left-out suites run in
 
 ## Closes

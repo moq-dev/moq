@@ -1,0 +1,31 @@
+# Vision
+
+One open, real-time internet protocol to replace every legacy media stack, and replace HTTP wherever clients poll, long-poll, or fight TCP for live data.
+
+Calls, broadcasts, telemetry, AI turns, and state are one problem: named streams of timestamped, immutable chunks fanned out on demand by dumb caching relays. One protocol and relay fleet should serve a 100 ms call, a 1 s interactive world, a million viewers, broadcast TV, and a DVR archive off one stream.
+
+## What We Replace
+
+- **WebRTC**: Kill `libwebrtc`, SDP/ICE/TURN, opaque jitter buffers, per-minute SFU fees, and drops that ruin voice AI; expose pipeline control, tunable reliability, and fast bursts with barge-in.
+- **HLS & DASH**: Sub-second to buffered playback, DVR, and VOD (`moq-archive`) without playlist polling or segment walls; every viewer sets its latency.
+- **RTMP, SRT & RTSP**: Contribution is distribution flipped. Pull ingest means idle cameras, transcoders, and AI tracks cost zero until watched.
+- **HTTP & WebSockets (live)**: Live subscriptions, `ANNOUNCE`/`SYNCED` discovery, JSON tracks, and routed streams/datagrams replace `GET` polling, long-polling, SSE, and WebSockets.
+- **Gateways are bridges**: `moq-{webrtc,hls,rtmp,srt,rtsp}` migrate one hop at a time, then delete legacy stacks.
+
+## Bold Bets
+
+- **Own packets to pixels**: Real-time QUIC (`kuic`, `kongest` KBR, RFC 10069 multipath, unified QUIC/WebTransport/QMux), verified crypto (`rind`), pure-Rust codecs (`kodecs`), zero-copy GPU, and tiny WASM audio, with no C/FFmpeg tax.
+- **`moq-lite` + `kixel-net` over IETF committees**: Lead with `moq-lite` (timestamps, identities, multi-CDN failover); keep `moq-transport` for interop. Beneath it, `kixel-net` (`kixel-00`) unifies 1:N pull, warm pulls, N:1 push (`LISTEN`/`PUBLISH`), and 1:1 streams/datagrams on a pluggable mesh.
+- **Hardware-floor relays (10x-100x faster)**: Push `moq-relay` to ~2k-3.5k instr/frame via lock-free SPMC fan-out, unboxed zero-copy egress, `io_uring`, and AF_XDP.
+- **Proven, single-source core**: Verify invariants (`klaw`, Verus, Kani, `kio` sim) so agents move fast safely. Graduate protocol, auth, and bindings to one proven Rattle core emitting Rust, TS, and FFI instead of six hand-maintained wrappers.
+- **Win unfair-advantage workloads**: Beat WebRTC and LL-HLS on voice/multimodal AI, interactive worlds, robotics, viewer-side composition, and broadcast TV, proven by open bufferbloat benchmarks.
+
+## Anti-Goals
+
+- **No static HTTP**: Focus on live data and streams, not static file serving or immutable HTTP caches.
+- **No internet P2P**: LAN P2P belongs; internet traffic uses relays so it fans out.
+- **No relay business logic**: Never parse codecs, inspect payloads, or break E2EE.
+- **No mutable sync or wildcards**: Immutable by identity only: no CRDTs, cache invalidation, or wildcard grants.
+- **No N:M push flooding**: Push is N:1 anycast; fan-out pairs N:1 push with 1:N pull.
+- **No DRM or legacy-TV baggage**: Keep DRM on an existing HLS stack; legacy players use `moq export hls`.
+- **No C/FFmpeg bloat or dead weight**: Skip heavy C toolchains and Electron; delete features, wrappers, and tests that don't earn their keep.

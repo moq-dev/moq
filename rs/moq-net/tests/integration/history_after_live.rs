@@ -253,6 +253,54 @@ async fn a_bounded_read_below_a_finished_tracks_groups_ends() {
 	}
 }
 
+/// A subscription bounded below every group ends having served none, which says nothing of the rest
+/// of the track to a wider reader sharing its copy, however long after: past the grace a copy
+/// waits for the groups below a declared end too.
+#[kio::test]
+async fn a_wider_reader_beside_an_empty_bounded_one_gets_the_track() {
+	for hops in [
+		&["moq-lite-05"][..],
+		&["moq-lite-06"],
+		&["moq-lite-07"],
+		&["moq-transport-18"],
+		&["moq-transport-22"],
+		&["moq-lite-06", "moq-lite-06"],
+		&["moq-lite-06", "moq-lite-07"],
+		&["moq-lite-07", "moq-lite-06"],
+		&["moq-lite-07", "moq-transport-22"],
+		&["moq-transport-22", "moq-lite-06"],
+		&["moq-transport-22", "moq-lite-07"],
+	] {
+		for late in [Duration::ZERO, Duration::from_secs(5)] {
+			let case = format!("{hops:?} after {late:?}");
+			let chain = Chain::new(hops, 4, false, None).await;
+			let read = async {
+				let below = Subscription::default().with_ranges([keys(0..FIRST)]);
+				let mut bounded = chain.subscribe(hops.len(), below).await.ordered();
+				assert!(bounded.next_group().await.unwrap().is_none(), "{case}: bounded");
+				kio::clock::sleep(late).await;
+				let mut live = chain.subscribe(hops.len(), latest()).await.ordered();
+				assert_eq!(drain(&mut live).await, whole(4, 3), "{case}: the live edge");
+				drop(live);
+				let mut history = chain.subscribe(hops.len(), all()).await.ordered();
+				assert_eq!(drain(&mut history).await, whole(4, 0), "{case}: history");
+				drop(bounded);
+			};
+			kio::clock::timeout(TIMEOUT * 2, read).await.expect(&case);
+		}
+	}
+}
+
+/// A bounded reader on an ended track that never held its groups ends too, over an IETF relay that
+/// never learned where the track ends.
+#[kio::test]
+async fn an_empty_bounded_read_past_an_ietf_relay_ends() {
+	let hops = ["moq-transport-22", "moq-transport-22"];
+	let chain = Chain::new(&hops, 4, false, None).await;
+	let below = Subscription::default().with_ranges([keys(0..FIRST)]);
+	assert_eq!(chain.read(hops.len(), below).await.groups, 0);
+}
+
 /// A finite lite-07 join over an ended IETF copy may find older groups past its budget, but the
 /// publisher names none of what the copy retains missing, so a later read gets it all.
 #[kio::test]

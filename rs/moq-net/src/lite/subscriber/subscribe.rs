@@ -183,6 +183,9 @@ pub(super) struct SubStream {
 	/// start sits elsewhere the request-tracked floor stands instead, and demand
 	/// returning here makes the declaration valid again.
 	pub(super) requested: Option<u64>,
+	/// Before lite-07, the exclusive group end the SUBSCRIBE itself carried, as [`cap_of`]
+	/// reads it.
+	pub(super) requested_cap: Option<u64>,
 	/// See [`Request::reopened`].
 	pub(super) reopened: bool,
 	/// The groups received for this subscription, shared with its [`TrackEntry`].
@@ -288,6 +291,45 @@ impl Doubts {
 }
 
 impl SubStream {
+	/// Before lite-07, the end of the range the SUBSCRIBE asked, once its publisher ended the track
+	/// past it with nothing from there on sent: all the subscription accounts for. An update
+	/// raising the end may have crossed the FIN, which only a group past it disproves.
+	pub(super) fn short(&self) -> Option<u64> {
+		let cap = self.requested_cap.filter(|_| self.demand.is_some())?;
+		let ended = self.end.as_ref().is_some_and(|end| cap < end.group);
+		let beyond = self.tail.read().accounted(cap..u64::MAX).next().is_some();
+		(ended && !beyond).then_some(cap)
+	}
+
+	/// The feed accounted for every group the SUBSCRIBE asked, up to `cap`.
+	pub(super) fn settle(&self, serving: &track::Producer, cap: u64) {
+		let asked = track::Settled {
+			// One reopened from the newest group held was asked without a start.
+			start: self.requested.filter(|_| !self.reopened),
+			end: cap,
+			budget: track::budget(self.drop_budget),
+			ended: self.end.is_some(),
+		};
+		serving.settle_range(asked, self.stale_cap);
+	}
+
+	/// Settle a feed whose SUBSCRIBE_START sits past the range the SUBSCRIBE asked: it brings
+	/// nothing until an update widens it, so the copy waits idle, or the grace of a declared end
+	/// would pass and read it as whole. Returns whether it is settled with the track ended.
+	pub(super) fn settle_unserved(&self, serving: &mut track::Producer) -> bool {
+		if self.demand.is_some()
+			&& let Some(cap) = self.requested_cap
+			// An update already widened it: the feed serves the groups past the range.
+			&& cap_of(&self.live) == Some(cap)
+			&& self.started.flatten().is_some_and(|started| started >= cap)
+		{
+			self.settle(serving, cap);
+			serving.set_idle();
+			return self.end.is_some();
+		}
+		false
+	}
+
 	/// Whether a lite-07 publisher still owes SUBSCRIBE_START once it ended the track: it
 	/// answers even when no group resolved the start, unless nothing was asked below the end.
 	pub(super) fn awaits_start(&self) -> bool {
@@ -1727,7 +1769,6 @@ impl Establish {
 			drop_budget: self.max_age,
 			stale_cap: cap_of(&live),
 			start: self.subscription.start(),
-			live,
 			demand: self.demand.clone(),
 			// The ranges take Range IDs in order: the demand's, its probes, then the fills'.
 			probe_ids: (demand as u64..probes as u64).collect(),
@@ -1736,6 +1777,8 @@ impl Establish {
 			priority: policy.priority,
 			order: policy.order,
 			requested: self.subscription.start(),
+			requested_cap: cap_of(&live),
+			live,
 			reopened: self.reopened,
 			tail: self.tail.clone(),
 			started: None,

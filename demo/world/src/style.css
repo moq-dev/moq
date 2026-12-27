@@ -1,0 +1,105 @@
+:host {
+	display: block;
+	color-scheme: dark;
+	font-family: system-ui, sans-serif;
+	color: #e5ecf2;
+}
+
+main {
+	max-width: 48rem;
+	margin: 0 auto;
+}
+
+.stage {
+	position: relative;
+}
+
+canvas {
+	display: block;
+	width: 100%;
+	height: auto;
+	border-radius: 0.75rem;
+	background: #2b3d53;
+	cursor: grab;
+	image-rendering: pixelated;
+	touch-action: none;
+}
+
+canvas:active {
+	cursor: grabbing;
+}
+
+canvas:focus-visible {
+	outline: 2px solid #72e3ae;
+	outline-offset: 3px;
+}
+
+#status {
+	position: absolute;
+	top: 0.75rem;
+	right: 0.75rem;
+	max-width: 70%;
+	margin: 0;
+	padding: 0.25rem 0.75rem;
+	border-radius: 1rem;
+	background: rgb(13 20 27 / 75%);
+	font-size: 0.8rem;
+}
+
+.row {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	gap: 0.5rem 1.5rem;
+	color: #a9bac9;
+	font-size: 0.85rem;
+	font-variant-numeric: tabular-nums;
+}
+
+kbd {
+	display: inline-block;
+	min-width: 1.1em;
+	margin-inline-end: 0.2rem;
+	padding: 0.1rem 0.3rem;
+	border: 1px solid #3a4b5c;
+	border-radius: 0.3rem;
+	background: #1a2632;
+	color: #e5ecf2;
+	font: inherit;
+	text-align: center;
+}
+
+.total {
+	margin: 1.5rem 0 1rem;
+}
+
+output {
+	margin-inline-start: 0.5rem;
+	color: #72e3ae;
+	font-size: 1.75rem;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+}
+
+#timings {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+	gap: 0.75rem;
+	margin: 0;
+}
+
+#timings div {
+	padding: 0.6rem 0.8rem;
+	border-radius: 0.5rem;
+	background: #16212c;
+}
+
+dt {
+	color: #a9bac9;
+	font-size: 0.8rem;
+}
+
+dd {
+	margin: 0.2rem 0 0;
+	font-variant-numeric: tabular-nums;
+}

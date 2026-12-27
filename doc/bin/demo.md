@@ -1,6 +1,6 @@
 ---
 title: Demos
-description: "Runnable MoQ demos: web player/publisher, rooms, MoQ Boy, CARLA, and hang.live"
+description: "Runnable MoQ demos: web player/publisher, rooms, MoQ Boy, a world model, CARLA, and hang.live"
 ---
 
 # Demos
@@ -25,6 +25,19 @@ just boy start path/to/game.gb  # run your own ROM
 ```
 
 Demonstrates on-demand emulation/encoding (pauses when nobody watches), prefix discovery, and bidirectional JSON command/status tracks alongside live video and audio on one connection.
+
+## World model
+
+An interactive 3D world that every viewer steers together ([`demo/world`](https://github.com/moq-dev/moq/tree/main/demo/world)):
+
+```bash
+just world                                   # relay + CPU-rendered world + browser viewer
+just world producer http://localhost:4443    # only the world, against any relay
+```
+
+The viewer breaks its input-to-canvas latency into render, encode, network, and decode stages. The reference world renders on the CPU, so it needs no GPU.
+
+To plug in your own world model, publish the same tracks through a relay. [`world_model.py`](https://github.com/moq-dev/moq/blob/main/py/moq-rs/examples/world_model.py) does it from Python: replace its `step` function with your PyTorch model. The [README](https://github.com/moq-dev/moq/blob/main/demo/world/README.md) documents each track.
 
 ## CARLA
 
