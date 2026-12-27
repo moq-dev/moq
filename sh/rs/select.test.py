@@ -1391,6 +1391,17 @@ class FeatureTest(unittest.TestCase):
                 calls = self.trace("net-tree", net_features=f"moq-net v1 [{feature}]", expected_returncode=1)
                 self.assertTrue(all(call.startswith("tree ") for call in calls), calls)
 
+    def test_consumers_build_alone_without_dev_dependencies(self):
+        calls = self.trace("net-features")
+        for crate in ("moq-json", "hang", "moq-mux", "moq-stats", "moq-watch"):
+            check = f"check --locked --lib -p {crate} --no-default-features"
+            self.assertIn(check, calls)
+            if crate != "moq-watch":
+                self.assertIn(f"{check} --features async", calls)
+
+    def test_async_needs_wrappers_even_on_handles_only_the_caller_awaits(self):
+        self.trace("net-features", net_features="moq_net async\nmoq_json default", expected_returncode=1)
+
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
         boundary = self.trace("media-features")
         exhaustive = self.trace("media-features", "--all")
@@ -1413,16 +1424,12 @@ elif [[ $1 == tree ]]; then
  if [[ "$*" == *'--format '* ]]; then
   if [[ "$*" != *'--no-default-features'* ]]; then
    printf 'kio v1 [default,unsafe]\ncrossbeam-epoch v1 []\n'
-  elif [[ "$*" != *'-e normal'* ]]; then
+  elif [[ "$*" != *'-e normal'* || "$*" == *'--features async'* ]]; then
    printf '%s\n' "${FEATURE_NET_FEATURES:-}"
   fi
   exit 0
  fi
  echo 'root v1'
- # The default features a contract pins, by package.
- if [[ "$*" == *'-p moq-watch'* && "$*" != *'--no-default-features'* ]]; then
-  echo 'kodecs-nvenc v1'
- fi
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
   *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;

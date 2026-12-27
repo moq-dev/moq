@@ -18,10 +18,10 @@
 //! [`Player::new`] returns the handle beside the [`Driver`] that does the work, which the
 //! caller spawns on its runtime or polls as one of its own tasks.
 //!
-//! Video decodes through `moq-video`, with its hardware backends on by default as there:
-//! `mediacodec`, `nvidia`, `v4l2`, and `vaapi`. `openh264` (faster software H.264) and `vpx`
-//! (VP8/VP9) are opt-in, as is `speaker`. A host none of them can decode on reports why
-//! through [`Status::Failed`].
+//! `moq-video` includes a pure-Rust H.264 decoder. Enable `mediacodec`, `nvidia`, `v4l2`, or
+//! `vaapi` for hardware decoding, `openh264` for faster software H.264, or `vpx` for VP8/VP9.
+//! Speaker output requires `speaker`. If no decoder can play a rendition, the player reports
+//! why through [`Status::Failed`].
 //!
 //! ```no_run
 //! # async fn example(origin: moq_net::origin::Consumer) -> anyhow::Result<()> {

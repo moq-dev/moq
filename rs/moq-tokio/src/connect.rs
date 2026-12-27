@@ -26,7 +26,7 @@ pub(crate) const DEFAULT_RACE: std::time::Duration = std::time::Duration::from_m
 /// Lives here for the same reason as [`DEFAULT_RACE`].
 pub(crate) const DEFAULT_RESOLUTION_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Invalid input for a pinned connection target.
+/// Invalid input when parsing a connection target or pinning its addresses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -39,9 +39,14 @@ pub enum Error {
 	/// The URL cannot identify the TLS peer or request authority.
 	#[error("pinned target URL has no host")]
 	MissingHost,
+	/// The URL could not be parsed. Only the reason is included, since the URL may contain credentials.
+	#[error("invalid URL: {0}")]
+	InvalidUrl(String),
 }
 
 /// A peer URL with optional fixed socket addresses for its transport dials.
+///
+/// Parsing a URL string is equivalent to passing the parsed URL to [`Addr::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addr {
 	url: Url,
@@ -101,6 +106,16 @@ impl From<Url> for Addr {
 	}
 }
 
+impl std::str::FromStr for Addr {
+	type Err = Error;
+
+	fn from_str(value: &str) -> Result<Self, Self::Err> {
+		Url::parse(value)
+			.map(Self::new)
+			.map_err(|error| Error::InvalidUrl(error.to_string()))
+	}
+}
+
 impl moq_net::reconnect::Target for Addr {
 	fn url(&self) -> &Url {
 		&self.url
@@ -113,11 +128,13 @@ impl moq_net::reconnect::Target for Addr {
 
 /// One or more addresses for the same peer, tried in order until one connects.
 ///
-/// Most callers have a single URL and never name this type:
-/// [`crate::Client::connect`](crate::Client::connect) takes `impl Into<Addrs>` and the
-/// [`From<Url>`] impl covers it. Several addresses are for a peer that was
-/// discovered rather than configured, where the record lists every interface the
-/// peer answered on and nothing says which of them routes from here.
+/// [`crate::Client::connect`] accepts a [`Url`] directly. For a string, parse a single
+/// URL into [`Addrs`] and use [`Addrs::or`] to add any fallbacks.
+///
+/// ```
+/// let peer = "https://relay.example.com/anon".parse::<moq_tokio::Addrs>()?;
+/// # Ok::<(), moq_tokio::connect::Error>(())
+/// ```
 ///
 /// Non-empty by construction, so a connection always has somewhere to dial.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,6 +305,14 @@ impl From<Addr> for Addrs {
 impl From<Url> for Addrs {
 	fn from(url: Url) -> Self {
 		Self::new(url)
+	}
+}
+
+impl std::str::FromStr for Addrs {
+	type Err = Error;
+
+	fn from_str(value: &str) -> Result<Self, Self::Err> {
+		value.parse::<Addr>().map(Self::new)
 	}
 }
 

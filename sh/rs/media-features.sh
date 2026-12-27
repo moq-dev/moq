@@ -160,11 +160,9 @@ for crate in openh264 openh264-sys2 wgpu cpal kodecs-nvenc; do
     forbid_crate "$watch_minimal" "$crate" "moq-watch minimal"
 done
 
-# The player decodes on the host's hardware out of the box, and links no software
-# codec, renderer, or audio device unless asked.
+# Additional decoders, rendering and speaker output are opt-in.
 watch_defaults=$(tree -p moq-watch)
-require_crate "$watch_defaults" kodecs-nvenc "moq-watch defaults"
-for crate in openh264 openh264-sys2 wgpu cpal; do
+for crate in openh264 openh264-sys2 wgpu cpal kodecs-nvenc; do
     forbid_crate "$watch_defaults" "$crate" "moq-watch defaults"
 done
 

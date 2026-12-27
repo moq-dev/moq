@@ -19,7 +19,7 @@ features = ["async"]
 [features]
 default = []
 # Generated async wrappers for the poll methods, and `Catalog::subscribe`. Enable where you `.await` them.
-async = ["kio/async"]
+async = ["kio/async", "moq-net/async", "moq-json/async"]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
 _fuzz = []
 

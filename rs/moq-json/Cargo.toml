@@ -19,7 +19,7 @@ features = ["async"]
 [features]
 default = []
 # Generated async wrappers for the poll methods. Enable where you `.await` them.
-async = ["kio/async"]
+async = ["kio/async", "moq-net/async"]
 # Exposes the merge-patch diff to the codec bench, through the `bench` module. Off by
 # default.
 bench = []
@@ -42,7 +42,6 @@ json-patch = "6"
 klaw = { workspace = true }
 # Compile the generated wrappers used by the tests.
 moq-json = { path = ".", features = ["async"] }
-moq-net = { path = "../moq-net", features = ["async"] }
 pollster = { workspace = true }
 proptest = { workspace = true, features = ["handle-panics"] }
 # A raw record skips the formatter's container hooks, which the nesting tests cover.

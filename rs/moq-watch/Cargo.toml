@@ -17,10 +17,8 @@ categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 features = ["nvidia", "v4l2", "vaapi"]
 
 [features]
-# The hardware decoders are on by default, mirroring moq-video: each dlopens its
-# driver or checks its bindings in, so none needs anything on the build host.
-# Workspace consumers opt out at the root manifest and pick per crate.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
+# moq-video includes a pure-Rust H.264 decoder. Opt into additional backends below.
+default = []
 # Android MediaCodec decode (API 26 and up).
 mediacodec = ["moq-video/mediacodec"]
 # NVDEC (Linux, dlopen'd at runtime; a no-op elsewhere).
