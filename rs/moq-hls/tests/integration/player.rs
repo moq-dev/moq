@@ -158,7 +158,7 @@ impl Archives {
 		moq_archive::Store::new(self.memory.clone(), name)
 	}
 
-	/// Record `publication` as `name`, an object to a group.
+	/// Record `publication` as `name`, an object to a group with enough payload.
 	fn record(&self, name: &str, publication: &moq_net::origin::Route) -> Recorder {
 		let config = moq_archive::producer::Config::default().with_duration(Duration::from_secs(2));
 		let recorder = moq_archive::Producer::new(self.store(name), publication.broadcast().consume(), config);
@@ -233,7 +233,9 @@ async fn stored(recorder: Recorder) {
 async fn recorded() {
 	kio::clock::host_time();
 	let dir = tempfile::tempdir().unwrap();
-	let ts = conformance::encode(dir.path(), 18, &[], &[], &[]).await;
+	// Keep each of the resizing rendition's groups above the producer's payload target.
+	let rate = ["-b:v", "1M", "-maxrate", "1M", "-bufsize", "1M", "-nal-hrd", "cbr"];
+	let ts = conformance::encode(dir.path(), 18, &rate, &[], &[]).await;
 
 	let mut archives = Archives::new().await;
 	let source = Pair::connect().await;
@@ -249,8 +251,12 @@ async fn recorded() {
 	drop((finished, catalog, publication));
 	stored(recorder).await;
 
-	// Damage the resizing rendition's third group: an object each, after the one opening the track.
-	archives.damage(&archives.objects("live", "1%2Eavc3").await[3]).await;
+	// Damage the resizing rendition's groups at 6 s and 9 s, each an object of its own.
+	let objects = archives.objects("live", "1%2Eavc3").await;
+	assert_eq!(objects.len(), 6, "{objects:?}");
+	for lost in &objects[2..4] {
+		archives.damage(lost).await;
+	}
 	archives.serve("live").await;
 	archives.play("vod").await;
 }

@@ -20,10 +20,16 @@ async fn an_unreadable_object_lists_alike_every_time() {
 	let recorder = moq_archive::Producer::new(store.clone(), publisher.route.broadcast().consume(), config);
 	let recorder = tokio::spawn(recorder.run());
 	kio::clock::sleep(Duration::from_secs(1)).await;
-	// Groups of 6 s on the 4 s grid, in objects as long, each holding the end of one and the start of the next.
+	// Groups of 6 s on the 4 s grid. The first is an object alone, then each object holds two.
 	for second in 1..43 {
 		let mut frame = frame(0, 1).with_keyframe(second % 6 == 1);
 		frame.timestamp = moq_net::Timestamp::from_secs(second).unwrap();
+		// Enough payload that the next group starts a new object.
+		if second % 12 == 6 {
+			let mut payload = frame.payload.to_vec();
+			payload.resize(128 * 1024, 1);
+			frame.payload = payload.into();
+		}
 		publisher.media.as_mut().unwrap().write(frame).unwrap();
 	}
 	kio::clock::sleep(Duration::from_secs(1)).await;
@@ -35,7 +41,7 @@ async fn an_unreadable_object_lists_alike_every_time() {
 	let objects: Vec<_> = memory.list(None).try_collect().await.unwrap();
 	let mut objects: Vec<_> = objects.into_iter().map(|object| object.location.to_string()).collect();
 	objects.sort();
-	// It holds the end of the group at 19 s and the start of the one at 25 s.
+	// It holds the groups at 19 s and 25 s.
 	let lost = objects
 		.iter()
 		.find(|path| path.contains("/0000000000000019000"))
