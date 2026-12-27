@@ -22,7 +22,6 @@ from moq_carla_sim.bridge import (
     encode_open,
     read_event,
 )
-from moq_carla_sim.world import CapturePublishCorrelator
 
 # Shared with demo/carla/bridge/src/protocol.rs: both sides must produce and accept
 # exactly these bytes.
@@ -261,40 +260,6 @@ def test_stream_advertises_publishes_and_forwards_demand(bridge_socket) -> None:
     with pytest.raises(ExceptionGroup) as raised:
         asyncio.run(scenario())
     assert raised.group_contains(BridgeError, match="boom")
-
-
-def test_stream_correlates_capture_latency_for_both_arrival_orders_and_renditions(monkeypatch) -> None:
-    async def scenario() -> None:
-        correlator = CapturePublishCorrelator(limit=8)
-        stream = bridge.BridgeStream(SimpleNamespace(), 1, "truck1/front", [SD, HD], FakeBroadcast(), correlator)
-        stream.configure(Config(1, 0, b"sd"))
-        stream.configure(Config(1, 1, b"hd"))
-
-        now = iter((1.25, 1.50, 2.25, 2.50))
-        monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: next(now)))
-
-        # A tick that returned before the bridge events reaches both renditions.
-        correlator.record_tick(10, 1.0)
-        stream.publish(Frame(1, 0, 10, 1_000_000, True, b"sd"))
-        stream.publish(Frame(1, 1, 10, 1_000_000, True, b"hd"))
-        samples = stream.take_capture_publish_latencies()
-        assert samples[0] == pytest.approx([0.25])
-        assert samples[1] == pytest.approx([0.5])
-
-        # Both renditions may arrive before the tick RPC returns. The pending
-        # entries resolve when the shared tick start is recorded.
-        stream.publish(Frame(1, 0, 11, 1_033_333, False, b"sd"))
-        stream.publish(Frame(1, 1, 11, 1_033_333, False, b"hd"))
-        assert stream.take_capture_publish_latencies() == [[], []]
-        correlator.record_tick(11, 2.0)
-        samples = stream.take_capture_publish_latencies()
-        assert samples[0] == pytest.approx([0.25])
-        assert samples[1] == pytest.approx([0.5])
-
-        # Taking a report resets the bounded sample buffers.
-        assert stream.take_capture_publish_latencies() == [[], []]
-
-    asyncio.run(scenario())
 
 
 def test_the_bridge_going_away_is_an_error(bridge_socket) -> None:

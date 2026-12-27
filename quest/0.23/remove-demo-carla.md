@@ -8,7 +8,7 @@ Non-goals: porting `demo/carla` into `moq-dev/carla` from this PR (cross-reposit
 
 ## Plan
 
-Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14433` and freeze `demo/carla` in-repo during `0.22` (`/quest/0.22.0/revert-carla-telemetry.md`), then move and delete `demo/carla` from `moq` in `0.23` (rejected: immediate deletion before `moq-dev/carla` takes ownership; keeping `demo/carla` active in `moq`).
+Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14433` and freeze `demo/carla` in-repo during `0.22` ([#14596](https://github.com/moq-dev/moq/pull/14596)), then move and delete `demo/carla` from `moq` in `0.23` (rejected: immediate deletion before `moq-dev/carla` takes ownership; keeping `demo/carla` active in `moq`).
 
 Steps (once `moq-dev/carla` owns the moved bridge/sim/web sources and demo deploy):
 
@@ -28,5 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Revert #14433 (CARLA telemetry singleton) and freeze demo/carla in-repo](/quest/0.22.0/revert-carla-telemetry.md) - freezes `demo/carla` during `0.22`
 - [CARLA bridge H.265 and AMD Vulkan support](/quest/parked/carla-bridge.md) - retire or migrate to `moq-dev/carla` once deleted here

@@ -1,5 +1,8 @@
 # CARLA teleop demo
 
+> **Frozen in `moq`** pending the move to [moq-dev/carla](https://github.com/moq-dev/carla).
+> Please don't open PRs here for new features or SRE hardening.
+
 Drive simulated trucks from a browser over MoQ. Trucks share one
 [CARLA](https://carla.org) world and drive themselves until someone takes
 control. Each truck publishes its cameras and a status track; a web player
