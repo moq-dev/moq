@@ -51,3 +51,16 @@ mut config: moq_transcode::Config
 config: &moq_transcode::Config, catalog: &hang::Catalog
 @@ rs/moq-video/README.md#2
 mut config: moq_video::capture::Config
+@@ doc/migrate/livekit.md#1
+track: moq_net::track::Producer
+use moq_json::snapshot::{Config, Producer};
+@@ doc/migrate/hls.md#1
+
+use moq_hls::server::Config;
+@@ doc/migrate/websockets.md#1
+track: moq_net::track::Producer
+use moq_json::window::{Config, Producer};
+@@ doc/migrate/ingest.md#1
+
+use moq_rtsp::{Client, Config};
+use url::Url;

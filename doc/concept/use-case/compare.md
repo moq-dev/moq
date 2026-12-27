@@ -5,6 +5,9 @@ description: Compare live streaming latency, fan-out costs, ingest, Safari and d
 
 # MoQ, WebRTC, or LL-HLS?
 
+If you already run one of these stacks, use the [migration guides](/migrate/)
+for an incremental cutover that keeps incumbent clients online.
+
 - **MoQ** lets speakers and viewers share a live broadcast while each
   chooses how much to buffer.
 - **WebRTC** fits a call where you want the browser to handle capture,

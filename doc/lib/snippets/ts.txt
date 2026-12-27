@@ -46,6 +46,15 @@ declare const canvas: HTMLCanvasElement;
 @@ doc/lib/js/watch.md#5
 import * as Watch from "@moq/watch";
 declare const player: Watch.Player;
+@@ doc/migrate/livekit.md#1
+@@ doc/migrate/livekit.md#2
+@@ doc/migrate/livekit.md#3
+@@ doc/migrate/livekit.md#4
+@@ doc/migrate/hls.md#1
+@@ doc/migrate/hls.md#2
+@@ doc/migrate/websockets.md#1
+@@ doc/migrate/websockets.md#2
+@@ doc/migrate/ingest.md#1
 @@ js/auth/README.md#2
 declare const keyString: string;
 @@ js/auth/README.md#3

@@ -180,6 +180,8 @@ Next: [examples](https://doc.moq.dev/setup/examples), [`@moq/room`](js/room) for
 ## What You Can Build
 
 [Compare MoQ, WebRTC, and LL-HLS](https://doc.moq.dev/concept/use-case/compare) or pick a use case below.
+See the [migration guides](https://doc.moq.dev/migrate/) for an incremental
+move from LiveKit, HLS, WebSockets, or RTMP/SRT/RTSP.
 
 | Use case | Replaces | Tools & libraries in this repo | Docs |
 | --- | --- | --- | --- |

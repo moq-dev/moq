@@ -7,6 +7,9 @@ description: Voice agents, streamed generation, and on-demand inference over MoQ
 
 Real-time AI has needs WebRTC wasn't designed for, and MoQ lines up with them.
 
+The [LiveKit and WebRTC migration guide](/migrate/livekit) includes the room,
+agent, and WebRTC gateway cutover.
+
 ## Reliability you can tune
 
 Inference is slow and expensive. If you spend 300 ms and real money on a

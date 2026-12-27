@@ -34,4 +34,3 @@ Public API: none. Wire: none.
 
 - [canonical-examples](/quest/0.22.x/cold-start-docs/canonical-examples.md) - owns `rs/hang/examples/video.rs` and `js/json/examples/`
 - [native-sdk-examples](/quest/0.24/native-sdk-examples.md) - deferred standalone examples for Swift, Kotlin, C++, and C
-- [incumbent-migration-guides](/quest/0.22.x/adoption/incumbent-migration-guides.md) - links runnable examples from migration guides

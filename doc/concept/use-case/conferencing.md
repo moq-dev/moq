@@ -11,6 +11,9 @@ and Discord run custom RTP stacks in their native apps and keep WebRTC for
 browser compatibility, and the one vendor that controls `libwebrtc` gets its
 features first.
 
+For a staged move from LiveKit or WebRTC, see the [LiveKit and WebRTC migration
+guide](/migrate/livekit).
+
 ## What MoQ offers
 
 - **Publish and subscribe on one session.** Each source is a broadcast, such as `participant/camera.hang` and `participant/screen.hang`, under the participant's shared announcement prefix. Give siblings a shared [clock](/concept/hang#catalog) so consumers can align them by wall time. No SDP offer/answer, no renegotiation when someone joins.

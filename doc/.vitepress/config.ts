@@ -292,6 +292,20 @@ export default defineConfig({
 				},
 			],
 
+			"/migrate/": [
+				{
+					text: "Migrate",
+					link: "/migrate/",
+					items: [
+						{ text: "Overview", link: "/migrate/" },
+						{ text: "LiveKit and WebRTC", link: "/migrate/livekit" },
+						{ text: "HLS and LL-HLS", link: "/migrate/hls" },
+						{ text: "WebSockets", link: "/migrate/websockets" },
+						{ text: "RTMP, SRT, and RTSP", link: "/migrate/ingest" },
+					],
+				},
+			],
+
 			"/bin/": [
 				{
 					text: "Applications",
