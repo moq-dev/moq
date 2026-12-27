@@ -512,9 +512,35 @@ impl Web {
 		let app = Router::new()
 			.route("/health", get(serve_health))
 			.route("/ready", get(serve_ready))
-			.route("/certificate.sha256", get(serve_fingerprint))
 			.merge(granted);
 
+		self.with_client_routes(app)
+	}
+
+	/// Build only the routes a MoQ client connects through, handing each session to
+	/// `serve` instead of running it on the relay: `/certificate.sha256` and, when
+	/// `config.ws`, the WebSocket catch-all.
+	///
+	/// For an application that admits its own sessions, such as ones it also accepts from
+	/// a [`moq_tokio::Listener`], and wants the relay's HTTP listeners without its media
+	/// routes. `serve` runs on a task of its own once the client's SETUP arrives, before
+	/// any authentication. Pass the router to [`serve`](Self::serve), as with
+	/// [`routes`](Self::routes).
+	///
+	/// Only WebSocket sessions reach it: with [`Builder::with_tls_acceptor`], the relay still
+	/// runs the `tls://` ones itself.
+	pub fn session_routes<F, Fut>(&self, serve: F) -> Router
+	where
+		F: Fn(moq_tokio::server::Request) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = ()> + Send + 'static,
+	{
+		let handler = crate::websocket::Handler::new(serve);
+		self.with_client_routes(Router::new()).layer(Extension(handler))
+	}
+
+	/// Add the routes a MoQ client connects through, and the state they all share.
+	fn with_client_routes(&self, app: Router<Arc<WebState>>) -> Router {
+		let app = app.route("/certificate.sha256", get(serve_fingerprint));
 		// If WebSocket is enabled, add the WebSocket route. Both `/` and
 		// `/{*path}` map to the same handler so a client that dials a bare
 		// `host:port` with no path (e.g. `moqsink url="https://host:4443"`)

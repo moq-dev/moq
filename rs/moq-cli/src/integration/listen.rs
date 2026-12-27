@@ -123,6 +123,125 @@ async fn drains(stage: &str) {
 	listening.stopped().await;
 }
 
+/// Start a process with the public listener and return the TCP port from its web-listener log.
+/// The client below deliberately dials `ws://` or `wss://`, so these tests exercise the fallback
+/// without allowing a QUIC connection to hide a broken WebSocket route.
+async fn web_listen(file_tls: bool) -> Listening {
+	kio::clock::host_time(); // real sockets and processes
+	moq_tokio::crypto::install_default();
+	let directory = tempfile::tempdir().unwrap();
+	let mut command = super::moq();
+	let mut args = vec![
+		"--listen",
+		"127.0.0.1:0",
+		"--auth-public",
+		"",
+		"--broadcast",
+		"demo.hang",
+	];
+	let paths;
+	if file_tls {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).unwrap();
+		let cert_path = directory.path().join("cert.pem");
+		let key_path = directory.path().join("key.pem");
+		std::fs::write(&cert_path, cert.pem()).unwrap();
+		std::fs::write(
+			&key_path,
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+		)
+		.unwrap();
+		paths = [cert_path, key_path];
+		args.extend([
+			"--listen-tls-cert",
+			paths[0].to_str().unwrap(),
+			"--listen-tls-key",
+			paths[1].to_str().unwrap(),
+		]);
+	} else {
+		args.extend(["--listen-tls-generate", "localhost"]);
+	}
+	let mut child = command
+		.args(args)
+		.args(["import", "ts"])
+		.env("RUST_LOG", "info")
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let stdin = child.stdin.take().unwrap();
+	let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+	let port = kio::clock::timeout(TIMEOUT, async {
+		loop {
+			let line = stderr.next_line().await.unwrap().expect("moq stopped before listening");
+			let kind = if file_tls { "https" } else { "http" };
+			if line.contains(" listening")
+				&& line.contains(&format!("\"{kind}\""))
+				&& let Some((_, port)) = line.split_once("127.0.0.1:")
+			{
+				break port
+					.chars()
+					.take_while(char::is_ascii_digit)
+					.collect::<String>()
+					.parse::<u16>()
+					.unwrap();
+			}
+		}
+	})
+	.await
+	.expect("web listener never bound");
+	let errors = tokio::spawn(async move {
+		let mut output = String::new();
+		while let Some(line) = stderr.next_line().await.unwrap() {
+			output.push_str(&line);
+			output.push('\n');
+		}
+		output
+	});
+	Listening {
+		child,
+		_stdin: stdin,
+		url: format!("{}://127.0.0.1:{port}/", if file_tls { "wss" } else { "ws" })
+			.parse()
+			.unwrap(),
+		errors,
+		_directory: directory,
+	}
+}
+
+async fn websocket_fallback(file_tls: bool) {
+	let listening = web_listen(file_tls).await;
+	let origin = moq_tokio::origin::spawn();
+	let mut config = moq_tokio::connect::Config::default();
+	config.tls.insecure = Some(true);
+	let client = config
+		.init(Default::default())
+		.unwrap()
+		.with_reconnect(false)
+		.with_subscriber(origin);
+	let connection = kio::clock::timeout(TIMEOUT, client.connect(listening.url.clone()))
+		.await
+		.expect("WebSocket fallback timed out")
+		.expect("WebSocket fallback failed");
+	assert_eq!(connection.transport(), Some(moq_tokio::Transport::WebSocket));
+	drop(connection);
+	listening.signal();
+	listening.stopped().await;
+}
+
+#[tokio::test]
+async fn generated_tls_listener_accepts_plain_websocket() {
+	websocket_fallback(false).await;
+}
+
+#[tokio::test]
+async fn file_tls_listener_accepts_secure_websocket() {
+	websocket_fallback(true).await;
+}
+
 #[tokio::test]
 async fn listening_import_drains_viewers_on_sigterm() {
 	drains("import").await;
@@ -185,7 +304,7 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 	assert!(signalled.elapsed() >= window, "stage completion cut the drain short");
 }
 
-/// Port 0 picks the certificate endpoint its own port, which only the log tells.
+/// Port 0 picks the certificate endpoint's own port, which only the log tells.
 #[tokio::test]
 async fn the_log_names_the_bound_certificate_endpoint() {
 	kio::clock::host_time(); // real sockets and processes
