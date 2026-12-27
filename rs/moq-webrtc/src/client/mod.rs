@@ -11,7 +11,7 @@ mod whep;
 mod whip;
 
 use kuic_sock::DialPolicy;
-use reqwest::{dns, redirect};
+use reqwest::{Method, dns, header, redirect};
 use str0m::change::{SdpAnswer, SdpOffer};
 use url::Url;
 
@@ -54,6 +54,48 @@ impl<'a> Pull<'a> {
 	}
 }
 
+/// Settings for one [`Client::publish_with_options`] call.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct PublishOptions {
+	bearer: Option<Bearer>,
+}
+
+impl PublishOptions {
+	/// Authenticate the WHIP session with a bearer token
+	/// ([RFC 9725](https://www.rfc-editor.org/rfc/rfc9725.html#section-4.7)).
+	///
+	/// Every HTTP request of the session carries it, in place of any userinfo in the URL. The
+	/// publish fails if the endpoint redirects to another origin. Fails with
+	/// [`Error::InvalidBearerToken`] unless `token` is nonempty, printable ASCII without spaces.
+	pub fn with_bearer_token(mut self, token: &str) -> crate::Result<Self> {
+		self.bearer = Some(Bearer::new(token)?);
+		Ok(self)
+	}
+}
+
+/// The `Authorization` value of a WHIP session, which never prints its token.
+#[derive(Clone)]
+pub(crate) struct Bearer(header::HeaderValue);
+
+impl Bearer {
+	fn new(token: &str) -> crate::Result<Self> {
+		if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+			return Err(Error::InvalidBearerToken);
+		}
+		let mut value =
+			header::HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::InvalidBearerToken)?;
+		value.set_sensitive(true);
+		Ok(Self(value))
+	}
+}
+
+impl std::fmt::Debug for Bearer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Bearer(<redacted>)")
+	}
+}
+
 /// Outbound WHIP/WHEP dialer.
 ///
 /// Owns a [`reqwest::Client`] reused across calls so connection pooling and
@@ -81,15 +123,48 @@ impl Client {
 		})
 	}
 
-	pub(crate) async fn exchange(&self, url: &Url, offer: SdpOffer) -> crate::Result<reqwest::Response> {
-		if !permits(&self.policy, url) {
+	/// A request of a session, the one place that applies the dial policy, `bearer`, and the
+	/// redirects each allows.
+	fn request(&self, method: Method, mut url: Url, bearer: Option<&Bearer>) -> crate::Result<reqwest::RequestBuilder> {
+		if !permits(&self.policy, &url) {
 			return Err(Error::DialRefused);
 		}
+		let http = if method == Method::DELETE {
+			// Do not follow a redirect that could replay the DELETE against another origin.
+			builder(&self.policy)
+				.redirect(redirect::Policy::none())
+				.build()
+				.map_err(Error::http)?
+		} else if bearer.is_some() {
+			// Stripping the header is not enough: a later hop can restore it.
+			builder(&self.policy)
+				.redirect(redirects(&self.policy, true))
+				.build()
+				.map_err(Error::http)?
+		} else {
+			self.http.clone()
+		};
+		let Some(bearer) = bearer else {
+			return Ok(http.request(method, url));
+		};
+		// reqwest would send userinfo as a second Authorization header.
+		url.set_username("").expect("HTTP URL has a host");
+		url.set_password(None).expect("HTTP URL has a host");
+		Ok(http
+			.request(method, url)
+			.header(header::AUTHORIZATION, bearer.0.clone()))
+	}
+
+	pub(crate) async fn exchange(
+		&self,
+		url: &Url,
+		offer: SdpOffer,
+		bearer: Option<&Bearer>,
+	) -> crate::Result<reqwest::Response> {
 		let res = self
-			.http
-			.post(url.clone())
-			.header(reqwest::header::CONTENT_TYPE, "application/sdp")
-			.header(reqwest::header::ACCEPT, "application/sdp")
+			.request(Method::POST, url.clone(), bearer)?
+			.header(header::CONTENT_TYPE, "application/sdp")
+			.header(header::ACCEPT, "application/sdp")
 			.body(offer.to_sdp_string())
 			.send()
 			.await
@@ -106,16 +181,9 @@ impl Client {
 		answer(&body, &self.policy)
 	}
 
-	pub(crate) async fn delete(&self, resource: Url) -> crate::Result<()> {
-		if !permits(&self.policy, &resource) {
-			return Err(Error::DialRefused);
-		}
-		// Do not follow a redirect that could replay the DELETE against another origin.
-		let res = builder(&self.policy)
-			.redirect(reqwest::redirect::Policy::none())
-			.build()
-			.map_err(Error::http)?
-			.delete(resource)
+	pub(crate) async fn delete(&self, resource: Url, bearer: Option<&Bearer>) -> crate::Result<()> {
+		let res = self
+			.request(Method::DELETE, resource, bearer)?
 			.send()
 			.await
 			.map_err(Error::http)?;
@@ -164,7 +232,17 @@ impl Client {
 	/// The source's origin resolves a rendition whose catalog `broadcast` field references
 	/// a sibling broadcast.
 	pub async fn publish(&self, url: Url, source: moq_mux::Source) -> crate::Result<()> {
-		whip::dial(self, url, source).await
+		self.publish_with_options(url, source, PublishOptions::default()).await
+	}
+
+	/// [`publish`](Self::publish) with settings of its own, such as a bearer token.
+	pub async fn publish_with_options(
+		&self,
+		url: Url,
+		source: moq_mux::Source,
+		options: PublishOptions,
+	) -> crate::Result<()> {
+		whip::dial(self, url, source, options).await
 	}
 }
 
@@ -177,13 +255,22 @@ fn builder(policy: &DialPolicy) -> reqwest::ClientBuilder {
 		// A proxy could resolve the destination itself, bypassing our resolver.
 		builder = builder.no_proxy().dns_resolver(Resolver(policy.clone()));
 	}
+	builder.redirect(redirects(policy, false))
+}
+
+/// Follow redirects `policy` permits, only within the dialed origin if `same_origin`.
+fn redirects(policy: &DialPolicy, same_origin: bool) -> redirect::Policy {
 	let policy = policy.clone();
-	builder.redirect(redirect::Policy::custom(move |attempt| {
+	redirect::Policy::custom(move |attempt| {
 		if !permits(&policy, attempt.url()) {
 			return attempt.error(Refused);
 		}
+		// The first previous URL is the dialed one.
+		if same_origin && attempt.previous().first().map(Url::origin) != Some(attempt.url().origin()) {
+			return attempt.error(CrossOrigin);
+		}
 		redirect::Policy::default().redirect(attempt)
-	}))
+	})
 }
 
 // Hyper connects to literals without invoking the DNS resolver.
@@ -200,6 +287,10 @@ fn permits(policy: &DialPolicy, url: &Url) -> bool {
 #[derive(Debug, thiserror::Error)]
 #[error("dial refused by policy")]
 pub(crate) struct Refused;
+
+#[derive(Debug, thiserror::Error)]
+#[error("refused to follow a redirect to another origin with a bearer token")]
+pub(crate) struct CrossOrigin;
 
 struct Resolver(DialPolicy);
 

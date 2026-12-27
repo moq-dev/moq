@@ -14,9 +14,14 @@ use str0m::{
 };
 use url::Url;
 
-use crate::{Error, Result, client::Client, egress::EgressSource, sdp, session};
+use crate::{
+	Error, Result,
+	client::{Client, PublishOptions},
+	egress::EgressSource,
+	sdp, session,
+};
 
-pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> Result<()> {
+pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source, options: PublishOptions) -> Result<()> {
 	let source = EgressSource::new(source).await?;
 	let codecs = source.catalog_codecs();
 	if codecs.is_empty() {
@@ -49,7 +54,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	}
 	let (offer, pending) = api.apply().ok_or(Error::NoSdpChanges)?;
 
-	let res = client.exchange(&url, offer).await?;
+	let res = client.exchange(&url, offer, options.bearer.as_ref()).await?;
 	// A redirect can move the session. Only delete resources on the answering origin.
 	let resource = res
 		.headers()
@@ -74,7 +79,9 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	let Some(mut resource) = resource else {
 		return Ok(());
 	};
-	if resource.origin() == url.origin() {
+	// Neither the dialed URL's credentials nor the bearer may reach another origin.
+	let dialed = resource.origin() == url.origin();
+	if dialed {
 		if resource.query().is_none() {
 			resource.set_query(url.query());
 		}
@@ -85,7 +92,9 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		}
 	}
 
-	client.delete(resource).await
+	client
+		.delete(resource, options.bearer.as_ref().filter(|_| dialed))
+		.await
 }
 
 pub(super) fn log_connected(url: &Url) {

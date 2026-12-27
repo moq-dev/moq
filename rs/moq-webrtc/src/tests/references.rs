@@ -45,7 +45,7 @@ async fn a_reference_plays_from_a_broadcast_not_served() {
 	// The referenced broadcast is not itself served.
 	let url: url::Url = format!("{served}/source").parse().unwrap();
 	let offer = crate::peer::absent(Direction::RecvOnly);
-	let refused = Client::new().unwrap().exchange(&url, offer).await;
+	let refused = Client::new().unwrap().exchange(&url, offer, None).await;
 	assert!(matches!(refused, Err(crate::Error::HttpStatus(404))), "{refused:?}");
 }
 
