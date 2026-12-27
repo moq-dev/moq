@@ -1320,7 +1320,7 @@ mod tests {
 		let app = server.router();
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		wait_listed(&app, &playlist, ".0.m4s").await;
-		let followed = Arc::downgrade(&server.inner.broadcasts.lock().unwrap()["live"]);
+		let followed = Arc::downgrade(&server.inner.broadcasts.lock().unwrap().followed["live"]);
 		let half = (crate::export::Config::default().window + super::super::IDLE_GRACE) / 2;
 
 		for _ in 0..4 {

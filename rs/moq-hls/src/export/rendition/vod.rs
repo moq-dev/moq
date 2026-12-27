@@ -840,7 +840,7 @@ impl Scan {
 			probes: 0,
 			run: None,
 			// More gaps than this fail the scan.
-			grid: grid::Grid::new(rendition.segment, MAX_SEGMENTS + 1),
+			grid: grid::Grid::with_limit(rendition.segment, MAX_SEGMENTS + 1, rendition.max_groups()),
 			placed: VecDeque::new(),
 			ordinal: 0,
 			missed: false,

@@ -20,12 +20,13 @@ default = ["server"]
 _fuzz = ["async", "moq-mux/_fuzz", "dep:m3u8-rs", "dep:tempfile"]
 # The import and export gateways, which drive HTTP fetches and background watchers as async code.
 async = ["dep:kio", "moq-mux/async", "dep:moq-crypto", "moq-crypto/provider", "dep:reqwest", "dep:rind", "dep:tokio"]
-server = ["async", "dep:axum", "dep:http-body"]
+server = ["async", "dep:axum", "dep:futures-util", "dep:http-body"]
 
 [dependencies]
 # Only needed by the HTTP export server (gated by `server`).
 axum = { workspace = true, optional = true }
 bytes = { workspace = true }
+futures-util = { workspace = true, features = ["std"], optional = true }
 hang = { workspace = true }
 http-body = { workspace = true, optional = true }
 humantime = { workspace = true }

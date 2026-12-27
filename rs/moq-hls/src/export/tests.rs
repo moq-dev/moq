@@ -4578,8 +4578,8 @@ async fn a_segment_too_many_groups_long_is_a_gap() {
 		INTERVAL.as_millis() as u64,
 		"one group per millisecond of the interval"
 	);
-	// Then two groups on the next lines, at 2s and 4s.
-	for start in (0..=cap).chain([2_000_000, 4_000_000]) {
+	// Go past even the listed prefix, then two groups on the next lines, at 2s and 4s.
+	for start in (0..=cap + 2).chain([2_000_000, 4_000_000]) {
 		let frame = vp8_frame(start, true);
 		let group = create_with(
 			&media.track,
@@ -4593,6 +4593,7 @@ async fn a_segment_too_many_groups_long_is_a_gap() {
 	let snapshot = test.listed("video0", 1).await;
 	assert_eq!(numbers(&snapshot), [0, 1]);
 	assert_eq!(gaps(&snapshot), [0]);
+	assert!(test.rendition("video0").listed_segment(0).await.unwrap().is_none());
 }
 
 // A track ending while its last group failed fails the rendition: that group's segment would

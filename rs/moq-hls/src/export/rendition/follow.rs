@@ -76,7 +76,7 @@ impl Follow {
 			broken: false,
 			after: None,
 			succeeds: false,
-			grid: grid::Grid::new(rendition.segment, segments::MAX_SEGMENTS),
+			grid: grid::Grid::with_limit(rendition.segment, segments::MAX_SEGMENTS, rendition.max_groups()),
 			latest: None,
 			ending: None,
 			end: Ok(None),

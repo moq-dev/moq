@@ -35,6 +35,8 @@ use std::time::Duration;
 
 use moq_net::Timestamp;
 
+use super::rendition::MAX_SEGMENT_GROUPS;
+
 /// The shortest segment an export cuts (maintainer, 2026-11-03): a join interval shorter than this,
 /// as an audio-only broadcast's group spacing is, packs whole intervals into each segment rather
 /// than listing a segment per group.
@@ -84,19 +86,17 @@ pub(crate) fn segment_length(interval: Duration) -> Duration {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Groups {
 	starts: Vec<u64>,
-	/// The groups past [`MAX_LISTED`] it holds, counted rather than listed.
-	unlisted: usize,
+	/// Once the prefix fills, the total count and the true final start. VOD gap timing and
+	/// retirement cuts still need to know which group came last.
+	overflow: Option<(usize, u64)>,
 }
-
-/// The most starts a segment lists: one more than any request fetches.
-const MAX_LISTED: usize = super::rendition::MAX_SEGMENT_GROUPS as usize + 1;
 
 impl Groups {
 	/// The one group starting at `start`.
 	pub fn one(start: u64) -> Self {
 		Self {
 			starts: vec![start],
-			unlisted: 0,
+			overflow: None,
 		}
 	}
 
@@ -104,7 +104,7 @@ impl Groups {
 	pub fn list(starts: impl IntoIterator<Item = u64>) -> Self {
 		let mut groups = Self::default();
 		for start in starts {
-			groups.push(start);
+			groups.push(start, MAX_SEGMENT_GROUPS as usize + 1);
 		}
 		groups
 	}
@@ -114,21 +114,23 @@ impl Groups {
 		self.starts.first().copied()
 	}
 
-	/// The last group's start listed, or `None` for a gap.
+	/// The last group's start, listed or not, or `None` for a gap.
 	pub fn last(&self) -> Option<u64> {
-		self.starts.last().copied()
+		self.overflow
+			.map(|(_, last)| last)
+			.or_else(|| self.starts.last().copied())
 	}
 
 	/// How many groups the segment holds, listed or not.
 	pub fn len(&self) -> usize {
-		self.starts.len() + self.unlisted
+		self.overflow.map_or(self.starts.len(), |(count, _)| count)
 	}
 
 	/// The groups starting at or below `last`.
 	pub fn through(&self, last: u64) -> Self {
 		Self {
 			starts: self.starts.iter().copied().take_while(|start| *start <= last).collect(),
-			unlisted: 0,
+			overflow: None,
 		}
 	}
 
@@ -149,10 +151,11 @@ impl Groups {
 	}
 
 	/// Add a group starting after every one held, counting it once the list is full.
-	fn push(&mut self, start: u64) {
-		match self.starts.len() < MAX_LISTED {
-			true => self.starts.push(start),
-			false => self.unlisted += 1,
+	fn push(&mut self, start: u64, max_listed: usize) {
+		if self.starts.len() < max_listed {
+			self.starts.push(start);
+		} else {
+			self.overflow = Some((self.len() + 1, start));
 		}
 	}
 }
@@ -268,6 +271,8 @@ pub(crate) struct Grid {
 	last: Option<Timestamp>,
 	/// The most gaps listed for one skip: older ones would slide out of every playlist window.
 	max_gaps: u64,
+	/// One past the fetch limit, so even a cut through the entire prefix stays a gap.
+	max_listed: usize,
 }
 
 impl Slot {
@@ -281,8 +286,14 @@ impl Slot {
 }
 
 impl Grid {
-	/// A grid of segments `length` long, listing at most `max_gaps` gaps for one skip.
-	pub fn new(length: Duration, max_gaps: usize) -> Self {
+	/// Test a placement independently of a rendition's fetch limit.
+	#[cfg(test)]
+	fn new(length: Duration, max_gaps: usize) -> Self {
+		Self::with_limit(length, max_gaps, MAX_SEGMENT_GROUPS)
+	}
+
+	/// List at most `max_gaps` gaps for one skip and one more start than a segment can fetch.
+	pub fn with_limit(length: Duration, max_gaps: usize, max_groups: u64) -> Self {
 		let length = length.as_nanos().max(1);
 		Self {
 			length,
@@ -292,6 +303,7 @@ impl Grid {
 			closed: None,
 			last: None,
 			max_gaps: max_gaps as u64,
+			max_listed: max_groups.min(MAX_SEGMENT_GROUPS) as usize + 1,
 		}
 	}
 
@@ -551,7 +563,7 @@ impl Grid {
 		// The newest segment before this group's, and whether no delivery break separated them.
 		let (before, continuous) = match self.open.take() {
 			Some(mut open) if segment == open.segment => {
-				open.groups.push(group.start);
+				open.groups.push(group.start, self.max_listed);
 				// The content resumed within the segment, so it runs to whatever ends this group.
 				open.stop = group.stop;
 				self.open = Some(open);
@@ -626,17 +638,17 @@ mod model;
 mod test {
 	use super::*;
 
-	/// A segment that piles up more groups than any request fetches counts the rest, so its
-	/// memory stays bounded however long its groups' pts stalls, and it still reads as too long.
+	/// Even a caller above the global limit cannot grow the list past one extra group.
 	#[test]
 	fn an_overfull_segment_counts_its_groups_past_the_list() {
-		let mut groups = Groups::one(0);
-		for start in 1..(MAX_LISTED as u64 + 10) {
-			groups.push(start);
+		let mut grid = Grid::with_limit(Duration::from_secs(3600), 256, u64::MAX);
+		for start in 0..65_547 {
+			assert!(grid.group(start, ms(0), ms(0)).is_empty());
 		}
-		assert_eq!(groups.len(), MAX_LISTED + 10);
-		assert_eq!(groups.starts.len(), MAX_LISTED);
-		assert!(groups.len() as u64 > super::super::rendition::MAX_SEGMENT_GROUPS);
+		let (_, groups, _) = grid.opened().unwrap();
+		assert_eq!(groups.len(), 65_547);
+		assert_eq!(groups.starts.len(), 65_537);
+		assert_eq!(groups.last(), Some(65_546));
 	}
 
 	fn ms(ms: u64) -> Timestamp {

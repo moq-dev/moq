@@ -90,6 +90,8 @@
 mod include_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod pending_test;
 mod range;
 #[cfg(test)]
 mod retention_test;
@@ -106,6 +108,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use kio::clock::Instant;
 
 use crate::export::driver::{Owner, Spawner};
@@ -187,8 +191,60 @@ struct Inner {
 	spawner: Spawner,
 	/// Taken by the caller or started on Tokio at the first export, once across all clones.
 	driver: Mutex<Option<Driver>>,
+	broadcasts: Mutex<Broadcasts>,
+}
+
+/// Lookups, lease handoff and idle eviction all use this lock.
+#[derive(Default)]
+struct Broadcasts {
 	/// Each requested broadcast, followed until it goes a linger without a request.
-	broadcasts: Mutex<HashMap<String, Arc<Followed>>>,
+	followed: HashMap<String, Arc<Followed>>,
+	/// Only the waiters own a resolution. The last cancellation drops its upstream work.
+	pending: HashMap<Arc<str>, Weak<Pending>>,
+}
+
+/// Every waiter polls a clone of the same future. The pool holds only a weak reference,
+/// so the owned server in the future cannot form a cycle.
+struct Pending {
+	inner: Arc<Inner>,
+	name: Arc<str>,
+	resolve: Shared<BoxFuture<'static, Resolution>>,
+}
+
+impl Pending {
+	fn remove(&self, broadcasts: &mut Broadcasts) {
+		// A late waiter or the last cancellation can race a new resolution of this name.
+		if broadcasts
+			.pending
+			.get(&self.name)
+			.is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+		{
+			broadcasts.pending.remove(&self.name);
+		}
+	}
+}
+
+impl Drop for Pending {
+	fn drop(&mut self) {
+		self.remove(&mut self.inner.broadcasts.lock().unwrap());
+	}
+}
+
+#[derive(Clone)]
+enum Resolution {
+	Found(Arc<Handoff>),
+	Offline,
+	Minted,
+}
+
+/// Keep an installed path followed until every waiter has taken its own lease or dropped.
+/// This is not a visit: even a newly read catalog must not start the linger clock here.
+struct Handoff(Arc<Followed>);
+
+impl Drop for Handoff {
+	fn drop(&mut self) {
+		self.0.unhold();
+	}
 }
 
 /// Why no identity serves a request.
@@ -258,9 +314,7 @@ impl Drop for Lease {
 	fn drop(&mut self) {
 		if let Some(followed) = self.followed.upgrade() {
 			followed.released(self.served.load(Ordering::Relaxed));
-			if let Ok(mut leases) = followed.leases.write() {
-				*leases -= 1;
-			}
+			followed.unhold();
 		}
 	}
 }
@@ -380,11 +434,27 @@ impl Followed {
 		}
 	}
 
-	/// Hold the path followed until the returned lease drops. Taken under the pool lock.
-	fn lease(self: &Arc<Self>) -> Leased {
+	/// Taken under the pool lock, which also guards eviction.
+	fn hold(&self) {
 		if let Ok(mut leases) = self.leases.write() {
 			*leases += 1;
 		}
+	}
+
+	fn unhold(&self) {
+		if let Ok(mut leases) = self.leases.write() {
+			*leases -= 1;
+		}
+	}
+
+	fn handoff(self: &Arc<Self>) -> Resolution {
+		self.hold();
+		Resolution::Found(Arc::new(Handoff(self.clone())))
+	}
+
+	/// Hold the path followed until the returned lease drops. Taken under the pool lock.
+	fn lease(self: &Arc<Self>) -> Leased {
+		self.hold();
 		Leased {
 			followed: self.clone(),
 			lease: Arc::new(Lease {
@@ -494,7 +564,7 @@ impl Server {
 				config,
 				spawner,
 				driver: Mutex::new(Some(driver)),
-				broadcasts: Mutex::new(HashMap::new()),
+				broadcasts: Mutex::default(),
 			}),
 		}
 	}
@@ -563,35 +633,54 @@ impl Server {
 	/// Follow `name` from the identity serving it now, unless it is followed already, leased so
 	/// it stays followed while the caller uses it.
 	async fn followed(&self, name: &str) -> Result<Leased, Unserved> {
-		// Resolve whatever serves the path now unless the follower tracks it (see
-		// `Followed::settled`), falling back to the ended tail.
-		let lingering = match self.inner.broadcasts.lock().unwrap().get(name) {
-			Some(followed) => {
-				if followed.settled() {
+		loop {
+			// Resolve whatever serves the path now unless the follower tracks it (see
+			// `Followed::settled`), falling back to the ended tail.
+			let (pending, lingering) = {
+				let mut broadcasts = self.inner.broadcasts.lock().unwrap();
+				let followed = broadcasts.followed.get(name);
+				if let Some(followed) = followed
+					&& followed.settled()
+				{
 					return Ok(followed.lease());
 				}
-				Some(followed.lease())
+				let lingering = followed.map(Followed::lease);
+				let pending = broadcasts.pending.get(name).and_then(Weak::upgrade).unwrap_or_else(|| {
+					let name: Arc<str> = name.into();
+					let server = self.clone();
+					let path = name.clone();
+					let pending = Arc::new(Pending {
+						inner: self.inner.clone(),
+						name: name.clone(),
+						resolve: async move { server.resolve(&path).await }.boxed().shared(),
+					});
+					broadcasts.pending.insert(name, Arc::downgrade(&pending));
+					pending
+				});
+				(pending, lingering)
+			};
+			let resolved = pending.resolve.clone().await;
+			let mut broadcasts = self.inner.broadcasts.lock().unwrap();
+			pending.remove(&mut broadcasts);
+			match resolved {
+				Resolution::Found(hold) if hold.0.settled() => return Ok(hold.0.lease()),
+				// The follower may observe a takeover before this waiter wakes. Do not hand
+				// out the now-ended identity. Dropping the private hold here leaves the
+				// replacement to a fresh shared resolution on the next loop.
+				Resolution::Found(hold) => drop(hold),
+				Resolution::Offline => return lingering.ok_or(Unserved::NotLive),
+				Resolution::Minted => return Err(Unserved::Minted),
 			}
-			None => None,
-		};
-		// Boxed so the cold path's large state stays off the hot path, whose future every request
-		// builds and moves through each layer of its handler.
-		// Prove Send here so HTTP handlers need not traverse the entire resolver.
-		let resolve: Pin<Box<dyn Future<Output = Result<Leased, Unserved>> + Send + '_>> =
-			Box::pin(self.resolve(name, lingering));
-		resolve.await
+		}
 	}
 
-	/// Resolve whatever serves `name` now and follow it, falling back to `lingering`, the ended
-	/// tail of an unsettled follower.
-	async fn resolve(&self, name: &str, lingering: Option<Leased>) -> Result<Leased, Unserved> {
-		let unserved = |unserved| lingering.ok_or(unserved);
-
+	/// Resolve whatever serves `name` now. Each waiter keeps its own fallback for an offline path.
+	async fn resolve(&self, name: &str) -> Resolution {
 		let identities = match self.inner.origin.follow(name, None) {
 			Ok(identities) => identities,
 			Err(err) => {
 				tracing::warn!(%err, %name, "failed to follow broadcast");
-				return unserved(Unserved::NotLive);
+				return Resolution::Offline;
 			}
 		};
 		// A request answers once the origin has synced with the relay, so a path with no route
@@ -599,14 +688,14 @@ impl Server {
 		let deadline = kio::clock::now().saturating_add(RESOLVE_TIMEOUT);
 		let mut broadcast = match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
 			Ok(Ok(broadcast)) => broadcast,
-			Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))) => return unserved(Unserved::NotLive),
+			Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))) => return Resolution::Offline,
 			Ok(Err(err)) => {
 				tracing::warn!(%err, %name, "failed to resolve broadcast");
-				return unserved(Unserved::NotLive);
+				return Resolution::Offline;
 			}
 			Err(_) => {
 				tracing::warn!(%name, "timed out resolving broadcast");
-				return unserved(Unserved::NotLive);
+				return Resolution::Offline;
 			}
 		};
 		// A cold on-demand path resolves through a peer's claim, whose broadcast the job it starts
@@ -618,7 +707,7 @@ impl Server {
 		let catalog = loop {
 			// Refused before subscribing to anything (see `Config::named`).
 			if self.inner.config.named && !named(&broadcast) {
-				return Err(Unserved::Minted);
+				return Resolution::Minted;
 			}
 			let format = crate::export::catalog_format(self.inner.config.export.catalog_format, &broadcast);
 			let mut subscribing = moq_mux::catalog::Subscribing::<()>::new(&broadcast, format);
@@ -636,26 +725,26 @@ impl Server {
 		};
 		// A stream that ended as it resolved has nothing to serve but a tail.
 		if broadcast.is_closed() {
-			return unserved(Unserved::NotLive);
+			return Resolution::Offline;
 		}
 		if let Some(driver) = self.take_driver() {
 			tokio::spawn(driver.run());
 		}
 		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone(), catalog)));
 
-		{
+		let handoff = {
 			let mut broadcasts = self.inner.broadcasts.lock().unwrap();
-			if let Some(existing) = broadcasts.get(name) {
+			if let Some(existing) = broadcasts.followed.get(name) {
 				if existing.listing() {
-					return Ok(existing.lease());
+					return existing.handoff();
 				}
 				// A player may still be on a replaced identity of another identity, which the
 				// fresh resolution does not list.
 				followed.adopt(existing);
 			}
-			broadcasts.insert(name.to_string(), followed.clone());
-		}
-		let leased = followed.lease();
+			broadcasts.followed.insert(name.to_string(), followed.clone());
+			followed.handoff()
+		};
 
 		let linger = self.inner.config.export.window + IDLE_GRACE;
 		let follow = Follow {
@@ -669,7 +758,7 @@ impl Server {
 			failed: false,
 		};
 		followed.task.get_or_init(|| self.inner.spawner.spawn(follow));
-		Ok(leased)
+		handoff
 	}
 }
 
@@ -707,10 +796,11 @@ impl Inner {
 			return false;
 		}
 		if broadcasts
+			.followed
 			.get(name)
 			.is_some_and(|current| Arc::ptr_eq(current, followed))
 		{
-			broadcasts.remove(name);
+			broadcasts.followed.remove(name);
 		}
 		true
 	}
@@ -958,6 +1048,7 @@ mod tests {
 			.broadcasts
 			.lock()
 			.unwrap()
+			.followed
 			.insert("live".to_string(), Arc::new(Followed::new(stale.clone())));
 		let _producer = origin
 			.route("live", moq_net::origin::RouteOptions::default())
@@ -967,7 +1058,7 @@ mod tests {
 		let fresh = server.broadcaster("live").await.expect("broadcast announced");
 
 		assert!(!stale.is_clone(&fresh));
-		assert!(server.inner.broadcasts.lock().unwrap().contains_key("live"));
+		assert!(server.inner.broadcasts.lock().unwrap().followed.contains_key("live"));
 	}
 
 	/// Dropping the last server clone releases its broadcasters while their publisher stays
@@ -1061,7 +1152,7 @@ mod tests {
 		}
 		settle().await;
 		assert!(
-			server.inner.broadcasts.lock().unwrap().is_empty(),
+			server.inner.broadcasts.lock().unwrap().followed.is_empty(),
 			"the idle tail stayed"
 		);
 	}
@@ -1311,7 +1402,15 @@ mod tests {
 		settle().await;
 		assert_eq!(released.strong_count(), 0, "the unrequested broadcast was kept");
 		assert_ne!(watched.strong_count(), 0, "the requested broadcast was released");
-		let followed: Vec<_> = server.inner.broadcasts.lock().unwrap().keys().cloned().collect();
+		let followed: Vec<_> = server
+			.inner
+			.broadcasts
+			.lock()
+			.unwrap()
+			.followed
+			.keys()
+			.cloned()
+			.collect();
 		assert_eq!(followed, ["watched"]);
 	}
 
@@ -1330,7 +1429,7 @@ mod tests {
 		let first = origin.route("live", minted()).expect("publish allowed");
 		settle().await;
 		assert_eq!(server.current("live", false).await.err(), Some(Unserved::Minted));
-		assert!(server.inner.broadcasts.lock().unwrap().is_empty());
+		assert!(server.inner.broadcasts.lock().unwrap().followed.is_empty());
 		drop(first);
 
 		let named = origin
@@ -1405,7 +1504,7 @@ mod tests {
 		settle().await;
 		assert!(broadcaster.is_closed());
 		assert!(
-			!server.inner.broadcasts.lock().unwrap().is_empty(),
+			!server.inner.broadcasts.lock().unwrap().followed.is_empty(),
 			"a held handle's path was forgotten"
 		);
 
@@ -1413,14 +1512,14 @@ mod tests {
 		kio::clock::sleep(linger()).await;
 		settle().await;
 		assert!(
-			!server.inner.broadcasts.lock().unwrap().is_empty(),
+			!server.inner.broadcasts.lock().unwrap().followed.is_empty(),
 			"a request under way lost its path"
 		);
 
 		drop(request);
 		kio::clock::sleep(linger()).await;
 		settle().await;
-		assert!(server.inner.broadcasts.lock().unwrap().is_empty());
+		assert!(server.inner.broadcasts.lock().unwrap().followed.is_empty());
 	}
 
 	/// A request that finds the listed identity closed before the follower does resolves the path
@@ -1449,6 +1548,7 @@ mod tests {
 			.broadcasts
 			.lock()
 			.unwrap()
+			.followed
 			.insert("live".to_string(), Arc::new(followed));
 
 		let current = server.broadcaster("live").await.expect("broadcast announced");

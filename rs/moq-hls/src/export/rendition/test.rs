@@ -177,6 +177,26 @@ async fn a_segment_request_fetches_a_bounded_number_of_groups() {
 	);
 }
 
+#[tokio::test]
+async fn a_two_second_grid_lists_one_more_group_than_it_can_fetch() {
+	let media = super::super::tests::Groups::with(&["video0"], &[]);
+	let rendition = media.rendition("video0");
+	assert_eq!(rendition.segment, Duration::from_secs(2));
+	let mut follow = Follow::new(&rendition);
+	for key in 0..2_005 {
+		let at = moq_net::Timestamp::from_micros(key).unwrap();
+		assert!(follow.grid.group(key, at, at).is_empty());
+	}
+	let (_, groups, _) = follow.grid.opened().unwrap();
+	assert!(groups.starts().eq(0..2_001));
+	assert_eq!(groups.len(), 2_005);
+	assert_eq!(groups.last(), Some(2_004));
+	// A retired cut before the limit is exact, while even a cut into the unlisted tail
+	// retains enough starts to reject the overfull segment.
+	assert_eq!(groups.through(1_999).last(), Some(1_999));
+	assert!(groups.through(2_003).len() as u64 > rendition.max_groups());
+}
+
 // A replacement skips the groups its predecessor read only on the same track: the same name in
 // another broadcast numbers its groups afresh.
 #[tokio::test]

@@ -43,14 +43,17 @@ async fn a_name_without_a_catalog_is_not_retained() {
 				let waiting = kio::clock::timeout(super::RESOLVE_TIMEOUT + Duration::from_secs(1), &mut response);
 				assert!(waiting.await.is_err(), "{uri} answered early");
 				assert_eq!(
-					server.inner.broadcasts.lock().unwrap().len(),
+					server.inner.broadcasts.lock().unwrap().followed.len(),
 					1,
 					"{uri} is not followed"
 				);
 			}
 			assert_eq!(response.await.unwrap().status(), StatusCode::NOT_FOUND, "{uri}");
 			settle().await;
-			assert!(server.inner.broadcasts.lock().unwrap().is_empty(), "{uri} was retained");
+			assert!(
+				server.inner.broadcasts.lock().unwrap().followed.is_empty(),
+				"{uri} was retained"
+			);
 		}
 	}
 }
@@ -81,7 +84,7 @@ async fn a_slow_broadcast_warms_up_between_requests() {
 	};
 
 	refused().await;
-	let followed = std::sync::Arc::downgrade(&server.inner.broadcasts.lock().unwrap()["live"]);
+	let followed = std::sync::Arc::downgrade(&server.inner.broadcasts.lock().unwrap().followed["live"]);
 	refused().await;
 	assert_ne!(followed.strong_count(), 0, "the retry started over");
 
@@ -119,5 +122,5 @@ async fn an_unserving_replacement_keeps_the_served_identity() {
 
 	kio::clock::sleep(Config::default().export.window + IDLE_GRACE + Duration::from_secs(1)).await;
 	settle().await;
-	assert!(server.inner.broadcasts.lock().unwrap().is_empty());
+	assert!(server.inner.broadcasts.lock().unwrap().followed.is_empty());
 }
