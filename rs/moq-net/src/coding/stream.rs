@@ -120,6 +120,15 @@ impl<S: crate::transport::poll::Session, V: StreamCodes> Stream<S, V> {
 		}
 	}
 
+	/// Abort both halves with `err`: RESET_STREAM on ours and STOP_SENDING on the peer's.
+	///
+	/// Aborting only the writer leaves the reader to its drop, which tells the peer
+	/// [`StreamError::Cancel`](crate::StreamError::Cancel) whatever the reason was.
+	pub(crate) fn abort(&mut self, err: &Error) {
+		self.writer.stop(err);
+		self.reader.abort(err);
+	}
+
 	/// Cast the stream to a different version, used during version negotiation.
 	pub fn with_version<V2: Clone>(self, version: V2) -> Stream<S, V2> {
 		Stream {

@@ -56,3 +56,7 @@ COPY --from=builder /output/root/ /
 # Numeric, so Kubernetes' runAsNonRoot can verify it without reading /etc/passwd.
 USER 65532:65532
 ENTRYPOINT ["/entrypoint"]
+
+# For moq-relay, configure the probe where the optional HTTP listener is chosen.
+# For example, a derived image with HTTP on loopback port 4443 can use
+# HEALTHCHECK --timeout=3s CMD ["/entrypoint", "--healthcheck", "http://127.0.0.1:4443/health"]

@@ -5,6 +5,37 @@
 //! At session setup it negotiates one of two wire protocols: the simplified `moq-lite`
 //! protocol (the default) or the full IETF `moq-transport` protocol.
 //!
+//! **0.22.x**. Install with `cargo add moq-net --features async` to use `.await`.
+//!
+//! ## Publish and read a track in memory
+//!
+//! A failed group leaves a gap. Continue with the next group, but propagate a failure
+//! from the subscription itself.
+//!
+//! ```
+//! # #[cfg(feature = "async")]
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! use moq_net::{broadcast, frame::Frame, Timestamp};
+//!
+//! let broadcast = broadcast::Info::new().produce();
+//! let track = broadcast.create_track("chat", None).expect("unused name");
+//! let mut reader = track.subscribe(None);
+//! let group = track.append_group(Frame::new(Timestamp::unscaled(0), "hello"))?;
+//! group.finish_at(1)?;
+//! let _finished = track.finish()?;
+//!
+//! # let mut messages = Vec::new();
+//! while let Some(mut group) = reader.recv_group().await? {
+//!     while let Ok(Some(frame)) = group.read_frame().await {
+//!         println!("{}", String::from_utf8_lossy(&frame.payload));
+//! #       messages.push(frame.payload);
+//!     }
+//! }
+//! # assert_eq!(messages, ["hello"]);
+//! # Ok::<(), moq_net::Error>(())
+//! # }).unwrap();
+//! ```
+//!
 //! ## Features
 //! The `async` feature, off by default, enables the generated async wrappers for the `poll_*`
 //! methods, the announcement `Stream` adapter, `clock::run`, and the Lite/IETF sessions
@@ -168,6 +199,7 @@ mod tail;
 mod test_interop;
 #[cfg(test)]
 mod test_tracing;
+mod url;
 mod util;
 mod version;
 
@@ -197,6 +229,7 @@ pub use reconnect::Reconnect;
 pub use server::Server;
 #[cfg(feature = "async")]
 pub use session::Session;
+pub use url::{RedactedUrl, extract_jwt, redact_url};
 pub use version::*;
 
 /// This crate's product token, `moq-net-rs/<version>`, which SETUP advertises by default.

@@ -3,13 +3,14 @@ name = "libmoq"
 description = "Media over QUIC, C bindings"
 authors = ["Luke Curley <kixelated@gmail.com>", "Brian Medley <bpm@bmedley.org>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [lib]
@@ -45,7 +46,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [build-dependencies]
-cbindgen = "0.29"
+cbindgen = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["manual"] }

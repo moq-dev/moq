@@ -4,6 +4,19 @@ mod decode;
 mod frames;
 
 pub(crate) use decode::{Decoder, Picture, Video};
+
+/// The decoder waits on both queue space and changes to the presentation schedule.
+#[derive(Default)]
+pub(crate) struct VideoQueue {
+	pub(crate) pictures: std::collections::VecDeque<Picture>,
+	wake: u64,
+}
+
+impl VideoQueue {
+	pub(crate) fn wake(&mut self) {
+		self.wake = self.wake.wrapping_add(1);
+	}
+}
 pub use frames::{Frames, Wake};
 
 /// The viewer's preferences for video rendition selection.

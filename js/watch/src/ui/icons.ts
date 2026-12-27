@@ -14,7 +14,7 @@ import volumeHigh from "./icons/volume-high.svg?raw";
 import volumeLow from "./icons/volume-low.svg?raw";
 import volumeMedium from "./icons/volume-medium.svg?raw";
 
-export { icon } from "@moq/ui";
+export { icon } from "@moq/browser/ui";
 export {
 	audio,
 	captions,

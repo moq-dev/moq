@@ -6,11 +6,16 @@
 	"license": "(MIT OR Apache-2.0)",
 	"private": true,
 	"exports": {
-		".": "./src/index.ts"
+		".": "./src/index.ts",
+		"./ui": "./src/ui/index.ts",
+		"./ui/dom": "./src/ui/dom.ts",
+		"./ui/stats.css": "./src/ui/stats.css",
+		"./video": "./src/video/index.ts",
+		"./video/webgpu": "./src/video/webgpu.ts"
 	},
 	"sideEffects": false,
 	"scripts": {
-		"check": "bun check --no-script",
+		"check": "bun check --no-script && bun check --no-script -p bench/tsconfig.json",
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
@@ -21,7 +26,9 @@
 		"@moq/signals": "workspace:^"
 	},
 	"devDependencies": {
+		"@moq/common": "workspace:*",
 		"@types/bun": "^1.5.0",
-		"typescript": "7.1.2"
+		"typescript": "7.1.2",
+		"vite": "^8.4.6"
 	}
 }

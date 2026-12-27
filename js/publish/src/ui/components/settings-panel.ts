@@ -1,5 +1,5 @@
+import * as DOM from "@moq/browser/ui/dom";
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../../element.ts";
 import { camera, close, icon, settings as settingsIcon, video as videoIcon } from "../icons.ts";
 import type { Tab, UiState } from "../state.ts";

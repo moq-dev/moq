@@ -418,6 +418,16 @@ export function servedError<E>(err: E): E | Stream {
 	return new Stream(StreamCode.MalformedTrack, { message: err.message, cause: err });
 }
 
+/**
+ * `err` as the failure of more than one group, such as a subscription's: SKIP is the publisher's
+ * word on a single group, so passed on by the track it would name every other group open there as
+ * never produced. Mirrors the Rust `Error::beyond_group`.
+ */
+export function beyondGroup<E>(err: E): E | Stream {
+	if (toStreamCode(err) !== StreamCode.Skip) return err;
+	return new Stream(StreamCode.Internal, { cause: err });
+}
+
 /** The WebTransport-shaped fields a stream reset code arrives in. */
 type StreamErrorLike = { source?: unknown; streamErrorCode?: unknown };
 

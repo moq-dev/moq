@@ -56,7 +56,9 @@ fn a_service_is_a_session_of_its_own() {
 	ready(send.poll_write(&noop(), b"\x22ask")).unwrap();
 	let mut uni = ready(session.poll_open_uni(&noop(), Default::default())).unwrap();
 	ready(uni.poll_write(&noop(), b"\x20group")).unwrap();
-	(session.send_datagram(Bytes::from_static(b"\x20gram"), Default::default())).unwrap();
+	session
+		.send_datagram_buf(&mut Bytes::from_static(b"\x20gram"), Default::default())
+		.unwrap();
 	world.settle();
 	let (typ, (_send, mut recv)) = ready(far.poll_accept_bi(&noop())).unwrap();
 	let chunk = ready(recv.poll_read_chunk(&noop(), usize::MAX)).unwrap().unwrap();

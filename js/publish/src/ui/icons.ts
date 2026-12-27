@@ -11,5 +11,5 @@ import settings from "./icons/settings.svg?raw";
 import video from "./icons/video.svg?raw";
 import wifi from "./icons/wifi.svg?raw";
 
-export { icon } from "@moq/ui";
+export { icon } from "@moq/browser/ui";
 export { audio, ban, camera, cameraOff, close, file, micOff, microphone, screen, settings, video, wifi };

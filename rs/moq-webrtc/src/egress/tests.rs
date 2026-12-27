@@ -64,13 +64,11 @@ fn catalog_codecs_ignores_codecs_available_only_via_escaping_references() {
 		catalog.video.renditions.insert(name.to_string(), config);
 	}
 
-	let egress = EgressSource {
+	let egress = EgressState {
 		timelines: watch::Sender::new(HashMap::new()),
 		source: source(),
 		catalog: watch::channel(catalog).1,
-		catalog_end: None,
 		writes_tx: None,
-		writes: None,
 	};
 
 	assert_eq!(egress.catalog_codecs(), vec![Codec::Vp8]);
@@ -149,7 +147,7 @@ struct Line {
 	live: moq_net::origin::Route,
 	catalog: moq_mux::catalog::Producer,
 	registry: moq_net::stats::Registry,
-	egress: EgressSource,
+	egress: EgressState,
 	writes: Writes,
 }
 
@@ -175,8 +173,8 @@ impl Line {
 			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer")));
 		let consumer = origin.consume().with_stats(session);
 		let resolved = consumer.request("live", None).await.unwrap();
-		let mut egress = (EgressSource::new(moq_mux::Source::new(consumer, resolved)).await).unwrap();
-		let writes = egress.take_writes();
+		let egress = (EgressSource::new(moq_mux::Source::new(consumer, resolved)).await).unwrap();
+		let (mut egress, writes, _catalog_end) = egress.into_parts();
 		egress.on_track(Mid::from("0"), formats).unwrap();
 		let line = Self {
 			origin,
@@ -634,10 +632,10 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 	let mut video = media(&old, true, "media");
 	let mut sound = media(&old, false, "sound");
 	let broadcast = origin.consume().request("live", None).await.unwrap();
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast))
+	let egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast))
 		.await
 		.unwrap();
-	let mut writes = egress.take_writes();
+	let (mut egress, mut writes, _catalog_end) = egress.into_parts();
 	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
 	if audio {
 		egress.on_track(Mid::from("1"), vec![format(Codec::Opus, 111)]).unwrap();
@@ -706,7 +704,7 @@ struct Ranked {
 	origin: moq_net::origin::Producer,
 	_live: moq_net::origin::Route,
 	catalog: moq_mux::catalog::Producer,
-	egress: EgressSource,
+	egress: EgressState,
 	writes: Writes,
 }
 
@@ -742,10 +740,10 @@ impl Ranked {
 			rank_rendition(&mut catalog, video, name, 1_000_000 - rank as u64);
 		}
 		let broadcast = origin.consume().request("live", None).await.unwrap();
-		let mut egress = EgressSource::new(moq_mux::Source::new(references, broadcast))
+		let egress = EgressSource::new(moq_mux::Source::new(references, broadcast))
 			.await
 			.unwrap();
-		let writes = egress.take_writes();
+		let (egress, writes, _catalog_end) = egress.into_parts();
 		let mut ranked = Self {
 			video,
 			origin,

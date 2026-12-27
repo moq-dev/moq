@@ -12,6 +12,7 @@ mod refresh;
 pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
 pub(crate) use issue::{Handle, Requests, code, refusal};
+use metadata::Held;
 pub use metadata::Metadata;
 
 use std::collections::VecDeque;
@@ -383,6 +384,13 @@ impl Granted {
 		})
 	}
 
+	/// Reserve the grant's tier only once its scope has passed admission.
+	pub(crate) fn stats(&self, registry: &moq_net::stats::Registry) -> Result<moq_net::stats::Handle, Error> {
+		registry
+			.try_tier(self.tier.clone())
+			.ok_or_else(|| Error::Forbidden(TIER_LIMIT.into()))
+	}
+
 	/// Rebuild from a re-checked grant, relative to the same dialed path,
 	/// so a grant that drops its `root` alias resolves back to what was dialed.
 	pub(crate) fn recheck(&self, grant: &Grant) -> Result<Self, Error> {
@@ -435,6 +443,8 @@ impl Granted {
 	}
 }
 
+const TIER_LIMIT: &str = "stats tier limit reached, grant names a new tier";
+
 /// The tier of a session's grant as its latest re-check left it, for readers that outlive a
 /// borrow of the [`Lease`]. Unlike the session's stats context, it is kept with stats disabled.
 #[derive(Clone)]
@@ -449,8 +459,12 @@ impl LiveTier {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
 	}
 
-	fn set(&self, tier: Tier) {
-		*self.0.lock().unwrap_or_else(PoisonError::into_inner) = tier;
+	fn retag(&self, stats: &moq_net::stats::Session, fresh: &Granted) -> Result<(), lease::Reason> {
+		if !stats.try_retag(fresh.tier.clone(), &fresh.label) {
+			return Err(TIER_LIMIT.into());
+		}
+		*self.0.lock().unwrap_or_else(PoisonError::into_inner) = fresh.tier.clone();
+		Ok(())
 	}
 }
 
@@ -546,7 +560,10 @@ impl Lease {
 			pacer.pace(caps);
 		}
 		let metadata = metadata::Live::default();
-		metadata.set([(0, &grant.dial, &Arc::new(grant.metadata.clone()))]);
+		metadata.set([(
+			0,
+			Held::new(&grant.dial, &grant.push, &Arc::new(grant.metadata.clone())),
+		)]);
 		Ok(Self {
 			watch: Watch::Lease,
 			source: None,
@@ -589,7 +606,9 @@ impl Lease {
 		self
 	}
 
-	/// Attach the session's stats context, so a re-checked tier retags it live.
+	/// Attach the session's stats context, so a re-checked tier retags it live and
+	/// [`supervise`](crate::supervise) hears the session start and stop publishing. Give the
+	/// session's request the same one.
 	pub fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
 		self.stats = stats;
 		self
@@ -608,7 +627,8 @@ impl Lease {
 		}
 	}
 
-	/// Whose metadata a tunnel this session dials carries, as a handle that outlives this borrow.
+	/// Whose metadata a tunnel this session dials, or a track it pushes, carries, as a handle that
+	/// outlives this borrow.
 	pub fn metadata(&self) -> Metadata {
 		self.metadata.handle()
 	}
@@ -632,6 +652,17 @@ impl Lease {
 		}
 	}
 
+	/// Tell the decider whether the session publishes now, asking it to re-check every
+	/// credential the session holds, and each one it is still verifying once that is answered.
+	/// A no-op on a fixed lease.
+	pub(crate) fn set_publishing(&mut self, publishing: bool) {
+		if let Watch::Refresh(refresh) = &mut self.watch {
+			refresh.set_publishing(publishing);
+		} else {
+			self.consumer.set_publishing(publishing);
+		}
+	}
+
 	/// Wait for the lease to stop covering the session: the grant expired, was
 	/// revoked, or was re-checked into one that no longer covers the token.
 	///
@@ -641,8 +672,9 @@ impl Lease {
 	/// session a narrower grant ends the lease and a wider one changes nothing.
 	/// A changed root or mounts ends it, and so does a changed `link`,
 	/// since the routes it already announced would be misreported as entering here or
-	/// from a peer, or offered to the wrong links. A changed tier keeps the session and
-	/// moves its [stats](Self::with_stats) to the new tier.
+	/// from a peer, or offered to the wrong links. A changed tier moves the session's
+	/// [stats](Self::with_stats) to the new tier. If the registry's tier limit
+	/// prevents that move, the whole session ends, even with other credentials.
 	///
 	/// Once the relay answers the session's AUTH requests itself, each of
 	/// these ends only that credential's grant; the lease ends when no credential remains.
@@ -718,10 +750,22 @@ impl Lease {
 							return "link changed".into();
 						}
 						let caps = Caps::of(&grant);
-						if caps != self.caps {
-							if !Pacer::supports(self.pacer.as_ref(), caps) {
-								return caps::UNENFORCED.into();
+						if caps != self.caps && !Pacer::supports(self.pacer.as_ref(), caps) {
+							return caps::UNENFORCED.into();
+						}
+						if self.session.is_none() && !self.token.covered_by(&fresh) {
+							return lease::Reason::Narrowed;
+						}
+						// Check the tier before changing caps or authorizing new paths.
+						if fresh.tier != self.token.tier || fresh.label != self.token.label {
+							if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
+								return reason;
 							}
+							tracing::info!(tier = %fresh.tier, label = %fresh.label, "stats tier or label changed");
+							self.token.tier = fresh.tier.clone();
+							self.token.label = fresh.label.clone();
+						}
+						if caps != self.caps {
 							tracing::info!(%caps, "bitrate caps changed");
 							if let Some(pacer) = &self.pacer {
 								pacer.pace(caps);
@@ -729,45 +773,34 @@ impl Lease {
 							self.caps = caps;
 						}
 						(self.token.publish.rate, self.token.subscribe.rate) = (fresh.publish.rate, fresh.subscribe.rate);
-						if fresh.publish.path != self.token.publish.path
-							|| fresh.subscribe.path != self.token.subscribe.path
-							|| fresh.dial != self.token.dial
-							|| fresh.accept != self.token.accept
-							|| fresh.push != self.token.push
-							|| fresh.listen != self.token.listen
+						if let Some(session) = &self.session
+							&& (fresh.publish.path != self.token.publish.path
+								|| fresh.subscribe.path != self.token.subscribe.path
+								|| fresh.dial != self.token.dial
+								|| fresh.accept != self.token.accept
+								|| fresh.push != self.token.push
+								|| fresh.listen != self.token.listen)
 						{
-							match &self.session {
-								Some(session) => {
-									tracing::info!(
-										publish = %join(&fresh.publish.path),
-										subscribe = %join(&fresh.subscribe.path),
-										dial = %join(&fresh.dial),
-										accept = %join(&fresh.accept),
-										push = %join(&fresh.push),
-										listen = %join(&fresh.listen),
-										"grant changed; re-authorizing the session",
-									);
-									session.authorize(&fresh.wire());
-									self.token.publish.path = fresh.publish.path;
-									self.token.subscribe.path = fresh.subscribe.path;
-									self.token.dial = fresh.dial;
-									self.token.accept = fresh.accept;
-									self.token.push = fresh.push;
-									self.token.listen = fresh.listen;
-								}
-								None if !self.token.covered_by(&fresh) => return lease::Reason::Narrowed,
-								None => {}
-							}
-						}
-						if fresh.tier != self.token.tier || fresh.label != self.token.label {
-							tracing::info!(tier = %fresh.tier, label = %fresh.label, "stats tier or label changed");
-							self.stats.retag(fresh.tier.clone(), &fresh.label);
-							self.tier.set(fresh.tier.clone());
-							self.token.tier = fresh.tier;
-							self.token.label = fresh.label;
+							tracing::info!(
+								publish = %join(&fresh.publish.path),
+								subscribe = %join(&fresh.subscribe.path),
+								dial = %join(&fresh.dial),
+								accept = %join(&fresh.accept),
+								push = %join(&fresh.push),
+								listen = %join(&fresh.listen),
+								"grant changed; re-authorizing the session",
+							);
+							session.authorize(&fresh.wire());
+							self.token.publish.path = fresh.publish.path;
+							self.token.subscribe.path = fresh.subscribe.path;
+							self.token.dial = fresh.dial;
+							self.token.accept = fresh.accept;
+							self.token.push = fresh.push;
+							self.token.listen = fresh.listen;
 						}
 						self.expires = grant.deadline();
-						self.metadata.set([(0, &self.token.dial, &Arc::new(grant.metadata))]);
+						let held = Held::new(&self.token.dial, &self.token.push, &Arc::new(grant.metadata));
+						self.metadata.set([(0, held)]);
 					},
 					Err(reason) => return reason,
 				},

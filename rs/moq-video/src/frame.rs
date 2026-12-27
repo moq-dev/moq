@@ -536,7 +536,7 @@ impl Surface {
 	/// A second handle on this picture, which capture keeps to repeat a still
 	/// screen. A GPU surface is retained rather than copied. `None` for an Android
 	/// buffer, which holds a decoder's queue slot and never comes from capture.
-	#[cfg(feature = "capture")]
+	#[cfg(capture)]
 	pub(crate) fn retain(&self) -> Option<Self> {
 		Some(match self {
 			#[cfg(apple)]
@@ -1097,7 +1097,7 @@ impl I420 {
 	/// The stream reports the negotiated size and the encoder is built from it,
 	/// so a frame that decodes to another size is an error rather than a frame
 	/// published as this stream's.
-	#[cfg(all(target_os = "linux", feature = "capture"))]
+	#[cfg(linux_camera)]
 	pub(crate) fn from_mjpeg(jpeg: &[u8], size: Size) -> Result<Self, Error> {
 		use zune_jpeg::zune_core::bytestream::ZCursor;
 
@@ -1125,7 +1125,7 @@ impl I420 {
 	/// Convert packed YUYV (YUV 4:2:2, `stride` bytes per row) to I420. A chroma
 	/// resample (4:2:2 -> 4:2:0), no color-space conversion. Used for the raw
 	/// V4L2 and PipeWire camera capture paths (Linux).
-	#[cfg(all(target_os = "linux", feature = "capture"))]
+	#[cfg(linux_camera)]
 	pub(crate) fn from_yuyv(yuyv: &[u8], stride: u32, size: Size) -> Result<Self, Error> {
 		use yuv::{YuvPackedImage, yuyv422_to_yuv420};
 
@@ -2374,7 +2374,7 @@ pub mod d3d11 {
 		/// that refuses the NV12 pass gets one conversion straight to `scaled`.
 		/// Either way the frame is in `color`, or what [`Color::infer`] gives its
 		/// output size.
-		#[cfg(any(feature = "capture", feature = "render"))]
+		#[cfg(any(windows_screen, feature = "render"))]
 		pub(crate) fn capture(
 			device: &ID3D11Device,
 			source: &ID3D11Texture2D,
@@ -2415,7 +2415,7 @@ pub mod d3d11 {
 
 		/// Converts `source` to NV12 in one video-processor pass, as `plan` says,
 		/// into `color`, which `plan` converts to.
-		#[cfg(any(feature = "capture", feature = "render"))]
+		#[cfg(any(windows_screen, feature = "render"))]
 		fn convert(
 			device: &ID3D11Device,
 			source: &ID3D11Texture2D,
@@ -2620,7 +2620,7 @@ pub mod d3d11 {
 
 	/// Whether `device` has refused `plan` before, as [`process`] remembers a
 	/// capability failure. Looks without building a processor.
-	#[cfg(any(feature = "capture", feature = "render"))]
+	#[cfg(any(windows_screen, feature = "render"))]
 	fn refused(device: &ID3D11Device, plan: Plan) -> bool {
 		let key = ScalerKey {
 			device: device.as_raw() as usize,
@@ -2928,7 +2928,7 @@ pub mod d3d11 {
 	}
 
 	/// A synthetic pool surface for the opt-in WGC conversion/encoding tests.
-	#[cfg(all(test, feature = "capture"))]
+	#[cfg(all(test, windows_screen))]
 	pub(crate) fn upload_bgra(device: &ID3D11Device, size: Size, pixels: &[u8]) -> ID3D11Texture2D {
 		assert_eq!(pixels.len(), size.pixels() as usize * 4);
 		let texture = alloc(device, size.width, size.height, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
@@ -3012,7 +3012,7 @@ pub mod d3d11 {
 		}
 	}
 
-	#[cfg(all(test, feature = "capture"))]
+	#[cfg(all(test, windows_screen))]
 	mod tests {
 		use super::*;
 

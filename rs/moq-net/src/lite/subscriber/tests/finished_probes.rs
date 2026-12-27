@@ -36,6 +36,13 @@ impl Ask {
 		assert!(self.stream.writer.poll_flush(&kio::Waiter::noop()).is_ready());
 	}
 
+	/// Say the publisher never produced `groups`.
+	fn skip(&mut self, groups: std::ops::Range<u64>) {
+		let skip = lite::SubscribeResponse::Skip(lite::SubscribeSkip { groups });
+		self.stream.writer.buffer(&skip).unwrap();
+		assert!(self.stream.writer.poll_flush(&kio::Waiter::noop()).is_ready());
+	}
+
 	/// Whether the copy gave the probe up.
 	fn cancelled(&mut self) -> bool {
 		self.stream.writer.poll_closed(&kio::Waiter::noop()).is_ready()
@@ -78,6 +85,8 @@ impl Copy {
 				probes: Default::default(),
 				next_probe: 0,
 				placed: Default::default(),
+				asked: Default::default(),
+				doubts: Default::default(),
 				closed: serving.closed,
 			},
 			waiter: kio::Waiter::new(std::task::Waker::from(woken.clone())),
@@ -340,4 +349,89 @@ async fn a_landing_recorded_after_the_copy_ran_frees_its_slot() {
 	let _reading = Reading::open(&tail, Some(1_000), copy.serve.subscriber.runtime.now());
 	copy.run();
 	assert_eq!(copy.asked().await.len(), 1);
+}
+
+/// A probe's answer names a group retracted since, so the time is asked again, both for a reader
+/// still waiting on it as the retraction lands and for one that comes later.
+#[kio::test]
+async fn a_retracted_answer_is_asked_again() {
+	for placed in [false, true] {
+		let mut copy = Copy::new();
+		let mut reader = copy.seek(1_500);
+		copy.run();
+		let mut first = copy.asked().await.pop().expect("a probe");
+		first.start(1_000);
+		let _group = copy.send(&first, 1_000, None).await;
+		copy.run();
+		if placed {
+			let group = reader.next_group().now_or_never().expect("placed").unwrap().unwrap();
+			assert_eq!(group.start, 1_000);
+		}
+		copy.track.skip_groups(1_000..1_001);
+
+		let _later = copy.seek(1_500);
+		copy.run();
+		let asked: Vec<_> = copy.asked().await.iter().map(|ask| ask.time).collect();
+		assert_eq!(asked, [1_500], "placed first: {placed}");
+	}
+}
+
+/// The group a probe's answer names is skipped before the copy places anyone there, whether or not
+/// any of it arrived, so the time is asked again and the group below places the reader.
+#[kio::test]
+async fn an_answer_skipped_before_it_places_is_asked_again() {
+	for arrived in [true, false] {
+		let mut copy = Copy::new();
+		let mut reader = copy.seek(1_500);
+		copy.run();
+		let mut first = copy.asked().await.pop().expect("a probe");
+		first.start(1_000);
+		let _group = match arrived {
+			true => Some(copy.send(&first, 1_000, None).await),
+			false => None,
+		};
+		first.skip(1_000..1_001);
+		copy.run();
+
+		let mut again = (copy.asked().await.pop()).unwrap_or_else(|| panic!("asked again, arrived: {arrived}"));
+		assert_eq!(again.time, 1_500, "arrived: {arrived}");
+		again.start(500);
+		let _below = copy.send(&again, 500, None).await;
+		copy.run();
+		let group = reader.next_group().now_or_never().expect("placed").unwrap().unwrap();
+		assert_eq!(group.start, 500, "arrived: {arrived}");
+	}
+}
+
+/// With no room left for another skip, one above the group a probe's answer names casts doubt on it, so
+/// the time is asked again. The same answer then stands until that group is skipped too, which has it
+/// asked once more, and the group below places the reader.
+#[kio::test]
+async fn a_doubted_answer_skipped_later_is_asked_again() {
+	let mut copy = Copy::new();
+	for run in 0..track::MAX_FINAL_RUNS as u64 + 1 {
+		copy.track.skip_groups(10_000 + 2 * run..10_001 + 2 * run);
+	}
+	let mut reader = copy.seek(1_500);
+	copy.run();
+	let mut first = copy.asked().await.pop().expect("a probe");
+	copy.track.skip_groups(1_200..1_201);
+	first.start(1_000);
+	copy.run();
+	let mut second = copy.asked().await.pop().expect("asked again in doubt");
+	second.start(1_000);
+	copy.run();
+	second.skip(1_300..1_301);
+	copy.run();
+	assert!(copy.asked().await.is_empty(), "another group's skip changes nothing");
+
+	second.skip(1_000..1_001);
+	copy.run();
+	let mut third = copy.asked().await.pop().expect("asked again for certain");
+	third.start(500);
+	let _below = copy.send(&third, 500, None).await;
+	copy.run();
+	let group = reader.next_group().now_or_never().expect("placed").unwrap().unwrap();
+	assert_eq!(group.start, 500);
+	assert!(copy.asked().await.is_empty(), "nothing more is asked");
 }

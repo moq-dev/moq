@@ -50,6 +50,13 @@ quest gate just test resume-reader
 - `every_fault_breaks_its_rule` records what broken code would have: a drain lost to an eviction not asked of the serving route, a skip forgotten with the copy that told it, a group offered twice, and a replaced copy uncapped or capped late.
 - [`release_model`](../src/model/resume/test/release_model.rs) has the cache let go of a group past its max age: a reader holding it reads on, and a new one asks the serving route again.
 
+A live reader can join after a reset and drain a settled tail even when the whole copy fails.
+This needs no transition in [FailoverChain](failover/FailoverChain.tla), where one reader follows
+the track from the start and no group goes stale, or in `reader_model`, where groups arrive whole.
+[`a_received_end_settles_only_past_an_unfinished_group`](../src/model/track/test.rs) checks the
+two readers across cache expiry. [The QUIC relay test](../../moq-relay/tests/integration/quic_sim.rs)
+checks the reset and clean close on the wire.
+
 A new field the reader can observe belongs in `Seen`, the key histories merge on: one left out hides whatever follows from it.
 
 ## Stale-copy recovery
@@ -76,4 +83,4 @@ After a change to a covered function, mirror it in the model, rerun every config
 
 ## Reconnect handover
 
-Run `just rs test -p moq-tokio --lib -E 'test(connection::handover::)'` to check the Rust reconnect policy and the lifecycle a handle observes. The [environment](../src/reconnect/model.rs) explores one configured address, two permitted destinations, one refused host, independent deadline expiries and two reusable session slots. The [joint checks](../../moq-tokio/src/connection/handover.rs) exercise redial, restart handoff, per-dial credentials and direct peers. The direct case retries from startup, never probes or changes destination, and waits for a young session to close even when GOAWAY names a URI. They check safety after every publication and eventual retirement under weak fairness for polling, cap expiry and a restarting peer closing its session. A failure prints the input sequence and any repeating cycle.
+Run `just rs test -p moq-tokio --lib -E 'test(connection::handover::)'` to check the Rust reconnect policy and the lifecycle a handle observes. The [environment](../src/reconnect/model.rs) explores one configured address, two permitted destinations, one refused host, independent deadline expiries and two reusable session slots. The [joint checks](../../moq-tokio/src/connection/handover.rs) exercise redial, restart handoff, per-dial credentials and direct peers. The direct case retries from startup, never probes or changes destination, and waits for a young session to close even when GOAWAY names a URI. The `target_updates_*` searches let the caller replace its targets twice, at any point, with either destination or both in either order, under `Keep` and `Failback`. They run handovers and fallback probes apart, leave out the peer inputs no update reads (a refused redirect, a session with no answer to the credential, a close its watcher misses, and an early graceful close), and check safety only. The others check safety after every publication and eventual retirement under weak fairness for polling, cap expiry and a restarting peer closing its session. A failure prints the input sequence and any repeating cycle.

@@ -467,6 +467,11 @@ impl Handoff {
 		self.read(|head| head.extent, GroupState::extent)
 	}
 
+	/// Whether the failed copy has released a head for recovery.
+	pub(in crate::model) fn salvaged(&self) -> bool {
+		self.salvaged.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+	}
+
 	pub(super) fn read<R>(
 		&self,
 		salvaged: impl FnOnce(&Arc<Head>) -> R,
@@ -635,6 +640,13 @@ impl GroupState {
 	/// its opener saw the payload, and only partly. Outlives the frames' release.
 	pub(super) fn committed(&self) -> usize {
 		self.log.end()
+	}
+
+	/// How many frames this copy shows the group holds, if past `at`, where another copy closed
+	/// it, to a reader at `index`: it started past the reader, or wrote a frame at or past `at`,
+	/// even one still arriving or let go since. Starting where the reader asked shows nothing.
+	pub(super) fn shown_past(&self, at: usize, index: usize) -> Option<usize> {
+		(self.offset > index || self.next_index > at.max(self.offset)).then_some(self.next_index)
 	}
 
 	/// The index of the first committed frame this copy still holds: `offset`, unless its

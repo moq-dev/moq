@@ -2485,6 +2485,47 @@ const SIM_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0
 #[cfg(feature = "test-support")]
 const SIM_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443);
 
+/// The client may already have a connection when it moves, or dial only afterwards.
+#[cfg(feature = "test-support")]
+#[test]
+fn mtu_probes_follow_the_bound_socket() {
+	for dial_first in [false, true] {
+		kio::clock::sim::run(async {
+			let network = super::sim::Network::new(1);
+			let factory = EndpointFactory::new();
+			let config = factory.client_config(transport::Config::default());
+			let server_config = factory.server_config(transport::Config::default());
+			let server = network
+				.endpoint(SIM_SERVER, factory.endpoint_config.with_server(server_config))
+				.unwrap();
+			let client = network.endpoint(SIM_CLIENT, endpoint::Config::default()).unwrap();
+			let dial = || client.connect(&config, SIM_SERVER, "localhost").unwrap();
+			let connecting = dial_first.then(dial);
+
+			// ControlledSocket uses the trait's conservative may_fragment default.
+			let socket: Box<dyn AsyncUdpSocket> = Box::new(ControlledSocket {
+				inner: network.bind(SocketAddr::new(SIM_CLIENT.ip(), 4434)),
+				output: Default::default(),
+			});
+			client.rebind(socket).unwrap();
+			let (conn, _peer) = tokio::try_join!(connecting.unwrap_or_else(dial), async {
+				server.accept().await.unwrap().accept().unwrap().await
+			})
+			.unwrap();
+			let round_trip = async || {
+				let finished = conn.open_uni(Default::default()).await.unwrap().finish();
+				assert_eq!(finished.await, Ok(None));
+				conn.stats().path.sent_plpmtud_probes
+			};
+			assert_eq!(round_trip().await, 0);
+			client
+				.rebind(network.bind(SocketAddr::new(SIM_CLIENT.ip(), 4435)))
+				.unwrap();
+			assert!(round_trip().await > 0);
+		});
+	}
+}
+
 /// Connects a client on [`SIM_CLIENT`] to a server on `socket`, bound to [`SIM_SERVER`], with no
 /// idle timeout, returning both endpoints and then both ends of the connection
 #[cfg(feature = "test-support")]
@@ -3065,7 +3106,7 @@ fn a_full_connection_drops_only_new_datagrams() {
 	for _ in 0..=capacity {
 		tx.send(ConnectionEvent::Datagram(packet())).unwrap();
 	}
-	tx.send(ConnectionEvent::Rebind).unwrap();
+	tx.send(ConnectionEvent::Rebind { allow_mtud: false }).unwrap();
 	tx.send(ConnectionEvent::NewIdentifiers(packet())).unwrap();
 	tx.send(ConnectionEvent::Close {
 		error_code: VarInt::from_u32(0),
@@ -3082,7 +3123,7 @@ fn a_full_connection_drops_only_new_datagrams() {
 	}
 	assert!(matches!(
 		rx.poll_recv(&mut cx),
-		Poll::Ready(Some(ConnectionEvent::Rebind))
+		Poll::Ready(Some(ConnectionEvent::Rebind { allow_mtud: false }))
 	));
 	assert!(matches!(
 		rx.poll_recv(&mut cx),

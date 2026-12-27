@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, onTestFinished, test } from "bun:test";
+import { getEventListeners } from "node:events";
 import { type Installed, Instant, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as MediaClock from "../media-clock.ts";
@@ -22,6 +23,7 @@ let advance = 1000;
 // resolution rather than relying on the clock ticking between microtasks.
 let arrivalStep = 0;
 const spawned: FakeWorker[] = [];
+let holdPull: PromiseWithResolvers<FakeWorker> | undefined;
 
 // Stands in for the real capture worker: reports support on load, then answers each pull with a
 // frame whose timestamp advances by 1000us.
@@ -51,6 +53,10 @@ class FakeWorker {
 		}
 
 		this.pulls++;
+		if (holdPull) {
+			holdPull.resolve(this);
+			return;
+		}
 		this.#emit({
 			type: "frame",
 			frame: new FakeVideoFrame(this.#timestamp) as unknown as VideoFrame,
@@ -64,6 +70,11 @@ class FakeWorker {
 	// Move the later arrivals by `ms`.
 	shift(ms: number): void {
 		this.#at += ms;
+	}
+
+	deliver(frame: FakeVideoFrame): void {
+		const data: FromWorker = { type: "frame", frame: frame as unknown as VideoFrame, at: 0 };
+		this.onmessage?.(new MessageEvent("message", { data }));
 	}
 
 	terminate(): void {
@@ -154,6 +165,39 @@ test("captures through the worker, transferring a clone", async () => {
 
 	await reader.cancel();
 	expect(worker.terminated).toBe(true);
+});
+
+test("closes a frame delivered after the worker is cancelled", async () => {
+	supported = true;
+	holdPull = Promise.withResolvers<FakeWorker>();
+	onTestFinished(() => {
+		holdPull = undefined;
+	});
+	spawned.length = 0;
+	const reader = TrackProcessor(new FakeTrack() as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	const pending = reader.read();
+	const worker = await holdPull.promise;
+	await reader.cancel();
+	const frame = new FakeVideoFrame(0);
+	worker.deliver(frame);
+	expect(frame.closed).toBe(true);
+	expect((await pending).done).toBe(true);
+	expect(worker.terminated).toBe(true);
+	expect(worker.onerror).toBeNull();
+	expect(worker.onmessageerror).toBeNull();
+});
+
+test("drains queued frames when the worker is closed repeatedly", async () => {
+	supported = true;
+	spawned.length = 0;
+	const reader = TrackProcessor(new FakeTrack() as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	const first = await reader.read();
+	first.value?.close();
+	const queued = new FakeVideoFrame(0);
+	spawned[0].deliver(queued);
+	await reader.cancel();
+	await reader.cancel();
+	expect(queued.closed).toBe(true);
 });
 
 test("falls back when the worker has no MediaStreamTrackProcessor", async () => {
@@ -270,4 +314,102 @@ test("fails loud when the hosted capture worker doesn't load", async () => {
 	expect(spawned).toHaveLength(2);
 	expect(spawned.every((worker) => worker.terminated)).toBe(true);
 	loadFails = false;
+});
+
+// Hold playback and the next frame independently, as a disconnected camera can stall either.
+class FakeVideo extends EventTarget {
+	srcObject: MediaStream | null = null;
+	readonly started = Promise.withResolvers<void>();
+	readonly playing = Promise.withResolvers<void>();
+	readonly requested = Promise.withResolvers<VideoFrameRequestCallback>();
+	onloadedmetadata: (() => void) | null = null;
+	cancelVideoFrameCallback = mock((_id: number) => {});
+
+	play() {
+		this.started.resolve();
+		return this.playing.promise;
+	}
+
+	requestVideoFrameCallback(callback: VideoFrameRequestCallback) {
+		this.requested.resolve(callback);
+		return 0;
+	}
+}
+
+function fallback(readyState: MediaStreamTrackState = "live") {
+	supported = false;
+	const track = Object.assign(new EventTarget(), { readyState });
+	const video = new FakeVideo();
+	const document = Object.getOwnPropertyDescriptor(globalThis, "document");
+	const mediaStream = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+	Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => video } });
+	Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: class {} });
+	const reader = TrackProcessor(track as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	onTestFinished(() => {
+		if (document) Object.defineProperty(globalThis, "document", document);
+		else Reflect.deleteProperty(globalThis, "document");
+		if (mediaStream) Object.defineProperty(globalThis, "MediaStream", mediaStream);
+		else Reflect.deleteProperty(globalThis, "MediaStream");
+	});
+	return { track, video, reader };
+}
+
+test("the fallback skips playback for an already ended track", async () => {
+	const { video, reader } = fallback("ended");
+	expect((await reader.read()).done).toBe(true);
+	expect(video.srcObject).toBeNull();
+});
+
+for (const stage of ["startup", "frame"]) {
+	test.each(["end", "cancel", "error"])(`fallback %s releases the video during ${stage}`, async (action) => {
+		const { track, video, reader } = fallback();
+		const pending = reader.read();
+		await video.started.promise;
+		if (stage === "frame") {
+			video.onloadedmetadata?.();
+			video.playing.resolve();
+			await video.requested.promise;
+		}
+		expect(video.srcObject).not.toBeNull();
+		if (action === "cancel") await reader.cancel();
+		else if (action === "error") video.dispatchEvent(new Event("error"));
+		else {
+			track.readyState = "ended";
+			track.dispatchEvent(new Event("ended"));
+		}
+		expect(video.srcObject).toBeNull();
+		expect(video.onloadedmetadata).toBeNull();
+		expect(getEventListeners(track, "ended")).toHaveLength(0);
+		expect(getEventListeners(video, "error")).toHaveLength(0);
+		if (stage === "frame") expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(0);
+		expect((await pending).done).toBe(true);
+	});
+}
+
+test("a track stopped without an event between pulls ends the fallback", async () => {
+	const { track, video, reader } = fallback();
+	const first = reader.read();
+	await video.started.promise;
+	video.onloadedmetadata?.();
+	video.playing.resolve();
+	const callback = await video.requested.promise;
+	callback(1, {} as VideoFrameCallbackMetadata);
+	const { value } = await first;
+	expect(value).toBeDefined();
+	value?.close();
+
+	track.readyState = "ended";
+	expect((await reader.read()).done).toBe(true);
+	expect(video.srcObject).toBeNull();
+});
+
+test("a playback rejection fails the fallback and detaches the track", async () => {
+	const { track, video, reader } = fallback();
+	const first = reader.read();
+	await video.started.promise;
+	const error = new Error("playback denied");
+	video.playing.reject(error);
+	await expect(first).rejects.toBe(error);
+	expect(video.srcObject).toBeNull();
+	expect(getEventListeners(track, "ended")).toHaveLength(0);
 });

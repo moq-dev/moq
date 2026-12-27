@@ -3,7 +3,7 @@
 RTMP / enhanced-RTMP gateway for Media over QUIC: contribution ingest and egress.
 
 RTMP carries FLV-format audio/video. This crate runs an RTMP server that bridges
-both directions with [`moq-mux`](../moq-mux): on **publish** it re-wraps a
+both directions with [`moq-mux`](https://github.com/moq-dev/moq/tree/main/rs/moq-mux): on **publish** it re-wraps a
 client's messages as FLV tags, demuxes them, and publishes the result into a MoQ
 origin as ordinary broadcasts; on **play** it subscribes to a broadcast from the
 origin, muxes it back to FLV, and streams the tags down to the player. It's the
@@ -37,15 +37,17 @@ loop {
         // Treat the stream key as a token (e.g. a moq-auth JWT) and the app as
         // the broadcast path. Verify however you like; the origin can be scoped
         // per token with `with_root` / `scope`.
+        let Ok(path) = authorize(request.app(), request.stream_key()).await else {
+            let _ = request.reject("access denied").await;
+            return;
+        };
         match request {
-            moq_rtmp::Request::Publish(publish) => match authorize(publish.app(), publish.stream_key()).await {
-                Ok(path) => { let _ = publish.accept(moq_rtmp::Import::new(&origin, path)).await; }
-                Err(err) => { let _ = publish.reject(&err.to_string()).await; }
-            },
-            moq_rtmp::Request::Play(play) => match authorize(play.app(), play.stream_key()).await {
-                Ok(path) => { let _ = play.accept(moq_rtmp::Export::new(&consumer, path)).await; }
-                Err(err) => { let _ = play.reject(&err.to_string()).await; }
-            },
+            moq_rtmp::Request::Publish(publish) => {
+                let _ = publish.accept(moq_rtmp::Import::new(&origin, path)).await;
+            }
+            moq_rtmp::Request::Play(play) => {
+                let _ = play.accept(moq_rtmp::Export::new(&consumer, path)).await;
+            }
             _ => {} // Drop unsupported request types.
         }
     });
@@ -88,8 +90,8 @@ Two ways to serve `rtmps://`:
   }
   ```
 
-  When the transport is a `TcpStream` you own, call `configure_socket` on it
-  first; `Server` does this for every socket it accepts. Its keepalive is the
+  For plain TCP, `Request::handshake_tcp(tcp, peer)` calls `configure_socket`
+  for you, just as `Server` does for each socket it accepts. Its keepalive is the
   only thing that reaps a **play** session whose viewer vanished without a FIN:
   a publisher that sends no media for 30 seconds is dropped, but a play session sitting on
   a quiet broadcast neither reads nor writes, so nothing else would notice.
@@ -165,9 +167,9 @@ ahead of that keyframe.
 
 ## CLI
 
-A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
+A command-line interface is provided by the [`moq-cli`](https://doc.moq.dev/bin/cli) binary, on
 top of this library. Its listener bridges the single `--broadcast` and ignores
-the RTMP app and stream key; see [`doc/bin/rtmp.md`](../../doc/bin/rtmp.md).
+the RTMP app and stream key; see [`doc/bin/rtmp.md`](https://doc.moq.dev/bin/rtmp).
 
 ## Auth
 

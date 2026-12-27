@@ -113,6 +113,7 @@ class ScopeTest(unittest.TestCase):
     def test_ffi_follows_its_generators_inputs(self):
         self.assertTrue(pick("rs/libmoq/src/lib.rs")["ffi"])
         self.assertTrue(pick("rs/libmoq/build.rs")["ffi"])
+        self.assertTrue(pick("rs/libmoq/header.rs")["ffi"])
         self.assertTrue(pick("rs/moq-ffi/src/session.rs")["ffi"])
         self.assertTrue(pick("cpp/moq/uniffi.toml")["ffi"])
         self.assertFalse(pick("rs/libmoq/c-tests/a.c")["ffi"])
@@ -170,7 +171,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(users - {"uniffi-bindgen"}, {"moq-ffi"})
 
     def test_libmoq_header_reads_only_its_own_source(self):
-        build = (ROOT / "rs/libmoq/build.rs").read_text()
+        build = (ROOT / "rs/libmoq/header.rs").read_text()
         self.assertIn(".with_src(", build)
         self.assertNotRegex(build, r"\.with_crate\(|\.with_parse_deps\(|parse_deps\s*:")
 

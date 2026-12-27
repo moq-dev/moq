@@ -34,7 +34,9 @@ dependencies = ["moq-ffi ~= 0.22.0"]
 
 [project.urls]
 Homepage = "https://github.com/moq-dev/moq"
+Documentation = "https://doc.moq.dev/lib/py/"
 Repository = "https://github.com/moq-dev/moq"
+Issues = "https://github.com/moq-dev/moq/issues"
 
 # Local dev resolves moq-ffi from the workspace member rather than PyPI.
 [tool.uv.sources]

@@ -56,16 +56,16 @@ impl Recorder {
 
 	/// Present the newest frame due by `now`, independent of the ambient clock.
 	pub fn present_at(&self, media: &crate::media::Media<Self>, now: Instant) -> Option<moq_net::Timestamp> {
-		let mut video = media.video.lock().unwrap();
+		let mut video = media.video.lock();
 		let presentation = media.presentation.consume();
 		let mut shown = None;
-		if let Some(index) = presentation.present_video(video.iter().map(|frame| frame.timestamp()), now) {
+		if let Some(index) = presentation.present_video(video.pictures.iter().map(|frame| frame.timestamp()), now) {
 			for _ in 0..=index {
-				shown = video.pop_front().map(|frame| frame.timestamp());
+				shown = video.pictures.pop_front().map(|frame| frame.timestamp());
 			}
 		}
 		if shown.is_some() {
-			media.drained.notify_one();
+			video.wake();
 		}
 		shown
 	}
@@ -411,12 +411,11 @@ pub(crate) fn video(media: &crate::media::Media<Recorder>, max_delay: Duration) 
 		report: None,
 		presentation: media.presentation.clone(),
 		frames: media.video.clone(),
-		changed: media.drained.clone(),
 		output: media.output.clone(),
 		max_delay,
 		min_delay: max_delay,
 		max_held: crate::buffer::MAX_HELD,
-		delay: tokio::sync::watch::channel(None).1,
+		delay: kio::Producer::new(None).consume(),
 	}
 }
 

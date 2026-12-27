@@ -1,7 +1,8 @@
 //! Caller-supplied time for protocol and model drivers.
 //!
 //! Drivers take the current [`Instant`] on every poll and never read a clock, but for the wall
-//! time a [`Grant`](crate::auth::Grant) that expires is held to.
+//! time a [`Grant`](crate::auth::Grant) that expires is held to, and the instant by which a switch
+//! dates that an end had no room.
 
 pub use kio::clock::{Deadline, Deadlines, Instant};
 

@@ -483,6 +483,9 @@ impl<S: Session> Core<S> {
 				(wire::stream::PROBE, Incoming::Bi(stream)) => self.probe.accept(stream, &self.clock),
 				(wire::stream::ROUTE, Incoming::Uni(recv)) => self.headings.push(Heading(Some(Reader::<S>::new(recv)))),
 				(wire::stream::GOAWAY, Incoming::Uni(recv)) => {
+					if self.goaway.going_away().is_set() {
+						return Err(violation("a second GOAWAY stream"));
+					}
 					if self.left.replace(Reader::<S>::new(recv)).is_some() {
 						return Err(violation("a second GOAWAY"));
 					}
@@ -554,22 +557,35 @@ impl<S: Session> Core<S> {
 		if let Some(leaving) = &mut self.leaving {
 			leaving.poll(&self.session, waiter)?;
 		}
-		if let Some(reader) = &mut self.left
-			&& !self.goaway.going_away().is_set()
-			&& let Poll::Ready(recv) = reader.poll_message::<wire::Goaway>(waiter)
-		{
-			let goaway = match recv {
-				Recv::Message(goaway) => goaway,
-				Recv::Ended(Ended::Failed(err)) => return Err(err),
-				Recv::Finished | Recv::Ended(Ended::Reset(_)) => {
-					return Err(violation("a GOAWAY stream without a GOAWAY"));
+		if let Some(reader) = &mut self.left {
+			if !self.goaway.going_away().is_set()
+				&& let Poll::Ready(recv) = reader.poll_message::<wire::Goaway>(waiter)
+			{
+				let goaway = match recv {
+					Recv::Message(goaway) => goaway,
+					Recv::Ended(Ended::Failed(err)) => return Err(err),
+					Recv::Finished | Recv::Ended(Ended::Reset(_)) => {
+						return Err(violation("a GOAWAY stream without a GOAWAY"));
+					}
+					Recv::Malformed(err) => return Err(violation(err.to_string())),
+				};
+				if !self.client && !goaway.uri.is_empty() {
+					return Err(violation("a client's GOAWAY names a URI"));
 				}
-				Recv::Malformed(err) => return Err(violation(err.to_string())),
-			};
-			if !self.client && !goaway.uri.is_empty() {
-				return Err(violation("a client's GOAWAY names a URI"));
+				(self.goaway).record(Goaway::redirect(goaway.uri).with_timeout(goaway.timeout))?;
 			}
-			(self.goaway).record(Goaway::redirect(goaway.uri).with_timeout(goaway.timeout))?;
+
+			if self.goaway.going_away().is_set() {
+				match reader.poll_fin(waiter) {
+					Poll::Pending => {}
+					Poll::Ready(Ok(true)) => self.left = None,
+					Poll::Ready(Ok(false)) => return Err(violation("trailing bytes after GOAWAY")),
+					Poll::Ready(Err(Ended::Failed(err))) => return Err(err),
+					Poll::Ready(Err(Ended::Reset(_))) => {
+						return Err(violation("GOAWAY stream ended without FIN"));
+					}
+				}
+			}
 		}
 		while let Poll::Ready(liveness) = self.session.poll_liveness(waiter, self.liveness) {
 			self.liveness = liveness;

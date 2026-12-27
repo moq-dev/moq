@@ -22,7 +22,7 @@ use crate::output::{Event, Output, Played, Playing, Sink};
 use crate::playback::{Half, Join, Kind, Playback, Running, Switch, Track};
 use crate::select::{Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
 use crate::timeline::Playhead;
-use crate::video::{Decoder, Picture, Video};
+use crate::video::{Decoder, Video, VideoQueue};
 
 /// How much longer than the speaker holds to wait for it to drain. A device that
 /// never opens reports its queue as full forever, and a truncated tail beats
@@ -48,23 +48,44 @@ impl Controls {
 	}
 }
 
+#[derive(Default)]
+pub(crate) struct Inputs {
+	pub(crate) controls: Controls,
+	pub(crate) viewport: Option<Orientation>,
+	pub(crate) stopped: bool,
+}
+
+/// Exclusive access across an await without holding a lock. Cancelling the
+/// owner releases the next decoder or speaker opener.
+pub(crate) struct Lease<'a>(&'a kio::Shared<bool>);
+
+impl<'a> Lease<'a> {
+	pub(crate) async fn acquire(busy: &'a kio::Shared<bool>) -> Self {
+		*busy
+			.wait(|held| if **held { Poll::Pending } else { Poll::Ready(()) })
+			.await = true;
+		Self(busy)
+	}
+}
+
+impl Drop for Lease<'_> {
+	fn drop(&mut self) {
+		*self.0.lock() = false;
+	}
+}
+
 /// Everything the media task needs to fill the picture queue and the speaker.
 #[derive(Clone)]
 pub(crate) struct Media<O: Output> {
 	pub(crate) origin: moq_net::origin::Consumer,
 	pub(crate) path: moq_net::Path,
 	pub(crate) config: Config,
-	pub(crate) video: Arc<Mutex<VecDeque<Picture>>>,
+	pub(crate) video: kio::Shared<VideoQueue>,
 	pub(crate) presentation: Presentation,
 	/// What the speaker is sounding.
 	pub(crate) playhead: Playhead,
-	pub(crate) drained: Arc<tokio::sync::Notify>,
+	pub(crate) inputs: kio::Shared<Inputs>,
 	pub(crate) output: O,
-	/// The viewport's orientation, `None` while square or without one.
-	pub(crate) viewport: tokio::sync::watch::Receiver<Option<Orientation>>,
-	pub(crate) controls: tokio::sync::watch::Receiver<Controls>,
-	/// Cancelled once the player is dropped, ending the wait for the broadcast.
-	pub(crate) stop: tokio_util::sync::CancellationToken,
 }
 
 impl<O: Output> Media<O> {
@@ -77,7 +98,7 @@ impl<O: Output> Media<O> {
 		output.send(event);
 	}
 
-	/// Follow the path until `stop` is cancelled or the origin closes: each identity that comes
+	/// Follow the path until the player drops or the origin closes: each identity that comes
 	/// online replaces what is playing, and going offline lets what is playing finish while
 	/// waiting for the next one.
 	async fn play(mut self, following: moq_net::origin::Following) -> Result<(), crate::Error> {
@@ -87,13 +108,13 @@ impl<O: Output> Media<O> {
 		};
 		// The device belongs to the player, so replacing a broadcast never waits
 		// for it to close and reopen. Each sink adapts its own rate and layout.
-		let device = tokio::sync::OnceCell::new();
+		let device = kio::Shared::new(None);
 		let mut playing = None;
 
 		loop {
 			tokio::select! {
 				biased;
-				() = self.stop.cancelled() => return Ok(()),
+				_ = self.inputs.wait(|inputs| if inputs.stopped { Poll::Ready(()) } else { Poll::Pending }) => return Ok(()),
 				change = kio::wait(|waiter| follow.poll_next(waiter, &self.path)) => {
 					let Some(change) = change else {
 						tracing::info!(path = %self.path, "the origin closed");
@@ -113,8 +134,11 @@ impl<O: Output> Media<O> {
 					drop(playing.take());
 					self.presentation = self.presentation.reset(self.config.min_delay());
 					self.playhead = self.playhead.clone().reset();
-					self.video.lock().unwrap().clear();
-					self.drained.notify_one();
+					{
+						let mut video = self.video.lock();
+						video.pictures.clear();
+						video.wake();
+					}
 					self.output.send(Event::Wake);
 					let media = self.clone();
 					let device = &device;
@@ -143,7 +167,7 @@ impl<O: Output> Media<O> {
 	async fn play_broadcast(
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
-		device: &tokio::sync::OnceCell<O::Speaker>,
+		device: &kio::Shared<Option<O::Speaker>>,
 	) -> anyhow::Result<()> {
 		// The follower hands out each identity, so the source never moves off this one. The
 		// siblings its catalog names follow a cold claim onto its job.
@@ -170,7 +194,7 @@ impl<O: Output> Media<O> {
 		let mut spawned = 0u64;
 		// Held by the video task playing, and taken by its replacement only once the task it
 		// replaced lets go. Only one decoder writes pictures and reports at a time.
-		let video_clock = Arc::new(tokio::sync::Mutex::new(()));
+		let video_clock = kio::Shared::new(false);
 		// Keep only the last promoted rendition, even if it ends before its successor opens.
 		let mut previous_video = None;
 		// Shared by an audio rendition and the retired tails still playing beside
@@ -185,16 +209,10 @@ impl<O: Output> Media<O> {
 		// reaches back by the playout delay, or further with lookahead, which that rendition
 		// already played.
 		let mut resume: Option<(Track, Duration)> = None;
-		let mut viewport = self.viewport.clone();
-		// Cleared once the player is gone, which leaves the viewport as is.
-		let mut viewing = true;
-		let mut controls = self.controls.clone();
-		let mut controlled = true;
-		{
-			let held = *controls.borrow_and_update();
-			video.set_enabled(held.video());
-			audio.set_enabled(held.audio());
-		}
+		let mut controls = self.inputs.read().controls;
+		video.set_enabled(controls.video());
+		audio.set_enabled(controls.audio());
+		let mut viewport = None;
 		// The claim on the connection's receive estimate, and the video budget it funds.
 		let mut bandwidth = Bandwidth::new(self.config.viewers.clone());
 		let mut budget = None;
@@ -265,7 +283,7 @@ impl<O: Output> Media<O> {
 								// The old arrivals stop anchoring the reference even if
 								// the sink still holds its delay while draining.
 								resume = None;
-								self.drained.notify_one();
+								self.video.lock().wake();
 								self.output.send(Event::Wake);
 							}
 							// The retired sink still holds a delay of audio, and a replacement
@@ -317,7 +335,7 @@ impl<O: Output> Media<O> {
 					}
 					() = kio::wait(|waiter| tails.poll_next(waiter)), if !tails.is_empty() => {
 						// Draining the last sample releases the old track's delay.
-						self.drained.notify_one();
+						self.video.lock().wake();
 						self.output.send(Event::Wake);
 					}
 					opened = async { video.opening_mut().expect("guarded").future.as_mut().await }, if video.opening().is_some() => {
@@ -341,25 +359,17 @@ impl<O: Output> Media<O> {
 								let task = spawned;
 								let decoder_name = ready.decoder.name().to_string();
 								tracing::info!(track = ready.name, decoder = decoder_name, "playing video rendition");
-								let (delay, held) = tokio::sync::watch::channel(None);
+								let demand = Demand { name: ready.name, delay: kio::Producer::new(None) };
+								let stopped = demand.delay.consume();
 								let player = Video {
-									report: Some(source.received(&ready.name)),
+									report: Some(source.received(&demand.name)),
 									presentation: self.presentation.clone(),
 									frames: self.video.clone(),
-									changed: self.drained.clone(),
 									output: self.output.clone(),
 									max_delay: self.config.min_delay().saturating_add(self.config.lookahead),
 									min_delay: self.config.min_delay(),
 									max_held: crate::buffer::MAX_HELD,
-									delay: held,
-								};
-								let (stop, mut stopped) = tokio::sync::oneshot::channel();
-								// Video plays on once moved, until its replacement is ready, so it has
-								// nothing to retire.
-								let demand = Demand {
-									name: ready.name,
-									_stop: stop,
-									delay,
+									delay: stopped.clone(),
 								};
 								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
@@ -373,8 +383,8 @@ impl<O: Output> Media<O> {
 									// The task it replaces is stopped as this starts, so this waits only
 									// for that task to let go of the video clock.
 									let clock = tokio::select! {
-										clock = clock.lock_owned() => clock,
-										_ = &mut stopped => return (Kind::Video, task, Ok((false, None))),
+										clock = Lease::acquire(&clock) => clock,
+										() = stopped.closed() => return (Kind::Video, task, Ok((false, None))),
 									};
 									let result = until_stopped(play, stopped).await;
 									// Its hold on the video clock went with `resume`.
@@ -452,7 +462,14 @@ impl<O: Output> Media<O> {
 									// The device belongs to the player. Another broadcast
 									// identity cannot fix a failed local speaker.
 									// Opening a device can take a while, which the renditions playing play through.
-									let open = std::pin::pin!(device.get_or_try_init(|| self.output.speaker()));
+									let open = std::pin::pin!(async {
+										if let Some(opened) = device.read().as_ref() {
+											return anyhow::Ok(opened.clone());
+										}
+										let opened = self.output.speaker().await?;
+										*device.lock() = Some(opened.clone());
+										Ok(opened)
+									});
 									let opened = beside(open, |waiter| {
 										tasks.drive(waiter);
 										tails.drive(waiter);
@@ -463,31 +480,26 @@ impl<O: Output> Media<O> {
 											// Audio-only playback has no video to fall back on.
 											false => "cannot open the speaker".into(),
 										}))?;
-									speaker = Some(opened.clone());
+									speaker = Some(opened);
 								}
 								spawned += 1;
 								let task = spawned;
-								let (delay, held) = tokio::sync::watch::channel(None);
+								let demand = Demand { name: ready.name, delay: kio::Producer::new(None) };
+								let stopped = demand.delay.consume();
 								let player = AudioPlayback {
-									report: Some(source.received(&ready.name)),
-									delay: held,
+									report: Some(source.received(&demand.name)),
+									delay: stopped.clone(),
 									speaker: speaker.clone().expect("opened above"),
 									presentation: self.presentation.clone(),
 									playhead: self.playhead.clone(),
 									latency: self.config.min_delay(),
-									changed: self.drained.clone(),
+									video: self.video.clone(),
 									output: self.output.clone(),
 									stretch: self.config.stretch,
 									resume: resume
 										.take()
 										.filter(|(track, _)| track.same_broadcast(&ready.reference))
 										.map(|(_, at)| at),
-								};
-								let (stop, stopped) = tokio::sync::oneshot::channel();
-								let demand = Demand {
-									name: ready.name,
-									_stop: stop,
-									delay,
 								};
 								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
@@ -529,30 +541,27 @@ impl<O: Output> Media<O> {
 						}
 						audio.upgrade();
 					}
-					changed = controls.changed(), if controlled => {
-						if changed.is_err() {
-							controlled = false;
-							continue;
-						}
-						let held = *controls.borrow_and_update();
+					next = async {
+						self.inputs.wait(|inputs| if inputs.controls != controls { Poll::Ready(()) } else { Poll::Pending }).await.controls
+					} => {
+						controls = next;
 						// A half disabled stops at once, with no tail to play out.
-						if video.set_enabled(held.video()) && !held.video() {
+						if video.set_enabled(controls.video()) && !controls.video() {
 							playback.stop(&mut video);
 							video.cancel_opening();
 						}
-						if audio.set_enabled(held.audio()) && !held.audio() {
+						if audio.set_enabled(controls.audio()) && !controls.audio() {
 							playback.stop(&mut audio);
 							audio.cancel_opening();
 							audio.drop_next();
 						}
 					}
 					() = kio::wait(|waiter| bandwidth.poll_changed(waiter)), if bandwidth.watching() => {}
-					changed = viewport.changed(), if viewing => {
-						if changed.is_err() {
-							viewing = false;
-							continue;
-						}
-						let orientation = *viewport.borrow();
+					next = async {
+						self.inputs.wait(|inputs| if inputs.viewport != viewport { Poll::Ready(()) } else { Poll::Pending }).await.viewport
+					} => {
+						viewport = next;
+						let orientation = viewport;
 						let switching = video.switching();
 						let turned = video.running().zip(playback.latest()).is_some_and(|(running, snapshot)| {
 							turned_away(&snapshot.video, &running.data.demand.name, running.data.shape, orientation, |name, config| {
@@ -734,7 +743,7 @@ impl<O: Output> Media<O> {
 						true => arrange(
 							&snapshot.video,
 							available(&snapshot.video, &source, &playback),
-							*viewport.borrow(),
+							self.inputs.read().viewport,
 							false,
 							None,
 							None,
@@ -757,7 +766,7 @@ impl<O: Output> Media<O> {
 					let best = arrange(
 						&snapshot.video,
 						available,
-						*viewport.borrow(),
+						self.inputs.read().viewport,
 						false,
 						budget,
 						running.as_ref(),
@@ -788,7 +797,7 @@ impl<O: Output> Media<O> {
 			// The last sink went quiet.
 			if !audio.playing() && tails.is_empty() && speaker.take().is_some() {
 				self.playhead.clear();
-				self.drained.notify_one();
+				self.video.lock().wake();
 			}
 
 			// Start whatever isn't playing from the newest snapshot, which is not
@@ -803,7 +812,8 @@ impl<O: Output> Media<O> {
 			};
 
 			if playback.wants(&video) {
-				let orientation = *viewport.borrow_and_update();
+				viewport = self.inputs.read().viewport;
+				let orientation = viewport;
 				// A turn switches only to a rendition shaped like the window: the rest are no
 				// better than the one playing.
 				let turning = video.switching() == Some(Switch::Turn);
@@ -1358,21 +1368,20 @@ fn unplayable(idle: bool, rejected: &[String]) -> anyhow::Result<()> {
 /// rendition can be disabled after its track ended but before the end is joined.
 async fn until_stopped<T>(
 	play: impl Future<Output = anyhow::Result<T>>,
-	stopped: impl Future,
+	stopped: kio::Consumer<Option<Duration>>,
 ) -> anyhow::Result<(bool, Option<T>)> {
 	tokio::select! {
 		result = play => result.map(|left| (true, Some(left))),
-		_ = stopped => Ok((false, None)),
+		() = stopped.closed() => Ok((false, None)),
 	}
 }
 
 /// The rendition a half is playing, and what ends it. Dropping it stops the rendition.
 struct Demand {
 	name: String,
-	/// Dropped with the demand, which stops the rendition.
-	_stop: tokio::sync::oneshot::Sender<()>,
-	/// The catalog `delay` the rendition holds, `None` under a fixed `--delay`.
-	delay: tokio::sync::watch::Sender<Option<Duration>>,
+	/// The only writer. Dropping it stops the rendition, including while
+	/// waiting for the previous decoder to release the clock.
+	delay: kio::Producer<Option<Duration>>,
 }
 
 impl Demand {
@@ -1384,13 +1393,10 @@ impl Demand {
 		let delay = delay
 			.filter(|_| config.is_auto())
 			.map(|delay| delay.min(moq_mux::container::DELAY_MAX));
-		self.delay.send_if_modified(|held| {
-			let raised = delay > *held;
-			if raised {
-				*held = delay;
-			}
-			raised
-		});
+		let mut held = self.delay.write().ok().expect("demand owns the producer");
+		if delay > *held {
+			*held = delay;
+		}
 	}
 }
 
@@ -1492,8 +1498,23 @@ impl std::fmt::Display for Unplayable {
 
 impl std::error::Error for Unplayable {}
 
+pub(crate) async fn delay_changed(
+	delay: &kio::Consumer<Option<Duration>>,
+	seen: Option<Duration>,
+) -> Result<Option<Duration>, kio::Closed> {
+	delay
+		.wait(|current| {
+			if **current != seen {
+				Poll::Ready(**current)
+			} else {
+				Poll::Pending
+			}
+		})
+		.await
+}
+
 struct AudioPlayback<O: Output> {
-	changed: Arc<tokio::sync::Notify>,
+	video: kio::Shared<VideoQueue>,
 	speaker: O::Speaker,
 	presentation: Presentation,
 	playhead: Playhead,
@@ -1501,7 +1522,7 @@ struct AudioPlayback<O: Output> {
 	latency: Duration,
 	output: O,
 	/// The rendition's catalog `delay`, added to the jitter target this track holds.
-	delay: tokio::sync::watch::Receiver<Option<Duration>>,
+	delay: kio::Consumer<Option<Duration>>,
 	/// How far audio may trail the clock before it skips ahead; zero turns the time stretch off.
 	stretch: Duration,
 	/// The rendition's feedback counters, when feedback is solicited.
@@ -1522,7 +1543,7 @@ impl<O: Output> AudioPlayback<O> {
 		let playout = moq_audio::playout::Playout::new(consumer, self.presentation.clone(), self.speaker, config)?;
 		Ok(AudioPlay {
 			playout,
-			changed: self.changed,
+			video: self.video,
 			presentation: self.presentation,
 			playhead: self.playhead,
 			output: self.output,
@@ -1537,12 +1558,12 @@ impl<O: Output> AudioPlayback<O> {
 /// delay into it, and what it played out to the window and the playhead.
 struct AudioPlay<O: Output> {
 	playout: moq_audio::playout::Playout<O::Speaker>,
-	changed: Arc<tokio::sync::Notify>,
+	video: kio::Shared<VideoQueue>,
 	presentation: Presentation,
 	playhead: Playhead,
 	output: O,
 	/// The rendition's catalog `delay`, added to the jitter target this track holds.
-	delay: tokio::sync::watch::Receiver<Option<Duration>>,
+	delay: kio::Consumer<Option<Duration>>,
 }
 
 impl<O: Output> AudioPlay<O> {
@@ -1556,14 +1577,15 @@ impl<O: Output> AudioPlay<O> {
 	async fn run(self) -> anyhow::Result<Tail<Sink<O>>> {
 		let Self {
 			playout,
-			changed,
+			video,
 			presentation,
 			playhead,
 			output,
-			delay: mut stated,
+			delay: stated,
 		} = self;
 		let control = playout.control();
-		control.set_delay(*stated.borrow_and_update());
+		let mut delay = *stated.read();
+		control.set_delay(delay);
 		let observer = playout.observe();
 		let clock = presentation.consume();
 		// Ends once the playout does, and its observer with it.
@@ -1597,10 +1619,13 @@ impl<O: Output> AudioPlay<O> {
 					// since every queued frame may be due earlier now.
 					moved = clock.video_changed(schedule) => {
 						schedule = moved;
-						changed.notify_one();
+						video.lock().wake();
 						output.send(Event::Wake);
 					}
-					Ok(()) = stated.changed() => control.set_delay(*stated.borrow_and_update()),
+					Ok(next) = delay_changed(&stated, delay) => {
+						delay = next;
+						control.set_delay(delay);
+					}
 				}
 			}
 			// The utterances it queued before it ended.
@@ -1702,11 +1727,8 @@ impl Media<crate::fake::Recorder> {
 			video: Default::default(),
 			presentation: Presentation::new(delay),
 			playhead: Default::default(),
-			drained: Default::default(),
+			inputs: Default::default(),
 			output,
-			viewport: tokio::sync::watch::channel(None).1,
-			controls: tokio::sync::watch::channel(Controls::default()).1,
-			stop: Default::default(),
 		}
 	}
 

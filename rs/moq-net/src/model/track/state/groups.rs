@@ -81,6 +81,13 @@ impl TrackState {
 			.peek(key)
 	}
 
+	/// The loan standing for group `key`, whose head its pool may have reclaimed.
+	#[cfg(feature = "async")]
+	pub(in crate::model::track) fn loan(&self, key: u64) -> Option<Arc<group::Handoff>> {
+		let lent = self.data.copies.lent.lock().unwrap_or_else(PoisonError::into_inner);
+		lent.loans.get(&key).cloned()
+	}
+
 	/// Whether [`Self::lend`] would use a head of `extent` for group `key`: a cached copy adopts
 	/// it, or none holds the group from its first frame and it is worth holding for one that
 	/// arrives later.
@@ -255,9 +262,10 @@ impl TrackState {
 	///
 	/// A dead (aborted or evicted) copy holds nothing, and neither does one that starts
 	/// above `frame_start`: it cannot answer a request from there. A fetched backfill never
-	/// holds the key against the feed: subscribers read only the feed's groups.
+	/// holds the key against the feed: subscribers read only the feed's groups. Nor does one
+	/// that lapsed, which the feed sending it again proves fresh.
 	pub(in crate::model::track) fn holding_group(&self, key: u64, frame_start: u64) -> Option<&group::Handle> {
-		self.data.lookup.get(&key).filter(|slot| slot.visible)?;
+		self.data.lookup.get(&key).filter(|slot| slot.visible && !slot.lapsed)?;
 		self.covering_group(key, frame_start)
 	}
 
@@ -270,6 +278,9 @@ impl TrackState {
 	/// reports its first frame or finish.
 	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
 		let visible = placement != Placement::Backfill;
+		if visible {
+			self.mark_lapsed(group.start);
+		}
 		self.latch_settled();
 		let key = group.start;
 		self.data.eviction.lost.cached(key);
@@ -343,6 +354,9 @@ impl TrackState {
 		}
 		self.data.cached += 1;
 		let cached = self.data.cached;
+		// A copy it replaces hands its first arrival on, as one that left the cache did.
+		self.carry(key);
+		let carried = (self.data.carry.get().filter(|_| visible)).and_then(|carry| carry.take(key));
 		let replaced = self.data.lookup.insert(
 			key,
 			Slot {
@@ -351,6 +365,8 @@ impl TrackState {
 				cached,
 				visible,
 				arrived: now,
+				carried,
+				lapsed: false,
 				#[cfg(feature = "_archive")]
 				expires: None,
 				#[cfg(feature = "_archive")]
@@ -492,8 +508,7 @@ impl TrackState {
 			.rev()
 			.find(|(_, slot)| slot.is_shown() && (!stamped || slot.group.timestamp().is_some()))
 			.map(|(below, _)| *below);
-		let oldest = self.data.lookup.first_key_value().map_or(key, |(oldest, _)| *oldest);
-		self.cache.wakes().landed(below, key, oldest);
+		self.cache.wakes().landed(below, key);
 	}
 
 	/// Content at `key` became readable: an answer waiting on it now shows, and so does the

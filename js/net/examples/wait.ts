@@ -30,15 +30,19 @@ async function main() {
 			for (;;) {
 				const group = await effect.race([track.recvGroup()]);
 				if (!group) break;
-				const frame = await group.readFrame();
-				if (frame) console.log("received:", new TextDecoder().decode(frame.payload));
+				try {
+					const frame = await group.readFrame();
+					if (frame) console.log("received:", new TextDecoder().decode(frame.payload));
+				} catch (err) {
+					console.warn("group gap", err);
+				}
 			}
 		});
 	});
 
 	// Attempt failures land on `error` instead of settling `closed`, so a JWT refresh
-	// can recover the same handle. This example logs and closes; replace `url` instead
-	// if the credentials can be renewed.
+	// can recover the same handle by updating the `tokens` Signal. This example has
+	// no refresh service, so it logs the failure and closes the connection.
 	effect.run((effect) => {
 		const err = effect.get(connection.error);
 		if (!err) return;

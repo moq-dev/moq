@@ -47,6 +47,8 @@ struct State {
 	fail_delimiter: bool,
 	snapshot: Option<Arc<InMemory>>,
 	lose_reply: Option<String>,
+	/// The next PUT whose path contains this fails before it stores anything.
+	lose_put: Option<String>,
 	stall_offset: Option<Path>,
 	/// Streaming listings yield entries in descending order, like a backend that promises none.
 	unordered: bool,
@@ -117,6 +119,12 @@ impl Mock {
 		self
 	}
 
+	/// End every [`fail_puts`](Self::fail_puts) outage.
+	pub fn heal_puts(&self) -> &Self {
+		self.state().fail_puts.clear();
+		self
+	}
+
 	pub fn fail_gets(&self, pattern: &str) -> &Self {
 		self.state().fail_gets.push(pattern.to_string());
 		self
@@ -163,6 +171,10 @@ impl Mock {
 
 	pub fn lose_reply(&self, pattern: &str) {
 		self.state().lose_reply = Some(pattern.into());
+	}
+
+	pub fn lose_put(&self, pattern: &str) {
+		self.state().lose_put = Some(pattern.into());
 	}
 
 	pub fn stall_offset(&self, offset: Path) {
@@ -332,6 +344,14 @@ impl ObjectStore for Mock {
 		self.log(Op::Put(location.to_string()));
 		if self.state().fail_puts.iter().any(|p| location.as_ref().contains(p)) {
 			return Err(unsupported("put"));
+		}
+		if self
+			.state()
+			.lose_put
+			.take_if(|pattern| location.as_ref().contains(pattern.as_str()))
+			.is_some()
+		{
+			return Err(unsupported("lost PUT request"));
 		}
 		if self.state().no_create && matches!(opts.mode, PutMode::Create) {
 			return Err(unsupported("conditional put"));

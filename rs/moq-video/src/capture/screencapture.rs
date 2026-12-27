@@ -33,15 +33,15 @@ use objc2_screen_capture_kit::{
 	SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
+use super::channel::FIRST_FRAME_TIMEOUT;
 use super::surface::surface_frame;
-use super::{App, Config, Cursor, Display, FrameChannel, Stream, Window};
+use super::{App, Config, Cursor, Display, DisplaySelection, FrameChannel, Stream, Window};
 use crate::{Error, Size};
 
 mod cursor;
 use cursor::{Layout, Target};
 
 const DEFAULT_FRAMERATE: u32 = 30;
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Only capture normal application windows. Layer 0 is the standard window
@@ -49,16 +49,27 @@ const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// otherwise flood the list with things nobody means by "a window".
 const NORMAL_WINDOW_LAYER: isize = 0;
 
-/// Open a whole-display capture. `device` is a display index (`None` = main).
-pub(super) async fn open_display(config: &Config, device: Option<&str>) -> Result<Stream, Error> {
+/// Open a whole-display capture, whose id is a display index (`None` = main).
+pub(super) async fn open_display(config: &Config, selection: &DisplaySelection) -> Result<Stream, Error> {
 	open(config, |content| {
-		let display = find_display(content, device)?;
+		let display = find_display(content, selection.id.as_deref())?;
 
-		// An empty exclusion list captures the display as-is, including the desktop
-		// background and dock.
-		let excluded = NSArray::<SCWindow>::new();
-		let filter =
-			unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
+		// Either filter keeps the desktop background and dock.
+		let windows = NSArray::<SCWindow>::new();
+		let filter = if selection.exclude_self {
+			// Naming the application also leaves out the windows it opens later.
+			let apps = NSArray::from_retained_slice(&[find_process(content, std::process::id())?]);
+			unsafe {
+				SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+					SCContentFilter::alloc(),
+					&display,
+					&apps,
+					&windows,
+				)
+			}
+		} else {
+			unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &windows) }
+		};
 
 		let (width, height) = display_size(&display);
 		let size = capture_size(width, height);
@@ -349,6 +360,15 @@ fn find_app(content: &SCShareableContent, id: &str) -> Result<Retained<SCRunning
 		.ok_or_else(|| Error::SourceUnavailable(format!("no running application with bundle id {id:?}")))
 }
 
+/// Resolve the application a process runs as.
+fn find_process(content: &SCShareableContent, pid: u32) -> Result<Retained<SCRunningApplication>, Error> {
+	let apps = unsafe { content.applications() };
+	(0..apps.count())
+		.map(|index| apps.objectAtIndex(index))
+		.find(|app| unsafe { app.processID() }.cast_unsigned() == pid)
+		.ok_or_else(|| Error::SourceUnavailable(format!("no running application with process id {pid}")))
+}
+
 /// Capture size for a source measured in points.
 ///
 /// ScreenCaptureKit reports geometry in points, so this captures a retina
@@ -492,9 +512,9 @@ define_class!(
 				let status = info.as_deref().and_then(frame_status);
 				if status == Some(SCFrameStatus::Blank) || status == Some(SCFrameStatus::Suspended) {
 					self.ivars().chan.forget();
-				} else if let Some(frame) = surface_frame(sample_buffer) {
+				} else if let Some((frame, captured)) = surface_frame(sample_buffer) {
 					*self.ivars().layout.lock().unwrap() = info.as_deref().and_then(frame_layout);
-					self.ivars().chan.push(frame);
+					self.ivars().chan.push_at(frame, captured);
 				}
 			}
 		}

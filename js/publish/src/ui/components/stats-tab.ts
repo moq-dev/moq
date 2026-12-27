@@ -1,7 +1,7 @@
+import { formatBitrate, formatFps, formatHz, graph, statCard, statLine } from "@moq/browser/ui";
+import * as DOM from "@moq/browser/ui/dom";
 import { Duration, Instant, now } from "@moq/clock";
 import type { Effect, Getter } from "@moq/signals";
-import { formatBitrate, formatFps, formatHz, graph, statCard, statLine } from "@moq/ui";
-import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../../element.ts";
 import { audio as audioIcon, video as videoIcon, wifi as wifiIcon } from "../icons.ts";
 
@@ -61,12 +61,13 @@ export function statsTab(parent: Effect, publish: MoqPublish): HTMLElement {
 
 	parent.run((effect) => {
 		const cfg = effect.get(publish.audio.out.catalog);
+		const bitrate = effect.get(publish.audio.out.stats).bitrate ?? cfg?.bitrate;
 		audioCard.el.style.display = cfg ? "" : "none";
 		if (!cfg) return;
 		aCodec.textContent = cfg.codec ?? "-";
 		aRate.textContent = cfg.sampleRate ? formatHz(cfg.sampleRate) : "-";
 		aChannels.textContent = cfg.numberOfChannels ? `${cfg.numberOfChannels}` : "-";
-		aBitrate.textContent = cfg.bitrate ? formatBitrate(cfg.bitrate) : "-";
+		aBitrate.textContent = bitrate ? formatBitrate(bitrate) : "-";
 	});
 
 	parent.run((effect) => {

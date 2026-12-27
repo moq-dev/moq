@@ -42,6 +42,20 @@ pub struct Datagram {
 
 impl Encode<Version> for Datagram {
 	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		self.encode_header(w, version)?;
+		// Payload runs to the datagram boundary: written raw, no length prefix.
+		w.slice(&self.payload);
+		Ok(())
+	}
+}
+
+impl Datagram {
+	/// Exactly three varints on both layouts.
+	pub(super) fn encode_header(
+		&self,
+		w: &mut Encoder<'_, impl bytes::BufMut>,
+		version: Version,
+	) -> Result<(), EncodeError> {
 		if !version.has_datagrams() {
 			return Err(EncodeError::Version);
 		}
@@ -54,14 +68,9 @@ impl Encode<Version> for Datagram {
 			w.varint(self.sequence.ok_or(EncodeError::Version)?)?;
 		}
 		w.varint(self.timestamp)?;
-
-		// Payload runs to the datagram boundary: written raw, no length prefix.
-		w.slice(&self.payload);
 		Ok(())
 	}
-}
 
-impl Datagram {
 	/// The largest encoded datagram body a lite hop carries.
 	pub(super) const MAX_SIZE: usize = 1200;
 

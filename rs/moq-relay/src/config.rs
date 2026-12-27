@@ -208,6 +208,9 @@ impl std::fmt::Debug for Origins {
 struct Cli {
 	#[usage(flatten)]
 	config: Config,
+	/// Use alone to GET an HTTP(S) URL (default path /health). Exit 0 on 2xx, 1 otherwise.
+	#[usage(long = "healthcheck", value_name = "URL")]
+	healthcheck: Option<String>,
 }
 
 /// The released dial-target flags a relay never read, kept hidden to name their replacement.
@@ -361,6 +364,8 @@ impl Config {
 				return Ok(Err(moq_tokio::cli::answer(&spec, Cli::command(), &argv, err)));
 			}
 		};
+		// The binary handles a standalone probe before loading relay settings.
+		anyhow::ensure!(cli.healthcheck.is_none(), "--healthcheck must be used alone");
 		let mut config = cli.config;
 		config.merge(&cli_layer)?;
 		Ok(Ok(config))

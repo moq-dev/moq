@@ -151,7 +151,7 @@ fn a_dial_says_all_a_grant_may() {
 		auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant))
 	};
 	let lease_full = lease(full(4096)).unwrap();
-	let said = said(&lease_full.metadata(), &Path::empty()).unwrap();
+	let said = said(lease_full.metadata().dialed("").unwrap()).unwrap();
 	assert!(
 		said.iter()
 			.eq(full(4096).iter().map(|(key, value)| (key.as_str(), value.as_str())))

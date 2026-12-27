@@ -135,7 +135,6 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 				}
 				if strict {
 					lint(r#"python3 sh/rs/c_char.py "$@""#);
-					lint(r#"RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@""#);
 				}
 				lint("cargo shear --deny-warnings");
 				lint("bash sh/rs/sort.sh --check");

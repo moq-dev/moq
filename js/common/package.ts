@@ -10,11 +10,14 @@ import { formatMessage } from "publint/utils";
 import { bundleDeclarations, workspaceDir } from "./bundled.ts";
 import { checkPackageConstructors } from "./constructors.ts";
 import { specifiers } from "./deps.ts";
+import { validatePackageMetadata } from "./package-metadata.ts";
 
 checkPackageConstructors(process.cwd());
 
 console.log("✍️  Rewriting package.json...");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+
+if (!pkg.private) validatePackageMetadata(".");
 
 function rewritePath(p: string, ext: string): string {
 	return p.replace(/^\.\/src/, ".").replace(/\.ts(x)?$/, `.${ext}`);
@@ -131,6 +134,15 @@ if (existsSync("src/version.ts")) {
 // named like `<UPSTREAM>-LICENSE` and `<UPSTREAM>-PATENTS`.
 console.log("📄 Copying README.md...");
 copyFileSync("README.md", join("dist", "README.md"));
+const dualLicense = (license: unknown) =>
+	typeof license === "string" &&
+	/(?:^|[^A-Za-z0-9])MIT(?:[^A-Za-z0-9]|$)/.test(license) &&
+	/(?:^|[^A-Za-z0-9])Apache-2\.0(?:[^A-Za-z0-9]|$)/.test(license);
+if (!pkg.private && dualLicense(pkg.license)) {
+	for (const notice of ["LICENSE-APACHE", "LICENSE-MIT"]) {
+		copyFileSync(resolve("../..", notice), join("dist", notice));
+	}
+}
 for (const notice of readdirSync(".").filter((name) => /^[A-Z0-9]+-(LICENSE|PATENTS)$/.test(name))) {
 	console.log(`📄 Copying ${notice}...`);
 	copyFileSync(notice, join("dist", notice));

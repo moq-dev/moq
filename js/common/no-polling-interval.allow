@@ -1,0 +1,8 @@
+# Reviewed periodic work. Remove each file with its last interval.
+# Broadcast stats reports and publisher UI repaints.
+js/publish/src/broadcast.ts
+js/publish/src/ui/components/stats-tab.ts
+# Feedback reports, viewer UI repaints, and video refreshes.
+js/watch/src/echo.ts
+js/watch/src/ui/stats.ts
+js/watch/src/video/refresh.ts

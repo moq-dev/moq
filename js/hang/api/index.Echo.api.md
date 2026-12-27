@@ -8,12 +8,15 @@ import { Duration } from "@moq/clock";
 import { Path } from "@moq/net";
 import { U53 } from "@moq/hang/catalog";
 import { Wall } from "@moq/clock";
+import { ZodMiniCatch } from "zod/mini";
 import { ZodMiniCustom } from "zod/mini";
+import { ZodMiniEnum } from "zod/mini";
 import { ZodMiniNullable } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
 import { ZodMiniObject } from "zod/mini";
 import { ZodMiniOptional } from "zod/mini";
 import { ZodMiniPipe } from "zod/mini";
+import { ZodMiniString } from "zod/mini";
 import { ZodMiniTransform } from "zod/mini";
 import { ZodMiniType } from "zod/mini";
 import { infer } from "zod/mini";
@@ -67,11 +70,21 @@ export namespace Echo {
 		}>, Record<string, unknown>>>>;
 		transport: ZodMiniOptional<ZodMiniObject<{
 			age: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
+			creditStalled: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
+			creditStalls: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			lostBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			lostPackets: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			rate: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 			rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 			sentBytes: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
+			transport: ZodMiniOptional<ZodMiniPipe<ZodMiniOptional<ZodMiniNullable<ZodMiniString<string>>>, ZodMiniCatch<ZodMiniOptional<ZodMiniEnum<{
+				quic: "quic";
+				tcp: "tcp";
+				tls: "tls";
+				unix: "unix";
+				websocket: "websocket";
+				webtransport: "webtransport";
+			}>>>>>;
 			uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 		}, $strip>>;
 	}, $loose>;

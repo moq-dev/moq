@@ -6,11 +6,11 @@
  * @module
  */
 
-import { type Report, Support } from "@moq/ui";
+import { type Report, Support } from "@moq/browser/ui";
 import { isSupported } from "./index.ts";
 import { summarize } from "./summarize.ts";
 
-export { type Report, type Show, type Status, Support } from "@moq/ui";
+export { type Report, type Show, type Status, Support } from "@moq/browser/ui";
 
 /** The `<moq-publish-support>` element: a banner reporting what this browser can publish. */
 export default class MoqPublishSupport extends Support {
@@ -35,7 +35,9 @@ export default class MoqPublishSupport extends Support {
 	}
 }
 
-customElements.define("moq-publish-support", MoqPublishSupport);
+if (typeof customElements !== "undefined" && !customElements.get("moq-publish-support")) {
+	customElements.define("moq-publish-support", MoqPublishSupport);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

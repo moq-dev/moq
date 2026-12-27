@@ -12,6 +12,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -21,12 +23,8 @@ use moq_mux::catalog::hang::Catalog;
 use serde::Serialize;
 
 use super::{Feedback, Start};
+use crate::moq::{unix_micros, zero_micros};
 use crate::{wav, y4m};
-
-/// Microseconds since the Unix epoch.
-fn unix_micros(wall: Wall) -> u64 {
-	wall.saturating_duration_since(Wall::UNIX_EPOCH).as_micros() as u64
-}
 
 /// When `at` happened on the wall clock, read against now.
 fn wall_at(at: Instant) -> Wall {
@@ -222,6 +220,8 @@ struct AudioFile {
 	/// When position 0 sounded.
 	start: Stamp,
 	channels: u16,
+	#[cfg(test)]
+	trace: Option<AudioTrace>,
 }
 
 pub(super) async fn run(
@@ -236,11 +236,21 @@ pub(super) async fn run(
 		metrics: start.args.metrics.clone(),
 		format: start.args.format(),
 		start: Instant::now(),
+		#[cfg(test)]
+		audio_trace: None,
+		#[cfg(test)]
+		hold: None,
 	};
 	let config = start.config(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(outputs.format));
 	let select = config.select.clone();
 	let player = start.player(config)?;
-	record(player, select, outputs, monitor, feedback, network).await
+	// Caught only once playback polls this: until then nothing would act on a signal, so it
+	// keeps its default action.
+	let stop = async {
+		moq_relay::shutdown::Signals::new()?.recv().await;
+		Ok(())
+	};
+	record(player, select, outputs, monitor, feedback, network, stop).await
 }
 
 /// The files to write, each `None` unless asked for.
@@ -252,10 +262,19 @@ struct Outputs {
 	format: moq_watch::audio::Format,
 	/// When playback started, before the player did.
 	start: Instant,
+	/// Optional test diagnostics for every block handed to the WAV writer.
+	#[cfg(test)]
+	audio_trace: Option<AudioTrace>,
+	/// Holds the writer thread back until its sender drops, as a slow disk would.
+	#[cfg(test)]
+	hold: Option<std::sync::mpsc::Receiver<()>>,
 }
 
-/// Write what `player` plays of what `select` keeps to `outputs` until it ends, failing once
-/// they are finished if it was cut short.
+/// Write what `player` plays of what `select` keeps to `outputs` until it ends or `stop`
+/// resolves, failing once they are finished if it was cut short or `stop` failed.
+///
+/// `stop` is the caller's because a signal reaches every listener in the process, and tests
+/// share one.
 async fn record(
 	player: moq_watch::Player,
 	select: moq_mux::select::Broadcast,
@@ -263,6 +282,7 @@ async fn record(
 	monitor: Option<moq_tokio::connection::Monitor>,
 	feedback: &mut Feedback,
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
+	stop: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let Outputs {
 		video,
@@ -270,6 +290,10 @@ async fn record(
 		metrics,
 		format,
 		start,
+		#[cfg(test)]
+		audio_trace,
+		#[cfg(test)]
+		hold,
 	} = outputs;
 	let mut frames = video.is_some().then(|| player.frames());
 	let (mut pcm, audio) = match (&audio, player.pcm()) {
@@ -283,6 +307,8 @@ async fn record(
 					at: micros(pcm.start().saturating_duration_since(start)),
 				},
 				channels,
+				#[cfg(test)]
+				trace: audio_trace,
 			};
 			(Some(pcm), Some(file))
 		}
@@ -295,7 +321,13 @@ async fn record(
 		metrics: metrics.as_deref().map(create).transpose()?,
 	};
 	let (writes, queued) = tokio::sync::mpsc::channel(QUEUE);
-	let writing = tokio::task::spawn_blocking(move || writers.run(queued));
+	let writing = tokio::task::spawn_blocking(move || {
+		#[cfg(test)]
+		if let Some(hold) = hold {
+			let _ = hold.recv();
+		}
+		writers.run(queued)
+	});
 
 	let mut manifest = Manifest {
 		moq: env!("CARGO_PKG_VERSION"),
@@ -316,7 +348,7 @@ async fn record(
 		header: None,
 		start,
 	};
-	let result = presenting.run(&mut manifest, feedback, &mut network).await;
+	let result = presenting.run(&mut manifest, feedback, &mut network, stop).await;
 
 	if let Some(monitor) = &monitor
 		&& let moq_tokio::connection::Phase::Connected { transport, version, .. } = monitor.state().phase
@@ -351,6 +383,17 @@ struct Presenting {
 	header: Option<y4m::Header>,
 	/// When playback started.
 	start: Instant,
+}
+
+#[cfg(test)]
+type AudioTrace = Arc<Mutex<Vec<AudioBlock>>>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct AudioBlock {
+	position: u64,
+	frames: u64,
+	skipped: u64,
 }
 
 /// What the publisher last listed, kept once it goes offline with pictures still queued.
@@ -428,15 +471,16 @@ fn canvas(first: moq_video::Size, video: &hang::catalog::Video, playing: Option<
 }
 
 impl Presenting {
-	/// Play until the broadcast finishes, playback fails, or a signal stops it. A broadcast that
+	/// Play until the broadcast finishes, playback fails, or `stop` resolves. A broadcast that
 	/// finished after a track was cut short is a failure too.
 	async fn run(
 		&mut self,
 		manifest: &mut Manifest,
 		feedback: &mut Feedback,
 		network: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+		stop: impl Future<Output = anyhow::Result<()>>,
 	) -> anyhow::Result<()> {
-		let mut signals = moq_relay::shutdown::Signals::new()?;
+		let mut stop = std::pin::pin!(stop);
 		// The identity playing, and whether its catalog finished. Only that ends playback: a
 		// publisher that drops without finishing may come back, as the player waits for it to.
 		let mut identity: Option<moq_watch::Online> = None;
@@ -516,7 +560,7 @@ impl Presenting {
 					}
 					.and_then(|()| ended(player));
 				},
-				() = signals.recv() => break Ok(()),
+				result = &mut stop => break result,
 			}
 		};
 		if let Some(task) = finishing {
@@ -596,10 +640,8 @@ fn describe(manifest: &mut Manifest, player: &moq_watch::Player) {
 	let Some(catalog) = player.catalog() else {
 		return;
 	};
-	if let Some(clock) = catalog.sync.clock
-		&& let Ok(micros) = clock.wall().as_micros()
-	{
-		manifest.clock = Some(unix_micros(moq_net::clock::EPOCH).saturating_add(micros as u64));
+	if let Some(zero) = catalog.sync.clock.as_ref().and_then(zero_micros) {
+		manifest.clock = Some(zero);
 	}
 	if let Some(playing) = stats.video {
 		let config = catalog.video.renditions.get(&playing.rendition);
@@ -667,7 +709,16 @@ impl Writers {
 	fn block(&mut self, block: moq_audio::bus::Block) -> anyhow::Result<()> {
 		let audio = self.audio.as_mut().context("no audio file")?;
 		let skipped = block.position.saturating_sub(audio.next);
-		audio.next = block.position + block.frames() as u64;
+		let frames = block.frames() as u64;
+		#[cfg(test)]
+		if let Some(trace) = &audio.trace {
+			trace.lock().unwrap().push(AudioBlock {
+				position: block.position,
+				frames,
+				skipped,
+			});
+		}
+		audio.next = block.position + frames;
 		audio.writer.silence(skipped)?;
 		audio.writer.write(&block.data)
 	}

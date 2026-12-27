@@ -40,6 +40,10 @@ pub struct CarlaBridgeAcquired {
 	ready: u64,
 }
 
+/// The header's channel orders for `carla_bridge_source_open`.
+const RGBA: u32 = 0;
+const BGRA: u32 = 1;
+
 /// The header's `CARLA_BRIDGE_SLOT_*` values for [`CarlaBridgeAcquired::previous`].
 const SLOT_FRESH: u32 = 0;
 const SLOT_ENCODED: u32 = 1;
@@ -140,8 +144,8 @@ pub unsafe extern "C" fn carla_bridge_source_open(
 			render_node: None,
 		};
 		let format = match channels {
-			0 => Format::Rgba8,
-			1 => Format::Bgra8,
+			RGBA => Format::Rgba8,
+			BGRA => Format::Bgra8,
 			other => bail!("unknown channel order {other}"),
 		};
 

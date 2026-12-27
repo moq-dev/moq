@@ -24,6 +24,10 @@ async fn relay(version: moq_net::Version, javascript: Option<bool>) -> anyhow::R
 		let mut sessions = Vec::new();
 		for _ in 0..2 {
 			let request = server.accept().await.unwrap();
+			assert_eq!(
+				request.link().alpn.as_deref(),
+				Some(format!("qmux-02.{}", version.alpn()).as_str())
+			);
 			sessions.push(
 				request
 					.with_publisher(&relay)
@@ -75,7 +79,7 @@ async fn relay(version: moq_net::Version, javascript: Option<bool>) -> anyhow::R
 		let mut child = tokio::process::Command::new("bun")
 			.arg(script)
 			.arg(url.as_str())
-			.arg(version.alpn())
+			.arg(version.as_str())
 			.arg(if publish { "publish" } else { "subscribe" })
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())

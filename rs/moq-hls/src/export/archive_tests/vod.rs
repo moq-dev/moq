@@ -182,6 +182,10 @@ async fn avc_recording(count: u64) -> (Recording, u64) {
 	let mut recording = Recording::with_config(avc_catalog(), config).await;
 	let mut size = 0;
 	for segment in 0..count {
+		// Flush the tiny audio frames on the same object boundaries as video.
+		if segment > 0 && segment.is_multiple_of(4) {
+			recording.stored().await;
+		}
 		let pts = segment * 2_000_000;
 		for video in ["360p", "1080p"] {
 			size = avc_group(&recording.sources[video].media, pts, 200_000);
@@ -401,6 +405,10 @@ async fn an_unplaceable_group_before_a_lost_end_lists_as_a_gap() {
 	let counting = recording.counting.clone();
 	let video = recording.sources["360p"].media.clone();
 	for segment in 0..20 {
+		if segment == 16 {
+			// Start a separate object at the 32 s boundary we lose below.
+			recording.stored().await;
+		}
 		let start = segment * 2_000;
 		if segment == 15 {
 			// A frame with no payload decodes to no sample.
@@ -1418,6 +1426,10 @@ async fn variants_start_together() {
 			recording.catalog.update(&avc_catalog(), at).unwrap();
 		}
 		for segment in 0..20 {
+			if segment == first && !matches!(delay, Delay::Added) {
+				// Only the leading groups belong to the damaged object.
+				recording.stored().await;
+			}
 			let start = segment * 2_000;
 			group(&recording.sources["1080p"].media, start, 2_000, &idr());
 			if segment >= first || !matches!(delay, Delay::Added) {

@@ -423,7 +423,7 @@ fn moq(relay: &[String], args: &[&str]) -> tokio::process::Command {
 /// uplink as `transport`, and the SRT connection feeding it as `ingest`.
 #[cfg(unix)]
 #[tokio::test]
-async fn import_reports_the_srt_link() {
+async fn import_reports_the_srt_link() -> anyhow::Result<()> {
 	use std::process::Stdio;
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -442,51 +442,66 @@ async fn import_reports_the_srt_link() {
 		format!("--connect-tls-fingerprint={}", fixture.fingerprint),
 	];
 
+	let mut import = moq(&relay, &["import", "--report", "srt", "--listen", "127.0.0.1:0"])
+		.stderr(Stdio::piped())
+		.spawn()?;
+	let mut sink = match moq(&relay, &["export", "report"]).stdout(Stdio::piped()).spawn() {
+		Ok(sink) => sink,
+		Err(err) => {
+			import.kill().await?;
+			return Err(err.into());
+		}
+	};
+	let mut stderr_task = None;
 	let report = async {
-		let mut import = moq(&relay, &["import", "--report", "srt", "--listen", "127.0.0.1:0"])
-			.stderr(Stdio::piped())
-			.spawn()
-			.unwrap();
-		let mut sink = moq(&relay, &["export", "report"])
-			.stdout(Stdio::piped())
-			.spawn()
-			.unwrap();
-
+		let mut lines = BufReader::new(sink.stdout.take().unwrap()).lines();
 		let mut stderr = BufReader::new(import.stderr.take().unwrap()).lines();
 		let addr: SocketAddr = loop {
-			let line = stderr.next_line().await.unwrap().expect("the import exited");
+			let line = stderr.next_line().await?.context("the import exited")?;
 			if line.contains("SRT listening (import)") {
 				// The formatter may color each field's name and `=`.
-				let at = line.find("127.0.0.1:").expect("the bound address");
+				let at = line.find("127.0.0.1:").context("the bound address")?;
 				let end = line[at..].find(' ').map_or(line.len(), |end| at + end);
-				break line[at..end].parse().unwrap();
+				break line[at..end].parse()?;
 			}
 		};
 		// Drained so the import never blocks on a full pipe.
-		tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+		stderr_task = Some(tokio::spawn(async move {
+			while let Ok(Some(_)) = stderr.next_line().await {}
+		}));
 
 		let mut caller = moq_srt::Config::default();
 		caller.latency = Duration::from_millis(100);
-		let client = moq_srt::Client::new(addr, "demo", caller).unwrap();
-		let mut caller = moq_srt::sim::Caller::publish(&client).await.unwrap();
+		let client = moq_srt::Client::new(addr, "demo", caller)?;
+		let mut caller = moq_srt::sim::Caller::publish(&client).await?;
 		for payload in CLIP.chunks(PAYLOAD) {
-			caller.send(bytes::Bytes::copy_from_slice(payload)).await.unwrap();
+			caller.send(bytes::Bytes::copy_from_slice(payload)).await?;
 			kio::clock::sleep(Duration::from_millis(5)).await;
 		}
 
 		// The caller stays connected until both legs were measured.
-		let mut lines = BufReader::new(sink.stdout.take().unwrap()).lines();
 		loop {
-			let line = lines.next_line().await.unwrap().expect("the sink exited");
-			let report: hang::stats::Snapshot = serde_json::from_str(&line).unwrap();
+			let line = lines.next_line().await?.context("the sink exited")?;
+			let report: hang::stats::Snapshot = serde_json::from_str(&line)?;
 			if report.transport.rtt.is_some() && report.ingest.rtt.is_some() {
-				break report;
+				break anyhow::Ok(report);
 			}
 		}
 	};
-	let report = kio::clock::timeout(TIMEOUT, report)
-		.await
-		.expect("no report of both legs");
+	let report = kio::clock::timeout(TIMEOUT, report).await;
+	// Reap both children before surfacing a timeout or report error to nextest.
+	if let Some(stderr_task) = stderr_task {
+		stderr_task.abort();
+		let _ = stderr_task.await;
+	}
+	let stop_import = import.start_kill();
+	let stop_sink = sink.start_kill();
+	let (import_status, sink_status) = tokio::join!(import.wait(), sink.wait());
+	stop_import?;
+	stop_sink?;
+	import_status?;
+	sink_status?;
+	let report = report.expect("no report of both legs")?;
 	let hang::stats::Ingest {
 		lost_packets,
 		retransmitted_packets,
@@ -497,4 +512,5 @@ async fn import_reports_the_srt_link() {
 	assert!(lost_packets.is_some() && retransmitted_packets.is_some() && dropped_packets.is_some());
 	assert!(buffer.is_some());
 	assert!(report.transport.sent_bytes > Some(0), "{:?}", report.transport);
+	Ok(())
 }

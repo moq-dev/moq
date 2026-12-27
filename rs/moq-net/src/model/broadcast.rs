@@ -128,6 +128,8 @@ struct BroadcastData {
 	// history (see `track::TrackWeak::end_history`), which ends with the broadcast as theirs
 	// does. Pruned as each joins.
 	displaced: Vec<track::TrackWeak>,
+	// When the groups of a relayed track first arrived, for the next copy of it.
+	carries: track::Carries,
 
 	// Shared across suffixes and producer clones; cache eviction must not reset IDs.
 	unique: u64,
@@ -289,6 +291,9 @@ impl BroadcastState {
 		if let Some(kept) = incumbent.filter(track::TrackWeak::serves_history) {
 			self.displaced.retain(track::TrackWeak::serves_history);
 			self.displaced.push(kept);
+		}
+		if self.relayed {
+			weak.carry(&mut self.carries);
 		}
 		#[cfg(debug_assertions)]
 		if !self.relayed && self.datagram_source.is_none() && !weak.key().meta {

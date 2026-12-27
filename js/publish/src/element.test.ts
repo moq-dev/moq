@@ -340,6 +340,8 @@ test.each([
 	const el = new MoqPublish();
 	const announced = mock(() => {});
 	el.broadcast.in.announce.subscribe(announced);
+	const errors: (Error | undefined)[] = [];
+	const unsubscribe = el.cameraError.subscribe((error) => errors.push(error));
 	try {
 		// Exercise the real device owners without starting a Web Audio graph in Bun.
 		el.audio.in.capture.peek()?.close();
@@ -364,7 +366,9 @@ test.each([
 		await settle();
 		expect(el.source).toBe("camera");
 		expect(el.cameraError.peek()).toBeUndefined();
+		expect(errors).toEqual([error, undefined]);
 	} finally {
+		unsubscribe();
 		el.close();
 		if (original) Object.defineProperty(navigator, "mediaDevices", original);
 		else Reflect.deleteProperty(navigator, "mediaDevices");

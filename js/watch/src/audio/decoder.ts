@@ -5,7 +5,7 @@ import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
-import { base64ToBytes } from "../base64.ts";
+import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { audioStalled } from "../flow.ts";
 import {
@@ -912,24 +912,9 @@ export class Decoder {
 
 	async #decodeTrack(attempt: Attempt): Promise<void> {
 		const { config, effect, terminal, key, failure } = attempt;
-		let format: Container.Format;
-		let header: Uint8Array | undefined = config.description ? Catalog.Hex.toBytes(config.description) : undefined;
-		if (config.container.kind === "cmaf") {
-			const Cmaf = await import("@moq/hang/cmaf");
-			if (effect.abort.aborted) return;
-			const init = Cmaf.decodeInitSegment(base64ToBytes(config.container.init));
-			header ??= init.description;
-			format = new Cmaf.Format(init);
-		} else {
-			format =
-				config.container.kind === "loc"
-					? new Container.Loc.Format(config)
-					: config.container.kind === "raw"
-						? new Container.Raw.Format(config)
-						: config.container.kind === "cts"
-							? new Container.Cts.Format(config)
-							: new Container.Legacy.Format(config);
-		}
+		const resolved = await resolveContainer(config, "audio", effect.abort);
+		if (!resolved || effect.abort.aborted) return;
+		const { format, description: header } = resolved;
 		const preSkip = config.codec === "opus" && header ? Catalog.Opus.preSkip(header) : 0;
 		// A history read starts a warmup early, and plays from its playhead.
 		terminal.clear(preSkip, warmup(config).asMicros(), attempt.playhead);

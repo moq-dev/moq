@@ -177,6 +177,53 @@ async fn a_live_join_starts_at_the_final_group() {
 	}
 }
 
+/// The relay's only subscription asked past the track's end, so its copy learned the end without
+/// a single group: a viewer joining live still starts at the final group, or ends where the
+/// publisher skipped it, as on a relay holding nothing.
+#[kio::test]
+async fn a_live_join_starts_at_the_final_group_of_an_empty_copy() {
+	for skipped in [false, true] {
+		for max in [Some(0), Some(1000), None].map(|max| max.map(Duration::from_millis)) {
+			let publisher = relay(1);
+			let route = publisher.route("bcast", origin::RouteOptions::hidden()).unwrap();
+			let info = track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+			let track = (route.broadcast())
+				.create_track("video", info.with_max_age(None))
+				.unwrap();
+			route.announce().unwrap();
+			let last = track.append_group(frame(0)).unwrap();
+			match skipped {
+				true => last.skip(),
+				false => drop(last.finish_at(8001).unwrap()),
+			}
+			let _finished = track.finish().unwrap();
+
+			let warm = relay(2);
+			let (upstream, remote) = connect(&publisher, &warm).await;
+			let mut past = remote
+				.track("video")
+				.unwrap()
+				.subscribe(Subscription::default().with_ranges([support::keys(9000..=9500)]))
+				.await
+				.unwrap();
+			let ended = kio::clock::timeout(TIMEOUT, past.recv_group()).await.expect("no end");
+			assert!(ended.unwrap().is_none(), "nothing exists past the end");
+
+			let cold = relay(4);
+			let (reference, cold) = connect(&publisher, &cold).await;
+			let expected = join(&cold, max).await;
+			assert_eq!(expected.0, if skipped { vec![] } else { vec![0] });
+			let edge = relay(3);
+			let (session, downstream) = connect(&warm, &edge).await;
+			for (hop, remote) in [("downstream", &downstream), ("relay", &remote)] {
+				let read = join(remote, max).await;
+				assert_eq!(read.0, expected.0, "{hop}, skipped {skipped}, max {max:?}");
+			}
+			drop((session, reference, upstream));
+		}
+	}
+}
+
 /// The final group's header lands before its first frame: until that frame, nothing says the
 /// groups below it are too old for the join, so none is delivered.
 #[kio::test]

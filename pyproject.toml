@@ -28,7 +28,9 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/moq-dev/moq"
+Documentation = "https://doc.moq.dev/lib/py/"
 Repository = "https://github.com/moq-dev/moq"
+Issues = "https://github.com/moq-dev/moq/issues"
 
 # Maturin builds the rs/moq-ffi crate, runs uniffi-bindgen, and packages
 # the cdylib + generated bindings as a private `moq_ffi._uniffi` subpackage

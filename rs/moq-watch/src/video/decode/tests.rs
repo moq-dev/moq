@@ -136,7 +136,8 @@ async fn a_video_encoder_delay_delays_audio_to_match() {
 		start.checked_add(jitter)
 	);
 
-	let (encoder, delay) = tokio::sync::watch::channel(Some(Duration::from_millis(200)));
+	let encoder = kio::Producer::new(Some(Duration::from_millis(200)));
+	let delay = encoder.consume();
 	let budget = Duration::from_secs(1);
 	let broadcast = broadcast();
 	let (source, reader) = video_track(&broadcast, Kind::Data, behind(budget)).await;
@@ -164,7 +165,7 @@ async fn a_video_encoder_delay_delays_audio_to_match() {
 		"audio plays in sync with the delayed video"
 	);
 
-	encoder.send_replace(Some(Duration::from_millis(300)));
+	*encoder.write().ok().unwrap() = Some(Duration::from_millis(300));
 	producer.write(frame(33, false)).unwrap();
 	settle().await;
 	let clock = media.presentation.consume();
@@ -264,7 +265,7 @@ async fn a_burst_reaches_live_and_flushes_its_tail() {
 		assert_eq!(media.presentation.due(last), Some(last_due), "{label}");
 		let bounded = |_| {
 			assert!(
-				media.video.lock().unwrap().len() <= MAX_FRAMES,
+				media.video.read().pictures.len() <= MAX_FRAMES,
 				"{label}: unbounded queue"
 			)
 		};
@@ -364,8 +365,12 @@ async fn a_burst_plays_through_a_real_decoder() {
 	let media = media(delay);
 	let track = track(frames, delay).await;
 	video(&media, delay).run(track, decoder).await.unwrap();
-	let queued = media.video.lock().unwrap();
-	let queued: Vec<_> = queued.iter().map(|p| p.timestamp().as_millis().unwrap()).collect();
+	let queued = media.video.read();
+	let queued: Vec<_> = queued
+		.pictures
+		.iter()
+		.map(|p| p.timestamp().as_millis().unwrap())
+		.collect();
 	assert_eq!(queued, [0, 33, 66]);
 }
 
@@ -400,7 +405,7 @@ async fn a_gap_discards_old_pictures_and_restarts_the_delay() {
 	tokio::time::advance(delay + Duration::from_millis(1)).await;
 	task.await.unwrap().unwrap();
 	assert_eq!(
-		media.video.lock().unwrap().len(),
+		media.video.read().pictures.len(),
 		1,
 		"old decoder output crossed the discontinuity"
 	);
@@ -494,7 +499,7 @@ async fn a_closed_track_queues_its_tail_without_waiting_for_it() {
 		tokio::task::yield_now().await;
 	}
 	task.await.unwrap().unwrap();
-	assert_eq!(media.video.lock().unwrap().len(), 3, "the pictures were presented");
+	assert_eq!(media.video.read().pictures.len(), 3, "the pictures were presented");
 	let last = media.presentation.due(millis(66)).unwrap();
 	assert!(Instant::now() < last, "the track closed after its tail was due");
 }

@@ -22,7 +22,7 @@ platforms = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-pc-win
 # exact-versions = true
 
 [final-excludes]
-workspace-members = ["kio-macros"]
+workspace-members = ["kio-macros", "workspace-features"]
 # Keep native media dependencies out of unrelated test builds. Final excludes
 # preserve feature unification for their other dependencies.
 third-party = [

@@ -21,12 +21,13 @@ try {
 		watch("live even", "/even/master.m3u8", 1),
 		watch("live long", "/long/master.m3u8", 0),
 		watch("live long", "/long/master.m3u8", 1),
+		watch("live raised", "/raised/master.m3u8", 1),
 		watch("range even", "/even/master.m3u8?start=6", 1),
 		watch("range even alone", await alone("even"), -1),
 		watch("range long", "/long/master.m3u8?start=6", 1),
 		watch("range long alone", await alone("long"), -1),
 	]);
-	for (const { name, failed, errors, jumps, playlists, duration, end } of reports) {
+	for (const { name, failed, errors, jumps, playlists, widths, duration, end } of reports) {
 		assert.equal(failed, undefined, name);
 		assert(Math.abs(end - duration) < 0.1, `${name} plays to the end`);
 		assert.deepEqual(jumps, [], name);
@@ -34,13 +35,19 @@ try {
 			playlists.length > 1 && playlists.at(-1)?.endsWith("ended"),
 			`${name} followed the broadcast to its end`,
 		);
-		// A segment keeps the number it was first listed under. A live player may still switch down
-		// at a slot a long GOP covers, a gap to hls.js.
+		// Only the 3 s GOPs on the seeded 2 s grid can cover a slot and trigger a gap.
 		const allowed = name.includes("long") ? ["fragGap"] : [];
 		assert(
 			errors.every((error) => allowed.some((name) => error.startsWith(name))),
 			`${name}: ${errors}`,
 		);
+		if (name === "live raised") {
+			assert.deepEqual(
+				widths.map(([, width]) => width),
+				[640],
+				`${name} stays on the high rendition`,
+			);
+		}
 	}
 } finally {
 	await browser.close();

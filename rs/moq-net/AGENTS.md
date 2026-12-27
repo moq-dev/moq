@@ -15,7 +15,6 @@ The wire layer: generic over transport and media-agnostic. Protocol state-machin
 
 # Testing
 
-- Never use tokio or wall clock: plain `#[test]` with explicit instants, or `#[kio::test]` for async.
 - Parameterize public API behavior tests across supported transport versions (including through intermediate relays and mixed-version hops) rather than duplicating per-version API tests; keep per-draft tests only for wire-specific behavior that differs across drafts (such as draft-18 joining `FETCH` or draft-23 `EndOfGroup`).
 - `just rs fuzz <target>` needs nightly; commit crash inputs to `fuzz/regressions/<target>/` (replayed in `just check`).
 - Mark Miri-incompatible tests `#[cfg_attr(miri, ignore = "<why>")]`; shrink heavy workloads under `cfg(miri)`.

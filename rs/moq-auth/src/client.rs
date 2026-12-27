@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_net::loopback;
+use moq_net::{loopback, redact_url as redact};
 use url::Url;
 
 use crate::lease::{self, Due, DueTimers, Reason};
@@ -174,6 +174,9 @@ struct Connection {
 
 #[derive(Default)]
 struct Lifecycle {
+	/// Whether the session publishes, on the connection's own. Every credential's `end` reports
+	/// it, however long ago its lease ended.
+	publishing: Option<bool>,
 	ended: Option<Ended>,
 	pending: usize,
 	/// The owner's driver stopped, so its `end` was posted or never will be.
@@ -252,6 +255,7 @@ impl Context {
 		}
 		let mut request = self.connection.request.clone();
 		request.token = Some(token);
+		request.publishing = self.publishing();
 		let context = Self {
 			connection: self.connection.clone(),
 			owner: false,
@@ -291,6 +295,16 @@ impl Context {
 				.ended
 				.get_or_insert_with(|| Ended::new(reason, bytes, detail));
 		}
+	}
+
+	/// Tell the connection whether its session publishes.
+	pub(crate) fn set_publishing(&self, publishing: bool) {
+		self.connection.lifecycle.lock().publishing = Some(publishing);
+	}
+
+	/// Whether the connection's session publishes, absent until it first does.
+	fn publishing(&self) -> Option<bool> {
+		self.connection.lifecycle.read().publishing
 	}
 
 	/// Ready once this credential's end was reported, or its driver stopped.
@@ -513,7 +527,7 @@ async fn admit<S: Server>(server: Arc<S>, mut request: Request, context: Context
 	if context.connection.lifecycle.read().ended.is_some() {
 		return Err(Error::Refused(Default::default()));
 	}
-	let (producer, mut consumer) = lease::Producer::new(grant);
+	let (producer, mut consumer) = lease::Producer::admitted(grant, request.publishing);
 	consumer.set_context(context.clone());
 
 	let driver = Driver {
@@ -565,16 +579,6 @@ async fn bounded<T>(request: impl Future<Output = crate::Result<T>>) -> crate::R
 	})
 }
 
-/// `url` without its userinfo, query, or fragment, any of which may carry a credential.
-fn redact(url: &Url) -> String {
-	let mut url = url.clone();
-	let _ = url.set_username("");
-	let _ = url.set_password(None);
-	url.set_query(None);
-	url.set_fragment(None);
-	url.to_string()
-}
-
 /// The task behind a lease: re-checks on cadence and reports the end.
 struct Driver<S> {
 	/// Dropped after the end report returns, or with the task.
@@ -595,6 +599,9 @@ impl<S: Server> Driver<S> {
 
 		let mut request = self.request.clone();
 		request.detail = ended.detail;
+		// As the session stands now rather than when this ended: a re-check landed since may
+		// have told the server otherwise, with no later one to correct it.
+		request.publishing = self.context.publishing();
 		request.event = Event::End {
 			auth: self.context.auth(),
 			reason: ended.reason,
@@ -619,6 +626,11 @@ impl<S: Server> Driver<S> {
 		let mut timers = DueTimers::default();
 
 		let ended = loop {
+			// A session that starts or stops publishing is asked about only once the last answer
+			// is applied, so one flapping has one request in flight, and the verdict that stands
+			// is on what it did last. A failed re-check's retry carries the change instead, so
+			// flapping never outruns the backoff.
+			let idle = inflight.is_none() && !producer.failing();
 			let reply = async {
 				match inflight.as_mut() {
 					Some(request) => request.await,
@@ -633,7 +645,10 @@ impl<S: Server> Driver<S> {
 				due = kio::wait(|waiter| producer.poll_due(waiter, &mut timers)) => match due {
 					Due::Expired => break producer.finish(Reason::Expired, Bytes::default()),
 					Due::Revalidate if inflight.is_some() => pending = true,
-					Due::Revalidate => inflight = Some(self.post_revalidate()),
+					Due::Revalidate => inflight = Some(self.post_revalidate(&producer)),
+				},
+				() = kio::wait(|waiter| producer.poll_unheard(waiter)), if idle => {
+					inflight = Some(self.post_revalidate(&producer));
 				},
 				result = reply => {
 					inflight = None;
@@ -651,7 +666,7 @@ impl<S: Server> Driver<S> {
 					if pending {
 						pending = false;
 						producer.immediate();
-						inflight = Some(self.post_revalidate());
+						inflight = Some(self.post_revalidate(&producer));
 					}
 				},
 			}
@@ -672,9 +687,13 @@ impl<S: Server> Driver<S> {
 		}
 	}
 
-	fn post_revalidate(&self) -> Pin<Box<dyn Future<Output = crate::Result<Grant>> + Send>> {
+	fn post_revalidate(
+		&self,
+		producer: &lease::Producer,
+	) -> Pin<Box<dyn Future<Output = crate::Result<Grant>> + Send>> {
 		let server = self.server.clone();
 		let mut request = self.request.clone();
+		request.publishing = producer.hear();
 		request.event = Event::Revalidate {
 			auth: self.context.auth(),
 		};

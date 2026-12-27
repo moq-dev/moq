@@ -32,7 +32,9 @@ fn leased(grant: Grant) -> (lease::Producer, super::super::Lease) {
 
 /// A registry, and the stats of one session in it.
 fn recorded() -> (moq_net::stats::Registry, moq_net::stats::Session) {
-	let registry = moq_net::stats::Registry::new(Default::default());
+	let mut config = moq_net::stats::Config::new();
+	config.max_tiers = 0;
+	let registry = moq_net::stats::Registry::new(config);
 	let stats = registry
 		.tier(moq_net::stats::Tier::default())
 		.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("room")));
@@ -287,14 +289,38 @@ async fn a_recheck_the_session_cannot_apply_ends_it() {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_connection_retag_over_the_limit_ends_even_a_session_with_other_credentials() {
+	let (registry, stats) = recorded();
+	let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+	let (lease, mut admissions) = paced(consumer, None).await;
+	let (client, supervising) = sessions(lease.with_stats(stats)).await;
+	let _held = attach(
+		&client,
+		&mut admissions,
+		"extra",
+		lease::Consumer::fixed(grant("b", 3000)),
+	)
+	.await
+	.unwrap();
+	let mut changed = grant("a", 3000);
+	changed.tier = Some("new".into());
+	producer.update(changed);
+	assert_eq!(supervising.await.unwrap(), super::super::TIER_LIMIT.into());
+	let rows = registry.snapshot().sessions();
+	assert_eq!(rows.len(), 1);
+	assert_eq!(rows[0].0, moq_net::stats::Tier::default());
+}
+
 /// Setup checks the grant it reads, which can postdate admission's checks, and holds it to the
 /// root, mounts, and link admission bound the session to.
 #[tokio::test(start_paused = true)]
 async fn a_grant_changed_before_protocol_setup_is_refused() {
 	let clock = manual();
 	type Change = fn(&mut moq_auth::Grant);
-	let changes: [Change; 5] = [
+	let changes: [Change; 6] = [
 		|grant| grant.label = Some("project/*".into()),
+		|grant| grant.tier = Some("new".into()),
 		|grant| grant.root = Some("elsewhere".into()),
 		|grant| {
 			grant.mounts.insert("m".into(), "other".into());

@@ -1,10 +1,9 @@
-use anyhow::Context;
+use axum::Router;
 use axum::extract::Request;
-use axum::handler::HandlerWithoutStateExt;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderValue, Method, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
-use axum::{Router, routing::get};
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// Browser CORS policy for HTTP gateway listeners.
@@ -80,50 +79,33 @@ pub async fn serve(
 	Ok(server.serve(app).await?)
 }
 
-/// Serve the `/certificate.sha256` self-signed fingerprint over HTTP, so an
-/// `http://` client can pin a `--listen` server's generated cert. `timeout` is the
-/// `--listen-timeout` its other connections get.
-pub async fn run_web(
-	bind: moq_tokio::listen::Bind,
+/// Bind the TCP side of an explicit `--listen` before reporting readiness. A browser
+/// pins a generated QUIC identity over HTTP, while file-backed identities serve HTTPS.
+/// The returned future serves it, each WebSocket session through the same admission as QUIC.
+pub(super) fn bind(
+	addr: std::net::SocketAddr,
 	certificates: moq_tokio::tls::Certificates,
-	timeout: Option<std::time::Duration>,
-) -> anyhow::Result<()> {
-	let listen = tokio::net::lookup_host(bind.to_string())
-		.await
-		.with_context(|| format!("invalid listen address {bind}"))?
-		.next()
-		.with_context(|| format!("invalid listen address {bind}"))?;
-
-	async fn handle_404() -> impl IntoResponse {
-		(StatusCode::NOT_FOUND, "Not found")
+	moq: &super::MoqSide,
+	serving: super::Serving,
+) -> anyhow::Result<Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>> {
+	let mut config = moq_relay::web::Config::default();
+	let tls = &moq.server.tls;
+	if tls.cert.is_empty() {
+		config.http.listen = Some(addr);
+	} else {
+		config.https.listen = Some(addr);
+		config.https.cert.clone_from(&tls.cert);
+		config.https.key.clone_from(&tls.key);
+		config.https.root.clone_from(&tls.root);
 	}
-
-	let fingerprint_handler = move || async move {
-		// The first certificate in configuration order, deliberately: this exists
-		// to pin one generated self-signed certificate. See the relay's copy.
-		match certificates.fingerprints().into_iter().next() {
-			Some(fingerprint) => fingerprint.into_response(),
-			None => (StatusCode::NOT_FOUND, "no certificate\n").into_response(),
-		}
-	};
-
-	let cors = Cors {
-		origin: vec![HeaderValue::from_static("*")],
-	};
-	let app = Router::new().route("/certificate.sha256", get(fingerprint_handler));
-	let app = cors
-		.layer(app, &[Method::GET])?
-		.fallback_service(handle_404.into_service());
-
-	// Dual-stack so the cert endpoint answers over IPv4 too, even on Windows
-	// where `[::]` is IPv6-only by default.
-	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind web listener at {listen}"))?;
-	let addr = listener.local_addr().context("failed to resolve web bind address")?;
-	tracing::info!(%addr, kind = "http", "listening");
-	Ok(moq_relay::listener::Server::tcp(listener)
-		.with_timeout(timeout)
-		.serve(app)
-		.await?)
+	let web = moq_relay::web::Builder::new(serving.auth.clone(), serving.cluster.clone(), certificates, config)
+		.with_listen(&moq.server)?
+		.with_quic(&moq.quic)
+		.with_shutdown(serving.shutdown.clone())
+		.build()
+		.bind()?;
+	let routes = web.session_routes(move |request| serving.clone().serve(request));
+	Ok(Box::pin(web.serve(routes)))
 }
 
 #[cfg(test)]

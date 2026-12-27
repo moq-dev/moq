@@ -19,7 +19,7 @@ use moq_mux::catalog::hang::Catalog;
 
 use super::driver::{Owner, Spawner};
 use super::master;
-use super::rendition::{Kind, Rendition};
+use super::rendition::{Kind, Rendition, since};
 
 /// The `(kind, name)` identity of a rendition. Video and audio are separate axes, so a video
 /// and an audio rendition may share a name without colliding.
@@ -135,7 +135,7 @@ impl Feed {
 
 /// The producing side of a broadcast's rendition set.
 ///
-/// [`sync`](Self::sync) reconciles it against a catalog snapshot; [`close`](Self::close) marks
+/// [`sync`](Self::sync_at) reconciles it against a catalog snapshot; [`close`](Self::close) marks
 /// the source ended (so consumers stop). Cloneable: the catalog watcher and the owning
 /// `Broadcaster` each hold one, and the channel stays open until both drop or one calls
 /// `close`.
@@ -260,6 +260,7 @@ pub(crate) struct Fanout {
 	pub(super) window: Duration,
 	/// The catalog encoding the broadcast is read by, once its watcher starts.
 	pub(super) format: std::sync::OnceLock<moq_mux::catalog::CatalogFormat>,
+	pub(super) since: since::Since,
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
 	spawner: Spawner,
@@ -286,6 +287,7 @@ impl Producer {
 				named,
 				window,
 				format: std::sync::OnceLock::new(),
+				since: since::Since::default(),
 				feed: kio::Producer::new(Feed {
 					watching,
 					targets: Vec::new(),
@@ -463,10 +465,7 @@ impl Producer {
 	}
 
 	/// Whether the current catalog contains no servable renditions (serve path).
-	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
-	)]
+	#[cfg(any(test, feature = "server"))]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
 	}
@@ -543,7 +542,7 @@ impl Producer {
 	/// run replaced this one, which may go on publishing. A cursor drains the listed segments and
 	/// then ends as after a clean finish; one already failed keeps its failure.
 	///
-	/// Closes the set first: that waits out a [`sync`](Self::sync) in flight, so no rendition
+	/// Closes the set first: that waits out a [`sync`](Self::sync_at) in flight, so no rendition
 	/// joins after its siblings were cut.
 	pub fn cut(&self) {
 		if let Ok(mut state) = self.state.write() {
@@ -775,8 +774,8 @@ impl Producer {
 	/// that could be listed: a denied, failed or unannounced one is not waited on. A build that has
 	/// nothing to read from yet starts on the wake that indexes its media.
 	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
+		not(any(test, feature = "server")),
+		expect(dead_code, reason = "only the server and export tests wait for video init")
 	)]
 	#[cfg_attr(test, kio::wrapper)]
 	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -917,6 +916,11 @@ impl Producer {
 		}
 	}
 
+	#[cfg(test)]
+	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) -> bool {
+		self.sync_at(source, catalog, None)
+	}
+
 	/// Reconcile the rendition set with a complete catalog snapshot. Removed or reconfigured
 	/// renditions are closed (so cursors over them end) before replacements become visible.
 	///
@@ -943,7 +947,7 @@ impl Producer {
 	/// all, so it is dropped with a warning rather than served. So is a rendition named `""`, `.`, or
 	/// `..`, which no URL path segment can address, so the master playlist, the DASH manifest, and
 	/// the router agree on what is served.
-	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) -> bool {
+	pub(super) fn sync_at(&self, source: &moq_mux::Source, catalog: &Catalog, at: Option<u128>) -> bool {
 		let clock = catalog.sync.clock;
 		let interval = catalog.sync.interval;
 
@@ -1076,6 +1080,7 @@ impl Producer {
 		} else if !removed.is_empty() {
 			current.emptied = Some((removed, audio));
 		}
+		self.fanout.since.sync(&current.renditions, at);
 		numbered
 	}
 }

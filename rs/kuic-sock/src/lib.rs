@@ -22,6 +22,7 @@ pub mod demux;
 mod dial;
 #[cfg(target_os = "linux")]
 pub mod fd;
+pub mod remote;
 pub mod shard;
 pub mod udp;
 

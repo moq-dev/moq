@@ -681,6 +681,16 @@ impl Connection {
 		Ok(())
 	}
 
+	/// Allow path MTU probes on this connection only when the socket prevents IP fragmentation.
+	///
+	/// Pass the same value as [`Endpoint::set_allow_mtud`](crate::endpoint::Endpoint::set_allow_mtud).
+	/// Passing `false` stops new probes on every path. The driver must also discard any
+	/// buffered probes before sending on a socket that may fragment. Passing `true`
+	/// resumes discovery only if the transport configuration enables it.
+	pub fn set_allow_mtud(&mut self, allow_mtud: bool) {
+		route!(&mut self.inner, c => c.allow_mtud = allow_mtud)
+	}
+
 	/// Handle a change in the local address, i.e. an active migration
 	pub fn local_address_changed(&mut self) {
 		route!(&mut self.inner, c => c.local_address_changed())

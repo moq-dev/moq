@@ -82,6 +82,17 @@ export class DuplicateTrackAlias extends Error {
 export class TrackAliases<T> {
 	#active = new Map<bigint, { value: T; track: TrackIdentity }>();
 	#pending = new Map<bigint, Set<Waiter<T>>>();
+	#closed?: Error;
+
+	/** No new aliases can arrive. Keep existing bindings for buffered groups. */
+	close(err: Error): void {
+		if (this.#closed) return;
+		this.#closed = err;
+		for (const waiters of this.#pending.values()) {
+			for (const waiter of waiters) waiter.reject(err);
+		}
+		this.#pending.clear();
+	}
 
 	/**
 	 * Aliases whose subscription we cancelled, with the track each served, in retirement order
@@ -98,6 +109,7 @@ export class TrackAliases<T> {
 	async get(alias: bigint): Promise<T> {
 		const bound = this.#active.get(alias);
 		if (bound !== undefined) return bound.value;
+		if (this.#closed) throw this.#closed;
 		if (this.#retired.has(alias)) throw new RetiredTrackAlias(alias);
 
 		const { promise, resolve, reject } = Promise.withResolvers<T>();

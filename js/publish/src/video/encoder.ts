@@ -15,6 +15,7 @@ import {
 	Signal,
 } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
+import { asError } from "../error.ts";
 import { Slot } from "../publication.ts";
 import type { Rendition } from "../rendition.ts";
 import { hardwareReliable, pixelAlignment } from "../support/video.ts";
@@ -1188,10 +1189,6 @@ export class Encoder {
 	close() {
 		this.#signals.close();
 	}
-}
-
-function asError(cause: unknown): Error {
-	return cause instanceof Error ? cause : new Error(String(cause));
 }
 
 // The source's nominal frame rate: what the capture device settled on, or what a frame stream

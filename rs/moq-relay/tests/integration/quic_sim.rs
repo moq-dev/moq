@@ -651,3 +651,53 @@ async fn bulk(tracks: usize, chunk: usize, read: usize, window: Option<u64>) {
 		);
 	}
 }
+
+/// A zero-age live subscription can retire an earlier group as soon as its successor starts.
+/// That reset must not cut off a second reader that joined at the successor.
+#[test]
+fn late_viewer_drains_after_publisher_close() {
+	memory::run(|| async {
+		use moq_net::{Timescale, Timestamp, track};
+
+		let network = Network::new(0);
+		let auth = memory::public(&[""], &[], &[]);
+		let cluster = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
+		let relay = serve(&network, SocketAddr::new(ip(1), PORT), &cluster, &auth).await;
+		let origin = moq_tokio::origin::spawn();
+		let publisher = client(&network, PUBLISHER, &relay)
+			.with_publisher(&origin)
+			.connect(url(&relay));
+		let route = origin.route("live", Default::default()).unwrap();
+		let info = track::Info::default().with_timescale(Timescale::MILLI);
+		let track = route.broadcast().create_track("video", info).unwrap();
+		let broadcast = available(&cluster.origin).await;
+		let mut early = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+		let frame = |ms: u8| Frame::new(Timestamp::from_millis(ms.into()).unwrap(), vec![ms]);
+		let first = track.append_group(frame(0)).unwrap();
+		let mut head = early.recv_group().await.unwrap().unwrap();
+		assert!(head.read_frame().await.unwrap().is_some());
+
+		first.finish_at(100).unwrap();
+		let mut last = track.append_group(frame(100)).unwrap();
+		let mut next = early.recv_group().await.unwrap().unwrap();
+		assert!(next.read_frame().await.unwrap().is_some());
+		assert!(head.read_frame().await.is_err());
+
+		let mut late = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+		let mut group = late.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.start, 100);
+		last.write_frame(frame(150)).unwrap();
+		last.finish_at(200).unwrap();
+		drop(track.finish().unwrap());
+		publisher.close().await.unwrap();
+		broadcast.closed().await;
+
+		for ms in [100, 150] {
+			assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], &[ms]);
+		}
+		assert!(group.read_frame().await.unwrap().is_none());
+		assert_eq!(group.end(), Some(200));
+		assert_eq!(late.finished().await.unwrap().group, 101);
+		assert!(late.recv_group().await.unwrap().is_none());
+	});
+}

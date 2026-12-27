@@ -12,12 +12,12 @@ fn landing_hint_keeps_both_indices_armed() {
 	assert!(!wakes.landing_waiters.load(Ordering::Relaxed));
 	wakes.watch_landing(0, &waiter);
 	wakes.watch_held(10, &waiter);
-	wakes.landed(None, 1, 0);
+	wakes.landed(None, 1);
 	assert!(
 		wakes.landing_waiters.load(Ordering::Relaxed),
 		"the held group still waits"
 	);
-	wakes.landed(Some(1), 10, 1);
+	wakes.landed(Some(1), 10);
 	assert!(!wakes.landing_waiters.load(Ordering::Relaxed));
 	wakes.watch_held(11, &waiter);
 	assert!(wakes.land(13));
@@ -40,12 +40,12 @@ fn held_groups_do_not_accumulate_across_route_switches() {
 		drop(reader.take());
 		let waiter = parked();
 		wakes.watch_held(key, &waiter);
+		wakes.watch_landing(key, &waiter);
 		reader = Some(waiter);
 	}
-	assert!(
-		wakes.parked.lock().held.lists.len() <= HELD_SWEEP_MIN,
-		"the readers that left are swept"
-	);
+	let parked = wakes.parked.lock();
+	assert!(parked.held.lists.len() <= HELD_SWEEP_MIN);
+	assert!(parked.landings.lists.len() <= HELD_SWEEP_MIN);
 }
 
 /// Writes that cross one deadline at a time between bursts of departed reads must not

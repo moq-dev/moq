@@ -21,7 +21,7 @@ Also handles TLS, certificate generation, logging setup, and reconnection logic,
 
 ## Examples
 
-- [Publishing a chat track](examples/chat.rs)
+- [Publishing a chat track](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/examples/chat.rs)
 
 See the [API documentation](https://docs.rs/moq-tokio/) for details.
 
@@ -39,8 +39,8 @@ destinations support `https`, `wss`, `moqt`, and `moql`. Reconnects retain the f
 addresses, and accepted peer redirects terminate with `Error::PinnedRedirect`,
 including in one-shot mode. With mixed `Addrs`, the target that establishes the
 session determines its redirect policy; unused pinned fallbacks do not restrict it.
-To refresh DNS, resolve and apply your address policy again before creating a new
-connection. Address filtering belongs to the caller.
+To refresh DNS on a live connection, resolve the peer and call `Connection::set_addrs` with a
+rebuilt `Addrs`. Address filtering belongs to the caller.
 
 Call `Client::rebind(address)` when the device changes networks: live QUIC sessions move to a
 socket on the new address without a redial, and later dials leave from it. Watching the network

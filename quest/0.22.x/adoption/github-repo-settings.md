@@ -15,7 +15,3 @@ Public API: none. Wire: none.
 ## Waiting
 
 - Maintainer (action): upload `doc/public/og.png` under GitHub repository Settings -> Social preview (no GitHub API exists for social preview images) and ensure the 15 additional topics above are set on `moq-dev/moq`. Verify with `gh repo view moq-dev/moq --json usesCustomOpenGraphImage,repositoryTopics` showing `usesCustomOpenGraphImage: true` and 20 topics.
-
-## Related
-
-- [registry-and-github-metadata](/quest/0.22.x/adoption/registry-and-github-metadata.md) - repo-committed registry metadata, issue templates, and release `Latest` hygiene

@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix))]
 #[global_allocator]
 static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
 
@@ -538,9 +538,9 @@ async fn main() -> Result<()> {
 	config.log.init()?;
 	config.check_deprecated()?;
 
-	#[cfg(feature = "jemalloc")]
+	#[cfg(all(feature = "jemalloc", unix))]
 	let jemalloc = moq_tokio::jemalloc::run();
-	#[cfg(not(feature = "jemalloc"))]
+	#[cfg(not(all(feature = "jemalloc", unix)))]
 	let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
 	let result = tokio::select! {

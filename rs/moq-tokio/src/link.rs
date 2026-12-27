@@ -24,7 +24,7 @@ use crate::{
 use kixel_net::{
 	Prefixes, datagram,
 	link::{Attach, CloseCode, Control, Service},
-	stream::{self, Switch},
+	stream::{self, Role, Switch},
 	transport::{Address, poll},
 };
 use moq_net::link::push;
@@ -305,6 +305,8 @@ pub struct Push {
 	pub switch: push::Switch,
 	/// How the link shares what it knows, over the [`switch`](Self::switch)'s own node.
 	pub attach: Attach,
+	/// What the two ends are to each other, which decides who says who publishes.
+	pub role: Role,
 	/// How much the peer may have under way.
 	pub limits: push::Limits,
 	/// Where the peer of a link this end dials may push tracks, below its
@@ -315,11 +317,13 @@ pub struct Push {
 }
 
 impl Push {
-	/// Carry them through `switch` within `limits`, letting the peer push and listen nowhere.
-	pub fn new(switch: push::Switch, limits: push::Limits) -> Self {
+	/// Carry them through `switch` as `role` says, within `limits`, letting the peer push and listen
+	/// nowhere.
+	pub fn new(switch: push::Switch, role: Role, limits: push::Limits) -> Self {
 		Self {
 			attach: Attach::new(switch.node().clone()),
 			switch,
+			role,
 			limits,
 			push: Prefixes::default(),
 			listen: Prefixes::default(),
@@ -356,7 +360,7 @@ impl Push {
 		link: &kixel_net::link::Link<S>,
 		now: kio::clock::Instant,
 	) -> crate::Result<push::Driver> {
-		let (_, driver) = self.switch.attach(link, self.limits, now)?;
+		let (_, driver) = self.switch.attach(link, self.role.clone(), self.limits, now)?;
 		Ok(driver)
 	}
 }
@@ -591,6 +595,11 @@ impl Request {
 	/// See [`server::Request::quic_limits`](crate::server::Request::quic_limits).
 	pub fn quic_limits(&self) -> Option<crate::server::QuicLimits> {
 		self.under.quic_limits()
+	}
+
+	/// See [`server::Request::remote_addr_handle`](crate::server::Request::remote_addr_handle).
+	pub fn remote_addr_handle(&self) -> Option<crate::server::RemoteAddr> {
+		self.under.remote_addr_handle()
 	}
 
 	/// See [`server::Request::qmux_pacer`](crate::server::Request::qmux_pacer).

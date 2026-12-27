@@ -1,6 +1,7 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import type * as Audio from "../audio/index.ts";
 import type * as Video from "../video/index.ts";
+import { mediaDevices } from "./media-devices.ts";
 import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the screen capture reads. */
@@ -80,7 +81,7 @@ export class Screen {
 		// Called synchronously, so it still runs inside the gesture that enabled it; a synchronous throw
 		// becomes a rejection like any other refusal.
 		const pending = (async () =>
-			navigator.mediaDevices.getDisplayMedia({
+			mediaDevices("screen").getDisplayMedia({
 				video: this.video.peek(),
 				audio: this.audio.peek() ?? true,
 				// @ts-expect-error TypeScript's DOM lib lacks the Chrome-only `CaptureController`.

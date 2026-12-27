@@ -2160,3 +2160,132 @@ async fn a_merge_orders_tracks_read_far_apart() {
 	assert!(!full(&mut buffer, 1));
 	assert_eq!(buffer.dropped() + buffer.trimmed(), 0);
 }
+
+/// A late delta arriving on either side of a cache stall moves queued audio and
+/// future video by exactly the same amount. Neither arrival bursts nor reads that
+/// take longer than the media is long say anything about the recording's rate.
+#[kio::test]
+async fn recording_stalls_move_the_whole_clock() {
+	for cached in [true, false] {
+		let start = kio::clock::now();
+		let mut buffer = Buffer::new(DELAY);
+		buffer.set_playback(Playback::Recording);
+		buffer.push(1, arrival(start, 0, "sync")).unwrap();
+		kio::clock::sleep(DELAY).await;
+		assert_eq!(due(&mut buffer), ["sync"]);
+		buffer.push(2, arrival(start, 80, "audio")).unwrap();
+		kio::clock::sleep(ms(3040)).await;
+		let read = kio::clock::now();
+		let arrived = if cached { start } else { read };
+		let delta = Arrival {
+			read,
+			sync: false,
+			..arrival(arrived, 40, "delta")
+		};
+		assert_eq!(buffer.push(1, delta).unwrap(), Push::Queued);
+		assert_eq!(due(&mut buffer), ["delta"]);
+		assert_eq!(buffer.front_deadline(), Some(read.saturating_add(ms(40))));
+		kio::clock::sleep(ms(40)).await;
+		assert_eq!(due(&mut buffer), ["audio"]);
+		buffer.push(1, arrival(arrived, 5000, "burst")).unwrap();
+		assert_eq!(buffer.front_deadline(), Some(read.saturating_add(ms(4960))));
+		assert_eq!((buffer.dropped(), buffer.trimmed()), (0, 0));
+	}
+}
+
+#[kio::test]
+async fn a_recorded_restart_keeps_the_last_old_audio_on_its_own_clock() {
+	let start = kio::clock::now();
+	let mut buffer = Buffer::new(DELAY);
+	buffer.set_playback(Playback::Recording);
+	buffer.push(1, arrival(start, 0, "video")).unwrap();
+	buffer.push(2, arrival(start, 0, "audio")).unwrap();
+	kio::clock::sleep(DELAY).await;
+	assert_eq!(due(&mut buffer), ["video", "audio"]);
+	buffer
+		.push(1, after(1, arrival(start, 2_400_000, "new video")))
+		.unwrap();
+	buffer.push(2, arrival(start, 40, "old audio")).unwrap();
+	buffer
+		.push(2, after(1, arrival(start, 2_400_000, "new audio")))
+		.unwrap();
+	kio::clock::sleep(ms(40)).await;
+	assert_eq!(
+		released(&mut buffer),
+		[("old audio", 0), ("new video", 1), ("new audio", 1)]
+	);
+}
+
+#[kio::test]
+async fn a_stall_resumes_at_the_earliest_overdue_recording_frame() {
+	let start = kio::clock::now();
+	let mut buffer = Buffer::new(DELAY);
+	buffer.set_playback(Playback::Recording);
+	buffer.push(1, arrival(start, 0, "sync")).unwrap();
+	kio::clock::sleep(DELAY).await;
+	assert_eq!(due(&mut buffer), ["sync"]);
+	buffer.push(2, arrival(start, 40, "early audio")).unwrap();
+	kio::clock::sleep(ms(3080)).await;
+	let now = kio::clock::now();
+	buffer.push(1, arrival(now, 80, "late video")).unwrap();
+	assert_eq!(due(&mut buffer), ["early audio"]);
+	assert_eq!(buffer.front_deadline(), Some(now.saturating_add(ms(40))));
+	kio::clock::sleep(ms(40)).await;
+	assert_eq!(due(&mut buffer), ["late video"]);
+}
+
+#[kio::test]
+async fn a_future_cue_follows_the_recording_across_restarts() {
+	let start = kio::clock::now();
+	let mut buffer = Buffer::new(DELAY);
+	buffer.set_playback(Playback::Recording);
+	buffer.expect([1, 2]);
+	buffer.push(1, arrival(start, 0, "video")).unwrap();
+	buffer.push(2, arrival(start, 0, "audio")).unwrap();
+	buffer.push(3, arrival(start, 2_400_040, "first cue")).unwrap();
+	kio::clock::sleep(DELAY).await;
+	assert_eq!(due(&mut buffer), ["video", "audio"]);
+	for key in [1, 2] {
+		buffer.push(key, after(1, arrival(start, 2_400_000, "new"))).unwrap();
+	}
+	assert_eq!(released(&mut buffer), [("new", 1), ("new", 1)]);
+	kio::clock::sleep(ms(40)).await;
+	assert_eq!(released(&mut buffer), [("first cue", 1)]);
+	buffer.push(3, arrival(start, 3_600_080, "next cue")).unwrap();
+	for key in [1, 2] {
+		buffer.push(key, after(2, arrival(start, 3_600_000, "again"))).unwrap();
+	}
+	assert_eq!(released(&mut buffer), [("again", 2), ("again", 2)]);
+	kio::clock::sleep(ms(80)).await;
+	assert_eq!(released(&mut buffer), [("next cue", 2)]);
+}
+
+/// The first post-break PCR can precede the first new media key. The cue
+/// can arrive on either side of the media track announcing its restart.
+#[kio::test]
+async fn a_recorded_cue_between_timelines_does_not_play_out_the_gap() {
+	for marked in [false, true] {
+		for queued in [false, true] {
+			let start = kio::clock::now();
+			let mut buffer = Buffer::new(DELAY);
+			buffer.set_playback(Playback::Recording);
+			buffer.expect([1]);
+			buffer.push(1, arrival(start, 600_000, "old")).unwrap();
+			buffer.push(2, arrival(start, 600_000, "old cue")).unwrap();
+			kio::clock::sleep(DELAY).await;
+			assert_eq!(due(&mut buffer), ["old", "old cue"]);
+			let cue = || Arrival {
+				deadline_floor: Some(kio::clock::now()),
+				..after(u64::from(marked), arrival(start, 2_400_050, "cue"))
+			};
+			if queued {
+				buffer.push(2, cue()).unwrap();
+			}
+			buffer.push(1, after(1, arrival(start, 2_400_300, "new"))).unwrap();
+			if !queued {
+				buffer.push(2, cue()).unwrap();
+			}
+			assert_eq!(released(&mut buffer), [("cue", 1), ("new", 1)], "{marked} {queued}");
+		}
+	}
+}

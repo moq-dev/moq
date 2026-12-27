@@ -171,7 +171,7 @@ Experimental connections over the draft `kixel-00-wip` protocol, each carrying a
 ```toml
 [kixel]
 enabled = true                       # --kixel. Prefer these connections to every MoQ version, on each MoQ listener and to cluster peers.
-metadata = { service = "ops" }       # What this relay says of itself on tunnels it dials for itself. File only.
+metadata = { service = "ops" }       # What this relay says of itself on tunnels it dials for itself and tracks it pushes. File only.
 
 [kixel.client]
 tunnels = 128                        # Most tunnels each client connection may have open at once of those it dialed, and as many it accepted. One more is refused.
@@ -207,7 +207,7 @@ tls.root = ["ca.pem"]                # Custom CAs for cluster dials, not auth (r
 tls.cert = "relay.pem"               # Client certificate for mTLS. Reloaded on change.
 tls.key = "relay.key"
 goaway.redirect = "same-host"        # "same-host" (default), "follow", or "ignore".
-goaway.handover = "10s"              # Max overlap while moving off a draining peer.
+goaway.handover = "10s"              # Max overlap with the replacement of a draining peer.
 ```
 
 ## \[cache]
@@ -243,7 +243,7 @@ See [Stats](/concept/stats) for track schemas and [`moq-stats`](https://docs.rs/
 drain_timeout = "10s"                # Top-level key (--drain-timeout / MOQ_DRAIN_TIMEOUT).
 ```
 
-On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports and for in-flight responses on the public [HTTP](/bin/relay/http#public) listeners to end, then exits. Those responses carry `Connection: close`, or a `GOAWAY` on HTTP/2, so clients reconnect elsewhere. Its own [stats](/concept/stats) broadcast ends with its final counters once the last accepted session and HTTP response end, so a collector reading it over a cluster link does not hold up the exit. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately.
+On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports and for in-flight responses on the public [HTTP](/bin/relay/http#public) listeners to end, then exits. Those responses carry `Connection: close`, or a `GOAWAY` on HTTP/2, so clients reconnect elsewhere. Its own [stats](/concept/stats) broadcast ends with its final counters once the last accepted session and HTTP response end, so a collector reading it over a cluster link does not hold up the exit. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately. On Windows, Ctrl-C, Ctrl-Break, console close, and system shutdown start the same drain, but Windows can terminate the process after about five seconds on console close or system shutdown, before a longer `drain_timeout` or pending auth `end` reports complete.
 
 ## \[handoff]
 
@@ -260,4 +260,5 @@ supervise = false
 ```toml
 [log]
 level = "info"                       # Overridden by RUST_LOG.
+format = "text"                      # "text" (default) or "json".
 ```

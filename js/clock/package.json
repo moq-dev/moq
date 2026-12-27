@@ -3,6 +3,15 @@
 	"type": "module",
 	"version": "0.22.2",
 	"description": "Logical time and deterministic timers for JavaScript",
+	"keywords": [
+		"moq",
+		"clock",
+		"time",
+		"timers",
+		"simulation"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/clock",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

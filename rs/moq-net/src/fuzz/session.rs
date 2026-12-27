@@ -378,7 +378,9 @@ impl Peer {
 				}
 			}
 			Action::Datagram { data } => {
-				let _ = self.transport.send_datagram(data.into(), Default::default());
+				let _ = self
+					.transport
+					.send_datagram_buf(&mut bytes::Bytes::from(data), Default::default());
 			}
 			Action::Advance { ticks } => {
 				let advance = self.advance.min(TICK * ticks as u32);
@@ -957,11 +959,11 @@ impl poll::Session for Recorder {
 
 	fn send_datagram(
 		&self,
-		payload: Bytes,
+		mut payload: Bytes,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
 		log(&self.log).push(Action::Datagram { data: payload.to_vec() });
-		self.inner.send_datagram(payload, options)
+		self.inner.send_datagram_buf(&mut payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

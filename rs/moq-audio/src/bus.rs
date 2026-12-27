@@ -13,8 +13,9 @@
 //! The bus owns no clock. Whoever owns the audio clock holds the one [`Driver`]
 //! and calls [`Driver::advance`] with as many frames as that clock has moved:
 //! a program clock paced by `kio::clock`, an audio device's callback, or a test
-//! stepping virtual time. Every source and mix advances together on that
-//! count, so the mixes stay sample-aligned with each other and with the clock.
+//! stepping virtual time. After a clock jump, use [`Driver::skip`] to move
+//! past the gap without mixing it. Every source and mix advances together,
+//! so the mixes stay sample-aligned with each other and with the clock.
 //! Each block a reader gets carries its [`position`](Block::position) on that
 //! clock, so a reader that falls behind and skips audio still knows where the
 //! next block belongs, and a slow reader never stalls the mix or another reader.
@@ -55,7 +56,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::FRAC_PI_4;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -168,7 +169,7 @@ struct Feed {
 	dry: Dry,
 }
 
-/// The spells a [`Positioned`] channel ran dry in, contiguous blocks counting once.
+/// The spells a channel ran dry in, contiguous blocks counting once.
 #[derive(Default)]
 struct Dry {
 	/// Something was written, so running out is not merely the wait for it.
@@ -218,7 +219,10 @@ pub(crate) struct Played {
 enum Queue {
 	/// A [`Live`]'s jitter buffer, filled without the mixer's lock. Boxed,
 	/// since it dwarfs a positioned queue.
-	Live(Box<ring::Consumer>),
+	Live {
+		ring: Box<ring::Consumer>,
+		counts: Arc<LiveCounts>,
+	},
 	/// A [`Positioned`] channel's interleaved samples, the first of which is
 	/// mixed at the bus's next position. Filled under the mixer's lock, so a
 	/// write sees exactly where the mix is.
@@ -241,6 +245,9 @@ struct Stretching {
 	/// plays silence without reading the ring, so no stretch reaches that
 	/// silence and the write lands exactly.
 	start: u64,
+	/// End of the latest write on the full bus clock. A jump can span many
+	/// wraps of the ring clock, so compare against this before narrowing.
+	due: u64,
 }
 
 impl Stretching {
@@ -248,15 +255,72 @@ impl Stretching {
 	fn clock(&self, position: u64) -> usize {
 		position.wrapping_sub(self.origin) as usize
 	}
+
+	fn restart(&mut self, start: u64) {
+		self.start = start;
+		self.origin = start.wrapping_sub(self.ring.consumed() as u64);
+	}
+
+	/// Skip the interval, returning whether the channel is now empty.
+	fn skip(&mut self, from: u64, to: u64) -> bool {
+		let queued = self.ring.available() as u64;
+		// Drop expired audio even when playing late. When playing early,
+		// consume the gap at normal speed, except for silence a read would
+		// actually insert. A lead within the bound stays the stretch's to
+		// glide onto, without moving the first write's start.
+		let remaining = self.due.saturating_sub(to);
+		let mut discard = queued.saturating_sub(remaining);
+		let first = from.max(self.start);
+		if first < to && discard < queued {
+			let padding = self.ring.padding_at_frame(self.clock(first));
+			discard = discard.max((to - first).saturating_sub(padding as u64));
+		}
+		self.ring.discard(discard.min(queued) as usize);
+		let empty = self.ring.available() == 0;
+		if empty {
+			self.ring.forget();
+			self.restart(to);
+		}
+		empty
+	}
 }
 
 impl Feed {
+	fn skip(&mut self, frames: usize, samples: usize, from: u64, to: u64) {
+		let empty = match &mut self.queue {
+			Queue::Live { ring, .. } => ring.skip_live(frames),
+			Queue::Positioned(queue) => {
+				queue.drain(..samples.min(queue.len()));
+				queue.is_empty()
+			}
+			Queue::Stretched(stretching) => stretching.skip(from, to),
+		};
+		if empty {
+			// Wait for a new write as at startup. Even a short write resumes
+			// normal underrun accounting, without losing earlier counts.
+			self.dry.started = false;
+			self.dry.spell = false;
+		}
+	}
+
 	/// Fill `output` with this channel's next samples, the first at bus
 	/// `position`, and silence past them.
 	fn read(&mut self, output: &mut [f32], position: u64, channels: usize) {
 		match &mut self.queue {
-			Queue::Live(ring) => {
-				ring.read(output);
+			Queue::Live { ring, counts } => {
+				let read = ring.read(output);
+				let short = matches!(read, ring::Read::Underflow { .. });
+				if !matches!(read, ring::Read::NotReady | ring::Read::Underflow { frames: 0 }) {
+					self.dry.wrote(false);
+				}
+				let previous = self.dry.underruns;
+				self.dry.read(short);
+				if previous != self.dry.underruns {
+					counts.underruns.store(self.dry.underruns, Ordering::Relaxed);
+				}
+				if matches!(read, ring::Read::Trimmed { .. }) {
+					counts.trimmed_frames.store(ring.trimmed(), Ordering::Relaxed);
+				}
 			}
 			Queue::Stretched(stretching) => {
 				let lead = (stretching.start.saturating_sub(position) as usize * channels).min(output.len());
@@ -314,6 +378,22 @@ struct Lane {
 }
 
 impl Lane {
+	/// No input enters the delay during a jump. Keep the unplayed tail at
+	/// its original offset, followed by silence in the space just vacated.
+	fn skip(&mut self, samples: usize) {
+		let held = self.delay.len();
+		if held == 0 {
+			return;
+		}
+		self.idle = self.idle.saturating_add(samples);
+		if self.idle >= held || self.delay.iter().skip(samples).all(|&sample| sample == 0.0) {
+			*self = Self::default();
+		} else {
+			self.delay.drain(..samples);
+			self.delay.resize(held, 0.0);
+		}
+	}
+
 	/// Hold `block` back by exactly `held` samples. A change inserts silence or
 	/// skips ahead once, which a calibration rarely makes.
 	fn delay(&mut self, held: usize, samples: usize) {
@@ -485,7 +565,7 @@ impl Bus {
 		if input.sample_rate == 0 {
 			return Err(Error::Unsupported("channel sample rate must be > 0".into()));
 		}
-		let (prod, cons) = ring::channel(
+		let (prod, mut cons) = ring::channel(
 			self.inner.config.layout.channels() as usize,
 			input.sample_rate,
 			self.inner.config.sample_rate,
@@ -500,8 +580,20 @@ impl Bus {
 				comfort: false,
 			},
 		);
-		let port = self.open(input, strip, Queue::Live(Box::new(cons)))?;
-		Ok(Live { prod, port })
+		cons.smooth();
+		let counts = Arc::new(LiveCounts::default());
+		let queue = Queue::Live {
+			ring: Box::new(cons),
+			counts: counts.clone(),
+		};
+		let port = self.open(input, strip, queue)?;
+		Ok(Live {
+			prod,
+			port,
+			counts,
+			dropped_frames: 0,
+			padded_frames: 0,
+		})
 	}
 
 	/// Add a source on the bus's own clock, whose every write says the bus
@@ -566,6 +658,7 @@ impl Bus {
 			ring: cons,
 			origin: 0,
 			start: 0,
+			due: 0,
 		};
 		let port = self.open(input, strip, Queue::Stretched(Box::new(stretching)))?;
 		Ok(Positioned {
@@ -793,11 +886,43 @@ impl Driver {
 			minus.output.publish(*position, channels, self.retention);
 		}
 
-		// A source whose last channel closed stays until its delay line plays out.
-		sources.retain(|_, source| !source.closed());
+		let next = position.saturating_add(frames as u64);
+		self.finish(mixer, next);
+	}
 
-		*position += frames as u64;
-		let position = *position;
+	/// Jump forward by `frames` without publishing any blocks. Use this after
+	/// a clock discontinuity such as host sleep. Readers see the jump in the
+	/// [`Block::position`] of the next [`advance`](Self::advance).
+	///
+	/// Discards queued audio due before the new position and advances sync
+	/// delays with silence. A channel emptied by the jump waits for its next
+	/// write without counting an underrun. Work is bounded by the sources and
+	/// audio already buffered, independent of the gap. The position saturates
+	/// at [`u64::MAX`]. Skipping zero frames does nothing.
+	pub fn skip(&mut self, frames: u64) {
+		if frames == 0 {
+			return;
+		}
+		let mut mixer = self.inner.mixer.lock().unwrap();
+		let from = mixer.position;
+		let next = from.saturating_add(frames);
+		let frames = usize::try_from(frames).unwrap_or(usize::MAX);
+		let samples = frames.saturating_mul(self.inner.config.layout.channels() as usize);
+		for source in mixer.sources.values_mut() {
+			for feed in &mut source.channels {
+				feed.skip(frames, samples, from, next);
+			}
+			for lane in &mut source.lanes {
+				lane.skip(samples);
+			}
+		}
+		self.finish(mixer, next);
+	}
+
+	fn finish(&self, mut mixer: MutexGuard<'_, Mixer>, position: u64) {
+		// A source whose last channel closed stays until its delay line plays out.
+		mixer.sources.retain(|_, source| !source.closed());
+		mixer.position = position;
 		drop(mixer);
 		if let Ok(mut advanced) = self.inner.advanced.write() {
 			*advanced = position;
@@ -1231,12 +1356,39 @@ impl Reader {
 	}
 }
 
+/// Cumulative corrections and dropouts for one [`Live`] channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// Times playback ran dry. Consecutive short reads count once. Waiting
+	/// for the first write or a new write after a skip does not count.
+	pub underruns: u64,
+	/// Input frames refused for lack of queue space, at the input rate.
+	/// Writes before the driver starts do not count.
+	pub dropped_frames: u64,
+	/// Silence queued to restore the target depth, in bus frames.
+	pub padded_frames: u64,
+	/// Queued frames discarded to restore the target depth, in bus frames.
+	/// Excludes startup silence and explicit [`Driver::skip`] jumps.
+	pub trimmed_frames: u64,
+}
+
+/// Only the mixer writes these. Producer counts stay on the writer itself.
+#[derive(Default)]
+struct LiveCounts {
+	underruns: AtomicU64,
+	trimmed_frames: AtomicU64,
+}
+
 /// One source's PCM on its way into a [`Bus`], on a clock of its own.
 ///
 /// Dropping it takes this channel out of the bus.
 pub struct Live {
 	prod: ring::Producer,
 	port: Port,
+	counts: Arc<LiveCounts>,
+	dropped_frames: u64,
+	padded_frames: u64,
 }
 
 impl Live {
@@ -1254,13 +1406,27 @@ impl Live {
 	}
 
 	fn push(&mut self, pcm: &[f32]) {
-		match &self.port.remix {
-			Some(remix) => {
-				let _ = self.prod.push(&remix.process(pcm));
+		let push = match &self.port.remix {
+			Some(remix) => self.prod.push(&remix.process(pcm)),
+			None => self.prod.push(pcm),
+		};
+		match push {
+			ring::Push::Overflow { accepted } => {
+				let frames = pcm.len() / self.port.input.layout.channels() as usize;
+				self.dropped_frames += (frames - accepted) as u64;
 			}
-			None => {
-				let _ = self.prod.push(pcm);
-			}
+			ring::Push::Padded { frames } => self.padded_frames += frames as u64,
+			ring::Push::Ok | ring::Push::NotReady => {}
+		}
+	}
+
+	/// Sample this channel's counters independently, without locking the mixer.
+	pub fn stats(&self) -> Stats {
+		Stats {
+			underruns: self.counts.underruns.load(Ordering::Relaxed),
+			dropped_frames: self.dropped_frames,
+			padded_frames: self.padded_frames,
+			trimmed_frames: self.counts.trimmed_frames.load(Ordering::Relaxed),
 		}
 	}
 
@@ -1310,8 +1476,8 @@ impl Positioned {
 	/// Either way, a write fails if it would end more than [`REACH`] past the
 	/// next frame the bus mixes.
 	///
-	/// Waits only for a [`Driver::advance`] in progress. Once the driver is
-	/// gone nothing mixes, so writes are dropped.
+	/// Waits only for a [`Driver::advance`] or [`Driver::skip`] in progress.
+	/// Once the driver is gone nothing mixes, so writes are dropped.
 	///
 	/// Refuses a NaN or infinite sample, as [`Live::write`] does.
 	pub fn write(&mut self, position: u64, data: &[u8]) -> Result<(), Error> {
@@ -1415,9 +1581,10 @@ impl Positioned {
 			return Ok(0);
 		}
 		let next = mixer.position;
+		let limit = next.saturating_add(reach);
 		if within {
 			// The tail past the reach, or past what a stretched channel has room for.
-			let mut fits = (next + reach).saturating_sub(position);
+			let mut fits = limit.saturating_sub(position);
 			if let Some(stretched) = &self.stretch {
 				fits = fits.min(stretched.prod.vacant() as u64);
 			}
@@ -1427,10 +1594,9 @@ impl Positioned {
 			}
 			pcm = &pcm[..frames as usize * channels];
 		}
-		if position.saturating_add(frames) > next + reach {
+		if frames > limit.saturating_sub(position) {
 			return Err(Error::Unsupported(format!(
-				"a write of {frames} frames at bus position {position} ends past {}, the reach from {next}",
-				next + reach
+				"a write of {frames} frames at bus position {position} ends past {limit}, the reach from {next}"
 			)));
 		}
 		let feed = mixer
@@ -1457,12 +1623,12 @@ impl Positioned {
 				if position > next {
 					stretching.ring.forget();
 				}
-				stretching.start = position.max(next);
-				stretching.origin = stretching.start.wrapping_sub(stretching.ring.consumed() as u64);
+				stretching.restart(position.max(next));
 			}
 			feed.dry.wrote(std::mem::take(&mut self.resuming));
 			let _ = stretched.prod.push(pcm);
-			let due = stretching.clock(position.wrapping_add(frames));
+			stretching.due = position + frames;
+			let due = stretching.clock(stretching.due);
 			stretched.prod.due_frame(due, stretched.bound);
 			return Ok(frames as usize);
 		}
@@ -1550,7 +1716,7 @@ fn queued(bus: &Weak<Inner>, strip: StripKey, id: u64) -> bool {
 		.get(&strip)
 		.and_then(|source| source.channels.iter().find(|feed| feed.id == id));
 	feed.is_some_and(|feed| match &feed.queue {
-		Queue::Live(ring) => ring.available() > 0,
+		Queue::Live { ring, .. } => ring.available() > 0,
 		Queue::Positioned(queue) => !queue.is_empty(),
 		Queue::Stretched(stretching) => stretching.ring.available() > 0,
 	})
@@ -1766,6 +1932,9 @@ impl Capture {
 
 #[cfg(test)]
 mod tests {
+	mod live;
+	mod skip;
+
 	use super::*;
 	use crate::Format;
 

@@ -86,7 +86,9 @@ pub struct EncodeArgs {
 	#[usage(long)]
 	pub software: bool,
 
-	/// Target audio bitrate in bits per second (Opus). Omit for the codec default.
+	/// Audio bitrate ceiling in bits per second (Opus). Capture adapts below this ceiling when
+	/// the uplink grant is constrained. Raw-file publishing keeps a fixed target. Omit for the
+	/// codec default.
 	#[usage(long)]
 	pub audio_bitrate: Option<u32>,
 
@@ -271,6 +273,15 @@ pub struct RawArgs {
 	/// Wait for a subscriber before pacing the files, rather than encoding from startup.
 	#[usage(long)]
 	pub demand: bool,
+
+	/// Write when the files start playing to this file, as newline-delimited JSON.
+	///
+	/// One `start` line, flushed the moment playback starts (once subscribed, with `--demand`):
+	/// `pts` is where the first picture and sample land on the broadcast's timeline, and `clock`
+	/// the wall-clock time of its PTS zero, absent when this host's clock is unset. Both are in
+	/// microseconds, `clock` since the Unix epoch.
+	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
+	pub metrics: Option<std::path::PathBuf>,
 
 	/// Shared encoder options.
 	#[usage(flatten)]

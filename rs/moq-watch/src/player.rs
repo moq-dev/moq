@@ -1,15 +1,13 @@
 //! The [`Player`] handle and what it reports.
 
-use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use hang::catalog::Orientation;
 use moq_mux::catalog::CatalogFormat;
 
-use crate::media::{Controls, Media};
+use crate::media::{Inputs, Media};
 use crate::output::{Event, Output, Playing};
 use crate::playback::Kind;
 use crate::timeline::Playhead;
@@ -435,15 +433,12 @@ pub struct Player {
 	shared: Arc<Shared>,
 	/// The revision [`poll_changed`](Self::poll_changed) last reported.
 	seen: u64,
-	viewport: tokio::sync::watch::Sender<Option<Orientation>>,
-	controls: tokio::sync::watch::Sender<Controls>,
-	video: Arc<Mutex<VecDeque<video::Picture>>>,
+	inputs: kio::Shared<Inputs>,
+	video: kio::Shared<video::VideoQueue>,
 	presentation: moq_mux::sync::Producer,
 	playhead: Playhead,
-	drained: Arc<tokio::sync::Notify>,
 	mixed: Option<Arc<audio::Mixed>>,
 	volume: audio::Volume,
-	stop: tokio_util::sync::CancellationToken,
 }
 
 impl Player {
@@ -513,11 +508,8 @@ impl Player {
 			.with_lookahead(config.lookahead)
 			.with_bounds(min, max);
 		let playhead = Playhead::default();
-		let video = Arc::new(Mutex::new(VecDeque::new()));
-		let drained = Arc::new(tokio::sync::Notify::new());
-		let (viewport, viewed) = tokio::sync::watch::channel(None);
-		let (controls, controlled) = tokio::sync::watch::channel(Controls::default());
-		let stop = tokio_util::sync::CancellationToken::new();
+		let video = kio::Shared::default();
+		let inputs = kio::Shared::default();
 		let media = Media {
 			origin,
 			path,
@@ -525,11 +517,8 @@ impl Player {
 			video: video.clone(),
 			presentation: presentation.clone(),
 			playhead: playhead.clone(),
-			drained: drained.clone(),
+			inputs: inputs.clone(),
 			output,
-			viewport: viewed,
-			controls: controlled,
-			stop: stop.clone(),
 		};
 		let driver = Driver {
 			media: Some(Box::pin(media.run(following))),
@@ -539,15 +528,12 @@ impl Player {
 		let player = Self {
 			shared,
 			seen: 0,
-			viewport,
-			controls,
+			inputs,
 			video,
 			presentation,
 			playhead,
-			drained,
 			mixed,
 			volume,
-			stop,
 		};
 		Ok((player, driver))
 	}
@@ -600,12 +586,7 @@ impl Player {
 	/// The decoded pictures, each handed out once it is due. The player keeps one
 	/// queue, so take this once.
 	pub fn frames(&self) -> video::Frames {
-		video::Frames::new(
-			self.video.clone(),
-			self.presentation.consume(),
-			self.drained.clone(),
-			self.shared.clone(),
-		)
+		video::Frames::new(self.video.clone(), self.presentation.consume(), self.shared.clone())
 	}
 
 	/// The audio as PCM, with [`audio::Output::Pcm`] and audio selected: each call is a
@@ -634,14 +615,18 @@ impl Player {
 	/// Pause: stop both renditions and their downloads, holding the last picture, and
 	/// resume at the live edge.
 	pub fn set_paused(&self, paused: bool) {
-		self.controls
-			.send_if_modified(|controls| std::mem::replace(&mut controls.paused, paused) != paused);
+		let mut inputs = self.inputs.lock();
+		if inputs.controls.paused != paused {
+			inputs.controls.paused = paused;
+		}
 	}
 
 	/// Mute: stop the audio rendition and its download. Video plays on.
 	pub fn set_muted(&self, muted: bool) {
-		self.controls
-			.send_if_modified(|controls| std::mem::replace(&mut controls.muted, muted) != muted);
+		let mut inputs = self.inputs.lock();
+		if inputs.controls.muted != muted {
+			inputs.controls.muted = muted;
+		}
 	}
 
 	/// Play audio at `volume`, from `0.0` (silent) to `1.0` (as received), clamped. A
@@ -655,14 +640,16 @@ impl Player {
 
 	/// Prefer renditions shaped like the target, switching when the viewport turns.
 	pub fn set_video_target(&self, target: video::Target) {
-		self.viewport
-			.send_if_modified(|held| std::mem::replace(held, target.orientation) != target.orientation);
+		let mut inputs = self.inputs.lock();
+		if inputs.viewport != target.orientation {
+			inputs.viewport = target.orientation;
+		}
 	}
 }
 
 impl Drop for Player {
 	fn drop(&mut self) {
-		self.stop.cancel();
+		self.inputs.lock().stopped = true;
 		self.shared.finish();
 	}
 }

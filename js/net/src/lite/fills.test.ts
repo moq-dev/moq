@@ -137,7 +137,6 @@ test("a shared recovery keeps the widest budget including history", async () => 
 			ages.push(age);
 			return recover(groups, priority);
 		});
-		fills.finishFeed();
 		const readers = [];
 		for (const [end, budget] of [
 			[1n, max],
@@ -153,6 +152,9 @@ test("a shared recovery keeps the widest budget including history", async () => 
 			fills.push(defined(await requests.requestedFill()));
 		}
 		fills.poll(new Tail(), true);
+		expect(fills.ask.maxDelay).toBe(max?.asMillis() ?? null);
+		fills.finishFeed();
+		fills.poll(new Tail(), true);
 		expect(ages).toEqual([max?.asMillis() ?? null]);
 		if (max !== null) {
 			// Only the early reader still needs the prefix after the other adopts OLD.
@@ -164,12 +166,19 @@ test("a shared recovery keeps the widest budget including history", async () => 
 			fills.poll(new Tail(), true);
 			// One as narrow as the verdict settles on it too, wherever its range ends.
 			const wider = max.asMillis() > 2000;
-			expect(ages).toEqual(wider ? [max.asMillis(), null] : [max.asMillis()]);
+			expect(ages).toEqual(wider ? [max.asMillis(), max.asMillis()] : [max.asMillis()]);
 			if (wider) expect(opened[1].groups).toEqual({ start: 0n, end: 2n });
 			opened[0].finish([{ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) }]);
 			await clock.advance(Duration.ZERO);
 			fills.poll(new Tail(), true);
 			expect(opened).toHaveLength(wider ? 2 : 1);
+			if (wider) {
+				opened[1].finish([{ ...opened[1].groups, refusal: stale(new StreamError(StreamCode.Old)) }]);
+				await clock.advance(Duration.ZERO);
+				fills.poll(new Tail(), true);
+				fills.poll(new Tail(), true);
+				expect(ages).toEqual([6000, 6000]);
+			}
 		}
 		for (const reader of readers) reader.close();
 		fills.close();
@@ -219,6 +228,59 @@ test("range fills: a drained run goes once nobody reads", async () => {
 
 	fills.close();
 	broadcast.close();
+});
+
+for (const key of [4n, 5n])
+	test(`a live gap cannot expire draining history at ${key}`, async () => {
+		using clock = manual();
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { maxAge: null }));
+		hooks.createEmpty(track, 6n).finish();
+		const requests = track.requests();
+		const reader = track.subscribe(withMax({ ranges: [{ end: 3n }], delay: { max: Duration.millis(3000) } }));
+		void reader
+			.ordered()
+			.nextGroup()
+			.catch(() => undefined);
+		await clock.advance(Duration.ZERO);
+		const fills = new RangeFills(track, Version.DRAFT_07, recoveries().recover);
+		fills.push(defined(await requests.requestedFill()));
+		const arriving = hooks.createEmpty(track, key);
+		arriving.writeFrame({ payload: enc.encode("history"), timestamp: Timestamp.unscaled(key) });
+		fills.ask = { groups: [{ start: key, end: key + 1n }], priority: 0, order: "ascending", maxDelay: null };
+		const tail = new Tail();
+		fills.poll(tail, true);
+		expect(fills.ask.groups).toHaveLength(key === 4n ? 1 : 2);
+		expect(fills.ask.maxDelay).toBeNull();
+		fills.poll(tail, true);
+		expect(fills.ask.maxDelay).toBeNull();
+		arriving.finish();
+		await clock.advance(Duration.ZERO);
+		fills.poll(tail, true);
+		expect(fills.ask.maxDelay).toBe(3000);
+		fills.close();
+		reader.close();
+		requests.close();
+		broadcast.close();
+	});
+
+test("a draining stream keeps its policy while another run recovers", async () => {
+	const peer = await missing();
+	const { recover } = recoveries();
+	const fills = new RangeFills(peer.track, Version.DRAFT_07, recover);
+	const arriving = hooks.createEmpty(peer.track, 5n);
+	arriving.writeFrame({ payload: enc.encode("5"), timestamp: Timestamp.unscaled(5n) });
+	const draining = { start: 5n, end: 6n };
+	const policy = { priority: 7, order: "descending" as const, maxDelay: 3000 };
+	fills.ask = { groups: [{ start: 0n, end: 4n }, draining], ...policy };
+	fills.push(peer.fill);
+	fills.refuse(0n, 4n, scoped(new NotFound("dropped")));
+	fills.poll(new Tail(), true);
+	expect(fills.recovering).toBe(true);
+	expect(fills.ask).toEqual({ groups: [draining], ...policy });
+	arriving.finish();
+	fills.close();
+	peer.close();
 });
 
 // TEMPORARY MIGRATION, delete with `Stall`: progress in the tick the grace passes, before its timer's

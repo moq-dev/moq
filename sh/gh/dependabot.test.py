@@ -151,7 +151,7 @@ class DependabotTest(unittest.TestCase):
         self.assertEqual(out.strip(), "request_landing=false")
         self.assertIn("::notice::Writer handoff required:", proc.stdout)
         self.assertIn(".github/workflows/smoke.yml", proc.stdout)
-        self.assertIn(f"quest merge https://github.com/{REPO}/pull/11182 --land {HEAD_SHA}", proc.stdout)
+        self.assertIn(f"quest pr land https://github.com/{REPO}/pull/11182 {HEAD_SHA}", proc.stdout)
 
     def test_workflow_rename_covers_both_previous_and_current_paths(self):
         cases = [

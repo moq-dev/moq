@@ -794,7 +794,7 @@ impl Subscriber {
 				}
 				ietf::RequestOk::ID => {
 					let ok = body.message::<ietf::RequestOk>(self.version)?;
-					tracing::debug!(message = ?ok, "subscription resumed");
+					tracing::debug!(msg = ?ok, "subscription resumed");
 					return Poll::Ready(Ok(Answer::Accepted(Accepted {
 						alias: held.alias,
 						properties: held.properties.clone(),
@@ -803,7 +803,7 @@ impl Subscriber {
 				}
 				ietf::RequestError::ID => {
 					let refused = body.message::<ietf::RequestError>(self.version)?;
-					tracing::debug!(message = ?refused, "resume refused");
+					tracing::debug!(msg = ?refused, "resume refused");
 					return Poll::Ready(Ok(self.refused(&refused)));
 				}
 				ietf::PublishDone::ID => {
@@ -823,7 +823,7 @@ impl Subscriber {
 		match id {
 			ietf::SubscribeOk::ID => {
 				let msg = ietf::SubscribeOk::decode_msg(&mut data, self.version)?;
-				tracing::debug!(message = ?msg, "received subscribe ok");
+				tracing::debug!(msg = ?msg, "received subscribe ok");
 				Ok(Answer::Accepted(Accepted {
 					alias: msg.track_alias,
 					properties: msg.properties,
@@ -832,7 +832,7 @@ impl Subscriber {
 			}
 			ietf::RequestError::ID => {
 				let msg = ietf::RequestError::decode_msg(&mut data, self.version)?;
-				tracing::warn!(message = ?msg, "request error");
+				tracing::warn!(msg = ?msg, "request error");
 				Ok(self.refused(&msg))
 			}
 			_ => Err(Error::UnexpectedMessage),
@@ -874,11 +874,9 @@ enum SubscribeTracksState {
 		/// A peer streaming skips must not hold the session's other tasks.
 		budget: kio::coop::Budget,
 	},
-	/// Cancelled: reading until the peer closes its own half. A draft-18 FIN leaves the
-	/// writer to reset only once that is done.
+	/// Cancelled: reading until the peer closes its own half.
 	Draining {
 		reader: crate::coding::Reader<crate::transport::boxed::RecvStream, Version>,
-		_writer: Option<Writer<crate::transport::boxed::SendStream, Version>>,
 		messages: Messages,
 		budget: kio::coop::Budget,
 	},
@@ -1025,7 +1023,7 @@ impl SubscribeTracks {
 					// PUBLISHes it made stay ours.
 					tracing::debug!(prefix = %crate::path::Rooted(this.origin.root(), prefix), "subscribe_tracks cancelled");
 					let SubscribeTracksState::Listing {
-						stream: Stream { writer, mut reader },
+						stream: Stream { mut writer, mut reader },
 						messages,
 						budget,
 						..
@@ -1039,20 +1037,14 @@ impl SubscribeTracks {
 						writer.abort(&Error::Stream(crate::StreamError::Cancel));
 						return Poll::Ready(Ok(()));
 					}
-					let writer = match request_stream::fin_cancels(this.version) {
+					match request_stream::fin_cancels(this.version) {
 						true => {
-							let mut writer = writer;
-							let _ = writer.finish();
-							Some(writer)
+							let _ = writer.finish_and_release();
 						}
-						false => {
-							writer.abort(&Error::Stream(crate::StreamError::Cancel));
-							None
-						}
-					};
+						false => writer.abort(&Error::Stream(crate::StreamError::Cancel)),
+					}
 					self.state = SubscribeTracksState::Draining {
 						reader,
-						_writer: writer,
 						messages,
 						budget,
 					};
@@ -1061,7 +1053,6 @@ impl SubscribeTracks {
 					reader,
 					messages,
 					budget,
-					..
 				} => {
 					if this.session.poll_closed(waiter).is_ready() {
 						return Poll::Ready(Ok(()));
@@ -1535,7 +1526,7 @@ impl Watch {
 		// A pause still held back would go out truncated behind a FIN.
 		match upstream.stream.writer.is_flushed() {
 			true => {
-				let _ = upstream.stream.writer.finish();
+				let _ = upstream.stream.writer.finish_and_release();
 			}
 			false => upstream.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 		}

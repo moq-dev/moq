@@ -135,10 +135,10 @@ impl poll::Session for Link {
 	}
 	fn send_datagram(
 		&self,
-		payload: bytes::Bytes,
+		mut payload: bytes::Bytes,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
-		self.inner.send_datagram(payload, options)
+		self.inner.send_datagram_buf(&mut payload, options)
 	}
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, Self::Error>> {
 		self.inner.poll_recv_datagram(waiter)
@@ -440,8 +440,8 @@ impl Gates {
 					group.finish().unwrap();
 				}
 				PeerDatagram => {
-					let payload = bytes::Bytes::from_static(&[9, 0, 0, b'x']);
-					poll::Session::send_datagram(&raw, payload, Default::default()).unwrap();
+					let mut payload = bytes::Bytes::from_static(&[9, 0, 0, b'x']);
+					poll::Session::send_datagram_buf(&raw, &mut payload, Default::default()).unwrap();
 				}
 				Violate => {
 					let waiter = &kio::Waiter::noop();

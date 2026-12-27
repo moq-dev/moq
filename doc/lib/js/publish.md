@@ -27,7 +27,7 @@ Browser media publisher: captures camera, microphone, screen, or file, encodes w
 
 | Attribute | Purpose |
 | --- | --- |
-| `url`, `name` | Relay URL (with `?jwt=` if needed) and broadcast name. |
+| `url`, `name` | Relay URL and broadcast name. Set `el.connection = sharedConnection` when authentication or token rotation is needed. |
 | `source` | `"camera"`, `"screen"`, or `"file"`. |
 | `muted`, `visible` | Pause audio (`muted`) or video (`visible="never"`). Muted microphones stay subscribed so viewers hear comfort noise and instant unmute. |
 | `idle` | `"hold"` (default: keep camera/mic open for instant resume) or `"release"` (close devices when muted/hidden). |
@@ -73,7 +73,7 @@ signals.run((effect) => {
     });
 
     const meta = new Json.Snapshot.Producer<Meta>({ track });
-    meta.update(current, Moq.Time.Timestamp.now());
+    meta.update(current, Json.next(track, Moq.Time.Timestamp.now()));
 });
 ```
 
@@ -159,9 +159,14 @@ cues.run((effect) => {
 });
 ```
 
-## Strict CSP
+## Hosted assets
 
-If your CSP disallows `blob:` in `script-src`/`worker-src`, copy `node_modules/@moq/publish/assets/*` to a static folder on your origin (re-copy on upgrades) and set the base URL before starting capture:
+Host the package's assets on your origin when either applies:
+
+- **Bundled apps** (Vite, Next.js, webpack, esbuild, Bun) that support browsers without native `AudioEncoder` or `AudioDecoder`. Bundlers leave the libav fallback's worker and WebAssembly files behind, so its audio fails to load.
+- **Strict CSP** that disallows `blob:` in `script-src`/`worker-src`, which worklets and workers load from by default.
+
+Copy `node_modules/@moq/publish/assets/*` to a static folder (re-copy on upgrades) and set the base URL before starting capture:
 
 ```ts
 import * as Publish from "@moq/publish";
@@ -169,4 +174,4 @@ import * as Publish from "@moq/publish";
 Publish.assets("/moq/");
 ```
 
-If browsers without native `AudioEncoder` use the libav WebAssembly fallback, also allow `'wasm-unsafe-eval'` in `script-src`.
+For the libav fallback under a strict CSP, also allow `'wasm-unsafe-eval'` in `script-src`.

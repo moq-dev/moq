@@ -1,5 +1,5 @@
 import { Duration as ClockDuration } from "@moq/clock";
-import { ProtocolViolation } from "../error.ts";
+import { beyondGroup, ProtocolViolation } from "../error.ts";
 import type * as Identity from "../identity.ts";
 import { type Hole, NO_MAX_DELAY } from "../internal.ts";
 import * as Path from "../path.ts";
@@ -912,9 +912,10 @@ export interface Applied {
 
 /**
  * What a live lite-07 range asks for: the demand's groups, which set where the live feed is, where
- * the publisher starts a time start a copy's readers wait on (a probe), or a fill's groups.
+ * the publisher starts a time start a copy's readers wait on (a probe), or a fill's groups. A
+ * `withdrawn` one is a probe whose answer the publisher retracted, which no range asked for keeps.
  */
-export type RangeKind = "demand" | "probe" | "fill";
+export type RangeKind = "demand" | "probe" | "fill" | "withdrawn";
 
 /**
  * A subscription's live ranges by Range ID, which both ends of a Subscribe Stream keep: the
@@ -2027,7 +2028,16 @@ export async function encodeSubscribeResponse(w: Writer, resp: SubscribeResponse
 	}
 }
 
+/** The next response on a Subscribe Stream, whose reset names no single group. */
 export async function decodeSubscribeResponse(r: Reader, version: Version): Promise<SubscribeResponse> {
+	try {
+		return await decodeResponse(r, version);
+	} catch (err: unknown) {
+		throw beyondGroup(err);
+	}
+}
+
+async function decodeResponse(r: Reader, version: Version): Promise<SubscribeResponse> {
 	switch (version) {
 		case Version.DRAFT_01:
 		case Version.DRAFT_02:
@@ -2098,6 +2108,10 @@ export async function decodeSubscribeResponseMaybe(
 	r: Reader,
 	version: Version,
 ): Promise<SubscribeResponse | undefined> {
-	if (await r.done()) return undefined;
-	return decodeSubscribeResponse(r, version);
+	try {
+		if (await r.done()) return undefined;
+		return await decodeResponse(r, version);
+	} catch (err: unknown) {
+		throw beyondGroup(err);
+	}
 }

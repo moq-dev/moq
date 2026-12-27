@@ -86,7 +86,9 @@ pub(crate) enum ConnectionEvent {
 	Datagram(kuic::ConnectionEvent),
 	NewIdentifiers(kuic::ConnectionEvent),
 	/// The endpoint switched sockets
-	Rebind,
+	Rebind {
+		allow_mtud: bool,
+	},
 }
 
 fn udp_transmit<'a>(t: &Transmit, buffer: &'a [u8]) -> kuic_sock::udp::Transmit<'a> {

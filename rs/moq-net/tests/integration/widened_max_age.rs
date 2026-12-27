@@ -4,7 +4,7 @@
 //! relay would: the widened SUBSCRIBE_UPDATE has the publisher re-offer the cached groups
 //! it skipped as stale, below where the copy started.
 //!
-//! Lite-06 relies on that re-offer alone: its FETCH carries no max age, so a reader asks no
+//! While live, lite-06 relies on that re-offer alone: its FETCH carries no max age, so a reader asks no
 //! fills below the start the publisher resolved from the budget.
 
 use crate::{WithMax as _, support::keys};
@@ -180,6 +180,33 @@ async fn a_fresh_reader_fills_nothing_below_its_start() {
 			if version.starts_with("moq-lite") {
 				assert_eq!(chain.fetches(), 0, "{version} relay={relay}: fetched below the start");
 			}
+		}
+	}
+}
+
+/// A live probe that discovers the recording ended must not pin a new history
+/// reader to the same last group. The feed has ended, so only a fill can go back.
+#[kio::test]
+async fn history_after_a_finished_live_join_reads_from_the_start() {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-18", "moq-transport-22"] {
+		for relay in [false, true] {
+			let chain = Chain::new(version, relay).await;
+			let _finished = chain.source.clone().finish().unwrap();
+			let mut probe = chain.read(Subscription::default()).await.ordered();
+			assert_eq!(probe.answered().await.unwrap().unwrap().group, GROUPS - 1);
+			assert_eq!(probe.finished().await.unwrap().group, GROUPS);
+			drop(probe);
+			let mut history = chain
+				.read(Subscription::default().with_ranges([Range::ALL]))
+				.await
+				.ordered();
+			let mut keys = Vec::new();
+			while let Some(mut group) = history.next_group().await.unwrap() {
+				keys.push(group.start);
+				assert!(group.read_frame().await.unwrap().is_some());
+				assert!(group.read_frame().await.unwrap().is_none());
+			}
+			assert_eq!(keys, (0..GROUPS).collect::<Vec<_>>(), "{version} relay={relay}");
 		}
 	}
 }
@@ -711,4 +738,95 @@ async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
 		}
 	}
 	assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A group starting at `ms`, in milliseconds as [`old_run_chain`]'s track counts.
+fn append_millis(source: &track::Producer, ms: u64) {
+	let frame = Frame::new(Timestamp::from_millis(ms).unwrap(), &b"x"[..]);
+	source.append_group(frame).unwrap().finish().unwrap();
+}
+
+/// A lite-07 relay between a publisher holding groups 1000, 2000, and 7000 and a viewer, and the
+/// live join under `ranges` that reads 2000 and 7000 within 5 s. Upstream gives 1000 up as `OLD`.
+/// A `warm` relay held 2000 already, so its reader hands it out rather than starts there.
+async fn old_run_chain(relay: bool, warm: bool, range: Range) -> (Chain, track::Subscriber, Vec<track::Subscriber>) {
+	let info = Info::default().with_timescale(Timescale::MILLI).with_max_age(None);
+	let chain = Chain::tracked([VERSION; 2], relay, info).await;
+	for ms in [1000, 2000, 7000] {
+		append_millis(&chain.source, ms);
+	}
+	let mut warming = Vec::new();
+	if warm {
+		let mut reader = chain
+			.read(Subscription::default().with_ranges([keys(2000..=2000)]))
+			.await;
+		let group = kio::clock::timeout(TIMEOUT, reader.recv_group()).await.unwrap();
+		assert_eq!(group.unwrap().expect("a group").start, 2000);
+		warming.push(reader);
+	}
+	let live = Subscription::default()
+		.with_ranges([range])
+		.with_max(Duration::from_secs(5));
+	let mut viewer = kio::clock::timeout(TIMEOUT, chain.read(live)).await.unwrap();
+	assert_eq!(
+		received(&mut viewer).await,
+		[2000, 7000].into(),
+		"relay={relay} warm={warm}"
+	);
+	// Past the budget of both, so handing it out folds what lies below 2000.
+	append_millis(&chain.source, 14_000);
+	assert_eq!(
+		received(&mut viewer).await,
+		[14_000].into(),
+		"relay={relay} warm={warm}"
+	);
+	(chain, viewer, warming)
+}
+
+/// A group upstream gave up as `OLD` under a live join's max delay comes back once the join
+/// widens, though the reader handed out a group above it and folded what lies below since: a warm
+/// relay serves what a cold one does.
+#[kio::test]
+async fn a_widened_reader_gets_an_old_group_it_folded_past() {
+	for relay in [false, true] {
+		for warm in [false, true] {
+			for (budget, want) in [
+				(None, [1000].into()),
+				(Some(Duration::from_secs(60)), [1000].into()),
+				// No wider than what gave it up.
+				(Some(Duration::from_secs(5)), BTreeSet::new()),
+				(Some(Duration::from_secs(3)), BTreeSet::new()),
+			] {
+				let case = format!("relay={relay} warm={warm} {budget:?}");
+				let (_chain, mut viewer, _warming) = old_run_chain(relay, warm, Range::ALL).await;
+				let update = Subscription::default().with_ranges([Range::ALL]);
+				let update = match budget {
+					Some(budget) => update.with_max(budget),
+					None => update,
+				};
+				viewer.update(update).unwrap();
+				assert_eq!(received(&mut viewer).await, want, "{case}");
+			}
+		}
+	}
+}
+
+/// A reader that widens and goes back before the group it folded past answers folds it again, and
+/// the next widening still asks for it.
+#[kio::test]
+async fn a_reader_widened_twice_gets_an_old_group_it_folded_past() {
+	let live = || Subscription::default().with_ranges([Range::ALL]);
+	for relay in [false, true] {
+		for warm in [false, true] {
+			let case = format!("relay={relay} warm={warm}");
+			let (chain, mut viewer, _warming) = old_run_chain(relay, warm, Range::ALL).await;
+			viewer.update(live()).unwrap();
+			assert!(viewer.poll_recv_group(&kio::Waiter::noop()).is_pending(), "{case}");
+			viewer.update(live().with_max(Duration::from_secs(5))).unwrap();
+			append_millis(&chain.source, 21_000);
+			assert_eq!(received(&mut viewer).await, [21_000].into(), "{case}");
+			viewer.update(live()).unwrap();
+			assert_eq!(received(&mut viewer).await, [1000].into(), "{case}");
+		}
+	}
 }

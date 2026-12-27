@@ -276,8 +276,8 @@ impl Sink {
 		self.channel.lock().unwrap().prod.heard_in(crate::ring::host())
 	}
 
-	/// How long the device takes to sound what it reads: the delay its host
-	/// reports plus one device period. `None` until the device has called back.
+	/// How long it takes to sound what the mixer reads, including limiter
+	/// lookahead, host delay and one device period. `None` without a host delay.
 	///
 	/// A player holding a playout delay counts this in it, since the sink places
 	/// audio on [`due`](Self::due)'s clock where it is heard.
@@ -648,7 +648,12 @@ mod tests {
 			assert!(Pin::new(&mut drain).poll(&mut cx).is_pending());
 		}
 		mixer.fill(&mut out, Duration::from_millis(100), crate::ring::host());
-		let left: Vec<_> = out.iter().step_by(2).copied().collect();
+		let mut heard: Vec<_> = out.iter().step_by(2).copied().collect();
+		// The 239-frame lookahead pushes the end of the fade into the next period.
+		mixer.fill(&mut out, Duration::from_millis(100), crate::ring::host());
+		heard.extend(out.iter().step_by(2).copied());
+		assert!(heard[..239].iter().all(|&x| x == 0.));
+		let left = &heard[239..];
 		assert!(left[0] > 0.);
 		assert!(left[..123].windows(2).all(|pair| pair[0] < pair[1]));
 		// The outgoing fade continues the slope of the interrupted attack.
@@ -768,6 +773,8 @@ mod tests {
 		let rms =
 			|samples: &[f32]| (samples.iter().map(|&s| s as f64 * s as f64).sum::<f64>() / samples.len() as f64).sqrt();
 		let mut out = [0.0f32; 960];
+		// The ring deducts the limiter delay from the requested playout latency.
+		mixer.latency(Some(Duration::ZERO), out.len() / 2);
 		mixer.fill(&mut out, Duration::ZERO, crate::ring::host());
 
 		// 100 ms of a quiet background, then a declared end.
@@ -798,7 +805,7 @@ mod tests {
 			until += out.len() / 2;
 		}
 		assert_eq!(until, 48_000 * 40 / 1000 + ring::fade::length(48_000) - 1);
-		assert!(out[0].abs() < 0.001 && out[2] > out[0]);
+		assert!(out[0].abs() < 0.001 && out.iter().any(|sample| *sample > 0.1));
 		for _ in 0..10 {
 			let _ = sink.write(&pcm(0.5, 480)).unwrap();
 			mixer.fill(&mut out, Duration::ZERO, crate::ring::host());

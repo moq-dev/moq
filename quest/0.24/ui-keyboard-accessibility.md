@@ -4,20 +4,20 @@
 
 Every control in both `@moq/watch` and `@moq/publish` overlays works by keyboard
 and announces its state, through one shared tabs-and-dialog helper in private
-`@moq/ui`.
+`@moq/browser/ui`.
 
 ## Plan
 
 Decided 2026-12-21 (maintainer, `/quest-import`): ✅ consolidate both settings
-panels into one shared tabs-and-dialog helper in private `@moq/ui` and fix
+panels into one shared tabs-and-dialog helper in private `@moq/browser/ui` and fix
 keyboard navigation, focus management, hide-timer keyboard activity,
 focus-preserving list updates, and state announcements together (rejected:
 patching `js/watch/src/ui/components/settings-panel.ts` and
-`js/publish/src/ui/components/settings-panel.ts` independently; leaving `js/ui`
+`js/publish/src/ui/components/settings-panel.ts` independently; leaving `js/browser/src/ui`
 without unit tests).
 
-- **Shared tabs-and-dialog helper in `@moq/ui`** (`js/ui/src/`, exported from
-  `js/ui/src/index.ts`):
+- **Shared tabs-and-dialog helper in `@moq/browser/ui`** (`js/browser/src/ui/`, exported from
+  `js/browser/src/ui/index.ts`):
   - Replace the duplicated dialog, header, tab strip, tabpanel, and open/close
     wiring in `js/watch/src/ui/components/settings-panel.ts` and
     `js/publish/src/ui/components/settings-panel.ts` with one helper used by
@@ -68,7 +68,7 @@ without unit tests).
     publish source buttons (`source-tab.ts`), and associate the Camera and
     Microphone `<select>` elements in `source-tab.ts:49-53` with their labels.
 
-Verify with unit tests in `js/ui` covering the shared tabs-and-dialog helper
+Verify with unit tests in `js/browser/src/ui` covering the shared tabs-and-dialog helper
 (arrow/Home/End roving tabindex, `Escape`, focus enter/return, `inert` when
 closed), unit tests in `js/watch` and `js/publish` using a `Manual` clock for
 the hide timer on `keydown`, focus stability across quality/caption updates, and
@@ -76,7 +76,7 @@ state/role attributes (reusing PR #12988's `fake-dom.test-util.ts` where
 helpful), plus browser keyboard checks in the Playwright `ui-dom` and
 `publish-ui` suites.
 
-Public API: none (`@moq/ui` is private and bundled into `@moq/watch` and
+Public API: none (`@moq/browser/ui` is private and bundled into `@moq/watch` and
 `@moq/publish`). Wire: none.
 
 ## Closes

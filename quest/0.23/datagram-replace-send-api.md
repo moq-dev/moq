@@ -16,7 +16,3 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ introduce `
 4. Verify with `just check` and `just test interop --all`.
 
 Public API: breaking in `0.23` (removes deprecated `Session::send_datagram`; `Session::send_datagram_buf` becomes required without changing its name or signature). Wire: none.
-
-## Required
-
-- [Add zero-copy vectored send_datagram_buf to kixel-net and moq-net transport](/quest/0.22.x/datagram-zero-copy-slices.md) - introduces `send_datagram_buf` and migrates callers first

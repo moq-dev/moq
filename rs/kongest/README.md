@@ -8,9 +8,9 @@ The controllers take explicit `kio::clock::Instant` values and never drive a run
 
 Construct controllers with `Factory::build` on an `Arc<bbr3::Config>` (`bbr3::Config::kbr()` for KBR, `bbr3::Config::default()` for BBR3), `Arc<cubic::Config>`, or `Arc<Unlimited>`, and with `lab`, `Arc<gcc::Config>` or `Arc<scream::Config>`. `Unlimited` and `Metrics` live at the crate root, and `gcc::Gcc` and `scream::Scream` in their modules.
 
-The code was extracted from [kuic](../kuic), under the same MIT or Apache-2.0 license. Cubic originated in quinn; BBR3 was ported from moq-dev/noq and carries the fixes listed in [kuic's fork history](../kuic/README.md). SCReAMv2's delay-based path was ported from draft-ietf-ccwg-rfc8298bis-screamv2 and checked against Ericsson's [reference implementation](https://github.com/EricssonResearch/scream).
+The code was extracted from [kuic](https://github.com/moq-dev/moq/tree/main/rs/kuic), under the same MIT or Apache-2.0 license. Cubic originated in quinn; BBR3 was ported from moq-dev/noq and carries the fixes listed in [kuic's fork history](https://github.com/moq-dev/moq/blob/main/rs/kuic/README.md). SCReAMv2's delay-based path was ported from draft-ietf-ccwg-rfc8298bis-screamv2 and checked against Ericsson's [reference implementation](https://github.com/EricssonResearch/scream).
 
-GCC is libwebrtc's Google Congestion Control, a delay-based controller that reads the peer's receive timestamps (draft-ietf-quic-receive-ts). `src/gcc` vendors a Rust port of WebRTC's `goog_cc` under WebRTC's BSD license, kept in [`src/gcc/LICENSE`](src/gcc/LICENSE) with its `PATENTS` grant; its module docs record the WebRTC revision it tracks and what it trims.
+GCC is libwebrtc's Google Congestion Control, a delay-based controller that reads the peer's receive timestamps (draft-ietf-quic-receive-ts). `src/gcc` vendors a Rust port of WebRTC's `goog_cc` under WebRTC's BSD license, kept in [`src/gcc/LICENSE`](https://github.com/moq-dev/moq/blob/main/rs/kongest/src/gcc/LICENSE) with its `PATENTS` grant; its module docs record the WebRTC revision it tracks and what it trims.
 
 Controller tests run with `just rs test -p kongest`, and the candidates' with `--features lab`. The per-packet benchmark runs nightly, or locally with:
 
@@ -22,6 +22,6 @@ Connection characterization and simulated transport tests remain in kuic.
 
 ## Arithmetic checks
 
-`just rs verify` in the Verus shell proves conservation of tokens and debt in [the pacer](src/pacer/bucket.rs). It checks the signed balance after each send and refill, including a datagram larger than a burst. The proof crate in `verify/` uses the production source as its crate root.
+`just rs verify` in the Verus shell proves conservation of tokens and debt in [the pacer](https://github.com/moq-dev/moq/blob/main/rs/kongest/src/pacer/bucket.rs). It checks the signed balance after each send and refill, including a datagram larger than a burst. The proof crate in `verify/` uses the production source as its crate root.
 
 `just rs kani` checks the shared pacer and delivery counters, plain BBR3 window bounds, and the response to loss and ECN marks of KBR (the default in kuic, moq-tokio, and moq-uring). Ordinary controller tests include regressions at the maximum window and counter values.

@@ -1,10 +1,10 @@
+import { Distributor, type Fanout, rotateDimensions } from "@moq/browser/video";
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
-import { Distributor, type Fanout, rotateDimensions } from "@moq/video";
-import { base64ToBytes } from "../base64.ts";
+import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { videoBuffering } from "../flow.ts";
 import {
@@ -277,6 +277,15 @@ export class Decoder {
 		this.#out.timestamp.set(undefined);
 	}
 
+	// A promotion can be undone before #runActive observes it, so release it here.
+	#deactivate(): void {
+		const active = this.#active.peek();
+		if (!active) return;
+		if (active.consumer) this.#retired = { path: active.broadcast.path, consumer: active.consumer };
+		this.#active.set(undefined);
+		active.close();
+	}
+
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
@@ -430,23 +439,18 @@ export class Decoder {
 		// Nothing is selected without a source, but a failure stays latched.
 		const deselect = () => {
 			if (this.#selection.peek().kind === "selected") this.#selection.set({ kind: "none" });
+			this.#deactivate();
+			this.#clock.reset();
 		};
 
 		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
 			// Keep the picture until the media at the new origin replaces it.
 			deselect();
-			this.#active.set(undefined);
-			this.#clock.reset();
 			return;
 		}
 
 		if (!enabled || !broadcast || !track || !playback) {
 			deselect();
-			// Close the active track when disabled (e.g. paused or not visible).
-			// The pending cleanup won't do this because it was already promoted to #active.
-			this.#active.set(undefined);
-			// Nothing arrives until it resumes, so its arrivals stop holding the clock.
-			this.#clock.reset();
 			// Pause and visibility keep the picture while the broadcast is active. Disconnecting
 			// the broadcast or removing every rendition releases it.
 			if (!broadcast || !effect.get(broadcast.out.active) || (enabled && !track)) {
@@ -459,8 +463,6 @@ export class Decoder {
 		if (!active || !key) {
 			deselect();
 			// Going offline should clear the last rendered frame.
-			this.#active.set(undefined);
-			this.#clock.reset();
 			this.#clearCurrentFrame();
 			this.#out.buffered.set([]);
 			return;
@@ -549,7 +551,7 @@ export class Decoder {
 			if (!this.#active.peek()) this.#clock.reset();
 		});
 
-		// Once promoted, #runActive closes it.
+		// Once promoted, #deactivate closes it.
 		effect.cleanup(() => {
 			if (this.#active.peek() !== rendition) rendition.close();
 		});
@@ -573,7 +575,8 @@ export class Decoder {
 				if (!caughtUp({ playhead: pendingTimestamp, active: effect.get(current.timestamp) })) return;
 			}
 
-			// Promote the rendition; #runActive will be in charge of it now.
+			// Release the outgoing rendition before promoting its replacement.
+			this.#deactivate();
 			this.#active.set(rendition);
 			// A replacement has already played its handoff picture while it was pending.
 			const frame = rendition.frame.peek();
@@ -592,16 +595,11 @@ export class Decoder {
 			return;
 		}
 
-		effect.cleanup(() => {
-			if (active.consumer) this.#retired = { path: active.broadcast.path, consumer: active.consumer };
-			active.close();
-		});
-
 		effect.run((inner) => {
 			const fault = inner.get(active.fault);
-			if (!fault) return;
+			if (!fault || active !== this.#active.peek()) return;
 			const recovering = this.#recordFault(active, fault);
-			this.#active.set(undefined);
+			this.#deactivate();
 			// A pending replacement carries video's timeline on; its parked frames must stay.
 			if (!this.#pending(this.#selection.peek(), undefined)) this.#clock.reset();
 			// Another rendition of the same stream takes over from this picture.
@@ -613,7 +611,7 @@ export class Decoder {
 		effect.run((inner) => {
 			const frame = inner.get(active.frame);
 			if (!frame) return; // A promoted track holds the previous picture until its first frame.
-			if (active.fault.peek()) return;
+			if (active !== this.#active.peek() || active.fault.peek()) return;
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
@@ -737,6 +735,7 @@ export class Decoder {
 		this.#clearCurrentFrame();
 		this.#frames.close();
 		this.#signals.close();
+		this.#deactivate();
 	}
 }
 
@@ -1124,9 +1123,7 @@ class Rendition {
 			};
 		}
 
-		// Input processing - depends on container type
-		if (this.config.container.kind === "cmaf") await this.#runCmaf(effect, sub, open);
-		else await this.#runLegacy(effect, sub, open);
+		await this.#runTrack(effect, sub, open);
 	}
 
 	// Run `task` for this track. A setup or read failure that is not its cancellation is fatal at
@@ -1144,16 +1141,10 @@ class Rendition {
 		});
 	}
 
-	async #runLegacy(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
-		const format =
-			this.config.container.kind === "loc"
-				? new Container.Loc.Format("video")
-				: this.config.container.kind === "raw"
-					? new Container.Raw.Format(this.config)
-					: this.config.container.kind === "cts"
-						? new Container.Cts.Format(this.config)
-						: new Container.Legacy.Format(this.config);
-		const consumer = this.#consume(effect, sub, format);
+	async #runTrack(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
+		const resolved = await resolveContainer(this.config, "video", effect.abort);
+		if (!resolved || effect.abort.aborted) return;
+		const consumer = this.#consume(effect, sub, resolved.format);
 
 		// Combine network jitter buffer with decode buffer
 		effect.run((inner) => {
@@ -1165,37 +1156,7 @@ class Rendition {
 		// Publish the arrival estimate for the "auto" target.
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
-		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
-		this.#configure(open());
-		this.#pump(effect, consumer, open);
-	}
-
-	async #runCmaf(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
-		const container = this.config.container;
-		if (container.kind !== "cmaf") return;
-
-		const abort = effect.abort;
-		const Cmaf = await import("@moq/hang/cmaf");
-		if (abort.aborted) return;
-
-		const initSegment = base64ToBytes(container.init);
-		const init = Cmaf.decodeInitSegment(initSegment);
-		const description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : init.description;
-
-		const consumer = this.#consume(effect, sub, new Cmaf.Format(init));
-
-		// Combine network jitter buffer with decode buffer
-		effect.run((inner) => {
-			const network = inner.get(consumer.buffered);
-			const decode = inner.get(this.#buffered);
-			this.buffered.update(() => Container.mergeBufferedRanges(network, decode));
-		});
-
-		// Publish the arrival estimate for the "auto" target.
-		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
-
-		// Configure decoder with description from catalog
-		this.#description = description;
+		this.#description = resolved.description;
 		this.#configure(open());
 		this.#pump(effect, consumer, open);
 	}

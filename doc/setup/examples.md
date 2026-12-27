@@ -18,7 +18,6 @@ migration guides.
 | Build a meeting with a roster | [Rooms](/lib/js/room), which also covers chat | [`meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts) |
 | Try a finished conferencing app | [hang.live](/bin/demo#hang-live) | [`moq-dev/hang.live`](https://github.com/moq-dev/hang.live) |
 | Send input back to a live application | [MoQ Boy](/bin/demo#moq-boy) | [`demo/boy`](https://github.com/moq-dev/moq/tree/main/demo/boy) |
-| Send input and receive live video over a direct connection | [Relay-free MoQ](/bin/demo#relay-free-interactive-video) | [`demo/relay-free`](https://github.com/moq-dev/moq/tree/main/demo/relay-free) |
 | Stream a simulator and send controls | [CARLA](/bin/demo#carla) | [`demo/carla`](https://github.com/moq-dev/moq/tree/main/demo/carla) |
 | Bring an existing media tool | [OBS](/bin/obs), [GStreamer](/bin/gstreamer), or [gateways](/bin/#gateways) | [`demo/pub`](https://github.com/moq-dev/moq/tree/main/demo/pub) |
 
@@ -32,7 +31,8 @@ README or recipe describes its tools and inputs.
 | Add a player or publisher to a web page | [Web components](/lib/js/#web-components) | [`watch.html`](https://github.com/moq-dev/moq/blob/main/demo/web/src/watch.html), [`publish.html`](https://github.com/moq-dev/moq/blob/main/demo/web/src/publish.html) |
 | Connect, discover, publish, or subscribe to raw tracks in TypeScript | [@moq/net](/lib/js/net) | [`js/net/examples`](https://github.com/moq-dev/moq/tree/main/js/net/examples) |
 | Sign and verify a token in TypeScript | [@moq/auth](/lib/js/auth) | [`sign-and-verify.ts`](https://github.com/moq-dev/moq/blob/main/js/auth/examples/sign-and-verify.ts) |
-| Publish or consume media in Rust | [Rust quick start](/lib/rs/#quick-start) | [`video.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs), [`subscribe.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/subscribe.rs) |
+| Publish or subscribe in Rust | [Rust quick start](/lib/rs/#quick-start) | [`pubsub.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/examples/pubsub.rs), [`server.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/examples/server.rs) |
+| Publish or consume media in Rust | [hang](/lib/rs/hang) | [`video.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs), [`subscribe.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/subscribe.rs) |
 | Publish a clock, serve clients, or discover broadcasts in Python | [Python](/lib/py/) | [`py/moq-rs/examples`](https://github.com/moq-dev/moq/tree/main/py/moq-rs/examples) |
 | Publish, serve, or discover broadcasts in Go | [Go](/lib/go/) | [`example_test.go`](https://github.com/moq-dev/moq/blob/main/go/wrapper/example_test.go) |
 | Publish or subscribe in Kotlin, Swift, or C++ | [Kotlin](/lib/kt/), [Swift](/lib/swift/), [C++](/lib/cpp/) | Interop clients: [`Main.kt`](https://github.com/moq-dev/moq/blob/main/test/interop/clients/kt/src/main/kotlin/Main.kt), [`main.swift`](https://github.com/moq-dev/moq/blob/main/test/interop/clients/swift/main.swift), [`main.cpp`](https://github.com/moq-dev/moq/blob/main/test/interop/clients/cpp/main.cpp) |

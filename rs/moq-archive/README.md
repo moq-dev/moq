@@ -9,10 +9,12 @@ MoQ broadcast archives on any
 
 `Producer` records every track of one broadcast under a key prefix, with no
 catalog dependency: it lists the tracks with TRACKS and subscribes to each,
-storing duration-cut objects keyed by group, frame, and timestamp. A lost
-group becomes a gap instead of a stall, a restarted producer resumes each
-track where it stopped, and an optional DVR window prunes old objects. The
-host picks the prefix and runs one producer per broadcast.
+cutting objects by size and time and keying them by group and frame. A lost
+group becomes a gap. If the store refuses a track, the producer logs the error
+and continues recording the others without marking the refused track complete.
+A restarted producer resumes each track where it stopped, and an optional DVR
+window prunes old objects. The host picks the prefix and runs one producer per
+broadcast.
 
 `Consumer` serves a stored prefix back as an ordinary broadcast: every track,
 the archived catalog included, with its original groups, frames, timescale,

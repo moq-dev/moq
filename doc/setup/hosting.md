@@ -14,7 +14,7 @@ MoQ runs over QUIC (UDP) with an optional WebSocket fallback (TCP). That changes
 | **Managed MoQ CDN** ([moq.pro](https://moq.pro)) | Shipping fast, global fan-out, on-demand transcoding | No servers, certs, or kernel tuning to manage. |
 | **Single `moq-relay` VM/container** | MVPs, internal tools, up to thousands of concurrent streams | Simple ops; bound to one region and host failure domain. See [Production](/setup/prod). |
 | **Multi-region cluster** | Global low latency, HA failover, regional ingest | Requires peer mesh config and DNS/anycast routing. See [Clustering](/bin/relay/cluster). |
-| **Direct (relay-free)** | 1:1 local/LAN tools, edge capture on a private link | Use `moq --listen` or embed `moq-net` directly; no fan-out or NAT traversal. |
+| **Direct connection** | 1:1 local/LAN tools, edge capture on a private link | Use `moq --listen` or embed `moq-net` directly; no fan-out or NAT traversal. |
 
 ## Do not put an HTTP proxy in front of `moq-relay`
 
@@ -63,6 +63,9 @@ services:
   relay:
     image: moqdev/moq-relay:latest
     command: ["/etc/moq/relay.toml"]
+    healthcheck:
+      test: ["CMD", "/entrypoint", "--healthcheck", "https://127.0.0.1/health"]
+      timeout: 3s
     ports:
       - "443:443/udp"
       - "443:443/tcp"
@@ -89,6 +92,14 @@ docker compose up -d
 Clients present `demo.jwt` to publish and play under `demo/` ([Verify](/setup/prod#verify)). Only `public.jwk` is mounted into the stack: move `private.jwk` to wherever your backend [mints tokens](/guide/auth).
 
 The `sysctls` entry is `--sysctl net.ipv4.ip_unprivileged_port_start=0` on `docker run` and `podman run`. It applies inside the container: under rootless Docker or Podman, the host also has to let your user publish port 443, with `sudo sysctl net.ipv4.ip_unprivileged_port_start=443` (persisted in `/etc/sysctl.d`).
+
+The scratch image runs the probe directly, without a shell or `curl`. Match the URL to your relay's HTTP or HTTPS listener. Omit the check for a QUIC-only relay. In a derived Dockerfile, the equivalent is
+
+```dockerfile
+HEALTHCHECK --timeout=3s CMD ["/entrypoint", "--healthcheck", "https://127.0.0.1/health"]
+```
+
+The probe requests `/health` by default and exits 0 for a 2xx response within two seconds, 1 otherwise. It bypasses proxies, refuses redirects, and skips certificate verification only on loopback so the relay can present its public certificate.
 
 On the host, allow inbound `443/udp` and `443/tcp`, and raise the UDP buffer limits, which containers can't set for themselves ([Production](/setup/prod#socket-buffers)).
 

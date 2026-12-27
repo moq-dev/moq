@@ -41,6 +41,27 @@ fn url(s: &str) -> Url {
 	s.parse().expect("valid url")
 }
 
+#[test]
+fn parsing_a_single_url_leaves_resolution_to_the_dialer() {
+	for value in [
+		"https://relay.example/anon?jwt=a,b",
+		"moqt://[::1]:4443",
+		"unix:/run/moq.sock",
+	] {
+		let addr = value.parse::<Addr>().unwrap();
+		assert_eq!(addr, Addr::new(url(value)));
+		assert_eq!(value.parse::<Addrs>().unwrap().as_slice(), [addr]);
+	}
+}
+
+#[test]
+fn parse_errors_omit_credentials() {
+	let value = "https://relay.example:bad/anon?jwt=secret";
+	let error: Error = value.parse::<Addr>().unwrap_err();
+	assert_eq!(value.parse::<Addrs>().unwrap_err(), error);
+	assert!(!error.to_string().contains("secret"));
+}
+
 /// Dial order is the order the addresses went in, and a lone URL converts
 /// implicitly so `connect(url)` keeps reading the same.
 #[test]

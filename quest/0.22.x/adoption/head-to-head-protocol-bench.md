@@ -8,7 +8,7 @@ Non-goals: gating the merge queue on wall-clock browser comparisons, using rando
 
 ## Plan
 
-Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ build this head-to-head incumbent comparison suite in its own quest alongside [public-benchmark-scorecard](/quest/0.22.x/adoption/public-benchmark-scorecard.md) (rejected: surfacing existing MoQ-only suites without head-to-head incumbent numbers).
+Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ build this head-to-head incumbent comparison suite in its own quest alongside public-benchmark-scorecard (rejected: surfacing existing MoQ-only suites without head-to-head incumbent numbers).
 
 Steps:
 
@@ -35,5 +35,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [public-benchmark-scorecard](/quest/0.22.x/adoption/public-benchmark-scorecard.md) - owns `doc/benchmarks.md` and `git.moq.dev/bench/` Headline Scorecard
 - [Performance audit](/quest/0.24/audit-perf.md) - recurring internal performance regression audit

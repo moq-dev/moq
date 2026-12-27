@@ -1,4 +1,5 @@
 use super::*;
+use crate::coding::Encode;
 use crate::frame::Frame;
 use crate::lite::test_transport::*;
 use crate::{Timestamp, broadcast};
@@ -2101,7 +2102,7 @@ fn write_group(track: &mut track::Producer, key: u64, millis: u64) {
 }
 
 /// A datagram sender for subscription 0 on `session`, stamping in milliseconds.
-fn datagram_send(version: Version, session: SinkSession) -> DatagramSend {
+fn datagram_send(version: Version, session: impl crate::transport::poll::Boxable) -> DatagramSend {
 	let session = crate::driver::Transport::new(session);
 	let group = session.send_group(crate::priority::group(3, 0));
 	DatagramSend {
@@ -2113,6 +2114,24 @@ fn datagram_send(version: Version, session: SinkSession) -> DatagramSend {
 		group,
 		stats: crate::stats::Scope::default(),
 		end: 0,
+	}
+}
+
+/// The sender, boxed adapter and memory queue must all retain the same allocation.
+#[kio::test]
+async fn datagram_payload_stays_shared_until_received() {
+	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		let (a, b) = crate::transport::memory::pair(Default::default());
+		let mut send = datagram_send(version, Arc::new(a));
+		let payload = bytes::Bytes::from(vec![7; 1024]);
+		send.send(crate::datagram::Datagram::new(Timestamp::ZERO, payload.clone()), None)
+			.unwrap();
+		assert!(!payload.is_unique(), "{version} copied the payload");
+		let Poll::Ready(Ok(body)) = b.poll_recv_datagram(&kio::Waiter::noop()) else {
+			panic!("missing datagram")
+		};
+		assert!(payload.is_unique());
+		assert_eq!(lite::Datagram::decode(body, version).unwrap().payload, payload);
 	}
 }
 

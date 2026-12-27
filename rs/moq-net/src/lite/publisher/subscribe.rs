@@ -303,7 +303,9 @@ impl Request for SubscribeServe {
 							return Poll::Ready(Ok(ControlFlow::Continue(())));
 						}
 						Poll::Ready(Ok(ControlFlow::Break(()))) => {}
-						Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+						// A read can fail with one group's verdict, as when the group placing a time start is
+						// retracted: the reset ends the others too.
+						Poll::Ready(Err(err)) => return Poll::Ready(Err(err.beyond_group())),
 						Poll::Pending if sent => return Poll::Ready(Ok(ControlFlow::Continue(()))),
 						Poll::Pending => return Poll::Pending,
 					}

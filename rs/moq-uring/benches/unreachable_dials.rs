@@ -5,7 +5,7 @@
 //! handshakes the endpoint is carrying, so the per-dial time stays flat across
 //! the `handshakes` axis.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 mod linux {
 	use std::future::Future;
 	use std::net::UdpSocket;
@@ -59,7 +59,7 @@ mod linux {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use std::{
 	fmt,
 	net::{Ipv4Addr, SocketAddr, UdpSocket},
@@ -67,30 +67,30 @@ use std::{
 	task::Poll,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use moq_uring::{Config, Worker, quic, udp};
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use swole::bench;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use linux::{Dial, dial_config, settle, v6_only};
 
 /// Handshakes in flight against unroutable destinations dialed per call.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[derive(Clone, Copy)]
 struct Case {
 	handshakes: usize,
 	destinations: u16,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 impl fmt::Display for Case {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		write!(f, "handshakes-{}/{}", self.handshakes, self.destinations)
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn cases() -> Vec<Case> {
 	[1, 256, 4096]
 		.into_iter()
@@ -106,7 +106,7 @@ fn cases() -> Vec<Case> {
 /// An endpoint carrying `handshakes` dials into a hole, and the destinations a call fails.
 ///
 /// Fields drop in order: the background dials before their endpoint, the worker last.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 struct Dials {
 	_background: Vec<Dial<'static>>,
 	unroutable: Vec<SocketAddr>,
@@ -116,7 +116,7 @@ struct Dials {
 	worker: Worker,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn dials(case: Case) -> Dials {
 	let mut worker = Worker::new(Config::default()).expect("io_uring worker");
 	let handle = worker.handle();
@@ -162,7 +162,7 @@ fn dials(case: Case) -> Dials {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[bench(args = cases(), setup = dials, items = |case: Case| case.destinations)]
 fn unreachable_dials(dials: &mut Dials) {
 	let pending = dials
@@ -174,6 +174,10 @@ fn unreachable_dials(dials: &mut Dials) {
 	assert_eq!(failed, dials.unroutable.len(), "every unroutable dial fails");
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

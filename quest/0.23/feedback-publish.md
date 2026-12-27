@@ -76,7 +76,7 @@ Public API (breaking): removes deprecated `0.22` `.echo` APIs and renames `echo`
 
 ## Required
 
-- [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip, JS, and IETF moq-transport](/quest/0.23/moq-publish.md) - provides N:1 anycast `LISTEN(prefix)` and `PUBLISH(broadcast, track)` routing, `push`/`listen` grants, and Rust/JS APIs
+- [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip and IETF moq-transport](/quest/0.23/moq-publish.md) - provides N:1 anycast `LISTEN(prefix)` and `PUBLISH(broadcast, track)` routing, `push`/`listen` grants, and Rust/JS APIs
 
 ## Related
 

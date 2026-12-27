@@ -37,6 +37,73 @@ describe("Gain", () => {
 		expect([...out.channels[0]]).toEqual(Array.from({ length: 128 }, () => 1));
 	});
 
+	test("keeps ordinary gain linear through unity", () => {
+		const gain = new Gain(0.75);
+		const frame: AudioFrame = {
+			timestamp: Duration.ZERO,
+			channels: [new Float32Array([0.25, -0.5, 1])],
+		};
+
+		expect([...gain.apply(frame, RATE).channels[0]]).toEqual([0.1875, -0.375, 0.75]);
+	});
+
+	test("soft-clips large boosts monotonically inside the audio range", () => {
+		const gain = new Gain(8);
+		const frame: AudioFrame = {
+			timestamp: Duration.ZERO,
+			channels: [new Float32Array([-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1])],
+		};
+
+		const output = [...gain.apply(frame, RATE).channels[0]];
+		expect(output.every((sample) => sample > -1 && sample < 1)).toBe(true);
+		for (let index = 1; index < output.length; index++) {
+			expect(output[index]).toBeGreaterThan(output[index - 1]);
+		}
+	});
+
+	test("is continuous at the soft-knee", () => {
+		const gain = new Gain(2);
+		const frame: AudioFrame = {
+			timestamp: Duration.ZERO,
+			channels: [new Float32Array([0.4, 0.4001])],
+		};
+
+		const output = gain.apply(frame, RATE).channels[0];
+		expect(output[0]).toBeCloseTo(0.8, 6);
+		expect(output[1] - output[0]).toBeGreaterThan(0);
+		expect(output[1] - output[0]).toBeLessThan(0.0002);
+	});
+
+	test("keeps boosted samples below the knee linear", () => {
+		const gain = new Gain(2);
+		const frame: AudioFrame = {
+			timestamp: Duration.ZERO,
+			channels: [new Float32Array([0.1, -0.25, 0.39])],
+		};
+
+		expect([...gain.apply(frame, RATE).channels[0]]).toEqual([...new Float32Array([0.2, -0.5, 0.78])]);
+	});
+
+	test("ramps across unity without a discontinuity", () => {
+		const gain = new Gain(0.8);
+		gain.set(1.2, Duration.secs(4 / RATE));
+
+		const frame = ones(4);
+		frame.channels[0].fill(0.8);
+		const output = [...gain.apply(frame, RATE).channels[0]];
+		for (let index = 1; index < output.length; index++) {
+			expect(output[index]).toBeGreaterThan(output[index - 1]);
+			expect(output[index] - output[index - 1]).toBeLessThan(0.2);
+		}
+	});
+
+	test("keeps the unity fast path zero-copy", () => {
+		const gain = new Gain();
+		const frame = ones(128);
+
+		expect(gain.apply(frame, RATE)).toBe(frame);
+	});
+
 	// Jumping straight to the target is what clicks, so the level has to walk there.
 	test("ramps toward a mute rather than jumping", () => {
 		const gain = new Gain();

@@ -180,8 +180,8 @@ fn start(chan: Arc<FrameChannel>) -> tokio::sync::oneshot::Receiver<(Lifecycle, 
 					return;
 				}
 				// SAFETY: the buffer is valid for the duration of this call.
-				if let Some(surface) = surface_frame(unsafe { sample.as_ref() }) {
-					chan.push(surface);
+				if let Some((surface, captured)) = surface_frame(unsafe { sample.as_ref() }) {
+					chan.push_at(surface, captured);
 				}
 			},
 		);

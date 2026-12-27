@@ -465,6 +465,11 @@ async fn unknown_control_types_reset_only_their_stream() {
 			vec![crate::StreamError::NotSupported.to_code()],
 			"{version} type {kind}: stream not refused"
 		);
+		assert_eq!(
+			log.stops(),
+			vec![crate::StreamError::NotSupported.to_code()],
+			"{version} type {kind}: peer's half not refused"
+		);
 	}
 }
 

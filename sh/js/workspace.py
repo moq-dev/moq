@@ -614,6 +614,22 @@ def run(action, plan):
             if name in packages:
                 path = "./" + packages[name]["directory"] + "/dist/index.js"
                 command("bun", "-e", f"await import({json.dumps(path)})")
+        for name, package in packages.items():
+            manifest = package["manifest"]
+            license = manifest.get("license", "")
+            if (
+                manifest.get("private")
+                or not isinstance(license, str)
+                or not (
+                    re.search(r"(?:^|[^A-Za-z0-9])MIT(?:[^A-Za-z0-9]|$)", license)
+                    and re.search(r"(?:^|[^A-Za-z0-9])Apache-2\.0(?:[^A-Za-z0-9]|$)", license)
+                )
+            ):
+                continue
+            dist = ROOT / package["directory"] / "dist"
+            missing = [notice for notice in ("LICENSE-APACHE", "LICENSE-MIT") if not (dist / notice).is_file()]
+            if missing:
+                raise RuntimeError(f"{name}: dist is missing {', '.join(missing)}")
 
     # Static checks and package typechecks read no dist/, so they overlap the builds and the checks
     # of their output.

@@ -297,7 +297,7 @@ pub(super) fn widens(old: Option<&Cover>, new: Option<&Cover>, span: &std::ops::
 /// A window over the reader's ranges, each under its key, a live join already placed there.
 pub(super) fn mirrored_window(reader: &Mirrored) -> Window {
 	let ranges = reader.ranges.iter().map(|(key, range)| (*key, *range));
-	Window::keyed_placed(ranges, |key| reader.placed(key), None, &Unheld)
+	Window::keyed_placed(ranges, |key| reader.placed(key), false, None, &Unheld)
 }
 
 fn count<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) {

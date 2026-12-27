@@ -16,15 +16,20 @@ hang = { path = "../../rs/hang", features = ["async"] }
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-archive = { path = "../../rs/moq-archive" }
 moq-audio = { path = "../../rs/moq-audio" }
+moq-hls = { path = "../../rs/moq-hls" }
+moq-json = { path = "../../rs/moq-json", features = ["async"] }
 moq-mux = { path = "../../rs/moq-mux", features = ["async"] }
 moq-net = { path = "../../rs/moq-net", features = ["async"] }
 moq-relay = { path = "../../rs/moq-relay" }
 moq-rtmp = { path = "../../rs/moq-rtmp" }
 moq-rtsp = { path = "../../rs/moq-rtsp" }
 moq-srt = { path = "../../rs/moq-srt", features = ["demux"] }
+moq-stats = { path = "../../rs/moq-stats", features = ["async"] }
 moq-tokio = { path = "../../rs/moq-tokio" }
 moq-transcode = { path = "../../rs/moq-transcode", default-features = false }
 moq-video = { path = "../../rs/moq-video", default-features = false, features = ["capture"] }
+moq-watch = { path = "../../rs/moq-watch", default-features = false }
+moq-webrtc = { path = "../../rs/moq-webrtc" }
 
 [lib]
 path = "lib.rs"

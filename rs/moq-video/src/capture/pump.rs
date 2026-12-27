@@ -29,6 +29,7 @@ pub(super) enum Read {
 	/// A captured frame.
 	Frame(Surface),
 	/// A captured frame with a timestamp in the device's private timeline.
+	#[cfg(feature = "capture-camera")]
 	FrameAt(Surface, moq_net::Timestamp),
 	/// No frame this turn, but the source is still live: the pump re-checks its
 	/// stop flag and calls again. X11 uses this to hold a capture (a minimized or
@@ -37,6 +38,7 @@ pub(super) enum Read {
 	#[cfg(target_os = "linux")]
 	Idle,
 	/// The source stopped producing; the stream ends and the caller reopens.
+	#[cfg(any(linux_screen, windows_camera))]
 	Done,
 }
 
@@ -98,9 +100,11 @@ where
 			while !stop.load(Ordering::SeqCst) {
 				match read(&mut source) {
 					Ok(Read::Frame(frame)) => chan.push(frame),
+					#[cfg(feature = "capture-camera")]
 					Ok(Read::FrameAt(frame, timestamp)) => chan.push_native(frame, timestamp),
 					#[cfg(target_os = "linux")]
 					Ok(Read::Idle) => {} // held: re-check the stop flag, then read again
+					#[cfg(any(linux_screen, windows_camera))]
 					Ok(Read::Done) => break, // device stopped producing frames
 					Err(err) => {
 						chan.fail(err);

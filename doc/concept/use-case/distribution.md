@@ -10,6 +10,9 @@ ordinary CDNs fan it out. Their weakness is latency: a few seconds for LL-HLS an
 network, and much more for conventional segments, with the exact figure set by
 the encoder, CDN, and player.
 
+The [HLS migration guide](/migrate/hls) shows how to keep existing HLS players
+while a MoQ player and exporter read the same broadcast.
+
 ## The problem
 
 A player downloading whole segments in sequence can get stuck waiting for

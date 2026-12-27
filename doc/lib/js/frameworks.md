@@ -11,6 +11,45 @@ description: Use @moq/watch, @moq/publish, and @moq/signals cleanly in React, Ne
 2. **Wait for registration** (`customElements.whenDefined`) before reading JS properties on a ref.
 3. **Call `el.close()` on permanent unmount** (removing an element from the DOM pauses it so re-parenting works; `close()` releases cameras, decoders, and connections, and cannot be undone).
 
+## Bundlers (Vite, Next.js, Bun)
+
+Install the packages from npm with `npm install @moq/watch @moq/publish` or
+`bun add @moq/watch @moq/publish`. No Nix setup is needed. Serve the app over
+HTTPS or on localhost. Cameras, microphones, and WebTransport require a secure context.
+
+In Vite, keep libav out of dependency pre-bundling so it can locate its worker and WebAssembly files during development:
+
+```ts
+// vite.config.ts
+import { defineConfig } from "vite";
+
+export default defineConfig({
+	optimizeDeps: { exclude: ["@moq/libav"] },
+});
+```
+
+Bundlers can separate libav from those files, breaking audio on browsers that need the codec fallback.
+Copy each package's assets before building and again after upgrades. Vite and Next.js serve
+`public/` at the site root. With `bun build --target browser`, serve these files alongside the
+bundle at the same URLs.
+
+```sh
+mkdir -p public/moq/watch public/moq/publish
+cp node_modules/@moq/watch/assets/* public/moq/watch/
+cp node_modules/@moq/publish/assets/* public/moq/publish/
+```
+
+Point each package at its directory (including the trailing slash) before starting media.
+In Next.js, run this inside an async function called by a client effect before importing the elements.
+Skip the package you don't use.
+
+```ts
+const Watch = await import("@moq/watch");
+const Publish = await import("@moq/publish");
+Watch.assets("/moq/watch/");
+Publish.assets("/moq/publish/");
+```
+
 ## React & Next.js
 
 ### Reading `@moq/signals` in React
@@ -32,17 +71,20 @@ With server rendering, create the signal in the client component, so the first c
 
 ### `<moq-watch>` component (SSR-safe)
 
-These need React 19, which passes booleans to custom elements correctly:
+Use React 19. For authenticated playback, create the [shared connection](#sharing-one-connection-across-components)
+in a client parent and pass it down. Omit `url` from the element entirely. Otherwise it can start
+its own unauthenticated connection before the effect runs.
 
 ```tsx
 "use client";
 
+import type { Net as Moq } from "@moq/watch";
 import type MoqWatchElement from "@moq/watch/element";
 import { useEffect, useRef } from "react";
 
-type Props = { url: string; name: string; muted?: boolean };
+type Props = { sharedConnection: Moq.Connection; name: string; muted?: boolean };
 
-export function MoqPlayer({ url, name, muted }: Props) {
+export function MoqPlayer({ sharedConnection, name, muted = false }: Props) {
 	const ref = useRef<MoqWatchElement | null>(null);
 
 	useEffect(() => {
@@ -53,10 +95,7 @@ export function MoqPlayer({ url, name, muted }: Props) {
 		void import("@moq/watch/element").then(async () => {
 			await customElements.whenDefined("moq-watch");
 			if (cancelled) return;
-			// Optional: attach a shared Moq.Connection (e.g. for live token rotation)
-			// el.connection = sharedConnection;
-			// Optional: a fixed delay (Duration comes from @moq/clock)
-			// el.delay = Duration.millis(300);
+			el.connection = sharedConnection;
 		});
 
 		return () => {
@@ -64,43 +103,88 @@ export function MoqPlayer({ url, name, muted }: Props) {
 			// StrictMode replays effects on a mounted element, which close() would end for good.
 			if (!el.isConnected) el.close?.();
 		};
-	}, []);
+	}, [sharedConnection]);
 
 	return (
-		<moq-watch ref={ref} url={url} name={name} muted={muted}>
+		<moq-watch ref={ref} name={name} muted={muted}>
 			<canvas style={{ width: "100%", display: "block" }} />
 		</moq-watch>
 	);
 }
 ```
 
-Add intrinsic JSX types once in `moq-elements.d.ts` so TypeScript accepts `<moq-watch>` and `<moq-publish>`. Set durations on the ref after registration instead of in JSX:
+### TypeScript JSX declarations
+
+Add this to `moq-elements.d.ts`. Type imports don't register elements. Import the matching
+`/element`, `/ui`, or `/support/element` module on the client for each tag you render.
 
 ```tsx
-import type MoqPublishElement from "@moq/publish/element";
-import type MoqWatchElement from "@moq/watch/element";
+import type Publish from "@moq/publish/element";
+import type PublishSupport from "@moq/publish/support/element";
+import type PublishUI from "@moq/publish/ui";
+import type Watch from "@moq/watch/element";
+import type WatchSupport from "@moq/watch/support/element";
+import type WatchUI from "@moq/watch/ui";
 import type { DetailedHTMLProps, HTMLAttributes } from "react";
+
+type ElementProps<T extends HTMLElement> = DetailedHTMLProps<HTMLAttributes<T>, T>;
+type MediaProps<T extends Watch | Publish> = ElementProps<T> & {
+	url?: string;
+	name?: string;
+	versions?: readonly [string, ...string[]];
+	muted?: boolean;
+	visible?: T["visible"];
+	backend?: T["backend"];
+};
+type SupportProps<T extends WatchSupport | PublishSupport> = ElementProps<T> & {
+	show?: T["show"];
+	details?: boolean;
+};
 
 declare module "react" {
 	namespace JSX {
 		interface IntrinsicElements {
-			"moq-watch": DetailedHTMLProps<HTMLAttributes<MoqWatchElement>, MoqWatchElement> & {
-				url?: string;
-				name?: string;
-				muted?: boolean;
+			"moq-watch": MediaProps<Watch> & {
 				paused?: boolean;
+				volume?: number;
+				captions?: string;
+				follow?: true;
+				mode?: Watch["mode"];
+				archive?: string;
 				delay?: "auto" | "instant";
+				"catalog-format"?: Watch["catalogFormat"];
+				"video-priority"?: number;
+				"audio-priority"?: number;
+				echo?: string;
 			};
-			"moq-publish": DetailedHTMLProps<HTMLAttributes<MoqPublishElement>, MoqPublishElement> & {
-				url?: string;
-				name?: string;
+			"moq-watch-ui": ElementProps<WatchUI>;
+			"moq-watch-support": SupportProps<WatchSupport>;
+			"moq-publish": MediaProps<Publish> & {
 				source?: "camera" | "screen" | "file";
-				muted?: boolean;
+				idle?: Publish["idle"];
+				preview?: Publish["preview"];
+				announce?: Publish["announce"];
+				stats?: boolean;
+				"echo-path"?: string;
 			};
+			"moq-publish-ui": ElementProps<PublishUI>;
+			"moq-publish-support": SupportProps<PublishSupport>;
 		}
 	}
 }
 ```
+
+React 19 sets attributes before registration and matching JS properties afterwards.
+Keep hyphenated names as written. In client rendering, a nonempty `versions` array
+becomes a comma-separated attribute or passes directly to the setter. React omits
+arrays during SSR, so configure versions on the shared connection for server-rendered players.
+
+After `await customElements.whenDefined("moq-watch")`, use the ref for these settings:
+
+- Set `el.follow = false` to disable following. React omits false attributes before
+  registration, and an absent `follow` defaults to true.
+- Assign `Duration` values from `@moq/clock` for `lookahead`, `stretch`, or a fixed delay
+  such as `el.delay = Duration.millis(300)`. Only `"auto"` and `"instant"` work as JSX delays.
 
 ## Vue & Nuxt
 

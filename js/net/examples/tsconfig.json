@@ -1,6 +1,7 @@
 {
 	"compilerOptions": {
 		"target": "ES2022",
+		"types": ["bun"],
 		"lib": ["ESNext", "DOM"],
 		"module": "ESNext",
 		"moduleResolution": "bundler",
@@ -9,5 +10,5 @@
 		"noEmit": true,
 		"skipLibCheck": true
 	},
-	"include": ["./**/*.ts"]
+	"include": ["./**/*.ts", "../examples.test.ts"]
 }

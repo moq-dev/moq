@@ -899,6 +899,78 @@ fn a_connection_counts_only_its_own_readers() {
 	assert_eq!(watched_share.rate(), Some(bps(1_000_000)));
 }
 
+/// An unread track follows connections serving another track, rather than an idle failover.
+#[test]
+fn lowest_ignores_idle_connections_when_another_serves() {
+	let primary = Connection::new(4_000_000);
+	let backup = Connection::new(1_000_000);
+	let allocator = Allocator::lowest([primary.allocator.clone(), backup.allocator.clone()]);
+
+	let (_half_broadcast, half) = track(VIDEO);
+	let _half_sub = watched_by(&half, primary.audience);
+	let _half_reservation = allocator.reserve(&half.demand(), bps(4_000_000));
+
+	let (_canvas_broadcast, canvas) = track(VIDEO);
+	let canvas_reservation = allocator.reserve(&canvas.demand(), bps(4_000_000));
+
+	// The primary serves the half-size rendition. The idle backup's 1 Mb/s estimate
+	// does not cap the unread canvas, which follows the primary's 2 Mb/s slice.
+	assert_eq!(canvas_reservation.rate(), Some(bps(2_000_000)));
+}
+
+/// Moving a viewer between renditions never hands the sender the idle backup's slice.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn lowest_wakes_on_another_tracks_first_and_last_reader() {
+	let primary = Connection::new(4_000_000);
+	let backup = Connection::new(1_000_000);
+	let _target = primary.allocator.target();
+	let allocator = Allocator::lowest([primary.allocator.clone(), backup.allocator.clone()]);
+
+	let broadcast = broadcast::Info::default().produce();
+	let half = broadcast
+		.create_track("half", track::Info::timed().with_priority(VIDEO))
+		.unwrap();
+	let canvas = broadcast
+		.create_track("canvas", track::Info::timed().with_priority(VIDEO))
+		.unwrap();
+	let _half = allocator.reserve(&half.demand(), bps(4_000_000));
+	let reservation = allocator.reserve(&canvas.demand(), bps(4_000_000));
+	let mut grant = reservation.consume();
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(1_000_000)));
+	assert!(!grant.probed());
+
+	let (woken, waiter) = Woken::new();
+	assert!(grant.poll_changed(&waiter).is_pending());
+	let half_sub = watched_by(&half, primary.audience);
+	assert!(woken.woken());
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(2_000_000)));
+	assert!(grant.probed());
+
+	// The viewer joins canvas before leaving half, then switches back the same way.
+	let canvas_sub = watched_by(&canvas, primary.audience);
+	assert!(grant.poll_changed(&waiter).is_pending());
+	drop(half_sub);
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(4_000_000)));
+	let half_sub = watched_by(&half, primary.audience);
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(2_000_000)));
+	drop(canvas_sub);
+	assert!(grant.poll_changed(&waiter).is_pending());
+
+	primary.estimate.set(None).unwrap();
+	assert_eq!(grant.changed().await.unwrap(), None);
+	assert!(!grant.probed());
+	primary.estimate.set(Some(bps(4_000_000))).unwrap();
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(2_000_000)));
+
+	let (woken, waiter) = Woken::new();
+	assert!(grant.poll_changed(&waiter).is_pending());
+	drop(half_sub);
+	assert!(woken.woken());
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(1_000_000)));
+	assert!(!grant.probed());
+}
+
 /// The connection's readers joining or leaving wake a share parked on its sibling, as demand does.
 #[kio::test]
 #[cfg(feature = "async")]
@@ -1061,4 +1133,51 @@ fn lowest_flattens() {
 	assert_eq!(registered(&allocator), 3);
 	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
 	assert_eq!(Allocator::lowest([]).reserve(&producer.demand(), bps(1)).rate(), None);
+}
+
+// Compare real reservations against a two-pass model. Select by subscription
+// first, then divide each estimate equally between its video tracks.
+proptest::proptest! {
+	#[test]
+	fn lowest_matches_readers_then_serving_then_all(
+		links in proptest::collection::vec(
+			(proptest::option::of(0u64..=10_000), proptest::bool::ANY, proptest::bool::ANY, proptest::bool::ANY),
+			0..8,
+		)
+	) {
+		let (_broadcast, half) = track(VIDEO);
+		let (_other, canvas) = track(VIDEO);
+		let mut subscriptions = Vec::new();
+		let mut targets = Vec::new();
+		let mut connections = Vec::new();
+		for &(estimate, reads_half, reads_canvas, probes) in &links {
+			let link = Connection::new(0);
+			link.estimate.set(estimate.map(bps)).unwrap();
+			if reads_half {
+				subscriptions.push(watched_by(&half, link.audience));
+			}
+			if reads_canvas {
+				subscriptions.push(watched_by(&canvas, link.audience));
+			}
+			if probes {
+				targets.push(link.allocator.target());
+			}
+			connections.push(link);
+		}
+		let allocator = Allocator::lowest(connections.iter().map(|link| link.allocator.clone()));
+		let _half = allocator.reserve(&half.demand(), bps(10_000));
+		let reservation = allocator.reserve(&canvas.demand(), bps(10_000));
+
+		let readers = links.iter().any(|link| link.2);
+		let serving = links.iter().any(|link| link.1);
+		let mut selected = links.iter()
+			.filter(|&&(_, half, canvas, _)| if readers { canvas } else { !serving || half })
+			.filter_map(|&(rate, half, _, probes)| {
+				// Half was registered first, leaving canvas the odd bit.
+				rate.map(|rate| (if half { rate.div_ceil(2) } else { rate }, probes))
+			});
+		let expected = selected.clone().map(|(rate, _)| bps(rate)).min();
+		proptest::prop_assert_eq!(reservation.rate(), expected);
+		proptest::prop_assert_eq!(reservation.consume().probed(), expected.is_some() && selected.all(|(_, probes)| probes));
+	}
 }

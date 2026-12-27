@@ -1021,7 +1021,16 @@ test("stats names a track in the catalog and reports each listed rendition while
 		name: Path.from("test.hang"),
 		stats,
 		probe,
-		sample: { at: now(), bytesSent: 2_000, bytesLost: 0, packetsLost: 0, estimatedSendRate: 1234.5 },
+		transport: "websocket",
+		sample: {
+			at: now(),
+			bytesSent: 2_000,
+			bytesLost: 0,
+			packetsLost: 0,
+			estimatedSendRate: 1234.5,
+			creditStalls: 3,
+			creditStalled: Duration.millis(27.9),
+		},
 	});
 	try {
 		const video = broadcast.video("video");
@@ -1051,6 +1060,9 @@ test("stats names a track in the catalog and reports each listed rendition while
 				age: Duration.secs(1),
 				rtt: Duration.millis(12),
 				sentBytes: 2_000,
+				transport: "websocket",
+				creditStalls: 3,
+				creditStalled: Duration.millis(27),
 				lostBytes: 0,
 				lostPackets: 0,
 				rate: 1234,

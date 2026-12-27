@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 
 use super::{BoundsExceeded, Form, varint};
 
@@ -54,17 +54,18 @@ pub trait Encode<V> {
 
 /// Appends wire primitives to a byte buffer.
 ///
-/// The buffer grows as needed, so only a value the wire cannot express fails.
+/// By default the buffer grows as needed. Fixed-size datagram headers use a slice
+/// large enough for their widest fields.
 #[derive(Debug)]
-pub struct Encoder<'a> {
-	buf: &'a mut Vec<u8>,
+pub struct Encoder<'a, B = Vec<u8>> {
+	buf: &'a mut B,
 	form: Form,
 	pub(crate) control: Option<crate::stats::Message>,
 }
 
-impl<'a> Encoder<'a> {
+impl<'a, B: BufMut> Encoder<'a, B> {
 	/// Append to `buf`, with varints in the given form.
-	pub fn new(buf: &'a mut Vec<u8>, form: Form) -> Self {
+	pub fn new(buf: &'a mut B, form: Form) -> Self {
 		Self {
 			buf,
 			form,
@@ -80,25 +81,27 @@ impl<'a> Encoder<'a> {
 
 	/// Write raw bytes.
 	pub fn slice(&mut self, v: &[u8]) {
-		self.buf.extend_from_slice(v);
+		self.buf.put_slice(v);
 	}
 
 	/// Write a single byte.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub fn u8(&mut self, v: u8) {
-		self.buf.push(v);
-	}
-
-	/// Write a bool as a 0 or 1 byte.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
-	pub fn bool(&mut self, v: bool) {
-		self.buf.push(v as u8);
+		self.buf.put_u8(v);
 	}
 
 	/// Write a varint, or fail with [`EncodeError::BoundsExceeded`] if the form cannot carry it.
 	#[inline(always)]
 	pub fn varint(&mut self, v: u64) -> Result<(), EncodeError> {
 		Ok(varint::write(v, self.form, self.buf)?)
+	}
+}
+
+impl Encoder<'_> {
+	/// Write a bool as a 0 or 1 byte.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub fn bool(&mut self, v: bool) {
+		self.buf.push(v as u8);
 	}
 
 	/// Write an optional varint: `None` as 0, and `Some(n)` as `n + 1`.

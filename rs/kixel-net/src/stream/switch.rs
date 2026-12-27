@@ -2,9 +2,12 @@
 
 use std::{
 	collections::{BTreeMap, HashMap, btree_map, hash_map},
-	num::NonZeroUsize,
-	sync::{Arc, Mutex, MutexGuard},
+	sync::{
+		Arc, Mutex, MutexGuard, Weak,
+		atomic::{AtomicBool, Ordering},
+	},
 	task::{Poll, ready},
+	time::Duration,
 };
 
 use rand::{RngExt as _, SeedableRng as _, rngs::SmallRng};
@@ -101,7 +104,12 @@ pub(crate) enum Verdict {
 pub(crate) fn answer(unsaid: Verdict) -> (Judge, Awaited) {
 	let verdict = kio::Shared::new(None);
 	let awaited = Awaited(verdict.clone());
-	(Judge { verdict, unsaid }, awaited)
+	let judge = Judge {
+		verdict,
+		unsaid,
+		load: Weak::new(),
+	};
+	(judge, awaited)
 }
 
 /// Answers a dial, once.
@@ -109,10 +117,18 @@ pub(crate) struct Judge {
 	verdict: kio::Shared<Option<Verdict>>,
 	/// What dropping it answers.
 	unsaid: Verdict,
+	/// Counts the tunnel toward the end asked, whose answer says whether that has room. It is gone
+	/// once the tunnel ended both ways.
+	load: Weak<Loaded>,
 }
 
 impl Judge {
 	pub fn settle(&mut self, verdict: Verdict) {
+		if matches!(verdict, Verdict::Accepted)
+			&& let Some(load) = self.load.upgrade()
+		{
+			load.accept();
+		}
 		let mut said = self.verdict.lock();
 		if said.is_none() {
 			*said = Some(verdict);
@@ -233,12 +249,22 @@ impl Call {
 		if let Some(retry) = &mut self.retry {
 			retry.full.push(tag);
 		}
+		// The end was never asked.
+		self.judge.load = Weak::new();
 		self.refuse(RefuseCode::NO_CAPACITY);
 	}
 }
 
 /// Answer a dial with `code`, whose bytes back would be `send`'s, or hand it to another end.
+///
+/// A relay on the way whose link is full answers with the same code as an end that is, so the end
+/// is marked for either. That costs it no more than its rank for a while.
 pub(super) fn refuse(code: RefuseCode, mut judge: Judge, send: SendStream, retry: Option<Box<Retry>>) {
+	if code == RefuseCode::NO_CAPACITY
+		&& let Some(load) = judge.load.upgrade()
+	{
+		load.refuse();
+	}
 	match retry {
 		Some(retry) if code == RefuseCode::NO_CAPACITY => retry.next(judge, send),
 		_ => judge.settle(Verdict::Refused(code)),
@@ -248,6 +274,15 @@ pub(super) fn refuse(code: RefuseCode, mut judge: Judge, send: SendStream, retry
 /// The most ends one dial is offered to, however many claim its path as cheaply: past any pool that
 /// has room but a few full ends, and what one dial costs the network at most.
 const MAX_TRIES: usize = 16;
+
+/// How long an end that had no room ranks behind the others, unless it is known to have some sooner.
+///
+/// Only the end knows when a tunnel from elsewhere leaves it, so this is what lets it back in. An
+/// end that stays full costs a dial one wasted round trip each time. Any shorter, and a dial could
+/// not get past the full ends of a large pool: asking [`MAX_TRIES`] of them a third of a second
+/// away, as far as QUIC takes a peer to be before it measures (RFC 9002, section 6.2.2), takes over
+/// five seconds, and the first must still be passed over as the next dial asks as many more.
+const FULL: Duration = Duration::from_secs(10);
 
 /// Finds a dial another end when the one it went to has no room.
 ///
@@ -279,16 +314,16 @@ impl Retry {
 				.poll_route(self.from, &mut dial, &self.tried, &self.full, &noop)
 		});
 		// It waits for no claim still on its way: it has its answer.
-		let Some(Poll::Ready(Some(Route { way, identity, .. }))) = way else {
+		let Some(Poll::Ready(Some(Route { way, load, .. }))) = way else {
 			return judge.settle(Verdict::Refused(RefuseCode::NO_CAPACITY));
 		};
 		let Some(recv) = self.replay.rewind() else {
 			return judge.settle(Verdict::Refused(RefuseCode::NO_CAPACITY));
 		};
-		let load = self.switch.loads.enter(&identity);
+		self.tried.push(load.identity().clone());
+		judge.load = load.downgrade();
 		self.replay.set_load(load.clone());
 		send.set_load(load);
-		self.tried.push(identity);
 		way.place(Call {
 			dial,
 			own: self.own,
@@ -300,72 +335,176 @@ impl Retry {
 	}
 }
 
-/// How many tunnels, or flows, a switch has on their way to each end, by which it spreads them.
+/// How many tunnels, or flows, a switch has on their way to each end, and which ends had no room
+/// lately, by which it spreads them.
 #[derive(Clone)]
 pub(crate) struct Loads(Arc<Mutex<Counts>>);
 
 struct Counts {
-	/// Those awaiting an answer included. It holds only ends that have some.
-	ends: HashMap<Identity, NonZeroUsize>,
+	/// Only those with a tunnel, or a mark.
+	ends: HashMap<Identity, End>,
+	/// How many times claims changed.
+	changes: u64,
 	rng: SmallRng,
+}
+
+struct End {
+	/// Those awaiting an answer included.
+	tunnels: usize,
+	/// What [`Counts::changes`] came to when a claim of it last changed, or later.
+	changed: u64,
+	/// It had no room, and ranks behind the others until then.
+	full: Option<Instant>,
+}
+
+impl Counts {
+	/// Change what is known of `identity`, if anything is, and forget it once nothing is left.
+	fn update(&mut self, identity: &Identity, change: impl FnOnce(&mut End)) {
+		let Some(end) = self.ends.get_mut(identity) else {
+			return;
+		};
+		change(end);
+		if end.tunnels == 0 && end.full.is_none() {
+			self.ends.remove(identity);
+		}
+	}
+
+	/// Whether `identity` had no room lately.
+	fn full(&mut self, identity: &Identity, now: Instant) -> bool {
+		self.update(identity, |end| end.full = end.full.filter(|until| now < *until));
+		self.ends.get(identity).is_some_and(|end| end.full.is_some())
+	}
 }
 
 impl Loads {
 	pub fn new(seed: u64) -> Self {
 		Self(Arc::new(Mutex::new(Counts {
 			ends: HashMap::new(),
+			changes: 0,
 			rng: SmallRng::seed_from_u64(seed),
 		})))
 	}
 
+	/// Nothing else is locked while this is: a claim changes under the node's lock, and a tunnel
+	/// ends under its pipe's.
 	fn lock(&self) -> MutexGuard<'_, Counts> {
 		self.0.lock().unwrap_or_else(|poison| poison.into_inner())
 	}
 
-	/// Count one more to `identity`.
-	pub fn enter(&self, identity: &Identity) -> Load {
-		(self.lock().ends.entry(identity.clone()))
-			.and_modify(|count| *count = count.saturating_add(1))
-			.or_insert(NonZeroUsize::MIN);
+	/// How many times claims changed, for [`Self::enter`].
+	pub fn changes(&self) -> u64 {
+		self.lock().changes
+	}
+
+	/// The claims of `changed` did, or are gone, so whether their ends have room is anyone's guess.
+	pub fn change<'a>(&self, changed: impl IntoIterator<Item = &'a Identity>) {
+		let mut counts = self.lock();
+		counts.changes += 1;
+		let changes = counts.changes;
+		for identity in changed {
+			counts.update(identity, |end| {
+				end.changed = changes;
+				end.full = None;
+			});
+		}
+	}
+
+	/// Count one more to `identity`, chosen among the claims as they were after `seen`
+	/// [changes](Self::changes).
+	pub fn enter(&self, identity: &Identity, seen: u64) -> Load {
+		let mut counts = self.lock();
+		let changed = counts.changes;
+		let end = counts.ends.entry(identity.clone()).or_insert(End {
+			tunnels: 0,
+			changed,
+			full: None,
+		});
+		end.tunnels += 1;
 		Load(Arc::new(Loaded {
 			loads: self.clone(),
 			identity: identity.clone(),
+			seen,
+			accepted: AtomicBool::new(false),
 		}))
 	}
 
 	/// Which of `ends` a dial goes to, unless there is none: of two at random, the one with fewer
 	/// tunnels. So the less loaded are preferred, and yet relays that know only their own tunnels
-	/// do not all pick the same end.
+	/// do not all pick the same end. Those that had no room lately are left for last.
 	pub fn pick(&self, ends: &[Toward]) -> Option<usize> {
 		if ends.len() < 2 {
 			return (!ends.is_empty()).then_some(0);
 		}
-		let Counts { ends: counts, rng } = &mut *self.lock();
-		let first = rng.random_range(0..ends.len());
-		let second = (first + rng.random_range(1..ends.len())) % ends.len();
-		let load = |at: usize| counts.get(&ends[at].identity);
+		let now = kio::clock::now();
+		let mut counts = self.lock();
+		let mut tier: Vec<usize> = (0..ends.len())
+			.filter(|at| !counts.full(&ends[*at].identity, now))
+			.collect();
+		if tier.is_empty() {
+			tier.extend(0..ends.len());
+		}
+		if tier.len() < 2 {
+			return tier.first().copied();
+		}
+		let first = counts.rng.random_range(0..tier.len());
+		let second = (first + counts.rng.random_range(1..tier.len())) % tier.len();
+		let (first, second) = (tier[first], tier[second]);
+		let load = |at: usize| counts.ends.get(&ends[at].identity).map_or(0, |end| end.tunnels);
 		Some(if load(second) < load(first) { second } else { first })
 	}
 }
 
 /// Counts a tunnel among [`Loads`] until its last clone drops, one for each way.
 #[derive(Clone)]
-pub(crate) struct Load(#[expect(dead_code, reason = "held for its drop")] Arc<Loaded>);
+pub(crate) struct Load(Arc<Loaded>);
+
+impl Load {
+	fn identity(&self) -> &Identity {
+		&self.0.identity
+	}
+
+	fn downgrade(&self) -> Weak<Loaded> {
+		Arc::downgrade(&self.0)
+	}
+}
 
 struct Loaded {
 	loads: Loads,
 	identity: Identity,
+	/// The changes to claims that the choice of this end knew of.
+	seen: u64,
+	/// The end took the tunnel.
+	accepted: AtomicBool,
+}
+
+impl Loaded {
+	/// The end took the tunnel, so it has room.
+	fn accept(&self) {
+		self.accepted.store(true, Ordering::Relaxed);
+		self.loads.lock().update(&self.identity, |end| end.full = None);
+	}
+
+	/// The end has no room. One whose claim changed since it was asked may by now.
+	fn refuse(&self) {
+		let until = kio::clock::now().saturating_add(FULL);
+		self.loads.lock().update(&self.identity, |end| {
+			if self.seen >= end.changed {
+				end.full = Some(until);
+			}
+		});
+	}
 }
 
 impl Drop for Loaded {
 	fn drop(&mut self) {
-		let mut loads = self.loads.lock();
-		if let hash_map::Entry::Occupied(mut count) = loads.ends.entry(self.identity.clone()) {
-			match NonZeroUsize::new(count.get().get() - 1) {
-				Some(left) => _ = count.insert(left),
-				None => _ = count.remove(),
+		let accepted = *self.accepted.get_mut();
+		self.loads.lock().update(&self.identity, |end| {
+			end.tunnels -= 1;
+			// One the end took leaves room behind, unlike one it turned away.
+			if accepted {
+				end.full = None;
 			}
-		}
+		});
 	}
 }
 
@@ -562,6 +701,10 @@ impl Switch {
 		let table = Arc::default();
 		// A simulated run replays it.
 		let loads = Loads::new(kio::clock::rng().random());
+		node.watch({
+			let loads = loads.clone();
+			move |changed| loads.change(changed.iter().map(|(_, identity)| identity))
+		});
 		(
 			Self {
 				node,
@@ -682,7 +825,7 @@ impl Switch {
 	/// claim of its path.
 	///
 	/// Of several ends that rank alike, each dial goes to one with few tunnels, and on to the next
-	/// while they have no room.
+	/// while they have no room. One that had none lately is asked last.
 	pub(super) fn poll_place(
 		&self,
 		from: Option<u64>,
@@ -694,14 +837,15 @@ impl Switch {
 		let Some(route) = ready!(self.poll_route(from, &mut pinned, &[], &[], waiter)) else {
 			return Poll::Ready(None);
 		};
-		let Route { way, identity, others } = route;
+		let Route { way, load, others } = route;
 		let own = from.is_none();
 		let buffer = buffer.unwrap_or(match &way {
 			Way::Link(exit) => exit.buffer,
 			Way::Here(..) => Limits::default().buffer,
 		});
 		let (placed, mut call) = open(pinned, own, buffer);
-		let load = self.loads.enter(&identity);
+		let identity = load.identity().clone();
+		call.judge.load = load.downgrade();
 		placed.send.set_load(load.clone());
 		call.send.set_load(load);
 		call.retry = others.then(|| {
@@ -730,30 +874,35 @@ impl Switch {
 		full: &[u64],
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Route>> {
+		let seen = self.loads.changes();
 		let mut ends = ready!(
 			self.node
 				.poll_route(tag, &dial.path, dial.node, dial.identity.as_ref(), waiter)
 		);
+		// A link may close before the node hears of it, with every end behind it.
+		let table = self.table();
 		ends.retain(|end| {
-			let blocked = match end.leg {
-				Leg::Here => false,
-				Leg::End { tag } | Leg::Onward { tag, .. } => full.contains(&tag),
+			let leads = match end.leg {
+				Leg::Here => true,
+				Leg::End { tag } | Leg::Onward { tag, .. } => !full.contains(&tag) && table.links.contains_key(&tag),
 			};
-			!blocked && !tried.contains(&end.identity)
+			leads && !tried.contains(&end.identity)
 		});
-		// A link may close before the node hears of it.
+		drop(table);
+		// Few go in between.
 		while let Some(at) = self.loads.pick(&ends) {
 			let Toward { identity, leg } = ends.swap_remove(at);
 			let Some(way) = self.way(&dial.path, &identity, leg) else {
 				continue;
 			};
-			dial.identity = Some(identity.clone());
+			let load = self.loads.enter(&identity, seen);
+			dial.identity = Some(identity);
 			dial.node = match leg {
 				Leg::Onward { node, .. } => Some(node),
 				Leg::Here | Leg::End { .. } => None,
 			};
 			let others = !ends.is_empty();
-			return Poll::Ready(Some(Route { way, identity, others }));
+			return Poll::Ready(Some(Route { way, load, others }));
 		}
 		Poll::Ready(None)
 	}
@@ -775,8 +924,8 @@ impl Switch {
 /// Where a dial goes.
 struct Route {
 	way: Way,
-	/// The end that is to answer.
-	identity: Identity,
+	/// Counts it toward the end that is to answer.
+	load: Load,
 	/// Others would do as well.
 	others: bool,
 }
@@ -939,3 +1088,6 @@ impl Timers {
 		.await
 	}
 }
+
+#[cfg(test)]
+mod tests;

@@ -23,6 +23,7 @@ import moq_ffi
 async def main() -> None:
     client = moq_ffi.MoqClient(moq_ffi.MoqClientConfig())
     session = await client.connect("https://cdn.moq.dev/anon")
+    print(session.transport())  # MoqTransport, or None while disconnected or after close
     await session.closed()
 
 

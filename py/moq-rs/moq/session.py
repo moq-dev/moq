@@ -18,6 +18,7 @@ from moq_ffi import (
     MoqViewer,
     MoqViewers,
 )
+from moq_ffi import MoqTransport as Transport
 
 from ._records import _strs
 from ._stream import _Stream
@@ -70,6 +71,14 @@ class Session:
     def state(self) -> ConnectionState:
         """Read the lifecycle phase, connect count, failure, version, and revision together."""
         return self._inner.state()
+
+    @property
+    def transport(self) -> Transport | None:
+        """The negotiated transport, or ``None`` while disconnected or after the session closes.
+
+        A client may use a different transport after reconnecting.
+        """
+        return self._inner.transport()
 
     async def state_changed(self, after: int) -> ConnectionState:
         """Wait for a revision different from ``after`` without sharing a watcher cursor.

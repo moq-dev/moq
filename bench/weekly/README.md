@@ -1,8 +1,16 @@
 # Weekly trends
 
-<https://git.moq.dev/bench/> is one static table of every weekly series,
-linked from the [reports](https://git.moq.dev/) root with every other
-report. Each row shows the newest value, its baseline, the change, and a
+The [Headline Scorecard](https://git.moq.dev/bench/) selects fixed workloads
+from this history. [headline.json](https://git.moq.dev/bench/headline.json)
+keys each measurement by the report name without the workflow artifact prefix,
+such as `size/js/watch/gzip`. Each entry gives the full history `series`, original
+`value` and `unit`, measured `commit`, and `stale` flag. The UTC date
+(`commit_recorded`) is shared by all results for that commit, including
+earlier imports. A key appears only for a selected workload measured at its
+source's newest recorded commit. The [benchmark guide](../../doc/benchmarks.md)
+also covers manual runs, which stay out of the scorecard.
+
+Below it, each weekly series shows the newest value, its baseline, the change, and a
 sparkline of the last 30 points. The baseline is the median of the
 previous 7 points. A change beyond both 10% of the baseline and 3 times those
 points' median absolute deviation is flagged, so each series' own noise sets its

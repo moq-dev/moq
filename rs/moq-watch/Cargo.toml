@@ -3,20 +3,22 @@ name = "moq-watch"
 description = "Native synced playback of Media over QUIC broadcasts"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.0.1"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "media", "live", "player", "playback"]
+keywords = ["quic", "media", "moq", "player", "playback"]
 categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 
+[package.metadata.docs.rs]
+features = ["nvidia", "v4l2", "vaapi"]
+
 [features]
-# The hardware decoders are on by default, mirroring moq-video: each dlopens its
-# driver or checks its bindings in, so none needs anything on the build host.
-# Workspace consumers opt out at the root manifest and pick per crate.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
+# moq-video includes a pure-Rust H.264 decoder. Opt into additional backends below.
+default = []
 # Android MediaCodec decode (API 26 and up).
 mediacodec = ["moq-video/mediacodec"]
 # NVDEC (Linux, dlopen'd at runtime; a no-op elsewhere).
@@ -48,8 +50,7 @@ moq-net = { workspace = true }
 moq-video = { workspace = true }
 thiserror = { workspace = true }
 # No runtime: the caller runs the player's `Driver` wherever it likes.
-tokio = { workspace = true, features = ["macros", "sync"] }
-tokio-util = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

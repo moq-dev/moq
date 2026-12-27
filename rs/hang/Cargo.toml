@@ -1,15 +1,16 @@
 [package]
 name = "hang"
-description = "Media over QUIC"
+description = "Media over QUIC catalogs and frame containers for live audio and video"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/lib/rs/hang"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.8"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [package.metadata.docs.rs]
@@ -18,14 +19,14 @@ features = ["async"]
 [features]
 default = []
 # Generated async wrappers for the poll methods, and `Catalog::subscribe`. Enable where you `.await` them.
-async = ["kio/async"]
+async = ["kio/async", "moq-net/async", "moq-json/async"]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
 _fuzz = []
 
 [dependencies]
 bytes = { workspace = true }
 hex = { workspace = true }
-kio = { workspace = true, features = ["runtime"] }
+kio = { workspace = true }
 moq-json = { workspace = true }
 moq-msf = { workspace = true }
 moq-net = { workspace = true }
@@ -43,8 +44,9 @@ features = ["from", "display", "debug"]
 anyhow = { workspace = true }
 # Compile the async API used by the tests.
 hang = { path = ".", features = ["async"] }
+kio = { path = "../kio", features = ["sim"] }
 moq-mux = { path = "../moq-mux", features = ["async"] }
-moq-tokio = { path = "../moq-tokio" }
+moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "fs"] }
 url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
@@ -55,6 +57,14 @@ workspace-hack = { path = "../workspace-hack" }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
+
+[[example]]
+name = "video"
+test = true
+
+[[example]]
+name = "subscribe"
+test = true
 
 [lints]
 workspace = true

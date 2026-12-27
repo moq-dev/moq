@@ -944,9 +944,20 @@ impl Producer {
 	///
 	/// Pass the end as soon as it is known: `start + 1` on an untimed track, or the next group's start
 	/// when timestamps follow a fixed cadence. Otherwise hold the group until the next append and pass
-	/// that group's start, so no gap is left to report skipped. A track's last group ends at its
-	/// [`latest`](Self::latest) timestamp. An earlier group may close there too, but its content then
-	/// counts as over at once: a later time seek passes it by, and it ages from that timestamp.
+	/// that group's start, so no gap is left to report skipped. Closing an earlier group at its
+	/// [`latest`](Self::latest) timestamp makes later time seeks pass it by.
+	///
+	/// For the final group, pass the exclusive presentation end as `u64` ticks in the track's
+	/// timescale, or the next key on an untimed track. If the duration is unknown, the last
+	/// timestamp is accepted but a seek at that time can skip the group.
+	/// ```
+	/// # let broadcast = moq_net::broadcast::Info::new().produce();
+	/// # let track = broadcast.create_track("data", None).unwrap();
+	/// # let group = track.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), "hi"))?;
+	/// let end = group.latest().map_or(group.start + 1, |t| t.value());
+	/// group.finish_at(end)?;
+	/// # Ok::<(), moq_net::Error>(())
+	/// ```
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
 		// Held from the check through the end, so no group starts inside the span meanwhile.
 		let _hold = kio::hold();
@@ -1047,11 +1058,14 @@ impl Producer {
 	/// retired read verdicts and preserve skipped keys across replay. A no-op once the copy already
 	/// ended, such as by eviction, as in JS.
 	pub fn skip(self) {
-		if self.handle.abort_unfinished(Error::Stream(StreamError::Skip))
-			&& let Some(track) = self.handle.cache.track()
-		{
+		if self.handle.is_ended() {
+			return;
+		}
+		// The track first, so whoever the abort wakes finds the start skipped.
+		if let Some(track) = self.handle.cache.track() {
 			track::TrackState::skip_group(&track, self.start);
 		}
+		self.handle.abort_unfinished(Error::Stream(StreamError::Skip));
 	}
 
 	/// Fail the group with a frame that another copy of it holds differently, and tell the
@@ -1140,7 +1154,8 @@ impl Producer {
 		self.handle.frame_count()
 	}
 
-	/// The highest timestamp written so far, or `None` before a timed frame.
+	/// The highest timestamp written so far, already rescaled to the track's timescale,
+	/// or `None` before a timed frame or on an untimed track.
 	///
 	/// A group's timestamps never decrease, so a timed frame below it is refused.
 	pub fn latest(&self) -> Option<Timestamp> {

@@ -94,6 +94,56 @@ async fn timestamp_is_captured_before_queued_delay() {
 	);
 }
 
+#[kio::test]
+async fn callback_delay_does_not_move_capture_time() {
+	let chan = FrameChannel::new();
+	let host = Duration::from_secs(10);
+	for (id, pts, delay) in [(1, 20, 0), (2, 40, 40), (3, 90, 0)] {
+		let captured = host + Duration::from_millis(pts);
+		let arrived = captured + Duration::from_millis(delay);
+		kio::clock::sleep_until(chan.epoch.saturating_add(arrived - host)).await;
+		chan.push_at(frame(id), captured_at(Some(captured), Some(arrived), Instant::now()));
+		assert_eq!(next(&chan).await, (id, u128::from(pts)));
+	}
+}
+
+#[kio::test]
+async fn camera_pts_cannot_rewind_after_arrival_fallback() {
+	let chan = FrameChannel::new();
+	kio::clock::sleep(Duration::from_millis(50)).await;
+	let now = Instant::now();
+	let host = Some(Duration::from_secs(10));
+	chan.push_at(frame(1), captured_at(None, host, now));
+	assert_eq!(next(&chan).await, (1, 50));
+	for (id, pts) in [(2, 9_960), (3, 9_960), (4, 9_950)] {
+		chan.push_at(frame(id), captured_at(Some(Duration::from_millis(pts)), host, now));
+		let frame = chan.recv().await.unwrap().unwrap();
+		assert_eq!(frame.timestamp.as_micros().unwrap(), 50_000 + u128::from(id - 1));
+	}
+}
+
+#[test]
+fn invalid_host_times_fall_back_to_arrival() {
+	let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
+	let early = Some(Duration::from_secs(1));
+	let late = Some(Duration::from_secs(3));
+	assert_eq!(captured_at(early, None, now), now);
+	assert_eq!(captured_at(late, early, now), now);
+	assert_eq!(captured_at(early, late, now), now);
+}
+
+#[test]
+fn live_pts_can_look_back_as_far_as_the_first_frame_wait() {
+	let now = Instant::ZERO.saturating_add(Duration::from_secs(60));
+	let pts = Some(Duration::ZERO);
+	assert_eq!(
+		now - captured_at(pts, Some(FIRST_FRAME_TIMEOUT), now),
+		FIRST_FRAME_TIMEOUT
+	);
+	let stale = FIRST_FRAME_TIMEOUT + Duration::from_nanos(1);
+	assert_eq!(captured_at(pts, Some(stale), now), now);
+}
+
 #[tokio::test]
 async fn native_timestamps_keep_deltas_without_exposing_the_device_epoch() {
 	let chan = FrameChannel::new();

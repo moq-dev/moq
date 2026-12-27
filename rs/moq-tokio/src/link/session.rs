@@ -184,10 +184,17 @@ impl poll::Session for Session {
 		}))
 	}
 
-	fn send_datagram(&self, payload: Bytes, send: poll::SendOptions<'_, SendGroup>) -> Result<(), SessionError> {
+	fn send_datagram(&self, mut payload: Bytes, send: poll::SendOptions<'_, SendGroup>) -> Result<(), SessionError> {
+		self.send_datagram_buf(&mut payload, send)
+	}
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
+		send: poll::SendOptions<'_, SendGroup>,
+	) -> Result<(), SessionError> {
 		match &self.0 {
-			Kind::Quic(session) => poll::Session::send_datagram(session, payload, options(send, SendGroup::quic))?,
-			Kind::Qmux(session) => poll::Session::send_datagram(session, payload, options(send, SendGroup::qmux))?,
+			Kind::Quic(session) => poll::Session::send_datagram_buf(session, payload, options(send, SendGroup::quic))?,
+			Kind::Qmux(session) => poll::Session::send_datagram_buf(session, payload, options(send, SendGroup::qmux))?,
 		}
 		Ok(())
 	}

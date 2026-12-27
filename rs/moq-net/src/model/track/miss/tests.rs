@@ -194,7 +194,7 @@ async fn an_adopted_stale_verdict_stands_while_no_group_of_it_gets_a_wider_budge
 	let mut varied = |at| {
 		let ranges = [(0, join(budget)), (1, join(budget * 2))];
 		let placed = |key| Some(if key == 0 { 1 } else { at });
-		let varied = Window::keyed_placed(ranges, placed, None, &Unheld).budget();
+		let varied = Window::keyed_placed(ranges, placed, false, None, &Unheld).budget();
 		assert!(!varied.is_uniform() && varied.at(1) == budget && varied.widest() == budget * 2);
 		let varied = drift(varied);
 		let left = misses.unanswered(&state, 1..3, &varied);
@@ -656,7 +656,7 @@ async fn a_run_past_the_max_age_is_named_and_taken_back_in_parts() {
 		..Range::from(Start::Time(0))
 	};
 	let ranges = [(0, history), (1, Range::from(Start::live(Some(max))))];
-	let asked = Window::keyed_placed(ranges, |_| Some(0), None, &Unheld).budget();
+	let asked = Window::keyed_placed(ranges, |_| Some(0), false, None, &Unheld).budget();
 	let drift = |asked: Budget, bound| Drift {
 		budget: asked.clone().clamped(bound),
 		naming: bound.map(|_| asked.clone()),
@@ -1373,7 +1373,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 				}
 				let placed = [next(KEYS), next(KEYS)];
 				let joining = |key: u64| Some(placed[key as usize]);
-				Window::keyed_placed(ranges, joining, None, &Unheld).budget()
+				Window::keyed_placed(ranges, joining, false, None, &Unheld).budget()
 			}
 		};
 		let servable = Servable {

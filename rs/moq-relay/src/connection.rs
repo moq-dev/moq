@@ -207,9 +207,10 @@ impl<R: Incoming> Serving<R> {
 		let admission = std::sync::Arc::new(request.admission(&lifecycle.auth));
 		let admit = {
 			let pacer = request.pacer();
+			let remote = lifecycle.sessions.as_ref().and_then(|_| request.live_remote());
 			let admission = admission.clone();
 			let lifecycle = lifecycle.clone();
-			async move { lifecycle.admit(&admission, pacer).await }
+			async move { lifecycle.admit(&admission, pacer, remote).await }
 		};
 		// Abandoned at the drain deadline, so the deadline bounds this task and its
 		// socket like it bounds a session, and at the handshake deadline, so a peer
@@ -432,6 +433,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
+		remote: Option<moq_tokio::server::RemoteAddr>,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		// Peer-controlled fields are recorded escaped rather than displayed raw.
 		self.span
@@ -441,7 +443,7 @@ impl Lifecycle {
 			self.span
 				.record("implementation", tracing::field::debug(implementation));
 		}
-		let admitted = self.shutdown.admit(self.authorize(request, pacer)).await;
+		let admitted = self.shutdown.admit(self.authorize(request, pacer, remote)).await;
 		// Cluster admission records its own refusals; LAN and drain refusals are recorded here.
 		if let Err(err) = &admitted
 			&& let Some(refusal) = err.refusal
@@ -455,6 +457,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
+		remote: Option<moq_tokio::server::RemoteAddr>,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
 			let Some(presented) = cluster::Cluster::lan_credential(&request.path) else {
@@ -491,7 +494,7 @@ impl Lifecycle {
 		}
 		// Before the decider is asked, so a push while it answers is kept for the session.
 		let sessions = self.sessions.as_ref();
-		let registration = sessions.map(|sessions| sessions.admitting(request.clone()));
+		let registration = sessions.map(|sessions| sessions.admitting(request.clone(), remote));
 		let admitted = self
 			.cluster
 			.admit_session(&self.auth, request.clone(), pacer)
@@ -532,6 +535,13 @@ impl Lifecycle {
 /// While either drain runs, the lease stays enforced: other credentials still narrow,
 /// expire, or close the session, and in-band AUTH requests keep being verified.
 ///
+/// A client session that starts or stops publishing has its lease re-checked with
+/// [`publishing`](moq_auth::Request::publishing), so the decider can cap concurrent
+/// publishers. That counts announcements in the session's stats context, which
+/// [`Cluster::scope`](cluster::Cluster::scope) attaches, and a caller scoping its own session
+/// attaches to the request and [the lease](auth::Lease::with_stats). A cluster link is never
+/// re-checked for it.
+///
 /// The session handle is `Send + Sync` whatever transport carries it, so this
 /// runs on the shared runtime even for sessions a pinned QUIC worker drives.
 pub fn supervise(
@@ -554,6 +564,7 @@ fn hold(
 		registration.established(&session, &lease);
 	}
 	serving.admitted(&lease);
+	let mut publishing = Publishing::new(&lease);
 	let mut lease = lease.authorizing(session.handle());
 	let stats = lease.stats.clone();
 	let mut shutdown = serving.shutdown.clone();
@@ -584,7 +595,7 @@ fn hold(
 							// the grant's expiry.
 							tracing::info!("lease asks the session to reconnect; draining session");
 							let drain = serving.reconnect(&session);
-							Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect)).await
+							Box::pin(draining(&session, &mut lease, &registration, &mut publishing, drain, moq_auth::lease::Reason::Reconnect)).await
 						}
 						auth::Ended::Close(why) => {
 							tracing::info!(?why, "lease ended, closing session");
@@ -615,12 +626,13 @@ fn hold(
 					// machine runs on its own, so the GOAWAY still reaches the wire while
 					// we wait here, and the drain deadline closes it if the peer stays.
 					let drain = serving.drain(&session);
-					let why = Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown)).await;
+					let why = Box::pin(draining(&session, &mut lease, &registration, &mut publishing, drain, moq_auth::lease::Reason::Shutdown)).await;
 					let reported = lease.reported();
 					lease.conclude(why, session.bytes());
 					break (Ok(()), reported);
 				}
 				() = nudged(&registration) => lease.revalidate(),
+				now = publishing.changed() => lease.set_publishing(now),
 			}
 		};
 		// Abort requests are executed by the driver, so observe the transport close first.
@@ -645,6 +657,7 @@ async fn draining(
 	session: &Session,
 	lease: &mut auth::Lease,
 	registration: &Option<crate::session::Registration>,
+	publishing: &mut Publishing,
 	drain: impl std::future::Future<Output = ()>,
 	drained: moq_auth::lease::Reason,
 ) -> auth::Verdict {
@@ -670,7 +683,35 @@ async fn draining(
 				}
 			},
 			() = nudged(registration) => lease.revalidate(),
+			now = publishing.changed() => lease.set_publishing(now),
 		}
+	}
+}
+
+/// Whether a client session holds any broadcast announced to this relay.
+struct Publishing {
+	/// `None` for a cluster link, which forwards what other sessions publish.
+	stats: Option<moq_net::stats::Session>,
+	seen: bool,
+}
+
+impl Publishing {
+	fn new(lease: &auth::Lease) -> Self {
+		Self {
+			stats: lease.granted().link.is_none().then(|| lease.stats.clone()),
+			seen: false,
+		}
+	}
+
+	/// Resolves with the new state once the session's first broadcast starts or its last ends.
+	/// One that starts and ends between polls is not a change.
+	async fn changed(&mut self) -> bool {
+		let Some(stats) = &self.stats else {
+			return std::future::pending().await;
+		};
+		let seen = self.seen;
+		self.seen = kio::wait(|waiter| stats.poll_publishing(waiter, seen)).await;
+		self.seen
 	}
 }
 

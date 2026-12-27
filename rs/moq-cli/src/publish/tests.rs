@@ -538,9 +538,7 @@ async fn ts_passthrough_crosses_a_real_relay() {
 	let ready = fixture.relay.ready();
 	tokio::spawn(fixture.relay.run());
 	ready.wait().await.unwrap();
-	let net = crate::Net {
-		quic: Default::default(),
-	};
+	let net = crate::Net::default();
 	let url = fixture.url.to_string();
 	let client = || {
 		let cli = crate::args::Invocation::try_parse_from([
@@ -1276,7 +1274,7 @@ async fn a_finished_import_serves_its_tracks_for_the_linger() {
 /// once the import is dropped mid-stream, either way after waiting out its follow.
 #[tokio::test(start_paused = true)]
 async fn an_export_fails_only_when_its_import_is_dropped() {
-	use crate::subscribe::{Subscribe, SubscribeArgs, SubscribeFormat};
+	use crate::subscribe::{ExportMode, Subscribe, SubscribeArgs, TsMode};
 	use tokio::io::AsyncWriteExt;
 
 	#[derive(Clone, Copy, Debug, PartialEq)]
@@ -1336,24 +1334,22 @@ async fn an_export_fails_only_when_its_import_is_dropped() {
 			let mut following = consumer.follow("demo", None).unwrap();
 			let resolved = following.available().await.unwrap().unwrap();
 			let args = SubscribeArgs {
-				format: SubscribeFormat::Ts,
-				max_delay: None,
-				delay: None,
-				follow: FOLLOW,
-				stitch: false,
-				fragment_duration: None,
-				mux_rate: None,
-				tracks: Vec::new(),
-				passthrough: false,
-				rtp: None,
-				output: None,
+				mode: ExportMode::Ts {
+					delay: None,
+					follow: FOLLOW,
+					stitch: false,
+					mode: TsMode::Semantic {
+						mux_rate: None,
+						tracks: Vec::new(),
+					},
+				},
 				catalog: None,
 				select: Default::default(),
 			};
 			let source = moq_mux::Source::new(consumer, resolved);
 			let mut output = Vec::new();
-			let result = Subscribe::new(source, moq_mux::catalog::CatalogFormat::Hang, args)
-				.write_ts(&mut output)
+			let result = Subscribe::new(source, moq_mux::catalog::CatalogFormat::Hang)
+				.run(args, &mut output)
 				.await;
 			(result, output, kio::clock::now())
 		};

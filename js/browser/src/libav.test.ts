@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as Libav from "@kixelated/libavjs-webcodecs-polyfill";
 import * as Catalog from "@moq/hang/catalog";
 import { polyfill } from "./libav";
 
@@ -34,6 +35,29 @@ function power(samples: Float32Array, frequency: number): number {
 	}
 	return prev * prev + prev2 * prev2 - coeff * prev * prev2;
 }
+
+// First, since the page keeps the polyfill once it loads. Each failure leaves the next load to try again.
+test("a fallback that can't load says where to host its files", async () => {
+	// What libav.js rejects with when its worker's script is missing.
+	const cause = new Error("undefined");
+	const load = spyOn(Libav, "load").mockRejectedValue(cause);
+	try {
+		for (const [base, expected] of [
+			[undefined, ["assets/*", "Watch.assets(", "Publish.assets(", "optimizeDeps.exclude"]],
+			[new URL("https://example.com/moq/"), ["assets/*", "https://example.com/moq/"]],
+		] as const) {
+			const error = await polyfill(base).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			if (!(error instanceof Error)) throw new Error("expected the load to fail");
+			for (const part of expected) expect(error.message).toContain(part);
+			expect(error.cause).toBe(cause);
+		}
+	} finally {
+		load.mockRestore();
+	}
+});
 
 test("the fallback decodes AAC without a native AudioDecoder", async () => {
 	// The premise: Bun ships no WebCodecs, so this runs entirely on the libav fallback.

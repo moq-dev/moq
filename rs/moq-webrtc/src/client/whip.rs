@@ -23,7 +23,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		return Err(Error::NoRenditions);
 	}
 
-	let socket = session::bind_udp(client.policy.clone()).await?;
+	let socket = session::bind_udp(client.policy.clone())?;
 	// Restrict to codecs the catalog can actually source so the remote
 	// answer doesn't pick a codec we have no rendition for.
 	let mut rtc = session::rtc_with_codecs(&codecs);

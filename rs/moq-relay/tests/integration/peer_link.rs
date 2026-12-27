@@ -586,10 +586,10 @@ impl poll::Session for Unread {
 
 	fn send_datagram(
 		&self,
-		payload: bytes::Bytes,
+		mut payload: bytes::Bytes,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), memory::Error> {
-		self.0.send_datagram(payload, options)
+		self.0.send_datagram_buf(&mut payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, memory::Error>> {
@@ -781,6 +781,15 @@ async fn runner_cancels_a_redial_and_drains_the_only_predecessor() {
 	kio::clock::sleep(moq_net::reconnect::Backoff::default().healthy).await;
 	old.goaway(moq_net::goaway::Goaway::new()).unwrap();
 	let pending = runner.next().await;
+	// Nothing replaced it, so it still serves past the handover and drains like a live session.
+	kio::clock::sleep(cluster::PeerLinkConfig::default().handover * 2).await;
+	let accepted = node.shutdown.serve();
+	node.trigger.start();
+	kio::wait(|waiter| old.draining().poll(waiter))
+		.await
+		.expect("predecessor GOAWAY");
+	assert!(futures_util::poll!(Box::pin(old.closed())).is_pending());
+	drop(accepted);
 	runner.stop(&node).await;
 	assert!(pending.is_closed());
 	old.closed().await;

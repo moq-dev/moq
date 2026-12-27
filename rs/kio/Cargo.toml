@@ -3,6 +3,7 @@ name = "kio"
 description = "Poll-native async shared state, a deterministic clock and simulator, and state-machine macros."
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/lib/rs/kio"
 license = "MIT OR Apache-2.0"
 
 version = "0.7.5"

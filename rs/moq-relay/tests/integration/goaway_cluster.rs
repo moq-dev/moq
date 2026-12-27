@@ -93,7 +93,7 @@ fn cluster_migrates_on_upstream_goaway() {
 #[test]
 fn cluster_diamond_goaway_seamless_failover() {
 	memory::run_reaching(
-		&["a session told GOAWAY serves until its replacement does"],
+		&["a drained session serves until its replacement does"],
 		cluster_diamond_goaway_seamless_failover_inner,
 	);
 }
@@ -667,18 +667,17 @@ async fn connect_once(client: moq_tokio::Client, url: String) -> moq_tokio::Resu
 }
 
 #[test]
-fn goaway_handover_is_enforced_while_the_replacement_dial_hangs() {
-	memory::run(goaway_handover_is_enforced_while_the_replacement_dial_hangs_inner);
+fn a_drained_session_outlives_a_replacement_dial_that_hangs() {
+	memory::run(a_drained_session_outlives_a_replacement_dial_that_hangs_inner);
 }
 
-/// The handover deadline has to hold across the replacement dial, not just across
-/// the sleeps around it.
+/// Nothing serves in the old session's place until a replacement is established, so its
+/// handover must not end it while the dial hangs. Its peer still can.
 ///
 /// A GOAWAY off a healthy session goes straight into the replacement dial with the
 /// old one still draining. Redirect that dial at a host that never answers, so the
-/// handshake hangs, and the predecessor must still be
-/// closed on schedule rather than held for as long as the dial takes.
-async fn goaway_handover_is_enforced_while_the_replacement_dial_hangs_inner() {
+/// handshake hangs.
+async fn a_drained_session_outlives_a_replacement_dial_that_hangs_inner() {
 	let net = Net::new();
 	let mut accepted = net.upstream("upstream", &sim::relay_origin());
 	// Never answers: the dial hangs in the transport handshake.
@@ -692,8 +691,8 @@ async fn goaway_handover_is_enforced_while_the_replacement_dial_hangs_inner() {
 	// redirect path instead, whose sleep polls the drain either way.
 	let healthy = Duration::from_millis(100);
 	config.backoff.healthy = Some(healthy.into());
-	// Past the handover, so only the handover can end the old session.
-	assert!(config.resolve().timeout.is_none_or(|timeout| timeout > handover));
+	// Longer than the test holds it, so the dial hangs throughout.
+	assert!(config.resolve().timeout.is_none_or(|timeout| timeout > handover * 10));
 
 	let connection = within(
 		"client connects",
@@ -708,27 +707,33 @@ async fn goaway_handover_is_enforced_while_the_replacement_dial_hangs_inner() {
 	// dial rather than sleeping first.
 	kio::clock::sleep(healthy).await;
 
-	// Send the client somewhere that will never finish handshaking. No wire timeout:
-	// our own `--connect-goaway-handover` is then the only thing bounding the old session.
+	// Send the client somewhere that will never finish handshaking.
 	server_session
 		.goaway(moq_net::goaway::Goaway::redirect(net.url("black-hole")))
 		.expect("send goaway");
-	let sent = kio::clock::now();
-
-	// The handover deadline is set before the replacement dial starts, so once the
-	// dial reaches the black hole, passing the handover must close the predecessor
-	// while the dial still hangs.
 	let _held = within("the replacement dial reaches the black hole", black_hole.next())
 		.await
 		.expect("the black hole stopped accepting");
-	within("the old session closes", server_session.closed()).await;
-	// The handover counts from the GOAWAY's arrival, one link after it was sent; the
-	// close itself skips the latency.
-	let bound = handover + sim::LATENCY;
+	kio::clock::sleep(handover * 5).await;
 	assert!(
-		sent.elapsed() <= bound,
-		"the old session outlived its {handover:?} handover by {:?}: the replacement dial was never interrupted to enforce it",
-		sent.elapsed() - handover
+		server_session.poll_closed(&kio::Waiter::noop()).is_pending(),
+		"the only session serving closed"
+	);
+	let monitor = connection.monitor();
+	let state = monitor.state();
+	assert!(
+		matches!(state.phase, moq_tokio::connection::Phase::Migrating { .. }),
+		"{state:?}"
+	);
+
+	// The peer's own deadline is what ends it.
+	server_session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+	let state = within("the client goes offline", monitor.state_changed(state.revision))
+		.await
+		.expect("the client keeps dialing");
+	assert!(
+		matches!(state.phase, moq_tokio::connection::Phase::Disconnected { .. }),
+		"{state:?}"
 	);
 
 	drop(connection);

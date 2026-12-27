@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DefaultTheme, SiteConfig } from "vitepress";
 import { parse, stringify } from "yaml";
@@ -6,8 +6,48 @@ import { linkedPage, type SidebarEntry, sidebarEntries } from "./sidebar";
 
 const DOMAIN = "https://doc.moq.dev";
 
-// Inlining the API reference's 1.2 MB of signatures would more than double llms-full.txt.
-const API = "lib/js/api/";
+const ROUTER = `## Start Here (Decision Tree)
+
+- Browser playback or capture? Start with \`<moq-watch>\` or \`<moq-publish>\`. For custom UI use \`@moq/watch\` or \`@moq/publish\`.
+- Handling encoded media? Use \`hang\` or \`@moq/hang\` for catalogs and containers, and \`moq-mux\` for format conversion.
+- Sending data? Use \`moq-json\` or \`@moq/json\` for JSON, or \`moq-net\` with \`moq-tokio\` or \`@moq/net\` for raw tracks.
+- Running a relay? Read Operations. Implementing the wire protocol? Read Drafts.
+
+## Scoped Bundles
+
+- [Rust](${DOMAIN}/llms-rs.txt) - core concepts, auth, media and crates
+- [TypeScript](${DOMAIN}/llms-js.txt) - the same concepts and guides, npm packages and public signatures
+- [Operations](${DOMAIN}/llms-ops.txt) - installation, hosting, troubleshooting and command guides
+- [Drafts](${DOMAIN}/llms-drafts.txt) - wire specifications
+- [Full guides](${DOMAIN}/llms-full.txt) - across languages, excluding drafts and detailed TypeScript reference pages
+
+## Retired / Wrong Names (Do NOT Use)
+
+- \`moq-lite\` (crate) / \`@moq/lite\` → \`moq-net\` + \`moq-tokio\` / \`@moq/net\`
+- \`moq-native\` → \`moq-tokio\`
+- \`moq-token\` → \`moq-auth\`
+- \`moq-karp\` → \`hang\` + \`moq-mux\`
+- \`moq-rtc\` → \`moq-webrtc\`
+- \`moq-sock\` → \`kuic-sock\`
+- \`moq-pattern\` / \`@moq/pattern\` → \`moq_net::{Prefix, Prefixes}\` / \`@moq/net/prefix\`
+- \`moq-flate\` / \`@moq/flate\` → \`track::Info::compression\` / \`compression\` on the track
+- \`moq-loc\` / \`@moq/loc\` → \`moq-mux\` / \`@moq/hang\`
+- For MoQ clients, skip \`web-transport\`, \`web-transport-quinn\`, \`noq\` and \`@fails-components/webtransport\`. Use \`moq-tokio\` in Rust or \`@moq/web-transport\` for a JS WebTransport polyfill.`;
+
+const CONCEPTS = new Set([
+	"concept/moq-lite.md",
+	"concept/hang.md",
+	"concept/identity.md",
+	"concept/time-addressing.md",
+]);
+const SETUP = new Set([
+	"setup/install.md",
+	"setup/hosting.md",
+	"setup/prod.md",
+	"setup/redundancy.md",
+	"setup/troubleshooting.md",
+	"setup/upgrade.md",
+]);
 
 type Page = { title: string; description?: string; path: string; body: string };
 
@@ -16,11 +56,7 @@ export function markdownPath(page: string): string {
 	return page.replace(/\/index\.md$/, ".md");
 }
 
-/**
- * Writes the Markdown copies agents read: `llms.txt` (an index in sidebar order), `llms-full.txt`
- * (every page inline), and a `.md` twin of each page. The home page is a Vue layout, so its twin
- * is the index.
- */
+/** Write the index, bundles and Markdown twin of each page in sidebar order. */
 export function writeLlms({
 	pages: files,
 	rewrites,
@@ -52,11 +88,11 @@ export function writeLlms({
 	const sections = groups.map((group) => section(group, 3, left)).filter(Boolean);
 	// A page the sidebar misses is still indexed.
 	if (unlisted.length) sections.push(`### Other\n\n${unlisted.map((page) => index(left, page)).join("")}`);
-	const llms = `# ${site.title}\n\n> ${site.description}\n\n## Table of Contents\n\n${sections.join("\n")}\n`;
+	const llms = `# ${site.title}\n\n> ${site.description}\n\n${ROUTER}\n\n## Table of Contents\n\n${sections.join("\n")}\n`;
 	writeFileSync(join(outDir, "llms.txt"), llms);
 	writeFileSync(join(outDir, "index.md"), llms);
 
-	const full: string[] = [];
+	const bundles: Record<string, string[]> = { full: [], rs: [], js: [], ops: [], drafts: [] };
 	for (const page of new Set([...listed, ...unlisted])) {
 		const found = pages.get(page);
 		if (!found) continue;
@@ -64,9 +100,26 @@ export function writeLlms({
 		const twin = `---\n${stringify({ url: `${DOMAIN}/${path}`, description })}---\n\n${body}\n`;
 		mkdirSync(dirname(join(outDir, path)), { recursive: true });
 		writeFileSync(join(outDir, path), twin);
-		if (!path.startsWith(API)) full.push(twin);
+
+		// Match the page before collapsing index.md so directory indexes travel with their siblings.
+		if (page.startsWith("draft/")) {
+			bundles.drafts.push(twin);
+			continue;
+		}
+		// Keep the API landing page in full, with individual signatures available by URL.
+		if (!path.startsWith("lib/js/api/")) bundles.full.push(twin);
+		const guide = page === "guide/auth.md" || page === "guide/media.md";
+		const shared = guide || CONCEPTS.has(page);
+		if (shared || dirname(page) === "lib/rs") bundles.rs.push(twin);
+		if (shared || dirname(page) === "lib/js") bundles.js.push(twin);
+		if (guide || SETUP.has(page) || page.startsWith("bin/")) bundles.ops.push(twin);
 	}
-	writeFileSync(join(outDir, "llms-full.txt"), full.join("\n---\n\n"));
+
+	const summary = join(srcDir, "lib/js/api/summary.md");
+	if (existsSync(summary)) bundles.js.push(readFileSync(summary, "utf8"));
+	for (const [name, contents] of Object.entries(bundles)) {
+		writeFileSync(join(outDir, `llms-${name}.txt`), contents.join("\n---\n\n"));
+	}
 }
 
 function read(file: string, path: string): Page {

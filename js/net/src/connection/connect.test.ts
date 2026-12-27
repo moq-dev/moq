@@ -3,12 +3,14 @@ import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, Manual } from "@moq/clock/test";
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
+import { Versions } from "../index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
 import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/version.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
-import { type ConnectProps, carried, connect as connectSession } from "./connect.ts";
+import { type ConnectProps, carried, connect as connectSession, reachable } from "./connect.ts";
+import { VERSIONS } from "./handshake.ts";
 
 const url = new URL("https://example.com/test");
 
@@ -262,6 +264,42 @@ test("an http:// fingerprint of the wrong length or status is refused", async ()
 	}
 });
 
+test("an http:// fingerprint redirect never reaches the portal", async () => {
+	onTestFinished(new Manual().install().close);
+	const portal = fingerprintServer(() => new Response("ab".repeat(32)));
+	const server = fingerprintServer(() => Response.redirect(portal.url, 302));
+	stubTransport(function Unused(this: unknown): never {
+		throw new Error("unexpected dial");
+	});
+	try {
+		await expect(connect(server.url, { websocket: { enabled: false } })).rejects.toThrow(
+			"fingerprint fetch redirected (HTTP 302)",
+		);
+		expect(server.requests()).toBe(1);
+		expect(portal.requests()).toBe(0);
+	} finally {
+		server.stop();
+		portal.stop();
+	}
+});
+
+test("a browser's opaque fingerprint redirect is refused without a visible HTTP status", async () => {
+	onTestFinished(new Manual().install().close);
+	stubTransport(function Unused(this: unknown): never {
+		throw new Error("unexpected dial");
+	});
+	const redirect = Response.error();
+	Object.defineProperty(redirect, "type", { value: "opaqueredirect" });
+	const fetch = spyOn(globalThis, "fetch").mockResolvedValue(redirect);
+	try {
+		await expect(connect(new URL("http://relay.example/"), { websocket: { enabled: false } })).rejects.toThrow(
+			"fingerprint fetch redirected, possible captive portal",
+		);
+	} finally {
+		fetch.mockRestore();
+	}
+});
+
 test("aborting connect aborts a pending http:// fingerprint fetch", async () => {
 	hostTime(); // a real HTTP server
 	const requested = Promise.withResolvers<void>();
@@ -500,6 +538,49 @@ test("SETUP preserves a delayed session close code", async () => {
 	}
 });
 
+test("version capabilities agree with moq-net across all drafts", () => {
+	const all = Object.keys(VERSIONS);
+	const transport = ["moq-transport-23", "moq-transport-22", "moq-transport-20", "moq-transport-18"];
+	expect(Versions.supporting({ auth: true }, all)).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ identity: true }, all)).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ hidden: true }, all)).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ setupToken: true }, all)).toEqual(["moq-lite-07", ...transport]);
+	expect(Versions.supporting({ requestPath: true }, all)).toEqual([
+		"moq-lite-07",
+		"moq-lite-06",
+		"moq-lite-05",
+		...transport,
+	]);
+});
+
+test("a capability filter preserves preference and requires explicit opt-in", async () => {
+	onTestFinished(new Manual().install().close);
+	const versions = Versions.supporting({ setupToken: true });
+	expect((await offered(ALPN_07, { versions })).protocols).toEqual([
+		ALPN_07,
+		Ietf.ALPN.DRAFT_22,
+		Ietf.ALPN.DRAFT_20,
+		Ietf.ALPN.DRAFT_18,
+	]);
+	const custom = ["moq-transport-18", "moq-lite-06", "moq-transport-23"];
+	expect(Versions.supporting({ requestPath: true, setupToken: true }, custom)).toEqual([
+		"moq-transport-18",
+		"moq-transport-23",
+	]);
+	expect(Versions.supporting({ auth: true }, custom)).toEqual([]);
+	expect(Versions.supporting({ auth: true, requestPath: true })).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ auth: undefined })).toEqual(Versions.supporting({}));
+});
+
+test("a capability filter rejects invalid input before narrowing the offer", () => {
+	expect(() => Versions.supporting({ auth: true }, ["moq-lite-06", "moq-lite-06"])).toThrow(TypeError);
+	expect(() => Versions.supporting({ auth: true }, ["unknown"])).toThrow(TypeError);
+	// @ts-expect-error Unknown requirements must also fail for JavaScript callers.
+	expect(() => Versions.supporting({ authh: true })).toThrow(TypeError);
+	// @ts-expect-error Optional requirements should be omitted.
+	expect(() => Versions.supporting({ auth: false })).toThrow(TypeError);
+});
+
 test("versions map to WebTransport ALPNs in order", async () => {
 	onTestFinished(new Manual().install().close);
 	const versions = ["moq-lite-07", "moq-lite-06", "moq-transport-22", "moq-lite-02", "moq-lite-01"];
@@ -646,11 +727,42 @@ test("SETUP refuses a version the client did not name", async () => {
 	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
 	if (!stream) throw new Error("no SETUP stream");
 	await ClientSetup.decode(stream.reader);
-	await new ServerSetup(Lite.DRAFT_05).encode(stream.writer);
+	await new ServerSetup(BigInt(Lite.DRAFT_05)).encode(stream.writer);
 	// The refusal waits out the grace a peer's close code gets. Driven outside `expect`, as
 	// `Manual.drive` asks.
 	await clock.drive(connecting.catch(() => {}));
 	await expect(connecting).rejects.toThrow("unsupported server version: 0xff0dad05");
+});
+
+// The largest varint: a version code no `number` holds, as a GREASE or experimental version may be.
+const UNKNOWN_VERSION = 0x3fff_ffff_ffff_ffffn;
+
+test("a server skips an unknown 62-bit version offered ahead of a supported one", async () => {
+	onTestFinished(new Manual().install().close);
+	const pair = createMockTransportPair("");
+	const accepting = accept({ url, transport: pair.server });
+	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
+	await new ClientSetup([UNKNOWN_VERSION, BigInt(Lite.DRAFT_02)]).encode(stream.writer);
+	const server = await accepting;
+	expect(server.version).toBe("moq-lite-02");
+	expect((await ServerSetup.decode(stream.reader)).version).toBe(BigInt(Lite.DRAFT_02));
+	server.abort();
+});
+
+test("a client refuses an unknown 62-bit version selected in the SETUP", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair("");
+	stubWebTransport(pair.client);
+	const connecting = connect(url, { websocket: { enabled: false } });
+	// Handled now, since the refusal can land while the write below yields.
+	connecting.catch(() => {});
+	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
+	if (!stream) throw new Error("no SETUP stream");
+	await ClientSetup.decode(stream.reader);
+	await new ServerSetup(UNKNOWN_VERSION).encode(stream.writer);
+	// The refusal waits out the grace a peer's close code gets.
+	await clock.drive(connecting.catch(() => {}));
+	await expect(connecting).rejects.toThrow("unsupported server version: 0x3fffffffffffffff");
 });
 
 test("a server pinned to a version the client did not offer refuses the SETUP", async () => {
@@ -660,7 +772,7 @@ test("a server pinned to a version the client did not offer refuses the SETUP", 
 	// Handled now, since the refusal can land while the write below yields.
 	accepting.catch(() => {});
 	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
-	await new ClientSetup([Lite.DRAFT_07, Lite.DRAFT_06]).encode(stream.writer);
+	await new ClientSetup([BigInt(Lite.DRAFT_07), BigInt(Lite.DRAFT_06)]).encode(stream.writer);
 	await expect(accepting).rejects.toThrow("no common version found");
 });
 
@@ -687,7 +799,7 @@ test.each(IETF_VERSIONS)("a client refuses %s selected in the moql SETUP", async
 	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
 	if (!stream) throw new Error("no SETUP stream");
 	await ClientSetup.decode(stream.reader);
-	await new ServerSetup(version).encode(stream.writer);
+	await new ServerSetup(BigInt(version)).encode(stream.writer);
 	// The refusal waits out the grace a peer's close code gets.
 	await clock.drive(connecting.catch(() => {}));
 	await expect(connecting).rejects.toThrow(`unsupported server version: 0x${version.toString(16)}`);
@@ -700,7 +812,7 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 	// Handled now, since the refusal can land while the write below yields.
 	accepting.catch(() => {});
 	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
-	await new ClientSetup([version]).encode(stream.writer);
+	await new ClientSetup([BigInt(version)]).encode(stream.writer);
 	await expect(accepting).rejects.toThrow(`no common version found; client offered: ${version.toString(16)}`);
 });
 
@@ -757,13 +869,16 @@ test("the WebSocket fallback offers the same versions", async () => {
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(true);
 	expect(defaults.some((protocol) => protocol.endsWith(Ietf.ALPN.DRAFT_23))).toBe(false);
 
-	// Named, draft-23 rides qmux-01 like the other moq-transport drafts.
-	const named = await websocketOffer({ versions: ["moq-transport-23"] });
-	expect(named.filter((protocol) => protocol.includes("."))).toEqual([`qmux-01.${Ietf.ALPN.DRAFT_23}`]);
+	// Include the opt-in drafts. No IETF ALPN pairs with qmux-00.
+	const named = await websocketOffer({ versions: IETF_VERSIONS.map(([name]) => name) });
+	expect(named.filter((protocol) => protocol.includes("."))).toEqual(
+		Object.values(Ietf.ALPN).flatMap((alpn) => [`qmux-02.${alpn}`, `qmux-01.${alpn}`]),
+	);
 
 	const asked = await websocketOffer({ versions: ["moq-lite-07", "moq-lite-06"] });
-	expect(asked[0]?.endsWith(ALPN_07)).toBe(true);
-	expect(asked.some((protocol) => protocol.endsWith(ALPN_05))).toBe(false);
+	expect(asked.filter((protocol) => protocol.includes("."))).toEqual(
+		[ALPN_07, ALPN_06].flatMap((alpn) => [`qmux-02.${alpn}`, `qmux-01.${alpn}`, `qmux-00.${alpn}`]),
+	);
 });
 
 // Read wire parameters without making qmux's private codec part of net's TS project.
@@ -1552,6 +1667,34 @@ async function raceOnce(
 }
 
 // Each test below uses its own hosts, since the preference outlives the test.
+for (const scheme of ["ws", "wss"]) {
+	const target = new URL(`${scheme}://explicit-${scheme}.example.com:4443/anon`);
+
+	test(`${scheme}:// dials immediately and leaves the next HTTPS race unchanged`, async () => {
+		using clock = manual();
+		// Load QMux before measuring the dial on the manual clock.
+		await import("@moq/qmux");
+		expect(await raceOnce(clock, target, "hang", "open")).toEqual([0]);
+		const https = new URL(target);
+		https.protocol = "https:";
+		expect(await raceOnce(clock, https, "hang", "open")).toEqual([200]);
+	});
+
+	test(`${scheme}:// rejects disabled WebSocket and never probes WebTransport`, async () => {
+		using clock = manual();
+		const transports = webTransportPlan(clock, () => "ok");
+		try {
+			await expect(connect(target, { websocket: { enabled: false } })).rejects.toThrow(
+				`WebSocket is disabled but required for ${scheme}:// URLs`,
+			);
+			expect(await reachable(target, {}, new AbortController().signal)).toBeUndefined();
+			expect(transports.dials).toHaveLength(0);
+		} finally {
+			transports.restore();
+		}
+	});
+}
+
 test("a WebSocket win skips the head start for any path or query on that host and port", async () => {
 	using clock = manual();
 	const at = (path: string) => new URL(path, "https://preferred.example.com");

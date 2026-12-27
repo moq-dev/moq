@@ -3,6 +3,15 @@
 	"type": "module",
 	"version": "0.22.3",
 	"description": "WebCodecs-based media format for MoQ",
+	"keywords": [
+		"moq",
+		"hang",
+		"webcodecs",
+		"media",
+		"quic"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/hang",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

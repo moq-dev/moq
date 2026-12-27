@@ -62,7 +62,8 @@ pub use rate::Rate;
 
 /// The protocol a [`link`] runs, as ALPN or a WebTransport subprotocol names it.
 ///
-/// Over a WebSocket, qmux carries it as `qmux-01.kixel-00-wip`. It is a work in progress:
-/// both ends must run the same build.
+/// Over TLS or WebSocket, QMux carries it as `qmux-02.kixel-00-wip` or
+/// `qmux-01.kixel-00-wip`. The link protocol is a work in progress, so both
+/// ends must run the same build.
 #[cfg(feature = "_kixel")]
 pub const ALPN: &str = "kixel-00-wip";

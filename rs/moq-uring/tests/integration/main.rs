@@ -5,9 +5,8 @@
 //! `allocations.rs` stays apart because its counting global allocator would
 //! apply to every test in the binary.
 //!
-//! moq-uring is Linux-only, so off Linux the binary builds to nothing rather
-//! than compiling io_uring code.
-#![cfg(target_os = "linux")]
+//! Build the tests only where io-uring ships kernel bindings.
+#![cfg(uring)]
 #![expect(
 	deprecated,
 	reason = "tests and benches end groups without a declared end until 0.23 removes the call"

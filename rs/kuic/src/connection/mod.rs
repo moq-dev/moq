@@ -333,7 +333,7 @@ impl<R: Route> Conn<R> {
 			ack_heard: false,
 		});
 		let mut rng = StdRng::from_seed(rng_seed);
-		let path = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
+		let path = PathData::new(remote, None, 0, now, rng.random(), &config);
 		// Drawn in this order, which the packets a connection sends depend on
 		// A small initial key phase size ensures peers that don't handle key updates correctly
 		// fail sooner rather than later. It's okay for both peers to do this, as the first one

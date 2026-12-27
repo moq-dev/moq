@@ -104,7 +104,7 @@ static OPEN_GATE: Mutex<()> = Mutex::new(());
 
 /// Stall every open until the returned guard drops, standing in for a hardware encoder that
 /// takes longer than a frame to open, while the encoders already open keep encoding.
-#[cfg(all(feature = "openh264", feature = "capture"))]
+#[cfg(all(feature = "openh264", capture))]
 pub(crate) fn hold_opens() -> std::sync::MutexGuard<'static, ()> {
 	OPEN_GATE.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -157,7 +157,7 @@ pub(crate) fn lose_tail() {
 
 /// How many [`Pipelined`] encoders opened, so a test can tell a rendition took a frame that
 /// opens one: the codec thread opens it, which no await on the test's side waits for.
-#[cfg(all(feature = "openh264", feature = "capture"))]
+#[cfg(all(feature = "openh264", capture))]
 pub(crate) fn pipelined_opens() -> u32 {
 	*PIPELINED_OPENS.lock().unwrap()
 }

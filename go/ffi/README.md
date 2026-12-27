@@ -1,10 +1,10 @@
 # moq.dev/moq-ffi
 
-Raw Go bindings for [Media over QUIC](https://datatracker.ietf.org/doc/draft-lcurley-moq-lite/), generated from [rs/moq-ffi](../../rs/moq-ffi) via [uniffi-bindgen-go](https://github.com/NordSecurity/uniffi-bindgen-go).
+Raw Go bindings for [Media over QUIC](https://datatracker.ietf.org/doc/draft-lcurley-moq-lite/), generated from [rs/moq-ffi](https://github.com/moq-dev/moq/tree/main/rs/moq-ffi) via [uniffi-bindgen-go](https://github.com/NordSecurity/uniffi-bindgen-go).
 
-**Most callers want the ergonomic [`moq.dev/moq`](../wrapper) wrapper instead.** This module is the native foundation it builds on: it ships the prebuilt `libmoq_ffi.a` per platform and links statically through cgo. The wrapper is pure Go and depends on this module.
+**Most callers want the ergonomic [`moq.dev/moq`](https://github.com/moq-dev/moq/tree/main/go/wrapper) wrapper instead.** This module is the native foundation it builds on: it ships the prebuilt `libmoq_ffi.a` per platform and links statically through cgo. The wrapper is pure Go and depends on this module.
 
-The published module is `moq.dev/moq-ffi`, served by our own module proxy at `go.moq.dev` ([infra/go](../../infra/go)), populated by CI on every `moq-ffi-v*` tag, lockstep with the `moq-ffi` crate version. moq.dev's vanity page points the go command there with a `mod` go-import tag, so `go get` works through proxy.golang.org and with `GOPROXY=direct` alike, and the static libraries never enter git. This in-tree directory is the source skeleton, not a buildable Go module on its own.
+The published module is `moq.dev/moq-ffi`, served by our own module proxy at `go.moq.dev` ([infra/go](https://github.com/moq-dev/moq/tree/main/infra/go)), populated by CI on every `moq-ffi-v*` tag, lockstep with the `moq-ffi` crate version. moq.dev's vanity page points the go command there with a `mod` go-import tag, so `go get` works through proxy.golang.org and with `GOPROXY=direct` alike, and the static libraries never enter git. This in-tree directory is the source skeleton, not a buildable Go module on its own.
 
 ## Install
 

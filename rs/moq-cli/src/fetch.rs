@@ -386,9 +386,7 @@ mod tests {
 	}
 
 	fn net() -> crate::Net {
-		crate::Net {
-			quic: Default::default(),
-		}
+		crate::Net::default()
 	}
 
 	const ENV: &[&str] = &["MOQ_CONNECT"];

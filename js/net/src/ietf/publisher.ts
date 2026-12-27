@@ -1699,8 +1699,9 @@ export class Publisher {
 				const marked = ended && inRange && end?.group === group.start && end.frame === group.frameCount;
 				// A finished group ends with END_OF_GROUP one past its last object, unless the
 				// END_OF_TRACK below marks that place or the range misses it: a filter starting
-				// past the group's end, or one stopping short of it.
-				if (ended && !marked && inRange) {
+				// past the group's end, or one stopping short of it. One that ended only since no
+				// route held more of it may be short, so its FIN alone ends the stream, as in Rust.
+				if (ended && !marked && inRange && !hooks.groupEndedShort(group)) {
 					const endDelta = priorObject === undefined ? last : last - priorObject - 1n;
 					await send(() => new Frame().encode(stream, header.flags, this.#session.version, endDelta));
 				} else if (marked) {

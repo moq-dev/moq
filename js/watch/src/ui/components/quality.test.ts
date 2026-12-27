@@ -30,7 +30,7 @@ test("renditions of one size are told apart by name", async () => {
 
 	const document = fakeDocument();
 	using _document = stubGlobals({ document, HTMLElement: class {} });
-	// `@moq/ui` extends `HTMLElement` as it loads, so import under the stub.
+	// `@moq/browser/ui` extends `HTMLElement` as it loads, so import under the stub.
 	const { qualityTab } = await import("./quality.ts");
 	const effect = new Effect();
 	try {

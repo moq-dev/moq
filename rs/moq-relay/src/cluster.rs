@@ -218,7 +218,7 @@ impl Cluster {
 	/// How a listener whose clients may send `window` bytes takes links, if it does.
 	pub(crate) fn links(&self, window: u64) -> Option<moq_tokio::link::Config> {
 		let tunnels = self.shared.tunnels.as_ref()?;
-		Some(tunnels.listen(window, self.shared.peer_quic.receive_window))
+		Some(tunnels.link(window, self.shared.peer_quic.receive_window))
 	}
 
 	/// The origin ID used by this relay on the wire.
@@ -272,7 +272,7 @@ impl Cluster {
 		if let Some(tier) = &config.tier {
 			moq_auth::tier::validate(tier).context("invalid --cluster-tier")?;
 		}
-		crate::configured_tier(config.tier.clone()).context("invalid --cluster-tier")?;
+		let cluster_tier = crate::configured_tier(config.tier.clone()).context("invalid --cluster-tier")?;
 		peer.quic.validate()?;
 		config.lan.validate()?;
 		config.check_dials()?;
@@ -348,6 +348,11 @@ impl Cluster {
 			None => None,
 		};
 		let stats = stats_producer.registry().clone();
+		// Reserve the configured billing tier before grants can fill the registry.
+		// Even a late cluster dial must keep its configured attribution.
+		stats
+			.try_tier(cluster_tier)
+			.context("--cluster-tier exceeds the stats tier limit")?;
 		let nodes = crate::nodes::Nodes::default();
 		tracing::info!(hop_id = %origin.node(), "cluster initialized");
 		let refusals = crate::refusals::Refusals::new(&stats);

@@ -33,12 +33,7 @@ async fn poster_precedes_scheduled_playback() {
 	let report = Arc::new(moq_mux::report::Received::default());
 	let shared = Arc::new(Shared::new());
 	*shared.report.lock().unwrap() = Some(report.clone());
-	let mut pictures = Frames::new(
-		media.video.clone(),
-		media.presentation.consume(),
-		media.drained.clone(),
-		shared,
-	);
+	let mut pictures = Frames::new(media.video.clone(), media.presentation.consume(), shared);
 	assert_eq!(pictures.select().unwrap().timestamp.as_millis().unwrap(), 0);
 	pictures.shown();
 	assert_eq!(Instant::now(), start);
@@ -65,12 +60,7 @@ async fn poster_precedes_scheduled_playback() {
 async fn same_timeline_reconnect_drops_a_replayed_poster() {
 	let (media, task) = poster_burst(Duration::from_secs(1)).await;
 	let shared = Arc::new(Shared::new());
-	let mut pictures = Frames::new(
-		media.video.clone(),
-		media.presentation.consume(),
-		media.drained.clone(),
-		shared,
-	);
+	let mut pictures = Frames::new(media.video.clone(), media.presentation.consume(), shared);
 	pictures.select().unwrap();
 	pictures.shown();
 	task.await.unwrap().unwrap();
@@ -81,7 +71,7 @@ async fn same_timeline_reconnect_drops_a_replayed_poster() {
 		moq_net::Timestamp::ZERO,
 		moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap(),
 	);
-	media.video.lock().unwrap().push_front(Picture::First {
+	media.video.lock().pictures.push_front(Picture::First {
 		frame: replay,
 		restart: false,
 	});
@@ -101,32 +91,36 @@ async fn pulled_pictures_pace_skip_report_and_drain_the_tail() {
 		let surface = moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap();
 		moq_video::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), surface)
 	};
-	let video = Arc::new(Mutex::new(VecDeque::from([
-		Picture::First {
-			frame: picture(0),
-			restart: false,
-		},
-		Picture::Next {
-			frame: picture(20),
-			restart: false,
-		},
-		Picture::Next {
-			frame: picture(20),
-			restart: false,
-		},
-		Picture::Next {
-			frame: picture(60),
-			restart: false,
-		},
-		Picture::Next {
-			frame: picture(1000),
-			restart: false,
-		},
-	])));
+	let video = kio::Shared::new(VideoQueue {
+		pictures: [
+			Picture::First {
+				frame: picture(0),
+				restart: false,
+			},
+			Picture::Next {
+				frame: picture(20),
+				restart: false,
+			},
+			Picture::Next {
+				frame: picture(20),
+				restart: false,
+			},
+			Picture::Next {
+				frame: picture(60),
+				restart: false,
+			},
+			Picture::Next {
+				frame: picture(1000),
+				restart: false,
+			},
+		]
+		.into(),
+		..Default::default()
+	});
 	let shared = Arc::new(Shared::new());
 	let report = Arc::new(moq_mux::report::Received::default());
 	shared.apply(crate::output::Event::VideoReport(Some(report.clone())));
-	let mut frames = Frames::new(video.clone(), schedule.consume(), Default::default(), shared.clone());
+	let mut frames = Frames::new(video.clone(), schedule.consume(), shared.clone());
 	let shown = |frame: Option<moq_video::Frame>| frame.unwrap().timestamp.as_millis().unwrap();
 
 	// The poster arrives before it is due, and its own turn passes without another picture.
@@ -147,7 +141,7 @@ async fn pulled_pictures_pace_skip_report_and_drain_the_tail() {
 	assert_eq!(start.elapsed(), Duration::from_millis(1040));
 	assert!(frames.next().await.is_none());
 	assert!(frames.ended());
-	assert!(video.lock().unwrap().is_empty());
+	assert!(video.lock().pictures.is_empty());
 	assert_eq!(report.stats().stalls, 1);
 	assert_eq!(report.stats().stalled, Duration::from_millis(430));
 }
@@ -161,20 +155,24 @@ async fn restart_marker_survives_a_queued_old_segment_tail() {
 		let surface = moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap();
 		moq_video::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), surface)
 	};
-	let video = Arc::new(Mutex::new(VecDeque::from([
-		Picture::First {
-			frame: picture(0),
-			restart: false,
-		},
-		Picture::Next {
-			frame: picture(40),
-			restart: false,
-		},
-	])));
+	let video = kio::Shared::new(VideoQueue {
+		pictures: [
+			Picture::First {
+				frame: picture(0),
+				restart: false,
+			},
+			Picture::Next {
+				frame: picture(40),
+				restart: false,
+			},
+		]
+		.into(),
+		..Default::default()
+	});
 	let shared = Arc::new(Shared::new());
-	let mut frames = Frames::new(video.clone(), schedule.consume(), Default::default(), shared);
+	let mut frames = Frames::new(video.clone(), schedule.consume(), shared);
 	frames.floor = Some(moq_net::Timestamp::from_millis(40).unwrap());
-	video.lock().unwrap().push_back(Picture::Next {
+	video.lock().pictures.push_back(Picture::Next {
 		frame: picture(0),
 		restart: true,
 	});

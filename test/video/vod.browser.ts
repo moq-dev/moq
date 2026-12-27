@@ -78,7 +78,7 @@ try {
 	// Nothing here is measured, so all at once.
 	const [whole, range, alone] = await Promise.all([
 		play("/live/master.m3u8?start=0"),
-		// 11 s is inside the lost object.
+		// 11 s is inside a lost object.
 		play("/live/master.m3u8?start=11&end=15"),
 		play(`/live/${damaged}`),
 	]);

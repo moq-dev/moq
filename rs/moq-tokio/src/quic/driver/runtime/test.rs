@@ -27,6 +27,16 @@ fn unreachable_send_errors_are_returned() {
 	);
 }
 
+#[test]
+fn a_buffered_probe_cannot_leave_on_a_fragmenting_socket() {
+	let slot = Slot::new(Box::new(TestSocket(|| unreachable!("sent a stale probe"))));
+	let mut cx = Context::from_waker(Waker::noop());
+	assert!(matches!(
+		slot.poll_send(&transmit(), Payload::MtuProbe, &mut cx),
+		Poll::Ready(Ok(()))
+	));
+}
+
 /// A send the route refuses as too large is news unless it was an MTU probe, which PLPMTUD
 /// expects to lose on a path that cannot carry it.
 #[cfg(unix)]
@@ -57,8 +67,7 @@ fn only_an_mtu_probe_may_be_too_large_quietly() {
 	assert_eq!(slot.metrics.tx_oversized(), 4);
 
 	let slot = Slot::new(Box::new(TestSocket(oversized)));
-	let result = slot.poll_send(&transmit(), Payload::MtuProbe, &mut cx);
-	assert!(matches!(result, Poll::Ready(Ok(()))), "{result:?}");
+	slot.send_failed(oversized(), &transmit(), Payload::MtuProbe).unwrap();
 	assert!(
 		slot.last_send_error.lock().unwrap().is_none(),
 		"a lost MTU probe is expected"

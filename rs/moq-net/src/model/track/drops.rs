@@ -5,7 +5,7 @@ use crate::util::{WindowMap, WindowSet};
 /// A peer can fragment a track even without an expiry window. Keep the highest final
 /// verdicts independently of the media budget, including across eviction of their groups.
 /// A late verdict below this window is deliberately forgotten even on insertion.
-pub(in super::super) const MAX_FINAL_RUNS: usize = 1024;
+pub(crate) const MAX_FINAL_RUNS: usize = 1024;
 
 /// Publisher deadlines are independent of both coalesced verdicts and idle expiry.
 /// Round up from the first insert so contiguous skips cost about 64 dates per lifetime.
@@ -234,9 +234,55 @@ pub(super) struct Drops {
 	pub(super) bill: cache::Extra,
 	/// The runs reclaimed from `map`, for readers that judged them to judge again.
 	pub(super) forgotten: miss::Forgotten,
+	/// Of the skips reclaimed from a received copy's `map`, the end of the highest and the latest
+	/// revision any was recorded at: all [`TrackState::skipped_since`] keeps of them.
+	pub(super) forgotten_skips: Option<(u64, u64)>,
+	/// The groups the session's answers name, whose skips [`TrackState::skipped_since`] knows exactly
+	/// from then on, even once reclaimed. Locked on its own, as [`Self::last`] is.
+	watched: Mutex<BTreeMap<u64, Skipped>>,
+}
+
+/// When a group was skipped, as far as the drop set can say.
+#[derive(Clone, Copy)]
+struct Skipped {
+	/// The latest revision it may have been skipped at, 0 for none.
+	at: u64,
+	/// Whether it was skipped for certain, which is final. Otherwise only a skip since reclaimed may have
+	/// named it.
+	certain: bool,
 }
 
 impl Drops {
+	/// Whether `key` may have been skipped after `revision`; see [`TrackState::skipped_since`].
+	pub(super) fn skipped_since(&self, key: u64, revision: u64) -> bool {
+		let watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+		let skipped = watched.get(&key).copied().unwrap_or_else(|| self.skipped(key));
+		skipped.at > revision
+	}
+
+	/// What the runs left say of `key`: one says only when it last changed.
+	fn skipped(&self, key: u64) -> Skipped {
+		match self.map.get_key_value(&key) {
+			Some((run, Hole::Skip)) => Skipped {
+				at: self.changes.at(run.start).unwrap_or(0),
+				certain: true,
+			},
+			_ => Skipped {
+				at: (self.forgotten_skips).map_or(0, |(end, recorded)| if key < end { recorded } else { 0 }),
+				certain: false,
+			},
+		}
+	}
+
+	/// Watch exactly `groups` from here on, keeping what is known of those already watched.
+	pub(super) fn watch_skips(&self, groups: impl IntoIterator<Item = u64>) {
+		let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+		*watched = groups
+			.into_iter()
+			.map(|key| (key, watched.get(&key).copied().unwrap_or_else(|| self.skipped(key))))
+			.collect();
+	}
+
 	/// The contiguous dropped span covering `key`, whatever the reason.
 	pub(super) fn cover(&self, key: u64) -> Option<ops::Range<u64>> {
 		match &self.keys {
@@ -346,6 +392,7 @@ impl Drops {
 			self.revision += 1;
 			return;
 		}
+		let skipped = (hole == Some(Hole::Skip)).then(|| groups.clone());
 		let before = self.bill.size();
 		// A disjoint append touches no neighbours and needs no overlapping scans.
 		let at_tail = hole.is_some()
@@ -429,6 +476,15 @@ impl Drops {
 			for (run, hole) in self.map.overlapping(&affected) {
 				self.changes.insert(run.clone());
 				self.finals += usize::from(hole.stale_budget().is_none());
+			}
+		}
+		if let Some(skipped) = skipped {
+			let watched = self.watched.get_mut().unwrap_or_else(PoisonError::into_inner);
+			for (_, group) in watched.range_mut(skipped).filter(|(_, group)| !group.certain) {
+				*group = Skipped {
+					at: self.changes.revision(),
+					certain: true,
+				};
 			}
 		}
 		let after = (self.map.len() - self.finals) as u64 * RUN_OVERHEAD + self.old_born.len() as u64 * BORN_OVERHEAD;

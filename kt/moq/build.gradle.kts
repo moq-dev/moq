@@ -177,7 +177,7 @@ mavenPublishing {
     pom {
         name.set("moq")
         description.set("Ergonomic Kotlin bindings for Media over QUIC")
-        url.set("https://github.com/moq-dev/moq")
+        url.set("https://doc.moq.dev/lib/kt/")
         licenses {
             license {
                 name.set("MIT OR Apache-2.0")

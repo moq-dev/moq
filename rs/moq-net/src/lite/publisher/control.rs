@@ -459,13 +459,14 @@ impl Control {
 						_ => true,
 					});
 
-					let ControlState::Start { stream } = std::mem::replace(&mut self.state, ControlState::Done) else {
+					let ControlState::Start { mut stream } = std::mem::replace(&mut self.state, ControlState::Done)
+					else {
 						unreachable!()
 					};
 					let Some(kind) = kind else {
 						// A type this version does not know is an extension stream opened without
 						// negotiating it: the draft refuses the stream and keeps the session.
-						stream.writer.abort(&Error::Stream(StreamError::NotSupported));
+						stream.abort(&Error::Stream(StreamError::NotSupported));
 						return Poll::Ready(Ok(()));
 					};
 					self.state = match kind {
@@ -474,7 +475,7 @@ impl Control {
 							// more to the peer than a watch past any real use.
 							let Ok(slot) = self.shared.discoveries.acquire() else {
 								tracing::warn!("too many announce streams");
-								stream.writer.abort(&Error::Stream(StreamError::NotSupported));
+								stream.abort(&Error::Stream(StreamError::NotSupported));
 								return Poll::Ready(Ok(()));
 							};
 							ControlState::Announce(Box::new(AnnounceServe::new(self.shared.clone(), stream, slot)))
@@ -617,8 +618,8 @@ impl AuthServe {
 			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => {
 				tracing::debug!(%err,"auth stream ended");
-				if let Some(stream) = self.stream.take() {
-					stream.writer.abort(&err);
+				if let Some(mut stream) = self.stream.take() {
+					stream.abort(&err);
 				}
 				err
 			}

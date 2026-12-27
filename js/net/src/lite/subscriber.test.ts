@@ -30,7 +30,7 @@ import { GRACE, MAX_RUNS } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
 import { concat, Reader, Writer } from "../stream.ts";
-import { everyRange, withMax } from "../subscription.test-util.ts";
+import { everyRange, LATEST, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import type { Producer } from "../track.ts";
 import { fakeTransport } from "../transport.test-util.ts";
@@ -4189,6 +4189,312 @@ test("a lite-07 copy asks upstream for a time start it cannot place", async () =
 	}
 });
 
+// The publisher retracted the group it placed a time at, so a reader waiting on that time gets a probe
+// afresh: beside the demand range that named the group, or in place of the probe that did. Mirrors the
+// Rust `a_retracted_answer_is_asked_again`.
+for (const by of ["demand", "probe"] as const) {
+	test(`a lite-07 copy asks again for a time its ${by} range placed at a retracted group`, async () => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const broadcast = subscriber.consume(Path.from("room"));
+		const seek = withMax({ delay: { max: null }, ranges: [{ start: 3n }] });
+		const first = broadcast.track("video").subscribe(by === "demand" ? seek : withMax({ delay: { max: null } }));
+		const probe = { start: { time: 3n }, end: { time: 3n } };
+		let reader: ReturnType<typeof first.fork> | undefined;
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version);
+			const request = await opened(1);
+			const sent = new Reader(request.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			await Subscribe.decode(sent, version);
+			await request.reading;
+			const group = await deliver(subscriber, request, 0n, 2n);
+			await group.frame(new Uint8Array([1]));
+			await drainReactions();
+			const skip = { skip: new SubscribeSkip({ start: 2n, end: 3n }) };
+			if (by === "probe") {
+				reader = first.fork(seek);
+				expect((await SubscribeUpdate.decode(sent, version)).ranges).toEqual([probe]);
+				// Retracted before the reader it placed stops asking.
+				await respond(request, version, [{ start: answer(version, 2n, 1n) }, skip]);
+				const again = await SubscribeUpdate.decode(sent, version);
+				expect([again.remove, again.ranges]).toEqual([[1n], [probe]]);
+			} else {
+				await respond(request, version, [skip]);
+				await drainReactions();
+				reader = first.fork(seek);
+				const again = await SubscribeUpdate.decode(sent, version);
+				expect([again.remove ?? [], again.ranges]).toEqual([[], [probe]]);
+			}
+			// Where the group below ends, which may be the retracted start, places the reader.
+			const id = by === "probe" ? 2n : 1n;
+			await respond(request, version, [{ start: answer(version, 2n, id) }]);
+			await drainReactions();
+			expect(hooks.servingResolved(reader)).toMatchObject([{ start: 2n, floored: true }]);
+			expect((await SubscribeUpdate.decode(sent, version)).remove).toEqual([id]);
+		} finally {
+			reader?.close();
+			first.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	});
+}
+
+// Two ranges ask from one time, and the reset retracting the group both start at overtakes the second's
+// answer. That answer places nobody, so a later reader starts at the group below. Mirrors the Rust
+// `a_late_answer_does_not_restore_a_retracted_start`.
+test("a lite-07 copy ignores a late answer naming a retracted group", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const seek = (end: bigint | undefined, priority: number) =>
+		withMax({ priority, delay: { max: null }, ranges: [{ start: 3n, end }] });
+	const bounded = broadcast.track("video").subscribe(seek(5n, 1));
+	const readers: ReturnType<typeof bounded.fork>[] = [];
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const request = await opened(1);
+		const sent = new Reader(request.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(sent, version);
+		await request.reading;
+		readers.push(bounded.fork(seek(undefined, 0)));
+		const added = await SubscribeUpdate.decode(sent, version);
+		expect([added.remove ?? [], added.ranges]).toEqual([[], [{ start: { time: 3n } }]]);
+		const group = await deliver(subscriber, request, 0n, 2n);
+		await group.frame(new Uint8Array([1]));
+		await drainReactions();
+		await respond(request, version, [{ skip: new SubscribeSkip({ start: 2n, end: 3n }) }]);
+		await drainReactions();
+		await respond(request, version, [{ start: answer(version, 2n, 1n) }]);
+		await drainReactions();
+
+		const later = bounded.fork(seek(3n, 0));
+		readers.push(later);
+		await drainReactions();
+		expect(hooks.servingResolved(later)).toEqual([undefined]);
+		const probe = await SubscribeUpdate.decode(sent, version);
+		expect(probe.ranges).toMatchObject([{ start: { time: 3n }, end: { time: 3n } }]);
+		await respond(request, version, [{ start: answer(version, 1n, 2n) }]);
+		await drainReactions();
+		expect(hooks.servingResolved(later)).toMatchObject([{ start: 1n }]);
+	} finally {
+		for (const reader of readers) reader.close();
+		bounded.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// With no room left for another skip, the copy forgets one below the rest as soon as it hears it. A late
+// answer still places nobody at the group it retracts, and a time asked afresh is placed where its publisher
+// says again, however often it skips the group. Mirrors the Rust
+// `a_skip_forgotten_at_once_still_withdraws_its_answers`.
+test("a lite-07 copy ignores an answer naming a group whose skip it had no room to remember", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const seek = (end: bigint | undefined, priority: number) =>
+		withMax({ priority, delay: { max: null }, ranges: [{ start: 3n, end }] });
+	const bounded = broadcast.track("video").subscribe(seek(5n, 1));
+	const readers: ReturnType<typeof bounded.fork>[] = [];
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const request = await opened(1);
+		const sent = new Reader(request.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(sent, version);
+		await request.reading;
+		const later = Array.from({ length: 2_000 }, (_, i) => {
+			const start = 10_000n + 2n * BigInt(i);
+			return { skip: new SubscribeSkip({ start, end: start + 1n }) };
+		});
+		await respond(request, version, later);
+		readers.push(bounded.fork(seek(undefined, 0)));
+		await SubscribeUpdate.decode(sent, version);
+		const group = await deliver(subscriber, request, 0n, 2n);
+		await group.frame(new Uint8Array([1]));
+		await drainReactions();
+		const waiting = bounded.fork(seek(3n, 0));
+		readers.push(waiting);
+		const skip = { skip: new SubscribeSkip({ start: 2n, end: 3n }) };
+		await respond(request, version, [skip]);
+		await drainReactions();
+		expect(waiting.isSkipped(2n, 3n)).toBe(false);
+		await respond(request, version, [{ start: answer(version, 2n, 1n) }]);
+		await drainReactions();
+		expect(hooks.servingResolved(waiting)).toEqual([undefined]);
+
+		// The skips forgotten first cast doubt on the first answer, so a probe asked before the group was
+		// skipped is out already, and its answer goes with the group.
+		const probe = [{ start: { time: 3n }, end: { time: 3n } }];
+		expect((await SubscribeUpdate.decode(sent, version)).ranges).toMatchObject(probe);
+		await respond(request, version, [{ start: answer(version, 2n, 2n) }]);
+		await drainReactions();
+		expect(hooks.servingResolved(waiting)).toEqual([undefined]);
+		// Where the group below ends, which the publisher skips again as it answers.
+		expect((await SubscribeUpdate.decode(sent, version)).ranges).toMatchObject(probe);
+		await respond(request, version, [{ start: answer(version, 2n, 3n) }, skip]);
+		await drainReactions();
+		expect(hooks.servingResolved(waiting)).toMatchObject([{ start: 2n }]);
+	} finally {
+		for (const reader of readers) reader.close();
+		bounded.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// A lite-07 copy with no room left for another skip, so it forgets any below the rest as soon as it hears it,
+// and a reader waiting on time 3.
+async function forgetful() {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const seek = (end: bigint | undefined, priority: number) =>
+		withMax({ priority, delay: { max: null }, ranges: [{ start: 3n, end }] });
+	const first = broadcast.track("video").subscribe(seek(undefined, 0));
+	const readers = [first];
+	await opened(0);
+	await answerTrackInfo(streams[0], version);
+	const request = await opened(1);
+	const sent = new Reader(request.outbound, undefined, version);
+	expect(await sent.u53()).toBe(StreamId.Subscribe);
+	await Subscribe.decode(sent, version);
+	await request.reading;
+	const skip = (key: bigint) => ({ skip: new SubscribeSkip({ start: key, end: key + 1n }) });
+	const say = async (...messages: SubscribeResponse[]) => {
+		await respond(request, version, messages);
+		await drainReactions();
+	};
+	await say(...Array.from({ length: 1_025 }, (_, i) => skip(10_000n + 2n * BigInt(i))));
+	return {
+		first,
+		skip,
+		say,
+		answer: (id: bigint, start: bigint) => ({ start: answer(version, start, id) }),
+		update: () => SubscribeUpdate.decode(sent, version),
+		fork: (end: bigint | undefined, priority = 0) => {
+			const reader = first.fork(seek(end, priority));
+			readers.push(reader);
+			return reader;
+		},
+		close: () => {
+			for (const reader of readers) reader.close();
+			broadcast.close();
+			subscriber.close();
+		},
+	};
+}
+
+// A forgotten skip above a group that is still open casts doubt on the answer naming it, so its time is asked
+// again. The same answer then stands, but only until the publisher retracts that group too: later readers
+// start at the group below. Mirrors the Rust `a_doubted_answer_still_goes_with_its_group`.
+test("a lite-07 copy withdraws an answer it doubted before once its group is skipped too", async () => {
+	const copy = await forgetful();
+	const probe = { start: { time: 3n }, end: { time: 3n } };
+	try {
+		await copy.say(copy.skip(5n));
+		await copy.say(copy.answer(0n, 2n));
+		expect(hooks.servingResolved(copy.first)).toEqual([undefined]);
+		expect((await copy.update()).ranges).toEqual([probe]);
+		// A range of a reader's own, which stays once its readers are placed, as a probe does not.
+		copy.fork(4n, 1);
+		expect((await copy.update()).ranges).toMatchObject([{ start: { time: 3n }, end: { time: 4n } }]);
+		await copy.say(copy.answer(1n, 2n), copy.answer(2n, 2n));
+		expect(hooks.servingResolved(copy.first)).toMatchObject([{ start: 2n }]);
+		// Skipping any other group leaves the answer standing.
+		await copy.say(copy.skip(6n));
+		expect(hooks.servingResolved(copy.fork(3n))).toMatchObject([{ start: 2n }]);
+
+		await copy.say(copy.skip(2n));
+		const later = copy.fork(3n);
+		await drainReactions();
+		expect(hooks.servingResolved(later)).toEqual([undefined]);
+		let update = await copy.update();
+		while (!update.ranges?.length) update = await copy.update();
+		expect(update.ranges).toMatchObject([probe]);
+		await copy.say(copy.answer(3n, 1n));
+		expect(hooks.servingResolved(later)).toMatchObject([{ start: 1n }]);
+	} finally {
+		copy.close();
+	}
+});
+
+// Skips the copy forgets keep landing between each question and its answer. The time is asked again only once
+// while none of them names the group answered, and once more when one does, however often the publisher skips
+// it again. Mirrors the Rust `forgotten_skips_ask_a_time_again_a_bounded_number_of_times`.
+test.each([
+	[[5n], 2],
+	[[5n, 2n], 3],
+] as const)("a lite-07 copy asks a time a bounded number of times as it forgets skips of %p", async (keys, asks) => {
+	const copy = await forgetful();
+	const skips = keys.map(copy.skip);
+	try {
+		for (let id = 0; id < asks; id++) {
+			if (id > 0) expect((await copy.update()).ranges).toMatchObject([{ start: { time: 3n } }]);
+			expect(hooks.servingResolved(copy.first)).toEqual([undefined]);
+			await copy.say(...skips);
+			await copy.say(copy.answer(BigInt(id), 2n));
+		}
+		expect(hooks.servingResolved(copy.first)).toMatchObject([{ start: 2n }]);
+		await copy.say(...skips);
+		expect(hooks.servingResolved(copy.first)).toMatchObject([{ start: 2n }]);
+	} finally {
+		copy.close();
+	}
+});
+
+// The reset retracting a group overtakes the only answer naming it, or the group is skipped before any of it
+// arrives, so nothing the copy held or heard first says the answer is stale. A reader still starts at the
+// group below, asked afresh. Mirrors the Rust `an_answer_naming_a_skipped_group_is_asked_again`.
+for (const order of ["skip then answer", "answer then skip"] as const) {
+	test(`a lite-07 copy asks again for a time placed at a group it never held: ${order}`, async () => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const broadcast = subscriber.consume(Path.from("room"));
+		const first = broadcast.track("video").subscribe(withMax({ delay: { max: null }, ranges: [{ start: 3n }] }));
+		let later: ReturnType<typeof first.fork> | undefined;
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version);
+			const request = await opened(1);
+			const sent = new Reader(request.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			await Subscribe.decode(sent, version);
+			await request.reading;
+			const messages = [{ skip: new SubscribeSkip({ start: 2n, end: 3n }) }, { start: answer(version, 2n) }];
+			if (order === "answer then skip") messages.reverse();
+			for (const message of messages) {
+				await respond(request, version, [message]);
+				await drainReactions();
+			}
+			later = first.fork(withMax({ delay: { max: null }, ranges: [{ start: 3n, end: 3n }] }));
+			await drainReactions();
+			expect(hooks.servingResolved(later)).toEqual([undefined]);
+			const probe = await SubscribeUpdate.decode(sent, version);
+			expect(probe.ranges).toEqual([{ start: { time: 3n }, end: { time: 3n } }]);
+			await respond(request, version, [{ start: answer(version, 1n, 1n) }]);
+			await drainReactions();
+			expect(hooks.servingResolved(later)).toMatchObject([{ start: 1n }]);
+		} finally {
+			later?.close();
+			first.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	});
+}
+
 // A probe asks on behalf of the demand's readers, at the demand's priority and order, so a
 // background copy's probe never promotes its groups above other traffic. Mirrors the Rust
 // `wanted_probes` caller.
@@ -4346,9 +4652,9 @@ test("a latest range widened is asked afresh", async () => {
 	}
 });
 
-// A placed join under a max age may be answered past groups the publisher still holds, stale for
-// it alone, so its answer places no history reader at its group; one with no max age skips nothing.
-// Mirrors the Rust `only_an_unbounded_placed_join_answers_for_history`.
+// A placed join starts no lower than its position, whatever max age it asks, so its answer never
+// places a reader from that time: a group before it may still contain the time. Mirrors the Rust
+// `a_placed_join_answers_for_no_history`.
 for (const [max, retuned] of [
 	[Duration.ZERO, undefined],
 	[null, undefined],
@@ -4356,7 +4662,7 @@ for (const [max, retuned] of [
 	[null, "after"],
 ] as const) {
 	const name = `${max === null ? "none" : "0"}${retuned ? `, retuned from 0 ${retuned} its answer,` : ""}`;
-	test(`a placed join with max ${name} answers for history only without one`, async () => {
+	test(`a placed join with max ${name} answers for no history`, async () => {
 		const version = Version.DRAFT_07;
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -4387,7 +4693,7 @@ for (const [max, retuned] of [
 			]);
 			await drainReactions();
 			if (retuned === "after") await retune();
-			expect(reported.at(-1)).toEqual(max === null && !retuned ? [[10n, 20n]] : []);
+			expect(reported.at(-1)).toEqual([]);
 		} finally {
 			hooks.timeStarts = timeStarts;
 			track.close();
@@ -4691,6 +4997,84 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 		subscriber.close();
 	}
 });
+
+// SKIP is a Group Stream's verdict on its own group. A publisher resetting the whole SUBSCRIBE with
+// it says nothing of the groups still arriving, which end as cut off rather than as never produced.
+// Mirrors the Rust `a_subscribe_reset_with_skip_retracts_no_group`.
+test.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])(
+	"a SUBSCRIBE reset with SKIP retracts no group at %p",
+	async (version) => {
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		type Entry = { track: Producer };
+		let entry: Entry | undefined;
+		const internal = subscriber as unknown as {
+			runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+		};
+		const runResponses = internal.runResponses.bind(internal);
+		const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+			entry = captured;
+			return runResponses(stream, captured);
+		});
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const broadcast = subscriber.consume(Path.from("room"));
+		const track = broadcast.track("video").subscribe();
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version);
+			const stream = await opened(1);
+			await stream.reading;
+			if (!entry) throw new Error("no subscription");
+			const open = hooks.createEmpty(entry.track, 22n);
+
+			stream.inbound.error(
+				Object.assign(new Error("reset"), { source: "stream", streamErrorCode: StreamCode.Skip }),
+			);
+			expect(await open.closed).toMatchObject({ code: StreamCode.Internal });
+		} finally {
+			warn.mockRestore();
+			responses.mockRestore();
+			track.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	},
+);
+
+// A live read and a bounded one share the upstream SUBSCRIBE, so its reset ends both, each with the
+// publisher's own error rather than a clean or dropped end that would hide the refusal.
+// Mirrors the Rust `a_subscribe_reset_ends_live_and_bounded_reads_with_its_error`.
+test.each([StreamCode.Unauthorized, StreamCode.NotFound, StreamCode.Unroutable, StreamCode.MalformedTrack])(
+	"a SUBSCRIBE reset with code %p ends live and bounded reads with it",
+	async (code) => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const broadcast = subscriber.consume(Path.from("room"));
+		const bounded = { start: 0n, end: 0n };
+		const readers = [[LATEST], [bounded], [LATEST, bounded]].map((ranges) =>
+			broadcast.track("video").subscribe({ ranges }),
+		);
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version);
+			const stream = await opened(1);
+			const sent = new Reader(stream.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			const { ranges } = await Subscribe.decode(sent, version);
+			expect(new Set(ranges?.map((range) => range.end === undefined))).toEqual(new Set([true, false]));
+			await stream.reading;
+			stream.inbound.error(Object.assign(new Error("reset"), { source: "stream", streamErrorCode: code }));
+			for (const reader of readers) expect(await reader.closed).toMatchObject({ code });
+		} finally {
+			warn.mockRestore();
+			for (const reader of readers) reader.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	},
+);
 
 // A publisher skipping a group after its frame 0 reached the relay supersedes the relay's copy:
 // the reader holding it reads the skip, the key is skipped for good, and nothing is warned. Only a

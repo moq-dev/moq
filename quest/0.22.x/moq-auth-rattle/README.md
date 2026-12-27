@@ -11,7 +11,10 @@ Non-goals: cutting `rs/moq-auth` or `js/auth` over to Rattle or making any publi
 ## Plan
 
 Decided 2026-12-26 (maintainer):
-- ✅ Move these two non-breaking prerequisites out of `quest/0.23/moq-auth-rattle/` into `quest/0.22.x/moq-auth-rattle/` so they can run as soon as `kixel-ai/rattle2#452`, a published `snek-v*` release, and [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539) clear, without waiting for `0.22` to finish and `version.json` to flip to `phase = "breaking"` (rejected: keeping all four quests parked in `quest/0.23/`).
+- ✅ Move these two non-breaking prerequisites out of `quest/0.23/moq-auth-rattle/` into `quest/0.22.x/moq-auth-rattle/` so they can run as soon as upstream waits clear, without waiting for `0.22` to finish and `version.json` to flip to `phase = "breaking"` (rejected: keeping all four quests parked in `quest/0.23/`).
+
+Decided 2026-12-27 (afk-unsure, /quest-afk, per [#14480](https://github.com/moq-dev/moq/issues/14480)):
+- ✅ Drop the sequential [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539) gate so these prerequisites run on `x86_64-linux` and `aarch64-linux` (`azure-arm`) in parallel with `moq-dev/kodecs#642` as soon as bwrap-free `snek-v0.2.0` publishes (rejected: waiting sequentially for `moq-dev/kodecs#539`).
 
 Sequential order:
 1. [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.22.x/moq-auth-rattle/toolchain-and-ci.md)
@@ -21,4 +24,4 @@ Sequential order:
 
 - [Graduate moq_auth from rattle2 as native Rattle](/quest/0.23/moq-auth-rattle/README.md) - `0.23` breaking Rust and JS cutover epic building on these foundations
 - [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - parent graduation issue
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](https://github.com/moq-dev/kodecs/issues/539) - Vertical Slice #1 preceding `moq`
+- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](https://github.com/moq-dev/kodecs/issues/539) - parallel `kodecs` graduation track (`moq-dev/kodecs#642`)

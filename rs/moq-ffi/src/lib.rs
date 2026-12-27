@@ -37,6 +37,20 @@ pub mod video;
 
 uniffi::setup_scaffolding!("moq");
 
+/// Remove userinfo, query parameters, and fragments while retaining the URL path.
+#[uniffi::export]
+pub fn moq_redact_url(url: String) -> Result<String, error::MoqError> {
+	let url = url::Url::parse(&url)?;
+	Ok(moq_net::redact_url(&url))
+}
+
+/// Extract the first non-empty `jwt` query parameter from a URL.
+#[uniffi::export]
+pub fn moq_extract_jwt(url: String) -> Result<Option<String>, error::MoqError> {
+	let url = url::Url::parse(&url)?;
+	Ok(moq_net::extract_jwt(&url))
+}
+
 /// Stop the runtime workers before the host runtime goes away.
 ///
 /// Every task is dropped, so a call parked on the runtime resolves `Cancelled`, and so does any

@@ -26,7 +26,7 @@ use std::{
 
 use crate::{
 	Error, Hop, Hops, StreamError,
-	coding::{Decode, DecodeError, Decoder, Encode, Stream, StreamCodes as _, Writer},
+	coding::{Decode, DecodeError, Decoder, Stream, StreamCodes as _, Writer},
 	lite,
 	priority::{Priority, PriorityHandle, PriorityQueue},
 	track::Order,

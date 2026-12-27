@@ -15,6 +15,7 @@ import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
 import { Runs } from "../drops.ts";
 import {
+	beyondGroup,
 	error,
 	NotFound,
 	ProtocolViolation,
@@ -1829,7 +1830,9 @@ export class Publisher {
 		} catch (err: unknown) {
 			// The served track's error, such as a malformed group upstream, ends only this
 			// subscription: its decoder (`SubscriptionControls`) closes the session for its own input.
-			const e = servedError(error(err));
+			// A read can fail with one group's verdict, as when the group placing a time start is
+			// retracted: the reset ends the others too.
+			const e = beyondGroup(servedError(error(err)));
 			if (this.#isCancel(e)) console.debug(`publish cancelled: broadcast=${msg.broadcast} track=${track.name}`);
 			else console.warn(`publish error: broadcast=${msg.broadcast} track=${track.name} error=${reason(e)}`);
 			track.close(e);
@@ -2276,7 +2279,9 @@ export class Publisher {
 			} else if ((on.kind === "upstream" || history(ask)) && range.floored) start = range.start;
 			else if (on.kind === "upstream") {
 				if (on.feed === "pending" && !finished) return "pending";
-				start = max(range.start, on.feed === "pending" ? from : (on.feed ?? from));
+				// Delivery starts where another range asked, which says nothing of one from the oldest group.
+				if (on.feed === "pending") start = ask.oldest ? range.start : max(range.start, from);
+				else start = max(rangeReach(ask, range), on.feed ?? from);
 			} else start = max(range.start, from);
 			return start !== undefined && range.end !== undefined && range.end <= start ? undefined : start;
 		};
@@ -2470,13 +2475,16 @@ export class Publisher {
 			// A copy placing each range upstream can vouch for history below its feed.
 			const base = perRange() ? floor : (source ?? floor);
 			let from: bigint | undefined;
-			let waiting = unstarted.size;
+			const asked = unstarted.size;
+			let waiting = asked;
 			for (const { at } of starts(base, largest)) {
 				waiting--;
 				if (at !== undefined) from = min(from ?? at, at);
 			}
+			// Every range placed with no group there is an answer too, which no group follows.
+			if (waiting === 0) return from ?? (asked > 0 ? base : undefined);
 			// An unplaced range could start below every one answered now.
-			return from !== undefined && waiting > 0 ? base : from;
+			return from !== undefined ? base : undefined;
 		};
 
 		// Lite-07: whether a range still unanswered waits on this copy's upstream to place it, which

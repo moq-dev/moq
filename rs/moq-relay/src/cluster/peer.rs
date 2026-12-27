@@ -51,7 +51,7 @@ pub(super) struct PeerScope {
 	export: Option<moq_net::Prefixes>,
 	/// Where the peer may dial tunnels here, relative to `root`. Absent allows them everywhere,
 	/// unless anything else here is set, which allows none: a scoped peer is often another
-	/// operator's, and whoever may dial is believed about who is dialing.
+	/// operator's, and one that may dial or push is believed about who does.
 	pub(super) dial: Option<moq_net::Prefixes>,
 	/// Where the peer may accept tunnels, relative to `root`. Absent is as for `dial`.
 	pub(super) accept: Option<moq_net::Prefixes>,
@@ -251,7 +251,7 @@ impl Peer {
 		self.scope.push.as_ref()
 	}
 
-	/// Let the peer push tracks only here.
+	/// Let the peer push tracks only here, and believe what it says of who is pushing.
 	pub fn with_push(mut self, push: impl Into<moq_net::Prefixes>) -> Self {
 		self.scope.push = Some(push.into());
 		self

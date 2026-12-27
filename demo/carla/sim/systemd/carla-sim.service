@@ -20,6 +20,8 @@ ExecStart=@NIX_BIN@ develop --accept-flake-config ${CARLA_REPO} --command just -
 # here would restart-loop the container on a slow boot instead.
 ExecStartPost=-@NIX_BIN@ develop --accept-flake-config ${CARLA_REPO} --command just --justfile ${CARLA_REPO}/justfile carla wait-port 127.0.0.1 2000 600
 ExecStartPost=-@NIX_BIN@ develop --accept-flake-config ${CARLA_REPO} --command just --justfile ${CARLA_REPO}/justfile carla park
+# Reap a container that survived the service cgroup. Normal exits use --rm.
+ExecStopPost=-@CARLA_REPO@/demo/carla/sim/server.sh --cleanup
 # just reports a recipe killed by SIGTERM as exit 143 rather than dying of
 # the signal, which systemd would otherwise log as a failed stop.
 SuccessExitStatus=143

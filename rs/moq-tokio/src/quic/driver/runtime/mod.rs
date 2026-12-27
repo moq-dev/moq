@@ -98,6 +98,11 @@ impl Slot {
 		let Some(socket) = socket.as_deref() else {
 			return Poll::Ready(Ok(()));
 		};
+		// A probe can be buffered on the old socket or race the connection's rebind event.
+		// Lose it rather than let a fragmented probe confirm a bogus MTU.
+		if payload == Payload::MtuProbe && socket.may_fragment() {
+			return Poll::Ready(Ok(()));
+		}
 		loop {
 			match socket.try_send(transmit) {
 				Ok(()) => return Poll::Ready(Ok(())),

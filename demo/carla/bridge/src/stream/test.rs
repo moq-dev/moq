@@ -173,26 +173,43 @@ fn closing_the_session_parks_the_cameras() {
 
 #[test]
 fn a_lost_packet_drops_its_rendition_until_the_next_idr() {
+	let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+	let output = Output::default();
+	output.connect(KEY.connection, Arc::new(socket));
+	let send = |gate: &mut Gate, number: u64, keyframe: bool| {
+		assert!(gate.admit(0, keyframe));
+		let sent = output.try_send(
+			KEY.connection,
+			protocol::Frame {
+				id: KEY.id,
+				rendition: 0,
+				frame: number,
+				timestamp_us: number,
+				keyframe,
+				payload: Bytes::new(),
+			},
+		);
+		gate.sent(0, keyframe, &sent)
+	};
 	let mut gate = Gate::default();
-	assert!(gate.admit(0, false));
-	assert!(!gate.sent(0, false, &Sent::Queued));
-	// The worker had no room: rendition 0 breaks, rendition 1 does not.
-	assert!(gate.sent(0, false, &Sent::Full));
+	assert!(!send(&mut gate, 0, true));
+	assert!(!send(&mut gate, 1, false));
+	// The third frame overflows this rendition and requests an IDR.
+	assert!(send(&mut gate, 2, false));
 	assert!(!gate.admit(0, false));
 	assert!(gate.admit(1, false));
-	// A keyframe gets through, but only a queued one heals the chain.
-	assert!(gate.admit(0, true));
-	assert!(gate.sent(0, true, &Sent::Full));
+	// A dropped IDR requests another. Only a queued one heals the chain.
+	assert!(send(&mut gate, 3, true));
+	assert!(matches!(output.next(KEY.connection), Some(Event::Frame(frame)) if frame.frame == 0));
 	assert!(!gate.admit(0, false));
-	assert!(!gate.sent(0, true, &Sent::Queued));
+	assert!(!send(&mut gate, 4, true));
 	assert!(gate.admit(0, false));
 	// A departed worker neither breaks nor heals anything.
 	assert!(!gate.sent(1, false, &Sent::Gone));
 	assert!(gate.admit(1, false));
 }
 
-#[test]
-fn demand_wakes_the_encoder_thread_without_a_frame() {
+fn stream() -> (Stream, mpsc::Receiver<Work>) {
 	let (work, rx) = mpsc::channel();
 	let stream = Stream {
 		name: "truck".into(),
@@ -200,6 +217,57 @@ fn demand_wakes_the_encoder_thread_without_a_frame() {
 		work,
 		thread: Mutex::new(None),
 	};
+	(stream, rx)
+}
+
+#[test]
+fn a_failed_producer_rejects_open_without_a_probe() {
+	let (stream, rx) = stream();
+	let session = stream.state.lock().session.take().unwrap();
+	stream.fail_producer(10, "copy failed");
+	stream.open(session);
+	assert!(matches!(rx.try_recv(), Ok(Work::Fail(KEY, message)) if message.contains("copy failed")));
+	assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn last_detach_releases_encoders_but_preserves_the_configured_session() {
+	let (stream, rx) = stream();
+	let device = Device {
+		device_uuid: [1; 16],
+		driver_uuid: [0; 16],
+		render_node: None,
+	};
+	stream.state.lock().device = Some(device);
+	stream.demand(KEY, 3).unwrap();
+	assert!(matches!(rx.try_recv(), Ok(Work::Demand)));
+	assert_eq!(stream.state.lock().take_demand(), Some((KEY, 3)));
+	stream.plan(20, stream.generation(), 1).unwrap();
+
+	stream.detach(10);
+	assert!(rx.try_recv().is_err());
+	stream.detach(20);
+	assert!(matches!(rx.try_recv(), Ok(Work::Demand)));
+	let (key, mask) = stream.state.lock().take_demand().unwrap();
+	assert_eq!((key, mask), (KEY, 0));
+	let mut encoders = [Some(()), Some(())];
+	reconcile(&mut encoders, mask, |_| unreachable!()).unwrap();
+	assert_eq!(encoders, [None, None]);
+
+	// Demand changes while detached must not reopen encoders either.
+	stream.demand(KEY, 2).unwrap();
+	assert!(matches!(rx.try_recv(), Ok(Work::Demand)));
+	assert_eq!(stream.state.lock().take_demand(), Some((KEY, 0)));
+	stream.attach(30, device, HD, Arc::default()).unwrap();
+	assert!(rx.try_recv().is_err(), "reattach must not send another Open or Config");
+	let plan = stream.plan(30, stream.generation(), 2).unwrap();
+	assert_eq!((plan.session, plan.demand), (KEY, 2));
+	assert_eq!(planned(&plan), vec![(1, true)]);
+}
+
+#[test]
+fn demand_wakes_the_encoder_thread_without_a_frame() {
+	let (stream, rx) = stream();
 	let live = Arc::new(());
 	let mut encoders = [None, None];
 	let mut opens = 0;

@@ -57,6 +57,8 @@ mod peer_limits;
 mod peer_link;
 mod public_rules;
 #[cfg(feature = "test-support")]
+mod publisher_cap;
+#[cfg(feature = "test-support")]
 mod quic_sim;
 mod refusals;
 mod released_cli;

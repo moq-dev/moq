@@ -51,7 +51,9 @@ enum Direction {
 /// for nothing.
 fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats::Transport {
 	let mut transport = hang::stats::Transport::default();
-	if let Some(stats) = connection.and_then(Monitor::stats) {
+	if let Some(snapshot) = connection.and_then(Monitor::snapshot) {
+		let stats = snapshot.stats;
+		transport.transport = hang::stats::TransportKind::from_name(snapshot.transport.as_str());
 		let rate = match direction {
 			Direction::Send => stats.estimated_send_rate,
 			// A receive estimate costs PROBE traffic, which an export does not request just to report.
@@ -61,6 +63,8 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 		transport.rate = rate.map(Rate::as_bps);
 		transport.lost_bytes = stats.bytes_lost;
 		transport.lost_packets = stats.packets_lost;
+		transport.credit_stalls = stats.credit_stalls;
+		transport.credit_stalled = stats.credit_stalled;
 		// The session is driven on this runtime's clock, which stamped the sample.
 		transport.age = Some(kio::clock::Instant::now().saturating_duration_since(stats.at));
 		if matches!(direction, Direction::Send) {

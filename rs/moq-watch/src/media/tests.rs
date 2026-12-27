@@ -221,8 +221,8 @@ impl Av {
 			.unwrap();
 		let playback = AudioPlayback {
 			report: None,
-			delay: tokio::sync::watch::channel(None).1,
-			changed: media.drained.clone(),
+			delay: kio::Producer::new(None).consume(),
+			video: media.video.clone(),
 			speaker: recorder.clone(),
 			presentation: media.presentation.clone(),
 			playhead: Default::default(),
@@ -498,17 +498,17 @@ async fn a_landed_broadcast_still_opening_holds_back_no_lower_rendition() {
 	let source = moq_mux::Source::new(origin.consume(), room.broadcast().consume());
 	let candidates = vec![candidate("high", Some("./other")), candidate("low", None)];
 
-	let release = Arc::new(tokio::sync::Notify::new());
+	let release = kio::Producer::new(());
 	let opening = tokio::spawn({
 		let source = source.clone();
-		let release = release.clone();
+		let release = release.consume();
 		async move {
 			open_first(&source, "audio", candidates, |_, name, _, _| {
 				let release = release.clone();
 				async move {
 					match name.as_str() {
 						"high" => std::future::pending::<()>().await,
-						_ => release.notified().await,
+						_ => release.closed().await,
 					}
 					Ok(name)
 				}
@@ -522,7 +522,7 @@ async fn a_landed_broadcast_still_opening_holds_back_no_lower_rendition() {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	assert!(!opening.is_finished(), "neither attempt opened yet");
 
-	release.notify_one();
+	drop(release);
 	let opened = kio::clock::timeout(Duration::from_secs(1), opening)
 		.await
 		.unwrap()
@@ -881,12 +881,14 @@ async fn a_finished_track_plays_out_once() {
 /// counts as finished, so re-enabling the rendition does not replay it.
 #[tokio::test]
 async fn a_stop_after_the_track_ended_still_reports_it_finished() {
-	let (stop, stopped) = tokio::sync::oneshot::channel();
+	let stop = kio::Producer::new(None);
+	let stopped = stop.consume();
 	let task = tokio::spawn(until_stopped(async { anyhow::Ok(()) }, stopped));
 	while !task.is_finished() {
 		tokio::task::yield_now().await;
 	}
-	assert!(stop.send(()).is_err(), "the stop raced a running task");
+	assert!(!stop.wanted(), "the stop raced a running task");
+	drop(stop);
 	let (finished, _) = task.await.unwrap().unwrap();
 	assert!(finished, "a track that ended was reported as stopped");
 }

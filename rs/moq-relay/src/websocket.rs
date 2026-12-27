@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use futures_util::{FutureExt, future::BoxFuture};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -13,6 +14,21 @@ use axum::{
 use crate::listener::{Io, Stream};
 use crate::{web::MtlsPeer, web::ServerName, web::WebState, web::landing_response};
 
+/// Takes the MoQ sessions of [`Web::session_routes`](crate::web::Web::session_routes), which the
+/// relay otherwise runs itself.
+#[derive(Clone)]
+pub(crate) struct Handler(Arc<dyn Fn(moq_tokio::server::Request) -> BoxFuture<'static, ()> + Send + Sync>);
+
+impl Handler {
+	pub(crate) fn new<F, Fut>(serve: F) -> Self
+	where
+		F: Fn(moq_tokio::server::Request) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = ()> + Send + 'static,
+	{
+		Self(Arc::new(move |request| serve(request).boxed()))
+	}
+}
+
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one axum extractor per fact the upgrade needs; there is no struct to fold them into"
@@ -25,6 +41,7 @@ pub(crate) async fn serve_ws(
 	socket_stats: Option<Extension<crate::web::SocketStats>>,
 	admission: Option<Extension<crate::listener::Admission>>,
 	Extension(versions): Extension<moq_net::Versions>,
+	handler: Option<Extension<Handler>>,
 	State(state): State<Arc<WebState>>,
 	mut request: Request,
 ) -> axum::response::Result<Response> {
@@ -40,7 +57,8 @@ pub(crate) async fn serve_ws(
 		.and_then(|Extension(admission)| admission.take())
 		.or_else(|| state.shutdown.admission.enter())
 		.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-	let links = state.cluster.takes_links();
+	// A handler takes MoQ sessions only, so its clients are never offered a link.
+	let links = handler.is_none() && state.cluster.takes_links();
 	let protocol = negotiate_subprotocol(request.headers(), &versions, links)?;
 
 	let url = request_url(&uri, request.headers()).ok_or(StatusCode::BAD_REQUEST)?;
@@ -51,6 +69,7 @@ pub(crate) async fn serve_ws(
 	options.identity = mtls.map(|Extension(MtlsPeer(identity))| identity);
 	options.socket = socket_stats.map(|Extension(stats)| stats.0);
 	options.quic = state.quic.clone();
+	let handler = handler.map(|Extension(handler)| handler);
 
 	let upgrade = hyper::upgrade::on(&mut request);
 	tokio::spawn(crate::task::boxed(async move {
@@ -61,7 +80,7 @@ pub(crate) async fn serve_ws(
 				return;
 			}
 		};
-		serve_upgraded(upgraded, options, state).await;
+		serve_upgraded(upgraded, options, handler, state).await;
 	}));
 	Ok(switching_protocols(&key, &protocol))
 }
@@ -139,15 +158,23 @@ pub(crate) static RECLAIMED: std::sync::atomic::AtomicUsize = std::sync::atomic:
 async fn serve_upgraded(
 	upgraded: hyper::upgrade::Upgraded,
 	options: moq_tokio::websocket::Options,
+	handler: Option<Handler>,
 	state: Arc<WebState>,
 ) {
 	match hyper_util::server::conn::auto::upgrade::downcast::<TokioIo<Io<Stream>>>(upgraded) {
 		Ok(parts) => {
 			#[cfg(test)]
 			RECLAIMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			serve_socket(parts.io.into_inner().into_inner(), parts.read_buf, options, state).await
+			serve_socket(
+				parts.io.into_inner().into_inner(),
+				parts.read_buf,
+				options,
+				handler,
+				state,
+			)
+			.await
 		}
-		Err(upgraded) => serve_socket(TokioIo::new(upgraded), Bytes::new(), options, state).await,
+		Err(upgraded) => serve_socket(TokioIo::new(upgraded), Bytes::new(), options, handler, state).await,
 	}
 }
 
@@ -166,8 +193,13 @@ where
 ///
 /// A client sends no frame until it has the 101, so bytes already read past the request
 /// came from a peer that broke the handshake, and the connection is dropped.
-async fn serve_socket<S>(io: S, read: Bytes, options: moq_tokio::websocket::Options, state: Arc<WebState>)
-where
+async fn serve_socket<S>(
+	io: S,
+	read: Bytes,
+	options: moq_tokio::websocket::Options,
+	handler: Option<Handler>,
+	state: Arc<WebState>,
+) where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	if !read.is_empty() {
@@ -187,6 +219,13 @@ where
 			return;
 		}
 	};
+	if let Some(Handler(serve)) = handler {
+		// Always MoQ, since the upgrade offered no link.
+		if let moq_tokio::server::Peer::Moq(request) = peer {
+			serve(request).await;
+		}
+		return;
+	}
 	// Numbered like a QUIC accept, so its `conn{id=...}` never reuses a QUIC one's id.
 	crate::connection::Connection::peer(peer, state.cluster.clone(), state.auth.clone())
 		.with_id(state.cluster.next_connection_id())
@@ -196,18 +235,10 @@ where
 		.await;
 }
 
-/// Pick a subprotocol for the upgrade, or fail the handshake outright.
-///
-/// We advertise the configured qmux × moq-net subprotocol matrix, with bare
-/// qmux fallbacks last, and pick the first entry that the client also offered, so
-/// a modern client lands on `qmux-01.moq-lite-06`; one that only offers a bare
-/// `qmux-0X` negotiates the moq version via SETUP.
-///
-/// When none of the offered subprotocols are ours, the qmux-over-WebSocket draft
-/// requires us to fail the handshake rather than upgrade with no selection: the
-/// client MUST treat a missing `Sec-WebSocket-Protocol` response header as a
-/// failure anyway, so upgrading only wastes a connection that has already agreed
-/// on nothing. A client that offers none at all names no QMux version either.
+/// Select the first supported pair the client offered, preferring `qmux-02` over
+/// `qmux-01` for each application protocol. A bare QMux fallback leaves the MoQ
+/// version to SETUP. The QMux WebSocket binding requires a failed upgrade if
+/// there is no match, including when the client offered nothing.
 fn negotiate_subprotocol(headers: &HeaderMap, versions: &moq_net::Versions, links: bool) -> Result<String, StatusCode> {
 	let supported = supported_subprotocols(versions, links);
 	let requested = headers
@@ -231,34 +262,19 @@ fn select_subprotocol<'a, 'b>(
 		.find(|supported| requested.contains(&supported.as_bytes()))
 }
 
-/// QMux wire-format versions that can ride under a `{prefix}.{alpn}` pair.
-/// Newest first so axum's exact-string match picks the freshest one.
-const QMUX_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux01, qmux::Version::QMux00];
-
-/// Subprotocols to advertise on the WebSocket upgrade.
-///
-/// Generates the cross product of `versions` × [`QMUX_VERSIONS`], with
-/// the bare qmux fallbacks (`qmux-02`, `qmux-01`, `qmux-00`) appended last so
-/// versioned subprotocols always win the exact-string match axum performs.
-/// Without the versioned entries, axum picks a bare fallback, qmux can't
-/// resolve a moq version from it, and the relay silently downgrades clients to
-/// Lite02 via SETUP-based negotiation.
-///
-/// No moq-transport version pairs with qmux-00: every draft this build speaks is
-/// 18 or newer, and those require qmux-01. A link, which `links` takes, does too, and goes
-/// before every MoQ version: it carries the client's session, and its tunnels too.
+/// Links precede MoQ because they carry both the session and its tunnels.
+/// Only moq-lite can fall back to qmux-00, which has no Record layer.
 fn supported_subprotocols(versions: &moq_net::Versions, links: bool) -> Vec<String> {
 	let mut out = Vec::new();
-	if links {
-		out.push(format!("{}{}", qmux::Version::QMux01.prefix(), kixel_net::ALPN));
-	}
-	for version in versions.iter() {
-		for &qmux in QMUX_VERSIONS {
-			if qmux == qmux::Version::QMux00 && !version.is_lite() {
+	let link = links.then_some((kixel_net::ALPN, false));
+	let moq = versions.iter().map(|version| (version.alpn(), version.is_lite()));
+	for (alpn, lite) in link.into_iter().chain(moq) {
+		for &qmux in qmux::Version::ALL {
+			if !lite && !qmux.uses_records() {
 				continue;
 			}
 			// Versions that share an ALPN (moq-lite-01 and -02) advertise it once.
-			let entry = format!("{}{}", qmux.prefix(), version.alpn());
+			let entry = format!("{}{alpn}", qmux.prefix());
 			if !out.contains(&entry) {
 				out.push(entry);
 			}
@@ -292,10 +308,6 @@ mod tests {
 		moq_net::ALPNS.first().copied().expect("moq_net::ALPNS is empty")
 	}
 
-	fn preferred_qmux_prefix() -> &'static str {
-		QMUX_VERSIONS.first().expect("QMUX_VERSIONS is empty").prefix()
-	}
-
 	fn versions(names: &[&str]) -> moq_net::Versions {
 		names
 			.iter()
@@ -306,66 +318,36 @@ mod tests {
 
 	#[test]
 	fn supported_subprotocols_lists_full_matrix() {
-		let drafts: Vec<_> = ["moq-transport-18", "moq-transport-20", "moq-transport-22"]
-			.into_iter()
-			.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
-			.collect();
-
-		let list = supported_subprotocols(&moq_net::Versions::default(), false);
-
-		// Newest moq ALPN under the preferred prefix must come first so axum
-		// picks it whenever the client offers it.
-		let expected_first = format!("{}{}", preferred_qmux_prefix(), newest_moq_alpn());
-		assert_eq!(list.first().map(String::as_str), Some(expected_first.as_str()));
-
-		// Every moq ALPN must appear under every qmux wire version, except the
-		// illegal `qmux-00.moqt-{18,20,22}` pairs (moq-transport-18 and newer need qmux-01).
-		for &version in QMUX_VERSIONS {
-			for &alpn in moq_net::ALPNS {
-				let entry = format!("{}{alpn}", version.prefix());
-				if version == qmux::Version::QMux00 && drafts.contains(&alpn) {
-					assert!(!list.contains(&entry), "illegal pair {entry} must not be advertised");
-					continue;
-				}
-				assert!(list.contains(&entry), "missing {entry}");
+		let all = moq_net::Versions::from(moq_net::Version::ALL.to_vec());
+		let list = supported_subprotocols(&all, false);
+		let mut entries = list.iter().map(String::as_str);
+		for alpn in all.alpns() {
+			assert_eq!(entries.next().unwrap(), format!("qmux-02.{alpn}"));
+			assert_eq!(entries.next().unwrap(), format!("qmux-01.{alpn}"));
+			if !alpn.starts_with("moqt-") {
+				assert_eq!(entries.next().unwrap(), format!("qmux-00.{alpn}"));
 			}
 		}
-
-		// Bare qmux fallbacks must come after every versioned entry so they
-		// only win when the client offers nothing better. A bare entry first
-		// would silently downgrade modern clients to Lite02.
-		let last_versioned_idx = list
-			.iter()
-			.rposition(|s| s.contains('.'))
-			.expect("no versioned entries");
-		for version in qmux::Version::ALL {
-			let bare = version.alpn();
-			let bare_idx = list
-				.iter()
-				.position(|s| s == bare)
-				.unwrap_or_else(|| panic!("missing bare fallback {bare}"));
-			assert!(
-				bare_idx > last_versioned_idx,
-				"bare {bare} must come after every versioned entry, got {list:?}",
-			);
-		}
+		assert!(entries.eq(["qmux-02", "qmux-01", "qmux-00"]));
 	}
 
 	#[test]
 	fn supported_subprotocols_only_lists_configured_alpns() {
 		let list = supported_subprotocols(&versions(&["moq-transport-18"]), false);
 
+		assert!(list.contains(&"qmux-02.moqt-18".to_string()));
 		assert!(list.contains(&"qmux-01.moqt-18".to_string()));
 		assert!(!list.contains(&"qmux-00.moqt-18".to_string()));
 		assert!(list.iter().all(|entry| !entry.contains("moq-lite")));
 		assert!(list.iter().all(|entry| !entry.contains("moqt-22")));
 	}
 
-	/// A link goes over QMux 1 alone, ahead of any MoQ version its client offers too.
+	/// Even a qmux-01 link goes ahead of MoQ over qmux-02.
 	#[test]
 	fn supported_subprotocols_lists_links_before_every_moq_version() {
 		let versions = moq_net::Versions::default();
-		let link = format!("qmux-01.{}", kixel_net::ALPN);
+		let link = format!("qmux-02.{}", kixel_net::ALPN);
+		let fallback = format!("qmux-01.{}", kixel_net::ALPN);
 		let is_link = |entry: &&String| entry.ends_with(kixel_net::ALPN);
 		assert_eq!(
 			supported_subprotocols(&versions, false).iter().filter(is_link).count(),
@@ -373,10 +355,11 @@ mod tests {
 		);
 
 		let list = supported_subprotocols(&versions, true);
-		assert_eq!(list.iter().filter(is_link).collect::<Vec<_>>(), [&link]);
+		assert_eq!(list.iter().filter(is_link).collect::<Vec<_>>(), [&link, &fallback]);
 		let select = |requested: &[&[u8]]| select_subprotocol(requested.iter().copied(), &list).cloned();
-		let moq = format!("qmux-01.{}", newest_moq_alpn());
-		assert_eq!(select(&[moq.as_bytes(), link.as_bytes()]), Some(link.clone()));
+		let moq = format!("qmux-02.{}", newest_moq_alpn());
+		assert_eq!(select(&[fallback.as_bytes(), link.as_bytes()]), Some(link.clone()));
+		assert_eq!(select(&[moq.as_bytes(), fallback.as_bytes()]), Some(fallback));
 		assert_eq!(select(&[moq.as_bytes()]), Some(moq));
 		assert_eq!(select(&[b"qmux-01", link.as_bytes()]), Some(link.clone()));
 	}
@@ -390,7 +373,7 @@ mod tests {
 			.expect("missing preferred moq-lite-06 pair");
 		let newer_qmux = list
 			.iter()
-			.position(|entry| entry == "qmux-01.moqt-18")
+			.position(|entry| entry == "qmux-02.moqt-18")
 			.expect("missing moqt-18 pair");
 
 		assert!(
@@ -639,7 +622,7 @@ mod tests {
 	/// Split an advertised `{qmux-XX.}{moq-alpn}` pair into its parts, or `None`
 	/// for a bare fallback (`qmux-02`, `qmux-01`, `qmux-00`).
 	fn split_pair(entry: &str) -> Option<(qmux::Version, &str)> {
-		QMUX_VERSIONS
+		qmux::Version::ALL
 			.iter()
 			.find_map(|&v| entry.strip_prefix(v.prefix()).map(|app| (v, app)))
 	}
@@ -667,6 +650,8 @@ mod tests {
 		);
 
 		let observed = next_observed(&mut rx).await;
+		assert_eq!(observed.wire.unwrap(), format!("qmux-02.{}", newest_moq_alpn()));
+		assert!(session.reliable_reset());
 		assert_eq!(
 			observed.app.as_deref(),
 			Some(newest_moq_alpn()),
@@ -709,7 +694,7 @@ mod tests {
 			drop(session);
 		}
 
-		// The illegal pair is advertised by nobody (moqt-18 requires qmux-01). A client
+		// The illegal pair is advertised by nobody (moqt-18 requires qmux-01 or later). A client
 		// offering only `qmux-00.moqt-18` still carries qmux's default bare fallbacks
 		// (`qmux-01`, etc.), so the server gracefully downgrades to a bare ALPN
 		// rather than failing. It just never lands on `moqt-18`.
@@ -793,7 +778,7 @@ mod tests {
 	/// restarts. Time is paused, so the 30s default elapses instantly.
 	#[tokio::test(start_paused = true)]
 	async fn ping_reaps_a_silent_peer() {
-		let alpn = format!("{}{}", preferred_qmux_prefix(), newest_moq_alpn());
+		let alpn = supported_subprotocols(&moq_net::Versions::default(), false).remove(0);
 		let (server_io, client_io) = tokio::io::duplex(1 << 16);
 		let frozen = Arc::new(AtomicBool::new(false));
 
@@ -843,7 +828,7 @@ mod tests {
 	async fn stalled_setup_is_closed_at_the_deadline() {
 		use moq_net::transport::Error as _;
 
-		let alpn = format!("{}{}", preferred_qmux_prefix(), newest_moq_alpn());
+		let alpn = supported_subprotocols(&moq_net::Versions::default(), false).remove(0);
 		let (server_io, client_io) = tokio::io::duplex(1 << 16);
 		let timeout = Duration::from_secs(10);
 

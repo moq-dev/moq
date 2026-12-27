@@ -498,7 +498,8 @@ build_workers() {
         features+=(moq-relay/io-uring)
     fi
     if [[ ${4:-} == heap ]]; then
-        features+=(moq-relay/jemalloc)
+        # moq-relay/jemalloc selects the relay's self dev-dependency, which this build omits.
+        features+=(jemalloc)
     fi
     printf 'Building worker runtimes: %s (%s)\n' "$checkout" "$profile"
     (

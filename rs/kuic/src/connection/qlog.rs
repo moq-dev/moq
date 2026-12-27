@@ -19,22 +19,40 @@ use crate::{
 /// Shareable handle to a single qlog output stream
 #[derive(Clone)]
 pub struct QlogStream {
-	pub(crate) streamer: Arc<Mutex<QlogStreamer>>,
+	output: Arc<Mutex<Output>>,
 	/// The epoch event times count from, on MoQ's clock rather than the std one the
 	/// streamer keeps.
-	pub(crate) start: Instant,
+	start: Instant,
+}
+
+struct Output {
+	streamer: QlogStreamer,
+	errors: u64,
 }
 
 impl QlogStream {
+	pub(crate) fn new(streamer: QlogStreamer, start: Instant) -> Self {
+		Self {
+			output: Arc::new(Mutex::new(Output { streamer, errors: 0 })),
+			start,
+		}
+	}
+
 	fn emit_event(&self, orig_rem_cid: ConnectionId, event: EventData, now: Instant) {
 		// Milliseconds since the epoch, at the nanosecond precision the streamer is built with.
 		let time = now.saturating_duration_since(self.start).as_nanos() as f64 / 1e6;
 		let mut event = Event::with_time(time, event);
 		event.group_id = Some(Box::new(orig_rem_cid.to_string()));
 
-		let mut qlog_streamer = self.streamer.lock().unwrap();
-		if let Err(e) = qlog_streamer.add_event(event) {
-			warn!("could not emit qlog event: {e}");
+		let mut output = self.output.lock().unwrap();
+		if let Err(err) = output.streamer.add_event(event) {
+			output.errors = output.errors.saturating_add(1);
+			let errors = output.errors;
+			drop(output);
+			if errors.is_power_of_two() {
+				let suppressed = (errors / 2).saturating_sub(1);
+				warn!(%err, errors, suppressed, "could not emit qlog event");
+			}
 		}
 	}
 }
@@ -151,3 +169,6 @@ fn packet_type(space: SpaceId) -> PacketType {
 		SpaceId::Data => PacketType::OneRtt,
 	}
 }
+
+#[cfg(test)]
+mod test;

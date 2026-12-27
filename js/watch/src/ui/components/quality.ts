@@ -1,7 +1,7 @@
+import { formatBitrate } from "@moq/browser/ui";
+import * as DOM from "@moq/browser/ui/dom";
 import type { Catalog } from "@moq/hang";
 import type { Effect } from "@moq/signals";
-import { formatBitrate } from "@moq/ui";
-import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element.ts";
 import { check, icon } from "../icons.ts";
 

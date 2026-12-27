@@ -4,9 +4,9 @@
 //! for which backends cover each on this platform.
 //!
 //! Entry points, high to low level:
-//! - `publish_capture` captures and publishes a webcam (turnkey), returning a
+//! - `publish_capture` captures and publishes a source, returning a
 //!   `Publication` that reports its state and the `Driver` that runs it.
-//!   Requires the `capture` feature.
+//!   Enable `capture-camera`, `capture-screen`, or both via `capture`.
 //! - [`Producer`] encodes raw [`Frame`](crate::Frame)s you supply and publishes
 //!   them (bring your own frames), following the uplink's bandwidth grant between
 //!   frames. The counterpart of `moq_audio::encode::Producer`; the capture driver
@@ -22,7 +22,7 @@
 //! a subscriber can discover a track nothing has encoded yet. That's what lets an
 //! on-demand capture wait for its first viewer at all.
 //!
-//! [`Options`] / `Capture` (with `capture`) / [`Backend`] / [`Config`] configure
+//! [`Options`] / `Capture` (with either capture feature) / [`Backend`] / [`Config`] configure
 //! them. [`Config::preset`] picks a [`Preset`], how the encoder trades latency
 //! for compression at the configured bitrate. The decode/consume counterpart
 //! (mirror of `moq-audio`'s consumer) lives in the sibling
@@ -32,10 +32,10 @@
 //! estimate onto the encoder's bitrate, which [`Producer`] drives for you.
 
 pub(crate) mod backend;
-#[cfg(feature = "capture")]
+#[cfg(capture)]
 mod capture;
 #[cfg_attr(
-	not(any(feature = "capture", test)),
+	not(any(capture, test)),
 	expect(
 		dead_code,
 		reason = "compiled without `capture` so its tests stay in the default merge gate"
@@ -50,7 +50,7 @@ mod rendition;
 mod sink;
 
 pub use backend::NAMES;
-#[cfg(feature = "capture")]
+#[cfg(capture)]
 pub use capture::{Capture, Driver, Publication, State, Status, publish_capture};
 pub use encoded::Encoded;
 pub use encoder::{Applied, Backend, Codec, Config, Encoder, FrameDrops, Preset, Qp};

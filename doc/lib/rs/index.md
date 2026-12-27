@@ -12,7 +12,7 @@ The Rust crates are the reference implementation of MoQ (MSRV: Rust 1.96+; macOS
 | Crate | Purpose |
 | --- | --- |
 | [`moq-net`](/lib/rs/moq-net) | Core pub/sub layer (transport-agnostic): sessions, origins, broadcasts, tracks, groups, frames. |
-| [`moq-tokio`](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP/TLS, and Unix sockets. |
+| [`moq-tokio`](/lib/rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP/TLS, and Unix sockets. |
 | [`hang`](/lib/rs/hang) | Media catalog types and frame containers. |
 | [`moq-mux`](/lib/rs/moq-mux) | Import/export fMP4, MP4, MPEG-TS, FLV, MKV, Annex-B, and multi-track playback sync. |
 | [`moq-video`](/lib/rs/moq-video) | Native camera/screen capture, hardware encode/decode, and `wgpu` rendering. |
@@ -34,48 +34,73 @@ Lower-level infrastructure crates (`qmux`, `kuic-sock`, `moq-uring`, `kixel-net`
 
 `moq-tokio` handles transport and reconnects; `moq-net` handles pub/sub:
 
+```bash
+cargo add moq-net --features async
+cargo add moq-tokio anyhow url
+cargo add tokio --features macros,rt-multi-thread
+```
+
+Publish a greeting over the network and wait for the connection to end.
+
 ```rust
-// The Origin is the local hub: the session fills it with remote broadcasts
-// and serves your local broadcasts out of it.
-let origin = moq_tokio::origin::spawn();
+use anyhow::Context;
+use moq_net::{Timestamp, frame::Frame, origin::RouteOptions};
+use url::Url;
 
-let client = moq_tokio::connect::Config::default().init(Default::default())?;
-let url = url::Url::parse("https://cdn.moq.dev/anon")?;
-// Resolves once the first session is established, or with its error. Reconnects on its own
-// after that; `closed()` resolves when it gives up.
-let session = client.with_publisher(&origin).with_subscriber(origin.clone()).connect(url).await?;
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let origin = moq_tokio::origin::spawn();
+    let route = origin.route("my-stream", RouteOptions::hidden())?;
+    let track = route.broadcast().create_track("message", None).context("track name taken")?;
+    let group = track.append_group(Frame::new(Timestamp::unscaled(0), "hello"))?;
+    group.finish_at(1)?;
+    let _finished = track.finish()?;
+    route.announce()?;
 
-// Subscribe: wait for a route, resolve the broadcast at its path, read the catalog.
-let consumer = origin.consume();
-let mut announced = consumer.announced();
-while let Some(event) = announced.next().await {
-    // Skip retractions. A path stays present across publisher restarts: hold
-    // `consumer.follow(path, None)` to be handed each new run.
-    let moq_net::announce::Event::Present(update) = event else { continue };
-    let broadcast = consumer.request(&update.prefix, Some(update.route.identity().clone())).await?;
-    let catalog = broadcast
-        .track(hang::Catalog::DEFAULT_NAME)?
-        .subscribe(hang::Catalog::default_subscription())
-        .await?;
-    // moq-mux decodes the catalog; moq-video / moq-audio decode the media.
+    // The route and finished track stay alive while the client serves readers.
+    let client = moq_tokio::connect::Config::default().init(Default::default())?;
+    let url = Url::parse("https://cdn.moq.dev/anon")?;
+    let session = client.with_publisher(&origin).connect(url).await?;
+    session.closed().await?;
+    Ok(())
 }
 ```
 
+Run the subscriber in a second process. Use the same unique path in both programs.
+
 ```rust
-// Publish: create a route on the origin; it owns the broadcast to fill. It stays
-// hidden until `announce()`, so no viewer finds it before its tracks exist.
-let route = origin.route("my-stream.hang", RouteOptions::hidden())?;
-// moq-mux (from a container) or moq-video / moq-audio (from a device) fill
-// `route.broadcast()`, creating its tracks and catalog. Then:
-route.announce()?;
-// Keep the route: dropping it, or closing its broadcast,
-// retracts it, and `withdraw()`/`announce()` hide and show the same stream. To
-// serve a whole subtree on demand instead, `origin.claim("room", ..)?` returns
-// a `Claim` that yields each requested path: answer with `request.route(..)`, `serve` a held
-// broadcast, or `reject`.
+use anyhow::Context;
+use url::Url;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let origin = moq_tokio::origin::spawn();
+    let client = moq_tokio::connect::Config::default().init(Default::default())?;
+    let url = Url::parse("https://cdn.moq.dev/anon")?;
+    let session = client.clone().with_subscriber(origin.clone()).connect(url).await?;
+    let mut following = origin.consume().follow("my-stream", None)?;
+    let broadcast = following.available().await?.context("publisher offline")?;
+    let mut messages = broadcast.track("message")?.subscribe(None).await?;
+    while let Some(mut group) = messages.recv_group().await? {
+        loop {
+            match group.read_frame().await {
+                Ok(Some(frame)) => println!("{}", String::from_utf8_lossy(&frame.payload)),
+                Ok(None) => break,
+                Err(err) => {
+                    eprintln!("Skipping the rest of this group: {err}");
+                    break;
+                }
+            }
+        }
+    }
+    session.close().await?;
+    client.close().await;
+    Ok(())
+}
 ```
 
 - Pass credentials via `Client::with_credentials` (or `Connection::tokens().set(...)` to rotate in band) rather than `?jwt=` in the URL.
+- Update discovered addresses in place with `connection.set_addrs(addrs)`, which moves the live session only if its address left the list. `Client::with_target_switch(TargetSwitch::Failback)` also returns it to a restored preferred address.
 - Supported URL schemes: `https://` (WebTransport + WebSocket fallback), `moql://`/`moqt://` (raw QUIC), `ws://`/`wss://`, `tcp://`/`tls://`/`unix://`, and `http://` (localhost dev only).
 - Call `session.close().await` then `Client::close` for a graceful drain before exiting.
 - Runnable examples: [`video.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs) and [`subscribe.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/subscribe.rs). See [QUIC tuning](/bin/relay/config#quic).

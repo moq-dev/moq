@@ -37,6 +37,14 @@ fn redaction_drops_queries_and_keeps_the_rest() {
 			"Unable to parse SDP: Invalid version at line 1\n\nconn: a\nmsg: b",
 		),
 		("Timeout", "Timeout"),
+		("url=rtsp://u:pw@[::1]:8554/live#private", "url=rtsp://[::1]:8554/live"),
+		("invalid rtsp://u:pw@host:bad/live?x", "invalid [invalid URL]"),
+		(
+			"α　rtsp://u:pw@cam/live rtsp://cam/b?secret",
+			"α　rtsp://cam/live rtsp://cam/b",
+		),
+		("rtsp://cam/a,rtsp://u:pw@cam/b", "rtsp://cam/a,rtsp://cam/b"),
+		("rtsp://cam/live?token=abc,s3cret", "rtsp://cam/live"),
 	] {
 		assert_eq!(redact(text), redacted);
 	}

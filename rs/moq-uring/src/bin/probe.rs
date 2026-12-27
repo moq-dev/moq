@@ -3,7 +3,7 @@
 //! The relay benchmarks run it before an io_uring matrix, so an unsupported
 //! kernel fails once and legibly instead of in every relay start.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn main() {
 	use std::error::Error as _;
 
@@ -20,8 +20,12 @@ fn main() {
 	}
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(uring))]
 fn main() {
-	eprintln!("io_uring is only available on Linux");
+	eprintln!(
+		"io_uring is unsupported on {}-{}",
+		std::env::consts::ARCH,
+		std::env::consts::OS
+	);
 	std::process::exit(1);
 }

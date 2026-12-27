@@ -45,6 +45,7 @@ use axum::{
 	routing::{get, post},
 };
 use axum_server::accept::Accept;
+use moq_net::stats::Histogram;
 use prometheus_client::{
 	collector::Collector,
 	encoding::{DescriptorEncoder, EncodeGaugeValue, EncodeLabelSet, EncodeMetric},
@@ -635,6 +636,35 @@ pub(crate) fn single(
 	metric.encode(encoder.encode_descriptor(name, help, None, metric.metric_type())?)
 }
 
+/// Each byte is one observation. The source only retains disjoint bucket counts,
+/// so use the lower edge (zero for the first bucket, 5s for the open bucket) for
+/// a conservative sum in byte-seconds. The encoder accumulates counts into `le`
+/// buckets. Their bounds are the source's exclusive cut points in seconds.
+struct Timeliness<'a>(&'a Histogram);
+
+impl EncodeMetric for Timeliness<'_> {
+	fn encode(&self, mut encoder: prometheus_client::encoding::MetricEncoder) -> std::fmt::Result {
+		let mut buckets = [(f64::INFINITY, 0); Histogram::EDGES.len() + 1];
+		let mut lower = 0.0;
+		let mut sum = 0.0;
+		let mut count = 0;
+		for (i, &bytes) in self.0.buckets().iter().enumerate() {
+			// Keep the encoder's running total in range even when tiers saturate.
+			let weight = bytes.min(u64::MAX - count);
+			count += weight;
+			sum += lower * weight as f64;
+			let upper = Histogram::EDGES.get(i).map_or(f64::INFINITY, |edge| edge.as_secs_f64());
+			buckets[i] = (upper, weight);
+			lower = upper;
+		}
+		encoder.encode_histogram::<prometheus_client::encoding::NoLabelSet>(sum, count, &buckets, None)
+	}
+
+	fn metric_type(&self) -> MetricType {
+		MetricType::Histogram
+	}
+}
+
 /// Everything one `/metrics` scrape reports, read when the scrape arrives.
 ///
 /// The counters already live in atomics behind [`moq_net::stats::Registry`] and
@@ -741,7 +771,7 @@ impl Scrape {
 			Info::new([("version", env!("CARGO_PKG_VERSION"))]),
 		)?;
 
-		self.encode_traffic(encoder)?;
+		Self::encode_traffic(encoder, &self.stats.traffic())?;
 		self.encode_sessions(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
 		if !self.certificates.is_empty() {
@@ -807,10 +837,12 @@ impl Scrape {
 	}
 
 	/// The `(tier, role)` traffic counters, summed across broadcasts.
-	fn encode_traffic(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
-		use moq_net::stats::Traffic;
+	fn encode_traffic(
+		encoder: &mut DescriptorEncoder,
+		traffic: &[(moq_net::stats::Tier, moq_net::stats::Role, moq_net::stats::Traffic)],
+	) -> std::fmt::Result {
+		use moq_net::stats::{Role, Traffic};
 
-		let traffic = self.stats.traffic();
 		for (name, help, field) in [
 			(
 				"moq_relay_bytes",
@@ -843,6 +875,21 @@ impl Scrape {
 				"moq_relay_stale_groups",
 				"Media groups skipped after drifting beyond a subscriber's latency budget.",
 				|c| c.stale.groups,
+			),
+			(
+				"moq_relay_dropped_bytes",
+				"Written payload bytes unacknowledged at stream end.",
+				|c| c.dropped.bytes,
+			),
+			(
+				"moq_relay_dropped_frames",
+				"Frames with written payload unacknowledged at stream end.",
+				|c| c.dropped.frames,
+			),
+			(
+				"moq_relay_dropped_groups",
+				"Groups with written payload unacknowledged at stream end.",
+				|c| c.dropped.groups,
 			),
 			("moq_relay_fetches", "Group fetches requested.", |c| c.fetches),
 			("moq_relay_announces_started", "Broadcast announces started.", |c| {
@@ -877,7 +924,27 @@ impl Scrape {
 				.map(|(tier, role, totals)| ([("tier", tier.as_str()), ("role", role.as_str())], field(totals)));
 			counter(encoder, name, help, rows)?;
 		}
-		Ok(())
+		let by_role = |role| traffic.iter().filter(move |(_, r, _)| *r == role);
+		family(
+			encoder,
+			"moq_relay_egress_lag_bytes",
+			"Viewer ACK lag in seconds per produced byte. Count is bytes, sum is byte-seconds at bucket lower bounds.",
+			MetricType::Histogram,
+			by_role(Role::Publisher).map(|(tier, _, c)| ([("tier", tier.as_str())], Timeliness(&c.lag))),
+		)?;
+		family(
+			encoder,
+			"moq_relay_ingress_drift_bytes",
+			"Publisher arrival drift in seconds per byte. Count is bytes, sum is byte-seconds at bucket lower bounds.",
+			MetricType::Histogram,
+			by_role(Role::Subscriber).map(|(tier, _, c)| ([("tier", tier.as_str())], Timeliness(&c.drift))),
+		)?;
+		counter(
+			encoder,
+			"moq_relay_ingress_timestamp_regressions",
+			"Live frames with a timestamp earlier than the previous group's newest timestamp.",
+			by_role(Role::Subscriber).map(|(tier, _, c)| ([("tier", tier.as_str())], c.timestamp_regressions)),
+		)
 	}
 
 	/// The per-tier route-layer counters of `moq-lite-07` sessions and `kixel-00-wip` links.

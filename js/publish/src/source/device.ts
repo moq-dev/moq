@@ -1,4 +1,5 @@
 import { Derived, type Dispose, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { availableDevices } from "./media-devices.ts";
 
 /** Signals the device list reads. */
 export type DeviceInput = {
@@ -96,8 +97,11 @@ export class Device<Kind extends "audio" | "video"> {
 
 		this.#signals.run((effect) => {
 			if (!effect.get(this.in.enabled)) return;
+			// Nothing to discover on an insecure page; a capture reports why.
+			const devices = availableDevices();
+			if (!devices) return;
 			effect.spawn(this.#run.bind(this, effect));
-			effect.event(navigator.mediaDevices, "devicechange", () => this.#out.permission.mutate(() => {}));
+			effect.event(devices, "devicechange", () => this.#out.permission.mutate(() => {}));
 		});
 
 		// A grant after an explicit denial is new information. The capture source listens to this
@@ -145,7 +149,11 @@ export class Device<Kind extends "audio" | "video"> {
 
 	async #enumerate(effect: Effect): Promise<void> {
 		// Ignore permission errors for now.
-		let devices = await effect.race([navigator.mediaDevices.enumerateDevices().catch(() => undefined)]);
+		let devices = await effect.race([
+			availableDevices()
+				?.enumerateDevices()
+				.catch(() => undefined),
+		]);
 		if (!devices || effect.abort.aborted) return;
 
 		devices = devices.filter((d) => d.kind === `${this.kind}input`);
@@ -185,8 +193,8 @@ export class Device<Kind extends "audio" | "video"> {
 	requestPermission() {
 		if (this.out.permission.peek()) return;
 
-		navigator.mediaDevices
-			.getUserMedia({ [this.kind]: true })
+		availableDevices()
+			?.getUserMedia({ [this.kind]: true })
 			.then((stream) => {
 				this.#out.permission.set(true);
 

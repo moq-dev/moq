@@ -1,5 +1,5 @@
 use super::*;
-use crate::coding::{Decode, Encoder};
+use crate::coding::{Decode, Encode, Encoder};
 use crate::frame::Frame;
 use crate::{Timescale, Timestamp};
 #[test]

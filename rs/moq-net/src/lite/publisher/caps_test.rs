@@ -134,6 +134,10 @@ async fn an_announce_stream_past_the_cap_is_reset_alone() {
 		panic!("served past the cap");
 	};
 	assert_eq!(err.stream(), Some(&StreamError::NotSupported));
+	let Poll::Ready(Err(err)) = over.writer.poll_closed(&kio::Waiter::noop()) else {
+		panic!("the request's half was not stopped");
+	};
+	assert_eq!(err.stream(), Some(&StreamError::NotSupported));
 
 	// The rest are served still, and one leaving frees its place.
 	let last = &mut streams.last_mut().unwrap().reader;

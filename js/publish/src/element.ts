@@ -17,6 +17,9 @@ import { clearSourceState } from "./source-state.ts";
 import * as Video from "./video/index.ts";
 import { normalizeSource } from "./video/types.ts";
 
+/** Importable without a DOM. Keep the native base in declarations. @internal */
+const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-publish: invalid ${name}="${value}", expected ${expected}`);
 }
@@ -216,8 +219,9 @@ export default class MoqPublish extends HTMLElement {
 	/** The selected input sources driving capture, read-only. */
 	readonly sources = readonlys(this.#sources);
 
-	/** @internal Startup failure shown in the picker until the next selection. */
-	readonly cameraError = new Signal<Error | undefined>(undefined);
+	#cameraError = new Signal<Error | undefined>(undefined);
+	/** Camera startup failure. The element clears `source` on failure and clears this error on the next source selection. */
+	readonly cameraError: Getter<Error | undefined> = this.#cameraError;
 
 	// The captured media tracks, written by #runSource. Fed to the video and audio captures, so
 	// consumers read them back via `video.capture` / `audio.capture` rather than here.
@@ -321,6 +325,7 @@ export default class MoqPublish extends HTMLElement {
 			stats: this.controls.stats,
 			probe: follow(new Derived([active], (connection) => connection.probe)),
 			sample: follow(new Derived([active], (connection) => connection.sample)),
+			transport: follow(new Derived([active], (connection) => connection.transport)),
 			echoPath: this.controls.echoPath,
 		});
 		this.signals.cleanup(() => this.broadcast.close());
@@ -360,7 +365,7 @@ export default class MoqPublish extends HTMLElement {
 			}),
 			onCameraError: (error) => {
 				if (this.source !== "camera") return;
-				this.cameraError.set(error);
+				this.#cameraError.set(error);
 				// Changing selection closes both devices, including any pending microphone request.
 				this.source = undefined;
 			},
@@ -616,7 +621,7 @@ export default class MoqPublish extends HTMLElement {
 		// the connection gate releases their capture and device discovery. `muted` and `visible`
 		// release a device only with `idle="release"`.
 		if (!source) return;
-		this.cameraError.set(undefined);
+		this.#cameraError.set(undefined);
 
 		if (source === "camera") {
 			const video = new Source.Camera({ enabled: this.#videoCapture, device: { enabled: this.#enabled } });
@@ -863,7 +868,9 @@ export default class MoqPublish extends HTMLElement {
 	}
 }
 
-customElements.define("moq-publish", MoqPublish);
+if (typeof customElements !== "undefined" && !customElements.get("moq-publish")) {
+	customElements.define("moq-publish", MoqPublish);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

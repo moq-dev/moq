@@ -42,6 +42,7 @@ pub(crate) struct Egress {
 	skipping: HashSet<Mid>,
 	audio: AudioLane,
 	video: VecDeque<Packet>,
+	send_failures: crate::ice::SendFailures,
 }
 
 impl Egress {
@@ -52,6 +53,7 @@ impl Egress {
 			skipping: HashSet::new(),
 			audio: AudioLane::Idle,
 			video: VecDeque::new(),
+			send_failures: Default::default(),
 		}
 	}
 
@@ -341,7 +343,7 @@ impl Egress {
 				if !audio {
 					self.cancel_wait();
 				}
-				tracing::warn!(%err, dst = %packet.dst, "send failed");
+				self.send_failures.report(packet.dst, err);
 			}
 		}
 		if finished_audio {

@@ -65,12 +65,16 @@ const ascending = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
  */
 class Keys implements Holdings {
 	held: Set<bigint>;
+	// Where the whole groups among them ended.
+	ended = new Map<bigint, bigint>();
 	skipped: Run[] = [];
 	done = false;
 	looks = false;
 	dropped = 0n;
 	// Undefined for every group held.
 	back?: Reach;
+	// Where a finite live join's cutoff falls, if a handler can look it up.
+	cutoffAt?: bigint;
 	// Whether an upstream has yet to say which group is the latest.
 	awaits = false;
 
@@ -89,7 +93,10 @@ class Keys implements Holdings {
 	containing(at: bigint): Containing {
 		const sorted = this.#sorted();
 		const group = sorted.filter((key) => key <= at).at(-1);
-		if (group !== undefined) return { at: group };
+		if (group !== undefined) {
+			const end = this.ended.get(group);
+			return { at: end !== undefined && at > group && end <= at ? end : group };
+		}
 		return sorted.length === 0 && at >= this.dropped ? "unknown" : "before";
 	}
 
@@ -105,6 +112,10 @@ class Keys implements Holdings {
 		return this.back ?? { held: "oldest" };
 	}
 
+	cutoff(): bigint | undefined {
+		return this.cutoffAt;
+	}
+
 	awaitsLatest(): boolean {
 		return this.awaits;
 	}
@@ -115,6 +126,10 @@ class Keys implements Holdings {
 
 	looksUp(): boolean {
 		return this.looks;
+	}
+
+	gone(start: bigint, end: bigint): boolean {
+		return this.neverProduced(start, end);
 	}
 
 	neverProduced(start: bigint, end: bigint): boolean {
@@ -222,6 +237,82 @@ describe("Window", () => {
 		}
 	});
 
+	test("a finite live join uses a local time cutoff for history", () => {
+		const held = new Keys([0n, 90_000n]);
+		held.looks = true;
+		held.cutoffAt = 70_000n;
+		const window = new Window([live(30_000)], 100_000n, held);
+		expect(window.lookups()).toEqual([{ time: 70_000n, floor: 1n }]);
+	});
+
+	// Mirrors the Rust `a_live_join_passes_the_pause_its_cutoff_lies_in`.
+	test("a live join passes the pause its cutoff lies in", () => {
+		const cold = () => {
+			const held = new Keys([0n, 90_000n]);
+			held.looks = true;
+			held.cutoffAt = 70_000n;
+			return held;
+		};
+		const ranges = [live(30_000), { start: 70_000n }];
+		const starts = (window: Window) => window.resolved().map((resolved) => resolved?.start);
+		for (const end of [2000n, 69_999n, 70_000n]) {
+			// Answered, whatever the cache holds of that group.
+			const answered = new Window(ranges, 90_000n, cold());
+			expect(answered.found(70_000n, { kind: "ended", end }, cold())).toBe(true);
+			expect(starts(answered)).toEqual([70_000n, end]);
+
+			// Held, with the pause skipped.
+			const held = cold();
+			held.ended.set(0n, end);
+			held.skipped.push({ start: end, end: 90_000n });
+			const window = new Window(ranges, 90_000n, held);
+			expect(window.lookups()).toEqual([]);
+			expect(starts(window)).toEqual([70_000n, end]);
+		}
+
+		// Ending past the cutoff, the group contains it.
+		const spanning = cold();
+		spanning.ended.set(0n, 70_001n);
+		spanning.skipped.push({ start: 1n, end: 90_000n });
+		expect(starts(new Window(ranges, 90_000n, spanning))).toEqual([0n, 0n]);
+
+		// Until its End says which, only it is held back.
+		const probing = new Window(ranges, 90_000n, cold());
+		expect(probing.holdBack(70_000n, 1000n)).toBe(true);
+		expect(covered(probing, [0n, 1000n, 1001n, 90_000n])).toEqual([1001n, 90_000n]);
+		expect(probing.missable(0n)[0]?.start).toBe(70_000n);
+		expect(probing.found(70_000n, { kind: "group", group: 1000n }, cold())).toBe(true);
+		expect(starts(probing)).toEqual([1000n, 1000n]);
+
+		// One the feed brought since the history was asked may contain it too.
+		const fed = cold();
+		const window = new Window([live(30_000)], 90_000n, fed);
+		fed.held.add(69_000n);
+		expect(window.found(70_000n, { kind: "ended", end: 2000n }, fed)).toBe(true);
+		expect(starts(window)).toEqual([69_000n]);
+
+		// Given up, what lands in the pause is read without asking for it.
+		const refused = cold();
+		refused.ended.set(0n, 2000n);
+		const given = new Window([live(30_000)], 90_000n, refused);
+		expect(given.lookups()).toEqual([{ time: 70_000n, floor: 2000n }]);
+		expect(given.found(70_000n, { kind: "gaveUp" }, refused)).toBe(true);
+		expect([0n, 1000n, 69_000n].map((key) => given.contains(key))).toEqual([false, false, true]);
+		expect(given.missable(0n)[0]?.start).toBe(70_000n);
+	});
+
+	test("a live join does not retry a lookup after giving up on an empty cache", () => {
+		const empty = new Keys();
+		empty.looks = true;
+		empty.cutoffAt = 70_000n;
+		const window = new Window([live(30_000)], 90_000n, empty);
+		expect(window.found(70_000n, { kind: "gaveUp" }, empty)).toBe(true);
+		expect(window.lookups()).toEqual([]);
+		empty.held.add(90_000n);
+		expect(window.settle(90_000n, empty)).toBe(true);
+		expect(window.lookups()).toEqual([]);
+	});
+
 	// On a copy whose upstream says how far back it reaches, a live join starts at the oldest group it
 	// named, reading nothing until it does. Mirrors the Rust `a_copy_reaches_back_as_far_as_its_upstream`.
 	test("a copy reaches back as far as its upstream", () => {
@@ -249,6 +340,22 @@ describe("Window", () => {
 		held.awaits = false;
 		expect(latest.settle(99n, held)).toBe(true);
 		expect(latest.start()).toBe(99n);
+	});
+
+	// An ended copy no feed brought a group asks which one was the last, whatever the join's max: a join
+	// left pending would wait on a first group that never comes. Mirrors the Rust
+	// `a_join_on_an_ended_empty_copy_asks_for_the_final_group`.
+	test("a join on an ended empty copy asks for the final group", () => {
+		for (const max of [0, 40, null]) {
+			const held = new Keys([]);
+			expect([new Window([live(max)], undefined, held).pending, max]).toEqual([true, max]);
+			held.awaits = true;
+			const window = new Window([live(max)], undefined, held);
+			expect([window.reaching, window.pending, max]).toEqual([true, false, max]);
+			held.awaits = false;
+			expect(window.settle(99n, held)).toBe(true);
+			expect(window.start()).toBe(max === 0 ? 99n : undefined);
+		}
 	});
 
 	// A live join keeps where it started under another max, except that one at the latest group alone
@@ -577,7 +684,7 @@ describe("Window", () => {
 			// The first group arriving places it, and a lower one arriving later does not.
 			held.held.add(400n);
 			expect(window.settle(400n, held)).toBe(abandoned);
-			if (!abandoned) expect(window.foundLive(500n, 400n, held)).toBe(true);
+			if (!abandoned) expect(window.foundLive(500n, 400n, 400n, held)).toBe(true);
 			expect(window.lookups()).toHaveLength(0);
 			held.held.add(300n);
 			window.settle(400n, held);

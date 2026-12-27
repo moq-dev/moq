@@ -7,18 +7,18 @@
 //!
 //! Time it with `just bench -- -p moq-uring --bench session_lite` on a Linux 6.12+ kernel.
 #![cfg_attr(
-	all(target_os = "linux", feature = "quic"),
+	all(uring, feature = "quic"),
 	expect(
 		deprecated,
 		reason = "tests and benches end groups without a declared end until 0.23 removes the call"
 	)
 )]
 
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 #[path = "../tests/integration/support.rs"]
 mod support;
 
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 mod linux {
 	use std::fmt;
 	use std::net::UdpSocket;
@@ -259,17 +259,21 @@ mod linux {
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 use linux::{Ablation, FRAME_SIZE, FRAMES, Session};
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 use swole::bench;
 
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 #[bench(args = Ablation::ALL, setup = Session::new, bytes = |_: Ablation| FRAMES * FRAME_SIZE)]
 fn session_lite(session: &mut Session) {
 	session.group();
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

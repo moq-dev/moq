@@ -43,4 +43,3 @@ Public API: additive (Nix flake package `moq-ffi`, CMake options/guards in `cpp/
 
 - [Cut cpp-v* release](/quest/0.22.0/release/cpp-release.md) - published `moq-cpp` archive release for non-Nix consumers
 - [Move SDK bindings into sdk/ with manifest](/quest/0.24/repo-layout/sdk-directory-and-manifest.md) - `0.24` SDK layout and manifest consolidation
-- [Add version capability filtering to moq-net and @moq/net](/quest/0.22.x/version-capability-filter.md) - insulates callers from `-wip` and draft version string changes

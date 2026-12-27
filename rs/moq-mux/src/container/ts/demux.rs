@@ -32,8 +32,6 @@ pub(super) struct Demux {
 	arrivals: VecDeque<(u64, kio::clock::Instant, Option<kio::clock::Wall>)>,
 	health: Multiplex,
 	pat: PatReader,
-	/// PAT sections dropped for a bad CRC.
-	pat_crc_error: u64,
 	/// The latest PCR on each PID, so a program whose PMT names its clock starts from the PCR
 	/// already seen. The 13-bit PID namespace bounds it.
 	pcrs: HashMap<u16, Pcr>,
@@ -136,7 +134,7 @@ impl Demux {
 		let mut pat = None;
 		self.sections.clear();
 		if pid == Pid::PAT {
-			pat = self.pat.push(pkt, &mut self.pat_crc_error);
+			pat = self.pat.push(pkt);
 		} else if let Some(si) = &mut self.si
 			&& SI_PIDS.contains(&pid)
 		{
@@ -240,7 +238,7 @@ impl Demux {
 
 	/// PAT sections dropped for a bad CRC.
 	pub fn pat_crc_error(&self) -> u64 {
-		self.pat_crc_error
+		self.pat.errors.0
 	}
 
 	/// Input held for the next push: at most a partial packet once drained.

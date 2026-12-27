@@ -1199,6 +1199,39 @@ async fn uni_streams_before_setup_are_held_until_it_lands() {
 	assert_eq!(log.closes(), vec![]);
 }
 
+/// A silent uni stream must not prevent a later SETUP stream from being accepted.
+#[kio::test]
+async fn accept_setup_does_not_wait_on_an_early_stream_header() {
+	const VERSION: Version = Version::Draft18;
+	let setup = setup_stream(VERSION, ietf::Parameters::default(), &[]);
+	let session =
+		crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![Vec::new(), setup]);
+	let accepted = accept_setup(&crate::driver::Transport::new(session), VERSION)
+		.await
+		.expect("accept the SETUP behind a silent stream");
+	assert_eq!(accepted.early.len(), 1);
+}
+
+/// A stream already parked on its type can become SETUP without another accept.
+#[kio::test]
+async fn setup_header_wakes_its_own_early_stream() {
+	use crate::transport::poll::SendStream as _;
+
+	const VERSION: Version = Version::Draft18;
+	let (local, peer) = crate::transport::memory::pair(Default::default());
+	let transport = Transport::new(local);
+	let _silent = peer.open_uni(Default::default()).await.unwrap();
+	let mut control = peer.open_uni(Default::default()).await.unwrap();
+	let mut accept = std::pin::pin!(accept_setup(&transport, VERSION));
+	assert!(futures_util::poll!(accept.as_mut()).is_pending());
+
+	let setup = setup_stream(VERSION, ietf::Parameters::default(), &[]);
+	let sent = kio::wait(|waiter| control.poll_write(waiter, &setup)).await.unwrap();
+	assert_eq!(sent, setup.len());
+	let accepted = accept.await.unwrap();
+	assert_eq!(accepted.early.len(), 1);
+}
+
 /// An unknown or invalid stream type MUST close the session, so it stops nothing on its own:
 /// the session close takes the stream with it.
 #[kio::test]

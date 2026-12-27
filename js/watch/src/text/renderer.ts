@@ -354,28 +354,37 @@ export class Renderer {
 		const abort = effect.abort;
 		effect.spawn(async () => {
 			// A fresh overlay per selection, so cleanup is just removing it.
-			const overlay = document.createElement("div");
-			overlay.style.position = "absolute";
-			overlay.style.inset = "0";
-			overlay.style.pointerEvents = "none";
-			container.appendChild(overlay);
-			effect.cleanup(() => overlay.remove());
+			const host = document.createElement("div");
+			host.style.position = "absolute";
+			host.style.inset = "0";
+			host.style.pointerEvents = "none";
+			container.appendChild(host);
+			effect.cleanup(() => host.remove());
 
 			let transcript: TranscriptOverlay | undefined;
 			let renderer: import("media-captions").CaptionsRenderer | undefined;
+			let adoptCaptionStyles: (() => void) | undefined;
 			if (config.format === "transcript") {
-				overlay.style.cssText +=
-					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
+				host.style.cssText += ";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
 				const { TranscriptOverlay } = await import("./transcript.ts");
 				if (abort.aborted) return;
-				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
+				transcript = new TranscriptOverlay(host, MAX_RETAINED);
 			} else {
 				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
 				if (abort.aborted) return;
-				const style = document.createElement("style");
-				style.textContent = OVERLAY_CSS;
-				container.appendChild(style);
-				effect.cleanup(() => style.remove());
+				// Keep the sheet with the captions even when the container starts detached or moves.
+				let styledDocument: Document | undefined;
+				const captionRoot = host.attachShadow({ mode: "open" });
+				adoptCaptionStyles = () => {
+					if (styledDocument === host.ownerDocument) return;
+					const view = host.ownerDocument.defaultView as Window & typeof globalThis;
+					const sheet = new view.CSSStyleSheet();
+					sheet.replaceSync(OVERLAY_CSS);
+					captionRoot.adoptedStyleSheets = [sheet];
+					styledDocument = host.ownerDocument;
+				};
+				adoptCaptionStyles();
+				const overlay = captionRoot.appendChild(host.ownerDocument.createElement("div"));
 				renderer = new CaptionsRenderer(overlay);
 				effect.cleanup(() => renderer?.destroy());
 			}
@@ -392,6 +401,7 @@ export class Renderer {
 			// Drive the caption clock off the shared media clock so cues line up with audio/video, and
 			// prune cues that have scrolled well past the playhead. Reschedules itself each frame.
 			const tick = () => {
+				adoptCaptionStyles?.();
 				const now = this.sync.now();
 				if (now !== undefined) {
 					if (renderer) renderer.currentTime = now.asSecs();

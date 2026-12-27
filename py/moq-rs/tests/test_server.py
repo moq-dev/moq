@@ -145,10 +145,12 @@ async def test_client_reconnects_and_resumes_announcements():
                 state = session.state()
                 assert isinstance(state.phase, moq.ConnectionPhase.CONNECTED)
                 assert state.connects == 1
+                assert session.transport == moq.Transport.WEB_TRANSPORT
                 assert session.stats().version is not None
 
                 # Kill the transport under the client, like a relay restart.
                 await asyncio.wait_for(accepted.wait(), timeout=10)
+                assert sessions[0].transport == moq.Transport.WEB_TRANSPORT
                 sessions[0].cancel(0)
 
                 # Nothing accepts the redial until the gate opens, so DISCONNECTED
@@ -158,11 +160,13 @@ async def test_client_reconnects_and_resumes_announcements():
                 assert isinstance(state.phase, moq.ConnectionPhase.DISCONNECTED)
                 assert state.phase.failure is not None
                 assert session.stats().version is None
+                assert session.transport is None
 
                 # The client redials on its own; the accept loop serves it.
                 regate.set()
                 state = await wait_phase(session, moq.ConnectionPhase.CONNECTED)
                 assert state.connects == 2
+                assert session.transport == moq.Transport.WEB_TRANSPORT
 
                 # A broadcast published only after the reconnect still arrives.
                 published = origin.route("after-reconnect")

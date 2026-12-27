@@ -1,10 +1,14 @@
 //! Test-only environment for checking the production policy together with its driver.
 //!
-//! One configured address, two allowed endpoints and one refused host. Each clock
+//! One configured address, two allowed endpoints and one refused host, plus the caller's target
+//! updates over both endpoints with [`Model::with_target_updates`]. Each clock
 //! comparison can cross independently, so a stalled dial, its credential answer,
 //! the probe and the predecessor cap can race in either order. Represent times by
 //! their side of the comparison. The simulated-clock tests check actual durations,
-//! jitter, redirect-loop scoring and multi-address walks separately.
+//! jitter and redirect-loop scoring separately.
+//!
+//! An [`Oracle`] says from the inputs alone where each dial must go and which session must
+//! leave, and never reads the policy's own targets.
 
 use super::*;
 use std::hash::{Hash, Hasher};
@@ -64,6 +68,9 @@ pub enum Event {
 	/// The caller asked for a handover, such as to present renewed tokens.
 	#[cfg(feature = "_model")]
 	Handover,
+	/// The caller replaced the live target list.
+	#[cfg(feature = "_model")]
+	SetTargets(TargetList),
 	/// The live session reached the healthy threshold.
 	Healthy,
 	/// The dial or probe reached its deadline.
@@ -74,6 +81,48 @@ pub enum Event {
 	Backoff,
 	/// The handover cap expired.
 	Retire,
+}
+
+/// The configured addresses a caller may set, in dial order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetList {
+	/// The first address alone.
+	A,
+	/// The second address alone.
+	B,
+	/// The first address, falling back to the second.
+	AB,
+	/// The second address, falling back to the first.
+	BA,
+}
+
+impl TargetList {
+	#[cfg(feature = "_model")]
+	const ALL: [Self; 4] = [Self::A, Self::B, Self::AB, Self::BA];
+
+	fn addresses(self) -> &'static [Address] {
+		match self {
+			Self::A => &[Address::A],
+			Self::B => &[Address::B],
+			Self::AB => &[Address::A, Address::B],
+			Self::BA => &[Address::B, Address::A],
+		}
+	}
+
+	fn position(self, address: Address) -> Option<usize> {
+		self.addresses().iter().position(|at| *at == address)
+	}
+}
+
+/// How a session may leave on its own while the caller updates its targets. Searching both at once
+/// takes minutes.
+#[cfg(feature = "_model")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Race {
+	/// The caller asks for handovers.
+	Handover,
+	/// Every session lands on the fallback, so it probes the preferred transport.
+	Probe,
 }
 
 /// One write the driver must publish, including intermediate ones before the next wait.
@@ -178,6 +227,8 @@ struct World {
 	closed: bool,
 	// Previewing a probe must not commit its credential unless it gets through.
 	committed: bool,
+	// Whether this turn asked for a signature.
+	signing: bool,
 }
 
 impl Sessions<usize> for World {
@@ -240,7 +291,7 @@ struct Signature {
 
 /// An address the policy may dial. A search clones and hashes one per state, which as a [`Url`]
 /// costs more than the step that made it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Address {
 	A,
 	B,
@@ -292,6 +343,7 @@ impl Signer<Address, Failed, Signature, bool> for World {
 	}
 	fn request(&mut self, url: &Url, _: Option<&Failed>) -> Option<Signature> {
 		assert!(!self.closed);
+		self.signing = true;
 		(self.mode == Mode::Dials).then(|| Signature {
 			target: Address::from(url.clone()),
 			answer: None,
@@ -341,14 +393,128 @@ enum Flight {
 	Probe,
 }
 
+/// What the caller's lists and the peers' redirects say must happen, tracked from the inputs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Oracle {
+	configured: TargetList,
+	/// The redirect being followed: where to, and the configured address that led to its peer.
+	redirect: Option<(Address, Address)>,
+	/// The address the walk under way has reached, or `None` for a walk yet to start.
+	walk: Option<usize>,
+	live: Option<Peer>,
+	draining: Option<Peer>,
+	/// The caller asked for a handover no dial has met since.
+	asked: bool,
+}
+
+/// A session the oracle follows.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Peer {
+	target: Address,
+	origin: Address,
+	/// The caller's update gave it up, so its redirects no longer count.
+	leaving: bool,
+	/// Whether an update put each address newly ahead of this session's own, under
+	/// [`TargetSwitch::Failback`].
+	preferred: [bool; 2],
+}
+
+impl Oracle {
+	/// Where the next dial, or the one in flight, must go.
+	fn expected(&self) -> Address {
+		match self.redirect {
+			Some((to, _)) => to,
+			None => self.configured.addresses()[self.walk.unwrap_or(0)],
+		}
+	}
+
+	/// The dial in flight reached its peer.
+	fn connected(&mut self) {
+		let target = self.expected();
+		self.live = Some(Peer {
+			target,
+			origin: self.redirect.map_or(target, |(_, origin)| origin),
+			leaving: false,
+			preferred: [false; 2],
+		});
+	}
+
+	/// The dial in flight failed. A redirect that did returns to the caller's list.
+	fn failed(&mut self) {
+		let next = self.walk.map(|at| at + 1);
+		self.walk = next.filter(|at| self.redirect.is_none() && *at < self.configured.addresses().len());
+		self.redirect = None;
+	}
+
+	/// `peer` told us to go to `to`.
+	fn redirected(&mut self, peer: Peer, to: Address) {
+		if !peer.leaving {
+			self.redirect = Some((to, peer.origin));
+			self.walk = None;
+		}
+	}
+
+	/// The live session drains, and a probe already reached its successor's peer.
+	fn promoted(&mut self) {
+		let live = self.live.take().expect("a probe leaves a live session");
+		self.draining = Some(live);
+		if self.redirect.is_none() {
+			self.walk = self.configured.position(live.target);
+			if self.walk.is_none() {
+				self.redirect = Some((live.target, live.origin));
+			}
+		}
+	}
+
+	/// The caller replaced its list. `serving` says whether the live session is established.
+	#[cfg(feature = "_model")]
+	fn updated(&mut self, list: TargetList, switch: TargetSwitch, serving: bool) {
+		let old = std::mem::replace(&mut self.configured, list);
+		(self.redirect, self.walk) = (None, None);
+		// Everything counts as ahead of an address a list leaves out.
+		let ahead = |list: TargetList, at: Address, of: Address| {
+			list.position(at)
+				.is_some_and(|at| list.position(of).is_none_or(|of| at < of))
+		};
+		if let Some(live) = &mut self.live {
+			let adopted = list.position(live.target).is_some() && live.origin != live.target;
+			let was = live.origin;
+			if adopted {
+				live.origin = live.target;
+			}
+			for at in [Address::A, Address::B] {
+				// A redirect to an address already listed changes no rank, and is no reason to
+				// return to the one that sent us.
+				let ranked = old.position(live.target).is_some() && ahead(old, at, live.target);
+				let known = ahead(old, at, was) || adopted && (at == was || ranked);
+				let known = known && !live.preferred[at as usize];
+				live.preferred[at as usize] =
+					switch == TargetSwitch::Failback && ahead(list, at, live.origin) && !known;
+			}
+			live.leaving = list.position(live.origin).is_none() || live.preferred.contains(&true);
+		}
+		self.live = self.live.filter(|live| serving || !live.leaving);
+		let kept = self.live.is_some_and(|live| !live.leaving);
+		if let Some(draining) = &mut self.draining {
+			if list.position(draining.target).is_some() {
+				draining.origin = draining.target;
+			}
+			draining.leaving |= !kept || list.position(draining.origin).is_none();
+		}
+	}
+}
+
 /// A reconnect policy with deterministic session and signing handles.
 #[derive(PartialEq, Eq)]
 pub struct Model {
 	core: Policy,
 	// The driver owns these jobs until it sees Abandon or completes them.
 	flight: Flight,
-	// Independent record of the destination assigned by the peer.
-	target: Address,
+	oracle: Oracle,
+	/// How many more times the caller may replace its list.
+	updates_left: u8,
+	#[cfg(feature = "_model")]
+	race: Option<Race>,
 	/// The peer ended the latest walk for lack of capacity before any session was established.
 	busy: bool,
 	reported: bool,
@@ -368,12 +534,15 @@ impl Clone for Model {
 		let Self {
 			core,
 			flight,
-			target,
+			oracle,
+			updates_left,
+			#[cfg(feature = "_model")]
+				race: _,
 			busy,
 			reported,
 			misdial,
 		} = source;
-		(self.flight, self.target) = (*flight, *target);
+		(self.flight, self.oracle, self.updates_left) = (*flight, *oracle, *updates_left);
 		(self.busy, self.reported, self.misdial) = (*busy, *reported, *misdial);
 		let Core {
 			io,
@@ -381,6 +550,7 @@ impl Clone for Model {
 			config,
 			targets,
 			configured,
+			redirect_origin,
 			failure,
 			retry,
 			redirects,
@@ -390,14 +560,19 @@ impl Clone for Model {
 			requested,
 			predecessor,
 			queue,
+			target_switch,
+			abandon,
+			renewed,
 		} = core;
 		let to = &mut self.core;
 		to.io = *io;
 		to.config = *config;
 		(to.retry_from_startup, to.established, to.requested) = (*retry_from_startup, *established, *requested);
+		(to.target_switch, to.abandon, to.renewed) = (*target_switch, *abandon, *renewed);
 		(to.failure, to.walk) = (*failure, *walk);
 		to.targets.clone_from(targets);
 		to.configured.clone_from(configured);
+		to.redirect_origin.clone_from(redirect_origin);
 		to.retry.clone_from(retry);
 		to.redirects.clone_from(redirects);
 		to.predecessor.clone_from(predecessor);
@@ -419,7 +594,10 @@ impl Hash for Model {
 		let Self {
 			core,
 			flight,
-			target,
+			oracle,
+			updates_left,
+			#[cfg(feature = "_model")]
+				race: _,
 			busy,
 			reported,
 			misdial,
@@ -430,6 +608,7 @@ impl Hash for Model {
 			config: _,
 			targets,
 			configured,
+			redirect_origin,
 			failure,
 			retry,
 			redirects,
@@ -439,12 +618,16 @@ impl Hash for Model {
 			requested,
 			predecessor,
 			queue,
+			target_switch: _,
+			abandon,
+			renewed,
 		} = core;
 		let World {
 			links,
 			mode,
 			closed,
 			committed,
+			signing: _,
 		} = io;
 		let flags = usize::from(*reported)
 			| usize::from(*misdial) << 1
@@ -454,12 +637,21 @@ impl Hash for Model {
 			| usize::from(*closed) << 5
 			| usize::from(*committed) << 6
 			| usize::from(*busy) << 7;
-		state.write_usize(flags | (*flight as usize) << 8 | (*target as usize) << 10 | (*mode as usize) << 11);
+		state.write_usize(
+			flags
+				| usize::from(*abandon) << 8
+				| usize::from(*renewed) << 9
+				| (*flight as usize) << 10
+				| (*mode as usize) << 12
+				| usize::from(*updates_left) << 14,
+		);
+		oracle.hash(state);
 		for link in links {
 			link.hash(state);
 		}
 		targets.hash(state);
 		configured.hash(state);
+		redirect_origin.hash(state);
 		failure.hash(state);
 		retry.hash(state);
 		redirects.hash(state);
@@ -481,6 +673,19 @@ impl Model {
 		Self::begin(Restart::Handoff, Mode::Direct)
 	}
 
+	/// Let the caller replace its targets up to `updates` times under `switch`, racing `race`.
+	///
+	/// Leaves out the peer and timer inputs no update reads, which the other searches cover: a
+	/// refused redirect, a session with no answer to the credential, one that closes before its
+	/// watcher sees it, and when a predecessor may close early.
+	#[cfg(feature = "_model")]
+	pub fn with_target_updates(mut self, switch: TargetSwitch, updates: u8, race: Race) -> Self {
+		self.core.target_switch = switch;
+		self.updates_left = updates;
+		self.race = Some(race);
+		self
+	}
+
 	fn begin(restart: Restart, mode: Mode) -> Self {
 		let mut config = Config {
 			restart,
@@ -495,13 +700,24 @@ impl Model {
 			mode,
 			closed: false,
 			committed: false,
+			signing: false,
 		};
 		let mut core = Core::new(config, vec![Address::A], now(), io).unwrap();
 		core.retry_from_startup = core.io.mode == Mode::Direct;
 		Self {
 			core,
 			flight: Flight::Idle,
-			target: Address::A,
+			oracle: Oracle {
+				configured: TargetList::A,
+				redirect: None,
+				walk: None,
+				live: None,
+				draining: None,
+				asked: false,
+			},
+			updates_left: 0,
+			#[cfg(feature = "_model")]
+			race: None,
 			busy: false,
 			reported: false,
 			misdial: false,
@@ -522,7 +738,7 @@ impl Model {
 
 	/// When the predecessor's handover ends, as [`Reconnect::predecessor`] reports it.
 	pub fn deadline(&self) -> Option<Instant> {
-		self.core.predecessor.as_ref().map(|p| p.cap.at())
+		self.core.predecessor.as_ref().map(|p| p.cap.at)
 	}
 
 	/// A young session the restarting process must close before redial.
@@ -538,7 +754,7 @@ impl Model {
 		matches!(self.core.phase, Phase::Done) && self.core.queue.is_empty()
 	}
 
-	fn live(&self) -> Option<&Live<usize, Signature, bool>> {
+	fn live(&self) -> Option<&Live<Address, usize, Signature, bool>> {
 		match &self.core.phase {
 			Phase::Live(live) => Some(live),
 			_ => None,
@@ -551,7 +767,7 @@ impl Model {
 			return;
 		}
 		out.push(Event::Poll);
-		if self.flight == Flight::Dial {
+		if self.flight == Flight::Dial && !self.core.abandon {
 			out.push(Event::Failed);
 			// Direct peers retry every failure, and so does an established policy.
 			#[cfg(feature = "_model")]
@@ -564,7 +780,7 @@ impl Model {
 				}
 			}
 		}
-		if self.flight == Flight::Probe {
+		if self.flight == Flight::Probe && !self.core.abandon {
 			out.extend([Event::Probed(false), Event::Probed(true)]);
 		}
 		let mut timeout = None;
@@ -625,6 +841,19 @@ impl Model {
 			) {
 			out.push(Event::Handover);
 		}
+		#[cfg(feature = "_model")]
+		if self.updates_left > 0
+			&& self.core.io.mode != Mode::Direct
+			&& self.core.queue.is_empty()
+			&& !self.core.abandon
+		{
+			let lists = TargetList::ALL.into_iter();
+			out.extend(
+				lists
+					.filter(|list| *list != self.oracle.configured)
+					.map(Event::SetTargets),
+			);
+		}
 		if let Some(pred) = &self.core.predecessor {
 			if pred.cap.due().is_some_and(|at| at > now()) {
 				out.push(Event::Retire);
@@ -657,6 +886,15 @@ impl Model {
 				}
 			}
 		}
+		#[cfg(feature = "_model")]
+		if let Some(race) = self.race {
+			out.retain(|event| match event {
+				Event::Connected { silent, fallback } => !silent && *fallback == (race == Race::Probe),
+				Event::Handover => race == Race::Handover,
+				Event::Goaway(_, REFUSED) | Event::CloseBeforeWatcher(_) | Event::Idle | Event::Synced => false,
+				_ => true,
+			});
+		}
 	}
 
 	/// Advance one input, returning at most one publication, as Connection::run does.
@@ -682,8 +920,10 @@ impl Model {
 			*until = now().saturating_add(core.retry.delay);
 		}
 		// A stopped cap's instant is only reported, and starting it sets a new one.
-		if let Some(Cap::Ours { at, running: false }) = core.predecessor.as_mut().map(|p| &mut p.cap) {
-			*at = now().saturating_add(core.config.goaway.handover);
+		if let Some(p) = &mut core.predecessor
+			&& !p.cap.running
+		{
+			p.cap.at = now().saturating_add(core.config.goaway.handover);
 		}
 		// Whether a predecessor carries nothing or its successor has synced is read only while
 		// that successor serves, until the graceful close starts.
@@ -702,6 +942,40 @@ impl Model {
 				*link = Link::default();
 			}
 		}
+		// Only a timeout before the session is established tells a replaced walk from another.
+		if !matches!(&core.phase, Phase::Live(live) if !live.stage.established()) {
+			core.renewed = false;
+			if matches!(core.phase, Phase::Live(_)) {
+				self.oracle.walk = None;
+			}
+		}
+		// Only the next update reads which configured address led to a session.
+		if self.updates_left == 0 {
+			let any = Address::A;
+			core.redirect_origin = core.redirect_origin.map(|_| any);
+			if let Phase::Live(live) = &mut core.phase {
+				live.origin = any;
+				live.skipped = None;
+			}
+			if let Some(old) = &mut core.predecessor {
+				(old.target, old.origin) = (any, any);
+			}
+			self.oracle.redirect = self.oracle.redirect.map(|(to, _)| (to, any));
+			if let Some(live) = &mut self.oracle.live {
+				(live.origin, live.preferred) = (any, [false; 2]);
+			}
+			if let Some(old) = &mut self.oracle.draining {
+				(old.target, old.origin, old.preferred) = (any, any, [false; 2]);
+			}
+		}
+		// Nothing the peer of a session given up says counts once it drains. A policy that still
+		// watches it keeps the notice, to be caught acting on it.
+		if let Some(old) = &core.predecessor
+			&& old.redirect.is_none()
+			&& self.oracle.draining.is_some_and(|peer| peer.leaving)
+		{
+			core.io.links[old.session].notice = Notice::Handled;
+		}
 		if let Phase::Live(live) = &mut core.phase {
 			if core.predecessor.is_none() || !serving || closing {
 				core.io.links[live.session].synced = false;
@@ -717,10 +991,11 @@ impl Model {
 			}
 			if let Some(probe) = &mut live.probe {
 				probe.delay = PROBE_INITIAL;
-				if let Probing::Due(at) = &mut probe.state
-					&& *at > now()
-				{
-					*at = now().saturating_add(PROBE_INITIAL);
+				if let Probing::Due(at) = &mut probe.state {
+					*at = match *at > now() {
+						true => now().saturating_add(PROBE_INITIAL),
+						false => now(),
+					};
 				}
 			}
 		}
@@ -732,6 +1007,7 @@ impl Model {
 			Event::Poll => return self.poll(),
 			Event::Connected { silent, fallback } => {
 				self.flight = Flight::Idle;
+				self.busy = false;
 				let id = core.io.links.iter().position(|link| link.life == Life::Gone).unwrap();
 				core.io.links[id] = Link {
 					life: Life::Open,
@@ -739,14 +1015,15 @@ impl Model {
 					..Default::default()
 				};
 				core.connected(now(), id);
+				self.oracle.connected();
 				if fallback {
 					core.fallback(now());
 				}
 			}
 			Event::Failed => {
 				self.flight = Flight::Idle;
-				self.target = Address::A;
 				core.failed(now(), Failed, Verdict::Retry);
+				self.oracle.failed();
 				return self.poll();
 			}
 			#[cfg(feature = "_model")]
@@ -754,12 +1031,16 @@ impl Model {
 				self.flight = Flight::Idle;
 				self.busy = true;
 				core.failed(now(), Failed, Verdict::Busy);
+				self.oracle.failed();
 				return self.poll();
 			}
 			Event::Probed(success) => {
 				let promoted = core.probed(now(), if success { Ok(()) } else { Err(Failed) });
 				assert_eq!(std::mem::take(&mut core.io.committed), promoted);
 				self.flight = if promoted { Flight::Dial } else { Flight::Idle };
+				if promoted {
+					self.oracle.promoted();
+				}
 				return self.poll();
 			}
 			Event::Goaway(id, uri) => {
@@ -781,10 +1062,22 @@ impl Model {
 				core.io.links[live.session].synced = true;
 			}
 			#[cfg(feature = "_model")]
-			Event::Handover => core.handover(),
-			Event::Retire => match &mut core.predecessor.as_mut().unwrap().cap {
-				Cap::Peer(at) | Cap::Ours { at, .. } => *at = now(),
-			},
+			Event::Handover => {
+				core.handover();
+				self.oracle.asked = true;
+			}
+			#[cfg(feature = "_model")]
+			Event::SetTargets(list) => {
+				self.updates_left -= 1;
+				let serving = matches!(&core.phase, Phase::Live(live) if live.stage.established());
+				core.set_targets(list.addresses().to_vec()).unwrap();
+				self.oracle.updated(list, core.target_switch, serving);
+				let live = matches!(core.phase, Phase::Live(_));
+				assert_eq!(live, self.oracle.live.is_some(), "KeepsListedSession");
+				// The replacement walk has yet to find anyone busy.
+				self.busy &= live;
+			}
+			Event::Retire => core.predecessor.as_mut().unwrap().cap.at = now(),
 			_ => match &mut core.phase {
 				Phase::Backoff { until, .. } => *until = now(),
 				Phase::Signing { pending, .. } if matches!(event, Event::Sign(_)) => {
@@ -827,11 +1120,49 @@ impl Model {
 		let core = &mut self.core;
 		// A pending redirect on a draining fallback wins over a signature or dial
 		// on the next policy turn without a live session, if the peer survives it.
-		let follow = live.is_none() && core.queue.is_empty();
+		let turn = core.queue.is_empty() && !core.abandon;
+		let mut follow = live.is_none() && turn;
+		// A dial or signature past its deadline fails once the policy gets to it.
+		let expired = |phase: &Phase<Address, usize, Signature, bool>| match phase {
+			Phase::Signing { deadline, .. } | Phase::Dialing(Dialing { deadline, .. }) => {
+				deadline.as_ref().is_some_and(|(at, _)| *at <= now())
+			}
+			_ => false,
+		};
+		let mut failed = turn && expired(&core.phase);
+		let refused = !failed && matches!(&core.phase, Phase::Signing { pending, .. } if pending.answer == Some(false));
 		let waiting = matches!(core.phase, Phase::Backoff { .. });
 		let step = core.poll(now(), &kio::Waiter::noop());
 		// The next walk has yet to find anyone busy.
 		self.busy &= !waiting || matches!(core.phase, Phase::Backoff { .. });
+		// The caller's refusal ends the policy, not an earlier address's lack of capacity.
+		self.busy &= !(refused && matches!(core.phase, Phase::Done));
+		failed &= !expired(&core.phase);
+		if let Some((id, _)) = live
+			&& !matches!(&core.phase, Phase::Live(live) if live.session == id)
+		{
+			let peer = self.oracle.live.take().expect("a live session");
+			// A session that timed out before it was established is released on the spot.
+			failed = core.io.links[id].life == Life::Gone;
+			if failed {
+				// With another address to dial, the same turn goes on to the predecessor.
+				follow = !matches!(step, Step::Publish(_));
+			} else {
+				self.oracle.walk = None;
+			}
+			if core.predecessor.as_ref().is_some_and(|p| p.session == id) {
+				let told = matches!(core.io.links[id].notice, Notice::Received(_));
+				assert!(told || self.oracle.asked || peer.leaving, "KeepsListedSession");
+				self.oracle.asked = false;
+				self.oracle.draining = Some(peer);
+			}
+		}
+		if core.predecessor.is_none() {
+			self.oracle.draining = None;
+		}
+		if failed {
+			self.oracle.failed();
+		}
 		if let Some(p) = &core.predecessor
 			&& (follow || pred != Some(p.session))
 			&& let Notice::Received(uri) = core.io.links[p.session].notice
@@ -846,8 +1177,8 @@ impl Model {
 				.into_iter()
 				.find(|at| at.name() == ENDPOINTS[uri])
 			{
-				self.target = target;
-				self.misdial |= core.targets[0] != target;
+				let peer = self.oracle.draining.expect("a draining session");
+				self.oracle.redirected(peer, target);
 			}
 			core.io.links[p.session].notice = Notice::Handled;
 		}
@@ -858,8 +1189,24 @@ impl Model {
 				"IdleClose"
 			);
 		}
-		if let Phase::Signing { pending, .. } = &core.phase {
-			self.misdial |= pending.target != self.target;
+		let signing = std::mem::take(&mut core.io.signing);
+		match &core.phase {
+			Phase::Signing { pending, .. } => {
+				// A dial takes the latest tokens, so it meets every handover asked for before it.
+				self.oracle.asked &= !signing;
+				self.misdial |= pending.target != self.oracle.expected();
+				self.oracle.walk.get_or_insert(0);
+			}
+			Phase::Live(live) => {
+				if let Some(Probe {
+					state: Probing::Signing { pending, .. },
+					..
+				}) = &live.probe
+				{
+					self.misdial |= Some(pending.target) != self.oracle.live.map(|live| live.target);
+				}
+			}
+			_ => {}
 		}
 		if self.flight == Flight::Probe
 			&& matches!(
@@ -872,22 +1219,22 @@ impl Model {
 		assert_eq!(committed, matches!(step, Step::Dial(_)));
 		match step {
 			Step::Dial(dial) => {
-				self.misdial |= *dial.target() != self.target;
+				self.misdial |= *dial.target() != self.oracle.expected();
+				// A signed one met them when it asked for its signature.
+				self.oracle.asked &= core.io.mode == Mode::Dials;
+				self.oracle.walk.get_or_insert(0);
 				assert!(self.flight == Flight::Idle);
 				self.flight = Flight::Dial;
 				None
 			}
 			Step::Probe(attempt) => {
-				self.misdial |= *attempt.target() != self.target;
+				self.misdial |= Some(*attempt.target()) != self.oracle.live.map(|live| live.target);
 				assert!(self.flight == Flight::Idle);
 				self.flight = Flight::Probe;
 				None
 			}
 			Step::Abandon => {
 				assert!(self.flight != Flight::Idle);
-				if self.flight == Flight::Dial && matches!(core.phase, Phase::Backoff { .. }) {
-					self.target = Address::A;
-				}
 				self.flight = Flight::Idle;
 				None
 			}
@@ -896,13 +1243,14 @@ impl Model {
 					assert!(at.is_some_and(|at| at <= due), "missed handover deadline");
 				}
 				if core.predecessor.is_none()
-					&& core.requested
 					&& let Phase::Live(live) = &core.phase
+					&& live.stage.established()
 				{
-					assert!(
-						!live.stage.established() || matches!(live.stage, Stage::Handoff),
-						"HandoverLost"
-					);
+					// A session waiting out a restart keeps a handover for the redial, but not one
+					// the caller gave up.
+					let asked = self.oracle.asked && !matches!(live.stage, Stage::Handoff);
+					let leaving = self.oracle.live.is_some_and(|live| live.leaving);
+					assert!(!asked && !leaving, "HandoverLost");
 				}
 				None
 			}
@@ -920,19 +1268,14 @@ impl Model {
 			Step::Publish(change) => Some(match change {
 				Change::Migrating => {
 					let p = core.predecessor.as_ref().unwrap();
-					Write::Migrating(p.session, p.cap.at())
+					Write::Migrating(p.session, p.cap.at)
 				}
 				Change::Retired => Write::Retired,
 				Change::Offline(err) => {
 					err?;
 					Write::Offline
 				}
-				Change::Retrying(_) => {
-					if core.configured.is_none() {
-						self.target = Address::A;
-					}
-					Write::Retrying
-				}
+				Change::Retrying(_) => Write::Retrying,
 				Change::Done(_) => Write::Done,
 			}),
 		}

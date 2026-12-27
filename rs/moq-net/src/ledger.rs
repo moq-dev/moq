@@ -108,6 +108,11 @@ impl Changes {
 		self.changed.insert(revision, run.start);
 	}
 
+	/// The revision that last changed the run starting at `start`.
+	pub fn at(&self, start: u64) -> Option<u64> {
+		self.runs.get(&start).map(|&(_, revision)| revision)
+	}
+
 	pub fn since(&self, revision: u64) -> impl Iterator<Item = Range<u64>> + '_ {
 		self.changed
 			.range((std::ops::Bound::Excluded(revision), std::ops::Bound::Unbounded))

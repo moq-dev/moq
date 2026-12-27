@@ -510,6 +510,7 @@ type ViewerRendition = {
 type Transport = {
   rtt?: number, rate?: number, lostBytes?: number, lostPackets?: number,
   sentBytes?: number, uptime?: number, age?: number,
+  creditStalls?: number, creditStalled?: number, transport?: string,
 }
 type Ingest = {
   rtt?: number, lostPackets?: number, retransmittedPackets?: number,
@@ -525,6 +526,8 @@ Rules:
 - `frames`/`bytes` count cumulative media payload frames and bytes sent (publisher) or received (viewer); publisher `keyframes` counts sent keyframes and `skipped` frames skipped before sending; viewer `decoded`, `late`, and `errors` count decoded frames, frames too late for playout, and decode errors.
 - `stalls` counts playout stalls, `stalled` is cumulative stalled duration, and `underruns` counts audio buffer underruns; `bitrate` is the latest target encoder bitrate; `arrival` pairs the newest received media timestamp with its arrival wall time.
 - `transport` describes the reporting connection: latest round-trip time `rtt`, estimated bitrate `rate` in the direction the reported media crosses the connection (a publisher's send rate, a viewer's receive rate), cumulative loss counters `lostBytes`/`lostPackets`, cumulative `sentBytes` the connection sent across every broadcast it carries (as its stack counts them), `uptime`, the milliseconds the reporter has run on its monotonic clock, and sample `age` at reporting time; gauges MUST NOT be summed across reports.
+- `transport.creditStalls` counts episodes when a local write blocked on exhausted connection credit (`MAX_DATA`). `transport.creditStalled` is their cumulative duration. Both include an ongoing wait and count overlapping waits once.
+- `transport.transport` names the network transport (`quic`, `webtransport`, `websocket`, `tcp`, `tls`, or `unix`). Readers MUST treat unknown strings as absent.
 - `ingest` describes the contribution connection feeding the broadcast (e.g., SRT), as its receiving end measures it: latest smoothed round-trip time `rtt`, latest span `buffer` of received media awaiting release, and the cumulative packets found missing (`lostPackets`), received again to repair loss (`retransmittedPackets`), and given up on as too late (`droppedPackets`).
 - MSF conversion carries neither `stats` nor `echo`.
 
@@ -663,6 +666,7 @@ This document has no IANA actions.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
+- Added `transport.creditStalls`, `transport.creditStalled`, and `transport.transport`.
 - Added the optional publisher snapshot `ingest` section.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - Added the `cea608` text `format` and the text `channel` field, which is part of a text track's identity.

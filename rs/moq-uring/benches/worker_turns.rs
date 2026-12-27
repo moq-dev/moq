@@ -1,33 +1,33 @@
 //! Worker submission and completion amortization across sockets and burst sizes.
 
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 #[path = "../tests/integration/support.rs"]
 mod support;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use std::fmt;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use moq_uring::{Config, Worker, udp};
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use swole::bench;
 
 /// Receiving sockets against datagrams sent to each per call.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[derive(Clone, Copy)]
 struct Turns {
 	sockets: usize,
 	burst: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 impl fmt::Display for Turns {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		write!(f, "sockets-{}/{}", self.sockets, self.burst)
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn turns() -> Vec<Turns> {
 	[1, 4, 16]
 		.into_iter()
@@ -36,7 +36,7 @@ fn turns() -> Vec<Turns> {
 }
 
 /// One sender and `sockets` receivers on one worker.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 struct Sockets {
 	burst: usize,
 	sender: udp::Socket,
@@ -44,7 +44,7 @@ struct Sockets {
 	worker: Worker,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn sockets(case: Turns) -> Sockets {
 	let worker = Worker::new(Config::default()).expect("io_uring worker");
 	let handle = worker.handle();
@@ -67,7 +67,7 @@ fn sockets(case: Turns) -> Sockets {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[bench(args = turns(), setup = sockets, items = |case: Turns| case.sockets * case.burst)]
 fn worker_turns(sockets: &mut Sockets) {
 	let Sockets {
@@ -97,7 +97,7 @@ fn worker_turns(sockets: &mut Sockets) {
 
 /// A request and its reply traverse demux, connection and application tasks.
 /// Sweep connections and reply bytes so batching cannot hide a fanout cost.
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 mod request_reply {
 	use std::{fmt, net::UdpSocket, time::Duration};
 
@@ -245,7 +245,7 @@ mod request_reply {
 }
 
 /// Requests and replies, timing each run of rounds as one task.
-#[cfg(all(target_os = "linux", feature = "quic"))]
+#[cfg(all(uring, feature = "quic"))]
 #[bench(
 	args = request_reply::cases(),
 	setup = request_reply::fixture,
@@ -257,7 +257,7 @@ fn worker_request_reply(fixture: &mut request_reply::Fixture, iterations: swole:
 
 /// Compare the same transport method before and after Local's thread guard.
 /// The memory transport returns a constant here, keeping actual I/O out of the check cost.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 mod local_thread_check {
 	use std::hint::black_box;
 
@@ -285,6 +285,10 @@ mod local_thread_check {
 	}
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

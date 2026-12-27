@@ -1,5 +1,5 @@
+import { controlButton } from "@moq/browser/ui";
 import type { Effect } from "@moq/signals";
-import { controlButton } from "@moq/ui";
 import type MoqWatch from "../../element.ts";
 import { icon, pause, play } from "../icons.ts";
 

@@ -9,6 +9,7 @@ use crate::quic::ServerId;
 use futures_util::future::BoxFuture;
 use moq_crypto::tls::FingerprintVerifier;
 use moq_net::loopback;
+use std::io;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -158,11 +159,15 @@ pub enum Error {
 	NoDnsEntries,
 
 	/// The insecure `http://` fingerprint fetch failed to reach the server.
-	#[error("failed to fetch fingerprint: {0}")]
+	#[error(
+		"failed to fetch the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning: {0}; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
+	)]
 	FetchFingerprint(String),
 
 	/// The server returned a non-success status for the fingerprint request.
-	#[error("fingerprint request failed with status {0}")]
+	#[error(
+		"the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning returned status {0}; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
+	)]
 	FingerprintStatus(u16),
 
 	/// The fingerprint response body could not be read.
@@ -401,6 +406,42 @@ struct Bind {
 	provider: crate::crypto::Provider,
 }
 
+/// Bind the default client socket, retaining the family selected by the host for
+/// fresh ports and reconnects. Explicit binds go through [`Bind::open`] instead.
+fn client_udp() -> io::Result<(net::SocketAddr, net::UdpSocket)> {
+	client_bind(|addr| crate::bind::udp(crate::bind::Udp::new(addr)))
+}
+
+fn client_bind(
+	mut open: impl FnMut(net::SocketAddr) -> io::Result<net::UdpSocket>,
+) -> io::Result<(net::SocketAddr, net::UdpSocket)> {
+	let v6 = net::SocketAddr::from((net::Ipv6Addr::UNSPECIFIED, 0));
+	match open(v6) {
+		Ok(socket) => Ok((v6, socket)),
+		Err(err) if unavailable_family(&err) => {
+			tracing::debug!(%err, "IPv6 unavailable, binding the client socket on IPv4");
+			let v4 = net::SocketAddr::from((net::Ipv4Addr::UNSPECIFIED, 0));
+			Ok((v4, open(v4)?))
+		}
+		Err(err) => Err(err),
+	}
+}
+
+fn unavailable_family(err: &io::Error) -> bool {
+	#[cfg(unix)]
+	const UNSUPPORTED: &[i32] = &[libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT];
+	#[cfg(windows)]
+	const UNSUPPORTED: &[i32] = &[
+		windows_sys::Win32::Networking::WinSock::WSAEAFNOSUPPORT,
+		windows_sys::Win32::Networking::WinSock::WSAEPROTONOSUPPORT,
+	];
+	#[cfg(not(any(unix, windows)))]
+	const UNSUPPORTED: &[i32] = &[];
+
+	matches!(err.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+		|| err.raw_os_error().is_some_and(|code| UNSUPPORTED.contains(&code))
+}
+
 #[derive(Clone)]
 enum Socket {
 	/// A UDP socket at this address
@@ -446,6 +487,10 @@ impl Bind {
 			return Ok(dialer.endpoint.clone());
 		}
 		let (socket, seed) = self.open()?;
+		self.start(socket, seed)
+	}
+
+	fn start(&self, socket: driver::endpoint::Socket, seed: Option<[u8; 32]>) -> Result<driver::endpoint::Endpoint> {
 		let mut config = driver::endpoint::Config::default();
 		config.provider = Some(self.provider.clone());
 		config.rng_seed = seed;
@@ -528,14 +573,34 @@ impl Client {
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 	) -> Result<Self> {
-		Self::bound(
-			config,
-			quic,
-			Bind {
-				socket: Socket::Udp(config.resolve().bind),
-				provider,
-			},
-		)
+		Self::udp(config, quic, provider, client_udp)
+	}
+
+	fn udp(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+		default: impl FnOnce() -> std::io::Result<(net::SocketAddr, net::UdpSocket)>,
+	) -> Result<Self> {
+		// Only the first, implicit bind chooses a family. Keep its wildcard (port zero)
+		// for fresh ports and translate every later rebind into that same family.
+		if let Some(addr) = config.bind {
+			return Self::bound(
+				config,
+				quic,
+				Bind {
+					socket: Socket::Udp(addr),
+					provider,
+				},
+			);
+		}
+		let (addr, socket) = default().map_err(Error::BindSocket)?;
+		let bind = Bind {
+			socket: Socket::Udp(addr),
+			provider,
+		};
+		let endpoint = bind.start(socket.into(), None)?;
+		Self::started(config, quic, bind, endpoint)
 	}
 
 	/// [`Self::new`], dialing from `dialer`'s endpoint instead of binding a socket.
@@ -574,9 +639,17 @@ impl Client {
 	}
 
 	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
-		let resolved = config.resolve();
 		let endpoint = bind.endpoint()?;
+		Self::started(config, quic, bind, endpoint)
+	}
 
+	fn started(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		bind: Bind,
+		endpoint: driver::endpoint::Endpoint,
+	) -> Result<Self> {
+		let resolved = config.resolve();
 		let quic = quic.resolve();
 		let transport = transport(&quic, "client")?;
 		let keylog = quic
@@ -741,16 +814,18 @@ impl Client {
 		// answers Happy Eyeballs style as they land, so neither a broken family nor a
 		// lookup still waiting on its AAAA record can stall the connect.
 		let local = self.quic.local();
-		#[cfg(feature = "test-support")]
-		if self.is_simulated()
-			&& addr.addresses().is_none()
-			&& let url::Host::Domain(domain) = &target
-			&& domain.parse::<net::IpAddr>().is_err()
-		{
-			return Err(Error::SimResolve(domain.to_string()));
-		}
 		let candidates = match addr.addresses() {
 			Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
+			// A simulation has its own numeric addresses and no host resolver or NAT64.
+			#[cfg(feature = "test-support")]
+			None if self.is_simulated() => {
+				let ip = match target {
+					url::Host::Ipv4(ip) => ip.into(),
+					url::Host::Ipv6(ip) => ip.into(),
+					url::Host::Domain(domain) => domain.parse().map_err(|_| Error::SimResolve(domain.to_owned()))?,
+				};
+				crate::resolve::Candidates::fixed([net::SocketAddr::new(ip, port)])
+			}
 			None => crate::resolve::Candidates::resolve(target, port, self.resolution_delay),
 		}
 		.with_local(local.addr, local.dual_stack);
@@ -1396,7 +1471,7 @@ impl Forwarding {
 		})
 		.map_err(Error::WatchPeers)?;
 
-		let socket = std::net::UdpSocket::bind(config.bind)
+		let socket = crate::bind::udp(crate::bind::Udp::new(config.bind))
 			.map_err(|err| Error::BindForward(crate::error::bind(config.bind, err)))?;
 		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;

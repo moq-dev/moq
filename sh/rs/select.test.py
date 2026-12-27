@@ -156,6 +156,9 @@ class SelectTest(unittest.TestCase):
                     suffix += " --timings" if github_actions and action == "test" else ""
                     calls = self.selected("sh/rs/nextest.sh", action=action, github_actions=github_actions)
                     self.assertIn(f"rs {action} --workspace{suffix}", calls)
+                    if action == "lint":
+                        self.assertFalse(any(call.startswith("rs lint-targets ") for call in calls))
+                        calls = self.selected("sh/rs/nextest.sh", action="lint-targets", github_actions=github_actions)
                     if action in ("lint", "check-test"):
                         (lint_call,) = [call for call in calls if call.startswith("rs lint-targets ")]
                         self.assertNotIn("--benches", lint_call)
@@ -490,9 +493,13 @@ class SelectTest(unittest.TestCase):
             for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
                 self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
 
-    def test_every_selection_compiles_the_full_test_build(self):
-        # A selection narrows only which tests run, so its crates and their
-        # dependencies compile with the full build's features and share its cache keys.
+    def test_workspace_feature_map_is_generated(self):
+        result = subprocess.run(
+            ["python3", "sh/rs/workspace-features.py", "--check"], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_only_selected_packages_and_the_unifier_are_built(self):
         (full,) = test_calls(self.selected("sh/rs/nextest.sh", action="test"))
         self.assertIn(f" --features {DEVICE_FEATURES} ", full)
         for path, crates in (
@@ -503,21 +510,27 @@ class SelectTest(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 (call,) = test_calls(self.selected(path, action="test"))
-                # Less moq-gst, which needs GStreamer and adds no feature to another crate.
                 build = call.split(" --no-tests=pass -E ", 1)[0]
-                self.assertEqual(build.replace(" --exclude moq-gst", ""), full)
+                self.assertTrue(build.startswith("rs test --package "), build)
+                self.assertEqual(tested(build), tested(call) | {"workspace-features"})
+                self.assertNotIn("--workspace", build)
+                for name in tested(call):
+                    self.assertIn(f"workspace-features/{name}", build.split())
                 self.assertTrue(crates <= tested(call), call)
                 self.assertNotIn("moq-net", tested(call))
         (call,) = test_calls(self.selected("rs/moq-boy/src/main.rs", action="test"))
-        self.assertIn(" --exclude moq-gst ", call)
+        self.assertIn("workspace-features/moq-boy", call)
         (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
-        self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
+        self.assertIn("moq-gst", call.split(" -E ", 1)[0])
 
     def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
         path = "rs/moq-relay/tests/integration/drain.rs"
         (normal,) = test_calls(self.selected(path, action="test"))
         build = normal.split(" --no-tests=pass -E ", 1)[0]
         random, pct = self.selected(path, action="sweep")
+        gst = "rs/moq-gst/src/lib.rs"
+        self.assertEqual(self.selected(gst, action="sweep"), [])
+        self.assertEqual(self.selected(path, gst, action="sweep"), [random, pct])
         self.assertTrue(random.startswith(build + " --no-fail-fast -E "))
         self.assertTrue(random.endswith(" random 1"))
         self.assertEqual(pct, random.removesuffix(" random 1") + " pct 1")
@@ -1045,7 +1058,9 @@ class SelectTest(unittest.TestCase):
             ("rs/kuic/benches/wire.rs", "_fuzz"),
         ):
             with self.subTest(bench=bench):
-                (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
+                (call,) = [
+                    call for call in self.selected(bench, action="lint-targets") if call.startswith("rs lint-targets ")
+                ]
                 self.assertIn(feature, call.split(" --features ", 1)[1].split())
                 self.assertIn("--bench ", call)
                 self.assertNotIn("--benches", call)
@@ -1153,7 +1168,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.startswith("rs test --package ") and "workspace-features/" in call, call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=seed)"), call)
 
     def test_malformed_metadata_stops_before_running_tests(self):
@@ -1178,7 +1193,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("rs: selecting dependent renamed", result.stdout)
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.startswith("rs test --package ") and "workspace-features/" in call, call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
     def test_windows_workspace_features_use_lf(self):
@@ -1376,6 +1391,17 @@ class FeatureTest(unittest.TestCase):
                 calls = self.trace("net-tree", net_features=f"moq-net v1 [{feature}]", expected_returncode=1)
                 self.assertTrue(all(call.startswith("tree ") for call in calls), calls)
 
+    def test_consumers_build_alone_without_dev_dependencies(self):
+        calls = self.trace("net-features")
+        for crate in ("moq-json", "hang", "moq-mux", "moq-stats", "moq-watch"):
+            check = f"check --locked --lib -p {crate} --no-default-features"
+            self.assertIn(check, calls)
+            if crate != "moq-watch":
+                self.assertIn(f"{check} --features async", calls)
+
+    def test_async_needs_wrappers_even_on_handles_only_the_caller_awaits(self):
+        self.trace("net-features", net_features="moq_net async\nmoq_json default", expected_returncode=1)
+
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
         boundary = self.trace("media-features")
         exhaustive = self.trace("media-features", "--all")
@@ -1398,22 +1424,33 @@ elif [[ $1 == tree ]]; then
  if [[ "$*" == *'--format '* ]]; then
   if [[ "$*" != *'--no-default-features'* ]]; then
    printf 'kio v1 [default,unsafe]\ncrossbeam-epoch v1 []\n'
-  elif [[ "$*" != *'-e normal'* ]]; then
+  elif [[ "$*" != *'-e normal'* || "$*" == *'--features async'* ]]; then
    printf '%s\n' "${FEATURE_NET_FEATURES:-}"
   fi
   exit 0
  fi
  echo 'root v1'
- # The default features a contract pins, by package.
- if [[ "$*" == *'-p moq-watch'* && "$*" != *'--no-default-features'* ]]; then
-  echo 'kodecs-nvenc v1'
- fi
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
   *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;
   *'--features vpx'*) echo 'libvpx-native-sys v1' ;;
   *'--features render'*) echo 'wgpu v1' ;;
   *'--features capture,pipewire'*) echo 'cpal v1' ;;
+  *'--features capture-camera'*)
+   printf 'kodecs-v4l v1\nzune-jpeg v1\n'
+   if [[ "$*" == *'aarch64-apple-'* ]]; then echo 'objc2-av-foundation v1'; fi
+   ;;
+  *'--features capture-screen'*)
+   printf 'x11rb v1\nx11rb-protocol v1\n'
+   if [[ "$*" == *'aarch64-apple-darwin'* ]]; then
+    printf 'objc2-screen-capture-kit v1\nobjc2-app-kit v1\nobjc2-core-graphics v1\n'
+   elif [[ "$*" == *'aarch64-apple-ios'* ]]; then
+    printf 'objc2-replay-kit v1\nobjc2-ui-kit v1\n'
+   fi
+   ;;
+  *'--features capture'*)
+   printf 'kodecs-v4l v1\nzune-jpeg v1\nx11rb v1\nx11rb-protocol v1\n'
+   ;;
  esac
 fi
 """

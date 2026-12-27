@@ -59,8 +59,19 @@ binding, or draft updates.
 
 ## Reading the Docs
 
-Request `Accept: text/markdown` for the docs index at `/` or a page’s Markdown copy. The Python API reference is HTML only. For a direct Markdown link, use `/index.md` for the home page. For other pages, drop any trailing `/` and append `.md`, so `/bin/relay/` becomes `/bin/relay.md` and `/lib/js/watch` becomes `/lib/js/watch.md`. [`/llms.txt`](/llms.txt) indexes every page with a one-line description, and [`/llms-full.txt`](/llms-full.txt) bundles them all into one file, following the [llms.txt](https://llmstxt.org) convention.
+Choose a bundle for the task. Each includes the relevant guides.
 
-Start with the index and fetch only the relevant pages. Use the full bundle
-when the task needs a view across the whole project. The pages link onward to
-API references, examples, source, and drafts for deeper work.
+| Task | Bundle |
+| --- | --- |
+| Build a Rust app | [`/llms-rs.txt`](/llms-rs.txt) |
+| Build a browser or TypeScript app, with compact API signatures | [`/llms-js.txt`](/llms-js.txt) |
+| Install, deploy or troubleshoot a relay | [`/llms-ops.txt`](/llms-ops.txt) |
+| Implement the wire protocol | [`/llms-drafts.txt`](/llms-drafts.txt) |
+
+[`/llms.txt`](/llms.txt) maps retired package names to their replacements and
+indexes individual pages. For guides across languages, use
+[`/llms-full.txt`](/llms-full.txt). It omits drafts and detailed TypeScript API pages.
+
+Request `Accept: text/markdown` for the index at `/` or a page's Markdown copy.
+For a direct link, use `/index.md` or drop the trailing slash and append `.md`,
+as in `/bin/relay.md`. The Python API reference is HTML only.

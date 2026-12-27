@@ -335,6 +335,68 @@ fn build_refuses_ambiguous_verification() {
 }
 
 #[test]
+fn config_errors_name_rust_fields_and_cli_flags() {
+	let pin = hex::encode([0u8; 32]);
+	let root = PathBuf::from("/does-not-exist.pem");
+	let identity = Identity::generate(["mesh.invalid"]).unwrap();
+	let cases = [
+		(
+			Connect {
+				system_roots: Some(false),
+				..Default::default()
+			}
+			.build()
+			.unwrap_err(),
+			"no trusted roots: set tls.root, enable tls.system_roots, or use tls.fingerprint / tls.insecure (--connect-tls-root, --connect-tls-system-roots, --connect-tls-fingerprint, or --connect-tls-insecure)",
+		),
+		(
+			Connect {
+				fingerprint: vec![pin.clone()],
+				root: vec![root.clone()],
+				..Default::default()
+			}
+			.build()
+			.unwrap_err(),
+			"tls.fingerprint cannot be combined with tls.root or tls.system_roots (--connect-tls-fingerprint with --connect-tls-root or --connect-tls-system-roots): fingerprint pinning bypasses CA verification",
+		),
+		(
+			Connect {
+				insecure: Some(true),
+				fingerprint: vec![pin],
+				..Default::default()
+			}
+			.build()
+			.unwrap_err(),
+			"tls.insecure cannot be combined with tls.fingerprint, tls.root, or tls.system_roots (--connect-tls-insecure with --connect-tls-fingerprint, --connect-tls-root, or --connect-tls-system-roots): it accepts every certificate, so the trust material would be ignored",
+		),
+		(
+			Connect {
+				identity: Some(identity),
+				cert: Some("/nonexistent/cert.pem".into()),
+				key: Some("/nonexistent/key.pem".into()),
+				..Default::default()
+			}
+			.build()
+			.unwrap_err(),
+			"tls.identity cannot be combined with tls.cert or tls.key (--connect-tls-cert or --connect-tls-key): only one client certificate can be presented",
+		),
+		(
+			Connect {
+				cert: Some("/nonexistent/cert.pem".into()),
+				..Default::default()
+			}
+			.build()
+			.unwrap_err(),
+			"both tls.cert and tls.key (--connect-tls-cert and --connect-tls-key) must be provided",
+		),
+	];
+
+	for (error, expected) in cases {
+		assert_eq!(error.to_string(), expected);
+	}
+}
+
+#[test]
 fn a_pin_matches_only_its_leaf() {
 	let cert = self_signed();
 	let verifier = FingerprintVerifier::new(crypto::provider(), vec![sha256(cert.as_ref())]).unwrap();

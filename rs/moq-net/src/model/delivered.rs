@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, time::Duration};
 use rangemap::RangeSet;
 
 use super::subscription::{Cover, minus};
+use crate::ledger::MAX_RUNS;
 
 /// The group keys a reader handed out, as runs of consecutive keys.
 ///
@@ -21,14 +22,22 @@ pub(super) struct Delivered {
 	/// Kept as one bounding range (zero heap overhead) so debt folding never promotes unreported
 	/// keys into the report floor.
 	unreported: std::ops::Range<u64>,
+	/// Span covering every key counted as handed out without having been: folded, passed, skipped,
+	/// or settled as a run. One bounding range too, so [`Self::read_at`] may miss a group handed
+	/// out inside it, but never names one that was not.
+	unread: std::ops::Range<u64>,
 	/// The keys a fold counted as handed out that no range held then, so no budget judged
 	/// them: a range added later owes each it holds (see [`Self::reopen`]). Always within `runs`,
-	/// and never more runs than [`Self::fold_below`] leaves.
+	/// and bounded by [`Self::fold_below`], which joins the lowest past [`MAX_RUNS`].
 	unjudged: RangeSet<u64>,
 	/// What each fold passed of the keys the reader's ranges hold, and the budget that gave them
-	/// up, until its record takes them (see [`Record::give_up_passed`](super::record::Record)).
+	/// up, until its record takes them (see [`Record::settle_passed`](super::record::Record::settle_passed)).
 	/// `None` for a reader that tells no wire, which nothing waits on.
 	passed: Option<Vec<(std::ops::Range<u64>, Duration)>>,
+	/// The parts of the gaps each fold closed that the upstream publisher gave up as stale, and
+	/// the budget it judged each under, until its record takes them (see
+	/// [`Record::settle_passed`](super::record::Record::settle_passed)).
+	outdated: Vec<(std::ops::Range<u64>, Duration)>,
 }
 
 impl Delivered {
@@ -83,6 +92,7 @@ impl Delivered {
 		if !self.unjudged.is_empty() {
 			self.unjudged.remove(groups.clone());
 		}
+		widen(&mut self.unread, groups.clone());
 		self.merge_run(groups);
 	}
 
@@ -122,18 +132,8 @@ impl Delivered {
 			return;
 		}
 		self.merge_run(groups.clone());
-		self.mark_unreported(groups);
-	}
-
-	fn mark_unreported(&mut self, span: std::ops::Range<u64>) {
-		if span.is_empty() {
-			return;
-		}
-		if self.unreported.is_empty() {
-			self.unreported = span;
-		} else {
-			self.unreported = self.unreported.start.min(span.start)..self.unreported.end.max(span.end);
-		}
+		widen(&mut self.unread, groups.clone());
+		widen(&mut self.unreported, groups);
 	}
 
 	/// Forget that any key in `groups` was handed out, splitting the runs it cuts.
@@ -157,19 +157,22 @@ impl Delivered {
 				self.runs.insert(last + 1, end);
 			}
 		}
-		// Shrink both ends of `unreported` past any keys `remove` just vacated in `runs`, so
-		// keys later handed out there are not permanently blocked from debt folding.
-		if !self.unreported.is_empty() {
-			let start = self.next_from(self.unreported.start);
-			let end = self
-				.runs
-				.range(..self.unreported.end)
-				.next_back()
-				.map(|(_, last)| (*last + 1).min(self.unreported.end));
-			match (start, end) {
-				(Some(start), Some(end)) if start < end => self.unreported = start..end,
-				_ => self.unreported = 0..0,
-			}
+		// Shrink both ends of each span past any keys `remove` just vacated in `runs`, so
+		// keys later handed out there are not permanently blocked from debt folding, and are
+		// known handed out.
+		self.unreported = self.shrunk(&self.unreported);
+		self.unread = self.shrunk(&self.unread);
+	}
+
+	/// `span` without the keys at either end that no run holds.
+	fn shrunk(&self, span: &std::ops::Range<u64>) -> std::ops::Range<u64> {
+		if span.is_empty() {
+			return 0..0;
+		}
+		let end = self.last_at(span.end - 1).map(|last| last + 1);
+		match (self.next_from(span.start), end) {
+			(Some(start), Some(end)) if start < end => start..end,
+			_ => 0..0,
 		}
 	}
 
@@ -212,11 +215,10 @@ impl Delivered {
 	/// each gap it closes that `judged` doesn't hold, or every one while the ranges are still
 	/// being placed, a range added later that holds it owes again.
 	///
-	/// So that ranges moving to disjoint groups leave no more runs than they hold, what lies
-	/// between two runs it remembers that `judged` doesn't hold joins them: what ranges added
-	/// over it later hand out may then include a group handed out before, which the same
-	/// identity makes harmless, as [`Record::retire`](super::record::Record) trades, rather than
-	/// miss one never handed out.
+	/// A group handed out between two such gaps stays out of them, so no range hands it out
+	/// again. Only past [`MAX_RUNS`] of them, which takes a reader narrowed or moved past as many
+	/// scattered groups, does the lower half join over what `judged` doesn't hold: a range added
+	/// there may then include a group handed out before, rather than miss one never handed out.
 	pub fn fold_below(&mut self, floor: u64, judged: Option<&Cover>) {
 		let prev = self.floor();
 		// When `judged` already covers the whole span being folded, no gap in it is unjudged.
@@ -226,7 +228,7 @@ impl Delivered {
 					.first(prev, floor - 1)
 					.is_some_and(|run| *run.start() <= prev && *run.end() >= floor - 1)
 		});
-		let mut added = covered && !self.unjudged.is_empty() && self.gaps(prev..floor).next().is_some();
+		let mut added = false;
 		if !covered && prev < floor {
 			let mut next = prev;
 			let from = self.runs.range(..=prev).next_back().map_or(next, |(start, _)| *start);
@@ -261,19 +263,24 @@ impl Delivered {
 			}
 		}
 		if prev < floor {
-			self.mark_unreported(prev..floor);
+			widen(&mut self.unreported, prev..floor);
 		}
 		self.forget_below(floor);
-		// Placed ranges say what joins; a fold while they're placed is followed by one that is.
-		let (Some(judged), true, Some(first), Some(last)) = (
-			judged,
-			added,
-			self.unjudged.iter().next().map(|run| run.start),
-			self.unjudged.iter().next_back().map(|run| run.end - 1),
+		if !added || self.unjudged.len() <= MAX_RUNS {
+			return;
+		}
+		let (Some(lowest), Some(highest)) = (
+			self.unjudged.iter().next(),
+			self.unjudged.iter().nth(self.unjudged.len() / 2 - 1),
 		) else {
 			return;
 		};
-		for run in minus(first..=last, judged) {
+		let span = lowest.start..=highest.end - 1;
+		let joined = match judged {
+			Some(judged) => minus(span, judged),
+			None => vec![span],
+		};
+		for run in joined {
 			let run = *run.start()..*run.end() + 1;
 			self.unjudged.insert(run.clone());
 			// Not what a reopen gave back since, which is owed rather than counted handed out.
@@ -308,6 +315,17 @@ impl Delivered {
 	/// What folds passed since the last call, and the budget that gave each run up.
 	pub fn take_passed(&mut self) -> Vec<(std::ops::Range<u64>, Duration)> {
 		self.passed.as_mut().map(std::mem::take).unwrap_or_default()
+	}
+
+	/// Before a fold closes `run`, part of a gap, keep that the upstream publisher gave it up as
+	/// stale under `budget`, for [`Self::take_outdated`].
+	pub fn keep_outdated(&mut self, run: std::ops::Range<u64>, budget: Duration) {
+		self.outdated.push((run, budget));
+	}
+
+	/// The stale runs folds closed since the last call, each with the budget that judged it.
+	pub fn take_outdated(&mut self) -> Vec<(std::ops::Range<u64>, Duration)> {
+		std::mem::take(&mut self.outdated)
 	}
 
 	/// Bounding span covering keys closed by budget retirement or skip compaction without
@@ -399,6 +417,13 @@ impl Delivered {
 		let Some(below) = floor.checked_sub(1) else {
 			return;
 		};
+		// From the first gap closed through the last: a run reaching the floor closes none.
+		let end = match self.runs.range(..floor).next_back() {
+			Some((first, last)) if *last >= below => *first,
+			_ => floor,
+		};
+		let closed = self.floor()..end;
+		widen(&mut self.unread, closed);
 		// Every run starting at or below the floor joins it, including one starting right at it.
 		// Pop in place rather than `split_off` so the common few-run map allocates nothing.
 		let mut last = below;
@@ -419,6 +444,22 @@ impl Delivered {
 			0 => runs.next().copied(),
 			first => Some(*first),
 		}
+	}
+
+	/// The highest key up to `key` that was handed out, or is below the floor.
+	pub fn last_at(&self, key: u64) -> Option<u64> {
+		self.runs.range(..=key).next_back().map(|(_, last)| (*last).min(key))
+	}
+
+	/// The highest group up to `key` this knows a reader was really given, rather than counted
+	/// as handed out. `None` when it can't tell, or when a range added later owes it again.
+	pub fn read_at(&self, key: u64) -> Option<u64> {
+		let last = self.last_at(key)?;
+		let read = match self.unread.contains(&last) {
+			true => self.last_at(self.unread.start.checked_sub(1)?)?,
+			false => last,
+		};
+		(!self.unjudged.contains(&read)).then_some(read)
 	}
 
 	/// The last run starting below `key`.
@@ -484,6 +525,17 @@ impl Delivered {
 			.map_or(groups.start, |(start, _)| *start);
 		self.runs.range(from..groups.end).take(limit).count()
 	}
+}
+
+/// Widen `bounds` to cover `span` too.
+fn widen(bounds: &mut std::ops::Range<u64>, span: std::ops::Range<u64>) {
+	if span.is_empty() {
+		return;
+	}
+	*bounds = match bounds.is_empty() {
+		true => span,
+		false => bounds.start.min(span.start)..bounds.end.max(span.end),
+	};
 }
 
 #[cfg(test)]

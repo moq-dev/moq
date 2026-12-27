@@ -643,6 +643,10 @@ struct Stream {
 	started: bool,
 	/// When a lost packet broke the video's reference chain, so it waits for a keyframe.
 	held: Option<kio::clock::Instant>,
+	/// How often packet loss has forced this stream to wait for a keyframe.
+	loss_events: u64,
+	/// How many RTP packets those loss events have dropped in total.
+	lost_packets: u64,
 	/// The timestamp of the keyframe the video last started on. A picture displayed before it, such
 	/// as an open-GOP CRA's leading picture, references what came before, so it never publishes.
 	opened: Option<i64>,
@@ -685,6 +689,8 @@ impl Stream {
 			last: None,
 			started: false,
 			held: None,
+			loss_events: 0,
+			lost_packets: 0,
 			opened: None,
 			fresh: true,
 			clock: StreamClock::Unplaced {
@@ -1063,7 +1069,14 @@ impl Ingest {
 			{
 				resume.after = Some(position.group);
 			}
-			*slot = slot.take().map(|old| Stream::new(old.track, old.resume));
+			*slot = slot.take().map(|old| {
+				let loss_events = old.loss_events;
+				let lost_packets = old.lost_packets;
+				let mut stream = Stream::new(old.track, old.resume);
+				stream.loss_events = loss_events;
+				stream.lost_packets = lost_packets;
+				stream
+			});
 		}
 		Ok(())
 	}
@@ -1294,7 +1307,21 @@ impl Ingest {
 					// video until the next keyframe rather than publish a broken chain. This
 					// access unit is damaged too, even when it is a keyframe, so drop it.
 					if stream.started && stream.held.is_none() {
-						tracing::warn!(stream_id, loss, "RTP packets lost, waiting for the next keyframe");
+						stream.loss_events = stream.loss_events.saturating_add(1);
+						stream.lost_packets = stream.lost_packets.saturating_add(u64::from(loss));
+						let loss_events = stream.loss_events;
+						if loss_events.is_power_of_two() {
+							let suppressed = (loss_events / 2).saturating_sub(1);
+							let lost_packets = stream.lost_packets;
+							tracing::warn!(
+								stream_id,
+								loss,
+								loss_events,
+								lost_packets,
+								suppressed,
+								"RTP packets lost, waiting for the next keyframe"
+							);
+						}
 						stream.held = Some(kio::clock::now());
 					}
 					video.reset();

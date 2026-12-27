@@ -4,7 +4,7 @@
 
 Replace `moq_net::model::datagram::State`'s exclusive `kio::Shared<State>` (`std::sync::Mutex`) + `VecDeque<Stored>` + double-lock `unread -= 1` / `trim` reader loop with a lock-free power-of-2 SPMC ring buffer and coalesced per-worker wakeups so `moq-lite-07` `DATAGRAMS` (`0x9`) fan out across 16–64 worker cores with zero mutex serialization and zero heap allocations per datagram.
 
-Non-goals: changing wire format or datagram semantics; stream-track SPMC fanout (owned by [spmc-fanout](/quest/0.24/relay-fast-path/spmc-fanout.md)); vectored transport framing (owned by [Add zero-copy vectored send_datagram_buf](/quest/0.22.x/datagram-zero-copy-slices.md)).
+Non-goals: changing wire format or datagram semantics; stream-track SPMC fanout (owned by [spmc-fanout](/quest/0.24/relay-fast-path/spmc-fanout.md)); vectored transport framing (already handled by `send_datagram_buf`).
 
 ## Plan
 
@@ -27,5 +27,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add zero-copy vectored send_datagram_buf to kixel-net and moq-net transport](/quest/0.22.x/datagram-zero-copy-slices.md) - removes the per-viewer `encode_bytes` payload copy on the same hot path
 - [Spike: writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - stream-track counterpart sharing the coalesced-wake design

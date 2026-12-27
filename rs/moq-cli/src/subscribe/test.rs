@@ -1,9 +1,25 @@
 use super::*;
 use hang::catalog::{AAC, AudioCodec, AudioConfig, Catalog, H264, VideoConfig};
 
-const FORMATS: [SubscribeFormat; 3] = [SubscribeFormat::Mp4, SubscribeFormat::Fmp4, SubscribeFormat::Mkv];
+fn formats() -> [ExportMode; 3] {
+	[
+		ExportMode::Mp4 {
+			output: "out.mp4".into(),
+			max_delay: None,
+			fragment_duration: None,
+		},
+		ExportMode::Fmp4 {
+			max_delay: None,
+			fragment_duration: None,
+		},
+		ExportMode::Mkv {
+			delay: None,
+			fragment_duration: None,
+		},
+	]
+}
 
-async fn snapshot(format: SubscribeFormat, mixed: bool, name: Option<&str>) -> anyhow::Result<Catalog> {
+async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::Result<Catalog> {
 	let origin = moq_tokio::origin::spawn();
 	let publication = origin.route("demo", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut producer = catalog::Producer::<()>::new(&mut publication.broadcast().clone(), Default::default()).unwrap();
@@ -38,31 +54,21 @@ async fn snapshot(format: SubscribeFormat, mixed: bool, name: Option<&str>) -> a
 		.unwrap()
 		.unwrap();
 	let args = SubscribeArgs {
-		format,
-		max_delay: None,
-		delay: None,
-		follow: Duration::ZERO,
-		stitch: false,
-		fragment_duration: None,
-		mux_rate: None,
-		tracks: Vec::new(),
-		passthrough: false,
-		rtp: None,
-		output: None,
+		mode,
 		catalog: None,
 		select: SelectArgs {
 			audio_name: name.map(str::to_owned),
 			..Default::default()
 		},
 	};
-	let mut subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
-	let mut stream = subscribe.stream().await.unwrap();
+	let mut subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang);
+	let mut stream = subscribe.stream(&args).await.unwrap();
 	Ok(stream.next().await?.unwrap().value)
 }
 
 #[tokio::test(start_paused = true)]
 async fn default_export_skips_dolby() {
-	for format in FORMATS {
+	for format in formats() {
 		let catalog = snapshot(format, true, None).await.unwrap();
 		assert_eq!(catalog.audio.renditions.keys().collect::<Vec<_>>(), ["aac"]);
 		assert!(catalog.video.renditions.contains_key("video"));
@@ -71,14 +77,14 @@ async fn default_export_skips_dolby() {
 
 #[tokio::test(start_paused = true)]
 async fn explicit_dolby_fails_even_with_video() {
-	for format in FORMATS {
+	for format in formats() {
 		assert!(snapshot(format, true, Some("dolby")).await.is_err());
 	}
 }
 
 #[tokio::test(start_paused = true)]
 async fn dolby_alone_fails() {
-	for format in FORMATS {
+	for format in formats() {
 		assert!(snapshot(format, false, None).await.is_err());
 	}
 }
@@ -123,6 +129,22 @@ impl tokio::io::AsyncWrite for Pipe {
 	) -> std::task::Poll<std::io::Result<()>> {
 		self.poll_flush(cx)
 	}
+}
+
+/// A reader sees each complete chunk before the exporter is asked for another.
+#[tokio::test(start_paused = true)]
+async fn stdout_flushes_each_chunk() {
+	let pipe = Pipe::default();
+	let mut chunks = [Bytes::from_static(b"header"), Bytes::from_static(b"frame")].into_iter();
+	write_chunks(pipe.clone(), |_| {
+		assert!(pipe.0.borrow().buffered.is_empty());
+		Poll::Ready(Ok(chunks.next()))
+	})
+	.await
+	.unwrap();
+	let state = pipe.0.borrow();
+	let delivered: Vec<_> = state.delivered.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+	assert_eq!(delivered, [b"header".as_slice(), b"frame"]);
 }
 
 /// The PCR a packet carries, in 27 MHz ticks.
@@ -190,26 +212,24 @@ async fn ts_reaches_stdout_as_it_is_released() {
 				.unwrap()
 				.unwrap();
 			let args = SubscribeArgs {
-				format: SubscribeFormat::Ts,
-				max_delay: None,
-				delay: Some(Duration::from_secs(1)),
-				follow: Duration::ZERO,
-				stitch: false,
-				fragment_duration: None,
-				mux_rate: None,
-				tracks: Vec::new(),
-				passthrough,
-				rtp: None,
-				output: None,
+				mode: ExportMode::Ts {
+					delay: Some(Duration::from_secs(1)),
+					follow: Duration::ZERO,
+					stitch: false,
+					mode: if passthrough {
+						TsMode::Passthrough { rtp: None }
+					} else {
+						TsMode::Semantic {
+							mux_rate: None,
+							tracks: Vec::new(),
+						}
+					},
+				},
 				catalog: None,
 				select: SelectArgs::default(),
 			};
-			let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
-			match passthrough {
-				true => subscribe.write_ts_passthrough(pipe.clone()).await,
-				false => subscribe.write_ts(pipe.clone()).await,
-			}
-			.unwrap();
+			let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang);
+			subscribe.run(args, pipe.clone()).await.unwrap();
 		};
 		let _held = futures_util::future::join(publish, export).await;
 
@@ -283,6 +303,10 @@ fn numbered_track(
 
 /// The frames `moq export <args>` writes of the broadcast at `path`.
 async fn exported(origin: &moq_net::origin::Producer, path: &str, args: &[&str]) -> anyhow::Result<Vec<u64>> {
+	Ok(named(&export_bytes(origin, path, args).await?))
+}
+
+async fn export_bytes(origin: &moq_net::origin::Producer, path: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
 	use crate::args::{Command, Invocation};
 
 	let dir = tempfile::tempdir().unwrap();
@@ -296,45 +320,64 @@ async fn exported(origin: &moq_net::origin::Producer, path: &str, args: &[&str])
 	let Command::Export(export) = &invocation.stages[0] else {
 		panic!("expected export")
 	};
-	let sink = export.sink.container().unwrap();
-	let args = sink.subscribe(export.catalog_format, export.select.clone());
+	let options = export
+		.sink
+		.subscribe(export.catalog_format, export.select.clone())
+		.unwrap();
 	let consumer = origin.consume();
 	let resolved = (consumer.follow(path, None).unwrap().available().await)
 		.unwrap()
 		.unwrap();
-	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
+	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang);
 	let mut written = Vec::new();
-	match subscribe.args.format {
-		SubscribeFormat::Fmp4 => subscribe.write_fmp4(&mut written).await?,
-		SubscribeFormat::Mkv => subscribe.write_mkv(&mut written).await?,
-		SubscribeFormat::Flv => subscribe.write_flv(&mut written).await?,
-		SubscribeFormat::H264 => subscribe.write_h264(&mut written).await?,
-		SubscribeFormat::H265 => subscribe.write_h265(&mut written).await?,
-		_ => {
-			subscribe.run().await?;
+	match options.mode {
+		ExportMode::Ts { .. } => {
+			let pipe = Pipe::default();
+			let start = kio::clock::now();
+			subscribe.run(options, pipe.clone()).await?;
+			let mut first = None;
+			let mut last = None;
+			let unpaced = args.contains(&"0s");
+			for (at, bytes) in &pipe.0.borrow().delivered {
+				written.extend_from_slice(bytes);
+				for ticks in bytes.as_chunks::<188>().0.iter().filter_map(|packet| pcr(packet)) {
+					let (origin, base) = *first.get_or_insert((*at, ticks));
+					if !unpaced {
+						let elapsed = at.duration_since(origin).as_secs_f64();
+						// A recording starting at PTS zero wraps the 33-bit PCR base during preroll.
+						let wrap = (1_u64 << 33) * 300;
+						let media = ((ticks + wrap - base) % wrap) as f64 / 27e6;
+						assert!(
+							(elapsed - media).abs() <= 0.010,
+							"{args:?}: {elapsed} s at PCR {media} s"
+						);
+					}
+					last = Some(ticks);
+				}
+			}
+			assert_ne!(last.unwrap(), first.unwrap().1, "expected advancing PCRs");
+			if unpaced {
+				assert!(
+					start.elapsed() < Duration::from_secs(1),
+					"{args:?} waited {:?}",
+					start.elapsed()
+				);
+			}
+		}
+		ExportMode::Mp4 { .. } => {
+			subscribe.run(options, tokio::io::sink()).await?;
 			written = std::fs::read(output).unwrap();
 		}
+		_ => subscribe.run(options, &mut written).await?,
 	}
-	Ok(named(&written))
+	Ok(written)
 }
 
-/// An export reads a whole recording however long its server has been up, although every group but
-/// the newest was superseded as the server opened the track. `--max-delay` still joins live, as
-/// `--delay` does, which paces what it writes when above zero.
-#[tokio::test(start_paused = true)]
-async fn an_export_reads_a_recording_from_the_start() {
-	// Longer than the 30 s a media track is kept by default.
-	const FRAMES: u64 = 40 * GOP;
-
-	let dir = tempfile::tempdir().unwrap();
-	let store = url::Url::from_directory_path(dir.path()).unwrap();
-	let source = moq_net::broadcast::Info::new().produce();
-	let (mut catalog, mut media) = numbered_track(&source, None);
-	for index in 0..FRAMES {
-		media.write(numbered(index)).unwrap();
-	}
-	let _media = media.finish().unwrap();
-	catalog.finish().unwrap();
+/// Record a finished broadcast, then serve it through the same archive import as the CLI.
+async fn serve_recording(
+	store: url::Url,
+	source: moq_net::broadcast::Producer,
+) -> (moq_net::origin::Producer, tokio::task::JoinHandle<anyhow::Result<()>>) {
 	let (object_store, root) = object_store::parse_url(&store).unwrap();
 	let object_store: std::sync::Arc<dyn object_store::ObjectStore> = object_store.into();
 	let object_store = moq_archive::Store::new(object_store, root);
@@ -350,9 +393,83 @@ async fn an_export_reads_a_recording_from_the_start() {
 	let args = crate::archive::ImportArgs { store, refresh: None };
 	let import = crate::archive::import(origin.clone(), "vod".into(), args, moq_net::Identity::random());
 	let import = tokio::spawn(import);
+	(origin, import)
+}
+
+#[tokio::test(start_paused = true)]
+async fn passthrough_replays_every_archived_packet() {
+	use moq_mux::container::ts;
+
+	let dir = tempfile::tempdir().unwrap();
+	let store = url::Url::from_directory_path(dir.path()).unwrap();
+	let mut source = moq_net::broadcast::Info::new().produce();
+	let config = catalog::Config::default().with_catalog(Catalog::<ts::Ext>::default());
+	let mut catalog = catalog::Producer::new(&mut source, config).unwrap();
+	let mut import = ts::Passthrough::new(source.clone(), catalog.reserve()).unwrap();
+	import.decode(CBR).unwrap();
+	let name = import.track().to_owned();
+	let _finished = import.finish().unwrap();
+	catalog.finish().unwrap();
+
+	// The importer keeps packets from its first random access point on.
+	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+	let mut track = source
+		.consume()
+		.track(&name)
+		.unwrap()
+		.subscribe(subscription)
+		.await
+		.unwrap()
+		.ordered();
+	let mut admitted = Vec::new();
+	while let Some(mut group) = track.next_group().await.unwrap() {
+		while let Some(frame) = group.read_frame().await.unwrap() {
+			admitted.extend_from_slice(&frame.payload);
+		}
+	}
+	assert!(!admitted.is_empty() && CBR.ends_with(&admitted));
+	let (origin, task) = serve_recording(store, source).await;
+	for uptime in [0, 1, 35, 3600] {
+		kio::clock::sleep(Duration::from_secs(uptime)).await;
+		for delay in [&[][..], &["--delay", "1s"], &["--delay", "0s"]] {
+			let args = [&["ts", "--passthrough"][..], delay].concat();
+			let read = export_bytes(&origin, "vod", &args).await.unwrap();
+			assert!(
+				read == admitted,
+				"{args:?} after {uptime} s: {} of {} bytes",
+				read.len(),
+				admitted.len()
+			);
+		}
+	}
+	task.abort();
+}
+
+/// An export reads a whole recording however long its server has been up, although every group but
+/// the newest was superseded as the server opened the track. `--max-delay` still joins live.
+/// TS paces recordings unless the delay is zero.
+#[tokio::test(start_paused = true)]
+async fn an_export_reads_a_recording_from_the_start() {
+	// Longer than the 30 s a media track is kept by default.
+	const FRAMES: u64 = 40 * GOP;
+
+	let dir = tempfile::tempdir().unwrap();
+	let store = url::Url::from_directory_path(dir.path()).unwrap();
+	let source = moq_net::broadcast::Info::new().produce();
+	let (mut catalog, mut media) = numbered_track(&source, None);
+	for index in 0..FRAMES {
+		media.write(numbered(index)).unwrap();
+	}
+	let _media = media.finish().unwrap();
+	catalog.finish().unwrap();
+	let (origin, import) = serve_recording(store, source).await;
 	let whole: Vec<u64> = (0..FRAMES).collect();
 	for uptime in [0, 1, 35, 3600] {
 		kio::clock::sleep(Duration::from_secs(uptime)).await;
+		for args in [&["ts"][..], &["ts", "--delay", "1s"], &["ts", "--delay", "0s"]] {
+			let read = exported(&origin, "vod", args).await.unwrap();
+			assert_eq!(read, whole, "{args:?}, {uptime} s later");
+		}
 		for (format, live) in [
 			("fmp4", ["--max-delay", "500ms"]),
 			("mp4", ["--max-delay", "500ms"]),
@@ -457,14 +574,18 @@ async fn an_export_asks_for_the_catalog_once() {
 		let Command::Export(export) = &invocation.stages[0] else {
 			panic!("expected export")
 		};
-		let sink = export.sink.container().unwrap();
-		let args = sink.subscribe(export.catalog_format, export.select.clone());
-		let export = Subscribe::new(source, format, args).with_probe(probe);
+		let args = export
+			.sink
+			.subscribe(export.catalog_format, export.select.clone())
+			.unwrap();
+		let export = Subscribe::new(source, format).with_probe(probe);
 		// The session runs before the export opens its catalog, as it can on another thread.
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		// The empty catalog lists nothing to write, so the export waits on it.
 		assert!(
-			kio::clock::timeout(Duration::from_secs(1), export.run()).await.is_err(),
+			kio::clock::timeout(Duration::from_secs(1), export.run(args, tokio::io::sink()))
+				.await
+				.is_err(),
 			"{argv:?}"
 		);
 

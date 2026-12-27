@@ -3,6 +3,7 @@ name = "kixel-net"
 description = "Media-agnostic networking primitives, poll transport traits, and sans-IO path-vector router"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.1.3"

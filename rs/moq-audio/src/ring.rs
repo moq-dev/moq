@@ -89,7 +89,7 @@ pub(crate) enum Push {
 	NotReady,
 	/// The queue filled, so only the first `accepted` input frames were queued.
 	Overflow { accepted: usize },
-	/// Every frame was queued, behind `frames` of silence padding an underflow.
+	/// Every frame was queued, followed by `frames` of silence padding an underflow.
 	Padded { frames: usize },
 }
 
@@ -218,7 +218,7 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 		..Default::default()
 	});
 	let base = host();
-	let producer = Producer {
+	let mut producer = Producer {
 		ring: prod,
 		holes: None,
 		channels,
@@ -232,7 +232,7 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 		resuming: false,
 		shared: shared.clone(),
 	};
-	let consumer = Consumer {
+	let mut consumer = Consumer {
 		ring: cons,
 		holes: None,
 
@@ -261,6 +261,14 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 		accelerated: 0,
 		shared,
 	};
+	if pad {
+		// Padding is inserted after resampling, so one tag per queued frame
+		// suffices even when the resampler holds a partial input chunk.
+		let (tx, rx) = HeapRb::new(capacity).split();
+		producer.holes = Some(tx);
+		consumer.holes = Some(rx);
+		mark(&mut producer.holes, latency, true);
+	}
 	(producer, consumer)
 }
 
@@ -294,7 +302,7 @@ fn clock_frames(duration: Duration, rate: u32) -> usize {
 	((duration.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000) as usize
 }
 
-// Device queues publish the classification before the corresponding PCM. Only
+// Publish the classification before the corresponding PCM. Only
 // the PCM ring grants credit, so the two cursors cannot race past one another.
 fn mark(holes: &mut Option<HeapProd<bool>>, frames: usize, hole: bool) {
 	if let Some(tags) = holes {
@@ -305,6 +313,9 @@ fn mark(holes: &mut Option<HeapProd<bool>>, frames: usize, hole: bool) {
 
 impl Producer {
 	pub(crate) fn tag_device(&mut self, reader: &mut Consumer) {
+		if let Some(convert) = &mut self.convert {
+			convert.tag_input = true;
+		}
 		let delay = self.convert.as_ref().map_or(0, |c| c.resampler.output_delay());
 		let block = self.convert.as_ref().map_or(0, |c| c.resampler.output_frames_max());
 		// Tags may lead PCM by one partially filled resampler block and its filter delay.
@@ -438,6 +449,7 @@ impl Producer {
 			let queued = self.ring.occupied_len();
 			let target = self.shared.queue() * self.channels;
 			if queued <= pad && queued < target {
+				mark(&mut self.holes, (target - queued) / self.channels, true);
 				let samples = self.ring.push_iter(std::iter::repeat_n(0.0, target - queued));
 				self.written = self.written.wrapping_add(samples / self.channels);
 				return Push::Padded {
@@ -567,6 +579,9 @@ struct Convert {
 	output: Vec<f32>,
 	input_rate: u32,
 	output_rate: u32,
+	/// Device holes follow the input through the filter delay. Fixed padding
+	/// instead tags exactly the output chunks committed to the ring.
+	tag_input: bool,
 	/// Input frames admitted and output frames emitted, which together say how
 	/// much output the input is still owed.
 	fed: u64,
@@ -604,6 +619,7 @@ impl Convert {
 			output,
 			input_rate,
 			output_rate,
+			tag_input: false,
 			fed: 0,
 			emitted: 0,
 		}
@@ -638,7 +654,7 @@ impl Convert {
 			accepted += take;
 
 			if self.pending == self.chunk {
-				self.convert(ring);
+				self.convert(ring, holes);
 			}
 		}
 
@@ -672,7 +688,7 @@ impl Convert {
 			// The padding is input too, so a later flush, after the next utterance,
 			// owes that utterance's tail rather than counting this padding against it.
 			self.tag(holes, self.chunk - self.pending, true);
-			self.convert(ring);
+			self.convert(ring, holes);
 		}
 		true
 	}
@@ -681,10 +697,12 @@ impl Convert {
 		let scale = |fed: u64| (fed as u128 * self.output_rate as u128).div_ceil(self.input_rate as u128) as usize;
 		let before = scale(self.fed);
 		self.fed += frames as u64;
-		mark(holes, scale(self.fed).wrapping_sub(before), hole);
+		if self.tag_input {
+			mark(holes, scale(self.fed).wrapping_sub(before), hole);
+		}
 	}
 
-	fn convert(&mut self, ring: &mut HeapProd<f32>) {
+	fn convert(&mut self, ring: &mut HeapProd<f32>, holes: &mut Option<HeapProd<bool>>) {
 		let channels = self.channels;
 		let input = InterleavedSlice::new(&self.input, channels, self.chunk).expect("input sized to one chunk");
 		let room = self.output.len() / channels;
@@ -695,6 +713,9 @@ impl Convert {
 			.process_into_buffer(&input, &mut output, None)
 			.expect("buffers sized at construction");
 
+		if !self.tag_input {
+			mark(holes, frames, false);
+		}
 		let pushed = ring.push_slice(&self.output[..frames * channels]);
 		debug_assert_eq!(pushed, frames * channels, "admission reserved room for the chunk");
 		self.emitted += frames as u64;
@@ -803,7 +824,7 @@ impl Consumer {
 	}
 	fn read_period(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
 		let read = self.read_frames(output, now, demand);
-		if self.holes.is_some() {
+		if self.holes.is_some() && self.stretch.is_some() {
 			self.shared
 				.background
 				.store(self.comfort.background().to_bits(), Ordering::Relaxed);
@@ -841,7 +862,8 @@ impl Consumer {
 		{
 			fade.cut();
 		}
-		let padded = self.pad(joined, &mut output[..whole]);
+		let padded = self.padding(joined).min(whole / self.channels) * self.channels;
+		output[..padded].fill(0.0);
 		self.render(Source::Quiet, &mut output[..padded]);
 		let read = padded + self.fill(&mut output[padded..whole], padded / self.channels);
 		if read < whole {
@@ -874,6 +896,9 @@ impl Consumer {
 				let frames = queued - latency;
 				self.skips += 1;
 				self.trimmed += self.discard(frames) as u64;
+				if let Some(fade) = &mut self.fade {
+					fade.cut();
+				}
 				return Read::Trimmed { frames };
 			}
 		}
@@ -983,13 +1008,20 @@ impl Consumer {
 		!self.shared.clocked.load(Ordering::Acquire) || self.shared.anchor.load(Ordering::Acquire) >> 32 != 0
 	}
 
-	/// Pad silence ahead of the queue once the reader is ahead of the clock by
+	/// Frames of silence a jump starting at `now` crosses before consuming
+	/// queued audio, using the same decision as a read at that position.
+	pub(crate) fn padding_at_frame(&mut self, now: usize) -> usize {
+		self.now = now;
+		self.padding(self.joined)
+	}
+
+	/// Frames of silence ahead of the queue once the reader is ahead of the clock by
 	/// more than its bound, or one window when that is larger, as a target rise
-	/// leaves it, until the clock reaches it, returning the samples padded.
+	/// leaves it, until the clock reaches it.
 	/// Less than that is the stretch's to slow down onto. Before it `joined`,
 	/// past one hop. A tail before a declared or finished end is never skipped,
 	/// but it still waits for the clock rather than playing early.
-	fn pad(&mut self, joined: bool, output: &mut [f32]) -> usize {
+	fn padding(&mut self, joined: bool) -> usize {
 		let Some((hop, window)) = self.stretch.as_ref().map(|stretch| (stretch.hop, stretch.window)) else {
 			return 0;
 		};
@@ -1000,12 +1032,7 @@ impl Consumer {
 		let eligible = self.shared.clocked.load(Ordering::Acquire) && !refilling && self.available() > 0;
 		let threshold = if joined { bound.max(window as i64) } else { hop as i64 };
 		self.padding = eligible && lead > if self.padding { 0 } else { threshold };
-		if !self.padding {
-			return 0;
-		}
-		let samples = (lead as usize).min(output.len() / self.channels) * self.channels;
-		output[..samples].fill(0.0);
-		samples
+		if self.padding { lead as usize } else { 0 }
 	}
 
 	/// Whether running dry now is a silence the writer declared: an end it has
@@ -1085,20 +1112,28 @@ impl Consumer {
 					}
 					frames = frames.min(ahead);
 				}
-				let frames = frames.min((output.len() - done) / channels);
+				let mut frames = frames.min((output.len() - done) / channels);
 				if frames == 0 {
 					break;
 				}
+				// A single read can span both edges of producer padding.
+				let mut quiet = self.prime > 0;
+				if let Some(tags) = &mut self.holes {
+					quiet = *tags.first().expect("tags precede PCM");
+					frames = tags.iter().take(frames).take_while(|&&tag| tag == quiet).count();
+					tags.skip(frames);
+				} else if quiet {
+					frames = frames.min(self.prime);
+				}
 				let read = self.ring.pop_slice(&mut output[done..done + frames * channels]);
 				debug_assert_eq!(read, frames * channels);
-				let prime = frames.min(self.prime);
-				self.prime -= prime;
-				self.join(frames > prime);
-				if self.measure {
-					self.comfort.played(&output[done + prime * channels..done + read]);
+				self.prime = self.prime.saturating_sub(frames);
+				self.join(!quiet);
+				let samples = &mut output[done..done + read];
+				if self.measure && !quiet {
+					self.comfort.played(samples);
 				}
-				self.render(Source::Quiet, &mut output[done..done + prime * channels]);
-				self.render(Source::Media, &mut output[done + prime * channels..done + read]);
+				self.render(if quiet { Source::Quiet } else { Source::Media }, samples);
 				self.position = self.position.wrapping_add(frames);
 				self.played = self.played.wrapping_add(frames);
 				done += read;
@@ -1288,6 +1323,41 @@ impl Consumer {
 		let buffered = self.ring.occupied_len() / self.channels;
 		let cushion = self.resume().map_or(0, |(_, frames)| frames);
 		buffered + cushion + self.stretch.as_ref().map_or(0, |stretch| stretch.available())
+	}
+
+	/// Advance a live bus channel's fade as if the skipped audio had played.
+	/// Snapshot once: a concurrent writer cannot extend the work. Past the
+	/// fade's tail even its last two samples are silent.
+	pub(crate) fn skip_live(&mut self, frames: usize) -> bool {
+		self.start();
+		let queued = self.available();
+		let mut take = frames.min(queued);
+		let gap = frames - take;
+		if gap > fade::length(self.rate) {
+			self.discard(take);
+			if let Some(fade) = &mut self.fade {
+				fade.reset();
+			}
+		} else {
+			// One chunk of scratch holds whole frames of any named bus layout.
+			let mut scratch = [0.; CHUNK];
+			let chunk = scratch.len() / self.channels;
+			while take > 0 {
+				let count = take.min(chunk);
+				let read = self.fill(&mut scratch[..count * self.channels], 0);
+				debug_assert_eq!(read, count * self.channels);
+				take -= count;
+			}
+			let mut left = gap;
+			while left > 0 {
+				let count = left.min(chunk);
+				let quiet = &mut scratch[..count * self.channels];
+				quiet.fill(0.);
+				self.render(Source::Quiet, quiet);
+				left -= count;
+			}
+		}
+		frames >= queued
 	}
 
 	/// Drop up to `frames` queued frames unread, returning how many of them were

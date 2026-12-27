@@ -36,7 +36,9 @@ const op = fc.oneof(
 );
 // Changes made in one turn, which a wait may hear of in any order.
 const turn = fc.array(op, { minLength: 1, maxLength: 3 });
-type Op = typeof op extends fc.Arbitrary<infer T> ? T : never;
+type Generated<A> = A extends fc.Arbitrary<infer T> ? T : never;
+type Op = Generated<typeof op>;
+type Budget = Generated<typeof max>;
 
 // Parks waits on groups of one subscriber going stale, telling when each was given up.
 class Waits {
@@ -188,15 +190,105 @@ const info = fc.record({
 	timescale: fc.constantFrom(Timescale.MILLI, Timescale.MILLI, Timescale.MILLI, null),
 	maxAge: fc.constantFrom(null, Duration.millis(20), Duration.millis(60)),
 });
+type Info = Generated<typeof info>;
+
+const land = (slot: number, framed = true): Op => ({ kind: "land", slot, framed });
+const end = (slot: number, offset: number | null): Op => ({ kind: "end", slot, offset });
+const park = (slot: number, fetched = false): Op => ({ kind: "park", slot, fetched });
+const advance = (by: number): Op => ({ kind: "advance", by });
+const update = (max: Budget, from: number, to: number | null): Op => ({ kind: "update", max, from, to });
+const cap = (slot: number): Op => ({ kind: "cap", slot });
+const expire = advance(DEFAULT_EXPIRY.asMillis() + 1);
+
+const milli = (maxAge: number | null): Info => ({
+	timescale: Timescale.MILLI,
+	maxAge: maxAge === null ? null : Duration.millis(maxAge),
+});
+const unscaled: Info = { timescale: null, maxAge: null };
+
+// Transitions random turns reach rarely, or only in a long run.
+const examples: [Info, Budget, Op[][]][] = [
+	// A feed played from end to end: every group is waited on, ended, and taken as the next ones land.
+	[
+		milli(60),
+		15,
+		[
+			...Array.from({ length: SLOTS }, (_, slot): Op[][] => [
+				[land(slot), park(slot), park(slot, true)],
+				[advance(4), { kind: "write", slot, offset: 4 }],
+				[{ kind: "take" }],
+				[advance(6), end(slot, STEP - 1)],
+			]).flat(),
+			[expire],
+			[{ kind: "close" }],
+		],
+	],
+	// A wait parked again after a spell with nothing waiting, which missed what landed meanwhile.
+	[
+		milli(20),
+		15,
+		[
+			[land(3), park(3, true)],
+			[{ kind: "unpark", slot: 3 }, land(8, false)],
+			[advance(12)],
+			[park(3, true)],
+			[advance(8)],
+		],
+	],
+	// A deadline nearer than the one already armed.
+	[milli(20), 15, [[park(7), land(8, false)], [park(3, true), park(8), advance(8), land(9, false)], [advance(13)]]],
+	// Fetched and unfetched waits on one group, past the cache's own expiry.
+	[unscaled, 40, [[park(6, true), park(2), park(2, true), land(4)], [expire]]],
+	// A failed or skipped successor hands the wall clock back to one that arrived long before it.
+	[unscaled, 100, [[land(7, false)], [expire], [land(3), park(2)], [{ kind: "abort", slot: 3 }]]],
+	[milli(null), 15, [[land(6)], [advance(15)], [land(5), park(4)], [{ kind: "skip", slot: 5 }]]],
+	// A cap lifted past a successor that arrived a full budget ago.
+	[milli(null), 5, [[park(3), land(6), cap(1)], [advance(10)], [cap(7)]]],
+	// Past its cap, only the max age judges a group: by media time, then by the wall clock.
+	[milli(60), null, [[park(0), land(1), cap(6)], [land(9)]]],
+	[milli(20), null, [[park(5), land(8, false)], [advance(5)], [cap(4)], [advance(15)]]],
+	// The budget narrowed under a wait an earlier look found fresh, then widened under another. It judges
+	// only what the updated range leaves out, which asks for history.
+	[
+		milli(null),
+		null,
+		[
+			[land(5, false), park(0)],
+			[land(6, false)],
+			[advance(10)],
+			[update(5, 8, 8)],
+			[update(40, 8, 8), park(0)],
+			[advance(15)],
+			[advance(15)],
+		],
+	],
+	// The live edge moving a full budget past a group, by its newest group's first frame alone.
+	[milli(null), 40, [[park(0), land(1)], [land(8, false)], [{ kind: "write", slot: 8, offset: 0 }]]],
+	// An end that bounds how far its own group could still reach.
+	[
+		milli(null),
+		40,
+		[
+			[park(3), land(3), land(8)],
+			[end(3, 7), land(2, false)],
+		],
+	],
+	// A stamp between an empty successor and the newest group.
+	[milli(null), 15, [[park(2), land(6), land(3, false)], [land(4)]]],
+	// A wait still pending when its subscriber closes.
+	[milli(null), 15, [[park(0), land(5, false)], [advance(10)], [{ kind: "close" }], [advance(5)]]],
+];
 
 test("a shared wait gives a group up exactly when judging it on every change does", async () => {
 	await fc.assert(
-		fc.asyncProperty(info, max, fc.array(turn, { minLength: 20, maxLength: 50 }), async (info, budget, turns) => {
+		fc.asyncProperty(info, max, fc.array(turn, { minLength: 12, maxLength: 32 }), async (info, budget, turns) => {
 			await agrees(info, budget, turns);
 		}),
 		{
 			seed: 0x6578_7069,
-			numRuns: 400,
+			// The examples count as runs, and go first.
+			numRuns: examples.length + 200,
+			examples,
 		},
 	);
 });

@@ -87,6 +87,15 @@ pub struct Request {
 	/// Absent from a relay that predates it.
 	pub identity: Option<String>,
 
+	/// Whether the session holds any broadcast announced to the relay, as of this event.
+	///
+	/// Absent until the session first publishes, `true` while it does, and `false` once its
+	/// last broadcast ends. Each change sends a [`Revalidate`](Event::Revalidate) under a grant
+	/// that carries [`revalidate`](crate::Grant::revalidate), so a server can cap a tenant's
+	/// concurrent publishers: refuse or narrow a session that starts publishing past the cap,
+	/// and free its place on `false` or its [`End`](Event::End). Also absent for a cluster link, and from a relay that predates it.
+	pub publishing: Option<bool>,
+
 	/// On an [`End`](Event::End) whose reason is [`Forbidden`](Reason::Forbidden), the
 	/// detail of the refusal that ended it. Absent otherwise, and from a relay that predates it.
 	pub detail: Option<crate::refusal::Detail>,
@@ -113,6 +122,7 @@ impl std::fmt::Debug for Request {
 			.field("implementation", &self.implementation)
 			.field("tls", &self.tls)
 			.field("identity", &self.identity)
+			.field("publishing", &self.publishing)
 			.field("detail", &self.detail)
 			.finish()
 	}
@@ -142,6 +152,7 @@ impl Request {
 			implementation: None,
 			tls: None,
 			identity: None,
+			publishing: None,
 			detail: None,
 		}
 	}

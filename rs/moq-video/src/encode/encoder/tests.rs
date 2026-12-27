@@ -789,7 +789,7 @@ fn mediafoundation_cpu_rgba() {
 /// Full zero-copy path: real camera -> D3D11 NV12 texture -> hardware encoder
 /// via the DXGI device manager, no CPU round-trip. Ignored: needs a camera and
 /// a GPU. Run with `--ignored`.
-#[cfg(all(target_os = "windows", feature = "capture"))]
+#[cfg(windows_camera)]
 #[tokio::test]
 #[ignore = "needs a Windows camera and GPU; see quest/parked/video-hardware.md"]
 async fn mediafoundation_camera_texture() {
@@ -1052,7 +1052,7 @@ fn transcode_keeps_the_space_the_source_signalled() {
 	}
 }
 
-#[cfg(all(target_os = "windows", feature = "capture", feature = "openh264"))]
+#[cfg(all(windows_screen, feature = "openh264"))]
 #[test]
 #[ignore = "requires Windows WGC video processing and a Media Foundation hardware H.264 encoder"]
 fn wgc_nv12_encodes_with_matching_color_on_gpu_and_software() {

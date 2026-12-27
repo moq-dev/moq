@@ -2,6 +2,7 @@ import { type Getter, Signal } from "@moq/signals";
 import { type Grant, type Handle, Unsupported } from "../auth.ts";
 import { AuthSession, ending, type Pending, renewCarried } from "../auth_session.ts";
 import { error } from "../error.ts";
+import { extractJwt } from "../url.ts";
 import { wireOf } from "../wire.ts";
 import type { Session } from "./session.ts";
 
@@ -36,7 +37,7 @@ export interface Carrier {
  * @internal
  */
 export function credential(url: URL, tokens: readonly string[], carrier: Carrier): Presentation {
-	const jwt = urlJwt(url);
+	const jwt = extractJwt(url);
 	if (jwt) return { url, connection: jwt };
 	const first = tokens[0];
 	if (carrier.urlAuth) {
@@ -58,14 +59,9 @@ export function credential(url: URL, tokens: readonly string[], carrier: Carrier
  * @internal
  */
 export function fallback(primary: URL, url: URL, tokens: readonly string[], carrier: Carrier): Presentation {
-	const inherited = urlJwt(primary);
-	if (inherited && !urlJwt(url)) return credential(withJwt(url, inherited), tokens, carrier);
+	const inherited = extractJwt(primary);
+	if (inherited && !extractJwt(url)) return credential(withJwt(url, inherited), tokens, carrier);
 	return credential(url, tokens, carrier);
-}
-
-/** The first non-empty `jwt` the URL carries, matching moq-net's `auth::jwt`. */
-function urlJwt(url: URL): string | undefined {
-	return url.searchParams.getAll("jwt").find((jwt) => jwt !== "");
 }
 
 /**

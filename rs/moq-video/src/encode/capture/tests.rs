@@ -1592,7 +1592,11 @@ mod publish {
 
 			let mut viewer = watch(&consumer, "video/sd").await;
 			push(&camera, &run, 4_000_000).await;
+			// The pipelined captured encoder publishes 2 s when it accepts 4 s. Wait for that
+			// progress before handing it another frame, so a busy codec cannot replace 4 s.
+			reached(&mut track, first + 2_000_000).await;
 			push(&camera, &run, 6_000_000).await;
+			reached(&mut track, first + 4_000_000).await;
 			let start = viewer.recv_group().await.unwrap().expect("a group").start;
 			assert_eq!(start, first + 4_000_000);
 
@@ -1600,6 +1604,9 @@ mod publish {
 			probe::lose_tail();
 			drop(viewer);
 			push(&camera, &run, 8_000_000).await;
+			// The captured encoder holds one frame too, so its 6 s output proves it accepted 8 s.
+			// Without this wait, the next camera read can replace 8 s while that encoder is busy.
+			reached(&mut track, first + 6_000_000).await;
 			push(&camera, &run, 10_000_000).await;
 			reached(&mut track, first + 8_000_000).await;
 			assert!(
@@ -1616,6 +1623,8 @@ mod publish {
 			let opens = probe::pipelined_opens();
 			let mut viewer = watch(&consumer, "video/sd").await;
 			push(&camera, &run, 12_000_000).await;
+			// Likewise, wait until the captured encoder has accepted 12 s before the next read.
+			reached(&mut track, first + 10_000_000).await;
 			until(|| {
 				assert!(!run.is_finished(), "the capture ended");
 				probe::pipelined_opens() > opens

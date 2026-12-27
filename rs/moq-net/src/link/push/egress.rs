@@ -60,6 +60,11 @@ enum Phase {
 	Finished,
 }
 
+/// How many groups may wait to be reported lost before no more are opened, for a peer that stops
+/// streams but leaves the Publish Stream unread. As many as a [link](super::Limits::groups) has under
+/// way at once by default, so one that reads it never has so many outstanding.
+const UNREPORTED: usize = 1024;
+
 /// The groups of a track the peer took.
 struct Outflow {
 	feed: Feed,
@@ -72,6 +77,10 @@ struct Outflow {
 	shared: Arc<Common>,
 	/// The track ended, and no group is left to open.
 	drained: bool,
+	/// How many streams it opened.
+	opened: u64,
+	/// The peer is told how many, and nothing more follows.
+	ended: bool,
 }
 
 struct Waiting {
@@ -88,6 +97,9 @@ struct Common {
 	priority: i8,
 	/// Groups with a stream.
 	inflight: kio::Shared<usize>,
+	/// The starts of groups whose stream ended before the peer surely read which one it carried,
+	/// until the Publish Stream names them.
+	lost: kio::Shared<Vec<u64>>,
 }
 
 /// Where a group's stream is ranked.
@@ -166,6 +178,7 @@ impl Egress {
 			max_age: info.max_age,
 			timescale: info.timescale,
 			id: self.id,
+			metadata: Ok(self.shared.exit.role.say(&offer.metadata)),
 		})?;
 		self.stage = Stage::Open(Box::new(Opened {
 			writer,
@@ -320,8 +333,11 @@ impl Outflow {
 				handoff: call.side.handoff.clone(),
 				priority: call.info.priority,
 				inflight: kio::Shared::new(0),
+				lost: kio::Shared::default(),
 			}),
 			drained: false,
+			opened: 0,
+			ended: false,
 		}
 	}
 
@@ -355,6 +371,12 @@ impl Outflow {
 				}
 				Poll::Pending => {}
 			}
+			match self.poll_report(writer, waiter) {
+				Poll::Ready(Ok(())) => {}
+				Poll::Ready(Err(err)) => return Poll::Ready(Step::Cut((&err).into())),
+				Poll::Pending if self.shared.lost.read().len() >= UNREPORTED => return Poll::Pending,
+				Poll::Pending => {}
+			}
 			if self.poll_opening(link, waiter).is_ready() {
 				continue;
 			}
@@ -371,8 +393,37 @@ impl Outflow {
 				_ => Poll::Pending,
 			});
 			drop(ready!(inflight));
-			ready!(writer.poll_flush(waiter)).ok();
-			return Poll::Ready(Step::Drained);
+			// The last of them may only now be lost.
+			let reported = ready!(self.poll_report(writer, waiter));
+			let ended = reported.and_then(|()| match std::mem::replace(&mut self.ended, true) {
+				true => Ok(()),
+				false => writer.buffer(&push::Report::End(self.opened)),
+			});
+			let flushed = match ended {
+				Ok(()) => ready!(writer.poll_flush(waiter)),
+				Err(err) => Err(err),
+			};
+			return Poll::Ready(match flushed {
+				Ok(()) => Step::Drained,
+				Err(err) => Step::Cut((&err).into()),
+			});
+		}
+	}
+
+	/// Name the groups lost since. Ready once the stream took all of it.
+	fn poll_report(&self, writer: &mut Writer<SendStream, Version>, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		loop {
+			ready!(writer.poll_flush(waiter))?;
+			let lost = self.shared.lost.poll(waiter, |lost| match lost.is_empty() {
+				true => Poll::Pending,
+				false => Poll::Ready(()),
+			});
+			let Poll::Ready(mut lost) = lost else {
+				return Poll::Ready(Ok(()));
+			};
+			for start in std::mem::take(&mut *lost) {
+				writer.buffer(&push::Report::Drop(start))?;
+			}
 		}
 	}
 
@@ -434,8 +485,14 @@ impl Outflow {
 		self.feed.hold(None, None);
 		// A link that opens no more is closing, and says so for itself.
 		if let Some(stream) = opened
-			&& let Ok(writer) = GroupWriter::new(stream, self.shared.id, group, self.feed.timescale())
-		{
+			&& let Ok(writer) = GroupWriter::new(
+				stream,
+				self.shared.id,
+				group,
+				self.feed.timescale(),
+				link.session.reliable_reset(),
+			) {
+			self.opened += 1;
 			let sending = Sending::new(self.shared.clone(), writer, key, rank, self.tune);
 			let _ = link.opened.try_push(sending);
 		}
@@ -466,7 +523,10 @@ impl Sending {
 	}
 
 	fn stop(&mut self, err: &Error) {
-		if let Some(writer) = self.writer.take() {
+		if let Some(mut writer) = self.writer.take() {
+			if !writer.accounts() {
+				self.track.lost.lock().push(self.key);
+			}
 			writer.abort(err);
 		}
 	}
@@ -474,6 +534,8 @@ impl Sending {
 
 impl Drop for Sending {
 	fn drop(&mut self) {
+		// Dropped mid-group.
+		self.stop(&StreamError::Cancel.into());
 		*self.track.inflight.lock() -= 1;
 	}
 }
@@ -500,8 +562,10 @@ impl kio::Task for Sending {
 			return Poll::Ready(());
 		};
 		writer.set_priority(priority);
-		if let Err(err) = ready!(writer.poll(waiter)) {
-			self.stop(&err);
+		match ready!(writer.poll(waiter)) {
+			// The peer has all of it, which leaves nothing to reset.
+			Ok(()) => self.writer = None,
+			Err(err) => self.stop(&err),
 		}
 		Poll::Ready(())
 	}

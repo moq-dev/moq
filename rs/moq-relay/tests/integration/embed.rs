@@ -833,3 +833,60 @@ async fn dialed_peer_outlives_external_drain() {
 	running.await.unwrap().unwrap();
 	new.closed().await;
 }
+
+/// `session_routes` hands each WebSocket session to the embedder, unauthenticated, and leaves
+/// the relay's media and health routes out.
+#[tokio::test]
+async fn session_routes_hand_sessions_to_the_embedder() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+
+	let mut config = moq_relay::web::Config::default();
+	config.http.listen = Some("127.0.0.1:0".parse().unwrap());
+	// Nothing answers this authenticator, so a session the relay admitted itself would fail.
+	let (auth, _) = moq_relay::auth::Auth::embedded("test");
+	let certificates = crate::certificates();
+	let fingerprint = certificates.fingerprints().remove(0);
+	let web = moq_relay::web::Builder::new(auth, crate::spawn_cluster(Default::default()), certificates, config)
+		.build()
+		.bind()
+		.expect("bind web");
+	let addr = web.addrs().http.expect("http listener bound");
+	let origin = moq_tokio::origin::spawn();
+	let consumer = origin.consume();
+	let (paths, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+	let routes = web.session_routes(move |request| {
+		let (paths, consumer) = (paths.clone(), consumer.clone());
+		async move {
+			let path = request.path().to_owned();
+			let session = request.with_publisher(consumer).ok().await.expect("accept session");
+			paths.send((path, session)).expect("the test is listening");
+		}
+	});
+	let serving = tokio::spawn(web.serve(routes));
+
+	let url: url::Url = format!("ws://{addr}/room").parse().unwrap();
+	let connection = kio::clock::timeout(TIMEOUT, client().with_reconnect(false).connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect");
+	assert_eq!(connection.transport(), Some(moq_tokio::Transport::WebSocket));
+	let (path, _session) = kio::clock::timeout(TIMEOUT, accepted.recv())
+		.await
+		.expect("the handler never got the session")
+		.expect("the handler is alive");
+	assert_eq!(path, "/room");
+
+	let http = reqwest::Client::new();
+	let get = async |path: &str| {
+		let response = http.get(format!("http://{addr}{path}")).send().await.expect("GET");
+		(response.status().as_u16(), response.text().await.expect("body"))
+	};
+	assert_eq!(get("/certificate.sha256").await.1, fingerprint);
+	// Every other path is the WebSocket route, which answers a plain GET with the landing page.
+	let landing = get("/").await;
+	for path in ["/health", "/ready", "/announced", "/fetch/demo/video"] {
+		assert_eq!(get(path).await, landing, "{path}");
+	}
+	serving.abort();
+}

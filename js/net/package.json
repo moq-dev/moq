@@ -3,6 +3,15 @@
 	"type": "module",
 	"version": "0.22.4",
 	"description": "The networking layer for Media over QUIC: real-time pub/sub with built-in caching, fan-out, and prioritization.",
+	"keywords": [
+		"moq",
+		"quic",
+		"webtransport",
+		"pubsub",
+		"networking"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/net",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

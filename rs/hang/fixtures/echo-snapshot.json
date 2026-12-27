@@ -5,6 +5,9 @@
 		"lostBytes": 150,
 		"lostPackets": 1,
 		"sentBytes": 1048576,
+		"creditStalls": 2,
+		"creditStalled": 35,
+		"transport": "websocket",
 		"uptime": 6000,
 		"age": 6
 	},

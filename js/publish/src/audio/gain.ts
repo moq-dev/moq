@@ -1,6 +1,27 @@
 import { Duration } from "@moq/clock";
 import type { AudioFrame } from "./capture.ts";
 
+// Float32Array rounds values close enough to one to exactly one. Keep the soft clip strictly
+// inside the representable audio range even for very large gains or samples.
+const FLOAT32_LIMIT = 1 - 2 ** -23;
+
+/** Scale one sample, soft-clipping boosted output near full scale. */
+function scale(sample: number, gain: number): number {
+	if (gain <= 1) return sample * gain;
+
+	const magnitude = Math.abs(sample);
+	const scaled = magnitude * gain;
+	const knee = Math.max(0.8, 1 / gain);
+	if (scaled <= knee) return sample * gain;
+
+	// This rational curve meets the linear section with the same slope and approaches one without
+	// ever reaching it. The gain-dependent knee keeps the curve continuous as a ramp crosses unity.
+	const distance = 1 - knee;
+	const clipped = 1 - (distance * distance) / (scaled + 1 - 2 * knee);
+	const limited = Math.min(clipped, FLOAT32_LIMIT);
+	return sample < 0 ? -limited : limited;
+}
+
 /**
  * Scales PCM toward a target level, ramping across samples rather than jumping to it.
  *
@@ -57,7 +78,7 @@ export class Gain {
 			if (this.#remaining > 0) this.#remaining--;
 
 			if (this.#current === 1) continue;
-			for (const channel of channels) channel[index] *= this.#current;
+			for (const channel of channels) channel[index] = scale(channel[index], this.#current);
 		}
 
 		return { timestamp: frame.timestamp, channels };

@@ -34,7 +34,3 @@ Public API: breaking in `moq-mux` (`Playout` removed; `Consumer::info` and `cont
 ## Required
 
 - [Replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - settles the `Delivery` type this builds on
-
-## Related
-
-- [Hold Producer group state in one phase enum](/quest/0.22.x/mux-producer-phase-enum.md) - the spike's kept `Producer` piece

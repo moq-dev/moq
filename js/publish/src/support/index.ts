@@ -5,8 +5,8 @@
  * @module
  */
 
+import type { Level } from "@moq/browser/ui";
 import { Connection } from "@moq/net";
-import type { Level } from "@moq/ui";
 import { H264 } from "../video/probe.ts";
 import { workerSupported } from "../video/processor.ts";
 import { probe } from "./video.ts";
@@ -97,7 +97,8 @@ export async function isSupported(): Promise<Full> {
 			encoding: {
 				// No fallback encodes AAC, so it is native or nothing.
 				aac: (await audioEncoderSupported("aac")) ? "full" : "none",
-				opus: (await audioEncoderSupported("opus")) ? "full" : "partial",
+				// The libav fallback encodes only where it installs, which is wherever AudioEncoder is missing.
+				opus: (await audioEncoderSupported("opus")) ? "full" : globalThis.AudioEncoder ? "none" : "partial",
 			},
 		},
 		video: {

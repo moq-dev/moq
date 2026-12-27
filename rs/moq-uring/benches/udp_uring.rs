@@ -1,6 +1,6 @@
 //! io_uring comparison for UDP receive batching and send GSO on Linux.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[expect(
 	clippy::disallowed_methods,
 	clippy::disallowed_types,
@@ -459,22 +459,26 @@ mod linux {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use linux::{Config, Pair, TOTAL_BYTES};
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use swole::bench;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn pair(config: Config) -> Pair {
 	Pair::new(config).expect("create io_uring UDP socket pair")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[bench(args = Config::all(), setup = pair, bytes = |_: Config| TOTAL_BYTES)]
 fn udp_io_uring(pair: &mut Pair) {
 	pair.transfer().expect("transfer UDP benchmark payload");
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

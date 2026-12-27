@@ -263,6 +263,7 @@ impl From<&Stats> for Estimate {
 /// holds no transport, so the handle is `Send + Sync` whatever transport the
 /// driver uses. Everything transport-shaped (the close, the close reason,
 /// the stats sample) is relayed through the driver.
+#[must_use = "dropping the last Session handle closes the connection; hold it until closed() resolves"]
 #[derive(Clone)]
 pub struct Session {
 	#[cfg(feature = "_relay")]

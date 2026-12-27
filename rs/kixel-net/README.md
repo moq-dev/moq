@@ -7,19 +7,19 @@ and use safe storage in `kio`. The `async` feature is independent.
 
 ## Link
 
-[`link`](src/link/mod.rs) runs [draft-lcurley-kixel](../../drafts/draft-lcurley-kixel.md) over any
+[`link`](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/src/link/mod.rs) runs [draft-lcurley-kixel](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-kixel.md) over any
 `transport::poll::Session`: byte streams, datagrams, and MoQ share one connection, each with its
 own streams, grants, and claims. The dialing end calls `link::connect` and the accepting end
 `link::Accept`. Poll the `Driver` each returns to run the link. The wire is unpublished and
 changes freely until `kixel-00`, so `link`, `stream`, and `datagram` need the private `_kixel` feature and are
 exempt from semver outside the moq crates: any release may break other users of them.
 
-[`stream`](src/stream/mod.rs) carries 1:1 byte streams (tunnels) over those links. A `Switch` holds an end's
+[`stream`](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/src/stream/mod.rs) carries 1:1 byte streams (tunnels) over those links. A `Switch` holds an end's
 or a relay's links: attach each one, then `dial` a path or `claim` a prefix and accept what is dialed beneath it.
-[`datagram`](src/datagram/mod.rs) carries 1:1 datagram flows the same way, for what copes with loss.
-[`moq_net::link`](../moq-net/src/link.rs) carries MoQ over the same links.
+[`datagram`](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/src/datagram/mod.rs) carries 1:1 datagram flows the same way, for what copes with loss.
+[`moq_net::link`](https://github.com/moq-dev/moq/blob/main/rs/moq-net/src/link.rs) carries MoQ over the same links.
 
-Its decoders and driver are [fuzzed](fuzz/README.md).
+Its decoders and driver are [fuzzed](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/fuzz/README.md).
 
 ## Routing model checks
 
@@ -27,7 +27,7 @@ Run the ordinary Rust tests with `just rs test -p kixel-net --lib`. To isolate t
 models, add `-E 'test(multicast_search) | test(remote_floor) | test(turnover) | test(coalesced_snapshots) | test(copies)'`.
 The three larger, ignored meshes run in `just test route-sweep`.
 These are bounded checks of the Rust machines. The unbounded route algebra
-has a [separate proof](verify/route-algebra/README.md).
+has a [separate proof](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/verify/route-algebra/README.md).
 
 - `multicast_search` explores all orders of FIFO delivery, per-router flush
   and reader timeout. The initial interest exchange travels with the flush.

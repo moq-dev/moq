@@ -85,7 +85,7 @@ jobs:
           nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
           "$RUNNER_TEMP/quest/bin/quest" --version
           export PATH="$RUNNER_TEMP/quest/bin:$PATH"
-          nix develop --command quest merge "$PR_URL" --land "$PR_HEAD"
+          nix develop --command quest pr land "$PR_URL" "$PR_HEAD"
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           PR_URL: ${{ steps.pr.outputs.pull-request-url }}

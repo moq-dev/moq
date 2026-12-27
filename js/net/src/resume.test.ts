@@ -122,7 +122,11 @@ function copyOf(producer: track.Producer) {
  * join's max judges it by presentation time, as the Rust tests' timed copies do.
  */
 function timedCopy(source: BroadcastProducer) {
-	const producer = defined(source.createTrack("seq", { ...INFO, timescale: Timescale.MILLI }));
+	return timedCopyOf(defined(source.createTrack("seq", { ...INFO, timescale: Timescale.MILLI })));
+}
+
+/** {@link timedCopy} of a track `source` already created. */
+function timedCopyOf(producer: track.Producer) {
 	return {
 		producer,
 		write(key: bigint, frames = 1, close = true) {
@@ -3584,6 +3588,262 @@ test("a short close below the frames read fails with the next route's verdict", 
 	disposeB();
 	close();
 });
+
+const HOUR = Duration.millis(3_600_000);
+
+/**
+ * A reader of group 0 past its first frame on route `a`, which closed the group there without
+ * declaring its end, as a bare FIN does, unless `closes` is false and it stalls open. Mirrors the
+ * Rust `Handover`.
+ */
+async function handover({
+	budget = HOUR,
+	closes = true,
+	compression = INFO.compression,
+}: {
+	budget?: Duration;
+	closes?: boolean;
+	compression?: track.Info["compression"];
+} = {}) {
+	const { clock } = manual();
+	const front = new Front();
+	const info = { ...INFO, timescale: Timescale.MILLI, compression };
+	const sources: BroadcastProducer[] = [];
+	const next = () => {
+		const source = new BroadcastProducer();
+		sources.push(source);
+		return { source, ...timedCopyOf(defined(source.createTrack("seq", info))) };
+	};
+	const a = next();
+	front.serve(a.source.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: budget } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const first = a.write(0n, 1, false);
+	await settle();
+	const group = sub.tryRecvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	if (closes) first.finish();
+	const read = () => group.readFrame().then((frame) => frame && dec.decode(frame.payload));
+	return {
+		front,
+		group,
+		next,
+		read,
+		/** Serve a copy holding the first `frames` frames of group 0, still open. */
+		async adopt(frames: number) {
+			const copy = next();
+			const held = copy.write(0n, frames, false);
+			front.serve(copy.source.consume());
+			await settle();
+			return { ...copy, held };
+		},
+		/** The parked read ended the group cleanly, as every later look at it agrees. */
+		async ends(reading: Promise<string | undefined>) {
+			expect(await reading).toBeUndefined();
+			expect(await read()).toBeUndefined();
+			expect(await group.nextFrame()).toBeUndefined();
+			expect(await group.closed).toBeNull();
+			expect(group.closed.peek()).toBeNull();
+			expect(await hooks.groupDone(group)).toBeNull();
+			expect(hooks.groupFailed(group)).toBeUndefined();
+			expect(group.done).toBe(true);
+			expect(group.tryReadFrame()).toBeUndefined();
+			expect(group.frameCount).toBe(1);
+			await group.readable();
+			expect(group.staleUnder).toBeUndefined();
+		},
+		/** The parked read failed the group with `code`, as every later look at it agrees. */
+		async fails(reading: Promise<string | undefined>, code: StreamCode) {
+			for (const outcome of [() => reading, read]) {
+				const err = await outcome().then(
+					(frame) => frame,
+					(err: unknown) => err,
+				);
+				expect(toStreamCode(err)).toBe(code);
+			}
+			expect(toStreamCode(await group.closed)).toBe(code);
+		},
+	};
+}
+
+const old = () => new StreamError(StreamCode.Old);
+
+// A group a route closed cleanly, without declaring its end, ends there once the copy adopted to
+// look for more is reset showing none. Mirrors the Rust
+// `a_clean_close_stands_once_the_replacement_is_reset`.
+for (const parked of ["read", "closed", "nothing"] as const) {
+	test(`a clean close stands once the copy adopted past it is reset (parked: ${parked})`, async () => {
+		const { group, read, adopt, ends } = await handover();
+		const { held } = await adopt(1);
+		const reading = read();
+		expect(await isPending(reading)).toBe(true);
+		const closed = parked === "closed" ? group.closed.then((value) => value) : undefined;
+		if (parked === "nothing") {
+			// Only a caller peeking at the handle looks.
+			expect(group.closed.peek()).toBeUndefined();
+			expect(hooks.groupFailed(group)).toBeUndefined();
+		}
+		hooks.abortGroup(held, old());
+		if (closed !== undefined) expect(await closed).toBeNull();
+		if (parked === "nothing") expect(group.closed.peek()).toBeNull();
+		await ends(reading);
+	});
+}
+
+// Mirrors the Rust `a_clean_close_stands_once_the_replacement_closes_below_it`.
+test("a clean close stands once the copy adopted past it closes below it", async () => {
+	const { read, adopt, ends } = await handover();
+	const { held } = await adopt(0);
+	const reading = read();
+	expect(await isPending(reading)).toBe(true);
+	held.finish();
+	await ends(reading);
+});
+
+// Mirrors the Rust `a_clean_close_stands_once_the_replacement_goes_stale`.
+for (const served of [false, true]) {
+	test(`a clean close stands once the copy adopted past it goes stale (served: ${served})`, async () => {
+		const { group, read, adopt, ends } = await handover({ budget: Duration.secs(1) });
+		// A publisher serving the group watches its budget too, and leaves it to the read still out.
+		const given = served ? new GivenUp(group) : undefined;
+		const { write } = await adopt(1);
+		const reading = read();
+		expect(await isPending(reading)).toBe(true);
+		for (const key of [1n, 3n]) write(key);
+		expect(await reading).toBeUndefined();
+		expect(given?.peek()).toBeUndefined();
+		given?.close();
+		await ends(reading);
+	});
+}
+
+// While the publisher writes instead, nothing reads the group to its end, and its bytes are stale.
+test("a group a clean close ended still expires while it is written", async () => {
+	const { group, read, adopt } = await handover({ budget: Duration.secs(1) });
+	const { write } = await adopt(1);
+	void read().catch(() => {});
+	await settle();
+	for (const key of [1n, 3n]) write(key);
+	await settle();
+	const given = new GivenUp(group);
+	expect(toStreamCode(await given.write(() => new Promise(() => {})))).toBe(StreamCode.Old);
+	given.close();
+});
+
+// A copy that shows a frame at or past the close, delivered or not, whole or still arriving, proves
+// the close cut the group short, so its failure or expiry is the group's. A reader takes a plain
+// frame as it arrives, but not a compressed one. Mirrors the Rust
+// `a_replacement_showing_more_overrules_a_clean_close`.
+for (const more of ["delivered", "unread", "arriving", "inflating"] as const) {
+	for (const expires of [false, true]) {
+		// A frame in hand is drained first, so only a reset loses one unread.
+		if (more === "unread" && expires) continue;
+		test(`a replacement showing more overrules a clean close (more: ${more}, expires: ${expires})`, async () => {
+			const compression = more === "inflating" ? "deflate" : "none";
+			const { read, adopt, fails } = await handover({ budget: Duration.secs(1), compression });
+			const { held, write } = await adopt(1);
+			let reading = read();
+			expect(await isPending(reading)).toBe(true);
+			if (more === "arriving" || more === "inflating") {
+				held.createFrame({ size: 4, timestamp: Timestamp.fromMillis(0) }).write(enc.encode("0."));
+				await settle();
+			} else {
+				held.writeFrame({ payload: enc.encode("0.1"), timestamp: Timestamp.fromMillis(0) });
+				expect(await reading).toBe("0.1");
+				if (more === "unread") {
+					held.createFrame({ size: 4, timestamp: Timestamp.fromMillis(0) });
+				}
+				reading = read();
+				expect(await isPending(reading)).toBe(true);
+			}
+			if (expires) for (const key of [1n, 3n]) write(key);
+			else hooks.abortGroup(held, old());
+			await fails(reading, StreamCode.Old);
+		});
+	}
+}
+
+// A serving copy that starts past the close shows the group runs on, though the reader cannot
+// continue there: the group fails instead of passing off what it read as whole. Mirrors the Rust
+// `a_replacement_starting_past_a_clean_close_fails_the_group`.
+for (const shed of [false, true]) {
+	test(`a replacement starting past a clean close fails the group (reset: ${shed})`, async () => {
+		const { front, next, read, fails } = await handover();
+		const { source, producer } = next();
+		const requests = producer.requests();
+		const held = hooks.receiveGroup(producer, { start: 0n, offset: 3 });
+		held.writeFrame({ payload: enc.encode("0.3"), timestamp: Timestamp.fromMillis(0) });
+		front.serve(source.consume());
+		const reading = read();
+		expect(await isPending(reading)).toBe(true);
+		const fill = await requests.requestedFill();
+		expect(fill?.start).toBe(0n);
+		if (shed) hooks.abortGroup(held, old());
+		await settle();
+		fill?.refuseGroups(0n, 1n, new StreamError(StreamCode.NotFound));
+		await fails(reading, shed ? StreamCode.Old : StreamCode.NotFound);
+	});
+}
+
+// Mirrors the Rust `a_stalled_group_fails_with_its_replacement`.
+test("a stalled group fails with its replacement", async () => {
+	const { read, adopt, fails } = await handover({ closes: false });
+	const { held } = await adopt(1);
+	const reading = read();
+	expect(await isPending(reading)).toBe(true);
+	hooks.abortGroup(held, old());
+	await fails(reading, StreamCode.Old);
+});
+
+// A close stands across every copy adopted since that shows nothing past it, and gives way to one
+// that does, whose end is then the group's. Mirrors the Rust
+// `a_clean_close_stands_across_a_chain_of_replacements`.
+for (const chain of ["nothing", "more", "arrived"] as const) {
+	test(`a clean close stands across a chain of replacements (shown: ${chain})`, async () => {
+		const { group, read, adopt, ends, fails } = await handover({ compression: "deflate" });
+		const b = await adopt(1);
+		const reading = read();
+		expect(await isPending(reading)).toBe(true);
+		// What a copy showed outlives it.
+		if (chain === "arrived") b.held.createFrame({ size: 4, timestamp: Timestamp.fromMillis(0) });
+		const c = await adopt(1);
+		expect(await isPending(reading)).toBe(true);
+		if (chain === "more") {
+			c.held.writeFrame({ payload: enc.encode("0.1"), timestamp: Timestamp.fromMillis(0) });
+			c.held.finishAt(1n);
+			expect(await reading).toBe("0.1");
+			expect(await read()).toBeUndefined();
+			expect(group.end).toBe(1n);
+			return;
+		}
+		hooks.abortGroup(c.held, old());
+		if (chain === "arrived") await fails(reading, StreamCode.Old);
+		else await ends(reading);
+	});
+}
+
+// Falling back to the copy that closed the group, once the one adopted past it fails with its route,
+// ends the group there only if that one showed no more of it.
+for (const arrived of [false, true]) {
+	test(`a read back on the copy that closed the group short (arrived past it: ${arrived})`, async () => {
+		const { read, adopt, ends, fails } = await handover({ compression: "deflate" });
+		const { held, producer } = await adopt(1);
+		const reading = read();
+		expect(await isPending(reading)).toBe(true);
+		if (arrived) held.createFrame({ size: 4, timestamp: Timestamp.fromMillis(0) });
+		const lost = new StreamError(StreamCode.SessionClosed);
+		hooks.abortGroup(held, lost);
+		hooks.abortTrack(producer, lost);
+		if (arrived) await fails(reading, StreamCode.NotFound);
+		else await ends(reading);
+	});
+}
 
 test("a short group ends as it closed while its copy still serves", async () => {
 	const { a, active, close } = await setup();
@@ -7550,6 +7810,89 @@ for (const nested of [false, true]) {
 		await settle();
 		expect(drain(sub)).toEqual([1n]);
 	});
+}
+
+// A front folds past groups its upstream gave up as stale, on the copy still serving or one it
+// replaced, and asks for them again once the reader widens past the budget that gave them up. Mirrors
+// the Rust `a_front_asks_again_for_a_stale_group_it_folded_past`.
+for (const [nested, switched] of [
+	[false, false],
+	[false, true],
+	[true, false],
+]) {
+	for (const [max, reopens] of [
+		[null, true],
+		[Duration.secs(20), true],
+		[Duration.secs(5), false],
+		[Duration.secs(1), false],
+	] as const) {
+		test(`a front asks again for stale groups it folded past (nested=${nested}, switched=${switched}, max=${max?.asMillis()})`, async () => {
+			manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const b = new BroadcastProducer();
+			const [ta, tb] = [timedCopy(a), timedCopy(b)];
+			for (const { producer } of [ta, tb]) hooks.receiveTrack(producer);
+			const requests = [ta.producer.requests(), tb.producer.requests()];
+			const serving = nested ? inner : front;
+			if (nested) front.serve(inner.consumer);
+			serving.serve(a.consume());
+			const sub = hooks.serves(front.consumer.track("seq").subscribe(joining(Duration.secs(5))));
+			defer(() => {
+				sub.close();
+				for (const handler of requests) handler.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+				b.close();
+			});
+			const asks: [bigint, bigint][] = [];
+			for (const handler of requests)
+				void (async () => {
+					for (let fill = await handler.requestedFill(); fill; fill = await handler.requestedFill())
+						asks.push([fill.start, fill.end]);
+				})();
+			const asked = (key: bigint) => asks.some(([start, end]) => start <= key && key < end);
+			ta.write(0n);
+			expect(drain(sub)).toEqual([0n]);
+			hooks.dropTrackGroups(ta.producer, 1n, 2n, staleHole(5000));
+			ta.write(2n);
+			ta.write(7n);
+			expect(drain(sub).sort()).toEqual([2n, 7n]);
+			if (switched) {
+				hooks.dropTrackGroups(tb.producer, 1n, 2n, staleHole(5000));
+				serving.serve(b.consume());
+				await settle();
+			}
+			// Past the budget of both, so handing them out folds what lies below 2.
+			for (const key of [14n, 20n]) {
+				(switched ? tb : ta).write(key);
+				expect(drain(sub)).toEqual([key]);
+			}
+			await settle();
+			expect(hooks.handedOut(sub, 1n)).toBe(true);
+			expect(asked(1n)).toBe(false);
+			sub.update(joining(max));
+			expect(drain(sub)).toEqual([]);
+			await settle();
+			expect(hooks.handedOut(sub, 1n)).toBe(!reopens);
+			expect(asked(1n)).toBe(reopens);
+			if (!reopens) return;
+			// Narrowed again before that fill answers, the reader folds it again, and still owes it to
+			// the next widening.
+			sub.update(joining(Duration.secs(5)));
+			for (const key of [28n, 34n]) {
+				(switched ? tb : ta).write(key);
+				expect(drain(sub)).toEqual([key]);
+			}
+			await settle();
+			expect(hooks.handedOut(sub, 1n)).toBe(true);
+			sub.update(joining(null));
+			expect(drain(sub)).toEqual([]);
+			expect(hooks.handedOut(sub, 1n)).toBe(false);
+		});
+	}
 }
 
 for (const nested of [false, true]) {

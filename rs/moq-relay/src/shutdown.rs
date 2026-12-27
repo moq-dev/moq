@@ -65,8 +65,13 @@ impl Trigger {
 	}
 }
 
-/// SIGINT or, on unix, SIGTERM (what process supervisors send on stop), caught
-/// from construction on.
+/// On Unix, catch SIGINT and SIGTERM from construction on. On Windows, catch
+/// Ctrl-C, Ctrl-Break, console close and system shutdown when a console handler
+/// is available. Ctrl-C and Ctrl-Break allow the full configured drain. After
+/// close or shutdown, [Windows] can end the process in about five seconds,
+/// cutting short the default ten-second drain and any pending end reports.
+///
+/// [Windows]: https://learn.microsoft.com/windows/console/handlerroutine
 ///
 /// Building one replaces the default action, which kills the process, for the
 /// rest of its life: tokio never uninstalls a handler, even once this drops. So
@@ -77,18 +82,41 @@ pub struct Signals {
 	interrupt: tokio::signal::unix::Signal,
 	#[cfg(unix)]
 	terminate: tokio::signal::unix::Signal,
-	#[cfg(not(unix))]
-	ctrl_c: tokio::signal::windows::CtrlC,
+	#[cfg(windows)]
+	console: Option<Console>,
 	/// A signal [`pending`](Self::pending) took, still owed to [`recv`](Self::recv).
 	queued: bool,
+}
+
+// Tokio installs one process-wide SetConsoleCtrlHandler for all four events.
+// Without a console it can fail, leaving shutdown to the embedder's trigger.
+#[cfg(windows)]
+struct Console {
+	ctrl_c: tokio::signal::windows::CtrlC,
+	ctrl_break: tokio::signal::windows::CtrlBreak,
+	close: tokio::signal::windows::CtrlClose,
+	shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+#[cfg(windows)]
+impl Console {
+	fn new() -> std::io::Result<Self> {
+		use tokio::signal::windows;
+		Ok(Self {
+			ctrl_c: windows::ctrl_c()?,
+			ctrl_break: windows::ctrl_break()?,
+			close: windows::ctrl_close()?,
+			shutdown: windows::ctrl_shutdown()?,
+		})
+	}
 }
 
 impl Signals {
 	/// Install the handlers.
 	pub fn new() -> anyhow::Result<Self> {
-		use anyhow::Context;
 		#[cfg(unix)]
 		{
+			use anyhow::Context;
 			use tokio::signal::unix::{SignalKind, signal};
 			Ok(Self {
 				interrupt: signal(SignalKind::interrupt()).context("failed to listen for SIGINT")?,
@@ -96,10 +124,12 @@ impl Signals {
 				queued: false,
 			})
 		}
-		#[cfg(not(unix))]
+		#[cfg(windows)]
 		{
-			let ctrl_c = tokio::signal::windows::ctrl_c().context("failed to listen for Ctrl-C")?;
-			Ok(Self { ctrl_c, queued: false })
+			let console = Console::new()
+				.inspect_err(|err| tracing::warn!(%err, "Windows console shutdown signals unavailable"))
+				.ok();
+			Ok(Self { console, queued: false })
 		}
 	}
 
@@ -127,8 +157,18 @@ impl Signals {
 			_ = self.interrupt.recv() => {}
 			_ = self.terminate.recv() => {}
 		}
-		#[cfg(not(unix))]
-		self.ctrl_c.recv().await;
+		#[cfg(windows)]
+		{
+			let Some(console) = &mut self.console else {
+				return std::future::pending().await;
+			};
+			tokio::select! {
+				_ = console.ctrl_c.recv() => {}
+				_ = console.ctrl_break.recv() => {}
+				_ = console.close.recv() => {}
+				_ = console.shutdown.recv() => {}
+			}
+		}
 	}
 }
 
@@ -804,11 +844,12 @@ impl Serving {
 		tokio::join!(
 			OptionFuture::from(live.map(|session| self.shutdown.drain_dialed(session, deadline))),
 			OptionFuture::from(predecessor.map(|(old, until)| async move {
-				let until = deadline.min(until);
-				// Only the last serving session needs to stay for accepted clients.
+				// Only the last serving session needs to stay for accepted clients. Its handover
+				// waits for a replacement that will not come, so only this drain bounds it.
 				if live.is_none() {
-					return self.shutdown.drain_dialed(old, until).await;
+					return self.shutdown.drain_dialed(old, deadline).await;
 				}
+				let until = deadline.min(until);
 				tokio::select! {
 					biased;
 					_ = old.closed() => {}

@@ -3,6 +3,15 @@
 	"type": "module",
 	"version": "0.22.2",
 	"description": "Media over QUIC - the authorization contract: requests, grants, and the JWT that rides them",
+	"keywords": [
+		"moq",
+		"auth",
+		"jwt",
+		"authorization",
+		"webtransport"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/auth",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

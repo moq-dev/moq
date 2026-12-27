@@ -3476,6 +3476,7 @@ dependencies = [
  "tinyvec",
  "tracing",
  "tracing-subscriber",
+ "tracing-test",
  "workspace-hack",
 ]
 
@@ -3498,7 +3499,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "tracing-test",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -3870,6 +3871,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "quick_cache",
+ "reqwest",
  "serde",
  "serde_json",
  "swole",
@@ -4044,10 +4046,13 @@ dependencies = [
  "mp4-atom",
  "mpeg2ts",
  "object_store",
+ "pem",
  "percent-encoding",
  "pollster",
+ "rcgen",
  "reqwest",
  "rind-object-store",
+ "rind-rcgen",
  "rustls",
  "same-file",
  "sd-notify",
@@ -4232,6 +4237,7 @@ dependencies = [
  "klaw",
  "moq-json",
  "moq-net",
+ "pollster",
  "proptest",
  "serde",
  "serde_json",
@@ -4314,6 +4320,7 @@ dependencies = [
  "moq-net",
  "pollster",
  "proptest",
+ "qmux 0.8.7",
  "rand 0.10.5",
  "rangemap",
  "serde",
@@ -4405,7 +4412,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "usage-rs",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -4492,6 +4499,7 @@ dependencies = [
  "kodecs-srt",
  "kongest",
  "kuic",
+ "kuic-sock",
  "moq-mux",
  "moq-net",
  "moq-relay",
@@ -4589,6 +4597,7 @@ dependencies = [
  "url",
  "usage-rs",
  "web-transport-proto 0.8.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -4655,6 +4664,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "tracing-test",
  "url",
  "web-transport-proto 0.8.0",
  "workspace-hack",
@@ -4744,7 +4754,6 @@ dependencies = [
  "swole",
  "thiserror 2.0.24",
  "tokio",
- "tokio-util",
  "tracing",
  "url",
  "workspace-hack",
@@ -4763,6 +4772,7 @@ dependencies = [
  "kongest",
  "kuic",
  "kuic-sock",
+ "libc",
  "moq-crypto",
  "moq-mux",
  "moq-net",
@@ -4773,7 +4783,6 @@ dependencies = [
  "reqwest",
  "rind",
  "rind-str0m",
- "socket2 0.6.7",
  "str0m",
  "swole",
  "thiserror 2.0.24",
@@ -4783,7 +4792,7 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -4799,7 +4808,6 @@ dependencies = [
  "pastey",
  "serde",
  "thiserror 1.0.69",
- "tokio",
  "tracing",
 ]
 
@@ -5177,6 +5185,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
 ]
@@ -8264,6 +8273,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce3ac3b993e76bff41d19cde2460435c03546dccdbf77255452bacf9e768bba"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8273,6 +8292,8 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
@@ -8280,6 +8301,7 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]
@@ -9613,6 +9635,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "workspace-features"
+version = "0.0.0"
+dependencies = [
+ "hang",
+ "kio",
+ "kixel-net",
+ "kongest",
+ "kuic",
+ "kuic-sock",
+ "moq-audio",
+ "moq-auth",
+ "moq-crypto",
+ "moq-hls",
+ "moq-json",
+ "moq-mux",
+ "moq-net",
+ "moq-relay",
+ "moq-rtsp",
+ "moq-shaper",
+ "moq-srt",
+ "moq-stats",
+ "moq-tokio",
+ "moq-transcode",
+ "moq-uring",
+ "moq-video",
+ "moq-watch",
+ "moq-webrtc",
+ "qmux 0.8.7",
+ "wgpu",
+]
+
+[[package]]
 name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
@@ -9621,6 +9675,7 @@ dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
  "block-buffer 0.12.3",
+ "block2 0.6.2",
  "bytemuck",
  "bytes",
  "camino",
@@ -9675,6 +9730,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-audio-toolbox",
  "objc2-av-foundation",
  "objc2-core-foundation",
@@ -9846,6 +9902,7 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "cbindgen",
  "libc",
  "serde",
  "serde_json",

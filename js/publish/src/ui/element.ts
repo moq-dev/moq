@@ -6,15 +6,18 @@
  * @module
  */
 
+import * as DOM from "@moq/browser/ui/dom";
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../element.ts";
 import { center } from "./components/center.ts";
 import { controlBar } from "./components/control-bar.ts";
 import { settingsPanel } from "./components/settings-panel.ts";
 import type { Tab, UiState } from "./state.ts";
 import styles from "./styles/index.css?inline";
+
+/** Importable without a DOM. Keep the native base in declarations. @internal */
+const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
 
 // How long the chrome lingers after the pointer stops moving while previewing.
 const HIDE = Duration.millis(2800);
@@ -30,15 +33,16 @@ export default class MoqPublishUi extends HTMLElement {
 		super();
 		this.#root = this.attachShadow({ mode: "open" });
 
-		const style = document.createElement("style");
-		style.textContent = styles;
-		this.#root.appendChild(style);
-
 		this.#observer = new MutationObserver(() => this.#updatePublish());
 	}
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		const view = this.ownerDocument.defaultView as Window & typeof globalThis;
+		const sheet = new view.CSSStyleSheet();
+		sheet.replaceSync(styles);
+		this.#root.adoptedStyleSheets = [sheet];
+
 		this.#updatePublish();
 		this.#observer.observe(this, { childList: true });
 
@@ -146,7 +150,9 @@ export default class MoqPublishUi extends HTMLElement {
 	}
 }
 
-customElements.define("moq-publish-ui", MoqPublishUi);
+if (typeof customElements !== "undefined" && !customElements.get("moq-publish-ui")) {
+	customElements.define("moq-publish-ui", MoqPublishUi);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

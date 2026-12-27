@@ -1762,7 +1762,8 @@ class Reader implements ResumeSource {
 	 * gap past the reader's budget was already forgotten as handed out. A lowered cursor asks
 	 * through {@link #backfill} itself. A time start the resume point raised is asked from its time,
 	 * so the backfill places it at the group holding it, as the route would for a plain reader.
-	 * Mirrors the Rust `Reader::backfill_gaps`.
+	 * Mirrors the Rust `Reader::backfill_gaps`, except that it still asks for a gap declared skipped
+	 * after a group already read.
 	 */
 	#backfillGaps(delivered: Delivered): void {
 		if (!this.#resumed) return;
@@ -1933,6 +1934,15 @@ class Reader implements ResumeSource {
 			if (group) return { copy, group };
 		}
 		return undefined;
+	}
+
+	shownPast(key: bigint, at: number, index: number): number | undefined {
+		let most: number | undefined;
+		for (const copy of [...this.#copies, ...this.#rerouted]) {
+			const shown = hooks.shownPast(copy.sub, key, at, index);
+			if (shown !== undefined) most = Math.max(most ?? 0, shown);
+		}
+		return most;
 	}
 
 	resetGroup(key: bigint, index: number): GroupConsumer | undefined {
@@ -4448,6 +4458,11 @@ class Recover implements GroupRecover {
 
 	get changed(): Getter<unknown> {
 		return this.#reader.route.changed;
+	}
+
+	/** Mirrors the Rust `Recover::shown_past`. */
+	shownPast(at: number, index: number): number | undefined {
+		return this.#reader.shownPast(this.key, at, index);
 	}
 
 	servesCopy(): boolean {

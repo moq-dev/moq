@@ -50,7 +50,8 @@ async fn drained(end: impl FnOnce(&moq_net::Session, lease::Producer) -> Option<
 		session.closed().await;
 		kio::clock::sleep(GAP).await;
 	};
-	draining(&session, &mut lease, &None, left, Reason::Shutdown)
+	let mut publishing = Publishing::new(&lease);
+	draining(&session, &mut lease, &None, &mut publishing, left, Reason::Shutdown)
 		.await
 		.reason
 }

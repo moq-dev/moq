@@ -14,9 +14,11 @@
 use std::net;
 use url::Url;
 
-/// The QMux wire-format version both ends speak over a raw stream. Fixed (not
-/// negotiated) since there's no TLS ALPN to carry it.
-const WIRE_VERSION: qmux::Version = qmux::Version::QMux01;
+/// Plaintext TCP has no TLS ALPN to negotiate the wire format.
+const PLAINTEXT_WIRE_VERSION: qmux::Version = qmux::Version::QMux01;
+
+/// In preference order for each application ALPN, including on a shared HTTPS port.
+pub(crate) const TLS_WIRE_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux02, qmux::Version::QMux01];
 
 /// Qmux TCP listener settings, plaintext or TLS (no UDP).
 ///
@@ -207,7 +209,7 @@ pub(crate) async fn connect_tls(
 	});
 	crate::tls::server_name(&name)?;
 	let client = qmux::tls::Client::new(std::sync::Arc::new(tls.clone()))
-		.with_protocols(protocols.iter().map(|&alpn| (alpn, &[WIRE_VERSION][..])))
+		.with_protocols(protocols.iter().map(|&alpn| (alpn, TLS_WIRE_VERSIONS)))
 		.require_protocol()
 		.with_session_config(session.clone());
 
@@ -240,7 +242,7 @@ async fn connect_addrs(
 		let protocols: Vec<String> = protocols.iter().map(|&p| p.to_owned()).collect();
 		let mut config = session.clone();
 		async move {
-			config.version = WIRE_VERSION;
+			config.version = PLAINTEXT_WIRE_VERSION;
 			config.protocol = qmux::Protocol::Negotiate(protocols);
 			qmux::tcp::connect(addr, config)
 				.await
@@ -255,7 +257,7 @@ async fn connect_addrs(
 /// server that reads each ClientHello so HTTPS and `tls://` share its port.
 ///
 /// From [`crate::Server::tls_acceptor`]: the listen TLS identity, offering the
-/// same `qmux-01.<protocol>` ALPNs as the server's own `tls://` listener.
+/// same `qmux-02.<protocol>` and `qmux-01.<protocol>` ALPNs as the server's own `tls://` listener.
 #[derive(Clone)]
 pub struct TlsAcceptor {
 	config: std::sync::Arc<rustls::ServerConfig>,
@@ -376,21 +378,9 @@ pub(crate) struct Listener {
 impl Listener {
 	/// Bind a TCP listener to the given address.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
-		crate::runtime::scope(async move {
-			let listener = tokio::net::TcpListener::bind(addr)
-				.await
-				.map_err(|err| crate::error::bind(addr, err))?;
-			Ok(Self {
-				listener,
-				protocols: Vec::new(),
-				health: crate::accept::Health::new("tcp"),
-				session: crate::qmux_default(),
-				tls: None,
-				serve: None,
-				pre_handshake: crate::source::Limit::pre_handshake(),
-			})
-		})
-		.await
+		let _runtime = crate::runtime::enter();
+		let listener = crate::bind::tcp(addr).map_err(|err| crate::error::bind(addr, err))?;
+		Self::from_std(listener)
 	}
 
 	/// Serve a listening socket the caller bound, such as one taken over from the
@@ -408,8 +398,8 @@ impl Listener {
 		})
 	}
 
-	/// Serve TLS with `config`, built from `serve`, accepting each `qmux-01.<protocol>`
-	/// pair of [`with_protocols`](Self::with_protocols).
+	/// Serve TLS with `config`, built from `serve`, preferring `qmux-02` over `qmux-01`
+	/// for each ALPN in [`with_protocols`](Self::with_protocols).
 	pub(crate) fn with_tls(mut self, serve: crate::tls::Serve, config: std::sync::Arc<rustls::ServerConfig>) -> Self {
 		self.tls = Some(qmux::tls::Server::new(config).with_session_config(self.session.clone()));
 		self.serve = Some(serve);
@@ -465,11 +455,11 @@ impl Listener {
 		let (stream, addr, permit) = self.accept_socket().await;
 		tracing::debug!(%addr, "accepted TCP connection");
 		let mut config = self.session.clone();
-		config.version = WIRE_VERSION;
+		config.version = PLAINTEXT_WIRE_VERSION;
 		config.protocol = qmux::Protocol::Negotiate(self.protocols.clone());
 		// The ALPN names the wire format too, so only the prefixed pairs are accepted.
 		let tls = self.tls.clone().map(|tls| {
-			tls.with_protocols(self.protocols.iter().map(|alpn| (alpn.as_str(), &[WIRE_VERSION][..])))
+			tls.with_protocols(self.protocols.iter().map(|alpn| (alpn.as_str(), TLS_WIRE_VERSIONS)))
 				.require_protocol()
 		});
 		async move {
@@ -704,7 +694,16 @@ mod tests {
 
 	async fn tls_round_trip(listen: crate::listen::Config) {
 		kio::clock::host_time(); // real sockets
-		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+		let server = listen.init(Default::default()).unwrap();
+		// The shared HTTPS listener must route both versions in the same order.
+		let acceptor = server.tls_acceptor().unwrap();
+		let expected: Vec<_> = moq_net::ALPNS
+			.iter()
+			.flat_map(|alpn| [format!("qmux-02.{alpn}"), format!("qmux-01.{alpn}")])
+			.map(String::into_bytes)
+			.collect();
+		assert_eq!(acceptor.config().alpn_protocols, expected);
+		let mut server = server.listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
 		// Dial the listener's own address: `localhost` also tries `[::1]:port`, which another
 		// process may hold, and a refused dial waits for every address to fail.
@@ -742,7 +741,7 @@ mod tests {
 			.await
 			.expect("accept timed out")
 			.expect("accept task panicked");
-		let expected = format!("{}{}", WIRE_VERSION.prefix(), session.version().unwrap().alpn());
+		let expected = format!("qmux-02.{}", session.version().unwrap().alpn());
 		assert_eq!(alpn, Some(expected));
 	}
 
@@ -811,6 +810,7 @@ mod tests {
 		// Both handshakes are done, so each end knows its peer's grant, and an open
 		// with credit left completes without waiting.
 		for (end, session) in [("client", client), ("server", server)] {
+			assert_eq!(session.version(), qmux::Version::QMux01);
 			let mut held = Vec::new();
 			for opened in 0..1_000 {
 				let bi = session.open_bi(Default::default()).now_or_never();

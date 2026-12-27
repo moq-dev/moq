@@ -1,6 +1,71 @@
 use std::io::Cursor;
+use std::path::Path;
+use std::time::Duration;
 
 use super::*;
+
+/// The 2.4 s presenter stall in the file test overruns a whole two-second clip and the
+/// PCM reader's 200 ms history. Defer the tone until after that stall, and allow up to
+/// a clip of late audio to catch up within the mixer's stretch limit.
+pub(crate) const PLAYBACK_DELAY: Duration = Duration::from_secs(3);
+pub(crate) const PLAYBACK_STRETCH: Duration = moq_audio::bus::MAX_STRETCH;
+pub(crate) const LEAD_IN: u64 = PLAYBACK_DELAY.as_millis() as u64 * SAMPLE_RATE as u64 / 1000;
+
+/// The same 440 Hz tone goes through the process players and the paused-clock player.
+pub(crate) fn tone(frame: u64) -> f32 {
+	0.5 * (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / SAMPLE_RATE as f32).sin()
+}
+
+/// What reached the WAV, including any silence the file writer inserted.
+#[derive(Default, Debug)]
+pub(crate) struct Playback {
+	pub frames: u64,
+	pub first_signal: Option<u64>,
+	pub loudest: i16,
+}
+
+impl Playback {
+	pub fn read(path: &Path, layout: moq_audio::Layout, context: &str) -> Self {
+		let mut reader = std::fs::File::open(path)
+			.map_err(anyhow::Error::from)
+			.and_then(Reader::new)
+			.unwrap_or_else(|err| panic!("{context}: audio {path:?}: {err}"));
+		assert_eq!(reader.header().layout, layout, "{context}: wrong WAV layout");
+		assert_eq!(
+			reader.header().format,
+			moq_audio::Format::S16,
+			"{context}: wrong WAV format"
+		);
+		let mut playback = Self::default();
+		while let Some(block) = reader
+			.next(4800)
+			.unwrap_or_else(|err| panic!("{context}: audio {path:?}: {err}"))
+		{
+			for frame in block.chunks_exact(reader.header().frame_len()) {
+				for sample in frame.as_chunks::<2>().0 {
+					let level = i16::from_le_bytes(*sample).saturating_abs();
+					if level != 0 {
+						playback.first_signal.get_or_insert(playback.frames);
+					}
+					playback.loudest = playback.loudest.max(level);
+				}
+				playback.frames += 1;
+			}
+		}
+		playback
+	}
+
+	pub fn check(&self, sent: u64, context: &str) {
+		// A WAV starts at the player's clock. The delay alone exceeds the source length.
+		let samples = self.frames.saturating_sub(LEAD_IN);
+		assert!(
+			samples >= sent,
+			"{context}: {samples} frames after lead-in, short of the {sent} sent"
+		);
+		let loudest = self.loudest;
+		assert!(loudest > i16::MAX / 8, "{context}: the audio peaks at {loudest}");
+	}
+}
 
 /// What the writer writes, the reader reads back as 16-bit PCM, sizes filled in.
 #[test]

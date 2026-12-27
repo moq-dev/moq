@@ -11,9 +11,11 @@ import "./captions.ts";
 import "./poster.ts";
 import "./lifecycle.ts";
 import "@moq/publish/element";
+import "@moq/publish/ui";
 import "@moq/watch/element";
+import "@moq/watch/ui";
+import * as Video from "@moq/browser/video";
 import { Signal } from "@moq/signals";
-import * as Video from "@moq/video";
 
 /** What a canvas shows: which context painted it, and the colour at each probed point. */
 export type Snapshot = {

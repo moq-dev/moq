@@ -48,6 +48,9 @@
 			},
 			"snapshot": {
 				"transport": {
+					"transport": "quic",
+					"creditStalls": 2,
+					"creditStalled": 37,
 					"lostBytes": 0,
 					"lostPackets": 0,
 					"rate": 721958792,

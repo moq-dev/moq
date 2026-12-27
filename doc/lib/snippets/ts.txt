@@ -6,12 +6,6 @@ declare const track: import("@moq/net").Track.Consumer;
 import * as Catalog from "@moq/hang/catalog";
 declare const broadcast: import("@moq/net").Broadcast.Consumer;
 declare const frame: import("@moq/hang/container").Legacy.Frame;
-@@ doc/lib/js/json.md#1
-type Telemetry = { speed: number };
-declare const track: import("@moq/net").Track.Consumer;
-declare function schedule(value: Telemetry, at: import("@moq/net").Timed<Telemetry>["at"]): void;
-@@ doc/lib/js/net.md#1
-declare const token: string;
 @@ doc/lib/js/net.md#2
 import * as Moq from "@moq/net";
 declare const group: Moq.Group.Producer, consumer: Moq.Group.Consumer, file: File;
@@ -31,9 +25,12 @@ declare const broadcast: Publish.Broadcast, englishTrack: Publish.Audio.StreamTr
 @@ doc/lib/js/publish.md#6
 import * as Publish from "@moq/publish";
 declare const broadcast: Publish.Broadcast;
-@@ doc/lib/js/room.md#1
-declare const key: import("@moq/auth").Key;
 @@ doc/lib/js/room.md#2
+import { Local } from "@moq/room";
+import { Path } from "@moq/net";
+declare const connection: import("@moq/net").Connection;
+declare const shareButton: HTMLButtonElement;
+@@ doc/lib/js/room.md#3
 import type { Local } from "@moq/room";
 declare const local: Local;
 declare const form: HTMLFormElement;
@@ -46,6 +43,15 @@ declare const canvas: HTMLCanvasElement;
 @@ doc/lib/js/watch.md#5
 import * as Watch from "@moq/watch";
 declare const player: Watch.Player;
+@@ doc/migrate/livekit.md#1
+@@ doc/migrate/livekit.md#2
+@@ doc/migrate/livekit.md#3
+@@ doc/migrate/livekit.md#4
+@@ doc/migrate/hls.md#1
+@@ doc/migrate/hls.md#2
+@@ doc/migrate/websockets.md#1
+@@ doc/migrate/websockets.md#2
+@@ doc/migrate/ingest.md#1
 @@ js/auth/README.md#2
 declare const keyString: string;
 @@ js/auth/README.md#3
@@ -53,6 +59,8 @@ declare const key: import("@moq/auth").Key, token: string;
 @@ js/json/README.md#1
 declare const track: import("@moq/net").Track.Producer;
 @@ js/json/README.md#2
+declare const track: import("@moq/net").Track.Producer;
+@@ js/json/README.md#3
 declare const track: import("@moq/net").Track.Producer;
 @@ js/msf/README.md#1
 declare const track: import("@moq/net").Track.Ordered;
@@ -68,12 +76,12 @@ declare const transport: import("@moq/qmux").Session;
 declare const stream: import("@moq/qmux").BidirectionalStream;
 declare const reader: ReadableStreamDefaultReader<Uint8Array>;
 @@ js/room/README.md#1
-declare const key: import("@moq/auth").Key;
-@@ js/room/README.md#3
+declare const token: string;
+@@ js/room/README.md#2
 declare const connection: import("@moq/net").Connection, identity: import("@moq/net").Path.Valid;
-@@ js/room/README.md#4
+@@ js/room/README.md#3
 declare const broadcast: import("@moq/publish").Broadcast;
-@@ js/room/README.md#5
+@@ js/room/README.md#4
 declare const broadcast: import("@moq/net").Broadcast.Producer;
 @@ js/signals/README.md#4
 import { Computed, Signal } from "@moq/signals";
@@ -87,7 +95,7 @@ import { Effect, Signal } from "@moq/signals";
 import { Effect, Signal } from "@moq/signals";
 @@ js/signals/README.md#8
 import { Effect, Signal } from "@moq/signals";
-@@ js/video/README.md#1
+@@ js/browser/README.md#1
 declare const decoded: VideoFrame;
 @@ js/watch/README.md#2
 declare const canvas: HTMLCanvasElement;

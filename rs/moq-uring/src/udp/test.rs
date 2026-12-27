@@ -1,6 +1,50 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn throttles_truncated_receives_and_reports_suppressed_drops() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let warnings = RecvWarnings::default();
+	let receive = |flags| {
+		// SAFETY: all-zero is valid for these C headers. No pointer is dereferenced.
+		let mut one: OneshotRecv = unsafe { std::mem::zeroed() };
+		one.hdr.msg_flags = flags;
+		let cqe = Cqe {
+			user_data: 0,
+			result: 1,
+			flags: 0,
+		};
+		let (bid, packet) = on_recv_oneshot(&warnings, one, cqe).unwrap();
+		assert_eq!(bid, 0);
+		assert!(packet.is_none());
+	};
+	receive(libc::MSG_TRUNC);
+	for _ in 0..999 {
+		receive(libc::MSG_CTRUNC);
+	}
+	clock.advance(LOST_LOG_INTERVAL - Duration::from_nanos(1));
+	receive(0); // Missing source address shares the same budget.
+	clock.advance(Duration::from_nanos(1));
+	receive(libc::MSG_TRUNC);
+	clock.advance(LOST_LOG_INTERVAL);
+	receive(0);
+	logs_assert(|lines| {
+		let warnings: Vec<_> = lines
+			.iter()
+			.filter(|line| line.contains("dropping malformed UDP receive"))
+			.collect();
+		assert_eq!(warnings.len(), 3);
+		assert!(warnings[0].contains("truncated oneshot receive") && warnings[0].contains("dropped=1 suppressed=0"));
+		assert!(warnings[1].contains("dropped=1002 suppressed=1000"));
+		assert!(
+			warnings[2].contains("unparseable oneshot source address")
+				&& warnings[2].contains("dropped=1003 suppressed=0")
+		);
+		Ok(())
+	});
+}
+
 /// One `UDP_GRO` control message carrying `size`.
 fn gro(size: libc::c_int) -> Vec<u8> {
 	let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as _) } as usize;

@@ -171,23 +171,111 @@ fn a_fold_reopens_only_the_gaps_no_range_judged() {
 }
 
 #[test]
-fn a_fold_keeps_no_more_unjudged_runs_than_the_ranges_hold() {
+fn a_fold_never_reopens_a_group_handed_out() {
 	let mut delivered = Delivered::default();
 	// Ranges moving to a fresh group each time, each handed out and folded past by ranges
-	// then holding only the live edge, would leave a run no range held between each pair.
+	// then holding only the live edge.
 	for key in (10..100).step_by(10) {
 		delivered.insert(key);
 		delivered.fold_below(key + 5, Some(&Cover::new(std::iter::once(key + 5..=1000))));
 	}
-	assert_eq!(delivered.runs(), 2, "the floor and one run between");
-	// A range added over a group handed out before owes it again, and while it holds it,
-	// splits the runs around it; one no longer held, as 97 next, joins them.
-	delivered.reopen(&Cover::new([40..=40, 95..=1000]));
-	assert!(!delivered.contains(40));
-	delivered.insert(40);
-	delivered.insert(97);
-	delivered.fold_below(99, Some(&Cover::new([40..=40, 99..=1000])));
-	assert_eq!(delivered.runs(), 3, "the floor and a run each side of 40");
-	delivered.reopen(&Cover::new(std::iter::once(0..=98)));
-	assert_eq!(runs(&delivered), [(40, 40)]);
+	assert_eq!(delivered.runs(), 11, "the floor and a gap around each hand-out");
+	// A range added over all of them owes the gaps alone.
+	delivered.reopen(&Cover::new(std::iter::once(0..=1000)));
+	let handed: Vec<_> = (10..100).step_by(10).map(|key| (key, key)).collect();
+	assert_eq!(runs(&delivered), handed);
+	// Folded again while one range holds only a middle gap, only the others come back.
+	delivered.fold_below(95, Some(&Cover::new([41..=49, 95..=1000])));
+	delivered.reopen(&Cover::new(std::iter::once(0..=1000)));
+	assert!(delivered.covers(40..51), "judged by a budget, never owed again");
+	assert!((10..100).step_by(10).all(|key| delivered.contains(key)));
+	assert!(!delivered.contains(39) && !delivered.contains(51));
+}
+
+#[test]
+fn a_fold_joins_the_lowest_unjudged_runs_past_the_limit() {
+	for placed in [true, false] {
+		let mut delivered = Delivered::default();
+		let groups = 3 * MAX_RUNS as u64;
+		for key in (0..groups).map(|group| group * 2 + 1) {
+			delivered.insert(key);
+			let live = Cover::new(std::iter::once(key + 1..=u64::MAX - 1));
+			delivered.fold_below(key + 1, placed.then_some(&live));
+			assert!(delivered.unjudged.len() <= MAX_RUNS);
+		}
+		// The newest stay exact; nothing never handed out is missed among the oldest.
+		let edge = 2 * groups;
+		delivered.reopen(&Cover::new(std::iter::once(0..=u64::MAX - 1)));
+		assert!((edge - MAX_RUNS as u64 / 2..edge).all(|key| delivered.contains(key) == (key % 2 == 1)));
+		assert!((0..edge).step_by(2).all(|key| !delivered.contains(key)));
+	}
+}
+
+/// [`Delivered::read_at`] names only a group that was handed out and that nothing owes again,
+/// against an exact record of both, whatever else was counted as handed out around it.
+#[test]
+fn read_at_names_only_groups_handed_out() {
+	use rand::{RngExt, SeedableRng};
+	let mut named = 0;
+	for seed in 0..if cfg!(miri) { 4 } else { 500 } {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+		let mut delivered = Delivered::default();
+		let mut read = std::collections::BTreeSet::new();
+		for step in 0..40 {
+			let start = rng.random_range(0..40);
+			let run = start..start + rng.random_range(1..6);
+			match rng.random_range(0..12) {
+				0 => delivered.fold_below(start, None),
+				1 => delivered.fold_below(start, Some(&Cover::new(std::iter::once(start / 2..=start)))),
+				2 => delivered.compact_skip(run),
+				3 => delivered.insert_run(run),
+				4 => delivered.pass_below(start),
+				5 => delivered.settle_below(start),
+				6 => {
+					read.retain(|key| !run.contains(key));
+					delivered.remove(run);
+				}
+				7 => {
+					for held in delivered.reopen(&Cover::new(std::iter::once(start..=run.end))) {
+						read.retain(|key| !held.contains(key));
+					}
+				}
+				_ => {
+					if delivered.insert(start) {
+						read.insert(start);
+					}
+				}
+			}
+			for key in 0..50 {
+				let Some(at) = delivered.read_at(key) else { continue };
+				named += 1;
+				assert!(
+					at <= key && read.contains(&at),
+					"seed {seed}, step {step}: {at} for {key}"
+				);
+				assert!(delivered.judged(at..at + 1), "seed {seed}, step {step}: {at} is owed");
+			}
+		}
+	}
+	assert!(named > 1_000 || cfg!(miri), "named {named}");
+}
+
+/// With only gaps closed between groups read, the newest group is still known read, and one read
+/// before a closed gap is too.
+#[test]
+fn read_at_finds_the_group_before_a_closed_gap() {
+	let mut delivered = Delivered::default();
+	delivered.insert(6);
+	assert_eq!([5, 6, 7].map(|key| delivered.read_at(key)), [None, Some(6), Some(6)]);
+	delivered.compact_skip(7..10);
+	assert_eq!([7, 9].map(|key| delivered.read_at(key)), [Some(6); 2]);
+
+	// An ordered read passes the gap as it hands out the next group.
+	let mut delivered = Delivered::default();
+	for key in [6, 10] {
+		delivered.pass_below(key);
+		delivered.insert(key);
+	}
+	assert_eq!(delivered.read_at(10), Some(10));
+	assert_eq!(delivered.read_at(6), None, "one span covers both gaps");
 }

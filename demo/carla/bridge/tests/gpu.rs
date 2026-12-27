@@ -92,13 +92,17 @@ impl Worker {
 		Event::decode(kind, body).expect("decode an event")
 	}
 
-	/// Open the stream and check each rendition's parameter sets describe it.
-	fn open(&mut self, id: u32) {
+	fn request_open(&mut self, id: u32) {
 		self.send(Request::Open {
 			id,
 			name: STREAM.into(),
 			renditions: renditions(),
 		});
+	}
+
+	/// Open the stream and check each rendition's parameter sets describe it.
+	fn open(&mut self, id: u32) {
+		self.request_open(id);
 		self.decoders.clear();
 		for (index, rendition) in renditions().iter().enumerate() {
 			let event = self.next();
@@ -264,6 +268,31 @@ fn step(camera: &mut Camera, worker: &mut Worker, latency: &mut Latency, number:
 	keyframes
 }
 
+fn expect_failed_open(bridge: &Bridge) {
+	let mut worker = Worker::connect(bridge.path());
+	worker.request_open(9);
+	let Event::Error { id: 9, message } = worker.next() else {
+		panic!("expected the producer error before any config");
+	};
+	assert!(message.contains("the copy could not be submitted"), "{message}");
+}
+
+#[test]
+fn failed_open_needs_no_gpu() {
+	let dir = tempfile::tempdir().unwrap();
+	let bridge = Bridge::listen(dir.path().join("bridge.sock")).unwrap();
+	let device = carla_bridge::Device {
+		device_uuid: [0; 16],
+		driver_uuid: [0; 16],
+		render_node: None,
+	};
+	let source = bridge
+		.source(STREAM, device, SD, carla_bridge::Format::Bgra8, 1)
+		.unwrap();
+	source.fail("the copy could not be submitted");
+	expect_failed_open(&bridge);
+}
+
 #[test]
 #[ignore = "needs a Linux NVIDIA GPU; run by `just carla bridge-gpu`"]
 fn gpu_video_reaches_the_worker() {
@@ -406,15 +435,9 @@ fn gpu_video_reaches_the_worker() {
 	eprintln!("-- the failure outlives the session until a camera replaces it");
 	let checked = checked + worker.checked;
 	drop(worker);
-	let mut worker = Worker::connect(bridge.path());
-	worker.open(9);
-	let Event::Error { id: 9, message } = worker.next() else {
-		panic!("expected the next session to fail");
-	};
-	assert!(message.contains("the copy could not be submitted"), "{message}");
+	expect_failed_open(&bridge);
 	// The worker treats a stream error as fatal, and its replacement respawns
 	// the cameras.
-	drop(worker);
 	drop(sd);
 	// One slot, so every picture reuses it.
 	let mut sd = Camera::new(&gpu, &bridge, STREAM, SD, 1);

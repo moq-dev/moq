@@ -14,16 +14,58 @@ JSON over [`@moq/net`](/lib/js/net) tracks in three modes (see [hang data tracks
 - **Stream**: lossless ordered append log in one group (32 MiB retained tail).
 - **Window**: bounded sliding window of records that late joiners can enter mid-stream (raw tracks only).
 
-Enable `compression: "deflate"` on the underlying track for smaller payloads. Every write takes an explicit timestamp `(value, at)`, and consumers yield `{ value, at }`:
+Pass a `Track.Consumer` to `Snapshot.Consumer`, which subscribes internally. For `Stream.Consumer` and `Window.Consumer`, pass a `Track.Subscriber` from `track.subscribe()`. Closing the consumer ends its subscription.
+
+Producers take positional arguments `(value, at)`. Consumers yield `{ value, at }`. For a window, the value is a push, pop, or skip event. Enable `compression: "deflate"` on the underlying track for smaller payloads.
+
+## Read snapshots
 
 ```ts
-import { Snapshot } from "@moq/json";
+import { next, Snapshot } from "@moq/json";
+import { Origin, Path, Time } from "@moq/net";
 
-// Schedule each state at its capture time.
+type Telemetry = { speed: number };
+const origin = new Origin.Producer();
+const route = origin.route(Path.from("ride"), { hidden: true });
+const track = route.broadcast.createTrack("speed", {
+    timescale: Time.Timescale.MILLI,
+    compression: "deflate",
+});
+if (!track) throw new Error("track name taken");
+
+const producer = new Snapshot.Producer<Telemetry>({ track });
 const consumer = new Snapshot.Consumer<Telemetry>({ track });
+route.announce();
+producer.update({ speed: 12 }, next(track, Time.Timestamp.now()));
+producer.finish();
+
 for await (const { value, at } of consumer) {
-    schedule(value, at);
+    console.log(at, value.speed);
 }
+consumer.close();
+route.close();
+origin.close();
 ```
 
 Pass `delay` to `Snapshot.Consumer` if you align state updates with delayed media playout. A value that deltas grow past `maxSize` (default 32 MiB) costs its group, which is skipped; lower it when the publisher is untrusted. Rust twin: [`moq-json`](/lib/rs/moq-json).
+
+## Publish with the current time
+
+Use `next(track, Time.Timestamp.now())` for clock-stamped snapshot and window writes. It advances the timestamp when another write or refresh has already used the current tick. Pass explicit capture timestamps directly when you control their ordering.
+
+```ts
+import { Snapshot, Window, next } from "@moq/json";
+import { Time, Track } from "@moq/net";
+
+const track = new Track.Producer("current.json", { timescale: Time.Timescale.MILLI });
+const state = new Snapshot.Producer({ track });
+state.update({ speed: 42 }, next(track, Time.Timestamp.now()));
+
+const history = new Track.Producer("history.json", { timescale: Time.Timescale.MILLI });
+const window = new Window.Producer<number>({ track: history });
+window.push(42, next(history, Time.Timestamp.now()));
+
+// Finish each producer after the last write.
+state.finish();
+window.finish();
+```

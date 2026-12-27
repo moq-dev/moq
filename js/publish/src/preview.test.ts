@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Distributor } from "@moq/browser/video";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
-import { Distributor } from "@moq/video";
 import { Renderer } from "./preview.ts";
 import type * as Encoder from "./video/index.ts";
 

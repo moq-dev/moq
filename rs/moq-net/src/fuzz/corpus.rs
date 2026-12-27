@@ -88,7 +88,10 @@ fn wire(
 		version,
 		message,
 		hex: hex(data),
-		integers: if message == "Varint" { "bigint" } else { "u53" },
+		integers: match message {
+			"Varint" | "ClientSetup" | "ServerSetup" => "bigint",
+			_ => "u53",
+		},
 		comparison,
 		result,
 	}

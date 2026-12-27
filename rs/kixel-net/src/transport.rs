@@ -490,7 +490,19 @@ pub mod poll {
 		/// handle is dropped and its streams finish.
 		fn send_group(&self, priority: i64) -> Option<<Self::SendStream as SendStream>::Group>;
 
-		/// Send a datagram scheduled by `options`, best-effort.
+		/// Send a contiguous datagram. See [`Self::send_datagram_buf`] for scheduling and delivery.
+		#[deprecated(note = "use send_datagram_buf instead (send_datagram will be removed in 0.23)")]
+		fn send_datagram(
+			&self,
+			payload: Bytes,
+			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
+		) -> Result<(), Self::Error>;
+
+		/// Send the remaining bytes as one datagram scheduled by `options`, best-effort.
+		///
+		/// Consumes the buffer on success. On error the cursor may have advanced.
+		/// Chain a header onto a [`Bytes`] payload so transports can retain the payload
+		/// without copying it. The default coalesces chunks for older transports.
 		///
 		/// The datagram is ranked among its group's streams by its priority, like a stream's
 		/// own [priority](SendStream::set_priority), and goes ahead of a stream of equal
@@ -505,11 +517,14 @@ pub mod poll {
 		/// - Random packet loss.
 		/// - Payload is larger than `max_datagram_size()`
 		/// - Peer is not receiving datagrams.
-		fn send_datagram(
+		fn send_datagram_buf(
 			&self,
-			payload: Bytes,
+			payload: &mut dyn Buf,
 			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
-		) -> Result<(), Self::Error>;
+		) -> Result<(), Self::Error> {
+			#[expect(deprecated, reason = "fallback for older transports until 0.23")]
+			self.send_datagram(payload.copy_to_bytes(payload.remaining()), options)
+		}
 
 		/// Poll for a datagram from the network.
 		fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>>;
@@ -766,10 +781,17 @@ pub mod poll {
 
 		fn send_datagram(
 			&self,
-			payload: Bytes,
+			mut payload: Bytes,
 			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
 		) -> Result<(), Self::Error> {
-			(**self).send_datagram(payload, options)
+			self.send_datagram_buf(&mut payload, options)
+		}
+		fn send_datagram_buf(
+			&self,
+			payload: &mut dyn bytes::Buf,
+			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
+		) -> Result<(), Self::Error> {
+			(**self).send_datagram_buf(payload, options)
 		}
 
 		fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

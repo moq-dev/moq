@@ -121,6 +121,15 @@ struct Senders {
 
 /// Holds the export source and catalog, and spawns per-rendition pump tasks.
 pub struct EgressSource {
+	state: EgressState,
+	/// Why the catalog stopped. A failure, such as the source's route dying, ends the session.
+	catalog_end: crate::task::Task<Result<()>>,
+	/// The write-request receivers used by the session loop.
+	writes: Writes,
+}
+
+/// The export source state used by an egress session after its one-time setup is consumed.
+pub(crate) struct EgressState {
 	timelines: Timelines,
 	/// The catalog broadcast plus optional origin context, so a rendition referencing a
 	/// sibling broadcast (its catalog `broadcast` field) resolves against the origin.
@@ -128,12 +137,9 @@ pub struct EgressSource {
 	/// The latest catalog snapshot, followed for the session's life so each pump serves the
 	/// best reachable rendition. Its sender drops when the catalog ends.
 	catalog: watch::Receiver<Catalog>,
-	/// Why the catalog stopped, until the session takes it.
-	catalog_end: Option<crate::task::Task<Result<()>>>,
 	/// Cloned into each pump until [`Self::end`], so the channels close once the
 	/// catalog ended and every pump has written what it holds.
 	writes_tx: Option<Senders>,
-	writes: Option<Writes>,
 }
 
 impl EgressSource {
@@ -144,8 +150,8 @@ impl EgressSource {
 	/// resolved against the same origin.
 	///
 	/// The session loop drives the pumps via the returned channels; the
-	/// caller hands `EgressSource` to [`Session::egress`](crate::session::Session::egress)
-	/// which takes the receivers via [`Self::take_writes`].
+	/// caller hands `EgressSource` to [`Session::egress`](crate::session::Session::egress),
+	/// which consumes it with [`Self::into_parts`].
 	pub async fn new(source: moq_mux::Source) -> Result<Self> {
 		let mut consumer = source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?.value;
@@ -155,27 +161,35 @@ impl EgressSource {
 		let (audio, audio_rx) = mpsc::channel(64);
 		let (video, video_rx) = mpsc::channel(64);
 		Ok(Self {
-			timelines: watch::Sender::new(HashMap::new()),
-			source,
-			catalog,
-			catalog_end: Some(catalog_end),
-			writes_tx: Some(Senders { audio, video }),
-			writes: Some(Writes { audio_rx, video_rx }),
+			state: EgressState {
+				timelines: watch::Sender::new(HashMap::new()),
+				source,
+				catalog,
+				writes_tx: Some(Senders { audio, video }),
+			},
+			catalog_end,
+			writes: Writes { audio_rx, video_rx },
 		})
 	}
 
-	/// One-shot extractor for both write-request receivers. The session loop
-	/// awaits on this to forward frames into str0m.
-	pub fn take_writes(&mut self) -> Writes {
-		self.writes.take().expect("EgressSource writes already taken")
+	/// Consume the source into the state, write receivers, and catalog completion task used by a
+	/// session. A second transfer is impossible because this method consumes the source.
+	pub(crate) fn into_parts(self) -> (EgressState, Writes, crate::task::Task<Result<()>>) {
+		let Self {
+			state,
+			catalog_end,
+			writes,
+		} = self;
+		(state, writes, catalog_end)
 	}
 
-	/// One-shot extractor for why the catalog stopped. A failure, such as the source's route
-	/// dying, ends the session, since nothing more will flow.
-	pub(crate) fn take_catalog_end(&mut self) -> crate::task::Task<Result<()>> {
-		self.catalog_end.take().expect("EgressSource catalog_end already taken")
+	/// Codecs present in the initial catalog snapshot.
+	pub fn catalog_codecs(&self) -> Vec<Codec> {
+		self.state.catalog_codecs()
 	}
+}
 
+impl EgressState {
 	/// Open no more lines, as the catalog ended cleanly: both channels close once every
 	/// pump has served its rendition to the end.
 	pub(crate) fn end(&mut self) {

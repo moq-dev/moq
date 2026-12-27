@@ -26,7 +26,7 @@ pub(crate) const DEFAULT_RACE: std::time::Duration = std::time::Duration::from_m
 /// Lives here for the same reason as [`DEFAULT_RACE`].
 pub(crate) const DEFAULT_RESOLUTION_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Invalid input for a pinned connection target.
+/// Invalid input when parsing a connection target or pinning its addresses.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -39,9 +39,14 @@ pub enum Error {
 	/// The URL cannot identify the TLS peer or request authority.
 	#[error("pinned target URL has no host")]
 	MissingHost,
+	/// The URL could not be parsed. Only the reason is included, since the URL may contain credentials.
+	#[error("invalid URL: {0}")]
+	InvalidUrl(String),
 }
 
 /// A peer URL with optional fixed socket addresses for its transport dials.
+///
+/// Parsing a URL string is equivalent to passing the parsed URL to [`Addr::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addr {
 	url: Url,
@@ -57,8 +62,8 @@ impl Addr {
 	/// Dial only these addresses, retaining the URL for TLS and request authority.
 	///
 	/// Returns an error for an empty list, unsupported scheme, or missing host. Fixed addresses
-	/// survive reconnects; peer redirects are refused. Create a new connection to
-	/// refresh DNS and apply the caller's address policy again.
+	/// survive reconnects; peer redirects are refused. Use [`Connection::set_addrs`](crate::Connection::set_addrs)
+	/// to replace the fixed addresses on a live connection.
 	pub fn pinned(url: Url, addrs: impl IntoIterator<Item = net::SocketAddr>) -> Result<Self, Error> {
 		if !matches!(url.scheme(), "https" | "wss" | "moqt" | "moql") {
 			return Err(Error::UnsupportedScheme(url.scheme().to_owned()));
@@ -101,6 +106,16 @@ impl From<Url> for Addr {
 	}
 }
 
+impl std::str::FromStr for Addr {
+	type Err = Error;
+
+	fn from_str(value: &str) -> Result<Self, Self::Err> {
+		Url::parse(value)
+			.map(Self::new)
+			.map_err(|error| Error::InvalidUrl(error.to_string()))
+	}
+}
+
 impl moq_net::reconnect::Target for Addr {
 	fn url(&self) -> &Url {
 		&self.url
@@ -113,11 +128,13 @@ impl moq_net::reconnect::Target for Addr {
 
 /// One or more addresses for the same peer, tried in order until one connects.
 ///
-/// Most callers have a single URL and never name this type:
-/// [`crate::Client::connect`](crate::Client::connect) takes `impl Into<Addrs>` and the
-/// [`From<Url>`] impl covers it. Several addresses are for a peer that was
-/// discovered rather than configured, where the record lists every interface the
-/// peer answered on and nothing says which of them routes from here.
+/// [`crate::Client::connect`] accepts a [`Url`] directly. For a string, parse a single
+/// URL into [`Addrs`] and use [`Addrs::or`] to add any fallbacks.
+///
+/// ```
+/// let peer = "https://relay.example.com/anon".parse::<moq_tokio::Addrs>()?;
+/// # Ok::<(), moq_tokio::connect::Error>(())
+/// ```
 ///
 /// Non-empty by construction, so a connection always has somewhere to dial.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,7 +171,7 @@ impl Addrs {
 	}
 }
 
-/// The dial socket when `--connect-bind` is unset: an ephemeral dual-stack port.
+/// Preferred dial socket when `--connect-bind` is unset.
 fn default_bind() -> net::SocketAddr {
 	"[::]:0".parse().unwrap()
 }
@@ -291,6 +308,14 @@ impl From<Url> for Addrs {
 	}
 }
 
+impl std::str::FromStr for Addrs {
+	type Err = Error;
+
+	fn from_str(value: &str) -> Result<Self, Self::Err> {
+		value.parse::<Addr>().map(Self::new)
+	}
+}
+
 /// A dial URL reduced to the part that names the peer, for logs and errors.
 ///
 /// A dial URL's path and query are exactly where credentials live: `?jwt=` on a
@@ -368,7 +393,8 @@ mod test;
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port.
+	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port,
+	/// or IPv4 when IPv6 is unavailable. An explicit address must bind as given.
 	///
 	/// With port 0, each failed dial round gives the reconnecting connection a fresh port
 	/// for its next round. Established sessions keep their sockets; a nonzero port never
@@ -610,7 +636,7 @@ impl Config {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Resolved {
-	/// The local address a dial sends from.
+	/// The requested local address, before accounting for an IPv4-only host.
 	pub bind: net::SocketAddr,
 	/// The Happy Eyeballs stagger between address attempts.
 	pub race: std::time::Duration,

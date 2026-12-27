@@ -3,6 +3,15 @@
 	"type": "module",
 	"version": "0.22.0",
 	"description": "libav.js decoding Opus and AAC, for the @moq/watch and @moq/publish WebCodecs polyfill",
+	"keywords": [
+		"moq",
+		"libav",
+		"webcodecs",
+		"opus",
+		"aac"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/api/libav",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "LGPL-2.1-or-later",
 	"repository": {
 		"type": "git",

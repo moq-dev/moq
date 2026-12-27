@@ -2532,7 +2532,7 @@ impl Publisher {
 				if !data.is_empty() {
 					return Err(Error::WrongSize);
 				}
-				tracing::debug!(message = ?msg, "received subscribe");
+				tracing::debug!(msg = ?msg, "received subscribe");
 				let gate = this.origin.request_gate(&this.auth, &msg.track_namespace, None);
 				let id = msg.request_id;
 				let mut task = this.serve_subscribe_stream(stream, msg.into_owned(), gate);
@@ -2559,7 +2559,7 @@ impl Publisher {
 				if !data.is_empty() {
 					return Err(Error::WrongSize);
 				}
-				tracing::debug!(message = ?msg, "received fetch");
+				tracing::debug!(msg = ?msg, "received fetch");
 				let gate = this.fetch_gate(&msg);
 				// Owned, since the task outlives the body it was read from.
 				let msg = msg.into_owned();
@@ -2588,7 +2588,7 @@ impl Publisher {
 				if !data.is_empty() {
 					return Err(Error::WrongSize);
 				}
-				tracing::debug!(message = ?msg, "received subscribe_namespace");
+				tracing::debug!(msg = ?msg, "received subscribe_namespace");
 				let Ok(slot) = this.discoveries.acquire() else {
 					let error = ietf::RequestError {
 						error_code: request::EXCESSIVE_LOAD,
@@ -2641,7 +2641,7 @@ impl Publisher {
 				if !data.is_empty() {
 					return Err(Error::WrongSize);
 				}
-				tracing::debug!(message = ?msg, "received subscribe_tracks");
+				tracing::debug!(msg = ?msg, "received subscribe_tracks");
 				// We list no tracks by PUBLISH, so each listing is refused on its own and the
 				// session stays up. Decoded first, so a refusal still admits its Request ID.
 				let error =
@@ -2668,7 +2668,7 @@ impl Publisher {
 				if !data.is_empty() {
 					return Err(Error::WrongSize);
 				}
-				tracing::debug!(message = ?msg, "received track_status");
+				tracing::debug!(msg = ?msg, "received track_status");
 				let gate = this.origin.request_gate(&this.auth, &msg.track_namespace, None);
 				// Owned, since the task outlives the body it was read from.
 				let msg = msg.into_owned();
@@ -3627,7 +3627,7 @@ impl Publisher {
 						let msg: ietf::RequestOk = body
 							.message(self.version)
 							.map_err(|err| request.messages.failed(err.into()))?;
-						tracing::debug!(message = ?msg, "publish_namespace ok");
+						tracing::debug!(msg = ?msg, "publish_namespace ok");
 						request.accepted = true;
 						// Taken: the next refusal starts its wait over.
 						if let Some(watch) = ns.watched.get_mut(&suffix) {
@@ -3640,7 +3640,7 @@ impl Publisher {
 						let msg: ietf::RequestError = body
 							.message(self.version)
 							.map_err(|err| request.messages.failed(err.into()))?;
-						tracing::warn!(message = ?msg, "publish_namespace error");
+						tracing::warn!(msg = ?msg, "publish_namespace error");
 						// The peer closed its side; closing ours completes the withdrawal.
 						self.withdraw_namespace(&mut ns.target, &mut ns.requests, suffix.clone())?;
 						let now = self.runtime.now();

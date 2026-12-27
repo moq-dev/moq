@@ -1441,6 +1441,25 @@ test("a latest-only join mirrors only the latest group", () => {
 	producer.close();
 });
 
+test("a received open group inside deferred history has only one reader", async () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack();
+	putGroup(producer, 0n);
+	const middle = hooks.createEmpty(producer, 1n);
+	putGroup(producer, 2n);
+	const reader = producer.subscribe(readFrom(0n));
+	try {
+		expect(drainGroups(reader)).toEqual([0n, 1n, 2n]);
+		expect(middle.demand().wanted.peek()).toBe(true);
+		reader.close();
+		await clock.advanceTo(0);
+		expect(middle.demand().wanted.peek()).toBe(false);
+	} finally {
+		reader.close();
+		producer.close();
+	}
+});
+
 test("a latest-only reader that widens reads the history it joined with", () => {
 	const producer = history(4);
 	const reader = producer.subscribe(LATEST);
@@ -6262,7 +6281,7 @@ test("an open read asks for a sealed copy's final group before it ends", async (
 			return item?.kind === "group" ? item.group.start : item?.kind;
 		};
 		expect(await read()).toBe(0n);
-		if (ordered) hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
+		hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
 		if (ordered) expect(await read()).toBe("gap");
 		expect(await read()).toBe(2000n);
 		const next = read();
@@ -6290,7 +6309,7 @@ test("an open read asks for a sealed copy's final group after every group held",
 			const item = await items.nextItem();
 			return item?.kind === "group" ? item.group.start : item?.kind;
 		};
-		if (ordered) hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
+		hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
 		for (const item of ordered ? ([0n, "gap", 2000n] as const) : [0n, 2000n]) {
 			expect(hooks.requested(producer).asks()).toEqual([]);
 			expect(await read()).toBe(item);
@@ -6387,6 +6406,27 @@ test("a live join on a sealed copy fails with the refusal of its tail", async ()
 	await expect(next).rejects.toBeInstanceOf(NotFound);
 	const held = producer.subscribe({ ranges: [{ start: 2000n, end: 2000n }] });
 	expect((await held.recvGroup())?.start).toBe(2000n);
+	requests.close();
+});
+
+// The final group reported but never delivered: a live join waits on it, even when the answer only
+// repeats what the live subscription heard before the end. Mirrors the Rust
+// `a_sealed_copy_takes_an_answer_its_live_subscription_heard`, whose unlimited read fetches it here.
+test("a sealed copy takes an answer its live subscription heard", async () => {
+	const { producer, requests } = short();
+	hooks.reportedGroup(producer, 8000n);
+	hooks.timeStarts(producer, new Map([[8000n, 2000n]]));
+	seal(producer);
+	const reader = producer.subscribe({
+		ranges: [{ start: { live: { min: null, max: Duration.millis(1_000) } }, order: "ascending" }],
+	});
+	const next = reader.recvGroup();
+	expect(await settled(next)).toBe(false);
+	expect(hooks.requested(producer).asks()).toEqual([8000n]);
+	hooks.timeStarts(producer, new Map([[8000n, 2000n]]));
+	expect(await settled(next)).toBe(true);
+	expect((await next)?.start).toBe(0n);
+	expect(hooks.requested(producer).asks()).toEqual([]);
 	requests.close();
 });
 
@@ -8067,6 +8107,22 @@ test("an end expires a held group behind a reported largest", async () => {
 	}
 });
 
+test("an open copy's end bounds its reach in the same turn", () => {
+	manualTime(0);
+	const producer = receivedTrack({ timescale: Timescale.MILLI, maxAge: Duration.millis(1500) });
+	const reader = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(1500) } }));
+	try {
+		const open = hooks.createEmpty(producer, 0n);
+		open.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+		open.finishAt(1000n);
+		putGroup(producer, 4000n, 4000);
+		expect(drainGroups(reader)).toEqual([4000n]);
+	} finally {
+		reader.close();
+		producer.close();
+	}
+});
+
 // A reported largest judges nothing where keys say nothing of time or once skipped, and never proves a
 // group fresh. A range that ends before it is judged by it all the same. Mirrors the Rust
 // `a_reported_largest_judges_only_by_time_within_the_window`.
@@ -8184,6 +8240,77 @@ test("a fill below a held group is waited on behind a reported edge", async () =
 	requests.close();
 	producer.close();
 });
+
+test.each(["buffered reset", "empty between", "two resets", "discarded header"])(
+	"a recovered start bounds a lower group (%s)",
+	async (kind) => {
+		const clock = manualTime(0);
+		const producer = receivedTrack({ timescale: Timescale.MILLI });
+		hooks.proveTrack(producer);
+		const requests = producer.requests();
+		const reader = producer.subscribe({ ranges: [{ start: 4000n }] });
+		try {
+			hooks.startTrack(producer, { start: 4000n, requested: 4000n, resolved: true });
+			putGroup(producer, 4000n, 4000);
+			expect(drainGroups(reader)).toEqual([4000n]);
+			reader.update(withMax({ order: "ascending", delay: { max: Duration.millis(1500) } }));
+			expect(drainGroups(reader)).toEqual([]);
+			const fill = defined(await requests.requestedFill());
+			const upper = defined(fill.accept(1000n));
+			if (kind === "empty between") defined(fill.accept(500n)).finish();
+			const middle = kind === "two resets" ? defined(fill.accept(500n)) : undefined;
+			if (kind === "discarded header") {
+				fill.dropGroups(1001n, 4000n);
+				const duplicate = defined(reader.tryRecvGroup());
+				expect(duplicate.start).toBe(1000n);
+				duplicate.close();
+				await clock.advanceTo(0);
+			}
+			const lower = defined(fill.accept(0n));
+			lower.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+			lower.finish();
+			fill.close();
+			if (kind === "discarded header") {
+				// Nothing but the first frame can wake this arrival-order read. The
+				// reader has already released the mirror that received the header.
+				putGroup(producer, 4001n, 4001);
+				let received: bigint | undefined;
+				const waiting = reader.recvGroup().then((group) => {
+					received = group?.start;
+					group?.close();
+				});
+				await clock.advanceTo(0);
+				expect(received).toBeUndefined();
+				upper.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+				await clock.advanceTo(0);
+				expect(received).toBe(4001n);
+				await waiting;
+				return;
+			}
+			if (middle) hooks.abortGroup(middle, new Error("reset"));
+			hooks.abortGroup(upper, new Error("reset"));
+			expect(drainGroups(reader)).toEqual([]);
+			if (middle) {
+				const first = defined(await requests.requestedFill());
+				expect([first.start, first.end]).toEqual([500n, 501n]);
+				first.dropGroups(500n, 501n);
+				first.close();
+				expect(drainGroups(reader)).toEqual([]);
+			}
+			const proof = defined(await requests.requestedFill());
+			expect([proof.start, proof.end]).toEqual([1000n, 1001n]);
+			const recovered = defined(proof.accept(1000n));
+			recovered.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+			recovered.finish();
+			proof.close();
+			expect(drainGroups(reader)).toEqual([1000n]);
+		} finally {
+			reader.close();
+			requests.close();
+			producer.close();
+		}
+	},
+);
 
 // A fetched copy's start never displaces the live departure above it, so the group fetched again is still
 // bounded by it. Mirrors the Rust `a_fetched_start_yields_to_a_live_departure_and_a_skip`.
@@ -9696,4 +9823,100 @@ test.each([null, 50, 100])("a fold writes off only keys stale by their own succe
 						],
 		},
 	);
+});
+
+// A lite-07 copy nothing feeds, of a track whose publisher keeps groups for `maxAge`, holding groups 0
+// and 1000 whole. Mirrors the Rust `unfed_copy`.
+function unfedCopy(maxAge: Duration | null) {
+	const producer = receivedTrack({ timescale: Timescale.MILLI, maxAge });
+	hooks.proveTrack(producer);
+	hooks.startTrack(producer, { start: 0n, resolved: true, feed: [] });
+	for (const key of [0n, 1000n]) landWhole(producer, key);
+	return producer;
+}
+
+function landWhole(producer: TrackProducer, key: bigint, group = hooks.createEmpty(producer, key)) {
+	group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+	group.finishAt(key + 1n);
+}
+
+// A closed copy leaves a new read of a group past the publisher's max age to upstream, whether a
+// successor or its own arrival dates it, but still serves a read that reached it in time. Mirrors the
+// Rust `a_closed_copy_answers_only_within_the_max_age`.
+test("a closed copy answers only within the max age", async () => {
+	for (const [maxAge, atOnce] of [
+		[null, true],
+		[Duration.secs(1), true],
+		[Duration.ZERO, false],
+	] as const) {
+		const clock = manualTime(0);
+		const producer = unfedCopy(maxAge);
+		const reader = producer.subscribe({ ranges: [{ start: 1000n, end: 1000n }] });
+		hooks.skipTrackGroups(producer, 1n, 1000n);
+		producer.finish();
+		producer.close();
+		const answers = (label: string, expected: boolean) => {
+			for (const key of [0n, 1000n])
+				expect([maxAge, label, key, hooks.trackAnswers(producer, { kind: "fetch", key }, true)]).toEqual([
+					maxAge,
+					label,
+					key,
+					expected,
+				]);
+			const read = {
+				kind: "subscribe",
+				ranges: [{ start: 0n, end: 1000n }],
+				placed: new Map([[0, 0n]]),
+			} as const;
+			expect([maxAge, label, hooks.trackAnswers(producer, read, true)]).toEqual([maxAge, label, expected]);
+		};
+		answers("at once", atOnce);
+		await clock.advanceTo(999);
+		answers("just before", atOnce);
+		await clock.advanceTo(1000);
+		answers("after", maxAge === null);
+		// Nothing could ask for it again, so a read already here takes what the copy holds.
+		expect([maxAge, drainGroups(reader)]).toEqual([maxAge, [1000n]]);
+		reader.close();
+	}
+});
+
+// A group past the max age with nothing feeding the copy stays past it: neither a feed nor a successor
+// landing since makes it fresh, so a new read misses it, and the feed may send it again. Mirrors the
+// Rust `a_lapsed_group_stays_lapsed`.
+test("a lapsed group stays lapsed", async () => {
+	for (const restart of ["feed", "successor", "refetched", "resent"] as const) {
+		for (const lapsed of [false, true]) {
+			for (const open of [false, true]) {
+				const label = `${restart}, lapsed=${lapsed}, open=${open}`;
+				const clock = manualTime(0);
+				const producer = unfedCopy(Duration.secs(1));
+				const requests = producer.requests();
+				const wait = lapsed ? 1000 : 500;
+				await clock.advanceTo(wait);
+				const resend = (key: bigint) => hooks.receiveGroup(producer, { start: key, offset: 0 });
+				if (restart === "feed" || restart === "resent")
+					hooks.startTrack(producer, { start: 0n, resolved: true });
+				if (restart === "resent") {
+					if (lapsed) landWhole(producer, 1000n, resend(1000n));
+					else expect(() => resend(1000n)).toThrow("duplicate group");
+				} else if (restart !== "feed") landWhole(producer, restart === "successor" ? 2000n : 1000n);
+				const key = restart === "refetched" || restart === "resent" ? 0n : 1000n;
+				expect([label, hooks.producerHoldsGroup(producer, key, true)]).toEqual([label, !lapsed]);
+				await clock.advanceTo(wait + 1);
+				const reader = producer.subscribe({ ranges: [open ? { start: key } : { start: key, end: key }] });
+				try {
+					expect([label, drainGroups(reader).includes(key)]).toEqual([label, !lapsed]);
+					if (lapsed) {
+						landWhole(producer, key, resend(key));
+						expect([label, drainGroups(reader).includes(key)]).toEqual([label, true]);
+					}
+				} finally {
+					reader.close();
+					requests.close();
+					producer.close();
+				}
+			}
+		}
+	}
 });

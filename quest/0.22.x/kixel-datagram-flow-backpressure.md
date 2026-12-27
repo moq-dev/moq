@@ -34,7 +34,3 @@ Public API: additive defaulted `kixel_net::transport::poll::Session::poll_datagr
 ## Closes
 
 - [#14108](https://github.com/moq-dev/moq/issues/14108)
-
-## Related
-
-- [Add zero-copy vectored send_datagram_buf to kixel-net and moq-net transport](/quest/0.22.x/datagram-zero-copy-slices.md) - touches the same `kixel_net::transport::poll::Session` trait

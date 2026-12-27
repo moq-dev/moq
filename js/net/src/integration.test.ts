@@ -3516,3 +3516,65 @@ test("lite-07 a live reader sharing a cold copy with history gets only fresh gro
 		}
 	}
 });
+
+// A group a route closed without declaring its end reaches a viewer whole, once the route taking
+// over showed no more of it before the budget gave up. Its stream ends with a FIN, over both wires.
+test.each([Lite.ALPN_07, Ietf.ALPN.DRAFT_18])("%s a viewer keeps a group a handover never finished", async (alpn) => {
+	using clock = manual();
+	const path = Path.from("live");
+	const pair = createMockTransportPair(alpn);
+	const relay = new OriginProducer();
+	const front = new Front();
+	const claim = relay.claim(path);
+	const serving = (async () => {
+		for await (const request of claim.requested()) request.serve(front.consumer.clone());
+	})();
+	const routes = [0, 1].map(() => {
+		const source = new BroadcastProducer();
+		// Not every version carries a reader's budget, so the track's max age is the one judged.
+		const info = { timescale: Timescale.MILLI, maxAge: Duration.secs(1) };
+		const track = defined(source.createTrack("video", info));
+		const write = (ms: number) => {
+			const group = hooks.createEmpty(track, BigInt(ms));
+			group.writeFrame(textFrame(`${ms}`, Timestamp.fromMillis(ms)));
+			return group;
+		};
+		return { source, write };
+	});
+	const [first, second] = routes;
+	front.serve(first.source.consume());
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client }),
+		accept(pair.server, url, { publish: relay.consume() }),
+	]);
+	const remote = wireOf(client).consume(path);
+	const sub = remote.track("video").subscribe({ ranges: [{}] });
+	await clock.advance(Duration.millis(10));
+	const short = first.write(0);
+	const group = defined(await sub.recvGroup());
+	expect(frameText(await group.readFrame())).toBe("0");
+	const reading = group.readFrame();
+
+	// The next route holds the same frame, still open, when the first closes the group.
+	second.write(0);
+	short.finish();
+	front.serve(second.source.consume());
+	await clock.advance(Duration.millis(10));
+	// The newer groups stay on the wire, so only the relay's budget judges this one.
+	pair.server.holdUnis();
+	for (const ms of [1000, 3000]) second.write(ms).finish();
+	await clock.advance(Duration.millis(10));
+	expect(await reading).toBeUndefined();
+	expect(await group.closed).toBeNull();
+
+	pair.server.release();
+	sub.close();
+	remote.close();
+	client.abort();
+	server.abort();
+	claim.close();
+	await serving;
+	front.consumer.close();
+	for (const { source } of routes) source.close();
+	relay.close();
+});

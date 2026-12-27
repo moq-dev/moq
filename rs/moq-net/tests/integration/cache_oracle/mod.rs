@@ -63,43 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: &[Known] = &[
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14200",
-		cases: &[
-			("copy_past_its_max_age", &[Rule::Ended, Rule::Waiting]),
-			("fetch_past_max_age_of_a_finished_track", &[Rule::Waiting]),
-			("lapsed_copy_read_from_a_time", &[Rule::Expired]),
-			("lapsed_copy_served", &[Rule::Expired]),
-		],
-	},
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14201",
-		cases: &[
-			("answered_edge_given_up", &[Rule::Cached, Rule::Owed]),
-			("dropped_range_placed_past_its_end", &[Rule::Ended]),
-			("ended_group_no_longer_placed", &[Rule::Cached]),
-			("fresh_group_lost_to_a_live_join", &[Rule::Cached]),
-			("joined_answer_places_no_time", &[Rule::Cached, Rule::Owed]),
-			("oldest_start_from_upstream", &[Rule::Owed]),
-			("start_before_every_group", &[Rule::Ended]),
-			("time_answered_by_nothing", &[Rule::Ended]),
-			("time_in_retracted_group", &[Rule::Owed]),
-		],
-	},
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14203",
-		cases: &[
-			("widened_after_delivery", &[Rule::Repeated]),
-			("widened_beside_an_aborted_group", &[Rule::Relayed, Rule::Waiting]),
-		],
-	},
-	Known {
-		// The successor arrived on an earlier copy, then again as the live reader joined.
-		issue: "https://github.com/moq-dev/moq/issues/14261",
-		cases: &[("live_join_on_a_cold_copy", &[Rule::Expired])],
-	},
-];
+const KNOWN: &[Known] = &[];
 
 /// How rarely a sweep's scripts may break `rule` for [`KNOWN`]: one in this many, over twice as many
 /// as did in any of a dozen sweeps of 3,000.
@@ -155,6 +119,18 @@ fn attempt(
 		let known = known.filter(|_| !how.contains(DIVERGED));
 		known.map(|(_, rule)| BTreeSet::from([*rule])).ok_or(how)
 	})
+}
+
+/// Compare a fixed replay's observed rules with the rules recorded for its open issue.
+fn fixed_expectation(
+	name: &str,
+	issue: &str,
+	excused: &BTreeSet<Rule>,
+	observed: &BTreeSet<Rule>,
+	check_fixed: bool,
+) -> Option<String> {
+	let fixed: Vec<_> = excused.difference(observed).copied().collect();
+	(check_fixed && !fixed.is_empty()).then(|| format!("{name} no longer breaks {fixed:?}: is {issue} fixed?"))
 }
 
 /// Run `cases` of `strategy` through `replay`, shrinking the first that fails. Past [`SWEEP`] of
@@ -239,7 +215,8 @@ fn found_bugs_stay_fixed() {
 	let cases = std::fs::read_dir(PathBuf::from(root).join(CASES)).expect("the shared cases");
 	let mut cases: Vec<PathBuf> = cases.map(|case| case.unwrap().path()).collect();
 	cases.sort();
-	let scheduled = ["KIO_SIM_SCHEDULE", "KIO_SIM_PROBE"].map(std::env::var_os);
+	let seed = env("KIO_SIM_SEED", SEED);
+	let scheduled = ["KIO_SIM_SEED", "KIO_SIM_SCHEDULE", "KIO_SIM_PROBE"].map(std::env::var_os);
 	let default = scheduled.iter().all(Option::is_none);
 	let mut coverage = Assertions::new(RECOVERY);
 	let mut wrong = Vec::new();
@@ -248,12 +225,10 @@ fn found_bugs_stay_fixed() {
 		let case = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap_or_else(|err| panic!("{name}: {err}"));
 		let (issue, rules) = known.remove(name).unwrap_or_default();
 		let excused: BTreeSet<Rule> = rules.iter().copied().collect();
-		match coverage.observe(|| attempt(&replay, SEED, case, &excused)) {
+		match coverage.observe(|| attempt(&replay, seed, case, &excused)) {
 			Ok(broke) => {
-				let fixed = excused.difference(&broke).filter(|rule| **rule != Rule::Woken);
-				let fixed: Vec<_> = fixed.filter(|_| default).collect();
-				if !fixed.is_empty() {
-					wrong.push(format!("{name} no longer breaks {fixed:?}: is {issue} fixed?"));
+				if let Some(fixed) = fixed_expectation(name, issue, &excused, &broke, default) {
+					wrong.push(fixed);
 				}
 			}
 			// Its panic is already printed, with the command that replays it.
@@ -267,6 +242,23 @@ fn found_bugs_stay_fixed() {
 	);
 	assert!(wrong.is_empty(), "{wrong:#?}");
 	coverage.verify();
+}
+
+#[test]
+fn probe_only_fixed_case_keeps_woken_expectation() {
+	let expected = BTreeSet::from([Rule::Woken]);
+	let observed = BTreeSet::new();
+	let result = fixed_expectation(
+		"probe",
+		"https://github.com/moq-dev/moq/issues/0",
+		&expected,
+		&observed,
+		true,
+	);
+	assert!(
+		result.is_some(),
+		"an empty probe observation must expose a missing Woken breach"
+	);
 }
 
 /// An evicted group already passed as stale must not reopen an unbounded refill loop.

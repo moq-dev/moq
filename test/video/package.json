@@ -11,12 +11,12 @@
 		"vod": "bun ./vod.browser.ts"
 	},
 	"dependencies": {
+		"@moq/browser": "workspace:*",
 		"@moq/clock": "workspace:*",
 		"@moq/hang": "workspace:*",
 		"@moq/net": "workspace:*",
 		"@moq/publish": "workspace:*",
 		"@moq/signals": "workspace:*",
-		"@moq/video": "workspace:*",
 		"@moq/watch": "workspace:*"
 	},
 	"devDependencies": {

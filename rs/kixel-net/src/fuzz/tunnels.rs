@@ -627,6 +627,8 @@ impl Network {
 pub fn kixel_tunnels(data: &[u8]) {
 	let mut input = Input(data);
 	let mut network = Network::new();
+	// A dial reads the ambient clock.
+	let _entered = network.world.clock.enter();
 	while !input.done() {
 		network.step(&mut input);
 	}

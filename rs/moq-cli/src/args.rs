@@ -37,7 +37,7 @@ use std::time::Duration;
 use moq_mux::container::ts::{TrackFilter, TrackKind};
 
 use crate::publish::PublishFormat;
-use crate::subscribe::{CatalogFormatArg, SubscribeFormat};
+use crate::subscribe::{AnnexBCodec, CatalogFormatArg, ExportMode, RtpArgs, SelectArgs, SubscribeArgs, TsMode};
 
 // The globals plus the first stage; later stages are parsed as a [`Stage`]. Keep
 // the doc comment to one line: Usage renders the rest as `--help` body text, where
@@ -394,7 +394,7 @@ impl Invocation {
 				);
 			}
 			if export.echo.is_some() {
-				if export.sink.container().is_none()
+				if !matches!(export.sink, ExportSink::Ts(_))
 					&& let Some(sink) = export.sink.ignores_shared_selection()
 				{
 					anyhow::bail!("--echo reports what a container export reads, and `export {sink}` is not one");
@@ -411,7 +411,7 @@ impl Invocation {
 					"--echo follows the hang catalog's `echo` section, which the MSF catalog does not carry"
 				);
 			}
-			if let Some(output) = export.sink.container().and_then(|container| container.output) {
+			if let ExportSink::Mp4(Recorded { output, .. }) = &export.sink {
 				// Refused before anything dials, rather than once the broadcast arrives.
 				anyhow::ensure!(
 					!output.exists(),
@@ -432,9 +432,7 @@ impl Invocation {
 					"--rtp needs a --delay: without one no clock paces the datagrams"
 				);
 			}
-			if let Some(stdout) = export.sink.container()
-				&& matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265)
-			{
+			if matches!(export.sink, ExportSink::H264(_) | ExportSink::H265(_)) {
 				anyhow::ensure!(
 					export.select.video != Some(crate::subscribe::Mode::Off),
 					"--video off leaves nothing for a video elementary stream; pick a container format"
@@ -579,7 +577,9 @@ pub struct MoqSide {
 	#[usage(flatten, help_heading = "Tuning")]
 	pub quic: moq_tokio::quic::Config,
 
-	/// Drain accepted sessions for up to this long after SIGINT or SIGTERM; defaults to 10s.
+	/// Drain accepted sessions for up to this long after SIGINT or SIGTERM on Unix, or Ctrl-C,
+	/// Ctrl-Break, console close, or system shutdown on Windows; defaults to 10s. Windows may
+	/// terminate after about 5s for console close or system shutdown.
 	#[usage(long, env = "MOQ_DRAIN_TIMEOUT", help_heading = "Tuning", hide_short_help)]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
 }
@@ -1198,7 +1198,7 @@ pub struct Export {
 
 	/// Rendition selection (`--video-name`, `--audio off`, ...), refused by sinks that don't apply it.
 	#[usage(flatten)]
-	pub select: crate::subscribe::SelectArgs,
+	pub select: SelectArgs,
 
 	/// Publish feedback where the broadcast's catalog solicits it: a `<NAME>.echo` broadcast
 	/// under the catalog's `echo` path, reporting what each rendition this export reads has
@@ -1307,125 +1307,62 @@ impl ExportSink {
 	/// Whether this sink writes to stdout (the container formats but `mp4` and `ts --rtp`, and the
 	/// report sinks).
 	pub fn is_stdout(&self) -> bool {
-		self.container()
-			.is_some_and(|container| container.output.is_none() && container.rtp.is_none())
-			|| self.report().is_some()
+		match self {
+			Self::Fmp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => true,
+			Self::Ts(args) => args.rtp.is_none(),
+			_ => self.report().is_some(),
+		}
 	}
 
-	/// The container format and its options, when this sink is one. The fragment cap is
-	/// fmp4/mp4/mkv-only and the mux rate is TS-only.
-	pub fn container(&self) -> Option<ContainerSink> {
-		let container = |format, container: &Container| ContainerSink {
-			format,
-			max_delay: container.max_delay.map(Into::into),
-			delay: None,
-			follow: Duration::ZERO,
-			stitch: false,
-			fragment_duration: None,
-			mux_rate: None,
-			tracks: Vec::new(),
-			passthrough: false,
-			output: None,
-			rtp: None,
-		};
-		let buffered = |format, args: &Buffered| ContainerSink {
-			format,
-			max_delay: None,
-			delay: args.delay.map(Into::into),
-			follow: Duration::ZERO,
-			stitch: false,
-			fragment_duration: None,
-			mux_rate: None,
-			tracks: Vec::new(),
-			passthrough: false,
-			output: None,
-			rtp: None,
-		};
-		Some(match self {
-			Self::Fmp4(args) => ContainerSink {
+	/// Resolve a container export, leaving gateways and reports to their own handlers.
+	pub fn subscribe(&self, catalog: Option<CatalogFormatArg>, select: SelectArgs) -> Option<SubscribeArgs> {
+		let mode = match self {
+			Self::Fmp4(args) => ExportMode::Fmp4 {
+				max_delay: args.container.max_delay.map(Into::into),
 				fragment_duration: args.fragment_duration.map(Into::into),
-				..container(SubscribeFormat::Fmp4, &args.container)
 			},
-			Self::Mp4(args) => ContainerSink {
+			Self::Mp4(args) => ExportMode::Mp4 {
+				output: args.output.clone(),
+				max_delay: args.fragmented.container.max_delay.map(Into::into),
 				fragment_duration: args.fragmented.fragment_duration.map(Into::into),
-				output: Some(args.output.clone()),
-				..container(SubscribeFormat::Mp4, &args.fragmented.container)
 			},
-			Self::Mkv(args) => ContainerSink {
+			Self::Mkv(args) => ExportMode::Mkv {
+				delay: args.container.delay.map(Into::into),
 				fragment_duration: args.fragment_duration.map(Into::into),
-				..buffered(SubscribeFormat::Mkv, &args.container)
 			},
-			Self::Ts(args) => ContainerSink {
-				format: SubscribeFormat::Ts,
-				max_delay: None,
+			Self::Ts(args) => ExportMode::Ts {
 				delay: args.delay.map(Into::into),
 				follow: args.follow.into(),
 				stitch: args.stitch,
-				fragment_duration: None,
-				mux_rate: args.mux_rate,
-				tracks: args.tracks.iter().map(|filter| filter.0.clone()).collect(),
-				passthrough: args.passthrough,
-				output: None,
-				rtp: args.rtp.clone().map(|destination| crate::subscribe::RtpArgs {
-					destination,
-					rate: args.rtp_rate.unwrap_or_default(),
-					ssrc: args.ssrc,
-				}),
+				mode: if args.passthrough {
+					TsMode::Passthrough {
+						rtp: args.rtp.clone().map(|destination| RtpArgs {
+							destination,
+							rate: args.rtp_rate.expect("validated --rtp-rate"),
+							ssrc: args.ssrc,
+						}),
+					}
+				} else {
+					TsMode::Semantic {
+						mux_rate: args.mux_rate,
+						tracks: args.tracks.iter().map(|filter| filter.0.clone()).collect(),
+					}
+				},
 			},
-			Self::Flv(args) => buffered(SubscribeFormat::Flv, args),
-			Self::H264(args) => container(SubscribeFormat::H264, args),
-			Self::H265(args) => container(SubscribeFormat::H265, args),
+			Self::Flv(args) => ExportMode::Flv {
+				delay: args.delay.map(Into::into),
+			},
+			Self::H264(args) => ExportMode::AnnexB {
+				codec: AnnexBCodec::H264,
+				max_delay: args.max_delay.map(Into::into),
+			},
+			Self::H265(args) => ExportMode::AnnexB {
+				codec: AnnexBCodec::H265,
+				max_delay: args.max_delay.map(Into::into),
+			},
 			_ => return None,
-		})
-	}
-}
-
-/// A container sink's format and the options that apply to it.
-pub struct ContainerSink {
-	pub format: SubscribeFormat,
-	/// The staleness budget (`--max-delay`) of a format without a release delay, or `None` to read
-	/// from the start.
-	pub max_delay: Option<Duration>,
-	/// How far behind the source `ts`, `flv` and `mkv` run (`--delay`). `None` sizes it from the
-	/// source for `ts`, and reads `flv` and `mkv` from the start unpaced.
-	pub delay: Option<Duration>,
-	/// How long to wait for the broadcast to come back (`ts` only).
-	pub follow: Duration,
-	/// Follow a replacement as a program switch (`ts` only).
-	pub stitch: bool,
-	pub fragment_duration: Option<Duration>,
-	pub mux_rate: Option<u64>,
-	pub tracks: Vec<TrackFilter>,
-	/// Write the passthrough track back out (`ts` only).
-	pub passthrough: bool,
-	/// The file a recording writes (`mp4` only); the rest write to stdout.
-	pub output: Option<PathBuf>,
-	/// Send the passthrough multiplex as RTP instead of stdout (`ts` only).
-	pub rtp: Option<crate::subscribe::RtpArgs>,
-}
-
-impl ContainerSink {
-	/// The export settings of this sink, reading `catalog` narrowed by `select`.
-	pub fn subscribe(
-		self,
-		catalog: Option<CatalogFormatArg>,
-		select: crate::subscribe::SelectArgs,
-	) -> crate::subscribe::SubscribeArgs {
-		crate::subscribe::SubscribeArgs {
-			format: self.format,
-			max_delay: self.max_delay,
-			delay: self.delay,
-			follow: self.follow,
-			stitch: self.stitch,
-			fragment_duration: self.fragment_duration,
-			mux_rate: self.mux_rate,
-			tracks: self.tracks,
-			passthrough: self.passthrough,
-			rtp: self.rtp,
-			output: self.output,
-			catalog,
-			select,
-		}
+		};
+		Some(SubscribeArgs { mode, catalog, select })
 	}
 }
 
@@ -1513,10 +1450,10 @@ pub struct BufferedFragmented {
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Transport {
-	/// How far behind the source the output runs (e.g. `2s`), like an SRT receiver's latency,
-	/// including how far ahead of its decode time each frame is sent. A frame a stall made later
-	/// than this is dropped (a source that pauses past it re-anchors the output instead), and a
-	/// stalled group is skipped once it falls this far behind the newest content.
+	/// How far behind the source the output runs (e.g. `2s`), including send-ahead.
+	/// Live broadcasts join at the live edge and skip groups that stall past this delay.
+	/// Finished recordings play from the first frame at real-time pace and wait through stalls.
+	/// `--delay 0s` emits immediately, still from the start for a recording.
 	/// Omit it to wait as long as the source needs: 1s past the largest `delay` and `jitter` its
 	/// catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
 	/// `--passthrough` waits 1s.
@@ -1626,7 +1563,7 @@ pub struct Recorded {
 	pub fragmented: Fragmented,
 
 	/// The file to record to, which must not exist yet. It plays as fragmented MP4 while
-	/// recording; the broadcast's end or the first SIGINT/SIGTERM finishes it as a regular
+	/// recording; the broadcast's end or the first platform shutdown signal finishes it as a regular
 	/// MP4, and a second signal exits at once, leaving it fragmented for `moq repair mp4`.
 	#[usage(long, value_name = "FILE", value_hint = usage_rs::ValueHint::FilePath)]
 	pub output: PathBuf,

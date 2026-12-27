@@ -50,15 +50,23 @@ fn a_viewer_keeps_its_session_across_a_rebind() {
 
 		let accept = async {
 			let request = listener.accept().await.unwrap();
-			request.with_publisher(&broadcast.origin).ok().await.unwrap()
+			let remote = request.remote_addr_handle().unwrap();
+			let accepted = request.link().remote.unwrap();
+			assert_eq!(remote.get(), accepted);
+			(
+				request.with_publisher(&broadcast.origin).ok().await.unwrap(),
+				remote,
+				accepted,
+			)
 		};
-		let (connection, session) = tokio::join!(connect(&client, addr), accept);
+		let (connection, (session, remote, accepted)) = tokio::join!(connect(&client, addr), accept);
 		let connection = connection.unwrap();
 		let mut track = viewer.subscribe("test").await;
 		broadcast.write(b"before");
 		assert_eq!(read_frame(&mut track).await, "before");
 		let before = observed(&connection).await.observed_address.unwrap();
 		assert_eq!(before.ip(), CLIENT);
+		assert_eq!(accepted, before);
 
 		// Let every acknowledgment out first, so none is left to carry the move.
 		kio::clock::sleep(Duration::from_millis(500)).await;
@@ -73,10 +81,13 @@ fn a_viewer_keeps_its_session_across_a_rebind() {
 			start.elapsed()
 		);
 
-		assert_eq!(moved(&connection, before).await.ip(), MOVED);
+		let after = moved(&connection, before).await;
+		assert_eq!(after.ip(), MOVED);
+		assert_eq!(remote.get(), after);
 		assert_eq!(connection.connects(), 1, "the client redialed");
 		drop((session, connection));
 		client.close().await;
+		assert_eq!(remote.get(), after);
 	});
 }
 

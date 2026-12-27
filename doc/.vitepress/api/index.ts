@@ -21,13 +21,17 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	Application,
+	type DeclarationReflection,
 	type JSONOutput,
 	normalizePath,
+	type ParameterReflection,
 	type ProjectReflection,
 	type Reflection,
 	type ReflectionGroup,
 	ReflectionKind,
 	ReflectionType,
+	type SignatureReflection,
+	type SomeType,
 	type TypeDocOptions,
 	TypeScript as ts,
 	ValidatingFileRegistry,
@@ -165,6 +169,140 @@ export async function generate(
 	if (missing.length) throw new Error(`TypeDoc: ${missing.length} undocumented:\n${missing.join("\n")}`);
 	await app.generateOutputs(project);
 	check();
+	// Cached with the rendered API. VitePress excludes this Markdown summary from HTML routes.
+	writeFileSync(join(out, "summary.md"), signatures(project));
+}
+
+/** A compact outline of the merged public model. Keep namespace paths, e.g. Track.Consumer vs Group.Consumer. */
+function signatures(project: ProjectReflection): string {
+	const lines = [
+		"# TypeScript public signatures",
+		"",
+		"> Compact public classes, constructor options, and primary methods. Check exact types and overloads against the installed version.",
+		"> Prefer dedicated entry points where available. Shared signatures point to where the declaration is documented.",
+	];
+	function describe(item: DeclarationReflection, name: string) {
+		if (item.flags.isPrivate || item.flags.isProtected || item.inheritedFrom) return;
+		if (item.kindOf(ReflectionKind.Namespace)) {
+			// A deprecated namespace can own the declarations for its replacement entry point.
+			const deprecated = item.comment?.getTag("@deprecated");
+			if (deprecated) {
+				const guidance = compact(deprecated.content.map((part) => part.text).join(""));
+				lines.push(`// ${name} is deprecated. ${guidance}`.trimEnd());
+			}
+			if (item.name === "Signals" && item.children?.some((child) => child.name === "Signal")) {
+				lines.push(`${name} // same exports as @moq/signals`);
+				return;
+			}
+			for (const child of item.children ?? []) describe(child, `${name}.${child.name}`);
+		} else if (item.kindOf(ReflectionKind.Class)) {
+			lines.push(`class ${name}${generics(item)}${brief(item)}`);
+			for (const member of (item.children ?? []).filter(callable))
+				describe(member, `  ${member.flags.isStatic ? "static " : ""}${member.name}`);
+		} else if (
+			item.kindOf(ReflectionKind.Interface | ReflectionKind.TypeAlias) &&
+			/(?:Props|Config|Options|Input|Init|Subscription|Info)$/.test(item.name)
+		) {
+			const fields = item.getChildrenByKind(ReflectionKind.Property).map(parameter);
+			const shape = item.type ? typeName(item.type) : `{ ${fields.join("; ")} }`;
+			lines.push(`type ${name}${generics(item)} = ${shape}${brief(item)}`);
+		} else if (item.isReference()) {
+			const target = item.getTargetReflectionDeep();
+			if (
+				target.kindOf(ReflectionKind.Class | ReflectionKind.SomeModule | ReflectionKind.Function) ||
+				item.name.endsWith("Props")
+			) {
+				lines.push(`${name} // same signature as ${qualified(target, true)}`);
+			}
+		} else {
+			// A public const can wrap an object of callable methods, such as the auth
+			// Key and Claims helpers. Preserve those names in the summary.
+			if (item.type instanceof ReflectionType) {
+				for (const child of item.type.declaration.children ?? []) {
+					if (child.signatures?.length || child.type instanceof ReflectionType)
+						describe(child, `${name}.${child.name}`);
+				}
+			}
+			// Static helpers like Connection.connect are callable properties.
+			const calls =
+				item.signatures ?? (item.type instanceof ReflectionType ? item.type.declaration.signatures : undefined);
+			for (const call of calls ?? []) {
+				const params = (call.parameters ?? []).map(parameter).join(", ");
+				const isConstructor = item.kindOf(ReflectionKind.Constructor);
+				const result = isConstructor ? "" : `: ${typeName(call.type)}`;
+				lines.push(
+					`${name}${isConstructor ? "" : generics(call)}(${params})${result}${brief(item.comment ? item : call)}`,
+				);
+			}
+			if (!calls && item.name === "default" && item.type) lines.push(`default: ${item.type}${brief(item)}`);
+		}
+	}
+
+	for (const pkg of project.children ?? []) {
+		const modules = pkg.getChildrenByKind(ReflectionKind.Module);
+		for (const entry of modules.length ? modules : [pkg]) {
+			lines.push("", `## ${entry.name}`, "", "```ts");
+			for (const child of entry.children ?? []) describe(child, child.name);
+			lines.push("```");
+		}
+	}
+	return `${lines.join("\n")}\n`;
+}
+
+function callable(item: DeclarationReflection): boolean {
+	return (
+		!item.flags.isPrivate &&
+		!item.flags.isProtected &&
+		!item.inheritedFrom &&
+		(!!item.signatures?.length || item.type instanceof ReflectionType)
+	);
+}
+
+function brief(item: Reflection): string {
+	const text = item.comment
+		?.getShortSummary(true)
+		.map((part) => part.text)
+		.join("")
+		.replace(/\s+/g, " ")
+		.trim();
+	return text ? ` // ${compact(text.split(/(?<=[.!?]) /, 1)[0], 140)}` : "";
+}
+
+function qualified(item: Reflection, includeModule = false): string {
+	if (item.kindOf(ReflectionKind.Module)) return includeModule ? item.name : "";
+	const prefix = item.parent && !item.parent.isProject() ? qualified(item.parent, includeModule) : "";
+	return prefix ? `${prefix}.${item.name}` : item.name;
+}
+
+function typeName(type?: SomeType): string {
+	if (type?.type === "union") return compact(type.types.map(typeName).join(" | "));
+	if (type?.type === "intersection") return compact(type.types.map(typeName).join(" & "));
+	if (
+		type?.type === "reflection" &&
+		type.declaration.children?.every((field) => field.kindOf(ReflectionKind.Property))
+	) {
+		return compact(`{ ${type.declaration.children.map(parameter).join("; ")} }`);
+	}
+	if (type?.type !== "reference") return compact(type?.toString() ?? "unknown");
+	const name = type.reflection && !type.refersToTypeParameter ? qualified(type.reflection) : type.name;
+	return compact(type.typeArguments?.length ? `${name}<${type.typeArguments.map(typeName).join(", ")}>` : name);
+}
+
+function compact(value: string, limit = 180): string {
+	const text = value.replace(/\s+/g, " ").trim();
+	return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function parameter(item: DeclarationReflection | ParameterReflection): string {
+	const optional = item.flags.isOptional || (item.isParameter() && item.defaultValue !== undefined);
+	return `${item.flags.isRest ? "..." : ""}${item.name}${optional ? "?" : ""}: ${typeName(item.type)}`;
+}
+
+function generics(item: DeclarationReflection | SignatureReflection): string {
+	const params = item.typeParameters?.map(({ name, type, default: value }) =>
+		compact(`${name}${type ? ` extends ${type}` : ""}${value ? ` = ${value}` : ""}`, 100),
+	);
+	return params?.length ? `<${params.join(", ")}>` : "";
 }
 
 /** Each public declaration in a package's own source without a comment, as `path:line:character name`. */

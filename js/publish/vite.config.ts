@@ -5,7 +5,7 @@ import { defineConfig } from "vite";
 import { lazyMedia } from "./bundle.ts";
 
 // The private workspace packages bundled into this one.
-const BUNDLED = ["@moq/browser", "@moq/ui", "@moq/video"];
+const BUNDLED = ["@moq/browser"];
 const bundled = (id: string) => BUNDLED.some((name) => id === name || id.startsWith(`${name}/`));
 
 export default defineConfig({

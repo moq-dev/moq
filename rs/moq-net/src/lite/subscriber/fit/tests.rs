@@ -10,7 +10,9 @@ fn budget(bytes: usize) -> Budget {
 }
 
 fn total(budget: Budget, ranges: &[Range], groups: &RangeSet<u64>) -> usize {
-	let fills = FillAsk::default().wire(groups);
+	let fills = groups
+		.iter()
+		.map(|run| span(Position::group(run.start), Some(Position::group(run.end))));
 	ranges
 		.iter()
 		.copied()
@@ -91,7 +93,7 @@ fn widens_only_what_does_not_fit() {
 		let (demand, fills, avoid) = random(&mut rng);
 		let budget = budget(rng.random_range(200..4_000));
 		let before = total(budget, &demand, &fills);
-		let (ranges, groups) = fit(demand.clone(), &fills, &avoid, budget).unwrap();
+		let (ranges, groups) = fit(demand.clone(), &fills, None, &avoid, budget).unwrap();
 		if before <= budget.bytes {
 			assert_eq!((&ranges, &groups), (&demand, &fills), "step {step}");
 			continue;
@@ -140,7 +142,7 @@ fn any_edit_between_fitted_ranges_fits_one_message() {
 			})
 			.collect();
 		let budget = Budget::new(version, 0, next, ranges.len());
-		fit(ranges, &RangeSet::new(), &RangeSet::new(), budget).unwrap().0
+		fit(ranges, &RangeSet::new(), None, &RangeSet::new(), budget).unwrap().0
 	};
 	let mut live = lite::LiveRanges::new(version, &wide(&mut rng, 0, 14));
 	for round in 0..4 {
@@ -223,6 +225,15 @@ fn a_range_past_a_full_budget_fits_the_message() {
 	}
 }
 
+#[test]
+fn a_bounded_fill_costs_its_joined_anchor() {
+	let mut groups = RangeSet::new();
+	groups.insert(0..1);
+	let bytes = total(budget(0), &[], &groups);
+	let max = Some(Duration::from_secs(1));
+	assert!(fit(Vec::new(), &groups, max, &RangeSet::new(), budget(bytes)).is_err());
+}
+
 /// Each kind of start collapses to the one range covering it once nothing else fits.
 #[test]
 fn collapses_ranges_with_no_gap_to_close() {
@@ -233,7 +244,7 @@ fn collapses_ranges_with_no_gap_to_close() {
 			..Range::OPEN
 		})
 		.collect();
-	let (ranges, _) = fit(times.clone(), &RangeSet::new(), &RangeSet::new(), budget(100)).unwrap();
+	let (ranges, _) = fit(times.clone(), &RangeSet::new(), None, &RangeSet::new(), budget(100)).unwrap();
 	assert_eq!(
 		ranges,
 		[Range {
@@ -243,7 +254,7 @@ fn collapses_ranges_with_no_gap_to_close() {
 		}]
 	);
 	assert!(matches!(
-		fit(times, &RangeSet::new(), &RangeSet::new(), budget(4)),
+		fit(times, &RangeSet::new(), None, &RangeSet::new(), budget(4)),
 		Err(EncodeError::TooLarge)
 	));
 }
@@ -254,11 +265,11 @@ fn closes_the_narrowest_gaps_first() {
 	let groups = |runs: &[std::ops::Range<u64>]| runs.iter().cloned().collect::<RangeSet<u64>>();
 	let fills = groups(&[0..1, 2..3, 100..101, 103..104, 1_000..1_001]);
 	let fits = total(budget(0), &[], &groups(&[0..3, 100..104, 1_000..1_001]));
-	let (_, got) = fit(Vec::new(), &fills, &RangeSet::new(), budget(fits)).unwrap();
+	let (_, got) = fit(Vec::new(), &fills, None, &RangeSet::new(), budget(fits)).unwrap();
 	assert_eq!(got, groups(&[0..3, 100..104, 1_000..1_001]));
 	// A gap the fills avoid closes last, however narrow.
 	let mut avoid = RangeSet::new();
 	avoid.insert(1..2);
-	let (_, got) = fit(Vec::new(), &fills, &avoid, budget(fits)).unwrap();
+	let (_, got) = fit(Vec::new(), &fills, None, &avoid, budget(fits)).unwrap();
 	assert_eq!(got, groups(&[0..1, 2..104, 1_000..1_001]));
 }

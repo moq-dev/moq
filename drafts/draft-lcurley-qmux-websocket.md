@@ -64,12 +64,14 @@ Version     = "qmux-" 2DIGIT
 ~~~
 
 `Version` identifies the {{qmux}} wire revision (e.g., `qmux-02` for draft-ietf-quic-qmux-02).
-`ALPN` is the application's native QUIC ALPN (e.g., `moqt-23`, forming the subprotocol `qmux-01.moqt-23`).
+`ALPN` is the application's native QUIC ALPN (e.g., `moqt-23`).
 A bare `Version` token agrees on the QMux version alone and leaves the application protocol to the endpoints (e.g., implied by the URL).
 An ALPN containing characters disallowed in a WebSocket subprotocol token {{RFC6455}} cannot use this binding.
 
 A client offers one or more tokens in decreasing preference; a server selects at most one and echoes it, or MUST fail the handshake if none is supported.
 A client MUST fail the handshake if the response omits `Sec-WebSocket-Protocol` or echoes an unoffered token.
+
+For example, a client offering `qmux-02.moqt-23, qmux-01.moqt-23` prefers the revision with `RESET_STREAM_AT` while allowing the server to select the earlier revision for the same application protocol.
 
 
 # Record Framing {#framing}

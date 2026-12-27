@@ -252,7 +252,7 @@ pub async fn streams_and_datagrams_echo<T: Session, R: Session>(tx: T, rx: R) {
 	assert_eq!(read, b"back");
 
 	assert!(tx.max_datagram_size() >= 1024, "{}", tx.max_datagram_size());
-	tx.send_datagram(Bytes::from_static(b"datagram"), Default::default())
+	tx.send_datagram_buf(&mut Bytes::from_static(b"datagram"), Default::default())
 		.unwrap();
 	let datagram = within("a datagram", rx.recv_datagram()).await.unwrap();
 	assert_eq!(datagram, &b"datagram"[..]);
@@ -824,7 +824,8 @@ pub async fn tiny_frames_do_not_pin_receive_buffers<T: Session, R: Session>(tx: 
 	let mut recv = accept_uni(&rx).await;
 	assert!(owned(take(&mut recv, 1).await));
 
-	tx.send_datagram(Bytes::from_static(b"x"), Default::default()).unwrap();
+	tx.send_datagram_buf(&mut Bytes::from_static(b"x"), Default::default())
+		.unwrap();
 	let datagram = within("the datagram", rx.recv_datagram()).await.unwrap();
 	// A WebTransport datagram shares its allocation with the session ID it arrived behind.
 	assert!(owned(datagram) || !tx.reliable_reset());

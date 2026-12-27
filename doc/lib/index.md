@@ -50,6 +50,6 @@ Python, Swift, Kotlin, Go, and C++ wrap the same Rust core (`moq-ffi` via UniFFI
   - **Audio grouping & breaks**: video groups on keyframes, audio groups every ~100 ms (`cut()` ends early); call `discontinuity()` on seeks or pauses.
   - **Disabled renditions**: skip renditions with `enabled: false` and prefer higher `preference` values (`0` default, `-1` fallback transcode).
   - **Relaying**: enable `proxy` on an `OriginProducer` only when forwarding broadcasts between sessions.
-  - **Errors**: inspect structured error kinds (`is_auth` / `retry`) instead of matching error text.
+  - **Errors**: inspect each package's structured helper, such as `moq_net::Error::retry()`, `moq_tokio::Error::is_auth()`, or `Moq.Errors.retry(err)`, instead of matching error text.
 
 See [Upgrade](/setup/upgrade#migration-guides) for per-package migration guides.

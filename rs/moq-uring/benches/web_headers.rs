@@ -1,35 +1,35 @@
 //! The cost of ready stream headers against independently stalled headers.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use std::fmt;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use swole::bench;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[expect(dead_code, reason = "the benchmark drives the fixture directly")]
 #[path = "../tests/integration/web_headers.rs"]
 mod headers;
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[path = "../tests/integration/support.rs"]
 mod support;
 
 /// Streams holding partial headers against ready uni and bi streams of each kind.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[derive(Clone, Copy)]
 struct Case {
 	pending: usize,
 	ready: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 impl fmt::Display for Case {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		write!(f, "pending-{}/ready-{}", self.pending, self.ready)
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn cases() -> Vec<Case> {
 	[0, 64, 256]
 		.into_iter()
@@ -37,18 +37,22 @@ fn cases() -> Vec<Case> {
 		.collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn fixture(case: Case) -> headers::Fixture {
 	headers::Fixture::new(case.pending, case.ready)
 }
 
 /// Times only the served rounds: the worker, certificates, and pending headers are built in setup.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[bench(args = cases(), setup = fixture, items = |case: Case| 2 * case.ready)]
 fn web_headers(fixture: &mut headers::Fixture) {
 	fixture.round();
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

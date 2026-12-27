@@ -1,18 +1,58 @@
-use std::process::Command;
+use std::io::Write;
+use std::mem::offset_of;
+use std::process::{Command, Stdio};
 
 use super::*;
 
 /// The plugin compares the header's version with the library's, so the two must agree.
 #[test]
-fn abi_version_matches_header() {
+fn abi_constants_match_header() {
 	assert_eq!(carla_bridge_abi_version(), 1);
+	assert_eq!((RGBA, BGRA), (0, 1));
+	assert_eq!((SLOT_FRESH, SLOT_ENCODED, SLOT_SKIPPED), (0, 1, 2));
 	let header = include_str!("../../include/carla_bridge.h");
 	for line in [
 		"#define CARLA_BRIDGE_ABI_VERSION 1u",
 		"uint32_t carla_bridge_abi_version(void);",
+		"#define CARLA_BRIDGE_RGBA 0u",
+		"#define CARLA_BRIDGE_BGRA 1u",
+		"#define CARLA_BRIDGE_SLOT_FRESH 0u",
+		"#define CARLA_BRIDGE_SLOT_ENCODED 1u",
+		"#define CARLA_BRIDGE_SLOT_SKIPPED 2u",
 	] {
 		assert!(header.lines().any(|l| l == line), "header lacks `{line}`");
 	}
+}
+
+#[test]
+fn acquired_layout_matches_abi_v1() {
+	assert_eq!(size_of::<CarlaBridgeAcquired>(), 24);
+	assert_eq!(offset_of!(CarlaBridgeAcquired, slot), 0);
+	assert_eq!(offset_of!(CarlaBridgeAcquired, previous), 4);
+	assert_eq!(offset_of!(CarlaBridgeAcquired, wait), 8);
+	assert_eq!(offset_of!(CarlaBridgeAcquired, ready), 16);
+
+	// Check the plugin's view too, including a header-only field reorder.
+	let mut cc = Command::new("cc")
+		.args(["-std=c11", "-x", "c", "-fsyntax-only", "-"])
+		.stdin(Stdio::piped())
+		.spawn()
+		.unwrap();
+	writeln!(
+		cc.stdin.take().unwrap(),
+		r#"
+		#include <stddef.h>
+		{}
+		_Static_assert(sizeof(CarlaBridgeAcquired) == 24, "size");
+		_Static_assert(offsetof(CarlaBridgeAcquired, slot) == 0, "slot");
+		_Static_assert(offsetof(CarlaBridgeAcquired, previous) == 4, "previous");
+		_Static_assert(offsetof(CarlaBridgeAcquired, wait) == 8, "wait");
+		_Static_assert(offsetof(CarlaBridgeAcquired, ready) == 16, "ready");
+	"#,
+		include_str!("../../include/carla_bridge.h")
+	)
+	.unwrap();
+	assert!(cc.wait().unwrap().success());
 }
 
 /// Set only in the child [`open_logs`] spawns.

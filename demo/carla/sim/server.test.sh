@@ -11,6 +11,7 @@ for var in "${!CARLA_@}"; do
     unset "$var"
 done
 export CARLA_CONFIG_DIR="$tmp/settings"
+export CARLA_NVIDIA_VERSION_FILE="$tmp/version"
 
 mkdir -p "$tmp/bin" "$tmp/config/cdi" "$CARLA_CONFIG_DIR"
 cat >"$tmp/bin/podman" <<'EOF'
@@ -95,7 +96,6 @@ grep -Fxq -- "$tmp/run/carla-bridge:$tmp/run/carla-bridge" "$tmp/podman.args"
 grep -Fxq -- "-moq-bridge-socket=$tmp/run/carla-bridge/bridge.sock" "$tmp/podman.args"
 [[ "$(stat -c %a "$tmp/run/carla-bridge")" == 700 ]]
 
-# From here on, only the settings vary.
 export CARLA_CDI_SPEC="$tmp/config/cdi/nvidia.yaml" CARLA_TEST_PODMAN_ARGS="$tmp/podman.args"
 export XDG_RUNTIME_DIR="$tmp/run"
 unset MOQ_URL
@@ -114,6 +114,55 @@ refused() {
 has() {
     grep -Fxq -- "$1" "$tmp/podman.args"
 }
+
+# The old driver is still installed. EGL libraries have unrelated versions.
+touch "$tmp"/{libcuda.so.570.124.06,libnvidia-ml.so.570.124.06,libnvidia-egl-gbm.so.1.1.4,libcuda.so.1}
+driver_spec() {
+    printf -- '- hostPath: %s\n' "$tmp/libcuda.so.$1" "$tmp/libnvidia-ml.so.$2" \
+        "$tmp/libnvidia-egl-gbm.so.1.1.4" "$tmp/libcuda.so.1" >"$tmp/driver.yaml"
+    printf '  path: %s\n' "$tmp/bin/nvidia-ctk" >>"$tmp/driver.yaml"
+}
+driver_spec 570.124.06 570.124.06
+cat >"$tmp/version" <<'EOF'
+NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  570.124.06  Release Build
+GCC version: gcc version 14.2.0
+EOF
+server CARLA_CDI_SPEC="$tmp/driver.yaml"
+touch "$tmp/libcuda.so.550.90.07" "$tmp/libnvidia-ml.so.550.90.07"
+for lib in libcuda libnvidia-ml; do
+    if [[ "$lib" == libcuda ]]; then
+        driver_spec 550.90.07 570.124.06
+    else
+        driver_spec 570.124.06 550.90.07
+    fi
+    refused CARLA_CDI_SPEC="$tmp/driver.yaml"
+    grep -Fq "$lib.so.550.90.07" "$tmp/server.err"
+    grep -Fq 'just carla cdi' "$tmp/server.err"
+done
+printf 'GCC version: gcc version 14.2.0\n' >"$tmp/version"
+refused CARLA_CDI_SPEC="$tmp/driver.yaml"
+grep -Fq 'cannot read NVIDIA driver version' "$tmp/server.err"
+rm "$tmp/version"
+server CARLA_CDI_SPEC="$tmp/driver.yaml"
+
+mkdir -m 755 "$tmp/target"
+ln -s "$tmp/target" "$tmp/link"
+refused CARLA_BRIDGE_DIR="$tmp/link"
+refused CARLA_BRIDGE_DIR="$tmp/link/"
+[[ "$(stat -c %a "$tmp/target")" == 755 ]]
+refused CARLA_BRIDGE_DIR="$tmp/device"
+
+# Stop-post uses the launcher's name even when startup checks would fail.
+grep -Fxq 'ExecStopPost=-@CARLA_REPO@/demo/carla/sim/server.sh --cleanup' "$here/systemd/carla-sim.service"
+cleanup() {
+    PATH="$tmp/bin:$PATH" CARLA_CDI_SPEC="$tmp/missing" "$here/server.sh" --cleanup
+    diff -u <(printf '%s\n' rm --force --ignore -- "$1") "$tmp/podman.args"
+}
+cleanup carla
+printf 'CARLA_NAME=other\n' >"$CARLA_CONFIG_DIR/carla.env"
+cleanup other
+CARLA_NAME=override cleanup override
+rm "$CARLA_CONFIG_DIR/carla.env"
 
 server CARLA_QUALITY_LEVEL=Low
 has '-quality-level=Low'

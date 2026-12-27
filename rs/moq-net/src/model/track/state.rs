@@ -136,11 +136,15 @@ impl<B> State<B> {
 		self.declared().and_then(Position::final_key)
 	}
 
-	/// How a read that took every group it will get ends, capped before `cap` (exclusive, `None`
-	/// for no cap): cleanly, unless a drop, or an abort before the end settled, cut the track off
-	/// below the cap, when it ends with that cut's error. A read the cut leaves whole, such as a
-	/// fetch of history below a drop, ends as if the track had.
-	pub(super) fn read_end(&self, cap: Option<u64>) -> Result<()> {
+	/// A drop or abort cuts off a read that reaches past its edge, unless the read
+	/// starts within the part that settled before the abort. A capped history read
+	/// below the edge also ends cleanly.
+	pub(super) fn read_end(&self, floor: u64, cap: Option<u64>) -> Result<()> {
+		if let Some(TailState::DrainedFrom(start)) = self.outcome.end().map(|end| end.tail)
+			&& floor >= start
+		{
+			return Ok(());
+		}
 		match self.outcome.cut() {
 			Some((edge, err)) if cap.is_none_or(|cap| cap > edge) => Err(err),
 			_ => Ok(()),

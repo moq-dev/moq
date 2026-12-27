@@ -972,3 +972,196 @@ async fn a_nudge_rechecks_once() {
 	assert_eq!(start.elapsed(), Duration::from_secs(60), "every nudge posted at once");
 	assert_eq!(log.revalidates(), 2, "a burst is one extra POST");
 }
+
+/// What the server heard of `publishing` on each request.
+fn heard(log: &Log) -> Vec<Option<bool>> {
+	log.0.read().iter().map(|request| request.publishing).collect()
+}
+
+/// A grant that asks for re-checks, on a cadence no test reaches.
+fn distantly_rechecked() -> Grant {
+	let cadence = Duration::from_secs(1 << 20);
+	grant(Some(cadence * 2), Some(cadence))
+}
+
+/// Starting and stopping each re-check once, repeating either says nothing, and `end` carries
+/// what the session did last.
+#[tokio::test(start_paused = true)]
+async fn publishing_rechecks_on_each_change() {
+	let log = Log::default();
+	let script = Script::new(log.clone(), |_| Some(Ok(distantly_rechecked())));
+	let consumer = script.connect().await.unwrap();
+	let settle = || kio::clock::sleep(Duration::from_secs(60));
+
+	consumer.set_publishing(true);
+	consumer.set_publishing(true);
+	settle().await;
+	assert_eq!(heard(&log), [None, Some(true)]);
+
+	consumer.set_publishing(false);
+	settle().await;
+	consumer.set_publishing(true);
+	consumer.set_publishing(false);
+	settle().await;
+	assert_eq!(heard(&log), [None, Some(true), Some(false)], "a flap nobody saw");
+
+	consumer.set_publishing(true);
+	settle().await;
+	consumer.close("disconnected", Bytes::default());
+	assert_eq!(log.end().await.publishing, Some(true));
+	assert_eq!(log.revalidates(), 3);
+}
+
+/// Every other re-check carries it too, so one sent before the change is asked about counts.
+#[tokio::test(start_paused = true)]
+async fn a_nudge_carries_publishing() {
+	let log = Log::default();
+	let script = Script::new(log.clone(), |_| Some(Ok(distantly_rechecked())));
+	let consumer = script.connect().await.unwrap();
+	consumer.set_publishing(true);
+	consumer.revalidate();
+	kio::clock::sleep(Duration::from_secs(60)).await;
+	assert_eq!(heard(&log), [None, Some(true)], "asked twice about one change");
+}
+
+/// One re-check is in flight however often a session flaps, and the last verdict applied
+/// answers what it did last.
+#[tokio::test(start_paused = true)]
+async fn flapping_rechecks_once_per_answer() {
+	let log = Log::default();
+	let script = Script::new(log.clone(), |request| {
+		let mut grant = distantly_rechecked();
+		grant.label = Some(format!("{:?}", request.publishing));
+		Some(Ok(grant))
+	});
+	let server = Gate::new(script, |event| matches!(event, Event::Revalidate { .. }));
+	let consumer = server.connect().await.unwrap();
+
+	consumer.set_publishing(true);
+	server.arrived.notified().await;
+	for _ in 0..100 {
+		consumer.set_publishing(false);
+		tokio::task::yield_now().await;
+		consumer.set_publishing(true);
+		tokio::task::yield_now().await;
+	}
+	consumer.set_publishing(false);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(log.revalidates(), 0, "the first is still unanswered");
+	server.release.notify_one();
+	server.arrived.notified().await;
+	assert_eq!(consumer.grant().label.as_deref(), Some("Some(true)"));
+	server.release.notify_one();
+	kio::clock::sleep(Duration::from_secs(60)).await;
+	assert_eq!(heard(&log), [None, Some(true), Some(false)]);
+	assert_eq!(consumer.grant().label.as_deref(), Some("Some(false)"));
+}
+
+/// During an outage the backoff's own retry carries the change, so flapping adds no requests,
+/// and nothing is lost once the server answers.
+#[tokio::test(start_paused = true)]
+async fn flapping_waits_out_an_outage() {
+	let run = async |flap: bool| {
+		let log = Log::default();
+		let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+		let script = Script::new(log.clone(), {
+			let down = down.clone();
+			move |request| match request.event {
+				Event::Revalidate { .. } if down.load(Ordering::Relaxed) => {
+					Some(Err(Failure::Unavailable("down".into())))
+				}
+				_ => Some(Ok(distantly_rechecked())),
+			}
+		});
+		let consumer = script.connect().await.unwrap();
+		consumer.set_publishing(true);
+		for _ in 0..300 {
+			kio::clock::sleep(Duration::from_millis(100)).await;
+			if flap {
+				consumer.set_publishing(false);
+				kio::clock::sleep(Duration::from_millis(100)).await;
+				consumer.set_publishing(true);
+			}
+		}
+		let tries = log.revalidates();
+		consumer.set_publishing(false);
+		down.store(false, Ordering::Relaxed);
+		kio::clock::sleep(Duration::from_secs(120)).await;
+		assert_eq!(heard(&log).last(), Some(&Some(false)));
+		tries
+	};
+	// 1 + 2 + 4 + 8 + 16 seconds of backoff, each up to a quarter off, cover either minute.
+	let (steady, flapping) = (run(false).await, run(true).await);
+	assert!((3..=8).contains(&steady), "{steady}");
+	assert!((3..=8).contains(&flapping), "{flapping}");
+}
+
+/// A credential attached while the session publishes says so from its `attach`, which is not
+/// asked again, and reports it on its own end.
+#[tokio::test(start_paused = true)]
+async fn an_attachment_carries_publishing() {
+	let log = Log::default();
+	let client = Client::with_transport(Script::new(log.clone(), |_| Some(Ok(distantly_rechecked()))));
+	let owner = client.connect(request()).await.unwrap();
+	owner.set_publishing(true);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let attached = client.attach(&owner, replacement()).await.unwrap();
+	attached.set_publishing(true);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(heard(&log), [None, Some(true), Some(true)]);
+	assert!(matches!(log.events()[2], Event::Attach { .. }));
+
+	let reported = attached.reported();
+	drop(attached);
+	reported.await;
+	let end = log.0.read().last().cloned().unwrap();
+	assert!(matches!(end.event, Event::End { auth: Some(_), .. }));
+	assert_eq!(end.publishing, Some(true));
+}
+
+/// A server that never asked for re-checks may not answer one, as with a token good for one
+/// connect, so only the `end` tells it.
+#[tokio::test(start_paused = true)]
+async fn publishing_leaves_a_grant_without_a_cadence_alone() {
+	let log = Log::default();
+	let script = Script::new(log.clone(), |request| match request.event {
+		Event::Revalidate { .. } => Some(Err(Refusal::default().into())),
+		_ => Some(Ok(grant(None, None))),
+	});
+	let consumer = script.connect().await.unwrap();
+	consumer.set_publishing(true);
+	kio::clock::sleep(Duration::from_secs(60)).await;
+	assert_eq!(log.revalidates(), 0);
+	consumer.close("disconnected", Bytes::default());
+	assert_eq!(log.end().await.publishing, Some(true));
+}
+
+/// A credential that ends with a re-check in flight reports the session as it stands once that
+/// lands, so a server hearing `true` late still hears that the session stopped.
+#[tokio::test(start_paused = true)]
+async fn an_attachments_end_corrects_its_last_recheck() {
+	let log = Log::default();
+	let script = Script::new(log.clone(), |_| Some(Ok(distantly_rechecked())));
+	let server = Gate::new(script, |event| matches!(event, Event::Revalidate { auth: Some(_) }));
+	let owner = server.connect().await.unwrap();
+	let attached = server.attach(&owner).await.unwrap();
+	owner.set_publishing(true);
+	attached.set_publishing(true);
+	server.arrived.notified().await;
+
+	let reported = attached.reported();
+	attached.close("withdrawn", Bytes::default());
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	owner.set_publishing(false);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	server.release.notify_one();
+	reported.await;
+	let requests = log.0.read();
+	let [.., stopped, late, end] = requests.as_slice() else {
+		unreachable!()
+	};
+	assert_eq!([stopped.publishing, late.publishing], [Some(false), Some(true)]);
+	assert!(matches!(end.event, Event::End { auth: Some(_), .. }));
+	assert_eq!(end.publishing, Some(false));
+}

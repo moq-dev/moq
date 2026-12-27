@@ -92,6 +92,31 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 	}
 });
 
+test("attaching the first canvas keeps an always-visible decoder running", async () => {
+	const canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
+	const player = new Player({ video: { canvas, visible: "always", backend: "2d" } });
+	const enabled = player.video.in.enabled;
+	try {
+		await waitFor(enabled, Boolean);
+		const changes: boolean[] = [];
+		const stop = enabled.subscribe((value) => changes.push(value));
+		// A context request proves the lazy renderer started, without reading player.renderer.
+		const requested = new Signal(false);
+		canvas.set({
+			getContext() {
+				requested.set(true);
+				return null;
+			},
+		} as unknown as HTMLCanvasElement);
+		await waitFor(requested, Boolean);
+		stop();
+		expect(changes).not.toContain(false);
+		expect(enabled.peek()).toBe(true);
+	} finally {
+		player.close();
+	}
+});
+
 test("a paused player without a canvas stops downloading after its first paced frame", async () => {
 	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
 	const ready = Promise.withResolvers<VideoDecoderInit>();
@@ -321,6 +346,93 @@ test("Player feedback merges each decoder's counters for the watched catalog", (
 		expect(snapshot.renditions?.audio?.stalled).toEqual(Duration.millis(250));
 		expect(snapshot.renditions?.audio?.arrival?.timestamp).toEqual(Duration.millis(40));
 		expect(snapshot.renditions?.audio?.arrival?.wall).toEqual(Wall.unixMillis(Catalog.MOQ_EPOCH_UNIX_MILLIS + 7));
+	} finally {
+		player.close();
+	}
+});
+
+test("audio-only playback and feedback skip video probes until a compositor starts", async () => {
+	const probed = new Signal(false);
+	using _support = stubSupport({
+		video: () => {
+			probed.set(true);
+			return true;
+		},
+	});
+	const visible = new Signal<"always" | "never">("never");
+	const video = Catalog.VideoConfigSchema.parse({ codec: "vp8", container: { kind: "legacy" } });
+	const player = new Player({
+		catalogFormat: "manual",
+		catalog: { video: { renditions: { hd: video } } },
+		video: { visible },
+	});
+	try {
+		await waitFor(player.broadcast.out.catalog, (catalog) => !!catalog?.video);
+		expect(player.feedback()).toEqual({});
+		await yieldNow();
+		expect(probed.peek()).toBe(false);
+
+		visible.set("always");
+		await waitFor(probed, Boolean);
+		const decoder = player.video;
+		await waitFor(decoder.source.out.track, (track) => track === "hd");
+		expect(decoder.in.enabled.peek()).toBe(true);
+		visible.set("never");
+		await waitFor(decoder.in.enabled, (enabled) => !enabled);
+		expect(player.video).toBe(decoder);
+		expect(player.renderer.decoder).toBe(decoder);
+	} finally {
+		player.close();
+	}
+});
+
+test("selecting captions after startup attaches the overlay to the same source and clock", async () => {
+	const target = new Signal<string | undefined>(undefined);
+	const container = new Signal<HTMLElement | undefined>(undefined);
+	const overlay = {} as HTMLElement;
+	const player = new Player({
+		text: { target, container },
+		catalogFormat: "manual",
+		catalog: {
+			text: {
+				renditions: {
+					en: {
+						format: "vtt",
+						role: "caption",
+						container: { kind: "loc" },
+						delay: Catalog.u53(300),
+					},
+				},
+			},
+		},
+	});
+	try {
+		const source = player.text;
+		await yieldNow();
+		target.set("en");
+		await waitFor(source.out.track, (track) => track === "en");
+		expect(player.sync.out.delay.peek()).toEqual(Duration.ZERO);
+		container.set(overlay);
+		await waitFor(player.sync.out.delay, (delay) => delay.eq(Duration.millis(300)));
+		expect(player.textRenderer.source).toBe(source);
+		expect(player.textRenderer.sync).toBe(player.sync);
+		expect(player.textRenderer.in.container.peek()).toBe(overlay);
+		expect(player.textRenderer.source.in.target.peek()).toBe("en");
+	} finally {
+		player.close();
+	}
+});
+
+test("a local duration seek supersedes a wall-clock lookup before the archive loads", async () => {
+	const player = new Player({ mode: "dvr" });
+	try {
+		player.seek(Wall.unixMillis(Catalog.MOQ_EPOCH_UNIX_MILLIS));
+		expect(player.sync.origin.peek().pending).toBe(true);
+		player.seek(Duration.secs(3));
+		await yieldNow();
+		expect(player.sync.origin.peek().pending).toBeUndefined();
+		expect(player.sync.origin.peek().start).toEqual(Duration.secs(3));
+		expect(player.out.broadcast?.peek()).toBe(player.broadcast);
 	} finally {
 		player.close();
 	}

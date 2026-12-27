@@ -162,7 +162,7 @@ async fn client_congestion_survives_reconnects() {
 	// The clone without it leaves the chosen controller unbuilt.
 	let built = counts.built.load(Ordering::Relaxed);
 	let _plain = plain.with_reconnect(false).connect(url("/"));
-	kio::clock::timeout(TIMEOUT, sessions.recv())
+	let _plain_session = kio::clock::timeout(TIMEOUT, sessions.recv())
 		.await
 		.expect("accept timed out")
 		.expect("server stopped");

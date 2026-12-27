@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
 import { RefusedRedirect } from "../error.ts";
-import { dialed, handover, pinnedTransport, type Redirect, target } from "./goaway.ts";
+import { dialed, pinnedTransport, type Redirect, target } from "./goaway.ts";
 
 const current = new URL("https://relay.example/room?jwt=secret");
 
@@ -85,12 +84,4 @@ test("a certificate pin holds only the WebTransport session that used it", () =>
 	expect(pinnedTransport("webtransport", true)).toBe(true);
 	expect(pinnedTransport("websocket", true)).toBe(false);
 	expect(pinnedTransport("webtransport", false)).toBe(false);
-});
-
-test("the handover is the cap, lowered only by a positive peer deadline", () => {
-	const cap = Duration.millis(10_000);
-	expect(handover(cap)).toBe(cap);
-	expect(handover(cap, Duration.millis(0))).toBe(cap);
-	expect(handover(cap, Duration.millis(3_000))).toEqual(Duration.millis(3_000));
-	expect(handover(cap, Duration.millis(3_600_000))).toBe(cap);
 });

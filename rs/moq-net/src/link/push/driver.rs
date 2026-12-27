@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
 	Identity, Path, SessionError, StreamError,
-	clock::{Deadlines, Instant},
+	clock::Instant,
 	coding::{Reader, Writer},
 	driver::Transport,
 	lite::Version,
@@ -134,13 +134,13 @@ pub(super) struct Shared {
 	pub edge: Arc<dyn Edge>,
 	pub switch: Switch,
 	pub exit: Exit,
-	/// As of the driver's last poll.
-	pub clock: Deadlines,
 	pub session: Transport,
 	/// Ranks the groups sent over a transport without send groups.
 	pub priority: PriorityQueue,
 	/// The tracks the peer pushes, by Publish ID: `None` until they are taken.
 	inflows: Mutex<HashMap<u64, Option<Inflow>>>,
+	/// Groups the peer may have on their way at once.
+	pub groups: usize,
 	/// Groups with a stream, on their way to the driver.
 	pub opened: kio::Queue<Sending>,
 	/// Bounds what the peer's groups may allocate ahead of their bytes, and hold.
@@ -264,8 +264,8 @@ impl Held {
 
 /// Runs a link's pushes, beside the link's own [`Driver`](kixel_net::link::Driver).
 ///
-/// Poll it when woken: the switch's [`Timers`](super::Timers) fire its deadlines. Dropping it cuts
-/// every push over the link.
+/// Poll it when woken. The switch's [`Timers`](super::Timers) give up the groups it sends on time.
+/// Dropping it cuts every push over the link.
 #[must_use = "no push makes progress unless its driver is polled"]
 pub struct Driver {
 	shared: Arc<Shared>,
@@ -294,22 +294,15 @@ impl std::fmt::Debug for Driver {
 	}
 }
 
-pub(super) fn start(
-	switch: Switch,
-	edge: Arc<dyn Edge>,
-	session: Transport,
-	exit: Exit,
-	limits: Limits,
-	now: Instant,
-) -> Driver {
+pub(super) fn start(switch: Switch, edge: Arc<dyn Edge>, session: Transport, exit: Exit, limits: Limits) -> Driver {
 	let shared = Shared {
 		edge,
 		switch,
 		exit,
-		clock: Deadlines::new(now),
 		session,
 		priority: PriorityQueue::default(),
 		inflows: Mutex::default(),
+		groups: limits.groups,
 		opened: kio::Queue::new(),
 		frames: frame::Budget::default(),
 		edges: cache::Edges::new(Some(limits.bytes)),
@@ -332,13 +325,12 @@ pub(super) fn start(
 }
 
 impl Driver {
-	/// Process what is ready at `now`. Ready once the link runs no more pushes, whether it closed or
-	/// its peer does not run them.
-	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Poll<()> {
+	/// Process what is ready. Ready once the link runs no more pushes, whether it closed or its
+	/// peer does not run them. `_now` is unused: it keeps no deadline of its own.
+	pub fn poll(&mut self, _now: Instant, waiter: &kio::Waiter) -> Poll<()> {
 		if self.over {
 			return Poll::Ready(());
 		}
-		self.shared.clock.advance(now);
 		waiter.batch(|| self.poll_pushes(waiter))
 	}
 

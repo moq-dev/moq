@@ -587,7 +587,7 @@ impl Producer {
 
 /// What the capture driver needs beyond the public API: it sizes the encoder to each camera it
 /// opens, and releases the encoder with its camera rather than on a drain.
-#[cfg(feature = "capture")]
+#[cfg(capture)]
 impl Producer {
 	/// Encode at `config` from the next frame written, for a capture's source reopened at
 	/// whatever mode it negotiated. Call it once the encoder stopped: the next write opens one.

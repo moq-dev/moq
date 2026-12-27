@@ -27,12 +27,12 @@
 //! - `.skips/<track>/<seq>`: a write-once skip-only record, keyed by a 19-digit zero-padded
 //!   sequence number in a sibling directory beside the tracks (since `<track>` percent-encodes
 //!   `.` to `%2E`, `.skips` never collides with any track name, and `<track>/` stays media-only
-//!   so live refreshes list only new media objects). A v3 writer flushes one per flush interval
-//!   (or at track end) when upstream skip ranges cannot ride inline on a media object: trailing
+//!   so live refreshes list only new media objects). A v3 writer flushes a batch when full, at the
+//!   flush deadline or at track end. These are skips that cannot ride inline on a media object, like trailing
 //!   skips with no following group yet, late skips whose neighboring media objects already
 //!   flushed, and skips below a resumed continuation object.
-//! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
-//!   track's `end`; without it the archive is still growing, or its producer stopped early.
+//! - `.end`, empty: the broadcast ended and no track will be added. It is written after the
+//!   track markers. Without it the archive is still growing, or its producer stopped early.
 //!
 //! Resuming needs read-after-write LIST consistency: before restarting a producer, ensure LIST
 //! sees the preceding run's writes, or use a fresh prefix when you cannot. In particular,
@@ -45,7 +45,8 @@
 //!
 //! A host finishes a producer early with a [`producer::Finisher`]: the prefix then reads exactly
 //! like one whose broadcast ended, each track's `end` just past its last stored frame or group
-//! end, mid-group if need be.
+//! end, mid-group if need be. If the store refuses a track, the producer logs the error and
+//! skips that track's `end` even on a requested finish. Other tracks continue recording.
 //!
 //! Under a store lifecycle rule that expires every object by its own age, a track's `.info`,
 //! written once, would expire first while newer objects of its track remain.

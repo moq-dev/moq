@@ -13,18 +13,29 @@ as `u16 length | UTF-8`, a blob as `u32 length | bytes`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import socket
 import struct
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Deque
 
 import moq
+
+from .world import CapturePublishCorrelator, capture_publish_correlator
 
 log = logging.getLogger(__name__)
 
 VERSION = 1
 MAX_MESSAGE = 16 << 20
 MAX_RENDITIONS = 8
+# This per-rendition cap spans more than two minutes at 30 fps. It leaves room
+# for a delayed report while ensuring a hostile stream cannot grow memory
+# forever. Across the eight-rendition maximum, it is still a fixed bound.
+MAX_LATENCY_SAMPLES = 4096
 
 _HELLO = 0x01
 _OPEN = 0x02
@@ -218,15 +229,24 @@ class Bridge:
     async def connect(cls, path: str) -> Bridge:
         reader, writer = await asyncio.open_unix_connection(path, limit=MAX_MESSAGE)
         bridge = cls(reader, writer)
-        bridge._send(encode_hello())
-        hello = await read_event(reader)
-        if hello != Hello(VERSION):
-            raise BridgeError(f"expected hello {VERSION}, got {hello!r}")
+        try:
+            bridge._send(encode_hello())
+            hello = await read_event(reader)
+            if hello != Hello(VERSION):
+                raise BridgeError(f"expected hello {VERSION}, got {hello!r}")
+        except BaseException:
+            bridge.disconnect()
+            raise
         return bridge
 
     def disconnect(self) -> None:
         """Close the connection; the bridge stops every stream on it."""
-        self._writer.close()
+        if not self._writer.is_closing():
+            # close() alone defers EOF until the loop flushes buffered requests.
+            # The whole connection is ending, so no Close needs to reach CARLA.
+            with contextlib.suppress(OSError):
+                self._writer.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+            self._writer.close()
 
     def _send(self, message: bytes) -> None:
         # Control messages are tiny and rare; the transport buffers them.
@@ -246,7 +266,13 @@ class Bridge:
         stream = BridgeStream(self, id, name, renditions, broadcast)
         self._streams[id] = stream
         self._send(encode_open(id, name, renditions))
-        await stream.advertised()
+        try:
+            await stream.advertised()
+        except asyncio.CancelledError:
+            # A startup deadline can expire after only some tracks were
+            # advertised, before a TruckSession owns their cleanup.
+            stream.finish()
+            raise
         return stream
 
     async def run(self) -> None:
@@ -310,6 +336,7 @@ class BridgeStream:
         name: str,
         renditions: list[Rendition],
         broadcast: moq.BroadcastProducer,
+        correlator: CapturePublishCorrelator | None = None,
     ) -> None:
         self._bridge = bridge
         self.id = id
@@ -325,6 +352,12 @@ class BridgeStream:
         # timelines line up.
         self._origin_us: int | None = None
         self.published = [0] * len(renditions)
+        self._correlator = correlator if correlator is not None else capture_publish_correlator
+        self._latency_lock = threading.Lock()
+        self._latencies: list[Deque[float]] = [deque(maxlen=MAX_LATENCY_SAMPLES) for _ in renditions]
+        self._latency_callbacks = [
+            lambda latency, index=index: self._record_latency(index, latency) for index in range(len(renditions))
+        ]
 
     async def advertised(self) -> None:
         await self._advertised
@@ -371,8 +404,22 @@ class BridgeStream:
         if self._origin_us is None:
             self._origin_us = frame.timestamp_us
         timestamp = moq.Timestamp(max(0, frame.timestamp_us - self._origin_us), 1_000_000)
+        published = time.monotonic()
         track.write_frame(frame.payload, timestamp)
+        self._correlator.record_publish(frame.frame, published, self._latency_callbacks[frame.rendition])
         self.published[frame.rendition] += 1
+
+    def take_capture_publish_latencies(self) -> list[list[float]]:
+        """Return and reset capture-to-publish samples for the next report."""
+        with self._latency_lock:
+            samples = [list(values) for values in self._latencies]
+            for values in self._latencies:
+                values.clear()
+            return samples
+
+    def _record_latency(self, rendition: int, latency: float) -> None:
+        with self._latency_lock:
+            self._latencies[rendition].append(latency)
 
     async def watch_demand(self, on_demand: Callable[[bool], None] | None = None) -> None:
         """Forward each rendition's subscribers to the bridge until cancelled.

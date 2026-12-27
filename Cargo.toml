@@ -90,6 +90,7 @@ base64 = "0.23"
 bitstream-io = "4.10"
 block2 = "0.6.2"
 bytes = "1"
+cbindgen = "0.29"
 # CUDA driver bindings for the NVENC/NVDEC path. dlopen'd at runtime
 # (`fallback-dynamic-loading`), so nothing links against libcuda at build time.
 cudarc = { version = "0.19", default-features = false, features = ["driver", "fallback-dynamic-loading", "cuda-12020"] }
@@ -206,7 +207,7 @@ qlog = "0.18"
 qmux = { version = "0.8.7", path = "rs/qmux", default-features = false }
 rand = "0.10.1"
 rand_pcg = "0.10"
-rangemap = "1.8"
+rangemap = "1.10"
 # default-features off so each consumer picks its crypto provider.
 rcgen = { version = "0.14", default-features = false }
 # default-features off so each consumer picks its own TLS backend and body

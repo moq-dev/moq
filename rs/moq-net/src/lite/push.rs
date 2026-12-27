@@ -1,7 +1,10 @@
-//! The messages of a link's push service: PUBLISH, its answers, and the header of the Group
-//! Streams it carries, whose frames are a Kixel link's own.
+//! The messages of a link's push service: PUBLISH, its answers, what its publisher says of the
+//! groups it sent, and the header of the Group Streams it carries, whose frames are a Kixel link's
+//! own.
 
 use std::time::Duration;
+
+use kixel_net::stream::{InvalidMetadata, Metadata};
 
 use super::{Message, Version, identity, priority, subscribe};
 use crate::{
@@ -34,6 +37,9 @@ pub(crate) struct Publish {
 	pub timescale: Option<Timescale>,
 	/// Names the track on this hop's Publish Group Streams.
 	pub id: u64,
+	/// `None` from an end that says nothing of who publishes. Entries that break a rule spoil this
+	/// push alone, so they decode rather than fail the link.
+	pub metadata: Result<Option<Metadata>, InvalidMetadata>,
 }
 
 impl Publish {
@@ -62,6 +68,7 @@ fn decode_age(r: &mut Decoder<'_>) -> Result<Option<Duration>, DecodeError> {
 
 impl<'a> Message<'a> for Publish {
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		let metadata = self.metadata.as_ref().map_err(|_| EncodeError::InvalidState)?;
 		self.path.encode(w, version)?;
 		w.string(&self.track)?;
 		identity::encode_route(w, version, Some(&self.identity), self.epoch)?;
@@ -70,7 +77,9 @@ impl<'a> Message<'a> for Publish {
 		w.u8(priority::to_wire(self.priority));
 		encode_age(w, self.max_age)?;
 		w.varint(self.timescale.map_or(0, u64::from))?;
-		w.varint(self.id)
+		w.varint(self.id)?;
+		w.slice(&Metadata::to_wire(metadata.as_ref()));
+		Ok(())
 	}
 
 	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
@@ -97,6 +106,8 @@ impl<'a> Message<'a> for Publish {
 			max_age,
 			timescale,
 			id,
+			// The rest of the message, so entries that break off early end nothing else.
+			metadata: Metadata::from_wire(r.rest()),
 		})
 	}
 }
@@ -162,6 +173,56 @@ impl<'a> Decode<'a, Version> for Answer {
 			1 => Refuse::decode(r, version).map(|refuse| Self::Refuse(refuse.0)),
 			typ => Err(DecodeError::InvalidMessage(typ)),
 		}
+	}
+}
+
+/// The one number PUBLISH_END and PUBLISH_DROP each carry.
+#[derive(Clone, Copy, Debug)]
+struct Number(u64);
+
+impl<'a> Message<'a> for Number {
+	fn encode_msg(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
+		w.varint(self.0)
+	}
+
+	fn decode_msg(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
+		r.varint().map(Self)
+	}
+}
+
+/// What a publisher says of the groups it sent, after its PUBLISH was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+	/// PUBLISH_END: it is done, and opened so many Publish Group Streams. Only the FIN follows.
+	End(u64),
+	/// PUBLISH_DROP: the stream of the group that starts here ended, perhaps before the peer could
+	/// read which group it carried.
+	Drop(u64),
+}
+
+impl Encode<Version> for Report {
+	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		let (typ, number) = match *self {
+			Self::End(count) => (0, count),
+			Self::Drop(start) => (1, start),
+		};
+		w.varint(typ)?;
+		Number(number).encode(w, version)
+	}
+}
+
+impl<'a> Decode<'a, Version> for Report {
+	fn decode(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		let end = match r.varint()? {
+			0 => true,
+			1 => false,
+			typ => return Err(DecodeError::InvalidMessage(typ)),
+		};
+		let Number(number) = Number::decode(r, version)?;
+		Ok(match end {
+			true => Self::End(number),
+			false => Self::Drop(number),
+		})
 	}
 }
 

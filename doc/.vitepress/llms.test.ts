@@ -16,6 +16,8 @@ function build(pages: Record<string, string>, sidebar: DefaultTheme.Sidebar) {
 		mkdirSync(dirname(join(dir, "src", page)), { recursive: true });
 		writeFileSync(join(dir, "src", page), source);
 	}
+	mkdirSync(join(dir, "src/lib/js/api"), { recursive: true });
+	writeFileSync(join(dir, "src/lib/js/api/summary.md"), "# TypeScript public signatures\nclass Player<T>\n");
 	const outDir = join(dir, "out");
 	mkdirSync(outDir);
 	writeLlms({
@@ -58,11 +60,15 @@ test("the index lists each page once in sidebar order, then lists the pages it m
 			],
 		},
 	);
-	expect(read("llms.txt")).toBe(`# Site
-
-> Tagline
-
-## Table of Contents
+	const [router, contents] = read("llms.txt").split("## Table of Contents");
+	expect(router.startsWith("# Site\n\n> Tagline\n\n## Start Here (Decision Tree)")).toBe(true);
+	expect(router).toContain("## Scoped Bundles");
+	for (const name of ["rs", "js", "ops", "drafts", "full"])
+		expect(router).toContain(`https://doc.moq.dev/llms-${name}.txt`);
+	expect(router).toContain("## Retired / Wrong Names (Do NOT Use)");
+	expect(router).toContain("`moq-native` → `moq-tokio`");
+	expect(router).toContain("`@moq/lite` → `moq-net` + `moq-tokio` / `@moq/net`");
+	expect(contents).toBe(`
 
 ### Setup
 
@@ -165,4 +171,38 @@ Anchored a < b.
 
 test("an include fails the build rather than going missing", () => {
 	expect(() => build({ "a.md": "<!--@include: ./b.md-->\n" }, [])).toThrow("includes");
+});
+
+test("each scope inlines only its own twins, including new packages and nested command pages", () => {
+	const concepts = ["moq-lite", "hang", "identity", "time-addressing"].map((name) => `concept/${name}`);
+	const guides = ["guide/auth", "guide/media"];
+	const rust = ["lib/rs/index", "lib/rs/moq-tokio"];
+	const js = ["lib/js/index", "lib/js/watch"];
+	const ops = [
+		"setup/install",
+		"setup/hosting",
+		"setup/prod",
+		"setup/redundancy",
+		"setup/troubleshooting",
+		"setup/upgrade",
+		"bin/index",
+		"bin/relay/auth",
+	];
+	const drafts = ["draft/index", "draft/moq-lite"];
+	const pages = [...concepts, ...guides, ...rust, ...js, ...ops, ...drafts, "lib/js/api/net", "setup/dev"];
+	const read = build(Object.fromEntries(pages.map((name) => [`${name}.md`, `# ${name}\n`])), []);
+	const bundle = (...names: string[]) =>
+		names
+			.sort((a, b) => a.localeCompare(b))
+			.map((name) => read(`${name.replace(/\/index$/, "")}.md`))
+			.join("\n---\n\n");
+	expect(read("llms-rs.txt")).toBe(bundle(...concepts, ...guides, ...rust));
+	expect(read("llms-js.txt")).toBe(
+		`${bundle(...concepts, ...guides, ...js)}\n---\n\n# TypeScript public signatures\nclass Player<T>\n`,
+	);
+	expect(read("llms-ops.txt")).toBe(bundle(...guides, ...ops));
+	expect(read("llms-drafts.txt")).toBe(bundle(...drafts));
+	expect(read("llms-full.txt")).toBe(bundle(...concepts, ...guides, ...rust, ...js, ...ops, "setup/dev"));
+	expect(read("llms.txt")).toContain("https://doc.moq.dev/draft/moq-lite.md");
+	expect(read("llms.txt")).not.toContain("summary.md");
 });

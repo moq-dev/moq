@@ -2,7 +2,7 @@
 //! loop, so the cost of a re-arm, swept over how many other timers are armed,
 //! shows whether the queue's cost grows with the table.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 mod timers {
 	use std::time::Duration;
 
@@ -51,6 +51,10 @@ mod timers {
 	}
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

@@ -12,10 +12,11 @@ swapping or bumping a backend crate is not a breaking change.
 
 ## Capture
 
-The opt-in `capture` feature exposes the device APIs and their per-platform
-backends. Enable it with `cargo add moq-video --features capture`; the default
-codec-only build accepts frames supplied by the caller and compiles none of the
-device backends. Nothing is needed on the build host either way.
+Enable `capture-camera` for cameras or `capture-screen` for displays, windows
+and apps. Use `cargo add moq-video --features capture` for both. Either feature
+exposes the same capture API. Listing or opening a disabled source returns
+`Error::Unsupported`. The default source is a camera, so screen-only callers
+must set `capture::Config::source`. The default build omits capture entirely.
 
 Per-platform, picked at compile time:
 
@@ -79,6 +80,10 @@ while let Some(frame) = capture.read().await? {
 }
 ```
 
+On macOS, set `DisplaySelection::exclude_self` to leave this process's windows out
+of a display capture, including those it opens later. Elsewhere, opening it fails
+with `Error::Unsupported`.
+
 On Wayland, set `Source::Portal(portal::Selection::new(portal::Kind::Screen))`
 instead and keep that selection for the publication's reopens.
 
@@ -141,6 +146,8 @@ time including one final readback, not end-to-end latency.
 `just rs macos-cursor` compares a separate cursor against a drawn one on an
 unlocked Mac whose terminal may record the screen, and `just rs x11-cursor` does
 so on a virtual X server. The first moves the mouse.
+`just rs macos-exclude-self` checks on such a Mac that a display capture leaves
+out this process's windows.
 
 ## Encode
 

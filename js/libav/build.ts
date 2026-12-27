@@ -9,6 +9,7 @@
 // before swapping into dist/, so readers never see a partial or read-only dist/.
 import { cpSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { validatePackageMetadata } from "../common/package-metadata.ts";
 import { install, lock } from "./stage.ts";
 
 const dir = import.meta.dir;
@@ -24,6 +25,7 @@ try {
 
 // Returns the process exit code, nonzero when `nix build` failed.
 async function build(): Promise<number> {
+	validatePackageMetadata(dir);
 	const dist = join(dir, "dist");
 	const entry = "libav-opus-aac-af.mjs";
 
@@ -42,6 +44,7 @@ async function build(): Promise<number> {
 			entry,
 			populate: async (stage) => cpSync(result, stage, { recursive: true, dereference: true }),
 		});
+		validatePackageMetadata(dist);
 		return 0;
 	}
 

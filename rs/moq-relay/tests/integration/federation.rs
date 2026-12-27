@@ -25,6 +25,9 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// Well past the reader's debounce, after which a claim with no route is withdrawn.
 const SETTLE: Duration = Duration::from_secs(5);
 
+/// How often [`publish`] appends a group.
+const INTERVAL: Duration = Duration::from_millis(100);
+
 /// The tenant every CDN grant is rooted at.
 const TENANT: &str = "tenant-a";
 
@@ -111,20 +114,20 @@ impl Drop for Publisher {
 
 pub(super) fn publish(origin: &origin::Producer, path: &str) -> Publisher {
 	let route = origin.route(path, Default::default()).expect("publish");
-	let track = route
-		.broadcast()
-		.create_track("video", crate::timed())
-		.expect("create track");
+	// A superseded group stays fresh for an interval, which outlasts a round trip. Under the default
+	// of zero, one whose FIN is unacknowledged as the next is appended is reset as stale.
+	let info = crate::timed().with_max_age(INTERVAL);
+	let track = route.broadcast().create_track("video", info).expect("create track");
 	let writer = kio::clock::sim::spawn(async move {
 		for sequence in 0.. {
-			let timestamp = moq_net::Timestamp::from_millis(sequence * 100).unwrap();
+			let timestamp = moq_net::Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
 			let Ok(group) = track.append_group(Frame::new(timestamp, b"hello".as_ref())) else {
 				break;
 			};
 			if group.finish().is_err() {
 				break;
 			}
-			kio::clock::sleep(Duration::from_millis(100)).await;
+			kio::clock::sleep(INTERVAL).await;
 		}
 	});
 	Publisher { _route: route, writer }

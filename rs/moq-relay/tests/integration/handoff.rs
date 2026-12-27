@@ -14,8 +14,10 @@ use kixel_net::{
 	stream::{Acceptor, Claim, Dial, Dialed, Error, Metadata, RecvStream, RefuseCode, SendStream},
 	transport::poll::{RecvStream as _, SendStream as _},
 };
+use moq_net::origin::RouteKind;
 use moq_net::stats::{Presence, Registry, Tier};
 use moq_relay::{Config, Relay};
+use tokio::sync::oneshot;
 
 use crate::{certificate, tunnels::End};
 
@@ -87,6 +89,11 @@ fn presence_in(registry: &Registry, tier: &Tier) -> Presence {
 		.into_iter()
 		.find(|(row, _)| row == tier)
 		.map_or(Presence::default(), |(_, presence)| presence)
+}
+
+/// Sessions of the dialing cluster peer that left the relay behind `registry`.
+fn moved(registry: &Registry) -> u64 {
+	presence_in(registry, &Tier::new(moq_net::Path::from_static(PEER))).sessions_ended
 }
 
 /// Sessions the relay behind `registry` serves now.
@@ -319,9 +326,17 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	next_running.await.unwrap().unwrap();
 }
 
+/// Holds back the first cluster peer to dial a relay, for a replacement slow to establish.
+struct Hold {
+	/// Sent once the peer's dial is waiting for its answer.
+	arrived: oneshot::Sender<()>,
+	/// Admits it.
+	release: oneshot::Receiver<()>,
+}
+
 /// Admit every session to everything, a dial of the root as a cluster peer's. A client's
 /// tunnels say the path it asked for.
-fn admit(relay: &mut Relay) {
+fn admit(relay: &mut Relay, mut hold: Option<Hold>) {
 	let mut admissions = relay.admissions().expect("embedded auth");
 	tokio::spawn(async move {
 		let mut leases = Vec::new();
@@ -331,6 +346,10 @@ fn admit(relay: &mut Relay) {
 			grant.metadata.insert("path".into(), admission.request.path.clone());
 			grant.root = Some(String::new());
 			if admission.request.path == "/" {
+				if let Some(hold) = hold.take() {
+					hold.arrived.send(()).expect("wait for the peer's dial");
+					hold.release.await.expect("release the peer");
+				}
 				grant.link = Some(moq_auth::Link::Peer);
 				grant.tier = Some(PEER.into());
 			}
@@ -345,7 +364,7 @@ fn admit(relay: &mut Relay) {
 struct Feed {
 	name: &'static str,
 	/// Keeps the broadcast announced.
-	_route: moq_net::origin::Route,
+	route: moq_net::origin::Route,
 	track: moq_net::track::Producer,
 	reader: moq_net::track::Subscriber,
 }
@@ -359,7 +378,7 @@ impl Feed {
 		let reader = remote.unwrap().unwrap().track("video").unwrap().subscribe(None).await;
 		let mut feed = Self {
 			name,
-			_route: route,
+			route,
 			track,
 			reader: reader.unwrap(),
 		};
@@ -389,6 +408,18 @@ impl Feed {
 			assert!(group.read_frame().await.unwrap().is_none(), "a second frame");
 			return;
 		}
+	}
+
+	/// Lose the publisher without finishing the track, leaving the reader.
+	fn crash(self) -> moq_net::track::Subscriber {
+		self.reader
+	}
+}
+
+/// Wait for `reader` to end short of its track, as one nothing serves any more does.
+async fn ends(reader: &mut moq_net::track::Subscriber) {
+	while let Ok(group) = reader.recv_group().await {
+		assert!(group.is_some(), "the track finished");
 	}
 }
 
@@ -491,11 +522,34 @@ async fn sessions_keep_the_cluster_as_tunnels_turn_off() {
 	keeps_the_cluster(Backend::Tokio, [true, false]).await;
 }
 
+#[tokio::test]
+async fn sessions_keep_the_cluster_while_its_peer_is_slow_to_move() {
+	slow_to_move(Backend::Tokio, None).await;
+}
+
+#[tokio::test]
+async fn a_broadcast_withdrawn_while_its_peer_is_slow_to_move_ends() {
+	slow_to_move(Backend::Tokio, Some(Loss::Withdrawn)).await;
+}
+
+#[tokio::test]
+async fn a_broadcast_that_crashes_while_its_peer_is_slow_to_move_ends() {
+	slow_to_move(Backend::Tokio, Some(Loss::Crashed)).await;
+}
+
 #[cfg(uring)]
 #[tokio::test]
 async fn sessions_that_stay_on_an_io_uring_relay_keep_the_cluster() {
 	if crate::runtime_uring::supported() {
 		keeps_the_cluster(Backend::Uring, [false, false]).await;
+	}
+}
+
+#[cfg(uring)]
+#[tokio::test]
+async fn io_uring_sessions_keep_the_cluster_while_its_peer_is_slow_to_move() {
+	if crate::runtime_uring::supported() {
+		slow_to_move(Backend::Uring, None).await;
 	}
 }
 
@@ -507,6 +561,31 @@ async fn tunnels_that_stay_on_an_io_uring_relay_keep_the_cluster() {
 	}
 }
 
+/// The dialing peer's `goaway.handover`.
+const HANDOVER: Duration = Duration::from_millis(200);
+/// How long a relay keeps a route whose session closed, for it to come back.
+const DEBOUNCE: Duration = Duration::from_millis(800);
+
+/// How the peer's broadcast goes away while the peer moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loss {
+	/// Unannounced, its publisher still up.
+	Withdrawn,
+	/// Its publisher gone without finishing it.
+	Crashed,
+}
+
+async fn keeps_the_cluster(backend: Backend, kixel: [bool; 2]) {
+	hands_off(backend, kixel, None).await;
+}
+
+/// [`keeps_the_cluster`], the new relay admitting the peer only long after the peer's old
+/// session would have closed had its handover run from the GOAWAY, and the old relay forgotten
+/// its routes. The peer's broadcast may go away meanwhile.
+async fn slow_to_move(backend: Backend, loss: Option<Loss>) {
+	hands_off(backend, [false, false], Some(loss)).await;
+}
+
 /// A publisher and a subscriber that ignore the old relay's GOAWAY stay on it, while the
 /// cluster peer that dialed it moves to the new one. Each still reaches the peer, and the
 /// peer them: the broadcasts read before the handoff and those announced after it. Only
@@ -515,7 +594,9 @@ async fn tunnels_that_stay_on_an_io_uring_relay_keep_the_cluster() {
 ///
 /// `kixel` is whether the old and the new relay take tunnels. Where both do, so does a client
 /// that stays, both ways, and one of the old relay's own then holds the drain by itself.
-async fn keeps_the_cluster(backend: Backend, kixel: [bool; 2]) {
+///
+/// `slow` is whether the peer is [`slow_to_move`], and what it loses meanwhile.
+async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>>) {
 	kio::clock::host_time(); // real relays on real sockets
 	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
@@ -530,7 +611,7 @@ async fn keeps_the_cluster(backend: Backend, kixel: [bool; 2]) {
 	let tunnels = on_old && on_new;
 
 	let mut old = Relay::load(config(on_old)).await.unwrap().with_signals(false);
-	admit(&mut old);
+	admit(&mut old, None);
 	let old_tunnels = old.cluster().tunnels().cloned();
 	let addr = old.quic_addr().unwrap();
 	let old_id = old.cluster().id();
@@ -549,14 +630,14 @@ async fn keeps_the_cluster(backend: Backend, kixel: [bool; 2]) {
 	config_peer.connect.websocket.enabled = Some(false);
 	// A session counts as healthy at once, so the GOAWAY moves it however fast the test is.
 	config_peer.connect.backoff.healthy = Some(Duration::from_millis(1).into());
-	config_peer.connect.goaway.handover = Some(Duration::from_millis(200).into());
+	config_peer.connect.goaway.handover = Some(HANDOVER.into());
 	config_peer.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("https://{addr}/"))];
 	config_peer.kixel.enabled = on_old || on_new;
 	if config_peer.kixel.enabled {
 		config_peer.kixel.metadata.insert("service".into(), "peer".into());
 	}
 	let mut peer = Relay::load(config_peer).await.unwrap().with_signals(false);
-	admit(&mut peer);
+	admit(&mut peer, None);
 	let peer_tunnels = peer.cluster().tunnels().cloned();
 	let peer_origin = peer.cluster().origin.clone();
 	let peer_trigger = peer.shutdown_trigger().clone();
@@ -581,7 +662,13 @@ async fn keeps_the_cluster(backend: Backend, kixel: [bool; 2]) {
 	let clients = 2 + u64::from(tunnels);
 
 	let mut new = Relay::load(config(on_new)).await.unwrap().with_signals(false);
-	admit(&mut new);
+	let (arrived, arrival) = oneshot::channel();
+	let (release, released) = oneshot::channel();
+	let hold = Hold {
+		arrived,
+		release: released,
+	};
+	admit(&mut new, slow.map(|_| hold));
 	assert_eq!(new.quic_addr(), Some(addr));
 	// A relay never uses a route that names its own ID, so one shared across the handoff
 	// would have each relay refuse the other's.
@@ -593,15 +680,46 @@ async fn keeps_the_cluster(backend: Backend, kixel: [bool; 2]) {
 	drained(&publisher).await;
 	drained(&subscriber).await;
 
+	let lost = slow.flatten();
+	if slow.is_some() {
+		arrival.await.expect("the peer dials the new relay");
+		// Real time has to pass: nothing marks a deadline that must not fire.
+		kio::clock::sleep((HANDOVER + DEBOUNCE) * 2).await;
+		outward.reads().await;
+		inward.reads().await;
+		match lost {
+			None => {}
+			Some(Loss::Withdrawn) => {
+				let mut routes = subscribed.consume().routes();
+				inward.route.withdraw();
+				while kio::wait(|waiter| routes.poll_next(waiter)).await.unwrap().kind != RouteKind::End {}
+				// Tracks in flight outlive the route, for as long as the session they came on.
+				inward.reads().await;
+			}
+			Some(Loss::Crashed) => {
+				// The session the peer is leaving takes new broadcasts until it has moved.
+				let next = Feed::start("next", &peer_origin, &subscribed).await;
+				let mut reader = std::mem::replace(&mut inward, next).crash();
+				ends(&mut reader).await;
+			}
+		}
+		assert_eq!(moved(&old_stats), 0, "the peer left before the new relay admitted it");
+		release.send(()).unwrap();
+	}
+
 	// The peer leaves within `goaway.handover`, so nothing reaches it from the old relay
 	// but through the new one.
-	while presence_in(&old_stats, &Tier::new(moq_net::Path::from_static(PEER))).sessions_ended == 0 {
+	while moved(&old_stats) == 0 {
 		kio::clock::sleep(Duration::from_millis(5)).await;
 	}
 	assert_eq!(active(&old_stats), clients, "a client left the old relay");
 
 	outward.reads().await;
-	inward.reads().await;
+	match lost {
+		// Nothing announces it for its reader to resume from.
+		Some(Loss::Withdrawn) => ends(&mut inward.reader).await,
+		_ => inward.reads().await,
+	}
 	let later = Feed::start("later/outward", &published, &peer_origin).await;
 	let after = Feed::start("later/inward", &peer_origin, &subscribed).await;
 	// The client's tunnels to the moved peer and back, and one of the old relay's own.
@@ -835,12 +953,14 @@ async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	// Past the default healthy bar, so the reset reconnects rather than ending the loop.
 	kio::clock::sleep(Duration::from_secs(1)).await;
 
-	new.kill().await.unwrap();
-	// Reset, rather than left to its idle timeout, which no test reaches.
 	let monitor = orphan.monitor();
 	let mut seen = monitor.state();
-	while !matches!(seen.phase, moq_tokio::connection::Phase::Disconnected { .. }) {
-		seen = monitor.state_changed(seen.revision).await.unwrap();
+	let before = seen.disconnects;
+	new.kill().await.unwrap();
+	// A redial can hide the disconnected phase before kill returns. The drop
+	// still counts, and the idle timeout outlasts the test.
+	while seen.disconnects == before {
+		seen = monitor.lifecycle_changed(seen.lifecycle_revision).await.unwrap();
 	}
 	// Reap the draining relay before exiting; `kill_on_drop` only signals it without waiting,
 	// which can leave inherited stdio handles open past test exit under nextest.

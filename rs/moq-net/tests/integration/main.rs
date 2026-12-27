@@ -68,6 +68,7 @@ mod push;
 mod range_anchors;
 mod range_table;
 mod range_union_fit;
+mod refused_with_skip;
 mod relay_upstream_close;
 mod remove_fetch;
 mod request_caps;

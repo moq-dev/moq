@@ -45,13 +45,10 @@ use objc2_foundation::{
 	NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol, NSString,
 };
 
+use super::channel::FIRST_FRAME_TIMEOUT;
 use super::surface::surface_frame;
 use super::{Camera, Config, FrameChannel, Rotation, Stream};
 use crate::Error;
-
-/// How long `open` waits for the first frame before assuming the camera never
-/// started (e.g. permission denied). An interrupted session waits on.
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long to wait for the user to answer the camera-permission prompt the
 /// first time capture runs.
@@ -718,8 +715,8 @@ define_class!(
 			sample_buffer: &CMSampleBuffer,
 			_connection: &AVCaptureConnection,
 		) {
-			if let Some(frame) = surface_frame(sample_buffer) {
-				self.ivars().chan.push(frame);
+			if let Some((frame, captured)) = surface_frame(sample_buffer) {
+				self.ivars().chan.push_at(frame, captured);
 			}
 		}
 	}

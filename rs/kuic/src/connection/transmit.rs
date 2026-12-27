@@ -405,6 +405,7 @@ impl<R: Route> Conn<R> {
 				// §13.2.4), and a PING riding an ACK saves the datagram the keep-alive timer would send
 				if DATA && can_send.acks && !can_send.other && !close && self.wants_proof(now) {
 					self.paths[path].spaces[space_id].ping_pending = true;
+					self.paths[path].spaces[space_id].immediate_ack_pending |= self.peer_supports_ack_frequency();
 					can_send.other = true;
 				}
 			}
@@ -1098,6 +1099,8 @@ impl<R: Route> Conn<R> {
 			&& p.data.challenge.is_none()
 			&& !send_blocked
 			&& !rate_blocked
+			// Rebinding can change DF support on every path. Keep tracking probes already in flight.
+			&& self.allow_mtud
 			&& let Some(probe_size) = p.data.mtud.poll_transmit(now)
 			&& self.mtu_probe_cleared(now, path, probe_size)
 		{

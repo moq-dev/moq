@@ -164,7 +164,7 @@ async fn a_push_during_admission_reaches_the_admitted_session() {
 	use futures_util::FutureExt;
 
 	let registry = Registry::new();
-	let registration = registry.admitting(request("abc", "/room", "127.0.0.1:1"));
+	let registration = registry.admitting(request("abc", "/room", "127.0.0.1:1"), None);
 	assert!(registry.list(&Filter::default()).is_empty());
 	assert_eq!(registry.revalidate(&Filter::default()), ["abc"]);
 
@@ -172,7 +172,7 @@ async fn a_push_during_admission_reaches_the_admitted_session() {
 	assert_eq!(registry.list(&Filter::default()).len(), 1);
 	assert!(registration.nudged().now_or_never().is_some());
 
-	drop(registry.admitting(request("refused", "/room", "127.0.0.1:1")));
+	drop(registry.admitting(request("refused", "/room", "127.0.0.1:1"), None));
 	assert_eq!(registry.revalidate(&Filter::default()), ["abc"]);
 }
 

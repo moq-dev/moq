@@ -5,7 +5,7 @@ use std::io;
 use super::cgroup::Limit;
 
 /// Physical memory installed, and what could still be taken without swapping.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn memory() -> io::Result<Limit> {
 	let meminfo = std::fs::read_to_string("/proc/meminfo")?;
 	parse(&meminfo).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "/proc/meminfo lists no memory"))
@@ -13,7 +13,7 @@ pub(super) fn memory() -> io::Result<Limit> {
 
 /// Parse `/proc/meminfo` contents, whose values are in KiB. Linux before 3.14 lists no
 /// `MemAvailable`, where `MemFree` stands in: it counts no page cache, so it reads low.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse(meminfo: &str) -> Option<Limit> {
 	let field = |key: &str| -> Option<u64> {
 		let value = meminfo
@@ -30,7 +30,7 @@ fn parse(meminfo: &str) -> Option<Limit> {
 
 /// Physical memory installed, and what could still be taken without swapping: the active,
 /// inactive, and free pages, which XNU calls available non-compressed memory.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) fn memory() -> io::Result<Limit> {
 	/// The host port, looked up once because every lookup takes another reference to it.
 	#[expect(deprecated, reason = "one call does not earn a dependency on mach2")]
@@ -93,6 +93,17 @@ pub(super) fn memory() -> io::Result<Limit> {
 		total: status.ullTotalPhys,
 		available: status.ullAvailPhys,
 	})
+}
+
+/// BSDs and other hosts without a memory probe can use a fixed cache budget.
+/// Disable headroom and set pins and any capacity in bytes to avoid the probe.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+pub(super) fn memory() -> io::Result<Limit> {
+	Err(io::Error::new(
+		io::ErrorKind::Unsupported,
+		"host memory inspection is unavailable on this platform. Set cache.headroom = \"none\" \
+		 and cache.pins in bytes. For a byte cap, set cache.capacity in bytes. Avoid percentages.",
+	))
 }
 
 #[cfg(test)]

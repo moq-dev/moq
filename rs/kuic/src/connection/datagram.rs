@@ -43,8 +43,8 @@ impl Datagrams<'_> {
 	/// the oldest datagram of the lowest-priority group is dropped, and this datagram is dropped
 	/// instead once it is the one to go.
 	///
-	/// Each chunk of `data` is taken with [`Buf::copy_to_bytes`], so a header chained in front
-	/// of a [`Bytes`] payload costs no copy of the payload.
+	/// Small leading chunks are stored inline. The remaining chunks are taken with
+	/// [`Buf::copy_to_bytes`], so a chained header costs no copy of the final [`Bytes`] payload.
 	///
 	/// Fails with [`Error::ConnectionLost`] once the connection is lost, even while its close
 	/// is still being written, [`Error::Unsupported`] when datagrams are disabled locally or by

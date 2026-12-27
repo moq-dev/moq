@@ -38,9 +38,8 @@ pub struct Options {
 	/// Defaults to [`Allocator::unlimited`](moq_net::bandwidth::Allocator::unlimited),
 	/// which reserves nothing and leaves every sender at its configured rate.
 	///
-	/// Audio reserves but does not follow its share: Opus can retune live and PCM
-	/// can't at all, and at `hang`'s priorities audio outranks video, so it is only
-	/// ever squeezed on a link that can't carry audio alone.
+	/// In `publish_capture`, Opus follows its share up to the configured bitrate.
+	/// Other codecs keep their opening rate.
 	pub bandwidth: moq_net::bandwidth::Allocator,
 	/// The time between join points: the minimum audio carried by each group. The
 	/// packet that reaches it closes the group, and the next packet opens a new one,
@@ -598,7 +597,19 @@ impl Producer {
 			let _ = encoder.set_bitrate(previous);
 			return Err(err.into());
 		}
-		self.bitrate = encoder.bitrate();
+		self.report_bitrate()
+	}
+
+	/// Apply a capture grant without editing the advertised ceiling.
+	#[cfg(feature = "capture")]
+	pub(super) fn adapt_bitrate(&mut self, bitrate: moq_net::bandwidth::Rate) -> Result<(), Error> {
+		self.check()?;
+		self.encoder.set_bitrate(bitrate)?;
+		self.report_bitrate()
+	}
+
+	fn report_bitrate(&mut self) -> Result<(), Error> {
+		self.bitrate = self.encoder.bitrate();
 		self.track.live()?.report_bitrate(self.bitrate);
 		Ok(())
 	}

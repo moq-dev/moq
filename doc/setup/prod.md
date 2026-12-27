@@ -78,7 +78,14 @@ The drop-in runs `moq-relay --handoff-supervise` with `RestartKillSignal=SIGUSR2
 
 ## Scaling out
 
-Connect relays into a [cluster](/bin/relay/cluster) for multi-region fan-out and redundancy, placing clients behind DNS, anycast, or a load balancer probing [`/ready`](/bin/relay/http#public), which fails once a relay starts draining (`/health` is for liveness). For managed infrastructure, see [moq.pro](https://moq.pro).
+[Measure idle memory and delivery cost](/benchmarks#relay-sizing) on your
+hardware, then simulate a reconnect burst. The [weekly scorecard](https://git.moq.dev/bench/)
+tracks in-memory rounds. Budget egress for the bitrate each viewer receives.
+
+For multi-region fan-out and redundancy, [cluster relays](/bin/relay/cluster)
+behind DNS, anycast, or a load balancer. Probe [`/ready`](/bin/relay/http#public)
+to exclude draining relays. Use `/health` for liveness. For managed infrastructure,
+see [moq.pro](https://moq.pro).
 
 ## Verify
 

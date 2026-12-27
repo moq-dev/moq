@@ -552,6 +552,19 @@ impl Consumer {
 		})
 	}
 
+	/// The most frames a copy of group `key` cached here, even a failed one, shows it holds, if
+	/// past `at`, to a reader at `index`; see [`group::Handle::shown_past`].
+	pub(in super::super) fn shown_past(&self, key: u64, at: usize, index: usize) -> Option<usize> {
+		if let Some(serving) = self.serving() {
+			return serving.shown_past(key, at, index);
+		}
+		self.with_state(|state| {
+			let state = state?.read();
+			let slot = state.data.lookup.get(&key)?;
+			slot.copies().filter_map(|copy| copy.shown_past(at, index)).max()
+		})
+	}
+
 	/// The live arrivals of the track this handle reads now, without joining its demand.
 	// This batch view avoids per-fetch ledger copies and locks in the session.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
@@ -640,8 +653,33 @@ impl Consumer {
 		}
 	}
 
+	/// The hand-off of the frames held of group `key` from its first: those of the copy cached, or
+	/// lent for one still to arrive.
+	#[cfg(feature = "async")]
+	fn held_head(&self, key: u64) -> Option<(u64, Arc<group::Handoff>)> {
+		let held = |handoff: Arc<group::Handoff>| Some((handoff.extent()?.frames_from_first()?, handoff));
+		(self.peek_group(key).and_then(|group| held(group.handoff())))
+			.or_else(|| self.with_state(|state| state?.read().loan(key)).and_then(held))
+	}
+
+	/// How many frames of group `key` it holds from the first, or was lent for one still to arrive.
+	#[cfg(feature = "async")]
+	pub(crate) fn head_frames(&self, key: u64) -> Option<u64> {
+		self.held_head(key).map(|(frames, _)| frames)
+	}
+
+	/// Take the head `from`, another copy of the track, holds of group `key` for one that arrives
+	/// here past its first frame, returning how many frames wait for it: `None` when `from` holds
+	/// none, or this copy needs none or has no room.
+	#[cfg(feature = "async")]
+	pub(crate) fn borrow_head(&self, key: u64, from: &Self) -> Option<u64> {
+		let (_, head) = from.held_head(key)?;
+		self.lend_head(key, &head);
+		self.lent_frames(key)
+	}
+
 	/// How many frames of group `key` wait here for a copy that starts past its first to take.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(feature = "async")]
 	pub(in super::super) fn lent_frames(&self, key: u64) -> Option<u64> {
 		self.with_state(|state| state?.read().peek_lent(key)?.extent.frames_from_first())
 	}
@@ -1142,6 +1180,14 @@ impl Consumer {
 			.unwrap_or(end)
 	}
 
+	/// Whether the group cached at `key` spans `time`; see [`TrackState::spans`].
+	pub(in super::super) fn spans(&self, key: u64, time: u64) -> Option<bool> {
+		if let Some(serving) = self.serving() {
+			return serving.spans(key, time);
+		}
+		self.with_state(|state| state?.read().spans(key, time))
+	}
+
 	/// The runs of `keys` outside the span of every group held whole, where one may still start.
 	pub(in super::super) fn outside_spans(&self, keys: ops::Range<u64>) -> Vec<ops::Range<u64>> {
 		if let Some(serving) = self.serving() {
@@ -1335,6 +1381,16 @@ impl Consumer {
 			return serving.max_age_bound();
 		}
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().max_age_bound()))
+	}
+
+	/// The group its cache cannot be judged below for a finite budget, 0 when it can be
+	/// throughout; see [`TrackState::cache_floor`].
+	pub(crate) fn live_floor(&self) -> u64 {
+		if let Some(serving) = self.serving() {
+			return serving.live_floor();
+		}
+		self.with_state(|state| state?.read().data.upstream.live_floor)
+			.unwrap_or(0)
 	}
 
 	/// Like [`Self::max_age_bound`], distinguishing an unresolved track (`None`) from a resolved
@@ -1890,9 +1946,13 @@ impl kio::Task for Fetching {
 					let polled = fetch.poll_answer(waiter);
 					// Created in the meantime: fetch from the track that took the request over,
 					// which wakes this as it does.
-					match fetch.moved() {
-						Some(moved) => *fetch = moved,
-						None => break ready!(polled),
+					if let Some(moved) = fetch.moved() {
+						*fetch = moved;
+						continue;
+					}
+					match polled {
+						Poll::Ready(Err(_)) if fetch.lapsed() => *fetch = fetch.again(fetch.state.clone()),
+						polled => break ready!(polled),
 					}
 				};
 				// Taken, so a batch fill can serve its next group even if the caller
@@ -1979,6 +2039,18 @@ impl CachedFetch {
 			return None;
 		}
 		let state = self.state.read().data.successor.clone()?.consume();
+		Some(self.again(state))
+	}
+
+	/// Whether the group landed and was evicted before the fill this joined answered it, with
+	/// room for a fill of its own to hold it this time.
+	fn lapsed(&self) -> bool {
+		(self.result.as_ref()).is_some_and(|join| join.outcome().read().is_lapsed(self.key))
+			&& (self.state.read().unholdable(self.key..self.key + 1)).is_empty()
+	}
+
+	/// The same fetch, made of `state` now.
+	fn again(&self, state: kio::Consumer<TrackState>) -> Self {
 		let opened = state.read().cache.pool().now_wall();
 		let request = FetchOptions {
 			options: group::Fetch {
@@ -1988,11 +2060,10 @@ impl CachedFetch {
 			},
 			end: self.frame_end,
 		};
-		let moved = Self::new(state, self.key, request, opened);
-		Some(Self {
+		Self {
 			judges_drift: self.judges_drift,
-			..moved
-		})
+			..Self::new(state, self.key, request, opened)
+		}
 	}
 
 	fn poll_answer(&self, waiter: &kio::Waiter) -> Poll<Result<group::Consumer>> {
@@ -2071,6 +2142,8 @@ impl CachedFetch {
 		// closing without an answer means its handlers went away.
 		let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
 			Some(err) => Poll::Ready((err.clone(), None)),
+			// Produced, so a miss would be a lie.
+			None if outcome.is_lapsed(key) => Poll::Ready((Error::Stream(StreamError::Evicted), None)),
 			None if outcome.is_accepted(key) => {
 				Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
 			}

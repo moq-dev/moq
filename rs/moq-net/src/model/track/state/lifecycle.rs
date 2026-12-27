@@ -19,6 +19,7 @@ impl TrackState {
 	/// pin the cache (and its frame buffers) forever.
 	pub(in crate::model::track) fn close_cache(&mut self) {
 		self.cache.end_largest();
+		self.carry_held();
 		let c = &mut self.data;
 		if let Some(latest) = c.latest_group
 			&& let Some(slot) = c.lookup.get(&latest)
@@ -48,6 +49,8 @@ impl TrackState {
 		self.release_ingress();
 		// Nothing arrives after this to take a lent head.
 		*self.data.copies.lent.get_mut().unwrap_or_else(PoisonError::into_inner) = Lent::default();
+		// Before the open groups go, one of which an earlier copy may have had whole.
+		self.carry_held();
 		let resume = self.resume_position();
 		self.data.torn = self.written();
 		let groups = {
@@ -403,12 +406,16 @@ impl TrackState {
 		self.unknown_tail().or_else(pending).into_iter()
 	}
 
-	/// Keep which of [`Self::tail_asks`] `starts` answers: a copy that ended learns its final
-	/// group once, as a cold one does, where another answer stands only while a reader asks.
-	pub(in crate::model::track) fn answer_tail(&mut self, starts: &BTreeMap<u64, TimeStart>) {
-		let answered: Vec<u64> = (self.tail_asks())
+	/// Which of [`Self::tail_asks`] `starts` answers.
+	pub(in crate::model::track) fn tail_answers(&self, starts: &BTreeMap<u64, TimeStart>) -> Vec<u64> {
+		(self.tail_asks())
 			.filter(|time| (starts.get(time)).is_some_and(|start| start.containing(*time).is_some()))
-			.collect();
+			.collect()
+	}
+
+	/// Keep the [`Self::tail_answers`]: a copy that ended learns its final group once, as a cold
+	/// one does, where another answer stands only while a reader asks.
+	pub(in crate::model::track) fn answer_tail(&mut self, answered: Vec<u64>) {
 		// One below the largest is never asked again, so an upstream naming ever later ones holds none.
 		let largest = self.cache.largest().map_or(0, |largest| largest.group);
 		let kept = &mut self.data.upstream.tail_answered;
@@ -615,13 +622,41 @@ impl TrackState {
 		(self.data.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.finished_holding(frames)))
 	}
 
-	/// Move [`Eviction::cut`]'s low end past the keys resolved now, before the cache or the drops
-	/// forget what resolved them.
+	/// Trim both ends of the reclaimed span. A later group can be restored before
+	/// the first, letting readers that start there drain. Jump whole runs of final
+	/// drops and skips, regardless of how far apart the group keys are.
+	fn unresolved_cut(&self) -> Option<ops::RangeInclusive<u64>> {
+		let from = self.cut_from()?;
+		let mut through = *self.data.eviction.cut.as_ref()?.end();
+		while through > from {
+			if let Some(run) = self.data.drops.gone.get(&through) {
+				through = run.start.checked_sub(1)?;
+			} else if self.restores(through) {
+				through -= 1;
+			} else {
+				break;
+			}
+		}
+		Some(from..=through)
+	}
+
+	/// Retire resolved keys before the cache or the drops forget what resolved them.
 	pub(in crate::model::track) fn retire_cut(&mut self) {
-		self.data.eviction.cut = match (self.cut_from(), self.data.eviction.cut.take()) {
-			(Some(from), Some(cut)) => Some(from..=*cut.end()),
-			_ => None,
-		};
+		self.data.eviction.cut = self.unresolved_cut();
+	}
+
+	/// The settled part of a received copy starts past the last group still holding
+	/// the end open. The wire accounted for arrivals, including groups since evicted.
+	/// As in [`Self::is_settled`], count both reclaimed cuts and slots still open here.
+	pub(in crate::model::track) fn drained_from(&self) -> Option<u64> {
+		let end = self.outcome.end()?;
+		if end.settled() || end.tail != TailState::Settled {
+			return None;
+		}
+		let fin = end.at.final_key()?;
+		let cut = self.unresolved_cut().map(|cut| *cut.end());
+		let open = self.unsettled_below(fin).map(|slot| slot.group.start).max();
+		cut.max(open)?.checked_add(1).filter(|&from| from < fin)
 	}
 
 	/// Record that the end settled before a write that could reopen it: an abort, a late
@@ -834,6 +869,9 @@ impl TrackState {
 			self.evict_group(key, err.clone());
 		}
 		// Nor does anything it let go of bound this track's groups or edge.
+		if let Some(carry) = self.data.carry.get() {
+			carry.clear();
+		}
 		self.data.eviction.departed.clear();
 		self.data
 			.stamps
@@ -944,8 +982,9 @@ impl TrackState {
 
 	/// Whether this copy answers `subscription` whole from what it holds, with nothing to fill it:
 	/// an [exact bounded](Subscription::exact_bounded) read whose every group up to each range's
-	/// end, or the track's declared end, it holds whole or knows was never produced. Walks only
-	/// the groups held and the runs given up, so a wide range costs no more than the cache holds.
+	/// end, or the track's declared end, it holds whole within the publisher's max age or knows
+	/// was never produced. Walks only the groups held and the runs given up, so a wide range
+	/// costs no more than the cache holds.
 	pub(in crate::model) fn holds_read(&self, subscription: &Subscription) -> bool {
 		let last = |end: u64| {
 			self.final_key()
@@ -961,7 +1000,7 @@ impl TrackState {
 				};
 				while at <= end {
 					// A group held whole spans every time up to its end, where the next begins.
-					at = match self.data.lookup.get(&at).filter(|slot| slot.holds_whole()) {
+					at = match (self.data.lookup.get(&at)).filter(|slot| slot.holds_whole() && !self.lapsed(at)) {
 						Some(slot) => match slot.end().filter(|&next| next > at).or_else(|| at.checked_add(1)) {
 							Some(next) => next,
 							None => return true,
