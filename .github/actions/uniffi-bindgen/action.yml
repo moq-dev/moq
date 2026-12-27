@@ -21,7 +21,7 @@ runs:
         case "$GENERATOR" in
           cpp)
             repo=https://github.com/kixelated/uniffi-bindgen-cpp
-            rev=6ea9f9bb764e2f9e753ff2bb623e899598df7960 # v0.11.0-kixelated.8+v0.32.2
+            rev=a359f90b1acfdc56d2387349e0f7b9889aa9c635 # v0.11.0-kixelated.9+v0.32.2
             ;;
           go)
             repo=https://github.com/kixelated/uniffi-bindgen-go

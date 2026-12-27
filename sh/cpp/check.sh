@@ -90,8 +90,10 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 
 run() {
-    if [[ "$(uname -s)" == Darwin ]]; then check_static "$1/$2"; fi
-    if [[ -x "$1/$2" ]]; then "$1/$2"; else "$1/Release/$2.exe"; fi
+    local dir=$1 name=$2
+    shift 2
+    if [[ "$(uname -s)" == Darwin ]]; then check_static "$dir/$name"; fi
+    if [[ -x "$dir/$name" ]]; then "$dir/$name" "$@"; else "$dir/Release/$name.exe" "$@"; fi
 }
 
 # Every check below only reads $prefix, so they run at once, each writing to a log of its own.
@@ -127,6 +129,7 @@ build_std() {
     "${cmake_command[@]}" -S moq/test -B "$build/test-$1" -DCMAKE_BUILD_TYPE= -DCMAKE_CXX_STANDARD="$1" -DCMAKE_PREFIX_PATH="$prefix"
     "${cmake_command[@]}" --build "$build/test-$1" --config Release --parallel
     run "$build/test-$1" probe
+    run "$build/test-$1" probe truncated-bytes
 }
 test_17() {
     build_std 17
