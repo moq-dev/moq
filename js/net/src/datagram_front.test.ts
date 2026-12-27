@@ -272,6 +272,7 @@ for (const seen of [true, false]) {
 		const reader = new Reading(join(front));
 		expect(await reader.next()).toBe("pending");
 		a.track.finish();
+		front.moved();
 		a.upstream.broadcast.close();
 		if (seen) expect(await reader.next()).toBe("pending");
 		front.conclude();

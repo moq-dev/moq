@@ -455,7 +455,7 @@ impl Reading {
 	fn ask(&self) {
 		let _hold = kio::hold();
 		// Claimed under the table's lock, so the latest claim is of the latest source.
-		let (source, turn, stats, mut priority, delegated, left) = {
+		let (source, turn, stats, mut priority, mut delegated, left) = {
 			let table = self.front.0.lock();
 			let Some(source) = table.source.as_ref() else { return };
 			let mut state = self.slot.lock();
@@ -497,6 +497,12 @@ impl Reading {
 			if state.turn != turn {
 				drop(state);
 				return;
+			}
+			if state.delegated && !delegated {
+				delegated = true;
+				drop(state);
+				let _ = reader.delegate();
+				continue;
 			}
 			if state.priority == priority {
 				state.join(reader, false);
@@ -604,7 +610,7 @@ impl Reading {
 				let left = state.detach();
 				state.lost = Some(end);
 				// News that came before the loss will not come again.
-				let again = state.asked != (table.epoch, table.moves);
+				let again = !closing && state.asked != (table.epoch, table.moves);
 				drop(state);
 				((left, None), again)
 			}

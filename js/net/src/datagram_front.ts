@@ -220,7 +220,7 @@ export class DatagramFront {
 		if (verdict === "lose") {
 			follower.lost = end;
 			// News that came before the loss will not come again.
-			if (follower.asked === this.#moves) return;
+			if (follower.asked === this.#moves || source.from.closed.peek() !== undefined) return;
 		} else {
 			follower.retried = end ?? undefined;
 		}

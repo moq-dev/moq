@@ -245,6 +245,7 @@ async fn a_finish_as_the_route_leaves_ends_cleanly() {
 		let mut reader = rig.join();
 		assert!(recv(&mut reader).is_pending());
 		from_a.finish();
+		rig.front.selected(false, true);
 		a.broadcast.close();
 		if seen {
 			assert!(recv(&mut reader).is_pending());
