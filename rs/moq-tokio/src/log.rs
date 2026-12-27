@@ -3,7 +3,7 @@ use serde_with::DisplayFromStr;
 use tracing::Level;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Registry;
-use tracing_subscriber::filter::FilterFn;
+use tracing_subscriber::filter::{FilterFn, Targets};
 #[cfg(any(not(target_os = "android"), test))]
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, Layered, SubscriberExt};
@@ -50,21 +50,24 @@ pub struct Log {
 	pub format: LogFormat,
 }
 
-/// [`Log`]'s filter.
+/// The directives from `RUST_LOG`, or the configured level.
 #[cfg(feature = "env-filter")]
-type Filter = tracing_subscriber::EnvFilter;
-/// [`Log`]'s filter.
+type Directives = tracing_subscriber::EnvFilter;
 #[cfg(not(feature = "env-filter"))]
-type Filter = tracing_subscriber::filter::Targets;
+type Directives = Targets;
 
-/// The registry under [`Log`]'s filter, or a layer holding it, and [`hides_camera_urls`].
-type Filtered<F = Filter> = Layered<FilterFn, Layered<F, Registry>>;
+/// All subscribers enforce the hard caps, regardless of the reloadable filter.
+type Capped = Layered<FilterFn, Registry>;
+
+/// Reload explicit QUIC overrides together with the directives they came from.
+type Filter = Layered<QuicCaps, Directives, Capped>;
+type Filtered<F = Filter> = Layered<F, Capped>;
 
 /// Changes the level of the subscriber [`Log::init_handle`] installed.
 ///
 /// Dropping it leaves the subscriber logging at its last level.
 #[derive(Debug)]
-pub struct LogHandle(tracing_subscriber::reload::Handle<Filter, Registry>);
+pub struct LogHandle(tracing_subscriber::reload::Handle<Filter, Capped>);
 
 impl LogHandle {
 	/// Log at `level` and below from now on. `RUST_LOG` still overrides it, as for [`Log::init`].
@@ -103,6 +106,8 @@ impl Log {
 	///
 	/// `RUST_LOG` overrides the configured level. Without the `env-filter` feature it
 	/// takes only levels and `target=level` directives, and errors on anything else.
+	/// To log QUIC above info, name the target explicitly, e.g.
+	/// `RUST_LOG=info,kuic=debug,moq_tokio::quic::driver=trace`.
 	/// Logs go to stderr, or to
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
@@ -161,42 +166,26 @@ impl Log {
 		Ok(subscriber(self.filter(rust_log)?, output))
 	}
 
-	/// `RUST_LOG`, else the configured level, under [`CAPS`].
-	#[cfg(feature = "env-filter")]
 	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
-		use tracing_subscriber::filter::Targets;
-
-		let rust_log = rust_log.unwrap_or_default();
-		let mut filter = tracing_subscriber::EnvFilter::builder()
+		#[cfg(feature = "env-filter")]
+		let directives = Directives::builder()
 			.with_default_directive(self.level().into())
-			.parse_lossy(rust_log);
-		// What applies to a target whatever its spans and fields, to cap. Like `parse_lossy`, skip
-		// what does not parse, and take the level only when nothing is left.
-		let directives: Vec<&str> = rust_log
-			.split(',')
-			.filter(|directive| {
-				!directive.is_empty() && directive.parse::<tracing_subscriber::filter::Directive>().is_ok()
-			})
-			.collect();
-		let targets = match directives.is_empty() {
-			true => Targets::new().with_default(self.level()),
-			false => directives
-				.into_iter()
-				.filter(|directive| !directive.contains(['[', '{']))
-				.collect::<Vec<_>>()
-				.join(",")
-				.parse()?,
-		};
-		for (target, level) in caps(&targets) {
-			filter = filter.add_directive(format!("{target}={level}").parse()?);
-		}
-		Ok(filter)
-	}
+			.parse_lossy(rust_log.unwrap_or_default());
+		#[cfg(not(feature = "env-filter"))]
+		let directives = targets(rust_log, self.level())?;
 
-	/// `RUST_LOG`, else the configured level, under [`CAPS`].
-	#[cfg(not(feature = "env-filter"))]
-	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
-		targets(rust_log, self.level())
+		// Only plain QUIC target directives raise the ceiling. The full filter still
+		// decides whether to log, including any span and field directives.
+		let overrides = rust_log
+			.unwrap_or_default()
+			.split(',')
+			.map(str::trim)
+			.filter(|directive| !directive.contains(['[', '{']))
+			.filter_map(|directive| directive.parse::<Targets>().ok())
+			.flatten()
+			.filter(|(target, _)| is_quic(target))
+			.collect();
+		Ok(directives.and_then(QuicCaps(overrides)))
 	}
 }
 
@@ -206,19 +195,19 @@ impl Log {
 /// there, a `log::log_enabled!` it refuses also drops the thread's next event.
 fn subscriber<F, L>(filter: F, output: L) -> impl tracing::Subscriber + Send + Sync + use<F, L>
 where
-	F: tracing_subscriber::Layer<Registry> + Send + Sync,
+	F: tracing_subscriber::Layer<Capped> + Send + Sync,
 	L: tracing_subscriber::Layer<Filtered<F>> + Send + Sync,
 {
 	tracing_subscriber::registry()
+		.with(FilterFn::new(within_caps as fn(&tracing::Metadata<'_>) -> bool))
 		.with(filter)
-		.with(FilterFn::new(hides_camera_urls as fn(&tracing::Metadata<'_>) -> bool))
 		.with(output)
 }
 
 /// Where this process logs: logcat on Android, so ADB and Android Studio show it, else stderr.
 fn process_output<F>(log: &Log) -> crate::Result<Box<dyn Layer<Filtered<F>> + Send + Sync + 'static>>
 where
-	F: tracing_subscriber::Layer<Registry> + Send + Sync,
+	F: tracing_subscriber::Layer<Capped> + Send + Sync,
 {
 	#[cfg(target_os = "android")]
 	{
@@ -434,7 +423,7 @@ where
 	}
 }
 
-/// The `Targets` filter for a `RUST_LOG` value, else `level`, under [`CAPS`].
+/// The `Targets` filter for a `RUST_LOG` value, else `level`.
 ///
 /// Empty directives, such as a trailing comma leaves, are skipped: `Targets` would read
 /// one as a global `error`. A span or field filter is an error: `Targets` would read
@@ -443,9 +432,7 @@ where
 	all(feature = "env-filter", not(test)),
 	expect(dead_code, reason = "only the build without env-filter logs through it")
 )]
-fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_subscriber::filter::Targets> {
-	use tracing_subscriber::filter::Targets;
-
+fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<Targets> {
 	let directives: Vec<&str> = rust_log
 		.unwrap_or_default()
 		.split(',')
@@ -457,33 +444,38 @@ fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_
 			"{directive}: span and field filters need the moq-tokio `env-filter` feature"
 		)));
 	}
-	let targets = match directives.is_empty() {
+	Ok(match directives.is_empty() {
 		true => Targets::new().with_default(level),
-		false => directives.join(",").parse::<Targets>()?,
-	};
-	let caps = caps(&targets);
-	Ok(caps
-		.into_iter()
-		.fold(targets, |targets, (target, level)| targets.with_target(target, level)))
-}
-
-/// [`CAPS`], each lowered to the level `targets` already gives it, so a cap never turns one up.
-fn caps(targets: &tracing_subscriber::filter::Targets) -> [(&'static str, LevelFilter); CAPS.len()] {
-	CAPS.map(|(target, cap)| {
-		let level = [Level::TRACE, Level::DEBUG, Level::INFO, Level::WARN, Level::ERROR]
-			.into_iter()
-			.find(|level| *level <= cap && targets.would_enable(target, level))
-			.map_or(LevelFilter::OFF, LevelFilter::from_level);
-		(target, level)
+		false => directives.join(",").parse()?,
 	})
 }
 
-/// The most that noisy targets log, whatever the configured level or `RUST_LOG` says.
-const CAPS: [(&str, LevelFilter); 9] = [
+fn in_module(target: &str, module: &str) -> bool {
+	target
+		.strip_prefix(module)
+		.is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("::"))
+}
+
+fn is_quic(target: &str) -> bool {
+	in_module(target, "kuic") || in_module(target, "moq_tokio::quic::driver")
+}
+
+/// Broad levels stop at info for QUIC, even under a parent directive like `moq_tokio=trace`.
+#[derive(Debug)]
+struct QuicCaps(Targets);
+
+impl Layer<Capped> for QuicCaps {
+	fn enabled(&self, metadata: &tracing::Metadata<'_>, _: tracing_subscriber::layer::Context<'_, Capped>) -> bool {
+		*metadata.level() <= Level::INFO
+			|| !is_quic(metadata.target())
+			|| self.0.would_enable(metadata.target(), metadata.level())
+	}
+}
+
+/// The most each target and its submodules can log, whatever the configured level or `RUST_LOG` says.
+const CAPS: [(&str, LevelFilter); 7] = [
 	("h2", LevelFilter::WARN),
-	// `kuic::`, not `kuic`: targets match by prefix, and `kuic` would also cap `kuic_sock`.
-	("kuic::", LevelFilter::INFO),
-	("moq_tokio::quic::driver", LevelFilter::INFO),
+	// The handshake traces the whole request, including any JWT in the query.
 	("tungstenite", LevelFilter::INFO),
 	("rustls", LevelFilter::INFO),
 	("tracing::span", LevelFilter::OFF),
@@ -492,11 +484,15 @@ const CAPS: [(&str, LevelFilter); 9] = [
 	("runtime", LevelFilter::INFO),
 ];
 
-/// Refuse what `retina::client` logs below `error`: it prints a camera's URLs, whose query may hold
-/// a token, at up to `warn`.
-///
-/// A layer of its own rather than one of [`CAPS`], which a more specific `RUST_LOG` directive, such
-/// as `retina::client::parse[{message}]=trace`, outranks.
+/// Keep caps outside the reloadable filter, where a more specific directive could override them.
+fn within_caps(metadata: &tracing::Metadata<'_>) -> bool {
+	hides_camera_urls(metadata)
+		&& CAPS
+			.iter()
+			.all(|&(target, cap)| *metadata.level() <= cap || !in_module(metadata.target(), target))
+}
+
+/// Refuse what `retina::client` logs below `error`: it prints camera URLs, whose query may hold a token.
 fn hides_camera_urls(metadata: &tracing::Metadata<'_>) -> bool {
 	*metadata.level() == Level::ERROR || !metadata.target().starts_with("retina::client")
 }

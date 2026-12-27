@@ -7,19 +7,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
 
 #[test]
-fn targets_fall_back_to_the_level_and_keep_the_caps() {
+fn targets_fall_back_to_the_level() {
 	for rust_log in [None, Some(""), Some(" , ")] {
 		let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
 		assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
-		assert!(!filter.would_enable("h2", &tracing::Level::INFO), "{rust_log:?}");
-		assert!(
-			!filter.would_enable("kuic::connection", &tracing::Level::DEBUG),
-			"{rust_log:?}"
-		);
-		assert!(
-			filter.would_enable("kuic_sock::shard", &tracing::Level::DEBUG),
-			"{rust_log:?}"
-		);
 	}
 }
 
@@ -59,6 +50,116 @@ fn a_cap_never_turns_a_target_up() {
 		logged(Level::INFO, Some("error,rustls=debug")),
 		[true, true, true, false]
 	);
+}
+
+#[test]
+fn tungstenite_never_logs_handshake_requests() {
+	for rust_log in [
+		"info,tungstenite::handshake=trace",
+		"info,tungstenite::handshake::client=trace",
+		"trace,tungstenite=trace,kuic=trace,moq_tokio::quic::driver=trace",
+	] {
+		let written = Output::default();
+		let _guard = subscribe_with(&written, false, Some(rust_log));
+		for target in ["tungstenite::handshake", "tungstenite::handshake::client"] {
+			log::trace!(target: target, "Request: GET /?jwt=s3cret");
+			log::debug!(target: target, "Request: GET /?jwt=s3cret");
+			assert_eq!(written.take(), "", "{rust_log}: {target}");
+			assert!(!log::log_enabled!(target: target, log::Level::Debug));
+			log::info!(target: target, "handshake info");
+			assert!(written.take().contains("handshake info"), "{rust_log}: {target}");
+		}
+	}
+}
+
+#[test]
+fn quic_needs_an_explicit_target_above_info() {
+	for rust_log in [None, Some("debug"), Some("trace"), Some("trace,moq_tokio::quic=trace")] {
+		let written = Output::default();
+		let writer = written.clone();
+		let layer = output(move || writer.clone()).with_ansi(false);
+		let _guard = Log::new(tracing::Level::TRACE)
+			.subscriber(rust_log, layer)
+			.unwrap()
+			.set_default();
+		tracing::debug!(target: "kuic", "capped");
+		tracing::debug!(target: "kuic::connection", "capped");
+		tracing::debug!(target: "moq_tokio::quic::driver", "capped");
+		tracing::debug!(target: "moq_tokio::quic::driver::connection", "capped");
+		assert_eq!(written.take(), "", "{rust_log:?}");
+		tracing::info!(target: "kuic::connection", "connection info");
+		tracing::info!(target: "moq_tokio::quic::driver", "driver info");
+		let logs = written.take();
+		assert!(
+			logs.contains("connection info") && logs.contains("driver info"),
+			"{rust_log:?}: {logs}"
+		);
+	}
+}
+
+#[test]
+fn explicit_quic_directives_override_only_the_named_targets() {
+	for (rust_log, expected) in [
+		("info,kuic=debug", [true, true, false, false]),
+		("info,kuic::=debug", [false, true, false, false]),
+		("info,kuic::connection=trace", [false, true, true, false]),
+		("info,moq_tokio::quic::driver=trace", [false, false, false, true]),
+		("trace,kuic::connection=trace", [false, true, true, false]),
+	] {
+		let written = Output::default();
+		let _guard = subscribe_with(&written, false, Some(rust_log));
+		tracing::debug!(target: "kuic", "root debug");
+		tracing::debug!(target: "kuic::connection", "connection debug");
+		tracing::trace!(target: "kuic::connection::recv", "connection trace");
+		tracing::trace!(target: "moq_tokio::quic::driver", "driver trace");
+		let logs = written.take();
+		let actual = ["root debug", "connection debug", "connection trace", "driver trace"]
+			.map(|message| logs.contains(message));
+		assert_eq!(actual, expected, "{rust_log}: {logs}");
+	}
+}
+
+#[test]
+fn reloading_the_filter_keeps_caps() {
+	let written = Output::default();
+	let writer = written.clone();
+	let layer = output(move || writer.clone()).with_ansi(false);
+	let log = Log::default();
+	let (filter, handle) = tracing_subscriber::reload::Layer::new(log.filter(None).unwrap());
+	let subscriber = super::subscriber(filter, layer);
+	assert_eq!(
+		tracing::Subscriber::max_level_hint(&subscriber),
+		Some(LevelFilter::INFO)
+	);
+	let _guard = subscriber.set_default();
+	let rust_log = "info,tungstenite::handshake=trace,kuic=trace,moq_net=trace";
+	handle.reload(log.filter(Some(rust_log)).unwrap()).unwrap();
+	tracing::debug!(target: "tungstenite::handshake::client", "Request: GET /?jwt=s3cret");
+	assert_eq!(written.take(), "");
+	tracing::trace!(target: "moq_net", "reloaded trace");
+	assert!(written.take().contains("reloaded trace"));
+	let packet = || tracing::trace!(target: "kuic::connection", "packet");
+	packet();
+	assert!(written.take().contains("packet"));
+	handle.reload(log.filter(Some("trace")).unwrap()).unwrap();
+	packet();
+	assert_eq!(written.take(), "");
+}
+
+#[test]
+fn caps_match_only_exact_targets_and_children() {
+	let written = Output::default();
+	let rust_log = "trace,h2::proto=trace,rustls::client=trace,tracing::span::active=trace";
+	let _guard = subscribe_with(&written, false, Some(rust_log));
+	tracing::info!(target: "h2", "capped");
+	tracing::info!(target: "h2::proto", "capped");
+	tracing::debug!(target: "rustls::client", "capped");
+	tracing::error!(target: "tracing::span::active", "capped");
+	assert_eq!(written.take(), "");
+	tracing::trace!(target: "tungstenite_other", "other target");
+	tracing::debug!(target: "kuic_sock::shard", "socket");
+	let logs = written.take();
+	assert!(logs.contains("other target") && logs.contains("socket"), "{logs}");
 }
 
 #[test]
