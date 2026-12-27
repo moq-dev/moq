@@ -637,6 +637,13 @@ impl GroupState {
 		self.log.end()
 	}
 
+	/// How many frames this copy shows the group holds, if past `at`, where another copy closed
+	/// it, to a reader at `index`: it started past the reader, or wrote a frame at or past `at`,
+	/// even one still arriving or let go since. Starting where the reader asked shows nothing.
+	pub(super) fn shown_past(&self, at: usize, index: usize) -> Option<usize> {
+		(self.offset > index || self.next_index > at.max(self.offset)).then_some(self.next_index)
+	}
+
 	/// The index of the first committed frame this copy still holds: `offset`, unless its
 	/// front was shed.
 	pub(super) fn held(&self) -> usize {

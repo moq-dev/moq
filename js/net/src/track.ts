@@ -1282,6 +1282,8 @@ let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsum
 // As `cachedMirror`, for a group reset short whose copy still holds frame `index` whole.
 let resetMirror: (producer: Producer, key: bigint, index: number) => GroupConsumer | undefined;
 let resetHolds: (producer: Producer, key: bigint, index: number) => boolean;
+// The copy of a group the producer caches, even a failed one; assigned in its static block.
+let cachedAny: (producer: Producer, key: bigint) => GroupProducer | undefined;
 let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
 // Whether the producer still caches a group that has not failed, with `whole` only one held from
 // its first frame; assigned in its static block.
@@ -3160,6 +3162,7 @@ export class Producer {
 			const entry = producer.#cached.get(key);
 			return entry && !(entry.group.closed.peek() instanceof Error) ? entry.group : undefined;
 		};
+		cachedAny = (producer, key) => producer.#cached.get(key)?.group;
 		resetHolds = (producer, key, index) => {
 			const entry = producer.#cached.get(key);
 			return entry !== undefined && hooks.holdsReset(entry.group, index);
@@ -8926,6 +8929,12 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.resetGroup(key, index);
 			const producer = subscriber.#state.producer;
 			return producer && resetMirror(producer, key, index);
+		};
+		hooks.shownPast = (subscriber, key, at, index) => {
+			if (subscriber.#resume) return subscriber.#resume.shownPast(key, at, index);
+			const producer = subscriber.#state.producer;
+			const group = producer && cachedAny(producer, key);
+			return group && hooks.groupShownPast(group, at, index);
 		};
 		hooks.hasReset = (subscriber, key, index) => {
 			const producer = subscriber.#state.producer;

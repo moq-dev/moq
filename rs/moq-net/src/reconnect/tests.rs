@@ -245,7 +245,7 @@ impl Rig {
 		let dial = crate::Client::new().with_subscriber(subscriber.clone());
 		let serve = crate::Server::new().with_publisher(publisher.consume());
 		let (client, server, _) = pair(dial, serve, Link::default()).await;
-		let mut sub = subscribe(&subscriber, Default::default()).await;
+		let mut sub = subscribe(&subscriber).await;
 		let group = track
 			.append_group(Frame::new(crate::Timestamp::ZERO, b"live".as_ref()))
 			.unwrap();
@@ -294,27 +294,21 @@ fn origin(id: u64) -> crate::origin::Producer {
 	crate::origin::Config::new(std::num::NonZeroU64::new(id).unwrap()).produce()
 }
 
-/// An origin announcing a live millisecond track at `bcast/video`, with nothing written yet and
-/// no max age, so only its reader's budget makes a group stale.
+/// An origin announcing a live millisecond track at `bcast/video`, with nothing written yet.
 fn feed() -> (crate::origin::Producer, crate::origin::Route, crate::track::Producer) {
 	let publisher = origin(1);
 	let route = publisher.route("bcast", crate::origin::RouteOptions::hidden()).unwrap();
-	let info = crate::track::Info::default()
-		.with_timescale(crate::Timescale::MILLI)
-		.with_max_age(None);
+	let info = crate::track::Info::default().with_timescale(crate::Timescale::MILLI);
 	let track = route.broadcast().create_track("video", info).unwrap();
 	route.announce().unwrap();
 	(publisher, route, track)
 }
 
 /// Subscribe to [`feed`]'s track through `subscriber`.
-async fn subscribe(
-	subscriber: &crate::origin::Producer,
-	subscription: crate::track::Subscription,
-) -> crate::track::Subscriber {
+async fn subscribe(subscriber: &crate::origin::Producer) -> crate::track::Subscriber {
 	let mut remote = subscriber.consume().follow("bcast", None).unwrap();
 	let remote = remote.available().await.expect("the broadcast resolves").unwrap();
-	remote.track("video").unwrap().subscribe(subscription).await.unwrap()
+	remote.track("video").unwrap().subscribe(None).await.unwrap()
 }
 
 /// What the peer at an address does with each dial.
@@ -2031,7 +2025,8 @@ fn feeding(
 }
 
 /// A subscription through a session that leaves, by [`Reconnect::handover`] or for the preferred
-/// transport, reads every frame of a live track across the move, whichever end publishes it and
+/// transport, reads every frame of a live track across the move under the default budget, from the
+/// first group that reached it before the next one did, whichever end publishes it and
 /// however long the successor's handshake takes: the predecessor serves with no deadline until
 /// the successor is established, the reader moves to the successor's route at a group boundary,
 /// and the predecessor, idle then, closes long before its handover ends instead of being aborted
@@ -2064,21 +2059,23 @@ async fn a_live_subscription_carries_across_a_handover() {
 			std::future::pending::<()>().await;
 			drop(track);
 		}));
-		// Every group is wanted in order, however late: under the default budget, one still in
-		// flight as the next lands is reset as stale.
-		let every = crate::track::Subscription::default()
-			.with_max(None)
-			.ordered(crate::track::Order::Ascending);
-		let mut sub = subscribe(&subscriber, every).await;
+		let mut sub = subscribe(&subscriber).await;
 		let frames = Arc::new(Mutex::new(Vec::new()));
 		let read = frames.clone();
 		drop(kio::clock::sim::spawn(async move {
 			let read_all = async {
 				while let Some(mut group) = sub.recv_group().await? {
-					while let Some(frame) = group.read_frame().await? {
-						let n: u64 = String::from_utf8_lossy(&frame.payload).parse().unwrap();
-						read.lock().unwrap().push(Ok(n));
+					match group.read_frame().await {
+						// Its budget gave up on a group still in flight as the next landed.
+						Err(Error::Stream(crate::StreamError::Old)) => continue,
+						frame => {
+							let frame = frame?.expect("each group holds a frame");
+							let n: u64 = String::from_utf8_lossy(&frame.payload).parse().unwrap();
+							read.lock().unwrap().push(Ok(n));
+						}
 					}
+					// One read whole ended, whatever becomes of the copy a move reads on from.
+					assert!(group.read_frame().await?.is_none());
 				}
 				Ok(())
 			};

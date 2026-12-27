@@ -1935,6 +1935,15 @@ class Reader implements ResumeSource {
 		return undefined;
 	}
 
+	shownPast(key: bigint, at: number, index: number): number | undefined {
+		let most: number | undefined;
+		for (const copy of [...this.#copies, ...this.#rerouted]) {
+			const shown = hooks.shownPast(copy.sub, key, at, index);
+			if (shown !== undefined) most = Math.max(most ?? 0, shown);
+		}
+		return most;
+	}
+
 	resetGroup(key: bigint, index: number): GroupConsumer | undefined {
 		const reset = this.reset(key, index);
 		return reset && this.#handOut(reset.copy, reset.group);
@@ -4448,6 +4457,11 @@ class Recover implements GroupRecover {
 
 	get changed(): Getter<unknown> {
 		return this.#reader.route.changed;
+	}
+
+	/** Mirrors the Rust `Recover::shown_past`. */
+	shownPast(at: number, index: number): number | undefined {
+		return this.#reader.shownPast(this.key, at, index);
 	}
 
 	servesCopy(): boolean {

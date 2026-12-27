@@ -247,7 +247,7 @@ fn reconnect() {
 	});
 }
 
-/// A server accepting on a simulated host, collecting what its sessions publish
+/// A server accepting on a simulated host, relaying what its sessions publish
 struct Server {
 	addr: SocketAddr,
 	fingerprints: Vec<String>,
@@ -280,7 +280,10 @@ impl Server {
 		assert_eq!(listener.local_addr().expect("bound"), addr);
 		let fingerprints = listener.certificates().fingerprints();
 
-		let origin = moq_tokio::origin::spawn();
+		// A relay carries what it learned on to its other peers.
+		let mut relay = moq_net::origin::Config::default();
+		relay.proxy = true;
+		let origin = moq_tokio::origin::spawn_config(relay);
 		let (accepted, sessions) = futures_channel::mpsc::unbounded();
 		let (stop, mut stopping) = futures_channel::oneshot::channel();
 		let (done, stopped) = futures_channel::oneshot::channel();
@@ -292,7 +295,8 @@ impl Server {
 					Ok(()) = &mut stopping => break,
 					request = listener.accept() => {
 						let Ok(request) = request else { break };
-						if let Ok(session) = request.with_subscriber(subscriber.clone()).ok().await {
+						let request = request.with_publisher(&subscriber).with_subscriber(subscriber.clone());
+						if let Ok(session) = request.ok().await {
 							let _ = accepted.unbounded_send(session);
 						}
 					}
@@ -521,15 +525,23 @@ fn redialer(
 	backoff: moq_tokio::Backoff,
 	server: SocketAddr,
 ) -> moq_tokio::Connecting {
+	client(network, CLIENT, fingerprints, backoff).connect(server_url(server))
+}
+
+fn server_url(server: SocketAddr) -> url::Url {
+	format!("moqt://{server}/").parse().unwrap()
+}
+
+/// A client on `host` following GOAWAYs under `backoff`.
+fn client(network: &Network, host: IpAddr, fingerprints: &[String], backoff: moq_tokio::Backoff) -> moq_tokio::Client {
 	let mut connect = moq_tokio::connect::Config::default();
-	connect.bind = Some(SocketAddr::new(CLIENT, 4433));
+	connect.bind = Some(SocketAddr::new(host, 4433));
 	connect.tls.fingerprint = fingerprints.to_vec();
 	connect.backoff = backoff;
 	let mut config = moq_tokio::client::Config::default();
 	config.connect = connect;
-	config.sim = Some(moq_tokio::client::Sim::Host(network.host(CLIENT)));
-	let url: url::Url = format!("moqt://{server}/").parse().unwrap();
-	config.init().expect("init client").connect(url)
+	config.sim = Some(moq_tokio::client::Sim::Host(network.host(host)));
+	config.init().expect("init client")
 }
 
 /// How long the client took to redial after each of `hops` GOAWAYs: the time between two
@@ -659,5 +671,79 @@ fn a_one_way_rolling_restart_migrates_without_backing_off() {
 		let backoff = bounced_backoff(Duration::from_millis(400), Some(Duration::from_millis(60)));
 		let connection = redialer(&network, &fingerprints, backoff, a);
 		migrates_without_backing_off(connection, &mut accepts, 6).await;
+	});
+}
+
+/// A viewer reads a group whole from one relay, then follows a GOAWAY to another that is still
+/// pulling the same group over a slow link, and looks there for more of it. The next group makes
+/// that second copy stale under the default budget, so its publisher resets it, which takes nothing
+/// from the group the viewer has: it ends where the first relay closed it.
+#[test]
+fn a_migrated_viewer_keeps_a_group_the_next_relay_never_finished() {
+	kio::clock::sim::run(async {
+		/// More than a sender's first flight, so a reset still finds bytes to cancel.
+		const LARGE: usize = 64_000;
+		// The publisher reaches each relay from a host of its own, so only one path is slow.
+		let [near, far] = [3, 4].map(|host| IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)));
+		let network = Network::new(1);
+		let [a, b] = [0, 1].map(fleet_addr);
+		let tls = identity();
+		let mut first = Server::with_identity(&network, a, tls.clone()).await;
+		let mut second = Server::with_identity(&network, b, tls).await;
+		// A frame takes seconds to reach the second relay.
+		network.path(SocketAddr::new(far, 4433), b, |path| {
+			path.link.bottleneck = Some(Bottleneck::timed(LARGE as u64 / 4, TIMEOUT));
+		});
+		let fingerprints = first.fingerprints.clone();
+		let client = |host| client(&network, host, &fingerprints, moq_tokio::Backoff::default());
+
+		let published = moq_tokio::origin::spawn();
+		let broadcast = published.route("live", Default::default()).expect("route");
+		let info = track::Info::default().with_timescale(Timescale::MILLI);
+		let track = broadcast.broadcast().create_track("video", info).expect("track");
+		broadcast.announce().expect("announce");
+		let append = |sequence: u64| {
+			let timestamp = Timestamp::from_millis(sequence).unwrap();
+			let group = track.append_group(Frame::new(timestamp, vec![sequence as u8; LARGE]));
+			group.unwrap().finish().unwrap();
+		};
+		append(0);
+
+		let mut held = Vec::new();
+		for (host, address, server) in [(near, a, &mut first), (far, b, &mut second)] {
+			let connection = client(host).with_publisher(&published).connect(server_url(address));
+			held.push((connection, server.sessions.recv().await.expect("the server stopped")));
+			announced(&server.origin).await;
+		}
+		let viewer = moq_tokio::origin::spawn();
+		let _connection = client(CLIENT).with_subscriber(viewer.clone()).connect(server_url(a));
+		let session = first.sessions.recv().await.expect("the first server stopped");
+		announced(&viewer).await;
+		let remote = viewer.consume().request("live", None).await.unwrap();
+		let mut reader = remote.track("video").unwrap().subscribe(None).await.unwrap();
+		let mut group = reader.recv_group().await.unwrap().expect("group 0");
+		let frame = group.read_frame().await.unwrap().expect("a frame");
+		assert_eq!(frame.payload.len(), LARGE);
+
+		session
+			.goaway(moq_net::goaway::Goaway::redirect(server_url(b).to_string()))
+			.expect("send goaway");
+		let _session = second.sessions.recv().await.expect("the second server stopped");
+		// Long enough to move there and look, though not for the frame to arrive.
+		kio::clock::sleep(Duration::from_millis(500)).await;
+		let end = kio::clock::timeout(Duration::from_secs(1), group.read_frame()).await;
+		assert!(end.is_err(), "the second relay's copy was not read: {end:?}");
+		append(1);
+		let end = kio::clock::timeout(TIMEOUT, group.read_frame())
+			.await
+			.expect("never ended");
+		assert!(matches!(end, Ok(None)), "group 0 was read whole: {end:?}");
+		let mut next = kio::clock::timeout(TIMEOUT, reader.recv_group())
+			.await
+			.expect("no next group")
+			.unwrap()
+			.expect("group 1");
+		assert_eq!(next.start, 1);
+		assert_eq!(next.read_frame().await.unwrap().expect("a frame").payload.len(), LARGE);
 	});
 }

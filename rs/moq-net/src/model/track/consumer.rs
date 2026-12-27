@@ -552,6 +552,19 @@ impl Consumer {
 		})
 	}
 
+	/// The most frames a copy of group `key` cached here, even a failed one, shows it holds, if
+	/// past `at`, to a reader at `index`; see [`group::Handle::shown_past`].
+	pub(in super::super) fn shown_past(&self, key: u64, at: usize, index: usize) -> Option<usize> {
+		if let Some(serving) = self.serving() {
+			return serving.shown_past(key, at, index);
+		}
+		self.with_state(|state| {
+			let state = state?.read();
+			let slot = state.data.lookup.get(&key)?;
+			slot.copies().filter_map(|copy| copy.shown_past(at, index)).max()
+		})
+	}
+
 	/// The live arrivals of the track this handle reads now, without joining its demand.
 	// This batch view avoids per-fetch ledger copies and locks in the session.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]

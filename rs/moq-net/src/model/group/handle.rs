@@ -262,6 +262,12 @@ impl Handle {
 		state.pace.read().saturating_sub(start) <= admit(lead)
 	}
 
+	/// How many frames this copy shows the group holds, if past `at`, to a reader at `index`;
+	/// see [`GroupState::shown_past`].
+	pub(in crate::model) fn shown_past(&self, at: usize, index: usize) -> Option<usize> {
+		self.state.read().shown_past(at, index)
+	}
+
 	/// One past the last frame this copy committed: how far its writer got.
 	pub(in crate::model) fn committed(&self) -> usize {
 		self.state.read().committed()

@@ -474,6 +474,18 @@ impl Recover {
 		})
 	}
 
+	/// The most frames a copy the group may continue from, even one that failed, shows it holds,
+	/// if past `at`, to a reader at `index`: its reader's copies, or the serving route's.
+	pub(in super::super) fn shown_past(&self, at: usize, index: usize) -> Option<usize> {
+		let shown = |track: &track::Consumer| track.shown_past(self.key, at, index);
+		let held = self.reader.as_ref().and_then(Weak::upgrade).and_then(|reader| {
+			let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+			reader.copies.iter().filter_map(|copy| shown(&copy.track)).max()
+		});
+		let serving = self.route.consumer().read().copy.clone();
+		held.max(serving.as_ref().and_then(shown))
+	}
+
 	/// [`Self::poll`] once a newer route serves, through its copy `serving`, fetching the rest
 	/// from it only if it may `ask`.
 	pub(super) fn poll_serving(

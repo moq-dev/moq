@@ -827,6 +827,11 @@ export interface GroupRecover {
 	/** Wakes a stalled read once the route changes. */
 	readonly changed: Getter<unknown>;
 	/**
+	 * The most frames a copy the group may continue from, even one that failed, shows it holds, if
+	 * past `at`, where another copy closed it, to a reader at `index`.
+	 */
+	shownPast?(at: number, index: number): number | undefined;
+	/**
 	 * The serving route's copy of the group, to read from frame `index` on, once the copy being
 	 * read looks past itself for `cause`. Rejects once nothing can continue the group: with the
 	 * error that ends it, or for a short close, why that close stands. Abandoned once `signal`
@@ -1110,6 +1115,8 @@ export interface ResumeSource {
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
 	/** As `hooks.resetGroup`, from the newest of this reader's copies that holds one. */
 	resetGroup(key: bigint, index: number): GroupConsumer | undefined;
+	/** As `hooks.shownPast`, across this reader's copies. */
+	shownPast(key: bigint, at: number, index: number): number | undefined;
 	/** As `hooks.cachedTimedId`, from the copies {@link cachedGroup} reads, without mirroring the group. */
 	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined;
 	/** As {@link cachedGroup} from its first frame, judged by the budget of the copy it comes from. */
@@ -1990,6 +1997,11 @@ interface Hooks {
 	 * then fails as the copy did. {@link cachedGroup} refuses such a group.
 	 */
 	resetGroup: (subscriber: Subscriber, key: bigint, index: number) => GroupConsumer | undefined;
+	/**
+	 * How many frames the copy of group `key` the subscriber's track caches, even a failed one, shows
+	 * it holds, if past `at`, to a reader at `index`. Mirrors the Rust `track::Consumer::shown_past`.
+	 */
+	shownPast: (subscriber: Subscriber, key: bigint, at: number, index: number) => number | undefined;
 	/** Whether {@link resetGroup} may find the group, without making a read handle. */
 	hasReset: (subscriber: Subscriber, key: bigint, index: number) => boolean;
 	/**
@@ -2186,6 +2198,8 @@ interface Hooks {
 	groupHeld: (group: GroupProducer) => number;
 	/** Whether a group was reset short while its copy still holds frame `index` whole. */
 	holdsReset: (group: GroupProducer, index: number) => boolean;
+	/** As {@link shownPast}, of one copy. */
+	groupShownPast: (group: GroupProducer, at: number, index: number) => number | undefined;
 	/** A reader of what a reset copy still holds from frame `index`, or undefined without that frame. */
 	resetReader: (group: GroupProducer, index: number) => GroupConsumer | undefined;
 	/** End a reader of `copy` short of its oldest frame, or fly it past what went. Assigned by `group.ts`. */
@@ -2242,6 +2256,8 @@ interface Hooks {
 	groupClosed: (group: GroupConsumer) => GetPromise<Error | null>;
 	/** Settles once the group's producer closes it, read or not: when its {@link GroupConsumer.end} is known. Assigned by `group.ts`. */
 	groupFinished: (group: GroupConsumer) => GetPromise<Error | null>;
+	/** Whether the group ended at a copy's close that declared no end, since no route held more of it. */
+	groupEndedShort: (group: GroupConsumer) => boolean;
 	/** Wait for the logical group through route changes, leaving unread headers in place. */
 	finishGroupRead: (group: GroupConsumer) => Promise<void>;
 	/** Settles once the reader releases the group (`close` or an abort), however far it read. */
