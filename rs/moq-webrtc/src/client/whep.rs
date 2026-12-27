@@ -78,13 +78,16 @@ pub(super) async fn dial(client: &Client, url: Url, sink: IngestSink) -> Result<
 	let res = client.exchange(&url, offer).await?;
 	let (answer, password) = client.answer(res).await?;
 	rtc.sdp_api().accept_answer(pending, answer).map_err(Error::rtc)?;
-	// The URL routinely carries the auth token in its query, or userinfo.
-	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "whep client connected");
+	log_connected(&url);
 
-	let mut session = session::Session::ingest(rtc, socket, sink, false)?;
+	let mut session = session::Session::ingest(rtc, socket, sink, None)?;
 	session.set_peer_password(password);
 	for mid in mids {
 		session.open_media(mid)?;
 	}
 	Ok(session)
+}
+
+pub(super) fn log_connected(url: &Url) {
+	tracing::info!(origin = %url.origin().ascii_serialization(), "whep client connected");
 }

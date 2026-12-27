@@ -8,6 +8,8 @@ Non-goals: allowing a single `Dials` queue to be re-claimed across multiple `Rec
 
 ## Plan
 
+Punted from `0.22.x` 2026-12-26 (maintainer-requested backlog prune), overriding the deferral rejected below. It lands in either order with [the `Mode` enum](/quest/0.23/reconnect-mode-enum.md), whose `Redial` keeps `Backoff`.
+
 Decided 2026-12-25 (maintainer, `/quest-plan`):
 - ✅ Expose `retry_from_startup` across `moq-tokio`, `moq-ffi` (+ all retained bindings), and `@moq/net` in `0.22.x` while keeping `Dials` single-owner per connection, and split dynamic `Addrs` updates into their own quest (rejected: deferring to `0.23`'s `Mode` enum; loosening `Dials` single-owner semantics).
 

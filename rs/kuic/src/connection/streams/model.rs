@@ -137,11 +137,10 @@ impl Machine for Sender {
 #[test]
 fn final_size_outlives_reliable_prefix() {
 	use Event::*;
-	klaw::checker(Sender::default()).check().unwrap();
-	assert!(
-		klaw::checker(Sender::default())
-			.find(|s| s.0 == [Write, Connection, Stream, Write, Reset, Stop])
-			.unwrap()
-			.is_some()
-	);
+	klaw::checker(Sender::default())
+		.cover("stopped after a reset", |s| {
+			s.0 == [Write, Connection, Stream, Write, Reset, Stop]
+		})
+		.check()
+		.unwrap();
 }

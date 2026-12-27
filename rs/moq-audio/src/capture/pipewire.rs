@@ -23,6 +23,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -758,17 +759,9 @@ fn owners() -> Result<Vec<Owner>, Error> {
 	let nodes: Rc<RefCell<Vec<u32>>> = Rc::default();
 	let clients: Rc<RefCell<HashMap<u32, Option<Owner>>>> = Rc::default();
 	let bound: Rc<RefCell<Vec<(pw::client::Client, pw::client::ClientListener)>>> = Rc::default();
-	let globals: Rc<RefCell<Vec<pw::registry::GlobalObject<pw::properties::PropertiesBox>>>> = Rc::default();
-	let _listener = registry
-		.add_listener_local()
-		.global({
-			let globals = globals.clone();
-			move |global| globals.borrow_mut().push(global.to_owned())
-		})
-		.register();
-	roundtrip(&mainloop, &core)?;
+	let globals = globals(&mainloop, &core, &registry)?;
 
-	for global in globals.borrow().iter() {
+	for global in &globals {
 		let Some(props) = &global.props else { continue };
 		if global.type_ == pw::types::ObjectType::Node
 			&& props.get(*pw::keys::MEDIA_CLASS) == Some("Stream/Output/Audio")
@@ -777,7 +770,7 @@ fn owners() -> Result<Vec<Owner>, Error> {
 			nodes.borrow_mut().push(client);
 		}
 	}
-	for global in globals.borrow().iter() {
+	for global in &globals {
 		if global.type_ != pw::types::ObjectType::Client || !nodes.borrow().contains(&global.id) {
 			continue;
 		}
@@ -805,6 +798,100 @@ fn owners() -> Result<Vec<Owner>, Error> {
 		.iter()
 		.filter_map(|client| clients.get(client).cloned().flatten())
 		.collect())
+}
+
+/// Which cpal input devices are microphones, from one snapshot of the graph.
+///
+/// cpal reports a sink's monitor as an input, and describes it exactly like a
+/// duplex interface, so only the node's `media.class` tells them apart.
+#[derive(Debug, Default)]
+pub(super) struct Microphones {
+	/// The names of nodes that play audio, whose input is their monitor.
+	sinks: HashSet<String>,
+	/// The names of nodes that both play and record.
+	duplexes: HashSet<String>,
+}
+
+impl Microphones {
+	/// Read the graph of the daemon cpal lists.
+	pub(super) fn query() -> Result<Self, Error> {
+		pw::init();
+		let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| err("PipeWire main loop", e))?;
+		let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| err("PipeWire context", e))?;
+		let core = context
+			.connect_rc(cpal_remote())
+			.map_err(|e| err("connect to PipeWire", e))?;
+		let registry = core.get_registry_rc().map_err(|e| err("PipeWire registry", e))?;
+
+		let mut microphones = Self::default();
+		for global in globals(&mainloop, &core, &registry)? {
+			if global.type_ == pw::types::ObjectType::Node
+				&& let Some(props) = &global.props
+				&& let Some(class) = props.get(*pw::keys::MEDIA_CLASS)
+			{
+				// cpal's name for a node without one.
+				microphones.insert(props.get(*pw::keys::NODE_NAME).unwrap_or("unknown"), class);
+			}
+		}
+		Ok(microphones)
+	}
+
+	fn insert(&mut self, name: &str, class: &str) {
+		let names = match class {
+			"Audio/Sink" | "Audio/Sink/Internal" => &mut self.sinks,
+			"Audio/Duplex" | "Audio/Duplex/Internal" => &mut self.duplexes,
+			_ => return,
+		};
+		names.insert(name.to_string());
+	}
+
+	/// Whether the cpal input `name` records something other than an output's
+	/// monitor. `output` is whether cpal says it also plays.
+	pub(super) fn contains(&self, name: &str, output: bool) -> bool {
+		match name {
+			// cpal's stand-ins for the default input and the default output's monitor.
+			"input_default" => true,
+			"sink_default" => false,
+			// Opening an id takes the first node with that name, which could be the sink.
+			_ if self.sinks.contains(name) => false,
+			// Either a duplex or a sink that has since vanished.
+			_ => !output || self.duplexes.contains(name),
+		}
+	}
+}
+
+/// The properties that connect to the daemon cpal's PipeWire host does, which
+/// looks past `XDG_RUNTIME_DIR` to its parent for a Snap.
+fn cpal_remote() -> Option<pw::properties::PropertiesBox> {
+	let runtime = std::env::var("PIPEWIRE_RUNTIME_DIR").ok().map(PathBuf::from);
+	let xdg = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
+	let parent = xdg.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+	let socket = [runtime, xdg, parent]
+		.into_iter()
+		.flatten()
+		.map(|dir| dir.join("pipewire-0"))
+		.find(|socket| socket.exists())?;
+	Some(pw::properties::properties! {
+		*pw::keys::REMOTE_NAME => socket.to_string_lossy().as_ref(),
+	})
+}
+
+/// Every object in the graph, with the properties the registry announces.
+fn globals(
+	mainloop: &pw::main_loop::MainLoopRc,
+	core: &pw::core::CoreRc,
+	registry: &pw::registry::RegistryRc,
+) -> Result<Vec<pw::registry::GlobalObject<pw::properties::PropertiesBox>>, Error> {
+	let globals: Rc<RefCell<Vec<_>>> = Rc::default();
+	let _listener = registry
+		.add_listener_local()
+		.global({
+			let globals = globals.clone();
+			move |global| globals.borrow_mut().push(global.to_owned())
+		})
+		.register();
+	roundtrip(mainloop, core)?;
+	Ok(globals.take())
 }
 
 /// Run `mainloop` until the daemon has answered every request sent before this
@@ -889,6 +976,175 @@ mod tests {
 	async fn more_than_two_channels_are_refused() {
 		let result = Capture::open(Target::System, None, Some(6)).await;
 		assert!(matches!(result, Err(Error::Unsupported(_))));
+	}
+
+	/// A sink's name is never a microphone, even when a source or duplex shares
+	/// it, and a device that also plays needs a duplex to vouch for it.
+	#[test]
+	fn microphones_leave_out_sinks_and_whatever_shares_their_name() {
+		let mut microphones = Microphones::default();
+		for (name, class) in [
+			("speaker", "Audio/Sink"),
+			("filter", "Audio/Sink/Internal"),
+			("mic", "Audio/Source"),
+			("interface", "Audio/Duplex"),
+			("bridge", "Audio/Duplex/Internal"),
+			("shared", "Audio/Source"),
+			("shared", "Audio/Sink"),
+			("both", "Audio/Duplex"),
+			("both", "Audio/Sink"),
+			("player", "Stream/Output/Audio"),
+			// A node may take the name cpal gives the default input.
+			("input_default", "Audio/Sink"),
+		] {
+			microphones.insert(name, class);
+		}
+
+		for (name, output, expected) in [
+			("speaker", true, false),
+			("filter", true, false),
+			("mic", false, true),
+			("interface", true, true),
+			("bridge", true, true),
+			("shared", false, false),
+			("shared", true, false),
+			("both", true, false),
+			("input_default", false, true),
+			("sink_default", true, false),
+			// Gone from the graph since cpal listed it.
+			("vanished", true, false),
+			("vanished", false, true),
+			// Plays, but is no duplex.
+			("player", true, false),
+		] {
+			assert_eq!(microphones.contains(name, output), expected, "{name}, plays: {output}");
+		}
+	}
+
+	/// Null nodes that live as long as this connection.
+	struct Nodes {
+		_nodes: Vec<pw::node::Node>,
+		_core: pw::core::CoreRc,
+	}
+
+	impl Nodes {
+		/// Create a node of each `(name, media.class)` and wait for the registry
+		/// to announce them all.
+		fn create(nodes: &[(&str, &str)]) -> Self {
+			pw::init();
+			let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
+			let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
+			let core = context.connect_rc(cpal_remote()).unwrap();
+			let created = nodes
+				.iter()
+				.map(|(name, class)| {
+					let props = pw::properties::properties! {
+						*pw::keys::FACTORY_NAME => "support.null-audio-sink",
+						*pw::keys::NODE_NAME => *name,
+						// The same as the default sink's, so only the class tells them apart.
+						*pw::keys::NODE_DESCRIPTION => "moq null sink",
+						*pw::keys::MEDIA_CLASS => *class,
+						*pw::keys::OBJECT_LINGER => "false",
+						"audio.position" => "[ FL FR ]",
+					};
+					core.create_object::<pw::node::Node>("adapter", &props).unwrap()
+				})
+				.collect();
+			roundtrip(&mainloop, &core).unwrap();
+
+			let registry = core.get_registry_rc().unwrap();
+			let globals = globals(&mainloop, &core, &registry).unwrap();
+			for (name, class) in nodes {
+				assert!(
+					globals.iter().filter_map(|global| global.props.as_ref()).any(|props| {
+						props.get(*pw::keys::NODE_NAME) == Some(name)
+							&& props.get(*pw::keys::MEDIA_CLASS) == Some(class)
+					}),
+					"{name} was never announced"
+				);
+			}
+			Self {
+				_nodes: created,
+				_core: core,
+			}
+		}
+	}
+
+	/// The input ids cpal's PipeWire host reports, monitors included. One repeats
+	/// when its node announces itself again while cpal is listing.
+	fn cpal_inputs() -> Vec<String> {
+		use cpal::traits::{DeviceTrait, HostTrait};
+		let host = cpal::host_from_id(cpal::HostId::PipeWire).unwrap();
+		let inputs = host.input_devices().unwrap();
+		inputs.map(|device| device.id().unwrap().to_string()).collect()
+	}
+
+	/// The microphone list leaves out every output's monitor, with and without a
+	/// real input to show, while a monitor's saved id still opens.
+	#[tokio::test]
+	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
+	async fn microphones_leave_out_output_monitors() {
+		use crate::capture::{Config, Producer, Source, devices};
+
+		const DEFAULT: &str = "pipewire:input_default";
+		const MONITORS: [&str; 2] = ["pipewire:sink_default", "pipewire:moq-null"];
+		const INTERNAL: &str = "pipewire:moq-test-internal";
+		const MICROPHONES: [&str; 2] = ["pipewire:moq-test-source", "pipewire:moq-test-duplex"];
+		let count = |ids: &[String], id: &str| ids.iter().filter(|listed| *listed == id).count();
+
+		kio::clock::host_time();
+
+		// No source at all: the default input stays, and is still the default.
+		let raw = cpal_inputs();
+		for id in MONITORS {
+			assert!(raw.iter().any(|listed| listed == id), "cpal lists {id}: {raw:?}");
+		}
+		let listed = devices().await.unwrap();
+		let ids: Vec<_> = listed.iter().map(|device| device.id.clone()).collect();
+		assert_eq!(count(&ids, DEFAULT), 1, "{ids:?}");
+		for id in MONITORS {
+			assert_eq!(count(&ids, id), 0, "{ids:?}");
+		}
+		let defaults = |listed: &[crate::capture::Device]| -> Vec<String> {
+			let defaults = listed.iter().filter(|device| device.default);
+			defaults.map(|device| device.id.clone()).collect()
+		};
+		assert_eq!(defaults(&listed), [DEFAULT]);
+
+		let _nodes = Nodes::create(&[
+			("moq-test-source", "Audio/Source"),
+			("moq-test-duplex", "Audio/Duplex"),
+			("moq-test-internal", "Audio/Sink/Internal"),
+		]);
+		let raw = cpal_inputs();
+		for id in MONITORS.into_iter().chain(MICROPHONES).chain([INTERNAL]) {
+			assert!(raw.iter().any(|listed| listed == id), "cpal lists {id}: {raw:?}");
+		}
+		let listed = devices().await.unwrap();
+		let ids: Vec<_> = listed.iter().map(|device| device.id.clone()).collect();
+		for id in MICROPHONES.into_iter().chain([DEFAULT]) {
+			assert_eq!(count(&ids, id), 1, "{ids:?}");
+		}
+		for id in MONITORS.into_iter().chain([INTERNAL]) {
+			assert_eq!(count(&ids, id), 0, "{ids:?}");
+		}
+		assert_eq!(defaults(&listed), [DEFAULT]);
+
+		let open = |id: &str| {
+			Producer::open(Config {
+				source: Source::Microphone(Some(id.into())),
+				..Config::default()
+			})
+		};
+		for id in MONITORS {
+			let producer = open(id).await.unwrap();
+			assert_eq!(producer.consume().device().unwrap().id, id);
+		}
+		// An output with no monitor of its own is no capture source.
+		let Err(why) = open("pipewire:output_default").await else {
+			panic!("an output opened as a microphone");
+		};
+		assert!(matches!(why, Error::Device(_)), "{why}");
 	}
 
 	/// A scratch directory holding copies of system binaries, so each copy is an

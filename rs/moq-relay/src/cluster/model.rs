@@ -170,8 +170,9 @@ impl Machine for Tenants {
 
 #[kio::test]
 async fn session_limits_do_not_add_up_to_a_tenant_limit() {
-	let check = || klaw::checker(Tenants::default());
-	check().check().unwrap();
-	assert!(check().find(|s| s.live(0) && s.live(1)).unwrap().is_some());
-	assert!(check().find(|s| s.0.len() == 4).unwrap().is_some());
+	klaw::checker(Tenants::default())
+		.cover("both live", |s| s.live(0) && s.live(1))
+		.cover("both closed", |s| s.0.len() == 4)
+		.check()
+		.unwrap();
 }

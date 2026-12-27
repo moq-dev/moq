@@ -351,41 +351,33 @@ fn drains() -> [Property<'static, Model>; 1] {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive driver search")]
 fn the_driver_drains_and_leads_first() {
-	let stats = klaw::checker(Model::default()).live(&drains()).unwrap().stats;
-	assert!(stats.distinct > 1_000, "{stats:?}");
-}
-
-/// The search reaches each case its rules are about.
-#[test]
-#[cfg_attr(miri, ignore = "exhaustive driver search")]
-fn the_search_reaches_each_case() {
-	let found = |name: &str, f: fn(&Model) -> bool| {
-		let found = klaw::checker(Model::default()).find(f).unwrap();
-		assert!(found.is_some(), "{name}");
-	};
 	// The second poll after the catalog runs the media watcher the first one started.
 	fn started(m: &Model, c: usize, r: usize) -> bool {
 		m.ops[c..r].iter().filter(|o| **o == Op::Poll).count() >= 2
 	}
-	// A reconfigure and its group, both ready in one poll after the media watcher started.
-	found("reconfigure with its group", |m| {
-		let at = |op| m.ops.iter().position(|o| *o == op);
-		matches!((at(Op::Catalog), at(Op::Resized), at(Op::Reconfigure)), (Some(c), Some(g), Some(r))
-			if started(m, c, g) && g + 1 == r && r + 2 == m.ops.len() && m.ops.last() == Some(&Op::Poll))
-	});
-	// The resized group read ahead of its catalog, which then retires the rendition, and the
-	// driver drains.
-	found("resized media ahead of the catalog", |m| {
-		let at = |op| m.ops.iter().position(|o| *o == op);
-		matches!((at(Op::Catalog), at(Op::Resized), at(Op::Reconfigure)), (Some(c), Some(g), Some(r))
-			if g < r && started(m, c, g) && m.ops[g..r].contains(&Op::Poll))
-			&& m.ahead
-			&& m.ready
-	});
-	// The broadcaster dropped while a cursor kept recording, then the driver finished.
-	found("recording outlives the broadcaster", |m| {
-		let at = |op| m.ops.iter().position(|o| *o == op);
-		matches!((at(Op::Record), at(Op::Drop), at(Op::Unrecord)), (Some(r), Some(d), Some(u)) if r < d && d < u)
-			&& m.ready
-	});
+	let stats = klaw::checker(Model::default())
+		// A reconfigure and its group, both ready in one poll after the media watcher started.
+		.cover("reconfigure with its group", |m| {
+			let at = |op| m.ops.iter().position(|o| *o == op);
+			matches!((at(Op::Catalog), at(Op::Resized), at(Op::Reconfigure)), (Some(c), Some(g), Some(r))
+				if started(m, c, g) && g + 1 == r && r + 2 == m.ops.len() && m.ops.last() == Some(&Op::Poll))
+		})
+		// The resized group read ahead of its catalog, which then retires the rendition, and the
+		// driver drains.
+		.cover("resized media ahead of the catalog", |m| {
+			let at = |op| m.ops.iter().position(|o| *o == op);
+			matches!((at(Op::Catalog), at(Op::Resized), at(Op::Reconfigure)), (Some(c), Some(g), Some(r))
+				if g < r && started(m, c, g) && m.ops[g..r].contains(&Op::Poll))
+				&& m.ahead && m.ready
+		})
+		// The broadcaster dropped while a cursor kept recording, then the driver finished.
+		.cover("recording outlives the broadcaster", |m| {
+			let at = |op| m.ops.iter().position(|o| *o == op);
+			matches!((at(Op::Record), at(Op::Drop), at(Op::Unrecord)), (Some(r), Some(d), Some(u)) if r < d && d < u)
+				&& m.ready
+		})
+		.live(&drains())
+		.unwrap()
+		.stats;
+	assert!(stats.distinct > 1_000, "{stats:?}");
 }

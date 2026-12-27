@@ -25,6 +25,11 @@ backport ports, velocity/signal-only flakes, and the recurring on-demand
 `release/cut.md`, and leaves `0.22.x` open for its recurring audits without re-blocking `0.23`; both still sort ahead of `0.23` in
 `comparePaths`.
 
+Also holds patch-safe quests punted from `0.22.x` on 2026-12-26 (maintainer,
+backlog prune): nice-to-have observability, binding polish, demos, and docs that
+wait here for priority, not because they break anything. Their plans say `0.22.x`
+where they were first scheduled; re-verify them against `main` before starting.
+
 Retire this milestone with `quest rm` once empty after `0.23` publishes.
 
 ## Waiting

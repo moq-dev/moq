@@ -17,7 +17,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::{HOP, dial, path, prefixes, settle, who};
+use crate::support::{HOP, dial, identity, path, prefixes, settle, who};
 
 fn switch(id: Option<u64>) -> Switch {
 	let (switch, timers) = Switch::new(id.map(|id| NodeId::new(id).unwrap()), now());
@@ -117,6 +117,12 @@ async fn connect_over<S: poll::Session>(near: S, far: Session, dialer: Side, lis
 
 fn accept(switch: &Switch, prefix: &str) -> Acceptor {
 	switch.accept(Claim::new(path(prefix))).unwrap()
+}
+
+fn accept_named(switch: &Switch, prefix: &str, name: &str) -> Acceptor {
+	switch
+		.accept(Claim::new(path(prefix)).with_identity(identity(name)))
+		.unwrap()
 }
 
 /// A flow `port` dials to `acceptor`: the dialer's end, then the acceptor's.
@@ -250,6 +256,64 @@ fn answers_and_hangups_cross() {
 			settle().await;
 		}
 	});
+}
+
+/// Keep C busy so the only reason A would prefer it is a recent refusal on the way to B.
+#[test]
+fn a_refused_end_is_remembered_across_relays() {
+	#[derive(Clone, Copy)]
+	enum Full {
+		End,
+		Outbound,
+		Inbound,
+	}
+
+	for full in [Full::End, Full::Outbound, Full::Inbound] {
+		sim::run(async move {
+			let (edge, a, b, c) = (switch(None), switch(Some(1)), switch(Some(2)), switch(Some(3)));
+			let (client, _entry) = connect(Side::client(&edge), Side::serving(&a, who("alice"))).await;
+			let (mut outbound, mut inbound) = (Side::mesh(&a), Side::mesh(&b));
+			match full {
+				Full::Outbound => outbound = outbound.flows(1),
+				Full::Inbound => inbound = inbound.flows(1),
+				Full::End => {}
+			}
+			let _ab = connect(outbound, inbound).await;
+			let _ac = connect(Side::mesh(&a), Side::mesh(&c)).await;
+			let at_b = accept_named(&b, "svc", "b");
+			let at_c = accept_named(&c, "svc", "c");
+			let other = accept_named(&b, "other", "other");
+			settle().await;
+
+			let mut busy = client.port.dial(dial("svc").with_identity(identity("c"))).unwrap();
+			let _held = (at_c.accept().await.accept(), busy.accepted().await.unwrap());
+			// Fill the link without increasing the count for B's service.
+			let blocker = match full {
+				Full::End => None,
+				_ => Some(open(&client.port, "other", &other).await),
+			};
+			let mut first = client.port.dial(dial("svc")).unwrap();
+			if matches!(full, Full::End) {
+				at_b.accept().await.refuse(RefuseCode::NO_CAPACITY);
+			}
+			assert_eq!(
+				first.accepted().await.unwrap_err(),
+				Error::Refused(RefuseCode::NO_CAPACITY)
+			);
+			assert!(at_c.poll_accept(&kio::Waiter::noop()).is_pending());
+			drop(blocker);
+			settle().await;
+
+			let later = open(&client.port, "svc", &at_c).await;
+			crosses(&later.0, &later.1).await;
+			let mut named = client.port.dial(dial("svc").with_identity(identity("b"))).unwrap();
+			let taken = (at_b.accept().await.accept(), named.accepted().await.unwrap());
+			drop(taken);
+			settle().await;
+			let recovered = open(&client.port, "svc", &at_b).await;
+			crosses(&recovered.0, &recovered.1).await;
+		});
+	}
 }
 
 /// `dial` and `accept` stand alone: what a grant says of MoQ opens no flow.

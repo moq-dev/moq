@@ -338,29 +338,25 @@ fn coalesced_snapshots() {
 			pending: false,
 		};
 		use Event::{Flush, Mute, Pop};
-		let witness = |prefix: &[Event]| {
-			klaw::checker(init.clone())
-				.find(|s| s.trace == prefix)
-				.unwrap()
-				.expect("interleaved writer")
-				.replay()
-				.finish()
-		};
-		witness(&[Flush(1), Pop, Flush(1)]);
-		witness(&[Flush(1), Mute, Flush(1)]);
+		let mut checker = klaw::checker(init)
+			.cover("flush after a pop", |s| s.trace == [Flush(1), Pop, Flush(1)])
+			.cover("flush after a mute", |s| s.trace == [Flush(1), Mute, Flush(1)])
+			.cover("unmuted writer caught up", |s| {
+				s.sent == script.len() && !s.pending && !s.trace.contains(&Mute)
+			});
 		if script == REGRANT {
 			// Sync is outstanding when both Edited responses join it.
-			assert!(witness(&[Flush(3), Pop, Flush(2)]).pending);
+			checker = checker.cover("edits join an outstanding sync", |s| {
+				s.trace == [Flush(3), Pop, Flush(2)] && s.pending
+			});
 		}
 		if script == RESTART {
 			// The peer already holds epoch 1. Send its end before epoch 2.
-			assert!(witness(&[Flush(1), Pop, Flush(2), Pop]).pending);
+			checker = checker.cover("the old epoch ends first", |s| {
+				s.trace == [Flush(1), Pop, Flush(2), Pop] && s.pending
+			});
 		}
-		klaw::checker(init.clone())
-			.find(|s| s.sent == script.len() && !s.pending && !s.trace.contains(&Mute))
-			.unwrap()
-			.expect("unmuted writer caught up");
-		klaw::checker(init)
+		checker
 			.live(&[Property::settles("Drains", |s: &Model| !s.pending)])
 			.unwrap();
 	}

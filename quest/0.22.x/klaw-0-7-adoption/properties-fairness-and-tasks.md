@@ -6,7 +6,7 @@ Adopt `klaw 0.7.0`'s fair-free `Checker::properties(&[...])`, overlapping / outc
 
 Public API: none. Wire: none.
 
-Non-goals: collapsing duplicate `.find()` passes (owned by [cover-single-pass](/quest/0.22.x/klaw-0-7-adoption/cover-single-pass.md)), benchmarking `.threads(n)`/`.parallel()`, or adding `Checker::quotient()` (owned by [parallel-and-quotient](/quest/0.22.x/klaw-0-7-adoption/parallel-and-quotient.md)).
+Non-goals: benchmarking `.threads(n)`/`.parallel()`, or adding `Checker::quotient()` (owned by [parallel-and-quotient](/quest/0.22.x/klaw-0-7-adoption/parallel-and-quotient.md)).
 
 ## Plan
 

@@ -12,7 +12,10 @@
 //!
 //! A [`Switch`] holds what an end or relay accepts and where its links lead. [`Switch::attach`]
 //! runs the service on one link, [`Switch::accept`] claims a prefix, and [`Port::dial`] or
-//! [`Switch::poll_dial`] opens a flow.
+//! [`Switch::poll_dial`] opens a flow. Each dial goes to just one end. If it fails for lack of
+//! capacity, the switch ranks that end last among tied routes for ten seconds, even if the link
+//! was full. A change to its claims, accepting a flow, or releasing an accepted flow clears this
+//! early. A dial naming the end can still reach it, as can one for which every end was full.
 //!
 //! # Bounds
 //!

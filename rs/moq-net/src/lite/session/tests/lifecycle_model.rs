@@ -165,12 +165,8 @@ impl Machine for Presentation {
 
 #[test]
 fn a_presentation_never_outlives_withdrawal() {
-	let search = || klaw::checker(Presentation::default());
-	search().check().unwrap();
-	assert!(
-		search()
-			.find(|m| m.opens == 2 && m.stage == Stage::Run)
-			.unwrap()
-			.is_some()
-	);
+	klaw::checker(Presentation::default())
+		.cover("presented again", |m| m.opens == 2 && m.stage == Stage::Run)
+		.check()
+		.unwrap();
 }

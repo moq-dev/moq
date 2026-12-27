@@ -442,3 +442,26 @@ fn marks_follow_the_model() {
 		}
 	}
 }
+
+#[test]
+fn only_the_first_answer_changes_the_load() {
+	let pool = Pool::new(["a"]);
+	let loads = &pool.switch.loads;
+	let a = identity("a");
+	let load = loads.enter(&a, loads.changes());
+	let full = Verdict::Refused(RefuseCode::NO_CAPACITY);
+	let (mut judge, awaited) = answer(full);
+	judge.attach(&load);
+	judge.settle(full);
+	let until = pool.clock.now().saturating_add(FULL);
+	pool.pass(FULL / 2);
+	judge.settle(Verdict::Accepted);
+	judge.settle(full);
+	drop(judge);
+	assert!(matches!(
+		awaited.poll(&noop()),
+		Poll::Ready(Verdict::Refused(RefuseCode::NO_CAPACITY))
+	));
+	drop(load);
+	assert_eq!(loads.status(&a), Some((0, Some(until))));
+}

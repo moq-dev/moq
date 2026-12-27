@@ -187,18 +187,17 @@ impl Machine for Snapshot {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive history replay")]
 fn recovery() {
-	let search = || klaw::checker(Snapshot::default());
-	search().check().unwrap();
-	for (path, last) in [
-		([Roll, Bad, Delta, Latest, Roll, Next], 4),
-		([Roll, Delta, Next, Abort, Latest, Next], 1),
-		([Roll, Next, Abort, Latest, Roll, Latest], 4),
+	let mut checker = klaw::checker(Snapshot::default());
+	for (name, path, last) in [
+		("recovery from a bad delta", [Roll, Bad, Delta, Latest, Roll, Next], 4),
+		(
+			"valid prefix after an abort",
+			[Roll, Delta, Next, Abort, Latest, Next],
+			1,
+		),
+		("recovery from an abort", [Roll, Next, Abort, Latest, Roll, Latest], 4),
 	] {
-		assert!(
-			search()
-				.find(|s| s.0 == path && s.replay() == Ok(Some(last)))
-				.unwrap()
-				.is_some()
-		);
+		checker = checker.cover(name, move |s| s.0 == path && s.replay() == Ok(Some(last)));
 	}
+	checker.check().unwrap();
 }

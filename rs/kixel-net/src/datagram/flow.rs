@@ -161,7 +161,7 @@ impl Half {
 pub struct Flow {
 	send: Half,
 	recv: Half,
-	/// Counts it toward the end it goes to, on the side of whoever dialed.
+	/// Both halves share one count toward the end the switch chose.
 	load: Option<Load>,
 }
 

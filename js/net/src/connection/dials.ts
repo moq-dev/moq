@@ -51,7 +51,8 @@ export class Dial {
 
 	/**
 	 * Stop the connection with `err` instead of dialing, as for a {@link failure} no retry can
-	 * repair. A probe back to WebTransport, which the serving session does without, is skipped instead.
+	 * repair. A probe back to WebTransport is skipped. While a session still serves during a
+	 * voluntary handover, its replacement backs off and asks again with `err` on {@link failure}.
 	 */
 	fail(err: Error): void {
 		this.#answer.resolve({ refused: err });
@@ -62,14 +63,15 @@ export class Dial {
  * Tokens a connection asks for at each dial, for a credential that must be fresh when it is
  * presented, such as a proof a peer admits once and only shortly after it was signed. Pass it as
  * a connection's `tokens` and answer each {@link next} dial: every dial waits for its answer,
- * whatever starts it, a reconnect, a GOAWAY's handover, a page resuming, or a probe back to
- * WebTransport, so none presents tokens signed for another.
+ * whatever starts it, a reconnect, a GOAWAY's handover, a page resuming, a browser network
+ * handover, or a probe back to WebTransport, so none presents tokens signed for another.
  *
  * A URL never reached stops at its first failure other than `TooManyRequests`, as with fixed tokens, reported on the
  * connection's `error`, and asks again only when the connection retries, as on its `retry()` or a
  * browser page coming back. Once a session was established, answering is
  * how a connection retries: it backs off and asks again, with the reason on
- * {@link Dial.failure}, until a dial {@link Dial.fail}s.
+ * {@link Dial.failure}, until a dial {@link Dial.fail}s, unless a session still serves during a
+ * voluntary handover.
  */
 export class Dials {
 	readonly #waiting: Dial[] = [];

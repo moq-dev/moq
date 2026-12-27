@@ -80,12 +80,7 @@ impl Fair for Recovery {
 #[test]
 fn pto_rearms_until_recovery() {
 	klaw::checker(Recovery::default())
+		.cover("recovery after every drop", |s| s.acknowledged && s.actions.len() == 4)
 		.live(&[Property::eventually("Acked", |s: &Recovery| s.acknowledged)])
 		.unwrap();
-	assert!(
-		klaw::checker(Recovery::default())
-			.find(|s| s.acknowledged && s.actions.len() == 4)
-			.unwrap()
-			.is_some()
-	);
 }

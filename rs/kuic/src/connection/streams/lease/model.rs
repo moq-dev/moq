@@ -611,16 +611,21 @@ fn initial<const N: usize>(c: Scenario) -> Credit<N> {
 }
 
 fn check<const N: usize>(c: Scenario) {
+	check_reaching::<N>(c, &[]);
+}
+
+/// A named state the search must reach.
+type Goal<const N: usize> = (&'static str, fn(&Credit<N>) -> bool);
+
+/// Check one scenario, requiring the search to reach each goal.
+fn check_reaching<const N: usize>(c: Scenario, goals: &[Goal<N>]) {
 	// Starting late subsumes starting with the reader present: Arrive is enabled
 	// before any byte arrives, independently on every stream.
-	let init = initial::<N>(c);
-	assert!(
-		klaw::checker(init)
-			.find(|s| s.groups.iter().all(|g| g.task == Task::Out))
-			.unwrap()
-			.is_some()
-	);
-	let check = klaw::checker(init);
+	let mut check =
+		klaw::checker(initial::<N>(c)).cover("every group out", |s| s.groups.iter().all(|g| g.task == Task::Out));
+	for &(name, goal) in goals {
+		check = check.cover(name, goal);
+	}
 	let stats = if c.reopen {
 		// A reader can alternate pass-over and renewed interest forever.
 		check.check()
@@ -655,31 +660,30 @@ fn mixed_guards() {
 		shrink: 1,
 		..BASE
 	};
-	check::<2>(c);
-	let init = initial::<2>(c);
-	for witness in [
-		|s: &Credit<2>| s.waiting,
-		|s: &Credit<2>| s.groups.iter().any(|g| g.evicted),
-		|s: &Credit<2>| s.groups.iter().any(|g| g.taken == 1 && g.held > 0),
-		|s: &Credit<2>| s.debt == Some(0) && s.limit > 2,
-	] {
-		assert!(klaw::checker(init).find(witness).unwrap().is_some());
-	}
+	check_reaching::<2>(
+		c,
+		&[
+			("waiting", |s| s.waiting),
+			("evicted", |s| s.groups.iter().any(|g| g.evicted)),
+			("taken mid-frame", |s| {
+				s.groups.iter().any(|g| g.taken == 1 && g.held > 0)
+			}),
+			("shrink settled over the window", |s| s.debt == Some(0) && s.limit > 2),
+		],
+	);
 }
 
 #[test]
 #[ignore = "full graph in just rs quic-sim"]
 fn owed() {
-	check::<2>(BASE);
 	// What was granted drains into the tail until nothing is left in kuic.
-	assert!(
-		klaw::checker(initial::<2>(BASE))
-			.find(|s| s
-				.groups
+	check_reaching::<2>(
+		BASE,
+		&[("drained into the tail", |s| {
+			s.groups
 				.iter()
-				.any(|g| g.paused && g.window == 0 && g.arrived > 0 && g.outstanding() == 0))
-			.unwrap()
-			.is_some()
+				.any(|g| g.paused && g.window == 0 && g.arrived > 0 && g.outstanding() == 0)
+		})],
 	);
 }
 
@@ -689,15 +693,13 @@ fn owed() {
 #[ignore = "full graph in just rs quic-sim"]
 fn parked() {
 	let c = Scenario { tail: 2, ..BASE };
-	check::<2>(c);
-	assert!(
-		klaw::checker(initial::<2>(c))
-			.find(|s| s
-				.groups
+	check_reaching::<2>(
+		c,
+		&[("parked holding bytes", |s| {
+			s.groups
 				.iter()
-				.any(|g| matches!(g.task, Task::Parked { .. }) && g.outstanding() > 0))
-			.unwrap()
-			.is_some()
+				.any(|g| matches!(g.task, Task::Parked { .. }) && g.outstanding() > 0)
+		})],
 	);
 }
 
@@ -708,16 +710,14 @@ fn reopen() {
 	check::<2>(c);
 	// So can a gate that closes again over credit granted while nobody was owed the group.
 	let c = Scenario { tail: 2, ..c };
-	check::<2>(c);
 	// Then parked streams can fill the window between them, and one gives way.
-	assert!(
-		klaw::checker(initial::<2>(c))
-			.find(|s| s
-				.groups
+	check_reaching::<2>(
+		c,
+		&[("a parked stream evicted", |s| {
+			s.groups
 				.iter()
-				.any(|g| matches!(g.task, Task::Parked { .. }) && g.evicted))
-			.unwrap()
-			.is_some()
+				.any(|g| matches!(g.task, Task::Parked { .. }) && g.evicted)
+		})],
 	);
 }
 

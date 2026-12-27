@@ -38,5 +38,5 @@ Public API: additive (`orig_dst_cid` on `kuic::connection::Connection`). Wire: n
 
 ## Related
 
-- [Expose cache-eviction, route-failover, preemption, and /nodes error telemetry](/quest/0.22.x/relay-stall-failover-and-nodes-observability.md) - owns `moq-net` Lite control-plane span and field additions
-- [Report active QUIC congestion controller in session stats and CLI metrics](/quest/0.22.x/report-congestion-controller.md) - threads active congestion controller into `/sessions` and CLI metrics
+- [Expose cache-eviction, route-failover, preemption, and /nodes error telemetry](/quest/0.23/relay-stall-failover-and-nodes-observability.md) - owns `moq-net` Lite control-plane span and field additions
+- [Report active QUIC congestion controller in session stats and CLI metrics](/quest/0.23/report-congestion-controller.md) - threads active congestion controller into `/sessions` and CLI metrics

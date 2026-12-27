@@ -546,7 +546,15 @@ async fn whip_and_whep_round_trip_opus() {
 	round_trip_opus(bind().await).await;
 	assert!(logs_contain("whip client connected"));
 	assert!(logs_contain("whep client connected"));
-	for secret in ["jwt", "canary-7f3e", "user:pass"] {
+	for (scheme, path) in [("http", "/whip/ingested"), ("http", "/whep/ingested")] {
+		let origin = format!("{scheme}://127.0.0.1");
+		assert!(
+			logs_contain(&format!("origin={origin}")),
+			"client logs omitted {origin}"
+		);
+		assert!(!logs_contain(path), "client logs leaked path {path}");
+	}
+	for secret in ["jwt", "canary-7f3e", "user", "pass", "user:pass"] {
 		assert!(!logs_contain(secret), "client logs leaked {secret}");
 	}
 }

@@ -57,7 +57,7 @@
 //! refuses new ones, since nothing will reach them again.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -81,9 +81,9 @@ use crate::{Error, Result};
 /// use the most recent.
 const MAX_ADDRS: usize = 16;
 
-/// The most unanswered checks one session keeps. An agent answers each request with a check, from
-/// at most [`crate::ice::MAX_CANDIDATES`] sources, so one replayed from all of them does not push
-/// out the check its peer is about to answer.
+/// The most unanswered checks one session keeps. This covers one check per candidate even at
+/// the ICE limit of 100 pairs (RFC 8445 section 6.1.2.5). Unproved sources can also trigger
+/// checks, so the oldest outstanding check gives way when the window fills.
 const CHECKS: usize = 128;
 
 /// The most sessions whose ICE has yet to connect. Each lasts at most 30 s, so this is over 34
@@ -113,6 +113,11 @@ struct Registry {
 	/// The sessions whose ICE has yet to connect, by [`Entry::order`], so oldest first. Every other
 	/// one in `by_ufrag` connected, so an address that proves its peer moves to it at once.
 	pending: BTreeMap<u64, Pending>,
+	/// The pending orders of each source, giving its count and oldest even after an
+	/// out-of-order connection or cancellation.
+	by_source: HashMap<Option<IpAddr>, BTreeSet<u64>>,
+	/// One entry per nonempty source, busiest first, breaking ties by oldest offer.
+	eviction: BTreeSet<(Reverse<usize>, u64)>,
 	/// The most connected sessions, if limited.
 	max_sessions: Option<usize>,
 	/// How many sessions ever registered, which tells the newer of two.
@@ -333,6 +338,8 @@ impl Registry {
 			by_addr: HashMap::new(),
 			checks: HashMap::new(),
 			pending: BTreeMap::new(),
+			by_source: HashMap::new(),
+			eviction: BTreeSet::new(),
 			max_sessions: None,
 			registered: 0,
 			closed: false,
@@ -346,6 +353,8 @@ impl Registry {
 		self.by_addr.clear();
 		self.checks.clear();
 		self.pending.clear();
+		self.by_source.clear();
+		self.eviction.clear();
 	}
 
 	/// Whether every connected session the server allows is.
@@ -356,7 +365,7 @@ impl Registry {
 	/// Remove session `ufrag`, its checks and every address it holds.
 	fn remove(&mut self, ufrag: &str) -> Option<Session> {
 		let mut session = self.by_ufrag.remove(ufrag)?;
-		self.pending.remove(&session.entry.order);
+		self.remove_pending(session.entry.order);
 		for addr in session.addrs.drain(..) {
 			self.release(&session.entry, addr);
 		}
@@ -368,14 +377,8 @@ impl Registry {
 
 	/// End the oldest pending session of the source with the most, or of all if several have as many.
 	fn evict(&mut self) {
-		let mut sources: HashMap<Option<IpAddr>, (usize, Reverse<u64>)> = HashMap::new();
-		for (order, pending) in &self.pending {
-			sources.entry(pending.source).or_insert((0, Reverse(*order))).0 += 1;
-		}
-		let Some((_, Reverse(oldest))) = sources.into_values().max() else {
-			return;
-		};
-		let ufrag = self.pending[&oldest].ufrag.clone();
+		let &(_, oldest) = self.eviction.first().expect("full pending table");
+		let ufrag = self.remove_pending(oldest).expect("indexed pending session").ufrag;
 		tracing::debug!(%ufrag, "evicted a pending session for a newer one");
 		if let Some(session) = self.remove(&ufrag) {
 			let _ = session.failed.send(crate::ice::Error::Full);
@@ -396,13 +399,16 @@ impl Registry {
 		}
 		let (failed, failure) = oneshot::channel();
 		self.registered += 1;
+		let source = source.map(source_key);
 		self.pending.insert(
 			self.registered,
 			Pending {
 				ufrag: creds.ufrag.clone(),
-				source: source.map(source_key),
+				source,
 			},
 		);
+		let order = self.registered;
+		self.update_source(source, |orders| orders.insert(order));
 		let entry = Arc::new(Entry {
 			order: self.registered,
 			ufrag: creds.ufrag.clone(),
@@ -420,6 +426,27 @@ impl Registry {
 			},
 		);
 		failure
+	}
+
+	/// Keep the eviction order in sync without recounting pending sessions under the demux lock.
+	fn update_source(&mut self, source: Option<IpAddr>, change: impl FnOnce(&mut BTreeSet<u64>) -> bool) {
+		let orders = self.by_source.entry(source).or_default();
+		if let Some(&oldest) = orders.first() {
+			self.eviction.remove(&(Reverse(orders.len()), oldest));
+		}
+		let changed = change(orders);
+		debug_assert!(changed);
+		if let Some(&oldest) = orders.first() {
+			self.eviction.insert((Reverse(orders.len()), oldest));
+		} else {
+			self.by_source.remove(&source);
+		}
+	}
+
+	fn remove_pending(&mut self, order: u64) -> Option<Pending> {
+		let pending = self.pending.remove(&order)?;
+		self.update_source(pending.source, |orders| orders.remove(&order));
+		Some(pending)
 	}
 
 	/// The sessions a datagram from `src` goes to, and whether the first one's peer signed it.
@@ -524,7 +551,7 @@ impl Registry {
 			self.remove(ufrag);
 			return false;
 		}
-		self.pending.remove(&entry.order);
+		self.remove_pending(entry.order);
 		for src in addrs {
 			if let Some(Hold::Proved { next: Some(next), .. }) = self.by_addr.get(&src)
 				&& Arc::ptr_eq(&next.entry, &entry)
@@ -746,7 +773,7 @@ impl Mux {
 	pub(crate) fn assert_idle(&self) {
 		let registry = self.registry.lock().unwrap();
 		assert!(registry.by_ufrag.is_empty() && registry.by_addr.is_empty() && registry.checks.is_empty());
-		assert!(registry.pending.is_empty());
+		assert!(registry.pending.is_empty() && registry.by_source.is_empty() && registry.eviction.is_empty());
 	}
 
 	/// The source of each pending session, oldest first.
@@ -833,6 +860,11 @@ impl Mux {
 			failure: Some(failure),
 		};
 		Ok((creds, inbound, registration))
+	}
+
+	/// Whether the configured connected-session limit is already full.
+	pub(crate) fn is_full(&self) -> bool {
+		self.registry.lock().unwrap().full()
 	}
 
 	/// The shared socket, handed to each session for sending.

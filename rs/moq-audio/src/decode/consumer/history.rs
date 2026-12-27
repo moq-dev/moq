@@ -272,10 +272,21 @@ impl History for Audio {
 
 #[test]
 fn lifecycle() {
-	for start in [Start::Oldest, Start::Latest] {
-		for codec in [Codec::Pipeline, Codec::Plc] {
-			klaw::history(Audio { start, codec }).up_to(3).check().unwrap();
-		}
+	let search = |start, codec| klaw::history(Audio { start, codec }).up_to(3);
+	for search in [
+		search(Start::Oldest, Codec::Pipeline),
+		search(Start::Oldest, Codec::Plc).cover("a restart after concealment", |_, items| {
+			items.ends_with(&[
+				Item::Frame(40, -1, 160),
+				Item::Frame(60, 3, 160),
+				Item::End(80),
+				Item::Frame(140, 5, 160),
+			])
+		}),
+		search(Start::Latest, Codec::Pipeline),
+		search(Start::Latest, Codec::Plc),
+	] {
+		search.check().unwrap();
 	}
 }
 
@@ -285,12 +296,14 @@ fn trimmed_tail_then_fresh_encoder() {
 		start: Start::Oldest,
 		codec: Codec::Primed,
 	};
-	klaw::history(audio).up_to(3).check().unwrap();
-	let witness = klaw::history(audio)
-		.up_to(2)
-		.find(|_, items| items.ends_with(&[Item::End(40), Item::Frame(30, 3, 80), Item::Frame(80, 4, 80)]))
-		.unwrap()
-		.expect("a trimmed tail and a fresh encoder");
+	let report = klaw::history(audio)
+		.up_to(3)
+		.cover("a trimmed tail and a fresh encoder", |_, items| {
+			items.ends_with(&[Item::End(40), Item::Frame(30, 3, 80), Item::Frame(80, 4, 80)])
+		})
+		.check()
+		.unwrap();
+	let witness = report.witness("a trimmed tail and a fresh encoder").unwrap();
 
 	// Change only the stopped encoder's PCM. The resampler can still
 	// release its tail after End, but none can bleed into the restart.
@@ -299,7 +312,7 @@ fn trimmed_tail_then_fresh_encoder() {
 			sample_rate: Some(16000),
 			..Output::default()
 		};
-		kio::clock::sim::run_seeded(0, audio.run(&witness, output, backlog_offset))
+		kio::clock::sim::run_seeded(0, audio.run(witness, output, backlog_offset))
 			.into_iter()
 			.filter_map(|read| match read {
 				Read::Frame(frame) if frame.timestamp.as_micros().unwrap() >= 40_000 => {
@@ -312,23 +325,4 @@ fn trimmed_tail_then_fresh_encoder() {
 	let frames = resumed(0);
 	assert_eq!(frames[0].0.as_micros().unwrap(), 80_000);
 	assert_eq!(frames, resumed(10));
-}
-
-#[test]
-fn restart_after_plc() {
-	klaw::history(Audio {
-		start: Start::Oldest,
-		codec: Codec::Plc,
-	})
-	.up_to(3)
-	.find(|_, items| {
-		items.ends_with(&[
-			Item::Frame(40, -1, 160),
-			Item::Frame(60, 3, 160),
-			Item::End(80),
-			Item::Frame(140, 5, 160),
-		])
-	})
-	.unwrap()
-	.expect("a restart after concealment");
 }

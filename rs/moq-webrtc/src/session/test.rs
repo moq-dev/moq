@@ -6,6 +6,35 @@ use str0m::rtp::rtcp::SenderInfo;
 
 use super::*;
 
+#[kio::test]
+async fn media_roles_accept_their_rtp_direction() {
+	use str0m::media::Direction::{Inactive, RecvOnly, SendOnly, SendRecv};
+
+	let net = crate::peer::Net::new().await;
+	let origin = moq_tokio::origin::spawn();
+	let route = origin.route("live", Default::default()).unwrap();
+	let mut sink = IngestSink::routed(route.clone(), Default::default()).unwrap();
+	sink.catalog.modify(None).unwrap().audio.renditions.insert(
+		"opus".into(),
+		hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+	);
+	let source = moq_mux::Source::new(origin.consume(), route.broadcast().consume());
+	let source = EgressSource::new(source).await.unwrap();
+	let rtc = || rtc_config().build(Instant::now().into_std());
+	let receiver = Session::ingest(rtc(), net.socket(), sink, None).unwrap();
+	let sender = Session::egress(rtc(), net.socket(), source, false).unwrap();
+
+	for (direction, ingest, egress) in [
+		(RecvOnly, true, false),
+		(SendRecv, true, true),
+		(SendOnly, false, true),
+		(Inactive, false, false),
+	] {
+		assert_eq!(receiver.role.accepts(direction), ingest, "{direction:?}");
+		assert_eq!(sender.role.accepts(direction), egress, "{direction:?}");
+	}
+}
+
 #[tokio::test]
 async fn dual_stack_client_advertises_both_loopbacks_on_its_port() {
 	kio::clock::host_time();
@@ -364,7 +393,7 @@ async fn a_failed_socket_ends_the_session_with_its_error() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let sink = crate::ingest::IngestSink::new(broadcast, catalog);
-	let mut session = Session::ingest(rtc, socket, sink, false).unwrap();
+	let mut session = Session::ingest(rtc, socket, sink, None).unwrap();
 
 	let err = session.run().await.unwrap_err();
 	let Error::Io(io) = &err else {

@@ -4,14 +4,14 @@
 
 In `0.23` (when `kixel-00-wip` promotes from opt-in `_kixel` to first-class support), ship cohesive `moq auth serve` push/listen authorization flags and a clean `moq-relay` Kixel embedder API (replacing reverted `#14431`, `#14439`, and folded `quest/0.22.x/auth-serve-mtls-link-push-guard.md`):
 
-1. **`moq auth serve` push/listen grants & `--mtls-link` guard**: bind `--public-push`, `--public-listen`, `--mtls-push`, and `--mtls-listen` (and `[public]`/`[mtls]` `push`/`listen` TOML settings), decide cleanly whether push/listen-only grants satisfy `--mtls-link` (building on the fail-closed `revoked = true` rule added in `/quest/0/revert-auth-serve-push-and-add-fail-closed-revocation.md` so adding new server-wide roles never resurrects revoked certs), and document the `Role::Mesh` trust boundary clearly.
+1. **`moq auth serve` push/listen grants & `--mtls-link` guard**: bind `--public-push`, `--public-listen`, `--mtls-push`, and `--mtls-listen` (and `[public]`/`[mtls]` `push`/`listen` TOML settings), decide cleanly whether push/listen-only grants satisfy `--mtls-link` (building on the fail-closed `revoked = true` rule so adding new server-wide roles never resurrects revoked certs), and document the `Role::Mesh` trust boundary clearly.
 2. **Embedded `moq-relay` Kixel API**: expose stream tunnels, datagram flows, and pushed-track `listen`/`publish` on a properly named Kixel embedder handle (not stuffed onto a struct named `Tunnels`), with consistent by-value/async ergonomics (no cloning `Offer` on every poll) and explicit metadata override semantics (allowing empty/anonymous metadata even when `[kixel] metadata` is configured).
 
 Non-goals: shipping unpublished `kixel-00-wip` CLI/TOML flags or `_kixel` `Tunnels` push methods in `0.22`.
 
 ## Plan
 
-Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14431` and `#14439` in `0/` (`/quest/0/revert-auth-serve-push-and-add-fail-closed-revocation.md`, `/quest/0/revert-gateways-cli-and-relay-push.md`), fold `quest/0.22.x/auth-serve-mtls-link-push-guard.md` (`#14435`) here, and ship both cleanly alongside `0.23` Kixel promotion.
+Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14431` and `#14439` in `0/`, fold `quest/0.22.x/auth-serve-mtls-link-push-guard.md` (`#14435`) here, and ship both cleanly alongside `0.23` Kixel promotion.
 
 Design constraints learned from `#14431`, `#14435`, and `#14439`:
 
@@ -36,6 +36,5 @@ Public API: `0.23` `moq auth serve` CLI/TOML flags and `moq-relay` Kixel embedde
 
 ## Related
 
-- [Revert #14431 and add fail-closed cert revocation](/quest/0/revert-auth-serve-push-and-add-fail-closed-revocation.md) - prerequisite fail-closed revocation
 - [Revert #14478, #14384, #14382, and #14439](/quest/0/revert-gateways-cli-and-relay-push.md) - reverts `#14439` before `0.22` release
 - [kixel-net 0.23 epic](/quest/0.23/kixel-net/README.md) - `0.23` Kixel promotion

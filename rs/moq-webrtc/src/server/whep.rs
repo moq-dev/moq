@@ -178,8 +178,9 @@ pub struct Request<'a> {
 	/// any broadcast in this scope, so grant no more than the viewer may see. A reference it
 	/// can't reach is not played, and its path is logged.
 	pub references: Option<&'a moq_net::origin::Consumer>,
-	/// The address the offer came from, if known.
-	pub(crate) remote: Option<IpAddr>,
+	/// The HTTP peer's IP for [pending session eviction](super::Config::max_sessions).
+	/// Supply a trusted address when available. All unknown peers share one bucket.
+	pub remote: Option<IpAddr>,
 }
 
 impl<'a> Request<'a> {
@@ -240,6 +241,10 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		refused,
 		password,
 	} = sdp::parse_offer(offer, sdp::Lines::FirstOfKind)?;
+	let mux = server.mux();
+	if mux.is_full() {
+		return Err(Error::SessionLimit);
+	}
 
 	let source = resolve(subscriber, references, broadcast).await?;
 	let codecs = source.catalog_codecs();
@@ -251,7 +256,6 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// CodecConfig before accept_offer so the answer intersects the peer's offer
 	// with what the catalog actually has, instead of agreeing to a codec we can't
 	// fulfil; set the mux's known ICE credentials on the same config.
-	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register(Some(password.clone()), remote)?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config_with_codecs(&codecs)

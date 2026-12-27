@@ -301,7 +301,18 @@ fn lifecycle() {
 			|s| s.reported.is_some(),
 		),
 	];
-	klaw::checker(State::new()).live(&properties).unwrap();
+	klaw::checker(State::new())
+		.cover("closing with output left", |s| {
+			s.rtc == RtcState::Closing && !s.driver.outbox.is_empty()
+		})
+		.cover("failed with events and output left", |s| {
+			s.failed() && !s.driver.events.is_empty() && !s.driver.outbox.is_empty()
+		})
+		.cover("timed out", |s| {
+			s.now != Instant::ZERO && s.reported == Some(Error::Timeout)
+		})
+		.live(&properties)
+		.unwrap();
 	let stalled = State {
 		freeze_clock: true,
 		..State::new()
@@ -310,12 +321,4 @@ fn lifecycle() {
 		panic!("missed a stalled clock")
 	};
 	assert_eq!(v.rule, "EventuallyConnectsOrFails");
-	let goals: [fn(&State) -> bool; 3] = [
-		|s| s.rtc == RtcState::Closing && !s.driver.outbox.is_empty(),
-		|s| s.failed() && !s.driver.events.is_empty() && !s.driver.outbox.is_empty(),
-		|s| s.now != Instant::ZERO && s.reported == Some(Error::Timeout),
-	];
-	for goal in goals {
-		assert!(klaw::checker(State::new()).find(goal).unwrap().is_some());
-	}
 }

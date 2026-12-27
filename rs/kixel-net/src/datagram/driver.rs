@@ -499,8 +499,7 @@ impl<S: Session> Leg<S> {
 					Poll::Ready(None) => Next::Go(Stage::refuse(control, RefuseCode::UNROUTABLE)),
 					Poll::Ready(Some((way, load))) => {
 						self.trace = Some(Trace::new(&dial));
-						let mut placed = way.dial(dial, false, self.shared.exit.buffer, fits);
-						placed.flow.set_load(load);
+						let placed = way.dial(dial, false, self.shared.exit.buffer, fits, Some(load));
 						if let Some(place) = &self.place {
 							place.bind(placed.flow.inlet());
 						}
@@ -849,6 +848,7 @@ impl<S: Session> Driver<S> {
 	fn place(&mut self, mut call: Call) {
 		self.open += 1;
 		let Some(place) = Place::take(&self.shared, Opener::Here) else {
+			// There is no retry on another link. Rank this end last on the next dial.
 			return call.judge.settle(Verdict::Refused(RefuseCode::NO_CAPACITY));
 		};
 		let mut leg = self.leg(Some(place));

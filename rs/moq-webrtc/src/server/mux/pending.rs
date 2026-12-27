@@ -130,3 +130,70 @@ async fn a_limit_counts_connected_sessions() {
 	drop(sessions);
 	assert!(Session::new(&mux, None).connect());
 }
+
+/// Direct WHIP and WHEP offers from the same IP share a pending budget. An earlier offer
+/// from a different IP survives even when everyone else has only one offer pending.
+#[kio::test]
+async fn direct_offers_evict_the_busiest_sources_oldest() {
+	use crate::peer::{self, Net};
+	use crate::server::{whep, whip};
+	use str0m::media::Direction;
+
+	let net = Net::new().await;
+	let origin = moq_tokio::origin::spawn();
+	let live = origin.route("live", Default::default()).unwrap();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut live.broadcast().clone(), Default::default()).unwrap();
+	catalog.modify(None).unwrap().audio.renditions.insert(
+		"opus".into(),
+		hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+	);
+
+	let offer = peer::absent(Direction::SendOnly).to_sdp_string();
+	let publish = |path, remote| {
+		let mut request = whip::Request::new(&origin, moq_net::Path::from_static(path), &offer);
+		request.remote = Some(remote);
+		whip::accept(&net.server, request)
+	};
+	let _first = publish("first", "192.0.2.1".parse().unwrap()).await.unwrap();
+	let busy = "192.0.2.2".parse().unwrap();
+	let subscriber = origin.consume();
+	let view = peer::absent(Direction::RecvOnly).to_sdp_string();
+	let mut request = whep::Request::new(&subscriber, moq_net::Path::from_static("live"), &view);
+	request.remote = Some(busy);
+	let viewer = whep::accept(&net.server, request).await.unwrap();
+	let _second = publish("second", busy).await.unwrap();
+
+	// Fill the rest with distinct sources, then force one eviction.
+	let mux = net.server.mux();
+	let _others: Vec<_> = (3..=MAX_PENDING)
+		.map(|i| {
+			mux.register(None, Some(Ipv4Addr::from(0xc000_0200 + i as u32).into()))
+				.unwrap()
+		})
+		.collect();
+	assert!(matches!(viewer.run().await, Err(Error::SessionLimit)));
+}
+
+/// Changes to a source's oldest and newest pending offers both update the eviction order.
+/// Equal counts give way in registration order, even after a previous eviction.
+#[tokio::test]
+async fn pending_ties_follow_the_oldest_remaining_offer() {
+	let mux = mux().await;
+	let (a, b) = (Some("192.0.2.1"), Some("192.0.2.2"));
+	let connected = Session::new(&mux, a);
+	let mut first = Session::new(&mux, b);
+	let mut second = Session::new(&mux, a);
+	let mut third = Session::new(&mux, b);
+	let cancelled = Session::new(&mux, b);
+	let _fourth = Session::new(&mux, a);
+	assert!(connected.connect());
+	drop(cancelled);
+
+	let evict = || mux.registry.lock().unwrap().evict();
+	evict();
+	assert!(!first.live() && second.live() && third.live());
+	evict();
+	assert!(!second.live() && third.live());
+	evict();
+	assert!(!third.live());
+}
