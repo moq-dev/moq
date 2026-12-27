@@ -205,9 +205,9 @@ pub struct Config {
 	///
 	/// Sessions that have yet to connect do not count. They have a fixed limit of their own, past
 	/// which a new offer takes the place of the oldest one from the address with the most.
-	/// Only the bundled routers know addresses, from axum's `ConnectInfo`: offers passed to
-	/// [`whip::accept`] or [`whep::accept`] count as one address, so an embedder should limit how
-	/// many each client makes.
+	/// The bundled routers use axum's `ConnectInfo`. Direct callers can set [`whip::Request::remote`]
+	/// or [`whep::Request::remote`]. Each IPv4 address and IPv6 /64 counts separately, and all
+	/// offers without a known address count together.
 	pub max_sessions: Option<usize>,
 }
 

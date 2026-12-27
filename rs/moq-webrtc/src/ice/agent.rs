@@ -580,12 +580,6 @@ impl Agent {
 		let input = Input::Receive(Instant::now().into_std(), receive);
 		// A request naming an ended session can reach the one that holds its address.
 		let request = stun(data).filter(|message| message.is_binding_request());
-		// str0m learns a peer address only from a binding request it accepts, and at most
-		// `sources::MAX_CANDIDATES` of them.
-		if !self.sources.admit(src, request.is_some() && self.rtc.accepts(&input)) {
-			tracing::debug!(%src, "dropped a request from a new address: the session has learned the most it keeps");
-			return;
-		}
 		let ours = match (&self.socket.sender.route, &request) {
 			(Some(route), Some(request)) => route.named_by(request),
 			_ => true,
@@ -619,16 +613,22 @@ impl Agent {
 					let Ok(receive) = Receive::new(Protocol::Udp, src, local, &held) else {
 						return;
 					};
-					let result = self
-						.rtc_mut()
-						.handle_input(Input::Receive(Instant::now().into_std(), receive));
-					if let Err(err) = result {
-						self.driver.fail(Error::rtc(err));
-					}
+					let input = Input::Receive(Instant::now().into_std(), receive);
+					self.receive_ice(src, input, true);
 					return;
 				}
 				None => {}
 			}
+		}
+		self.receive_ice(src, input, request.is_some());
+	}
+
+	/// Charge only requests str0m can learn from. In ICE-lite this includes the held request
+	/// released by a successful check, never a request still waiting for proof.
+	fn receive_ice(&mut self, src: SocketAddr, input: Input<'_>, request: bool) {
+		if !self.sources.admit(src, request && self.rtc.accepts(&input)) {
+			tracing::debug!(%src, "dropped a request from a new address: the session has learned the most it keeps");
+			return;
 		}
 		let result = self.rtc_mut().handle_input(input);
 		if let Err(err) = result {

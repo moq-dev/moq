@@ -513,6 +513,32 @@ async fn a_forged_nomination_redirects_no_media() {
 	assert!(!fed.net.media_to.lock().unwrap().contains(&victim));
 }
 
+/// Signed requests prove the peer's credentials but not their source address. A flood of them
+/// before ICE connects must not consume the source budget needed by the real peer or its NAT move.
+#[tokio::test(start_paused = true)]
+async fn unproved_sources_before_connect_do_not_consume_ice_candidates() {
+	// Keep both real candidates off the feed until every unproved request was processed.
+	let mut fed = Harness::lite([PREFERRED, FALLBACK]);
+	let request = Bytes::from(tests::binding_request(&fed.creds));
+	for i in 0..=MAX_CANDIDATES as u32 {
+		let src = SocketAddr::from((std::net::Ipv4Addr::from(0x0b00_0000 + i), 5000));
+		fed.peer.send(request.clone(), src);
+		// Discard the check instead of letting the actual peer answer it.
+		loop {
+			tokio::select! {
+				event = fed.session.drive() => { event.unwrap(); }
+				check = fed.peer.inbox.recv() => {
+					assert_eq!(check.unwrap().1, src);
+					break;
+				}
+			}
+		}
+	}
+
+	fed.net.unblock();
+	pins_the_pair(fed).await;
+}
+
 /// A request that nominates the pair it is on with the highest priority, for the session holding
 /// `creds`.
 fn nomination(creds: &IceCreds) -> Vec<u8> {

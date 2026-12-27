@@ -138,8 +138,9 @@ pub struct Request<'a> {
 	/// incomplete frames, excluding padding and redundant RTX probes. Clones
 	/// share the cap, with independent credit for each session.
 	pub rate: Option<moq_net::bandwidth::Limit>,
-	/// The address the offer came from, if known.
-	pub(crate) remote: Option<IpAddr>,
+	/// The HTTP peer's IP for [pending session eviction](super::Config::max_sessions).
+	/// Supply a trusted address when available. All unknown peers share one bucket.
+	pub remote: Option<IpAddr>,
 }
 
 impl<'a> Request<'a> {
@@ -207,9 +208,13 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		refused,
 		password,
 	} = sdp::parse_offer(offer, sdp::Lines::Every)?;
+	let mux = server.mux();
+	if mux.is_full() {
+		return Err(Error::SessionLimit);
+	}
 
 	// Create the broadcast hidden up front, so an out-of-scope offer is refused before
-	// any mux work. It announces only once negotiation succeeds (below).
+	// registering a session. It announces only once negotiation succeeds (below).
 	// The session's sink holds the route, so it stays announced until the session ends.
 	// A budget of its own, so this publisher's newest groups never crowd out another's.
 	let limited = (ingest.live_edges).map(|limit| publisher.clone().with_live_edges(Some(limit)));
@@ -220,7 +225,6 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// Register a session on the shared media mux: known ICE credentials (so the
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,
 	// and a guard the session task holds for its lifetime (unregisters on exit).
-	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register(Some(password.clone()), remote)?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config()
@@ -245,13 +249,10 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 
 	let resource_id = sdp::new_resource_id();
 	let socket = server.socket(inbound, publisher.stats())?;
-	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
+	let rate = rate.map(session::IngestRate::new);
+	let cap = rate.as_ref().and_then(session::IngestRate::cap);
+	let mut session = session::Session::ingest(rtc, socket, sink, rate)?;
 	session.set_ice_lite(password);
-	let mut cap = None;
-	if let Some(mut rate) = rate {
-		cap = rate.get();
-		session = session.with_rate(rate);
-	}
 
 	// Register before returning so a DELETE that races the first packet still
 	// finds the session; Response::run unregisters itself when it ends.

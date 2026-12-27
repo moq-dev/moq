@@ -80,7 +80,7 @@ pub(super) async fn dial(client: &Client, url: Url, sink: IngestSink) -> Result<
 	rtc.sdp_api().accept_answer(pending, answer).map_err(Error::rtc)?;
 	log_connected(&url);
 
-	let mut session = session::Session::ingest(rtc, socket, sink, false)?;
+	let mut session = session::Session::ingest(rtc, socket, sink, None)?;
 	session.set_peer_password(password);
 	for mid in mids {
 		session.open_media(mid)?;

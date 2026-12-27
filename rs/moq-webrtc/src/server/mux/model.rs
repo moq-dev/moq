@@ -280,7 +280,7 @@ impl State {
 				registered.addrs.push_back(contested());
 			}
 			if session.connected {
-				r.pending.remove(&order);
+				r.remove_pending(order);
 			}
 			if session.checked {
 				r.check(NAMES[i], (id(i), contested()));
@@ -498,7 +498,7 @@ impl State {
 				}
 				if self.fault == Fault::ProofConnects {
 					let order = r.by_ufrag[NAMES[i]].entry.order;
-					r.pending.remove(&order);
+					r.remove_pending(order);
 				}
 				reached(r.route(addr(port), &Datagram::parse(data), *NOW));
 				let entry = r.by_ufrag[NAMES[i]].entry.clone();

@@ -113,9 +113,15 @@ async fn a_full_server_refuses_offers() {
 	assert!(matches!(accept().await, Err(crate::Error::SessionLimit)));
 	#[cfg(feature = "server")]
 	{
-		let mut source = Source::new(&origin);
-		source.push(OPUS_PACKET);
-		assert_eq!(post(&net.server, &origin, None, &offer).await, [503, 503]);
+		// A dynamic origin would see a request even if negotiation later returned 503.
+		let upstream = moq_tokio::origin::spawn();
+		let claim = upstream.claim("source", Default::default()).unwrap();
+		tokio::select! {
+			biased;
+			_ = claim.requested() => panic!("a refused offer reached the origin"),
+			status = post(&net.server, &upstream, None, &offer) => assert_eq!(status, [503, 503]),
+		}
+		assert!(claim.poll_requested(&kio::Waiter::noop()).is_pending());
 	}
 
 	session.abort();
