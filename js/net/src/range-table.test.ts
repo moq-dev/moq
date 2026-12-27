@@ -17,6 +17,7 @@ import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./gro
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { hooks } from "./internal.ts";
+import { holdFirstFrame } from "./lite/group.test-util.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
@@ -232,13 +233,14 @@ function serve(front: OriginProducer, copy: () => BroadcastConsumer, cost: bigin
 }
 
 // Run `c` in `mode`: whether each reader ended, or throwing how it went wrong.
-async function run(c: Case, mode: Mode): Promise<boolean> {
+async function run(c: Case, mode: Mode, recovery?: "delay" | "reset"): Promise<boolean> {
 	const clock = manual();
 	const origin = source();
 	const want = c.deliver.length;
 	const got = new Got();
 	// A reader joining once the switch settled, which must get the same.
 	let after: Got | undefined;
+	let checkRecovery: (() => void) | undefined;
 	const cleanup: (() => void)[] = [() => got.close(), () => after?.close()];
 	let cached: number | undefined;
 	// Whether the warm read ended before upstream could answer: an empty delivery the copy alone gave.
@@ -333,9 +335,43 @@ async function run(c: Case, mode: Mode): Promise<boolean> {
 				// the live group goes on.
 				cleanup.push(serve(front, b.consume, 1_000n));
 				await clock.advance(Duration.millis(500));
+				using heldFrame = recovery && holdFirstFrame(20_000n);
 				closeA();
 				a.close();
 				if (live) origin.writeTail(c, live);
+				if (heldFrame) {
+					// A already delivered 20000. Drive the switching reader past its duplicate
+					// on B, leaving the range fill with only a header and no group readers.
+					await got.read(clock, reader, want);
+					const copy = defined(heldFrame.copies[0]);
+					const wanted = copy.demand().wanted.peek();
+
+					// Force B to receive 10000 even though the switching reader's budget
+					// would exclude it upstream. Keep 20000's first frame off the wire.
+					const history = warmed
+						.track("data")
+						.subscribe(subscription({ ranges: [{ start: 10_000, end: 10_000 }] }));
+					cleanup.push(() => history.close());
+					const old = defined(await clock.drive(timeout(ARRIVAL, history.recvGroup())));
+					expect(old.start).toBe(10_000n);
+					expect((await old.readFrame())?.timestamp.value).toBe(10_000);
+					old.close();
+					await clock.advance(Duration.ZERO);
+					expect(hooks.groupFrameCount(copy)).toBe(0);
+					const closed = copy.closed.peek();
+					if (recovery === "reset") heldFrame.stream.preempt();
+					heldFrame.release();
+					await clock.advance(Duration.ZERO);
+					// Snapshot before the late join, but report stale deliveries first.
+					const bounding = heldFrame.copies[recovery === "reset" ? 1 : 0];
+					const frames = bounding && hooks.groupFrameCount(bounding);
+					checkRecovery = () => {
+						expect(wanted).toBe(false);
+						expect(closed).toBeUndefined();
+						if (recovery === "reset") expect(hooks.groupFrameCount(copy)).toBe(0);
+						expect(frames).toBeGreaterThan(0);
+					};
+				}
 				await got.read(clock, reader, want);
 				// A reader that ended may have read everything before the front noticed the first route go.
 				await clock.advance(Duration.millis(500));
@@ -349,9 +385,11 @@ async function run(c: Case, mode: Mode): Promise<boolean> {
 		}
 
 		const delivered = await got.delivered(clock, c.open);
-		expect(delivered, `${mode}: delivered`).toEqual(c.deliver);
-		if (after)
-			expect(await after.delivered(clock, c.open), `${mode}: delivered after the switch`).toEqual(c.deliver);
+		if (after) {
+			const late = await after.delivered(clock, c.open);
+			expect({ switching: delivered, late }).toEqual({ switching: c.deliver, late: c.deliver });
+		} else expect(delivered, `${mode}: delivered`).toEqual(c.deliver);
+		checkRecovery?.();
 		if (c.asks !== undefined && cached !== undefined) {
 			// Delivering nothing is answered alone only if the reader ended before upstream could answer.
 			const answered = cached === want && (want > 0 || endedWarm);
@@ -383,6 +421,20 @@ for (const mode of ["direct", "cold", "warm", "late", "switch"] as const) {
 		});
 	}
 }
+
+test.each(["delay", "reset"] as const)(
+	"range table switch: %s 20000 on route B with 10000 buffered",
+	async (recovery) => {
+		const c = defined(
+			table.cases.find(
+				(entry) =>
+					entry.name ===
+					"a live join under a wider max age than the copy's asks upstream for the groups it dropped",
+			),
+		);
+		await run(c, "switch", recovery);
+	},
+);
 
 // The origin, then a warm relay holding what `copy` filled, a cold relay, and a front relay, each
 // pulling over the wire from the one before. Mirrors the Rust `Chain`.

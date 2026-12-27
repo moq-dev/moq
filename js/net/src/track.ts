@@ -1227,8 +1227,8 @@ async function resolveInfo(state: TrackState): Promise<Info> {
 // `bound` marks one whose frame 0 fit between its neighbors', so its span (see `Span`) bounds
 // theirs; `unverified` marks one accepted below the eviction watermark instead.
 // `fetched` marks one a fill answered, which the feed never promised.
-// `observer` stands in the timeline of every sink that joined after it finished and has yet to
-// read it, so a join costs no mirror. It holds no frames and is never handed out.
+// `observer` dates a received copy even when its reader discarded the header. It also stands
+// in for a deferred mirror on replay. No reader gets it and it buffers no frames.
 // `lapsed` marks one that got past the track's max age before a feed or a successor started its clock
 // over (see `Producer.#markLapsed`).
 type CachedGroup = {
@@ -4048,8 +4048,7 @@ export class Producer {
 				this.#mirror(entry, sink);
 				continue;
 			}
-			entry.observer ??= this.#mirrorOf(entry, false);
-			sink.timeline.push(entry.observer);
+			sink.timeline.push(this.#observerOf(entry));
 			sink.arrived++;
 			first ??= key;
 			last = key;
@@ -4060,7 +4059,8 @@ export class Producer {
 		this.#observing.add(sink);
 	}
 
-	// Buffer the groups from `from` up that `sink` deferred, each mirror taking its observer's place.
+	// Buffer the groups from `from` up that `sink` deferred. A received copy keeps
+	// its observer even after the mirror goes to the reader.
 	#buffer(sink: TrackState, from: bigint): void {
 		const { deferred, timeline } = sink;
 		if (!deferred || from >= deferred.end) return;
@@ -4068,10 +4068,10 @@ export class Producer {
 		const mirrors: GroupConsumer[] = [];
 		for (let i = lowerBound(timeline, start); i < timeline.length && timeline[i].start < deferred.end; i++) {
 			const entry = this.#cached.get(timeline[i].start);
-			if (!entry || timeline[i] !== entry.observer) continue;
+			if (!entry || timeline[i] !== entry.observer || entry.mirrors.has(sink)) continue;
 			const mirror = this.#mirrorOf(entry);
 			entry.mirrors.set(sink, mirror);
-			timeline[i] = mirror;
+			if (!this.#copy) timeline[i] = mirror;
 			mirrors.push(mirror);
 		}
 		sink.deferred = deferred.start < start ? { start: deferred.start, end: start } : undefined;
@@ -4081,8 +4081,22 @@ export class Producer {
 		});
 	}
 
-	#mirrorOf(entry: CachedGroup, frames = true): GroupConsumer {
-		const mirror = entry.group.mirror({ frames });
+	#observerOf(entry: CachedGroup): GroupConsumer {
+		if (!entry.observer) {
+			entry.observer = entry.group.observe(entry.arrived);
+			if (entry.unverified) hooks.unverifyGroup(entry.observer);
+			// Watch once per source. A stalled copy must not retain sinks that already left.
+			if (!hooks.groupStarted(entry.observer)) {
+				void hooks.readerChanged(entry.observer).then(() => {
+					for (const sink of entry.mirrors.keys()) this.#started(sink, entry.group.start);
+				});
+			}
+		}
+		return entry.observer;
+	}
+
+	#mirrorOf(entry: CachedGroup): GroupConsumer {
+		const mirror = entry.group.mirror();
 		hooks.arriveGroup(mirror, entry.arrived);
 		if (entry.unverified) hooks.unverifyGroup(mirror);
 		return mirror;
@@ -4098,20 +4112,24 @@ export class Producer {
 		const dst = this.#mirrorOf(entry);
 		entry.mirrors.set(sink, dst);
 		if (sink.reads?.(dst.start) === false) hooks.groupReads(dst, false);
-		if ((sink.timeline.at(-1)?.start ?? -1n) >= dst.start) lose(sink, dst.start);
-		sortedInsert(sink.timeline, dst);
+		// A local publisher needs its reader's own expiry verdict. A received copy
+		// still bounds the timeline when a reader closes a duplicate before frame one.
+		const view = this.#copy ? this.#observerOf(entry) : dst;
+		if ((sink.timeline.at(-1)?.start ?? -1n) >= view.start) lose(sink, view.start);
+		sortedInsert(sink.timeline, view);
 		move(sink, dst.start);
 		sink.arrived++;
-		// Observe the first header without starting a payload read that could board a flight.
-		const started = hooks.groupStarted(dst) ? Promise.resolve() : hooks.readerChanged(dst);
-		void started.then(() => {
-			// Starting, or ending empty, below the newest moves the reach of the keys below it.
-			if ((sink.timeline.at(-1)?.start ?? -1n) > dst.start) lose(sink, dst.start);
-			sink.timelineChanged.update((revision) => revision + 1);
-		});
+		if (hooks.groupStarted(view)) this.#started(sink, view.start);
+		else if (view === dst) void hooks.readerChanged(dst).then(() => this.#started(sink, dst.start));
 		sink.latest = max(sink.latest ?? 0n, dst.start);
 		sink.received.set(max(sink.received.peek(), dst.start + 1n));
 		sink.groups.mutate((groups) => bufferInsert(groups, dst));
+	}
+
+	// Starting, or ending empty, below the newest moves the reach of the keys below it.
+	#started(sink: TrackState, key: bigint): void {
+		if ((sink.timeline.at(-1)?.start ?? -1n) > key) lose(sink, key);
+		sink.timelineChanged.update((revision) => revision + 1);
 	}
 
 	// Drop a cached group's mirror from every sink so no consumer can pin it, the cache pool
@@ -4146,14 +4164,15 @@ export class Producer {
 		for (const [sink, mirror] of entry.mirrors) {
 			// A fetch's own outcome.
 			if (sink.fetch) continue;
+			if (forget(sink, mirror) || (entry.observer && forget(sink, entry.observer))) {
+				lose(sink, mirror.start);
+				sink.timelineChanged.update((revision) => revision + 1);
+			}
 			const index = sink.groups.peek().indexOf(mirror);
 			if (index < 0) continue;
 			sink.groups.mutate((groups) => {
 				groups.splice(index, 1);
 			});
-			const at = lowerBound(sink.timeline, mirror.start);
-			if (sink.timeline[at] === mirror) sink.timeline.splice(at, 1);
-			lose(sink, mirror.start);
 			entry.mirrors.delete(sink);
 			hooks.releaseGroupReader(mirror, undefined);
 		}
@@ -4173,9 +4192,12 @@ export class Producer {
 	// Take a cached group's mirrors out of every sink, so a subscriber can no longer
 	// receive them. A reader already holding one keeps it as is.
 	#unlink(entry: CachedGroup): void {
-		for (const [sink, mirror] of entry.mirrors) unlinkMirror(sink, mirror);
-		entry.mirrors.clear();
 		const { observer } = entry;
+		for (const [sink, mirror] of entry.mirrors) {
+			unlinkMirror(sink, mirror);
+			if (observer && forget(sink, observer)) sink.timelineChanged.update((revision) => revision + 1);
+		}
+		entry.mirrors.clear();
 		if (!observer) return;
 		entry.observer = undefined;
 		for (const sink of this.#observing) {
@@ -4333,6 +4355,7 @@ export class Producer {
 			// A plain frame reports progress before committing its span admission.
 			if (this.#cached.get(key) === entry) this.#removeHeldStamp(key);
 			for (const mirror of entry.mirrors.values()) hooks.unverifyGroup(mirror);
+			if (entry.observer) hooks.unverifyGroup(entry.observer);
 			return;
 		}
 		// A copy the cache already let go of bounds nothing.
@@ -4562,6 +4585,12 @@ export class Producer {
 			// Continued, it stays the sink's copy of the group, so the sink never holds two.
 			if (mirror && mirror.closed.peek() === undefined) {
 				entry.mirrors.set(sink, mirror);
+				const at = lowerBound(sink.timeline, key);
+				if (sink.timeline[at]?.start !== key) {
+					sortedInsert(sink.timeline, this.#copy ? this.#observerOf(entry) : mirror);
+					move(sink, key);
+					sink.timelineChanged.update((revision) => revision + 1);
+				}
 				continue;
 			}
 			if (mirror) unlinkMirror(sink, mirror);
@@ -6081,6 +6110,8 @@ export class Subscriber {
 	// The same for the keys a front's resumed reader owes and asks this route copy about, apart so
 	// neither moves what the other asks; see `hooks.askUnproven`.
 	#routedOut?: KeptOut;
+	// A reset fill whose start still judges a lower group, even though this reader took its header.
+	#bounding?: KeptOut;
 	// Bumped whenever the fills this reader joined are rejudged, which may withdraw groups it reads
 	// again by the time it looks (a narrowing undone in one turn moves no signal), so it asks anew.
 	#fillMoves = new Signal(0);
@@ -6273,14 +6304,41 @@ export class Subscriber {
 			(candidate) => !hooks.groupStarted(candidate) || hooks.groupMinimum(candidate) !== undefined,
 		);
 		const until = next?.start ?? edge;
-		const pending = next && !hooks.groupStarted(next);
-		return (
-			pending ||
-			(until > key + 1n &&
-				!fillsOf(producer)
-					.covered(key + 1n, until, asker)
-					.next().done)
-		);
+		if (next && !hooks.groupStarted(next)) return true;
+		if (until <= key + 1n) return false;
+		if (
+			!fillsOf(producer)
+				.covered(key + 1n, until, asker)
+				.next().done
+		)
+			return true;
+
+		// A reset fill is given up by ordinary misses, whether still buffered or
+		// already taken as a duplicate. Ask once for its start if it could put this
+		// group past the budget and no stamp survived the reset.
+		// As above, an empty group between the candidate and the reset bounds nothing.
+		const keys = keysOf(producer);
+		const missing: Run[] = [];
+		let stamped: bigint | undefined;
+		for (let i = keyIndex(keys, key + 1n); i < keys.length && keys[i] < until; i++) {
+			const above = keys[i];
+			if (!filledAt(producer, above) || cachedHolds(producer, above)) continue;
+			if (stamped === undefined) {
+				if (timeAnchors(producer).atKeys) return false;
+				stamped = this.#successor(key, edge)?.start ?? edge;
+			}
+			// A later key cannot shorten the reach any further.
+			if (above >= stamped) break;
+			if (!overtaken(key, drift, { reach: this.#presented(above), budget: drift.budget.at(key) })) break;
+			insertRun(missing, above, above + 1n);
+		}
+		if (!missing.length) return false;
+		if (!this.#bounding) {
+			this.#bounding = this.#keptOutOf();
+			this.#bounding.asker.maxAge = asker.maxAge;
+		}
+		// Keep all the proofs in one ask so refusing one cannot hide or restart another.
+		return this.#askUnproven(this.#bounding, missing).length > 0;
 	}
 
 	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
@@ -8580,6 +8638,7 @@ export class Subscriber {
 	// read polled again asks anew. Mirrors the Rust cursor dropping `kept_out` as its feed ends.
 	#done(): Recv {
 		this.#withdraw(this.#keptOut);
+		this.#withdraw(this.#bounding);
 		return { kind: "done" };
 	}
 
@@ -8610,6 +8669,7 @@ export class Subscriber {
 	#letGoKeptOut(): void {
 		this.#withdraw(this.#keptOut);
 		this.#withdraw(this.#routedOut);
+		this.#withdraw(this.#bounding);
 	}
 
 	// Forget what `kept` asked about, withdrawing the fills nobody else waits on.

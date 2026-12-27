@@ -748,6 +748,11 @@ export class Producer {
 		return makeConsumer(dst);
 	}
 
+	/** @internal Read the source's metadata without attaching a reader or copying frames. */
+	observe(created: Instant): Consumer {
+		return makeConsumer(this.#state, { created, unverified: false });
+	}
+
 	// Whether a reader at frame `from` may board this copy: it still holds the frame whole, from
 	// frame 0 for a `compressed` rider, which inflates its way there, and the frame is within half
 	// the tail of the newest write, or yet to be written, so the reader keeps up unless it falls
@@ -1263,7 +1268,10 @@ export class Producer {
 	}
 }
 
-let makeConsumer: (state: GroupState) => Consumer;
+// Each track dates and verifies the same source independently.
+type Observation = Pick<GroupState, "created" | "unverified">;
+
+let makeConsumer: (state: GroupState, observer?: Observation) => Consumer;
 
 // A replacement copy asked for on behalf of one consumer, settled or still out.
 interface FrameAttempt {
@@ -1531,6 +1539,7 @@ export class Consumer {
 	readonly start: bigint;
 
 	#state: GroupState;
+	readonly #observer?: Observation;
 	// The copy it was mirrored from, which that copy's cache evicts.
 	readonly #mirrored: GroupState;
 	#expiry?: Expiry;
@@ -1590,7 +1599,8 @@ export class Consumer {
 	// Wakes boarding on release and metadata completion when the last header drains.
 	#wake = new Signal(0);
 
-	private constructor(state: GroupState) {
+	private constructor(state: GroupState, observer?: Observation) {
+		this.#observer = observer;
 		this.#state = state;
 		this.#mirrored = state;
 		this.start = state.start;
@@ -2009,7 +2019,7 @@ export class Consumer {
 	}
 
 	static {
-		makeConsumer = (state) => new Consumer(state);
+		makeConsumer = (state, observer) => new Consumer(state, observer);
 		hooks.releaseGroupReader = (group, abort) => group.#release(abort);
 		hooks.groupDone = (group) => group.#done();
 		hooks.groupFinished = (group) => group.#state.closed;
@@ -2029,14 +2039,18 @@ export class Consumer {
 		hooks.readsMirrored = (group) => group.#state === group.#mirrored;
 		hooks.groupReads = (group, reads) => group.#mirrored.reads?.(reads);
 		hooks.groupTimestamp = (group) =>
-			group.#state.unverified || group.#state.offset !== 0 ? undefined : group.#state.firstTimestamp;
+			(group.#observer ?? group.#state).unverified || group.#state.offset !== 0
+				? undefined
+				: group.#state.firstTimestamp;
 		// Frame timestamps never decrease. A tail bounds earlier groups without placing frame zero.
-		hooks.groupMinimum = (group) => (group.#state.unverified ? undefined : group.#state.firstTimestamp);
-		hooks.groupLatest = (group) => (group.#state.unverified ? undefined : group.#state.latestTimestamp);
+		hooks.groupMinimum = (group) =>
+			(group.#observer ?? group.#state).unverified ? undefined : group.#state.firstTimestamp;
+		hooks.groupLatest = (group) =>
+			(group.#observer ?? group.#state).unverified ? undefined : group.#state.latestTimestamp;
 		hooks.unverifyGroup = (group) => {
-			group.#state.unverified = true;
+			(group.#observer ?? group.#state).unverified = true;
 		};
-		hooks.groupArrived = (group) => group.#state.created;
+		hooks.groupArrived = (group) => (group.#observer ?? group.#state).created;
 		hooks.skipGroupFrames = (group) => {
 			while (!group.#verdict.peek() && group.#readBufferedFrame(false, "stream")) {}
 		};
@@ -2050,9 +2064,9 @@ export class Consumer {
 		hooks.groupStarted = (group) =>
 			group.#state.frameCount > group.#state.offset || group.#state.closed.peek() !== undefined;
 		hooks.groupFate = (group) => {
-			const state = group.#state;
+			const fate = group.#state.closed;
 			return () => {
-				const closed = state.closed.peek();
+				const closed = fate.peek();
 				return closed instanceof Error ? closed : undefined;
 			};
 		};
@@ -2827,6 +2841,8 @@ export class Consumer {
 	// Release this reader, failing it with `abort` if given. Every reader owns its mirrored
 	// state, so closing that state drops its demand without touching the producer.
 	#release(abort: Error | undefined): void {
+		// A timeline owns no reader and must never close the source.
+		if (this.#observer) return;
 		// A copy failure recovery was continuing past ends with the abort instead.
 		if (abort && this.#recover && this.#state.closed.peek() instanceof Error) {
 			this.#fail(abort);

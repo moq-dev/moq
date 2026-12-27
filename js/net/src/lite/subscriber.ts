@@ -4026,7 +4026,7 @@ export class Subscriber {
 				throw new StreamError(StreamCode.DeliveryTimeout, { message: "stalled" });
 			});
 			const end = await race([
-				entry.filling === "range" ? untilAbandoned(producer, frames) : frames,
+				entry.filling === "range" ? untilAbandoned(producer, frames, track) : frames,
 				quiet,
 				...feed,
 			]);
@@ -4414,19 +4414,28 @@ async function untilClosed<T>(group: netGroup.Producer, step: Promise<T>): Promi
 }
 
 // Resolve once no reader wants `group`, or it closed.
-async function groupUnwanted(group: netGroup.Producer): Promise<void> {
+async function groupUnwanted(group: netGroup.Producer, range?: track.Producer): Promise<void> {
 	const demand = group.demand();
-	while (demand.wanted.peek() && demand.closed.peek() === undefined) {
-		await Signal.race(demand.wanted, demand.closed);
+	while (demand.closed.peek() === undefined) {
+		if (demand.wanted.peek()) {
+			await Signal.race(demand.wanted, demand.closed);
+			continue;
+		}
+		// A switching reader may discard a duplicate header. Its first frame can
+		// still date an earlier group, as long as someone reads the track.
+		if (!range || hooks.groupSpan(group).started) return;
+		const readers = range.demand();
+		if (!readers.wanted.peek() || readers.closed.peek() !== undefined) return;
+		await Signal.race(demand.closed, readers.wanted, readers.closed, hooks.groupWrites(group));
 	}
 }
 
 // Like untilClosed, but also cancels once every reader has left. Demand is level-triggered, so a
 // caller that coalesces onto the group before the check re-arms it.
-async function untilAbandoned<T>(group: netGroup.Producer, step: Promise<T>): Promise<T> {
+async function untilAbandoned<T>(group: netGroup.Producer, step: Promise<T>, range?: track.Producer): Promise<T> {
 	const idle: unique symbol = Symbol("idle");
 	for (;;) {
-		const value = await untilClosed(group, race([step, groupUnwanted(group).then((): typeof idle => idle)]));
+		const value = await untilClosed(group, race([step, groupUnwanted(group, range).then((): typeof idle => idle)]));
 		if (value !== idle) return value as T;
 		if (!group.demand().wanted.peek()) {
 			// Close here rather than where the error lands, so no fetch coalesces onto the group
