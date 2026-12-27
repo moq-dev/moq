@@ -33,6 +33,10 @@ pub(super) struct Slot {
 	// the group before it (see [`CacheState::arrival`]). Read on the pool's clock.
 	pub(super) arrived: crate::clock::Instant,
 
+	// When the group first arrived, on an earlier copy that got it whole. It only judges the group
+	// before this one: this copy's own freshness counts from `arrived`.
+	pub(super) carried: Option<crate::clock::Instant>,
+
 	// Whether this incarnation of a received copy sat here whole for the track's max age with
 	// nothing to judge it by, before a feed or a successor could again: a new read asks upstream
 	// for it (see [`TrackState::mark_lapsed`]).
@@ -93,6 +97,11 @@ impl Slot {
 	/// place. Either way it arrived, as an evicted one did (see [`TrackState::departed_above`]).
 	pub(super) fn succeeds(&self) -> bool {
 		self.visible && self.bounds()
+	}
+
+	/// When this group superseded the one before it: its first arrival here, even on an earlier copy.
+	pub(super) fn superseded_at(&self) -> crate::clock::Instant {
+		self.carried.unwrap_or(self.arrived)
 	}
 
 	/// [`Self::succeeds`], counting a fetched copy too: its start bounds the reach of the group
