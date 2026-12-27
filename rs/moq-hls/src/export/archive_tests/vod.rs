@@ -1481,6 +1481,13 @@ async fn variants_start_together() {
 		let replay = Served::open(&store, CACHE).await;
 		let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
 		for (query, from) in [("start=0", 0), ("start=3", 1), ("start=3&end=31", 1)] {
+			let (status, master) = get(&app, &format!("/rec/master.m3u8?{query}")).await;
+			assert_eq!(status, axum::http::StatusCode::OK);
+			let master = String::from_utf8(master.to_vec()).unwrap();
+			assert!(
+				!master.contains("#EXT-X-START:"),
+				"late rendition shifted the master start: {master}"
+			);
 			let playlists = aligned(&app, query).await;
 			assert_eq!(playlists.len(), 3);
 			for (name, (status, body)) in &playlists {

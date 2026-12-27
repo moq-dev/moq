@@ -161,8 +161,31 @@ pub(crate) struct Start {
 	scans: Vec<Scan>,
 	/// The earliest start found so far, in nanoseconds.
 	first: Option<u128>,
+	/// Each rendition's first segment start, first media sample, and segment length, in nanoseconds.
+	media: Vec<(u128, u128, u128)>,
 	/// Some rendition may still record more of the range.
 	growing: bool,
+}
+
+pub(crate) struct StartInfo {
+	pub(crate) start: Duration,
+	#[cfg_attr(
+		not(feature = "server"),
+		expect(dead_code, reason = "the HTTP server consumes this field")
+	)]
+	pub(crate) offset: Option<Duration>,
+	pub(crate) complete: bool,
+}
+
+fn start_offset(first: u128, media: &[(u128, u128, u128)]) -> Option<Duration> {
+	let media = media
+		.iter()
+		.filter(|(start, _, length)| *start < first.saturating_add(*length))
+		.map(|(_, media, _)| *media)
+		.max()
+		.unwrap_or(first);
+	let offset = media.saturating_sub(first);
+	(offset > 0).then(|| Duration::from_nanos(u64::try_from(offset).unwrap_or(u64::MAX)))
 }
 
 impl Start {
@@ -176,17 +199,18 @@ impl Start {
 				.map(|rendition| Scan::new(rendition, Want::First(span)))
 				.collect(),
 			first: None,
+			media: Vec::new(),
 			growing: false,
 		}
 	}
 
-	/// The start, once every rendition said where its playlist starts, or `None` when none has any
-	/// or one may still grow.
-	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Option<Duration>> {
+	/// The start, once every rendition said where its playlist starts, or `None` when none has any.
+	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Option<StartInfo>> {
 		let Self {
 			span,
 			scans,
 			first,
+			media,
 			growing,
 		} = self;
 		scans.retain_mut(|scan| {
@@ -204,6 +228,8 @@ impl Start {
 				if let (Want::First(_), Some(entry)) = (scan.want, found) {
 					let start = super::super::nanos(entry.row.pts);
 					*first = Some(first.map_or(start, |first| first.min(start)));
+					let media_at = super::super::nanos(entry.row.media);
+					media.push((start, media_at, scan.root.segment.as_nanos().max(1)));
 					// Whether more may come is judged at the other end.
 					let last = scan.edge.unwrap_or(start);
 					let start = span.end.map_or(last, |end| end.min(last)).max(span.start);
@@ -214,11 +240,12 @@ impl Start {
 				return false;
 			}
 		});
-		if *growing {
-			return Poll::Ready(None);
-		}
 		match scans.is_empty() {
-			true => Poll::Ready(first.map(|first| super::super::span(super::super::timestamp(first)))),
+			true => Poll::Ready(first.map(|first| StartInfo {
+				start: super::super::span(super::super::timestamp(first)),
+				offset: start_offset(first, media),
+				complete: !*growing,
+			})),
 			false => Poll::Pending,
 		}
 	}
@@ -1989,3 +2016,7 @@ impl Run {
 fn time_up(key: u64, scale: Timescale) -> u128 {
 	(u128::from(key) * 1_000_000_000).div_ceil(u128::from(u64::from(scale)))
 }
+
+#[cfg(test)]
+#[path = "vod_test.rs"]
+mod test;

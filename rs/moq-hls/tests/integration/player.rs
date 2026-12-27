@@ -503,6 +503,13 @@ async fn long_gops() {
 	let second_server = ladders.source.server();
 	let second = raised_playlist(&second_server.router()).await;
 	let server = ladders.source.server();
+	let range_master = get(&server.router(), "/long/master.m3u8?start=6").await;
+	let range_master = String::from_utf8_lossy(range_master.body());
+	let offsets: Vec<_> = range_master
+		.lines()
+		.filter_map(|line| line.strip_prefix("#EXT-X-START:TIME-OFFSET="))
+		.collect();
+	assert_eq!(offsets, ["1.39467,PRECISE=YES"], "{range_master}");
 	let shared = first.segments.last().unwrap();
 	let index = second.segments.iter().position(|s| s.uri == shared.uri).unwrap();
 	assert_eq!(
