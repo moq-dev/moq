@@ -821,8 +821,15 @@ impl Bbr3 {
         self.update_ack_aggregation(newly_acked, now);
         self.check_full_bw_reached();
         self.check_startup_done();
+        let from_drain = self.state == BbrState::Drain;
         self.check_drain_done(now);
-        self.update_probe_bw_cycle_phase(newly_acked, now);
+        // Entering ProbeBW from Drain has no ProbeBW_UP feedback to wait out, but the first Down
+        // round still carries Drain's trailing packets, which KBR's step-down must not judge as a
+        // steady probe round. Keep `is_bw_probe_stopping` pending past this ACK so the round-start
+        // that closes that round marks it unsteady instead.
+        let defer_stopping =
+            from_drain && self.state != BbrState::Drain && self.rtt_step_down.is_some();
+        self.update_probe_bw_cycle_phase(newly_acked, now, !defer_stopping);
         self.update_min_rtt(now);
         self.check_probe_rtt(now, delivery);
         self.advance_latest_delivery_signals();
@@ -1150,11 +1157,16 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRUpdateProbeBWCyclePhase <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
-    fn update_probe_bw_cycle_phase(&mut self, newly_acked: u64, now: Instant) {
+    fn update_probe_bw_cycle_phase(
+        &mut self,
+        newly_acked: u64,
+        now: Instant,
+        consume_stopping: bool,
+    ) {
         if !self.full_bw_reached {
             return;
         }
-        if self.adapt_long_term_model(newly_acked, now) {
+        if self.adapt_long_term_model(newly_acked, now, consume_stopping) {
             return;
         }
         let state = self.state;
@@ -1203,8 +1215,13 @@ impl Bbr3 {
     /// The probe's feedback ends once, on the first round after it stops, so later losses are not
     /// taken as probe feedback and later rounds do not age the max-bw window again. Returns
     /// whether clean feedback from a precautionary probe started a new refill.
-    fn adapt_long_term_model(&mut self, newly_acked: u64, now: Instant) -> bool {
-        if self.is_bw_probe_stopping && self.round_start {
+    fn adapt_long_term_model(
+        &mut self,
+        newly_acked: u64,
+        now: Instant,
+        consume_stopping: bool,
+    ) -> bool {
+        if consume_stopping && self.is_bw_probe_stopping && self.round_start {
             if let Some(detector) = &mut self.rtt_step_down {
                 detector.round.steady = false;
             }
