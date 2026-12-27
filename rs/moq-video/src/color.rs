@@ -19,8 +19,8 @@ use crate::Size;
 /// [`Surface::color`](crate::Surface::color) reports it where the crate knows:
 /// when the crate did the conversion itself, when a decoder read the stream's
 /// VUI, or when the surface carries the answer. It is `None` for pixels that
-/// merely passed through with nothing naming their space, a camera's raw YUYV
-/// among them. [`Color::infer`] is the fallback then.
+/// merely passed through with nothing naming their space, such as raw YUYV from
+/// a camera whose driver reports none. [`Color::infer`] is the fallback then.
 ///
 /// Build one from [`BT601`](Self::BT601) or [`BT709`](Self::BT709) and change
 /// the fields that differ:

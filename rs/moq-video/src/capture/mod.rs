@@ -494,6 +494,15 @@ impl Stream {
 		}
 	}
 
+	/// Report the color space negotiated before the first frame, for a backend
+	/// that opens without waiting for one. An encoder opens in
+	/// [`color`](Self::color) and refuses a frame labelled otherwise.
+	#[cfg(linux_camera)]
+	fn with_color(mut self, color: Option<crate::Color>) -> Self {
+		self.color = color;
+		self
+	}
+
 	/// Report the turn `rotation` follows.
 	#[cfg(any(apple_camera, all(test, feature = "openh264")))]
 	fn with_rotation(mut self, rotation: Arc<Rotation>) -> Self {
@@ -563,7 +572,7 @@ impl Stream {
 		self.framerate
 	}
 
-	/// The first frame's declared color space, when its capture backend knows it.
+	/// The color space the frames are declared in, when the capture backend knows it.
 	pub fn color(&self) -> Option<crate::Color> {
 		self.color
 	}

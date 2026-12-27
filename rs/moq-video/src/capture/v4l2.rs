@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use kodecs_v4l::capability::Flags;
+use kodecs_v4l::format::{Code, ColorSpace, Colorimetry, Encoding, Quantization, Transfer};
 use kodecs_v4l::frameinterval::FrameIntervalEnum;
 use kodecs_v4l::framesize::FrameSizeEnum;
 use kodecs_v4l::io::mmap::Stream as MmapStream;
@@ -21,8 +22,9 @@ use super::channel::FrameChannel;
 use super::mode::{self, DEFAULT_HEIGHT, DEFAULT_WIDTH, Request};
 use super::pump::{self, Geometry};
 use super::{Config, FrameRate, Mode, Stream};
+use crate::color::{Matrix, Range};
 use crate::frame::{I420, Surface};
-use crate::{Error, Size};
+use crate::{Color, Error, Size};
 
 /// List V4L2 capture nodes that [`open`] can negotiate, by the paths [`open_device`] accepts.
 pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
@@ -195,7 +197,7 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 	// The camera opens on the pump thread, so the selector has to be owned.
 	let device = device.map(str::to_string);
 	let chan = FrameChannel::new();
-	let (geo, guard) = pump::spawn(
+	let ((geo, color), guard) = pump::spawn(
 		chan.clone(),
 		move || {
 			let camera = Camera::open(&config, device.as_deref())?;
@@ -205,7 +207,8 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 				framerate: camera.framerate,
 				label: camera.name.clone(),
 			};
-			Ok((camera, geometry))
+			let color = camera.color;
+			Ok((camera, (geometry, color)))
 		},
 		Camera::read,
 	)
@@ -219,7 +222,8 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		geo.label,
 		None,
 		Box::new(guard),
-	))
+	)
+	.with_color(color))
 }
 
 /// Driver buffers to keep in flight; a small ring lets capture overlap encode.
@@ -270,6 +274,9 @@ pub(crate) struct Camera {
 	height: u32,
 	/// Bytes per row of the YUYV buffer (`bytesperline`); unused for MJPEG.
 	stride: u32,
+	/// The color space the driver reports for YUYV; `None` for MJPEG, whose
+	/// decode labels its own frames.
+	color: Option<Color>,
 	framerate: Option<FrameRate>,
 	name: String,
 	/// Damaged frames already logged, out of the stream's running count.
@@ -292,7 +299,12 @@ impl Camera {
 		)?;
 
 		let (width, height, stride) = (format.width, format.height, format.stride);
-		Size::new(width, height).validate("camera resolution")?;
+		let size = Size::new(width, height);
+		size.validate("camera resolution")?;
+		let color = match source {
+			Source::Yuyv => yuyv_color(format.color(), size)?,
+			Source::Mjpeg => None,
+		};
 
 		let framerate = rate;
 
@@ -301,13 +313,14 @@ impl Camera {
 		let stream = MmapStream::new(&device, BUFFER_COUNT, Some(READ_TIMEOUT))
 			.map_err(|error| Error::SourceUnavailable(format!("V4L2 camera {name}: start stream: {error}")))?;
 
-		tracing::info!(device = %name, width, height, "opened V4L2 capture");
+		tracing::info!(device = %name, width, height, ?color, "opened V4L2 capture");
 		Ok(Self {
 			stream,
 			source,
 			width,
 			height,
 			stride,
+			color,
 			framerate,
 			name,
 			damaged: 0,
@@ -336,7 +349,13 @@ impl Camera {
 		};
 
 		let i420 = match self.source {
-			Source::Yuyv => I420::from_yuyv(buf, self.stride, crate::Size::new(self.width, self.height))?,
+			Source::Yuyv => {
+				let i420 = I420::from_yuyv(buf, self.stride, crate::Size::new(self.width, self.height))?;
+				match self.color {
+					Some(color) => i420.with_color(color),
+					None => i420,
+				}
+			}
 			Source::Mjpeg => I420::from_mjpeg(buf, crate::Size::new(self.width, self.height))?,
 		};
 		let timestamp = Duration::try_from(meta.timestamp)
@@ -348,6 +367,60 @@ impl Camera {
 			None => pump::Read::Frame(Surface::I420(i420)),
 		})
 	}
+}
+
+/// The color space a driver reports for its YUYV samples, or `None` when it
+/// names neither a matrix nor a range, leaving the guess to [`Color::infer`].
+///
+/// Follows the PipeWire backend's camera policy. The matrix and range decide how
+/// the samples decode, and VA-API can only signal the classic SDR pairings, so
+/// the primaries follow the matrix: a UVC webcam usually pairs a BT.601 matrix
+/// with BT.709 primaries. HDR, wide gamut, and matrices [`Color`] cannot hold are
+/// refused rather than labelled as BT.601 or BT.709.
+///
+/// A default code resolves the way `V4L2_MAP_YCBCR_ENC_DEFAULT` and
+/// `V4L2_MAP_QUANTIZATION_DEFAULT` do, and a code without a name counts as one.
+fn yuyv_color(reported: Colorimetry, size: Size) -> Result<Option<Color>, Error> {
+	let unsupported = || Error::codec(anyhow::anyhow!("unsupported V4L2 camera color {reported:?}"));
+
+	if matches!(
+		reported.space,
+		Code::Known(ColorSpace::Bt2020 | ColorSpace::DciP3 | ColorSpace::Oprgb)
+	) || reported.transfer == Code::Known(Transfer::Pq)
+	{
+		return Err(unsupported());
+	}
+
+	let matrix = match reported.encoding {
+		Code::Known(Encoding::Bt601 | Encoding::Xv601 | Encoding::Sycc) => Some(Matrix::Bt601),
+		Code::Known(Encoding::Bt709 | Encoding::Xv709) => Some(Matrix::Bt709),
+		Code::Known(_) => return Err(unsupported()),
+		Code::Default | Code::Unknown(_) => match reported.space {
+			Code::Known(ColorSpace::Bt709) => Some(Matrix::Bt709),
+			Code::Known(ColorSpace::Smpte240m) => return Err(unsupported()),
+			// Sensor samples with no encoding of their own to default to.
+			Code::Known(ColorSpace::Raw) => None,
+			// sRGB among them, which is what most webcams report.
+			Code::Known(_) => Some(Matrix::Bt601),
+			Code::Default | Code::Unknown(_) => None,
+		},
+	};
+	let range = match reported.quantization {
+		Code::Known(Quantization::Full) => Some(Range::Full),
+		Code::Known(Quantization::Limited) => Some(Range::Limited),
+		_ if reported.space == Code::Known(ColorSpace::Jpeg) => Some(Range::Full),
+		_ => None,
+	};
+	if matrix.is_none() && range.is_none() {
+		return Ok(None);
+	}
+
+	let color = match matrix {
+		Some(Matrix::Bt601) => Color::BT601,
+		Some(_) => Color::BT709,
+		None => Color::infer(size),
+	};
+	Ok(Some(color.with_range(range.unwrap_or(Range::Limited))))
 }
 
 /// Open `device`: a bare integer selects `/dev/videoN` by index, anything
@@ -512,6 +585,164 @@ mod tests {
 			max_height: max.1,
 			step_height: step,
 		})
+	}
+
+	const SD: Size = Size {
+		width: 640,
+		height: 480,
+	};
+	const HD: Size = Size {
+		width: 1280,
+		height: 720,
+	};
+
+	fn reported(space: Code<ColorSpace>, encoding: Code<Encoding>, quantization: Code<Quantization>) -> Colorimetry {
+		let mut color = Colorimetry::default();
+		color.space = space;
+		color.encoding = encoding;
+		color.quantization = quantization;
+		color
+	}
+
+	/// Each case at the size whose guess is the other matrix, so a label that fell
+	/// back to [`Color::infer`] fails.
+	#[test]
+	fn yuyv_color_follows_the_driver() {
+		use Code::{Default, Known, Unknown};
+
+		let full = |color: Color| color.with_range(Range::Full);
+		for (space, encoding, quantization, size, expected) in [
+			// JPEG defaults to full range, unless the driver says otherwise.
+			(Known(ColorSpace::Jpeg), Default, Default, HD, full(Color::BT601)),
+			(
+				Known(ColorSpace::Jpeg),
+				Default,
+				Known(Quantization::Limited),
+				HD,
+				Color::BT601,
+			),
+			(Known(ColorSpace::Smpte170m), Default, Default, HD, Color::BT601),
+			(Known(ColorSpace::Bt470bg), Default, Default, HD, Color::BT601),
+			(
+				Known(ColorSpace::Smpte170m),
+				Default,
+				Known(Quantization::Full),
+				HD,
+				full(Color::BT601),
+			),
+			(Default, Known(Encoding::Bt601), Default, HD, Color::BT601),
+			(Known(ColorSpace::Bt709), Default, Default, SD, Color::BT709),
+			(
+				Default,
+				Known(Encoding::Bt709),
+				Known(Quantization::Limited),
+				SD,
+				Color::BT709,
+			),
+			(
+				Known(ColorSpace::Bt709),
+				Default,
+				Known(Quantization::Full),
+				SD,
+				full(Color::BT709),
+			),
+			// BT.601 matrix with BT.709 primaries, spelled out and as sRGB's default.
+			(
+				Known(ColorSpace::Bt709),
+				Known(Encoding::Bt601),
+				Default,
+				HD,
+				Color::BT601,
+			),
+			(
+				Known(ColorSpace::Srgb),
+				Known(Encoding::Bt601),
+				Default,
+				HD,
+				Color::BT601,
+			),
+			(Known(ColorSpace::Srgb), Default, Default, HD, Color::BT601),
+			// The matrix wins over the primaries the other way round too.
+			(
+				Known(ColorSpace::Smpte170m),
+				Known(Encoding::Bt709),
+				Default,
+				SD,
+				Color::BT709,
+			),
+			(
+				Known(ColorSpace::Smpte240m),
+				Known(Encoding::Bt709),
+				Default,
+				SD,
+				Color::BT709,
+			),
+			(
+				Known(ColorSpace::Srgb),
+				Known(Encoding::Sycc),
+				Default,
+				HD,
+				Color::BT601,
+			),
+			(
+				Known(ColorSpace::Bt709),
+				Known(Encoding::Xv709),
+				Default,
+				SD,
+				Color::BT709,
+			),
+			// An unnamed code counts as a default one.
+			(Known(ColorSpace::Bt709), Unknown(99), Unknown(99), SD, Color::BT709),
+			// A range alone keeps the matrix guessed for the size.
+			(Default, Default, Known(Quantization::Full), SD, full(Color::BT601)),
+			(
+				Known(ColorSpace::Raw),
+				Default,
+				Known(Quantization::Full),
+				HD,
+				full(Color::BT709),
+			),
+		] {
+			let reported = reported(space, encoding, quantization);
+			assert_eq!(yuyv_color(reported, size).unwrap(), Some(expected), "{reported:?}");
+		}
+	}
+
+	#[test]
+	fn unspecified_yuyv_color_is_left_to_inference() {
+		use Code::{Default, Known, Unknown};
+
+		for space in [Default, Unknown(99), Known(ColorSpace::Raw)] {
+			for encoding in [Default, Unknown(99)] {
+				for quantization in [Default, Unknown(99)] {
+					let mut reported = reported(space, encoding, quantization);
+					reported.transfer = Known(Transfer::Bt709);
+					assert_eq!(yuyv_color(reported, HD).unwrap(), None, "{reported:?}");
+				}
+			}
+		}
+	}
+
+	/// Labelling these BT.601 or BT.709 would be false, and VA-API has no other pairing.
+	#[test]
+	fn unrepresentable_yuyv_color_is_refused() {
+		use Code::{Default, Known};
+
+		let mut pq = reported(Known(ColorSpace::Bt709), Default, Default);
+		pq.transfer = Known(Transfer::Pq);
+		for reported in [
+			pq,
+			reported(Known(ColorSpace::Bt2020), Default, Default),
+			reported(Known(ColorSpace::Bt2020), Known(Encoding::Bt709), Default),
+			reported(Known(ColorSpace::DciP3), Default, Default),
+			reported(Known(ColorSpace::Oprgb), Default, Default),
+			reported(Known(ColorSpace::Smpte240m), Default, Default),
+			reported(Known(ColorSpace::Bt709), Known(Encoding::Bt2020), Default),
+			reported(Default, Known(Encoding::Bt2020ConstLuma), Default),
+			reported(Default, Known(Encoding::Smpte240m), Default),
+		] {
+			assert!(yuyv_color(reported, HD).is_err(), "{reported:?}");
+		}
 	}
 
 	/// A discrete entry is the one mode it names.
@@ -772,6 +1003,8 @@ mod tests {
 				};
 				assert_eq!(frame.size(), size, "frame {index}");
 				assert_eq!(frame.data().len(), I420::len(size).unwrap(), "frame {index}");
+				// The driver reports sRGB with a default encoding, so BT.601.
+				assert_eq!(frame.color(), Some(Color::BT601), "frame {index}");
 			}
 		}
 
@@ -833,9 +1066,11 @@ mod tests {
 			for _ in 0..2 {
 				let mut capture = open(&config(640, 480), Some(&node)).await.expect("open vivid");
 				assert_eq!((capture.width(), capture.height()), (640, 480));
+				assert_eq!(capture.color(), Some(Color::BT601));
 				for index in 0..FRAMES {
 					let frame = capture.read().await.expect("read").expect("a live stream");
 					assert_eq!(frame.size(), Size::new(640, 480), "frame {index}");
+					assert_eq!(frame.surface.color(), capture.color(), "frame {index}");
 				}
 			}
 		}
