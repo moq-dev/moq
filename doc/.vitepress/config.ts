@@ -488,7 +488,7 @@ export default defineConfig({
 	},
 
 	// Keep instructions, contributor specs, and verbatim public assets out of the page tree.
-	srcExclude: ["AGENTS.md", "public/**", "concept/audio-jitter/SPEC.md"],
+	srcExclude: ["AGENTS.md", "public/**", "concept/audio-jitter/SPEC.md", "lib/js/api/summary.md"],
 
 	// Points agents at each page's Markdown twin and the index of them, which buildEnd writes.
 	transformHead: ({ page }) => [

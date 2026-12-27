@@ -36,7 +36,6 @@ Public API: additive `#[must_use]` on `moq_net::Session` only (no new public typ
 
 ## Related
 
-- [Generate scoped llms-*.txt bundles with TS signature summary and upgrade SKILL.md](/quest/0.22.x/cold-start-docs/llms-bundles-and-skill.md) - automatically includes `doc/lib/rs/moq-tokio.md` in `/llms-rs.txt`
 - [Make async unconditional and drop the no-async feature matrix](/quest/0.23/drop-no-async-feature.md) - removes the `async` feature in `0.23`
 - [Require an explicit group end on finish and make dropping a group keep its frames](/quest/0.23/group-finish-end.md) - unifies group termination into `finish(end)` in `0.23`
 - [Add sh/docs-links.py, fix stale crate/site docs, split kuic FORK.md, and retire stale .github/ audits](/quest/0.22.x/agent-prose/docs-links-and-cleanup.md) - sibling doc cleanup

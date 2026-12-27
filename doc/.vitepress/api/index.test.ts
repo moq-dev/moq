@@ -88,6 +88,28 @@ export class Thing {}
 `,
 				"src/sub.ts": `/** A value only the subpath exports. */
 export const sub = 1;
+/** Player settings. */
+export interface PlayerProps {
+	/** Initial gain. */
+	gain?: number;
+}
+/** Video playback.
+ * @deprecated Import from \`@test/video\` instead.
+ */
+export namespace Video {
+	/** A media player. */
+	export class Player extends HTMLElement {
+		constructor(props?: PlayerProps) { super(); }
+		/** Play a clip. Extra detail belongs in the reference. */
+		play(id: string, ...flags: boolean[]): Promise<void> { return Promise.resolve(); }
+		/** Create a player. */
+		static create = (props: PlayerProps) => new Player(props);
+		/** @internal */
+		debugState() {}
+		/** Only subclasses can use this. */
+		protected reload() {}
+	}
+}
 `,
 			},
 		},
@@ -177,6 +199,24 @@ export declare class Thing {}
 		expect(page("owner.md")).toContain("# @test/owner");
 		expect(page("owner/sub.md")).toContain("# @test/owner/sub");
 		expect(page("owner/sub.md")).toContain("A value only the subpath exports.");
+	});
+
+	test("the summary follows cached subpaths and namespaces and keeps public calls and options", () => {
+		const summary = page("summary.md");
+		expect(summary).toContain("## @test/owner\n");
+		expect(summary).toContain("class Thing // A thing the owner defines.");
+		const sub = summary.split("## @test/owner/sub\n")[1].split("## ")[0];
+		expect(sub).toContain("// Video is deprecated. Import from `@test/video` instead.");
+		expect(sub).toContain("class Video.Player // A media player.");
+		expect(sub).toContain("constructor(props?: PlayerProps)");
+		expect(sub).toContain("type PlayerProps = { gain?: number } // Player settings.");
+		expect(sub).toContain("play(id: string, ...flags: boolean[]): Promise<void> // Play a clip.");
+		expect(sub).toContain("static create(props: PlayerProps): Video.Player");
+		expect(summary).toContain("Thing // same signature as @test/owner.Thing");
+		expect(summary).toContain("Error.fail(): Error");
+		expect(summary).toContain("Read.make(): Named");
+		expect(summary).toContain("Read.pair(both: true): [Named, Named]");
+		expect(summary).not.toMatch(/Extra detail|addEventListener|debugState|reload|## Parameters/);
 	});
 
 	test("a re-export from another workspace package links to its owner", () => {
