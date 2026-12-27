@@ -20,7 +20,6 @@ export class Connection {
 	get closed(): GetPromise<Error | null>;
 	static readonly connect: (props: Connection.ConnectProps) => Promise<Connection.Session>;
 	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined;
-	readonly diagnostics: Connection.Diagnostics;
 	enabled: Signal<boolean>;
 	readonly error: Getter<Error | undefined>;
 	readonly failure: Getter<Error | undefined>;
@@ -28,7 +27,6 @@ export class Connection {
 	readonly liveness: Getter<Connection.Liveness | undefined>;
 	readonly origin: Getter<Origin.Table | undefined>;
 	readonly probe: Getter<Connection.Probe | undefined>;
-	readonly reconnects: Getter<number>;
 	retry(): void;
 	readonly sample: Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;

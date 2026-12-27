@@ -3,11 +3,11 @@ import type { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Rewind } from "./archive.ts";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Rewind } from "./archive.ts";
 import * as Audio from "./audio/index.ts";
-import { Broadcast, type CatalogFormat } from "./broadcast.ts";
-import { collect, type Feedback } from "./feedback.ts";
+import type { Broadcast, CatalogFormat } from "./broadcast.ts";
+import { collect } from "./feedback.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
 import { type Delay, type Mode, STRETCH, Sync } from "./sync.ts";
 import * as Text from "./text/index.ts";
@@ -67,8 +67,6 @@ export type PlayerInput = {
 		volume: Getter<number>;
 		/** Silence audio and stop its download. */
 		muted: Getter<boolean>;
-		/** Stereo position from -1 (left) to 1 (right). `undefined` bypasses the panner. */
-		pan?: Getter<number | undefined>;
 		/**
 		 * Delivery priority of the audio track against the connection's other subscriptions, in
 		 * `-128..=127` with higher sent first.
@@ -146,64 +144,19 @@ export class Player {
 	/** Shared audio, video, and caption clock. */
 	readonly sync: Sync;
 	/** Selected caption rendition. */
-	get text(): Text.Source {
-		this.#text ??= this.#own(new Text.Source({ broadcast: this.#playing, target: this.in.text.target }));
-		return this.#text;
-	}
+	readonly text: Text.Source;
 	/** Video decoder; `video.source` selects its rendition. */
-	get video(): Video.Decoder {
-		if (this.#video) return this.#video;
-		const source = this.#own(
-			new Video.Source({
-				broadcast: this.#playing,
-				target: this.in.video.target,
-				rate: this.#videoRate,
-			}),
-		);
-		this.#video = this.#own(
-			new Video.Decoder({
-				source,
-				sync: this.sync,
-				enabled: this.#videoEnabled,
-				priority: this.in.video.priority,
-			}),
-		);
-		this.feedbackSources.unshift(this.#video);
-		return this.#video;
-	}
+	readonly video: Video.Decoder;
 	/** Audio decoder; `audio.source` selects its rendition. */
 	readonly audio: Audio.Decoder;
 	/** Canvas video output. */
-	get renderer(): Video.Renderer {
-		this.#renderer ??= this.#own(
-			new Video.Renderer({
-				decoder: this.video,
-				canvas: this.in.video.canvas,
-				visible: this.in.video.visible,
-				backend: this.in.video.backend,
-			}),
-		);
-		return this.#renderer;
-	}
+	readonly renderer: Video.Renderer;
 	/** Speaker audio output. */
 	readonly emitter: Audio.Emitter;
 	/** Caption overlay output. */
-	get textRenderer(): Text.Renderer {
-		this.#textRenderer ??= this.#own(
-			new Text.Renderer({
-				source: this.text,
-				sync: this.sync,
-				container: this.in.text.container,
-				enabled: this.#captionsEnabled,
-			}),
-		);
-		return this.#textRenderer;
-	}
+	readonly textRenderer: Text.Renderer;
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<PlayerOutput>;
-
-	/** The decoders that have started, shared with the element's echo reporter. @internal */
-	readonly feedbackSources: Feedback[] = [];
 
 	#videoEnabled = new Signal(false);
 	#videoRate = new Signal<number | undefined>(undefined);
@@ -214,16 +167,7 @@ export class Player {
 	// Whether media being played reached its end and none of it is left, unlike a tail that is only paused
 	// by hiding or muting.
 	#ended = new Signal(false);
-	#video?: Video.Decoder;
-	#renderer?: Video.Renderer;
-	#text?: Text.Source;
-	#textRenderer?: Text.Renderer;
-	#playing: Getter<Broadcast>;
-	#archived = new Signal<Broadcast | undefined>(undefined);
-	#rewind?: Rewind;
-	#pending = new Signal<{ name: Path.Valid; seek?: { target: Duration | Wall; from: Duration } } | undefined>(
-		undefined,
-	);
+	#rewind: Rewind;
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
@@ -253,7 +197,6 @@ export class Player {
 				target: getter<Audio.Target | undefined>(props.audio?.target),
 				volume: getter(props.audio?.volume ?? 0.5),
 				muted: getter(props.audio?.muted ?? false),
-				pan: getter<number | undefined>(props.audio?.pan),
 				priority: getter(props.audio?.priority ?? Catalog.PRIORITY.audio),
 			},
 			viewer: {
@@ -266,105 +209,92 @@ export class Player {
 			},
 		};
 
-		this.sync = this.#own(
-			new Sync({ mode, delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch }),
-		);
+		this.sync = new Sync({ mode, delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
+		this.#signals.cleanup(() => this.sync.close());
 
-		// The unused broadcast follows its latest catalog, without holding the clock or the tail.
-		const archived = new Derived([mode, this.#archived], (mode, archive) => (mode === "dvr" ? archive : undefined));
-		this.broadcast = this.#own(
-			new Broadcast({
-				...this.in,
-				starved: this.#starved,
-				tail: new Derived([archived, this.#tail], (archive, tail) => !archive && tail),
-				sync: new Derived([archived], (archive) => (archive ? undefined : this.sync)),
-			}),
-		);
-		const playing = new Derived([archived], (archive) => archive ?? this.broadcast);
-		this.#playing = playing;
+		this.#rewind = new Rewind({
+			...this.in,
+			mode,
+			archive,
+			tail: this.#tail,
+			sync: this.sync,
+			starved: this.#starved,
+			media: { video: this.#videoEnabled, audio: this.#audioEnabled },
+			ended: this.#ended,
+		});
+		this.#signals.cleanup(() => this.#rewind.close());
+		this.broadcast = this.#rewind.live;
+		const playing = this.#rewind.playing;
 
-		// A duration on the live broadcast needs no lookup. Only load archive support for a
-		// wall-clock seek, a seek with an archive, or a resume that may have aged out.
-		this.#signals.run((effect) => {
-			const pending = effect.get(this.#pending);
-			if (!pending) return;
-			if (effect.get(mode) !== "dvr" || effect.get(this.in.name) !== pending.name) {
-				this.#pending.set(undefined);
-				if (pending.seek && mode.peek() === "dvr") this.sync.seek(Duration.ZERO);
-				return;
-			}
-			effect.spawn(async () => {
-				const module = await effect.race([import("./archive.ts")]).catch((error) => {
-					if (!effect.abort.aborted && pending === this.#pending.peek()) {
-						console.error("Failed to load DVR support", error);
-						this.#pending.set(undefined);
-						if (pending.seek && mode.peek() === "dvr") this.sync.seek(pending.seek.from);
-					}
-				});
-				if (
-					!module ||
-					effect.abort.aborted ||
-					pending !== this.#pending.peek() ||
-					mode.peek() !== "dvr" ||
-					this.in.name.peek() !== pending.name
-				)
-					return;
-				this.#pending.set(undefined);
-				const rewind = new module.Rewind(
-					{
-						...this.in,
-						mode,
-						archive,
-						archived: this.#archived,
-						tail: this.#tail,
-						sync: this.sync,
-						starved: this.#starved,
-						media: { video: this.#videoEnabled, audio: this.#audioEnabled },
-						ended: this.#ended,
-					},
-					(props) => new Broadcast(props),
-				);
-				this.#rewind = rewind;
-				this.#signals.cleanup(() => rewind.close());
-				if (pending.seek) rewind.seek(pending.seek.target, pending.seek.from);
-				else rewind.resume();
-			});
+		const videoSource = new Video.Source({
+			broadcast: playing,
+			target: this.in.video.target,
+			rate: this.#videoRate,
+		});
+		const audioSource = new Audio.Source({
+			broadcast: playing,
+			target: this.in.audio.target,
+		});
+		this.#signals.cleanup(() => {
+			videoSource.close();
+			audioSource.close();
 		});
 
-		const audioSource = this.#own(new Audio.Source({ broadcast: playing, target: this.in.audio.target }));
+		this.text = new Text.Source({ broadcast: playing, target: this.in.text.target });
+		this.#signals.cleanup(() => this.text.close());
 
 		this.#signals.run((effect) => {
 			const paused = effect.get(mode) === "dvr" && effect.get(this.in.paused);
 			const resumed = !paused && this.sync.paused.peek() !== undefined;
 			this.sync.pause(paused);
-			if (!resumed || mode.peek() !== "dvr" || archive.peek() === undefined) return;
-			if (this.#rewind) this.#rewind.resume();
-			else if (!this.#pending.peek()) this.#pending.set({ name: this.in.name.peek() });
+			if (resumed) this.#rewind.resume();
 		});
 		const identity = this.#signals.computed((effect) => effect.get(effect.get(playing).out.active)?.closed);
 		this.#signals.run((effect) => {
 			if (effect.get(mode) === "dvr" && effect.get(identity)) this.sync.reset();
 		});
 
-		this.audio = this.#own(
-			new Audio.Decoder({
-				source: audioSource,
-				sync: this.sync,
-				enabled: this.#audioEnabled,
-				priority: this.in.audio.priority,
-			}),
-		);
-		this.feedbackSources.push(this.audio);
+		this.video = new Video.Decoder({
+			source: videoSource,
+			sync: this.sync,
+			enabled: this.#videoEnabled,
+			priority: this.in.video.priority,
+		});
+		this.audio = new Audio.Decoder({
+			source: audioSource,
+			sync: this.sync,
+			enabled: this.#audioEnabled,
+			priority: this.in.audio.priority,
+		});
+		this.#signals.cleanup(() => {
+			this.video.close();
+			this.audio.close();
+		});
 
-		this.emitter = this.#own(
-			new Audio.Emitter({
-				decoder: this.audio,
-				volume: this.in.audio.volume,
-				muted: this.in.audio.muted,
-				pan: this.in.audio.pan,
-				paused: this.in.paused,
-			}),
-		);
+		this.emitter = new Audio.Emitter({
+			decoder: this.audio,
+			volume: this.in.audio.volume,
+			muted: this.in.audio.muted,
+			paused: this.in.paused,
+		});
+		this.renderer = new Video.Renderer({
+			decoder: this.video,
+			canvas: this.in.video.canvas,
+			visible: this.in.video.visible,
+			backend: this.in.video.backend,
+		});
+		this.#signals.cleanup(() => {
+			this.emitter.close();
+			this.renderer.close();
+		});
+
+		this.textRenderer = new Text.Renderer({
+			source: this.text,
+			sync: this.sync,
+			container: this.in.text.container,
+			enabled: this.#captionsEnabled,
+		});
+		this.#signals.cleanup(() => this.textRenderer.close());
 
 		// Claim only for the media being downloaded, so a hidden or muted player asks for less.
 		const audioBitrate = this.#signals.computed((effect) =>
@@ -378,7 +308,7 @@ export class Player {
 			const override = effect.get(this.in.viewer.max);
 			if (override !== undefined) return override;
 			const audio = effect.get(audioBitrate) ?? 0;
-			return video ? (effect.get(this.video.source.out.ceiling) ?? 0) + audio : audio;
+			return video ? (effect.get(videoSource.out.ceiling) ?? 0) + audio : audio;
 		});
 		const grant = holdViewer(this.#signals, this.in.viewer.viewers, max);
 		this.out = { grant, broadcast: playing };
@@ -401,16 +331,10 @@ export class Player {
 		// keeps its session, since it may still play.
 		this.#signals.run((effect) => {
 			if (effect.get(this.sync.mode) !== "dvr" || effect.get(this.sync.anchored)) return;
-			const broadcast = effect.get(playing);
-			const read = effect.get(broadcast.snapshot);
+			const read = effect.get(effect.get(playing).snapshot);
 			if (read === undefined) return;
-			// Even a hidden video rendition can hold a session for later. Without a video
-			// section there is nothing to probe, so this snapshot is already judged.
-			const video = effect.get(broadcast.out.catalog)?.video
-				? effect.get(this.video.exhausted)
-				: { snapshot: read, finished: false };
 			const judged = [
-				{ enabled: effect.get(this.#videoEnabled), exhausted: video },
+				{ enabled: effect.get(this.#videoEnabled), exhausted: effect.get(this.video.exhausted) },
 				{ enabled: effect.get(this.#audioEnabled), exhausted: effect.get(this.audio.exhausted) },
 			].map(({ enabled, exhausted }) => ({
 				enabled,
@@ -426,7 +350,7 @@ export class Player {
 		// A finished broadcast stays live while the media being played has some of it left, so it reads
 		// offline only once playback reached the end. Media not downloading, or audio that failed, has nothing to play.
 		this.#signals.run((effect) => {
-			const video = effect.get(this.#videoEnabled) && effect.get(this.video.source.out.config) !== undefined;
+			const video = effect.get(this.#videoEnabled) && effect.get(videoSource.out.config) !== undefined;
 			const audio =
 				effect.get(this.#audioEnabled) &&
 				!effect.get(this.sync.out.instant) &&
@@ -441,8 +365,6 @@ export class Player {
 		});
 
 		this.#signals.run((effect) => {
-			if (effect.get(this.in.text.target) !== undefined && effect.get(this.in.text.container))
-				void this.textRenderer;
 			this.#captionsEnabled.set(
 				effect.get(this.in.enabled) && (effect.get(mode) === "dvr" || !effect.get(this.in.paused)),
 			);
@@ -454,18 +376,17 @@ export class Player {
 			this.#audioEnabled.set(effect.get(this.in.enabled) && audio);
 		});
 		this.#signals.run((effect) => {
-			const policy = effect.get(this.in.video.visible);
-			const canvas = effect.get(this.in.video.canvas);
-			const renderer = canvas ? this.renderer : undefined;
-			// An always-visible decoder is already running when its first canvas arrives.
-			const visible = policy === "always" || (!!renderer && effect.get(renderer.out.visible));
+			const visible = effect.get(this.renderer.out.visible);
 			const enabled = effect.get(this.in.enabled);
 			const paused = enabled && effect.get(mode) === "live" && effect.get(this.in.paused);
 			// A custom compositor has no canvas paint to wait for. Its stream starts with
 			// the first paced picture, which can come after the built-in startup poster.
 			const ready =
-				paused && visible && (renderer ? !!effect.get(renderer.painted) : effect.get(this.video.out.paced));
-			if (enabled && visible) void this.video;
+				paused &&
+				visible &&
+				(effect.get(this.in.video.canvas)
+					? !!effect.get(this.renderer.painted)
+					: effect.get(this.video.out.paced));
 			this.#videoEnabled.set(videoEnabled(enabled, visible, paused, ready));
 		});
 	}
@@ -477,7 +398,7 @@ export class Player {
 	 * snapshots with `Hang.Health.viewer`.
 	 */
 	feedback(): Record<string, Echo.RenditionInput> {
-		return collect(this.feedbackSources, this.#playing.peek().in.name.peek());
+		return collect([this.video, this.audio], this.#rewind.playing.peek().in.name.peek());
 	}
 
 	/** Re-anchor buffered playback at a content boundary. */
@@ -508,24 +429,7 @@ export class Player {
 	 * rejoin the live edge, which needs `mode` passed as a signal the caller can write.
 	 */
 	seek(timestamp: Duration | Wall): void {
-		if (this.#rewind) {
-			this.#rewind.seek(timestamp);
-			return;
-		}
-		if (this.sync.mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");
-		if (Duration.is(timestamp) && this.in.archive?.peek() === undefined) {
-			this.#pending.set(undefined);
-			this.sync.seek(timestamp);
-			return;
-		}
-		const from = this.#pending.peek()?.seek?.from ?? this.sync.now() ?? this.sync.origin.peek().start;
-		this.sync.hold();
-		this.#pending.set({ name: this.in.name.peek(), seek: { target: timestamp, from } }, true);
-	}
-
-	#own<T extends { close(): void }>(resource: T): T {
-		this.#signals.cleanup(() => resource.close());
-		return resource;
+		this.#rewind.seek(timestamp);
 	}
 
 	/** Release all subscriptions and media resources. */

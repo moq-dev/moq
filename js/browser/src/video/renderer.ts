@@ -1,7 +1,7 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { Canvas2D } from "./canvas2d.ts";
 import type { Dimensions, Presentation } from "./presentation.ts";
-import type { Gpu } from "./webgpu.ts";
+import { Gpu, probe } from "./webgpu.ts";
 
 /**
  * Which graphics API draws the frames.
@@ -104,14 +104,10 @@ export class Renderer {
 		}
 
 		effect.spawn(async () => {
-			const gpu = globalThis.navigator?.gpu
-				? await effect.race([import("./webgpu.ts").catch((error) => `WebGPU failed to load: ${error}`)])
-				: "navigator.gpu is missing";
-			if (!gpu) return;
-			const device = typeof gpu === "string" ? gpu : await gpu.probe();
-			if (effect.abort.aborted) return;
+			const device = await effect.race([probe()]);
+			if (device === undefined || effect.abort.aborted) return;
 
-			if (typeof gpu === "string" || typeof device === "string") {
+			if (typeof device === "string") {
 				if (backend === "webgpu") {
 					console.error(`[video] backend="webgpu" is unsupported: ${device}`);
 					this.#out.error.set(
@@ -140,7 +136,7 @@ export class Renderer {
 			}
 
 			console.debug("[video] rendering with WebGPU");
-			await this.#useGpu(effect, context, device, gpu);
+			await this.#useGpu(effect, context, device);
 		});
 	}
 
@@ -156,12 +152,7 @@ export class Renderer {
 
 	// Keep drawing through the shared `device`, switching to its replacement whenever it is lost,
 	// until the run ends. Other renderers share the device, so only this canvas's surface is closed.
-	async #useGpu(
-		effect: Effect,
-		context: GPUCanvasContext,
-		device: GPUDevice,
-		{ Gpu, probe }: typeof import("./webgpu.ts"),
-	): Promise<void> {
+	async #useGpu(effect: Effect, context: GPUCanvasContext, device: GPUDevice): Promise<void> {
 		let current = device;
 		let surface: Gpu | undefined;
 
@@ -182,8 +173,8 @@ export class Renderer {
 			surface = undefined;
 			console.warn(`[video] WebGPU device lost (${lost.reason}): ${lost.message}`);
 
-			const next = await probe();
-			if (effect.abort.aborted) return;
+			const next = await effect.race([probe()]);
+			if (next === undefined || effect.abort.aborted) return;
 
 			// The canvas already has a WebGPU context and never hands out a 2d one, so there is
 			// nothing to fall back to on this canvas.

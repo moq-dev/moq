@@ -37,7 +37,7 @@ Browser media publisher: captures camera, microphone, screen, or file, encodes w
 | `versions` | Comma-separated protocol version override. |
 | `stats`, `echo-path` | Publish publisher stats (`stats.json`), and solicit viewer [feedback](/concept/stats#media-reports) under this relative path. `echo-path` is deprecated: 0.23.0 replaces it with `feedback-path`. |
 
-Every attribute mirrors a reactive JS property. Removing `<moq-publish>` suspends it; call `el.close()` to release devices and connections permanently. Assign `el.connection = sharedConnection` to reuse an existing `Moq.Connection`. `el.sources.video` and `el.sources.audio` are signals holding the selected source: `el.sources.video.peek()?.out.state.peek().kind` is `off`, `prompting`, `live`, or `ended`. After a selected camera or microphone fails, call its `retry()`. If the camera fails to start, the element clears `source` and sets `cameraError`, so set `source` to `"camera"` again.
+Every attribute mirrors a reactive JS property. Removing `<moq-publish>` suspends it; call `el.close()` to release devices and connections permanently. Assign `el.connection = sharedConnection` to reuse an existing `Moq.Connection`. `el.sources.video` and `el.sources.audio` are signals holding the selected source: `el.sources.video.peek()?.out.state.peek().kind` is `off`, `prompting`, `live`, or `ended`. After a selected camera or microphone fails, call its `retry()`. If the camera fails to start, the element clears `source`. Set `el.source = "camera"` to try again.
 
 ## Stats and feedback
 

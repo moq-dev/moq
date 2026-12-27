@@ -4,7 +4,6 @@ import { Session as Qmux } from "@moq/qmux";
 import { Signal } from "@moq/signals";
 import * as fc from "fast-check";
 import { useManualClock } from "./clock.test-util.ts";
-import { Attempt, History } from "./connection/diagnostics.ts";
 import { StreamCode, StreamCredit } from "./error.ts";
 import { Version } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
@@ -118,8 +117,6 @@ test("a WebTransport stream reports acknowledgements only where getStats() answe
 
 test("an open refused for credit resets the lowest stream below it at once, one per waiting open", async () => {
 	const { client, server } = qmuxPair(2);
-	const history = new History();
-	new Attempt(history, 1).attach(client);
 	try {
 		const low = await openGroup(client, 1);
 		const mid = await openGroup(client, 2);
@@ -137,7 +134,6 @@ test("an open refused for credit resets the lowest stream below it at once, one 
 		await yieldNow();
 		expect(orders(client)).toEqual([2]);
 		await expect(low.closed).rejects.toThrow("lagged");
-		expect(history.snapshot()).toMatchObject([{ kind: "stream_reset", streamCode: StreamCode.TooFarBehind }]);
 
 		// The reset's credit will reach this open instead, so the one still waiting is owed another.
 		const higher = openGroup(client, 10);

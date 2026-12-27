@@ -26,7 +26,6 @@ import { Stream } from "../stream.ts";
 import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
 import { checkWebSocket, hiddenOrOffline, webTransportDialedFor } from "./browser.ts";
-import type { Attempt } from "./diagnostics.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import {
@@ -460,12 +459,7 @@ export function connect(props: ConnectProps): Promise<Session> {
  *
  * @internal
  */
-export async function establish(
-	{ url, ...props }: ConnectProps,
-	reached?: Reached,
-	signed = false,
-	attempt?: Attempt,
-): Promise<Opened> {
+export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Opened> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	if (props.setupToken !== undefined) {
 		if (props.tokens !== undefined) throw new TypeError("setupToken cannot be combined with tokens");
@@ -508,23 +502,13 @@ export async function establish(
 			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
-	const pending = connectInner(
-		url,
-		tokens,
-		props,
-		offered,
-		abort,
-		reached?.transport,
-		signed,
-		setupDeadline,
-		attempt,
-	);
+	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed, setupDeadline);
 	try {
 		// A `pending` rejection propagates unless the abort or timeout beat it to the finish line.
 		const connected = await Promise.race([pending, abort.then(() => undefined)]);
 		if (connected && !signal.aborted && !expired) {
 			const [connection, dial] = connected;
-			if (props.consume) forwardAnnounced(connection, props.consume, attempt);
+			if (props.consume) forwardAnnounced(connection, props.consume);
 			// Before the caller sees the session, so its first requests wait on these answers.
 			hold(connection, dial, tokens, signed);
 			return connection;
@@ -606,7 +590,6 @@ async function connectInner(
 	reached?: WebTransport,
 	signed = false,
 	setupDeadline?: { at: Instant; limit: Duration },
-	attempt?: Attempt,
 ): Promise<[Opened, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
@@ -642,13 +625,11 @@ async function connectInner(
 
 	// Record who won the race to this server, so QUIC's next head start follows the last result.
 	// A dial that left WebTransport out raced nothing, so it records nothing.
-	attempt?.attach(session as WebTransport);
 	const websocket = transportOf(session) === "websocket";
 	const raced = webTransportDialedFor(url, props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
 		if (raced) {
-			attempt?.record("fallback", "WebSocket won the transport race");
 			forgetWebSocket(server);
 			websocketWon.set(
 				server,

@@ -134,31 +134,17 @@ This consumer joins at the live edge and `consumer.latest()` skips older buffere
 
 ## Without the element
 
-Use `Player` from `@moq/watch/player` for headless or programmatic playback. For a custom pipeline, import only the components you need.
-
-| Import | Components |
-| --- | --- |
-| `@moq/watch/audio` | `Source`, `Decoder`, `Emitter` |
-| `@moq/watch/video` | `Source`, `Decoder`, `Renderer` |
-| `@moq/watch/text` | `Source`, `Renderer`, `renderable` |
-| `@moq/watch/thumbnail` | `Source`, `Reader` |
-| `@moq/watch/player` | `Player`, with the `PlayerInput`, `PlayerProps` and `PlayerOutput` types |
-
-For example, `import * as Audio from "@moq/watch/audio"` keeps video, captions, thumbnails, archive lookup and MSF out of the audio entry point. The root `Audio`, `Video`, `Text`, `Thumbnail` and `Player` exports still work in 0.22 but are deprecated for removal in 0.23. The player types remain available at the root.
-
-A player without a canvas plays audio by default. Attach a canvas or set `visible: "always"` to start video. Reading the video or caption components also initializes them, so you can use their signals before rendering. WebGPU loads when a canvas requests it or selects it automatically. Archive lookup loads on a wall-clock seek or when a seek or resume needs an archive.
-
-Pass a canvas to play the broadcast with video.
+Use `Watch.Player` directly for headless or programmatic playback:
 
 ```ts
 import * as Moq from "@moq/net";
-import { Player } from "@moq/watch/player";
+import * as Watch from "@moq/watch";
 
 // Shared with every other component pointed at the same relay; the broadcast
 // handle reads from its origin and requests again on each announcement, so it
 // follows reconnects and restarts.
 const connection = new Moq.Connection({ url: new URL("https://relay.example.com/anon") });
-const player = new Player({
+const player = new Watch.Player({
     origin: connection.origin,
     name: Moq.Path.from("alice.hang"),
     video: { canvas },
@@ -167,9 +153,7 @@ const player = new Player({
 // Call player.close() when playback ends.
 ```
 
-Pass `viewer: { viewers: connection.viewers }` to share the connection's receive bandwidth estimate across players.
-
-To position a sound, pass `audio: { pan: -0.5 }` or supply a signal to move it during playback. `audio.pan` is clamped from `-1` (left) to `1` (right). Leaving it `undefined` bypasses the panner. At `0`, Web Audio's equal-power `StereoPannerNode` centers the sound and lowers mono audio by about 3 dB per channel.
+Pass `viewer: { viewers: connection.viewers }` so multiple players on one connection share its receive bandwidth estimate fairly instead of competing for the whole link.
 
 Selection prices a rendition at its catalog `bitrate`. Without one it assumes a typical rate for the coded size (about 6 Mb/s for 1080p30 H.264), raised to what the media is measured to need once it plays.
 

@@ -5,7 +5,6 @@ import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
 import type { Audience } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
-import { diagnosticsOf, recordOrDebug } from "../connection/diagnostics.ts";
 import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import type { SessionProps } from "../connection/handshake.ts";
@@ -314,7 +313,6 @@ export class Connection implements Session {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
 				if (why.kind === "stalled") {
 					const reason = "announce stream stalled";
-					recordOrDebug(quic, "announce_ended", reason);
 					quic.close({ closeCode: SessionCode.Timeout, reason });
 					return this.#fail(new SessionError(SessionCode.Timeout, { reason }));
 				}
@@ -324,7 +322,6 @@ export class Connection implements Session {
 				// end, and the session's close says why.
 				if (peerEnded(quic, err)) return this.#announceFinished(false);
 				// Not a clean close: the peer learns that what this endpoint said was lost.
-				recordOrDebug(quic, "announce_ended", "announce stream failed", err);
 				quic.close({ closeCode: SessionCode.Internal, reason: closeReason("announce stream failed") });
 				this.#fail(error(err));
 			});
@@ -474,7 +471,6 @@ export class Connection implements Session {
 			this.#closeTransport();
 			return;
 		}
-		diagnosticsOf(this.#quic)?.record("session_failed", "fatal session error", err);
 		const closeCode = err instanceof SessionError ? err.code : SessionCode.Internal;
 		this.#closeTransport({ closeCode, reason: closeReason(err.message) });
 	}
@@ -517,8 +513,7 @@ export class Connection implements Session {
 			// The transport's close result owns that termination, rather than the task failure.
 			await Promise.race([Promise.all(tasks), this.#quic.closed]);
 		} catch (err) {
-			const attempt = diagnosticsOf(this.#quic);
-			if (!attempt) console.error("fatal error running connection", err);
+			console.error("fatal error running connection", err);
 			// A session-sourced failure is the peer's close, not the raw transport error.
 			fatal = await sessionCause(this.#quic, err);
 		} finally {
@@ -614,7 +609,6 @@ export class Connection implements Session {
 					// Resetting that stream would leave it free to repeat malformed input.
 					const violation = closeViolation(this.#quic, err);
 					if (violation) this.#fail(violation);
-					else recordOrDebug(this.#quic, "stream_reset", "incoming request", err);
 				})
 				.finally(() => {
 					stream.writer.close();

@@ -204,30 +204,22 @@ export default class MoqWatch extends HTMLElement {
 	readonly broadcast: Broadcast;
 
 	/** Downloads and decodes the video track. `video.source` picks the rendition. */
-	get video(): Video.Decoder {
-		return this.#player.video;
-	}
+	readonly video: Video.Decoder;
 
 	/** Downloads and decodes the audio track. `audio.source` picks the rendition. */
 	readonly audio: Audio.Decoder;
 
 	/** Paints decoded frames to the nested <canvas>. */
-	get renderer(): Video.Renderer {
-		return this.#player.renderer;
-	}
+	readonly renderer: Video.Renderer;
 
 	/** Plays decoded samples through the speakers. */
 	readonly emitter: Audio.Emitter;
 
 	/** Selects the caption track. `text.out.available` lists the renditions for a picker. */
-	get text(): Text.Source {
-		return this.#player.text;
-	}
+	readonly text: Text.Source;
 
 	/** Renders the selected text cues into an overlay above the canvas. */
-	get textRenderer(): Text.Renderer {
-		return this.#player.textRenderer;
-	}
+	readonly textRenderer: Text.Renderer;
 
 	/** Keeps audio and video playing at the configured delay. */
 	readonly sync: Sync;
@@ -385,12 +377,16 @@ export default class MoqWatch extends HTMLElement {
 			probe,
 			sample,
 			transport: follow(new Derived([active], (connection) => connection.transport)),
-			sources: this.#player.feedbackSources,
+			sources: [this.#player.video, this.#player.audio],
 		});
 		this.signals.cleanup(() => echo.close());
 		this.broadcast = this.#player.broadcast;
+		this.video = this.#player.video;
 		this.audio = this.#player.audio;
+		this.renderer = this.#player.renderer;
 		this.emitter = this.#player.emitter;
+		this.text = this.#player.text;
+		this.textRenderer = this.#player.textRenderer;
 		this.sync = this.#player.sync;
 
 		this.signals.cleanup(() => this.#mirrors.clear());
@@ -443,16 +439,11 @@ export default class MoqWatch extends HTMLElement {
 
 		// A canvas that lost its GPU never hands out another context, so swap in a fresh copy. The
 		// observer above picks it up, which clears the error and selects a renderer again.
-		const waitForCanvas = scope.run((effect) => {
-			if (!effect.get(this.#canvas)) return;
-			waitForCanvas();
-			// Observe errors only once a canvas exists. Peek on error so a swap itself
-			// cannot replace the fresh canvas before the renderer clears the error.
-			scope.run((inner) => {
-				if (inner.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
-				const canvas = this.#canvas.peek();
-				canvas?.replaceWith(canvas.cloneNode());
-			});
+		scope.run((effect) => {
+			if (effect.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
+			// Peek: rerunning on the swap itself would replace the fresh canvas before the error clears.
+			const canvas = this.#canvas.peek();
+			canvas?.replaceWith(canvas.cloneNode());
 		});
 
 		// Track the element's rendered size for the rendition picker, scaled by devicePixelRatio so

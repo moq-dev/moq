@@ -20,7 +20,7 @@ afterEach(() => {
 	installed.close();
 });
 
-import { Member, type RemoteProps } from "./remote.ts";
+import type { RemoteProps } from "./remote.ts";
 
 // Stands in for a Remote, which would start a player on each path, and records what Room feeds it.
 class FakeRemote {
@@ -39,7 +39,7 @@ class FakeRemote {
 		this.closed = true;
 	}
 }
-mock.module("./remote.ts", () => ({ Member, Remote: FakeRemote }));
+mock.module("./remote.ts", () => ({ Remote: FakeRemote }));
 const { Room } = await import("./room.ts");
 
 async function flush() {

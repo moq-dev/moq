@@ -5,7 +5,6 @@ import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
 import type { Audience } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
-import { diagnosticsOf, recordOrDebug } from "../connection/diagnostics.ts";
 import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import type { Carried, SessionProps } from "../connection/handshake.ts";
@@ -65,6 +64,12 @@ const goawayBudget = new Budget();
 
 // The PADDING stream type (draft-18+): bytes a peer sends to probe for bandwidth.
 const PADDING = 0x132b3e28n;
+
+// A handler owns its request stream, and ending the request (closing the session over a
+// violation) is its job: closing again here could only send a competing code.
+function handed(task: Promise<void>): Promise<void> {
+	return task.catch((err: unknown) => console.error("error processing bidi stream", err));
+}
 
 /** Where a session is: open, delivering what it owes before it closes, or closed. */
 /** `leaving` is open but draining at this side's own request; see the wire view's `leave`. */
@@ -492,7 +497,6 @@ export class Connection implements Session {
 	// The peer broke the protocol, so losing the stream is not enough: nothing stops it
 	// repeating the violation on the next one.
 	#violated(err: ProtocolViolation) {
-		recordOrDebug(this.#quic, "session_failed", "protocol violation", err);
 		this.#close({ code: err.code, reason: err.message, cause: err });
 	}
 
@@ -514,9 +518,7 @@ export class Connection implements Session {
 		} catch (err) {
 			fatal = await sessionCause(this.#quic, err);
 			if (this.#phase.kind !== "closed") {
-				const attempt = diagnosticsOf(this.#quic);
-				if (attempt) attempt.record("session_failed", "fatal session error", err);
-				else console.error("fatal error running connection", err);
+				console.error("fatal error running connection", err);
 			}
 		} finally {
 			this.#resolvePeerSetup(undefined);
@@ -583,11 +585,6 @@ export class Connection implements Session {
 		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
-	// The handler owns the stream and may already have closed the session over a violation.
-	#handed(task: Promise<void>): Promise<void> {
-		return task.catch((err: unknown) => recordOrDebug(this.#quic, "stream_reset", "request handler", err));
-	}
-
 	/** Accepts request streams and dispatches them. */
 	async #runBidis() {
 		for (;;) {
@@ -595,9 +592,9 @@ export class Connection implements Session {
 			if (!stream) break;
 
 			const task = this.#runBidi(stream).catch((err: unknown) => {
+				console.error("error processing bidi stream", err);
 				stream.abort(err instanceof Error ? err : error(err));
 				if (err instanceof ProtocolViolation) this.#violated(err);
-				else recordOrDebug(this.#quic, "stream_reset", "incoming stream", err);
 			});
 			this.#bidis.add(task);
 			void task.finally(() => this.#bidis.delete(task));
@@ -618,7 +615,7 @@ export class Connection implements Session {
 				const msg = await this.#request(stream, "subscribe_namespace", decoded);
 				if (!msg) break;
 				if (!this.#discoveries.tryAcquire()) {
-					await this.#handed(
+					await handed(
 						refuse(stream, this.#session.version, "subscribe_namespace", {
 							condition: "excessive_load",
 							reasonPhrase: "too many namespace subscriptions",
@@ -628,7 +625,7 @@ export class Connection implements Session {
 					break;
 				}
 				try {
-					await this.#handed(this.#publisher.runSubscribeNamespace(msg, stream));
+					await handed(this.#publisher.runSubscribeNamespace(msg, stream));
 				} finally {
 					this.#discoveries.release();
 				}
@@ -645,7 +642,7 @@ export class Connection implements Session {
 				try {
 					const decoded = Subscribe.decode(stream.reader, this.#session.version);
 					const msg = await this.#request(stream, "subscribe", decoded);
-					if (msg) await this.#handed(this.#publisher.runSubscribe(msg, stream));
+					if (msg) await handed(this.#publisher.runSubscribe(msg, stream));
 				} finally {
 					done();
 				}
@@ -660,7 +657,7 @@ export class Connection implements Session {
 					return { requestId };
 				});
 				if (!(await this.#request(stream, "subscribe_namespace", decoded))) break;
-				await this.#handed(
+				await handed(
 					refuse(stream, this.#session.version, "subscribe_namespace", {
 						condition: "not_supported",
 						reasonPhrase: "SUBSCRIBE_TRACKS is not supported",
@@ -671,7 +668,7 @@ export class Connection implements Session {
 			case BigInt(TrackStatusRequest.id): {
 				const decoded = TrackStatusRequest.decode(stream.reader, this.#session.version);
 				const msg = await this.#request(stream, "track_status", decoded);
-				if (msg) await this.#handed(this.#publisher.runTrackStatusRequest(msg, stream));
+				if (msg) await handed(this.#publisher.runTrackStatusRequest(msg, stream));
 				break;
 			}
 			case BigInt(Fetch.id): {
@@ -679,7 +676,7 @@ export class Connection implements Session {
 				try {
 					const decoded = Fetch.decode(stream.reader, this.#session.version);
 					const msg = await this.#request(stream, "fetch", decoded);
-					if (msg) await this.#handed(this.#publisher.runFetch(msg, stream));
+					if (msg) await handed(this.#publisher.runFetch(msg, stream));
 				} finally {
 					done();
 				}
@@ -695,13 +692,13 @@ export class Connection implements Session {
 				});
 				const msg = await this.#request(stream, "publish_namespace", decoded);
 				if (!msg) break;
-				await this.#handed(this.#subscriber.runPublishNamespace(msg, stream));
+				await handed(this.#subscriber.runPublishNamespace(msg, stream));
 				break;
 			}
 			case BigInt(Publish.id): {
 				const decoded = Publish.decode(stream.reader, this.#session.version);
 				const msg = await this.#request(stream, "publish", decoded);
-				if (msg) await this.#handed(this.#subscriber.runPublish(msg, stream));
+				if (msg) await handed(this.#subscriber.runPublish(msg, stream));
 				break;
 			}
 
@@ -773,6 +770,7 @@ export class Connection implements Session {
 			await this.#subscriber.runDatagrams();
 		} catch (err: unknown) {
 			if (!(err instanceof ProtocolViolation)) throw err;
+			console.warn("malformed datagram", err);
 			this.#violated(err);
 		}
 	}
@@ -805,7 +803,6 @@ export class Connection implements Session {
 
 				// An unknown or invalid stream type MUST close the session, not just the stream.
 				if (err instanceof ProtocolViolation) this.#violated(err);
-				else recordOrDebug(this.#quic, "stream_reset", "incoming stream", err);
 			});
 		this.#unis.add(task);
 		void task.finally(() => {

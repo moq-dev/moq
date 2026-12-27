@@ -11,7 +11,7 @@ Non-goals: keeping flat top-level `Member` control duplicates in `0.23` or chang
 
 ## Plan
 
-Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14509` and `#14389` in `0/` (`/quest/0/revert-js-unreleased-apis.md`) and redesign cleanly in `0.23`.
+Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14509` and `#14389` before the `0.22` release and redesign cleanly in `0.23`.
 
 Design constraints learned from the reverted `0.22` attempts:
 
@@ -28,5 +28,4 @@ Public API: breaking in `0.23` (`@moq/room` `Local` / `Member`, `@moq/watch` `Au
 
 ## Related
 
-- [Revert unreleased JS SDK APIs](/quest/0/revert-js-unreleased-apis.md) - reverts `#14509` and `#14389` before `0.22` release
 - [Make 0.22.x telemetry fields required in @moq/watch, @moq/publish, and @moq/room](/quest/0.23/js-telemetry-fields-required.md) - `0.23` `@moq/room` API cleanup

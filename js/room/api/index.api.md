@@ -7,7 +7,6 @@ import { Connection } from "@moq/net";
 import { Getter } from "@moq/signals";
 import { GetterInit } from "@moq/signals";
 import { Inputs } from "@moq/signals";
-import { OnDemand } from "@moq/publish";
 import { Origin } from "@moq/net";
 import { Path } from "@moq/net";
 import { Player } from "@moq/watch";
@@ -40,7 +39,6 @@ export type LocalInput = {
 	bandwidth: Getter<Bandwidth.Handle | undefined>;
 	echoPath?: Getter<Path.Relative | undefined>;
 	identity: Getter<Path.Valid>;
-	onDemand?: Getter<OnDemand>;
 	origin: Getter<Origin.Table | undefined>;
 	probe?: Getter<Connection.Probe | undefined>;
 	sample?: Getter<Connection.Sample | undefined>;
@@ -55,7 +53,6 @@ export type LocalOutput = {
 export type LocalProps = Inputs<LocalInput> & {
 	camera?: {
 		enabled?: Signal<boolean> | boolean;
-		onDemand?: GetterInit<OnDemand>;
 	};
 	enabled?: Signal<boolean> | boolean;
 	identity: GetterInit<Path.Valid>;
@@ -68,11 +65,6 @@ export type LocalProps = Inputs<LocalInput> & {
 			config?: Audio.Config | Signal<Audio.Config | undefined>;
 		};
 		enabled?: Signal<boolean> | boolean;
-		onDemand?: GetterInit<OnDemand>;
-		video?: {
-			constraints?: import("@moq/publish").Video.Constraints | Signal<import("@moq/publish").Video.Constraints | boolean | undefined>;
-			renditions?: Readonly<Record<string, import("@moq/publish").Video.Config | Signal<import("@moq/publish").Video.Config | undefined>>>;
-		};
 	};
 	user?: Metadata.UserProps;
 };
@@ -85,12 +77,9 @@ export class Member {
 	readonly kind: Paths.Kind;
 	readonly muted: Signal<boolean>;
 	readonly out: Readonlys<MemberOutput>;
-	readonly pan: Signal<number | undefined>;
 	readonly path: Path.Valid;
 	readonly player: Player;
-	readonly target: Signal<import("@moq/watch").Video.Target | undefined>;
 	readonly user: Readonlys<Metadata.UserInput>;
-	readonly visible: Signal<import("@moq/watch").Video.Visible>;
 	readonly volume: Signal<number>;
 }
 

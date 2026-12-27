@@ -41,7 +41,6 @@ interface Dial {
 	url: URL;
 	/** The relay's end of a session it serves. */
 	quic?: MockTransport;
-	client?: MockTransport;
 	server?: Promise<Session>;
 	/** The client let go of the dial. */
 	closed: boolean;
@@ -104,7 +103,6 @@ function world({
 		const pair = createMockTransportPair(waits ? "" : alpn);
 		void pair.client.closed.then(closed);
 		dial.quic = pair.server;
-		dial.client = pair.client;
 		if (kind === "serve") net.serve(dial);
 		else if ("close" in kind) {
 			void yieldNow().then(() => pair.server.close({ closeCode: kind.close, reason: "refused" }));
@@ -213,73 +211,6 @@ const constant = (delay: number, timeout: Duration | null = null): Backoff => ({
 	multiplier: 1,
 	max: ms(delay),
 	timeout,
-});
-
-test("diagnostics follow retries on a URL and start fresh when the URL changes", async () => {
-	using net = world({ answer: () => "refuse" });
-	const connection = net.own(new Connection({ url, websocket: { enabled: false } }));
-	const history = connection.diagnostics;
-	expect(connection.reconnects.peek()).toBe(0);
-	await net.until(() => !!connection.error.peek());
-	expect(history.snapshot()).toMatchObject([{ sequence: 1, kind: "connect_failed" }]);
-	const seen: number[] = [];
-	const stop = connection.reconnects.subscribe((n) => seen.push(n));
-	net.answer = () => "serve";
-	connection.retry();
-	await net.until(() => connection.status.peek() === "connected");
-	expect(connection.reconnects.peek()).toBe(1);
-	await net.clock.advance(ms(1000));
-	defined(net.dials[1].quic).close({ closeCode: SessionCode.Unauthorized, reason: "revoked" });
-	await net.until(() => net.dials.length === 3 && connection.status.peek() === "connected");
-	expect(connection.reconnects.peek()).toBe(2);
-	const closed = history.snapshot().find((e) => e.kind === "session_closed");
-	expect(closed).toMatchObject({ sequence: 2, sessionCode: SessionCode.Unauthorized, transport: "webtransport" });
-	expect(closed?.reason).toContain("revoked");
-	connection.url.set(new URL("https://another.example/"));
-	await net.until(() => net.dials.length === 4 && connection.status.peek() === "connected");
-	expect(history.snapshot()).toEqual([]);
-	expect(connection.reconnects.peek()).toBe(0);
-	expect(seen).toEqual([1, 2, 0]);
-	stop();
-});
-
-test("a stalled stream open reaches diagnostics without sampling stats", async () => {
-	using net = world({ alpn: Lite.ALPN_07 });
-	const connection = net.own(new Connection({ url, websocket: { enabled: false } }));
-	await net.until(() => connection.status.peek() === "connected");
-	const client = defined(net.dials[0].client);
-	client.createBidirectionalStream = () => new Promise(() => {});
-	const broadcast = net.own(defined(connection.consumeBroadcast("room")));
-	const track = net.own(broadcast.track("video").subscribe());
-	const end = track.recvGroup().catch((err: unknown) => err);
-	await net.clock.advance(ms(5000));
-	expect(await end).toMatchObject({ name: "StreamCredit" });
-	expect(connection.diagnostics.snapshot()).toMatchObject([
-		{ sequence: 1, transport: "webtransport", kind: "credit_stall" },
-		{ sequence: 1, transport: "webtransport", kind: "request_failed", reason: "subscription 0: StreamCredit" },
-	]);
-	expect(connection.reconnects.peek()).toBe(0);
-});
-
-test("an Announce Stream reset records the protocol violation and its stream code", async () => {
-	using net = world({ alpn: Lite.ALPN_07 });
-	let writer: ReturnType<typeof announceWriter> | undefined;
-	const serve = net.serve;
-	net.serve = (dial) => {
-		writer = announceWriter(defined(dial.quic));
-		serve(dial);
-	};
-	const connection = net.own(new Connection({ url, websocket: { enabled: false } }));
-	const listing = net.own(connection.announced());
-	await net.until(() => listing.synced.peek() && connection.status.peek() === "connected");
-	defined(writer).reset(StreamCode.DeliveryTimeout);
-	await net.until(() => !!connection.failure.peek());
-	expect(connection.diagnostics.snapshot().find((e) => e.kind === "session_failed")).toMatchObject({
-		sequence: 1,
-		sessionCode: SessionCode.ProtocolViolation,
-		streamCode: StreamCode.DeliveryTimeout,
-		reason: "Announce Stream broke",
-	});
 });
 
 test("ReloadProps excludes signal, transport, and viewers", () => {
@@ -1035,9 +966,7 @@ test("a WebSocket fallback returns to WebTransport once it is reachable", async 
 	net.own(new Effect()).watch(reload.status, (status) => statuses.push(status));
 	const transport = () => reload.established.peek()?.transport;
 	await net.until(() => transport() === "websocket");
-	expect(reload.diagnostics.snapshot()).toMatchObject([{ kind: "fallback", transport: "websocket", sequence: 1 }]);
 	await net.clock.advance(ms(70_000));
-	expect(reload.reconnects.peek()).toBe(0);
 	expect(transport()).toBe("websocket");
 
 	const blocked = net.dials.length;
@@ -1047,8 +976,6 @@ test("a WebSocket fallback returns to WebTransport once it is reachable", async 
 	expect([net.dials.length - blocked, sockets.length]).toEqual([1, 1]);
 	expect(await (await sockets[0]?.session)?.draining).toEqual({ uri: "" });
 	expect(statuses).not.toContain("disconnected");
-	expect(reload.reconnects.peek()).toBe(1);
-	expect(reload.diagnostics.snapshot().some((e) => e.kind === "goaway")).toBe(false);
 });
 
 // The fallback's peer may redirect while it drains, which the loop follows once nothing else serves.

@@ -1,4 +1,3 @@
-import { recordOrDebug } from "../connection/diagnostics.ts";
 import { closeReason, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import { isDecodeError } from "../util/decode_error.ts";
 
@@ -10,7 +9,6 @@ export function closeViolation(quic: WebTransport, cause: unknown): ProtocolViol
 			? new ProtocolViolation("invalid control encoding", { cause })
 			: cause;
 	if (!(err instanceof ProtocolViolation)) return undefined;
-	recordOrDebug(quic, "session_failed", "protocol violation", err);
 	quic.close({ closeCode: err.code, reason: closeReason(err.message) });
 	return err;
 }

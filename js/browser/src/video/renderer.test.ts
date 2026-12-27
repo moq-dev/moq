@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { type Backend, Renderer } from "./renderer.ts";
 
@@ -430,6 +431,42 @@ describe("Renderer", () => {
 			expect(renderer.out.error.peek()?.name).toBe("NotSupportedError");
 			expect(canvas.kind).toBeUndefined();
 			expect(paint()).toBe(0);
+		} finally {
+			renderer.close();
+		}
+	});
+
+	it.each(["initial", "replacement"])("can switch to 2d during a pending %s WebGPU probe", async (phase) => {
+		onTestFinished(new Manual().install().close);
+		gpu.adapters = [{}];
+		const started = Promise.withResolvers<void>();
+		const blockProbe = () => {
+			gpu.requestAdapter = () => {
+				started.resolve();
+				return new Promise<never>(() => {});
+			};
+		};
+		if (phase === "initial") blockProbe();
+		const canvas = new Signal(new FakeCanvas());
+		const backend = new Signal<Backend>("auto");
+		const renderer = new Renderer({
+			canvas: canvas as unknown as Signal<HTMLCanvasElement>,
+			frame: frame(),
+			backend,
+		});
+		try {
+			if (phase === "replacement") {
+				await waitForPaint();
+				paint();
+				blockProbe();
+				gpu.devices[0].lose();
+			}
+			await started.promise;
+			canvas.set(new FakeCanvas());
+			backend.set("2d");
+			await waitForPaint();
+			paint();
+			expect(canvas.peek().draws).toHaveLength(1);
 		} finally {
 			renderer.close();
 		}
