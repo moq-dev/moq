@@ -1468,6 +1468,11 @@ impl TrackServe {
 					return;
 				}
 			};
+			// Only lite-05/06 and IETF carry both kinds on one subscription. Both supply
+			// a wire key, even if the route has since moved or been retracted.
+			if self.datagram_track.is_none() && wire.is_none() {
+				continue;
+			}
 			// A datagram that crossed a legacy hop keeps its key; any other is keyed by its
 			// timestamp, as a group is by its start.
 			let key = wire.unwrap_or(datagram.timestamp.value());

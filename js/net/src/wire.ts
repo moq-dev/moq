@@ -68,7 +68,13 @@ export interface Broadcast {
 	/** Whether the source already publishes a stream track named `name`, before anything is requested of it. */
 	publishesTrack(name: string): boolean;
 	datagrams(name: string): datagram.Consumer;
-	liveDatagrams(name: string): datagram.Consumer | undefined;
+	/** An existing observer follows even a front that has no track yet. */
+	liveDatagrams(name: string, follow?: boolean): datagram.Consumer | undefined;
+	/**
+	 * Bumped as a track for `liveDatagrams` is added. Never on an origin's front, whose own
+	 * consumers wait for its sources.
+	 */
+	readonly datagramsAdded: Getter<number>;
 	/** Create a datagram track, listed unless `listed` is false, as a session's track riding a stream track's subscription. */
 	createDatagrams(name: string, info: Partial<datagram.Info>, listed?: boolean): datagram.Producer | undefined;
 	requestedDatagrams(): Promise<datagram.Request | undefined>;

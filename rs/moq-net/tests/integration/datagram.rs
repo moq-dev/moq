@@ -201,6 +201,65 @@ async fn a_relay_carries_a_datagram_track() {
 	assert!(recv(&mut consumer).await.unwrap().is_none());
 }
 
+/// A relay losing the route a datagram reader is on moves the reader to the identity's next one,
+/// on versions carrying datagrams either way, and asks each replica only while it serves.
+#[kio::test]
+async fn a_relay_moves_a_datagram_reader_to_the_next_route() {
+	for down in ["moq-lite-07", "moq-lite-06", "moq-lite-05"] {
+		let relay = produce_origin(10);
+		let reader = produce_origin(11);
+		let identity = moq_net::Identity::random();
+		let mut replicas = Vec::new();
+		for hop in 1..=3 {
+			let origin = produce_origin(hop);
+			let route = origin
+				.route(
+					"room",
+					origin::RouteOptions::hidden().with_identity(identity.clone(), 0),
+				)
+				.unwrap();
+			let track = route.broadcast().create_datagrams(TRACK, timed()).unwrap();
+			route.announce().unwrap();
+			let version = "moq-lite-07".parse::<Version>().unwrap();
+			let link = crate::route_change::priced_link(version, &origin, &relay, Some(hop * 1_000)).await;
+			replicas.push((origin, route, track, link));
+		}
+		let _downstream = peer_with_latency(down.parse::<Version>().unwrap(), &relay, &reader, Duration::ZERO).await;
+		let consumer = reader.consume();
+		kio::clock::timeout(TIMEOUT, support::announced(&consumer, "room"))
+			.await
+			.expect("announce timeout");
+		let remote = kio::clock::timeout(TIMEOUT, consumer.request("room", None))
+			.await
+			.expect("resolve timeout")
+			.expect("broadcast resolves");
+		let mut datagrams = remote.datagrams(TRACK).unwrap();
+		datagrams.set_priority(6);
+
+		for (index, (_origin, _route, mut track, link)) in replicas.into_iter().enumerate() {
+			kio::clock::timeout(TIMEOUT, datagram_priority(&track, Some(6)))
+				.await
+				.unwrap_or_else(|_| panic!("{down}: replica {index} was never asked"));
+			kio::clock::timeout(TIMEOUT, datagrams.info())
+				.await
+				.expect("info timeout")
+				.unwrap_or_else(|err| panic!("{down}: replica {index}: {err:?}"));
+			// The relay takes the answer, and the reader's hop is already open, before this flows.
+			kio::clock::sleep(Duration::from_millis(50)).await;
+			let key = index as u64 + 1;
+			track
+				.write(moq_net::datagram::Datagram::new(millis(key), &b"replica"[..]))
+				.unwrap();
+			let datagram = recv(&mut datagrams)
+				.await
+				.unwrap_or_else(|err| panic!("{down}: replica {index}: {err:?}"))
+				.expect("a datagram");
+			assert_eq!(datagram.timestamp.value(), key, "{down}");
+			drop(link);
+		}
+	}
+}
+
 /// A stream track and a datagram track of the same name are separate tracks: each carries
 /// only its own data and ends on its own.
 #[kio::test]

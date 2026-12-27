@@ -45,6 +45,11 @@ use bytes::Bytes;
 
 use crate::{Error, Result, Timescale, Timestamp, broadcast, clock::Instant, stats};
 
+mod front;
+#[cfg(feature = "async")]
+pub(crate) use front::Reading;
+pub(crate) use front::{Front, Source};
+
 /// Hard ceiling on a datagram payload, matching the QUIC DATAGRAM frame limit.
 ///
 /// This only bounds buffering; the real limit is per hop. Each session drops a datagram whose
@@ -73,7 +78,7 @@ const MAX_AGE: Duration = Duration::from_millis(20);
 const ENTRY_COST: usize = 64;
 
 /// The default subscriber priority of a [`Consumer`].
-const DEFAULT_PRIORITY: i8 = 0;
+pub(super) const DEFAULT_PRIORITY: i8 = 0;
 
 /// A single unreliable payload: its timestamp and the bytes.
 ///
@@ -336,15 +341,30 @@ pub(super) struct Weak {
 }
 
 impl Weak {
-	/// Join the track as a new consumer, unless it already ended. An uncounted one adds
-	/// demand but lists no subscription until its priority is set, as for a peer's lookup.
-	pub(super) fn try_consume(&self, stats: stats::Scope, counted: bool) -> Option<Consumer> {
-		Consumer::join(self.name.clone(), &self.state, stats, Some(DEFAULT_PRIORITY), counted)
+	/// Join the track as a new consumer at `priority`, unless it already ended. An uncounted one
+	/// adds demand but lists no subscription until its priority is set, as for a peer's lookup.
+	pub(super) fn try_consume(&self, stats: stats::Scope, priority: i8, counted: bool) -> Option<Consumer> {
+		Direct::join(self.name.clone(), &self.state, stats, Some(priority), counted).map(Consumer::direct)
 	}
 
 	/// Observe a live track without adding demand; its stream subscription already holds that.
 	pub(super) fn observe(&self, stats: stats::Scope) -> Option<Consumer> {
-		Consumer::join(self.name.clone(), &self.state, stats, None, false)
+		Direct::join(self.name.clone(), &self.state, stats, None, false).map(Consumer::direct)
+	}
+
+	fn poll_info(&self, waiter: &kio::Waiter) -> Poll<Result<Info>> {
+		let state = ready!(
+			self.state
+				.poll(waiter, |state| match state.info.is_some() || state.end.is_some() {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				})
+		);
+		match (state.info, &state.end) {
+			(Some(info), _) => Poll::Ready(Ok(info)),
+			(None, Some(Err(err))) => Poll::Ready(Err(err.clone())),
+			(None, _) => Poll::Ready(Err(Error::Closed)),
+		}
 	}
 }
 
@@ -465,14 +485,16 @@ impl Producer {
 
 	/// A new consumer of the track, starting with the next datagram written.
 	pub fn consume(&self) -> Consumer {
-		Consumer::join(
-			self.name.clone(),
-			&self.state,
-			stats::Scope::default(),
-			Some(DEFAULT_PRIORITY),
-			true,
+		Consumer::direct(
+			Direct::join(
+				self.name.clone(),
+				&self.state,
+				stats::Scope::default(),
+				Some(DEFAULT_PRIORITY),
+				true,
+			)
+			.unwrap_or_else(|| Direct::ended(self.name.clone(), &self.state)),
 		)
-		.unwrap_or_else(|| Consumer::ended(self.name.clone(), &self.state))
 	}
 
 	/// End the track cleanly: consumers read `None` once they have read what is buffered.
@@ -672,7 +694,20 @@ impl Request {
 ///
 /// Each consumer holds a subscriber priority that the track's publisher sees aggregated as
 /// the highest among its consumers. A clone keeps the original's priority and position.
-pub struct Consumer {
+///
+/// One read through an [`origin`](crate::origin) follows the route serving the broadcast: a
+/// replacement continues it with the datagrams written from then on, and it waits while no route
+/// serves.
+pub struct Consumer(Inner);
+
+enum Inner {
+	Direct(Direct),
+	/// Read through an origin's front, which moves it between sources.
+	Routed(front::Reader),
+}
+
+/// Reads one track, whatever becomes of its source.
+struct Direct {
 	name: Arc<str>,
 	state: kio::Shared<State>,
 	// This consumer's entry in `State::priorities`, or `None` for one created on an ended track.
@@ -690,7 +725,204 @@ pub struct Consumer {
 /// A datagram with the key a legacy hop delivered it under, if one did.
 type Delivered = (Datagram, Option<u64>);
 
+/// The track a consumer reads, holding no place on it.
+#[derive(Clone)]
+enum Track {
+	Direct(Weak),
+	Routed(front::Reading),
+}
+
+impl Track {
+	fn poll_info(&self, waiter: &kio::Waiter) -> Poll<Result<Info>> {
+		match self {
+			Self::Direct(track) => track.poll_info(waiter),
+			Self::Routed(reading) => reading.poll_info(waiter),
+		}
+	}
+
+	fn is_clone(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Direct(a), Self::Direct(b)) => a.state.is_clone(&b.state),
+			(Self::Routed(a), Self::Routed(b)) => a.is_clone(b),
+			_ => false,
+		}
+	}
+
+	/// Follows the relays the track comes through.
+	#[cfg(feature = "async")]
+	fn via(self) -> super::via::Via {
+		match self {
+			Self::Direct(track) => super::via::Via::copy(track.state.read().via.told()),
+			Self::Routed(reading) => super::via::Via::datagrams(reading),
+		}
+	}
+}
+
+/// Where a consumer stands on its track, for another to start from.
+struct Position {
+	track: Track,
+	/// The next datagram of a [`Track::Direct`], and whether the consumer counts in its state.
+	cursor: u64,
+	live: bool,
+}
+
+impl Position {
+	/// Another consumer at this position, adding demand with a `priority`. It counts no
+	/// subscription.
+	fn open(self, stats: stats::Scope, priority: Option<i8>, delegated: bool) -> Consumer {
+		let track = match self.track {
+			Track::Direct(track) => track,
+			Track::Routed(reading) => return Consumer::routed(reading.copy(priority, false, delegated)),
+		};
+		let slot = self.live.then(|| {
+			let mut state = track.state.lock();
+			state.held.get_mut().count_unread(self.cursor, true);
+			state.priorities.insert(priority)
+		});
+		Consumer::direct(Direct {
+			name: track.name,
+			state: track.state,
+			slot,
+			cursor: self.cursor,
+			stats,
+			reading: None,
+			delegated,
+		})
+	}
+}
+
 impl Consumer {
+	fn direct(direct: Direct) -> Self {
+		Self(Inner::Direct(direct))
+	}
+
+	fn routed(reader: front::Reader) -> Self {
+		Self(Inner::Routed(reader))
+	}
+
+	/// Stop counting datagrams as they are read, and return the scope a wire publisher
+	/// counts each one under once the transport takes it.
+	pub(crate) fn delegate(&mut self) -> stats::Scope {
+		match &mut self.0 {
+			Inner::Direct(direct) => {
+				direct.delegated = true;
+				direct.stats.clone()
+			}
+			Inner::Routed(reader) => reader.delegate(),
+		}
+	}
+
+	fn track(&self) -> Track {
+		match &self.0 {
+			Inner::Direct(direct) => Track::Direct(direct.weak()),
+			Inner::Routed(reader) => Track::Routed((**reader).clone()),
+		}
+	}
+
+	fn position(&self) -> Position {
+		let (cursor, live) = match &self.0 {
+			Inner::Direct(direct) => (direct.cursor, direct.slot.is_some()),
+			Inner::Routed(_) => (0, true),
+		};
+		Position {
+			track: self.track(),
+			cursor,
+			live,
+		}
+	}
+
+	/// Follows the relays the track comes through.
+	#[cfg(feature = "async")]
+	pub(crate) fn via(&self) -> super::via::Via {
+		self.track().via()
+	}
+
+	/// The track's name within its broadcast.
+	pub fn name(&self) -> &str {
+		match &self.0 {
+			Inner::Direct(direct) => &direct.name,
+			Inner::Routed(reader) => reader.name(),
+		}
+	}
+
+	/// The track's properties, once its publisher accepted it.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_info(&self, waiter: &kio::Waiter) -> Poll<Result<Info>> {
+		match &self.0 {
+			Inner::Direct(direct) => direct.weak().poll_info(waiter),
+			Inner::Routed(reader) => reader.poll_info(waiter),
+		}
+	}
+
+	/// The next datagram, or `None` once the track finished and this consumer read what it
+	/// buffered. An aborted track errors at once.
+	///
+	/// A consumer that fell behind skips the datagrams the track no longer holds.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Datagram>>> {
+		let next = ready!(self.poll_recv_wire(waiter))?;
+		Poll::Ready(Ok(next.map(|(datagram, _)| datagram)))
+	}
+
+	/// [`Self::poll_recv`] with the key a legacy hop delivered the datagram under, if one did.
+	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
+		match &mut self.0 {
+			Inner::Direct(direct) => direct.poll_recv_wire(waiter),
+			Inner::Routed(reader) => reader.poll_recv_wire(waiter),
+		}
+	}
+
+	/// This consumer's subscriber priority.
+	pub fn priority(&self) -> i8 {
+		match &self.0 {
+			Inner::Direct(direct) => direct.priority(),
+			Inner::Routed(reader) => reader.priority(),
+		}
+		.unwrap_or(DEFAULT_PRIORITY)
+	}
+
+	/// Set this consumer's subscriber priority, higher first.
+	pub fn set_priority(&mut self, priority: i8) {
+		match &mut self.0 {
+			Inner::Direct(direct) => direct.set_priority(priority, true),
+			Inner::Routed(reader) => reader.set_priority(priority, true),
+		}
+	}
+
+	/// [`Self::set_priority`] for a front's reader, which counts its own subscription.
+	fn demand(&mut self, priority: i8) {
+		match &mut self.0 {
+			Inner::Direct(direct) => direct.set_priority(priority, false),
+			Inner::Routed(reader) => reader.set_priority(priority, false),
+		}
+	}
+
+	/// Another consumer at the same position that adds no demand, until its priority is set.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn observe(&self) -> Self {
+		match &self.0 {
+			Inner::Direct(direct) => self.position().open(direct.stats.clone(), None, false),
+			Inner::Routed(reader) => Self::routed(reader.copy(None, false, false)),
+		}
+	}
+
+	/// Whether this reads the same track as `other`.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn is_clone(&self, other: &Self) -> bool {
+		self.track().is_clone(&other.track())
+	}
+}
+
+impl Clone for Consumer {
+	fn clone(&self) -> Self {
+		match &self.0 {
+			Inner::Direct(direct) => Self::direct(direct.clone()),
+			Inner::Routed(reader) => Self::routed(reader.copy(reader.priority(), reader.counted(), reader.delegated())),
+		}
+	}
+}
+
+impl Direct {
 	/// Join a live track, or `None` once it ended, counted among its subscriptions if `counted`.
 	fn join(
 		name: Arc<str>,
@@ -734,54 +966,14 @@ impl Consumer {
 		}
 	}
 
-	/// Stop counting datagrams as they are read, and return the scope a wire publisher
-	/// counts each one under once the transport takes it.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn delegate(&mut self) -> stats::Scope {
-		self.delegated = true;
-		self.stats.clone()
-	}
-
-	/// Follows the relays the track comes through.
-	#[cfg(feature = "async")]
-	pub(crate) fn via(&self) -> super::via::Via {
-		super::via::Via::copy(self.state.read().via.told())
-	}
-
-	/// The track's name within its broadcast.
-	pub fn name(&self) -> &str {
-		&self.name
-	}
-
-	/// The track's properties, once its publisher accepted it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_info(&self, waiter: &kio::Waiter) -> Poll<Result<Info>> {
-		let state = ready!(
-			self.state
-				.poll(waiter, |state| match state.info.is_some() || state.end.is_some() {
-					true => Poll::Ready(()),
-					false => Poll::Pending,
-				})
-		);
-		match (state.info, &state.end) {
-			(Some(info), _) => Poll::Ready(Ok(info)),
-			(None, Some(Err(err))) => Poll::Ready(Err(err.clone())),
-			(None, _) => Poll::Ready(Err(Error::Closed)),
+	fn weak(&self) -> Weak {
+		Weak {
+			name: self.name.clone(),
+			state: self.state.clone(),
 		}
 	}
 
-	/// The next datagram, or `None` once the track finished and this consumer read what it
-	/// buffered. An aborted track errors at once.
-	///
-	/// A consumer that fell behind skips the datagrams the track no longer holds.
-	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Datagram>>> {
-		let next = ready!(self.poll_recv_wire(waiter))?;
-		Poll::Ready(Ok(next.map(|(datagram, _)| datagram)))
-	}
-
-	/// [`Self::poll_recv`] with the key a legacy hop delivered the datagram under, if one did.
-	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
+	fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
 		let cursor = self.cursor;
 		let counted = self.slot.is_some();
 		let mut now = None;
@@ -832,52 +1024,24 @@ impl Consumer {
 		Poll::Ready(Ok(Some((datagram, wire))))
 	}
 
-	/// This consumer's subscriber priority.
-	pub fn priority(&self) -> i8 {
-		self.slot
-			.and_then(|slot| self.state.read().priorities.get(slot).copied().flatten())
-			.unwrap_or(DEFAULT_PRIORITY)
+	fn priority(&self) -> Option<i8> {
+		(self.slot).and_then(|slot| self.state.read().priorities.get(slot).copied().flatten())
 	}
 
-	/// Set this consumer's subscriber priority, higher first.
-	pub fn set_priority(&mut self, priority: i8) {
+	/// Set the priority, listing a subscription from the first one if `counted`.
+	fn set_priority(&mut self, priority: i8, counted: bool) {
 		if let Some(slot) = self.slot {
 			let mut state = self.state.lock();
 			state.priorities[slot] = Some(priority);
-			if self.reading.is_none() {
+			if counted && self.reading.is_none() {
 				state.start_activity(slot, &self.stats);
 				self.reading = Some(self.stats.read_datagrams());
 			}
 		}
 	}
-
-	/// Another consumer at the same position that adds no demand, until its priority is set.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn observe(&self) -> Self {
-		let slot = self.slot.map(|_| {
-			let mut state = self.state.lock();
-			state.held.get_mut().count_unread(self.cursor, true);
-			state.priorities.insert(None)
-		});
-		Self {
-			name: self.name.clone(),
-			state: self.state.clone(),
-			slot,
-			cursor: self.cursor,
-			stats: self.stats.clone(),
-			reading: None,
-			delegated: false,
-		}
-	}
-
-	/// Whether this reads the same track as `other`.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn is_clone(&self, other: &Self) -> bool {
-		self.state.is_clone(&other.state)
-	}
 }
 
-impl Clone for Consumer {
+impl Clone for Direct {
 	fn clone(&self) -> Self {
 		let slot = self.slot.map(|slot| {
 			let mut state = self.state.lock();
@@ -901,7 +1065,7 @@ impl Clone for Consumer {
 	}
 }
 
-impl Drop for Consumer {
+impl Drop for Direct {
 	fn drop(&mut self) {
 		if let Some(slot) = self.slot {
 			let mut state = self.state.lock();

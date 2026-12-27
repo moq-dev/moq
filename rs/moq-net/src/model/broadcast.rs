@@ -156,8 +156,8 @@ struct BroadcastData {
 	datagram_requests: VecDeque<datagram::Request>,
 	// Live [`DatagramRequests`] handles; a datagram track is requested only while one lives.
 	datagram_handlers: usize,
-	// Set on an origin's front: datagram lookups go to the source it serves from, if any.
-	datagram_source: Option<Option<Consumer>>,
+	// Set on an origin's front, whose datagram readers follow the source it serves from.
+	datagram_front: Option<datagram::Front>,
 	// A session's source, relaying a peer's broadcast; see [`Consumer::has_local_datagrams`].
 	relayed: bool,
 	// Whether that peer names which kind a track is (moq-lite 07), rather than serving a name's
@@ -291,7 +291,7 @@ impl BroadcastState {
 			self.displaced.push(kept);
 		}
 		#[cfg(debug_assertions)]
-		if !self.relayed && self.datagram_source.is_none() && !weak.key().meta {
+		if !self.relayed && self.datagram_front.is_none() && !weak.key().meta {
 			self.reuse.attach(&weak);
 		}
 		for cached in self.demands.values_mut() {
@@ -319,7 +319,7 @@ impl BroadcastState {
 		for request in self.datagram_requests.drain(..) {
 			request.reject(err.clone());
 		}
-		self.datagram_source = None;
+		self.datagram_front = None;
 		for track in self.tracks.values() {
 			track.reject(err.clone());
 		}
@@ -689,10 +689,9 @@ impl Producer {
 		Some(producer.listed(unlist))
 	}
 
-	/// Answer datagram lookups from `source`, the broadcast an origin's front serves from,
-	/// or refuse them with [`StreamError::Unroutable`] while it has none.
-	pub(super) fn serve_datagrams_from(&self, source: Option<Consumer>) {
-		self.state.lock().datagram_source = Some(source);
+	/// Answer datagram lookups through `front`, on the broadcast an origin's front serves.
+	pub(super) fn route_datagrams(&self, front: datagram::Front) {
+		self.state.lock().datagram_front = Some(front);
 	}
 
 	/// Simulate a subscriber committing a received track, including its relay metadata.
@@ -1432,13 +1431,6 @@ pub struct Consumer {
 }
 
 impl Consumer {
-	/// Attach an egress stats scope, inherited by the tracks subscribed through this
-	/// handle. Set by a tagged `origin::Consumer` at the broadcast handoff.
-	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
-		self.stats = scope;
-		self
-	}
-
 	/// Stamp the path this handle was handed out at, overriding [`Info::path`].
 	///
 	/// The origin applies it to every broadcast it resolves, because the name belongs to
@@ -1561,19 +1553,27 @@ impl Consumer {
 	}
 
 	fn datagrams_inner(&self, name: &str, counted: bool) -> Result<datagram::Consumer, Error> {
+		self.datagrams_join(name, self.stats.track(name), datagram::DEFAULT_PRIORITY, counted)
+	}
+
+	/// [`Self::datagrams`] at `priority`, counting under `stats`.
+	pub(super) fn datagrams_join(
+		&self,
+		name: &str,
+		stats: stats::Scope,
+		priority: i8,
+		counted: bool,
+	) -> Result<datagram::Consumer, Error> {
 		let mut state = self.state.lock();
 		if state.closing {
 			return Err(Error::Stream(crate::StreamError::Unroutable));
 		}
-		if let Some(source) = &state.datagram_source {
-			let source = source.clone().ok_or(Error::Stream(crate::StreamError::Unroutable))?;
+		if let Some(front) = state.datagram_front.clone() {
 			drop(state);
-			// Join under the serving scope. Even a short-lived source reader would
-			// leave a cumulative activity row there.
-			return source.with_stats(self.stats.clone()).datagrams_inner(name, counted);
+			return front.join(name, stats, priority, counted, self.alive.clone());
 		}
 		if let Some(live) = state.datagrams.get(name)
-			&& let Some(consumer) = live.try_consume(self.stats.track(name), counted)
+			&& let Some(consumer) = live.try_consume(stats.clone(), priority, counted)
 		{
 			return Ok(consumer);
 		}
@@ -1583,7 +1583,7 @@ impl Consumer {
 		let request = datagram::Request::new(name.into()).homed(Home(self.state.clone()));
 		let consumer = request
 			.weak()
-			.try_consume(self.stats.track(name), counted)
+			.try_consume(stats, priority, counted)
 			.expect("a fresh request is open");
 		state.datagrams.insert(name.into(), request.weak());
 		// Requests their readers left are withdrawn, so the queue holds only what someone
@@ -1598,16 +1598,38 @@ impl Consumer {
 	/// an existing stream subscription already carries this forwarding work.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn datagrams_live(&self, name: &str) -> Option<datagram::Consumer> {
+		self.datagrams_observe(name, self.stats.track(name), false)
+	}
+
+	/// [`Self::datagrams_live`], counting under `stats`. An existing observer follows even
+	/// a front that has no track yet, so it hears when that front changes sources.
+	pub(super) fn datagrams_observe(
+		&self,
+		name: &str,
+		stats: stats::Scope,
+		follow: bool,
+	) -> Option<datagram::Consumer> {
 		let state = self.state.lock();
 		if state.closing {
 			return None;
 		}
-		if let Some(source) = &state.datagram_source {
-			let source = source.clone()?;
+		if let Some(front) = state.datagram_front.clone() {
 			drop(state);
-			return source.with_stats(self.stats.clone()).datagrams_live(name);
+			return front.observe(name, stats, self.alive.clone(), follow);
 		}
-		state.datagrams.get(name)?.observe(self.stats.track(name))
+		state.datagrams.get(name)?.observe(stats)
+	}
+
+	/// Ready once [`Self::datagrams_observe`] would find a track `name`. Never on an origin's
+	/// front, whose own readers wait for its sources.
+	pub(super) fn poll_datagrams(&self, name: &str, waiter: &kio::Waiter) -> Poll<()> {
+		let _state = ready!(self.state.poll(waiter, |state| {
+			match !state.closing && state.datagram_front.is_none() && state.datagrams.get(name).is_some() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		}));
+		Poll::Ready(())
 	}
 
 	/// Whether datagram lookups reach a local producer or handler, rather than a session that
@@ -1619,13 +1641,11 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn has_local_datagrams(&self) -> bool {
 		let state = self.state.lock();
-		match &state.datagram_source {
-			Some(Some(source)) => {
-				let source = source.clone();
+		match state.datagram_front.clone() {
+			Some(front) => {
 				drop(state);
-				source.has_local_datagrams()
+				front.source().is_some_and(|source| source.has_local_datagrams())
 			}
-			Some(None) => false,
 			None => !state.relayed,
 		}
 	}
@@ -1637,13 +1657,11 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn distinguishes_kinds(&self) -> bool {
 		let state = self.state.lock();
-		match &state.datagram_source {
-			Some(Some(source)) => {
-				let source = source.clone();
+		match state.datagram_front.clone() {
+			Some(front) => {
 				drop(state);
-				source.distinguishes_kinds()
+				front.source().is_some_and(|source| source.distinguishes_kinds())
 			}
-			Some(None) => false,
 			None => !state.relayed || state.kinds,
 		}
 	}
@@ -1658,11 +1676,11 @@ impl Consumer {
 		{
 			return true;
 		}
-		let Some(Some(source)) = state.datagram_source.clone() else {
+		let Some(front) = state.datagram_front.clone() else {
 			return false;
 		};
 		drop(state);
-		source.publishes_track(name)
+		front.source().is_some_and(|source| source.publishes_track(name))
 	}
 
 	/// Join the demand of the track serving `name`, requesting it from a [`Requests`]

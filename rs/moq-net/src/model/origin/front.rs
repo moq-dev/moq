@@ -428,7 +428,12 @@ impl Drop for FrontServeRun {
 		};
 		match &mut self.state {
 			FrontRunState::Start(_) => {}
-			FrontRunState::Serve(serve) => serve.tracks.values_mut().for_each(|io| close(&mut io.logical)),
+			FrontRunState::Serve(serve) => {
+				serve.tracks.values_mut().for_each(|io| close(&mut io.logical));
+				// Closing first tells a front serving from this one that the track goes with it.
+				serve.broadcast.close();
+				serve.datagrams.abort(Error::Closed);
+			}
 			FrontRunState::InFlight(in_flight) => in_flight.iter_mut().for_each(|io| close(&mut io.logical)),
 		}
 	}
@@ -720,6 +725,8 @@ pub(super) struct FrontServe {
 	path: Path,
 	broadcast: broadcast::Producer,
 	shared: kio::Shared<SendCell<OriginState>>,
+	/// The front's datagram readers, moved to each source it serves from.
+	datagrams: crate::datagram::Front,
 }
 
 /// The copy of `key` a front's source serves: its metadata copy where it keeps one apart,
@@ -749,7 +756,8 @@ impl FrontServe {
 			.expect("only the front answers its broadcast's listings");
 		let deadline = crate::clock::Deadline::new(&timers);
 		let standby = shared.read().standby;
-		broadcast.serve_datagrams_from(None);
+		let datagrams = crate::datagram::Front::default();
+		broadcast.route_datagrams(datagrams.clone());
 		let mut serve = Self {
 			park: kio::Park::default(),
 			discovered: None,
@@ -780,6 +788,7 @@ impl FrontServe {
 			path,
 			broadcast,
 			shared,
+			datagrams,
 		};
 		let event = serve.select();
 		serve.events.push_back(event);
@@ -996,6 +1005,18 @@ impl FrontServe {
 		self.sources.insert(id, source);
 		self.identities.insert(id, identity);
 		id
+	}
+
+	/// What the serving source is to the front's datagram readers, if one serves.
+	fn datagram_source(&self) -> Option<crate::datagram::Source> {
+		let broadcast = self.sources.get(&self.front.serving()?)?.clone();
+		let candidate = self.front.serving_candidate()?;
+		Some(crate::datagram::Source {
+			broadcast,
+			local: candidate.local,
+			carried: candidate.carried,
+			claim: candidate.claim,
+		})
 	}
 
 	/// Whether an answer the alternate `route` gave for `asked` would serve another identity
@@ -1287,10 +1308,11 @@ impl kio::Task for FrontServe {
 					|| actions.iter().any(|action| matches!(action, Action::Detach { .. }));
 				moved.extend(actions.iter().filter_map(Action::moves).cloned());
 				if serving != previous {
-					// Route datagrams before Resolve exposes the broadcast. On later switches,
-					// admit nobody between sources, even while the old claim still wins.
-					self.broadcast
-						.serve_datagrams_from(serving.and_then(|id| self.sources.get(&id)).cloned());
+					// Before Resolve exposes the broadcast. Losing the source parks its readers
+					// below, once no event left may end the front instead.
+					if let Some(source) = self.datagram_source() {
+						self.datagrams.serve(Some(source), self.front.claim_lost());
+					}
 					if self.resolved.is_some()
 						&& let Ok(mut pending) = self.request.write()
 						&& let PendingFront::Serving(last) | PendingFront::Detached(last) = &*pending
@@ -1300,6 +1322,10 @@ impl kio::Task for FrontServe {
 							None => PendingFront::Detached(last.clone()),
 						};
 					}
+				}
+				if selected {
+					let stands = serving.is_some() && serving == previous && self.front.asking().is_none();
+					self.datagrams.selected(self.front.claim_lost(), stands);
 				}
 				// The table moved while the serving route still wins: news for every group
 				// waiting on a route that lost it.
@@ -1604,6 +1630,7 @@ impl kio::Task for FrontServe {
 							// subscriptions already in flight): their readers follow the copy
 							// they read to its end, since no front is left to replace it.
 							self.broadcast.close();
+							self.datagrams.conclude(err.clone());
 							let mut in_flight = Vec::new();
 							for (name, mut io) in self.tracks.drain() {
 								let wanted = io.weak.is_wanted();
@@ -1686,6 +1713,9 @@ impl kio::Task for FrontServe {
 				{
 					io.staged = None;
 				}
+			}
+			if self.front.serving().is_none() {
+				self.datagrams.serve(None, false);
 			}
 
 			let mut park = std::mem::take(&mut self.park);

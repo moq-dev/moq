@@ -33,6 +33,43 @@ async fn datagram_payload_stays_shared_until_received() {
 	}
 }
 
+/// Datagrams riding beside a stream track stop once the route moves to a source keeping the kinds
+/// apart, where they are another track under the same keys.
+#[kio::test]
+async fn datagrams_beside_a_stream_track_stop_where_the_kinds_are_apart() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let (a, b) = crate::transport::memory::pair(Default::default());
+		let broadcast = crate::broadcast::Info::new().produce();
+		let track = broadcast.create_track("video", crate::track::Info::default()).unwrap();
+		let mut datagrams = broadcast
+			.create_datagrams("video", crate::datagram::Info::default())
+			.unwrap();
+		let mut serve = TrackServe::new(
+			Transport::new(a),
+			track.subscribe(serving_subscription(0)),
+			RequestId(0),
+			version,
+			ServeRange::default(),
+		)
+		.with_datagrams(datagrams.consume(), false);
+		let waiter = kio::Waiter::noop();
+		for (key, apart) in [false, true, false].into_iter().enumerate() {
+			let dg = crate::datagram::Datagram::new(crate::Timestamp::unscaled(key as u64), "x");
+			if apart {
+				datagrams.write(dg).unwrap();
+			} else {
+				datagrams.write_wire(dg, key as u64).unwrap();
+			}
+			// Retraction leaves this subscription in flight on its last source.
+			if key == 2 {
+				broadcast.close();
+			}
+			serve.poll_datagrams(&waiter);
+			assert_eq!(b.poll_recv_datagram(&waiter).is_ready(), !apart, "{version} key {key}");
+		}
+	}
+}
+
 fn occurrences(log: &Log, needle: &[u8]) -> usize {
 	let writes = log.writes.lock().unwrap();
 	writes.windows(needle.len()).filter(|window| *window == needle).count()

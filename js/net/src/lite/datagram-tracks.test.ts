@@ -3,10 +3,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as clock from "@moq/clock";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
+import type { Consumer as BroadcastConsumer } from "../broadcast.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { SessionCode } from "../error.ts";
+import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, type MockTransport, settlesWithin } from "../mock.ts";
 import { Producer as Origin } from "../origin.ts";
@@ -750,5 +752,63 @@ test("lite-07: an unanswered track's datagrams don't delay another track's last"
 		client.abort();
 		server.abort();
 		source.close();
+	}
+});
+
+// Mirrors `a_relay_moves_a_datagram_reader_to_the_next_route` in
+// rs/moq-net/tests/integration/datagram.rs, reading where the routes meet: JS never relays them.
+test("lite-07: a datagram reader moves to the next session serving its identity", async () => {
+	using _clock = manual();
+	const identity = { id: Identity.parse("01900000-0000-7000-8000-000000000001"), epoch: 0n };
+	const table = new Origin();
+	const request = table.consume().request(path);
+	const replicas = await Promise.all(
+		[1n, 1000n, 2000n].map(async (cost) => {
+			const source = new Origin();
+			const publication = source.route(path, { identity });
+			const track = defined(publication.broadcast.createDatagrams("audio", { priority: 2 }));
+			const pair = createMockTransportPair(ALPN_07);
+			const peers = await Promise.all([
+				connect({ url, transport: pair.client, consume: table, cost }),
+				accept({ url, transport: pair.server, publish: source.consume() }),
+			]);
+			const abort = () => {
+				for (const peer of peers) peer.abort();
+			};
+			return { source, track, abort };
+		}),
+	);
+	let reader: ReturnType<BroadcastConsumer["datagrams"]> | undefined;
+	try {
+		while (request.active.peek() === undefined) await request.active.changed();
+		reader = defined(request.active.peek()).datagrams("audio");
+		reader.setPriority(17);
+		for (const [index, { track, abort }] of replicas.entries()) {
+			while (track.priority.peek() !== 17) await track.priority.changed();
+			expect((await reader.info()).priority).toBe(2);
+			// Only the serving session is asked.
+			for (const { track: other } of replicas) if (other !== track) expect(other.priority.peek()).toBeUndefined();
+			track.write({ timestamp: Timestamp.unscaled(index), payload: Uint8Array.of(index) });
+			expect((await reader.recv())?.payload).toEqual(Uint8Array.of(index));
+			const parked = reader.recv();
+			abort();
+			while (track.priority.peek() !== undefined) await track.priority.changed();
+			if (index === replicas.length - 1) await expect(parked).rejects.toThrow("session closed");
+			else {
+				// The read left open continues on the next session.
+				const next = replicas[index + 1].track;
+				while (next.priority.peek() !== 17) await next.priority.changed();
+				next.write({ timestamp: Timestamp.unscaled(99), payload: Uint8Array.of(99) });
+				expect((await parked)?.payload).toEqual(Uint8Array.of(99));
+			}
+		}
+	} finally {
+		reader?.close();
+		request.close();
+		for (const { source, abort } of replicas) {
+			abort();
+			source.close();
+		}
+		table.close();
 	}
 });

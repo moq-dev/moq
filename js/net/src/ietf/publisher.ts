@@ -1056,6 +1056,7 @@ export class Publisher {
 				? this.#sendDatagrams(datagrams, {
 						alias: msg.requestId,
 						priority: datagramPriority,
+						beside: datagramTrack === undefined,
 					}).then(
 						() => {
 							datagramTrack?.finish();
@@ -1458,7 +1459,7 @@ export class Publisher {
 	 */
 	async #sendDatagrams(
 		datagrams: datagram.Consumer,
-		options: { alias: bigint; priority: Signal<number> },
+		options: { alias: bigint; priority: Signal<number>; beside: boolean },
 	): Promise<void> {
 		let info: datagram.Info;
 		try {
@@ -1480,6 +1481,9 @@ export class Publisher {
 			for (;;) {
 				const next = await hooks.recvDatagramWire(datagrams);
 				if (!next) return;
+				// Only lite-05/06 and IETF carry both kinds on one subscription. Both supply
+				// a wire key, even if the route has since moved or been retracted.
+				if (options.beside && next.wire === undefined) continue;
 				const { datagram, wire } = next;
 				let body: Uint8Array;
 				try {
@@ -1505,7 +1509,7 @@ export class Publisher {
 				// A paused subscription must release its consumer even when transport writes stall.
 				await race([sender.writer.ready, left]);
 				if (left.peek() !== undefined) return;
-				if (hooks.datagramExpired(datagrams, next)) continue;
+				if (hooks.datagramExpired(next)) continue;
 				await race([sender.writer.write(body), left]);
 				if (left.peek() !== undefined) return;
 			}
