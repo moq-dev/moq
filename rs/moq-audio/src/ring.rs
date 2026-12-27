@@ -1031,6 +1031,12 @@ impl Consumer {
 		self.padding(self.joined)
 	}
 
+	/// Forget a wait for the clock that a jump crossed, so the next read decides
+	/// afresh whether the queue is early enough to need one.
+	pub(crate) fn end_padding(&mut self) {
+		self.padding = false;
+	}
+
 	/// Frames of silence ahead of the queue once the reader is ahead of the clock by
 	/// more than its bound, or one window when that is larger, as a target rise
 	/// leaves it, until the clock reaches it.
@@ -1344,17 +1350,26 @@ impl Consumer {
 	/// Advance a live bus channel's fade as if the skipped audio had played.
 	/// Snapshot once: a concurrent writer cannot extend the work. Past the
 	/// fade's tail even its last two samples are silent.
-	pub(crate) fn skip_live(&mut self, frames: usize) -> bool {
+	pub(crate) fn skip_live(&mut self, frames: usize) {
 		self.start();
-		let queued = self.available();
-		let mut take = frames.min(queued);
+		let mut take = frames.min(self.available());
 		let gap = frames - take;
-		if gap > fade::length(self.rate) {
+		let fade = fade::length(self.rate);
+		if gap > fade {
 			self.discard(take);
 			if let Some(fade) = &mut self.fade {
 				fade.reset();
 			}
 		} else {
+			// Only the end of what is skipped shapes the fade, so drop the rest
+			// unrendered. The first fade length settles any fade the drop cut into,
+			// plus the two samples an edge is taken from, and the second plays out
+			// any fade begun before those were exact.
+			let tail = 2 * (fade + 1);
+			if take > tail {
+				self.discard(take - tail);
+				take = tail;
+			}
 			// One chunk of scratch holds whole frames of any named bus layout.
 			let mut scratch = [0.; CHUNK];
 			let chunk = scratch.len() / self.channels;
@@ -1373,7 +1388,6 @@ impl Consumer {
 				left -= count;
 			}
 		}
-		frames >= queued
 	}
 
 	/// Drop up to `frames` queued frames unread, returning how many of them were

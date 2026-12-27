@@ -903,11 +903,12 @@ impl Driver {
 					let now = timestamp.callback.saturating_duration_since(epoch);
 					let frames = data.len() / channels;
 					let delay = delay_filter.observe(timestamp.playback.checked_duration_since(timestamp.callback));
-					let ahead = mixer.latency(delay, frames);
+					let ahead = delay.unwrap_or_default();
 					let played_at = now
 						.saturating_add(ahead)
 						.saturating_add(Duration::from_secs_f64(frames as f64 / sample_rate));
 					mixer.complete(now);
+					mixer.latency(delay, frames);
 					mixer.fill(data, played_at, crate::ring::host() + ahead);
 					health.played.fetch_add(1, Ordering::Relaxed);
 				},

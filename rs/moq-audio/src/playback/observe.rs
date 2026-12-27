@@ -61,8 +61,8 @@ pub struct Observation {
 	/// Device time rendered since the engine opened: frames pulled over the
 	/// device rate. The clock every other timestamp here is on.
 	pub clock: Duration,
-	/// Delay from reading the sinks to hearing the first frame, including
-	/// limiter lookahead. `None` when the host delay is unknown.
+	/// How far the last buffer was handed over ahead of the speaker, as the
+	/// host reports it. `None` until a host reports one.
 	pub latency: Option<Duration>,
 	/// Quanta rendered since the first audible one.
 	pub quanta: u64,
@@ -174,7 +174,7 @@ impl Shared {
 		let _ = self.driver.set(driver);
 	}
 
-	/// The limiter lookahead and host delay plus one device period,
+	/// The device's output latency: the host's delay plus one device period,
 	/// the most of a buffer that sounds after its read. `None` before a host
 	/// has reported a delay.
 	pub(super) fn output(&self) -> Option<Duration> {
@@ -358,14 +358,15 @@ impl Ledger {
 		}
 	}
 
-	/// The delay through the mixer and device, and the buffer length in frames.
+	/// The host's latency for the buffer being filled, if it reports one, and
+	/// that buffer's length in frames.
 	pub(super) fn latency(&self, latency: Option<Duration>, frames: usize) {
 		let nanos = |latency: Duration| latency.as_nanos().min(UNKNOWN as u128 - 1) as u64;
 		self.shared
 			.latency
 			.store(latency.map_or(UNKNOWN, nanos), Ordering::Relaxed);
 		let period = Duration::from_secs_f64(frames as f64 / self.rate);
-		let output = latency.map_or(UNKNOWN, |latency| nanos(latency.saturating_add(period)));
+		let output = latency.map_or(UNKNOWN, |latency| nanos(latency + period));
 		self.shared.output.store(output, Ordering::Relaxed);
 	}
 

@@ -17,7 +17,6 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::Duration;
 
 use super::observe::{self, Ledger};
-use crate::dynamics::LimiterStage;
 #[cfg(all(feature = "capture", feature = "playback"))]
 use crate::resample::Remix;
 use crate::ring::{self, Read};
@@ -184,17 +183,15 @@ pub(super) struct Mixer {
 	step: f32,
 	/// Accumulator for one chunk, in the device's layout.
 	bus: Vec<f32>,
-	/// Peak limiter on the summed playback bus.
-	limiter: LimiterStage,
 	/// Sum of the remaining fades of removed sinks, independent of registration slots.
 	tail: Vec<f32>,
 	/// Scratch for the sink being read, in the device's layout.
 	scratch: Vec<f32>,
 	/// Counts what the mix played, for an [`Observer`](super::Observer).
 	ledger: Ledger,
-	/// Frames from a sink read to the speaker, including the limiter.
+	/// Frames the device delays a read by before it sounds, as last reported.
 	heard: usize,
-	/// Where echo cancellation reads what was played. Fed the limited mix, since
+	/// Where echo cancellation reads what was played. Fed the clipped mix, since
 	/// that is the signal the speaker gets and therefore the one the microphone
 	/// hears back.
 	#[cfg(all(feature = "capture", feature = "playback"))]
@@ -234,7 +231,6 @@ impl Mixer {
 			rate,
 			step: 1.0 / (rate as f32 * RAMP),
 			bus: vec![0.0; CHUNK * channels],
-			limiter: LimiterStage::playback(rate, channels),
 			scratch: vec![0.0; CHUNK * channels],
 			tail: vec![0.; ring::fade::length(rate) * channels],
 			ledger: Ledger::new(observe, rate),
@@ -272,19 +268,16 @@ impl Mixer {
 		}
 	}
 
-	/// Report the delay from reading a sink to hearing its first frame. Even
-	/// when the host delay is unknown, schedule reads with the limiter's delay.
-	pub(super) fn latency(&mut self, host: Option<Duration>, frames: usize) -> Duration {
-		let delay = Duration::from_secs_f64(self.limiter.latency() as f64 / self.rate as f64);
-		let ahead = host.unwrap_or_default().saturating_add(delay);
-		self.ledger.latency(host.map(|_| ahead), frames);
-		self.heard = (ahead.as_secs_f64() * self.rate as f64).round() as usize;
-		ahead
+	/// Report the host's latency for the buffer of `frames` about to be filled:
+	/// how long after its read its first frame sounds.
+	pub(super) fn latency(&mut self, latency: Option<Duration>, frames: usize) {
+		self.ledger.latency(latency, frames);
+		self.heard = latency.map_or(0, |latency| (latency.as_secs_f64() * self.rate as f64).round() as usize);
 	}
 
 	/// Fill one device buffer, interleaved at the device's channel count and in
-	/// its sample format. The first frame read from the sinks sounds at `start`
-	/// on the host clock and the last by `played_at` on the callback clock.
+	/// its sample format, whose first frame the device reads at `start` on the
+	/// host clock.
 	///
 	/// The whole buffer in one call, converting as each chunk goes out, so a
 	/// buffer of any size is read against one clock reading rather than one per
@@ -357,7 +350,6 @@ impl Mixer {
 			rate,
 			step,
 			bus,
-			limiter,
 			scratch,
 			ledger,
 			heard,
@@ -472,9 +464,10 @@ impl Mixer {
 				entry.gain.record(peak);
 			}
 
-			// Summing sinks can exceed full scale. Look ahead and reduce the mix
-			// before it reaches either the speaker or the echo reference.
-			limiter.process(&mut bus[..samples]);
+			// Summing sinks can exceed full scale; clip rather than wrap.
+			for sample in &mut bus[..samples] {
+				*sample = sample.clamp(-1.0, 1.0);
+			}
 			if !playing && tail > 0 {
 				(playing, supplied) = (true, tail);
 			}
@@ -759,60 +752,25 @@ mod tests {
 	}
 
 	#[test]
-	fn sums_sinks_through_the_limiter() {
+	fn sums_sinks_and_clips() {
 		let mut harness = Harness::new(Layout::Stereo);
-		let (_, mut a) = harness.add(Arc::new(Gain::new()));
-		let (_, mut b) = harness.add(Arc::new(Gain::new()));
-		let mut out = vec![0.0; CHUNK * STEREO];
-		harness.fill(&mut out);
+		let mut out = vec![0.0f32; 2048];
 
-		let peak = [0.5, 0.5].repeat(FRAMES);
-		assert_eq!(a.push(&peak), Push::Ok);
-		assert_eq!(b.push(&peak), Push::Ok);
+		// Three sinks at 0.5 sum to 1.5, which must clip to 1.0.
+		let mut prods: Vec<_> = (0..3).map(|_| harness.add(Arc::new(Gain::new())).1).collect();
 		harness.fill(&mut out);
-		harness.fill(&mut out);
-		let ceiling = 10f32.powf(-1.0 / 20.0);
+		for prod in &mut prods {
+			push(prod, 0.5, FRAMES);
+		}
+
+		harness.settle(&mut out);
+
 		let tail = &out[out.len() - 64..];
-		assert!(tail.iter().all(|sample| (*sample - ceiling).abs() < 1e-5));
-		assert!(out.iter().all(|sample| sample.abs() <= ceiling));
-	}
-
-	#[test]
-	fn latency_includes_the_actual_lookahead() {
-		let mut harness = Harness::new(Layout::Stereo);
-		let mut observer = observe::Observer::new(harness.observe.clone()).unwrap();
-		let delay = Duration::from_secs_f64(239.0 / RATE as f64);
-		let host = Duration::from_millis(10);
-		let period = Duration::from_millis(5);
-		assert_eq!(harness.mixer.latency(Some(host), 240), host + delay);
-		assert_eq!(harness.mixer.heard, 480 + 239);
-		assert_eq!(observer.read().unwrap().latency, Some(host + delay));
-		assert_eq!(harness.observe.output(), Some(host + delay + period));
-
-		assert_eq!(harness.mixer.latency(None, 240), delay);
-		assert_eq!(harness.mixer.heard, 239);
-		assert_eq!(observer.read().unwrap().latency, None);
-		assert_eq!(harness.observe.output(), None);
-	}
-
-	#[test]
-	fn limiting_never_allocates_even_on_the_first_callback() {
-		let mut harness = Harness::new(Layout::Stereo);
-		let (_, mut a) = harness.add(Arc::new(Gain::new()));
-		let (_, mut b) = harness.add(Arc::new(Gain::new()));
-		let mut out = vec![0.0; 2 * CHUNK * STEREO];
-		let (_, stats) = crate::allocation::measure(|| harness.fill(&mut out));
-		assert_eq!(stats.operations, 0);
-
-		// Falling peaks above full scale fill the entire sliding minimum queue.
-		let pcm: Vec<_> = (0..FRAMES)
-			.flat_map(|i| [1.0 - 0.5 * i as f32 / FRAMES as f32; STEREO])
-			.collect();
-		assert_eq!(a.push(&pcm), Push::Ok);
-		assert_eq!(b.push(&pcm), Push::Ok);
-		let (_, stats) = crate::allocation::measure(|| harness.fill(&mut out));
-		assert_eq!(stats.operations, 0);
-		assert!(out.iter().any(|s| *s > 0.8));
+		assert!(
+			tail.iter().all(|s| (*s - 1.0).abs() < 1e-5),
+			"expected clipped 1.0, got {:?}",
+			&tail[..4]
+		);
 	}
 
 	#[test]
@@ -826,22 +784,18 @@ mod tests {
 		push(&mut prod, 1.0, FRAMES);
 
 		harness.settle(&mut out);
-		assert!(
-			(out[out.len() - 1] - 0.8912509).abs() < 1e-5,
-			"gain never reached unity"
-		);
+		assert!((out[out.len() - 1] - 1.0).abs() < 1e-5, "gain never reached unity");
 
 		// A step to silence must not land on one sample.
 		gain.set_volume(0.0);
 		harness.fill(&mut out);
-		assert!(out[0] > 0.8, "gain jumped: {}", out[0]);
+		assert!(out[0] > 0.9, "gain jumped: {}", out[0]);
 		assert!(out[out.len() - 1].abs() < 1e-5, "gain never reached zero");
 
 		// The whole ramp is monotonic, not just its endpoints.
 		let ramp = (RATE as f32 * RAMP) as usize;
 		assert!(ramp < out.len() / 2, "test buffer is shorter than the ramp");
-		let start = harness.mixer.limiter.latency() * STEREO;
-		for frame in out[start..start + ramp * STEREO]
+		for frame in out[..ramp * STEREO]
 			.as_chunks::<STEREO>()
 			.0
 			.iter()
@@ -913,15 +867,13 @@ mod tests {
 		push(&mut prod, 1.0, FRAMES);
 
 		harness.settle(&mut out);
-		assert!(out[out.len() - 1] > 0.8);
+		assert!(out[out.len() - 1] > 0.9);
 
 		harness.commands.send(Command::Remove { id }).unwrap();
 		harness.fill(&mut out);
-		assert!(out[0] > 0.8);
+		assert!(out[0] > 0.99);
 		assert!(out.windows(2).all(|pair| pair[0] >= pair[1]));
-		let end = harness.mixer.limiter.latency() + ring::fade::length(RATE) - 1;
-		assert!(out[(end - 1) * STEREO] > 0.0);
-		assert!(out[end * STEREO..].iter().all(|s| *s == 0.0));
+		assert!(out[ring::fade::length(RATE) * STEREO..].iter().all(|s| *s == 0.0));
 		assert!(harness.mixer.entries.is_empty());
 	}
 
@@ -950,28 +902,36 @@ mod tests {
 	}
 
 	/// Echo cancellation reads what the speaker was given, so the tap has to see
-	/// the summed and limited mix rather than any one sink.
+	/// the summed and clipped mix rather than any one sink.
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	#[test]
-	fn the_echo_reference_gets_the_limited_mix() {
+	fn the_echo_reference_gets_the_mix() {
 		let mut harness = Harness::new(Layout::Stereo);
 		let mut out = vec![0.0f32; 2048];
+
 		let (reference, mut tap) = reference_channel();
 		harness.commands.send(Command::Reference(Some(reference))).unwrap();
+
 		let mut prods: Vec<_> = (0..3).map(|_| harness.add(Arc::new(Gain::new())).1).collect();
 		harness.fill(&mut out);
+
+		// The tap discards until the canceller has read once, the same way a sink
+		// does, so that nothing queues up while nobody is listening. That first
+		// read also primes the channel with its configured latency in silence,
+		// which is why the buffer below is read past it rather than at it.
 		let mut heard = vec![0.0f32; 2048 * REFERENCE_CHANNELS];
 		tap.read(&mut heard);
+
 		for prod in &mut prods {
 			push(prod, 0.5, FRAMES);
 		}
+
 		harness.settle(&mut out);
 		tap.read(&mut heard);
-		let ceiling = 10f32.powf(-1.0 / 20.0);
 		let tail = &heard[heard.len() - 64..];
 		assert!(
-			tail.iter().all(|sample| (*sample - ceiling).abs() < 1e-5),
-			"the tap saw {:?}, not the limited mix",
+			tail.iter().all(|s| (*s - 1.0).abs() < 1e-5),
+			"the tap saw {:?}, not the clipped mix",
 			&tail[..4]
 		);
 	}

@@ -155,6 +155,55 @@ fn skipping_preserves_a_glide_onto_later_positions() {
 }
 
 #[test]
+fn a_jump_across_a_wait_leaves_later_writes_to_glide() {
+	const STRETCH: Duration = Duration::from_millis(20);
+	fn run(skip: bool) -> Vec<f32> {
+		let (bus, mut driver) = Bus::new(Config::default()).unwrap();
+		let strip = Strip::default();
+		let mut channel = bus
+			.positioned(input(48_000, Layout::Stereo), strip.clone(), STRETCH)
+			.unwrap();
+		let tap = bus.tap(&strip);
+		channel.write(0, &constant(0.5, 1_920, 2)).unwrap();
+		driver.advance(BLOCK);
+		// Past the stretch bound, so the ring waits out all 1,500 frames.
+		channel.write(3_420, &constant(0.5, 3_840, 2)).unwrap();
+		if skip {
+			driver.skip(2_000);
+		} else {
+			mixed(&mut driver, &mut tap.reader(), &[100], 2_000);
+		}
+		// Only 200 more frames early, which the stretch glides onto.
+		channel.write(7_460, &constant(0.5, 1_920, 2)).unwrap();
+		mixed(&mut driver, &mut tap.reader(), &[BLOCK], 1_920)
+	}
+
+	let skipped = run(true);
+	assert!(skipped.iter().all(|&sample| sample != 0.), "waited again");
+	assert_eq!(skipped, run(false));
+}
+
+#[test]
+fn a_jump_that_empties_a_waiting_queue_ends_the_wait() {
+	let (bus, mut driver) = Bus::new(Config::default()).unwrap();
+	let strip = Strip::default();
+	let mut channel = bus
+		.positioned(input(48_000, Layout::Stereo), strip.clone(), Duration::from_millis(20))
+		.unwrap();
+	let tap = bus.tap(&strip);
+	channel.write(0, &constant(0.5, 960, 2)).unwrap();
+	driver.advance(BLOCK);
+	channel.write(2_460, &constant(0.5, 480, 2)).unwrap();
+	driver.advance(10);
+	driver.skip(2_940 - driver.position());
+	assert_eq!(stretched(&bus, &channel, |ring| ring.available()), 0);
+	channel.write(2_940, &constant(0.5, 960, 2)).unwrap();
+	channel.write(4_100, &constant(0.5, 960, 2)).unwrap();
+	let samples = mixed(&mut driver, &mut tap.reader(), &[BLOCK], BLOCK);
+	assert!(samples.iter().all(|&sample| sample != 0.), "waited again");
+}
+
+#[test]
 fn a_jump_past_the_last_write_cuts_a_stretch_in_progress() {
 	let (bus, mut driver) = Bus::new(Config::default()).unwrap();
 	let strip = Strip::default();
