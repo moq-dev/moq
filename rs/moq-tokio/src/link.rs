@@ -597,6 +597,11 @@ impl Request {
 		self.under.quic_limits()
 	}
 
+	/// See [`server::Request::remote_addr_handle`](crate::server::Request::remote_addr_handle).
+	pub fn remote_addr_handle(&self) -> Option<crate::server::RemoteAddr> {
+		self.under.remote_addr_handle()
+	}
+
 	/// See [`server::Request::qmux_pacer`](crate::server::Request::qmux_pacer).
 	pub fn qmux_pacer(&self) -> Option<crate::server::QmuxPacer> {
 		self.under.qmux_pacer()

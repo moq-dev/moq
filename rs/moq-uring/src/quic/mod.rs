@@ -41,6 +41,7 @@ pub use endpoint::Endpoint;
 pub use kuic::{Limits, LimitsError, Rate};
 /// Stream identity, and the varint every QUIC code is.
 pub use kuic::{VarInt, stream};
+pub use kuic_sock::remote::RemoteAddr;
 
 /// Why a connection could not be set up or has ended.
 ///

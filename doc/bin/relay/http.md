@@ -64,6 +64,8 @@ Lists live sessions on this node. Filter with query parameters matching auth req
 curl 'http://127.0.0.1:9101/sessions?prefix=demo'
 ```
 
+For QUIC and WebTransport, `remote` shows the peer’s current IP and port after migration. The `remote` IP/CIDR filter on both `GET /sessions` and `POST /sessions/revalidate` follows that address. Admission and per-IP session limits keep using the address seen at accept time.
+
 Each established session carries its transport's counters under `stats`, which `/metrics` never breaks out per session (other fields trimmed here):
 
 ```json

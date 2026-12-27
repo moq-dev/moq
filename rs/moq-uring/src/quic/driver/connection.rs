@@ -38,6 +38,8 @@ const TRAINS_PER_TURN: usize = 4;
 /// and the close.
 pub(crate) struct Inner {
 	pub(crate) conn: RefCell<kuic::connection::Connection>,
+	/// Updated by the worker after each connection turn, so shared-runtime readers never touch Rc.
+	remote: RefCell<kuic_sock::remote::Tracker>,
 	/// Updated by packet ingress and egress, so readers never wake the worker to sample.
 	pub(crate) wire: moq_net::transport::Wire,
 	/// The session's probe target, read before every egress and offered to moq-net while the
@@ -132,6 +134,10 @@ impl State {
 }
 
 impl Inner {
+	fn update_remote(&self) {
+		self.remote.borrow_mut().update(|| self.conn.borrow().remote_address());
+	}
+
 	/// The terminal error, if the connection has one: the driver's own failure,
 	/// which wins, or why kuic lost it.
 	///
@@ -177,6 +183,7 @@ impl Inner {
 	/// Wake the driver after the endpoint fed the connection, so it answers and
 	/// re-arms its timers.
 	pub(crate) fn kick(&self) {
+		self.update_remote();
 		self.state.borrow_mut().driver.wake();
 	}
 
@@ -354,6 +361,11 @@ impl Connection {
 		self.shared.conn.borrow().remote_address()
 	}
 
+	/// A read-only address handle that can be shared with the runtime supervising this worker.
+	pub fn remote_addr_handle(&self) -> crate::quic::RemoteAddr {
+		self.shared.remote.borrow_mut().observe(self.remote_address())
+	}
+
 	/// Our address as reported by the peer on the handshake path, if any.
 	pub fn observed_address(&self) -> Option<SocketAddr> {
 		self.shared.conn.borrow().observed_address()
@@ -466,6 +478,7 @@ pub(crate) fn launch(
 	record(&wire, &conn.stats());
 	let shared = Rc::new(Inner {
 		wire,
+		remote: Default::default(),
 		probe: moq_net::transport::Probe::new(),
 		conn: RefCell::new(conn),
 		state: RefCell::new(State::new()),
@@ -851,6 +864,7 @@ impl Driver {
 				return Poll::Pending;
 			}
 			self.shared.conn.borrow_mut().handle_timeout(self.shared.owner.now());
+			self.shared.update_remote();
 			// A timeout accrues a wait or a held receive window, and declares losses, and an
 			// idle one ends the connection with no transmit left to publish them.
 			record(&self.shared.wire, &self.shared.conn.borrow().stats());

@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use moq_auth::{Peer, Request, Role, Transport};
 use moq_net::Prefix;
+use moq_tokio::server::RemoteAddr;
 use serde::{Deserialize, Serialize};
 use serde_with::{DurationSecondsWithFrac, serde_as};
 
@@ -41,9 +42,16 @@ struct Sessions {
 
 struct Entry {
 	request: Request,
+	remote: Option<RemoteAddr>,
 	started: Wall,
 	handle: Handle,
 	phase: Phase,
+}
+
+impl Entry {
+	fn remote(&self) -> Option<SocketAddr> {
+		self.remote.as_ref().map(RemoteAddr::get).or(self.request.remote)
+	}
 }
 
 enum Phase {
@@ -161,21 +169,22 @@ impl Registry {
 
 	/// Track an admitted session until the returned guard is dropped.
 	pub fn register(&self, request: Request) -> Registration {
-		self.insert(request, Phase::Admitted)
+		self.insert(request, None, Phase::Admitted)
 	}
 
 	/// Track a session the decider is about to be asked about, until the returned guard is
 	/// dropped. A push from here on reaches the session once it is
 	/// [`admitted`](Registration::admitted).
-	pub(crate) fn admitting(&self, request: Request) -> Registration {
-		self.insert(request, Phase::Admitting)
+	pub(crate) fn admitting(&self, request: Request, remote: Option<RemoteAddr>) -> Registration {
+		self.insert(request, remote, Phase::Admitting)
 	}
 
-	fn insert(&self, request: Request, phase: Phase) -> Registration {
+	fn insert(&self, request: Request, remote: Option<RemoteAddr>, phase: Phase) -> Registration {
 		let handle = Handle::default();
 		// Allocated before the node-wide lock is taken.
 		let entry = Box::new(Entry {
 			request,
+			remote,
 			started: kio::clock::wall(),
 			phase,
 			handle: handle.clone(),
@@ -207,7 +216,6 @@ impl Registry {
 			.unwrap_or_else(PoisonError::into_inner)
 			.entries
 			.values()
-			.filter(|entry| filter.matches(&entry.request))
 			.filter_map(|entry| {
 				let (session, closed) = match &entry.phase {
 					Phase::Admitting => return None,
@@ -215,7 +223,13 @@ impl Registry {
 					Phase::Established { session, .. } => (Some(session.clone()), None),
 					Phase::Closed(at) => (None, Some(*at)),
 				};
-				Some((View::from_session(&entry.request, entry.started, closed), session))
+				let remote = entry.remote();
+				filter.matches_at(&entry.request, remote).then(|| {
+					(
+						View::from_session(&entry.request, remote, entry.started, closed),
+						session,
+					)
+				})
 			})
 			.collect();
 		matched
@@ -239,7 +253,7 @@ impl Registry {
 			.entries
 			.values()
 		{
-			if filter.matches(&entry.request) {
+			if filter.matches_at(&entry.request, entry.remote()) {
 				entry.handle.wake();
 				ids.push(entry.request.id.clone());
 			}
@@ -393,6 +407,10 @@ impl Filter {
 
 	/// Whether every given field matches `request`.
 	pub fn matches(&self, request: &Request) -> bool {
+		self.matches_at(request, request.remote)
+	}
+
+	fn matches_at(&self, request: &Request, address: Option<SocketAddr>) -> bool {
 		if self.id.as_ref().is_some_and(|id| id != &request.id) {
 			return false;
 		}
@@ -403,7 +421,7 @@ impl Filter {
 			return false;
 		}
 		if let Some(remote) = &self.remote {
-			let Some(addr) = request.remote else {
+			let Some(addr) = address else {
 				return false;
 			};
 			if !remote.matches(addr.ip()) {
@@ -563,7 +581,7 @@ pub struct View {
 	pub node: String,
 	/// How the session reached the relay.
 	pub transport: Transport,
-	/// The peer's socket address.
+	/// The peer's current socket address, following QUIC migration.
 	pub remote: Option<SocketAddr>,
 	/// The relay's socket address the session arrived on.
 	pub local: Option<SocketAddr>,
@@ -590,12 +608,12 @@ pub struct View {
 }
 
 impl View {
-	fn from_session(request: &Request, started: Wall, closed: Option<Wall>) -> Self {
+	fn from_session(request: &Request, remote: Option<SocketAddr>, started: Wall, closed: Option<Wall>) -> Self {
 		Self {
 			id: request.id.clone(),
 			node: request.node.clone(),
 			transport: request.transport,
-			remote: request.remote,
+			remote,
 			local: request.local,
 			server_name: request.server_name.clone(),
 			alpn: request.alpn.clone(),

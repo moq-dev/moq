@@ -207,9 +207,10 @@ impl<R: Incoming> Serving<R> {
 		let admission = std::sync::Arc::new(request.admission(&lifecycle.auth));
 		let admit = {
 			let pacer = request.pacer();
+			let remote = lifecycle.sessions.as_ref().and_then(|_| request.live_remote());
 			let admission = admission.clone();
 			let lifecycle = lifecycle.clone();
-			async move { lifecycle.admit(&admission, pacer).await }
+			async move { lifecycle.admit(&admission, pacer, remote).await }
 		};
 		// Abandoned at the drain deadline, so the deadline bounds this task and its
 		// socket like it bounds a session, and at the handshake deadline, so a peer
@@ -432,6 +433,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
+		remote: Option<moq_tokio::server::RemoteAddr>,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		// Peer-controlled fields are recorded escaped rather than displayed raw.
 		self.span
@@ -441,7 +443,7 @@ impl Lifecycle {
 			self.span
 				.record("implementation", tracing::field::debug(implementation));
 		}
-		let admitted = self.shutdown.admit(self.authorize(request, pacer)).await;
+		let admitted = self.shutdown.admit(self.authorize(request, pacer, remote)).await;
 		// Cluster admission records its own refusals; LAN and drain refusals are recorded here.
 		if let Err(err) = &admitted
 			&& let Some(refusal) = err.refusal
@@ -455,6 +457,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
+		remote: Option<moq_tokio::server::RemoteAddr>,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
 			let Some(presented) = cluster::Cluster::lan_credential(&request.path) else {
@@ -491,7 +494,7 @@ impl Lifecycle {
 		}
 		// Before the decider is asked, so a push while it answers is kept for the session.
 		let sessions = self.sessions.as_ref();
-		let registration = sessions.map(|sessions| sessions.admitting(request.clone()));
+		let registration = sessions.map(|sessions| sessions.admitting(request.clone(), remote));
 		let admitted = self
 			.cluster
 			.admit_session(&self.auth, request.clone(), pacer)
