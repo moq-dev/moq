@@ -260,13 +260,7 @@ impl Error {
 /// its `Debug` print is as safe as its `Display`.
 #[cfg(feature = "async")]
 pub(crate) fn redact(url: &url::Url) -> url::Url {
-	let mut url = url.clone();
-	// Fails only for a URL that cannot carry userinfo at all, such as `file:`.
-	let _ = url.set_username("");
-	let _ = url.set_password(None);
-	url.set_query(None);
-	url.set_fragment(None);
-	url
+	moq_net::RedactedUrl::new(url).to_url()
 }
 
 impl Error {

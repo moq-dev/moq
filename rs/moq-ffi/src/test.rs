@@ -29,6 +29,31 @@ use std::time::Duration;
 
 mod rung;
 
+use crate::{moq_extract_jwt, moq_redact_url};
+
+#[test]
+fn exported_helpers_match_rust_core() {
+	assert_eq!(
+		moq_redact_url("https://user:pass@[::1]/room?jwt=secret#frag".into()).unwrap(),
+		"https://[::1]/room"
+	);
+	assert_eq!(
+		moq_extract_jwt("https://relay/?jwt=&jwt=token".into())
+			.unwrap()
+			.as_deref(),
+		Some("token")
+	);
+	assert_eq!(moq_extract_jwt("https://relay/?jwt=".into()).unwrap(), None);
+	let invalid = "bad?jwt=secret";
+	for err in [
+		moq_extract_jwt(invalid.into()).unwrap_err(),
+		moq_redact_url(invalid.into()).unwrap_err(),
+	] {
+		assert!(matches!(err, MoqError::Url { .. }));
+		assert!(!err.to_string().contains("secret"));
+	}
+}
+
 /// `value` microseconds.
 fn us(value: u64) -> MoqTimestamp {
 	MoqTimestamp {

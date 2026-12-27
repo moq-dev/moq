@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_net::loopback;
+use moq_net::{loopback, redact_url as redact};
 use url::Url;
 
 use crate::lease::{self, Due, DueTimers, Reason};
@@ -563,16 +563,6 @@ async fn bounded<T>(request: impl Future<Output = crate::Result<T>>) -> crate::R
 			"the auth server did not answer within {TIMEOUT:?}"
 		)))
 	})
-}
-
-/// `url` without its userinfo, query, or fragment, any of which may carry a credential.
-fn redact(url: &Url) -> String {
-	let mut url = url.clone();
-	let _ = url.set_username("");
-	let _ = url.set_password(None);
-	url.set_query(None);
-	url.set_fragment(None);
-	url.to_string()
 }
 
 /// The task behind a lease: re-checks on cadence and reports the end.

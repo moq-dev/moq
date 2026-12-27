@@ -62,9 +62,10 @@ mod tally;
 pub(crate) use tally::{Delta, Members};
 mod tokens;
 
+pub(crate) use crate::extract_jwt as jwt;
 #[cfg(feature = "_fuzz")]
 pub use bench::TokenBench;
-pub(crate) use tokens::{Dial, jwt, locate};
+pub(crate) use tokens::{Dial, locate};
 pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
 /// `ready!` for a `kio::Shared` poll, which yields a guard rather than a result.

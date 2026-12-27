@@ -404,6 +404,10 @@ int main(int argc, char **argv)
 		return fault(argc, argv[1]);
 	}
 	timestamp_roundtrip();
+	CHECK(ok(moq::redact_url("https://user:pass@[::1]:8443/room?jwt=secret#frag"), "redact URL") ==
+	      "https://[::1]:8443/room");
+	CHECK(ok(moq::extract_jwt("https://relay/?jwt=&jwt=first&jwt=second"), "extract JWT") == "first");
+	CHECK(!ok(moq::extract_jwt("https://relay/?jwt="), "extract empty JWT"));
 	group_finish_at();
 	track_refresh();
 	datagram_tracks();
