@@ -1,4 +1,4 @@
-# [XS] Clear moq-net cache-oracle sweep bugs and verify multi-seed sweeps
+# [S] Clear moq-net cache-oracle sweep bugs and verify multi-seed sweeps
 
 ## Goal
 
@@ -9,12 +9,15 @@ Fix every product bug surfaced by the cache-oracle random sweeps in
 [#14368](https://github.com/moq-dev/moq/issues/14368),
 [#14417](https://github.com/moq-dev/moq/issues/14417),
 [#14418](https://github.com/moq-dev/moq/issues/14418),
-[#14470](https://github.com/moq-dev/moq/issues/14470), and
-[#14507](https://github.com/moq-dev/moq/issues/14507), pin each shrunk script
+[#14470](https://github.com/moq-dev/moq/issues/14470),
+[#14507](https://github.com/moq-dev/moq/issues/14507), and
+[#14610](https://github.com/moq-dev/moq/issues/14610), pin each shrunk script
 under `vectors/cache-oracle/cases/` with no `KNOWN` exemption, and run a final
-multi-seed verification sweep once all nine child quests land so all four
+multi-seed verification sweep once all twelve child quests land so all four
 independent vectors from [#14365](https://github.com/moq-dev/moq/issues/14365)
-pass together on the same head before closing it.
+and all three independent oracle rules from
+[#14610](https://github.com/moq-dev/moq/issues/14610) pass together on the
+same head before closing them.
 
 Boundaries and non-goals:
 
@@ -30,7 +33,7 @@ Boundaries and non-goals:
 
 ## Plan
 
-The eight issues span nine independent child quests. Completed quests link
+The nine issues span twelve independent child quests. Completed quests link
 to their merged PRs.
 
 1. [warm-relay-live-loses-held-group](https://github.com/moq-dev/moq/pull/14471)
@@ -70,10 +73,27 @@ to their merged PRs.
    bounded read through three zero-capacity relays can still receive group
    `16` empty and then `NotFound` (`Rule::Owed`). Check the original script's
    unanswered `Fetch 48` alongside it.
+10. [warm-relay-widened-live-reset-owed](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-widened-live-reset-owed.md)
+    (`[M]`, `Rule::Owed` of [#14610](https://github.com/moq-dev/moq/issues/14610)):
+    a live reader with a 1 s `max_age` at a warm relay holding open group `0`
+    gets one frame of group `0`, a reset as `Old`, and never gets group `0`
+    whole after lifting `max_age` with `widen: true`.
+11. [warm-relay-narrower-old-verdict](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-narrower-old-verdict.md)
+    (`[S]`, `Rule::Old` of [#14610](https://github.com/moq-dev/moq/issues/14610)):
+    two live readers with 1 s and 3 s `max_age` on a `0 s` track result in the
+    3 s reader receiving `SUBSCRIBE_OLD` naming a 1 s `max_age` for groups `0`
+    and `2000`.
+12. [warm-relay-chain-expired-after-vanish](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-chain-expired-after-vanish.md)
+    (`[M]`, `Rule::Expired` of [#14610](https://github.com/moq-dev/moq/issues/14610)):
+    on a `0 s` `max_age` track whose publisher vanishes, a bounded read at time
+    `5` through three relays still receives group `0`, which a cold relay
+    refuses.
 
 The per-range completeness check from
 [#14377](https://github.com/moq-dev/moq/pull/14377) exposed the two history
-failures. All three wave-2 quests can proceed independently on `main`.
+failures. All three wave-3 quests (10–12) from
+[#14610](https://github.com/moq-dev/moq/issues/14610) can proceed in parallel
+on `main` as independent oracle violations until a shared invariant is proven.
 
 Every child pins its shrunk script(s) under `vectors/cache-oracle/cases/` with
 no `KNOWN` entry in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and
@@ -92,19 +112,23 @@ Pair each schedule-dependent vector with a focused deterministic Rust test
 that runs in normal `just ci`. [PR #14463](https://github.com/moq-dev/moq/pull/14463)
 also makes `found_bugs_stay_fixed` honor `KIO_SIM_SEED`.
 
-### Final task (this epic README, after all nine children land)
+### Final task (this epic README, after all twelve children land)
 
 [PR #14463](https://github.com/moq-dev/moq/pull/14463) covers sub-case 4 and
-[PR #14499](https://github.com/moq-dev/moq/pull/14499) covers sub-cases 1–3. This epic closes
-[#14365](https://github.com/moq-dev/moq/issues/14365) only after all four
-independent vectors pass together on the same head.
+[PR #14499](https://github.com/moq-dev/moq/pull/14499) covers sub-cases 1–3 of
+[#14365](https://github.com/moq-dev/moq/issues/14365), and children 10–12 cover
+the three independent rules of
+[#14610](https://github.com/moq-dev/moq/issues/14610). This epic closes both
+issues only after every pinned vector passes together on the same head.
 
-1. Verify `found_bugs_stay_fixed` honors `env("KIO_SIM_SEED", SEED)` and update
-   `test/cache-oracle.sh` to replay `found_bugs_stay_fixed` under the nightly
-   random/probe schedule for both the pinned regression seeds (`206` and
-   `1759502628`) and the nightly random seed (`KIO_SIM_SEED="$MOQ_CACHE_SEED"`),
-   so nightly both guards the known failing interleavings and explores fresh
-   schedules alongside the focused Rust tests in `just ci`.
+1. Verify `found_bugs_stay_fixed` honors `env("KIO_SIM_SEED", SEED)`, make the
+   gate replay the pinned corpus with more than one seed (default FIFO plus a
+   second schedule/seed), and update `test/cache-oracle.sh` to replay
+   `found_bugs_stay_fixed` under the nightly random/probe schedule for both
+   the pinned regression seeds (`206` and `1759502628`) and the nightly random
+   seed (`KIO_SIM_SEED="$MOQ_CACHE_SEED"`), so both the merge gate and nightly
+   guard known failing interleavings and explore fresh schedules alongside the
+   focused Rust tests in `just ci`.
 2. Verify `found_bugs_stay_fixed` passes twice in fresh processes with all
    pinned vectors from this epic present and no `KNOWN` exemptions added for
    them:
@@ -119,6 +143,8 @@ independent vectors pass together on the same head.
    - `MOQ_CACHE_SEED=6 MOQ_CACHE_CASES=250 just test cache-oracle`
    - `MOQ_CACHE_SEED=17 MOQ_CACHE_CASES=250 just test cache-oracle`
    - `MOQ_CACHE_SEED=42 MOQ_CACHE_CASES=250 just test cache-oracle`
+   - `MOQ_CACHE_SEED=102 MOQ_CACHE_CASES=250 just test cache-oracle`
+   - `MOQ_CACHE_SEED=104 MOQ_CACHE_CASES=250 just test cache-oracle`
    - `MOQ_CACHE_SEED=203 MOQ_CACHE_CASES=1000 just test cache-oracle`
    - `MOQ_CACHE_SEED=204 MOQ_CACHE_CASES=1000 just test cache-oracle`
    - `MOQ_CACHE_SEED=206 MOQ_CACHE_CASES=1000 just test cache-oracle`
@@ -130,3 +156,4 @@ independent vectors pass together on the same head.
 ## Closes
 
 - [#14365](https://github.com/moq-dev/moq/issues/14365)
+- [#14610](https://github.com/moq-dev/moq/issues/14610)
