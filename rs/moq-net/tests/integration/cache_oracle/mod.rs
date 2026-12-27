@@ -65,15 +65,6 @@ struct Known {
 
 const KNOWN: &[Known] = &[
 	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14200",
-		cases: &[
-			("copy_past_its_max_age", &[Rule::Ended, Rule::Waiting]),
-			("fetch_past_max_age_of_a_finished_track", &[Rule::Waiting]),
-			("lapsed_copy_read_from_a_time", &[Rule::Expired]),
-			("lapsed_copy_served", &[Rule::Expired]),
-		],
-	},
-	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14201",
 		cases: &[
 			("answered_edge_given_up", &[Rule::Cached, Rule::Owed]),

@@ -55,7 +55,7 @@ The four issues split by root cause into five parallel child quests:
 
 All five children are parallel with respect to each other; only
 `warm-relay-empty-cache-hangs.md` waits on
-[/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md)
+/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md
 so sub-case 1 is verified against [#14304](https://github.com/moq-dev/moq/pull/14304)
 once it lands rather than duplicated.
 

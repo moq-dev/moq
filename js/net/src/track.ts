@@ -1228,6 +1228,8 @@ async function resolveInfo(state: TrackState): Promise<Info> {
 // `fetched` marks one a fill answered, which the feed never promised.
 // `observer` stands in the timeline of every sink that joined after it finished and has yet to
 // read it, so a join costs no mirror. It holds no frames and is never handed out.
+// `lapsed` marks one that got past the track's max age before a feed or a successor started its clock
+// over (see `Producer.#markLapsed`).
 type CachedGroup = {
 	group: GroupProducer;
 	charge: cache.Charge;
@@ -1237,7 +1239,14 @@ type CachedGroup = {
 	bound?: boolean;
 	unverified?: boolean;
 	fetched?: boolean;
+	lapsed?: boolean;
 };
+
+// Whether the feed's `entry` starts the wall clock of the group before it: a fetched one says nothing of
+// where the feed is. Mirrors the Rust `Slot::succeeds`.
+function succeeds(entry: CachedGroup): boolean {
+	return !entry.fetched && !(entry.group.closed.peek() instanceof Error);
+}
 
 // Arrival clocks include empty groups. Media bounds stay at their own keys.
 interface Departed {
@@ -2270,30 +2279,111 @@ export class Producer {
 	// Whether cached group `entry` outlived the track's max age by its own arrival here with nothing
 	// that would ever judge it against the publisher's live edge: no subscription feeds this copy past
 	// it and no successor arrived or departed. Upstream may since have moved on,
-	// so the group expires from new reads into a miss rather than this copy answering it stale. Judged
-	// for a read opened at `opened`: a group that arrived since may be the answer to it, so it stays.
-	//
-	// Only a copy whose wire answers a range by its start can ask for the group again: over an older
-	// wire, a subscription starts at the latest group, so a miss would lose it instead. Mirrors the
-	// Rust `TrackState::unfed_expired`.
+	// so the group expires from new reads into a miss rather than this copy answering it stale. A feed or
+	// a successor since does not make it fresh again (see {@link #markLapsed}). Judged for a read opened at
+	// `opened`: a group that arrived since may be the answer to it, so it stays. Mirrors the Rust
+	// `TrackState::unfed_expired`.
 	#unfedExpired(entry: CachedGroup, opened: Instant): boolean {
-		const info = this.#state.info.peek();
-		const maxAge = info?.maxAge;
-		const key = entry.group.start;
-		if (!this.#wire || !this.#proven || !maxAge || !entry.arrived.lt(opened)) return false;
-		// A closed copy can ask for nothing again, so it serves what it holds.
-		if (this.#state.closed.peek() !== undefined) return false;
-		// A group still arriving is the publisher's to finish, which serves it meanwhile.
-		if (entry.group.closed.peek() !== null) return false;
-		if (this.#feedsFrom(key) || now().since(entry.arrived).lt(maxAge)) return false;
-		if (this.#departed.some((gone) => gone.start > key)) return false;
+		// A closed copy can ask for nothing again, so it serves what it holds: `#answers` judged its age
+		// before the read got here.
+		if (this.#state.closed.peek() !== undefined || !entry.arrived.lt(opened)) return false;
+		return entry.lapsed === true || (this.#arrivedAbove(entry.group.start) === undefined && this.#lapses(entry));
+	}
+
+	// When the immediate successor of `key` arrived: the live group cached above it, or one the cache let
+	// go of below that. Mirrors the Rust `TrackState::arrived_above`.
+	#arrivedAbove(key: bigint): Instant | undefined {
+		let above: CachedGroup | undefined;
 		const keys = this.#keys;
-		for (let i = keyIndex(keys, key + 1n); i < keys.length; i++) {
+		for (let i = keyIndex(keys, key + 1n); i < keys.length && !above; i++) {
 			// Only a live group succeeds it: a fetched one says nothing of where the feed is.
-			const above = this.#cached.get(keys[i]);
-			if (above && !above.fetched && !(above.group.closed.peek() instanceof Error)) return false;
+			const entry = this.#cached.get(keys[i]);
+			if (entry && succeeds(entry)) above = entry;
 		}
-		return true;
+		const gone = this.#departed[lowerBound(this.#departed, key + 1n)];
+		return gone && (!above || gone.start < above.group.start) ? gone.arrived : above?.arrived;
+	}
+
+	// Whether cached group `entry` is past the track's max age now: since its successor arrived, or since
+	// it did with no successor and no feed past it. One still arriving is the publisher's to finish, which
+	// serves it meanwhile.
+	//
+	// Only on a copy whose wire answers a range by its start, which can ask for the group again: over an
+	// older wire, a subscription starts at the latest group, so a miss would lose it instead. Mirrors the
+	// Rust `TrackState::lapses`.
+	#lapses(entry: CachedGroup): boolean {
+		const maxAge = this.#state.info.peek()?.maxAge;
+		if (!this.#wire || !this.#proven || !maxAge || entry.group.closed.peek() !== null) return false;
+		const above = this.#arrivedAbove(entry.group.start);
+		if (above === undefined && this.#feedsFrom(entry.group.start)) return false;
+		return !now()
+			.since(above ?? entry.arrived)
+			.lt(maxAge);
+	}
+
+	// Remember which groups cached below `below` are past the track's max age, before a group landing
+	// there or a new feed starts their clock over. Costs only the groups whose successor a landing at
+	// `below` becomes. Mirrors the Rust `TrackState::mark_lapsed`.
+	#markLapsed(below: bigint): void {
+		if (!this.#wire || !this.#proven || !this.#state.info.peek()?.maxAge) return;
+		const keys = this.#keys;
+		for (let i = keyIndex(keys, below) - 1; i >= 0; i--) {
+			const entry = this.#cached.get(keys[i]);
+			if (!entry) continue;
+			if (!entry.lapsed && this.#lapses(entry)) entry.lapsed = true;
+			if (succeeds(entry)) return;
+		}
+	}
+
+	// Whether this closed copy no longer answers a new read for cached group `key`, which goes upstream
+	// instead: the group is past the track's max age by what reached the copy. Nothing feeds it any more,
+	// so one with no successor counts from its own arrival. Mirrors the Rust `TrackState::lapsed`.
+	#lapsed(key: bigint): boolean {
+		const maxAge = this.#state.info.peek()?.maxAge;
+		const entry = this.#cached.get(key);
+		if (!this.#proven || !maxAge || !entry) return false;
+		if (entry.lapsed) return true;
+		if (
+			!now()
+				.since(this.#arrivedAbove(key) ?? entry.arrived)
+				.lt(maxAge)
+		)
+			return true;
+		// The media clock: the newest content above presents a whole max age past where the group ends.
+		const edge = this.#mediaEdge(key);
+		const reach = this.#mediaReach(entry);
+		return edge !== undefined && reach !== undefined && edge - reach >= maxAge.asMillis();
+	}
+
+	// The newest timestamp above `key`, in milliseconds: the newest live group's latest frame, or the start
+	// of a later one upstream reported. Mirrors the Rust `TrackState::live_edge`.
+	#mediaEdge(key: bigint): number | undefined {
+		const scale = this.#state.info.peek()?.timescale;
+		if (scale == null) return undefined;
+		let edge: number | undefined;
+		const keys = this.#keys;
+		for (let i = keys.length - 1; i >= 0 && keys[i] > key && edge === undefined; i--) {
+			const entry = this.#cached.get(keys[i]);
+			if (entry && succeeds(entry)) edge = hooks.groupSpan(entry.group).latest?.asMillis();
+		}
+		const reported = this.#state.dropsAnchors.peek() ? undefined : reportedKey(this);
+		if (reported === undefined || reported <= key || this.#state.drops.at(reported)?.reason === "skip") return edge;
+		return Math.max(edge ?? 0, (Number(reported) * 1000) / scale);
+	}
+
+	// Where cached group `entry` stops presenting, in milliseconds: its own end, or else the first start
+	// above it. Mirrors the Rust `TrackState::reach`.
+	#mediaReach(entry: CachedGroup): number | undefined {
+		const scale = this.#state.info.peek()?.timescale;
+		const end = hooks.groupWholeEnd(entry.group);
+		if (end !== undefined && scale != null) return (Number(end) * 1000) / scale;
+		const stamps = this.#stamps;
+		for (let i = lowerBound(stamps, entry.group.start + 1n); i < stamps.length; i++) {
+			const above = this.#cached.get(stamps[i].start);
+			if (stamps[i].from !== "held" || (above && !(above.group.closed.peek() instanceof Error)))
+				return stamps[i].stamp.asMillis();
+		}
+		return undefined;
 	}
 
 	// Whether a live subscription feeds this copy from `key` onward, which brings its successor or
@@ -2893,6 +2983,8 @@ export class Producer {
 		hooks.startTrack = (producer, served) => {
 			if (!producer.#wire) throw new Error("only a wire subscription declares a start");
 			producer.#settle();
+			// What sat here unfed may be long past at the publisher, whatever this feed brings.
+			producer.#markLapsed(UNBOUNDED);
 			producer.#wire.served = served;
 			producer.#owe();
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
@@ -3022,6 +3114,8 @@ export class Producer {
 			if (entry === undefined || entry.group.closed.peek() instanceof Error) return false;
 			return !whole || !hooks.groupHeadless(entry.group);
 		};
+		hooks.producerHoldsGroup = (producer, key, whole) =>
+			cachedHolds(producer, key, whole) && !(whole && producer.#cached.get(key)?.lapsed);
 		receivedCopy = (producer) => producer.#wire !== undefined;
 		reportedKey = (producer) =>
 			producer.#wire !== undefined &&
@@ -4353,6 +4447,7 @@ export class Producer {
 		budget = Number.POSITIVE_INFINITY,
 	): void {
 		this.#settle();
+		if (!fetched) this.#markLapsed(group.start);
 		const entry: CachedGroup = {
 			group,
 			charge: this.#account.charge(),
@@ -4833,9 +4928,13 @@ export class Producer {
 		const existing = this.#cached.get(key);
 		let kept: Map<TrackState, GroupConsumer> | undefined;
 		const failed = existing?.group.closed.peek() instanceof Error ? existing.group : undefined;
-		if (existing && !failed && (replace || (start === 0 && hooks.groupHeadless(existing.group)))) {
-			// The producer's own replacement, or a copy from frame 0 (a fill a bounded reader asked or
-			// the feed's own) replacing one that can't serve its head. One still arriving keeps
+		// Whatever is there still dates the group below until it goes.
+		if (existing) this.#markLapsed(key);
+		const outdone = existing?.lapsed || (start === 0 && existing && hooks.groupHeadless(existing.group));
+		if (existing && !failed && (replace || outdone)) {
+			// The producer's own replacement, a copy from frame 0 (a fill a bounded reader asked or
+			// the feed's own) replacing one that can't serve its head, or one upstream sent again after
+			// the copy here lapsed, which proves it fresh. One still arriving keeps
 			// arriving for the readers already holding it, outside the cache.
 			this.#unlink(existing);
 			this.#uncache(existing);
@@ -5445,12 +5544,12 @@ export class Producer {
 			case "fetch":
 				return (
 					(cut === undefined || read.key < cut) &&
-					(history || (own ? holds(read.key) : this.#restores(read.key)))
+					(history || (own ? holds(read.key) : this.#restores(read.key) && !this.#lapsed(read.key)))
 				);
 			case "subscribe": {
 				const under = this.#edge !== undefined && below(read.ranges, this.#edge);
 				if (own) return under || (!handled && (history || this.#delivers(read.ranges, read.placed)));
-				return under && this.#holdsRead(read.ranges, read.placed);
+				return under && this.#holdsRead(read.ranges, read.placed, (key) => !this.#lapsed(key));
 			}
 		}
 	}
@@ -5459,9 +5558,13 @@ export class Producer {
 	// range is empty, or starts at the group it was `placed` at, as a lite-07 Position names it, and
 	// ends, read up to the declared end. An unplaced time start may lie inside a group the copy no
 	// longer holds, which the skips past that group's start cannot rule out. Walks only the groups
-	// held and the runs given up, so a wide range costs no more than the cache holds. Mirrors the
-	// Rust `TrackState::holds_read`.
-	#holdsRead(ranges: readonly Range[], placed: ReadonlyMap<number, bigint> | undefined): boolean {
+	// held and the runs given up, so a wide range costs no more than the cache holds. A new read counts
+	// only the groups still `fresh`. Mirrors the Rust `TrackState::holds_read`.
+	#holdsRead(
+		ranges: readonly Range[],
+		placed: ReadonlyMap<number, bigint> | undefined,
+		fresh: (key: bigint) => boolean = () => true,
+	): boolean {
 		const declared = this.#state.end.peek();
 		const last = declared ? finalKey(declared.at) : undefined;
 		return ranges.every((range, index) => {
@@ -5471,7 +5574,7 @@ export class Producer {
 			const end = last === undefined ? range.end : min(range.end, last - 1n);
 			for (let at = start; at <= end; ) {
 				// A group held whole spans every time up to its end, where the next begins.
-				if (this.#restores(at)) {
+				if (this.#restores(at) && fresh(at)) {
 					at = pastSpan(this, at);
 					continue;
 				}
@@ -7429,7 +7532,7 @@ export class Subscriber {
 			const lowest = groups[lowerBound(groups, start)];
 			if (lowest && lowest.start <= key) return undefined;
 			if (!this.#window.contains(key) || this.#delivered.has(key) || hooks.groupFailed(group)) return undefined;
-			if (this.#expires(key)) return undefined;
+			if (this.#expires(key)) continue;
 			const stale = this.#givesUp(key, drift);
 			if (!stale) return undefined;
 			state.deferred = key + 1n < deferred.end ? { start: key + 1n, end: deferred.end } : undefined;
@@ -7953,14 +8056,14 @@ export class Subscriber {
 		return runs;
 	}
 
-	// Whether this reader's pick of cached group `key` let it go: a bounded range reads a group held
-	// from before it asked only while the max age keeps it fresh, and one that outlived it unfed
-	// leaves the cache, so the read finds a miss and asks upstream, as it would had the cache never
-	// held it. Mirrors the Rust `Subscriber::poll_peek_group`.
+	// Whether this reader's pick of cached group `key` let it go: a read takes a group held from before it
+	// asked only while the max age keeps it fresh, and one that lapsed with no feed to judge it leaves the
+	// cache, so the read finds a miss and asks upstream, as it would had the cache never held it. Mirrors
+	// the Rust `Subscriber::poll_peek_group`.
 	#expires(key: bigint): boolean {
 		const producer = this.#state.producer;
 		const opened = this.#state.opened;
-		if (!producer || !opened || !this.#window.readsBounded(key)) return false;
+		if (!producer || !opened) return false;
 		return expireUnfed(producer, key, opened);
 	}
 
@@ -8851,7 +8954,6 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer !== undefined && cachedHolds(producer, key, whole);
 		};
-		hooks.producerHoldsGroup = (producer, key, whole) => cachedHolds(producer, key, whole);
 		hooks.holeEnd = (subscriber, key, dropped) =>
 			subscriber.#resume
 				? subscriber.#resume.holeEnd(key, dropped)

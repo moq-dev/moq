@@ -34,7 +34,7 @@ Sub-case 1 overlaps open PR [#14304](https://github.com/moq-dev/moq/pull/14304)
 (`TrackWeak::answers` at `rs/moq-net/src/model/track/producer.rs:2835-2855`,
 `TrackState::holds_read`, `TrackState::lapsed` / `unfed_expired`, and the
 mirror in `js/net/src/track.ts:5431-5480`). This quest waits on
-[/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md)
+/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md
 so you verify sub-case 1 directly against the landed [#14304](https://github.com/moq-dev/moq/pull/14304)
 code first:
 
@@ -141,10 +141,6 @@ unaffected. Sync any mirrored logic in `js/net` in the same PR per `AGENTS.md`
   `just api-diff --deny --changed=origin/main`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md) - sub-case 1 overlaps PR #14304 (`TrackWeak::answers`, `TrackState::lapsed`); verify against it once landed
 
 ## Related
 

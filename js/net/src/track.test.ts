@@ -9697,3 +9697,99 @@ test.each([null, 50, 100])("a fold writes off only keys stale by their own succe
 		},
 	);
 });
+
+// A lite-07 copy nothing feeds, of a track whose publisher keeps groups for `maxAge`, holding groups 0
+// and 1000 whole. Mirrors the Rust `unfed_copy`.
+function unfedCopy(maxAge: Duration | null) {
+	const producer = receivedTrack({ timescale: Timescale.MILLI, maxAge });
+	hooks.proveTrack(producer);
+	hooks.startTrack(producer, { start: 0n, resolved: true, feed: [] });
+	for (const key of [0n, 1000n]) landWhole(producer, key);
+	return producer;
+}
+
+function landWhole(producer: TrackProducer, key: bigint, group = hooks.createEmpty(producer, key)) {
+	group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+	group.finishAt(key + 1n);
+}
+
+// A closed copy leaves a new read of a group past the publisher's max age to upstream, whether a
+// successor or its own arrival dates it, but still serves a read that reached it in time. Mirrors the
+// Rust `a_closed_copy_answers_only_within_the_max_age`.
+test("a closed copy answers only within the max age", async () => {
+	for (const [maxAge, atOnce] of [
+		[null, true],
+		[Duration.secs(1), true],
+		[Duration.ZERO, false],
+	] as const) {
+		const clock = manualTime(0);
+		const producer = unfedCopy(maxAge);
+		const reader = producer.subscribe({ ranges: [{ start: 1000n, end: 1000n }] });
+		hooks.skipTrackGroups(producer, 1n, 1000n);
+		producer.finish();
+		producer.close();
+		const answers = (label: string, expected: boolean) => {
+			for (const key of [0n, 1000n])
+				expect([maxAge, label, key, hooks.trackAnswers(producer, { kind: "fetch", key }, true)]).toEqual([
+					maxAge,
+					label,
+					key,
+					expected,
+				]);
+			const read = {
+				kind: "subscribe",
+				ranges: [{ start: 0n, end: 1000n }],
+				placed: new Map([[0, 0n]]),
+			} as const;
+			expect([maxAge, label, hooks.trackAnswers(producer, read, true)]).toEqual([maxAge, label, expected]);
+		};
+		answers("at once", atOnce);
+		await clock.advanceTo(999);
+		answers("just before", atOnce);
+		await clock.advanceTo(1000);
+		answers("after", maxAge === null);
+		// Nothing could ask for it again, so a read already here takes what the copy holds.
+		expect([maxAge, drainGroups(reader)]).toEqual([maxAge, [1000n]]);
+		reader.close();
+	}
+});
+
+// A group past the max age with nothing feeding the copy stays past it: neither a feed nor a successor
+// landing since makes it fresh, so a new read misses it, and the feed may send it again. Mirrors the
+// Rust `a_lapsed_group_stays_lapsed`.
+test("a lapsed group stays lapsed", async () => {
+	for (const restart of ["feed", "successor", "refetched", "resent"] as const) {
+		for (const lapsed of [false, true]) {
+			for (const open of [false, true]) {
+				const label = `${restart}, lapsed=${lapsed}, open=${open}`;
+				const clock = manualTime(0);
+				const producer = unfedCopy(Duration.secs(1));
+				const requests = producer.requests();
+				const wait = lapsed ? 1000 : 500;
+				await clock.advanceTo(wait);
+				const resend = (key: bigint) => hooks.receiveGroup(producer, { start: key, offset: 0 });
+				if (restart === "feed" || restart === "resent")
+					hooks.startTrack(producer, { start: 0n, resolved: true });
+				if (restart === "resent") {
+					if (lapsed) landWhole(producer, 1000n, resend(1000n));
+					else expect(() => resend(1000n)).toThrow("duplicate group");
+				} else if (restart !== "feed") landWhole(producer, restart === "successor" ? 2000n : 1000n);
+				const key = restart === "refetched" || restart === "resent" ? 0n : 1000n;
+				expect([label, hooks.producerHoldsGroup(producer, key, true)]).toEqual([label, !lapsed]);
+				await clock.advanceTo(wait + 1);
+				const reader = producer.subscribe({ ranges: [open ? { start: key } : { start: key, end: key }] });
+				try {
+					expect([label, drainGroups(reader).includes(key)]).toEqual([label, !lapsed]);
+					if (lapsed) {
+						landWhole(producer, key, resend(key));
+						expect([label, drainGroups(reader).includes(key)]).toEqual([label, true]);
+					}
+				} finally {
+					reader.close();
+					requests.close();
+					producer.close();
+				}
+			}
+		}
+	}
+});
