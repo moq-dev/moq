@@ -8457,6 +8457,76 @@ async fn an_update_the_publisher_stopped_reading_defers_to_its_end() {
 	}
 }
 
+/// SKIP is a Group Stream's verdict on its own group. A publisher resetting the whole SUBSCRIBE
+/// with it says nothing of the groups still arriving, which end as cut off rather than as never
+/// produced: a relay would otherwise name each skipped downstream.
+#[kio::test]
+async fn a_subscribe_reset_with_skip_retracts_no_group() {
+	use crate::transport::poll::{SendStream as _, Session as _};
+	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		let (session, peer) = crate::transport::memory::pair(Default::default());
+		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
+			runtime: crate::clock::sim(),
+			session: crate::driver::Transport::new(session.clone()),
+			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			recv_bandwidth: None,
+			version,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			peer_node: crate::NodeId::TEST_PEER,
+			cost: None,
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			announce_bytes: Default::default(),
+			tracks: Default::default(),
+			viewers: Default::default(),
+		});
+		let serve = TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber,
+			path: Path::from_static("room"),
+			identity: None,
+			node: None,
+			name: "video".into(),
+			meta: false,
+			share: None,
+			told: None,
+		};
+		let broadcast = crate::broadcast::Info::new().produce();
+		let mut serving = ServeLoop::new(
+			&serve,
+			broadcast.reserve_track("video").unwrap(),
+			crate::track::Info::timed(),
+		);
+		let mut reader = serving.serving.subscribe(Some(Subscription::default().with_start(22)));
+		let mut open = serving.serving.create_empty(group::Info { start: 22 }).unwrap();
+		open.write_frame(Frame::new(open.key_time(), b"x".as_slice())).unwrap();
+		assert!(serving.poll(&serve, &kio::Waiter::noop()).is_pending());
+		let mut group = reader.recv_group().now_or_never().unwrap().unwrap().unwrap();
+		assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
+
+		let (mut send, _recv) = kio::wait(|waiter| peer.poll_accept_bi(waiter)).await.unwrap();
+		send.reset(crate::StreamError::Skip.to_code());
+		let gate = serve.gate();
+		let mut running = TrackServeRun {
+			serve,
+			state: TrackRunState::Serve(serving),
+			gate,
+			datagrams: None,
+			finished: None,
+		};
+		assert!(poll_run(&mut running, &kio::Waiter::noop()).is_ready(), "{version:?}");
+		let cut = group.read_frame().now_or_never().expect("the group ended");
+		assert!(
+			matches!(cut, Err(Error::Stream(crate::StreamError::Internal))),
+			"{version:?}: {cut:?}"
+		);
+	}
+}
+
 /// Before lite-07 nothing answers a SUBSCRIBE_UPDATE, so a floor a reader lowers below
 /// SUBSCRIBE_START as the publisher ends the track may never reach it: the publisher FINs
 /// first and ignores the update. The copy then FINs its side at once, rather than after a

@@ -75,7 +75,6 @@ const KNOWN: &[Known] = &[
 			("oldest_start_from_upstream", &[Rule::Owed]),
 			("start_before_every_group", &[Rule::Ended]),
 			("time_answered_by_nothing", &[Rule::Ended]),
-			("time_in_retracted_group", &[Rule::Owed]),
 		],
 	},
 	Known {

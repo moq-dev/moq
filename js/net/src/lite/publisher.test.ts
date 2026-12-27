@@ -3580,6 +3580,27 @@ test("lite draft-07: serves groups before the source says where its feed starts"
 // A time start a relay's copy has yet to place, added by an update beside a range starting later,
 // is served from the group its upstream places it in, though that group starts below the time.
 // Mirrors the Rust `lite07_an_unplaced_time_start_serves_the_group_below_its_time`.
+// SKIP is one group's verdict, so a read of the whole subscription failing with it resets the stream
+// with another code: a peer would otherwise take every other group open on it as never produced.
+test("lite draft-07: a read failing with SKIP resets the subscription without it", async () => {
+	const version = Version.DRAFT_07;
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const sub = await servedSubscription({ version, prefill: [1000n], ranges: [{ start: { absolute: 1000n } }] });
+	const requests = sub.track.requests();
+	try {
+		// Before every group held, so the handler is asked for the time.
+		await replayUpdate({ priority: 0, ranges: [{ start: { time: 500n } }] }).encode(sub.client.writer, version);
+		const fill = defined(await requests.requestedFill());
+		fill.refuseGroups(fill.start, fill.end, new StreamError(StreamCode.Skip));
+		fill.close();
+		await expect(sub.client.reader.closed).rejects.toMatchObject({ code: StreamCode.Internal });
+	} finally {
+		warn.mockRestore();
+		requests.close();
+		await sub.close();
+	}
+});
+
 test("lite draft-07: an unplaced time start serves the group below its time", async () => {
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({

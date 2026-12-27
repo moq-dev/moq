@@ -562,6 +562,17 @@ impl Error {
 		matches!(self, Self::Stream(_)) && self.transient() && !self.closing()
 	}
 
+	/// This error as the failure of more than one group, such as a subscription's: SKIP is the
+	/// publisher's word on a single group ([`StreamError::Skip`]), so passed on by the track it
+	/// would name every other group open there as never produced. Mirrors `beyondGroup` in
+	/// `js/net/src/error.ts`.
+	pub(crate) fn beyond_group(self) -> Self {
+		match self {
+			Self::Stream(StreamError::Skip) => Self::Stream(StreamError::Internal),
+			err => err,
+		}
+	}
+
 	/// Whether the same source may deliver a fresh copy.
 	pub(crate) fn transient(&self) -> bool {
 		self.retry() == Retry::Same

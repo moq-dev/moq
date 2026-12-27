@@ -15,6 +15,7 @@ import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
 import { Runs } from "../drops.ts";
 import {
+	beyondGroup,
 	error,
 	NotFound,
 	ProtocolViolation,
@@ -1829,7 +1830,9 @@ export class Publisher {
 		} catch (err: unknown) {
 			// The served track's error, such as a malformed group upstream, ends only this
 			// subscription: its decoder (`SubscriptionControls`) closes the session for its own input.
-			const e = servedError(error(err));
+			// A read can fail with one group's verdict, as when the group placing a time start is
+			// retracted: the reset ends the others too.
+			const e = beyondGroup(servedError(error(err)));
 			if (this.#isCancel(e)) console.debug(`publish cancelled: broadcast=${msg.broadcast} track=${track.name}`);
 			else console.warn(`publish error: broadcast=${msg.broadcast} track=${track.name} error=${reason(e)}`);
 			track.close(e);

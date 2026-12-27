@@ -49,7 +49,7 @@ The four issues split by root cause into five parallel child quests:
    verifying sub-case 1 against landed
    [#14304](https://github.com/moq-dev/moq/pull/14304) and fixing the warm-relay
    empty-cache live-join hang and `capacity = 0` `Oldest` read.
-5. [relay-invented-skip](/quest/0.22.0/cache-oracle-sweep-bugs/relay-invented-skip.md)
+5. [relay-invented-skip](https://github.com/moq-dev/moq/pull/14483)
    (`[M]`, closes [#14368](https://github.com/moq-dev/moq/issues/14368)): relay
    reporting `SUBSCRIBE_SKIP` for keys no publisher skipped (`Rule::Skipped`).
 
