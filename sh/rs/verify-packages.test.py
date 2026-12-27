@@ -63,9 +63,11 @@ class VerifyPackages(unittest.TestCase):
 
     def crate(self, name, source, dependency="", registries=("local",)):
         manifest = f'[package]\nname = "{name}"\nversion = "0.2.0"\nedition = "2024"\ndescription = "x"\n'
-        manifest += f'license = "MIT"\npublish = {json.dumps(registries)}\n[dependencies]\n{dependency}\n'
+        manifest += f'license = "MIT OR Apache-2.0"\npublish = {json.dumps(registries)}\n[dependencies]\n{dependency}\n'
         self.write(f"{name}/Cargo.toml", manifest)
         self.write(f"{name}/src/lib.rs", source)
+        self.write(f"{name}/LICENSE-APACHE", "Apache\n")
+        self.write(f"{name}/LICENSE-MIT", "MIT\n")
 
     def publish(self, name, version):
         entry = {"name": name, "vers": version, "deps": [], "cksum": "0" * 64, "features": {}, "yanked": False}
@@ -107,6 +109,12 @@ class VerifyPackages(unittest.TestCase):
         code, built, output = self.verify()
         self.assertEqual((code, built), (1, set()), output)
         self.assertIn("returned 403 for base", output)
+
+    def test_missing_license_fails_before_packaging(self):
+        (self.tree / "base/LICENSE-MIT").unlink()
+        code, built, output = self.verify()
+        self.assertEqual((code, built), (1, set()), output)
+        self.assertIn("base: missing regular LICENSE-MIT", output)
 
 
 if __name__ == "__main__":

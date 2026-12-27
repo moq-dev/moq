@@ -51,6 +51,8 @@ workspace = "js"
 exclude_units = ["moq-doc"]
 exclude = ["js/common/*.allow"]
 inputs = [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "package.json",
     "bun.lock",
     "biome.jsonc",
@@ -111,6 +113,8 @@ workspace = "js"
 exclude_units = ["moq-doc"]
 exclude = ["js/common/*.allow"]
 inputs = [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "package.json",
     "bun.lock",
     "biome.jsonc",
@@ -169,6 +173,8 @@ run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
 [tests.js-doc]
 tier = "pr"
 paths = [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "README.md",
     "doc/",
     "js/",
