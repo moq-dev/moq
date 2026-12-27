@@ -29,6 +29,5 @@ Public API: removes unreleased `main`-only CLI flag (`import raw --metrics`) and
 
 ## Related
 
-- [Allow independent Range::ALL history reads after a finished Start::LATEST read](/quest/0.22.0/history-after-live-edge-read.md) - cleanly owns the `moq-net` history read fix previously bundled inside `#14384`
 - [Redesign HLS catalog history, TS recording export, and unified CLI metrics in 0.23](/quest/0.23/hls-history-ts-recording-and-cli-metrics.md) - `0.23` successor for `#14478`, `#14384`, and `#14382`
 - [Design moq auth serve push/listen flags and relay Kixel embedder API in 0.23](/quest/0.23/auth-serve-push-listen-and-relay-kixel-api.md) - `0.23` successor for `#14439`

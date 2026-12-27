@@ -1019,7 +1019,8 @@ impl Producer {
 	}
 
 	/// Have this received copy's readers ask no fills below the start its publisher resolved
-	/// from the budget, for a wire whose fills and timestamps cannot bound them by it.
+	/// from the budget, for a wire whose fills and timestamps cannot bound them by it, except an
+	/// unlimited reader once the feed's end is known.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn fills_from_start(&self) {
 		if let Ok(mut state) = self.modify() {

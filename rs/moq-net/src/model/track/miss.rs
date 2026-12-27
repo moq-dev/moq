@@ -83,7 +83,8 @@ pub(super) struct Misses {
 	/// lies below the cache's floor, which a clamp can leave equal.
 	budget: Option<(Budget, Budget)>,
 	grace: Option<Duration>,
-	ended: bool,
+	/// Whether the feed settles nothing more, and whether its end is known.
+	ended: (bool, bool),
 	/// The keys judged already, within what the reader reads up to the newest group.
 	judged: RangeSet<u64>,
 	/// Holes the live feed may still deliver, revisited on a ledger change or deadline.
@@ -1444,7 +1445,8 @@ impl Misses {
 		let abandoned = state.history_end(state.next_key()).map(|end| end - 1);
 		// The feed never lands a group below the start its publisher declared, so a read that ends
 		// asks for those without waiting for one above them, which a quiet track may never send.
-		let below = (ends.zip(state.fills_below(named))).and_then(|(end, start)| end.min(start).checked_sub(1));
+		let below =
+			(ends.zip(state.fills_below(named, &drift.asked))).and_then(|(end, start)| end.min(start).checked_sub(1));
 		let Some(newest) = newest.max(bound).max(unknown).max(dropped).max(abandoned).max(below) else {
 			return asks;
 		};
@@ -1511,7 +1513,8 @@ impl Misses {
 			state.data.upstream.start,
 			state.data.drops.revision,
 		);
-		let ended = state.immediate_misses();
+		// A declared end opens the history below the feed's start before the feed settles.
+		let ended = (state.immediate_misses(), state.final_key().is_some());
 		let ledger = state.data.production.arrivals.changes();
 		let drops = &state.data.drops.changes;
 		// Every reader probes on every poll, mostly with nothing changed since the last, so
@@ -1848,31 +1851,8 @@ impl Misses {
 			self.deferred.remove(run.clone());
 		}
 		let start = state.data.upstream.start.key().unwrap_or(0);
-		// Below a start its publisher resolved from a budget, which an update may have changed
-		// in flight, every older group is history a fill may still find. A feed that began at
-		// the live edge or the floor the copy asked for leaves older groups as history only a
-		// reader naming them asked for.
-		let unasked = state.data.upstream.fills_from_start
-			|| !matches!(state.data.upstream.start, super::FeedStart::Resolved { .. })
-				&& state.data.upstream.anchors.received()
-				&& named.is_none_or(|named| named >= start);
-		if unasked && start > 0 {
-			// A finished feed cannot re-offer history on an update. An unlimited
-			// reader can fetch what a previous live join left out even on a wire
-			// whose fills carry no budget. Keep finite ranges behind that start.
-			if state.final_key().is_some()
-				&& matches!(
-					state.data.upstream.start,
-					super::FeedStart::Declared(_) | super::FeedStart::Resolved { limited: true, .. }
-				) {
-				for (run, budget) in drift.asked.runs(0..start) {
-					if budget != Duration::MAX {
-						candidates.remove(run);
-					}
-				}
-			} else {
-				candidates.remove(0..start);
-			}
+		for run in state.unasked(0..start, named, &drift.asked).iter() {
+			candidates.remove(run.clone());
 		}
 		// History left unasked stays unjudged, so a start that changes judges it again.
 		for run in candidates.iter() {
@@ -2004,7 +1984,7 @@ impl Misses {
 		taken: &Delivered,
 		drift: &Drift,
 		grace: Duration,
-		ended: bool,
+		ended: (bool, bool),
 	) -> bool {
 		let Some(previous) = self.at else {
 			return false;
@@ -2036,12 +2016,7 @@ impl Misses {
 		let low = id.0;
 		let top = newest;
 		let first = judged_to.saturating_add(1).max(low);
-		let start = state.data.upstream.start.key().unwrap_or(0);
-		let unasked = state.data.upstream.fills_from_start
-			|| !matches!(state.data.upstream.start, super::FeedStart::Resolved { .. })
-				&& state.data.upstream.anchors.received()
-				&& named.is_none_or(|named| named >= start);
-		if unasked && start > 0 && first < start {
+		if !state.unasked(first..u64::MAX, named, &drift.asked).is_empty() {
 			return false;
 		}
 		let drops_rev = state.data.drops.changes.revision();
@@ -3251,17 +3226,56 @@ impl TrackState {
 				&& (taken.contains(last) || self.data.lookup.get(&last).is_some_and(|slot| slot.is_walked())))
 	}
 
-	/// The start below which only a fill delivers to this received copy, for a reader whose
-	/// ranges name `named` lowest: the one its publisher declared, unless the reader asks no fills
-	/// there, as below one not resolved from a budget that its ranges name nothing under.
-	pub(super) fn fills_below(&self, named: Option<u64>) -> Option<u64> {
+	/// The runs of `keys` below the feed's start that a reader asks no fill for, when its ranges
+	/// name `named` lowest and it asked for the budget `asked`, before any max age clamps it.
+	///
+	/// Below a start its publisher resolved from a budget, which an update may have changed
+	/// in flight, every older group is history a fill may still find. A feed that began at
+	/// the live edge or the floor the copy asked for leaves older groups as history only a
+	/// reader naming them asked for, and so does a wire whose fills carry no budget.
+	///
+	/// A feed whose end is known re-offers nothing, so only a fill can bring what an earlier
+	/// live join left out. A reader asking for unlimited history there needs no budget to judge
+	/// it by, while a finite one stays behind the start.
+	pub(super) fn unasked(&self, keys: ops::Range<u64>, named: Option<u64>, asked: &Budget) -> RangeSet<u64> {
+		let mut unasked = RangeSet::new();
 		let upstream = &self.data.upstream;
-		let start = match upstream.start {
-			super::FeedStart::Resolved { start, .. } => start,
-			super::FeedStart::Declared(start) if named.is_some_and(|named| named < start) => start,
-			_ => return None,
+		let start = upstream.start.key().unwrap_or(0);
+		let below = keys.start..keys.end.min(start);
+		let fillable = !upstream.fills_from_start
+			&& (matches!(upstream.start, super::FeedStart::Resolved { .. })
+				|| !upstream.anchors.received()
+				|| named.is_some_and(|named| named < start));
+		if below.is_empty() || fillable {
+			return unasked;
+		}
+		let left_out = matches!(
+			upstream.start,
+			super::FeedStart::Declared(_) | super::FeedStart::Resolved { limited: true, .. }
+		);
+		// With nothing unlimited asked, no run needs a look of its own.
+		if self.final_key().is_none() || !left_out || asked.widest() != Duration::MAX {
+			unasked.insert(below);
+			return unasked;
+		}
+		for (run, budget) in asked.runs(below) {
+			if budget != Duration::MAX {
+				unasked.insert(run);
+			}
+		}
+		unasked
+	}
+
+	/// The start below which only a fill delivers to this received copy, for a reader whose
+	/// ranges name `named` lowest and ask for the budget `asked`: the one its publisher declared,
+	/// unless the reader asks no fill for anything there; see [`Self::unasked`].
+	pub(super) fn fills_below(&self, named: Option<u64>, asked: &Budget) -> Option<u64> {
+		let upstream = &self.data.upstream;
+		let (super::FeedStart::Resolved { start, .. } | super::FeedStart::Declared(start)) = upstream.start else {
+			return None;
 		};
-		(upstream.anchors.received() && !upstream.fills_from_start).then_some(start)
+		let asks = || self.unasked(0..start, named, asked).gaps(&(0..start)).next().is_some();
+		(upstream.anchors.received() && asks()).then_some(start)
 	}
 
 	/// For a window ending at `bound`, the last key whose hole is a miss at once however far
@@ -3448,8 +3462,9 @@ impl TrackState {
 		}
 		// The upstream accounted for a received stale run, so the feed brings none of it unless
 		// a new upstream subscription supersedes the run. Where only the feed's re-offer reaches
-		// what a budget left out, a wider reader's budget has the upstream send it again.
-		let reoffered = self.data.upstream.fills_from_start && !fetch;
+		// what a budget left out, a wider reader's budget has the upstream send it again, until
+		// the feed's end is known.
+		let reoffered = self.data.upstream.fills_from_start && !fetch && self.final_key().is_none();
 		for (run, given) in self.data.drops.map.overlapping(&hole) {
 			if given.stale_budget().is_some() && !reoffered {
 				let run = run.start.max(hole.start)..run.end.min(hole.end);

@@ -3328,3 +3328,148 @@ test("fill: an unread handler holds a live join within its budget", async () => 
 		broadcast.close();
 	}
 });
+
+// A copy serving groups 3.. of a track, as a session feeds one whose fills cannot carry a reader's
+// budget: a lite-06 wire resolves its start from the budget (`fills`), a bare-keyed IETF one declares
+// it. The final group is still open, or with `landed` false yet to land. Mirrors the Rust `fed_from_the_live_edge`.
+function fedFromTheLiveEdge(fills: boolean, landed = true) {
+	const broadcast = new BroadcastProducer();
+	const track = defined(
+		broadcast.createTrack("video", { ...(fills ? { timescale: Timescale.MILLI } : {}), maxAge: null }),
+	);
+	const at = (key: bigint) => (fills ? Timestamp.fromMillis(Number(key)) : Timestamp.unscaled(key));
+	hooks.receiveTrack(track, fills ? { fillsFromStart: true, resolvesStart: true } : {});
+	const requests = track.requests();
+	const asked: FillGroups[] = [];
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) asked.push(fill);
+	})();
+	hooks.startTrack(track, fills ? { start: 3n, limited: true } : { start: 3n });
+	if (landed)
+		hooks.receiveGroup(track, { start: 3n, offset: 0 }).writeFrame({ payload: enc.encode("3"), timestamp: at(3n) });
+	return {
+		track,
+		asked,
+		at,
+		/** The groups each fill asked for spans. */
+		spans: () => asked.map((fill) => [fill.start, fill.end]),
+		end: (group = 4n) => hooks.endTrack(track, { group, frame: 0 }),
+		close() {
+			requests.close();
+			broadcast.close();
+		},
+	};
+}
+
+// The feed re-offers what a widened budget reaches only while it lives: once it declares the track's
+// end, even with a final group still in flight, an unlimited reader asks a fill for the history below
+// its start, whether it arrived before the end or after.
+for (const fills of [false, true]) {
+	for (const [early, final] of [
+		[false, 4n],
+		[false, 5n],
+		[true, 4n],
+		[true, 5n],
+	] as const) {
+		test(`fill: an unlimited reader fills below an ended feed's start (fills=${fills}, early=${early}, end=${final})`, async () => {
+			const clock = manual();
+			const { track, spans, end, close } = fedFromTheLiveEdge(fills);
+			if (!early) end(final);
+			const reader = track.subscribe({ ranges: [{}] });
+			expect((await clock.drive(reader.recvGroup()))?.start).toBe(3n);
+			const next = reader.recvGroup().catch(() => undefined);
+			if (early) {
+				expect(await settlesWithin(next, clock)).toBe(false);
+				expect(spans()).toEqual([]);
+				end(final);
+			}
+			expect(await settlesWithin(next, clock)).toBe(false);
+			expect(spans()).toEqual([[0n, 3n]]);
+			reader.close();
+			close();
+		});
+	}
+
+	// An ordered reader waits for the history it asks below an ended feed's start before anything else
+	// lands, rather than passing it for the group it holds.
+	test(`fill: an ordered reader waits for history below an ended feed's start (fills=${fills})`, async () => {
+		const clock = manual();
+		const { track, asked, at, spans, end, close } = fedFromTheLiveEdge(fills);
+		end();
+		const reader = track.subscribe({ ranges: [{ order: "ascending" }] }).ordered();
+		const first = reader.nextGroup();
+		expect(await settlesWithin(first, clock)).toBe(false);
+		expect(spans()).toEqual([[0n, 3n]]);
+		const [fill] = asked;
+		for (let key = 0n; key < 3n; key++) {
+			const group = defined(fill.accept(key));
+			group.writeFrame({ payload: enc.encode(`${key}`), timestamp: at(key) });
+			group.finish();
+		}
+		fill.close();
+		expect((await clock.drive(first))?.start).toBe(0n);
+		for (const key of [1n, 2n, 3n]) expect((await clock.drive(reader.nextGroup()))?.start).toBe(key);
+		reader.close();
+		close();
+	});
+}
+
+// A finite reader's budget still cannot be judged below an ended feed's start on a wire whose fills
+// cannot carry it, so it asks nothing there, alone or beside an unlimited range that asks its own groups.
+test("fill: a finite reader fills nothing below an ended feed's start", async () => {
+	const clock = manual();
+	const live = { start: { live: { min: null, max: Duration.secs(30) } } };
+	for (const [ranges, asked] of [
+		[[live], []],
+		[[{ end: 1n }, live], [[0n, 2n]]],
+	] as const) {
+		const { track, spans, end, close } = fedFromTheLiveEdge(true);
+		end();
+		const reader = track.subscribe({ ranges: [...ranges] });
+		expect((await clock.drive(reader.recvGroup()))?.start).toBe(3n);
+		await settlesWithin(
+			reader.recvGroup().catch(() => undefined),
+			clock,
+		);
+		expect(spans()).toEqual(asked.map((run) => [...run]));
+		reader.close();
+		close();
+	}
+});
+
+// A bounded unlimited read below an ended feed's start asks for its groups with nothing landed on the
+// copy yet. While the feed runs it asks nothing.
+for (const fills of [false, true]) {
+	for (const ended of [false, true]) {
+		test(`fill: a bounded read below a feed's start before anything lands (fills=${fills}, ended=${ended})`, async () => {
+			const clock = manual();
+			const { track, spans, end, close } = fedFromTheLiveEdge(fills, false);
+			if (ended) end();
+			const reader = track.subscribe({ ranges: [{ end: 2n }] });
+			const next = reader.recvGroup().catch(() => undefined);
+			expect(await settlesWithin(next, clock)).toBe(false);
+			expect(spans()).toEqual(ended ? [[0n, 3n]] : []);
+			reader.close();
+			close();
+		});
+	}
+}
+
+// History a fill refuses below an ended feed's start is given up at once, though a final group is
+// still in flight: the feed re-offers nothing, so no grace is waited out.
+test("fill: refused history below an ended feed's start settles at once", async () => {
+	const clock = manual();
+	const { track, asked, end, close } = fedFromTheLiveEdge(true);
+	end(5n);
+	const reader = track.subscribe({ ranges: [{ order: "ascending" }] }).ordered();
+	const first = reader.nextItem();
+	expect(await settlesWithin(first, clock)).toBe(false);
+	const [fill] = asked;
+	fill.dropGroups(0n, 3n);
+	fill.close();
+	expect(await settlesWithin(first, clock)).toBe(true);
+	expect(await first).toMatchObject({ kind: "gap", start: 0n, end: 3n });
+	expect(await reader.nextItem()).toMatchObject({ kind: "group", group: { start: 3n } });
+	reader.close();
+	close();
+});

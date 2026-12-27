@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, onTestFinished, spyOn, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, timeout } from "@moq/clock";
 import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
@@ -168,6 +168,33 @@ test("an IETF close ends the grace for an unknown stream count", async () => {
 		await client.closed;
 		await clock.advance(Duration.ZERO);
 		expect(track.closed.peek()).toBeNull();
+	} finally {
+		track.close();
+		remote.close();
+		client.abort();
+		server.abort();
+	}
+});
+
+test("a track ending without END_OF_TRACK ends its readers", async () => {
+	const clock = manual();
+	const version = Ietf.Version.DRAFT_18;
+	const pair = createMockTransportPair(Ietf.ALPN.DRAFT_18);
+	spyOn(Publisher.prototype, "runSubscribe").mockImplementation(async (msg, stream) => {
+		await Message.write(stream.writer, SubscribeOk.id, new SubscribeOk({ trackAlias: msg.requestId }), version);
+		const done = new PublishDone({ statusCode: PublishDoneStatus.TRACK_ENDED, reasonPhrase: "" });
+		await Message.write(stream.writer, PublishDone.id, done, version);
+		stream.writer.close();
+	});
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ url, transport: pair.server }),
+	]);
+	const remote = wireOf(client).consume(Path.from("room"));
+	const track = remote.track("video").subscribe().ordered();
+	try {
+		// Past the grace for the stream count it never gave, with the session still open.
+		expect(await clock.drive(timeout(Duration.secs(60), track.nextGroup()))).toBeUndefined();
 	} finally {
 		track.close();
 		remote.close();

@@ -58,7 +58,9 @@ pub(super) struct Upstream {
 	pub(super) anchors: Anchors,
 	/// Whether readers ask no fills below `start`: its publisher resolved it from the
 	/// budget, but neither this copy's timestamps nor a fill can judge an older group against
-	/// a reader's budget. A widened budget reaches lower groups through the feed's re-offer.
+	/// a reader's budget. A widened budget reaches lower groups through the feed's re-offer,
+	/// or once the feed's end is known, an unlimited one through a fill: see
+	/// [`TrackState::unasked`](super::TrackState::unasked).
 	pub(super) fills_from_start: bool,
 	/// Whether readers start a time at the group starting there, held or not: the wire's
 	/// publisher starts one at the first group at or after it, and a copy holding part of the

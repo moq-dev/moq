@@ -767,7 +767,7 @@ impl Subscriber {
 		// to ask for these. The first to land, a drop, or the track's end wakes the read. One whose
 		// read ends asks below the start with no landing: only what it has yet to judge there is
 		// unasked. Below a start that is not resolved it asks only for ranges naming a group there,
-		// as `Misses::judge` does.
+		// or for unlimited history once the feed's end is known, as `Misses::judge` does.
 		let upstream = &state.data.upstream;
 		let named = cursor.filter.window.named();
 		let asks = match upstream.start {
@@ -777,12 +777,16 @@ impl Subscriber {
 			}),
 		};
 		if upstream.anchors.received()
-			&& asks && state.data.max_key.is_none_or(|newest| newest < groups.start)
+			&& state.data.max_key.is_none_or(|newest| newest < groups.start)
 			&& !state.outcome.is_released()
 		{
-			let end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
 			let window = &cursor.filter.window;
-			let asked = (state.fills_below(named).filter(|_| window.end().is_some()))
+			let budget = window.budget();
+			let mut end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
+			if !asks {
+				end = end.min(upstream.start.key().unwrap_or(0));
+			}
+			let asked = (state.fills_below(named, &budget).filter(|_| window.end().is_some()))
 				.map_or(groups.start, |start| start.clamp(groups.start, end.max(groups.start)));
 			let mut unasked = Vec::new();
 			let mut from = groups.start;
@@ -794,8 +798,10 @@ impl Subscriber {
 				}
 			}
 			unasked.push(asked..end);
-			let runs = (unasked.into_iter())
+			let left_out = state.unasked(groups.start..end.max(groups.start), named, &budget);
+			let runs = (unasked.iter())
 				.filter(|run| !run.is_empty())
+				.flat_map(|run| left_out.gaps(run))
 				.map(|run| run.start..=run.end - 1);
 			if first_open(runs, |key| state.hole_end(key, true)).is_some() {
 				return true;

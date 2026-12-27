@@ -57,7 +57,7 @@ Public API: none. Wire: reuse `END_OF_NON_EXISTENT_RANGE` (`0x8C`), `PRIOR_GROUP
 
 - [#14397](https://github.com/moq-dev/moq/issues/14397) - the full cold-relay fix requires Step 2
 - [/quest/0.22.x/ietf-draft22-sparse-fetch-tail-publish.md](/quest/0.22.x/ietf-draft22-sparse-fetch-tail-publish.md) - enable draft-20/22 publishers after the JS release
-- [/quest/0.22.0/history-after-live-edge-read.md](/quest/0.22.0/history-after-live-edge-read.md) - independent ended-track history floor
+- [#14562](https://github.com/moq-dev/moq/pull/14562) - independent ended-track history floor
 - [#11602](https://github.com/moq-dev/moq/pull/11602) - timed ends touching the same publisher paths
 - [#14384](https://github.com/moq-dev/moq/pull/14384) - MPEG-TS export work that surfaced the sparse FETCH issue
 - [#12725](https://github.com/moq-dev/moq/pull/12725) - relay range FETCH upstream source

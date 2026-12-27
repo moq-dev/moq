@@ -29,4 +29,3 @@ Public API: `0.23` unified `moq-cli --metrics` schema (breaking for existing `--
 ## Related
 
 - [Revert #14478, #14384, #14382, and #14439](/quest/0/revert-gateways-cli-and-relay-push.md) - reverts `#14478`, `#14384`, and `#14382` before `0.22` release
-- [Allow independent Range::ALL history reads after a finished Start::LATEST read](/quest/0.22.0/history-after-live-edge-read.md) - prerequisite `moq-net` history read fix

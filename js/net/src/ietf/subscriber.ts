@@ -43,7 +43,7 @@ import { closeUnwanted } from "../util/announce.ts";
 import { Count } from "../util/count.ts";
 import { Deadline } from "../util/deadline.ts";
 import { abandoned as demandAbandoned, isAbandoned, unwanted } from "../util/demand.ts";
-import { min } from "../util/key.ts";
+import { min, UNBOUNDED } from "../util/key.ts";
 import { LIMITS, type Limits, SlotMap, Slots } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import { bounded, latestAt, placedAsTimes, rangesPolicy, wireHeld, wireSpan } from "../window.ts";
@@ -260,6 +260,8 @@ export class Subscriber {
 	#edges: Edges;
 	// Track producers currently owned by this session, so teardown can abort each with its fatal error.
 	#tracks = new Set<track.Producer>();
+	// Those whose subscription ended cleanly, with whether a fill still owes them history.
+	#ended = new Map<track.Producer, () => boolean>();
 	// Keep each response until its terminal state has been applied to the track.
 	#responses = new Map<Promise<void>, Tail>();
 	#streamsEnded = false;
@@ -597,8 +599,18 @@ export class Subscriber {
 	/** Abort every track this session is receiving. */
 	close(err: Error): void {
 		this.#aliases.close(err);
-		for (const producer of this.#tracks) hooks.abortTrack(producer, err);
+		for (const producer of this.#tracks) {
+			if (this.#ended.has(producer)) this.#closeEnded(producer, err);
+			else hooks.abortTrack(producer, err);
+		}
 		this.#tracks.clear();
+	}
+
+	// Close a copy that outlived its subscription. One owed no history is whole as it stands; otherwise
+	// its readers get `err`, though the track ended, rather than take what they have for all of it.
+	#closeEnded(producer: track.Producer, err: Error): void {
+		if (this.#ended.get(producer)?.()) hooks.cutTrack(producer, err);
+		else hooks.releaseTrack(producer);
 	}
 
 	/** Wait for subscription responses and their counted data streams to settle. */
@@ -1148,11 +1160,18 @@ export class Subscriber {
 
 		const producer = subscription.track;
 		this.#tracks.add(producer);
-		void hooks.trackReleased(producer).then(() => this.#tracks.delete(producer));
-		if (state.requests) void this.#runFills(broadcast, producer, state.requests, valid);
+		void hooks.trackReleased(producer).then(() => {
+			this.#tracks.delete(producer);
+			this.#ended.delete(producer);
+		});
+		// How many fills are being fetched.
+		const fetches = new Signal(0);
+		if (state.requests) void this.#runFills(broadcast, producer, state.requests, valid, undefined, fetches);
 		let disposeGrant: Dispose | undefined;
 		// Ends the joining FETCH with the subscription.
 		const joining = new AbortController();
+		// Whether the publisher ended the track, which leaves only its history to serve.
+		let ended = false;
 		const processed = Promise.withResolvers<void>();
 		this.#responses.set(processed.promise, subscription.tail);
 		try {
@@ -1229,8 +1248,18 @@ export class Subscriber {
 				console.info(`subscription no longer authorized: broadcast=${broadcast} track=${request.name}`);
 				hooks.abortTrack(producer, refused);
 			} else {
+				// The feed never brings the history below a live join, so an ended copy keeps serving fills.
+				ended = !known && terminal === publisherEnded;
+				if (ended) {
+					this.#ended.set(
+						producer,
+						() => fetches.peek() > 0 || hooks.fillsOwe(producer, 0n, UNBOUNDED).length > 0,
+					);
+					hooks.settleTail(producer);
+					if (hooks.trackFinished(producer)) hooks.finishReaders(producer);
+				}
 				// Only a received end declares one; a copy nobody wants anymore is released, not finished.
-				if (!known) hooks.releaseTrack(producer);
+				else if (!known) hooks.releaseTrack(producer);
 			}
 
 			// Closing settled `done`, so an update still being written finishes and nothing starts
@@ -1267,18 +1296,48 @@ export class Subscriber {
 			// reclaimed the alias and installed its own timescale.
 			if (this.#aliases.retire(trackAlias, binding)) this.#timing.delete(trackAlias);
 		}
+		if (ended) await this.#serveEnded(broadcast, producer, fetches);
+	}
+
+	// Keep a copy whose subscription ended serving fills for as long as anyone wants it, as the Rust
+	// subscriber's `idle` does: a reader may only ask for the history it misses after the track ended.
+	async #serveEnded(broadcast: Path.Valid, producer: track.Producer, fetches: Getter<number>): Promise<void> {
+		const released = hooks.trackReleased(producer);
+		const revoke = () => {
+			if (this.#denied(broadcast)) this.#closeEnded(producer, unauthorized(broadcast));
+		};
+		const revoked = changes(this.#grant)?.subscribe(revoke);
+		// The grant may have shrunk since the subscription's own watcher last mattered.
+		revoke();
+		try {
+			const demand = producer.demand();
+			// Without a declared end only the release ends its readers, so it waits for no more than the
+			// history already asked.
+			const serving = () => hooks.trackFinished(producer) || this.#ended.get(producer)?.();
+			while (released.peek() === undefined && demand.wanted.peek() && serving())
+				await Signal.race(demand.wanted, released, fetches);
+			hooks.releaseTrack(producer);
+		} finally {
+			revoked?.();
+		}
 	}
 
 	#needsLive(producer: track.Producer, edge: bigint): boolean {
-		if (hooks.trackFinished(producer) || !hooks.subscribing(producer).peek()) return false;
+		return !hooks.trackFinished(producer) && this.#wantsLive(producer, edge);
+	}
+
+	#wantsLive(producer: track.Producer, edge: bigint): boolean {
+		if (!hooks.subscribing(producer).peek()) return false;
 		const ranges = hooks.requested(producer).peek()?.ranges ?? [];
 		if (!bounded(ranges)) return true;
 		// Every range ends, at a time, so the end is known.
 		return (wireSpan(ranges).end ?? 0n) > edge;
 	}
 
+	// An end the feed declares meanwhile stops nothing: its last groups may still be on their way, and
+	// PUBLISH_DONE follows once they are all sent.
 	async #historyOnly(producer: track.Producer, edge: bigint): Promise<void> {
-		while (this.#needsLive(producer, edge) && hooks.trackReleased(producer).peek() === undefined) {
+		while (this.#wantsLive(producer, edge) && hooks.trackReleased(producer).peek() === undefined) {
 			await Signal.race(hooks.requested(producer), hooks.subscribing(producer), hooks.trackReleased(producer));
 		}
 	}
@@ -1421,6 +1480,7 @@ export class Subscriber {
 		requests: Requests,
 		valid?: AbortSignal,
 		learning?: Learning,
+		fetches: Signal<number> | undefined = learning?.fetches,
 	) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
@@ -1467,10 +1527,10 @@ export class Subscriber {
 				};
 				const job = run();
 				jobs.add(job);
-				learning?.fetches.set(jobs.size);
+				fetches?.set(jobs.size);
 				void job.then(() => {
 					jobs.delete(job);
-					learning?.fetches.set(jobs.size);
+					fetches?.set(jobs.size);
 				});
 			}
 		} catch (cause) {

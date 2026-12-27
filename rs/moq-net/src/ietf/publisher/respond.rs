@@ -812,6 +812,8 @@ pub(super) struct FetchRangeWrite {
 	pub(in crate::ietf::publisher) current: Option<FetchGroupWrite>,
 	/// The group of the stream's prior entry, which the next one's Group ID counts from.
 	pub(in crate::ietf::publisher) prior: Option<u64>,
+	/// What the last group written left of its budget, so many short groups yield as one long one does.
+	budget: kio::coop::Budget,
 }
 
 impl FetchRangeWrite {
@@ -840,6 +842,7 @@ impl FetchRangeWrite {
 			_feed: feed,
 			current: None,
 			prior: None,
+			budget: kio::coop::Budget::new(32),
 		}
 	}
 
@@ -906,6 +909,7 @@ impl FetchRangeWrite {
 				if write.prior.is_some() {
 					self.prior = Some(write.key);
 				}
+				self.budget = write.budget.clone();
 				self.current = None;
 			}
 			let found = match &mut self.below {
@@ -943,6 +947,7 @@ impl FetchRangeWrite {
 				}
 			};
 			write.previous_group = self.prior;
+			write.budget = self.budget.clone();
 			self.current = Some(write);
 		}
 	}

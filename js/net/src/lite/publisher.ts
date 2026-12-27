@@ -3146,6 +3146,16 @@ export class Publisher {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
+						// None of what the range asks for exists, which a start past it says: the subscriber ends
+						// a bounded read on that, and an update may still raise the cap to the groups above.
+						if (
+							answer.kind === "waiting" &&
+							bounds.endGroup !== undefined &&
+							hooks.sourceStart(track) !== "pending"
+						) {
+							if (!(await resolveStart(bounds.endGroup + 1n, undefined))) return false;
+							continue;
+						}
 						if (
 							keepsSubscribeOpen(this.version) &&
 							peerFin &&

@@ -1163,12 +1163,13 @@ export interface StagedTrack {
  * budget picked that start. On a wire whose fills and timestamps cannot judge an older group
  * against that budget (`fillsFromStart`, lite-06), readers fill nothing below the start, and a
  * widened budget reaches lower groups through the feed's re-offer. Anywhere else, a reader fills
- * below the start only the groups its ranges name.
+ * below the start only the groups its ranges name. Once the feed's end is known it re-offers nothing,
+ * so a reader asking for unlimited history fills below the start on any wire.
  */
 export interface FillStarts {
 	/** The wire's start is resolved from the subscriber's budget: lite SUBSCRIBE_START from lite-06. */
 	resolvesStart?: boolean;
-	/** Readers ask no fills below the start at all. */
+	/** Readers ask no fills below the start while the feed runs, and only unlimited ones after. */
 	fillsFromStart?: boolean;
 }
 
@@ -2081,6 +2082,11 @@ interface Hooks {
 	 * readers saw as a clean end. Mirrors the Rust crate-private `track::Consumer::aborted`.
 	 */
 	trackAborted: (subscriber: Subscriber) => Error | undefined;
+	/**
+	 * Whether a subscriber's copy closed with an error, even past an end that already settled its public
+	 * `closed` cleanly; see {@link cutTrack}. Assigned by `track.ts`.
+	 */
+	cutOff: (subscriber: Subscriber) => boolean;
 	/** The error the subscriber's track gave `key` up with, if it did, and what changes it. */
 	givenUp: (subscriber: Subscriber, key: bigint, lost?: boolean) => { error?: Error; changed: Getter<unknown>[] };
 	/**

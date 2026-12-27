@@ -1379,8 +1379,8 @@ let joinFloor: (producer: Producer) => bigint | "pending" | undefined;
 // The first group the producer's feed vouches for; see `Producer.#vouchedFeed`.
 let vouchedFeed: (producer: Producer) => bigint | "pending" | undefined;
 let knowsEdge: (producer: Producer) => boolean;
-// The lowest group a reader naming `named` asks a fill for; see `Producer.#fillFloor`.
-let fillFloor: (producer: Producer, named: bigint | undefined) => bigint | undefined;
+// The runs a reader naming `named` under the budget `asked` asks no fill for; see `Producer.#unasked`.
+let unaskedRuns: (producer: Producer, named: bigint | undefined, asked: Budget) => Run[];
 // The keys of the groups the producer caches, sorted: what time starts and live joins resolve
 // against, as the Rust `TrackState::lookup` keys; assigned in its static block.
 let keysOf: (producer: Producer) => readonly bigint[];
@@ -2815,7 +2815,7 @@ export class Producer {
 		sourceStart = (producer) => producer.#wire?.served && producer.#feedStart();
 		joinFloor = (producer) => (producer.#wire?.served?.limited ? undefined : sourceStart(producer));
 		vouchedFeed = (producer) => producer.#wire?.served && producer.#vouchedFeed();
-		fillFloor = (producer, named) => producer.#fillFloor(named);
+		unaskedRuns = (producer, named, asked) => producer.#unasked(named, asked);
 		keysOf = (producer) => producer.#keys;
 		stampsOf = (producer) => producer.#stamps;
 		departedOf = (producer) => producer.#departed;
@@ -5240,7 +5240,7 @@ export class Producer {
 	// the oldest group) asks a fill for, or undefined for no bound. Below a start resolved from
 	// the budget, each reader fills what its own budget reaches; otherwise only what its ranges
 	// name; and never on a wire whose fills cannot judge a group by that budget. Mirrors the
-	// Rust `Misses::judge`. Fetches are never bounded by it.
+	// Rust `TrackState::unasked`, with #unasked. Fetches are never bounded by it.
 	#fillFloor(named: bigint | undefined): bigint | undefined {
 		const wire = this.#wire;
 		if (!wire) return undefined;
@@ -5256,6 +5256,26 @@ export class Producer {
 			served.requested === this.#requestedStart();
 		if (resolved) return undefined;
 		return named === undefined || named >= start ? start : undefined;
+	}
+
+	// The runs below where the feed starts that a reader asks no fill for, lowest first, when its
+	// ranges name `named` (as #fillFloor takes it) and it asked for the budget `asked`, before any max
+	// age clamps it: all of them while the feed runs.
+	//
+	// A feed whose end is known re-offers nothing, so only a fill can bring what an earlier live join
+	// left out. A reader asking for unlimited history there needs no budget to judge it by, while a
+	// finite one stays behind the start. Mirrors the Rust `TrackState::unasked`.
+	#unasked(named: bigint | undefined, asked: Budget): Run[] {
+		const start = this.#fillFloor(named);
+		if (start === undefined) return [];
+		const { starts, served } = this.#wire ?? {};
+		// A start resolved for an unlimited subscription left nothing out, and a pending one is unknown.
+		const everything = starts?.fillsFromStart && starts.resolvesStart && served?.limited === false;
+		// With nothing unlimited asked, no run needs a look of its own.
+		const finite = asked.widest() < NO_MAX_DELAY;
+		if (this.#state.end.peek() === undefined || everything || finite || this.#vouchedFeed() === "pending")
+			return [{ start: 0n, end: start }];
+		return asked.runs(0n, start).flatMap(([run, budget]) => (budget < NO_MAX_DELAY ? [run] : []));
 	}
 
 	// A copy whose wire names every start owes its tail until its session settles it: that
@@ -7892,7 +7912,8 @@ export class Subscriber {
 			const scoped = scopedDrops(producer);
 			const timeline = this.#state.timeline;
 			// Below where the feed starts, only the history the copy's start rule leaves fillable.
-			const floor = fillFloor(producer, this.#window.start());
+			const unasked = unaskedRuns(producer, this.#window.start(), drift.named);
+			const floor = unasked[0]?.start === 0n ? unasked[0].end : undefined;
 			const { drops, refused } = this.#state;
 			// A reader that reports what it gives up still names each miss the walk passed as old.
 			const low = max(floor === undefined ? start : max(start, floor), this.#reports ? walked : passed);
@@ -7914,7 +7935,10 @@ export class Subscriber {
 			const seen: Run[] = [];
 			// The misses past the budget, which no fill is asked for.
 			const old: DropRun[] = [];
-			const unjudged = this.#unjudged;
+			// A finite range above unlimited history stays unasked, and unjudged, whatever is asked around it.
+			const unjudged = unasked.some((run) => run.end > low)
+				? subtractRuns(this.#unjudged, unasked)
+				: this.#unjudged;
 			const ended = wireFed(producer) && this.#state.end.peek()?.tail === "settled";
 			// What the feed still owes, found in one pass for every run judged below.
 			let owing: (Run & { folds?: Instant })[] | undefined;
@@ -8153,12 +8177,13 @@ export class Subscriber {
 		return max(max(edge, quiet ?? edge), ownDroppedEdge(producer) ?? edge);
 	}
 
-	// The start below which only a fill delivers to this received copy, where this reader asks one:
-	// the one its publisher declared. Mirrors the Rust `TrackState::fills_below`.
+	// The start below which only a fill delivers to this received copy, where this reader asks one for
+	// anything there: the one its publisher declared. Mirrors the Rust `TrackState::fills_below`.
 	#fillsBelow(producer: Producer): bigint | undefined {
-		if (fillFloor(producer, this.#window.start()) !== undefined) return undefined;
 		const feed = vouchedFeed(producer);
-		return typeof feed === "bigint" ? feed : undefined;
+		if (typeof feed !== "bigint") return undefined;
+		const unasked = unaskedRuns(producer, this.#window.start(), this.#window.budget());
+		return unasked.length === 0 || runGaps(unasked, 0n, feed).length > 0 ? feed : undefined;
 	}
 
 	// Whether this received copy has yet to ask a fill for a key of `[start, end)` it would ask for: a
@@ -8168,12 +8193,13 @@ export class Subscriber {
 	#yetToAsk(start: bigint, end: bigint): boolean {
 		const producer = this.#state.producer;
 		if (!producer || !receivedCopy(producer) || this.#state.closed.peek() !== undefined) return false;
-		const floor = fillFloor(producer, this.#window.start());
+		const unasked = unaskedRuns(producer, this.#window.start(), this.#window.budget());
 		const drops = this.#state.drops;
-		const runs = this.#window.missable(
-			max(max(start, floor ?? 0n), this.#fillHorizon(producer)),
+		const missable = this.#window.missable(
+			max(start, this.#fillHorizon(producer)),
 			min(end, this.#finalKey() ?? end),
 		);
+		const runs = unasked.length === 0 ? missable : subtractRuns([...missable], unasked);
 		return firstOpen(runs, (key) => holeEnd(drops, key, true)) !== undefined;
 	}
 
@@ -9228,6 +9254,7 @@ export class Subscriber {
 			return held;
 		};
 		hooks.trackAborted = (subscriber) => subscriber.#state.aborted;
+		hooks.cutOff = (subscriber) => subscriber.#state.closed.peek() instanceof Error;
 		hooks.judgedUnder = (subscriber) => {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);

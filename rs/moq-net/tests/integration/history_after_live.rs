@@ -1,0 +1,337 @@
+#![cfg(feature = "async")]
+
+//! An independent history read after a finished live-edge read gets every retained group, whatever
+//! wire each hop speaks: the feed that served the live edge has ended, so only a fill brings what
+//! it left out. Mirrors `js/net/src/history_after_live.test.ts`.
+
+use std::time::Duration;
+
+use moq_net::frame::Frame;
+use moq_net::track::{Info, Item, Order, Range, Start, Subscription};
+use moq_net::{Error, StreamError, Timescale, Timestamp, Version, origin, track};
+
+use crate::WithMax as _;
+use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, peer, spawn};
+use crate::support::keys;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Groups of 5 frames, one group every 200 ms, keyed by the microsecond each starts at.
+const FIRST: u64 = 60_000_000;
+const STEP: u64 = 200_000;
+const FRAMES: u64 = 5;
+
+/// 40 s of groups, through key 99_800_000.
+const GROUPS: u64 = 200;
+
+fn origin(hop: u64) -> origin::Producer {
+	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (origin, driver) = origin::Producer::new(config);
+	spawn(driver);
+	origin
+}
+
+/// A finished track read over a chain of sessions, its catalog still open.
+struct Chain {
+	/// The origin past each hop, publisher first.
+	origins: Vec<origin::Producer>,
+	_links: Vec<MockPair>,
+	_hold: Vec<Box<dyn std::any::Any>>,
+}
+
+/// What a read got: which group it started at, and how many groups and frames followed in order.
+#[derive(Debug, PartialEq, Eq)]
+struct Got {
+	first: Option<u64>,
+	groups: u64,
+	frames: u64,
+}
+
+/// Every frame of the groups from `first` through the last of `groups`.
+fn whole(groups: u64, first: u64) -> Got {
+	Got {
+		first: Some(first),
+		groups: groups - first,
+		frames: (groups - first) * FRAMES,
+	}
+}
+
+fn all() -> Subscription {
+	Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)])
+}
+
+fn latest() -> Subscription {
+	Subscription::default().with_ranges([Range::from(Start::LATEST)])
+}
+
+fn within(max: Duration) -> Subscription {
+	all().with_max(max)
+}
+
+impl Chain {
+	async fn new(hops: &[&str], groups: u64, passthrough: bool, max_age: Option<Duration>) -> Self {
+		let publisher = origin(1);
+		let route = publisher
+			.route("live", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let scale = (!passthrough).then_some(Timescale::MICRO);
+		let info = Info::default().with_timescale(scale).with_max_age(max_age);
+		let catalog = route.broadcast().create_track("catalog", Info::default()).unwrap();
+		let video = route.broadcast().create_track("video", info).unwrap();
+		route.announce().unwrap();
+		for key in (0..groups).map(|group| FIRST + group * STEP) {
+			let at = |frame: u64| match passthrough {
+				true => Timestamp::unscaled(key),
+				false => Timestamp::new(key + frame * STEP / FRAMES, Timescale::MICRO).unwrap(),
+			};
+			let mut group = video.append_group(Frame::new(at(0), &b"x"[..])).unwrap();
+			for frame in 1..FRAMES {
+				group.write_frame(Frame::new(at(frame), &b"x"[..])).unwrap();
+			}
+			group.finish().unwrap();
+		}
+		let finished = video.finish().unwrap();
+
+		let mut origins = vec![publisher];
+		let mut links = Vec::new();
+		for (hop, version) in hops.iter().enumerate() {
+			let version: Version = version.parse().unwrap();
+			let from = origins.last().unwrap().clone();
+			let to = origin(hop as u64 + 2);
+			links.push(match hop {
+				0 => {
+					let mut options = MockConnectOptions::new(version);
+					options.server_publish = Some(from.consume());
+					options.client_subscribe = Some(to.clone());
+					connect_mock(options).await
+				}
+				_ => peer(version, &from, &to).await,
+			});
+			origins.push(to);
+		}
+		Self {
+			origins,
+			_links: links,
+			_hold: vec![Box::new(catalog), Box::new(route), Box::new(finished)],
+		}
+	}
+
+	/// Subscribe past `hop` sessions.
+	async fn subscribe(&self, hop: usize, subscription: Subscription) -> track::Subscriber {
+		let consumer = self.origins[hop].consume();
+		let remote = consumer
+			.follow("live", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		remote.track("video").unwrap().subscribe(subscription).await.unwrap()
+	}
+
+	/// Read the ordered `subscription` past `hop` sessions to its end.
+	async fn read(&self, hop: usize, subscription: Subscription) -> Got {
+		let read = async {
+			let mut reader = self.subscribe(hop, subscription).await.ordered();
+			drain(&mut reader).await
+		};
+		kio::clock::timeout(TIMEOUT, read).await.expect("the read stalled")
+	}
+
+	/// Read the live edge past every session, waiting on where it started and ended.
+	async fn probe(&self) -> Got {
+		let read = async {
+			let mut probe = self.subscribe(self.origins.len() - 1, latest()).await.ordered();
+			assert!(probe.answered().await.unwrap().is_some());
+			probe.finished().await.unwrap();
+			drain(&mut probe).await
+		};
+		kio::clock::timeout(TIMEOUT, read).await.expect("the probe stalled")
+	}
+}
+
+/// Read `reader` to its end, each group following the last.
+async fn drain(reader: &mut track::Ordered) -> Got {
+	let mut got = Got {
+		first: None,
+		groups: 0,
+		frames: 0,
+	};
+	while let Some(mut group) = reader.next_group().await.unwrap() {
+		let index = (group.start - FIRST) / STEP;
+		let first = *got.first.get_or_insert(index);
+		assert_eq!(index, first + got.groups, "a group was skipped");
+		got.groups += 1;
+		while group.read_frame().await.unwrap().is_some() {
+			got.frames += 1;
+		}
+	}
+	got
+}
+
+async fn check(hops: &[&str], prewarmed: bool) {
+	for passthrough in [false, true] {
+		let case = format!("passthrough={passthrough}");
+		let chain = Chain::new(hops, GROUPS, passthrough, None).await;
+		if prewarmed {
+			assert_eq!(
+				chain.read(1, all()).await,
+				whole(GROUPS, 0),
+				"{case}: the relay's own read"
+			);
+		}
+		assert_eq!(chain.probe().await, whole(GROUPS, GROUPS - 1), "{case}: the live edge");
+		assert_eq!(chain.read(hops.len(), all()).await, whole(GROUPS, 0), "{case}: history");
+	}
+}
+
+/// One test per chain, so they run beside each other.
+macro_rules! history_after_a_finished_live_edge_read_gets_every_group {
+	($($name:ident: $hops:expr, prewarmed = $prewarmed:expr;)*) => {
+		mod history_after_a_finished_live_edge_read_gets_every_group {
+			$(
+				#[kio::test]
+				async fn $name() {
+					super::check(&$hops, $prewarmed).await;
+				}
+			)*
+		}
+	};
+}
+
+history_after_a_finished_live_edge_read_gets_every_group! {
+	lite06: ["moq-lite-06"], prewarmed = false;
+	lite07: ["moq-lite-07"], prewarmed = false;
+	draft18: ["moq-transport-18"], prewarmed = false;
+	draft22: ["moq-transport-22"], prewarmed = false;
+	lite07_cold_lite07: ["moq-lite-07", "moq-lite-07"], prewarmed = false;
+	lite07_warm_lite07: ["moq-lite-07", "moq-lite-07"], prewarmed = true;
+	lite07_cold_lite06: ["moq-lite-07", "moq-lite-06"], prewarmed = false;
+	lite07_warm_lite06: ["moq-lite-07", "moq-lite-06"], prewarmed = true;
+	lite07_cold_draft22: ["moq-lite-07", "moq-transport-22"], prewarmed = false;
+	lite06_cold_lite06: ["moq-lite-06", "moq-lite-06"], prewarmed = false;
+	lite06_warm_lite06: ["moq-lite-06", "moq-lite-06"], prewarmed = true;
+	lite06_cold_lite07: ["moq-lite-06", "moq-lite-07"], prewarmed = false;
+	lite06_warm_lite07: ["moq-lite-06", "moq-lite-07"], prewarmed = true;
+	draft22_warm_draft22: ["moq-transport-22", "moq-transport-22"], prewarmed = true;
+}
+
+/// A publisher's max age clamps an unlimited reader's budget to the one a finite reader asks, so
+/// only what each asked tells them apart: the finite one stays behind the live edge's start on a
+/// wire whose fills cannot carry a budget.
+#[kio::test]
+async fn a_publishers_max_age_leaves_history_unlimited() {
+	const AGE: Duration = Duration::from_secs(10);
+	const SHORT: u64 = 25;
+	for (version, finite) in [
+		("moq-lite-06", SHORT - 1),
+		("moq-lite-07", 0),
+		("moq-transport-18", SHORT - 1),
+		("moq-transport-22", SHORT - 1),
+	] {
+		let chain = Chain::new(&[version], SHORT, false, Some(AGE)).await;
+		assert_eq!(chain.probe().await, whole(SHORT, SHORT - 1), "{version}: the live edge");
+		// The finite read is unchanged by the end: IETF drafts keep their declared start here, though
+		// `@moq/net` fills what the budget reaches on those.
+		assert_eq!(
+			chain.read(1, within(AGE)).await,
+			whole(SHORT, finite),
+			"{version}: finite"
+		);
+		assert_eq!(chain.read(1, all()).await, whole(SHORT, 0), "{version}: unlimited");
+	}
+}
+
+/// A bounded history read below every group a finished track holds ends rather than waiting.
+#[kio::test]
+async fn a_bounded_read_below_a_finished_tracks_groups_ends() {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-18", "moq-transport-22"] {
+		let chain = Chain::new(&[version], 4, false, None).await;
+		let below = Subscription::default().with_ranges([keys(0..FIRST)]);
+		assert_eq!(chain.read(1, below).await.groups, 0, "{version}");
+	}
+}
+
+/// A finite lite-07 join over an ended IETF copy may find older groups past its budget, but the
+/// publisher names none of what the copy retains missing, so a later read gets it all.
+#[kio::test]
+async fn a_finite_join_over_an_ended_ietf_copy_loses_no_history() {
+	const SHORT: u64 = 25;
+	for version in ["moq-transport-18", "moq-transport-22"] {
+		for passthrough in [false, true] {
+			let case = format!("{version}, passthrough={passthrough}");
+			let chain = Chain::new(&[version, "moq-lite-07"], SHORT, passthrough, None).await;
+			assert_eq!(chain.probe().await, whole(SHORT, SHORT - 1), "{case}: the live edge");
+			let finite = async {
+				let mut reader = chain.subscribe(2, within(Duration::from_secs(1))).await.ordered();
+				let (mut got, mut missing) = (None, Vec::new());
+				while let Some(item) = reader.next_item().await.unwrap() {
+					match item {
+						Item::Group(group) => got = Some((group.start - FIRST) / STEP),
+						Item::Gap {
+							range,
+							error: Error::Stream(StreamError::NotFound),
+							..
+						} => {
+							missing.extend((0..SHORT).filter(|group| range.contains(&(FIRST + group * STEP))));
+						}
+						_ => {}
+					}
+				}
+				(got, missing)
+			};
+			let (got, missing) = kio::clock::timeout(TIMEOUT, finite)
+				.await
+				.expect("the finite read stalled");
+			assert!(missing.is_empty(), "{case}: {missing:?}");
+			assert_eq!(got, Some(SHORT - 1), "{case}");
+			assert_eq!(chain.read(2, all()).await, whole(SHORT, 0), "{case}: history");
+		}
+	}
+}
+
+/// A reader may take its time between subscribing and its first read, by which point the track
+/// ended: the copy still serves the history below where its feed started.
+#[kio::test]
+async fn a_first_read_after_the_track_ended_gets_its_history() {
+	const SHORT: u64 = 25;
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-18", "moq-transport-22"] {
+		let chain = Chain::new(&[version], SHORT, false, None).await;
+		let late = async {
+			let mut reader = chain.subscribe(1, all()).await.ordered();
+			reader.finished().await.unwrap();
+			kio::clock::sleep(Duration::from_secs(5)).await;
+			drain(&mut reader).await
+		};
+		let got = kio::clock::timeout(TIMEOUT, late).await.expect("the late read stalled");
+		assert_eq!(got, whole(SHORT, 0), "{version}");
+	}
+}
+
+/// As groups arrive the live edge comes first, leaving nothing unread while its history is fetched.
+#[kio::test]
+async fn an_arrival_read_gets_the_history_of_an_ended_track() {
+	const SHORT: u64 = 25;
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-18", "moq-transport-22"] {
+		for late in [false, true] {
+			let chain = Chain::new(&[version], SHORT, false, None).await;
+			let read = async {
+				let mut reader = chain
+					.subscribe(1, Subscription::default().with_ranges([Range::ALL]))
+					.await;
+				if late {
+					reader.finished().await.unwrap();
+					kio::clock::sleep(Duration::from_secs(5)).await;
+				}
+				let mut got = std::collections::BTreeSet::new();
+				while let Some(group) = reader.recv_group().await.unwrap() {
+					got.insert((group.start - FIRST) / STEP);
+				}
+				got
+			};
+			let got = kio::clock::timeout(TIMEOUT, read).await.expect("the read stalled");
+			assert_eq!(got.len() as u64, SHORT, "{version}, late={late}");
+		}
+	}
+}
