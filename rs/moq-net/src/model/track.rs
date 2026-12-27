@@ -1171,7 +1171,7 @@ pub(crate) use flight::{Held, Hold, Received};
 use futures_util::FutureExt;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use miss::{MissBench, MissRuns};
-pub use ordered::{Item, Ordered};
+pub use ordered::{Item, Ordered, OrderedFrame};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
 #[cfg(any(feature = "_fuzz", all(test, feature = "async")))]

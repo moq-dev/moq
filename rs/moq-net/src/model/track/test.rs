@@ -1025,6 +1025,145 @@ fn read_groups(mut next: impl FnMut(&kio::Waiter) -> Poll<Result<Option<group::C
 	groups
 }
 
+/// What an ordered frame read returns until it would wait or ends, as `group.index`.
+fn frames(ordered: &mut Ordered) -> Vec<String> {
+	let noop = kio::Waiter::noop();
+	let mut frames = Vec::new();
+	loop {
+		match ordered.poll_read_frame(&noop) {
+			Poll::Ready(Ok(Some(read))) => {
+				assert_eq!(read.frame.payload, &b"x"[..]);
+				assert_eq!(read.frame.timestamp.value(), read.group);
+				frames.push(format!("{}.{}", read.group, read.index));
+			}
+			Poll::Ready(Ok(None)) => frames.push("end".to_string()),
+			Poll::Ready(Err(err)) => frames.push(format!("error ({err})")),
+			Poll::Pending => frames.push("pending".to_string()),
+		}
+		if !frames.last().unwrap().contains('.') {
+			return frames;
+		}
+	}
+}
+
+/// An ordered frame read returns every frame of every group in order, passes empty groups, and
+/// ends with the track.
+#[test]
+fn ordered_frames_read_across_groups() {
+	let producer = track_producer("test", None);
+	let mut ordered = producer.subscribe(replay()).ordered();
+	framed(&producer, 0, 3).finish().unwrap();
+	framed(&producer, 1, 0).finish().unwrap();
+	framed(&producer, 2, 1).finish().unwrap();
+	framed(&producer, 5, 2).finish().unwrap();
+	assert_eq!(
+		frames(&mut ordered),
+		["0.0", "0.1", "0.2", "2.0", "5.0", "5.1", "pending"]
+	);
+	let _finished = producer.finish().unwrap();
+	assert_eq!(frames(&mut ordered), ["end"]);
+	assert_eq!(frames(&mut ordered), ["end"]);
+}
+
+/// A group ending early mid-read, whatever ended it, is read up to there and passed over for the
+/// next one, where a read of the group itself fails.
+#[test]
+fn ordered_frames_pass_a_group_that_ends_early() {
+	#[derive(Clone, Copy, Debug)]
+	enum End {
+		Superseded,
+		Evicted,
+		Aborted,
+	}
+	for end in [End::Superseded, End::Evicted, End::Aborted] {
+		let producer = track_producer("test", None);
+		// Only the budget of a default subscription gives up on a group as soon as it is superseded.
+		let subscription = match end {
+			End::Superseded => Subscription::default(),
+			End::Evicted | End::Aborted => replay(),
+		};
+		let mut ordered = producer.subscribe(subscription.clone()).ordered();
+		let mut strict = producer.subscribe(subscription).ordered();
+		let noop = kio::Waiter::noop();
+
+		let mut open = framed(&producer, 0, 1);
+		let Poll::Ready(Ok(Some(mut group))) = strict.poll_next_group(&noop) else {
+			panic!("{end:?}: no group");
+		};
+		assert!(matches!(group.poll_read_frame(&noop), Poll::Ready(Ok(Some(_)))));
+		assert_eq!(frames(&mut ordered), ["0.0", "pending"], "{end:?}");
+
+		let (flag, waiter) = Flag::waiter();
+		assert!(ordered.poll_read_frame(&waiter).is_pending());
+		match end {
+			End::Superseded => {}
+			// Unread, so the eviction loses it.
+			End::Evicted => {
+				open.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+					.unwrap();
+				producer.evict(0);
+			}
+			End::Aborted => open.abort(),
+		}
+		framed(&producer, 1, 2).finish().unwrap();
+		assert!(flag.take(), "{end:?}: the parked read never woke");
+
+		let error = match group.poll_read_frame(&noop) {
+			Poll::Ready(Err(Error::Stream(error))) => error,
+			read => panic!("{end:?}: {read:?}"),
+		};
+		let expected = match end {
+			End::Superseded => StreamError::Old,
+			End::Evicted => StreamError::Evicted,
+			End::Aborted => StreamError::Cancel,
+		};
+		assert_eq!(error, expected, "{end:?}");
+		assert_eq!(frames(&mut ordered), ["1.0", "1.1", "pending"], "{end:?}");
+	}
+}
+
+/// An aborted track fails the open group being read, but the groups it finished above that one
+/// still go out before its error.
+#[test]
+fn ordered_frames_drain_finished_groups_before_an_abort() {
+	let producer = track_producer("test", None);
+	let mut ordered = producer.subscribe(replay()).ordered();
+	let _open = framed(&producer, 0, 1);
+	assert_eq!(frames(&mut ordered), ["0.0", "pending"]);
+	framed(&producer, 1, 2).finish().unwrap();
+	assert_eq!(frames(&mut ordered), ["pending"], "group 0 is still within the budget");
+	let error = Error::Stream(StreamError::Internal);
+	let expected = format!("error ({error})");
+	producer.abort(error).unwrap();
+	assert_eq!(frames(&mut ordered), ["1.0", "1.1", expected.as_str()]);
+	assert_eq!(frames(&mut ordered), [expected]);
+}
+
+/// A dropped read keeps its place in the group, and taking a group abandons what is left of the
+/// one being read, so frames never run backwards.
+#[test]
+fn ordered_frames_share_the_group_cursor() {
+	let producer = track_producer("test", None);
+	let mut ordered = producer.subscribe(replay()).ordered();
+	let mut open = framed(&producer, 0, 1);
+	assert_eq!(frames(&mut ordered), ["0.0", "pending"]);
+	open.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+		.unwrap();
+	assert_eq!(
+		frames(&mut ordered),
+		["0.1", "pending"],
+		"the group is kept across polls"
+	);
+
+	framed(&producer, 1, 1).finish().unwrap();
+	framed(&producer, 2, 1).finish().unwrap();
+	let taken = ordered.poll_next_group(&kio::Waiter::noop());
+	assert!(matches!(taken, Poll::Ready(Ok(Some(group))) if group.start == 1));
+	open.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+		.unwrap();
+	assert_eq!(frames(&mut ordered), ["2.0", "pending"]);
+}
+
 /// A range starting and ending inside cached groups reads only the frames it covers,
 /// in arrival and key order alike, however wide another subscriber made the
 /// aggregate.

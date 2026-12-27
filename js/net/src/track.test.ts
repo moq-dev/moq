@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, Instant, Wall, yieldNow } from "@moq/clock";
+import type { Manual } from "@moq/clock/test";
 import { race } from "@moq/signals";
 import * as fc from "fast-check";
 import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
@@ -25,7 +26,14 @@ import { frameText, settlesWithin, textFrame } from "./mock.ts";
 import { rescale, rescaleIn } from "./rescale.ts";
 import { everyRange, LATEST as LATEST_RANGE, superseding, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
-import { authoredInfo, type Range, type Subscriber, Subscription, Producer as TrackProducer } from "./track.ts";
+import {
+	authoredInfo,
+	type Ordered,
+	type Range,
+	type Subscriber,
+	Subscription,
+	Producer as TrackProducer,
+} from "./track.ts";
 import { unwanted } from "./util/demand.ts";
 import { Budget, rangesStart, union } from "./window.ts";
 
@@ -2150,6 +2158,110 @@ test("ordered frame reads follow the budget", async () => {
 
 	const live = producer.subscribe().ordered();
 	expect(await live.readFrame().then(frameText)).toBe("2000");
+});
+
+// What an ordered frame read returns until it would wait or ends, as `group.frame`. A read left
+// waiting is returned too, since it still takes the next frame.
+async function orderedFrames(clock: Manual, ordered: Ordered, pending = ordered.readFrame()) {
+	const frames: string[] = [];
+	for (let read = pending; ; read = ordered.readFrame()) {
+		if (!(await settlesWithin(read, clock))) return { frames, pending: read };
+		const next = await read.catch((err: Error) => err);
+		if (!next) return { frames: [...frames, "end"] };
+		if (next instanceof Error) return { frames: [...frames, next.message] };
+		frames.push(`${next.group}.${next.frame}`);
+	}
+}
+
+// A group left open holding `count` frames.
+function framed(producer: TrackProducer, key: bigint, count: number): GroupProducer {
+	const group = hooks.createEmpty(producer, key);
+	for (let i = 0; i < count; i++) group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
+	return group;
+}
+
+// Mirrors the Rust `ordered_frames_read_across_groups`.
+test("ordered frame reads return every frame across groups", async () => {
+	const clock = manual();
+	const producer = new TrackProducer("test", { maxAge: null });
+	const ordered = producer.subscribe(within(30_000)).ordered();
+	framed(producer, 0n, 3).finish();
+	framed(producer, 1n, 0).finish();
+	framed(producer, 2n, 1).finish();
+	framed(producer, 5n, 2).finish();
+	const { frames, pending } = await orderedFrames(clock, ordered);
+	expect(frames).toEqual(["0.0", "0.1", "0.2", "2.0", "5.0", "5.1"]);
+	producer.finish();
+	producer.close();
+	expect(await orderedFrames(clock, ordered, pending)).toEqual({ frames: ["end"] });
+});
+
+// Mirrors the Rust `ordered_frames_pass_a_group_that_ends_early`.
+test.each(["superseded", "evicted", "aborted"] as const)(
+	"ordered frame reads pass a group %s mid-read",
+	async (end) => {
+		const clock = manual();
+		const producer = new TrackProducer("test", { maxAge: null });
+		// Only the budget of a default subscription gives up on a group as soon as it is superseded.
+		const options = end === "superseded" ? undefined : within(CACHE_WINDOW_MS * 10);
+		const ordered = producer.subscribe(options).ordered();
+		const strict = producer.subscribe(options).ordered();
+
+		const open = framed(producer, 0n, 1);
+		const group = defined(await strict.nextGroup());
+		expect(await group.readFrame()).toBeDefined();
+		expect((await ordered.readFrame())?.group).toBe(0n);
+		if (end === "evicted") {
+			// Unread, so the eviction loses it.
+			open.writeFrame(textFrame("x", Timestamp.unscaled(0n)));
+			framed(producer, 1n, 2).finish();
+			await clock.advance(Duration.millis(CACHE_WINDOW_MS + SWEEP_LAG_MS + 200));
+			framed(producer, 2n, 2).finish();
+		} else {
+			const pending = ordered.readFrame();
+			expect(await settlesWithin(pending, clock)).toBe(false);
+			if (end === "aborted") open.abort();
+			framed(producer, 2n, 2).finish();
+			expect(await pending).toMatchObject({ group: 2n, frame: 0 });
+		}
+
+		const code = { superseded: StreamCode.Old, evicted: StreamCode.Evicted, aborted: StreamCode.Cancel }[end];
+		await expect(group.readFrame()).rejects.toMatchObject({ code });
+		const { frames } = await orderedFrames(clock, ordered);
+		expect(frames).toEqual(end === "evicted" ? ["2.0", "2.1"] : ["2.1"]);
+		producer.close();
+	},
+);
+
+// Mirrors the Rust `ordered_frames_drain_finished_groups_before_an_abort`.
+test("ordered frame reads drain finished groups before a track's abort", async () => {
+	const clock = manual();
+	const producer = new TrackProducer("test", { maxAge: null });
+	const ordered = producer.subscribe(within(30_000)).ordered();
+	framed(producer, 0n, 1);
+	const { frames, pending } = await orderedFrames(clock, ordered);
+	expect(frames).toEqual(["0.0"]);
+	framed(producer, 1n, 2).finish();
+	hooks.abortTrack(producer, new Error("boom"));
+	expect(await orderedFrames(clock, ordered, pending)).toEqual({ frames: ["1.0", "1.1", "boom"] });
+	expect(await orderedFrames(clock, ordered)).toEqual({ frames: ["boom"] });
+});
+
+// A caller that stops waiting on a read keeps its promise, which still takes the next frame, and
+// closing the reader ends one left waiting.
+test("an ordered frame read left waiting takes the next frame", async () => {
+	const clock = manual();
+	const producer = new TrackProducer("test", { maxAge: null });
+	const ordered = producer.subscribe(within(30_000)).ordered();
+	const open = framed(producer, 0n, 1);
+	const first = await orderedFrames(clock, ordered);
+	expect(first.frames).toEqual(["0.0"]);
+	open.writeFrame(textFrame("x", Timestamp.unscaled(0n)));
+	const second = await orderedFrames(clock, ordered, first.pending);
+	expect(second.frames).toEqual(["0.1"]);
+	ordered.close();
+	expect(await second.pending).toBeUndefined();
+	producer.close();
 });
 
 // Interleaving a group take with the frame helpers is still one cursor: a take that

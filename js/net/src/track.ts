@@ -11457,11 +11457,9 @@ export class Subscriber {
 				next = await group.readFrameIndex();
 			} catch {
 				// A failed group is that group's gap: resync from the next one. Only the track's
-				// own abort ends the read.
+				// own end, from the next group read, ends this one, after any group it finished.
 				this.#frameGroup = undefined;
 				group.close();
-				const closed = this.#state.closed.peek();
-				if (closed instanceof Error) throw closed;
 				continue;
 			}
 
@@ -11798,13 +11796,30 @@ export class Ordered {
 
 	/**
 	 * Read the next frame across groups, in sequence order, with its group and frame numbers.
+	 * Mirrors the Rust `Ordered::read_frame`.
 	 *
 	 * Rides the same cursor as {@link nextGroup} and shares this handle's contract: a
 	 * buffered backlog is drained in full up to the point a {@link Live.max} proves it useless.
-	 * A group that fails is a gap this read continues past, so it throws only once the track
-	 * itself ends with an error; read with {@link nextItem} and each group's own `readFrame` to
-	 * learn why a group failed. Treat the returned frame bytes as read-only; they are shared with
+	 * Taking a group there abandons what is left of the one this was reading.
+	 *
+	 * A group that ends early is a gap this read continues past, whatever ended it: the budget
+	 * giving up on it, the cache evicting it, or its publisher aborting it. So a reader of the
+	 * latest value never handles a group's error; read with {@link nextItem} and each group's own
+	 * `readFrame` to learn why one failed. Otherwise it ends as {@link nextGroup} does: a track
+	 * that aborted still hands out the groups it finished before its error.
+	 *
+	 * A promise cannot be cancelled, so keep a pending one instead of reading again: it still
+	 * takes the next frame. Treat the returned frame bytes as read-only; they are shared with
 	 * other consumers.
+	 *
+	 * @example
+	 * ```ts
+	 * // The latest value of a track, such as a snapshot or a renewed token.
+	 * const tokens = broadcast.track("token").subscribe().ordered();
+	 * for (let next = await tokens.readFrame(); next; next = await tokens.readFrame()) {
+	 *     console.log(new TextDecoder().decode(next.payload));
+	 * }
+	 * ```
 	 */
 	readFrame(): Promise<
 		| ({

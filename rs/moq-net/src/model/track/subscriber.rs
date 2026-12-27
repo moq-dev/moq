@@ -1446,6 +1446,7 @@ impl Subscriber {
 		Ordered {
 			inner: self,
 			held: None,
+			reading: None,
 			gaps: BTreeMap::new(),
 			at,
 			started: false,
