@@ -434,7 +434,7 @@ export class Encoder {
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
-			this.#encode(rendition, broadcast.in?.sample, broadcast.out.join, effect);
+			this.#encode(rendition, broadcast.out.join, effect);
 		});
 
 		// Reserve against the connection while a subscriber is attached. Wait for a ceiling so we
@@ -468,7 +468,6 @@ export class Encoder {
 	// Encode captured frames into the track producer, reconfiguring when the resolved config changes.
 	#encode(
 		{ track: tracks, slot: slots }: Rendition<Catalog.VideoConfig>,
-		sample: Getter<Moq.Connection.Sample | undefined> | undefined,
 		join: Getter<Duration | undefined>,
 		effect: Effect,
 	): void {
@@ -539,20 +538,16 @@ export class Encoder {
 			this.#cut = true;
 		};
 		// An uplink too slow for what is queued would spend its new rate on stale video, so abandon the open
-		// group, whose stream drops what the page still holds. Only while paced: an unread rendition queues
-		// nothing, and watching the sample keeps the connection polling.
-		if (sample) {
-			effect.run((effect) => {
-				if (!effect.get(this.#reservation)) return;
-				let cuts = sample.peek()?.cuts;
-				effect.watch(sample, (sample) => {
-					// A new session counts from zero again.
-					const last = cuts;
-					cuts = sample?.cuts;
-					if (cuts !== undefined && last !== undefined && cuts > last) reset();
-				});
+		// group, whose stream drops what the page still holds.
+		effect.run((effect) => {
+			const cuts = effect.get(this.#reservation)?.reservation.cuts;
+			if (!cuts) return;
+			let last = cuts.peek();
+			effect.watch(cuts, (cuts) => {
+				if (cuts > last) reset();
+				last = cuts;
 			});
-		}
+		});
 
 		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
 		// its budget per frame, and constant mode applies a bandwidth grant in the encode loop.

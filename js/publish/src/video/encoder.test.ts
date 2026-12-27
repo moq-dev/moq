@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed, now } from "@moq/clock";
+import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeVideoEncoder, FakeVideoFrame, stubGlobals } from "@moq/common/media.test";
 import * as Catalog from "@moq/hang/catalog";
@@ -8,6 +8,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Distributor } from "@moq/video";
+import { cut } from "../../../net/src/bandwidth.ts";
 import { Budget } from "../../../net/src/connection/budget.ts";
 import { CUT, readings, SWELL } from "../../../net/src/connection/drop.test-util.ts";
 import { Broadcast } from "../broadcast.ts";
@@ -1822,8 +1823,8 @@ async function installRecording() {
 	};
 }
 
-/** A rendition with a subscriber, on a broadcast reporting `sample`. */
-function watched(name: string, sample: Signal<Moq.Connection.Sample | undefined>) {
+/** A rendition with a subscriber. */
+function watched(name: string) {
 	const track = new Moq.Track.Producer(name, { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const subscriber = track.subscribe({ ranges: [{ order: "ascending" }] });
 	const rendition = {
@@ -1834,7 +1835,7 @@ function watched(name: string, sample: Signal<Moq.Connection.Sample | undefined>
 		join: new Signal(undefined),
 		close: () => track.close(),
 	};
-	const broadcast = { video: () => rendition, in: { sample }, out: { join: new Signal(undefined) } } as never;
+	const broadcast = { video: () => rendition, out: { join: new Signal(undefined) } } as never;
 	return { track, subscriber, broadcast };
 }
 
@@ -1848,15 +1849,14 @@ for (const [grant, opus] of [
 		using recording = await installRecording();
 		const reset = spyOn(Container.Legacy.Producer.prototype, "reset");
 		const estimate = new Signal<number | undefined>(undefined);
-		const sample = new Signal<Moq.Connection.Sample | undefined>(undefined);
 		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 		const audio = new Moq.Track.Producer("audio", { priority: 80 });
 		const listener = audio.subscribe();
 		const share = bandwidth.reserve(audio.demand(), opus);
 		const reserve = spyOn(bandwidth, "reserve");
 		const granted = () => (reserve.mock.results[0]?.value as Moq.Bandwidth.Reservation | undefined)?.peek();
-		const hd = watched("hd", sample);
-		const sd = watched("sd", sample);
+		const hd = watched("hd");
+		const sd = watched("sd");
 		const capture = recording.capture as never;
 		const encoders = [new Encoder("hd", { broadcast: hd.broadcast, capture, bandwidth })];
 		const budget = new Budget();
@@ -1876,9 +1876,10 @@ for (const [grant, opus] of [
 					expect(granted()).toBeLessThan(before);
 				}
 				const outstanding = Math.max(0, egress.outstanding - gone);
+				const cuts = budget.cuts;
 				const rate = budget.next({ at, estimate: measured, rtt, egress: { ...egress, outstanding } });
-				sample.set({ at, estimatedSendRate: measured, rtt, cuts: budget.cuts });
 				estimate.set(rate);
+				if (budget.cuts > cuts) cut(bandwidth);
 				rates.push(rate);
 				// The new shares land before the next captured frame, a task later.
 				await clock.advance(PROBE);
@@ -1949,9 +1950,8 @@ test("outputs from before a reset are neither published nor charged, across a dr
 	using _held = stubGlobals({ VideoEncoder: HeldVideoEncoder });
 	FakeVideoEncoder.quantizer = "honored";
 	const estimate = new Signal<number | undefined>(1_000_000);
-	const sample = new Signal<Moq.Connection.Sample | undefined>({ at: now(), cuts: 0 });
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
-	const { track, subscriber, broadcast } = watched("video", sample);
+	const { track, subscriber, broadcast } = watched("video");
 	const encoder = new Encoder("video", { broadcast, capture: recording.capture as never, bandwidth });
 	try {
 		await settle();
@@ -1963,11 +1963,11 @@ test("outputs from before a reset are neither published nor charged, across a dr
 		// The codec drops 100 without a word, and still holds 200 when its group is abandoned.
 		await recording.send(100);
 		await recording.send(200);
-		sample.set({ at: now(), cuts: 1 });
+		cut(bandwidth);
 		await settle();
 		await recording.send(300);
 		// Then the replacement goes too, before either came out.
-		sample.set({ at: now(), cuts: 2 });
+		cut(bandwidth);
 		await settle();
 		await recording.send(400);
 		expect(codec.taken.map(({ type }) => type)).toEqual(["key", "delta", "delta", "key", "key"]);

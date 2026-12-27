@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
-import { Allocator, allocate, audience, Plan, Viewers, type Want } from "./bandwidth.ts";
+import { Allocator, allocate, audience, cut, Plan, Viewers, type Want } from "./bandwidth.ts";
 import { hooks } from "./internal.ts";
 import { Producer as TrackProducer } from "./track.ts";
 import { Observed } from "./util/observed.ts";
@@ -596,6 +596,30 @@ test("lowest follows the lowest reading connection", async () => {
 	reservation.close();
 	expect(reservation.peek()).toBeUndefined();
 	expect(backup.allocator.reserve(track(VIDEO).demand(), 1).peek()).toBe(1);
+	backup.allocator.close();
+});
+
+test("a cut counts for what its connection reads, alone or through lowest", () => {
+	const primary = connection(2_000_000);
+	const backup = connection(5_000_000);
+	const producer = track(VIDEO);
+	const single = primary.allocator.reserve(producer.demand(), 10_000_000);
+	const both = Allocator.lowest([primary.allocator, backup.allocator]).reserve(producer.demand(), 10_000_000);
+
+	// Nobody reads it, so it queued nothing.
+	cut(primary.allocator);
+	expect([single.cuts.peek(), both.cuts.peek()]).toEqual([0, 0]);
+
+	hooks.subscribeIn(producer, undefined, primary.audience);
+	cut(primary.allocator);
+	cut(backup.allocator);
+	expect([single.cuts.peek(), both.cuts.peek()]).toEqual([1, 1]);
+
+	hooks.subscribeIn(producer, undefined, backup.audience);
+	cut(backup.allocator);
+	expect([single.cuts.peek(), both.cuts.peek()]).toEqual([1, 2]);
+
+	primary.allocator.close();
 	backup.allocator.close();
 });
 

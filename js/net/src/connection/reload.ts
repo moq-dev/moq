@@ -3,7 +3,7 @@ import { Derived, type Dispose, Effect, type GetPromise, type Getter, Once, Sign
 import type * as Announce from "../announced.ts";
 import { Handle as AuthHandle } from "../auth.ts";
 import { ended, revision } from "../auth_session.ts";
-import { Allocator, reserved, Viewers } from "../bandwidth.ts";
+import { Allocator, cut, reserved, Viewers } from "../bandwidth.ts";
 import { busy, ConnectTimeout, error, reason } from "../error.ts";
 import * as Path from "../path.ts";
 import { untilAborted } from "../util/abort.ts";
@@ -616,10 +616,12 @@ export class Reload {
 					if (read) {
 						const [stats, owed] = read;
 						const { estimatedSendRate: estimate, rtt } = stats;
-						const rate =
-							estimate === undefined ? undefined : budget.next({ at, estimate, rtt, egress: owed });
-						this.#sample.set({ ...stats, at, cuts: budget.cuts });
-						this.#estimate.set(rate);
+						this.#sample.set({ ...stats, at });
+						const cuts = budget.cuts;
+						this.#estimate.set(
+							estimate === undefined ? undefined : budget.next({ at, estimate, rtt, egress: owed }),
+						);
+						if (budget.cuts > cuts) cut(this.allocator);
 					}
 				} finally {
 					pending = false;

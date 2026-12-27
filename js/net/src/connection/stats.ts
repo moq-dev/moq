@@ -72,8 +72,6 @@ export interface Stats {
 export interface Sample extends Stats {
 	/** When the request for these counters began on the monotonic clock. */
 	at: Instant;
-	/** How many times this session's budget was cut for the bytes queued ahead of the link. @internal */
-	cuts?: number;
 }
 
 /**

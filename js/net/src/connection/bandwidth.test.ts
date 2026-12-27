@@ -128,7 +128,7 @@ test("every sender shares one budget that backs off a standing uplink queue and 
 		// What the transport reported stays raw.
 		expect(connection.sample.peek()?.estimatedSendRate).toBe(1_000_000);
 		// Nor does a round trip say that anything queued here should go.
-		expect(connection.sample.peek()?.cuts).toBe(0);
+		expect(videoShare.cuts.peek()).toBe(0);
 
 		pair.client.stats.smoothedRtt = 80;
 		await run(50);
@@ -138,7 +138,7 @@ test("every sender shares one budget that backs off a standing uplink queue and 
 		delivered = 0;
 		stream.written = 200_000;
 		while (total() === 1_000_000) await run(1);
-		expect(connection.sample.peek()?.cuts).toBe(1);
+		expect(videoShare.cuts.peek()).toBe(1);
 	} finally {
 		audio.close();
 		video.close();
