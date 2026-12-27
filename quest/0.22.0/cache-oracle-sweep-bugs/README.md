@@ -38,7 +38,7 @@ The four issues split by root cause into five parallel child quests:
    (`[M]`, closes [#14329](https://github.com/moq-dev/moq/issues/14329)): live
    reads at a warm relay losing held groups (`Rule::Lost`, suspected regression
    from [#14272](https://github.com/moq-dev/moq/pull/14272)).
-2. [full-cache-relay-spin](/quest/0.22.0/cache-oracle-sweep-bugs/full-cache-relay-spin.md)
+2. full-cache-relay-spin
    (`[M]`, closes [#14330](https://github.com/moq-dev/moq/issues/14330)): full
    cache relay livelock spinning 32,768 polls with zero simulated time passing.
 3. [publisher-run-lost-wakeup](https://github.com/moq-dev/moq/pull/14463)

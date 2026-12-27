@@ -227,6 +227,8 @@ impl Asks {
 #[derive(Default)]
 pub(crate) struct Outcome {
 	accepted: RangeSet<u64>,
+	// Accepted, though evicted before the fill answered them, so nothing else is known of them.
+	lapsed: RangeSet<u64>,
 	// Why each refused run was refused; refusing a key again replaces why.
 	refused: RangeMap<u64, Refusal>,
 	refusals: u64,
@@ -259,6 +261,12 @@ impl Outcome {
 
 	pub(super) fn is_accepted(&self, key: u64) -> bool {
 		self.accepted.contains(&key)
+	}
+
+	/// Whether `key` landed and was evicted before the fill answered it, so asking again on a
+	/// fill that holds it serves it.
+	pub(super) fn is_lapsed(&self, key: u64) -> bool {
+		self.lapsed.contains(&key) && !self.unfit.contains(&key) && !self.cut.contains(&key)
 	}
 
 	/// The keys of `groups` it answered that a debt evicted with no room to hold them again.
@@ -332,6 +340,13 @@ impl Outcome {
 	fn accept(&mut self, groups: ops::Range<u64>) {
 		self.unfit.remove(groups.clone());
 		self.accepted.insert(groups.clone());
+		self.resolved.insert(groups);
+	}
+
+	/// Accept `groups`, keeping why they may be unfit to ask again.
+	fn lapse(&mut self, groups: ops::Range<u64>) {
+		self.accepted.insert(groups.clone());
+		self.lapsed.insert(groups.clone());
 		self.resolved.insert(groups);
 	}
 
@@ -1220,6 +1235,7 @@ impl FillState {
 			for run in &unwanted {
 				outcome.refused.remove(run.clone());
 				outcome.accepted.remove(run.clone());
+				outcome.lapsed.remove(run.clone());
 				outcome.unfit.remove(run.clone());
 				outcome.cut.remove(run.clone());
 			}
@@ -1837,6 +1853,37 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_paced(&self) -> bool {
 		self.inner.is_unseen()
+	}
+
+	/// Whether this fill holds the next group to land: some reader fronts it, and no reader has
+	/// yet to take what it holds already.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn can_hold(&self) -> bool {
+		(self.inner.fills.read().pending)
+			.get(&self.inner.id)
+			.is_some_and(|pending| pending.fronts > 0 && pending.untaken.is_empty())
+	}
+
+	/// Answer `groups` as having landed and been evicted before this fill answered them: each
+	/// reader asks again once it reads them next, on a fill that holds them for it. Only the
+	/// groups a reader still reads count, as with [`Self::drop_groups`]. Returns whether any did.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn lapse_groups(&self, groups: ops::Range<u64>) -> bool {
+		let owed = self.inner.owed(groups);
+		if owed.is_empty() {
+			return false;
+		}
+		let Ok(mut outcome) = self.inner.result.write() else {
+			return false;
+		};
+		for run in owed.iter() {
+			outcome.lapse(run.clone());
+		}
+		drop(outcome);
+		for run in owed.iter() {
+			uncover(&self.inner.fills, self.inner.id, run.clone());
+		}
+		true
 	}
 
 	/// Whether a reader has yet to take a group this fill answered, which the cache holds

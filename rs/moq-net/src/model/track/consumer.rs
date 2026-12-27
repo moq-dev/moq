@@ -1890,9 +1890,13 @@ impl kio::Task for Fetching {
 					let polled = fetch.poll_answer(waiter);
 					// Created in the meantime: fetch from the track that took the request over,
 					// which wakes this as it does.
-					match fetch.moved() {
-						Some(moved) => *fetch = moved,
-						None => break ready!(polled),
+					if let Some(moved) = fetch.moved() {
+						*fetch = moved;
+						continue;
+					}
+					match polled {
+						Poll::Ready(Err(_)) if fetch.lapsed() => *fetch = fetch.again(fetch.state.clone()),
+						polled => break ready!(polled),
 					}
 				};
 				// Taken, so a batch fill can serve its next group even if the caller
@@ -1979,6 +1983,18 @@ impl CachedFetch {
 			return None;
 		}
 		let state = self.state.read().data.successor.clone()?.consume();
+		Some(self.again(state))
+	}
+
+	/// Whether the group landed and was evicted before the fill this joined answered it, with
+	/// room for a fill of its own to hold it this time.
+	fn lapsed(&self) -> bool {
+		(self.result.as_ref()).is_some_and(|join| join.outcome().read().is_lapsed(self.key))
+			&& (self.state.read().unholdable(self.key..self.key + 1)).is_empty()
+	}
+
+	/// The same fetch, made of `state` now.
+	fn again(&self, state: kio::Consumer<TrackState>) -> Self {
 		let opened = state.read().cache.pool().now_wall();
 		let request = FetchOptions {
 			options: group::Fetch {
@@ -1988,11 +2004,10 @@ impl CachedFetch {
 			},
 			end: self.frame_end,
 		};
-		let moved = Self::new(state, self.key, request, opened);
-		Some(Self {
+		Self {
 			judges_drift: self.judges_drift,
-			..moved
-		})
+			..Self::new(state, self.key, request, opened)
+		}
 	}
 
 	fn poll_answer(&self, waiter: &kio::Waiter) -> Poll<Result<group::Consumer>> {
@@ -2071,6 +2086,8 @@ impl CachedFetch {
 		// closing without an answer means its handlers went away.
 		let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
 			Some(err) => Poll::Ready((err.clone(), None)),
+			// Produced, so a miss would be a lie.
+			None if outcome.is_lapsed(key) => Poll::Ready((Error::Stream(StreamError::Evicted), None)),
 			None if outcome.is_accepted(key) => {
 				Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
 			}

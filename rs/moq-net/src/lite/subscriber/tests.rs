@@ -3817,6 +3817,150 @@ async fn an_evicted_recovered_group_is_recovered_again() {
 	assert_eq!(group.start, 0);
 }
 
+/// A copy holding groups 0..`groups` of 40 kB, and its pool.
+fn full_cache(groups: u64) -> (crate::cache::Pool, crate::track::Producer) {
+	let pool = crate::cache::Pool::unbounded();
+	let copy = crate::track::Producer::new(
+		Arc::new(crate::broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		}),
+		"video",
+		crate::track::Info::default()
+			.with_timescale(Timescale::MILLI)
+			.with_max_age(None),
+	);
+	for key in 0..groups {
+		full_cache_write(&copy, key);
+	}
+	(pool, copy)
+}
+
+fn full_cache_write(copy: &crate::track::Producer, key: u64) {
+	let mut group = copy.create_empty(group::Info { start: key }).unwrap();
+	let timestamp = crate::Timestamp::from_millis(key * 1000).unwrap();
+	group.write_frame(Frame::new(timestamp, vec![0; 40_000])).unwrap();
+	group.finish().unwrap();
+}
+
+/// Groups `keys` of a recovery land with nothing holding them, and the full cache evicts them
+/// before a fill answers. Pressure forgets even the record of it.
+fn full_cache_evicts(pool: &crate::cache::Pool, copy: &crate::track::Producer, keys: std::ops::Range<u64>) {
+	for key in keys.clone() {
+		full_cache_write(copy, key);
+	}
+	pool.resize(pool.used());
+	for key in keys {
+		copy.evict(key);
+		assert!(copy.consume().peek_group(key).is_none());
+	}
+	copy.forget_lost();
+}
+
+/// Take in the fills `requests` queued, returning how many.
+fn take_fills(requests: &crate::track::Requests, fills: &mut fills::RangeFills) -> usize {
+	let mut taken = 0;
+	while let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) {
+		fills.push(fill);
+		taken += 1;
+	}
+	taken
+}
+
+/// A fill behind its reader's front holds nothing, so a recovery the full cache evicted is not
+/// asked for it again: the reader asks once it gets there, on a fill that holds the group.
+#[kio::test]
+async fn a_recovery_waits_for_its_reader() {
+	let (serve, _serving, tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+	let waiter = kio::Waiter::noop();
+	let (pool, copy) = full_cache(4);
+	let requests = copy.requests();
+	copy.evict(0);
+	copy.evict(2);
+	let mut reader = copy
+		.subscribe(crate::track::Subscription::default().with_range(0..3))
+		.ordered();
+	assert!(reader.poll_next_group(&waiter).is_pending());
+	let mut fills = fills::RangeFills::default();
+	take_fills(&requests, &mut fills);
+	// The main subscription already delivered 2, and a recovery landed while the
+	// reader still waited for 0.
+	tail.write().ok().unwrap().account(2..3, serve.subscriber.runtime.now());
+	fills.recovered_once(2..3);
+	full_cache_evicts(&pool, &copy, 2..3);
+	fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+	assert!(!fills.recovering(), "nothing would hold 2 yet");
+	assert!(reader.poll_next_group(&waiter).is_pending());
+	take_fills(&requests, &mut fills);
+	fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+	assert!(!fills.recovering(), "nor asked for behind 0");
+
+	full_cache_write(&copy, 0);
+	fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+	for key in 0..2 {
+		assert!(matches!(reader.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == key));
+	}
+	assert!(reader.poll_next_group(&waiter).is_pending(), "2 is still owed");
+	take_fills(&requests, &mut fills);
+	fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+	assert!(fills.recovering(), "the reader now fronts a fill for 2");
+}
+
+/// Readers in both orders share one fill, which holds only the newest answer. A viewer that
+/// never takes it must not keep the ordered reader, or a fetch, from the groups the full cache
+/// evicted under them.
+#[kio::test]
+async fn a_stalled_viewer_blocks_no_other_readers_recovery() {
+	for fetches in [false, true] {
+		let (serve, _serving, tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+		let waiter = kio::Waiter::noop();
+		let (pool, copy) = full_cache(5);
+		let requests = copy.requests();
+		for key in 0..4 {
+			copy.evict(key);
+		}
+		let range = || crate::track::Subscription::default().with_range(0..4);
+		let mut stalled = copy.subscribe(range().ordered(crate::track::Order::Descending));
+		assert!(stalled.poll_recv_group(&waiter).is_pending());
+		let mut ordered = copy.subscribe(range()).ordered();
+		let mut fetch = copy.consume().fetch_group(0, None);
+		assert!(ordered.poll_next_group(&waiter).is_pending());
+		if fetches {
+			assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
+		} else {
+			drop(fetch);
+			fetch = copy.consume().fetch_group(4, None);
+		}
+		let mut fills = fills::RangeFills::default();
+		assert_eq!(take_fills(&requests, &mut fills), 1, "one fill serves them all");
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+
+		// A recovery of the whole run landed. The fill holds 3, which the ordered reader saw
+		// and cannot take yet, and the rest were evicted.
+		tail.write().ok().unwrap().account(0..4, serve.subscriber.runtime.now());
+		fills.recovered_once(0..4);
+		full_cache_write(&copy, 3);
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		assert!(ordered.poll_next_group(&waiter).is_pending());
+		full_cache_evicts(&pool, &copy, 0..3);
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		assert!(!fills.recovering(), "nothing would hold them");
+
+		// The group reaches whoever polls, though the viewer never does again.
+		let mut next = || match fetches {
+			true => kio::Task::poll(&mut *fetch, &waiter),
+			false => ordered.poll_next_group(&waiter).map_ok(|group| group.expect("group 0")),
+		};
+		assert!(next().is_pending());
+		assert_eq!(take_fills(&requests, &mut fills), 1, "asked again on a fill of its own");
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		assert!(fills.recovering(), "which holds what lands");
+		full_cache_write(&copy, 0);
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		assert!(matches!(next(), Poll::Ready(Ok(group)) if group.start == 0));
+	}
+}
+
 /// Whether a fill owing group 0, recovered once already as `size` bytes and evicted for
 /// debt, recovers it again once `room` resizes the pool. If `lands`, the recovery landed in
 /// the run the fill awaits, held, and was evicted for debt before the fill answered it,

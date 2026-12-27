@@ -137,7 +137,8 @@ pub(super) struct RangeFills {
 	recheck: RangeSet<u64>,
 	/// Groups a [`Recovery`] asks for now, which the subscription leaves out meanwhile.
 	recovering: RangeSet<u64>,
-	/// Groups already recovered once, which a second stale drop refuses.
+	/// Groups already recovered once, which a second stale drop refuses and which are recovered
+	/// again only for a fill that can hold what lands (see [`Self::lapse`]).
 	recovered: RangeSet<u64>,
 	/// The subscriptions recovering them.
 	recoveries: Vec<Recovery>,
@@ -397,6 +398,30 @@ impl RangeFills {
 		}
 	}
 
+	/// Hand the groups of `run` recovered once already back to the readers of `fill`, unless it
+	/// can hold what lands: they landed, and the cache evicted them before the fill answered.
+	/// Recovered again for a fill that holds nothing, they would be evicted again, forever. Each
+	/// reader asks again once it reads them next, on a fill that holds them for it. What the fill
+	/// knows would go the same way again is left for [`Self::refuse_unholdable`]. Returns whether
+	/// any were handed back.
+	fn lapse(&self, fill: &track::FillGroups, run: &Range<u64>) -> bool {
+		if !self.recovered.overlaps(run) || fill.can_hold() {
+			return false;
+		}
+		let mut judged = fill.unfit();
+		judged.extend(self.recovering.iter().cloned());
+		let mut lapsed = false;
+		for again in self.recovered.overlapping(run) {
+			let again = again.start.max(run.start)..again.end.min(run.end);
+			for landed in judged.gaps(&again) {
+				for groups in self.unrefused(landed) {
+					lapsed |= fill.lapse_groups(groups);
+				}
+			}
+		}
+		lapsed
+	}
+
 	/// Settle each held fill against what the subscription refused, open a [`Recovery`] for
 	/// each run it will not deliver, and recompute what to ask. `accounted` is the tail of
 	/// the subscription the fills ride, if one is open, and `read` whether anyone still reads
@@ -439,8 +464,11 @@ impl RangeFills {
 		let mut asked = RangeSet::new();
 		let mut unfit = RangeSet::new();
 		for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
-			if let Some(run) = fill.next_run() {
-				asked.insert(run);
+			while let Some(run) = fill.next_run() {
+				if !self.lapse(fill, &run) {
+					asked.insert(run);
+					break;
+				}
 			}
 			unfit.extend(fill.unfit());
 		}
@@ -500,7 +528,9 @@ impl RangeFills {
 		for run in self.across_skips(recover).iter() {
 			// Only fills covering this run contribute to its budget. History needs all of it.
 			let max_age = self.max_age(run);
-			self.recovered.insert(run.clone());
+			if !self.per_run {
+				self.recovered.insert(run.clone());
+			}
 			self.recovering.insert(run.clone());
 			self.recoveries
 				.push(Recovery::new(serve, serving, run.clone(), priority, max_age));
@@ -552,6 +582,7 @@ impl RangeFills {
 			// A legacy recovery caps at the first group it gets. Only its final
 			// range has been tried, and explicit upstream verdicts still stand.
 			for groups in done {
+				self.recovered.insert(groups.clone());
 				for gap in self.recovering.gaps(&groups).collect::<Vec<_>>() {
 					for owed in self.unrefused(gap) {
 						for run in asked.overlapping(&owed) {
@@ -561,7 +592,6 @@ impl RangeFills {
 					}
 				}
 			}
-			self.recovered = self.recovering.clone();
 		}
 
 		let mut ask = FillAsk::default();
@@ -607,7 +637,7 @@ impl RangeFills {
 					}
 					refusal.answer(fill, groups);
 				}
-				if left != run {
+				if left != run || (!fill.is_paced() && this.lapse(fill, &run)) {
 					continue;
 				}
 				owed.insert(run.clone());
