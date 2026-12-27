@@ -1,8 +1,11 @@
-//! Surface capture. [`Config`] is shared; the implementation is per-platform and
-//! per-source:
+//! Enable `capture-camera` for cameras, `capture-screen` for displays, windows
+//! and apps, or `capture` for both. Either feature exposes the same [`Source`]
+//! variants and [`Config`]. Listing or opening a disabled source returns
+//! [`Error::Unsupported`]. The default source is always the camera.
+//!
 //! - macOS camera -> AVFoundation, screen -> ScreenCaptureKit, both yielding
 //!   zero-copy `CVPixelBuffer` surfaces straight to VideoToolbox.
-//! - iOS (`capture` feature) camera -> AVFoundation, this app's own screen ->
+//! - iOS camera -> AVFoundation, this app's own screen ->
 //!   ReplayKit, the same zero-copy surfaces. A camera reports the turn that
 //!   shows its pictures upright as the phone rotates.
 //! - Linux camera -> native V4L2 (YUYV / MJPEG -> CPU I420), or a PipeWire
@@ -29,24 +32,24 @@ type Keepalive = Box<dyn std::any::Any + Send>;
 #[cfg(target_os = "ios")]
 type Keepalive = Box<dyn std::any::Any>;
 
-#[cfg(apple_capture)]
+#[cfg(apple_camera)]
 mod avfoundation;
-#[cfg(target_os = "macos")]
+#[cfg(macos_screen)]
 mod screencapture;
 #[cfg(apple_capture)]
 mod surface;
 // This app's own screen through ReplayKit, on iOS.
-#[cfg(ios_capture)]
+#[cfg(ios_screen)]
 mod replaykit;
 
 // Native V4L2 camera capture on Linux.
-#[cfg(target_os = "linux")]
+#[cfg(linux_camera)]
 mod v4l2;
 // Shared camera mode selection.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(linux_camera, windows_camera))]
 mod mode;
 // Native X11 display and window capture, including the portal fallback.
-#[cfg(target_os = "linux")]
+#[cfg(linux_screen)]
 mod x11;
 
 // Portal + PipeWire screen capture and PipeWire camera capture on Linux.
@@ -57,21 +60,21 @@ mod pipewire;
 pub mod portal;
 
 // Native Media Foundation camera capture on Windows.
-#[cfg(target_os = "windows")]
+#[cfg(windows_camera)]
 mod mediafoundation;
 
 // The WGC notification state and selector tests also run on headless hosts.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(windows_screen, all(test, feature = "capture-screen")))]
 mod wgc;
 
-// Blocking-device -> async-channel bridge used by V4L2 / Media Foundation.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+// Blocking-device -> async-channel bridge used by V4L2, X11 and Media Foundation.
+#[cfg(any(target_os = "linux", windows_camera))]
 mod pump;
 
 // Geometry debounce shared by the X11 and Windows window backends. The state
 // machine is platform independent, so it is also built under `cfg(test)` to
 // keep its tests running on every host.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(linux_screen, windows_screen, all(test, feature = "capture-screen")))]
 mod settle;
 
 /// What to capture, selected by a native identifier or the system picker.
@@ -162,7 +165,7 @@ impl Source {
 	/// source from the config. The other backends label a stream
 	/// with the device they resolved (`/dev/video0`, a Media Foundation friendly
 	/// name), which the config doesn't know.
-	#[cfg(any(target_os = "macos", target_os = "windows", ios_capture, test))]
+	#[cfg(any(macos_screen, ios_screen, windows_screen, test))]
 	pub(crate) fn label(&self) -> String {
 		match self {
 			Self::Camera(None) => "camera".to_string(),
@@ -392,7 +395,7 @@ pub enum Cursor {
 impl Cursor {
 	/// Whether the platform should draw the cursor into the frame. iOS has no
 	/// cursor to draw.
-	#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+	#[cfg(desktop_screen)]
 	pub(crate) fn drawn(self) -> bool {
 		match self {
 			Self::Drawn => true,
@@ -427,7 +430,7 @@ pub struct Stream {
 	/// The pointer of a [`Cursor::Separate`] capture.
 	cursor: Option<cursor::Consumer>,
 	/// Follows that pointer, on a system whose frames do not carry it.
-	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+	#[cfg(desktop_screen)]
 	_sampler: Option<cursor::Sampler>,
 	/// The stream the portal described, for a portal capture.
 	#[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -445,10 +448,7 @@ pub(crate) struct Rotation(std::sync::atomic::AtomicU8);
 impl Rotation {
 	/// Follow a clockwise turn in degrees, rounded to the nearest quarter. A
 	/// non-finite angle, which no system reports, is ignored.
-	#[cfg_attr(
-		not(any(ios_capture, test)),
-		expect(dead_code, reason = "only iOS backends report a turn")
-	)]
+	#[cfg(any(all(target_os = "ios", feature = "capture-camera"), test))]
 	pub(crate) fn set(&self, degrees: f64) {
 		if !degrees.is_finite() {
 			return;
@@ -486,7 +486,7 @@ impl Stream {
 			pending,
 			rotation: None,
 			cursor: None,
-			#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+			#[cfg(desktop_screen)]
 			_sampler: None,
 			#[cfg(all(target_os = "linux", feature = "pipewire"))]
 			portal: None,
@@ -495,7 +495,7 @@ impl Stream {
 	}
 
 	/// Report the turn `rotation` follows.
-	#[cfg(any(apple_capture, all(test, feature = "openh264")))]
+	#[cfg(any(apple_camera, all(test, feature = "openh264")))]
 	fn with_rotation(mut self, rotation: Arc<Rotation>) -> Self {
 		self.rotation = Some(rotation);
 		self
@@ -503,7 +503,7 @@ impl Stream {
 
 	/// Report the pointer by sampling it, for a system whose frames do not carry
 	/// it. `open` runs on the sampling thread and returns the sampling function.
-	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+	#[cfg(desktop_screen)]
 	async fn sample_cursor<S>(mut self, open: impl FnOnce() -> Result<S, Error> + Send + 'static) -> Result<Self, Error>
 	where
 		S: FnMut() -> Result<Option<cursor::Pointer>, Error>,
@@ -681,11 +681,11 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 	match &config.source {
 		Source::Camera(device) => {
 			let _ = device;
-			#[cfg(apple_capture)]
+			#[cfg(apple_camera)]
 			{
 				avfoundation::open(config, device.as_deref()).await
 			}
-			#[cfg(target_os = "linux")]
+			#[cfg(linux_camera)]
 			{
 				match LinuxCamera::select(device.as_deref(), sandboxed()) {
 					LinuxCamera::V4l2(device) => v4l2::open(config, device).await,
@@ -704,53 +704,53 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 					)),
 				}
 			}
-			#[cfg(target_os = "windows")]
+			#[cfg(windows_camera)]
 			{
 				mediafoundation::open(config, device.as_deref()).await
 			}
-			#[cfg(not(any(apple_capture, target_os = "linux", target_os = "windows")))]
+			#[cfg(not(any(apple_camera, linux_camera, windows_camera)))]
 			{
 				Err(Error::Unsupported("camera capture".to_string()))
 			}
 		}
 		Source::Display(selection) => {
 			selection.validate(cfg!(target_os = "macos"))?;
-			#[cfg(target_os = "macos")]
+			#[cfg(macos_screen)]
 			{
 				screencapture::open_display(config, selection).await
 			}
-			#[cfg(ios_capture)]
+			#[cfg(ios_screen)]
 			{
 				replaykit::open(config, selection.id.as_deref()).await
 			}
-			#[cfg(target_os = "windows")]
+			#[cfg(windows_screen)]
 			{
 				wgc::open(config).await
 			}
-			#[cfg(target_os = "linux")]
+			#[cfg(linux_screen)]
 			{
 				x11::open_display(config, selection.id.as_deref()).await
 			}
-			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", ios_capture)))]
+			#[cfg(not(any(desktop_screen, ios_screen)))]
 			{
 				Err(Error::Unsupported("screen capture".to_string()))
 			}
 		}
 		Source::Window(id) => {
 			let _ = id;
-			#[cfg(target_os = "macos")]
+			#[cfg(macos_screen)]
 			{
 				screencapture::open_window(config, id).await
 			}
-			#[cfg(target_os = "linux")]
+			#[cfg(linux_screen)]
 			{
 				x11::open_window(config, id).await
 			}
-			#[cfg(target_os = "windows")]
+			#[cfg(windows_screen)]
 			{
 				wgc::open(config).await
 			}
-			#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+			#[cfg(not(desktop_screen))]
 			{
 				Err(Error::Unsupported("window capture".to_string()))
 			}
@@ -761,11 +761,11 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 		Source::PortalSession(session) => pipewire::open_session(config, session).await,
 		Source::App(id) => {
 			let _ = id;
-			#[cfg(target_os = "macos")]
+			#[cfg(macos_screen)]
 			{
 				screencapture::open_app(config, id).await
 			}
-			#[cfg(not(target_os = "macos"))]
+			#[cfg(not(macos_screen))]
 			{
 				Err(Error::Unsupported("application capture".to_string()))
 			}
@@ -783,22 +783,22 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 /// does not answer, lists V4L2 alone. Inside a sandbox the PipeWire nodes come
 /// through the camera portal, which may ask the user for camera access.
 pub async fn cameras() -> Result<Vec<Camera>, Error> {
-	#[cfg(apple_capture)]
+	#[cfg(apple_camera)]
 	{
 		avfoundation::cameras()
 	}
-	#[cfg(target_os = "linux")]
+	#[cfg(linux_camera)]
 	{
 		let cameras = blocking(v4l2::cameras).await?;
 		#[cfg(feature = "pipewire")]
 		let cameras = pipewire::camera::cameras(cameras).await?;
 		Ok(cameras)
 	}
-	#[cfg(target_os = "windows")]
+	#[cfg(windows_camera)]
 	{
 		blocking(mediafoundation::cameras).await
 	}
-	#[cfg(not(any(apple_capture, target_os = "linux", target_os = "windows")))]
+	#[cfg(not(any(apple_camera, linux_camera, windows_camera)))]
 	{
 		Err(Error::Unsupported("listing cameras".to_string()))
 	}
@@ -821,7 +821,7 @@ pub async fn cameras() -> Result<Vec<Camera>, Error> {
 /// crate can convert.
 pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 	let _ = camera;
-	#[cfg(target_os = "linux")]
+	#[cfg(linux_camera)]
 	{
 		match LinuxCamera::select(camera, sandboxed()) {
 			LinuxCamera::V4l2(camera) => {
@@ -843,7 +843,7 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 			)),
 		}
 	}
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(linux_camera))]
 	{
 		Err(Error::Unsupported("listing camera modes".to_string()))
 	}
@@ -858,19 +858,19 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 /// only this app's screen, so it fails with [`Error::Unsupported`]; capture it
 /// with the default [`Source::Display`].
 pub async fn displays() -> Result<Vec<Display>, Error> {
-	#[cfg(target_os = "macos")]
+	#[cfg(macos_screen)]
 	{
 		screencapture::displays().await
 	}
-	#[cfg(target_os = "windows")]
+	#[cfg(windows_screen)]
 	{
 		blocking(wgc::displays).await
 	}
-	#[cfg(target_os = "linux")]
+	#[cfg(linux_screen)]
 	{
 		blocking(x11::displays).await
 	}
-	#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+	#[cfg(not(desktop_screen))]
 	{
 		Err(Error::Unsupported("listing displays".to_string()))
 	}
@@ -878,19 +878,19 @@ pub async fn displays() -> Result<Vec<Display>, Error> {
 
 /// List the on-screen windows.
 pub async fn windows() -> Result<Vec<Window>, Error> {
-	#[cfg(target_os = "macos")]
+	#[cfg(macos_screen)]
 	{
 		screencapture::windows().await
 	}
-	#[cfg(target_os = "linux")]
+	#[cfg(linux_screen)]
 	{
 		blocking(x11::windows).await
 	}
-	#[cfg(target_os = "windows")]
+	#[cfg(windows_screen)]
 	{
 		blocking(wgc::windows).await
 	}
-	#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+	#[cfg(not(desktop_screen))]
 	{
 		Err(Error::Unsupported("listing windows".to_string()))
 	}
@@ -898,11 +898,11 @@ pub async fn windows() -> Result<Vec<Window>, Error> {
 
 /// List the applications with at least one on-screen window. macOS only.
 pub async fn apps() -> Result<Vec<App>, Error> {
-	#[cfg(target_os = "macos")]
+	#[cfg(macos_screen)]
 	{
 		screencapture::apps().await
 	}
-	#[cfg(not(target_os = "macos"))]
+	#[cfg(not(macos_screen))]
 	{
 		Err(Error::Unsupported("listing applications".to_string()))
 	}
@@ -929,11 +929,11 @@ fn assert_listing_send() {
 }
 
 /// The id prefix of a PipeWire camera, and on its own the default one.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_camera, test))]
 const PIPEWIRE: &str = "pipewire";
 
 /// The Linux backend a [`Source::Camera`] selector names.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_camera, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum LinuxCamera<'a> {
 	/// No camera named, outside a sandbox: PipeWire's default camera when the
@@ -947,7 +947,7 @@ enum LinuxCamera<'a> {
 	PipeWire(Option<&'a str>),
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_camera, test))]
 impl<'a> LinuxCamera<'a> {
 	/// Parse a camera selector. A sandbox has no V4L2 devices to open by
 	/// default, so its default camera is PipeWire's, reached through the portal.
@@ -966,7 +966,7 @@ impl<'a> LinuxCamera<'a> {
 
 /// Whether this process runs in a Flatpak or Snap sandbox. Without the
 /// `pipewire` feature there is no portal to use, so it never matters.
-#[cfg(target_os = "linux")]
+#[cfg(linux_camera)]
 fn sandboxed() -> bool {
 	#[cfg(feature = "pipewire")]
 	{

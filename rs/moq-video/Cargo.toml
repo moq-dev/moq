@@ -16,36 +16,53 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # Keep expensive builds opt-in, along with features that need libclang or a system library on the build
 # host, however cheap it is on other platforms, since a default is one setting
 # for every host. `pipewire` links libpipewire; a consumer whose build host has
-# it turns it on. `capture` no longer costs anything on Linux (kodecs-v4l checks its
-# bindings in) and stays opt-in only until every distribution ships it. The
-# features exist so a consumer can pick what it wants, not to hide code
-# from the default compile (`just check` lints default features only, so the
-# opt-in ones are compiled by nightly's `just rs features` and platform.yml's
-# `just rs macos`).
+# it turns it on. Nightly runs `just rs features` to cover opt-in features.
 # Hardware codecs come first, so OpenH264 (vendored C++, the software fallback)
 # is opt-in: development and CI lint without it, and release builds turn it on
 # explicitly. Workspace consumers opt out at the root manifest
 # (`default-features = false`) and pick per crate, so the relay and the language
 # bindings never build device or rendering stacks.
 default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
-# Native camera and screen capture. Costs the build nothing on any platform:
-# Linux goes through kodecs-v4l (bindings checked in), macOS, iOS, and Windows
-# use OS frameworks (Windows display/window capture requires Windows 10 2004+
-# WGC). Still off by default until every distribution ships it, which is
-# a packaging decision rather than a build cost. moq-cli's `capture` turns it on.
-# macOS captures with or without it; on iOS it is what brings in AVFoundation
-# and ReplayKit, so an app that only plays carries no camera or screen code.
-capture = [
+# Enable either source family independently, or both as in moq-cli.
+capture = ["capture-camera", "capture-screen"]
+# V4L2 (Linux), AVFoundation (macOS and iOS), Media Foundation (Windows).
+capture-camera = [
     "dep:kodecs-v4l",
-    "dep:x11rb",
     "dep:zune-jpeg",
     "dep:block2",
     "dep:dispatch2",
     "dep:objc2",
     "dep:objc2-av-foundation",
     "dep:objc2-foundation",
+    "windows/Win32_Devices_DeviceAndDriverInstallation",
+    "windows/Win32_Devices_Properties",
+]
+# X11, ScreenCaptureKit, ReplayKit and Windows.Graphics.Capture (Windows 10 2004+).
+capture-screen = [
+    "dep:x11rb",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-core-graphics",
+    "dep:objc2-foundation",
     "dep:objc2-replay-kit",
+    "dep:objc2-screen-capture-kit",
     "dep:objc2-ui-kit",
+    "windows/Foundation",
+    "windows/Foundation_Metadata",
+    "windows/Graphics_Capture",
+    "windows/Graphics_DirectX_Direct3D11",
+    "windows/Security_Authorization_AppCapabilityAccess",
+    "windows/Win32_Devices_Display",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_Graphics_Dwm",
+    "windows/Win32_System_Threading",
+    "windows/Win32_System_WinRT",
+    "windows/Win32_System_WinRT_Direct3D11",
+    "windows/Win32_System_WinRT_Graphics_Capture",
+    "windows/Win32_UI_HiDpi",
+    "windows/Win32_UI_WindowsAndMessaging",
 ]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
 # behind a feature because these NDK entry points require API 26, so a consumer
@@ -122,8 +139,7 @@ render = [
 # Raspberry Pi CSI camera, and any camera from inside a Flatpak or Snap sandbox
 # through the camera portal. Off by default because the `pipewire` crate links
 # libpipewire-0.3 via pkg-config at build time (and its bindgen needs libclang),
-# so it only belongs in builds that use it. V4L2 camera capture needs only what
-# `capture` already does.
+# so it only belongs in builds that use it. V4L2 alone needs only `capture-camera`.
 pipewire = ["capture", "dep:pipewire", "dep:ashpd"]
 
 [dependencies]
@@ -229,7 +245,7 @@ wgpu = { workspace = true, optional = true, features = ["vulkan"] }
 # hardware buffer behind a decoded frame.
 ndk = { version = "0.9", optional = true, default-features = false, features = ["media", "api-level-26"] }
 
-# AVFoundation camera and ReplayKit screen capture on iOS, behind `capture`.
+# AVFoundation camera and ReplayKit screen capture on iOS.
 [target.'cfg(target_os="ios")'.dependencies]
 block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
@@ -338,11 +354,11 @@ zune-jpeg = { version = "0.5", optional = true }
 
 # AVFoundation and ScreenCaptureKit capture, macOS only.
 [target.'cfg(target_os="macos")'.dependencies]
-block2 = { workspace = true }
-dispatch2 = { workspace = true }
-objc2 = { workspace = true }
+block2 = { workspace = true, optional = true }
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
 # The system cursor's image and hotspot, for `capture::Cursor::Separate`.
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+objc2-app-kit = { version = "0.3.2", default-features = false, optional = true, features = [
     "std",
     "objc2-core-graphics",
     "NSCursor",
@@ -350,7 +366,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSImage",
     "NSImageRep",
 ] }
-objc2-av-foundation = { workspace = true, features = [
+objc2-av-foundation = { workspace = true, optional = true, features = [
     "AVCaptureDevice",
     "AVCaptureInput",
     "AVCaptureOutputBase",
@@ -363,7 +379,7 @@ objc2-av-foundation = { workspace = true, features = [
     "dispatch2",
     "objc2-core-media",
 ] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+objc2-core-graphics = { version = "0.3.2", default-features = false, optional = true, features = [
     "std",
     "CGBitmapContext",
     "CGColorSpace",
@@ -379,7 +395,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
     "CGWindow",
     "libc",
 ] }
-objc2-foundation = { workspace = true, features = [
+objc2-foundation = { workspace = true, optional = true, features = [
     "NSArray",
     "NSDictionary",
     "NSError",
@@ -389,7 +405,7 @@ objc2-foundation = { workspace = true, features = [
     "NSValue",
     "objc2-core-foundation",
 ] }
-objc2-screen-capture-kit = { workspace = true, features = [
+objc2-screen-capture-kit = { workspace = true, optional = true, features = [
     "SCShareableContent",
     "SCStream",
     "block2",
@@ -412,14 +428,6 @@ wgpu = { workspace = true, optional = true, features = ["dx12"] }
 # stays on the `windows` version wgpu-hal uses: the export passes its COM types
 # across that boundary.
 windows = { version = "0.62", features = [
-    "Foundation",
-    "Foundation_Metadata",
-    "Graphics_Capture",
-    "Graphics_DirectX_Direct3D11",
-    "Security_Authorization_AppCapabilityAccess",
-    "Win32_Devices_DeviceAndDriverInstallation",
-    "Win32_Devices_Display",
-    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_Media_MediaFoundation",
@@ -430,16 +438,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_Graphics_Dwm",
     "Win32_System_Ole",
-    "Win32_System_Threading",
     "Win32_System_Variant",
-    "Win32_System_WinRT",
-    "Win32_System_WinRT_Direct3D11",
-    "Win32_System_WinRT_Graphics_Capture",
-    "Win32_UI_HiDpi",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

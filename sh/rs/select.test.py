@@ -1414,6 +1414,21 @@ elif [[ $1 == tree ]]; then
   *'--features vpx'*) echo 'libvpx-native-sys v1' ;;
   *'--features render'*) echo 'wgpu v1' ;;
   *'--features capture,pipewire'*) echo 'cpal v1' ;;
+  *'--features capture-camera'*)
+   printf 'kodecs-v4l v1\nzune-jpeg v1\n'
+   if [[ "$*" == *'aarch64-apple-'* ]]; then echo 'objc2-av-foundation v1'; fi
+   ;;
+  *'--features capture-screen'*)
+   printf 'x11rb v1\nx11rb-protocol v1\n'
+   if [[ "$*" == *'aarch64-apple-darwin'* ]]; then
+    printf 'objc2-screen-capture-kit v1\nobjc2-app-kit v1\nobjc2-core-graphics v1\n'
+   elif [[ "$*" == *'aarch64-apple-ios'* ]]; then
+    printf 'objc2-replay-kit v1\nobjc2-ui-kit v1\n'
+   fi
+   ;;
+  *'--features capture'*)
+   printf 'kodecs-v4l v1\nzune-jpeg v1\nx11rb v1\nx11rb-protocol v1\n'
+   ;;
  esac
 fi
 """

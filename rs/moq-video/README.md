@@ -12,10 +12,11 @@ swapping or bumping a backend crate is not a breaking change.
 
 ## Capture
 
-The opt-in `capture` feature exposes the device APIs and their per-platform
-backends. Enable it with `cargo add moq-video --features capture`; the default
-codec-only build accepts frames supplied by the caller and compiles none of the
-device backends. Nothing is needed on the build host either way.
+Enable `capture-camera` for cameras or `capture-screen` for displays, windows
+and apps. Use `cargo add moq-video --features capture` for both. Either feature
+exposes the same capture API. Listing or opening a disabled source returns
+`Error::Unsupported`. The default source is a camera, so screen-only callers
+must set `capture::Config::source`. The default build omits capture entirely.
 
 Per-platform, picked at compile time:
 

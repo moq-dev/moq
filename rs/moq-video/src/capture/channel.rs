@@ -72,7 +72,7 @@ struct State {
 	last: Option<Timestamp>,
 	/// Only a repeating channel holds one.
 	held: Option<Held>,
-	#[cfg(any(target_os = "linux", target_os = "windows", test))]
+	#[cfg(any(linux_camera, target_os = "windows", test))]
 	native: Option<Native>,
 	closed: bool,
 	error: Option<Error>,
@@ -95,7 +95,7 @@ impl State {
 }
 
 /// How a device's own timeline maps onto this stream's.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(linux_camera, target_os = "windows", test))]
 #[derive(Clone, Copy)]
 struct Native {
 	/// A device timestamp and the local time it was anchored to.
@@ -108,19 +108,14 @@ struct Native {
 }
 
 impl FrameChannel {
+	#[cfg(any(feature = "capture-camera", linux_screen, test))]
 	pub(super) fn new() -> Arc<Self> {
 		Self::build(None)
 	}
 
 	/// A change waits for the next slot, where the latest picture wins. When
 	/// nothing changes, repeat after 250 ms or the frame interval, whichever is longer.
-	#[cfg(any(
-		all(target_os = "linux", feature = "pipewire"),
-		target_os = "macos",
-		ios_capture,
-		target_os = "windows",
-		test
-	))]
+	#[cfg(any(repeating_screen, test))]
 	pub(super) fn repeating(interval: Duration) -> Arc<Self> {
 		Self::build(Some(interval))
 	}
@@ -131,7 +126,7 @@ impl FrameChannel {
 				frame: None,
 				last: None,
 				held: None,
-				#[cfg(any(target_os = "linux", target_os = "windows", test))]
+				#[cfg(any(linux_camera, target_os = "windows", test))]
 				native: None,
 				closed: false,
 				error: None,
@@ -145,11 +140,12 @@ impl FrameChannel {
 
 	/// Publish the latest frame, replacing one the consumer has not reached. Safe
 	/// to call from the foreign producer thread; a no-op once closed.
-	#[cfg(any(target_os = "linux", target_os = "windows", test))]
+	#[cfg(any(target_os = "linux", windows_camera, test))]
 	pub(super) fn push(&self, frame: Surface) {
 		self.push_at(frame, Instant::now());
 	}
 
+	#[cfg(any(apple_capture, target_os = "linux", windows_camera, test))]
 	pub(super) fn push_at(&self, surface: Surface, captured: Instant) {
 		self.publish(Frame::new(self.at(captured), surface));
 	}
@@ -163,12 +159,12 @@ impl FrameChannel {
 	/// at zero, or one reporting a constant) re-anchors that sample to arrival, or
 	/// just past the last delivered timestamp if that is later, so the stream
 	/// never rewinds or repeats a timestamp it already delivered.
-	#[cfg(any(target_os = "linux", target_os = "windows", test))]
+	#[cfg(any(linux_camera, target_os = "windows", test))]
 	pub(super) fn push_native(&self, surface: Surface, source: Timestamp) {
 		self.push_native_at(surface, source, Instant::now());
 	}
 
-	#[cfg(any(target_os = "linux", target_os = "windows", test))]
+	#[cfg(any(linux_camera, target_os = "windows", test))]
 	fn push_native_at(&self, surface: Surface, source: Timestamp, arrived: Instant) {
 		let arrived = self.at(arrived);
 		let mut state = self.state.lock().unwrap();
@@ -212,6 +208,7 @@ impl FrameChannel {
 		self.notify.notify_one();
 	}
 
+	#[cfg(any(apple_capture, target_os = "linux", windows_camera, test))]
 	fn publish(&self, frame: Frame) {
 		let mut state = self.state.lock().unwrap();
 		if state.closed {
@@ -246,13 +243,7 @@ impl FrameChannel {
 	/// stands: the source resized, minimized, or blanked, or freed the buffer it
 	/// lives in. A frame the consumer has not reached yet is the same stale
 	/// picture, so it goes too.
-	#[cfg(any(
-		all(target_os = "linux", feature = "pipewire"),
-		target_os = "macos",
-		ios_capture,
-		target_os = "windows",
-		test
-	))]
+	#[cfg(any(repeating_screen, test))]
 	pub(super) fn forget(&self) {
 		let mut state = self.state.lock().unwrap();
 		state.frame = None;
@@ -262,6 +253,7 @@ impl FrameChannel {
 	}
 
 	/// Mark the source ended, so a parked [`recv`](Self::recv) returns `None`.
+	#[cfg(any(feature = "capture-camera", desktop_screen, test))]
 	pub(super) fn close(&self) {
 		let mut state = self.state.lock().unwrap();
 		state.closed = true;
@@ -270,7 +262,7 @@ impl FrameChannel {
 	}
 
 	/// Whether the source ended, by [`close`](Self::close) or [`fail`](Self::fail).
-	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+	#[cfg(any(desktop_screen, test))]
 	pub(super) fn closed(&self) -> bool {
 		self.state.lock().unwrap().closed
 	}

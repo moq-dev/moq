@@ -57,6 +57,42 @@ done
 run cargo nextest run --locked -p moq-video --no-default-features
 run cargo nextest run --locked -p moq-video --no-default-features --features kodecs-h264-encode -E 'test(/kodecs_h264/)'
 
+# Build each capture API in isolation, including the legacy umbrella feature.
+for feature in capture-camera capture-screen capture; do
+    run cargo nextest run --locked -p moq-video --no-default-features --features "$feature" --test capture
+done
+camera=$(tree -p moq-video --no-default-features --features capture-camera)
+screen=$(tree -p moq-video --no-default-features --features capture-screen)
+both=$(tree -p moq-video --no-default-features --features capture)
+for crate in kodecs-v4l zune-jpeg; do
+    require_crate "$camera" "$crate" "moq-video camera capture"
+    forbid_crate "$screen" "$crate" "moq-video screen capture"
+    require_crate "$both" "$crate" "moq-video capture"
+done
+for crate in x11rb x11rb-protocol; do
+    forbid_crate "$camera" "$crate" "moq-video camera capture"
+    require_crate "$screen" "$crate" "moq-video screen capture"
+    require_crate "$both" "$crate" "moq-video capture"
+done
+
+# Resolve Apple frameworks on their own targets, even on a Linux builder.
+for target in aarch64-apple-darwin aarch64-apple-ios; do
+    apple=(cargo tree --locked --prefix none -e normal --target "$target" -p moq-video --no-default-features)
+    camera=$("${apple[@]}" --features capture-camera)
+    screen=$("${apple[@]}" --features capture-screen)
+    require_crate "$camera" objc2-av-foundation "$target camera capture"
+    forbid_crate "$screen" objc2-av-foundation "$target screen capture"
+    if [[ $target == aarch64-apple-darwin ]]; then
+        frameworks=(objc2-screen-capture-kit objc2-app-kit objc2-core-graphics)
+    else
+        frameworks=(objc2-replay-kit objc2-ui-kit)
+    fi
+    for crate in "${frameworks[@]}"; do
+        forbid_crate "$camera" "$crate" "$target camera capture"
+        require_crate "$screen" "$crate" "$target screen capture"
+    done
+done
+
 # The Vulkan Video shader compiler stays out of default builds.
 defaults=$(tree -p moq-video)
 forbid_crate "$defaults" naga "moq-video defaults"
