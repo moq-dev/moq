@@ -20,7 +20,7 @@ features = ["client", "serve"]
 default = ["client"]
 # Generated async wrappers for the lease poll methods, and `lease::Consumer::reported`.
 # Enable where you `.await` them; `client` and `serve` are async and enable it.
-async = ["kio/async"]
+async = ["kio/async", "kio/runtime", "dep:tokio"]
 # The HTTP client that drives a lease against an auth server.
 client = [
     "async",

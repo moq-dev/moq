@@ -12,7 +12,7 @@ Rust library for [moq-relay authentication](/bin/relay/auth):
 
 - **Contract types**: `Request`, `Grant` (path prefixes, optional [bitrate caps](/bin/relay/auth#bitrate-caps), expiry, revalidation, stats tier/label, cluster `Link`, and [tunnel rights](/bin/relay/auth#tunnel-rights)), and `Refusal`.
 - **Keys & JWTs**: generate HMAC, RSA, ECDSA, or EdDSA JWKs; sign, verify, and path-authorize `Claims` (interchangeable with [`@moq/auth`](/lib/js/auth) and `moq auth`).
-- **Leases & client/server**: `lease::Producer`/`Consumer` for live grant updates and revocation, `Client` for driving an HTTP/Unix auth server, and `serve::Server` (`serve` feature) to embed the reference [auth server](/bin/relay/auth#auth-server) into an Axum router.
+- **Leases, gateway guards, and client/server**: `lease::Producer`/`Consumer` for live grant updates and revocation, `guard::{Admitter, Guard}` for standalone gateway admission and lease holding, `Client` for driving an HTTP/Unix auth server, and `serve::Server` (`serve` feature) to embed the reference [auth server](/bin/relay/auth#auth-server) into an Axum router.
 
 ```bash
 cargo add moq-auth
