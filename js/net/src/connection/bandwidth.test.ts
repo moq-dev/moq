@@ -137,7 +137,8 @@ test("every sender shares one budget that backs off a standing uplink queue and 
 		// Bytes that stand unacknowledged do, in the same reading that lowers the shares.
 		delivered = 0;
 		stream.written = 200_000;
-		while (total() === 1_000_000) await run(1);
+		for (let tick = 0; tick < 20 && total() === 1_000_000; tick++) await run(1);
+		expect(total()).toBeLessThan(1_000_000);
 		expect(videoShare.cuts.peek()).toBe(1);
 	} finally {
 		audio.close();
