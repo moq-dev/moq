@@ -198,19 +198,23 @@ for (const sessions of [0, 1, 2]) {
 	}
 
 	// A viewer reaching further back than one already reading gets the history that one left out: the
-	// relay places both on one subscription.
+	// relay places both on one subscription. So it does when the track finishes just after it joined:
+	// see https://github.com/moq-dev/moq/issues/13620.
 	if (sessions === 1) {
 		for (const first of [Duration.ZERO, Duration.millis(5_000), LONG]) {
-			for (const [live, finished] of [
-				[0, false],
-				[1, false],
-				[4, false],
-				[0, true],
-				[4, true],
+			for (const [live, finished, cached] of [
+				[0, "never", 1],
+				[1, "never", 1],
+				[4, "never", 1],
+				[0, "before", 1],
+				[4, "before", 1],
+				[0, "after", 1],
+				[4, "after", 1],
+				[0, "after", GROUPS.length],
 			] as const) {
-				test(`a later join reads a ${finished ? "finished" : "live"} track's history: max ${first.asMillis()} first, ${live} produced`, async () => {
+				test(`a later join reads the history of a track finished ${finished}: max ${first.asMillis()} first, ${live} produced, ${cached} cached`, async () => {
 					const clock = manual();
-					const { remote, produce, finish, close } = await publish({ sessions, finished: false });
+					const { remote, produce, finish, close } = await publish({ sessions, finished: false, cached });
 					const join = (max: Duration) =>
 						remote.track("video").subscribe({ ranges: [{ start: { live: { min: null, max } } }] });
 					const early = join(first);
@@ -221,16 +225,18 @@ for (const sessions of [0, 1, 2]) {
 							produce(key);
 							await clock.advance(Duration.millis(100));
 						}
-						if (finished) {
-							finish(END + BigInt(live) * 2000n);
+						const end = () => finish(END + BigInt(live) * 2000n);
+						if (finished === "before") {
+							end();
 							// The relay learns the end before the join.
 							await clock.advance(Duration.millis(50));
 						}
 						const late = join(LONG);
 						const groups: bigint[] = [];
+						if (finished === "after") void sleep(Duration.millis(50)).then(end);
 						for (;;) {
 							const next = timeout(STALL, late.recvGroup());
-							const group = await clock.drive(finished ? next : next.catch(() => undefined));
+							const group = await clock.drive(finished === "never" ? next.catch(() => undefined) : next);
 							if (!group) break;
 							groups.push(group.start);
 						}

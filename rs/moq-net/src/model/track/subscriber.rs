@@ -157,12 +157,14 @@ impl Taking<'_> {
 					&& match &self.drift {
 						None => !record.written_off.contains(&key),
 						Some(drift) => {
-							let budget = drift.budget.at(key);
-							(!record.written_off.contains(&key) || record.skipped.widens(key, budget))
+							let budget = drift.asked.at(key);
+							// As [`Cursor::reoffer`] offers it.
+							(!record.written_off.contains(&key)
+								|| record.skipped.widens(key, budget, drift.bound, u64::MAX))
 								&& cursor
 									.state
 									.read()
-									.gives_up(key, &drift.edge, drift.asked.at(key), cursor.filter.joined.at())
+									.gives_up(key, &drift.edge, budget, cursor.filter.joined.at())
 									.is_none()
 						}
 					}
@@ -857,7 +859,7 @@ impl Subscriber {
 				handed = true;
 				let group = resume.take_unordered(*candidate, &mut logical.record.delivered)?;
 				logical.record.skipped.forget(group.start..group.start + 1);
-				logical.record.give_up_passed();
+				logical.record.settle_passed();
 				Ok(group)
 			}
 			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.take(*candidate),
@@ -1016,7 +1018,7 @@ impl Subscriber {
 				}
 				record.delivered.insert(key);
 				resume.forget_past_budget(&mut record.delivered);
-				record.give_up_passed();
+				record.settle_passed();
 			}
 		}
 	}

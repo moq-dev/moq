@@ -235,17 +235,6 @@ fn same(case: &Case, report: &Report, breaches: &mut Breaches) {
 					.retain(|start, _| first.is_none_or(|first| *start >= first) || !report.late(*start));
 			}
 		}
-		// Not settled yet: a reader's fold counts a group its upstream gave up as old as handed out,
-		// which a max age widened since does not reopen: see
-		// <https://github.com/moq-dev/moq/issues/13129>.
-		if let Some(own) = read.live().flatten()
-			&& (read.tunes.iter()).any(|(_, tune, _)| tune.max_age.is_none_or(|wide| own < wide))
-		{
-			for said in [&mut direct, &mut cold] {
-				said.groups
-					.retain(|start, _| warm.groups.contains_key(start) || !report.folded(*start));
-			}
-		}
 		breaches.hold(cold == direct, Rule::Relayed, || {
 			format!("read {index} {read}: a cold relay answered {cold:?}, but the publisher {direct:?}")
 		});
@@ -486,8 +475,7 @@ impl Report {
 				},
 				_ => 0,
 			};
-			// A live range may already have given up the group under a narrower budget
-			// (including a folded OLD, https://github.com/moq-dev/moq/issues/13129).
+			// A live range may already have given up the group under a narrower budget.
 			let max_age = match range.start {
 				Start::Live { max, .. } => read
 					.applied(topology)
@@ -550,14 +538,7 @@ fn complete(case: &Case, report: &Report, name: &str, index: usize, topology: To
 			continue;
 		}
 		// An age limit on one range never releases another that still wants the group.
-		if !first.owes(report, start)
-			&& !covering.any(|range| {
-				// A bounded live join may have folded an upstream OLD before it
-				// widened (https://github.com/moq-dev/moq/issues/13129). This never
-				// excuses a history range present from the start.
-				let folded = range.at > read.at && first.max_age.is_some() && report.folded_for(index, topology, start);
-				!folded && range.owes(report, start)
-			}) {
+		if !first.owes(report, start) && !covering.any(|range| range.owes(report, start)) {
 			continue;
 		}
 		// A relay may evict a group before it sends it, but has to say so.
@@ -990,33 +971,6 @@ impl Report {
 	/// Whether group `start` was made in a hole its publisher had dropped.
 	fn late(&self, start: u64) -> bool {
 		self.truth.holes.iter().any(|hole| hole.contains(&start))
-	}
-
-	/// An OLD on this view's path can be folded into the live reader's record.
-	fn folded_for(&self, index: usize, topology: Topology, start: u64) -> bool {
-		let path = format!("read {index} {topology:?} hop ");
-		let hops = self.reads[index].hops;
-		self.exchanges.iter().any(|exchange| {
-			(exchange.link.starts_with(&path)
-				|| (topology == Topology::Warm
-					&& exchange
-						.link
-						.strip_prefix("warm relay ")
-						.and_then(|hop| hop.parse::<usize>().ok())
-						.is_some_and(|hop| hop < hops)))
-				&& exchange
-					.verdicts
-					.iter()
-					.any(|verdict| matches!(&verdict.value, Verdict::Old(span, _) if span.contains(&start)))
-		})
-	}
-
-	/// Whether some hop on a warm path was told group `start` was too old for it.
-	fn folded(&self, start: u64) -> bool {
-		(self.exchanges.iter())
-			.filter(|exchange| exchange.link.to_lowercase().contains("warm"))
-			.flat_map(|exchange| &exchange.verdicts)
-			.any(|verdict| matches!(&verdict.value, Verdict::Old(span, _) if span.contains(&start)))
 	}
 
 	/// Whether `read` starts from a time in the newest group, given up before it asked, with
@@ -1469,41 +1423,7 @@ mod test {
 	}
 
 	#[test]
-	fn folded_old_only_excuses_a_widen_on_its_own_path() {
-		let (case, mut report) = racing(
-			Request::Subscribe(Subscription::default()),
-			[answer(&[1]), answer(&[1]), answer(&[1])],
-		);
-		report.reads[0]
-			.tunes
-			.push((Duration::from_secs(2), WIDEN, vec![Topology::Direct, Topology::Warm]));
-		for topology in [Topology::Direct, Topology::Warm] {
-			report.exchanges.push(Exchange {
-				link: format!("read 0 {topology:?} hop 0"),
-				live: vec![Some(Duration::ZERO)],
-				asks: vec![Ask {
-					at: Duration::ZERO,
-					order: 0,
-					retire: Vec::new(),
-					ranges: vec![open_range(0)],
-					ages: Vec::new(),
-				}],
-				verdicts: vec![timed(Verdict::Start(0, Some(0)))],
-			});
-		}
-		report.exchanges[1].verdicts.push(Timed {
-			at: Duration::from_secs(20),
-			order: 1,
-			value: Verdict::Old(0..1, Duration::from_secs(10)),
-		});
-		let breaches = judge(&case, &report);
-		assert_eq!(breaches.len(), 1);
-		assert_eq!(breaches[0].rule, Rule::Owed);
-		assert!(breaches[0].how.contains("Direct"));
-	}
-
-	#[test]
-	fn folded_old_ignores_a_later_warm_relay() {
+	fn an_upstream_old_never_excuses_a_widen() {
 		let (case, mut report) = racing(
 			Request::Subscribe(Subscription::default()),
 			[answer(&[1]), answer(&[1]), answer(&[1])],
@@ -1514,27 +1434,6 @@ mod test {
 		report.exchanges.push(Exchange {
 			link: "read 0 Warm hop 0".into(),
 			live: vec![Some(Duration::ZERO)],
-			asks: vec![
-				Ask {
-					at: Duration::ZERO,
-					order: 0,
-					retire: Vec::new(),
-					ranges: vec![open_range(0)],
-					ages: Vec::new(),
-				},
-				Ask {
-					at: Duration::from_secs(3),
-					order: 3,
-					retire: vec![0],
-					ranges: Vec::new(),
-					ages: Vec::new(),
-				},
-			],
-			verdicts: vec![timed(Verdict::Start(0, Some(0)))],
-		});
-		report.exchanges.push(Exchange {
-			link: "warm relay 1".into(),
-			live: vec![Some(Duration::ZERO)],
 			asks: vec![Ask {
 				at: Duration::ZERO,
 				order: 0,
@@ -1542,18 +1441,16 @@ mod test {
 				ranges: vec![open_range(0)],
 				ages: Vec::new(),
 			}],
-			verdicts: vec![Timed {
-				at: Duration::from_secs(20),
-				order: 1,
-				value: Verdict::Old(0..1, Duration::from_secs(10)),
-			}],
+			verdicts: vec![
+				timed(Verdict::Start(0, Some(0))),
+				Timed {
+					at: Duration::from_secs(20),
+					order: 1,
+					value: Verdict::Old(0..1, Duration::from_secs(10)),
+				},
+			],
 		});
 		assert_eq!(rules(judge(&case, &report)), [Rule::Owed]);
-
-		report.arrivals.push(Vec::new());
-		report.reads[0].hops = 2;
-		let breaches = judge(&case, &report);
-		assert!(breaches.is_empty());
 	}
 
 	fn open_range(id: u64) -> WireRange {
