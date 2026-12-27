@@ -140,7 +140,7 @@ async fn scenario(version: Version, ours_is_client: bool) {
 
 	// Datagrams, where records carry them.
 	if version.uses_records() {
-		ours.send_datagram(Bytes::from_static(b"ours"), SendOptions::default())
+		ours.send_datagram_buf(&mut Bytes::from_static(b"ours"), SendOptions::default())
 			.unwrap();
 		assert_eq!(theirs.recv_datagram().await.unwrap(), "ours", "{label}");
 		theirs.send_datagram(Bytes::from_static(b"theirs")).unwrap();

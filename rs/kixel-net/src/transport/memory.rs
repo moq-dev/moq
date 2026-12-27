@@ -48,6 +48,44 @@ const MAX_DATAGRAM_SIZE: usize = 1200;
 /// Unread datagrams one side holds before new ones are dropped.
 const DATAGRAM_QUEUE: usize = 1024;
 
+/// Keep a small header (up to three nine-byte varints) separate from the shared
+/// payload until the reader needs one contiguous buffer.
+struct Datagram {
+	header: [u8; 32],
+	used: usize,
+	payload: Bytes,
+}
+
+impl Datagram {
+	fn take(data: &mut dyn Buf) -> Self {
+		let mut header = [0; 32];
+		let mut used = 0;
+		while data.has_remaining() {
+			let len = data.chunk().len();
+			if len == data.remaining() || len > header.len() - used {
+				break;
+			}
+			data.copy_to_slice(&mut header[used..used + len]);
+			used += len;
+		}
+		Self {
+			header,
+			used,
+			payload: data.copy_to_bytes(data.remaining()),
+		}
+	}
+
+	fn into_bytes(self) -> Bytes {
+		if self.used == 0 {
+			return self.payload;
+		}
+		let mut body = Vec::with_capacity(self.used + self.payload.len());
+		body.extend_from_slice(&self.header[..self.used]);
+		body.extend_from_slice(&self.payload);
+		body.into()
+	}
+}
+
 /// The options both sides of a [`pair`] share.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -250,7 +288,7 @@ struct Incoming {
 	bi: kio::Queue<(SendStream, RecvStream)>,
 	/// The bidi streams toward this side still open, against [`Config::max_concurrent_bi_streams`].
 	bi_open: kio::Shared<usize>,
-	datagrams: kio::Queue<Bytes>,
+	datagrams: kio::Queue<Datagram>,
 }
 
 impl Default for Incoming {
@@ -444,19 +482,25 @@ impl poll::Session for Session {
 		None
 	}
 
-	fn send_datagram(&self, payload: Bytes, _: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
+	fn send_datagram(&self, mut payload: Bytes, options: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
+		self.send_datagram_buf(&mut payload, options)
+	}
+
+	fn send_datagram_buf(&self, payload: &mut dyn Buf, _: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
 		if let Some(err) = closed(&self.conn().close) {
 			return Err(err);
 		}
 		// An oversized datagram, or one the peer has no room for, is lost as on a network.
-		if payload.len() <= MAX_DATAGRAM_SIZE {
-			let _ = self.side.outgoing().datagrams.try_push(payload);
+		if payload.remaining() <= MAX_DATAGRAM_SIZE {
+			let _ = self.side.outgoing().datagrams.try_push(Datagram::take(payload));
+		} else {
+			payload.advance(payload.remaining());
 		}
 		Ok(())
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
-		Self::poll_accept(&self.side.incoming().datagrams, &self.side.conn.close, waiter)
+		Self::poll_accept(&self.side.incoming().datagrams, &self.side.conn.close, waiter).map_ok(Datagram::into_bytes)
 	}
 
 	fn max_datagram_size(&self) -> usize {

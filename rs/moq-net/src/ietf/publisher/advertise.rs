@@ -1,4 +1,6 @@
 use super::*;
+use crate::coding::Encoder;
+use bytes::Buf;
 
 /// An advertisement [`Publisher::sync_namespace`] decided on, waiting for a stream of its own.
 pub(super) struct Advertise {
@@ -1483,23 +1485,28 @@ pub(super) fn emit_datagram(
 		publisher_priority: Some(super::priority::to_wire(publisher)),
 		end_of_group: true,
 		properties: None,
-		body: ietf::DatagramBody::Payload(datagram.payload.clone()),
+		body: ietf::DatagramBody::Payload(bytes::Bytes::new()),
 	};
-	let Ok(body) = body.encode_bytes(version) else {
+	// Type, two varints and priority. This sender emits no properties or explicit object ID.
+	let mut header = [0; 32];
+	let mut out = &mut header[..];
+	if body.encode_header(&mut Encoder::new(&mut out, version.into())).is_err() {
 		tracing::debug!(key, "dropping a datagram this draft cannot encode");
 		return false;
-	};
+	}
+	let used = 32 - out.len();
+	let mut body = header[..used].chain(datagram.payload.clone());
 	let max = session.max_datagram_size();
-	if body.len() > max {
+	if body.remaining() > max {
 		tracing::debug!(
 			key,
-			size = body.len(),
+			size = body.remaining(),
 			max,
 			"dropping datagram larger than the transport limit"
 		);
 		return false;
 	}
-	session.send_datagram(body, options).is_ok()
+	session.send_datagram_buf(&mut body, options).is_ok()
 }
 
 /// Where one request's streams are ranked: the session's queue, keyed by the request's id

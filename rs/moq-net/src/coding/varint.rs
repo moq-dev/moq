@@ -96,7 +96,7 @@ pub(crate) fn size(value: u64, form: Form) -> Result<usize, BoundsExceeded> {
 ///
 /// Fails past [`MAX_QUIC`] in the QUIC form, writing nothing.
 #[inline(always)]
-pub(super) fn write(value: u64, form: Form, out: &mut Vec<u8>) -> Result<(), BoundsExceeded> {
+pub(super) fn write(value: u64, form: Form, out: &mut impl bytes::BufMut) -> Result<(), BoundsExceeded> {
 	match form {
 		Form::Quic => write_quic(value, out),
 		Form::LeadingOnes => {
@@ -116,18 +116,18 @@ pub(super) fn write(value: u64, form: Form, out: &mut Vec<u8>) -> Result<(), Bou
 // "Sub-array binding is not currently supported": https://github.com/model-checking/kani/issues/707).
 
 #[inline(always)]
-fn write_quic(value: u64, out: &mut Vec<u8>) -> Result<(), BoundsExceeded> {
+fn write_quic(value: u64, out: &mut impl bytes::BufMut) -> Result<(), BoundsExceeded> {
 	let (hi, lo) = to_halves(value);
 	if hi == 0 && lo < 1 << 6 {
-		out.push(lo as u8);
+		out.put_u8(lo as u8);
 	} else if hi == 0 && lo < 1 << 14 {
-		out.extend_from_slice(&(0x4000 | lo as u16).to_be_bytes());
+		out.put_slice(&(0x4000 | lo as u16).to_be_bytes());
 	} else if hi == 0 && lo < 1 << 30 {
-		out.extend_from_slice(&(0x8000_0000 | lo).to_be_bytes());
+		out.put_slice(&(0x8000_0000 | lo).to_be_bytes());
 	} else if hi < 1 << 30 {
 		let [a, b, c, d] = (0xc000_0000 | hi).to_be_bytes();
 		let [e, f, g, h] = lo.to_be_bytes();
-		out.extend_from_slice(&[a, b, c, d, e, f, g, h]);
+		out.put_slice(&[a, b, c, d, e, f, g, h]);
 	} else {
 		return Err(BoundsExceeded);
 	}
@@ -135,28 +135,28 @@ fn write_quic(value: u64, out: &mut Vec<u8>) -> Result<(), BoundsExceeded> {
 }
 
 #[inline(always)]
-fn write_leading_ones(value: u64, out: &mut Vec<u8>) {
+fn write_leading_ones(value: u64, out: &mut impl bytes::BufMut) {
 	let (hi, lo) = to_halves(value);
 	let [a, b, c, d] = lo.to_be_bytes();
 	if hi == 0 && lo < 1 << 7 {
-		out.push(d);
+		out.put_u8(d);
 	} else if hi == 0 && lo < 1 << 14 {
-		out.extend_from_slice(&[0x80 | c, d]);
+		out.put_slice(&[0x80 | c, d]);
 	} else if hi == 0 && lo < 1 << 21 {
-		out.extend_from_slice(&[0xc0 | b, c, d]);
+		out.put_slice(&[0xc0 | b, c, d]);
 	} else if hi == 0 && lo < 1 << 28 {
-		out.extend_from_slice(&[0xe0 | a, b, c, d]);
+		out.put_slice(&[0xe0 | a, b, c, d]);
 	} else if hi < 1 << 3 {
-		out.extend_from_slice(&[0xf0 | hi as u8, a, b, c, d]);
+		out.put_slice(&[0xf0 | hi as u8, a, b, c, d]);
 	} else if hi < 1 << 10 {
-		out.extend_from_slice(&[0xf8 | (hi >> 8) as u8, hi as u8, a, b, c, d]);
+		out.put_slice(&[0xf8 | (hi >> 8) as u8, hi as u8, a, b, c, d]);
 	} else if hi < 1 << 24 {
 		// The 7-byte form is skipped: one byte longer, but legal on every draft.
 		let [_, f, g, h] = hi.to_be_bytes();
-		out.extend_from_slice(&[0xfe, f, g, h, a, b, c, d]);
+		out.put_slice(&[0xfe, f, g, h, a, b, c, d]);
 	} else {
 		let [e, f, g, h] = hi.to_be_bytes();
-		out.extend_from_slice(&[0xff, e, f, g, h, a, b, c, d]);
+		out.put_slice(&[0xff, e, f, g, h, a, b, c, d]);
 	}
 }
 

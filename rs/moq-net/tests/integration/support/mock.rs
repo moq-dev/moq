@@ -988,13 +988,13 @@ impl poll::Session for MockSession {
 
 	fn send_datagram(
 		&self,
-		payload: Bytes,
+		mut payload: Bytes,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
 		if self.side.no_datagrams.load(Ordering::Relaxed) {
 			return Ok(());
 		}
-		self.inner.send_datagram(payload, options)
+		self.inner.send_datagram_buf(&mut payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

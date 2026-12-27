@@ -522,7 +522,7 @@ impl<S: Session> Attached<S> {
 		out.varint(context);
 		out.bytes(payload);
 		(self.alive.session)
-			.send_datagram(out.into_inner().into(), Default::default())
+			.send_datagram_buf(&mut bytes::Bytes::from(out.into_inner()), Default::default())
 			.map_err(|err| Error::transport(&err))
 	}
 

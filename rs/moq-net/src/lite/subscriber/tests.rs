@@ -1473,7 +1473,7 @@ async fn a_flood_of_datagrams_yields() {
 	assert!(recv.enabled);
 	// Each names no subscription, so it is dropped once routed.
 	for _ in 0..1024 {
-		peer.send_datagram(bytes::Bytes::from_static(b"x"), Default::default())
+		peer.send_datagram_buf(&mut bytes::Bytes::from_static(b"x"), Default::default())
 			.unwrap();
 	}
 
@@ -1518,7 +1518,7 @@ async fn a_datagram_waits_for_the_sources_before_it_is_dropped() {
 			timestamp: 0,
 			payload: bytes::Bytes::from_static(b"x"),
 		};
-		peer.send_datagram(body.encode_bytes(Version::Lite07).unwrap(), Default::default())
+		peer.send_datagram_buf(&mut body.encode_bytes(Version::Lite07).unwrap(), Default::default())
 			.unwrap();
 	};
 	let unrouted = || subscriber.datagrams_unrouted.load(atomic::Ordering::Relaxed);
@@ -1600,7 +1600,7 @@ async fn an_end_waits_for_the_datagrams_queued_with_it() {
 			timestamp: key,
 			payload: bytes::Bytes::from_static(b"x"),
 		};
-		peer.send_datagram(body.encode_bytes(Version::Lite07).unwrap(), Default::default())
+		peer.send_datagram_buf(&mut body.encode_bytes(Version::Lite07).unwrap(), Default::default())
 			.unwrap();
 	}
 	// As the sources queue an end they read.

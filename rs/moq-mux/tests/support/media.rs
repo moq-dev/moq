@@ -817,10 +817,10 @@ impl moq_net::transport::poll::Session for Gated {
 
 	fn send_datagram(
 		&self,
-		payload: Bytes,
+		mut payload: Bytes,
 		options: moq_net::transport::poll::SendOptions<'_, moq_net::transport::poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
-		self.inner.send_datagram(payload, options)
+		self.inner.send_datagram_buf(&mut payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<Bytes, Self::Error>> {

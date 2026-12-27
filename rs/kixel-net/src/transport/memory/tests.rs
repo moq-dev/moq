@@ -654,13 +654,18 @@ fn dropping_a_side_closes() {
 #[test]
 fn datagrams() {
 	let (a, b) = pair(Config::default());
-	a.send_datagram(vec![0; MAX_DATAGRAM_SIZE + 1].into(), Default::default())
-		.unwrap();
+	a.send_datagram_buf(
+		&mut bytes::Bytes::from(vec![0; MAX_DATAGRAM_SIZE + 1]),
+		Default::default(),
+	)
+	.unwrap();
 	for _ in 0..DATAGRAM_QUEUE {
-		a.send_datagram("one".into(), Default::default()).unwrap();
+		a.send_datagram_buf(&mut bytes::Bytes::from("one"), Default::default())
+			.unwrap();
 	}
 	// The peer's queue is full, so this one is lost, like the oversized one.
-	a.send_datagram("two".into(), Default::default()).unwrap();
+	a.send_datagram_buf(&mut bytes::Bytes::from("two"), Default::default())
+		.unwrap();
 	for _ in 0..DATAGRAM_QUEUE {
 		assert_eq!(ready(b.poll_recv_datagram(&noop())).unwrap(), "one");
 	}
@@ -691,4 +696,16 @@ fn chained_write_keeps_payload_allocation_and_obeys_credit() {
 		assert_eq!(text(read(&mut recv, usize::MAX)).as_ptr(), payload.as_ptr());
 		assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap(), None);
 	}
+}
+
+#[test]
+fn datagram_queues_the_original_payload_until_read() {
+	let (a, b) = pair(Config::default());
+	let payload = Bytes::from_static(b"payload");
+	let mut data = (&b"header"[..]).chain(payload.clone());
+	Arc::new(a).send_datagram_buf(&mut data, Default::default()).unwrap();
+	assert!(!data.has_remaining());
+	let queued = ready(b.side.incoming().datagrams.poll_pop(&noop())).unwrap();
+	assert_eq!(queued.payload.as_ptr(), payload.as_ptr());
+	assert_eq!(queued.into_bytes(), &b"headerpayload"[..]);
 }

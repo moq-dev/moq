@@ -170,7 +170,7 @@ async fn every_version_carries_a_session() {
 		server.accept_uni().await.unwrap().stop(9);
 		assert!(matches!(send.closed().await, Err(Error::StreamStop(9))), "{version:?}");
 
-		let datagram = client.send_datagram(Bytes::from_static(b"hello"), SendOptions::default());
+		let datagram = client.send_datagram_buf(&mut Bytes::from_static(b"hello"), SendOptions::default());
 		if version.uses_records() {
 			datagram.unwrap();
 			assert_eq!(server.recv_datagram().await.unwrap(), "hello", "{version:?}");
@@ -424,7 +424,7 @@ async fn shorter_ping_deadline_wakes_a_flush_blocked_driver() {
 	let _server = spawn(server.unwrap());
 	gate.set(true);
 	client
-		.send_datagram(Bytes::from_static(b"blocked"), SendOptions::default())
+		.send_datagram_buf(&mut Bytes::from_static(b"blocked"), SendOptions::default())
 		.unwrap();
 	tokio::task::yield_now().await;
 	assert!(
@@ -433,7 +433,7 @@ async fn shorter_ping_deadline_wakes_a_flush_blocked_driver() {
 	);
 	// Spend the transmit waiter. The next step only flushes and cannot take more records.
 	client
-		.send_datagram(Bytes::from_static(b"queued"), SendOptions::default())
+		.send_datagram_buf(&mut Bytes::from_static(b"queued"), SendOptions::default())
 		.unwrap();
 	tokio::task::yield_now().await;
 	assert!(
@@ -755,7 +755,7 @@ async fn websocket_ping_runs_during_continuous_output() {
 	for _ in 0..800 {
 		for datagram in &datagrams {
 			sender
-				.send_datagram(datagram.clone(), SendOptions::default())
+				.send_datagram_buf(&mut datagram.clone(), SendOptions::default())
 				.expect("the sender's keep-alive kept it open");
 		}
 		tokio::time::advance(Duration::from_millis(1)).await;

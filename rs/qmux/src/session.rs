@@ -385,7 +385,14 @@ impl poll::Session for Session {
 		Some(Session::send_group(self, priority))
 	}
 
-	fn send_datagram(&self, payload: Bytes, options: poll::SendOptions<'_, SendGroup>) -> Result<(), Error> {
+	fn send_datagram(&self, mut payload: Bytes, options: poll::SendOptions<'_, SendGroup>) -> Result<(), Error> {
+		self.send_datagram_buf(&mut payload, options)
+	}
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
+		options: poll::SendOptions<'_, SendGroup>,
+	) -> Result<(), Error> {
 		let mut state = self.inner.lock();
 		if let Some(err) = &state.closed {
 			return Err(err.clone());

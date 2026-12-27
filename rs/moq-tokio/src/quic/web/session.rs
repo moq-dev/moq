@@ -368,7 +368,7 @@ impl Session {
 	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), Error> {
 		// Prepend the header naming the session, which is empty for a raw QUIC session. The
 		// payload is chained rather than copied.
-		let header = self.web().map_or_else(Bytes::new, |web| web.header_datagram.clone());
+		let header = self.web().map_or(&[][..], |web| web.header_datagram.as_ref());
 		let datagram = header.chain(data);
 		self.connection()
 			.send_datagram(datagram, options)
@@ -961,7 +961,14 @@ impl moq_net::transport::poll::Session for Session {
 	}
 	fn send_datagram(
 		&self,
-		payload: Bytes,
+		mut payload: Bytes,
+		options: moq_net::transport::poll::SendOptions<'_, send::Group>,
+	) -> Result<(), Error> {
+		self.send_datagram_buf(&mut payload, options)
+	}
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
 		options: moq_net::transport::poll::SendOptions<'_, send::Group>,
 	) -> Result<(), Error> {
 		Self::send_datagram(

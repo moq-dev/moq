@@ -434,7 +434,7 @@ pub async fn stray_datagrams_are_dropped<S: Server>(dial: Dial<S>) {
 	let datagram = within("the datagram", session.recv_datagram()).await.unwrap();
 	assert_eq!(datagram, &b"ok"[..]);
 	session
-		.send_datagram(Bytes::from_static(b"back"), Default::default())
+		.send_datagram_buf(&mut (&b"ba"[..]).chain(Bytes::from_static(b"ck")), Default::default())
 		.unwrap();
 	let datagram = within("the answer", peer.conn.recv_datagram()).await.unwrap();
 	assert_eq!(datagram, &b"\0back"[..]);

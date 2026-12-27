@@ -51,7 +51,7 @@ async fn run(session: Session, version: Version) -> anyhow::Result<()> {
 
 	// DATAGRAM is available only on record-framed drafts (QMux01+).
 	if version.uses_records() {
-		session.send_datagram(Bytes::from_static(b"rust-datagram"), SendOptions::default())?;
+		session.send_datagram_buf(&mut Bytes::from_static(b"rust-datagram"), SendOptions::default())?;
 		let datagram = kio::clock::timeout(TIMEOUT, session.recv_datagram())
 			.await
 			.context("timed out receiving the TypeScript datagram")??;

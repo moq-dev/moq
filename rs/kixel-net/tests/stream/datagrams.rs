@@ -352,7 +352,7 @@ fn a_flow_on_the_wire() {
 		let session = near.link.session();
 		for datagram in [&[0x11, 8, b'x'][..], &[0x11], &[0x11, 6, b'y']] {
 			session
-				.send_datagram(Bytes::copy_from_slice(datagram), Default::default())
+				.send_datagram_buf(&mut Bytes::copy_from_slice(datagram), Default::default())
 				.unwrap();
 		}
 		assert_eq!(far.recv().await.unwrap().unwrap(), &b"y"[..]);

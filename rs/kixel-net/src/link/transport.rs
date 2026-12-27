@@ -149,11 +149,18 @@ impl<S: Session> Session for Transport<S> {
 		self.session().send_group(priority)
 	}
 
-	fn send_datagram(&self, payload: Bytes, options: SendOptions<'_, Group<S>>) -> Result<(), Self::Error> {
+	fn send_datagram(&self, mut payload: Bytes, options: SendOptions<'_, Group<S>>) -> Result<(), Self::Error> {
+		self.send_datagram_buf(&mut payload, options)
+	}
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
+		options: SendOptions<'_, Group<S>>,
+	) -> Result<(), Self::Error> {
 		if self.service.off() {
 			return Err(self.ended());
 		}
-		(self.session().send_datagram(payload, options)).map_err(TransportError::Session)
+		(self.session().send_datagram_buf(payload, options)).map_err(TransportError::Session)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

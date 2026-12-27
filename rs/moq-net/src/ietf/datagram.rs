@@ -71,10 +71,9 @@ impl ObjectDatagram {
 		}
 		kind
 	}
-}
 
-impl Encode<Version> for ObjectDatagram {
-	fn encode(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
+	/// The one-byte type, up to three varints and one priority byte, before any properties.
+	pub(super) fn encode_header(&self, w: &mut Encoder<'_, impl bytes::BufMut>) -> Result<(), EncodeError> {
 		let kind = self.kind();
 		if !Self::valid(kind) {
 			return Err(EncodeError::InvalidState);
@@ -89,6 +88,13 @@ impl Encode<Version> for ObjectDatagram {
 		if let Some(priority) = self.publisher_priority {
 			w.u8(priority);
 		}
+		Ok(())
+	}
+}
+
+impl Encode<Version> for ObjectDatagram {
+	fn encode(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
+		self.encode_header(w)?;
 		if let Some(properties) = &self.properties {
 			// A present but empty block is a protocol violation for the peer.
 			if properties.is_empty() {

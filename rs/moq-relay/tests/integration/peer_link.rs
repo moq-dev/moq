@@ -586,10 +586,10 @@ impl poll::Session for Unread {
 
 	fn send_datagram(
 		&self,
-		payload: bytes::Bytes,
+		mut payload: bytes::Bytes,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), memory::Error> {
-		self.0.send_datagram(payload, options)
+		self.0.send_datagram_buf(&mut payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, memory::Error>> {
