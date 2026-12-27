@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { worklet } from "@moq/common/vite-plugin-worklet";
 import type { Page } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./fixture-server";
 import { launch } from "./harness";
 
 const HD = 640;

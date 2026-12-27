@@ -55,7 +55,7 @@ function fakeSource(sampleRate: number | undefined = 48_000) {
 // `context.state === "closed"`, which is never true on Firefox/Safari, so it fell through and threw.
 test("does not construct an AudioWorkletNode when torn down mid worklet load", async () => {
 	using webaudio = installFakeWebAudio();
-	const error = spyOn(console, "error").mockImplementation(() => {});
+	using error = spyOn(console, "error").mockImplementation(() => {});
 
 	const capture = new Capture({
 		enabled: true,

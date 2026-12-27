@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { worklet } from "@moq/common/vite-plugin-worklet";
-import { createServer } from "vite";
+import { createServer } from "./fixture-server";
 import { launch } from "./harness";
 
 test("an audio-only broadcast the browser can't decode shows the notice in place of the play button", async () => {

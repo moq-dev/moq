@@ -212,7 +212,7 @@ for (const [protocol, kind] of [
 }
 
 test("lite-07 carries the raw bytes of a kind-zero SETUP token", async () => {
-	onTestFinished(new Manual().install().close);
+	const installed = new Manual().install();
 	const pair = createMockTransportPair(Lite.ALPN_07);
 	const session = await Connection.connect({
 		url: URL_,
@@ -220,6 +220,7 @@ test("lite-07 carries the raw bytes of a kind-zero SETUP token", async () => {
 		setupToken: { ...binary, kind: 0n },
 	});
 	onTestFinished(() => session.close());
+	onTestFinished(installed.close);
 	const next = await pair.server.incomingUnidirectionalStreams.getReader().read();
 	if (next.done) throw new Error("no SETUP stream");
 	const reader = new Reader(next.value, undefined, Lite.Version.DRAFT_07);

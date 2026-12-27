@@ -26,7 +26,8 @@ const FRAME = SLOT + SIZE;
 
 // A session with room for `frames` frames across the live edges of its tracks.
 function session(frames: number) {
-	onTestFinished(new Manual().install().close);
+	// Keep the clock through producer.close() in the finish hooks. The preload resets it last.
+	new Manual().install();
 	const pool = new cache.Pool({ expiry: cache.DEFAULT_EXPIRY });
 	const edges = new cache.Edges(frames * FRAME);
 	const track = (name: string, info: Partial<Info> = {}) => {

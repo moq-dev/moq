@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { worklet } from "@moq/common/vite-plugin-worklet";
 import { chromium, firefox } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./fixture-server";
 import { type Engine, launch } from "./harness";
 import type { run } from "./priming/main";
 import { safari } from "./safari";

@@ -1,6 +1,6 @@
 /** Demand gaps keep the device open without pumping frames, on both window capture paths. */
 import { expect, test } from "bun:test";
-import { createServer } from "vite";
+import { createServer } from "./fixture-server";
 import { launch } from "./harness";
 
 for (const path of ["native", "element"]) {

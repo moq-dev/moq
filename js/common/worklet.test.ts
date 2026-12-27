@@ -77,6 +77,8 @@ test(
 			logLevel: "silent",
 			root: dir,
 			base: "/app/",
+			// The fixture has no dependencies. Vite otherwise leaves a delayed optimizer log after close.
+			optimizeDeps: { noDiscovery: true },
 			plugins: [worklet()],
 			server: { host: "127.0.0.1", port: 0, ws: false },
 		});

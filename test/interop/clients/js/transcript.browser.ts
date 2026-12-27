@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Transcript } from "@moq/hang/catalog";
-import { createServer } from "vite";
+import { createServer } from "./fixture-server";
 import { launch } from "./harness";
 
 // The overlay module as a data URL the page can import.
