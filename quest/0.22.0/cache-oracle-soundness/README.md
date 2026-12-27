@@ -56,7 +56,7 @@ The verdict child owns the independent point-in-time `OLD` predicate and the
 fixed-case expectation harness, so the two children do not redefine one
 another's exemption.
 
-1. [complete-and-following](/quest/0.22.0/cache-oracle-soundness/complete-and-following.md)
+1. complete-and-following
    (`[M]`) repairs topology-specific feed accounting and completeness for
    fetches, live ranges, history ranges, and widens.
 2. [verdict-accounting](/quest/0.22.0/cache-oracle-soundness/verdict-accounting.md)
