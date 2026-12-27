@@ -10,7 +10,9 @@ import { durationMeasurementSchema, idMapSchema, measurementSchema, toWire } fro
 /** The publisher snapshot track a broadcast names in its catalog's `stats` section. */
 export const TRACK = "stats.json";
 
-/** Transport gauges and cumulative loss counters known to the observer. */
+const transportKind = z.enum(["quic", "webtransport", "websocket", "tcp", "tls", "unix"]);
+
+/** The reporting connection's transport, gauges and cumulative counters. */
 export const TransportSchema = z.object({
 	/** Latest round-trip time, in milliseconds on the wire. */
 	rtt: durationMeasurementSchema,
@@ -25,6 +27,12 @@ export const TransportSchema = z.object({
 	lostPackets: measurementSchema,
 	/** Cumulative bytes the connection sent across every broadcast it carries. */
 	sentBytes: measurementSchema,
+	/** Times the sender ran out of connection credit (`MAX_DATA`) with a write waiting. */
+	creditStalls: measurementSchema,
+	/** Cumulative time blocked on connection credit, counting overlapping waits once, in milliseconds on the wire. */
+	creditStalled: durationMeasurementSchema,
+	/** The kind of transport carrying the reporting connection. Unknown future kinds are omitted. */
+	transport: z.optional(z.pipe(z.nullish(z.string()), z.catch(z.optional(transportKind), undefined))),
 	/** How long the reporter has run on its monotonic clock when the snapshot is taken, in milliseconds on the wire. */
 	uptime: durationMeasurementSchema,
 	/** Transport sample age at reporting time, in milliseconds on the wire. */

@@ -58,6 +58,7 @@ const FLATTENED: [RegExp, string][] = [
 const COLLAPSED = ["/concept/standard"];
 
 const MOVED_PERMANENTLY = 301;
+const LLMS_BUNDLE = /^\/llms(?:-[a-z]+)?\.txt$/;
 
 interface Env {
 	ASSETS: { fetch(request: Request): Promise<Response> };
@@ -139,9 +140,17 @@ export default {
 			return Response.redirect(url.toString(), MOVED_PERMANENTLY);
 		}
 		const path = twin(url.pathname);
-		const served = await serve(request, env, path);
+		// Bundles are already plain-text assets. Keep them out of Markdown negotiation so
+		// every scoped bundle has the same content and cache headers as the two core bundles.
+		const bundle = LLMS_BUNDLE.test(url.pathname);
+		const served = bundle ? await env.ASSETS.fetch(request) : await serve(request, env, path);
 		const response = new Response(served.body, served);
-		response.headers.append("Vary", "Accept");
+		if (bundle && response.ok) {
+			response.headers.set("Content-Type", "text/plain; charset=utf-8");
+			response.headers.set("Cache-Control", "public, max-age=0, must-revalidate");
+		} else {
+			response.headers.append("Vary", "Accept");
+		}
 		if (response.ok && response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() === "text/html") {
 			if (path) response.headers.append("Link", `<${path}>; rel="alternate"; type="text/markdown"`);
 			response.headers.append("Link", '</llms.txt>; rel="index"; type="text/plain"');

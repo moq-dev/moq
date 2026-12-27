@@ -596,6 +596,10 @@ pub(crate) struct SkipSet {
 }
 
 impl SkipSet {
+	pub(crate) fn len(&self) -> usize {
+		self.runs.len()
+	}
+
 	pub(crate) fn is_empty(&self) -> bool {
 		self.runs.is_empty()
 	}

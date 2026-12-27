@@ -265,7 +265,7 @@ Or install it from your terminal:
 npx -y skills add https://doc.moq.dev --yes
 ```
 
-**Direct links for agents & automated retrieval** (the Rust, TypeScript, operations, and drafts bundles are still rolling out; if one returns 404, use the docs index):
+**Direct links for agents & automated retrieval**:
 
 | Resource | Link | What it is |
 | --- | --- | --- |

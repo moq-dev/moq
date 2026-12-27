@@ -1431,7 +1431,7 @@ fn an_unpressed_fold_keeps_stale_skips_reofferable() {
 	assert_eq!(record.floor, 100, "the floor stops at the first stale skip");
 	for key in [100, 200] {
 		assert!(
-			record.skipped.widens(key, Duration::from_secs(2)),
+			record.skipped.widens(key, Duration::from_secs(2), None, 0),
 			"{key} offered again"
 		);
 		assert!(!record.folded(key));
@@ -1442,9 +1442,11 @@ fn an_unpressed_fold_keeps_stale_skips_reofferable() {
 	for key in [101..200, 201..250, 251..301, 302..400] {
 		assert!(record.delivered.covers(key.clone()), "{key:?} folded as handed out");
 	}
-	let widened = record
-		.skipped
-		.widened(&super::super::subscription::Budget::Uniform(Duration::from_secs(2)));
+	let widened = record.skipped.widened(
+		&super::super::subscription::Budget::Uniform(Duration::from_secs(2)),
+		None,
+		0,
+	);
 	assert_eq!(widened, vec![100..=100, 200..=200]);
 }
 
@@ -1557,7 +1559,7 @@ fn rejudge_splits_multi_range_budgets_and_respects_withdrawable() {
 		0 => Some(0),
 		_ => Some(5),
 	};
-	let budget = Window::keyed_placed(ranges, placed, Some(9), &Unheld).budget();
+	let budget = Window::keyed_placed(ranges, placed, false, Some(9), &Unheld).budget();
 
 	let mut record = Record::default();
 	record.tell(0..1, Report::Final);

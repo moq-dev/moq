@@ -111,7 +111,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 		sync: { out: { delay: new Signal({ asMillis: () => 0 }) } },
 	} as unknown as MoqWatch;
 
-	// `@moq/ui` defines a custom element at import, so give it a base class first.
+	// `@moq/browser/ui` defines a custom element at import, so give it a base class first.
 	const element = globalThis.HTMLElement;
 	globalThis.HTMLElement ??= class {} as unknown as typeof HTMLElement;
 	const { liveBadge } = await import("./ui/components/live-badge.ts");

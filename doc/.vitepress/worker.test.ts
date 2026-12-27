@@ -2,13 +2,14 @@
 import { expect, test } from "bun:test";
 import worker, { prefersMarkdown } from "../worker";
 
+const bundles = ["/llms.txt", "/llms-full.txt", "/llms-rs.txt", "/llms-js.txt", "/llms-ops.txt", "/llms-drafts.txt"];
 const files = new Map([
 	["/concept.md", "# Concepts"],
 	["/concept/standard.md", "# Standards"],
 	["/setup/install.md", "# Install"],
 	["/concept/index.html", "<h1>Concepts</h1>"],
 	["/setup/install.html", "<h1>Install</h1>"],
-	["/llms.txt", "# MoQ"],
+	...bundles.map((path) => [path, `# ${path}`] as const),
 	["/index.md", "# MoQ"],
 	["/404.html", "<h1>Missing</h1>"],
 	["/lib/py/api/index.html", "<h1>Python</h1>"],
@@ -34,7 +35,11 @@ const env = {
 						: "text/plain";
 			return new Response(body ?? "missing", {
 				status: body === undefined ? 404 : 200,
-				headers: { "Content-Type": `${type}; charset=utf-8` },
+				headers: {
+					"Content-Type": `${type}; charset=utf-8`,
+					"Cache-Control": "public, max-age=0, must-revalidate",
+					ETag: `"${pathname}"`,
+				},
 			});
 		},
 	},
@@ -146,4 +151,17 @@ test("only successful HTML pages advertise agent resources and available Markdow
 		expect((await get(path, "text/markdown")).response.headers.get("Link")).toBeNull();
 	}
 	expect((await get("/", "text/markdown")).response.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
+});
+
+test("every bundle passes through as plain text with its asset cache headers even for Markdown requests", async () => {
+	for (const path of bundles) {
+		const { response, text } = await get(path, "text/markdown");
+		expect(response.status).toBe(200);
+		expect(text).toBe(`# ${path}`);
+		expect(response.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+		expect(response.headers.get("Cache-Control")).toBe("public, max-age=0, must-revalidate");
+		expect(response.headers.get("ETag")).toBe(`"${path}"`);
+		expect(response.headers.get("Link")).toBeNull();
+		expect(response.headers.get("Vary")).toBeNull();
+	}
 });

@@ -6,10 +6,10 @@
  * @module
  */
 
-import { type Report, Support } from "@moq/ui";
+import { type Report, Support } from "@moq/browser/ui";
 import { type Full, isSupported, type Level } from "./index.ts";
 
-export { type Report, type Show, type Status, Support } from "@moq/ui";
+export { type Report, type Show, type Status, Support } from "@moq/browser/ui";
 
 function summarize(support: Full): Level {
 	if (support.webtransport === "none") return "none";

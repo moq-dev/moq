@@ -201,7 +201,9 @@ impl Future for ConnectionDriver {
 			// Every packet this poll opens or seals pays one DIT toggle rather than one per rind call.
 			let _dit = moq_crypto::cpu::Dit::hold();
 
-			if let Err(e) = conn.process_conn_events(cx) {
+			let events = conn.process_conn_events(cx);
+			conn.remote.update(|| conn.inner.remote_address());
+			if let Err(e) = events {
 				conn.terminate(e);
 				return Poll::Ready(Ok(()));
 			}
@@ -218,7 +220,11 @@ impl Future for ConnectionDriver {
 			})?;
 			// If a timer expires, there might be more to transmit. When we transmit something, we
 			// might need to reset a timer. Hence, we must loop until neither happens.
-			keep_going |= conn.drive_timer(cx);
+			if conn.drive_timer(cx) {
+				// Path validation can time out and revert to the previous address.
+				conn.remote.update(|| conn.inner.remote_address());
+				keep_going = true;
+			}
 			conn.forward_endpoint_events();
 
 			// Every datagram sent or received passes through this poll.
@@ -608,6 +614,12 @@ impl Connection {
 		self.0.state.lock().inner.remote_address()
 	}
 
+	pub(crate) fn remote_addr_handle(&self) -> crate::server::RemoteAddr {
+		let mut state = self.0.state.lock();
+		let current = state.inner.remote_address();
+		state.remote.observe(current)
+	}
+
 	pub(crate) fn watch(&self) -> Watch {
 		Watch(Arc::downgrade(&self.0.0))
 	}
@@ -853,6 +865,7 @@ pub(crate) struct Shared {
 
 pub(crate) struct State {
 	pub(crate) inner: kuic::connection::Connection,
+	remote: kuic_sock::remote::Tracker,
 	handle: ConnectionHandle,
 	timer: Option<kio::clock::Sleep>,
 	timer_deadline: Option<Instant>,
@@ -890,6 +903,7 @@ impl State {
 	) -> Self {
 		Self {
 			inner,
+			remote: Default::default(),
 			handle,
 			timer: None,
 			timer_deadline: None,

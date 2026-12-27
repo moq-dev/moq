@@ -66,13 +66,11 @@ async fn a_handshake_slower_than_the_retry_window_still_lands() {
 	let url: url::Url = format!("tls://127.0.0.1:{port}/").parse().expect("parse url");
 	let connection = client.connect(url);
 
-	tokio::select! {
-		session = sessions.recv() => {
-			session.expect("server stopped accepting");
-		}
+	let _session = tokio::select! {
+		session = sessions.recv() => session.expect("server stopped accepting"),
 		res = async { connection.await?.closed().await } => panic!("gave up mid-handshake: {res:?}"),
 		_ = kio::clock::sleep(Duration::from_secs(30)) => panic!("never connected"),
-	}
+	};
 	dials.recv().await.expect("proxy stopped");
 	assert!(dials.try_recv().is_err(), "the first dial was cut short and redialed");
 }
@@ -219,7 +217,7 @@ async fn follow_still_honors_a_cross_host_redirect() {
 		.goaway(moq_net::goaway::Goaway::redirect(format!("tcp://127.0.0.1:{port_b}/")))
 		.expect("send goaway");
 
-	kio::clock::timeout(Duration::from_secs(10), sessions_b.recv())
+	let _redirected = kio::clock::timeout(Duration::from_secs(10), sessions_b.recv())
 		.await
 		.expect("never followed the redirect")
 		.expect("server B stopped accepting");
@@ -276,7 +274,7 @@ async fn an_empty_goaway_preserves_configured_fallbacks() {
 	assert!(task_a.await.expect_err("listener was aborted").is_cancelled());
 	first.goaway(moq_net::goaway::Goaway::new()).expect("send goaway");
 
-	kio::clock::timeout(Duration::from_secs(10), sessions_b.recv())
+	let _fallback = kio::clock::timeout(Duration::from_secs(10), sessions_b.recv())
 		.await
 		.expect("configured fallback was discarded")
 		.expect("server B stopped accepting");
@@ -348,11 +346,9 @@ async fn rides_out_a_drain(backoff: moq_tokio::Backoff, drained: usize) {
 	let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().expect("parse url");
 	let connection = client.connect(url);
 
-	tokio::select! {
-		session = served.recv() => {
-			session.expect("server stopped accepting");
-		}
+	let _session = tokio::select! {
+		session = served.recv() => session.expect("server stopped accepting"),
 		res = async { connection.await?.closed().await } => panic!("gave up during the drain: {res:?}"),
 		_ = kio::clock::sleep(Duration::from_secs(30)) => panic!("never landed after the drain"),
-	}
+	};
 }

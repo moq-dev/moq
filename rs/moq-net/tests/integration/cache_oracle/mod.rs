@@ -63,28 +63,19 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: &[Known] = &[
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14201",
-		cases: &[
-			("answered_edge_given_up", &[Rule::Cached, Rule::Owed]),
-			("dropped_range_placed_past_its_end", &[Rule::Ended]),
-			("ended_group_no_longer_placed", &[Rule::Cached]),
-			("fresh_group_lost_to_a_live_join", &[Rule::Cached]),
-			("joined_answer_places_no_time", &[Rule::Cached, Rule::Owed]),
-			("oldest_start_from_upstream", &[Rule::Owed]),
-			("start_before_every_group", &[Rule::Ended]),
-			("time_answered_by_nothing", &[Rule::Ended]),
-		],
-	},
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14203",
-		cases: &[
-			("widened_after_delivery", &[Rule::Repeated]),
-			("widened_beside_an_aborted_group", &[Rule::Relayed, Rule::Waiting]),
-		],
-	},
-];
+const KNOWN: &[Known] = &[Known {
+	issue: "https://github.com/moq-dev/moq/issues/14201",
+	cases: &[
+		("answered_edge_given_up", &[Rule::Cached, Rule::Owed]),
+		("dropped_range_placed_past_its_end", &[Rule::Ended]),
+		("ended_group_no_longer_placed", &[Rule::Cached]),
+		("fresh_group_lost_to_a_live_join", &[Rule::Cached]),
+		("joined_answer_places_no_time", &[Rule::Cached, Rule::Owed]),
+		("oldest_start_from_upstream", &[Rule::Owed]),
+		("start_before_every_group", &[Rule::Ended]),
+		("time_answered_by_nothing", &[Rule::Ended]),
+	],
+}];
 
 /// How rarely a sweep's scripts may break `rule` for [`KNOWN`]: one in this many, over twice as many
 /// as did in any of a dozen sweeps of 3,000.

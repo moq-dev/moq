@@ -16,7 +16,7 @@ Approach:
 - `js/watch/src/audio/decoder.ts`: drop `?` and the "optional for existing implementations" note from `DecoderOutput.jitter`.
 - `js/publish/src/broadcast.ts:142`: drop `?` and the "optional for existing implementations" note from `BroadcastOutput.renditions`.
 - `js/room/src/local.ts`: drop `?` from `LocalInput.{stats,probe,sample}` (`:23-27`, keeping `LocalProps` optional via `Inputs<LocalInput>`) and from `Local.Camera.{error,retry}`, `Local.Screen.{error,retry}`, `Local.Microphone.{error,retry,blocked}`, and `Local.Screen["audio"].{error,retry,blocked}`, with their "optional for existing implementations" notes.
-- Remove the `defined(decoder.out.jitter)` wrapper in `js/watch/src/audio/decoder.test.ts:2129` and the `if (!renditions)` guard in `js/publish/src/broadcast.test.ts:271`.
+- Remove the `defined(decoder.out.jitter)` wrapper in `js/watch/src/audio/decoder.test.ts:2129`, the `if (!renditions)` guard in `js/publish/src/broadcast.test.ts:271`, and the `error`, `retry`, and `blocked` guards in `js/room/src/local.test.ts`.
 - Regenerate API snapshots (`js/watch/api/index.api.md`, `js/publish/api/index.api.md`, `js/room/api/index.api.md`) via `just js fix`.
 - Mark the PR title with `!` and document the migration for custom structural `DecoderOutput`, `BroadcastOutput`, `LocalInput`, `Local.Camera`, `Local.Microphone`, and `Local.Screen` objects in the PR's `## Impact` section (for `MIGRATE.md` assembly at the `0.23` cut per `RELEASE.md` and `sh/migrate.sh`; do not edit published `MIGRATE.md` files directly).
 

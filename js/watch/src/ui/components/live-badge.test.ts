@@ -18,7 +18,7 @@ test("the badge calls the player's delay its buffer, not the total latency", asy
 
 	const document = fakeDocument();
 	using _document = stubGlobals({ document, HTMLElement: class {} });
-	// `@moq/ui` extends `HTMLElement` as it loads, so import under the stub.
+	// `@moq/browser/ui` extends `HTMLElement` as it loads, so import under the stub.
 	const { liveBadge } = await import("./live-badge.ts");
 	const effect = new Effect();
 	try {

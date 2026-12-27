@@ -34,6 +34,21 @@ export class Rolled extends Error {
  * The failure does not wait for the first group to end: whatever has already arrived in it is
  * yielded, and the read then throws rather than blocking on a group a broken publisher may never
  * finish.
+ *
+ * Pass a `Track.Subscriber`. Closing the consumer closes this subscription.
+ *
+ * @example
+ * ```ts
+ * import { Stream } from "@moq/json";
+ * import type { Track } from "@moq/net";
+ * declare const track: Track.Producer;
+ * const reader = new Stream.Consumer({ track: track.subscribe() });
+ * try {
+ *     console.log(await reader.next());
+ * } finally {
+ *     reader.close();
+ * }
+ * ```
  */
 export class Consumer<T> {
 	#track: Moq.Track.Subscriber;

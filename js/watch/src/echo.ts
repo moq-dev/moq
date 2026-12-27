@@ -17,6 +17,8 @@ export type EchoInput = {
 	probe: Getter<Moq.Connection.Probe | undefined>;
 	/** Transport counters observed while the report has a subscriber. */
 	sample: Getter<Moq.Connection.Sample | undefined>;
+	/** The wire transport carrying the reporting connection. */
+	transport?: Getter<Moq.Connection.Transport | undefined>;
 };
 
 /** Constructor properties for {@link Echo}. */
@@ -78,6 +80,7 @@ export class Echo {
 			name: getter(props.name),
 			probe: getter(props.probe),
 			sample: getter(props.sample),
+			transport: getter(props.transport),
 		};
 		this.broadcast = props.broadcast;
 		this.#sources = props.sources;
@@ -162,7 +165,13 @@ export class Echo {
 	// What the decoders received of the renditions in the catalog of the broadcast at `base`.
 	#report(base: Moq.Path.Valid): Schema.SnapshotInput {
 		return {
-			transport: Report.transport("receive", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			transport: Report.transport(
+				"receive",
+				this.#started,
+				this.in.probe.peek(),
+				this.in.sample.peek(),
+				this.in.transport?.peek(),
+			),
 			renditions: collect(this.#sources, base),
 		};
 	}

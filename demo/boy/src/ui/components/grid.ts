@@ -1,5 +1,5 @@
+import * as DOM from "@moq/browser/ui/dom";
 import type { Dispose, Effect } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type MoqBoy from "../../element.ts";
 import type { Game } from "../../game.ts";
 import { gameCard } from "./game-card.ts";

@@ -153,8 +153,9 @@ audio.volume.set(0.8);
 audio.config.set({ codec: { mime: "opus", bitrate: 64_000 } });
 ```
 
-A video encoder that fails sets `hd.out.error` and stops until its capture or settings
-change; call `hd.retry()` to restart it with the same ones.
+An encoder that fails sets `out.error` and stops until its capture or settings change; call
+`hd.retry()` or `audio.retry()` to restart it with the same ones. For audio, this also rebuilds a
+capture that failed to start.
 
 Video encoders prefer hardware encoding, including on Firefox 143 and newer. AV1 is only
 considered with hardware acceleration; software selection starts with H.264.

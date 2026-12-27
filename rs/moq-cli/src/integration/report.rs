@@ -169,6 +169,9 @@ async fn import_reports_count_what_each_rendition_wrote() {
 		reports.iter().any(|report| report.transport.sent_bytes.is_some()),
 		"the import reports the bytes its connection sent"
 	);
+	assert_eq!(last.transport.transport, Some(hang::stats::TransportKind::WebTransport));
+	assert!(last.transport.credit_stalls.is_some());
+	assert!(last.transport.credit_stalled.is_some());
 
 	let mpegts = last.ext.mpegts.as_ref().expect("a TS import reports its counters");
 	assert_clean(mpegts);

@@ -29,7 +29,7 @@ import {
 } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Opened } from "./session.ts";
-import { egress, estimates, type Probe, type Sample } from "./stats.ts";
+import { egress, type Probe, type Sample, sampling } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
 
@@ -179,7 +179,11 @@ export type ReloadProps = Omit<
 	/** Whether to reload the connection when it disconnects (default: true). */
 	enabled?: boolean | Signal<boolean>;
 
-	/** The URL of the relay server. */
+	/**
+	 * The URL of the relay server. A reactive URL already replaces the single browser target
+	 * without recreating the connection. Browser transports do not expose a multi-target address
+	 * list, so there is no separate live address-list API here.
+	 */
 	url?: URL | Signal<URL | undefined>;
 
 	/** Backoff settings for the reconnect loop; every field falls back to its default. */
@@ -608,7 +612,7 @@ export class Reload {
 			effect.set(this.#sample, undefined);
 			if (!effect.get(reserved(this.allocator)) && !effect.get(this.#sample.wanted)) return;
 			const connection = effect.get(this.established);
-			if (!connection || !estimates(connection)) return;
+			if (!connection || !sampling(connection)) return;
 
 			// The queue belongs to one session's path, so each session starts its own.
 			const budget = new Budget();

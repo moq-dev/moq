@@ -41,6 +41,7 @@ impl Machine for Fold {
 		let window = Window::keyed_placed(
 			(0..).zip(combined.ranges),
 			|id| combined.placed.get(&id).copied(),
+			false,
 			Some(2),
 			&Unheld,
 		);

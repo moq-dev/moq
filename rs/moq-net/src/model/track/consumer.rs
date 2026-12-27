@@ -1350,6 +1350,16 @@ impl Consumer {
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().max_age_bound()))
 	}
 
+	/// The group its cache cannot be judged below for a finite budget, 0 when it can be
+	/// throughout; see [`TrackState::cache_floor`].
+	pub(crate) fn live_floor(&self) -> u64 {
+		if let Some(serving) = self.serving() {
+			return serving.live_floor();
+		}
+		self.with_state(|state| state?.read().data.upstream.live_floor)
+			.unwrap_or(0)
+	}
+
 	/// Like [`Self::max_age_bound`], distinguishing an unresolved track (`None`) from a resolved
 	/// unlimited one (`Some(None)`).
 	pub(crate) fn resolved_max_age_bound(&self) -> Option<Option<Duration>> {

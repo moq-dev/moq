@@ -406,7 +406,11 @@ impl Range {
 		order: Order::Descending,
 	};
 
-	/// Every group the publisher holds, following the live edge, at priority 0 newest first.
+	/// Every held group in [`Order::Descending`] (newest first), following live at priority 0.
+	///
+	/// Use `Range::ALL.with_order(Order::Ascending)` to send the oldest pending group first.
+	/// Groups can still arrive out of order. Use [`Subscriber::ordered`](crate::track::Subscriber::ordered)
+	/// to read in key order.
 	pub const ALL: Self = Self {
 		start: Start::Oldest,
 		end: None,

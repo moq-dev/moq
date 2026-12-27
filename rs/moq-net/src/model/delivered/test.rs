@@ -171,23 +171,42 @@ fn a_fold_reopens_only_the_gaps_no_range_judged() {
 }
 
 #[test]
-fn a_fold_keeps_no_more_unjudged_runs_than_the_ranges_hold() {
+fn a_fold_never_reopens_a_group_handed_out() {
 	let mut delivered = Delivered::default();
 	// Ranges moving to a fresh group each time, each handed out and folded past by ranges
-	// then holding only the live edge, would leave a run no range held between each pair.
+	// then holding only the live edge.
 	for key in (10..100).step_by(10) {
 		delivered.insert(key);
 		delivered.fold_below(key + 5, Some(&Cover::new(std::iter::once(key + 5..=1000))));
 	}
-	assert_eq!(delivered.runs(), 2, "the floor and one run between");
-	// A range added over a group handed out before owes it again, and while it holds it,
-	// splits the runs around it; one no longer held, as 97 next, joins them.
-	delivered.reopen(&Cover::new([40..=40, 95..=1000]));
-	assert!(!delivered.contains(40));
-	delivered.insert(40);
-	delivered.insert(97);
-	delivered.fold_below(99, Some(&Cover::new([40..=40, 99..=1000])));
-	assert_eq!(delivered.runs(), 3, "the floor and a run each side of 40");
-	delivered.reopen(&Cover::new(std::iter::once(0..=98)));
-	assert_eq!(runs(&delivered), [(40, 40)]);
+	assert_eq!(delivered.runs(), 11, "the floor and a gap around each hand-out");
+	// A range added over all of them owes the gaps alone.
+	delivered.reopen(&Cover::new(std::iter::once(0..=1000)));
+	let handed: Vec<_> = (10..100).step_by(10).map(|key| (key, key)).collect();
+	assert_eq!(runs(&delivered), handed);
+	// Folded again while one range holds only a middle gap, only the others come back.
+	delivered.fold_below(95, Some(&Cover::new([41..=49, 95..=1000])));
+	delivered.reopen(&Cover::new(std::iter::once(0..=1000)));
+	assert!(delivered.covers(40..51), "judged by a budget, never owed again");
+	assert!((10..100).step_by(10).all(|key| delivered.contains(key)));
+	assert!(!delivered.contains(39) && !delivered.contains(51));
+}
+
+#[test]
+fn a_fold_joins_the_lowest_unjudged_runs_past_the_limit() {
+	for placed in [true, false] {
+		let mut delivered = Delivered::default();
+		let groups = 3 * MAX_RUNS as u64;
+		for key in (0..groups).map(|group| group * 2 + 1) {
+			delivered.insert(key);
+			let live = Cover::new(std::iter::once(key + 1..=u64::MAX - 1));
+			delivered.fold_below(key + 1, placed.then_some(&live));
+			assert!(delivered.unjudged.len() <= MAX_RUNS);
+		}
+		// The newest stay exact; nothing never handed out is missed among the oldest.
+		let edge = 2 * groups;
+		delivered.reopen(&Cover::new(std::iter::once(0..=u64::MAX - 1)));
+		assert!((edge - MAX_RUNS as u64 / 2..edge).all(|key| delivered.contains(key) == (key % 2 == 1)));
+		assert!((0..edge).step_by(2).all(|key| !delivered.contains(key)));
+	}
 }

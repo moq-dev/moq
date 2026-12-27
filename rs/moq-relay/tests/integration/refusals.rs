@@ -393,6 +393,106 @@ async fn one_session_auth() -> (url::Url, tokio::task::JoinSet<std::io::Result<(
 	(auth_url.parse().unwrap(), tasks)
 }
 
+/// Linux routes the whole loopback /8, so a rebind can change the client's IP as well as its port.
+#[cfg(target_os = "linux")]
+async fn migration(io_uring: bool, scheme: &str) {
+	use moq_relay::session::{List, Nudged};
+
+	let (auth_url, _tasks) = one_session_auth().await;
+	let dir = tempfile::tempdir().unwrap();
+	let mut config = config(dir.path(), false);
+	config.auth.url = Some(auth_url);
+	if io_uring {
+		config.runtime.io_uring = true;
+		config.runtime.pin = false;
+		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
+	}
+	let relay = start(config).await;
+	let url: url::Url = format!("{scheme}://{}/room", relay.quic).parse().unwrap();
+	let sessions = format!("{}/sessions", relay.metrics.strip_suffix("/metrics").unwrap());
+	let http = reqwest::Client::new();
+	let list = async |query: &str| {
+		http.get(format!("{sessions}{query}"))
+			.send()
+			.await
+			.unwrap()
+			.error_for_status()
+			.unwrap()
+			.json::<List>()
+			.await
+			.unwrap()
+			.sessions
+	};
+	let revalidate = async |query: &str| {
+		http.post(format!("{sessions}/revalidate{query}"))
+			.send()
+			.await
+			.unwrap()
+			.error_for_status()
+			.unwrap()
+			.json::<Nudged>()
+			.await
+			.unwrap()
+			.ids
+	};
+	let viewer = client().with_subscriber(moq_tokio::origin::spawn());
+	let connection = viewer.connect(url.clone()).await.unwrap();
+	let monitor = connection.monitor();
+	monitor.synced().await.unwrap();
+	let before = list("?remote=127.0.0.1").await;
+	assert_eq!(before.len(), 1);
+	let id = &before[0].id;
+
+	// Wait for the server's QUIC address report. No delay or HTTP polling races migration.
+	viewer.rebind("127.0.0.2:0".parse().unwrap()).unwrap();
+	let mut state = monitor.state();
+	let moved = loop {
+		if let Some(addr) = state.observed_address
+			&& addr.ip() == std::net::Ipv4Addr::new(127, 0, 0, 2)
+		{
+			break addr;
+		}
+		state = monitor.state_changed(state.revision).await.unwrap();
+	};
+	assert_eq!(connection.connects(), 1);
+	for query in ["", "?remote=127.0.0.2", "?remote=127.0.0.2/31"] {
+		let rows = list(query).await;
+		assert_eq!(rows.len(), 1);
+		assert_eq!(&rows[0].id, id);
+		assert_eq!(rows[0].remote, Some(moved));
+	}
+	assert!(list("?remote=127.0.0.1").await.is_empty());
+	assert!(revalidate("?remote=127.0.0.1").await.is_empty());
+	assert_eq!(revalidate("?remote=127.0.0.2").await, std::slice::from_ref(id));
+
+	// The original IP still holds its only slot. A distinct session can use the new IP's slot.
+	assert_refused(url.clone(), false).await;
+	assert_eq!(relay.refused("limit").await, 1);
+	let other = client().with_subscriber(moq_tokio::origin::spawn());
+	other.rebind("127.0.0.2:0".parse().unwrap()).unwrap();
+	let second = other.connect(url).await.unwrap();
+	second.monitor().synced().await.unwrap();
+	assert_eq!(list("?remote=127.0.0.2").await.len(), 2);
+	drop((connection, second));
+	relay.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tokio_sessions_follow_migration_but_caps_stay_at_accept() {
+	kio::clock::host_time();
+	kio::clock::timeout(TIMEOUT, migration(false, "moql")).await.unwrap();
+}
+
+#[cfg(uring)]
+#[tokio::test]
+async fn uring_sessions_follow_migration_but_caps_stay_at_accept() {
+	kio::clock::host_time();
+	if crate::runtime_uring::supported() {
+		kio::clock::timeout(TIMEOUT, migration(true, "https")).await.unwrap();
+	}
+}
+
 /// `moq auth serve` at its cap: every transport reports the limit rather than a bad credential, and
 /// the refusals count apart.
 #[tokio::test]

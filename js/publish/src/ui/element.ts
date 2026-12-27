@@ -6,9 +6,9 @@
  * @module
  */
 
+import * as DOM from "@moq/browser/ui/dom";
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../element.ts";
 import { center } from "./components/center.ts";
 import { controlBar } from "./components/control-bar.ts";

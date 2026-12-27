@@ -36,6 +36,8 @@ export type LocalInput = {
 	probe?: Getter<Moq.Connection.Probe | undefined>;
 	/** Transport counters the stats tracks report; see {@link Publish.BroadcastInput.sample}. */
 	sample?: Getter<Moq.Connection.Sample | undefined>;
+	/** The wire transport the stats tracks report; see {@link Publish.BroadcastInput.transport}. */
+	transport?: Getter<Moq.Connection.Transport | undefined>;
 	/**
 	 * Where viewers may publish feedback, relative to each broadcast; see
 	 * {@link Publish.BroadcastInput.echoPath}. Both broadcasts share it: `viewers` solicits feedback
@@ -110,6 +112,18 @@ export type LocalOutput = {
  * microphone capture are separate knobs; the screenshare broadcast is
  * announced only while joined and a share is live, so nothing is published
  * before joining or after leaving.
+ *
+ * @example
+ * ```ts
+ * import { Local } from "@moq/room";
+ * import { type Connection, Path } from "@moq/net";
+ * declare const connection: Connection;
+ * const local = new Local({
+ *     origin: connection.origin, bandwidth: connection.allocator, identity: Path.from("alice"),
+ * });
+ * local.enabled.set(true); // Defaults to false. Join before announcing camera media.
+ * // Call local.close() to leave and release devices.
+ * ```
  */
 export class Local {
 	/** The wired inputs, read-only. */
@@ -172,6 +186,7 @@ export class Local {
 			onDemand: getter(props.onDemand ?? "retain"),
 			probe: getter(props.probe),
 			sample: getter(props.sample),
+			transport: getter(props.transport),
 			echoPath: getter(props.echoPath),
 		};
 		this.enabled = knob("enabled", props.enabled);
@@ -254,6 +269,7 @@ export class Local {
 			stats: this.in.stats,
 			probe: this.in.probe,
 			sample: this.in.sample,
+			transport: this.in.transport,
 			echoPath: this.in.echoPath,
 			onDemand: props.camera?.onDemand !== undefined ? getter(props.camera.onDemand) : this.in.onDemand,
 		});
@@ -271,6 +287,7 @@ export class Local {
 			stats: this.in.stats,
 			probe: this.in.probe,
 			sample: this.in.sample,
+			transport: this.in.transport,
 			echoPath: this.in.echoPath,
 			onDemand: props.screen?.onDemand !== undefined ? getter(props.screen.onDemand) : this.in.onDemand,
 		});
@@ -353,13 +370,20 @@ export class Local {
 			volume: microphoneAudio.volume,
 			config: microphoneAudio.config,
 			root: microphoneCapture.out.root,
+			...recovery([microphoneAudio]),
+			blocked: gestureBlocked(microphoneCapture),
 		};
 		this.screen = {
 			enabled: screenEnabled,
 			source: share,
 			capture: screenCapture,
 			broadcast: screenBroadcast,
-			audio: { root: screenAudioCapture.out.root, config: screenAudio.config },
+			audio: {
+				root: screenAudioCapture.out.root,
+				config: screenAudio.config,
+				...recovery([screenAudio]),
+				blocked: gestureBlocked(screenAudioCapture),
+			},
 			...recovery(screenEncoders),
 		};
 
@@ -397,7 +421,7 @@ export class Local {
 }
 
 // The first failure across a source's renditions, and a retry that leaves the healthy ones alone.
-function recovery(encoders: readonly Publish.Video.Encoder[]) {
+function recovery(encoders: readonly (Publish.Video.Encoder | Publish.Audio.Encoder)[]) {
 	const sources = encoders.map((encoder) => encoder.out.error);
 	return {
 		error: new Derived(sources, (...errors) => errors.find((error) => error !== undefined)),
@@ -405,6 +429,11 @@ function recovery(encoders: readonly Publish.Video.Encoder[]) {
 			for (const encoder of encoders) encoder.retry();
 		},
 	};
+}
+
+// Whether a gesture would start the capture, which one can't once its graph failed.
+function gestureBlocked(capture: Publish.Audio.Capture): Getter<boolean> {
+	return new Derived([capture.blocked], (blocked) => blocked === "gesture");
 }
 
 // A switch as a writable Signal. A read-only readable, as this once accepted, would be stored as the
@@ -451,6 +480,22 @@ export namespace Local {
 		readonly config: Signal<Publish.Audio.Config | undefined>;
 		/** Raw microphone graph while capture is running; its context may render silently. */
 		readonly root: Getter<AudioNode | undefined>;
+		/**
+		 * Why the microphone isn't encoding while its device stays live; `source.out.state` reports the device.
+		 * Always set on {@link Local}; optional for existing implementations.
+		 */
+		readonly error?: Getter<Error | undefined>;
+		/**
+		 * Retry the failed microphone encoder or its capture graph on the same device.
+		 * Always set on {@link Local}; optional for existing implementations.
+		 */
+		retry?(): void;
+		/**
+		 * True only while capture waits for the page's first click or keypress, which starts it; a failure is
+		 * reported by `error` instead.
+		 * Always set on {@link Local}; optional for existing implementations.
+		 */
+		readonly blocked?: Getter<boolean>;
 	}
 
 	/** The screen share: its switch, picker, capture, broadcast, and audio. */
@@ -469,6 +514,22 @@ export namespace Local {
 			readonly root: Getter<AudioNode | undefined>;
 			/** The share audio encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
 			readonly config: Signal<Publish.Audio.Config | undefined>;
+			/**
+			 * Why the share's audio isn't encoding while the share stays live.
+			 * Always set on {@link Local}; optional for existing implementations.
+			 */
+			readonly error?: Getter<Error | undefined>;
+			/**
+			 * Retry the share's failed audio encoder or its capture graph on the same share.
+			 * Always set on {@link Local}; optional for existing implementations.
+			 */
+			retry?(): void;
+			/**
+			 * True only while capture waits for the page's first click or keypress, which starts it; a failure is
+			 * reported by `error` instead.
+			 * Always set on {@link Local}; optional for existing implementations.
+			 */
+			readonly blocked?: Getter<boolean>;
 		};
 		/**
 		 * The first failure among the screen renditions, which can stop encoding while the share stays live.

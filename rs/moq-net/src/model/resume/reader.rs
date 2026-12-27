@@ -1714,9 +1714,11 @@ impl Reader {
 		self.withheld = None;
 		let delivered = &mut record.delivered;
 		if !ordered && !record.skipped.is_empty() {
-			let bound = self.copies.last().and_then(|copy| copy.track.max_age_bound());
-			let budget = self.budget().clamped(bound);
-			for run in record.skipped.widened(&budget) {
+			let serving = self.copies.last().map(|copy| &copy.track);
+			let bound = serving.and_then(track::Consumer::max_age_bound);
+			// The route may have switched from the copy whose floor skipped a group.
+			let floor = serving.map_or(0, track::Consumer::live_floor);
+			for run in record.skipped.widened(&self.budget(), bound, floor) {
 				delivered.remove(*run.start()..run.end().saturating_add(1));
 				self.resumed = Some(Resumed::Route);
 			}

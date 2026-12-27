@@ -1,30 +1,62 @@
+use std::path::PathBuf;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Context;
+use bytes::Bytes;
 use hang::catalog::{AudioCodecKind, VideoCodecKind};
 use moq_mux::catalog::{self, CatalogFormat, Stream};
-use moq_mux::container::Delay;
+use moq_mux::container::{Delay, ts};
 use moq_mux::select;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-/// Container format written on the export (sink) side.
-#[derive(Clone, Copy)]
-pub enum SubscribeFormat {
-	/// Fragmented MP4 (CMAF).
-	Fmp4,
-	/// Regular MP4, recorded to a file.
-	Mp4,
-	/// Matroska / WebM.
-	Mkv,
-	/// H.264 Annex-B elementary stream (no container).
+/// Only the options the chosen exporter can honor.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExportMode {
+	Fmp4 {
+		max_delay: Option<Duration>,
+		fragment_duration: Option<Duration>,
+	},
+	Mp4 {
+		output: PathBuf,
+		max_delay: Option<Duration>,
+		fragment_duration: Option<Duration>,
+	},
+	Mkv {
+		delay: Option<Duration>,
+		fragment_duration: Option<Duration>,
+	},
+	Flv {
+		delay: Option<Duration>,
+	},
+	AnnexB {
+		codec: AnnexBCodec,
+		max_delay: Option<Duration>,
+	},
+	Ts {
+		delay: Option<Duration>,
+		follow: Duration,
+		stitch: bool,
+		mode: TsMode,
+	},
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AnnexBCodec {
 	H264,
-	/// H.265 Annex-B elementary stream (no container).
 	H265,
-	/// MPEG-TS (transport stream).
-	Ts,
-	/// FLV (Flash Video / RTMP).
-	Flv,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TsMode {
+	/// Mux the selected elementary streams, optionally padding to a constant rate.
+	Semantic {
+		mux_rate: Option<u64>,
+		tracks: Vec<ts::TrackFilter>,
+	},
+	/// Release the original multiplex to stdout or send it as RTP.
+	Passthrough { rtp: Option<RtpArgs> },
 }
 
 /// `Usage` adapter for [`CatalogFormat`] (which is `#[non_exhaustive]` and so
@@ -198,45 +230,9 @@ impl SelectArgs {
 	}
 }
 
-/// The resolved container export settings (built from the `export` flags + format).
-#[derive(Clone)]
+/// The resolved container export settings.
 pub struct SubscribeArgs {
-	/// The format to write.
-	pub format: SubscribeFormat,
-
-	/// How far playback may drift from the live edge before skipping groups, for a format without a
-	/// release delay, or `None` to read from the start, bounded only by the track's own max age.
-	pub max_delay: Option<Duration>,
-
-	/// How far behind the source TS, FLV and MKV run (`--delay`), or `None` to size it from the
-	/// source.
-	pub delay: Option<Duration>,
-
-	/// How long to wait for the broadcast, or with `stitch` a replacement, to come back after
-	/// it ends (TS only).
-	pub follow: Duration,
-
-	/// Follow another publisher identity replacing the broadcast, as a program switch (TS only).
-	pub stitch: bool,
-
-	/// Cap the output duration: publisher groups by default for fMP4, video GOPs for MKV.
-	pub fragment_duration: Option<Duration>,
-
-	/// Pad MPEG-TS output with null packets to this rate, in bits per second,
-	/// overriding the catalog's recorded multiplex rate.
-	pub mux_rate: Option<u64>,
-
-	/// Any of these elementary stream filters, or every stream when empty (TS only).
-	pub tracks: Vec<moq_mux::container::ts::TrackFilter>,
-
-	/// Write the passthrough track back out instead of muxing the media (TS only).
-	pub passthrough: bool,
-
-	/// Send the passthrough track as RTP instead of writing it to stdout (TS only).
-	pub rtp: Option<RtpArgs>,
-
-	/// The file to record to (MP4 only); the other formats write to stdout.
-	pub output: Option<std::path::PathBuf>,
+	pub mode: ExportMode,
 
 	/// Catalog format for track discovery (default: detect from the broadcast suffix).
 	pub catalog: Option<CatalogFormatArg>,
@@ -255,39 +251,29 @@ impl SubscribeArgs {
 			.unwrap_or_default()
 	}
 
-	/// Codec implied by the output format. The `h264` / `h265` sinks each force
-	/// a single codec family; container formats leave it open.
-	fn format_codec(&self) -> Option<VideoCodecKind> {
-		match self.format {
-			SubscribeFormat::H264 => Some(VideoCodecKind::H264),
-			SubscribeFormat::H265 => Some(VideoCodecKind::H265),
-			SubscribeFormat::Fmp4
-			| SubscribeFormat::Mp4
-			| SubscribeFormat::Mkv
-			| SubscribeFormat::Ts
-			| SubscribeFormat::Flv => None,
-		}
-	}
-
 	/// Build the rendition selection from the flags, plus any codec forced by
 	/// the output format (the `h264` sink implies `codec = H264`).
 	///
 	/// Errors if `--video-codec` contradicts the format-implied codec, failing
 	/// fast in the CLI rather than later in the exporter.
 	fn selection(&self) -> anyhow::Result<select::Broadcast> {
-		let user_codec = self.select.video_codec.map(VideoCodecKind::from);
-		let codec = match (self.format_codec(), user_codec) {
-			(Some(fmt), Some(user)) if fmt != user => {
-				anyhow::bail!(
-					"the output format implies video codec {fmt:?}, but --video-codec {user:?} was passed; \
-					 remove --video-codec or pick a matching format"
-				);
-			}
-			(Some(fmt), _) => Some(fmt),
-			(None, user) => user,
+		let ExportMode::AnnexB { codec, .. } = &self.mode else {
+			return Ok(self.select.selection(None));
 		};
+		let fmt = match codec {
+			AnnexBCodec::H264 => VideoCodecKind::H264,
+			AnnexBCodec::H265 => VideoCodecKind::H265,
+		};
+		if let Some(user) = self.select.video_codec.map(VideoCodecKind::from)
+			&& fmt != user
+		{
+			anyhow::bail!(
+				"the output format implies video codec {fmt:?}, but --video-codec {user:?} was passed; \
+				 remove --video-codec or pick a matching format"
+			);
+		}
 
-		Ok(self.select.selection(codec))
+		Ok(self.select.selection(Some(fmt)))
 	}
 }
 
@@ -295,7 +281,6 @@ impl SubscribeArgs {
 pub struct Subscribe {
 	source: moq_mux::Source,
 	catalog: CatalogFormat,
-	args: SubscribeArgs,
 	/// The catalog that showed the broadcast is served, held until the export opens its own.
 	probe: Option<catalog::Consumer>,
 	/// Where a TS export sets its MPEG-TS sections, when it reports them.
@@ -512,12 +497,19 @@ fn rtp_socket(addr: std::net::SocketAddr) -> anyhow::Result<std::net::UdpSocket>
 	Ok(socket)
 }
 
+/// Which container's codec restrictions to apply to every catalog snapshot.
+enum CodecSupport {
+	Mp4,
+	Mkv,
+	Any,
+}
+
 /// Apply container restrictions after the user's filters, while we still know
 /// which roles were explicitly requested. Keep filtering later snapshots so
 /// an unsupported track cannot become a replacement for a failed one.
 struct ExportCatalog {
 	inner: catalog::Select<catalog::Consumer>,
-	format: SubscribeFormat,
+	codecs: CodecSupport,
 	explicit_audio: bool,
 	explicit_video: bool,
 	started: bool,
@@ -528,11 +520,8 @@ struct ExportCatalog {
 impl Stream for ExportCatalog {
 	type Ext = ();
 
-	fn poll_next(
-		&mut self,
-		waiter: &kio::Waiter,
-	) -> std::task::Poll<moq_mux::Result<Option<moq_json::Timed<hang::Catalog>>>> {
-		use std::task::{Poll, ready};
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<moq_mux::Result<Option<moq_json::Timed<hang::Catalog>>>> {
+		use std::task::ready;
 
 		loop {
 			let next = self.inner.poll_next(waiter)?;
@@ -552,7 +541,7 @@ impl Stream for ExportCatalog {
 		}
 	}
 
-	fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> std::task::Poll<()> {
+	fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		self.inner.poll_caught_up(waiter)
 	}
 }
@@ -564,10 +553,10 @@ impl ExportCatalog {
 		use hang::catalog::{AudioCodec, Container, VideoCodec};
 		use moq_mux::container::{fmp4, mkv};
 
-		let mkv = match self.format {
-			SubscribeFormat::Mkv => true,
-			SubscribeFormat::Mp4 | SubscribeFormat::Fmp4 => false,
-			_ => return Ok(true),
+		let mkv = match self.codecs {
+			CodecSupport::Mkv => true,
+			CodecSupport::Mp4 => false,
+			CodecSupport::Any => return Ok(true),
 		};
 
 		// MP4 copies a CMAF track's existing sample entry without synthesizing one.
@@ -621,13 +610,11 @@ impl ExportCatalog {
 }
 
 impl Subscribe {
-	/// Export the resolved broadcast `source` with the resolved settings; [`run`](Self::run)
-	/// drives it.
-	pub fn new(source: moq_mux::Source, catalog: CatalogFormat, args: SubscribeArgs) -> Self {
+	/// Export the resolved broadcast `source` using the given catalog format.
+	pub fn new(source: moq_mux::Source, catalog: CatalogFormat) -> Self {
 		Self {
 			source,
 			catalog,
-			args,
 			probe: None,
 			sections: None,
 			finish: CancellationToken::new(),
@@ -658,35 +645,27 @@ impl Subscribe {
 		self
 	}
 
-	/// Whether the export writes every track the catalog listed, from the start, rather than joining
-	/// live.
-	fn replays(&self) -> bool {
-		match self.args.format {
-			SubscribeFormat::Fmp4 | SubscribeFormat::Mp4 | SubscribeFormat::H264 | SubscribeFormat::H265 => {
-				self.args.max_delay.is_none()
+	/// Open the catalog before dropping the probe it joined. Without a max delay,
+	/// MP4 and Annex B replay each track the catalog listed from the start.
+	async fn stream(&mut self, args: &SubscribeArgs) -> anyhow::Result<ExportCatalog> {
+		let (replay, codecs) = match args.mode {
+			ExportMode::Fmp4 { max_delay, .. } | ExportMode::Mp4 { max_delay, .. } => {
+				(max_delay.is_none(), CodecSupport::Mp4)
 			}
-			SubscribeFormat::Mkv | SubscribeFormat::Ts | SubscribeFormat::Flv => false,
-		}
-	}
-
-	/// Open the catalog, then drop the probe it joined.
-	async fn open<E: catalog::hang::CatalogExt>(&mut self) -> moq_mux::Result<catalog::Consumer<E>> {
-		let catalog = match self.replays() {
-			true => self.source.catalog_history(self.catalog).await?,
-			false => self.source.catalog(self.catalog).await?,
+			ExportMode::AnnexB { max_delay, .. } => (max_delay.is_none(), CodecSupport::Any),
+			ExportMode::Mkv { .. } => (false, CodecSupport::Mkv),
+			ExportMode::Flv { .. } | ExportMode::Ts { .. } => (false, CodecSupport::Any),
+		};
+		let consumer = if replay {
+			self.source.catalog_history(self.catalog).await?
+		} else {
+			self.source.catalog(self.catalog).await?
 		};
 		self.probe = None;
-		Ok(catalog)
-	}
-
-	/// Build the catalog stream, narrowed by the rendition selection flags. The
-	/// catalog source honors the requested format (e.g. `Msf`).
-	async fn stream(&mut self) -> anyhow::Result<ExportCatalog> {
-		let consumer = self.open().await?;
-		let select = &self.args.select;
+		let select = &args.select;
 		Ok(ExportCatalog {
-			inner: consumer.select(self.args.selection()?),
-			format: self.args.format,
+			inner: consumer.select(args.selection()?),
+			codecs,
 			explicit_audio: select.audio_name.is_some() || select.audio_codec.is_some(),
 			explicit_video: select.video_name.is_some() || select.video_codec.is_some(),
 			started: false,
@@ -694,48 +673,85 @@ impl Subscribe {
 		})
 	}
 
-	/// Write the broadcast until it ends.
-	pub async fn run(self) -> anyhow::Result<()> {
-		match self.args.format {
-			SubscribeFormat::Fmp4 => self.write_fmp4(tokio::io::stdout()).await,
-			SubscribeFormat::Mp4 => self.run_mp4().await,
-			SubscribeFormat::Mkv => self.write_mkv(tokio::io::stdout()).await,
-			SubscribeFormat::H264 => self.write_h264(tokio::io::stdout()).await,
-			SubscribeFormat::H265 => self.write_h265(tokio::io::stdout()).await,
-			SubscribeFormat::Ts => self.run_ts().await,
-			SubscribeFormat::Flv => self.write_flv(tokio::io::stdout()).await,
+	/// Write the broadcast until it ends, recording MP4 to its file and sending RTP over UDP.
+	pub async fn run(mut self, args: SubscribeArgs, stdout: impl AsyncWrite + Unpin) -> anyhow::Result<()> {
+		match args.mode {
+			ExportMode::Fmp4 {
+				max_delay,
+				fragment_duration,
+			} => {
+				let stream = self.stream(&args).await?;
+				let mut export = moq_mux::container::fmp4::Export::new(self.source, stream)
+					.with_delay(Delay::default().with_max(max_delay))
+					.with_fragment_duration(fragment_duration);
+				write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+			}
+			ExportMode::Mp4 {
+				ref output,
+				max_delay,
+				fragment_duration,
+			} => {
+				let finish = self.finish.clone();
+				let stream = tokio::select! {
+					stream = self.stream(&args) => stream?,
+					() = finish.cancelled() => return Ok(()),
+				};
+				let mp4 = moq_mux::container::mp4::Export::new(self.source, stream)
+					.with_delay(Delay::default().with_max(max_delay))
+					.with_fragment_duration(fragment_duration);
+				Self::run_mp4(mp4, output, finish).await
+			}
+			ExportMode::Mkv {
+				delay,
+				fragment_duration,
+			} => {
+				let stream = self.stream(&args).await?;
+				let mut export = moq_mux::container::mkv::Export::new(self.source, stream)
+					.with_delay(buffered(delay))
+					.with_fragment_duration(fragment_duration);
+				write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+			}
+			ExportMode::Flv { delay } => {
+				let stream = self.stream(&args).await?;
+				let mut export = moq_mux::container::flv::Export::new(self.source, stream).with_delay(buffered(delay));
+				write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+			}
+			ExportMode::AnnexB { ref codec, max_delay } => {
+				let stream = self.stream(&args).await?;
+				let delay = Delay::default().with_max(max_delay);
+				match codec {
+					AnnexBCodec::H264 => {
+						let mut export = moq_mux::codec::h264::Export::new(self.source, stream).with_delay(delay);
+						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+					}
+					AnnexBCodec::H265 => {
+						let mut export = moq_mux::codec::h265::Export::new(self.source, stream).with_delay(delay);
+						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+					}
+				}
+			}
+			ExportMode::Ts {
+				delay,
+				follow,
+				stitch,
+				mode,
+			} => match mode {
+				TsMode::Semantic { mux_rate, tracks } => {
+					self.write_ts(stdout, delay, follow, stitch, mux_rate, tracks).await
+				}
+				TsMode::Passthrough { rtp } => self.write_ts_passthrough(stdout, delay, follow, stitch, rtp).await,
+			},
 		}
-	}
-
-	async fn write_fmp4(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
-		// Fmp4 builds the merged init segment from the first catalog snapshot, then
-		// yields moof+mdat fragments in timestamp order across tracks.
-		let stream = self.stream().await?;
-		let mut fmp4 = moq_mux::container::fmp4::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_max(self.args.max_delay))
-			.with_fragment_duration(self.args.fragment_duration);
-
-		while let Some(chunk) = fmp4.next().await? {
-			stdout.write_all(&chunk).await?;
-			stdout.flush().await?;
-		}
-
-		Ok(())
 	}
 
 	/// Record a regular MP4 until the broadcast ends or `finish` is cancelled, then finish it with
 	/// everything it received.
-	async fn run_mp4(mut self) -> anyhow::Result<()> {
-		let path = self.args.output.clone().context("an mp4 export records to --output")?;
-		let finish = self.finish.clone();
-		let stream = tokio::select! {
-			stream = self.stream() => stream?,
-			() = finish.cancelled() => return Ok(()),
-		};
-		let mut mp4 = moq_mux::container::mp4::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_max(self.args.max_delay))
-			.with_fragment_duration(self.args.fragment_duration);
-		let file = tokio::fs::File::create_new(&path)
+	async fn run_mp4(
+		mut mp4: moq_mux::container::mp4::Export<ExportCatalog>,
+		path: &std::path::Path,
+		finish: CancellationToken,
+	) -> anyhow::Result<()> {
+		let file = tokio::fs::File::create_new(path)
 			.await
 			.with_context(|| format!("failed to create {}", path.display()))?
 			.into_std()
@@ -747,7 +763,7 @@ impl Subscribe {
 		// help, since it denies writes to the handle holding it too.
 		if let Err(err) = file.try_lock() {
 			drop(file);
-			tokio::fs::remove_file(&path).await?;
+			tokio::fs::remove_file(path).await?;
 			return Err(err).with_context(|| format!("failed to lock {}, so it could not be repaired", path.display()));
 		}
 		let mut file = tokio::fs::File::from_std(file);
@@ -784,88 +800,43 @@ impl Subscribe {
 			// Nothing reached the file, so there is no recording to keep.
 			None => {
 				drop(file);
-				tokio::fs::remove_file(&path).await?;
+				tokio::fs::remove_file(path).await?;
 			}
 		}
 		Ok(ended?)
 	}
 
-	async fn write_mkv(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
-		// Mkv writes EBML + an unknown-size Segment header, then each frame's block
-		// inside unknown-size Clusters. Avc3/Hev1 sources are transcoded to avc1/hvc1
-		// shape internally (synthesizing avcC/hvcC from inline parameter sets).
-		let stream = self.stream().await?;
-		let mut mkv = moq_mux::container::mkv::Export::new(self.source, stream)
-			.with_delay(buffered(self.args.delay))
-			.with_fragment_duration(self.args.fragment_duration);
-
-		while let Some(chunk) = mkv.next().await? {
-			stdout.write_all(&chunk).await?;
-			stdout.flush().await?;
-		}
-
-		Ok(())
-	}
-
-	async fn write_h264(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
-		let stream = self.stream().await?;
-		let mut h264 = moq_mux::codec::h264::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_max(self.args.max_delay));
-
-		while let Some(chunk) = h264.next().await? {
-			stdout.write_all(&chunk).await?;
-			stdout.flush().await?;
-		}
-
-		Ok(())
-	}
-
-	async fn write_h265(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
-		let stream = self.stream().await?;
-		let mut h265 = moq_mux::codec::h265::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_max(self.args.max_delay));
-
-		while let Some(chunk) = h265.next().await? {
-			stdout.write_all(&chunk).await?;
-			stdout.flush().await?;
-		}
-
-		Ok(())
-	}
-
-	async fn run_ts(self) -> anyhow::Result<()> {
-		if self.args.passthrough {
-			return self.write_ts_passthrough(tokio::io::stdout()).await;
-		}
-
-		self.write_ts(tokio::io::stdout()).await
-	}
-
 	/// Write the selected TS media to a writer after resolving its route.
-	pub(super) async fn write_ts(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
+	async fn write_ts(
+		mut self,
+		mut stdout: impl AsyncWrite + Unpin,
+		delay: Option<Duration>,
+		follow: Duration,
+		stitch: bool,
+		mux_rate: Option<u64>,
+		tracks: Vec<ts::TrackFilter>,
+	) -> anyhow::Result<()> {
 		// TS emits PAT/PMT then a continuous PES stream (re-emitting PAT/PMT at
 		// keyframes for tune-in). Annex-B sources (no description) pass through;
 		// length-prefixed ones are rewritten to Annex-B; AAC
 		// is re-framed as ADTS. `fragment_duration` does not apply to TS. The catalog stream
 		// selects the `mpegts` catalog extension so undecoded elementary streams
 		// (SCTE-35, teletext, KLV, ...) are re-emitted verbatim on their PIDs.
-		let catalog = self.open::<moq_mux::container::ts::Ext>().await?;
-		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.delay.unwrap_or_default())
-			.with_tracks(self.args.tracks);
-		if self.args.delay.is_none() {
+		let catalog = self.source.catalog::<ts::Ext>(self.catalog).await?;
+		self.probe = None;
+		let mut ts = ts::Export::new(self.source, catalog, delay.unwrap_or_default()).with_tracks(tracks);
+		if delay.is_none() {
 			ts = ts.with_auto_delay();
 		}
-		if let Some(mux_rate) = self.args.mux_rate {
-			ts = ts.with_mux_rate(mux_rate).context("invalid --mux-rate")?;
+		if let Some(rate) = mux_rate {
+			ts = ts.with_mux_rate(rate).context("invalid --mux-rate")?;
 		}
 
 		// A TS byte stream carries no per-frame timing, so delivery time is the only
 		// carrier of each run's spacing (#2984). The export paces runs within each PCR
 		// interval, so each is written and flushed as it comes. The path's announcements
 		// carry it across the broadcast's returns, as they drive a player.
-		let mut ts = moq_mux::container::ts::Follower::new(ts)?
-			.with_follow(self.args.follow)
-			.with_stitch(self.args.stitch);
+		let mut ts = ts::Follower::new(ts)?.with_follow(follow).with_stitch(stitch);
 		// Reports a track that stops reaching the output while the rest keeps flowing,
 		// the way `publish` reports one that stops arriving.
 		let mut log = moq_mux::container::ts::stats::Log::default();
@@ -911,20 +882,25 @@ impl Subscribe {
 
 	/// Write the multiplex the broadcast's passthrough track carries to a writer, each run of packets
 	/// as its time on the source's PCR comes round, or with `--rtp` send it.
-	async fn write_ts_passthrough(self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
-		let mut rtp = match &self.args.rtp {
+	async fn write_ts_passthrough(
+		self,
+		mut stdout: impl AsyncWrite + Unpin,
+		delay: Option<Duration>,
+		follow: Duration,
+		stitch: bool,
+		rtp: Option<RtpArgs>,
+	) -> anyhow::Result<()> {
+		let mut rtp = match &rtp {
 			Some(args) => Some(RtpSender::open(args).await?),
 			None => None,
 		};
 		// The multiplex runs on its own PCR, with no catalog rendition to size a delay from.
-		let delay = self.args.delay.unwrap_or(Duration::from_secs(1));
-		let release = moq_mux::container::ts::Release::new(self.source, self.catalog, delay).await?;
+		let delay = delay.unwrap_or(Duration::from_secs(1));
+		let release = ts::Release::new(self.source, self.catalog, delay).await?;
 		drop(self.probe);
 		// The path's announcements carry it across the broadcast's returns and, with `--stitch`,
 		// onto a replacement, as they do the demultiplexed export.
-		let mut release = moq_mux::container::ts::Follower::new(release)?
-			.with_follow(self.args.follow)
-			.with_stitch(self.args.stitch);
+		let mut release = ts::Follower::new(release)?.with_follow(follow).with_stitch(stitch);
 		let report = |stats: &moq_mux::container::ts::stats::Release| {
 			if let Some(sections) = &self.sections {
 				sections.set(|report| report.release = Some(stats.clone()));
@@ -983,22 +959,18 @@ impl Subscribe {
 		}
 		replaced(end)
 	}
+}
 
-	async fn write_flv(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
-		// FLV emits the file header plus AVC/AAC sequence headers, then one tag per
-		// frame interleaved by timestamp. Avc3 sources are transcoded to avc1 shape
-		// internally (synthesizing avcC from inline parameter sets). Only H.264 video
-		// and AAC audio are supported; `fragment_duration` does not apply to FLV.
-		let stream = self.stream().await?;
-		let mut flv = moq_mux::container::flv::Export::new(self.source, stream).with_delay(buffered(self.args.delay));
-
-		while let Some(chunk) = flv.next().await? {
-			stdout.write_all(&chunk).await?;
-			stdout.flush().await?;
-		}
-
-		Ok(())
+/// Flush each chunk as it is released so a pipe can consume it immediately.
+async fn write_chunks(
+	mut stdout: impl AsyncWrite + Unpin,
+	mut poll_next: impl FnMut(&kio::Waiter) -> Poll<moq_mux::Result<Option<Bytes>>>,
+) -> anyhow::Result<()> {
+	while let Some(chunk) = kio::wait(&mut poll_next).await? {
+		stdout.write_all(&chunk).await?;
+		stdout.flush().await?;
 	}
+	Ok(())
 }
 
 #[cfg(test)]

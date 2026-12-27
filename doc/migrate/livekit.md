@@ -55,7 +55,8 @@ import { Connection, Path } from "@moq/net";
 
 declare const token: string;
 const connection = new Connection({
-	url: new URL(`https://relay.example.com/meet/demo?jwt=${token}`),
+	url: new URL("https://relay.example.com/meet/demo"),
+	tokens: [token],
 	enabled: true,
 });
 const identity = Path.from("alice");

@@ -1,6 +1,6 @@
 [package]
 name = "moq-json"
-description = "JSON publishing over MoQ tracks: snapshot/delta (RFC 7396 merge patch) objects, or append-log record streams."
+description = "JSON over MoQ tracks with merge-patch snapshots, append-only streams, and sliding windows."
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 homepage = "https://doc.moq.dev/lib/rs/moq-json"

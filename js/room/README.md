@@ -24,15 +24,7 @@ bun add @moq/room
 
 ## Token
 
-Sign with [`@moq/auth`](https://www.npmjs.com/package/@moq/auth). `root` is the room, `subscribe: [""]` subscribes to everyone, `publish: ["<identity>"]` so a participant cannot publish at someone else's paths.
-
-```ts
-import { claims } from "@moq/room";
-import { Key } from "@moq/auth";
-
-const token = await Key.sign(key, claims("meet/demo", "alice"));
-// On the client, dial https://relay.example.com/meet/demo with tokens: [token].
-```
+On your application server, sign `claims("meet/demo", "alice")` from `@moq/room` with [`@moq/auth`](https://www.npmjs.com/package/@moq/auth). The room is the token root. Alice can subscribe to everyone and publish only under her identity. Return the signed token to the browser and keep the signing key on the server.
 
 On a public prefix (`anon/`), skip the token and dial that path directly.
 
@@ -43,7 +35,8 @@ import { Local, Room } from "@moq/room";
 import { Connection, Path } from "@moq/net";
 
 const connection = new Connection({
-	url: new URL("https://relay.example.com/anon/meet/demo"),
+	url: new URL("https://relay.example.com/meet/demo"),
+	tokens: [token],
 	enabled: true,
 });
 
@@ -70,7 +63,7 @@ Both broadcasts default to `onDemand: "retain"`. Video encodes while published, 
 
 For example, pass `screen: { onDemand: "all", video: { renditions: { slides: { frameRate: 15 } } } }` to `Local` for a single on-demand video track. The map replaces `video/hd` (1080p) and `video/sd` (540p). The picker requests at most 1920×1080 and prefers 30 fps unless you provide `screen.video.constraints`. See the [three-rendition example](https://moq.dev/lib/js/room#screen-sharing-and-on-demand-encoding).
 
-A browser can fail to encode video while the device itself stays live. `local.camera.error` and `local.screen.error` report the failure, and their `retry()` restarts the failed renditions without reopening the device.
+A browser can fail to encode video while the device itself stays live. `local.camera.error` and `local.screen.error` report the failure, and their `retry()` restarts the failed renditions without reopening the device. `local.microphone` and `local.screen.audio` have the same `error` and `retry()` for audio, plus `blocked`, which is true while the browser holds audio capture until the page's first click or keypress.
 
 If you render your own media, use `Roster` in place of `Room`. It watches announcements without opening players or subscribing to metadata. Observe `participants` for joins and leaves and each participant's `camera` and `screen` signals for path changes. A participant listed before the connection dropped, whose broadcast stays live, is kept across the reconnect on protocol versions that report an initial set. On others it may leave and rejoin.
 

@@ -8,6 +8,7 @@ demo/carla/web/src/truck.test.ts
 infra/go/src/worker.test.ts
 js/auth/src/key.test.ts
 js/browser/src/gesture.test.ts
+js/browser/src/video/renderer.test.ts
 js/clock/src/index.test.ts
 js/json/src/stream/codec.test.ts
 js/net/bench/forward.ts
@@ -62,7 +63,6 @@ js/qmux/src/web-socket-stream.test.ts
 js/room/src/metadata.test.ts
 js/room/src/room.test.ts
 js/signals/src/io.test.ts
-js/video/src/renderer.test.ts
 js/watch/bench/ring.ts
 js/watch/bench/support.ts
 js/watch/src/audio/buffer.test.ts

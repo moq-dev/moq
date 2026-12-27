@@ -19,6 +19,7 @@ pub(crate) use peer::Peer;
 pub use peer::Peer;
 
 pub use kuic_sock::admission::{Admission, Admitted};
+pub use kuic_sock::remote::RemoteAddr;
 
 // Only the transports that finish their handshake in a spawned future need `.boxed()`;
 // the stream listeners hand back an already-built `Request`.
@@ -1411,6 +1412,13 @@ impl Under {
 		}
 	}
 
+	pub(crate) fn remote_addr_handle(&self) -> Option<RemoteAddr> {
+		match self {
+			Self::Quic(quic) => Some(quic.remote_addr_handle()),
+			_ => None,
+		}
+	}
+
 	pub(crate) fn qmux_pacer(&self) -> Option<QmuxPacer> {
 		match self {
 			Self::Qmux(session) => session.pacer().map(|pacer| QmuxPacer {
@@ -1511,7 +1519,7 @@ pub(crate) struct Accepted<S> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
-	/// The peer's socket address.
+	/// The peer's address at accept time. See [`Request::remote_addr_handle`] for QUIC migration.
 	pub remote: Option<net::SocketAddr>,
 	/// The address the session arrived on.
 	pub local: Option<net::SocketAddr>,
@@ -1658,6 +1666,12 @@ impl Request {
 	/// drive (qmux streams).
 	pub fn quic_limits(&self) -> Option<QuicLimits> {
 		self.under.quic_limits()
+	}
+
+	/// A read-only handle to the peer's current UDP address, following migration.
+	/// Take it before [`Self::ok`] consumes the request. Returns `None` for stream transports.
+	pub fn remote_addr_handle(&self) -> Option<RemoteAddr> {
+		self.under.remote_addr_handle()
 	}
 
 	/// A handle for live receive and send bitrate caps on QMux sessions.

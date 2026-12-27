@@ -8,7 +8,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import type * as z from "zod/mini";
 import { toWire } from "./snapshot.ts";
-import type { SnapshotInput } from "./stats.ts";
+import type { SnapshotInput, Transport } from "./stats.ts";
 
 /** How often a reporter writes: about once a second, as the hang draft asks. */
 export const INTERVAL = Duration.secs(1);
@@ -27,6 +27,7 @@ export function transport(
 	started: Instant,
 	probe?: Moq.Connection.Probe,
 	sample?: Moq.Connection.Sample,
+	transport?: Transport["transport"],
 ): SnapshotInput["transport"] {
 	const time = now();
 	const send = direction === "send";
@@ -38,7 +39,10 @@ export function transport(
 		sentBytes: send ? sample?.bytesSent : undefined,
 		lostBytes: sample?.bytesLost,
 		lostPackets: sample?.packetsLost,
+		creditStalls: sample?.creditStalls,
+		creditStalled: sample?.creditStalled && Math.floor(sample.creditStalled.asMillis()),
 		rate: rate === undefined ? undefined : Math.floor(rate),
+		transport,
 	};
 }
 

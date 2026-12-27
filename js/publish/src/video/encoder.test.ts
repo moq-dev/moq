@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Distributor } from "@moq/browser/video";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeVideoEncoder, FakeVideoFrame, stubGlobals } from "@moq/common/media.test";
@@ -7,7 +8,6 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Distributor } from "@moq/video";
 import { cut } from "../../../net/src/bandwidth.ts";
 import { Budget } from "../../../net/src/connection/budget.ts";
 import { CUT, readings, SWELL } from "../../../net/src/connection/drop.test-util.ts";

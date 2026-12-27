@@ -1,9 +1,9 @@
+import { Distributor, type Fanout, rotateDimensions } from "@moq/browser/video";
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
-import { Distributor, type Fanout, rotateDimensions } from "@moq/video";
 import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { videoBuffering } from "../flow.ts";

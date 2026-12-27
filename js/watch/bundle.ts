@@ -35,7 +35,7 @@ export function lazyMedia(): Plugin {
 			assert.match(audio, /\/audio\/decoder\.ts/);
 			assert.doesNotMatch(
 				audio,
-				/@moq\/(video|msf)|media-captions|\/video\/|\/text\/|\/(archive|msf|thumbnail|player)\.ts/,
+				/@moq\/browser\/video|@moq\/msf|media-captions|\/video\/|\/text\/|\/(archive|msf|thumbnail|player)\.ts/,
 			);
 			const optional = /webgpu\.ts|\/archive\.ts|@moq\/msf|\/msf\.ts|\/text\/captions\.ts/;
 			for (const entry of ["entry/player", "element", "entry/video"])

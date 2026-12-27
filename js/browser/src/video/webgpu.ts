@@ -53,10 +53,14 @@ const COPY_DST = 0x08;
 // The deprecated spelling Chrome shipped before GPUAdapterInfo carried it.
 type LegacyAdapter = GPUAdapter & { isFallbackAdapter?: boolean };
 
-// One device per realm, keyed by `navigator.gpu` so a replaced GPU object starts fresh. Every
-// renderer draws through it: destroying a device while another surface or an in-flight frame
-// still uses it crashes Chrome's GPU process on macOS, so surfaces never destroy it.
-const shared = new WeakMap<GPU, Promise<GPUDevice | string>>();
+// Watch and publish bundle separate copies. Share the probe per navigator.gpu across both.
+// Destroying a device while another surface or an in-flight frame still uses it crashes
+// Chrome's GPU process on macOS, so surfaces never destroy it.
+const DEVICES = Symbol.for("@moq/browser/webgpu.device.v1");
+type Devices = WeakMap<GPU, Promise<GPUDevice | string>>;
+const realm = globalThis as { [DEVICES]?: Devices };
+realm[DEVICES] ??= new WeakMap();
+const shared = realm[DEVICES];
 
 /**
  * Check WebGPU can render a `VideoFrame`, and return the shared device that passed.
@@ -127,8 +131,8 @@ async function request(gpu: GPU): Promise<GPUDevice | string> {
 
 type Pipeline = { pipeline: GPURenderPipeline; sampler: GPUSampler };
 
-// Surfaces on one device share the compiled pipeline and sampler; only the uniforms differ. Every
-// surface draws in the realm's preferred canvas format, so the device alone keys the pipeline.
+// Each bundle keeps its own shader and uniform layout, even when sharing a device. Within
+// a bundle every surface uses the realm's preferred format, so the device keys the pipeline.
 const pipelines = new WeakMap<GPUDevice, Pipeline>();
 
 function pipeline(device: GPUDevice): Pipeline {

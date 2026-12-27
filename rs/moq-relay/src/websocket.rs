@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use futures_util::{FutureExt, future::BoxFuture};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -13,6 +14,21 @@ use axum::{
 use crate::listener::{Io, Stream};
 use crate::{web::MtlsPeer, web::ServerName, web::WebState, web::landing_response};
 
+/// Takes the MoQ sessions of [`Web::session_routes`](crate::web::Web::session_routes), which the
+/// relay otherwise runs itself.
+#[derive(Clone)]
+pub(crate) struct Handler(Arc<dyn Fn(moq_tokio::server::Request) -> BoxFuture<'static, ()> + Send + Sync>);
+
+impl Handler {
+	pub(crate) fn new<F, Fut>(serve: F) -> Self
+	where
+		F: Fn(moq_tokio::server::Request) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = ()> + Send + 'static,
+	{
+		Self(Arc::new(move |request| serve(request).boxed()))
+	}
+}
+
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one axum extractor per fact the upgrade needs; there is no struct to fold them into"
@@ -25,6 +41,7 @@ pub(crate) async fn serve_ws(
 	socket_stats: Option<Extension<crate::web::SocketStats>>,
 	admission: Option<Extension<crate::listener::Admission>>,
 	Extension(versions): Extension<moq_net::Versions>,
+	handler: Option<Extension<Handler>>,
 	State(state): State<Arc<WebState>>,
 	mut request: Request,
 ) -> axum::response::Result<Response> {
@@ -40,7 +57,8 @@ pub(crate) async fn serve_ws(
 		.and_then(|Extension(admission)| admission.take())
 		.or_else(|| state.shutdown.admission.enter())
 		.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-	let links = state.cluster.takes_links();
+	// A handler takes MoQ sessions only, so its clients are never offered a link.
+	let links = handler.is_none() && state.cluster.takes_links();
 	let protocol = negotiate_subprotocol(request.headers(), &versions, links)?;
 
 	let url = request_url(&uri, request.headers()).ok_or(StatusCode::BAD_REQUEST)?;
@@ -51,6 +69,7 @@ pub(crate) async fn serve_ws(
 	options.identity = mtls.map(|Extension(MtlsPeer(identity))| identity);
 	options.socket = socket_stats.map(|Extension(stats)| stats.0);
 	options.quic = state.quic.clone();
+	let handler = handler.map(|Extension(handler)| handler);
 
 	let upgrade = hyper::upgrade::on(&mut request);
 	tokio::spawn(crate::task::boxed(async move {
@@ -61,7 +80,7 @@ pub(crate) async fn serve_ws(
 				return;
 			}
 		};
-		serve_upgraded(upgraded, options, state).await;
+		serve_upgraded(upgraded, options, handler, state).await;
 	}));
 	Ok(switching_protocols(&key, &protocol))
 }
@@ -139,15 +158,23 @@ pub(crate) static RECLAIMED: std::sync::atomic::AtomicUsize = std::sync::atomic:
 async fn serve_upgraded(
 	upgraded: hyper::upgrade::Upgraded,
 	options: moq_tokio::websocket::Options,
+	handler: Option<Handler>,
 	state: Arc<WebState>,
 ) {
 	match hyper_util::server::conn::auto::upgrade::downcast::<TokioIo<Io<Stream>>>(upgraded) {
 		Ok(parts) => {
 			#[cfg(test)]
 			RECLAIMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			serve_socket(parts.io.into_inner().into_inner(), parts.read_buf, options, state).await
+			serve_socket(
+				parts.io.into_inner().into_inner(),
+				parts.read_buf,
+				options,
+				handler,
+				state,
+			)
+			.await
 		}
-		Err(upgraded) => serve_socket(TokioIo::new(upgraded), Bytes::new(), options, state).await,
+		Err(upgraded) => serve_socket(TokioIo::new(upgraded), Bytes::new(), options, handler, state).await,
 	}
 }
 
@@ -166,8 +193,13 @@ where
 ///
 /// A client sends no frame until it has the 101, so bytes already read past the request
 /// came from a peer that broke the handshake, and the connection is dropped.
-async fn serve_socket<S>(io: S, read: Bytes, options: moq_tokio::websocket::Options, state: Arc<WebState>)
-where
+async fn serve_socket<S>(
+	io: S,
+	read: Bytes,
+	options: moq_tokio::websocket::Options,
+	handler: Option<Handler>,
+	state: Arc<WebState>,
+) where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	if !read.is_empty() {
@@ -187,6 +219,13 @@ where
 			return;
 		}
 	};
+	if let Some(Handler(serve)) = handler {
+		// Always MoQ, since the upgrade offered no link.
+		if let moq_tokio::server::Peer::Moq(request) = peer {
+			serve(request).await;
+		}
+		return;
+	}
 	// Numbered like a QUIC accept, so its `conn{id=...}` never reuses a QUIC one's id.
 	crate::connection::Connection::peer(peer, state.cluster.clone(), state.auth.clone())
 		.with_id(state.cluster.next_connection_id())

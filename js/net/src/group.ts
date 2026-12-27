@@ -399,6 +399,19 @@ export interface Finished {
 /**
  * The write side of an ordered stream of frames within a track.
  *
+ * @example
+ * ```ts
+ * import * as Moq from "@moq/net";
+ * const timescale = Moq.Time.Timescale.MILLI;
+ * const track = new Moq.Track.Producer("data", { timescale });
+ * const last = Moq.Time.Timestamp.now();
+ * const group = track.appendGroup({ payload: new Uint8Array([1]), timestamp: last });
+ * // This sample spans one tick. `last` is already in the track's timescale.
+ * group.finishAt(BigInt(Math.floor(last.value)) + 1n);
+ * track.finish();
+ * track.close();
+ * ```
+ *
  * @public
  */
 export class Producer {
@@ -1122,9 +1135,10 @@ export class Producer {
 	 * Ends the group without saying where it ends, returning it as {@link Finished}: every frame
 	 * written reaches its readers, but they can't tell the group is whole. Idempotent, as the
 	 * Rust `group::Producer::finish`.
-	 * @deprecated Use {@link finishAt} with the end: `start + 1n` on an untimed track, else the next
-	 * group's start, or the last frame's timestamp for the track's last group. Closing an
-	 * earlier group there makes later time seeks pass it by.
+	 * @deprecated Use {@link finishAt} with the end: `start + 1n` on an untimed track, the next
+	 * group's start for an earlier timed group, or the final frame's presentation end for the last
+	 * timed group. The last frame's timestamp is an accepted fallback, but a time seek can skip
+	 * content at that exact timestamp.
 	 */
 	finish(): Finished {
 		this.#end(null);
@@ -1137,6 +1151,12 @@ export class Producer {
 	 * `end` below the group's start, below its highest frame timestamp, or past the start of the
 	 * next group its track holds throws {@link TimestampMismatch}; one equal to any of them is
 	 * accepted.
+	 *
+	 * For the final timed group, use the end of the last frame's presentation. For a
+	 * one-tick frame whose timestamp is already in the track's timescale, use
+	 * `group.finishAt(BigInt(Math.floor(last.value)) + 1n)`. Ending at the timestamp
+	 * itself is allowed but can exclude that frame from time seeks. On an untimed track
+	 * use `group.finishAt(group.start + 1n)`. For earlier groups pass the next group's start.
 	 */
 	finishAt(end: bigint): Finished {
 		if (end < this.start || end < this.#highest(this.#state.latest)) throw new TimestampMismatch();

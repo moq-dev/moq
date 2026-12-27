@@ -115,7 +115,6 @@ async fn record<S: ObjectStore + Clone>(store: &Store<S>, config: Config) {
 		store,
 		&[
 			path(store, VIDEO, "0000000000000000000-0000000000000000000"),
-			path(store, VIDEO, "0000000000000002000-0000000000000000000"),
 			path(store, CHAT, "0000000000000000000-0000000000000000000"),
 		],
 	)
@@ -124,14 +123,16 @@ async fn record<S: ObjectStore + Clone>(store: &Store<S>, config: Config) {
 	assert_eq!(
 		decode(
 			&first_objects,
-			"video%2F1080p/0000000000000002000-0000000000000000000",
+			"video%2F1080p/0000000000000000000-0000000000000000000",
 			true,
 		),
 		[
+			(0, vec!["v0.0".into(), "v0.1".into()]),
+			(1000, vec!["v1.0".into(), "v1.1".into()]),
 			(2000, vec!["v2.0".into(), "v2.1".into()]),
 			(3000, vec!["v3.0".into(), "v3.1".into()]),
 		],
-		"the first run stores both groups before it is cancelled",
+		"the first run stores all four groups before it is cancelled",
 	);
 	assert!(!first_objects.contains_key(".end"));
 	assert!(!first_objects.contains_key("video%2F1080p/end"));
@@ -194,7 +195,6 @@ async fn recordings_are_byte_identical_on_every_backend() {
 			"chat%2Ejson/end",
 			"video%2F1080p/.info",
 			"video%2F1080p/0000000000000000000-0000000000000000000",
-			"video%2F1080p/0000000000000002000-0000000000000000000",
 			"video%2F1080p/0000000000000004000-0000000000000000000",
 			"video%2F1080p/end",
 		]

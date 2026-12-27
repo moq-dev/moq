@@ -57,6 +57,7 @@ fn dial_and_accept_share_one_socket() {
 				(&a_in, b_addr, a_addr),
 			] {
 				assert_eq!(conn.remote_address(), peer, "peer address");
+				assert_eq!(conn.remote_addr_handle().get(), peer);
 				let observed = conn.observed_address_changed(None).await.unwrap();
 				assert_eq!(observed, local);
 				assert_eq!(conn.observed_address(), Some(local));

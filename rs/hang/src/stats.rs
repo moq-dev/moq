@@ -2,6 +2,10 @@
 use crate::snapshot::{Millis, Number, is_zero};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
+
+#[cfg(test)]
+mod test;
+
 /// The publisher snapshot track an import names in its catalog's `stats` section.
 pub const TRACK: &str = "stats.json";
 
@@ -52,7 +56,7 @@ pub struct Rendition {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bitrate: Option<u64>,
 }
-/// Transport gauges and cumulative loss counters known to the observer.
+/// The reporting connection's transport, gauges and cumulative counters.
 #[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -80,6 +84,20 @@ pub struct Transport {
 	#[serde_as(as = "Option<Number>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub sent_bytes: Option<u64>,
+	/// Times the sender ran out of connection credit (`MAX_DATA`) with a write waiting.
+	#[serde_as(as = "Option<Number>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub credit_stalls: Option<u64>,
+	/// Cumulative time blocked on connection credit, counting overlapping waits once.
+	#[serde_as(as = "Option<Millis>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub credit_stalled: Option<Duration>,
+	/// The network transport carrying this session. Unknown names read as absent.
+	#[serde(
+		deserialize_with = "deserialize_transport_kind",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub transport: Option<TransportKind>,
 	/// How long the reporter has run when the snapshot is taken, on its monotonic clock. The
 	/// difference between two reports is the time their counters span, however late either arrived.
 	#[serde_as(as = "Option<Millis>")]
@@ -98,9 +116,55 @@ impl Transport {
 			&& self.lost_bytes.is_none()
 			&& self.lost_packets.is_none()
 			&& self.sent_bytes.is_none()
+			&& self.credit_stalls.is_none()
+			&& self.credit_stalled.is_none()
+			&& self.transport.is_none()
 			&& self.uptime.is_none()
 			&& self.age.is_none()
 	}
+}
+
+/// The transport kinds currently used by native and browser implementations.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum TransportKind {
+	/// MoQ directly over QUIC.
+	Quic,
+	/// WebTransport over HTTP/3.
+	WebTransport,
+	/// QMux over WebSocket.
+	WebSocket,
+	/// QMux over plaintext TCP.
+	Tcp,
+	/// QMux over TLS on TCP.
+	Tls,
+	/// QMux over a Unix domain socket.
+	Unix,
+}
+
+impl TransportKind {
+	/// Look up a transport by its wire name, ignoring kinds this reader does not know.
+	pub fn from_name(name: &str) -> Option<Self> {
+		Some(match name {
+			"quic" => Self::Quic,
+			"webtransport" => Self::WebTransport,
+			"websocket" => Self::WebSocket,
+			"tcp" => Self::Tcp,
+			"tls" => Self::Tls,
+			"unix" => Self::Unix,
+			_ => return None,
+		})
+	}
+}
+
+fn deserialize_transport_kind<'de, D>(deserializer: D) -> Result<Option<TransportKind>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	Ok(Option::<String>::deserialize(deserializer)?
+		.as_deref()
+		.and_then(TransportKind::from_name))
 }
 
 /// The link of the contribution connection feeding a broadcast, as its receiving end measures it.

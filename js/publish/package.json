@@ -49,8 +49,6 @@
 	"devDependencies": {
 		"@moq/browser": "workspace:^",
 		"@moq/common": "workspace:*",
-		"@moq/ui": "workspace:^",
-		"@moq/video": "workspace:^",
 		"@types/audioworklet": "^0.0.103",
 		"@types/bun": "^1.5.0",
 		"typescript": "7.1.2",

@@ -2912,3 +2912,377 @@ test("fill: maxDelay is conservatively null for a mixed history and live subscri
 	requests.close();
 	broadcast.close();
 });
+
+// A timed track holding groups at `keys`, in milliseconds, each of one frame.
+function timedAt(...keys: number[]): { broadcast: BroadcastProducer; track: Producer } {
+	return timedWithin(null, ...keys);
+}
+
+// Like `timedAt`, under a max age in milliseconds.
+function timedWithin(maxAge: number | null, ...keys: number[]): { broadcast: BroadcastProducer; track: Producer } {
+	const broadcast = new BroadcastProducer();
+	const age = maxAge === null ? null : Duration.millis(maxAge);
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: age }));
+	for (const key of keys) putTimed(track, key);
+	return { broadcast, track };
+}
+
+function putTimed(track: Producer, key: number) {
+	const group = hooks.createEmpty(track, BigInt(key));
+	group.writeFrame({ payload: enc.encode(`g${key}`), timestamp: Timestamp.fromMillis(key) });
+	group.finish();
+}
+
+const livePast = (ms: number, end?: bigint): Subscription =>
+	withMax({ ranges: [{ end }], delay: { max: Duration.millis(ms) }, order: "ascending" });
+
+// Every group `reader` hands out right now, in arrival order.
+function drained(reader: Subscriber): bigint[] {
+	const got: bigint[] = [];
+	for (;;) {
+		const next = hooks.tryRecvGroup(reader, false);
+		if (next.kind !== "group") return got;
+		got.push(next.group.start);
+		next.group.close();
+	}
+}
+
+// Mirrors the Rust `a_live_join_starts_at_the_group_containing_its_cutoff`.
+test("fill: a live join starts at the group containing its cutoff, however warm the cache", async () => {
+	const { broadcast, track } = timedAt(90_000, 100_000);
+	const requests = track.requests();
+	const asked: bigint[] = [];
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+			asked.push(fill.start);
+			if (fill.floor < fill.start) {
+				// Still open, so its key alone says it contains the cutoff.
+				const group = defined(fill.accept(65_000n));
+				for (const at of [65_000, 71_000])
+					group.writeFrame({ payload: enc.encode("g"), timestamp: Timestamp.fromMillis(at) });
+			} else fill.dropGroups(fill.start, fill.end);
+			fill.close();
+		}
+	})();
+	const reader = track.subscribe(livePast(30_000));
+	const ordered = reader.ordered();
+	const got: bigint[] = [];
+	for (let i = 0; i < 3; i++) got.push((await ordered.nextGroup())?.start ?? -1n);
+	expect(got).toEqual([65_000n, 90_000n, 100_000n]);
+	expect(asked).toContain(70_000n);
+	expect(asked.every((start) => start >= 65_000n)).toBe(true);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// A group from 1000 through 2000, a pause before the live edge at 100 s, by where it is found: in the
+// history, whole or still streaming, or in the cache, with the pause skipped, dropped, refused, or never
+// answered. Mirrors the Rust `a_live_join_passes_a_group_that_ended_before_its_cutoff`.
+for (const found of ["whole", "streaming", "skipped", "dropped", "refused", "unread"] as const) {
+	test(`fill: a live join passes a group that ended before its cutoff: ${found}`, async () => {
+		const clock = manual();
+		const { broadcast, track } = timedAt();
+		const requests = track.requests();
+		const stored = found === "whole" || found === "streaming";
+		const frame = { payload: enc.encode("g1000"), timestamp: Timestamp.fromMillis(1000) };
+		if (!stored) {
+			const group = hooks.createEmpty(track, 1000n);
+			group.writeFrame(frame);
+			group.finishAt(2000n);
+		}
+		if (found === "skipped") requests.skipGroups(2000n, 100_000n);
+		putTimed(track, 100_000);
+
+		const lookedUp: [bigint, bigint][] = [];
+		const asked: bigint[] = [];
+		let streaming: GroupProducer | undefined;
+		if (found !== "unread") {
+			void (async () => {
+				for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+					asked.push(fill.start);
+					if (fill.floor === fill.start) fill.dropGroups(fill.start, fill.end);
+					else {
+						lookedUp.push([fill.start, fill.floor]);
+						if (stored) {
+							const group = defined(fill.accept(1000n));
+							group.writeFrame(frame);
+							if (found === "whole") group.finishAt(2000n);
+							else streaming = group;
+						} else if (found === "refused")
+							fill.refuseGroups(fill.start, fill.end, new Error("store down"));
+						else fill.dropGroups(fill.start, fill.end);
+					}
+					fill.close();
+				}
+			})();
+		}
+
+		const reader = track.subscribe(livePast(2000));
+		const next = reader.ordered().nextGroup();
+		const now = () => Promise.race([next, yieldNow().then(() => "none")]);
+		if (found === "streaming") {
+			expect(await now()).toBe("none");
+			defined(streaming).finishAt(2000n);
+		} else if (found === "unread") {
+			// Nobody says what the pause holds, so an ordered read waits out its budget.
+			expect(await now()).toBe("none");
+			await clock.advance(Duration.millis(2000));
+		}
+		expect(defined(await next).start).toBe(100_000n);
+		expect(lookedUp).toEqual(found === "skipped" || found === "unread" ? [] : [[98_000n, stored ? 0n : 2000n]]);
+		expect(asked.filter((start) => start < 98_000n)).toEqual([]);
+
+		reader.close();
+		requests.close();
+		broadcast.close();
+	});
+}
+
+// Mirrors the Rust `a_live_join_reads_an_answer_once_it_reaches_the_cutoff`.
+test("fill: a live join reads an answer once it reaches the cutoff", async () => {
+	for (const ordered of [false, true]) {
+		const { broadcast, track } = timedAt(100_000);
+		const requests = track.requests();
+		const reader = track.subscribe(livePast(2000));
+		const read = ordered ? reader.ordered() : undefined;
+		const recv = () => (read ? read.nextGroup() : reader.recvGroup());
+		if (!ordered) expect(defined(await recv()).start).toBe(100_000n);
+		const next = recv();
+		const lookup = defined(await requests.requestedFill());
+		const group = defined(lookup.accept(1000n));
+		const frame = (at: number) => ({ payload: enc.encode("g"), timestamp: Timestamp.fromMillis(at) });
+		group.writeFrame(frame(1000));
+		lookup.close();
+		expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+		group.writeFrame(frame(99_000));
+		expect(defined(await next).start).toBe(1000n);
+
+		reader.close();
+		requests.close();
+		broadcast.close();
+	}
+});
+
+// Mirrors the Rust `a_stalled_answer_holds_a_live_join_within_its_budget`.
+test("fill: a stalled answer holds a live join within its budget", async () => {
+	const clock = manual();
+	const { broadcast, track } = timedAt(100_000);
+	const requests = track.requests();
+	const reader = track.subscribe(livePast(2000));
+	const next = reader.ordered().nextGroup();
+	const fill = defined(await requests.requestedFill());
+	const stalled = defined(fill.accept(1000n));
+	stalled.writeFrame({ payload: enc.encode("g1000"), timestamp: Timestamp.fromMillis(1000) });
+	fill.close();
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+	await clock.advance(Duration.millis(2000));
+	expect(defined(await next).start).toBe(100_000n);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_live_joins_cutoff_lies_behind_the_newest_frame`.
+test("fill: a live join's cutoff lies behind the newest frame, wherever its range ends", async () => {
+	const { broadcast, track } = timedAt();
+	const requests = track.requests();
+	const open = hooks.createEmpty(track, 20_000n);
+	for (const at of [20_000, 28_000])
+		open.writeFrame({ payload: enc.encode("g"), timestamp: Timestamp.fromMillis(at) });
+	const reader = track.subscribe(livePast(2000));
+	expect(drained(reader)).toEqual([20_000n]);
+
+	const bounded = track.subscribe(livePast(2000, 10_000n));
+	// All of it expired, so it ends with no history asked.
+	expect(await bounded.recvGroup()).toBeUndefined();
+	expect(await Promise.race([requests.requestedFill(), yieldNow().then(() => "none")])).toBe("none");
+
+	reader.close();
+	bounded.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_sessions_live_join_has_no_cutoff`.
+test("fill: a session's live join has no cutoff", () => {
+	const { broadcast, track } = timedAt(100_000);
+	const requests = track.requests();
+	for (const max of [2000, 30_000]) {
+		const reader = hooks.serves(track.subscribe(livePast(max)));
+		expect(hooks.servingResolvedKeys(reader, [0n])[0]?.start).toBe(0n);
+		reader.close();
+	}
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_widened_live_join_keeps_the_start_looked_up`.
+test("fill: widening a live join keeps the start it looked up", async () => {
+	const { broadcast, track } = timedAt(90_000, 100_000);
+	const requests = track.requests();
+	const times = lookups(requests, () => 70_000n);
+	const reader = track.subscribe(livePast(30_000));
+	expect((await reader.ordered().nextGroup())?.start).toBe(70_000n);
+	reader.update(livePast(60_000));
+	expect(hooks.servingResolvedKeys(reader, [0n])[0]?.start).toBe(70_000n);
+	expect(times).toEqual([70_000n]);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_refused_cutoff_leaves_the_live_groups_readable`.
+test("fill: a refused cutoff leaves the live groups readable", async () => {
+	const { broadcast, track } = timedAt(90_000, 100_000);
+	const requests = track.requests();
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+			expect(fill.start).toBeGreaterThanOrEqual(70_000n);
+			fill.refuseGroups(fill.start, fill.end, new Error("store down"));
+			fill.close();
+		}
+	})();
+	const ordered = track.subscribe(livePast(30_000)).ordered();
+	expect((await ordered.nextGroup())?.start).toBe(90_000n);
+	expect((await ordered.nextGroup())?.start).toBe(100_000n);
+
+	requests.close();
+	broadcast.close();
+});
+
+const seconds = Array.from({ length: 10 }, (_, i) => (i + 1) * 1000);
+
+// Mirrors the Rust `an_aborted_newest_group_moves_no_cutoff`.
+test("fill: an aborted newest group moves no cutoff", async () => {
+	const { broadcast, track } = timedAt(...seconds);
+	const requests = track.requests();
+	hooks.createEmpty(track, 20_000n).abort();
+	const reader = track.subscribe(livePast(2000));
+	expect(drained(reader)).toEqual([8000n, 9000n, 10_000n]);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_late_read_measures_the_cutoff_from_where_it_joined`.
+test("fill: a late read measures the cutoff from where it joined", async () => {
+	const { broadcast, track } = timedAt();
+	const requests = track.requests();
+	const reader = track.subscribe(livePast(2000));
+	requests.skipGroups(0n, 1000n);
+	for (const key of seconds) putTimed(track, key);
+	expect(drained(reader)).toEqual(seconds.map(BigInt));
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_bounded_live_join_ends_once_its_lookup_lapses`.
+test("fill: a bounded live join ends once its lookup lapses", async () => {
+	const clock = manual();
+	const { broadcast, track } = timedAt(8000, 10_000);
+	const requests = track.requests();
+	const reader = track.subscribe(livePast(1500, 8000n));
+	expect(defined(await reader.recvGroup()).start).toBe(8000n);
+	const next = reader.recvGroup();
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+	// Parked, so only its own timer wakes it.
+	await clock.advance(Duration.millis(1500));
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).toBeUndefined();
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `the_max_age_bounds_a_live_joins_lookup`.
+test("fill: the max age bounds a live join's lookup", async () => {
+	const clock = manual();
+	const { broadcast, track } = timedWithin(1500, ...seconds);
+	const requests = track.requests();
+	const reader = track.subscribe(livePast(60_000));
+	const ordered = reader.ordered();
+	expect(defined(await ordered.nextGroup()).start).toBe(8000n);
+	const next = ordered.nextGroup();
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+	await clock.advance(Duration.millis(1500));
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).not.toBe("none");
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_history_range_widens_no_pending_live_join`.
+test("fill: a history range widens no pending live join", async () => {
+	const { broadcast, track } = timedAt(...seconds);
+	const requests = track.requests();
+	const live = livePast(1500);
+	const ranges = [{ start: 2000n, end: 3000n }, ...(live.ranges ?? [])];
+	const reader = track.subscribe({ ...live, ranges });
+	const got = drained(reader);
+	expect(got.filter((key) => key < 2000n || (key > 3000n && key < 8000n))).toEqual([]);
+	expect(got).toContain(8000n);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `the_history_held_places_a_live_join_without_an_answer`.
+test("fill: the history held places a live join without an answer", async () => {
+	for (const filled of [false, true]) {
+		const { broadcast, track } = timedAt();
+		const requests = track.requests();
+		const reader = track.subscribe(livePast(500));
+		const ordered = reader.ordered();
+		let next = ordered.nextGroup();
+		if (filled) requests.skipGroups(4401n, 5000n);
+		else requests.dropGroups(0n, 5000n);
+		putTimed(track, 5000);
+		if (filled) {
+			expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+			requests.createGroup({ payload: enc.encode("g4400"), timestamp: Timestamp.fromMillis(4400) }).finish();
+			expect(defined(await next).start).toBe(4400n);
+			next = ordered.nextGroup();
+		}
+		expect(defined(await next).start).toBe(5000n);
+
+		reader.close();
+		requests.close();
+		broadcast.close();
+	}
+});
+
+// Mirrors the Rust `an_unread_handler_holds_a_live_join_within_its_budget`.
+test("fill: an unread handler holds a live join within its budget", async () => {
+	for (const live of [false, true]) {
+		const clock = manual();
+		const { broadcast, track } = timedAt(...seconds);
+		const requests = track.requests();
+		const arrival = track.subscribe(livePast(1500));
+		expect(drained(arrival)).toEqual([8000n, 9000n, 10_000n]);
+		const reader = track.subscribe(livePast(1500));
+		const ordered = reader.ordered();
+		// No answer falls below the group held under the cutoff, so only the next one waits.
+		expect(defined(await ordered.nextGroup()).start).toBe(8000n);
+		const next = ordered.nextGroup();
+		expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+		if (live) putTimed(track, 10_500);
+		else await clock.advance(Duration.millis(1500));
+		const group = defined(await next);
+		// Fresh when the join was made, so kept.
+		expect(group.start).toBe(9000n);
+
+		arrival.close();
+		reader.close();
+		requests.close();
+		broadcast.close();
+	}
+});

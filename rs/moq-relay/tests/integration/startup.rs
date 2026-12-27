@@ -15,6 +15,50 @@ fn relay() -> Command {
 	command
 }
 
+/// A standalone container probe bypasses relay startup and reports the endpoint's status.
+#[tokio::test]
+async fn healthcheck() {
+	use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+	kio::clock::host_time(); // real sockets and child processes
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let app = Router::new()
+		.route("/health", get(async || StatusCode::NO_CONTENT))
+		.route("/ready", get(async || StatusCode::SERVICE_UNAVAILABLE))
+		.route("/redirect", get(async || Redirect::temporary("/health")));
+	let probes = async {
+		for (path, expected) in [("", 0), ("/ready", 1), ("/redirect", 1)] {
+			let mut probe = tokio::process::Command::from(relay());
+			probe.env("HTTP_PROXY", "http://127.0.0.1:0").env("NO_PROXY", "");
+			if path.is_empty() {
+				probe.args(["--healthcheck", &url]);
+			} else {
+				probe.arg(format!("--healthcheck={url}{path}"));
+			}
+			let output = probe.kill_on_drop(true).output().await.unwrap();
+			assert_eq!(output.status.code(), Some(expected), "{path}: {output:?}");
+		}
+	};
+	tokio::select! {
+		() = probes => {},
+		result = axum::serve(listener, app) => panic!("test server stopped: {result:?}"),
+	}
+}
+
+#[test]
+fn healthcheck_requires_one_http_url_and_no_relay_arguments() {
+	for args in [
+		&["--healthcheck"][..],
+		&["--healthcheck", "file:///tmp/test"],
+		&["--healthcheck", "http://localhost", "--auth-public", ""],
+		&["--auth-public", "", "--healthcheck", "http://localhost"],
+	] {
+		let output = relay().args(args).output().unwrap();
+		assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+		assert!(String::from_utf8_lossy(&output.stderr).contains("healthcheck"));
+	}
+}
+
 /// A usage failure is rendered once, without a second `Error:` in front, and exits 2.
 #[test]
 fn usage_failure_has_one_prefix() {
@@ -82,6 +126,7 @@ fn grouped_help() {
 		help
 	};
 	let full = help("--help");
+	assert!(full.contains("--healthcheck <URL>"));
 	let mut lines = full.lines();
 	for title in ["Connect:", "Listen:", "Auth:", "Cluster:", "Tuning:"] {
 		assert!(lines.any(|line| line == title), "{title}");

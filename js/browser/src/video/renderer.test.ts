@@ -1,12 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { type Backend, Renderer } from "./renderer.ts";
-
-// Let the probe's promise chain and the effects it wakes run to completion.
-async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await yieldNow();
-}
 
 type Kind = "2d" | "webgpu";
 
@@ -49,6 +43,7 @@ type DeviceOptions = { importThrows?: boolean; importInvalid?: boolean };
 class FakeDevice {
 	destroyed = false;
 	draws = 0;
+	pipelines = 0;
 	imports: unknown[] = [];
 	options: DeviceOptions;
 	#lose!: (info: { reason: string; message: string }) => void;
@@ -90,6 +85,7 @@ class FakeDevice {
 	}
 
 	createRenderPipeline() {
+		this.pipelines++;
 		return { getBindGroupLayout: () => ({}) };
 	}
 
@@ -167,7 +163,7 @@ function frame(timestamp = 1_000): VideoFrame {
 }
 
 describe("Renderer", () => {
-	let callbacks: Map<number, FrameRequestCallback>;
+	let callbacks: Signal<Map<number, FrameRequestCallback>>;
 	let nextCallback: number;
 	let gpu: Gpu;
 	const saved = new Map<string, PropertyDescriptor | undefined>();
@@ -179,16 +175,16 @@ describe("Renderer", () => {
 	}
 
 	beforeEach(() => {
-		callbacks = new Map();
+		callbacks = new Signal(new Map());
 		nextCallback = 0;
 		gpu = new Gpu();
 
 		stub(globalThis, "requestAnimationFrame", (callback: FrameRequestCallback) => {
 			const id = ++nextCallback;
-			callbacks.set(id, callback);
+			callbacks.mutate((pending) => pending.set(id, callback));
 			return id;
 		});
-		stub(globalThis, "cancelAnimationFrame", (id: number) => callbacks.delete(id));
+		stub(globalThis, "cancelAnimationFrame", (id: number) => callbacks.mutate((pending) => pending.delete(id)));
 		stub(
 			globalThis,
 			"VideoFrame",
@@ -209,11 +205,16 @@ describe("Renderer", () => {
 		saved.clear();
 	});
 
+	// Each renderer requests a frame only once its surface is ready, including after device loss.
+	async function waitForPaint(count = 1) {
+		while (callbacks.peek().size < count) await callbacks.changed();
+	}
+
 	function paint(): number {
-		const pending = [...callbacks.values()];
-		callbacks.clear();
-		for (const callback of pending) callback(0);
-		return pending.length;
+		const pending = callbacks.peek();
+		callbacks.set(new Map());
+		for (const callback of pending.values()) callback(0);
+		return pending.size;
 	}
 
 	function create(canvas: FakeCanvas | Signal<FakeCanvas | undefined>, backend: Backend = "auto") {
@@ -223,6 +224,31 @@ describe("Renderer", () => {
 			backend,
 		});
 	}
+
+	it("shares a device across bundles but compiles a pipeline per bundle", async () => {
+		gpu.adapters = [{}];
+		// Distinct module URLs simulate the copies bundled into watch and publish.
+		const load = (name: string): Promise<typeof import("./webgpu.ts")> => import(`./webgpu.ts?bundle=${name}`);
+		const watch = await load("watch");
+		const publish = await load("publish");
+		expect(watch.Gpu).not.toBe(publish.Gpu);
+
+		const pending = watch.probe();
+		expect(publish.probe()).toBe(pending);
+		const device = await pending;
+		if (typeof device === "string") throw new Error(device);
+		expect(await publish.probe()).toBe(device);
+		expect(gpu.requests).toBe(1);
+		expect(gpu.devices).toHaveLength(1);
+
+		for (const { Gpu } of [watch, watch, publish, publish]) {
+			const surface = new Gpu(new FakeCanvas().getContext("webgpu") as GPUCanvasContext, device);
+			surface.draw(frame(), undefined);
+			surface.close();
+		}
+		expect(gpu.devices[0].pipelines).toBe(2);
+		expect(gpu.devices[0].draws).toBe(4);
+	});
 
 	it.each(["2d", "webgpu"] as const)(
 		"owns a frame across animation, redraw and cancellation with %s",
@@ -253,15 +279,15 @@ describe("Renderer", () => {
 				display,
 			});
 			try {
-				await settle();
+				await waitForPaint();
 				original.close();
 				paint();
 				display.set({ width: 30, height: 30 });
-				await settle();
+				await waitForPaint();
 				paint();
 				const latest = owned();
 				source.set(latest);
-				await settle();
+				await waitForPaint();
 				latest.close();
 			} finally {
 				renderer.close();
@@ -276,7 +302,7 @@ describe("Renderer", () => {
 		const canvas = new FakeCanvas();
 		const renderer = create(canvas);
 		try {
-			await settle();
+			await waitForPaint();
 			expect(canvas.kind).toBe("webgpu");
 			expect(paint()).toBe(1);
 			expect(gpu.devices).toHaveLength(1);
@@ -296,7 +322,7 @@ describe("Renderer", () => {
 		const a = create(first);
 		const b = create(second);
 		try {
-			await settle();
+			await waitForPaint(2);
 			expect(gpu.requests).toBe(1);
 			expect(gpu.devices).toHaveLength(1);
 			expect(paint()).toBe(2);
@@ -310,7 +336,7 @@ describe("Renderer", () => {
 			// A later renderer reuses the live device instead of probing again.
 			const c = create(new FakeCanvas());
 			try {
-				await settle();
+				await waitForPaint();
 				expect(gpu.requests).toBe(1);
 				expect(paint()).toBe(1);
 				expect(gpu.devices[0].draws).toBe(3);
@@ -331,11 +357,11 @@ describe("Renderer", () => {
 		const a = create(first);
 		const b = create(second);
 		try {
-			await settle();
+			await waitForPaint(2);
 			expect(paint()).toBe(2);
 
 			gpu.devices[0].lose();
-			await settle();
+			await waitForPaint(2);
 
 			expect(gpu.requests).toBe(2);
 			expect(gpu.devices).toHaveLength(2);
@@ -353,14 +379,14 @@ describe("Renderer", () => {
 	it("probes again after a failed probe", async () => {
 		gpu.adapters = [null];
 		const a = create(new FakeCanvas());
-		await settle();
+		await waitForPaint();
 		a.close();
 
 		gpu.adapters = [{}];
 		const canvas = new FakeCanvas();
 		const b = create(canvas);
 		try {
-			await settle();
+			await waitForPaint();
 			expect(gpu.requests).toBe(2);
 			expect(canvas.kind).toBe("webgpu");
 		} finally {
@@ -384,7 +410,7 @@ describe("Renderer", () => {
 		const canvas = new FakeCanvas();
 		const renderer = create(canvas);
 		try {
-			await settle();
+			await waitForPaint();
 			expect(canvas.kind).toBe("2d");
 			expect(paint()).toBe(1);
 			expect(canvas.draws).toHaveLength(1);
@@ -400,7 +426,7 @@ describe("Renderer", () => {
 		const canvas = new FakeCanvas();
 		const renderer = create(canvas, "webgpu");
 		try {
-			await settle();
+			await renderer.out.error.changed();
 			expect(renderer.out.error.peek()?.name).toBe("NotSupportedError");
 			expect(canvas.kind).toBeUndefined();
 			expect(paint()).toBe(0);
@@ -414,7 +440,7 @@ describe("Renderer", () => {
 		const canvas = new FakeCanvas();
 		const renderer = create(canvas, "2d");
 		try {
-			await settle();
+			await waitForPaint();
 			expect(gpu.requests).toBe(0);
 			expect(canvas.kind).toBe("2d");
 			expect(paint()).toBe(1);
@@ -428,11 +454,11 @@ describe("Renderer", () => {
 		const canvas = new FakeCanvas();
 		const renderer = create(canvas);
 		try {
-			await settle();
+			await waitForPaint();
 			expect(paint()).toBe(1);
 
 			gpu.devices[0].lose();
-			await settle();
+			await waitForPaint();
 
 			expect(gpu.devices).toHaveLength(2);
 			expect(renderer.out.error.peek()).toBeUndefined();
@@ -450,12 +476,12 @@ describe("Renderer", () => {
 		const canvas = new Signal<FakeCanvas | undefined>(new FakeCanvas());
 		const renderer = create(canvas);
 		try {
-			await settle();
+			await waitForPaint();
 			expect(paint()).toBe(1);
 
 			gpu.adapters = [null];
 			gpu.devices[0].lose();
-			await settle();
+			await renderer.out.error.changed();
 
 			expect(renderer.out.error.peek()?.name).toBe("InvalidStateError");
 			expect(paint()).toBe(0);
@@ -464,7 +490,7 @@ describe("Renderer", () => {
 			// draws to with Canvas2D while WebGPU is gone.
 			const fresh = new FakeCanvas();
 			canvas.set(fresh);
-			await settle();
+			await waitForPaint();
 
 			expect(renderer.out.error.peek()).toBeUndefined();
 			expect(fresh.kind).toBe("2d");
@@ -480,7 +506,7 @@ describe("Renderer", () => {
 		canvas.getContext("webgpu");
 		const renderer = create(canvas, "2d");
 		try {
-			await settle();
+			await renderer.out.error.changed();
 			expect(renderer.out.error.peek()?.name).toBe("InvalidStateError");
 		} finally {
 			renderer.close();
@@ -497,11 +523,11 @@ describe("Renderer", () => {
 			backend: "2d",
 		});
 		try {
-			await settle();
+			await waitForPaint();
 			expect(paint()).toBe(1);
 
 			presentation.set({ rotation: 90 });
-			await settle();
+			await waitForPaint();
 
 			expect(paint()).toBe(1);
 			expect(canvas.transforms.at(-1)).toEqual([0, 1, -1, 0, 640, 0]);

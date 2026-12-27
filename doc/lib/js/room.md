@@ -41,7 +41,8 @@ const room = new Room({
 ```
 
 - **Local media**: `Local` wraps [`@moq/publish`](/lib/js/publish#encoding) (camera HD/SD simulcast, mic with mute-as-comfort-noise, screen share, optional stats/echo). Viewers need publish access under `echoPath`: a prefix like `viewers` is shared by camera and screen, so give each player its own echo name, while `""` keeps feedback under each broadcast's own path. `echoPath` is deprecated: 0.23.0 replaces it with `feedbackPath`.
-- **Encoder failures**: `local.camera.error` and `local.screen.error` report video that stopped encoding while the device stays live; call `local.camera.retry()` or `local.screen.retry()` to restart it.
+- **Encoder failures**: `local.camera.error` and `local.screen.error` report video that stopped encoding while the device stays live; call `local.camera.retry()` or `local.screen.retry()` to restart it. `local.microphone` and `local.screen.audio` have the same `error` and `retry()` for audio.
+- **Audio waiting for a gesture**: `local.microphone.blocked` and `local.screen.audio.blocked` are true while the browser holds audio capture until the page's first click or keypress, so ask the user for one.
 - **Remote participants** appear in `room.out.remotes`, keyed by participant ID. Each `Remote` exposes separate `out.camera` and `out.screen` members. Attach a canvas with `member.canvas.set(canvas)`, mute with `member.muted.set(true)`, and read stats from `member.player`.
 - **Custom rendering** uses the same player. With the default `"20%"` margin, a member without a canvas downloads no video. Set `member.visible.set("always")` to [consume frames directly](/lib/js/watch#custom-rendering) and `member.target.set({ width: 640 })` to limit the tile's desired width.
 - **Stereo audio** follows each tile. Use `member.pan.set(-0.5)` to move sound left. `undefined` bypasses the panner, while `0` centers it and lowers mono audio by about 3 dB per channel.

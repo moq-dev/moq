@@ -332,7 +332,7 @@ hls-player:
     uv run --no-project python ../sh/js/install.py frozen
     just rs test -p moq-hls --test integration --run-ignored only --test-threads 1 -E 'test(/^player::/)'
 
-# The @moq/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
+# The @moq/browser/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
 video:
     uv run --no-project python ../sh/js/install.py frozen
     # A desktop display makes software Vulkan request unsupported window surfaces.

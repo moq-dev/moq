@@ -1834,6 +1834,52 @@ test("reports a codec fallback that failed to load, until new settings load it",
 	}
 });
 
+test("retry reloads a codec fallback that failed, with the same settings", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	const [first, second] = [new Error("offline"), new Error("still offline")];
+	using polyfill = spyOn(Browser.Libav, "polyfill").mockRejectedValueOnce(first).mockRejectedValueOnce(second);
+	const encoder = new Encoder("audio", { capture: fakeCapture(new Feed()) as never });
+	try {
+		await settle();
+		expect(encoder.out.error.peek()).toBe(first);
+		expect(polyfill).toHaveBeenCalledTimes(1);
+
+		encoder.retry();
+		await settle();
+		expect(encoder.out.error.peek()).toBe(second);
+
+		const ready = encoder.out.catalog.changed();
+		encoder.retry();
+		await ready;
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+		expect(polyfill).toHaveBeenCalledTimes(3);
+
+		// Healthy, so there is nothing to retry.
+		encoder.retry();
+		await settle();
+		expect(polyfill).toHaveBeenCalledTimes(3);
+	} finally {
+		encoder.close();
+	}
+});
+
+test("a closed audio encoder ignores retry", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	using polyfill = spyOn(Browser.Libav, "polyfill").mockRejectedValueOnce(new Error("offline"));
+	const encoder = new Encoder("audio", { capture: fakeCapture(new Feed()) as never });
+	await settle();
+	expect(encoder.out.error.peek()).toBeDefined();
+	encoder.close();
+	encoder.retry();
+	await settle();
+	expect(encoder.out.error.peek()).toBeUndefined();
+	expect(polyfill).toHaveBeenCalledTimes(1);
+});
+
 // A join of zero would open a group per frame, so it refuses the rendition like any invalid knob,
 // settling the gate without a config until a valid join arrives.
 test("refuses a join that is not a positive duration", async () => {
@@ -1939,6 +1985,50 @@ test("a failed audio encoder keeps its last catalog config disabled", async () =
 	expect(env.encoder.out.catalog.peek()).toMatchObject({ codec: "opus", enabled: false });
 	expect(env.encoder.out.active.peek()).toBe(false);
 	expect(FakeAudioEncoder.instances).toHaveLength(1);
+});
+
+test("retry restarts a failed audio encoder under a fresh track name", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _now = manualAt(0);
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("retry.hang") });
+	const configuring = configured();
+	const encoder = new Encoder("audio", { broadcast, capture: fakeCapture(new Feed()) as never });
+	let catalog: Json.Snapshot.Consumer<Catalog.Root> | undefined;
+	try {
+		await configuring;
+		await settle();
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected network broadcast");
+		const built = FakeAudioEncoder.instances.length;
+
+		// Healthy, so there is nothing to retry.
+		encoder.retry();
+		await settle();
+		expect(FakeAudioEncoder.instances).toHaveLength(built);
+
+		const failure = new Error("audio encoder failed");
+		FakeAudioEncoder.instances.at(-1)?.fail(failure);
+		await settle();
+		expect(encoder.out.error.peek()).toBe(failure);
+		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
+
+		const reconfiguring = configured();
+		encoder.retry();
+		await reconfiguring;
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(broadcast.out.active.peek()).toBe(net);
+		catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
+		const config = (await catalog.latest())?.value.audio?.renditions.audio;
+		expect(config?.enabled).not.toBe(false);
+		expect(config?.track).toBeDefined();
+		expect(config?.track).not.toBe("audio");
+	} finally {
+		catalog?.close();
+		encoder.close();
+		broadcast.close();
+	}
 });
 
 test("audio failure stays local through demand changes and capture format re-arms a fresh track", async () => {
@@ -2403,6 +2493,94 @@ for (const [name, subscription] of [
 		}
 	});
 }
+
+// A player switching renditions subscribes to both until the new one catches up. Whether the rendition
+// it joins is new or resumed, the whole backlog it reaches back for is encoded before the next capture,
+// and both renditions then encode every frame.
+test("switching renditions replays each backlog before the next capture, then encodes both", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("switch.hang") });
+	const enabled = new Signal(true);
+	const encode = spyOn(Container.Legacy.Producer.prototype, "encode");
+	const discontinuity = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
+	const feeds = [new Feed(), new Feed()];
+	const encoders: Encoder[] = [];
+	const viewers: Moq.Track.Subscriber[] = [];
+	// Each frame carries its index, the alternate's offset by this.
+	const ALT = 1000;
+	const frames = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+	const emitted = () => encode.mock.calls.splice(0).map(([chunk]) => samplesOf(chunk)[0]);
+	const split = (all: number[]) => [all.filter((id) => id < ALT), all.filter((id) => id >= ALT)];
+	let next = 0;
+	const push = async (count: number) => {
+		for (const end = next + count; next < end; next++) {
+			for (const [i, feed] of feeds.entries()) {
+				await feed.push({
+					timestamp: Duration.micros(next * 20_000),
+					channels: [new Float32Array(960).fill(next + i * ALT)],
+				});
+				await feed.drain();
+			}
+			await clock.advance(Duration.millis(20));
+		}
+	};
+	try {
+		for (const [i, name] of ["audio", "audio-alt"].entries()) {
+			const configuring = configured();
+			const capture = fakeCapture(feeds[i]) as never;
+			encoders.push(new Encoder(name, { broadcast, capture, enabled: i === 0 ? enabled : true }));
+			await configuring;
+			await settle();
+		}
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected network broadcast");
+		// A 120 ms delay and the 500 ms headroom to fetch it.
+		const join = async (name: string) => {
+			const viewer = net.track(name).subscribe(within(120 + Container.HEADROOM.asMillis()));
+			viewers.push(viewer);
+			await settle();
+			return viewer;
+		};
+
+		const main = await join("audio");
+		await push(10);
+		expect(emitted()).toEqual(frames(0, 10));
+
+		// A cold start: the alternate has never been wanted.
+		await join("audio-alt");
+		expect(emitted()).toEqual(frames(ALT, ALT + 10));
+		await push(2);
+		expect(split(emitted())).toEqual([frames(10, 12), frames(ALT + 10, ALT + 12)]);
+		main.close();
+		await settle();
+
+		// The first rendition retains its audio, except while disabled for frames 50 to 52.
+		await push(38);
+		enabled.set(false);
+		await settle();
+		await push(3);
+		enabled.set(true);
+		await settle();
+		await push(9);
+		expect(emitted()).toEqual(frames(ALT + 12, ALT + 62));
+		expect(discontinuity).not.toHaveBeenCalled();
+
+		// The switch back. At 1240 ms, the join reaches the frames ending after 620 ms: 31 onward.
+		await join("audio");
+		expect(emitted()).toEqual([...frames(31, 50), ...frames(53, 62)]);
+		// One break where the encoded audio ended before the expired frames, one at the disable.
+		expect(discontinuity.mock.calls.map(([end]) => end)).toEqual([Duration.millis(240), Duration.millis(1000)]);
+		await push(3);
+		expect(split(emitted())).toEqual([frames(62, 65), frames(ALT + 62, ALT + 65)]);
+		expect(discontinuity).toHaveBeenCalledTimes(2);
+	} finally {
+		encode.mockRestore();
+		discontinuity.mockRestore();
+		for (const viewer of viewers) viewer.close();
+		for (const encoder of encoders) encoder.close();
+		broadcast.close();
+	}
+});
 
 // Demand without a live subscription, such as a fetch or a relay's TRACK sent ahead of its
 // SUBSCRIBE, states no reach, so it replays nothing: the subscription that follows replays only what

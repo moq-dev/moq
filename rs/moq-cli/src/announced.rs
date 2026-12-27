@@ -289,9 +289,7 @@ mod tests {
 	}
 
 	fn net() -> crate::Net {
-		crate::Net {
-			quic: Default::default(),
-		}
+		crate::Net::default()
 	}
 
 	/// What is already announced as `+` lines, then a `-` when a publisher leaves.

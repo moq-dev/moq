@@ -146,6 +146,23 @@ export interface ConnectionProps {
  * refuses them. A supplied transport cannot reconnect at all; pass it to {@link Connection.connect}
  * instead.
  *
+ * @example
+ * ```ts
+ * import { Connection, Signals, Versions } from "@moq/net";
+ * // Your application server issues the initial and replacement credentials.
+ * declare const token: string, renewed: string;
+ * const url = new URL("https://relay.example.com/room");
+ * const tokens = new Signals.Signal<readonly string[]>([token]);
+ * const versions = Versions.supporting({ auth: true }); // Require live token rotation.
+ * const connection = new Connection({ url, tokens, versions }); // Reconnects automatically.
+ * tokens.set([renewed]); // Replace the server-issued credential before expiry.
+ * connection.close();
+ *
+ * // For a single session, pass the current token list directly.
+ * const session = await Connection.connect({ url, tokens: tokens.peek() });
+ * await session.close();
+ * ```
+ *
  * @public
  */
 export class Connection {

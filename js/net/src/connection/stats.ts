@@ -210,6 +210,12 @@ export function estimates(session: Session): boolean {
 	return quic !== undefined && canEstimate(quic);
 }
 
+/** Whether `session` can provide transport counters, even without a send-rate estimate. @internal */
+export function sampling(session: Session): boolean {
+	const quic = estimating.get(session);
+	return quic !== undefined && statsOf(quic) !== undefined;
+}
+
 /**
  * What `session`'s send streams delivered and still owe, or undefined when its transport cannot tell.
  *

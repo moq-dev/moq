@@ -916,6 +916,10 @@ impl crate::incoming::Incoming for Request {
 		Some(self.connected.remote)
 	}
 
+	fn live_remote(&self) -> Option<moq_tokio::server::RemoteAddr> {
+		Some(self.connected.conn.connection().remote_addr_handle())
+	}
+
 	fn transport(&self) -> &'static str {
 		self.connected.transport().as_str()
 	}
@@ -1043,6 +1047,10 @@ impl crate::incoming::Incoming for Linking {
 
 	fn remote(&self) -> Option<SocketAddr> {
 		Some(self.connected.remote)
+	}
+
+	fn live_remote(&self) -> Option<moq_tokio::server::RemoteAddr> {
+		Some(self.connected.conn.connection().remote_addr_handle())
 	}
 
 	fn transport(&self) -> &'static str {

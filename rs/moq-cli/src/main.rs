@@ -51,7 +51,7 @@ mod y4m;
 
 use args::{Command, Export, ExportSink, Import, ImportSource, Invocation, MoqSide, TsImport, TsProgram};
 use publish::Publish;
-use subscribe::{Subscribe, SubscribeArgs};
+use subscribe::{ExportMode, Subscribe, SubscribeArgs, TsMode};
 
 use anyhow::Context;
 use moq_relay::shutdown::Signals;
@@ -85,17 +85,26 @@ fn decoder(name: &str) -> moq_video::decode::Backend {
 }
 
 /// Everything needed to build MoQ clients/servers.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Net {
 	/// The shared QUIC tuning, handed to whichever roles this process builds.
 	quic: moq_tokio::quic::Config,
+	/// What clients dial from in place of real sockets.
+	#[cfg(test)]
+	sim: Option<moq_tokio::client::Sim>,
 }
 
 impl Net {
 	/// A client dialing with `moq`'s template and presenting its `--connect-token`s.
 	fn client(&self, moq: &MoqSide) -> anyhow::Result<moq_tokio::Client> {
-		let client = moq.client.clone().init(self.quic.clone())?;
-		Ok(client.with_credentials(moq.target.tokens.clone()))
+		let mut config = moq_tokio::client::Config::default();
+		config.connect = moq.client.clone();
+		config.quic = self.quic.clone();
+		#[cfg(test)]
+		{
+			config.sim = self.sim.clone();
+		}
+		Ok(config.init()?.with_credentials(moq.target.tokens.clone()))
 	}
 
 	fn server(
@@ -119,8 +128,8 @@ impl Net {
 }
 
 /// Bind the MoQ listener and spawn everything that serves on it: ordinary
-/// clients, the LAN mesh when `--cluster-lan` is on, and the certificate
-/// endpoint for an explicit `--listen`. A no-op with no listener configured.
+/// clients, the LAN mesh when `--cluster-lan` is on, and the web
+/// listener for an explicit `--listen`. A no-op with no listener configured.
 async fn spawn_server(
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	moq: &MoqSide,
@@ -142,7 +151,6 @@ async fn spawn_server(
 		.unwrap_or(moq_relay::DEFAULT_DRAIN_TIMEOUT);
 	let (trigger, shutdown) = moq_relay::shutdown::Observer::new(window);
 	let server = net.server(moq.server_config(), shutdown.admission().clone())?;
-	let certificates = server.certificates();
 	let mut cluster = attach_lan(cluster.clone(), moq, &server)?;
 	// Cluster dials leave from the listening socket, the address peers reach this process at.
 	if let Some(dialer) = server.dialer() {
@@ -166,26 +174,31 @@ async fn spawn_server(
 	// readiness is reported. The serve task only owns an already-bound
 	// listener and cannot discover a late bind failure.
 	let listener = boxed(|| server.listen()).await.context("failed to bind listeners")?;
-	spawn_serve(
-		tasks,
-		listener,
-		Serving {
-			cluster,
-			auth,
-			directions,
-			shutdown: shutdown.clone(),
-			lan: moq.lan(),
-			public_quic: moq.server.bind.is_some(),
-			inbound,
-		},
-	);
-
-	// The certificate endpoint is for clients dialing a URL, so it follows the
-	// explicit listener rather than the mesh's ephemeral one.
-	if let Some(web_bind) = moq.server.bind.clone() {
-		let timeout = moq.server.resolved_timeout()?;
-		tasks.spawn(async move { web::run_web(web_bind, certificates, timeout).await });
+	let serving = Serving {
+		cluster,
+		auth,
+		directions,
+		shutdown: shutdown.clone(),
+		lan: moq.lan(),
+		public_quic: moq.server.bind.is_some(),
+		inbound,
+	};
+	// Keep the MoQ address first in the log. Port zero asks each transport for
+	// a free port independently, since a free UDP port may be busy on TCP.
+	if let Some(mut addr) = listener.local_addr() {
+		tracing::info!(%addr, "listening");
+		if let Some(bind) = &moq.server.bind {
+			use moq_tokio::listen::Bind;
+			match bind {
+				Bind::Addr(requested) => addr.set_port(requested.port()),
+				Bind::Host(_, port) => addr.set_port(*port),
+				_ => {}
+			}
+			let web = web::bind(addr, listener.certificates(), moq, serving.clone())?;
+			tasks.spawn(web);
+		}
 	}
+	spawn_serve(tasks, listener, serving);
 
 	Ok((
 		started,
@@ -236,6 +249,30 @@ struct Serving {
 /// The cluster scopes the process's origin as the relay does, within the directions
 /// the stages use, so a client hears only what this endpoint serves it.
 impl Serving {
+	async fn serve(self, request: moq_tokio::server::Request) {
+		let result = if self.lan && moq_relay::cluster::Cluster::is_lan_path(request.path()) {
+			// Logs its own close.
+			moq_relay::Connection::new(request, self.cluster.clone(), self.auth.clone())
+				.with_id(self.cluster.next_connection_id())
+				.with_shutdown(self.shutdown.clone())
+				.run()
+				.await;
+			return;
+		} else if self.lan && !is_public_transport(request.transport(), self.public_quic) {
+			tracing::debug!(path = %request.path(), "refusing a non-peer request on the LAN mesh listener");
+			request.reject(moq_net::SessionError::App(404));
+			return;
+		} else {
+			match moq_tokio::panic::isolate(self.serve_client(request)).await {
+				Some(result) => result,
+				None => return,
+			}
+		};
+		if let Err(err) = result {
+			tracing::warn!(%err, "session ended with error");
+		}
+	}
+
 	async fn serve_client(&self, mut request: moq_tokio::server::Request) -> anyhow::Result<()> {
 		let auth_request = moq_relay::auth::request_for(&self.auth, &request);
 		// The listener's handshake deadline covers admission; `expired` closes a session
@@ -307,38 +344,12 @@ fn is_public_transport(transport: moq_tokio::Transport, public_quic: bool) -> bo
 
 /// Serve ordinary clients from an already-bound listener, each through its lease.
 fn spawn_serve(tasks: &mut JoinSet<anyhow::Result<()>>, mut listener: moq_tokio::Listener, serving: Serving) {
-	if let Some(addr) = listener.local_addr() {
-		tracing::info!(%addr, "listening");
-	}
 	tasks.spawn(async move {
 		let mut sessions = JoinSet::new();
 		loop {
 			let request = listener.accept().await.context("the MoQ listener stopped accepting")?;
 			while sessions.try_join_next().is_some() {}
-			let serving = serving.clone();
-			sessions.spawn(async move {
-				let result = if serving.lan && moq_relay::cluster::Cluster::is_lan_path(request.path()) {
-					// Logs its own close.
-					moq_relay::Connection::new(request, serving.cluster.clone(), serving.auth.clone())
-						.with_id(serving.cluster.next_connection_id())
-						.with_shutdown(serving.shutdown.clone())
-						.run()
-						.await;
-					return;
-				} else if serving.lan && !is_public_transport(request.transport(), serving.public_quic) {
-					tracing::debug!(path = %request.path(), "refusing a non-peer request on the LAN mesh listener");
-					request.reject(moq_net::SessionError::App(404));
-					return;
-				} else {
-					match moq_tokio::panic::isolate(serving.serve_client(request)).await {
-						Some(result) => result,
-						None => return,
-					}
-				};
-				if let Err(err) = result {
-					tracing::warn!(%err, "session ended with error");
-				}
-			});
+			sessions.spawn(serving.clone().serve(request));
 		}
 	});
 }
@@ -515,6 +526,8 @@ fn main() -> anyhow::Result<()> {
 	let mode = runtime_for_network_stages(&stages);
 	let net = Net {
 		quic: cli.moq.quic.clone(),
+		#[cfg(test)]
+		sim: None,
 	};
 	let moq = cli.moq;
 
@@ -1350,14 +1363,17 @@ fn spawn_export(
 		reject_listener_cors(&webrtc.cors, "export webrtc")?;
 	}
 
-	if let Some(container) = export.sink.container() {
+	if let Some(mut args) = export.sink.subscribe(export.catalog_format, export.select) {
 		let stop = finishing.detach.clone();
-		let (tasks, finish) = match container.output {
-			Some(_) => (&mut finishing.tasks, finishing.finish.clone()),
-			None => (tasks, CancellationToken::new()),
+		let (tasks, finish) = match args.mode {
+			ExportMode::Mp4 { .. } => (&mut finishing.tasks, finishing.finish.clone()),
+			_ => (tasks, CancellationToken::new()),
 		};
-		let mut args = container.subscribe(export.catalog_format, export.select);
-		if let Some(rtp) = &mut args.rtp {
+		if let ExportMode::Ts {
+			mode: TsMode::Passthrough { rtp: Some(rtp) },
+			..
+		} = &mut args.mode
+		{
 			rtp.ssrc.get_or_insert_with(|| default_ssrc(target.url.as_ref(), &name));
 		}
 		let consumer = origin.consume();
@@ -1423,7 +1439,7 @@ fn spawn_export(
 			ExportSink::Echo => {
 				tasks.spawn(report::print_echo(origin.consume(), name, stop));
 			}
-			_ => unreachable!("container formats are handled by container() above"),
+			_ => unreachable!("container formats are handled by subscribe() above"),
 		}
 	}
 
@@ -1458,16 +1474,14 @@ async fn run_container(
 		return Ok(());
 	};
 
-	let subscribe = Subscribe::new(source, catalog, args)
-		.with_probe(probe)
-		.with_finish(finish);
+	let subscribe = Subscribe::new(source, catalog).with_probe(probe).with_finish(finish);
 	let Some(echo) = echo else {
-		return subscribe.run().await;
+		return subscribe.run(args, tokio::io::stdout()).await;
 	};
 	let mut echo = report::Echo::new(echo, subscribe.source().clone(), catalog);
 	let subscribe = subscribe.with_sections(echo.sections());
 	let result = tokio::select! {
-		result = subscribe.run() => result,
+		result = subscribe.run(args, tokio::io::stdout()) => result,
 		never = echo.run() => match never {},
 	};
 	echo.finish();

@@ -568,6 +568,29 @@ pub(super) enum Look {
 	Done,
 }
 
+/// Place the live joins looking up `time` by the groups held once those tell where they start,
+/// whoever wrote them, or once the cutoff itself is stale, as the group they wait for then is too.
+/// Parks `waiter` on both, and returns whether the groups in range moved.
+fn give_up_joins(
+	window: &mut Window,
+	state: &kio::Consumer<TrackState>,
+	servable: &Servable,
+	time: u64,
+	waiter: &kio::Waiter,
+) -> bool {
+	let Some(budget) = window.joining(time) else {
+		return false;
+	};
+	let settled = state.poll(waiter, |state| {
+		let budget = state.max_age_bound().map_or(budget, |bound| bound.min(budget));
+		match window.joined(time, &**state) || state.poll_drifted(time, servable, budget, None, waiter) {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}
+	});
+	matches!(settled, Poll::Ready(Ok(()))) && window.found(time, Found::GaveUp, &*state.read())
+}
+
 /// A reader of the group whose span places a looked-up time. It takes each frame as it lands,
 /// reading none, so a writer pacing on its readers (see [`group::Producer::poll_ready`]) goes
 /// on, and holds the group's End once the cache lets it go.
@@ -584,12 +607,13 @@ impl Probe {
 		Self { key, handle, reader }
 	}
 
-	/// Ready with where a range from `time` starts once the group places it, or with the abort
-	/// that left where it ends unknown.
-	pub(super) fn poll(&mut self, waiter: &kio::Waiter, time: u64) -> Poll<Result<u64>> {
+	/// Ready with where `time` falls once the group places it, or with the abort that left where
+	/// it ends unknown.
+	pub(super) fn poll(&mut self, waiter: &kio::Waiter, time: u64) -> Poll<Result<Found>> {
 		while let Poll::Ready(Ok(Some(_))) = self.reader.poll_next_frame(waiter) {}
 		ready!(self.handle.poll_past(waiter, time))?;
-		Poll::Ready(Ok(reached(self.key, time, self.handle.end())))
+		let start = reached(self.key, time, self.handle.end());
+		Poll::Ready(Ok(Found::from_start(self.key, start)))
 	}
 }
 
@@ -1127,7 +1151,13 @@ impl Cursor {
 				true => state.latest_live(),
 				false => preferences.edge.or_else(|| state.answered_edge()),
 			};
-			let window = Window::keyed_placed(preferences.ranges(), |key| preferences.placed(key), latest, &*state);
+			let window = Window::keyed_placed(
+				preferences.ranges(),
+				|key| preferences.placed(key),
+				preferences.session,
+				latest,
+				&*state,
+			);
 			let filter = Filter {
 				window,
 				fetch: preferences.fetches(),
@@ -1561,6 +1591,7 @@ impl Cursor {
 						(self.filter.window).replace(Window::keyed_placed(
 							ranges,
 							placed,
+							session,
 							state.latest_live(),
 							holdings,
 						));
@@ -2255,16 +2286,12 @@ impl Cursor {
 		[lowest, head].into_iter().flatten().min_by_key(|group| group.start)
 	}
 
-	/// Record `key` as skipped stale under `budget`, so a wider one owes it again.
-	pub(super) fn skip(&mut self, key: u64, budget: Duration) {
-		self.record.skipped.insert(key, budget);
-	}
-
-	/// Owe again the groups this cursor skipped as stale under a budget narrower than
-	/// `budget`: only a widening reverses a stale verdict it has not reported. Costs the
-	/// skipped runs, never the cache, and nothing when the budget did not widen.
-	pub(super) fn reoffer(&mut self, budget: &Budget) {
-		for run in self.record.skipped.widened(budget) {
+	/// Owe again the groups this cursor skipped as stale that the budget `drift` asks reverses:
+	/// only a widening does, of a verdict it has not reported. Costs the skipped runs, never
+	/// the cache, and nothing when the budget did not widen.
+	pub(super) fn reoffer(&mut self, drift: &Drift) {
+		// A track's floor never clears, so what it skipped below one stays there.
+		for run in self.record.skipped.widened(&drift.asked, drift.bound, u64::MAX) {
 			self.reowe(run);
 		}
 	}
@@ -2775,7 +2802,7 @@ impl Cursor {
 			None => self.forget_past_budget([(&mut delivered, terms)], None),
 		}
 		self.record.delivered = delivered;
-		self.record.give_up_passed();
+		self.record.settle_passed();
 		self.retire_written_off();
 		// Only prune `misses.given_up` once drops are being polled (so any give-up was already
 		// queued into `record.pending` and will not be lost if `poll_drop` is called later).
@@ -2841,7 +2868,8 @@ impl Cursor {
 	/// Forget the gaps in `delivered` below each group past the budget of `terms` now whose
 	/// every key is past it too, as its own successor judges it, whether this track holds it or
 	/// not: one landing there would be written off. A dormant skip survives the fold in its own
-	/// record. Never fold past one a widening still owes, which a
+	/// record, and so does a run the upstream publisher gave up as stale, which only this track's
+	/// drop set knew (see [`Record::settle_passed`]). Never fold past one a widening still owes, which a
 	/// newest-first re-offer has yet to judge, nor any gap at or above `keep`. A gap no range
 	/// holds, which the budget never judged, a range added later owes again (see
 	/// [`Delivered::fold_below`]).
@@ -2932,9 +2960,32 @@ impl Cursor {
 			// Named by what the reader asked, as a write-off is, whatever the publisher's bound.
 			let asked = state.stale_name(terms.budget.max_in(delivered.floor()..until));
 			delivered.keep_folded(until, terms.missable, terms.named, asked);
+			Self::keep_outdated(state, delivered, until, budget);
 			delivered.fold_below(until, terms.ranges);
 			if until < last {
 				break;
+			}
+		}
+	}
+
+	/// Before a fold of `delivered` below `until`, keep the runs in the gaps it closes that the
+	/// upstream publisher gave up as stale, each under the wider of its budget and `budget`,
+	/// which the fold judged it past as well. Costs the stale runs there, never the final ones.
+	fn keep_outdated(state: &TrackState, delivered: &mut Delivered, until: u64, budget: Duration) {
+		let drops = &state.data.drops;
+		if drops.old.is_empty() {
+			return;
+		}
+		let gaps: Vec<_> = delivered.gaps(delivered.floor()..until).collect();
+		for gap in gaps {
+			for old in drops.old.overlapping(&gap) {
+				let part = old.start.max(gap.start)..old.end.min(gap.end);
+				for (run, hole) in drops.map.overlapping(&part) {
+					if let Some(stale) = hole.stale_budget() {
+						let run = run.start.max(part.start)..run.end.min(part.end);
+						delivered.keep_outdated(run, stale.max(budget));
+					}
+				}
 			}
 		}
 	}
@@ -2958,7 +3009,8 @@ impl Cursor {
 
 	/// Ask a fill for the group containing each time start the window can't resolve from the
 	/// cache, once, and take in the answers, parking `waiter` on the fills still out. A
-	/// refused one fails the reads until the ranges change.
+	/// refused one fails the reads until the ranges change, but for a live join, which starts by
+	/// the groups held instead, as it does once its budget gives up on the answer.
 	///
 	/// Indexed by time, so a pass costs O(L log L) in the lookups out rather than O(L²).
 	pub(super) fn look_up(&mut self, waiter: &kio::Waiter) {
@@ -3013,6 +3065,7 @@ impl Cursor {
 			});
 		}
 		let mut again = false;
+		let servable = self.servable();
 		for lookup in &mut self.filter.lookups {
 			// The window stops looking once replaced, or looks again from lower down. An answer
 			// taken in below stops only the spans looking up that time.
@@ -3024,8 +3077,14 @@ impl Cursor {
 			let found = match &mut lookup.stage {
 				Look::Done | Look::Asked { join: None, .. } => Ok(Found::Unanswered),
 				Look::Placing(probe) => match probe.poll(waiter, time) {
-					Poll::Ready(start) => start.map(Found::Group),
-					Poll::Pending => continue,
+					Poll::Ready(found) => found,
+					Poll::Pending => {
+						*moved |= give_up_joins(&mut self.filter.window, &self.state, &servable, time, waiter);
+						if !self.filter.window.looking_up(time) {
+							lookup.stage = Look::Done;
+						}
+						continue;
+					}
 				},
 				Look::Asked {
 					join: Some(join),
@@ -3046,6 +3105,12 @@ impl Cursor {
 						Poll::Pending => None,
 					};
 					let Some((answer, held)) = outcome else {
+						*moved |= give_up_joins(&mut self.filter.window, &self.state, &servable, time, waiter);
+						// A time start may still wait on it.
+						if !self.filter.window.looking_up(time) {
+							lookup.stage = Look::Done;
+							continue;
+						}
 						// Only a live group can supersede a pending lookup. A fill's group needs
 						// its own probe, even when already in the cache.
 						if lookup.floor != 0 {
@@ -3062,7 +3127,7 @@ impl Cursor {
 								return Poll::Pending;
 							};
 							let start = slot.reached(key, time);
-							if !slot.group.is_filled() && self.filter.window.found_live(time, start, &**state) {
+							if !slot.group.is_filled() && self.filter.window.found_live(time, key, start, &**state) {
 								Poll::Ready(())
 							} else {
 								Poll::Pending
@@ -3088,8 +3153,13 @@ impl Cursor {
 							let polled = probe.poll(waiter, time);
 							lookup.stage = Look::Placing(probe);
 							match polled {
-								Poll::Ready(start) => start.map(Found::Group),
-								Poll::Pending => continue,
+								Poll::Ready(found) => found,
+								// The next pass waits on it, giving up its live joins in time.
+								Poll::Pending => {
+									*moved |= self.filter.window.hold_back(time, key);
+									again = true;
+									continue;
+								}
 							}
 						}
 						(None, fill::TimeStart::Group(group)) => Ok(Found::Group(group)),
@@ -3105,10 +3175,15 @@ impl Cursor {
 			lookup.stage = Look::Done;
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so
 			// the reads fail rather than guess from the cache. The ranges resolve afresh once they
-			// change, asking again.
+			// change, asking again. A live join named no time to serve exactly, so it reads on.
 			let found = match found {
 				Ok(found) => found,
 				Err(err) => {
+					let state = self.state.read();
+					*moved |= self.filter.window.found(lookup.time, Found::GaveUp, &*state);
+					if !self.filter.window.looking_up(lookup.time) {
+						continue;
+					}
 					(self.filter.refused, self.filter.stale) = (Some(err), true);
 					*moved = true;
 					return false;
@@ -3157,7 +3232,7 @@ impl Cursor {
 		} else {
 			drop(state);
 			if reoffer {
-				self.reoffer(&drift.budget);
+				self.reoffer(&drift);
 			}
 			self.look_up(waiter);
 			None
@@ -3402,7 +3477,7 @@ impl Cursor {
 			// An answer can change the budget even where the live join already admitted a group.
 			if self.filter.revision != revision {
 				drift = ready!(self.poll_drift(&self.servable(), waiter))?;
-				self.reoffer(&drift.budget);
+				self.reoffer(&drift);
 			}
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();
@@ -3703,9 +3778,9 @@ impl Cursor {
 		}
 	}
 
-	/// Write off group `key`, which the drift budget gave up on, as dropped `Old`:
-	/// skipped for a wider budget to offer again, unless the budget is at its bound or the
-	/// track's max age gave it up.
+	/// Write off group `key`, given up as `stale`, as dropped `Old`: skipped for a wider budget
+	/// to offer again, unless the budget that gave it up is at its bound or the track's max age
+	/// did.
 	pub(super) fn write_off_stale(&mut self, key: u64, content: stats::Content, drift: &Drift, stale: Stale) {
 		self.stale.add(content);
 		if self.drops.is_some()
@@ -3715,10 +3790,12 @@ impl Cursor {
 				.pending
 				.insert(key..end, Pending::own(Hole::stale(drift.named_for(key, stale))));
 		}
-		match stale == Stale::MaxAge || drift.bound.is_some_and(|bound| drift.budget.at(key) >= bound) {
+		let budget = drift.budget.at(key);
+		match stale {
+			Stale::Floor => self.record.skipped.insert_floor(key, budget),
+			Stale::Budget if drift.bound.is_none_or(|bound| budget < bound) => self.record.skipped.insert(key, budget),
 			// A re-offered group stale at the bound is final.
-			true => self.record.skipped.remove(key),
-			false => self.skip(key, drift.budget.at(key)),
+			Stale::Budget | Stale::MaxAge => self.record.skipped.remove(key),
 		}
 		// Whatever the window is now: narrowed to a bounded one later, it accounts for this
 		// group by it, even once the group left the cache.

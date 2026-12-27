@@ -325,6 +325,7 @@ export default class MoqPublish extends HTMLElement {
 			stats: this.controls.stats,
 			probe: follow(new Derived([active], (connection) => connection.probe)),
 			sample: follow(new Derived([active], (connection) => connection.sample)),
+			transport: follow(new Derived([active], (connection) => connection.transport)),
 			echoPath: this.controls.echoPath,
 		});
 		this.signals.cleanup(() => this.broadcast.close());

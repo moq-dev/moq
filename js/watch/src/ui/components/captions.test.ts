@@ -24,7 +24,7 @@ test("captions the player cannot render are never offered", async () => {
 
 	const document = fakeDocument();
 	using _document = stubGlobals({ document, HTMLElement: class {} });
-	// `@moq/ui` extends `HTMLElement` as it loads, so import under the stub.
+	// `@moq/browser/ui` extends `HTMLElement` as it loads, so import under the stub.
 	const { captionsButton } = await import("./captions-button.ts");
 	const { captionsTab } = await import("./captions.ts");
 	const effect = new Effect();

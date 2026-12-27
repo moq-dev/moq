@@ -72,14 +72,14 @@ function group(track: Track.Producer, sequence: bigint, timestamps: number[]): G
 
 // The ordered read decides the start: a group its feed owes below the live edge is waited for.
 test("the start waits for an earlier group when the live edge arrives first", async () => {
-	const { track, results, flush } = setup(BUDGET, 0, BUDGET, BUDGET, 4n);
-	group(track, 5n, [5_000_000]);
+	const { track, results, flush } = setup(BUDGET, 0, BUDGET, BUDGET, 4_999_999n);
+	group(track, 5_000_000n, [5_000_000]);
 	await flush();
 	expect(frames(results)).toEqual([]);
 
-	group(track, 4n, [4_500_000]).finish();
+	group(track, 4_999_999n, [4_999_999]).finish();
 	await flush();
-	expect(frames(results)).toEqual(["4@4500000", "5@5000000"]);
+	expect(frames(results)).toEqual(["4999999@4999999", "5000000@5000000"]);
 });
 
 test("a zero reach starts at a live edge that arrives first", async () => {

@@ -48,6 +48,11 @@ pub(crate) trait Incoming: Sized {
 	/// The peer's socket address, for the connection's log span.
 	fn remote(&self) -> Option<std::net::SocketAddr>;
 
+	/// Only the session table follows migrations. Admission keeps the original address.
+	fn live_remote(&self) -> Option<moq_tokio::server::RemoteAddr> {
+		None
+	}
+
 	/// The transport, for the line logged once the session is negotiated.
 	fn transport(&self) -> &'static str;
 
@@ -167,6 +172,10 @@ impl Incoming for moq_tokio::server::Request {
 		self.link().remote
 	}
 
+	fn live_remote(&self) -> Option<moq_tokio::server::RemoteAddr> {
+		self.remote_addr_handle()
+	}
+
 	fn transport(&self) -> &'static str {
 		moq_tokio::server::Request::transport(self).as_str()
 	}
@@ -274,6 +283,10 @@ impl Incoming for Linking {
 
 	fn remote(&self) -> Option<std::net::SocketAddr> {
 		self.request.link().remote
+	}
+
+	fn live_remote(&self) -> Option<moq_tokio::server::RemoteAddr> {
+		self.request.remote_addr_handle()
 	}
 
 	fn transport(&self) -> &'static str {

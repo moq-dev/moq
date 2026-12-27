@@ -1,5 +1,5 @@
 use super::*;
-use crate::subscribe::{SelectArgs, Subscribe, SubscribeArgs, SubscribeFormat};
+use crate::subscribe::{ExportMode, SelectArgs, Subscribe, SubscribeArgs, TsMode};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -41,21 +41,19 @@ async fn export_echo_reports_where_the_import_solicits() {
 		.unwrap();
 
 	let args = SubscribeArgs {
-		format: SubscribeFormat::Ts,
-		max_delay: None,
-		delay: Some(Duration::from_secs(4)),
-		follow: Duration::ZERO,
-		stitch: false,
-		fragment_duration: None,
-		mux_rate: None,
-		tracks: Vec::new(),
-		passthrough: false,
-		rtp: None,
-		output: None,
+		mode: ExportMode::Ts {
+			delay: Some(Duration::from_secs(4)),
+			follow: Duration::ZERO,
+			stitch: false,
+			mode: TsMode::Semantic {
+				mux_rate: None,
+				tracks: Vec::new(),
+			},
+		},
 		catalog: None,
 		select: SelectArgs::default(),
 	};
-	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
+	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang);
 	let target = EchoTarget {
 		origin: origin.clone(),
 		name: "alice".parse().unwrap(),
@@ -68,7 +66,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 	let subscribe = subscribe.with_sections(sections.clone());
 	let mut exporting = tokio::spawn(async move {
 		tokio::select! {
-			result = subscribe.write_ts(tokio::io::sink()) => result.unwrap(),
+			result = subscribe.run(args, tokio::io::sink()) => result.unwrap(),
 			never = echo.run() => match never {},
 		}
 		let mut final_report = hang::echo::Snapshot::default();

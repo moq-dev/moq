@@ -5,6 +5,9 @@
 		"lostBytes": 300,
 		"lostPackets": 2,
 		"sentBytes": 2097152,
+		"creditStalls": 3,
+		"creditStalled": 27,
+		"transport": "quic",
 		"uptime": 5000,
 		"age": 5
 	},
