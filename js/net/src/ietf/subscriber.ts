@@ -258,6 +258,11 @@ export class Subscriber {
 	#consumes = new BroadcastCache();
 	// What the live edges of every track received on the session may hold.
 	#edges: Edges;
+	// Track producers currently owned by this session, so teardown can abort each with its fatal error.
+	#tracks = new Set<track.Producer>();
+	// Keep each response until its terminal state has been applied to the track.
+	#responses = new Map<Promise<void>, Tail>();
+	#streamsEnded = false;
 
 	// Every announced path, with the live advertisements that reference it.
 	//
@@ -587,6 +592,34 @@ export class Subscriber {
 			// Already closed.
 		}
 		this.#session.close();
+	}
+
+	/** Abort every track this session is receiving. */
+	close(err: Error): void {
+		this.#aliases.close(err);
+		for (const producer of this.#tracks) hooks.abortTrack(producer, err);
+		this.#tracks.clear();
+	}
+
+	/** Wait for subscription responses and their counted data streams to settle. */
+	async drain(err: Error, streams: Iterable<Promise<void>>): Promise<void> {
+		this.#aliases.close(err);
+		// No FETCH streams remain. Wake tails waiting for a missing head, but let
+		// other buffered groups finish before aborting the incomplete tracks.
+		const incomplete: track.Producer[] = [];
+		for (const producer of this.#tracks) {
+			const join = this.#joins.get(producer);
+			if (!join) continue;
+			incomplete.push(producer);
+			join.cancel(err);
+		}
+		await Promise.all(streams);
+		for (const producer of incomplete) hooks.abortTrack(producer, err);
+		// Every accepted group has finished reading. Even an unknown Stream Count
+		// can no longer be followed by another stream, so end the grace now.
+		this.#streamsEnded = true;
+		for (const tail of this.#responses.values()) tail.touch();
+		await Promise.allSettled(this.#responses.keys());
 	}
 
 	async #runAnnounced(
@@ -1114,10 +1147,14 @@ export class Subscriber {
 		}
 
 		const producer = subscription.track;
+		this.#tracks.add(producer);
+		void hooks.trackReleased(producer).then(() => this.#tracks.delete(producer));
 		if (state.requests) void this.#runFills(broadcast, producer, state.requests, valid);
 		let disposeGrant: Dispose | undefined;
 		// Ends the joining FETCH with the subscription.
 		const joining = new AbortController();
+		const processed = Promise.withResolvers<void>();
+		this.#responses.set(processed.promise, subscription.tail);
 		try {
 			if (subscription.join && !isDraft20(this.#session.version)) {
 				void this.#runJoiningFetch(subscription, requestId, priority, joining.signal);
@@ -1151,8 +1188,9 @@ export class Subscriber {
 			// unsubscribe, a revoked grant); race them once so the demand loop doesn't
 			// re-subscribe each pass.
 			const unanswered = new Signal<{ token?: Uint8Array } | undefined>(undefined);
+			const publishDone = this.#runPublishDone(stream, subscription, broadcast, unanswered);
 			const done = race([
-				this.#runPublishDone(stream, subscription, broadcast, unanswered).then(() => publisherEnded),
+				publishDone.then(() => publisherEnded),
 				hooks.trackReleased(producer).then(() => localEnded),
 				revoked,
 			]);
@@ -1209,6 +1247,8 @@ export class Subscriber {
 			else hooks.abortTrack(producer, e);
 			recordOrDebug(this.#quic, "stream_reset", `subscription ${requestId}`, e);
 		} finally {
+			this.#responses.delete(processed.promise);
+			processed.resolve();
 			joining.abort();
 			if (subscription.datagrams) {
 				const shared = subscription.datagrams;
@@ -1331,7 +1371,10 @@ export class Subscriber {
 				maxAge: cache === undefined ? null : Duration.millis(Number(cache)),
 				ietf: this.#session.version,
 			});
-			producer = staged.producer;
+			const tracked = staged.producer;
+			producer = tracked;
+			this.#tracks.add(tracked);
+			void hooks.trackReleased(tracked).then(() => this.#tracks.delete(tracked));
 			// A received copy, though only FETCH feeds it until a later widening opens SUBSCRIBE.
 			hooks.historyTrack(producer);
 			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
@@ -1641,7 +1684,7 @@ export class Subscriber {
 		const count = done.streamCount;
 
 		const { tail, track, join } = subscription;
-		const complete = () => count > 0n && BigInt(tail.streams) >= count;
+		const complete = () => this.#streamsEnded || (count > 0n && BigInt(tail.streams) >= count);
 		await tail.settle(complete, hooks.trackReleased(track));
 		// SUBSCRIPTION_ENDED ends just this subscription, so the copy fails rather than declare an
 		// end the track may run past: a later reader subscribes afresh, and its groups continue.

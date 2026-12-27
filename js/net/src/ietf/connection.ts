@@ -15,6 +15,7 @@ import { detect, type Probe, type Stats, transportStats } from "../connection/st
 import { type Transport, transportOf } from "../connection/transport.ts";
 import {
 	ConnectTimeout,
+	closeError,
 	closeReason,
 	error,
 	fromClose,
@@ -22,8 +23,10 @@ import {
 	peerEnded,
 	SETUP_CLOSE_GRACE,
 	SessionCode,
+	Session as SessionError,
 	StreamCode,
 	StreamError,
+	sessionCause,
 	sessionClosed,
 } from "../error.ts";
 import { Cost, type Hop, randomHop } from "../hop.ts";
@@ -119,6 +122,14 @@ export class Connection implements Session {
 
 	// Broadcasts consumed directly, shared per path and ended with the session.
 	#direct = new DirectBroadcasts();
+
+	// The received unidirectional streams still being read, which a closing session drains.
+	#unis = new Set<Promise<void>>();
+	// Unclassified streams and FETCH handlers can still deliver a missing join head.
+	#possibleHeads = new Count();
+
+	// Bidi request handlers the peer opened that may still be running while the session closes.
+	#bidis = new Set<Promise<void>>();
 
 	// Our Hop ID, advertised in our SETUP and used to detect loops in peer announcements.
 	#selfHop: Hop;
@@ -284,7 +295,7 @@ export class Connection implements Session {
 				this.#disarmSetupTimeout = after(remaining, () => {
 					if (this.#peerSetupSettled || this.#phase.kind === "closed") return;
 					this.#setClosed(new ConnectTimeout(setupDeadline.limit));
-					this.#close({ closeCode: SessionCode.Timeout, reason: "SETUP timed out" });
+					this.#close({ code: SessionCode.Timeout, reason: "SETUP timed out" });
 				});
 			}
 		}
@@ -457,19 +468,20 @@ export class Connection implements Session {
 		this.#close();
 	}
 
-	// Close with the session code the peer should see, a clean close by default.
-	#close(info?: WebTransportCloseInfo) {
+	// A local failure aborts tracks immediately. An ordinary close drains buffered groups in #run.
+	#close(fatal?: { code: SessionCode; reason: string; cause?: Error }) {
 		if (this.#phase.kind === "closed") return;
 		this.#phase = { kind: "closed" };
 
 		this.#resolvePeerSetup(undefined);
 		this.#setupWriter.resolve(undefined);
+		if (fatal) this.#subscriber.close(new SessionError(fatal.code, fatal));
 		this.#publisher.close();
 		this.#auth.close();
 
 		// Before the session, whose own close would send a clean code first.
 		try {
-			this.#quic.close(info);
+			this.#quic.close(fatal && { closeCode: fatal.code, reason: closeReason(fatal.reason) });
 		} catch {
 			// ignore
 		}
@@ -481,27 +493,26 @@ export class Connection implements Session {
 	// repeating the violation on the next one.
 	#violated(err: ProtocolViolation) {
 		recordOrDebug(this.#quic, "session_failed", "protocol violation", err);
-		this.#close({ closeCode: err.code, reason: closeReason(err.message) });
+		this.#close({ code: err.code, reason: err.message, cause: err });
 	}
 
 	async #run(early: Reader[]): Promise<void> {
+		const unis = this.#runUnis(early);
+		const bidis = this.#runBidis();
+		let fatal: Error | undefined;
 		try {
 			// All run together. runPublishNamespaces is a no-op when the peer asked to be
 			// solicited; otherwise it pushes PUBLISH_NAMESPACE. A SUBSCRIBE_NAMESPACE stream
 			// is filled either way. A NAMESPACE is discovery,
 			// not a second route.
-			const tasks = [
-				this.#runBidis(),
-				this.#runUnis(early),
-				this.#runDatagrams(),
-				this.#publisher.runPublishNamespaces(),
-			];
+			const tasks = [bidis, unis, this.#runDatagrams(), this.#publisher.runPublishNamespaces()];
 			if (this.#pendingSetup) tasks.push(this.#sendSetup(this.#pendingSetup));
 			// Report a publication our grant never covers, once the peer has answered the
 			// credential we presented at setup.
 			if (this.#client) tasks.push(this.#publisher.runEnforce(this.#auth.setupAnswered(), this.#auth));
 			await Promise.all(tasks);
 		} catch (err) {
+			fatal = await sessionCause(this.#quic, err);
 			if (this.#phase.kind !== "closed") {
 				const attempt = diagnosticsOf(this.#quic);
 				if (attempt) attempt.record("session_failed", "fatal session error", err);
@@ -514,7 +525,16 @@ export class Connection implements Session {
 			// a tracked withdrawal, so a failure in it ends this driver while close() is
 			// still waiting on the sibling loops; closing here would drop their
 			// withdrawals. close() aborts once its barrier settles or the deadline hits.
+			const closeCause = fatal ?? (await closeError(this.#quic));
 			if (this.#phase.kind !== "closing") this.#close();
+			await unis.catch(() => {});
+			// A group can itself be waiting on a join, so drain only possible heads first.
+			while (!this.#possibleHeads.zero.peek()) await this.#possibleHeads.zero.changed();
+			await this.#subscriber.drain(closeCause, this.#unis);
+			// A peer request may itself be serving one of the received tracks.
+			this.#subscriber.close(closeCause);
+			await bidis.catch(() => {});
+			await Promise.all(this.#bidis);
 		}
 	}
 
@@ -574,11 +594,13 @@ export class Connection implements Session {
 			const stream = await this.#session.acceptBi();
 			if (!stream) break;
 
-			void this.#runBidi(stream).catch((err: unknown) => {
-				stream.abort(new Error("bidi stream error"));
+			const task = this.#runBidi(stream).catch((err: unknown) => {
+				stream.abort(err instanceof Error ? err : error(err));
 				if (err instanceof ProtocolViolation) this.#violated(err);
 				else recordOrDebug(this.#quic, "stream_reset", "incoming stream", err);
 			});
+			this.#bidis.add(task);
+			void task.finally(() => this.#bidis.delete(task));
 		}
 	}
 
@@ -771,7 +793,8 @@ export class Connection implements Session {
 	}
 
 	#spawnUni(stream: Reader) {
-		this.#runUni(stream)
+		const classified = this.#possibleHeads.hold();
+		const task = this.#runUni(stream, classified)
 			.then(() => {
 				stream.stop(new StreamError(StreamCode.Cancel, { message: "cancel" }));
 			})
@@ -784,12 +807,18 @@ export class Connection implements Session {
 				if (err instanceof ProtocolViolation) this.#violated(err);
 				else recordOrDebug(this.#quic, "stream_reset", "incoming stream", err);
 			});
+		this.#unis.add(task);
+		void task.finally(() => {
+			classified();
+			this.#unis.delete(task);
+		});
 	}
 
-	async #runUni(stream: Reader) {
+	async #runUni(stream: Reader, classified: () => void) {
 		const version = this.#session.version;
 		// Full width, so an unknown type past 2^53 is still classified rather than thrown.
 		const type = await stream.u62();
+		if (type !== BigInt(FetchHeader.type)) classified();
 
 		// SUBGROUP_HEADER types match 0b0XX1XXXX; Group.decode validates the bits per draft.
 		if (type <= 0xffn && (type & 0x90n) === 0x10n) {
