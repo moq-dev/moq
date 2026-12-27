@@ -54,6 +54,36 @@ await quicheLoaded; //This is a promise, connect after it resolves
 - **[Waiting](https://github.com/moq-dev/moq/blob/main/js/net/examples/wait.ts)** - Wait for one known broadcast to come online, and follow it
 - **[Server side usage](https://github.com/sb2702/webcodecs-examples/tree/main/src/moq-server)** - Publish from browser to a server
 
+## Connection diagnostics
+
+Read a reconnecting connection's recent faults while investigating a drop or handover.
+For example, send the current state to a worker when the user reports a problem.
+
+```ts
+import type { Connection } from "@moq/net";
+
+export function report(connection: Connection, worker: Worker) {
+    worker.postMessage({
+        status: connection.status.peek(),
+        transport: connection.transport.peek(),
+        reconnects: connection.reconnects.peek(),
+        events: connection.diagnostics.snapshot(),
+    });
+}
+```
+
+Each snapshot copies up to 64 events, oldest first. `at` is in monotonic milliseconds
+on the sending clock. The first dial has `sequence` 1. Every retry or handover starts
+another dial and increments `reconnects`, even if it fails. A draining session keeps
+its original number. A WebSocket fallback within one dial adds no reconnect.
+
+Handles sharing a loop see its history and count. Switching URLs or versions follows
+the new loop. A disabled or closed handle reads an empty history and zero reconnects.
+Look for `session_closed` to find the last close. Compare `sessionCode` with
+`Moq.SessionCode` and `streamCode` with `Moq.StreamCode` for reporting.
+Treat reasons as untrusted peer text. A `credit_stall` marks a stream open that
+ran out of credit. For WebSocket send-credit counters, use `await connection.stats()`.
+
 ## Integer precision
 
 Group identities and relative group counts use `bigint`. Frame indices, timestamps,

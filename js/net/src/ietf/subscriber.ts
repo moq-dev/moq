@@ -6,6 +6,7 @@ import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import { Edges } from "../cache.ts";
+import { recordOrDebug } from "../connection/diagnostics.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
 import { BroadcastCache } from "../consume.ts";
@@ -1077,9 +1078,7 @@ export class Subscriber {
 			const e = err === abandoned ? abandoned : await sessionCause(this.#quic, err);
 			if (known) hooks.refuseLive(known.producer, known.edge, e);
 			else hooks.failRequest(request, e);
-			console.warn(
-				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
-			);
+			if (err !== abandoned) recordOrDebug(this.#quic, "stream_reset", `subscription ${requestId}`, e);
 			// Runs now for whatever is already open, and again if `setup` settles late.
 			// Retirement is repeated because a late SUBSCRIBE_OK can register an alias after
 			// the first pass. The request ends once, so repeated cleanup does nothing.
@@ -1208,9 +1207,7 @@ export class Subscriber {
 			const e = await sessionCause(this.#quic, err);
 			if (known) hooks.refuseLive(producer, known.edge, e);
 			else hooks.abortTrack(producer, e);
-			console.warn(
-				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
-			);
+			recordOrDebug(this.#quic, "stream_reset", `subscription ${requestId}`, e);
 		} finally {
 			joining.abort();
 			if (subscription.datagrams) {

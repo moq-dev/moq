@@ -6,6 +6,7 @@ import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import { Edges } from "../cache.ts";
+import { recordOrDebug } from "../connection/diagnostics.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
@@ -1628,7 +1629,7 @@ export class Subscriber {
 			valid?.removeEventListener("abort", retire);
 			hooks.failRequest(request, e);
 			this.#subscribes.delete(id);
-			console.warn(`subscribe error: id=${id} broadcast=${broadcast} track=${request.name} error=${reason(e)}`);
+			recordOrDebug(this.#quic, "stream_reset", `subscription ${id}`, e);
 			// Close the streams open now, since a write blocked on flow control may never let
 			// setup settle, and any that open later once it does. Cover both branches: setup
 			// may resolve late, or it may reject (e.g. encode/decode failure) after a stream
@@ -1808,7 +1809,7 @@ export class Subscriber {
 			const e = await sessionCause(this.#quic, err);
 			this.#endVerdicts(entry);
 			hooks.abortTrack(producer, e);
-			console.warn(`subscribe error: id=${id} broadcast=${broadcast} track=${producer.name} error=${reason(e)}`);
+			recordOrDebug(this.#quic, "stream_reset", `subscription ${id}`, e);
 			stream.abort(e);
 		} finally {
 			answering?.removeEventListener("abort", replaced);

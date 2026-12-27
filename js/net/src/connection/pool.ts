@@ -30,6 +30,7 @@ import {
 	type WebSocketProps as WebSocketPropsType,
 	type WebTransportProps as WebTransportPropsType,
 } from "./connect.ts";
+import type { Event as DiagnosticEventType, Handle as DiagnosticsType } from "./diagnostics.ts";
 import { Dials as DialsClass, type Dial as DialType } from "./dials.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import type { Goaway as GoawayType, Handover as HandoverType, Redirect as RedirectType } from "./goaway.ts";
@@ -194,6 +195,12 @@ export class Connection {
 	 */
 	readonly failure: Getter<Error | undefined>;
 
+	/** Redials started after the first attempt on this loop, including retries and handovers. Zero without a loop. */
+	readonly reconnects: Getter<number>;
+
+	/** Recent faults and handovers on the current loop, shared by its handles. Empty without a loop. */
+	readonly diagnostics: DiagnosticsType;
+
 	/**
 	 * The wire transport the current session runs over, or undefined while disconnected.
 	 *
@@ -306,6 +313,9 @@ export class Connection {
 		this.status = this.#status;
 		this.error = this.#error;
 		this.failure = this.#failure;
+		const count = new Follow(new Derived([this.#loop], (loop) => loop?.reconnects));
+		this.reconnects = new Derived([count], (n) => n ?? 0);
+		this.diagnostics = { snapshot: () => this.#loop.peek()?.diagnostics.snapshot() ?? [] };
 		this.probe = new Follow(new Derived([this.#loop], (loop) => loop?.probe));
 		this.sample = new Follow(new Derived([this.#loop], (loop) => loop?.sample));
 		this.origin = this.#origin;
@@ -589,6 +599,10 @@ export namespace Connection {
 	export type Probe = ProbeType;
 	/** A point-in-time snapshot of the transport's counters. @reexport */
 	export type Stats = StatsType;
+	/** A structured connection diagnostic event. @reexport */
+	export type DiagnosticEvent = DiagnosticEventType;
+	/** Read-only history of recent faults and handovers. @reexport */
+	export type Diagnostics = DiagnosticsType;
 	/** Transport counters with their sampling instant. @reexport */
 	export type Sample = SampleType;
 	/** The wire transport a session runs over. @reexport */
