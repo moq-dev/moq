@@ -238,11 +238,19 @@ pub(super) async fn run(
 		start: Instant::now(),
 		#[cfg(test)]
 		audio_trace: None,
+		#[cfg(test)]
+		hold: None,
 	};
 	let config = start.config(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(outputs.format));
 	let select = config.select.clone();
 	let player = start.player(config)?;
-	record(player, select, outputs, monitor, feedback, network).await
+	// Caught only once playback polls this: until then nothing would act on a signal, so it
+	// keeps its default action.
+	let stop = async {
+		moq_relay::shutdown::Signals::new()?.recv().await;
+		Ok(())
+	};
+	record(player, select, outputs, monitor, feedback, network, stop).await
 }
 
 /// The files to write, each `None` unless asked for.
@@ -257,10 +265,16 @@ struct Outputs {
 	/// Optional test diagnostics for every block handed to the WAV writer.
 	#[cfg(test)]
 	audio_trace: Option<AudioTrace>,
+	/// Holds the writer thread back until its sender drops, as a slow disk would.
+	#[cfg(test)]
+	hold: Option<std::sync::mpsc::Receiver<()>>,
 }
 
-/// Write what `player` plays of what `select` keeps to `outputs` until it ends, failing once
-/// they are finished if it was cut short.
+/// Write what `player` plays of what `select` keeps to `outputs` until it ends or `stop`
+/// resolves, failing once they are finished if it was cut short or `stop` failed.
+///
+/// `stop` is the caller's because a signal reaches every listener in the process, and tests
+/// share one.
 async fn record(
 	player: moq_watch::Player,
 	select: moq_mux::select::Broadcast,
@@ -268,6 +282,7 @@ async fn record(
 	monitor: Option<moq_tokio::connection::Monitor>,
 	feedback: &mut Feedback,
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
+	stop: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let Outputs {
 		video,
@@ -277,6 +292,8 @@ async fn record(
 		start,
 		#[cfg(test)]
 		audio_trace,
+		#[cfg(test)]
+		hold,
 	} = outputs;
 	let mut frames = video.is_some().then(|| player.frames());
 	let (mut pcm, audio) = match (&audio, player.pcm()) {
@@ -304,7 +321,13 @@ async fn record(
 		metrics: metrics.as_deref().map(create).transpose()?,
 	};
 	let (writes, queued) = tokio::sync::mpsc::channel(QUEUE);
-	let writing = tokio::task::spawn_blocking(move || writers.run(queued));
+	let writing = tokio::task::spawn_blocking(move || {
+		#[cfg(test)]
+		if let Some(hold) = hold {
+			let _ = hold.recv();
+		}
+		writers.run(queued)
+	});
 
 	let mut manifest = Manifest {
 		moq: env!("CARGO_PKG_VERSION"),
@@ -325,7 +348,7 @@ async fn record(
 		header: None,
 		start,
 	};
-	let result = presenting.run(&mut manifest, feedback, &mut network).await;
+	let result = presenting.run(&mut manifest, feedback, &mut network, stop).await;
 
 	if let Some(monitor) = &monitor
 		&& let moq_tokio::connection::Phase::Connected { transport, version, .. } = monitor.state().phase
@@ -448,15 +471,16 @@ fn canvas(first: moq_video::Size, video: &hang::catalog::Video, playing: Option<
 }
 
 impl Presenting {
-	/// Play until the broadcast finishes, playback fails, or a signal stops it. A broadcast that
+	/// Play until the broadcast finishes, playback fails, or `stop` resolves. A broadcast that
 	/// finished after a track was cut short is a failure too.
 	async fn run(
 		&mut self,
 		manifest: &mut Manifest,
 		feedback: &mut Feedback,
 		network: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+		stop: impl Future<Output = anyhow::Result<()>>,
 	) -> anyhow::Result<()> {
-		let mut signals = moq_relay::shutdown::Signals::new()?;
+		let mut stop = std::pin::pin!(stop);
 		// The identity playing, and whether its catalog finished. Only that ends playback: a
 		// publisher that drops without finishing may come back, as the player waits for it to.
 		let mut identity: Option<moq_watch::Online> = None;
@@ -536,7 +560,7 @@ impl Presenting {
 					}
 					.and_then(|()| ended(player));
 				},
-				() = signals.recv() => break Ok(()),
+				result = &mut stop => break result,
 			}
 		};
 		if let Some(task) = finishing {

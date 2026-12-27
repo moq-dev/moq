@@ -275,27 +275,106 @@ struct Recorded {
 	size: moq_video::Size,
 	frames: Vec<serde_json::Value>,
 	manifest: serde_json::Value,
+	/// When playback ended, in microseconds since it started, before the writer caught up.
+	ended: u64,
+	writing: Writing,
+}
+
+/// How the host schedules the thread writing the files.
+#[derive(Clone, Copy, Debug)]
+enum Writing {
+	/// As it comes, normally keeping up with playback.
+	Free,
+	/// Not at all until the publisher is done, so every picture waits in the queue.
+	Held,
 }
 
 /// Record what `publish` sends to files in virtual time, checking that every picture and the
 /// manifest reach the disk however playback ends.
 async fn recorded(publish: impl AsyncFnOnce(moq_net::origin::Producer)) -> anyhow::Result<()> {
-	record_within(None, publish).await.0
+	record_within(None, Writing::Free, publish).await.0
 }
 
 /// [`recorded`], within `viewers`' slice of a receive estimate, returning what was written too.
 async fn record_within(
 	viewers: Option<Viewers>,
+	writing: Writing,
+	publish: impl AsyncFnOnce(moq_net::origin::Producer),
+) -> (anyhow::Result<()>, Recorded) {
+	let (result, recorded) = record_until(std::future::pending(), viewers, writing, publish).await;
+	recorded.check_complete();
+	(result, recorded)
+}
+
+impl Recorded {
+	fn pts(&self) -> Vec<u64> {
+		let pts = |frame: &serde_json::Value| frame["pts"].as_u64().unwrap();
+		self.frames.iter().map(pts).collect()
+	}
+
+	/// Assert that every picture sent was written once, in order, saying how one was lost.
+	fn check_complete(&self) {
+		let pts = self.pts();
+		if pts == sent() {
+			return;
+		}
+		let Self {
+			frames,
+			manifest,
+			ended,
+			writing,
+			..
+		} = self;
+		let context = format!("writer {writing:?}, ended at {ended} us: {manifest}\n{frames:#?}");
+		let missing = sent()[pts.len().min(sent().len() - 1)];
+		let Some(last) = frames.last().filter(|_| sent().starts_with(&pts)) else {
+			panic!("lost or repeated a picture that later ones followed, wrote {pts:?}, {context}");
+		};
+		let due = last["at"].as_u64().unwrap() + missing - last["pts"].as_u64().unwrap();
+		if *ended < due {
+			panic!("playback ended before picture {missing} was due at {due} us, {context}");
+		}
+		panic!("playback went on without picture {missing}, due at {due} us, {context}");
+	}
+}
+
+/// The timestamp of every picture a test sends, in microseconds.
+fn sent() -> Vec<u64> {
+	(0..PICTURES)
+		.map(|index| index * FRAME_DURATION.as_micros() as u64)
+		.collect()
+}
+
+/// Notes when it drops, in microseconds since `start`.
+struct Dropped<'a> {
+	start: kio::clock::Instant,
+	at: &'a std::cell::Cell<u64>,
+}
+
+impl Drop for Dropped<'_> {
+	fn drop(&mut self) {
+		self.at.set(micros(self.start.elapsed()));
+	}
+}
+
+/// Record what `publish` sends until `stop`, checking only that the files agree on what they hold.
+async fn record_until(
+	stop: impl Future<Output = anyhow::Result<()>>,
+	viewers: Option<Viewers>,
+	writing: Writing,
 	publish: impl AsyncFnOnce(moq_net::origin::Producer),
 ) -> (anyhow::Result<()>, Recorded) {
 	let directory = tempfile::tempdir().unwrap();
+	let start = kio::clock::Instant::now();
+	let (release, hold) = std::sync::mpsc::channel();
 	let outputs = Outputs {
 		video: Some(directory.path().join("out.y4m")),
 		audio: None,
 		metrics: Some(directory.path().join("out.ndjson")),
 		format: Default::default(),
-		start: kio::clock::Instant::now(),
+		start,
 		audio_trace: None,
+		hold: matches!(writing, Writing::Held).then_some(hold),
 	};
 	let (video, metrics) = (outputs.video.clone().unwrap(), outputs.metrics.clone().unwrap());
 
@@ -309,21 +388,31 @@ async fn record_within(
 	tokio::spawn(driver.run());
 
 	let mut feedback = Feedback::new(None, Default::default());
+	// Playback drops what stops it as it ends.
+	let ended = std::cell::Cell::new(0);
+	let dropped = Dropped { start, at: &ended };
+	let stop = async move {
+		let _dropped = dropped;
+		stop.await
+	};
 	let play = async {
-		let play = record(
-			player,
-			select,
-			outputs,
-			None,
-			&mut feedback,
-			tokio::task::JoinSet::new(),
-		);
-		tokio::join!(play, publish(origin)).0
+		let network = tokio::task::JoinSet::new();
+		let play = record(player, select, outputs, None, &mut feedback, network, stop);
+		let publish = async {
+			publish(origin).await;
+			if matches!(writing, Writing::Held) {
+				assert!(!video.exists(), "the held writer wrote");
+			}
+			drop(release);
+		};
+		tokio::join!(play, publish).0
 	};
 	let result = tokio::select! {
 		biased;
 		result = play => result,
 		// The file writer's thread holds the paused clock still, so it is advanced by hand.
+		// Nothing else runs on a thread of its own, and the writer hands nothing back until it
+		// is done, so the host's scheduling changes nothing that plays.
 		() = async {
 			loop {
 				tokio::time::advance(Duration::from_millis(1)).await;
@@ -340,12 +429,6 @@ async fn record_within(
 		let (wall, at) = (frame["wall"].as_u64().unwrap(), frame["at"].as_u64().unwrap());
 		assert!(wall.abs_diff(start + at) <= 1, "{frame} on a playback from {start}");
 	}
-	let last = (PICTURES - 1) * FRAME_DURATION.as_micros() as u64;
-	assert_eq!(
-		frames.last().expect("no pictures")["pts"],
-		last,
-		"the tail was cut: {frames:?}"
-	);
 	let mut reader = y4m::Reader::new(std::io::BufReader::new(File::open(video).unwrap())).unwrap();
 	let mut pictures = 0;
 	while reader.next().unwrap().is_some() {
@@ -353,7 +436,14 @@ async fn record_within(
 	}
 	assert_eq!(pictures, frames.len());
 	let size = reader.header().size;
-	(result, Recorded { size, frames, manifest })
+	let recorded = Recorded {
+		size,
+		frames,
+		manifest,
+		ended: ended.get(),
+		writing,
+	};
+	(result, recorded)
 }
 
 /// Assert that playback failed for the track that was cut short.
@@ -423,6 +513,49 @@ async fn an_origin_closing_after_a_failure_is_an_error() {
 	);
 }
 
+/// Stopping a recording early finishes its files with every picture it had, including those
+/// decoded but not yet due.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_recording_keeps_every_picture_it_had() {
+	const HAD: usize = 6;
+	for writing in [Writing::Free, Writing::Held] {
+		let stop = async {
+			// Between two pictures.
+			kio::clock::sleep(FRAME_DURATION * HAD as u32 - FRAME_DURATION / 2).await;
+			Ok(())
+		};
+		let (result, recorded) = record_until(stop, None, writing, async |origin| {
+			Published::send(origin).await;
+		})
+		.await;
+		result.unwrap();
+		assert_eq!(recorded.pts(), sent()[..HAD], "{writing:?}: {}", recorded.manifest);
+	}
+}
+
+/// A signal another test raises reaches every listener in the process, and must not stop a
+/// recording that was not told to listen: #14404 lost its tail to one.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_signal_for_another_test_leaves_a_recording_whole() {
+	let _signals = crate::tests::SIGNALS.lock().await;
+	// Its handler keeps the signal from killing the process.
+	let mut listener = crate::Signals::new().unwrap();
+	let publish = async |origin| {
+		// Midway, with pictures still to come.
+		let raise = async {
+			kio::clock::sleep(FRAME_DURATION * 5).await;
+			crate::tests::raise(libc::SIGTERM);
+			listener.recv().await;
+		};
+		let (mut published, ()) = tokio::join!(Published::send(origin), raise);
+		let _finished = published.video.finish().unwrap();
+		published.catalog.finish().unwrap();
+		kio::clock::sleep(DELAY * 2).await;
+	};
+	record_within(None, Writing::Free, publish).await.0.unwrap();
+}
+
 /// One picture of its own group, so playback can switch at any.
 fn keyframe(index: u64) -> moq_mux::container::Frame {
 	let timestamp = moq_net::Timestamp::from_micros(index * FRAME_DURATION.as_micros() as u64).unwrap();
@@ -442,18 +575,20 @@ enum Held {
 /// ladder's top, with each picture's own size beside it.
 #[tokio::test(start_paused = true)]
 async fn a_file_holds_every_rendition_played() {
-	climb(Held::Viewer).await;
+	climb(Held::Viewer, Writing::Free).await;
+	climb(Held::Viewer, Writing::Held).await;
 }
 
 /// A rendition disabled when the file starts still sizes it, as it plays once enabled again,
 /// and not before.
 #[tokio::test(start_paused = true)]
 async fn a_disabled_rendition_sizes_the_file() {
-	climb(Held::Publisher).await;
+	climb(Held::Publisher, Writing::Free).await;
+	climb(Held::Publisher, Writing::Held).await;
 }
 
 /// Record a ladder that plays low, then high, then low again, `held` low at first.
-async fn climb(held: Held) {
+async fn climb(held: Held, writing: Writing) {
 	const SCARCE: Rate = Rate::from_bps(300_000);
 	const PLENTY: Rate = Rate::from_bps(10_000_000);
 	const LOW: (u32, u32) = (320, 180);
@@ -464,7 +599,7 @@ async fn climb(held: Held) {
 		.unwrap();
 	let viewers = Viewers::new(estimate.weak());
 
-	let (result, recorded) = record_within(Some(viewers), async |origin| {
+	let (result, recorded) = record_within(Some(viewers), writing, async |origin| {
 		let route = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
 		let mut ladder: Vec<_> = [
@@ -521,15 +656,6 @@ async fn climb(held: Held) {
 	result.unwrap();
 
 	assert_eq!(recorded.size, moq_video::Size::from(HIGH));
-	let pts: Vec<_> = recorded
-		.frames
-		.iter()
-		.map(|frame| frame["pts"].as_u64().unwrap())
-		.collect();
-	let sent: Vec<_> = (0..PICTURES)
-		.map(|index| index * FRAME_DURATION.as_micros() as u64)
-		.collect();
-	assert_eq!(pts, sent, "a switch lost or repeated a picture");
 	let mut sizes = decoded(&recorded.frames);
 	sizes.dedup();
 	assert_eq!(sizes, [LOW, HIGH, LOW], "{:?}", recorded.frames);
@@ -559,6 +685,7 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 		format,
 		start: kio::clock::Instant::now(),
 		audio_trace: None,
+		hold: None,
 	};
 	kio::clock::sleep(MOMENT).await;
 
@@ -604,6 +731,7 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 		None,
 		&mut feedback,
 		tokio::task::JoinSet::new(),
+		std::future::pending(),
 	);
 	tokio::select! {
 		biased;
@@ -660,6 +788,7 @@ async fn stalled(clock: &kio::clock::Installed, buffered: bool) {
 		format,
 		start: Instant::now(),
 		audio_trace: Some(trace.clone()),
+		hold: None,
 	};
 
 	let origin = moq_tokio::origin::spawn();
@@ -703,6 +832,7 @@ async fn stalled(clock: &kio::clock::Installed, buffered: bool) {
 		None,
 		&mut feedback,
 		tokio::task::JoinSet::new(),
+		std::future::pending(),
 	);
 	tokio::pin!(play);
 

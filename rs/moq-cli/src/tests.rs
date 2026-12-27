@@ -6,11 +6,11 @@ type Pipeline = Pin<Box<dyn Future<Output = anyhow::Result<()>>>>;
 
 /// Held by every test that builds [`Signals`]: a raised signal reaches each
 /// listener in the process, and `cargo test` runs tests as threads of one.
-static SIGNALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SIGNALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Send this process `signal`.
 #[cfg(unix)]
-fn raise(signal: libc::c_int) {
+pub(crate) fn raise(signal: libc::c_int) {
 	// SAFETY: raise has no memory-safety preconditions.
 	assert_eq!(unsafe { libc::raise(signal) }, 0);
 }
