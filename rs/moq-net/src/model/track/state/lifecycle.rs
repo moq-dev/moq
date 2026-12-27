@@ -376,10 +376,7 @@ impl TrackState {
 		}
 		let end = self.final_key()?;
 		let last = end.checked_sub(1)?;
-		let past = self.cache.largest().map_or(0, |largest| {
-			let key = largest.group;
-			(self.data.lookup.get(&key)).map_or(key.saturating_add(1), |slot| Self::past_span(key, slot))
-		});
+		let past = (self.cache.largest()).map_or(0, |largest| self.past_group(largest.group));
 		let known = self.data.upstream.tail_answered.contains(&last)
 			|| self.gone_cover(past..end.max(past))
 			|| self.containing_received(last) != Containing::Unknown;

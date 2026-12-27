@@ -1023,6 +1023,8 @@ export interface ResumeSource {
 	placesAsUpstream(): boolean;
 	/** Whether the serving copy knows where the live feed is; see `hooks.knowsEdge`. */
 	knowsEdge(): boolean;
+	/** Whether the serving copy's largest is the track's own; see `hooks.vouchesEdge`. */
+	vouchesEdge(): boolean;
 	/** The logical track's declared exclusive end, as the first copy to know it declared it. */
 	end(): Position | undefined;
 	/** The longest run of keys just below `key` any copy knows were never produced. */
@@ -1704,10 +1706,17 @@ interface Hooks {
 	placesAsUpstream: (subscriber: Subscriber) => boolean;
 	/**
 	 * Whether this hop knows where the live feed is: on a track's own publisher once it accepted the
-	 * track, and on a received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay
-	 * answers a range following the live edge only then. Mirrors the Rust `poll_live`.
+	 * track, and on a received copy once its upstream said so or the track ended; assigned by `track.ts`.
+	 * Mirrors the Rust `track::Subscriber::knows_edge`.
 	 */
 	knowsEdge: (subscriber: Subscriber) => boolean;
+	/**
+	 * Whether the largest position known here is the track's own, so this hop may tell a peer so:
+	 * stricter than {@link knowsEdge}, as an end bounds the groups without naming the last one. A
+	 * relay answers a range following the live edge only then, or once the track finished. Mirrors
+	 * the Rust `track::Subscriber::vouches_edge`; assigned by `track.ts`.
+	 */
+	vouchesEdge: (subscriber: Subscriber) => boolean;
 	/** The newest frame still buffered for a subscriber; assigned by `track.ts`. */
 	bufferedLargest: (subscriber: Subscriber) => Position | undefined;
 	/**

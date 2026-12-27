@@ -2302,10 +2302,11 @@ export class Publisher {
 			return gaps.map((told) => ({ ...run, ...told }));
 		};
 		// What this hop knows of the largest position, `position` the newest it saw: nothing on a
-		// relay's copy its upstream has yet to answer, whatever its cache holds. Mirrors the Rust
+		// relay's copy its upstream has yet to answer, whatever its cache holds or wherever it ends: a
+		// peer holding more than this names takes the track for another one. Mirrors the Rust
 		// `TrackRun::largest`.
 		const edge = (position: track.Position | undefined): Edge => {
-			if (!hooks.knowsEdge(track)) return "unknown";
+			if (!hooks.vouchesEdge(track)) return "unknown";
 			return position ? { position, ended: hooks.largestFinished(track, position) } : "empty";
 		};
 		const newest = () => newer(hooks.bufferedLargest(track), hooks.peekLargest(track).largest);
@@ -2654,14 +2655,14 @@ export class Publisher {
 			return hooks.sourceStart(track) === "pending";
 		};
 
-		// `edge(newest())`, or once `finished` with the edge unknown, what this hop holds: nothing more
-		// arrives to tell it, so a range following the edge is answered with what it has. Mirrors the
-		// Rust `TrackRun::settled_largest`.
-		const settledLargest = (finished: boolean): Edge => {
-			const position = newest();
-			const largest = edge(position);
-			if (largest !== "unknown" || !finished || position === undefined) return largest;
-			return { position, ended: hooks.largestFinished(track, position) };
+		// What a range following the edge is answered with once the track finished and `known`,
+		// `edge(position)`, is still unknown: what this hop holds, since nothing more arrives to tell it
+		// and only such a range must be told an edge. Any other is answered `known`. Mirrors the Rust
+		// `TrackRun::settled_largest`.
+		const settledLargest = (known: Edge, position: track.Position | undefined): Edge => {
+			if (known !== "unknown") return known;
+			if (position) return { position, ended: hooks.largestFinished(track, position) };
+			return hooks.knowsEdge(track) ? "empty" : "unknown";
 		};
 
 		// Answer each range still waiting for its SUBSCRIBE_START once it resolves, or with no start
@@ -2672,7 +2673,9 @@ export class Publisher {
 		const reportStarted = async (finished: boolean): Promise<boolean> => {
 			const from = answerFrom(answer);
 			if (from === undefined || unstarted.size === 0) return true;
-			const largest = settledLargest(finished);
+			const position = newest();
+			const known = edge(position);
+			const settled = finished ? settledLargest(known, position) : known;
 			// An update not taken yet retired one, and taking that update forgets it. In Range ID
 			// order, as the Rust `TrackRun::report_started` reports them.
 			const held = [...unstarted.keys()]
@@ -2690,7 +2693,9 @@ export class Publisher {
 				const ask = unstarted.get(id);
 				// Never answered without the largest, even once nothing else can resolve it: this hop's
 				// feed answering or ending tells it.
-				if (!ask || (ask.live && largest === "unknown")) continue;
+				if (!ask) continue;
+				const largest = ask.live ? settled : known;
+				if (ask.live && largest === "unknown") continue;
 				const range = resolution[index];
 				if (!range && !finished) continue;
 				let start: bigint | undefined;
@@ -2721,8 +2726,7 @@ export class Publisher {
 		// does. Mirrors the Rust `TrackRun::resolve_empty`.
 		const resolveEmpty = async (): Promise<boolean | undefined> => {
 			if (!hasRanges(this.version) || ![...unstarted.values()].some((ask) => ask.oldest)) return undefined;
-			if (newest() !== undefined || !hooks.knowsEdge(track) || hooks.subscriberEnd(track) !== undefined)
-				return undefined;
+			if (edge(newest()) !== "empty" || hooks.subscriberEnd(track) !== undefined) return undefined;
 			if (!(await resolveStart(0n, undefined))) return false;
 			for (const [id, ask] of [...unstarted]) {
 				if (!ask.oldest || !controls.holds(id)) continue;
