@@ -904,6 +904,11 @@
             test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/encode/backend/vulkan/nv12.spv"
             touch "$out"
           '';
+          # Evaluate every feature override without realizing a Rust derivation.
+          moq-feature-overrides = import ./nix/moq-feature-overrides.nix {
+            inherit pkgs;
+            moq = overlayPkgs.moq-cli;
+          };
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # Pure NixOS module evaluation; the VM tests are legacyPackages.runner-vm.

@@ -307,7 +307,7 @@ let
     rustc = rustToolchain;
   };
 
-  mkCargo =
+  mkCargo = lib.makeOverridable (
     {
       root,
       binary ? null,
@@ -315,129 +315,136 @@ let
       library ? false,
       plugin ? false,
     }:
-    rustPlatform.buildRustPackage {
-      pname = root;
-      version = packageVersion root;
-      src = sourceFor root;
-      cargoDeps = rustPlatform.importCargoLock {
-        lockFileContents = lockFor root;
-      };
-      auditable = false;
-      cargoBuildType = "release";
-      doCheck = false;
-      buildFeatures = features;
-      dontCargoBuild = true;
-      dontCargoInstall = true;
-      nativeBuildInputs = [
-        pkgs.pkg-config
-        pkgs.jq
-      ];
-      # Cargo's setup hook otherwise exports a deliberately missing
-      # JEMALLOC_OVERRIDE sentinel. The release profiles build jemalloc from
-      # the locked crate source, so leave Cargo's vendored native libraries
-      # enabled instead of sending that sentinel to tikv-jemalloc-sys.
-      dontCargoUseSystemLibs = true;
-      buildInputs = lib.optionals plugin [
-        pkgs.gst_all_1.gstreamer
-        pkgs.gst_all_1.gst-plugins-base
-      ];
-      hardeningDisable = lib.optional (lib.elem "jemalloc" features) "fortify";
+    rustPlatform.buildRustPackage (
+      finalAttrs:
+      let
+        effectiveFeatures = lib.unique (finalAttrs.buildFeatures or [ ]);
+      in
+      {
+        pname = root;
+        version = packageVersion root;
+        src = sourceFor root;
+        cargoDeps = rustPlatform.importCargoLock {
+          lockFileContents = lockFor root;
+        };
+        auditable = false;
+        cargoBuildType = "release";
+        doCheck = false;
+        buildFeatures = features;
+        dontCargoBuild = true;
+        dontCargoInstall = true;
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          pkgs.jq
+        ];
+        # Cargo's setup hook otherwise exports a deliberately missing
+        # JEMALLOC_OVERRIDE sentinel. The release profiles build jemalloc from
+        # the locked crate source, so leave Cargo's vendored native libraries
+        # enabled instead of sending that sentinel to tikv-jemalloc-sys.
+        dontCargoUseSystemLibs = true;
+        buildInputs = lib.optionals plugin [
+          pkgs.gst_all_1.gstreamer
+          pkgs.gst_all_1.gst-plugins-base
+        ];
+        hardeningDisable = lib.optional (lib.elem "jemalloc" effectiveFeatures) "fortify";
 
-      # Keep every build path below /build. Nix's link wrapper rejects an
-      # impure target directory and mbx canonicalizes paths outside its roots.
-      buildPhase = ''
-        runHook preBuild
-        export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
-        cargoVendor="$CARGO_HOME/registry/src/index.crates.io-1949cf8c6b5b557f"
-        mkdir -p "$cargoVendor"
-        cp -aL "$cargoDeps"/. "$cargoVendor"/
-        chmod -R u+w "$cargoVendor"
-        rm -rf "$cargoVendor/.cargo"
-        rm -f "$cargoVendor/Cargo.lock"
-        for cargoConfig in .cargo/config.toml ../.cargo/config.toml; do
-          if [[ -f "$cargoConfig" ]]; then
-            sed -i "s|directory = \"cargo-vendor-dir\"|directory = \"$cargoVendor\"|" "$cargoConfig"
+        # Keep every build path below /build. Nix's link wrapper rejects an
+        # impure target directory and mbx canonicalizes paths outside its roots.
+        buildPhase = ''
+          runHook preBuild
+          export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
+          cargoVendor="$CARGO_HOME/registry/src/index.crates.io-1949cf8c6b5b557f"
+          mkdir -p "$cargoVendor"
+          cp -aL "$cargoDeps"/. "$cargoVendor"/
+          chmod -R u+w "$cargoVendor"
+          rm -rf "$cargoVendor/.cargo"
+          rm -f "$cargoVendor/Cargo.lock"
+          for cargoConfig in .cargo/config.toml ../.cargo/config.toml; do
+            if [[ -f "$cargoConfig" ]]; then
+              sed -i "s|directory = \"cargo-vendor-dir\"|directory = \"$cargoVendor\"|" "$cargoConfig"
+            fi
+          done
+          if ! grep -Fq "directory = \"$cargoVendor\"" .cargo/config.toml \
+            && ! grep -Fq "directory = \"$cargoVendor\"" ../.cargo/config.toml; then
+            echo "cargo vendor source was not configured" >&2
+            exit 1
           fi
-        done
-        if ! grep -Fq "directory = \"$cargoVendor\"" .cargo/config.toml \
-          && ! grep -Fq "directory = \"$cargoVendor\"" ../.cargo/config.toml; then
-          echo "cargo vendor source was not configured" >&2
-          exit 1
-        fi
-        export CARGO_TARGET_DIR="$NIX_BUILD_TOP/target"
-        export MBX_TARGET_ROOT="$NIX_BUILD_TOP/target"
-        export MBX_OUT_DIR_ROOT="$NIX_BUILD_TOP/out"
-        export MBX_INCREMENTAL_ROOT="$NIX_BUILD_TOP/incremental"
-        export MBX_SHIMS_DIR="$NIX_BUILD_TOP/shims"
-        mkdir -p "$MBX_OUT_DIR_ROOT" "$MBX_INCREMENTAL_ROOT" "$MBX_SHIMS_DIR"
+          export CARGO_TARGET_DIR="$NIX_BUILD_TOP/target"
+          export MBX_TARGET_ROOT="$NIX_BUILD_TOP/target"
+          export MBX_OUT_DIR_ROOT="$NIX_BUILD_TOP/out"
+          export MBX_INCREMENTAL_ROOT="$NIX_BUILD_TOP/incremental"
+          export MBX_SHIMS_DIR="$NIX_BUILD_TOP/shims"
+          mkdir -p "$MBX_OUT_DIR_ROOT" "$MBX_INCREMENTAL_ROOT" "$MBX_SHIMS_DIR"
 
-        # The lock supplied to importCargoLock is the complete source set for
-        # this package's normal/build closure. Cargo may rewrite its dependency
-        # edges offline to drop feature-disabled entries that were selected by
-        # another workspace member.
-        # The source tree and lock are pruned per output, so Cargo must update
-        # the package-local lock graph offline after workspace targets vanish.
-        # No registry access is possible and the vendored source remains fixed.
-        args=(build --release --offline --package ${lib.escapeShellArg root})
-        ${lib.optionalString (
-          features != [ ]
-        ) "args+=(--features ${lib.escapeShellArg (lib.concatStringsSep "," features)})"}
-        ${lib.optionalString library "args+=(--message-format=json-render-diagnostics)"}
+          # The lock supplied to importCargoLock is the complete source set for
+          # this package's normal/build closure. Cargo may rewrite its dependency
+          # edges offline to drop feature-disabled entries that were selected by
+          # another workspace member.
+          # The source tree and lock are pruned per output, so Cargo must update
+          # the package-local lock graph offline after workspace targets vanish.
+          # No registry access is possible and the vendored source remains fixed.
+          args=(build --release --offline --package ${lib.escapeShellArg root})
+            ${lib.optionalString (
+              effectiveFeatures != [ ]
+            ) "args+=(--features ${lib.escapeShellArg (lib.concatStringsSep "," effectiveFeatures)})"}
+            ${lib.optionalString library "args+=(--message-format=json-render-diagnostics)"}
 
-        run_build() {
-          if [[ -x /nix-mbx/bin && -d /nix-mbx/cache ]]; then
-            (
-              export MBX_CACHE_DIR=/nix-mbx/cache
-              export MBX_SHARE_WORKSPACE_ROOT=true
-              export MBX_SHARE_OUT_DIR=true
-              export MBX_SHARED_INCREMENTAL=false
-              export MBX_GC_AUTO=false
-              export MBX_SCHED_DISABLE=1
-              export MBX_TARGET_LANES=false
-              umask 0000
-              /nix-mbx/bin "''${args[@]}"
-            )
-          else
-            cargo "''${args[@]}"
-          fi
-        }
-        ${lib.optionalString library ''
-          set -o pipefail
-          run_build | tee "$NIX_BUILD_TOP/cargo.json"
-        ''}
-        ${lib.optionalString (!library) ''
-          run_build
-        ''}
-        runHook postBuild
-      '';
+          run_build() {
+            if [[ -x /nix-mbx/bin && -d /nix-mbx/cache ]]; then
+              (
+                export MBX_CACHE_DIR=/nix-mbx/cache
+                export MBX_SHARE_WORKSPACE_ROOT=true
+                export MBX_SHARE_OUT_DIR=true
+                export MBX_SHARED_INCREMENTAL=false
+                export MBX_GC_AUTO=false
+                export MBX_SCHED_DISABLE=1
+                export MBX_TARGET_LANES=false
+                umask 0000
+                /nix-mbx/bin "''${args[@]}"
+              )
+            else
+              cargo "''${args[@]}"
+            fi
+          }
+          ${lib.optionalString library ''
+            set -o pipefail
+            run_build | tee "$NIX_BUILD_TOP/cargo.json"
+          ''}
+          ${lib.optionalString (!library) ''
+            run_build
+          ''}
+          runHook postBuild
+        '';
 
-      installPhase = ''
-        runHook preInstall
-        mkdir -p "$out/bin" "$out/lib" "$out/include"
-        ${lib.optionalString (binary != null) ''
-          install -Dm755 "$NIX_BUILD_TOP/target/release/${binary}" "$out/bin/${binary}"
-        ''}
-        ${lib.optionalString library ''
-          install -Dm644 "$NIX_BUILD_TOP/target/release/libmoq.a" "$out/lib/libmoq.a"
-          header=$(jq -er 'select(.reason == "build-script-executed" and (.package_id | contains("libmoq"))) | .out_dir' "$NIX_BUILD_TOP/cargo.json" 2>/dev/null | tail -n1 || true)
-          if [[ -n "$header" && -f "$header/include/moq.h" ]]; then
-            header="$header/include"
-          elif [[ -z "$header" || ! -f "$header/moq.h" ]]; then
-            header=$(find "$NIX_BUILD_TOP/target/release/build" \( -path '*/out/moq.h' -o -path '*/out/include/moq.h' \) -print -quit)
-            header=$(dirname "$header")
-          fi
-          test -n "$header" -a -f "$header/moq.h"
-          install -Dm644 "$header/moq.h" "$out/include/moq.h"
-        ''}
-        ${lib.optionalString plugin ''
-          plugin="$NIX_BUILD_TOP/target/release/libgstmoq${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
-          test -f "$plugin"
-          install -Dm755 "$plugin" "$out/lib/$(basename "$plugin")"
-        ''}
-        rmdir --ignore-fail-on-non-empty "$out/bin" "$out/lib" "$out/include"
-        runHook postInstall
-      '';
-    };
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin" "$out/lib" "$out/include"
+          ${lib.optionalString (binary != null) ''
+            install -Dm755 "$NIX_BUILD_TOP/target/release/${binary}" "$out/bin/${binary}"
+          ''}
+          ${lib.optionalString library ''
+            install -Dm644 "$NIX_BUILD_TOP/target/release/libmoq.a" "$out/lib/libmoq.a"
+            header=$(jq -er 'select(.reason == "build-script-executed" and (.package_id | contains("libmoq"))) | .out_dir' "$NIX_BUILD_TOP/cargo.json" 2>/dev/null | tail -n1 || true)
+            if [[ -n "$header" && -f "$header/include/moq.h" ]]; then
+              header="$header/include"
+            elif [[ -z "$header" || ! -f "$header/moq.h" ]]; then
+              header=$(find "$NIX_BUILD_TOP/target/release/build" \( -path '*/out/moq.h' -o -path '*/out/include/moq.h' \) -print -quit)
+              header=$(dirname "$header")
+            fi
+            test -n "$header" -a -f "$header/moq.h"
+            install -Dm644 "$header/moq.h" "$out/include/moq.h"
+          ''}
+          ${lib.optionalString plugin ''
+            plugin="$NIX_BUILD_TOP/target/release/libgstmoq${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
+            test -f "$plugin"
+            install -Dm755 "$plugin" "$out/lib/$(basename "$plugin")"
+          ''}
+          rmdir --ignore-fail-on-non-empty "$out/bin" "$out/lib" "$out/include"
+          runHook postInstall
+        '';
+      }
+    )
+  );
 
   outputs = {
     moq-relay = mkCargo {

@@ -1441,6 +1441,25 @@ test("a latest-only join mirrors only the latest group", () => {
 	producer.close();
 });
 
+test("a received open group inside deferred history has only one reader", async () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack();
+	putGroup(producer, 0n);
+	const middle = hooks.createEmpty(producer, 1n);
+	putGroup(producer, 2n);
+	const reader = producer.subscribe(readFrom(0n));
+	try {
+		expect(drainGroups(reader)).toEqual([0n, 1n, 2n]);
+		expect(middle.demand().wanted.peek()).toBe(true);
+		reader.close();
+		await clock.advanceTo(0);
+		expect(middle.demand().wanted.peek()).toBe(false);
+	} finally {
+		reader.close();
+		producer.close();
+	}
+});
+
 test("a latest-only reader that widens reads the history it joined with", () => {
 	const producer = history(4);
 	const reader = producer.subscribe(LATEST);
@@ -8088,6 +8107,22 @@ test("an end expires a held group behind a reported largest", async () => {
 	}
 });
 
+test("an open copy's end bounds its reach in the same turn", () => {
+	manualTime(0);
+	const producer = receivedTrack({ timescale: Timescale.MILLI, maxAge: Duration.millis(1500) });
+	const reader = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(1500) } }));
+	try {
+		const open = hooks.createEmpty(producer, 0n);
+		open.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+		open.finishAt(1000n);
+		putGroup(producer, 4000n, 4000);
+		expect(drainGroups(reader)).toEqual([4000n]);
+	} finally {
+		reader.close();
+		producer.close();
+	}
+});
+
 // A reported largest judges nothing where keys say nothing of time or once skipped, and never proves a
 // group fresh. A range that ends before it is judged by it all the same. Mirrors the Rust
 // `a_reported_largest_judges_only_by_time_within_the_window`.
@@ -8205,6 +8240,77 @@ test("a fill below a held group is waited on behind a reported edge", async () =
 	requests.close();
 	producer.close();
 });
+
+test.each(["buffered reset", "empty between", "two resets", "discarded header"])(
+	"a recovered start bounds a lower group (%s)",
+	async (kind) => {
+		const clock = manualTime(0);
+		const producer = receivedTrack({ timescale: Timescale.MILLI });
+		hooks.proveTrack(producer);
+		const requests = producer.requests();
+		const reader = producer.subscribe({ ranges: [{ start: 4000n }] });
+		try {
+			hooks.startTrack(producer, { start: 4000n, requested: 4000n, resolved: true });
+			putGroup(producer, 4000n, 4000);
+			expect(drainGroups(reader)).toEqual([4000n]);
+			reader.update(withMax({ order: "ascending", delay: { max: Duration.millis(1500) } }));
+			expect(drainGroups(reader)).toEqual([]);
+			const fill = defined(await requests.requestedFill());
+			const upper = defined(fill.accept(1000n));
+			if (kind === "empty between") defined(fill.accept(500n)).finish();
+			const middle = kind === "two resets" ? defined(fill.accept(500n)) : undefined;
+			if (kind === "discarded header") {
+				fill.dropGroups(1001n, 4000n);
+				const duplicate = defined(reader.tryRecvGroup());
+				expect(duplicate.start).toBe(1000n);
+				duplicate.close();
+				await clock.advanceTo(0);
+			}
+			const lower = defined(fill.accept(0n));
+			lower.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+			lower.finish();
+			fill.close();
+			if (kind === "discarded header") {
+				// Nothing but the first frame can wake this arrival-order read. The
+				// reader has already released the mirror that received the header.
+				putGroup(producer, 4001n, 4001);
+				let received: bigint | undefined;
+				const waiting = reader.recvGroup().then((group) => {
+					received = group?.start;
+					group?.close();
+				});
+				await clock.advanceTo(0);
+				expect(received).toBeUndefined();
+				upper.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+				await clock.advanceTo(0);
+				expect(received).toBe(4001n);
+				await waiting;
+				return;
+			}
+			if (middle) hooks.abortGroup(middle, new Error("reset"));
+			hooks.abortGroup(upper, new Error("reset"));
+			expect(drainGroups(reader)).toEqual([]);
+			if (middle) {
+				const first = defined(await requests.requestedFill());
+				expect([first.start, first.end]).toEqual([500n, 501n]);
+				first.dropGroups(500n, 501n);
+				first.close();
+				expect(drainGroups(reader)).toEqual([]);
+			}
+			const proof = defined(await requests.requestedFill());
+			expect([proof.start, proof.end]).toEqual([1000n, 1001n]);
+			const recovered = defined(proof.accept(1000n));
+			recovered.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+			recovered.finish();
+			proof.close();
+			expect(drainGroups(reader)).toEqual([1000n]);
+		} finally {
+			reader.close();
+			requests.close();
+			producer.close();
+		}
+	},
+);
 
 // A fetched copy's start never displaces the live departure above it, so the group fetched again is still
 // bounded by it. Mirrors the Rust `a_fetched_start_yields_to_a_live_departure_and_a_skip`.
