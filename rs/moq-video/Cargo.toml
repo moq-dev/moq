@@ -514,6 +514,11 @@ name = "convert"
 harness = false
 
 [[bench]]
+name = "h264"
+harness = false
+required-features = ["openh264", "kodecs-h264-encode"]
+
+[[bench]]
 name = "openh264"
 harness = false
 required-features = ["openh264"]

@@ -10,11 +10,11 @@ Non-goals: removing `openh264` software encoding, the `openh264` / `openh264-sys
 
 Decided 2026-12-26 (maintainer, `/quest-import` on [#14342](https://github.com/moq-dev/moq/issues/14342)):
 
-- ✅ Remove C++ `openh264` software decode (`openh264.rs` + `output_order.rs` / `relabel_sps`) and `Backend::Named("openh264")` decode in `0.23` once [Benchmark kodecs-h264 vs openh264 decode and multi-threaded encode in moq-video](/quest/0.22.x/video-kodecs-h264-benchmarks.md) confirms acceptable decode performance, making pure-Rust `kodecs-h264` the sole software H.264 decoder while keeping `openh264` encode (rejected: dropping `openh264` decode in `0.22.x` as a breaking change, or dropping `openh264` encode before `kodecs-h264-encode` matches it).
+- ✅ Remove C++ `openh264` software decode (`openh264.rs` + `output_order.rs` / `relabel_sps`) and `Backend::Named("openh264")` decode in `0.23` once the [H.264 benchmarks](https://github.com/moq-dev/moq/pull/14528) confirm acceptable decode performance, making pure-Rust `kodecs-h264` the sole software H.264 decoder while keeping `openh264` encode (rejected: dropping `openh264` decode in `0.22.x` as a breaking change, or dropping `openh264` encode before `kodecs-h264-encode` matches it).
 
 ### 1. Pre-check against benchmark results
 
-Before starting the removal, confirm from the baseline recorded on [#14342](https://github.com/moq-dev/moq/issues/14342) by `/quest/0.22.x/video-kodecs-h264-benchmarks.md` that the OpenH264 comparison ran with SIMD/assembly enabled (`nasm` on `x86_64`, NEON on `aarch64`) and that `kodecs-h264` meets real-time software decode budgets across both Constrained Baseline and High-profile CABAC + B-frame streams without an unacceptable regression vs `openh264`. If the measurements show a severe regression that makes removal unsafe, stop and flag it to the maintainer rather than removing `openh264` decode blindly.
+Before starting the removal, confirm from the [baseline for #14342](https://github.com/moq-dev/moq/pull/14528) that the OpenH264 comparison ran with SIMD/assembly enabled (`nasm` on `x86_64`, NEON on `aarch64`) and that `kodecs-h264` meets real-time software decode budgets across both Constrained Baseline and High-profile CABAC + B-frame streams without an unacceptable regression vs `openh264`. If the measurements show a severe regression that makes removal unsafe, stop and flag it to the maintainer rather than removing `openh264` decode blindly.
 
 ### 2. Remove openh264 decode backend (`rs/moq-video`)
 
@@ -64,10 +64,6 @@ Every downstream site that explicitly names `"openh264"` as a decoder or documen
 - Run `just check`, `just rs features`, `bash sh/rs/media-features.sh`, `bash sh/rs/c-tests.sh`, `just test interop --all`, and `just ci`; mark the PR title with `!`.
 
 Public API: breaking (`"openh264"` removed from `moq_video::decode::NAMES` and rejected by `decode::Backend::Named("openh264")` across Rust, `libmoq`, `moq-ffi`, and CLI `--decoder`; `decode::Backend::Software` and `Auto` software fallback always use `kodecs-h264` for H.264). Wire: none.
-
-## Required
-
-- [Benchmark kodecs-h264 vs openh264 decode and multi-threaded encode in moq-video](/quest/0.22.x/video-kodecs-h264-benchmarks.md) - confirms `kodecs-h264` decode throughput is acceptable before removing OpenH264 decode
 
 ## Closes
 
