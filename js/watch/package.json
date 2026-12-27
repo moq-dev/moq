@@ -20,6 +20,11 @@
 	},
 	"exports": {
 		".": "./src/index.ts",
+		"./audio": "./src/entry/audio.ts",
+		"./video": "./src/entry/video.ts",
+		"./text": "./src/entry/text.ts",
+		"./thumbnail": "./src/entry/thumbnail.ts",
+		"./player": "./src/entry/player.ts",
 		"./element": "./src/element.ts",
 		"./ui": "./src/ui/element.ts",
 		"./support": "./src/support/index.ts",

@@ -860,7 +860,10 @@ class Renderer {
 		const name = target.getFullName().slice(module.getFullName().length + 1);
 		const from = module === this.module(item) ? "" : ` from "${this.#modules.get(module)}"`;
 		// A namespace member can only be re-exported as an alias of its qualified name.
-		if (!from && name.includes(".")) return `export import ${item.name} = ${name};`;
+		if (name.includes(".")) {
+			const path = from ? `\0${HERITAGE}${this.#modules.get(module)}\0${name}\0` : name;
+			return `export import ${item.name} = ${path};`;
+		}
 		return `export { ${alias(name, item.name)} }${from};`;
 	}
 

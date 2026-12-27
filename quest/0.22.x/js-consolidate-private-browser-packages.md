@@ -31,7 +31,7 @@ Decided (JS structural simplification audit): ✅ keep `@moq/browser` private an
      - `./ui/dom`: `./src/ui/dom.ts`
      - `./ui/stats.css`: `./src/ui/stats.css`
      - `./video`: `./src/video/index.ts`
-     - `./video/webgpu`: `./src/video/webgpu.ts` (enabling direct dynamic import for [Lazy-load WebGPU/Player pipelines](/quest/0.22.x/watch-lazy-subpaths.md))
+     - `./video/webgpu`: `./src/video/webgpu.ts` (keep the renderer’s dynamic import intact)
    - Ensure `./ui*` and `./video*` subpaths have zero transitive imports into `libav.ts` or `@moq/hang`, so `demo/boy`, `test/video`, and audio-only consumers pull nothing extra.
 2. **Make WebGPU device caching realm-shared across bundles (keeping pipelines version-local)**:
    - In `js/browser/src/video/webgpu.ts`, store only the `shared` `WeakMap<GPU, Promise<GPUDevice | string>>` on `globalThis[Symbol.for("@moq/browser/webgpu.device.v1")]` (matching `js/browser/src/libav.ts:12`). Keep `pipelines = new WeakMap<GPUDevice, Pipeline>()` module-local so separately versioned `@moq/watch` and `@moq/publish` bundles share the standard browser `GPUDevice` without coupling their internal WGSL shader or `Pipeline` object shapes across versions.
@@ -49,5 +49,4 @@ Public API: none (private workspace packages only). Wire: none.
 
 ## Related
 
-- [Lazy-load WebGPU/Player pipelines and add tree-shakeable @moq/watch subpaths](/quest/0.22.x/watch-lazy-subpaths.md) - dynamically imports the `./video/webgpu` subpath
 - [Migrate JS builds to Bun.build with dts generation](/quest/0.24/js-bun-build-dts.md) - simplifies downstream packaging after fewer private packages remain

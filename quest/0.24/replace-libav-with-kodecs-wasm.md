@@ -33,5 +33,4 @@ Public API: breaking in `0.24` (retires published `@moq/libav` package and repla
 ## Related
 
 - [#13582](https://github.com/moq-dev/moq/issues/13582) - `opus.application` / `opus.signal` fallback parity (owned by [opus-polyfill-application](/quest/0.22.0/opus-polyfill-application.md) on `@moq/libav` until this replaces it)
-- [Lazy-load WebGPU/Player pipelines and add tree-shakeable @moq/watch subpaths](/quest/0.22.x/watch-lazy-subpaths.md) - trims JS-side eager media/video imports alongside this WASM cut
 - [audit-cost](/quest/0.24/audit-cost.md) - tracks overall JS/WASM bundle budgets including `js/net`

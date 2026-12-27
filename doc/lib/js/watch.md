@@ -134,17 +134,31 @@ This consumer joins at the live edge and `consumer.latest()` skips older buffere
 
 ## Without the element
 
-Use `Watch.Player` directly for headless or programmatic playback:
+Use `Player` from `@moq/watch/player` for headless or programmatic playback. For a custom pipeline, import only the components you need.
+
+| Import | Components |
+| --- | --- |
+| `@moq/watch/audio` | `Source`, `Decoder`, `Emitter` |
+| `@moq/watch/video` | `Source`, `Decoder`, `Renderer` |
+| `@moq/watch/text` | `Source`, `Renderer`, `renderable` |
+| `@moq/watch/thumbnail` | `Source`, `Reader` |
+| `@moq/watch/player` | `Player`, with the `PlayerInput`, `PlayerProps` and `PlayerOutput` types |
+
+For example, `import * as Audio from "@moq/watch/audio"` keeps video, captions, thumbnails, archive lookup and MSF out of the audio entry point. The root `Audio`, `Video`, `Text`, `Thumbnail` and `Player` exports still work in 0.22 but are deprecated for removal in 0.23. The player types remain available at the root.
+
+A player without a canvas plays audio by default. Attach a canvas or set `visible: "always"` to start video. Reading the video or caption components also initializes them, so you can use their signals before rendering. WebGPU loads when a canvas requests it or selects it automatically. Archive lookup loads on a wall-clock seek or when a seek or resume needs an archive.
+
+Pass a canvas to play the broadcast with video.
 
 ```ts
 import * as Moq from "@moq/net";
-import * as Watch from "@moq/watch";
+import { Player } from "@moq/watch/player";
 
 // Shared with every other component pointed at the same relay; the broadcast
 // handle reads from its origin and requests again on each announcement, so it
 // follows reconnects and restarts.
 const connection = new Moq.Connection({ url: new URL("https://relay.example.com/anon") });
-const player = new Watch.Player({
+const player = new Player({
     origin: connection.origin,
     name: Moq.Path.from("alice.hang"),
     video: { canvas },

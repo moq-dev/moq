@@ -164,6 +164,23 @@ export class Reader {
 `);
 });
 
+test("a subpath re-exporting a namespace member imports its qualifier", async () => {
+	const directory = fixture(
+		{
+			"dist/index.d.ts": `/** @primaryExport */
+export * as Audio from "./audio";`,
+			"dist/audio.d.ts": "export declare class Decoder {}",
+			"dist/sub.d.ts": 'export * from "./audio";',
+		},
+		{ exports: { ".": { types: "./index.d.ts" }, "./sub": { types: "./sub.d.ts" } } },
+	);
+	await checkReports(directory);
+	expect(report(directory, "sub.api.md")).toBe(`import { Audio } from "@moq/example";
+
+export import Decoder = Audio.Decoder;
+`);
+});
+
 test("each namespace an entrypoint declares has a report of its own", async () => {
 	const directory = fixture(
 		{

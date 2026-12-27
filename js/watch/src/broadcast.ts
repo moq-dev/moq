@@ -1,7 +1,6 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
-import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
@@ -351,8 +350,8 @@ const hangTimeline: Timeline = (scope, sub) => {
 
 // The synchronous MSF converter reads CMAF init segments. Load it only for MSF catalogs.
 async function decodeMsf(payload: Uint8Array, name: Path.Valid): Promise<Catalog.Root> {
-	const { toHang } = await import("./msf.ts");
-	return toHang(Msf.decode(payload), name);
+	const { decode } = await import("./msf.ts");
+	return decode(payload, name);
 }
 
 // MSF carries one catalog per group, whose payload holds no time: keep the frame's timestamp.
