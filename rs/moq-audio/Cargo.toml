@@ -101,7 +101,7 @@ oxideav-aac = "0.2.0"
 # tier for broadcast Dolby audio on hosts without a platform decoder (Linux, and
 # Windows without a Dolby MFT). `oxideav-core` supplies the codec parameter,
 # packet, and frame types it is driven with.
-oxideav-ac3 = "0.0.13"
+oxideav-ac3 = "0.0.14"
 oxideav-core = "0.1.44"
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
