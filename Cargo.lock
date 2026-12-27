@@ -3499,7 +3499,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "tracing-test",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -4407,7 +4407,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "usage-rs",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -4592,7 +4592,7 @@ dependencies = [
  "url",
  "usage-rs",
  "web-transport-proto 0.8.0",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -4788,7 +4788,7 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
