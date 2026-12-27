@@ -81,6 +81,9 @@ fn stage_flags() {
 	check(
 		RELAY,
 		&[
+			// A recording always needs a fresh output file.
+			("export mp4", Refused(&["--output"])),
+			("export mp4 --output .", Refused(&["--output", "already exists"])),
 			// Following a returned broadcast: only a transport stream can mark the restart.
 			("export ts --follow 10s", Runs),
 			("export fmp4 --follow 10s", Refused(&["--follow"])),
@@ -832,36 +835,82 @@ fn import_values() {
 	assert_eq!(hls.playlist, "./-odd.m3u8");
 }
 
+fn export_mode(line: &str) -> ExportMode {
+	let export = export(line);
+	export
+		.sink
+		.subscribe(export.catalog_format, export.select)
+		.unwrap()
+		.mode
+}
+
 /// The values an `export` hands its sink.
 #[test]
 fn export_values() {
-	let container = |line: &str| export(line).sink.container().unwrap();
 	let secs = |secs| Some(Duration::from_secs(secs));
 
-	// Unset, a budget is sized from the source.
-	for (line, max_delay, delay) in [
-		("export ts", None, None),
-		("export ts --delay 0s", None, secs(0)),
-		("export ts --passthrough --delay 2s", None, secs(2)),
-		("export flv --delay 2s", None, secs(2)),
-		("export mkv --delay 2s", None, secs(2)),
-		("export fmp4", None, None),
-		("export fmp4 --max-delay 2s", secs(2), None),
-		("export h264 --max-delay 2s", secs(2), None),
-		("export h265 --max-delay 2s", secs(2), None),
-	] {
-		let args = container(line);
-		assert_eq!((args.max_delay, args.delay), (max_delay, delay), "{line}");
+	for (line, delay) in [("export ts", None), ("export ts --delay 0s", secs(0))] {
+		assert_eq!(
+			export_mode(line),
+			ExportMode::Ts {
+				delay,
+				follow: Duration::ZERO,
+				stitch: false,
+				mode: TsMode::Semantic {
+					mux_rate: None,
+					tracks: Vec::new()
+				},
+			},
+			"{line}"
+		);
+	}
+	assert_eq!(export_mode("export flv --delay 2s"), ExportMode::Flv { delay: secs(2) });
+	assert_eq!(
+		export_mode("export mkv --delay 2s --fragment-duration 3s"),
+		ExportMode::Mkv {
+			delay: secs(2),
+			fragment_duration: secs(3)
+		}
+	);
+	for (line, max_delay) in [("export fmp4", None), ("export fmp4 --max-delay 2s", secs(2))] {
+		assert_eq!(
+			export_mode(line),
+			ExportMode::Fmp4 {
+				max_delay,
+				fragment_duration: None
+			}
+		);
+	}
+	assert_eq!(
+		export_mode("export mp4 --output out.mp4 --max-delay 2s --fragment-duration 3s"),
+		ExportMode::Mp4 {
+			output: "out.mp4".into(),
+			max_delay: secs(2),
+			fragment_duration: secs(3)
+		}
+	);
+	for (name, codec) in [("h264", AnnexBCodec::H264), ("h265", AnnexBCodec::H265)] {
+		assert_eq!(
+			export_mode(&format!("export {name} --max-delay 2s")),
+			ExportMode::AnnexB {
+				codec,
+				max_delay: secs(2)
+			}
+		);
 	}
 	let ExportSink::Rtmp(rtmp) = export("export rtmp --connect rtmp://host/live/key --delay 2s").sink else {
 		panic!("not RTMP");
 	};
 	assert_eq!(Duration::from(rtmp.delay), Duration::from_secs(2));
 
-	let ts = container("export ts --passthrough --follow 10s --stitch");
 	assert_eq!(
-		(ts.passthrough, ts.follow, ts.stitch),
-		(true, Duration::from_secs(10), true)
+		export_mode("export ts --passthrough --delay 2s --follow 10s --stitch"),
+		ExportMode::Ts {
+			delay: secs(2),
+			follow: Duration::from_secs(10),
+			stitch: true,
+			mode: TsMode::Passthrough { rtp: None },
+		}
 	);
 	let ExportSink::Srt(srt) = export("export srt --listen [::]:9000 --follow 10s --stitch").sink else {
 		panic!("not SRT");
@@ -875,12 +924,19 @@ fn export_values() {
 	let rtp = export("export ts --passthrough --rtp udp://239.1.1.1:5004 --rtp-rate 26000000 --ssrc 7");
 	assert!(!rtp.sink.is_stdout());
 	assert_eq!(
-		rtp.sink.container().unwrap().rtp,
-		Some(crate::subscribe::RtpArgs {
-			destination: "udp://239.1.1.1:5004".into(),
-			rate: 26_000_000,
-			ssrc: Some(7),
-		})
+		rtp.sink.subscribe(rtp.catalog_format, rtp.select).unwrap().mode,
+		ExportMode::Ts {
+			delay: None,
+			follow: Duration::ZERO,
+			stitch: false,
+			mode: TsMode::Passthrough {
+				rtp: Some(RtpArgs {
+					destination: "udp://239.1.1.1:5004".into(),
+					rate: 26_000_000,
+					ssrc: Some(7),
+				}),
+			},
+		}
 	);
 
 	for (flags, video, audio) in [
@@ -925,8 +981,15 @@ fn export_ts_tracks() {
 		("pid=502", TrackFilter::Pid(502)),
 		("name=a:b=c", TrackFilter::Name("a:b=c".into())),
 	] {
-		let line = format!("export ts --track {filter} --track video");
-		let tracks = export(&line).sink.container().unwrap().tracks;
+		let line = format!("export ts --track {filter} --track video --mux-rate 1000000");
+		let ExportMode::Ts {
+			mode: TsMode::Semantic { tracks, mux_rate },
+			..
+		} = export_mode(&line)
+		else {
+			panic!("expected a semantic TS export");
+		};
+		assert_eq!(mux_rate, Some(1_000_000));
 		assert_eq!(tracks, [expected, TrackFilter::Kind(TrackKind::Video)], "{filter}");
 	}
 	for bad in [

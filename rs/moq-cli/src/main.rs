@@ -51,7 +51,7 @@ mod y4m;
 
 use args::{Command, Export, ExportSink, Import, ImportSource, Invocation, MoqSide, TsImport, TsProgram};
 use publish::Publish;
-use subscribe::{Subscribe, SubscribeArgs};
+use subscribe::{ExportMode, Subscribe, SubscribeArgs, TsMode};
 
 use anyhow::Context;
 use moq_relay::shutdown::Signals;
@@ -1352,14 +1352,17 @@ fn spawn_export(
 		reject_listener_cors(&webrtc.cors, "export webrtc")?;
 	}
 
-	if let Some(container) = export.sink.container() {
+	if let Some(mut args) = export.sink.subscribe(export.catalog_format, export.select) {
 		let stop = finishing.detach.clone();
-		let (tasks, finish) = match container.output {
-			Some(_) => (&mut finishing.tasks, finishing.finish.clone()),
-			None => (tasks, CancellationToken::new()),
+		let (tasks, finish) = match args.mode {
+			ExportMode::Mp4 { .. } => (&mut finishing.tasks, finishing.finish.clone()),
+			_ => (tasks, CancellationToken::new()),
 		};
-		let mut args = container.subscribe(export.catalog_format, export.select);
-		if let Some(rtp) = &mut args.rtp {
+		if let ExportMode::Ts {
+			mode: TsMode::Passthrough { rtp: Some(rtp) },
+			..
+		} = &mut args.mode
+		{
 			rtp.ssrc.get_or_insert_with(|| default_ssrc(target.url.as_ref(), &name));
 		}
 		let consumer = origin.consume();
@@ -1425,7 +1428,7 @@ fn spawn_export(
 			ExportSink::Echo => {
 				tasks.spawn(report::print_echo(origin.consume(), name, stop));
 			}
-			_ => unreachable!("container formats are handled by container() above"),
+			_ => unreachable!("container formats are handled by subscribe() above"),
 		}
 	}
 
@@ -1460,16 +1463,14 @@ async fn run_container(
 		return Ok(());
 	};
 
-	let subscribe = Subscribe::new(source, catalog, args)
-		.with_probe(probe)
-		.with_finish(finish);
+	let subscribe = Subscribe::new(source, catalog).with_probe(probe).with_finish(finish);
 	let Some(echo) = echo else {
-		return subscribe.run().await;
+		return subscribe.run(args, tokio::io::stdout()).await;
 	};
 	let mut echo = report::Echo::new(echo, subscribe.source().clone(), catalog);
 	let subscribe = subscribe.with_sections(echo.sections());
 	let result = tokio::select! {
-		result = subscribe.run() => result,
+		result = subscribe.run(args, tokio::io::stdout()) => result,
 		never = echo.run() => match never {},
 	};
 	echo.finish();
