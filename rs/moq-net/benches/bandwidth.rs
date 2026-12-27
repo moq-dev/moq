@@ -657,25 +657,29 @@ impl Lowest {
 		fixture
 	}
 
-	/// What `index` should read: the lowest slice among the connections reading it, or among
-	/// every connection while none does.
+	/// What `index` should read: readers first, then connections serving another track, then all.
 	fn expected(&self, index: usize) -> Rate {
 		let own = (track::Info::default().priority, ceiling(index));
-		let slices: Vec<(bool, u64)> = (self.links.iter())
+		let slices: Vec<(bool, bool, u64)> = (self.links.iter())
 			.map(|link| {
 				let claims: Vec<_> = (link.readers.iter().enumerate())
 					.filter(|(_, reader)| reader.is_some())
 					.map(|(other, _)| (own.0, ceiling(other), other))
 					.collect();
 				let budget = Rate::from_kbps(link.kbps).as_bps();
-				(link.readers[index].is_some(), divide(budget, &claims, index, own))
+				(
+					link.readers[index].is_some(),
+					!claims.is_empty(),
+					divide(budget, &claims, index, own),
+				)
 			})
 			.collect();
-		let read = slices.iter().any(|(read, _)| *read);
+		let read = slices.iter().any(|(read, _, _)| *read);
+		let serving = slices.iter().any(|(_, serving, _)| *serving);
 		let lowest = slices
 			.iter()
-			.filter(|(reads, _)| *reads || !read)
-			.map(|(_, slice)| *slice)
+			.filter(|(reads, serves, _)| *reads || (!read && (*serves || !serving)))
+			.map(|(_, _, slice)| *slice)
 			.min();
 		Rate::from_bps(lowest.expect("at least one connection"))
 	}

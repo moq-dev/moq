@@ -476,11 +476,11 @@ impl Allocator {
 	///
 	/// [`reserve`](Self::reserve) claims on every one of them, and the reservation reports
 	/// the lowest slice among the connections that read the track, so a sender never
-	/// outruns any connection carrying it. A connection nobody reads the track through
-	/// claims nothing from its siblings and sets no ceiling, so losing the connection its
-	/// readers watched through hands the sender the next one's slice rather than holding
-	/// the last slice it was granted. While no connection reads the track, the reservation
-	/// reports the lowest slice it would get back, as an idle one on a single connection does.
+	/// outruns any connection carrying it. When nobody reads the track, the reservation
+	/// reports the lowest slice it would get on a connection serving another reserved
+	/// track. This keeps an idle backup's estimate from capping a rendition waiting to
+	/// resume. When all connections are idle, it reports the lowest slice it would
+	/// get on any of them.
 	///
 	/// A connection's readers are the subscriptions its own sessions serve, so take each
 	/// allocator from its session or connection. A connection whose estimate is gone for
@@ -628,7 +628,8 @@ impl Allocator {
 	/// rather than encode at zero. While nothing is subscribed to the track it reports
 	/// the slice the track would get back, without claiming it from the others. On a
 	/// session's allocator only that session's subscriptions (or its connection's, across
-	/// reconnects) count; on one no session adopted, every consumer does.
+	/// reconnects) count; on one no session adopted, every consumer does. See
+	/// [`lowest`](Self::lowest) for which connections a combined reservation follows.
 	pub fn reserve(&self, track: &track::Demand, max: Rate) -> Reservation {
 		Reservation(match &self.0 {
 			Kind::One(divider) => Claims::One(divider.reserve(track, max)),
@@ -752,17 +753,22 @@ impl Drop for Claim {
 	}
 }
 
-/// What a combined reservation follows, folded over its connections' slices: the lowest
-/// among those reading the track while any does, else among every one with an estimate.
+/// Follow the readers of this track, then connections serving another reserved track,
+/// then all connections. Only estimates in the selected set count toward the minimum
+/// and whether every contributing connection probes.
 #[derive(Default)]
 struct Lowest {
 	/// The lowest slice of a connection reading the track, and whether every such one probes.
 	read: Option<(Rate, bool)>,
+	/// The lowest slice of a connection serving any track, and whether every such one probes.
+	serve: Option<(Rate, bool)>,
 	/// The lowest slice of any connection with an estimate, and whether every one probes.
 	any: Option<(Rate, bool)>,
 	/// Whether any connection reads the track, estimate or not: one without an estimate
 	/// says to hold the rate, never to follow an idle connection's would-be slice.
 	reader: bool,
+	/// Whether any connection serves a track in this allocator.
+	serving: bool,
 }
 
 impl Lowest {
@@ -772,6 +778,7 @@ impl Lowest {
 			return;
 		};
 		self.reader |= reading.read;
+		self.serving |= reading.serving;
 		let Some(rate) = reading.rate else {
 			return;
 		};
@@ -783,13 +790,17 @@ impl Lowest {
 		if reading.read {
 			self.read = Some(fold(self.read));
 		}
+		if reading.serving {
+			self.serve = Some(fold(self.serve));
+		}
 	}
 
-	/// The readers' lowest while any connection reads the track, else every connection's.
+	/// Select by demand even when none of the chosen connections has an estimate yet.
 	fn followed(&self) -> Option<(Rate, bool)> {
-		match self.reader {
-			true => self.read,
-			false => self.any,
+		match (self.reader, self.serving) {
+			(true, _) => self.read,
+			(false, true) => self.serve,
+			(false, false) => self.any,
 		}
 	}
 
@@ -1146,6 +1157,7 @@ impl Share {
 		Some(Reading {
 			rate: estimate.map(|_| slice.rate),
 			read: slice.read,
+			serving: slice.serving,
 		})
 	}
 
@@ -1214,6 +1226,8 @@ struct Reading {
 	rate: Option<Rate>,
 	/// Whether the connection reads the claim's track.
 	read: bool,
+	/// Whether the connection serves any claim in this allocator.
+	serving: bool,
 }
 
 /// One claim's slice of its connection's estimate.
@@ -1223,6 +1237,8 @@ struct Slice {
 	/// Whether the connection reads the claim's track, so it counts toward the others'
 	/// division rather than reporting what it would get back.
 	read: bool,
+	/// Whether the connection serves any track in this allocator.
+	serving: bool,
 }
 
 /// One demanded track's claim, snapshotted out of the [`Registry`] so no lock is
@@ -1454,10 +1470,12 @@ impl Plan {
 			track::DemandState::Active => Some(Slice {
 				rate: Rate::from_bps(entry.grant),
 				read: true,
+				serving: true,
 			}),
 			track::DemandState::Idle => Some(Slice {
 				rate: Rate::from_bps(self.rejoin(entry.want)),
 				read: false,
+				serving: !self.order.is_empty(),
 			}),
 			track::DemandState::Closed => None,
 		}
