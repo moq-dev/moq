@@ -70,7 +70,7 @@ impl<R: Route> Conn<R> {
 		if self.side.is_server() && p.data.validated {
 			debug!(%path, "full-size path challenge timed out");
 			let min = self.config.min_mtu;
-			p.data.mtud = if self.allow_mtud && self.config.mtu_discovery {
+			p.data.mtud = if self.config.mtu_discovery {
 				mtud::MtuDiscovery::new(min, min, Default::default())
 			} else {
 				mtud::MtuDiscovery::disabled(min, min)
@@ -157,7 +157,6 @@ impl<R: Route> Conn<R> {
 				u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
 			PathData::new(
 				remote,
-				self.allow_mtud,
 				Some(peer_max_udp_payload_size),
 				self.path_counter,
 				now,

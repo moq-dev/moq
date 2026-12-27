@@ -1099,6 +1099,8 @@ impl<R: Route> Conn<R> {
 			&& p.data.challenge.is_none()
 			&& !send_blocked
 			&& !rate_blocked
+			// Rebinding can change DF support on every path. Keep tracking probes already in flight.
+			&& self.allow_mtud
 			&& let Some(probe_size) = p.data.mtud.poll_transmit(now)
 			&& self.mtu_probe_cleared(now, path, probe_size)
 		{

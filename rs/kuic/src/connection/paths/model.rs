@@ -33,7 +33,7 @@ impl Machine for History {
 		let mut rng = StdRng::seed_from_u64(0);
 
 		let addr = SocketAddr::from(([127, 0, 0, 1], 443));
-		let data = PathData::new(addr, true, Some(1400), 0, now, 0, &transport::Config::default());
+		let data = PathData::new(addr, Some(1400), 0, now, 0, &transport::Config::default());
 		let mut path = Path::<One>::new(data, Spaces::with_handshake(now), PacketNumberFilter::new(&mut rng), ());
 		let mut last = None;
 		for &e in &self.0 {

@@ -1007,7 +1007,8 @@ impl State {
 		// lock) from the timer, the socket, and other tasks, as tokio's channel budget kept it.
 		for _ in 0..IO_LOOP_BOUND {
 			match self.conn_events.poll_recv(cx) {
-				Poll::Ready(Some(ConnectionEvent::Rebind)) => {
+				Poll::Ready(Some(ConnectionEvent::Rebind { allow_mtud })) => {
+					self.inner.set_allow_mtud(allow_mtud);
 					self.inner.local_address_changed();
 				}
 				Poll::Ready(Some(ConnectionEvent::Datagram(event) | ConnectionEvent::NewIdentifiers(event))) => {

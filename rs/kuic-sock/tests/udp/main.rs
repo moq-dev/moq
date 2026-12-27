@@ -369,8 +369,7 @@ fn test_send_recv(send: &Socket, recv: &Socket, transmit: Transmit<'_>) {
 		for addr in addresses {
 			match (send_v6, recv_v6) {
 				(_, false) => assert_eq!(addr, Ipv4Addr::LOCALHOST),
-				// Windows gives us real IPv4 addrs, whereas *nix use IPv6-mapped IPv4
-				// addrs. Canonicalize to IPv6-mapped for robustness.
+				// Compare IPv4 and IPv4-mapped metadata in the same form across platforms.
 				(false, true) => {
 					assert_eq!(ip_to_v6_mapped(addr), Ipv4Addr::LOCALHOST.to_ipv6_mapped())
 				}

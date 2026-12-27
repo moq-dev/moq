@@ -60,6 +60,9 @@ moq-tokio's `quic::web` module is `web-transport-moq` from moq-dev/noq at [`e27c
 
 Changes on top of the upstream commit, besides the renames:
 
+- **Socket changes** in moq-tokio can move live connections between providers with different
+  fragmentation support. The driver updates the endpoint and its connections on rebind, so
+  they probe the path MTU only while the current socket can prevent fragmentation.
 - **Wider hashed CID nonces** use a 5-byte nonce and 3-byte keyed SipHash-2-4 tag to leave 40 bits
   of connection-ID entropy. Validation temporarily accepts the previous 3-byte nonce and 5-byte
   FxHasher tag during rolling upgrades; the legacy branch is removed at the next version bump.
@@ -108,6 +111,7 @@ Changes on top of the upstream commit, besides the renames:
   We extend it to resend batches built before GSO was halted too, which upstream's version drops, and to log only the first rejection.
   A `WouldBlock` partway through the resend makes the caller retry the whole batch, duplicating the datagrams already sent; QUIC drops the duplicates.
   Drop it if upstream lands [quinn#2748](https://github.com/quinn-rs/quinn/pull/2748) and we port that.
+- **Windows UDP** (`kuic_sock::udp`): split batches Winsock rejects and disable USO only after an individual datagram succeeds. A partial resend reports loss so the caller won't replay the prefix. With URO off, size receive buffers for one datagram. Configure only the bound address families and allow fragmentation if either lacks DF. Reject non-IP sources, discard datagrams from port zero, and map IPv4 destinations to IPv6 when Winsock reports a mapped peer.
 - **Unreachable sends** (`Connection::handle_unreachable`): a driver reports a send that fails with `ENETUNREACH`, `EHOSTUNREACH` or `ENETDOWN` (`kuic_sock::udp::is_unreachable_err`) instead of logging it as loss. A handshaking connection fails at once with `NO_VIABLE_PATH` and sends no CONNECTION\_CLOSE, so a dial race moves to the next address; an established one ignores it and the datagram counts as loss. Addresses [quinn#2766](https://github.com/quinn-rs/quinn/issues/2766), reworked from [kixelated/quinn#3](https://github.com/kixelated/quinn/pull/3).
 - Apple fast-path fallback preserves the segmentation of batches prepared before the fast path was disabled, including when a private symbol is unavailable.
 - Discarding Initial or Handshake keys resets the PTO backoff, as RFC 9002 A.11 does, so a client's Initial backoff no longer delays the retransmission of a lost Finished. Also [moq-dev/noq#32](https://github.com/moq-dev/noq/pull/32); not offered upstream yet.
