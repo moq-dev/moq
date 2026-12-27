@@ -21543,7 +21543,10 @@ fn a_reader_holds_one_group_however_many_fills_it_waits_on() {
 			_ => idle = 0,
 		}
 	}
-	assert!(most <= SIZE as u64 + 2_000, "one reader held {most} bytes");
+	assert!(
+		most <= SIZE as u64 + cache::ENTRY_OVERHEAD,
+		"one reader held {most} bytes"
+	);
 	assert_eq!(read, (0..41).collect::<Vec<_>>(), "every group once, in order");
 	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up");
 }

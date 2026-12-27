@@ -247,9 +247,10 @@ fn accrue_none_under_capacity() {
 
 #[test]
 fn accrue_proportional_over_capacity() {
-	let pool = bounded(1000);
+	let capacity = ENTRY_OVERHEAD + 1000;
+	let pool = bounded(capacity);
 	let mut charge = charge(&pool);
-	charge.add(2000 - ENTRY_OVERHEAD); // used = 2000, twice the capacity
+	charge.add(2 * capacity - ENTRY_OVERHEAD); // used = twice the capacity
 
 	// Debt exceeds what was written by the overshoot ratio, so the pool drains.
 	assert_eq!(pool.accrue(100), Some(200));
