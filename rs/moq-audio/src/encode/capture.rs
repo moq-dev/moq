@@ -1028,9 +1028,18 @@ mod tests {
 					bus_pcm.extend_from_slice(&mix(960));
 					expected.extend_from_slice(&observed.data);
 				}
-				// The bus begins with 50 ms of silence to absorb jitter; drain that
-				// fixed latency and compare every input sample in order.
+				// The bus primes 50 ms of silence, then fades in the first 3 ms
+				// of stereo PCM. All subsequent samples play unchanged.
 				bus_pcm.extend_from_slice(&mix(2400));
+				assert!(bus_pcm[..4800].iter().all(|&sample| sample == 0.));
+				let ramp = crate::ring::fade::length(48_000);
+				for (i, frame) in expected.as_chunks_mut::<2>().0.iter_mut().take(ramp).enumerate() {
+					let left = (ramp - i - 1) as f32 / ramp as f32;
+					let gain = 1. - left * left * (3. - 2. * left);
+					for sample in frame {
+						*sample *= gain;
+					}
+				}
 				assert_eq!(&bus_pcm[4800..], expected);
 				drop(bus_run);
 				let captured = epoch.saturating_add(Duration::from_millis(240));
