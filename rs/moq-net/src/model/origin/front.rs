@@ -430,6 +430,8 @@ impl Drop for FrontServeRun {
 			FrontRunState::Start(_) => {}
 			FrontRunState::Serve(serve) => {
 				serve.tracks.values_mut().for_each(|io| close(&mut io.logical));
+				// Closing first tells a front serving from this one that the track goes with it.
+				serve.broadcast.close();
 				serve.datagrams.abort(Error::Closed);
 			}
 			FrontRunState::InFlight(in_flight) => in_flight.iter_mut().for_each(|io| close(&mut io.logical)),
@@ -1309,7 +1311,7 @@ impl kio::Task for FrontServe {
 					// Before Resolve exposes the broadcast. Losing the source parks its readers
 					// below, once no event left may end the front instead.
 					if let Some(source) = self.datagram_source() {
-						self.datagrams.serve(Some(source));
+						self.datagrams.serve(Some(source), self.front.claim_lost());
 					}
 					if self.resolved.is_some()
 						&& let Ok(mut pending) = self.request.write()
@@ -1713,7 +1715,7 @@ impl kio::Task for FrontServe {
 				}
 			}
 			if self.front.serving().is_none() {
-				self.datagrams.serve(None);
+				self.datagrams.serve(None, false);
 			}
 
 			let mut park = std::mem::take(&mut self.park);

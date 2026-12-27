@@ -228,8 +228,9 @@ impl Front {
 	}
 
 	/// Serve every reader from `source`, or park them while there is none. Every reader leaves
-	/// the source before it first, so no two feed them at once.
-	pub(crate) fn serve(&self, source: Option<Source>) {
+	/// the source before it first, so no two feed them at once. `claim_lost` is as
+	/// [`Self::selected`] takes it.
+	pub(crate) fn serve(&self, source: Option<Source>, claim_lost: bool) {
 		let _hold = kio::hold();
 		let (replaced, left) = {
 			let mut table = self.0.lock();
@@ -247,6 +248,7 @@ impl Front {
 		let mut readers: Vec<Reading> = {
 			let mut table = self.0.lock();
 			table.source = source;
+			table.claim_lost = claim_lost;
 			table.epoch += 1;
 			self.readers(&table, |_| true)
 		};

@@ -379,6 +379,27 @@ test("an observer adds no demand, and joins a track as its source makes it", asy
 	expect(wireOf(front.consumer).liveDatagrams("other")).toBeUndefined();
 });
 
+// The waiting read follows whichever source serves, though none of them has the track yet.
+for (const from of ["parked", "lost", "without the track"]) {
+	test(`a waiting observer ${from} joins the next source's track`, async () => {
+		const a = Upstream.serving();
+		const front = frontOf(a.upstream);
+		const observer = new Reading(defined(observe(front)));
+		expect(await observer.next()).toBe("pending");
+		if (from === "parked") front.park();
+		else if (from === "lost") hooks.abortDatagrams(a.track, new StreamError(StreamCode.SessionClosed));
+		else serve(front, new Upstream());
+		expect(await observer.next()).toBe("pending");
+		const b = new Upstream();
+		serve(front, b);
+		expect(await observer.next()).toBe("pending");
+		const track = defined(b.broadcast.createDatagrams(NAME));
+		await settle();
+		write(track, 1);
+		expect(await observer.next()).toBe(1);
+	});
+}
+
 test("a hold is adopted across a switch", async () => {
 	const [a, b] = [Upstream.serving(), Upstream.serving()];
 	const front = frontOf(a.upstream);

@@ -741,6 +741,7 @@ export class Publisher {
 				// A datagram-only answer's reader is this subscription's own demand.
 				datagramDemand: wireOf(broadcast).localDatagrams || datagramTrack !== undefined,
 				datagramTrack,
+				broadcast,
 				fetch: datagramTrack ? undefined : fetchOf(broadcast),
 			});
 			// A pause drops the subscription, and its demand with it; a resume subscribes again as
@@ -783,6 +784,7 @@ export class Publisher {
 					datagrams,
 					datagramDemand: wireOf(broadcast).localDatagrams || datagramTrack !== undefined,
 					datagramTrack,
+					broadcast,
 					fetch: datagramTrack ? undefined : fetchOf(broadcast),
 				});
 			}
@@ -895,6 +897,7 @@ export class Publisher {
 		datagrams,
 		datagramDemand,
 		datagramTrack,
+		broadcast: served,
 		fetch,
 	}: {
 		msg: Subscribe;
@@ -910,6 +913,8 @@ export class Publisher {
 		datagramDemand: boolean;
 		/** Metadata-only track whose lifetime follows the datagram sender. */
 		datagramTrack?: TrackProducer;
+		/** The broadcast whose stream track `datagrams` ride beside. */
+		broadcast?: broadcast.Consumer;
 		/** Fetches a group of the served track through its source; absent where the source cannot fetch. */
 		fetch?: JoinFetch;
 	}): Promise<Paused | undefined> {
@@ -1050,6 +1055,7 @@ export class Publisher {
 				? this.#sendDatagrams(datagrams, {
 						alias: msg.requestId,
 						priority: datagramPriority,
+						beside: datagramTrack ? undefined : served,
 					}).then(
 						() => {
 							datagramTrack?.finish();
@@ -1452,7 +1458,7 @@ export class Publisher {
 	 */
 	async #sendDatagrams(
 		datagrams: datagram.Consumer,
-		options: { alias: bigint; priority: Signal<number> },
+		options: { alias: bigint; priority: Signal<number>; beside?: broadcast.Consumer },
 	): Promise<void> {
 		let info: datagram.Info;
 		try {
@@ -1474,6 +1480,9 @@ export class Publisher {
 			for (;;) {
 				const next = await hooks.recvDatagramWire(datagrams);
 				if (!next) return;
+				// The route moved to a source where the name's datagrams are another track, which this
+				// draft keys the same way: the stream track alone answers.
+				if (options.beside && wireOf(options.beside).distinguishesKinds) continue;
 				const { datagram, wire } = next;
 				let body: Uint8Array;
 				try {

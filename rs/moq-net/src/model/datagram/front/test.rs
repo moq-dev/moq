@@ -41,7 +41,7 @@ struct Rig {
 impl Rig {
 	fn new(source: Option<&Upstream>) -> Self {
 		let front = Front::default();
-		front.serve(source.map(|upstream| upstream.source.clone()));
+		front.serve(source.map(|upstream| upstream.source.clone()), false);
 		Self {
 			front,
 			held: kio::Producer::default(),
@@ -61,11 +61,11 @@ impl Rig {
 	}
 
 	fn serve(&self, upstream: &Upstream) {
-		self.front.serve(Some(upstream.source.clone()));
+		self.front.serve(Some(upstream.source.clone()), false);
 	}
 
 	fn park(&self) {
-		self.front.serve(None);
+		self.front.serve(None, false);
 	}
 
 	/// The names the front keeps anything for.
@@ -559,6 +559,28 @@ async fn a_lost_track_is_asked_again_on_news() {
 	}
 }
 
+/// A refusal is judged by whether the source it came from lost the path, not the one before.
+#[kio::test]
+async fn a_refusal_is_judged_by_the_serving_source() {
+	for claim_lost in [true, false] {
+		let rig = Rig::new(None);
+		let mut reader = rig.join();
+		rig.front.selected(!claim_lost, false);
+		let mut a = Upstream::new();
+		a.source.claim = claim_lost;
+		let mut requests = a.broadcast.requests().datagrams();
+		rig.front.serve(Some(a.source.clone()), claim_lost);
+		let Poll::Ready(Ok(request)) = requests.poll_requested(&kio::Waiter::noop()) else {
+			panic!("not asked for");
+		};
+		request.reject(Error::Stream(StreamError::Unroutable));
+		match claim_lost {
+			true => assert_eq!(stream(&failed(&mut reader)), Some(&StreamError::Unroutable)),
+			false => assert!(recv(&mut reader).is_pending()),
+		}
+	}
+}
+
 #[kio::test]
 async fn a_front_without_the_track_refuses_the_lookup() {
 	let upstream = Upstream::new();
@@ -651,6 +673,12 @@ async fn a_chained_front_follows_either() {
 		let relays = reader.via().read(&kio::Waiter::noop()).unwrap();
 		assert_eq!(&relays[..], [node]);
 	}
+
+	// Torn down, the inner front only stops serving.
+	chained.broadcast.close();
+	inner.front.abort(Error::Closed);
+	assert!(recv(&mut reader).is_pending());
+	assert_eq!(from_b.priority(), None);
 
 	outer.serve(&c);
 	assert_eq!((from_b.priority(), from_c.priority()), (None, Some(6)));

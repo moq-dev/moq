@@ -33,6 +33,34 @@ async fn datagram_payload_stays_shared_until_received() {
 	}
 }
 
+/// Datagrams riding beside a stream track stop once the route moves to a source keeping the kinds
+/// apart, where they are another track under the same keys.
+#[kio::test]
+async fn datagrams_beside_a_stream_track_stop_where_the_kinds_are_apart() {
+	for apart in [false, true] {
+		let version = Version::Draft22;
+		let (a, b) = crate::transport::memory::pair(Default::default());
+		let broadcast = crate::broadcast::Info::new().produce();
+		let track = broadcast.create_track("video", crate::track::Info::default()).unwrap();
+		let mut datagrams = broadcast
+			.create_datagrams("video", crate::datagram::Info::default())
+			.unwrap();
+		let mut serve = TrackServe::new(
+			Transport::new(a),
+			track.subscribe(serving_subscription(0)),
+			RequestId(0),
+			version,
+			ServeRange::default(),
+		)
+		.with_datagrams(datagrams.consume(), false, apart.then(|| broadcast.consume()));
+		datagrams
+			.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), "x"))
+			.unwrap();
+		serve.poll_datagrams(&kio::Waiter::noop());
+		assert_eq!(b.poll_recv_datagram(&kio::Waiter::noop()).is_ready(), !apart);
+	}
+}
+
 fn occurrences(log: &Log, needle: &[u8]) -> usize {
 	let writes = log.writes.lock().unwrap();
 	writes.windows(needle.len()).filter(|window| *window == needle).count()

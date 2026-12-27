@@ -865,6 +865,8 @@ pub(super) struct DatagramForward {
 	/// The datagram track's priority, once its info resolved.
 	pub(in crate::ietf::publisher) publisher: Option<i8>,
 	pub(in crate::ietf::publisher) demand: bool,
+	/// The broadcast whose stream track of the same name this rides beside, if one does.
+	pub(in crate::ietf::publisher) beside: Option<crate::broadcast::Consumer>,
 }
 
 impl TrackServe {
@@ -932,11 +934,13 @@ impl TrackServe {
 		}
 	}
 
-	/// Also forward `datagrams` as OBJECT_DATAGRAM with object ID 0.
+	/// Also forward `datagrams` as OBJECT_DATAGRAM with object ID 0, `beside` the stream track of
+	/// a broadcast unless the datagrams alone answer.
 	pub(in crate::ietf::publisher) fn with_datagrams(
 		mut self,
 		mut datagrams: crate::datagram::Consumer,
 		demand: bool,
+		beside: Option<crate::broadcast::Consumer>,
 	) -> Self {
 		if demand {
 			datagrams.set_priority(self.track.subscription().policy().priority);
@@ -946,6 +950,7 @@ impl TrackServe {
 			stats,
 			consumer: datagrams,
 			demand,
+			beside,
 			publisher: None,
 		});
 		self
@@ -1445,6 +1450,11 @@ impl TrackServe {
 					return;
 				}
 			};
+			// The route moved to a source where the name's datagrams are another track, which this
+			// draft keys the same way: the stream track alone answers.
+			if (forward.beside.as_ref()).is_some_and(|broadcast| broadcast.distinguishes_kinds()) {
+				continue;
+			}
 			// A datagram that crossed a legacy hop keeps its key; any other is keyed by its
 			// timestamp, as a group is by its start.
 			let key = wire.unwrap_or(datagram.timestamp.value());

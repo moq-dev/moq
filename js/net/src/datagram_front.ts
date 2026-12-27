@@ -171,8 +171,11 @@ export class DatagramFront {
 			this.#settle(follower, source, err instanceof Error ? err : new Error(String(err)));
 			return;
 		}
-		// The source has no track for an observer, which waits for one.
-		if (!consumer) return;
+		// The source has no track for an observer, whose read now waits for this source's.
+		if (!consumer) {
+			follower.wake();
+			return;
+		}
 		if (priority !== undefined) consumer.setPriority(priority);
 		follower.attach({ source, consumer, verified: false });
 		// A source that already answered is checked now, whoever reads the consumer.
@@ -281,6 +284,10 @@ class Follower implements DatagramRoute {
 	attach(upstream: Upstream): void {
 		upstream.source.retain();
 		this.upstream = upstream;
+		this.wake();
+	}
+
+	wake(): void {
 		this.#changed.update((n) => n + 1);
 	}
 
@@ -296,7 +303,7 @@ class Follower implements DatagramRoute {
 	finish(end: Error | null): void {
 		this.detach();
 		this.ended = end;
-		this.#changed.update((n) => n + 1);
+		this.wake();
 	}
 
 	peek(): datagram.Info | Error | null | undefined {

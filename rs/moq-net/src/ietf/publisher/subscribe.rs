@@ -1280,7 +1280,8 @@ impl Serving {
 						{
 							// A datagram-only answer's reader is this subscription's own demand.
 							let demand = broadcast.has_local_datagrams() || serve.datagram_track.is_some();
-							serve = serve.with_datagrams(datagrams, demand);
+							let beside = serve.datagram_track.is_none().then(|| broadcast.clone());
+							serve = serve.with_datagrams(datagrams, demand, beside);
 						}
 						if resuming {
 							serve.opened = request.acked.clone().expect("acked before serving");
