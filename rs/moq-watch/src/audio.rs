@@ -91,7 +91,7 @@ pub struct Speaker(Arc<Device>);
 struct Device {
 	config: moq_audio::playback::Config,
 	/// Serializes the open, so two renditions starting at once share one engine.
-	opening: tokio::sync::Mutex<()>,
+	opening: kio::Shared<bool>,
 	engine: kio::Producer<Option<moq_audio::playback::Engine>>,
 }
 
@@ -126,7 +126,7 @@ impl Speaker {
 
 	/// Open the engine, or the one already open.
 	async fn open(&self) -> Result<moq_audio::playback::Engine, Error> {
-		let _opening = self.0.opening.lock().await;
+		let _opening = crate::media::Lease::acquire(&self.0.opening).await;
 		if let Some(engine) = self.engine() {
 			return Ok(engine);
 		}

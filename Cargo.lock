@@ -4751,7 +4751,6 @@ dependencies = [
  "swole",
  "thiserror 2.0.24",
  "tokio",
- "tokio-util",
  "tracing",
  "url",
  "workspace-hack",

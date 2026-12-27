@@ -1,16 +1,14 @@
 //! The presenter's end of the picture queue: which decoded picture is due, and the
 //! feedback its schedule produces.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use kio::clock::Instant;
 use moq_mux::sync::Consumer;
-use tokio::sync::Notify;
 
-use super::Picture;
+use super::{Picture, VideoQueue};
 use crate::player::{Shared, State};
 
 /// How early a frame may be shown rather than waiting another wakeup for it.
@@ -38,9 +36,8 @@ enum Paint {
 ///
 /// The player keeps one queue, so take one of these per player.
 pub struct Frames {
-	video: Arc<Mutex<VecDeque<Picture>>>,
+	video: kio::Shared<VideoQueue>,
 	presentation: Consumer,
-	drained: Arc<Notify>,
 	shared: Arc<Shared>,
 	wake: Wake,
 	report: Option<Screen>,
@@ -55,17 +52,11 @@ pub struct Frames {
 }
 
 impl Frames {
-	pub(crate) fn new(
-		video: Arc<Mutex<VecDeque<Picture>>>,
-		presentation: Consumer,
-		drained: Arc<Notify>,
-		shared: Arc<Shared>,
-	) -> Self {
+	pub(crate) fn new(video: kio::Shared<VideoQueue>, presentation: Consumer, shared: Arc<Shared>) -> Self {
 		let wake = Wake::new(shared.state.consume());
 		Self {
 			video,
 			presentation,
-			drained,
 			shared,
 			wake,
 			report: None,
@@ -84,7 +75,8 @@ impl Frames {
 
 	/// Whether playback ended or failed and every picture queued before it was handed out.
 	pub fn ended(&self) -> bool {
-		self.wake.state.read().status.is_over() && self.video.lock().unwrap().is_empty()
+		let over = self.wake.state.read().status.is_over();
+		over && self.video.read().pictures.is_empty()
 	}
 
 	/// When to [`select`](Self::select) again: once the next picture is due, or once a
@@ -104,8 +96,8 @@ impl Frames {
 	/// skipping those it passed, or a new encoder's first picture as a poster.
 	pub fn select(&mut self) -> Option<moq_video::Frame> {
 		self.follow_report();
-		let mut video = self.video.lock().unwrap();
-		while let Some(front) = video.front() {
+		let mut video = self.video.lock();
+		while let Some(front) = video.pictures.front() {
 			if front.restart() {
 				self.floor = None;
 			}
@@ -113,11 +105,11 @@ impl Frames {
 			if matches!(front, Picture::Poster(_)) || front.timestamp() > floor {
 				break;
 			}
-			video.pop_front();
-			self.drained.notify_one();
+			video.pictures.pop_front();
+			video.wake();
 		}
 		self.next = None;
-		let front = video.front()?;
+		let front = video.pictures.front()?;
 		let now = Instant::now();
 		let cutoff = match front {
 			Picture::First { .. } | Picture::Poster(_) => now,
@@ -125,7 +117,7 @@ impl Frames {
 		};
 		let frame = if let Some(index) = self
 			.presentation
-			.present_video(video.iter().map(Picture::timestamp), cutoff)
+			.present_video(video.pictures.iter().map(Picture::timestamp), cutoff)
 		{
 			if let Some(screen) = &self.report
 				&& index > 0
@@ -134,13 +126,13 @@ impl Frames {
 				let skipped = index - usize::from(matches!(front, Picture::Poster(_)));
 				screen.report.late(skipped as u64);
 			}
-			let due = video.drain(..=index).next_back();
-			self.drained.notify_one();
+			let due = video.pictures.drain(..=index).next_back();
+			video.wake();
 			due.and_then(|picture| {
 				self.paint = Paint::Scheduled(picture.timestamp());
 				picture.into_frame()
 			})
-		} else if let Some(first @ Picture::First { .. }) = video.front_mut() {
+		} else if let Some(first @ Picture::First { .. }) = video.pictures.front_mut() {
 			let at = first.timestamp();
 			self.paint = Paint::Poster(at);
 			std::mem::replace(first, Picture::Poster(at)).into_frame()
@@ -148,6 +140,7 @@ impl Frames {
 			None
 		};
 		self.next = video
+			.pictures
 			.front()
 			.and_then(|frame| self.presentation.video().due(frame.timestamp()));
 		frame

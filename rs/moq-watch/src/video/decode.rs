@@ -5,7 +5,11 @@
 )]
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::task::Poll;
+
+use super::VideoQueue;
+use crate::media::delay_changed;
 use std::time::Duration;
 
 use kio::clock::Instant;
@@ -93,8 +97,7 @@ type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
 pub(crate) struct Video<O> {
 	pub report: Option<Arc<moq_mux::report::Received>>,
 	pub presentation: Presentation,
-	pub frames: Arc<Mutex<VecDeque<Picture>>>,
-	pub changed: Arc<tokio::sync::Notify>,
+	pub frames: kio::Shared<VideoQueue>,
 	pub output: O,
 	pub max_delay: Duration,
 	/// The fixed playout delay, zero under auto; a shared delay past it grows every budget by the excess.
@@ -102,7 +105,7 @@ pub(crate) struct Video<O> {
 	/// The encoded memory held before reading stops: [`MAX_HELD`](crate::buffer::MAX_HELD).
 	pub max_held: usize,
 	/// The rendition's catalog `delay`, added to the measured target.
-	pub delay: tokio::sync::watch::Receiver<Option<Duration>>,
+	pub delay: kio::Consumer<Option<Duration>>,
 }
 
 /// The production sink and the deterministic decoders used by tests.
@@ -209,7 +212,7 @@ impl<O: Output> Video<O> {
 
 	/// Play `track` through `decoder`, starting with `first`, already read from it.
 	pub fn resume<D: Decoder>(
-		mut self,
+		self,
 		first: Option<Read>,
 		track: Track,
 		decoder: D,
@@ -218,9 +221,9 @@ impl<O: Output> Video<O> {
 		// Take over the target before the outgoing rendition stops, even
 		// though its decoder must release the picture queue before we run.
 		let role = self.presentation.track(moq_mux::container::Kind::Video);
-		let delay = *self.delay.borrow_and_update();
+		let delay = *self.delay.read();
 		self.target(&role, &estimate.lock(), delay);
-		self.play(first, track, decoder, estimate, role)
+		self.play(first, track, decoder, estimate, role, delay)
 	}
 
 	fn target(&self, role: &moq_mux::sync::Track, estimate: &Target, delay: Option<Duration>) {
@@ -234,7 +237,7 @@ impl<O: Output> Video<O> {
 			extra: total.saturating_sub(network),
 		};
 		if role.set_estimated_delay(delay, Duration::ZERO, Instant::now()) {
-			self.changed.notify_one();
+			self.frames.lock().wake();
 			self.output.send(Event::Wake);
 		}
 	}
@@ -246,6 +249,7 @@ impl<O: Output> Video<O> {
 		mut decoder: D,
 		estimate: kio::Lock<Target>,
 		role: moq_mux::sync::Track,
+		mut encoder: Option<Duration>,
 	) -> anyhow::Result<()> {
 		struct Screen<'a, O: Output>(&'a O);
 		impl<O: Output> Drop for Screen<'_, O> {
@@ -259,11 +263,8 @@ impl<O: Output> Video<O> {
 		});
 		let closed = std::sync::atomic::AtomicBool::new(false);
 		// One segment per encoder between declared ends, oldest first.
-		let buffers = Mutex::new(VecDeque::from([Segment::default()]));
-		// Signalled when a segment behind the front becomes the front, or the front gives up a frame.
-		let advanced = tokio::sync::Notify::new();
+		let buffers = kio::Shared::new(VecDeque::from([Segment::default()]));
 		let receive = async {
-			let mut encoder = self.delay.clone();
 			let auto = estimate.lock().is_auto();
 			// The receiver can drain several pictures in one turn before the
 			// decoder runs. Keep its decode lead locally so a short target
@@ -299,8 +300,7 @@ impl<O: Output> Video<O> {
 				// spans the longest delay a player may ask for stops the reading too. So does
 				// what every segment holds together: timestamps can repeat or crowd, so no span
 				// bounds memory. Nothing held is shed for it, since the oldest is due next.
-				while {
-					let buffers = buffers.lock().unwrap();
+				let full = |buffers: &VecDeque<Segment>, held| {
 					buffers
 						.iter()
 						.skip(1)
@@ -312,10 +312,14 @@ impl<O: Output> Video<O> {
 							.iter()
 							.any(|segment| segment.span() > retention(held).max(DELAY_MAX))
 						|| buffers.iter().map(|segment| segment.held()).sum::<usize>() > self.max_held
-				} {
+				};
+				while full(&buffers.read(), held) {
 					tokio::select! {
-						() = advanced.notified() => {}
-						Ok(()) = encoder.changed() => target(*encoder.borrow_and_update()),
+						_ = buffers.wait(|queue| if full(queue, held) { Poll::Pending } else { Poll::Ready(()) }) => {}
+						Ok(next) = delay_changed(&self.delay, encoder) => {
+							encoder = next;
+							target(encoder);
+						}
 						delay = role.delay_changed(shared) => {
 							shared = delay;
 							follow(&mut track, &mut held, shared);
@@ -327,8 +331,9 @@ impl<O: Output> Video<O> {
 				} else {
 					let read = tokio::select! {
 						read = track.read() => read?,
-						Ok(()) = encoder.changed() => {
-							target(*encoder.borrow_and_update());
+						Ok(next) = delay_changed(&self.delay, encoder) => {
+							encoder = next;
+							target(encoder);
 							continue;
 						}
 						delay = role.delay_changed(shared) => {
@@ -347,14 +352,16 @@ impl<O: Output> Video<O> {
 							current.delay() != before
 						};
 						if changed {
-							target(*encoder.borrow_and_update());
+							encoder = *self.delay.read();
+							target(encoder);
 							shared = schedule.delay();
 							follow(&mut track, &mut held, shared);
 						}
 					}
 					read
 				};
-				let mut buffers = buffers.lock().unwrap();
+				let pictures_restart = self.frames.read().pictures.iter().any(Picture::restart);
+				let mut buffers = buffers.lock();
 				let before = buffers.front().unwrap().generation;
 				let ended = match read {
 					Some(Read::Frame { group, frame, .. }) => {
@@ -396,8 +403,7 @@ impl<O: Output> Video<O> {
 					// before the loss still holds, as on the audio side: a later group comes
 					// from the replacement encoder.
 					Some(Read::Gap { .. }) => {
-						let restart = buffers.iter().any(|buffer| buffer.restart)
-							|| self.frames.lock().unwrap().iter().any(Picture::restart);
+						let restart = buffers.iter().any(|buffer| buffer.restart) || pictures_restart;
 						buffers.clear();
 						buffers.push_back(Segment::default());
 						let front = buffers.front_mut().unwrap();
@@ -421,16 +427,16 @@ impl<O: Output> Video<O> {
 					}
 				};
 				let buffer = buffers.front().unwrap();
-				if buffer.generation != before {
-					self.frames.lock().unwrap().clear();
+				let generation_changed = buffer.generation != before;
+				let bytes = buffer.bytes;
+				let frame_count = buffer.frames.len();
+				drop(buffers);
+				if generation_changed {
+					self.frames.lock().pictures.clear();
 					self.output.send(Event::Wake);
 				}
-				tracing::trace!(
-					bytes = buffer.bytes,
-					frames = buffer.frames.len(),
-					"buffered encoded video"
-				);
-				self.changed.notify_one();
+				tracing::trace!(bytes, frames = frame_count, "buffered encoded video");
+				self.frames.lock().wake();
 				if ended {
 					break;
 				}
@@ -464,7 +470,7 @@ impl<O: Output> Video<O> {
 			let mut pending = VecDeque::new();
 			loop {
 				let (current, oldest, ended) = {
-					let buffers = buffers.lock().unwrap();
+					let buffers = buffers.lock();
 					let buffer = buffers.front().unwrap();
 					(buffer.generation, buffer.oldest(), buffer.ended)
 				};
@@ -474,14 +480,19 @@ impl<O: Output> Video<O> {
 					generation = None;
 					held.clear();
 					pending.clear();
-					restart_pending = buffers.lock().unwrap().front().unwrap().restart;
+					restart_pending = buffers.lock().front().unwrap().restart;
 				}
+				// Capture before checking room and the clock. A change between
+				// this decision and parking must also cause a fresh decision.
+				let seen;
 				let step = {
-					let mut queue = self.frames.lock().unwrap();
+					let mut frames = self.frames.lock();
+					seen = frames.wake;
+					let queue = &mut frames.pictures;
 					let presentation = &self.presentation.consume().video();
 					let now = Instant::now();
 					let mut placed = false;
-					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
+					while !pending.is_empty() && vacancy(queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
 							let skipped = queue.pop_front();
 							if skipped.as_ref().is_some_and(Picture::restart)
@@ -500,7 +511,7 @@ impl<O: Output> Video<O> {
 						let restart = restart_pending;
 						restart_pending = false;
 						if restart {
-							buffers.lock().unwrap().front_mut().unwrap().restart = false;
+							buffers.lock().front_mut().unwrap().restart = false;
 						}
 						let picture = if first && queue.is_empty() {
 							Picture::First { frame, restart }
@@ -515,7 +526,7 @@ impl<O: Output> Video<O> {
 						self.output.send(Event::Wake);
 					}
 					if !pending.is_empty() {
-						Step::Wait(vacancy(&queue, presentation))
+						Step::Wait(vacancy(queue, presentation))
 					} else if first && queue.is_empty() && oldest.is_some() {
 						// A reordering codec may need several inputs before it yields a poster.
 						Step::Decode
@@ -527,7 +538,7 @@ impl<O: Output> Video<O> {
 						let at = presentation
 							.due(owed)
 							.and_then(|at| at.checked_sub(DECODE_AHEAD))
-							.max(vacancy(&queue, presentation));
+							.max(vacancy(queue, presentation));
 						match at.filter(|at| *at > now) {
 							Some(at) => Step::Wait(Some(at)),
 							None => Step::Decode,
@@ -536,33 +547,38 @@ impl<O: Output> Video<O> {
 						Step::Wait(None)
 					} else if generation.is_some() {
 						Step::Flush
-					} else if closed.load(std::sync::atomic::Ordering::Relaxed) && buffers.lock().unwrap().len() == 1 {
+					} else if closed.load(std::sync::atomic::Ordering::Relaxed) && buffers.lock().len() == 1 {
 						break;
 					} else {
 						Step::Next
 					}
 				};
+				let changed = self.frames.wait(|frames| {
+					if frames.wake != seen {
+						Poll::Ready(())
+					} else {
+						Poll::Pending
+					}
+				});
 				match step {
 					Step::Wait(Some(at)) => {
 						tokio::select! {
 							_ = kio::clock::sleep_until(at) => {},
-							_ = self.changed.notified() => {},
+							_ = changed => {},
 						}
 						continue;
 					}
 					Step::Wait(None) => {
-						self.changed.notified().await;
+						changed.await;
 						continue;
 					}
 					Step::Decode => {
 						let frame = buffers
 							.lock()
-							.unwrap()
 							.front_mut()
 							.unwrap()
 							.pop()
 							.expect("no await since inspecting the buffer");
-						advanced.notify_one();
 						generation = Some(current);
 						held.insert(Ordered(frame.timestamp));
 						// Never race a codec call: cancelling Sink::decode poisons it. The
@@ -571,7 +587,7 @@ impl<O: Output> Video<O> {
 					}
 					Step::Next => {
 						let next = {
-							let mut buffers = buffers.lock().unwrap();
+							let mut buffers = buffers.lock();
 							// A replacement is empty until its first keyframe; one a later
 							// replacement already follows never gets it.
 							while buffers.len() > 2 && buffers[1].oldest().is_none() {
@@ -580,13 +596,12 @@ impl<O: Output> Video<O> {
 							let next = buffers.get(1).is_some_and(|next| next.oldest().is_some());
 							if next {
 								buffers.pop_front();
-								advanced.notify_one();
 							}
 							next
 						};
 						if next {
 							first = true;
-							restart_pending = buffers.lock().unwrap().front().unwrap().restart;
+							restart_pending = buffers.lock().front().unwrap().restart;
 							if between_segments && let Some(report) = &self.report {
 								self.output.send(Event::VideoReport(Some(report.clone())));
 							}
@@ -599,7 +614,7 @@ impl<O: Output> Video<O> {
 								self.output.send(Event::VideoReport(None));
 								between_segments = true;
 							}
-							self.changed.notified().await;
+							changed.await;
 						}
 						continue;
 					}
@@ -608,7 +623,7 @@ impl<O: Output> Video<O> {
 						held.clear();
 						decoder.flush().await.inspect_err(on_error)?;
 						// A gap during the await already discarded these pictures' generation.
-						if flushed != Some(buffers.lock().unwrap().front().unwrap().generation) {
+						if flushed != Some(buffers.lock().front().unwrap().generation) {
 							while receive_picture(&mut decoder)?.is_some() {}
 							continue;
 						}
@@ -616,7 +631,7 @@ impl<O: Output> Video<O> {
 				}
 				// A codec may return pictures it held across the keyframe that resumed a
 				// skipped timeline, which no longer have a slot.
-				let floor = buffers.lock().unwrap().front().unwrap().floor;
+				let floor = buffers.lock().front().unwrap().floor;
 				// A picture that doesn't compare with the floor isn't known to precede it.
 				let below = |at: moq_net::Timestamp| {
 					floor.is_some_and(

@@ -48,8 +48,7 @@ moq-net = { workspace = true }
 moq-video = { workspace = true }
 thiserror = { workspace = true }
 # No runtime: the caller runs the player's `Driver` wherever it likes.
-tokio = { workspace = true, features = ["macros", "sync"] }
-tokio-util = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
