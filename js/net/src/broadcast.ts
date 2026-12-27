@@ -46,6 +46,7 @@ class BroadcastState {
 	datagramRequested = new Signal<datagram.Request[]>([]);
 	datagramPending = new Set<datagram.Request>();
 	datagrams = new Map<string, datagram.Producer>();
+	datagramsAdded = new Signal(0);
 	datagramServed = false;
 	pending = new Set<track.Request>();
 	closed = new Once<null>();
@@ -110,6 +111,11 @@ function liveDatagrams(state: BroadcastState, name: string, passive = false): da
 	return passive ? hooks.observeDatagrams(producer) : producer.consume();
 }
 
+function addDatagrams(state: BroadcastState, name: string, producer: datagram.Producer): void {
+	state.datagrams.set(name, producer);
+	state.datagramsAdded.update((revision) => revision + 1);
+}
+
 // Create the datagram track `name`, listed until it ends unless `listed` is false: a session's
 // datagram track riding a stream track's subscription serves a request, not the inventory.
 function createDatagrams(
@@ -132,7 +138,7 @@ function createDatagrams(
 		if (existing?.closed.peek() === undefined && existing) return undefined;
 		producer = new datagram.Producer(name, info);
 		hooks.bindDatagrams(producer, state.closed);
-		state.datagrams.set(name, producer);
+		addDatagrams(state, name, producer);
 		void producer.closed.then(() => {
 			if (state.datagrams.get(name) === producer) state.datagrams.delete(name);
 		});
@@ -159,7 +165,7 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 		return consumer;
 	}
 	const request = hooks.datagramRequest(producer, state.datagramPending);
-	state.datagrams.set(name, producer);
+	addDatagrams(state, name, producer);
 	state.datagramRequested.mutate((requests) => requests.push(request));
 	void producer.closed.then(() => {
 		state.datagramPending.delete(request);
@@ -663,6 +669,7 @@ export class Producer {
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			datagramsAdded: this.#state.datagramsAdded,
 			publishesTrack: (name) => publishes(this.#state, name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),
@@ -901,6 +908,7 @@ export class Consumer {
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			datagramsAdded: this.#state.datagramsAdded,
 			publishesTrack: (name) => publishes(this.#state, name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),

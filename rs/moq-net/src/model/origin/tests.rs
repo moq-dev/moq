@@ -7185,6 +7185,101 @@ async fn a_front_serves_its_sources_datagram_tracks() {
 	));
 }
 
+/// A front's datagram reader follows each route that takes over, holding the front by itself as
+/// a relay's does, and lets it retire once it leaves.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_datagram_reader_follows_route_replacements() {
+	use crate::datagram::{Datagram, Info};
+
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let claim = |hop: u64, cost: u64| {
+		let route = RouteInfo::new()
+			.with_identity(identity(), 0)
+			.with_hops(hops(&[hop]))
+			.with_cost(cost);
+		producer.forward("room/alice", route).unwrap()
+	};
+	let first = claim(10, 9);
+	let pending = consumer.request("room/alice", None);
+	let mut source = broadcast::Info::new().produce();
+	let mut track = source.create_datagrams("audio", Info::default()).unwrap();
+	queued(&first).await.serve(&source);
+	let front = pending.await.unwrap();
+	let mut reader = front.datagrams("audio").unwrap();
+	drop(front);
+
+	let mut claims = vec![first];
+	for cost in [7, 5, 3] {
+		track
+			.write(Datagram::new(crate::Timestamp::unscaled(cost), "old"))
+			.unwrap();
+		assert_eq!(reader.recv().await.unwrap().unwrap().timestamp.value(), cost);
+
+		let next = claim(10 + cost, cost);
+		let replacement = broadcast::Info::new().produce();
+		let mut datagrams = replacement.create_datagrams("audio", Info::default()).unwrap();
+		queued(&next).await.serve(&replacement);
+		// The reader is never polled meanwhile.
+		settle(|| datagrams.priority().is_some()).await;
+		assert_eq!(track.priority(), None);
+		datagrams
+			.write(Datagram::new(crate::Timestamp::unscaled(100 + cost), "new"))
+			.unwrap();
+		assert_eq!(reader.recv().await.unwrap().unwrap().timestamp.value(), 100 + cost);
+		(source, track) = (replacement, datagrams);
+		claims.push(next);
+	}
+
+	assert!(source.is_held());
+	drop(reader);
+	settle(|| !source.is_held()).await;
+	assert_eq!(track.priority(), None);
+}
+
+/// A broadcast that finished its datagram track and went offline ends the reader cleanly, once it
+/// read what was left, while one whose route died waits for the next and ends with the path.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_datagram_reader_ends_with_its_path() {
+	use crate::datagram::{Datagram, Info};
+
+	let producer = origin(1).produce();
+	let publication = producer.route("room", RouteOptions::default()).unwrap();
+	let mut track = publication
+		.broadcast()
+		.create_datagrams("audio", Info::default())
+		.unwrap();
+	let front = producer.consume().request("room", None).await.unwrap();
+	let mut reader = front.datagrams("audio").unwrap();
+	track
+		.write(Datagram::new(crate::Timestamp::unscaled(1), "last"))
+		.unwrap();
+	track.finish();
+	drop(publication);
+	settle(|| front.is_closed()).await;
+	assert_eq!(reader.recv().await.unwrap().unwrap().timestamp.value(), 1);
+	assert!(reader.recv().await.unwrap().is_none());
+	assert!(matches!(
+		front.datagrams("audio"),
+		Err(Error::Stream(crate::StreamError::Unroutable))
+	));
+
+	let publication = producer.route("room", RouteOptions::default()).unwrap();
+	let track = publication
+		.broadcast()
+		.create_datagrams("audio", Info::default())
+		.unwrap();
+	let front = producer.consume().request("room", None).await.unwrap();
+	let mut reader = front.datagrams("audio").unwrap();
+	drop((publication, track));
+	assert!(matches!(
+		reader.recv().await,
+		Err(Error::Stream(crate::StreamError::Unroutable))
+	));
+}
+
 /// A track first subscribed after the front is already serving another still
 /// replays what its source holds, like the first track did.
 #[kio::test]

@@ -1,5 +1,5 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { getter, Once, race, Signal } from "@moq/signals";
 import * as fc from "fast-check";
@@ -5376,4 +5376,73 @@ test("a change of Above moves what a peer's exact claim serves", async () => {
 		answer.close();
 		origin.close();
 	}
+});
+
+// Mirrors `a_datagram_reader_follows_route_replacements` in rs/moq-net/src/model/origin/tests.rs.
+test("a datagram reader follows route replacements", async () => {
+	const clock = new Manual();
+	onTestFinished(clock.install().close);
+	const path = Path.from("room/alice");
+	const origin = new Producer();
+	const request = origin.consume().request(path);
+	const sources: BroadcastProducer[] = [];
+	const claim = (cost: bigint) => {
+		const source = new BroadcastProducer();
+		sources.push(source);
+		const track = defined(source.createDatagrams("audio"));
+		const route = WireRoute.normalize({ identity: IDENTITY, cost });
+		return { source, track, close: serve(origin, path, provider(source), route) };
+	};
+	let current = claim(9n);
+	await settle();
+	const reader = defined(request.active.peek()).datagrams("audio");
+	reader.setPriority(3);
+	const payload = new Uint8Array([1]);
+	try {
+		for (const cost of [7, 5, 3]) {
+			current.track.write({ timestamp: Timestamp.unscaled(cost), payload });
+			expect((await reader.recv())?.timestamp.value).toBe(cost);
+			// One better takes over, though the reader is not reading.
+			const next = claim(BigInt(cost));
+			await clock.advance(Duration.secs(5));
+			expect([current.track.priority.peek(), next.track.priority.peek()]).toEqual([undefined, 3]);
+			next.track.write({ timestamp: Timestamp.unscaled(100 + cost), payload });
+			expect((await reader.recv())?.timestamp.value).toBe(100 + cost);
+			current.close();
+			current = next;
+		}
+		// Its last route gone, the reader ends as the source does.
+		current.close();
+		await settle();
+		expect(request.active.peek()).toBeUndefined();
+		current.source.close();
+		current.track.close();
+		await expect(reader.recv()).rejects.toThrow(StreamError);
+		expect(current.track.priority.peek()).toBeUndefined();
+	} finally {
+		reader.close();
+		request.close();
+		for (const source of sources) source.close();
+		origin.close();
+	}
+});
+
+test("a finished datagram track ends its reader cleanly as its broadcast closes", async () => {
+	onTestFinished(new Manual().install().close);
+	const path = Path.from("room");
+	const origin = new Producer();
+	const publication = origin.route(path);
+	const track = defined(publication.broadcast.createDatagrams("audio"));
+	const request = origin.consume().request(path);
+	await settle();
+	const reader = defined(request.active.peek()).datagrams("audio");
+	track.write({ timestamp: Timestamp.unscaled(1), payload: new Uint8Array([1]) });
+	track.finish();
+	publication.close();
+	await settle();
+	expect((await reader.recv())?.timestamp.value).toBe(1);
+	expect(await reader.recv()).toBeUndefined();
+	reader.close();
+	request.close();
+	origin.close();
 });

@@ -65,6 +65,11 @@ export interface Broadcast {
 	publishesTrack(name: string): boolean;
 	datagrams(name: string): datagram.Consumer;
 	liveDatagrams(name: string): datagram.Consumer | undefined;
+	/**
+	 * Bumped as a track for `liveDatagrams` is added. Never on an origin's front, whose own
+	 * consumers wait for its sources.
+	 */
+	readonly datagramsAdded: Getter<number>;
 	/** Create a datagram track, listed unless `listed` is false, as a session's track riding a stream track's subscription. */
 	createDatagrams(name: string, info: Partial<datagram.Info>, listed?: boolean): datagram.Producer | undefined;
 	requestedDatagrams(): Promise<datagram.Request | undefined>;

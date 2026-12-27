@@ -2609,9 +2609,8 @@ async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
 		.with_peer_acks(true);
 	let broadcast = Info::new().produce();
 	let video = broadcast.create_track("video", track::Info::timed()).unwrap();
-	let consumer = broadcast
-		.consume()
-		.with_stats(session.egress(crate::Path::from_static("live")));
+	let mut consumer = broadcast.consume();
+	consumer.stats = session.egress(crate::Path::from_static("live"));
 	let _meta = consumer.track_meta("video").unwrap().subscribe(None).await.unwrap();
 	let _payload = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 	let _group = video

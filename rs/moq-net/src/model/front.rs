@@ -516,6 +516,11 @@ impl Front {
 		self.serving.map(|(_, candidate)| candidate.route)
 	}
 
+	/// What the attached source's route is, if one is.
+	pub(super) fn serving_candidate(&self) -> Option<Candidate> {
+		self.serving.map(|(_, candidate)| candidate)
+	}
+
 	/// The attached source, if any.
 	pub(super) fn serving(&self) -> Option<u64> {
 		self.serving.map(|(source, _)| source)
@@ -1269,7 +1274,7 @@ impl Front {
 	/// Whether the serving source is a claim whose identity lost the path: its refusal is
 	/// final, since the draft never retries a claim's refusal on another route, and the
 	/// winner's requesters resolve it on a front of their own.
-	fn claim_lost(&self) -> bool {
+	pub(super) fn claim_lost(&self) -> bool {
 		self.superseded && self.serving.is_some_and(|(_, candidate)| candidate.claim)
 	}
 

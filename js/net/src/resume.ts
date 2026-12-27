@@ -54,9 +54,11 @@ import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { type Dispose, type Getter, race, Signal } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import * as broadcast from "./broadcast.ts";
+import type * as datagram from "./datagram.ts";
+import { DatagramFront } from "./datagram_front.ts";
 import { Delivered } from "./delivered.ts";
 import { samePlaced } from "./demand.ts";
-import { Dropped, NotFound, Retry, retry, SessionError, StreamCode, StreamError, sessionClosed } from "./error.ts";
+import { Dropped, NotFound, Retry, retry, StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import {
 	type Ask,
@@ -98,6 +100,7 @@ import { type Kind, keyOf, type Lister, type Tracks, type TracksUpdate } from ".
 import type * as Meta from "./meta.ts";
 import { Queue } from "./queue.ts";
 import { Examined, type Judge, setup } from "./rival.ts";
+import { closing, Incompatible, streamFailed, unroutable } from "./route_error.ts";
 import { Skips } from "./skips.ts";
 import { budget, live, Standby } from "./standby.ts";
 import type { Timescale } from "./time.ts";
@@ -121,14 +124,6 @@ import {
 	withPolicy,
 } from "./window.ts";
 import { type Broadcast as BroadcastWire, type FetchOptions, metaWireOf, registerWire, wireOf } from "./wire.ts";
-
-/** A copy claiming the same content with different metadata: refused rather than reinterpreted. */
-class Incompatible extends Error {
-	constructor(name: string) {
-		super(`track ${name} changed its properties across routes`);
-		this.name = "Incompatible";
-	}
-}
 
 /**
  * Whether `err` is the route failing to deliver rather than judging what it carried, so a new copy
@@ -156,25 +151,6 @@ function sourceFailed(err: Error, source: Source): boolean {
 // the track's verdict. Mirrors the Rust front's `strands`.
 function strands(err: Error, source: Source): boolean {
 	return unroutable(err) && !source.local;
-}
-
-// Whether `err` says the route is going away rather than that it gave up on the copy: its
-// answer is no verdict, and the next route is asked. Mirrors the Rust front's `closing`.
-function closing(err: Error): boolean {
-	if (err instanceof StreamError) return err.code === StreamCode.GoingAway || err.code === StreamCode.SessionClosed;
-	return err instanceof SessionError || sessionClosed(err);
-}
-
-// A source losing its route to the content: only another route continues it. Mirrors the Rust
-// `Error::unroutable`.
-function unroutable(err: Error): boolean {
-	return retry(err) === Retry.Reroute;
-}
-
-// The peer failing one stream on a session that serves on, so no route change follows. Mirrors the
-// Rust `Error::stream_failed`.
-function streamFailed(err: Error): boolean {
-	return err instanceof StreamError && retry(err) === Retry.Same && !closing(err);
 }
 
 // A reset gives up this delivery, without judging the group's content.
@@ -4945,6 +4921,8 @@ export class Front {
 	#info = new Map<string, { info: track.Info; source: number }>();
 	/** Bumped whenever the source changes, so an answer from a replaced one is dropped. */
 	#changed = new Signal(0);
+	/** The datagram tracks read through it, which hold no cached copies to splice. */
+	readonly #datagrams = new DatagramFront();
 	/** Bumped each time the table moves while the same route still wins; see {@link moved}. */
 	#moves = new Signal(0);
 	/** Bumped whenever a reader subscribes a copy, which may judge a fetched group; see {@link FetchExpiry}. */
@@ -5203,6 +5181,7 @@ export class Front {
 			if (watch) this.#endDetour(logical, watch, false);
 			this.#splice(logical, source);
 		}
+		this.#datagrams.serve(source);
 		this.#wakeWatches();
 		previous?.release();
 	}
@@ -5218,6 +5197,7 @@ export class Front {
 	moved(): void {
 		this.#moves.update((n) => n + 1);
 		for (const route of this.#everyRoute()) this.#unstrand(route);
+		this.#datagrams.moved();
 	}
 
 	// Ask the serving source again for the read stranded on `route`, if any; see `moved`.
@@ -5249,6 +5229,7 @@ export class Front {
 		this.#retired();
 		// A track a standby moved keeps reading its alternate.
 		for (const route of this.#everyRoute()) if (!this.#watches.get(route)?.detour) route.park();
+		this.#datagrams.serve(undefined);
 		this.#wakeWatches();
 		previous.release();
 	}
@@ -5259,6 +5240,7 @@ export class Front {
 		this.#concluded = true;
 		this.#concludedOnce.resolve();
 		for (const route of this.#everyRoute()) route.conclude();
+		this.#datagrams.conclude();
 		// A concluded route serves nothing new: its readers follow the copy they read to its end.
 		for (const [route, watch] of [...this.#watches]) this.#endDetour(route, watch, false);
 		for (const dispose of this.#probes.values()) dispose();
@@ -5926,15 +5908,14 @@ export class Front {
 		return this.#source?.wire.publishesTrack(name) ?? false;
 	}
 
-	/** Join the serving source's live datagram track; it holds no cached route copies. */
-	datagrams(name: string): import("./datagram.ts").Consumer {
-		if (!this.#source) throw new NotFound(`datagram track ${name}`);
-		return this.#source.wire.datagrams(name);
+	/** Read a datagram track live from each source in turn. */
+	datagrams(name: string): datagram.Consumer {
+		return this.#datagrams.join(name);
 	}
 
 	/** Join an already present datagram track without opening a request. */
-	liveDatagrams(name: string): import("./datagram.ts").Consumer | undefined {
-		return this.#source?.wire.liveDatagrams(name);
+	liveDatagrams(name: string): datagram.Consumer | undefined {
+		return this.#datagrams.observe(name);
 	}
 
 	// Wait for the source to change, or `signal` to abort.

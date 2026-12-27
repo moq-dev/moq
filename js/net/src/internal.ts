@@ -5,7 +5,7 @@
  *
  * @module
  */
-import { Duration, type Instant } from "@moq/clock";
+import { type Clock, Duration, type Instant } from "@moq/clock";
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
@@ -44,6 +44,33 @@ import type { Advertised, Advertisements, FetchState } from "./wire.ts";
 
 /** A null {@link Live.max}, one millisecond beyond every safe finite budget. */
 export const NO_MAX_DELAY = 2 ** 53;
+
+/** A datagram as a consumer dequeues it. */
+export interface DatagramEntry {
+	datagram: datagram.Datagram;
+	/** The key a legacy hop delivered it under, if one did. */
+	wire?: bigint;
+	/** When it was written, on `clock`, the one its track captured. */
+	written: Instant;
+	clock: Clock;
+}
+
+/** The read side of a datagram consumer whose source a front replaces; see `datagram_front.ts`. */
+export interface DatagramRoute {
+	/** `undefined` for an observer. */
+	readonly priority: number | undefined;
+	/** The track's properties once any source accepted it, else how it ended. */
+	peek(): datagram.Info | Error | null | undefined;
+	/** Wait for anything {@link peek} depends on to change, or `closed`. */
+	answer(closed: GetPromise<Error | null>): Promise<void>;
+	next(closed: GetPromise<Error | null>): Promise<DatagramEntry | undefined>;
+	setPriority(value: number): void;
+	/** Another reader at the same position. */
+	copy(passive: boolean): DatagramRoute;
+	/** Whether both read one track of one front. */
+	same(other: DatagramRoute): boolean;
+	close(): void;
+}
 
 /** A datagram track's properties as the stream track info a wire answers with: no groups, so no age, refresh, or compression. */
 export function datagramTrackInfo(info: datagram.Info): Info {
@@ -1226,11 +1253,13 @@ interface Hooks {
 	/** Write a datagram a legacy hop delivered under `wire`, so a hop to the same kind of peer sends that key again. */
 	writeDatagramWire: (producer: datagram.Producer, datagram: datagram.Datagram, wire: bigint) => void;
 	/** The next datagram with the key a legacy hop delivered it under, if one did. */
-	recvDatagramWire: (
-		consumer: datagram.Consumer,
-	) => Promise<{ datagram: datagram.Datagram; wire?: bigint; written: Instant } | undefined>;
+	recvDatagramWire: (consumer: datagram.Consumer) => Promise<DatagramEntry | undefined>;
 	/** Recheck a dequeued datagram on its track's clock after transport backpressure. */
-	datagramExpired: (consumer: datagram.Consumer, entry: { written: Instant }) => boolean;
+	datagramExpired: (entry: DatagramEntry) => boolean;
+	/** A consumer of `name` reading whichever source a front serves it from. */
+	routedDatagrams: (name: string, route: DatagramRoute) => datagram.Consumer;
+	/** The track's properties once accepted, else how it ended, or undefined while it is unanswered. */
+	peekDatagrams: (consumer: datagram.Consumer) => datagram.Info | Error | null | undefined;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */

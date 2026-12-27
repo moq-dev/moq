@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{NodeId, util::SendCell};
 
-use super::resume;
+use super::{datagram, resume};
 
 /// The relays a copy came through, its source's first.
 pub(crate) type Relays = Arc<[NodeId]>;
@@ -95,6 +95,7 @@ pub(crate) struct Via(Source);
 enum Source {
 	Copy(Told),
 	Front(resume::Consumer),
+	Datagrams(datagram::Reading),
 }
 
 impl Via {
@@ -106,6 +107,11 @@ impl Via {
 		Self(Source::Front(routes))
 	}
 
+	/// Follows a datagram track's reader across the sources its front moves it between.
+	pub(super) fn datagrams(reading: datagram::Reading) -> Self {
+		Self(Source::Datagrams(reading))
+	}
+
 	/// The relays the track comes through now, none while its upstream has yet to say, waking
 	/// `waiter` once that may have changed.
 	pub(crate) fn read(&self, waiter: &kio::Waiter) -> Option<Relays> {
@@ -114,6 +120,7 @@ impl Via {
 			via = match via.0 {
 				Source::Copy(told) => return told.read(waiter),
 				Source::Front(routes) => routes.via(waiter)?.via()?,
+				Source::Datagrams(reading) => reading.via(waiter)?,
 			};
 		}
 		None

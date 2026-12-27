@@ -6,7 +6,7 @@
 import { Clock, Duration, type Instant } from "@moq/clock";
 import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "./error.ts";
-import { hooks } from "./internal.ts";
+import { type DatagramEntry, type DatagramRoute, hooks } from "./internal.ts";
 import { Queue } from "./queue.ts";
 import { rescale } from "./rescale.ts";
 import { Timescale, type Timestamp } from "./time.ts";
@@ -145,7 +145,7 @@ async function info(state: State, local?: GetPromise<Error | null>): Promise<Inf
 	}
 }
 
-let consume: (name: string, state: State, cursor?: bigint, priority?: number | null) => Consumer;
+let consume: (name: string, from: State | DatagramRoute, cursor?: bigint, priority?: number | null) => Consumer;
 let accept: (producer: Producer, properties: Partial<Info>) => Producer;
 
 // The properties a producer is built with while a request for it waits to be accepted. Not
@@ -309,42 +309,63 @@ export class Request {
 	}
 }
 
-/** Reads datagrams in arrival order, live from when this consumer was created. */
+/**
+ * Reads datagrams in arrival order, live from when this consumer was created.
+ *
+ * One from an origin follows the route serving its broadcast: when another takes over, it reads
+ * live from that one instead, and it waits while none serves.
+ */
 export class Consumer {
 	/** The track's name within its broadcast. */
 	readonly name: string;
-	#state: State;
-	#cursor: bigint;
+	// The track itself, or on an origin's front the route to whichever source serves it.
+	#from: State | DatagramRoute;
+	#cursor = 0n;
 	#closed = new Once<Error | null>();
 	#priority: Signal<number>;
 
-	private constructor(name: string, state: State, cursor?: bigint, value: number | null = 0) {
+	private constructor(name: string, from: State | DatagramRoute, cursor?: bigint, value: number | null = 0) {
 		this.name = name;
-		this.#state = state;
-		this.#cursor = cursor ?? state.offset + BigInt(state.buffer.length);
+		this.#from = from;
 		this.#priority = new Signal(value ?? 0);
-		if (state.closed.peek() === undefined || cursor !== undefined) {
-			state.countUnread(this.#cursor, 1);
-			state.consumers.set(this, value ?? undefined);
-			state.updatePriority();
+		if (!(from instanceof State)) return;
+		this.#cursor = cursor ?? from.offset + BigInt(from.buffer.length);
+		if (from.closed.peek() === undefined || cursor !== undefined) {
+			from.countUnread(this.#cursor, 1);
+			from.consumers.set(this, value ?? undefined);
+			from.updatePriority();
 		}
 	}
 	static {
-		consume = (name, state, cursor, priority) => new Consumer(name, state, cursor, priority);
+		consume = (name, from, cursor, priority) => new Consumer(name, from, cursor, priority);
+		hooks.routedDatagrams = (name, route) => consume(name, route);
 		hooks.recvDatagramWire = (consumer) => consumer.#next();
-		hooks.datagramExpired = (consumer, entry) => expired(entry, consumer.#state.clock.now());
+		hooks.datagramExpired = (entry) => expired(entry, entry.clock.now());
 		hooks.datagramPriority = (consumer) => consumer.#priority;
 		hooks.datagramClosed = (consumer) => consumer.#closed;
-		hooks.datagramSameTrack = (a, b) => a.#state === b.#state;
-		hooks.observeDatagramConsumer = (consumer) => {
-			if (consumer.#closed.peek() !== undefined) throw new Error("datagram consumer is closed");
-			return consume(consumer.name, consumer.#state, consumer.#cursor, null);
+		hooks.peekDatagrams = (consumer) => {
+			const from = consumer.#from;
+			return from instanceof State ? (from.info.peek() ?? from.closed.peek()) : from.peek();
 		};
+		hooks.datagramSameTrack = (a, b) => {
+			const [x, y] = [a.#from, b.#from];
+			return x instanceof State || y instanceof State ? x === y : x.same(y);
+		};
+		hooks.observeDatagramConsumer = (consumer) => consumer.#clone(true);
 	}
 
 	/** The track's publisher properties, once accepted. */
-	info(): Promise<Info> {
-		return info(this.#state, this.#closed);
+	async info(): Promise<Info> {
+		const from = this.#from;
+		if (from instanceof State) return info(from, this.#closed);
+		for (;;) {
+			const answer = from.peek();
+			if (answer && !(answer instanceof Error)) return answer;
+			const left = this.#closed.peek();
+			if (left !== undefined) throw left ?? new StreamError(StreamCode.Cancel);
+			if (answer !== undefined) throw answer ?? new Error("datagram track closed before its info");
+			await from.answer(this.#closed);
+		}
 	}
 
 	/** This consumer's subscriber priority. */
@@ -355,16 +376,31 @@ export class Consumer {
 	/** Change this consumer's priority, higher first. */
 	setPriority(value: number): void {
 		this.#priority.set(priority(value));
-		if (!this.#state.consumers.has(this)) return;
-		this.#state.consumers.set(this, value);
-		this.#state.updatePriority();
+		const from = this.#from;
+		if (!(from instanceof State)) {
+			if (this.#closed.peek() === undefined) from.setPriority(value);
+			return;
+		}
+		if (!from.consumers.has(this)) return;
+		from.consumers.set(this, value);
+		from.updatePriority();
 	}
 
 	/** Another consumer at the same position and priority. */
 	clone(): Consumer {
+		const from = this.#from;
+		const passive =
+			from instanceof State
+				? from.consumers.has(this) && from.consumers.get(this) === undefined
+				: from.priority === undefined;
+		return this.#clone(passive);
+	}
+
+	#clone(passive: boolean): Consumer {
 		if (this.#closed.peek() !== undefined) throw new Error("datagram consumer is closed");
-		const passive = this.#state.consumers.has(this) && this.#state.consumers.get(this) === undefined;
-		return consume(this.name, this.#state, this.#cursor, passive ? null : this.#priority.peek());
+		const from = this.#from;
+		const value = passive ? null : this.#priority.peek();
+		return consume(this.name, from instanceof State ? from : from.copy(passive), this.#cursor, value);
 	}
 
 	/** Read the next datagram as a copy this consumer owns, skipping any dropped by the bounded shared buffer. */
@@ -372,14 +408,15 @@ export class Consumer {
 		return (await this.#next())?.datagram;
 	}
 
-	async #next(): Promise<Pick<Stored, "datagram" | "wire" | "written"> | undefined> {
+	async #next(): Promise<DatagramEntry | undefined> {
+		const state = this.#from;
+		if (!(state instanceof State)) return state.next(this.#closed);
 		for (;;) {
 			const local = this.#closed.peek();
 			if (local !== undefined) {
 				if (local) throw local;
 				return;
 			}
-			const state = this.#state;
 			const closed = state.closed.peek();
 			if (closed instanceof Error) throw closed;
 			this.#cursor = max(this.#cursor, state.offset);
@@ -406,6 +443,7 @@ export class Consumer {
 					datagram: { timestamp, payload: payload.slice() },
 					wire: stored.wire,
 					written: stored.written,
+					clock: state.clock,
 				};
 			}
 			if (closed !== undefined) return;
@@ -417,10 +455,15 @@ export class Consumer {
 	close(error?: Error): void {
 		if (this.#closed.peek() !== undefined) return;
 		this.#closed.set(error ?? null);
-		if (this.#state.consumers.delete(this)) {
-			this.#state.countUnread(this.#cursor, -1);
-			this.#state.trim(this.#state.clock.now());
+		const from = this.#from;
+		if (!(from instanceof State)) {
+			from.close();
+			return;
 		}
-		this.#state.updatePriority();
+		if (from.consumers.delete(this)) {
+			from.countUnread(this.#cursor, -1);
+			from.trim(from.clock.now());
+		}
+		from.updatePriority();
 	}
 }
