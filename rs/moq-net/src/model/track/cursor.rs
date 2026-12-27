@@ -3869,6 +3869,7 @@ impl Cursor {
 			options: group::Fetch {
 				priority,
 				frame_start: 0,
+				..Default::default()
 			},
 			end: None,
 		};

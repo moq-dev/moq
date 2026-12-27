@@ -1968,7 +1968,8 @@ test("lite draft-07: updates taken together place the frame bounds once", async 
 		version,
 		gated: true,
 		frames: ["a", "b", "c"],
-		ranges: [partial(0n)],
+		// A lone slice of one group is fetched rather than subscribed.
+		ranges: [partial(0n), partial(1000n)],
 	});
 	const starts = spyOn(subscribeModule, "positionFrames");
 	const stops = spyOn(subscribeModule, "positionStops");
@@ -1978,16 +1979,16 @@ test("lite draft-07: updates taken together place the frame bounds once", async 
 		await sub.parked;
 		const flood = await Writer.collect(version, async (w) => {
 			for (let i = 1n; i <= UPDATES; i++)
-				// Each odd group's range is retired by the next update.
+				// Each odd group's range, whose Range ID follows the first two, is retired by the next update.
 				await new SubscribeUpdate({
 					priority: 0,
-					remove: i % 2n === 0n ? [i - 1n] : [],
+					remove: i % 2n === 0n ? [i] : [],
 					ranges: [partial(i)],
 				}).encode(w, version);
 		});
 		await sub.client.writer.write(flood);
 		await settle();
-		expect(sub.track.subscription.peek()?.ranges).toHaveLength(1 + Number(UPDATES / 2n));
+		expect(sub.track.subscription.peek()?.ranges).toHaveLength(2 + Number(UPDATES / 2n));
 		expect([starts.mock.calls.length, stops.mock.calls.length]).toEqual([0, 0]);
 
 		sub.release();

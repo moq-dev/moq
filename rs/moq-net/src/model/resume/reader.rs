@@ -1627,6 +1627,7 @@ impl Reader {
 			recovering: false,
 			filled,
 			priority: self.mirrored.policy().priority,
+			frame_end: None,
 			attempts: None,
 			stale_under: None,
 		})

@@ -21,7 +21,7 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { Producer, Subscriber, Subscription } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { DataType, StreamId } from "./stream.ts";
-import { ALPN_07 } from "./version.ts";
+import { ALPN_06, ALPN_07 } from "./version.ts";
 
 const manual = useManualClock();
 
@@ -95,6 +95,8 @@ async function fanned(count: number, viewers: number, via: "session" | "front" =
 			asked.filter((written) => written.first === StreamId.Subscribe).map((written) => written.bytes),
 		/** How many groups the publisher sent the relay. */
 		groups: () => sent.filter((written) => written.first === DataType.Group).length,
+		/** The size of each group stream the publisher sent the relay. */
+		sizes: () => sent.filter((written) => written.first === DataType.Group).map((written) => written.bytes),
 		async close() {
 			for (const remote of remotes) remote.close();
 			broadcast.close();
@@ -425,3 +427,121 @@ test.each([false, true])(
 		}
 	},
 );
+
+/** Write group `key` as a small frame and two large ones, `payload(index)` each. */
+function writeHeavy(track: Producer, key: number): void {
+	const group = track.appendGroup({ payload: payload(0), timestamp: Timestamp.fromMillis(key) });
+	for (const index of [1, 2]) group.writeFrame({ payload: payload(index), timestamp: Timestamp.fromMillis(key) });
+	group.finishAt(BigInt(key) + 1n);
+}
+
+const HEAVY = 8192;
+const payload = (index: number) => new Uint8Array(index === 0 ? 16 : HEAVY).fill(index + 1);
+
+/** Fetch the first `limit` frames of group `key`, or all of it, returning each frame's size. */
+async function fetchSizes(remote: BroadcastConsumer, key: bigint, frameLimit?: number) {
+	const group = await timeout(STALL, remote.track("video").fetchGroup(key, { frameLimit }));
+	const sizes: number[] = [];
+	for (;;) {
+		const frame = await timeout(STALL, group.readFrame());
+		if (!frame) break;
+		expect(frame.payload).toEqual(payload(sizes.length));
+		sizes.push(frame.payload.length);
+	}
+	expect(group.done).toBe(true);
+	expect(await timeout(STALL, group.closed)).toBeNull();
+	return sizes;
+}
+
+// A frame limit crosses the relay, so the publisher sends the first frame alone, and the slice the
+// relay got never stands in for the group: a later fetch of all of it, or of more, asks again.
+// Mirrors the Rust `a_frame_limit_crosses_the_relay`.
+test.each(["session", "front"] as const)("fetch fanout: a frame limit crosses the relay, via %s", async (via) => {
+	using clock = manual();
+	const chain = await fanned(0, 1, via);
+	try {
+		for (let key = 0; key < 3; key++) writeHeavy(chain.track, key);
+		expect(await clock.drive(fetchSizes(chain.viewers[0], 1n, 1))).toEqual([16]);
+		await clock.advance(SECOND);
+		expect(chain.subscribes()).toHaveLength(1);
+		expect(chain.sizes()).toHaveLength(1);
+		expect(chain.sizes()[0]).toBeLessThan(HEAVY);
+
+		expect(await clock.drive(fetchSizes(chain.viewers[0], 1n, 2))).toEqual([16, HEAVY]);
+		await clock.advance(SECOND);
+		expect(chain.sizes()[1]).toBeGreaterThan(HEAVY);
+		expect(chain.sizes()[1]).toBeLessThan(2 * HEAVY);
+
+		expect(await clock.drive(fetchSizes(chain.viewers[0], 1n))).toEqual([16, HEAVY, HEAVY]);
+		await clock.advance(SECOND);
+		expect(chain.sizes()[2]).toBeGreaterThan(2 * HEAVY);
+	} finally {
+		await chain.close();
+	}
+});
+
+// An open subscription brings whole groups, so a limited fetch of one it does not hold asks on its own.
+test("fetch fanout: a limited fetch never fills through an open subscription", async () => {
+	using clock = manual();
+	const chain = await fanned(0, 1);
+	try {
+		for (let key = 0; key < 3; key++) writeHeavy(chain.track, key);
+		const live = chain.viewers[0].track("video").subscribe();
+		expect((await clock.drive(timeout(STALL, live.recvGroup())))?.start).toBe(2n);
+		await clock.advance(SECOND);
+		const before = chain.sizes().length;
+
+		expect(await clock.drive(fetchSizes(chain.viewers[0], 0n, 1))).toEqual([16]);
+		await clock.advance(SECOND);
+		const fetched = chain.sizes().slice(before);
+		expect(fetched).toHaveLength(1);
+		expect(fetched[0]).toBeLessThan(HEAVY);
+		live.close();
+	} finally {
+		await chain.close();
+	}
+});
+
+// Concurrent fetches share a stream only where it brings all either asked for.
+test("fetch fanout: a whole fetch never joins one limited to the first frames", async () => {
+	using clock = manual();
+	const chain = await fanned(0, 1);
+	try {
+		for (let key = 0; key < 2; key++) writeHeavy(chain.track, key);
+		const [first, whole] = await clock.drive(
+			Promise.all([fetchSizes(chain.viewers[0], 0n, 1), fetchSizes(chain.viewers[0], 0n)]),
+		);
+		expect(first).toEqual([16]);
+		expect(whole).toEqual([16, HEAVY, HEAVY]);
+	} finally {
+		await chain.close();
+	}
+});
+
+// A group a limited fetch names before it is written is waited for, as a whole one is.
+test("fetch fanout: a limited fetch waits for a group yet to be written", async () => {
+	using clock = manual();
+	const chain = await fanned(0, 1);
+	try {
+		writeHeavy(chain.track, 0);
+		const fetching = fetchSizes(chain.viewers[0], 1n, 1);
+		await clock.advance(SECOND);
+		writeHeavy(chain.track, 1);
+		expect(await clock.drive(fetching)).toEqual([16]);
+	} finally {
+		await chain.close();
+	}
+});
+
+// A wire that asks for no part of a group brings all of it, and the reader still stops at its limit.
+test("fetch fanout: a limited fetch over a lite-06 upstream reads no further", async () => {
+	using clock = manual();
+	const chain = await fanned(0, 1, "session", ALPN_06);
+	try {
+		for (let key = 0; key < 2; key++) writeHeavy(chain.track, key);
+		expect(await clock.drive(fetchSizes(chain.viewers[0], 0n, 1))).toEqual([16]);
+		expect(await clock.drive(fetchSizes(chain.viewers[0], 1n))).toEqual([16, HEAVY, HEAVY]);
+	} finally {
+		await chain.close();
+	}
+});

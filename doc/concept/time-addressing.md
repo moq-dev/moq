@@ -33,6 +33,8 @@ To read from the oldest retained history, use `Start::Oldest` (Rust) or omit `st
 
 When you know the exact group start, fetch it directly: `track.fetch_group(4000, None).await` in [Rust](/lib/rs/moq-net) or `await track.fetchGroup(4000n)` in [TypeScript](/lib/js/net). Exact fetches require the group's exact start timestamp (`4500` will not match `4000`).
 
+To read only the start of a group, such as a video group's keyframe, limit the fetch to its first frames: `group::Fetch::default().with_frame_limit(NonZeroU64::new(1))` in Rust or `track.fetchGroup(4000n, { frameLimit: 1 })` in TypeScript. Relays and archives send only those frames of it; a peer older than `moq-lite-07` sends the whole group.
+
 ## Publish a timeline
 
 - Start each group at an independent decode point (a keyframe or full snapshot).

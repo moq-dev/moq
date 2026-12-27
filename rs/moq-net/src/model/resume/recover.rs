@@ -42,6 +42,8 @@ pub(in super::super) struct Recover {
 	pub(super) filled: Option<Duration>,
 	/// Last reader priority, retained if the subscriber releases the group.
 	pub(super) priority: i8,
+	/// The frame a bounded fetch stops before, which every route it moves to is asked up to.
+	pub(super) frame_end: Option<u64>,
 	/// Charge at issue, even when a reset arrives before the first frame.
 	pub(super) attempts: Option<(u64, u8)>,
 	/// The budget the group went stale under while waiting for a copy to continue it, which
@@ -73,6 +75,7 @@ impl Clone for Recover {
 			recovering: false,
 			filled: self.filled,
 			priority: self.priority,
+			frame_end: self.frame_end,
 			attempts: self.attempts,
 			stale_under: None,
 		}
@@ -585,11 +588,16 @@ impl Recover {
 	fn ask(&mut self, generation: u64, serving: &track::Consumer, index: u64) -> Fetch {
 		self.news = self.route.consumer().read().news;
 		self.attempts = Some((generation, self.charged(generation) + 1));
-		let options = group::Fetch {
-			frame_start: index,
-			priority: self.priority,
+		let request = track::FetchOptions {
+			options: group::Fetch {
+				frame_start: index,
+				priority: self.priority,
+				..Default::default()
+			},
+			// A reader that lifted its cap reads on past the frames first asked for.
+			end: self.frame_end.filter(|end| *end > index),
 		};
-		Fetch::Pending(Box::new(serving.fetch_group(self.key, options).into_inner()))
+		Fetch::Pending(Box::new(serving.fetch_frames(self.key, request).into_inner()))
 	}
 
 	/// Ask `serving` for the rest of the group from frame `index`, unless told not to `ask`, and

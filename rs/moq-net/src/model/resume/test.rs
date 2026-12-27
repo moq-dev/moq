@@ -2489,6 +2489,47 @@ fn a_finished_tracks_fetch_moves_off_a_dying_route() {
 	}
 }
 
+/// A fetch limited to the first frames asks the next route for those left of them alone, and once
+/// it has them, losing its route costs it nothing.
+#[test]
+#[cfg(feature = "async")]
+fn a_limited_fetch_moves_routes_up_to_its_limit() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+	open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let limit = |limit| group::Fetch::default().with_frame_limit(std::num::NonZeroU64::new(limit));
+	let fetch = |options| {
+		logical
+			.consume()
+			.fetch_group(0, options)
+			.now_or_never()
+			.unwrap()
+			.unwrap()
+	};
+	let mut one = fetch(limit(1));
+	let mut two = fetch(limit(2));
+	assert_eq!(read(&mut one), Some(b"a".to_vec()));
+	assert_eq!(read(&mut two), Some(b"a".to_vec()));
+
+	let b = copy();
+	let requests = b.requests();
+	routes.serve(b.consume());
+	open.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+	assert_eq!(read(&mut one), None);
+	assert!(two.read_frame().now_or_never().is_none());
+	let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+	assert_eq!((request.frame_start(), request.frame_end()), (1, Some(2)));
+	let mut rest = request.accept(None).unwrap().expect("a group");
+	rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+	rest.finish().unwrap();
+	assert_eq!(read(&mut two), Some(b"b".to_vec()));
+	assert_eq!(read(&mut two), None);
+	assert!(requests.requested_fill_group().now_or_never().is_none());
+}
+
 /// A fetch of a finished track goes to the copy it ended on, which caches what the
 /// copy rerouted after the end does not, and to the rerouted copy only once that one
 /// failed.

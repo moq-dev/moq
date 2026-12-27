@@ -1274,8 +1274,8 @@ impl Scan {
 				&& let Some((seq, at)) = self.unread.pop_front()
 			{
 				let placed = &self.queued[(seq - self.listed) as usize].held[at];
-				let fetch = self.root.probe(&placed.source.track, placed.key, "size").into_inner();
-				self.reading.push((seq, at, Probe::Fetch(fetch)));
+				let probe = self.root.probe_first(&placed.source.track, placed.key, "size");
+				self.reading.push((seq, at, probe));
 			}
 			let mut read = Vec::new();
 			self.reading
@@ -1672,8 +1672,8 @@ impl Run {
 				if second.is_none() && group.end().is_none_or(|end| end == header.timestamp.value()) {
 					scan.count_probes(1)?;
 					let source = self.source.as_ref().expect("opened above");
-					let fetch = scan.root.probe(&source.track, group.start, "marker").into_inner();
-					self.step = Step::Marker(Probe::Fetch(fetch), group.clone(), *format, *header);
+					let probe = scan.root.probe_first(&source.track, group.start, "marker");
+					self.step = Step::Marker(probe, group.clone(), *format, *header);
 					return Poll::Ready(Ok(Ran::On));
 				}
 				let mut first = First::header(group.start, *header);

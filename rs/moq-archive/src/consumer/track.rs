@@ -847,6 +847,7 @@ impl Fill {
 	/// which one GET then takes with the table.
 	fn takes(&self, start: Start, index: &Index) -> bool {
 		self.payload
+			&& self.groups.frame_end(self.groups.end().saturating_sub(1)).is_none()
 			&& start.0 >= self.groups.start().group
 			&& index.after(start).is_some_and(|next| next.0 <= self.groups.end())
 	}
@@ -1024,9 +1025,9 @@ async fn load<S: ObjectStore>(
 	found(object::open(shared, index, path, start, timed, whole).await)
 }
 
-fn found(read: Result<Option<Object>>) -> std::result::Result<Object, Read> {
+fn found<T>(read: Result<Option<T>>) -> std::result::Result<T, Read> {
 	match read {
-		Ok(Some(object)) => Ok(object),
+		Ok(Some(read)) => Ok(read),
 		Ok(None) => Err(Read::Missing),
 		Err(_) => Err(Read::Failed),
 	}
@@ -1087,7 +1088,8 @@ async fn serve_open<S: ObjectStore>(
 	sequence: u64,
 	frame: u64,
 ) -> bool {
-	let first = read_chunk(shared, index, sequence, frame, fill.payload);
+	let frame_end = fill.frame_end(sequence);
+	let first = read_chunk(shared, index, sequence, frame, frame_end, fill.payload);
 	let mut frames = match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(first)).await {
 		Either::Left(_) => return true,
 		Either::Right((Ok(frames), _)) => frames,
@@ -1104,7 +1106,7 @@ async fn serve_open<S: ObjectStore>(
 		fill.drop_groups(key..key + 1);
 		return true;
 	};
-	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
+	let Ok(Some(mut producer)) = fill.accept_bounded(sequence, None) else {
 		return true;
 	};
 	// The first frame makes a backfill discoverable to its reader.
@@ -1120,7 +1122,7 @@ async fn serve_open<S: ObjectStore>(
 		fill.unwanted(key).await;
 		while let Ok(true) = demand.wanted_changed().await {}
 	};
-	let replay = replay_open(shared, index, progress, &mut producer, frames, fill.payload);
+	let replay = replay_open(shared, index, progress, &mut producer, frames, frame_end, fill.payload);
 	let result = match future::select(std::pin::pin!(unwanted), std::pin::pin!(replay)).await {
 		Either::Left(_) => None,
 		Either::Right((result, _)) => Some(result),
@@ -1137,12 +1139,15 @@ async fn serve_open<S: ObjectStore>(
 	true
 }
 
+/// Write the open group as storage gains its frames, up to `frame_end`, and return its end if it
+/// ended first.
 async fn replay_open<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	progress: &kio::Consumer<Progress>,
 	producer: &mut group::Producer,
 	mut frames: std::vec::IntoIter<Frame>,
+	frame_end: Option<u64>,
 	payload: bool,
 ) -> Result<Option<u64>> {
 	let sequence = producer.start;
@@ -1157,6 +1162,9 @@ async fn replay_open<S: ObjectStore>(
 			write(producer, frame, timestamp)?;
 		}
 		let next = producer.frame_count() as u64;
+		if frame_end.is_some_and(|end| next >= end) {
+			return Ok(None);
+		}
 		let state = progress
 			.wait(|state| match **state {
 				Progress::Open(frames) if frames <= next => Poll::Pending,
@@ -1169,7 +1177,7 @@ async fn replay_open<S: ObjectStore>(
 		{
 			return Ok(end);
 		}
-		frames = read_chunk(shared, index, sequence, next, payload)
+		frames = read_chunk(shared, index, sequence, next, frame_end, payload)
 			.await
 			.map_err(|read| match read {
 				Read::Missing => moq_net::Error::from(moq_net::StreamError::NotFound),
@@ -1181,12 +1189,14 @@ async fn replay_open<S: ObjectStore>(
 	}
 }
 
-/// Read a single object's remaining frames, so a slow rider holds at most one object ahead.
+/// Read a single object's remaining frames before `frame_end`, so a slow rider holds at most one
+/// object ahead.
 async fn read_chunk<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	sequence: u64,
 	frame: u64,
+	frame_end: Option<u64>,
 	payload: bool,
 ) -> std::result::Result<std::vec::IntoIter<Frame>, Read> {
 	let (holding, timed) = {
@@ -1195,18 +1205,28 @@ async fn read_chunk<S: ObjectStore>(
 	};
 	let (start, path) = holding.ok_or(Read::Missing)?;
 	// An object starting with the newest group holds nothing else.
-	let object = load(shared, index, start, &path, timed, payload && start.0 == sequence).await?;
+	let whole = payload && frame_end.is_none() && start.0 == sequence;
+	let object = load(shared, index, start, &path, timed, whole).await?;
 	let table = &object.table;
 	let position = table
 		.entries
 		.iter()
 		.position(|entry| entry.sequence == sequence)
 		.ok_or(Read::Missing)?;
+	let first = table.first(position);
 	let skip = frame
-		.checked_sub(table.first(position))
+		.checked_sub(first)
 		.and_then(|skip| usize::try_from(skip).ok())
 		.filter(|skip| *skip <= table.entries[position].frames.len())
 		.ok_or(Read::Missing)?;
+	if let Some(end) = frame_end {
+		let end = within(end, first, table.entries[position].frames.len());
+		return Ok(
+			read_frames(shared, index, &object, position, skip..end.max(skip), payload)
+				.await?
+				.into_iter(),
+		);
+	}
 	let object = match payload {
 		true => found(object::read(shared, index, object, position..position + 1, |_| false).await)?,
 		false => object,
@@ -1216,6 +1236,37 @@ async fn read_chunk<S: ObjectStore>(
 		.skip(skip)
 		.collect::<Vec<_>>()
 		.into_iter())
+}
+
+/// Where frame `index` of a group falls among the `len` an object holds of it from `first` on.
+fn within(index: u64, first: u64, len: usize) -> usize {
+	usize::try_from(index.saturating_sub(first)).map_or(len, |at| at.min(len))
+}
+
+/// The frames `wanted` of the entry at `position` alone, their headers unless `payload`.
+async fn read_frames<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	object: &Object,
+	position: usize,
+	wanted: ops::Range<usize>,
+	payload: bool,
+) -> std::result::Result<Vec<Frame>, Read> {
+	match payload {
+		true => found(object::read_frames(shared, index, object, position, wanted).await),
+		false => Ok(object
+			.frames(position, false)
+			.skip(wanted.start)
+			.take(wanted.len())
+			.collect()),
+	}
+}
+
+/// The index past the last frame of group `sequence` that `object` holds, if it holds any of it.
+fn reaches(object: &Object, sequence: u64) -> Option<u64> {
+	let table = &object.table;
+	let position = table.entries.iter().position(|entry| entry.sequence == sequence)?;
+	Some(table.first(position) + table.entries[position].frames.len() as u64)
 }
 
 /// Append one stored frame, its header alone when it was read without its payload.
@@ -1241,6 +1292,7 @@ async fn serve_stored<S: ObjectStore>(
 	ended: bool,
 ) -> bool {
 	let frame = fill.frame_start(sequence);
+	let frame_end = fill.frame_end(sequence);
 	let (holding, after, timed, timescale) = {
 		let index = index.lock().unwrap();
 		// A timed group is read from its first object even for a tail: one whose stored
@@ -1281,7 +1333,14 @@ async fn serve_stored<S: ObjectStore>(
 		match future::select(unwanted, std::pin::pin!(load)).await {
 			// Every reader narrowed past it: the fill moves on to the groups it still owes.
 			Either::Left(_) => return true,
-			Either::Right((Ok(object), _)) => objects.push(object),
+			Either::Right((Ok(object), _)) => {
+				let reached = reaches(&object, sequence);
+				objects.push(object);
+				// The objects continuing the group past what is asked are left unread.
+				if frame_end.is_some_and(|end| reached.is_some_and(|reached| reached >= end)) {
+					break;
+				}
+			}
 			// Without its table no key up to the next object can be answered, and keys are
 			// timestamps, so asking for each alone would read it again thousands of times.
 			Either::Right((Err(read), _)) => {
@@ -1365,8 +1424,13 @@ async fn serve_stored<S: ObjectStore>(
 		}
 	}
 
+	// Where the read stops short of the group, or of saying where it ends: a group known to end
+	// within what is asked is served whole, for the cache to hold as that.
+	let reached = start + stored.len() as u64;
+	let cut = frame_end.filter(|cut| *cut < reached || (*cut == reached && end.is_none()));
 	if !settled
 		&& ahead
+		&& cut.is_none()
 		&& end.is_none()
 		&& objects
 			.last()
@@ -1415,7 +1479,22 @@ async fn serve_stored<S: ObjectStore>(
 		);
 		return true;
 	}
-	if fill.payload {
+	let mut prefix = Vec::new();
+	if let Some(cut) = cut {
+		for (position, object) in std::iter::once(position).chain(std::iter::repeat(0)).zip(&objects) {
+			let (first, len) = (
+				object.table.first(position),
+				object.table.entries[position].frames.len(),
+			);
+			let wanted = within(frame, first, len)..within(cut, first, len);
+			let read = read_frames(shared, index, object, position, wanted, fill.payload);
+			match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(read)).await {
+				Either::Left(_) => return true,
+				Either::Right((Ok(read), _)) => prefix.extend(read),
+				Either::Right((Err(read), _)) => return failed(read, key..key + 1),
+			}
+		}
+	} else if fill.payload {
 		for (position, object) in std::iter::once(position).chain(std::iter::repeat(0)).zip(&mut objects) {
 			// A GET goes on through the groups around it the fill still owes.
 			let near = |sequence| fill.is_wanted(sequence);
@@ -1445,15 +1524,21 @@ async fn serve_stored<S: ObjectStore>(
 	} else {
 		None
 	};
-	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
+	let accepted = match cut {
+		Some(_) => fill.accept_bounded(sequence, None),
+		None => fill.accept(sequence, None),
+	};
+	let Ok(Some(mut producer)) = accepted else {
 		return true;
 	};
 	if let Some(at) = deadline {
 		fill.requests.expire_at(sequence, at);
 	}
 	let stored = (std::iter::once(position).chain(std::iter::repeat(0)).zip(&objects))
-		.flat_map(|(position, object)| object.frames(position, fill.payload));
-	for stored in stored.skip((frame - start) as usize) {
+		.filter(|_| cut.is_none())
+		.flat_map(|(position, object)| object.frames(position, fill.payload))
+		.skip((frame - start) as usize);
+	for stored in prefix.into_iter().chain(stored) {
 		let written = timestamp(stored.timestamp, timescale, sequence)
 			.map_err(|_| moq_net::Error::ProtocolViolation)
 			.and_then(|timestamp| write(&mut producer, stored, timestamp));
@@ -1462,7 +1547,7 @@ async fn serve_stored<S: ObjectStore>(
 			return true;
 		}
 	}
-	let _ = finish(producer, end);
+	let _ = finish(producer, end.filter(|_| cut.is_none()));
 	true
 }
 

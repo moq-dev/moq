@@ -19,6 +19,8 @@ pub(super) enum SubscribeServe {
 	/// Streaming groups. Boxed: by far the largest state, and the enum is moved on every
 	/// transition.
 	Run(Box<TrackRun>),
+	/// Lite-07: fetching a run of one group's frames, then streaming it.
+	Slice(Box<SliceServe>),
 	/// Lite-05/06: a name no stream track has, served from its datagram track as group
 	/// datagrams keyed by its sequence.
 	Datagrams {
@@ -91,6 +93,9 @@ impl Request for SubscribeServe {
 			Err(unserved) => return Ok(Self::datagrams(Legacy::datagrams(legacy, unserved.into())?, &msg, None)),
 		};
 		let latest = track.latest_key();
+		if let Some((key, frames)) = slice::slice(shared.version, &msg) {
+			return Ok(Self::Slice(Box::new(SliceServe::new(msg, &track, latest, key, frames))));
+		}
 		let bounds = Bounds::new(&msg.ranges, Bounds::legacy(shared.version, msg.max_delay));
 		Ok(Self::subscribe(msg, bounds, &track, latest, None, legacy))
 	}
@@ -104,6 +109,10 @@ impl Request for SubscribeServe {
 				})
 			}
 			Self::Run(run) => run.update(update),
+			// The peer ended its updates before the slice went out.
+			Self::Slice(slice) if slice.serving() => {}
+			// Asking for something else now, which only a subscription follows.
+			Self::Slice(_) => self.leave_slice(Some(update)),
 			Self::Datagrams {
 				consumer,
 				priority,
@@ -140,12 +149,12 @@ impl Request for SubscribeServe {
 	}
 
 	fn via(&self) -> Option<(Via, WritePath)> {
-		let Self::Confirm { subscribing, .. } = self else {
-			return None;
+		let via = match self {
+			Self::Confirm { subscribing, .. } => subscribing.via(),
+			Self::Slice(slice) => slice.via()?,
+			_ => return None,
 		};
-		Some((subscribing.via(), |writer, path| {
-			writer.buffer(&lite::SubscribeResponse::Path(path))
-		}))
+		Some((via, |writer, path| writer.buffer(&lite::SubscribeResponse::Path(path))))
 	}
 
 	fn accepts_fin(version: Version) -> bool {
@@ -160,6 +169,7 @@ impl Request for SubscribeServe {
 		match self {
 			Self::Confirm { peer_fin, .. } => *peer_fin = true,
 			Self::Run(run) => run.set_peer_fin(),
+			Self::Slice(slice) => slice.peer_fin(),
 			Self::Datagrams { .. } | Self::Drain { .. } => {}
 		}
 	}
@@ -220,11 +230,6 @@ impl Request for SubscribeServe {
 					};
 					crate::ietf::flate::egress(track.info(), shared.version.has_compression())?;
 
-					// `None` omits the per-frame timestamp prefix: any track before Lite05,
-					// whose frames still carry timestamps in the model, just not on this wire.
-					// Lite07 stamps a scale-less track's frames with their group's start.
-					let stamp = Stamp::new(shared.version, track.info().timescale);
-
 					// Lite05+ accepts implicitly: no SUBSCRIBE_OK, the immutable properties
 					// live in TRACK_INFO, and the resolved range arrives as
 					// SUBSCRIBE_START/END from the run loop. Older drafts still acknowledge
@@ -244,28 +249,9 @@ impl Request for SubscribeServe {
 					// them) and the in-flight group machines (so they update via
 					// PriorityHandle::steer). Lite-07 ranges carry their own, by Range ID.
 					let steerings = Steerings::new(shared.version, &msg.ranges);
-					let steer = steerings.steer(msg.priority, msg.order);
-					let steer_tx = kio::Producer::new(steer.clone());
-
-					let session = shared.session.clone();
-					let publisher = track.info().priority;
+					let steer_tx = kio::Producer::new(steerings.steer(msg.priority, msg.order));
 					let timescale = track.info().timescale;
-					let group = session.send_group(crate::priority::group(msg.priority, publisher));
-					let sub = Subscription {
-						session,
-						id: msg.id,
-						track_name: Arc::from(track.name()),
-						priority: shared.priority.clone(),
-						publisher,
-						group,
-						steer: steer_tx.consume(),
-						steer_seen: steer.clone(),
-						version: shared.version,
-						stamp,
-						outcomes: Default::default(),
-						object_records: ietf && track.info().ietf().is_some(),
-						meta: msg.meta,
-					};
+					let sub = Subscription::new(shared, &msg, track.name(), track.info(), ietf, &steer_tx);
 
 					let latest = latest
 						.max(track.latest_key())
@@ -324,6 +310,12 @@ impl Request for SubscribeServe {
 						_track: Some(Box::new(track)),
 					};
 				}
+				Self::Slice(slice) => {
+					if ready!(slice.poll(shared, writer, waiter))?.is_break() {
+						return Poll::Ready(Ok(ControlFlow::Break(())));
+					}
+					self.leave_slice(None);
+				}
 				Self::Drain { children, .. } => {
 					ready!(children.poll(waiter));
 					return Poll::Ready(Ok(ControlFlow::Break(())));
@@ -369,7 +361,7 @@ impl SubscribeServe {
 	///
 	/// One subscriber for the whole subscription, so a track opens exactly one (no duplicate
 	/// demand).
-	fn subscribe(
+	pub(super) fn subscribe(
 		msg: lite::Subscribe<'static>,
 		bounds: Bounds,
 		track: &track::Consumer,
@@ -387,6 +379,18 @@ impl SubscribeServe {
 			legacy,
 			peer_fin: false,
 		}
+	}
+
+	/// Answer a slice through a subscription instead; see [`SliceServe::subscribe`].
+	fn leave_slice(&mut self, update: Option<LiveUpdate>) {
+		let drained = Self::Drain {
+			children: Default::default(),
+			_track: None,
+		};
+		let Self::Slice(slice) = std::mem::replace(self, drained) else {
+			unreachable!("only a slice is left")
+		};
+		*self = slice.subscribe(update);
 	}
 
 	/// Serve `msg` from the name's datagram track, at the priority of its latest `update`.
@@ -476,6 +480,7 @@ impl Request for FetchServe {
 					options: group::Fetch {
 						priority: msg.priority,
 						frame_start: msg.start_frame,
+						..Default::default()
 					},
 					end: msg.end_frame.and_then(|end| end.checked_add(1)),
 				},
@@ -1516,6 +1521,55 @@ pub(super) fn span(key: u64, end: Option<u64>) -> Range<u64> {
 }
 
 impl Subscription {
+	/// What `msg`'s groups of the track `name`, described by `info`, go out with, following
+	/// `steer` as updates move it.
+	pub(super) fn new(
+		shared: &Shared,
+		msg: &lite::Subscribe<'static>,
+		name: &str,
+		info: &track::Info,
+		ietf: bool,
+		steer: &kio::Producer<Steer>,
+	) -> Self {
+		let session = shared.session.clone();
+		let group = session.send_group(crate::priority::group(msg.priority, info.priority));
+		Self {
+			session,
+			id: msg.id,
+			track_name: Arc::from(name),
+			priority: shared.priority.clone(),
+			publisher: info.priority,
+			group,
+			steer: steer.consume(),
+			steer_seen: steer.read().clone(),
+			version: shared.version,
+			// `None` omits the per-frame timestamp prefix: any track before Lite05,
+			// whose frames still carry timestamps in the model, just not on this wire.
+			// Lite07 stamps a scale-less track's frames with their group's start.
+			stamp: Stamp::new(shared.version, info.timescale),
+			outcomes: Default::default(),
+			object_records: ietf && info.ietf().is_some(),
+			meta: msg.meta,
+		}
+	}
+
+	/// Where the stream of group `key` ranks at `policy`.
+	pub(super) fn rank(&self, key: u64, policy: lite::Policy) -> Rank {
+		match &self.group {
+			Some(_) => Rank::Group,
+			// The subscribe id scopes the group tie-break: one queue serves every
+			// subscription on the session, and only groups of the same one may be
+			// ranked against each other by key, in that subscription's order.
+			None => Rank::Queue(
+				self.priority.insert(
+					Priority::new(policy.priority, self.id, key)
+						.with_publisher(self.publisher)
+						.with_order(policy.order),
+				),
+			),
+		}
+	}
+
 	pub(super) fn group_context(&self) -> GroupContext {
 		GroupContext {
 			id: self.id,

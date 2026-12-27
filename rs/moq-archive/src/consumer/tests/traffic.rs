@@ -179,6 +179,83 @@ async fn a_fetch_downloads_only_its_group() {
 	assert_eq!(media(&archive), [fourth]);
 }
 
+/// The sizes of the first `limit` frames of group `sequence` seconds in, fetched alone.
+async fn first(broadcast: &broadcast::Producer, sequence: u64, limit: u64) -> Vec<usize> {
+	let track = broadcast.consume().track("video").unwrap();
+	let options = moq_net::group::Fetch::default().with_frame_limit(std::num::NonZeroU64::new(limit));
+	let fetch = track.fetch_group(sequence * 1000, options);
+	let mut group = timeout(10 * REFRESH, fetch)
+		.await
+		.expect("the fetch is answered")
+		.unwrap();
+	let mut sizes = Vec::new();
+	while let Some(frame) = timeout(10 * REFRESH, group.read_frame())
+		.await
+		.expect("the group ends")
+		.unwrap()
+	{
+		sizes.push(frame.payload.len());
+	}
+	sizes
+}
+
+/// A fetch of a group's first frames downloads their bytes alone beside the table, which stand in
+/// for no more of the group. Once all of it is held, they come from that.
+#[tokio::test(start_paused = true)]
+async fn a_limited_fetch_downloads_only_its_frames() {
+	let sizes = [600, 60_000, 500];
+	let archive = archive([
+		vec![heavy(0, &sizes), heavy(1, &sizes)],
+		vec![heavy(2, &sizes), heavy(3, &[70_000])],
+	])
+	.await;
+	let (group, other) = (payload(&archive, 0, 1).await, payload(&archive, 0, 0).await);
+	let single = payload(&archive, 2, 3).await;
+	let (broadcast, _run) = serve(&archive.store).await;
+	assert_eq!(first(&broadcast, 1, 1).await, [600]);
+	let head = group.start..group.start + 600;
+	assert_eq!(media(&archive), [0..PREFIX, 0..PREFIX, head]);
+	assert_eq!(first(&broadcast, 1, 1).await, [600]);
+	assert_eq!(media(&archive), [], "the slice is held");
+
+	assert_eq!(first(&broadcast, 0, 2).await, [600, 60_000]);
+	let head = other.start..other.start + 60_600;
+	assert_eq!(media(&archive).as_slice(), std::slice::from_ref(&head));
+
+	assert_eq!(fetch(&broadcast, "video", 1000).await.unwrap().len(), 3);
+	assert_eq!(media(&archive).as_slice(), std::slice::from_ref(&group));
+	assert_eq!(first(&broadcast, 1, 2).await, [600, 60_000]);
+	assert_eq!(media(&archive), [], "the group is held");
+
+	// A group that ends within the limit is served, and held, whole.
+	assert_eq!(first(&broadcast, 3, 1).await, [70_000]);
+	assert_eq!(media(&archive).as_slice(), std::slice::from_ref(&single));
+	assert_eq!(fetch(&broadcast, "video", 3000).await.unwrap().len(), 1);
+	assert_eq!(media(&archive), []);
+}
+
+/// A group split across objects is read from the ones its first frames are in. The newest group is
+/// the live feed's, which downloads all of it so far for whoever reads it first.
+#[tokio::test(start_paused = true)]
+async fn a_limited_fetch_reads_no_object_past_its_frames() {
+	for newest in [false, true] {
+		let archive = archive([vec![piece(1, 0..2)]]).await;
+		for start in [2, 4] {
+			let frames = start as usize..start as usize + 2;
+			archive.object("video", start, vec![piece(1, frames)]).await;
+		}
+		if !newest {
+			archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+		}
+		archive.store.inner().downloads();
+		let (broadcast, _run) = serve(&archive.store).await;
+		assert_eq!(first(&broadcast, 1, 1).await, [30_000], "newest={newest}");
+		let downloaded: u64 = media(&archive).iter().map(|read| read.end - read.start).sum();
+		assert_eq!(downloaded < 60_000, !newest, "{downloaded} bytes");
+		assert_eq!(first(&broadcast, 1, 3).await, [30_000; 3], "newest={newest}");
+	}
+}
+
 /// A read of neighbouring groups downloads them together, and one of everything an object holds
 /// takes it in one GET.
 #[tokio::test(start_paused = true)]

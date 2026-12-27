@@ -963,6 +963,13 @@ impl Handle {
 		self.state.read().range_end.is_some()
 	}
 
+	/// Whether this copy holds every frame its request was bounded to, so the group may go on
+	/// past it. One that ends before that reached the group's own end.
+	pub(super) fn reached_bound(&self) -> bool {
+		let state = self.state.read();
+		state.range_end.is_some_and(|end| state.next_index >= end)
+	}
+
 	/// Whether the writer finished this copy, which a transport bound may end short of the
 	/// group's end.
 	pub(in crate::model) fn is_settled(&self) -> bool {

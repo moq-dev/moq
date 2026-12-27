@@ -769,6 +769,15 @@ export interface FetchGroupOptions {
 	 * effect; close the group instead.
 	 */
 	signal?: AbortSignal;
+
+	/**
+	 * Fetch only the first `frameLimit` frames, which the returned group ends after. A positive
+	 * integer; defaults to the whole group.
+	 *
+	 * A source that serves part of a group sends no more than this, so reading a video group's
+	 * keyframe alone never downloads the frames after it. An older one sends the whole group.
+	 */
+	frameLimit?: number;
 }
 
 /**
@@ -831,6 +840,9 @@ export class Consumer {
 	fetchGroup(key: bigint, options?: FetchGroupOptions): Promise<GroupConsumer> {
 		try {
 			checkKey(key);
+			const limit = options?.frameLimit;
+			if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+				throw new RangeError(`frameLimit must be a positive integer: ${limit}`);
 		} catch (err) {
 			return Promise.reject(err);
 		}

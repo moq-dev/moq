@@ -45,9 +45,17 @@ async fn a_caught_up_recovery_finishes_after_its_object_is_pruned() {
 		cache: quick_cache::sync::Cache::with_weighter(1, 0, object::Weight),
 	};
 	let index = Mutex::new(index());
-	let end = replay_open(&shared, &index, &progress, &mut group, Vec::new().into_iter(), true)
-		.await
-		.unwrap();
+	let end = replay_open(
+		&shared,
+		&index,
+		&progress,
+		&mut group,
+		Vec::new().into_iter(),
+		None,
+		true,
+	)
+	.await
+	.unwrap();
 	assert_eq!(end, None);
 	finish(group, end).unwrap();
 }

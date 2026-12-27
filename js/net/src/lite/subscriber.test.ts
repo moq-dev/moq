@@ -2281,7 +2281,7 @@ test.each(["before data", "after data", "after our FIN", "no verdict"] as const)
 			const group = await track.recvGroup();
 			if (order !== "before data") expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 			const lost = new TypeError("Error in input stream");
-			const canShare = () => subscriber.canDeduplicateFetch(Path.from("room"), { id: 0 }, "video", 0n);
+			const canShare = () => subscriber.canDeduplicateFetch(Path.from("room"), { id: 0 }, "video", 0n, false);
 			expect(canShare()).toBe(true);
 			first.error(lost);
 			await running;

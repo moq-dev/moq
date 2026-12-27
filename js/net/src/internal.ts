@@ -2332,6 +2332,8 @@ interface Hooks {
 	groupFailed: (group: GroupConsumer) => Error | undefined;
 	/** Whether a group's reader lost its cached front to live-edge shedding. */
 	groupShed: (group: GroupConsumer) => boolean;
+	/** End a reader's group before frame `end`, as if it finished there. Assigned by `group.ts`. */
+	capGroup: (group: GroupConsumer, end: number) => void;
 	/**
 	 * Carry a group across its logical track's route changes. Attached before the group is handed
 	 * out, so its `closed` never settles on a failure the recovery continues past.

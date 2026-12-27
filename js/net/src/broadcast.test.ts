@@ -1169,6 +1169,62 @@ test("a fetch of a failed group leaves its unread frames to the pool's expiry", 
 	}
 });
 
+test("a fetch's frame limit ends its reads, leaving the cached group whole", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video"));
+	const group = hooks.appendNext(track);
+	for (const text of ["a", "b", "c"]) group.writeFrame(textFrame(text, Timestamp.unscaled(0n)));
+	const video = broadcast.consume().track("video");
+	const read = async (frameLimit?: number) => {
+		const fetched = await video.fetchGroup(0n, { frameLimit });
+		const texts: (string | undefined)[] = [];
+		for (let i = 0; i < (frameLimit ?? 3); i++) texts.push(frameText(defined(await fetched.readFrame())));
+		return { fetched, texts };
+	};
+	// The group is still open, yet a limited read is over once it has its frames.
+	const first = await read(1);
+	expect(first.texts).toEqual(["a"]);
+	expect(first.fetched.done).toBe(true);
+	expect(first.fetched.tryReadFrame()).toBeUndefined();
+	expect(await first.fetched.readFrame()).toBeUndefined();
+	expect(await first.fetched.closed).toBeNull();
+	expect((await read(2)).texts).toEqual(["a", "b"]);
+	const whole = await read();
+	expect(whole.texts).toEqual(["a", "b", "c"]);
+	expect(whole.fetched.done).toBe(false);
+	group.finish();
+	expect(await whole.fetched.readFrame()).toBeUndefined();
+	// A limit past the end changes nothing.
+	const past = await video.fetchGroup(0n, { frameLimit: 9 });
+	for (const text of ["a", "b", "c"]) expect(frameText(defined(await past.readFrame()))).toBe(text);
+	expect(await past.readFrame()).toBeUndefined();
+	broadcast.close();
+});
+
+test("a limited fetch lets go only once its last frame arrived whole", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video"));
+	const group = hooks.appendNext(track);
+	const frame = group.createFrame({ size: 2, timestamp: Timestamp.unscaled(0n) });
+	const fetched = await broadcast.consume().track("video").fetchGroup(0n, { frameLimit: 1 });
+	const reading = defined(await fetched.nextFrame());
+	expect(await fetched.nextFrame()).toBeUndefined();
+	expect(fetched.closed.peek()).toBeUndefined();
+	frame.write(new Uint8Array([1, 2]));
+	frame.finish();
+	expect(await reading.readAll()).toEqual(new Uint8Array([1, 2]));
+	expect(await fetched.closed).toBeNull();
+	broadcast.close();
+});
+
+test.each([0, -1, 1.5, Number.NaN, 2 ** 53])("a fetch refuses a frame limit of %p", async (frameLimit) => {
+	const broadcast = new BroadcastProducer();
+	broadcast.createTrack("video");
+	const video = broadcast.consume().track("video");
+	await expect(video.fetchGroup(0n, { frameLimit })).rejects.toBeInstanceOf(RangeError);
+	broadcast.close();
+});
+
 test("a track name with a lone surrogate is refused where it is named, since UTF-8 would write U+FFFD", () => {
 	const broadcast = new BroadcastProducer();
 	const consumer = broadcast.consume();

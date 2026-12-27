@@ -768,6 +768,102 @@ async fn a_bounded_fetch_keeps_its_cap_until_the_track_is_known_compressed() {
 	assert_eq!(asked.frame_end(), None, "a compressed group needs its whole dictionary");
 }
 
+/// A fetch limited to the first frames asks its publisher for no more, and the copy that answers it
+/// serves only fetches asking no further: one of more frames, or of the whole group, asks again.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_frame_limit_fills_a_copy_of_those_frames_alone() {
+	let producer = track_producer("test", Info::timed().with_max_age(None));
+	let requests = producer.requests();
+	let consumer = producer.consume();
+	let limited = |limit| group::Fetch::default().with_frame_limit(std::num::NonZeroU64::new(limit));
+	let read = async |group: &mut group::Consumer| {
+		let mut frames = Vec::new();
+		while let Some(frame) = group.read_frame().await.unwrap() {
+			frames.push(frame.payload.to_vec());
+		}
+		frames
+	};
+	let write = |group: &mut group::Producer, count: u8| {
+		for frame in 0..count {
+			group.write_frame(Frame::new(group.key_time(), vec![frame])).unwrap();
+		}
+	};
+
+	let fetching = consumer.fetch_group(0, limited(2));
+	let asked = requests.requested_fill_group().await.unwrap();
+	assert_eq!((asked.frame_start(), asked.frame_end()), (0, Some(2)));
+	let mut slice = asked.accept(Info::timed()).unwrap().expect("a fresh group");
+	write(&mut slice, 2);
+	assert!(
+		slice.write_frame(Frame::new(slice.key_time(), vec![2])).is_err(),
+		"past the limit"
+	);
+	let mut slice = Some(slice);
+	assert_eq!(read(&mut fetching.await.unwrap()).await, [[0], [1]]);
+
+	// As far as it reaches it answers from the cache, open or finished.
+	for _ in 0..2 {
+		let mut fewer = consumer.fetch_group(0, limited(1)).now_or_never().unwrap().unwrap();
+		assert_eq!(read(&mut fewer).await, [[0]]);
+		assert!(requests.requested_fill_group().now_or_never().is_none());
+		if let Some(slice) = slice.take() {
+			slice.finish().unwrap();
+		}
+	}
+
+	let more = consumer.fetch_group(0, limited(3));
+	let whole = consumer.fetch_group(0, None);
+	let asked = loop {
+		let asked = requests.requested_fill_group().await.unwrap();
+		if asked.frame_end().is_none() {
+			break asked;
+		}
+		assert_eq!(asked.frame_end(), Some(3));
+	};
+	let mut group = asked
+		.accept(Info::timed())
+		.unwrap()
+		.expect("a group in place of the slice");
+	write(&mut group, 4);
+	let end = group.start + 1;
+	group.finish_at(end).unwrap();
+	assert_eq!(read(&mut whole.await.unwrap()).await, [[0], [1], [2], [3]]);
+	assert_eq!(read(&mut more.await.unwrap()).await, [[0], [1], [2]]);
+
+	// The whole copy answers any limit, and an end it declares belongs to it.
+	for limit in 1..=5 {
+		let mut held = consumer.fetch_group(0, limited(limit)).now_or_never().unwrap().unwrap();
+		assert_eq!(read(&mut held).await.len() as u64, limit.min(4));
+	}
+	assert!(requests.requested_fill_group().now_or_never().is_none());
+}
+
+/// A copy filled up to its limit never says where the group ends: more frames may follow. One the
+/// group ended within does.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_copy_filled_to_its_limit_declares_no_end() {
+	for (frames, whole) in [(2, false), (1, true)] {
+		let producer = track_producer("test", Info::timed().with_max_age(None));
+		let requests = producer.requests();
+		let consumer = producer.consume();
+		let limit = group::Fetch::default().with_frame_limit(std::num::NonZeroU64::new(2));
+		let fetching = consumer.fetch_group(0, limit);
+		let asked = requests.requested_fill_group().await.unwrap();
+		let mut slice = asked.accept(Info::timed()).unwrap().expect("a fresh group");
+		for _ in 0..frames {
+			slice.write_frame(Frame::new(slice.key_time(), &b"a"[..])).unwrap();
+		}
+		let end = slice.start + 1;
+		let held = fetching.now_or_never().unwrap().unwrap();
+		assert_eq!(slice.finish_at(end).is_ok(), whole);
+		assert_eq!(held.end(), whole.then_some(end));
+		let fetched = consumer.fetch_group(0, None).now_or_never();
+		assert_eq!(fetched.is_some(), whole, "a group that ended within the limit is whole");
+	}
+}
+
 /// A copy a transport bound cut short finishes only its own range, so the largest group
 /// may still grow and the stream stays open past the end.
 #[kio::test]

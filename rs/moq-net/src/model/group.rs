@@ -73,6 +73,7 @@ pub(super) use state::{
 };
 use state::{Fall, Prefix, Reached, Stored, Timeline, Warm, modify};
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -230,14 +231,23 @@ pub struct Fetch {
 	/// Delivery priority for the fetched group's stream, higher first. Defaults to 0.
 	pub priority: i8,
 
+	/// How many frames to fetch, counted from the group's first. Defaults to `None`, the whole
+	/// group.
+	///
+	/// The [`Consumer`] ends cleanly after that many frames, or where the group does if that
+	/// comes first, and a miss asks upstream for no more of them where the wire can say so. The
+	/// copy that brings back is cached as the prefix it is, so a later fetch of the whole group,
+	/// or of more frames, still gets the rest.
+	pub frame_limit: Option<NonZeroU64>,
+
 	/// Index of the first frame to fetch within the group. Defaults to 0, the whole group.
 	///
 	/// Recovery sets it, filling the hole after a head the reader already
 	/// delivered. An application always fetches from a group's first frame, since a group is
 	/// the unit of decodability, and skips frames locally with [`Consumer::with_range`].
 	///
-	/// There is no public matching end. Private transport caps retain incomplete cache
-	/// provenance, so a bounded reply never answers a later whole-group fetch.
+	/// [`Self::frame_limit`] is the matching end, which counts from the group's first frame
+	/// whatever this is.
 	pub(crate) frame_start: u64,
 }
 
@@ -245,6 +255,21 @@ impl Fetch {
 	/// Set the delivery priority, returning `self` for chaining.
 	pub fn with_priority(mut self, priority: i8) -> Self {
 		self.priority = priority;
+		self
+	}
+
+	/// Fetch only the group's first `limit` frames, or the whole group for `None`, returning
+	/// `self` for chaining; see [`Self::frame_limit`].
+	///
+	/// ```
+	/// use std::num::NonZeroU64;
+	///
+	/// // Enough to read a keyframe's header, without the rest of its group.
+	/// let options = moq_net::group::Fetch::default().with_frame_limit(NonZeroU64::MIN);
+	/// assert_eq!(options.frame_limit, NonZeroU64::new(1));
+	/// ```
+	pub fn with_frame_limit(mut self, limit: impl Into<Option<NonZeroU64>>) -> Self {
+		self.frame_limit = limit.into();
 		self
 	}
 }

@@ -1568,6 +1568,12 @@ impl FillGroups {
 		self.inner.start.frame_in(key)
 	}
 
+	/// The frame the readers waiting want group `key` up to, exclusive, or `None` for all of it.
+	#[cfg(feature = "_archive")]
+	pub fn frame_end(&self, key: u64) -> Option<u64> {
+		self.inner.bounds(key).end
+	}
+
 	/// The exclusive end group.
 	pub fn end(&self) -> u64 {
 		self.inner.end
@@ -1625,6 +1631,21 @@ impl FillGroups {
 		Ok(self
 			.inner
 			.accept_from(key, info.into().map(Info::authored), frames)?
+			.map(group::Producer::keyed))
+	}
+
+	/// [`Self::accept`] for a source writing no frame at or past [`frame_end`](Self::frame_end).
+	/// The cache holds what it writes as the prefix it is, which answers no fetch of more frames
+	/// than that, nor a subscription.
+	///
+	/// Written up to the bound, close it with [`group::Producer::finish`]: a prefix says nothing of
+	/// where the group ends, so [`group::Producer::finish_at`] refuses it. Accept a group known to
+	/// end within the bound with [`Self::accept`] instead, so the cache holds it whole.
+	#[cfg(feature = "_archive")]
+	pub fn accept_bounded(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
+		Ok(self
+			.inner
+			.accept_from(key, info.into().map(Info::authored), self.inner.bounds(key))?
 			.map(group::Producer::keyed))
 	}
 
