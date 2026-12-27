@@ -38,6 +38,14 @@ export async function polyfill(base?: URL): Promise<boolean> {
 	return await attempt;
 }
 
+// What to do when libav's worker or wasm didn't load, which its own error doesn't say.
+function unhosted(base: URL | undefined): string {
+	const files = "node_modules/@moq/{watch,publish}/assets/*";
+	return base
+		? `failed to load the libav audio fallback from ${base.href}: host ${files} there, copied again on every upgrade`
+		: `failed to load the libav audio fallback, whose worker and wasm files bundlers leave behind: host ${files} and pass their URL to Watch.assets(...) or Publish.assets(...) before starting media, or for Vite's dev server add "@moq/libav" to optimizeDeps.exclude`;
+}
+
 async function load(base: URL | undefined, native: typeof AudioDecoder | undefined): Promise<boolean> {
 	console.warn("using libav WebCodecs polyfill; performance may be degraded");
 
@@ -50,7 +58,11 @@ async function load(base: URL | undefined, native: typeof AudioDecoder | undefin
 	// libav.js otherwise loads its worker and wasm beside its own module, a path consumer bundlers move.
 	// It joins `base` and the file name with "/", so drop any trailing one.
 	const libavOptions = base ? { base: base.href.replace(/\/+$/, "") } : {};
-	await libav.load({ LibAV, polyfill: true, libavOptions });
+	try {
+		await libav.load({ LibAV, polyfill: true, libavOptions });
+	} catch (cause) {
+		throw new Error(unhosted(base), { cause });
+	}
 	if (native) return true;
 
 	type Config = Parameters<InstanceType<typeof libav.AudioDecoder>["configure"]>[0];

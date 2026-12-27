@@ -43,7 +43,7 @@ const room = new Room({
 - **Custom rendering** uses the same player. With the default `"20%"` margin, a member without a canvas downloads no video. Set `member.visible.set("always")` to [consume frames directly](/lib/js/watch#custom-rendering) and `member.target.set({ width: 640 })` to limit the tile's desired width.
 - **Stereo audio** follows each tile. Use `member.pan.set(-0.5)` to move sound left. `undefined` bypasses the panner, while `0` centers it and lowers mono audio by about 3 dB per channel.
 - **Chat**: `Chat` adds a text chat track with ten seconds of history; see [Chat](#chat).
-- **Strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#strict-csp) and [publish](/lib/js/publish#strict-csp).
+- **Bundled apps and strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#hosted-assets) and [publish](/lib/js/publish#hosted-assets).
 
 ## Chat
 

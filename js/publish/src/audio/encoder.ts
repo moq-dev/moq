@@ -17,6 +17,7 @@ import {
 } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import type { Broadcast } from "../broadcast.ts";
+import { asError } from "../error.ts";
 import { identity, retire, Slot } from "../publication.ts";
 import type { AudioFrame, Capture, Format } from "./capture.ts";
 import { Gain } from "./gain.ts";
@@ -203,7 +204,11 @@ export type EncoderProps = Inputs<EncoderInput> & {
 
 /** Signals the encoder derives. */
 export type EncoderOutput = {
-	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
+	/**
+	 * Why nothing is encoding: a fatal encoder error, an invalid setting, a codec that failed to load or
+	 * probe, or a capture that failed to start. Cleared by a new capture source or format, or new encoder
+	 * settings. A capture that fails to change while its last format still delivers is not reported.
+	 */
 	error: Getter<Error | undefined>;
 	/**
 	 * The catalog config published for this rendition, `enabled: false` while disabled, or undefined
@@ -339,8 +344,22 @@ export class Encoder {
 	// of probing again.
 	#probed?: Probed & { key: string };
 
+	// The current slot's terminal failure, which ends its track. Internal steps read this rather than
+	// `out.error`, which also reports their own failures and would rerun the step that failed.
+	#fatal = new Signal<Error | undefined>(undefined);
+
+	// The resolution runs that threw for their current inputs (e.g. invalid codec settings), oldest
+	// first, so no config is coming until one reruns.
+	#failures = new Signal<{ error: Error }[]>([]);
+
+	// Why the capture can't deliver. Only reported: a capture that recovers resumes the same track.
+	#uncaptured = new Signal<Error | undefined>(undefined);
+
 	readonly #out = {
-		error: new Signal<Error | undefined>(undefined),
+		error: new Derived(
+			[this.#fatal, this.#failures, this.#uncaptured],
+			(fatal, failures, uncaptured) => fatal ?? failures[0]?.error ?? uncaptured,
+		),
 		catalog: new Signal<Catalog.AudioConfig | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
 		active: new Signal<boolean>(false),
@@ -379,10 +398,6 @@ export class Encoder {
 	// How far apart groups start under the resolved config, a whole number of frames, which the
 	// broadcast may declare as the catalog's join interval (see groupSpacing).
 	#spacing = new Signal<Duration | undefined>(undefined);
-
-	// How many resolution runs threw for their current inputs (e.g. invalid codec settings), so no
-	// config is coming until one reruns.
-	#failures = new Signal(0);
 
 	/** @internal Whether the encoder failed, or its settings can't resolve until an input changes. */
 	readonly failed: Computed<boolean>;
@@ -431,7 +446,7 @@ export class Encoder {
 		});
 
 		this.failed = this.#signals.computed(
-			(effect) => effect.get(this.#out.error) !== undefined || effect.get(this.#failures) > 0,
+			(effect) => effect.get(this.#fatal) !== undefined || effect.get(this.#failures).length > 0,
 		);
 		this.settled = this.#signals.computed((effect) => {
 			if (effect.get(this.#out.catalog) !== undefined || effect.get(this.failed)) return true;
@@ -449,12 +464,13 @@ export class Encoder {
 					run.call(this, effect);
 				} catch (err) {
 					if (run === this.#runConfig) this.#config.set(undefined);
-					this.#fail(effect);
+					this.#fail(effect, err);
 					throw err;
 				}
 			});
 		}
-		this.#signals.run(this.#runError.bind(this));
+		this.#signals.run(this.#runFatal.bind(this));
+		this.#signals.run(this.#runUncaptured.bind(this));
 		this.#signals.run(this.#runSettingsRecovery.bind(this));
 		this.#signals.run(this.#runCaptureRecovery.bind(this));
 		this.#signals.run(this.#runRegister.bind(this));
@@ -566,9 +582,19 @@ export class Encoder {
 		return effect.get(this.#slot) ?? this.#local;
 	}
 
-	// The public error is the current slot's, so a new network broadcast starts without one.
-	#runError(effect: Effect): void {
-		effect.set(this.#out.error, effect.get(this.#current(effect).error));
+	// The fatal error is the current slot's, so a new network broadcast starts without one.
+	#runFatal(effect: Effect): void {
+		effect.set(this.#fatal, effect.get(this.#current(effect).error));
+	}
+
+	// A replacement graph can fail while the one before it still captures, so a failure counts only once
+	// nothing is captured and the catalog lists nothing enabled.
+	#runUncaptured(effect: Effect): void {
+		const capture = effect.get(this.in.capture);
+		if (!capture || effect.get(capture.out.format)) return;
+		const catalog = effect.get(this.#out.catalog);
+		if (catalog && catalog.enabled !== false) return;
+		effect.set(this.#uncaptured, effect.get(capture.failure));
 	}
 
 	/**
@@ -620,7 +646,7 @@ export class Encoder {
 				const capture = effect.get(this.in.capture);
 				if (!capture || !effect.get(capture.out.frames)) return;
 				const format = effect.get(capture.out.format);
-				if (!format || effect.get(this.#out.error) || effect.get(this.#failures)) return;
+				if (!format || effect.get(this.#fatal) || effect.get(this.#failures).length > 0) return;
 				const retention = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
 				const flushes: (() => void)[] = [];
 				this.#pending = { format, frames: new Backlog(retention, format.sampleRate), ended: false, flushes };
@@ -637,7 +663,7 @@ export class Encoder {
 			// It outlives a disable too, so the audio retained before it stays reachable.
 			effect.run((effect) => {
 				const resolved = effect.get(this.#config);
-				if (!resolved || effect.get(this.#out.error)) {
+				if (!resolved || effect.get(this.#fatal)) {
 					this.#outgoing?.end();
 					this.#slot.peek()?.discard();
 					return;
@@ -679,7 +705,7 @@ export class Encoder {
 			const track = effect.get(rendition.track);
 			// A dead encoder can't serve anyone: the broadcast closes its track, so the current subscriber
 			// and every later one see it end rather than a track that stays silent.
-			const fatal = effect.get(this.#out.error);
+			const fatal = effect.get(this.#fatal);
 
 			const onDemand = effect.get(broadcast.in.onDemand) !== "off";
 			// Only a live subscription states how far back it reaches, which sizes the replay. Other
@@ -712,7 +738,7 @@ export class Encoder {
 			const enabled = effect.get(this.in.enabled) && !effect.get(this.muted);
 			const track = effect.get(rendition.track);
 			const allocator = effect.get(this.in.bandwidth);
-			if (!enabled || !track || !allocator || effect.get(this.#out.error)) return;
+			if (!enabled || !track || !allocator || effect.get(this.#fatal)) return;
 
 			const demanded = track.demand().wanted;
 			effect.run((effect) => {
@@ -823,7 +849,7 @@ export class Encoder {
 			} catch (error) {
 				if (superseded.aborted) return;
 				this.#config.set(undefined);
-				this.#fail(effect);
+				this.#fail(effect, error);
 				throw error;
 			}
 		});
@@ -901,9 +927,10 @@ export class Encoder {
 		});
 	}
 
-	#fail(effect: Effect): void {
-		this.#failures.update((n) => n + 1);
-		effect.cleanup(() => this.#failures.update((n) => n - 1));
+	#fail(effect: Effect, cause: unknown): void {
+		const failure = { error: asError(cause) };
+		this.#failures.update((failures) => [...failures, failure]);
+		effect.cleanup(() => this.#failures.update((failures) => failures.filter((other) => other !== failure)));
 	}
 
 	// An idle track can only acquire demand once listed. A disabled or muted rendition
@@ -912,7 +939,7 @@ export class Encoder {
 	// reopened capture reports its format, so a capture that never reopens leaves it disabled.
 	#runCatalog(effect: Effect): void {
 		const lang = effect.get(this.config)?.lang;
-		const enabled = effect.get(this.in.enabled) && !effect.get(this.#out.error);
+		const enabled = effect.get(this.in.enabled) && !effect.get(this.#fatal);
 		const muted = effect.get(this.muted);
 		const slot = this.#current(effect);
 		if (!enabled || muted) this.#held = true;
@@ -1630,8 +1657,7 @@ export class Encoder {
 	#abort(error: unknown): void {
 		const failure = (this.#slot.peek() ?? this.#local).error;
 		if (failure.peek()) return;
-		const cause = error instanceof Error ? error : new Error(String(error));
-		failure.set(cause);
+		failure.set(asError(error));
 		this.#sink.live.peek()?.track.close();
 	}
 

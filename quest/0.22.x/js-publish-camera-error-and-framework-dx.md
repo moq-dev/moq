@@ -40,6 +40,5 @@ Public API: additive (`MoqPublish.cameraError: Getter<Error | undefined>`). Wire
 
 ## Related
 
-- [Guard insecure-context capture, surface @moq/publish audio errors, and clarify @moq/libav asset failures](/quest/0.22.0/js-publish-capture-and-libav-errors.md) - surfaces `@moq/libav` bundler guidance at runtime
 - [Fix doc contradictions, add moq-tokio guide and crate READMEs, add entrypoint doc examples, and mark Session must_use](/quest/0.22.x/cold-start-docs/docs-and-api-examples.md) - updates auth guidance in `doc/lib/js/{room,watch,publish}.md`
 - [Design and land uniform Connection and Signal controls across js/{watch,publish,room}](/quest/0.23/js-connection-controls-spike.md) - `0.23` JS connection/controls API
