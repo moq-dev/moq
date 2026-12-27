@@ -8728,11 +8728,7 @@ export class Subscriber {
 		};
 		hooks.subscriberEnd = (subscriber) =>
 			subscriber.#resume ? subscriber.#resume.end() : subscriber.#state.end.peek()?.at;
-		hooks.subscriberDemand = (subscriber) => {
-			if (!subscriber.#resume) return subscriber.#state.producer?.demand();
-			const serving = subscriber.#resume.serving();
-			return serving && hooks.subscriberDemand(serving);
-		};
+		hooks.subscriberDemand = (subscriber) => subscriber.#state.producer?.demand();
 		hooks.subscriberHoldings = (subscriber) => subscriber.#holdings();
 		hooks.askSubscriber = (subscriber, ask) => {
 			if (subscriber.#resume) subscriber.#resume.ask(ask);

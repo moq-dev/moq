@@ -20,7 +20,7 @@ export interface Egressed {
 
 /** Which group of which local track a stream carries. */
 export interface Carried {
-	/** Undefined for a track nothing here produces, which nothing here could replace a group of. */
+	/** Undefined for a received track, whose groups nothing here could replace. */
 	track: Demand | undefined;
 	group: bigint;
 }

@@ -244,10 +244,13 @@ interface Backlog {
 }
 
 /**
- * Whether giving up a track's newest group for a fresh keyframe helps: it owes more than the link takes
- * in time by itself, not another track's backlog, and the wait is not for a keyframe that another would only
- * restart. So once one is given up, the next waits until the peer has a later keyframe whole, and a
- * keyframe still crossing is spared until as much again waits behind it.
+ * Whether giving up a track's newest group for a fresh keyframe helps, which it does only where:
+ *
+ * - The group itself owes more than the limit, rather than another track's.
+ * - The peer has a whole keyframe later than the last group given up. Giving up its replacement first would
+ *   send keyframe after keyframe with none arriving.
+ * - Its keyframe is across, or more than the limit waits behind it. A large keyframe crossing alone would
+ *   only start over.
  */
 function replaceable({ outstanding, headAcked, afterHead, progress }: Newest, limit: number): boolean {
 	const { acked, replaced } = progress;

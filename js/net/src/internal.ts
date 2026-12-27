@@ -1470,8 +1470,8 @@ interface Hooks {
 	 */
 	subscriberEnd: (subscriber: Subscriber) => Position | undefined;
 	/**
-	 * The demand of the producer feeding this subscriber now, through its serving copy when its route may move;
-	 * undefined while nothing here feeds it. Assigned by `track.ts`.
+	 * The demand of the producer this subscriber reads directly, as a session serves a track published here,
+	 * or undefined for one following a received route. Assigned by `track.ts`.
 	 */
 	subscriberDemand: (subscriber: Subscriber) => Demand | undefined;
 	/** What this subscriber resolves its ranges against, for a test. Assigned by `track.ts`. */
