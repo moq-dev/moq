@@ -18,15 +18,21 @@ export namespace Local {
 		readonly source: Source.Camera;
 	}
 	export interface Microphone {
+		readonly blocked?: Getter<boolean>;
 		readonly config: Signal<Audio.Config | undefined>;
 		readonly enabled: Signal<boolean>;
+		readonly error?: Getter<Error | undefined>;
+		retry?(): void;
 		readonly root: Getter<AudioNode | undefined>;
 		readonly source: Source.Microphone;
 		readonly volume: Signal<number>;
 	}
 	export interface Screen {
 		readonly audio: {
+			readonly blocked?: Getter<boolean>;
 			readonly config: Signal<Audio.Config | undefined>;
+			readonly error?: Getter<Error | undefined>;
+			retry?(): void;
 			readonly root: Getter<AudioNode | undefined>;
 		};
 		readonly broadcast: Broadcast;

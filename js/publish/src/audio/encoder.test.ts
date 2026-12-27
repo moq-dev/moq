@@ -1834,6 +1834,52 @@ test("reports a codec fallback that failed to load, until new settings load it",
 	}
 });
 
+test("retry reloads a codec fallback that failed, with the same settings", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	const [first, second] = [new Error("offline"), new Error("still offline")];
+	using polyfill = spyOn(Browser.Libav, "polyfill").mockRejectedValueOnce(first).mockRejectedValueOnce(second);
+	const encoder = new Encoder("audio", { capture: fakeCapture(new Feed()) as never });
+	try {
+		await settle();
+		expect(encoder.out.error.peek()).toBe(first);
+		expect(polyfill).toHaveBeenCalledTimes(1);
+
+		encoder.retry();
+		await settle();
+		expect(encoder.out.error.peek()).toBe(second);
+
+		const ready = encoder.out.catalog.changed();
+		encoder.retry();
+		await ready;
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+		expect(polyfill).toHaveBeenCalledTimes(3);
+
+		// Healthy, so there is nothing to retry.
+		encoder.retry();
+		await settle();
+		expect(polyfill).toHaveBeenCalledTimes(3);
+	} finally {
+		encoder.close();
+	}
+});
+
+test("a closed audio encoder ignores retry", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	using polyfill = spyOn(Browser.Libav, "polyfill").mockRejectedValueOnce(new Error("offline"));
+	const encoder = new Encoder("audio", { capture: fakeCapture(new Feed()) as never });
+	await settle();
+	expect(encoder.out.error.peek()).toBeDefined();
+	encoder.close();
+	encoder.retry();
+	await settle();
+	expect(encoder.out.error.peek()).toBeUndefined();
+	expect(polyfill).toHaveBeenCalledTimes(1);
+});
+
 // A join of zero would open a group per frame, so it refuses the rendition like any invalid knob,
 // settling the gate without a config until a valid join arrives.
 test("refuses a join that is not a positive duration", async () => {
@@ -1939,6 +1985,50 @@ test("a failed audio encoder keeps its last catalog config disabled", async () =
 	expect(env.encoder.out.catalog.peek()).toMatchObject({ codec: "opus", enabled: false });
 	expect(env.encoder.out.active.peek()).toBe(false);
 	expect(FakeAudioEncoder.instances).toHaveLength(1);
+});
+
+test("retry restarts a failed audio encoder under a fresh track name", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _now = manualAt(0);
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("retry.hang") });
+	const configuring = configured();
+	const encoder = new Encoder("audio", { broadcast, capture: fakeCapture(new Feed()) as never });
+	let catalog: Json.Snapshot.Consumer<Catalog.Root> | undefined;
+	try {
+		await configuring;
+		await settle();
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected network broadcast");
+		const built = FakeAudioEncoder.instances.length;
+
+		// Healthy, so there is nothing to retry.
+		encoder.retry();
+		await settle();
+		expect(FakeAudioEncoder.instances).toHaveLength(built);
+
+		const failure = new Error("audio encoder failed");
+		FakeAudioEncoder.instances.at(-1)?.fail(failure);
+		await settle();
+		expect(encoder.out.error.peek()).toBe(failure);
+		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
+
+		const reconfiguring = configured();
+		encoder.retry();
+		await reconfiguring;
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(broadcast.out.active.peek()).toBe(net);
+		catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
+		const config = (await catalog.latest())?.value.audio?.renditions.audio;
+		expect(config?.enabled).not.toBe(false);
+		expect(config?.track).toBeDefined();
+		expect(config?.track).not.toBe("audio");
+	} finally {
+		catalog?.close();
+		encoder.close();
+		broadcast.close();
+	}
 });
 
 test("audio failure stays local through demand changes and capture format re-arms a fresh track", async () => {

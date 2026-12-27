@@ -172,6 +172,9 @@ export class Capture {
 	// from them until one reruns.
 	readonly #failures = new Signal<{ error: Error }[]>([]);
 
+	// Bumped by {@link retry} to rebuild a failed graph for the same inputs.
+	readonly #retries = new Signal(0);
+
 	/**
 	 * @internal Why a graph failed to build for its current inputs. The graph before it may still be
 	 * capturing: see `out.format`.
@@ -180,7 +183,8 @@ export class Capture {
 
 	/**
 	 * @internal Why a track's format can't arrive until something outside the capture changes: the page's
-	 * first click or keypress (`gesture`), or new inputs after its graph failed to build (`failed`).
+	 * first click or keypress (`gesture`), or new inputs or a {@link retry} after its graph failed to
+	 * build (`failed`).
 	 */
 	readonly blocked: Computed<"gesture" | "failed" | undefined>;
 
@@ -283,7 +287,10 @@ export class Capture {
 		effect.cleanup(() => active?.graph.close());
 		effect.run((selection) => {
 			const rate = selection.get(this.sampleRate) ?? pickCaptureRate(source.track.getSettings().sampleRate);
-			if (active?.rate === rate) return;
+			selection.get(this.#retries);
+			// This run's teardown closed any failed candidate, so a failure still standing is the running
+			// graph's own, which only a new one replaces.
+			if (active?.rate === rate && !this.failure.peek()) return;
 
 			// Selection owns the candidate until it renders. Once promoted it lives until the next
 			// candidate renders, or the source itself goes away.
@@ -569,6 +576,11 @@ export class Capture {
 		if (!this.#held) return;
 		await this.#held.promise;
 		await yieldNow();
+	}
+
+	/** @internal Rebuild a track's graph that failed for its current inputs. Does nothing unless one did. */
+	retry(): void {
+		if (this.failure.peek()) this.#retries.update((n) => n + 1);
 	}
 
 	/** Stop capturing and release the graph. */

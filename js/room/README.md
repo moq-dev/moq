@@ -63,7 +63,7 @@ Both broadcasts default to `onDemand: "retain"`. Video encodes while published, 
 
 For example, pass `screen: { onDemand: "all", video: { renditions: { slides: { frameRate: 15 } } } }` to `Local` for a single on-demand video track. The map replaces `video/hd` (1080p) and `video/sd` (540p). The picker requests at most 1920×1080 and prefers 30 fps unless you provide `screen.video.constraints`. See the [three-rendition example](https://moq.dev/lib/js/room#screen-sharing-and-on-demand-encoding).
 
-A browser can fail to encode video while the device itself stays live. `local.camera.error` and `local.screen.error` report the failure, and their `retry()` restarts the failed renditions without reopening the device.
+A browser can fail to encode video while the device itself stays live. `local.camera.error` and `local.screen.error` report the failure, and their `retry()` restarts the failed renditions without reopening the device. `local.microphone` and `local.screen.audio` have the same `error` and `retry()` for audio, plus `blocked`, which is true while the browser holds audio capture until the page's first click or keypress.
 
 If you render your own media, use `Roster` in place of `Room`. It watches announcements without opening players or subscribing to metadata. Observe `participants` for joins and leaves and each participant's `camera` and `screen` signals for path changes. A participant listed before the connection dropped, whose broadcast stays live, is kept across the reconnect on protocol versions that report an initial set. On others it may leave and rejoin.
 

@@ -8,6 +8,7 @@ import type { LocalProps } from "./local.ts";
 const sources: FakeSource[] = [];
 const encoders: Record<string, unknown>[] = [];
 const videos: FakeVideo[] = [];
+const audios: FakeAudio[] = [];
 class FakeSource {
 	out = { source: new Signal<unknown>(undefined), state: new Signal<unknown>({ kind: "off" }) };
 	readonly props: Record<string, unknown>;
@@ -28,7 +29,10 @@ class FakePipeline {
 	}
 	close() {}
 }
-class FakeVideo extends FakePipeline {
+class FakeCapture extends FakePipeline {
+	blocked = new Signal<"gesture" | "failed" | undefined>(undefined);
+}
+class FakeEncoder extends FakePipeline {
 	readonly name: string;
 	readonly props: Record<string, unknown>;
 	retries = 0;
@@ -37,7 +41,6 @@ class FakeVideo extends FakePipeline {
 		super(name, props);
 		this.name = name;
 		this.props = props;
-		videos.push(this);
 	}
 	// Recovers, as the encoder does once its retry succeeds, and ignores a healthy one.
 	retry() {
@@ -47,6 +50,18 @@ class FakeVideo extends FakePipeline {
 	}
 	override close() {
 		this.closes++;
+	}
+}
+class FakeVideo extends FakeEncoder {
+	constructor(name: string, props: Record<string, unknown>) {
+		super(name, props);
+		videos.push(this);
+	}
+}
+class FakeAudio extends FakeEncoder {
+	constructor(name: string, props: Record<string, unknown>) {
+		super(name, props);
+		audios.push(this);
 	}
 }
 type BroadcastProps = { enabled: Signal<boolean>; onDemand: Getter<OnDemand> } & Record<string, unknown>;
@@ -64,7 +79,7 @@ class FakeBroadcast {
 mock.module("../../publish/src/index.ts", () => ({
 	Source: { Camera: FakeSource, Microphone: FakeSource, Screen: FakeSource },
 	Video: { Capture: FakePipeline, Encoder: FakeVideo },
-	Audio: { Capture: FakePipeline, Encoder: FakePipeline },
+	Audio: { Capture: FakeCapture, Encoder: FakeAudio },
 	Broadcast: FakeBroadcast,
 }));
 const { Local } = await import("./local.ts");
@@ -77,6 +92,7 @@ function setup(props: Pick<LocalProps, "onDemand" | "camera" | "screen"> = {}) {
 	sources.length = 0;
 	encoders.length = 0;
 	videos.length = 0;
+	audios.length = 0;
 	broadcasts.length = 0;
 	const bandwidth = new Signal(undefined);
 	const local = new Local({
@@ -167,6 +183,53 @@ test("a dismissed screen picker turns sharing off", async () => {
 		local.close();
 	}
 });
+
+for (const kind of ["microphone", "screen audio"] as const) {
+	test(`the ${kind} surfaces a failure, retries it, and says when only a gesture is missing`, async () => {
+		const { local } = setup();
+		const [microphone, share] = audios;
+		if (!microphone || !share) throw new Error("expected two audio encoders");
+		const [encoder, media, others] =
+			kind === "microphone"
+				? [microphone, local.microphone, [local.screen.audio, local.camera, local.screen]]
+				: [share, local.screen.audio, [local.microphone, local.camera, local.screen]];
+		const capture = encoder.props.capture as FakeCapture;
+		const { error, retry, blocked } = media;
+		if (!error || !retry || !blocked) throw new Error("expected an error, a retry, and blocked");
+		const seen: boolean[] = [];
+		const dispose = blocked.subscribe((value) => seen.push(value));
+		try {
+			for (const readable of [error, blocked]) expect(readable).not.toHaveProperty("set");
+			expect(error.peek()).toBeUndefined();
+			expect(blocked.peek()).toBe(false);
+
+			capture.blocked.set("gesture");
+			await flush();
+			expect(blocked.peek()).toBe(true);
+			expect(error.peek()).toBeUndefined();
+
+			// No gesture fixes a broken graph.
+			const failure = new Error("addModule failed");
+			capture.blocked.set("failed");
+			encoder.out.error.set(failure);
+			await flush();
+			expect(blocked.peek()).toBe(false);
+			expect(error.peek()).toBe(failure);
+			for (const other of others) expect(other.error?.peek()).toBeUndefined();
+			expect(seen).toEqual([true, false]);
+
+			const captures = sources.length;
+			retry();
+			expect(error.peek()).toBeUndefined();
+			expect(audios.map((audio) => audio.retries)).toEqual(audios.map((audio) => Number(audio === encoder)));
+			expect(videos.every((video) => video.retries === 0)).toBe(true);
+			expect(sources).toHaveLength(captures);
+		} finally {
+			dispose();
+			local.close();
+		}
+	});
+}
 
 for (const kind of ["camera", "screen"] as const) {
 	test(`a failed ${kind} rendition surfaces and retries on the same source`, async () => {
