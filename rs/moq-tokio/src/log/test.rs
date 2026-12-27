@@ -569,11 +569,3 @@ fn json_format_is_rejected_on_android() {
 		))
 	));
 }
-
-#[test]
-fn public_url_helpers_match_the_log_wrapper() {
-	let url = Url::parse("https://user:pw@[::1]:4433/a%2Fb?jwt=&jwt=first&jwt=second&auth=other#frag").unwrap();
-	assert_eq!(crate::extract_jwt(&url).as_deref(), Some("first"));
-	assert_eq!(crate::redact_url(&url), "https://[::1]:4433/a%2Fb");
-	assert_eq!(crate::redact_url(&url), format!("{:?}", crate::RedactedUrl::new(&url)));
-}

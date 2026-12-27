@@ -8,6 +8,7 @@ use tracing_subscriber::filter::{FilterFn, Targets};
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, Layered, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
+use url::Url;
 
 /// The output format for [`Log`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, usage_rs::ValueEnum, Serialize, Deserialize)]
@@ -497,7 +498,53 @@ fn hides_camera_urls(metadata: &tracing::Metadata<'_>) -> bool {
 	*metadata.level() == Level::ERROR || !metadata.target().starts_with("retina::client")
 }
 
-pub use moq_net::RedactedUrl;
+/// A URL rendered without its credentials, for logging.
+///
+/// A relay URL routinely carries an auth token in its query (`?jwt=...`), and any
+/// URL may carry HTTP userinfo (`https://user:pass@host/`). [`Display`] prints only
+/// the scheme, host, port, and path, so wrap every URL headed for a log line.
+///
+/// ```
+/// # use moq_tokio::RedactedUrl;
+/// let url = url::Url::parse("https://user:pass@relay.example.com/anon/demo?jwt=secret").unwrap();
+/// assert_eq!(RedactedUrl::new(&url).to_string(), "https://relay.example.com/anon/demo");
+/// ```
+///
+/// [`Display`]: std::fmt::Display
+#[derive(Clone, Copy)]
+pub struct RedactedUrl<'a>(&'a Url);
+
+impl<'a> RedactedUrl<'a> {
+	/// Borrow `url` for redacted display.
+	pub fn new(url: &'a Url) -> Self {
+		Self(url)
+	}
+}
+
+/// Delegates to [`Display`](std::fmt::Display) so `?redacted` in a log macro can't
+/// undo the redaction a derived impl would have printed straight through.
+impl std::fmt::Debug for RedactedUrl<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{self}")
+	}
+}
+
+impl std::fmt::Display for RedactedUrl<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}://", self.0.scheme())?;
+
+		// `host_str` brackets an IPv6 literal and `port` is `None` for the scheme's
+		// default, so both render the way `Url`'s own `Display` would.
+		if let Some(host) = self.0.host_str() {
+			f.write_str(host)?;
+			if let Some(port) = self.0.port() {
+				write!(f, ":{port}")?;
+			}
+		}
+
+		f.write_str(self.0.path())
+	}
+}
 
 #[cfg(test)]
 mod test;

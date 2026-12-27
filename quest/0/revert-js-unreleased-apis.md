@@ -18,7 +18,6 @@ Exact commits to revert (reverse chronological order to minimize conflicts):
 2. **`499a3df916` (`#14497`, `js/net` `Connection.diagnostics` & `reconnects`)**:
    - Remove `js/net/src/connection/diagnostics.ts`, `Connection.diagnostics`, `Connection.reconnects`, and `DiagnosticEvent` / `Diagnostics` API exports.
    - Restore `console.warn`/`console.error` logging across `reload.ts`, `lite/connection.ts`, `ietf/connection.ts`, `lite/subscriber.ts`, `ietf/subscriber.ts`, `forward.ts`, and `pool.ts` (which also eliminates the double `session_failed` recording in `lite/error.ts`).
-   - Note: `#14496` (`c5697d3d84`) also touched `js/net/api/index.api.md` and `js/net/src/index.ts`; coordinate cleanly if `/quest/0/revert-url-redact-and-renew.md` has not landed yet.
 3. **`32c4639b92` (`#14509`, `@moq/room` `Local` `onDemand` & screen capture/renditions)** and **`21f3a77273` (`#14389`, `@moq/room` `Member` headless video controls & stereo pan)**:
    - Revert both commits cleanly (resolving doc/README/local overlaps from `#14490`, `#14469`, and `#14552`, keeping `#14552`'s audio encoder error/retry/blocked fields on `Local.Microphone` and `Local.Screen["audio"]`), removing the asymmetric `LocalProps` screen config, flat `Member` `visible`/`target`/`pan` controls, and `Audio.Emitter` `pan` (eliminating the `clampPan(NaN)` crash).
 4. **`bb4c441805` (`#14494`, `MoqPublish.cameraError`): partial revert**:
@@ -34,7 +33,6 @@ Public API: removes unreleased `main`-only JS exports before publication (patch-
 
 ## Related
 
-- [Revert #14496 URL redaction, extract_jwt, and @moq/auth renew()](/quest/0/revert-url-redact-and-renew.md) - touches `js/net/api/index.api.md`
 - [Redesign @moq/watch bundle split and @moq/publish source errors in 0.23](/quest/0.23/js-watch-bundle-and-publish-errors.md) - `0.23` successor for `#14473` and `#14494`
 - [Redesign @moq/room Local and Member controls in 0.23](/quest/0.23/js-room-symmetric-controls.md) - `0.23` successor for `#14509` and `#14389`
 - [Design cross-language Connection diagnostics in 0.23](/quest/0.23/cross-language-connection-diagnostics.md) - `0.23` successor for `#14497`

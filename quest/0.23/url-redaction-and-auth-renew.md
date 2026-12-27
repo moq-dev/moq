@@ -11,7 +11,7 @@ Non-goals: keeping top-level `extract_jwt` across FFI bindings unless a real `0.
 
 ## Plan
 
-Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ full revert of `#14496` in `0/` (`/quest/0/revert-url-redact-and-renew.md`) and punt redesigned URL redaction + renewal to `0.23`.
+Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ full revert of `#14496` before the `0.22` release and punt redesigned URL redaction + renewal to `0.23`.
 
 Design constraints learned from `#14496`:
 
@@ -27,5 +27,4 @@ Public API: `0.23` Rust (`moq-auth`/`moq-net`) and JS (`@moq/auth`/`@moq/net`) U
 
 ## Related
 
-- [Revert #14496 (URL redaction, extract_jwt, @moq/auth renew) and fix qmux redaction](/quest/0/revert-url-redact-and-renew.md) - reverts `#14496` before `0.22` release
 - [Refuse combining URL ?jwt= with configured tokens](/quest/0.23/refuse-url-jwt-with-tokens.md) - `0.23` URL `?jwt=` policy

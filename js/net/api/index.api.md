@@ -93,8 +93,4 @@ export interface Timed<T> {
 	at: Time.Timestamp;
 	value: T;
 }
-
-export function extractJwt(input: URL | string): string | undefined;
-
-export function redactUrl(input: URL | string): string;
 ```

@@ -199,7 +199,6 @@ mod tail;
 mod test_interop;
 #[cfg(test)]
 mod test_tracing;
-mod url;
 mod util;
 mod version;
 
@@ -229,7 +228,6 @@ pub use reconnect::Reconnect;
 pub use server::Server;
 #[cfg(feature = "async")]
 pub use session::Session;
-pub use url::{RedactedUrl, extract_jwt, redact_url};
 pub use version::*;
 
 /// This crate's product token, `moq-net-rs/<version>`, which SETUP advertises by default.

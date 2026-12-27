@@ -158,43 +158,55 @@ function validCloseCode(code: number | undefined): code is number {
 	return code !== undefined && (code === 1000 || (code >= 3000 && code <= 4999));
 }
 
-/** Keep the useful part of an implementation-specific WebSocket failure. */
-function websocketErrorDetail(value: unknown, seen = new Set<unknown>(), depth = 0): string | undefined {
+/** Keep the useful part of an implementation-specific WebSocket failure, passing each piece through `clean`. */
+function websocketErrorDetail(
+	value: unknown,
+	clean: (text: string) => string,
+	seen = new Set<unknown>(),
+	depth = 0,
+): string | undefined {
 	if (value === undefined || value === null || depth > 8) return undefined;
-	if (typeof value === "string") return value || undefined;
+	if (typeof value === "string") return value ? clean(value) : undefined;
 	if (typeof value === "number" || typeof value === "bigint") return String(value);
 	if ((typeof value !== "object" && typeof value !== "function") || seen.has(value)) return undefined;
 	seen.add(value);
 
 	const error = value as { message?: unknown; code?: unknown; cause?: unknown };
-	const message = typeof error.message === "string" && error.message ? error.message : undefined;
+	const message = typeof error.message === "string" && error.message ? clean(error.message) : undefined;
 	const code =
 		typeof error.code === "string" || typeof error.code === "number" || typeof error.code === "bigint"
-			? String(error.code)
+			? clean(String(error.code))
 			: undefined;
 	const own = message && code && !message.includes(code) ? `${message} (${code})` : (message ?? code);
-	const cause = websocketErrorDetail(error.cause, seen, depth + 1);
+	const cause = websocketErrorDetail(error.cause, clean, seen, depth + 1);
 	if (!cause || cause === own || own?.includes(cause)) return own;
 	return own ? `${own} (${cause})` : cause;
 }
 
-/** Remove credentials, paths, and queries from URLs that implementations include in failures. */
+/** Reduce URLs that implementations include in failures to their origins.
+ *
+ *  Implementations may print a URL as the caller spelled it, spaces included, so only a closing
+ *  quote reliably ends one. All that follows an unquoted URL goes with it. */
 function sanitizeWebSocketDetail(detail: string, source: string): string {
-	let origin: string | undefined;
+	// An adopted socket may not know its URL.
+	let fallback = "[redacted URL]";
 	try {
-		origin = new URL(source).origin;
+		fallback = new URL(source).origin;
 	} catch {}
-	if (!origin) return detail;
 
-	return detail.replace(/\b(?:wss?|https?):\/\/\S+/gi, (value) => {
-		const suffix = value.match(/['")]+$/)?.[0] ?? "";
-		const url = value.slice(0, value.length - suffix.length).replace(/[.,;!?]+$/, "");
-		try {
-			return `${new URL(url).origin}${suffix}`;
-		} catch {
-			return `${origin}${suffix}`;
-		}
-	});
+	return detail.replace(
+		/(['"`])((?:wss?|https?):\/\/[\s\S]*)\1(?!\w)|(?:wss?|https?):\/\/[\s\S]*/gi,
+		(value: string, quote = "", url = value) => {
+			let origin = fallback;
+			// With a space before the path, prose and userinfo look alike, so no host is certain.
+			if (/^\w+:\/\/[^\s/?#\\]+(?:[/?#\\]|$)/.test(url)) {
+				try {
+					origin = new URL(url).origin;
+				} catch {}
+			}
+			return `${quote}${origin}${quote}`;
+		},
+	);
 }
 
 /** Describe a close using the same details for opened, closed, and write failures. */
@@ -369,8 +381,10 @@ export class WebSocketStream implements WebSocketStreamLike {
 		ws.onerror = (event: unknown) => {
 			const socketEvent = event as { error?: unknown; message?: unknown } | null | undefined;
 			const cause = socketEvent?.error;
-			const rawDetail = websocketErrorDetail(cause) ?? websocketErrorDetail(socketEvent?.message);
-			const detail = rawDetail && sanitizeWebSocketDetail(rawDetail, this.url);
+			const describe = (clean: (text: string) => string) =>
+				websocketErrorDetail(cause, clean) ?? websocketErrorDetail(socketEvent?.message, clean);
+			const rawDetail = describe((text) => text);
+			const detail = describe((text) => sanitizeWebSocketDetail(text, this.url));
 			const message = detail ? `WebSocket connection error: ${detail}` : "WebSocket connection error";
 			const safeCause = cause !== undefined && rawDetail !== detail ? new Error(detail ?? message) : cause;
 			finish(new Error(message, safeCause !== undefined ? { cause: safeCause } : undefined), false);

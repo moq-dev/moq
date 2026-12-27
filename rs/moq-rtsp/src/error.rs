@@ -56,51 +56,49 @@ impl From<retina::Error> for Error {
 	}
 }
 
-/// Drop what may hold a camera's token from retina's error text: every URL query, whether of the
-/// URL dialed or of one the camera sent back, and the dumps of raw messages, hex or SDP.
+/// Drop what may hold a camera's credentials from retina's error text: every URL's userinfo, query,
+/// and fragment, whether of the URL dialed or of one the camera sent back, and the dumps of raw
+/// messages, hex or SDP.
 fn redact(text: &str) -> String {
 	let text = &drop_sdp(text);
 	let mut redacted = String::with_capacity(text.len());
 	for line in text.split_inclusive('\n').filter(|line| !is_hex_dump(line)) {
-		// Whitespace and quotes delimit serialized URLs. A camera may also send
-		// a relative target, so strip query and fragment even without a scheme.
+		// Whitespace and double quotes end a URL, since a serialized one percent-encodes both.
 		let delimiter = |c: char| c.is_whitespace() || c == '"';
 		for part in line.split_inclusive(delimiter) {
 			let word = part.trim_end_matches(delimiter);
-			let mut rest = word;
-			loop {
-				let split = rest.find(',').filter(|at| {
-					let suffix = &rest[*at + 1..];
-					suffix.split_once("://").is_some_and(|(scheme, _)| {
-						!scheme.is_empty()
-							&& scheme
-								.chars()
-								.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-					})
-				});
-				let (piece, next) = split.map_or((rest, ""), |at| (&rest[..at], &rest[at + 1..]));
-				let target = piece.split(['?', '#']).next().unwrap_or_default();
-				if let Some((before, _)) = target.split_once("://") {
-					let prefix =
-						before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-					redacted.push_str(prefix);
-					match url::Url::parse(&target[prefix.len()..]) {
-						Ok(url) => redacted.push_str(&moq_net::redact_url(&url)),
-						Err(_) => redacted.push_str("[invalid URL]"),
-					}
-				} else {
-					redacted.push_str(target);
-				}
-				if split.is_none() {
-					break;
-				}
-				redacted.push(',');
-				rest = next;
-			}
+			redact_word(word, &mut redacted);
 			redacted.push_str(&part[word.len()..]);
 		}
 	}
 	redacted
+}
+
+/// Append `word` without its credentials. It may be a relative target, or hold several URLs.
+fn redact_word(word: &str, redacted: &mut String) {
+	// A query or fragment may hold any separator, or a URL of its own, so all that follows goes.
+	let target = word.split(['?', '#']).next().unwrap_or_default();
+	let scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+	let mut starts = target
+		.match_indices("://")
+		.map(|(at, _)| target[..at].trim_end_matches(scheme).len())
+		.peekable();
+	redacted.push_str(&target[..starts.peek().copied().unwrap_or(target.len())]);
+	while let Some(start) = starts.next() {
+		let piece = &target[start..starts.peek().copied().unwrap_or(target.len())];
+		// Punctuation around the URL would otherwise read as part of its port.
+		let url = piece.trim_end_matches([',', ';', ':', ')', '\'']);
+		match url::Url::parse(url) {
+			Ok(mut url) => {
+				// Fails only for a URL that cannot carry userinfo at all.
+				let _ = url.set_username("");
+				let _ = url.set_password(None);
+				redacted.push_str(url.as_str());
+			}
+			Err(_) => redacted.push_str("[invalid URL]"),
+		}
+		redacted.push_str(&piece[url.len()..]);
+	}
 }
 
 /// Drop the SDP body that retina quotes in full after failing to parse it, as in
