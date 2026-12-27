@@ -156,6 +156,17 @@ impl<const N: usize> Credit<N> {
 		self.groups.iter().all(|g| g.task == Task::Done)
 	}
 
+	/// The state to match by: a stream whose last byte arrived has no use for its credit.
+	fn without_spent_credit(&self) -> Self {
+		let mut state = *self;
+		for g in &mut state.groups {
+			if g.arrived == self.scenario.len {
+				g.limit = 0;
+			}
+		}
+		state
+	}
+
 	fn open(&self) -> (StreamsState, Retransmits, [Option<Counter>; N]) {
 		let c = self.scenario;
 		let window = if self.debt.is_some() {
@@ -776,9 +787,19 @@ fn wide() {
 #[test]
 #[ignore = "full graph in just rs quic-sim"]
 fn three() {
-	check::<3>(Scenario {
+	// Only here do enough streams finish arriving to repay the quotient: the smaller graphs
+	// spend longer on the audit than they save.
+	let stats = klaw::checker(initial::<3>(Scenario {
 		late: false,
 		leave: false,
 		..BASE
-	});
+	}))
+	.quotient(Credit::without_spent_credit)
+	// Merging a stream one byte short of its end fails within 20,000 states, and not in 5,000.
+	.audit_limit(20_000)
+	.cover("every group out", |s| s.groups.iter().all(|g| g.task == Task::Out))
+	.live(&[Property::eventually("AllEnd", Credit::done)])
+	.unwrap()
+	.stats;
+	eprintln!("{stats:?}");
 }

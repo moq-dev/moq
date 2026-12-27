@@ -5,6 +5,7 @@
 //! suffices: the address either answers it or not. The production capacities are exercised by
 //! forcing this address or check out of them.
 
+use std::num::NonZeroUsize;
 use std::sync::LazyLock;
 
 use klaw::{Disabled, Machine};
@@ -739,6 +740,8 @@ impl Machine for State {
 fn routing() {
 	let fresh = |by| Proven { by, age: 0 };
 	klaw::checker(State::new(Fault::None))
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
 		// A peer proved its new session while its old one holds the address and a third has asked.
 		.cover("proved behind a holder", |s| {
 			s.held == Held::Proved(fresh(0), Some(fresh(2))) && s.sessions[1].connected && !s.sessions[1].proved

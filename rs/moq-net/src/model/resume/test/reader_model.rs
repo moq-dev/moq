@@ -1058,7 +1058,8 @@ fn brief(scope: Scope) {
 		depth: Some(4),
 		..scope
 	};
-	search(scope, NonZeroUsize::MIN);
+	// `.config/nextest.toml` reserves as many threads.
+	search(scope, NonZeroUsize::new(4).unwrap());
 }
 
 #[test]

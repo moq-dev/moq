@@ -339,6 +339,7 @@ async fn set_addrs_moves_the_loop() {
 }
 
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 
 use klaw::{Disabled, Fair, Fairness, Machine, Property};
 use moq_net::reconnect::{
@@ -645,7 +646,14 @@ fn check_updates(restart: Restart, dials: bool, switch: TargetSwitch, race: Race
 		state: State::default(),
 	};
 	update_witnesses(init.clone(), dials, switch, race);
-	eprintln!("{:?}", searching(init).check().unwrap().stats);
+	let stats = searching(init)
+		// Not `live`, which takes twice the processor time and memory on several threads.
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
+		.check()
+		.unwrap()
+		.stats;
+	eprintln!("{stats:?}");
 }
 
 #[test]

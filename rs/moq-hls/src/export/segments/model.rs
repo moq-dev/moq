@@ -13,6 +13,7 @@
 //! A separate history search reads real parts across group placement, listing, and resize.
 
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -596,7 +597,9 @@ fn windows_and_cursors() {
 	fn reads(goal: fn(&Reader, &Window) -> bool) -> impl Fn(&Model, &Op, &Model) -> bool {
 		move |_, _, m| m.window.reader.as_ref().is_some_and(|r| goal(r, &m.window))
 	}
-	let [short, paused, expiring] = models().map(klaw::checker);
+	// `.config/nextest.toml` reserves as many threads.
+	let threads = NonZeroUsize::new(4).unwrap();
+	let [short, paused, expiring] = models().map(|model| klaw::checker(model).threads(threads));
 	let short = short
 		.cover_step("a cursor reads media that left the playlist", reads(|r, _| r.retained))
 		.cover_step(

@@ -25,9 +25,39 @@ retries = 0
 # Nightly executes them through cargo bench smokes.
 default-filter = "not kind(bench)"
 
-# Each search replays thousands of recovery histories on four threads.
+# Each klaw search runs on the four threads its `.threads()` asks for. Give a search several only
+# where they finish it at least 2.5 times sooner for about the same processor time: long `check` and
+# `history` searches do, while `live` ones take up to twice the processor time.
 [[profile.default.overrides]]
-filter = "package(moq-net) & test(/::stale_model::a_wide_reader_(missing_the_head_)?ends_as_its_upstream_would$/)"
+filter = "package(kixel-net) & test(/^route::relay::tests::copies::every_order_of_/)"
+threads-required = 4
+
+[[profile.default.overrides]]
+filter = "package(moq-hls) & test(/^export::(driver::model::the_driver_drains_and_leads_first|segments::model::windows_and_cursors)$/)"
+threads-required = 4
+
+[[profile.default.overrides]]
+filter = "package(moq-net) & test(/^lite::(accounting_model::the_reader_gets_every_start|publisher::accounting_model::every_start_settles_once)/)"
+threads-required = 4
+
+[[profile.default.overrides]]
+filter = "package(moq-net) & test(/::(relay_model::relay_settles_every_reader|fold_model::every_policy_mix_survives_folding|spans_model::(scale_less_)?spans_never_overlap)$/)"
+threads-required = 4
+
+[[profile.default.overrides]]
+filter = "package(moq-net) & test(/::(reader_model::an?_(ordered_)?reader_|stale_model::a_(narrow|wide)_reader_)/)"
+threads-required = 4
+
+[[profile.default.overrides]]
+filter = "package(moq-net) & test(/^publisher_accounting::parity::(cold|warm)_copies_read_as_/)"
+threads-required = 4
+
+[[profile.default.overrides]]
+filter = "package(moq-tokio) & test(/^connection::handover::target_updates_/)"
+threads-required = 4
+
+[[profile.default.overrides]]
+filter = "package(moq-webrtc) & test(/^server::mux::model::routing$/)"
 threads-required = 4
 
 # Each socket axis occupies the whole ring budget, keeping it exclusive with

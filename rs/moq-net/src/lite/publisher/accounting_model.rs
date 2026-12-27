@@ -32,6 +32,7 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
+	num::NonZeroUsize,
 	sync::Arc,
 };
 
@@ -742,6 +743,8 @@ impl History for Accounting {
 fn check(peer: Peer) {
 	let stats = klaw::history(Accounting { peer })
 		.up_to(3)
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
 		.check()
 		.unwrap_or_else(|err| panic!("{peer:?}: {err}"))
 		.stats;

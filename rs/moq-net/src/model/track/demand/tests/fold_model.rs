@@ -6,6 +6,7 @@ use super::*;
 use crate::model::subscription::{Unheld, Window};
 use crate::track::Order;
 use klaw::{Disabled, Machine};
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Fold(Vec<Held>);
@@ -117,7 +118,12 @@ impl Machine for Fold {
 #[test]
 #[cfg_attr(miri, ignore = "all triples of ranges")]
 fn every_policy_mix_survives_folding() {
-	let stats = klaw::checker(Fold::default()).check().unwrap().stats;
+	let stats = klaw::checker(Fold::default())
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
+		.check()
+		.unwrap()
+		.stats;
 	// 72 choices, with replacement and without regard to reader identity.
 	assert_eq!(stats.distinct, 1 + 72 + 72 * 73 / 2 + 72 * 73 * 74 / 6);
 }

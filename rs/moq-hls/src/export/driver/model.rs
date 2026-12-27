@@ -12,6 +12,7 @@
 //! The driver never finishes while a cursor keeps a rendition's media flowing; and once every
 //! owner drops, it stays woken until it finishes, so no task strands and no wakeup is lost.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -322,6 +323,8 @@ fn the_driver_drains_and_leads_first() {
 		m.ops[c..r].iter().filter(|o| **o == Op::Poll).count() >= 2
 	}
 	let stats = klaw::checker(Model::default())
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
 		// A reconfigure and its group, both ready in one poll after the media watcher started.
 		.cover("reconfigure with its group", |m| {
 			let at = |op| m.ops.iter().position(|o| *o == op);

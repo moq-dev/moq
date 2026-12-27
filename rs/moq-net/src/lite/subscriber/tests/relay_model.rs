@@ -6,6 +6,7 @@
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
 use klaw::{Disabled, Machine};
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -297,6 +298,8 @@ impl Machine for Relay {
 #[cfg_attr(miri, ignore = "replays relay histories")]
 fn relay_settles_every_reader() {
 	let report = klaw::checker(Relay::default())
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
 		.cover("shared", |m| m.stale == 1 && m.owed == 2 && m.asked)
 		.cover("asks again after a refusal", |m| m.opened == 2)
 		.cover("reuses a recovered group", |m| m.reused)

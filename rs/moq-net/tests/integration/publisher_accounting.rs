@@ -1261,6 +1261,8 @@ fn expiring() -> cache::Pool {
 /// serve no flights, so it gives up what it cannot hold for a reader rather than fetch it
 /// forever (`miss.rs`).
 mod parity {
+	use std::num::NonZeroUsize;
+
 	use klaw::{Disabled, History};
 
 	use super::*;
@@ -1511,7 +1513,9 @@ mod parity {
 	/// Check every history, printing the shortest one any copy reads differently.
 	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> klaw::Stats {
 		let model = Copies { source, alphabet, warm };
-		match klaw::history(model).up_to(depth).check() {
+		// `.config/nextest.toml` reserves as many threads.
+		let threads = NonZeroUsize::new(4).unwrap();
+		match klaw::history(model).up_to(depth).threads(threads).check() {
 			Ok(report) => report.stats,
 			Err(klaw::Error::Violation(violation)) => {
 				panic!("{violation}: {:#?}", model.differing(violation.trace()));

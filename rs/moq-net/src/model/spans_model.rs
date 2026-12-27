@@ -17,6 +17,8 @@
 //! where either group was received, a frame may share that start, but never pass it (see
 //! [`track::Rule::Received`]).
 
+use std::num::NonZeroUsize;
+
 use bytes::Bytes;
 use klaw::{Disabled, History};
 
@@ -157,12 +159,23 @@ impl History for Spans {
 	}
 }
 
+/// Search every history of four calls.
+fn search(timed: bool) -> klaw::Stats {
+	klaw::history(Spans { timed })
+		.up_to(4)
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
+		.check()
+		.unwrap()
+		.stats
+}
+
 /// Every history of four calls keeps each group's frames ordered from its start and its end
 /// at or past them, and no group's span overlaps another's.
 #[test]
 #[cfg_attr(miri, ignore = "replays tens of thousands of histories")]
 fn spans_never_overlap() {
-	let stats = klaw::history(Spans { timed: true }).up_to(4).check().unwrap().stats;
+	let stats = search(true);
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -193,7 +206,7 @@ fn only_a_received_group_shares_the_next_start() {
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of histories")]
 fn scale_less_spans_never_overlap() {
-	let stats = klaw::history(Spans { timed: false }).up_to(4).check().unwrap().stats;
+	let stats = search(false);
 	assert!(stats.distinct > 100, "{stats:?}");
 }
 

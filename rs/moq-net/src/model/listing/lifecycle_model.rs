@@ -5,7 +5,7 @@
 use super::*;
 use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
 	Toggle(usize),
 	Sync,
@@ -42,22 +42,10 @@ enum Mark {
 	Lost(Option<[bool; 2]>),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Listing {
 	history: Vec<Event>,
 	state: State,
-}
-
-impl PartialEq for Listing {
-	fn eq(&self, other: &Self) -> bool {
-		self.state == other.state
-	}
-}
-impl Eq for Listing {}
-impl std::hash::Hash for Listing {
-	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-		self.state.hash(state);
-	}
 }
 
 const NAMES: [&str; 2] = ["a", "b"];
@@ -171,6 +159,10 @@ impl Fair for Listing {
 #[test]
 fn churn_cannot_starve_a_synced_mark() {
 	klaw::checker(Listing::default())
+		// The history only rebuilds the state, so match the states alone. The histories never end,
+		// so audit the shortest.
+		.quotient(|m: &Listing| m.state.clone())
+		.audit_limit(1_000)
 		.cover("sync lost behind a full queue", |m| {
 			matches!(m.state.mark, Mark::Lost(Some(_))) && m.state.pending.len() == 2
 		})

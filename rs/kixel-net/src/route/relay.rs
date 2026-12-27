@@ -1403,7 +1403,7 @@ pub struct Router<N, I, A> {
 	log: Option<Changes<I>>,
 	/// Routes, claims, hops, and neighbours visited, for per-change work checks.
 	#[cfg(test)]
-	work: std::cell::Cell<usize>,
+	work: Work,
 	/// Each identity's claims at each revision, for the search's truth.
 	#[cfg(test)]
 	history: BTreeMap<NodeName, Vec<Claims<I, A>>>,
@@ -1414,6 +1414,29 @@ pub struct Router<N, I, A> {
 	/// benchmark's mesh is too large for it.
 	#[cfg(test)]
 	checked: bool,
+}
+
+/// A count behind `&self`, atomic so that a search can share its routers between threads.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Work(std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl Work {
+	fn get(&self) -> usize {
+		self.0.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	fn set(&self, count: usize) {
+		self.0.store(count, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+#[cfg(test)]
+impl Clone for Work {
+	fn clone(&self) -> Self {
+		Self(self.get().into())
+	}
 }
 
 impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
@@ -1468,7 +1491,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			out: Vec::new(),
 			log: None,
 			#[cfg(test)]
-			work: std::cell::Cell::new(0),
+			work: Work::default(),
 			#[cfg(test)]
 			history: [me, marked_id(me)].map(|id| (id, vec![BTreeMap::new()])).into(),
 			#[cfg(test)]

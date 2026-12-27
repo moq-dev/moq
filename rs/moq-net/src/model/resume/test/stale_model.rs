@@ -873,14 +873,10 @@ fn search(reader: Budget, first: u64) {
 			("a live redelivery", |m| m.seen.saw.past_redelivery),
 		]),
 	}
-	// Only the wide searches are long. `.config/nextest.toml` reserves as many threads for them.
-	let threads = match reader {
-		Budget::Narrow => 1,
-		Budget::Wide => 4,
-	};
 	let checker = klaw::checker(Stale::new(reader, first, Fault::None))
 		.canonical(key)
-		.threads(NonZeroUsize::new(threads).unwrap());
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap());
 	let report = (goals.into_iter())
 		.fold(checker, |checker, (name, goal)| checker.cover(name, goal))
 		.check()

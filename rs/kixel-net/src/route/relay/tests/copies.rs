@@ -4,6 +4,8 @@
 //! claims, turn draining, and close and reopen, against the rule read off a flat list of
 //! claims.
 
+use std::num::NonZeroUsize;
+
 use klaw::{Disabled, Machine};
 
 use super::*;
@@ -342,6 +344,8 @@ impl Machine for World {
 /// Search every state `cast` can reach.
 fn search(cast: Cast) {
 	let report = klaw::checker(World::new(cast))
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
 		// A copy is held back beside whatever still stands, so the rules are not vacuous.
 		.cover("held", |world| {
 			let held = |held| world.claims.iter().any(|(&(_, at), &is)| at == SEAT && is == held);

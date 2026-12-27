@@ -12,6 +12,7 @@
 //! aborted and the reader moved ranges: a live join placed after the aborts waits for the
 //! next group. The quiet run stays well inside the Max Age that would expire a held start.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use klaw::{Disabled, History};
@@ -286,14 +287,16 @@ impl History for Session {
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of sessions")]
 fn the_reader_gets_every_start() {
-	let report = klaw::history(Session)
+	let stats = klaw::history(Session)
 		.up_to(3)
-		.cover("narrowing after an abort", |_, observation| {
-			observation.narrowed_after_abort
-		})
+		// `.config/nextest.toml` reserves as many threads.
+		.threads(NonZeroUsize::new(4).unwrap())
 		.check()
-		.unwrap();
-	assert!(report.stats.distinct > 500, "{:?}", report.stats);
-	let witness = report.witness("narrowing after an abort").unwrap();
-	assert_eq!(witness, [Op::Open, Op::Abort, Op::Update(Ranges::Narrow)]);
+		.unwrap()
+		.stats;
+	assert!(stats.distinct > 500, "{stats:?}");
+	// Several threads take no `cover` goal, so replay the history that search must include.
+	let witness = [Op::Open, Op::Abort, Op::Update(Ranges::Narrow)];
+	let observation = kio::clock::sim::run_seeded(0, replay(&witness)).unwrap();
+	assert!(observation.narrowed_after_abort);
 }
