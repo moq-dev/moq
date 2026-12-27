@@ -216,6 +216,11 @@ carla action="default" *args:
 
 [no-cd]
 [positional-arguments]
+world action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo world-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
 pub action="init" *args:
     action="$1"; shift; just --justfile {{ quote(justfile()) }} demo pub-"$action" "$@"
 

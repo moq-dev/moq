@@ -102,6 +102,24 @@
         "vite": "^8.4.6",
       },
     },
+    "demo/world": {
+      "name": "@moq/demo-world",
+      "version": "0.1.0",
+      "dependencies": {
+        "@moq/clock": "workspace:^",
+        "@moq/json": "workspace:^",
+        "@moq/net": "workspace:^",
+        "@moq/watch": "workspace:^",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@moq/common": "workspace:*",
+        "@types/bun": "^1.5.0",
+        "playwright": "1.64.1",
+        "typescript": "7.1.2",
+        "vite": "^8.4.6",
+      },
+    },
     "doc": {
       "name": "moq-doc",
       "version": "0.1.0",
@@ -750,6 +768,8 @@
     "@moq/demo-boy": ["@moq/demo-boy@workspace:demo/boy"],
 
     "@moq/demo-carla": ["@moq/demo-carla@workspace:demo/carla/web"],
+
+    "@moq/demo-world": ["@moq/demo-world@workspace:demo/world"],
 
     "@moq/drain-test": ["@moq/drain-test@workspace:test/drain"],
 
