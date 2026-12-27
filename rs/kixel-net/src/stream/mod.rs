@@ -14,7 +14,8 @@
 //! Several ends may claim one prefix. Of those that rank alike, by whether they drain, by priority,
 //! and by cost, a dial goes to one of two at random, the one with fewer tunnels from that switch.
 //! While an end answers that it has [no room](RefuseCode::NO_CAPACITY), the switch that chose it
-//! tries the next, up to 16 in all. It stops once the dialer sent more than [`Limits::buffer`],
+//! tries the next, up to 16 in all, and for ten seconds asks that end only after the others, unless
+//! a tunnel it took or a change to its claims says sooner that it may have room. It stops once the dialer sent more than [`Limits::buffer`],
 //! since it could not start over. A dial that names an [`Identity`](Dial::identity) has one end.
 //!
 //! # Answers
