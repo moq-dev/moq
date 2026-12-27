@@ -43,19 +43,24 @@ struct Compositor {
 impl Compositor {
 	/// Start a node of this `media.class`: `SCREENCAST` or a camera's `Video/Source`.
 	fn start(class: &'static str) -> Self {
-		Self::spawn(class, None)
+		Self::spawn(class, None, None)
+	}
+
+	/// Start a camera node with the properties PipeWire camera pickers require.
+	fn camera() -> Self {
+		Self::spawn("Video/Source", None, Some("moq-test-camera"))
 	}
 
 	/// Start a screencast whose buffers carry cursor metadata: each that `cursor`
 	/// sends goes out once, and the last repeats.
 	fn with_cursor(cursor: mpsc::Receiver<Vec<u8>>) -> Self {
-		Self::spawn(SCREENCAST, Some(cursor))
+		Self::spawn(SCREENCAST, Some(cursor), None)
 	}
 
-	fn spawn(class: &'static str, cursor: Option<mpsc::Receiver<Vec<u8>>>) -> Self {
+	fn spawn(class: &'static str, cursor: Option<mpsc::Receiver<Vec<u8>>>, camera_name: Option<&'static str>) -> Self {
 		let (node_tx, node_rx) = mpsc::channel();
 		let (quit, quit_rx) = pw::channel::channel();
-		let thread = std::thread::spawn(move || Self::run(class, cursor, node_tx, quit_rx));
+		let thread = std::thread::spawn(move || Self::run(class, cursor, camera_name, node_tx, quit_rx));
 		let node_id = node_rx.recv_timeout(Duration::from_secs(10)).expect("screencast node");
 		Self {
 			node_id,
@@ -67,6 +72,7 @@ impl Compositor {
 	fn run(
 		class: &str,
 		cursor: Option<mpsc::Receiver<Vec<u8>>>,
+		camera_name: Option<&str>,
 		node_tx: mpsc::Sender<u32>,
 		quit_rx: pw::channel::Receiver<()>,
 	) {
@@ -80,15 +86,16 @@ impl Compositor {
 			let mainloop = mainloop.downgrade();
 			move |()| mainloop.upgrade().unwrap().quit()
 		});
-		let stream = pw::stream::StreamRc::new(
-			core,
-			"moq-test-compositor",
-			pw::properties::properties! {
-				*pw::keys::MEDIA_TYPE => "Video",
-				*pw::keys::MEDIA_CLASS => class,
-			},
-		)
-		.unwrap();
+		let mut props = pw::properties::properties! {
+			*pw::keys::MEDIA_TYPE => "Video",
+			*pw::keys::MEDIA_CLASS => class,
+		};
+		if let Some(name) = camera_name {
+			props.insert(*pw::keys::MEDIA_ROLE, "Camera");
+			props.insert(*pw::keys::NODE_NAME, name);
+			props.insert(*pw::keys::NODE_DESCRIPTION, "MoQ test camera");
+		}
+		let stream = pw::stream::StreamRc::new(core, "moq-test-compositor", props).unwrap();
 		let mut pointer = hidden();
 		// A still image already captured before any consumer opens the stream.
 		let pts = i64::try_from(monotonic().unwrap().as_nanos()).unwrap();
@@ -318,6 +325,27 @@ async fn a_callers_session_reopens_until_it_ends() {
 	}
 	let error = capture::open(&config).await.map(drop).unwrap_err();
 	assert!(matches!(error, Error::SourceUnavailable(_)), "{error}");
+}
+
+/// Opening a camera twice keeps the selected node linked after WirePlumber's
+/// default-target metadata is updated by the first link.
+#[tokio::test]
+#[ignore = "needs a private PipeWire daemon; run by just rs audio-devices"]
+async fn a_camera_reopens_after_its_first_link() {
+	kio::clock::host_time();
+	let compositor = Compositor::camera();
+	let config = Config {
+		source: Source::Camera(Some("pipewire:moq-test-camera".to_string())),
+		width: Some(WIDTH),
+		height: Some(HEIGHT),
+		..Default::default()
+	};
+	for _ in 0..2 {
+		let mut stream = capture::open(&config).await.expect("camera opens");
+		assert_eq!((stream.width(), stream.height()), (WIDTH, HEIGHT));
+		assert!(stream.read().await.expect("camera read").is_some());
+	}
+	drop(compositor);
 }
 
 /// The next pointer whose position is at `x`, `y`.

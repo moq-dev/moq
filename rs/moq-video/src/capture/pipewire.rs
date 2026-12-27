@@ -961,18 +961,23 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 	// compositor, the output or camera went away), the stream only pauses, so
 	// the node's removal is what ends the capture.
 	let registry = core.get_registry_rc().map_err(|e| err("pipewire registry", e))?;
-	let stream = pw::stream::StreamRc::new(
-		core,
-		name,
-		pw::properties::properties! {
+	let stream = pw::stream::StreamRc::new(core, name, {
+		let mut props = pw::properties::properties! {
 			*pw::keys::MEDIA_TYPE => "Video",
 			*pw::keys::MEDIA_CATEGORY => "Capture",
 			*pw::keys::MEDIA_ROLE => role,
-			// Fail when the node is gone. WirePlumber otherwise links another
-			// source, so a viewer of a screen could be shown a webcam.
-			"node.dont-fallback" => "true",
-		},
-	)
+		};
+		// Fail when the node is gone. WirePlumber otherwise links another
+		// source, so a viewer of a screen could be shown a webcam.
+		props.insert("node.dont-fallback", "true");
+		// Prevent WirePlumber's default-target metadata from changing a camera's
+		// explicit node target to `-1` after the first link, which would make the
+		// strict fallback policy destroy the stream on the next graph cycle.
+		if kind == Kind::Camera {
+			props.insert(*pw::keys::NODE_DONT_RECONNECT, "true");
+		}
+		props
+	})
 	.map_err(|e| err("pipewire stream", e))?;
 
 	// DMA-BUF surfaces return their dequeued PipeWire buffer here on the loop
