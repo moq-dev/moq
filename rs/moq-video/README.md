@@ -79,6 +79,10 @@ while let Some(frame) = capture.read().await? {
 }
 ```
 
+On macOS, set `DisplaySelection::exclude_self` to leave this process's windows out
+of a display capture, including those it opens later. Elsewhere, opening it fails
+with `Error::Unsupported`.
+
 On Wayland, set `Source::Portal(portal::Selection::new(portal::Kind::Screen))`
 instead and keep that selection for the publication's reopens.
 
@@ -141,6 +145,8 @@ time including one final readback, not end-to-end latency.
 `just rs macos-cursor` compares a separate cursor against a drawn one on an
 unlocked Mac whose terminal may record the screen, and `just rs x11-cursor` does
 so on a virtual X server. The first moves the mouse.
+`just rs macos-exclude-self` checks on such a Mac that a display capture leaves
+out this process's windows.
 
 ## Encode
 

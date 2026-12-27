@@ -191,12 +191,35 @@ impl Source {
 pub struct DisplaySelection {
 	/// The opaque id [`displays`] reports. `None` selects the main display.
 	pub id: Option<String>,
+	/// Leave out every window of the current process, including ones it opens
+	/// after the capture starts, showing whatever is behind them. Defaults to
+	/// `false`, which captures the whole display.
+	///
+	/// macOS only: elsewhere [`open`] fails with [`Error::Unsupported`] before
+	/// it starts the capture. On macOS it fails with [`Error::SourceUnavailable`]
+	/// when the system does not list this process among its applications, rather
+	/// than capture windows it was asked to leave out.
+	pub exclude_self: bool,
 }
 
 impl DisplaySelection {
 	/// Select the display with this id, as [`displays`] reports it.
 	pub fn new(id: impl Into<String>) -> Self {
-		Self { id: Some(id.into()) }
+		Self {
+			id: Some(id.into()),
+			..Default::default()
+		}
+	}
+
+	/// Refuse an option this display backend cannot apply. `excludes_self` is
+	/// whether it can leave out this process's windows.
+	fn validate(&self, excludes_self: bool) -> Result<(), Error> {
+		if self.exclude_self && !excludes_self {
+			return Err(Error::Unsupported(
+				"excluding this process's windows from a display capture".to_string(),
+			));
+		}
+		Ok(())
 	}
 }
 
@@ -691,10 +714,10 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 			}
 		}
 		Source::Display(selection) => {
-			let _ = selection;
+			selection.validate(cfg!(target_os = "macos"))?;
 			#[cfg(target_os = "macos")]
 			{
-				screencapture::open_display(config, selection.id.as_deref()).await
+				screencapture::open_display(config, selection).await
 			}
 			#[cfg(ios_capture)]
 			{
@@ -1018,6 +1041,36 @@ mod tests {
 		assert_eq!(Source::Display(DisplaySelection::new("0")).label(), "display:0");
 		assert_eq!(Source::Window("123".into()).label(), "window:123");
 		assert_eq!(Source::App("com.example.app".into()).label(), "app:com.example.app");
+	}
+
+	#[test]
+	fn a_display_selection_captures_every_window_by_default() {
+		assert!(!DisplaySelection::default().exclude_self);
+		assert!(!DisplaySelection::new("0").exclude_self);
+	}
+
+	#[test]
+	fn only_a_filtering_backend_accepts_excluding_this_process() {
+		for mut selection in [DisplaySelection::default(), DisplaySelection::new("0")] {
+			assert!(selection.validate(false).is_ok());
+			assert!(selection.validate(true).is_ok());
+			selection.exclude_self = true;
+			assert!(matches!(selection.validate(false), Err(Error::Unsupported(_))));
+			assert!(selection.validate(true).is_ok());
+		}
+	}
+
+	/// The display does not exist, so a backend that started would say so instead.
+	#[cfg(not(target_os = "macos"))]
+	#[tokio::test]
+	async fn excluding_this_process_is_refused_before_a_backend_starts() {
+		let mut selection = DisplaySelection::new("no such display");
+		selection.exclude_self = true;
+		let config = Config {
+			source: Source::Display(selection),
+			..Default::default()
+		};
+		assert!(matches!(open(&config).await, Err(Error::Unsupported(_))));
 	}
 
 	#[test]

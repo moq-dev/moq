@@ -394,6 +394,7 @@ objc2-screen-capture-kit = { workspace = true, features = [
     "SCStream",
     "block2",
     "dispatch2",
+    "libc",
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-core-media",
@@ -474,6 +475,18 @@ workspace-hack = { path = "../workspace-hack" }
 # Decode published JPEG thumbnails independently of the encoder.
 zune-jpeg = "0.5"
 
+# This process's own windows for the `exclude_self` test.
+[target.'cfg(target_os="macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSApplication",
+    "NSColor",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+
 # Mouse motion and presence for the WGC cursor test.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse"] }
@@ -484,6 +497,12 @@ windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_UI_In
 name = "ios-capture"
 path = "examples/ios-capture/main.rs"
 crate-type = ["staticlib"]
+required-features = ["capture"]
+
+# Opens AppKit windows, which only the main thread may do.
+[[test]]
+name = "exclude_self"
+harness = false
 required-features = ["capture"]
 
 [[bench]]

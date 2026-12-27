@@ -176,6 +176,9 @@ jobs:
       - name: Screen cursor
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just rs macos-cursor
+      - name: Screen self-exclusion
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: just rs macos-exclude-self
       - name: Swift simulator check
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just swift simulator
