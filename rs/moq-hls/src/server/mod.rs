@@ -118,7 +118,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long past the playlist window a broadcast with no request stays followed. Every player
 /// polls well inside the window, so one idle past this has no player left to serve: a live
 /// broadcast stops costing its subscriptions, and an ended one's tail goes.
-const IDLE_GRACE: Duration = Duration::from_secs(30);
+pub const IDLE_GRACE: Duration = Duration::from_secs(30);
 
 /// How a [`Server`] serves.
 #[derive(Clone, Default)]

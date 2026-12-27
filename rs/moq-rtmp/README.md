@@ -37,15 +37,17 @@ loop {
         // Treat the stream key as a token (e.g. a moq-auth JWT) and the app as
         // the broadcast path. Verify however you like; the origin can be scoped
         // per token with `with_root` / `scope`.
+        let Ok(path) = authorize(request.app(), request.stream_key()).await else {
+            let _ = request.reject("access denied").await;
+            return;
+        };
         match request {
-            moq_rtmp::Request::Publish(publish) => match authorize(publish.app(), publish.stream_key()).await {
-                Ok(path) => { let _ = publish.accept(moq_rtmp::Import::new(&origin, path)).await; }
-                Err(err) => { let _ = publish.reject(&err.to_string()).await; }
-            },
-            moq_rtmp::Request::Play(play) => match authorize(play.app(), play.stream_key()).await {
-                Ok(path) => { let _ = play.accept(moq_rtmp::Export::new(&consumer, path)).await; }
-                Err(err) => { let _ = play.reject(&err.to_string()).await; }
-            },
+            moq_rtmp::Request::Publish(publish) => {
+                let _ = publish.accept(moq_rtmp::Import::new(&origin, path)).await;
+            }
+            moq_rtmp::Request::Play(play) => {
+                let _ = play.accept(moq_rtmp::Export::new(&consumer, path)).await;
+            }
             _ => {} // Drop unsupported request types.
         }
     });
@@ -88,8 +90,8 @@ Two ways to serve `rtmps://`:
   }
   ```
 
-  When the transport is a `TcpStream` you own, call `configure_socket` on it
-  first; `Server` does this for every socket it accepts. Its keepalive is the
+  For plain TCP, `Request::handshake_tcp(tcp, peer)` calls `configure_socket`
+  for you, just as `Server` does for each socket it accepts. Its keepalive is the
   only thing that reaps a **play** session whose viewer vanished without a FIN:
   a publisher that sends no media for 30 seconds is dropped, but a play session sitting on
   a quiet broadcast neither reads nor writes, so nothing else would notice.

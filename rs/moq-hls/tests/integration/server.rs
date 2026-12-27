@@ -44,7 +44,7 @@ async fn caller_drives_the_server() {
 	assert!(!demand.wanted_changed().await.unwrap());
 	assert_eq!(
 		used.elapsed(),
-		moq_hls::export::Config::default().window + Duration::from_secs(30)
+		moq_hls::export::Config::default().window + moq_hls::server::IDLE_GRACE
 	);
 	drop(app);
 
@@ -67,6 +67,93 @@ async fn caller_drives_the_server() {
 	assert!(!segment.media.expect("media, not a gap").is_empty());
 	drop(cursor);
 	driving.await.unwrap();
+}
+
+/// A fixed identity pins the URLs. Follow the master to each rendition and hash the actual
+/// HTTP bodies, including the init and media, so a muxer change also invalidates cache keys.
+#[kio::test]
+async fn packaging_version_tracks_served_bytes() {
+	use moq_mux::catalog::hang::Wire;
+	use moq_mux::container::{Frame, Kind};
+
+	async fn packaged(hash: &mut rind::digest::Context, app: &axum::Router, uri: &str) -> bytes::Bytes {
+		let response = get(app, uri).await;
+		assert_eq!(response.status(), StatusCode::OK, "{uri}");
+		let body = response.into_body();
+		hash.update(&(body.len() as u64).to_be_bytes());
+		hash.update(&body);
+		body
+	}
+
+	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+	kio::clock::sim::spawn(moq_net::clock::run(driver));
+	let identity = "01920000-0000-7000-8000-000000000000".parse().unwrap();
+	let options = moq_net::origin::RouteOptions::default().with_identity(identity, 0);
+	let mut publisher = Publisher::with_video(&origin, "live", options, avc::avc1());
+	let track = |name| publisher.route.broadcast().create_track(name, timed()).unwrap();
+	let mut vp8 = publisher
+		.catalog
+		.video(track("video1"), Wire::legacy(Kind::Video), video_config())
+		.unwrap();
+	let mut aac = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 32_000, 2);
+	aac.description = Some(bytes::Bytes::from_static(&[0x12, 0x90]));
+	let mut audio = publisher
+		.catalog
+		.audio(track("audio"), Wire::legacy(Kind::Audio), aac)
+		.unwrap();
+
+	// Sixteen complete four-second segments, enough for a delta playlist to skip some.
+	for second in 0..=64 {
+		publisher.media.as_mut().unwrap().write(avc_frame(second)).unwrap();
+		vp8.write(frame(second, 1)).unwrap();
+	}
+	// AAC-LC frames of 1024 samples at 32 kHz span 32 ms.
+	for ms in (0..=64_000).step_by(32) {
+		let sample = Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			vec![0x21, 0x10, 0x04, 0x60],
+		);
+		audio.write(sample.with_keyframe(ms % 4000 == 0)).unwrap();
+	}
+
+	let serve = |config| {
+		let server = moq_hls::Server::new(origin.consume(), config);
+		kio::clock::sim::spawn(server.take_driver().unwrap().run());
+		server.router()
+	};
+	let app = serve(Default::default());
+	let mut hash = rind::digest::Context::new(&rind::digest::SHA256);
+	let master = packaged(&mut hash, &app, "/live/master.m3u8").await;
+	let master = m3u8_rs::parse_master_playlist_res(&master).unwrap();
+	assert_eq!((master.variants.len(), master.alternatives.len()), (2, 1));
+	let video = master.variants.iter().map(|v| &v.uri);
+	let audio = master.alternatives.iter().map(|a| a.uri.as_ref().unwrap());
+	for uri in video.chain(audio) {
+		let media = format!("/live/{uri}");
+		let playlist = packaged(&mut hash, &app, &media).await;
+		let parsed = m3u8_rs::parse_media_playlist_res(&playlist).unwrap();
+		let segment = &parsed.segments[0];
+		for child in [&segment.map.as_ref().unwrap().uri, &segment.uri] {
+			packaged(&mut hash, &app, &media.replace("media.m3u8", child)).await;
+		}
+	}
+
+	let mut export = moq_hls::export::Config::default();
+	export.window = Duration::from_secs(64);
+	let ll = serve(low_latency(export));
+	let media = media_uri(&ll, "live").await;
+	let delta = packaged(&mut hash, &ll, &format!("{media}?_HLS_skip=YES")).await;
+	let delta = std::str::from_utf8(&delta).unwrap();
+	assert!(
+		delta.contains("#EXT-X-SKIP:") && delta.contains("#EXT-X-PART:"),
+		"{delta}"
+	);
+	let digest: String = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+	assert_eq!(
+		(moq_hls::PACKAGING_VERSION, digest.as_str()),
+		("1", "dc8f29beaa286f8670a5e488149ab716757bea07c1367bca863822ddf06834a1"),
+		"if the packaging change is intentional, bump PACKAGING_VERSION and update this golden digest"
+	);
 }
 
 /// An embedder parses the path, rewrites the broadcast into its own scope, and answers through

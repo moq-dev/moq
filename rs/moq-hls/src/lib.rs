@@ -59,6 +59,13 @@ pub use error::*;
 #[cfg(feature = "server")]
 pub use server::Server;
 
+/// Version of the HLS playlists and CMAF bytes produced for a given input and configuration.
+///
+/// Embedders can include this ASCII string in a cache key, HTTP header, or query parameter
+/// to distinguish packagers during a rolling upgrade. Bump it whenever the same input can
+/// produce different playlist, init segment, or media segment bytes.
+pub const PACKAGING_VERSION: &str = "1";
+
 /// Test helper: a [`moq_mux::Source`] for the broadcast at `path`, resolved through `origin`.
 #[cfg(test)]
 pub(crate) async fn resolved(origin: &moq_net::origin::Producer, path: &str) -> moq_mux::Source {

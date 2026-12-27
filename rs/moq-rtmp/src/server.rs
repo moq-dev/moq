@@ -316,8 +316,9 @@ impl Server {
 	}
 
 	/// Serve RTMPS (`rtmps://`) on this port as `tls` says. The default, [`Tls::Off`],
-	/// serves plaintext only. The config usually comes from
-	/// `moq_tokio::tls::Listen::server_config` with an empty ALPN list.
+	/// serves plaintext only. Build the config with `moq_tokio::tls::Listen::server_config`
+	/// and an empty ALPN list (`vec![]`). Its resolver picks up reloaded certificate files
+	/// and renewals from a configured ACME resolver on new connections.
 	pub fn with_tls(mut self, tls: Tls) -> Self {
 		(self.tls, self.plaintext) = match tls {
 			Tls::Off => (None, true),
@@ -448,8 +449,8 @@ async fn sleep_until(at: Option<kio::clock::Instant>) {
 /// Nagle off for latency, keepalive on so a dead peer is reaped rather than
 /// pinning a broadcast forever.
 ///
-/// [`Server`] applies this to every socket it accepts. Call it yourself when you own
-/// the listener and hand the stream to [`Request::handshake`]: the keepalive is the ONLY
+/// [`Server`] and [`Request::handshake_tcp`] apply this automatically. Call it yourself
+/// before wrapping TCP for [`Request::handshake`]. The keepalive is the only
 /// thing bounding a play session whose viewer vanished without a FIN while its
 /// broadcast was quiet. A media timeout covers the publish direction, but
 /// nothing reads or writes on a silent play socket, so it would otherwise live until
@@ -473,10 +474,10 @@ pub fn configure_socket(stream: &TcpStream, peer: SocketAddr) {
 /// What an accepted RTMP connection wants: to contribute media ([`Publish`]) or
 /// to view it ([`Play`]).
 ///
-/// Yielded by [`Server::accept`] / [`Request::handshake`] once the client issues its
-/// `publish` or `play` command. Inspect [`app`](Self::app) /
-/// [`stream_key`](Self::stream_key), then match to authorize the right
-/// direction. Dropping it without accepting or rejecting closes the connection.
+/// Yielded by [`Server::accept`], [`Request::handshake_tcp`], or [`Request::handshake`]
+/// once the client issues its `publish` or `play` command. Inspect [`app`](Self::app) /
+/// [`stream_key`](Self::stream_key), then [`reject`](Self::reject) or match to authorize
+/// the right direction. Dropping it without accepting or rejecting closes the connection.
 ///
 /// `S` is the underlying stream: [`Conn`] for a [`Server`]-produced request, or
 /// your own transport when built via [`Request::handshake`].
@@ -489,14 +490,26 @@ pub enum Request<S = Conn> {
 	Play(Play<S>),
 }
 
+impl Request<TcpStream> {
+	/// Run [`Self::handshake`] on a plaintext TCP connection from your own listener.
+	///
+	/// Calls [`configure_socket`] first to enable keepalive and `TCP_NODELAY`, just as
+	/// [`Server`] does. As with [`Self::handshake`], the caller bounds the wait for a
+	/// publish or play command after the handshake.
+	pub async fn handshake_tcp(stream: TcpStream, peer: SocketAddr) -> Result<Option<Self>> {
+		configure_socket(&stream, peer);
+		Self::handshake(stream, peer).await
+	}
+}
+
 impl<S: Stream> Request<S> {
 	/// Run the RTMP handshake and connect exchange on an already-established byte
 	/// stream, yielding the pending publish or play.
 	///
 	/// The bring-your-own-transport entry point: accept the connection (and, for
 	/// `rtmps://`, complete the TLS handshake) yourself, then hand the stream here.
-	/// When it is a `TcpStream`, call [`configure_socket`] on it first, as [`Server`]
-	/// does. `peer` is the remote address, used for logging and [`Request::peer`].
+	/// For plain TCP use [`Request::handshake_tcp`]. For TLS over TCP call [`configure_socket`]
+	/// before the TLS handshake. `peer` is the remote address, used for logging and [`Request::peer`].
 	///
 	/// Returns `Ok(None)` if the client disconnects before issuing `publish` or
 	/// `play`, or withdraws it in the same read with no media or data in between. The handshake
@@ -535,6 +548,15 @@ impl<S: Stream> Request<S> {
 		match self {
 			Request::Publish(r) => r.peer(),
 			Request::Play(r) => r.peer(),
+		}
+	}
+
+	/// Send `reason` to the client as the description of `NetStream.Publish.Denied`
+	/// or `NetStream.Play.Failed`, then close the connection.
+	pub async fn reject(self, reason: &str) -> Result<()> {
+		match self {
+			Self::Publish(publish) => publish.reject(reason).await,
+			Self::Play(play) => play.reject(reason).await,
 		}
 	}
 }

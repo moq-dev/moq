@@ -42,6 +42,7 @@ let mut server = moq_srt::Server::bind("0.0.0.0:9000".parse()?, moq_srt::Config:
 while let Some(request) = server.accept().await {
     // Inspect `request.resource()` / `request.stream_id()` (treat the stream id
     // as a token if you like), verify it, and pick the broadcast path.
+    // Deny either direction with request.reject(moq_srt::Reject::Forbidden).await?
     match request {
         moq_srt::Request::Publish(publish) => {
             let origin = origin.clone();
@@ -57,8 +58,6 @@ while let Some(request) = server.accept().await {
         }
         _ => continue, // Drop unsupported request types.
     }
-    // ...or call `.reject(moq_srt::Reject::Forbidden)` on the `Publish` /
-    // `Play` instead of `.accept()` to deny it.
 }
 ```
 
@@ -111,16 +110,15 @@ instead take `?passphrase=…` in its SRT `--connect` URL. `--pbkeylen` or
 Prefer the environment variable to keep the passphrase out of command arguments.
 
 `accept` runs the handshake and the session in one future. To admit, meter, or
-log only sessions whose handshake succeeded, split it:
+log only sessions whose handshake succeeded, complete the handshake before
+choosing how to serve the connection.
 
 ```rust
 let encryption = passphrase.map(moq_srt::Encryption::new);
-match publish.handshake_encryption(encryption.as_ref()).await {
-    // Connected: no media has been read yet.
-    Ok(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
-    // Wrong or missing passphrase, or too short a key: no session started.
-    Err(moq_srt::Error::Refused(refused)) => tracing::info!(%refused, "SRT caller refused"),
-    Err(err) => return Err(err),
+match request.handshake_encryption(encryption.as_ref()).await? {
+    moq_srt::Connected::Publish(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
+    moq_srt::Connected::Play(played) => played.serve(moq_srt::Export::new(&consumer, path)).await?,
+    _ => {} // Drop unsupported directions.
 }
 ```
 

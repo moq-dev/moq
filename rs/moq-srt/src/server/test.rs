@@ -1155,10 +1155,12 @@ async fn handshake_with(
 	let handshakes = async {
 		tokio::join!(
 			async {
-				match server.accept().await {
-					Some(Request::Publish(publish)) => publish.handshake_encryption(encryption).await.map(|p| p.socket),
-					Some(Request::Play(play)) => play.handshake_encryption(encryption).await.map(|p| p.socket),
-					None => panic!("the listener stopped"),
+				let request = server.accept().await.expect("the listener stopped");
+				let connected = request.handshake_encryption(encryption).await?;
+				match (mode, connected) {
+					("publish", Connected::Publish(published)) => Ok(published.socket),
+					("request", Connected::Play(played)) => Ok(played.socket),
+					_ => panic!("wrong handshake direction for m={mode}"),
 				}
 			},
 			try_call(network, dial(addr, Some(&stream_id), caller), LATENCY),
@@ -1167,6 +1169,23 @@ async fn handshake_with(
 	kio::clock::timeout(Duration::from_secs(10), handshakes)
 		.await
 		.expect("the SRT handshake hung")
+}
+
+#[kio::test]
+async fn request_reject_reports_the_verdict_in_both_directions() {
+	let (mut server, network) = loopback().await;
+	for mode in MODES {
+		let stream_id = format!("#!::r=live,m={mode}");
+		let caller = dial(server.local_addr(), Some(&stream_id), None);
+		let ((), refused) = tokio::join!(
+			async {
+				let request = server.accept().await.unwrap();
+				request.reject(Reject::Unauthorized).await.unwrap();
+			},
+			try_call(&network, caller, LATENCY),
+		);
+		assert_eq!(refusal(refused), RejectReason::Server(ServerRejectReason::Unauthorized));
+	}
 }
 
 /// The reason a refused caller saw.

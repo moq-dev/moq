@@ -167,6 +167,37 @@ async fn dual_stack_listener_accepts_an_ipv4_publisher() {
 	accept_one(&mut server, None, true).await;
 }
 
+/// A custom listener gets the same TCP settings and direction-specific rejection as Server.
+#[tokio::test]
+async fn handshake_tcp_configures_and_rejects_both_directions() {
+	kio::clock::host_time();
+
+	async fn refused<R: client::Role>(ask: kodecs_rtmp::Client<R>) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+		let (stream, addr) = listener.accept().await.unwrap();
+		let mut wire = Wire::new(client);
+		let (reply, ()) = tokio::join!(peer::dial(&mut wire, ask), async {
+			let request = Request::handshake_tcp(stream, addr).await.unwrap().unwrap();
+			assert_eq!(request.peer(), addr);
+			assert_eq!((request.app(), request.stream_key()), ("live", "cam0"));
+			let socket = match &request {
+				Request::Publish(publish) => &publish.wire.stream,
+				Request::Play(play) => &play.wire.stream,
+			};
+			assert!(socket.nodelay().unwrap());
+			assert!(SockRef::from(socket).keepalive().unwrap());
+			request.reject("access denied").await.unwrap();
+		});
+		reply.expect("server hung up").err().expect("request was accepted")
+	}
+
+	let publish = kodecs_rtmp::Client::publish(client::Config::default(), APP, "cam0", SEED);
+	let play = kodecs_rtmp::Client::play(client::Config::default(), APP, "cam0", SEED);
+	assert_eq!(refused(publish).await, "NetStream.Publish.Denied");
+	assert_eq!(refused(play).await, "NetStream.Play.Failed");
+}
+
 /// Dial `server` over IPv4 loopback, and TLS when given a connector, and check the request it yields.
 async fn accept_one(server: &mut Server, tls: Option<&tokio_rustls::TlsConnector>, publish: bool) {
 	async fn client<S: Stream>(stream: S, publish: bool) {
