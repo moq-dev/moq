@@ -27,7 +27,7 @@
 //! and a skip of the last group or of one some route landed.
 
 use super::*;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use rand::{SeedableRng, seq::IndexedRandom};
 use std::{
 	num::NonZeroUsize,
@@ -750,26 +750,33 @@ impl Model {
 			broken,
 		}
 	}
+
+	/// The model once `event` happens too.
+	fn after(&self, event: Op) -> Result<Self, Disabled> {
+		let mut events = self.events.clone();
+		events.push(event);
+		let (seen, broken) = World::new(self.scope).run(&events)?;
+		Ok(Self {
+			scope: self.scope,
+			events,
+			seen,
+			broken,
+		})
+	}
 }
 
 impl Machine for Model {
 	type Event = Op;
-	type Output = ();
 
-	fn step(&mut self, event: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
-		let mut events = self.events.clone();
-		events.push(event);
-		(self.seen, self.broken) = World::new(self.scope).run(&events)?;
-		self.events = events;
+	fn step(&self, event: Op, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.replace(self.after(event)?);
 		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		self.broken.map_or(Ok(()), Err)
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<Op>) {
 		let seen = &self.seen;
 		// Bounded here rather than by the checker, which would step past its bound to report it.
@@ -971,13 +978,17 @@ impl Met {
 fn search(scope: Scope, threads: NonZeroUsize) {
 	let met = Met::new(scope);
 	let stats = klaw::checker(Model::new(scope))
+		// The sweeps visit millions of states: keeping each to match it exactly takes twice the
+		// memory.
+		.fingerprint()
 		.canonical(|model: &Model| {
 			met.tick(model);
 			(model.seen.clone(), model.broken)
 		})
 		.threads(threads)
 		.check()
-		.unwrap_or_else(|err| panic!("{err}"));
+		.unwrap_or_else(|err| panic!("{err}"))
+		.stats;
 	println!("{scope:?}: {stats:?}");
 	met.assert_all();
 }
@@ -1010,7 +1021,7 @@ fn walk(scope: Scope, walks: u64, threads: NonZeroUsize) {
 							break;
 						};
 						events.retain(|event| std::mem::discriminant(event) == *kind);
-						model.step(*events.choose(&mut rng).unwrap(), &mut Vec::new()).unwrap();
+						model = model.after(*events.choose(&mut rng).unwrap()).unwrap();
 						met.tick(&model);
 						assert_eq!(model.broken, None, "after {:?}", model.events);
 					}

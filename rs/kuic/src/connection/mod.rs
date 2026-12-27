@@ -641,6 +641,7 @@ impl<R: Route> Conn<R> {
 			streams: &mut self.streams,
 			incoming: &mut self.datagrams,
 			path: &self.paths[path].data,
+			send_rate: self.send_rate.as_ref(),
 			rem_cids: self.cids[path].remote.as_ref(),
 			data: &self.spaces.data,
 			peer_params: &self.peer_params,

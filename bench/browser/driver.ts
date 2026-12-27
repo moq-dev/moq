@@ -20,6 +20,7 @@ import type { Dial, Mode, Racing } from "./page/racing.ts";
 import type { Counts, Sampling } from "./page/stats.ts";
 import type { Delivery, Transport } from "./page/transport.ts";
 import { resumeFailure, type SamplingShape, samplingFailure, total } from "./sampling.ts";
+import { SCENARIOS, selection } from "./selection.ts";
 import { compare, type Row, summarize } from "./summary.ts";
 import { collections, GC_CATEGORIES, rendererPid, type TraceEvent, traceEvents } from "./trace.ts";
 
@@ -31,7 +32,9 @@ const { values } = parseArgs({
 		variants: { type: "string" },
 		rounds: { type: "string", default: "5" },
 		warmup: { type: "string", default: "1" },
-		scenarios: { type: "string", default: "transport,cmaf,media,racing,stats" },
+		scenarios: { type: "string", default: SCENARIOS.join(",") },
+		// The microbenchmarks run.sh already passed, for the report.
+		micro: { type: "string", default: "" },
 		smoke: { type: "boolean", default: false },
 		timeout: { type: "string", default: "60" },
 	},
@@ -57,10 +60,8 @@ const smoke = values.smoke;
 const rounds = smoke ? 1 : integer("rounds", values.rounds, 1);
 const warmup = smoke ? 0 : integer("warmup", values.warmup, 0);
 const timeout = integer("timeout", values.timeout, 1) * 1000;
-const scenarios = new Set(values.scenarios.split(","));
-for (const scenario of scenarios)
-	if (!["transport", "cmaf", "media", "racing", "stats"].includes(scenario))
-		throw new Error(`unknown scenario: ${scenario}`);
+const selected = selection(values.scenarios, values.micro);
+const scenarios = new Set(selected.scenarios);
 
 // Fixed so a run on another host or day compares like with like. Software rendering and decode:
 // a hardware path appearing or disappearing would change what is measured.
@@ -210,6 +211,7 @@ const origin = `http://127.0.0.1:${server.port}`;
 const report = {
 	version: 1,
 	smoke,
+	...selected,
 	relay,
 	pairs,
 	variants,

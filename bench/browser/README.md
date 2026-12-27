@@ -7,7 +7,17 @@ real WebTransport, against a temporary relay:
 nix develop --command just bench-browser
 nix develop --command just bench-browser origin/main
 nix develop --command just bench-browser --smoke
+nix develop --command just bench-browser --scenarios media
 ```
+
+With no `--scenarios`, a run covers the in-memory microbenchmarks (`micro`), this
+harness's own tests, and every relay scenario below. `--scenarios` takes a
+comma-separated list of `micro`, `transport`, `cmaf`, `media`, `racing` and `stats`
+and runs only those: a focused run skips the harness's tests, only `micro` runs
+the microbenchmarks, and `micro` alone builds no relay and writes each
+benchmark's JSON without a `report.json`. An unknown or empty name fails before
+anything is built, as does a base revision, `--rounds`, `--warmup` or `--timeout`
+beside `micro` alone, since only relay scenarios read them.
 
 `bench/browser/run.sh` bundles one set of pages per variant: `current`, `aa` (an
 identical second bundle, so the A/A spread shows the noise floor), `copy` (one
@@ -15,7 +25,7 @@ extra copy of every received stream chunk injected into `@moq/net`, the control
 that shows the suite can see a copy-heavy change), and `base` when a revision is
 given. Each variant resolves `@moq/*` from its own checkout. Variants alternate
 within each round, with the starting variant rotated, after one warmup round
-(`--rounds`, `--warmup`, `--scenarios transport,cmaf,media,racing,stats`).
+(`--rounds`, `--warmup`).
 
 - `transport`: a publisher page writes 160 B through 1 MiB frames, a consumer page
   subscribes and reads them all. Connection setup and fixture generation stay
@@ -79,7 +89,9 @@ WebTransport and WebCodecs are unavailable, and the report says so.
 
 Chromium runs headless with `--disable-gpu`, so decode and rendering are
 software on every host, and with background throttling disabled. A page that is
-not visible fails the run. `report.json` keeps every raw sample with host load,
+not visible fails the run. `report.json` names the relay `scenarios` that ran and,
+under `micro`, whether the microbenchmarks ran before them and which, so a focused
+report never reads as a full one. It keeps every raw sample with host load,
 the browser version, flags and per-page environment, source revisions, a
 per-variant summary, and paired per-round deltas against `current` with their
 range and whether the sign held. The pairs are `current` against `base`, and each
@@ -191,7 +203,7 @@ route hold, from Chromium's precise memory info; `serve_us` and
 `read_us` include no setup. Bun's collector scans its
 stack conservatively, so the fixture refuses to run there.
 
-The browser smoke lane runs all seven fixtures once with `--smoke`: one build, no
+The browser smoke lane (`--smoke`, or `--smoke --scenarios micro` alone) runs all seven fixtures once: one build, no
 warmup and no traced pass, with every correctness check still on. Drift,
 ledger, bandwidth, replay and buffered also run in the weekly JS benchmark leg. Timing is
 observational, with the A/A spread showing the host's noise floor.

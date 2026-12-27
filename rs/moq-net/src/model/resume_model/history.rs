@@ -128,7 +128,7 @@ impl History for Edits {
 		out.retain(|op| self.whole(history).last() != Some(op));
 	}
 
-	fn replay(&self, history: &[Op]) -> Result<Seen, Disabled> {
+	fn replay(&self, history: &[Op], _: &mut klaw::ReplayCx) -> Result<Seen, Disabled> {
 		let (on, over) = (self.play(history, false), self.play(history, true));
 		Ok(Seen {
 			broken: on.broken || over.broken,
@@ -165,7 +165,8 @@ fn edits(ordered: bool, first: Option<Op>) -> Edits {
 
 /// Search every history of up to `depth` events, which must meet each case the model leaves out.
 fn search(ordered: bool, depth: usize) {
-	klaw::history(edits(ordered, None), depth)
+	klaw::history(edits(ordered, None))
+		.up_to(depth)
 		.cover("told of a loss", |_, seen| seen.dropped)
 		.cover("left a read group out", |_, seen| seen.left)
 		.cover("ended with its range", |_, seen| seen.ended)
@@ -205,9 +206,11 @@ mod sweep {
 						let Some(first) = next.lock().unwrap().next() else {
 							break;
 						};
-						let checked = klaw::history(edits(ordered, Some(first.clone())), depth - 1).check();
+						let checked = klaw::history(edits(ordered, Some(first.clone())))
+							.up_to(depth - 1)
+							.check();
 						match checked {
-							Ok(stats) => println!("ordered {ordered}, {first:?}: {stats:?}"),
+							Ok(report) => println!("ordered {ordered}, {first:?}: {:?}", report.stats),
 							Err(err) => panic!("after {first:?}: {err}"),
 						}
 					}

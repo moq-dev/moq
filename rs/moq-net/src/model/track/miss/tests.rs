@@ -1820,6 +1820,8 @@ enum Awaits {
 	Supersede,
 	/// Every grace passes.
 	Pass,
+	/// A debt forgets what the feed dropped for itself.
+	Forget,
 }
 
 /// A fetch parked on what the feed still owes is woken by whatever settles a group, or leaves
@@ -1848,6 +1850,7 @@ async fn a_parked_fetch_keeps_up_with_what_it_awaits() {
 		Land(2),
 		Supersede,
 		Pass,
+		Forget,
 	];
 	let depth = if cfg!(miri) { 1 } else { 3 };
 
@@ -1919,6 +1922,7 @@ async fn a_parked_fetch_keeps_up_with_what_it_awaits() {
 				Land(key) => land(&mut track, key),
 				Supersede => drop(track.supersede_stale()),
 				Pass => info.pool.step(crate::ledger::GRACE * 2),
+				Forget => track.forget_lost(),
 			}
 			if flag.0.load(Ordering::Relaxed) {
 				flag = park(&mut fetch);

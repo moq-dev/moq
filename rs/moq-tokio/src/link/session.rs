@@ -199,6 +199,19 @@ impl poll::Session for Session {
 		Ok(())
 	}
 
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		send: poll::SendOptions<'_, SendGroup>,
+	) -> Poll<Result<(), SessionError>> {
+		match &self.0 {
+			Kind::Quic(session) => poll::Session::poll_datagram_ready(session, waiter, options(send, SendGroup::quic))
+				.map_err(SessionError::from),
+			Kind::Qmux(session) => poll::Session::poll_datagram_ready(session, waiter, options(send, SendGroup::qmux))
+				.map_err(SessionError::from),
+		}
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, SessionError>> {
 		each!(Kind, &self.0, session => poll::Session::poll_recv_datagram(session, waiter).map_err(SessionError::from))
 	}

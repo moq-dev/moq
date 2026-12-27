@@ -1257,8 +1257,9 @@ fn expiring() -> cache::Pool {
 /// A history is publisher steps with the readers subscribing somewhere among them. Each is
 /// read from the publisher's own track, then through one hop with an unbounded pool and two
 /// hops whose pools hold two groups, so a copy evicts what its readers have yet to take. A
-/// relay pool with no room for one held group beside the live edges is left out: it gives up
-/// what it cannot hold for a reader rather than fetch it forever (`held.rs`).
+/// relay pool with no room for one held group beside the live edges is left out: these relays
+/// serve no flights, so it gives up what it cannot hold for a reader rather than fetch it
+/// forever (`miss.rs`).
 mod parity {
 	use klaw::{Disabled, History};
 
@@ -1483,7 +1484,7 @@ mod parity {
 			out.extend(self.alphabet.iter().map(|step| Event::Step(*step)));
 		}
 
-		fn replay(&self, events: &[Event]) -> Result<Self::Observation, Disabled> {
+		fn replay(&self, events: &[Event], _: &mut klaw::ReplayCx) -> Result<Self::Observation, Disabled> {
 			if let Some((&event, prior)) = events.split_last() {
 				match event {
 					Event::Read if prior.contains(&Event::Read) => return Err(Disabled),
@@ -1510,10 +1511,10 @@ mod parity {
 	/// Check every history, printing the shortest one any copy reads differently.
 	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> klaw::Stats {
 		let model = Copies { source, alphabet, warm };
-		match klaw::history(model, depth).check() {
-			Ok(stats) => stats,
-			Err(klaw::history::Error::Broken(violation)) => {
-				panic!("{violation}: {:#?}", model.differing(&violation.events));
+		match klaw::history(model).up_to(depth).check() {
+			Ok(report) => report.stats,
+			Err(klaw::Error::Violation(violation)) => {
+				panic!("{violation}: {:#?}", model.differing(violation.trace()));
 			}
 			Err(err) => panic!("{err:?}"),
 		}

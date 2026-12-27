@@ -62,22 +62,12 @@ pub enum Source {
 	/// system default input.
 	Microphone(Option<String>),
 
-	/// System (desktop) audio, excluding this process. Requires Screen
-	/// Recording permission on macOS. Windows excludes the whole process tree.
-	///
-	/// On Linux (`pipewire`), this mixes application playback across all
-	/// outputs before device effects, volume and mute, including streams with
-	/// no sink. It excludes visible descendants and, inside Flatpak, this
-	/// whole app. Virtual relays, JACK duplex nodes and unknown owners are
-	/// skipped. Local PulseAudio clients must report their identity correctly.
-	/// Sandboxed Pulse players are identified by Flatpak app or Snap instance.
-	/// A host recorder hears a Snap player it launches over Pulse. It can
-	/// also hear a Flatpak it launches if the instance's host ancestry is
-	/// unavailable. Remote Pulse clients and, inside Flatpak, unsandboxed
-	/// Pulse clients are omitted. Outside Flatpak, a different PID namespace
-	/// from the daemon prevents identifying players by PID.
-	/// A graph driver suffices for silence. Players need positioned output
-	/// ports, normally configured by a session manager.
+	/// System (desktop) audio: everything the machine is playing. Supported on
+	/// macOS, where it needs the Screen Recording permission since that's the API
+	/// Apple exposes it through, and on Windows, both leaving out what this
+	/// process plays. On Linux, with the `pipewire` feature, it is the default
+	/// output's monitor, following the user to another output, and includes this
+	/// process: PipeWire mixes a sink before anyone can leave a stream out.
 	System,
 
 	/// One application's audio, by the id [`apps`] reports, including the

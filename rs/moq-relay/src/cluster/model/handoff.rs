@@ -7,7 +7,7 @@ use crate::{
 };
 use futures_util::{FutureExt, StreamExt};
 use kio::clock::sim::{idle, run_seeded, spawn};
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -124,9 +124,8 @@ impl Handoff {
 
 impl Machine for Handoff {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.drained
 			|| match event {
 				Accept => self.history.as_slice() != [Rotate],
@@ -136,13 +135,12 @@ impl Machine for Handoff {
 			} {
 			return Err(Disabled);
 		}
-		self.history.push(event);
-		(self.retired, self.drained) = run_seeded(0, self.replay());
+		let next = cx.mutate();
+		next.history.push(event);
+		(next.retired, next.drained) = run_seeded(0, next.replay());
 		Ok(())
 	}
-}
 
-impl Explore for Handoff {
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend([Rotate, Accept, Start, Settle]);
 	}
@@ -155,12 +153,11 @@ impl Explore for Handoff {
 impl Fair for Handoff {
 	type Class = Event;
 
-	fn fairness(&self, event: &Event) -> Option<Event> {
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<Event>>) {
 		// The peer eventually answers unless shutdown interrupts SETUP.
-		matches!(event, Accept | Settle).then_some(*event)
-	}
-	fn strong(_: &Event) -> bool {
-		false
+		if matches!(event, Accept | Settle) {
+			out.push(Fairness::Weak(*event));
+		}
 	}
 }
 
@@ -171,7 +168,6 @@ fn dial_replacement_and_shutdown() {
 		.stack_size(32 * 1024 * 1024)
 		.spawn(|| {
 			klaw::checker(Handoff::default())
-				.exact()
 				.live(&[
 					Property::<Handoff>::leads_to("old session leaves", |s| s.history.contains(&Rotate), |s| s.retired),
 					Property::<Handoff>::leads_to(
@@ -188,10 +184,11 @@ fn dial_replacement_and_shutdown() {
 				&[Rotate, Accept, Start, Settle],
 				&[Rotate, Accept, Settle, Start, Settle],
 			] {
-				let mut handoff = Handoff::default();
-				for &event in events {
-					handoff.step(event, &mut Vec::new()).unwrap();
-				}
+				let mut walk = klaw::walk(Handoff::default());
+				let handoff = walk
+					.run(events.iter().copied())
+					.map_err(|err| format!("{err:?}"))
+					.unwrap();
 				assert!(handoff.retired && handoff.drained, "{events:?}");
 			}
 		})

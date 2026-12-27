@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 use super::{Anchor, Applied, LiveRanges, Range, RangeEdit, Retune, Version, range_size};
 use crate::track::{Order, Policy};
@@ -123,9 +123,8 @@ impl Hash for Ranges {
 
 impl Machine for Ranges {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.failed {
 			return Err(Disabled);
 		}
@@ -134,21 +133,24 @@ impl Machine for Ranges {
 				if self.pending.is_none() {
 					return Err(Disabled);
 				}
-				self.served = self.delivered();
-				self.pending = None;
+				let next = cx.mutate();
+				next.served = self.delivered();
+				next.pending = None;
 			}
 			Event::Edit(edit) => {
-				self.edits = self.edits.checked_sub(1).ok_or(Disabled)?;
-				match self.live.apply(edit) {
+				let edits = self.edits.checked_sub(1).ok_or(Disabled)?;
+				let next = cx.mutate();
+				next.edits = edits;
+				match next.live.apply(edit) {
 					Ok(applied) => {
-						self.pending = Some(match self.pending.take() {
+						next.pending = Some(match next.pending.take() {
 							Some(earlier) => earlier.then(applied),
 							None => applied,
 						})
 					}
 					// The stream fails, so nothing about the ranges matters any more.
 					Err(_) => {
-						*self = Self {
+						*next = Self {
 							failed: true,
 							..Self::new(0)
 						}
@@ -205,9 +207,7 @@ impl Machine for Ranges {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Ranges {
 	/// The model ends only once the stream fails or the subscriber has sent every edit and the
 	/// reply has taken them.
 	fn quiet(&self) -> Result<(), &'static str> {

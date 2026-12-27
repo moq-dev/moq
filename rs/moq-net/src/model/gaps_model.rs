@@ -225,7 +225,7 @@ impl History for Gaps {
 	type Event = Op;
 	type Observation = (Proofs, Read, Read);
 
-	fn replay(&self, ops: &[Op]) -> Result<Self::Observation, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Self::Observation, Disabled> {
 		// A publisher names each start once: never one it delivered a group stream for.
 		if let Some((Op::Skip(start, end) | Op::Drop(start, end) | Op::Old(start, end), prior)) = ops.split_last()
 			&& prior
@@ -288,10 +288,10 @@ impl History for Gaps {
 
 /// Check every history of up to `depth` deliveries naming `keys` keys.
 fn explore(keys: u64, depth: usize) -> klaw::Stats {
-	match klaw::history(Gaps { keys }, depth).check() {
-		Ok(stats) => stats,
-		Err(klaw::history::Error::Broken(violation)) => {
-			let ops = &violation.events;
+	match klaw::history(Gaps { keys }).up_to(depth).check() {
+		Ok(report) => report.stats,
+		Err(klaw::Error::Violation(violation)) => {
+			let ops = violation.trace();
 			let (_, early, late) = replay(ops).unwrap();
 			panic!("{}: {ops:?}\nearly {early:?}\nlate {late:?}", violation.rule);
 		}

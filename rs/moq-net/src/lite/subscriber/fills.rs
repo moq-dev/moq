@@ -384,9 +384,17 @@ impl RangeFills {
 		Some((groups.clone(), Refusal::Passing(StreamError::NotFound)))
 	}
 
-	/// Refuse only this demand. The track may forget a debt eviction before the
-	/// fill answers it, so also use the evidence kept by the fill itself.
-	fn refuse_unholdable(&mut self, serving: &track::Producer, groups: Range<u64>, unfit: &RangeSet<u64>) {
+	/// Recover `groups` no more. The track may forget a debt eviction before the
+	/// fill answers it, so also use the evidence kept by the fill itself. What a debt `evicted`
+	/// goes back to its readers, each to board a flight of its own, if the track serves one: the
+	/// source still has it. The rest is refused, for this demand only.
+	fn refuse_unholdable(
+		&mut self,
+		serving: &track::Producer,
+		groups: Range<u64>,
+		unfit: &RangeSet<u64>,
+		evicted: &RangeSet<u64>,
+	) {
 		let mut unholdable = serving.unholdable(groups.clone());
 		unholdable.extend(
 			unfit
@@ -394,7 +402,15 @@ impl RangeFills {
 				.map(|run| run.start.max(groups.start)..run.end.min(groups.end)),
 		);
 		for run in unholdable {
-			self.refused.insert(run, Refusal::Passing(StreamError::Evicted));
+			if serving.flies_lost() {
+				for landed in evicted.overlapping(&run) {
+					let landed = landed.start.max(run.start)..landed.end.min(run.end);
+					self.refused.insert(landed, Refusal::Evicted);
+				}
+			}
+			for left in self.refused.gaps(&run).collect::<Vec<_>>() {
+				self.refused.insert(left, Refusal::Passing(StreamError::Evicted));
+			}
 		}
 	}
 
@@ -463,6 +479,7 @@ impl RangeFills {
 		}
 		let mut asked = RangeSet::new();
 		let mut unfit = RangeSet::new();
+		let mut evicted = RangeSet::new();
 		for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
 			while let Some(run) = fill.next_run() {
 				if !self.lapse(fill, &run) {
@@ -471,13 +488,15 @@ impl RangeFills {
 				}
 			}
 			unfit.extend(fill.unfit());
+			evicted.extend(fill.evicted());
 		}
 		// The groups the subscription already spent (accounted for, or forgot whether it did),
 		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
 		// while a fill could hold them: a fill holds the first to land until its reader takes
 		// it, so each recovery serves at least that one. Past that, the pool would evict a
-		// recovered group again as it lands, so one recovered already is refused rather than
+		// recovered group again as it lands, so one recovered already goes back to its readers to
+		// board flights, or is refused where the track serves none, rather than
 		// recovered again without end. A fill whose answer no reader picked up yet asks for
 		// nothing more.
 		if let Some(accounted) = accounted
@@ -504,7 +523,7 @@ impl RangeFills {
 							for owed in self.unrefused(gap) {
 								for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
 									let once = once.start.max(owed.start)..once.end.min(owed.end);
-									self.refuse_unholdable(serving, once, &unfit);
+									self.refuse_unholdable(serving, once, &unfit, &evicted);
 								}
 								for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
 									self.recover.insert(fresh);
@@ -587,7 +606,7 @@ impl RangeFills {
 					for owed in self.unrefused(gap) {
 						for run in asked.overlapping(&owed) {
 							let still = run.start.max(owed.start)..run.end.min(owed.end);
-							self.refuse_unholdable(serving, still, &unfit);
+							self.refuse_unholdable(serving, still, &unfit, &evicted);
 						}
 					}
 				}
@@ -789,6 +808,9 @@ pub(super) enum Refusal {
 	Stale,
 	/// A lite-07 SUBSCRIBE_DROP, this subscription's alone: recovered once, as a stale drop is.
 	Scoped,
+	/// Delivered, and evicted with no room to hold it for a reader if it were again: each reader
+	/// that asked for it boards a flight instead.
+	Evicted,
 	/// Not delivered on this subscription, which says nothing of the source.
 	Passing(StreamError),
 }
@@ -805,6 +827,9 @@ impl Refusal {
 		match self {
 			Self::Lost => fill.drop_groups(groups),
 			Self::Skipped => fill.skip_groups(groups),
+			Self::Evicted => {
+				fill.evict_groups(groups);
+			}
 			_ => fill.refuse_groups(groups, self.error()),
 		}
 	}
@@ -814,6 +839,7 @@ impl Refusal {
 		Error::Stream(match self {
 			Self::Stale => StreamError::Old,
 			Self::Lost | Self::Skipped | Self::Scoped => StreamError::NotFound,
+			Self::Evicted => StreamError::Evicted,
 			Self::Passing(err) => err.clone(),
 		})
 	}

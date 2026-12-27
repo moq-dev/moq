@@ -263,13 +263,23 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 		Err(response) => return response,
 	};
 	let mut child = child_query(query);
-	if let Some(recorded) = &recorded {
+	let start_info = if let Some(recorded) = &recorded {
 		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.recorded()).await;
+		kio::clock::timeout(READY_TIMEOUT, broadcaster.vod_start_info(recorded.range))
+			.await
+			.ok()
+			.flatten()
+	} else {
+		None
+	};
+	if recorded.is_some() {
 		// Players line variants up by where their playlists start, so each has to know where the
 		// others do. Those of a recording that still grows are reloaded, so their numbers do.
-		let start = kio::clock::timeout(READY_TIMEOUT, broadcaster.vod_start(recorded.range)).await;
 		child = child.and_then(|query| without(&query, &["align"]));
-		if let (Ok(Some(start)), Some(query)) = (start, &mut child) {
+		if let (Some(start), Some(query)) = (
+			start_info.as_ref().filter(|info| info.complete).map(|info| info.start),
+			&mut child,
+		) {
 			query.push_str(&format!("&align={}", decimal(start)));
 		}
 	} else {
@@ -282,7 +292,16 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	m3u8((crate::export::master::render_live(&video, &audio), sources))
+	let mut playlist = crate::export::master::render_live(&video, &audio);
+	if let Some(offset) = start_info.and_then(|info| info.offset) {
+		const INDEPENDENT: &str = "#EXT-X-INDEPENDENT-SEGMENTS\n";
+		let at = playlist.find(INDEPENDENT).expect("master independence tag") + INDEPENDENT.len();
+		playlist.insert_str(
+			at,
+			&format!("#EXT-X-START:TIME-OFFSET={:.5},PRECISE=YES\n", offset.as_secs_f64()),
+		);
+	}
+	m3u8((playlist, sources))
 }
 
 async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {

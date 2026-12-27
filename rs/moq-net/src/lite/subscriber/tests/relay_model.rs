@@ -5,12 +5,7 @@
 
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
-use klaw::{Disabled, Explore, Fair, Machine, Property};
-use std::cell::Cell;
-
-thread_local! {
-	static WITNESSES: Cell<u8> = const { Cell::new(0) };
-}
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -237,25 +232,14 @@ impl Relay {
 
 impl Machine for Relay {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.events.push(event);
-		kio::clock::sim::run_seeded(0, self.replay());
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.events.push(event);
+		kio::clock::sim::run_seeded(0, next.replay());
 		Ok(())
 	}
 
-	fn invariant(&self) -> Result<(), &'static str> {
-		let mut witnesses = 0;
-		witnesses |= u8::from(self.stale == 1 && self.owed == 2 && self.asked);
-		witnesses |= u8::from(self.opened == 2) << 1;
-		witnesses |= u8::from(self.reused) << 2;
-		WITNESSES.with(|seen| seen.set(seen.get() | witnesses));
-		Ok(())
-	}
-}
-
-impl Explore for Relay {
 	fn events(&self, out: &mut Vec<Event>) {
 		use Event::*;
 		if self.asked {
@@ -302,27 +286,21 @@ impl Explore for Relay {
 
 impl Fair for Relay {
 	type Class = ();
-	fn fairness(&self, event: &Event) -> Option<()> {
-		matches!(event, Event::Answer(_)).then_some(())
-	}
-	fn strong(_: &()) -> bool {
-		false
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<()>>) {
+		if matches!(event, Event::Answer(_)) {
+			out.push(Fairness::Weak(()));
+		}
 	}
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "replays relay histories")]
 fn relay_settles_every_reader() {
-	WITNESSES.with(|seen| seen.set(0));
 	let report = klaw::checker(Relay::default())
+		.cover("shared", |m| m.stale == 1 && m.owed == 2 && m.asked)
+		.cover("asks again after a refusal", |m| m.opened == 2)
+		.cover("reuses a recovered group", |m| m.reused)
 		.live(&[Property::settles("Settled", |m: &Relay| m.owed == 0)])
 		.unwrap();
-	eprintln!("relay: {:?}", report);
-	for (name, bit) in [
-		("shared", 1),
-		("asks again after a refusal", 2),
-		("reuses a recovered group", 4),
-	] {
-		assert_ne!(WITNESSES.with(Cell::get) & bit, 0, "{name}");
-	}
+	eprintln!("relay: {:?}", report.stats);
 }

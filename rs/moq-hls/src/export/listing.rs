@@ -42,13 +42,21 @@ impl Broadcaster {
 
 	/// Where the media playlists of `range` of the recording start together, for
 	/// [`vod::Playlist::with_align`]: where the earliest segment of it any rendition recorded starts,
-	/// included ones too. `None` when none of them holds any of it, or one may still record more, so
-	/// players reload its playlist.
+	/// included ones too. `None` when none of them holds any of it or one may still record more. The
+	/// internal range info also carries the start offset for a growing master. That offset is the
+	/// latest first media sample relative to the shared start, so audio and video open together even
+	/// when their first samples have different timestamps.
 	///
 	/// It reads the frame headers of each rendition around the first segment and the last, and no
 	/// media unless the rendition recorded a single group that declares no end. Bounding the wait is
 	/// the caller's policy.
 	pub async fn vod_start(&self, range: impl std::ops::RangeBounds<Duration>) -> Option<Duration> {
+		self.vod_start_info(range)
+			.await
+			.and_then(|info| info.complete.then_some(info.start))
+	}
+
+	pub(crate) async fn vod_start_info(&self, range: impl std::ops::RangeBounds<Duration>) -> Option<vod::StartInfo> {
 		let listed: Vec<_> = self
 			.listed_with_includes(true)
 			.map(|(rendition, _)| rendition)

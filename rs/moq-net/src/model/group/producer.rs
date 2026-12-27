@@ -222,6 +222,20 @@ impl Producer {
 		}
 	}
 
+	/// A copy the pool evicted before it was handed out: it holds nothing, so a reader boards a
+	/// flight for the group from its first frame, as one whose copy was evicted under it does.
+	/// The track never caches it, so nothing is recorded changed.
+	pub(in crate::model) fn evicted(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Handle {
+		let group = Self::new(info, track, cache);
+		if let Ok(mut state) = group.handle.state.write() {
+			state.outcome = Outcome::Aborted(Abort::Evicted);
+			group.handle.alive.fall.store(Fall::Released as u8, Ordering::Release);
+			state.release(false);
+			state.close();
+		}
+		group.handle.clone()
+	}
+
 	/// Refuse a timed frame 0 that is not at the group's key, for a group handed out empty to a
 	/// writer that stamps frame 0 itself: every other path creates the group from frame 0.
 	pub(in crate::model) fn keyed(self) -> Self {
@@ -940,7 +954,8 @@ impl Producer {
 	/// any of its frames' timestamps, or past the start of a group above it on its track is
 	/// [`StreamError::TimestampMismatch`], which aborts the group; one equal to either of the
 	/// first two is a group that presents no further. Fails with the abort error if the group
-	/// was already aborted.
+	/// was already aborted, and with [`Error::InvalidRange`] on a copy bounded to the group's
+	/// first frames once it holds them all, since it can't say where the rest ends.
 	///
 	/// Pass the end as soon as it is known: `start + 1` on an untimed track, or the next group's start
 	/// when timestamps follow a fixed cadence. Otherwise hold the group until the next append and pass
@@ -959,6 +974,15 @@ impl Producer {
 	/// # Ok::<(), moq_net::Error>(())
 	/// ```
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
+		if self.handle.reached_bound() {
+			return Err(Error::InvalidRange);
+		}
+		self.finish_whole(end)
+	}
+
+	/// [`Self::finish_at`] for a copy that may be bounded, as its source said the group ends here:
+	/// it holds every frame after all, so it answers for the whole group.
+	pub(crate) fn finish_whole(self, end: u64) -> Result<Finished> {
 		// Held from the check through the end, so no group starts inside the span meanwhile.
 		let _hold = kio::hold();
 		let cache = self.handle.cache.clone();
@@ -1002,6 +1026,9 @@ impl Producer {
 		let mut state = modify(&self.handle.state)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let fin = state.next_index;
+		if end.is_some() {
+			state.range_end = None;
+		}
 		state.outcome = Outcome::Finished(fin, end);
 		// No frame follows to compress.
 		let original_fin = state.range_end.is_none().then_some(fin);

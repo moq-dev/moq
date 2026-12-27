@@ -161,10 +161,14 @@ impl Group {
 	/// Finish receiving a whole group that ends at `end`, as GROUP_END says, without running
 	/// cancellation cleanup. An `end` the group refuses, below its frames or past the next
 	/// group's start, aborts it with [`StreamError::TimestampMismatch`] (see
-	/// [`group::Producer::finish_at`]); one already aborted fails with its abort error.
+	/// [`group::Producer::finish_at`]); one already aborted fails with its abort error. It proves
+	/// a copy asked for up to some frame whole, since the group ended within the bound.
 	pub fn finish_at(mut self, end: u64) -> Result<(), Error> {
 		self.armed = false;
-		self.writer.take().expect("group owned until consumed").finish_at(end)?;
+		self.writer
+			.take()
+			.expect("group owned until consumed")
+			.finish_whole(end)?;
 		Ok(())
 	}
 

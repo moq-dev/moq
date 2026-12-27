@@ -3,7 +3,7 @@
 //! changing either name forever without postponing a mark.
 
 use super::*;
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 #[derive(Clone, Copy, Debug)]
 enum Event {
@@ -67,15 +67,15 @@ fn index(name: &str) -> usize {
 
 impl Machine for Listing {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.history.push(event);
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.history.push(event);
 		let broadcast = Info::new().produce();
 		let lister = broadcast.requests().lister().unwrap();
 		let mut reader = broadcast.consume().tracks().unwrap();
 		let mut state = State::default();
-		for event in &self.history {
+		for event in &next.history {
 			match *event {
 				Event::Toggle(i) => {
 					if state.live[i] {
@@ -135,7 +135,7 @@ impl Machine for Listing {
 		}
 		drop(reader);
 		assert!(lister.poll_unwanted(&kio::Waiter::noop()).is_ready());
-		self.state = state;
+		next.state = state;
 		Ok(())
 	}
 
@@ -149,9 +149,7 @@ impl Machine for Listing {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Listing {
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend([Event::Toggle(0), Event::Toggle(1)]);
 		out.push(if self.state.synced { Event::Lose } else { Event::Sync });
@@ -163,11 +161,10 @@ impl Explore for Listing {
 
 impl Fair for Listing {
 	type Class = ();
-	fn fairness(&self, event: &Event) -> Option<()> {
-		matches!(event, Event::Read).then_some(())
-	}
-	fn strong(_: &()) -> bool {
-		false
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<()>>) {
+		if matches!(event, Event::Read) {
+			out.push(Fairness::Weak(()));
+		}
 	}
 }
 
@@ -190,7 +187,7 @@ fn churn_cannot_starve_a_synced_mark() {
 		.unwrap();
 	assert!(
 		search()
-			.find(|m, _| matches!(m.state.mark, Mark::Lost(Some(_))) && m.state.pending.len() == 2)
+			.find(|m| matches!(m.state.mark, Mark::Lost(Some(_))) && m.state.pending.len() == 2)
 			.unwrap()
 			.is_some()
 	);

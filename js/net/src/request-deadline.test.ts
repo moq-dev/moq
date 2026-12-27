@@ -10,7 +10,7 @@ import { StreamId } from "./lite/stream.ts";
 import { Subscriber as LiteSubscriber } from "./lite/subscriber.ts";
 import { Version as Lite } from "./lite/version.ts";
 import * as Path from "./path.ts";
-import { fakeTransport } from "./transport.test-util.ts";
+import { createOptions, fakeTransport } from "./transport.test-util.ts";
 
 // A transport whose creates wait for stream credit until `release`, or open at once.
 function limited(mode: "queue" | "open") {
@@ -33,7 +33,7 @@ function limited(mode: "queue" | "open") {
 	const quic = fakeTransport({
 		closed: new Promise(() => {}),
 		createBidirectionalStream: (opts: unknown) => {
-			options.push(opts);
+			options.push(createOptions(opts));
 			created.resolve();
 			return mode === "open" ? Promise.resolve(stream()) : slot.promise.then(stream);
 		},

@@ -4,7 +4,7 @@
 use super::*;
 use crate::{Dir, Side};
 use bytes::Bytes;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 const DATA: &[u8] = b"abc";
 
@@ -19,10 +19,9 @@ struct History(Vec<Frame>);
 
 impl Machine for History {
 	type Event = Frame;
-	type Output = ();
 
-	fn step(&mut self, frame: Frame, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(frame);
+	fn step(&self, frame: Frame, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(frame);
 		Ok(())
 	}
 
@@ -92,9 +91,7 @@ impl Machine for History {
 		assert_eq!(stream.unread_credit() as usize, keep - prefix);
 		Ok(())
 	}
-}
 
-impl Explore for History {
 	fn events(&self, out: &mut Vec<Frame>) {
 		if self.0.len() == 3 {
 			return;
@@ -120,7 +117,7 @@ fn immutable_final_size() {
 	klaw::checker(History::default()).check().unwrap();
 	assert!(
 		klaw::checker(History::default())
-			.find(|s, _| matches!(
+			.find(|s| matches!(
 				s.0.as_slice(),
 				[
 					Frame::Data {

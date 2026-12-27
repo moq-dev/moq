@@ -8,6 +8,7 @@
 //! - [`lease::Producer`] / [`lease::Consumer`]: the handle a session holds for its
 //!   grant, so whoever runs the accept loop decides how, in process or over HTTP.
 //! - [`Client`]: drives a lease over HTTP against `--auth-url` or over a custom transport.
+//! - [`guard`]: admits standalone gateway operations and holds them to a live grant lease.
 //! - `serve::Server` (the `serve` feature): the reference server behind `moq auth serve`, holding the
 //!   policy a relay used to: keys, public rules, an mTLS grant, tiers, and limits.
 //! - [`Claims`], [`Key`], and [`KeySet`]: JWT claims and the keys that sign and verify them.
@@ -55,6 +56,8 @@ mod set;
 mod token_id;
 mod wire;
 
+#[cfg(feature = "async")]
+pub mod guard;
 pub mod lease;
 pub mod refusal;
 pub use refusal::Refusal;

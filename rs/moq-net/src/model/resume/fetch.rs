@@ -2,7 +2,7 @@ use super::*;
 
 /// A fetch of one group through whichever route serves the logical track.
 pub(in super::super) struct Fetching {
-	pub(super) route: Consumer,
+	pub(in super::super) route: Consumer,
 	pub(in super::super) key: u64,
 	pub(super) options: track::FetchOptions,
 	pub(super) logical: kio::Consumer<track::RoutedState>,
@@ -201,6 +201,7 @@ impl kio::Task for Fetching {
 						recovering: false,
 						filled,
 						priority: self.options.options.priority,
+						frame_end: self.options.end,
 						attempts: None,
 						stale_under: None,
 					})))

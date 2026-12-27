@@ -140,6 +140,17 @@ pub struct Config {
 	/// them. Requires full publishing.
 	#[usage(long = "stats-roots", env = "MOQ_STATS_ROOTS", setting = "stats.roots", bool_value)]
 	pub roots: bool,
+
+	/// Most distinct named tiers (from grants and `cluster.tier`) in full mode, at least 1.
+	/// Defaults to 64.
+	///
+	/// A tier keeps its slot until the relay restarts, even once unused. Past the limit,
+	/// a session or HTTP request whose grant names a new tier is refused as forbidden, and
+	/// a live session whose grant moves to one is closed. The default tier takes no slot.
+	/// `None` keeps the limit already set on [`Self::registry`].
+	#[usage(long = "stats-max-tiers", env = "MOQ_STATS_MAX_TIERS", setting = "stats.max_tiers")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_tiers: Option<usize>,
 }
 
 #[expect(
@@ -159,6 +170,7 @@ impl Default for Config {
 			depth: 0,
 			linger: None,
 			roots: false,
+			max_tiers: None,
 		}
 	}
 }
@@ -199,6 +211,7 @@ impl Config {
 			self.observer.is_none() || self.mode() == Mode::Full,
 			"stats.observer requires stats.mode=full"
 		);
+		anyhow::ensure!(self.max_tiers != Some(0), "stats.max_tiers must be at least 1");
 		if self.mode() != Mode::Off {
 			self.prefix()?;
 		}
@@ -244,7 +257,7 @@ impl Config {
 	/// one unconditionally, keep the producer, and run any publisher on its driver. Fails on an
 	/// interval under 1 ms or an empty prefix.
 	pub(crate) fn build(
-		self,
+		mut self,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
 		anyhow::ensure!(
@@ -253,6 +266,9 @@ impl Config {
 		);
 		if self.mode() == Mode::Off {
 			return Ok((moq_stats::Producer::disabled(), None));
+		}
+		if let Some(max) = self.max_tiers {
+			self.registry.max_tiers = max;
 		}
 		let prefix = self.prefix()?;
 		if self.mode() == Mode::Aggregate {

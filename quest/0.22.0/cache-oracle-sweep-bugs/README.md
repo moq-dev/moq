@@ -55,18 +55,17 @@ to their merged PRs.
    (`[M]`, closes [#14418](https://github.com/moq-dev/moq/issues/14418)): warm
    relay holding group `0` failing to send a start or deliver group `0` to a
    live-with-history read after successor group `2000` aborts (`Rule::Owed`).
-7. [unresolved-history-stalls-exact-fetch](/quest/0.22.0/cache-oracle-sweep-bugs/unresolved-history-stalls-exact-fetch.md)
+7. [unresolved-history-stalls-exact-fetch](https://github.com/moq-dev/moq/pull/14564)
    (`[M]`, closes [#14417](https://github.com/moq-dev/moq/issues/14417)): an
-   unresolved history range (`6700`) on a downstream relay stalling an
-   independent exact `Fetch` of held group `2000` on a two-relay warm path
-   (`Rule::Owed`).
+   unresolved history time start reopening an unrelated stale verdict and
+   stalling an exact fetch.
 8. [ended-copy-edge-malformed-track](/quest/0.22.0/cache-oracle-sweep-bugs/ended-copy-edge-malformed-track.md)
    (`[M]`, closes [#14470](https://github.com/moq-dev/moq/issues/14470)): idle
    warm relay copy losing group `0` with `Stream(MalformedTrack)` on
    `vectors/cache-oracle/cases/ended_copy_edge.json` under seed `206`
    (`KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1`) after receiving `END(73)`,
    `START(0)`, `SKIP(1..6)` (`Rule::Owed`).
-9. [empty-cache-group-not-found](/quest/0.22.0/cache-oracle-sweep-bugs/empty-cache-group-not-found.md)
+9. [empty-cache-group-not-found](https://github.com/moq-dev/moq/pull/14572)
    (`[M]`, [#14507](https://github.com/moq-dev/moq/issues/14507)): after
    [#14499](https://github.com/moq-dev/moq/pull/14499) fixed the hang, a
    bounded read through three zero-capacity relays can still receive group

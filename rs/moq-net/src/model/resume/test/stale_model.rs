@@ -22,11 +22,9 @@
 
 use super::*;
 use crate::model::cache;
-use klaw::{Disabled, Explore, Machine};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use klaw::{Disabled, Machine};
+use std::num::NonZeroUsize;
 use std::result::Result;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A reader's, or a live join's, budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -161,9 +159,8 @@ struct Seen {
 	/// How often each route's live feed delivered, or gave up unseen, the group.
 	landed: [u8; 2],
 	filled: bool,
-	/// How many frames the head a reader lent route 1, which no copy there took yet, falls short
-	/// of the one it takes next.
-	lent: Option<u64>,
+	/// The run of frames a reader lent route 1, which no copy there took yet.
+	lent: Option<Lent>,
 	/// The route serving, and whether the reader has followed it.
 	serving: usize,
 	synced: usize,
@@ -173,11 +170,26 @@ struct Seen {
 	/// The copy the reader reads, and whether that one starts past the frame it takes next.
 	reading: usize,
 	headless: bool,
-	/// The reader's requests of each route, and whether one is unanswered.
+	/// The reader's requests of each route, and how far before the frame it takes next an
+	/// unanswered one starts.
 	asked: [u8; 2],
-	pending: [bool; 2],
+	pending: [Option<u64>; 2],
+	/// Whether a copy on the route holds what its request asks for, as a head the reader lent it
+	/// since can bring: such a request is answered by none but the publisher's max age.
+	held: [bool; 2],
 	ended: Option<Ended>,
 	saw: Saw,
+}
+
+/// What decides which copies take a lent run, and what they then hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Lent {
+	/// Whether it starts at the group's first frame.
+	head: bool,
+	/// Whether it starts no later than the route's unanswered request.
+	asked: bool,
+	/// How many frames it falls short of the one the reader takes next.
+	short: u64,
 }
 
 /// Witnesses of the last event.
@@ -215,19 +227,7 @@ struct Stale {
 	broken: Option<&'static str>,
 }
 
-/// How many threads replay a wide reader's search. klaw's own want 128 states a level each
-/// (kixel-ai/klaw#88), which suits steps far cheaper than these. `.config/nextest.toml` reserves
-/// as many.
-const THREADS: usize = 4;
-
 type Replayed = Result<(Seen, Option<&'static str>), Disabled>;
-
-thread_local! {
-	/// The states the search has queued, whose steps are yet to be replayed: a level of it at most.
-	static QUEUED: RefCell<Vec<Stale>> = const { RefCell::new(Vec::new()) };
-	/// The histories one step past those, replayed before the search takes them.
-	static AHEAD: RefCell<HashMap<Vec<Op>, Replayed>> = RefCell::default();
-}
 
 fn replay(reader: Budget, first: u64, fault: Fault, events: &[Op]) -> Replayed {
 	kio::clock::sim::run_seeded(0, async { World::new(reader, first, fault).run(events) })
@@ -235,64 +235,15 @@ fn replay(reader: Budget, first: u64, fault: Fault, events: &[Op]) -> Replayed {
 
 impl Stale {
 	fn new(reader: Budget, first: u64, fault: Fault) -> Self {
-		let mut stale = Self {
+		let (seen, broken) = replay(reader, first, fault, &[]).unwrap();
+		Self {
 			reader,
 			first,
 			fault,
 			events: Vec::new(),
-			seen: Seen::default(),
-			broken: None,
-		};
-		stale.replay().unwrap();
-		stale
-	}
-
-	fn replay(&mut self) -> Result<(), Disabled> {
-		let ahead = AHEAD.with_borrow_mut(|ahead| ahead.remove(&self.events));
-		let (seen, broken) = match ahead {
-			Some(replayed) => replayed?,
-			None => replay(self.reader, self.first, self.fault, &self.events)?,
-		};
-		(self.seen, self.broken) = (seen, broken);
-		Ok(())
-	}
-
-	/// The other searches are short.
-	fn threaded(&self) -> bool {
-		self.reader == Budget::Wide && self.fault == Fault::None
-	}
-
-	/// Replay every step out of the states queued on [`THREADS`], for [`replay`](Self::replay) to
-	/// take.
-	fn replay_queued() {
-		let mut histories = Vec::new();
-		let mut steps = Vec::new();
-		for state in QUEUED.take() {
-			state.enabled(&mut steps);
-			histories.extend(steps.drain(..).map(|step| {
-				let mut next = state.clone();
-				next.events.push(step);
-				next
-			}));
+			seen,
+			broken,
 		}
-		let next = AtomicUsize::new(0);
-		let work = || {
-			std::iter::from_fn(|| histories.get(next.fetch_add(1, Ordering::Relaxed)))
-				.map(|state| {
-					let replayed = replay(state.reader, state.first, state.fault, &state.events);
-					(state.events.clone(), replayed)
-				})
-				.collect::<Vec<_>>()
-		};
-		std::thread::scope(|scope| {
-			let others: Vec<_> = (1..THREADS).map(|_| scope.spawn(work)).collect();
-			AHEAD.with_borrow_mut(|ahead| {
-				ahead.extend(work());
-				for other in others {
-					ahead.extend(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-				}
-			});
-		});
 	}
 }
 
@@ -444,8 +395,25 @@ impl World {
 			.map(|copy| (copy.route, copy.source, copy.start > 0, copy.next > index, copy.end))
 			.collect();
 		self.seen.headless = self.copies[self.seen.reading].start > index;
-		self.seen.lent = (self.route[1].track.consume().lent_frames(0)).map(|frames| index.saturating_sub(frames));
-		self.seen.pending = self.route.each_ref().map(|route| route.pending.is_some());
+		self.seen.lent = (self.route[1].track.consume().lent_run(0)).map(|run| Lent {
+			head: run.start == 0,
+			asked: (self.route[1].pending.as_ref()).is_some_and(|request| run.start <= request.frame_start()),
+			short: index.saturating_sub(run.end),
+		});
+		self.seen.pending = (self.route.each_ref())
+			.map(|route| (route.pending.as_ref()).map(|request| index.saturating_sub(request.frame_start())));
+		self.seen.held = [0, 1].map(|at| {
+			let request = self.route[at].pending.as_ref();
+			request.is_some_and(|request| self.holds(at, request.frame_start()))
+		});
+	}
+
+	/// Whether a copy `route` still delivers holds the group from `frame` on.
+	fn holds(&self, route: usize, frame: u64) -> bool {
+		(self.copies.iter())
+			.filter(|copy| copy.route == route && copy.end == End::Open)
+			.filter_map(|copy| copy.group.as_ref())
+			.any(|group| group.consume().first_frame() <= frame)
 	}
 
 	/// Whether a direct request of `route` under `budget` is answered too old.
@@ -737,27 +705,25 @@ impl World {
 
 impl Machine for Stale {
 	type Event = Op;
-	type Output = ();
 
-	fn step(&mut self, event: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
-		let mut next = self.clone();
-		next.events.push(event);
-		next.replay()?;
-		*self = next;
+	fn step(&self, event: Op, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let mut events = self.events.clone();
+		events.push(event);
+		let (seen, broken) = replay(self.reader, self.first, self.fault, &events)?;
+		cx.replace(Self {
+			events,
+			seen,
+			broken,
+			..*self
+		});
 		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
-		// The search checks each new state once, as it queues it.
-		if self.threaded() {
-			QUEUED.with_borrow_mut(|queued| queued.push(self.clone()));
-		}
 		self.broken.map_or(Ok(()), Err)
 	}
-}
 
-impl Stale {
-	fn enabled(&self, out: &mut Vec<Op>) {
+	fn events(&self, out: &mut Vec<Op>) {
 		let seen = &self.seen;
 		if seen.ended.is_some() {
 			return;
@@ -788,7 +754,7 @@ impl Stale {
 			}
 			// Delivered again only while the reader's request is out, as a feed asked again does.
 			let live = (seen.copies.iter()).any(|copy| (copy.0, copy.1, copy.4) == (route, Source::Live, End::Open));
-			let owed = seen.landed[route] == 0 || (seen.landed[route] == 1 && seen.pending[route]);
+			let owed = seen.landed[route] == 0 || (seen.landed[route] == 1 && seen.pending[route].is_some());
 			if !live && owed && !replaced && !seen.expired[route] {
 				out.push(Op::Land { route, whole: true });
 				if route == 1 {
@@ -806,7 +772,7 @@ impl Stale {
 					out.extend(others.map(|other| Op::Old { route, by, other, drop }));
 				}
 			}
-			if seen.pending[route] && !replaced {
+			if seen.pending[route].is_some() && !replaced {
 				if !seen.expired[route] {
 					out.extend([Answer::Group, Answer::Lost].map(|answer| Op::Answer(route, answer)));
 				}
@@ -815,7 +781,7 @@ impl Stale {
 		}
 		// Route 1 holds nothing of the group, or lacks its head.
 		let whole = (seen.copies.iter()).any(|copy| copy.0 == 1 && !copy.2 && copy.4 == End::Open);
-		if seen.serving == 1 && !seen.filled && !whole && !seen.pending[1] && !seen.expired[1] {
+		if seen.serving == 1 && !seen.filled && !whole && seen.pending[1].is_none() && !seen.expired[1] {
 			out.extend([Op::Fill(None), Op::Fill(Some(Budget::Narrow))]);
 		}
 		let (_, source, _, _, end) = seen.copies[seen.reading];
@@ -830,16 +796,6 @@ impl Stale {
 			if !seen.due && !seen.headless {
 				out.push(Op::Finish);
 			}
-		}
-	}
-}
-
-impl Explore for Stale {
-	fn events(&self, out: &mut Vec<Op>) {
-		self.enabled(out);
-		// Nothing is left ahead once the search reaches its next level.
-		if self.threaded() && !out.is_empty() && AHEAD.with_borrow(HashMap::is_empty) {
-			Self::replay_queued();
 		}
 	}
 
@@ -876,7 +832,8 @@ fn key(stale: &Stale) -> (Seen, Option<&'static str>) {
 		seen.named[0] = None;
 		seen.landed[0] = 0;
 		seen.asked[0] = 0;
-		seen.pending[0] = false;
+		seen.pending[0] = None;
+		seen.held[0] = false;
 	}
 	// A verdict under the widest budget leaves the narrowest as it was.
 	for recorded in &mut seen.recorded {
@@ -889,11 +846,9 @@ fn key(stale: &Stale) -> (Seen, Option<&'static str>) {
 	(seen, stale.broken)
 }
 
-/// Something a search must reach, and whether a state has.
+/// Something a search must reach.
 type Goal = (&'static str, fn(&Stale) -> bool);
 
-/// Ticks each goal off as states are keyed: klaw's `cover` replays most histories a second time
-/// for traces nothing here reads.
 fn search(reader: Budget, first: u64) {
 	let mut goals: Vec<Goal> = vec![
 		("recovered whole", |m| m.seen.saw.recovered),
@@ -918,17 +873,19 @@ fn search(reader: Budget, first: u64) {
 			("a live redelivery", |m| m.seen.saw.past_redelivery),
 		]),
 	}
-	let unmet = RefCell::new(goals);
-	let stats = klaw::checker(Stale::new(reader, first, Fault::None))
-		.canonical(|stale: &Stale| {
-			unmet.borrow_mut().retain(|(_, met)| !met(stale));
-			key(stale)
-		})
+	// Only the wide searches are long. `.config/nextest.toml` reserves as many threads for them.
+	let threads = match reader {
+		Budget::Narrow => 1,
+		Budget::Wide => 4,
+	};
+	let checker = klaw::checker(Stale::new(reader, first, Fault::None))
+		.canonical(key)
+		.threads(NonZeroUsize::new(threads).unwrap());
+	let report = (goals.into_iter())
+		.fold(checker, |checker, (name, goal)| checker.cover(name, goal))
 		.check()
 		.unwrap_or_else(|err| panic!("{err}"));
-	eprintln!("{stats:?}");
-	let unmet: Vec<_> = unmet.into_inner().into_iter().map(|(name, _)| name).collect();
-	assert!(unmet.is_empty(), "never reached {unmet:?}");
+	eprintln!("{:?}", report.stats);
 }
 
 #[test]

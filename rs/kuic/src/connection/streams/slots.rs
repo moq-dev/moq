@@ -1,7 +1,7 @@
 //! A stream keeps its slot, under the peer's limit or our own, until no state of it is left.
 
 use bytes::Bytes;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 use super::*;
 use crate::connection::{stats::FrameStats, waits::Counter};
@@ -253,10 +253,9 @@ const STEPS: usize = 7;
 
 impl Machine for Slot {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.events.push(event);
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().events.push(event);
 		Ok(())
 	}
 
@@ -329,9 +328,7 @@ impl Machine for Slot {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Slot {
 	fn events(&self, out: &mut Vec<Event>) {
 		if self.events.len() == STEPS {
 			return;

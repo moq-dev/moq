@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use moq_net::Timestamp;
 
 use super::{Grid, Groups, Slot};
@@ -440,21 +440,21 @@ fn agree(a: &Index, b: &Index) -> Result<(), &'static str> {
 
 impl Machine for Stream {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.tail.is_some() {
 			return Err(Disabled);
 		}
 		let last = self.groups.last().map(|group| group.start);
 		match (event, last) {
-			(Event::First(start, content), None) => self.groups.push(Group { start, content }),
+			(Event::First(start, content), None) => cx.mutate().groups.push(Group { start, content }),
 			(Event::Next(step, content), Some(prev)) if self.groups.len() < MAX_GROUPS => {
 				let start = step.after(prev).ok_or(Disabled)?;
-				self.groups.push(Group { start, content });
+				cx.mutate().groups.push(Group { start, content });
 			}
 			(Event::Finish(step), Some(prev)) if step != Step::Rewind => {
-				self.tail = Some(step.after(prev).ok_or(Disabled)?);
+				let tail = step.after(prev).ok_or(Disabled)?;
+				cx.mutate().tail = Some(tail);
 			}
 			_ => return Err(Disabled),
 		}
@@ -464,11 +464,7 @@ impl Machine for Stream {
 	fn invariant(&self) -> Result<(), &'static str> {
 		self.check(LENGTH)
 	}
-}
 
-const CONTENTS: [Content; 3] = [Content::Key, Content::Frame, Content::Early];
-
-impl Explore for Stream {
 	fn events(&self, out: &mut Vec<Event>) {
 		for content in CONTENTS {
 			for offset in [0, 60, 700] {
@@ -488,10 +484,12 @@ impl Explore for Stream {
 	}
 }
 
+const CONTENTS: [Content; 3] = [Content::Key, Content::Frame, Content::Early];
+
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive stream search")]
 fn edges_agree_on_every_stream() {
-	let stats = klaw::checker(Stream::default()).check().unwrap();
+	let stats = klaw::checker(Stream::default()).check().unwrap().stats;
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -500,7 +498,7 @@ fn edges_agree_on_every_stream() {
 #[cfg_attr(miri, ignore = "exhaustive stream search")]
 fn the_search_reaches_each_case() {
 	let find = |name: &str, f: fn(&Stream) -> bool| {
-		let found = klaw::checker(Stream::default()).find(move |s, _| f(s)).unwrap();
+		let found = klaw::checker(Stream::default()).find(f).unwrap();
 		assert!(found.is_some(), "{name}");
 	};
 	// A segment completed by its GROUP_END before the next group started.
@@ -576,7 +574,7 @@ fn a_final_group_end_heard_first_diverges() {
 		let heard = index(&s.edge(0, Profile::EarlyFinal, LENGTH));
 		s.tail.is_some() && agree(&heard, &index(&s.edge(0, Profile::Successor, LENGTH))).is_err()
 	}
-	let found = klaw::checker(Stream::default()).find(|s, _| diverges(s)).unwrap();
+	let found = klaw::checker(Stream::default()).find(diverges).unwrap();
 	assert!(found.is_some());
 	// The issue's overrun: a last group at 0 whose content runs to 5.3 s.
 	let overrun = Stream {
@@ -651,7 +649,7 @@ impl klaw::History for Parts {
 		}
 	}
 
-	fn replay(&self, history: &[Sample]) -> Result<Self::Observation, Disabled> {
+	fn replay(&self, history: &[Sample], _: &mut klaw::ReplayCx) -> Result<Self::Observation, Disabled> {
 		Ok(open_parts(history))
 	}
 
@@ -782,7 +780,8 @@ fn a_missing_open_group_or_false_whole_is_caught() {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive open-part search")]
 fn edges_agree_on_open_parts() {
-	klaw::history(Parts, TIMES.len())
+	klaw::history(Parts)
+		.up_to(TIMES.len())
 		.cover(
 			"two serving edges and a late join missing groups",
 			|_, result| matches!(result, Ok(c) if c.serving >= 2 && c.partial),

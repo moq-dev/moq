@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{Side, VarInt, transport_parameters::TransportParameters};
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -20,10 +20,9 @@ struct Sender(Vec<Event>);
 
 impl Machine for Sender {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(event);
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(event);
 		Ok(())
 	}
 
@@ -112,9 +111,7 @@ impl Machine for Sender {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Sender {
 	fn events(&self, out: &mut Vec<Event>) {
 		if self.0.len() < 6 {
 			for e in [
@@ -143,7 +140,7 @@ fn final_size_outlives_reliable_prefix() {
 	klaw::checker(Sender::default()).check().unwrap();
 	assert!(
 		klaw::checker(Sender::default())
-			.find(|s, _| s.0 == [Write, Connection, Stream, Write, Reset, Stop])
+			.find(|s| s.0 == [Write, Connection, Stream, Write, Reset, Stop])
 			.unwrap()
 			.is_some()
 	);

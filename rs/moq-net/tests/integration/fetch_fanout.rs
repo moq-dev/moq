@@ -489,3 +489,135 @@ async fn a_history_fetch_beside_a_waiting_past_edge_fetch_is_filled() {
 		.expect("the fetch panicked")
 		.expect("group 25");
 }
+
+const HEAVY: usize = 8192;
+
+/// Write the next group of `track`: a small frame, then two large ones.
+fn write_heavy(track: &track::Producer) {
+	let mut group = track.append_next(vec![0u8; 16]).unwrap();
+	let start = group.start;
+	for index in 1..3u8 {
+		let timestamp = moq_net::Timestamp::from_millis(start).unwrap();
+		group.write_frame(Frame::new(timestamp, vec![index; HEAVY])).unwrap();
+	}
+	group.finish_at(start + 1).unwrap();
+}
+
+/// Fetch group `key`, its first `limit` frames alone if any, returning each frame's size.
+async fn fetch_sizes(remote: &moq_net::broadcast::Consumer, key: u64, limit: impl Into<Option<u64>>) -> Vec<usize> {
+	let limit = limit.into().and_then(std::num::NonZeroU64::new);
+	let options = moq_net::group::Fetch::default().with_frame_limit(limit);
+	let read = async {
+		let mut group = remote.track("video").unwrap().fetch_group(key, options).await.unwrap();
+		let mut sizes = Vec::new();
+		while let Some(frame) = group.read_frame().await.unwrap() {
+			assert_eq!(frame.payload, vec![sizes.len() as u8; frame.payload.len()]);
+			sizes.push(frame.payload.len());
+		}
+		sizes
+	};
+	kio::clock::timeout(Duration::from_secs(5), read)
+		.await
+		.unwrap_or_else(|_| panic!("the fetch of group {key} up to {limit:?} stalled"))
+}
+
+/// A frame limit crosses the relay on its first request, before the relay knows the track, so the
+/// publisher sends the first frame alone. The slice the relay caches answers a viewer asking no
+/// further, and never stands in for the group.
+#[kio::test]
+async fn a_frame_limit_crosses_the_relay() {
+	let fanned = fanned("moq-lite-07", "moq-lite-07", 0, 2).await;
+	for _ in 0..3 {
+		write_heavy(&fanned.track);
+	}
+	let [first, second] = &fanned.viewers[..] else {
+		unreachable!()
+	};
+	let sent = async || {
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let sent = fanned.upstream.client_transport.uni_writes(0);
+		sent.iter().map(Vec::len).collect::<Vec<_>>()
+	};
+	assert_eq!(fetch_sizes(first, 1, 1).await, [16]);
+	let sizes = sent().await;
+	assert!(sizes.len() == 1 && sizes[0] < HEAVY, "{sizes:?}");
+	assert_eq!(fetch_sizes(second, 1, 1).await, [16]);
+	assert_eq!(sent().await, sizes, "the relay holds the first frame");
+
+	assert_eq!(fetch_sizes(first, 1, 2).await, [16, HEAVY]);
+	let sizes = sent().await;
+	assert!(sizes.len() == 2 && (HEAVY..2 * HEAVY).contains(&sizes[1]), "{sizes:?}");
+
+	assert_eq!(fetch_sizes(second, 1, None).await, [16, HEAVY, HEAVY]);
+	let sizes = sent().await;
+	assert!(sizes.len() == 3 && sizes[2] > 2 * HEAVY, "{sizes:?}");
+	assert_eq!(fetch_sizes(first, 1, 2).await, [16, HEAVY]);
+	assert_eq!(sent().await, sizes, "the relay holds the group");
+}
+
+/// A subscription reads groups whole, so the slice a relay holds of one never answers it.
+#[kio::test]
+async fn a_subscription_reads_past_a_relays_slice() {
+	let fanned = fanned("moq-lite-07", "moq-lite-07", 0, 2).await;
+	for _ in 0..2 {
+		write_heavy(&fanned.track);
+	}
+	assert_eq!(fetch_sizes(&fanned.viewers[0], 0, 1).await, [16]);
+	let ranges = track::Subscription::default().with_ranges([support::keys(0..=1)]);
+	let mut reader = fanned.viewers[1]
+		.track("video")
+		.unwrap()
+		.subscribe(ranges)
+		.await
+		.unwrap();
+	for _ in 0..2 {
+		let mut group = kio::clock::timeout(Duration::from_secs(5), reader.recv_group())
+			.await
+			.expect("a group arrives")
+			.unwrap()
+			.unwrap();
+		let mut frames = 0;
+		while group.read_frame().await.unwrap().is_some() {
+			frames += 1;
+		}
+		assert_eq!(
+			(frames, group.end()),
+			(3, Some(group.start + 1)),
+			"group {}",
+			group.start
+		);
+	}
+}
+
+/// A limited fetch of a group yet to be produced waits for it, as a whole one does.
+#[kio::test]
+async fn a_limited_fetch_waits_for_its_group() {
+	let fanned = fanned("moq-lite-07", "moq-lite-07", 0, 1).await;
+	write_heavy(&fanned.track);
+	let remote = fanned.viewers[0].clone();
+	let fetching = kio::clock::sim::spawn(async move { fetch_sizes(&remote, 1, 1).await });
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	write_heavy(&fanned.track);
+	assert_eq!(fetching.await.unwrap(), [16]);
+}
+
+/// A wire that asks for no part of a group brings all of it, and the reader still stops at its limit.
+#[kio::test]
+async fn an_older_wire_limits_the_reader_alone() {
+	for (up, down) in [
+		("moq-lite-05", "moq-lite-07"),
+		("moq-lite-06", "moq-lite-07"),
+		("moq-transport-22", "moq-lite-07"),
+		("moq-lite-07", "moq-lite-05"),
+		("moq-lite-07", "moq-lite-06"),
+		("moq-lite-07", "moq-transport-22"),
+	] {
+		let fanned = fanned(up, down, 0, 1).await;
+		for _ in 0..2 {
+			write_heavy(&fanned.track);
+		}
+		assert_eq!(fetch_sizes(&fanned.viewers[0], 0, 1).await, [16], "{up} to {down}");
+		let whole = fetch_sizes(&fanned.viewers[0], 0, None).await;
+		assert_eq!(whole, [16, HEAVY, HEAVY], "{up} to {down}");
+	}
+}

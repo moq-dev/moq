@@ -703,6 +703,42 @@ async fn an_in_band_resize_maps_its_own_init() {
 	ranges_agree(&replay, "360p").await;
 }
 
+/// Listing video that can resize in band downloads each keyframe alone, not the group it starts, and
+/// a segment played afterwards still has every frame.
+#[tokio::test(start_paused = true)]
+async fn a_size_probe_downloads_only_the_keyframe() {
+	const DELTA: usize = 50_000;
+	let mut recording = Recording::new().await;
+	recording.add("audio", &[&[0]]);
+	for second in 0..12 {
+		let track = &recording.sources["360p"].media;
+		group_of(track, second * 1_000, 1_000, &vp8(640), &[0x31; DELTA]);
+	}
+	let counting = recording.counting.clone();
+	let store = recording.finish().await;
+	let served = Served::open(&store, CACHE).await;
+	let (spawner, _driver) = driver::Spawner::new();
+	let renditions = renditions::Producer::lazy(Duration::from_secs(16), spawner, false);
+	renditions.sync(&served.source().await, &catalog());
+	let rendition = renditions.get(Kind::Video, "360p").unwrap();
+	counting.downloads();
+
+	let body = rendition.vod(secs(2.0)..secs(8.0)).render(None).await.unwrap().unwrap();
+	let segments = listed(&body);
+	assert_eq!(segments.len(), 3, "{body}");
+	assert!(rendition.probes.load(std::sync::atomic::Ordering::Relaxed) >= 6);
+	let media = counting.media();
+	let probes: Vec<_> = media.iter().filter(|(_, range)| range.start > 0).collect();
+	assert!(probes.len() >= 6, "{media:?}");
+	assert!(
+		probes.iter().all(|(_, range)| range.end - range.start < 200),
+		"a keyframe each: {media:?}"
+	);
+
+	let (_, segment) = play(&rendition, &segments[0]).await;
+	assert!(segment.len() > 2 * DELTA, "both groups whole: {} bytes", segment.len());
+}
+
 /// Groups off the grid, a pause, and a long group list alike in every range, each range reading
 /// as far past its end as placing its last segment takes.
 #[tokio::test(start_paused = true)]
@@ -1445,6 +1481,13 @@ async fn variants_start_together() {
 		let replay = Served::open(&store, CACHE).await;
 		let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
 		for (query, from) in [("start=0", 0), ("start=3", 1), ("start=3&end=31", 1)] {
+			let (status, master) = get(&app, &format!("/rec/master.m3u8?{query}")).await;
+			assert_eq!(status, axum::http::StatusCode::OK);
+			let master = String::from_utf8(master.to_vec()).unwrap();
+			assert!(
+				!master.contains("#EXT-X-START:"),
+				"late rendition shifted the master start: {master}"
+			);
 			let playlists = aligned(&app, query).await;
 			assert_eq!(playlists.len(), 3);
 			for (name, (status, body)) in &playlists {

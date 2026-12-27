@@ -67,7 +67,7 @@ impl History for Case {
 		}
 	}
 
-	fn replay(&self, ops: &[Op]) -> Result<Seen, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Seen, Disabled> {
 		let (floor, limit) = match self {
 			Self::Session => (Duration::from_secs(5), 35_000),
 			_ => (Duration::ZERO, 1 << 30),
@@ -336,7 +336,8 @@ impl History for Case {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive production cache histories")]
 fn pool_lifetimes() {
-	klaw::history(Case::Lifetime, 4)
+	klaw::history(Case::Lifetime)
+		.up_to(4)
 		.cover("pin above capacity", |_, s| s.pinned)
 		.cover("shrink evicts", |_, s| s.shrunk)
 		.cover("ended with stalled pin", |_, s| s.expired)
@@ -347,7 +348,8 @@ fn pool_lifetimes() {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive production cache histories")]
 fn pool_pressure() {
-	klaw::history(Case::Pressure, 4)
+	klaw::history(Case::Pressure)
+		.up_to(4)
 		.cover("payable but fresh", |_, s| s.fresh)
 		.cover("carried debt paid", |_, s| s.deferred && s.retired)
 		.check()
@@ -357,7 +359,8 @@ fn pool_pressure() {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive production cache histories")]
 fn pool_sessions() {
-	klaw::history(Case::Session, 3)
+	klaw::history(Case::Session)
+		.up_to(3)
 		.cover("floor released without shedding", |_, s| s.released)
 		.cover("only low priority shed", |_, s| s.shed)
 		.cover("unbudgeted floor", |_, s| s.floating)
@@ -368,7 +371,8 @@ fn pool_sessions() {
 #[test]
 #[cfg_attr(miri, ignore = "allocates deflate encoders per history")]
 fn pool_encoders() {
-	klaw::history(Case::Codec, 3)
+	klaw::history(Case::Codec)
+		.up_to(3)
 		.cover("retained spare", |_, s| s.spare)
 		.check()
 		.unwrap();

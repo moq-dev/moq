@@ -1191,6 +1191,13 @@ impl Producer {
 		self.state.read().unholdable(groups)
 	}
 
+	/// Whether a reader owed a group the cache cannot hold for it still gets it, on a flight (see
+	/// [`TrackState::flies_lost`]).
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn flies_lost(&self) -> bool {
+		self.state.read().flies_lost()
+	}
+
 	/// Forget every run held as stale, and every run the subscription it replaces dropped for
 	/// itself alone: a new upstream subscription judges them afresh, and may deliver them, so
 	/// they are unknown again, and a reader that wants one fills it.

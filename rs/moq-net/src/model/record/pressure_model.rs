@@ -1,7 +1,7 @@
 //! Under pressure the record may compact after any handout or report.
 //! A held handout can still go back unread. A pending drop is not a report.
 use super::*;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Key {
@@ -18,9 +18,9 @@ struct Pressure([Key; 3]);
 
 impl Machine for Pressure {
 	type Event = (usize, Key);
-	type Output = ();
-	fn step(&mut self, (i, next): Self::Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0[i] = next;
+
+	fn step(&self, (i, next): Self::Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0[i] = next;
 		Ok(())
 	}
 
@@ -65,9 +65,7 @@ impl Machine for Pressure {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Pressure {
 	fn quiet(&self) -> Result<(), &'static str> {
 		if !self.0.contains(&Key::Fresh) {
 			Ok(())
@@ -93,6 +91,6 @@ impl Explore for Pressure {
 
 #[test]
 fn pressure_cannot_fold_an_unreported_key() {
-	let stats = klaw::checker(Pressure::default()).check().unwrap();
+	let stats = klaw::checker(Pressure::default()).check().unwrap().stats;
 	assert_eq!(stats.distinct, 27 + 2 * 3 * 9 + 6 * 3);
 }

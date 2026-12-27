@@ -321,7 +321,7 @@ impl History for Release {
 		}
 	}
 
-	fn replay(&self, history: &[Op]) -> Result<Seen, Disabled> {
+	fn replay(&self, history: &[Op], _: &mut klaw::ReplayCx) -> Result<Seen, Disabled> {
 		let mut world = World::new();
 		for &op in history {
 			world.apply(op)?;
@@ -346,7 +346,8 @@ impl History for Release {
 #[test]
 #[cfg_attr(miri, ignore = "replays release histories")]
 fn a_released_group_fails_nobody() {
-	klaw::history(Release { aborts: false }, 8)
+	klaw::history(Release { aborts: false })
+		.up_to(8)
 		.cover("a held group is let go", |_, seen| seen.taken && seen.released)
 		.cover("asked again", |_, seen| {
 			seen.released && seen.fetch == Some(Got::Waiting) && seen.asked
@@ -370,6 +371,6 @@ fn a_released_group_fails_nobody() {
 #[test]
 #[cfg_attr(miri, ignore = "replays release histories")]
 fn an_aborted_group_fails_its_reader() {
-	let broken = klaw::history(Release { aborts: true }, 8).check();
+	let broken = klaw::history(Release { aborts: true }).up_to(8).check();
 	assert_eq!(broken.unwrap_err().rule(), Some("HeldReadsOn"));
 }

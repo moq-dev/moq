@@ -20,6 +20,16 @@ fn check_steps(samples: &[f32]) {
 	assert!(samples[samples.len() - BLOCK..].iter().any(|s| s.abs() > 0.99));
 }
 
+fn queue<R>(driver: &Driver, live: &Live, f: impl FnOnce(&ring::Consumer) -> R) -> R {
+	let mixer = driver.inner.mixer.lock().unwrap();
+	let mut feeds = mixer.sources[&key(&live.port.strip)].channels.iter();
+	let feed = feeds.find(|feed| feed.id == live.port.id).unwrap();
+	let Queue::Live(ring) = &feed.queue else {
+		panic!("not live")
+	};
+	f(ring)
+}
+
 // The first 960 frames end near a negative peak. Keep the actual mixed
 // samples on both sides of each edge, including across read boundaries.
 fn playing() -> (Driver, Live, Mix, Reader, Vec<f32>) {
@@ -32,7 +42,6 @@ fn playing() -> (Driver, Live, Mix, Reader, Vec<f32>) {
 	live.write(&sine(0, 960)).unwrap();
 	mixed(&mut driver, &mut reader, &[BLOCK], PRIME);
 	let samples = mixed(&mut driver, &mut reader, &[BLOCK], 960);
-	assert_eq!(live.stats(), Stats::default());
 	(driver, live, mix, reader, samples)
 }
 
@@ -40,19 +49,10 @@ fn playing() -> (Driver, Live, Mix, Reader, Vec<f32>) {
 fn fades_across_an_underrun_and_recovery() {
 	let (mut driver, mut live, _mix, mut reader, mut samples) = playing();
 	samples.extend(mixed(&mut driver, &mut reader, &[37, 128], BLOCK));
-	assert_eq!(live.stats().underruns, 1);
 	assert_eq!(samples.last(), Some(&0.));
 	live.write(&sine(960, 960)).unwrap();
 	samples.extend(mixed(&mut driver, &mut reader, &[128], 960));
 	check_steps(&samples);
-	driver.advance(1);
-	assert_eq!(
-		live.stats(),
-		Stats {
-			underruns: 2,
-			..Stats::default()
-		}
-	);
 }
 
 #[test]
@@ -66,13 +66,6 @@ fn fades_both_edges_of_padding_inside_one_read() {
 	assert!(padded[322 + ring::fade::length(48_000)..PRIME].iter().all(|s| *s == 0.));
 	samples.extend(padded);
 	check_steps(&samples);
-	assert_eq!(
-		live.stats(),
-		Stats {
-			padded_frames: (PRIME - 322) as u64,
-			..Stats::default()
-		}
-	);
 }
 
 #[test]
@@ -83,39 +76,37 @@ fn fades_a_trim_between_opposite_peaks() {
 	live.write(&sine(960, BLOCK + 5400 + PRIME)).unwrap();
 	samples.extend(mixed(&mut driver, &mut reader, &[BLOCK], 2 * BLOCK));
 	check_steps(&samples);
-	assert_eq!(
-		live.stats(),
-		Stats {
-			trimmed_frames: 5400,
-			..Stats::default()
-		}
-	);
+	assert_eq!(queue(&driver, &live, |ring| ring.trimmed()), 5400);
 }
 
 #[test]
-fn counts_only_this_channel_even_when_sharing_a_strip() {
-	let (bus, mut driver) = Bus::new(Config::default()).unwrap();
-	let (other, strip) = source(&bus);
-	let mut live = bus.live(input(48_000, Layout::Mono), strip).unwrap();
-	live.write(&constant(0.5, BLOCK, 1)).unwrap();
-	driver.advance(BLOCK);
-	assert_eq!(live.stats(), Stats::default());
-	// The initial cushion leaves room for 150 ms of input. Count frames
-	// before remixing, and exclude the remaining cushion from the trim.
-	live.write(&constant(0.5, 7200 + 17, 1)).unwrap();
-	live.write(&constant(0.5, 19, 1)).unwrap();
-	driver.advance(BLOCK);
-	driver.skip(PRIME as u64);
-	driver.advance(BLOCK);
-	assert_eq!(
-		live.stats(),
-		Stats {
-			dropped_frames: 36,
-			trimmed_frames: 4800,
-			..Stats::default()
+fn skipping_matches_mixing_across_every_edge() {
+	// 500 frames of padding, two of media, padding up to the target depth, then
+	// media: the second fade interrupts the first, and the third stands alone.
+	fn run(gap: usize, skip: bool) -> Vec<f32> {
+		let (mut driver, mut live, _mix, mut reader, _) = playing();
+		live.write(&sine(960, 322)).unwrap();
+		live.write(&sine(1282, 1)).unwrap();
+		mixed(&mut driver, &mut reader, &[BLOCK], 1_901);
+		live.write(&sine(1283, 1)).unwrap();
+		live.write(&sine(1284, 960)).unwrap();
+		if skip {
+			driver.skip(gap as u64);
+		} else if gap > 0 {
+			mixed(&mut driver, &mut reader, &[137], gap);
 		}
-	);
-	assert_eq!(other.stats(), Stats::default());
+		mixed(&mut driver, &mut reader, &[BLOCK], 600)
+	}
+
+	let fade = ring::fade::length(48_000);
+	let end = PRIME + 960;
+	// A fine sweep near each edge, and a coarse one between them.
+	let near = [0, 500, PRIME, end].map(|edge| edge.saturating_sub(4)..edge + 3 * fade);
+	for gap in
+		(0..end + BLOCK).filter(|gap| gap % 97 == 0 || gap % 7 == 0 && near.iter().any(|near| near.contains(gap)))
+	{
+		assert_eq!(run(gap, true), run(gap, false), "gap {gap}");
+	}
 }
 
 #[test]
@@ -128,12 +119,12 @@ fn padding_precedes_a_partial_resampler_chunk() {
 	driver.advance(BLOCK);
 	live.write(&constant(0.5, 4 * ring::CHUNK, 2)).unwrap();
 	driver.advance(PRIME + 4 * BLOCK);
-	assert_eq!(live.stats().underruns, 1);
+	assert_eq!(queue(&driver, &live, |ring| ring.available()), 0);
 
 	// Half a chunk emits no PCM. The pad plays before that input, even
 	// though the input arrived first and is still held by the resampler.
 	live.write(&constant(0.5, ring::CHUNK / 2, 2)).unwrap();
-	let pad = live.stats().padded_frames as usize;
+	let pad = queue(&driver, &live, |ring| ring.available());
 	assert!(pad > 0);
 	live.write(&constant(0.5, 4 * ring::CHUNK, 2)).unwrap();
 	let samples = mixed(&mut driver, &mut mix.reader(), &[137], pad + BLOCK);

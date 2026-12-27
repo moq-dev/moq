@@ -2281,7 +2281,7 @@ test.each(["before data", "after data", "after our FIN", "no verdict"] as const)
 			const group = await track.recvGroup();
 			if (order !== "before data") expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 			const lost = new TypeError("Error in input stream");
-			const canShare = () => subscriber.canDeduplicateFetch(Path.from("room"), { id: 0 }, "video", 0n);
+			const canShare = () => subscriber.canDeduplicateFetch(Path.from("room"), { id: 0 }, "video", 0n, false);
 			expect(canShare()).toBe(true);
 			first.error(lost);
 			await running;
@@ -4325,6 +4325,8 @@ test("a lite-07 copy ignores an answer naming a group whose skip it had no room 
 		const waiting = bounded.fork(seek(3n, 0));
 		readers.push(waiting);
 		const skip = { skip: new SubscribeSkip({ start: 2n, end: 3n }) };
+		const probe = [{ start: { time: 3n }, end: { time: 3n } }];
+		expect((await SubscribeUpdate.decode(sent, version)).ranges).toMatchObject(probe);
 		await respond(request, version, [skip]);
 		await drainReactions();
 		expect(waiting.isSkipped(2n, 3n)).toBe(false);
@@ -4334,8 +4336,6 @@ test("a lite-07 copy ignores an answer naming a group whose skip it had no room 
 
 		// The skips forgotten first cast doubt on the first answer, so a probe asked before the group was
 		// skipped is out already, and its answer goes with the group.
-		const probe = [{ start: { time: 3n }, end: { time: 3n } }];
-		expect((await SubscribeUpdate.decode(sent, version)).ranges).toMatchObject(probe);
 		await respond(request, version, [{ start: answer(version, 2n, 2n) }]);
 		await drainReactions();
 		expect(hooks.servingResolved(waiting)).toEqual([undefined]);

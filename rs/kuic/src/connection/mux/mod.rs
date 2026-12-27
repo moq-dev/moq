@@ -1097,4 +1097,30 @@ impl Datagrams<'_> {
 		waits.register_datagram(waiter);
 		Poll::Pending
 	}
+
+	/// Wait until a datagram sent with `options` would find little queued ahead of it
+	///
+	/// Ready while the datagrams of its group, or the ungrouped ones, hold less than one
+	/// transmit of a QUIC connection carries at most, since the transport paces what it takes.
+	/// Other groups do not count, however much they queue, so none holds up another here.
+	/// Pending registers `waiter` until enough of them were sent or dropped.
+	///
+	/// [`send`](Self::send) takes a datagram either way. This is for a sender with a queue of
+	/// its own, which chooses there what to send next and what to drop. Fails once the
+	/// connection is lost. Use `&kio::Waiter::noop()` to poll without waiting.
+	///
+	/// # Panics
+	/// - when `options.group` was opened on another connection
+	pub fn poll_ready(
+		&mut self,
+		waiter: &kio::Waiter,
+		options: send::Options<'_>,
+	) -> Poll<Result<(), ConnectionError>> {
+		let streams = &mut self.conn.streams;
+		if let Some(err) = streams.waits.lost() {
+			return Poll::Ready(Err(err.clone()));
+		}
+		let limit = datagram::ready_limit(None, self.conn.config.datagram_send_buffer_size);
+		streams.poll_datagram_room(waiter, options, limit).map(Ok)
+	}
 }

@@ -1,5 +1,6 @@
 use super::super::via::Via;
 use super::*;
+use std::num::NonZeroU64;
 
 /// A lazy handle to a single track within a broadcast.
 ///
@@ -684,6 +685,12 @@ impl Consumer {
 		self.with_state(|state| state?.read().peek_lent(key)?.extent.frames_from_first())
 	}
 
+	/// The frames of group `key` that wait here for a copy that starts among them to take.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn lent_run(&self, key: u64) -> Option<std::ops::Range<u64>> {
+		self.with_state(|state| Some(state?.read().peek_lent(key)?.extent.frames()))
+	}
+
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,
 	/// behind its live edge, as a reader would judge it, whether the track holds it or not;
 	/// see `TrackState::drifted`, resolving to the budget the verdict is named by (see
@@ -954,14 +961,28 @@ impl Consumer {
 	/// which concurrent fetches of the same key from the same frame join. A key past the live
 	/// edge of a track fed over lite-07 waits for the group, as a subscription would; the
 	/// track's own publisher asks its [`Requests`] for it at once.
+	///
+	/// A [`frame_limit`](group::Fetch::frame_limit) fetches only the group's first frames.
 	pub fn fetch_group(&self, key: u64, options: impl Into<Option<group::Fetch>>) -> kio::Pending<Fetching> {
-		self.fetching(
-			key,
-			FetchOptions {
-				options: options.into().unwrap_or_default(),
-				end: None,
-			},
-		)
+		let options = options.into().unwrap_or_default();
+		let end = options.frame_limit.map(NonZeroU64::get);
+		self.fetch_frames(key, FetchOptions { options, end })
+	}
+
+	/// Fetch the frames `request` names, reading no further than its end whatever the fill brings:
+	/// a track known compressed fills the whole group, whose dictionary the cache keeps.
+	pub(in super::super) fn fetch_frames(&self, key: u64, mut request: FetchOptions) -> kio::Pending<Fetching> {
+		let Some(end) = request.end else {
+			return self.fetching(key, request);
+		};
+		// Held past the fetch, so a track asked for only now is not let go of in between.
+		let state = self.resolve(Read::Fetch(key)).0;
+		if dispatch!(&state, |track| track.read().info.as_ref().is_some_and(Info::compressed)) {
+			request.end = None;
+		}
+		let mut fetching = self.fetching(key, request).into_inner();
+		fetching.end = Some(end);
+		kio::Pending::new(fetching)
 	}
 
 	/// Fill a wire request, widening a cold or compressed group to a reusable prefix. It asks
@@ -983,9 +1004,8 @@ impl Consumer {
 		if cold || compressed != Some(false) {
 			request.options.frame_start = 0;
 		}
-		// A compressed stream needs the entire dictionary. An unknown track keeps its cap, so
-		// which upstream may serve it never depends on whether TRACK_INFO landed first: the
-		// lite-07 fill widens what it asks on the wire until the track is known plain.
+		// A compressed stream needs the entire dictionary. An unknown track keeps its cap, as
+		// the lite-07 fill does on the wire: from frame 0, a compressed prefix still inflates.
 		if compressed == Some(true) {
 			request.end = None;
 		}
@@ -1019,6 +1039,7 @@ impl Consumer {
 					result: None,
 					hit: Some(Box::new(group)),
 				}),
+				end: None,
 				stats: self.stats.clone(),
 			});
 		}
@@ -1035,6 +1056,7 @@ impl Consumer {
 						},
 						front,
 					))),
+					end: None,
 					stats: self.stats.clone(),
 				});
 			}
@@ -1879,6 +1901,8 @@ pub(crate) struct FetchOptions {
 /// `StreamError::NotFound`, while declared skips return `StreamError::Skip`.
 pub struct Fetching {
 	backend: Backend<CachedFetch, crate::util::SendBox<super::super::resume::Fetching>>,
+	// Where the caller's read ends, short of what the backend filled.
+	end: Option<u64>,
 	stats: stats::Scope,
 }
 
@@ -1916,6 +1940,7 @@ impl Fetching {
 	) -> Self {
 		Self {
 			backend: Backend::Cached(CachedFetch::new(state, key, request, opened)),
+			end: None,
 			stats,
 		}
 	}
@@ -1963,11 +1988,26 @@ impl kio::Task for Fetching {
 				result
 			}
 		};
-		Poll::Ready(result.map(|group| group.with_meter(self.stats.meter())))
+		Poll::Ready(result.map(|group| {
+			let group = group.with_meter(self.stats.meter());
+			match self.end {
+				Some(end) => group.with_end(end),
+				None => group,
+			}
+		}))
 	}
 }
 
 impl Fetching {
+	/// Follows the relays the group comes through while it is fetched.
+	#[cfg(feature = "async")]
+	pub(crate) fn via(&self) -> Via {
+		match &self.backend {
+			Backend::Cached(fetch) => Via::copy(fetch.state.read().cache.via.told()),
+			Backend::Routed(resume) => Via::front(resume.route.clone()),
+		}
+	}
+
 	/// Why an accepted group disappeared before this fetch could take it.
 	/// A refusal has no accepted stream and must stand on its own.
 	pub(in super::super) fn lost_answer(&self) -> Option<Error> {
@@ -2049,6 +2089,49 @@ impl CachedFetch {
 			&& (self.state.read().unholdable(self.key..self.key + 1)).is_empty()
 	}
 
+	/// The group once it landed and the cache let it go before this fetch took it, with no room
+	/// to hold it again: its reader boards a flight for it (see [`TrackState::lost_copy`]).
+	/// `None` when no fill answered it, its source gave it up, or a fill of its own could hold it
+	/// this time (see [`Self::lapsed`]).
+	fn lost(&self) -> Option<group::Consumer> {
+		let outcome = self.result.as_ref()?.outcome().read();
+		let key = self.key;
+		if !outcome.is_accepted(key) || outcome.refused(key).is_some() || !outcome.cut(&(key..key + 1)).is_empty() {
+			return None;
+		}
+		drop(outcome);
+		if self.lapsed() {
+			return None;
+		}
+		let state = self.state.read();
+		// A copy that failed rather than went is an answer of its own.
+		if state.data.lookup.get(&key).is_some_and(Slot::has_failed) {
+			return None;
+		}
+		let group = state.lost_copy(key)?;
+		let expiry = self.expiry(state.cache.clone());
+		drop(state);
+		Some(self.resolve(group.consume(), &expiry))
+	}
+
+	/// What gives the group up while its reader waits on it.
+	fn expiry(&self, cache: Arc<cache::Track>) -> Arc<dyn group::Expiry> {
+		Arc::new(FetchExpiry {
+			reading: Reading::new(self.state.clone(), cache),
+			key: self.key,
+			priority: self.priority,
+			superseded: Superseded::default(),
+		})
+	}
+
+	/// `group` for the caller, reading only the frames it asked for.
+	fn resolve(&self, group: group::Consumer, expiry: &Arc<dyn group::Expiry>) -> group::Consumer {
+		group
+			.with_range(self.frame_start..)
+			.with_end(self.frame_end)
+			.with_expiry(expiry.clone())
+	}
+
 	/// The same fetch, made of `state` now.
 	fn again(&self, state: kio::Consumer<TrackState>) -> Self {
 		let opened = state.read().cache.pool().now_wall();
@@ -2081,18 +2164,8 @@ impl CachedFetch {
 
 		// Hand back a consumer sitting where the caller asked rather than at the group's
 		// own start. Coverage was checked first, so this can only skip frames they excluded.
-		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-			reading: Reading::new(self.state.clone(), cache),
-			key,
-			priority: self.priority,
-			superseded: Superseded::default(),
-		});
-		let resolve = |group: group::Consumer| {
-			group
-				.with_range(frame_start..)
-				.with_end(self.frame_end)
-				.with_expiry(expiry.clone())
-		};
+		let expiry = self.expiry(cache);
+		let resolve = |group: group::Consumer| self.resolve(group, &expiry);
 		if let Some(group) = &self.hit {
 			return Poll::Ready(Ok(resolve((**group).clone())));
 		}
@@ -2162,7 +2235,8 @@ impl CachedFetch {
 		if let Some(group) = partial.as_ref().and_then(group::Handle::try_consume) {
 			return Poll::Ready(Ok(resolve(group)));
 		}
-		Poll::Ready(Err(err))
+		// Only once nothing above settled the fetch, such as the group going stale.
+		Poll::Ready(self.lost().ok_or(err))
 	}
 }
 

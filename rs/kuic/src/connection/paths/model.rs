@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::connection::{route::One, sent_packets::MAX_ACK_ONLY};
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use rand::{SeedableRng, rngs::StdRng};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -22,9 +22,9 @@ struct History(Vec<Event>);
 
 impl Machine for History {
 	type Event = Event;
-	type Output = ();
-	fn step(&mut self, e: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(e);
+
+	fn step(&self, e: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(e);
 		Ok(())
 	}
 
@@ -109,9 +109,7 @@ impl Machine for History {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for History {
 	fn events(&self, out: &mut Vec<Event>) {
 		use Event::*;
 		if self.0.len() < 5 {
@@ -133,7 +131,7 @@ fn migration_conserves_flight() {
 	klaw::checker(History::default()).check().unwrap();
 	assert!(
 		klaw::checker(History::default())
-			.find(|s, _| s.0 == [Data, Migrate, Padding, RemoveFirst, Discard])
+			.find(|s| s.0 == [Data, Migrate, Padding, RemoveFirst, Discard])
 			.unwrap()
 			.is_some()
 	);

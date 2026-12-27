@@ -2,7 +2,7 @@
 //! GOAWAY, a range change, or the reader leaving. Quiesce and close
 //! from either side, including with an unfinished group on abort.
 use super::*;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -77,15 +77,14 @@ impl Connection {
 
 impl Machine for Connection {
 	type Event = Event;
-	type Output = ();
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(event);
-		kio::clock::sim::run_seeded(0, Box::pin(self.replay()));
+
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.0.push(event);
+		kio::clock::sim::run_seeded(0, Box::pin(next.replay()));
 		Ok(())
 	}
-}
 
-impl Explore for Connection {
 	fn quiet(&self) -> Result<(), &'static str> {
 		if matches!(self.0.last(), Some(Event::Close(_) | Event::Abort(_))) {
 			Ok(())
@@ -117,7 +116,7 @@ impl Explore for Connection {
 #[test]
 #[cfg_attr(miri, ignore = "replays in-memory connections")]
 fn both_ends_release_their_work() {
-	let stats = klaw::checker(Connection::default()).check().unwrap();
+	let stats = klaw::checker(Connection::default()).check().unwrap().stats;
 	// All permutations of the two drains, update and leave where the
 	// update precedes leave, plus their prefixes and four terminal events.
 	assert_eq!(stats.distinct, (1 + 4 + 11 + 18 + 12) * 5);

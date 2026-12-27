@@ -45,7 +45,7 @@ impl History for Judging {
 		out.retain(|demand| demand.history || !demand.live.is_empty());
 	}
 
-	fn replay(&self, demands: &[Demand]) -> Result<Seen, Disabled> {
+	fn replay(&self, demands: &[Demand], _: &mut klaw::ReplayCx) -> Result<Seen, Disabled> {
 		kio::clock::sim::run_seeded(0, async {
 			let mut h = Harness::new(Version::Lite07);
 			let mut sub = Sub::None;
@@ -89,7 +89,8 @@ impl History for Judging {
 #[test]
 #[cfg_attr(miri, ignore = "replays subscription histories")]
 fn a_copy_records_the_narrowest_budget_ever_asked() {
-	klaw::history(Judging, 3)
+	klaw::history(Judging)
+		.up_to(3)
 		.cover("a wider retune keeps the narrower", |_, seen| {
 			seen.widened && seen.asked == Some(Duration::ZERO)
 		})

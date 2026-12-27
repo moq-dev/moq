@@ -1627,6 +1627,7 @@ impl Reader {
 			recovering: false,
 			filled,
 			priority: self.mirrored.policy().priority,
+			frame_end: None,
 			attempts: None,
 			stale_under: None,
 		})
@@ -2456,7 +2457,7 @@ impl Reader {
 			self.insert_drop(verdict);
 		}
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
-		let budget = self.budget().clamped(bound);
+		let budget = self.gap_budget().clamped(bound);
 		let (start, end) = self.groups;
 		let mut taken = Vec::new();
 		for (run, hole) in self.drops.overlapping(&(0..below)) {
@@ -2738,7 +2739,30 @@ impl Reader {
 		{
 			self.max_age_bound = resolved;
 		}
-		self.budget().clamped(self.max_age_bound)
+		let mirrored = self.mirrored.ranges().clone();
+		let resolved = {
+			let window = self.window();
+			window.resolved_by_key()
+		};
+		let ranges = gap_ranges(&mirrored, &resolved);
+		let layers = if let Some(latest_pending) = mirrored
+			.iter()
+			.filter_map(|(key, range)| (!resolved.contains_key(key)).then(|| range.time()).flatten())
+			.max()
+		{
+			let groups = self
+				.copies
+				.iter()
+				.flat_map(|copy| copy.track.cached_groups(0..latest_pending.saturating_add(1)))
+				.collect::<Vec<_>>();
+			gap_history_layers(&mirrored, &resolved, groups, self.latest())
+		} else {
+			Vec::new()
+		};
+		self.window()
+			.budget_of(&ranges)
+			.with_layers(layers)
+			.clamped(self.max_age_bound)
 	}
 
 	/// Rejudge stale pending runs, queued copy drops, and (when `withdrawable`) unreturned stale
@@ -3266,8 +3290,55 @@ impl Reader {
 		}
 	}
 
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn latest(&self) -> Option<u64> {
 		self.copies.iter().filter_map(|copy| copy.track.latest_key()).max()
 	}
+}
+
+/// The ranges whose max-age can still judge a group currently held by a copy. Pending time starts
+/// are represented by the floor layers below, so their budgets do not cover every older group.
+pub(super) fn gap_ranges(
+	ranges: &BTreeMap<u64, track::Range>,
+	resolved: &BTreeMap<u64, Resolved>,
+) -> BTreeMap<u64, track::Range> {
+	ranges
+		.iter()
+		.filter(|(key, range)| resolved.contains_key(key) || range.time().is_none())
+		.map(|(key, range)| (*key, *range))
+		.collect()
+}
+
+/// The history budgets a pending time start still gives from the highest known group at or below
+/// its time through the range's end. Groups below that floor are judged by the other ranges alone.
+pub(super) fn gap_history_layers(
+	ranges: &BTreeMap<u64, track::Range>,
+	resolved: &BTreeMap<u64, Resolved>,
+	mut groups: Vec<u64>,
+	latest: Option<u64>,
+) -> Vec<(Duration, Cover)> {
+	groups.sort_unstable();
+	groups.dedup();
+	ranges
+		.iter()
+		.filter_map(|(key, range)| {
+			if resolved.contains_key(key) {
+				return None;
+			}
+			let time = range.time()?;
+			let floor = groups
+				.partition_point(|group| *group <= time)
+				.checked_sub(1)
+				.map_or(0, |index| groups[index]);
+			let floor = latest
+				.filter(|latest| *latest <= time)
+				.map_or(floor, |latest| floor.max(latest));
+			let end = range.end.unwrap_or(u64::MAX);
+			if floor > end {
+				return None;
+			}
+			let mut cover = Cover::default();
+			cover.add(floor..=end, 1);
+			Some((Duration::MAX, cover))
+		})
+		.collect()
 }

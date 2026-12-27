@@ -6,7 +6,7 @@ Eliminate redundant `klaw` `.find(...)` passes that re-search the same initial s
 
 Public API: none. Wire: none.
 
-Non-goals: files already cleaned up in [Migrate workspace model checkers to klaw 0.7](/quest/0.22.x/klaw-0-7.md) (`rs/moq-net/src/model/resume/test/stale_model.rs`, `rs/kixel-net/src/route/relay/tests/copies.rs`, `rs/moq-net/src/lite/subscriber/tests/relay_model.rs`, and `rs/test-env/src/schedule.rs`); standalone `.find()` calls with no paired `.check()`/`.live()` on the same initial state (specifically `rs/moq-net/src/reconnect/model/tests.rs`, which runs a single `.find()` to build a replay starting state).
+Non-goals: files the `klaw 0.7` migration already cleaned up (`rs/moq-net/src/model/resume/test/stale_model.rs`, `rs/kixel-net/src/route/relay/tests/copies.rs`, `rs/moq-net/src/lite/subscriber/tests/relay_model.rs`, and `rs/test-env/src/schedule.rs`); standalone `.find()` calls with no paired `.check()`/`.live()` on the same initial state (specifically `rs/moq-net/src/reconnect/model/tests.rs`, which runs a single `.find()` to build a replay starting state).
 
 ## Plan
 

@@ -1,5 +1,6 @@
 //! Watching the media track, from binding it to its end, for the groups a rendition lists.
 
+use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::task::{Poll, ready};
@@ -105,15 +106,32 @@ impl Probe {
 }
 
 impl Rendition {
+	/// Fetch a whole group for the index.
 	pub(super) fn probe(
 		&self,
 		track: &moq_net::track::Consumer,
 		start: u64,
 		reason: &'static str,
 	) -> kio::Pending<moq_net::track::Fetching> {
+		self.probe_with(track, start, reason, moq_net::group::Fetch::default())
+	}
+
+	/// Fetch a group's first frame alone for the index, leaving the rest of it upstream.
+	pub(super) fn probe_first(&self, track: &moq_net::track::Consumer, start: u64, reason: &'static str) -> Probe {
+		let options = moq_net::group::Fetch::default().with_frame_limit(NonZeroU64::MIN);
+		Probe::Fetch(self.probe_with(track, start, reason, options).into_inner())
+	}
+
+	fn probe_with(
+		&self,
+		track: &moq_net::track::Consumer,
+		start: u64,
+		reason: &'static str,
+		options: moq_net::group::Fetch,
+	) -> kio::Pending<moq_net::track::Fetching> {
 		let probes = self.probes.fetch_add(1, Ordering::Relaxed) + 1;
 		tracing::debug!(track = %self.track(), start, reason, probes, "probing media for the HLS index");
-		track.fetch_group(start, None)
+		track.fetch_group(start, options)
 	}
 }
 
@@ -586,7 +604,7 @@ impl WatchMedia {
 							return Poll::Ready(Ok(WatchEnd::Ended));
 						};
 						self.step = Step::Marker(
-							Probe::Fetch(rendition.probe(track, group.start, "marker").into_inner()),
+							rendition.probe_first(track, group.start, "marker"),
 							Box::new(group.clone()),
 							*format,
 							*header,

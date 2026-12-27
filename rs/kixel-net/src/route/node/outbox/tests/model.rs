@@ -1,7 +1,7 @@
 //! Give each flush to an uncoalesced reference reader and a slow writer.
 //! The latter may send any prefix before the next flush or mute.
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 use super::*;
 
@@ -258,31 +258,25 @@ impl Model {
 
 impl Machine for Model {
 	type Event = Event;
-	type Output = &'static str;
 
-	fn step(&mut self, event: Event, out: &mut Vec<Self::Output>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
 		if let Event::Flush(n) = event {
-			self.sent += n;
+			next.sent += n;
 		}
-		self.trace.push(event);
-		match self.replay() {
-			Ok(pending) => self.pending = pending,
-			Err(rule) => out.push(rule),
+		next.trace.push(event);
+		match next.replay() {
+			Ok(pending) => next.pending = pending,
+			Err(rule) => cx.rule(Err(rule)),
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend((1..=self.script.len() - self.sent).map(Event::Flush));
 		if self.pending {
 			out.extend([Event::Pop, Event::Mute]);
 		}
-	}
-
-	fn transition(&self, _: &Event, _: &Self, out: &[Self::Output]) -> Result<(), &'static str> {
-		out.first().map_or(Ok(()), |rule| Err(*rule))
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -293,11 +287,10 @@ impl Explore for Model {
 impl Fair for Model {
 	type Class = ();
 
-	fn fairness(&self, event: &Event) -> Option<()> {
-		(*event == Event::Pop).then_some(())
-	}
-	fn strong(_: &()) -> bool {
-		false
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<()>>) {
+		if *event == Event::Pop {
+			out.push(Fairness::Weak(()));
+		}
 	}
 }
 
@@ -347,7 +340,7 @@ fn coalesced_snapshots() {
 		use Event::{Flush, Mute, Pop};
 		let witness = |prefix: &[Event]| {
 			klaw::checker(init.clone())
-				.find(|s, _| s.trace == prefix)
+				.find(|s| s.trace == prefix)
 				.unwrap()
 				.expect("interleaved writer")
 				.replay()
@@ -364,7 +357,7 @@ fn coalesced_snapshots() {
 			assert!(witness(&[Flush(1), Pop, Flush(2), Pop]).pending);
 		}
 		klaw::checker(init.clone())
-			.find(|s, _| s.sent == script.len() && !s.pending && !s.trace.contains(&Mute))
+			.find(|s| s.sent == script.len() && !s.pending && !s.trace.contains(&Mute))
 			.unwrap()
 			.expect("unmuted writer caught up");
 		klaw::checker(init)

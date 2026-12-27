@@ -2,7 +2,8 @@
 //!
 //! A table is read as a prefix of its object, so a reader of frame headers downloads no more than
 //! [`TABLE_READ`] or as much again as the table, whatever media follows it. Payloads are read a run
-//! of neighbouring groups at a time and cached by group.
+//! of neighbouring groups at a time and cached by group, or a run of one group's frames at a time
+//! for a reader that stops short of the rest.
 
 use std::collections::BTreeMap;
 use std::ops;
@@ -14,7 +15,7 @@ use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 
 use super::Shared;
 use super::index::{self, Index, Start};
-use crate::layout::Table;
+use crate::layout::{Header, Table};
 use crate::{Error, Result};
 
 /// The first bytes read of an object for its table. An object names its table's length nowhere,
@@ -320,6 +321,62 @@ async fn read_indexed<S: ObjectStore>(
 		object.payloads.append(&mut fetched);
 	}
 	Ok(())
+}
+
+/// The frames `wanted` of the entry at `position`, by their place in it, for a reader that takes no
+/// more of the group: from its payload if that was read or cached, else a GET of just their bytes,
+/// which the cache leaves out since it holds only whole payloads. `None` once the object is gone.
+pub(super) async fn read_frames<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	object: &Object,
+	position: usize,
+	wanted: ops::Range<usize>,
+) -> Result<Option<Vec<Frame>>> {
+	if shared.is_pruned(index, object.start) {
+		return Ok(None);
+	}
+	let read = read_frames_indexed(shared, object, position, wanted).await;
+	settle(shared, index, &object.path, object.start, read).await
+}
+
+async fn read_frames_indexed<S: ObjectStore>(
+	shared: &Shared<S>,
+	object: &Object,
+	position: usize,
+	wanted: ops::Range<usize>,
+) -> Result<Vec<Frame>> {
+	let entry = &object.table.entries[position];
+	let size = |headers: &[Header]| headers.iter().map(|header| header.size).sum::<u64>();
+	let from = size(&entry.frames[..wanted.start]);
+	let headers = &entry.frames[wanted];
+	let bytes = from..from + size(headers);
+	let held = object.payloads.get(&position).cloned().or_else(|| {
+		match shared.cache.get(&Key::Group(object.path.clone(), entry.sequence)) {
+			Some(Cached::Group(payload)) => Some(payload),
+			_ => None,
+		}
+	});
+	let mut payload = match held {
+		Some(payload) => payload.slice(bytes.start as usize..bytes.end as usize),
+		None if bytes.is_empty() => Bytes::new(),
+		None => {
+			let stored = entry.payload.start + bytes.start..entry.payload.start + bytes.end;
+			let got = shared.store.inner().get_range(&object.path, stored).await?;
+			if got.len() as u64 != bytes.end - bytes.start {
+				return Err(Error::Table);
+			}
+			got
+		}
+	};
+	Ok(headers
+		.iter()
+		.map(|header| Frame {
+			timestamp: header.timestamp,
+			size: header.size,
+			payload: Some(payload.split_to(header.size as usize)),
+		})
+		.collect())
 }
 
 /// What `read`, of the indexed object starting at `start`, comes to: `None` once retention took

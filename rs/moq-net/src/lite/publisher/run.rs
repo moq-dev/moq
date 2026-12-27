@@ -2740,19 +2740,7 @@ impl TrackRun {
 		self.ctx.steer_current();
 		let covers = self.covering(key);
 		let (policy, _) = self.ctx.steer_seen.serving(&covers.frontier, None);
-		let rank = match &self.ctx.group {
-			Some(_) => Rank::Group,
-			// The subscribe id scopes the group tie-break: one queue serves every
-			// subscription on the session, and only groups of the same one may be
-			// ranked against each other by key, in that subscription's order.
-			None => Rank::Queue(
-				self.ctx.priority.insert(
-					Priority::new(policy.priority, self.ctx.id, key)
-						.with_publisher(self.ctx.publisher)
-						.with_order(policy.order),
-				),
-			),
-		};
+		let rank = self.ctx.rank(key, policy);
 		let mut ctx = self.ctx.group_context();
 		ctx.groups = self.groups.clone();
 		debug_assert!(self.opening.is_none(), "one group waits for stream credit at a time");

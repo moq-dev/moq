@@ -7,7 +7,7 @@
 //! stream, as the driver that owns it does.
 use super::accounting::Incoming;
 use super::*;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -192,15 +192,14 @@ impl TailRun {
 
 impl Machine for TailRun {
 	type Event = Event;
-	type Output = ();
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.events.push(event);
-		kio::clock::sim::run_seeded(0, self.replay());
+
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.events.push(event);
+		kio::clock::sim::run_seeded(0, next.replay());
 		Ok(())
 	}
-}
 
-impl Explore for TailRun {
 	fn quiet(&self) -> Result<(), &'static str> {
 		let torn = self
 			.events
@@ -248,6 +247,6 @@ fn skips_and_teardown_release_their_writers() {
 		&[Header, Fin, Skip],
 		&[Header, Abort],
 	] {
-		assert!(search().find(|m, _| m.events == trace).unwrap().is_some(), "{trace:?}");
+		assert!(search().find(|m| m.events == trace).unwrap().is_some(), "{trace:?}");
 	}
 }

@@ -1572,6 +1572,8 @@ export class Consumer {
 	#expired?: Expired;
 	// Closed by its reader, which ends it whatever is left unread.
 	#released = false;
+	// Where its reads end cleanly, for a fetch of the group's first frames alone (see `#reach`).
+	#cap?: number;
 	// The clean close of the group this read looked past, or ended at (see `#continues`).
 	#close?: Close;
 	// Frame reads still out, which end the group at a close that stands once the budget gives up.
@@ -1936,11 +1938,12 @@ export class Consumer {
 		return true;
 	}
 
-	// End the group for good where a copy closed it.
-	#endClosed(): void {
+	// End the group for good where a copy closed it, or where this read stops `short` of the frames
+	// its copy still holds.
+	#endClosed(short = false): void {
 		this.#close = { kind: "final" };
 		const left = this.#state;
-		if (left.closed.peek() !== null || left.total.peek() < this.#index()) {
+		if (short || left.closed.peek() !== null || left.total.peek() < this.#index()) {
 			// The copy read since did not end there.
 			this.#state = this.#after();
 			this.#state.closed.set(null);
@@ -2080,6 +2083,10 @@ export class Consumer {
 		hooks.groupFilled = (group) => group.#state.filled;
 		hooks.groupFailed = (group) => group.#failed();
 		hooks.groupShed = (group) => group.#state.shed;
+		hooks.capGroup = (group, end) => {
+			group.#cap = end;
+			group.#reach();
+		};
 		hooks.recoverGroup = (group, recover) => {
 			group.#recover = recover;
 			// A front serving another front attaches its recovery after the inner one handed the
@@ -2134,6 +2141,25 @@ export class Consumer {
 			}),
 		);
 		return true;
+	}
+
+	// Whether it read every frame below its cap, so nothing past it is read. Headers a finished
+	// metadata read kept back still count as unread.
+	#capped(): boolean {
+		return this.#cap !== undefined && (this.#headers?.first?.index ?? this.#index()) >= this.#cap;
+	}
+
+	// Let go of the group once every frame below the cap arrived, as if it finished there: what
+	// follows is not this reader's, so its failure, or an end it never declares, changes nothing.
+	#reach(): void {
+		if (!this.#capped() || this.#verdict.peek() || this.#released) return;
+		// The last frame is still arriving on this copy, or on the one that continues it.
+		const streamed = this.#streamed;
+		if (streamed && streamed.done.peek() !== null) {
+			streamed.done.changed(() => this.#reach());
+			return;
+		}
+		this.#endClosed(this.#bufferedFrames().length > 0);
 	}
 
 	// Fail this reader with `error`, unless it already failed: the first verdict stands.
@@ -2367,7 +2393,12 @@ export class Consumer {
 		compressed = false,
 		take: "whole" | "collect" | "stream" | "header" = "whole",
 	): ReadGroupFrame | undefined {
-		if (take === "header" && this.#headers?.length) return this.#headers.shift();
+		if (this.#capped()) return undefined;
+		if (take === "header" && this.#headers?.length) {
+			const header = this.#headers.shift();
+			this.#reach();
+			return header;
+		}
 		if (this.#aboard) this.#handOver();
 		this.#state.raw = compressed;
 		const frames = this.#bufferedFrames();
@@ -2380,6 +2411,7 @@ export class Consumer {
 			this.#state.index = this.#delivered = pending.index + 1;
 			this.#refresh();
 			this.#state.charge?.touch();
+			this.#reach();
 			const { timestamp, size } = pending.info;
 			return { index: pending.index, frame: { timestamp, payload: EMPTY }, inflated: size };
 		}
@@ -2406,6 +2438,7 @@ export class Consumer {
 									joining: take === "collect",
 								})
 						: undefined;
+				this.#reach();
 				return { index, frame: front, chunks: makeFrameConsumer(index, front, resume) };
 			}
 			if (!this.#ready()) return undefined;
@@ -2430,6 +2463,7 @@ export class Consumer {
 		this.#delivered = index + 1;
 		this.#refresh();
 		this.#state.charge?.took(index + 1);
+		this.#reach();
 		return { index, frame, inflated: buffered instanceof Header ? buffered.size : slice?.inflated };
 	}
 
@@ -2437,6 +2471,7 @@ export class Consumer {
 	get done(): boolean {
 		return (
 			this.#verdict.peek() !== undefined ||
+			this.#capped() ||
 			(this.#bufferedFrames().length === 0 && (this.#released || this.#settled()))
 		);
 	}
@@ -2492,6 +2527,7 @@ export class Consumer {
 				this.#abandon();
 				return;
 			}
+			if (this.#capped()) return;
 			if (this.#aboard) this.#handOver();
 			if (this.#ready()) return;
 			const closed = this.#state.closed.peek();
@@ -2574,6 +2610,7 @@ export class Consumer {
 				this.#abandon();
 				throw verdict;
 			}
+			if (this.#capped()) return undefined;
 
 			// A whole read streams a frame still being written into its own buffer, rather
 			// than waiting for it whole while the group sheds its head.
@@ -2729,6 +2766,7 @@ export class Consumer {
 					this.#adopt(attempt.candidate as Consumer, "stream", attempt.route);
 					attempt.stop(true);
 					keep = true;
+					this.#reach();
 					return next;
 				}
 				// A refused replay no longer has a header reader watching its delay budget.

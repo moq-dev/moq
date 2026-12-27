@@ -74,6 +74,11 @@ struct Queue<K, D> {
 	next: Option<K>,
 	/// The order of every queued datagram by its counter, so the oldest is the last.
 	datagrams: BTreeMap<u64, i64>,
+	/// Frame bytes of `datagrams`.
+	datagram_bytes: usize,
+	/// What `datagram_bytes` has to fall under for [`Schedule::take_drained`] to say so, once.
+	/// Zero while nobody asked.
+	low: usize,
 }
 
 impl<K: Copy, D> Queue<K, D> {
@@ -82,6 +87,8 @@ impl<K: Copy, D> Queue<K, D> {
 			items: BTreeMap::new(),
 			next: None,
 			datagrams: BTreeMap::new(),
+			datagram_bytes: 0,
+			low: 0,
 		}
 	}
 
@@ -125,7 +132,10 @@ impl<K: Copy, D> Queue<K, D> {
 	fn take_datagram(&mut self, recency: u64) -> (D, usize) {
 		let order = self.datagrams.remove(&recency).expect("datagram is queued");
 		match self.items.remove(&(order, true, recency)) {
-			Some(Item::Datagram(datagram, size)) => (datagram, size),
+			Some(Item::Datagram(datagram, size)) => {
+				self.datagram_bytes -= size;
+				(datagram, size)
+			}
 			_ => unreachable!("an indexed datagram is queued"),
 		}
 	}
@@ -188,6 +198,8 @@ pub(super) struct Schedule<K, D> {
 	victims: BTreeSet<Victim>,
 	/// Datagram bytes held against the shared budget.
 	datagram_bytes: usize,
+	/// Whether a queue fell under its [`Queue::low`] since [`Self::take_drained`].
+	drained: bool,
 	/// How many queued datagrams have each frame size, so the smallest is the first.
 	frames: BTreeMap<usize, usize>,
 	/// Streams queued, not counting one between [`Self::pop`] and [`Self::sent`].
@@ -215,6 +227,7 @@ impl<K: Copy, D> Schedule<K, D> {
 			recency: u64::MAX,
 			victims: BTreeSet::new(),
 			datagram_bytes: 0,
+			drained: false,
 			frames: BTreeMap::new(),
 			streams: 0,
 			deferred: Vec::new(),
@@ -238,6 +251,23 @@ impl<K: Copy, D> Schedule<K, D> {
 	/// Frame bytes held by queued datagrams.
 	pub(super) fn datagram_bytes(&self) -> usize {
 		self.datagram_bytes
+	}
+
+	/// Whether the datagrams of `group`, or the ungrouped ones, hold less than `limit` frame
+	/// bytes. When not, [`Self::take_drained`] says once they do.
+	pub(super) fn is_drained(&mut self, group: Option<usize>, limit: usize) -> bool {
+		let queue = self.queue(group);
+		if queue.datagram_bytes < limit {
+			return true;
+		}
+		queue.low = queue.low.max(limit);
+		false
+	}
+
+	/// Whether some queue [`Self::is_drained`] refused may have drained since the last call.
+	#[inline]
+	pub(super) fn take_drained(&mut self) -> bool {
+		std::mem::take(&mut self.drained)
 	}
 
 	#[cfg(test)]
@@ -444,6 +474,7 @@ impl<K: Copy, D> Schedule<K, D> {
 			.items
 			.insert((order, true, recency), Item::Datagram(datagram, frame));
 		queue.datagrams.insert(recency, order);
+		queue.datagram_bytes += frame;
 		self.datagram_bytes += frame;
 		*self.frames.entry(frame).or_default() += 1;
 		self.index(group);
@@ -618,7 +649,12 @@ impl<K: Copy, D> Schedule<K, D> {
 	/// Dequeue a datagram, leaving the round robin with the group's last item.
 	fn remove_datagram(&mut self, group: Option<usize>, recency: u64) -> D {
 		self.unindex(group);
-		let (datagram, frame) = self.queue(group).take_datagram(recency);
+		let queue = self.queue(group);
+		let (datagram, frame) = queue.take_datagram(recency);
+		if queue.datagram_bytes < queue.low {
+			queue.low = 0;
+			self.drained = true;
+		}
 		self.datagram_bytes -= frame;
 		if let btree_map::Entry::Occupied(mut count) = self.frames.entry(frame) {
 			*count.get_mut() -= 1;
@@ -1027,6 +1063,87 @@ mod tests {
 		assert_eq!(sim.schedule.datagram_bytes(), 100);
 		assert!(sim.schedule.is_clean());
 		assert_eq!(sim.drain(), [kept]);
+	}
+
+	/// A queue says once that it fell under what was asked, whether its datagrams were sent,
+	/// evicted, or dropped, and whatever other queues hold.
+	#[test]
+	fn a_queue_says_once_that_it_drained() {
+		let mut sim = Sim::new();
+		let (low, high) = (sim.schedule.open_group(0), sim.schedule.open_group(1));
+		assert!(sim.schedule.is_drained(Some(low), 200));
+		for group in [Some(low), Some(low), Some(high), None] {
+			sim.datagram(group, 0, 100, usize::MAX);
+		}
+		assert!(!sim.schedule.is_drained(Some(low), 200));
+		assert!(sim.schedule.is_drained(Some(high), 200));
+
+		// The ungrouped datagram and the higher group's go first, which is none of its business.
+		for drained in [false, false, true, false] {
+			sim.step(1000).unwrap();
+			assert_eq!(sim.schedule.take_drained(), drained);
+		}
+
+		// Evicted by another group's.
+		sim.datagram(Some(low), 0, 100, 100);
+		assert!(!sim.schedule.is_drained(Some(low), 100));
+		sim.datagram(Some(high), 0, 100, 100);
+		assert!(sim.schedule.take_drained());
+		assert!(sim.schedule.is_drained(Some(low), 100));
+
+		// Dropped, by whichever limit is the first to be met.
+		assert!(!sim.schedule.is_drained(Some(high), 50));
+		assert!(!sim.schedule.is_drained(Some(high), 1));
+		assert!(sim.schedule.retain_datagrams(|_| false));
+		assert!(sim.schedule.take_drained());
+		assert!(!sim.schedule.take_drained());
+	}
+
+	/// Against a model that recounts each queue: whoever was refused hears no later than its queue
+	/// fell under its limit, over random sends, evictions, and drops.
+	#[test]
+	fn nobody_refused_misses_the_drain() {
+		use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+		for seed in 0..200 {
+			let mut rng = StdRng::seed_from_u64(seed);
+			let mut sim = Sim::new();
+			let queues: Vec<_> = [None]
+				.into_iter()
+				.chain((0..3).map(|priority| Some(sim.schedule.open_group(priority))))
+				.collect();
+			let mut parked: Vec<(Option<usize>, usize)> = Vec::new();
+			for _ in 0..200 {
+				let group = queues[rng.random_range(0..queues.len())];
+				match rng.random_range(0..8) {
+					0..=3 => drop(sim.datagram(group, 0, rng.random_range(1..100), 600)),
+					4 | 5 => drop(sim.step(1000)),
+					6 => {
+						let limit = rng.random_range(1..300);
+						if !sim.schedule.is_drained(group, limit) {
+							parked.push((group, limit));
+						}
+					}
+					_ => {
+						let most = rng.random_range(1..100);
+						sim.schedule.retain_datagrams(|(_, bytes)| *bytes <= most);
+					}
+				}
+				if sim.schedule.take_drained() {
+					// All are woken, and those refused again park again.
+					parked.retain(|&(group, limit)| !sim.schedule.is_drained(group, limit));
+				}
+				for &(group, limit) in &parked {
+					let held: usize = (sim.schedule.queue(group).items.values())
+						.map(|item| match item {
+							Item::Datagram(_, frame) => *frame,
+							Item::Stream(_) => 0,
+						})
+						.sum();
+					assert!(held >= limit, "seed {seed}: {group:?} holds {held}, under {limit}");
+				}
+			}
+		}
 	}
 
 	/// Looking at the datagram next in line, which turns the round robin, never changes what goes

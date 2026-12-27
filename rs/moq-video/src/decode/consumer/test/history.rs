@@ -123,7 +123,7 @@ impl History for Video<'_> {
 		}
 	}
 
-	fn replay(&self, ops: &[Op]) -> Result<Vec<Item>, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Vec<Item>, Disabled> {
 		let items = self.runtime.block_on(self.run(ops));
 		let mut expected = vec![Item::Frame(100)];
 		if self.start == Start::Oldest {
@@ -155,9 +155,11 @@ fn lifecycle() {
 		runtime: &runtime,
 	};
 	for start in [Start::Oldest, Start::Latest] {
-		klaw::history(video(start), 3).check().unwrap();
+		klaw::history(video(start)).up_to(3).check().unwrap();
 	}
-	klaw::history(video(Start::Oldest), 2)
+	klaw::history(video(Start::Oldest))
+		.up_to(2)
 		.find(|_, items| items.ends_with(&[Item::End(200), Item::Frame(300)]))
-		.unwrap();
+		.unwrap()
+		.expect("a frame after an end");
 }

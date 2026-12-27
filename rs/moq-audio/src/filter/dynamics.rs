@@ -3,10 +3,16 @@
 //! Every one of them detects on the loudest channel of each frame and applies
 //! one gain to all channels, so a stereo image never shifts.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::{Compressor, Duck, Filter, Gate, Limiter, Stage, amplitude};
-use crate::dynamics::{LimiterStage, coefficient, frames, peak};
+
+/// The one-pole coefficient that covers about 63% of a step in `time`.
+fn coefficient(time: Duration, sample_rate: u32) -> f32 {
+	let samples = time.as_secs_f32() * sample_rate as f32;
+	if samples < 1.0 { 0.0 } else { (-1.0 / samples).exp() }
+}
 
 /// How far a linear ramp moves per frame to cross `0.0..=1.0` in `time`.
 fn step(time: Duration, sample_rate: u32) -> f32 {
@@ -14,11 +20,23 @@ fn step(time: Duration, sample_rate: u32) -> f32 {
 	if samples < 1.0 { 1.0 } else { 1.0 / samples }
 }
 
+fn frames(time: Duration, sample_rate: u32) -> usize {
+	(time.as_secs_f64() * f64::from(sample_rate)).round() as usize
+}
+
+/// The loudest sample of one frame.
+fn peak(frame: &[f32]) -> f32 {
+	frame.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+}
+
 /// How fast the gate's level detector falls after a peak.
 ///
 /// Long enough to ride over the troughs of a low voice's waveform, short
 /// enough that the hold, not the detector, decides when the gate closes.
 pub(super) const GATE_DECAY: Duration = Duration::from_millis(20);
+
+/// How far ahead the limiter looks, which is also the delay it adds.
+const LOOKAHEAD: Duration = Duration::from_millis(5);
 
 impl Gate {
 	pub(super) fn build(&self, sample_rate: u32, channels: usize) -> GateStage {
@@ -185,22 +203,95 @@ impl Stage for CompressorStage {
 
 impl Limiter {
 	pub(super) fn build(&self, sample_rate: u32, channels: usize) -> LimiterStage {
-		LimiterStage::new(sample_rate, channels, amplitude(self.threshold_db), self.release)
+		let window = frames(LOOKAHEAD, sample_rate).max(1);
+		LimiterStage {
+			sample_rate,
+			channels,
+			settings: self.clone(),
+			threshold: amplitude(self.threshold_db),
+			release: coefficient(self.release, sample_rate),
+			window,
+			delay: std::iter::repeat_n(0.0, (window - 1) * channels).collect(),
+			minimums: VecDeque::with_capacity(window),
+			frame: 0,
+			held: 1.0,
+			recent: std::iter::repeat_n(1.0, window).collect(),
+			sum: window as f64,
+		}
 	}
+}
+
+/// A lookahead limiter that cannot overshoot.
+///
+/// Each frame needs a gain of at most `threshold / peak`. The stage takes the
+/// minimum of that need over the lookahead window, lets it recover at the
+/// release rate, and then averages it over a window of the same length. Every
+/// gain in the average that lands on a peak's frame was already no more than
+/// the peak needs, so the average is too, and the gain glides down across the
+/// window instead of stepping.
+pub(super) struct LimiterStage {
+	sample_rate: u32,
+	channels: usize,
+	settings: Limiter,
+	threshold: f32,
+	release: f32,
+	/// Lookahead in frames.
+	window: usize,
+	/// Interleaved samples waiting `window - 1` frames for their gain.
+	delay: VecDeque<f32>,
+	/// The ascending minima of the needed gain over the window, by frame.
+	minimums: VecDeque<(u64, f32)>,
+	frame: u64,
+	/// The needed gain after release smoothing.
+	held: f32,
+	/// The last `window` held gains, and their sum.
+	recent: VecDeque<f32>,
+	sum: f64,
 }
 
 impl Stage for LimiterStage {
 	fn process(&mut self, block: &mut Vec<f32>) {
-		LimiterStage::process(self, block);
+		let window = self.window as u64;
+		for frame in block.chunks_exact_mut(self.channels) {
+			let peak = peak(frame);
+			let need = if peak > self.threshold {
+				self.threshold / peak
+			} else {
+				1.0
+			};
+			while self.minimums.back().is_some_and(|&(_, gain)| gain >= need) {
+				self.minimums.pop_back();
+			}
+			self.minimums.push_back((self.frame, need));
+			while self.minimums.front().is_some_and(|&(at, _)| at + window <= self.frame) {
+				self.minimums.pop_front();
+			}
+			let minimum = self.minimums.front().map_or(1.0, |&(_, gain)| gain);
+			self.held = minimum.min(1.0 - (1.0 - self.held) * self.release);
+			self.recent.push_back(self.held);
+			self.sum += f64::from(self.held);
+			self.sum -= f64::from(self.recent.pop_front().unwrap_or(1.0));
+			let gain = (self.sum / self.window as f64) as f32;
+			self.frame += 1;
+
+			self.delay.extend(frame.iter().copied());
+			for sample in frame {
+				let delayed = self.delay.pop_front().unwrap_or(0.0);
+				// Rounding in the running sum is the only way past the ceiling.
+				*sample = (delayed * gain).clamp(-self.threshold, self.threshold);
+			}
+		}
 	}
 
 	fn latency(&self) -> usize {
-		LimiterStage::latency(self)
+		self.window - 1
 	}
 
 	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Limiter(limiter) = filter else { return false };
-		self.configure(amplitude(limiter.threshold_db), limiter.release);
+		self.threshold = amplitude(limiter.threshold_db);
+		self.release = coefficient(limiter.release, self.sample_rate);
+		self.settings = limiter.clone();
 		true
 	}
 }

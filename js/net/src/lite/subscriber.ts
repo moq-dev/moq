@@ -2362,8 +2362,15 @@ export class Subscriber {
 	 * `(broadcast, consumed, track)`: true when the active subscription hasn't accounted for `key`
 	 * yet (so unioning transfers at most 1 wire copy) or still caches `key` intact. False when `key`
 	 * was already dropped, reset, or evicted on that subscription (must use one-shot SUBSCRIBE + FIN).
+	 * A `limited` fetch takes only a group already held, since a subscription would bring all of it.
 	 */
-	canDeduplicateFetch(broadcast: Path.Valid, consumed: Consumed, track: string, key: bigint): boolean {
+	canDeduplicateFetch(
+		broadcast: Path.Valid,
+		consumed: Consumed,
+		track: string,
+		key: bigint,
+		limited: boolean,
+	): boolean {
 		for (const entry of this.#subscribes.values()) {
 			if (
 				!("fillGroup" in entry) &&
@@ -2379,6 +2386,7 @@ export class Subscriber {
 					for (const read of entry.reading ?? []) if (read.key === key && "lost" in read) return false;
 					return true;
 				}
+				if (limited) continue;
 				const largest = entry.track.largest()?.group;
 				if (largest !== undefined && key <= largest && !entry.tail.isSpent(key)) return true;
 			}
@@ -2410,16 +2418,24 @@ export class Subscriber {
 		// A minted identity is an object, which JSON prints as {}, so key on its text and flag.
 		const pin = identity === undefined ? null : [Identity.text(identity), Identity.isMinted(identity)];
 		const frameStart = options.frameStart ?? 0;
-		const slot = JSON.stringify([consumed.id, broadcast, pin, track, String(key), frameStart]);
-		let entry = this.#fetches.get(slot);
+		const { frameLimit } = options;
+		const slotOf = (limit: number | null) =>
+			JSON.stringify([consumed.id, broadcast, pin, track, String(key), frameStart, limit]);
+		const slot = slotOf(frameLimit ?? null);
+		// A fetch of the whole group brings the first frames too, but never the other way around.
+		const joinable = (slot: string) => {
+			const entry = this.#fetches.get(slot);
+			return entry?.group.closed.peek() === undefined ? entry : undefined;
+		};
+		let entry = joinable(slot) ?? joinable(slotOf(null));
 		let consumer: netGroup.Consumer;
-		if (entry && entry.group.closed.peek() === undefined) {
+		if (entry) {
 			consumer = entry.group.mirror();
 		} else {
 			const group = new netGroup.Producer(key);
 			hooks.startGroup(group, frameStart);
 			consumer = group.mirror();
-			const accepted = this.#runFetchSubscribe(broadcast, consumed, track, key, options.priority ?? 0, group);
+			const accepted = this.#runFetchSubscribe(broadcast, consumed, track, group, options);
 			// Counted beside, so what waits on `accepted` sees it settle no later than before.
 			this.#work.track(accepted).catch(() => {});
 			entry = { group, accepted };
@@ -2428,6 +2444,7 @@ export class Subscriber {
 				if (this.#fetches.get(slot)?.group === group) this.#fetches.delete(slot);
 			});
 		}
+		if (frameLimit !== undefined) hooks.capGroup(consumer, frameLimit);
 
 		try {
 			await untilAborted(entry.accepted, options.signal);
@@ -2441,14 +2458,16 @@ export class Subscriber {
 	// Lite-07: one-shot bounded SUBSCRIBE([Position(key, frame), Position(key + 1, 0))) + immediate
 	// subscriber FIN alongside TRACK (1 RTT), delivering the incoming uni Group Stream directly
 	// into `group`, from the frame it starts at: the first missing frame for a recovery or flight.
+	// A `frameLimit` ends it at Position(key, frameLimit) instead, which the publisher closes with a
+	// bare FIN. Only readers capped there read that copy, so nothing takes it for the whole group.
 	async #runFetchSubscribe(
 		broadcast: Path.Valid,
 		consumed: Consumed,
 		trackName: string,
-		key: bigint,
-		priority: number,
 		group: netGroup.Producer,
+		{ priority = 0, frameLimit }: FetchOptions,
 	): Promise<void> {
+		const key = group.start;
 		const refused = unauthorized(broadcast);
 		const id = this.#subscribeNext++;
 		const pending = Promise.withResolvers<FetchEntry | undefined>();
@@ -2497,7 +2516,10 @@ export class Subscriber {
 				withPolicy(
 					{
 						start: { absolute: key, frame: hooks.groupOffset(group) },
-						end: { absolute: key + 1n, frame: 0 },
+						end:
+							frameLimit === undefined
+								? { absolute: key + 1n, frame: 0 }
+								: { absolute: key, frame: frameLimit },
 					},
 					{ priority, order: "ascending" },
 				),
@@ -2717,7 +2739,7 @@ export class Subscriber {
 		}
 		if (!group) return;
 		// Its riders see how it ends through the copy itself.
-		const flight = this.#runFetchSubscribe(broadcast, consumed, copy.track.name, key, priority, group);
+		const flight = this.#runFetchSubscribe(broadcast, consumed, copy.track.name, group, { priority });
 		void this.#work.track(flight).catch(() => {});
 	}
 
@@ -4529,7 +4551,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 			// wire cannot ask, is served only from the cache, as in Rust. Older drafts have no fill.
 			fetchGroup: hasRanges(subscriber.version)
 				? (name, key, options) => {
-						if (baseFetchGroup && subscriber.canDeduplicateFetch(path, consumed, name, key)) {
+						const limited = options?.frameLimit !== undefined;
+						if (baseFetchGroup && subscriber.canDeduplicateFetch(path, consumed, name, key, limited)) {
 							return baseFetchGroup(name, key, options);
 						}
 						return subscriber.fetchGroup(path, name, key, options, consumed);

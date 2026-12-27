@@ -1,8 +1,8 @@
 //! Datagram flows, dialed and granted as tunnels are.
 
-use std::{sync::Arc, task::Poll};
+use std::{collections::VecDeque, sync::Arc, task::Poll, time::Duration};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use kio::clock::{now, sim};
 use kixel_net::{
 	NodeId,
@@ -11,8 +11,9 @@ use kixel_net::{
 	link::{self, Accept, Attach, CloseCode, Link, ResetCode, Service},
 	stream::{Claim, Error, Metadata, RefuseCode, Role},
 	transport::{
+		Address,
 		memory::{self, RecvStream, SendStream, Session},
-		poll::{RecvStream as _, SendStream as _, Session as _},
+		poll::{self, RecvStream as _, SendStream as _, Session as _},
 	},
 };
 
@@ -75,7 +76,7 @@ impl Side {
 		}
 	}
 
-	fn run(self, link: Link<Session>, driver: link::Driver<Session>) -> End {
+	fn run<S: poll::Session>(self, link: Link<S>, driver: link::Driver<S>) -> End<S> {
 		sim::spawn(async move { drop(driver.run().await) });
 		let config = Config::new(self.role).with_limits(self.limits);
 		let service = link.service(Service::Datagram).unwrap();
@@ -85,12 +86,12 @@ impl Side {
 	}
 }
 
-struct End {
-	link: Link<Session>,
+struct End<S: poll::Session = Session> {
+	link: Link<S>,
 	port: Port,
 }
 
-impl End {
+impl<S: poll::Session> End<S> {
 	async fn refused(&self, at: &str) -> RefuseCode {
 		match self.port.dial(dial(at)).unwrap().accepted().await {
 			Err(Error::Refused(code)) => code,
@@ -103,6 +104,10 @@ async fn connect(dialer: Side, listener: Side) -> (End, End) {
 	let mut transport = memory::Config::default();
 	transport.latency = HOP;
 	let (near, far) = memory::pair(transport);
+	connect_over(near, far, dialer, listener).await
+}
+
+async fn connect_over<S: poll::Session>(near: S, far: Session, dialer: Side, listener: Side) -> (End<S>, End) {
 	let (link, driver) = link::connect(near, dialer.config(), now()).unwrap();
 	let dialer = dialer.run(link, driver);
 	let request = Accept::new(far).request().await.unwrap();
@@ -407,4 +412,330 @@ fn a_malformed_flow_fails_the_link() {
 			drop(taking);
 		});
 	}
+}
+
+/// How long a [`Narrow`] link takes to send one datagram, whatever its size.
+const TICK: Duration = Duration::from_millis(1);
+/// Datagrams a [`Narrow`] link queues and still has room for more.
+const ROOM: usize = 4;
+
+/// A session that sends one datagram a [`TICK`] from one queue, as QUIC does on a slow link.
+struct Narrow {
+	inner: Session,
+	queue: kio::Shared<VecDeque<Bytes>>,
+}
+
+impl Narrow {
+	fn new(inner: Session) -> Self {
+		let queue = kio::Shared::new(VecDeque::<Bytes>::new());
+		let (session, held) = (inner.clone(), queue.clone());
+		sim::spawn(async move {
+			loop {
+				held.wait(|held| match held.is_empty() {
+					true => Poll::Pending,
+					false => Poll::Ready(()),
+				})
+				.await;
+				kio::clock::sleep(TICK).await;
+				let Some(mut datagram) = held.lock().pop_front() else {
+					break;
+				};
+				if session.send_datagram_buf(&mut datagram, Default::default()).is_err() {
+					break;
+				}
+			}
+		});
+		Self { inner, queue }
+	}
+}
+
+impl poll::Session for Narrow {
+	type SendStream = SendStream;
+	type RecvStream = RecvStream;
+	type Error = memory::Error;
+
+	fn poll_accept_uni(&self, waiter: &kio::Waiter) -> Poll<Result<RecvStream, memory::Error>> {
+		self.inner.poll_accept_uni(waiter)
+	}
+
+	fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(SendStream, RecvStream), memory::Error>> {
+		self.inner.poll_accept_bi(waiter)
+	}
+
+	fn poll_open_uni(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<SendStream, memory::Error>> {
+		self.inner.poll_open_uni(waiter, options)
+	}
+
+	fn poll_open_bi(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<(SendStream, RecvStream), memory::Error>> {
+		self.inner.poll_open_bi(waiter, options)
+	}
+
+	fn send_group(&self, priority: i64) -> Option<poll::Ungrouped> {
+		self.inner.send_group(priority)
+	}
+
+	fn send_datagram(&self, payload: Bytes, _: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), memory::Error> {
+		let mut queue = self.queue.lock();
+		queue.push_back(payload);
+		assert!(queue.len() <= ROOM, "sent without waiting for room");
+		Ok(())
+	}
+
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		_: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<(), memory::Error>> {
+		if let Poll::Ready(err) = self.inner.poll_closed(waiter) {
+			return Poll::Ready(Err(err));
+		}
+		let room = self.queue.poll(waiter, |queue| match queue.len() < ROOM {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		});
+		room.map(|_| Ok(()))
+	}
+
+	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, memory::Error>> {
+		self.inner.poll_recv_datagram(waiter)
+	}
+
+	fn max_datagram_size(&self) -> usize {
+		self.inner.max_datagram_size()
+	}
+
+	fn protocol(&self) -> Option<&str> {
+		self.inner.protocol()
+	}
+
+	fn address(&self) -> Address {
+		self.inner.address()
+	}
+
+	fn close(&self, code: u32, reason: &str) {
+		self.inner.close(code, reason);
+	}
+
+	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<memory::Error> {
+		self.inner.poll_closed(waiter)
+	}
+}
+
+/// Two ends with a [`Narrow`] link from the first, which holds up to `buffer` bytes for each flow.
+async fn narrow(buffer: usize) -> (End<Narrow>, End, Acceptor) {
+	let (a, b) = (switch(Some(1)), switch(Some(2)));
+	let (near, far) = memory::pair(memory::Config::default());
+	let mut dialer = Side::mesh(&a);
+	dialer.limits.buffer = buffer;
+	let (near, far) = connect_over(Narrow::new(near), far, dialer, Side::mesh(&b)).await;
+	let acceptor = accept(&b, "svc");
+	settle().await;
+	(near, far, acceptor)
+}
+
+/// Datagrams that say which they are, as many as are still there to read.
+fn numbers(flow: &Flow) -> Vec<u32> {
+	std::iter::from_fn(|| match flow.poll_recv(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(Some(mut payload))) => Some(payload.get_u32()),
+		_ => None,
+	})
+	.collect()
+}
+
+/// On a link that floods want more of than it has, each flow gets as much, one that wants less
+/// gets all it wants without waiting behind them, and each loses only its own oldest.
+#[test]
+fn flows_take_turns_on_a_slow_link() {
+	const FLOODS: usize = 3;
+	const TICKS: u32 = 1000;
+	sim::run(async {
+		let (near, _far, acceptor) = narrow(8 * 1024).await;
+		let mut floods = Vec::new();
+		for _ in 0..FLOODS {
+			floods.push(open(&near.port, "svc", &acceptor).await);
+		}
+		let quiet = open(&near.port, "svc", &acceptor).await;
+
+		let sends = async {
+			for tick in 0..TICKS {
+				for (n, (flood, _)) in floods.iter().enumerate() {
+					// Each more than the last, and the first alone more than the link takes.
+					for burst in 0..=n as u32 + 1 {
+						let mut payload = vec![0; 200];
+						payload[..4].copy_from_slice(&(tick * 10 + burst).to_be_bytes());
+						flood.send(payload).unwrap();
+					}
+				}
+				if tick % 20 == 0 {
+					quiet.0.send(Bytes::copy_from_slice(&tick.to_be_bytes())).unwrap();
+				}
+				kio::clock::sleep(TICK).await;
+			}
+		};
+		let start = now();
+		let mut got = vec![Vec::new(); FLOODS];
+		let reads = async {
+			for expected in (0..TICKS).step_by(20) {
+				let mut payload = quiet.1.recv().await.unwrap().unwrap();
+				assert_eq!(payload.get_u32(), expected, "lost or reordered");
+				let took = now() - start.saturating_add(TICK * expected);
+				// What the link had queued, a turn of each flood, and its own.
+				let most = TICK * (ROOM + FLOODS + 1) as u32;
+				assert!(took <= most, "{expected} took {took:?} of {most:?}");
+				for (got, (_, flood)) in got.iter_mut().zip(&floods) {
+					got.extend(numbers(flood));
+				}
+			}
+		};
+		kio::wait({
+			let (mut sends, mut reads) = (Box::pin(sends), Box::pin(reads));
+			let (mut sent, mut read) = (false, false);
+			move |waiter| {
+				sent = sent || waiter.poll_future(sends.as_mut()).is_ready();
+				read = read || waiter.poll_future(reads.as_mut()).is_ready();
+				match sent && read {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				}
+			}
+		})
+		.await;
+
+		let counts: Vec<_> = got.iter().map(Vec::len).collect();
+		let (least, most) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
+		assert!(most - least <= 2 * FLOODS, "{counts:?}");
+		assert!(counts.iter().sum::<usize>() >= TICKS as usize * 8 / 10, "{counts:?}");
+		for got in &got {
+			assert!(got.is_sorted());
+			// It is behind by no more than its own buffer: the oldest go, not the newest.
+			let behind = TICKS * 10 - got.last().unwrap();
+			assert!(behind < 200 * 10, "{behind}");
+		}
+	});
+}
+
+/// Flows that wait their turn end with the link, and one of them alone gives up its place.
+#[test]
+fn a_flow_in_line_can_end() {
+	sim::run(async {
+		let (near, _far, acceptor) = narrow(64 * 1024).await;
+		let (gone, stays) = (
+			open(&near.port, "svc", &acceptor).await,
+			open(&near.port, "svc", &acceptor).await,
+		);
+		for n in 0..100u32 {
+			for flow in [&gone.0, &stays.0] {
+				flow.send(Bytes::copy_from_slice(&n.to_be_bytes())).unwrap();
+			}
+		}
+		kio::clock::sleep(TICK * 20).await;
+		// The far end is done with it, so what is left of it takes no more turns.
+		drop(gone.1);
+		assert_eq!(gone.0.recv().await.unwrap(), None);
+		kio::clock::sleep(TICK * 110).await;
+		assert_eq!(numbers(&stays.1), (0..100).collect::<Vec<_>>());
+
+		for _ in 0..100 {
+			stays.0.send(&b"wait"[..]).unwrap();
+		}
+		kio::clock::sleep(TICK).await;
+		near.link.close(CloseCode::NO_ERROR, "done");
+		assert_eq!(stays.0.recv().await, Err(Error::Reset(ResetCode::SESSION_CLOSED)));
+	});
+}
+
+/// What a flow sent before it ended is sent whole, ahead of its end, however slow the link.
+#[test]
+fn a_flow_in_line_is_sent_before_its_end() {
+	sim::run(async {
+		let (near, _far, acceptor) = narrow(64 * 1024).await;
+		let (dialer, far) = open(&near.port, "svc", &acceptor).await;
+		for n in 0..50u32 {
+			dialer.send(Bytes::copy_from_slice(&n.to_be_bytes())).unwrap();
+		}
+		kio::clock::sleep(TICK * 5).await;
+		drop(dialer);
+		let mut got = Vec::new();
+		while let Some(mut payload) = far.recv().await.unwrap() {
+			got.push(payload.get_u32());
+		}
+		// The transport's own queue is not the flow's: its end may overtake what that holds.
+		assert!(got.len() >= 50 - ROOM, "{got:?}");
+		assert_eq!(got, (0..got.len() as u32).collect::<Vec<_>>());
+	});
+}
+
+/// However many flows want more than a slow link has, none waits longer than what they may all
+/// have waiting takes to send.
+#[test]
+fn more_floods_wait_no_longer() {
+	const FLOODS: usize = 16;
+	const PAYLOAD: usize = 200;
+	const BUFFER: usize = 8 * 1024;
+	sim::run(async {
+		let (near, _far, acceptor) = narrow(BUFFER).await;
+		let mut floods = Vec::new();
+		for _ in 0..FLOODS {
+			floods.push(open(&near.port, "svc", &acceptor).await);
+		}
+		let start = now();
+		let mut got = [0; FLOODS];
+		let mut longest = Duration::ZERO;
+		for tick in 0..2000u32 {
+			// Together twice what the link takes.
+			for (n, (flood, _)) in floods.iter().enumerate() {
+				if tick as usize % (FLOODS / 2) == n % (FLOODS / 2) {
+					let mut payload = vec![0; PAYLOAD];
+					payload[..4].copy_from_slice(&tick.to_be_bytes());
+					flood.send(payload).unwrap();
+				}
+			}
+			kio::clock::sleep(TICK).await;
+			for (got, (_, flood)) in got.iter_mut().zip(&floods) {
+				for sent in numbers(flood) {
+					*got += 1;
+					longest = longest.max(now() - start.saturating_add(TICK * sent));
+				}
+			}
+		}
+		// Four flows' buffers, a turn of each, and what the link had queued.
+		let most = TICK * (4 * BUFFER / PAYLOAD + FLOODS + ROOM) as u32;
+		assert!(longest <= most, "{longest:?} of {most:?}");
+		assert!(got.iter().sum::<u32>() >= 1700, "{got:?}");
+		assert!(got.iter().max().unwrap() - got.iter().min().unwrap() <= 2, "{got:?}");
+	});
+}
+
+/// A burst loses nothing for how many other flows are in line, while they all hold little.
+#[test]
+fn a_burst_among_many_flows_arrives_whole() {
+	const FLOWS: usize = 60;
+	const BURST: u32 = 20;
+	sim::run(async {
+		let (near, _far, acceptor) = narrow(8 * 1024).await;
+		let mut flows = Vec::new();
+		for _ in 0..FLOWS {
+			flows.push(open(&near.port, "svc", &acceptor).await);
+		}
+		let sent = |n| if n % 30 == 0 { BURST } else { 1 };
+		for (n, (flow, _)) in flows.iter().enumerate() {
+			for burst in 0..sent(n) {
+				let mut payload = vec![0; 200];
+				payload[..4].copy_from_slice(&burst.to_be_bytes());
+				flow.send(payload).unwrap();
+			}
+		}
+		kio::clock::sleep(TICK * 200).await;
+		for (n, (_, flow)) in flows.iter().enumerate() {
+			assert_eq!(numbers(flow), (0..sent(n)).collect::<Vec<_>>(), "flow {n}");
+		}
+	});
 }

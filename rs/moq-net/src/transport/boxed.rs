@@ -923,6 +923,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	) -> Poll<Result<(SendStream, RecvStream), Error>>;
 	fn send_group(&self, priority: i64) -> Option<Group>;
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, options: SendOptions<'_, Group>) -> Result<(), Error>;
+	fn poll_datagram_ready(&self, waiter: &kio::Waiter, options: SendOptions<'_, Group>) -> Poll<Result<(), Error>>;
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>>;
 	fn max_datagram_size(&self) -> usize;
 	fn protocol(&self) -> Option<&str>;
@@ -1043,6 +1044,10 @@ impl<S: poll::Boxable> ErasedSession for S {
 
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, options: SendOptions<'_, Group>) -> Result<(), Error> {
 		poll::Session::send_datagram_buf(self, payload, unbox::<GroupOf<S>>(options)).map_err(Error::new)
+	}
+
+	fn poll_datagram_ready(&self, waiter: &kio::Waiter, options: SendOptions<'_, Group>) -> Poll<Result<(), Error>> {
+		poll::Session::poll_datagram_ready(self, waiter, unbox::<GroupOf<S>>(options)).map_err(Error::new)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
@@ -1365,6 +1370,10 @@ impl poll::Session for Session {
 
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, options: SendOptions<'_, Group>) -> Result<(), Error> {
 		self.inner.session.send_datagram_buf(payload, options)
+	}
+
+	fn poll_datagram_ready(&self, waiter: &kio::Waiter, options: SendOptions<'_, Group>) -> Poll<Result<(), Error>> {
+		self.inner.session.poll_datagram_ready(waiter, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {

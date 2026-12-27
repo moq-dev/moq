@@ -16,10 +16,13 @@
 //!
 //! # Bounds
 //!
-//! Nothing waits for room. Past [`Limits::buffer`] a flow loses its oldest datagrams, so one that
+//! No sender waits for room. Past [`Limits::buffer`] a flow loses its oldest datagrams, so one that
 //! nobody reads costs the others nothing. On the wire a link's flows share what one neutral group
-//! of its other services would get, in the order sent: on a link too slow for them all, one that
-//! sends too much delays the others and has some of theirs dropped.
+//! of its other services would get, one datagram each in turn while the transport
+//! [has room](crate::transport::poll::Session::poll_datagram_ready): on a link too slow for them
+//! all, one that sends too much loses its own, and the others wait a turn. What they all have waiting
+//! is bounded too, so once they reach that, the more of them send too much, the less each keeps. Over a transport that
+//! cannot tell its room, they share its queue and what that drops.
 
 mod driver;
 mod flow;

@@ -2,7 +2,7 @@
 //! reader on one while the other loses or violates its announcement stream.
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -90,15 +90,14 @@ impl Announce {
 
 impl Machine for Announce {
 	type Event = Event;
-	type Output = ();
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(event);
-		kio::clock::sim::run_seeded(0, self.replay());
+
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.0.push(event);
+		kio::clock::sim::run_seeded(0, next.replay());
 		Ok(())
 	}
-}
 
-impl Explore for Announce {
 	fn quiet(&self) -> Result<(), &'static str> {
 		if self.0.len() == 4 {
 			Ok(())
@@ -126,7 +125,7 @@ impl Explore for Announce {
 
 #[test]
 fn a_failed_announcer_cannot_block_a_sibling() {
-	let stats = klaw::checker(Announce::default()).check().unwrap();
+	let stats = klaw::checker(Announce::default()).check().unwrap().stats;
 	// Two orders of Read/Sync, each with four places for each failure.
 	assert_eq!(stats.distinct, 1 + 1 + 2 + 2 + 3 * (1 + 2 + 6 + 8));
 }

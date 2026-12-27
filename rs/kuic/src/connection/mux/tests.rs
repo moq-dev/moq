@@ -790,6 +790,25 @@ fn datagrams() {
 	assert_eq!(waiter.wakes(), 1);
 	assert_eq!(pair.server.datagrams().recv().unwrap(), &b"hello"[..]);
 
+	// One that waits for room hears once the transport took enough, or that it never will
+	let fill = |pair: &mut Pair| {
+		let waiter = Counter::new();
+		while pair
+			.client
+			.datagrams()
+			.poll_ready(&waiter, Default::default())
+			.is_ready()
+		{
+			let payload = Bytes::from(vec![0; 1000]);
+			pair.client.datagrams().send(payload, Default::default()).unwrap();
+		}
+		waiter
+	};
+	let waiter = fill(&mut pair);
+	pair.drive();
+	assert_eq!(waiter.wakes(), 1);
+	let waiter = fill(&mut pair);
+
 	// Nothing follows a close, even one still to be written
 	pair.client.close(VarInt::from_u32(0), String::new());
 	assert_eq!(
@@ -798,6 +817,9 @@ fn datagrams() {
 			.send(Bytes::from_static(b"late"), send::Options::default()),
 		Err(datagram::Error::ConnectionLost)
 	);
+	assert_eq!(waiter.wakes(), 1);
+	let ready = pair.client.datagrams().poll_ready(&waiter, Default::default());
+	assert!(matches!(ready, Poll::Ready(Err(_))));
 
 	// Draft-00 has none
 	let mut pair = Pair::new(config(Version::QMux00));

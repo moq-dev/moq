@@ -181,7 +181,7 @@ impl FinishedServe {
 	}
 
 	/// Whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`). On lite-07, frame
-	/// slices / flights go on `SubFillRun`. Older wires replay suffixes from frame zero.
+	/// slices / flights go on `SubFillRun`. Older wires replay slices as whole groups.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;
@@ -1092,7 +1092,7 @@ impl FeedFetches {
 
 	/// Before lite-07 the subscription gave up `groups` as stale without the track recording
 	/// it, as a whole-group fill's recovery answers them: each fill waiting on the feed for
-	/// one of them, a frame slice that recovery does not serve, moves past it with Old.
+	/// one of them, a flight that recovery does not serve, moves past it with Old.
 	fn give_up_stale(&mut self, groups: &rangemap::RangeSet<u64>) {
 		let keys: Vec<u64> = groups
 			.iter()
@@ -1236,8 +1236,9 @@ impl ServeLoop {
 	/// Serve a reader's or a fetch's `fill`:
 	/// - On lite-07: whole-group fills ride the active subscription (or one-shot bounded
 	///   SUBSCRIBE) via `range_fills`; frame slices / flights use one-shot SUBSCRIBE (`SubFillRun`).
-	/// - On lite-05/06: whole groups and suffixes ride a subscription of their own via `range_fills`;
-	///   frame slices and flights wait on the live feed, as there is no FETCH.
+	/// - On lite-05/06: whole groups ride a subscription of their own via `range_fills`, as do
+	///   frame slices, whose readers stop at their own cap; flights wait on the live feed, as
+	///   there is no FETCH.
 	/// - Before lite-05: wait on the live feed.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		if serve.subscriber.version.has_ranges() {

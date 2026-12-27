@@ -4,8 +4,7 @@
 //! claims, turn draining, and close and reopen, against the rule read off a flat list of
 //! claims.
 
-use klaw::{Disabled, Explore, Machine};
-use std::cell::Cell;
+use klaw::{Disabled, Machine};
 
 use super::*;
 
@@ -16,10 +15,6 @@ const PUBLISHER: u64 = 9;
 const ROOM: &str = "room";
 /// A path beneath, where the claim of [`ROOM`] is presented or filed again.
 const SEAT: &str = "room/seat";
-
-thread_local! {
-	static HELD_WITNESS: Cell<bool> = const { Cell::new(false) };
-}
 
 type R = Router<usize, u64, Run>;
 
@@ -276,18 +271,13 @@ impl fmt::Debug for World {
 
 impl Machine for World {
 	type Event = Step;
-	type Output = ();
 
-	fn step(&mut self, step: Step, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.apply(step);
+	fn step(&self, step: Step, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().apply(step);
 		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
-		let held = |held| self.claims.iter().any(|(&(_, at), &is)| at == SEAT && is == held);
-		if held(true) && held(false) {
-			HELD_WITNESS.with(|witness| witness.set(true));
-		}
 		for path in [ROOM, SEAT] {
 			let mut stands = false;
 			for (&(who, at), &held) in &self.claims {
@@ -319,9 +309,7 @@ impl Machine for World {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for World {
 	fn events(&self, out: &mut Vec<Step>) {
 		let Cast {
 			clients,
@@ -353,12 +341,15 @@ impl Explore for World {
 
 /// Search every state `cast` can reach.
 fn search(cast: Cast) {
-	let init = World::new(cast);
-	// A copy is held back beside whatever still stands, so the rules are not vacuous.
-	HELD_WITNESS.with(|witness| witness.set(false));
-	let report = klaw::checker(init).check().unwrap();
-	assert!(HELD_WITNESS.with(Cell::get), "{cast:?}");
-	eprintln!("{cast:?}: {report:?}");
+	let report = klaw::checker(World::new(cast))
+		// A copy is held back beside whatever still stands, so the rules are not vacuous.
+		.cover("held", |world| {
+			let held = |held| world.claims.iter().any(|(&(_, at), &is)| at == SEAT && is == held);
+			held(true) && held(false)
+		})
+		.check()
+		.unwrap_or_else(|err| panic!("{cast:?}: {err}"));
+	eprintln!("{cast:?}: {:?}", report.stats);
 }
 
 /// A client's claim stands, served, until its own session lets it go, whatever its chain

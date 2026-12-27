@@ -769,6 +769,15 @@ export interface FetchGroupOptions {
 	 * effect; close the group instead.
 	 */
 	signal?: AbortSignal;
+
+	/**
+	 * Fetch only the first `frameLimit` frames, which the returned group ends after. A positive
+	 * integer; defaults to the whole group.
+	 *
+	 * A source that serves part of a group sends no more than this, so reading a video group's
+	 * keyframe alone never downloads the frames after it. An older one sends the whole group.
+	 */
+	frameLimit?: number;
 }
 
 /**
@@ -831,6 +840,9 @@ export class Consumer {
 	fetchGroup(key: bigint, options?: FetchGroupOptions): Promise<GroupConsumer> {
 		try {
 			checkKey(key);
+			const limit = options?.frameLimit;
+			if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+				throw new RangeError(`frameLimit must be a positive integer: ${limit}`);
 		} catch (err) {
 			return Promise.reject(err);
 		}
@@ -4032,6 +4044,12 @@ export class Producer {
 				cutRun(awaited, dropped.start, dropped.end);
 			for (const dropped of intersect(wire?.dropped ?? [], from, bound))
 				cutRun(awaited, dropped.start, dropped.end);
+			// Past MAX_RUNS the oldest drops are forgotten, but the arrivals still say the feed is past
+			// them, or forgot them too, so nothing below the highest is awaited forever. Mirrors the
+			// Rust `TrackState::feed_dropped`.
+			const told = min(wire?.dropped?.at(-1)?.end ?? 0n, bound);
+			for (const dropped of this.#arrivals.accounted(from, told)) cutRun(awaited, dropped.start, dropped.end);
+			cutRun(awaited, from, min(this.#arrivals.forgotten ?? 0n, told));
 		}
 		return { end: bound, awaited, fed };
 	}
@@ -9186,6 +9204,15 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && cachedMirror(producer, key, from);
 		};
+		hooks.cachedKeys = (subscriber, start, end) => {
+			if (subscriber.#resume) return subscriber.#resume.cachedKeys(start, end);
+			const producer = subscriber.#state.producer;
+			return producer
+				? cachedIn(producer, start, end).filter((key) => {
+						return cachedSource(producer, key) !== undefined;
+					})
+				: [];
+		};
 		hooks.resetGroup = (subscriber, key, index) => {
 			if (subscriber.#resume) return subscriber.#resume.resetGroup(key, index);
 			const producer = subscriber.#state.producer;
@@ -11451,11 +11478,9 @@ export class Subscriber {
 				next = await group.readFrameIndex();
 			} catch {
 				// A failed group is that group's gap: resync from the next one. Only the track's
-				// own abort ends the read.
+				// own end, from the next group read, ends this one, after any group it finished.
 				this.#frameGroup = undefined;
 				group.close();
-				const closed = this.#state.closed.peek();
-				if (closed instanceof Error) throw closed;
 				continue;
 			}
 
@@ -11792,13 +11817,30 @@ export class Ordered {
 
 	/**
 	 * Read the next frame across groups, in sequence order, with its group and frame numbers.
+	 * Mirrors the Rust `Ordered::read_frame`.
 	 *
 	 * Rides the same cursor as {@link nextGroup} and shares this handle's contract: a
 	 * buffered backlog is drained in full up to the point a {@link Live.max} proves it useless.
-	 * A group that fails is a gap this read continues past, so it throws only once the track
-	 * itself ends with an error; read with {@link nextItem} and each group's own `readFrame` to
-	 * learn why a group failed. Treat the returned frame bytes as read-only; they are shared with
+	 * Taking a group there abandons what is left of the one this was reading.
+	 *
+	 * A group that ends early is a gap this read continues past, whatever ended it: the budget
+	 * giving up on it, the cache evicting it, or its publisher aborting it. So a reader of the
+	 * latest value never handles a group's error; read with {@link nextItem} and each group's own
+	 * `readFrame` to learn why one failed. Otherwise it ends as {@link nextGroup} does: a track
+	 * that aborted still hands out the groups it finished before its error.
+	 *
+	 * A promise cannot be cancelled, so keep a pending one instead of reading again: it still
+	 * takes the next frame. Treat the returned frame bytes as read-only; they are shared with
 	 * other consumers.
+	 *
+	 * @example
+	 * ```ts
+	 * // The latest value of a track, such as a snapshot or a renewed token.
+	 * const tokens = broadcast.track("token").subscribe().ordered();
+	 * for (let next = await tokens.readFrame(); next; next = await tokens.readFrame()) {
+	 *     console.log(new TextDecoder().decode(next.payload));
+	 * }
+	 * ```
 	 */
 	readFrame(): Promise<
 		| ({

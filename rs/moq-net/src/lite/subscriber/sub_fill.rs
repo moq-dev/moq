@@ -29,14 +29,14 @@ pub(super) fn spans_groups(fill: &track::FillGroups) -> bool {
 /// Whether `fill` asks for one or more whole groups (not a flight, frame slice, or mid-group
 /// start), so it can union into an active SUBSCRIBE or ride `RangeFills`.
 pub(super) fn whole_groups(fill: &track::FillGroups) -> bool {
-	fill.start().frame == 0 && replayable(fill)
+	let last = fill.end().saturating_sub(1);
+	fill.start().frame == 0 && replayable(fill) && fill.group(last).frame_end().is_none()
 }
 
-/// A legacy range can deliver the whole group and let the cursor skip its prefix.
-/// Flights and capped slices require a frame boundary on the wire.
+/// A legacy range can deliver the whole group and let the cursor skip its prefix, or stop
+/// at its cap. Only a flight requires a frame boundary on the wire.
 pub(super) fn replayable(fill: &track::FillGroups) -> bool {
-	let last = fill.end().saturating_sub(1);
-	!fill.is_flight() && fill.group(last).frame_end().is_none()
+	!fill.is_flight()
 }
 
 /// Serves one fill a group at a time, newest first for a descending reader, each with its
@@ -340,9 +340,20 @@ impl kio::Task for SubFillRun {
 					};
 					let request = request.take().expect("request pending");
 					let known = self.info.peek().and_then(Result::ok);
-					let plain = known.as_ref().is_some_and(|info| !info.compressed());
-					let frame_start = if plain { request.frame_start() } else { 0 };
-					let frame_end = if plain { request.frame_end() } else { None };
+					let compressed = known.as_ref().map(track::Info::compressed);
+					// A compressed slice inflates from the group's first frame alone, and until
+					// TRACK_INFO lands the track may be compressed. Such a prefix still inflates, so
+					// only a track known compressed asks past the cap, to keep its group whole.
+					let frame_start = if compressed == Some(false) {
+						request.frame_start()
+					} else {
+						0
+					};
+					let frame_end = if compressed == Some(true) {
+						None
+					} else {
+						request.frame_end()
+					};
 					let end_pos = match frame_end {
 						Some(end) => Position {
 							group: self.group,

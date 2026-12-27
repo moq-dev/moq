@@ -243,7 +243,8 @@ pub(crate) struct Outcome {
 	answer: Option<group::Handle>,
 	// What it held, answered or still landing, that a debt evicted with no room to hold it
 	// again beside the pins and the other holds: a refill would be evicted the same way, so a
-	// reader finding the eviction gives it up, and a lite-07 recovery is not asked again.
+	// reader finding the eviction boards a flight of its own, or gives it up where no handler
+	// serves one, and a lite-07 recovery is not asked again.
 	// Kept until no join reads it, so neither a grace nor a debt forgets it.
 	unfit: RangeSet<u64>,
 	// What it asked for, answered or still landing, whose source gave the copy up, as a peer
@@ -1567,6 +1568,12 @@ impl FillGroups {
 		self.inner.start.frame_in(key)
 	}
 
+	/// The frame the readers waiting want group `key` up to, exclusive, or `None` for all of it.
+	#[cfg(feature = "_archive")]
+	pub fn frame_end(&self, key: u64) -> Option<u64> {
+		self.inner.bounds(key).end
+	}
+
 	/// The exclusive end group.
 	pub fn end(&self) -> u64 {
 		self.inner.end
@@ -1624,6 +1631,21 @@ impl FillGroups {
 		Ok(self
 			.inner
 			.accept_from(key, info.into().map(Info::authored), frames)?
+			.map(group::Producer::keyed))
+	}
+
+	/// [`Self::accept`] for a source writing no frame at or past [`frame_end`](Self::frame_end).
+	/// The cache holds what it writes as the prefix it is, which answers no fetch of more frames
+	/// than that, nor a subscription.
+	///
+	/// Written up to the bound, close it with [`group::Producer::finish`]: a prefix says nothing of
+	/// where the group ends, so [`group::Producer::finish_at`] refuses it. Accept a group known to
+	/// end within the bound with [`Self::accept`] instead, so the cache holds it whole.
+	#[cfg(feature = "_archive")]
+	pub fn accept_bounded(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
+		Ok(self
+			.inner
+			.accept_from(key, info.into().map(Info::authored), self.inner.bounds(key))?
 			.map(group::Producer::keyed))
 	}
 
@@ -1848,6 +1870,18 @@ impl FillGroups {
 		unfit
 	}
 
+	/// The part of [`Self::unfit`] a debt evicted, so it landed whole or was landing, and its
+	/// source has it still.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn evicted(&self) -> RangeSet<u64> {
+		let outcome = self.inner.result.read();
+		let mut evicted = outcome.unfit.clone();
+		for run in outcome.cut.iter() {
+			evicted.remove(run.clone());
+		}
+		evicted
+	}
+
 	/// Whether a group this fill answered has yet to reach a reader, so it asks for nothing
 	/// more for now.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
@@ -1869,6 +1903,19 @@ impl FillGroups {
 	/// groups a reader still reads count, as with [`Self::drop_groups`]. Returns whether any did.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn lapse_groups(&self, groups: ops::Range<u64>) -> bool {
+		self.lapse(groups, false)
+	}
+
+	/// [`Self::lapse_groups`] for groups no fill can hold: whatever room the pool has by now, no
+	/// reader asks for them into the cache again. Each boards a flight
+	/// instead, or gives them up where no handler serves one.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn evict_groups(&self, groups: ops::Range<u64>) -> bool {
+		self.lapse(groups, true)
+	}
+
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	fn lapse(&self, groups: ops::Range<u64>, unfit: bool) -> bool {
 		let owed = self.inner.owed(groups);
 		if owed.is_empty() {
 			return false;
@@ -1878,6 +1925,9 @@ impl FillGroups {
 		};
 		for run in owed.iter() {
 			outcome.lapse(run.clone());
+			if unfit {
+				outcome.unfit.insert(run.clone());
+			}
 		}
 		drop(outcome);
 		for run in owed.iter() {

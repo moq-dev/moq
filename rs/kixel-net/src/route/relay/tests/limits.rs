@@ -2,7 +2,7 @@
 //! session 1 on the second stream while the first names session 2 dead. A drain an older
 //! relay names on the way changes nothing.
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 use super::*;
 
@@ -51,10 +51,9 @@ fn route_at(session: u64, via: u64, len: usize) -> Msg<u64, u64> {
 
 impl Machine for Race {
 	type Event = Input;
-	type Output = ();
 
-	fn step(&mut self, event: Input, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(event);
+	fn step(&self, event: Input, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(event);
 		Ok(())
 	}
 
@@ -122,9 +121,7 @@ impl Machine for Race {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Race {
 	fn events(&self, out: &mut Vec<Input>) {
 		for stream in [&[Dead, Reopen][..], &[Longest, TooLong, Short], &[Drain]] {
 			out.extend(stream.iter().find(|e| !self.0.contains(e)));
@@ -141,7 +138,7 @@ fn remote_floor_drain_and_limits() {
 	let init = Race::default();
 	for prefix in [&[Dead, Drain, Reopen][..], &[Drain, Longest, TooLong, Short]] {
 		klaw::checker(init.clone())
-			.find(|s, _| s.0 == prefix)
+			.find(|s| s.0 == prefix)
 			.unwrap()
 			.expect("boundary reached");
 	}

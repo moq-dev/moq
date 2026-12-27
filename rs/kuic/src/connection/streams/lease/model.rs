@@ -10,7 +10,7 @@ mod budget;
 use super::*;
 use crate::connection::waits::Counter;
 use crate::{Dir, Side, frame};
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Scenario {
@@ -433,23 +433,34 @@ impl<const N: usize> Credit<N> {
 	}
 }
 
+impl<const N: usize> Credit<N> {
+	/// The fairness class that promises `event` eventually runs, if one does.
+	fn promises(&self, event: &Event) -> Option<usize> {
+		match event {
+			Event::Stream(_, Action::Leave | Action::Again) | Event::Shrink => None,
+			Event::First(_) => Some(N),
+			Event::Stream(i, _) => Some(*i),
+		}
+	}
+}
+
 impl<const N: usize> Machine for Credit<N> {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
 		match event {
 			Event::First(out) => {
-				self.choose = false;
-				self.waiting = out;
+				next.choose = false;
+				next.waiting = out;
 			}
 			Event::Shrink => {
-				let (mut state, pending, readers) = self.open();
-				state.set_receive_window(u32::from(self.scenario.window - self.scenario.shrink).into());
-				self.snapshot(&state, &pending, &readers);
+				let (mut state, pending, readers) = next.open();
+				state.set_receive_window(u32::from(next.scenario.window - next.scenario.shrink).into());
+				next.snapshot(&state, &pending, &readers);
 			}
 			Event::Stream(i, action) => {
-				let g = &mut self.groups[i];
+				let g = &mut next.groups[i];
 				match action {
 					Action::Accept => g.task = Task::Read,
 					Action::Write => {
@@ -460,7 +471,7 @@ impl<const N: usize> Machine for Credit<N> {
 					Action::Again => g.interest = Interest::Late,
 					Action::Take | Action::Leave | Action::Pass => {
 						if matches!(action, Action::Take) {
-							g.read += self.scenario.frame;
+							g.read += next.scenario.frame;
 						} else {
 							g.interest = Interest::Gone;
 						}
@@ -469,7 +480,7 @@ impl<const N: usize> Machine for Credit<N> {
 							g.wake();
 						}
 					}
-					_ => self.transport(i, action),
+					_ => next.transport(i, action),
 				}
 			}
 		}
@@ -489,9 +500,7 @@ impl<const N: usize> Machine for Credit<N> {
 		}
 		Ok(())
 	}
-}
 
-impl<const N: usize> Explore for Credit<N> {
 	fn events(&self, out: &mut Vec<Event>) {
 		if self.choose {
 			out.extend([Event::First(false), Event::First(true)]);
@@ -547,7 +556,7 @@ impl<const N: usize> Explore for Credit<N> {
 		// Even with a voluntary leave, reopening or shrink available, the system
 		// itself must have an enabled successor. No second copy of its guards.
 		assert!(
-			self.done() || out.iter().any(|e| self.fairness(e).is_some()),
+			self.done() || out.iter().any(|e| self.promises(e).is_some()),
 			"Ends: {self:?}"
 		);
 		if c.shrink != 0 && self.debt.is_none() {
@@ -559,7 +568,7 @@ impl<const N: usize> Explore for Credit<N> {
 		self.done().then_some(()).ok_or("Ends")
 	}
 
-	fn transition(&self, _: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
+	fn transition(&self, _: &Event, next: &Self) -> Result<(), &'static str> {
 		for (i, g) in next.groups.iter().enumerate() {
 			let prior = &self.groups[i];
 			if prior.window == 0 && g.window == 0 && g.limit > prior.limit {
@@ -580,15 +589,8 @@ impl<const N: usize> Explore for Credit<N> {
 
 impl<const N: usize> Fair for Credit<N> {
 	type Class = usize;
-	fn fairness(&self, event: &Event) -> Option<usize> {
-		match event {
-			Event::Stream(_, Action::Leave | Action::Again) | Event::Shrink => None,
-			Event::First(_) => Some(N),
-			Event::Stream(i, _) => Some(*i),
-		}
-	}
-	fn strong(_: &usize) -> bool {
-		false
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<usize>>) {
+		out.extend(self.promises(event).map(Fairness::Weak));
 	}
 }
 
@@ -614,7 +616,7 @@ fn check<const N: usize>(c: Scenario) {
 	let init = initial::<N>(c);
 	assert!(
 		klaw::checker(init)
-			.find(|s, _| s.groups.iter().all(|g| g.task == Task::Out))
+			.find(|s| s.groups.iter().all(|g| g.task == Task::Out))
 			.unwrap()
 			.is_some()
 	);
@@ -625,7 +627,8 @@ fn check<const N: usize>(c: Scenario) {
 	} else {
 		check.live(&[Property::eventually("AllEnd", Credit::done)])
 	}
-	.unwrap();
+	.unwrap()
+	.stats;
 	eprintln!("{stats:?}");
 }
 
@@ -660,7 +663,7 @@ fn mixed_guards() {
 		|s: &Credit<2>| s.groups.iter().any(|g| g.taken == 1 && g.held > 0),
 		|s: &Credit<2>| s.debt == Some(0) && s.limit > 2,
 	] {
-		assert!(klaw::checker(init).find(|s, _| witness(s)).unwrap().is_some());
+		assert!(klaw::checker(init).find(witness).unwrap().is_some());
 	}
 }
 
@@ -671,7 +674,7 @@ fn owed() {
 	// What was granted drains into the tail until nothing is left in kuic.
 	assert!(
 		klaw::checker(initial::<2>(BASE))
-			.find(|s, _| s
+			.find(|s| s
 				.groups
 				.iter()
 				.any(|g| g.paused && g.window == 0 && g.arrived > 0 && g.outstanding() == 0))
@@ -689,7 +692,7 @@ fn parked() {
 	check::<2>(c);
 	assert!(
 		klaw::checker(initial::<2>(c))
-			.find(|s, _| s
+			.find(|s| s
 				.groups
 				.iter()
 				.any(|g| matches!(g.task, Task::Parked { .. }) && g.outstanding() > 0))
@@ -709,7 +712,7 @@ fn reopen() {
 	// Then parked streams can fill the window between them, and one gives way.
 	assert!(
 		klaw::checker(initial::<2>(c))
-			.find(|s, _| s
+			.find(|s| s
 				.groups
 				.iter()
 				.any(|g| matches!(g.task, Task::Parked { .. }) && g.evicted))
@@ -746,7 +749,7 @@ fn segments() {
 	check::<2>(c);
 	assert!(
 		klaw::checker(initial::<2>(Scenario { reopen: true, ..c }))
-			.find(|s, _| s
+			.find(|s| s
 				.groups
 				.iter()
 				.any(|g| g.paused && g.task == Task::Waiting && g.written % c.frame != 0))

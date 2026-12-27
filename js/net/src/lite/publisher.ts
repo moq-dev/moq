@@ -403,6 +403,19 @@ function frameRange(bounds: FrameBounds, key: bigint): { start: number; end?: nu
 	};
 }
 
+/**
+ * The group and the frames of it a lite-07 `msg` asks for, exclusive of `limit`, if it asks for
+ * nothing else. One continuing another subscription leaves the groups both cover to whichever sends
+ * them first, which only a subscription tracks. Mirrors the Rust `slice`.
+ */
+function sliceOf(version: Version, msg: Subscribe): { key: bigint; start: number; limit: number } | undefined {
+	if (!hasRanges(version) || msg.continues !== undefined || msg.ranges?.length !== 1) return undefined;
+	const { start, end } = msg.ranges[0];
+	if (start?.absolute === undefined || end?.absolute !== start.absolute) return undefined;
+	const [from, limit] = [start.frame ?? 0, end.frame ?? 0];
+	return from < limit ? { key: start.absolute, start: from, limit } : undefined;
+}
+
 /** What the serving loop takes from the subscribe stream instead of serving a group. */
 type Control =
 	/**
@@ -427,6 +440,8 @@ type SubscriptionControlOptions = {
 	version: Version;
 	/** The SUBSCRIBE's ranges, which each lite-07 update edits. */
 	live: LiveRanges;
+	/** A read of `reader` still out, which decoding waits for. */
+	reading?: Promise<unknown>;
 	/** Apply an update, with the ranges it retired and added by Range ID on lite-07. */
 	apply: (update: SubscribeUpdate, applied: Applied) => void;
 };
@@ -570,8 +585,10 @@ class SubscriptionControls {
 		this.#changed.update((value) => value + 1);
 	}
 
-	async #decode({ reader, version, live, apply, quic }: SubscriptionControlOptions) {
+	async #decode({ reader, version, live, apply, quic, reading }: SubscriptionControlOptions) {
 		try {
+			// A failed read fails the next one too.
+			await reading?.catch(() => {});
 			// Runs until the peer's half ends, even past our own FIN: a lite-05+ publisher waits
 			// for that end, and every other teardown stops the reader.
 			for (;;) {
@@ -1422,7 +1439,7 @@ export class Publisher {
 		// watch is armed before the first check and held to the end, so a shrink while the
 		// broadcast resolves is never missed.
 		const revoked = unauthorized(msg.broadcast);
-		let serving: track.Subscriber | undefined;
+		let serving: { close(reason: Error): void } | undefined;
 		const watch = this.#gate.watch(msg.broadcast, () => {
 			console.debug(`publish revoked: broadcast=${msg.broadcast} track=${msg.track}`);
 			serving?.close(revoked);
@@ -1450,7 +1467,7 @@ export class Publisher {
 		msg: Subscribe,
 		stream: Stream,
 		watch: { revoked: () => boolean },
-		serving: (track: track.Subscriber) => void,
+		serving: (track: { close(reason: Error): void }) => void,
 	) {
 		// Checked before resolving, so a denied request never reaches the origin.
 		if (watch.revoked()) {
@@ -1487,6 +1504,14 @@ export class Publisher {
 		if (watch.revoked()) return;
 
 		const consumer = subscribed(front, msg);
+		// A metadata reader takes headers alone, which only a subscription asks upstream for.
+		const slice = msg.meta ? undefined : sliceOf(this.version, msg);
+		let reading: Promise<boolean> | undefined;
+		if (slice) {
+			reading = stream.reader.done();
+			if (await this.#serveSlice(msg, slice, { consumer, stream, serving, left: left.signal, reading })) return;
+			if (watch.revoked()) return;
+		}
 		// The live joins already placed, which start where they were placed.
 		const absent = legacyStart(this.version, msg.maxDelay);
 		const placed = requestedPlaced(msg, absent);
@@ -1721,6 +1746,7 @@ export class Publisher {
 			};
 			controls = new SubscriptionControls({
 				quic: this.#quic,
+				reading,
 				reader: stream.reader,
 				writer: stream.writer,
 				version: this.version,
@@ -1840,6 +1866,137 @@ export class Publisher {
 			stream.abort(e);
 			await Promise.all([datagrams, controls?.decoding]);
 		}
+	}
+
+	/**
+	 * Serves a lite-07 SUBSCRIBE for `slice` of one group by fetching those frames alone. A
+	 * subscription delivers whole groups, so serving it through one would ask upstream for every
+	 * frame and stop the stream partway. Mirrors the Rust `SliceServe`.
+	 *
+	 * Returns false, with nothing written, when only a subscription can answer: one the subscriber
+	 * may still update, or a failed fetch, since a subscription waits for a group yet to be produced
+	 * and names one that never comes.
+	 */
+	async #serveSlice(
+		msg: Subscribe,
+		{ key, start, limit }: { key: bigint; start: number; limit: number },
+		{
+			consumer,
+			stream,
+			serving,
+			left,
+			reading,
+		}: {
+			consumer: track.Consumer;
+			stream: Stream;
+			serving: (track: { close(reason: Error): void }) => void;
+			left: AbortSignal;
+			/** Whether the subscriber FIN'd its half, once it did or sent an update. */
+			reading: Promise<boolean>;
+		},
+	): Promise<boolean> {
+		let finned = false;
+		void reading.then(
+			(fin) => {
+				finned = fin;
+			},
+			() => {},
+		);
+		let group: group.Consumer | undefined;
+		const revoked = new AbortController();
+		serving({
+			close: (reason) => {
+				revoked.abort(reason);
+				if (group) hooks.releaseGroupReader(group, reason);
+			},
+		});
+		const signal = AbortSignal.any([left, revoked.signal]);
+		// Judges the group's budget until the FIN is acknowledged.
+		const drain = new AbortController();
+		let stopping: GivenUp | undefined;
+		try {
+			let info: track.Info;
+			try {
+				const fetch = (frameStart: number) => {
+					const options: FetchOptions = {
+						priority: msg.priority,
+						frameStart,
+						frameLimit: limit,
+						signal,
+						drain: drain.signal,
+					};
+					return consumer.fetchGroup(key, options);
+				};
+				if (start === 0) {
+					const fetching = fetch(0);
+					// Alongside the group, whose copy it describes.
+					[group, info] = await Promise.all([fetching, consumer.info({ signal })]).catch((err: unknown) => {
+						void fetching.then(
+							(group) => group.close(),
+							() => {},
+						);
+						throw err;
+					});
+				} else {
+					info = await consumer.info({ signal });
+					// A compressed group cannot start without its prefix.
+					group = await fetch(info.compression === "none" ? start : 0);
+				}
+			} catch (err: unknown) {
+				console.debug(`publish slice missed: track=${msg.track} group=${key} error=${reason(error(err))}`);
+				return false;
+			}
+			if (!finned || hooks.groupIndex(group) > start) {
+				group.close();
+				return false;
+			}
+
+			const respond = (resp: SubscribeResponse) => encodeSubscribeResponse(stream.writer, resp, this.version);
+			await respond({ start: new SubscribeStart({ id: 0n, start: key, largest: "unknown" }) });
+
+			stopping = new GivenUp(group);
+			// The only stream it opens, so it ranks behind none of its own.
+			const order = sendOrder({ priority: msg.priority, publisher: info.priority });
+			const options: RunGroup = {
+				sub: msg.id,
+				group,
+				givenUp: stopping,
+				stamp: stamping(this.version, info),
+				compress: hasCompression(this.version) && info.compression === "deflate",
+				meta: false,
+				priority: {
+					reserve: () => ({ rank: () => order, release: () => {} }),
+					add: (stream) => stream.setPriority(order),
+					remove: () => {},
+				},
+				unsubscribed: new Promise((resolve) => {
+					if (signal.aborted) resolve();
+					else signal.addEventListener("abort", () => resolve(), { once: true });
+				}),
+				start,
+				end: limit - 1,
+			};
+			const writer = await this.#openGroup(options);
+			const failed = writer instanceof Error ? writer : await this.#serveGroup(writer, options);
+			// It failed on a stream that may never say which group it carried.
+			if (failed && !signal.aborted) {
+				const budget = group.staleUnder;
+				const hole = budget === undefined ? holeOf(failed) : staleHole(budget);
+				await respond(givenUp(key, key + 1n, hole, undefined, this.version));
+			}
+			stream.writer.close();
+			await acknowledged(stream.writer);
+			console.debug(`publish slice done: broadcast=${msg.broadcast} track=${msg.track} group=${key}`);
+		} catch (err: unknown) {
+			const e = beyondGroup(servedError(error(err)));
+			if (group) hooks.releaseGroupReader(group, e);
+			console.debug(`publish slice error: broadcast=${msg.broadcast} track=${msg.track} error=${reason(e)}`);
+			stream.abort(e);
+		} finally {
+			stopping?.close();
+			drain.abort();
+		}
+		return true;
 	}
 
 	/**

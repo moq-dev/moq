@@ -169,7 +169,7 @@ struct Feed {
 	dry: Dry,
 }
 
-/// The spells a channel ran dry in, contiguous blocks counting once.
+/// The spells a [`Positioned`] channel ran dry in, contiguous blocks counting once.
 #[derive(Default)]
 struct Dry {
 	/// Something was written, so running out is not merely the wait for it.
@@ -219,10 +219,7 @@ pub(crate) struct Played {
 enum Queue {
 	/// A [`Live`]'s jitter buffer, filled without the mixer's lock. Boxed,
 	/// since it dwarfs a positioned queue.
-	Live {
-		ring: Box<ring::Consumer>,
-		counts: Arc<LiveCounts>,
-	},
+	Live(Box<ring::Consumer>),
 	/// A [`Positioned`] channel's interleaved samples, the first of which is
 	/// mixed at the bus's next position. Filled under the mixer's lock, so a
 	/// write sees exactly where the mix is.
@@ -284,11 +281,18 @@ impl Stretching {
 		let remaining = self.due.saturating_sub(to);
 		let mut discard = queued.saturating_sub(remaining);
 		let first = from.max(self.start);
+		let mut waiting = false;
 		if first < to && discard < queued {
 			let padding = self.ring.padding_at_frame(self.clock(first));
 			discard = discard.max((to - first).saturating_sub(padding as u64));
+			waiting = to - first < padding as u64;
 		}
 		self.ring.discard(discard.min(queued) as usize);
+		if !waiting {
+			// The jump crossed the whole wait. Left pending, it would insert
+			// silence ahead of a later write early enough only to glide onto.
+			self.ring.end_padding();
+		}
 		let empty = self.ring.available() == 0;
 		if empty {
 			self.ring.forget();
@@ -301,7 +305,10 @@ impl Stretching {
 impl Feed {
 	fn skip(&mut self, frames: usize, samples: usize, from: u64, to: u64) {
 		let empty = match &mut self.queue {
-			Queue::Live { ring, .. } => ring.skip_live(frames),
+			Queue::Live(ring) => {
+				ring.skip_live(frames);
+				return;
+			}
 			Queue::Positioned {
 				data, frames: kinds, ..
 			} => {
@@ -323,20 +330,8 @@ impl Feed {
 	/// `position`, and silence past them.
 	fn read(&mut self, output: &mut [f32], position: u64, channels: usize) {
 		match &mut self.queue {
-			Queue::Live { ring, counts } => {
-				let read = ring.read(output);
-				let short = matches!(read, ring::Read::Underflow { .. });
-				if !matches!(read, ring::Read::NotReady | ring::Read::Underflow { frames: 0 }) {
-					self.dry.wrote(false);
-				}
-				let previous = self.dry.underruns;
-				self.dry.read(short);
-				if previous != self.dry.underruns {
-					counts.underruns.store(self.dry.underruns, Ordering::Relaxed);
-				}
-				if matches!(read, ring::Read::Trimmed { .. }) {
-					counts.trimmed_frames.store(ring.trimmed(), Ordering::Relaxed);
-				}
+			Queue::Live(ring) => {
+				ring.read(output);
 			}
 			Queue::Stretched(stretching) => {
 				let lead = (stretching.start.saturating_sub(position) as usize * channels).min(output.len());
@@ -620,19 +615,8 @@ impl Bus {
 			},
 		);
 		cons.smooth();
-		let counts = Arc::new(LiveCounts::default());
-		let queue = Queue::Live {
-			ring: Box::new(cons),
-			counts: counts.clone(),
-		};
-		let port = self.open(input, strip, queue)?;
-		Ok(Live {
-			prod,
-			port,
-			counts,
-			dropped_frames: 0,
-			padded_frames: 0,
-		})
+		let port = self.open(input, strip, Queue::Live(Box::new(cons)))?;
+		Ok(Live { prod, port })
 	}
 
 	/// Add a source on the bus's own clock, whose every write says the bus
@@ -1401,39 +1385,12 @@ impl Reader {
 	}
 }
 
-/// Cumulative corrections and dropouts for one [`Live`] channel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Stats {
-	/// Times playback ran dry. Consecutive short reads count once. Waiting
-	/// for the first write or a new write after a skip does not count.
-	pub underruns: u64,
-	/// Input frames refused for lack of queue space, at the input rate.
-	/// Writes before the driver starts do not count.
-	pub dropped_frames: u64,
-	/// Silence queued to restore the target depth, in bus frames.
-	pub padded_frames: u64,
-	/// Queued frames discarded to restore the target depth, in bus frames.
-	/// Excludes startup silence and explicit [`Driver::skip`] jumps.
-	pub trimmed_frames: u64,
-}
-
-/// Only the mixer writes these. Producer counts stay on the writer itself.
-#[derive(Default)]
-struct LiveCounts {
-	underruns: AtomicU64,
-	trimmed_frames: AtomicU64,
-}
-
 /// One source's PCM on its way into a [`Bus`], on a clock of its own.
 ///
 /// Dropping it takes this channel out of the bus.
 pub struct Live {
 	prod: ring::Producer,
 	port: Port,
-	counts: Arc<LiveCounts>,
-	dropped_frames: u64,
-	padded_frames: u64,
 }
 
 impl Live {
@@ -1451,27 +1408,13 @@ impl Live {
 	}
 
 	fn push(&mut self, pcm: &[f32]) {
-		let push = match &self.port.remix {
-			Some(remix) => self.prod.push(&remix.process(pcm)),
-			None => self.prod.push(pcm),
-		};
-		match push {
-			ring::Push::Overflow { accepted } => {
-				let frames = pcm.len() / self.port.input.layout.channels() as usize;
-				self.dropped_frames += (frames - accepted) as u64;
+		match &self.port.remix {
+			Some(remix) => {
+				let _ = self.prod.push(&remix.process(pcm));
 			}
-			ring::Push::Padded { frames } => self.padded_frames += frames as u64,
-			ring::Push::Ok | ring::Push::NotReady => {}
-		}
-	}
-
-	/// Sample this channel's counters independently, without locking the mixer.
-	pub fn stats(&self) -> Stats {
-		Stats {
-			underruns: self.counts.underruns.load(Ordering::Relaxed),
-			dropped_frames: self.dropped_frames,
-			padded_frames: self.padded_frames,
-			trimmed_frames: self.counts.trimmed_frames.load(Ordering::Relaxed),
+			None => {
+				let _ = self.prod.push(pcm);
+			}
 		}
 	}
 
@@ -1793,7 +1736,7 @@ fn queued(bus: &Weak<Inner>, strip: StripKey, id: u64) -> bool {
 		.get(&strip)
 		.and_then(|source| source.channels.iter().find(|feed| feed.id == id));
 	feed.is_some_and(|feed| match &feed.queue {
-		Queue::Live { ring, .. } => ring.available() > 0,
+		Queue::Live(ring) => ring.available() > 0,
 		Queue::Positioned { data, .. } => !data.is_empty(),
 		Queue::Stretched(stretching) => stretching.ring.available() > 0,
 	})

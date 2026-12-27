@@ -7,10 +7,9 @@ under --dir, and only the command's process tree sees them: the desktop's
 PipeWire, its devices, and its saved settings are untouched. The graph holds
 one null sink, `moq-null`, which the session manager makes the default output
 and which clocks the graph in real time, and no hardware, so nothing reaches a
-speaker. The same daemon serves Pulse clients on a private Unix socket.
-SIGINT and SIGTERM go to the command, and this exits with its status, or dies
-of the signal that ended it. One that arrives before the command starts stops
-the daemons and ends this the same way.
+speaker. SIGINT and SIGTERM go to the command, and this exits with its status,
+or dies of the signal that ended it. One that arrives before the command starts
+stops the daemons and ends this the same way.
 """
 
 import argparse
@@ -52,7 +51,6 @@ context.modules = [
     { name = libpipewire-module-client-node }
     { name = libpipewire-module-adapter }
     { name = libpipewire-module-link-factory }
-    { name = libpipewire-module-protocol-pulse args = { server.address = [ "unix:moq-pulse" ] } }
 ]
 context.objects = [
     { factory = adapter
@@ -104,9 +102,6 @@ def run():
     env = os.environ | {
         "PIPEWIRE_RUNTIME_DIR": str(runtime),
         "PIPEWIRE_REMOTE": "pipewire-0",
-        "PULSE_RUNTIME_PATH": str(runtime),
-        "PULSE_SERVER": f"unix:{runtime}/moq-pulse",
-        "PULSE_COOKIE": str(runtime / "cookie"),
     }
     # The session manager reads its drop-in from here and keeps state here, and
     # with no session bus it reaches no desktop service.

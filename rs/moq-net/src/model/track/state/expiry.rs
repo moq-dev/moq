@@ -664,6 +664,19 @@ impl TrackState {
 		(!kept).then_some(stale)
 	}
 
+	/// [`Self::gives_up`] for a group the reader is still owed and the cache let go of (see
+	/// [`Self::lost_copy`]): judged by what lies above it, with nothing held to keep it for.
+	pub(in crate::model::track) fn gives_up_lost(&self, key: u64, edge: &Edge, budget: Duration) -> Option<Stale> {
+		if key < self.cache_floor(budget) {
+			return Some(Stale::Floor);
+		}
+		if self.aged_past(key, edge) {
+			return Some(Stale::MaxAge);
+		}
+		self.drifted(key, edge, clamp_max_delay(budget, self.max_age_bound()))
+			.then_some(Stale::Budget)
+	}
+
 	/// Whether a complete held group below a resumed cache floor remains readable while its
 	/// max-age budget still holds. The ranking path shares this exception, but not the live-join
 	/// retention below.

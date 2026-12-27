@@ -18,7 +18,7 @@ Prefer removing: check first whether the caller can use an existing public API. 
 |---|---|---|
 | `kixel-net/_wire` | `moq-net` | Promote the `identity::wire` constructors and `Node::poll_presented`; replace `Few` with a local type if `moq-net` can |
 | `kixel-net/_kixel`, `moq-net/_kixel`, `moq-tokio/_kixel`, `moq-relay/_kixel` | `moq-net`, `moq-tokio`, `moq-relay` | Promote once `kixel-00-wip` becomes the relay default |
-| `moq-net/_archive` | `moq-archive` | Promote `expire_at`, `store_group`, `store_through`, and the bounded fills [group-fetch-frame-limit](/quest/0.22.x/group-fetch-frame-limit.md) adds |
+| `moq-net/_archive` | `moq-archive` | Promote `expire_at`, `store_group`, `store_through`, and the bounded fills (`FillGroups::frame_end` and `accept_bounded`) |
 | `moq-net/_relay` | `moq-cli`, `moq-tokio/_relay` | Promote session observation (`observe`, `streams`, `sample`, `poll_idle_changed`), `origin::Inspection`, and `stats::Changes` as one shape. [origin-scope](/quest/0.23/origin-scope/session.md) deletes `Session::scope` |
 | `with_ietf` in `moq-net/_relay` and the `ietf` fields in `moq-tokio/_relay` | `moq-relay` | Never promote: `AGENTS.md` bars public API for IETF-only features. Derive the offer from what only a relay already declares, or delete it |
 | `moq-net/_web` | `moq-tokio`, `moq-uring` | Promote `transport::web` |

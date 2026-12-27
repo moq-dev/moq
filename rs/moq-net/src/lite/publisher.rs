@@ -56,6 +56,7 @@ mod push;
 mod request;
 mod run;
 mod serve_group;
+mod slice;
 mod subscribe;
 
 use announce::*;
@@ -71,6 +72,7 @@ pub(super) use request::NoUpdate;
 use request::*;
 use run::*;
 use serve_group::*;
+use slice::SliceServe;
 use subscribe::*;
 
 /// A timed track on a default broadcast, the shape most tests here serve.

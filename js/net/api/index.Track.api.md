@@ -21,6 +21,7 @@ export namespace Track {
 		get wanted(): Getter<boolean>;
 	}
 	export interface FetchGroupOptions {
+		frameLimit?: number;
 		priority?: number;
 		signal?: AbortSignal;
 	}

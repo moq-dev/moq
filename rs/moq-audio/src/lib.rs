@@ -84,8 +84,6 @@ mod audiotoolbox;
 mod comfort;
 #[cfg(test)]
 mod differential;
-#[cfg(any(feature = "playback", all(feature = "filter", any(test, feature = "capture"))))]
-mod dynamics;
 mod error;
 mod format;
 mod frame;

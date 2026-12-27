@@ -1,7 +1,7 @@
 //! Replay each history on both full checkpoints and a one-record suffix. Record values
 //! are their absolute indices, so replaying the wrong suffix is observable too.
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 use super::{Config, Decoder, Encoder, Event, decoder::Codec};
 
@@ -105,10 +105,9 @@ impl Window {
 
 impl Machine for Window {
 	type Event = Edit;
-	type Output = ();
 
-	fn step(&mut self, edit: Edit, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(edit);
+	fn step(&self, edit: Edit, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(edit);
 		Ok(())
 	}
 
@@ -117,9 +116,7 @@ impl Machine for Window {
 		self.replay(Config::default().with_checkpoint_records(1.try_into().unwrap()))?;
 		Ok(())
 	}
-}
 
-impl Explore for Window {
 	fn events(&self, out: &mut Vec<Edit>) {
 		if self.0.len() == 6 {
 			return;
@@ -151,10 +148,10 @@ impl Explore for Window {
 fn checkpoints() {
 	let search = || klaw::checker(Window::default());
 	search().check().unwrap();
-	assert!(search().find(|w, _| w.0 == [Push, Roll, Push]).unwrap().is_some());
+	assert!(search().find(|w| w.0 == [Push, Roll, Push]).unwrap().is_some());
 	assert!(
 		search()
-			.find(|w, _| w.0 == [Push, Lose, Push, Pop(2), Roll] && w.replay(Config::default()) == Ok(true))
+			.find(|w| w.0 == [Push, Lose, Push, Pop(2), Roll] && w.replay(Config::default()) == Ok(true))
 			.unwrap()
 			.is_some()
 	);

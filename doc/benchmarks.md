@@ -44,34 +44,14 @@ the first frame.
 just bench-browser --scenarios media
 ```
 
-This command stopped at a [frame microbenchmark](https://github.com/moq-dev/moq/issues/14440)
-on this host. We ran the media driver separately with the same media settings.
+We ran the media driver on its own with these settings, since the command
+[also ran unrelated microbenchmarks](https://github.com/moq-dev/moq/issues/14440)
+then. It now runs only the media scenario.
 
-::: details Reproduce just the playback measurement
-
-Start the relay in one terminal and leave it running.
-
-```sh
-cargo run --locked --release -p moq-relay -- bench/browser/relay.toml
-```
-
-In a second terminal, build the three variants and run the driver.
-
-```sh
-uv run --no-project python sh/js/install.py frozen
-out="$PWD/.tmp/media"
-cd bench/browser
-bun build.ts "$out/dist" current=../.. aa=../.. copy=../..:copy
-bun driver.ts --relay http://127.0.0.1:4460 --dist "$out/dist" \
-  --out "$out" --variants current,aa,copy --scenarios media
-```
-
-In [`report.json`](https://github.com/moq-dev/moq/tree/main/bench/browser)
-under `.tmp/media`, filter `samples` to `variant == "current"`. Read
+In the [`report.json`](https://github.com/moq-dev/moq/tree/main/bench/browser)
+of the run directory it prints, filter `samples` to `variant == "current"`. Read
 `metrics.first_frame_ms` for `timed` rounds 1–5 and the `frame_delay`
-percentiles for the `probed` pass. Stop the relay with Ctrl+C.
-
-:::
+percentiles for the `probed` pass.
 
 ## Relay sizing
 

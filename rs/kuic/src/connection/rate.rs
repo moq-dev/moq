@@ -67,6 +67,11 @@ impl Bucket {
 		self.set_credit(clamped);
 	}
 
+	/// Bytes per second.
+	pub(crate) fn rate(&self) -> u64 {
+		self.rate.get()
+	}
+
 	/// The most the bucket holds.
 	pub(crate) fn burst(&self) -> u64 {
 		self.burst

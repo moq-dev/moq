@@ -8,6 +8,8 @@ mod kept;
 mod pool_model;
 #[cfg(feature = "async")]
 mod ranked;
+#[cfg(feature = "async")]
+mod unheld;
 
 #[test]
 fn authored_tracks_discard_the_upstream_properties() {
@@ -766,6 +768,102 @@ async fn a_bounded_fetch_keeps_its_cap_until_the_track_is_known_compressed() {
 	assert_eq!(asked.frame_end(), None, "a compressed group needs its whole dictionary");
 }
 
+/// A fetch limited to the first frames asks its publisher for no more, and the copy that answers it
+/// serves only fetches asking no further: one of more frames, or of the whole group, asks again.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_frame_limit_fills_a_copy_of_those_frames_alone() {
+	let producer = track_producer("test", Info::timed().with_max_age(None));
+	let requests = producer.requests();
+	let consumer = producer.consume();
+	let limited = |limit| group::Fetch::default().with_frame_limit(std::num::NonZeroU64::new(limit));
+	let read = async |group: &mut group::Consumer| {
+		let mut frames = Vec::new();
+		while let Some(frame) = group.read_frame().await.unwrap() {
+			frames.push(frame.payload.to_vec());
+		}
+		frames
+	};
+	let write = |group: &mut group::Producer, count: u8| {
+		for frame in 0..count {
+			group.write_frame(Frame::new(group.key_time(), vec![frame])).unwrap();
+		}
+	};
+
+	let fetching = consumer.fetch_group(0, limited(2));
+	let asked = requests.requested_fill_group().await.unwrap();
+	assert_eq!((asked.frame_start(), asked.frame_end()), (0, Some(2)));
+	let mut slice = asked.accept(Info::timed()).unwrap().expect("a fresh group");
+	write(&mut slice, 2);
+	assert!(
+		slice.write_frame(Frame::new(slice.key_time(), vec![2])).is_err(),
+		"past the limit"
+	);
+	let mut slice = Some(slice);
+	assert_eq!(read(&mut fetching.await.unwrap()).await, [[0], [1]]);
+
+	// As far as it reaches it answers from the cache, open or finished.
+	for _ in 0..2 {
+		let mut fewer = consumer.fetch_group(0, limited(1)).now_or_never().unwrap().unwrap();
+		assert_eq!(read(&mut fewer).await, [[0]]);
+		assert!(requests.requested_fill_group().now_or_never().is_none());
+		if let Some(slice) = slice.take() {
+			slice.finish().unwrap();
+		}
+	}
+
+	let more = consumer.fetch_group(0, limited(3));
+	let whole = consumer.fetch_group(0, None);
+	let asked = loop {
+		let asked = requests.requested_fill_group().await.unwrap();
+		if asked.frame_end().is_none() {
+			break asked;
+		}
+		assert_eq!(asked.frame_end(), Some(3));
+	};
+	let mut group = asked
+		.accept(Info::timed())
+		.unwrap()
+		.expect("a group in place of the slice");
+	write(&mut group, 4);
+	let end = group.start + 1;
+	group.finish_at(end).unwrap();
+	assert_eq!(read(&mut whole.await.unwrap()).await, [[0], [1], [2], [3]]);
+	assert_eq!(read(&mut more.await.unwrap()).await, [[0], [1], [2]]);
+
+	// The whole copy answers any limit, and an end it declares belongs to it.
+	for limit in 1..=5 {
+		let mut held = consumer.fetch_group(0, limited(limit)).now_or_never().unwrap().unwrap();
+		assert_eq!(read(&mut held).await.len() as u64, limit.min(4));
+	}
+	assert!(requests.requested_fill_group().now_or_never().is_none());
+}
+
+/// A copy filled up to its limit never says where the group ends: more frames may follow. One the
+/// group ended within does.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_copy_filled_to_its_limit_declares_no_end() {
+	for (frames, whole) in [(2, false), (1, true)] {
+		let producer = track_producer("test", Info::timed().with_max_age(None));
+		let requests = producer.requests();
+		let consumer = producer.consume();
+		let limit = group::Fetch::default().with_frame_limit(std::num::NonZeroU64::new(2));
+		let fetching = consumer.fetch_group(0, limit);
+		let asked = requests.requested_fill_group().await.unwrap();
+		let mut slice = asked.accept(Info::timed()).unwrap().expect("a fresh group");
+		for _ in 0..frames {
+			slice.write_frame(Frame::new(slice.key_time(), &b"a"[..])).unwrap();
+		}
+		let end = slice.start + 1;
+		let held = fetching.now_or_never().unwrap().unwrap();
+		assert_eq!(slice.finish_at(end).is_ok(), whole);
+		assert_eq!(held.end(), whole.then_some(end));
+		let fetched = consumer.fetch_group(0, None).now_or_never();
+		assert_eq!(fetched.is_some(), whole, "a group that ended within the limit is whole");
+	}
+}
+
 /// A copy a transport bound cut short finishes only its own range, so the largest group
 /// may still grow and the stream stays open past the end.
 #[kio::test]
@@ -1021,6 +1119,145 @@ fn read_groups(mut next: impl FnMut(&kio::Waiter) -> Poll<Result<Option<group::C
 		groups.push((group.start, frames));
 	}
 	groups
+}
+
+/// What an ordered frame read returns until it would wait or ends, as `group.index`.
+fn frames(ordered: &mut Ordered) -> Vec<String> {
+	let noop = kio::Waiter::noop();
+	let mut frames = Vec::new();
+	loop {
+		match ordered.poll_read_frame(&noop) {
+			Poll::Ready(Ok(Some(read))) => {
+				assert_eq!(read.frame.payload, &b"x"[..]);
+				assert_eq!(read.frame.timestamp.value(), read.group);
+				frames.push(format!("{}.{}", read.group, read.index));
+			}
+			Poll::Ready(Ok(None)) => frames.push("end".to_string()),
+			Poll::Ready(Err(err)) => frames.push(format!("error ({err})")),
+			Poll::Pending => frames.push("pending".to_string()),
+		}
+		if !frames.last().unwrap().contains('.') {
+			return frames;
+		}
+	}
+}
+
+/// An ordered frame read returns every frame of every group in order, passes empty groups, and
+/// ends with the track.
+#[test]
+fn ordered_frames_read_across_groups() {
+	let producer = track_producer("test", None);
+	let mut ordered = producer.subscribe(replay()).ordered();
+	framed(&producer, 0, 3).finish().unwrap();
+	framed(&producer, 1, 0).finish().unwrap();
+	framed(&producer, 2, 1).finish().unwrap();
+	framed(&producer, 5, 2).finish().unwrap();
+	assert_eq!(
+		frames(&mut ordered),
+		["0.0", "0.1", "0.2", "2.0", "5.0", "5.1", "pending"]
+	);
+	let _finished = producer.finish().unwrap();
+	assert_eq!(frames(&mut ordered), ["end"]);
+	assert_eq!(frames(&mut ordered), ["end"]);
+}
+
+/// A group ending early mid-read, whatever ended it, is read up to there and passed over for the
+/// next one, where a read of the group itself fails.
+#[test]
+fn ordered_frames_pass_a_group_that_ends_early() {
+	#[derive(Clone, Copy, Debug)]
+	enum End {
+		Superseded,
+		Evicted,
+		Aborted,
+	}
+	for end in [End::Superseded, End::Evicted, End::Aborted] {
+		let producer = track_producer("test", None);
+		// Only the budget of a default subscription gives up on a group as soon as it is superseded.
+		let subscription = match end {
+			End::Superseded => Subscription::default(),
+			End::Evicted | End::Aborted => replay(),
+		};
+		let mut ordered = producer.subscribe(subscription.clone()).ordered();
+		let mut strict = producer.subscribe(subscription).ordered();
+		let noop = kio::Waiter::noop();
+
+		let mut open = framed(&producer, 0, 1);
+		let Poll::Ready(Ok(Some(mut group))) = strict.poll_next_group(&noop) else {
+			panic!("{end:?}: no group");
+		};
+		assert!(matches!(group.poll_read_frame(&noop), Poll::Ready(Ok(Some(_)))));
+		assert_eq!(frames(&mut ordered), ["0.0", "pending"], "{end:?}");
+
+		let (flag, waiter) = Flag::waiter();
+		assert!(ordered.poll_read_frame(&waiter).is_pending());
+		match end {
+			End::Superseded => {}
+			// Unread, so the eviction loses it.
+			End::Evicted => {
+				open.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+					.unwrap();
+				producer.evict(0);
+			}
+			End::Aborted => open.abort(),
+		}
+		framed(&producer, 1, 2).finish().unwrap();
+		assert!(flag.take(), "{end:?}: the parked read never woke");
+
+		let error = match group.poll_read_frame(&noop) {
+			Poll::Ready(Err(Error::Stream(error))) => error,
+			read => panic!("{end:?}: {read:?}"),
+		};
+		let expected = match end {
+			End::Superseded => StreamError::Old,
+			End::Evicted => StreamError::Evicted,
+			End::Aborted => StreamError::Cancel,
+		};
+		assert_eq!(error, expected, "{end:?}");
+		assert_eq!(frames(&mut ordered), ["1.0", "1.1", "pending"], "{end:?}");
+	}
+}
+
+/// An aborted track fails the open group being read, but the groups it finished above that one
+/// still go out before its error.
+#[test]
+fn ordered_frames_drain_finished_groups_before_an_abort() {
+	let producer = track_producer("test", None);
+	let mut ordered = producer.subscribe(replay()).ordered();
+	let _open = framed(&producer, 0, 1);
+	assert_eq!(frames(&mut ordered), ["0.0", "pending"]);
+	framed(&producer, 1, 2).finish().unwrap();
+	assert_eq!(frames(&mut ordered), ["pending"], "group 0 is still within the budget");
+	let error = Error::Stream(StreamError::Internal);
+	let expected = format!("error ({error})");
+	producer.abort(error).unwrap();
+	assert_eq!(frames(&mut ordered), ["1.0", "1.1", expected.as_str()]);
+	assert_eq!(frames(&mut ordered), [expected]);
+}
+
+/// A dropped read keeps its place in the group, and taking a group abandons what is left of the
+/// one being read, so frames never run backwards.
+#[test]
+fn ordered_frames_share_the_group_cursor() {
+	let producer = track_producer("test", None);
+	let mut ordered = producer.subscribe(replay()).ordered();
+	let mut open = framed(&producer, 0, 1);
+	assert_eq!(frames(&mut ordered), ["0.0", "pending"]);
+	open.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+		.unwrap();
+	assert_eq!(
+		frames(&mut ordered),
+		["0.1", "pending"],
+		"the group is kept across polls"
+	);
+
+	framed(&producer, 1, 1).finish().unwrap();
+	framed(&producer, 2, 1).finish().unwrap();
+	let taken = ordered.poll_next_group(&kio::Waiter::noop());
+	assert!(matches!(taken, Poll::Ready(Ok(Some(group))) if group.start == 1));
+	open.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+		.unwrap();
+	assert_eq!(frames(&mut ordered), ["2.0", "pending"]);
 }
 
 /// A range starting and ending inside cached groups reads only the frames it covers,
@@ -32142,6 +32379,52 @@ async fn a_fetch_asks_a_group_its_feed_dropped() {
 			.unwrap()
 			.expect("a live track");
 		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+	}
+}
+
+/// A fetch asks for the groups its feed dropped though the record of the drops is gone, whether
+/// a debt or the grace forgot it before the fetch looked: the feed never sends them, so a fetch
+/// that awaited one would hang. It still awaits the group between them, which the feed owes.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetch_asks_a_group_its_feed_dropped_even_once_forgotten() {
+	for (pending, parked) in [(false, false), (false, true), (true, false), (true, true)] {
+		let case = format!("pending {pending}, parked {parked}");
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		producer.proven();
+		let dynamic = producer.requests();
+		producer.report_largest(Position::group(9), false);
+		producer.set_fed(Fed::Groups(std::iter::once(1..4).collect()));
+		match pending {
+			true => producer.request_start(None).unwrap(),
+			false => producer.start_resolved(1).unwrap(),
+		};
+		let mut fetch = producer.subscribe(Subscription {
+			session: true,
+			placed: [(0, 1)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(1),
+				end: Some(3),
+				..Default::default()
+			}])
+		});
+		if parked {
+			assert_eq!(read_now(&mut fetch, false), None, "{case}: the feed still brings them");
+			assert!(dynamic.requested_fill().now_or_never().is_none(), "{case}");
+		}
+		producer.drop_received(1..2, Vec::new());
+		producer.drop_received(3..4, Vec::new());
+		producer.forget_lost();
+		assert_eq!(read_now(&mut fetch, false), None, "{case}: the fills are out");
+		let mut asked = RangeSet::new();
+		let mut fills = Vec::new();
+		while let Some(fill) = dynamic.requested_fill().now_or_never() {
+			let fill = fill.unwrap().expect("a live track");
+			asked.insert(fill.start().group..fill.end());
+			fills.push(fill);
+		}
+		assert_eq!(asked, RangeSet::from_iter([1..2, 3..4]), "{case}");
 	}
 }
 

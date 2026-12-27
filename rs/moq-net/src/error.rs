@@ -566,6 +566,7 @@ impl Error {
 	/// publisher's word on a single group ([`StreamError::Skip`]), so passed on by the track it
 	/// would name every other group open there as never produced. Mirrors `beyondGroup` in
 	/// `js/net/src/error.ts`.
+	#[cfg(feature = "async")]
 	pub(crate) fn beyond_group(self) -> Self {
 		match self {
 			Self::Stream(StreamError::Skip) => Self::Stream(StreamError::Internal),

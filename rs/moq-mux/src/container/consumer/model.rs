@@ -170,7 +170,7 @@ impl klaw::History for Case {
 		Ok(())
 	}
 
-	fn replay(&self, h: &[Op]) -> Result<Trace, klaw::Disabled> {
+	fn replay(&self, h: &[Op], _: &mut klaw::ReplayCx) -> Result<Trace, klaw::Disabled> {
 		use kio::clock::sim;
 		sim::run_seeded(0, async {
 			let track = moq_net::broadcast::Info::new()
@@ -354,27 +354,37 @@ fn ordered_consumer() {
 		warm,
 		Backlog { min: 60, warmup: 50 },
 	] {
-		klaw::history(case, DEPTH).check().unwrap();
+		klaw::history(case).up_to(DEPTH).check().unwrap();
 	}
 	const I: Item = Picture(0, 0, b'I');
 	const N: Item = Picture(100, 100, b'N');
-	klaw::history(Order, DEPTH)
+	klaw::history(Order)
+		.up_to(DEPTH)
 		.find(|_, t| t.ops.starts_with(&[Next, Open]) && t.items == [I, N])
-		.unwrap();
-	klaw::history(Order, DEPTH)
+		.unwrap()
+		.expect("the next group first");
+	klaw::history(Order)
+		.up_to(DEPTH)
 		.find(|_, t| {
 			t.ops.contains(&Cut)
 				&& t.ops.contains(&ReadPair)
 				&& t.items == [I, Picture(0, 30, b'P'), Picture(0, 10, b'B'), Gap, N]
 		})
-		.unwrap();
-	klaw::history(Order, DEPTH)
+		.unwrap()
+		.expect("a cut after a pair");
+	klaw::history(Order)
+		.up_to(DEPTH)
 		.find(|_, t| t.items == [I, N, End(200, 200), Eof])
-		.unwrap();
-	klaw::history(warm, DEPTH)
+		.unwrap()
+		.expect("a clean end");
+	klaw::history(warm)
+		.up_to(DEPTH)
 		.find(|_, t| t.items == [N, Picture(200, 200, b'T')])
-		.unwrap();
-	klaw::history(Expiry, DEPTH)
+		.unwrap()
+		.expect("a warm start at the next group");
+	klaw::history(Expiry)
+		.up_to(DEPTH)
 		.find(|_, t| t.items == [I, Gap, N, Picture(100, 130, b'A')])
-		.unwrap();
+		.unwrap()
+		.expect("an expired gap");
 }

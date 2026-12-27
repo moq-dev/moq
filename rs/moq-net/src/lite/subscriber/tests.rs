@@ -4149,6 +4149,74 @@ async fn a_recovery_too_big_to_hold_is_not_recovered_again_once_its_eviction_is_
 	);
 }
 
+/// A recovery the pool can't hold goes back to its reader rather than failing it, where the
+/// session serves flights: the publisher still has the group, so its reader boards one for it.
+#[kio::test]
+async fn a_recovery_too_big_to_hold_reaches_its_reader_on_a_flight() {
+	let (serve, _serving, tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+	let waiter = kio::Waiter::noop();
+	let pool = crate::cache::Pool::unbounded();
+	let copy = crate::track::Producer::new(
+		std::sync::Arc::new(crate::broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		}),
+		"video",
+		crate::track::Info::default()
+			.with_timescale(crate::Timescale::MILLI)
+			.with_max_age(None),
+	);
+	let requests = copy.requests().partial_groups();
+	let write = |mut group: group::Producer| {
+		let time = crate::Timestamp::from_millis(group.start).unwrap();
+		group.write_frame(Frame::new(time, b"frame".as_slice())).unwrap();
+		let end = group.start + 1;
+		group.finish_at(end).unwrap();
+	};
+	for key in 0..3 {
+		write(copy.create_empty(group::Info { start: key * 1000 }).unwrap());
+	}
+	copy.evict(0);
+	let mut reader = copy
+		.subscribe(crate::track::Subscription::default().with_range(0..1))
+		.ordered();
+	assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed");
+	let next_fill = || match requests.poll_requested_fill(&waiter) {
+		Poll::Ready(Ok(fill)) => fill,
+		_ => None,
+	};
+	let fill = next_fill().expect("group 0 is a miss");
+	assert_eq!(fill.next_run(), Some(0..1), "the fill awaits group 0");
+	// The recovery lands, and a debt evicts it before the fill answers.
+	write(copy.create_empty(group::Info { start: 0 }).unwrap());
+	pool.resize(0);
+	copy.evict(0);
+	let mut fills = fills::RangeFills::default();
+	fills.push(fill);
+	let Ok(mut accounted) = tail.write() else {
+		unreachable!("the tail is open");
+	};
+	accounted.account(0..1, serve.subscriber.runtime.now());
+	drop(accounted);
+	fills.recovered_once(0..1);
+	fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+	assert!(!fills.recovering(), "not recovered without end");
+
+	let Poll::Ready(Ok(Some(mut group))) = reader.poll_next_group(&waiter) else {
+		panic!("group 0 reaches its reader");
+	};
+	assert!(group.poll_read_frame(&waiter).is_pending());
+	let flight = next_fill().expect("a flight is asked");
+	assert!(flight.is_flight());
+	write(flight.accept(0, None).unwrap().expect("a fresh group"));
+	let Poll::Ready(Ok(Some(frame))) = group.poll_read_frame(&waiter) else {
+		panic!("the frame is read");
+	};
+	assert_eq!(frame.payload.as_ref(), b"frame");
+	assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(None))));
+	assert_eq!(group.end(), Some(1));
+}
+
 /// A group evicted after the subscription delivered it is recovered again even when the
 /// run owing it starts with keys a recovery answered skipped: a refusal answers only its
 /// own keys.

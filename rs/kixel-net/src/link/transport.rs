@@ -163,6 +163,17 @@ impl<S: Session> Session for Transport<S> {
 		(self.session().send_datagram_buf(payload, options)).map_err(TransportError::Session)
 	}
 
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		options: SendOptions<'_, Group<S>>,
+	) -> Poll<Result<(), Self::Error>> {
+		if self.service.off() {
+			return Poll::Ready(Err(self.ended()));
+		}
+		(self.session().poll_datagram_ready(waiter, options)).map_err(TransportError::Session)
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {
 		let pop = || match ready!(self.service.lane.datagrams.poll_pop(waiter)) {
 			Ok((_, payload)) => Poll::Ready(Ok(payload)),

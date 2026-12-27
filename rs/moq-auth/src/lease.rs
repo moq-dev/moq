@@ -473,6 +473,11 @@ impl Consumer {
 		self.hold.state.read().grant.clone()
 	}
 
+	#[cfg(feature = "async")]
+	pub(crate) fn is_closed(&self) -> bool {
+		self.hold.state.read().closed.is_some()
+	}
+
 	/// The next update: the new grant, or the reason the lease ended.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Grant, Reason>> {

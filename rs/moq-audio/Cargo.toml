@@ -143,9 +143,10 @@ tracing = { workspace = true }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 
-# Linux system and per-application audio link directly to playback streams.
-# This is the crate cpal's PipeWire host links. `libc` opens a pidfd to wake
-# application capture on exit.
+# Linux system and per-application audio, behind the `pipewire` feature: a
+# capture stream linked to the default sink's monitor or to an application's
+# playback streams. The same crate cpal's PipeWire host links. `libc` opens a
+# pidfd, so capture ends when the application exits rather than on a timer.
 [target.'cfg(target_os="linux")'.dependencies]
 libc = { workspace = true, optional = true }
 pipewire = { version = "0.10", optional = true }

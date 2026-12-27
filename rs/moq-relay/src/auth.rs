@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::http;
+use moq_auth::guard::Capabilities;
 use moq_auth::{Bytes, Grant, Request, lease};
 use moq_auth::{Prefix, Prefixes};
 use moq_net::{Path, stats::Tier};
@@ -443,6 +444,15 @@ impl Granted {
 	}
 }
 
+/// What the relay enforces, so a grant needing anything newer is refused rather than ignored.
+/// [`Pacer::supports`] still decides whether one connection can be held to a bitrate cap.
+const CAPABILITIES: Capabilities = Capabilities::new()
+	.with_root_rewrite(true)
+	.with_mounts(true)
+	.with_link(true)
+	.with_rate(true)
+	.with_hidden(true);
+
 const TIER_LIMIT: &str = "stats tier limit reached, grant names a new tier";
 
 /// The tier of a session's grant as its latest re-check left it, for readers that outlive a
@@ -547,6 +557,9 @@ impl Lease {
 	///
 	/// A capped grant needs `pacer` to hold the connection to it, and is refused without.
 	fn from_grant(path: &str, grant: &Grant, consumer: lease::Consumer, pacer: Option<Pacer>) -> Result<Self, Error> {
+		CAPABILITIES
+			.validate(grant)
+			.map_err(|denied| Error::Forbidden(denied.message().to_string()))?;
 		let caps = Caps::of(grant);
 		if !Pacer::supports(pacer.as_ref(), caps) {
 			return Err(Error::Unenforced {
@@ -1254,13 +1267,15 @@ fn answered_with(answered: Result<lease::Consumer, Error>) -> Result<(lease::Con
 }
 
 /// Hold a changed grant to the contract its first answer met: one that admits nothing
-/// narrowed the session away, and one already past its expiry ended it.
+/// narrowed the session away, one already past its expiry ended it, and one the relay
+/// cannot enforce is refused.
 fn still_valid(grant: &Grant) -> Result<(), lease::Reason> {
 	grant.validate().map_err(|err| match err {
 		moq_auth::Error::UselessGrant => lease::Reason::Narrowed,
 		moq_auth::Error::GrantExpired => lease::Reason::Expired,
 		err => err.to_string().into(),
-	})
+	})?;
+	CAPABILITIES.validate(grant).map_err(|_| lease::Reason::Narrowed)
 }
 
 /// The sessions an embedded [`Auth`] is waiting to admit, in arrival order.

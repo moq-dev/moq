@@ -7,7 +7,7 @@
 
 use std::{
 	fmt::Debug,
-	hash::Hash,
+	marker::PhantomData,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -15,7 +15,7 @@ use std::{
 	task::{Wake, Waker},
 };
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, History, ReplayCx, history::Report};
 
 /// One coalescing executor notification.
 #[derive(Default)]
@@ -41,79 +41,71 @@ impl Wake for Signal {
 }
 
 /// A bounded environment for a real component.
-pub trait Scenario: Copy + Debug + Eq + Hash {
+pub trait Scenario: Copy + Debug + Eq {
+	/// The most steps a schedule may take, past which it counts as never ending.
+	const MAX_DEPTH: usize = 64;
+
 	/// Run the prefix, list enabled steps and report whether the obligation was fulfilled.
 	fn replay(trace: &[Self], enabled: &mut Vec<Self>) -> bool;
 
-	/// Check all fair schedules, including stuttering once no step is enabled.
+	/// Check that every schedule ends, with the obligation fulfilled.
 	/// Require each named interleaving to be reachable.
 	fn check(witness: &[Self], others: &[&[Self]]) {
-		let mut initial = Schedule {
-			trace: Vec::new(),
-			enabled: Vec::new(),
-			done: false,
-		};
-		initial.done = Self::replay(&[], &mut initial.enabled);
-		klaw::checker(initial.clone())
-			.exact()
-			.live(&[Property::settles("Completes", |s: &Schedule<Self>| s.done)])
-			.unwrap();
-		// Each state is an exact history. Check its edges directly instead of
-		// searching the entire graph again for every witness.
+		explore::<Self>().unwrap_or_else(|err| panic!("{err}"));
+		// Replay each interleaving directly instead of searching for it.
 		for path in std::iter::once(witness).chain(others.iter().copied()) {
-			let mut state = initial.clone();
-			for &step in path {
-				assert!(
-					state.enabled.contains(&step),
-					"cannot take {step:?} after {:?}",
-					state.trace
-				);
-				state.step(step, &mut Vec::new()).unwrap();
+			let mut enabled = Vec::new();
+			Self::replay(&[], &mut enabled);
+			for (taken, step) in path.iter().enumerate() {
+				let trace = &path[..taken];
+				assert!(enabled.contains(step), "cannot take {step:?} after {trace:?}");
+				enabled.clear();
+				Self::replay(&path[..=taken], &mut enabled);
 			}
 		}
 	}
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct Schedule<E> {
-	trace: Vec<E>,
+/// Search every schedule of `E`.
+///
+/// Each one either stops, where [`History::quiet`] asks for the obligation, or outgrows
+/// [`Scenario::MAX_DEPTH`]. So a pass says what weak fairness would: an environment that keeps
+/// taking *some* enabled step fulfills it. It cannot manufacture a wake once every participant
+/// has parked.
+fn explore<E: Scenario>() -> Result<Report<E>, klaw::Error<Vec<E>>> {
+	let report = klaw::history(Schedule::<E>(PhantomData))
+		.max_depth(E::MAX_DEPTH)
+		.check()?;
+	assert!(report.stats.quiet > 0, "no schedule ended: {:?}", report.stats);
+	Ok(report)
+}
+
+struct Schedule<E>(PhantomData<E>);
+
+/// What a schedule leaves.
+struct Observed<E> {
 	enabled: Vec<E>,
 	done: bool,
 }
 
-impl<E: Scenario> Machine for Schedule<E> {
+impl<E: Scenario> History for Schedule<E> {
 	type Event = E;
-	type Output = ();
+	type Observation = Observed<E>;
 
-	fn step(&mut self, event: E, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.trace.push(event);
-		self.enabled.clear();
-		self.done = E::replay(&self.trace, &mut self.enabled);
-		Ok(())
+	fn events(&self, _: &[E], observed: &Observed<E>, out: &mut Vec<E>) {
+		out.extend_from_slice(&observed.enabled);
+	}
+
+	fn replay(&self, trace: &[E], _: &mut ReplayCx) -> Result<Observed<E>, Disabled> {
+		let mut enabled = Vec::new();
+		let done = E::replay(trace, &mut enabled);
+		Ok(Observed { enabled, done })
+	}
+
+	fn quiet(&self, observed: &Observed<E>) -> Result<(), &'static str> {
+		observed.done.then_some(()).ok_or("Completes")
 	}
 }
 
-impl<E: Scenario> Explore for Schedule<E> {
-	fn events(&self, out: &mut Vec<E>) {
-		out.extend_from_slice(&self.enabled);
-	}
-
-	fn quiet(&self) -> Result<(), &'static str> {
-		// A quiescent state may stutter. The temporal property decides whether that's safe.
-		Ok(())
-	}
-}
-
-impl<E: Scenario> Fair for Schedule<E> {
-	type Class = ();
-
-	fn fairness(&self, _: &E) -> Option<()> {
-		// The environment eventually takes *some* enabled step. It cannot
-		// manufacture a wake once every participant has parked.
-		Some(())
-	}
-
-	fn strong(_: &()) -> bool {
-		false
-	}
-}
+#[cfg(test)]
+mod test;

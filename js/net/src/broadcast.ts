@@ -503,6 +503,7 @@ async function fetchGroup(
 			const recv = hooks.tryRecvGroup(subscriber, true);
 			switch (recv.kind) {
 				case "group":
+					if (options.frameLimit !== undefined) hooks.capGroup(recv.group, options.frameLimit);
 					// Close the subscription once the caller has read or released the group, not
 					// now: an in-progress group must keep receiving frames for its lifetime
 					// (mirrors Rust poll_fetch), and a failed group's unread frames stay in the

@@ -5,7 +5,7 @@ use super::{Index, Listing, confirmation};
 use crate::consumer::track::Hole;
 use crate::layout::{Entry, Frame, Name, Object, Table};
 use crate::{Info, layout};
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 use object_store::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,52 +103,58 @@ impl Reader {
 
 impl Machine for Reader {
 	type Event = Step;
-	type Output = (u64, u8);
 
-	fn step(&mut self, step: Step, out: &mut Vec<Self::Output>) -> Result<(), Disabled> {
+	fn step(&self, step: Step, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		let mut read = None;
 		match step {
-			Step::Put => self.written += 1,
-			Step::Publish => self.visible += 1,
-			Step::Delete(i) => self.deleted |= 1 << i,
-			Step::Heal => self.healthy = true,
-			Step::Refresh(stale) => self.index.reconcile(self.index.known, &self.snapshot(stale)),
+			Step::Put => next.written += 1,
+			Step::Publish => next.visible += 1,
+			Step::Delete(i) => next.deleted |= 1 << i,
+			Step::Heal => next.healthy = true,
+			Step::Refresh(stale) => next.index.reconcile(next.index.known, &next.snapshot(stale)),
 			Step::GetErr(i, response) => {
-				self.retry |= 1 << i;
+				next.retry |= 1 << i;
 				let (start, object) = listing(i);
 				// None is a LIST failure, never an exhausted listing.
 				let gone = response.and_then(|stale| {
-					self.snapshot(stale)
+					next.snapshot(stale)
 						.iter()
 						.map(|(_, stored)| Some(&stored.path))
 						.chain([None])
 						.find_map(|next| confirmation(&object.path, next))
 				});
-				if self.mutation == Mutation::DropOnGetError {
-					self.index.remove(start);
+				if next.mutation == Mutation::DropOnGetError {
+					next.index.remove(start);
 				} else if gone == Some(true) {
-					if self.index.objects.range(..start).next_back().is_none() {
-						self.index
-							.reconcile(self.index.known, &self.snapshot(response.unwrap()));
+					if next.index.objects.range(..start).next_back().is_none() {
+						next.index
+							.reconcile(next.index.known, &next.snapshot(response.unwrap()));
 					} else {
 						// Cancellation can leave the second full reconciliation outstanding.
-						self.index.remove(start);
+						next.index.remove(start);
 					}
 				}
 			}
 			Step::Read(i) => {
-				self.retry &= !(1 << i);
-				let (start, path) = self.index.at(listing(i).0).unwrap();
+				next.retry &= !(1 << i);
+				let (start, path) = next.index.at(listing(i).0).unwrap();
 				let Name::Object(key) = Name::parse(path.filename().unwrap()).unwrap() else {
 					unreachable!()
 				};
 				let object = media((key.group / 3).try_into().unwrap(), 3);
-				out.push((start.0, object.entries[0].frames[0].payload[0]));
+				read = Some((start.0, object.entries[0].frames[0].payload[0]));
 			}
 		}
-		for i in 0..self.visible {
-			if !self.index.objects.contains_key(&listing(i).0) {
-				self.retry &= !(1 << i);
+		for i in 0..next.visible {
+			if !next.index.objects.contains_key(&listing(i).0) {
+				next.retry &= !(1 << i);
 			}
+		}
+		if let Some((group, byte)) = read {
+			cx.emit(|| (group, byte));
+			let stored = byte < self.written && group == u64::from(byte) * 3 && self.deleted & (1 << byte) == 0;
+			cx.require(stored, "NoInventedContent");
 		}
 		Ok(())
 	}
@@ -171,9 +177,7 @@ impl Machine for Reader {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Reader {
 	fn events(&self, out: &mut Vec<Step>) {
 		if self.written < 2 {
 			out.push(Step::Put);
@@ -207,7 +211,7 @@ impl Explore for Reader {
 		out.extend(self.stale().map(Step::Refresh));
 	}
 
-	fn transition(&self, step: &Step, next: &Self, out: &[Self::Output]) -> Result<(), &'static str> {
+	fn transition(&self, step: &Step, next: &Self) -> Result<(), &'static str> {
 		if let Step::GetErr(i, response) = *step {
 			let absent = response.is_some_and(|lag| self.deleted & !lag & (1 << i) != 0);
 			if next.index.objects.contains_key(&listing(i).0) == absent {
@@ -215,11 +219,6 @@ impl Explore for Reader {
 			}
 			if absent && !next.index.skips_due {
 				return Err("SkipCleanup");
-			}
-		}
-		for &(group, byte) in out {
-			if byte >= self.written || group != u64::from(byte) * 3 || self.deleted & (1 << byte) != 0 {
-				return Err("NoInventedContent");
 			}
 		}
 		Ok(())
@@ -234,11 +233,10 @@ impl Reader {
 
 impl Fair for Reader {
 	type Class = Step;
-	fn fairness(&self, step: &Step) -> Option<Step> {
-		matches!(step, Step::Heal | Step::Publish | Step::Refresh(0) | Step::Read(_)).then_some(*step)
-	}
-	fn strong(_: &Step) -> bool {
-		false
+	fn fairness(&self, step: &Step, _: &Self, out: &mut Vec<Fairness<Step>>) {
+		if matches!(step, Step::Heal | Step::Publish | Step::Refresh(0) | Step::Read(_)) {
+			out.push(Fairness::Weak(*step));
+		}
 	}
 }
 
@@ -266,7 +264,6 @@ fn check_hole(index: &mut Index, left: u64, right: u64, recorded: bool) -> Resul
 #[test]
 fn retention_and_read_faults() {
 	klaw::checker(Reader::new(Mutation::None))
-		.exact()
 		.live(&[Property::settles("FillsRecover", Reader::caught_up)])
 		.unwrap();
 }

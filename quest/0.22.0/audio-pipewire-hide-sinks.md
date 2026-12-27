@@ -42,12 +42,12 @@ Filtering by direction alone would either change nothing or hide real inputs.
 - Keep `resolve()` searching the host's unfiltered `input_devices()`.
   Clarify its comment at `capture.rs:1076` and the listing docs. Output-only
   devices still fail resolution, while explicit monitor IDs remain valid
-  capture inputs and can include our playback. Keep `Source::System` as the
-  way to exclude our own playback.
+  capture inputs and can include our playback. `Source::System` includes it
+  too until [its 0.23 redesign](/quest/0.23/audio-pipewire-limiter-and-bus-stats.md).
 
 ### Verification
 
-Add an ignored test under `capture/pipewire/tests/system.rs` and run it via
+Add an ignored test to `capture/pipewire.rs`'s tests and run it via
 `just rs audio-devices`. Start with `test/lib/pipewire.py`'s private
 `moq-null` sink and no sources. Then add test-scoped null adapters for
 `Audio/Source`, `Audio/Duplex` and `Audio/Sink/Internal` with distinct node

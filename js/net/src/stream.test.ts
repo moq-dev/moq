@@ -17,7 +17,7 @@ import { Version } from "./ietf/version.ts";
 import { Version as Lite } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { acceptBudget, type Cursor, Reader, Readers, Stream, type StreamVersion, Writer } from "./stream.ts";
-import { fakeTransport } from "./transport.test-util.ts";
+import { createOptions, fakeTransport } from "./transport.test-util.ts";
 import { TimeoutError } from "./util/timeout.ts";
 import { U64 } from "./util/u64.ts";
 import { Budget } from "./util/yield.ts";
@@ -844,11 +844,11 @@ test("opens ask the transport for a stream at their send order, to refuse them w
 	const options: unknown[] = [];
 	const quic = fakeTransport({
 		createBidirectionalStream: async (opts?: unknown) => {
-			options.push(opts);
+			options.push(createOptions(opts));
 			return { readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() };
 		},
 		createUnidirectionalStream: async (opts?: unknown) => {
-			options.push(opts);
+			options.push(createOptions(opts));
 			return new WritableStream<Uint8Array>();
 		},
 	});

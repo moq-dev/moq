@@ -5,17 +5,16 @@
 use super::*;
 use crate::model::subscription::{Unheld, Window};
 use crate::track::Order;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Fold(Vec<Held>);
 
 impl Machine for Fold {
 	type Event = Held;
-	type Output = ();
 
-	fn step(&mut self, event: Held, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(event);
+	fn step(&self, event: Held, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(event);
 		Ok(())
 	}
 
@@ -80,9 +79,7 @@ impl Machine for Fold {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Fold {
 	fn events(&self, out: &mut Vec<Held>) {
 		if self.0.len() == 3 {
 			return;
@@ -120,7 +117,7 @@ impl Explore for Fold {
 #[test]
 #[cfg_attr(miri, ignore = "all triples of ranges")]
 fn every_policy_mix_survives_folding() {
-	let stats = klaw::checker(Fold::default()).check().unwrap();
+	let stats = klaw::checker(Fold::default()).check().unwrap().stats;
 	// 72 choices, with replacement and without regard to reader identity.
 	assert_eq!(stats.distinct, 1 + 72 + 72 * 73 / 2 + 72 * 73 * 74 / 6);
 }

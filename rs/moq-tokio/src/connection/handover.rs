@@ -119,6 +119,14 @@ impl poll::Session for Rated {
 		self.inner.send_datagram_buf(payload, options)
 	}
 
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<(), Self::Error>> {
+		self.inner.poll_datagram_ready(waiter, options)
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, Self::Error>> {
 		self.inner.poll_recv_datagram(waiter)
 	}
@@ -332,7 +340,7 @@ async fn set_addrs_moves_the_loop() {
 
 use std::hash::{Hash, Hasher};
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 use moq_net::reconnect::{
 	TargetSwitch,
 	model::{Event, Model, Race, TargetList, Write},
@@ -462,13 +470,11 @@ fn address(id: usize) -> SocketAddr {
 	SocketAddr::from(([127, 0, 0, 1], u16::try_from(id).unwrap() + 1))
 }
 
-impl Machine for Connection {
-	type Event = Event;
-	type Output = Write;
-
-	fn step(&mut self, event: Event, out: &mut Vec<Write>) -> Result<(), Disabled> {
-		if let Some(write) = self.policy.step(event) {
-			out.push(write);
+impl Connection {
+	/// Take `event`, returning what it writes. [`Connection::walk`] reads it typed.
+	fn take(&mut self, event: Event) -> Option<Write> {
+		let write = self.policy.step(event);
+		if let Some(write) = write {
 			match write {
 				Write::Established(id) => self.state.connected(
 					id,
@@ -498,6 +504,17 @@ impl Machine for Connection {
 			self.state.connects -= pairs;
 			self.state.ended -= pairs;
 		}
+		write
+	}
+}
+
+impl Machine for Connection {
+	type Event = Event;
+
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		if let Some(write) = cx.mutate().take(event) {
+			cx.emit(|| write);
+		}
 		Ok(())
 	}
 
@@ -524,9 +541,7 @@ impl Machine for Connection {
 			lifecycle.is_closed(),
 		)
 	}
-}
 
-impl Explore for Connection {
 	fn events(&self, out: &mut Vec<Event>) {
 		self.policy.events(out);
 	}
@@ -537,15 +552,12 @@ impl Explore for Connection {
 
 impl Fair for Connection {
 	type Class = Event;
-	fn fairness(&self, event: &Event) -> Option<Event> {
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<Event>>) {
 		match event {
-			Event::Poll | Event::Retire => Some(*event),
-			Event::Close(id) if self.policy.waiting_for_close() == Some(*id) => Some(*event),
-			_ => None,
+			Event::Poll | Event::Retire => out.push(Fairness::Weak(*event)),
+			Event::Close(id) if self.policy.waiting_for_close() == Some(*id) => out.push(Fairness::Weak(*event)),
+			_ => {}
 		}
-	}
-	fn strong(_: &Event) -> bool {
-		false
 	}
 }
 
@@ -556,6 +568,12 @@ fn check(restart: Restart, dials: bool) {
 	};
 	witnesses(init.clone(), restart, dials);
 	check_handover(init, restart);
+}
+
+/// A search of the million states a handover takes, by fingerprint: keeping each to match it
+/// exactly takes 1.1 GB rather than 130 MB, and a third more CPU.
+fn searching<'a>(init: Connection) -> klaw::Checker<'a, Connection> {
+	klaw::checker(init).fingerprint()
 }
 
 fn check_handover(init: Connection, restart: Restart) {
@@ -576,7 +594,7 @@ fn check_handover(init: Connection, restart: Restart) {
 			));
 		}
 	}
-	let stats = klaw::checker(init).live(&properties).unwrap();
+	let stats = searching(init).live(&properties).unwrap().stats;
 	eprintln!("{stats:?}");
 }
 
@@ -627,7 +645,7 @@ fn check_updates(restart: Restart, dials: bool, switch: TargetSwitch, race: Race
 		state: State::default(),
 	};
 	update_witnesses(init.clone(), dials, switch, race);
-	eprintln!("{:?}", klaw::checker(init).check().unwrap());
+	eprintln!("{:?}", searching(init).check().unwrap().stats);
 }
 
 #[test]
@@ -662,7 +680,7 @@ impl Connection {
 				enabled.contains(&event),
 				"{event:?} unavailable in {self:?}: {enabled:?}"
 			);
-			self.step(event, &mut writes).unwrap();
+			writes.extend(self.take(event));
 			self.invariant().unwrap();
 		}
 		writes

@@ -50,10 +50,29 @@ use super::*;
 /// default) never waits behind a newer group. A consumer that pauses and resumes reads what
 /// landed meanwhile, up to the publisher's [`Info::max_age`] and what the cache still holds, so
 /// one that plays media at 1x drops what is too late itself.
+///
+/// # Reading frames
+///
+/// [`Self::poll_read_frame`] reads frames across groups, for a track whose reader wants the
+/// latest value rather than every group: a snapshot, a status, or a renewed token. A group that
+/// ends early is passed over, so its caller has no group error to handle:
+///
+#[cfg_attr(feature = "async", doc = "```no_run")]
+#[cfg_attr(not(feature = "async"), doc = "```ignore")]
+/// # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_net::Result<()> {
+/// let mut tokens = broadcast.track("token")?.subscribe(None).await?.ordered();
+/// while let Some(token) = tokens.read_frame().await? {
+///     println!("group {} frame {}: {:?}", token.group, token.index, token.frame.payload);
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub struct Ordered {
 	pub(super) inner: Subscriber,
 	/// A group read and not yet returned, because a gap below it goes first.
 	pub(super) held: Option<Box<group::Consumer>>,
+	/// The group [`Self::poll_read_frame`] is reading, kept across polls.
+	pub(super) reading: Option<Box<group::Consumer>>,
 	/// The gaps found and not yet returned, with the verdict that may still be withdrawn.
 	pub(super) gaps: BTreeMap<u64, (u64, Hole)>,
 	/// One past the highest key returned, as a group or the end of a gap.
@@ -214,6 +233,18 @@ pub enum Item {
 	},
 }
 
+/// A frame [`Ordered::poll_read_frame`] read, with where it lies in the track.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct OrderedFrame {
+	/// The key of the frame's group.
+	pub group: u64,
+	/// The frame's position within its group, from 0.
+	pub index: u64,
+	/// The frame itself.
+	pub frame: frame::Frame,
+}
+
 impl Ordered {
 	/// The lowest resolved start of the ranges as of the last read. See [`Subscriber::floor`].
 	pub fn floor(&self) -> Option<u64> {
@@ -247,6 +278,47 @@ impl Ordered {
 				Some(Item::Group(group)) => return Poll::Ready(Ok(Some(group))),
 				Some(Item::Gap { .. }) => continue,
 				None => return Poll::Ready(Ok(None)),
+			}
+		}
+	}
+
+	/// The next frame across groups, in key order, with its group and its position there.
+	///
+	/// A group that ends early is a gap this read continues past, whatever ended it: the budget
+	/// giving up on it, the cache evicting it, or its publisher aborting it. The frames already
+	/// here are read first, then the next group's. So a reader of the latest value never handles
+	/// a group's error; read with [`Self::poll_next_item`] and each group's own
+	/// [`poll_read_frame`](group::Consumer::poll_read_frame) to learn why one failed.
+	///
+	/// Shares the cursor of [`Self::poll_next_group`] and [`Self::poll_next_item`]: a group they
+	/// return is not read here, and taking one abandons what is left of the group this was
+	/// reading, so frames never run backwards. Cancelling a read loses nothing.
+	///
+	/// Returns `Ok(Some(frame))` when a frame is available, and otherwise ends as
+	/// [`Self::poll_next_group`] does: a track that aborted still hands out the groups it
+	/// finished before its error.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_read_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<OrderedFrame>>> {
+		loop {
+			let group = match &mut self.reading {
+				Some(group) => group,
+				None => match ready!(self.poll_next_group(waiter)?) {
+					Some(group) => self.reading.insert(Box::new(group)),
+					None => return Poll::Ready(Ok(None)),
+				},
+			};
+			match ready!(group.poll_read_frame(waiter)) {
+				Ok(Some(frame)) => {
+					return Poll::Ready(Ok(Some(OrderedFrame {
+						group: group.start,
+						// The reader now names the frame after it.
+						index: group.index() - 1,
+						frame,
+					})));
+				}
+				// Read whole, or that group's gap: only the track's own end, from the next group
+				// read, ends this read.
+				Ok(None) | Err(_) => self.reading = None,
 			}
 		}
 	}
@@ -316,6 +388,8 @@ impl Ordered {
 		match read {
 			Poll::Ready(Ok(Some(group))) => {
 				let key = group.start;
+				// One cursor: a frame read must not go back to a group below this one.
+				self.reading = None;
 				match self.lowest_gap() {
 					// The gap lies wholly below it, or around it: the part below goes first.
 					Some((at, span)) if span.start < key => {

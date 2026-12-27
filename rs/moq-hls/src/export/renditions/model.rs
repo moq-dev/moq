@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 use super::{Discontinuities, Key};
 use crate::export::Kind;
@@ -107,70 +107,70 @@ impl Model {
 
 impl Machine for Model {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.broken.is_some() {
 			return Err(Disabled);
 		}
 		let fresh = self.identities.len() < IDENTITIES;
 		match event {
-			Event::Add(key) if fresh && self.listed(key).is_none() => self.register(key),
+			Event::Add(key) if fresh && self.listed(key).is_none() => cx.mutate().register(key),
 			Event::Reconfigure(key) if fresh => {
 				let old = self.listed(key).ok_or(Disabled)?;
-				self.identities[old].listed = false;
-				self.register(key);
+				let next = cx.mutate();
+				next.identities[old].listed = false;
+				next.register(key);
 			}
 			Event::Remove(key) => {
 				let old = self.listed(key).ok_or(Disabled)?;
-				self.identities[old].listed = false;
+				cx.mutate().identities[old].listed = false;
 			}
 			Event::Hold(key) => {
 				let listed = self.listed(key).ok_or(Disabled)?;
 				if self.identities[listed].held {
 					return Err(Disabled);
 				}
-				self.identities[listed].held = true;
+				cx.mutate().identities[listed].held = true;
 			}
 			Event::Release => {
 				if !self.identities.iter().any(|i| i.held) {
 					return Err(Disabled);
 				}
-				for identity in &mut self.identities {
+				for identity in &mut cx.mutate().identities {
 					identity.held = false;
 				}
 			}
 			Event::Stamp(identity, broken) if self.stamps < STAMPS => {
 				let identity = self.identities.get(identity).filter(|i| i.alive()).ok_or(Disabled)?;
 				let key = identity.key;
-				self.stamps += 1;
-				let sequence = self.counts.stamp(&identity_key(key), broken);
-				if let Some((newest, grow)) = self.newest.get(&key)
+				let next = cx.mutate();
+				next.stamps += 1;
+				let sequence = next.counts.stamp(&identity_key(key), broken);
+				if let Some((newest, grow)) = next.newest.get(&key)
 					&& (sequence < *newest || ((broken || *grow) && sequence == *newest))
 				{
-					self.broken = Some("DiscontinuityMonotonic");
+					next.broken = Some("DiscontinuityMonotonic");
 				}
-				self.newest.insert(key, (sequence, false));
+				next.newest.insert(key, (sequence, false));
 			}
 			Event::Restart if self.restarts < RESTARTS => {
-				self.restarts += 1;
-				self.counts.restart();
-				for (_, grow) in self.newest.values_mut() {
+				let next = cx.mutate();
+				next.restarts += 1;
+				next.counts.restart();
+				for (_, grow) in next.newest.values_mut() {
 					*grow = true;
 				}
 			}
 			_ => return Err(Disabled),
 		}
-		self.prune();
+		cx.mutate().prune();
 		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		self.broken.map_or(Ok(()), Err)
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<Event>) {
 		for key in 0..2 {
 			out.extend([
@@ -194,12 +194,12 @@ impl Explore for Model {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive rendition search")]
 fn discontinuities_never_go_back() {
-	let stats = klaw::checker(Model::new()).check().unwrap();
+	let stats = klaw::checker(Model::new()).check().unwrap().stats;
 	assert!(stats.distinct > 1_000, "{stats:?}");
 	// A predecessor a cursor holds stamps after its replacement did, and a replacement stamps
 	// after a restart.
 	let found = klaw::checker(Model::new())
-		.find(|m, _| {
+		.find(|m| {
 			m.identities.len() >= 2
 				&& m.identities[0].held
 				&& !m.identities[0].listed

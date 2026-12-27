@@ -7,7 +7,7 @@ import pytest
 from moq_carla_sim import runtime
 from moq_carla_sim.drive import Command, Drive, DriveState, Gear, TimestampEntry
 from moq_carla_sim.publish import Drivers, Pose
-from moq_carla_sim.runtime import MAX_STAGE_MS, StuckDetector, capture_publish_summary, latency_breakdown
+from moq_carla_sim.runtime import MAX_STAGE_MS, StuckDetector, latency_breakdown
 from moq_carla_sim.world import STARTUP_HOLD, Clock, Truck, drive_hold, status_hold
 
 
@@ -71,53 +71,6 @@ def test_latency_breakdown_survives_any_finite_timestamps() -> None:
     )
 
     assert [stage["ms"] for stage in latency_breakdown(stages)] == [0, MAX_STAGE_MS]
-
-
-def test_capture_publish_summary_reports_mean_p95_and_max_in_ms() -> None:
-    assert capture_publish_summary([0.01, 0.02, 0.03]) == pytest.approx((20.0, 30.0, 30.0))
-
-
-def test_report_video_logs_and_resets_capture_publish_samples(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
-    async def scenario() -> None:
-        now = 0.0
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: now)
-        samples = [[[0.01, 0.02, 0.03], [0.04]], [[], []]]
-        taken: list[list[list[float]]] = []
-        video = SimpleNamespace(published=[0, 0], rendition_names=["sd", "hd"])
-
-        def take_capture_publish_latencies() -> list[list[float]]:
-            value = samples.pop(0)
-            taken.append(value)
-            return value
-
-        video.take_capture_publish_latencies = take_capture_publish_latencies
-        session = runtime.TruckSession.__new__(runtime.TruckSession)
-        session._video = video
-        session._truck = SimpleNamespace(name="truck1")
-
-        async def sleep(delay: float) -> None:
-            nonlocal now
-            assert delay == runtime.REPORT_INTERVAL
-            now += delay
-            if len(taken) == 2:
-                raise asyncio.CancelledError
-            if not taken:
-                video.published[:] = [2, 1]
-
-        monkeypatch.setattr(runtime.asyncio, "sleep", sleep)
-        with pytest.raises(asyncio.CancelledError):
-            await session._report_video()
-
-        assert taken == [[[0.01, 0.02, 0.03], [0.04]], [[], []]]
-
-    with caplog.at_level("INFO"):
-        asyncio.run(scenario())
-    assert "truck1: publishing sd=0.2 fps, hd=0.1 fps" in caplog.text
-    assert (
-        "truck1: capture→publish sd (mean 20.0 ms, p95 30.0 ms, max 30.0 ms), "
-        "hd (mean 40.0 ms, p95 40.0 ms, max 40.0 ms)"
-    ) in caplog.text
 
 
 def control_session() -> runtime.TruckSession:

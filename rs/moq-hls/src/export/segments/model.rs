@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 use super::{At, Cursor, Cutting, Expiry, Id, Instant, MAX_SEGMENTS, Next, Opened, Phase, Producer, Row, State};
 use crate::export::grid::Groups;
@@ -555,30 +555,27 @@ impl std::fmt::Debug for Model {
 
 impl Machine for Model {
 	type Event = Op;
-	type Output = ();
 
 	/// Bounded by what grows the window: the rows appended and the runs restarted. Every other
 	/// op changes a bounded state, or nothing.
-	fn step(&mut self, op: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, op: Op, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.broken.is_some() || (op.grows() && self.growth == self.growth_limit) {
 			return Err(Disabled);
 		}
 		let grown = |m: &Self| (m.window.state.produced, m.window.state.resets);
-		let before = grown(self);
-		if let Err(rule) = self.window.apply(op) {
-			self.broken = Some(rule);
+		let next = cx.mutate();
+		if let Err(rule) = next.window.apply(op) {
+			next.broken = Some(rule);
 		}
 		// An op refused for a finished window spends nothing.
-		self.growth += (grown(self) != before) as usize;
+		next.growth += (grown(next) != grown(self)) as usize;
 		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		self.broken.map_or(Ok(()), Err)
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<Op>) {
 		out.extend(OPS.iter().filter(|op| self.window.pause || **op != Op::Pause));
 	}
@@ -607,7 +604,7 @@ fn models(witness: bool) -> [Model; 3] {
 #[cfg_attr(miri, ignore = "exhaustive window search")]
 fn windows_and_cursors() {
 	for model in models(false) {
-		let stats = klaw::checker(model).check().unwrap();
+		let stats = klaw::checker(model).check().unwrap().stats;
 		assert!(stats.distinct > 1_000, "{stats:?}");
 	}
 }
@@ -618,7 +615,7 @@ fn windows_and_cursors() {
 fn the_search_reaches_each_case() {
 	let found = |name: &str, model: usize, f: fn(&Reader, &Window) -> bool| {
 		let found = klaw::checker(models(true)[model].clone())
-			.find(move |m, _| m.window.reader.as_ref().is_some_and(|r| f(r, &m.window)))
+			.find(move |m| m.window.reader.as_ref().is_some_and(|r| f(r, &m.window)))
 			.unwrap();
 		assert!(found.is_some(), "{name}");
 	};
@@ -902,9 +899,8 @@ impl Hash for Graced {
 
 impl Machine for Graced {
 	type Event = Step;
-	type Output = ();
 
-	fn step(&mut self, step: Step, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, step: Step, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		let grows = step != Step::Wait;
 		if self.broken.is_some()
 			|| (grows && (self.closed || self.growth == GROWTH))
@@ -912,17 +908,16 @@ impl Machine for Graced {
 		{
 			return Err(Disabled);
 		}
-		self.growth += usize::from(grows);
-		self.broken = self.apply(step).err();
+		let next = cx.mutate();
+		next.growth += usize::from(grows);
+		next.broken = next.apply(step).err();
 		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		self.broken.map_or(Ok(()), Err)
 	}
-}
 
-impl Explore for Graced {
 	fn events(&self, out: &mut Vec<Step>) {
 		out.extend([
 			Step::Media(1),
@@ -958,7 +953,7 @@ fn graced() -> [Graced; 2] {
 #[cfg_attr(miri, ignore = "exhaustive window search")]
 fn removed_rows_keep_their_grace() {
 	for model in graced() {
-		let stats = klaw::checker(model).check().unwrap();
+		let stats = klaw::checker(model).check().unwrap().stats;
 		assert!(stats.distinct > 1_000, "{stats:?}");
 	}
 }
@@ -969,7 +964,7 @@ fn removed_rows_keep_their_grace() {
 fn the_grace_search_reaches_each_case() {
 	let found = |name: &str, f: fn(&Graced) -> bool| {
 		let [model, _] = graced();
-		assert!(klaw::checker(model).find(move |m, _| f(m)).unwrap().is_some(), "{name}");
+		assert!(klaw::checker(model).find(f).unwrap().is_some(), "{name}");
 	};
 	// Alone in leaving, a row one long was last listed by a playlist at most two long.
 	found("a shorter playlist listed a removed row last", |m| {
@@ -1022,7 +1017,7 @@ impl klaw::History for Parts {
 		out.extend([Action::List, Action::Resize]);
 	}
 
-	fn replay(&self, history: &[Action]) -> Result<Self::Observation, Disabled> {
+	fn replay(&self, history: &[Action], _: &mut klaw::ReplayCx) -> Result<Self::Observation, Disabled> {
 		let runtime = tokio::runtime::Builder::new_current_thread()
 			.enable_all()
 			.start_paused(true)
@@ -1206,7 +1201,8 @@ async fn parts(history: &[Action]) -> Result<Outcome, &'static str> {
 #[cfg_attr(miri, ignore = "exhaustive rendition search")]
 fn parts_keep_their_identity() {
 	// Grow, two reads, and a listing or resize in every possible order.
-	klaw::history(Parts, 4)
+	klaw::history(Parts)
+		.up_to(4)
 		.cover("listed after two parts", |_, result| *result == Ok(Outcome::Listed(2)))
 		.cover("cut after two parts", |_, result| *result == Ok(Outcome::Cut(2)))
 		.check()

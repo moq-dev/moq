@@ -436,6 +436,12 @@ impl Extent {
 	pub(in crate::model) fn frames_from_first(&self) -> Option<u64> {
 		(self.start == 0 && self.end > 0).then_some(self.end as u64)
 	}
+
+	/// The frames it holds.
+	#[cfg(all(test, feature = "async"))]
+	pub(in crate::model) fn frames(&self) -> std::ops::Range<u64> {
+		self.start as u64..self.end as u64
+	}
 }
 
 /// A copy's [`Head`], shared by every reader that could resume its group elsewhere.
@@ -1557,6 +1563,17 @@ impl GroupState {
 			true => Poll::Ready(Ok(self.wire().cloned())),
 			false => Poll::Pending,
 		}
+	}
+
+	/// Whether the pool evicted this copy before its ingest settled the relay state, so nothing
+	/// here says whether the group has any.
+	#[cfg(feature = "async")]
+	pub(super) fn lost_wire(&self) -> bool {
+		// A finished group settled its state, evicted since or not.
+		matches!(self.outcome, Outcome::Aborted(Abort::Evicted))
+			&& !self.wrote
+			&& self.partial.is_none()
+			&& self.wire().is_none()
 	}
 
 	/// The first time the group can't yet place: none once finished, else its newest frame's

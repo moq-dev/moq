@@ -87,13 +87,19 @@ impl Changes {
 	}
 
 	pub fn remove(&mut self, start: u64) {
-		if let Some((_, revision)) = self.runs.remove(&start) {
-			self.changed.remove(&revision);
+		if let Some((_, changed)) = self.runs.remove(&start) {
+			self.changed.remove(&changed);
+			self.advance();
 		}
 	}
 
-	pub fn insert(&mut self, run: Range<u64>) {
+	/// A removal moves the revision too: what the ledger no longer accounts for is a change.
+	fn advance(&mut self) {
 		self.revision = self.revision.checked_add(1).expect("run revisions exhausted");
+	}
+
+	pub fn insert(&mut self, run: Range<u64>) {
+		self.advance();
 		let revision = self.revision;
 		match self.runs.entry(run.start) {
 			std::collections::btree_map::Entry::Occupied(mut entry) => {

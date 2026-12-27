@@ -1140,6 +1140,8 @@ export interface ResumeSource {
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
+	/** The sorted keys of groups still cached by one of this reader's copies in `[start, end)`. */
+	cachedKeys(start: bigint, end: bigint): bigint[];
 	/** As `hooks.resetGroup`, from the newest of this reader's copies that holds one. */
 	resetGroup(key: bigint, index: number): GroupConsumer | undefined;
 	/** As `hooks.shownPast`, across this reader's copies. */
@@ -2045,6 +2047,8 @@ interface Hooks {
 	failedLive: (subscriber: Subscriber) => ReadonlySet<bigint>;
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
+	/** The sorted keys of groups the subscriber's track still caches in `[start, end)`. */
+	cachedKeys: (subscriber: Subscriber, start: bigint, end: bigint) => bigint[];
 	/**
 	 * A fresh read handle on a group reset short whose copy still holds frame `index` whole, for a
 	 * read already in the group to continue: it reads the frames that arrived before the reset,
@@ -2361,6 +2365,8 @@ interface Hooks {
 	groupFailed: (group: GroupConsumer) => Error | undefined;
 	/** Whether a group's reader lost its cached front to live-edge shedding. */
 	groupShed: (group: GroupConsumer) => boolean;
+	/** End a reader's group before frame `end`, as if it finished there. Assigned by `group.ts`. */
+	capGroup: (group: GroupConsumer, end: number) => void;
 	/**
 	 * Carry a group across its logical track's route changes. Attached before the group is handed
 	 * out, so its `closed` never settles on a failure the recovery continues past.

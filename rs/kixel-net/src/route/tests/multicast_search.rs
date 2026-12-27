@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::route::relay;
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 use super::multi::Tie;
 use super::multicast::RelaySim;
@@ -182,11 +182,11 @@ impl fmt::Debug for World<'_> {
 
 impl Machine for World<'_> {
 	type Event = Step;
-	type Output = (&'static str, String);
 
-	fn step(&mut self, step: Step, out: &mut Vec<Self::Output>) -> Result<(), Disabled> {
-		if let Err(failure) = self.search.apply(self, &step) {
-			out.push(failure);
+	fn step(&self, step: Step, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		if let Err((rule, why)) = self.search.apply(cx.mutate(), &step) {
+			cx.emit(|| why);
+			cx.rule(Err(rule));
 		}
 		Ok(())
 	}
@@ -197,15 +197,9 @@ impl Machine for World<'_> {
 			rule
 		})
 	}
-}
 
-impl Explore for World<'_> {
 	fn events(&self, out: &mut Vec<Step>) {
 		self.search.steps(self, out);
-	}
-
-	fn transition(&self, _: &Step, _: &Self, out: &[Self::Output]) -> Result<(), &'static str> {
-		out.first().map_or(Ok(()), |(rule, _)| Err(*rule))
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -216,15 +210,11 @@ impl Explore for World<'_> {
 impl Fair for World<'_> {
 	type Class = Step;
 
-	fn fairness(&self, event: &Step) -> Option<Step> {
+	fn fairness(&self, event: &Step, _: &Self, out: &mut Vec<Fairness<Step>>) {
 		match event {
-			Step::Deliver(..) | Step::Flush(_) | Step::Fire(_) => Some(*event),
-			_ => None,
+			Step::Deliver(..) | Step::Flush(_) | Step::Fire(_) => out.push(Fairness::Weak(*event)),
+			_ => {}
 		}
-	}
-
-	fn strong(_: &Step) -> bool {
-		false
 	}
 }
 
@@ -590,12 +580,15 @@ fn run(mesh: Mesh, bounds: &Bounds) {
 fn verify(init: World<'_>) {
 	// No fairness on churn: it can stop at any prefix, even before the first change.
 	let report = klaw::checker(init)
+		// Keeping each world to match it exactly takes four times the memory, and half as much
+		// CPU again.
+		.fingerprint()
 		.live(&[
 			Property::settles("Settles", World::settled),
 			Property::settles("Delivered", World::delivered),
 		])
 		.unwrap();
-	eprintln!("{report:?}");
+	eprintln!("{:?}", report.stats);
 }
 
 /// The triangle from its publisher's first claim, in the merge gate.
@@ -657,7 +650,7 @@ fn two_cuts_form_a_transient_loop() {
 	let search = Search::new(&mesh, &bounds);
 	let init = search.start(mesh);
 	let trace = klaw::checker(init.clone())
-		.find(|s, _| s.loops())
+		.find(|s| s.loops())
 		.unwrap()
 		.expect("transient loop");
 	assert_eq!(trace.events, [Step::Close(0, 1), Step::Close(0, 2)]);
@@ -693,7 +686,7 @@ fn claim_lifetimes_and_progress_witnesses() {
 	assert!(!init.settled() && !init.delivered());
 	let reached = |goal: fn(&World) -> bool| {
 		klaw::checker(init.clone())
-			.find(|s, _| goal(s))
+			.find(goal)
 			.unwrap()
 			.expect("reachable")
 			.replay()

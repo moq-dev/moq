@@ -5411,6 +5411,52 @@ test("a routed fetch waits for the next route after an upstream fill fails", asy
 	}
 });
 
+test("a limited fetch continues on the next route up to its limit", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const stalled = copy(a).write(5n, 1, false);
+	copy(b);
+	const { route, asked } = counted(b, (_, options) => {
+		expect(options).toMatchObject({ frameLimit: 2, frameStart: 1 });
+		const rest = new GroupProducer(5n);
+		hooks.startGroup(rest, 1);
+		rest.writeFrame({ payload: enc.encode("5.1"), timestamp: Timestamp.unscaled(5n) });
+		// A slice ends without naming the group's end.
+		rest.finish();
+		return rest.consume();
+	});
+	front.serve(a.consume());
+	const group = await front.consumer.track("seq").fetchGroup(5n, { frameLimit: 2 });
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
+
+	front.serve(route);
+	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.1");
+	expect(await group.readFrame()).toBeUndefined();
+	expect(await group.closed).toBeNull();
+	expect(asked).toEqual([5n]);
+
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
+// Everything it asked for arrived, so losing the group afterwards costs it nothing.
+test("a limited fetch that read its frames outlives the group's failure", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const arriving = copy(a).write(5n, 1, false);
+	front.serve(a.consume());
+	const group = await front.consumer.track("seq").fetchGroup(5n, { frameLimit: 1 });
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
+	hooks.abortGroup(arriving, new StreamError(StreamCode.SessionClosed));
+	expect(await group.readFrame()).toBeUndefined();
+	expect(await group.closed).toBeNull();
+	front.consumer.close();
+	a.close();
+});
+
 test("a fetched group continues from the next route once its own fails", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -8225,6 +8271,47 @@ test("a widened front rejudge preserves an unreturned final gap", async () => {
 	tb.write(4n);
 	await clock.advance(Duration.ZERO);
 	expect(readItems()).toEqual([`gap 2..3 (${StreamCode.NotFound})`, "group 3", "group 4"]);
+});
+
+test("a pending history start protects the group that can still contain its time", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const source = new BroadcastProducer();
+	const copyTrack = timedCopy(source);
+	hooks.receiveTrack(copyTrack.producer);
+	front.serve(source.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe({
+			ranges: [{ start: { live: { min: null, max: Duration.secs(1) } } }, { start: 6700n }],
+		})
+		.ordered();
+	defer(() => {
+		ordered.close();
+		front.consumer.close();
+		source.close();
+	});
+
+	copyTrack.write(0n);
+	await clock.advance(Duration.ZERO);
+	const first = ordered.tryNextItem();
+	expect(first?.kind === "group" && first.group.start).toBe(0n);
+	hooks.dropTrackGroups(copyTrack.producer, 0n, 6001n, staleHole(1_000));
+	copyTrack.write(6000n);
+	await clock.advance(Duration.ZERO);
+	copyTrack.write(8000n);
+	await clock.advance(Duration.ZERO);
+	const items: { kind: "group" | "gap"; start: bigint; end?: bigint }[] = [];
+	for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+		items.push(item.kind === "group" ? { kind: item.kind, start: item.group.start } : item);
+	}
+	expect(items).toContainEqual({ kind: "group", start: 6000n });
+	expect(
+		items.some((item) => item.kind === "gap" && item.end !== undefined && item.start <= 2000n && 2000n < item.end),
+	).toBe(true);
+	expect(
+		items.some((item) => item.kind === "gap" && item.end !== undefined && item.start <= 6000n && 6000n < item.end),
+	).toBe(false);
 });
 
 test("a route switch keeps the track maxAge clamp while the new copy is pending", async () => {

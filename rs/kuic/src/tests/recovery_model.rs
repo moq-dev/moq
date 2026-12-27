@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::path::Id;
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Action {
@@ -19,10 +19,10 @@ struct Recovery {
 
 impl Machine for Recovery {
 	type Event = Action;
-	type Output = ();
 
-	fn step(&mut self, event: Action, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.actions.push(event);
+	fn step(&self, event: Action, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.actions.push(event);
 		crate::entropy::reseed(0);
 		let mut pair = Pair::default();
 		pair.latency = Duration::from_millis(10);
@@ -30,7 +30,7 @@ impl Machine for Recovery {
 		let stream = pair.client_streams(ch).open(Dir::Uni, Default::default()).unwrap();
 		assert_eq!(pair.client_send(ch, stream).write(&mut &b"x"[..]).unwrap(), 1);
 		pair.client.drive_outgoing(pair.time);
-		for &a in &self.actions {
+		for &a in &next.actions {
 			assert!(!pair.client.outbound.is_empty());
 			let conn = pair.client_conn_mut(ch);
 			assert!(conn.bytes_in_flight() > 0);
@@ -41,7 +41,7 @@ impl Machine for Recovery {
 			assert!(due > pair.time);
 			if a == Action::Restore {
 				assert!(!pair.drive_bounded());
-				self.acknowledged = pair.client_send(ch, stream).acked_len() == 1;
+				next.acknowledged = pair.client_send(ch, stream).acked_len() == 1;
 				assert_eq!(pair.client_conn_mut(ch).loss_detection_at(Id::ZERO), None);
 				break;
 			}
@@ -54,9 +54,7 @@ impl Machine for Recovery {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Recovery {
 	fn events(&self, out: &mut Vec<Action>) {
 		if !self.actions.contains(&Action::Restore) {
 			if self.actions.len() < 3 {
@@ -72,11 +70,10 @@ impl Explore for Recovery {
 
 impl Fair for Recovery {
 	type Class = ();
-	fn fairness(&self, e: &Action) -> Option<()> {
-		(*e == Action::Restore).then_some(())
-	}
-	fn strong(_: &()) -> bool {
-		false
+	fn fairness(&self, e: &Action, _: &Self, out: &mut Vec<Fairness<()>>) {
+		if *e == Action::Restore {
+			out.push(Fairness::Weak(()));
+		}
 	}
 }
 
@@ -87,7 +84,7 @@ fn pto_rearms_until_recovery() {
 		.unwrap();
 	assert!(
 		klaw::checker(Recovery::default())
-			.find(|s, _| s.acknowledged && s.actions.len() == 4)
+			.find(|s| s.acknowledged && s.actions.len() == 4)
 			.unwrap()
 			.is_some()
 	);

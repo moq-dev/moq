@@ -40,6 +40,7 @@ mod ack_frequency;
 mod address_discovery;
 pub(crate) mod allocation;
 mod characterize;
+mod datagram_room;
 mod key_limits;
 mod multipath;
 mod outage;

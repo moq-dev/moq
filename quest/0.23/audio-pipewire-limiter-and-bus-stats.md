@@ -25,7 +25,3 @@ Validation:
 - Run `just rs fast moq-audio`, `just rs fast moq-watch`, and `quest gate just ci`.
 
 Public API: `0.23` `moq-audio` bus stats API and PipeWire capture behavior. Wire: none.
-
-## Related
-
-- [Revert #14491 (PipeWire rewrite) and #14388 (limiter), and unexport #14487 bus::Stats](/quest/0/revert-audio-pipewire-limiter-and-bus-stats.md) - reverts/unexports before `0.22` release
