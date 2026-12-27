@@ -14,8 +14,10 @@ Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ extract a reusable `rs/moq-p
 - Keep `rs/moq-cli/src/publish.rs`'s capture path as a thin CLI adapter over `moq-publish` and verify existing capture tests pass.
 - Add unit tests covering synthetic frame/PCM publishing, simulcast bandwidth allocation, mute/unmute without track teardown, and clean finish.
 
+Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ drop the `Required` gate on [Android capture](/quest/0.24/mobile-capture-android.md) so `rs/moq-publish` and headless `py/`/`cpp/` (`moq-dev/obs`) watch/publish work are not blocked on Android Camera2/MediaProjection and frozen Kotlin SDK device proof (Android capture plugs into `moq-video` independently).
+
 Public API: new `moq-publish` crate (additive). Wire: none.
 
-## Required
+## Related
 
-- [Android capture](/quest/0.24/mobile-capture-android.md) - Camera2 and MediaCodec surface input in `moq-video`
+- [Android capture](/quest/0.24/mobile-capture-android.md) - Camera2 and MediaCodec surface input in `moq-video` (independent; does not block desktop/headless `moq-publish`)

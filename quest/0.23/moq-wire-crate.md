@@ -124,4 +124,4 @@ Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `
 ## Related
 
 - [Retire private features that cross crate boundaries](/quest/0.23/retire-private-cross-crate-features.md) - why the wire-metadata hook is public
-- [Prune the rest of rs/moq-net's tests that other checks already prove](/quest/0.24/prune-tests/moq-net.md) - complementary test-suite reduction
+- [Prune the rest of rs/moq-net's tests that other checks already prove](/quest/0.22.0/prune-tests-moq-net.md) - complementary test-suite reduction

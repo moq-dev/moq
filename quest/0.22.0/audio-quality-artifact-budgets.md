@@ -4,7 +4,7 @@
 
 `just test audio-quality --runtimes chromium --enforce`, which Weekly runs, fails when a live Chromium row clicks, buzzes, or clips. Every replay row in `test/audio-quality/budgets.json` already budgets all four artifact metrics.
 
-Non-goals: duplicating `moq-dev/bench`'s packet-loss concealment or DNSMOS perceptual scoring scenarios inside `test/audio-quality`; adding cross-browser lanes (tracked in [`audio-quality-firefox.md`](/quest/0.23/audio-quality-firefox.md)).
+Non-goals: duplicating `moq-dev/bench`'s packet-loss concealment or DNSMOS perceptual scoring scenarios inside `test/audio-quality`; adding cross-browser lanes (tracked in [`audio-quality-firefox.md`](/quest/0.24/audio-quality-firefox.md)).
 
 ## Plan
 
@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add weekly report-only Firefox audio-quality lane](/quest/0.23/audio-quality-firefox.md) - sibling split from `#14140` for weekly Firefox coverage
+- [Add weekly report-only Firefox audio-quality lane](/quest/0.24/audio-quality-firefox.md) - sibling split from `#14140` for weekly Firefox coverage

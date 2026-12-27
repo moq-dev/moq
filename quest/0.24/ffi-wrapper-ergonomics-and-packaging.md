@@ -4,7 +4,7 @@
 
 Eliminate high-friction non-Rust SDK adoption papercuts in `0.22.x` without breaking any public API: drop Swift's unused `ScreenCaptureKit` framework link (restoring macOS 12.0 compatibility), add Python resource-lifecycle context managers and buffer-protocol video frame inputs, and expand Linux Python wheel coverage to `musllinux` (Alpine/musl containers) with accurate wheel documentation.
 
-Non-goals: native Android/Linux/Windows GPU zero-copy video surfaces (tracked in [ffi-surfaces-and-aec](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md)), UniFFI zero-copy read buffers (tracked in [ffi-zero-copy-reads](/quest/parked/ffi-zero-copy-reads.md)), `libmoq` retirement (tracked in [c-retire](/quest/parked/c-retire.md)), or `moq-auth` FFI bindings (deferred until `0.23` `moq-auth` settles).
+Non-goals: native Android/Linux/Windows GPU zero-copy video surfaces (tracked in [ffi-surfaces-and-aec](/quest/parked/ffi-surfaces-and-aec.md)), UniFFI zero-copy read buffers (tracked in [ffi-zero-copy-reads](/quest/parked/ffi-zero-copy-reads.md)), `libmoq` retirement (tracked in [c-retire](/quest/parked/c-retire.md)), or `moq-auth` FFI bindings (deferred until `0.23` `moq-auth` settles).
 
 ## Plan
 
@@ -32,5 +32,5 @@ Public API: additive (`__enter__`/`__exit__` on Python `DecodedFrame` and `Conta
 
 - [Expose standard hang::Catalog sections in-place on MoqCatalog in 0.23](/quest/0.23/ffi-catalog-standard-sections.md) - `0.23` FFI catalog section exposure
 - [Zero-copy reads across moq-ffi](/quest/parked/ffi-zero-copy-reads.md) - deeper zero-copy buffer architecture across UniFFI
-- [Native GPU surfaces and AEC in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - Android/Linux/Windows hardware surfaces
+- [Native GPU surfaces and AEC in moq-ffi](/quest/parked/ffi-surfaces-and-aec.md) - Android/Linux/Windows hardware surfaces
 - [Retire the hand-written libmoq crate](/quest/parked/c-retire.md) - consolidates C users onto `c/moq`

@@ -4,7 +4,7 @@
 
 Implement and evaluate as a spike moving `moq-mux`'s MoQ media core (catalog producer/consumer/history/select/estimate, wire `container::{Producer,Consumer,legacy,loc,cts,raw,captions,text}` + CMAF wire framing, codec importers/splitters used by native video/WebRTC publishers (`codec::{h264,h265,av1}::{Import,Split}`, `codec::annexb`, and config descriptors), `sync`, `jitter`, `rate`, `select`, `follow`, `Ingest`, `Linger`, and `Source`/`Binding`) into `rs/hang`, keeping `rs/moq-mux` strictly for byte-stream file/stream container import/export (`ts`, `fmp4::Import`/`Export`/`Muxer`, `mp4`, `mkv`, `flv`, `import::*`). Drop `moq-mux` from `[dependencies]` of `moq-video`, `moq-audio`, `moq-watch`, `moq-transcode`, and `moq-webrtc` (keeping it only in `[dev-dependencies]` for conformance tests where needed). After implementation, evaluate incremental rebuild scope, actual dependency-graph weight (accounting for `mp4-atom` and codec bitstream parsers pulled into `hang`), compile time, and downstream migration cost across `moq.pro`, `kixel.ai`, `studio`, `obs`, and `rattle2` to decide whether the split is a clear net improvement worth landing in `0.23`.
 
-Non-goals: landing without a post-implementation improvement verdict; merging `moq-{hls,webrtc,srt,rtmp,rtsp,archive}` gateway crates (imported directly by `moq.pro`, `kixel.ai`, `obs`, `rattle2`, and `code`); duplicating [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) or the upstream container extractions in `moq-dev/kodecs`; changing wire or catalog formats.
+Non-goals: landing without a post-implementation improvement verdict; merging `moq-{hls,webrtc,srt,rtmp,rtsp,archive}` gateway crates (imported directly by `moq.pro`, `kixel.ai`, `obs`, `rattle2`, and `code`); duplicating [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md) or the upstream container extractions in `moq-dev/kodecs`; changing wire or catalog formats.
 
 ## Plan
 
@@ -33,7 +33,7 @@ Public API: breaking in `0.23` (`moq-mux` media-core modules move into `hang`; `
 
 ## Related
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - extracts the pure MPEG-TS engine out of `moq-mux`
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - extracts the pure MPEG-TS engine out of `moq-mux`
 - [Spike: adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md) - extracts pure fMP4/MP4 out of `moq-mux`
 - [Spike: adopt kodecs-mkv in moq-mux](/quest/0.24/kodecs-mkv.md) - extracts pure MKV/WebM out of `moq-mux`
 - [Spike: adopt kodecs-flv in moq-mux](/quest/0.24/kodecs-flv.md) - extracts pure FLV out of `moq-mux`

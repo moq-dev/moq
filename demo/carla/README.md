@@ -1,6 +1,6 @@
 # CARLA teleop demo
 
-> **Frozen in `moq`** pending the move to [moq-dev/carla](https://github.com/moq-dev/carla).
+> **Frozen in `moq`** pending the move to `moq-dev/demos`.
 > Please don't open PRs here for new features or SRE hardening.
 
 Drive simulated trucks from a browser over MoQ. Trucks share one

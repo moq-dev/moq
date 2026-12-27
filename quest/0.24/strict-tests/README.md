@@ -40,7 +40,3 @@ Rules every child keeps:
 Seven tests need no rewrite: the six in `rs/moq-srt` that run FFmpeg's libsrt (`dial::libsrt::*`, `server::test::accept_libsrt*`) and `rs/moq-webrtc`'s `ffmpeg_publishes_over_whip`. FFmpeg waits on its own timers, so they fail under Vango until kixel-ai/rust2 [lets programs it didn't build wait](https://github.com/kixel-ai/rust2/tree/main/quest/m1/vango/strict-tests).
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Prune and consolidate redundant unit tests](/quest/0.24/prune-tests/README.md) - may delete a test before it needs rewriting

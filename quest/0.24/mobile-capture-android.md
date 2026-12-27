@@ -11,9 +11,11 @@ Rust owns capture and codecs on mobile, settled in the 2026-09-30 audit. MediaCo
 planning a second backend family. The remaining capture and native Surface
 integration needs NDK/JNI lifecycle, synchronization, and actual device proof.
 
-This is the Android SDK's media path, not a Rust-only extra. Frames cross `moq-ffi` as opaque `HardwareBuffer`/`Surface` handles rather than
-copies. Rust-native consumers benefit too (the same gap that made `iroh-live`
-reimplement the native layer).
+This quest covers the Rust path in `moq-video`, which closes the gap that made
+`iroh-live` reimplement the native layer. Passing `HardwareBuffer`/`Surface`
+handles through `moq-ffi` and proving them from the Kotlin SDK is parked in
+[ffi-surfaces-and-aec](/quest/parked/ffi-surfaces-and-aec.md) while `kt/` is
+frozen.
 
 Closed draft [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) has a
 Camera2 and MediaCodec surface path to start from. It was closed on 2026-12-23,
@@ -28,7 +30,7 @@ readback.
 `moq-tokio` already reaches into Android through JNI for `tls::init_android`,
 so the mechanism exists.
 
-Prove the path from the Kotlin SDK on a device: camera permission and
+Prove the path on a device from a minimal test app that calls Rust over JNI: camera permission and
 revocation, a fresh MediaProjection consent for each session, foreground
 service lifecycle, resize and rotation, and releasing the capture and
 encoder when Android stops the projection. See the

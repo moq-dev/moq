@@ -14,7 +14,7 @@ Decided 2026-12-25 (maintainer, [#13783](https://github.com/moq-dev/moq/issues/1
 Steps:
 - **Reconcile post-pin drift and `0.23` auth changes:**
   - `kixel-ai/rattle2`'s `snek.toml` pinned `moq.auth` at `e54eebe875009541acfb8c8ca45a0dfe40c4c987`. As of `5f37ac6f4f`, only [moq-dev/moq#13677](https://github.com/moq-dev/moq/pull/13677) (`bab080d09b`) touched `rs/moq-auth`, editing only a doc comment on `Peer::expires` in `rs/moq-auth/src/request.rs` (outside `[oracle.files."moq.auth"]`).
-  - Re-diff `e54eebe875..HEAD` across `rs/moq-auth/src/` once the required `0.23` auth quests (`auth-signing-verifying-keys-spike`, `auth-ml-dsa`) and any earlier `0.23` edits (such as `grant-alias-delete` if already landed) are on `main`, updating `rattle/moq_auth` `.rt` sources and proofs to match with zero behavioral regressions.
+  - Re-diff `e54eebe875..HEAD` across `rs/moq-auth/src/` once the required `0.23` auth quest (`auth-signing-verifying-keys-spike`) and any earlier `0.23` edits (such as `grant-alias-delete` if already landed) are on `main`, updating `rattle/moq_auth` `.rt` sources and proofs to match with zero behavioral regressions.
 - **Move `rattle/moq_auth` into `moq` and migrate unique parity vectors:**
   - Copy `rattle/moq_auth/{src,specs,proofs,snek.toml,mir/{program.sha256,interface.txt,sources.sha256}}` into `rattle/moq_auth/` (keeping `deps = ["kio", "paths", "kixel_net", "record"]` and dropping `rattle2`-only `[oracle]` / `parity/auth` bench entries).
   - Migrate any unique regression vectors from `kixel-ai/rattle2`'s `parity/auth/src/inputs.rs` and `rattle/moq_auth/src/{cases,leases}.rt` into permanent `rs/moq-auth` tests (and `rs/moq-auth/tests/corpus.json` where shared with JS).
@@ -41,9 +41,10 @@ Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](
 
 - [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.22.x/moq-auth-rattle/foundation-crates.md) - provides `rattle/{kio,paths,kixel_net}` that `rattle/moq_auth` depends on
 - [Spike: Split moq-auth Key into SigningKey / VerifyingKey / VerifyingSet and fold Request::detail into Event::End](/quest/0.23/auth-signing-verifying-keys-spike.md) - settles `0.23` `moq-auth` key and request API shape before cutover
-- [Add ML-DSA JWS signing to moq-auth in Rust and JS](/quest/0.23/auth-ml-dsa.md) - settles `0.23` `moq-auth` crypto/key surface before cutover
 
 ## Related
+
+- [Add ML-DSA JWS signing to moq-auth in Rust and JS](/quest/parked/auth-ml-dsa.md) - parked post-quantum crypto surface (crypto stays hand-written outside `rattle/moq_auth`)
 
 - [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - parent graduation issue
 - [Grants stop spelling prefixes as subtree patterns](/quest/0.23/grant-alias-delete.md) - modifies `wire.rs` / `wire.ts` if landed before or after cutover

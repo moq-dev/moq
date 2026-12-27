@@ -11,10 +11,10 @@ Two primary implementations (Rust and TypeScript) plus six native bindings wrapp
 | --- | --- | --- |
 | <img class="language-icon" src="/icons/languages/rust.svg" alt="" /> [Rust](/lib/rs/) | `moq-net`, `hang`, and friends on crates.io | Servers, CLIs, native apps, hardware codecs, custom gateways. |
 | <img class="language-icon" src="/icons/languages/typescript.svg" alt="" /> [TypeScript](/lib/js/) | `@moq/*` on npm | Browsers (WebTransport + WebCodecs) and Node/Bun/Deno. |
-| <img class="language-icon" src="/icons/languages/swift.svg" alt="" /> [Swift](/lib/swift/) | `Moq` via SwiftPM | iOS 16+, iPadOS, macOS 12.3+. |
-| <img class="language-icon" src="/icons/languages/kotlin.svg" alt="" /> [Kotlin](/lib/kt/) | `dev.moq:moq` on maven.moq.dev | Android 8.0+ and desktop JVM. |
+| <img class="language-icon" src="/icons/languages/swift.svg" alt="" /> [Swift](/lib/swift/) | `Moq` via SwiftPM | iOS 16+, iPadOS, macOS 12.3+ (maintenance-only: bug fixes and compile compatibility). |
+| <img class="language-icon" src="/icons/languages/kotlin.svg" alt="" /> [Kotlin](/lib/kt/) | `dev.moq:moq` on maven.moq.dev | Android 8.0+ and desktop JVM (maintenance-only: bug fixes and compile compatibility). |
 | <img class="language-icon" src="/icons/languages/python.svg" alt="" /> [Python](/lib/py/) | `moq-rs` on PyPI | Scripts, ML pipelines, voice/video AI agents. |
-| <img class="language-icon" src="/icons/languages/go.svg" alt="" /> [Go](/lib/go/) | `moq.dev/moq` | Go services and tooling. |
+| <img class="language-icon" src="/icons/languages/go.svg" alt="" /> [Go](/lib/go/) | `moq.dev/moq` | Go services and tooling (maintenance-only: bug fixes and compile compatibility). |
 | [C++](/lib/cpp/) | `moq-cpp` via CMake or pkg-config | C++17/20 apps, game engines, plugins (no exceptions/RTTI required). |
 | <img class="language-icon" src="/icons/languages/c.svg" alt="" /> [C](/lib/c/) | `libmoq` | Plain-C ABI for C and other FFIs (C++ should use `moq-cpp`). |
 
@@ -35,7 +35,7 @@ See [Examples](/setup/examples) for runnable code and [Layers](/lib/layers) for 
 
 ## What every binding can do
 
-Python, Swift, Kotlin, Go, and C++ wrap the same Rust core (`moq-ffi` via UniFFI), and `libmoq` exposes the same core over C (C is maintenance-only on 0.22 until `moq-c` replaces it). Every binding shares one feature set and behavior:
+Python, C++, Swift, Kotlin, and Go wrap the same Rust core (`moq-ffi` via UniFFI), and `libmoq` exposes the same core over C. Python and C++ are actively developed alongside Rust and TypeScript; Go, Swift, and Kotlin are frozen to bug fixes and compile compatibility, and `libmoq` is maintenance-only on 0.22 until generated `moq-c` replaces it. Active bindings share one feature set and behavior:
 
 - **Connect or serve**: dial relays with TLS/mTLS options and JWT tokens (`tokens` array rather than `?jwt=` in the URL), or accept incoming sessions with path-based admission.
 - **Automatic reconnect**: fails fast if the very first dial is refused (e.g., bad URL or auth) unless the relay is out of capacity (`TOO_MANY_REQUESTS`), then reconnects with backoff after any established session drops. In a browser, `@moq/net` also tries a failed first dial once more each time the page comes back online or into view, or when you call `Connection.retry()`.

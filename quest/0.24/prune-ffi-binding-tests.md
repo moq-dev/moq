@@ -12,7 +12,7 @@ Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://g
 
 - ✅ Retire `quest/0.23/ffi-exporter.md` and rebase FFI and binding test pruning onto the supported UniFFI `rs/moq-ffi` crate and retained wrappers rather than waiting for `kixel-ai/rattle2` `snek ffi` v2 (rejected: blocking every dependent FFI quest on `snek ffi` v2; keeping `rust2`'s `ffi-exporter`).
 
-Implementation guidance (following `/quest/0.24/prune-tests/README.md` guardrails):
+Implementation guidance (keep formal/model/interop proofs intact, use mocked time where applicable, and delete per-bug tests already proved by model/property suites):
 
 - Audit `rs/moq-ffi` tests: delete unit tests that duplicate `moq-net` track, resume, cache, or routing semantics already proved in `moq-net` and consolidate remaining FFI API tests into table-driven suites.
 - Audit `py/`, `go/`, `kt/`, `swift/`, and `cpp/moq/` wrapper tests: keep marshalling, error-mapping, cancellation/GC/finalizer cleanup, concurrency, and doc-sample tests; remove duplicated protocol-logic matrices that belong in `moq-net` or `test/interop`.
@@ -22,5 +22,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prune and consolidate redundant unit tests](/quest/0.24/prune-tests/README.md) - sibling pruning epic and guardrails
 - [Prove moq-ffi cancellation and demand-release invariants with klaw and Kani](/quest/0.24/ffi-lifecycle-proofs.md) - formal coverage of FFI lifecycle contracts

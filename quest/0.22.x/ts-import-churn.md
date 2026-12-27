@@ -13,7 +13,7 @@ From the 2026-12-15 security scan (ANT-2026-KFZWROLF, VQJO1K16, RLGZ90NS), in `r
 - An ADTS format change needs a second frame in the new format before the track restarts, except at the end of the stream, where a last lone frame is kept as today.
 - `Producer::discontinuity` (`container/producer.rs`) does nothing when its newest group is already the marker and no frame has been written or buffered since, replacing the program-wide `Import::published`.
 
-[#12885](https://github.com/moq-dev/moq/pull/12885), [#13093](https://github.com/moq-dev/moq/pull/13093), and [#13097](https://github.com/moq-dev/moq/pull/13097) touch these files. Land it before [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) moves `psi.rs`. Public API: none. Wire: none.
+[#12885](https://github.com/moq-dev/moq/pull/12885), [#13093](https://github.com/moq-dev/moq/pull/13093), and [#13097](https://github.com/moq-dev/moq/pull/13097) touch these files. Land it before [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md) moves `psi.rs`. Public API: none. Wire: none.
 
 Include in the commit message and the PR description:
 

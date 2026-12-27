@@ -18,7 +18,7 @@ Design constraints learned from the reverted `0.22` attempts:
 
 - **`moq-hls` (`#14478`)**: only currently-waiting renditions participate in a coalesced scan window `min(newest - reach)`; never let already-settled renditions drag `start` into the past; stamp scan completion from the max catalog timestamp observed (or satisfy the join snapshot that requested the scan) so frequent bitrate updates cannot livelock `Step::Since`; reset `relist` on track identity change and stop running `config_of` past `MAX_CHANGES`.
 - **`moq-mux` (`#14384`)**: separate a small recording pacer (first-frame anchor, stall-shifting deadlines, no drift steering) from live `Jitter`; wait for `poll_open` + `poll_answered` over a real relay before classifying a closed-catalog track as a recording; re-check `poll_finished`/errors when `poll_pull` returns `Ready(true)`.
-- **`moq-cli` (`#14382`)**: design one versioned, nested NDJSON metrics schema shared across `play` and (if warranted) `import`, following `AGENTS.md` CLI/output conventions. If `import` output ships, report `congestion_control` there too, once connected (from [the congestion controller quest](/quest/0.23/report-congestion-controller.md)).
+- **`moq-cli` (`#14382`)**: design one versioned, nested NDJSON metrics schema shared across `play` and (if warranted) `import`, following `AGENTS.md` CLI/output conventions. Leave `congestion_control` to [the congestion controller quest](/quest/0.24/report-congestion-controller.md), which adds it to this schema in `0.24`.
 
 Validation:
 

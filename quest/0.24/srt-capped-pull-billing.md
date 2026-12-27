@@ -17,7 +17,7 @@ Public API: none (re-evaluate after `kodecs-mpegts`). Wire: none.
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - settles the `moq-mux` TS exporter boundary before billing is wired
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - settles the `moq-mux` TS exporter boundary before billing is wired
 
 ## Closes
 

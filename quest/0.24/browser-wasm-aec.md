@@ -40,7 +40,7 @@ Public API: additive `"builtin"` AEC mode and reactive AEC stats on `@moq/publis
 ## Related
 
 - [Replace @moq/libav with pure-Rust kodecs-opus and kodecs-aac WASM](/quest/0.24/replace-libav-with-kodecs-wasm.md) - prerequisite before revisiting browser Opus PLC
-- [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - native/mobile FFI exposure of the AEC engine
+- [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/parked/ffi-surfaces-and-aec.md) - native/mobile FFI exposure of the AEC engine
 - [moq-dev/bench#8](https://github.com/moq-dev/bench/issues/8) - `m2` RIR-AEC benchmark grader
 - [moq-dev/bench#9](https://github.com/moq-dev/bench/issues/9) - `m2` browser MoQ Voice AI adapter
 - [moq-dev/bench#182](https://github.com/moq-dev/bench/pull/182) - rejected `sonora` `wasm-bindgen` stopgap in favor of `kodecs-aec`

@@ -23,7 +23,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - pure-TS parser/scheduler fuzzing moves to `moq-dev/kodecs#220`
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - pure-TS parser/scheduler fuzzing moves to `moq-dev/kodecs#220`
 
 ## Related
 

@@ -9,7 +9,7 @@ changing public APIs, wire formats, or runtime behavior.
 Non-goals: runtime performance, flaky-test logic fixes, or work already tracked
 in other velocity quests (such as
 `/quest/0.23/moq-wire-crate.md`, `/quest/0.24/js-bun-build-dts.md`,
-`/quest/0.24/release-checks-fast.md`, and `/quest/0.24/prune-tests/README.md`).
+`/quest/0.24/release-checks-fast.md`, and `/quest/0.22.0/prune-tests-moq-net.md`).
 
 ## Plan
 

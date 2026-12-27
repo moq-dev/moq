@@ -10,7 +10,9 @@ Decided 2026-12-02 (maintainer, `/quest-import` of [moq-dev/moq#10444](https://g
 
 Changed 2026-12-03 (maintainer, review of [moq-dev/moq#10453](https://github.com/moq-dev/moq/pull/10453)): ✅ Rust uses `rind`'s `ml-dsa` feature, the crypto library `moq-auth` already runs on (rejected: `aws-lc-rs`, which left the workspace in the move to pure-Rust crypto; RustCrypto `ml-dsa`, a second crypto stack beside rind).
 
-Placed in `0.23`, the breaking milestone. Even though Rust `KeyMaterial` is `#[non_exhaustive]` since [moq-dev/moq#10684](https://github.com/moq-dev/moq/pull/10684) (`Algorithm` already carries `#[non_exhaustive]`), adding `ML-DSA-*` values to TypeScript's exported `Algorithm` and `Key` unions breaks exhaustive TS callers (`Record<Algorithm, ...>`), so this quest still lands in a cycle's API-break phase unless TS unions are also made extensible first.
+Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ move ML-DSA out of `0.23` into `parked/` so post-quantum JWS signing does not gate `0.23` or `moq-auth-rattle` (`rs-cutover.md` keeps crypto hand-written outside `rattle/moq_auth`).
+
+Placed in `parked/` (formerly `0.23`). Even though Rust `KeyMaterial` is `#[non_exhaustive]` since [moq-dev/moq#10684](https://github.com/moq-dev/moq/pull/10684) (`Algorithm` already carries `#[non_exhaustive]`), adding `ML-DSA-*` values to TypeScript's exported `Algorithm` and `Key` unions breaks exhaustive TS callers (`Record<Algorithm, ...>`), so this quest still lands in a cycle's API-break phase once unparked unless TS unions are also made extensible first.
 
 Guidance:
 

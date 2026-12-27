@@ -36,4 +36,4 @@ Public API: none (`kodecs-rtsp` stays internal to `moq-rtsp`). Wire: none.
 
 - [Ingest Opus audio from RTSP cameras in moq-rtsp](/quest/0.24/rtsp-opus-ingest.md) - superseded if RFC 7587 Opus ingest lands via `kodecs-rtsp` first
 - [Adopt kodecs-flv in moq-mux](/quest/0.24/kodecs-flv.md) - precedent pre-publish evaluation + crates.io adoption gate
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - precedent sans-IO `kodecs-*` adoption pattern
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - precedent sans-IO `kodecs-*` adoption pattern

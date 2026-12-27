@@ -4,8 +4,7 @@
 
 `moq-net`'s `origin::Config::standby` and the relay's `cluster.standby` ship on
 `main`, but the bindings can't turn the standby on. Add the opt-in back
-to the UniFFI `MoqOriginConfig` (`rs/moq-ffi/src/origin.rs`) and every retained language wrapper (Python, Swift, Go,
-Kotlin, and C++ per `AGENTS.md` Cross-Package Sync), with the docs and
+to the UniFFI `MoqOriginConfig` (`rs/moq-ffi/src/origin.rs`) and active language wrappers (Python, C++, and generated C per `AGENTS.md` Cross-Package Sync, keeping frozen Go, Swift, and Kotlin compiling), with the docs and
 FFI tests [moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314) had.
 
 ## Plan
@@ -23,7 +22,9 @@ and C++ wrappers alongside Python and Swift when adding the field to
 `MoqOriginConfig` (per `AGENTS.md` Cross-Package Sync; Dart dropped 2026-12-10
 per [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332)).
 
-Public API: an optional `standby` duration on `MoqOriginConfig` and every language wrapper's origin constructor/config, unset
+Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ narrow new wrapper additions here to active wrappers (`py/`, `cpp/`, and generated `c/`), keeping frozen `go/`, `swift/`, and `kt/` compiling cleanly per `AGENTS.md` (superseding the 2026-12-07 Go/Kotlin/Swift wrapper parity requirement).
+
+Public API: an optional `standby` duration on `MoqOriginConfig` and active language wrappers' origin constructor/config (`py/`, `cpp/`, `c/`), unset
 meaning off, matching `origin::Config`. A zero duration is an error in each, as
 in Rust, so generated C needs a way to say unset that isn't zero. Wire: none.
 

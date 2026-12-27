@@ -13,7 +13,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ build `lab.ht
 Steps:
 
 1. **Interactive Latency & Pull-on-Demand Lab (`<moq-lab>` custom element + `demo/web/src/lab.html`)**:
-   - Ship `<moq-lab>` as an importable custom element exported as `./lab` from `@moq/demo` (`demo/web/package.json`, following `demo/carla/web/package.json`'s `./element` export pattern and `demo/carla/web/src/element.ts`'s Shadow DOM and lifecycle pattern; if adding `sideEffects`, include `./src/highlight.ts` and `*.css` alongside `./src/lab.ts`, or omit `sideEffects`, so `vite build` does not tree-shake bare `import "./highlight"` in `index.ts`, `publish.ts`, and `stats.ts`), with `demo/web/src/lab.html` as a thin wrapper.
+   - Ship `<moq-lab>` as an importable custom element exported as `./lab` from `@moq/demo` (`demo/web/package.json`, using Shadow DOM with clean `connectedCallback`/`disconnectedCallback` lifecycle; if adding `sideEffects`, include `./src/highlight.ts` and `*.css` alongside `./src/lab.ts`, or omit `sideEffects`, so `vite build` does not tree-shake bare `import "./highlight"` in `index.ts`, `publish.ts`, and `stats.ts`), with `demo/web/src/lab.html` as a thin wrapper.
    - Accept separate publish URL, watch URL, and broadcast name (since publish and subscribe grants may be distinct), keeping all lab tracks (video and `@moq/json` metadata) inside that single broadcast.
    - Connect only when attached to the document and configured, and tear down connections and UI cleanly on removal (`disconnectedCallback` + cleanup).
    - Self-loopback publisher drawing a live millisecond wall clock + scrolling motion + bit-strip frame-ID bar (reusing the proven encoding/probing format from `bench/browser/page/media.ts`) into a `<moq-publish>` or `@moq/publish` pipeline over the configured publish URL (defaulting in `lab.html` to `https://cdn.moq.dev/anon` or the local relay URL).
@@ -27,13 +27,14 @@ Steps:
    - Add a 1-click **"Open 2nd Participant Tab"** button (pre-filled with the active room URL), live transport/RTT/simulcast rung badge, and cross-links to `meet.html` and `lab.html` in the `Other demos:` footers of `watch.html` and `publish.html`.
    - Replace the stale IETF-fork blurb and *"These are demos, duh"* prose in `demo/web/README.md`.
 4. **Zero-Nix local full-stack demo (`demo/compose.yml`)**:
-   - Add `demo/compose.yml` running `moqdev/moq-relay`, `moqdev/moq` (`import rtmp --listen 0.0.0.0:1935`), a pinned FFmpeg sidecar generating a live synthetic `testsrc2` + `sine` RTMP feed into `moq` (since `moqdev/moq` is a `scratch` image with no shell/FFmpeg and `moq` has no built-in test source), and a static `demo/web` server so non-Nix users run one `docker compose` command to get a live local stream with zero media downloads; document it in `doc/setup/index.md` and `doc/bin/demo.md`.
+   - Add `demo/compose.yml` running `moqdev/moq-relay`, `moqdev/moq` (`import testsrc` once [cli-terminal-play-and-testsrc](/quest/0.22.x/cli-terminal-play-and-testsrc.md) ships, avoiding an extra FFmpeg sidecar), and a static `demo/web` server so non-Nix users run one `docker compose` command to get a live local stream with zero media downloads; document it in `doc/setup/index.md` and `doc/bin/demo.md`.
    - Verify with `just js check`, `just js test`, and `just ci`.
 
 Public API: none. Wire: none.
 
 ## Related
 
+- [Enable default play-terminal and built-in moq import testsrc in moq-cli](/quest/0.22.x/cli-terminal-play-and-testsrc.md) - provides `moq import testsrc` for `demo/compose.yml`
 - [moq-dev/moq.dev#384](https://github.com/moq-dev/moq.dev/issues/384) - downstream issue to host `lab.html` publicly at `moq.dev/lab`
 
 ## Closes

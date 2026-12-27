@@ -2,7 +2,7 @@
 
 ## Goal
 
-Expose `moq_net::Reconnect::with_retry_from_startup` through `moq-tokio` (`connect::Config` / `Client`), `moq-ffi` (`MoqClientConfig` + all retained bindings: Python, Go, Swift, Kotlin, C, C++), and `@moq/net` `Connection` (`Backoff.retryFromStartup`), keeping `Dials` single-owner per connection, so long-lived daemons and streaming clients can retry startup dial failures through the built-in reconnect loop instead of wrapping `connect` in outer backoff loops.
+Expose `moq_net::Reconnect::with_retry_from_startup` through `moq-tokio` (`connect::Config` / `Client`), `moq-ffi` (active bindings: Python, C++, and C; Go/Swift/Kotlin are frozen per `AGENTS.md`), and `@moq/net` `Connection` (`Backoff.retryFromStartup`), keeping `Dials` single-owner per connection, so long-lived daemons and streaming clients can retry startup dial failures through the built-in reconnect loop instead of wrapping `connect` in outer backoff loops.
 
 Non-goals: allowing a single `Dials` queue to be re-claimed across multiple `Reconnect` policies (startup retry keeps one policy and one `Dials` queue alive across failed initial dials), replacing `once: bool` with `Mode` (covered by [Replace reconnect::Config.once with an explicit Mode enum](/quest/0.23/reconnect-mode-enum.md)), or changing the default fail-fast startup behavior (`retry_from_startup = false`).
 
@@ -25,9 +25,9 @@ Implementation guidance:
   - Add an additive opt-in setting on `moq_tokio::connection::Backoff` (default `false`, e.g. `retry_from_startup: bool` with CLI/env/TOML plumbing where `Backoff` is parsed) and/or builder `Client::with_retry_from_startup(bool)` (keep `Backoff` struct literal compatibility in mind since `Backoff` is `#[non_exhaustive]` or check `just api-diff --deny` to ensure zero breaking diffs in `phase = "additive"`).
   - Forward the flag into `moq_net::Reconnect::with_retry_from_startup` in `rs/moq-tokio/src/connection.rs` without changing `Reconnect`'s state machine (preserving `PeerLink::run`). Clarify in `rs/moq-net/src/reconnect.rs:696` and `moq-tokio` docs that `retry_from_startup = true` uses post-establishment retry rules from the first dial: `Verdict::Unusable` (invalid config / unsupported scheme) and `once = true` still fail immediately, while `Verdict::Retry`, `Verdict::Busy`, and `Verdict::Settled` (peer refusals such as HTTP 401/404) back off and retry until `Backoff::timeout` expires or a `Dials` signer calls `Dial::fail` (so callers that want a startup deadline set `Backoff::timeout`, and callers with dynamic signers inspect `Dial::failure` to stop on terminal refusals).
   - Ensure `Connecting::established()` / `Connection` lifecycle and `Monitor` stay coherent while initial dials are retrying, and document how `retry_from_startup` interacts with `Dials` (each startup retry asks the same `Dials` queue with `Dial::failure` set, and failing a `Dial` stops startup retries immediately).
-- **`moq-ffi` and all retained bindings (`rs/moq-ffi/`, `py/`, `go/`, `swift/`, `kt/`, `cpp/`, `c/`)**:
-  - Add `#[uniffi(default = false)] pub retry_from_startup: bool` on `MoqBackoff` (or `MoqClientConfig`, matching `moq-tokio`'s placement) in `rs/moq-ffi/src/session.rs`, wire it through `MoqBackoff::apply`, and reflect the default in `moq_client_defaults`.
-  - Update ergonomic wrappers and docs in Python (`py/moq-rs`), Go (`go/wrapper`), Swift (`swift/`), Kotlin (`kt/`), C++ (`cpp/moq`), and C (`c/moq`).
+- **`moq-ffi` and active bindings (`rs/moq-ffi/`, `py/`, `cpp/`, `c/`)**:
+  - Note `sh/api-diff` treats adding a field to an existing UniFFI record (`MoqBackoff` / `MoqClientConfig`) as breaking during `phase = "additive"`. If this lands during an additive phase, expose an additive setter/method on `MoqClient` (e.g., `set_retry_from_startup` / `with_retry_from_startup`) or add the record field only during a breaking phase (when `MoqBackoff` is already reshaped).
+  - Update ergonomic wrappers and docs in active bindings only: Python (`py/moq-rs`), C++ (`cpp/moq`), and C (`c/moq`), keeping frozen `go/`, `swift/`, and `kt/` compiling without adding new wrapper APIs.
   - Run `just test interop --all`.
 - **JS (`js/net/src/connection/reload.ts`, `js/net/api/index.api.md`)**:
   - Add optional `retryFromStartup?: boolean` (default `false`) to `Backoff`, mirroring Rust's exact semantics: when `true`, initial dial failures follow the same post-establishment retry rule documented in `reload.ts:86-93` (backing off and retrying until `Backoff.timeout` runs out or a `Dials` signer refuses the dial, while invalid config, `once`, or a refused GOAWAY redirect still stop immediately).
@@ -39,7 +39,7 @@ Implementation guidance:
 - **Downstream follow-ups**:
   - Once released, `moq-dev/moq.pro`, `kixel-ai/kixel.ai`, and `moq-dev/obs` can delete their outer startup-reconnect loops and custom `Dials` recreation wrappers.
 
-Public API: additive (`retry_from_startup` on `moq-tokio`, `moq-ffi` + all retained bindings, and `retryFromStartup?: boolean` on `@moq/net` `Connection` `Backoff`). Wire: none.
+Public API: additive (`retry_from_startup` on `moq-tokio`, additive setter on `moq-ffi` + active bindings during an additive phase or record field during a breaking phase, and `retryFromStartup?: boolean` on `@moq/net` `Connection` `Backoff`). Wire: none.
 
 ## Related
 

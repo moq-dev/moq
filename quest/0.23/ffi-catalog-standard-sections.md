@@ -26,5 +26,5 @@ Public API: breaking (`0.23` in-place `standard_sections` field added to `MoqCat
 
 ## Related
 
-- [Polish FFI wrapper ergonomics, Swift macOS floor, and Python wheel coverage](/quest/0.23/ffi-wrapper-ergonomics-and-packaging.md) - sibling binding ergonomics work
+- [Polish FFI wrapper ergonomics, Swift macOS floor, and Python wheel coverage](/quest/0.24/ffi-wrapper-ergonomics-and-packaging.md) - sibling binding ergonomics work
 - [Retire the hand-written libmoq crate](/quest/parked/c-retire.md) - confirms `rs/libmoq` stays frozen

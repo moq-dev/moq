@@ -13,7 +13,7 @@ From the 2026-12-15 security scan (ANT-2026-W90WGSTC, 5UZ5CXVF, WWBBO3VH, BW7SAL
 - Charge a keyframe for its payload plus the parameter sets written before it, until the schedule sends it.
 - `advance` makes one back-to-front pass carrying the forced PIDs, and the SI-copy pass after it does the same.
 
-Don't clamp decode times to 1 s: H.222.0 allows some codecs up to 10 s of decoder delay. Output for ordinary input stays byte-identical. Add a `ts_schedule` benchmark swept over burst size. Land after [#13093](https://github.com/moq-dev/moq/pull/13093) and before [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) moves `schedule.rs`. Public API: none. Wire: none.
+Don't clamp decode times to 1 s: H.222.0 allows some codecs up to 10 s of decoder delay. Output for ordinary input stays byte-identical. Add a `ts_schedule` benchmark swept over burst size. Land after [#13093](https://github.com/moq-dev/moq/pull/13093) and before [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md) moves `schedule.rs`. Public API: none. Wire: none.
 
 Include in the commit message and the PR description:
 

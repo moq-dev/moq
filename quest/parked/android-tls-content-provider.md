@@ -6,6 +6,8 @@
 
 ## Plan
 
+Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ moved to `parked/` alongside `ffi-surfaces-and-aec.md` while `kt/` is frozen to bug fixes and compile compatibility; bundled Mozilla roots remain an acceptable fallback for public relays until an active Android consumer requires user- or enterprise-installed CAs.
+
 Decided 2026-12-15 (maintainer, `/quest-import` of [moq-dev/moq#11987](https://github.com/moq-dev/moq/issues/11987)):
 - ✅ Zero-dep manifest `ContentProvider` in `kt/moq-ffi` passing `Context` directly to JNI and dropping `ActivityThread` reflection (rejected: calling `System.loadLibrary("moq_ffi")` while keeping `ActivityThread` reflection; documenting manual `System.loadLibrary`).
 

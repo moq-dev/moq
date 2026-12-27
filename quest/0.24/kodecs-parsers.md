@@ -27,4 +27,4 @@ Public API: none (`kodecs-*` stays internal). Wire: none.
 ## Related
 
 - [Spike: fold thin MoQ media core from moq-mux into hang](/quest/0.23/hang-media-core.md) - determines whether codec descriptors live in `hang` or `moq-mux` when this adopts them
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - precedent sans-IO `kodecs` adoption pattern
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - precedent sans-IO `kodecs` adoption pattern
