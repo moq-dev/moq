@@ -3,7 +3,7 @@
 RTMP / enhanced-RTMP gateway for Media over QUIC: contribution ingest and egress.
 
 RTMP carries FLV-format audio/video. This crate runs an RTMP server that bridges
-both directions with [`moq-mux`](../moq-mux): on **publish** it re-wraps a
+both directions with [`moq-mux`](https://github.com/moq-dev/moq/tree/main/rs/moq-mux): on **publish** it re-wraps a
 client's messages as FLV tags, demuxes them, and publishes the result into a MoQ
 origin as ordinary broadcasts; on **play** it subscribes to a broadcast from the
 origin, muxes it back to FLV, and streams the tags down to the player. It's the
@@ -167,9 +167,9 @@ ahead of that keyframe.
 
 ## CLI
 
-A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
+A command-line interface is provided by the [`moq-cli`](https://doc.moq.dev/bin/cli) binary, on
 top of this library. Its listener bridges the single `--broadcast` and ignores
-the RTMP app and stream key; see [`doc/bin/rtmp.md`](../../doc/bin/rtmp.md).
+the RTMP app and stream key; see [`doc/bin/rtmp.md`](https://doc.moq.dev/bin/rtmp).
 
 ## Auth
 

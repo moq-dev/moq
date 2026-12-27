@@ -2,7 +2,16 @@
 	"name": "@moq/signals",
 	"type": "module",
 	"version": "0.22.1",
-	"description": "Reactive and safe signals",
+	"description": "Reactive signals and effects for safe browser state management",
+	"keywords": [
+		"moq",
+		"signals",
+		"reactive",
+		"state",
+		"javascript"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/signals",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

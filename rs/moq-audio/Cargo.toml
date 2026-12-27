@@ -3,18 +3,22 @@ name = "moq-audio"
 description = "Native audio encoding/decoding for Media over QUIC"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/lib/rs/moq-audio"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "audio"]
+keywords = ["quic", "moq", "webtransport", "media", "audio"]
 categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
 
 # `windows-core` is reached only through the `implement` macro's expansion.
 [package.metadata.cargo-shear]
 ignored = ["windows-core"]
+
+[package.metadata.docs.rs]
+features = ["filter"]
 
 [features]
 # Off by default: the device features, because on Linux cpal links libasound at

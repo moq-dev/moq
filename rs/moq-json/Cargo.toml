@@ -3,13 +3,14 @@ name = "moq-json"
 description = "JSON publishing over MoQ tracks: snapshot/delta (RFC 7396 merge patch) objects, or append-log record streams."
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/lib/rs/moq-json"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "json", "live"]
+keywords = ["quic", "moq", "webtransport", "json", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [package.metadata.docs.rs]

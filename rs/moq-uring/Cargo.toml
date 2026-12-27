@@ -3,14 +3,18 @@ name = "moq-uring"
 description = "Experimental Linux io_uring support for Media over QUIC"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "io-uring", "networking", "linux"]
+keywords = ["quic", "io-uring", "networking", "linux", "moq"]
 categories = ["asynchronous", "network-programming", "os::linux-apis"]
+
+[package.metadata.docs.rs]
+features = ["quic"]
 
 [[bin]]
 name = "moq-uring-probe"

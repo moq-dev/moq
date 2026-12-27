@@ -134,10 +134,13 @@ create_release() {
         echo "Creating new release..."
         local notes="$artifacts_dir.notes.md"
         release_notes "$tag" "$prev_tag" >"$notes"
-        if gh release create "$tag" \
-            --title "$title" \
-            --notes-file "$notes" \
-            "$artifacts_dir"/*; then
+        local -a release_args=("$tag" --title "$title" --notes-file "$notes")
+        case "$tag" in
+            moq-ffi-v* | libmoq-v* | moq-gst-v* | c-v* | cpp-v* | swift-ffi-v*)
+                release_args+=(--latest=false)
+                ;;
+        esac
+        if gh release create "${release_args[@]}" "$artifacts_dir"/*; then
             return
         fi
         if ! gh release view "$tag" >/dev/null 2>&1; then
@@ -149,7 +152,13 @@ create_release() {
 
     echo "Release exists, updating assets and metadata..."
     gh release upload "$tag" "$artifacts_dir"/* --clobber
-    gh release edit "$tag" --title "$title"
+    local -a edit_args=("$tag" --title "$title")
+    case "$tag" in
+        moq-ffi-v* | libmoq-v* | moq-gst-v* | c-v* | cpp-v* | swift-ffi-v*)
+            edit_args+=(--latest=false)
+            ;;
+    esac
+    gh release edit "${edit_args[@]}"
 }
 
 # Check whether a bare-semver tag already exists on a remote repo. This is the

@@ -1,4 +1,5 @@
 python3 sh/version.py
+python3 sh/rs/verify-registry.py
 python3 sh/swole-pin.py
 actionlint
 zizmor --offline --quiet .github

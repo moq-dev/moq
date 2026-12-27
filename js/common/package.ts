@@ -10,11 +10,14 @@ import { formatMessage } from "publint/utils";
 import { bundleDeclarations, workspaceDir } from "./bundled.ts";
 import { checkPackageConstructors } from "./constructors.ts";
 import { specifiers } from "./deps.ts";
+import { validatePackageMetadata } from "./package-metadata.ts";
 
 checkPackageConstructors(process.cwd());
 
 console.log("✍️  Rewriting package.json...");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+
+if (!pkg.private) validatePackageMetadata(".");
 
 function rewritePath(p: string, ext: string): string {
 	return p.replace(/^\.\/src/, ".").replace(/\.ts(x)?$/, `.${ext}`);

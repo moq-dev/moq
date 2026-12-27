@@ -62,7 +62,11 @@ cat >"$tmp/bin/gh" <<'GH'
 case "$1 $2" in
     "api repos/"*) head -c "$NOTES_LEN" /dev/zero | tr '\0' x ;;
     "release view") [[ -e "$FAKE/exists" ]] ;;
+    "release edit")
+        printf '%s\n' "$@" >"$FAKE/edit-args"
+        ;;
     "release create")
+        printf '%s\n' "$@" >"$FAKE/args"
         while [[ $# -gt 0 ]]; do
             [[ "$1" == --notes-file ]] && cp "$2" "$FAKE/notes"
             shift
@@ -74,7 +78,7 @@ GH
 chmod +x "$tmp/bin/gh"
 
 create() {
-    PATH="$tmp/bin:$PATH" FAKE="$tmp" GITHUB_REPOSITORY=moq-dev/moq RELEASE_TAG=moq-cli-v0.22.0 \
+    PATH="$tmp/bin:$PATH" FAKE="$tmp" GITHUB_REPOSITORY=moq-dev/moq RELEASE_TAG="${1:-moq-cli}-v0.22.0" \
         RELEASE_TITLE="moq-cli v0.22.0" RELEASE_PREV_TAG=moq-cli-v0.14.20 "$release" create "$tmp/artifacts" >/dev/null 2>&1
 }
 
@@ -84,6 +88,31 @@ NOTES_LEN=10 create
     exit 1
 }
 
+for component in moq-ffi libmoq moq-gst c cpp swift-ffi; do
+    rm -f "$tmp/exists"
+    NOTES_LEN=10 create "$component"
+    grep -qx -- '--latest=false' "$tmp/args" || {
+        echo "create: $component must leave Latest alone" >&2
+        exit 1
+    }
+done
+touch "$tmp/exists"
+NOTES_LEN=10 create moq-ffi
+grep -qx -- '--latest=false' "$tmp/edit-args" || {
+    echo "edit: component release must leave Latest alone" >&2
+    exit 1
+}
+
+for binary in moq-cli moq-relay; do
+    rm -f "$tmp/exists" "$tmp/args"
+    NOTES_LEN=10 create "$binary"
+    if grep -qx -- '--latest=false' "$tmp/args"; then
+        echo "create: $binary must be eligible for Latest" >&2
+        exit 1
+    fi
+done
+
+rm -f "$tmp/exists"
 NOTES_LEN=125001 create
 want="**Full Changelog**: https://github.com/moq-dev/moq/compare/moq-cli-v0.14.20...moq-cli-v0.22.0"
 [[ "$(cat "$tmp/notes")" == "$want" ]] || {

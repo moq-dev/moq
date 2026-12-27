@@ -2,7 +2,7 @@
 
 Ergonomic Go bindings for [Media over QUIC](https://datatracker.ietf.org/doc/draft-lcurley-moq-lite/): real-time pub/sub with built-in caching, fan-out, and prioritization.
 
-This is the package most callers want. It wraps the raw [`moq.dev/moq-ffi`](../ffi) bindings in idiomatic Go: `context.Context` cancellation, Go `error` returns, and Go 1.23 range-over-func iterators (`iter.Seq2`) for streams.
+This is the package most callers want. It wraps the raw [`moq.dev/moq-ffi`](https://github.com/moq-dev/moq/tree/main/go/ffi) bindings in idiomatic Go: `context.Context` cancellation, Go `error` returns, and Go 1.23 range-over-func iterators (`iter.Seq2`) for streams.
 
 The import path is a vanity path: moq.dev serves a `go-import` meta tag pointing
 the go command at the [moq-dev/moq-go](https://github.com/moq-dev/moq-go) mirror,
@@ -212,4 +212,4 @@ The committed `go.mod` carries a `require moq.dev/moq-ffi v0.0.0` **placeholder*
 
 ## Local development
 
-Run `just go check`: it builds `moq-ffi` for the host, regenerates the bindings, stages both modules into `dist/` with a `replace` wiring the wrapper to the local ffi, and runs `go vet` and `go test -race`. See [../ffi/README.md](../ffi/README.md) for the `uniffi-bindgen-go` install.
+Run `just go check`: it builds `moq-ffi` for the host, regenerates the bindings, stages both modules into `dist/` with a `replace` wiring the wrapper to the local ffi, and runs `go vet` and `go test -race`. See [../ffi/README.md](https://github.com/moq-dev/moq/blob/main/go/ffi/README.md) for the `uniffi-bindgen-go` install.

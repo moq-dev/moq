@@ -3,13 +3,14 @@ name = "moq-mux"
 description = "Media muxers and demuxers for MoQ"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/lib/rs/moq-mux"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [package.metadata.docs.rs]

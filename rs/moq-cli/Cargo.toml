@@ -1,16 +1,17 @@
 [package]
 name = "moq-cli"
-description = "Media over QUIC"
+description = "Command-line tools to publish, subscribe to and bridge Media over QUIC streams"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/bin/cli"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
-categories = ["multimedia", "network-programming", "web-programming"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
+categories = ["multimedia", "network-programming", "web-programming", "command-line-utilities"]
 
 # Where `cargo binstall` finds the binaries release-binary.yml attaches to this
 # crate's GitHub release; keep it in step with that workflow's archive layout.

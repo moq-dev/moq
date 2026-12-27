@@ -39,7 +39,7 @@ state that does not need a shared handle. Both participate in the debug lock-ord
 checker when `KIO_LOCK_ORDER=1`.
 
 The [API documentation](https://docs.rs/kio/) tours each type and cargo feature, and
-[MIGRATE.md](MIGRATE.md) says how to update your code across breaking changes.
+[MIGRATE.md](https://github.com/moq-dev/moq/blob/main/rs/kio/MIGRATE.md) says how to update your code across breaking changes.
 
 It's used internally by [moq-net](https://github.com/moq-dev/moq/tree/main/rs/moq-net) and friends, but is generic enough to be useful on its own.
 

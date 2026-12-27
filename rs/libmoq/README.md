@@ -22,11 +22,11 @@ This will:
 The pkg-config file (`moq.pc.in`) is rendered only when packaging (`nix build .#libmoq`
 and the release tarballs), since its paths assume `lib/libmoq.a` beside `lib/pkgconfig/`.
 
-There's also a [CMakeLists.txt](CMakeLists.txt) file that can be used to import/build the library.
+There's also a [CMakeLists.txt](https://github.com/moq-dev/moq/blob/main/rs/libmoq/CMakeLists.txt) file that can be used to import/build the library.
 
 ## C API
 
-The library exposes the following C functions, see [api.rs](src/api.rs) for full details:
+The library exposes the following C functions, see [api.rs](https://github.com/moq-dev/moq/blob/main/rs/libmoq/src/api.rs) for full details:
 
 ```c
 // Logging

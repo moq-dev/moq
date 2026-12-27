@@ -3,6 +3,15 @@
 	"type": "module",
 	"version": "0.22.3",
 	"description": "JSON publishing over MoQ tracks: snapshot/delta (RFC 7396 merge patch) objects, or append-log NDJSON streams.",
+	"keywords": [
+		"moq",
+		"json",
+		"ndjson",
+		"merge-patch",
+		"tracks"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/json",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

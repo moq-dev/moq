@@ -123,4 +123,4 @@ The outgoing code comes off the reason passed to `abort()` / `cancel()`, so any 
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or [MIT license](../../LICENSE-MIT) at your option.
+Licensed under either of [Apache License, Version 2.0](https://github.com/moq-dev/moq/blob/main/LICENSE-APACHE) or [MIT license](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT) at your option.

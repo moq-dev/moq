@@ -2,7 +2,16 @@
 	"name": "@moq/publish",
 	"type": "module",
 	"version": "0.22.2",
-	"description": "Publish Media over QUIC broadcasts",
+	"description": "Publish Media over QUIC broadcasts from browser media sources",
+	"keywords": [
+		"moq",
+		"publish",
+		"media",
+		"quic",
+		"webcodecs"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/publish",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

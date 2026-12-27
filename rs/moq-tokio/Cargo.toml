@@ -3,14 +3,18 @@ name = "moq-tokio"
 description = "Media over QUIC - Tokio connection helpers"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
+
+[package.metadata.docs.rs]
+features = ["watch", "toml", "env-filter"]
 
 [features]
 # A long-running process's file handling. The workspace dependency turns defaults off, so

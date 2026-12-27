@@ -3,6 +3,7 @@ name = "moq-archive"
 description = "MoQ broadcast archives on any object_store::ObjectStore"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.0.33"

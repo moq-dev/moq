@@ -1,6 +1,6 @@
 # Moq (Swift)
 
-A Swift-native wrapper around the [moq-ffi](../rs/moq-ffi) UniFFI bindings for [Media over QUIC](https://datatracker.ietf.org/doc/draft-lcurley-moq-lite/): de-prefixed types, `AsyncSequence` streams, throwing initializers, and `Sendable` handles.
+A Swift-native wrapper around the [moq-ffi](https://github.com/moq-dev/moq/tree/main/rs/moq-ffi) UniFFI bindings for [Media over QUIC](https://datatracker.ietf.org/doc/draft-lcurley-moq-lite/): de-prefixed types, `AsyncSequence` streams, throwing initializers, and `Sendable` handles.
 
 ## Two packages
 

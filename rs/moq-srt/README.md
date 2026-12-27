@@ -6,7 +6,7 @@ SRT carries MPEG-TS. This crate runs an SRT listener and routes each connection
 by its stream id `m=` mode:
 
 - `m=publish` (the default): ingest. Demux the connection's transport stream
-  with [`moq-mux`](../moq-mux) and publish it into a MoQ origin as an ordinary
+  with [`moq-mux`](https://github.com/moq-dev/moq/tree/main/rs/moq-mux) and publish it into a MoQ origin as an ordinary
   broadcast. The contribution-ingest analogue of `moq-cli` HLS import and
   `moq-webrtc`'s WHIP. Only the default demux mode logs per-stream counters
   once a second, naming any PID that goes silent behind a running mux.
@@ -124,6 +124,6 @@ match request.handshake_encryption(encryption.as_ref()).await? {
 
 ## CLI
 
-A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
+A command-line interface is provided by the [`moq-cli`](https://doc.moq.dev/bin/cli) binary, on
 top of this library. Its listener bridges the single `--broadcast` and accepts
-callers without a stream ID. See [`doc/bin/srt.md`](../../doc/bin/srt.md).
+callers without a stream ID. See [`doc/bin/srt.md`](https://doc.moq.dev/bin/srt).

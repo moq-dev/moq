@@ -86,13 +86,13 @@ the tokio stack.
 
 ## Backends
 
-The `quic` module uses the sans-IO [kuic](../kuic) stack with rustls.
+The `quic` module uses the sans-IO [kuic](https://github.com/moq-dev/moq/tree/main/rs/kuic) stack with rustls.
 The `quic` feature is enabled by default and remains optional so the worker,
 timers, and UDP socket can be built without QUIC.
 
 | Feature | Stack | TLS |
 |---|---|---|
-| `quic` (default) | [kuic](../kuic) | rustls |
+| `quic` (default) | [kuic](https://github.com/moq-dev/moq/tree/main/rs/kuic) | rustls |
 
 Building without default features leaves the `quic` module out entirely.
 

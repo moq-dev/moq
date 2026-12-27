@@ -16,6 +16,9 @@ test("packaging rechecks the contents of an existing output and changes to locke
 			join(cwd, "package.json"),
 			JSON.stringify({
 				name: "@moq/example",
+				keywords: ["example"],
+				homepage: "https://example.com",
+				bugs: "https://example.com/issues",
 				license: "Apache-2.0 OR MIT",
 				version: "1.0.0",
 				type: "module",

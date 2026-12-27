@@ -1,5 +1,5 @@
 <p align="center">
-	<img height="128px" src="https://github.com/moq-dev/moq/blob/main/.github/logo.svg" alt="Media over QUIC">
+	<img height="128px" src="https://raw.githubusercontent.com/moq-dev/moq/main/.github/logo.svg" alt="Media over QUIC">
 </p>
 
 # @moq/json
@@ -22,7 +22,7 @@ bun add @moq/json
 
 ### Snapshot: the latest value
 
-A JSON value is published over a [`@moq/net`](../net) track as a series of groups. Each group is self-contained: its first frame is a full snapshot and any following frames are [RFC 7396 JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396.html) deltas applied in order. A late joiner never needs older groups: it jumps to the newest one, reads the snapshot, and applies the deltas. This is lossy by design: superseded groups are dropped.
+A JSON value is published over a [`@moq/net`](https://www.npmjs.com/package/@moq/net) track as a series of groups. Each group is self-contained: its first frame is a full snapshot and any following frames are [RFC 7396 JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396.html) deltas applied in order. A late joiner never needs older groups: it jumps to the newest one, reads the snapshot, and applies the deltas. This is lossy by design: superseded groups are dropped.
 
 ```ts
 import { Snapshot, next } from "@moq/json";

@@ -1,5 +1,8 @@
 # moq-cli
 
+[![Crates.io](https://img.shields.io/crates/v/moq-cli.svg)](https://crates.io/crates/moq-cli)
+[![Guide](https://img.shields.io/badge/guide-doc.moq.dev-blue)](https://doc.moq.dev/bin/cli)
+
 A command-line tool for publishing and subscribing to media over MoQ.
 It works with FFmpeg for encoding and decoding.
 

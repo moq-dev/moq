@@ -3,6 +3,7 @@ name = "qmux"
 description = "QMux: QUIC streams over TCP, TLS, WebSocket, and Unix sockets"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.8.7"
@@ -11,6 +12,9 @@ rust-version.workspace = true
 
 keywords = ["quic", "qmux", "websocket", "tcp", "multiplexing"]
 categories = ["network-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+features = ["native"]
 
 [features]
 default = ["native"]

@@ -3,14 +3,18 @@ name = "moq-watch"
 description = "Native synced playback of Media over QUIC broadcasts"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.0.1"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "media", "live", "player", "playback"]
+keywords = ["quic", "media", "moq", "player", "playback"]
 categories = ["multimedia", "multimedia::video", "multimedia::audio"]
+
+[package.metadata.docs.rs]
+features = ["nvidia", "v4l2", "vaapi"]
 
 [features]
 # The hardware decoders are on by default, mirroring moq-video: each dlopens its

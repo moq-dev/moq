@@ -7,7 +7,7 @@ it into a MoQ broadcast without re-encoding. RTP rides the RTSP connection (TCP
 interleaved), so run it on the camera's network and the camera needs no inbound
 port. Audio the stack cannot play, such as G.711, is skipped with a warning.
 
-`moq import rtsp` in [`moq-cli`](../moq-cli) wraps this crate with reconnect and
+`moq import rtsp` in [`moq-cli`](https://doc.moq.dev/bin/cli) wraps this crate with reconnect and
 a fresh identity per session.
 
 ## Library

@@ -1,15 +1,16 @@
 [package]
 name = "moq-relay"
-description = "Media over QUIC"
+description = "Caching relay server for live Media over QUIC broadcasts"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/bin/relay/"
 license = "MIT OR Apache-2.0"
 
 version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 # Where `cargo binstall` finds the binaries release-binary.yml attaches to this
@@ -23,6 +24,9 @@ bin-dir = "{ name }-v{ version }-{ target }/bin/{ bin }{ binary-ext }"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.docs.rs]
+features = []
 
 [[bin]]
 name = "moq-relay"

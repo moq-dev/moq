@@ -2,18 +2,22 @@
 name = "kuic"
 description = "Sans-IO QUIC state machine for MoQ, forked from quinn-proto"
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
 version = "0.1.7"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic"]
+keywords = ["quic", "moq", "sans-io", "networking", "transport"]
 categories = ["network-programming", "asynchronous"]
 
 # Only the resolver reads it; see its target table below.
 [package.metadata.cargo-shear]
 ignored = ["moq-net"]
+
+[package.metadata.docs.rs]
+features = ["sim", "lab"]
 
 [features]
 default = []

@@ -1,5 +1,5 @@
 <p align="center">
-	<img height="128px" src="https://github.com/moq-dev/moq/blob/main/.github/logo.svg" alt="Media over QUIC">
+	<img height="128px" src="https://raw.githubusercontent.com/moq-dev/moq/main/.github/logo.svg" alt="Media over QUIC">
 </p>
 
 # @moq/room
@@ -24,7 +24,7 @@ bun add @moq/room
 
 ## Token
 
-Sign with [`@moq/auth`](../auth). `root` is the room, `subscribe: [""]` subscribes to everyone, `publish: ["<identity>"]` so a participant cannot publish at someone else's paths.
+Sign with [`@moq/auth`](https://www.npmjs.com/package/@moq/auth). `root` is the room, `subscribe: [""]` subscribes to everyone, `publish: ["<identity>"]` so a participant cannot publish at someone else's paths.
 
 ```ts
 import { claims } from "@moq/room";
@@ -120,6 +120,6 @@ const event = await consumer.next(); // { value: push, pop, or skip, at: when it
 // Call producer.close() and consumer.close() when done.
 ```
 
-A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](../../demo/web/src/meet.html).
+A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.html).
 
 Room members start unmuted, like `@moq/watch`'s `Player`; call `member.muted.set(true)` to silence one. Chat uses uncompressed JSON strings, a retained ten-second window with push/pop/skip events; it is not compatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.
