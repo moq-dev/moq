@@ -4,7 +4,7 @@
 
 On `moq-lite-08-wip` (and `kixel-00-wip` MoQ links, which share its data-plane framing), `DATAGRAMS` and `DATAGRAMS_UPDATE` carry a `Max Delay` field (`opt(i)`, milliseconds) settable on `datagram::Consumer` in `rs/moq-net` and mirrored on `Datagram.Consumer` in `js/net`, publishers enforce that bound on queued datagrams through `DatagramSend`, and relays aggregate and ask upstream for the largest `Max Delay` their live consumers want.
 
-Boundaries and non-goals: leave `moq-lite-07` frozen without a `Max Delay` field (mixed `moq-lite-07` and `moq-lite-08-wip` consumers coexist through a relay); leave `moq-transport` unchanged; do not add new functions to `rs/libmoq` (frozen to bug fixes only per [c-retire](/quest/parked/c-retire.md)); defer `moq-ffi` and Python/Go/Swift/Kotlin wrapper setters until a binding user needs them (updating `moq-ffi` and every wrapper together per `AGENTS.md` when requested); keep publisher track retention named `Publisher Max Age` / `Max Age` so subscriber `Max Delay` is never conflated with it.
+Boundaries and non-goals: leave `moq-lite-07` frozen without a `Max Delay` field (mixed `moq-lite-07` and `moq-lite-08-wip` consumers coexist through a relay); leave `moq-transport` unchanged; do not add new functions to `rs/libmoq` (frozen to bug fixes only per [c-retire](/quest/parked/c-retire.md)); defer `moq-ffi` and active wrapper setters until a binding user needs them (updating `moq-ffi` and every active wrapper together per `AGENTS.md` when requested); keep publisher track retention named `Publisher Max Age` / `Max Age` so subscriber `Max Delay` is never conflated with it.
 
 ## Plan
 

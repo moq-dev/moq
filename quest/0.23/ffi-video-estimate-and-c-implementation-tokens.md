@@ -16,7 +16,7 @@ Decided 2026-12-17 (maintainer, `/quest-import` of [#12439](https://github.com/m
 
 Steps:
 - `rs/moq-ffi/src/video.rs`: add `#[uniffi(default = true)] pub estimate: bool` to `MoqVideoDecoderOutput`, remove the hardcoded `options.estimate = false` (line 1316) in `MoqVideoConsumer::subscribe`, and expose `delay(&self) -> Option<Duration>` (matching `MoqAudioConsumer::delay()`).
-- Mirror `estimate` and `delay()` across every wrapper (`py/moq-rs`, `swift/`, `kt/moq`, `go/wrapper`, `cpp/moq`, `c/moq`) per `AGENTS.md` Cross-Package Sync.
+- Mirror `estimate` and `delay()` across active wrappers (`py/moq-rs`, `cpp/moq`, `c/moq`) per `AGENTS.md` Cross-Package Sync, keeping frozen `swift/`, `kt/moq`, and `go/wrapper` compiling cleanly without adding new wrapper APIs there. In frozen `go/wrapper/video/video.go`, the keyed `DecoderOutput.ffi()` literal deliberately keeps `Estimate: false` (preserving Go's current fixed delay without adding new Go API); because Swift and Kotlin alias the FFI record and inherit `estimate: true` without exposing `delay()`, note in `## Impact` / `MIGRATE.md` that Swift/Kotlin callers wanting the previous fixed delay can pass `estimate: false`.
 - Add tests covering video `estimate` (default on and opt-out `false`) and `delay()`, and run `just test interop --all` plus language checks.
 - Mark PR with `!` and document the breaking UniFFI record layout addition under `## Impact` for `MIGRATE.md`.
 

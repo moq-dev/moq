@@ -2,7 +2,7 @@
 
 ## Goal
 
-`MoqFill` (`rs/moq-ffi/src/producer.rs`) and every retained generated/hand-written language wrapper (C, C++, Go, Python, Kotlin, Swift) expose `refuse_groups` and `max_delay` (matching Rust `FillGroups::refuse_groups` and `FillGroups::max_delay`) so history and on-demand fill handlers can inspect readers' widest live max delay and report temporary refusals or reject stale groups without permanently dropping them.
+`MoqFill` (`rs/moq-ffi/src/producer.rs`) and active generated/hand-written language wrappers (C, C++, Python; keeping frozen Go, Kotlin, and Swift compiling) expose `refuse_groups` and `max_delay` (matching Rust `FillGroups::refuse_groups` and `FillGroups::max_delay`) so history and on-demand fill handlers can inspect readers' widest live max delay and report temporary refusals or reject stale groups without permanently dropping them.
 
 Non-goals: breaking existing `accept` / `drop_groups` signatures or wire formats; adding them to [`libmoq`](/quest/parked/c-retire.md), whose final line is 0.22.
 
@@ -16,10 +16,10 @@ Rust `FillGroups::refuse_groups` and `FillGroups::max_delay` (`rs/moq-net/src/mo
 
 Steps:
 - Expose `refuse_groups` on `MoqFill` in `rs/moq-ffi` via UniFFI (accepting a typed stream error / `MoqStreamError` consistent with `moq-ffi`'s error conventions) and `max_delay` (returning an optional duration / `None` for history or unlimited live readers, matching `FillGroups::max_delay`).
-- Update every retained binding wrapper (C, C++, Go, Python, Kotlin, Swift) and docs together per `AGENTS.md` Cross-Package Sync.
-- Add tests in Rust and wrappers verifying that refusing a fill leaves groups retryable rather than permanently dropped and that `max_delay` reports readers' widest live max delay (widening to `None` when a history reader joins), and run `just test interop --all`.
+- Update active binding wrappers (C, C++, Python) and docs together per `AGENTS.md` Cross-Package Sync, keeping frozen Go, Kotlin, and Swift compiling cleanly without adding new wrapper APIs there.
+- Add tests in Rust and active wrappers verifying that refusing a fill leaves groups retryable rather than permanently dropped and that `max_delay` reports readers' widest live max delay (widening to `None` when a history reader joins), and run `just test interop --all`.
 
-Public API: additive `refuse_groups` and `max_delay` methods on `MoqFill` and all language wrappers. Wire: none.
+Public API: additive `refuse_groups` and `max_delay` methods on `MoqFill` and active language wrappers (C, C++, Python). Wire: none.
 
 ## Closes
 

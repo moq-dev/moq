@@ -29,7 +29,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 
 # Cross-Package Sync
 
-- `moq-ffi` powers every SDK except Rust and JS. Active wrappers are Python (`py/`), C++ (`cpp/`, for `moq-dev/obs`), and generated C (`c/`); Go (`go/`), Swift (`swift/`), and Kotlin (`kt/`) are frozen to bug fixes and compile compatibility only (no new feature wrappers). A binding feature updates every active wrapper and keeps frozen wrappers compiling; this rule overrides older quest plans that still name all six wrappers.
+- `moq-ffi` powers every SDK except Rust and JS. Active wrappers are Python (`py/`), C++ (`cpp/`), and generated C (`c/`); Go (`go/`), Swift (`swift/`), and Kotlin (`kt/`) are bug-fix and compile-compat only. A binding feature updates every active wrapper.
 - In `/py`, `moq-ffi/` (`import moq_ffi`) is generated UniFFI re-exports and `moq-rs/` (`import moq`) is the ergonomic wrapper. Each layer above `moq-net` is a `moq.json` submodule with its own `__all__`, mirroring Rust. See `rs/moq-ffi/AGENTS.md` and `quest context uniffi`.
 - Rust/JS counterparts (`moq-net`/`js/net`, `hang`/`js/hang`, `moq-auth`/`js/auth`) and drafts change together. Wire, `moq-ffi`, or gateway changes run `just test interop --all` (`interop` alone is Rust-only).
 
