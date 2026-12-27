@@ -197,7 +197,7 @@
 //! session's own root, where a relay presents that root's stats.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	fmt,
 	sync::{
 		Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -655,7 +655,7 @@ pub struct Traffic {
 	/// counters: skipped content is never handed over. A steady rate here means
 	/// subscribers are consistently behind the live edge.
 	pub stale: Content,
-	/// Egress on transports that observe peer acknowledgments. Each report weighs the
+	/// Egress on transports that observe peer acknowledgments. Each report or snapshot weighs the
 	/// timed bytes produced for each viewer by the lag of its last acknowledged frame.
 	#[serde(skip_serializing_if = "Histogram::is_empty")]
 	pub lag: Histogram,
@@ -1286,9 +1286,13 @@ impl ExcludedEgress {
 ///
 /// Every field here is about *collection*; the publishing knobs (origin,
 /// interval, node, ...) live on the `moq-stats` producer config.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
+	/// Maximum distinct non-default tiers over a full registry's lifetime. Defaults to
+	/// 64 for billing classes and regions. Zero keeps only the default tier. Aggregate
+	/// and disabled registries retain no tier history and ignore this limit.
+	pub max_tiers: usize,
 	/// Prefixes whose broadcasts are omitted from ordinary traffic counters.
 	/// A publisher excludes its own stats subtree (`.stats`) this way, breaking
 	/// the stats-of-stats feedback loop. Empty by default.
@@ -1304,6 +1308,19 @@ pub struct Config {
 	pub tracks: bool,
 	windows: Option<Arc<windows::Selection>>,
 	excluded_egress: Vec<(Prefix, Tier, ExcludedEgress)>,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			max_tiers: 64,
+			exclude: Prefixes::default(),
+			exclude_rooted: Prefixes::default(),
+			tracks: false,
+			windows: None,
+			excluded_egress: Vec::new(),
+		}
+	}
 }
 
 impl Config {
@@ -1377,6 +1394,9 @@ struct Aggregate {
 /// State shared by every clone of a [`Registry`].
 #[derive(Default)]
 struct Shared {
+	/// Reserve names even after the last row retires, since its totals live on.
+	tiers: Lock<HashSet<Tier>>,
+	tier_limit_warned: AtomicBool,
 	/// Completed entries folded by tier before pruning. Lock before either map
 	/// so a snapshot sees each entry either here or live, never both or neither.
 	retired: Lock<Snapshot>,
@@ -1491,12 +1511,60 @@ impl Registry {
 		self.full().expect("full stats registry")
 	}
 
-	/// Returns a tier-scoped handle. Bumps through this handle land in the
-	/// tier's counters.
+	/// Returns a tier-scoped handle, counting under the default tier if the
+	/// [limit](Config::max_tiers) is full and this tier is new. Use [`Self::try_tier`]
+	/// to refuse admission instead.
 	pub fn tier(&self, tier: Tier) -> Handle {
+		let tier = self.tier_or_default(tier);
 		Handle {
 			stats: self.clone(),
 			tier,
+		}
+	}
+
+	/// Reserve a tier for this registry's lifetime. A full registry returns `None`
+	/// for new names beyond [`Config::max_tiers`]. Existing tiers and the default
+	/// tier always succeed, as do aggregate and disabled registries.
+	pub fn try_tier(&self, tier: Tier) -> Option<Handle> {
+		self.admit_tier(&tier).then(|| Handle {
+			stats: self.clone(),
+			tier,
+		})
+	}
+
+	fn admit_tier(&self, tier: &Tier) -> bool {
+		let Some(shared) = self.full() else { return true };
+		if tier.label().is_empty() {
+			return true;
+		}
+		let mut tiers = shared.tiers.lock();
+		if tiers.len() < self.config.max_tiers {
+			tiers.insert(tier.clone());
+			return true;
+		}
+		if tiers.contains(tier) {
+			return true;
+		}
+		drop(tiers);
+		// A full registry never frees a slot. Warn once for that registry, even
+		// if a decider keeps sending a different name on every request.
+		if !shared.tier_limit_warned.swap(true, Ordering::Relaxed) {
+			tracing::warn!(max_tiers = self.config.max_tiers, %tier, "stats tier limit reached, refusing new tiers");
+		}
+		false
+	}
+
+	fn tier_or_default(&self, tier: Tier) -> Tier {
+		if self.admit_tier(&tier) { tier } else { Tier::default() }
+	}
+
+	/// Attribute refusals only to already admitted tiers. A refusal cannot reserve a slot.
+	#[cfg(feature = "_relay")]
+	pub fn refusal_tier(&self, tier: Tier) -> Handle {
+		let known = self.full().is_some_and(|shared| shared.tiers.lock().contains(&tier));
+		Handle {
+			stats: self.clone(),
+			tier: if known { tier } else { Tier::default() },
 		}
 	}
 
@@ -1506,7 +1574,7 @@ impl Registry {
 	#[cfg(any(test, feature = "_fuzz"))]
 	#[cfg(feature = "async")]
 	pub(crate) fn bump_publisher_bytes(&self, path: impl Into<Path>, tier: &Tier, n: u64) {
-		let Some(entry) = self.entry(path, &Path::empty(), tier) else {
+		let Some(entry) = self.entry(path, &Path::empty(), &self.tier_or_default(tier.clone())) else {
 			return;
 		};
 		entry.publisher.bytes.fetch_add(n, Ordering::Relaxed);
@@ -1517,12 +1585,14 @@ impl Registry {
 	#[cfg(feature = "async")]
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {
-			target: self.entry(path, &Path::empty(), tier).map(|counters| {
-				Arc::new(Target::Report {
-					counters,
-					account: None,
-				})
-			}),
+			target: self
+				.entry(path, &Path::empty(), &self.tier_or_default(tier.clone()))
+				.map(|counters| {
+					Arc::new(Target::Report {
+						counters,
+						account: None,
+					})
+				}),
 			..Meter::default()
 		}
 	}
@@ -1621,6 +1691,7 @@ impl Registry {
 			for entry in entries.values() {
 				let tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 				for (tier, counters) in tiers.iter() {
+					counters.frontiers.sample(now);
 					let totals = snap.traffic.entry(tier.clone()).or_default();
 					totals[Role::Publisher.idx()].add(counters.publisher.snapshot());
 					totals[Role::Subscriber.idx()].add(counters.subscriber.snapshot());
@@ -2487,9 +2558,26 @@ impl Session {
 	}
 
 	/// Record later traffic and session presence under `(tier, label)`; a request stays counted where admitted.
+	/// A new tier beyond [`Config::max_tiers`] records under the default tier.
 	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
 		let Some(inner) = &self.inner else { return };
-		let label = label.into();
+		self.retag_admitted(inner.registry.tier_or_default(tier), label.into());
+	}
+
+	/// Retag a revalidated session only if its new tier can be admitted.
+	#[cfg(feature = "_relay")]
+	pub fn try_retag(&self, tier: Tier, label: impl Into<Path>) -> bool {
+		if let Some(inner) = &self.inner
+			&& !inner.registry.admit_tier(&tier)
+		{
+			return false;
+		}
+		self.retag_admitted(tier, label.into());
+		true
+	}
+
+	fn retag_admitted(&self, tier: Tier, label: Path) {
+		let Some(inner) = &self.inner else { return };
 		let mut current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 		if current.disconnected || (current.tier == tier && current.label == label) {
 			return;

@@ -64,8 +64,13 @@ const RefusalRootSchema = z.pipe(
 /** An application's name for why it refused: 1 to 32 of `a-z`, `0-9`, `_`, and `-`, so it never carries prose or a credential. */
 export const RefusalDetailSchema = z.string().check(z.regex(/^[a-z0-9_-]{1,32}$/, "invalid refusal detail"));
 
-// A relay renders the tier as a metrics label; empty is the default tier.
-const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
+// Only ASCII is valid, so length counts bytes. Empty is the default tier.
+const TierSchema = z
+	.string()
+	.check(
+		z.maxLength(64, "invalid tier: maximum 64 bytes"),
+		z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"),
+	);
 
 /**
  * How a session reached the relay; `http` is a one-shot request on the relay's web listener.
@@ -325,7 +330,7 @@ const GrantWireSchema = z.strictObject({
 	expires: z.optional(UnixSecondsSchema),
 	/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
 	revalidate: z.optional(z.int().check(z.positive())),
-	/** The stats tier this session's traffic is bucketed under: `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
+	/** Stats tier of up to 64 bytes in `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
 	tier: z.optional(TierSchema),
 	/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
 	label: z.optional(PathSchema),

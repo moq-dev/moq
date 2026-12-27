@@ -173,7 +173,8 @@ impl Cluster {
 	/// prefixes added by a lease re-check or, with [`auth::Auth::admit`], in-band AUTH.
 	///
 	/// Fails with [`auth::Error::Forbidden`] when the grant does not allow the role
-	/// `request` asks for or, without one, either direction, a tunnel, or a push.
+	/// `request` asks for or, without one, either direction, a tunnel, or a push,
+	/// or if a new tier would exceed the registry's tier limit.
 	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
 		let shutdown = match lease.granted().link {
 			Some(_) => &self.shared.shutdown,
@@ -253,7 +254,7 @@ impl Cluster {
 			)));
 		}
 
-		let stats = self.stats.tier(token.tier.clone()).session(
+		let stats = token.stats(&self.stats)?.session(
 			moq_net::stats::SessionInfo::new(&token.label)
 				.with_root(token.root.clone())
 				.with_endpoint(crate::refusals::endpoint(request)),

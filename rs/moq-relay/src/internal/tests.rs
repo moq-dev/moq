@@ -454,6 +454,76 @@ async fn announce_metrics_keep_retired_totals() {
 	check(1);
 }
 
+#[test]
+fn retired_tiers_keep_the_same_metrics_series_after_the_limit() {
+	use moq_net::{Path, stats};
+	let mut config = stats::Config::new();
+	config.max_tiers = 1;
+	let registry = stats::Registry::new(config);
+	let mut report = stats::Report::default();
+	let mut expected = None;
+	for i in 0..32 {
+		let tier = stats::Tier::new(Path::new(&format!("tier-{i}")).unwrap());
+		moq_net::fuzz::bump_publisher_bytes(&registry, Path::from_static("live"), &tier, 1);
+		registry.report(&mut report, kio::clock::now());
+		assert!(report.traffic[0].closed);
+		if i == 0 {
+			continue;
+		}
+		let body = render_metrics(&registry.snapshot(), &[], &[]);
+		let series: Vec<_> = series(&body)
+			.into_iter()
+			.filter(|row| row.contains("tier="))
+			.map(|row| row.rsplit_once(' ').unwrap().0.to_owned())
+			.collect();
+		assert_eq!(&series, expected.get_or_insert_with(|| series.clone()));
+		assert_lines(
+			&body,
+			&[
+				r#"moq_relay_bytes_total{tier="tier-0",role="publisher"} 1"#,
+				&format!(r#"moq_relay_bytes_total{{tier="",role="publisher"}} {i}"#),
+			],
+		);
+	}
+}
+
+#[test]
+fn timeliness_is_byte_weighted_and_specific_to_each_direction() {
+	use moq_net::stats::{Role, Tier, Traffic};
+	let publisher: Traffic =
+		serde_json::from_str(r#"{"lag":{"50ms":3,"250ms":10,"inf":2},"dropped":{"bytes":42,"frames":4,"groups":1}}"#)
+			.unwrap();
+	let subscriber: Traffic =
+		serde_json::from_str(r#"{"drift":{"100ms":20,"500ms":8},"timestamp_regressions":9}"#).unwrap();
+	let tier = Tier::new(moq_net::Path::from_static("region/sjc"));
+	let traffic = [
+		(tier.clone(), Role::Publisher, publisher),
+		(tier, Role::Subscriber, subscriber),
+	];
+	let body = render(move |encoder| Scrape::encode_traffic(encoder, &traffic));
+	assert!(body.ends_with("# EOF\n"));
+	let rows = series(&body);
+	for expected in [
+		r#"histogram moq_relay_egress_lag_bytes_bucket{le="0.05",tier="region/sjc"} 3"#,
+		r#"histogram moq_relay_egress_lag_bytes_bucket{le="0.1",tier="region/sjc"} 3"#,
+		r#"histogram moq_relay_egress_lag_bytes_bucket{le="0.25",tier="region/sjc"} 13"#,
+		r#"histogram moq_relay_egress_lag_bytes_bucket{le="5",tier="region/sjc"} 13"#,
+		r#"histogram moq_relay_egress_lag_bytes_bucket{le="inf",tier="region/sjc"} 15"#,
+		r#"histogram moq_relay_egress_lag_bytes_count{tier="region/sjc"} 15"#,
+		r#"histogram moq_relay_egress_lag_bytes_sum{tier="region/sjc"} 11"#,
+		r#"histogram moq_relay_ingress_drift_bytes_bucket{le="0.1",tier="region/sjc"} 20"#,
+		r#"histogram moq_relay_ingress_drift_bytes_bucket{le="inf",tier="region/sjc"} 28"#,
+		r#"histogram moq_relay_ingress_drift_bytes_count{tier="region/sjc"} 28"#,
+		r#"histogram moq_relay_ingress_drift_bytes_sum{tier="region/sjc"} 3"#,
+		r#"counter moq_relay_dropped_bytes_total{role="publisher",tier="region/sjc"} 42"#,
+		r#"counter moq_relay_dropped_frames_total{role="publisher",tier="region/sjc"} 4"#,
+		r#"counter moq_relay_dropped_groups_total{role="publisher",tier="region/sjc"} 1"#,
+		r#"counter moq_relay_ingress_timestamp_regressions_total{tier="region/sjc"} 9"#,
+	] {
+		assert!(rows.iter().any(|row| row == expected), "missing {expected} in:\n{body}");
+	}
+}
+
 /// Media counts under each session's tier, summed across broadcasts, or under none when stats only
 /// aggregate, which needs no publisher.
 #[tokio::test(start_paused = true)]
@@ -784,10 +854,16 @@ const EXPECTED_SERIES: &str = r#"
 # TYPE moq_relay_cwnd_blocked_microseconds_total counter
 # TYPE moq_relay_datagrams_total counter
 # TYPE moq_relay_draining_sessions gauge
+# TYPE moq_relay_dropped_bytes_total counter
+# TYPE moq_relay_dropped_frames_total counter
+# TYPE moq_relay_dropped_groups_total counter
+# TYPE moq_relay_egress_lag_bytes histogram
 # TYPE moq_relay_fetches_total counter
 # TYPE moq_relay_frames_total counter
 # TYPE moq_relay_groups_total counter
 # TYPE moq_relay_inflated_bytes_total counter
+# TYPE moq_relay_ingress_drift_bytes histogram
+# TYPE moq_relay_ingress_timestamp_regressions_total counter
 # TYPE moq_relay_pacing_blocked_microseconds_total counter
 # TYPE moq_relay_panics_total counter
 # TYPE moq_relay_requests_total counter
@@ -829,6 +905,12 @@ counter moq_relay_credit_stalls_total{tier="edge"} 0
 counter moq_relay_cwnd_blocked_microseconds_total{tier="edge"} 0
 counter moq_relay_datagrams_total{role="publisher",tier="edge"} 0
 counter moq_relay_datagrams_total{role="subscriber",tier="edge"} 0
+counter moq_relay_dropped_bytes_total{role="publisher",tier="edge"} 0
+counter moq_relay_dropped_bytes_total{role="subscriber",tier="edge"} 0
+counter moq_relay_dropped_frames_total{role="publisher",tier="edge"} 0
+counter moq_relay_dropped_frames_total{role="subscriber",tier="edge"} 0
+counter moq_relay_dropped_groups_total{role="publisher",tier="edge"} 0
+counter moq_relay_dropped_groups_total{role="subscriber",tier="edge"} 0
 counter moq_relay_fetches_total{role="publisher",tier="edge"} 0
 counter moq_relay_fetches_total{role="subscriber",tier="edge"} 0
 counter moq_relay_frames_total{role="publisher",tier="edge"} 0
@@ -837,6 +919,7 @@ counter moq_relay_groups_total{role="publisher",tier="edge"} 0
 counter moq_relay_groups_total{role="subscriber",tier="edge"} 0
 counter moq_relay_inflated_bytes_total{role="publisher",tier="edge"} 0
 counter moq_relay_inflated_bytes_total{role="subscriber",tier="edge"} 0
+counter moq_relay_ingress_timestamp_regressions_total{tier="edge"} 0
 counter moq_relay_pacing_blocked_microseconds_total{tier="edge"} 0
 counter moq_relay_requests_total{tier="edge"} 1
 counter moq_relay_route_changes_total{tier="edge"} 0
@@ -894,6 +977,26 @@ gauge moq_relay_cache_used_bytes{} 0
 gauge moq_relay_draining_sessions{} 0
 gauge moq_relay_sessions_connected{state="active",tier="edge"} 0
 gauge moq_relay_sessions_connected{state="idle",tier="edge"} 1
+histogram moq_relay_egress_lag_bytes_bucket{le="0.05",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_bucket{le="0.1",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_bucket{le="0.25",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_bucket{le="0.5",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_bucket{le="1",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_bucket{le="2",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_bucket{le="5",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_bucket{le="inf",tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_count{tier="edge"} 0
+histogram moq_relay_egress_lag_bytes_sum{tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="0.05",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="0.1",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="0.25",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="0.5",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="1",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="2",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="5",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_bucket{le="inf",tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_count{tier="edge"} 0
+histogram moq_relay_ingress_drift_bytes_sum{tier="edge"} 0
 "#;
 
 #[cfg(uring)]

@@ -153,6 +153,57 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn new_tiers_over_the_limit_fail_admission_and_end_a_gateway_lease() {
+	let mut config = crate::stats::Config {
+		mode: Some(crate::stats::Mode::Full),
+		..Default::default()
+	};
+	config.registry.max_tiers = 1;
+	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(config)).unwrap();
+	let (auth, mut admissions) = auth::Auth::embedded("test");
+	let grant = |tier: &str| {
+		let mut grant = Grant::new(prefixes(&["media"]), Prefixes::new());
+		grant.tier = Some(tier.into());
+		grant
+	};
+	let (owner, consumer) = lease::Producer::new(grant("edge"));
+	let (admitted, ()) = tokio::join!(cluster.admit(&auth, auth.request(Transport::Srt, "/room")), async {
+		admissions.next().await.unwrap().grant(consumer)
+	});
+	let mut admitted = admitted.unwrap();
+	owner.update(grant("other"));
+	assert_eq!(admitted.lease.ended().await, super::TIER_LIMIT.into());
+	assert_eq!(admitted.lease.tier.get().as_str(), "edge");
+	drop(admitted);
+	cluster.stats.report(&mut Default::default(), kio::clock::now());
+
+	for tier in ["other", "edge", ""] {
+		let (result, ()) = tokio::join!(
+			cluster.admit_session(&auth, auth.request(Transport::Quic, "/room"), None),
+			async {
+				admissions
+					.next()
+					.await
+					.unwrap()
+					.grant(lease::Consumer::fixed(grant(tier)))
+			}
+		);
+		if tier == "other" {
+			assert!(matches!(result, Err(auth::Error::Forbidden(reason)) if reason == super::TIER_LIMIT));
+		} else {
+			assert_eq!(result.unwrap().lease.granted().tier.as_str(), tier);
+		}
+	}
+	let rows = cluster.stats.snapshot().sessions();
+	assert_eq!(rows.len(), 2);
+	assert_eq!(rows[0].0.as_str(), "");
+	assert_eq!(rows[0].1.sessions_refused.forbidden, 1);
+	assert_eq!(rows[0].1.sessions_started, 1);
+	assert_eq!(rows[1].0.as_str(), "edge");
+	assert_eq!(rows[1].1.sessions_started, 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(crate::stats::Config {
 		mode: Some(crate::stats::Mode::Full),
@@ -195,6 +246,9 @@ async fn embedded_expired_refusals_keep_verified_root_and_tier() {
 	}))
 	.unwrap();
 	let registry = cluster.stats.clone();
+	registry
+		.try_tier(moq_net::stats::Tier::new(moq_net::Path::from_static("edge")))
+		.unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
 	for tier in [None, Some("edge")] {
 		let mut refusal = moq_auth::Refusal::default();
@@ -226,7 +280,7 @@ async fn embedded_expired_refusals_keep_verified_root_and_tier() {
 }
 
 /// A capped credential refused on a transport that cannot pace it reports, and counts
-/// under, the grant's own label and tier. A revalidated cap on a live session ends its
+/// under, the grant's own label and an already admitted tier. A revalidated cap on a live session ends its
 /// lease instead, as a session termination rather than an admission refusal.
 #[tokio::test]
 async fn unenforced_cap_refusals_keep_the_grants_label_and_tier() {
@@ -248,6 +302,9 @@ async fn unenforced_cap_refusals_keep_the_grants_label_and_tier() {
 	};
 
 	let registry = Registry::new(Default::default());
+	registry
+		.try_tier(moq_net::stats::Tier::new(moq_net::Path::from_static("edge")))
+		.unwrap();
 	let mut cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	cluster.shared_mut().refusals = crate::refusals::Refusals::new(&registry);
 	let (auth, mut admissions) = auth::Auth::embedded("edge");

@@ -321,13 +321,15 @@ test("peer is a temporary alias that must agree with link", () => {
 	expect(() => GrantSchema.parse({ publish: [""], link: "upstream", peer: false })).toThrow(/not a peer/);
 });
 
-test("a tier a metrics label would escape is refused", () => {
-	for (const tier of ['a"b', "a\\b", "a\nb", "/edge", "a//b"]) {
+test("tiers are safe metrics labels of at most 64 bytes", () => {
+	const longest = `a/${"b".repeat(62)}`;
+	for (const tier of ['a"b', "a\\b", "a\nb", "/edge", "a//b", `${longest}c`]) {
 		expect(() => GrantSchema.parse({ publish: [""], tier })).toThrow(/invalid tier/);
 		expect(RefusalSchema.safeParse({ reason: "expired", tier }).success).toBe(false);
 	}
-	for (const tier of ["", "region/sjc", "a.b_c-D"]) {
+	for (const tier of ["", "region/sjc", "a.b_c-D", longest]) {
 		expect(GrantSchema.parse({ publish: [""], tier }).tier).toBe(tier);
+		expect(RefusalSchema.parse({ reason: "expired", tier }).tier).toBe(tier);
 	}
 });
 

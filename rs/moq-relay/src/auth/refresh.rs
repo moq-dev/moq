@@ -292,8 +292,13 @@ impl Refresh {
 			metadata: lease.metadata.clone(),
 		};
 		// The same root, mounts, link, role, and cap checks a refreshed grant passes.
-		if !this.valid(&initial.grant) {
+		let Some(fresh) = this.checked(&initial.grant) else {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
+		};
+		if fresh.tier != this.admitted.tier || fresh.label != this.admitted.label {
+			this.tier
+				.retag(&this.stats, &fresh)
+				.map_err(|reason| super::error(&reason))?;
 		}
 		// A gateway's transport, and a link's, took the caps the lease was built with, so a grant
 		// that changed them since reaches it here rather than with the window.
@@ -393,7 +398,7 @@ impl Refresh {
 		if self.unenforced(grant) {
 			return Some(caps::UNENFORCED.to_string());
 		}
-		(!self.valid(grant)).then(|| {
+		self.checked(grant).is_none().then(|| {
 			format!(
 				"token must retain root {}, mounts, hidden exclusions, connection routing, and usable SETUP role permissions",
 				self.admitted.root
@@ -406,11 +411,9 @@ impl Refresh {
 		!Pacer::supports(self.pacer.as_ref(), Caps::of(grant))
 	}
 
-	fn valid(&self, grant: &Grant) -> bool {
-		let Ok(fresh) = self.admitted.recheck(grant) else {
-			return false;
-		};
-		!self.unenforced(grant)
+	fn checked(&self, grant: &Grant) -> Option<Granted> {
+		let fresh = self.admitted.recheck(grant).ok()?;
+		(!self.unenforced(grant)
 			&& super::still_valid(grant).is_ok()
 			&& fresh.root == self.admitted.root
 			&& fresh.mounts == self.admitted.mounts
@@ -427,7 +430,8 @@ impl Refresh {
 						// Only a link carries pushes, so a MoQ session granted nothing else has no use.
 						|| (fresh.pushes() && matches!(self.handle, issue::Handle::Link(_)))
 				}
-			}
+			})
+		.then_some(fresh)
 	}
 
 	/// The connection credential's grant. moq-net adds every grant issued to a session token
@@ -498,16 +502,20 @@ impl Refresh {
 		// use while another credential keeps the session alive. Validate the
 		// exact snapshot that would be issued.
 		let credential = Credential::new(self.owner.clone());
-		if !self.valid(&credential.grant) {
+		let Some(fresh) = self.checked(&credential.grant) else {
 			let reason = match self.unenforced(&credential.grant) {
 				true => caps::UNENFORCED,
 				false => "connection credential no longer valid",
 			};
 			request.reject(SessionError::Unauthorized, reason);
 			return;
-		}
+		};
 		if self.credentials.len() >= MAX_CREDENTIALS {
 			refuse_full(request);
+			return;
+		}
+		if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
+			request.reject(SessionError::Unauthorized, reason.to_string());
 			return;
 		}
 		self.connection = Some(id);
@@ -753,14 +761,14 @@ impl Refresh {
 						Err(err) => refuse(request, err),
 					}
 				}
-				Event::Changed(id, Change::Grant(mut grant), consumer) if self.valid(&grant) => {
-					let fresh = self.admitted.recheck(&grant).expect("checked by valid");
+				Event::Changed(id, Change::Grant(mut grant), consumer) if let Some(fresh) = self.checked(&grant) => {
+					if self.connection == Some(id)
+						&& let Err(reason) = self.tier.retag(&self.stats, &fresh)
+					{
+						return Ended::Close(reason.into());
+					}
 					let credential = self.credentials.get_mut(id).expect("observed credential");
 					credential.expires = grant.deadline();
-					if self.connection == Some(id) {
-						self.stats.retag(fresh.tier.clone(), &fresh.label);
-						self.tier.set(fresh.tier);
-					}
 					let metadata = std::mem::take(&mut grant.metadata);
 					if *credential.metadata != metadata {
 						log(self.source.as_deref(), &metadata);
