@@ -283,6 +283,7 @@ for (const [name, alpn] of [
 for (const [name, hops] of [
 	["lite-06 directly", [L6]],
 	["lite-07 directly", [L7]],
+	["draft-18 directly", [D18]],
 	["draft-22 directly", [D22]],
 	["lite-06 to a lite-07 viewer", [L6, L7]],
 ] as [string, Alpn[]][]) {

@@ -129,8 +129,19 @@ pub(super) struct Idle {
 	/// The Track Properties the publisher declared for the copy. A resumed SUBSCRIBE that
 	/// opts out of them is answered without them, so the copy keeps these.
 	pub(in crate::ietf::subscriber) properties: ietf::Properties,
-	/// The publisher ended the track, so a returning subscriber reads the copy as it is.
+	/// The copy's feed ran to the track's end, so a returning subscriber reads the copy as it is.
 	pub(in crate::ietf::subscriber) finished: bool,
+}
+
+impl Idle {
+	/// Whether `subscription` needs a SUBSCRIBE: neither the copy, a fill, nor a feed that ended
+	/// answers it.
+	pub(in crate::ietf::subscriber) fn wants_feed(&self, subscription: &track::Subscription) -> bool {
+		let (start, end) = wire_bounds(subscription, None);
+		!self.finished
+			&& !self.track.settled(start, end, Duration::MAX)
+			&& wants_feed(subscription, self.track.reported_group())
+	}
 }
 
 pub(super) struct TrackState {

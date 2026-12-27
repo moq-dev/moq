@@ -601,7 +601,13 @@ impl TrackServeRun {
 					}
 				}
 				TrackRunState::Serve(serve_loop) => {
-					let teardown = ready!(serve_loop.poll(&self.serve, waiter));
+					let polled = serve_loop.poll(&self.serve, waiter);
+					if serve_loop.ended
+						&& let Some(datagrams) = &mut self.datagrams
+					{
+						datagrams.end(Ok(()));
+					}
+					let teardown = ready!(polled);
 					let finished = matches!(teardown, ServeEnd::Finished);
 					let TrackRunState::Serve(mut serve_loop) = std::mem::replace(&mut self.state, TrackRunState::Done)
 					else {
@@ -623,26 +629,7 @@ impl TrackServeRun {
 							}
 						},
 						ServeEnd::Finished => {
-							// A lite-05 end may be inclusive, so it is declared only once the tail
-							// drained. A copy that reached the group below it (or an end of 0) reads
-							// it as exclusive, so a complete feed forwards the end it was given;
-							// otherwise it ends just past the group named, which stays fetchable
-							// upstream (one past an exclusive end answers as missing). A higher
-							// group received ends the track at the highest instead.
-							if self.serve.subscriber.version == Version::Lite05
-								&& let Sub::Active(active) = &serve_loop.sub
-								&& let Some(end) = &active.end
-							{
-								let reached = (serve_loop.serving.largest())
-									.is_some_and(|largest| largest.group.saturating_add(1) >= end.group);
-								let at = match end.group == 0 || reached {
-									true => Some(end.group),
-									false => end.group.checked_add(1),
-								};
-								if let Some(at) = at {
-									let _ = serve_loop.serving.finish_at(Position::group(at));
-								}
-							}
+							serve_loop.declare_inclusive(&self.serve);
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
 							// Before lite-05: nothing but the live subscription fills a group.
@@ -984,6 +971,9 @@ pub(super) struct ServeLoop {
 	handing: bool,
 	/// What [`ServeLoop::poll`] last passed to [`track::Producer::set_fed_beside`].
 	last_fed: FedState,
+	/// The publisher ended the track, though the copy outlives the range its feed settled: the
+	/// name's datagrams end, since none follows a SUBSCRIBE_END.
+	ended: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1323,6 +1313,7 @@ impl ServeLoop {
 			draining: Vec::new(),
 			handing: false,
 			last_fed: FedState::Unset,
+			ended: false,
 		}
 	}
 
@@ -1423,6 +1414,11 @@ impl ServeLoop {
 		// A read of history the copy already reached opens no feed: its fills answer it, which
 		// lite-07 asks on a subscription's ranges whatever groups they span.
 		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
+		// Nor does one within the range an ended subscription accounted for.
+		let pref = pref.filter(|pref| {
+			let start = || wire_span(pref.clone()).start();
+			!matches!(self.sub, Sub::None) || !self.serving.settled(start(), pref.end(), pref.widest())
+		});
 		if self.cancels(&pref) && self.drains() {
 			return Ok(());
 		}
@@ -1462,6 +1458,52 @@ impl ServeLoop {
 			active.finishing = Some(settle);
 		}
 		Ok(())
+	}
+
+	/// Keep the copy past a subscription that ended short of the track, up to `cap`: what it
+	/// delivered says nothing of the groups from there on, so the copy goes idle with its declared
+	/// end still to reach, and wider demand subscribes again.
+	fn outlive(&mut self, serve: &TrackServe, cap: u64) -> Result<(), Error> {
+		self.declare_inclusive(serve);
+		self.mode = ServeMode::Select;
+		if let Sub::Active(active) = &self.sub {
+			active.settle(&self.serving, cap);
+			// The datagrams received with the end still route.
+			let _ = serve.subscriber.finish_subscribe(active.id);
+		}
+		self.ended = true;
+		serve.begin_subscription(
+			&mut self.serving,
+			&mut self.sub,
+			None,
+			&mut self.range_fills,
+			self.supports_update,
+		)?;
+		// Demand may have widened while the tail settled, or crossed the publisher's FIN.
+		let pref = self.serving.subscription();
+		self.serving.seen_subscription(pref.clone());
+		self.begin(serve, pref)
+	}
+
+	/// A lite-05 end may be inclusive, so it is declared only once the tail drained. A copy that
+	/// reached the group below it (or an end of 0) reads it as exclusive, so a complete feed
+	/// forwards the end it was given; otherwise it ends just past the group named, which stays
+	/// fetchable upstream (one past an exclusive end answers as missing). A higher group received
+	/// ends the track at the highest instead.
+	fn declare_inclusive(&mut self, serve: &TrackServe) {
+		if serve.subscriber.version == Version::Lite05
+			&& let Sub::Active(active) = &self.sub
+			&& let Some(end) = &active.end
+		{
+			let reached = (self.serving.largest()).is_some_and(|largest| largest.group.saturating_add(1) >= end.group);
+			let at = match end.group == 0 || reached {
+				true => Some(end.group),
+				false => end.group.checked_add(1),
+			};
+			if let Some(at) = at {
+				let _ = self.serving.finish_at(Position::group(at));
+			}
+		}
 	}
 
 	/// Lite-07: record where one range starts, from a SUBSCRIBE_START, without yet publishing
@@ -1607,6 +1649,7 @@ impl ServeLoop {
 					));
 				}
 				active.end = Some(end.clone());
+				self.ended |= active.settle_unserved(&mut self.serving);
 				// Lite-07 keeps the stream open past it, so its tail starts now rather
 				// than at a FIN, while demand and responses keep flowing.
 				if serve.subscriber.version.keeps_subscribe_open() {
@@ -1676,6 +1719,7 @@ impl ServeLoop {
 						_ => self.serving.start_at(served),
 					};
 				}
+				self.ended |= active.settle_unserved(&mut self.serving);
 				// The groups the SUBSCRIBE asked for below it are not
 				// waited for, whatever the demand asks later. One that
 				// still arrives is delivered, so they are not dropped.
@@ -2002,10 +2046,20 @@ impl ServeLoop {
 						})
 						.is_ready()
 					{
-						return Poll::Ready(match lost {
-							true => ServeEnd::GiveBack(lost_proof(serve)),
-							false => ServeEnd::Finished,
-						});
+						if lost {
+							return Poll::Ready(ServeEnd::GiveBack(lost_proof(serve)));
+						}
+						let short = match &self.sub {
+							Sub::Active(active) => active.short(),
+							Sub::None => None,
+						};
+						let Some(cap) = short else {
+							return Poll::Ready(ServeEnd::Finished);
+						};
+						if let Err(err) = self.outlive(serve, cap) {
+							return Poll::Ready(ServeEnd::GiveBack(err));
+						}
+						continue;
 					}
 
 					if self.fetches.is_empty()

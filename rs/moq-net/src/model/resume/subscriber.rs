@@ -1102,6 +1102,17 @@ impl Subscriber {
 		self.reader().poll_answered(waiter)
 	}
 
+	/// [`track::Subscriber::source_ended`], of the serving copy.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn source_ended(&self) -> bool {
+		let reader = self.reader();
+		let serving = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation);
+		serving.is_some_and(|copy| matches!(&copy.sub, Sub::Ready(sub) if sub.source_ended()))
+	}
+
 	/// The first group the logical track's declared end excludes whole, reached or not.
 	pub(in super::super) fn final_key(&self) -> Option<u64> {
 		let mut reader = self.reader();

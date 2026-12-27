@@ -6862,6 +6862,88 @@ async fn an_update_reopens_no_drop() {
 	}
 }
 
+/// None of what a range asks for exists on a finished track that holds others: a start past the
+/// range says so without a FIN, so an update raising its end still delivers them. An empty track
+/// holds nothing to widen to, so its end FINs.
+#[kio::test]
+async fn an_empty_range_stays_open_to_a_widening() {
+	for version in [Version::Lite05, Version::Lite06] {
+		let mut track = track_producer("test");
+		write_group(&mut track, 5, 5000);
+		track.finish_at(track::Position::group(6)).unwrap();
+		let bounded = track::Subscription::default().with_range(1..3);
+		let ranges = |end| vec![lite::Range::span(Some(1), 0, end, None)];
+		let run_on = |track: &track::Producer| {
+			let subscriber = track.subscribe(bounded.clone());
+			let (run, writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
+			let bounds = Bounds::new(&ranges(Some(2)), None);
+			let run = TrackRun::new(run.ctx, run.track, bounds, 1, (run.steer_tx, run.steerings));
+			(run, writer, log)
+		};
+
+		let (mut run, mut writer, _log) = run_on(&track);
+		parks(&mut run, &mut writer);
+		assert_eq!(run.answer.resolved(), Some(3), "{version}: past the range");
+		assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 0, "{version}");
+
+		run.replace(lite::SubscribeUpdate {
+			wanted_group: None,
+			priority: 0,
+			max_delay: None,
+			ranges: ranges(None),
+			order: Order::Descending,
+		});
+		while let Poll::Ready(step) = run.poll_step(&mut writer, &kio::Waiter::noop()) {
+			if step.unwrap().is_break() {
+				break;
+			}
+		}
+		assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 1, "{version}: widened");
+
+		let mut empty = track_producer("empty");
+		empty.finish_at(track::Position::group(0)).unwrap();
+		let (mut run, mut writer, _) = run_on(&empty);
+		let ended = loop {
+			match run.poll_step(&mut writer, &kio::Waiter::noop()) {
+				Poll::Ready(Ok(ControlFlow::Continue(()))) => {}
+				step => break matches!(step, Poll::Ready(Ok(ControlFlow::Break(())))),
+			}
+		};
+		assert!(ended, "{version}: an empty track FINs");
+	}
+}
+
+/// A relay's copy settling the range it serves without learning the track's end parks the
+/// subscription, once the drops that settled it are on the wire: nothing wakes it to send them later.
+#[kio::test]
+async fn a_settled_range_sends_its_drops_before_parking() {
+	for version in [Version::Lite05, Version::Lite06] {
+		let mut track = track_producer("test");
+		track.received();
+		track.start_resolved(1).unwrap();
+		let subscriber = track.subscribe(track::Subscription::default().with_range(1..10));
+		let (run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
+		let bounds = Bounds::new(&[lite::Range::span(Some(1), 0, Some(9), None)], None);
+		let mut run = TrackRun::new(run.ctx, run.track, bounds, 1, (run.steer_tx, run.steerings));
+		write_group(&mut track, 1, 1000);
+		parks(&mut run, &mut writer);
+		assert_eq!(run.answer.resolved(), Some(1), "{version}");
+
+		let asked = track::Settled {
+			start: Some(1),
+			end: 10,
+			budget: Duration::MAX,
+			ended: true,
+		};
+		track.settle_range(asked, None);
+		parks(&mut run, &mut writer);
+		let sent = log.writes.lock().unwrap().len();
+		kio::wait(|waiter| writer.poll_flush(waiter)).await.unwrap();
+		assert_eq!(log.writes.lock().unwrap().len(), sent, "{version}: left unsent");
+		assert!(run.track.record_mut().told(9), "{version}: the drops went out");
+	}
+}
+
 /// A group whose stream wrote its FIN, and on lite-07 its GROUP_END, but goes stale before
 /// its last byte is acknowledged resets with OLD, so its bytes stop holding the send window. Before
 /// lite-07 a stale drop names it; lite-07's reset delivers the header instead, so a

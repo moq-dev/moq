@@ -1094,6 +1094,10 @@ pub(super) struct Established {
 	pub(in crate::ietf::subscriber) unanswered: u64,
 	/// Whether the last REQUEST_UPDATE sent changed the range.
 	pub(in crate::ietf::subscriber) updated_range: bool,
+	/// The bounds asked before the last REQUEST_UPDATE that changed them.
+	pub(in crate::ietf::subscriber) prior_bounds: WireBounds,
+	/// The publisher ended the track once the feed ran to its end.
+	pub(in crate::ietf::subscriber) finished: bool,
 	/// The revision of the session credential it last carried, if it carried one.
 	pub(in crate::ietf::subscriber) credential: Option<u64>,
 	pub(in crate::ietf::subscriber) demand: track::Demand,
@@ -1237,7 +1241,7 @@ impl SubscribeOnce {
 				OnceStep::Cancel { mut cancelling, live } => {
 					let _ = group_fetches.poll(waiter);
 					match cancelling.poll(waiter) {
-						Poll::Ready(_) => Flow::Ready(live.map(|live| live.idle(false))),
+						Poll::Ready(_) => Flow::Ready(live.map(Established::idle)),
 						Poll::Pending => Flow::Wait(OnceStep::Cancel { cancelling, live }),
 					}
 				}
@@ -1928,6 +1932,8 @@ impl SubscribeOnce {
 			joined,
 			unanswered: 0,
 			updated_range: false,
+			prior_bounds: sent_bounds,
+			finished: false,
 			credential: sent.credential,
 			demand: track.demand(),
 			subscribed: track
@@ -2205,7 +2211,7 @@ impl SubscribeOnce {
 					return Served::Ended(Ending::Closed(Err(err)));
 				}
 				if changed_range {
-					live.sent_bounds = bounds;
+					live.prior_bounds = std::mem::replace(&mut live.sent_bounds, bounds);
 					let _ = live.track.start_at(live.sent_bounds.0);
 				}
 				if let Some(asked) = asked {
@@ -2361,7 +2367,7 @@ impl SubscribeOnce {
 						copy: Some(live.track.clone()),
 					};
 					this.pause(self.key.clone(), upstream);
-					return Flow::Ready(Some(live.idle(false)));
+					return Flow::Ready(Some(live.idle()));
 				}
 			}
 			Ending::Cancelled { err, .. } => this.entry_ended(&self.key, request_id, Err(err.clone())),
@@ -2384,7 +2390,7 @@ impl SubscribeOnce {
 				}
 				// A reader may still miss history the publisher holds, such as a group whose
 				// fetch was in flight as the track ended, so a finished copy keeps serving fills.
-				return Flow::Ready((end.is_ok() && !aborted).then(|| live.idle(true)));
+				return Flow::Ready((end.is_ok() && !aborted).then(|| live.idle()));
 			}
 			// A session abort took the copy too, and a revoked grant ended it.
 			Ending::Idle => !aborted,
@@ -2444,7 +2450,24 @@ impl Established {
 			// every data stream is accounted for, so with sparse starts they
 			// never existed.
 			Ok(()) => {
-				let _ = self.track.finish_shared();
+				match self.short() {
+					// What it delivered says nothing of the groups outside the range, not even
+					// that none exist.
+					Some((start, end)) => {
+						let asked = track::Settled {
+							start: Some(start),
+							end,
+							budget: Duration::MAX,
+							ended: true,
+						};
+						self.track.settle_range(asked, None);
+						self.track.set_idle();
+					}
+					None => {
+						self.finished = true;
+						let _ = self.track.finish_shared();
+					}
+				}
 			}
 			Err(err) => {
 				let _ = self.track.clone().abort(err.clone());
@@ -2452,21 +2475,35 @@ impl Established {
 		}
 	}
 
-	/// The copy, to linger: `finished` once the publisher ended the track.
-	pub(in crate::ietf::subscriber) fn idle(self, finished: bool) -> Idle {
+	/// The range the subscription asked, when that is all it accounts for of the ended track: it
+	/// stops short of the end, or the end is nowhere said.
+	fn short(&self) -> Option<(u64, u64)> {
+		// An update the publisher never answered may not have reached it.
+		let bounds = match self.updated_range && self.unanswered > 0 {
+			true => self.prior_bounds,
+			false => self.sent_bounds,
+		};
+		let (start, end) = (bounds.0?, bounds.1?);
+		let short = (self.track.consume().final_key()).is_none_or(|fin| end < fin);
+		short.then_some((start, end))
+	}
+
+	/// The copy, to linger.
+	pub(in crate::ietf::subscriber) fn idle(self) -> Idle {
 		Idle {
 			demand: self.track.demand(),
 			track: self.track,
 			dynamic: self.dynamic,
 			properties: self.properties,
-			finished,
+			finished: self.finished,
 		}
 	}
 }
 
 /// Keeps a copy nobody subscribes to, cache and all, for fetches and a subscriber
 /// returning soon: `Some` once one does, to subscribe again, `None` once nobody held
-/// it through the linger, or the session ended. A finished copy never subscribes again.
+/// it through the linger, or the session ended. A copy whose feed ran to the track's end never
+/// subscribes again, nor for a reader within the one range its feed settled.
 ///
 /// The session holds no upstream subscription for the copy meanwhile, so it marks the
 /// copy unfed: a bounded read's holes in the history it reached are misses at once, which the
@@ -2508,7 +2545,7 @@ impl Linger {
 		let subscribed = idle
 			.track
 			.subscription()
-			.is_some_and(|subscription| wants_feed(&subscription, idle.track.reported_group()));
+			.is_some_and(|subscription| idle.wants_feed(&subscription));
 		Self {
 			idle: Some(idle),
 			id,
@@ -2551,9 +2588,9 @@ impl Linger {
 				while let Poll::Ready(Ok(subscription)) = idle.track.poll_subscription_changed(waiter) {
 					self.subscribed = subscription
 						.as_ref()
-						.is_some_and(|subscription| wants_feed(subscription, idle.track.reported_group()));
+						.is_some_and(|subscription| idle.wants_feed(subscription));
 				}
-				if self.subscribed && !idle.finished {
+				if self.subscribed {
 					LingerStep::Subscribe
 				} else if crate::util::poll_unwanted(&mut idle.demand, waiter).is_ready() {
 					// Nobody holds it: let it go after the linger. A reader waiting on a fetch

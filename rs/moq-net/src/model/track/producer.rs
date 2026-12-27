@@ -1341,6 +1341,34 @@ impl Producer {
 		}
 	}
 
+	/// The feed accounted for all it `asked`. Each group of it that never came is given up, as a
+	/// miss judged by at most `cap`, so a reader within the range ends. That says nothing of the
+	/// groups outside it: a reader of one asks upstream again.
+	#[cfg(feature = "async")]
+	pub(crate) fn settle_range(&self, asked: Settled, cap: Option<u64>) {
+		let Ok(mut state) = self.modify() else { return };
+		let Settled { start, end, budget, .. } = asked;
+		state.data.upstream.settled = Some(asked);
+		let hole = Hole::missed(max_of(budget)).capped(cap);
+		let mut from = start.unwrap_or(end);
+		let accounted: Vec<_> = state.data.production.arrivals.accounted(from..end).collect();
+		for run in accounted {
+			Writer::give_up_held(&mut state, from..run.start, &hole, false);
+			from = run.end;
+		}
+		Writer::give_up_held(&mut state, from..end, &hole, false);
+	}
+
+	/// Whether an earlier feed already accounted for all that one asking these would bring; see
+	/// [`Self::settle_range`].
+	#[cfg(feature = "async")]
+	pub(crate) fn settled(&self, start: Option<u64>, end: Option<u64>, budget: Duration) -> bool {
+		let settled = self.state.read().data.upstream.settled;
+		settled
+			.zip(end)
+			.is_some_and(|(settled, end)| settled.covers(start, end, budget))
+	}
+
 	/// Whether `subscription` reads only history this copy already reached, which its fills
 	/// answer without a subscription upstream.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]

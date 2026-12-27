@@ -1141,7 +1141,7 @@ use production::Production;
 use proven::Basis;
 use proven::Proven;
 use upstream::Upstream;
-pub(crate) use upstream::{Latest, Oldest};
+pub(crate) use upstream::{Latest, Oldest, Settled};
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
