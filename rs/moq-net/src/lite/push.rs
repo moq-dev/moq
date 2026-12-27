@@ -1,5 +1,6 @@
-//! The messages of a link's push service: PUBLISH, its answers, and the header of the Group
-//! Streams it carries, whose frames are a Kixel link's own.
+//! The messages of a link's push service: PUBLISH, its answers, what its publisher says of the
+//! groups it sent, and the header of the Group Streams it carries, whose frames are a Kixel link's
+//! own.
 
 use std::time::Duration;
 
@@ -172,6 +173,56 @@ impl<'a> Decode<'a, Version> for Answer {
 			1 => Refuse::decode(r, version).map(|refuse| Self::Refuse(refuse.0)),
 			typ => Err(DecodeError::InvalidMessage(typ)),
 		}
+	}
+}
+
+/// The one number PUBLISH_END and PUBLISH_DROP each carry.
+#[derive(Clone, Copy, Debug)]
+struct Number(u64);
+
+impl<'a> Message<'a> for Number {
+	fn encode_msg(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
+		w.varint(self.0)
+	}
+
+	fn decode_msg(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
+		r.varint().map(Self)
+	}
+}
+
+/// What a publisher says of the groups it sent, after its PUBLISH was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+	/// PUBLISH_END: it is done, and opened so many Publish Group Streams. Only the FIN follows.
+	End(u64),
+	/// PUBLISH_DROP: the stream of the group that starts here ended, perhaps before the peer could
+	/// read which group it carried.
+	Drop(u64),
+}
+
+impl Encode<Version> for Report {
+	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		let (typ, number) = match *self {
+			Self::End(count) => (0, count),
+			Self::Drop(start) => (1, start),
+		};
+		w.varint(typ)?;
+		Number(number).encode(w, version)
+	}
+}
+
+impl<'a> Decode<'a, Version> for Report {
+	fn decode(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
+		let end = match r.varint()? {
+			0 => true,
+			1 => false,
+			typ => return Err(DecodeError::InvalidMessage(typ)),
+		};
+		let Number(number) = Number::decode(r, version)?;
+		Ok(match end {
+			true => Self::End(number),
+			false => Self::Drop(number),
+		})
 	}
 }
 

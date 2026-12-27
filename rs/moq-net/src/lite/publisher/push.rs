@@ -14,6 +14,8 @@ pub(crate) struct GroupWriter {
 	batch_pos: usize,
 	budget: kio::coop::Budget,
 	step: Step,
+	/// Whether a reset still delivers the header once it is written.
+	reliable: bool,
 }
 
 enum Step {
@@ -27,12 +29,14 @@ enum Step {
 impl GroupWriter {
 	/// Write `group` on `stream` as the publish `id` names on this hop.
 	///
-	/// The type goes first, as a link's transport expects of whoever opens a stream.
+	/// The type goes first, as a link's transport expects of whoever opens a stream. `reliable` is
+	/// the session's [`reliable_reset`](crate::transport::poll::Session::reliable_reset).
 	pub fn new(
 		stream: crate::transport::boxed::SendStream,
 		id: u64,
 		group: group::Consumer,
 		timescale: Option<crate::Timescale>,
+		reliable: bool,
 	) -> Result<Self, Error> {
 		let version = Version::Kixel;
 		let frame_start = group.index();
@@ -60,11 +64,23 @@ impl GroupWriter {
 			batch_pos: 0,
 			budget: kio::coop::Budget::new(64),
 			step: Step::Frames,
+			reliable,
 		})
 	}
 
 	pub fn set_priority(&mut self, priority: i64) {
 		self.writer.set_priority(priority);
+	}
+
+	/// Whether the peer reads which group a stream that failed carries, though nothing more is sent:
+	/// a reset here still delivers a [held](Writer::hold) header, but a peer that stopped the stream
+	/// may have read none it did not acknowledge.
+	pub fn accounts(&mut self) -> bool {
+		let stopped = matches!(self.writer.poll_closed(&kio::Waiter::noop()), Poll::Ready(Err(_)));
+		match stopped && !self.writer.preempted() {
+			true => self.writer.held_acked(),
+			false => self.writer.held(),
+		}
 	}
 
 	/// Reset the stream, saying why.
@@ -113,6 +129,10 @@ impl GroupWriter {
 				return poll_given_up(&mut self.group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
 			};
 			flushed?;
+			// The first flush is the header alone: nothing is buffered behind it before.
+			if self.reliable && !self.writer.held() {
+				self.writer.hold();
+			}
 			if let Some(pending) = &mut self.chunk {
 				let Poll::Ready(written) = self.writer.poll_write(waiter, pending) else {
 					return poll_given_up(&mut self.group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));

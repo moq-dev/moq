@@ -6,7 +6,10 @@ use kixel_net::{
 	auth::Grant,
 	link::{self, Accept, Attach, Link, Service},
 	stream::{Metadata, Role},
-	transport::memory::{self, Session},
+	transport::{
+		memory::{self, Session},
+		poll::Boxable,
+	},
 };
 use moq_net::{
 	Identity, NodeId, Path, Timestamp, broadcast,
@@ -125,7 +128,7 @@ impl Side {
 		self
 	}
 
-	fn config(&self) -> link::Config {
+	pub fn config(&self) -> link::Config {
 		let config = link::Config::new()
 			.with_grant(self.grant.clone())
 			.with_cost(self.cost)
@@ -136,7 +139,7 @@ impl Side {
 		}
 	}
 
-	fn run(self, link: Link<Session>, driver: link::Driver<Session>) -> End {
+	pub fn run<S: Boxable>(self, link: Link<S>, driver: link::Driver<S>) -> End<S> {
 		sim::spawn(async move { drop(driver.run().await) });
 		let (port, driver) = (self.switch).attach(&link, self.role, self.limits, now()).unwrap();
 		sim::spawn(driver.run());
@@ -145,8 +148,8 @@ impl Side {
 }
 
 /// One end of a running link.
-pub struct End {
-	pub link: Link<Session>,
+pub struct End<S: Boxable = Session> {
+	pub link: Link<S>,
 	pub port: Port,
 }
 
@@ -162,7 +165,10 @@ pub fn transport() -> memory::Config {
 }
 
 pub async fn connect_over(transport: memory::Config, dialer: Side, listener: Side) -> (End, End) {
-	let (near, far) = memory::pair(transport);
+	connect_pair(memory::pair(transport), dialer, listener).await
+}
+
+pub async fn connect_pair<S: Boxable>((near, far): (S, S), dialer: Side, listener: Side) -> (End<S>, End<S>) {
 	let (link, driver) = link::connect(near, dialer.config(), now()).unwrap();
 	let dialed = dialer.run(link, driver);
 	let request = Accept::new(far).request().await.unwrap();

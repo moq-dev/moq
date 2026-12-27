@@ -550,3 +550,47 @@ fn a_full_link_carries_what_the_listener_ranks_first() {
 		}
 	});
 }
+
+/// Groups cut short hold up neither the end of their track nor the whole groups beside them, and
+/// the end takes no longer than word of it does.
+#[test]
+fn a_track_with_cut_groups_ends_at_once() {
+	run(|| async {
+		let mut net = Net::new();
+		let [a, b, _] = triangle(&mut net).await;
+		a.authority.grant("agent", pushes(&["logs"], &[]));
+		b.authority.grant("collector", pushes(&[], &["logs"]));
+		let collector = net.pusher(&b, "collector").await;
+		let listener = collector.listen("logs");
+		let agent = net.pusher(&a, "agent").await;
+		settle().await;
+
+		let track = source("t", 0);
+		let push = agent.push("logs/x", &track);
+		let mut taken = listener.accept().await.accept(all());
+		settle().await;
+		// Half are read before the reset, and the rest are reset as they go out.
+		for ms in 0..20 {
+			let at = Timestamp::from_millis(ms * 10).unwrap();
+			let cut = track.append_group(frame::Frame::new(at, vec![0; 100])).unwrap();
+			if ms % 2 == 0 {
+				settle().await;
+			}
+			drop(cut);
+			append(&track, ms * 10 + 5, 100);
+		}
+		settle().await;
+		let from = kio::clock::now();
+		let _done = track.finish().unwrap();
+		let mut starts = Vec::new();
+		while let Some(mut group) = taken.recv_group().await.unwrap() {
+			if whole(&mut group).await.is_ok() {
+				starts.push(group.start);
+			}
+		}
+		push.closed().await.unwrap();
+		let took = kio::clock::now().duration_since(from);
+		assert_eq!(starts, (0..20).map(|ms| ms * 10 + 5).collect::<Vec<_>>());
+		assert!(took < std::time::Duration::from_millis(250), "{took:?}");
+	});
+}

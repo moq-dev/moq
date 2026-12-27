@@ -56,6 +56,8 @@ fn messages_are_laid_out_as_the_draft_says() {
 	assert_eq!(encode(&tune), [3, 0x81, encode(&tune)[2], 6]);
 	assert_eq!(encode(&Answer::Ok(tune)), [&[0][..], &encode(&tune)].concat());
 	assert_eq!(encode(&Answer::Refuse(RefuseCode::UNINTERESTED)), [1, 1, 5]);
+	assert_eq!(encode(&Report::End(7)), [0, 1, 7]);
+	assert_eq!(encode(&Report::Drop(9)), [1, 1, 9]);
 }
 
 /// Entries that break a rule spoil what is said of the publisher, and nothing else of the message.
@@ -87,13 +89,18 @@ fn bad_metadata_spoils_one_publish() {
 }
 
 #[test]
-fn an_unknown_answer_is_malformed() {
+fn an_unknown_answer_or_report_is_malformed() {
 	assert!(decode::<Answer>(&[2, 1, 0]).is_err());
 	// A code past 32 bits.
 	let mut wide = Vec::new();
 	Encoder::new(&mut wide, Form::Quic).varint(1 << 32).unwrap();
 	let refuse = [&[1, wide.len() as u8][..], &wide].concat();
 	assert!(decode::<Answer>(&refuse).is_err());
+	assert!(decode::<Report>(&[2, 1, 0]).is_err());
+	assert!(
+		decode::<Report>(&[0, 2, 1, 0]).is_err(),
+		"a message longer than its number"
+	);
 }
 
 fn millis() -> impl Strategy<Value = Option<Duration>> {
@@ -136,11 +143,19 @@ proptest! {
 		}
 	}
 
+	#[test]
+	fn a_report_survives_the_wire(number in 0..1u64 << 62) {
+		for sent in [Report::End(number), Report::Drop(number)] {
+			prop_assert_eq!(decode::<Report>(&encode(&sent)).unwrap(), sent);
+		}
+	}
+
 	/// No bytes at all make it panic.
 	#[test]
 	fn garbage_is_refused_politely(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
 		let _ = Publish::decode(&mut Decoder::new(&bytes, Form::Quic), Version::Kixel);
 		let _ = Answer::decode(&mut Decoder::new(&bytes, Form::Quic), Version::Kixel);
+		let _ = Report::decode(&mut Decoder::new(&bytes, Form::Quic), Version::Kixel);
 		let _ = Tune::decode(&mut Decoder::new(&bytes, Form::Quic), Version::Kixel);
 	}
 }

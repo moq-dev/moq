@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
 	Identity, NodeId, Path, SessionError, cache,
-	clock::{Deadline, Deadlines, Instant},
+	clock::{Deadlines, Instant},
 	route::NodeName,
 	track, transport,
 };
@@ -152,8 +152,6 @@ pub struct Switch {
 	node: Node,
 	/// Whether it passes tracks on from one link to another.
 	forwards: bool,
-	/// Moved on by its [`Timers`].
-	clock: Deadlines,
 	/// What every track passing through is held in, until it is sent or stale.
 	pool: cache::Pool,
 	table: Arc<Mutex<Table>>,
@@ -187,14 +185,13 @@ impl Switch {
 		let node = Node::new(name, forwards, clock.clone());
 		let timers = Timers {
 			node: node.clone(),
-			clock: clock.clone(),
+			clock,
 			pool: pool.clone(),
 			armed: None,
 		};
 		let switch = Self {
 			node,
 			forwards,
-			clock,
 			pool,
 			table: Arc::default(),
 		};
@@ -223,13 +220,13 @@ impl Switch {
 	/// only what this end publishes or listens for itself.
 	///
 	/// Neither half keeps the link open. The [`Port`] publishes through it, and the [`Driver`] has
-	/// to be polled beside the link's own.
+	/// to be polled beside the link's own. `_now` is unused: the driver keeps no deadline.
 	pub fn attach<S: transport::poll::Boxable>(
 		&self,
 		link: &link::Link<S>,
 		role: Role,
 		limits: Limits,
-		now: Instant,
+		_now: Instant,
 	) -> Result<(Port, Driver), Error> {
 		let link = link.downgrade();
 		let service = link.service(Service::MoqPush).ok_or(link::Error::NotSupported)?;
@@ -253,14 +250,7 @@ impl Switch {
 			exit: exit.clone(),
 			edge: edge.clone(),
 		};
-		Ok((port, driver::start(self.clone(), edge, transport, exit, limits, now)))
-	}
-
-	/// Fires at `at`, by the switch's [`Timers`], which move its clock only as they are polled.
-	pub(super) fn deadline(&self, at: Option<Instant>) -> Deadline {
-		let mut deadline = Deadline::new(&self.clock);
-		deadline.set(at);
-		deadline
+		Ok((port, driver::start(self.clone(), edge, transport, exit, limits)))
 	}
 
 	/// The link is over.

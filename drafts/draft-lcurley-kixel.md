@@ -395,7 +395,7 @@ The publisher claims nothing and is never announced, so any number of short-live
 A listener claims a prefix for this service.
 The publisher opens a Publish Stream toward it and sends one `PUBLISH` ({{push-messages}}), whether or not it knows of a claim.
 The other endpoint answers with one `PUBLISH_OK` or `PUBLISH_REFUSE`.
-After `PUBLISH_OK` it MAY send any number of `PUBLISH_UPDATE`s, each replacing how it wants the Track.
+After `PUBLISH_OK` it MAY send any number of `PUBLISH_UPDATE`s, each replacing how it wants the Track, and the publisher sends its `PUBLISH_DROP`s and then one `PUBLISH_END` ({{push-end}}).
 Anything else on the stream but its end is a `PROTOCOL_VIOLATION`.
 
 ## Routing a Push {#push-routing}
@@ -423,7 +423,20 @@ A receiver stops one whose `Publish ID` names no push it accepted with `CANCELLE
 - **Limits**: an endpoint bounds the pushes on a link and the Groups on their way, each way. It refuses a push past the first with `NO_CAPACITY`, and past the second resets or stops the Group ranked last with `TOO_FAR_BEHIND`.
 
 ## Ending a Push {#push-end}
-A publisher that finished its Track sends a FIN on the Publish Stream once each of its Groups is acknowledged or reset.
+A publisher that finished its Track sends `PUBLISH_END` on the Publish Stream, with the number of Publish Group Streams it opened for the push, and a FIN right after it, once each of its Groups is acknowledged or reset.
+The Track ends for the receiver as soon as it has counted that many Groups.
+
+The receiver counts each `Group Start` once, whether a Publish Group Stream carried it, a `PUBLISH_DROP` named it, or both did in either order.
+A publisher that resets a Publish Group Stream SHOULD use `RESET_STREAM_AT` {{reliable-reset}} with a `Reliable Size` that covers its type and `GROUP` whenever the peer negotiated it over QUIC or QMux.
+It MUST name the Group in a `PUBLISH_DROP` before `PUBLISH_END`, once, when the receiver may never read that `GROUP`:
+
+- after any other reset, which includes one before the header was sent and every one over WebTransport; and
+- after a `STOP_SENDING` that arrives before the header is acknowledged.
+
+A publisher does not open a stream only to report it: a Group that never had one is neither counted nor named.
+A receiver remembers which Groups it counted while their streams are open, and SHOULD remember at least the last 1024 others.
+A publisher whose count is wrong harms only its own push.
+
 The listener answers with a FIN once it has the whole Track, and each node passes that back only when it receives it, so the publisher's `PUBLISH` ends cleanly only if the listener did.
 
 A reset or `STOP_SENDING` from either end, or a link that closes, ends the push at once in both directions and resets its Groups.
@@ -767,6 +780,18 @@ PUBLISH_UPDATE Message {
   Group Order (8),
   Max Delay (i),          ; 0 = none, else ms + 1
 }
+
+PUBLISH_END Message {
+  Type (i) = 0x0,
+  Message Length (i),
+  Group Stream Count (i),
+}
+
+PUBLISH_DROP Message {
+  Type (i) = 0x1,
+  Message Length (i),
+  Group Start (i),
+}
 ~~~
 The priorities, `Group Order`, and `Timescale` are those of {{moql}}.
 The publisher's side of each link chooses `Publish ID`, and MUST NOT reuse one while its Publish Stream is open; that is a `PROTOCOL_VIOLATION`.
@@ -859,6 +884,7 @@ This document has no IANA actions.
 - Let a node spread tunnels over claims that tie, and try another when one has `NO_CAPACITY`.
 - Added MoQ Push: `PUBLISH`, `PUBLISH_OK`, `PUBLISH_REFUSE`, `PUBLISH_UPDATE`, and Publish Group Streams from stream type `0x30` up, and the `Push` and `Listen` grants of `AUTH_OK`.
 - Added `Metadata` to `PUBLISH`, and the `INVALID_METADATA` code to `PUBLISH_REFUSE`.
+- Added `PUBLISH_END` and `PUBLISH_DROP`, so a push ends once each of its Groups is accounted for.
 
 
 # Acknowledgments

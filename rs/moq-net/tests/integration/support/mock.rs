@@ -338,6 +338,8 @@ pub struct MockSendStream {
 	side_losses: Arc<AtomicUsize>,
 	/// What to say ahead of the session's next write (see [`MockSession::interject`]).
 	interjected: Interjected,
+	/// See [`MockSession::plain_resets`].
+	plain_resets: Arc<AtomicBool>,
 	/// Finished or reset.
 	done: bool,
 	/// Finished, so the FIN is acknowledged when [`Self::ack`] says so.
@@ -542,6 +544,9 @@ impl poll::SendStream for MockSendStream {
 	}
 
 	fn reset_at(&mut self, offset: &u64, code: u32) {
+		if self.plain_resets.load(Ordering::Relaxed) {
+			return poll::SendStream::reset(self, code);
+		}
 		if !self.done {
 			self.done = true;
 			self.record_reset(code);
@@ -824,6 +829,8 @@ struct Side {
 	closed_here: AtomicBool,
 	/// See [`MockSession::interject`].
 	interjected: Interjected,
+	/// See [`MockSession::plain_resets`].
+	plain_resets: Arc<AtomicBool>,
 }
 
 /// The connection statistics a [`MockSession`] reports. Unavailable by default.
@@ -875,6 +882,7 @@ impl MockSession {
 			losses: None,
 			side_losses: self.side.losses.clone(),
 			interjected: self.side.interjected.clone(),
+			plain_resets: self.side.plain_resets.clone(),
 			done: false,
 			finished: false,
 			ack: false,
@@ -1061,7 +1069,7 @@ impl poll::Session for MockSession {
 	}
 
 	fn reliable_reset(&self) -> bool {
-		self.inner.reliable_reset()
+		self.inner.reliable_reset() && !self.side.plain_resets.load(Ordering::Relaxed)
 	}
 }
 
@@ -1339,6 +1347,11 @@ impl MockSession {
 		self.side.losses.fetch_add(1, Ordering::Relaxed);
 	}
 
+	/// Have this side's resets lose what the peer has not read, as over WebTransport.
+	pub fn plain_resets(&self) {
+		self.side.plain_resets.store(true, Ordering::Relaxed);
+	}
+
 	/// How many more streams of the group starting at `start` will be cut.
 	pub fn cuts_left(&self, start: u64) -> usize {
 		self.side.cuts.lock().unwrap().get(&start).copied().unwrap_or(0)
@@ -1537,6 +1550,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			withhold_close: Default::default(),
 			closed_here: Default::default(),
 			interjected: Default::default(),
+			plain_resets: Default::default(),
 		}),
 	};
 

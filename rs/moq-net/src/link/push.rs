@@ -42,6 +42,7 @@ use kixel_net::stream::Role;
 
 use crate::{Identity, Path, StreamError, route::NodeName, track};
 
+mod account;
 mod driver;
 mod egress;
 mod handoff;

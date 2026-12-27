@@ -3,18 +3,17 @@
 use std::{
 	sync::Arc,
 	task::{Poll, ready},
-	time::Duration,
 };
 
 use super::{
 	Offer, RefuseCode, Tune,
+	account::{Arrival, Counted},
 	driver::{Right, Shared},
 	handoff::{End, Handoff, Side},
 	streams::{Rank, Ranked},
 };
 use crate::{
 	Error, Path, StreamError,
-	clock::Deadline,
 	coding::{Reader, Recv, Writer},
 	group,
 	lite::{self, FrameIngest, Version, push},
@@ -22,15 +21,13 @@ use crate::{
 	transport::boxed::{RecvStream, SendStream},
 };
 
-/// How long a track whose publisher finished waits for the groups that crossed the FIN. All of
-/// them arrived before it, so this is only for their streams to be read.
-const LINGER: Duration = Duration::from_millis(250);
-
 /// A track the peer pushes, once it is taken.
 #[derive(Clone)]
 pub(super) struct Inflow {
 	pub track: track::Producer,
 	pub handoff: Handoff,
+	/// The groups the peer's streams and its reports account for.
+	counted: kio::Shared<Counted>,
 }
 
 /// The peer's PUBLISH.
@@ -68,13 +65,16 @@ struct Placed {
 	/// What the peer was last told.
 	told: Option<Tune>,
 	publisher: Publisher,
+	counted: kio::Shared<Counted>,
 }
 
 /// Whether more groups may come.
 enum Publisher {
 	Sending,
+	/// It opened so many streams, and its FIN follows.
+	Ending(u64),
 	/// It finished, and its last groups may not be read yet.
-	Lingering(Deadline),
+	Finishing(u64),
 	Finished,
 }
 
@@ -211,22 +211,19 @@ impl Ingress {
 								track,
 								told: None,
 								publisher: Publisher::Sending,
+								counted: kio::Shared::new(Counted::new(self.shared.groups)),
 							}));
 						}
 					}
 				}
 				Stage::Placed(placed) => {
-					match placed.publisher.poll(&mut self.reader, &self.shared, waiter) {
-						Poll::Pending => {}
-						Poll::Ready(Ok(true)) => return Poll::Ready(Err("bytes after a PUBLISH".to_owned())),
-						Poll::Ready(Ok(false)) => {
-							// Moot on a track that was aborted.
-							let _ = placed.track.finish_shared();
-						}
-						Poll::Ready(Err(err)) => {
+					if let Poll::Ready(over) = placed.publisher.poll(&mut self.reader, &placed.counted, waiter) {
+						if let Err(err) = over? {
 							self.stop(&(&err).into());
 							continue;
 						}
+						// Moot on a track that was aborted.
+						let _ = placed.track.finish_shared();
 					}
 					if ready!(self.writer.poll_flush(waiter)).is_err() {
 						self.stop(&StreamError::Cancel);
@@ -245,6 +242,7 @@ impl Ingress {
 										let inflow = Inflow {
 											track: placed.track.clone(),
 											handoff: placed.side.handoff.clone(),
+											counted: placed.counted.clone(),
 										};
 										self.shared.inflows().insert(id, Some(inflow));
 									}
@@ -290,26 +288,37 @@ impl Drop for Ingress {
 }
 
 impl Publisher {
-	/// Ready with `false` once no more groups come, with `true` for bytes the peer may not send,
-	/// or with why it cut the track.
+	/// Ready once no more groups come, or with why the peer cut the track, failing when it broke the
+	/// protocol.
 	fn poll(
 		&mut self,
 		reader: &mut Reader<RecvStream, Version>,
-		shared: &Shared,
+		counted: &kio::Shared<Counted>,
 		waiter: &kio::Waiter,
-	) -> Poll<Result<bool, Error>> {
+	) -> Poll<Result<Result<(), Error>, String>> {
 		loop {
 			match self {
-				Self::Sending => {
-					if ready!(reader.poll_has_more(waiter))? {
-						return Poll::Ready(Ok(true));
-					}
-					*self = Self::Lingering(shared.switch.deadline(shared.clock.now().checked_add(LINGER)));
-				}
-				Self::Lingering(deadline) => {
-					ready!(deadline.poll(waiter));
+				Self::Sending => match ready!(reader.poll_recv::<push::Report>(waiter)) {
+					Recv::Message(push::Report::Drop(start)) => counted.lock().dropped(start),
+					Recv::Message(push::Report::End(count)) => *self = Self::Ending(count),
+					Recv::Reset(err, _) => return Poll::Ready(Ok(Err(err))),
+					Recv::Ended => return Poll::Ready(Err("a PUBLISH that ended without a PUBLISH_END".to_owned())),
+					Recv::Truncated(err) => return Poll::Ready(Err(err.to_string())),
+					Recv::Malformed(err) => return Poll::Ready(Err(err.to_string())),
+				},
+				Self::Ending(count) => match ready!(reader.poll_has_more(waiter)) {
+					Ok(true) => return Poll::Ready(Err("bytes after a PUBLISH_END".to_owned())),
+					Ok(false) => *self = Self::Finishing(*count),
+					Err(err) => return Poll::Ready(Ok(Err(err))),
+				},
+				Self::Finishing(count) => {
+					let all = counted.poll(waiter, |counted| match counted.total() >= *count {
+						true => Poll::Ready(()),
+						false => Poll::Pending,
+					});
+					drop(ready!(all));
 					*self = Self::Finished;
-					return Poll::Ready(Ok(false));
+					return Poll::Ready(Ok(Ok(())));
 				}
 				Self::Finished => return Poll::Pending,
 			}
@@ -335,16 +344,18 @@ impl Arriving {
 		}
 	}
 
-	/// The group a stream carries, of a track that is taken.
-	fn open(&self, header: &lite::Group) -> Result<(Inflow, group::Producer), Error> {
+	/// The group a stream carries, of a track that is taken. The stream accounts for it whether or
+	/// not it is wanted.
+	fn open(&self, header: &lite::Group) -> Result<(Inflow, Arrival, group::Producer), Error> {
 		let inflow = match self.shared.inflows().get(&header.subscribe) {
 			Some(Some(inflow)) => inflow.clone(),
 			// It ended, or it never was: either way nobody waits for the group.
 			Some(None) | None => return Err(StreamError::Cancel.into()),
 		};
+		let arrival = Arrival::new(inflow.counted.clone(), header.key);
 		let info = group::Info { start: header.key };
 		match inflow.track.create_group_at(info, header.frame_start, 0..0)? {
-			track::Received::Group(group) => Ok((inflow, group)),
+			track::Received::Group(group) => Ok((inflow, arrival, group)),
 			// Another stream carries it already.
 			_ => Err(Error::Duplicate),
 		}
@@ -377,7 +388,7 @@ impl kio::Task for Arriving {
 			return Poll::Ready(None);
 		};
 		Poll::Ready(match header.and_then(|header| Ok((self.open(&header)?, header))) {
-			Ok(((inflow, group), header)) => Some(Receiving::new(reader, inflow, group, &header)),
+			Ok(((inflow, arrival, group), header)) => Some(Receiving::new(reader, inflow, arrival, group, &header)),
 			Err(err) => {
 				reader.abort(&err);
 				None
@@ -390,6 +401,7 @@ impl kio::Task for Arriving {
 pub(super) struct Receiving {
 	reader: Reader<RecvStream, Version>,
 	inflow: Inflow,
+	_arrival: Arrival,
 	key: u64,
 	/// Until it is over.
 	group: Option<crate::recv::Group>,
@@ -398,7 +410,13 @@ pub(super) struct Receiving {
 }
 
 impl Receiving {
-	fn new(reader: Reader<RecvStream, Version>, inflow: Inflow, group: group::Producer, header: &lite::Group) -> Self {
+	fn new(
+		reader: Reader<RecvStream, Version>,
+		inflow: Inflow,
+		arrival: Arrival,
+		group: group::Producer,
+		header: &lite::Group,
+	) -> Self {
 		let clock = lite::Clock::new(Version::Kixel, header.key, header.frame_start);
 		let framing = lite::Framing::new(inflow.track.info(), Version::Kixel);
 		let mut this = Self {
@@ -408,6 +426,7 @@ impl Receiving {
 			group: Some(crate::recv::Group::new(group)),
 			tune: inflow.handoff.tuned().unwrap_or_default(),
 			inflow,
+			_arrival: arrival,
 		};
 		this.steer();
 		this
@@ -480,3 +499,6 @@ impl Ranked for Receiving {
 		self.fail(&StreamError::TooFarBehind.into());
 	}
 }
+
+#[cfg(test)]
+mod test;
