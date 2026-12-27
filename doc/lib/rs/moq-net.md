@@ -26,9 +26,10 @@ use moq_net::{Timestamp, frame::Frame, origin::RouteOptions, track::Range};
 async fn main() -> anyhow::Result<()> {
     let origin = moq_tokio::origin::spawn();
 
-    // Announce a broadcast. Dropping the route retracts it.
-    let route = origin.route("room/alice", RouteOptions::default())?;
+    // Announce only once the track exists. Dropping the route retracts it.
+    let route = origin.route("room/alice", RouteOptions::hidden())?;
     let chat = route.broadcast().create_track("chat", None).context("track already exists")?;
+    route.announce()?;
 
     // Subscribe to every group. Pass `None` instead for only the latest.
     let broadcast = origin.consume().request("room/alice", None).await?;
@@ -42,8 +43,15 @@ async fn main() -> anyhow::Result<()> {
     let _finished = chat.finish()?;
 
     while let Some(mut group) = subscriber.recv_group().await? {
-        while let Some(frame) = group.read_frame().await? {
-            println!("{}", String::from_utf8_lossy(&frame.payload));
+        loop {
+            match group.read_frame().await {
+                Ok(Some(frame)) => println!("{}", String::from_utf8_lossy(&frame.payload)),
+                Ok(None) => break,
+                Err(err) => {
+                    eprintln!("Skipping the rest of this group: {err}");
+                    break;
+                }
+            }
         }
     }
     Ok(())

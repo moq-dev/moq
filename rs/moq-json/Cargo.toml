@@ -42,6 +42,7 @@ klaw = { workspace = true }
 # Compile the generated wrappers used by the tests.
 moq-json = { path = ".", features = ["async"] }
 moq-net = { path = "../moq-net", features = ["async"] }
+pollster = { workspace = true }
 proptest = { workspace = true, features = ["handle-panics"] }
 # A raw record skips the formatter's container hooks, which the nesting tests cover.
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -54,6 +55,10 @@ workspace-hack = { path = "../workspace-hack" }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
+
+[[example]]
+name = "state_and_log"
+test = true
 
 [[bench]]
 name = "codec"

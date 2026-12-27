@@ -8,9 +8,10 @@ use anyhow::Context;
 use moq_net::{origin::RouteOptions, origin::Route, track};
 use tokio::spawn;
 async fn run_job(video: track::Producer, job: Route) {}
+@@ doc/lib/rs/index.md#1
+// items
 @@ doc/lib/rs/index.md#2
-origin: moq_net::origin::Producer
-use moq_net::origin::RouteOptions;
+// items
 @@ doc/lib/rs/kio.md#1
 // items
 @@ doc/lib/rs/moq-net.md#1

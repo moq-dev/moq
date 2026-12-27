@@ -31,7 +31,7 @@ import { claims } from "@moq/room";
 import { Key } from "@moq/auth";
 
 const token = await Key.sign(key, claims("meet/demo", "alice"));
-// Dial https://relay.example.com/meet/demo?jwt=<token>
+// On the client, dial https://relay.example.com/meet/demo with tokens: [token].
 ```
 
 On a public prefix (`anon/`), skip the token and dial that path directly.

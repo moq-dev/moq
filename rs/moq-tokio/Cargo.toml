@@ -158,6 +158,18 @@ workspace-hack = { path = "../workspace-hack" }
 name = "clock"
 test = true
 
+[[example]]
+name = "chat"
+test = true
+
+[[example]]
+name = "pubsub"
+test = true
+
+[[example]]
+name = "server"
+test = true
+
 # Stream fanout through the driver on localhost, swept over streams per connection.
 [[bench]]
 name = "fanout"

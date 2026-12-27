@@ -34,6 +34,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [Fix doc contradictions, add moq-tokio guide and crate READMEs, add entrypoint doc examples, and mark Session must_use](/quest/0.22.x/cold-start-docs/docs-and-api-examples.md) - adds `doc/lib/rs/moq-tokio.md`, which `/llms-rs.txt` picks up automatically
-- [Repair and CI-execute canonical Rust and TypeScript examples](/quest/0.22.x/cold-start-docs/canonical-examples.md) - pairs with the skill and bundles
 - [Retired package names point at their replacements](/quest/0.22.0/release/retired-names.md) - authoritative list of retired crate and npm names
 - [Add sh/docs-links.py, fix stale crate/site docs, split kuic FORK.md, and retire stale .github/ audits](/quest/0.22.x/agent-prose/docs-links-and-cleanup.md) - sibling doc cleanup

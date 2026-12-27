@@ -1,4 +1,4 @@
-// cargo run --example subscribe
+// cargo run -p hang --example subscribe
 
 use std::time::Duration;
 
@@ -26,9 +26,9 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 	// Optional: Use moq_tokio to make a QUIC client.
 	let client = moq_tokio::connect::Config::default().init(Default::default())?;
 
-	// For local development, use: http://localhost:4443/video-example
+	// For local development, use: http://localhost:4443/video-example.hang
 	// The "anon" path is usually configured to bypass authentication; be careful!
-	let url = url::Url::parse("https://cdn.moq.dev/anon/video-example").unwrap();
+	let url = url::Url::parse("https://cdn.moq.dev/anon/video-example.hang").unwrap();
 
 	// Establish a connection with automatic reconnection.
 	// with_subscriber() registers an OriginProducer for incoming data.
@@ -104,8 +104,7 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 	// Find the first video track.
 	let (name, config) = info
 		.video
-		.renditions
-		.iter()
+		.enabled()
 		.next()
 		.ok_or_else(|| anyhow::anyhow!("no video renditions"))?;
 
@@ -155,4 +154,45 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 	}
 
 	Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn plays_the_enabled_renditions_track() {
+	use hang::catalog::{VideoCodec, VideoConfig};
+	use moq_net::{Timestamp, frame::Frame};
+	kio::clock::sim::run(async {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = hang::catalog::Catalog::<()>::default();
+		let mut disabled = VideoConfig::new(VideoCodec::VP8);
+		disabled.enabled = false;
+		catalog.video.insert("disabled", disabled).unwrap();
+		let mut enabled = VideoConfig::new(VideoCodec::VP8);
+		enabled.track = Some("frames".into());
+		catalog.video.insert("enabled", enabled).unwrap();
+
+		let metadata = broadcast
+			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+			.unwrap();
+		metadata
+			.append_group(Frame::new(Timestamp::ZERO, catalog.to_json().unwrap()))
+			.unwrap()
+			.finish_at(0)
+			.unwrap();
+		let _metadata = metadata.finish().unwrap();
+
+		// Only the referenced track exists. Neither rendition name is a track.
+		let frames = broadcast
+			.create_track("frames", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut frames = moq_mux::container::Producer::new(
+			frames,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
+		);
+		frames
+			.write(moq_mux::container::Frame::new(Timestamp::from_secs(1).unwrap(), "picture").with_keyframe(true))
+			.unwrap();
+		let _frames = frames.finish().unwrap();
+		play(broadcast.consume()).await.unwrap();
+	});
 }

@@ -1,4 +1,4 @@
-// cargo run --example chat
+// cargo run -p moq-tokio --example chat
 
 use anyhow::Context;
 use moq_net::frame::Frame;
@@ -26,7 +26,7 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 	let client = moq_tokio::connect::Config::default().init(Default::default())?;
 
 	// For local development, use: http://localhost:4443
-	// The "anon" path is usually configured to bypass authentication; be careful!
+	// For a protected path, use client.with_credentials(tokens) instead of ?jwt= in the URL.
 	let url = url::Url::parse("https://cdn.moq.dev/anon/chat-example").unwrap();
 
 	// Establish a WebTransport/QUIC connection and MoQ handshake.
@@ -78,10 +78,9 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 
 	// The next group starts where the previous one ends. Nothing follows this one, so it ends at its frame.
 	let next = now()?;
+	group.finish_at(next.value())?;
 	let next_group = track.append_group(Frame::new(next, bytes::Bytes::from_static(b"foobarbaz")))?;
-	let next_start = next_group.start;
-	group.finish_at(next_start)?;
-	next_group.finish_at(next_start)?;
+	next_group.finish_at(next.value())?;
 	tracing::info!("wrote foobarbaz");
 
 	// No more messages: finish the track so readers see its end rather than an abort.
@@ -100,4 +99,27 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 fn now() -> anyhow::Result<moq_net::Timestamp> {
 	let elapsed = kio::clock::wall().saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
 	Ok(moq_net::Timestamp::from_millis(u64::try_from(elapsed.as_millis())?)?)
+}
+
+#[cfg(test)]
+#[test]
+fn live_reader_gets_both_groups() {
+	kio::clock::sim::run(async {
+		let origin = moq_tokio::origin::spawn();
+		let mut following = origin.consume().follow("", None).unwrap();
+		let read = async {
+			let broadcast = following.available().await.unwrap().unwrap();
+			let mut chat = broadcast.track("chat").unwrap().subscribe(None).await.unwrap();
+			let mut first = chat.recv_group().await.unwrap().unwrap();
+			assert_eq!(first.read_frame().await.unwrap().unwrap().payload, "Hello");
+			assert_eq!(first.read_frame().await.unwrap().unwrap().payload, "World");
+			assert!(first.read_frame().await.unwrap().is_none());
+			let mut second = chat.recv_group().await.unwrap().unwrap();
+			assert_eq!(second.read_frame().await.unwrap().unwrap().payload, "foobarbaz");
+			assert!(second.read_frame().await.unwrap().is_none());
+			assert!(chat.recv_group().await.unwrap().is_none());
+		};
+		let (result, ()) = tokio::join!(run_broadcast(origin), read);
+		result.unwrap();
+	});
 }

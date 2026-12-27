@@ -13,15 +13,13 @@ The TypeScript twin of [`moq-net`](/lib/rs/moq-net): connections, origins, broad
 ```ts
 import * as Moq from "@moq/net";
 
-const url = new URL("https://cdn.moq.dev/room");
+const url = new URL("https://cdn.moq.dev/anon");
 
 // The origin is the routing table. The broadcast survives a reconnect.
 const origin = new Moq.Origin.Producer();
 const connection = await Moq.Connection.connect({
     url,
-    // The first token rides SETUP (and `?jwt=` for older versions); others widen the grant.
-    // A reloading `new Moq.Connection({ tokens })` also takes a Signal, set to replace them.
-    tokens: [token],
+    // For a protected path, also pass tokens: [yourToken].
     publish: origin.consume(),
     consume: origin,
 });
@@ -34,6 +32,7 @@ if (!track) throw new Error("track name taken");
 const now = Moq.Time.Timestamp.now();
 const group = track.appendGroup({ payload: new TextEncoder().encode("hello"), timestamp: now });
 group.finishAt(group.start); // the last group; otherwise pass the next one's start
+track.finish();
 route.announce();
 ```
 
@@ -44,7 +43,7 @@ route.announce();
 - **Serve tracks on demand**: open `using requests = broadcast.requests()` before sharing the broadcast, then accept or reject each `await requests.requestedTrack()`. After `broadcast.serveMeta()`, a name served this way also gets separate metadata requests (`request.meta`), while a track from `createTrack` shares its payload copy with metadata readers.
 - **Ending a group**: call `finishAt(end)` as soon as the end is known: `start + 1n` untimed, or the next group's start when timestamps follow a fixed cadence. Otherwise hold the group until the next append and pass that group's start. The last group ends at its last frame's timestamp; closing an earlier one there makes later time seeks pass it by.
 - **Demand**: `broadcast.demand().wanted` is a signal that is true while anyone reads any track, so an on-demand publisher can idle. `broadcast.demandWhere((name) => !name.startsWith(".status"))` counts only the tracks it names.
-- **Ending cleanly**: call `track.finish()` then `track.close()` when content ends; close the broadcast/route once late readers no longer need it.
+- **Ending cleanly**: call `track.finish()` when content ends. Keep the track and route open until late readers no longer need them, then close both.
 - **Timing & durations**: tracks are timed (`timescale`) or untimed (omitted); pass explicit `Time.Timestamp` values on every frame write. All durations (`maxAge`, timeouts, join ranges) use [`@moq/clock`](./clock) (`Moq.Clock.Duration`).
 - **Subscriptions & `maxAge`**: `track.subscribe()` defaults to live edge only (`max: 0`). Authored tracks default to `maxAge: 0`; set a larger duration (or `null` for unlimited) if late joiners or fetches need history. Pass `{ ranges: [...] }` for time seeks, history, or live joins.
 - **Group errors are gaps**: an error from a group's `readFrame()` ends only that group; continue reading the next group. Never match on error codes.

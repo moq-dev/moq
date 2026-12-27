@@ -43,8 +43,9 @@ features = ["from", "display", "debug"]
 anyhow = { workspace = true }
 # Compile the async API used by the tests.
 hang = { path = ".", features = ["async"] }
+kio = { path = "../kio", features = ["sim"] }
 moq-mux = { path = "../moq-mux", features = ["async"] }
-moq-tokio = { path = "../moq-tokio" }
+moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "fs"] }
 url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
@@ -55,6 +56,14 @@ workspace-hack = { path = "../workspace-hack" }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
+
+[[example]]
+name = "video"
+test = true
+
+[[example]]
+name = "subscribe"
+test = true
 
 [lints]
 workspace = true

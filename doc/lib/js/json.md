@@ -17,13 +17,30 @@ JSON over [`@moq/net`](/lib/js/net) tracks in three modes (see [hang data tracks
 Enable `compression: "deflate"` on the underlying track for smaller payloads. Every write takes an explicit timestamp `(value, at)`, and consumers yield `{ value, at }`:
 
 ```ts
-import { Snapshot } from "@moq/json";
+import { next, Snapshot } from "@moq/json";
+import { Origin, Path, Time } from "@moq/net";
 
-// Schedule each state at its capture time.
+type Telemetry = { speed: number };
+const origin = new Origin.Producer();
+const route = origin.route(Path.from("ride"), { hidden: true });
+const track = route.broadcast.createTrack("speed", {
+    timescale: Time.Timescale.MILLI,
+    compression: "deflate",
+});
+if (!track) throw new Error("track name taken");
+
+const producer = new Snapshot.Producer<Telemetry>({ track });
 const consumer = new Snapshot.Consumer<Telemetry>({ track });
+route.announce();
+producer.update({ speed: 12 }, next(track, Time.Timestamp.now()));
+producer.finish();
+
 for await (const { value, at } of consumer) {
-    schedule(value, at);
+    console.log(at, value.speed);
 }
+consumer.close();
+route.close();
+origin.close();
 ```
 
 Pass `delay` to `Snapshot.Consumer` if you align state updates with delayed media playout. A value that deltas grow past `maxSize` (default 32 MiB) costs its group, which is skipped; lower it when the publisher is untrusted. Rust twin: [`moq-json`](/lib/rs/moq-json).

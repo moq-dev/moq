@@ -11,13 +11,16 @@ description: Headless multi-participant conferencing rooms over MoQ
 A room is a relay path prefix. Joining means connecting to that prefix (with a scoped token from `claims(room, identity)`), discovering participants from MoQ announcements, and publishing `{identity}/camera.hang` and `{identity}/screen.hang`.
 
 ```ts
-import { claims, Local, Room } from "@moq/room";
+import { Local, Room } from "@moq/room";
 import { Connection, Path } from "@moq/net";
-import { Key } from "@moq/auth";
 
-const token = await Key.sign(key, claims("meet/demo", "alice"));
+// Your backend authenticates Alice and signs claims("meet/demo", "alice").
+// Keep the signing key on the server. This endpoint returns the JWT as text.
+const response = await fetch("/api/rooms/meet/demo/token", { method: "POST" });
+if (!response.ok) throw new Error("Could not join the room");
 const connection = new Connection({
-    url: new URL(`https://relay.example.com/meet/demo?jwt=${token}`),
+    url: new URL("https://relay.example.com/meet/demo"),
+    tokens: [await response.text()],
     enabled: true,
 });
 

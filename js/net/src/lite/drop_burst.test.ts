@@ -9,6 +9,7 @@ import { alternating, DropBurst, type Recovery, settle } from "./drop_burst.test
 import { MAX_DROPPED } from "./fills.ts";
 
 const debug = spyOn(console, "debug").mockImplementation(() => {});
+afterAll(() => debug.mockRestore());
 const active = new Set<DropBurst>();
 afterAll(() => debug.mockRestore());
 // A test that fails or times out never closes its own.

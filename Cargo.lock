@@ -4234,6 +4234,7 @@ dependencies = [
  "klaw",
  "moq-json",
  "moq-net",
+ "pollster",
  "proptest",
  "serde",
  "serde_json",
