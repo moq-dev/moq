@@ -870,6 +870,69 @@ test("a waiting time start holds back a gap above its group", () => {
 	expect(items(ordered)).toEqual(["group 1000", "gap 1500..1600 (not found)", "group 2000"]);
 });
 
+// Mirrors the Rust `an_answered_group_that_ended_short_places_no_time`.
+test("a group answered for a time no longer places it once it ended short of it", () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	const open = hooks.createEmpty(producer, 1000n);
+	open.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.fromMillis(1000) });
+	hooks.timeStarts(producer, [[1500n, 1000n]]);
+	const from = () => producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 1500n }] })).ordered();
+	expect(from().tryNextItem()?.group?.start).toBe(1000n);
+	open.finishAt(1200n);
+	expect(items(from())).toEqual([]);
+	hooks.skipTrackGroups(producer, 1200n, 2000n);
+	put(producer, 2000n);
+	expect(items(from())).toEqual(["group 2000"]);
+});
+
+// Upstream answered that no group at or before the time is left, so nothing below it is owed. Mirrors
+// the Rust `Cursor::unproven`.
+test("a time start before every group ends without the groups below it", async () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	hooks.timeStarts(producer, [[1500n, undefined]]);
+	const ordered = producer.subscribe({ ranges: [{ start: 1500n, end: 2000n }] }).ordered();
+	hooks.skipTrackGroups(producer, 1500n, 2001n);
+	let ended = false;
+	void ordered.nextItem().then((item) => {
+		ended = item === undefined;
+	});
+	for (let i = 0; i < 20; i++) await Promise.resolve();
+	expect(ended).toBe(true);
+	ordered.close();
+});
+
+// Mirrors the Rust `a_retracted_answer_places_no_time`.
+test("an answer naming a group retracted since places no time", () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	const open = hooks.createEmpty(producer, 1000n);
+	hooks.timeStarts(producer, [
+		[1500n, 1000n],
+		[500n, 1000n],
+	]);
+	const from = (start: bigint) => producer.subscribe({ ranges: [{ start, end: start + 100n }] }).ordered();
+	const asks = () => hooks.requested(producer).asks();
+	const readers = [from(1500n), from(500n)];
+	expect(asks()).toEqual([]);
+
+	open.skip();
+	expect(hooks.retractions(producer).peek()).toBe(1);
+	readers.push(from(1500n));
+	expect(asks()).toEqual([1500n]);
+	// A range asked before the skip may still name the group, but not one asked since.
+	const asked = hooks.dropsRevision(producer);
+	expect(hooks.skippedSince(producer, 1000n, asked - 1)).toBe(true);
+	expect(hooks.skippedSince(producer, 1000n, asked)).toBe(false);
+
+	// A range asked afresh may name the same start: where the group below ends.
+	hooks.timeStarts(producer, [[1500n, 1000n]]);
+	for (const reader of readers) reader.tryNextItem();
+	expect(asks()).toEqual([]);
+	for (const reader of readers) reader.close();
+});
+
 test("a waiting time start below an ordered read's own floor holds nothing", () => {
 	const producer = receivedTrack();
 	put(producer, 2000n, false);

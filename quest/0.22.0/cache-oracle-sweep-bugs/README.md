@@ -18,10 +18,10 @@ pass together on the same head before closing it.
 
 Boundaries and non-goals:
 
-- Separate from
-  [/quest/0.22.0/cache-oracle-bugs/README.md](/quest/0.22.0/cache-oracle-bugs/README.md),
-  whose Goal is bounded to [#14198](https://github.com/moq-dev/moq/issues/14198)–[#14203](https://github.com/moq-dev/moq/issues/14203)
-  and [#14261](https://github.com/moq-dev/moq/issues/14261).
+- Separate from the earlier cache-oracle regressions, [#14198](https://github.com/moq-dev/moq/issues/14198)–[#14203](https://github.com/moq-dev/moq/issues/14203)
+  and [#14261](https://github.com/moq-dev/moq/issues/14261), which [#14304](https://github.com/moq-dev/moq/pull/14304),
+  [#14336](https://github.com/moq-dev/moq/pull/14336), and
+  [#14351](https://github.com/moq-dev/moq/pull/14351) fix.
 - Changing the random sweep harness to continue past the first minimized failure
   is out of scope for these product fixes; file a separate harness issue if
   needed.
@@ -124,16 +124,11 @@ independent vectors pass together on the same head.
    - `MOQ_CACHE_SEED=203 MOQ_CACHE_CASES=1000 just test cache-oracle`
    - `MOQ_CACHE_SEED=204 MOQ_CACHE_CASES=1000 just test cache-oracle`
    - `MOQ_CACHE_SEED=206 MOQ_CACHE_CASES=1000 just test cache-oracle`
-   Compare the printed `known bugs broke` counts against the base commit at the
-   same seeds and case counts (since `sweep` tolerates rules listed in `KNOWN`
-   such as `Owed` and `Waiting` up to the threshold and still exits 0). File
-   separate issues for any newly uncovered product bugs rather than adding
-   `KNOWN` entries.
+   `KNOWN` is empty, so `sweep` tolerates no broken rule and fails at the first
+   script that breaks one. Replay each script it shrinks to on the base commit
+   to tell a regression from an older bug. File separate issues for any newly
+   uncovered product bugs rather than adding `KNOWN` entries.
 
 ## Closes
 
 - [#14365](https://github.com/moq-dev/moq/issues/14365)
-
-## Related
-
-- [/quest/0.22.0/cache-oracle-bugs/README.md](/quest/0.22.0/cache-oracle-bugs/README.md) - earlier cache-oracle regressions (#14198–#14203, #14261)

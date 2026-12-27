@@ -30,7 +30,6 @@ Boundaries and non-goals:
 - [#14377](https://github.com/moq-dev/moq/pull/14377) added the per-range
   completeness check that surfaces `Rule::Owed` on the final warm read.
 - Check first whether [#14336](https://github.com/moq-dev/moq/pull/14336)
-  ([/quest/0.22.0/cache-oracle-bugs/start-placement.md](/quest/0.22.0/cache-oracle-bugs/start-placement.md))
   resolves this failure once landed. Even if `#14336` fixes the underlying
   warm-relay start placement, still pin the shrunk `#14418` vector under
   `vectors/cache-oracle/cases/` with no `KNOWN` entry, add the focused
@@ -147,7 +146,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [#14336](https://github.com/moq-dev/moq/pull/14336) - start-placement PR (`/quest/0.22.0/cache-oracle-bugs/start-placement.md`); verify whether landing it resolves this case
+- [#14336](https://github.com/moq-dev/moq/pull/14336) - start-placement PR; verify whether landing it resolves this case
 - [#14377](https://github.com/moq-dev/moq/pull/14377) - completeness oracle PR where seed 6 exposed this bug
 - [#14329](https://github.com/moq-dev/moq/issues/14329) - related warm-relay live-read loss
 - [/quest/0.22.0/cache-oracle-sweep-bugs/unresolved-history-stalls-exact-fetch.md](/quest/0.22.0/cache-oracle-sweep-bugs/unresolved-history-stalls-exact-fetch.md) - distinct two-relay fetch stall ([#14417](https://github.com/moq-dev/moq/issues/14417))

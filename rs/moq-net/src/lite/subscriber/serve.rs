@@ -42,6 +42,9 @@ pub(super) struct FinishedServe {
 	/// Where each probe's publisher started, by time, which places the readers waiting on
 	/// it, while they still do.
 	pub(super) placed: BTreeMap<u64, Option<u64>>,
+	/// The [`track::Producer::drops_revision`] each was last asked at, by time.
+	pub(super) asked: BTreeMap<u64, u64>,
+	pub(super) doubts: Doubts,
 	pub(super) closed: Transport,
 }
 
@@ -62,10 +65,25 @@ impl FinishedServe {
 		let asks = &self.asks;
 		// Sorted, as the demand counts them by time: a copy's readers can wait on thousands.
 		let asked = |time: &u64| asks.binary_search(time).is_ok();
-		// A time nobody waits on any more is owed nothing.
 		let before = self.placed.len();
+		self.doubts.retain(|time| asked(&time));
+		let answers = (self.probes.iter()).map(|(&time, probe)| (time, probe.start()));
+		let placed = self.placed.iter().map(|(&time, &start)| (time, start));
+		self.doubts.watch(serving, answers.chain(placed));
+		// One whose answer names a group the publisher skipped since is asked again.
+		let again: Vec<_> = (self.placed.iter())
+			.filter(|&(&time, &start)| self.doubts.withdraw(serving, time, start, self.asked[&time]))
+			.map(|(&time, _)| time)
+			.collect();
+		for time in again {
+			self.placed.remove(&time);
+			if let Some(mut probe) = self.probes.remove(&time) {
+				probe.end(crate::StreamError::Cancel);
+			}
+		}
+		// A time nobody waits on any more is owed nothing.
 		self.placed.retain(|time, _| asked(time));
-		let mut moved = self.placed.len() != before;
+		let mut moved = self.doubts.retracted(serving) || self.placed.len() != before;
 		// Its readers placed or gone, a probe stays only while its group is still arriving to
 		// someone reading the copy, which ending it would cut.
 		self.probes.retain(|time, probe| {
@@ -75,6 +93,8 @@ impl FinishedServe {
 			}
 			keep
 		});
+		self.asked
+			.retain(|time, _| self.probes.contains_key(time) || self.placed.contains_key(time));
 		// Counted by what upstream said, not by `placed`, which forgets a time once its readers
 		// move on: a probe still delivering its group takes no slot.
 		let mut unplaced = self
@@ -99,16 +119,25 @@ impl FinishedServe {
 			}
 			unplaced += 1;
 			self.next_probe = next;
+			self.asked.insert(time, serving.drops_revision());
 			self.probes
 				.insert(time, Recovery::probe(serve, serving, time, self.priority));
 		}
 		let mut done = Vec::new();
+		let mut again = false;
 		for (&time, probe) in &mut self.probes {
 			let refused = match probe.poll(waiter) {
 				Poll::Ready(refused) => Some(refused?),
 				Poll::Pending => None,
 			};
 			if asked(&time) && !self.placed.contains_key(&time) {
+				// Whether or not its group ever lands.
+				if (self.doubts).withdraw(serving, time, probe.start(), self.asked[&time]) {
+					probe.end(crate::StreamError::Cancel);
+					done.push(time);
+					again = true;
+					continue;
+				}
 				match (probe.poll_landed(waiter), &refused) {
 					(Poll::Ready(start), _) => {
 						self.placed.insert(time, start);
@@ -145,7 +174,7 @@ impl FinishedServe {
 			.values()
 			.filter(|probe| probe.poll_landed(waiter).is_pending())
 			.count();
-		if queued && unplaced < MAX_UNPLACED_PROBES {
+		if again || (queued && unplaced < MAX_UNPLACED_PROBES) {
 			waiter.waker().wake_by_ref();
 		}
 		Ok(())
@@ -630,6 +659,8 @@ impl TrackServeRun {
 									probes: Default::default(),
 									next_probe: 0,
 									placed: Default::default(),
+									asked: Default::default(),
+									doubts: Default::default(),
 									demand: serve_loop.demand,
 									dynamic: serve_loop.dynamic,
 									fetches: serve_loop.fetches,
@@ -1480,6 +1511,9 @@ impl ServeLoop {
 		// Where the live feed starts so far: the lowest start the demand's ranges report.
 		let served = active.feed_start().and_then(|(start, _)| start);
 		active.started = Some(served);
+		// One answered while another waits already serves every group from its start on, so the cache
+		// has no gap after it.
+		let served = served.into_iter().chain(active.fed_from()).min();
 		// Before the copy goes live, since a reader's live join resolves only then: where the
 		// publisher placed it, rather than at whichever group landed first.
 		if moved {

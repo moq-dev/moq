@@ -2204,6 +2204,48 @@ test("fill: a dropped lookup places the time by the group below its floor", asyn
 	broadcast.close();
 });
 
+// A lookup whose group turns out never to exist asks for its time again rather than fail the read.
+// Mirrors the Rust `a_lookup_asks_again_once_its_group_is_retracted`.
+for (const lower of [false, true]) {
+	test(`fill: a lookup asks again once its group is retracted, ${lower ? "finding a lower one" : "finding none"}`, async () => {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const requests = track.requests();
+		const write = (group: ReturnType<typeof track.appendGroup>, at: number) =>
+			group.writeFrame({ payload: enc.encode(`f${at}`), timestamp: Timestamp.fromMillis(at) });
+		const later = hooks.createEmpty(track, 3000n);
+		write(later, 3000);
+		later.finish();
+		const ordered = track.subscribe(fromTime(1700n)).ordered();
+		const next = ordered.nextGroup();
+		const first = defined(await requests.requestedFill());
+		expect([first.start, first.floor]).toEqual([1700n, 0n]);
+		const open = defined(first.accept(1000n));
+		first.close();
+		for (let i = 0; i < 20; i++) await yieldNow();
+		open.skip();
+
+		const second = defined(await requests.requestedFill());
+		expect([second.start, second.floor]).toEqual([1700n, 0n]);
+		if (lower) {
+			const group = defined(second.accept(500n));
+			write(group, 500);
+			group.finishAt(1800n);
+		} else {
+			second.dropGroups(second.floor, second.end);
+			const gap = defined(await requests.requestedFill());
+			expect([gap.floor, gap.end]).toEqual([1701n, 3000n]);
+			gap.dropGroups(gap.floor, gap.end);
+			gap.close();
+		}
+		second.close();
+		expect((await next)?.start).toBe(lower ? 500n : 3000n);
+		ordered.close();
+		requests.close();
+		broadcast.close();
+	});
+}
+
 // A time start on an empty track asks its handler from 0 rather than wait for a live group; an
 // open group the handler answers with places it only once its End says where it ends. Mirrors the
 // Rust `an_open_group_answering_an_empty_tracks_time_start_waits_for_its_end`.

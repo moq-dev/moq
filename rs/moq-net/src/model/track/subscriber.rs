@@ -3099,7 +3099,7 @@ pub struct Request {
 
 	// The previous subscription that was combined, used to detect changes.
 	pub(super) prev_subscription: Option<Subscription>,
-	pub(super) seen_demand: Option<(u64, Option<Duration>)>,
+	pub(super) seen_demand: SeenDemand,
 
 	// Shared with the accepted [`Producer`] and every [`Requests`]: its `Drop` is the
 	// teardown, and it stays inert until a producer is minted.
@@ -3186,7 +3186,7 @@ impl Request {
 			broadcast,
 			state,
 			prev_subscription: None,
-			seen_demand: None,
+			seen_demand: Default::default(),
 			alive,
 			_dynamic: dynamic,
 			stats: stats::Scope::default(),
@@ -3369,7 +3369,7 @@ impl Request {
 				broadcast: self.broadcast,
 				state: self.state,
 				prev_subscription: None,
-				seen_demand: None,
+				seen_demand: Default::default(),
 				alive: self.alive,
 			}),
 			_dynamic: self._dynamic,

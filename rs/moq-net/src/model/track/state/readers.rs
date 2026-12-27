@@ -52,7 +52,13 @@ impl TrackState {
 		}
 		if let Some(placed) = (self.data.upstream.time_starts.get(&time)).and_then(|reported| reported.containing(time))
 		{
-			return placed;
+			// The group it names may have ended short of the time since.
+			return match placed {
+				Containing::At(key) if let Some(slot) = self.data.lookup.get(&key) => {
+					Containing::At(slot.reached(key, time))
+				}
+				placed => placed,
+			};
 		}
 		match held {
 			None if self.never_produced(0..time.saturating_add(1)) => Containing::Before,

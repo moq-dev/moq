@@ -129,6 +129,11 @@ export class Runs<R extends Run> {
 // Dead entries the change log tolerates beyond twice the live runs before it is rebuilt.
 const LOG_SLACK = 64;
 
+// When a group was skipped, as far as the drop set can say: the latest revision it may have been skipped
+// at, 0 for none, and whether it was for certain, which is final. Otherwise only a skip since forgotten may
+// have named it. Mirrors the Rust `Skipped`.
+type Skipped = { at: number; certain: boolean };
+
 /**
  * The keys a track's publisher gave up, with why, shared by the track and every reader of
  * it, plus an index of each run's last change, so a reader folds in only what changed since it
@@ -146,12 +151,19 @@ export class DropSet {
 	// Each run's last change, oldest first. An entry whose run was since replaced is dead, and
 	// the log is rebuilt once dead entries clearly outnumber live ones.
 	#log: { revision: number; run: DropRun }[] = [];
-	#live = new Set<DropRun>();
+	// Each live run, by its own last change.
+	#live = new Map<DropRun, number>();
 	// The extent of each run replaced or forgotten, oldest first, kept for {@link removedSince}
 	// back to `#removedFrom`: cleared once it clearly outnumbers the live runs.
 	#removed: { revision: number; start: bigint; end: bigint }[] = [];
 	#removedFrom = 0;
 	#revision = 0;
+	// Of the skips forgotten, the end of the highest and the latest revision any was recorded at: all
+	// {@link skippedSince} keeps of them. Mirrors the Rust `Drops::forgotten_skips`.
+	readonly #forgottenSkips = { end: 0n, revision: 0 };
+	// The groups the session's answers name, whose skips {@link skippedSince} knows exactly from then on,
+	// even once forgotten. Mirrors the Rust `Drops::watched`.
+	#watched = new Map<bigint, Skipped>();
 
 	/** Bumped on every change, for a reader to wake on. */
 	readonly version = new Signal(0);
@@ -174,6 +186,44 @@ export class DropSet {
 	/** The run holding `key`, if any. */
 	at(key: bigint): DropRun | undefined {
 		return this.#runs.at(key);
+	}
+
+	/**
+	 * Whether `key` may have been skipped after `revision`. Exact for one {@link watchSkips watched} since
+	 * `revision`: only its first skip counts, since a skip is final. Otherwise a run says only when it last
+	 * changed, so one that grew since counts whole, and once any skip recorded since is forgotten, so does
+	 * every key below the highest one forgotten. Mirrors the Rust `TrackState::skipped_since`.
+	 */
+	skippedSince(key: bigint, revision: number): boolean {
+		return (this.#watched.get(key) ?? this.#skipped(key)).at > revision;
+	}
+
+	/**
+	 * Watch exactly `keys` from here on, keeping what is known of those already watched. Mirrors the Rust
+	 * `Drops::watch_skips`.
+	 */
+	watchSkips(keys: Iterable<bigint>): void {
+		const watched = new Map<bigint, Skipped>();
+		for (const key of keys) watched.set(key, this.#watched.get(key) ?? this.#skipped(key));
+		this.#watched = watched;
+	}
+
+	// What the runs left say of `key`: one says only when it last changed.
+	#skipped(key: bigint): Skipped {
+		const run = this.#runs.at(key);
+		if (run?.reason === "skip") return { at: this.#live.get(run) ?? 0, certain: true };
+		return { at: key < this.#forgottenSkips.end ? this.#forgottenSkips.revision : 0, certain: false };
+	}
+
+	// Note the skips in `[start, end)` as forgotten.
+	#forgetSkips(start: bigint, end: bigint): void {
+		for (const run of this.#runs.walk(start, end)) {
+			if (run.reason !== "skip") continue;
+			const forgotten = this.#forgottenSkips;
+			const last = run.end < end ? run.end : end;
+			if (last > forgotten.end) forgotten.end = last;
+			forgotten.revision = Math.max(forgotten.revision, this.#live.get(run) ?? 0);
+		}
 	}
 
 	/** The runs overlapping `[start, end)`, lowest first. */
@@ -240,13 +290,19 @@ export class DropSet {
 
 	/** Give up `[start, end)` as `run` says, or forget it when `run` is undefined. */
 	set(start: bigint, end: bigint, run?: Omit<DropRun, "start" | "end">): void {
+		if (!run) this.#forgetSkips(start, end);
 		this.#keys.set(start, end, run && { start, end });
 		this.#gone.set(start, end, run && run.maxAge === undefined ? { start, end } : undefined);
 		this.#apply(this.#runs.set(start, end, run && { ...run, start, end }));
+		if (run?.reason !== "skip") return;
+		for (const [key, { certain }] of this.#watched) {
+			if (!certain && key >= start && key < end) this.#watched.set(key, { at: this.#revision, certain: true });
+		}
 	}
 
 	/** Forget each of `ranges`, sorted and disjoint, in one pass. */
 	clear(ranges: readonly Run[]): void {
+		for (const { start, end } of ranges) this.#forgetSkips(start, end);
 		this.#keys.clear(ranges);
 		this.#gone.clear(ranges);
 		this.#apply(this.#runs.clear(ranges));
@@ -256,8 +312,8 @@ export class DropSet {
 		if (removed.length === 0 && added.length === 0) return;
 		for (const old of removed) this.#live.delete(old);
 		for (const fresh of added) {
-			this.#live.add(fresh);
-			this.#log.push({ revision: ++this.#revision, run: fresh });
+			this.#live.set(fresh, ++this.#revision);
+			this.#log.push({ revision: this.#revision, run: fresh });
 		}
 		if (added.length === 0) this.#revision++;
 		for (const old of removed) this.#removed.push({ revision: this.#revision, start: old.start, end: old.end });

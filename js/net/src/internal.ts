@@ -1547,6 +1547,30 @@ interface Hooks {
 	 */
 	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | undefined]>) => void;
 	/**
+	 * The revision of the groups given up, which {@link skippedSince} compares from. Mirrors the Rust
+	 * `Producer::drops_revision`.
+	 */
+	dropsRevision: (producer: Producer) => number;
+	/**
+	 * Whether the publisher may have skipped `group` since drops `revision`: an answer from a range asked then may
+	 * name it as it was before, while a group below contains the time. One from a range asked later
+	 * rightly names it: where the group below ends. Mirrors the Rust `Producer::skipped_since`.
+	 */
+	skippedSince: (producer: Producer, group: bigint, revision: number) => boolean;
+	/**
+	 * Watch exactly `groups`, those the session's answers name, so {@link skippedSince} is exact for each
+	 * from here on: a skip the copy has no room to remember is still heard, and no other passes for it.
+	 * Mirrors the Rust `Producer::watch_skips`.
+	 */
+	watchSkips: (producer: Producer, groups: Iterable<bigint>) => void;
+	/** Bump {@link retractions}. Mirrors the Rust `Producer::ask_again`. */
+	askAgain: (producer: Producer) => void;
+	/**
+	 * Bumped as an answer {@link timeStarts} reported is withdrawn, as the publisher skipped the group it
+	 * names: one that still stands is reported again, and any other time asked afresh.
+	 */
+	retractions: (producer: Producer) => Getter<number>;
+	/**
 	 * Record the oldest group the upstream publisher said it holds, as it answered a live range of a
 	 * lite-07 copy reaching back past every group: where a reader's live join starts. Undefined while
 	 * no live range that was answered does, so one waits. Mirrors the Rust

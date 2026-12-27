@@ -124,6 +124,15 @@ impl TrackState {
 		self.data.drops.map.get(&key).is_some_and(|hole| *hole == Hole::Skip)
 	}
 
+	/// Whether `key` may have been declared skipped after drops `revision`. Exact for one
+	/// [watched](Drops::watch_skips) since `revision`: only its first skip counts, since a skip is final.
+	/// Otherwise a run says only when it last changed, so one that grew since counts whole, and once any
+	/// skip recorded since is forgotten, so does every key below the highest one forgotten.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(in crate::model::track) fn skipped_since(&self, key: u64, revision: u64) -> bool {
+		self.data.drops.skipped_since(key, revision)
+	}
+
 	/// The exclusive end of the run at `key` that no group will fill: one the publisher
 	/// declared skipped, or with `dropped`, also one given up for good. A stale drop is not:
 	/// a wider budget takes it back.
@@ -242,6 +251,7 @@ impl TrackState {
 		{
 			self.cache.wakes().arrived(groups.clone());
 			self.forget_skipped(groups.clone());
+			self.withdraw_starts(&[groups.clone()].into_iter().collect());
 			self.change_from(groups, Some(Hole::Skip), source);
 			return cached;
 		}
@@ -284,11 +294,36 @@ impl TrackState {
 				left.remove(run.clone());
 			}
 		}
+		self.withdraw_starts(&left);
 		for run in left.iter() {
 			self.cache.wakes().arrived(run.clone());
 			self.change_from(run.clone(), Some(Hole::Skip), source);
 		}
 		cached
+	}
+
+	/// The publisher now says it never produced `keys`, so upstream's answers naming one as the
+	/// group containing their time place nobody from here on: the session asks again for whoever
+	/// waits. An answer in a pause names the key it starts at too, which nothing tells apart from a
+	/// retracted group, so it is asked again once.
+	fn withdraw_starts(&mut self, keys: &RangeSet<u64>) {
+		let Some(first) = keys.first().map(|run| run.start) else {
+			return;
+		};
+		let upstream = &mut self.data.upstream;
+		let mut withdrawn = false;
+		for (time, reported) in upstream.time_starts.range_mut(first..) {
+			if (reported.start).is_some_and(|start| start <= *time && keys.contains(&start)) {
+				reported.start = None;
+				upstream.tail_answered.remove(time);
+				withdrawn = true;
+			}
+		}
+		if withdrawn {
+			upstream.placing += 1;
+			let wakes = self.subscriptions.lock().retract();
+			self.data.deferred.push(wakes);
+		}
 	}
 
 	/// Forget what `groups`, never produced, said of time: a fetched copy's start, which may outlive
@@ -805,6 +840,15 @@ impl TrackState {
 					c.drops.fresh.transfer(skip, &mut c.production.retired_fresh, now);
 				}
 				c.production.trim_retired(now);
+			}
+		} else {
+			let drops = &mut self.data.drops;
+			for (held, hole) in drops.map.overlapping(&run) {
+				if *hole == Hole::Skip {
+					let (end, recorded) = drops.forgotten_skips.unwrap_or_default();
+					let changed = drops.changes.at(held.start).unwrap_or(0);
+					drops.forgotten_skips = Some((end.max(held.end.min(run.end)), recorded.max(changed)));
+				}
 			}
 		}
 		self.update_drops(run.clone(), None);

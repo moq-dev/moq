@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import * as fc from "fast-check";
 import { DropSet, Runs } from "./drops.ts";
 import type { Run } from "./internal.ts";
 
@@ -108,4 +109,48 @@ test("drops: skips cover a span across adjacent skip runs, but stop at another r
 	drops.set(2n, 4n, { reason: "skip", received: true });
 	expect(drops.size).toBe(2);
 	expect(drops.skipsCover(0n, 4n)).toBe(true);
+});
+
+// Whether or not the set has room to remember a skip, `skippedSince` never misses one, and for a watched key
+// it counts nothing but that key's first. Mirrors the Rust `a_watched_group_counts_only_its_own_first_skip`.
+test.each([true, false])("drops: a watched key counts only its own first skip, forgotten: %p", (forgets) => {
+	const run = fc.tuple(fc.nat(2), fc.bigInt(0n, 11n), fc.bigInt(1n, 3n));
+	void fc.assert(
+		fc.property(fc.array(run, { maxLength: 40 }), (ops) => {
+			const drops = new DropSet();
+			// What a range could be asked at: between the operations.
+			const revisions = [drops.revision];
+			// Each skip of each key that said something new, and when each watched key's watch began.
+			const skips = new Map<bigint, number[]>();
+			let watched = new Map<bigint, number>();
+			for (const [op, start, length] of ops) {
+				const keys = Array.from({ length: Number(length) }, (_, i) => start + BigInt(i));
+				if (op === 0) {
+					drops.watchSkips(keys);
+					watched = new Map(keys.map((key) => [key, watched.get(key) ?? drops.revision]));
+				} else {
+					const fresh = keys.filter((key) => !drops.at(key));
+					for (const key of fresh) drops.set(key, key + 1n, { reason: "skip" });
+					for (const key of fresh) skips.set(key, [...(skips.get(key) ?? []), drops.revision]);
+					if (forgets) drops.clear([{ start, end: start + length }]);
+				}
+				revisions.push(drops.revision);
+				for (let key = 0n; key < 16n; key++) {
+					const of = skips.get(key) ?? [];
+					const from = watched.get(key);
+					for (const revision of revisions) {
+						const since = drops.skippedSince(key, revision);
+						if (of.length > 0 && of[0] > revision && !since)
+							throw new Error(`missed the skip of ${key} since ${revision}`);
+						if (from === undefined || revision < from) continue;
+						// One remembered as the watch began is already final.
+						const known = !forgets && of.length > 0 && of[0] <= from;
+						const first = known ? undefined : of.find((at) => at > from);
+						expect(since).toBe(first !== undefined && first > revision);
+					}
+				}
+			}
+		}),
+		{ numRuns: 200 },
+	);
 });

@@ -817,6 +817,119 @@ test.each(["answer", "refusal"])("lite-07 late time probe after FIN: %s", async 
 	subscriber.close();
 });
 
+// The group a probe's answer names is skipped before the copy places anyone there, whether or not any of it
+// arrived, so the time is asked again and the group below places the reader. Mirrors the Rust
+// `an_answer_skipped_before_it_places_is_asked_again`.
+test.each([true, false])(
+	"lite-07 asks a time probe answered with a skipped group again, arrived: %p",
+	async (arrived) => {
+		using clock = manual();
+		const version = Version.DRAFT_07;
+		const { subscriber, track, reader, respond, fin, subscriberFin, accept } = await subscribed(version, null, {
+			start: 4n,
+		});
+		const edge = { position: { group: 4n, frame: 0 }, ended: true };
+		const probe = async () => {
+			const opening = accept();
+			expect(await settlesWithin(opening, clock)).toBe(true);
+			const stream = await opening;
+			if (!stream) throw new Error("the reader never opened a time probe");
+			expect(await stream.reader.u53()).toBe(StreamId.Subscribe);
+			const ask = await Subscribe.decode(stream.reader, version);
+			expect(ask.ranges).toMatchObject([{ start: { time: 3n }, end: { time: 3n } }]);
+			return { stream, id: ask.id };
+		};
+		try {
+			await respond({ start: answer(version, 4n, 0n, edge) });
+			const last = groupStream(subscriber, 4n);
+			last.finish();
+			await last.handled;
+			await respond({ end: new SubscribeEnd(5n) });
+			expect(await settlesWithin(subscriberFin(), clock)).toBe(true);
+
+			const waiting = track.subscribe({ ranges: [{ start: 3n, end: 3n }] });
+			const first = await probe();
+			if (arrived) {
+				const retracted = groupStream(subscriber, 2n, first.id);
+				retracted.write("2.0");
+				await settle();
+			}
+			await encodeSubscribeResponse(first.stream.writer, { start: answer(version, 2n, 0n, edge) }, version);
+			await encodeSubscribeResponse(
+				first.stream.writer,
+				{ skip: new SubscribeSkip({ start: 2n, end: 3n }) },
+				version,
+			);
+
+			const again = await probe();
+			await encodeSubscribeResponse(again.stream.writer, { start: answer(version, 1n, 0n, edge) }, version);
+			const below = groupStream(subscriber, 1n, again.id);
+			below.write("1.0");
+			below.finish(4n);
+			await below.handled;
+			expect(await readAll(await waiting.recvGroup())).toEqual(["1.0"]);
+			waiting.close();
+			await fin();
+		} finally {
+			reader.close();
+			subscriber.close();
+		}
+	},
+);
+
+// With no room left for another skip, one above the group a probe's answer names casts doubt on it, so the time
+// is asked again. The same answer then stands until that group is skipped too, which has it asked once more,
+// and the group below places the reader. Mirrors the Rust `a_doubted_answer_skipped_later_is_asked_again`.
+test("lite-07 asks a time probe it doubted before again once its group is skipped too", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const { subscriber, track, reader, respond, fin, subscriberFin, accept } = await subscribed(version, null, {
+		start: 4n,
+	});
+	const edge = { position: { group: 40_000n, frame: 0 }, ended: true };
+	const skip = (key: bigint) => ({ skip: new SubscribeSkip({ start: key, end: key + 1n }) });
+	const probe = async () => {
+		const opening = accept();
+		expect(await settlesWithin(opening, clock)).toBe(true);
+		const stream = await opening;
+		if (!stream) throw new Error("the reader never opened a time probe");
+		expect(await stream.reader.u53()).toBe(StreamId.Subscribe);
+		const ask = await Subscribe.decode(stream.reader, version);
+		expect(ask.ranges).toMatchObject([{ start: { time: 3n }, end: { time: 3n } }]);
+		return { id: ask.id, say: (resp: SubscribeResponse) => encodeSubscribeResponse(stream.writer, resp, version) };
+	};
+	try {
+		await respond({ start: answer(version, 40_000n, 0n, edge) });
+		for (let i = 0n; i <= 1_024n; i++) await respond(skip(10_000n + 2n * i));
+		const last = groupStream(subscriber, 40_000n);
+		last.finish();
+		await last.handled;
+		await respond({ end: new SubscribeEnd(40_001n) });
+		expect(await settlesWithin(subscriberFin(), clock)).toBe(true);
+
+		const waiting = track.subscribe({ ranges: [{ start: 3n, end: 3n }] });
+		const first = await probe();
+		await first.say(skip(5n));
+		await first.say({ start: answer(version, 2n, 0n, edge) });
+		const second = await probe();
+		await second.say({ start: answer(version, 2n, 0n, edge) });
+		await settle();
+		await second.say(skip(2n));
+		const third = await probe();
+		await third.say({ start: answer(version, 1n, 0n, edge) });
+		const below = groupStream(subscriber, 1n, third.id);
+		below.write("1.0");
+		below.finish(4n);
+		await below.handled;
+		expect(await readAll(await waiting.recvGroup())).toEqual(["1.0"]);
+		waiting.close();
+		await fin();
+	} finally {
+		reader.close();
+		subscriber.close();
+	}
+});
+
 test("lite-07 a delivered containing group wins over a time probe refusal", async () => {
 	using clock = manual();
 	const version = Version.DRAFT_07;

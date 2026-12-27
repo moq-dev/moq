@@ -1537,6 +1537,8 @@ function containingReceived(
 	)
 		return { at: reached(below, time, wholeAt(producer, below)) };
 	const reported = timeStartContaining(starts.get(time), time);
+	// The group it names may have ended short of the time since.
+	if (typeof reported === "object") return { at: reached(reported.at, time, wholeAt(producer, reported.at)) };
 	if (reported !== undefined) return reported;
 	if (below === undefined && drops.skipsCover(0n, time + 1n)) return "before";
 	return "unknown";
@@ -2003,6 +2005,12 @@ export class Producer {
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
+	// The times `#timeStarts` places at a group containing them, by that group, so skipping one finds its
+	// times without reading every answer.
+	readonly #startedAt = new Map<bigint, bigint[]>();
+	// Bumped as one of `#timeStarts` is withdrawn; see `hooks.retractions`. Mirrors the Rust
+	// `Subscriptions::retractions`.
+	readonly #retractions = new Signal(0);
 	// The times asked for an ended copy's final group that its upstream answered (see #tailAsks): it
 	// learns that group once, as a cold one does, where another answer stands only while a reader asks.
 	// Mirrors the Rust `Upstream::tail_answered`.
@@ -2900,11 +2908,23 @@ export class Producer {
 			const largest = producer.#state.largest.peek()?.group ?? 0n;
 			for (const time of producer.#tailAnswered) if (time < largest) producer.#tailAnswered.delete(time);
 			producer.#timeStarts = merged;
+			producer.#startedAt.clear();
+			for (const [time, { start }] of merged) {
+				if (start === undefined || start > time) continue;
+				const times = producer.#startedAt.get(start);
+				if (times) times.push(time);
+				else producer.#startedAt.set(start, [time]);
+			}
 			producer.#placing++;
 			// The answer may place a time start an ordered read waits at.
 			for (const state of [producer.#state, ...producer.#sinks]) state.timelineChanged.update((rev) => rev + 1);
 			producer.#endLargest();
 		};
+		hooks.dropsRevision = (producer) => producer.#state.drops.revision;
+		hooks.skippedSince = (producer, group, revision) => producer.#state.drops.skippedSince(group, revision);
+		hooks.watchSkips = (producer, groups) => producer.#state.drops.watchSkips(groups);
+		hooks.askAgain = (producer) => producer.#retractions.update((count) => count + 1);
+		hooks.retractions = (producer) => producer.#retractions;
 		answeredEmpty = (producer, time) => timeStartContaining(producer.#timeStarts.get(time), time) === "before";
 		countAsks = (producer, sink, times) => producer.#countAsks(sink, times);
 		hooks.awaitEdge = (producer) => {
@@ -4185,8 +4205,28 @@ export class Producer {
 		const key = entry.group.start;
 		this.#withhold(entry);
 		this.#uncache(entry);
+		this.#withdrawStarts([key]);
 		this.#forgetSkipped(key, key + 1n);
 		this.#drop(key, key + 1n, skipHole());
+	}
+
+	// The publisher now says it never produced the groups at `keys`, so upstream's answers naming one as
+	// the group containing their time place nobody from here on: the session asks again for whoever waits.
+	// An answer in a pause names the key it starts at too, which nothing tells apart from a retracted
+	// group, so it is asked again once. Mirrors the Rust `TrackState::withdraw_starts`.
+	#withdrawStarts(keys: readonly bigint[]): void {
+		let withdrawn = false;
+		for (const key of keys) {
+			for (const time of this.#startedAt.get(key) ?? []) {
+				this.#timeStarts.set(time, { past: this.#timeStarts.get(time)?.past ?? false });
+				this.#tailAnswered.delete(time);
+				withdrawn = true;
+			}
+			this.#startedAt.delete(key);
+		}
+		if (!withdrawn) return;
+		this.#placing++;
+		this.#retractions.update((count) => count + 1);
 	}
 
 	// Take a cached group's mirrors out of every sink, so a subscriber can no longer
@@ -4827,12 +4867,15 @@ export class Producer {
 	// Skip what of `[start, end)` neither `kept` nor an earlier skip names, replacing any drop.
 	#skipGaps(kept: readonly Run[], start: bigint, end: bigint, source?: Run | Instant): void {
 		const skipped = this.#state.drops.overlapping(start, end).filter((run) => run.reason === "skip");
+		const named: bigint[] = [];
 		for (const gap of runGaps(kept, start, end)) {
 			this.#forgetSkipped(gap.start, gap.end);
 			for (const open of runGaps(skipped, gap.start, gap.end)) {
+				for (const key of this.#startedAt.keys()) if (key >= open.start && key < open.end) named.push(key);
 				this.#drop(open.start, open.end, skipHole(), undefined, source);
 			}
 		}
+		this.#withdrawStarts(named);
 	}
 
 	// Record a key this track's own publisher produced, for the next append to skip around.
@@ -7634,6 +7677,15 @@ export class Subscriber {
 				else if (answer?.kind === "dropped" && lookup.floor === 0n) found = { kind: "dropped", floor: 0n };
 			}
 			done();
+			// The group placing it was retracted, so it holds no time and one below may: ask again. A
+			// skipped group is never made again, so each asks past another retraction.
+			if (found instanceof Error && lookup.stage.kind === "placing") {
+				const { key } = lookup.stage.probe;
+				if (this.#holdings().neverProduced?.(key, key + 1n)) {
+					again = true;
+					continue;
+				}
+			}
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so the
 			// reads fail rather than guess from the cache. The ranges resolve afresh once they change,
 			// asking again. A live join named no time to serve exactly, so it reads on.
@@ -8502,8 +8554,13 @@ export class Subscriber {
 		const { drops: all } = this.#state;
 		const refusalFeed = this.#refusalFeed();
 		const unproven: Run[] = [];
+		// On a wire copy those below a time start placed before every group are accounted for: its
+		// publisher answered that none is left there (see `containingReceived`).
+		const wire = producer !== undefined && receivedCopy(producer) && !this.#state.dropsAnchors.peek();
 		const lacking = gaps
-			.flatMap((gap) => this.#window.runs(gap.start, min(gap.end, end)))
+			.flatMap(({ start, end: until }) =>
+				wire ? this.#window.missable(start, min(until, end)) : this.#window.runs(start, min(until, end)),
+			)
 			.flatMap((gap) => [...this.#delivered.gaps(gap.start, gap.end)]);
 		for (const gap of lacking) {
 			if (refusalFeed && this.#ageRefusals(refusalFeed, gap.start, gap.end, drift)) return false;

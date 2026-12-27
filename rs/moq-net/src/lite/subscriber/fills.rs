@@ -972,6 +972,11 @@ impl Recovery {
 		}
 	}
 
+	/// Where the publisher said its range starts, if it did and any group is left to deliver.
+	pub(super) fn start(&self) -> Option<u64> {
+		self.start.flatten()
+	}
+
 	/// Where the publisher started its range, once readers can read from there: it said no
 	/// group is left at or before its first key, or a start past that key, or the stream of
 	/// the group it starts at arrived. `None` inside for no group to deliver.

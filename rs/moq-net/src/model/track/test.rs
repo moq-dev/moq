@@ -180,7 +180,8 @@ proptest::proptest! {
 	/// The times a track reports unplaced are only those its `containing` can't place, but
 	/// for the ones a copy's reported time starts place, after each step: through groups
 	/// arriving and leaving, and every way keys are given up. A time it leaves out lies
-	/// between two held groups, which the window tries each time.
+	/// between two held groups, which the window tries each time. A reported start places its
+	/// time until the group it names is skipped, and one naming none at or before it for good.
 	#[test]
 	fn unplaced_holds_only_what_containing_cant_place(
 		ops in proptest::collection::vec((0u8..6, 0u64..40, 1u64..8), 0..24),
@@ -194,15 +195,22 @@ proptest::proptest! {
 			producer.time_starts(starts.iter().copied());
 		}
 		// Answered under the widest budget, every reported start places its time.
-		let reported: BTreeSet<u64> = starts.iter().map(|(time, _)| *time).collect();
-		let check = |producer: &Producer| -> std::result::Result<(), proptest::test_runner::TestCaseError> {
+		// The lowest group named for each, and whether an answer says none is at or before it.
+		let mut reported: BTreeMap<u64, (Option<u64>, bool)> = BTreeMap::new();
+		for &(time, start) in &starts {
+			let (lowest, none) = reported.entry(time).or_default();
+			let placed = start.filter(|start| *start <= time);
+			*none |= placed.is_none();
+			*lowest = (*lowest).into_iter().chain(placed).min();
+		}
+		let check = |producer: &Producer, reported: &BTreeMap<u64, (Option<u64>, bool)>| -> std::result::Result<(), proptest::test_runner::TestCaseError> {
 			let state = producer.state.read();
 			let unplaced = state.unplaced().expect("a track always tells");
 			let held = |range: ops::Range<u64>| state.data.lookup.range(range).next().is_some();
 			for time in (0..64).chain([u64::MAX - 1, u64::MAX]) {
 				let inside = unplaced.runs.iter().any(|run| run.contains(&time));
 				let unknown = state.containing(time, Duration::MAX) == Containing::Unknown;
-				if wire && reported.contains(&time) {
+				if wire && reported.contains_key(&time) {
 					proptest::prop_assert!(!unknown, "a reported start places {}", time);
 				} else if inside {
 					proptest::prop_assert!(unknown, "{} is unplaced but placed", time);
@@ -213,12 +221,15 @@ proptest::proptest! {
 			}
 			Ok(())
 		};
-		check(&producer)?;
+		check(&producer, &reported)?;
 		for (op, start, len) in ops {
 			let groups = start..start + len;
 			match op {
 				0 => producer.drop_groups(groups),
-				1 => producer.skip_groups(groups),
+				1 => {
+					reported.retain(|_, (start, none)| *none || start.is_none_or(|start| !groups.contains(&start)));
+					producer.skip_groups(groups);
+				}
 				2 => drop(producer.create_empty(group::Info { start })),
 				3 => producer.modify().unwrap().forget_drops(groups),
 				// Evict the first group held from `start`, as expiry does.
@@ -231,7 +242,7 @@ proptest::proptest! {
 				// A group at the last key that can start one, past every time but the last.
 				_ => drop(producer.create_empty(group::Info { start: u64::MAX - 1 })),
 			}
-			check(&producer)?;
+			check(&producer, &reported)?;
 		}
 	}
 
@@ -960,6 +971,15 @@ fn framed(producer: &Producer, key: u64, frames: usize) -> group::Producer {
 			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 			.unwrap();
 	}
+	group
+}
+
+/// Group `key`, open with one frame presenting at that millisecond.
+#[cfg(feature = "async")]
+fn framed_at(producer: &Producer, key: u64) -> group::Producer {
+	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+	let frame = Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]);
+	group.write_frame(frame).unwrap();
 	group
 }
 
@@ -6255,6 +6275,50 @@ fn a_waiting_time_start_holds_no_gap_once_nothing_past_the_floor_may_contain_it(
 	producer.drop_groups(1500..1501);
 	assert_eq!(next(&mut waiting).map(|gap| gap.start), Some(1500));
 	assert_eq!(next(&mut ordered(&producer)).map(|gap| gap.start), Some(1500));
+}
+
+/// Upstream's answer naming a group places no time once that group is retracted: a reader asks
+/// again, and the session hears of it though the demand reads the same.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_retracted_answer_places_no_time() {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	producer.anchored();
+	producer.proven();
+	let open = producer.create_empty(group::Info { start: 1000 }).unwrap();
+	producer.time_starts([(1500, Some(1000)), (500, Some(1000))]);
+	let from = |time| {
+		let range = Range {
+			start: crate::track::Start::Time(time),
+			end: Some(time + 100),
+			..Default::default()
+		};
+		producer
+			.subscribe(Subscription::default().with_ranges([range]))
+			.ordered()
+	};
+	let waiter = kio::Waiter::noop();
+	let (_placed, _below) = (from(1500), from(500));
+	let asks = |producer: &Producer| producer.subscription().unwrap().asks;
+	assert!(asks(&producer).is_empty());
+	let mut session = producer.clone();
+	assert!(session.poll_subscription_changed(&waiter).is_ready());
+	assert!(session.poll_subscription_changed(&waiter).is_pending());
+
+	producer.skip_groups(1000..1001);
+	assert!(open.poll_closed(&waiter).is_ready());
+	assert!(session.poll_subscription_changed(&waiter).is_ready(), "asked again");
+	let mut later = from(1500);
+	assert_eq!(asks(&producer), [1500]);
+	// A range asked before the skip may still name the group, but not one asked since.
+	let asked = producer.drops_revision();
+	assert!(producer.skipped_since(1000, asked - 1) && !producer.skipped_since(1000, asked));
+
+	// A range asked afresh may name the same start: where the group below ends.
+	producer.time_starts([(1500, Some(1000))]);
+	assert!(later.poll_next_item(&waiter).is_pending());
+	assert!(asks(&producer).is_empty());
 }
 
 /// A stale verdict under a narrower budget than an ordered read's settles none of its keys for
@@ -21098,6 +21162,109 @@ fn a_dropped_lookup_places_the_time_by_the_group_below_its_floor() {
 	}
 }
 
+/// A lookup whose group turns out never to exist asks for its time again rather than fail the
+/// read, and starts wherever the second answer says.
+#[test]
+#[cfg(feature = "async")]
+fn a_lookup_asks_again_once_its_group_is_retracted() {
+	for (lower, start, read) in [(false, 1700, vec![3000]), (true, 500, vec![500, 3000])] {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		framed_at(&producer, 3000).finish().unwrap();
+		let mut subscriber = producer.subscribe(
+			replay()
+				.with_ranges([Range {
+					start: crate::track::Start::Time(1700),
+					end: None,
+					..Default::default()
+				}])
+				.ordered(Order::Ascending),
+		);
+		let waiter = kio::Waiter::noop();
+		let ask = |subscriber: &mut Subscriber| {
+			assert_eq!(drain_groups(subscriber), Vec::<u64>::new());
+			let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+				panic!("the time start asks for its group");
+			};
+			assert_eq!((fill.start().group, fill.floor()), (1700, 0));
+			fill
+		};
+		let fill = ask(&mut subscriber);
+		let open = fill.accept(1000, None).unwrap().expect("a fresh group");
+		drop(fill);
+		assert_eq!(
+			drain_groups(&mut subscriber),
+			Vec::<u64>::new(),
+			"1000 may end before 1700"
+		);
+		open.skip();
+
+		let fill = ask(&mut subscriber);
+		match lower {
+			true => {
+				let mut group = fill.accept(500, None).unwrap().expect("a fresh group");
+				let frame = Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]);
+				group.write_frame(frame).unwrap();
+				drop(group.finish_at(1800).unwrap());
+			}
+			false => fill.drop_groups(fill.floor()..fill.end()),
+		}
+		drop(fill);
+		assert_eq!(drain_groups(&mut subscriber), read, "lower: {lower}");
+		assert_eq!(
+			subscriber.resolved_range(0).map(|resolved| resolved.start),
+			Some(start),
+			"lower: {lower}"
+		);
+	}
+}
+
+/// A group its upstream named for a time while open no longer places it once it ends short of the
+/// time: the range starts past its span, as a fresh answer would say.
+#[test]
+#[cfg(feature = "async")]
+fn an_answered_group_that_ended_short_places_no_time() {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	producer.anchored();
+	let open = framed_at(&producer, 1000);
+	producer.time_starts([(1700, Some(1000))]);
+	let from = || {
+		producer
+			.subscribe(replay().with_ranges([Range::from(Start::Time(1700))]))
+			.resolved_range(0)
+			.map(|resolved| resolved.start)
+	};
+	assert_eq!(from(), Some(1000), "1000 contains the time while open");
+	drop(open.finish_at(1400).unwrap());
+	assert_eq!(from(), Some(1400), "1000 ended before the time");
+}
+
+/// A copy whose upstream names its newest group, then gives it up, waits for nothing to show it:
+/// its readers take what it holds.
+#[test]
+#[cfg(feature = "async")]
+fn an_answered_edge_given_up_shows_the_cache() {
+	type GiveUp = fn(&Producer);
+	let ways: [GiveUp; 4] = [
+		|producer| drop(producer.skip_received(2..3)),
+		|producer| producer.drop_received(2..3, Vec::new()),
+		|producer| drop(producer.give_up(2..3, Hole::Drop)),
+		|producer| drop(producer.give_up(2..3, Hole::superseded())),
+	];
+	for give_up in ways {
+		let mut producer = track_producer("test", None);
+		producer.received();
+		framed(&producer, 0, 1).finish().unwrap();
+		producer.set_idle();
+		producer.set_live(Some(Position::group(2)), Some(false), None).unwrap();
+		let mut reader = producer.subscribe(Subscription::default().with_range(0..).with_max(None));
+		assert_eq!(read_now(&mut reader, false), None, "2 is still to come");
+		give_up(&producer);
+		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
+	}
+}
+
 /// A history handler pacing on its readers (see [`group::Producer::poll_ready`]) writes the
 /// group a lookup waits on: the lookup reads it, so neither waits on the other.
 #[test]
@@ -33729,6 +33896,63 @@ fn a_lapsed_group_stays_lapsed() {
 						ready_groups(&mut reader).contains(&key),
 						"{label}: served once sent again"
 					);
+				}
+			}
+		}
+	}
+}
+
+#[cfg(feature = "async")]
+proptest::proptest! {
+	#![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+	/// Whether or not the copy has room to remember a skip, `skipped_since` never misses one, and for a
+	/// watched group it counts nothing but that group's first.
+	#[test]
+	fn a_watched_group_counts_only_its_own_first_skip(
+		full in proptest::bool::ANY,
+		ops in proptest::collection::vec((0..3u8, 0..12u64, 1..4u64), 1..40),
+	) {
+		let producer = track_producer("test", Info::timed());
+		producer.received();
+		if full {
+			for run in 0..=MAX_FINAL_RUNS as u64 {
+				producer.skip_groups(100 + 2 * run..101 + 2 * run);
+			}
+		}
+		// What a range could be asked at: between the operations.
+		let mut revisions = vec![producer.drops_revision()];
+		// Each skip of each key that said something new, and when each watched key's watch began.
+		let mut skips: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+		let mut watched: BTreeMap<u64, u64> = BTreeMap::new();
+		for (op, key, len) in ops {
+			let before = producer.drops_revision();
+			if op == 0 {
+				let keys: BTreeSet<_> = (key..key + len).collect();
+				producer.watch_skips(keys.iter().copied());
+				watched.retain(|key, _| keys.contains(key));
+				for key in keys {
+					watched.entry(key).or_insert(before);
+				}
+			} else {
+				let new: Vec<_> = (key..key + len).filter(|key| full || !skips.contains_key(key)).collect();
+				producer.skip_groups(key..key + len);
+				for key in new {
+					skips.entry(key).or_default().push(producer.drops_revision());
+				}
+			}
+			revisions.push(producer.drops_revision());
+			for key in 0..16 {
+				let of = skips.get(&key).map_or(&[][..], |of| of);
+				for &revision in &revisions {
+					let since = producer.skipped_since(key, revision);
+					let first = of.first().is_some_and(|&at| at > revision);
+					proptest::prop_assert!(since || !first, "missed the skip of {} since {}", key, revision);
+					if let Some(&from) = watched.get(&key).filter(|from| **from <= revision) {
+						// One remembered as the watch began is already final.
+						let known = !full && of.first().is_some_and(|&at| at <= from);
+						let exact = !known && of.iter().find(|at| **at > from).is_some_and(|&at| at > revision);
+						proptest::prop_assert_eq!(since, exact, "{} watched from {}, since {}", key, from, revision);
+					}
 				}
 			}
 		}
