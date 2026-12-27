@@ -3929,6 +3929,24 @@ fn a_bounded_read_below_the_floor_serves_the_fresh_history_held() {
 	}
 }
 
+/// A session reader does not establish a local live-join floor, so a whole fresh group below the
+/// relay's resumed cache floor remains readable while its max-age budget still holds.
+#[test]
+#[cfg(feature = "async")]
+fn a_session_read_below_the_floor_serves_a_fresh_held_group() {
+	let producer = resumed_past_a_gap();
+	let mut reader = producer.subscribe(as_session(Subscription::default().with_ranges([Range {
+		start: Start::live(Some(Duration::from_secs(9))),
+		end: None,
+		priority: 1,
+		order: Order::Ascending,
+	}])));
+	let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group_above(None, &kio::Waiter::noop()) else {
+		panic!("the fresh held group must remain eligible to ranked delivery");
+	};
+	assert_eq!(group.start, 0);
+}
+
 /// The groups a finite reader skips below the floor come back once it widens to an unlimited
 /// budget, as an unlimited reader is served them, even when the max age clamps both alike. No
 /// finite widening brings them back, nor does an ordered read go back for them.

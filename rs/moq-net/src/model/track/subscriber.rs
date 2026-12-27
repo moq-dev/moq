@@ -1244,6 +1244,7 @@ impl Subscriber {
 		let asked = cursor.filter.window.budget();
 		let floor = cursor.floor().max(unread.start);
 		let budget = asked.clone().clamped(state.max_age_bound());
+		let edge = state.drift_edge(&cursor.servable());
 		let local = unread
 			.after_expiry
 			.map(|waiter| (cursor.servable().below(unread.end), waiter));
@@ -1252,24 +1253,24 @@ impl Subscriber {
 				&& super::super::subscription::before_end(key, unread.end)
 				&& cursor.filter.window.contains(key)
 				&& !unread.delivered.contains(key)
-				// A finite budget skips the cache below its floor at once, so it is not unread.
-				&& key >= state.cache_floor(asked.at(key))
-				&& local.as_ref().is_none_or(|(servable, waiter)| {
-					key >= cursor.next_key
-						&& state.arrival(key, servable).is_some()
-						&& state
-							.poll_stale(
-								key,
-								&cursor.servable(),
-								match state.keeps(key, cursor.filter.joined.at()) {
-									true => state.max_age_bound().unwrap_or(Duration::MAX),
-									false => budget.at(key),
-								},
-								None,
-								waiter,
-							)
-							.is_none()
-				})
+				&& state
+					.gives_up(key, &edge, asked.at(key), cursor.filter.joined.at())
+					.is_none() && local.as_ref().is_none_or(|(servable, waiter)| {
+				key >= cursor.next_key
+					&& state.arrival(key, servable).is_some()
+					&& state
+						.poll_stale(
+							key,
+							&cursor.servable(),
+							match state.keeps(key, cursor.filter.joined.at()) {
+								true => state.max_age_bound().unwrap_or(Duration::MAX),
+								false => budget.at(key),
+							},
+							None,
+							waiter,
+						)
+						.is_none()
+			})
 		};
 		// What a widening owes, the walk has yet to take in, or lifting the local cap would:
 		// a group past it is unread, not gone.

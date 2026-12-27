@@ -2069,13 +2069,12 @@ impl Cursor {
 		}
 		let aged = |key, policy| ranking.is_some_and(|ranking| ranking.is_aged(key, policy));
 		let window = ranking.map_or(&self.filter.window, |ranking| ranking.window);
+		let joined = self.filter.joined.at();
+		let fresh = |key, budget| !state.is_stale_for_rank(key, &drift.edge, budget, joined);
 		let best = window.ranked().find_map(|(&policy, layer)| {
 			let ascending = policy.order == Order::Ascending;
 			let (key, taken) = self.first_fresh(&state, owed, ascending, proven.under(policy), |key| {
-				layer
-					.at(key)
-					.is_some_and(|budget| !state.is_stale(key, &drift.edge, budget))
-					&& !aged(key, policy)
+				layer.at(key).is_some_and(|budget| fresh(key, budget)) && !aged(key, policy)
 			})?;
 			Some((key, taken, rank(policy, key)))
 		});
@@ -2089,7 +2088,7 @@ impl Cursor {
 				.filter_map(|(_, (policy, budget), run)| {
 					let (key, taken) =
 						self.first_unread(&state, owed, run, policy.order == Order::Ascending, |key| {
-							!state.is_stale(key, &drift.edge, budget) && !aged(key, policy)
+							fresh(key, budget) && !aged(key, policy)
 						})?;
 					Some((key, taken, rank(policy, key)))
 				})
@@ -2126,7 +2125,7 @@ impl Cursor {
 			}
 			// Parked first, so a group landing above while this judges wakes it.
 			let _ = state.cache.wakes().watch_landing(key, waiter);
-			state.is_stale(key, &drift.edge, budget)
+			state.is_stale_for_rank(key, &drift.edge, budget, self.filter.joined.at())
 				|| state.poll_drifted(
 					key,
 					&drift.edge.servable,

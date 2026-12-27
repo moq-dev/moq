@@ -33,7 +33,7 @@ Boundaries and non-goals:
 The eight issues span nine independent child quests. Completed quests link
 to their merged PRs.
 
-1. [warm-relay-live-loses-held-group](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-live-loses-held-group.md)
+1. [warm-relay-live-loses-held-group](https://github.com/moq-dev/moq/pull/14471)
    (`[M]`, closes [#14329](https://github.com/moq-dev/moq/issues/14329)): live
    reads at a warm relay losing held groups (`Rule::Lost`, suspected regression
    from [#14272](https://github.com/moq-dev/moq/pull/14272)).

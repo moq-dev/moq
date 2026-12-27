@@ -30,7 +30,7 @@ import { GRACE, MAX_RUNS } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
 import { concat, Reader, Writer } from "../stream.ts";
-import { everyRange, withMax } from "../subscription.test-util.ts";
+import { everyRange, LATEST, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import type { Producer } from "../track.ts";
 import { fakeTransport } from "../transport.test-util.ts";
@@ -4729,6 +4729,41 @@ test.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])(
 			warn.mockRestore();
 			responses.mockRestore();
 			track.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	},
+);
+
+// A live read and a bounded one share the upstream SUBSCRIBE, so its reset ends both, each with the
+// publisher's own error rather than a clean or dropped end that would hide the refusal.
+// Mirrors the Rust `a_subscribe_reset_ends_live_and_bounded_reads_with_its_error`.
+test.each([StreamCode.Unauthorized, StreamCode.NotFound, StreamCode.Unroutable, StreamCode.MalformedTrack])(
+	"a SUBSCRIBE reset with code %p ends live and bounded reads with it",
+	async (code) => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const broadcast = subscriber.consume(Path.from("room"));
+		const bounded = { start: 0n, end: 0n };
+		const readers = [[LATEST], [bounded], [LATEST, bounded]].map((ranges) =>
+			broadcast.track("video").subscribe({ ranges }),
+		);
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version);
+			const stream = await opened(1);
+			const sent = new Reader(stream.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			const { ranges } = await Subscribe.decode(sent, version);
+			expect(new Set(ranges?.map((range) => range.end === undefined))).toEqual(new Set([true, false]));
+			await stream.reading;
+			stream.inbound.error(Object.assign(new Error("reset"), { source: "stream", streamErrorCode: code }));
+			for (const reader of readers) expect(await reader.closed).toMatchObject({ code });
+		} finally {
+			warn.mockRestore();
+			for (const reader of readers) reader.close();
 			broadcast.close();
 			subscriber.close();
 		}

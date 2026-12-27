@@ -8527,6 +8527,63 @@ async fn a_subscribe_reset_with_skip_retracts_no_group() {
 	}
 }
 
+/// A live read and a bounded one share the upstream SUBSCRIBE, so its reset ends both, each with the
+/// publisher's own error: a copy given up as merely dropped would be asked of the same source again,
+/// past a refusal, and never of a standby.
+#[kio::test]
+async fn a_subscribe_reset_ends_live_and_bounded_reads_with_its_error() {
+	use crate::StreamError;
+	use crate::track::{Range, Start};
+	use crate::transport::poll::{SendStream as _, Session as _};
+	for code in [
+		StreamError::Unauthorized,
+		StreamError::NotFound,
+		StreamError::Unroutable,
+		StreamError::MalformedTrack,
+	] {
+		let (session, peer) = crate::transport::memory::pair(Default::default());
+		let serve = serve_over(session, Version::Lite07);
+		let broadcast = crate::broadcast::Info::new().produce();
+		let mut serving = ServeLoop::new(
+			&serve,
+			broadcast.reserve_track("video").unwrap(),
+			crate::track::Info::timed(),
+		);
+		let live = Range::from(Start::LATEST);
+		let bounded = Range::groups(0..1);
+		let mut readers = [vec![live], vec![bounded], vec![live, bounded]].map(|ranges| {
+			serving
+				.serving
+				.subscribe(Some(Subscription::default().with_ranges(ranges)))
+		});
+		assert!(serving.poll(&serve, &kio::Waiter::noop()).is_pending());
+		let Sub::Active(active) = &serving.sub else {
+			panic!("the SUBSCRIBE is on the wire");
+		};
+		let (open, capped): (Vec<_>, Vec<_>) = active.live.iter().partition(|(_, range)| range.end.is_none());
+		assert!(!open.is_empty() && !capped.is_empty(), "one SUBSCRIBE carries both");
+
+		let (mut send, _recv) = kio::wait(|waiter| peer.poll_accept_bi(waiter)).await.unwrap();
+		send.reset(code.to_code());
+		let gate = serve.gate();
+		let mut running = TrackServeRun {
+			serve,
+			state: TrackRunState::Serve(serving),
+			gate,
+			datagrams: None,
+			finished: None,
+		};
+		assert!(poll_run(&mut running, &kio::Waiter::noop()).is_ready(), "{code:?}");
+		for reader in &mut readers {
+			let end = reader.recv_group().now_or_never().expect("the track ended").map(|_| ());
+			assert!(
+				matches!(&end, Err(Error::Stream(got)) if *got == code),
+				"{code:?}: {end:?}"
+			);
+		}
+	}
+}
+
 /// Before lite-07 nothing answers a SUBSCRIBE_UPDATE, so a floor a reader lowers below
 /// SUBSCRIBE_START as the publisher ends the track may never reach it: the publisher FINs
 /// first and ignores the update. The copy then FINs its side at once, rather than after a

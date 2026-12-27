@@ -20,7 +20,6 @@ Boundaries and non-goals:
   [#14417](https://github.com/moq-dev/moq/issues/14417)
   ([unresolved-history-stalls-exact-fetch](/quest/0.22.0/cache-oracle-sweep-bugs/unresolved-history-stalls-exact-fetch.md))
   and [#14329](https://github.com/moq-dev/moq/issues/14329)
-  ([warm-relay-live-loses-held-group](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-live-loses-held-group.md))
   so a generalized cache change does not erase one owed-range class while
   fixing another.
 
@@ -150,5 +149,5 @@ Public API: none. Wire: none.
 
 - [#14336](https://github.com/moq-dev/moq/pull/14336) - start-placement PR (`/quest/0.22.0/cache-oracle-bugs/start-placement.md`); verify whether landing it resolves this case
 - [#14377](https://github.com/moq-dev/moq/pull/14377) - completeness oracle PR where seed 6 exposed this bug
-- [/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-live-loses-held-group.md](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-live-loses-held-group.md) - related warm-relay live-read loss ([#14329](https://github.com/moq-dev/moq/issues/14329))
+- [#14329](https://github.com/moq-dev/moq/issues/14329) - related warm-relay live-read loss
 - [/quest/0.22.0/cache-oracle-sweep-bugs/unresolved-history-stalls-exact-fetch.md](/quest/0.22.0/cache-oracle-sweep-bugs/unresolved-history-stalls-exact-fetch.md) - distinct two-relay fetch stall ([#14417](https://github.com/moq-dev/moq/issues/14417))
