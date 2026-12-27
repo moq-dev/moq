@@ -8,10 +8,11 @@ Fix every product bug surfaced by the cache-oracle random sweeps in
 [#14365](https://github.com/moq-dev/moq/issues/14365),
 [#14368](https://github.com/moq-dev/moq/issues/14368),
 [#14417](https://github.com/moq-dev/moq/issues/14417),
-[#14418](https://github.com/moq-dev/moq/issues/14418), and
-[#14470](https://github.com/moq-dev/moq/issues/14470), pin each shrunk script
+[#14418](https://github.com/moq-dev/moq/issues/14418),
+[#14470](https://github.com/moq-dev/moq/issues/14470), and
+[#14507](https://github.com/moq-dev/moq/issues/14507), pin each shrunk script
 under `vectors/cache-oracle/cases/` with no `KNOWN` exemption, and run a final
-multi-seed verification sweep once all eight child quests land so all four
+multi-seed verification sweep once all nine child quests land so all four
 independent vectors from [#14365](https://github.com/moq-dev/moq/issues/14365)
 pass together on the same head before closing it.
 
@@ -29,7 +30,7 @@ Boundaries and non-goals:
 
 ## Plan
 
-The seven issues span eight independent child quests. Completed quests link
+The eight issues span nine independent child quests. Completed quests link
 to their merged PRs.
 
 1. [warm-relay-live-loses-held-group](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-live-loses-held-group.md)
@@ -65,6 +66,12 @@ to their merged PRs.
    `vectors/cache-oracle/cases/ended_copy_edge.json` under seed `206`
    (`KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1`) after receiving `END(73)`,
    `START(0)`, `SKIP(1..6)` (`Rule::Owed`).
+9. [empty-cache-group-not-found](/quest/0.22.0/cache-oracle-sweep-bugs/empty-cache-group-not-found.md)
+   (`[M]`, [#14507](https://github.com/moq-dev/moq/issues/14507)): after
+   [#14499](https://github.com/moq-dev/moq/pull/14499) fixed the hang, a
+   bounded read through three zero-capacity relays can still receive group
+   `16` empty and then `NotFound` (`Rule::Owed`). Check the original script's
+   unanswered `Fetch 48` alongside it.
 
 The per-range completeness check from
 [#14377](https://github.com/moq-dev/moq/pull/14377) exposed the two history
@@ -87,7 +94,7 @@ Pair each schedule-dependent vector with a focused deterministic Rust test
 that runs in normal `just ci`. [PR #14463](https://github.com/moq-dev/moq/pull/14463)
 also makes `found_bugs_stay_fixed` honor `KIO_SIM_SEED`.
 
-### Final task (this epic README, after all eight children land)
+### Final task (this epic README, after all nine children land)
 
 [PR #14463](https://github.com/moq-dev/moq/pull/14463) covers sub-case 4 and
 [PR #14499](https://github.com/moq-dev/moq/pull/14499) covers sub-cases 1–3. This epic closes
