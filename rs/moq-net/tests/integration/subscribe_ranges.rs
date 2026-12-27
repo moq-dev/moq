@@ -816,6 +816,38 @@ async fn a_covered_bounded_subscription_stays_open() {
 	}
 }
 
+/// A gap that opens after the live join must reach the publisher under the reader's bound.
+#[kio::test]
+async fn a_relay_preserves_the_max_delay_of_a_live_gap_fill() {
+	let fixture = range_fixture_history("moq-lite-07", true, 0).await;
+	let requests = fixture.track.requests();
+	let write = |key, end| {
+		requests
+			.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+			.unwrap()
+			.finish_at(end)
+			.unwrap();
+	};
+	write(0, 1000);
+	let max = Some(Duration::from_secs(3));
+	let live = Range::from(Start::Live { min: None, max }).with_order(Order::Ascending);
+	let mut reader = subscribe(&fixture.remote, Subscription::default().with_ranges([live]))
+		.await
+		.ordered();
+	assert_eq!(reader.next_group().await.unwrap().unwrap().start, 0);
+
+	write(41_000, 42_000);
+	let fill = kio::wait(|waiter| {
+		assert!(reader.poll_next_group(waiter).is_pending());
+		requests.poll_requested_fill(waiter)
+	})
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(fill.start().group..fill.end(), 1000..41_000);
+	assert_eq!(fill.max_delay(), max);
+}
+
 /// A relay whose cache holds only some of a track's history answers one subscription for a
 /// past range wider than it holds plus the live edge, newest or oldest first: it serves what
 /// it caches and fills the rest from the publisher. Every sequence in range is delivered once

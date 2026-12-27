@@ -1443,11 +1443,19 @@ impl ServeLoop {
 		active.starts.insert(id, start.start);
 		active.fed_dirty = true;
 		let now = serve.subscriber.runtime.now();
-		// A fill's range starting past where it asked skips groups it will not deliver.
+		// An older peer can raise a Joined start to its delivery floor. The
+		// omitted prefix may still be fresh on a separate subscription.
 		if let Some(groups) = active.fill_range(id) {
 			let skipped = groups.start..start.start.unwrap_or(groups.end).clamp(groups.start, groups.end);
-			// The tail uses each range's own START. Another range can still owe this prefix.
-			self.range_fills.skip(groups, skipped);
+			if !skipped.is_empty()
+				&& matches!(
+					range.and_then(|r| r.start),
+					Some(lite::Anchor::Joined { max: Some(_), .. })
+				) {
+				self.range_fills.refuse(skipped, Refusal::Stale);
+			} else {
+				self.range_fills.skip(groups, skipped);
+			}
 		}
 		// The tail judges what is owed again.
 		if let Ok(mut tail) = active.tail.write() {

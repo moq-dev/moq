@@ -118,15 +118,18 @@ class Recovery {
 	readonly handle: RecoveryHandle;
 	/** Whether it counts against {@link MAX_DROPPED}. */
 	readonly capped: boolean;
+	/** Budget of a retry, undefined on the first attempt. */
+	readonly retriedAt: number | null | undefined;
 	refused?: Refused[];
 	// The groups it refused and handed over, which it no longer covers, so a later request for
 	// them asks again rather than waiting on its other streams.
 	readonly released: Run[] = [];
 
 	// `ended` is called once it is over, so a wait need not hold a reaction on `done`.
-	constructor(handle: RecoveryHandle, capped: boolean, ended: () => void) {
+	constructor(handle: RecoveryHandle, capped: boolean, retriedAt: number | null | undefined, ended: () => void) {
 		this.handle = handle;
 		this.capped = capped;
+		this.retriedAt = retriedAt;
 		void handle.done.then((refused) => {
 			this.refused = refused;
 			ended();
@@ -146,6 +149,14 @@ export interface FillAsk {
 	priority: number;
 	/** Oldest first, unless a held fill reads newest first. */
 	order: track.Order;
+	/** The widest finite max delay, or null when any held fill is history or unlimited. */
+	maxDelay?: number | null;
+}
+
+function widest(a: FillAsk["maxDelay"], b: FillAsk["maxDelay"]): FillAsk["maxDelay"] {
+	if (a === undefined) return b;
+	if (b === undefined) return a;
+	return a === null || b === null ? null : Math.max(a, b);
 }
 
 /**
@@ -160,7 +171,7 @@ export interface FillAsk {
  * asking for the same groups may start lower. A group it drops as stale is officially dropped,
  * and one it already accounted for (delivered before and since evicted) it never sends again, so
  * a recovery asks for either on its own subscription. A finite recovery uses the widest budget of
- * the fills it covers, with an unlimited request for unresolved keys. At most {@link MAX_DROPPED}
+ * the fills it covers, recomputed once for unresolved keys. At most {@link MAX_DROPPED}
  * for groups the publisher gave up are out at once, and the rest wait off the subscription. Any
  * other goes out at once.
  *
@@ -196,8 +207,8 @@ export class RangeFills {
 	#toRecover: Run[] = [];
 	// Joined prefixes to check against fresh demand after readers see the verdict.
 	#recheck: Run[] = [];
-	// Those still owed, which a recovery has yet to ask for without a max age.
-	#unlimited: Run[] = [];
+	// Those still owed, which a recovery has yet to ask for. Retried keys retain their bound.
+	#retries: Run[] = [];
 	// The declared skips found between runs the held fills owe.
 	#parting: Run[] = [];
 	// Groups a recovery asks for now, or is waited on to, which the subscription leaves out meanwhile.
@@ -301,17 +312,25 @@ export class RangeFills {
 			if (run) insertRun(asked, run.start, run.end);
 		}
 		// Only the track can settle OLD against each reader's budget and end. A finite
-		// start can also omit a prefix without a verdict. Ask once without expiry for
+		// start can also omit a prefix without a verdict. Retry once at the remaining readers’ bound for
 		// outstanding keys, even when the original subscription is still draining.
 		for (const gap of this.#recheck.splice(0))
-			for (const run of clip(asked, gap.start, gap.end)) insertRun(this.#unlimited, run.start, run.end);
+			for (const run of clip(asked, gap.start, gap.end)) insertRun(this.#retries, run.start, run.end);
 		// One that ended gives its place to what waits, so before any opens.
 		for (const recovery of this.#recoveries) {
 			if (recovery.refused) this.#recoveries.delete(recovery);
 			for (const { start, end, refusal } of recovery.refused ?? recovery.handle.takeRefused()) {
 				if (refusal.kind === "stale") {
-					for (const gap of runGaps(recovery.released, start, end))
-						insertRun(this.#recheck, gap.start, gap.end);
+					for (const gap of runGaps(recovery.released, start, end)) {
+						const previous = recovery.retriedAt;
+						const current = this.#maxAge(gap);
+						if (previous === undefined || (previous !== null && (current === null || current > previous))) {
+							insertRun(this.#recheck, gap.start, gap.end);
+						} else {
+							// The verdict only settles current readers. A later reader may be wider.
+							for (const fill of this.#held) answer(refusal, fill, gap.start, gap.end);
+						}
+					}
 				} else this.#setRefused(start, end, refusal);
 				insertRun(recovery.released, start, end);
 			}
@@ -335,9 +354,9 @@ export class RangeFills {
 		// Answered while they waited, or their readers left.
 		const wanted = mergeRuns(...wants);
 		this.#toRecover = this.#acrossSkips(this.#toRecover.flatMap(({ start, end }) => clip(wanted, start, end)));
-		this.#unlimited = this.#acrossSkips(this.#unlimited.flatMap(({ start, end }) => clip(wanted, start, end)));
+		this.#retries = this.#acrossSkips(this.#retries.flatMap(({ start, end }) => clip(wanted, start, end)));
 		for (const run of this.#acrossSkips(evicted)) this.#recoverRun(run, false);
-		for (const run of this.#admit(this.#unlimited)) this.#open(run, null, true);
+		for (const run of this.#admit(this.#retries)) this.#open(run, true, true);
 		for (const run of this.#admit(this.#toRecover)) this.#recoverRun(run, true);
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
@@ -370,9 +389,16 @@ export class RangeFills {
 					continue;
 				}
 				owes.push(runs);
-				for (const gap of runGaps(waiting, run.start, run.end)) insertRun(ask.groups, gap.start, gap.end);
-				ask.priority = Math.max(ask.priority, fill.priority);
-				if (fill.order === "descending") ask.order = "descending";
+				let wanted = false;
+				for (const gap of runGaps(waiting, run.start, run.end)) {
+					wanted = true;
+					insertRun(ask.groups, gap.start, gap.end);
+				}
+				if (wanted) {
+					ask.priority = Math.max(ask.priority, fill.priority);
+					if (fill.order === "descending") ask.order = "descending";
+					ask.maxDelay = widest(ask.maxDelay, fill.maxDelay?.asMillis() ?? null);
+				}
 				held.push(fill);
 				break;
 			}
@@ -418,38 +444,42 @@ export class RangeFills {
 		const groups = ask.groups.map((run) => ({ ...run }));
 		const draining: Run[] = [];
 		for (const run of this.ask.groups) {
-			if (clip(ask.groups, run.start, run.end).length > 0) {
-				insertRun(groups, run.start, run.end);
-				continue;
-			}
-			if (!read) continue;
-			// Only the groups the cache holds, so a wide run costs what it holds.
-			for (const gap of runGaps(this.#draining, run.start, run.end)) {
-				for (const key of hooks.arrivingIn(this.#copy, gap.start, gap.end)) {
-					// Only watched until it ends, never taken over, so it is not held.
-					const arriving = hooks.arrivingGroup(this.#copy, key);
-					arriving?.release();
-					if (arriving !== undefined) this.#reading.set(key, arriving.settled);
+			const wanted = clip(ask.groups, run.start, run.end).length > 0;
+			// Adjacent asks merge. Track the answered part even while the rest stays wanted.
+			const parts = read ? runGaps(ask.groups, run.start, run.end) : [];
+			for (const part of parts) {
+				for (const gap of runGaps(this.#draining, part.start, part.end)) {
+					for (const key of hooks.arrivingIn(this.#copy, gap.start, gap.end)) {
+						// Only watched until it ends, never taken over, so it is not held.
+						const arriving = hooks.arrivingGroup(this.#copy, key);
+						arriving?.release();
+						if (arriving !== undefined) this.#reading.set(key, arriving.settled);
+					}
 				}
 			}
-			if ([...this.#reading.keys()].some((key) => run.start <= key && key < run.end)) {
+			if (wanted || (read && [...this.#reading.keys()].some((key) => run.start <= key && key < run.end))) {
 				insertRun(groups, run.start, run.end);
-				insertRun(draining, run.start, run.end);
+				for (const part of parts) draining.push(part);
 			}
 		}
-		for (const key of this.#reading.keys())
-			if (!draining.some((run) => run.start <= key && key < run.end)) this.#reading.delete(key);
+		for (const key of this.#reading.keys()) if (!contains(draining, key)) this.#reading.delete(key);
 		this.#draining = draining;
 		// A run being recovered leaves the subscription, even out of a run kept whole: the subscription
 		// dropped it for good, so asking it there again would never be answered.
 		const remaining = subtractRuns(groups, this.#recovering);
-		// What finishes a stream still asks with what its fills asked.
-		if (this.#held.length === 0 && remaining.length > 0) {
-			ask.priority = this.ask.priority;
-			ask.order = this.ask.order;
+		// A new live fill must not expire a history stream still arriving.
+		if ([...this.#reading.keys()].some((key) => contains(remaining, key))) {
+			ask.priority = Math.max(ask.priority, this.ask.priority);
+			if (this.ask.order === "descending") ask.order = "descending";
+			ask.maxDelay = widest(ask.maxDelay, this.ask.maxDelay);
 		}
 		ask.groups = remaining;
-		if (ask.priority === this.ask.priority && ask.order === this.ask.order && sameRuns(ask.groups, this.ask.groups))
+		if (
+			ask.priority === this.ask.priority &&
+			ask.order === this.ask.order &&
+			ask.maxDelay === this.ask.maxDelay &&
+			sameRuns(ask.groups, this.ask.groups)
+		)
 			return this.isEmpty() !== empty;
 		this.ask = ask;
 		return true;
@@ -484,7 +514,7 @@ export class RangeFills {
 		this.#recoveries.clear();
 		this.#toRecover = [];
 		this.#recheck = [];
-		this.#unlimited = [];
+		this.#retries = [];
 		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 		this.#bump();
 	}
@@ -528,30 +558,39 @@ export class RangeFills {
 		let places = MAX_DROPPED;
 		for (const recovery of this.#recoveries) if (recovery.capped) places--;
 		if (places <= 0) return [];
-		return this.ask.order === "ascending" ? waiting.splice(0, places) : waiting.splice(-places).reverse();
+		let order = this.ask.order;
+		for (const fill of this.#held) if (fill.order === "descending") order = "descending";
+		return order === "ascending" ? waiting.splice(0, places) : waiting.splice(-places).reverse();
 	}
 
 	// Ask for `run` again, counted recovered. Only the fills covering it contribute to its budget,
 	// and history needs all of it.
 	#recoverRun(run: Run, capped: boolean): void {
-		let maxAge: number | null | undefined;
+		insertRun(this.#recovered, run.start, run.end);
+		this.#open(run, capped, false);
+	}
+
+	// The widest live bound covering `run`, or unlimited when any fill is history or unlimited.
+	#maxAge(run: Run): number | null {
+		let maxAge: number | undefined;
 		for (const fill of this.#held) {
 			if (fill.start >= run.end || fill.end <= run.start) continue;
 			const age = fill.maxDelay?.asMillis();
 			if (age === undefined) {
-				maxAge = null;
-				break;
+				return null;
 			}
 			maxAge = Math.max(maxAge ?? 0, age);
 		}
-		insertRun(this.#recovered, run.start, run.end);
-		this.#open(run, maxAge ?? null, capped);
+		return maxAge ?? null;
 	}
 
-	#open(run: Run, maxAge: number | null, capped: boolean): void {
+	#open(run: Run, capped: boolean, retry: boolean): void {
 		let priority = this.ask.priority;
 		for (const fill of this.#held) priority = Math.max(priority, fill.priority);
-		this.#recoveries.add(new Recovery(this.#recover(run, priority, maxAge), capped, () => this.#bump()));
+		const maxAge = this.#maxAge(run);
+		this.#recoveries.add(
+			new Recovery(this.#recover(run, priority, maxAge), capped, retry ? maxAge : undefined, () => this.#bump()),
+		);
 	}
 
 	// The keys of `runs` neither the subscription nor a recovery said it will not deliver,
@@ -578,7 +617,7 @@ export class RangeFills {
 		const covered = [...this.#recoveries].map(({ groups, released }) =>
 			runGaps(released, groups.start, groups.end),
 		);
-		this.#recovering = mergeRuns(this.#recheck, this.#toRecover, this.#unlimited, ...covered);
+		this.#recovering = mergeRuns(this.#recheck, this.#toRecover, this.#retries, ...covered);
 	}
 
 	#setRefused(start: bigint, end: bigint, refusal: Refusal): void {
@@ -665,6 +704,11 @@ export class Stall {
 function answer(refusal: Refusal, fill: track.FillGroups, start: bigint, end: bigint): void {
 	if (refusal.kind === "lost") fill.dropGroups(start, end);
 	else fill.refuseGroups(start, end, refusal.error);
+}
+
+function contains(runs: readonly Run[], key: bigint): boolean {
+	const run = runs[runsFrom(runs, key)];
+	return run !== undefined && run.start <= key;
 }
 
 // The parts of sorted, disjoint `runs` inside `[start, end)`.

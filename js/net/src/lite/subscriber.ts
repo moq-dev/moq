@@ -440,9 +440,9 @@ type Dropped = Extract<SubscribeResponse, { drop: unknown } | { old: unknown }>;
 /** What a publisher says it will not deliver: a {@link Dropped}, or a SUBSCRIBE_SKIP. */
 type Verdict = Dropped | Extract<SubscribeResponse, { skip: unknown }>;
 
-/** The groups a fill's range asks for: absolute at both ends, as `RangeFills` asks them. */
+/** The groups a fill's range asks for: the start carries a live bound when all readers have one. */
 function fillRun(range: WireRange): Run | undefined {
-	const start = range.start?.absolute;
+	const start = range.start?.absolute ?? range.start?.joined?.absolute;
 	const end = range.end?.absolute;
 	return start === undefined || end === undefined ? undefined : { start, end };
 }
@@ -3281,8 +3281,10 @@ export class Subscriber {
 			const asked = entry.fillIds.has(id) ? fillRun(range) : undefined;
 			if (asked) {
 				const skipped = max(asked.start, min(start ?? asked.end, asked.end));
-				// The tail uses each range's own START. Another range can still owe this prefix.
-				entry.fills?.skip(asked, asked.start, skipped);
+				// Older peers can raise a Joined start to the subscription's delivery floor.
+				if (asked.start < skipped && range.start?.joined?.max != null)
+					entry.fills?.refuse(asked.start, skipped, stale(new StreamError(StreamCode.Old)));
+				else entry.fills?.skip(asked, asked.start, skipped);
 			}
 		}
 	}
@@ -3470,6 +3472,7 @@ export class Subscriber {
 		// What the fills asked with the last update, and the priority it carried.
 		let sentFills: Run[] = [];
 		let sentFillOrder: track.Order | undefined;
+		let sentFillMaxDelay: number | null | undefined;
 		let sentPriority = msg.priority;
 		// The time starts the readers waited on as the last update went out.
 		let sentAsks: bigint[] = [];
@@ -3528,6 +3531,7 @@ export class Subscriber {
 					priority === sentPriority &&
 					sameList(fillGroups, sentFills, sameRun) &&
 					(fillGroups.length === 0 || fills?.order === sentFillOrder) &&
+					(fillGroups.length === 0 || fills?.maxDelay === sentFillMaxDelay) &&
 					sameList(asks, sentAsks) &&
 					this.#sameSubscription(current, lastSent))
 			) {
@@ -3570,14 +3574,30 @@ export class Subscriber {
 				});
 				if (entry.stream.kind !== "reading") return;
 				const budget = Fit.budget(fields, entry.live.next(), demanded.length + asks.length + fillGroups.length);
-				const fitted = Fit.fit(demanded, fillGroups, entry.fills?.avoid() ?? [], budget);
+				const fitted = Fit.fit(
+					demanded,
+					fillGroups,
+					entry.fills?.avoid() ?? [],
+					budget,
+					fills?.maxDelay ?? undefined,
+				);
 				// A fill's range starting past its run speaks only while that run is asked whole.
 				entry.fills?.retireSkipped(fitted.fills);
 				// Each fill's range is its own, at the fills' priority and order, so the demand's ranges
 				// keep theirs. Mirrors the Rust `FillAsk::wire`.
 				const fillPolicy = { priority: fills?.priority ?? 0, order: fills?.order ?? "ascending" };
+				const fillMaxDelay = fills?.maxDelay;
 				const fillRanges: WireRange[] = fitted.fills.map((run) =>
-					withPolicy({ start: { absolute: run.start }, end: { absolute: run.end } }, fillPolicy),
+					withPolicy(
+						{
+							start:
+								fillMaxDelay === undefined || fillMaxDelay === null
+									? { absolute: run.start }
+									: { joined: { absolute: run.start, frame: 0, max: fillMaxDelay } },
+							end: { absolute: run.end },
+						},
+						fillPolicy,
+					),
 				);
 				// The probes the readers' asks need, as many as fit beside the rest: those left out go
 				// once an answer lets the readers waiting on others go. Each asks on behalf of the
@@ -3679,6 +3699,7 @@ export class Subscriber {
 			lastSent = { ...current };
 			sentFills = fillGroups;
 			sentFillOrder = fills?.order;
+			sentFillMaxDelay = fills?.maxDelay;
 			sentPriority = priority;
 			sentAsks = asks;
 		}

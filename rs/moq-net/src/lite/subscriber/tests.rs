@@ -4503,7 +4503,7 @@ async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
 	let wide = Duration::from_secs(6);
 	let narrow = Some(Duration::from_secs(2));
 	for (max, shared) in [(narrow, false), (Some(wide), true), (narrow, true), (None, true)] {
-		let session = crate::lite::test_transport::ScriptedSession::new(encode_responses(
+		let response = encode_responses(
 			version,
 			[
 				lite::SubscribeResponse::Start(lite::SubscribeStart {
@@ -4516,8 +4516,8 @@ async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
 					max_age: Duration::from_secs(2),
 				}),
 			],
-		));
-		session.close(crate::lite::test_transport::Close::Fin);
+		);
+		let session = crate::lite::test_transport::ScriptedSession::per_stream_eof(vec![response.clone(), response]);
 		let serve = serve_over(session.clone(), version);
 		let copy = track::Producer::new(Default::default(), "video", track::Info::default().with_max_age(None));
 		let requests = copy.requests();
@@ -4527,7 +4527,7 @@ async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
 		for key in 0..4 {
 			copy.evict_expired_group(key);
 		}
-		let mut fills = fills::RangeFills::per_run();
+		let mut fills = fills::RangeFills::default();
 		let mut readers = Vec::new();
 		for (last, budget) in [(1, max), (3, narrow)].into_iter().skip(usize::from(!shared)) {
 			let mut reader = copy
@@ -4544,6 +4544,29 @@ async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
 			fills.push(fill);
 			readers.push(reader);
 		}
+		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+		assert_eq!(fills.ask.max_delay(), max);
+		let mut fills = if max.is_some() {
+			// An older publisher raises the Joined start to the delivery floor,
+			// past this entire fill. Recover it with the same bound.
+			let (_, mut serving, _tail, _broadcast) = lite07_serving(wide).await;
+			let Sub::Active(active) = &mut serving.sub else {
+				unreachable!()
+			};
+			let ranges: Vec<_> = fills.ask.wire(&fills.ask.groups).collect();
+			active.live = lite::LiveRanges::new(version, &ranges);
+			active.fill_ids.insert(0);
+			serving.range_fills = fills;
+			let start = lite::SubscribeStart {
+				id: 0,
+				start: None,
+				largest: lite::Edge::Unknown,
+			};
+			serving.record_start(&serve, &start).unwrap();
+			serving.range_fills
+		} else {
+			fills.finish_feed()
+		};
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		let (subscribe, _) = sent_subscribe(&sent(&session.log, 0), version);
 		let at = Position::group(0);
@@ -4566,8 +4589,11 @@ async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
 		} else if max.is_some() {
 			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 			let (retry, _) = sent_subscribe(&sent(&session.log, 1), version);
-			assert_eq!(retry.ranges[0].start, Some(lite::Anchor::Absolute(at)));
+			assert_eq!(retry.ranges[0].start, Some(start));
 			assert_eq!(retry.ranges[0].end, subscribe.ranges[0].end);
+			// An identical OLD and omitted prefix must not start another retry.
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			assert!(sent(&session.log, 2).is_empty());
 		}
 	}
 }

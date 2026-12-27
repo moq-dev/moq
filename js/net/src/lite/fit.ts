@@ -101,8 +101,13 @@ function top(a: Policy | undefined, b: Policy | undefined): Policy {
 	return subscriptionPolicy([withPolicy({}, a ?? {}), withPolicy({}, b ?? {})]);
 }
 
-function spanCost(budget: Budget, span: Span): number {
-	const range: WireRange = { start: { absolute: span.start } };
+function spanCost(budget: Budget, span: Span, fillMaxDelay?: number): number {
+	const range: WireRange = {
+		start:
+			fillMaxDelay === undefined
+				? { absolute: span.start }
+				: { joined: { absolute: span.start, frame: 0, max: fillMaxDelay } },
+	};
 	if (span.end !== undefined) range.end = { absolute: span.end };
 	return cost(budget, range) ?? Number.POSITIVE_INFINITY;
 }
@@ -134,9 +139,10 @@ export function fit(
 	fills: readonly Run[],
 	avoid: readonly Run[],
 	budget: Budget,
+	fillMaxDelay?: number,
 ): { ranges: readonly WireRange[]; fills: readonly Run[] } {
 	let sum = 0;
-	for (const range of [...demand, ...fills.map(fillRange)]) {
+	for (const range of [...demand, ...fills.map((run) => fillRange(run, fillMaxDelay))]) {
 		const bytes = cost(budget, range);
 		// One that can't go out fails when it is encoded, as it would unfitted.
 		if (bytes === undefined) return { ranges: demand, fills };
@@ -159,6 +165,7 @@ export function fit(
 			const index = runsFrom(avoid, gap.start);
 			return index < avoid.length && avoid[index].start < gap.end;
 		},
+		fillMaxDelay,
 	);
 
 	// The other ranges have no time start, so no gap between them is measured: when even one span per
@@ -187,8 +194,14 @@ export function fit(
 }
 
 /** The range a fill's run takes on the wire, as `RangeFills` asks it. */
-function fillRange(run: Run): WireRange {
-	return { start: { absolute: run.start }, end: { absolute: run.end } };
+function fillRange(run: Run, maxDelay?: number): WireRange {
+	return {
+		start:
+			maxDelay === undefined
+				? { absolute: run.start }
+				: { joined: { absolute: run.start, frame: 0, max: maxDelay } },
+		end: { absolute: run.end },
+	};
 }
 
 /** A gap's end: only the last span is open, and no gap follows it. */
@@ -222,10 +235,12 @@ class Spans {
 	// Whether the gap after each span closes only once every other gap has.
 	readonly #late: boolean[] = [];
 	readonly #budget: Budget;
+	readonly #fillMaxDelay?: number;
 	total = 0;
 
-	constructor(input: Span[], budget: Budget, late: (gap: Run) => boolean) {
+	constructor(input: Span[], budget: Budget, late: (gap: Run) => boolean, fillMaxDelay?: number) {
 		this.#budget = budget;
+		this.#fillMaxDelay = fillMaxDelay;
 		input.sort(bySpan);
 		// Spans that overlap or touch cost less as one, and ask for nothing more.
 		for (const span of input) {
@@ -239,9 +254,13 @@ class Spans {
 		}
 		for (let index = 0; index + 1 < this.#spans.length; index++)
 			this.#late.push(late({ start: bounded(this.#spans[index].end), end: this.#spans[index + 1].start }));
-		for (const span of this.#spans) this.total += spanCost(budget, span);
+		for (const span of this.#spans) this.total += this.#spanCost(span);
 		this.#end = this.#spans.map((_, index) => index);
 		this.#start = this.#spans.map((_, index) => index);
+	}
+
+	#spanCost(span: Span): number {
+		return spanCost(this.#budget, span, this.#fillMaxDelay);
 	}
 
 	/** What the one span covering every span costs, or nothing when there are none. */
@@ -249,7 +268,7 @@ class Spans {
 		const first = this.#spans.at(0);
 		const last = this.#spans.at(-1);
 		if (!first || !last) return 0;
-		return spanCost(this.#budget, { start: first.start, end: last.end });
+		return this.#spanCost({ start: first.start, end: last.end });
 	}
 
 	/** Every gap, tagged with whether this list is the fills'. */
@@ -267,9 +286,9 @@ class Spans {
 		const first = this.#start[index];
 		const last = this.#end[index + 1];
 		const spans = this.#spans;
-		this.total -= spanCost(this.#budget, { start: spans[first].start, end: spans[index].end });
-		this.total -= spanCost(this.#budget, { start: spans[index + 1].start, end: spans[last].end });
-		this.total += spanCost(this.#budget, { start: spans[first].start, end: spans[last].end });
+		this.total -= this.#spanCost({ start: spans[first].start, end: spans[index].end });
+		this.total -= this.#spanCost({ start: spans[index + 1].start, end: spans[last].end });
+		this.total += this.#spanCost({ start: spans[first].start, end: spans[last].end });
 		this.#end[first] = last;
 		this.#start[last] = first;
 	}
