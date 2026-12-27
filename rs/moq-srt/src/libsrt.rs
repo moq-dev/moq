@@ -10,6 +10,15 @@ use tokio::{
 
 use crate::{Encryption, Refused};
 
+#[cfg(test)]
+mod test;
+
+fn address_in_use(log: &str) -> bool {
+	log.contains("Address already in use")
+		|| log.contains("Error number -10048 occurred")
+		|| log.contains("WSAEADDRINUSE")
+}
+
 /// Run valid calls last to verify the listener survives every refusal.
 pub fn cases(explicit: &'static str) -> impl Iterator<Item = (&'static str, Option<Encryption>, Option<Refused>)> {
 	let key = Encryption::new("shared-secret".parse().unwrap());
@@ -49,7 +58,7 @@ pub async fn listening(mut addr: SocketAddr, start: impl AsyncFn(SocketAddr) -> 
 				// Ends when FFmpeg exits. `Child::wait` would also close the stdin it reads from.
 				read = stderr.read_to_string(&mut log) => {
 					read.unwrap();
-					assert!(log.contains("Address already in use"), "FFmpeg exited: {log}");
+					assert!(address_in_use(&log), "FFmpeg exited: {log}");
 					addr = unused_addr();
 				}
 			}
