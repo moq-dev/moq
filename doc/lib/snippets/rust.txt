@@ -16,8 +16,16 @@ async fn run_job(video: track::Producer, job: Route) {}
 // items
 @@ doc/lib/rs/moq-net.md#1
 // items
+@@ doc/lib/rs/moq-tokio.md#1
+token: moq_net::auth::Token, renewed: moq_net::auth::Token
+@@ doc/lib/rs/moq-tokio.md#2
+server: moq_tokio::Server, public: moq_net::origin::Producer
 @@ rs/moq-archive/README.md#1
 broadcast: moq_net::broadcast::Consumer, served: moq_net::broadcast::Producer
+@@ rs/moq-hls/README.md#1
+origin: moq_net::origin::Consumer
+@@ rs/moq-json/README.md#1
+track: moq_net::track::Producer
 @@ rs/moq-rtmp/README.md#1
 origin: moq_net::origin::Producer
 async fn authorize(_: &str, _: &str) -> anyhow::Result<moq_net::Path> { todo!() }
@@ -39,6 +47,8 @@ relay: moq_relay::Relay
 @@ rs/moq-srt/README.md#3
 request: moq_srt::Request, passphrase: Option<moq_srt::Passphrase>, origin: moq_net::origin::Producer, consumer: moq_net::origin::Consumer, path: moq_net::Path
 use moq_srt::Result;
+@@ rs/moq-stats/README.md#1
+origin: moq_net::origin::Producer
 @@ rs/moq-transcode/README.md#1
 origin: moq_net::origin::Producer, path: moq_net::Path, source: moq_net::broadcast::Consumer
 use moq_net::origin::RouteOptions;
@@ -52,6 +62,10 @@ mut config: moq_transcode::Config
 config: &moq_transcode::Config, catalog: &hang::Catalog
 @@ rs/moq-video/README.md#2
 mut config: moq_video::capture::Config
+@@ rs/moq-watch/README.md#1
+origin: moq_net::origin::Consumer
+@@ rs/moq-webrtc/README.md#1
+origin: moq_net::origin::Consumer
 @@ doc/migrate/livekit.md#1
 track: moq_net::track::Producer
 use moq_json::snapshot::{Config, Producer};

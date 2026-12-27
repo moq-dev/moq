@@ -31,7 +31,7 @@ async fn handshake(server_keylog: bool, client_keylog: bool) -> Vec<String> {
 	let client = client.with_publisher(&origin);
 	let connect = client.with_reconnect(false).connect(url);
 	let (accepted, connected) = tokio::join!(accept, connect);
-	accepted.expect("server handshake failed");
+	let _server_session = accepted.expect("server handshake failed");
 	let _session = connected.expect("client handshake failed");
 
 	match std::fs::read_to_string(&path) {

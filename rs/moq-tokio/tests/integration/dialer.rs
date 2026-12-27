@@ -59,7 +59,7 @@ fn a_dialer_leaves_from_the_listener_and_closes_only_its_dials() {
 		assert!(served.closed().now_or_never().is_none(), "an accepted session closed");
 		let late = net.client(0);
 		let _again = connect(&late, addr).await.unwrap();
-		accepted.recv().await.unwrap();
+		let (_, _late_session) = accepted.recv().await.unwrap();
 
 		late.close().await;
 		outsider.close().await;

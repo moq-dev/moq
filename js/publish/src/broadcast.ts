@@ -173,6 +173,15 @@ function longestGroup(effect: Effect, renditions: ReadonlyMap<string, Rendition<
  * producer (usually an encoder) fills the catalog config and encodes into its track.
  * The broadcast owns only its own network/catalog wiring, so {@link close} does not close the
  * renditions' producers.
+ *
+ * @example
+ * ```ts
+ * import { Broadcast } from "@moq/publish";
+ * import { type Connection, Path } from "@moq/net";
+ * declare const connection: Connection;
+ * const broadcast = new Broadcast({ origin: connection.origin, name: Path.from("alice.hang") });
+ * // Call broadcast.close() when publishing ends.
+ * ```
  */
 export class Broadcast {
 	/** The catalog track name served to subscribers. */

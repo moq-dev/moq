@@ -24,15 +24,7 @@ bun add @moq/room
 
 ## Token
 
-Sign with [`@moq/auth`](https://www.npmjs.com/package/@moq/auth). `root` is the room, `subscribe: [""]` subscribes to everyone, `publish: ["<identity>"]` so a participant cannot publish at someone else's paths.
-
-```ts
-import { claims } from "@moq/room";
-import { Key } from "@moq/auth";
-
-const token = await Key.sign(key, claims("meet/demo", "alice"));
-// On the client, dial https://relay.example.com/meet/demo with tokens: [token].
-```
+On your application server, sign `claims("meet/demo", "alice")` from `@moq/room` with [`@moq/auth`](https://www.npmjs.com/package/@moq/auth). The room is the token root. Alice can subscribe to everyone and publish only under her identity. Return the signed token to the browser and keep the signing key on the server.
 
 On a public prefix (`anon/`), skip the token and dial that path directly.
 
@@ -43,7 +35,8 @@ import { Local, Room } from "@moq/room";
 import { Connection, Path } from "@moq/net";
 
 const connection = new Connection({
-	url: new URL("https://relay.example.com/anon/meet/demo"),
+	url: new URL("https://relay.example.com/meet/demo"),
+	tokens: [token],
 	enabled: true,
 });
 

@@ -118,7 +118,21 @@ export type PlayerOutput = {
 	broadcast?: Getter<Broadcast>;
 };
 
-/** Owns the broadcast, synchronized media pipelines, and their download policy. */
+/**
+ * Owns the broadcast, synchronized media pipelines, and their download policy.
+ *
+ * @example
+ * ```ts
+ * import { Player } from "@moq/watch";
+ * import { type Connection, Path } from "@moq/net";
+ * declare const connection: Connection, canvas: HTMLCanvasElement;
+ * const player = new Player({
+ *     origin: connection.origin, name: Path.from("alice.hang"), video: { canvas },
+ *     viewer: { viewers: connection.viewers },
+ * });
+ * // Call player.close() when playback ends.
+ * ```
+ */
 export class Player {
 	/** Inputs wired into the pipeline. Pass signals to change them after construction. */
 	readonly in: Readonlys<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & {

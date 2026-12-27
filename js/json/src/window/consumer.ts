@@ -22,6 +22,21 @@ import { Decoder, type Event, type Group, type Span } from "./decoder.ts";
  * group's header. A record that fails the `schema` ends the consumer instead: its read and every
  * later one reject.
  *
+ * Pass a `Track.Subscriber`. Closing the consumer closes this subscription.
+ *
+ * @example
+ * ```ts
+ * import { Window } from "@moq/json";
+ * import type { Track } from "@moq/net";
+ * declare const track: Track.Producer;
+ * const reader = new Window.Consumer({ track: track.subscribe() });
+ * try {
+ *     console.log(await reader.next());
+ * } finally {
+ *     reader.close();
+ * }
+ * ```
+ *
  * @public
  */
 export class Consumer<T> {

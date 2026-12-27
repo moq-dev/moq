@@ -12,7 +12,7 @@ The Rust crates are the reference implementation of MoQ (MSRV: Rust 1.96+; macOS
 | Crate | Purpose |
 | --- | --- |
 | [`moq-net`](/lib/rs/moq-net) | Core pub/sub layer (transport-agnostic): sessions, origins, broadcasts, tracks, groups, frames. |
-| [`moq-tokio`](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP/TLS, and Unix sockets. |
+| [`moq-tokio`](/lib/rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP/TLS, and Unix sockets. |
 | [`hang`](/lib/rs/hang) | Media catalog types and frame containers. |
 | [`moq-mux`](/lib/rs/moq-mux) | Import/export fMP4, MP4, MPEG-TS, FLV, MKV, Annex-B, and multi-track playback sync. |
 | [`moq-video`](/lib/rs/moq-video) | Native camera/screen capture, hardware encode/decode, and `wgpu` rendering. |

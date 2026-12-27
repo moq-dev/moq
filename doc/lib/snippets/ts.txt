@@ -60,6 +60,8 @@ declare const key: import("@moq/auth").Key, token: string;
 declare const track: import("@moq/net").Track.Producer;
 @@ js/json/README.md#2
 declare const track: import("@moq/net").Track.Producer;
+@@ js/json/README.md#3
+declare const track: import("@moq/net").Track.Producer;
 @@ js/msf/README.md#1
 declare const track: import("@moq/net").Track.Ordered;
 @@ js/qmux/README.md#2
@@ -74,12 +76,12 @@ declare const transport: import("@moq/qmux").Session;
 declare const stream: import("@moq/qmux").BidirectionalStream;
 declare const reader: ReadableStreamDefaultReader<Uint8Array>;
 @@ js/room/README.md#1
-declare const key: import("@moq/auth").Key;
-@@ js/room/README.md#3
+declare const token: string;
+@@ js/room/README.md#2
 declare const connection: import("@moq/net").Connection, identity: import("@moq/net").Path.Valid;
-@@ js/room/README.md#4
+@@ js/room/README.md#3
 declare const broadcast: import("@moq/publish").Broadcast;
-@@ js/room/README.md#5
+@@ js/room/README.md#4
 declare const broadcast: import("@moq/net").Broadcast.Producer;
 @@ js/signals/README.md#4
 import { Computed, Signal } from "@moq/signals";

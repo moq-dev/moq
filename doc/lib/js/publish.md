@@ -27,7 +27,7 @@ Browser media publisher: captures camera, microphone, screen, or file, encodes w
 
 | Attribute | Purpose |
 | --- | --- |
-| `url`, `name` | Relay URL (with `?jwt=` if needed) and broadcast name. |
+| `url`, `name` | Relay URL and broadcast name. Set `el.connection = sharedConnection` when authentication or token rotation is needed. |
 | `source` | `"camera"`, `"screen"`, or `"file"`. |
 | `muted`, `visible` | Pause audio (`muted`) or video (`visible="never"`). Muted microphones stay subscribed so viewers hear comfort noise and instant unmute. |
 | `idle` | `"hold"` (default: keep camera/mic open for instant resume) or `"release"` (close devices when muted/hidden). |
@@ -73,7 +73,7 @@ signals.run((effect) => {
     });
 
     const meta = new Json.Snapshot.Producer<Meta>({ track });
-    meta.update(current, Moq.Time.Timestamp.now());
+    meta.update(current, Json.next(track, Moq.Time.Timestamp.now()));
 });
 ```
 

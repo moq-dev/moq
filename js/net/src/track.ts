@@ -1914,6 +1914,19 @@ const PENDING: InfoInit = Object.freeze({});
  *
  * Obtained from `Broadcast.Producer.createTrack`, or constructed directly for an in-process
  * track.
+ *
+ * @example
+ * ```ts
+ * import * as Moq from "@moq/net";
+ * const track = new Moq.Track.Producer("chat", {});
+ * const group = track.appendGroup({
+ *     payload: new TextEncoder().encode("hello"),
+ *     timestamp: Moq.Time.Timestamp.unscaled(0n),
+ * });
+ * group.finishAt(group.start + 1n);
+ * track.finish();
+ * track.close();
+ * ```
  */
 export class Producer {
 	/** The track name. */

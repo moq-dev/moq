@@ -3892,7 +3892,7 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
-		kio::clock::timeout(WAIT, accepted.recv())
+		let _replacement = kio::clock::timeout(WAIT, accepted.recv())
 			.await
 			.expect("never redialed after the close")
 			.unwrap();

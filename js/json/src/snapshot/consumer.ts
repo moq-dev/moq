@@ -38,6 +38,21 @@ const MAX_REJOINS = 8;
  * The `delay` option keeps superseded groups for a reader that applies each snapshot at
  * its timestamp.
  * {@link close} ends the subscription.
+ *
+ * Pass a `Track.Consumer`. The consumer opens its own subscription.
+ *
+ * @example
+ * ```ts
+ * import { Snapshot } from "@moq/json";
+ * import type { Track } from "@moq/net";
+ * declare const track: Track.Consumer;
+ * const reader = new Snapshot.Consumer({ track });
+ * try {
+ *     console.log(await reader.next());
+ * } finally {
+ *     reader.close();
+ * }
+ * ```
  */
 export class Consumer<T> {
 	#source: Pick<Moq.Track.Consumer, "subscribe">;

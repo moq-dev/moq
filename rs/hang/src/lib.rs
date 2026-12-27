@@ -8,11 +8,18 @@
 //! - **Tracks**: Audio or video, supporting one or more renditions.
 //! - **Thumbnails**: Optional still images, read on demand with [thumbnail::Consumer].
 //!
-//! Each track specifies a container format:
-//! - **Legacy**: A timestamp followed by the codec payload.
-//! - **CMAF**: Fragmented MP4 container (moof+mdat pair)
+//! **0.22.x**. Install with `cargo add hang --features async` for `.await` on catalog
+//! and thumbnail reads. The feature is off by default.
 //!
-//! See the [moq-mux](https://crates.io/crates/moq-mux) crate for importing existing media formats into hang broadcasts.
+//! `hang` describes the renditions and how each frame carries encoded media.
+//! Use [moq-mux](https://docs.rs/moq-mux) to import or export media files and streams.
+//! You can read a catalog without a muxer or decoder.
+//!
+//! ```
+//! let catalog: hang::Catalog = r#"{"sync":{"interval":1000}}"#.parse()?;
+//! assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_secs(1)));
+//! # Ok::<(), hang::Error>(())
+//! ```
 
 #![warn(missing_docs)]
 #![cfg_attr(

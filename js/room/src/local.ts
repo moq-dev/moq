@@ -112,6 +112,18 @@ export type LocalOutput = {
  * microphone capture are separate knobs; the screenshare broadcast is
  * announced only while joined and a share is live, so nothing is published
  * before joining or after leaving.
+ *
+ * @example
+ * ```ts
+ * import { Local } from "@moq/room";
+ * import { type Connection, Path } from "@moq/net";
+ * declare const connection: Connection;
+ * const local = new Local({
+ *     origin: connection.origin, bandwidth: connection.allocator, identity: Path.from("alice"),
+ * });
+ * local.enabled.set(true); // Defaults to false. Join before announcing camera media.
+ * // Call local.close() to leave and release devices.
+ * ```
  */
 export class Local {
 	/** The wired inputs, read-only. */

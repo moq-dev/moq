@@ -1805,7 +1805,7 @@ tls.insecure = true
 
 		assert_eq!(dialed.info.transport, crate::Transport::WebTransport);
 		drop(dialed);
-		accepted.await.unwrap().expect("server handshake failed");
+		let (_server, _session) = accepted.await.unwrap().expect("server handshake failed");
 	}
 
 	/// QUIC wins while the fallback handshake is held until QUIC connects.
