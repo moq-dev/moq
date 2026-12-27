@@ -10,8 +10,9 @@
 //! [`Intervals::open`]), or some track has written a whole window, so the tracks a publisher adds
 //! one at a time are all present. Then, once every
 //! member present has its interval, the catalog declares the largest, unless the publisher already
-//! set `sync.interval` itself. A track set whose members are all hinted declares in the initial
-//! catalog. The interval is the grid an HLS or DASH export numbers
+//! set `sync.interval` itself. A short explicit interval is raised by every hint or measurement
+//! already known at the first catalog publish. A track set whose members are all hinted declares in
+//! the initial catalog. The interval is the grid an HLS or DASH export numbers
 //! segments on, so it is never changed once declared: a track that later reports a longer group
 //! overruns it, which the export tolerates, and a warning says so.
 
@@ -39,6 +40,8 @@ struct State {
 	opened: bool,
 	/// The longest interval of a member that left, which the declaration still covers.
 	departed: Option<Duration>,
+	/// Includes measured groups even on tracks that supplied a shorter hint.
+	known: Option<Duration>,
 	phase: Phase,
 	/// A member's longer group was already warned about, so the warning does not repeat.
 	warned: bool,
@@ -77,7 +80,9 @@ impl State {
 			.members
 			.values()
 			.try_fold(Duration::ZERO, |max, interval| Some(max.max((*interval)?)))?;
-		let interval = present.max(self.departed.unwrap_or_default());
+		let interval = present
+			.max(self.known.unwrap_or_default())
+			.max(self.departed.unwrap_or_default());
 		if interval.is_zero() {
 			return None;
 		}
@@ -85,16 +90,17 @@ impl State {
 		Some(interval)
 	}
 
-	/// Warn once that a member's group overran the declared interval.
-	fn check(&mut self, interval: Duration) {
+	/// Keep every GOP for the initial declaration and warn once about later overruns.
+	fn observe(&mut self, interval: Duration) {
+		self.known = self.known.max(Some(interval));
 		if let Phase::Declared(declared) = self.phase
 			&& interval > declared
 			&& !self.warned
 		{
 			self.warned = true;
 			tracing::warn!(
-				?interval,
-				?declared,
+				gop = ?interval,
+				sync_interval = ?declared,
 				"a track's groups are longer than the declared join interval; HLS lists them as overruns"
 			);
 		}
@@ -111,7 +117,7 @@ impl Intervals {
 			state.next += 1;
 			state.members.insert(id, hint);
 			if let Some(hint) = hint {
-				state.check(hint);
+				state.observe(hint);
 			}
 			id
 		};
@@ -124,6 +130,20 @@ impl Intervals {
 			finished: false,
 			declare,
 		}
+	}
+
+	/// An explicit interval goes out even if some tracks are still measuring. Cover all
+	/// known GOPs and compare subsequent reports against that same declaration.
+	pub fn declare(&self, explicit: Duration) -> Duration {
+		let mut state = self.lock();
+		if let Phase::Declared(interval) = state.phase {
+			return interval;
+		}
+		let interval = explicit.max(state.known.unwrap_or_default());
+		if !interval.is_zero() {
+			state.phase = Phase::Declared(interval);
+		}
+		interval
 	}
 
 	/// A reservation gate started buffering the initial catalog: hold the declaration until it
@@ -223,7 +243,7 @@ impl Member {
 		let ready = {
 			let mut state = self.intervals.lock();
 			state.measured = true;
-			state.check(measured);
+			state.observe(measured);
 			if !self.hinted
 				&& let Some(slot) = state.members.get_mut(&self.id)
 			{
@@ -245,11 +265,12 @@ impl Member {
 	/// declares what it saw, the longest group or else its whole span, so a short publication
 	/// still declares its interval.
 	pub fn finish(&mut self, partial: Option<Duration>) {
-		if !self.hinted
-			&& let Some(partial) = partial.filter(|partial| !partial.is_zero())
-		{
+		if let Some(partial) = partial.filter(|partial| !partial.is_zero()) {
 			let mut state = self.intervals.lock();
-			if let Some(slot @ None) = state.members.get_mut(&self.id) {
+			state.observe(partial);
+			if !self.hinted
+				&& let Some(slot @ None) = state.members.get_mut(&self.id)
+			{
 				*slot = Some(partial);
 				self.interval = Some(partial);
 			}

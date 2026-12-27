@@ -1121,6 +1121,12 @@ async fn the_initial_catalog_waits_for_a_track() {
 
 // ---- The join interval ----
 
+fn seeded(interval: u64) -> Config {
+	let mut catalog = Catalog::<()>::default();
+	catalog.sync.interval = secs(interval);
+	Config::default().with_catalog(catalog)
+}
+
 /// Write `secs` of media to both tracks: audio a group every 20 ms, video a group every 2 s, with frame
 /// sizes and spacing varying as a live encoder's do.
 fn play(audio: &mut Media<AudioConfig>, video: &mut Media<VideoConfig>, secs: u64) {
@@ -1211,6 +1217,66 @@ async fn an_outer_reservation_bounds_the_set() {
 	let _video = hinted(&broadcast, &catalog, secs(2), vp8());
 	drop(gate);
 	assert_eq!((sent(&catalog), wire(&catalog).sync.interval), (Some(0), secs(2)));
+}
+
+#[kio::test]
+async fn a_short_explicit_interval_is_raised_by_a_known_gop() {
+	let (broadcast, catalog) = configured(seeded(2));
+	let gate = catalog.reserve();
+	let _audio = hinted(&broadcast, &catalog, secs(1), opus());
+	let _video = hinted(&broadcast, &catalog, secs(3), vp8());
+	drop(gate);
+	assert_eq!(wire(&catalog).sync.interval, secs(3));
+}
+
+#[kio::test]
+async fn a_lone_hinted_track_is_included_when_raising_an_explicit_interval() {
+	let (broadcast, catalog) = configured(seeded(2));
+	let _video = hinted(&broadcast, &catalog, secs(3), vp8());
+	assert_eq!(wire(&catalog).sync.interval, secs(3));
+}
+
+#[kio::test]
+async fn a_late_explicit_interval_is_raised_by_a_known_gop() {
+	let (broadcast, mut catalog) = producer();
+	let _video = hinted(&broadcast, &catalog, secs(3), vp8());
+	assert_eq!(wire(&catalog).sync.interval, None);
+	edit(&mut catalog, |catalog| catalog.sync.interval = secs(2)).unwrap();
+	assert_eq!(wire(&catalog).sync.interval, secs(3));
+}
+
+#[kio::test]
+async fn a_measured_group_before_the_first_publish_raises_an_explicit_interval() {
+	let (broadcast, catalog) = configured(seeded(1));
+	let gate = catalog.reserve();
+	let mut video = hinted(&broadcast, &catalog, None, vp8());
+	for start in [0, 2_000, 4_000] {
+		video.write(frame(ms(start), 8, true)).unwrap();
+	}
+	drop(gate);
+	assert_eq!(wire(&catalog).sync.interval, secs(2));
+}
+
+#[kio::test]
+async fn a_measured_group_raises_a_short_hint_before_the_first_publish() {
+	let (broadcast, catalog) = producer();
+	let gate = catalog.reserve();
+	let mut video = hinted(&broadcast, &catalog, secs(2), vp8());
+	for start in [0, 3_000, 6_000] {
+		video.write(frame(ms(start), 8, true)).unwrap();
+	}
+	drop(gate);
+	assert_eq!(wire(&catalog).sync.interval, secs(3));
+}
+
+#[kio::test]
+async fn a_longer_explicit_interval_stands_and_is_fixed_after_publish() {
+	let (broadcast, catalog) = configured(seeded(4));
+	let mut video = hinted(&broadcast, &catalog, secs(2), vp8());
+	assert_eq!(wire(&catalog).sync.interval, secs(4));
+	video.write(frame(ms(0), 8, true)).unwrap();
+	video.write(frame(ms(5_000), 8, true)).unwrap();
+	assert_eq!(wire(&catalog).sync.interval, secs(4));
 }
 
 /// An initial publish refused at the gate opening forgets the interval it declared, so the corrected

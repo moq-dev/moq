@@ -17,7 +17,7 @@ use moq_hls::export::{Kind, Resource, Route};
 
 use crate::{
 	conformance,
-	support::{Pair, TIMEOUT},
+	support::{Pair, TIMEOUT, get},
 };
 
 #[tokio::test]
@@ -275,7 +275,7 @@ fn x264(gop: usize, rate: &str) -> Vec<String> {
 	args.into_iter().chain(rates).map(str::to_string).collect()
 }
 
-/// Broadcasts of transport streams, each imported at its own timestamps, on the 2 s grid.
+/// Broadcasts of transport streams, each imported at its own timestamps.
 struct Ladders {
 	source: Pair,
 	clock: moq_mux::Clock,
@@ -306,10 +306,20 @@ impl Ladders {
 
 	/// Publish `streams`, each starting at a second of its own, as `path`.
 	fn publish(&mut self, path: &str, include: Option<&str>, streams: &[(&[u8], usize)]) -> &moq_net::origin::Route {
+		self.publish_with_interval(path, include, streams, Duration::from_secs(2))
+	}
+
+	fn publish_with_interval(
+		&mut self,
+		path: &str,
+		include: Option<&str>,
+		streams: &[(&[u8], usize)],
+		interval: Duration,
+	) -> &moq_net::origin::Route {
 		let publication = self.source.publisher.route(path, Default::default()).unwrap();
 		let mut broadcast = publication.broadcast().clone();
 		let mut seeded = moq_mux::catalog::hang::Catalog::<()>::default();
-		seeded.sync.interval = Some(Duration::from_secs(2));
+		seeded.sync.interval = Some(interval);
 		if let Some(include) = include {
 			let include = hang::catalog::Include::new(moq_net::path::Relative::new(include).unwrap());
 			seeded.include.insert("late".into(), include);
@@ -434,8 +444,8 @@ async fn recorded_ladders() {
 	archives.play("ladders").await;
 }
 
-/// Live broadcasts, one of 3 s GOPs on the 2 s grid, followed live and by a range that grows until
-/// they end.
+/// Live broadcasts, one of 3 s GOPs on the 2 s grid, one declaring its 3 s interval, and one with
+/// 2 s GOPs, followed live and by a range that grows until they end.
 #[tokio::test]
 #[ignore = "runs ffmpeg and Chrome; just test hls-player runs it nightly"]
 async fn long_gops() {
@@ -446,7 +456,7 @@ async fn long_gops() {
 	kio::clock::host_time();
 	let dir = tempfile::tempdir().unwrap();
 	let mut ladders = Ladders::new(SECONDS).await;
-	for (name, gop) in [("long", 3), ("even", 2)] {
+	for (name, gop) in [("long", 3), ("raised", 3), ("even", 2)] {
 		let paths = ["low", "high"].map(|rung| dir.path().join(format!("{name}.{rung}.ts")));
 		let [low, high] = paths.each_ref().map(|path| path.to_str().unwrap());
 		let end = SECONDS.to_string();
@@ -464,19 +474,39 @@ async fn long_gops() {
 		)
 		.await;
 		let [low, high] = paths.map(|path| std::fs::read(path).unwrap());
-		ladders
-			.publish(name, None, &[(&low, 0), (&high, 0)])
-			.announce()
-			.unwrap();
+		let streams = [(&low[..], 0), (&high[..], 0)];
+		let route = if name == "raised" {
+			ladders.publish_with_interval(name, None, &streams, Duration::from_secs(3))
+		} else {
+			ladders.publish(name, None, &streams)
+		};
+		route.announce().unwrap();
 	}
 	let seeded = SEED * 1_000 / Ladders::STEP.as_millis() as usize;
-	for step in 0..seeded {
+	// Join a second exporter one GOP later. Compare the media sequence of the same
+	// segment by URI, even if the two playlists start at different points.
+	let early = seeded - 3_000 / Ladders::STEP.as_millis() as usize;
+	for step in 0..early {
 		ladders.feed(step);
 	}
+	let first_server = ladders.source.server();
+	let first = raised_playlist(&first_server.router()).await;
+	for step in early..seeded {
+		ladders.feed(step);
+	}
+	let second_server = ladders.source.server();
+	let second = raised_playlist(&second_server.router()).await;
+	let server = ladders.source.server();
+	let shared = first.segments.last().unwrap();
+	let index = second.segments.iter().position(|s| s.uri == shared.uri).unwrap();
+	assert_eq!(
+		first.media_sequence + first.segments.len() as u64 - 1,
+		second.media_sequence + index as u64
+	);
 
 	let connected = Arc::new(tokio::sync::Notify::new());
 	let ready = connected.clone();
-	let app = ladders.source.server().router().route(
+	let app = server.router().route(
 		"/",
 		axum::routing::get(move || async move {
 			ready.notify_one();
@@ -502,6 +532,19 @@ async fn long_gops() {
 	let _finished = ladders.finish();
 	assert!(player.wait().await.unwrap().success());
 	http.abort();
+}
+
+async fn raised_playlist(app: &axum::Router) -> m3u8_rs::MediaPlaylist {
+	let master = get(app, "/raised/master.m3u8").await;
+	let master = m3u8_rs::parse_master_playlist_res(master.body()).unwrap();
+	let high = master
+		.variants
+		.iter()
+		.find(|variant| variant.resolution.as_ref().is_some_and(|size| size.width == 640))
+		.expect("the high rendition");
+	let media = get(app, &format!("/raised/{}", high.uri)).await;
+	assert!(!String::from_utf8_lossy(media.body()).contains("#EXT-X-GAP"));
+	m3u8_rs::parse_media_playlist_res(media.body()).unwrap()
 }
 
 /// hls.js defaults play part by part near the live edge, ahead of a `lowLatencyMode: false` player
