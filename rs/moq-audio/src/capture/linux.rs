@@ -58,6 +58,150 @@ impl Owner {
 	}
 }
 
+/// The recorder in the daemon's PID namespace. Flatpak remounts /proc,
+/// so inside it we can compare server credentials and app IDs but cannot
+/// walk host process trees.
+pub(super) struct Recorder {
+	peer: u32,
+	flatpak: Option<String>,
+	snap: Option<String>,
+	/// Only host processes can use the PIDs in Flatpak's instance records.
+	instances: Option<PathBuf>,
+}
+
+impl Recorder {
+	pub(super) fn new(peer: u32) -> Self {
+		let flatpak = std::fs::read_to_string("/.flatpak-info")
+			.ok()
+			.and_then(|info| flatpak_app(&info).map(str::to_owned));
+		// pipewire-pulse takes the Snap instance from the AppArmor label
+		// snap.<instance>.<command> (module-protocol-pulse/snap-policy.c).
+		let snap = std::fs::read_to_string("/proc/self/attr/apparmor/current")
+			.or_else(|_| std::fs::read_to_string("/proc/self/attr/current"))
+			.ok()
+			.and_then(|label| snap_instance(&label).map(str::to_owned))
+			.or_else(|| std::env::var("SNAP_INSTANCE_NAME").ok())
+			.or_else(|| std::env::var("SNAP_NAME").ok());
+		let instances = if peer == std::process::id() && flatpak.is_none() {
+			flatpak_dir().ok()
+		} else {
+			None
+		};
+		Self {
+			peer,
+			flatpak,
+			snap,
+			instances,
+		}
+	}
+
+	/// True for other applications, false for us. A missing identity is a
+	/// separate outcome: never infer "another app" from "not known to be us".
+	pub(super) fn includes<'a>(&self, prop: impl Fn(&str) -> Option<&'a str>) -> Result<bool, &'static str> {
+		let peer = pid(prop("pipewire.sec.pid")).ok_or("missing PipeWire peer PID")?;
+		if peer == self.peer {
+			return Ok(false);
+		}
+
+		let pulse = prop("client.api") == Some("pipewire-pulse") || prop("pulse.server.type").is_some();
+		if pulse && prop("pulse.server.type") != Some("unix") {
+			return Err("no local Pulse socket");
+		}
+
+		// On a local socket pipewire-pulse reads Flatpak and Snap IDs from
+		// the peer, then merges the client's properties. As with the PID
+		// below, assume our own clients leave that identity intact.
+		let app = prop("pipewire.access.portal.app_id").filter(|id| !id.is_empty());
+		let flatpak =
+			app.is_some() || prop("pipewire.access") == Some("flatpak") || prop("pipewire.sec.flatpak") == Some("true");
+		if let Some(ours) = &self.flatpak
+			&& flatpak
+		{
+			return Ok(app.ok_or("missing Flatpak app ID")? != ours);
+		}
+		if pulse {
+			if let Some(snap) = prop("pipewire.snap.id") {
+				// snap-policy.c uses "unknown" if the label lookup fails.
+				if matches!(snap, "" | "unknown") {
+					return Err("missing Snap instance name");
+				}
+				return Ok(self.snap.as_deref() != Some(snap));
+			}
+			if flatpak {
+				// Never interpret a sandbox PID in the host namespace.
+				// Newer servers also give us the exact Flatpak instance.
+				// Without its host record we hear even an app we launched.
+				let ancestry = self
+					.instances
+					.as_ref()
+					.zip(prop("pipewire.access.portal.instance_id"))
+					.and_then(|(dir, instance)| flatpak_instance_pid(dir, instance))
+					.and_then(|pid| outside_tree(pid, self.peer, parent));
+				return Ok(ancestry != Some(false));
+			}
+		}
+		if self.flatpak.is_some() {
+			if pulse {
+				return Err("cannot inspect unsandboxed Pulse clients from inside Flatpak");
+			}
+			// Direct connections from our sandbox have its app ID. A host
+			// process's server PID can coincide with our sandbox-local PID.
+			return Ok(true);
+		}
+		if self.peer != std::process::id() {
+			return Err("PipeWire and the recorder use different PID namespaces");
+		}
+
+		// Native PipeWire (including pipewire-alsa) already gives us the
+		// host PID, even for sandboxes. Ignore their namespace-local PID.
+		let owner = if pulse {
+			let reported = pid(prop("application.process.id")).ok_or("missing Pulse application PID")?;
+			if reported == peer {
+				return Err("Pulse reports only the proxy PID");
+			}
+			if reported == self.peer {
+				return Ok(false);
+			}
+			let path = executable(reported).ok_or("cannot inspect Pulse application")?;
+			if let Some(binary) = prop("application.process.binary") {
+				// libpulse can read the same kernel suffix as executable().
+				let binary = binary.strip_suffix(" (deleted)").unwrap_or(binary);
+				if Path::new(&path).file_name().and_then(|name| name.to_str()) != Some(binary) {
+					return Err("Pulse PID and executable disagree");
+				}
+			}
+			reported
+		} else {
+			peer
+		};
+		outside_tree(owner, self.peer, parent).ok_or("cannot verify playback process ancestry")
+	}
+}
+
+fn snap_instance(label: &str) -> Option<&str> {
+	let (instance, _) = label.strip_prefix("snap.")?.split_once('.')?;
+	(!instance.is_empty()).then_some(instance)
+}
+
+fn pid(value: Option<&str>) -> Option<u32> {
+	value?.parse().ok().filter(|&pid| pid > 0)
+}
+
+/// Only reaching init proves the process is outside our tree. An exit,
+/// /proc permission error or overlong chain is inconclusive.
+fn outside_tree(mut pid: u32, us: u32, parent: impl Fn(u32) -> Option<u32>) -> Option<bool> {
+	for _ in 0..MAX_DEPTH {
+		if pid == us {
+			return Some(false);
+		}
+		if pid == 1 {
+			return Some(true);
+		}
+		pid = parent(pid).filter(|&next| next != 0 && next != pid)?;
+	}
+	None
+}
+
 /// A human-readable name for application `id`: the last part of a Flatpak app
 /// id, or the executable's file stem.
 pub(super) fn name(id: &str) -> String {
@@ -202,6 +346,21 @@ fn flatpak_dir() -> Result<PathBuf, Error> {
 	Ok(PathBuf::from(runtime).join(".flatpak"))
 }
 
+/// One instance, without scanning every sandbox for each new client.
+/// The client can supply the key. Only read a numeric instance's PID file.
+fn flatpak_instance_pid(dir: &Path, instance: &str) -> Option<u32> {
+	if instance.is_empty() || !instance.bytes().all(|b| b.is_ascii_digit()) {
+		return None;
+	}
+	let path = dir.join(instance).join("pid");
+	let meta = path.symlink_metadata().ok()?;
+	// At most a decimal u32 and its newline.
+	if !meta.is_file() || meta.len() > u64::from(u32::MAX.ilog10() + 2) {
+		return None;
+	}
+	pid(Some(std::fs::read_to_string(path).ok()?.trim()))
+}
+
 /// The host pids of the live sandboxes of Flatpak app `app` recorded under
 /// `dir`. An app that starts sandboxes of its own, such as a Chromium-based one,
 /// has a record for each.
@@ -270,6 +429,8 @@ pub(super) fn side(channel: &str) -> Option<Side> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	mod system;
 
 	fn props<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<&'a str> {
 		move |key| pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| *value)
@@ -423,6 +584,25 @@ mod tests {
 		record("3", "com.example.Game", u32::MAX);
 		std::fs::create_dir(dir.join("1-private")).unwrap();
 
+		// Only the specified instance counts for system capture, even
+		// when a second copy of the same app belongs to another tree.
+		let recorder = Recorder {
+			peer: us,
+			flatpak: None,
+			snap: None,
+			instances: Some(dir.clone()),
+		};
+		for (instance, included) in [("1", false), ("4", true), ("4/../1", true), ("5", true)] {
+			assert_eq!(
+				recorder.includes(props(&[
+					("pipewire.sec.pid", "4294967295"),
+					("pulse.server.type", "unix"),
+					("pipewire.access.portal.app_id", "com.example.Game"),
+					("pipewire.access.portal.instance_id", instance),
+				])),
+				Ok(included)
+			);
+		}
 		let found = flatpak_sandboxes(&dir, "com.example.Game");
 		std::fs::remove_dir_all(&dir).unwrap();
 		let mut expected = vec![us, parent];
