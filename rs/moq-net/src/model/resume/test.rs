@@ -32,6 +32,52 @@ fn retrying_a_read_yields_and_reopens_the_parked_read() {
 	assert!(!Idle::parked(&idle, (), &task));
 }
 
+#[test]
+fn pending_history_above_known_groups_does_not_budget_old_verdicts() {
+	let history = track::Range {
+		start: track::Start::Time(6700),
+		..Default::default()
+	};
+	let live = track::Range {
+		start: track::Start::Live {
+			min: None,
+			max: Some(Duration::from_secs(1)),
+		},
+		..Default::default()
+	};
+	let ranges = BTreeMap::from([(0, history), (1, live)]);
+	let resolved = BTreeMap::from([(
+		1,
+		Resolved {
+			start: 0,
+			end: None,
+			floored: true,
+		},
+	)]);
+
+	let selected = reader::gap_ranges(&ranges, &resolved);
+	assert_eq!(selected.keys().copied().collect::<Vec<_>>(), [1]);
+
+	let layers = reader::gap_history_layers(&ranges, &resolved, vec![6000], Some(6000));
+	assert_eq!(layers.len(), 1);
+	assert_eq!(
+		layers[0].1.runs(0).collect::<Vec<_>>(),
+		std::iter::once(6000..=u64::MAX).collect::<Vec<_>>()
+	);
+
+	let layers = reader::gap_history_layers(&ranges, &resolved, vec![6000, 8000], Some(8000));
+	assert_eq!(
+		layers[0].1.runs(0).collect::<Vec<_>>(),
+		std::iter::once(6000..=u64::MAX).collect::<Vec<_>>()
+	);
+
+	let layers = reader::gap_history_layers(&ranges, &resolved, vec![8000], Some(8000));
+	assert_eq!(
+		layers[0].1.runs(0).collect::<Vec<_>>(),
+		std::iter::once(0..=u64::MAX).collect::<Vec<_>>()
+	);
+}
+
 /// A route's copy of the track.
 fn copy() -> track::Producer {
 	track::Producer::new(
@@ -11362,6 +11408,59 @@ fn a_held_group_stays_above_the_copies_folds() {
 	assert!(
 		!sub.resumed().copy_folded(0),
 		"the held group stays above the copy's fold"
+	);
+}
+
+/// A pending time start protects the last known group that may contain its time, including after
+/// a newer group arrives beyond that time.
+#[test]
+#[cfg(feature = "async")]
+fn a_pending_history_start_keeps_its_known_time_floor() {
+	let (pool, _routes, source, mut sub) = front_reader();
+	source.anchored();
+	let ranges = session().with_ranges([
+		track::Range {
+			start: track::Start::Live {
+				min: None,
+				max: Some(Duration::from_secs(1)),
+			},
+			..Default::default()
+		},
+		track::Range {
+			start: track::Start::Time(6700),
+			..Default::default()
+		},
+	]);
+	sub.update(ranges).unwrap();
+	for key in [0, 6000] {
+		write(&source, key);
+	}
+	assert!(
+		!sub.resumed().reader().window().resolved_by_key().contains_key(&1),
+		"the history time remains unresolved until its wire placement"
+	);
+	let budget = sub.resumed().reader().gap_budget();
+	assert_eq!(budget.at(0), Duration::from_secs(1));
+	assert_eq!(budget.at(2000), Duration::from_secs(1));
+	assert_eq!(budget.at(6000), Duration::MAX);
+
+	pool.step(Duration::from_secs(1));
+	write(&source, 8000);
+	let budget = sub.resumed().reader().gap_budget();
+	assert_eq!(budget.at(2000), Duration::from_secs(1));
+	assert_eq!(budget.at(6000), Duration::MAX);
+	assert_eq!(budget.at(8000), Duration::MAX);
+	let mut drops = Vec::new();
+	while let Poll::Ready((run, _)) = sub.poll_drop(&kio::Waiter::noop()) {
+		drops.push(run);
+	}
+	assert!(
+		drops.iter().any(|run| run.contains(&2000)),
+		"old verdict is reported: {drops:?}"
+	);
+	assert!(
+		!drops.iter().any(|run| run.contains(&6000)),
+		"history floor protects 6000: {drops:?}"
 	);
 }
 

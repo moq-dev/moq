@@ -9204,6 +9204,15 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && cachedMirror(producer, key, from);
 		};
+		hooks.cachedKeys = (subscriber, start, end) => {
+			if (subscriber.#resume) return subscriber.#resume.cachedKeys(start, end);
+			const producer = subscriber.#state.producer;
+			return producer
+				? cachedIn(producer, start, end).filter((key) => {
+						return cachedSource(producer, key) !== undefined;
+					})
+				: [];
+		};
 		hooks.resetGroup = (subscriber, key, index) => {
 			if (subscriber.#resume) return subscriber.#resume.resetGroup(key, index);
 			const producer = subscriber.#state.producer;

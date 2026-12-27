@@ -8273,6 +8273,47 @@ test("a widened front rejudge preserves an unreturned final gap", async () => {
 	expect(readItems()).toEqual([`gap 2..3 (${StreamCode.NotFound})`, "group 3", "group 4"]);
 });
 
+test("a pending history start protects the group that can still contain its time", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const source = new BroadcastProducer();
+	const copyTrack = timedCopy(source);
+	hooks.receiveTrack(copyTrack.producer);
+	front.serve(source.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe({
+			ranges: [{ start: { live: { min: null, max: Duration.secs(1) } } }, { start: 6700n }],
+		})
+		.ordered();
+	defer(() => {
+		ordered.close();
+		front.consumer.close();
+		source.close();
+	});
+
+	copyTrack.write(0n);
+	await clock.advance(Duration.ZERO);
+	const first = ordered.tryNextItem();
+	expect(first?.kind === "group" && first.group.start).toBe(0n);
+	hooks.dropTrackGroups(copyTrack.producer, 0n, 6001n, staleHole(1_000));
+	copyTrack.write(6000n);
+	await clock.advance(Duration.ZERO);
+	copyTrack.write(8000n);
+	await clock.advance(Duration.ZERO);
+	const items: { kind: "group" | "gap"; start: bigint; end?: bigint }[] = [];
+	for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+		items.push(item.kind === "group" ? { kind: item.kind, start: item.group.start } : item);
+	}
+	expect(items).toContainEqual({ kind: "group", start: 6000n });
+	expect(
+		items.some((item) => item.kind === "gap" && item.end !== undefined && item.start <= 2000n && 2000n < item.end),
+	).toBe(true);
+	expect(
+		items.some((item) => item.kind === "gap" && item.end !== undefined && item.start <= 6000n && 6000n < item.end),
+	).toBe(false);
+});
+
 test("a route switch keeps the track maxAge clamp while the new copy is pending", async () => {
 	const { clock } = manual();
 	const front = new Front();

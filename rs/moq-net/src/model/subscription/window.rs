@@ -270,6 +270,16 @@ impl Budget {
 		}))
 	}
 
+	/// Add budgets for placed runs while retaining the fallback budget for uncovered groups.
+	pub fn with_layers(self, additions: impl IntoIterator<Item = (Duration, Cover)>) -> Self {
+		let (widest, mut layers, unplaced) = match self {
+			Self::Uniform(widest) => (widest, Vec::new(), Vec::new()),
+			Self::Varied(varied) => (varied.widest, varied.layers.clone(), varied.unplaced.clone()),
+		};
+		layers.extend(additions);
+		Self::new(widest, layers, unplaced)
+	}
+
 	/// This budget, each group's no wider than `bound`.
 	pub fn clamped(self, bound: Option<Duration>) -> Self {
 		let Some(bound) = bound else {
@@ -278,10 +288,10 @@ impl Budget {
 		match self {
 			Self::Uniform(budget) => Self::Uniform(budget.min(bound)),
 			Self::Varied(varied) => {
-				if varied.widest <= bound {
+				let widest = varied.widest.min(bound);
+				if varied.widest <= bound && varied.layers.iter().all(|(budget, _)| *budget <= bound) {
 					return Self::Varied(varied);
 				}
-				let widest = varied.widest.min(bound);
 				let all_uniform = varied.layers.iter().all(|(budget, _)| (*budget).min(bound) == widest)
 					&& varied.unplaced.iter().all(|(_, budget)| (*budget).min(bound) == widest);
 				if all_uniform {

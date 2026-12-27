@@ -1581,13 +1581,21 @@ export class Budget {
 		return new Budget({ layers: [], unplaced: [], widest: budget });
 	}
 
+	/** Add budgets for placed runs while retaining the fallback budget for uncovered groups. */
+	withLayers(additions: readonly (readonly [number, readonly Run[]])[]): Budget {
+		if (additions.length === 0) return this;
+		return new Budget({ layers: [...this.layers, ...additions], unplaced: this.unplaced, widest: this.#widest });
+	}
+
 	/** This budget, each group's no wider than `bound`, undefined for none. */
 	clamped(bound: number | undefined): Budget {
-		if (bound === undefined || this.#widest <= bound) return this;
+		if (bound === undefined) return this;
+		const layers = this.layers.map(([budget, runs]) => [Math.min(budget, bound), runs] as const);
+		if (this.#widest <= bound && layers.every(([budget], index) => budget === this.layers[index][0])) return this;
 		return new Budget({
-			layers: this.layers.map(([budget, runs]) => [Math.min(budget, bound), runs] as const),
+			layers,
 			unplaced: this.unplaced.map(([end, budget]) => [end, Math.min(budget, bound)] as const),
-			widest: bound,
+			widest: Math.min(this.#widest, bound),
 		});
 	}
 

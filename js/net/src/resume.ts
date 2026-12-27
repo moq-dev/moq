@@ -54,6 +54,7 @@ import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { type Dispose, type Getter, race, Signal } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import * as broadcast from "./broadcast.ts";
+import { Cover } from "./cover.ts";
 import { Delivered } from "./delivered.ts";
 import { samePlaced } from "./demand.ts";
 import { Dropped, NotFound, Retry, retry, SessionError, StreamCode, StreamError, sessionClosed } from "./error.ts";
@@ -1397,7 +1398,40 @@ class Reader implements ResumeSource {
 	/** Clamped max-age budget for rejudging stale reports against the serving copy's bound. */
 	gapBudget(): Budget {
 		this.sync();
-		const budget = this.#readerBudget().clamped(this.maxAgeBound());
+		const window = this.#window();
+		const resolved = window.resolved();
+		const latest = this.latest();
+		const ranges = new Map(
+			this.#ranges().flatMap((range, index) => {
+				const time = rangeTime(range);
+				return resolved[index] !== undefined || time === undefined ? [[BigInt(index), range] as const] : [];
+			}),
+		);
+		const pending = this.#ranges().flatMap((range, index) => {
+			const time = rangeTime(range);
+			return resolved[index] === undefined && time !== undefined ? [time] : [];
+		});
+		const latestPending = pending.reduce((found, time) => max(found, time), 0n);
+		const groups = pending.length > 0 ? this.cachedKeys(0n, latestPending + 1n) : [];
+		const layers = this.#ranges().flatMap((range, index) => {
+			const time = rangeTime(range);
+			if (resolved[index] !== undefined || time === undefined) return [];
+			let low = 0;
+			let high = groups.length;
+			while (low < high) {
+				const middle = low + ((high - low) >> 1);
+				if (groups[middle] <= time) low = middle + 1;
+				else high = middle;
+			}
+			let floor = low === 0 ? 0n : groups[low - 1];
+			if (latest !== undefined && latest <= time) floor = max(floor, latest);
+			const end = range.end === undefined ? UNBOUNDED : range.end + 1n;
+			if (floor >= end) return [];
+			const cover = new Cover();
+			cover.add(floor, end, 1);
+			return [[NO_MAX_DELAY, cover.runs()] as const];
+		});
+		const budget = window.budgetOf(ranges).withLayers(layers).clamped(this.maxAgeBound());
 		this.#lastGapBudget = budget;
 		return budget;
 	}
@@ -1920,6 +1954,12 @@ class Reader implements ResumeSource {
 			if (group) return this.#handOut(copy, group);
 		}
 		return undefined;
+	}
+
+	cachedKeys(start: bigint, end: bigint): bigint[] {
+		const keys = this.#copies.flatMap((copy) => hooks.cachedKeys(copy.sub, start, end));
+		keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+		return keys.filter((key, index) => index === 0 || key !== keys[index - 1]);
 	}
 
 	/**

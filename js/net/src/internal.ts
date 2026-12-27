@@ -1113,6 +1113,8 @@ export interface ResumeSource {
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
+	/** The sorted keys of groups still cached by one of this reader's copies in `[start, end)`. */
+	cachedKeys(start: bigint, end: bigint): bigint[];
 	/** As `hooks.resetGroup`, from the newest of this reader's copies that holds one. */
 	resetGroup(key: bigint, index: number): GroupConsumer | undefined;
 	/** As `hooks.shownPast`, across this reader's copies. */
@@ -2016,6 +2018,8 @@ interface Hooks {
 	failedLive: (subscriber: Subscriber) => ReadonlySet<bigint>;
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
+	/** The sorted keys of groups the subscriber's track still caches in `[start, end)`. */
+	cachedKeys: (subscriber: Subscriber, start: bigint, end: bigint) => bigint[];
 	/**
 	 * A fresh read handle on a group reset short whose copy still holds frame `index` whole, for a
 	 * read already in the group to continue: it reads the frames that arrived before the reset,
