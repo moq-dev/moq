@@ -1,7 +1,7 @@
 //! Node clones share locks and stream queues. Use the short input prefix as the
 //! exact state key and replay it into a fresh node for each observation.
 
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine};
 
 use super::*;
 
@@ -217,6 +217,14 @@ impl Machine for Turnover {
 		Ok(())
 	}
 
+	/// Work waits only where a flush is due, and one flush does all of it.
+	fn invariant(&self) -> Result<(), &'static str> {
+		match !self.unflushed || self.pending() {
+			true => Ok(()),
+			false => Err("Flushed"),
+		}
+	}
+
 	fn events(&self, out: &mut Vec<Input>) {
 		out.extend(self.old.first());
 		out.extend(self.new.first());
@@ -227,16 +235,6 @@ impl Machine for Turnover {
 
 	fn quiet(&self) -> Result<(), &'static str> {
 		Ok(())
-	}
-}
-
-impl Fair for Turnover {
-	type Class = ();
-
-	fn fairness(&self, event: &Input, _: &Self, out: &mut Vec<Fairness<()>>) {
-		if *event == Flush {
-			out.push(Fairness::Weak(()));
-		}
 	}
 }
 
@@ -272,7 +270,7 @@ fn turnover() {
 			.cover("turnover after the old session closed", |s| {
 				s.trace == [old[0], old[1], CloseOld, Connect, Offer, Snapshot, Flush]
 			})
-			.live(&[Property::settles("Flushed", |s: &Turnover| !s.unflushed)])
+			.check()
 			.unwrap();
 	}
 }

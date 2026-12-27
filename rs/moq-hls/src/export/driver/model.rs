@@ -1,8 +1,8 @@
-//! Exhaustively run the real [`Driver`] under an executor that polls it only once woken, with the
-//! export's task shapes: a catalog watcher among the leads that starts a rendition's media watcher
-//! through its own spawner, a rendition holding that watcher's [`Owner`] and a spawner, a
-//! broadcaster holding the root spawner and the catalog watcher, and a recording cursor holding the
-//! rendition.
+//! Exhaustively run the real [`Driver`](super::Driver) on klaw's executor, which polls it only once
+//! woken and with a new waker each time, with the export's task shapes: a catalog watcher among the
+//! leads that starts a rendition's media watcher through its own spawner, a rendition holding that
+//! watcher's [`Owner`] and a spawner, a broadcaster holding the root spawner and the catalog
+//! watcher, and a recording cursor holding the rendition.
 //!
 //! The resized media and the catalog reconfiguring for it are separate tracks, arriving in either
 //! order. Whenever both are ready while the broadcaster lives, the catalog watcher retires the
@@ -10,16 +10,15 @@
 //! the media watcher's to hold until the retire hands it over, which
 //! `a_resize_ahead_of_the_catalog_hands_over_in_every_order` checks through the real listing.
 //! The driver never finishes while a cursor keeps a rendition's media flowing; and once every
-//! owner drops, it finishes (`klaw::live`, weakly fair polls), so no task strands and no wakeup is
-//! lost.
+//! owner drops, it stays woken until it finishes, so no task strands and no wakeup is lost.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Poll, Wake, Waker};
+use std::task::Poll;
 
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine, TaskId, Tasks};
 
-use super::{Driver, Owner, Spawner};
+use super::{Owner, Spawner};
 
 /// What the publisher has sent: the catalog's version and the media.
 #[derive(Clone, Copy, Debug, Default)]
@@ -63,14 +62,6 @@ struct Log {
 	broken: Option<&'static str>,
 }
 
-struct Waked(AtomicBool);
-
-impl Wake for Waked {
-	fn wake(self: Arc<Self>) {
-		self.0.store(true, Ordering::SeqCst);
-	}
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Op {
 	/// The catalog lists the rendition.
@@ -106,11 +97,10 @@ const OPS: [Op; 8] = [
 	Op::Poll,
 ];
 
-/// The export, its driver, and the executor's waker.
+/// The export, and the executor running its driver.
 struct World {
-	driver: Driver,
-	waked: Arc<Waked>,
-	waiter: kio::Waiter,
+	tasks: Tasks<'static>,
+	driver: TaskId,
 	env: kio::Producer<Env>,
 	log: Arc<Mutex<Log>>,
 	/// The broadcaster's spawner, catalog watcher, and rendition set.
@@ -119,7 +109,6 @@ struct World {
 	cursor: Option<Arc<Rendition>>,
 	/// A cursor took a rendition; one is enough.
 	recorded: bool,
-	ready: bool,
 }
 
 /// The catalog watcher: builds the rendition when the catalog lists it, starting its media
@@ -194,23 +183,21 @@ fn media(
 impl World {
 	fn new() -> Self {
 		let (spawner, driver) = Spawner::new();
-		let waked = Arc::new(Waked(AtomicBool::new(true)));
-		let waiter = kio::Waiter::new(Waker::from(waked.clone()));
+		let mut tasks = Tasks::new();
+		let driver = tasks.spawn(driver.run());
 		let env = kio::Producer::new(Env::default());
 		let log = Arc::new(Mutex::new(Log::default()));
 		let set = Arc::new(Mutex::new(None));
 		let lead = spawner.lead(catalog(spawner.clone(), env.consume(), set.clone(), log.clone()));
 		Self {
+			tasks,
 			driver,
-			waked,
-			waiter,
 			env,
 			log,
 			broadcaster: Some((spawner, lead)),
 			set,
 			cursor: None,
 			recorded: false,
-			ready: false,
 		}
 	}
 
@@ -255,18 +242,15 @@ impl World {
 				self.log.lock().unwrap().unfollowed = true;
 			}
 			Op::Poll => {
-				if self.ready || !self.waked.0.swap(false, Ordering::SeqCst) {
-					return Err(Disabled);
-				}
 				self.log.lock().unwrap().polled.clear();
-				self.ready = self.driver.poll(&self.waiter).is_ready();
+				let ready = self.tasks.poll(self.driver)?.is_ready();
 				let mut log = self.log.lock().unwrap();
 				if log.polled.windows(2).any(|pair| !pair[0] && pair[1]) {
 					log.broken.get_or_insert("LeadsFirst");
 				}
 				// A recording keeps its rendition's media flowing until its track ends.
 				let flowing = (self.cursor.as_ref()).is_some_and(|r| !r.shared.ended.load(Ordering::SeqCst));
-				if self.ready && flowing {
+				if ready && flowing {
 					log.broken.get_or_insert("CursorKeepsMediaFlowing");
 				}
 			}
@@ -285,7 +269,6 @@ struct Model {
 	ready: bool,
 	/// See [`Log::ahead`].
 	ahead: bool,
-	broken: Option<&'static str>,
 }
 
 impl Machine for Model {
@@ -309,15 +292,17 @@ impl Machine for Model {
 		let next = cx.mutate();
 		next.ops.push(op);
 		next.released = world.broadcaster.is_none() && world.cursor.is_none();
-		next.ready = world.ready;
+		next.ready = world.tasks.all_done();
 		let log = world.log.lock().unwrap();
 		next.ahead = log.ahead;
-		next.broken = log.broken;
+		let released = next.released;
+		cx.rule(log.broken.map_or(Ok(()), Err));
+		// What the publisher still sends must not be what wakes it. Every step grows `ops`, so a
+		// driver always woken until it finishes does finish.
+		if released {
+			cx.rule(world.tasks.check_stuck());
+		}
 		Ok(())
-	}
-
-	fn invariant(&self) -> Result<(), &'static str> {
-		self.broken.map_or(Ok(()), Err)
 	}
 
 	fn events(&self, out: &mut Vec<Op>) {
@@ -327,25 +312,6 @@ impl Machine for Model {
 	fn quiet(&self) -> Result<(), &'static str> {
 		Ok(())
 	}
-}
-
-impl Fair for Model {
-	type Class = ();
-
-	/// The executor polls a woken driver eventually; the publisher and the owners promise nothing.
-	fn fairness(&self, op: &Op, _: &Self, out: &mut Vec<Fairness<()>>) {
-		if *op == Op::Poll {
-			out.push(Fairness::Weak(()));
-		}
-	}
-}
-
-fn drains() -> [Property<'static, Model>; 1] {
-	[Property::leads_to(
-		"Drains",
-		|m: &Model| m.released,
-		|m: &Model| m.ready,
-	)]
 }
 
 #[test]
@@ -376,7 +342,7 @@ fn the_driver_drains_and_leads_first() {
 			matches!((at(Op::Record), at(Op::Drop), at(Op::Unrecord)), (Some(r), Some(d), Some(u)) if r < d && d < u)
 				&& m.ready
 		})
-		.live(&drains())
+		.check()
 		.unwrap()
 		.stats;
 	assert!(stats.distinct > 1_000, "{stats:?}");

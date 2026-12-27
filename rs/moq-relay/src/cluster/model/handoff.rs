@@ -7,7 +7,7 @@ use crate::{
 };
 use futures_util::{FutureExt, StreamExt};
 use kio::clock::sim::{idle, run_seeded, spawn};
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine, Property};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -150,17 +150,6 @@ impl Machine for Handoff {
 	}
 }
 
-impl Fair for Handoff {
-	type Class = Event;
-
-	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<Event>>) {
-		// The peer eventually answers unless shutdown interrupts SETUP.
-		if matches!(event, Accept | Settle) {
-			out.push(Fairness::Weak(*event));
-		}
-	}
-}
-
 #[test]
 fn dial_replacement_and_shutdown() {
 	// The full relay futures need the same stack as the other simulated dial tests.
@@ -168,11 +157,18 @@ fn dial_replacement_and_shutdown() {
 		.stack_size(32 * 1024 * 1024)
 		.spawn(|| {
 			klaw::checker(Handoff::default())
-				.live(&[
-					Property::<Handoff>::leads_to("old session leaves", |s| s.history.contains(&Rotate), |s| s.retired),
-					Property::<Handoff>::leads_to(
+				.properties(&[
+					// At the latest once the peer answered, shutdown began, and both settled.
+					Property::leads_to_within(
+						"old session leaves",
+						3,
+						|s: &Handoff| s.history.contains(&Rotate),
+						|s| s.retired,
+					),
+					Property::leads_to_within(
 						"dial supervisor and drain finish",
-						|s| s.history.contains(&Start),
+						1,
+						|s: &Handoff| s.history.contains(&Start),
 						|s| s.drained,
 					),
 				])

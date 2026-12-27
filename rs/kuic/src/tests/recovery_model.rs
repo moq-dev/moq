@@ -1,9 +1,9 @@
 //! Check the actual alarm, probe transmission and ACK path across a finite outage.
-//! After the link recovers, time and packet delivery are weakly fair.
+//! Restoring the link is the one step it takes to recover, after any number of drops.
 
 use super::*;
 use crate::path::Id;
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Action {
@@ -68,19 +68,10 @@ impl Machine for Recovery {
 	}
 }
 
-impl Fair for Recovery {
-	type Class = ();
-	fn fairness(&self, e: &Action, _: &Self, out: &mut Vec<Fairness<()>>) {
-		if *e == Action::Restore {
-			out.push(Fairness::Weak(()));
-		}
-	}
-}
-
 #[test]
 fn pto_rearms_until_recovery() {
 	klaw::checker(Recovery::default())
 		.cover("recovery after every drop", |s| s.acknowledged && s.actions.len() == 4)
-		.live(&[Property::eventually("Acked", |s: &Recovery| s.acknowledged)])
+		.properties(&[Property::recoverable_within("Acked", 1, |s: &Recovery| s.acknowledged)])
 		.unwrap();
 }

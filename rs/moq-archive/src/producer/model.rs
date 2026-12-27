@@ -55,9 +55,8 @@ struct Archive {
 	running: bool,
 	reader: Reader,
 	healthy: bool,
-	// Actual stored position and the first position committed before a crash.
+	/// The stored end position.
 	end: Option<u64>,
-	original: Option<u64>,
 	assumption: Assumption,
 	media: bool,
 }
@@ -70,6 +69,14 @@ enum Assumption {
 }
 
 impl Archive {
+	/// Every end position a writer can store, each checked to survive a crash.
+	const ENDS: [u64; 3] = [0, 4, 5];
+
+	/// The recorder crashed once `end` was committed.
+	fn committed(&self, end: u64) -> bool {
+		!self.running && self.durable == Prefix::TrackEnd && self.end == Some(end)
+	}
+
 	fn marker(&self) -> Option<End> {
 		if self.listed < Prefix::TrackEnd {
 			return None;
@@ -108,11 +115,7 @@ impl Machine for Archive {
 				};
 			}
 			Step::Crash if !self.healthy && self.running && self.durable < BroadcastEnd => {
-				let next = cx.mutate();
-				next.running = false;
-				if self.durable == TrackEnd && self.original.is_none() {
-					next.original = self.end;
-				}
+				cx.mutate().running = false;
 			}
 			Step::Restart(finish) if !self.running => {
 				// Before a clean track end the source may resume recording.
@@ -165,12 +168,16 @@ impl Machine for Archive {
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
+		if self.end.is_some_and(|end| !Self::ENDS.contains(&end)) {
+			return Err("UnlistedEnd");
+		}
 		if let Reader::Ended(group) = self.reader
 			&& (self.listed != Prefix::BroadcastEnd || Some(group) != self.end)
 		{
 			return Err("NoInventedContent");
 		}
-		if self.media && self.end.is_some_and(|end| end < 4) && self.original.is_none() {
+		// An overwrite breaks this too, but is there to break `CommittedEndPreserved`.
+		if self.media && self.end.is_some_and(|end| end < 4) && self.assumption != Assumption::Overwrite {
 			return Err("EndCoversMedia");
 		}
 		Ok(())
@@ -216,13 +223,14 @@ fn committed_end_survives_crash() {
 			assumption,
 			media: false,
 			end: None,
-			original: None,
 		})
-		.live(&[Property::leads_to(
-			"CommittedEndPreserved",
-			|s: &Archive| s.original.is_some(),
-			|s| matches!(s.reader, Reader::Ended(group) if Some(group) == s.original),
-		)])
+		.live(&Archive::ENDS.map(|end| {
+			Property::leads_to(
+				"CommittedEndPreserved",
+				move |s: &Archive| s.committed(end),
+				move |s| s.reader == Reader::Ended(end),
+			)
+		}))
 	};
 	check(Assumption::Normal).unwrap();
 	let klaw::Error::Violation(hidden) = check(Assumption::HiddenMedia).unwrap_err() else {

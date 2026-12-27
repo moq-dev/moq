@@ -1,7 +1,7 @@
 //! Give each flush to an uncoalesced reference reader and a slow writer.
 //! The latter may send any prefix before the next flush or mute.
 
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine, Property};
 
 use super::*;
 
@@ -284,16 +284,6 @@ impl Machine for Model {
 	}
 }
 
-impl Fair for Model {
-	type Class = ();
-
-	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<()>>) {
-		if *event == Event::Pop {
-			out.push(Fairness::Weak(()));
-		}
-	}
-}
-
 /// A flush can overflow RAW. Only a later flush converts it, and then
 /// only if the writer hasn't made enough room for the incoming revision.
 #[test]
@@ -356,8 +346,15 @@ fn coalesced_snapshots() {
 				s.trace == [Flush(1), Pop, Flush(2), Pop] && s.pending
 			});
 		}
+		// Each push takes at most a flush and a pop, as coalescing sends no more than was pushed.
+		// The first flush is what left work.
 		checker
-			.live(&[Property::settles("Drains", |s: &Model| !s.pending)])
+			.properties(&[Property::leads_to_within(
+				"Drains",
+				2 * script.len() - 1,
+				|s: &Model| s.pending,
+				|s| !s.pending,
+			)])
 			.unwrap();
 	}
 }

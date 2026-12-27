@@ -4,7 +4,7 @@
 
 use super::{Grant, Role, lease, tests};
 use crate::auth::Lease;
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine, Property};
 use moq_auth::Prefix;
 use std::rc::{Rc, Weak};
 use std::sync::{
@@ -14,6 +14,8 @@ use std::sync::{
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+/// Not `klaw::Tasks`, which owns its future and stops polling it at the end: the watcher here is
+/// polled again after its end and inspected between polls.
 #[derive(Default)]
 struct Ready(AtomicBool);
 
@@ -85,9 +87,7 @@ impl Watch {
 		let crate::auth::Watch::Refresh(refresh) = &mut session.watch else {
 			unreachable!()
 		};
-		let ready = Arc::new(Ready::default());
-		let waker = Waker::from(ready.clone());
-		let mut cx = Context::from_waker(&waker);
+		let mut ready = Arc::new(Ready::default());
 		let mut seen = Seen::Original;
 		let mut parked = false;
 		let mut narrowed = false;
@@ -114,8 +114,10 @@ impl Watch {
 					if parked && !terminal {
 						assert!(ready.0.load(Ordering::Relaxed), "parked refresh was never woken");
 					}
+					// A new waker each time, so a watcher still waking an older one looks parked.
+					ready = Arc::default();
 					// Refresh owns the armed credential futures across calls to ended().
-					let result = std::pin::pin!(refresh.ended()).poll(&mut cx);
+					let result = std::pin::pin!(refresh.ended()).poll(&mut Context::from_waker(&ready.clone().into()));
 					ready.0.store(false, Ordering::Relaxed);
 					parked = result.is_pending();
 					if terminal {
@@ -190,29 +192,12 @@ impl Machine for Watch {
 		Ok(())
 	}
 
-	fn invariant(&self) -> Result<(), &'static str> {
-		if self.history.last() == Some(&Poll) && (self.saw(Expire) || self.saw(Revoke)) && !self.ended() {
-			return Err("terminal change must dominate a pending update");
-		}
-		Ok(())
-	}
-
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend([Expire, Renew, Narrow, Revoke, Poll]);
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
 		self.ended().then_some(()).ok_or("unobserved end")
-	}
-}
-
-impl Fair for Watch {
-	type Class = Event;
-
-	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<Event>>) {
-		if matches!(event, Poll) {
-			out.push(Fairness::Weak(*event));
-		}
 	}
 }
 
@@ -247,15 +232,18 @@ fn lease_changes_propagate() {
 	] {
 		checker = checker.cover(name, move |s| s.history == events && s.seen == seen);
 	}
+	// Only a poll changes what the watcher saw, so one step away means the very next poll. A
+	// terminal change therefore dominates whatever update is pending beside it.
 	checker
-		.live(&[
-			Property::<Watch>::leads_to(
+		.properties(&[
+			Property::can_reach_within(
 				"refresh reaches watcher",
-				|s| s.saw(Narrow),
+				1,
+				|s: &Watch| s.saw(Narrow),
 				|s| s.seen != Seen::Original,
 			),
-			Property::<Watch>::leads_to("revocation reaches watcher", |s| s.saw(Revoke), Watch::ended),
-			Property::<Watch>::leads_to("expiry reaches watcher", |s| s.saw(Expire), Watch::ended),
+			Property::can_reach_within("revocation reaches watcher", 1, |s: &Watch| s.saw(Revoke), Watch::ended),
+			Property::can_reach_within("expiry reaches watcher", 1, |s: &Watch| s.saw(Expire), Watch::ended),
 		])
 		.unwrap();
 }

@@ -25,8 +25,8 @@ Run the [send-credit checks](../src/transport/open/model.rs) with the async sess
 quest gate just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
 ```
 
-The five `send_credit*` tests run the queue and cursor through exhaustive search and weakly
-fair liveness checks. They pin the distinct-state counts for the base, priority, two-stream,
+The five `send_credit*` tests run the queue and cursor through exhaustive search. Every
+step raises a measure, so each schedule ends, and must end with nothing left to do. They pin the distinct-state counts for the base, priority, two-stream,
 live and mixed-range configurations. The witnesses cover preemption, waiting, give-back and
 blocking behind a live stream.
 
