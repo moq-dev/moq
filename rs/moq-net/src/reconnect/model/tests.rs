@@ -1,17 +1,16 @@
 use super::{Event::*, *};
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 impl Machine for Model {
 	type Event = Event;
-	type Output = Write;
 
-	fn step(&mut self, event: Event, out: &mut Vec<Write>) -> Result<(), Disabled> {
-		out.extend(self.step(event));
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		if let Some(write) = cx.mutate().step(event) {
+			cx.emit(|| write);
+		}
 		Ok(())
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<Event>) {
 		self.events(out);
 	}
@@ -22,7 +21,7 @@ impl Explore for Model {
 #[test]
 fn a_failed_probe_signature_can_be_retried() {
 	let trace = klaw::checker(Model::new(Restart::Redial, true))
-		.find(|m, _| {
+		.find(|m| {
 			matches!(
 				m.live().and_then(|l| l.probe.as_ref()).map(|p| &p.state),
 				Some(Probing::Signing { .. })
@@ -38,7 +37,7 @@ fn a_failed_probe_signature_can_be_retried() {
 			let mut enabled = Vec::new();
 			model.events(&mut enabled);
 			assert!(enabled.contains(&event));
-			let write = model.step(event);
+			let write = Model::step(&mut model, event);
 			if event == Probed(true) {
 				assert!(matches!(write, Some(Write::Migrating(0, _))));
 			} else {

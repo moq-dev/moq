@@ -2,7 +2,7 @@
 //! the budget of a hole held for placement or for the first START.
 
 use super::*;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Shed {
@@ -74,18 +74,17 @@ impl Shed {
 
 impl Machine for Shed {
 	type Event = (bool, Option<u64>);
-	type Output = ();
-	fn step(&mut self, event: Self::Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		if self.initial.is_some() {
-			self.retuned.push(event.1);
+
+	fn step(&self, event: Self::Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		if next.initial.is_some() {
+			next.retuned.push(event.1);
 		}
-		let (resolved, asked) = *self.initial.get_or_insert(event);
-		kio::clock::sim::run_seeded(0, self.replay(resolved, asked));
+		let (resolved, asked) = *next.initial.get_or_insert(event);
+		kio::clock::sim::run_seeded(0, next.replay(resolved, asked));
 		Ok(())
 	}
-}
 
-impl Explore for Shed {
 	fn quiet(&self) -> Result<(), &'static str> {
 		if self.retuned.len() == 2 {
 			Ok(())
@@ -109,6 +108,6 @@ impl Explore for Shed {
 
 #[test]
 fn lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age() {
-	let stats = klaw::checker(Shed::default()).check().unwrap();
+	let stats = klaw::checker(Shed::default()).check().unwrap().stats;
 	assert_eq!(stats.distinct, 1 + 6 * (1 + 3 + 9));
 }

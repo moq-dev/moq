@@ -5,7 +5,7 @@
 //! end commits the source never continues it (that would revoke the end).
 use super::{Config, Held, Seal, resume, seal, track};
 use crate::layout::{At, End};
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 use object_store::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,31 +86,32 @@ impl Archive {
 
 impl Machine for Archive {
 	type Event = Step;
-	type Output = ();
 
-	fn step(&mut self, event: Step, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Step, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		use Prefix::*;
 		match event {
 			Step::Write if self.running && self.durable < BroadcastEnd => {
-				self.durable = self.durable.advance();
-				if self.durable == Media {
-					self.media = true;
+				let next = cx.mutate();
+				next.durable = self.durable.advance();
+				if next.durable == Media {
+					next.media = true;
 				}
-				if self.durable == TrackEnd {
-					self.end = Some(5);
+				if next.durable == TrackEnd {
+					next.end = Some(5);
 				}
 			}
 			Step::Publish if self.listed < self.durable => {
-				self.listed = if !self.media && self.listed == Info {
+				cx.mutate().listed = if !self.media && self.listed == Info {
 					TrackEnd
 				} else {
 					self.listed.advance()
 				};
 			}
 			Step::Crash if !self.healthy && self.running && self.durable < BroadcastEnd => {
-				self.running = false;
+				let next = cx.mutate();
+				next.running = false;
 				if self.durable == TrackEnd && self.original.is_none() {
-					self.original = self.end;
+					next.original = self.end;
 				}
 			}
 			Step::Restart(finish) if !self.running => {
@@ -137,22 +138,27 @@ impl Machine for Archive {
 							{
 								return Err(Disabled);
 							}
-							self.end = Some(at.group);
-							self.durable = TrackEnd;
+							let next = cx.mutate();
+							next.end = Some(at.group);
+							next.durable = TrackEnd;
 						}
 					}
 				}
-				self.running = true;
+				cx.mutate().running = true;
 			}
-			Step::ReadError if !self.healthy && self.reader == Reader::Following => self.reader = Reader::Closed,
-			Step::Open if self.reader == Reader::Closed && self.listed >= Info => self.reader = Reader::Following,
+			Step::ReadError if !self.healthy && self.reader == Reader::Following => {
+				cx.mutate().reader = Reader::Closed;
+			}
+			Step::Open if self.reader == Reader::Closed && self.listed >= Info => {
+				cx.mutate().reader = Reader::Following;
+			}
 			Step::Refresh if self.reader == Reader::Following => {
 				let end = crate::consumer::replay_end(self.listed == BroadcastEnd, self.marker());
 				if let Some(End::Finish(at)) = end {
-					self.reader = Reader::Ended(at.group);
+					cx.mutate().reader = Reader::Ended(at.group);
 				}
 			}
-			Step::Heal if !self.healthy => self.healthy = true,
+			Step::Heal if !self.healthy => cx.mutate().healthy = true,
 			_ => return Err(Disabled),
 		}
 		Ok(())
@@ -169,9 +175,7 @@ impl Machine for Archive {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Archive {
 	fn events(&self, out: &mut Vec<Step>) {
 		use Step::*;
 		out.extend([
@@ -193,11 +197,10 @@ impl Explore for Archive {
 
 impl Fair for Archive {
 	type Class = Step;
-	fn fairness(&self, step: &Step) -> Option<Step> {
-		(!matches!(step, Step::Crash | Step::ReadError)).then_some(*step)
-	}
-	fn strong(_: &Step) -> bool {
-		false
+	fn fairness(&self, step: &Step, _: &Self, out: &mut Vec<Fairness<Step>>) {
+		if !matches!(step, Step::Crash | Step::ReadError) {
+			out.push(Fairness::Weak(*step));
+		}
 	}
 }
 
@@ -215,24 +218,22 @@ fn committed_end_survives_crash() {
 			end: None,
 			original: None,
 		})
-		.exact()
 		.live(&[Property::leads_to(
 			"CommittedEndPreserved",
 			|s: &Archive| s.original.is_some(),
 			|s| matches!(s.reader, Reader::Ended(group) if Some(group) == s.original),
 		)])
-		.map_err(Box::new)
 	};
 	check(Assumption::Normal).unwrap();
-	let klaw::Error::Violation(hidden) = *check(Assumption::HiddenMedia).unwrap_err() else {
+	let klaw::Error::Violation(hidden) = check(Assumption::HiddenMedia).unwrap_err() else {
 		panic!("missed hidden media")
 	};
 	assert_eq!(hidden.rule, "EndCoversMedia");
-	let klaw::Error::Violation(v) = *check(Assumption::Overwrite).unwrap_err() else {
+	let klaw::Error::Violation(v) = check(Assumption::Overwrite).unwrap_err() else {
 		panic!("missed lost end")
 	};
 	assert_eq!(v.rule, "CommittedEndPreserved");
-	assert!(v.cycle.is_some());
+	assert!(v.cycle().is_some());
 }
 
 #[test]

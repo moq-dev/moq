@@ -118,7 +118,7 @@ impl History for Spans {
 	type Event = Op;
 	type Observation = Vec<Span>;
 
-	fn replay(&self, ops: &[Op]) -> Result<Self::Observation, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Self::Observation, Disabled> {
 		replay(ops, self.timed).ok_or(Disabled)
 	}
 
@@ -162,7 +162,7 @@ impl History for Spans {
 #[test]
 #[cfg_attr(miri, ignore = "replays tens of thousands of histories")]
 fn spans_never_overlap() {
-	let stats = klaw::history(Spans { timed: true }, 4).check().unwrap();
+	let stats = klaw::history(Spans { timed: true }).up_to(4).check().unwrap().stats;
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -193,7 +193,7 @@ fn only_a_received_group_shares_the_next_start() {
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of histories")]
 fn scale_less_spans_never_overlap() {
-	let stats = klaw::history(Spans { timed: false }, 4).check().unwrap();
+	let stats = klaw::history(Spans { timed: false }).up_to(4).check().unwrap().stats;
 	assert!(stats.distinct > 100, "{stats:?}");
 }
 

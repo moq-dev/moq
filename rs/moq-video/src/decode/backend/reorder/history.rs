@@ -26,7 +26,7 @@ impl History for Order {
 		]);
 	}
 
-	fn replay(&self, ops: &[Op]) -> Result<Self::Observation, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Self::Observation, Disabled> {
 		let mut reorder = Reorder::default();
 		let mut ready = VecDeque::new();
 		let mut expected = Vec::new();
@@ -76,5 +76,5 @@ impl History for Order {
 #[test]
 fn presentation_order() {
 	// A sequence, two inverted pictures, a shallower sequence and its first push.
-	klaw::history(Order, 5).check().unwrap();
+	klaw::history(Order).up_to(5).check().unwrap();
 }

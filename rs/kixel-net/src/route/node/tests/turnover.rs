@@ -1,7 +1,7 @@
 //! Node clones share locks and stream queues. Use the short input prefix as the
 //! exact state key and replay it into a fresh node for each observation.
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 use super::*;
 
@@ -198,37 +198,31 @@ impl Turnover {
 
 impl Machine for Turnover {
 	type Event = Input;
-	type Output = &'static str;
 
-	fn step(&mut self, input: Input, out: &mut Vec<Self::Output>) -> Result<(), Disabled> {
+	fn step(&self, input: Input, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
 		if input != Flush {
-			let stream = if self.old.first() == Some(&input) {
-				&mut self.old
+			let stream = if next.old.first() == Some(&input) {
+				&mut next.old
 			} else {
-				&mut self.new
+				&mut next.new
 			};
 			*stream = &stream[1..];
 		}
-		self.trace.push(input);
-		match self.check() {
-			Ok(unflushed) => self.unflushed = unflushed,
-			Err(rule) => out.push(rule),
+		next.trace.push(input);
+		match next.check() {
+			Ok(unflushed) => next.unflushed = unflushed,
+			Err(rule) => cx.rule(Err(rule)),
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Turnover {
 	fn events(&self, out: &mut Vec<Input>) {
 		out.extend(self.old.first());
 		out.extend(self.new.first());
 		if self.pending() {
 			out.push(Flush);
 		}
-	}
-
-	fn transition(&self, _: &Input, _: &Self, out: &[Self::Output]) -> Result<(), &'static str> {
-		out.first().map_or(Ok(()), |rule| Err(*rule))
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -239,12 +233,10 @@ impl Explore for Turnover {
 impl Fair for Turnover {
 	type Class = ();
 
-	fn fairness(&self, event: &Input) -> Option<()> {
-		(*event == Flush).then_some(())
-	}
-
-	fn strong(_: &()) -> bool {
-		false
+	fn fairness(&self, event: &Input, _: &Self, out: &mut Vec<Fairness<()>>) {
+		if *event == Flush {
+			out.push(Fairness::Weak(()));
+		}
 	}
 }
 
@@ -275,12 +267,12 @@ fn turnover() {
 		};
 		assert!(!init.check().unwrap());
 		klaw::checker(init.clone())
-			.find(|s, _| s.unflushed)
+			.find(|s| s.unflushed)
 			.unwrap()
 			.expect("pending work");
 		for prefix in [witness, &[old[0], old[1], CloseOld, Connect, Offer, Snapshot, Flush]] {
 			klaw::checker(init.clone())
-				.find(|s, _| s.trace == prefix)
+				.find(|s| s.trace == prefix)
 				.unwrap()
 				.expect("turnover witness");
 		}

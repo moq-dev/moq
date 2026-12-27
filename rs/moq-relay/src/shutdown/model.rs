@@ -10,7 +10,7 @@ use crate::{
 	session,
 };
 use futures_util::FutureExt;
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 use moq_tokio::connection::Observation;
 use std::time::Duration;
 
@@ -162,9 +162,8 @@ impl Drain {
 
 impl Machine for Drain {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.drained || self.saw(event) {
 			return Err(Disabled);
 		}
@@ -177,13 +176,12 @@ impl Machine for Drain {
 			}
 			_ => {}
 		}
-		self.history.push(event);
-		self.drained = self.replay();
+		let next = cx.mutate();
+		next.history.push(event);
+		next.drained = next.replay();
 		Ok(())
 	}
-}
 
-impl Explore for Drain {
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend([Replace, Retire, Start, Deadline, Close, Report, Respond, Leave]);
 	}
@@ -199,12 +197,10 @@ impl Fair for Drain {
 	// The runtime advances time and services dial cancellation, close and end
 	// reporting. A client need never leave voluntarily before the deadline, and a
 	// stalled response need never end.
-	fn fairness(&self, event: &Event) -> Option<Event> {
-		(*event != Respond && (*event != Close || self.saw(Deadline))).then_some(*event)
-	}
-
-	fn strong(_: &Event) -> bool {
-		false
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<Event>>) {
+		if *event != Respond && (*event != Close || self.saw(Deadline)) {
+			out.push(Fairness::Weak(*event));
+		}
 	}
 }
 
@@ -216,7 +212,6 @@ fn replacement_and_drain() {
 	let _entered = runtime.enter();
 	kio::clock::Manual::new().install(runtime.handle());
 	klaw::checker(Drain::default())
-		.exact()
 		.live(&[Property::<Drain>::leads_to(
 			"shutdown completes",
 			|s| s.saw(Start),
@@ -231,10 +226,7 @@ fn replacement_and_drain() {
 		&[Replace, Retire, Start, Close, Report, Respond, Leave][..],
 		&[Replace, Retire, Start, Respond, Close, Leave, Report][..],
 	] {
-		let mut drain = Drain::default();
-		for &event in schedule {
-			drain.step(event, &mut Vec::new()).unwrap();
-		}
-		assert!(drain.drained, "{schedule:?}");
+		let mut walk = klaw::walk(Drain::default());
+		assert!(walk.run(schedule.iter().copied()).unwrap().drained, "{schedule:?}");
 	}
 }

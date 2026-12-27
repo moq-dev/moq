@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use kio::clock::{Installed, Manual, Wall};
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use object_store::path::Path;
 
 use super::{Index, Listing, Start, Stored};
@@ -107,20 +107,20 @@ enum Step {
 
 impl Machine for Retention {
 	type Event = Step;
-	type Output = ();
 
-	fn step(&mut self, step: Step, _: &mut Vec<()>) -> Result<(), Disabled> {
-		let now = self.now * AGE.as_secs();
+	fn step(&self, step: Step, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		let now = next.now * AGE.as_secs();
 		match step {
 			Step::Put => {
-				self.index.add(&[listing(OBJECTS[self.written], now)]);
-				self.written += 1;
+				next.index.add(&[listing(OBJECTS[next.written], now)]);
+				next.written += 1;
 			}
-			Step::Refresh(start) => self.index.add(&[listing(start, now)]),
-			Step::Delete(start) => assert!(self.index.remove(start)),
-			Step::Tick => self.now += 1,
+			Step::Refresh(start) => next.index.add(&[listing(start, now)]),
+			Step::Delete(start) => assert!(next.index.remove(start)),
+			Step::Tick => next.now += 1,
 			Step::Expire => {
-				expire(&mut self.index, now);
+				expire(&mut next.index, now);
 			}
 		}
 		Ok(())
@@ -134,9 +134,7 @@ impl Machine for Retention {
 		});
 		if current { Ok(()) } else { Err("DeadlineIsCurrent") }
 	}
-}
 
-impl Explore for Retention {
 	fn events(&self, out: &mut Vec<Step>) {
 		if self.written < OBJECTS.len() {
 			out.push(Step::Put);
@@ -151,7 +149,7 @@ impl Explore for Retention {
 		}
 	}
 
-	fn transition(&self, step: &Step, next: &Self, _: &[()]) -> Result<(), &'static str> {
+	fn transition(&self, step: &Step, next: &Self) -> Result<(), &'static str> {
 		if *step != Step::Expire {
 			return Ok(());
 		}
@@ -181,7 +179,6 @@ async fn retention_holds_in_any_order() {
 		written: 0,
 		now: 0,
 	})
-	.exact()
 	.check()
 	.unwrap();
 }

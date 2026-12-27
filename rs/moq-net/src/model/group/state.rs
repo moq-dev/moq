@@ -436,6 +436,12 @@ impl Extent {
 	pub(in crate::model) fn frames_from_first(&self) -> Option<u64> {
 		(self.start == 0 && self.end > 0).then_some(self.end as u64)
 	}
+
+	/// The frames it holds.
+	#[cfg(all(test, feature = "async"))]
+	pub(in crate::model) fn frames(&self) -> std::ops::Range<u64> {
+		self.start as u64..self.end as u64
+	}
 }
 
 /// A copy's [`Head`], shared by every reader that could resume its group elsewhere.

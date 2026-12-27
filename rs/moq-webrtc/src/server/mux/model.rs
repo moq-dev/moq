@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 
 use super::*;
 
@@ -373,13 +373,9 @@ impl State {
 			session.proved &= other >= i && holder != Some(other);
 		}
 	}
-}
 
-impl Machine for State {
-	type Event = Step;
-	type Output = Observation;
-
-	fn step(&mut self, event: Step, out: &mut Vec<Observation>) -> std::result::Result<(), Disabled> {
+	/// Take `event`, recording what it does on `out`.
+	fn apply(&mut self, event: Step, out: &mut Vec<Observation>) {
 		let (mut r, mut receivers) = self.registry();
 		let mut reached = |(targets, signed): ([Option<Arc<Entry>>; 2], bool)| {
 			out.push(Observation::Reached(
@@ -538,11 +534,8 @@ impl Machine for State {
 		} else {
 			self.observe(&r, out);
 		}
-		Ok(())
 	}
-}
 
-impl State {
 	/// Read the table back without session `i`, whose registration dropped.
 	fn observe_dropped(&self, r: &Registry, i: usize, rest: &mut Self, out: &mut Vec<Observation>) {
 		if r.by_ufrag.contains_key(NAMES[i])
@@ -568,49 +561,9 @@ impl State {
 			rest.sessions[up(j)].listed = listed;
 		}
 	}
-}
 
-impl Explore for State {
-	fn events(&self, out: &mut Vec<Step>) {
-		out.extend([Step::Dtls, Step::Media, Step::Age]);
-		if self.sessions.len() < NAMES.len() {
-			out.push(Step::Register);
-		}
-		for (i, session) in self.sessions.iter().enumerate() {
-			out.push(Step::Drop(i));
-			for signature in [Signature::Valid, Signature::Wrong, Signature::Missing] {
-				out.push(Step::Request(i, signature));
-			}
-			for reply in [
-				Reply::Success,
-				Reply::Unmapped,
-				Reply::Stranger,
-				Reply::UnmappedStranger,
-				Reply::Conflict,
-			] {
-				out.push(Step::Answer(i, reply, 1));
-			}
-			out.push(Step::Answer(i, Reply::Success, 2));
-			if session.listed {
-				out.push(Step::Rotate(i));
-				out.push(Step::Move(i));
-			}
-			// Only an agent that reads its inbox checks or connects.
-			if session.open {
-				out.push(Step::Close(i));
-				if session.sent {
-					out.push(Step::Fill(i));
-				} else {
-					out.push(Step::Check(i));
-				}
-				if !session.connected {
-					out.push(Step::Connect(i));
-				}
-			}
-		}
-	}
-
-	fn transition(&self, event: &Step, next: &Self, out: &[Observation]) -> std::result::Result<(), &'static str> {
+	/// Whether `event` may lead to `next`, observed as `out`.
+	fn judge(&self, event: &Step, next: &Self, out: &[Observation]) -> std::result::Result<(), &'static str> {
 		for observation in out {
 			if let Observation::Violation(rule) = observation {
 				return Err(rule);
@@ -726,9 +679,64 @@ impl Explore for State {
 	}
 }
 
+impl Machine for State {
+	type Event = Step;
+
+	fn step(&self, event: Step, cx: &mut klaw::Step<'_, Self>) -> std::result::Result<(), Disabled> {
+		let mut observed = Vec::new();
+		let next = cx.mutate();
+		next.apply(event, &mut observed);
+		let judged = self.judge(&event, next, &observed);
+		cx.rule(judged);
+		for observation in observed {
+			cx.emit(|| observation);
+		}
+		Ok(())
+	}
+
+	fn events(&self, out: &mut Vec<Step>) {
+		out.extend([Step::Dtls, Step::Media, Step::Age]);
+		if self.sessions.len() < NAMES.len() {
+			out.push(Step::Register);
+		}
+		for (i, session) in self.sessions.iter().enumerate() {
+			out.push(Step::Drop(i));
+			for signature in [Signature::Valid, Signature::Wrong, Signature::Missing] {
+				out.push(Step::Request(i, signature));
+			}
+			for reply in [
+				Reply::Success,
+				Reply::Unmapped,
+				Reply::Stranger,
+				Reply::UnmappedStranger,
+				Reply::Conflict,
+			] {
+				out.push(Step::Answer(i, reply, 1));
+			}
+			out.push(Step::Answer(i, Reply::Success, 2));
+			if session.listed {
+				out.push(Step::Rotate(i));
+				out.push(Step::Move(i));
+			}
+			// Only an agent that reads its inbox checks or connects.
+			if session.open {
+				out.push(Step::Close(i));
+				if session.sent {
+					out.push(Step::Fill(i));
+				} else {
+					out.push(Step::Check(i));
+				}
+				if !session.connected {
+					out.push(Step::Connect(i));
+				}
+			}
+		}
+	}
+}
+
 #[test]
 fn routing() {
-	klaw::checker(State::new(Fault::None)).exact().check().unwrap();
+	klaw::checker(State::new(Fault::None)).check().unwrap();
 }
 
 /// The rules cover the states that matter only if the search gets there.
@@ -749,7 +757,7 @@ fn goals_are_reached() {
 		&|s| s.held == Held::Proved(Proven { by: 1, age: 2 }, Some(Proven { by: 0, age: 1 })),
 	];
 	for goal in goals {
-		assert!(klaw::checker(initial.clone()).find(|s, _| goal(s)).unwrap().is_some());
+		assert!(klaw::checker(initial.clone()).find(goal).unwrap().is_some());
 	}
 }
 

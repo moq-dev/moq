@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::{priority, track};
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Config {
@@ -298,29 +298,29 @@ impl<const S: usize, const G: usize> World<S, G> {
 
 impl<const S: usize, const G: usize> Machine for World<S, G> {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
 		match event {
-			Event::Poll(s, pick) => self.poll(s, pick),
+			Event::Poll(s, pick) => next.poll(s, pick),
 			Event::Finish(s, k) => {
-				self.subs[s].groups[k] = Group::Fin;
-				self.subs[s].awake = true;
+				next.subs[s].groups[k] = Group::Fin;
+				next.subs[s].awake = true;
 			}
 			Event::Free(s, k) => {
-				self.subs[s].groups[k] = Group::Closed;
-				self.closed += 1;
-				for sub in &mut self.subs {
+				next.subs[s].groups[k] = Group::Closed;
+				next.closed += 1;
+				for sub in &mut next.subs {
 					sub.awake |= std::mem::take(&mut sub.asked);
 				}
 			}
 			Event::Arrive(k) => {
-				self.subs[0].groups[k] = Group::Cached;
-				self.subs[0].awake = true;
+				next.subs[0].groups[k] = Group::Cached;
+				next.subs[0].awake = true;
 			}
 			Event::Age => {
-				self.aged = true;
-				let sub = &mut self.subs[0];
+				next.aged = true;
+				let sub = &mut next.subs[0];
 				sub.awake = true;
 				if sub.opening() == Some(1) {
 					sub.cursor.rerank();
@@ -352,9 +352,7 @@ impl<const S: usize, const G: usize> Machine for World<S, G> {
 		}
 		Ok(())
 	}
-}
 
-impl<const S: usize, const G: usize> Explore for World<S, G> {
 	fn events(&self, out: &mut Vec<Event>) {
 		for (s, sub) in self.subs.iter().enumerate() {
 			let mut cached = false;
@@ -379,7 +377,7 @@ impl<const S: usize, const G: usize> Explore for World<S, G> {
 		}
 	}
 
-	fn transition(&self, _: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
+	fn transition(&self, _: &Event, next: &Self) -> Result<(), &'static str> {
 		if !self.enabled() {
 			return Err("Guarded");
 		}
@@ -415,20 +413,17 @@ impl<const S: usize, const G: usize> Explore for World<S, G> {
 // WF_vars(System) promises only that *some* enabled step eventually runs.
 impl<const S: usize, const G: usize> Fair for World<S, G> {
 	type Class = ();
-	fn fairness(&self, _: &Event) -> Option<()> {
-		Some(())
-	}
-	fn strong(_: &()) -> bool {
-		false
+	fn fairness(&self, _: &Event, _: &Self, out: &mut Vec<Fairness<()>>) {
+		out.push(Fairness::Weak(()));
 	}
 }
 
 fn check<const S: usize, const G: usize>(config: Config, tlc: usize) {
 	// live performs the exhaustive safety BFS and checks fair cycles on the same graph.
 	let stats = klaw::checker(World::<S, G>::new(config))
-		.exact()
 		.live(&[Property::settles("Quiet", |w: &World<S, G>| !w.enabled())])
-		.unwrap();
+		.unwrap()
+		.stats;
 	assert_eq!(stats.distinct, tlc, "{config:?} {stats:?}");
 }
 
@@ -462,23 +457,25 @@ fn send_credit_mixed() {
 #[test]
 fn witnesses() {
 	type Credit = World<2, 3>;
-	let reaches =
-		|config, goal: fn(&Credit, bool) -> bool| klaw::checker(Credit::new(config)).find(goal).unwrap().is_some();
+	let search = |config| klaw::checker(Credit::new(config));
+	let reaches = |config, goal: fn(&Credit) -> bool| search(config).find(goal).unwrap().is_some();
 	assert!(
-		reaches(Config::Priority, |w, _| w
+		reaches(Config::Priority, |w| w
 			.subs
 			.iter()
 			.any(|s| s.groups.contains(&Group::Reset))),
 		"NeverPreempts"
 	);
 	assert!(
-		reaches(Config::Base, |w, _| !w.state.line.waiting.is_empty()),
+		reaches(Config::Base, |w| !w.state.line.waiting.is_empty()),
 		"NeverWaits"
 	);
-	assert!(reaches(Config::Base, |w, _| w.gave), "NeverGivesWay");
+	assert!(reaches(Config::Base, |w| w.gave), "NeverGivesWay");
 	assert!(
-		reaches(Config::Live, |w, quiet| quiet
-			&& w.subs.iter().any(|s| s.opening().is_some())),
+		search(Config::Live)
+			.find_quiet(|w| w.subs.iter().any(|s| s.opening().is_some()))
+			.unwrap()
+			.is_some(),
 		"NeverBlocked"
 	);
 }

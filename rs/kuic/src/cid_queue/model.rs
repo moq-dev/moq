@@ -2,7 +2,7 @@
 //! The sequence domain spans a wrap and a jump bigger than the entire ring.
 
 use super::*;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -28,14 +28,14 @@ fn token(n: u64) -> ResetToken {
 
 impl Machine for Model {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		let first = *self.known.first().unwrap();
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		let first = *next.known.first().unwrap();
 		let len = CidQueue::LEN as u64;
 		match event {
 			Event::Issue(sequence, retire_prior_to) => {
-				let result = self.ring.insert(NewConnectionId {
+				let result = next.ring.insert(NewConnectionId {
 					path: None,
 					sequence,
 					retire_prior_to,
@@ -47,9 +47,9 @@ impl Machine for Model {
 				} else if sequence >= first.max(retire_prior_to) + len {
 					assert_eq!(result, Err(ExceedsLimit));
 				} else {
-					self.known.retain(|&n| n >= retire_prior_to);
-					self.known.insert(sequence);
-					let active = *self.known.first().unwrap();
+					next.known.retain(|&n| n >= retire_prior_to);
+					next.known.insert(sequence);
+					let active = *next.known.first().unwrap();
 					let expected = if first == active {
 						Inserted::Queued
 					} else {
@@ -63,20 +63,20 @@ impl Machine for Model {
 			}
 			Event::Rotate | Event::InOrder => {
 				let ordered = matches!(event, Event::InOrder);
-				let next = self
+				let second = next
 					.known
 					.iter()
 					.nth(1)
 					.copied()
 					.filter(|&n| !ordered || n == first + 1);
 				let rotated = if ordered {
-					self.ring.next_in_order()
+					next.ring.next_in_order()
 				} else {
-					self.ring.next()
+					next.ring.next()
 				};
-				assert_eq!(rotated, next.map(|n| (token(n), first..n)));
-				if next.is_some() {
-					self.known.remove(&first);
+				assert_eq!(rotated, second.map(|n| (token(n), first..n)));
+				if second.is_some() {
+					next.known.remove(&first);
 				}
 			}
 		}
@@ -95,9 +95,7 @@ impl Machine for Model {
 		);
 		Ok(())
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend([Event::Rotate, Event::InOrder]);
 		for n in 1..=2 * CidQueue::LEN as u64 {
@@ -115,7 +113,7 @@ fn wraps_without_reviving_retired_ids() {
 	klaw::checker(init.clone()).check().unwrap();
 	assert!(
 		klaw::checker(init)
-			.find(|s, _| s.ring.active_seq() > CidQueue::LEN as u64 && s.known.len() == CidQueue::LEN)
+			.find(|s| s.ring.active_seq() > CidQueue::LEN as u64 && s.known.len() == CidQueue::LEN)
 			.unwrap()
 			.is_some()
 	);

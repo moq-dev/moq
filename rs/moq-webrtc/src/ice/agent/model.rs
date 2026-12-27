@@ -1,4 +1,4 @@
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 use super::*;
 
@@ -79,16 +79,11 @@ impl State {
 	fn failed(&self) -> bool {
 		matches!(self.driver.phase, Phase::Failed(_))
 	}
-}
 
-impl Machine for State {
-	type Event = Step;
-	type Output = Effect;
-
-	fn step(&mut self, event: Step, out: &mut Vec<Effect>) -> Result<(), Disabled> {
+	/// Take `event`, telling the environment what it asks for.
+	fn take(&mut self, event: Step, out: &mut Vec<Effect>) {
 		let d = &mut self.driver;
 		match event {
-			Step::Deadline if self.freeze_clock => return Err(Disabled),
 			Step::Deadline => self.now = Instant::ZERO.saturating_add(ESTABLISH_TIMEOUT),
 			Step::Connect => {
 				self.rtc = RtcState::Ice;
@@ -146,38 +141,10 @@ impl Machine for State {
 		// Logging has no effect on the lifecycle. Don't distinguish states by how
 		// many times the model has traversed a send-error cycle.
 		d.send_failures = Default::default();
-		Ok(())
-	}
-}
-
-const DST: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1000));
-
-impl Explore for State {
-	fn events(&self, out: &mut Vec<Step>) {
-		out.extend([Step::Drive, Step::RtcError, Step::Disconnect, Step::DtlsError]);
-		if self.driver.events.is_empty() && !self.driver.outbox.is_empty() {
-			out.extend([Step::Cancel, Step::SendError]);
-		}
-		if self.failed() {
-			return;
-		}
-		out.extend([Step::Dead, Step::Deadline]);
-		if matches!(self.rtc, RtcState::Checking | RtcState::Ice | RtcState::Ready) {
-			out.push(Step::Close);
-			if self.rtc == RtcState::Checking {
-				out.push(Step::Connect);
-			} else if self.rtc == RtcState::Ice {
-				out.push(Step::Srtp);
-			}
-			// The caller stops writing at close. A silent peer supplies no
-			// new output after the establishment clock expires.
-			if !self.driver.closing() && self.now == Instant::ZERO && self.driver.outbox.is_empty() {
-				out.push(Step::Output);
-			}
-		}
 	}
 
-	fn transition(&self, event: &Step, next: &Self, out: &[Effect]) -> Result<(), &'static str> {
+	/// Whether `event` may lead to `next` by way of `out`.
+	fn judge(&self, event: &Step, next: &Self, out: &[Effect]) -> Result<(), &'static str> {
 		let d = &self.driver;
 		let after = &next.driver;
 		let establishing = matches!(d.phase, Phase::Establishing { .. });
@@ -261,22 +228,63 @@ impl Explore for State {
 	}
 }
 
+const DST: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1000));
+
+impl Machine for State {
+	type Event = Step;
+
+	fn step(&self, event: Step, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		if event == Step::Deadline && self.freeze_clock {
+			return Err(Disabled);
+		}
+		let mut effects = Vec::new();
+		let next = cx.mutate();
+		next.take(event, &mut effects);
+		let judged = self.judge(&event, next, &effects);
+		cx.rule(judged);
+		for effect in effects {
+			cx.emit(|| effect);
+		}
+		Ok(())
+	}
+
+	fn events(&self, out: &mut Vec<Step>) {
+		out.extend([Step::Drive, Step::RtcError, Step::Disconnect, Step::DtlsError]);
+		if self.driver.events.is_empty() && !self.driver.outbox.is_empty() {
+			out.extend([Step::Cancel, Step::SendError]);
+		}
+		if self.failed() {
+			return;
+		}
+		out.extend([Step::Dead, Step::Deadline]);
+		if matches!(self.rtc, RtcState::Checking | RtcState::Ice | RtcState::Ready) {
+			out.push(Step::Close);
+			if self.rtc == RtcState::Checking {
+				out.push(Step::Connect);
+			} else if self.rtc == RtcState::Ice {
+				out.push(Step::Srtp);
+			}
+			// The caller stops writing at close. A silent peer supplies no
+			// new output after the establishment clock expires.
+			if !self.driver.closing() && self.now == Instant::ZERO && self.driver.outbox.is_empty() {
+				out.push(Step::Output);
+			}
+		}
+	}
+}
+
 impl Fair for State {
 	type Class = Step;
 
-	fn fairness(&self, event: &Step) -> Option<Step> {
+	fn fairness(&self, event: &Step, _: &Self, out: &mut Vec<Fairness<Step>>) {
 		// Time advances, the caller keeps polling, pending UDP sends eventually
 		// complete (possibly with an error), and str0m finishes a requested close.
 		match event {
-			Step::Drive | Step::Deadline => Some(*event),
-			Step::SendError => Some(Step::Drive),
-			Step::Dead if self.rtc == RtcState::Closing => Some(*event),
-			_ => None,
+			Step::Drive | Step::Deadline => out.push(Fairness::Weak(*event)),
+			Step::SendError => out.push(Fairness::Weak(Step::Drive)),
+			Step::Dead if self.rtc == RtcState::Closing => out.push(Fairness::Weak(*event)),
+			_ => {}
 		}
-	}
-
-	fn strong(_: &Step) -> bool {
-		false
 	}
 }
 
@@ -293,7 +301,7 @@ fn lifecycle() {
 			|s| s.reported.is_some(),
 		),
 	];
-	klaw::checker(State::new()).exact().live(&properties).unwrap();
+	klaw::checker(State::new()).live(&properties).unwrap();
 	let stalled = State {
 		freeze_clock: true,
 		..State::new()
@@ -308,6 +316,6 @@ fn lifecycle() {
 		|s| s.now != Instant::ZERO && s.reported == Some(Error::Timeout),
 	];
 	for goal in goals {
-		assert!(klaw::checker(State::new()).find(|s, _| goal(s)).unwrap().is_some());
+		assert!(klaw::checker(State::new()).find(goal).unwrap().is_some());
 	}
 }

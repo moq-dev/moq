@@ -684,6 +684,12 @@ impl Consumer {
 		self.with_state(|state| state?.read().peek_lent(key)?.extent.frames_from_first())
 	}
 
+	/// The frames of group `key` that wait here for a copy that starts among them to take.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn lent_run(&self, key: u64) -> Option<std::ops::Range<u64>> {
+		self.with_state(|state| Some(state?.read().peek_lent(key)?.extent.frames()))
+	}
+
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,
 	/// behind its live edge, as a reader would judge it, whether the track holds it or not;
 	/// see `TrackState::drifted`, resolving to the budget the verdict is named by (see

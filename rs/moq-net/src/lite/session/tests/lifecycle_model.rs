@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::lite::test_transport::Close;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, Ordering},
@@ -123,15 +123,14 @@ impl Presentation {
 
 impl Machine for Presentation {
 	type Event = Event;
-	type Output = ();
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.events.push(event);
-		kio::clock::sim::run_seeded(0, self.replay());
+
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.events.push(event);
+		kio::clock::sim::run_seeded(0, next.replay());
 		Ok(())
 	}
-}
 
-impl Explore for Presentation {
 	fn quiet(&self) -> Result<(), &'static str> {
 		if self.stage == Stage::Done {
 			Ok(())
@@ -170,7 +169,7 @@ fn a_presentation_never_outlives_withdrawal() {
 	search().check().unwrap();
 	assert!(
 		search()
-			.find(|m, _| m.opens == 2 && m.stage == Stage::Run)
+			.find(|m| m.opens == 2 && m.stage == Stage::Run)
 			.unwrap()
 			.is_some()
 	);

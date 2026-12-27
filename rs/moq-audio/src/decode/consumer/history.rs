@@ -216,7 +216,7 @@ impl History for Audio {
 		}
 	}
 
-	fn replay(&self, ops: &[Op]) -> Result<Vec<Item>, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Vec<Item>, Disabled> {
 		let items: Vec<_> = kio::clock::sim::run_seeded(0, self.run(ops, Output::default(), 0))
 			.into_iter()
 			.map(Item::from)
@@ -274,7 +274,7 @@ impl History for Audio {
 fn lifecycle() {
 	for start in [Start::Oldest, Start::Latest] {
 		for codec in [Codec::Pipeline, Codec::Plc] {
-			klaw::history(Audio { start, codec }, 3).check().unwrap();
+			klaw::history(Audio { start, codec }).up_to(3).check().unwrap();
 		}
 	}
 }
@@ -285,10 +285,12 @@ fn trimmed_tail_then_fresh_encoder() {
 		start: Start::Oldest,
 		codec: Codec::Primed,
 	};
-	klaw::history(audio, 3).check().unwrap();
-	let witness = klaw::history(audio, 2)
+	klaw::history(audio).up_to(3).check().unwrap();
+	let witness = klaw::history(audio)
+		.up_to(2)
 		.find(|_, items| items.ends_with(&[Item::End(40), Item::Frame(30, 3, 80), Item::Frame(80, 4, 80)]))
-		.unwrap();
+		.unwrap()
+		.expect("a trimmed tail and a fresh encoder");
 
 	// Change only the stopped encoder's PCM. The resampler can still
 	// release its tail after End, but none can bleed into the restart.
@@ -314,13 +316,11 @@ fn trimmed_tail_then_fresh_encoder() {
 
 #[test]
 fn restart_after_plc() {
-	klaw::history(
-		Audio {
-			start: Start::Oldest,
-			codec: Codec::Plc,
-		},
-		3,
-	)
+	klaw::history(Audio {
+		start: Start::Oldest,
+		codec: Codec::Plc,
+	})
+	.up_to(3)
 	.find(|_, items| {
 		items.ends_with(&[
 			Item::Frame(40, -1, 160),
@@ -329,5 +329,6 @@ fn restart_after_plc() {
 			Item::Frame(140, 5, 160),
 		])
 	})
-	.unwrap();
+	.unwrap()
+	.expect("a restart after concealment");
 }

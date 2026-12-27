@@ -496,7 +496,7 @@ impl History for Gates {
 		}));
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Observation, Disabled> {
+	fn replay(&self, history: &[Event], _: &mut klaw::ReplayCx) -> Result<Observation, Disabled> {
 		Ok(kio::clock::sim::run_seeded(0, Box::pin(self.run(history))))
 	}
 
@@ -515,7 +515,8 @@ fn gates(mutant: Mutant, events: &'static [Event]) -> Gates {
 #[test]
 #[cfg_attr(miri, ignore = "replays in-memory connections")]
 fn no_gate_strands_a_wake() {
-	klaw::history(gates(Mutant::None, &EVENTS), 2)
+	klaw::history(gates(Mutant::None, &EVENTS))
+		.up_to(2)
 		.cover("a session ends", |_, seen| !seen.gated.supervised)
 		.cover("a session drains", |_, seen| seen.gated.draining)
 		.cover("the peer's groups arrive", |_, seen| seen.ingested > 0)
@@ -529,7 +530,8 @@ fn no_gate_strands_a_wake() {
 #[test]
 #[cfg_attr(miri, ignore = "replays in-memory connections")]
 fn no_gate_strands_what_notifies_nobody() {
-	klaw::history(gates(Mutant::None, &QUIET), 4)
+	klaw::history(gates(Mutant::None, &QUIET))
+		.up_to(4)
 		.cover("a frame samples for PROBE", |_, seen| seen.sampled_by_running)
 		.cover("an inner close starts its grace", |_, seen| seen.gated.grace)
 		.cover("the grace ends the session", |_, seen| !seen.gated.supervised)
@@ -541,9 +543,9 @@ fn no_gate_strands_what_notifies_nobody() {
 #[cfg_attr(miri, ignore = "replays in-memory connections")]
 fn a_skipped_disarm_strands_work() {
 	for (mutant, trace) in [(Mutant::Closing, &[Violate][..]), (Mutant::Sample, &[Stats, Tick][..])] {
-		let Err(klaw::history::Error::Broken(broken)) = klaw::history(gates(mutant, &QUIET), 3).check() else {
+		let Err(klaw::Error::Violation(broken)) = klaw::history(gates(mutant, &QUIET)).up_to(3).check() else {
 			panic!("{mutant:?} strands nothing")
 		};
-		assert_eq!((broken.rule, &broken.events[..]), ("Stranded", trace), "{mutant:?}");
+		assert_eq!((broken.rule, &broken.trace()[..]), ("Stranded", trace), "{mutant:?}");
 	}
 }

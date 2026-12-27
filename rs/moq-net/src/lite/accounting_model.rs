@@ -259,7 +259,7 @@ impl History for Session {
 	type Event = Op;
 	type Observation = Observation;
 
-	fn replay(&self, ops: &[Op]) -> Result<Observation, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Observation, Disabled> {
 		kio::clock::sim::run_seeded(0, replay(ops)).ok_or(Disabled)
 	}
 
@@ -285,7 +285,7 @@ impl History for Session {
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of sessions")]
 fn the_reader_gets_every_start() {
-	let stats = klaw::history(Session, 3).check().unwrap();
+	let stats = klaw::history(Session).up_to(3).check().unwrap().stats;
 	assert!(stats.distinct > 500, "{stats:?}");
 }
 
@@ -293,8 +293,10 @@ fn the_reader_gets_every_start() {
 #[test]
 #[cfg_attr(miri, ignore = "replays sessions")]
 fn narrowing_after_abort_is_reachable() {
-	let witness = klaw::history(Session, 3)
+	let witness = klaw::history(Session)
+		.up_to(3)
 		.find(|_, observation| observation.narrowed_after_abort)
+		.unwrap()
 		.unwrap();
 	assert_eq!(witness, [Op::Open, Op::Abort, Op::Update(Ranges::Narrow)]);
 }

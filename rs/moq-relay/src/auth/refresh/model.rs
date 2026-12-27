@@ -4,7 +4,7 @@
 
 use super::{Grant, Role, lease, tests};
 use crate::auth::Lease;
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 use moq_auth::Prefix;
 use std::rc::{Rc, Weak};
 use std::sync::{
@@ -171,9 +171,8 @@ impl Watch {
 
 impl Machine for Watch {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.history.last() == Some(&event)
 			|| (event != Poll && self.saw(event))
 			|| (event == Renew && !self.saw(Expire))
@@ -181,11 +180,12 @@ impl Machine for Watch {
 		{
 			return Err(Disabled);
 		}
-		self.history.push(event);
+		let next = cx.mutate();
+		next.history.push(event);
 		if event == Poll {
-			let next = RUNTIME.with_borrow(|rt| self.replay(&rt.upgrade().unwrap()));
-			assert!(!self.ended() || self.seen == next);
-			self.seen = next;
+			let seen = RUNTIME.with_borrow(|rt| next.replay(&rt.upgrade().unwrap()));
+			assert!(!next.ended() || next.seen == seen);
+			next.seen = seen;
 		}
 		Ok(())
 	}
@@ -196,9 +196,7 @@ impl Machine for Watch {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Watch {
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend([Expire, Renew, Narrow, Revoke, Poll]);
 	}
@@ -211,12 +209,10 @@ impl Explore for Watch {
 impl Fair for Watch {
 	type Class = Event;
 
-	fn fairness(&self, event: &Event) -> Option<Event> {
-		matches!(event, Poll).then_some(*event)
-	}
-
-	fn strong(_: &Event) -> bool {
-		false
+	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<Event>>) {
+		if matches!(event, Poll) {
+			out.push(Fairness::Weak(*event));
+		}
 	}
 }
 
@@ -231,7 +227,7 @@ fn lease_changes_propagate() {
 	);
 	kio::clock::Manual::new().install(runtime.handle());
 	RUNTIME.set(Rc::downgrade(&runtime));
-	let check = || klaw::checker(Watch::default()).exact();
+	let check = || klaw::checker(Watch::default());
 	check()
 		.live(&[
 			Property::<Watch>::leads_to(
@@ -254,7 +250,7 @@ fn lease_changes_propagate() {
 	] {
 		assert!(
 			check()
-				.find(|s, _| s.history == events && s.seen == seen)
+				.find(|s| s.history == events && s.seen == seen)
 				.unwrap()
 				.is_some(),
 			"{events:?}"

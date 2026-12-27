@@ -8,7 +8,7 @@ mod handoff;
 use super::{Cluster, Options};
 use crate::{Size, auth, cache, session};
 use futures_util::FutureExt;
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use moq_auth::{Algorithm, Claims, Key, KeySet, Prefix, Prefixes, Request, Token, Transport, lease, serve};
 use moq_net::frame::Frame;
 use std::time::Duration;
@@ -148,19 +148,17 @@ impl Tenants {
 
 impl Machine for Tenants {
 	type Event = Event;
-	type Output = ();
 
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		if self.0.contains(&event) || matches!(event, Close(i) if !self.live(i)) {
 			return Err(Disabled);
 		}
-		self.0.push(event);
-		self.replay();
+		let next = cx.mutate();
+		next.0.push(event);
+		next.replay();
 		Ok(())
 	}
-}
 
-impl Explore for Tenants {
 	fn events(&self, out: &mut Vec<Event>) {
 		out.extend([Open(0), Open(1), Close(0), Close(1)]);
 	}
@@ -172,8 +170,8 @@ impl Explore for Tenants {
 
 #[kio::test]
 async fn session_limits_do_not_add_up_to_a_tenant_limit() {
-	let check = || klaw::checker(Tenants::default()).exact();
+	let check = || klaw::checker(Tenants::default());
 	check().check().unwrap();
-	assert!(check().find(|s, _| s.live(0) && s.live(1)).unwrap().is_some());
-	assert!(check().find(|s, _| s.0.len() == 4).unwrap().is_some());
+	assert!(check().find(|s| s.live(0) && s.live(1)).unwrap().is_some());
+	assert!(check().find(|s| s.0.len() == 4).unwrap().is_some());
 }

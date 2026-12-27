@@ -116,7 +116,7 @@ kio = { version = "0.7.5", path = "rs/kio", default-features = false }
 kio-macros = { version = "0.7.1", path = "rs/kio/macros" }
 kixel-net = { version = "0.1.3", path = "rs/kixel-net", default-features = false }
 # An exhaustive model checker for pure state machines, published from kixel-ai/klaw.
-klaw = "0.6.0"
+klaw = "0.7.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 # default-features off so bitstream-only users (`moq-mux`) and decode-only builds
 # (`moq-video` without `kodecs-h264-encode`) don't pull the pure-Rust encoder.
@@ -345,13 +345,10 @@ opt-level = 3
 [profile.dev.package.yuv]
 opt-level = 3
 
-# Same for klaw, whose liveness check searches the whole state graph for cycles. Its
-# generic exploration is compiled into the calling crate, so this leaves that unoptimized.
+# Same for klaw, which hashes every state a model visits and searches the state graph for
+# cycles. Its generic exploration is compiled into the calling crate, so this leaves that
+# unoptimized.
 [profile.dev.package.klaw]
-opt-level = 3
-
-# Same for siphasher, which hashes every state a model visits.
-[profile.dev.package.siphasher]
 opt-level = 3
 
 # Keep all release entry points on the same compact native profile.

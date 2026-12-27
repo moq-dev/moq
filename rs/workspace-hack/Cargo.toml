@@ -91,7 +91,6 @@ serde_spanned = { version = "1", default-features = false, features = ["serde", 
 serde_with = { version = "3", features = ["base64", "hex", "json"] }
 signature = { version = "3", default-features = false, features = ["alloc", "rand_core"] }
 simd-adler32 = { version = "0.3" }
-siphasher = { version = "1" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
@@ -185,7 +184,6 @@ serde_spanned = { version = "1", default-features = false, features = ["serde", 
 serde_with = { version = "3", features = ["base64", "hex", "json"] }
 signature = { version = "3", default-features = false, features = ["alloc", "rand_core"] }
 simd-adler32 = { version = "0.3" }
-siphasher = { version = "1" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }

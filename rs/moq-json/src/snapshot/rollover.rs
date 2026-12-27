@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::task::Poll;
 
-use klaw::{Disabled, Explore, Machine};
+use klaw::{Disabled, Machine};
 use moq_net::{Timestamp, frame::Frame};
 use serde_json::{Value, json};
 
@@ -139,10 +139,9 @@ impl Snapshot {
 
 impl Machine for Snapshot {
 	type Event = Action;
-	type Output = ();
 
-	fn step(&mut self, event: Action, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0.push(event);
+	fn step(&self, event: Action, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(event);
 		Ok(())
 	}
 
@@ -152,9 +151,7 @@ impl Machine for Snapshot {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Snapshot {
 	fn events(&self, out: &mut Vec<Action>) {
 		// Reserve the final step for a read, the only observable action.
 		if self.0.len() == 6 {
@@ -199,7 +196,7 @@ fn recovery() {
 	] {
 		assert!(
 			search()
-				.find(|s, _| s.0 == path && s.replay() == Ok(Some(last)))
+				.find(|s| s.0 == path && s.replay() == Ok(Some(last)))
 				.unwrap()
 				.is_some()
 		);

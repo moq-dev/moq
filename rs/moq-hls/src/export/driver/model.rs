@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Wake, Waker};
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property};
 
 use super::{Driver, Owner, Spawner};
 
@@ -290,9 +290,8 @@ struct Model {
 
 impl Machine for Model {
 	type Event = Op;
-	type Output = ();
 
-	fn step(&mut self, op: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, op: Op, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
 		let index = |op: &Op| OPS.iter().position(|o| o == op);
 		if let Some(last) = self.ops.last()
 			&& op != Op::Poll
@@ -307,21 +306,20 @@ impl Machine for Model {
 			world.apply(*op).expect("replayed ops were enabled");
 		}
 		world.apply(op)?;
-		self.ops.push(op);
-		self.released = world.broadcaster.is_none() && world.cursor.is_none();
-		self.ready = world.ready;
+		let next = cx.mutate();
+		next.ops.push(op);
+		next.released = world.broadcaster.is_none() && world.cursor.is_none();
+		next.ready = world.ready;
 		let log = world.log.lock().unwrap();
-		self.ahead = log.ahead;
-		self.broken = log.broken;
+		next.ahead = log.ahead;
+		next.broken = log.broken;
 		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		self.broken.map_or(Ok(()), Err)
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<Op>) {
 		out.extend(OPS);
 	}
@@ -335,16 +333,14 @@ impl Fair for Model {
 	type Class = ();
 
 	/// The executor polls a woken driver eventually; the publisher and the owners promise nothing.
-	fn fairness(&self, op: &Op) -> Option<()> {
-		(*op == Op::Poll).then_some(())
-	}
-
-	fn strong(_: &()) -> bool {
-		false
+	fn fairness(&self, op: &Op, _: &Self, out: &mut Vec<Fairness<()>>) {
+		if *op == Op::Poll {
+			out.push(Fairness::Weak(()));
+		}
 	}
 }
 
-fn drains() -> [Property<Model>; 1] {
+fn drains() -> [Property<'static, Model>; 1] {
 	[Property::leads_to(
 		"Drains",
 		|m: &Model| m.released,
@@ -355,7 +351,7 @@ fn drains() -> [Property<Model>; 1] {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive driver search")]
 fn the_driver_drains_and_leads_first() {
-	let stats = klaw::checker(Model::default()).live(&drains()).unwrap();
+	let stats = klaw::checker(Model::default()).live(&drains()).unwrap().stats;
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -364,7 +360,7 @@ fn the_driver_drains_and_leads_first() {
 #[cfg_attr(miri, ignore = "exhaustive driver search")]
 fn the_search_reaches_each_case() {
 	let found = |name: &str, f: fn(&Model) -> bool| {
-		let found = klaw::checker(Model::default()).find(move |m, _| f(m)).unwrap();
+		let found = klaw::checker(Model::default()).find(f).unwrap();
 		assert!(found.is_some(), "{name}");
 	};
 	// The second poll after the catalog runs the media watcher the first one started.

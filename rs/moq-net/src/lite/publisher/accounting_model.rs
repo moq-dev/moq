@@ -695,7 +695,7 @@ impl History for Accounting {
 	type Event = Op;
 	type Observation = Replayed;
 
-	fn replay(&self, ops: &[Op]) -> Result<Replayed, Disabled> {
+	fn replay(&self, ops: &[Op], _: &mut klaw::ReplayCx) -> Result<Replayed, Disabled> {
 		replay(ops, self.peer).ok_or(Disabled)
 	}
 
@@ -740,9 +740,11 @@ impl History for Accounting {
 
 /// Every history of three events settles each start its ranges owe exactly once.
 fn check(peer: Peer) {
-	let stats = klaw::history(Accounting { peer }, 3)
+	let stats = klaw::history(Accounting { peer })
+		.up_to(3)
 		.check()
-		.unwrap_or_else(|err| panic!("{peer:?}: {err}"));
+		.unwrap_or_else(|err| panic!("{peer:?}: {err}"))
+		.stats;
 	assert!(stats.distinct > 1_000, "{peer:?}: {stats:?}");
 }
 
