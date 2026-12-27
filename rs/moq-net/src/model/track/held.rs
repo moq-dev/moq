@@ -12,7 +12,8 @@
 //! Only a fill some reader fronts, the one holding the next group that reader takes, holds
 //! anything, so a reader holds one group however many fills it waits on. The pool spares what
 //! is held only while it fits the capacity beside the live edges (`cache::Pool::holds_fit`),
-//! so holds never keep the pool past it.
+//! so holds never keep the pool past it. A group evicted for want of that room reaches its
+//! reader on a flight of the reader's own instead (see [`super::miss`]).
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap},

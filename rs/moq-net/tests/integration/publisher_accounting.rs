@@ -1257,8 +1257,9 @@ fn expiring() -> cache::Pool {
 /// A history is publisher steps with the readers subscribing somewhere among them. Each is
 /// read from the publisher's own track, then through one hop with an unbounded pool and two
 /// hops whose pools hold two groups, so a copy evicts what its readers have yet to take. A
-/// relay pool with no room for one held group beside the live edges is left out: it gives up
-/// what it cannot hold for a reader rather than fetch it forever (`held.rs`).
+/// relay pool with no room for one held group beside the live edges is left out: these relays
+/// serve no flights, so it gives up what it cannot hold for a reader rather than fetch it
+/// forever (`miss.rs`).
 mod parity {
 	use klaw::{Disabled, History};
 

@@ -9,6 +9,7 @@ import { useManualClock } from "./clock.test-util.ts";
 import { DropSet } from "./drops.ts";
 import { ProtocolViolation, Skipped, StreamCode, StreamError } from "./error.ts";
 import { hooks, staleHole } from "./internal.ts";
+import { MAX_RUNS } from "./ledger.ts";
 import { settlesWithin, textFrame } from "./mock.ts";
 import { LATEST, superseding, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
@@ -1073,6 +1074,35 @@ test.each(["scoped", "stale"])("%s: an open-ended read asks a group its quiet fe
 	fill?.accept(1n)?.finish();
 	expect(items(ordered)).toEqual(["group 1"]);
 	ordered.close();
+	requests.close();
+});
+
+// A subscription keeps only so many of the runs it dropped, but its arrivals still say the feed is
+// past the ones it forgot: a wire fetch asks for one rather than await it forever, and awaits the
+// group between them, which the feed owes. Mirrors the Rust
+// `a_fetch_asks_a_group_its_feed_dropped_even_once_forgotten`.
+test("a wire fetch asks a group its feed dropped even once the drop is forgotten", async () => {
+	const producer = anchoredTrack();
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const end = BigInt(2 * MAX_RUNS + 10);
+	hooks.reportedLargest(producer, { group: end, frame: 0 }, false);
+	hooks.startTrack(producer, { start: 0n, feed: [{ start: 0n, end }] });
+	for (let key = 1n; key < end; key += 2n) hooks.loseTrackGroups(producer, key, key + 1n);
+	const fetch = producer.subscribe({ ranges: [{ start: 1n, end: 1n }] });
+	hooks.fetches(fetch, true);
+	void fetch.recvGroup().catch(() => undefined);
+	const asked: unknown[] = [];
+	void requests.requestedFill().then((fill) => asked.push(fill?.start, fill?.end));
+	for (let i = 0; i < 10; i++) await Promise.resolve();
+	expect(asked).toEqual([1n, 2n]);
+
+	const owed = producer.subscribe({ ranges: [{ start: end - 2n, end: end - 2n }] });
+	hooks.fetches(owed, true);
+	void owed.recvGroup().catch(() => undefined);
+	expect(await askedAgain(requests)).toBe(false);
+	owed.close();
+	fetch.close();
 	requests.close();
 });
 

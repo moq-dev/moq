@@ -794,6 +794,26 @@ impl TrackState {
 		Ok(group.flight())
 	}
 
+	/// Whether a reader owed a group the cache cannot hold for it is handed [`Self::lost_copy`]:
+	/// the track's handlers serve a flight of part of a group. An aborted track recovers through
+	/// another copy instead.
+	pub(in crate::model) fn flies_lost(&self) -> bool {
+		self.outcome.aborted().is_none() && self.info.is_some() && !self.meta && self.cache.reflyable()
+	}
+
+	/// Group `key`, which landed and which the cache let go before its reader took it, for that
+	/// reader to take all the same. It holds nothing: reading it boards a flight from its first
+	/// frame, as a reader whose copy is evicted under it does, so the group's frames reach the
+	/// reader without the cache ever holding them for it. `None` unless [`Self::flies_lost`].
+	pub(in crate::model) fn lost_copy(&self, key: u64) -> Option<group::Handle> {
+		let info = self.info.as_ref().filter(|_| self.flies_lost())?;
+		Some(group::Producer::evicted(
+			group::Info { start: key },
+			info.clone(),
+			self.cache.clone(),
+		))
+	}
+
 	/// The copy of its group `reader` rides at its frame, furthest along of those that admit
 	/// it (see [`group::Handle::admits`]), and whether it is a flight rather than a cached
 	/// copy. When `ahead`, only one further along than the copy it reads, which it hands

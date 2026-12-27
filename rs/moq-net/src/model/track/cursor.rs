@@ -2073,9 +2073,13 @@ impl Cursor {
 			proven.forget(key..=key);
 		}
 		let aged = |key, policy| ranking.is_some_and(|ranking| ranking.is_aged(key, policy));
+		let misses = self.misses.as_deref();
 		let window = ranking.map_or(&self.filter.window, |ranking| ranking.window);
 		let joined = self.filter.joined.at();
-		let fresh = |key, budget| !state.is_stale_for_rank(key, &drift.edge, budget, joined);
+		let fresh = |key, budget| match misses.is_some_and(|misses| misses.is_unheld(&state, key)) {
+			true => state.gives_up_lost(key, &drift.edge, budget).is_none(),
+			false => !state.is_stale_for_rank(key, &drift.edge, budget, joined),
+		};
 		let best = window.ranked().find_map(|(&policy, layer)| {
 			let ascending = policy.order == Order::Ascending;
 			let (key, taken) = self.first_fresh(&state, owed, ascending, proven.under(policy), |key| {
@@ -2107,7 +2111,8 @@ impl Cursor {
 		self.filter.proven = proven;
 		let (key, taken, rank) = best?;
 		let consumer = match taken {
-			Taken::Owed | Taken::Filled => state.data.lookup.get(&key)?.serving().peek(),
+			Taken::Owed => state.data.lookup.get(&key)?.serving().peek(),
+			Taken::Filled => misses?.answer(&state, key)?.peek(),
 			Taken::Head => self.heads.as_ref()?.filled.get(&key)?.clone(),
 		};
 		Some((consumer, taken, rank))
@@ -2219,15 +2224,13 @@ impl Cursor {
 			),
 		};
 		// An answered group evicted or aborted since is passed over.
-		let serves = |key: u64| {
-			let slot = state.data.lookup.get(&key);
-			slot.is_some_and(|slot| slot.serves_end())
-				.then_some((key, Taken::Filled))
-		};
-		let filled: Source<'_> = match (self.misses.as_ref(), ascending) {
+		let serves = |misses: &miss::Misses, key: u64| misses.answers(state, key).then_some((key, Taken::Filled));
+		let filled: Source<'_> = match (self.misses.as_deref(), ascending) {
 			(None, _) => Box::new(std::iter::empty()),
-			(Some(misses), true) => Box::new(misses.filled_in(run.clone()).filter_map(serves)),
-			(Some(misses), false) => Box::new(misses.filled_in(run.clone()).rev().filter_map(serves)),
+			(Some(misses), true) => Box::new(misses.filled_in(run.clone()).filter_map(move |key| serves(misses, key))),
+			(Some(misses), false) => {
+				Box::new((misses.filled_in(run.clone()).rev()).filter_map(move |key| serves(misses, key)))
+			}
 		};
 		let head = |(key, _): (&u64, _)| (*key, Taken::Head);
 		let heads: Source<'_> = match (self.heads.as_ref(), ascending) {
@@ -2265,19 +2268,11 @@ impl Cursor {
 	fn lowest_unread_in(&self, state: &TrackState, from: u64) -> Option<group::Consumer> {
 		let owed = (self.filter.owed.overlapping(&(from..=u64::MAX))).find_map(|run| {
 			let mut slots = state.data.lookup.range((*run.start()).max(from)..=*run.end());
-			slots.find(|(_, slot)| slot.is_walked()).map(|(_, slot)| slot.serving())
+			(slots.find(|(_, slot)| slot.is_walked())).map(|(_, slot)| slot.serving().clone())
 		});
 		// An answered group evicted or aborted since is passed over, as `next_filled` prunes it.
-		let filled = (self.misses.as_ref()).and_then(|misses| {
-			misses.filled_from(from).find_map(|key| {
-				state
-					.data
-					.lookup
-					.get(&key)
-					.filter(|slot| slot.serves_end())
-					.map(Slot::serving)
-			})
-		});
+		let filled = (self.misses.as_ref())
+			.and_then(|misses| (misses.filled_from(from)).find_map(|key| misses.answer(state, key)));
 		let lowest = [owed, filled]
 			.into_iter()
 			.flatten()
@@ -2692,14 +2687,17 @@ impl Cursor {
 	/// Whether, and why, the drift budget says to skip group `key`, against a [`Drift`] already
 	/// resolved for this poll.
 	pub(super) fn poll_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Poll<Result<Option<Stale>>> {
-		self.poll(waiter, |state| {
-			Poll::Ready(Ok(state.gives_up(
-				key,
-				&drift.edge,
-				drift.asked.at(key),
-				self.filter.joined.at(),
-			)))
-		})
+		self.poll(waiter, |state| Poll::Ready(Ok(self.gives_up(state, key, drift))))
+	}
+
+	/// Why this cursor gives group `key`, cached or owed though the cache let it go, up under
+	/// `drift` rather than handing it out, if it does.
+	fn gives_up(&self, state: &TrackState, key: u64, drift: &Drift) -> Option<Stale> {
+		let budget = drift.asked.at(key);
+		match (self.misses.as_ref()).is_some_and(|misses| misses.is_unheld(state, key)) {
+			true => state.gives_up_lost(key, &drift.edge, budget),
+			false => state.gives_up(key, &drift.edge, budget, self.filter.joined.at()),
+		}
 	}
 
 	/// Take back `key`, handed out and never read: it is owed again where it came from, the
@@ -3368,8 +3366,9 @@ impl Cursor {
 		}
 	}
 
-	/// The next group a fill answered for this cursor in `order`, cached and not handed out
-	/// yet. One evicted before it got to it lapses, asked again once it is the front.
+	/// The next group a fill answered for this cursor in `order`, not handed out yet. One
+	/// evicted before it got to it lapses, asked again once it is the front, or is handed out to
+	/// board a flight if the cache can't hold it (see [`Misses::answer`]).
 	pub(super) fn next_filled(&mut self, order: Order) -> Option<group::Handle> {
 		let misses = self.misses.as_mut().filter(|misses| misses.has_filled())?;
 		let mut given_up = Vec::new();
@@ -3678,7 +3677,7 @@ impl Cursor {
 			let goes_first = if ascending { next.0 < first.0 } else { next.0 > first.0 };
 			if goes_first { next } else { first }
 		})?;
-		let stale = state.gives_up(key, &drift.edge, drift.asked.at(key), self.filter.joined.at());
+		let stale = self.gives_up(&state, key, drift);
 		drop(state);
 		if stale_only && stale.is_none() {
 			return None;
@@ -4133,6 +4132,24 @@ impl Cursor {
 			let polled = self.poll(waiter, |state| {
 				began.set(Some(state.data.cached));
 				let next = state.poll_next_in_range(floor, end, window);
+				// One the cache let go of goes out in its turn, to board a flight once read.
+				let owed = floor..end.unwrap_or(u64::MAX);
+				let unheld = (self.misses.as_deref())
+					.filter(|_| !owed.is_empty())
+					.and_then(|misses| {
+						Some((
+							misses,
+							misses.unheld_in(state, &owed).find(|key| window.contains(*key))?,
+						))
+					})
+					.filter(|(_, key)| match &next {
+						Poll::Ready(Ok(Some(cached))) => *key < cached.start,
+						_ => true,
+					})
+					.and_then(|(misses, key)| misses.answer(state, key));
+				if let Some(group) = unheld {
+					return Poll::Ready(Ok((Some(group), snapshot(state))));
+				}
 				if next.is_pending() {
 					self.park_tail(state, waiter);
 				}

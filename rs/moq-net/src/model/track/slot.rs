@@ -211,7 +211,13 @@ impl Slot {
 	/// rather than released by cache policy: lost to the cache, as an evicted group is, so a
 	/// reader still owed it asks for it again.
 	pub(super) fn is_abandoned(&self) -> bool {
-		self.visible && self.is_aborted() && !self.copies().any(group::Handle::is_released)
+		self.visible && self.has_failed()
+	}
+
+	/// Whether every copy failed or was given up, the feed's or a fill's, rather than released by
+	/// cache policy.
+	pub(super) fn has_failed(&self) -> bool {
+		self.is_aborted() && !self.copies().any(group::Handle::is_released)
 	}
 
 	/// The mean access over copies still held, weighed the way each one samples the

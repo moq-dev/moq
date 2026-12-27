@@ -2049,6 +2049,49 @@ impl CachedFetch {
 			&& (self.state.read().unholdable(self.key..self.key + 1)).is_empty()
 	}
 
+	/// The group once it landed and the cache let it go before this fetch took it, with no room
+	/// to hold it again: its reader boards a flight for it (see [`TrackState::lost_copy`]).
+	/// `None` when no fill answered it, its source gave it up, or a fill of its own could hold it
+	/// this time (see [`Self::lapsed`]).
+	fn lost(&self) -> Option<group::Consumer> {
+		let outcome = self.result.as_ref()?.outcome().read();
+		let key = self.key;
+		if !outcome.is_accepted(key) || outcome.refused(key).is_some() || !outcome.cut(&(key..key + 1)).is_empty() {
+			return None;
+		}
+		drop(outcome);
+		if self.lapsed() {
+			return None;
+		}
+		let state = self.state.read();
+		// A copy that failed rather than went is an answer of its own.
+		if state.data.lookup.get(&key).is_some_and(Slot::has_failed) {
+			return None;
+		}
+		let group = state.lost_copy(key)?;
+		let expiry = self.expiry(state.cache.clone());
+		drop(state);
+		Some(self.resolve(group.consume(), &expiry))
+	}
+
+	/// What gives the group up while its reader waits on it.
+	fn expiry(&self, cache: Arc<cache::Track>) -> Arc<dyn group::Expiry> {
+		Arc::new(FetchExpiry {
+			reading: Reading::new(self.state.clone(), cache),
+			key: self.key,
+			priority: self.priority,
+			superseded: Superseded::default(),
+		})
+	}
+
+	/// `group` for the caller, reading only the frames it asked for.
+	fn resolve(&self, group: group::Consumer, expiry: &Arc<dyn group::Expiry>) -> group::Consumer {
+		group
+			.with_range(self.frame_start..)
+			.with_end(self.frame_end)
+			.with_expiry(expiry.clone())
+	}
+
 	/// The same fetch, made of `state` now.
 	fn again(&self, state: kio::Consumer<TrackState>) -> Self {
 		let opened = state.read().cache.pool().now_wall();
@@ -2081,18 +2124,8 @@ impl CachedFetch {
 
 		// Hand back a consumer sitting where the caller asked rather than at the group's
 		// own start. Coverage was checked first, so this can only skip frames they excluded.
-		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-			reading: Reading::new(self.state.clone(), cache),
-			key,
-			priority: self.priority,
-			superseded: Superseded::default(),
-		});
-		let resolve = |group: group::Consumer| {
-			group
-				.with_range(frame_start..)
-				.with_end(self.frame_end)
-				.with_expiry(expiry.clone())
-		};
+		let expiry = self.expiry(cache);
+		let resolve = |group: group::Consumer| self.resolve(group, &expiry);
 		if let Some(group) = &self.hit {
 			return Poll::Ready(Ok(resolve((**group).clone())));
 		}
@@ -2162,7 +2195,8 @@ impl CachedFetch {
 		if let Some(group) = partial.as_ref().and_then(group::Handle::try_consume) {
 			return Poll::Ready(Ok(resolve(group)));
 		}
-		Poll::Ready(Err(err))
+		// Only once nothing above settled the fetch, such as the group going stale.
+		Poll::Ready(self.lost().ok_or(err))
 	}
 }
 

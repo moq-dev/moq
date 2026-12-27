@@ -1559,6 +1559,17 @@ impl GroupState {
 		}
 	}
 
+	/// Whether the pool evicted this copy before its ingest settled the relay state, so nothing
+	/// here says whether the group has any.
+	#[cfg(feature = "async")]
+	pub(super) fn lost_wire(&self) -> bool {
+		// A finished group settled its state, evicted since or not.
+		matches!(self.outcome, Outcome::Aborted(Abort::Evicted))
+			&& !self.wrote
+			&& self.partial.is_none()
+			&& self.wire().is_none()
+	}
+
 	/// The first time the group can't yet place: none once finished, else its newest frame's
 	/// timestamp, or 0 with no timed frame. A frame past a time puts the group's End past it
 	/// too, and an aborted copy may have lost the End its group was sent with.

@@ -66,7 +66,7 @@ to their merged PRs.
    `vectors/cache-oracle/cases/ended_copy_edge.json` under seed `206`
    (`KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1`) after receiving `END(73)`,
    `START(0)`, `SKIP(1..6)` (`Rule::Owed`).
-9. [empty-cache-group-not-found](/quest/0.22.0/cache-oracle-sweep-bugs/empty-cache-group-not-found.md)
+9. [empty-cache-group-not-found](https://github.com/moq-dev/moq/pull/14572)
    (`[M]`, [#14507](https://github.com/moq-dev/moq/issues/14507)): after
    [#14499](https://github.com/moq-dev/moq/pull/14499) fixed the hang, a
    bounded read through three zero-capacity relays can still receive group

@@ -243,7 +243,8 @@ pub(crate) struct Outcome {
 	answer: Option<group::Handle>,
 	// What it held, answered or still landing, that a debt evicted with no room to hold it
 	// again beside the pins and the other holds: a refill would be evicted the same way, so a
-	// reader finding the eviction gives it up, and a lite-07 recovery is not asked again.
+	// reader finding the eviction boards a flight of its own, or gives it up where no handler
+	// serves one, and a lite-07 recovery is not asked again.
 	// Kept until no join reads it, so neither a grace nor a debt forgets it.
 	unfit: RangeSet<u64>,
 	// What it asked for, answered or still landing, whose source gave the copy up, as a peer
@@ -1848,6 +1849,18 @@ impl FillGroups {
 		unfit
 	}
 
+	/// The part of [`Self::unfit`] a debt evicted, so it landed whole or was landing, and its
+	/// source has it still.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn evicted(&self) -> RangeSet<u64> {
+		let outcome = self.inner.result.read();
+		let mut evicted = outcome.unfit.clone();
+		for run in outcome.cut.iter() {
+			evicted.remove(run.clone());
+		}
+		evicted
+	}
+
 	/// Whether a group this fill answered has yet to reach a reader, so it asks for nothing
 	/// more for now.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
@@ -1869,6 +1882,19 @@ impl FillGroups {
 	/// groups a reader still reads count, as with [`Self::drop_groups`]. Returns whether any did.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn lapse_groups(&self, groups: ops::Range<u64>) -> bool {
+		self.lapse(groups, false)
+	}
+
+	/// [`Self::lapse_groups`] for groups no fill can hold: whatever room the pool has by now, no
+	/// reader asks for them into the cache again. Each boards a flight
+	/// instead, or gives them up where no handler serves one.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn evict_groups(&self, groups: ops::Range<u64>) -> bool {
+		self.lapse(groups, true)
+	}
+
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	fn lapse(&self, groups: ops::Range<u64>, unfit: bool) -> bool {
 		let owed = self.inner.owed(groups);
 		if owed.is_empty() {
 			return false;
@@ -1878,6 +1904,9 @@ impl FillGroups {
 		};
 		for run in owed.iter() {
 			outcome.lapse(run.clone());
+			if unfit {
+				outcome.unfit.insert(run.clone());
+			}
 		}
 		drop(outcome);
 		for run in owed.iter() {

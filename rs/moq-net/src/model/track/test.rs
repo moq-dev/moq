@@ -8,6 +8,8 @@ mod kept;
 mod pool_model;
 #[cfg(feature = "async")]
 mod ranked;
+#[cfg(feature = "async")]
+mod unheld;
 
 #[test]
 fn authored_tracks_discard_the_upstream_properties() {
@@ -32142,6 +32144,52 @@ async fn a_fetch_asks_a_group_its_feed_dropped() {
 			.unwrap()
 			.expect("a live track");
 		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+	}
+}
+
+/// A fetch asks for the groups its feed dropped though the record of the drops is gone, whether
+/// a debt or the grace forgot it before the fetch looked: the feed never sends them, so a fetch
+/// that awaited one would hang. It still awaits the group between them, which the feed owes.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetch_asks_a_group_its_feed_dropped_even_once_forgotten() {
+	for (pending, parked) in [(false, false), (false, true), (true, false), (true, true)] {
+		let case = format!("pending {pending}, parked {parked}");
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		producer.proven();
+		let dynamic = producer.requests();
+		producer.report_largest(Position::group(9), false);
+		producer.set_fed(Fed::Groups(std::iter::once(1..4).collect()));
+		match pending {
+			true => producer.request_start(None).unwrap(),
+			false => producer.start_resolved(1).unwrap(),
+		};
+		let mut fetch = producer.subscribe(Subscription {
+			session: true,
+			placed: [(0, 1)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(1),
+				end: Some(3),
+				..Default::default()
+			}])
+		});
+		if parked {
+			assert_eq!(read_now(&mut fetch, false), None, "{case}: the feed still brings them");
+			assert!(dynamic.requested_fill().now_or_never().is_none(), "{case}");
+		}
+		producer.drop_received(1..2, Vec::new());
+		producer.drop_received(3..4, Vec::new());
+		producer.forget_lost();
+		assert_eq!(read_now(&mut fetch, false), None, "{case}: the fills are out");
+		let mut asked = RangeSet::new();
+		let mut fills = Vec::new();
+		while let Some(fill) = dynamic.requested_fill().now_or_never() {
+			let fill = fill.unwrap().expect("a live track");
+			asked.insert(fill.start().group..fill.end());
+			fills.push(fill);
+		}
+		assert_eq!(asked, RangeSet::from_iter([1..2, 3..4]), "{case}");
 	}
 }
 

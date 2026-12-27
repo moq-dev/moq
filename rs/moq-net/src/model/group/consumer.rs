@@ -362,9 +362,21 @@ impl Consumer {
 	}
 
 	/// The relay state an egress header describes, once the ingest has set it, or
-	/// `Error::Stream(StreamError::Old)` once the drift budget gives up on the group first.
+	/// `Error::Stream(StreamError::Old)` once the drift budget gives up on the group first. A copy
+	/// evicted before its ingest set any says nothing of the group, so the flight that brings the
+	/// rest of it does.
 	#[cfg(feature = "async")]
 	pub(crate) fn poll_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Wire>>> {
+		if self.cursor.state.read().lost_wire() {
+			ready!(self.poll_resumed(waiter, Progress::Frame, |group, waiter| {
+				group.poll_flown(waiter, |group, _| {
+					Poll::Ready(match group.cursor.state.read().lost_wire() {
+						true => Err(Error::Stream(StreamError::Evicted)),
+						false => Ok(Some(())),
+					})
+				})
+			}))?;
+		}
 		// A dropped producer settled whatever it was going to.
 		let res = self
 			.cursor

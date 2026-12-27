@@ -222,6 +222,20 @@ impl Producer {
 		}
 	}
 
+	/// A copy the pool evicted before it was handed out: it holds nothing, so a reader boards a
+	/// flight for the group from its first frame, as one whose copy was evicted under it does.
+	/// The track never caches it, so nothing is recorded changed.
+	pub(in crate::model) fn evicted(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Handle {
+		let group = Self::new(info, track, cache);
+		if let Ok(mut state) = group.handle.state.write() {
+			state.outcome = Outcome::Aborted(Abort::Evicted);
+			group.handle.alive.fall.store(Fall::Released as u8, Ordering::Release);
+			state.release(false);
+			state.close();
+		}
+		group.handle.clone()
+	}
+
 	/// Refuse a timed frame 0 that is not at the group's key, for a group handed out empty to a
 	/// writer that stamps frame 0 itself: every other path creates the group from frame 0.
 	pub(in crate::model) fn keyed(self) -> Self {

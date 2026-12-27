@@ -4032,6 +4032,12 @@ export class Producer {
 				cutRun(awaited, dropped.start, dropped.end);
 			for (const dropped of intersect(wire?.dropped ?? [], from, bound))
 				cutRun(awaited, dropped.start, dropped.end);
+			// Past MAX_RUNS the oldest drops are forgotten, but the arrivals still say the feed is past
+			// them, or forgot them too, so nothing below the highest is awaited forever. Mirrors the
+			// Rust `TrackState::feed_dropped`.
+			const told = min(wire?.dropped?.at(-1)?.end ?? 0n, bound);
+			for (const dropped of this.#arrivals.accounted(from, told)) cutRun(awaited, dropped.start, dropped.end);
+			cutRun(awaited, from, min(this.#arrivals.forgotten ?? 0n, told));
 		}
 		return { end: bound, awaited, fed };
 	}
