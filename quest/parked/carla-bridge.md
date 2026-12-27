@@ -106,3 +106,4 @@ probe opens the camera's own backend with a CPU picture.
 ## Related
 
 - [GPU CI](/quest/0.24/gpu-ci.md) - gates NVIDIA correctness on hardware in the merge queue
+- [Move and remove demo/carla from moq in 0.23](/quest/0.23/remove-demo-carla.md) - `demo/carla` is frozen in `moq` and scheduled to move to `moq-dev/carla` in `0.23`
