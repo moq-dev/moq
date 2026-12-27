@@ -37,7 +37,3 @@ Public API: additive (`moq_audio::bus::Live::stats(&self) -> Stats` and `#[non_e
 ## Closes
 
 - [#14159](https://github.com/moq-dev/moq/issues/14159)
-
-## Related
-
-- [Add bus::Driver::skip(frames) in moq-audio for O(1) timeline jumps](/quest/0.22.x/audio-bus-driver-skip.md) - also modifies `rs/moq-audio/src/bus.rs`

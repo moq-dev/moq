@@ -841,7 +841,8 @@ impl Consumer {
 		{
 			fade.cut();
 		}
-		let padded = self.pad(joined, &mut output[..whole]);
+		let padded = self.padding(joined).min(whole / self.channels) * self.channels;
+		output[..padded].fill(0.0);
 		self.render(Source::Quiet, &mut output[..padded]);
 		let read = padded + self.fill(&mut output[padded..whole], padded / self.channels);
 		if read < whole {
@@ -983,13 +984,20 @@ impl Consumer {
 		!self.shared.clocked.load(Ordering::Acquire) || self.shared.anchor.load(Ordering::Acquire) >> 32 != 0
 	}
 
-	/// Pad silence ahead of the queue once the reader is ahead of the clock by
+	/// Frames of silence a jump starting at `now` crosses before consuming
+	/// queued audio, using the same decision as a read at that position.
+	pub(crate) fn padding_at_frame(&mut self, now: usize) -> usize {
+		self.now = now;
+		self.padding(self.joined)
+	}
+
+	/// Frames of silence ahead of the queue once the reader is ahead of the clock by
 	/// more than its bound, or one window when that is larger, as a target rise
-	/// leaves it, until the clock reaches it, returning the samples padded.
+	/// leaves it, until the clock reaches it.
 	/// Less than that is the stretch's to slow down onto. Before it `joined`,
 	/// past one hop. A tail before a declared or finished end is never skipped,
 	/// but it still waits for the clock rather than playing early.
-	fn pad(&mut self, joined: bool, output: &mut [f32]) -> usize {
+	fn padding(&mut self, joined: bool) -> usize {
 		let Some((hop, window)) = self.stretch.as_ref().map(|stretch| (stretch.hop, stretch.window)) else {
 			return 0;
 		};
@@ -1000,12 +1008,7 @@ impl Consumer {
 		let eligible = self.shared.clocked.load(Ordering::Acquire) && !refilling && self.available() > 0;
 		let threshold = if joined { bound.max(window as i64) } else { hop as i64 };
 		self.padding = eligible && lead > if self.padding { 0 } else { threshold };
-		if !self.padding {
-			return 0;
-		}
-		let samples = (lead as usize).min(output.len() / self.channels) * self.channels;
-		output[..samples].fill(0.0);
-		samples
+		if self.padding { lead as usize } else { 0 }
 	}
 
 	/// Whether running dry now is a silence the writer declared: an end it has
