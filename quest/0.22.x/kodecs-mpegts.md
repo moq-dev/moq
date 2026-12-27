@@ -8,7 +8,7 @@ Non-goals: breaking `moq-mux`'s public API or wire format (removing `From<mpeg2t
 
 ## Plan
 
-Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ promote `kodecs-mpegts` (together with its patch-safe security prerequisites `ts-schedule.md` and `ts-import-churn.md`, plus follow-up `prune-tests-moq-mux-ts.md`) out of `0.24` into `0.22.x` to pull ~81K LOC of pure MPEG-TS code/tests out of `rs/moq-mux` ahead of `0.23`.
+Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ promote `kodecs-mpegts` (together with its patch-safe security prerequisite `ts-schedule.md`, plus follow-up `prune-tests-moq-mux-ts.md`) out of `0.24` into `0.22.x` to pull ~81K LOC of pure MPEG-TS code/tests out of `rs/moq-mux` ahead of `0.23`.
 
 Decided 2026-12-07 (maintainer, `/quest-plan` on moving TS out of `moq-mux` into `moq-dev/kodecs`, revisiting the Nov 2026 non-goal in [moq-dev/moq#10477](https://github.com/moq-dev/moq/pull/10477)):
 
@@ -32,7 +32,6 @@ Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error
 ## Required
 
 - [Schedule MPEG-TS slots as they are read](/quest/0.22.x/ts-schedule.md) - security fixes to `schedule.rs` land before `kodecs-mpegts` moves it
-- [Publish at most one catalog per MPEG-TS decode call](/quest/0.22.x/ts-import-churn.md) - security fixes to `psi.rs` land before `kodecs-mpegts` moves it
 
 ## Related
 

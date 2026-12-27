@@ -198,6 +198,8 @@ struct Program {
 	reads: Vec<(u16, Checks)>,
 	/// Whether the current [`Programs::decode_at`] call routed it a packet.
 	touched: bool,
+	/// Catalog edits staged for the current [`Programs::decode_at`] call.
+	batch: Option<catalog::Batch<Ext>>,
 }
 
 impl Program {
@@ -400,6 +402,7 @@ impl Programs {
 		let mut demux = std::mem::take(&mut self.demux);
 		let result = self.decode_with(&mut demux, data, sent);
 		self.demux = demux;
+		self.drop_batches();
 		result
 	}
 
@@ -410,6 +413,9 @@ impl Programs {
 	}
 
 	fn decode_with(&mut self, demux: &mut Demux, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<()> {
+		for program in &mut self.programs {
+			program.batch = Some(program.import.batch());
+		}
 		demux.push(data, sent);
 		let mut read = None;
 		while let Some(packet) = demux.next() {
@@ -503,13 +509,21 @@ impl Programs {
 		}
 		// Only a program that read something has anything to flush or announce, so a call
 		// costs what it carried rather than one pass over every program.
-		for index in self.touched.drain(..) {
+		let touched = std::mem::take(&mut self.touched);
+		for index in touched {
 			let program = &mut self.programs[index];
 			program.touched = false;
 			program.import.flush_batch()?;
+			program.batch.take();
 			program.announce_if_listed()?;
 		}
 		Ok(())
+	}
+
+	fn drop_batches(&mut self) {
+		for program in &mut self.programs {
+			program.batch.take();
+		}
 	}
 
 	/// Follow a whole PAT, from the first that lists a program: retire each started program it
@@ -673,7 +687,11 @@ impl Programs {
 				program = program.number,
 				"TS program left the PAT; retiring its broadcast"
 			);
-			program.import.finish_in_place()?;
+			if let Err(err) = program.import.finish_in_place() {
+				program.batch.take();
+				return Err(err);
+			}
+			program.batch.take();
 			self.announced |= program.announce_if_listed()?;
 			program.catalog.finish()?;
 		}
@@ -848,6 +866,7 @@ impl Programs {
 		let mut import = Import::new(route.broadcast().clone(), catalog.reserve())
 			.with_program(number)
 			.with_pmt(pmt_pid, sections);
+		let batch = import.batch();
 		import.handle_pat(pat)?;
 		let listed = route.broadcast().consume().track(hang::Catalog::DEFAULT_NAME)?;
 		self.programs.push(Program {
@@ -859,6 +878,7 @@ impl Programs {
 			claims: Vec::new(),
 			reads: Vec::new(),
 			touched: false,
+			batch: Some(batch),
 		});
 		let index = self.programs.len() - 1;
 		self.reclaim(index, None);
@@ -1105,6 +1125,15 @@ mod test {
 			.collect()
 	}
 
+	/// The number of catalog snapshots published for each running program.
+	fn publications(programs: &Programs) -> Vec<u64> {
+		programs
+			.programs
+			.iter()
+			.map(|program| program.catalog.published())
+			.collect()
+	}
+
 	/// Steps of a two-program multiplex: each a PAT listing `listed`, both programs' PMTs, and a
 	/// PCR and an MP2 PES of two frames on each program, whether or not the PAT lists it.
 	struct Steps {
@@ -1155,7 +1184,16 @@ mod test {
 		let one = identities(&programs);
 		assert_eq!(one.len(), 1);
 
+		let before = publications(&programs);
 		steps.step(&mut programs, &[(1, 0x100), (2, 0x200)]);
+		let after = publications(&programs);
+		assert!(
+			after
+				.iter()
+				.zip(before)
+				.all(|(after, before)| after.saturating_sub(before) <= 1)
+		);
+		assert_eq!(after[1], 1, "a program created in the decode call publishes once");
 		let both = identities(&programs);
 		assert_eq!(both[0], one[0], "program 1 carries on");
 		assert_eq!(both[1].0, 2, "the added program publishes");

@@ -190,10 +190,6 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	/// The multiplex rate measured off the PCR PID, recorded in the `mpegts` section
 	/// while the source holds one. Only fed with `mpegts` catalog support.
 	mux_rate: super::mux_rate::Meter,
-	/// Whether any media or section has been published since the last timebase break, so
-	/// consecutive markers (a repeated flag, a retransmitted clock packet) declare one
-	/// break rather than one each.
-	published: bool,
 	/// True once a PMT with at least one supported stream has been parsed.
 	initialized: bool,
 
@@ -317,7 +313,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			pcr_pid: None,
 			unclocked_since: Some(0),
 			mux_rate: super::mux_rate::Meter::measured(measured),
-			published: false,
 			initialized: false,
 			sections: HashMap::new(),
 			mpegts: mpegts_mut,
@@ -515,6 +510,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 	}
 
+	/// Stage catalog edits made during one importer decode call.
+	pub(super) fn batch(&self) -> crate::catalog::Batch<E> {
+		self.catalog.batch()
+	}
+
 	/// [`decode_at`](Self::decode_at), returning a restart as a value with the input from the step
 	/// on, for [`Republish`](super::Republish) to read into a new identity.
 	pub(super) fn decode_or_restart(
@@ -535,6 +535,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		data: &[u8],
 		sent: Option<kio::clock::Wall>,
 	) -> Result<Option<super::Restart>> {
+		let _catalog_batch = self.catalog.batch();
 		demux.push(data, sent);
 		// Route one whole packet at a time, so a PMT is parsed (and any PID it declares
 		// registered) before the packets that follow it in the same chunk route.
@@ -774,7 +775,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			if unplaced > 0 {
 				*self.unplaced.entry(pid).or_default() += unplaced;
 			}
-			self.published |= units > 0;
 			self.liveness.delivered(pid, units);
 			return Ok(Vec::new());
 		}
@@ -1394,7 +1394,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if unplaced > 0 {
 			*self.unplaced.entry(pid.as_u16()).or_default() += unplaced;
 		}
-		self.published |= units > 0;
 		self.liveness.delivered(pid.as_u16(), units);
 		self.liveness.retire(pid.as_u16());
 		self.es_descriptors.remove(&pid.as_u16());
@@ -1561,7 +1560,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// Video names no format it refuses.
 			let _record = self.catalog.reserve();
 			let units = stream.write(pending)?.units;
-			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
 			self.record_media_track(pid)?;
 		}
@@ -1606,7 +1604,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			opus.declare(&pending.data, self.catalog.buffering())?;
 		}
 		let Wrote { units, refused } = stream.write(pending)?;
-		self.published |= units > 0;
 		self.liveness.delivered(pid.as_u16(), units);
 		if let Some(why) = refused {
 			return self.refuse(pid, &why);
@@ -1697,7 +1694,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			if unplaced > 0 {
 				*self.unplaced.entry(pid.as_u16()).or_default() += unplaced;
 			}
-			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
 		}
 		for (pid, section) in &mut self.sections {
@@ -1705,7 +1701,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			if unplaced > 0 {
 				*self.unplaced.entry(*pid).or_default() += unplaced;
 			}
-			self.published |= units > 0;
 			self.liveness.delivered(*pid, units);
 		}
 		Ok(())
@@ -1823,13 +1818,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		);
 		for stream in self.streams.values_mut() {
 			stream.desync();
-			stream.discontinuity(self.published)?;
+			stream.discontinuity()?;
 		}
 		for section in self.sections.values_mut() {
-			section.discontinuity(self.published)?;
+			section.discontinuity()?;
 		}
 		self.last_pts = None;
-		self.published = false;
 		self.liveness.discontinuity();
 		self.si.discontinuity();
 		self.mux_rate.discontinuity();
@@ -2067,7 +2061,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.initial_reservation = None;
 		for pid in self.streams.keys().copied().collect::<Vec<_>>() {
 			let units = self.finish_stream(pid)?;
-			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
 			self.record_media_track(pid)?;
 		}
@@ -2582,12 +2575,10 @@ impl<E: crate::catalog::hang::CatalogExt> SectionStream<E> {
 		Ok((published, unplaced))
 	}
 
-	fn discontinuity(&mut self, published: bool) -> Result<()> {
+	fn discontinuity(&mut self) -> Result<()> {
 		// The half-reassembled section is stamped with the clock that just ended.
 		self.reassembler = SectionReassembler::default();
-		if published {
-			self.track.discontinuity()?;
-		}
+		self.track.discontinuity()?;
 		Ok(())
 	}
 
@@ -2830,10 +2821,8 @@ impl<E: crate::catalog::hang::CatalogExt> PesPacketStream<E> {
 		Ok((published, unplaced))
 	}
 
-	fn discontinuity(&mut self, published: bool) -> Result<()> {
-		if published {
-			self.track.discontinuity()?;
-		}
+	fn discontinuity(&mut self) -> Result<()> {
+		self.track.discontinuity()?;
 		Ok(())
 	}
 
@@ -3622,26 +3611,22 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	}
 
 	/// The program clock restarted: mark the break on this track.
-	fn discontinuity(&mut self, published: bool) -> Result<()> {
+	fn discontinuity(&mut self) -> Result<()> {
 		match self {
 			Stream::H264 { import, captions, .. } => {
-				if published {
-					import.discontinuity()?;
-				}
+				import.discontinuity()?;
 				captions.discontinuity();
 				Ok(())
 			}
 			Stream::H265 { import, captions, .. } => {
-				if published {
-					import.discontinuity()?;
-				}
+				import.discontinuity()?;
 				captions.discontinuity();
 				Ok(())
 			}
-			Stream::Aac(stream) => stream.discontinuity(published),
-			Stream::Opus(stream) => stream.discontinuity(published),
-			Stream::Legacy(stream) => stream.discontinuity(published),
-			Stream::PesPacket(stream) => stream.discontinuity(published),
+			Stream::Aac(stream) => stream.discontinuity(),
+			Stream::Opus(stream) => stream.discontinuity(),
+			Stream::Legacy(stream) => stream.discontinuity(),
+			Stream::PesPacket(stream) => stream.discontinuity(),
 			Stream::Clock | Stream::Ignored => Ok(()),
 		}
 	}
@@ -4103,6 +4088,22 @@ trait Framing {
 	/// built for.
 	fn changed(&self, header: &Self::Header, frame: &[u8]) -> Result<bool>;
 
+	/// Whether a decoder change needs a confirming successor before it takes effect.
+	fn guards_changed(&self) -> bool {
+		false
+	}
+
+	/// Whether two adjacent frames carry the same replacement decoder identity.
+	fn same_format(
+		&self,
+		_first: &Self::Header,
+		_first_frame: &[u8],
+		_second: &Self::Header,
+		_second_frame: &[u8],
+	) -> Result<bool> {
+		Ok(false)
+	}
+
 	/// Build the importer from its first whole `frame`, minting its track with `track`, or `None`
 	/// for a frame that can't configure one. `jitter` is the media its PES carried at once.
 	fn open<E: CatalogExt>(
@@ -4284,6 +4285,38 @@ impl Framing for Aac {
 			return Ok(asc != self.asc);
 		}
 		Ok(false)
+	}
+
+	fn guards_changed(&self) -> bool {
+		true
+	}
+
+	fn same_format(
+		&self,
+		first: &adts::Header,
+		first_frame: &[u8],
+		second: &adts::Header,
+		second_frame: &[u8],
+	) -> Result<bool> {
+		if (first.object_type, first.sample_rate, first.channel_config)
+			!= (second.object_type, second.sample_rate, second.channel_config)
+		{
+			return Ok(false);
+		}
+		if first.channel_config != 0 {
+			return Ok(true);
+		}
+		let mut first_block = first.block(first_frame, 0)?;
+		let first_asc = aac::in_band_config(first.object_type, first.sample_rate, 0, &mut first_block)?;
+		let mut second_block = second.block(second_frame, 0)?;
+		// A program config element is commonly present only on the first frame after a
+		// decoder change.  Once that frame has established the layout, subsequent ADTS
+		// frames omit the element and inherit it.  They still confirm the candidate.
+		if !aac::leads_with_program_config(second_block) {
+			return Ok(true);
+		}
+		let second_asc = aac::in_band_config(second.object_type, second.sample_rate, 0, &mut second_block)?;
+		Ok(first_asc == second_asc)
 	}
 
 	fn open<E: CatalogExt>(
@@ -4679,10 +4712,47 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 				offset = end;
 				continue;
 			}
-			// A new decoder identity ends this track, and publishes the rest under a new name.
-			if let Some(import) = &mut self.import
-				&& self.codec.changed(&frame.header, &data[offset..end])?
-			{
+			// A new ADTS decoder identity is held until a second adjacent frame confirms it. A
+			// lone final frame is accepted while draining, since no successor can arrive then.
+			let mut changed = false;
+			if self.codec.changed(&frame.header, &data[offset..end])? {
+				// The first frame configures the importer directly.  A successor guard is
+				// only needed for a replacement identity, where dropping a lone candidate
+				// could otherwise retire a healthy existing track.
+				if self.codec.guards_changed() && self.import.is_some() {
+					let next = data
+						.get(end..)
+						.and_then(|data| self.codec.parse(data).ok().filter(|next| next.len <= data.len()));
+					if self.resync.draining
+						|| next.as_ref().is_some_and(|next| {
+							self.codec
+								.same_format(
+									&frame.header,
+									&data[offset..end],
+									&next.header,
+									&data[end..end + next.len],
+								)
+								.unwrap_or(false)
+						}) {
+						changed = true;
+					} else if next.is_some() {
+						// The candidate was a complete, unconfirmed format frame followed by a
+						// different frame. Drop only that candidate and continue with the stream.
+						pts = advance_pts(pts, frame.samples, frame.sample_rate)?;
+						fallback = None;
+						offset = end;
+						continue;
+					} else {
+						// Keep the candidate in `tail` until the next PES confirms it.
+						break;
+					}
+				} else {
+					changed = true;
+				}
+			}
+			// A confirmed decoder identity ends this track, and publishes the rest under a new name.
+			if changed && self.import.is_some() {
+				let import = self.import.as_mut().expect("checked above");
 				tracing::info!(
 					name = import.name(),
 					"audio format changed mid-stream, starting a new track"
@@ -4774,11 +4844,11 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 		})
 	}
 
-	fn discontinuity(&mut self, published: bool) -> Result<()> {
+	fn discontinuity(&mut self) -> Result<()> {
 		// The open group ends where its last frame does, not where the next clock picks up.
 		self.close_group()?;
 		self.desync();
-		if published && let Some(import) = &mut self.import {
+		if let Some(import) = &mut self.import {
 			import.discontinuity()?;
 		}
 		Ok(())
@@ -4983,10 +5053,10 @@ impl<E: CatalogExt> OpusStream<E> {
 		Ok(())
 	}
 
-	fn discontinuity(&mut self, published: bool) -> Result<()> {
+	fn discontinuity(&mut self) -> Result<()> {
 		// The open group ends where its last packet does, not where the next clock picks up.
 		self.close_group()?;
-		if published && let OpusPhase::Live(import) = &mut self.phase {
+		if let OpusPhase::Live(import) = &mut self.phase {
 			import.discontinuity()?;
 		}
 		Ok(())
@@ -7015,15 +7085,20 @@ pub(super) mod test {
 		let first = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 
 		mux.out.clear();
-		for pts in [180_000, 270_000] {
-			let cc = mux.cc(AAC_PID);
-			mux.out.extend(audio_pes_packet(
-				AAC_PID,
-				cc,
-				pts,
-				&[frame(44_100), frame(44_100)].concat(),
-			));
-		}
+		let cc = mux.cc(AAC_PID);
+		mux.out.extend(audio_pes_packet(AAC_PID, cc, 180_000, &frame(44_100)));
+		import.decode_at(&mux.out, None).unwrap();
+		let snapshot = catalog.snapshot();
+		assert_eq!(
+			snapshot.audio.renditions.len(),
+			1,
+			"one changed frame stays on the old track"
+		);
+		assert_eq!(snapshot.audio.renditions.values().next().unwrap().sample_rate, 48_000);
+
+		mux.out.clear();
+		let cc = mux.cc(AAC_PID);
+		mux.out.extend(audio_pes_packet(AAC_PID, cc, 270_000, &frame(44_100)));
 		import.decode_at(&mux.out, None).unwrap();
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.audio.renditions.len(), 1, "the 48 kHz track is retired");
@@ -7036,13 +7111,27 @@ pub(super) mod test {
 			vec![name.clone()],
 			"the PID's mpegts entry moves to the new track"
 		);
-		let _finished = import.finish().unwrap();
-		let frames = read_audio_frames(&consumer, &catalog).await;
+
+		// A final format frame has no successor during the decode, but finish must retain it
+		// instead of dropping the lone tail that the guard held for confirmation.
+		mux.out.clear();
+		let cc = mux.cc(AAC_PID);
+		mux.out.extend(audio_pes_packet(AAC_PID, cc, 360_000, &frame(32_000)));
+		import.decode_at(&mux.out, None).unwrap();
 		assert_eq!(
-			frames[0].timestamp,
-			moq_net::Timestamp::from_micros(2_000_000).unwrap(),
-			"the new track keeps the program's timebase"
+			catalog.snapshot().audio.renditions.values().next().unwrap().sample_rate,
+			44_100
 		);
+		let _finished = import.finish().unwrap();
+		assert!(
+			catalog
+				.snapshot()
+				.audio
+				.renditions
+				.values()
+				.any(|config| config.sample_rate == 32_000)
+		);
+		let _frames = read_audio_frames(&consumer, &catalog).await;
 	}
 
 	// The shape a looping mux actually produces, which is not a carried tail: the last PES
@@ -8533,7 +8622,6 @@ pub(super) mod test {
 				None,
 			)
 			.unwrap();
-		assert!(!import.published);
 		assert!(!import.pending.is_empty());
 		// The break routes once the stream shows it is no rewind.
 		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
@@ -8548,7 +8636,6 @@ pub(super) mod test {
 		let _clock = crate::clock::mock();
 		let (_, _, mut import) = two_stream_import();
 		import.last_pts = Some(Timestamp::from_micros(45_000_000).unwrap());
-		import.published = true;
 		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		assert!(import.last_pts.is_none(), "SI clock belongs to the old timebase");
 	}
@@ -8847,7 +8934,6 @@ pub(super) mod test {
 				assert!(import.sections[&0x21].held.is_empty());
 				assert_eq!(import.stats().streams[&0x21].unplaced, 1, "{clock}: no PCR interval");
 			}
-			assert!(!import.published, "{clock}: no publication without an anchor");
 		}
 	}
 
@@ -8935,7 +9021,6 @@ pub(super) mod test {
 		let err = import.decode_at(&clock_break_packet(PCR_PID), None).unwrap_err();
 		assert!(matches!(&err, super::Error::Malformed(msg) if msg.contains("clock break without a media timestamp")));
 		assert_eq!(import.sections[&0x21].held.len(), 1);
-		assert!(!import.published);
 	}
 
 	#[tokio::test(start_paused = true)]

@@ -144,6 +144,10 @@ struct Imported {
 }
 
 fn import(data: &[u8]) -> Imported {
+	import_chunks(&[data])
+}
+
+fn import_chunks(chunks: &[&[u8]]) -> Imported {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(
@@ -152,7 +156,9 @@ fn import(data: &[u8]) -> Imported {
 	)
 	.unwrap();
 	let mut import = super::Import::new(broadcast, catalog.reserve());
-	import.decode_at(data, None).unwrap();
+	for chunk in chunks {
+		import.decode_at(chunk, None).unwrap();
+	}
 	import.finish_in_place().unwrap();
 	Imported {
 		consumer,
@@ -739,17 +745,19 @@ async fn pmt_changes_are_stamped_at_their_media_time() {
 	for index in 0..60 {
 		pes(&mut mux, AUDIO_PID, 90_000 * (index + 1), &aac.repeat(3));
 	}
+	let first = mux.out.len();
 	let both: &[(u8, u16, &[u8])] = &[(0x0f, AUDIO_PID, b""), (0x81, ADDED, b"")];
 	mux.pmt_at(1, PMT_PID, 1, AUDIO_PID, both, 0);
 	for index in 60..90 {
 		pes(&mut mux, AUDIO_PID, 90_000 * (index + 1), &aac.repeat(3));
 		pes(&mut mux, ADDED, 90_000 * (index + 1), &ac3_frame(1).repeat(3));
 	}
+	let second = mux.out.len();
 	mux.pmt_at(2, PMT_PID, 1, ADDED, &[(0x81, ADDED, b"")], 0);
 	for index in 90..100 {
 		pes(&mut mux, ADDED, 90_000 * (index + 1), &ac3_frame(1).repeat(3));
 	}
-	let Imported { consumer, .. } = &import(&mux.bytes());
+	let Imported { consumer, .. } = &import_chunks(&[&mux.out[..first], &mux.out[first..second], &mux.out[second..]]);
 
 	let snapshots = crate::container::test_util::snapshots(consumer).await;
 	let listed: Vec<_> = (snapshots.chunk_by(|a, b| a.1 == b.1)).map(|same| same[0]).collect();
@@ -817,10 +825,12 @@ async fn a_late_pmt_lists_opus_from_its_first_frame() {
 	for second in 1..=4 {
 		pes(&mut mux, AUDIO_PID, 90_000 * second + 72_000, &aac.repeat(3));
 	}
+	let first = mux.bytes().len();
 	let streams: &[(u8, u16, &[u8])] = &[(0x0f, AUDIO_PID, b""), (0x06, ADDED, &descriptors)];
 	mux.pmt_at(1, PMT_PID, 1, AUDIO_PID, streams, 0);
 	pes(&mut mux, ADDED, 90_000 * 4 + 9_000, &packet);
-	let Imported { consumer, .. } = &import(&mux.bytes());
+	let all = mux.bytes();
+	let Imported { consumer, .. } = &import_chunks(&[&all[..first], &all[first..]]);
 
 	let snapshots = crate::container::test_util::snapshots(consumer).await;
 	let added = snapshots.iter().find(|(_, listed)| *listed == 2);

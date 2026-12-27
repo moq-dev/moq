@@ -80,6 +80,10 @@ struct State<E: CatalogExt> {
 	/// The video rotation an imported file declared, while the catalog still holds it: the next
 	/// file replaces it, where one the caller set stays for a file that declares none.
 	imported_rotation: Option<f64>,
+	/// Number of importer decode calls currently staging catalog edits.
+	batch: usize,
+	/// The timestamp at which the staged catalog should be published, if any edit changed it.
+	staged: Option<Option<moq_net::Timestamp>>,
 }
 
 /// How many bytes `value` takes as JSON.
@@ -408,6 +412,9 @@ fn flush<E: CatalogExt>(state: &Mutex<State<E>>) {
 	// readers only once the lock is released, so one woken inline can reach the catalog.
 	let _hold = kio::hold();
 	let mut state = take(state);
+	if state.batch > 0 {
+		return;
+	}
 	// Nothing was staged (e.g. every stream was ignored): stay unpublished so a later change
 	// still triggers the first emit, rather than publishing an empty catalog now.
 	let Gate::Buffering { pending: true, at, .. } = state.gate else {
@@ -425,6 +432,7 @@ fn flush<E: CatalogExt>(state: &Mutex<State<E>>) {
 		tracing::error!(%err, "failed to publish the catalog, dropping its tracks");
 		state.fail(err);
 	}
+	state.staged = None;
 }
 
 /// Publishes the initial catalog when its wait for estimates times out: a waker, since no task
@@ -710,6 +718,46 @@ pub struct Producer<E: CatalogExt = ()> {
 	captions: crate::container::captions::Owners,
 }
 
+/// An importer-owned catalog batch. Dropping the outermost batch emits at most one snapshot.
+pub(crate) struct Batch<E: CatalogExt> {
+	current: Arc<Mutex<State<E>>>,
+}
+
+impl<E: CatalogExt> Drop for Batch<E> {
+	fn drop(&mut self) {
+		let _hold = kio::hold();
+		let mut state = take(&self.current);
+		state.batch = state.batch.saturating_sub(1);
+		if state.batch > 0 {
+			return;
+		}
+
+		let staged = state.staged.take();
+		let gate_open = match &state.gate {
+			Gate::Buffering { .. } => state.gate_opens(),
+			Gate::Unreserved | Gate::Published => true,
+		};
+		if !gate_open {
+			state.staged = staged;
+			return;
+		}
+		let gate_at = if matches!(state.gate, Gate::Buffering { pending: true, .. }) && state.gate_opens() {
+			match state.gate {
+				Gate::Buffering { at, .. } => Some(at),
+				_ => None,
+			}
+		} else {
+			None
+		};
+		let at = staged.or(gate_at);
+		let Some(at) = at else { return };
+		if let Err(err) = state.emit(at) {
+			tracing::error!(%err, "failed to publish the catalog batch, dropping its tracks");
+			state.fail(err);
+		}
+	}
+}
+
 // Manual Clone so a producer is cheaply clonable regardless of whether `E` is.
 impl<E: CatalogExt> Clone for Producer<E> {
 	fn clone(&self) -> Self {
@@ -936,6 +984,8 @@ impl<E: CatalogExt> Producer<E> {
 				msf: Msf::default(),
 				bytes: None,
 				imported_rotation: None,
+				batch: 0,
+				staged: None,
 			})
 		});
 
@@ -1074,6 +1124,17 @@ impl<E: CatalogExt> Producer<E> {
 			undo: Undo::Internal,
 			unwinding: std::thread::panicking(),
 		})
+	}
+
+	/// Stage catalog edits made during one importer decode call and publish the final snapshot when
+	/// the scope drops. The scope owns only the shared state handle, so the importer can keep using
+	/// its producer and clones while the batch is open.
+	pub(crate) fn batch(&self) -> Batch<E> {
+		let mut state = take(&self.current);
+		state.batch += 1;
+		Batch {
+			current: self.current.clone(),
+		}
 	}
 
 	/// [`edit`](Self::edit), published at `change` rather than now: media read faster or slower than
@@ -1389,7 +1450,8 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Whether the initial snapshot is still withheld, so an edit reaches it rather than an update.
 	pub(crate) fn buffering(&self) -> bool {
-		matches!(take(&self.current).gate, Gate::Buffering { .. })
+		let mut state = take(&self.current);
+		matches!(&state.gate, Gate::Buffering { .. }) && !state.gate_opens()
 	}
 
 	/// Publish the buffered snapshot once, if buffering has just finished with a change staged.
@@ -1617,6 +1679,12 @@ impl<E: CatalogExt> Producer<E> {
 			.tracks()
 			.expect("the catalog tracks")
 			.clone()
+	}
+
+	/// Number of Hang catalog snapshots emitted, for importer batching tests.
+	#[cfg(test)]
+	pub(crate) fn published(&self) -> u64 {
+		self.tracks().published[0].load(std::sync::atomic::Ordering::Relaxed)
 	}
 
 	/// The terminal outcome once the catalog tracks are closed.
@@ -1965,6 +2033,22 @@ impl<E: CatalogExt> Guard<'_, E> {
 				Change::From(at) => tracks.next(at, None)?,
 				Change::Past(at) => tracks.next(at, Some(at))?,
 			});
+		}
+		if self.state.batch > 0 {
+			let previous = self.state.staged.take();
+			self.state.staged = Some(match (previous, at) {
+				(Some(Some(previous)), Some(current)) => {
+					Some(if crate::container::time(previous) >= crate::container::time(current) {
+						previous
+					} else {
+						current
+					})
+				}
+				(Some(None), current) => current,
+				(Some(previous), None) => previous,
+				(None, current) => current,
+			});
+			return Ok(());
 		}
 		self.state.emit(at)
 	}

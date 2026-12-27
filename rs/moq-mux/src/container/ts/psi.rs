@@ -291,6 +291,9 @@ impl Pmt {
 	/// Parse one CRC-checked PMT section. `None` for a table not yet in force, one that
 	/// claims more than one section (a PMT never does), or one whose lengths overrun it.
 	pub fn parse(section: &[u8]) -> Option<Self> {
+		if section.len() > SECTION_HEADER + SECTION_LENGTH_MAX {
+			return None;
+		}
 		let header = Header::parse(section)?;
 		if section[0] != PMT_TABLE_ID || !header.current || header.number != 0 || header.last != 0 {
 			return None;
@@ -837,6 +840,10 @@ mod test {
 		// PCR PID 0x1FFF: no clock.
 		let body = [0xff, 0xff, 0xf0, 0x00];
 		assert_eq!(Pmt::parse(&section(0x02, 1, 0, 0, 0, &body)).unwrap().pcr_pid, None);
+		let mut oversized = vec![0; SECTION_HEADER + SECTION_LENGTH_MAX + 1];
+		oversized[0] = PMT_TABLE_ID;
+		oversized[1] = 0xb0;
+		assert_eq!(Pmt::parse(&oversized), None);
 	}
 
 	#[test]

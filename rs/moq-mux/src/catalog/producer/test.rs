@@ -908,6 +908,18 @@ async fn an_open_guard_holds_back_only_its_own_publish() {
 	assert_eq!(listed(&published.value), ["audio0"]);
 }
 
+#[kio::test]
+async fn a_batch_publishes_one_catalog_for_multiple_edits() {
+	let (_broadcast, mut catalog) = producer();
+	let batch = catalog.batch();
+	edit(&mut catalog, add_audio).unwrap();
+	edit(&mut catalog, add_video).unwrap();
+	assert_eq!(sent(&catalog), None, "edits stay staged during the batch");
+	drop(batch);
+	assert_eq!(sent(&catalog), Some(0));
+	assert_eq!(listed(&wire(&catalog)), ["video0", "audio0"]);
+}
+
 // ---- Timestamps ----
 
 /// An edit's timestamp stamps both tracks and must advance: one that does not is refused before any edit,

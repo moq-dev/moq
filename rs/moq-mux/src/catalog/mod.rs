@@ -55,7 +55,7 @@ pub use format::*;
 pub use history::History;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use producer::to_msf;
-pub(crate) use producer::{Change, MAX_RENDITIONS};
+pub(crate) use producer::{Batch, Change, MAX_RENDITIONS};
 pub use producer::{Config, Guard, Producer};
 pub use select::Select;
 pub use stream::Stream;

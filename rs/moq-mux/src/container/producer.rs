@@ -230,6 +230,9 @@ pub struct Producer<C: Container, R = ()> {
 	floor: Option<moq_net::Timestamp>,
 	/// The frame cadence observed since the last discontinuity.
 	cadence: Option<moq_net::Timestamp>,
+	/// The start of the latest discontinuity marker, until a frame is written after it. Another
+	/// writer on the track may still publish past it, so it only stands while it is the newest group.
+	marker: Option<u64>,
 
 	/// Measures bitrate, reorder, batch, and explicit encoder flush observations for the catalog.
 	/// A caller without a published rendition simply never reads the estimate.
@@ -559,6 +562,7 @@ impl<C: Container, R> Producer<C, R> {
 			start: None,
 			floor: None,
 			cadence: None,
+			marker: None,
 			estimator: rendition
 				.as_deref()
 				.map_or_else(crate::catalog::Estimator::new, Rendition::estimator),
@@ -1052,12 +1056,14 @@ where
 			// group, a timestamp that won't convert) leaves the producer usable, and the estimate's
 			// extrema never fall, so counting one would inflate the catalog for good.
 			self.written(source, presentation, timestamp, duration, bytes, keyframe);
+			self.marker = None;
 		} else {
 			// Buffered frames count toward the rates on the way in instead. The flush that eventually
 			// writes them takes the track down with it when it fails, so there is nothing to unwind.
 			// Their place in the write order waits for that flush, which is when the transport has them.
 			let (duration, bytes) = (frame.duration, frame.payload.len());
 			open.buffer.push(frame);
+			self.marker = None;
 			let full = open.buffered_span() >= self.buffering.duration;
 			self.present(presentation, source);
 			self.estimator.rate(presentation, bytes);
@@ -1563,7 +1569,8 @@ where
 	/// group after the marker, which it has to start after: group starts strictly increase, so a
 	/// keyframe at the marker is stamped one unit past it.
 	///
-	/// Before anything is written there is no timeline to break, so it publishes nothing.
+	/// Before anything is written there is no timeline to break, so it publishes nothing. Nor does
+	/// it while the track's newest group is already a marker with nothing written since.
 	///
 	/// To bound the closing group's final frame, [`cut(end)`](Self::cut) before calling this.
 	/// Otherwise the open group closes without an estimated end: what resumes may land sooner
@@ -1571,6 +1578,10 @@ where
 	/// it would read as a rewind to every consumer.
 	pub fn discontinuity(&mut self) -> crate::Result<()> {
 		self.check_failed()?;
+		// The track already ends on a marker, so this break is declared.
+		if self.marker.is_some() && self.marker == self.inner.largest().map(|largest| largest.group) {
+			return Ok(());
+		}
 		// The live edge once the open group closes, which raises it to the furthest point written.
 		let edge = match self.phase {
 			Phase::Open(Open { end: Some(end), .. }) if self.live_edge.is_none_or(|edge| !timestamp_lt(end, edge)) => {
@@ -1618,6 +1629,7 @@ where
 			)]
 			group.finish()?;
 		}
+		self.marker = self.inner.largest().map(|largest| largest.group);
 		Ok(())
 	}
 
@@ -2629,6 +2641,40 @@ mod tests {
 		let fresh = producer.track().largest().map(|largest| largest.group);
 
 		assert!(fresh > stale, "the marker group is the live edge now");
+	}
+
+	#[test]
+	fn repeated_discontinuity_does_not_publish_a_second_marker() {
+		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
+
+		producer.write(frame(0, true)).unwrap();
+		producer.discontinuity().unwrap();
+		let marker = producer.track().largest();
+		producer.discontinuity().unwrap();
+
+		assert_eq!(producer.track().largest(), marker);
+	}
+
+	/// Media another writer put on the track after a marker is a timeline of its own, so the next
+	/// break needs its own marker, even though this producer wrote nothing in between.
+	#[test]
+	fn a_discontinuity_after_another_writers_group_publishes_a_marker() {
+		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
+		let mut producer = Producer::new(track.clone(), Wire::legacy(crate::container::Kind::Audio));
+		let mut other = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
+
+		producer.write(frame(0, true)).unwrap();
+		producer.discontinuity().unwrap();
+		other.write(frame(20_000, true)).unwrap();
+		other.cut(None).unwrap();
+		let media = producer.track().largest().unwrap().group;
+
+		producer.discontinuity().unwrap();
+		let marker = producer.track().largest().unwrap().group;
+		assert!(marker > media, "the second break has a marker of its own");
+		producer.discontinuity().unwrap();
+		assert_eq!(producer.track().largest().unwrap().group, marker);
 	}
 
 	/// A cut places the discontinuity at the group end, outside its span.
