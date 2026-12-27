@@ -723,6 +723,19 @@ impl moq_net::transport::poll::Session for Session {
 			},
 		)
 	}
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
+	) -> Poll<Result<(), Error>> {
+		let options = driver_send::Options {
+			group: options.group,
+			priority: options.priority,
+		};
+		self.conn
+			.poll_datagram_ready(waiter, options)
+			.map_err(|err| self.map_err(err))
+	}
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
 		Self::poll_recv_datagram(self, waiter)
 	}

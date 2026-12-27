@@ -980,6 +980,19 @@ impl moq_net::transport::poll::Session for Session {
 			},
 		)
 	}
+	fn poll_datagram_ready(
+		&self,
+		waiter: &Waiter,
+		options: moq_net::transport::poll::SendOptions<'_, send::Group>,
+	) -> Poll<Result<(), Error>> {
+		let options = send::Options {
+			group: options.group,
+			priority: options.priority,
+		};
+		self.connection()
+			.poll_datagram_ready(waiter, options)
+			.map_err(|e| self.map_error(e))
+	}
 	fn poll_recv_datagram(&self, waiter: &Waiter) -> Poll<Result<Bytes, Error>> {
 		Self::poll_recv_datagram(self, waiter)
 	}

@@ -1,7 +1,7 @@
 //! Runs the flows of one link.
 
 use std::{
-	collections::{HashMap, hash_map},
+	collections::{HashMap, VecDeque, hash_map},
 	sync::{Arc, Mutex, MutexGuard, PoisonError},
 	task::{Poll, ready},
 };
@@ -9,7 +9,7 @@ use std::{
 use bytes::{Buf, Bytes};
 
 use super::{
-	flow::{End, Flow, Half},
+	flow::{End, Flow, Half, Waiting},
 	switch::{Call, Exit, Switch},
 };
 use crate::{
@@ -24,8 +24,14 @@ use crate::{
 	wire::{self, DatagramVerdict, DialDatagram, MAX_DATAGRAM, Message as _, varint_size},
 };
 
-/// Datagrams from the peer handed on before the flows get a turn.
+/// Datagrams from the peer handed on before the flows get a turn, and then sent to it before the
+/// peer gets another.
 const BATCH: usize = 32;
+
+/// How many flows' [buffers](Limits::buffer) all of those in line may hold between them, so that
+/// what waits for a slow link, and so how long, does not grow with the flows. By default that is
+/// 256 KiB, a quarter of the datagrams a QUIC connection queues.
+const WAITING: usize = 4;
 
 /// What each flow's stream is ranked at, ahead of every flow's [datagrams](Open::rank): flows still
 /// open while there are always more of those to send.
@@ -39,8 +45,9 @@ pub struct Limits {
 	/// want of [room](RefuseCode::NO_CAPACITY).
 	pub flows: usize,
 	/// Bytes held for one flow each way until the next link's transport or the application takes
-	/// them. Past it, the oldest datagrams are lost. A transport takes them at once, into a queue
-	/// that all of its link's datagrams share and that loses its own oldest.
+	/// them. Past it, the oldest datagrams are lost. A transport takes one from each flow in turn,
+	/// and no more than it [has room for](Session::poll_datagram_ready). Once the flows waiting for
+	/// one hold four times this between them, those past an equal share of that lose their oldest too.
 	pub buffer: usize,
 }
 
@@ -92,6 +99,11 @@ struct Open {
 	count: [usize; 2],
 	/// Where to leave what the peer sends on each, by Flow ID. `None` until it is routed.
 	inlets: HashMap<u64, Option<Half>>,
+	/// The flows with something to send, by Flow ID, in the order of their turns: each sends one
+	/// datagram and goes to the back. Each is in it once at most, until its [`Place`] drops.
+	line: VecDeque<(u64, Half)>,
+	/// What those in line hold.
+	waiting: Waiting,
 	/// The next Flow ID to open one with. The client's are even and the server's odd.
 	next: u64,
 	/// What the last datagram sent is ranked at, each one below the last. A flow's end ranked there
@@ -122,6 +134,35 @@ impl<S: Session> Shared<S> {
 		let header = varint_size(Service::Datagram.id()) + varint_size(flow);
 		let size = self.link.session().max_datagram_size();
 		size.saturating_sub(header).min(MAX_DATAGRAM)
+	}
+
+	/// Send one datagram of the flow whose turn it is, once the transport has room. Ready with
+	/// whether any flow was in line.
+	fn poll_turn(&self, waiter: &kio::Waiter) -> Poll<bool> {
+		if self.open().line.is_empty() {
+			return Poll::Ready(false);
+		}
+		let options = SendOptions {
+			group: self.group.as_ref(),
+			priority: 0,
+		};
+		// A session that failed takes and loses the rest, and says so on its streams.
+		let _ = ready!(self.link.session().poll_datagram_ready(waiter, options));
+		let mut open = self.open();
+		let flows = open.line.len();
+		let next = open.line.pop_front();
+		drop(open);
+		let Some((flow, half)) = next else {
+			return Poll::Ready(false);
+		};
+		let (payload, lined) = half.take(self.config.limits.buffer.saturating_mul(WAITING), flows);
+		if let Some(payload) = payload {
+			self.send(flow, &payload);
+		}
+		if lined {
+			self.open().line.push_back((flow, half));
+		}
+		Poll::Ready(true)
 	}
 
 	/// Send `payload` on `flow`, or lose it.
@@ -219,6 +260,13 @@ impl<S: Session> Drop for Place<S> {
 		open.count[self.from as usize] -= 1;
 		if let Some(flow) = self.flow {
 			open.inlets.remove(&flow);
+			// What it held goes with it, ahead of another flow of that ID.
+			open.line.retain(|(lined, half)| {
+				if *lined == flow {
+					half.leave();
+				}
+				*lined != flow
+			});
 		}
 	}
 }
@@ -550,19 +598,19 @@ impl<S: Session> Leg<S> {
 					return Ok(Next::Go(control.end(end)));
 				}
 				let id = self.place.as_ref().and_then(|place| place.flow);
-				while flushed
-					&& let Some(id) = id
-					&& self.budget.poll_yield(waiter).is_ready()
-				{
-					match flow.poll_recv(waiter) {
+				while flushed && let Some(id) = id {
+					let mut open = self.shared.open();
+					match flow.poll_line(&open.waiting, waiter) {
 						Poll::Pending => break,
-						Poll::Ready(Ok(Some(payload))) => self.shared.send(id, &payload),
+						Poll::Ready(Ok(Some(half))) => open.line.push_back((id, half)),
 						Poll::Ready(Ok(None)) => {
 							// Behind all that was sent on the flow.
-							control.send.set_priority(self.shared.open().rank);
+							control.send.set_priority(open.rank);
+							drop(open);
 							return Ok(Next::Go(control.finish()));
 						}
 						Poll::Ready(Err(err)) => {
+							drop(open);
 							let code = err.stream_error().map_or(ResetCode::CANCELLED, ResetCode);
 							return Ok(Next::Go(control.end(End::Reset(code))));
 						}
@@ -635,6 +683,8 @@ pub(super) fn start<S: Session>(switch: Switch, link: Weak<S>, exit: Exit, confi
 		open: Mutex::new(Open {
 			count: [0; 2],
 			inlets: HashMap::new(),
+			line: VecDeque::new(),
+			waiting: Waiting::default(),
 			next: (!link.dialed()).into(),
 			rank: 0,
 		}),
@@ -720,20 +770,41 @@ impl<S: Session> Driver<S> {
 				self.shared.deliver(datagram);
 				quiet = false;
 			}
-			let mut broken = None;
-			let keys = &mut self.keys;
-			let _ = self.legs.poll_each(waiter, |leg, over| {
-				keys.remove(&leg.id);
-				if let Err(reason) = over {
-					broken = Some(reason);
+			// The flows line up with what they have, and get their turns. One that a turn left empty
+			// may have more, or be about to end.
+			let mut turns = 0;
+			loop {
+				self.poll_legs(waiter);
+				let before = turns;
+				while turns < BATCH && self.shared.poll_turn(waiter) == Poll::Ready(true) {
+					turns += 1;
 				}
-			});
-			if let Some(reason) = broken {
-				self.shared.link.violation(&reason);
+				if turns == BATCH {
+					quiet = false;
+					break;
+				}
+				if turns == before {
+					break;
+				}
 			}
 			if quiet {
 				return Poll::Pending;
 			}
+		}
+	}
+
+	/// Move every flow that was woken on as far as it goes.
+	fn poll_legs(&mut self, waiter: &kio::Waiter) {
+		let mut broken = None;
+		let keys = &mut self.keys;
+		let _ = self.legs.poll_each(waiter, |leg, over| {
+			keys.remove(&leg.id);
+			if let Err(reason) = over {
+				broken = Some(reason);
+			}
+		});
+		if let Some(reason) = broken {
+			self.shared.link.violation(&reason);
 		}
 	}
 

@@ -1236,6 +1236,7 @@ impl StreamsState {
 		}
 
 		self.pending.restore();
+		self.wake_room();
 		if freed {
 			// The lost ranges sent again no longer count toward the send window
 			self.distribute();

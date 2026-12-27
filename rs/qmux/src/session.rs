@@ -409,6 +409,16 @@ impl poll::Session for Session {
 		Ok(())
 	}
 
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, SendGroup>,
+	) -> Poll<Result<(), Error>> {
+		let mut state = self.inner.lock();
+		let ready = state.conn.datagrams().poll_ready(waiter, to_quic(options));
+		ready.map_err(|_| state.lost())
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
 		let mut state = self.inner.lock();
 		state.conn.datagrams().poll_recv(waiter).map_err(|_| state.lost())

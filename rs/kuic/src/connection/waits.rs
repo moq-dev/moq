@@ -86,6 +86,8 @@ pub(crate) struct Waits {
 	ended: WaiterList,
 	/// For a received datagram
 	datagram: WaiterList,
+	/// For a send group's queued datagrams to drain
+	room: WaiterList,
 	/// For the peer to turn stale or live again under a keep-alive
 	stale: WaiterList,
 	pub(super) observed_address: WaiterList,
@@ -184,6 +186,16 @@ impl Waits {
 	/// A datagram arrived
 	pub(crate) fn wake_datagram(&mut self) {
 		self.datagram.wake();
+	}
+
+	/// Register `waiter` for a send group's queued datagrams to drain
+	pub(crate) fn register_room(&mut self, waiter: &Waiter) {
+		waiter.register(&mut self.room);
+	}
+
+	/// The queued datagrams of a send group somebody waits for drained
+	pub(crate) fn wake_room(&mut self) {
+		self.room.wake();
 	}
 
 	/// Register `waiter` for the peer to turn stale or live again
@@ -305,6 +317,7 @@ impl Waits {
 		}
 		self.ended.wake();
 		self.datagram.wake();
+		self.room.wake();
 		self.observed_address.wake();
 		self.stale.wake();
 		// A close still owes the peer its CONNECTION_CLOSE.

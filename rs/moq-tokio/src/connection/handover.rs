@@ -119,6 +119,14 @@ impl poll::Session for Rated {
 		self.inner.send_datagram_buf(payload, options)
 	}
 
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<(), Self::Error>> {
+		self.inner.poll_datagram_ready(waiter, options)
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, Self::Error>> {
 		self.inner.poll_recv_datagram(waiter)
 	}

@@ -81,6 +81,14 @@ impl<S: poll::Session> poll::Session for Local<S> {
 		self.0.send_datagram_buf(payload, unwrap(options))
 	}
 
+	fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, Local<<S::SendStream as poll::SendStream>::Group>>,
+	) -> Poll<Result<(), Self::Error>> {
+		self.0.poll_datagram_ready(waiter, unwrap(options))
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {
 		self.0.poll_recv_datagram(waiter)
 	}

@@ -2,6 +2,10 @@
 
 use std::{
 	collections::VecDeque,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
 	task::{Poll, ready},
 };
 
@@ -21,6 +25,16 @@ pub(super) enum End {
 	Reset(ResetCode),
 }
 
+/// What the flows in line for one link hold between them, as each [`Buffer::size`] counts it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+	pub fn bytes(&self) -> usize {
+		self.0.load(Ordering::Relaxed)
+	}
+}
+
 struct Buffer {
 	held: VecDeque<Bytes>,
 	/// What `held` takes, each datagram's place in it included, so that empty ones count too.
@@ -28,7 +42,41 @@ struct Buffer {
 	limit: usize,
 	/// The largest payload known to reach the reader.
 	fits: usize,
+	/// Set while the reader is in line for a link, whose turns [take](Half::take) what is held, and
+	/// counts `size`.
+	line: Option<Waiting>,
 	end: Option<End>,
+}
+
+impl Buffer {
+	fn push(&mut self, payload: Bytes) {
+		self.size += cost(&payload);
+		if let Some(line) = &self.line {
+			line.0.fetch_add(cost(&payload), Ordering::Relaxed);
+		}
+		self.held.push_back(payload);
+	}
+
+	fn pop(&mut self) -> Option<Bytes> {
+		let payload = self.held.pop_front()?;
+		self.size -= cost(&payload);
+		if let Some(line) = &self.line {
+			line.0.fetch_sub(cost(&payload), Ordering::Relaxed);
+		}
+		Some(payload)
+	}
+
+	/// Get in line for the link that `waiting` counts.
+	fn enter(&mut self, waiting: &Waiting) {
+		waiting.0.fetch_add(self.size, Ordering::Relaxed);
+		self.line = Some(waiting.clone());
+	}
+
+	fn leave(&mut self) {
+		if let Some(line) = self.line.take() {
+			line.0.fetch_sub(self.size, Ordering::Relaxed);
+		}
+	}
 }
 
 fn cost(payload: &Bytes) -> usize {
@@ -46,6 +94,7 @@ impl Half {
 			size: 0,
 			limit,
 			fits,
+			line: None,
 			end: None,
 		}))
 	}
@@ -59,13 +108,36 @@ impl Half {
 			Some(End::Finished) => return Err(Error::Closed),
 			Some(End::Reset(code)) => return Err(Error::Reset(code)),
 		}
-		buffer.size += cost(&payload);
-		buffer.held.push_back(payload);
+		buffer.push(payload);
 		while buffer.size > buffer.limit && buffer.held.len() > 1 {
-			let Some(oldest) = buffer.held.pop_front() else { break };
-			buffer.size -= cost(&oldest);
+			buffer.pop();
 		}
 		Ok(())
+	}
+
+	/// The oldest datagram, for a flow whose turn it is, and whether it stays in line for more.
+	///
+	/// While the `flows` in line hold more than `limit` between them, those past an equal share of
+	/// it lose their oldest first, but never the newest.
+	pub fn take(&self, limit: usize, flows: usize) -> (Option<Bytes>, bool) {
+		let mut buffer = self.0.lock();
+		let share = limit / flows.max(1);
+		while buffer.size > share
+			&& buffer.held.len() > 1
+			&& buffer.line.as_ref().is_some_and(|line| line.bytes() > limit)
+		{
+			buffer.pop();
+		}
+		let payload = buffer.pop();
+		if buffer.held.is_empty() {
+			buffer.leave();
+		}
+		(payload, buffer.line.is_some())
+	}
+
+	/// Give up its place in line, and what it holds with it.
+	pub fn leave(&self) {
+		self.0.lock().leave();
 	}
 
 	/// What was sent before a clean end is still there to read.
@@ -74,6 +146,7 @@ impl Half {
 		if buffer.end.is_none() {
 			buffer.end = Some(end);
 			if let End::Reset(_) = end {
+				buffer.leave();
 				buffer.held = VecDeque::new();
 				buffer.size = 0;
 			}
@@ -133,14 +206,38 @@ impl Flow {
 				false => Poll::Ready(()),
 			}
 		}));
-		if let Some(payload) = buffer.held.pop_front() {
-			buffer.size -= cost(&payload);
+		if let Some(payload) = buffer.pop() {
 			return Poll::Ready(Ok(Some(payload)));
 		}
 		Poll::Ready(match buffer.end {
 			Some(End::Reset(code)) => Err(Error::Reset(code)),
 			Some(End::Finished) | None => Ok(None),
 		})
+	}
+
+	/// Ready with what to put in line for the link `waiting` counts once there is something to read,
+	/// or with `None` once the far end is done with the flow and nothing is left. A flow in line hears
+	/// only that it was reset, until a turn leaves it empty.
+	pub(super) fn poll_line(&self, waiting: &Waiting, waiter: &kio::Waiter) -> Poll<Result<Option<Half>, Error>> {
+		let mut buffer = ready!(self.recv.0.poll(waiter, |buffer| {
+			let waiting = match buffer.end {
+				Some(End::Reset(_)) => false,
+				Some(End::Finished) => buffer.line.is_some(),
+				None => buffer.line.is_some() || buffer.held.is_empty(),
+			};
+			match waiting {
+				true => Poll::Pending,
+				false => Poll::Ready(()),
+			}
+		}));
+		if let Some(End::Reset(code)) = buffer.end {
+			return Poll::Ready(Err(Error::Reset(code)));
+		}
+		if buffer.held.is_empty() {
+			return Poll::Ready(Ok(None));
+		}
+		buffer.enter(waiting);
+		Poll::Ready(Ok(Some(self.recv.clone())))
 	}
 
 	/// The largest payload every link on the way had room for as the flow opened.

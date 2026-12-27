@@ -176,7 +176,7 @@ metadata = { service = "ops" }       # What this relay says of itself on tunnels
 [kixel.client]
 tunnels = 128                        # Most tunnels each client connection may have open at once of those it dialed, and as many it accepted. One more is refused.
 flows = 128                          # The same, for datagram flows.
-buffer = "64KiB"                     # Bytes held per tunnel or flow each way while the next hop is slow. Past it a tunnel waits, and a flow loses its oldest datagrams. The transport's own send queue, shared by the link's flows, comes on top.
+buffer = "64KiB"                     # Bytes held per tunnel or flow each way while the next hop is slow. Past it a tunnel waits, and a flow loses its oldest datagrams. The link takes from its flows in turn, so one that sends too much loses only its own. Once those waiting hold four times this between them, the ones past an equal share of that lose their oldest too.
 pushes = 1024                        # Most tracks each client may push at once, and as many pushed to it. One more is refused.
 push_groups = 1024                   # Most groups of them on their way at once, each way. One more gives up the lowest ranked.
 push_buffer = "64MiB"                # Bytes held of the latest groups each client pushes.

@@ -6,13 +6,11 @@ use bytes::{Buf, Bytes};
 use thiserror::Error as ThisError;
 use tracing::{debug, trace};
 
-use super::{Error as ConnectionError, StreamsState, paths::PathData, send, spaces::PacketSpace};
-#[cfg(any(test, feature = "_fuzz"))]
-use crate::frame::FrameStruct;
+use super::{Error as ConnectionError, StreamsState, paths::PathData, rate::Bucket, send, spaces::PacketSpace};
 use crate::{
-	MAX_CID_SIZE,
+	MAX_CID_SIZE, MAX_TRANSMIT_SIZE,
 	cid_queue::CidQueue,
-	frame::{Datagram, OutgoingDatagram},
+	frame::{Datagram, FrameStruct, OutgoingDatagram},
 	transport,
 	transport_parameters::TransportParameters,
 };
@@ -26,6 +24,8 @@ pub struct Datagrams<'a> {
 	// connection IDs once it has one
 	pub(super) path: &'a PathData,
 	pub(super) rem_cids: Option<&'a CidQueue>,
+	// The cap that may hold the path below what its controller paces, for [`Self::poll_ready`]
+	pub(super) send_rate: Option<&'a Bucket>,
 	pub(super) data: &'a PacketSpace,
 	pub(super) peer_params: &'a TransportParameters,
 }
@@ -122,11 +122,40 @@ impl Datagrams<'_> {
 		Poll::Pending
 	}
 
-	/// Bytes available in the outgoing datagram buffer
+	/// Wait until a datagram sent with `options` would find little queued ahead of it
+	///
+	/// Ready while the datagrams of its group, or the ungrouped ones, hold less than a few
+	/// bursts of what the connection sends: a few milliseconds of its rate, which is enough that
+	/// it does not run dry before a waiter woken by one burst queues more. Other groups do not
+	/// count, however much they queue, so none holds up another here. Pending registers `waiter`
+	/// until enough of them were sent or dropped.
+	///
+	/// [`send`](Self::send) takes a datagram either way. This is for a sender with a queue of
+	/// its own, which chooses there what to send next and what to drop. Fails once the
+	/// connection is lost. Use `&kio::Waiter::noop()` to poll without waiting.
+	///
+	/// # Panics
+	/// - when `options.group` was opened on another connection
+	pub fn poll_ready(
+		&mut self,
+		waiter: &kio::Waiter,
+		options: send::Options<'_>,
+	) -> Poll<Result<(), ConnectionError>> {
+		if let Some(err) = self.streams.waits.lost() {
+			return Poll::Ready(Err(err.clone()));
+		}
+		// A capped path sends a millisecond of the cap, or a packet, when its controller would more.
+		let mtu = u64::from(self.path.current_mtu());
+		let capped = self.send_rate.map(|cap| (cap.rate() / 1000).max(mtu));
+		let burst = [self.path.congestion.burst(), capped].into_iter().flatten().min();
+		let limit = ready_limit(burst, self.config.datagram.send_buffer);
+		self.streams.poll_datagram_room(waiter, options, limit).map(Ok)
+	}
+
+	/// Bytes available in the outgoing datagram buffer, which every send group shares
 	///
 	/// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
 	/// guaranteed not to cause queued datagrams to be dropped.
-	#[cfg(any(test, feature = "_fuzz"))]
 	pub fn send_buffer_space(&self) -> usize {
 		self.config
 			.datagram
@@ -134,6 +163,25 @@ impl Datagrams<'_> {
 			.saturating_sub(self.streams.datagram_bytes())
 			.saturating_sub(Datagram::SIZE_BOUND)
 	}
+}
+
+/// Bursts a send group may have queued and still be ready for more datagrams.
+///
+/// A burst is a millisecond of the pacing rate, or one packet if that is more, and the pacer
+/// lets out up to two milliseconds at once. Twice that leaves a waiter as long again to queue
+/// more, or the connection would count as application-limited and stop probing for bandwidth.
+const READY_BURSTS: u64 = 4;
+
+/// Bytes of datagrams a send group may hold and still be ready for more, on a connection that
+/// sends `burst` bytes back to back and queues up to `budget`.
+///
+/// Without a `burst` to go by, it is the most one transmit carries. Half of a smaller `budget`
+/// leaves room for the datagram that comes next, so waiting never evicts the group's own.
+pub(super) fn ready_limit(burst: Option<u64>, budget: usize) -> usize {
+	let limit = burst.map_or(MAX_TRANSMIT_SIZE, |burst| {
+		usize::try_from(burst.saturating_mul(READY_BURSTS)).unwrap_or(usize::MAX)
+	});
+	limit.min(budget / 2).max(1)
 }
 
 /// Why a datagram could not be sent
@@ -245,6 +293,16 @@ impl DatagramBuffer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The room follows the rate, within one transmit of a sender without one and half the buffer.
+	#[test]
+	fn ready_limit_follows_the_burst() {
+		assert_eq!(ready_limit(Some(4000), 1 << 20), 16_000);
+		assert_eq!(ready_limit(None, 1 << 20), MAX_TRANSMIT_SIZE);
+		assert_eq!(ready_limit(Some(u64::MAX), 1 << 20), 1 << 19);
+		// An empty queue is ready, whatever the buffer.
+		assert_eq!(ready_limit(Some(4000), 0), 1);
+	}
 
 	#[test]
 	fn empty_frame_flood_limit() {

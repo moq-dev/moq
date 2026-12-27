@@ -591,6 +591,22 @@ impl Connection {
 		}
 	}
 
+	/// Wait until a datagram sent with `options` would find little queued ahead of it, as
+	/// [`kuic::connection::Datagrams::poll_ready`] does.
+	///
+	/// # Panics
+	/// - when `options.group` belongs to another connection
+	pub(crate) fn poll_datagram_ready(
+		&self,
+		waiter: &kio::Waiter,
+		options: send::Options<'_>,
+	) -> Poll<Result<(), Error>> {
+		let options = options.to_quic(&self.0.0);
+		let mut state = self.0.state.lock();
+		let ready = ready!(state.inner.datagrams().poll_ready(waiter, options));
+		Poll::Ready(ready.map_err(|err| state.lost_as(err)))
+	}
+
 	/// Compute the maximum size of datagrams that may be passed to [`send_datagram()`].
 	///
 	/// Returns `None` if datagrams are unsupported by the peer or disabled locally.

@@ -87,8 +87,9 @@ pub struct Client {
 	pub flows: usize,
 	/// Bytes the relay holds for one tunnel or flow each way while the next hop takes no more, e.g.
 	/// "64KiB". Past it, flow control holds a tunnel's sender back, and a flow loses its oldest
-	/// datagrams. What the link's transport took to send is beside this: every flow of the link
-	/// shares that queue.
+	/// datagrams. The link's transport takes from its flows in turn, a few milliseconds ahead of what
+	/// it sends. Once those waiting for it hold four times this between them, the ones past an equal
+	/// share of that lose their oldest too.
 	#[usage(
 		long = "kixel-client-buffer",
 		env = "MOQ_KIXEL_CLIENT_BUFFER",
@@ -165,8 +166,9 @@ pub struct Peer {
 	pub flows: usize,
 	/// Bytes the relay holds for one tunnel or flow each way while the next hop takes no more, e.g.
 	/// "64KiB". Past it, flow control holds a tunnel's sender back, and a flow loses its oldest
-	/// datagrams. What the link's transport took to send is beside this: every flow of the link
-	/// shares that queue.
+	/// datagrams. The link's transport takes from its flows in turn, a few milliseconds ahead of what
+	/// it sends. Once those waiting for it hold four times this between them, the ones past an equal
+	/// share of that lose their oldest too.
 	#[usage(
 		long = "kixel-peer-buffer",
 		env = "MOQ_KIXEL_PEER_BUFFER",

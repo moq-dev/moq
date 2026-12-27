@@ -526,6 +526,24 @@ pub mod poll {
 			self.send_datagram(payload.copy_to_bytes(payload.remaining()), options)
 		}
 
+		/// Poll until the transport has little queued ahead of a datagram sent with `options`.
+		///
+		/// [`send_datagram_buf`](Self::send_datagram_buf) takes one either way, dropping what it
+		/// has no room for. This is for a sender with queues of its own, which waits here so
+		/// that it decides there what goes next and what is lost. A transport that sends in
+		/// groups counts only what is queued in the one `options` names, so a group that queues
+		/// too much holds up no other. Its room is a few milliseconds of what it sends.
+		///
+		/// The default is always ready, for a transport that cannot tell.
+		fn poll_datagram_ready(
+			&self,
+			waiter: &kio::Waiter,
+			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
+		) -> Poll<Result<(), Self::Error>> {
+			let _ = (waiter, options);
+			Poll::Ready(Ok(()))
+		}
+
 		/// Poll for a datagram from the network.
 		fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>>;
 
@@ -792,6 +810,14 @@ pub mod poll {
 			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
 		) -> Result<(), Self::Error> {
 			(**self).send_datagram_buf(payload, options)
+		}
+
+		fn poll_datagram_ready(
+			&self,
+			waiter: &kio::Waiter,
+			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
+		) -> Poll<Result<(), Self::Error>> {
+			(**self).poll_datagram_ready(waiter, options)
 		}
 
 		fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

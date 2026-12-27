@@ -176,13 +176,44 @@ impl StreamsState {
 		let group = options.group.map(|g| g.index(self.tag));
 		let frame = datagram.size();
 		self.waits.wake_transmit();
-		self.pending
-			.push_datagram(group, options.priority, datagram, frame, budget)
+		let queued = self
+			.pending
+			.push_datagram(group, options.priority, datagram, frame, budget);
+		self.wake_room();
+		queued
+	}
+
+	/// Ready while the datagrams queued in `options.group`, or outside every group, hold less
+	/// than `limit` frame bytes
+	///
+	/// # Panics
+	/// - when `options.group` was opened on another connection
+	pub(crate) fn poll_datagram_room(
+		&mut self,
+		waiter: &kio::Waiter,
+		options: send::Options<'_>,
+		limit: usize,
+	) -> Poll<()> {
+		let group = options.group.map(|g| g.index(self.tag));
+		if self.pending.is_drained(group, limit) {
+			return Poll::Ready(());
+		}
+		self.waits.register_room(waiter);
+		Poll::Pending
+	}
+
+	/// Wake whoever waits in [`Self::poll_datagram_room`], if datagrams just left a queue that
+	/// was over its limit
+	#[inline]
+	fn wake_room(&mut self) {
+		if self.pending.take_drained() {
+			self.waits.wake_room();
+		}
 	}
 
 	/// Drop queued datagrams with a payload over `max_payload` bytes, returning whether any was.
 	pub(crate) fn drop_oversized_datagrams(&mut self, max_payload: usize) -> bool {
-		self.pending.retain_datagrams(|datagram| {
+		let dropped = self.pending.retain_datagrams(|datagram| {
 			let keep = datagram.len() <= max_payload;
 			if !keep {
 				trace!(
@@ -192,7 +223,9 @@ impl StreamsState {
 				);
 			}
 			keep
-		})
+		});
+		self.wake_room();
+		dropped
 	}
 
 	/// Frame bytes queued datagrams hold against the send buffer.

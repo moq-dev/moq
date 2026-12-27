@@ -15,7 +15,7 @@ use bytes::{Buf, Bytes};
 use kio::Waiter;
 use moq_net::transport::{
 	CloseKind, Error as _,
-	poll::{Boxable, Lease as _, RecvStream, SendStream, Session},
+	poll::{Boxable, Lease as _, RecvStream, SendOptions, SendStream, Session},
 };
 
 #[macro_use]
@@ -107,6 +107,7 @@ macro_rules! session_contract {
 			writes_stop_at_the_window(NARROW),
 			a_lease_pauses_its_stream(NARROW),
 			a_held_lease_does_not_stall_the_session,
+			a_full_datagram_queue_says_when_it_has_room,
 		);
 	};
 }
@@ -848,6 +849,45 @@ pub async fn a_failed_lease_keeps_reliable_bytes<T: Session, R: Session>(tx: T, 
 	assert_eq!(err.stream_error(), Some(7), "{err:?}");
 	assert_eq!(take(&mut recv, 8).await, &b"reliable"[..]);
 	assert_eq!(read_all(&mut recv).await.unwrap_err().stream_error(), Some(7));
+}
+
+/// A send group that queued a few datagrams is told to wait, though no other group is, until some
+/// left or the session ends.
+pub async fn a_full_datagram_queue_says_when_it_has_room<T: Session, R: Session>(tx: T, rx: R) {
+	let payload = Bytes::from_static(&[7; 1000]);
+	let (busy, quiet) = (tx.send_group(0), tx.send_group(0));
+	let to = |group| SendOptions { group, priority: 0 };
+	let ready = |waiter: &Waiter, group| tx.poll_datagram_ready(waiter, to(group));
+	// Nothing leaves meanwhile: whoever sends it shares this thread.
+	let fill = || {
+		let mut sent = 0;
+		while let Poll::Ready(res) = now(|waiter| ready(waiter, busy.as_ref())) {
+			res.unwrap();
+			tx.send_datagram_buf(&mut payload.clone(), to(busy.as_ref())).unwrap();
+			sent += payload.len();
+			assert!(sent < 512 * 1024, "as much room as without waiting");
+		}
+		assert!(sent > 0);
+		now(|waiter| ready(waiter, quiet.as_ref()))
+			.map(Result::unwrap)
+			.is_ready()
+	};
+
+	assert!(fill(), "one group filled another's queue");
+	within("room", kio::wait(|waiter| ready(waiter, busy.as_ref())))
+		.await
+		.unwrap();
+	assert_eq!(within("a datagram", rx.recv_datagram()).await.unwrap(), payload);
+
+	fill();
+	// WebTransport closes only once its capsule is delivered, and may have room until then.
+	let sends = async {
+		while kio::wait(|waiter| ready(waiter, busy.as_ref())).await.is_ok() {
+			let _ = tx.send_datagram_buf(&mut payload.clone(), to(busy.as_ref()));
+		}
+	};
+	let close = async { tx.close(CODE, REASON) };
+	futures_util::future::join(within("the close", sends), close).await;
 }
 
 /// Await `future`, with `drivers` running underneath whether or not they end first.
