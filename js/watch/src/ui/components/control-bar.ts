@@ -1,6 +1,6 @@
+import { fullscreenButton, settingsButton } from "@moq/browser/ui";
+import * as DOM from "@moq/browser/ui/dom";
 import type { Effect } from "@moq/signals";
-import { fullscreenButton, settingsButton } from "@moq/ui";
-import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element.ts";
 import type { UiState } from "../state.ts";
 import { captionsButton } from "./captions-button.ts";

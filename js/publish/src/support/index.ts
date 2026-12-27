@@ -5,8 +5,8 @@
  * @module
  */
 
+import type { Level } from "@moq/browser/ui";
 import { Connection } from "@moq/net";
-import type { Level } from "@moq/ui";
 import { H264 } from "../video/probe.ts";
 import { workerSupported } from "../video/processor.ts";
 import { probe } from "./video.ts";

@@ -1,6 +1,6 @@
 name: Video
 
-# Runs the @moq/video renderer in headless Chromium, which `just check` cannot:
+# Runs the @moq/browser/video renderer in headless Chromium, which `just check` cannot:
 # the WebGPU path, a lost device, and the Canvas2D fallback only exist in a real
 # browser. SwiftShader stands in for the GPU, so no GPU runner is needed.
 #

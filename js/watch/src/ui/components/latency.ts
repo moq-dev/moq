@@ -1,7 +1,7 @@
+import { formatMillis } from "@moq/browser/ui";
+import * as DOM from "@moq/browser/ui/dom";
 import { Duration } from "@moq/clock";
 import type { Effect } from "@moq/signals";
-import { formatMillis } from "@moq/ui";
-import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element.ts";
 import { bufferControl } from "./buffer-control.ts";
 

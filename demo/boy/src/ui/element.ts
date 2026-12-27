@@ -1,5 +1,5 @@
+import * as DOM from "@moq/browser/ui/dom";
 import { Effect } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type MoqBoy from "../element.ts";
 import { grid } from "./components/grid.ts";
 import styles from "./styles/index.css?inline";

@@ -6,7 +6,7 @@
  * `@moq/publish` preview both render through it.
  *
  * ```ts
- * import * as Video from "@moq/video";
+ * import * as Video from "@moq/browser/video";
  *
  * const canvas = new Signal(document.querySelector("canvas") ?? undefined);
  * const renderer = new Video.Renderer({ canvas, frame, presentation: { rotation: 90 } });

@@ -1,5 +1,5 @@
+import { rotateDimensions } from "@moq/browser/video";
 import * as Catalog from "@moq/hang/catalog";
-import { rotateDimensions } from "@moq/video";
 import type { Target } from "./source.ts";
 // Automatic selection requires a replacement rendition to fit within this share of the receive rate;
 // the playing rendition holds up to the full rate, creating a [bitrate, bitrate / MARGIN] deadband.

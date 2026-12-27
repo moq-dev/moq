@@ -1,5 +1,5 @@
+import * as DOM from "@moq/browser/ui/dom";
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type { CardState } from "../state.ts";
 
 // Listeners here let events bubble: the game resumes audio on the first gesture that reaches the document.

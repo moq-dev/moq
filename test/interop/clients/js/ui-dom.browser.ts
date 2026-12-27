@@ -3,7 +3,7 @@ import type { Effect } from "@moq/signals";
 import { launch } from "./harness";
 
 const bundle = await Bun.build({
-	entrypoints: [`${import.meta.dir}/../../../../js/ui/src/dom.ts`],
+	entrypoints: [Bun.resolveSync("@moq/browser/ui/dom", import.meta.dir)],
 	target: "browser",
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "could not bundle the overlay DOM helpers");
@@ -14,7 +14,7 @@ test("creating an element without options keeps its children", async () => {
 	try {
 		const page = await browser.newPage();
 		const result = await page.evaluate(async (source) => {
-			const DOM = (await import(source)) as typeof import("../../../../js/ui/src/dom.ts");
+			const DOM = (await import(source)) as typeof import("@moq/browser/ui/dom");
 			const child = document.createElement("b");
 			child.textContent = "child";
 			const parent = DOM.create("div", undefined, "text", child);
@@ -31,7 +31,7 @@ test("rendered nested arrays clean up their nodes and preserve existing siblings
 	try {
 		const page = await browser.newPage();
 		const result = await page.evaluate(async (source) => {
-			const DOM = (await import(source)) as typeof import("../../../../js/ui/src/dom.ts");
+			const DOM = (await import(source)) as typeof import("@moq/browser/ui/dom");
 			const cleanups: (() => void)[] = [];
 			const effect = { cleanup: (cleanup: () => void) => cleanups.push(cleanup) } as unknown as Effect;
 			const parent = document.createElement("div");

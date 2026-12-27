@@ -1,10 +1,10 @@
+import { rotateDimensions } from "@moq/browser/video";
 import { Duration, now } from "@moq/clock";
 import { Report, Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
 import { end, type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";

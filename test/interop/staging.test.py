@@ -228,6 +228,19 @@ rm -rf "$TARGET_BASE"
                 "--changed main",
                 ["interop scope: full matrix (rs/moq-ffi/src/lib.rs)", "wire deps", "wire tests", "interop --all"],
             ),
+            (
+                "js/browser/src/libav.ts\n",
+                "--changed main",
+                ["interop scope: full matrix (js/browser/src/libav.ts)", "wire deps", "wire tests", "interop --all"],
+            ),
+            (
+                "js/browser/src/ui/dom.ts\n",
+                "--changed main",
+                [
+                    "interop scope: publishers=rust,js subscribers=rust,js",
+                    "interop --publishers rust,js --subscribers rust,js",
+                ],
+            ),
             ("", "--all --versions ietf", ["wire deps", "wire tests", "interop --all --versions ietf"]),
         ):
             with self.subTest(diff=diff, args=args):

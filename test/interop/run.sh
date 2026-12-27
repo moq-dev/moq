@@ -28,7 +28,7 @@ if [[ "${1:-}" == --changed ]]; then
                 break
                 ;;
             cpp/* | test/interop/clients/cpp/*) client=cpp ;;
-            js/watch/* | js/publish/* | js/ui/* | test/interop/clients/js/*) client=js ;;
+            js/watch/* | js/publish/* | js/browser/src/ui/* | js/browser/src/video/* | test/interop/clients/js/*) client=js ;;
             rs/libmoq/* | test/interop/clients/c/*) client=c ;;
             rs/moq-gst/*) client=gst ;;
             *)

@@ -1,8 +1,8 @@
 import * as Browser from "@moq/browser";
+import { Distributor, type Fanout } from "@moq/browser/video";
 import { Duration, now, sleep, wall, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { Distributor, type Fanout } from "@moq/video";
 import { hosted } from "../assets.ts";
 import { asError } from "../error.ts";
 import * as MediaClock from "../media-clock.ts";

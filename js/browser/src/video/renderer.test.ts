@@ -43,6 +43,7 @@ type DeviceOptions = { importThrows?: boolean; importInvalid?: boolean };
 class FakeDevice {
 	destroyed = false;
 	draws = 0;
+	pipelines = 0;
 	imports: unknown[] = [];
 	options: DeviceOptions;
 	#lose!: (info: { reason: string; message: string }) => void;
@@ -84,6 +85,7 @@ class FakeDevice {
 	}
 
 	createRenderPipeline() {
+		this.pipelines++;
 		return { getBindGroupLayout: () => ({}) };
 	}
 
@@ -222,6 +224,31 @@ describe("Renderer", () => {
 			backend,
 		});
 	}
+
+	it("shares a device across bundles but compiles a pipeline per bundle", async () => {
+		gpu.adapters = [{}];
+		// Distinct module URLs simulate the copies bundled into watch and publish.
+		const load = (name: string): Promise<typeof import("./webgpu.ts")> => import(`./webgpu.ts?bundle=${name}`);
+		const watch = await load("watch");
+		const publish = await load("publish");
+		expect(watch.Gpu).not.toBe(publish.Gpu);
+
+		const pending = watch.probe();
+		expect(publish.probe()).toBe(pending);
+		const device = await pending;
+		if (typeof device === "string") throw new Error(device);
+		expect(await publish.probe()).toBe(device);
+		expect(gpu.requests).toBe(1);
+		expect(gpu.devices).toHaveLength(1);
+
+		for (const { Gpu } of [watch, watch, publish, publish]) {
+			const surface = new Gpu(new FakeCanvas().getContext("webgpu") as GPUCanvasContext, device);
+			surface.draw(frame(), undefined);
+			surface.close();
+		}
+		expect(gpu.devices[0].pipelines).toBe(2);
+		expect(gpu.devices[0].draws).toBe(4);
+	});
 
 	it.each(["2d", "webgpu"] as const)(
 		"owns a frame across animation, redraw and cancellation with %s",

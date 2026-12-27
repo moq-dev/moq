@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Distributor } from "@moq/browser/video";
 import { Signal } from "@moq/signals";
-import { Distributor } from "@moq/video";
 import { Transcode } from "./preview-transcode.ts";
 
 const encoders: Encoder[] = [];

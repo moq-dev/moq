@@ -95,7 +95,7 @@ import { Effect, Signal } from "@moq/signals";
 import { Effect, Signal } from "@moq/signals";
 @@ js/signals/README.md#8
 import { Effect, Signal } from "@moq/signals";
-@@ js/video/README.md#1
+@@ js/browser/README.md#1
 declare const decoded: VideoFrame;
 @@ js/watch/README.md#2
 declare const canvas: HTMLCanvasElement;

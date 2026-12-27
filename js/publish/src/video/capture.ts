@@ -1,6 +1,6 @@
+import { Distributor, type Fanout } from "@moq/browser/video";
 import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
-import { Distributor, type Fanout } from "@moq/video";
 import * as MediaClock from "../media-clock.ts";
 import { TrackProcessor } from "./processor.ts";
 import { normalizeSource, type Source } from "./types.ts";

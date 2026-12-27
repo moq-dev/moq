@@ -7,7 +7,7 @@ Implement as a spike in `0.23` and evaluate after implementation whether two erg
 1. **Direct `Connection` input (with standalone `Origin` fallback/union)**: let `Player`, `Broadcast`, and `Local` accept a `Connection` directly (auto-wiring `origin`, `bandwidth`/`viewers`, `probe`, and `sample` in one prop so apps cannot silently drop `probe`/`sample` as `hang.live` does today) while still permitting a standalone `Origin.Table` / `Origin.Reader` for offline/in-memory playback and multi-connection shared-origin publishing.
 2. **Direct writable `Signal` controls**: replace the split between `readonly in.*` getters and caller-allocated wrapper `Signal`s + bridging `Effect`s with direct writable `Signal` controls on `Player`, `Broadcast`, and `Local` (matching how `Local.enabled` and `Local.camera.enabled` already work).
 
-Note: `latestFrame` is intentionally left untouched; `js/video/src/latest.ts` already closes held `VideoFrame`s on replacement, stream end, and teardown, while `js/watch/src/video/decoder.ts:440-446` deliberately keeps the last picture across pauses, visibility changes, and rendition switches (clearing it when the broadcast disconnects or has no video track).
+Note: `latestFrame` is intentionally left untouched; `js/browser/src/video/latest.ts` already closes held `VideoFrame`s on replacement, stream end, and teardown, while `js/watch/src/video/decoder.ts:440-446` deliberately keeps the last picture across pauses, visibility changes, and rendition switches (clearing it when the broadcast disconnects or has no video track).
 
 Because this is an **API-shape spike**, build the full change in a draft PR, inspect the real before/after diff across `js/{watch,publish,room}` and workspace demos/tests, and pause for a maintainer keep/revise/drop verdict before merging (never auto-merge).
 
@@ -17,7 +17,7 @@ Non-goals: rewriting lower-level protocol packages (`js/{net,qmux,hang,json,msf,
 
 Decided 2026-12-24 (maintainer, `/quest-plan` API & boundary redesign audit):
 
-- ✅ Spike in `0.23`: accept `Connection` or standalone `Origin` (union/fallback) + direct writable `Signal` controls across `@moq/watch`, `@moq/publish`, and `@moq/room` (rejected: dropping standalone `Origin`; keeping the `readonly in.*` split; dropping the cleanup; review verified `js/video/src/latest.ts` already closes frames and `decoder.ts:440-446` intentionally preserves the paused/switching picture, so `latestFrame` auto-clear was removed).
+- ✅ Spike in `0.23`: accept `Connection` or standalone `Origin` (union/fallback) + direct writable `Signal` controls across `@moq/watch`, `@moq/publish`, and `@moq/room` (rejected: dropping standalone `Origin`; keeping the `readonly in.*` split; dropping the cleanup; review verified `js/browser/src/video/latest.ts` already closes frames and `decoder.ts:440-446` intentionally preserves the paused/switching picture, so `latestFrame` auto-clear was removed).
 - ✅ Treat this API shape as a spike and evaluate whether the real implementation is a clear net improvement before merging or dropping.
 
 Steps:

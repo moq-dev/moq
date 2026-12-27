@@ -1,7 +1,7 @@
 // Run with just js video-fanout-bench. Measure distribution and queue eviction separately
 // from WebCodecs by counting owned handles for a burst of paced pictures per decoder.
 import { Effect } from "@moq/signals";
-import { Distributor } from "../src/fanout.ts";
+import { Distributor } from "../src/video/fanout.ts";
 
 console.log("decoders,readers_per_decoder,pictures,clones,elapsed_ms");
 for (const decoders of [1, 4, 16]) {

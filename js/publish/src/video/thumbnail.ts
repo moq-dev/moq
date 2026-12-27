@@ -1,8 +1,8 @@
+import { canvasPresentationTransform, latestFrame, rotateDimensions } from "@moq/browser/video";
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { type Broadcast, Time } from "@moq/net";
 import type { Effect } from "@moq/signals";
-import { canvasPresentationTransform, latestFrame, rotateDimensions } from "@moq/video";
 import type { CatalogProducer } from "../catalog.ts";
 import * as MediaClock from "../media-clock.ts";
 import type { Capture } from "./capture.ts";
