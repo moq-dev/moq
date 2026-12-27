@@ -70,8 +70,10 @@ impl From<SideArgs> for ConnectionSide {
 pub(crate) struct ConnectionArgs {
 	pub(crate) grease_quic_bit: bool,
 	pub(crate) transport_config: Arc<transport::Config>,
-	/// Destination CID of the first Initial packet sent by the client
+	/// Destination CID of the client's Initial that starts the connection, which a Retry replaced
 	pub(crate) init_cid: ConnectionId,
+	/// Destination CID of the client's first Initial, before any Retry
+	pub(crate) orig_dst_cid: ConnectionId,
 	/// CID initially issued to the peer for addressing this connection
 	pub(crate) loc_cid: ConnectionId,
 	/// CID initially issued by the peer for addressing it

@@ -1005,10 +1005,6 @@ pub(crate) struct CacheState {
 	// Arrival ledger and local-producer append bookkeeping.
 	production: Production,
 
-	// When the whole groups no copy holds first arrived, shared with the copies before and after
-	// this one. Set once the broadcast caches a received copy.
-	carry: OnceLock<Arc<Carry>>,
-
 	// Upstream feed state, protocol capabilities, and range/join resolution tables.
 	upstream: Upstream,
 
@@ -1097,7 +1093,7 @@ pub(super) use routed::{RouteProducer, RouteRequest};
 /// A live group the cache let go of; see [`Eviction::departed`].
 #[derive(Clone, Copy, Debug)]
 struct Departed {
-	/// When it arrived ([`Slot::superseded_at`]), which started the wall clock of the group before it.
+	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
 }
 
@@ -1110,7 +1106,6 @@ struct Arrived {
 	stamp: u32,
 }
 
-mod carry;
 mod consumer;
 mod copies;
 mod cursor;
@@ -1136,7 +1131,6 @@ mod state;
 mod subscriber;
 mod upstream;
 
-pub(super) use carry::{Carries, Carry};
 use copies::Copies;
 use drops::Drops;
 pub(crate) use drops::MAX_FINAL_RUNS;

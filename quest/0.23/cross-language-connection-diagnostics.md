@@ -8,7 +8,7 @@ Non-goals: silencing default terminal failure warnings into a pull-only ring buf
 
 ## Plan
 
-Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14497` in `0/` (`/quest/0/revert-js-unreleased-apis.md`) and design a clean, mirrored Rust + JS diagnostics API in `0.23`.
+Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14497` before the `0.22` release and design a clean, mirrored Rust + JS diagnostics API in `0.23`.
 
 Design constraints learned from `#14497`:
 
@@ -21,7 +21,3 @@ Validation:
 - Run `just rs fast moq-net`, `just rs fast moq-tokio`, `just js fast net`, `just test interop --all`, and `quest gate just ci`.
 
 Public API: `0.23` Rust (`moq-net`/`moq-tokio`) and JS (`@moq/net`) connection diagnostics API. Wire: none.
-
-## Related
-
-- [Revert unreleased JS SDK APIs](/quest/0/revert-js-unreleased-apis.md) - reverts `#14497` before `0.22` release

@@ -76,22 +76,6 @@ fn caught_up(consumer: &mut Consumer) -> bool {
 	consumer.poll_caught_up(&kio::Waiter::noop()).is_ready()
 }
 
-/// A newest-only reader can distinguish a live, empty publisher from an answer still in
-/// flight. A history reader still waits for its first snapshot before reporting caught up.
-#[tokio::test(start_paused = true)]
-async fn an_empty_catalog_has_answered() {
-	for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
-		let (mut producer, broadcast) = published();
-		let mut newest = Consumer::<()>::new(&broadcast.consume(), format).await.unwrap();
-		let mut history = Consumer::<()>::history(&broadcast.consume(), format).await.unwrap();
-		assert!(newest.poll_next(&kio::Waiter::noop()).is_pending());
-		assert!(caught_up(&mut newest), "{format:?}");
-		assert!(!caught_up(&mut history), "{format:?}");
-		list(&mut producer, "a", 1_000);
-		assert!(!caught_up(&mut newest), "{format:?}");
-	}
-}
-
 /// History yields every snapshot in order, and catches up at the newest one on a live track.
 #[tokio::test(start_paused = true)]
 async fn history_yields_every_snapshot_and_catches_up() {

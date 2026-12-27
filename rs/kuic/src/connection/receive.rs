@@ -180,7 +180,7 @@ impl<R: Route> Conn<R> {
 	pub(super) fn end_datagram(&mut self, now: Instant, path: R::Path, was_anti_amplification_blocked: bool) {
 		let p = &mut self.paths[path];
 		self.qlog
-			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
+			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_dst_cid);
 
 		if was_anti_amplification_blocked {
 			// A prior attempt to set the loss detection timer may have failed due to
@@ -293,7 +293,7 @@ impl<R: Route> Conn<R> {
 			p.spin = self.side.is_client() ^ spin;
 		}
 
-		self.qlog.emit_packet_received(packet, space_id, now, self.orig_rem_cid);
+		self.qlog.emit_packet_received(packet, space_id, now, self.orig_dst_cid);
 	}
 
 	/// Handle the packets coalesced after a datagram's first, returning what follows the one that
@@ -751,7 +751,7 @@ impl<R: Route> Conn<R> {
                                 &packet.header_data,
                                 &packet.payload,
                             )
-                            || rem_cid == self.initial_dst_cid
+                            || rem_cid == self.orig_dst_cid
 				{
 					trace!("discarding invalid Retry");
 					// - After the client has received and processed an Initial or Retry
@@ -911,7 +911,7 @@ impl<R: Route> Conn<R> {
 				}
 				// It answers our first Initial, whose destination connection ID it echoes as its
 				// source (RFC 9000 section 17.2.1)
-				if src_cid != self.initial_dst_cid {
+				if src_cid != self.orig_dst_cid {
 					trace!("discarding Version Negotiation packet with mismatched source CID");
 					return Ok(());
 				}

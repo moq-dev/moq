@@ -15,7 +15,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use tokio::sync::mpsc;
-use tracing::{Instrument, Span, debug_span};
+use tracing::{Instrument, Span, info_span};
 
 use crate::quic::driver::{
 	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, datagram, events,
@@ -178,7 +178,7 @@ impl ConnectionDriver {
 	fn new(conn: Arc<ConnectionInner>) -> Self {
 		let span = {
 			let conn = &mut conn.state.lock();
-			debug_span!("drive", id = %conn.handle)
+			info_span!("drive", cid = %conn.inner.orig_dst_cid())
 		};
 
 		Self {
@@ -628,6 +628,11 @@ impl Connection {
 	/// switching to a cellular internet connection.
 	pub fn remote_address(&self) -> SocketAddr {
 		self.0.state.lock().inner.remote_address()
+	}
+
+	#[cfg(test)]
+	pub(super) fn orig_dst_cid(&self) -> kuic::ConnectionId {
+		self.0.state.lock().inner.orig_dst_cid()
 	}
 
 	pub(crate) fn remote_addr_handle(&self) -> crate::server::RemoteAddr {

@@ -19,9 +19,9 @@ pass together on the same head before closing it.
 Boundaries and non-goals:
 
 - Separate from the earlier cache-oracle regressions, [#14198](https://github.com/moq-dev/moq/issues/14198)–[#14203](https://github.com/moq-dev/moq/issues/14203)
-  and [#14261](https://github.com/moq-dev/moq/issues/14261), which [#14304](https://github.com/moq-dev/moq/pull/14304),
-  [#14336](https://github.com/moq-dev/moq/pull/14336), and
-  [#14351](https://github.com/moq-dev/moq/pull/14351) fix.
+  and [#14261](https://github.com/moq-dev/moq/issues/14261), which [#14304](https://github.com/moq-dev/moq/pull/14304)
+  and [#14336](https://github.com/moq-dev/moq/pull/14336) fix, but for #14261: a relay that
+  dropped an idle track copy judges the next one by its own arrivals.
 - Changing the random sweep harness to continue past the first minimized failure
   is out of scope for these product fixes; file a separate harness issue if
   needed.
@@ -59,12 +59,11 @@ to their merged PRs.
    (`[M]`, closes [#14417](https://github.com/moq-dev/moq/issues/14417)): an
    unresolved history time start reopening an unrelated stale verdict and
    stalling an exact fetch.
-8. [ended-copy-edge-malformed-track](/quest/0.22.0/cache-oracle-sweep-bugs/ended-copy-edge-malformed-track.md)
-   (`[M]`, closes [#14470](https://github.com/moq-dev/moq/issues/14470)): idle
-   warm relay copy losing group `0` with `Stream(MalformedTrack)` on
-   `vectors/cache-oracle/cases/ended_copy_edge.json` under seed `206`
-   (`KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1`) after receiving `END(73)`,
-   `START(0)`, `SKIP(1..6)` (`Rule::Owed`).
+8. [ended-copy-edge-malformed-track](https://github.com/moq-dev/moq/pull/14557)
+   (`[M]`, closes [#14470](https://github.com/moq-dev/moq/issues/14470)): ended
+   relay copy that never learned the largest reporting its track empty, so the
+   warm relay below it dropped group `0` with `Stream(MalformedTrack)`
+   (`Rule::Owed`).
 9. [empty-cache-group-not-found](https://github.com/moq-dev/moq/pull/14572)
    (`[M]`, [#14507](https://github.com/moq-dev/moq/issues/14507)): after
    [#14499](https://github.com/moq-dev/moq/pull/14499) fixed the hang, a

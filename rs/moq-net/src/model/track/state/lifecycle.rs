@@ -19,7 +19,6 @@ impl TrackState {
 	/// pin the cache (and its frame buffers) forever.
 	pub(in crate::model::track) fn close_cache(&mut self) {
 		self.cache.end_largest();
-		self.carry_held();
 		let c = &mut self.data;
 		if let Some(latest) = c.latest_group
 			&& let Some(slot) = c.lookup.get(&latest)
@@ -49,8 +48,6 @@ impl TrackState {
 		self.release_ingress();
 		// Nothing arrives after this to take a lent head.
 		*self.data.copies.lent.get_mut().unwrap_or_else(PoisonError::into_inner) = Lent::default();
-		// Before the open groups go, one of which an earlier copy may have had whole.
-		self.carry_held();
 		let resume = self.resume_position();
 		self.data.torn = self.written();
 		let groups = {
@@ -376,10 +373,7 @@ impl TrackState {
 		}
 		let end = self.final_key()?;
 		let last = end.checked_sub(1)?;
-		let past = self.cache.largest().map_or(0, |largest| {
-			let key = largest.group;
-			(self.data.lookup.get(&key)).map_or(key.saturating_add(1), |slot| Self::past_span(key, slot))
-		});
+		let past = (self.cache.largest()).map_or(0, |largest| self.past_group(largest.group));
 		let known = self.data.upstream.tail_answered.contains(&last)
 			|| self.gone_cover(past..end.max(past))
 			|| self.containing_received(last) != Containing::Unknown;
@@ -869,9 +863,6 @@ impl TrackState {
 			self.evict_group(key, err.clone());
 		}
 		// Nor does anything it let go of bound this track's groups or edge.
-		if let Some(carry) = self.data.carry.get() {
-			carry.clear();
-		}
 		self.data.eviction.departed.clear();
 		self.data
 			.stamps

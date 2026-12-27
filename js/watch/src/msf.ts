@@ -1,14 +1,9 @@
 import * as Catalog from "@moq/hang/catalog";
 import { u53 } from "@moq/hang/catalog";
 import * as Cmaf from "@moq/hang/cmaf";
-import * as Msf from "@moq/msf";
+import type * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
 import { base64ToBytes } from "./base64.ts";
-
-/** Decode an MSF catalog together with its CMAF init segments. @internal */
-export function decode(payload: Uint8Array, name: Path.Valid): Catalog.Root {
-	return toHang(Msf.decode(payload), name);
-}
 
 const MAX_U32 = 0xffff_ffff;
 

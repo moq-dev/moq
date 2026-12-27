@@ -93,7 +93,6 @@ from .types import (
     TrackRefresh,
     WebSocketConfig,
 )
-from .url import extract_jwt, redact_url
 
 __all__ = [
     "Allocator",
@@ -176,13 +175,11 @@ __all__ = [
     "Viewers",
     "WebSocketConfig",
     "connect",
-    "extract_jwt",
     "idle_timeout_defaults",
     "is_auth",
     "is_shutdown",
     "log_level",
     "protocol_error",
-    "redact_url",
     "retry",
     "versions",
 ]

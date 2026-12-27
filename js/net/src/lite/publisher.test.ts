@@ -3019,7 +3019,7 @@ test("lite draft-07: drops wait for the first SUBSCRIBE_START", async () => {
 test("lite draft-07: an edge answered just before the loop parks answers its range", async () => {
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({ version, startGroup: 0n });
-	const knowsEdge = hooks.knowsEdge;
+	const vouchesEdge = hooks.vouchesEdge;
 	let answered: Awaited<ReturnType<typeof decodeSubscribeResponse>> | undefined;
 	try {
 		hooks.receiveTrack(sub.track);
@@ -3034,10 +3034,10 @@ test("lite draft-07: an edge answered just before the loop parks answers its ran
 			() => {},
 		);
 		// The next read of the edge finds it unknown, and the answer lands right after.
-		hooks.knowsEdge = (subscriber) => {
-			const known = knowsEdge(subscriber);
+		hooks.vouchesEdge = (subscriber) => {
+			const known = vouchesEdge(subscriber);
 			if (!known) {
-				hooks.knowsEdge = knowsEdge;
+				hooks.vouchesEdge = vouchesEdge;
 				queueMicrotask(() => hooks.answerEdge(sub.track));
 			}
 			return known;
@@ -3048,7 +3048,33 @@ test("lite draft-07: an edge answered just before the loop parks answers its ran
 		if (!answered || !("start" in answered)) throw new Error("expected SUBSCRIBE_START");
 		expect(answered.start.id).toBe(0n);
 	} finally {
-		hooks.knowsEdge = knowsEdge;
+		hooks.vouchesEdge = vouchesEdge;
+		await sub.close();
+	}
+});
+
+// A relay's copy its upstream told the end but never the largest position says it is unknown: the end
+// names no group, and a peer holding more than an empty or lower largest takes the track for another
+// one. An end with room for no other group does name it. Mirrors the Rust
+// `lite07_an_end_names_no_largest`.
+test.each([
+	["nothing", [], 73n, "unknown"],
+	["a lower group", [0n], 73n, "unknown"],
+	["the final group", [0n], 1n, { position: { group: 0n, frame: 0 }, ended: true }],
+] as const)("lite draft-07: an end names no largest on a copy holding %s", async (_, held, end, largest) => {
+	const version = Version.DRAFT_07;
+	const range = { start: { absolute: 0n, frame: 0 }, end: { absolute: 5n, frame: 0 } };
+	const sub = await servedSubscription({ version, ranges: [range], received: {}, awaitsEdge: true });
+	try {
+		for (const key of held) sub.serve(key);
+		hooks.endTrack(sub.track, { group: end, frame: 0 });
+		hooks.startTrack(sub.track, { start: 0n });
+		hooks.skipTrackGroups(sub.track, 1n, 6n);
+		if (held.length === 0) sub.serve(0n);
+		const got: Awaited<ReturnType<typeof decodeSubscribeResponse>>[] = [];
+		while (!got.some((msg) => "start" in msg)) got.push(await decodeSubscribeResponse(sub.client.reader, version));
+		expect(got.flatMap((msg) => ("start" in msg ? [msg.start.largest] : []))).toEqual([largest]);
+	} finally {
 		await sub.close();
 	}
 });

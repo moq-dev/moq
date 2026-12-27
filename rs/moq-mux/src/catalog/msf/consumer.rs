@@ -159,7 +159,7 @@ impl<E: CatalogExt> Consumer<E> {
 				let next = self.passed.map_or(0, |passed| passed.saturating_add(1));
 				next > largest || self.track.is_skipped(next..largest.saturating_add(1))
 			}
-			None => self.ended || (!self.holds && matches!(self.track.poll_answered(waiter), Poll::Ready(Ok(None)))),
+			None => self.ended,
 		};
 		// A group handed out but not read yet wakes the read parked on it.
 		match passed && self.group.is_none() {

@@ -4260,6 +4260,59 @@ async fn lite07_withholds_drops_until_a_range_is_answered() {
 	);
 }
 
+/// A relay's copy its upstream told the end but never the largest position says it is unknown:
+/// the end names no group, and a peer holding more than an empty or lower largest takes the
+/// track for another one. An end with room for no other group does name it.
+#[kio::test]
+async fn lite07_an_end_names_no_largest() {
+	let whole = lite::Edge::Largest(lite::Largest {
+		position: track::Position::group(0),
+		ended: true,
+	});
+	for (held, skipped, end, largest) in [
+		(false, 1..6, 73, lite::Edge::Unknown),
+		(true, 1..6, 73, lite::Edge::Unknown),
+		(true, 1..6, 1, whole),
+		(true, 1..73, 73, whole),
+		(false, 0..73, 73, lite::Edge::Empty),
+	] {
+		let case = format!("held {held}, skipped {skipped:?}, end {end}");
+		let mut track = track_producer("test");
+		track.received();
+		track.anchored();
+		track.await_edge();
+		// The upstream answered a bounded range before it knew its own edge.
+		track.set_live_ahead(None, None, Some(0)).unwrap();
+		track.start_resolved(0).unwrap();
+		let range = lite::Range {
+			start: Some(lite::Anchor::Time(0)),
+			end: Some(lite::Anchor::Time(5)),
+			..lite::Range::OPEN
+		};
+		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[range]);
+		if held {
+			write_group(&mut track, 0, 0);
+		}
+		track.finish_at(track::Position::group(end)).unwrap();
+		track.time_starts([(0, Some(0))]);
+		track.skip_groups(skipped.start..skipped.end.min(end));
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		// The group may land only after the end and the skips past it.
+		if !held && skipped.start > 0 {
+			write_group(&mut track, 0, 0);
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		}
+		let answered = responses(&mut writer, &log).await;
+		let told: Vec<_> = (answered.iter())
+			.filter_map(|msg| match msg {
+				lite::SubscribeResponse::Start(start) => Some(start.largest),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(told, [largest], "{case}: {answered:?}");
+	}
+}
+
 /// A copy whose source has yet to say where its feed starts serves each group as it lands,
 /// rather than hold the first one and the cursor behind it until the source answers.
 #[kio::test]

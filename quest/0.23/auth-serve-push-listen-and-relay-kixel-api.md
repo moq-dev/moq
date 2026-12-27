@@ -36,5 +36,4 @@ Public API: `0.23` `moq auth serve` CLI/TOML flags and `moq-relay` Kixel embedde
 
 ## Related
 
-- [Revert #14478, #14384, #14382, and #14439](/quest/0/revert-gateways-cli-and-relay-push.md) - reverts `#14439` before `0.22` release
 - [kixel-net 0.23 epic](/quest/0.23/kixel-net/README.md) - `0.23` Kixel promotion

@@ -1794,6 +1794,29 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether [`Self::peek_largest`] is the track's own largest position, `None` a track with no
+	/// group, so this hop may tell a peer so: a local track's is, and a wire copy's once its
+	/// upstream answered with the edge, or its declared end leaves room for no later group. An
+	/// ended copy its upstream never told the largest [`Self::knows_edge`] without vouching for
+	/// it. `false` while a front's reader has no copy serving. Registers `waiter` for that.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn vouches_edge(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let polled = cursor.state.poll(waiter, |state| match state.vouches_edge() {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				});
+				match polled {
+					Poll::Ready(Ok(())) => true,
+					Poll::Ready(Err(state)) => state.vouches_edge(),
+					Poll::Pending => false,
+				}
+			}
+			Inner::Resume(resume, _) => resume.vouches_edge(waiter),
+		}
+	}
+
 	/// What this subscriber gave up below `below` and queued without judging anything anew, for
 	/// a front's ordered read about to pass those keys (see [`resume::Subscriber::take_drops_below`]).
 	pub(in super::super) fn take_queued_drops(&mut self, below: u64) -> Vec<(ops::Range<u64>, Hole)> {

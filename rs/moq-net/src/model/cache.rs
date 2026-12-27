@@ -280,10 +280,6 @@ struct Inner {
 	// heads sit outside every track's eviction order, so the pool reclaims them itself:
 	// first under capacity pressure, and once its idle window passes.
 	held: Mutex<Vec<Weak<group::Handoff>>>,
-	// The arrivals relayed tracks keep for their next copies. Apart from `held`, since pressure
-	// frees none of them and a full pool walks that list on every settlement: only the sweep
-	// visits these.
-	carries: Mutex<Vec<Weak<track::Carry>>>,
 	// Finished encoders, interchangeable once reset, up to [`SPARE_ENCODERS`], each billed
 	// to `used` and `pinned` until a group takes it or the pool drops.
 	encoders: Mutex<Vec<flate::Encoder>>,
@@ -352,7 +348,6 @@ impl Pool {
 				wall_micros: AtomicU64::new(0),
 				wall: kio::Lock::default(),
 				held: Mutex::default(),
-				carries: Mutex::default(),
 				encoders: Mutex::default(),
 			})),
 		}
@@ -652,20 +647,6 @@ impl Pool {
 		});
 	}
 
-	/// Have the sweep empty `carry` once the pool's idle window passes with no change to it.
-	pub(super) fn expire_carry(&self, carry: Weak<track::Carry>) {
-		let mut carries = self.inner.carries.lock().unwrap_or_else(PoisonError::into_inner);
-		if carries.len() == carries.capacity() {
-			Self::prune_carries(&mut carries);
-		}
-		carries.push(carry);
-	}
-
-	/// Empty the carries idle past the window, and forget those holding nothing.
-	fn prune_carries(carries: &mut Vec<Weak<track::Carry>>) {
-		carries.retain(|carry| carry.upgrade().is_some_and(|carry| !carry.expire()));
-	}
-
 	#[cfg(test)]
 	pub(super) fn held_capacity(&self) -> usize {
 		self.inner
@@ -683,12 +664,6 @@ impl Pool {
 			// Give back what a burst of held heads grew it to, which the pool no longer bills.
 			let len = held.len();
 			held.shrink_to(len * 2);
-		}
-		{
-			let mut carries = self.inner.carries.lock().unwrap_or_else(PoisonError::into_inner);
-			Self::prune_carries(&mut carries);
-			let len = carries.len();
-			carries.shrink_to(len * 2);
 		}
 		// Upgrade outside each track's lock: dropping its last account unregisters it.
 		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();

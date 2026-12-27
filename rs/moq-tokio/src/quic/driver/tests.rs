@@ -3135,3 +3135,87 @@ fn a_full_connection_drops_only_new_datagrams() {
 	));
 	assert!(matches!(rx.poll_recv(&mut cx), Poll::Ready(None)));
 }
+
+/// What kuic logs while a connection's driver runs names the connection at the default level, by
+/// the ID both ends know it by.
+#[test]
+fn kuic_warnings_name_their_connection() {
+	/// Accept the trace header, then fail every event, each of which kuic warns about.
+	#[derive(Default)]
+	struct FullDisk {
+		header_written: bool,
+	}
+
+	impl io::Write for FullDisk {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			if self.header_written {
+				return Err(io::ErrorKind::StorageFull.into());
+			}
+			self.header_written = buf.ends_with(b"\n");
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	#[derive(Clone, Default)]
+	struct Logs(Arc<Mutex<Vec<u8>>>);
+
+	impl io::Write for Logs {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			self.0.lock().unwrap().write(buf)
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	for failing in ["client", "server"] {
+		let logs = Logs::default();
+		let writer = logs.clone();
+		let subscriber = tracing_subscriber::fmt()
+			.with_max_level(tracing::Level::INFO)
+			.with_ansi(false)
+			.with_writer(move || writer.clone())
+			.finish();
+		let _guard = tracing::subscriber::set_default(subscriber);
+
+		let cid = kio::clock::sim::run(async move {
+			let network = super::sim::Network::new(1);
+			let factory = EndpointFactory::new();
+			let transport = |side: &str| {
+				let mut transport = transport::Config::default();
+				if side == failing {
+					let mut qlog = transport::qlog::Config::default();
+					qlog.writer = Some(Box::new(FullDisk::default()));
+					transport.qlog = qlog.into_stream();
+				}
+				transport
+			};
+			let config = factory.client_config(transport("client"));
+			let client = Endpoint::new(endpoint::Config::default(), network.bind(SIM_CLIENT)).unwrap();
+			let server = Endpoint::new(
+				endpoint::Config::default().with_server(factory.server_config(transport("server"))),
+				network.bind(SIM_SERVER),
+			)
+			.unwrap();
+			let (conn, peer) = tokio::try_join!(client.connect(&config, SIM_SERVER, "localhost").unwrap(), async {
+				server.accept().await.unwrap().accept().unwrap().await
+			})
+			.unwrap();
+			assert_eq!(conn.orig_dst_cid(), peer.orig_dst_cid());
+			conn.orig_dst_cid()
+		});
+
+		let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+		let named = format!("drive{{cid={cid}}}:");
+		assert!(
+			logs.lines()
+				.any(|line| line.contains(&named) && line.contains("could not emit qlog event")),
+			"{failing}: {logs}"
+		);
+	}
+}

@@ -142,6 +142,5 @@ pub use connect::{Addrs, ConnectError};
 pub use connection::{Backoff, Connecting, Connection, Hold, Redirect, Restart};
 pub use error::{Error, Result};
 pub use log::{Log, LogFormat, LogHandle, RedactedUrl};
-pub use moq_net::{extract_jwt, redact_url};
 pub use server::{Listener, Server};
 pub use transport::Transport;

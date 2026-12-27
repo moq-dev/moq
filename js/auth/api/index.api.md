@@ -3,7 +3,6 @@
 ```ts
 import { $strict } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
-import { Duration } from "@moq/clock";
 import { Prefixes } from "@moq/net/prefix";
 import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
@@ -881,15 +880,6 @@ export const RefusalSchema: ZodMiniObject<{
 	tier: ZodMiniOptional<ZodMiniString<string>>;
 }, $strip>;
 
-export interface RenewOptions {
-	margin?: Duration;
-	retry?: {
-		initial?: Duration;
-		max?: Duration;
-	};
-	signal?: AbortSignal;
-}
-
 export type Request = infer<typeof RequestSchema>;
 
 export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
@@ -1165,6 +1155,4 @@ export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<Zo
 	websocket: "websocket";
 	webtransport: "webtransport";
 }>>>;
-
-export function renew(sign: (signal: AbortSignal) => Promise<string>, options?: RenewOptions): AsyncGenerator<string, void, void>;
 ```

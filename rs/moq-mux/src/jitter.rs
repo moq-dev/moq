@@ -32,28 +32,6 @@ pub(crate) enum Error {
 /// buffer: the most one group may cache.
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// How one publisher's clock relates to when its frames arrive.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Playback {
-	#[default]
-	Live,
-	Recording,
-	/// Anchor on the first frame of a preloaded fixture, but still test live deadlines.
-	#[cfg(test)]
-	First,
-}
-
-impl Playback {
-	/// Only an explicit fixture override carries across a switch to another publisher.
-	pub fn replacement(self) -> Option<Self> {
-		#[cfg(test)]
-		if self == Self::First {
-			return Some(self);
-		}
-		None
-	}
-}
-
 /// One active publisher and at most one independently acquiring replacement.
 /// Ordinary timeline jumps stay entirely inside each existing clock engine.
 pub(crate) struct Buffer<K, T> {
@@ -101,7 +79,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 	/// An empty buffer like this one was built, at another `delay`.
 	pub fn resized(&self, delay: Duration) -> Self {
 		let mut resized = Self::new(delay);
-		resized.active.set_playback(self.active.playback);
+		resized.active.replay = self.active.replay;
 		resized.active.max_bytes = self.active.max_bytes;
 		resized
 	}
@@ -114,7 +92,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 
 	#[cfg(test)]
 	pub fn replay(mut self) -> Self {
-		self.active.set_playback(Playback::First);
+		self.active = self.active.replay();
 		self
 	}
 
@@ -140,14 +118,6 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		}
 	}
 
-	/// The acquiring publisher's clock, before committing the handoff.
-	pub fn pending_engine_mut(&mut self) -> Option<&mut Engine<K, T>> {
-		match self.handoff.as_deref_mut()? {
-			Handoff::Pending(pending) => Some(&mut pending.engine),
-			_ => None,
-		}
-	}
-
 	fn committed(&self) -> Option<&Committed<K, T>> {
 		match self.handoff.as_deref() {
 			Some(Handoff::Committed(committed)) => Some(committed),
@@ -156,14 +126,10 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 	}
 
 	/// Acquire another publisher without replacing the active publisher's clock.
-	pub fn start(
-		&mut self,
-		keys: impl IntoIterator<Item = K>,
-		expect: impl IntoIterator<Item = K>,
-	) -> &mut Engine<K, T> {
+	pub fn start(&mut self, keys: impl IntoIterator<Item = K>, expect: impl IntoIterator<Item = K>) {
 		debug_assert!(self.handoff.is_none());
 		let mut engine = Engine::new(self.active.delay);
-		engine.set_playback(self.active.playback.replacement().unwrap_or_default());
+		engine.replay = self.active.replay;
 		engine.max_bytes = self.active.max_bytes;
 		engine.expect(expect);
 		self.handoff = Some(Box::new(Handoff::Pending(Pending {
@@ -171,7 +137,6 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			engine,
 			held: BTreeMap::new(),
 		})));
-		self.pending_engine_mut().expect("just started")
 	}
 
 	/// [`Engine::await_held`] for the acquiring replacement's own engine, leaving the active
@@ -193,7 +158,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		}
 	}
 
-	pub(crate) fn reading<Q: Ord + ?Sized>(&self, key: &Q) -> &Engine<K, T>
+	fn reading<Q: Ord + ?Sized>(&self, key: &Q) -> &Engine<K, T>
 	where
 		K: Borrow<Q>,
 	{
@@ -739,7 +704,9 @@ pub(crate) enum Push {
 /// source and goes out as it falls due, rather than being queued here whole first.
 pub(crate) struct Engine<K, T> {
 	delay: Duration,
-	playback: Playback,
+	/// Anchor each clock on the first frame rather than acquire it: a test exporting a
+	/// broadcast it wrote whole, every frame of which arrives at once.
+	replay: bool,
 	/// The clock every frame is pushed under.
 	clock: Option<Clock>,
 	/// The generation before it, for a track the restart has not reached yet, until the
@@ -928,8 +895,6 @@ struct Clock {
 /// so none it queued has gone out yet.
 struct Previous<K> {
 	clock: Clock,
-	/// The last continuous recording frame when the next timeline opened.
-	through: Decode,
 	/// The deadlines queued on the current generation.
 	queued: Earliest<K>,
 }
@@ -1408,7 +1373,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	pub fn new(delay: Duration) -> Self {
 		Self {
 			delay,
-			playback: Playback::Live,
+			replay: false,
 			clock: None,
 			previous: None,
 			acquire: None,
@@ -1541,13 +1506,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.expect = keys.into_iter().collect();
 	}
 
-	/// Select the clock before reading a publisher's first frame.
-	pub fn set_playback(&mut self, playback: Playback) {
-		self.playback = playback;
-		self.merge = match playback == Playback::Recording && self.delay.is_zero() {
-			true => Merge::Flowing,
-			false => Merge::Off,
-		};
+	/// Anchor each clock on its first frame instead of acquiring it, for a test that writes a
+	/// broadcast whole before exporting it.
+	#[cfg(test)]
+	pub fn replay(mut self) -> Self {
+		self.replay = true;
+		self
 	}
 
 	/// Hold back each track's reader once it holds `bytes`.
@@ -1557,13 +1521,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self
 	}
 
-	/// Whether each clock anchors on its first frame.
+	/// Whether each clock anchors on its first frame ([`Self::replay`]).
 	pub fn replaying(&self) -> bool {
-		self.playback != Playback::Live
-	}
-
-	pub fn recording(&self) -> bool {
-		self.playback == Playback::Recording
+		self.replay
 	}
 
 	/// Queue a frame, or drop it if it cannot make its deadline. Fails once the source's clock
@@ -1634,7 +1594,6 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			.get(&key)
 			.filter(|track| track.generation != clock.generation && track.restart == arrival.restart);
 		if let Some(track) = behind
-			&& self.playback != Playback::Recording
 			&& !self.delay.is_zero()
 			&& !self.lands(&key, deadline, arrival.arrived)
 		{
@@ -1642,46 +1601,24 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(self.queue(key, arrival, generation, None, false));
 		}
 		let shed = deadline.zip(self.shed).is_some_and(|(deadline, shed)| deadline < shed);
-		if self.playback != Playback::Recording
-			&& self.released.is_some()
-			&& !self.delay.is_zero()
-			&& !shed && arrival.deadline_floor.is_none()
-		{
+		if self.released.is_some() && !self.delay.is_zero() && !shed && arrival.deadline_floor.is_none() {
 			self.steer(&key, deadline, &arrival, replacing)?;
 		}
 		Ok(self.queue(key, arrival, clock.generation, deadline, false))
 	}
 
-	/// Only continuous tracks set the pace of a recording. A sparse track can
-	/// already have a cue for much later queued when the media clock restarts.
-	fn sparse(&self, key: &K) -> bool {
-		self.recording() && !self.expect.is_empty() && !self.expect.contains(key)
-	}
-
-	/// A cue can be stamped at the new PCR, before the first new picture decodes.
-	/// Keep only cues covered by the old media on the previous clock. A cue in
-	/// the gap must never make the recording play out that gap.
-	fn crosses(&self, decode: Decode) -> bool {
-		self.previous.as_ref().is_some_and(|previous| decode > previous.through)
-			|| self.clock.is_some_and(|clock| decode >= clock.base)
-	}
-
 	/// The previous generation's clock, for a frame of a track the restart that opened the
 	/// current one has not reached yet: still on the previous generation, crossing no restart,
-	/// on that clock. Live frames must fit before the current generation's first frame.
-	/// A recording can move the restart later to make room for the previous tail.
+	/// on that clock, and due no later than the current generation's first frame, so the
+	/// generations still go out in turn.
 	fn lagging(&self, key: &K, arrival: &Arrival<T>) -> Option<Clock> {
 		let previous = self.previous.as_ref()?.clock;
-		if self.sparse(key) && self.crosses(arrival.decode) {
-			return None;
-		}
 		let track = self.tracks.get(key)?;
 		let deadline = self.deadline(&previous, arrival.decode);
 		let lags = track.generation == previous.generation
 			&& track.restart == arrival.restart
-			&& (self.recording()
-				|| (self.lands(key, deadline, arrival.arrived)
-					&& deadline.is_some_and(|deadline| self.opened().is_none_or(|first| deadline <= first))));
+			&& self.lands(key, deadline, arrival.arrived)
+			&& deadline.is_some_and(|deadline| self.opened().is_none_or(|first| deadline <= first));
 		lags.then_some(previous)
 	}
 
@@ -1719,22 +1656,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 
 	/// Open the next generation on `clock`, keeping the one it replaces.
 	fn replace(&mut self, clock: Clock) {
-		self.previous = self.clock.replace(clock).map(|clock| {
-			let through = if self.recording() {
-				self.tracks
-					.iter()
-					.filter(|(key, track)| track.generation == clock.generation && !self.sparse(key))
-					.map(|(_, track)| track.decode)
-					.max()
-					.unwrap_or(clock.base)
-			} else {
-				clock.base
-			};
-			Previous {
-				clock,
-				through,
-				queued: Earliest::new(),
-			}
+		self.previous = self.clock.replace(clock).map(|clock| Previous {
+			clock,
+			queued: Earliest::new(),
 		});
 	}
 
@@ -1761,17 +1685,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// a delay nothing is held or late, so an unmarked step costs nothing there.
 	fn jumps(&self, key: &K, arrival: &Arrival<T>) -> bool {
 		// A merge has one timeline, on which a restart is only a later decode time.
-		if self.merges() && !self.recording() {
+		if self.merges() {
 			return false;
 		}
 		let (Some(clock), Some(track)) = (self.clock, self.tracks.get(key)) else {
 			return false;
 		};
-		// Every marked recording restart crosses once. Its other tracks may
-		// still be finishing the previous timeline, however far away it was.
-		if self.recording() {
-			return !self.sparse(key) && track.generation == clock.generation && track.restart != arrival.restart;
-		}
 		let deadline = self.deadline(&clock, arrival.decode);
 		let restarted = track.restart != arrival.restart
 			&& (self.released.is_some() || arrival.decode < track.decode)
@@ -1845,7 +1764,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			since(before.arrived, arrival.arrived) - (arrival.decode.as_nanos() - before.decode.as_nanos()) + absorbed;
 		self.released.is_some()
 			&& !self.delay.is_zero()
-			&& !self.replaying()
+			&& !self.replay
 			&& !shed && track.generation == clock.generation
 			&& track.restart == arrival.restart
 			&& deadline.is_none_or(|deadline| deadline < arrival.arrived)
@@ -1890,7 +1809,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		acquire.frames.push((key, arrival));
 		// A live fill must read every track's available frames before choosing the clock.
 		// Otherwise the first track crossing a group boundary anchors on a partial backlog.
-		if self.replaying() || self.delay.is_zero() {
+		if self.replay || self.delay.is_zero() {
 			self.acquired();
 		}
 	}
@@ -1902,7 +1821,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let Some(acquire) = self.acquire.take() else {
 			return;
 		};
-		let acquiring = !self.replaying() && !self.delay.is_zero();
+		let acquiring = !self.replay && !self.delay.is_zero();
 		let (key, fresh) = match acquiring {
 			true => acquire.fresh(),
 			false => {
@@ -1962,10 +1881,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				false => fresh.arrived,
 			},
 			base: fresh.decode,
-			drift: self
-				.clock
-				.filter(|_| !self.recording())
-				.map_or(0.0, |clock| clock.drift),
+			drift: self.clock.map_or(0.0, |clock| clock.drift),
 			resynced: matches!(acquire.opened, Opened::Lag(_)),
 		};
 		// Never ahead of a deadline already given out.
@@ -1999,31 +1915,6 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			}
 		}
 		self.replace(clock);
-		if self.recording() && self.previous.is_some() {
-			// Sparse data may have no marker of its own. Its lookahead goes
-			// with the media at that decode time, across as many breaks as needed.
-			let mut tracks = std::mem::take(&mut self.tracks);
-			for (key, track) in &mut tracks {
-				if !self.sparse(key) {
-					continue;
-				}
-				for (generation, decode, deadline, ..) in &mut track.queue {
-					if self.crosses(*decode) {
-						// Keep a leading cue ahead of the first new picture in
-						// decode order, but no earlier than the previous tail.
-						let Some(at) = self.deadline(&clock, *decode).max(self.horizon) else {
-							self.failed = Some(Error::Lag);
-							continue;
-						};
-						*generation = clock.generation;
-						*deadline = at;
-						track.generation = clock.generation;
-					}
-				}
-			}
-			self.tracks = tracks;
-			self.rescan();
-		}
 		self.steer = Steer::default();
 		for (key, frame) in acquire.frames {
 			let (deadline, stale) = self.judge(&clock, &frame, acquiring);
@@ -2088,70 +1979,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		)
 	}
 
-	/// Pause the recording for a fetch or reader stall. Move the whole generation together,
-	/// including frames already waiting on other tracks, so the next interval is still 1x.
-	fn pause(&mut self, generation: u64, by: Duration) {
-		for clock in self
-			.clock
-			.iter_mut()
-			.chain(self.previous.iter_mut().map(|p| &mut p.clock))
-		{
-			if clock.generation == generation {
-				clock.anchor = clock.anchor.saturating_add(by);
-			}
-		}
-		for (key, track) in &mut self.tracks {
-			for (queued, _, at, ..) in &mut track.queue {
-				if *queued == generation {
-					*at = at.saturating_add(by);
-					if self.expect.is_empty() || self.expect.contains(key) {
-						self.horizon = self.horizon.max(Some(*at));
-					}
-				}
-			}
-		}
-		self.rescan();
-	}
-
 	/// Queue a frame on `generation` due at `deadline`, unless it is `stale` or cannot make it.
 	///
 	/// Until a frame of the track has gone out, a frame dropped here takes everything the track
 	/// holds with it, so its output starts at its next sync frame rather than ahead of a hole.
 	fn queue(&mut self, key: K, arrival: Arrival<T>, generation: u64, deadline: Option<Instant>, stale: bool) -> Push {
-		let now = arrival.arrived.max(arrival.read);
-		let sparse = self.sparse(&key);
-		let deadline = if self.playback == Playback::Recording
-			&& !self.delay.is_zero()
-			&& let Some(due) = deadline
-			&& now > due
-		{
-			// Resume at the first overdue frame, even when the one that
-			// unblocked playback decodes later than the head of another track.
-			let first = self
-				.tracks
-				.values()
-				.flat_map(|track| &track.queue)
-				.filter(|(queued, ..)| *queued == generation)
-				.map(|(_, _, at, ..)| *at)
-				.fold(due, Instant::min);
-			let by = now - first;
-			self.pause(generation, by);
-			Some(due.saturating_add(by))
-		} else {
-			deadline
-		};
-		// A track still finishing the previous timeline may extend it. Move the
-		// restart with it, without comparing timestamps across that break.
-		if self.recording()
-			&& !sparse
-			&& !self.delay.is_zero()
-			&& let (Some(clock), Some(due)) = (self.clock, deadline)
-			&& generation != clock.generation
-			&& let Some(first) = self.opened()
-			&& due > first
-		{
-			self.pause(clock.generation, due - first);
-		}
 		if let Some(deadline) = deadline.filter(|_| !stale && !self.delay.is_zero()) {
 			self.spare(arrival.read, since(arrival.arrived, deadline) as f64 / 1e9);
 		}
@@ -2216,9 +2048,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 						after_loss: std::mem::take(&mut track.lost),
 					},
 				));
-				if !sparse {
-					self.horizon = self.horizon.max(Some(deadline));
-				}
+				self.horizon = self.horizon.max(Some(deadline));
 				if let Some((queued, key)) = opening.take_if(|_| current) {
 					queued.insert(key, deadline);
 				}

@@ -2,7 +2,7 @@ import { Duration } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Decoder } from "./decoder.ts";
 
-// How long a volume or pan change ramps for.
+// How long a volume change ramps for.
 const FADE = Duration.millis(200);
 const MUTE = Duration.millis(5);
 
@@ -19,13 +19,6 @@ export type EmitterInput = {
 
 	/** Pauses playback, which also stops the download. */
 	paused: Getter<boolean>;
-
-	/**
-	 * Stereo position, clamped from -1 (left) to 1 (right). `undefined` bypasses the
-	 * panner. At `0`, Web Audio's equal-power panner reduces a mono signal by about
-	 * 3 dB per channel.
-	 */
-	pan?: Getter<number | undefined>;
 };
 
 /** Constructor properties for {@link Emitter}. */
@@ -56,14 +49,15 @@ export class Emitter {
 
 	#signals = new Effect();
 
+	// The gain node used to adjust the volume.
+	#gain = new Signal<GainNode | undefined>(undefined);
+
 	constructor(props: EmitterProps) {
 		this.decoder = props.decoder;
-		const pan = getter<number | undefined>(props.pan);
 		this.in = {
 			volume: getter(props?.volume ?? 0.5),
 			muted: getter(props?.muted ?? false),
 			paused: getter(props?.paused ?? false),
-			pan,
 		};
 
 		// Only download while playing and unmuted. Volume is an independent output level.
@@ -76,52 +70,43 @@ export class Emitter {
 			const root = effect.get(this.decoder.out.root);
 			if (!root) return;
 
-			// Seed without subscribing so volume changes fade on the same node.
+			// Seed the level without subscribing: rebuilding the node on a volume change would jump
+			// straight to the new level and skip the fade below.
 			const gain = new GainNode(root.context, { gain: this.#out.enabled.peek() ? this.in.volume.peek() : 0 });
 			root.connect(gain);
 
+			effect.set(this.#gain, gain);
+
+			effect.cleanup(() => gain.disconnect());
 			effect.run((inner) => {
-				const enabled = inner.get(this.#out.enabled);
-				const volume = enabled ? inner.get(this.in.volume) : 0;
-				ramp(inner, gain, gain.gain, volume, enabled ? FADE : MUTE);
-			});
-
-			// A mute deadline belongs to the gain ramp. Changing the output route must
-			// neither restart that deadline nor reconnect a player that's already silent.
-			const connected = new Signal(false);
-			effect.run((inner) => {
-				if (inner.get(this.#out.enabled)) {
-					connected.set(true);
-					return;
+				if (inner.get(this.#out.enabled)) gain.connect(root.context.destination);
+				else {
+					// Leave the node connected through the ramp and a device callback.
+					// Re-enabling cancels the disconnect, even during the ramp.
+					const latency = "baseLatency" in root.context ? root.context.baseLatency : 0;
+					const seconds = typeof latency === "number" && Number.isFinite(latency) ? Math.max(0, latency) : 0;
+					inner.timer(() => gain.disconnect(), MUTE.add(Duration.secs(seconds)));
 				}
-				const latency = "baseLatency" in root.context ? root.context.baseLatency : 0;
-				const seconds = typeof latency === "number" && Number.isFinite(latency) ? Math.max(0, latency) : 0;
-				inner.timer(() => connected.set(false), MUTE.add(Duration.secs(seconds)));
+			});
+		});
+
+		this.#signals.run((effect) => {
+			const gain = effect.get(this.#gain);
+			if (!gain) return;
+
+			// On a change, hold wherever the ramp in progress has reached, so the next one starts from
+			// there. Cancelling alone would snap back to the level the ramp started from.
+			effect.cleanup(() => {
+				const now = gain.context.currentTime;
+				const level = gain.gain.value;
+				gain.gain.cancelScheduledValues(now);
+				gain.gain.setValueAtTime(level, now);
 			});
 
-			// Only entering or leaving panning changes the graph. Seed the position without
-			// subscribing here so moves between two positions preserve the running ramp.
-			const panning = effect.computed((inner) => inner.get(pan) !== undefined);
-			effect.run((route) => {
-				const initial = route.get(panning) ? pan.peek() : undefined;
-				const panner =
-					initial === undefined ? undefined : new StereoPannerNode(root.context, { pan: clampPan(initial) });
-				if (panner) {
-					gain.connect(panner);
-					route.cleanup(() => gain.disconnect());
-					route.run((inner) => {
-						const position = inner.get(pan);
-						if (position !== undefined) ramp(inner, panner, panner.pan, clampPan(position), FADE);
-					});
-				}
-
-				const tail = panner ?? gain;
-				route.run((inner) => {
-					if (!inner.get(connected)) return;
-					tail.connect(root.context.destination);
-					inner.cleanup(() => tail.disconnect());
-				});
-			});
+			// Linear, like the publisher's gain: an exponential ramp can't start from or reach silence.
+			const enabled = effect.get(this.#out.enabled);
+			const volume = enabled ? effect.get(this.in.volume) : 0;
+			gain.gain.linearRampToValueAtTime(volume, gain.context.currentTime + (enabled ? FADE : MUTE).asSecs());
 		});
 	}
 
@@ -129,20 +114,4 @@ export class Emitter {
 	close() {
 		this.#signals.close();
 	}
-}
-
-function clampPan(value: number): number {
-	return Math.max(-1, Math.min(1, value));
-}
-
-// Hold the current value on a mid-ramp change. Cancelling alone would snap back
-// to the start of the ramp. Linear ramps can also start at or cross zero.
-function ramp(effect: Effect, node: AudioNode, param: AudioParam, value: number, duration: Duration) {
-	effect.cleanup(() => {
-		const now = node.context.currentTime;
-		const level = param.value;
-		param.cancelScheduledValues(now);
-		param.setValueAtTime(level, now);
-	});
-	param.linearRampToValueAtTime(value, node.context.currentTime + duration.asSecs());
 }

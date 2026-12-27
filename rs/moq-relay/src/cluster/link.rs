@@ -129,8 +129,10 @@ impl PeerLink {
 		let mut policy = moq_net::Reconnect::<_, PeerError>::direct(reconnect, vec![()], kio::clock::now())?
 			.with_retry_from_startup(true);
 		let mut established = false;
+		// The embedder's dial alone knows who the peer is, so the link's own ID names it in logs.
+		let peer = moq_net::NodeId::random();
 		let client = moq_net::Client::new()
-			.with_peer_node(moq_net::NodeId::random())
+			.with_peer_node(peer)
 			.with_publisher(self.publisher)
 			.with_subscriber(self.subscriber)
 			.with_limits(self.limits)
@@ -165,7 +167,7 @@ impl PeerLink {
 				Action::Retired => {}
 				Action::Retrying(_) | Action::Offline(_) | Action::Migrating => {
 					if let Action::Retrying(err) | Action::Offline(Some(err)) = action {
-						tracing::warn!(%err, "retrying peer link");
+						tracing::warn!(%err, %peer, "retrying peer link");
 					}
 					// An immediately failed dial, closed session or GOAWAY can redial
 					// without ever parking, starving the task that initiates shutdown.

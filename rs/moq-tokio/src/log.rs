@@ -8,6 +8,7 @@ use tracing_subscriber::filter::{FilterFn, Targets};
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, Layered, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
+use url::Url;
 
 /// The output format for [`Log`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, usage_rs::ValueEnum, Serialize, Deserialize)]
@@ -106,8 +107,9 @@ impl Log {
 	///
 	/// `RUST_LOG` overrides the configured level. Without the `env-filter` feature it
 	/// takes only levels and `target=level` directives, and errors on anything else.
-	/// To log QUIC above info, name the target explicitly, e.g.
-	/// `RUST_LOG=info,kuic=debug,moq_tokio::quic::driver=trace`.
+	/// Noisy dependencies stay capped at a level like `debug`, or when named, as in `rustls=debug`.
+	/// Only the QUIC stack logs past its cap when named exactly:
+	/// `RUST_LOG=info,kuic::=debug,moq_tokio::quic::driver=debug`. The broader `kuic=debug` does not.
 	/// Logs go to stderr, or to
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
@@ -174,7 +176,7 @@ impl Log {
 		#[cfg(not(feature = "env-filter"))]
 		let directives = targets(rust_log, self.level())?;
 
-		// Only plain QUIC target directives raise the ceiling. The full filter still
+		// Only plain directives that name QUIC raise the ceiling. The full filter still
 		// decides whether to log, including any span and field directives.
 		let overrides = rust_log
 			.unwrap_or_default()
@@ -183,7 +185,7 @@ impl Log {
 			.filter(|directive| !directive.contains(['[', '{']))
 			.filter_map(|directive| directive.parse::<Targets>().ok())
 			.flatten()
-			.filter(|(target, _)| is_quic(target))
+			.filter(|(target, _)| names_quic(target))
 			.collect();
 		Ok(directives.and_then(QuicCaps(overrides)))
 	}
@@ -460,7 +462,14 @@ fn is_quic(target: &str) -> bool {
 	in_module(target, "kuic") || in_module(target, "moq_tokio::quic::driver")
 }
 
-/// Broad levels stop at info for QUIC, even under a parent directive like `moq_tokio=trace`.
+/// Whether a `RUST_LOG` directive for `target` names the QUIC stack closely enough to lift its cap:
+/// `kuic::` or a module under it, not the broader `kuic`.
+fn names_quic(target: &str) -> bool {
+	target.starts_with("kuic::") || in_module(target, "moq_tokio::quic::driver")
+}
+
+/// Broad levels stop at info for QUIC, even under a parent directive like `kuic=trace` or
+/// `moq_tokio=trace`.
 #[derive(Debug)]
 struct QuicCaps(Targets);
 
@@ -497,7 +506,53 @@ fn hides_camera_urls(metadata: &tracing::Metadata<'_>) -> bool {
 	*metadata.level() == Level::ERROR || !metadata.target().starts_with("retina::client")
 }
 
-pub use moq_net::RedactedUrl;
+/// A URL rendered without its credentials, for logging.
+///
+/// A relay URL routinely carries an auth token in its query (`?jwt=...`), and any
+/// URL may carry HTTP userinfo (`https://user:pass@host/`). [`Display`] prints only
+/// the scheme, host, port, and path, so wrap every URL headed for a log line.
+///
+/// ```
+/// # use moq_tokio::RedactedUrl;
+/// let url = url::Url::parse("https://user:pass@relay.example.com/anon/demo?jwt=secret").unwrap();
+/// assert_eq!(RedactedUrl::new(&url).to_string(), "https://relay.example.com/anon/demo");
+/// ```
+///
+/// [`Display`]: std::fmt::Display
+#[derive(Clone, Copy)]
+pub struct RedactedUrl<'a>(&'a Url);
+
+impl<'a> RedactedUrl<'a> {
+	/// Borrow `url` for redacted display.
+	pub fn new(url: &'a Url) -> Self {
+		Self(url)
+	}
+}
+
+/// Delegates to [`Display`](std::fmt::Display) so `?redacted` in a log macro can't
+/// undo the redaction a derived impl would have printed straight through.
+impl std::fmt::Debug for RedactedUrl<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{self}")
+	}
+}
+
+impl std::fmt::Display for RedactedUrl<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}://", self.0.scheme())?;
+
+		// `host_str` brackets an IPv6 literal and `port` is `None` for the scheme's
+		// default, so both render the way `Url`'s own `Display` would.
+		if let Some(host) = self.0.host_str() {
+			f.write_str(host)?;
+			if let Some(port) = self.0.port() {
+				write!(f, ":{port}")?;
+			}
+		}
+
+		f.write_str(self.0.path())
+	}
+}
 
 #[cfg(test)]
 mod test;

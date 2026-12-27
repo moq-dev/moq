@@ -3846,6 +3846,13 @@ class Reader implements ResumeSource {
 		return serving !== undefined && hooks.knowsEdge(serving.sub);
 	}
 
+	/** Whether the largest of the copy serving now is the track's own; see `hooks.vouchesEdge`. */
+	vouchesEdge(): boolean {
+		this.sync();
+		const serving = this.#serving();
+		return serving !== undefined && hooks.vouchesEdge(serving.sub);
+	}
+
 	end(): track.Position | undefined {
 		this.sync();
 		return this.#learnEnd();

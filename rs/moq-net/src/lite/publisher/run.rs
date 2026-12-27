@@ -1108,7 +1108,11 @@ impl TrackRun {
 		if ranges.waiting.is_empty() {
 			return Ok(false);
 		}
-		let largest = self.settled_largest(finished, waiter);
+		let known = self.largest(waiter);
+		let largest = match finished {
+			true => self.settled_largest(known, waiter),
+			false => known,
+		};
 		let ranges = self.answer.ranges().expect("lite-07");
 		if finished {
 			ranges.due.extend(ranges.waiting.keys().copied());
@@ -1166,6 +1170,7 @@ impl TrackRun {
 				None if finished => None,
 				None => continue,
 			};
+			let largest = if asked.live { largest } else { known };
 			answers.push(lite::SubscribeStart { id, start, largest });
 		}
 		let reported = !answers.is_empty();
@@ -2242,7 +2247,8 @@ impl TrackRun {
 
 	/// What this hop knows of the track's largest position: only what its live feed says, so a
 	/// relay's copy that its route has yet to answer with the edge knows nothing, whatever its
-	/// cache holds (see [`track::Subscriber::knows_edge`]).
+	/// cache holds or wherever it ends (see [`track::Subscriber::vouches_edge`]). A peer holding
+	/// more than this names takes the track for another one.
 	/// A relay can hold just the first group of a backlog its source already answered past, so
 	/// the source's largest says where the live feed is. Registers `waiter` for the feed going
 	/// live.
@@ -2250,7 +2256,7 @@ impl TrackRun {
 		let Poll::Ready(live) = self.track.poll_live(waiter) else {
 			return lite::Edge::Unknown;
 		};
-		if !self.track.knows_edge(waiter) {
+		if !self.track.vouches_edge(waiter) {
 			return lite::Edge::Unknown;
 		}
 		match live.max(self.track.peek_largest()) {
@@ -2262,18 +2268,17 @@ impl TrackRun {
 		}
 	}
 
-	/// [`Self::largest`], or once `finished` with the edge unknown, what this hop holds: nothing
-	/// more arrives to tell it, so a range following the edge is answered with what it has.
-	fn settled_largest(&mut self, finished: bool, waiter: &kio::Waiter) -> lite::Edge {
-		match self.largest(waiter) {
-			lite::Edge::Unknown if finished => match self.track.peek_largest() {
-				Some(position) => lite::Edge::Largest(lite::Largest {
-					position,
-					ended: self.track.largest_finished(position),
-				}),
-				None => lite::Edge::Unknown,
-			},
-			edge => edge,
+	/// What a range following the edge is answered with once the track finished and `known`,
+	/// [`Self::largest`], is still unknown: what this hop holds, since nothing more arrives to
+	/// tell it and only such a range must be told an edge. Any other is answered `known`.
+	fn settled_largest(&mut self, known: lite::Edge, waiter: &kio::Waiter) -> lite::Edge {
+		match (known, self.track.peek_largest()) {
+			(lite::Edge::Unknown, Some(position)) => lite::Edge::Largest(lite::Largest {
+				position,
+				ended: self.track.largest_finished(position),
+			}),
+			(lite::Edge::Unknown, None) if self.track.knows_edge(waiter) => lite::Edge::Empty,
+			_ => known,
 		}
 	}
 

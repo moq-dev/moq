@@ -6,7 +6,7 @@ use bytes::Bytes;
 use url::Url;
 
 use super::{Answer, Grant, Handle, Selector, State};
-use crate::{Error, Result, extract_jwt as jwt};
+use crate::{Error, Result};
 
 #[doc(inline)]
 pub use kixel_net::auth::{EmptyToken, Token};
@@ -754,6 +754,25 @@ pub(crate) fn locate(url: &Url, credential: &str, versions: &crate::Versions) ->
 		true => url.clone(),
 		false => with_jwt(url, credential),
 	}
+}
+
+/// The request target's query: the URL's own, or for `unix:` the one inside `?path=`.
+fn target_query(url: &Url) -> Option<String> {
+	match url.scheme() {
+		"unix" => url
+			.query_pairs()
+			.find(|(k, _)| k == "path")
+			.and_then(|(_, path)| path.split_once('?').map(|(_, query)| query.to_string())),
+		_ => url.query().map(str::to_string),
+	}
+}
+
+/// The non-empty `jwt` the URL's request target already carries.
+pub(crate) fn jwt(url: &Url) -> Option<String> {
+	let query = target_query(url)?;
+	url::form_urlencoded::parse(query.as_bytes())
+		.find(|(k, v)| k == "jwt" && !v.is_empty())
+		.map(|(_, v)| v.into_owned())
 }
 
 /// `url` with `jwt` appended to its request target's query.

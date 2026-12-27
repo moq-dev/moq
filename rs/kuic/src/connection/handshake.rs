@@ -165,7 +165,7 @@ impl<R: Route> Conn<R> {
 
 		let p = &mut self.paths[path];
 		self.qlog
-			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
+			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_dst_cid);
 
 		Ok(None)
 	}
@@ -349,8 +349,7 @@ impl<R: Route> Conn<R> {
 	pub(super) fn handle_peer_params(&mut self, params: TransportParameters) -> Result<(), TransportError> {
 		if Some(self.orig_rem_cid) != params.initial_src_cid
 			|| (self.side.is_client()
-				&& (Some(self.initial_dst_cid) != params.original_dst_cid
-					|| self.retry_src_cid != params.retry_src_cid))
+				&& (Some(self.orig_dst_cid) != params.original_dst_cid || self.retry_src_cid != params.retry_src_cid))
 		{
 			return Err(TransportError::TRANSPORT_PARAMETER_ERROR("CID authentication failure"));
 		}

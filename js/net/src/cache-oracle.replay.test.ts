@@ -544,7 +544,6 @@ async function replay(input: Case) {
 		await clock.advance(quiet.mul(2));
 		await draining;
 		for (const reader of readers) reader.check();
-		return readers.map((reader) => [...reader.seen.keys()]);
 	} finally {
 		for (const reader of readers) reader.close();
 		history?.close();
@@ -580,11 +579,5 @@ for (const file of files) {
 	const name = file.slice(0, -5);
 	if (excluded.has(name)) {
 		test(name, () => expect(excluded.get(name)?.length).toBeGreaterThan(0));
-	} else
-		test(name, async () => {
-			const delivered = await replay(input);
-			// The open group 0 is past the live reader's max age by the time it joins, however many
-			// copies of the track came and went since its successor arrived whole.
-			if (name === "live_join_on_a_cold_copy") expect(delivered.at(-1)).toEqual([2000n]);
-		});
+	} else test(name, () => replay(input));
 }

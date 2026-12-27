@@ -1450,10 +1450,10 @@ pub struct BufferedFragmented {
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Transport {
-	/// How far behind the source the output runs (e.g. `2s`), including send-ahead.
-	/// Live broadcasts join at the live edge and skip groups that stall past this delay.
-	/// Finished recordings play from the first frame at real-time pace and wait through stalls.
-	/// `--delay 0s` emits immediately, still from the start for a recording.
+	/// How far behind the source the output runs (e.g. `2s`), like an SRT receiver's latency,
+	/// including how far ahead of its decode time each frame is sent. A frame a stall made later
+	/// than this is dropped (a source that pauses past it re-anchors the output instead), and a
+	/// stalled group is skipped once it falls this far behind the newest content.
 	/// Omit it to wait as long as the source needs: 1s past the largest `delay` and `jitter` its
 	/// catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
 	/// `--passthrough` waits 1s.

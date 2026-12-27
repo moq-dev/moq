@@ -38,6 +38,34 @@ impl TrackState {
 		}
 	}
 
+	/// Whether the largest position known here is the source's own; see
+	/// [`Subscriber::vouches_edge`]. Stricter than [`Self::knows_edge`], which an end satisfies
+	/// because no feed says more after it: an end bounds the groups without naming the last one.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(in crate::model::track) fn vouches_edge(&self) -> bool {
+		match self.data.upstream.edge {
+			EdgeSource::Cache => true,
+			EdgeSource::Answer { answered } => answered || self.end_proves_edge(),
+			EdgeSource::FirstGroup { .. } | EdgeSource::Archive { .. } => {
+				self.largest().is_some() || self.end_proves_edge()
+			}
+		}
+	}
+
+	/// Whether the declared end leaves room for nothing past the largest position known here: its
+	/// group finished, and no group was ever produced between that group and the end.
+	fn end_proves_edge(&self) -> bool {
+		let Some(end) = self.final_key() else {
+			return false;
+		};
+		let past = match self.cache.largest() {
+			None => 0,
+			Some(largest) if self.cache.largest_finished(largest) => self.past_group(largest.group),
+			Some(_) => return false,
+		};
+		self.never_produced(past..end)
+	}
+
 	/// A wire copy can place a time from a held span and publisher skips, or an upstream
 	/// answer. A reader giving up a key says nothing about where a group started.
 	pub(in crate::model::track) fn containing_received(&self, time: u64) -> Containing {
@@ -78,6 +106,12 @@ impl TrackState {
 	pub(in crate::model::track) fn past_span(key: u64, slot: &Slot) -> u64 {
 		let next = key.saturating_add(1);
 		slot.end().map_or(next, |end| end.max(next))
+	}
+
+	/// [`Self::past_span`] of group `key`, held here or not.
+	pub(in crate::model::track) fn past_group(&self, key: u64) -> u64 {
+		let held = self.data.lookup.get(&key);
+		held.map_or(key.saturating_add(1), |slot| Self::past_span(key, slot))
 	}
 
 	/// Whether the range asked from `time` had no group at or before it: the live feed brings

@@ -75,7 +75,7 @@ pub(super) async fn dial(client: &Client, url: Url, sink: IngestSink) -> Result<
 	];
 	let (offer, pending) = api.apply().ok_or(Error::NoSdpChanges)?;
 
-	let res = client.exchange(&url, offer).await?;
+	let res = client.exchange(&url, offer, None).await?;
 	let (answer, password) = client.answer(res).await?;
 	rtc.sdp_api().accept_answer(pending, answer).map_err(Error::rtc)?;
 	log_connected(&url);

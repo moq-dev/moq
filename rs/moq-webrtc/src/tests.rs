@@ -151,10 +151,19 @@ async fn listing(broadcast: &moq_net::broadcast::Consumer) -> moq_net::track::Su
 
 /// Push the broadcast `source` of `origin` to `url`.
 async fn publish(origin: &moq_net::origin::Producer, url: url::Url) -> Session {
+	publish_with(origin, url, Default::default()).await
+}
+
+/// The same with `options`.
+async fn publish_with(
+	origin: &moq_net::origin::Producer,
+	url: url::Url,
+	options: crate::client::PublishOptions,
+) -> Session {
 	let source = origin.consume();
 	let broadcast = source.request("source", None).await.unwrap();
 	let source = moq_mux::Source::new(source, broadcast);
-	tokio::spawn(async move { Client::new().unwrap().publish(url, source).await })
+	tokio::spawn(async move { Client::new().unwrap().publish_with_options(url, source, options).await })
 }
 
 /// Pull `url` into the broadcast `output` of `origin`.
@@ -199,7 +208,7 @@ impl RawView {
 		let config = crate::session::rtc_config();
 		let (offer, sdp) = Offer::new(config, socket, &[(MediaKind::Audio, Direction::RecvOnly)]);
 		let client = Client::new().unwrap();
-		let res = client.exchange(&url, sdp).await.unwrap();
+		let res = client.exchange(&url, sdp, None).await.unwrap();
 		let (answer, _) = client.answer(res).await.unwrap();
 		let mut agent = offer.accept(answer);
 

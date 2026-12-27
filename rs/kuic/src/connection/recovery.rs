@@ -56,7 +56,7 @@ struct LossContext<'a> {
 	streams: &'a mut StreamsState,
 	ack_frequency: &'a mut AckFrequencyState,
 	qlog: &'a QlogSink,
-	orig_rem_cid: ConnectionId,
+	orig_dst_cid: ConnectionId,
 }
 
 /// Declare lost the packets of `cx.space` that RFC 9002 section 6.1 counts as lost, arming the
@@ -81,7 +81,7 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 		streams,
 		ack_frequency,
 		qlog,
-		orig_rem_cid,
+		orig_dst_cid,
 	} = cx;
 	let mut lost_packets = Vec::<u64>::new();
 	let mut lost_mtu_probes = [None; 2];
@@ -198,7 +198,7 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 			if let Some(state) = state {
 				lost.push(congestion::Lost::new(info.time_sent, info.size, state));
 			}
-			qlog.emit_packet_lost(packet, &info, loss_delay, pn_space, now, orig_rem_cid);
+			qlog.emit_packet_lost(packet, &info, loss_delay, pn_space, now, orig_dst_cid);
 
 			// Visit the 4-tuples from newest to oldest to find the one `packet` was sent on
 			if !data.remove_in_flight(&info)
@@ -797,7 +797,7 @@ impl<R: Route> Conn<R> {
 			streams: &mut self.streams,
 			ack_frequency: &mut self.ack_frequency,
 			qlog: &self.qlog,
-			orig_rem_cid: self.orig_rem_cid,
+			orig_dst_cid: self.orig_dst_cid,
 		});
 		if black_hole {
 			self.datagrams().drop_oversized();

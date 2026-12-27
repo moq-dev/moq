@@ -394,6 +394,7 @@ impl Inner {
 					// A connection whose driver has already exited is not one
 					// we can feed.
 					if let Some(conn) = conn {
+						let _span = conn.span.enter();
 						conn.conn.borrow_mut().handle_event(event);
 						fed.push(key);
 					}
@@ -635,6 +636,7 @@ impl Inner {
 				.collect()
 		};
 		for conn in conns {
+			let _span = conn.span.enter();
 			conn.conn.borrow_mut().handle_unreachable();
 			// The driver reports a failed handshake and drains it out of the table.
 			conn.kick();

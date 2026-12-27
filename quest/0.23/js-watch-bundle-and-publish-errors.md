@@ -11,7 +11,7 @@ Non-goals: keeping 10 fragmented `@moq/watch` entrypoints when fewer clean entry
 
 ## Plan
 
-Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14473` and `#14494`'s `cameraError` in `0/` (`/quest/0/revert-js-unreleased-apis.md`), drop `/quest/0.23/watch-drop-eager-barrels.md`, and redesign both surfaces cleanly in `0.23`.
+Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14473` and `#14494`'s `cameraError` before the `0.22` release, drop `/quest/0.23/watch-drop-eager-barrels.md`, and redesign both surfaces cleanly in `0.23`.
 
 Design constraints learned from the reverted `0.22` attempts:
 
@@ -26,7 +26,3 @@ Validation:
 - Run `just js check`, `just js test`, `sh/size/bundles.ts` before/after comparison, and `quest gate just ci`.
 
 Public API: breaking in `0.23` (`@moq/watch` entrypoints and `@moq/publish` `out` error surface). Wire: none.
-
-## Related
-
-- [Revert unreleased JS SDK APIs](/quest/0/revert-js-unreleased-apis.md) - reverts `#14473` and `#14494` `cameraError` before `0.22` release

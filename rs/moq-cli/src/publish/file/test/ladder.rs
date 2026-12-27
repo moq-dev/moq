@@ -1,4 +1,4 @@
-use super::{super::*, records_the_start};
+use super::super::*;
 
 const WATCHED: &str = "video/md";
 
@@ -73,17 +73,4 @@ async fn unwatched_rungs_on_demand_publish_nothing() {
 	for (name, frames) in kept {
 		assert_eq!(frames, if name == WATCHED { 10 } else { 0 }, "{name}");
 	}
-}
-
-/// `--metrics` records the first picture's start once it is wanted, readable while it plays.
-#[tokio::test(start_paused = true)]
-async fn metrics_record_when_the_video_starts() {
-	let directory = tempfile::tempdir().unwrap();
-	let path = directory.path().join("clip.y4m");
-	let size = moq_video::Size::new(320, 240);
-	let mut writer = y4m::Writer::new(File::create(&path).unwrap(), moq_video::FrameRate::new(30, 1).unwrap());
-	let picture = moq_video::I420::new(size, vec![0x80; moq_video::I420::len(size).unwrap()]).unwrap();
-	writer.write(&picture).unwrap();
-	writer.finish().unwrap();
-	records_the_start(&["--software", "--video-file", path.to_str().unwrap()]).await;
 }

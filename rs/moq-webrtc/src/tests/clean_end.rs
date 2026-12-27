@@ -29,6 +29,24 @@ enum Endpoint {
 	Direct,
 	MissingLocation,
 	Redirect,
+	/// A redirect within the origin, dialed with a bearer token.
+	Bearer,
+	/// A resource on another origin, dialed with a bearer token.
+	BearerForeignLocation,
+}
+
+const TOKEN: &str = "canary-7f3e";
+
+fn bearer() -> crate::client::PublishOptions {
+	crate::client::PublishOptions::default()
+		.with_bearer_token(TOKEN)
+		.unwrap()
+}
+
+/// Every `Authorization` value in `headers`.
+fn authorization(headers: &axum::http::HeaderMap) -> Vec<&str> {
+	let values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+	values.map(|value| value.to_str().unwrap()).collect()
 }
 
 #[tokio::test]
@@ -46,29 +64,90 @@ async fn publish_resolves_location_after_redirect_without_forwarding_credentials
 	publish_to(Endpoint::Redirect).await;
 }
 
+#[tokio::test]
+async fn publish_sends_the_bearer_on_every_request() {
+	publish_to(Endpoint::Bearer).await;
+}
+
+#[tokio::test]
+async fn publish_never_deletes_a_foreign_resource() {
+	publish_to(Endpoint::BearerForeignLocation).await;
+}
+
+/// A bearer publish fails at a redirect to another origin, at any hop, without dialing it.
+#[tokio::test]
+async fn publish_refuses_to_redirect_a_bearer_to_another_origin() {
+	let (origin, _source) = live();
+	let foreign = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let target = format!("http://{}/steal", foreign.local_addr().unwrap());
+	let (tx, mut requests) = mpsc::unbounded_channel();
+	let redirect = |target: String| axum::routing::post(async move || axum::response::Redirect::temporary(&target));
+	let app = Router::new()
+		.route("/first", redirect(target))
+		.route("/second", redirect("/first".into()))
+		.layer(axum::middleware::map_request(move |req: axum::extract::Request| {
+			tx.send((req.uri().path().to_string(), req.headers().clone())).unwrap();
+			std::future::ready(req)
+		}));
+	let address = serve(app).await;
+	for (path, hops) in [("/first", vec!["/first"]), ("/second", vec!["/second", "/first"])] {
+		let url = format!("http://user:pass@{address}{path}?jwt=query").parse().unwrap();
+		let push = publish_with(&origin, url, bearer()).await;
+		let err = tokio::select! {
+			result = push => result.unwrap().unwrap_err(),
+			_ = foreign.accept() => panic!("dialed another origin from {path}"),
+		};
+		assert!(matches!(err, crate::Error::Http(_)), "{err:?}");
+		let printed = format!("{err} {err:?}");
+		assert!(printed.contains("another origin"), "{printed}");
+		for secret in [TOKEN, "user", "pass", "query", "steal"] {
+			assert!(!printed.contains(secret), "error leaked {secret}: {printed}");
+		}
+		for hop in hops {
+			let (path, headers) = requests.try_recv().unwrap();
+			assert_eq!(path, hop);
+			assert_eq!(authorization(&headers), [format!("Bearer {TOKEN}")]);
+		}
+		assert!(requests.try_recv().is_err());
+	}
+}
+
 async fn publish_to(endpoint: Endpoint) {
 	let (origin, mut source) = live();
 	let ingest = moq_tokio::origin::spawn();
 	let server = bind().await;
-	let (tx, mut deletes) = tokio::sync::mpsc::channel(1);
+	let (tx, mut deletes) = mpsc::channel(1);
+	let (post, mut posts) = mpsc::unbounded_channel();
+	// Bound but never served, so a request to it would hang the publish.
+	let foreign = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let foreign_url = format!("http://{}/session", foreign.local_addr().unwrap());
 	// Record DELETE without forwarding it. Only close_notify can finish this ingest.
 	let app = Router::new()
 		.nest("/whip", server.publish_router(ingest.clone(), Default::default(), None))
+		.route(
+			"/start",
+			axum::routing::post(async || axum::response::Redirect::temporary("/whip/live")),
+		)
 		.layer(axum::middleware::from_fn(
 			move |req: axum::extract::Request, next: axum::middleware::Next| {
-				let tx = tx.clone();
+				let (tx, post, foreign_url) = (tx.clone(), post.clone(), foreign_url.clone());
 				async move {
 					if req.method() == axum::http::Method::DELETE {
 						tx.send((req.uri().clone(), req.headers().clone())).await.unwrap();
 						return axum::response::Response::default();
 					}
+					post.send(req.headers().clone()).unwrap();
 					if matches!(endpoint, Endpoint::Redirect) {
 						assert!(!req.headers().contains_key(axum::http::header::REFERER));
 						assert!(!req.headers().contains_key(axum::http::header::AUTHORIZATION));
 					}
 					let mut response = next.run(req).await;
 					match endpoint {
-						Endpoint::Direct => {}
+						Endpoint::Direct | Endpoint::Bearer => {}
+						Endpoint::BearerForeignLocation => {
+							let location = foreign_url.parse().unwrap();
+							response.headers_mut().insert(axum::http::header::LOCATION, location);
+						}
 						Endpoint::MissingLocation => {
 							response.headers_mut().remove(axum::http::header::LOCATION);
 						}
@@ -92,12 +171,31 @@ async fn publish_to(endpoint: Endpoint) {
 		);
 		url = format!("http://user:pass@{}/start?jwt=a%2Bb", serve(app).await);
 	}
-	let push = publish(&origin, url.parse().unwrap()).await;
+	let mut options = Default::default();
+	if matches!(endpoint, Endpoint::Bearer | Endpoint::BearerForeignLocation) {
+		options = bearer();
+	}
+	if matches!(endpoint, Endpoint::Bearer) {
+		url = format!("http://user:pass@{address}/start?jwt=a%2Bb");
+	}
+	let push = publish_with(&origin, url.parse().unwrap(), options).await;
 	let mut played = opus_output(&follow(&ingest, "live").await).await;
 	source.play(OPUS_PACKET, &mut played).await;
 	source.finish(NEW_PACKET);
 	source.catalog.finish().unwrap();
-	push.await.unwrap().unwrap();
+	tokio::select! {
+		result = push => result.unwrap().unwrap(),
+		_ = foreign.accept() => panic!("dialed another origin"),
+	}
+	let posts: Vec<_> = std::iter::from_fn(|| posts.try_recv().ok()).collect();
+	let posted: Vec<_> = posts.iter().map(authorization).collect();
+	let bearer = format!("Bearer {TOKEN}");
+	match endpoint {
+		Endpoint::Direct | Endpoint::MissingLocation => assert_eq!(posted, [["Basic dXNlcjpwYXNz"]]),
+		Endpoint::Redirect => assert_eq!(posted, [[""; 0]]),
+		Endpoint::Bearer => assert_eq!(posted, [[&bearer], [&bearer]]),
+		Endpoint::BearerForeignLocation => assert_eq!(posted, [[&bearer]]),
+	}
 	match endpoint {
 		Endpoint::Direct => {
 			let (uri, headers) = deletes.try_recv().expect("DELETE before publish returns");
@@ -106,7 +204,12 @@ async fn publish_to(endpoint: Endpoint) {
 			let id = uri.path().strip_prefix("/whip/live/").unwrap();
 			assert!(uuid::Uuid::parse_str(id).is_ok());
 		}
-		Endpoint::MissingLocation => assert!(deletes.try_recv().is_err()),
+		Endpoint::Bearer => {
+			let (uri, headers) = deletes.try_recv().expect("DELETE before publish returns");
+			assert_eq!(authorization(&headers), [&bearer]);
+			assert_eq!(uri.query(), Some("jwt=a%2Bb"));
+		}
+		Endpoint::MissingLocation | Endpoint::BearerForeignLocation => assert!(deletes.try_recv().is_err()),
 		Endpoint::Redirect => {
 			let (uri, headers) = deletes.try_recv().expect("DELETE at the redirected endpoint");
 			assert_eq!(uri, "/whip/session");
@@ -155,14 +258,14 @@ async fn delete_without_close_notify_finishes_and_lingers() {
 	let offer = crate::peer::absent(str0m::media::Direction::SendOnly);
 	let client = Client::new().unwrap();
 	let url = format!("http://{address}/live").parse().unwrap();
-	let response = client.exchange(&url, offer).await.unwrap();
+	let response = client.exchange(&url, offer, None).await.unwrap();
 	let location = response
 		.url()
 		.join(response.headers()[reqwest::header::LOCATION].to_str().unwrap())
 		.unwrap();
 	let broadcast = origin.consume().request("live", None).await.unwrap();
 	let mut catalog = listing(&broadcast).await;
-	client.delete(location).await.unwrap();
+	client.delete(location, None).await.unwrap();
 	while catalog.recv_group().await.unwrap().is_some() {}
 	assert!(!broadcast.is_closed());
 	tokio::select! {

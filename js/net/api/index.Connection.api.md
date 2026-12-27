@@ -48,18 +48,6 @@ export namespace Connection {
 		websocket?: Connection.WebSocketProps;
 		webtransport?: Connection.WebTransportProps;
 	}
-	export interface DiagnosticEvent {
-		at: number;
-		kind: "announce_ended" | "connect_failed" | "credit_stall" | "fallback" | "goaway" | "handover" | "probe_failed" | "request_failed" | "retry_timeout" | "session_closed" | "session_failed" | "stream_reset";
-		reason: string;
-		sequence: number;
-		sessionCode?: SessionCode;
-		streamCode?: StreamCode;
-		transport?: Connection.Transport;
-	}
-	export interface Diagnostics {
-		snapshot(): Connection.DiagnosticEvent[];
-	}
 	export class Dial {
 		fail(err: Error): void;
 		readonly failure?: Error;

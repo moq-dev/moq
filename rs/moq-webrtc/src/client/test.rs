@@ -9,19 +9,54 @@ async fn http_error_redacts_url() {
 	socket.bind("127.0.0.1:0".parse().expect("address")).expect("bind");
 	let address = socket.local_addr().expect("local address");
 
-	let url = format!("http://user:pass@{address}/whep/test?jwt=secret")
+	let url: Url = format!("http://user:pass@{address}/whep/test?jwt=secret")
 		.parse()
 		.expect("WHEP URL");
-	let err = pull(&Client::new().unwrap(), url)
-		.await
-		.expect_err("dial a closed port");
+	let client = Client::new().unwrap();
+	let bearer = Bearer::new("canary").unwrap();
+	let results = [
+		pull(&client, url.clone()).await,
+		client.delete(url, Some(&bearer)).await,
+	];
 	drop(socket);
 
-	assert!(matches!(err, crate::Error::Http(_)), "unexpected error: {err}");
-	let printed = format!("{err} {err:?}");
-	for secret in ["jwt", "secret", "user:pass"] {
-		assert!(!printed.contains(secret), "error leaked {secret}: {printed}");
+	for result in results {
+		let err = result.expect_err("dial a closed port");
+		assert!(matches!(err, crate::Error::Http(_)), "unexpected error: {err}");
+		let printed = format!("{err} {err:?}");
+		for secret in ["jwt", "secret", "user:pass", "canary"] {
+			assert!(!printed.contains(secret), "error leaked {secret}: {printed}");
+		}
 	}
+}
+
+#[test]
+fn bearer_token_is_validated_and_never_printed() {
+	let refused = [
+		"",
+		" ",
+		"\t \n",
+		"can ary",
+		" canary",
+		"canary ",
+		"can\tary",
+		"can\r\nary",
+		"can\0ary",
+		"can\x7fary",
+		"canary\u{e9}",
+	];
+	for token in refused {
+		let err = PublishOptions::default().with_bearer_token(token).unwrap_err();
+		assert!(matches!(err, Error::InvalidBearerToken), "{token:?}: {err:?}");
+		assert_eq!(format!("{err} {err:?}"), "invalid bearer token InvalidBearerToken");
+	}
+
+	let options = PublishOptions::default().with_bearer_token("canary-._~+/=").unwrap();
+	let bearer = options.bearer.as_ref().unwrap();
+	assert_eq!(bearer.0, "Bearer canary-._~+/=");
+	assert!(bearer.0.is_sensitive());
+	let printed = format!("{options:?} {options:#?}");
+	assert!(printed.contains("redacted") && !printed.contains("canary"), "{printed}");
 }
 
 #[test]
@@ -61,7 +96,7 @@ async fn dial_policy_refuses_before_http() {
 	for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "127.1", "0x7f000001"] {
 		let url: Url = format!("http://{host}:{port}/whep?token=secret").parse().unwrap();
 		tokio::select! {
-			result = client.delete(url.clone()) => assert!(matches!(result, Err(Error::DialRefused)), "{host}: {result:?}"),
+			result = client.delete(url.clone(), None) => assert!(matches!(result, Err(Error::DialRefused)), "{host}: {result:?}"),
 			_ = listener.accept() => panic!("sent DELETE to {host}"),
 		}
 		tokio::select! {

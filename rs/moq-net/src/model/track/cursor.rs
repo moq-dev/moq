@@ -2933,7 +2933,7 @@ impl Cursor {
 			let Some(arrival) = state.arrival(oldest, &edge.servable) else {
 				break;
 			};
-			let shared = if now.saturating_duration_since(arrival.superseded_at()) >= budget {
+			let shared = if now.saturating_duration_since(arrival.arrived) >= budget {
 				arrival.group.start
 			} else if let Some((successor, timestamp)) = state.successor(oldest, &edge.servable, None)
 				&& let Some(live) = state.live_above(oldest, edge)

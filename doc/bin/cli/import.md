@@ -22,12 +22,9 @@ Every default build can pace raw Y4M video and/or WAV audio files into the nativ
 moq ... import raw --video-file in.y4m --audio-file in.wav
 moq ... import raw --video-file in.y4m --loop    # publish a clip forever
 moq ... import raw --video-file in.y4m --demand  # wait for a subscriber before pacing
-moq ... import raw --video-file in.y4m --metrics start.ndjson
 ```
 
 Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. `--audio-kind voice` tunes the audio for speech and sends nothing through its silences; the default `music` codes the whole file. Supports the same `--bitrate`, `--audio-bitrate`, `--codec`, `--rendition`, `--hardware`, and `--software` flags as `import capture`. Unlike a capture, where scaled renditions encode only while watched, every `--rendition` encodes from the start while the connection can fund it, so late viewers can fetch the recent past. With `--demand`, each one encodes only while watched.
-
-`--metrics` writes one `start` line the moment the files start playing, which with `--demand` is once someone subscribes, so a benchmark following the file can time against it. `pts` is where the first picture and sample land on the broadcast's timeline, and `clock` is the wall-clock time of PTS zero, as in the `manifest` of [`play --metrics`](/bin/cli/play). Both are in microseconds, and `clock + pts` is the start in Unix time. A host whose wall clock is unset omits `clock`.
 
 ## Retention
 

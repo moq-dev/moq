@@ -45,6 +45,16 @@ fn redaction_drops_queries_and_keeps_the_rest() {
 		),
 		("rtsp://cam/a,rtsp://u:pw@cam/b", "rtsp://cam/a,rtsp://cam/b"),
 		("rtsp://cam/live?token=abc,s3cret", "rtsp://cam/live"),
+		("rtsp://u:pw@cam/live", "rtsp://cam/live"),
+		("rtsp://cam/live?token=a,https://secret.example/k", "rtsp://cam/live"),
+		("rtsp://cam/live#a;rtsp://secret.example/k", "rtsp://cam/live"),
+		("rtsp://cam/a,foo,rtsp://u:pw@cam/b", "rtsp://cam/a,foo,rtsp://cam/b"),
+		("rtsp://cam/a;rtsp://u:pw@cam/b", "rtsp://cam/a;rtsp://cam/b"),
+		("rtsp://cam/proxy/rtsp://u:pw@cam/b", "rtsp://cam/proxy/rtsp://cam/b"),
+		(
+			"(rtsp://u:pw@cam:554,'rtsp://u:pw@cam:554': bad)",
+			"(rtsp://cam:554,'rtsp://cam:554': bad)",
+		),
 	] {
 		assert_eq!(redact(text), redacted);
 	}

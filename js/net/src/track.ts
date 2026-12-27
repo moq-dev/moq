@@ -1391,6 +1391,7 @@ let joinFloor: (producer: Producer) => bigint | "pending" | undefined;
 // The first group the producer's feed vouches for; see `Producer.#vouchedFeed`.
 let vouchedFeed: (producer: Producer) => bigint | "pending" | undefined;
 let knowsEdge: (producer: Producer) => boolean;
+let vouchesEdge: (producer: Producer) => boolean;
 // The runs a reader naming `named` under the budget `asked` asks no fill for; see `Producer.#unasked`.
 let unaskedRuns: (producer: Producer, named: bigint | undefined, asked: Budget) => Run[];
 // The keys of the groups the producer caches, sorted: what time starts and live joins resolve
@@ -2811,6 +2812,10 @@ export class Producer {
 			producer.#wire?.edge === true ||
 			producer.#state.closed.peek() !== undefined ||
 			producer.#state.end.peek() !== undefined;
+		vouchesEdge = (producer) =>
+			(!producer.#copy && producer.#state.info.peek() !== undefined) ||
+			producer.#wire?.edge === true ||
+			producer.#endProvesEdge();
 		hooks.receiveGroup = (producer, { start: sequence, offset: start, fill }) =>
 			producer.#createGroup(sequence, start, { fetched: fill !== undefined, budget: fill });
 		hooks.arrivingGroup = (producer, key) => {
@@ -5363,6 +5368,20 @@ export class Producer {
 	// The largest group may still grow until it closes cleanly or is skipped.
 	get #largestOpen(): boolean {
 		return this.#state.largest.peek() !== undefined && this.#state.largestGroup === "open";
+	}
+
+	// Whether the declared end leaves room for nothing past the largest position known here: its group
+	// finished, and no group was ever produced between that group and the end. Mirrors the Rust
+	// `TrackState::end_proves_edge`.
+	#endProvesEdge(): boolean {
+		const { end, largest, drops, largestGroup } = this.#state;
+		const declared = end.peek();
+		if (declared === undefined) return false;
+		const newest = largest.peek()?.group;
+		if (newest !== undefined && largestGroup !== "finished") return false;
+		const past = newest === undefined ? 0n : pastSpan(this, newest);
+		const final = finalKey(declared.at);
+		return past >= final || drops.skipsCover(past, final);
 	}
 
 	// The last time below the declared end of a completed lite-07 copy that does not know the track's
@@ -8840,6 +8859,11 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.knowsEdge();
 			const producer = subscriber.#state.producer;
 			return !producer || knowsEdge(producer);
+		};
+		hooks.vouchesEdge = (subscriber) => {
+			if (subscriber.#resume) return subscriber.#resume.vouchesEdge();
+			const producer = subscriber.#state.producer;
+			return !producer || vouchesEdge(producer);
 		};
 		hooks.sourceStart = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.start();

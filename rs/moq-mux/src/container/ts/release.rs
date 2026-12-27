@@ -16,7 +16,7 @@ use crate::catalog::hang::Catalog;
 use crate::catalog::{CatalogFormat, Stream};
 use crate::container::consumer::Event;
 use crate::container::{ExportSource, Frame, Resume};
-use crate::jitter::{self, Arrival, Playback, Push};
+use crate::jitter::{self, Arrival, Push};
 
 /// The packets a release writes at once: a UDP datagram's worth, as SRT and RTP senders take them.
 const RUN: usize = 7 * 188;
@@ -28,10 +28,7 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// back out byte-identical, each packet a fixed delay after its time on the source's PCR, like
 /// an SRT receiver.
 ///
-/// A finished recording starts at its first group and plays at real-time pace, pausing
-/// through fetch or reader stalls. With no delay it goes out as fast as it can be read.
-///
-/// A live release joins at the newest group. It recovers the time of each packet run from the in-band PCRs. It holds each
+/// The release recovers the time of each packet run from the in-band PCRs. It holds each
 /// run until that time plus the delay on the jitter buffer's clock, which follows the
 /// source's, then spreads its packets evenly up to the next object's time, seven at a time
 /// (a UDP datagram's worth), so the output keeps the source's rate whatever the arrival jitter.
@@ -49,13 +46,13 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// lag re-anchoring cannot fix fails with [`Error::Lag`](crate::Error::Lag). A PCR clock
 /// break opens a new clock. The bytes carry the break as the source sent it.
 ///
-/// A live reader that falls more than half the delay behind (a sink that blocks, or drains slower than
+/// A reader that falls more than half the delay behind (a sink that blocks, or drains slower than
 /// the source) sheds what is overdue, counted as dropped, rather than writing it in a burst once
 /// it catches up, and carries on with the objects still to come.
 ///
 /// A [`Follower`](super::Follower) carries it across its broadcast's returns and, when
 /// stitching, onto another publisher identity. The old identity keeps playing while the new
-/// one's catalog and track are acquired, until its subscription delivers the first object
+/// one's catalog and track are acquired, until its live subscription delivers the first object
 /// of a group or the [follow](super::Follower::with_follow) runs out; then the old identity stops,
 /// what it already read goes out, and the new one follows from that group start, on a clock of
 /// its own, as after an encoder changeover ([`discontinuity`](Self::discontinuity) counts each
@@ -123,7 +120,7 @@ pub struct Release {
 	caught_up: Option<Instant>,
 	/// The clock the run last returned was timed on ([`Self::discontinuity`]).
 	discontinuity: u64,
-	playback: Option<Playback>,
+	replay: bool,
 }
 
 enum Feed {
@@ -181,7 +178,6 @@ impl Drop for Going {
 /// Another publisher identity a stitch carries the release into, acquired while the current one
 /// keeps playing.
 struct Pending {
-	playback: Option<Playback>,
 	source: crate::Source,
 	identity: Option<moq_net::Identity>,
 	catalog: Option<crate::catalog::Consumer<super::Ext>>,
@@ -327,8 +323,8 @@ impl Spread {
 impl Release {
 	/// Subscribe to the catalog of `source`, waiting for a Hang passthrough or MSFTS track.
 	///
-	/// Play a finished recording from the start, or join a live broadcast at the edge.
-	/// A nonzero `delay` paces the output on the source PCR (see [`Release`]).
+	/// Each object is written `delay` after its PCR time; late objects are dropped, unless they
+	/// show the source paused, which re-anchors the clock (see [`Release`]).
 	#[cfg(feature = "async")]
 	pub async fn new(mut source: crate::Source, catalog_format: CatalogFormat, delay: Duration) -> crate::Result<Self> {
 		// The catalog answering settles the broadcast the release reads, which a cold claim moves.
@@ -368,7 +364,7 @@ impl Release {
 			estimate_timer: None,
 			caught_up: None,
 			discontinuity: 0,
-			playback: None,
+			replay: false,
 		};
 		Ok(release)
 	}
@@ -377,9 +373,20 @@ impl Release {
 	/// and anchor the clock on the first object, for a test that writes a broadcast whole first.
 	#[cfg(test)]
 	pub(super) fn with_replay(mut self) -> Self {
-		self.playback = Some(Playback::First);
-		self.jitter.set_playback(Playback::First);
+		self.replay = true;
+		self.jitter = self.jitter();
 		self
+	}
+
+	#[cfg(test)]
+	fn jitter(&self) -> jitter::Buffer<(), Held> {
+		let mut jitter = jitter::Buffer::new(self.delay);
+		#[cfg(test)]
+		if self.replay {
+			jitter = jitter.replay();
+		}
+		jitter.expect([()]);
+		jitter
 	}
 
 	/// How many objects were dropped for missing their deadline.
@@ -461,26 +468,8 @@ impl Release {
 						}
 						Poll::Ready(Ok(None)) => self.catalog = None,
 						Poll::Ready(Err(err)) => self.leave(err)?,
-						Poll::Pending => {
-							if !self.cataloged && self.playback.is_none() && catalog.poll_caught_up(waiter).is_ready() {
-								self.playback = Some(Playback::Live);
-							}
-							break;
-						}
+						Poll::Pending => break,
 					}
-				}
-			}
-			if self.playback.is_none()
-				&& matches!(self.feed, Feed::Reading)
-				&& let Some(track) = &mut self.track
-			{
-				match track.poll_playback(self.catalog.is_none(), self.delay, waiter) {
-					Poll::Ready(Ok(playback)) => {
-						self.playback = Some(playback);
-						self.jitter.set_playback(playback);
-					}
-					Poll::Ready(Err(err)) => self.leave(err)?,
-					Poll::Pending => return Poll::Pending,
 				}
 			}
 			self.fill(waiter)?;
@@ -601,7 +590,7 @@ impl Release {
 	/// the stream is not a missed deadline. Under no delay every object is due as it arrives.
 	/// Returns whether it shed.
 	fn shed(&mut self) -> bool {
-		if self.delay.is_zero() || self.playback == Some(Playback::Recording) || !matches!(self.feed, Feed::Reading) {
+		if self.delay.is_zero() || !matches!(self.feed, Feed::Reading) {
 			return false;
 		}
 		let (Some(caught_up), Some(due)) = (self.caught_up, self.jitter.front_deadline()) else {
@@ -626,7 +615,7 @@ impl Release {
 		let Some(pending) = self.pending.as_mut() else {
 			return Ok(());
 		};
-		if let Err(rejected) = pending.poll(self.format, self.delay, waiter) {
+		if let Err(rejected) = pending.poll(self.format, self.delay, self.replay, waiter) {
 			return self.reject_pending(rejected);
 		}
 		let ready = pending.first.is_some();
@@ -880,7 +869,7 @@ impl Release {
 					target,
 					self.delay,
 					self.resume.take(),
-					self.playback,
+					self.replay,
 				));
 				self.subscribed = kio::clock::now();
 			}
@@ -930,9 +919,6 @@ impl Release {
 		self.source = source;
 		self.identity = identity;
 		self.takeovers += 1;
-		self.playback = pending.playback;
-		self.jitter
-			.set_playback(self.playback.expect("a pending identity delivered its first object"));
 		self.catalog = catalog;
 		self.cataloged = cataloged;
 		self.resume = None;
@@ -950,35 +936,24 @@ impl Release {
 }
 
 impl Track {
-	/// Resume a returning identity, or start at the live edge until the initial answer
-	/// establishes that we can read the entire recording.
+	/// Read the track `target` names through `source`: from `resume`, from the oldest group the
+	/// delay reaches when replaying, or else from the live edge.
 	fn subscribe(
 		source: &crate::Source,
 		target: Target,
 		delay: Duration,
 		resume: Option<Resume>,
-		playback: Option<Playback>,
+		replay: bool,
 	) -> Self {
 		let Target { path, name, .. } = target;
 		let source = ExportSource::for_mpeg2ts(source, &name, path.clone(), export::subscribed(delay));
-		let source = export::delivery(source, delay, playback);
-		let source = match resume {
-			Some(resume) => source.resuming(&resume),
-			None => export::at_edge(source, playback),
+		let source = export::skipping(source, delay);
+		let source = match (resume, replay) {
+			(Some(resume), _) => source.resuming(&resume),
+			(None, true) => source,
+			(None, false) => source.live(),
 		};
 		Self { path, name, source }
-	}
-
-	/// Choose once before reading even the first PCR. A finished catalog lets the
-	/// track start directly in history, without sending a live subscription.
-	fn poll_playback(&mut self, ended: bool, delay: Duration, waiter: &kio::Waiter) -> Poll<crate::Result<Playback>> {
-		if std::task::ready!(self.source.poll_recording(ended, waiter))? {
-			self.source.replay();
-			Poll::Ready(Ok(Playback::Recording))
-		} else {
-			self.source.confirm_live(delay);
-			Poll::Ready(Ok(Playback::Live))
-		}
 	}
 
 	/// Refuse a catalog that moved the track being read.
@@ -993,7 +968,13 @@ impl Track {
 impl Pending {
 	/// Read the catalog for the track, then the track up to its first group start, failing as
 	/// the identity goes or ends before delivering one.
-	fn poll(&mut self, format: CatalogFormat, delay: Duration, waiter: &kio::Waiter) -> Result<(), Rejected> {
+	fn poll(
+		&mut self,
+		format: CatalogFormat,
+		delay: Duration,
+		replay: bool,
+		waiter: &kio::Waiter,
+	) -> Result<(), Rejected> {
 		while let Some(catalog) = self.catalog.as_mut() {
 			match catalog.poll_next(waiter) {
 				Poll::Ready(Ok(Some(snapshot))) => {
@@ -1009,7 +990,7 @@ impl Pending {
 					self.declared = Some((target.pcr_pid, target.program));
 					match &self.track {
 						None => {
-							self.track = Some(Track::subscribe(&self.source, target, delay, None, self.playback));
+							self.track = Some(Track::subscribe(&self.source, target, delay, None, replay));
 							self.subscribed = kio::clock::now();
 						}
 						Some(track) => track.check(&target).map_err(Rejected::Failed)?,
@@ -1018,20 +999,7 @@ impl Pending {
 				Poll::Ready(Ok(None)) if self.track.is_none() => return Err(Rejected::Ended),
 				Poll::Ready(Ok(None)) => self.catalog = None,
 				Poll::Ready(Err(err)) => return Err(Rejected::Failed(err)),
-				Poll::Pending => {
-					if !self.cataloged && self.playback.is_none() && catalog.poll_caught_up(waiter).is_ready() {
-						self.playback = Some(Playback::Live);
-					}
-					break;
-				}
-			}
-		}
-		if self.playback.is_none()
-			&& let Some(track) = &mut self.track
-		{
-			match track.poll_playback(self.catalog.is_none(), delay, waiter) {
-				Poll::Ready(result) => self.playback = Some(result.map_err(Rejected::Failed)?),
-				Poll::Pending => return Ok(()),
+				Poll::Pending => break,
 			}
 		}
 		while self.first.is_none()
@@ -1144,7 +1112,6 @@ impl super::follower::sealed::Followed for Release {
 		if !same {
 			let now = kio::clock::now();
 			self.pending = Some(Pending {
-				playback: self.playback.and_then(Playback::replacement),
 				source: self.source.switched(broadcast),
 				identity: broadcast.info().identity.clone(),
 				catalog: Some(catalog),

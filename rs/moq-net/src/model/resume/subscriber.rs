@@ -526,6 +526,17 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether the serving copy's largest is the track's own; see
+	/// [`track::Subscriber::vouches_edge`].
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(in super::super) fn vouches_edge(&mut self, waiter: &kio::Waiter) -> bool {
+		let mut reader = self.reader();
+		match reader.poll_serving(waiter) {
+			Poll::Ready(Some(sub)) => sub.vouches_edge(waiter),
+			_ => false,
+		}
+	}
+
 	pub(in super::super) fn places_as_upstream(&mut self, waiter: &kio::Waiter) -> bool {
 		let mut reader = self.reader();
 		match reader.poll_serving(waiter) {

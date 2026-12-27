@@ -38,11 +38,11 @@ impl QlogStream {
 		}
 	}
 
-	fn emit_event(&self, orig_rem_cid: ConnectionId, event: EventData, now: Instant) {
+	fn emit_event(&self, orig_dst_cid: ConnectionId, event: EventData, now: Instant) {
 		// Milliseconds since the epoch, at the nanosecond precision the streamer is built with.
 		let time = now.saturating_duration_since(self.start).as_nanos() as f64 / 1e6;
 		let mut event = Event::with_time(time, event);
-		event.group_id = Some(Box::new(orig_rem_cid.to_string()));
+		event.group_id = Some(Box::new(orig_dst_cid.to_string()));
 
 		let mut output = self.output.lock().unwrap();
 		if let Err(err) = output.streamer.add_event(event) {
@@ -69,7 +69,7 @@ impl QlogSink {
 		pto_count: u32,
 		path: &mut PathData,
 		now: Instant,
-		orig_rem_cid: ConnectionId,
+		orig_dst_cid: ConnectionId,
 	) {
 		let Some(stream) = self.stream.as_ref() else {
 			return;
@@ -79,7 +79,7 @@ impl QlogSink {
 			return;
 		};
 
-		stream.emit_event(orig_rem_cid, EventData::QuicMetricsUpdated(metrics), now);
+		stream.emit_event(orig_dst_cid, EventData::QuicMetricsUpdated(metrics), now);
 	}
 
 	pub(super) fn emit_packet_lost(
@@ -89,7 +89,7 @@ impl QlogSink {
 		loss_delay: Duration,
 		space: SpaceId,
 		now: Instant,
-		orig_rem_cid: ConnectionId,
+		orig_dst_cid: ConnectionId,
 	) {
 		let Some(stream) = self.stream.as_ref() else {
 			return;
@@ -110,7 +110,7 @@ impl QlogSink {
 			}),
 		};
 
-		stream.emit_event(orig_rem_cid, EventData::QuicPacketLost(event), now);
+		stream.emit_event(orig_dst_cid, EventData::QuicPacketLost(event), now);
 	}
 
 	pub(super) fn emit_packet_sent(
@@ -119,7 +119,7 @@ impl QlogSink {
 		len: usize,
 		space: SpaceId,
 		now: Instant,
-		orig_rem_cid: ConnectionId,
+		orig_dst_cid: ConnectionId,
 	) {
 		let Some(stream) = self.stream.as_ref() else {
 			return;
@@ -135,10 +135,10 @@ impl QlogSink {
 			..Default::default()
 		};
 
-		stream.emit_event(orig_rem_cid, EventData::QuicPacketSent(event), now);
+		stream.emit_event(orig_dst_cid, EventData::QuicPacketSent(event), now);
 	}
 
-	pub(super) fn emit_packet_received(&self, pn: u64, space: SpaceId, now: Instant, orig_rem_cid: ConnectionId) {
+	pub(super) fn emit_packet_received(&self, pn: u64, space: SpaceId, now: Instant, orig_dst_cid: ConnectionId) {
 		let Some(stream) = self.stream.as_ref() else {
 			return;
 		};
@@ -152,7 +152,7 @@ impl QlogSink {
 			..Default::default()
 		};
 
-		stream.emit_event(orig_rem_cid, EventData::QuicPacketReceived(event), now);
+		stream.emit_event(orig_dst_cid, EventData::QuicPacketReceived(event), now);
 	}
 }
 

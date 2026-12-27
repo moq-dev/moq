@@ -921,61 +921,8 @@ impl ExportSource {
 		Ok(false)
 	}
 
-	/// Probe without decoding media. An ended catalog starts the history request
-	/// directly. An immediately available live answer still takes precedence,
-	/// as a publisher can close its catalog after declaring a fixed layout.
-	pub(crate) fn poll_recording(&mut self, ended: bool, waiter: &kio::Waiter) -> Poll<crate::Result<bool>> {
-		if ended {
-			self.replay();
-		}
-		match self.poll_open(waiter)? {
-			Poll::Pending if ended => return Poll::Ready(Ok(true)),
-			Poll::Pending => return Poll::Pending,
-			Poll::Ready(()) => {}
-		}
-		let SourceState::Active(active) = &mut self.state else {
-			return Poll::Ready(Ok(false));
-		};
-		match ready!(active.consumer.poll_recording(waiter)) {
-			Ok(recording) => Poll::Ready(Ok(recording)),
-			Err(err) => self.lose(err.into()),
-		}
-	}
-
-	/// Change the initial join, reusing the format of a probe that already opened.
-	fn reopen(&mut self, join: Join) {
-		debug_assert!(!self.read);
-		self.state = match std::mem::replace(&mut self.state, SourceState::Ended) {
-			SourceState::Active(active) => self.target.request(&self.source, active.consumer.into_format()),
-			state => state,
-		};
-		if let SourceState::Requesting(requesting) = &mut self.state {
-			requesting.start.join = join;
-			requesting.subscribing = Opening::Unasked;
-		}
-	}
-
-	/// Discard an unread live join and reopen in ascending order, once.
-	pub(crate) fn replay(&mut self) {
-		if !self.history {
-			self.reopen(Join::Delay);
-			self.delay = crate::container::Delay::default().with_max(None);
-			self.delivery = None;
-			self.history = true;
-		}
-	}
-
-	/// Undo a speculative history join when a continuous track answered live.
-	pub(crate) fn confirm_live(&mut self, delay: Duration) {
-		if self.history {
-			self.reopen(Join::Live);
-			self.delay = crate::container::Delay::default().with_max(delay);
-			self.delivery = Some((self.delay, moq_net::track::Order::Descending));
-			self.history = false;
-		}
-	}
-
-	fn poll_open(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<()>> {
+	/// Read the track's normalized media or a clean group boundary.
+	fn poll_track(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
 		// Resolve a cross-broadcast reference into a broadcast, then the subscription, before
 		// reading any frames.
 		while let SourceState::Requesting(requesting) = &mut self.state {
@@ -1114,12 +1061,7 @@ impl ExportSource {
 				_priority: priority,
 			}));
 		}
-		Poll::Ready(Ok(()))
-	}
 
-	/// Read the track's normalized media or a clean group boundary.
-	fn poll_track(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
-		ready!(self.poll_open(waiter))?;
 		loop {
 			// Scope the consumer borrow to the poll so `self.transform` /
 			// `self.refresh_description` can borrow `self` afterwards.
@@ -1254,7 +1196,7 @@ impl ExportSource {
 
 	/// Fail the rendition with its track's own error, which [`Self::lost`] then tells apart from
 	/// the export's own errors.
-	fn lose<T>(&mut self, err: crate::Error) -> Poll<crate::Result<T>> {
+	fn lose(&mut self, err: crate::Error) -> Poll<crate::Result<Option<Event>>> {
 		self.stop();
 		self.state = SourceState::Lost;
 		Poll::Ready(Err(err))

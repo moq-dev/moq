@@ -3,8 +3,8 @@
 # the repository root like its own. A recipe `just check`, `just ci`, or `just rs features`
 # runs belongs in rs/justfile, where a change to it checks the whole workspace.
 
-# Model-check a TLA+ spec with TLC, e.g. `just rs tla moq-net/verify/failover/FailoverChain.tla`.
-# Pass `-config rs/<path>.cfg` for a config not named after the spec, and
+# Model-check a TLA+ spec with TLC, e.g. `just rs tla kixel-net/verify/warm/WarmSettle.tla
+# -config rs/kixel-net/verify/warm/Drones.cfg`. Omit `-config` for one named after the spec, and pass
 # `../<path>.tla` for a spec outside `rs/`, such as a generated one in `.tmp/`.
 # sh/tlc.py says how a run shares the host.
 tla spec *args:

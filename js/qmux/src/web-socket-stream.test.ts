@@ -252,6 +252,56 @@ describe("WebSocketStream ponyfill", () => {
 		expect((error.cause as Error).message).not.toContain("SECRET");
 	});
 
+	// An adopted socket may not know its URL, so the details are all there is to go on.
+	for (const source of ["wss://relay.example/my room?jwt=SECRET", ""]) {
+		test(`error details redact every URL for a socket of ${source ? "a known" : "an unknown"} URL`, async () => {
+			const unknown = source ? "wss://relay.example" : "[redacted URL]";
+			for (const [detail, expected] of [
+				["'wss://relay.example/room?jwt=SECRET' failed", "'wss://relay.example' failed"],
+				["'wss://relay.example/my room?jwt=SECRET' failed", "'wss://relay.example' failed"],
+				['"WSS://user:SECRET@relay.example/a b" failed', '"wss://relay.example" failed'],
+				["'wss://relay.example/room?to=https://SECRET.example/live' failed", "'wss://relay.example' failed"],
+				["'wss://relay.example/Luke's room?jwt=SECRET", "'wss://relay.example"],
+				[
+					"'wss://a.example/a' or \"wss://b.example/b\" failed",
+					"'wss://a.example' or \"wss://b.example\" failed",
+				],
+				["'wss://u:SECRET@relay.example:bad/room' failed", `'${unknown}' failed`],
+				// Unquoted, nothing says where the URL ends.
+				[
+					"cannot reach wss://relay.example/room?to=https://SECRET.example/live",
+					"cannot reach wss://relay.example",
+				],
+				[
+					"cannot reach wss://relay.example/my room?auth=Bearer SECRET failed",
+					"cannot reach wss://relay.example",
+				],
+				["cannot reach wss://relay.example/my SECRET room failed", "cannot reach wss://relay.example"],
+				["cannot reach wss://user:SECRET SECRET@relay.example/", `cannot reach ${unknown}`],
+				["connect ECONNREFUSED 127.0.0.1:443", "connect ECONNREFUSED 127.0.0.1:443"],
+			] as const) {
+				const socket = new FakeWebSocket(source);
+				const wss = WebSocketStream.adopt(socket);
+				socket.error(new ErrorEvent("error", { error: new Error(detail) }));
+
+				const error = (await wss.opened.catch((error: unknown) => error)) as Error;
+				expect(error.message).toBe(`WebSocket connection error: ${expected}`);
+				expect((error.cause as Error).message).toBe(expected);
+			}
+		});
+	}
+
+	test("redacting an unquoted URL keeps the error's code and cause", async () => {
+		const wss = new WebSocketStream("wss://relay.example/?jwt=SECRET", { webSocket: ctor });
+		const cause = Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+		const error = new Error("cannot reach wss://relay.example/?jwt=SECRET", { cause });
+		(FakeWebSocket.last as FakeWebSocket).error(new ErrorEvent("error", { error }));
+
+		await expect(wss.opened).rejects.toThrow(
+			"WebSocket connection error: cannot reach wss://relay.example (refused (ECONNREFUSED))",
+		);
+	});
+
 	test("error before open uses an ErrorEvent message", async () => {
 		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
 		const ws = FakeWebSocket.last as FakeWebSocket;

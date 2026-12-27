@@ -506,6 +506,14 @@ impl Connection {
 		route!(&self.inner, c => c.is_drained())
 	}
 
+	/// The Original Destination Connection ID: the one the client chose for its first Initial
+	///
+	/// Both ends report the same one, across a Retry too, and it never changes, so it names the
+	/// connection in logs. It is the `group_id` of the connection's qlog events.
+	pub fn orig_dst_cid(&self) -> ConnectionId {
+		route!(&self.inner, c => c.orig_dst_cid())
+	}
+
 	/// The latest socket address for this connection's peer
 	pub fn remote_address(&self) -> SocketAddr {
 		route!(&self.inner, c => c.remote_address())

@@ -4662,6 +4662,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "tracing-test",
  "url",
  "web-transport-proto 0.8.0",

@@ -86,6 +86,10 @@ pub enum Error {
 	/// The dial policy refused the destination. Do not retry this URL.
 	#[error("dial refused by policy")]
 	DialRefused,
+
+	/// A bearer token was empty, or held a character other than printable ASCII without spaces.
+	#[error("invalid bearer token")]
+	InvalidBearerToken,
 }
 
 impl From<std::io::Error> for Error {
@@ -102,6 +106,9 @@ impl Error {
 		while let Some(cause) = source {
 			if cause.downcast_ref::<crate::client::Refused>().is_some() {
 				return Self::DialRefused;
+			}
+			if cause.downcast_ref::<crate::client::CrossOrigin>().is_some() {
+				return Self::Http(std::sync::Arc::new(crate::client::CrossOrigin));
 			}
 			source = cause.source();
 		}

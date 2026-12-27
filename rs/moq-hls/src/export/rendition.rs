@@ -12,7 +12,7 @@ mod media;
 #[cfg(feature = "server")]
 mod parts;
 mod read;
-pub(super) mod since;
+mod since;
 mod snapshot;
 pub mod vod;
 mod watch;

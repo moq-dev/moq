@@ -3342,6 +3342,71 @@ async fn a_later_subscribe_start_moves_the_largest() {
 	}
 }
 
+/// A relay's idle copy holding group 0 keeps it through an ended upstream's answer, its end
+/// first, that says the largest is unknown. An answer that says the track holds nothing, or
+/// less than the copy does, still fails the copy and drops what it held.
+#[kio::test]
+async fn an_ended_answer_keeps_an_idle_copy_unless_it_is_behind() {
+	let at = |group, frame| {
+		lite::Edge::Largest(lite::Largest {
+			position: track::Position { group, frame },
+			ended: true,
+		})
+	};
+	for (largest, keeps) in [
+		(lite::Edge::Unknown, true),
+		(at(0, 1), true),
+		(at(72, 0), true),
+		(lite::Edge::Empty, false),
+		(at(0, 0), false),
+	] {
+		let (serve, mut serving, _tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+		let mut group = serving.serving.create_empty(group::Info { start: 0 }).unwrap();
+		for _ in 0..2 {
+			group.write_frame(Frame::new(group.key_time(), &b"x"[..])).unwrap();
+		}
+		group.finish().unwrap();
+		serving.serving.set_idle();
+		let Sub::Active(active) = &mut serving.sub else {
+			unreachable!("the helper opens a subscription");
+		};
+		let range = lite::Range {
+			start: Some(lite::Anchor::Time(0)),
+			end: Some(lite::Anchor::Time(5)),
+			..lite::Range::OPEN
+		};
+		active.live = lite::LiveRanges::new(Version::Lite07, &[range]);
+		let demand = Subscription::default().with_range(0..6);
+		let mut reader = serving.serving.subscribe(demand);
+
+		let end = lite::SubscribeResponse::End(lite::SubscribeEnd { group: 73 });
+		serving.apply_response(&serve, end).unwrap();
+		let start = lite::SubscribeResponse::Start(lite::SubscribeStart {
+			id: 0,
+			start: Some(0),
+			largest,
+		});
+		let answered = serving.apply_response(&serve, start);
+		let held = serving.serving.consume().peek_group(0).is_some();
+		assert_eq!(held, keeps, "{largest:?}");
+		if !keeps {
+			assert!(
+				matches!(answered, Err(Error::MalformedTrack)),
+				"{largest:?}: {answered:?}"
+			);
+			continue;
+		}
+		answered.unwrap();
+		let skip = lite::SubscribeResponse::Skip(lite::SubscribeSkip { groups: 1..6 });
+		serving.apply_response(&serve, skip).unwrap();
+		let noop = kio::Waiter::noop();
+		assert!(
+			matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 0),
+			"{largest:?}"
+		);
+	}
+}
+
 /// A lite-07 subscription's serve loop with an active SUBSCRIBE under the max age `budget`,
 /// its broadcast, and the tail it accounts on.
 async fn lite07_serving(budget: Duration) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {

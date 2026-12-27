@@ -53,6 +53,7 @@ Protocol specs live in `drafts/`; `doc/draft/` and `doc/lib/js/api/` are generat
 ```bash
 RUST_LOG=debug just            # verbose logs
 RUST_LOG=moq_net=trace just    # single crate
+RUST_LOG=info,kuic::=debug,moq_tokio::quic::driver=debug just  # QUIC, capped at info unless named like this
 RUST_BACKTRACE=1 just          # panic backtraces
 ```
 

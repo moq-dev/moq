@@ -470,17 +470,6 @@ int main(int argc, char **argv)
 	moq_dispatcher dispatcher = {loop_dispatch, loop_shutdown, NULL};
 	moq_set_dispatcher(&dispatcher);
 
-	char *redacted = NULL;
-	ok(moq_redact_url("https://user:pass@[::1]:8443/room?jwt=secret#frag", &redacted), "redact URL");
-	CHECK(redacted && strcmp(redacted, "https://[::1]:8443/room") == 0);
-	moq_string_free(redacted);
-	char *jwt = NULL;
-	ok(moq_extract_jwt("https://relay/?jwt=&jwt=first&jwt=second", &jwt), "extract JWT");
-	CHECK(jwt && strcmp(jwt, "first") == 0);
-	moq_string_free(jwt);
-	ok(moq_extract_jwt("https://relay/?jwt=", &jwt), "extract empty JWT");
-	CHECK(jwt == NULL);
-
 	/* Only the defaults carry moq-net's zero max delay, with no min; a bare record leaves both unset. */
 	moq_subscription *defaults = moq_subscription_defaults();
 	CHECK(!defaults->delay.min.has_value);
