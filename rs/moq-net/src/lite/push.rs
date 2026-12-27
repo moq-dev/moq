@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use kixel_net::stream::{InvalidMetadata, Metadata};
+
 use super::{Message, Version, identity, priority, subscribe};
 use crate::{
 	Identity, Path, Timescale,
@@ -34,6 +36,9 @@ pub(crate) struct Publish {
 	pub timescale: Option<Timescale>,
 	/// Names the track on this hop's Publish Group Streams.
 	pub id: u64,
+	/// `None` from an end that says nothing of who publishes. Entries that break a rule spoil this
+	/// push alone, so they decode rather than fail the link.
+	pub metadata: Result<Option<Metadata>, InvalidMetadata>,
 }
 
 impl Publish {
@@ -62,6 +67,7 @@ fn decode_age(r: &mut Decoder<'_>) -> Result<Option<Duration>, DecodeError> {
 
 impl<'a> Message<'a> for Publish {
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		let metadata = self.metadata.as_ref().map_err(|_| EncodeError::InvalidState)?;
 		self.path.encode(w, version)?;
 		w.string(&self.track)?;
 		identity::encode_route(w, version, Some(&self.identity), self.epoch)?;
@@ -70,7 +76,9 @@ impl<'a> Message<'a> for Publish {
 		w.u8(priority::to_wire(self.priority));
 		encode_age(w, self.max_age)?;
 		w.varint(self.timescale.map_or(0, u64::from))?;
-		w.varint(self.id)
+		w.varint(self.id)?;
+		w.slice(&Metadata::to_wire(metadata.as_ref()));
+		Ok(())
 	}
 
 	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
@@ -97,6 +105,8 @@ impl<'a> Message<'a> for Publish {
 			max_age,
 			timescale,
 			id,
+			// The rest of the message, so entries that break off early end nothing else.
+			metadata: Metadata::from_wire(r.rest()),
 		})
 	}
 }

@@ -12,6 +12,7 @@ mod refresh;
 pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
 pub(crate) use issue::{Handle, Requests, code, refusal};
+use metadata::Held;
 pub use metadata::Metadata;
 
 use std::collections::VecDeque;
@@ -559,7 +560,10 @@ impl Lease {
 			pacer.pace(caps);
 		}
 		let metadata = metadata::Live::default();
-		metadata.set([(0, &grant.dial, &Arc::new(grant.metadata.clone()))]);
+		metadata.set([(
+			0,
+			Held::new(&grant.dial, &grant.push, &Arc::new(grant.metadata.clone())),
+		)]);
 		Ok(Self {
 			watch: Watch::Lease,
 			source: None,
@@ -621,7 +625,8 @@ impl Lease {
 		}
 	}
 
-	/// Whose metadata a tunnel this session dials carries, as a handle that outlives this borrow.
+	/// Whose metadata a tunnel this session dials, or a track it pushes, carries, as a handle that
+	/// outlives this borrow.
 	pub fn metadata(&self) -> Metadata {
 		self.metadata.handle()
 	}
@@ -781,7 +786,8 @@ impl Lease {
 							self.token.listen = fresh.listen;
 						}
 						self.expires = grant.deadline();
-						self.metadata.set([(0, &self.token.dial, &Arc::new(grant.metadata))]);
+						let held = Held::new(&self.token.dial, &self.token.push, &Arc::new(grant.metadata));
+						self.metadata.set([(0, held)]);
 					},
 					Err(reason) => return reason,
 				},

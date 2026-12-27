@@ -15,7 +15,7 @@ Recommended shape, which the implementer may change:
 - Add listening and publishing to `Tunnels`, over `push::Switch::listen` and `poll_publish`, with the same types a client's `Port` uses. Paths are absolute, as `Tunnels::dial`'s are.
 - Let the caller see whether anything listens at a path before it takes a track (`Switch::poll_listening`), so a program in between holds no groups for nobody.
 - Let it give the publisher's own `Identity` and `epoch`, so a passed-on track keeps them.
-- Once [a push says who sends it](/quest/0.22.x/kixel-push-metadata.md), say the relay's configured metadata unless the caller gives another, as `Tunnels::dial` does. Whichever lands second adds this.
+- Say the relay's configured metadata in `push::Offer::metadata` unless the caller gives another, as `Tunnels::dial` does.
 
 Tests, beside `rs/moq-relay/tests/integration/tunnels.rs`:
 
@@ -26,7 +26,3 @@ Tests, beside `rs/moq-relay/tests/integration/tunnels.rs`:
 Run `just check` and `just api-diff --deny --changed=origin/main`.
 
 Public API: listening and publishing on `moq_relay::kixel::Tunnels`. Wire: none.
-
-## Related
-
-- [Tell a push listener who is publishing](/quest/0.22.x/kixel-push-metadata.md) - what this relay says of its own pushes, in either order

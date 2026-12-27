@@ -338,12 +338,12 @@ const GrantWireSchema = z.strictObject({
 	 * What the auth server says about the connection, as named text entries of its own choosing:
 	 * a user, a device, or an ID to look up.
 	 *
-	 * A tunnel the session dials carries the entries to whoever accepts it, and the relay writes
-	 * them to debug logs; it interprets none and adds none of its own. An empty set says nothing
-	 * about the connection, so never read it as internal or trusted. Never put a credential in
-	 * one, since whoever reads it could use it: send the token's ID, or the facts it proved. A
-	 * server may copy in the request's `id`, to match a tunnel's logs on every relay to the
-	 * connection that opened it.
+	 * A tunnel the session dials carries the entries to whoever accepts it, and a track it pushes
+	 * to whoever listens. The relay writes a tunnel's to debug logs; it interprets none and adds
+	 * none of its own. An empty set says nothing about the connection, so never read it as
+	 * internal or trusted. Never put a credential in one, since whoever reads it could use it:
+	 * send the token's ID, or the facts it proved. A server may copy in the request's `id`, to
+	 * match a tunnel's logs on every relay to the connection that opened it.
 	 *
 	 * At most 64 entries and 4,096 bytes of keys and values, counted as UTF-8. Keys are not
 	 * empty, and neither keys nor values hold control characters. More refuses the whole grant,
@@ -361,7 +361,7 @@ const GrantWireSchema = z.strictObject({
 	 *
 	 * It lifts the session to the relay's limits for peers, shows it hidden routes, and drains it
 	 * after the clients at shutdown. With `dial`, its word is also taken on who opened each tunnel
-	 * it carries for others.
+	 * it carries for others, and with `push` on who sent each push.
 	 */
 	link: z.optional(LinkSchema),
 	/**

@@ -27,11 +27,12 @@ use crate::{
 	wire::{self, Message as _},
 };
 
-/// What a relay says of whoever dials a path, from what it granted them. `None` refuses the dial,
-/// as when what covered the path was withdrawn a moment ago.
+/// What a relay says of whoever dials a path, or pushes to it, from what it granted them. `None`
+/// refuses that, as when what covered the path was withdrawn a moment ago.
 pub type Lookup = Arc<dyn Fn(&Path) -> Option<Metadata> + Send + Sync>;
 
-/// What the two ends of a link are to each other, which decides who says who dials.
+/// What the two ends of a link are to each other, which decides who says who dials, or who pushes a
+/// track.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Role {
@@ -51,15 +52,31 @@ pub enum Role {
 }
 
 impl Role {
+	/// Who sends what the peer opened at `path`, in the peer's own paths, where it `said` so much of
+	/// that itself. `None` refuses it as unauthorized: the peer may not say, or nothing covers the
+	/// path any more.
+	pub fn vouch(&self, path: &Path, said: Option<Metadata>) -> Option<Metadata> {
+		match (self, said) {
+			(Self::Relay(_), Some(_)) => None,
+			(Self::Relay(lookup), None) => lookup(path),
+			(Self::Client | Self::Mesh, said) => Some(said.unwrap_or_default()),
+		}
+	}
+
+	/// What the peer is told of a sender that `metadata` names. `None` says nothing at all, as a
+	/// client must.
+	pub fn say(&self, metadata: &Metadata) -> Option<Metadata> {
+		match self {
+			Self::Client => None,
+			Self::Relay(_) | Self::Mesh => Some(metadata.clone()),
+		}
+	}
+
 	/// What the peer dials, once its grant is known to cover the path: the next hop's to route,
 	/// below `root`.
 	pub(crate) fn admit(&self, root: &Path, header: wire::Dial) -> Result<Dial, RefuseCode> {
 		let said = header.metadata.map_err(|_| RefuseCode::INVALID_METADATA)?;
-		let metadata = match (self, said) {
-			(Self::Relay(_), Some(_)) => return Err(RefuseCode::UNAUTHORIZED),
-			(Self::Relay(lookup), None) => lookup(&header.path).ok_or(RefuseCode::UNAUTHORIZED)?,
-			(Self::Client | Self::Mesh, said) => said.unwrap_or_default(),
-		};
+		let metadata = self.vouch(&header.path, said).ok_or(RefuseCode::UNAUTHORIZED)?;
 		Ok(Dial {
 			path: root.join(&header.path).map_err(|_| RefuseCode::UNROUTABLE)?,
 			identity: header.identity,
@@ -78,7 +95,7 @@ impl Role {
 			identity: dial.identity.clone(),
 			node: dial.node,
 			protocol: dial.protocol.clone(),
-			metadata: Ok((!client).then(|| dial.metadata.clone())),
+			metadata: Ok(self.say(&dial.metadata)),
 		})
 	}
 }

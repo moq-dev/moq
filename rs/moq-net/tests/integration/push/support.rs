@@ -1,10 +1,11 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use kio::clock::{now, sim};
 use kixel_net::{
 	Prefix, Prefixes,
 	auth::Grant,
 	link::{self, Accept, Attach, Link, Service},
+	stream::{Metadata, Role},
 	transport::memory::{self, Session},
 };
 use moq_net::{
@@ -53,6 +54,7 @@ pub struct Side {
 	switch: Switch,
 	attach: Attach,
 	node: Option<NodeId>,
+	role: Role,
 	grant: Grant,
 	limits: Limits,
 	cost: u64,
@@ -61,30 +63,44 @@ pub struct Side {
 impl Side {
 	/// An end, which reaches the network through a relay.
 	pub fn client(switch: &Switch) -> Self {
-		Self::new(switch, None)
+		Self::new(switch, None, Role::Client)
 	}
 
-	/// A relay with a client across the link, whose claims enter the network here.
+	/// A relay with a client across the link, whose claims enter the network here and of whom it knows
+	/// nothing.
 	pub fn serving(switch: &Switch) -> Self {
-		let mut side = Self::mesh(switch);
+		Self::naming(switch, Metadata::default())
+	}
+
+	/// [`Self::serving`] a client that `metadata` names.
+	pub fn naming(switch: &Switch, metadata: Metadata) -> Self {
+		let role = Role::Relay(Arc::new(move |_| Some(metadata.clone())));
+		let mut side = Self::mesh(switch).role(role);
 		side.attach = side.attach.with_local(true);
 		side
 	}
 
 	/// A relay with another across the link.
 	pub fn mesh(switch: &Switch) -> Self {
-		Self::new(switch, Some(switch.node().me().relay))
+		Self::new(switch, Some(switch.node().me().relay), Role::Mesh)
 	}
 
-	fn new(switch: &Switch, node: Option<NodeId>) -> Self {
+	fn new(switch: &Switch, node: Option<NodeId>, role: Role) -> Self {
 		Self {
 			switch: switch.clone(),
 			attach: Attach::new(switch.node().clone()),
 			node,
+			role,
 			grant: Grant::all(),
 			limits: Limits::default(),
 			cost: 1,
 		}
+	}
+
+	/// Be this to the other end instead.
+	pub fn role(mut self, role: Role) -> Self {
+		self.role = role;
+		self
 	}
 
 	/// Grant the other end only this.
@@ -122,7 +138,7 @@ impl Side {
 
 	fn run(self, link: Link<Session>, driver: link::Driver<Session>) -> End {
 		sim::spawn(async move { drop(driver.run().await) });
-		let (port, driver) = self.switch.attach(&link, self.limits, now()).unwrap();
+		let (port, driver) = (self.switch).attach(&link, self.role, self.limits, now()).unwrap();
 		sim::spawn(driver.run());
 		End { link, port }
 	}
@@ -164,6 +180,10 @@ pub fn prefixes(prefixes: &[&str]) -> Prefixes {
 
 pub fn identity(name: &str) -> Identity {
 	name.parse().unwrap()
+}
+
+pub fn who(user: &str) -> Metadata {
+	Metadata::new([("user", user)]).unwrap()
 }
 
 /// Listen at `prefix`, under an Identity of `name`.

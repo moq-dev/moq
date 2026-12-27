@@ -264,6 +264,28 @@ async fn a_tunnel_carries_the_last_presented_credentials_metadata() {
 	assert_eq!(user(&metadata, "svc"), None, "the lease is gone");
 }
 
+/// A push is named by the last presented credential whose `push` covers it, and a tunnel by one whose
+/// `dial` does, though another came later.
+#[tokio::test(start_paused = true)]
+async fn each_right_is_named_by_its_own_credential() {
+	let (lease, mut admissions) = paced(lease::Consumer::fixed(named(&["svc"], "dials")), None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let metadata = lease.metadata();
+	let pushed = |path| Some(metadata.pushed(path)?["user"].clone());
+	assert_eq!(pushed("svc"), None, "dialing is not pushing");
+	// A MoQ session needs a right of its own beside `push`.
+	let mut grant = push(&["svc"], &[]);
+	grant.publish = prefixes(&["cam"]).into();
+	grant.metadata = BTreeMap::from([("user".into(), "pushes".into())]);
+	let pushes = lease::Consumer::fixed(grant);
+	let attached = attach(&mut lease, &client, &mut admissions, pushes).await.unwrap();
+	assert_eq!(pushed("svc/logs").as_deref(), Some("pushes"));
+	assert_eq!(user(&metadata, "svc/logs").as_deref(), Some("dials"));
+	drop(attached);
+	settle(&mut lease).await;
+	assert_eq!(pushed("svc"), None);
+}
+
 /// Credentials rank by when the client presented them, not by when the decider answered.
 #[tokio::test(start_paused = true)]
 async fn answers_out_of_order_keep_the_presented_order() {

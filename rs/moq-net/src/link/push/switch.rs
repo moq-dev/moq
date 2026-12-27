@@ -12,6 +12,7 @@ use kixel_net::{
 		Node,
 		node::{Attr, Change, Filing, Leg},
 	},
+	stream::Role,
 };
 
 use super::{
@@ -120,7 +121,19 @@ pub(super) struct Exit {
 	pub calls: kio::Queue<(Call, Working)>,
 	/// Where the peer's paths start.
 	pub root: Path,
+	/// Who says who publishes.
+	pub role: Role,
 	pub work: Work,
+}
+
+impl Exit {
+	/// Whether what is published here may leave through it as `offer` says.
+	fn check(&self, offer: &Offer) -> Result<(), Error> {
+		match matches!(self.role, Role::Client) && !offer.metadata.is_empty() {
+			true => Err(Error::Invalid("metadata from a client, which the relay says for it")),
+			false => Ok(()),
+		}
+	}
 }
 
 #[derive(Default)]
@@ -205,13 +218,16 @@ impl Switch {
 		self.table.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// Run the service on `link`, which must do so over [`Self::node`].
+	/// Run the service on `link`, which must do so over [`Self::node`]. `role` decides who says who
+	/// [publishes](Offer::metadata) what crosses it. The link of a [client](Role::Client) carries
+	/// only what this end publishes or listens for itself.
 	///
 	/// Neither half keeps the link open. The [`Port`] publishes through it, and the [`Driver`] has
 	/// to be polled beside the link's own.
 	pub fn attach<S: transport::poll::Boxable>(
 		&self,
 		link: &link::Link<S>,
+		role: Role,
 		limits: Limits,
 		now: Instant,
 	) -> Result<(Port, Driver), Error> {
@@ -224,6 +240,7 @@ impl Switch {
 			// One that waits past this would be refused by the driver anyway.
 			calls: kio::Queue::bounded(limits.publishes.max(1)),
 			root: service.root().clone(),
+			role,
 			work: link.work().clone(),
 		};
 		match self.table().links.entry(service.tag()) {
@@ -311,6 +328,9 @@ impl Switch {
 		let Some(way) = ready!(self.poll_route(None, &mut offer, waiter)) else {
 			return Poll::Ready(Err(Error::Refused(RefuseCode::UNROUTABLE)));
 		};
+		if let Way::Link(exit) = &way {
+			exit.check(&offer)?;
+		}
 		let handoff = way.hand(offer, track);
 		Poll::Ready(Ok(Publish::new(handoff)))
 	}
@@ -338,7 +358,11 @@ impl Switch {
 			}
 			// An end passes on only what it publishes itself.
 			Leg::End { .. } | Leg::Onward { .. } if tag.is_some() && !self.forwards => None,
-			Leg::End { tag } | Leg::Onward { tag, .. } => table.links.get(&tag).cloned().map(Way::Link),
+			Leg::End { tag: to } | Leg::Onward { tag: to, .. } => (table.links.get(&to))
+				// Sent on as a client, it would pass for this end's own.
+				.filter(|exit| tag.is_none() || !matches!(exit.role, Role::Client))
+				.cloned()
+				.map(Way::Link),
 		};
 		offer.listener = Some(toward.identity);
 		offer.node = match toward.leg {
@@ -413,6 +437,7 @@ impl Port {
 	/// [unroutable](RefuseCode::UNROUTABLE) unless this end grants the peer to listen there.
 	pub fn publish(&self, mut offer: Offer, track: &track::Producer) -> Result<Publish, Error> {
 		check(track)?;
+		self.exit.check(&offer)?;
 		offer.path =
 			(self.exit.root.join(&offer.path)).map_err(|_| Error::Invalid("a path too long below the root"))?;
 		Ok(Publish::new(Way::Link(self.exit.clone()).hand(offer, track)))

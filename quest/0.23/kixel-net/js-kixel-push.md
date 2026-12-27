@@ -14,7 +14,7 @@ The wire and its semantics are settled in `drafts/draft-lcurley-kixel.md` ("MoQ 
 
 - Claim and watch `LISTEN` prefixes on the Route Stream and dispatch `0x30..=0x3F` streams in JS, under the `push` and `listen` prefixes `AUTH_OK` carries. Refuse a push or listen outside them before it reaches the wire.
 - Mirror the Rust API: a listener yields offers it accepts or refuses, a publisher waits for `PUBLISH_OK` before it opens a group, and either side sees the other leave. Groups and tracks come from `@moq/net`, so the service likely belongs there over `@kixel/net`, as it does in Rust.
-- Expose who publishes, if [publisher metadata](/quest/0.22.x/kixel-push-metadata.md) has landed.
+- Expose who publishes, from the `Metadata` that ends each `PUBLISH`.
 
 Tests: Rust to JS and JS to Rust through two relays; a refused Track sends no group bytes; live priority, order, and max delay changes; a listener leaving while a Track is open, and another taking over; and a push outside the grant. Run `just check` and `just test interop --all`.
 

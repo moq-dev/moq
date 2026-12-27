@@ -27,6 +27,11 @@ struct Pusher {
 
 impl Net {
 	async fn pusher(&mut self, relay: &Relay, token: &str) -> Pusher {
+		self.pusher_as(relay, token, Role::Client).await
+	}
+
+	/// One that is `role` to the relay by its own account.
+	async fn pusher_as(&mut self, relay: &Relay, token: &str, role: Role) -> Pusher {
 		let mut config = moq_tokio::client::Config::default();
 		config.connect.tls.insecure = Some(true);
 		let host = self.host();
@@ -42,7 +47,7 @@ impl Net {
 			.with_credential(link::Credential::new(token.to_owned()).unwrap());
 		let link = dialed.start(config).unwrap();
 		let (port, driver) = switch
-			.attach(&link, push::Limits::default(), kio::clock::now())
+			.attach(&link, role, push::Limits::default(), kio::clock::now())
 			.unwrap();
 		sim::spawn(driver.run());
 		link.peer().await.expect("refused");
@@ -235,6 +240,133 @@ fn each_service_is_granted_alone() {
 			"{granted:?}"
 		);
 		assert!(granted.dial.is_empty() && granted.accept.is_empty(), "{granted:?}");
+	});
+}
+
+/// The auth server that admitted the publisher says who it is, and every relay past the first says the
+/// same. Two that use one Identity stay two.
+#[test]
+fn metadata_reaches_the_listener_as_the_first_relay_said_it() {
+	run(|| async {
+		let mut net = Net::new();
+		let (a, b) = pair(&mut net, |peer| peer).await;
+		b.authority.grant("relay", relayed());
+		// Whoever listens is told of the publisher, never of itself.
+		b.authority
+			.grant("collector", named(pushes(&[], &["logs"]), "collector"));
+		let collector = net.pusher(&b, "collector").await;
+		let claimed = collector.listen("logs");
+		for relay in [&a, &b] {
+			relay.authority.grant("alice", named(pushes(&["logs"], &[]), "alice"));
+			relay.authority.grant("bob", named(pushes(&["logs"], &[]), "bob"));
+			relay.authority.grant("nobody", pushes(&["logs"], &[]));
+			let mut held = Vec::new();
+			for (token, said) in [
+				("alice", who("alice")),
+				("bob", who("bob")),
+				("nobody", Metadata::default()),
+			] {
+				let client = net.pusher(relay, token).await;
+				settle().await;
+				let track = source("t", 0);
+				append(&track, held.len() as u64, 10);
+				let offer = Offer::new(path("logs/x"), "t").with_identity("same".parse().unwrap());
+				let push = client.port.publish(offer, &track).unwrap();
+				let taken = claimed.accept().await.accept(all());
+				assert_eq!(taken.offer().identity, "same".parse().unwrap());
+				assert_eq!(taken.offer().metadata, said, "{token}");
+				held.push((client, push, track, taken));
+			}
+			for (at, (.., taken)) in held.iter_mut().enumerate() {
+				assert_eq!(next(taken).await, Some(at as u64), "each keeps its own groups");
+			}
+		}
+	});
+}
+
+/// Who publishes is the relay's to say: an end whose grant makes it no relay is refused for saying so,
+/// each push alone, and one whose grant does is believed.
+#[test]
+fn a_client_may_not_say_who_publishes() {
+	run(|| async {
+		let mut net = Net::new();
+		let relay = net.relay(vec![]).await;
+		relay.authority.grant("alice", named(pushes(&[""], &[]), "alice"));
+		let word = linked(named(pushes(&[""], &[]), "a relay"));
+		relay.authority.grant("relay", word);
+		relay.authority.grant("collector", pushes(&[], &[""]));
+		let collector = net.pusher(&relay, "collector").await;
+		let claimed = collector.listen("logs");
+		let pretender = net.pusher_as(&relay, "alice", Role::Mesh).await;
+		let link = net.pusher_as(&relay, "relay", Role::Mesh).await;
+		settle().await;
+
+		let track = source("t", 0);
+		let claiming = |end: &Pusher| {
+			let mut offer = Offer::new(path("logs"), "t");
+			offer.metadata = who("bob");
+			end.port.publish(offer, &track).unwrap()
+		};
+		let refused = claiming(&pretender).closed().await;
+		assert!(matches!(
+			refused,
+			Err(push::Error::Refused(push::RefuseCode::UNAUTHORIZED))
+		));
+		// Even one that says nobody.
+		assert_eq!(pretender.refused("logs").await, push::RefuseCode::UNAUTHORIZED);
+		assert!(pretender.link.poll_closed(&kio::Waiter::noop()).is_pending());
+		// A link's word is taken, and its own metadata never put in its place.
+		let _push = claiming(&link);
+		assert_eq!(claimed.accept().await.offer().metadata, who("bob"));
+	});
+}
+
+/// A relay admitted as a client speaks for nobody, whoever it says publishes through it.
+#[test]
+fn a_relay_taken_for_a_client_is_not_believed() {
+	run(|| async {
+		for trusted in [true, false] {
+			let mut net = Net::new();
+			let hub = net.relay(vec![]).await;
+			let mut grant = relayed();
+			grant.link = grant.link.filter(|_| trusted);
+			hub.authority.grant("relay", grant);
+			hub.authority.grant("collector", pushes(&[], &["logs"]));
+			let site = net.relay(vec![hub.peer("relay")]).await;
+			site.authority.grant("alice", named(pushes(&["logs"], &[]), "alice"));
+			let collector = net.pusher(&hub, "collector").await;
+			let claimed = collector.listen("logs");
+			let alice = net.pusher(&site, "alice").await;
+			settle().await;
+			if trusted {
+				let _push = alice.push("logs", &source("t", 0));
+				assert_eq!(claimed.accept().await.offer().metadata, who("alice"));
+				continue;
+			}
+			assert_eq!(alice.refused("logs").await, push::RefuseCode::UNAUTHORIZED);
+			assert!(claimed.poll_accept(&kio::Waiter::noop()).is_pending());
+		}
+	});
+}
+
+/// Of a client's credentials, the one that lets it push says who pushes, not the one that lets it dial.
+#[test]
+fn a_push_is_named_by_the_credential_that_covers_it() {
+	run(|| async {
+		let mut net = Net::new();
+		let relay = net.relay(vec![]).await;
+		relay.authority.grant("pushes", named(pushes(&["logs"], &[]), "pushes"));
+		relay.authority.grant("dials", named(grant(&["logs"], &[]), "dials"));
+		relay.authority.grant("collector", pushes(&[], &["logs"]));
+		let collector = net.pusher(&relay, "collector").await;
+		let claimed = collector.listen("logs");
+		for (first, second) in [("pushes", "dials"), ("dials", "pushes")] {
+			let client = net.pusher(&relay, first).await;
+			let _presented = client.link.present(link::Credential::new(second).unwrap());
+			settle().await;
+			let _push = client.push("logs", &source("t", 0));
+			assert_eq!(claimed.accept().await.offer().metadata, who("pushes"), "{first} first");
+		}
 	});
 }
 

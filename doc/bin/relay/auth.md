@@ -75,14 +75,14 @@ A grant can say who the connection belongs to, as text entries your auth server 
 { "dial": ["svc"], "metadata": { "user": "alice", "session": "00ff" } }
 ```
 
-Whoever accepts a [tunnel](/bin/relay/cluster#tunnels) receives the entries of the connection that dialed it, and every relay on the way writes them to its debug logs as the tunnel opens and ends. No relay interprets them or adds its own, and a client that sends any itself is refused.
+Whoever accepts a [tunnel](/bin/relay/cluster#tunnels) receives the entries of the connection that dialed it, and whoever listens for a [push](/bin/relay/cluster#pushes) those of the connection that sent it. Every relay on the way writes a tunnel's to its debug logs as it opens and ends. No relay interprets them or adds its own, and a client that sends any itself is refused.
 
 - Never put a credential in metadata, such as a bearer token or private key: services and logs would hold something they could use. Send the token's ID or the facts it proved.
 - Missing metadata means the connection is unidentified. A service never reads it as internal or trusted.
-- It is the word of the relays the tunnel crossed. A connection granted `link` and `dial` says who dialed for others, so never grant both to one you do not believe.
+- It is the word of the relays on the way. A connection granted `link` and `dial` says who dialed for others, and one granted `link` and `push` who pushed, so never grant either pair to one you do not believe.
 - Copy the request's `id` in to match a tunnel's logs on every relay to the connection that opened it.
 - Trim it before answering: at most 64 entries and 4,096 UTF-8 bytes of keys and values, with no empty key or control character. Anything else refuses the session, and on `revalidate` ends that credential, media included.
-- When several credentials cover a tunnel, it carries the metadata of the one the client presented last. `revalidate` changes only new tunnels.
+- When several credentials cover a tunnel by `dial`, or a push by `push`, it carries the metadata of the one the client presented last. `revalidate` changes only new tunnels and pushes.
 - Relays up to 0.22.4 do not know this field, and 0.22 releases refuse a grant with it. Check the request's `relay` before sending it.
 
 ### Push
@@ -223,7 +223,7 @@ push = []
 listen = []
 ```
 
-`link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial`, trusts it on who opened the tunnels it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.
+`link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial` or `push`, trusts it on who opened the tunnels or sent the pushes it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.
 
 The relay checks a client's certificate chain once, at the handshake, and every admission on that connection uses the result. `tls.chain` lists the SHA-256 hashes from the leaf up to your root, and `tls.expires` is when the first of them ends (the root's own dates don't count). The relay refuses anything new on the connection from that moment, and `moq auth serve` ends the session's grant then too.
 

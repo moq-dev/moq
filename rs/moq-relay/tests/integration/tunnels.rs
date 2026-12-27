@@ -138,7 +138,7 @@ impl End {
 		let (flow_port, driver) = flows.attach(&service, datagram::Config::new(Role::Client)).unwrap();
 		tokio::spawn(driver.run());
 		let (pusher, driver) = pushes
-			.attach(&link, push::Limits::default(), kio::clock::now())
+			.attach(&link, Role::Client, push::Limits::default(), kio::clock::now())
 			.unwrap();
 		tokio::spawn(driver.run());
 		let peer = within(link.peer()).await.unwrap_or_else(|err| panic!("{url}: {err}"));
@@ -226,8 +226,9 @@ async fn exchange(near: &End, accepts: &datagram::Acceptor) {
 	.await;
 }
 
-/// Push a track of one group from `near` to whoever listens there, and see it end whole.
-async fn push(near: &End, at: &str, listener: &push::Listener, payload: &'static [u8]) {
+/// Push a track of one group from `near` to whoever listens there, and see it end whole. Returns who
+/// the relay said it is from.
+async fn push(near: &End, at: &str, listener: &push::Listener, payload: &'static [u8]) -> Metadata {
 	let source = moq_net::broadcast::Info::new()
 		.produce()
 		.create_track(
@@ -254,8 +255,9 @@ async fn push(near: &End, at: &str, listener: &push::Listener, payload: &'static
 		assert_eq!(group.read_frame().await.unwrap().expect("a frame").payload, payload);
 		assert!(group.read_frame().await.unwrap().is_none());
 		assert!(taken.recv_group().await.unwrap().is_none(), "more than was pushed");
+		taken.offer().metadata.clone()
 	};
-	within(async { tokio::join!(here, there) }).await;
+	within(async { tokio::join!(here, there) }).await.1
 }
 
 /// A claim reaches the relay a moment after the end that made it returns, and nothing says when.
@@ -323,7 +325,8 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 			let said = echo(near, &accepts, BULK).await;
 			assert_eq!(said.get("path"), Some(format!("/{from}").as_str()));
 			exchange(near, &flows).await;
-			push(near, &format!("{to}/{from}"), &listener, BULK).await;
+			let said = push(near, &format!("{to}/{from}"), &listener, BULK).await;
+			assert_eq!(said.get("path"), Some(format!("/{from}").as_str()));
 		}
 	}
 

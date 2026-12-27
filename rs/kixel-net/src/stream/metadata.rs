@@ -1,9 +1,12 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-/// What a relay reports of whoever dialed a tunnel: named entries its auth server chose.
+use crate::wire::{Decoder, Encoder};
+
+/// What a relay reports of whoever dialed a tunnel, or pushes a track: named entries its auth server
+/// chose.
 ///
 /// Every relay on the way passes it on, and any of them could have written it, so it is only
-/// as good as their word. Empty means nobody said who dialed, never that the dialer is trusted.
+/// as good as their word. Empty means nobody said who that is, never that they are trusted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Metadata(Arc<BTreeMap<String, String>>);
 
@@ -12,12 +15,6 @@ pub struct Metadata(Arc<BTreeMap<String, String>>);
 #[error("invalid metadata: {0}")]
 #[non_exhaustive]
 pub struct InvalidMetadata(&'static str);
-
-impl InvalidMetadata {
-	pub(crate) const fn malformed() -> Self {
-		Self("not as the wire carries it")
-	}
-}
 
 impl Metadata {
 	/// The most entries it holds.
@@ -53,6 +50,63 @@ impl Metadata {
 			}
 		}
 		Ok(Self(Arc::new(map)))
+	}
+
+	/// What the rest of a message says, `None` when that is nothing at all.
+	pub(crate) fn decode(mut body: Decoder<'_>) -> Result<Option<Self>, InvalidMetadata> {
+		const MALFORMED: InvalidMetadata = InvalidMetadata("not as the wire carries it");
+		let count = body.varint().map_err(|_| MALFORMED)?;
+		let Some(count) = count.checked_sub(1) else {
+			return body.finish().map(|()| None).map_err(|_| MALFORMED);
+		};
+		if count > Self::MAX_ENTRIES as u64 {
+			return Err(MALFORMED);
+		}
+		let mut entries = Vec::new();
+		for _ in 0..count {
+			let key = body.string(Self::MAX_BYTES).map_err(|_| MALFORMED)?;
+			let value = body.string(Self::MAX_BYTES).map_err(|_| MALFORMED)?;
+			entries.push((key, value));
+		}
+		body.finish().map_err(|_| MALFORMED)?;
+		Self::new(entries).map(Some)
+	}
+
+	/// End a message with what it says, `None` for nothing at all.
+	pub(crate) fn encode(said: Option<&Self>, body: &mut Encoder) {
+		let Some(metadata) = said else {
+			return body.varint(0);
+		};
+		let entries = metadata.iter();
+		body.varint(entries.len() as u64 + 1);
+		for (key, value) in entries {
+			body.blob(key.as_bytes());
+			body.blob(value.as_bytes());
+		}
+	}
+
+	/// Decode what ends a `kixel-00-wip` message such as `DIAL` or `PUBLISH`: the `Metadata Count`,
+	/// its entries, and nothing after them. `None` when the sender said nothing at all, as a client
+	/// must, which is not the same as empty metadata.
+	pub fn from_wire(rest: &[u8]) -> Result<Option<Self>, InvalidMetadata> {
+		Self::decode(Decoder::new(rest))
+	}
+
+	/// Encode what [`Self::from_wire`] decodes, `None` to say nothing at all.
+	///
+	/// ```
+	/// use kixel_net::stream::Metadata;
+	///
+	/// let alice = Metadata::new([("user", "alice")])?;
+	/// for said in [None, Some(Metadata::default()), Some(alice)] {
+	///     assert_eq!(Metadata::from_wire(&Metadata::to_wire(said.as_ref()))?, said);
+	/// }
+	/// # Ok::<(), kixel_net::stream::InvalidMetadata>(())
+	/// ```
+	pub fn to_wire(said: Option<&Self>) -> Vec<u8> {
+		let mut body = Encoder::default();
+		Self::encode(said, &mut body);
+		body.into_inner()
 	}
 
 	/// The value under `key`.

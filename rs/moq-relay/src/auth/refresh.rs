@@ -442,9 +442,12 @@ impl Refresh {
 	/// The caps cover every live credential, request tokens included: each is a grant the
 	/// decider issued to this connection.
 	fn authorize(&mut self) {
-		// Ahead of the grant, so no tunnel a wider one lets through finds nothing said of it.
-		let live = self.credentials.iter();
-		(self.metadata).set(live.map(|(id, held)| (held.presented(id), &held.grant.dial, &held.metadata)));
+		// Ahead of the grant, so no tunnel or push a wider one lets through finds nothing said of it.
+		self.metadata.set(self.credentials.iter().map(|(id, credential)| {
+			let Grant { dial, push, .. } = &credential.grant;
+			let held = metadata::Held::new(dial, push, &credential.metadata);
+			(credential.presented(id), held)
+		}));
 		let connection = self.connection.and_then(|id| self.credentials.get_mut(id));
 		let mut connection = connection.map_or_else(auth::Grant::default, |held| held.wire(self.role));
 		// The credential's own timer removes it; the session's limit has no deadline of its own.

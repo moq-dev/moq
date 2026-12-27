@@ -166,6 +166,7 @@ impl Egress {
 			max_age: info.max_age,
 			timescale: info.timescale,
 			id: self.id,
+			metadata: Ok(self.shared.exit.role.say(&offer.metadata)),
 		})?;
 		self.stage = Stage::Open(Box::new(Opened {
 			writer,

@@ -17,7 +17,7 @@ use std::{collections::BTreeMap, convert::Infallible, num::NonZeroU64, sync::Arc
 
 use anyhow::Context;
 use kixel_net::{
-	NodeId, Path, datagram,
+	NodeId, datagram,
 	link::{self, Attach, Service},
 	stream::{self, Acceptor, Claim, Dial, Dialed, Error, Role, Switch},
 	transport::poll::Boxable,
@@ -392,15 +392,15 @@ impl Tunnels {
 	/// for who a client is, and another relay's for whom it passes on.
 	fn admitted(&self, lease: &auth::Lease) -> Carried {
 		let granted = lease.granted();
-		let (role, limits) = match granted.link {
-			Some(_) => (Role::Mesh, self.resolved.peer),
-			None => {
-				let metadata = lease.metadata();
-				let role = Role::Relay(Arc::new(move |path| said(&metadata, path)));
-				(role, self.resolved.client)
-			}
+		if granted.link.is_some() {
+			return self.scoped(granted, Roles::mesh(), self.resolved.peer);
+		}
+		let (dials, pushes) = (lease.metadata(), lease.metadata());
+		let roles = Roles {
+			tunnels: Role::Relay(Arc::new(move |path| said(dials.dialed(path.as_str())?))),
+			push: Role::Relay(Arc::new(move |path| said(pushes.pushed(path.as_str())?))),
 		};
-		self.scoped(granted, role, limits)
+		self.scoped(granted, roles, self.resolved.client)
 	}
 
 	/// What a link to another relay that this one trusts carries beside its MoQ session: nothing
@@ -428,7 +428,7 @@ impl Tunnels {
 			tunnels,
 			datagrams,
 			push,
-		} = self.scoped(granted, Role::Mesh, self.resolved.peer);
+		} = self.scoped(granted, Roles::mesh(), self.resolved.peer);
 		let (dial, accept) = (&granted.dial, &granted.accept);
 		Carried {
 			tunnels: tunnels.with_dial(dial.clone()).with_accept(accept.clone()),
@@ -442,7 +442,7 @@ impl Tunnels {
 		self.resolved.listen(client, peer)
 	}
 
-	fn scoped(&self, granted: &auth::Granted, role: Role, limits: Limits) -> Carried {
+	fn scoped(&self, granted: &auth::Granted, roles: Roles, limits: Limits) -> Carried {
 		// A hidden prefix is only kept from readers who list what is there. Whoever dials or pushes
 		// names it.
 		let attach = |node: &kixel_net::route::Node| {
@@ -452,14 +452,32 @@ impl Tunnels {
 				.with_upstream(granted.link == Some(moq_auth::Link::Upstream))
 				.with_hidden(true)
 		};
-		let tunnels = stream::Config::new(role.clone()).with_limits(limits.tunnels);
-		let flows = datagram::Config::new(role).with_limits(limits.flows);
+		let tunnels = stream::Config::new(roles.tunnels.clone()).with_limits(limits.tunnels);
+		let flows = datagram::Config::new(roles.tunnels).with_limits(limits.flows);
 		Carried {
 			tunnels: moq_tokio::link::Tunnels::new(self.switch.clone(), tunnels)
 				.with_attach(attach(self.switch.node())),
 			datagrams: moq_tokio::link::Datagrams::new(self.flows.clone(), flows)
 				.with_attach(attach(self.flows.node())),
-			push: moq_tokio::link::Push::new(self.pushes.clone(), limits.push).with_attach(attach(self.pushes.node())),
+			push: moq_tokio::link::Push::new(self.pushes.clone(), roles.push, limits.push)
+				.with_attach(attach(self.pushes.node())),
+		}
+	}
+}
+
+/// Who says who a link's traffic is from: each right names a client by a credential of its own.
+struct Roles {
+	/// For tunnels and flows, which one `dial` covers.
+	tunnels: Role,
+	push: Role,
+}
+
+impl Roles {
+	/// Another relay's word is taken for all of it.
+	fn mesh() -> Self {
+		Self {
+			tunnels: Role::Mesh,
+			push: Role::Mesh,
 		}
 	}
 }
@@ -511,12 +529,11 @@ impl<S: Boxable> Driver<S> {
 	}
 }
 
-/// What the auth server says of whoever may dial `path`, or `None` once nobody here may.
-fn said(metadata: &auth::Metadata, path: &Path) -> Option<stream::Metadata> {
-	let entries = metadata.dialed(path.as_str())?;
+/// What the auth server says of a client, in a grant's metadata, as a link carries it.
+fn said(entries: Arc<BTreeMap<String, String>>) -> Option<stream::Metadata> {
 	// A valid grant's metadata is held to the same limits.
 	stream::Metadata::new(entries.iter().map(|(key, value)| (key.as_str(), value.as_str())))
-		.inspect_err(|err| tracing::warn!(%err, "refused a dial its grant's metadata cannot go on"))
+		.inspect_err(|err| tracing::warn!(%err, "refused a client whose grant's metadata cannot go on"))
 		.ok()
 }
 

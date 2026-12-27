@@ -145,6 +145,12 @@ impl Ingress {
 		if !allowed {
 			return Ok(Err(RefuseCode::UNAUTHORIZED));
 		}
+		let Ok(said) = publish.metadata else {
+			return Ok(Err(RefuseCode::INVALID_METADATA));
+		};
+		let Some(metadata) = self.shared.exit.role.vouch(&publish.path, said) else {
+			return Ok(Err(RefuseCode::UNAUTHORIZED));
+		};
 		let Ok(path) = self.shared.exit.root.join(&publish.path) else {
 			return Ok(Err(RefuseCode::UNROUTABLE));
 		};
@@ -155,6 +161,7 @@ impl Ingress {
 			epoch: publish.epoch,
 			listener: publish.listener,
 			node: publish.node,
+			metadata,
 		}))
 	}
 
