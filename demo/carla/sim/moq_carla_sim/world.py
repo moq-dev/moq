@@ -20,6 +20,7 @@ import logging
 import math
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
 
@@ -72,6 +73,89 @@ BRIDGE_ATTRIBUTE = "moq_bridge_stream"
 # How often the clock reports its tick durations, matching the video pump's
 # throughput line so the two can be read together.
 CLOCK_REPORT_INTERVAL = 10.0
+
+# Keep enough history for a little over two minutes at the fastest supported
+# camera rate. A missing or late frame must never make the worker retain state
+# forever, and this is deliberately much larger than the bridge's rendition
+# ladder.
+FRAME_CORRELATION_LIMIT = 4096
+
+
+class CapturePublishCorrelator:
+    """Match CARLA tick starts with encoded-frame arrival times.
+
+    The CARLA callback can race the synchronous ``world.tick()`` RPC. Tick
+    starts and unmatched publishes therefore live in separate bounded maps. A
+    tick entry stays readable for every rendition sharing its frame counter.
+    """
+
+    def __init__(self, limit: int = FRAME_CORRELATION_LIMIT) -> None:
+        if limit < 1:
+            raise ValueError("correlation limit must be positive")
+        self._limit = limit
+        self._ticks: OrderedDict[int, float] = OrderedDict()
+        self._pending: OrderedDict[int, list[tuple[float, Callable[[float], None]]]] = OrderedDict()
+        self._pending_count = 0
+        self._lock = threading.Lock()
+
+    @property
+    def tick_count(self) -> int:
+        """The number of retained tick starts, for diagnostics and tests."""
+        with self._lock:
+            return len(self._ticks)
+
+    @property
+    def pending_count(self) -> int:
+        """The number of retained unmatched publishes, for diagnostics and tests."""
+        with self._lock:
+            return self._pending_count
+
+    def record_tick(self, frame: int, started: float) -> None:
+        """Record a tick start and resolve publishes that arrived before it."""
+        with self._lock:
+            self._ticks[frame] = started
+            self._ticks.move_to_end(frame)
+            while len(self._ticks) > self._limit:
+                self._ticks.popitem(last=False)
+
+            pending = self._pending.pop(frame, ())
+            self._pending_count -= len(pending)
+
+        # Never run a stream callback while holding the correlator lock. The
+        # callback belongs to the event-loop side and may inspect its stream.
+        for published, callback in pending:
+            callback(max(0.0, published - started))
+
+    def record_publish(self, frame: int, published: float, callback: Callable[[float], None]) -> bool:
+        """Correlate a publish, or retain it until its tick start is known.
+
+        Returns whether the publish matched immediately. Pending entries are
+        bounded by the same limit as tick history, including repeated arrivals
+        for one frame.
+        """
+        with self._lock:
+            started = self._ticks.get(frame)
+            if started is None:
+                pending = self._pending.setdefault(frame, [])
+                self._pending.move_to_end(frame)
+                pending.append((published, callback))
+                self._pending_count += 1
+                while self._pending_count > self._limit:
+                    oldest_frame, oldest = next(iter(self._pending.items()))
+                    oldest.pop(0)
+                    self._pending_count -= 1
+                    if not oldest:
+                        del self._pending[oldest_frame]
+                return False
+
+        callback(max(0.0, published - started))
+        return True
+
+
+# The worker owns one CARLA world and one bridge connection. Keeping the
+# correlator here lets the clock and bridge share it without changing the
+# simulator entrypoint's public wiring.
+capture_publish_correlator = CapturePublishCorrelator()
 
 # How long a spawn waits for the tick that lands its actor. The clock ticks at
 # the frame period, so anything near this means it is not running.
@@ -536,9 +620,10 @@ class Clock:
     `World.ready` for the one that covers startup.
     """
 
-    def __init__(self, world: carla.World, fps: int) -> None:
+    def __init__(self, world: carla.World, fps: int, correlator: CapturePublishCorrelator | None = None) -> None:
         self._world = world
         self._period = 1.0 / fps
+        self._correlator = correlator if correlator is not None else capture_publish_correlator
         self.heartbeat = Heartbeat("simulation clock")
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="carla-clock", daemon=True)
@@ -628,12 +713,13 @@ class Clock:
                 parked = False
             started = time.monotonic()
             try:
-                self._world.tick()
+                frame = self._world.tick()
             except RuntimeError as err:
                 if self._failure_loop is not None:
                     self._failure_loop.call_soon_threadsafe(self._record_failure, err)
                 log.error("simulation tick failed, stopping: %s", err)
                 return
+            self._correlator.record_tick(frame, started)
             now = time.monotonic()
             self.heartbeat.beat()
             ticks.append(now - started)
