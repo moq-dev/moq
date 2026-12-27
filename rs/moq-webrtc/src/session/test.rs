@@ -72,21 +72,6 @@ fn late_frames_are_dropped() {
 	assert_eq!(order.admit(video, true, 200_000, t0), Admit::Forward);
 	assert_eq!(order.admit(video, false, 166_000, t0), Admit::Drop);
 }
-#[test]
-fn media_flow_respects_negotiated_direction() {
-	use str0m::media::Direction::{Inactive, RecvOnly, SendOnly, SendRecv};
-
-	for (direction, ingest, egress) in [
-		(RecvOnly, true, false),
-		(SendRecv, true, true),
-		(SendOnly, false, true),
-		(Inactive, false, false),
-	] {
-		assert_eq!(MediaFlow::Ingest.accepts(direction), ingest, "{direction:?}");
-		assert_eq!(MediaFlow::Egress.accepts(direction), egress, "{direction:?}");
-	}
-}
-
 /// A socket bound to no address in particular advertises loopback, and one configured to
 /// advertise no address in particular is refused.
 #[test]
@@ -379,7 +364,7 @@ async fn a_failed_socket_ends_the_session_with_its_error() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let sink = crate::ingest::IngestSink::new(broadcast, catalog);
-	let mut session = Session::ingest(rtc, socket, Box::new(sink), false).unwrap();
+	let mut session = Session::ingest(rtc, socket, sink, false).unwrap();
 
 	let err = session.run().await.unwrap_err();
 	let Error::Io(io) = &err else {

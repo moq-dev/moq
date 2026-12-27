@@ -215,7 +215,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let limited = (ingest.live_edges).map(|limit| publisher.clone().with_live_edges(Some(limit)));
 	let publisher = limited.as_ref().unwrap_or(publisher);
 	let route = publisher.route(&broadcast, moq_net::origin::RouteOptions::hidden())?;
-	let sink = Box::new(IngestSink::routed(route.clone(), ingest.catalog())?);
+	let sink = IngestSink::routed(route.clone(), ingest.catalog())?;
 
 	// Register a session on the shared media mux: known ICE credentials (so the
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,

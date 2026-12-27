@@ -18,7 +18,7 @@ use kio::clock::Instant;
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid};
 
-use crate::session::{Ingest, Ingested, Line, MediaSink};
+use crate::session::{Ingest, Ingested, Line};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.

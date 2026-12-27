@@ -6,7 +6,7 @@
 //! The session itself doesn't care whether the [`Rtc`] was populated by
 //! accepting an SDP offer (server side) or by minting one and posting it
 //! to a remote URL (client side), or whether the media flow is RTP-in
-//! ([`MediaSink`]) or RTP-out ([`crate::egress::EgressSource`]).
+//! ([`IngestSink`]) or RTP-out ([`crate::egress::EgressSource`]).
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -18,7 +18,8 @@ use kio::clock::Instant;
 use str0m::{Candidate, Event, Rtc};
 use tokio::net::UdpSocket;
 
-use crate::egress::{EgressClock, EgressSource, Format, Group, WriteRequest, Writes};
+use crate::egress::{EgressClock, EgressSource, EgressState, Format, Group, WriteRequest, Writes};
+use crate::ingest::IngestSink;
 use crate::rate::{self, Meter};
 use crate::{Error, Result, codec};
 
@@ -42,55 +43,34 @@ const REMB_INTERVAL: Duration = Duration::from_secs(1);
 /// keyframe, so a lost PLI costs at most this long rather than a whole GOP.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Receives `MediaData` events from str0m and dispatches to the right codec
-/// [`Bridge`](codec::Bridge). Used as the per-session sink in [`Session::run`]
-/// for any flow where RTP arrives from the peer (`server publish` / WHIP
-/// server, `client subscribe` / WHEP client).
-pub trait MediaSink: Send {
-	/// Called once str0m has confirmed which codec is on which `mid`.
-	fn on_track(
-		&mut self,
-		mid: str0m::media::Mid,
-		kind: str0m::media::MediaKind,
-		codec: str0m::format::Codec,
-		audio_params: Option<(u32, u32)>,
-	) -> Result<()>;
-
-	/// Called before the [`on_frame`](Self::on_frame) of a frame that opens a group, when the
-	/// session timeline stepped to it: the track's timeline breaks there.
-	fn on_discontinuity(&mut self, mid: str0m::media::Mid) -> Result<()>;
-
-	/// Called on each [`MediaData`](str0m::media::MediaData) event. The session
-	/// loop has already converted the timestamp to microseconds.
-	fn on_frame(&mut self, mid: str0m::media::Mid, frame: codec::Frame) -> Result<()>;
-
-	/// Called once when the peer ends the session cleanly after its final media: finish
-	/// every track and return the broadcast. The finished tracks stay servable while the sink
-	/// is held.
-	fn finish(&mut self) -> Result<moq_net::broadcast::Producer>;
-}
-
 /// What the session does with the negotiated media stream.
 #[non_exhaustive]
-pub enum MediaRole {
-	/// RTP-in: dispatch peer frames into a [`MediaSink`], through the [`Ingest`] that decides
+#[expect(
+	clippy::large_enum_variant,
+	reason = "the ingest role keeps its concrete sink without dynamic dispatch"
+)]
+enum MediaRole {
+	/// RTP-in: dispatch peer frames into an [`IngestSink`], through the [`Ingest`] that decides
 	/// which reach it and where on the session timeline.
-	Ingest(Box<dyn MediaSink>, Ingest),
+	Ingest {
+		sink: IngestSink,
+		ingest: Ingest,
+		rate: Option<IngestRate>,
+	},
 	/// RTP-out: pull frames from a [`crate::egress::EgressSource`] and forward to the peer.
-	Egress(Box<EgressSource>),
+	Egress {
+		source: Box<EgressState>,
+		writes: Option<Writes>,
+		catalog: Catalog,
+		clock: EgressClock,
+	},
 }
 
-#[derive(Clone, Copy)]
-enum MediaFlow {
-	Ingest,
-	Egress,
-}
-
-impl MediaFlow {
-	fn accepts(self, direction: str0m::media::Direction) -> bool {
+impl MediaRole {
+	fn accepts(&self, direction: str0m::media::Direction) -> bool {
 		match self {
-			Self::Ingest => direction.is_receiving(),
-			Self::Egress => direction.is_sending(),
+			Self::Ingest { .. } => direction.is_receiving(),
+			Self::Egress { .. } => direction.is_sending(),
 		}
 	}
 }
@@ -105,48 +85,36 @@ pub struct Session {
 	agent: crate::ice::Agent,
 	role: MediaRole,
 	opened_media: HashSet<str0m::media::Mid>,
-	/// Egress write requests. `Some` only for [`MediaRole::Egress`]
-	/// sessions; pumps send frames here, the main loop forwards them into
-	/// str0m's [`Writer`](str0m::media::Writer).
-	writes_rx: Option<Writes>,
-	/// Where an egress source's catalog stands.
-	catalog: Catalog,
-	/// Maps the shared MoQ presentation timeline to str0m's sender-report
-	/// wallclock. Unused by ingest sessions.
-	egress_clock: EgressClock,
-	/// The ingest's cap, metered and steered through REMB. `None` until
-	/// [`Session::with_rate`], so always for egress sessions.
-	rate: Option<IngestRate>,
 }
 
 impl Session {
 	/// Convenience for the ingest case (WHIP server, WHEP client). The socket's
 	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>, raw_packets: bool) -> Result<Self> {
+	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: IngestSink, raw_packets: bool) -> Result<Self> {
 		Ok(Self {
 			agent: crate::ice::Agent::with_raw_packets(rtc, socket, raw_packets)?,
-			role: MediaRole::Ingest(sink, Ingest::default()),
+			role: MediaRole::Ingest {
+				sink,
+				ingest: Ingest::default(),
+				rate: None,
+			},
 			opened_media: HashSet::new(),
-			writes_rx: None,
-			catalog: Catalog::Settled,
-			egress_clock: EgressClock::default(),
-			rate: None,
 		})
 	}
 
 	/// Convenience for the egress case (WHEP server, WHIP client). The socket's
 	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, mut source: EgressSource, raw_packets: bool) -> Result<Self> {
-		let writes_rx = source.take_writes();
-		let catalog_end = source.take_catalog_end();
+	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, source: EgressSource, raw_packets: bool) -> Result<Self> {
+		let (source, writes, catalog_end) = source.into_parts();
 		Ok(Self {
 			agent: crate::ice::Agent::with_raw_packets(rtc, socket, raw_packets)?,
-			role: MediaRole::Egress(Box::new(source)),
+			role: MediaRole::Egress {
+				source: Box::new(source),
+				writes: Some(writes),
+				catalog: Catalog::Following(catalog_end),
+				clock: EgressClock::default(),
+			},
 			opened_media: HashSet::new(),
-			writes_rx: Some(writes_rx),
-			catalog: Catalog::Following(catalog_end),
-			egress_clock: EgressClock::default(),
-			rate: None,
 		})
 	}
 
@@ -176,14 +144,17 @@ impl Session {
 	pub(crate) fn with_rate(mut self, mut limit: moq_net::bandwidth::Limit) -> Self {
 		// One read sets both the meter and the cap `changed` compares against.
 		let cap = limit.get();
-		self.rate = Some(IngestRate {
+		let rate = IngestRate {
 			meter: Meter::new(cap, Instant::now()),
 			history: rate::History::default(),
 			limit,
 			remb: Vec::new(),
 			next_remb: Instant::now(),
 			steered: cap.is_some(),
-		});
+		};
+		if let MediaRole::Ingest { rate: session_rate, .. } = &mut self.role {
+			*session_rate = Some(rate);
+		}
 		self
 	}
 
@@ -193,10 +164,10 @@ impl Session {
 	}
 
 	/// Release the transport and return the finished tracks for late readers.
-	pub fn finish(self) -> Result<Option<(moq_net::broadcast::Producer, Box<dyn MediaSink>)>> {
+	pub fn finish(self) -> Result<Option<(moq_net::broadcast::Producer, IngestSink)>> {
 		match self.role {
-			MediaRole::Ingest(mut sink, _) => Ok(Some((sink.finish()?, sink))),
-			MediaRole::Egress(_) => Ok(None),
+			MediaRole::Ingest { mut sink, .. } => Ok(Some((sink.finish()?, sink))),
+			MediaRole::Egress { .. } => Ok(None),
 		}
 	}
 
@@ -215,8 +186,19 @@ impl Session {
 
 	/// Only a peer close_notify or a drained local close ends cleanly.
 	pub async fn run(&mut self) -> Result<()> {
+		enum Action {
+			Catalog(Option<Result<()>>),
+			Write(Option<WriteRequest>),
+			Cap(Option<moq_net::bandwidth::Cap>),
+			Remb,
+			Agent(Box<std::result::Result<Option<Event>, crate::ice::Error>>),
+		}
+
 		loop {
-			let remb_at = self.rate.as_ref().and_then(IngestRate::remb_at);
+			let remb_at = match &self.role {
+				MediaRole::Ingest { rate, .. } => rate.as_ref().and_then(IngestRate::remb_at),
+				MediaRole::Egress { .. } => None,
+			};
 			if let Some(egress) = &mut self.agent.egress
 				&& let Some(req) = egress.take_ready_audio(Instant::now())
 			{
@@ -224,33 +206,60 @@ impl Session {
 			}
 			let audio = self.agent.egress.as_ref().is_none_or(|e| e.audio_idle());
 			let video = self.agent.egress.as_ref().is_none_or(|e| !e.pending());
-			tokio::select! {
-				// Egress writes get drained promptly; `Agent::drive` is cancel safe.
-				biased;
+			let action = match &mut self.role {
+				MediaRole::Egress { writes, catalog, .. } => tokio::select! {
+					// Egress writes get drained promptly; `Agent::drive` is cancel safe.
+					biased;
 
-				// A failed catalog, as every subscription fails once the source's route dies,
-				// means nothing more will flow, so fail rather than idle. A clean end lets the
-				// pumps serve what they still hold until the writes run dry. Polled before the
-				// writes, which could otherwise stay ready and starve it; it completes once.
-				ended = async {
-					match &mut self.catalog {
-						Catalog::Following(end) => end.join().await,
-						_ => std::future::pending().await,
-					}
-				} => {
+					// A failed catalog means nothing more will flow, so fail rather than idle.
+					// A clean end lets pumps serve what they still hold until the writes run dry.
+					ended = async {
+						match catalog {
+							Catalog::Following(end) => end.join().await,
+							_ => std::future::pending().await,
+						}
+					} => Action::Catalog(ended),
+					req = async {
+						match writes.as_mut() {
+							Some(rx) => rx.recv(video).await,
+							None => std::future::pending().await,
+						}
+					}, if audio => Action::Write(req),
+					_ = std::future::pending::<()>() => unreachable!(),
+					_ = std::future::pending::<()>() => unreachable!(),
+					event = self.agent.drive() => Action::Agent(Box::new(event)),
+				},
+				MediaRole::Ingest { rate, .. } => tokio::select! {
+					biased;
+					_ = std::future::pending::<()>() => unreachable!(),
+					_ = std::future::pending::<()>() => unreachable!(),
+					cap = async {
+						match rate.as_mut() {
+							Some(rate) => rate.limit.changed().await,
+							None => std::future::pending().await,
+						}
+					} => Action::Cap(cap),
+					_ = async {
+						match remb_at {
+							Some(at) => kio::clock::sleep_until(at).await,
+							None => std::future::pending().await,
+						}
+					} => Action::Remb,
+					event = self.agent.drive() => Action::Agent(Box::new(event)),
+				},
+			};
+
+			match action {
+				Action::Catalog(ended) => {
 					if let Some(Err(err)) = ended {
 						return Err(err);
 					}
-					self.catalog = Catalog::Ended;
+					if let MediaRole::Egress { catalog, .. } = &mut self.role {
+						*catalog = Catalog::Ended;
+					}
 					self.settle()?;
 				}
-
-				req = async {
-					match self.writes_rx.as_mut() {
-						Some(rx) => rx.recv(video).await,
-						None => std::future::pending::<Option<WriteRequest>>().await,
-					}
-				}, if audio => match req {
+				Action::Write(req) => match req {
 					Some(req) => {
 						if let Some(egress) = &mut self.agent.egress {
 							match req.group {
@@ -267,46 +276,36 @@ impl Session {
 						}
 						self.write(req)?;
 					}
-					// The catalog ended and every pump has written its last frame: close once
-					// str0m has sent them, so the peer learns at once that the broadcast is over.
 					None => {
-						self.writes_rx = None;
+						// The catalog ended and every pump wrote its last frame. Close once
+						// str0m has sent them, so the peer learns at once that the broadcast is over.
+						if let MediaRole::Egress { writes, .. } = &mut self.role {
+							*writes = None;
+						}
 						self.agent.close();
 					}
 				},
-
-				cap = async {
-					match self.rate.as_mut() {
-						Some(rate) => rate.limit.changed().await,
-						None => std::future::pending().await,
-					}
-				} => {
-					let rate = self.rate.as_mut().expect("only a rated session watches its cap");
+				Action::Cap(cap) => {
+					let MediaRole::Ingest { rate: Some(rate), .. } = &mut self.role else {
+						unreachable!("only a rated ingest watches its cap");
+					};
 					tracing::debug!(?cap, "ingest cap updated");
 					rate.meter.set(cap, Instant::now());
 					rate.steered |= cap.is_some();
-					// REMB follows an update at once.
 					rate.next_remb = Instant::now();
 				}
-
-				_ = async {
-					match remb_at {
-						Some(at) => kio::clock::sleep_until(at).await,
-						None => std::future::pending().await,
-					}
-				} => self.send_remb(),
-
-				event = self.agent.drive() => match event {
+				Action::Remb => self.send_remb(),
+				Action::Agent(event) => match *event {
 					Ok(None) => continue,
 					Ok(Some(Event::Closed)) => return Ok(()),
 					Ok(Some(event)) => {
 						self.handle_event(event)?;
 						self.settle()?;
 					}
-					// A local close has no Event::Closed. Wait for the agent to flush
-					// the last datagrams before acknowledging the end to the caller.
 					Err(crate::ice::Error::Closed) => {
-						if matches!(self.role, MediaRole::Egress(_)) && self.writes_rx.is_none() {
+						// A local close has no Event::Closed. Wait for the agent to flush
+						// the last datagrams before acknowledging the end to the caller.
+						if matches!(&self.role, MediaRole::Egress { writes: None, .. }) {
 							return Ok(());
 						}
 						return Err(Error::Rtc("peer connection lost".into()));
@@ -321,7 +320,10 @@ impl Session {
 	}
 
 	fn write(&mut self, req: WriteRequest) -> Result<()> {
-		let wallclock = self.egress_clock.wallclock(req.time, Instant::now());
+		let wallclock = match &mut self.role {
+			MediaRole::Egress { clock, .. } => clock.wallclock(req.time, Instant::now()),
+			MediaRole::Ingest { .. } => unreachable!("ingest sessions do not write egress frames"),
+		};
 		let accepted = crate::egress::dispatch(&mut self.agent.rtc_mut(), &req, wallclock);
 		if self.agent.egress.is_some() {
 			// The guard drains all primary packets synchronously, before another
@@ -345,14 +347,22 @@ impl Session {
 	/// the lines only once SRTP is up, all in the drain that connected, so a catalog that ends
 	/// before the peer connects still has its lines served.
 	fn settle(&mut self) -> Result<()> {
-		if !matches!(self.catalog, Catalog::Ended) || !self.agent.rtc().is_connected() {
+		let settle = match &mut self.role {
+			MediaRole::Egress { catalog, .. }
+				if matches!(catalog, Catalog::Ended) && self.agent.rtc().is_connected() =>
+			{
+				*catalog = Catalog::Settled;
+				true
+			}
+			_ => false,
+		};
+		if !settle {
 			return Ok(());
 		}
-		self.catalog = Catalog::Settled;
 		while let Some(event) = self.agent.queued() {
 			self.handle_event(event)?;
 		}
-		if let MediaRole::Egress(source) = &mut self.role {
+		if let MediaRole::Egress { source, .. } = &mut self.role {
 			source.end();
 		}
 		Ok(())
@@ -367,7 +377,7 @@ impl Session {
 			Event::RawPacket(packet) => {
 				// str0m reports authenticated payload after removing padding, before
 				// depacketization. Incomplete frames count and empty BWE probes do not.
-				if let Some(rate) = &mut self.rate
+				if let MediaRole::Ingest { rate: Some(rate), .. } = &mut self.role
 					&& let str0m::rtp::RawPacket::RtpRx(header, data) = *packet
 					&& let Err(cap) = self
 						.agent
@@ -378,7 +388,7 @@ impl Session {
 			}
 			Event::MediaData(data) => {
 				// Egress sessions never get here.
-				if let MediaRole::Ingest(sink, ingest) = &mut self.role {
+				if let MediaRole::Ingest { sink, ingest, .. } = &mut self.role {
 					let (mid, rid) = (data.mid, data.rid);
 					let frame = Ingested {
 						mid,
@@ -387,13 +397,13 @@ impl Session {
 						arrival: Instant::from_std(data.network_time),
 						payload: bytes::Bytes::from_owner(data.data),
 					};
-					if ingest.frame(sink.as_mut(), frame, Instant::now())? {
+					if ingest.frame(sink, frame, Instant::now())? {
 						request_keyframe(&mut self.agent, mid, rid)?;
 					}
 				}
 			}
 			Event::SenderFeedback(feedback) => {
-				if let MediaRole::Ingest(_, ingest) = &mut self.role {
+				if let MediaRole::Ingest { ingest, .. } = &mut self.role {
 					ingest.observe(feedback.mid, feedback.sender_info);
 				}
 			}
@@ -424,11 +434,7 @@ impl Session {
 			return Ok(());
 		};
 		let kind = media.kind();
-		let flow = match &self.role {
-			MediaRole::Ingest(..) => MediaFlow::Ingest,
-			MediaRole::Egress(_) => MediaFlow::Egress,
-		};
-		if !flow.accepts(media.direction()) {
+		if !self.role.accepts(media.direction()) {
 			return Ok(());
 		}
 		let negotiated: Vec<_> = media
@@ -452,7 +458,7 @@ impl Session {
 		self.opened_media.insert(mid);
 
 		match &mut self.role {
-			MediaRole::Ingest(sink, ingest) => {
+			MediaRole::Ingest { sink, ingest, rate } => {
 				let codec = spec.codec;
 				let audio_params = if codec.is_audio() {
 					Some((spec.clock_rate.get(), spec.channels.unwrap_or(1) as u32))
@@ -467,9 +473,9 @@ impl Session {
 					audio_params,
 					pli,
 				};
-				ingest.open(sink.as_mut(), line, Instant::now())?;
+				ingest.open(sink, line, Instant::now())?;
 				// REMB only where the publisher negotiated it; str0m offers it on video alone.
-				if let Some(rate) = &mut self.rate
+				if let Some(rate) = rate
 					&& negotiated.iter().any(|params| params.fb_remb())
 				{
 					rate.remb.push(mid);
@@ -477,7 +483,7 @@ impl Session {
 				}
 			}
 			// Any negotiated codec may be sent, so the catalog picks among all of them.
-			MediaRole::Egress(source) => {
+			MediaRole::Egress { source, .. } => {
 				let formats = negotiated
 					.iter()
 					.map(|params| Format {
@@ -495,7 +501,7 @@ impl Session {
 	/// Ask the publisher for at most the steered rate on every video line that negotiated
 	/// REMB, and schedule the next repeat.
 	fn send_remb(&mut self) {
-		let Some(rate) = &mut self.rate else {
+		let MediaRole::Ingest { rate: Some(rate), .. } = &mut self.role else {
 			return;
 		};
 		rate.next_remb = Instant::now().saturating_add(REMB_INTERVAL);
@@ -571,7 +577,7 @@ fn request_keyframe(
 	Ok(())
 }
 
-/// A negotiated line an ingest session opens: what [`MediaSink::on_track`] is told, and whether the
+/// A negotiated line an ingest session opens: what [`IngestSink::on_track`] is told, and whether the
 /// publisher answers a keyframe request.
 pub(crate) struct Line {
 	pub mid: str0m::media::Mid,
@@ -593,7 +599,7 @@ pub(crate) struct Ingested {
 	pub payload: bytes::Bytes,
 }
 
-/// The ingest half of a session: which of str0m's frames reach the [`MediaSink`], and where on the
+/// The ingest half of a session: which of str0m's frames reach the [`IngestSink`], and where on the
 /// session timeline.
 #[derive(Default)]
 pub(crate) struct Ingest {
@@ -603,7 +609,7 @@ pub(crate) struct Ingest {
 
 impl Ingest {
 	/// Open a negotiated line on `sink`.
-	pub(crate) fn open(&mut self, sink: &mut dyn MediaSink, line: Line, now: Instant) -> Result<()> {
+	pub(crate) fn open(&mut self, sink: &mut IngestSink, line: Line, now: Instant) -> Result<()> {
 		let Line {
 			mid,
 			kind,
@@ -623,7 +629,7 @@ impl Ingest {
 
 	/// Hand `frame` to `sink` if its line admits it, on the session timeline, returning whether to
 	/// ask the line's publisher for a keyframe.
-	pub(crate) fn frame(&mut self, sink: &mut dyn MediaSink, frame: Ingested, now: Instant) -> Result<bool> {
+	pub(crate) fn frame(&mut self, sink: &mut IngestSink, frame: Ingested, now: Instant) -> Result<bool> {
 		let Ingested {
 			mid,
 			keyframe,

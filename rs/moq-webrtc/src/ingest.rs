@@ -1,4 +1,4 @@
-//! Per-broadcast [`MediaSink`](crate::session::MediaSink) used by every
+//! Per-broadcast [`IngestSink`] used by every
 //! RTP-in flow (`server publish` / WHIP server, `client subscribe` / WHEP
 //! client).
 //!
@@ -44,8 +44,9 @@ impl IngestSink {
 	}
 }
 
-impl session::MediaSink for IngestSink {
-	fn on_track(
+impl IngestSink {
+	/// Receive a negotiated media line.
+	pub(crate) fn on_track(
 		&mut self,
 		mid: str0m::media::Mid,
 		_kind: str0m::media::MediaKind,
@@ -83,11 +84,11 @@ impl session::MediaSink for IngestSink {
 		Ok(())
 	}
 
-	fn on_discontinuity(&mut self, mid: str0m::media::Mid) -> Result<()> {
+	pub(crate) fn on_discontinuity(&mut self, mid: str0m::media::Mid) -> Result<()> {
 		self.bridges.discontinuity(mid)
 	}
 
-	fn on_frame(&mut self, mid: str0m::media::Mid, mut frame: codec::Frame) -> Result<()> {
+	pub(crate) fn on_frame(&mut self, mid: str0m::media::Mid, mut frame: codec::Frame) -> Result<()> {
 		// The first frame places the session at its arrival: no sender report is waited for, which
 		// a publisher sends for audio only every RTCP interval (5 s).
 		let pts = moq_net::Timestamp::from_micros(frame.timestamp_us).map_err(moq_mux::Error::from)?;
@@ -96,7 +97,7 @@ impl session::MediaSink for IngestSink {
 		self.bridges.push(mid, frame)
 	}
 
-	fn finish(&mut self) -> Result<moq_net::broadcast::Producer> {
+	pub(crate) fn finish(&mut self) -> Result<moq_net::broadcast::Producer> {
 		self.bridges.finish()?;
 		self.catalog.finish()?;
 		Ok(self.broadcast.clone())
@@ -108,8 +109,6 @@ mod tests {
 	use std::time::Duration;
 
 	use super::*;
-	use crate::session::MediaSink;
-
 	/// The max age the caller configured has to land on the media tracks the codec
 	/// bridges mint, not just on the catalog producer it was set on.
 	#[tokio::test(start_paused = true)]
