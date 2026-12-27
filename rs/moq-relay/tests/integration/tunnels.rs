@@ -275,7 +275,7 @@ fn open_track() -> moq_net::track::Producer {
 }
 
 /// Make a finished track with one group.
-fn one_group(payload: &'static [u8]) -> moq_net::track::Producer {
+pub(crate) fn one_group(payload: &'static [u8]) -> moq_net::track::Producer {
 	let source = open_track();
 	source
 		.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, payload))

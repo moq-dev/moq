@@ -22,7 +22,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use kixel_net::{
+	Path,
+	link::{Attach, CloseCode, Service},
+	stream::{Metadata, Role},
+};
 use moq_auth::{Event, Grant, Prefixes, Request};
+use moq_net::link::push;
 use moq_net::stats;
 use moq_relay::web;
 use moq_relay::{Config, Connection, Relay, auth, cluster};
@@ -398,8 +404,11 @@ async fn assert_refused(url: &url::Url) {
 }
 
 async fn assert_refused_with(client: moq_tokio::Client, url: &url::Url) {
-	let origin = moq_tokio::origin::spawn();
-	let result = soon("connect", client.with_subscriber(origin).connect(url.clone())).await;
+	assert_session_refused(client.with_subscriber(moq_tokio::origin::spawn()), url).await;
+}
+
+async fn assert_session_refused(client: moq_tokio::Client, url: &url::Url) {
+	let result = soon("connect", client.connect(url.clone())).await;
 	if let Ok(session) = result {
 		let closed = kio::clock::timeout(Duration::from_secs(3), session.closed())
 			.await
@@ -1615,6 +1624,127 @@ async fn the_cluster_listener_requires_a_certificate() {
 
 	trigger.start();
 	running.await.expect("relay task").expect("relay run");
+}
+
+/// A peer with only push and listen rights can exchange tracks over Kixel, but the same
+/// certificate cannot open an ordinary MoQ session on the same listener.
+#[tokio::test]
+async fn mtls_push_and_listen_grants_admit_only_kixel_links() {
+	kio::clock::host_time(); // QUIC over real UDP.
+	let _ = rind_rustls::default_provider().install_default();
+	let dir = tempfile::tempdir().unwrap();
+	let (root, client_cert, client_key) = signed_client(dir.path());
+	let (cert, key) = crate::certificate(dir.path());
+	let policy = |mtls| {
+		let mut policy = moq_auth::serve::Policy::default();
+		policy.mtls = mtls;
+		policy.mtls_link = Some(moq_auth::Link::Peer);
+		policy.revalidate = Some(Duration::from_secs(60));
+		policy.expires = Some(Duration::from_secs(3600));
+		policy
+	};
+	let mut rights = moq_auth::Permissions::default()
+		.with_push("out".parse::<moq_auth::Prefix>().unwrap())
+		.with_listen("in".parse::<moq_auth::Prefix>().unwrap());
+	let server = moq_auth::serve::Server::new(policy(rights.clone())).unwrap();
+
+	let mut config = crate::relay_config();
+	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.tls.generate = vec!["localhost".into()];
+	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.cluster.listen.cert = vec![cert];
+	config.cluster.listen.key = vec![key];
+	config.cluster.listen.root = vec![root];
+	config.auth.url = Some(serve_auth(server.clone()).await);
+	config.kixel.enabled = true;
+	let relay = Relay::load(config).await.unwrap().with_signals(false);
+	let addr = relay.cluster_addr().unwrap();
+	let tunnels = relay.cluster().tunnels().unwrap().clone();
+	let sessions = relay.sessions().clone();
+	let trigger = relay.shutdown_trigger().clone();
+	let ready = relay.ready();
+	let running = tokio::spawn(relay.run());
+	ready.wait().await.unwrap();
+
+	let mut dial = moq_tokio::connect::Config::default();
+	dial.tls.insecure = Some(true);
+	dial.bind = Some("127.0.0.1:0".parse().unwrap());
+	dial.tls.cert = Some(client_cert);
+	dial.tls.key = Some(client_key);
+	let client = dial.init(Default::default()).unwrap().with_reconnect(false);
+	let url: url::Url = format!("moqt://{addr}/").parse().unwrap();
+	let dialed = soon("dial peer", client.link(url, Default::default())).await.unwrap();
+	let (pushes, timers) = push::Switch::new(None, kio::clock::now());
+	tokio::spawn(timers.run());
+	let config = kixel_net::link::Config::new()
+		.with_grant(kixel_net::auth::Grant::all())
+		.with_service(Service::MoqPush, Attach::new(pushes.node().clone()));
+	let link = dialed.start(config).unwrap();
+	let (pusher, driver) = pushes
+		.attach(&link, Role::Mesh, push::Limits::default(), kio::clock::now())
+		.unwrap();
+	tokio::spawn(driver.run());
+	let granted = soon("peer grant", link.granted_changed(None)).await.unwrap();
+	assert!(granted.publish.is_empty() && granted.subscribe.is_empty());
+	assert_eq!(granted.push, rights.push);
+	assert_eq!(granted.listen, rights.listen);
+
+	let moq: url::Url = format!("moql://{addr}/").parse().unwrap();
+	assert_refused_with(client.clone(), &moq).await;
+	let origin = moq_tokio::origin::spawn();
+	assert_session_refused(client.clone().with_publisher(&origin), &moq).await;
+
+	// Use distinct paths so a local listener can't satisfy either push.
+	let path = |name: &str| Path::new(name).unwrap();
+	let relay_listener = tunnels.listen(push::Claim::new(path("out"))).unwrap();
+	let source = crate::tunnels::one_group(b"track");
+	let offer = |name: &str| push::Offer::new(path(name), source.name());
+	let receive = async |listener: &push::Listener, publish: push::Publish| {
+		let mut track = listener.accept().await.accept(push::Tune::default());
+		let mut group = track.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.read_frame().await.unwrap().unwrap().payload, b"track".as_slice());
+		assert!(group.read_frame().await.unwrap().is_none());
+		assert!(track.recv_group().await.unwrap().is_none());
+		publish.closed().await.unwrap();
+		track.offer().metadata.clone()
+	};
+	// Only a mesh peer can forward the original pusher's identity.
+	let mut outgoing = offer("out/track");
+	let identity = Metadata::new([("user", "alice")]).unwrap();
+	outgoing.metadata = identity.clone();
+	let sent = pusher.publish(outgoing, &source).unwrap();
+	assert_eq!(soon("peer push", receive(&relay_listener, sent)).await, identity);
+
+	// Narrow the live grant to listen alone. Revalidation keeps this link and ends its right to push.
+	rights.push = Prefixes::new();
+	server.update(policy(rights.clone())).unwrap();
+	assert!(!sessions.revalidate(&Default::default()).is_empty());
+	let narrowed = soon("listen-only grant", link.granted_changed(Some(&granted)))
+		.await
+		.unwrap();
+	assert!(narrowed.push.is_empty());
+	assert_eq!(narrowed.listen, rights.listen);
+	let denied = pusher.publish(offer("out/track"), &source).unwrap();
+	assert!(matches!(
+		soon("withdrawn push", denied.closed()).await,
+		Err(push::Error::Refused(push::RefuseCode::UNAUTHORIZED))
+	));
+
+	let peer_listener = pushes.listen(push::Claim::new(path("in"))).unwrap();
+	let incoming = offer("in/track");
+	assert!(soon("peer listener", tunnels.listening(&incoming.path, false)).await);
+	let sent = tunnels.publish(&incoming, &source).await.unwrap();
+	soon("relay push", receive(&peer_listener, sent)).await;
+
+	server.update(moq_auth::serve::Policy::default()).unwrap();
+	assert!(!sessions.revalidate(&Default::default()).is_empty());
+	assert_eq!(
+		soon("revoked link", link.closed()).await.code(),
+		CloseCode::UNAUTHORIZED
+	);
+
+	trigger.start();
+	running.await.unwrap().unwrap();
 }
 
 /// An in-process decider: grants every admission `grant`, keeping the producers

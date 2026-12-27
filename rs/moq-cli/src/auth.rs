@@ -597,7 +597,9 @@ struct MtlsRules {
 	#[usage(name = "mtls-listen", long = "mtls-listen", setting = "mtls.listen")]
 	listen: Vec<Prefix>,
 
-	/// The role verified certificates have on cluster links: peer or upstream. It covers every certificate and marks another relay, so give a device that is not one its own rule with `link = "none"`.
+	/// Cluster link role (peer or upstream) for every verified certificate. Give devices that
+	/// aren't relays their own rule with `link = "none"`. Push or listen rights alone admit only
+	/// Kixel links on relays with Kixel tunnels enabled. Ordinary MoQ sessions need publish or subscribe.
 	#[usage(
 		name = "mtls-link",
 		long = "mtls-link",
@@ -781,9 +783,6 @@ impl Serve {
 		}
 		let public = &self.public;
 		let mtls = &self.mtls;
-		if mtls.link.is_some() && mtls.publish.is_empty() && mtls.subscribe.is_empty() && mtls.certificates.is_empty() {
-			anyhow::bail!("--mtls-link needs --mtls-publish, --mtls-subscribe, or a certificate rule");
-		}
 		// The parser refuses two key sources on the command line; a file can add another.
 		let sources = [&self.key, &self.key_dir, &self.key_set];
 		if sources.iter().filter(|source| source.is_some()).count() > 1 {
@@ -804,6 +803,11 @@ impl Serve {
 		policy.mtls = Permissions::new(prefixes(&mtls.publish), prefixes(&mtls.subscribe))
 			.with_push(prefixes(&mtls.push))
 			.with_listen(prefixes(&mtls.listen));
+		if mtls.link.is_some() && policy.mtls.is_empty() && mtls.certificates.is_empty() {
+			anyhow::bail!(
+				"--mtls-link needs --mtls-publish, --mtls-subscribe, --mtls-push, --mtls-listen, or a certificate rule"
+			);
+		}
 		policy.mtls_link = mtls.link;
 		policy.certificates = mtls.certificates.clone();
 		policy.tier = self.tier.clone();
@@ -1345,17 +1349,12 @@ mod tests {
 			// Only a re-check keeps a slot alive.
 			(&["--limits-token", "3"], "need --revalidate"),
 			(&["--limits-remote", "3", "--expires", "1h"], "need --revalidate"),
-			// Push and listen alone cannot admit a MoQ session.
-			(&["--mtls-link", "peer"], "--mtls-link needs"),
-			(
-				&["--mtls-link", "peer", "--mtls-push", "a", "--mtls-listen", "b"],
-				"--mtls-link needs",
-			),
 		] {
 			let argv: Vec<&str> = ["moq", "auth", "serve"].iter().chain(args).copied().collect();
 			let err = serve(&argv).policy().unwrap_err().to_string();
 			assert!(err.contains(needs), "{args:?}: {err}");
 		}
+
 		let expiring = serve(&["moq", "auth", "serve", "--expires", "1h"]).policy().unwrap();
 		assert_eq!(expiring.revalidate, None);
 
@@ -1366,6 +1365,49 @@ mod tests {
 			moq_auth::serve::Server::new(short),
 			Err(moq_auth::Error::ShortRevalidate)
 		));
+	}
+
+	#[test]
+	fn mtls_link_needs_a_grant_or_a_certificate_rule() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("auth.toml");
+		let from_file = |name: &str, grants: &str| {
+			std::fs::write(&file, format!("[mtls]\nlink = \"{name}\"\n{grants}")).unwrap();
+			merged(&["moq", "auth", "serve", file.to_str().unwrap()])
+				.unwrap()
+				.0
+				.policy()
+		};
+		for (name, link) in [("peer", moq_auth::Link::Peer), ("upstream", moq_auth::Link::Upstream)] {
+			let args = ["moq", "auth", "serve", "--mtls-link", name];
+			for bare in [serve(&args).policy(), from_file(name, "")] {
+				assert_eq!(
+					bare.unwrap_err().to_string(),
+					"--mtls-link needs --mtls-publish, --mtls-subscribe, --mtls-push, --mtls-listen, or a certificate rule"
+				);
+			}
+			for (flags, toml) in [
+				(&["--mtls-push", "out"][..], "push = [\"out\"]"),
+				(&["--mtls-listen", "in"], "listen = [\"in\"]"),
+				(
+					&["--mtls-push", "out", "--mtls-listen", "in"],
+					"push = [\"out\"]\nlisten = [\"in\"]",
+				),
+			] {
+				let policy = serve(&[&args[..], flags].concat()).policy().unwrap();
+				assert_eq!(policy.mtls_link, Some(link));
+				assert!(policy.mtls.publish.is_empty() && policy.mtls.subscribe.is_empty());
+				assert_eq!(!policy.mtls.push.is_empty(), flags.contains(&"--mtls-push"));
+				assert_eq!(!policy.mtls.listen.is_empty(), flags.contains(&"--mtls-listen"));
+				let file = from_file(name, toml).unwrap();
+				assert_eq!(file.mtls_link, Some(link));
+				assert_eq!(file.mtls, policy.mtls);
+			}
+			let rule = format!("[mtls.certificates.{}]\nlisten = [\"in\"]", "ab".repeat(32));
+			let scoped = from_file(name, &rule).unwrap();
+			assert!(scoped.mtls.is_empty());
+			assert_eq!(scoped.mtls_link, Some(link));
+		}
 	}
 
 	#[test]
@@ -1592,6 +1634,27 @@ link = "none"
 		write("");
 		serve.apply(&server, &cli, &env).unwrap();
 		assert!(server.answer(&session).await.is_err(), "deleting the rule revokes it");
+
+		let defaults = "[mtls]\nlink = \"peer\"\npush = [\"out\"]\nlisten = [\"in\"]";
+		write(defaults);
+		serve.apply(&server, &cli, &env).unwrap();
+		let granted = server.answer(&session).await.unwrap().unwrap();
+		assert_eq!(granted.link, Some(moq_auth::Link::Peer));
+		assert!(!granted.push.is_empty() && !granted.listen.is_empty());
+
+		write("[mtls]\nlink = \"peer\"");
+		assert!(serve.apply(&server, &cli, &env).is_err());
+		assert_eq!(server.answer(&session).await.unwrap().unwrap(), granted);
+
+		write(&format!(
+			"{defaults}\n[mtls.certificates.{leaf}]\npush = []\nlisten = []"
+		));
+		serve.apply(&server, &cli, &env).unwrap();
+		assert!(server.answer(&session).await.is_err());
+
+		write("[mtls]");
+		serve.apply(&server, &cli, &env).unwrap();
+		assert!(server.answer(&session).await.is_err());
 	}
 
 	/// A rule is a prefix, covering its path and everything beneath it.
@@ -1617,6 +1680,10 @@ link = "none"
 	/// A wildcard rule is refused where it is parsed, naming the prefix to write instead.
 	#[test]
 	fn serve_refuses_a_wildcard_rule() {
+		for flag in ["--mtls-push", "--mtls-listen"] {
+			let err = parse(&["moq", "auth", "serve", "--mtls-link", "peer", flag, "inbox/**"]).unwrap_err();
+			assert!(format!("{err:#}").contains("wildcard"), "{flag}: {err:#}");
+		}
 		for rule in ["anon/**", "**", "*", "*/chat", "cam-*.hang"] {
 			let err = parse(&["moq", "auth", "serve", "--public-publish", rule]).unwrap_err();
 			assert!(format!("{err:#}").contains("wildcard"), "{rule}: {err:#}");

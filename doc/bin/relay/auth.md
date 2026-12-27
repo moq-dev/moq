@@ -65,6 +65,7 @@ They count only on a connection that carries [pushes](/bin/relay/cluster#pushes)
 - They take bare prefixes and no bitrate cap, and no verb implies another.
 - JWT claims and key scopes can grant these rights, as in `moq auth sign --push inbox`.
 - In `moq auth serve`, use `--public-push` and `--public-listen` for anonymous sessions or `--mtls-push` and `--mtls-listen` for verified certificates. In TOML, set `push` and `listen` under `[public]` or `[mtls]`.
+- Either `--mtls-push` or `--mtls-listen` is enough for [`--mtls-link`](#mtls) on a relay with Kixel tunnels enabled (`--kixel`). Ordinary MoQ sessions still need `publish` or `subscribe`.
 - Relays 0.22.0 through 0.22.6 refuse the entire grant if it includes either field. Earlier relays ignore them. Upgrade relays, auth servers, and verifiers before granting these rights. `moq auth serve` does not check relay versions.
 
 ### Connection metadata
@@ -249,6 +250,10 @@ listen = []
 ```
 
 `link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial` or `push`, trusts it on who opened the tunnels or sent the pushes it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.
+
+`moq auth serve` rejects a bare `--mtls-link`. In TOML, `[mtls]` needs at least one `publish`, `subscribe`, `push`, or `listen` prefix or a certificate rule alongside `link`.
+
+If `push` and `listen` are the only grants and there are no certificate rules, remove `link` in the same edit that clears the last grant. Otherwise reload rejects the edit and **keeps the previous grants**. To revoke just one leaf, set `push = []` and `listen = []` in its certificate rule. Live links lose access at the next [revalidation](#push).
 
 The relay checks a client's certificate chain once, at the handshake, and every admission on that connection uses the result. `tls.chain` lists the SHA-256 hashes from the leaf up to your root, and `tls.expires` is when the first of them ends (the root's own dates don't count). The relay refuses anything new on the connection from that moment, and `moq auth serve` ends the session's grant then too.
 
