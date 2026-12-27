@@ -7,7 +7,7 @@
 [![npm](https://img.shields.io/npm/v/@moq/net?label=npm)](https://www.npmjs.com/package/@moq/net)
 [![PyPI](https://img.shields.io/pypi/v/moq-rs?label=PyPI)](https://pypi.org/project/moq-rs/)
 [![Docker](https://img.shields.io/docker/v/moqdev/moq-relay?sort=semver&label=Docker)](https://hub.docker.com/r/moqdev/moq-relay)
-[![Benchmarks](https://img.shields.io/badge/benchmarks-nightly-blue)](https://git.moq.dev/bench/)
+[![Benchmarks](https://img.shields.io/badge/benchmarks-weekly-blue)](https://git.moq.dev/bench/)
 [![Discord](https://img.shields.io/discord/1124083992740761730?label=Discord)](https://discord.moq.dev)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](#license)
 
@@ -104,7 +104,7 @@ Each number holds only for the conditions beside it. Rerun them from a [dev shel
 
 When that simulator's link instead steps from 4 to 1 Mbit/s once, over a 4x BDP queue, KBR drains the backlog in 1.81 s and CUBIC never does before the link recovers 10 s later. Don't read that as a bound: deeper drops, or ones that land elsewhere in the probe cycle, have taken up to 11 s to detect ([#13929](https://github.com/moq-dev/moq/issues/13929)).
 
-Nightly history for the Rust, TypeScript, and size benchmarks is at **[git.moq.dev/bench](https://git.moq.dev/bench/)**.
+See the [latency and relay benchmarks](https://doc.moq.dev/benchmarks) for setup details and the [weekly scorecard](https://git.moq.dev/bench/) for Rust, TypeScript, video quality, and size trends.
 
 ## Code in 30 Seconds
 

@@ -520,25 +520,45 @@ class ReportTest(unittest.TestCase):
 
     def test_imported_sizes_keep_the_measured_commit(self):
         commit = "a" * 40
-        self.source("bench-size", [{"name": "size/cli", "unit": "bytes", "value": 42}])
+        self.source("bench-size", [{"name": "size/js/net/raw", "unit": "bytes", "value": 42}])
         self.source("bench-js", [{"name": "js/x", "unit": "ns", "value": 1}])
         (self.root / "bench-size/origin.json").write_text(
             json.dumps({"commit": commit, "timestamp": "2026-10-08T08:00:00Z", "date": (START + 9 * DAY) * 1000})
         )
         reports = self.root / "reports"
         report.prepare(self.root, reports)
-        name = "bench-size/size/cli"
+        name = "bench-size/size/js/net/raw"
         self.history([(f"base{i}", i, {name: 30}) for i in range(1, 8)], unit="bytes")
         history = self.root / "history.json"
         report.record(history, reports / "report.json", "c2", "2026-10-11T08:00:00Z")
         self.assertEqual(report.load(history)["series"][name]["points"][commit], 42)
-        page = report.regressions(history, "c2", paired_path=reports / "paired.json")
+        page, samples = report.regressions(history, "c2", paired_path=reports / "paired.json")
+        self.assertEqual(
+            samples["size/js/net/raw"],
+            {
+                "series": name,
+                "value": 42,
+                "unit": "bytes",
+                "commit_recorded": "2026-10-10",
+                "commit": commit,
+                "stale": False,
+            },
+        )
         self.assertIn("Regressions (1)", page)
         self.assertNotIn("stale:", page)
-        self.assertIn("stale: last measured 2026-10-10", report.regressions(history, "c2"))
+        page, samples = report.regressions(history, "c2")
+        self.assertTrue(samples["size/js/net/raw"]["stale"])
+        self.assertIn("stale: last measured 2026-10-10", page)
         samples = json.loads(report.nightly_metrics(self.root))["samples"]
         self.assertEqual(samples[1]["commit"], commit)
-        self.assertNotIn("size/cli", samples[0]["metrics"])
+        self.assertNotIn("size/js/net/raw", samples[0]["metrics"])
+
+        # A weekly run at the imported commit shares its recording date with the earlier size sample.
+        report.record(history, reports / "report.json", commit, "2026-10-08T08:00:00Z", (START + 11 * DAY) * 1000)
+        page, samples = report.regressions(history, commit, paired_path=reports / "paired.json")
+        self.assertEqual(samples["size/js/net/raw"]["commit_recorded"], "2026-10-12")
+        self.assertIn("Commit recorded (UTC)", page)
+        self.assertIn(f'/commit/{commit}">2026-10-12</a>', page)
 
     def test_nightly_metrics_name_each_row_once_and_add_the_paired_base(self):
         base = "b" * 40
@@ -612,8 +632,72 @@ class ReportTest(unittest.TestCase):
         report.save(path, stored)
 
     def rows(self, commit=None):
-        page = report.regressions(self.root / "history.json", commit, now=START + 31 * DAY)
+        page, _ = report.regressions(self.root / "history.json", commit, now=START + 31 * DAY)
         return page, dict(re.findall(r'<tr><td>([^<]*)<td>[^<]*<td>[^<]*<td class="(\w*)">', page))
+
+    def test_headline_is_a_subset_of_active_history(self):
+        site = self.root / "bench"
+        archive = "size/release/moq-cli-x86_64-unknown-linux-gnu/moq-cli-x86_64-unknown-linux-gnu.tar.gz"
+        self.history(
+            [
+                ("old", 1, {"bench-size/size/js/watch/raw": 700}),
+                (
+                    "size",
+                    2,
+                    {
+                        "bench-size/size/js/watch/gzip": 230,
+                        "bench-size/size/js/watch/brotli": 200,
+                        "bench-size/size/js/watch/cmaf/raw": 60,
+                        f"bench-size/{archive}": 12345678,
+                    },
+                ),
+            ],
+            unit="bytes",
+        )
+        quality = "video-quality/encode/openh264/screen/vmaf_mean"
+        self.history([("head", 3, {f"bench-video-quality/{quality}": 95.5879})], unit="vmaf", extend=True)
+        relay = (
+            "rust/relay/rs/moq-relay/benches/session.rs::session_delivery_scale"
+            "[moq-lite-07/relays=1/publishers=256/broadcasts=1/viewers=256/watch=1/frame=64]"
+        )
+        fanout = "rust/net-session/rs/moq-net/benches/session.rs::session_fanout_threads[moq-lite-07/workers=1]"
+        self.history(
+            [
+                (
+                    "head",
+                    3,
+                    {
+                        f"bench-rust-relay/{relay}": 61234567,
+                        f"bench-rust-session/{fanout}": 4010000,
+                        "bench-browser/media": 123,
+                    },
+                )
+            ],
+            extend=True,
+        )
+        report.index(self.root / "history.json", site)
+        samples = json.loads((site / "headline.json").read_text())
+        self.assertEqual(set(samples), {"size/js/watch/gzip", "size/js/watch/brotli", archive, relay, fanout, quality})
+        self.assertEqual(samples[relay]["value"], 61234567)
+        self.assertEqual(samples[relay]["unit"], "ns")
+        self.assertEqual(samples[quality]["value"], 95.5879)
+        self.assertFalse(samples[quality]["stale"])
+        self.assertTrue(samples[archive]["stale"])
+        page = (site / "index.html").read_text()
+        headline, trend = page.split("Regression report")
+        for text in (
+            "Headline Scorecard",
+            "headline.json",
+            "watch<td>-<td>230<td>200",
+            "12,345,678",
+            'stale · <a href="https://github.com/moq-dev/moq/commit/size">2026-10-03',
+            "61.23 ms",
+            "4.01 ms",
+            "95.59",
+        ):
+            self.assertIn(text, headline)
+        self.assertIn(relay, trend)
+        self.assertIn("watch/cmaf/raw", trend)
 
     def test_history_refuses_malformed_files_and_resets_a_changed_unit(self):
         path = self.root / "history.json"
@@ -723,7 +807,10 @@ class ReportTest(unittest.TestCase):
             report.index(self.root / "history.json", site / "bench")
         self.history([("c1", 1, {"bench-a/<x>": 1})])
         report.index(self.root / "history.json", site / "bench")
-        self.assertIn("bench-a/&lt;x&gt;", (site / "bench" / "index.html").read_text())
+        page = (site / "bench" / "index.html").read_text()
+        self.assertIn("No headline measurements available.", page)
+        self.assertEqual(json.loads((site / "bench" / "headline.json").read_text()), {})
+        self.assertIn("bench-a/&lt;x&gt;", page)
         for kind in ("costs", "rates"):
             self.assertIn("url=../", (site / "bench" / kind / "index.html").read_text())
         relays = site / "relays"

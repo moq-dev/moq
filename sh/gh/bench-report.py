@@ -692,8 +692,98 @@ times alone, as unpaired, and fails the weekly run too. {"; ".join(notes)}</p>""
     return "\n".join(parts) + "\n<h2>Weekly trend</h2>\n"
 
 
+def scorecard(latest, stale):
+    """Select fixed workloads by exact history name. Keep the unrounded measurements for citations."""
+    samples = {}
+
+    def row(label, unit, *names):
+        # Every column in a row comes from the same source's newest run.
+        point = next((latest[name] for name in names if name in latest), None)
+        if point is None:
+            return ""
+        source = names[0].split("/", 1)[0]
+        commit = point["commit"]
+        date = datetime.fromtimestamp(point["date"] / 1000, timezone.utc).date().isoformat()
+        status = "stale · " if source in stale else ""
+        recorded = f'{status}<a href="https://github.com/moq-dev/moq/commit/{html.escape(commit)}">{date}</a>'
+        cells = []
+        for name in names:
+            if name not in latest:
+                cells.append("<td>-")
+                continue
+            if latest[name]["unit"] != unit:
+                raise ValueError(f"expected {unit} for {name}")
+            amount = latest[name]["value"]
+            samples[name.split("/", 1)[1]] = {
+                "series": name,
+                "value": amount,
+                "unit": unit,
+                "commit": commit,
+                "commit_recorded": date,
+                "stale": source in stale,
+            }
+            if unit == "ns":
+                display = f"{amount / 1e6:.2f} ms"
+            elif unit == "vmaf":
+                display = f"{amount:.2f}"
+            else:
+                display = f"{amount:,.0f}"
+            cells.append(f"<td>{display}")
+        return f"<tr><td>{label}{''.join(cells)}<td>{recorded}"
+
+    bundles = "".join(
+        row(bundle, "bytes", *(f"bench-size/size/js/{bundle}/{kind}" for kind in ("raw", "gzip", "brotli")))
+        for bundle in ("net", "hang", "watch", "watch-ui", "publish")
+    )
+    target = "x86_64-unknown-linux-gnu"
+    results = "".join(
+        row(
+            f"{binary} · Linux x86-64 .tar.gz (bytes)",
+            "bytes",
+            f"bench-size/size/release/{pkg}-{target}/{pkg}-{target}.tar.gz",
+        )
+        for binary, pkg in (("moq-relay", "moq-relay"), ("moq", "moq-cli"))
+    )
+    results += row(
+        "Relay · 256 publishers, 256 viewers",
+        "ns",
+        "bench-rust-relay/rust/relay/rs/moq-relay/benches/session.rs::session_delivery_scale"
+        "[moq-lite-07/relays=1/publishers=256/broadcasts=1/viewers=256/watch=1/frame=64]",
+    )
+    results += row(
+        "Session model · 1 publisher, 64 viewers, 1 worker",
+        "ns",
+        "bench-rust-session/rust/net-session/rs/moq-net/benches/session.rs::session_fanout_threads[moq-lite-07/workers=1]",
+    )
+    for clip in ("screen", "zoom"):
+        results += row(
+            f"OpenH264 · {clip} (mean VMAF)",
+            "vmaf",
+            f"bench-video-quality/video-quality/encode/openh264/{clip}/vmaf_mean",
+        )
+
+    tables = ""
+    if bundles:
+        tables += (
+            "<div><table><thead><tr><th>JS first load (bytes)<th>Raw<th>Gzip<th>Brotli<th>Commit recorded (UTC)</thead>"
+            f"<tbody>{bundles}</tbody></table></div>"
+        )
+    if results:
+        tables += (
+            "<div><table><thead><tr><th>Workload<th>Result<th>Commit recorded (UTC)</thead>"
+            f"<tbody>{results}</tbody></table></div>"
+        )
+    return (
+        f"""<section id="headline"><h2>Headline Scorecard</h2>
+<p><a href="https://doc.moq.dev/benchmarks">Conditions and reproduction</a> · <a href="headline.json">headline.json</a>
+· Rust times are medians per in-memory moq-lite-07 round. All results for a commit share its recording date.</p>
+<div class="scores">{tables or "No headline measurements available."}</div></section>""",
+        samples,
+    )
+
+
 def regressions(path, commit=None, now=None, paired_path=None):
-    """Render every series' newest point against its own baseline as one static table."""
+    """Render the report and return the headline measurements used in it."""
     series = history(path)
     if not series:
         raise ValueError("no benchmark history to publish")
@@ -710,11 +800,13 @@ def regressions(path, commit=None, now=None, paired_path=None):
     # the prior measurement stays in history, but cannot trigger a new flag.
     origins = {name: data["commit"] for name, data in imports(paired_path).items()} if paired_path else {}
     stale = {name for name, point in sources.items() if point["commit"] != origins.get(name, commit)}
+    latest = {}
     flagged, sections = [], {source: [] for source in sorted(sources)}
     for name, points in sorted(series.items()):
         source = name.split("/", 1)[0]
         if points[-1]["commit"] != sources[source]["commit"]:
             continue
+        latest[name] = points[-1]
         row = {**assess(points), "name": name, "stale": source in stale}
         if row["stale"]:
             row.pop("flag", None)
@@ -735,10 +827,13 @@ def regressions(path, commit=None, now=None, paired_path=None):
                 f"{newest['commit'][:9]}, {days} days ago</span>"
             )
         parts.append(f"<details><summary>{label}</summary>{table(rows)}</details>")
-    return f"""<!doctype html>
+    headline, samples = scorecard(latest, stale)
+    return (
+        f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>MoQ benchmarks</title>
 <style>
+html{{background:#fff;color:#192b39}}
 body{{font:15px system-ui;max-width:72rem;margin:2rem auto;padding:0 1rem;line-height:1.4}}a{{color:#066fbb}}
 summary{{font-weight:600;margin:1rem 0 .3rem;cursor:pointer}}table{{border-collapse:collapse;width:100%;
 table-layout:fixed}}th,td{{padding:.1rem .5rem;text-align:right;white-space:nowrap}}th{{width:9rem}}
@@ -747,8 +842,16 @@ td:first-child{{word-break:break-all;white-space:normal;font:13px ui-monospace,m
 tr:nth-child(even){{background:#f6f6f6}}
 td{{font-variant-numeric:tabular-nums}}polyline{{fill:none;stroke:#555}}.worse{{background:#fcc}}
 .better{{background:#cec}}.muted{{color:#888;font-weight:400}}input{{font:inherit;width:100%;padding:.3rem}}
+.scores{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,33rem),1fr));gap:1rem}}
+.scores div,details{{overflow-x:auto}}.scores table{{table-layout:auto;font-size:14px;height:100%}}
+.scores th,.scores td{{width:auto;padding:.4rem}}.scores td:first-child{{font:inherit;word-break:normal}}
+.scores th{{background:#153e5a;color:white}}
+@media(max-width:32rem){{.scores th,.scores td{{padding:.3rem .15rem;font-size:12px}}
+.scores th,.scores td:last-child{{white-space:normal}}.scores a{{white-space:nowrap}}}}
 </style>
 <h1>MoQ weekly benchmarks</h1>
+{headline}
+<h2>Regression report</h2>
 <p>Weekly <a href="https://github.com/moq-dev/moq/commit/{commit}">{commit[:9]}</a>, {len(flagged)} flagged
 of {sum(map(len, sections.values())) + len(flagged)} series. Each series compares its newest point with the median
 of its previous {BASELINE}. Red is worse and green is better by more than 10% and 3 times that window's median
@@ -761,7 +864,7 @@ reproduction</a></p>
 const filter = document.getElementById('filter');
 filter.oninput = () => {{
   const query = filter.value.toLowerCase();
-  for (const row of document.querySelectorAll('tbody tr')) {{
+  for (const row of document.querySelectorAll('details tbody tr')) {{
     row.hidden = !row.cells[0].textContent.toLowerCase().includes(query);
   }}
   for (const section of document.querySelectorAll('details')) {{
@@ -770,7 +873,9 @@ filter.oninput = () => {{
 }};
 </script>
 </html>
-"""
+""",
+        samples,
+    )
 
 
 def index(path, output, commit=None, paired_path=None):
@@ -778,7 +883,9 @@ def index(path, output, commit=None, paired_path=None):
     output.mkdir(parents=True, exist_ok=True)
     if paired_path is not None:
         (output / "paired.json").write_text(paired_path.read_text())
-    (output / "index.html").write_text(regressions(path, commit, paired_path=paired_path))
+    page, samples = regressions(path, commit, paired_path=paired_path)
+    (output / "index.html").write_text(page)
+    (output / "headline.json").write_text(json.dumps(samples, indent=2) + "\n")
     # The table replaced github-action-benchmark's chart pages, whose URLs redirect to it.
     for kind in ("costs", "rates"):
         (output / kind).mkdir(exist_ok=True)

@@ -20,16 +20,14 @@ for an incremental cutover that keeps incumbent clients online.
 | Protocol | What sets the delay? | What grows with the audience? |
 | --- | --- | --- |
 | MoQ | Relays forward frames as they arrive. A viewer can show video immediately on decode (without audio) or buffer seconds of media to absorb jitter. | A MoQ relay merges matching subscriptions upstream and caches recent media. It still sends a copy to each viewer. |
-| WebRTC | Typically a fraction of a second on a good path. The codec, network route, and receiver's jitter buffer set the delay. | The sender uploads a copy per peer, or a selective forwarding unit (SFU) takes on that bandwidth and per-viewer session cost. TURN adds relay traffic when peers can't connect directly. |
-| LL-HLS | Usually a few seconds. [Apple targets two seconds or less](https://developer.apple.com/videos/play/wwdc2020/10228/). The player stays several partial segments behind live. | CDN edges cache parts and segments. Shorter parts mean more HTTP requests, and the CDN must support blocking playlist reloads. |
+| WebRTC | The codec, network route, and receiver's jitter buffer set the delay. | The sender uploads a copy per peer, or a selective forwarding unit (SFU) takes on that bandwidth and per-viewer session cost. TURN adds relay traffic when peers can't connect directly. |
+| LL-HLS | [Apple targets two seconds or less](https://developer.apple.com/videos/play/wwdc2020/10228/). The player stays several partial segments behind live. | CDN edges cache parts and segments. Shorter parts mean more HTTP requests, and the CDN must support blocking playlist reloads. |
 
-For MoQ, the [player's delay](/lib/js/watch#attributes) is only part of
-the time from camera to screen. To measure encoding through presentation
-on one machine, run `nix develop --command just bench-browser --scenarios media`
-in the [repository](https://github.com/moq-dev/moq/tree/main/bench/browser).
-The test matches frames painted in one Chromium tab to frames displayed in
-another over WebTransport. Measure your own network and devices before
-setting a latency target.
+The [player's delay](/lib/js/watch#attributes) is only part of the trip from
+camera to screen. The [MoQ benchmarks](/benchmarks) measure player startup,
+frame delay on one machine, and relay fan-out. The [weekly scorecard](https://git.moq.dev/bench/)
+tracks software costs. Neither compares protocols on your network, so test
+your target devices and routes before setting a latency budget.
 
 ## Playback and DRM
 
