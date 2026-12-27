@@ -189,7 +189,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
     "CFNumber",
     "CFString",
 ] }
-objc2-core-media = { workspace = true, features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-media = { workspace = true, features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime", "objc2-core-video"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = [
     "std",
     "bitflags",

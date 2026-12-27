@@ -2,7 +2,7 @@
 //!
 //! Backends produce frames from a foreign thread (the macOS delegate dispatch
 //! queue, or the V4L2 / Media Foundation pump thread) via the synchronous
-//! [`push`](FrameChannel::push); the encode loop consumes them with the async
+//! [`push_at`](FrameChannel::push_at); the encode loop consumes them with the async
 //! [`recv`](FrameChannel::recv). Because `recv` is a real `.await`, dropping the
 //! capture future cancels it promptly, which is what makes capture cancel-safe:
 //! the [`Stream`](super::Stream) drops, the device is released, and no
@@ -27,6 +27,22 @@ use moq_net::Timestamp;
 /// few dozen bytes, so this costs next to nothing.
 const REPEAT: Duration = Duration::from_millis(250);
 
+/// How long a live camera or screen can take to deliver its first frame.
+#[cfg(any(apple_capture, all(target_os = "linux", feature = "pipewire"), test))]
+pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Host PTS and kio count from different origins. Transfer only the age of
+/// the sample. A live frame older than the entire first-frame wait is more
+/// likely on a different clock (e.g. a PipeWire stream starting at zero).
+/// Use arrival for those samples and for missing or invalid times.
+#[cfg(any(apple_capture, all(target_os = "linux", feature = "pipewire"), test))]
+pub(super) fn captured_at(pts: Option<Duration>, host: Option<Duration>, now: Instant) -> Instant {
+	host.and_then(|host| host.checked_sub(pts?))
+		.filter(|&age| age <= FIRST_FRAME_TIMEOUT)
+		.and_then(|age| now.checked_sub(age))
+		.unwrap_or(now)
+}
+
 /// The producer/consumer rendezvous for a single capture session.
 pub(super) struct FrameChannel {
 	state: Mutex<State>,
@@ -40,8 +56,6 @@ pub(super) struct FrameChannel {
 struct Held {
 	/// `None` once [forgotten](FrameChannel::forget).
 	surface: Option<Surface>,
-	/// The latest timestamp returned, which the next frame must exceed.
-	timestamp: Timestamp,
 	/// The next change and the next still-picture repeat, respectively.
 	next: Instant,
 	repeat: Instant,
@@ -54,6 +68,8 @@ struct Pending {
 
 struct State {
 	frame: Option<Pending>,
+	/// The last timestamp delivered, including repeats.
+	last: Option<Timestamp>,
 	/// Only a repeating channel holds one.
 	held: Option<Held>,
 	#[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -62,6 +78,20 @@ struct State {
 	error: Option<Error>,
 	/// Frames replaced before the consumer reached them.
 	skipped: u64,
+}
+
+impl State {
+	/// A late sample can predate a repeat or a camera frame stamped at arrival.
+	/// Only frames the consumer actually saw constrain the next timestamp.
+	fn advance(&mut self, mut timestamp: Timestamp) -> Result<Timestamp, Error> {
+		if let Some(last) = self.last
+			&& timestamp <= last
+		{
+			timestamp = last.checked_add(Timestamp::from_micros(1).unwrap())?;
+		}
+		self.last = Some(timestamp);
+		Ok(timestamp)
+	}
 }
 
 /// How a device's own timeline maps onto this stream's.
@@ -99,6 +129,7 @@ impl FrameChannel {
 		Arc::new(Self {
 			state: Mutex::new(State {
 				frame: None,
+				last: None,
 				held: None,
 				#[cfg(any(target_os = "linux", target_os = "windows", test))]
 				native: None,
@@ -114,6 +145,7 @@ impl FrameChannel {
 
 	/// Publish the latest frame, replacing one the consumer has not reached. Safe
 	/// to call from the foreign producer thread; a no-op once closed.
+	#[cfg(any(target_os = "linux", target_os = "windows", test))]
 	pub(super) fn push(&self, frame: Surface) {
 		self.push_at(frame, Instant::now());
 	}
@@ -292,7 +324,6 @@ impl FrameChannel {
 					Some(interval),
 					Some(Held {
 						surface: Some(surface),
-						timestamp,
 						next,
 						repeat,
 					}),
@@ -300,13 +331,10 @@ impl FrameChannel {
 				{
 					if now >= *repeat {
 						// A repeat starts a fresh interval even when the consumer woke late.
-						*timestamp = past(self.at(now), *timestamp)?;
+						let surface = surface.retain().expect("only a retained surface is held");
 						*next = now.saturating_add(interval);
 						*repeat = now.saturating_add(interval.max(REPEAT));
-						return Ok(Some(Frame::new(
-							*timestamp,
-							surface.retain().expect("only a retained surface is held"),
-						)));
+						return Ok(Some(Frame::new(state.advance(self.at(now))?, surface)));
 					}
 					Some(*repeat)
 				} else {
@@ -323,17 +351,12 @@ impl FrameChannel {
 	/// Keep a copy of `frame` to repeat, if this channel repeats.
 	fn hold(&self, state: &mut State, pending: Pending, now: Instant) -> Result<Frame, Error> {
 		let Pending { mut frame, slot } = pending;
+		frame.timestamp = state.advance(frame.timestamp)?;
 		let Some(interval) = self.interval else {
 			return Ok(frame);
 		};
-		// A frame captured before a repeat was stamped, but pushed after it, would
-		// rewind the stream, so it goes just past the repeat instead.
-		if let Some(held) = &state.held {
-			frame.timestamp = past(frame.timestamp, held.timestamp)?;
-		}
 		state.held = Some(Held {
 			surface: frame.surface.retain(),
-			timestamp: frame.timestamp,
 			// Advance from the scheduled slot so timer rounding does not accumulate.
 			// A consumer that missed a whole interval starts over without a burst.
 			next: next_slot(slot, now, interval),
@@ -362,14 +385,6 @@ pub(super) fn next_slot(slot: Instant, now: Instant, interval: Duration) -> Inst
 	} else {
 		next
 	}
-}
-
-/// `timestamp`, or just past `floor` if it is not already later.
-fn past(timestamp: Timestamp, floor: Timestamp) -> Result<Timestamp, Error> {
-	if timestamp > floor {
-		return Ok(timestamp);
-	}
-	Ok(floor.checked_add(Timestamp::from_micros(1).unwrap())?)
 }
 
 #[cfg(test)]

@@ -4,6 +4,28 @@ use crate::capture::Config;
 /// `SPA_VIDEO_TRANSFER_SMPTE2084`, spelled out: PipeWire 1.0.x headers predate it.
 const SPA_VIDEO_TRANSFER_SMPTE2084: spa::sys::spa_video_transfer_function = 14;
 
+#[test]
+fn header_pts_is_monotonic_nanoseconds() {
+	let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
+	let host = Some(Duration::from_nanos(42_040_000_123));
+	let captured = header_time(Some(42_000_000_123), host, now);
+	assert_eq!(now - captured, Duration::from_millis(40));
+	for pts in [None, Some(i64::MIN), Some(-1), Some(i64::MAX)] {
+		assert_eq!(header_time(pts, host, now), now);
+	}
+	assert_eq!(header_time(Some(0), Some(Duration::from_secs(1)), now), Instant::ZERO);
+}
+
+#[test]
+fn zeroed_and_stream_relative_headers_fall_back_to_arrival() {
+	// kio's runtime clock can represent instants well before the machine booted.
+	let now = Instant::ZERO.saturating_add(Duration::from_secs(1 << 32));
+	let host = Some(Duration::from_secs(5 * 60 * 60));
+	for pts in [0, 1_000_000_000] {
+		assert_eq!(header_time(Some(pts), host, now), now);
+	}
+}
+
 /// The serialized format offer must parse back as a valid pod.
 #[test]
 fn format_offer_is_valid_pod() {

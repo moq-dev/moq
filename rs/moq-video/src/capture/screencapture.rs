@@ -33,6 +33,7 @@ use objc2_screen_capture_kit::{
 	SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
+use super::channel::FIRST_FRAME_TIMEOUT;
 use super::surface::surface_frame;
 use super::{App, Config, Cursor, Display, FrameChannel, Stream, Window};
 use crate::{Error, Size};
@@ -41,7 +42,6 @@ mod cursor;
 use cursor::{Layout, Target};
 
 const DEFAULT_FRAMERATE: u32 = 30;
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Only capture normal application windows. Layer 0 is the standard window
@@ -492,9 +492,9 @@ define_class!(
 				let status = info.as_deref().and_then(frame_status);
 				if status == Some(SCFrameStatus::Blank) || status == Some(SCFrameStatus::Suspended) {
 					self.ivars().chan.forget();
-				} else if let Some(frame) = surface_frame(sample_buffer) {
+				} else if let Some((frame, captured)) = surface_frame(sample_buffer) {
 					*self.ivars().layout.lock().unwrap() = info.as_deref().and_then(frame_layout);
-					self.ivars().chan.push(frame);
+					self.ivars().chan.push_at(frame, captured);
 				}
 			}
 		}

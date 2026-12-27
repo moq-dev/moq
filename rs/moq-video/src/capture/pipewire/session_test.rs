@@ -90,6 +90,8 @@ impl Compositor {
 		)
 		.unwrap();
 		let mut pointer = hidden();
+		// A still image already captured before any consumer opens the stream.
+		let pts = i64::try_from(monotonic().unwrap().as_nanos()).unwrap();
 		let _listener = stream
 			.add_local_listener::<()>()
 			.state_changed(move |stream, (), _, new| {
@@ -99,6 +101,7 @@ impl Compositor {
 			})
 			.param_changed({
 				let offers: Vec<_> = std::iter::once(buffers())
+					.chain([meta_offer::<MetaHeader>()])
 					.chain(cursor.is_some().then(cursor::offer))
 					.collect();
 				move |stream, (), id, param| {
@@ -116,6 +119,16 @@ impl Compositor {
 				let Some(mut buffer) = (unsafe { Dequeued::new(stream) }) else {
 					return;
 				};
+				// SAFETY: the producer owns the writable header until requeue.
+				unsafe {
+					let header = spa::sys::spa_buffer_find_meta_data(
+						(*buffer.raw).buffer,
+						spa::sys::SPA_META_Header,
+						size_of::<spa::sys::spa_meta_header>(),
+					)
+					.cast::<spa::sys::spa_meta_header>();
+					header.as_mut().expect("negotiated header").pts = pts;
+				}
 				if let Some(cursor) = &cursor {
 					if let Ok(next) = cursor.try_recv() {
 						pointer = next;
@@ -267,9 +280,13 @@ async fn a_callers_session_reopens_until_it_ends() {
 		assert_eq!(opened.load(Ordering::Relaxed), opens);
 		assert_eq!((stream.width(), stream.height()), (WIDTH, HEIGHT));
 		assert_eq!(stream.portal(), Some(&described));
-		for _ in 0..3 {
+		for index in 0..3 {
 			let frame = stream.read().await.unwrap().expect("a frame");
 			assert_eq!((frame.surface.width(), frame.surface.height()), (WIDTH, HEIGHT));
+			if index == 0 {
+				// The pre-existing picture clamps to the stream epoch, even on reopen.
+				assert_eq!(frame.timestamp.as_micros().unwrap(), 0);
+			}
 		}
 	}
 

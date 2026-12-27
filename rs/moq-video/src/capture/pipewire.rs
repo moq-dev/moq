@@ -38,9 +38,10 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use pipewire as pw;
 use pw::spa;
 use spa::buffer::DataType;
+use spa::buffer::meta::{MetaHeader, MetaVideoCrop, Metadata};
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 
-use super::channel::FrameChannel;
+use super::channel::{FIRST_FRAME_TIMEOUT, FrameChannel, captured_at};
 use super::mode::Request;
 use super::portal;
 use super::pump::Geometry;
@@ -57,12 +58,6 @@ const CHUNK_FLAG_EMPTY: i32 = 1 << 1;
 /// The producer sends the negotiated format right after the stream connects;
 /// if nothing arrives the session is broken (or the grant was revoked mid-setup).
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(10);
-/// ScreenCast compositors deliver the current content as a first frame right
-/// after negotiation, and a camera starts streaming once linked; none arriving
-/// means the session is broken, so fail `open` rather than hand the encoder a
-/// stream that will never produce (same first-frame wait as the macOS
-/// ScreenCaptureKit backend).
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn err(ctx: &str, e: impl std::fmt::Display) -> Error {
 	Error::codec(anyhow::anyhow!("{ctx}: {e}"))
@@ -751,6 +746,30 @@ impl<'a> Dequeued<'a> {
 		})
 	}
 
+	/// # Safety
+	/// `T` must have the fixed layout of the SPA metadata named by `T::META_TYPE`.
+	unsafe fn meta<T: Metadata>(&self) -> Option<&T> {
+		// SAFETY: PipeWire owns the buffer until requeue. The lookup checks
+		// the payload size and the borrow cannot outlive this dequeue.
+		unsafe {
+			let buffer = (*self.raw).buffer;
+			if buffer.is_null() {
+				return None;
+			}
+			let data = spa::sys::spa_buffer_find_meta_data(buffer, T::META_TYPE, size_of::<T>()).cast::<T>();
+			if !data.is_aligned() {
+				return None;
+			}
+			data.as_ref()
+		}
+	}
+
+	fn captured(&self) -> Instant {
+		// SAFETY: MetaHeader is a transparent wrapper around spa_meta_header.
+		let pts = unsafe { self.meta::<MetaHeader>() }.map(MetaHeader::pts);
+		header_time(pts, monotonic(), Instant::now())
+	}
+
 	fn datas_mut(&mut self) -> &mut [spa::buffer::Data] {
 		// SAFETY: `raw` is a non-null buffer dequeued from `stream` and remains
 		// out of PipeWire's pool while this wrapper owns it.
@@ -772,6 +791,22 @@ impl<'a> Dequeued<'a> {
 			generation,
 		}
 	}
+}
+
+/// The header PTS counts nanoseconds on CLOCK_MONOTONIC. SPA_TIME_INVALID
+/// and other negative values cannot name a capture time.
+fn header_time(pts: Option<i64>, host: Option<Duration>, now: Instant) -> Instant {
+	let pts = pts.and_then(|ns| u64::try_from(ns).ok()).map(Duration::from_nanos);
+	captured_at(pts, host, now)
+}
+
+fn monotonic() -> Option<Duration> {
+	let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+	// SAFETY: ts is writable storage for the clock reading.
+	if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+		return None;
+	}
+	Some(Duration::new(ts.tv_sec.try_into().ok()?, ts.tv_nsec.try_into().ok()?))
 }
 
 impl Drop for Dequeued<'_> {
@@ -1046,8 +1081,9 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				state.dmabuf_modifier = dmabuf_modifier;
 				let buffers = buffer_offer(state.dmabuf_modifier.is_some());
 				if let Some(param) = spa::pod::Pod::from_bytes(&buffers) {
-					let crop = (kind == Kind::Screen).then(crop::offer);
-					let mut params = vec![param];
+					let header = meta_offer::<MetaHeader>();
+					let crop = (kind == Kind::Screen).then(meta_offer::<MetaVideoCrop>);
+					let mut params = vec![param, spa::pod::Pod::from_bytes(&header).expect("static header pod")];
 					if let Some(bytes) = &crop {
 						params.push(spa::pod::Pod::from_bytes(bytes).expect("static crop pod"));
 					}
@@ -1119,6 +1155,8 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				let Some(mut buffer) = (unsafe { Dequeued::new(stream) }) else {
 					return;
 				};
+				// Read before conversion or transferring the buffer to a DMA-BUF lease.
+				let captured = buffer.captured();
 				if let Some(cursor) = &mut state.cursor {
 					let observed = match buffer.cursor() {
 						Some(meta) => cursor.observe(chan.now(), meta),
@@ -1273,7 +1311,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					// every visible byte fits. Only export the producer's origin.
 					if skip != 0 {
 						match inner.download_i420() {
-							Ok(frame) => chan.push(Surface::I420(frame)),
+							Ok(frame) => chan.push_at(Surface::I420(frame), captured),
 							Err(error) => tracing::warn!(%error, "dropping unreadable cropped DMA-BUF"),
 						}
 						return;
@@ -1311,7 +1349,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 						},
 						inner,
 					) {
-						Ok(frame) => chan.push(Surface::DmaBuf(frame)),
+						Ok(frame) => chan.push_at(Surface::DmaBuf(frame), captured),
 						Err(e) => tracing::warn!(error = %e, "invalid PipeWire DMA-BUF"),
 					}
 					return;
@@ -1398,7 +1436,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				};
 				match converted {
 					Ok(None) => {}
-					Ok(Some(i420)) => chan.push(Surface::I420(i420)),
+					Ok(Some(i420)) => chan.push_at(Surface::I420(i420), captured),
 					Err(e) => {
 						// Persistent (bad format), not per-frame; stop rather than spam.
 						tracing::warn!(?kind, error = %e, "frame conversion failed; stopping capture");
@@ -1863,6 +1901,24 @@ fn format_offers(framerate: crate::FrameRate) -> Vec<Vec<u8>> {
 				.map(|format| format_offer(framerate, format, false)),
 		)
 		.collect()
+}
+
+/// Request a fixed-size metadata block on each buffer.
+fn meta_offer<T: Metadata>() -> Vec<u8> {
+	use spa::pod::{Property, Value};
+
+	let obj = spa::pod::Object {
+		type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+		id: spa::param::ParamType::Meta.as_raw(),
+		properties: vec![
+			Property::new(spa::sys::SPA_PARAM_META_type, Value::Id(spa::utils::Id(T::META_TYPE))),
+			Property::new(spa::sys::SPA_PARAM_META_size, Value::Int(size_of::<T>() as i32)),
+		],
+	};
+	spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj))
+		.expect("serializing a static metadata pod cannot fail")
+		.0
+		.into_inner()
 }
 
 /// Serialize `SPA_PARAM_Buffers` for the negotiated memory representation.
