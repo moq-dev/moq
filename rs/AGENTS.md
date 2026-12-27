@@ -4,21 +4,21 @@ Generic Rust rules live in `quest context rust`.
 
 - A crate does one thing: component crates are `moq-<component>` (`hang` is the exception).
 - In public APIs, define our own types instead of re-exporting or naming types from third-party dependencies that often break compatibility (first-party workspace crates like `kio`, `kuic`, and `kongest` are exempt).
-- `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
+- `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport).
 - kuic runs `kio` and `kongest` per packet, so a change to either that kuic can run is measured under `kuic/AGENTS.md`'s Performance rule.
 - `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 - A change spanning another repository (such as moq-dev/kodecs) lands there first; then this workspace bumps to the published version.
-- `kio` is published on its own and used outside moq. Keep `kio` free of MoQ assumptions: no MoQ names, epochs, or protocol rules. Those live in `moq-net`.
+- `kio` is published on its own and used outside moq. Keep it free of MoQ assumptions: no MoQ names, epochs, or protocol rules. Those live in `moq-net`.
 - In `kio`, every `unsafe` block has tests exercising the ordering or lifetime rule it relies on.
-- Any file in `kio`, `kongest`, `moq-net`, or `moq-relay` with `verus_spec`, `verus!`, or `proof!` carries a Verus proof that only nightly checks: read `rs/kio/verify/README.md` and the crate's own `verify/` (`verify-verus/` in `moq-net`) before editing it.
+- Any file in `kio`, `kongest`, `moq-net`, or `moq-relay` with `verus_spec`, `verus!`, or `proof!` carries a Verus proof that only nightly checks: read the crate's `verify/` README when present (`rs/kio/verify/README.md`, `rs/moq-net/verify-verus/README.md`, or `rs/moq-relay/verify/README.md`) before editing it.
 
 # Producer / Consumer & Async (`kio`)
 
 - A `Producer` writes and any number of `Consumer`s read via `kio` (clones share state, last drop closes: cleanly once finished, as dropped otherwise; a group's `abort()` gives it up with `Cancel`, and nothing public closes a track or group with a custom error). A consumer never keeps its producer or parent alive; a parked clone keeping something alive is a bug.
 - A track dropped unfinished ends its readers with `Dropped` by design (a request-served one may renew instead), or `Unroutable` once its broadcast closed, and a group left open by that teardown reads `Dropped` too. Otherwise group/frame consumers seeing `Dropped` is a bug (find the unfinished producer drop); lifecycle watchers like `track::Demand` return `Dropped` after `close()` by design.
 - New logic is `poll_*(&kio::Waiter) -> Poll<...>` with `#[cfg_attr(feature = "async", kio::wrapper)]` (document what it resolves to, not registration). `poll_x` and its async `x` behave the same. Builds without `async` compile no coroutines (`just rs coroutines`).
-- Fixed-order multi-wait `poll_*` uses `#[kio::machine]` with `wait!`; hand-write when waits sit in loops/branches or yield multiple times. Libraries use `kio`, never `tokio::spawn`, `select!`, `tokio::sync`, or `pin!` inside `kio::wait` (single-value channels are a smell).
+- Fixed-order multi-wait `poll_*` uses `#[kio::machine]` with `wait!`; hand-write when waits sit in loops/branches or yield multiple times. Libraries use `kio`, never `select!`, `tokio::sync`, or `pin!` inside `kio::wait` (single-value channels are a smell).
 
 # MoQ-Specific Conventions & Testing
 

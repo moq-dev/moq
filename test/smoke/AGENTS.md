@@ -2,7 +2,7 @@ Cross-language interop smoke for the *published* MoQ packages; `test/interop` co
 
 # Required
 
-- Install the published artifact each cell claims to test, at latest, with no lock files (`freshness.sh` enforces this). The one pin is npm `playwright`, matching the flake's `PLAYWRIGHT_VERSION`; bump both together.
+- The one pin is npm `playwright`, matching the flake's `PLAYWRIGHT_VERSION`; bump both together.
 - `moq-relay` and `moq` come from a channel (PATH, `RELAY_BIN`/`CLI_BIN`, `just nix-channel`, or `clients/docker`), never from the harness.
 - Every other client installs from its official registry. The Kotlin client takes `dev.moq` only from maven.moq.dev (the newest stable wrapper and bindings, including the newest `moq-ffi-v*` release) and other dependencies from Google's Maven Central mirror, since Central blocks shared runner IPs.
 - A red cell is the result. Retry only transient registry and release downloads; a client that failed to exchange media gets no retry, longer timeout, or skip. Fix the package at its source.

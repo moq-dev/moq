@@ -31,6 +31,3 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Trim root and nested AGENTS.md, REVIEW.md, RELEASE.md, and CONTRIBUTING.md](/quest/0.22.x/agent-prose/trim-instructions.md) - parallel prose cleanup

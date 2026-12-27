@@ -30,9 +30,7 @@ The one exception is the maintainer's pre-release merge of `release` into `main`
 PRs into `release` land through its merge queue as merge commits, so a cut keeps `main`'s history.
 
 - Use conventional-commit subjects (`feat(watch): ...`, `fix: ...`, `chore: ...`, `docs: ...`)
-- Never commit binaries or build artifacts (`.a`, `.so`, `.dylib`, `.dll`, wheels).
-- Keep other binary files, such as images and fixtures, under 500 KiB; list an unavoidable exception in `sh/large-files.allow` with a reason.
-- Nix packages read the checked-in manifests and `Cargo.lock` directly through `rustPlatform.importCargoLock`. There is no generated per-crate plan to refresh. `quest land` can still refresh standalone `Cargo.lock` files after a queue drop (`quest.toml`'s `[land.generated]`), while the root lock and `workspace-hack` remain reviewed inputs. Pin every git dependency to its full 40-character `rev` so a moved pin never reuses a stale source.
+- `quest land` can still refresh standalone `Cargo.lock` files after a queue drop (`quest.toml`'s `[land.generated]`), while the root lock and `workspace-hack` remain reviewed inputs.
 
 # Local feedback
 
@@ -43,13 +41,12 @@ Use `just rs fast <crate> [filter]` for a package-scoped Rust inner loop and `ju
 If you're an outside contributor proposing a new feature or a change to the public API or wire format, please [open an issue](https://github.com/moq-dev/moq/issues/new) first so we can discuss the approach.
 For bug fixes or work already tracked in [`quest/`](quest/), you can open a PR directly.
 
-Keep the body short and structured, not narrated.
-Have at least these sections:
+Keep the body short and structured, following `quest context pr`:
 
-- **Problem**: a summary of the problem and why this PR is needed.
-- **Approach**: a summary of the approach taken to solve the problem.
-- **Impact**: a bullet point for every public API/wire change made. A breaking one says how to migrate, and the PR title marks it with `!` (`feat(net)!: ...`). A behavior change alone takes no `!`.
-- **Alternatives**: any alternative approaches considered.
+- **Validation**: checks and verification run, and for nontrivial changes the assumption that makes them safe and how far you proved it.
+- **Models**: keep `Size:` here; add no `Implementer:` line.
+- **Caused by**: for fixes and redos, name the culprit PR with `quest pr caused-by`, verified by blame, or say why none caused it.
+- **Impact**: list every public API or wire change. For a break, explain migration and mark the PR title with `!` (`feat(net)!: ...`). A behavior change alone takes no `!`.
 - **Follow-ups**: any issues encountered or quests created.
 
 When taking over someone else's PR, push commits on top of theirs so they keep credit; if their fork blocks maintainer edits, open a new PR carrying their commits.

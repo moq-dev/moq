@@ -152,7 +152,7 @@ npx -y skills add moq-dev/moq --yes
 
 ## Stability
 
-`release` is the stable branch that gets published; `main` is the development trunk where breaking API changes land between releases. Every package follows [semver](https://semver.org) (a breaking API change bumps the first nonzero version number, e.g. `1.2.0` to `2.0.0` or `0.3.1` to `0.4.0`), and breaking wire changes are rare. See [Upgrade](https://doc.moq.dev/setup/upgrade) for migration guides.
+`release` is the stable branch that gets published; `main` is the development trunk. `version.json`'s phase rejects published API breaks during `additive` and permits them during `breaking`. Every package follows [semver](https://semver.org) (a breaking API change bumps the first nonzero version number, e.g. `1.2.0` to `2.0.0` or `0.3.1` to `0.4.0`), and breaking wire changes are rare. See [Upgrade](https://doc.moq.dev/setup/upgrade) for migration guides.
 
 ## Contributing
 

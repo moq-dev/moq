@@ -21,7 +21,7 @@ Steps:
      - Dated manual/release runs of relay scale & operator sizing (`bench/run.sh`, `bench-profile heap idle`, `relay_sim::slow_viewer_isolation`, `relay_reconnect_burst`, `.github/release-perf.md` / `bench/history/release-perf.md`).
      - Dated manual run of browser glass-to-glass latency & TTFF (`just bench-browser --scenarios media`, `bench/browser/page/media.ts`).
      - Live-tracked first-load browser JS bundle sizes and native binary sizes (`sh/size/bundles.ts`, linking `git.moq.dev/bench/`, noting lazy-loaded `@moq/libav` and `cmaf`).
-   - Follow `doc/AGENTS.md` rules: state conditions with every claim and describe only what ships.
+   - Follow `quest context docs` rules: state conditions with every claim and describe only what ships.
 3. **Link from `doc/concept/use-case/compare.md`, `doc/setup/prod.md`, and `README.md`**:
    - Replace unquantified latency/scale claims with links to `doc/benchmarks.md` and `https://git.moq.dev/bench/`.
    - Verify with `just ci` and `python3 sh/gh/bench-report.test.py`.
