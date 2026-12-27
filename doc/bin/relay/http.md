@@ -45,16 +45,36 @@ The same probes as on the public listener, for checks that stay off the public p
 
 ### GET /metrics
 
-Prometheus OpenMetrics text. Setting `[internal]` enables `stats.mode = "aggregate"` by default (all tiers combined under `tier=""`); set `stats.mode = "full"` to keep tiers separate.
+Prometheus OpenMetrics text. Setting `[internal]` enables `stats.mode = "aggregate"` by default (all tiers combined under `tier=""`); set `stats.mode = "full"` to keep tiers separate, up to [`stats.max_tiers`](/bin/relay/config#stats).
 
 Key metrics to watch and alert on:
 
 - **Traffic & sessions**: payload bytes/frames/groups, `moq_relay_sessions_connected{tier,state="active"|"idle"}`, `moq_relay_wire_tx_bytes_total` / `rx`, `moq_relay_wire_lost_bytes_total`, and `moq_relay_stale_bytes_total` (dropped past latency budget).
+- **Timeliness & loss**: how late media runs and what never arrived; see [below](#timeliness-and-loss).
 - **Cache**: `moq_relay_cache_used_bytes`, `moq_relay_cache_pinned_bytes`, and `moq_relay_cache_capacity_bytes`.
 - **Health & errors**: `moq_relay_accept_failures_total`, `moq_relay_sessions_refused_total{reason}` (`reason="limit"` counts clients past a session limit), `moq_relay_sessions_failed_total{kind}`, `moq_relay_draining_sessions`, and `moq_relay_panics_total`.
 - **TLS certificates**: `moq_relay_tls_certificate_not_after_seconds{listener,index,name}` is each served certificate's expiry in Unix seconds, and `moq_relay_tls_reload_failures_total{listener}` counts reloads that failed and kept the old certificate. `listener` is `quic`, `https`, or `cluster` (`tcp` when TLS over TCP runs without QUIC), and `index` is the certificate's place in the config. An expired certificate is still served, with a warning in the log. Alert before expiry with `moq_relay_tls_certificate_not_after_seconds - time() < 7 * 86400`. The counter follows file changes, not rotations: writing files in place, or the certificate and key one at a time, can count failures before the reload succeeds. Certificates an embedder's custom resolver serves are not listed.
 - **Flow control & routing**: `moq_relay_credit_stalls_total`, `moq_relay_cwnd_blocked_microseconds_total`, and `moq_relay_route_*` counters for cluster health.
 - **Build**: `moq_relay_build_info{version}` is always `1`; join on it to compare versions during a rollout.
+
+#### Timeliness and loss
+
+| Series | Counts |
+| --- | --- |
+| `moq_relay_egress_lag_bytes{tier}` | Histogram of live bytes produced for each viewer, by how many seconds its last acknowledged frame trails the live edge. Only transports that report acknowledgments. |
+| `moq_relay_ingress_drift_bytes{tier}` | Histogram of live bytes received, by how many seconds late each frame arrived against its track's best pace over the last 60 s. |
+| `moq_relay_dropped_bytes_total{tier,role}` | Payload written to a viewer but still unacknowledged when its group stream ended. |
+| `moq_relay_dropped_frames_total{tier,role}` | Frames with any such payload. |
+| `moq_relay_dropped_groups_total{tier,role}` | Groups with any such payload. |
+| `moq_relay_ingress_timestamp_regressions_total{tier}` | Live frames received with a timestamp below the previous group's newest: the publisher's timeline went backwards. |
+
+`dropped` is media the relay sent and the viewer never confirmed; `moq_relay_stale_*` is media it skipped without sending. Only `role="publisher"` (egress) counts drops, and datagrams never do.
+
+Both histograms weigh by bytes, not frames: `_count` is bytes, and `le` is in seconds (`0.05`, `0.1`, `0.25`, `0.5`, `1.0`, `2.0`, `5.0`, `+Inf`). `_sum` is in byte-seconds and counts every byte at its bucket's lower bound (`0` for the first bucket, `5` for the last), so `_sum / _count` is a floor on the average delay, not the average: a relay whose bytes all lag under 50 ms reports `0`. Alert on a share of bytes instead, such as the share lagging a second or more:
+
+```promql
+1 - sum(rate(moq_relay_egress_lag_bytes_bucket{le="1.0"}[5m])) / sum(rate(moq_relay_egress_lag_bytes_count[5m]))
+```
 
 ### GET /sessions
 

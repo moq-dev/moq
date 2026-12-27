@@ -604,6 +604,12 @@ fn cross_section_settings_are_refused() {
 	);
 	refuse("[stats]\nroots = true\n", "--stats-roots requires --stats-enabled");
 	resolve("[stats]\nenabled = true\nroots = true\n");
+	for mode in ["off", "aggregate", "full"] {
+		refuse(
+			&format!("[stats]\nmode = \"{mode}\"\nmax_tiers = 0\n"),
+			"stats.max_tiers must be at least 1",
+		);
+	}
 
 	// A setting only a dialed peer or API reads is refused with none to read it.
 	refuse(
@@ -1105,6 +1111,46 @@ fn merging_a_file_keeps_programmatic_settings() {
 		config.quic.congestion_control,
 		Some(moq_tokio::quic::CongestionControl::Cubic)
 	);
+}
+
+/// The tier limit follows CLI > file > the embedder's registry > 64, and every tier up to it
+/// is admitted.
+#[test]
+fn stats_max_tiers_sets_the_registry_limit() {
+	use moq_net::{Path, stats::Tier};
+	if !clean().isolate() {
+		return;
+	}
+	// The number of tiers a cluster built from `config` admits, trying up to 200.
+	let admitted = |config: Config| {
+		let options = cluster::Options::default().with_stats(config.stats);
+		let (cluster, _driver) = cluster::Cluster::new(options).unwrap();
+		(0..200)
+			.filter(|i| {
+				let tier = Tier::new(Path::new(&format!("tier-{i}")).unwrap());
+				cluster.stats.try_tier(tier).is_some()
+			})
+			.count()
+	};
+	let full = "[stats]\nmode = \"full\"\n";
+	let file = "[stats]\nmode = \"full\"\nmax_tiers = 100\n";
+	assert_eq!(admitted(load(full, &[]).unwrap()), 64);
+	assert_eq!(admitted(load(file, &[]).unwrap()), 100);
+	assert_eq!(admitted(load(file, &["--stats-max-tiers", "80"]).unwrap()), 80);
+
+	let mut embedded = load(full, &[]).unwrap();
+	embedded.stats.registry.max_tiers = 7;
+	assert_eq!(admitted(embedded.clone()), 7);
+	embedded.stats.max_tiers = Some(9);
+	assert_eq!(admitted(embedded), 9);
+
+	for invalid in ["-1", "many", "99999999999999999999"] {
+		assert!(
+			load(full, &[&format!("--stats-max-tiers={invalid}")]).is_err(),
+			"{invalid}"
+		);
+	}
+	assert!(load("[stats]\nmax_tiers = -1\n", &[]).is_err());
 }
 
 #[test]

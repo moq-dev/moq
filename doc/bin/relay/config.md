@@ -233,7 +233,16 @@ node = "sjc/1"                       # Node label for clustered stats.
 depth = 1                            # Bucket tracks by first N path segments.
 linger = "5m"                        # Keep empty bucket tracks listed this long.
 roots = false                        # Also publish isolated per-root stats under <root>/<prefix>.
+max_tiers = 64                       # Most distinct named tiers until restart, at least 1 (full mode only).
 ```
+
+Each tier name takes one of `max_tiers` slots, `--cluster-tier` at startup and a grant's `tier` on first use, and keeps it until the relay restarts, even once nothing uses that tier. When every slot is taken:
+
+- A new session whose grant names a new tier is refused as forbidden, and `/announced` and `/fetch` answer `403`.
+- A live session whose grant moves to a new tier on `revalidate` is closed.
+- Tiers that already have a slot, and grants with no tier, keep working.
+
+The relay logs `stats tier limit reached` once, and counts refusals in `moq_relay_sessions_refused_total{reason="forbidden"}`. Use tiers for a small fixed set such as billing classes or regions, and `label` for anything per customer. To fit more tiers, raise `max_tiers` (`--stats-max-tiers`, `MOQ_STATS_MAX_TIERS`) and restart. Each one adds its own series to [`/metrics`](/bin/relay/http#get-metrics).
 
 See [Stats](/concept/stats) for track schemas and [`moq-stats`](https://docs.rs/moq-stats) to consume them.
 
