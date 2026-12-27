@@ -2,7 +2,7 @@ Using MoQ in your own project? Follow `skills/moq/SKILL.md`; the rest is for con
 
 # Context
 
-Start with [doc/setup/repository.md](doc/setup/repository.md) and trust this checkout's source over published references.
+Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md](VISION.md) for direction, and trust this checkout's source over published references.
 
 # Required
 
@@ -24,7 +24,6 @@ Start with [doc/setup/repository.md](doc/setup/repository.md) and trust this che
 
 - PRs target `main`. In `additive`, `just api-diff --deny --changed=BASE` rejects published API breaks; `breaking` permits them. `release` is what ships (`RELEASE.md`).
 - Never break or drop published wire versions. Unpublished `-wip` versions may change, and the newest and previous relay releases must interoperate during rollouts. Mark temporary non-wire migration shims for deletion at the next bump.
-- Ask before work a large live-media platform would not use (robotics, AI agents, P2P, or app services). `kixel-net`'s shared transport, routing, and tunnel foundation is in scope.
 - Prefer `kodecs-*` crates in `moq-dev/kodecs` for media protocols.
 - `just check` and `just fix` cover the branch diff. Use the root flake's default dev shell, skipping nested `nix develop --command` when `$QUEST_DEV_SHELL` is this checkout's root and `flake.*`/`rust-toolchain.toml` are unchanged since the shell started; enter any other shell a command calls for.
 
