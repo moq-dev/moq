@@ -67,7 +67,13 @@ function world({
 	const saved = GLOBALS.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
 	const win = new EventTarget();
 	const doc = Object.assign(new EventTarget(), { hidden: false });
-	const nav = { onLine: true };
+	const connection = Object.assign(new EventTarget(), {
+		type: "wifi" as string | undefined,
+		effectiveType: "4g",
+		downlink: 10,
+		rtt: 0,
+	});
+	const nav = { onLine: true, connection };
 	const stub = (name: (typeof GLOBALS)[number], value: unknown) =>
 		Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 
@@ -117,6 +123,7 @@ function world({
 		win,
 		doc,
 		nav,
+		connection,
 		answer,
 		/** What the relay publishes, and what it hears of the page's. */
 		origin,
@@ -731,7 +738,7 @@ test("page: hiding keeps a dial under way, and freezing aborts it", async () => 
 	expect(net.dials).toHaveLength(2);
 });
 
-test("page: returning wakes a pending backoff and leaves a live session alone", async () => {
+test("page: returning wakes a pending backoff and hands over a live session", async () => {
 	for (const wake of ["online", "visibilitychange"] as const) {
 		using net = world();
 		const reload = net.reload({ backoff: { ...constant(10_000), healthy: ms(1000) } });
@@ -743,9 +750,16 @@ test("page: returning wakes a pending backoff and leaves a live session alone", 
 		expect(await net.until(() => reload.status.peek() === "connected")).toBe(0);
 		const session = reload.established.peek();
 		fire();
-		for (let i = 0; i < 5; i++) await yieldNow();
-		expect(net.dials).toHaveLength(2);
-		expect(reload.established.peek()).toBe(session);
+		if (wake === "online") {
+			await net.until(() => net.dials[1]?.closed === true);
+			expect(net.dials).toHaveLength(3);
+			expect(reload.status.peek()).toBe("connected");
+			expect(reload.established.peek()).not.toBe(session);
+		} else {
+			for (let i = 0; i < 5; i++) await yieldNow();
+			expect(net.dials).toHaveLength(2);
+			expect(reload.established.peek()).toBe(session);
+		}
 	}
 });
 
@@ -762,6 +776,152 @@ test("page: online restarts a hanging dial within the retry window, and nothing 
 	net.win.dispatchEvent(new Event("online"));
 	for (let i = 0; i < 5; i++) await yieldNow();
 	expect(net.dials).toHaveLength(dialed);
+});
+
+test("network interface changes hand over a live session, while transport metrics do not", async () => {
+	using net = world();
+	const reload = net.reload();
+	await net.until(() => reload.status.peek() === "connected");
+
+	net.connection.downlink = 1;
+	net.connection.rtt = 250;
+	net.connection.effectiveType = "3g";
+	net.connection.dispatchEvent(new Event("change"));
+	await net.clock.advance(ms(1000));
+	expect(net.dials).toHaveLength(1);
+
+	net.connection.type = "cellular";
+	net.connection.dispatchEvent(new Event("change"));
+	expect(await net.until(() => net.dials[0]?.closed === true)).toBe(0);
+	expect(reload.status.peek()).toBe("connected");
+	expect(net.dials).toHaveLength(2);
+});
+
+test("network interface changes restart a dial and wake a retry backoff", async () => {
+	using net = world({ answer: (dial) => (dial === 0 ? "hang" : "serve") });
+	const reload = net.reload({ backoff: constant(10_000) });
+	await net.until(() => net.dials.length === 1);
+
+	net.connection.type = "cellular";
+	net.connection.dispatchEvent(new Event("change"));
+	await net.until(() => net.dials.length === 2);
+	expect(net.dials[0]?.closed).toBe(true);
+	await net.until(() => reload.status.peek() === "connected");
+
+	await net.drop(reload);
+	expect(net.dials).toHaveLength(2);
+	net.connection.type = "wifi";
+	net.connection.dispatchEvent(new Event("change"));
+	expect(await net.until(() => reload.status.peek() === "connected")).toBe(0);
+	expect(net.dials).toHaveLength(3);
+});
+
+test("an offline interface change waits for online before handing over", async () => {
+	using net = world();
+	const reload = net.reload();
+	await net.until(() => reload.status.peek() === "connected");
+
+	net.connection.type = "none";
+	net.nav.onLine = false;
+	net.connection.dispatchEvent(new Event("change"));
+	await net.clock.advance(ms(1000));
+	expect(net.dials).toHaveLength(1);
+
+	net.connection.type = "cellular";
+	net.nav.onLine = true;
+	net.connection.dispatchEvent(new Event("change"));
+	await net.until(() => net.dials[0]?.closed === true);
+	net.win.dispatchEvent(new Event("online"));
+	await net.clock.advance(ms(1000));
+	expect(net.dials).toHaveLength(2);
+});
+
+test("a network handover signer refusal leaves the serving session in place", async () => {
+	using net = world();
+	const tokens = net.own(new Dials());
+	const reload = net.reload({ tokens });
+	defined(await net.clock.drive(tokens.next())).present([]);
+	await net.until(() => reload.status.peek() === "connected");
+	await net.clock.advance(ms(1000));
+	const session = reload.established.peek();
+	net.connection.type = "cellular";
+	net.connection.dispatchEvent(new Event("change"));
+	const refusal = new Error("network still settling");
+	defined(await net.clock.drive(tokens.next())).fail(refusal);
+	const retry = defined(await net.clock.drive(tokens.next()));
+	expect(retry.failure).toBe(refusal);
+	expect(reload.error.peek()).toBeUndefined();
+	expect(reload.established.peek()).toBe(session);
+	expect(reload.status.peek()).toBe("connected");
+
+	retry.present([]);
+	await net.until(() => reload.established.peek() !== session && reload.status.peek() === "connected");
+});
+
+test("a signer refusal after a peer's GOAWAY stops the connection", async () => {
+	using net = world();
+	const tokens = net.own(new Dials());
+	const reload = net.reload({ tokens });
+	defined(await net.clock.drive(tokens.next())).present([]);
+	await net.until(() => reload.status.peek() === "connected");
+	await net.clock.advance(ms(1000));
+
+	await sendGoaway(defined(net.dials[0]?.quic), "");
+	const replacement = defined(await net.clock.drive(tokens.next()));
+	expect(reload.status.peek()).toBe("connected");
+	const refusal = new Error("signed out");
+	replacement.fail(refusal);
+	await net.clock.advance(Duration.ZERO);
+	expect(reload.error.peek()).toBe(refusal);
+	expect(reload.status.peek()).toBe("disconnected");
+});
+
+test("a Network Information value without events does not break Reload", () => {
+	using net = world();
+	net.stub("navigator", { onLine: true, connection: { type: "wifi" } });
+	const reload = net.reload({ enabled: false });
+	reload.close();
+});
+
+test("a second network handover retires a stale predecessor before dialing", async () => {
+	using net = world();
+	const reload = net.reload({ goaway: { handover: ms(10_000) } });
+	await net.until(() => reload.status.peek() === "connected");
+	await net.clock.advance(ms(1000));
+	const first = defined(reload.established.peek());
+	busy(first, net.origin);
+
+	net.connection.type = "cellular";
+	net.connection.dispatchEvent(new Event("change"));
+	await net.until(() => reload.established.peek() !== first && reload.status.peek() === "connected");
+	// The replacement is healthy, but the old reader still holds its ten-second window.
+	await net.clock.advance(ms(1000));
+	expect(net.dials[0]?.closed).toBe(false);
+	const second = defined(reload.established.peek());
+
+	net.connection.type = "wifi";
+	net.connection.dispatchEvent(new Event("change"));
+	expect(await net.until(() => reload.established.peek() !== second && reload.status.peek() === "connected")).toBe(0);
+	expect(net.dials).toHaveLength(3);
+});
+
+test("an online transition on Network Information wakes a backoff without window online", async () => {
+	using net = world();
+	net.connection.type = undefined;
+	const reload = net.reload({ backoff: constant(10_000) });
+	await net.until(() => reload.status.peek() === "connected");
+	await net.drop(reload);
+	expect(net.dials).toHaveLength(1);
+
+	net.nav.onLine = false;
+	net.win.dispatchEvent(new Event("offline"));
+	for (let i = 0; i < 5; i++) await yieldNow();
+	expect(net.dials).toHaveLength(1);
+
+	net.nav.onLine = true;
+	net.connection.dispatchEvent(new Event("change"));
+	expect(await net.until(() => reload.status.peek() === "connected")).toBe(0);
+	expect(net.dials).toHaveLength(2);
 });
 
 const background = [200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 30_000, 30_000];
@@ -804,14 +964,24 @@ test("page: closing removes every listener", () => {
 	using net = world();
 	const signals: (AbortSignal | undefined)[] = [];
 	const types: string[] = [];
-	for (const target of [net.win, net.doc]) {
+	for (const target of [net.win, net.doc, net.connection]) {
 		target.addEventListener = (type: string, _listener: unknown, options?: boolean | AddEventListenerOptions) => {
 			types.push(type);
 			signals.push(typeof options === "object" ? options.signal : undefined);
 		};
 	}
 	const reload = net.reload({ enabled: false });
-	const expected = ["pagehide", "pageshow", "unload", "online", "freeze", "resume", "visibilitychange"];
+	const expected = [
+		"pagehide",
+		"pageshow",
+		"unload",
+		"online",
+		"offline",
+		"freeze",
+		"resume",
+		"visibilitychange",
+		"change",
+	];
 	expect(types).toEqual(expect.arrayContaining(expected));
 	expect(signals.every((signal) => signal?.aborted === false)).toBe(true);
 	reload.close();

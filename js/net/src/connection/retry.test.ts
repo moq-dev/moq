@@ -172,8 +172,9 @@ for (const failure of ["unreachable", "refusing", "closing"] as const) {
 			expect(connection.status.peek()).toBe("connected");
 			expect(connection.error.peek()).toBeUndefined();
 
-			// A live session has nothing to retry.
-			for (const name of ["online", "visible"]) expect(await dialed(defined(returns[name])), name).toBe(0);
+			// An online event may confirm an interface handoff even while the session remains live.
+			expect(await dialed(defined(returns.online)), "online").toBe(1);
+			expect(await dialed(defined(returns.visible)), "visible").toBe(0);
 			expect(await dialed(() => connection.retry())).toBe(0);
 		} finally {
 			connection.close();

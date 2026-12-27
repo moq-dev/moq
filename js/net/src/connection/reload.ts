@@ -41,6 +41,11 @@ const HANDOVER = Symbol("handover");
 
 type Live = { connection: Opened; connected: Instant };
 
+/** The optional browser Network Information API used to observe interface changes. */
+type NetworkInformation = EventTarget & { readonly type?: string };
+
+type BrowserNavigator = { readonly onLine?: boolean; readonly connection?: NetworkInformation };
+
 /**
  * A session the peer sent GOAWAY on or we left, and the redirect its peer named while a
  * replacement serves.
@@ -84,7 +89,8 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * refused GOAWAY redirect stops the current URL sooner. A new URL or a disable/re-enable starts another sequence.
  * Tokens from {@link Dials} fail fast the same way, with the failure on the connection's `error`
  * rather than a dial; once a session was established, each redial asks the app, which reads why
- * the last one failed on {@link Dial.failure} and stops the URL by failing the dial.
+ * the last one failed on {@link Dial.failure} and stops the URL by failing the dial, unless a
+ * session still serves during a voluntary handover.
  *
  * A GOAWAY off a session that outlived {@link Backoff.healthy} migrates at once, unless it
  * sends the connection back to an endpoint that already redirected it elsewhere and the
@@ -96,9 +102,9 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * and stops retrying until it is visible again, keeping a URL that gave up stopped.
  * When hidden or offline, retries that attempt WebTransport default to a longer delay cap
  * to avoid exhausting the browser's handshake budget. A wait in progress ends early when the browser
- * comes back `online`, which also resets the delay to {@link Backoff.initial}, or when the
- * page becomes visible; an in-flight dial also restarts on `online`, while a simple hide/show
- * preserves it. The timeout still applies in every case.
+ * comes back `online` or reports a new network interface, resetting the delay to
+ * {@link Backoff.initial}. These events also restart an in-flight dial or request a replacement
+ * for a live session. Becoming visible only wakes a wait. The retry timeout still applies.
  */
 export type Backoff = {
 	/**
@@ -562,18 +568,42 @@ export class Reload {
 			};
 			this.#suspension.event(doc, "resume", resume);
 			this.#suspension.event(doc, "visibilitychange", resume);
-			// Wake a pending retry backoff or restart a stale in-flight dial when the browser
-			// regains network connectivity, resetting the escalated delay while keeping the retry
-			// deadline intact.
+			// Chromium can report the same recovery through Network Information before
+			// window's online event. Don't cancel the replacement we just started.
+			const nav = globalThis.navigator as BrowserNavigator | undefined;
+			const network = nav?.connection;
+			let type = network?.type;
+			let offline = nav?.onLine === false || type === "none";
+			let recovered = false;
 			this.#signals.event(win, "online", () => {
-				if (this.#wake) {
-					this.#delay = undefined;
-					this.#wake();
-				} else {
-					this.#redial();
-				}
+				offline = false;
+				type = network?.type;
+				if (!recovered) this.#networkChanged();
+				recovered = false;
 				this.#returned();
 			});
+			this.#signals.event(win, "offline", () => {
+				offline = true;
+				recovered = false;
+			});
+			if (typeof network?.addEventListener === "function") {
+				this.#signals.event(network, "change", () => {
+					const next = network.type;
+					if (nav?.onLine === false || next === "none") {
+						offline = true;
+						recovered = false;
+						return;
+					}
+					// Only a change of interface or a return online counts. Throughput,
+					// RTT and effectiveType can all change on the same path.
+					if (offline || (next !== undefined && next !== type)) {
+						this.#networkChanged();
+						recovered = true;
+					}
+					offline = false;
+					type = next;
+				});
+			}
 			// Nothing would run to finish a drain begun before the page went away either.
 			this.#suspension.run((effect) => {
 				if (!effect.get(this.#suspended)) return;
@@ -748,7 +778,14 @@ export class Reload {
 						if ("refused" in signed) {
 							this.#setDialing(false);
 							attempt.record("connect_failed", "signer refused dial");
-							this.#giveUp(signed.refused, "manual");
+							// A voluntary handover can retry while the old session serves.
+							// A required dial, including a peer's GOAWAY, still stops.
+							const previous = this.established.peek();
+							if (previous && previous.draining.peek() === undefined) {
+								this.#retry(effect, undefined, signed.refused);
+							} else {
+								this.#giveUp(signed.refused, "manual");
+							}
 							return;
 						}
 						// A probe's dial signed its own set too, which `answered()` judges from here.
@@ -1209,6 +1246,22 @@ export class Reload {
 		this.#tick.update((prev) => prev + 1);
 	}
 
+	// React to a browser-confirmed network recovery or interface transition. A pending backoff or
+	// dial is woken/restarted, while an established session gets a make-before-break handover.
+	#networkChanged(): void {
+		if (this.#suspended.peek()) return;
+		if (this.#wake) {
+			this.#delay = undefined;
+			this.#wake();
+		} else if (this.#dialing) {
+			this.#redial();
+		} else if (this.established.peek()) {
+			// Don't wait for a previous interface's drain window before moving again.
+			if (this.#draining && this.#draining.connection !== this.established.peek()) this.#endDraining();
+			this.handover();
+		}
+	}
+
 	// The one derivation of status: serving, else dialing, else neither. A drained predecessor
 	// serves until it retires, so its replacement's dial reads as connected.
 	#report(): void {
@@ -1427,7 +1480,6 @@ export class Reload {
 	 * @internal
 	 */
 	// quest/0.24/connection-credential-switch.md calls it.
-	// fallow-ignore-next-line unused-class-member
 	handover(): void {
 		if (this.#closed.peek() !== undefined) return;
 		if (!this.#dialing && !this.established.peek()) return;
