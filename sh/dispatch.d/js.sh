@@ -21,9 +21,13 @@ module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|
 # Root Nix inputs own the browser version every npm Playwright pin matches.
 # JS package builds replace js/*/dist/, which fallow resolves js/*/test-dts/*.ts
 # imports against, so `just js dead-code` takes the dist lock.
-module js '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web|relay-free)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js '^(LICENSE-(APACHE|MIT)$|vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
-module js_test '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web|relay-free)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+# Type-check the root README's fences without the package builds and tests js runs, which
+# checks them too when a diff selects it.
+module js_snippets '^README\.md$' \
+    tools='bun python3 uv' lane=js_dist
+module js_test '^(LICENSE-(APACHE|MIT)$|vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_test
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
@@ -72,6 +76,10 @@ check_js() {
         if [[ -n "$all" ]]; then MOQ_DOC_FULL_BUILD=1 run just js check-changed "$js_list"; else run just js check-changed "$js_list"; fi
         run python3 doc/lib/snippets/check.py ts
     fi
+}
+check_js_snippets() {
+    run just js install frozen
+    run python3 doc/lib/snippets/check.py ts
 }
 fix_js() { run just js fix-changed "$js_list"; }
 test_js_test() { if cached; then task --only js-test; else run just js test-changed "$js_list"; fi; }

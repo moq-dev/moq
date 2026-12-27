@@ -33,5 +33,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Trim root and nested AGENTS.md, REVIEW.md, RELEASE.md, and CONTRIBUTING.md](/quest/0.22.x/agent-prose/trim-instructions.md) - parallel governance prose trim
 - [Repository layout, tooling, and boundary cleanup](/quest/0.24/repo-layout/README.md) - subsequent `sdk/` directory layout cleanup

@@ -139,6 +139,14 @@ impl Endpoint {
 		})
 	}
 
+	/// Set the socket's path MTU discovery capability for new dials and pending accepts.
+	///
+	/// As in [`Self::new`], pass `true` only if the socket prevents IP fragmentation.
+	/// On rebind, also call [`Connection::set_allow_mtud`] on each live connection.
+	pub fn set_allow_mtud(&mut self, allow_mtud: bool) {
+		self.allow_mtud = allow_mtud;
+	}
+
 	/// The rustls provider every connection's TLS must be built on
 	///
 	/// Build dial configs from this handle: [`connect`](Self::connect) refuses one on another.
@@ -997,6 +1005,8 @@ impl Endpoint {
 				self.register_connection(ch, init_cid, loc_cid, pref_addr_cid, addresses, Side::Server);
 				trace!(id = ch.0, icid = %init_cid, "new connection");
 				let mut conn = *conn;
+				// The driver may have rebound while this accept ran outside its endpoint lock.
+				conn.set_allow_mtud(self.allow_mtud);
 				for event in incoming_buffer.datagrams {
 					conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
 				}

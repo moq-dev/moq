@@ -25,6 +25,9 @@ import { observeIndicators } from "./indicators.ts";
 import type { Tab, UiState } from "./state.ts";
 import styles from "./styles/index.css?inline";
 
+/** Importable without a DOM. Keep the native base in declarations. @internal */
+const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+
 // How long the chrome lingers after the pointer stops moving (while playing).
 const HIDE = Duration.millis(2800);
 
@@ -39,15 +42,16 @@ export default class MoqWatchUi extends HTMLElement {
 		super();
 		this.#root = this.attachShadow({ mode: "open" });
 
-		const style = document.createElement("style");
-		style.textContent = styles;
-		this.#root.appendChild(style);
-
 		this.#observer = new MutationObserver(() => this.#updateWatch());
 	}
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		const view = this.ownerDocument.defaultView as Window & typeof globalThis;
+		const sheet = new view.CSSStyleSheet();
+		sheet.replaceSync(styles);
+		this.#root.adoptedStyleSheets = [sheet];
+
 		this.#updateWatch();
 		this.#observer.observe(this, { childList: true });
 
@@ -221,7 +225,9 @@ export default class MoqWatchUi extends HTMLElement {
 	}
 }
 
-customElements.define("moq-watch-ui", MoqWatchUi);
+if (typeof customElements !== "undefined" && !customElements.get("moq-watch-ui")) {
+	customElements.define("moq-watch-ui", MoqWatchUi);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

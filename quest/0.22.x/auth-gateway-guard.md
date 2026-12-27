@@ -9,7 +9,7 @@ Non-goals: changing the `moq-auth` HTTP/JSON wire contract (`Request`, `Grant`, 
 ## Plan
 
 Decided 2026-12-25 (maintainer, `/quest-plan`):
-- ✅ Add `moq_auth::guard` in `rs/moq-auth/` (`0.22.x`) with `Admitter`, `Guard`, `Capabilities`, `Denied` (HTTP-semantic status + safe client message), walkable path validation, strict grant capability checking (`root`, `mounts`, `link`, `rate`), and `Guard::hold(fut)` with `end` reporting, paired with a sibling quest for protocol-gateway embedder polish ([Polish protocol-gateway embedder seams in moq-srt, moq-rtmp, and moq-hls](/quest/0.22.x/gateway-embedder-seams.md)) (rejected: guard only; gateway polish only).
+- ✅ Add `moq_auth::guard` in `rs/moq-auth/` (`0.22.x`) with `Admitter`, `Guard`, `Capabilities`, `Denied` (HTTP-semantic status + safe client message), walkable path validation, strict grant capability checking (`root`, `mounts`, `link`, `rate`), and `Guard::hold(fut)` with `end` reporting, paired with a sibling quest for protocol-gateway embedder polish (Polish protocol-gateway embedder seams in moq-srt, moq-rtmp, and moq-hls) (rejected: guard only; gateway polish only).
 
 Verified state on `main` (`7ae570519b`):
 - `rs/moq-auth/src/lib.rs`: exports `Client` (behind `client` feature), `Request`, `Grant`, `Refusal`, `lease::{Producer, Consumer}`, `path`, and `tier`, but provides no reusable gateway admission or lease-enforcement wrapper.
@@ -40,6 +40,5 @@ Public API: additive (`moq_auth::guard::{Admitter, Capabilities, Denied, Guard}`
 
 ## Related
 
-- [Polish protocol-gateway embedder seams in moq-srt, moq-rtmp, and moq-hls](/quest/0.22.x/gateway-embedder-seams.md) - companion `0.22.x` gateway embedder ergonomics
 - [Move moq_relay::Config programmatic hooks onto a builder and simplify tls::Listen client auth](/quest/0.23/relay-programmatic-builder.md) - `0.23` relay embedding improvements
 - [moq-auth embedded transport](/quest/0.23/auth-embedded-transport.md) - `0.23` in-process auth transport work

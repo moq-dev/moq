@@ -15,7 +15,7 @@ const version = (0xff000000 + Number(name.split("-").at(-1))) as Ietf.IetfVersio
 const protocol = `moqt-${Number(version) - 0xff000000}`;
 const quic = new Qmux(new URL(address), {
 	protocols: [protocol],
-	versions: { [protocol]: "qmux-01" },
+	versions: { [protocol]: ["qmux-02", "qmux-01"] },
 	requireProtocol: true,
 });
 await quic.ready;

@@ -7,8 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5](https://github.com/moq-dev/moq/compare/kio-v0.7.4...kio-v0.7.5) - 2026-12-26
+
+### Fixed
+
+- `clock::wall()` on a paused tokio runtime holds still until the runtime's clock advances, instead of drifting back and forth by microseconds when the runtime started after the process first read the clock.
+
+- *(kio)* hold a paused runtime's wall time still ([#14217](https://github.com/moq-dev/moq/pull/14217))
+- *(kio)* register a kept waiter once per list ([#13208](https://github.com/moq-dev/moq/pull/13208))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(kio)* drop nix by calling clock_gettime directly ([#14143](https://github.com/moq-dev/moq/pull/14143))
+- Random fault schedules run against a simulated relay cluster ([#12829](https://github.com/moq-dev/moq/pull/12829))
+- *(net)* store a group's frames inline behind one lock, and deprecate kio::log ([#13068](https://github.com/moq-dev/moq/pull/13068))
+- *(moq-net)* shrink an idle session's futures and shared state ([#12877](https://github.com/moq-dev/moq/pull/12877))
+- *(kio)* strip preloads from deliberate host-timer guard children ([#12858](https://github.com/moq-dev/moq/pull/12858))
+- *(kio)* make Replay's unseeded controls diverge under a deterministic preload ([#12966](https://github.com/moq-dev/moq/pull/12966))
+- *(rs)* drop the nested Clippy policies ([#12817](https://github.com/moq-dev/moq/pull/12817))
+- Prepare Phase 1 moq crates for wasm32-wasip1 ([#12760](https://github.com/moq-dev/moq/pull/12760))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
+
+### Changed
+
+- The `nix` dependency is gone, and with it `libc/extra_traits`. Without the default `unsafe` feature, `Clock::suspended` now reports zero for the host clock.
+- `clock::sim` panics once one task is polled 32,768 times without simulated time passing, naming where it was spawned, instead of running a livelock forever.
+
+## [0.7.4](https://github.com/moq-dev/moq/compare/kio-v0.7.3...kio-v0.7.4) - 2026-12-24
+
+### Fixed
+
+- *(kio)* register a kept waiter once per list (backport #13208)
+
+## [0.7.3](https://github.com/moq-dev/moq/compare/kio-v0.7.2...kio-v0.7.3) - 2026-12-20
+
 ### Added
 
+- The default `unsafe` feature enables lock-free log storage and the Linux exact-replay hook. Disable it for safe storage and seeded simulation without exact replay.
 - `Mutex` is an inline, non-poisoning mutex, and `Lock` now uses `parking_lot` for its
   cloneable shared storage. Both preserve unwind safety and participate in lock-order checks.
 - `clock::LiveDeadlines` lets an event loop enter the live host clock, park a waiter for earlier deadlines, and fire due sleeps without enabling Tokio.
@@ -21,13 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The `nix` dependency is gone, and with it `libc/extra_traits`. Without the default `unsafe` feature, `Clock::suspended` now reports zero for the host clock.
 - `clock::sim` reads `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` once per process instead of on every run, so a benchmark timing whole simulated runs counts no environment lookup.
-- `clock::sim` panics once one task is polled 32,768 times without simulated time passing, naming where it was spawned, instead of running a livelock forever.
-
-### Fixed
-
-- `clock::wall()` on a paused tokio runtime holds still until the runtime's clock advances, instead of drifting back and forth by microseconds when the runtime started after the process first read the clock.
 
 ## [0.7.2](https://github.com/moq-dev/moq/compare/kio-v0.7.1...kio-v0.7.2) - 2026-12-08
 

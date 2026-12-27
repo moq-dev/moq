@@ -148,8 +148,11 @@ pub enum Error {
 	#[error("invalid stats label: {0}")]
 	InvalidLabel(moq_net::InvalidPrefix),
 
-	/// A stats tier is not `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`.
-	#[error("invalid stats tier {0:?}: use segments of ASCII letters, digits, '.', '_', and '-' joined by '/'")]
+	/// A stats tier exceeds the length limit or has invalid segments.
+	#[error(
+		"invalid stats tier {0:?}: use at most {limit} bytes of ASCII letters, digits, '.', '_', and '-' in segments joined by '/'",
+		limit = crate::tier::MAX_TIER_BYTES
+	)]
 	InvalidTier(String),
 
 	/// A grant's metadata is malformed or over a limit, named by the rule it breaks: never by

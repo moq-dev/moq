@@ -82,8 +82,7 @@
 			"copy": [{ "ranges": [{ "start": { "live": 10000 } }] }],
 			"read": { "ranges": [{ "start": { "live": 100000 } }] },
 			"deliver": [20000, 1000000, 1020000],
-			"asks": true,
-			"known": [{ "mode": "switch", "lang": "js" }]
+			"asks": true
 		},
 		{
 			"name": "a live join is placed by the answer an earlier reader's got",

@@ -54,7 +54,7 @@ low-level crate can legitimately select most consumers without a widening rule.
 | justfile | 29 |
 | sh/local.sh | 8 |
 | sh/local.ts | 8 |
-| sh/changed.sh | 3 |
+| Former changed-path script (now `quest changed`) | 3 |
 | Cargo.lock | 125 |
 | rs/justfile | 81 |
 | Cargo.toml | 45 |

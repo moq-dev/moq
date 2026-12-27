@@ -369,10 +369,11 @@ ui.run((effect) => {
 // Audio: the resolved audio config (codec / sample rate / channels / bitrate).
 ui.run((effect) => {
 	const a = effect.get(publish.audio.out.catalog);
+	const bitrate = effect.get(publish.audio.out.stats).bitrate ?? a?.bitrate;
 	setActual("audiocodec-actual", a?.codec);
 	setActual("samplerate-actual", a?.sampleRate ? `${a.sampleRate} Hz` : undefined);
 	setActual("channels-actual", a?.numberOfChannels ? String(a.numberOfChannels) : undefined);
-	setActual("opusbitrate-actual", a?.bitrate ? formatBitrate(a.bitrate) : undefined);
+	setActual("opusbitrate-actual", bitrate ? formatBitrate(bitrate) : undefined);
 });
 
 // ---------------------------------------------------------------------------

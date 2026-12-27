@@ -73,19 +73,20 @@ export class Player {
 	feedback(): Record<string, Echo.RenditionInput>;
 	readonly in: Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Readonlys<PlayerInput[K]> };
 	readonly out: Readonlys<PlayerOutput>;
-	readonly renderer: Video.Renderer;
+	get renderer(): Video.Renderer;
 	reset(): void;
 	seek(timestamp: Duration | Wall): void;
 	readonly sync: Sync;
-	readonly text: Text.Source;
-	readonly textRenderer: Text.Renderer;
-	readonly video: Video.Decoder;
+	get text(): Text.Source;
+	get textRenderer(): Text.Renderer;
+	get video(): Video.Decoder;
 }
 
 export type PlayerInput = {
 	archive?: Getter<Path.Valid | undefined>;
 	audio: {
 		muted: Getter<boolean>;
+		pan?: Getter<number | undefined>;
 		priority: Getter<number>;
 		target: Getter<Audio.Target | undefined>;
 		volume: Getter<number>;

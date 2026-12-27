@@ -69,7 +69,6 @@ use bytes::Bytes;
 use kio::clock::Instant;
 use kuic_sock::udp::{RecvMeta, UdpSocketState};
 use moq_tokio::quic::demux::WebRtc;
-use socket2::{Domain, Protocol, Socket, Type};
 use str0m::ice::{IceCreds, StunMessage, TransId};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -706,14 +705,11 @@ impl Mux {
 	/// the bound port), or the bound address when none are configured. An
 	/// unspecified bind advertises loopback and the host's routed addresses.
 	pub(crate) async fn bind(udp_bind: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
-		let socket = Socket::new(Domain::for_address(udp_bind), Type::DGRAM, Some(Protocol::UDP))?;
-		// Windows defaults to IPv6-only. A wildcard mux must also accept IPv4 peers.
-		if udp_bind.is_ipv6() && udp_bind.ip().is_unspecified() {
-			socket.set_only_v6(false)?;
-		}
-		socket.bind(&udp_bind.into())?;
+		let socket = kuic_sock::bind::udp(kuic_sock::bind::Udp::new(udp_bind))?;
 		socket.set_nonblocking(true)?;
-		let socket = Arc::new(UdpSocket::from_std(socket.into())?);
+		let socket = Arc::new(UdpSocket::from_std(socket)?);
+		#[cfg(windows)]
+		crate::session::ignore_icmp_unreachable(&socket)?;
 		let local = socket.local_addr()?;
 		let state = Arc::new(UdpSocketState::new(socket.as_ref().into())?);
 		let candidates = server_candidates(ice_candidates, local, routed_ip)?;
@@ -962,6 +958,9 @@ pub(crate) mod fuzz;
 
 #[cfg(all(test, target_os = "linux"))]
 mod reply;
+
+#[cfg(all(test, windows))]
+mod windows;
 
 #[cfg(test)]
 mod candidates;

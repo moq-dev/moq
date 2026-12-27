@@ -5,7 +5,7 @@
 #
 # Usage: sh/large-files.sh [BASE|--all]
 #
-# BASE resolves as in sh/changed.sh. --all checks every file instead.
+# BASE resolves as in `quest changed`. --all checks every file instead.
 set -euo pipefail
 
 cap=$((500 * 1024))
@@ -16,7 +16,7 @@ cd "$(git rev-parse --show-toplevel)"
 if [[ "${1:-}" == --all ]]; then
     base=$(git hash-object -t tree /dev/null)
 else
-    base=$(sh/changed.sh --merge-base "${1:-}")
+    base=$(quest changed --merge-base "${1:-}")
 fi
 
 status=0
@@ -37,7 +37,7 @@ index=$(mktemp)
 numstat=$(mktemp)
 trap 'rm -f "$index" "$numstat"' EXIT
 
-# Untracked files count too, as in sh/changed.sh. An intent-to-add entry in a
+# Untracked files count too, as in `quest changed`. An intent-to-add entry in a
 # scratch index puts them in the diff without touching the real index.
 cp "$(git rev-parse --git-path index)" "$index"
 GIT_INDEX_FILE=$index git add --intent-to-add .

@@ -1521,31 +1521,61 @@ impl Datagram {
 ///
 /// A header chained in front of a payload costs no copy of the payload.
 #[derive(Debug)]
-pub(crate) struct OutgoingDatagram {
-	chunks: tinyvec::TinyVec<[Bytes; 2]>,
-	len: usize,
+pub(crate) enum OutgoingDatagram {
+	// A WebTransport session ID (up to 8 bytes) and three QUIC varints (up to 24).
+	Prefixed {
+		prefix: tinyvec::ArrayVec<[u8; 32]>,
+		payload: Bytes,
+	},
+	// Share storage with the prefix case: every stream also occupies a scheduler slot.
+	Chunks {
+		chunks: tinyvec::TinyVec<[Bytes; 2]>,
+		len: usize,
+	},
 }
 
 impl OutgoingDatagram {
 	/// Take all of `data`, a chunk at a time.
 	pub(crate) fn new(mut data: impl Buf) -> Self {
 		let len = data.remaining();
+		let mut prefix = tinyvec::ArrayVec::new();
+		// Leave the final chunk for copy_to_bytes even when the payload itself is tiny.
+		while data.has_remaining() {
+			let chunk = data.chunk();
+			if chunk.len() == data.remaining() || chunk.len() > prefix.capacity() - prefix.len() {
+				break;
+			}
+			prefix.extend_from_slice(chunk);
+			data.advance(chunk.len());
+		}
+		if data.chunk().len() == data.remaining() {
+			return Self::Prefixed {
+				prefix,
+				payload: data.copy_to_bytes(data.remaining()),
+			};
+		}
 		let mut chunks = tinyvec::TinyVec::new();
+		if !prefix.is_empty() {
+			chunks.push(Bytes::copy_from_slice(&prefix));
+		}
 		while data.has_remaining() {
 			let chunk = data.chunk().len();
 			chunks.push(data.copy_to_bytes(chunk));
 		}
-		Self { chunks, len }
+		Self::Chunks { chunks, len }
 	}
 
 	/// The payload's length.
 	pub(crate) fn len(&self) -> usize {
-		self.len
+		match self {
+			Self::Prefixed { prefix, payload } => prefix.len() + payload.len(),
+			Self::Chunks { len, .. } => *len,
+		}
 	}
 
 	/// The length-prefixed frame's size.
 	pub(crate) fn size(&self) -> usize {
-		Self::frame_size(self.len)
+		Self::frame_size(self.len())
 	}
 
 	/// The size of the length-prefixed frame of a `len`-byte payload.
@@ -1557,9 +1587,17 @@ impl OutgoingDatagram {
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(FrameType(*DATAGRAM_TYS.start() | 1)); // 1 byte
 		// Safe to unwrap because we check length sanity before queueing datagrams
-		out.write(VarInt::from_u64(self.len as u64).unwrap()); // <= 8 bytes
-		for chunk in &self.chunks {
-			out.put_slice(chunk);
+		out.write(VarInt::from_u64(self.len() as u64).unwrap()); // <= 8 bytes
+		match self {
+			Self::Prefixed { prefix, payload } => {
+				out.put_slice(prefix);
+				out.put_slice(payload);
+			}
+			Self::Chunks { chunks, .. } => {
+				for chunk in chunks {
+					out.put_slice(chunk);
+				}
+			}
 		}
 	}
 }
@@ -2284,13 +2322,16 @@ mod test {
 	#[test]
 	fn outgoing_datagram_chains_without_copying() {
 		let payload = Bytes::from(vec![7; 100]);
-		let datagram = OutgoingDatagram::new((&b"hdr"[..]).chain(payload.clone()));
+		let mut body = (&b"hdr"[..]).chain(payload.clone());
+		let before = crate::tests::allocation::ALLOCATIONS.get();
+		let datagram = OutgoingDatagram::new(&mut body as &mut dyn Buf);
+		assert_eq!(crate::tests::allocation::ALLOCATIONS.get() - before, 0);
+		assert!(!body.has_remaining());
 		assert_eq!(datagram.len(), 103);
-		assert_eq!(
-			datagram.chunks[1].as_ptr(),
-			payload.as_ptr(),
-			"the payload is not copied"
-		);
+		let OutgoingDatagram::Prefixed { payload: queued, .. } = &datagram else {
+			panic!("expected a shared payload")
+		};
+		assert_eq!(queued.as_ptr(), payload.as_ptr(), "the payload is not copied");
 
 		let mut out = Vec::new();
 		datagram.encode(&mut out);
@@ -2301,6 +2342,20 @@ mod test {
 		};
 		assert_eq!(&frame.data[..3], b"hdr");
 		assert_eq!(frame.data[3..], payload[..]);
+	}
+
+	#[test]
+	fn outgoing_datagram_keeps_chunk_order_past_the_inline_prefix() {
+		for first in [0, 1, 32, 33] {
+			let head = Bytes::from(vec![1; first]);
+			let middle = Bytes::from(vec![2; 64]);
+			let tail = Bytes::from_static(b"tail");
+			let datagram = OutgoingDatagram::new(head.clone().chain(middle.clone()).chain(tail.clone()));
+			let mut out = Vec::new();
+			datagram.encode(&mut out);
+			assert_eq!(out.len(), datagram.size());
+			assert_eq!(&out[out.len() - datagram.len()..], [head, middle, tail].concat());
+		}
 	}
 
 	#[test]

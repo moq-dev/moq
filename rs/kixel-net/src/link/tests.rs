@@ -744,7 +744,10 @@ fn an_ended_service_refuses_what_nobody_accepted() {
 	out.varint(typ);
 	let typ = out.into_inner();
 	write(&mut bi, &typ);
-	victim.peer.send_datagram(typ.into(), Default::default()).unwrap();
+	victim
+		.peer
+		.send_datagram_buf(&mut bytes::Bytes::from(typ), Default::default())
+		.unwrap();
 	victim.poll().unwrap();
 	route.finish().unwrap();
 	victim.poll().unwrap();

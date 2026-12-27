@@ -315,6 +315,20 @@ fn with_stats() -> Options {
 }
 
 #[test]
+fn cluster_tier_is_reserved_before_the_first_dial() {
+	let options = |max_tiers| {
+		let mut options = with_stats();
+		options.config.tier = Some("peer".into());
+		options.stats.registry.max_tiers = max_tiers;
+		options
+	};
+	assert!(Cluster::new(options(0)).is_err());
+	let (cluster, _driver) = Cluster::new(options(1)).unwrap();
+	assert!(cluster.stats.try_tier(Tier::new(Path::from_static("client"))).is_none());
+	assert!(cluster.stats.try_tier(cluster.cluster_tier()).is_some());
+}
+
+#[test]
 fn invalid_stats_config_errors() {
 	let options = Options::default().with_stats(crate::stats::Config {
 		mode: Some(crate::stats::Mode::Full),

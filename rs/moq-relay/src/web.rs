@@ -1115,10 +1115,9 @@ async fn admit_http(
 			.record(crate::refusals::RefusalKind::Forbidden, &request);
 		return Err(StatusCode::UNAUTHORIZED.into());
 	};
-	let stats = state
-		.cluster
-		.stats
-		.tier(token.tier.clone())
+	let stats = token
+		.stats(&state.cluster.stats)
+		.inspect_err(|err| state.cluster.shared.refusals.record_auth(err, &request))?
 		.request(moq_net::stats::SessionInfo::new(&token.label).with_root(token.root.clone()));
 	let origin = origin.consume().with_stats(stats.clone());
 	Ok((lease.with_stats(stats), origin))
@@ -1621,6 +1620,9 @@ mod tests {
 			}
 		}));
 		let registry = Registry::new(Default::default());
+		registry
+			.try_tier(moq_net::stats::Tier::new(moq_net::Path::from_static("edge")))
+			.unwrap();
 		let mut cluster = spawn_cluster();
 		cluster.shared_mut().refusals = crate::refusals::Refusals::new(&registry);
 		let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
@@ -1637,6 +1639,33 @@ mod tests {
 		assert_eq!(entry.label.as_str(), "tenant");
 		assert_eq!(entry.tier.as_str(), "edge");
 		assert_eq!(entry.presence.sessions_refused.expired, 2);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn http_reads_refuse_unaccountable_tiers() {
+		let (auth, mut admissions) = auth::Auth::embedded("test");
+		let mut config = crate::stats::Config {
+			mode: Some(crate::stats::Mode::Full),
+			..Default::default()
+		};
+		config.registry.max_tiers = 0;
+		let cluster = crate::cluster::Cluster::spawn(crate::cluster::Options::default().with_stats(config)).unwrap();
+		let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
+		let (response, ()) = tokio::join!(read(&web, "/announced/room"), async {
+			let mut grant = moq_auth::Grant::new(moq_auth::Prefixes::new(), moq_auth::Prefix::all());
+			grant.tier = Some("new".into());
+			admissions
+				.next()
+				.await
+				.unwrap()
+				.grant(moq_auth::lease::Consumer::fixed(grant));
+		});
+		assert_eq!(response.status(), StatusCode::FORBIDDEN);
+		let rows = web.state.cluster.stats.snapshot().sessions();
+		assert_eq!(rows.len(), 1);
+		assert_eq!(rows[0].0.as_str(), "");
+		assert_eq!(rows[0].1.requests, 0);
+		assert_eq!(rows[0].1.sessions_refused.forbidden, 1);
 	}
 
 	#[tokio::test(start_paused = true)]

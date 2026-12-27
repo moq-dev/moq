@@ -38,6 +38,12 @@ x11-cursor:
 macos-cursor:
     just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only --test-threads 1 -E 'test(/^capture::screencapture::cursor::test::screen_cursor_/)'
 
+# Leave this process's own windows out of a display capture, on an unlocked Mac whose
+# terminal has the Screen Recording permission. It opens windows in the bottom left of
+# the main display.
+macos-exclude-self:
+    just rs test -p moq-video --no-default-features --features capture --test exclude_self --run-ignored only
+
 # Use an isolated virtual X server and retain paired measurements for comparison.
 x11-bench-ci:
     #!/usr/bin/env bash

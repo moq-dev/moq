@@ -55,10 +55,10 @@
 //!   handshake yourself (any [`Stream`]: a `tokio_rustls` stream, a custom
 //!   socket, a test pipe), then hand the established stream to [`Request::handshake`].
 //!   Useful when an existing TLS terminator, proxy, or non-TCP transport already
-//!   owns the socket. When that transport is a `TcpStream`, call
-//!   [`configure_socket`] on it first: [`Server`] does, and its keepalive is what
-//!   reaps a play session whose viewer vanished without closing. To pace ingest,
-//!   wrap the configured socket in [`Receive`] before accepting TLS.
+//!   owns the socket. For plain TCP use [`Request::handshake_tcp`], which enables
+//!   keepalive to reap a play session whose viewer vanished without closing.
+//!   For TLS call [`configure_socket`] on the TCP socket before accepting TLS,
+//!   optionally wrapping the configured socket in [`Receive`] to pace ingest.
 //!
 //! Pure Rust: the RTMP handshake, chunk codec, and client and server state machines come from
 //! [`kodecs_rtmp`], with no librtmp or ffmpeg dependency.

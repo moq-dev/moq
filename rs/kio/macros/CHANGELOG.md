@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/moq-dev/moq/compare/kio-macros-v0.7.0...kio-macros-v0.7.1) - 2026-12-26
+
+### Other
+
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+
 ## [0.1.1](https://github.com/moq-dev/moq/compare/kio-macros-v0.1.0...kio-macros-v0.1.1) - 2026-12-08
 
 ### Other

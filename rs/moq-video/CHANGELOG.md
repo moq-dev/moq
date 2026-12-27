@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-video-v0.22.11...moq-video-v0.22.12) - 2026-12-26
+
+### Added
+
+- `render::Importer` hands back a frame's planes as `wgpu` textures to sample in a pass of your own, so an application compositing many videos draws them in one submission with no RGBA texture, submission, or completion thread per video. `Imported` carries the `planes`, their `Layout` and `Color`, and a `Keepalive` that `Importer::retain` holds until a submission finishes. Each video keeps its own `Upload` for CPU frames, and `render::Conversion` exports the YUV to RGB math as a uniform and a WGSL function. `Renderer` is built on it and starts its completion thread only once a frame needs one ([#13819](https://github.com/moq-dev/moq/issues/13819)).
+- `capture::Cursor::Separate` leaves the mouse cursor out of the frames of a screen, window, or application capture and reports it beside them, so a viewer can draw the pointer without waiting for a frame. `capture::Stream::cursor` returns a `capture::cursor::Consumer` with the current shape, hotspot, and position in frame pixels, on the frames' timeline, and waits for each change. It works on Windows, macOS, X11, and Wayland desktops whose portal offers the metadata cursor mode (GNOME and KDE); elsewhere `capture::open` fails with `Error::Unsupported` and the reason. `encode::publish_capture` refuses it.
+- `capture::Source::PortalSession` captures a stream on an XDG portal session the caller already started, such as a RemoteDesktop session, so one consent dialog covers seeing and controlling the screen. The caller describes the stream with `capture::portal::Stream`, implements `capture::portal::Remote` to open a PipeWire remote for each open, and keeps the session and its restore token. `Config::cursor` must match the session's cursor mode, or the open is `Error::Unsupported`. `capture::Stream::portal` reports the portal's description of any portal capture: its `mapping_id`, `position`, and `size` where the portal sent them.
+- `frame::cuda::Frame::copy_to_device` copies a decoded NV12 frame into caller-owned CUDA memory at the caller's pitch, on the caller's stream, and returns once the copy has completed. It refuses a `Destination` too short or too narrow for the frame. `device_ordinal` names the frame's device.
+- `encode::Rendition` builds without the `capture` feature, with `config` and `track` deriving a scaled rendition's encoder config and track name from the source's. `encode::Options::retain` keeps encoding an unwatched rendition, as an always-on capture does for its recent past, though a simulcast rung only while its grant funds it ([#13006](https://github.com/moq-dev/moq/issues/13006)), and `encode::Producer::name` reports the open encoder backend.
+- `gpu::Monitor` reports one Linux GPU's codec sessions, memory, video engine load, model, and health the same way on NVIDIA, AMD, and Intel, keyed by the `frame::vulkan::Device` an external surface names. A value the driver does not report is `None`.
+
+- *(video)* import planar GPU frames through a shared render::Importer ([#13961](https://github.com/moq-dev/moq/pull/13961))
+- *(video)* reuse a buffer across CPU readbacks with Pending::wait_into ([#13957](https://github.com/moq-dev/moq/pull/13957))
+- *(moq-video)* report the capture's cursor beside its frames ([#13509](https://github.com/moq-dev/moq/pull/13509))
+- *(video)* report GPU capacity and health ([#13388](https://github.com/moq-dev/moq/pull/13388))
+- *(video)* capture from the caller's portal session ([#13508](https://github.com/moq-dev/moq/pull/13508))
+- *(moq-video)* adopt kodecs-vaapi 0.7's frame, encode and probe APIs ([#13506](https://github.com/moq-dev/moq/pull/13506))
+- *(video)* encode H.264 on multiple threads with kodecs-h264 ([#13420](https://github.com/moq-dev/moq/pull/13420))
+- *(video,cli)* retain unwatched simulcast rungs while funded ([#13333](https://github.com/moq-dev/moq/pull/13333))
+- *(video)* name the driver's minimum when a picture is too small to encode ([#13121](https://github.com/moq-dev/moq/pull/13121))
+- *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
+- *(mux)* declare static jitter, framerate, and bitrate in the first catalog ([#12862](https://github.com/moq-dev/moq/pull/12862))
+- *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
+- *(moq-video)* copy CUDA frames into caller-owned memory ([#13038](https://github.com/moq-dev/moq/pull/13038))
+- *(publish)* serve JPEG thumbnails on demand from browser capture and moq CLI ([#12707](https://github.com/moq-dev/moq/pull/12707))
+- *(moq-video)* add pure-Rust H.264 encoding and decoding with kodecs-h264 ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
 ### Fixed
 
 - The `kodecs-h264` decoder returns at most one picture per access unit and stops decoding one once a second picture comes out of it, counting each extra that comes out as lost. It used to queue every picture, so a publisher could make a viewer hold hundreds of full-size pictures with one frame of a few kilobytes ([#14160](https://github.com/moq-dev/moq/issues/14160)).
@@ -17,25 +44,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A VA-API encode that fails is an error instead of sending every later DMA-BUF of its format and modifier through the CPU; only a buffer the driver refuses does that. A failed scale likewise no longer rules out the next buffer like it.
 - A decode that fails still delivers the pictures that came due before it, which `decode::Consumer` and `decode::Sink` hand over right away. VA-API used to drop them, along with the rest of a batch in which one picture did not download.
 - NVDEC pictures still held for reordering when the stream changes size keep their own size and pixels. The new sequence used to replace the decoder before they were copied out, so they came back at the new size with the wrong picture ([#13292](https://github.com/moq-dev/moq/issues/13292)).
+
+- *(video)* bound kodecs-h264 to one picture per access unit ([#14197](https://github.com/moq-dev/moq/pull/14197))
+- *(video)* export textures in an explicit BT.601 or BT.709 color ([#14195](https://github.com/moq-dev/moq/pull/14195))
+- *(video)* always drain CUDA before releasing a slot, and open NVENC converters lazily ([#14118](https://github.com/moq-dev/moq/pull/14118))
+- *(video,audio)* disable default features on Apple objc2 bindings ([#14107](https://github.com/moq-dev/moq/pull/14107))
+- *(video)* compile only the platform's own wgpu backend ([#14066](https://github.com/moq-dev/moq/pull/14066))
+- *(audio)* start automatic playout at 40 ms and honor short fixed delays for pulled PCM ([#13912](https://github.com/moq-dev/moq/pull/13912))
+- *(transcode)* give live and fetched open-GOP groups the same pictures ([#13904](https://github.com/moq-dev/moq/pull/13904))
+- *(video)* declare the color space in Media Foundation H.264 SPS ([#13866](https://github.com/moq-dev/moq/pull/13866))
+- *(video)* copy the parameter sets the VideoToolbox decoder keeps ([#13756](https://github.com/moq-dev/moq/pull/13756))
+- *(video)* tear down the codec thread when an open is cancelled ([#13692](https://github.com/moq-dev/moq/pull/13692))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(video)* give up on MediaCodec only once it goes silent ([#13593](https://github.com/moq-dev/moq/pull/13593))
+- *(moq-video)* decode NVDEC through kodecs-nvenc's safe decoder ([#13480](https://github.com/moq-dev/moq/pull/13480))
+- *(moq-video)* pass the catalog's reorder depth to kodecs-h264 ([#13446](https://github.com/moq-dev/moq/pull/13446))
+- *(moq-transcode)* abort transcoded groups that lost a picture ([#13191](https://github.com/moq-dev/moq/pull/13191))
+- *(moq-video)* skip damaged V4L2 camera frames ([#13423](https://github.com/moq-dev/moq/pull/13423))
+- *(transcode)* reset the decoder after a corrupt group instead of reopening it ([#13086](https://github.com/moq-dev/moq/pull/13086))
+- *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
+- *(ci)* repair the Nightly lint, capture, Windows and TSan media jobs ([#13156](https://github.com/moq-dev/moq/pull/13156))
+- *(watch)* ease native video onto higher playout delays ([#12998](https://github.com/moq-dev/moq/pull/12998))
+- *(moq-video)* carry on past damaged pictures in kodecs-h264 ([#13089](https://github.com/moq-dev/moq/pull/13089))
+- *(video)* stop encoding unwatched simulcast rungs in Producer::write ([#12860](https://github.com/moq-dev/moq/pull/12860))
+- *(moq-video)* shut down the Media Foundation encoder before releasing it ([#12996](https://github.com/moq-dev/moq/pull/12996))
+- *(video)* correct stale dead_code expectations in backend tests ([#12963](https://github.com/moq-dev/moq/pull/12963))
+- *(moq-video)* wait for MediaCodec input buffers instead of dropping frames ([#12798](https://github.com/moq-dev/moq/pull/12798))
+- *(video)* confirm WGC window resizes against the live capture item ([#12755](https://github.com/moq-dev/moq/pull/12755))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- Keep catalog rendition ID and move track on mid-recording decoder changes in Rust importers ([#13992](https://github.com/moq-dev/moq/pull/13992))
+- Consolidate tests in moq-audio, moq-video, moq-transcode, and moq-gst ([#13932](https://github.com/moq-dev/moq/pull/13932))
+- *(video)* precompile nv12.wgsl and drop naga from vulkan-video ([#13939](https://github.com/moq-dev/moq/pull/13939))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- *(video)* run the MediaCodec encoder's unit tests in the merge gate ([#13690](https://github.com/moq-dev/moq/pull/13690))
+- On-demand encoding does not pop between GoPs ([#13566](https://github.com/moq-dev/moq/pull/13566))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(moq-video)* submit synthetic WGC frames and verify decoded color on Windows ([#11806](https://github.com/moq-dev/moq/pull/11806))
+- *(moq-video)* close the kodecs API audit ([#13549](https://github.com/moq-dev/moq/pull/13549))
+- *(moq-video)* adopt kodecs-v4l's safe V4L2 APIs ([#13483](https://github.com/moq-dev/moq/pull/13483))
+- *(moq-video)* encode NVENC through kodecs-nvenc 0.6's safe encoder ([#13422](https://github.com/moq-dev/moq/pull/13422))
+- *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
+- *(moq-video)* run the WGC cursor and color tests on a 1024x768 desktop ([#12836](https://github.com/moq-dev/moq/pull/12836))
+- *(video)* read thumbnail orientation without cloning the catalog ([#12815](https://github.com/moq-dev/moq/pull/12815))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Add device-independent headless Y4M/WAV I/O and listener bandwidth adaptation to moq CLI ([#12736](https://github.com/moq-dev/moq/pull/12736))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- trim unused media and routing code and enforce Fallow checks ([#12768](https://github.com/moq-dev/moq/pull/12768))
+- *(deps)* refresh Cargo dependencies and preserve the mDNS API ([#12697](https://github.com/moq-dev/moq/pull/12697))
+- *(media)* replay audio and video decode lifecycles with klaw ([#12723](https://github.com/moq-dev/moq/pull/12723))
+- Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
+
+### Changed
+
+- The `render` feature compiles only the platform's own `wgpu` backend: Metal on Apple platforms, DX12 on Windows, and Vulkan elsewhere. It used to enable every default `wgpu` feature, so no application could leave out GL or the unused shader writers. An application that turns off `wgpu`'s default features and draws through another backend now enables it on its own `wgpu` dependency, such as `gles` ([#14048](https://github.com/moq-dev/moq/issues/14048)).
+- `encode::Producer::write` closes the encoder of a simulcast rung (`Options::lower`) while nobody watches it, as `capture` does, instead of encoding every frame its grant funds. The rung stays advertised, follows its grant without an encoder, and reopens on a keyframe for its next viewer, unless `Options::retain` keeps it encoding ([#12782](https://github.com/moq-dev/moq/issues/12782)).
+
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-video-v0.22.10...moq-video-v0.22.11) - 2026-12-26
+
+### Other
+
+- updated the following local packages: hang, moq-mux
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-video-v0.22.9...moq-video-v0.22.10) - 2026-12-25
+
+### Fixed
+
+- *(video)* copy the parameter sets the VideoToolbox decoder keeps
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-video-v0.22.8...moq-video-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-video-v0.22.7...moq-video-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-video-v0.22.6...moq-video-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-video-v0.22.5...moq-video-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-video-v0.22.4...moq-video-v0.22.5) - 2026-12-20
+
+### Fixed
+
 - The VideoToolbox decoder returns pictures in presentation order. It used to return them in decode order, so a stream with B-frames played out of order on macOS and iOS. VideoToolbox hands each picture back as it decodes, so the backend now holds pictures as deep as the SPS lets the stream reorder (none for a stream that cannot), releases them by timestamp, and returns the rest at a flush. A catalog `reorder` bounds that depth, which keeps VideoToolbox's own H.264 (whose SPS declares no depth, inferring the whole buffer) from being held back. It refuses an unscaled timestamp, which has no time to order by.
 - On macOS and iOS, `decode::Sink` and `encode::Sink` run the codec on their own thread, as on other platforms, so several VideoToolbox decodes or encodes no longer starve the executor that drives them ([#10335](https://github.com/moq-dev/moq/issues/10335)). The executor's share of a 1080p60 picture fell from 72-555 µs to 17-37 µs on an M4. Dropping a `decode::Sink` there returns at once, and the codec tears down on its own thread. Dropping an `encode::Sink` still waits for its teardown, so an encoder-session budget stays exact. Apple sinks now refuse every call after a cancelled one, as other platforms already did.
 
 ### Added
 
-- `render::Importer` hands back a frame's planes as `wgpu` textures to sample in a pass of your own, so an application compositing many videos draws them in one submission with no RGBA texture, submission, or completion thread per video. `Imported` carries the `planes`, their `Layout` and `Color`, and a `Keepalive` that `Importer::retain` holds until a submission finishes. Each video keeps its own `Upload` for CPU frames, and `render::Conversion` exports the YUV to RGB math as a uniform and a WGSL function. `Renderer` is built on it and starts its completion thread only once a frame needs one ([#13819](https://github.com/moq-dev/moq/issues/13819)).
-- `capture::Cursor::Separate` leaves the mouse cursor out of the frames of a screen, window, or application capture and reports it beside them, so a viewer can draw the pointer without waiting for a frame. `capture::Stream::cursor` returns a `capture::cursor::Consumer` with the current shape, hotspot, and position in frame pixels, on the frames' timeline, and waits for each change. It works on Windows, macOS, X11, and Wayland desktops whose portal offers the metadata cursor mode (GNOME and KDE); elsewhere `capture::open` fails with `Error::Unsupported` and the reason. `encode::publish_capture` refuses it.
-- `capture::Source::PortalSession` captures a stream on an XDG portal session the caller already started, such as a RemoteDesktop session, so one consent dialog covers seeing and controlling the screen. The caller describes the stream with `capture::portal::Stream`, implements `capture::portal::Remote` to open a PipeWire remote for each open, and keeps the session and its restore token. `Config::cursor` must match the session's cursor mode, or the open is `Error::Unsupported`. `capture::Stream::portal` reports the portal's description of any portal capture: its `mapping_id`, `position`, and `size` where the portal sent them.
-- `frame::cuda::Frame::copy_to_device` copies a decoded NV12 frame into caller-owned CUDA memory at the caller's pitch, on the caller's stream, and returns once the copy has completed. It refuses a `Destination` too short or too narrow for the frame. `device_ordinal` names the frame's device.
-- `encode::Rendition` builds without the `capture` feature, with `config` and `track` deriving a scaled rendition's encoder config and track name from the source's. `encode::Options::retain` keeps encoding an unwatched rendition, as an always-on capture does for its recent past, though a simulcast rung only while its grant funds it ([#13006](https://github.com/moq-dev/moq/issues/13006)), and `encode::Producer::name` reports the open encoder backend.
-- `gpu::Monitor` reports one Linux GPU's codec sessions, memory, video engine load, model, and health the same way on NVIDIA, AMD, and Intel, keyed by the `frame::vulkan::Device` an external surface names. A value the driver does not report is `None`.
 - `decode::Consumer::delay()` reports the target estimated from encoded arrivals. A latest join reaches back by this target, normally 100 ms at startup. Set `decode::Options::estimate` to false to use the requested minimum alone. A minimum beyond the track's maximum age is refused.
 
 - `encode::Config::frame_drops` decides whether rate control may drop a frame to hold the cap: `FrameDrops::Allowed` (the default) keeps each backend's behavior, and `FrameDrops::Never` codes every frame, letting the stream run over the cap while a scene needs more than the cap at the coarsest quantizer `Config::qp` allows. `Never` is a guarantee: openh264 turns its frame skipping off, VideoToolbox keeps its average bitrate and leaves off the data-rate limit it drops frames to hold (measured rather than documented, and it keeps any `Qp::max` ceiling, which an M5 Pro never dropped a frame under), V4L2 disables the driver's frame-skip mode, and VA-API and NVENC never drop. A backend that cannot confirm it refuses to open: Media Foundation and MediaCodec always, and V4L2 on a driver without a frame-skip control. `Backend::Auto` then falls past it (to openh264 on Android), `Backend::Hardware` fails when no hardware confirms, and a named backend fails with the reason. `encode::Applied::frame_drops` reports what the backend rules out, `Never` from VA-API and NVENC whatever was asked.
 
 ### Changed
 
-- The `render` feature compiles only the platform's own `wgpu` backend: Metal on Apple platforms, DX12 on Windows, and Vulkan elsewhere. It used to enable every default `wgpu` feature, so no application could leave out GL or the unused shader writers. An application that turns off `wgpu`'s default features and draws through another backend now enables it on its own `wgpu` dependency, such as `gles` ([#14048](https://github.com/moq-dev/moq/issues/14048)).
-- `encode::Producer::write` closes the encoder of a simulcast rung (`Options::lower`) while nobody watches it, as `capture` does, instead of encoding every frame its grant funds. The rung stays advertised, follows its grant without an encoder, and reopens on a keyframe for its next viewer, unless `Options::retain` keeps it encoding ([#12782](https://github.com/moq-dev/moq/issues/12782)).
 - The Windows Media Foundation encoder names the hardware MFT it opened in its `opened encoder` log, in `encode::Applied::controls`, and in an activation failure, so a host with more than one GPU shows whose encoder ran.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-video-v0.22.3...moq-video-v0.22.4) - 2026-12-13

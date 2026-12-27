@@ -2378,7 +2378,7 @@ impl SubscribeOnce {
 				let mut stream = req.stream;
 				match stream.writer.is_flushed() {
 					true => {
-						stream.writer.finish().ok();
+						stream.writer.finish_and_release().ok();
 					}
 					false => stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 				}
@@ -2723,7 +2723,7 @@ impl ReadPublishDone {
 			let super::request_stream::Framed(type_id, body) = ready!(messages.poll_message(reader, waiter))?;
 			if type_id == ietf::PublishDone::ID {
 				let msg = body.message::<ietf::PublishDone>(version)?.into_owned();
-				tracing::debug!(message = ?msg, "received publish done");
+				tracing::debug!(msg = ?msg, "received publish done");
 				return Poll::Ready(Ok(msg));
 			}
 			let answer =
@@ -2735,14 +2735,14 @@ impl ReadPublishDone {
 			match type_id {
 				ietf::RequestOk::ID => {
 					let msg = ietf::RequestOk::decode_msg(&mut data, version)?;
-					tracing::debug!(message = ?msg, "subscription update ok");
+					tracing::debug!(msg = ?msg, "subscription update ok");
 					acknowledged(msg);
 					*unanswered -= 1;
 				}
 				_ => {
 					let msg = ietf::RequestError::decode_msg(&mut data, version)?;
 					messages.refused(msg.error_code);
-					tracing::debug!(message = ?msg, "subscription update refused");
+					tracing::debug!(msg = ?msg, "subscription update refused");
 					self.refused = true;
 				}
 			}
@@ -3195,7 +3195,7 @@ impl LearnTrackStatus {
 					};
 					match res {
 						Some(SetupResponse::Response(response)) => {
-							let _ = stream.writer.finish();
+							let _ = stream.writer.finish_and_release();
 							LearnStep::Answered {
 								asked,
 								stream,

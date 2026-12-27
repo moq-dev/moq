@@ -124,6 +124,10 @@ updates:
         versions: [">=0.63"]
       - dependency-name: "windows-core"
         versions: [">=0.63"]
+      # Tokio uses socket2, which resolves windows-sys to 0.61 here.
+      # Lift this once the socket stack moves past 0.61.
+      - dependency-name: "windows-sys"
+        versions: [">=0.62"]
       # Moves with the flake's swole runner by hand; see the nix entry.
       - dependency-name: "swole"
       - dependency-name: "swole-macros"

@@ -49,6 +49,9 @@ pub(super) struct Wakes {
 	/// above any read, so 0 serves both. Never lowered: a group that later fails or leaves
 	/// only sends the read the slow way.
 	newest: AtomicU64,
+	/// The highest key upstream reported as its largest group, or 0: an edge that may convict a
+	/// read before any group lands above it. Kept apart from `newest` since nothing landed.
+	reported: AtomicU64,
 	parked: kio::Lock<Parked>,
 }
 
@@ -58,11 +61,12 @@ struct Parked {
 	/// write that crosses one is never skipped. A read that returns or is dropped leaves its
 	/// deadline behind, and distinct budgets never share one, so it is swept.
 	deadlines: Swept<u64>,
-	/// Reads by their group's key, woken when a group lands above them.
-	landings: BTreeMap<u64, kio::WaiterList>,
+	/// Reads by their group's key, woken when a group lands above them. A publisher
+	/// awaiting a FIN acknowledgement still judges expiry after eviction, so sweep
+	/// departed readers instead of discarding keys below the oldest cached group.
+	landings: Swept<u64>,
 	/// `landings` for groups held from another copy, also woken by their own group
-	/// landing here. Kept apart because this track may never have held them, so falling
-	/// below its oldest group does not end them; their readers leaving does.
+	/// landing here.
 	held: Swept<u64>,
 	/// Exact cache arrivals, independent of the live edge and neighbouring groups.
 	arrivals: Swept<u64>,
@@ -125,6 +129,7 @@ impl Default for Wakes {
 			landing_waiters: AtomicBool::new(false),
 			arrival_waiters: AtomicBool::new(false),
 			newest: AtomicU64::new(0),
+			reported: AtomicU64::new(0),
 			parked: kio::Lock::default(),
 		}
 	}
@@ -221,20 +226,33 @@ impl Wakes {
 		self.landing_waiters.load(Ordering::Relaxed)
 	}
 
-	/// Park `waiter` until a group lands above `key`, returning whether one already
-	/// has. Needs no track lock: a group landing after it either wakes `waiter` or is seen.
+	/// Upstream reported group `key` as its largest: wake the reads below it, whose verdict no
+	/// longer waits on a group landing.
+	pub(super) fn report_edge(&self, key: u64) {
+		self.reported.fetch_max(key, Ordering::Relaxed);
+		// Pairs with the fence in `watch_landing`.
+		fence(Ordering::SeqCst);
+		if self.landing_waiters.load(Ordering::Relaxed) {
+			// A reported edge can change every verdict below it, even across cached groups.
+			self.landed(None, key);
+		}
+	}
+
+	/// Park `waiter` until a group lands above `key` or upstream reports one there, returning
+	/// whether either already has. Needs no track lock: one coming after it either wakes
+	/// `waiter` or is seen.
 	///
-	/// `false` means no servable group ever landed above `key`, so it has no successor
-	/// and neither of the budget's clocks can convict it yet.
+	/// `false` means no servable group ever landed above `key` and upstream named none, so it
+	/// has no successor and neither of the budget's clocks can convict it yet.
 	pub(super) fn watch_landing(&self, key: u64, waiter: &kio::Waiter) -> bool {
 		{
 			let mut parked = self.parked.lock();
-			parked.landings.entry(key).or_default().register(waiter);
+			parked.landings.register(key, waiter);
 			self.landing_waiters.store(true, Ordering::Relaxed);
 		}
-		// Pairs with the fence in `land`.
+		// Pairs with the fences in `land` and `report_edge`.
 		fence(Ordering::SeqCst);
-		self.newest.load(Ordering::Relaxed) > key
+		self.newest.load(Ordering::Relaxed) > key || self.reported.load(Ordering::Relaxed) > key
 	}
 
 	/// Park `waiter`, holding group `key` from another copy, until it or a group
@@ -274,28 +292,23 @@ impl Wakes {
 
 	/// A servable group landed at `key`, so it succeeds every read from `below`, the
 	/// nearest servable group beneath it, up, and continues a held group of its own
-	/// key. Reads below `oldest`, the first group still cached, can no longer expire
-	/// and are forgotten; held groups are not.
-	pub(super) fn landed(&self, below: Option<u64>, key: u64, oldest: u64) {
+	/// key.
+	pub(super) fn landed(&self, below: Option<u64>, key: u64) {
 		let mut woken = Vec::new();
 		{
 			let mut parked = self.parked.lock();
 			let parked = &mut *parked;
-			while let Some(entry) = parked.landings.first_entry()
-				&& *entry.key() < oldest
-			{
-				entry.remove();
-			}
 			let from = below.unwrap_or(0);
-			while let Some(at) = parked.landings.range(from..key).next().map(|(at, _)| *at) {
-				woken.extend(parked.landings.remove(&at));
+			while let Some(at) = parked.landings.lists.range(from..key).next().map(|(at, _)| *at) {
+				woken.extend(parked.landings.lists.remove(&at));
 			}
 			while let Some(at) = parked.held.lists.range(from..=key).next().map(|(at, _)| *at) {
 				woken.extend(parked.held.lists.remove(&at));
 			}
+			parked.landings.drained();
 			parked.held.drained();
 			self.landing_waiters.store(
-				!parked.landings.is_empty() || !parked.held.lists.is_empty(),
+				!parked.landings.lists.is_empty() || !parked.held.lists.is_empty(),
 				Ordering::Relaxed,
 			);
 		}
@@ -314,7 +327,7 @@ impl Wakes {
 			.deadlines
 			.lists
 			.into_values()
-			.chain(parked.landings.into_values());
+			.chain(parked.landings.lists.into_values());
 		let lists = lists
 			.chain(parked.held.lists.into_values())
 			.chain(parked.wall.lists.into_values())

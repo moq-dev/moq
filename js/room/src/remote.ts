@@ -45,6 +45,12 @@ export class Member {
 
 	/** Canvas to paint into; assign from the app. */
 	readonly canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
+	/** Download near the canvas by default (`"20%"`). Use `"always"` to receive video without a canvas. */
+	readonly visible = new Signal<Watch.Video.Visible>("20%");
+	/** Desired video rendition, or automatic selection when absent. */
+	readonly target = new Signal<Watch.Video.Target | undefined>(undefined);
+	/** Stereo position from -1 (left) to 1 (right). `undefined` bypasses the panner. */
+	readonly pan = new Signal<number | undefined>(undefined);
 	/** Mute this member's audio; defaults to false. */
 	readonly muted = new Signal(false);
 	/** Playback volume, 0..1. */
@@ -75,8 +81,8 @@ export class Member {
 		this.player = new Watch.Player({
 			origin: this.in.origin,
 			name: props.path,
-			video: { canvas: this.canvas },
-			audio: { muted: this.muted, volume: this.volume },
+			video: { canvas: this.canvas, visible: this.visible, target: this.target },
+			audio: { muted: this.muted, volume: this.volume, pan: this.pan },
 			viewer: { viewers: this.in.viewers },
 		});
 		this.#signals.cleanup(() => this.player.close());

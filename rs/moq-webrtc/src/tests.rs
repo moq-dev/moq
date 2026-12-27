@@ -543,9 +543,26 @@ async fn a_whip_publisher_past_its_cap_plus_burst_is_closed() {
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn whip_and_whep_round_trip_opus() {
+	round_trip_opus(bind().await).await;
+	assert!(logs_contain("whip client connected"));
+	assert!(logs_contain("whep client connected"));
+	for secret in ["jwt", "canary-7f3e", "user:pass"] {
+		assert!(!logs_contain(secret), "client logs leaked {secret}");
+	}
+}
+
+#[tokio::test]
+async fn whip_and_whep_round_trip_opus_over_ipv6() {
+	let server = Server::bind("[::1]:0".parse().unwrap(), Default::default())
+		.await
+		.unwrap();
+	round_trip_opus(server).await;
+}
+
+async fn round_trip_opus(server: Server) {
 	let (source_origin, mut source) = live();
 	let origin = moq_tokio::origin::spawn();
-	let mut gateway = Gateway::new(&origin).await;
+	let mut gateway = Gateway::on(server, &origin, None).await;
 
 	// Credentials in the dialed URLs must never reach the client's connect logs.
 	let secret = |path: &str| {
@@ -568,11 +585,6 @@ async fn whip_and_whep_round_trip_opus() {
 	let (whep_id, whep_task) = gateway.accepted().await;
 	source.play(OPUS_PACKET, &mut opus_output(&viewed).await).await;
 
-	assert!(logs_contain("whip client connected"));
-	assert!(logs_contain("whep client connected"));
-	for secret in ["jwt", "canary-7f3e", "user:pass"] {
-		assert!(!logs_contain(secret), "client logs leaked {secret}");
-	}
 	assert!(gateway.server.terminate(&whep_id));
 	assert!(gateway.server.terminate(&whip_id));
 	kio::clock::timeout(TIMEOUT, whep_task).await.unwrap().unwrap().unwrap();

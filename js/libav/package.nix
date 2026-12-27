@@ -142,9 +142,13 @@ stdenvNoCC.mkDerivation {
     # at its own copies (@moq/hang's assets()). Two spots break app bundlers before that matters:
     # webpack rewrites the computed import into a lookup that always misses, and an IIFE bundle has
     # no import.meta.url, which the default base reads unguarded while the module loads.
+    #
+    # A worker that can't load its wasm reports a failure, but the frontend fills only the slot for a
+    # success, so its load would hang instead of rejecting.
     substituteInPlace $out/libav-${variant}.mjs \
       --replace-fail 'import(toImport)' 'import(/* webpackIgnore: true */ /* @vite-ignore */ toImport)' \
-      --replace-fail 'libav.base=import.meta.url;libav.base=libav.base.replace(' 'libav.base=import.meta.url&&import.meta.url.replace('
+      --replace-fail 'libav.base=import.meta.url;libav.base=libav.base.replace(' 'libav.base=import.meta.url&&import.meta.url.replace(' \
+      --replace-fail 'handlers={error:[function(ex){rej(ex)},null]' 'handlers={error:[rej,rej]'
     install -Dm444 ${./README.md} $out/README.md
     install -Dm444 ${./index.d.ts} $out/index.d.ts
     jq 'del(.scripts, .devDependencies)

@@ -83,7 +83,14 @@ else
     cmake --install "$build/package" --config Release --prefix "$prefix"
 fi
 
+if [[ "$(uname -s)" == Darwin ]]; then
+    # shellcheck source=sh/cpp/in-tree/check.sh
+    source ../sh/cpp/in-tree/check.sh
+    if [[ -z "$archive" ]]; then check_in_tree cpp "$build" "$ffi_dir"; fi
+fi
+
 run() {
+    if [[ "$(uname -s)" == Darwin ]]; then check_static "$1/$2"; fi
     if [[ -x "$1/$2" ]]; then "$1/$2"; else "$1/Release/$2.exe"; fi
 }
 

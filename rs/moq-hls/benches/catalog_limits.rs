@@ -240,3 +240,11 @@ fn waiting_masters(mut pending: Pending) -> Pending {
 fn main() {
 	swole::main();
 }
+
+#[path = "../tests/fixtures/history.rs"]
+mod history;
+
+#[bench]
+fn shared_catalog_history() {
+	runtime().block_on(history::join());
+}

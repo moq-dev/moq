@@ -1,5 +1,5 @@
-import * as Catalog from "@moq/hang/catalog";
-import { base64ToBytes } from "../base64.ts";
+import type * as Catalog from "@moq/hang/catalog";
+import { resolveDescription } from "../container.ts";
 import { displayAspect, hardwareAcceleration } from "./config.ts";
 
 /**
@@ -7,29 +7,8 @@ import { displayAspect, hardwareAcceleration } from "./config.ts";
  * the config, so the catalog keeps the publisher's string while the decoder configures with this one.
  */
 export async function accepted(config: Catalog.VideoConfig): Promise<string | undefined> {
-	if (!Catalog.containerSupported(config.container)) {
-		// `kind` is the literal "unknown" tag; the container the publisher actually named is in `raw`.
-		const kind = config.container.kind === "unknown" ? config.container.raw.kind : config.container.kind;
-		console.warn(`video: ignoring rendition with unknown container: ${kind}`);
-		return undefined;
-	}
-
-	let description: Uint8Array | undefined;
-	if (config.description) {
-		description = Catalog.Hex.toBytes(config.description);
-	} else if (config.container.kind === "cmaf") {
-		try {
-			const Cmaf = await import("@moq/hang/cmaf");
-			description = Cmaf.decodeInitSegment(base64ToBytes(config.container.init)).description;
-		} catch (err) {
-			// A malformed init segment means we can't extract the codec
-			// description, so we can't probe support reliably. Reject the
-			// track rather than letting isConfigSupported pass on a
-			// description-less config and then having runCmaf fail later.
-			console.warn(`video: malformed CMAF init segment for codec ${config.codec}`, err);
-			return undefined;
-		}
-	}
+	const resolved = await resolveDescription(config, "video");
+	if (!resolved) return undefined;
 
 	// Safari rejects `avc3.*` codec strings even though its H.264 decoder handles inline SPS/PPS,
 	// so retry those as `avc1.*`.
@@ -39,7 +18,7 @@ export async function accepted(config: Catalog.VideoConfig): Promise<string | un
 	for (const codec of codecs) {
 		const { supported } = await VideoDecoder.isConfigSupported({
 			codec,
-			description,
+			description: resolved.description,
 			...displayAspect(config),
 			optimizeForLatency: config.optimizeForLatency ?? true,
 			hardwareAcceleration: hardwareAcceleration(config),

@@ -29,17 +29,17 @@ Steps:
   - Run `snek rs verify-package` to verify an unpacked `.crate` tarball passes `cargo check --offline` and `cargo test --offline` with `snek` removed from `PATH` and an empty cache.
 - **Trust boundary & verification:**
   - Document in `rs/moq-auth/README.md`, `rs/moq-auth/src/lib.rs`, and `doc/lib/rs/moq-auth.md` that Rattle proves the MIR (64-bit `core`/`alloc`), while `mir2rs`, `rustc`, and downstream tests are tested only.
-  - Run `snek prove --check` on x86-64 Linux, upload updated MIR via `snek upload` (`SNEK_R2_*` from `bws`), verify `snek upload --check`, and pass `just ci`, `just rs test -p moq-auth`, `just rs test -p moq-relay`, `just rs test -p moq-cli`, and `snek rs verify-package`.
+  - Run `snek prove --check` on Linux (`x86_64` or `aarch64`), upload updated MIR via `snek upload` (`SNEK_R2_*` from `bws`), verify `snek upload --check`, and pass `just ci`, `just rs test -p moq-auth`, `just rs test -p moq-relay`, `just rs test -p moq-cli`, and `snek rs verify-package`.
 
 Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](https://github.com/moq-dev/moq/issues/13783); mark PR title `!` and document migration in `rs/moq-auth/MIGRATE.md` if public API changes). Wire: none.
 
 ## Waiting
 
-- kixel-ai/rattle2: cut over MIR storage to `https://mir.moq.dev` (`quest/m9/graduate/r2-bucket-cutover.md`) and publish a `snek-v*` release (`quest/m9/graduate/crates-io-materialize.md` has already landed on `kixel-ai/rattle2` `main`). Check that `quest/m9/graduate/r2-bucket-cutover.md` is deleted on `kixel-ai/rattle2` `main` and a `snek-v*` release tag is published.
+- kixel-ai/rattle2: publish `snek-v0.2.0` (containing bwrap-free staged-tempdir proving + `aarch64-linux` proving + pre-compiled `aarch64-linux` stdlib on `https://mir.moq.dev`; `r2-bucket-cutover.md` and `crates-io-materialize.md` have already landed on `kixel-ai/rattle2` `main` and `snek-v0.1.0` is currently latest). Check that `snek-v0.2.0` is published on `kixel-ai/rattle2`.
 
 ## Required
 
-- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23/moq-auth-rattle/foundation-crates.md) - provides `rattle/{kio,paths,kixel_net}` that `rattle/moq_auth` depends on
+- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.22.x/moq-auth-rattle/foundation-crates.md) - provides `rattle/{kio,paths,kixel_net}` that `rattle/moq_auth` depends on
 - [Spike: Split moq-auth Key into SigningKey / VerifyingKey / VerifyingSet and fold Request::detail into Event::End](/quest/0.23/auth-signing-verifying-keys-spike.md) - settles `0.23` `moq-auth` key and request API shape before cutover
 - [Add ML-DSA JWS signing to moq-auth in Rust and JS](/quest/0.23/auth-ml-dsa.md) - settles `0.23` `moq-auth` crypto/key surface before cutover
 
@@ -51,5 +51,6 @@ Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](
 
 ## Hosts
 
-- linux - proving `rattle/moq_auth` and running `snek rs verify-package` requires x86-64 Linux
+- linux - proving `rattle/moq_auth` and running `snek rs verify-package` with bwrap-free `snek-v0.2.0` runs on Linux (`x86_64` or `aarch64`)
 - x86_64
+- aarch64

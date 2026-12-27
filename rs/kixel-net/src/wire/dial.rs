@@ -43,7 +43,7 @@ impl Message for Dial {
 			node: route::decode_target(&mut body)?,
 			protocol: body.string(MAX_PROTOCOL)?.to_owned(),
 			// The rest of the message, so entries that break off early end nothing else.
-			metadata: decode_metadata(body),
+			metadata: Metadata::decode(body),
 		})
 	}
 
@@ -57,38 +57,9 @@ impl Message for Dial {
 		body.u8(self.identity.as_ref().is_some_and(Identity::is_minted).into());
 		route::encode_target(body, self.node);
 		body.blob(self.protocol.as_bytes());
-		match metadata {
-			None => body.varint(0),
-			Some(metadata) => {
-				let entries = metadata.iter();
-				body.varint(entries.len() as u64 + 1);
-				for (key, value) in entries {
-					body.blob(key.as_bytes());
-					body.blob(value.as_bytes());
-				}
-			}
-		}
+		Metadata::encode(metadata.as_ref(), body);
 		Ok(0)
 	}
-}
-
-fn decode_metadata(mut body: Decoder<'_>) -> Result<Option<Metadata>, InvalidMetadata> {
-	const MALFORMED: InvalidMetadata = InvalidMetadata::malformed();
-	let count = body.varint().map_err(|_| MALFORMED)?;
-	let Some(count) = count.checked_sub(1) else {
-		return body.finish().map(|()| None).map_err(|_| MALFORMED);
-	};
-	if count > Metadata::MAX_ENTRIES as u64 {
-		return Err(MALFORMED);
-	}
-	let mut entries = Vec::new();
-	for _ in 0..count {
-		let key = body.string(Metadata::MAX_BYTES).map_err(|_| MALFORMED)?;
-		let value = body.string(Metadata::MAX_BYTES).map_err(|_| MALFORMED)?;
-		entries.push((key, value));
-	}
-	body.finish().map_err(|_| MALFORMED)?;
-	Metadata::new(entries).map(Some)
 }
 
 /// What a datagram flow opens with.

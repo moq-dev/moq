@@ -1,8 +1,17 @@
 {
 	"name": "@moq/msf",
 	"type": "module",
-	"version": "0.22.1",
+	"version": "0.22.3",
 	"description": "MSF (MOQT Streaming Format) catalog types for MoQ",
+	"keywords": [
+		"moq",
+		"msf",
+		"moqt",
+		"catalog",
+		"streaming"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/api/msf",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

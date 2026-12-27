@@ -11,7 +11,9 @@ import "./captions.ts";
 import "./poster.ts";
 import "./lifecycle.ts";
 import "@moq/publish/element";
+import "@moq/publish/ui";
 import "@moq/watch/element";
+import "@moq/watch/ui";
 import { Signal } from "@moq/signals";
 import * as Video from "@moq/video";
 

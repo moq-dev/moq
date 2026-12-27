@@ -35,13 +35,15 @@ done
 printf '%s %s\n' "${0##*/}" "${words[*]}" >>"$LISTED"
 """
 
-# The pinned quest: records its arguments, and for `quest test` runs each task
+# Keep `quest changed` real. Record other calls, and for `quest test` run each task
 # --only names with the `run` script quest.toml gives it, as quest would on a
 # cache miss, so a test sees the recipes behind each task. QUEST_FAIL names
 # tasks that fail with status 3 instead.
 QUEST = """#!{python}
 import os, subprocess, sys, tomllib
 args = sys.argv[1:]
+if args[:1] == ["changed"]:
+    os.execv({quest!r}, sys.argv)
 with open(os.environ["CALLS"], "a") as calls:
     calls.write("pinned quest " + " ".join(args) + "\\n")
 if args[:1] == ["test"]:
@@ -64,7 +66,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
         (self.repo / "sh/api-diff").mkdir()
@@ -88,6 +90,7 @@ class QueryTests(unittest.TestCase):
         for command in (
             "bash",
             "git",
+            "quest",
             "jq",
             "sort",
             "mktemp",
@@ -164,7 +167,7 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("missing", result.stderr)
         self.assertNotIn("skipping", result.stderr)
 
-    def test_host_toolchains_run_modules_without_quest(self):
+    def test_host_toolchains_run_modules_without_quest_test(self):
         # quest test needs the dev shell's quest and Nix; a host toolchain runs each module's own command.
         self.change("js/net/src/index.ts")
         self.change("go/example.go")
@@ -221,11 +224,19 @@ class QueryTests(unittest.TestCase):
         self.expect(True, base="origin/main", rust=True)
         self.expect(True, base="origin/release")
 
+    def test_query_without_base_uses_land_base(self):
+        self.env.update(QUEST_LAND_BASE="origin/main", GITHUB_BASE_REF="missing")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "--query"], cwd=self.repo, env=self.env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["needed=true", "rust=true"])
+
     def test_invalid_base_fails_instead_of_reporting_no_work(self):
         result = self.run_query(base="missing")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("needed=", result.stdout)
-        self.assertIn("cannot resolve merge-base", result.stderr)
+        self.assertIn("cannot find the merge base of missing and HEAD", result.stderr)
 
     def test_execution_still_requires_dev_shell(self):
         result = subprocess.run(
@@ -287,7 +298,7 @@ class QueryTests(unittest.TestCase):
         nix.write_text('#!/usr/bin/env bash\nprintf "nix %s\\n" "$*" >>"$CALLS"\n')
         nix.chmod(0o755)
         quest = self.bin / "quest"
-        quest.write_text(QUEST.format(python=sys.executable))
+        quest.write_text(QUEST.format(python=sys.executable, quest=real_tool("quest")))
         quest.chmod(0o755)
         self.env.update(IN_MOQ_DEV_SHELL="1", CALLS=str(self.root / "calls"))
         (self.root / "calls").unlink(missing_ok=True)
@@ -518,8 +529,8 @@ class QueryTests(unittest.TestCase):
                 " ".join(call.split(" ")[:2]) for call in (calls.read_text() if calls.exists() else "").splitlines()
             } & rust_all
 
-        rust_local = {"rs lint-changed", "rs test-changed"}
-        rust_all = rust_local | {"rs cross-lint-changed", "rs send-depth-changed"}
+        rust_local = {"rs lint-changed", "rs test-changed", "rs lint-targets-changed"}
+        rust_all = rust_local | {"rs doc-changed", "rs cross-lint-changed", "rs send-depth-changed"}
         self.change("rs/dep/src/lib.rs")
         # Local `just check` skips strict-only modules; each phase that passed
         # is remembered, and a failure never is.
@@ -745,14 +756,12 @@ esac
         )
         self.assertEqual([c for c in calls if c.startswith("api-diff ")], [f"api-diff --deny --changed={sha}"])
 
-    def rust_ci(self, just="", **env):
+    def rust_ci(self, just="", extra="rs_cross rs_send_depth", **env):
         """Runs ci over every Rust module."""
         self.change("rs/dep/src/inner.rs")
         self.change("demo/justfile")
         (self.repo / "version.json").write_text('{"phase":"additive"}')
-        self.env.update(
-            env, CHECK_MODULES="rs rs_cross rs_send_depth api_diff carla_bridge relay_free_rust relay_free_smoke"
-        )
+        self.env.update(env, CHECK_MODULES=f"rs {extra} api_diff carla_bridge")
         return [" ".join(call.split()[:2]) for call in self.run_ci(just=just)]
 
     def test_rust_lane_serializes_every_rust_module(self):
@@ -766,14 +775,13 @@ esac
                 "rs send-depth-changed",
                 "api-diff --deny",
                 "carla bridge-check",
-                "relay-free rust-check",
-                "relay-free smoke",
             ],
         )
 
     def test_parallel_rust_gives_each_target_directory_a_lane(self):
         self.env["CHECK_PARALLEL_RUST"] = "1"
         self.assert_parallel_rust(CHECK_JOBS="6")
+        self.assert_parallel_rust(CHECK_JOBS="6", extra="rs_doc rs_lint_targets")
 
     def test_a_host_the_size_of_the_queue_runner_runs_rust_lanes_in_parallel(self):
         self.cpus(64)
@@ -781,28 +789,30 @@ esac
 
     def assert_parallel_rust(self, **env):
         # The first recipe of each lane waits for the others' to start, so a serial run hangs here
-        # until the wait gives up. smoke builds in relay_free_rust's target, so it must come after.
-        started = self.root / "started"
+        # until the wait gives up.
+        started = self.root / ("started-" + env.get("extra", "default"))
         started.mkdir()
         calls = self.rust_ci(
-            f"""case "$*" in
+            f"""case "$2" in
+    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc" ]] || exit 1 ;;
+    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets" ]] || exit 1 ;;
+esac
+case "$*" in
     "rs test-changed "*) ;;
-    "relay-free smoke") sleep 0.1 ;;
     *)
         : >"{started}/$1-${{2%% *}}"
         for _ in $(seq 600); do
             set -- "{started}"/*
-            [ "$#" -lt 6 ] || break
+            [ "$#" -lt 5 ] || break
             sleep 0.05
         done
-        [ "$#" -eq 6 ] ;;
+        [ "$#" -eq 5 ] ;;
 esac
 """,
             **env,
         )
-        self.assertEqual(len(calls), 8, calls)
+        self.assertEqual(len(calls), 6, calls)
         self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
-        self.assertLess(calls.index("relay-free rust-check"), calls.index("relay-free smoke"))
 
     def commit_base(self, *paths):
         for path in paths:
@@ -891,7 +901,10 @@ esac
         self.assertIn("just gh test --all", self.run_lints("--all"))
 
     def test_module_filter_splits_the_gate(self):
-        modules = {"rs": ["rs lint-changed --all", "rs test-changed --all"], "-rs": []}
+        modules = {
+            "rs": ["rs lint-changed --all", "rs test-changed --all"],
+            "-rs": ["rs doc-changed --all", "rs lint-targets-changed --all"],
+        }
         for filter, expected in modules.items():
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
@@ -932,33 +945,31 @@ esac
             "depth": "rs send-depth-changed",
             "flake": "nix flake check --print-build-logs",
             "go": "go check",
+            "js_snippets": "js install frozen",
             "kt": "kt check",
             "locks": "rs standalone-locks --check",
             "py": "py check",
-            "relay_free": "relay-free rust-check",
             "rust": "rs test-changed",
-            "smoke": "relay-free smoke",
             "snippets": "python3 doc/lib/snippets/check.py rust",
             "swift": "swift check",
             "tooling": "pinned quest test --tag tooling",
         }
         for path, expected in (
             (".cargo/config", "cross depth flake rust snippets tooling"),
-            (".cargo/config.toml", "bridge cpp cross depth flake go kt relay_free rust snippets swift tooling"),
+            (".cargo/config.toml", "bridge cpp cross depth flake go kt rust snippets swift tooling"),
             (".config/hakari.toml", "cross depth rust tooling"),
             (".github/workflows/queue.yml", "biome"),
             (".release-plz.toml", "tooling"),
             ("Cargo.lock", "cross depth flake locks rust tooling"),
-            ("Cargo.toml", "bridge cross depth flake locks relay_free rust snippets tooling"),
+            ("Cargo.toml", "bridge cross depth flake locks rust snippets tooling"),
+            ("README.md", "js_snippets snippets"),
             ("bench/compare.py", "tooling"),
             ("bun.lock", "biome tooling"),
-            ("clippy.toml", "bridge cross depth relay_free rust"),
+            ("clippy.toml", "bridge cross depth rust"),
             ("cpp/moq/FFI_SHA256.json", "biome cpp"),
             ("demo/carla/bridge/src/main.rs", "bridge"),
-            ("demo/justfile", "bridge carla relay_free smoke tooling"),
+            ("demo/justfile", "bridge carla tooling"),
             ("demo/python/python.sh", "carla"),
-            ("demo/relay-free/src/main.rs", "relay_free smoke"),
-            ("demo/relay-free/src/main.ts", "biome smoke"),
             ("deny.toml", "bans"),
             ("doc/lib/rs/index.md", "snippets"),
             ("doc/lib/snippets/rust.txt", "snippets"),
@@ -986,7 +997,7 @@ esac
             ("rs/moq-net/README.md", "cross depth rust snippets"),
             ("rs/moq-net/src/session.rs", "cross depth rust"),
             ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake kt locks py rust swift tooling"),
-            ("rust-toolchain.toml", "bridge cross depth flake relay_free rust snippets"),
+            ("rust-toolchain.toml", "bridge cross depth flake rust snippets"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
             ("test/interop/clients/cpp/client", "cpp"),
             ("test/interop/clients/go/client", "go"),

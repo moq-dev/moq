@@ -12,7 +12,7 @@ name: Dependabot
 # PRs that edit `.github/workflows/` cannot be enqueued by this job, whose
 # token intentionally omits `workflows` write permission. They are classified
 # before minting any write token and exit cleanly with a writer-handoff notice
-# so a maintainer can run `quest merge <pr> --land <head>` after review.
+# so a maintainer can run `quest pr land <pr> <head>` after review.
 #
 # The host land daemon picks up the head-pinned auto-merge moq-bot enables.
 
@@ -92,4 +92,4 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           export GH_TOKEN="$BOT_TOKEN"
-          quest merge "$PR_URL" --land "$PR_HEAD"
+          quest pr land "$PR_URL" "$PR_HEAD"

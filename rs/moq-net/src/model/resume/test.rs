@@ -1223,6 +1223,285 @@ fn a_short_group_a_nested_replacement_lacks_reads_on_once_it_lands() {
 	}
 }
 
+/// A reader of group 0 past its first frame on route `a`, which closed the group there without
+/// declaring its end, as a bare FIN does, unless `closes` is false and it stalls open.
+struct Handover {
+	routes: Producer,
+	reading: group::Consumer,
+	sub: track::Subscriber,
+	_keep: (track::RouteProducer, track::Producer, Option<group::Producer>),
+}
+
+fn handover(budget: Duration, closes: bool) -> Handover {
+	let routes = Producer::new();
+	let front = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&front, budget);
+	let mut first = a.create_empty(group::Info { start: 0 }).unwrap();
+	first.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+	let open = match closes {
+		true => first.finish().map(|_| None).unwrap(),
+		false => Some(first),
+	};
+	Handover {
+		routes,
+		reading,
+		sub,
+		_keep: (front, a, open),
+	}
+}
+
+impl Handover {
+	/// Serve a copy holding the first `frames` frames of group 0, still open, and read on from it.
+	fn adopt(&mut self, frames: usize) -> (track::Producer, group::Producer) {
+		let next = copy();
+		let mut group = next.create_empty(group::Info { start: 0 }).unwrap();
+		for frame in [b"a", b"b"].into_iter().take(frames) {
+			group.write_frame(Frame::new(ts(0), frame.as_ref())).unwrap();
+		}
+		self.routes.serve(next.consume());
+		(next, group)
+	}
+
+	fn waits(&mut self) {
+		assert!(self.reading.poll_read_frame(&fresh()).is_pending());
+	}
+
+	/// The group ended cleanly after its first frame, for every read and for a clone.
+	fn ends(mut self) {
+		let mut before = self.reading.clone();
+		for reading in [&mut before, &mut self.reading] {
+			for _ in 0..2 {
+				assert_eq!(read(reading), None);
+				assert!(matches!(reading.poll_finished(&fresh()), Poll::Ready(Ok(1))));
+			}
+			assert!(matches!(reading.poll_closed(&fresh()), Poll::Ready(Ok(()))));
+			let mut batch = Vec::new();
+			assert!(matches!(
+				reading.poll_read_batch(&fresh(), &mut batch, 4),
+				Poll::Ready(Ok(()))
+			));
+			assert!(batch.is_empty());
+			assert!(matches!(reading.poll_next_frame(&fresh()), Poll::Ready(Ok(None))));
+			assert_eq!(read(&mut reading.clone()), None);
+			assert_eq!(reading.expired_under(), None, "no stale drop");
+		}
+		assert_eq!(self.sub.take_stale().groups, 0);
+	}
+
+	/// The group failed with `code`, for every read.
+	fn fails(mut self, code: StreamError) {
+		for _ in 0..2 {
+			let Poll::Ready(Err(err)) = self.reading.poll_read_frame(&fresh()) else {
+				panic!("the group fails");
+			};
+			assert_eq!(StreamError::from(&err), code, "{err:?}");
+			assert!(matches!(self.reading.poll_finished(&fresh()), Poll::Ready(Err(_))));
+		}
+	}
+}
+
+/// A group a route closed cleanly, without declaring its end, ends there once the copy adopted
+/// to look for more is reset showing none, whether a frame read or an end check meets it.
+/// Mirrors the JS `a clean close stands once the copy adopted past it ...`.
+#[test]
+#[cfg(feature = "async")]
+fn a_clean_close_stands_once_the_replacement_is_reset() {
+	for end_check in [false, true] {
+		let mut test = handover(HOUR, true);
+		let (_b, group) = test.adopt(1);
+		test.waits();
+		group.handle().abort_received(Error::Stream(StreamError::Old)).unwrap();
+		if end_check {
+			assert!(matches!(test.reading.poll_finished(&fresh()), Poll::Ready(Ok(1))));
+		}
+		test.ends();
+	}
+}
+
+/// As above, once the copy adopted closes the group below the first close instead.
+#[test]
+#[cfg(feature = "async")]
+fn a_clean_close_stands_once_the_replacement_closes_below_it() {
+	let mut test = handover(HOUR, true);
+	let next = copy();
+	let group = next.create_empty(group::Info { start: 0 }).unwrap();
+	test.routes.serve(next.consume());
+	let _ = test.reading.poll_read_frame(&fresh());
+	group.finish().unwrap();
+	test.ends();
+}
+
+/// As above, once the copy adopted stalls past the reader's budget.
+#[kio::test]
+async fn a_clean_close_stands_once_the_replacement_goes_stale() {
+	let mut test = handover(Duration::from_secs(1), true);
+	let (b, _group) = test.adopt(1);
+	test.waits();
+	for key in [1000, 3000] {
+		append(&b, key);
+	}
+	test.ends();
+}
+
+/// Capping a reader at a close it looked past, then lifting the cap, keeps the close.
+#[test]
+#[cfg(feature = "async")]
+fn a_clean_close_stands_past_a_cap_lifted_later() {
+	let mut test = handover(HOUR, true);
+	let (_b, group) = test.adopt(1);
+	test.waits();
+	test.reading.end_at(1);
+	assert_eq!(read(&mut test.reading), None);
+	test.reading.end_at(None);
+	test.waits();
+	group.handle().abort_received(Error::Stream(StreamError::Old)).unwrap();
+	test.ends();
+}
+
+/// A copy that shows a frame at or past the close, delivered or not, whole or still arriving,
+/// proves the close cut the group short, so its failure or expiry is the group's.
+#[kio::test]
+async fn a_replacement_showing_more_overrules_a_clean_close() {
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum More {
+		Delivered,
+		Unread,
+		Arriving,
+	}
+	for more in [More::Delivered, More::Unread, More::Arriving] {
+		for expires in [false, true] {
+			// A frame in hand is drained first, so only a reset loses one unread.
+			if more == More::Unread && expires {
+				continue;
+			}
+			let mut test = handover(Duration::from_secs(1), true);
+			let (b, mut group) = test.adopt(1);
+			test.waits();
+			let mut arriving = None;
+			match more {
+				More::Arriving => {
+					let info = crate::frame::Info {
+						size: 4,
+						timestamp: ts(0),
+					};
+					let handle = group.handle();
+					let mut frame = group.create_frame(info).unwrap();
+					frame.write(bytes::Bytes::from_static(b"b")).unwrap();
+					arriving = Some(frame);
+					if expires {
+						for key in [1000, 3000] {
+							append(&b, key);
+						}
+					} else {
+						handle.abort_received(Error::Stream(StreamError::Old)).unwrap();
+					}
+				}
+				_ => {
+					group.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+					if more == More::Delivered {
+						assert_eq!(read(&mut test.reading), Some(b"b".to_vec()));
+					}
+					if expires {
+						for key in [1000, 3000] {
+							append(&b, key);
+						}
+					} else {
+						group.handle().abort_received(Error::Stream(StreamError::Old)).unwrap();
+					}
+				}
+			}
+			test.fails(StreamError::Old);
+			drop(arriving);
+		}
+	}
+}
+
+/// A serving copy that starts past the close shows the group runs on, though the reader cannot
+/// continue there: the group fails instead of passing off what it read as whole.
+#[test]
+#[cfg(feature = "async")]
+fn a_replacement_starting_past_a_clean_close_fails_the_group() {
+	for shed in [false, true] {
+		let mut test = handover(HOUR, true);
+		let next = copy();
+		let requests = next.requests();
+		let track::Received::Group(mut group) = next.create_group_at(group::Info { start: 0 }, 3, 0..0).unwrap() else {
+			panic!("nothing else holds the group");
+		};
+		group.write_frame(Frame::new(ts(0), b"d".as_ref())).unwrap();
+		test.routes.serve(next.consume());
+		test.waits();
+		if shed {
+			group.handle().abort_received(Error::Stream(StreamError::Old)).unwrap();
+		}
+		let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+		assert_eq!(request.frame_start(), 1);
+		request.reject(Error::Stream(StreamError::NotFound));
+		let res = test.reading.read_frame().now_or_never();
+		assert!(matches!(res, Some(Err(_))), "shed={shed}: {res:?}");
+		assert!(matches!(test.reading.poll_finished(&fresh()), Poll::Ready(Err(_))));
+	}
+}
+
+/// A group no copy closed fails as the copy adopted once it stalled does.
+#[test]
+#[cfg(feature = "async")]
+fn a_stalled_group_fails_with_its_replacement() {
+	let mut test = handover(HOUR, false);
+	let (_b, group) = test.adopt(1);
+	test.waits();
+	group.handle().abort_received(Error::Stream(StreamError::Old)).unwrap();
+	test.fails(StreamError::Old);
+}
+
+/// A close stands across every copy adopted since that shows nothing past it, and gives way to
+/// one that does, whose end is then the group's.
+#[test]
+#[cfg(feature = "async")]
+fn a_clean_close_stands_across_a_chain_of_replacements() {
+	for more in [false, true] {
+		let mut test = handover(HOUR, true);
+		let (b, second) = test.adopt(1);
+		test.waits();
+		second.handle().abort(SessionError::Internal.into()).unwrap();
+		b.abort(SessionError::Internal.into()).unwrap();
+		test.waits();
+		let (_c, mut third) = test.adopt(1);
+		test.waits();
+		if !more {
+			third.handle().abort_received(Error::Stream(StreamError::Old)).unwrap();
+			test.ends();
+			continue;
+		}
+		third.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+		third.finish_at(1).unwrap();
+		assert_eq!(read(&mut test.reading), Some(b"b".to_vec()));
+		assert_eq!(read(&mut test.reading), None);
+		assert_eq!(test.reading.end(), Some(1));
+	}
+	// What a copy showed outlives it.
+	let mut test = handover(HOUR, true);
+	let (b, second) = test.adopt(1);
+	test.waits();
+	let handle = second.handle();
+	let arriving = second.create_frame(crate::frame::Info {
+		size: 4,
+		timestamp: ts(0),
+	});
+	handle.abort(SessionError::Internal.into()).unwrap();
+	b.abort(SessionError::Internal.into()).unwrap();
+	drop(arriving);
+	test.waits();
+	let (_c, third) = test.adopt(1);
+	test.waits();
+	third.handle().abort_received(Error::Stream(StreamError::Old)).unwrap();
+	test.fails(StreamError::Old);
+}
+
 /// A reader waiting on an inner front's expiry must follow its first copy and
 /// wake again when a different copy takes over.
 #[test]
@@ -7764,6 +8043,48 @@ fn a_parked_group_wakes_when_the_route_changes() {
 	let b = copy();
 	routes.serve(b.consume());
 	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn a_repeated_parked_group_read_does_not_settle_the_route_again() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	write(&a, 10);
+	write(&a, 11);
+	let mut sub = history(&logical);
+	assert_eq!(drain(&mut sub, false), [11, 10]);
+	let b = track::Request::new(Arc::new(broadcast::Info::default()), "video");
+	routes.serve(b.consume());
+	a.abort(Error::Stream(StreamError::Cancel)).unwrap();
+	let mut b = b.accept(crate::track::Info::timed());
+	b.received();
+	b.anchored();
+	b.start_at(11).unwrap();
+	sub.edit(track::Edit {
+		placed: Default::default(),
+		retire: Vec::new(),
+		add: vec![(
+			1,
+			track::Range {
+				start: crate::track::Start::Time(5),
+				end: Some(9),
+				..Default::default()
+			},
+		)],
+		feed: false,
+	})
+	.unwrap();
+	let noop = kio::Waiter::noop();
+	assert!(sub.poll_recv_group(&noop).is_pending());
+	let wake = Arc::new(Wake::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	while b.poll_subscription_changed(&waiter).is_ready() {}
+	wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
+	assert!(sub.poll_recv_group(&noop).is_pending());
+	assert!(!wake.0.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 /// A reader holding group 2, which its quiet route never finishes, after the front

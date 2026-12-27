@@ -14,19 +14,19 @@ use moq_net::Timestamp;
 
 use crate::convert::Rgba;
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 mod producer;
-#[cfg(target_os = "windows")]
+#[cfg(windows_screen)]
 pub(super) use producer::Area;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 pub(super) use producer::Producer;
-#[cfg(target_os = "windows")]
+#[cfg(windows_screen)]
 pub(super) use producer::scale;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(linux_screen, macos_screen))]
 pub(super) use producer::unpremultiply;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 mod sampler;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+#[cfg(desktop_screen)]
 pub(super) use sampler::Sampler;
 
 /// Where the pointer was, and what it looked like, from `timestamp` on.

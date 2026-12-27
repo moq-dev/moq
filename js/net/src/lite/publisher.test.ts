@@ -3580,6 +3580,27 @@ test("lite draft-07: serves groups before the source says where its feed starts"
 // A time start a relay's copy has yet to place, added by an update beside a range starting later,
 // is served from the group its upstream places it in, though that group starts below the time.
 // Mirrors the Rust `lite07_an_unplaced_time_start_serves_the_group_below_its_time`.
+// SKIP is one group's verdict, so a read of the whole subscription failing with it resets the stream
+// with another code: a peer would otherwise take every other group open on it as never produced.
+test("lite draft-07: a read failing with SKIP resets the subscription without it", async () => {
+	const version = Version.DRAFT_07;
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const sub = await servedSubscription({ version, prefill: [1000n], ranges: [{ start: { absolute: 1000n } }] });
+	const requests = sub.track.requests();
+	try {
+		// Before every group held, so the handler is asked for the time.
+		await replayUpdate({ priority: 0, ranges: [{ start: { time: 500n } }] }).encode(sub.client.writer, version);
+		const fill = defined(await requests.requestedFill());
+		fill.refuseGroups(fill.start, fill.end, new StreamError(StreamCode.Skip));
+		fill.close();
+		await expect(sub.client.reader.closed).rejects.toMatchObject({ code: StreamCode.Internal });
+	} finally {
+		warn.mockRestore();
+		requests.close();
+		await sub.close();
+	}
+});
+
 test("lite draft-07: an unplaced time start serves the group below its time", async () => {
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({
@@ -3782,6 +3803,131 @@ test("lite-07: a live join names the expired history once, in one OLD", async ()
 		hooks.dropTrackGroups(sub.track, next, next + 1n, { reason: "drop" });
 		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
 			drop: { start: next, end: next + 1n },
+		});
+	} finally {
+		await sub.close();
+	}
+});
+
+// The verdict names a max age only where a live join asked a finite one: past the track's own, what
+// history or an unlimited join reads is dropped. Mirrors the Rust
+// `lite07_names_groups_past_publisher_max_age_by_the_joins_covering_them`.
+test.each<[string, WireRange[], ReturnType<typeof given>[]]>([
+	["history", [{}], [["drop", 0n, 2n]]],
+	["an unlimited join", [{ start: liveAnchor(null) }], [["drop", 0n, 2n]]],
+	["a finite join", [within(5000)], [["old", 0n, 2n]]],
+	[
+		"history beside a finite join",
+		[{ start: { absolute: 0n }, end: { absolute: 1n } }, within(5000)],
+		[
+			["drop", 0n, 1n],
+			["old", 1n, 2n],
+		],
+	],
+])("lite-07: a group past Publisher Max Age is named for %s", async (_name, ranges, expected) => {
+	const version = Version.DRAFT_07;
+	const prefill = [0n, 1n, 2n, 10_000n];
+	const sub = await servedSubscription({ version, ranges, prefill, maxAge: Duration.millis(1000) });
+	try {
+		const named: ReturnType<typeof given>[] = [];
+		while (named.length < expected.length) {
+			const resp = await decodeSubscribeResponse(sub.client.reader, version);
+			if ("start" in resp) continue;
+			if ("old" in resp) expect(resp.old.maxAge).toBe(5000);
+			named.push(given(resp));
+		}
+		expect(named).toEqual(expected);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A drop names the span of the group it gives up, but not the starts inside it told already: each
+// is named once, whether the join gives the group up unread or while its stream waits for credit.
+// Mirrors the Rust `lite07_a_widened_drop_leaves_out_what_was_told`.
+const toldInside: [string, [bigint, bigint], [bigint, bigint][]][] = [
+	[
+		"middle",
+		[12n, 14n],
+		[
+			[10n, 12n],
+			[14n, 20n],
+		],
+	],
+	["tail", [15n, 20n], [[10n, 15n]]],
+	[
+		"start",
+		[11n, 13n],
+		[
+			[10n, 11n],
+			[13n, 20n],
+		],
+	],
+];
+for (const from of ["unread", "waiting"] as const) {
+	test.each(toldInside)(
+		`lite-07: a widened drop leaves out a told %s (${from})`,
+		async (_name, [start, end], rest) => {
+			const version = Version.DRAFT_07;
+			const sub = await servedSubscription({ version, ranges: [within(100)], prefill: [0n] });
+			try {
+				expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+					start: { start: 0n },
+				});
+				expect(await sub.servedSequence()).toBe(0n);
+				hooks.dropTrackGroups(sub.track, start, end, { reason: "drop" });
+				expect(given(await decodeSubscribeResponse(sub.client.reader, version))).toEqual(["drop", start, end]);
+
+				// Whole, and behind the live edge before it was read or before its stream opened.
+				if (from === "unread") sub.serve(1000n);
+				else sub.quic.createUnidirectionalStream = () => new Promise(() => undefined);
+				const group = hooks.createEmpty(sub.track, 10n);
+				group.writeFrame(textFrame("x", Timestamp.fromMillis(10)));
+				group.finishAt(20n);
+				if (from === "waiting") {
+					await settle();
+					sub.serve(1000n);
+				}
+				for (const [first, last] of rest) {
+					expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+						old: { start: first, end: last, maxAge: 100 },
+					});
+				}
+
+				// Nothing else was named: the next message is the drop given up now.
+				hooks.dropTrackGroups(sub.track, 2000n, 2001n, { reason: "drop" });
+				expect(given(await decodeSubscribeResponse(sub.client.reader, version))).toEqual([
+					"drop",
+					2000n,
+					2001n,
+				]);
+			} finally {
+				await sub.close();
+			}
+		},
+	);
+}
+
+// A reset may lose the GROUP_END it follows, so the starts that told are named again with the group.
+test("lite-07: a group whose lost stream sent GROUP_END is named whole", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, ranges: [within(100)], reliable: "plain" });
+	try {
+		sub.reliable.acked = false;
+		sub.reliable.fin = false;
+		const group = hooks.createEmpty(sub.track, 2n);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(2)));
+		group.finishAt(6n);
+		expect(await sub.servedHeader()).toBe(2n);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("start");
+		await settle();
+		sub.reliable.fin = true;
+
+		sub.serve(1000n);
+		await clock.advance(Duration.millis(100));
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			old: { start: 2n, end: 6n, maxAge: 100 },
 		});
 	} finally {
 		await sub.close();

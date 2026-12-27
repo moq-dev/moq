@@ -1,8 +1,17 @@
 {
 	"name": "@moq/watch",
 	"type": "module",
-	"version": "0.22.1",
-	"description": "Watch Media over QUIC broadcasts",
+	"version": "0.22.2",
+	"description": "Watch Media over QUIC broadcasts with synchronized audio and video playback",
+	"keywords": [
+		"moq",
+		"watch",
+		"media",
+		"quic",
+		"webcodecs"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/watch",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",
@@ -11,6 +20,11 @@
 	},
 	"exports": {
 		".": "./src/index.ts",
+		"./audio": "./src/entry/audio.ts",
+		"./video": "./src/entry/video.ts",
+		"./text": "./src/entry/text.ts",
+		"./thumbnail": "./src/entry/thumbnail.ts",
+		"./player": "./src/entry/player.ts",
 		"./element": "./src/element.ts",
 		"./ui": "./src/ui/element.ts",
 		"./support": "./src/support/index.ts",

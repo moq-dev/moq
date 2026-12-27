@@ -63,15 +63,17 @@ class SelectionTest(unittest.TestCase):
         snippets = self.root / "doc/lib/snippets"
         snippets.mkdir(parents=True)
         (snippets / "check.py").write_text("import pathlib, sys\npathlib.Path('checked').write_text(sys.argv[1])\n")
-        changed = sh / "changed.sh"
-        changed.write_text("#!/bin/sh\nprintf '%s\\n' js/auth/src/token.ts demo/pub/worker.ts quest/unrelated.md\n")
-        changed.chmod(0o755)
         tools = self.root / "tools"
         tools.mkdir()
         for command in ("bun", "uv", "quest", "nixfmt", "taplo"):
             stub = tools / command
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
+        (tools / "quest").write_text(
+            '#!/bin/sh\ncase "$*" in\n'
+            '  "changed --base base"|"changed --merge-base base") echo base ;;\n'
+            '  "changed base") printf "%s\\n" js/auth/src/token.ts demo/pub/worker.ts quest/unrelated.md ;;\nesac\n'
+        )
         just = tools / "just"
         subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
         calls = self.root / "calls"

@@ -1,5 +1,9 @@
 # moq-relay
 
+[![Crates.io](https://img.shields.io/crates/v/moq-relay.svg)](https://crates.io/crates/moq-relay)
+[![Guide](https://img.shields.io/badge/guide-doc.moq.dev-blue)](https://doc.moq.dev/bin/relay/)
+[![API](https://docs.rs/moq-relay/badge.svg)](https://docs.rs/moq-relay/)
+
 **moq-relay** is a server that forwards subscriptions from publishers to subscribers, caching and deduplicating along the way.
 It's designed to be run in a datacenter, relaying media across multiple hops to deduplicate and improve QoS.
 

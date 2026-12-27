@@ -4,7 +4,7 @@ use moq_relay::{Config, Relay};
 
 mod supervise;
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix))]
 #[global_allocator]
 static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
 

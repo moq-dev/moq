@@ -4,7 +4,7 @@ The authorization contract for Media over QUIC, in TypeScript: the request a
 relay sends per session and the grant an auth server answers with, plus the JWT
 a client presents in its query and the keys that sign and verify it. For the
 contract, the relay flags, and worked examples, see the
-[Authentication Documentation](../../doc/bin/relay/auth.md).
+[Authentication Documentation](https://doc.moq.dev/bin/relay/auth).
 
 Grants and claims name paths with prefixes from `@moq/net/prefix`: `foo` is `foo`
 and everything beneath it, and the empty prefix `""` is everything. Signing takes
@@ -24,7 +24,7 @@ npm add @moq/auth
 ```
 
 The package has no CLI: to generate keys and sign or verify tokens from a shell, use the
-`moq` binary's `moq auth generate`, `sign`, and `verify` ([CLI docs](../../doc/bin/cli/auth.md)).
+`moq` binary's `moq auth generate`, `sign`, and `verify` ([CLI docs](https://doc.moq.dev/bin/cli/auth)).
 
 ## Usage
 
@@ -90,7 +90,7 @@ async function authorize(body: Request) {
 
 ### Working example
 
-See **[examples/sign-and-verify.ts](./examples/sign-and-verify.ts)** for a complete working example.
+See **[examples/sign-and-verify.ts](https://github.com/moq-dev/moq/blob/main/js/auth/examples/sign-and-verify.ts)** for a complete working example.
 
 ## License
 

@@ -42,4 +42,3 @@ Public API: additive (`moq_net::track::Ordered::{poll_read_frame, read_frame}` a
 ## Related
 
 - [Expose retry_from_startup across moq-tokio, moq-ffi, and @moq/net](/quest/0.22.x/reconnect-retry-from-startup.md) - sibling `0.22.x` cross-repo ergonomics quest
-- [Consolidate URL redaction/JWT helpers and add @moq/auth renew()](/quest/0.22.x/credential-url-redact-and-renew.md) - sibling renewal helper quest (`studio`'s renewal reader combines both)

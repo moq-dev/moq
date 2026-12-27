@@ -14,6 +14,7 @@ import type { Claim, Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { after } from "../util/timer.ts";
 import { type RequestSlot, wireOf } from "../wire.ts";
+import type { Attempt } from "./diagnostics.ts";
 import type { Session } from "./session.ts";
 
 /** Why a connection refuses the removed `discovery` option rather than ignoring it. */
@@ -82,7 +83,7 @@ interface Reported {
  *
  * @internal
  */
-export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
+export function forwardAnnounced(conn: Session, origin: OriginProducer, attempt?: Attempt): void {
 	const originWire = wireOf(origin);
 	const session = wireOf(conn);
 	const exclusive = session.exclusive;
@@ -181,7 +182,8 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		blind = true;
 		// Plain requests can still use this session's blind answers. Announcement followers
 		// keep waiting for a source that can discover their path.
-		console.warn("broadcast discovery failed; broadcasts resolve on request only.", failure);
+		if (attempt) attempt.record("announce_ended", "broadcast discovery failed", failure);
+		else console.debug("broadcast discovery failed; broadcasts resolve on request only.", failure);
 		detach();
 		detach = originWire.attach(false);
 	};

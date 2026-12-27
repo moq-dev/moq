@@ -111,6 +111,11 @@
 			}
 		},
 		{
+			// Libraries may report the negotiated version. Only the transports branch on it.
+			"includes": ["js/*/src/**", "!js/net/**", "!js/qmux/**", "!**/*.test.ts"],
+			"plugins": ["./js/common/no-external-version-branch.grit"]
+		},
+		{
 			// The audio jitter reference is the corpus generator, not a library: an
 			// implementation that calls it proves nothing about the normative document.
 			// Host timer imports would also bypass the @moq/clock test preload; they live here

@@ -34,6 +34,5 @@ Public API: breaking in `moq-tokio`, `moq-net`, `moq-ffi` (+ all retained bindin
 
 ## Related
 
-- [Consolidate URL redaction/JWT helpers and add @moq/auth renew()](/quest/0.22.x/credential-url-redact-and-renew.md) - provides `extract_jwt` and `redact_url` for callers migrating off URL `?jwt=`
 - [moq-ffi MoqError variants for refused connects and invalid local writes](/quest/0.23/ffi-refused-error.md) - `0.23` FFI non-retryable error mapping
 - [Gapless credential switch on live connections](/quest/0.24/connection-credential-switch.md) - `0.24` credential handover work

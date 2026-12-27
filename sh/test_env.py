@@ -29,6 +29,7 @@ def dispatch_env(**overrides):
         "CHECK_PARALLEL_RUST",
         "CHECK_TIMES",
         "CHECK_RERUN",
+        "QUEST_LAND_BASE",
         "GITHUB_BASE_REF",
         "GITHUB_ACTIONS",
         "GITHUB_STEP_SUMMARY",

@@ -51,8 +51,8 @@ const SETTLE = Duration.millis(100);
 const WARM = [0n, 1000n, 2000n];
 
 /** A lite-07 session reading `path` from `origin`, with what it writes on each stream it opens. */
-async function reading(origin: OriginProducer) {
-	const pair = createMockTransportPair(ALPN_07);
+async function reading(origin: OriginProducer, latency = Duration.ZERO) {
+	const pair = createMockTransportPair(ALPN_07, { latency });
 	const [serve, read] = await Promise.all([
 		accept({ transport: pair.server, url, publish: origin.consume() }),
 		connect({ url, transport: pair.client }),
@@ -208,6 +208,40 @@ test("sealed copy: a live join reads a final group short of the end", async () =
 		copy.close();
 	}
 });
+
+// The relay's only subscription asked past the track's end, so its copy learned the end and the final
+// group's key but holds no group. A viewer joining live still reads that group, or ends where the
+// publisher skipped it, whenever it joins: before the answer, after it, and once the subscription is over.
+for (const skipped of [false, true]) {
+	for (const max of [Duration.ZERO, null]) {
+		test(`empty copy: a live join within ${max?.asMillis() ?? "any"} ms ${skipped ? "ends at a skipped tail" : "reads the final group"}`, async () => {
+			const clock = manual();
+			for (const delay of [0, 15, 21, 25, 35, 45, 200]) {
+				const source = new OriginProducer();
+				const broadcast = source.route(path).broadcast;
+				const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+				if (skipped) hooks.skipTrackGroups(track, 0n, 8001n);
+				else append(track, 0n).finishAt(8001n);
+				if (skipped) track.finishAt({ group: 8001n, frame: 0 });
+				else track.finish();
+				const relay = await clock.drive(reading(source, Duration.millis(10)));
+				const past = relay.copy.track("video").subscribe({ ranges: [{ start: 9000n, end: 9500n }] });
+				try {
+					const ended = past.recvGroup();
+					await clock.advance(Duration.millis(delay));
+					const { groups } = await join(clock, relay.copy, max);
+					expect([delay, groups]).toEqual([delay, skipped ? [] : [0n]]);
+					expect(await clock.drive(timeout(STALL, ended))).toBeUndefined();
+				} finally {
+					past.close();
+					relay.close();
+					broadcast.close();
+					source.close();
+				}
+			}
+		});
+	}
+}
 
 // Once the copy holds the final group, later joins are placed without asking upstream.
 test("sealed copy: a recovered tail places later joins", async () => {

@@ -10,6 +10,9 @@ without uploading every feed. Run [`moq import rtsp`](/bin/cli/import) on
 the camera LAN and let the browser pull the feeds it needs through a
 [relay](/bin/relay/).
 
+For a staged move from an always-on camera wall, see the [ingest migration
+guide](/migrate/ingest).
+
 **On the LAN**, the importer continuously pulls each camera's stream, even
 when nobody watches. **Across the WAN**, it announces each broadcast but
 sends no audio or video to the relay unless someone subscribes to that track.

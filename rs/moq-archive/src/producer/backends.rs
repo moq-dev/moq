@@ -17,6 +17,7 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use percent_encoding::percent_decode_str;
+use reqwest as _; // Enable rustls for object_store's S3 client without a second provider.
 
 use super::*;
 

@@ -29,7 +29,7 @@ Start with the [web components](#web-components) for media playback or publishin
 
 ## Web components
 
-No framework or build step required:
+No framework or build step required. This page plays a public test stream and publishes your camera:
 
 ```html
 <script type="module">
@@ -37,14 +37,16 @@ No framework or build step required:
     import "https://esm.sh/@moq/publish/element";
 </script>
 
-<moq-publish url="https://relay.example.com/anon" name="room/alice.hang" source="camera">
-    <video muted autoplay></video>
-</moq-publish>
-
-<moq-watch url="https://relay.example.com/anon" name="room/alice.hang">
+<moq-watch url="https://cdn.moq.dev/demo" name="bbb.hang" muted>
     <canvas></canvas>
 </moq-watch>
+
+<moq-publish url="https://cdn.moq.dev/anon" name="my-room/camera.hang" source="camera">
+    <video muted autoplay></video>
+</moq-publish>
 ```
+
+Anything on `/anon` is public, so pick your own name. To watch your camera, point a `<moq-watch>` at the same `url` and `name`.
 
 With a bundler, run `bun add @moq/watch @moq/publish` and import `/element` (and optionally `/ui` for controls). Every HTML attribute mirrors a reactive JS property, and the underlying pipelines (`broadcast`, `video`, `audio`, `signals`) are exposed directly. See [Framework Integration](/lib/js/frameworks) for React, Next.js, Vue, Nuxt, and Svelte examples.
 
@@ -52,13 +54,14 @@ With a bundler, run `bun add @moq/watch @moq/publish` and import `/element` (and
 
 | Browser | Transport |
 | --- | --- |
-| Chrome, Edge 97+ | WebTransport (QUIC) |
-| Firefox 153+ | WebTransport (older Firefox uses WebSocket fallback) |
-| Safari / iOS (WebKit) | Automatic WebSocket fallback |
-| Anything else | Automatic WebSocket fallback (subject to TCP head-of-line blocking) |
+| Chrome, Edge 119+ | WebTransport (QUIC) |
+| Firefox 124+ | WebSocket fallback (WebTransport from 153+) |
+| Safari / iOS (WebKit) 17.4+ | Automatic WebSocket fallback |
 
 Outside `localhost`, WebTransport requires a publicly trusted TLS certificate (or pinned fingerprint). Use `<moq-watch-support>` and `<moq-publish-support>` to inspect WebCodecs support at runtime.
 
+Browsers below these floors are unsupported because the packages use `Promise.withResolvers` and `AbortSignal.any` unconditionally.
+
 ## Server-side
 
-`@moq/net` runs in Bun, Node 21+, and Deno over WebSocket out of the box (install [`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport) for native QUIC). `@moq/watch` and `@moq/publish` are browser-only.
+`@moq/net` runs in Node 22+, Bun, and Deno over WebSocket out of the box (install [`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport) for native QUIC). `@moq/watch` and `@moq/publish` are browser-only.

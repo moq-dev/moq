@@ -995,10 +995,16 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 
 	/// Refine the rendition, refusing an unserializable edit before retaining it.
 	pub(crate) fn config(&self) -> crate::Result<C> {
-		if !self.present {
-			return Err(self.unpublished());
+		self.current()?.ok_or(crate::Error::NotPublished)
+	}
+
+	/// The current config, if published. A closed catalog still reports its terminal error
+	/// when a caller tries to publish the first config.
+	pub(crate) fn current(&self) -> crate::Result<Option<C>> {
+		if self.present {
+			return Ok(self.catalog.config::<C>(&self.name));
 		}
-		self.catalog.config::<C>(&self.name).ok_or(crate::Error::NotPublished)
+		self.catalog.closed().map_or(Ok(None), Err)
 	}
 
 	pub(crate) fn replace(&mut self, config: C) -> crate::Result<()> {

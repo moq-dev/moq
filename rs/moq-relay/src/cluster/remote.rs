@@ -577,10 +577,11 @@ impl Cluster {
 		let lan = target.is_some_and(|target| target.lan);
 		// LAN-only startup validates the template on the same kind of ephemeral
 		// socket as the actual LAN dials, leaving a configured fixed port alone.
-		if self.shared.dialer.is_none() && ephemeral {
-			let mut bind = connect.resolve().bind;
+		if self.shared.dialer.is_none()
+			&& ephemeral
+			&& let Some(bind) = &mut connect.bind
+		{
 			bind.set_port(0);
-			connect.bind = Some(bind);
 		}
 		if connect.backoff.timeout().is_none() {
 			connect.backoff.timeout = Some(PEER_RETRY.into());

@@ -52,7 +52,7 @@ use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER, MAX_REORDER_SPAN, Settle};
 use crate::container::name::{Name, Names};
 use crate::container::{ExportSource, Frame};
-use crate::jitter::{self, Arrival, Push};
+use crate::jitter::{self, Arrival, Playback, Push};
 
 use super::adts;
 use super::catalog;
@@ -349,9 +349,8 @@ where
 	pcr_discontinuity: bool,
 	/// Lays the muxed packets onto the PCR grid.
 	schedule: Schedule,
-	/// Read each track from the oldest group the delay still reaches, rather than the live
-	/// edge: a test exporting a broadcast it wrote whole.
-	replay: bool,
+	/// Chosen once, from this publisher's initial subscription answers, before reading media.
+	playback: Option<Playback>,
 	/// Wakes the export when the next slot or run is due on the jitter buffer's clock.
 	slot_timer: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
 	/// Output bytes ready to hand out, one frame per grid slot, each with what it tells
@@ -936,7 +935,7 @@ impl Track {
 			}
 		}
 		// A silent source reads no later arrival to settle what its clock holds, so its timer does.
-		if silent && !input.waiting_for_header {
+		if silent && !input.waiting_for_header && !input.jitter.reading(&self.key).recording() {
 			let bound = self.timing.bound();
 			while let Poll::Ready(now) = self.clock.poll_overdue(bound, input.jitter.delay(), waiter) {
 				self.latest = self.latest.max(now);
@@ -1120,7 +1119,7 @@ impl Track {
 		{
 			key = if start.is_some()
 				&& shared == start
-				&& (jitter.replaying()
+				&& (jitter.reading(&self.key).replaying()
 					|| jitter
 						.placement(&self.key, pending.restart, previous.try_into()?)
 						.is_none_or(|at| pending.arrived <= at))
@@ -1174,6 +1173,7 @@ impl Track {
 		loop {
 			let settle = match flush {
 				true => Settle::All,
+				false if jitter.reading(&self.key).recording() => self.clock.buffered(jitter::MAX_BYTES),
 				false => self.clock.settle(bound, self.latest, jitter.delay(), jitter::MAX_BYTES),
 			};
 			let Some(((mut pending, record), dts)) = self.clock.pop(bound, settle) else {
@@ -1285,7 +1285,7 @@ impl Track {
 		// Replaying anchors on the first frame, and the tracks arrive together rather than each
 		// sent ahead by its send-ahead: judged as arriving that much earlier, as a live source
 		// sends it, every track's first frames are on the clock whichever anchors it.
-		let ahead = match jitter.replaying() {
+		let ahead = match jitter.reading(&self.key).replaying() {
 			true => (Duration::try_from(decode)? + jitter.delay()).saturating_sub(Duration::try_from(key)?),
 			false => Duration::ZERO,
 		};
@@ -1293,11 +1293,19 @@ impl Track {
 		// their ordering survives even when the full replay lead would precede the clock's origin.
 		let ahead = ahead.min(arrived.duration_since(kio::clock::Instant::ZERO));
 		let ahead = ahead.min(read.duration_since(kio::clock::Instant::ZERO));
-		let read = read.saturating_sub(ahead);
+		let read = if jitter.reading(&self.key).recording() {
+			read
+		} else {
+			read.saturating_sub(ahead)
+		};
 		let key_time: jitter::Decode = key.try_into()?;
 		// A timed cue can still reach the decoder after its nominal placement. Use
 		// one slot of grace, leaving a slot for transport before the earliest splice.
-		let deadline_floor = if matches!(self.kind, Kind::Verbatim { stream_type: 0x86 })
+		let deadline_floor = if jitter.reading(&self.key).recording() && !self.continuous() {
+			// Sparse cues do not hold up the media. If one lands after its
+			// slot, carry it now without moving the audio and video clocks.
+			Some(read)
+		} else if matches!(self.kind, Kind::Verbatim { stream_type: 0x86 })
 			&& !jitter.delay().is_zero()
 			&& let Some(deadline) = jitter.placement(&self.key, restart, key_time)
 			&& read > deadline
@@ -1725,7 +1733,12 @@ struct SiTrack {
 	/// A group still being read; only a complete snapshot may become active or staged,
 	/// so a torn half-received snapshot is never emitted.
 	pending: Option<(moq_net::group::Consumer, super::si::Snapshot, Timestamp)>,
-	/// One complete clock revision waiting for its stamped position.
+	/// Stage every SI revision on a recording, including non-clock tables.
+	recording: bool,
+	/// The last group applied on this identity. A reconnected history
+	/// subscription must never roll its active table back.
+	applied: Option<u64>,
+	/// One complete revision waiting for its stamped position.
 	future: Option<SiRevision>,
 	/// Furthest media position already muxed, so a late revision waits for the next slot.
 	position: Option<Timestamp>,
@@ -1745,8 +1758,9 @@ struct SiTrack {
 	max_age: Duration,
 }
 
-/// A complete clock snapshot and its placement, kept separate from the last emitted value.
+/// A complete snapshot and its placement, kept separate from the last emitted value.
 struct SiRevision {
+	group: u64,
 	snapshot: super::si::Snapshot,
 	timestamp: Timestamp,
 	/// Media already muxed when this snapshot completed. A late value cannot occupy that slot.
@@ -1789,6 +1803,8 @@ impl SiTrack {
 			track: entry.track.clone(),
 			interval: entry.interval,
 			clock: is_clock_table(table_id),
+			recording: false,
+			applied: None,
 			state,
 			// Inline sections are a snapshot that has not hit the wire yet, which a
 			// clock table only sends as a revision.
@@ -1839,14 +1855,20 @@ impl SiTrack {
 			};
 			self.state = match resolved {
 				Ok((broadcast, name)) => match broadcast.track(&name) {
-					Ok(track) => SiState::Subscribing(track.subscribe(self.source.subscription(
-						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-							moq_net::track::Start::Live {
+					Ok(track) => {
+						use moq_net::track::{Order, Range, Start, Subscription};
+						let range = if self.recording {
+							let start = self.applied.map_or(Start::Oldest, Start::Time);
+							Range::from(start).with_order(Order::Ascending)
+						} else {
+							Range::from(Start::Live {
 								min: None,
 								max: Some(self.max_age),
-							},
-						)]),
-					))),
+							})
+						};
+						let subscription = self.source.subscription(Subscription::default().with_ranges([range]));
+						SiState::Subscribing(track.subscribe(subscription))
+					}
 					Err(err) => {
 						tracing::warn!(%err, track = %name, "SI track unavailable; carrying the last snapshot");
 						SiState::Done
@@ -1886,12 +1908,15 @@ impl SiTrack {
 
 		let mut ended = false;
 		if let SiState::Active { track, .. } = &mut self.state {
-			while !self.clock || self.pending.is_none() {
+			while !(self.clock || self.recording) || self.pending.is_none() {
 				// Ordinary SI uses the latest snapshot. A clock revision must stay in
 				// order until media reaches its stamp, including an incomplete group.
 				match track.poll_next_group(waiter) {
 					// SI carries the last snapshot over a group given up on.
 					Poll::Ready(Ok(Some(group))) => {
+						if self.recording && self.applied.is_some_and(|key| group.start <= key) {
+							continue;
+						}
 						self.pending = Some((group, Default::default(), Timestamp::ZERO));
 					}
 					Poll::Ready(Ok(None)) => {
@@ -1932,9 +1957,10 @@ impl SiTrack {
 				Poll::Pending => break,
 			};
 			if promote {
-				let (_, snapshot, timestamp) = self.pending.take().unwrap();
-				if self.clock {
+				let (group, snapshot, timestamp) = self.pending.take().unwrap();
+				if self.clock || self.recording {
 					self.future = Some(SiRevision {
+						group: group.start,
 						snapshot,
 						timestamp,
 						after: self.position,
@@ -1952,17 +1978,17 @@ impl SiTrack {
 		}
 	}
 
-	/// Promote clock revisions whose grid slot media has reached. Reading stops at one
+	/// Promote revisions once media reaches them. Reading stops at one
 	/// future snapshot, so replay preserves revisions without an exporter-owned queue.
 	fn advance(&mut self, timestamp: Timestamp) {
-		if !self.clock {
+		if !self.clock && !self.recording {
 			return;
 		}
 		let interval = SI_REVISION_INTERVAL.min(self.interval.unwrap_or(PSI_INTERVAL));
 		loop {
 			self.poll(&kio::Waiter::noop());
 			let Some(revision) = &self.future else { break };
-			if !interval.is_zero() {
+			if !interval.is_zero() && !self.recording {
 				let stamped = nanos(revision.timestamp).div_ceil(interval.as_nanos());
 				let at = revision
 					.after
@@ -1973,7 +1999,8 @@ impl SiTrack {
 			} else if timestamp < revision.timestamp {
 				break;
 			}
-			let SiRevision { snapshot, .. } = self.future.take().unwrap();
+			let SiRevision { group, snapshot, .. } = self.future.take().unwrap();
+			self.applied = Some(group);
 			self.dirty |= snapshot != self.active;
 			self.active = snapshot;
 		}
@@ -2015,6 +2042,15 @@ impl<S: Stream> Program<S>
 where
 	S::Ext: catalog::Catalog,
 {
+	/// A recording keeps its first keyframe. Trim audio before it can move the clock,
+	/// even while that keyframe is waiting to go out.
+	fn trim_before(&self) -> Option<Timestamp> {
+		match self.playback {
+			Some(Playback::Recording) => self.video_start,
+			_ => self.video_out.and(self.video_start),
+		}
+	}
+
 	/// The largest frame track `name` has read.
 	fn largest(&self, name: &Name) -> u64 {
 		self.tracks.get(name).map_or(0, |track| track.largest as u64)
@@ -2138,7 +2174,7 @@ where
 			pcr_discontinuity: false,
 			schedule: Schedule::new(delay),
 			slot_timer: None,
-			replay: false,
+			playback: None,
 			queue: VecDeque::new(),
 			liveness: Default::default(),
 			rotation: Default::default(),
@@ -2178,7 +2214,12 @@ where
 	/// ride is laid, and each slot goes out the delay after its own time on the source's
 	/// clock rather than a delay later still.
 	///
-	/// The clock is acquired before anything goes out: frames are held until every expected
+	/// A finished recording starts at its oldest group and anchors its clock on the first
+	/// frame. It plays at real-time pace, pausing for stalls without dropping frames. A zero
+	/// delay reads it immediately, merging the tracks in decode order.
+	///
+	/// A live broadcast joins at the edge and acquires its clock before anything goes out.
+	/// Frames are held until every expected
 	/// track has delivered (two delays at most, or the longer of two delays and 2 s while video
 	/// whose decode clock counts pictures still holds its first frame) and a track starts a new
 	/// group, or for a
@@ -2200,8 +2241,7 @@ where
 	/// again once a new upstream group arrived, even after the rate settled between, or once a
 	/// track's frames have missed every deadline for ten minutes, as video whose group never
 	/// ends. Track subscriptions use the delay as their max age, plus one PCR interval for
-	/// sections with a nonzero delay. A live export joins at the edge, and a replay reaches back
-	/// the whole delay. The export skips a stalled group once it falls its
+	/// sections with a nonzero delay. A live export skips a stalled group once it falls its
 	/// subscription's max age behind the newest content (see
 	/// [`Consumer`](crate::container::Consumer)), so a stall shorter than the delay loses nothing,
 	/// while a group whose tail never arrives makes the start of the next one late.
@@ -2209,7 +2249,7 @@ where
 	/// With a multiplex rate, a frame that cannot arrive by its decode time fails the export,
 	/// as does video whose HRD declares a buffer delay past the delay.
 	///
-	/// A zero `delay` sends each frame by its decode time, holding frames only behind video that
+	/// A zero `delay` on live input sends each frame by its decode time, holding frames only behind video that
 	/// declares no timing while its decode clock holds its pictures for reordering.
 	pub fn new(source: crate::Source, catalog: S, delay: Duration) -> Self {
 		let program = Program::new(source, catalog, delay);
@@ -2316,7 +2356,7 @@ where
 	/// writes a broadcast whole before exporting it.
 	#[cfg(test)]
 	pub(super) fn with_replay(mut self) -> Self {
-		self.program.replay = true;
+		self.program.playback = Some(Playback::First);
 		self.jitter = jitter::Buffer::new(self.program.delay).replay();
 		self
 	}
@@ -2357,9 +2397,16 @@ where
 		}
 		if self.pending.is_some() {
 			loop {
-				if let Err(err) = self.with_pending(|next| next.prepare(waiter)) {
-					self.reject_pending(err)?;
-					break;
+				match self.with_pending(|next| {
+					next.prepare(waiter)?;
+					next.waiting_for_media(waiter)
+				}) {
+					Ok(true) => break,
+					Ok(false) => (),
+					Err(err) => {
+						self.reject_pending(err)?;
+						break;
+					}
 				}
 				self.stop_old(waiter)?;
 				self.with_pending(|next| next.await_held());
@@ -2437,6 +2484,9 @@ where
 				return Poll::Ready(Ok(Some(out)));
 			}
 			self.settle()?;
+			if self.waiting_for_media(waiter)? {
+				return Poll::Pending;
+			}
 			let ready = match self.held.take() {
 				Some(ready) => ready,
 				None => match self.hold_for_video().poll_next(waiter) {
@@ -2506,6 +2556,7 @@ where
 			if self.program.queue.is_empty() && !self.jitter.is_committed() {
 				// Releasing a due frame opens room in its source. Read it before parking:
 				// a zero-delay slot may need another frame to prove the slot is complete.
+				let video_start = self.program.trim_before();
 				let track = self.program.tracks.get_mut(&name).expect("the released frame's track");
 				let live = track.read == Read::Live;
 				let filled = track.fill(
@@ -2513,7 +2564,7 @@ where
 					waiter,
 					&mut Input {
 						waiting_for_header: false,
-						video_start: self.program.video_out.and(self.program.video_start),
+						video_start,
 						jitter: &mut self.jitter,
 						trimmed: &mut self.program.trimmed,
 					},
@@ -2724,10 +2775,14 @@ where
 			.filter_map(|((pid, _), si)| {
 				let sections = if si.clock {
 					si.emit(media)?
-				} else if !si.active.is_empty() {
-					si.active.sections().cloned().collect()
 				} else {
-					return None;
+					// A revision may have landed since the last picture. Keep later
+					// recorded revisions staged beyond the end of the media.
+					si.advance(media);
+					if si.active.is_empty() {
+						return None;
+					}
+					si.active.sections().cloned().collect()
 				};
 				Some((*pid, sections))
 			})
@@ -2778,6 +2833,36 @@ where
 		self.pending.as_deref().unwrap_or(&self.program)
 	}
 
+	/// Wait for each continuous track's initial answer, stopping at the
+	/// first live one. A refused rendition says nothing about its siblings.
+	fn playback(&mut self, waiter: &kio::Waiter) -> crate::Result<Option<Playback>> {
+		let ended = matches!(self.program.feed, Feed::Ended);
+		let mut playback = Some(if ended { Playback::Recording } else { Playback::Live });
+		let mut lost = Vec::new();
+		for (name, track) in &mut self.program.tracks {
+			if !track.continuous() || self.program.disabled.contains(name) || track.failed() {
+				continue;
+			}
+			match track.source.poll_recording(ended, waiter) {
+				Poll::Ready(Ok(false)) => {
+					playback = Some(Playback::Live);
+					break;
+				}
+				Poll::Ready(Ok(true)) => playback = playback.map(|_| Playback::Recording),
+				Poll::Pending => playback = None,
+				Poll::Ready(Err(err)) if track.source.lost() => {
+					track.read = Read::Ended;
+					lost.push((name.clone(), err));
+				}
+				Poll::Ready(Err(err)) => return Err(err),
+			}
+		}
+		for (name, err) in lost {
+			self.survive(&name, err, waiter)?;
+		}
+		Ok(playback)
+	}
+
 	fn prepare(&mut self, waiter: &kio::Waiter) -> crate::Result<bool> {
 		if matches!(self.program.feed, Feed::Retired(_))
 			|| (self.program.id == self.active_program && self.jitter.is_committed())
@@ -2809,7 +2894,18 @@ where
 					self.program.feed = Feed::Ended;
 					break;
 				}
-				Poll::Pending => break,
+				Poll::Pending => {
+					// A publisher can wait for its first fragment before listing any media,
+					// then publish the entire fragment and finish in one turn. Once the
+					// subscription has answered empty we already know this is live.
+					if !self.program.cataloged
+						&& self.program.playback.is_none()
+						&& catalog.poll_caught_up(waiter).is_ready()
+					{
+						self.program.playback = Some(Playback::Live);
+					}
+					break;
+				}
 			}
 		}
 		if let Some(snapshot) = newest {
@@ -2836,6 +2932,25 @@ where
 			}
 		}
 
+		// Decide before driving any SI or media reader. Until then there are no pending
+		// frames, codec changes, or tables to undo when reopening from the start.
+		if self.program.playback.is_none() && !self.program.tracks.is_empty() {
+			let Some(playback) = self.playback(waiter)? else {
+				return Ok(false);
+			};
+			self.program.playback = Some(playback);
+			for track in self.program.tracks.values_mut() {
+				if playback == Playback::Recording {
+					track.source.replay();
+				} else {
+					track.source.confirm_live(self.program.delay);
+				}
+			}
+			if self.program.id == self.active_program {
+				self.jitter.set_playback(playback);
+			}
+		}
+
 		// 1b. Drive the SI subscriptions. Ordinary SI updates its active set; clock
 		// revisions wait for their stamped media position in `mux`.
 		//
@@ -2846,8 +2961,11 @@ where
 		// announce naming a dead track) hold the programme dark. An entry that
 		// resolves late simply starts emitting on its cadence from then on, at most
 		// one subscription round-trip behind the media.
-		for si in self.program.si.values_mut() {
-			si.poll(waiter);
+		if let Some(playback) = self.program.playback {
+			for si in self.program.si.values_mut() {
+				si.recording = playback == Playback::Recording;
+				si.poll(waiter);
+			}
 		}
 
 		self.expect_tracks();
@@ -2896,23 +3014,30 @@ where
 			}
 			if self.program.id != self.active_program && !self.jitter.has_pending() && !self.jitter.is_committed() {
 				tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "prepared", now = ?kio::clock::now(), program = self.program.id, old = self.active_program, tracks = self.program.tracks.len(), video_start = ?self.program.video_start);
-				self.jitter.start(
-					self.program.tracks.values().map(|track| track.key.clone()),
-					self.program.expected.clone(),
-				);
+				self.jitter
+					.start(
+						self.program.tracks.values().map(|track| track.key.clone()),
+						self.program.expected.clone(),
+					)
+					.set_playback(self.program.playback.unwrap_or_default());
 				self.program.expected_changed = false;
 			}
 
 			// Hand the held frames to the jitter buffer in arrival order, so the
 			// earliest anchors its clock, then read on.
-			let mut held: Vec<(kio::clock::Instant, Name)> = self
+			// In a recording a sparse cue may be far ahead of the first picture.
+			// Let continuous media establish the clock before queuing that cue.
+			let mut held: Vec<_> = self
 				.program
 				.tracks
 				.iter()
-				.filter_map(|(name, t)| t.pending.as_ref().map(|p| (p.arrived, name.clone())))
+				.filter_map(|(name, t)| {
+					let sparse = self.program.playback == Some(Playback::Recording) && !t.continuous();
+					t.pending.as_ref().map(|p| (sparse, p.arrived, name.clone()))
+				})
 				.collect();
 			held.sort();
-			for (_, name) in held {
+			for (_, _, name) in held {
 				let track = self.program.tracks.get_mut(&name).unwrap();
 				let pending = track.pending.take().unwrap();
 				track.queue(&name, pending, &mut self.jitter)?;
@@ -3025,6 +3150,40 @@ where
 		Ok(())
 	}
 
+	/// Keep the other tracks and the PCR grid behind a fetch stall. Without a delay
+	/// the merge reads ahead up to the jitter buffer's byte budget to unblock delivery.
+	fn waiting_for_media(&mut self, waiter: &kio::Waiter) -> crate::Result<bool> {
+		if self.program.playback != Some(Playback::Recording)
+			|| self.program.psi.is_none()
+			|| self.jitter.is_committed()
+		{
+			return Ok(false);
+		}
+		loop {
+			let owed = self.program.tracks.values_mut().any(|track| {
+				track.read == Read::Live
+					&& track.continuous()
+					&& !self.program.disabled.contains(&track.key.name)
+					&& !self.jitter.holds(&track.key)
+					&& !track.source.caught_up(waiter)
+			});
+			if !self.program.delay.is_zero() {
+				return Ok(owed);
+			}
+			let changed = if self.program.id == self.active_program {
+				self.jitter.hold_merge(owed)
+			} else {
+				self.jitter
+					.pending_engine_mut()
+					.is_some_and(|engine| engine.hold_merge(owed))
+			};
+			if !changed || !owed {
+				return Ok(false);
+			}
+			self.fill(waiter)?;
+		}
+	}
+
 	/// Read each source within its jitter window.
 	///
 	/// Before the program tables are built, each track holds its first frame instead,
@@ -3060,7 +3219,7 @@ where
 		}
 		let mut input = Input {
 			waiting_for_header: self.program.psi.is_none(),
-			video_start: self.program.video_out.and(self.program.video_start),
+			video_start: self.program.trim_before(),
 			jitter: &mut self.jitter,
 			trimmed: &mut self.program.trimmed,
 		};
@@ -3447,8 +3606,12 @@ where
 				Some(track) => track,
 				None => {
 					match ExportSource::for_video(&self.program.source, name, config, subscribed(self.program.delay))?
-						.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
-					{
+						.map(|s| {
+							at_edge(
+								delivery(s, self.program.delay, self.program.playback),
+								self.program.playback,
+							)
+						}) {
 						Some(source) => Track::new(source, kind.clone(), self.program.schedule.origin()),
 						None => continue,
 					}
@@ -3470,8 +3633,12 @@ where
 				Some(track) => track,
 				None => {
 					match ExportSource::for_audio(&self.program.source, name, config, subscribed(self.program.delay))?
-						.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
-					{
+						.map(|s| {
+							at_edge(
+								delivery(s, self.program.delay, self.program.playback),
+								self.program.playback,
+							)
+						}) {
 						Some(source) => Track::new(source, kind.clone(), self.program.schedule.origin()),
 						None => continue,
 					}
@@ -3507,9 +3674,15 @@ where
 				Some(track) => track,
 				None => Track::new(
 					stream_edge(
-						stream_source(&self.program.source, name, &kind, self.program.delay)?,
+						stream_source(
+							&self.program.source,
+							name,
+							&kind,
+							self.program.delay,
+							self.program.playback,
+						)?,
 						&kind,
-						self.program.replay,
+						self.program.playback,
 					),
 					kind.clone(),
 					self.program.schedule.origin(),
@@ -3699,7 +3872,7 @@ where
 	/// generation.
 	fn resubscribe(&mut self, catalog: &Catalog<S::Ext>, mpegts: &catalog::Mpegts) -> Result<()> {
 		let delay = self.program.delay;
-		let replay = self.program.replay;
+		let playback = self.program.playback;
 		for (name, track) in self.program.tracks.iter_mut() {
 			if !matches!(track.read, Read::Stale | Read::Unselected) {
 				continue;
@@ -3711,23 +3884,23 @@ where
 				&& track.declared_group.is_some_and(|group| resume.past_group(group));
 			let resumed = |source: ExportSource| match resume.read() {
 				true => source.resuming(&resume),
-				false => at_edge(source, replay),
+				false => at_edge(source, playback),
 			};
 			let source = if let Some(config) = catalog.video.renditions.get(&**name) {
 				ExportSource::for_video(&self.program.source, name, config, subscribed(delay))?
-					.map(|s| resumed(skipping(s, delay)))
+					.map(|s| resumed(delivery(s, delay, playback)))
 			} else if let Some(config) = catalog.audio.renditions.get(&**name) {
 				ExportSource::for_audio(&self.program.source, name, config, subscribed(delay))?
-					.map(|s| resumed(skipping(s, delay)))
+					.map(|s| resumed(delivery(s, delay, playback)))
 			} else if mpegts
 				.tracks
 				.get(&**name)
 				.is_some_and(|t| t.verbatim.is_some() || t.pes_packet.is_some())
 			{
-				let source = stream_source(&self.program.source, name, &track.kind, delay)?;
+				let source = stream_source(&self.program.source, name, &track.kind, delay, playback)?;
 				Some(match resume.read() {
 					true => source.resuming(&resume),
-					false => stream_edge(source, &track.kind, replay),
+					false => stream_edge(source, &track.kind, playback),
 				})
 			} else {
 				None
@@ -3770,14 +3943,14 @@ where
 					continue;
 				}
 				let source = ExportSource::for_video(&self.program.source, name, config, subscribed(delay))?
-					.map(|s| skipping(s, delay));
+					.map(|s| delivery(s, delay, self.program.playback));
 				(source, video_kind(config, name)?)
 			} else if let Some(config) = catalog.audio.renditions.get(&**name) {
 				if track.source.reads(&self.program.source, name, config) {
 					continue;
 				}
 				let source = ExportSource::for_audio(&self.program.source, name, config, subscribed(delay))?
-					.map(|s| skipping(s, delay));
+					.map(|s| delivery(s, delay, self.program.playback));
 				(source, audio_kind(config, name)?)
 			} else {
 				continue;
@@ -4058,7 +4231,7 @@ where
 			self.held = None;
 			self.jitter = jitter::Buffer::new(self.program.delay);
 			#[cfg(test)]
-			if self.program.replay {
+			if self.program.playback == Some(Playback::First) {
 				self.jitter = jitter::Buffer::new(self.program.delay).replay();
 			}
 			return Ok(());
@@ -4099,7 +4272,7 @@ where
 		let mut next = Program::new(source, catalog, self.program.delay);
 		next.id = self.next_program;
 		self.next_program += 1;
-		next.replay = self.program.replay;
+		next.playback = self.program.playback.and_then(Playback::replacement);
 		next.filters = self.program.filters.clone();
 		next.mux_rate_override = self.program.mux_rate_override;
 		next.max_mux_rate = self.program.max_mux_rate;
@@ -4116,7 +4289,14 @@ where
 		self.program.feed = Feed::Live(None);
 		self.program.si_flushed = false;
 		for si in self.program.si.values_mut() {
-			si.track.clear();
+			if si.recording && !si.track.is_empty() {
+				si.source = self.program.source.clone();
+				si.state = SiState::Requesting(si.source.request_catalog(), si.track.clone());
+				si.pending = None;
+				si.future = None;
+			} else {
+				si.track.clear();
+			}
 		}
 		for (name, track) in &mut self.program.tracks {
 			track.depart(name, &mut self.jitter)?;
@@ -5274,6 +5454,11 @@ where
 	}
 
 	fn clock_running(&self) -> bool {
+		// Without another recorded frame in hand, wall time cannot advance the PCR
+		// across a fetch stall. A later frame resumes the grid on the shifted clock.
+		if self.program.playback == Some(Playback::Recording) && self.jitter.is_empty() {
+			return false;
+		}
 		if self.program.delay.is_zero() {
 			return false;
 		}
@@ -5358,6 +5543,7 @@ where
 		// buffer behind a decode clock, so shedding them would drop valid input.
 		// Once every source has ended, the tail goes out late if it must.
 		if self.program.delay.is_zero()
+			|| self.program.playback == Some(Playback::Recording)
 			|| self.program.led_rate.is_none()
 			|| self.held.is_some()
 			|| self.program.schedule.ended()
@@ -6021,18 +6207,17 @@ fn video_kind(config: &VideoConfig, name: &str) -> Result<Kind> {
 	}
 }
 
-/// The delay a track subscription states for an export running `delay` behind: all of it, so a
-/// relay resets a group only once it is that old and a replay reaches back that far. A live start
-/// joins at the edge whatever this says ([`ExportSource::live`]).
+/// A live join starts at the edge and can skip a stalled group after this delay.
 pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
 	crate::container::Delay::default().with_max(delay)
 }
 
-/// Skip a stalled group once the group after it runs `delay` past it, and wait that long for a
-/// missing one, so a stall shorter than the delay loses nothing. The reader delivers in order, so a
-/// group whose tail never arrives holds the next one for the whole delay, and the next group's
-/// first frames go out late.
-pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
+/// A recording reads history in order, including on a later catalog update or a resume.
+pub(super) fn delivery(mut source: ExportSource, delay: Duration, playback: Option<Playback>) -> ExportSource {
+	if playback == Some(Playback::Recording) {
+		source.replay();
+		return source;
+	}
 	// Keep fresh groups ahead of a growing backlog, even on resume. Oldest first saved
 	// remuxed video at 8 Mb/s but lost the passthrough tail at 6 Mb/s and failed to
 	// recover passthrough after a 9 s outage at 2 s delay. See moq-dev/moq#12601.
@@ -6043,31 +6228,37 @@ pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
 }
 
 /// Give infrequent sections one more transport slot to arrive, without moving the join back.
-fn stream_source(source: &crate::Source, name: &str, kind: &Kind, delay: Duration) -> Result<ExportSource> {
+fn stream_source(
+	source: &crate::Source,
+	name: &str,
+	kind: &Kind,
+	delay: Duration,
+	playback: Option<Playback>,
+) -> Result<ExportSource> {
 	let max_age = match kind {
 		Kind::Verbatim { .. } if !delay.is_zero() => delay.saturating_add(PCR_INTERVAL),
 		_ => delay,
 	};
 	let source = ExportSource::for_stream(source, name, subscribed(delay).with_max(max_age))?;
-	Ok(skipping(source, max_age))
+	Ok(delivery(source, max_age, playback))
 }
 
 /// Start a media track's source at the live edge, the newest group, so the export does not
-/// begin on a group up to a delay old and carry that lag ever after; unless `replay`.
+/// begin on a group up to a delay old and carry that lag ever after. Recordings keep their start.
 /// Verbatim streams are sparse, and anything of theirs ahead of the first keyframe is
 /// dropped anyway, so they reach back as far as the skip budget allows.
-fn at_edge(source: ExportSource, replay: bool) -> ExportSource {
-	match replay {
-		true => source,
-		false => source.live(),
+pub(super) fn at_edge(source: ExportSource, playback: Option<Playback>) -> ExportSource {
+	match playback.unwrap_or_default() {
+		Playback::Live => source.live(),
+		_ => source,
 	}
 }
 
 /// Start an `mpegts` section track's source as [`at_edge`] would, if it is MPEG-1/2 video
 /// carried whole: video, not sparse, whose groups older than the edge would only be trimmed.
-fn stream_edge(source: ExportSource, kind: &Kind, replay: bool) -> ExportSource {
+fn stream_edge(source: ExportSource, kind: &Kind, playback: Option<Playback>) -> ExportSource {
 	match kind.class() {
-		super::stats::Class::Video => at_edge(source, replay),
+		super::stats::Class::Video => at_edge(source, playback),
 		_ => source,
 	}
 }

@@ -2117,6 +2117,39 @@ describe("fatal decoder errors", () => {
 	});
 });
 
+it("does not build a worklet or start children when disabled as its module loads", async () => {
+	const module = Promise.withResolvers<void>();
+	moduleLoaded = module.promise;
+	const playback = await play(Duration.millis(100));
+	try {
+		const context = defined(contexts.at(-1));
+		// Firefox and Safari can still report a suspended context after close().
+		context.close = async () => {
+			context.calls.close++;
+			context.state = "suspended";
+		};
+		const run = Effect.prototype.run;
+		let staleChildren = 0;
+		spyOn(Effect.prototype, "run").mockImplementation(function (this: Effect, fn) {
+			if (this.abort.aborted) staleChildren++;
+			return run.call(this, fn);
+		});
+
+		module.resolve();
+		// Let addModule resume. Its enclosing promise settles just ahead of the disable rerun.
+		await module.promise;
+		playback.enabled.set(false);
+		await yieldNow();
+
+		expect(context.calls.close).toBe(1);
+		expect({ nodes: worklets.length, staleChildren }).toEqual({ nodes: 0, staleChildren: 0 });
+		expect(playback.timestamp()).toBeUndefined();
+		expect(playback.stalled()).toBe(true);
+	} finally {
+		playback.close();
+	}
+});
+
 // Loading the graph can fail on a CSP, a stale deploy, or the audio thread itself.
 describe("an audio graph that fails to load", () => {
 	const failure = new DOMException("worklet unavailable", "AbortError");

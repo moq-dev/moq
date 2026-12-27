@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::btree_map::Entry;
 
 impl TrackState {
 	/// The copy serving the cached group `key`, if the cache holds it.
@@ -42,10 +43,10 @@ impl TrackState {
 		match group {
 			// Still arriving, even below the start: an older subscription's group a reader drains.
 			Some(arriving) => arriving.map(|committed| from.max(committed)),
-			// Below the start, or past what its subscription feeds, only a fetch still waiting
-			// on it is owed.
-			None if self.data.upstream.start.key().is_some_and(|start| key < start)
-				|| !self.data.upstream.fed.covers(key) =>
+			// Below the start, or past what its subscription feeds or may once its ranges are
+			// placed, only a fetch still waiting on it is owed.
+			None if c.upstream.start.key().is_some_and(|start| key < start)
+				|| !(c.upstream.fed.covers(key) || c.upstream.unplaced.contains(&key)) =>
 			{
 				let mut awaited = false;
 				let _ = self.data.fills.poll(waiter, |fills| {
@@ -254,9 +255,10 @@ impl TrackState {
 	///
 	/// A dead (aborted or evicted) copy holds nothing, and neither does one that starts
 	/// above `frame_start`: it cannot answer a request from there. A fetched backfill never
-	/// holds the key against the feed: subscribers read only the feed's groups.
+	/// holds the key against the feed: subscribers read only the feed's groups. Nor does one
+	/// that lapsed, which the feed sending it again proves fresh.
 	pub(in crate::model::track) fn holding_group(&self, key: u64, frame_start: u64) -> Option<&group::Handle> {
-		self.data.lookup.get(&key).filter(|slot| slot.visible)?;
+		self.data.lookup.get(&key).filter(|slot| slot.visible && !slot.lapsed)?;
 		self.covering_group(key, frame_start)
 	}
 
@@ -269,6 +271,9 @@ impl TrackState {
 	/// reports its first frame or finish.
 	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
 		let visible = placement != Placement::Backfill;
+		if visible {
+			self.mark_lapsed(group.start);
+		}
 		self.latch_settled();
 		let key = group.start;
 		self.data.eviction.lost.cached(key);
@@ -342,6 +347,9 @@ impl TrackState {
 		}
 		self.data.cached += 1;
 		let cached = self.data.cached;
+		// A copy it replaces hands its first arrival on, as one that left the cache did.
+		self.carry(key);
+		let carried = (self.data.carry.get().filter(|_| visible)).and_then(|carry| carry.take(key));
 		let replaced = self.data.lookup.insert(
 			key,
 			Slot {
@@ -350,6 +358,8 @@ impl TrackState {
 				cached,
 				visible,
 				arrived: now,
+				carried,
+				lapsed: false,
 				#[cfg(feature = "_archive")]
 				expires: None,
 				#[cfg(feature = "_archive")]
@@ -365,12 +375,17 @@ impl TrackState {
 			}
 			self.cache.record_change(key);
 		}
-		if visible || replaced.as_ref().is_some_and(|slot| slot.visible) {
-			let stamps = self.data.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
+		let start = group.timestamp().map(|at| Stamp {
+			at: at.value(),
+			from: self.stamp_from(key, at, visible),
+		});
+		let stamps = self.data.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
+		// A fetched copy leaves the live departure at its key intact.
+		if visible || stamps.get(&key).is_some_and(|stamp| stamp.from == StampFrom::Held) {
 			stamps.remove(&key);
-			if visible && let Some(stamp) = group.timestamp() {
-				stamps.insert(key, stamp);
-			}
+		}
+		if let Some(start) = start {
+			stamps.entry(key).or_insert(start);
 		}
 		match visible {
 			true => {
@@ -416,6 +431,15 @@ impl TrackState {
 		}
 	}
 
+	/// What the start `at` of the group cached at `key` lasts as long as. A fetched copy's key
+	/// proves it on a time-keyed track, where a sequence number says nothing of it.
+	fn stamp_from(&self, key: u64, at: Timestamp, visible: bool) -> StampFrom {
+		match !visible && !self.data.upstream.starts_at_keys && at.value() == key {
+			true => StampFrom::Fetched,
+			false => StampFrom::Held,
+		}
+	}
+
 	/// Count `group` as content now that its first frame opened or it finished, if it
 	/// still holds its slot: wake the reads it succeeds. Returns whether an answer or the
 	/// edge waits on it, which the caller shows with [`Self::shown`] under the write lock.
@@ -425,20 +449,36 @@ impl TrackState {
 	pub(in crate::model) fn reveal(&self, group: &group::Handle) -> bool {
 		let key = group.start;
 		match self.data.lookup.get(&key) {
-			Some(slot) if slot.visible && slot.group.is_clone(group) && !slot.group.is_aborted() => {}
+			Some(slot) if slot.group.is_clone(group) && !slot.group.is_aborted() => {}
 			_ => return false,
 		}
+		let visible = self.data.visible.contains(&key);
 		// A multi-range reader may skip the nearer group that limits wake_landed.
 		let mut stamps = self.data.stamps.write().unwrap_or_else(PoisonError::into_inner);
 		let stamp = group.timestamp();
-		if let Some(stamp) = stamp {
-			stamps.insert(key, stamp);
+		if let Some(at) = stamp {
+			// A live departure at the key still bounds readers after a fetched copy goes.
+			let from = self.stamp_from(key, at, visible);
+			// Adopting a head moves a held start, and may prove a fetched copy's; a departed one's stands.
+			match stamps.entry(key) {
+				Entry::Occupied(entry) if entry.get().from != StampFrom::Held => {}
+				Entry::Occupied(mut entry) => *entry.get_mut() = Stamp { at: at.value(), from },
+				Entry::Vacant(entry) => {
+					entry.insert(Stamp { at: at.value(), from });
+				}
+			}
 		}
 		drop(stamps);
 		if stamp.is_some() {
 			self.cache.record_change(key);
 		}
+		if !visible && stamp.is_none() {
+			return false;
+		}
 		self.wake_landed(key);
+		if !visible {
+			return false;
+		}
 		matches!(self.data.upstream.feed, Feed::Answered { from } if key >= from)
 			|| matches!(
 				self.data.upstream.edge,
@@ -461,8 +501,7 @@ impl TrackState {
 			.rev()
 			.find(|(_, slot)| slot.is_shown() && (!stamped || slot.group.timestamp().is_some()))
 			.map(|(below, _)| *below);
-		let oldest = self.data.lookup.first_key_value().map_or(key, |(oldest, _)| *oldest);
-		self.cache.wakes().landed(below, key, oldest);
+		self.cache.wakes().landed(below, key);
 	}
 
 	/// Content at `key` became readable: an answer waiting on it now shows, and so does the
@@ -493,23 +532,9 @@ impl TrackState {
 	pub(in crate::model) fn abandon_group(producer: &kio::Producer<Self>, key: u64) {
 		if let Ok(mut state) = Self::modify(producer) {
 			state.reclaim_abandoned(key);
-			// A copy hold can keep a failed live slot in lookup after its stamp stops counting.
-			if state
-				.data
-				.lookup
-				.get(&key)
-				.is_some_and(|slot| slot.visible && !slot.succeeds())
-			{
-				let removed = state
-					.data
-					.stamps
-					.get_mut()
-					.unwrap_or_else(PoisonError::into_inner)
-					.remove(&key)
-					.is_some();
-				if removed {
-					state.cache.record_change(key);
-				}
+			// A copy hold can keep a failed slot in lookup after its stamp stops counting.
+			if state.data.lookup.get(&key).is_some_and(|slot| !slot.bounds()) && state.remove_stamp(key) {
+				state.cache.record_change(key);
 			}
 		}
 	}

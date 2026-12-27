@@ -29,4 +29,3 @@ Public API: none (`moq-cli` is a binary crate; additive `play-terminal` Cargo fe
 ## Related
 
 - [Ship capture and playback](/quest/parked/cli-packaging.md) - adds full windowed `play`, `capture`, and `transcode` to `default` once ALSA/PipeWire load at runtime
-- [readme-first-screen](/quest/0.22.x/adoption/readme-first-screen.md) - updates post-install `moq.sh` Quick Start command

@@ -217,3 +217,24 @@ fn a_hint_is_never_replaced_by_a_measurement() {
 	video.report(Some(secs(3.0)));
 	assert_eq!(video.interval(), Some(secs(2.0)));
 }
+
+#[test]
+#[tracing_test::traced_test]
+fn a_published_interval_warns_once_for_a_late_longer_group() {
+	let (_, declare) = recorder();
+	let intervals = Intervals::default();
+	intervals.declare(secs(2.0));
+	let mut video = intervals.join(None, declare());
+	video.report(Some(secs(3.0)));
+	video.report(Some(secs(4.0)));
+	logs_assert(|lines| {
+		let warnings: Vec<_> = lines
+			.iter()
+			.filter(|line| line.contains("track's groups are longer than the declared join interval"))
+			.collect();
+		match warnings.as_slice() {
+			[line] if line.contains("gop=3s") && line.contains("sync_interval=2s") => Ok(()),
+			lines => Err(format!("expected one warning with both lengths, got {lines:?}")),
+		}
+	});
+}

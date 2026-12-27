@@ -99,7 +99,7 @@ public typealias ConnectionPhase = MoqFFI.MoqConnectionPhase
 /// One coherent connection lifecycle snapshot.
 public typealias ConnectionState = MoqFFI.MoqConnectionState
 
-/// The network transport carrying an incoming session, or `.unknown` for one this version cannot
+/// The network transport carrying a session, or `.unknown` for one this version cannot
 /// name yet.
 public typealias Transport = MoqFFI.MoqTransport
 

@@ -337,17 +337,25 @@ impl Switch {
 		dial: &mut Dial,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<(Way, Load)>> {
+		let seen = self.loads.changes();
 		let mut ends = ready!(
 			self.node
 				.poll_route(tag, &dial.path, dial.node, dial.identity.as_ref(), waiter)
 		);
-		// A link may close before the node hears of it.
+		// A link may close before the node hears of it, with every end behind it.
+		let table = self.table();
+		ends.retain(|end| match end.leg {
+			Leg::Here => true,
+			Leg::End { tag } | Leg::Onward { tag, .. } => table.links.contains_key(&tag),
+		});
+		drop(table);
+		// Few go in between.
 		while let Some(at) = self.loads.pick(&ends) {
 			let Toward { identity, leg } = ends.swap_remove(at);
 			let Some(way) = self.way(&dial.path, &identity, leg) else {
 				continue;
 			};
-			let load = self.loads.enter(&identity);
+			let load = self.loads.enter(&identity, seen);
 			dial.identity = Some(identity);
 			dial.node = match leg {
 				Leg::Onward { node, .. } => Some(node),

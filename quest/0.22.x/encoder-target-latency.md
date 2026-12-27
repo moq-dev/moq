@@ -7,7 +7,7 @@ Allow a publisher in both JS (`@moq/net`, `@moq/publish`) and Rust (`moq-net`, `
 Boundaries and non-goals:
 - Opt-in only via a separate configured publisher option defaulting to `0`; do not derive the target from viewer `Max Age` demand, and do not add a knob to `moq_mux::rate::Policy`.
 - When a positive target latency is configured, live-edge viewers may see extra latency or skips during a dip while viewers at the target latency keep full quality.
-- Audio ([adaptive-opus-bitrate.md](/quest/0.22.x/adaptive-opus-bitrate.md)) stays unaffected and keeps its existing reservation and priority.
+- Audio stays unaffected and keeps its existing reservation and priority.
 - Simulcast rendition shedding is out of scope for v1.
 - Wire: none.
 
@@ -19,7 +19,7 @@ Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#14218](https://g
 3. ✅ **Measure first**: before implementing, measure whether older groups actually yield to newer groups in Chromium's WebTransport send buffer (`js/net/src/priority.ts` sets `sendOrder`, but browser send-buffer yielding under backlog is unproven); re-plan if Chromium does not yield.
 4. ✅ **Scope and coordination**:
    - Sequence after the queued-group reset on an uplink drop, making that reset respect the configured target latency.
-   - Change **both** `Budget` and the video encoder in JS (smoothing only the encoder will not work because `Budget` already cuts the grant), add unacknowledged-bytes visibility to `moq_net::session::Stats` (`#[non_exhaustive]`) so Rust and JS share test vectors, and add shaped-uplink tests verifying audio ([adaptive-opus-bitrate.md](/quest/0.22.x/adaptive-opus-bitrate.md)) is unaffected.
+   - Change **both** `Budget` and the video encoder in JS (smoothing only the encoder will not work because `Budget` already cuts the grant), add unacknowledged-bytes visibility to `moq_net::session::Stats` (`#[non_exhaustive]`) so Rust and JS share test vectors, and add shaped-uplink tests verifying audio is unaffected.
    - Keep as a separate additive publisher option (not an extra knob in `moq_mux::rate::Policy`, respecting [publish-abr-rendition-chaining.md](/quest/0.23/publish-abr-rendition-chaining.md)), and leave simulcast rendition shedding out of v1.
 
 Verified state on `origin/main` (`476f2aeecf`):
@@ -64,7 +64,7 @@ Verified state on `origin/main` (`476f2aeecf`):
   - App-limited intervals do not falsely drag down the measured link capacity.
 - **Shaped-uplink end-to-end tests:**
   - Verify a viewer at the target latency misses nothing during a short dip while live-edge behavior matches the measured opt-in trade-off.
-  - Verify audio ([adaptive-opus-bitrate.md](/quest/0.22.x/adaptive-opus-bitrate.md)) is unaffected under the shaped uplink.
+  - Verify audio is unaffected under the shaped uplink.
 - Run `just check` and `just api-diff --deny --changed=origin/main`.
 
 Public API: additive connection-level publisher target-latency option (defaulting to `0`) in JS (`@moq/net`, exposed to `@moq/publish` via the bandwidth handle) and Rust (`moq-net`, mirrored in `moq-tokio`), plus an additive `#[non_exhaustive]` unacknowledged-bytes field on `moq_net::session::Stats`. Wire: none.
@@ -75,6 +75,5 @@ Public API: additive connection-level publisher target-latency option (defaultin
 
 ## Related
 
-- [Follow bandwidth grants by default in Opus encoders](/quest/0.22.x/adaptive-opus-bitrate.md) - audio stays unaffected under shaped-uplink video target-latency tests
 - [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23/feedback-bitrate-adaptation.md) - sole-viewer feedback caps can reuse the same target-latency window
 - [Chain browser video renditions for ABR step-down and recovery](/quest/0.23/publish-abr-rendition-chaining.md) - keep target latency as a separate publisher option, not an extra knob in `Policy`, with simulcast shedding out of v1

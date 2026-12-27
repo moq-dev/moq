@@ -253,6 +253,8 @@ class Divider {
 	readonly entries = new Signal<Entry[]>([]);
 	/** Whether a live claim reads the estimate; see {@link reserved}. */
 	readonly reserved = new Signal(false);
+	/** True while this connection serves any reserved track, even without an estimate. */
+	readonly serving = new Signal(false);
 	#alive = new Signal(true);
 	#nextId = 0;
 	#signals = new Effect();
@@ -351,6 +353,7 @@ class Divider {
 		if (!this.#alive.peek()) return;
 		this.#alive.set(false);
 		this.reserved.set(false);
+		this.serving.set(false);
 		for (const entry of this.entries.peek()) {
 			entry.rate.set(undefined);
 			entry.read.set(false);
@@ -402,12 +405,22 @@ class Divider {
 		const entries = this.entries.peek();
 		const plan = estimate == null ? undefined : this.#plan(estimate, entries);
 		const audience = this.#audience.peek();
+		let serving = false;
 		for (const entry of entries) {
 			const slice = plan && shareOf(plan, entry, audience);
 			entry.rate.set(slice?.rate);
 			// Read without an estimate too, which a combined reservation tells from idle.
-			entry.read.set(plan ? (slice?.read ?? false) : reading(entry, audience));
+			const read = plan ? (slice?.read ?? false) : reading(entry, audience);
+			entry.read.set(read);
+			serving ||= read;
 		}
+		this.serving.set(serving);
+	}
+
+	/** Like serving, but synchronous even before the next publication. */
+	servingNow(): boolean {
+		const audience = this.#audience.peek();
+		return this.entries.peek().some((entry) => reading(entry, audience));
 	}
 
 	/**
@@ -547,11 +560,10 @@ export class Allocator implements Handle {
 	 *
 	 * {@link Handle.reserve} claims on every one of them, and the reservation reports the lowest
 	 * slice among the connections that read the track, so a sender never outruns any connection
-	 * carrying it. A connection nobody reads the track through claims nothing from its siblings and
-	 * sets no ceiling, so losing the connection its readers watched through hands the sender the
-	 * next one's slice rather than holding the last slice it was granted. While no connection reads
-	 * the track, the reservation reports the lowest slice it would get back, as an idle one on a
-	 * single connection does.
+	 * carrying it. When nobody reads the track, the reservation reports the lowest slice it
+	 * would get on a connection serving another reserved track. This keeps an idle backup's
+	 * estimate from capping a rendition waiting to resume. When all connections are idle,
+	 * it reports the lowest slice it would get on any of them.
 	 *
 	 * A connection's readers are the subscriptions its own sessions serve, so take each allocator
 	 * from its connection's `allocator`, and combine again when one changes: a closed one drops
@@ -709,7 +721,7 @@ export class Viewers {
 	}
 }
 
-/** {@link Allocator.lowest}'s handle: claims on every divider, following the lowest slice read. */
+/** Claims on every divider and follows readers, then other serving connections, then all. */
 class Lowest implements Handle {
 	readonly #dividers: readonly Divider[];
 
@@ -727,20 +739,15 @@ class Lowest implements Handle {
 			throw err;
 		}
 
-		// Seeded now, as a single claim's is, rather than a microtask later when the effect first runs.
-		const rate = new Signal(lowestOf(claims.map((claim) => [claim.rate.peek(), claim.read.peek()])));
+		// Seed from the synchronous division, before the first effect runs.
+		const peek = () => lowestOf(claims);
+		const rate = new Signal(peek());
 		const signals = new Effect();
 		signals.run((effect) => {
-			rate.set(lowestOf(claims.map((claim) => [effect.get(claim.rate), effect.get(claim.read)])));
+			rate.set(lowestOf(claims, effect));
 		});
 		const registry: Registry = {
-			peek: () =>
-				lowestOf(
-					claims.map((claim) => {
-						const slice = claim.divider.slice(claim.id);
-						return [slice?.rate, slice?.read ?? false];
-					}),
-				),
+			peek,
 			update: (_, max) => {
 				for (const claim of claims) claim.divider.update(claim.id, max);
 			},
@@ -757,22 +764,26 @@ class Lowest implements Handle {
 	}
 }
 
-/**
- * The lowest slice among the connections that read the track while any does, else among those
- * with an estimate; `undefined` when none of those has one. Mirrors the Rust `Lowest`.
- */
-function lowestOf(slices: readonly (readonly [number | undefined, boolean])[]): number | undefined {
-	let read: number | undefined;
-	let any: number | undefined;
-	// A reader without an estimate still counts, so the sender holds rather than follows an idle one.
-	let reader = false;
-	for (const [rate, reading] of slices) {
-		reader ||= reading;
-		if (rate === undefined) continue;
-		any = any === undefined ? rate : Math.min(any, rate);
-		if (reading) read = read === undefined ? rate : Math.min(read, rate);
+/** The order in which a connection's demand counts toward the minimum. */
+const Activity = { Idle: 0, Serving: 1, Reading: 2 };
+
+/** Follow the most active connections even if none has an estimate yet. Mirrors Rust's Lowest. */
+function lowestOf(claims: readonly Claim[], effect?: Effect): number | undefined {
+	let followed = Activity.Idle;
+	let lowest: number | undefined;
+	for (const { divider, id, rate, read } of claims) {
+		const slice = effect ? { rate: effect.get(rate), read: effect.get(read) } : divider.slice(id);
+		if (!slice) continue;
+		const serving = effect ? effect.get(divider.serving) : divider.servingNow();
+		const activity = slice.read ? Activity.Reading : serving ? Activity.Serving : Activity.Idle;
+		if (activity < followed) continue;
+		if (activity > followed) {
+			followed = activity;
+			lowest = undefined;
+		}
+		if (slice.rate !== undefined) lowest = lowest === undefined ? slice.rate : Math.min(lowest, slice.rate);
 	}
-	return reader ? read : any;
+	return lowest;
 }
 
 let makeViewer: (reservation: Reservation) => Viewer;

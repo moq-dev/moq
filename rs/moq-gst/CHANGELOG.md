@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.11...moq-gst-v0.22.12) - 2026-12-26
+
+### Fixed
+
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(tokio)* escape terminal control characters in log fields ([#13349](https://github.com/moq-dev/moq/pull/13349))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- Keep catalog rendition ID and move track on mid-recording decoder changes in Rust importers ([#13992](https://github.com/moq-dev/moq/pull/13992))
+- Consolidate tests in moq-audio, moq-video, moq-transcode, and moq-gst ([#13932](https://github.com/moq-dev/moq/pull/13932))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.10...moq-gst-v0.22.11) - 2026-12-26
+
+### Other
+
+- updated the following local packages: hang, moq-mux
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.9...moq-gst-v0.22.10) - 2026-12-25
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.8...moq-gst-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, hang, moq-mux
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.7...moq-gst-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux, moq-tokio
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.6...moq-gst-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.5...moq-gst-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.4...moq-gst-v0.22.5) - 2026-12-20
+
+### Fixed
+
+- Resume `moqsrc` after a redial without replaying groups.
+- Create the catalog before announcing a new publication and report initial dial failures when notifications close.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.3...moq-gst-v0.22.4) - 2026-12-13
 
 ### Other

@@ -108,6 +108,30 @@ test.each(["prompt", "granted"])("empty device inventory preserves %s permission
 	}
 });
 
+test("disabling discovery as enumeration resolves keeps the previous outputs", async () => {
+	using media = install(DESKTOP);
+	const inventory = Promise.withResolvers<MediaDeviceInfo[]>();
+	media.enumerateDevices = () => {
+		media.enumerations++;
+		return inventory.promise;
+	};
+	const enabled = new Signal(true);
+	const device = new Device("audio", { enabled });
+	try {
+		await settle();
+		expect(media.enumerations).toBe(1);
+		inventory.resolve(DESKTOP);
+		enabled.set(false);
+		await settle();
+
+		expect(device.out.available.peek()).toBeUndefined();
+		expect(device.out.default.peek()).toBeUndefined();
+		expect(device.out.permission.peek()).toBe(false);
+	} finally {
+		device.close();
+	}
+});
+
 test("an unresolvable default pins nothing", async () => {
 	using _media = install(ANDROID);
 

@@ -1,7 +1,7 @@
 // A publisher that drops many groups inside a waiting reader's range costs a bounded number of
 // recovery subscriptions at once, which ask for what it dropped and nothing else.
 
-import { afterEach, expect, onTestFinished, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, onTestFinished, spyOn, test } from "bun:test";
 import * as fc from "fast-check";
 import { useManualClock } from "../clock.test-util.ts";
 import { hooks, type Run } from "../internal.ts";
@@ -9,7 +9,9 @@ import { alternating, DropBurst, type Recovery, settle } from "./drop_burst.test
 import { MAX_DROPPED } from "./fills.ts";
 
 const debug = spyOn(console, "debug").mockImplementation(() => {});
+afterAll(() => debug.mockRestore());
 const active = new Set<DropBurst>();
+afterAll(() => debug.mockRestore());
 // A test that fails or times out never closes its own.
 afterEach(() => {
 	for (const burst of active) burst.close();

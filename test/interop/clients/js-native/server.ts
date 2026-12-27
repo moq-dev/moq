@@ -41,7 +41,7 @@ type Socket = {
 	end?: (code: number, reason: string) => void;
 };
 
-function listen(publish: Moq.Origin.Consumer) {
+function listen(publish: Moq.Origin.Consumer, qmux: "qmux-01" | "qmux-02") {
 	const accepted = Promise.withResolvers<Awaited<ReturnType<typeof accept>>>();
 	const server = Bun.serve<Socket>({
 		hostname: "127.0.0.1",
@@ -49,7 +49,7 @@ function listen(publish: Moq.Origin.Consumer) {
 		fetch(request, server) {
 			const protocol = selectSubprotocol(request.headers.get("sec-websocket-protocol"), {
 				protocols: alpns,
-				versions: Object.fromEntries(alpns.map((alpn) => [alpn, "qmux-01"])),
+				versions: Object.fromEntries(alpns.map((alpn) => [alpn, qmux])),
 				requireProtocol: true,
 			});
 			if (!protocol) return new Response("no protocol", { status: 400 });
@@ -120,8 +120,9 @@ async function accept(quic: WebTransport, url: URL, publish: Moq.Origin.Consumer
 }
 
 const scoped = origin.scope(Moq.Path.empty(), Moq.Path.Prefixes.parse(["handover"]));
-const first = listen(scoped.consume());
-const second = listen(origin.consume());
+// The Rust client must reach both a deployed server and a qmux-02-only replacement.
+const first = listen(scoped.consume(), "qmux-01");
+const second = listen(origin.consume(), "qmux-02");
 process.stdout.write(`${JSON.stringify([first.url, second.url])}\n`);
 const lines = createInterface({ input: process.stdin });
 const commands = lines[Symbol.asyncIterator]();

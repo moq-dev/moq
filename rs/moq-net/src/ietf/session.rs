@@ -986,7 +986,7 @@ impl SendSetup {
 				// a protocol violation the peer closes over.
 				SetupSend::Hold { writer, untriggered } => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish().ok();
+						writer.finish_and_release().ok();
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
@@ -1032,7 +1032,7 @@ impl SendSetup {
 				}
 				SetupSend::Linger(writer) => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish().ok();
+						writer.finish_and_release().ok();
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
@@ -1786,7 +1786,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			// The peer's first GOAWAY stands: a repeat only hurts its own drain, so it is ignored.
 			// Ours, sent first, says nothing about the peer's.
 			if !self.goaway.going_away().is_set() {
-				tracing::info!(message = ?msg, "received GOAWAY");
+				tracing::info!(msg = ?msg, "received GOAWAY");
 				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
 				let uri = msg.new_session_uri.into_owned();
 				let goaway = match uri.is_empty() {

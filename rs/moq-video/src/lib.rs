@@ -18,8 +18,9 @@
 //!   Foundation (camera) and Windows.Graphics.Capture (display/window) on
 //!   Windows 10 2004+, plus portal/PipeWire on Wayland and X11 capture on Linux. Use
 //!   `capture::open` for an embeddable raw-frame stream or
-//!   `encode::publish_capture` for turnkey publication. It requires the opt-in
-//!   `capture` feature, which costs the build host nothing on any platform.
+//!   `encode::publish_capture` for turnkey publication. Enable `capture-camera`
+//!   for cameras, `capture-screen` for displays, windows and apps, or `capture`
+//!   for both.
 //! - [`encode`] encodes frames with a native backend and publishes them through
 //!   the matching `moq_mux::codec` importer, which handles catalog registration
 //!   and framing. The codec is chosen via [`encode::Codec`]: H.264 (VideoToolbox /
@@ -30,7 +31,7 @@
 //!     The track and catalog are advertised up front (the camera opens at
 //!     startup so they can be exact), and the camera stays open and encodes
 //!     whether or not anyone is watching, unless `encode::Capture::on_demand`
-//!     limits it to while a subscriber is. Requires the `capture` feature.
+//!     limits it to while a subscriber is. Requires a capture feature.
 //!   - [`encode::Producer`] encodes [`Frame`]s you supply (from capture, a
 //!     decoder, or your own pixels via [`Surface::rgba`] or [`I420::from_rgb`]
 //!     and its siblings) and publishes them,
@@ -93,7 +94,7 @@
 	)
 )]
 
-#[cfg(feature = "capture")]
+#[cfg(capture)]
 pub mod capture;
 pub mod color;
 pub mod convert;

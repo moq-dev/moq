@@ -203,7 +203,7 @@ rm -rf "$TARGET_BASE"
         executable(runner.with_name("interop.sh"), 'echo "interop $*"\n')
         executable(self.tools / "uv", 'echo "wire deps"\n')
         executable(self.tools / "just", 'echo "wire tests"\n')
-        executable(self.root / "sh/changed.sh", '[[ "$1" == main ]]\nprintf "%s" "$FIXTURE_DIFF"\n')
+        executable(self.tools / "quest", '[[ "$*" == "changed main" ]]\nprintf "%s" "$FIXTURE_DIFF"\n')
 
         for diff, args, expected in (
             (

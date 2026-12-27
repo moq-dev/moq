@@ -33,6 +33,15 @@ pub(super) struct Slot {
 	// the group before it (see [`CacheState::arrival`]). Read on the pool's clock.
 	pub(super) arrived: crate::clock::Instant,
 
+	// When the group first arrived, on an earlier copy that got it whole. It only judges the group
+	// before this one: this copy's own freshness counts from `arrived`.
+	pub(super) carried: Option<crate::clock::Instant>,
+
+	// Whether this incarnation of a received copy sat here whole for the track's max age with
+	// nothing to judge it by, before a feed or a successor could again: a new read asks upstream
+	// for it (see [`TrackState::mark_lapsed`]).
+	pub(super) lapsed: bool,
+
 	// A fetched copy of a live `group` that the feed started past the frames a fetch
 	// asked for. One that runs to the end of the group is served in the live group's
 	// place while it lasts; `group` stays the slot, still written by the feed,
@@ -48,6 +57,26 @@ pub(super) struct Stored {
 	pub(super) latest: Timestamp,
 	/// Where the group ends, once stored whole.
 	pub(super) end: Option<u64>,
+}
+
+/// Where a group on a timed track starts presenting, and what holds it.
+#[derive(Clone, Copy)]
+pub(super) struct Stamp {
+	/// In the track's timescale, which every frame is written at.
+	pub(super) at: u64,
+	pub(super) from: StampFrom,
+}
+
+/// What a [`Stamp`] lasts as long as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StampFrom {
+	/// The cached slot at the key.
+	Held,
+	/// A live group that left the cache.
+	Departed,
+	/// A fetched copy whose key proves its start. It outlives the slot, since abandoning the
+	/// fetch must not make the groups below look fresh again.
+	Fetched,
 }
 
 impl Slot {
@@ -67,7 +96,18 @@ impl Slot {
 	/// is still held or only aged out of the cache, as an ended track's sweep leaves it in
 	/// place. Either way it arrived, as an evicted one did (see [`TrackState::departed_above`]).
 	pub(super) fn succeeds(&self) -> bool {
-		self.visible && (!self.group.is_aborted() || self.group.is_released())
+		self.visible && self.bounds()
+	}
+
+	/// When this group superseded the one before it: its first arrival here, even on an earlier copy.
+	pub(super) fn superseded_at(&self) -> crate::clock::Instant {
+		self.carried.unwrap_or(self.arrived)
+	}
+
+	/// [`Self::succeeds`], counting a fetched copy too: its start bounds the reach of the group
+	/// before it, though it starts no wall clock.
+	pub(super) fn bounds(&self) -> bool {
+		!self.group.is_aborted() || self.group.is_released()
 	}
 
 	/// Whether a group-only reader may treat this slot as reaching the original end.
@@ -236,8 +276,8 @@ impl Slot {
 /// Heap the track keeps per cached group, excluding the group itself
 /// ([`group::CACHE_OVERHEAD`]).
 ///
-/// One [`Slot`] under its key in `lookup`, its key in `visible`, its stamp and one
-/// departed stamp above it in `stamps`, a hint in each of `arrival` and `eviction.order`, plus at most one
+/// One [`Slot`] under its key in `lookup`, its key in `visible`, its stamp and, above
+/// it in `stamps`, one departed and one fetched, a hint in each of `arrival` and `eviction.order`, plus at most one
 /// group let go of above it in `eviction.departed`. Doubled
 /// because the containers run half empty in the worst case: a
 /// `BTreeMap` node sits between half and fully packed, and a `VecDeque` holds up to
@@ -246,7 +286,7 @@ impl Slot {
 pub(in super::super) const CACHE_OVERHEAD: u64 = 2
 	* (2 * size_of::<u64>()
 		+ size_of::<Slot>()
-		+ 2 * size_of::<(u64, Timestamp)>()
+		+ 3 * size_of::<(u64, Stamp)>()
 		+ size_of::<Arrived>()
 		+ size_of::<(u64, u32)>()
 		+ size_of::<(u64, Departed)>()) as u64;

@@ -14,6 +14,21 @@ fi
 # shellcheck source=sh/checks.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
 
+# One library at a time. A sibling or a test can supply missing async wrappers
+# on handles that the library returns without ever awaiting them itself.
+for crate in moq-json hang moq-stats moq-mux; do
+    flags=(-p "$crate" --no-default-features)
+    run cargo check --locked --lib "${flags[@]}"
+    flags+=(--features async)
+    run cargo check --locked --lib "${flags[@]}"
+    normal=$(cargo tree --locked "${flags[@]}" -e normal --prefix none --format '{lib} {f}')
+    if grep -E '^(kio|moq_net|moq_json|hang) ' <<<"$normal" | grep -vw async; then
+        failed+=("$crate/async must enable async on its dependencies")
+    fi
+done
+# The player always uses the async muxer.
+run cargo check --locked --lib -p moq-watch --no-default-features
+
 traces=$(mktemp -d)
 trap 'rm -rf "$traces"' EXIT
 packages=(-p kio -p kixel-net -p moq-net)

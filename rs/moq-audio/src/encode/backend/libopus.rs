@@ -42,6 +42,9 @@ impl Libopus {
 		let channels = config.layout.channels();
 		let frame_size = opus::frame_size(sample_rate, config.frame_duration)?;
 		let (application, signal, dtx) = tuning(config.kind);
+		// kodecs_opus::Encoder::user_bitrate_to_bitrate assumes 2.5 ms before the first
+		// frame. Resolve its automatic target for our packet duration from the start.
+		let automatic = 60 * sample_rate as u64 / frame_size as u64 + sample_rate as u64 * channels as u64;
 
 		let mut backend = Box::new(Self {
 			// Avoid the extra full-sized Result temporaries of map_err and ?.
@@ -59,9 +62,7 @@ impl Libopus {
 			dtx,
 		});
 
-		if let Some(bitrate) = config.bitrate {
-			backend.set_rate(bitrate.as_bps())?;
-		}
+		backend.set_rate(config.bitrate.map_or(automatic, |bitrate| bitrate.as_bps()))?;
 		let encoder = &mut backend.inner;
 		encoder
 			.set_signal(signal)
@@ -160,6 +161,17 @@ impl Backend for Libopus {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn automatic_ceiling_matches_the_codec_at_the_packet_duration() {
+		let config = Config::new(48_000, crate::Layout::Mono);
+		let backend = Libopus::new(&config).unwrap();
+		let mut reference = kodecs_opus::Encoder::new(48_000, 1, Application::Audio).unwrap();
+		reference
+			.encode_float(&vec![0.0; backend.frame_size], &mut [0; MAX_PACKET_BYTES])
+			.unwrap();
+		assert_eq!(backend.bitrate(), u64::from(reference.bitrate().unwrap()));
+	}
 
 	#[test]
 	fn runtime_bitrate_reaches_libopus() {

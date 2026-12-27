@@ -375,11 +375,14 @@ impl TrackServeRun {
 		}
 		// A FIN would cut short an update still waiting on credit: dropping the stream resets it
 		// instead.
-		if !active.stream.writer.is_flushed()
-			|| active.stream.writer.finish().is_err()
-			|| !finished
-			|| !version.waits_for_subscriber_fin()
-		{
+		if !active.stream.writer.is_flushed() {
+			return false;
+		}
+		if !finished || !version.waits_for_subscriber_fin() {
+			let _ = active.stream.writer.finish_and_release();
+			return false;
+		}
+		if active.stream.writer.finish().is_err() {
 			return false;
 		}
 		self.state = TrackRunState::Finish {
@@ -884,7 +887,7 @@ pub(super) struct HeldTrack(pub(super) Stream<Transport, Version>);
 
 impl Drop for HeldTrack {
 	fn drop(&mut self) {
-		let _ = self.0.writer.finish();
+		let _ = self.0.writer.finish_and_release();
 	}
 }
 
@@ -936,7 +939,7 @@ pub(super) struct ServeLoop {
 	/// Lite-07: a cancel or a lowered cap waits for the subscription continuing this one to be
 	/// answered.
 	handing: bool,
-	/// What [`ServeLoop::poll`] last passed to [`track::Producer::set_fed`].
+	/// What [`ServeLoop::poll`] last passed to [`track::Producer::set_fed_beside`].
 	last_fed: FedState,
 }
 
@@ -1443,11 +1446,19 @@ impl ServeLoop {
 		active.starts.insert(id, start.start);
 		active.fed_dirty = true;
 		let now = serve.subscriber.runtime.now();
-		// A fill's range starting past where it asked skips groups it will not deliver.
+		// An older peer can raise a Joined start to its delivery floor. The
+		// omitted prefix may still be fresh on a separate subscription.
 		if let Some(groups) = active.fill_range(id) {
 			let skipped = groups.start..start.start.unwrap_or(groups.end).clamp(groups.start, groups.end);
-			// The tail uses each range's own START. Another range can still owe this prefix.
-			self.range_fills.skip(groups, skipped);
+			if !skipped.is_empty()
+				&& matches!(
+					range.and_then(|r| r.start),
+					Some(lite::Anchor::Joined { max: Some(_), .. })
+				) {
+				self.range_fills.refuse(skipped, Refusal::Stale);
+			} else {
+				self.range_fills.skip(groups, skipped);
+			}
 		}
 		// The tail judges what is owed again.
 		if let Ok(mut tail) = active.tail.write() {
@@ -1801,7 +1812,7 @@ impl ServeLoop {
 				}
 				(_, Sub::Active(active)) if active.demand.is_some() => {
 					if self.last_fed != FedState::Active || active.fed_dirty {
-						self.serving.set_fed(active.fed());
+						self.serving.set_fed_beside(active.fed(), active.unplaced());
 						active.fed_dirty = false;
 						self.last_fed = FedState::Active;
 					}

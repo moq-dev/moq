@@ -433,7 +433,9 @@ async fn a_track_ended_under_a_datagram_flood_keeps_its_stream() {
 		// Each names no subscription, so the subscriber reads and drops it. The queue holds 1024.
 		let flood = || {
 			for _ in 0..512 {
-				let _ = pair.client_transport.send_datagram(b"x"[..].into(), Default::default());
+				let _ = pair
+					.client_transport
+					.send_datagram_buf(&mut bytes::Bytes::from_static(b"x"), Default::default());
 			}
 		};
 		flood();

@@ -68,10 +68,17 @@ impl<S: poll::Session> poll::Session for Local<S> {
 
 	fn send_datagram(
 		&self,
-		payload: Bytes,
+		mut payload: Bytes,
 		options: poll::SendOptions<'_, Local<<S::SendStream as poll::SendStream>::Group>>,
 	) -> Result<(), Self::Error> {
-		self.0.send_datagram(payload, unwrap(options))
+		self.send_datagram_buf(&mut payload, options)
+	}
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
+		options: poll::SendOptions<'_, Local<<S::SendStream as poll::SendStream>::Group>>,
+	) -> Result<(), Self::Error> {
+		self.0.send_datagram_buf(payload, unwrap(options))
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

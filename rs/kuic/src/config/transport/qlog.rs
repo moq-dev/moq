@@ -1,9 +1,6 @@
 //! qlog trace capture
 
-use std::{
-	io,
-	sync::{Arc, Mutex},
-};
+use std::io;
 
 use qlog::streamer::QlogStreamer;
 
@@ -55,10 +52,7 @@ impl Config {
 		);
 
 		match streamer.start_log() {
-			Ok(()) => Some(Stream {
-				streamer: Arc::new(Mutex::new(streamer)),
-				start: self.start_time,
-			}),
+			Ok(()) => Some(Stream::new(streamer, self.start_time)),
 			Err(e) => {
 				warn!("could not initialize endpoint qlog streamer: {e}");
 				None

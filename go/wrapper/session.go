@@ -117,6 +117,12 @@ func connectionStateFromFFI(state ffi.MoqConnectionState) ConnectionState {
 // State reads the lifecycle fields together without advancing a watcher.
 func (s *Session) State() ConnectionState { return connectionStateFromFFI(s.inner.State()) }
 
+// Transport returns the negotiated transport, or nil while disconnected or after the session closes.
+// A client may use a different transport after reconnecting.
+func (s *Session) Transport() *Transport {
+	return s.inner.Transport()
+}
+
 // StateChanged waits for a revision different from after, without sharing a watcher cursor.
 // Cancelling ctx only cancels this wait; it leaves the connection and other watchers running.
 func (s *Session) StateChanged(ctx context.Context, after uint64) (ConnectionState, error) {

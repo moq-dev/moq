@@ -225,8 +225,14 @@ function handle(worker: Worker): Handle {
 	// them rather than dropping them on the floor.
 	const queue: FromWorker[] = [];
 	let waiting: ((msg: FromWorker) => void) | undefined;
+	let closed = false;
 
 	const push = (msg: FromWorker) => {
+		// A transferred frame may already be in flight when terminate() runs.
+		if (closed) {
+			if (msg.type === "frame") msg.frame.close();
+			return;
+		}
 		const resolve = waiting;
 		waiting = undefined;
 
@@ -253,9 +259,17 @@ function handle(worker: Worker): Handle {
 			});
 		},
 		close: () => {
+			if (closed) return;
+			closed = true;
+			for (const msg of queue) if (msg.type === "frame") msg.frame.close();
+			queue.length = 0;
+
 			// Cancelling mid-pull leaves a next() waiting on a worker that will never answer, so
 			// settle it rather than stranding the promise and its closure.
-			push({ type: "error", message: "worker terminated" });
+			waiting?.({ type: "error", message: "worker terminated" });
+			waiting = undefined;
+			worker.onerror = null;
+			worker.onmessageerror = null;
 			worker.terminate();
 		},
 	};
@@ -269,32 +283,62 @@ function handle(worker: Worker): Handle {
 function videoProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 	console.warn("Using MediaStreamTrackProcessor polyfill; performance might suffer.");
 
-	let video: HTMLVideoElement;
-	let handle: number | undefined;
+	const video = document.createElement("video");
+	// Streams serialize start and pull. Teardown only ever has one pending operation to unblock.
+	let interrupt: (() => void) | undefined;
+	let end: () => void;
+	const cleanup = () => {
+		track.removeEventListener("ended", end);
+		video.removeEventListener("error", end);
+		video.onloadedmetadata = null;
+		interrupt?.();
+		interrupt = undefined;
+		video.srcObject = null;
+	};
 
 	return new ReadableStream<VideoFrame>(
 		{
-			async start() {
-				video = document.createElement("video") as HTMLVideoElement;
+			async start(controller) {
+				if (track.readyState === "ended") return controller.close();
 				// Autoplay policies refuse play() on an unmuted element without a user gesture, even one
 				// with no audio track, so mute it: it carries the video track alone. Inline keeps iOS from
 				// taking it fullscreen.
 				video.muted = true;
 				video.playsInline = true;
 				video.srcObject = new MediaStream([track]);
-				await Promise.all([
-					video.play(),
-					new Promise((r) => {
-						video.onloadedmetadata = r;
-					}),
-				]);
+				end = () => {
+					cleanup();
+					controller.close();
+				};
+				track.addEventListener("ended", end);
+				video.addEventListener("error", end);
+
+				// Detaching the video can reject play() or leave it pending. Either way, an
+				// ended track must complete startup without waiting for playback or metadata.
+				const ready = Promise.withResolvers<void>();
+				interrupt = ready.resolve;
+				try {
+					const metadata = new Promise<void>((resolve) => {
+						video.onloadedmetadata = () => resolve();
+					});
+					Promise.all([video.play(), metadata]).then(() => ready.resolve(), ready.reject);
+					await ready.promise;
+				} catch (error) {
+					cleanup();
+					throw error;
+				}
+				video.onloadedmetadata = null;
+				interrupt = undefined;
 			},
 			async pull(controller) {
+				if (track.readyState === "ended") return end();
 				// requestVideoFrameCallback fires once per frame the camera actually delivers, so we
 				// sample its true cadence rather than racing a wall clock: Safari and Firefox clamp
 				// performance.now() to whole milliseconds, which can't express a 33.333ms period.
 				await new Promise<void>((resolve) => {
-					handle = video.requestVideoFrameCallback((now, metadata) => {
+					const handle = video.requestVideoFrameCallback((now, metadata) => {
+						if (!interrupt) return;
+						interrupt = undefined;
 						// captureTime is the frame's capture instant; both it and now are DOM timestamps,
 						// which the host clock shares, so they map onto the media clock audio uses too.
 						const at = Instant.ZERO.saturatingAdd(
@@ -305,12 +349,13 @@ function videoProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
 						);
 						resolve();
 					});
+					interrupt = () => {
+						video.cancelVideoFrameCallback(handle);
+						resolve();
+					};
 				});
 			},
-			cancel() {
-				if (handle !== undefined) video.cancelVideoFrameCallback(handle);
-				if (video) video.srcObject = null;
-			},
+			cancel: cleanup,
 		},
 		{ highWaterMark: 0 },
 	);

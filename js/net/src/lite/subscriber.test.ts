@@ -4692,6 +4692,49 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 	}
 });
 
+// SKIP is a Group Stream's verdict on its own group. A publisher resetting the whole SUBSCRIBE with
+// it says nothing of the groups still arriving, which end as cut off rather than as never produced.
+// Mirrors the Rust `a_subscribe_reset_with_skip_retracts_no_group`.
+test.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])(
+	"a SUBSCRIBE reset with SKIP retracts no group at %p",
+	async (version) => {
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		type Entry = { track: Producer };
+		let entry: Entry | undefined;
+		const internal = subscriber as unknown as {
+			runResponses: (stream: unknown, entry: Entry) => Promise<void>;
+		};
+		const runResponses = internal.runResponses.bind(internal);
+		const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
+			entry = captured;
+			return runResponses(stream, captured);
+		});
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const broadcast = subscriber.consume(Path.from("room"));
+		const track = broadcast.track("video").subscribe();
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version);
+			const stream = await opened(1);
+			await stream.reading;
+			if (!entry) throw new Error("no subscription");
+			const open = hooks.createEmpty(entry.track, 22n);
+
+			stream.inbound.error(
+				Object.assign(new Error("reset"), { source: "stream", streamErrorCode: StreamCode.Skip }),
+			);
+			expect(await open.closed).toMatchObject({ code: StreamCode.Internal });
+		} finally {
+			warn.mockRestore();
+			responses.mockRestore();
+			track.close();
+			broadcast.close();
+			subscriber.close();
+		}
+	},
+);
+
 // A publisher skipping a group after its frame 0 reached the relay supersedes the relay's copy:
 // the reader holding it reads the skip, the key is skipped for good, and nothing is warned. Only a
 // skip naming a copy that finished the group contradicts it, which keeps the group and warns.

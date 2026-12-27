@@ -48,6 +48,44 @@ const MAX_DATAGRAM_SIZE: usize = 1200;
 /// Unread datagrams one side holds before new ones are dropped.
 const DATAGRAM_QUEUE: usize = 1024;
 
+/// Keep a small header (up to three nine-byte varints) separate from the shared
+/// payload until the reader needs one contiguous buffer.
+struct Datagram {
+	header: [u8; 32],
+	used: usize,
+	payload: Bytes,
+}
+
+impl Datagram {
+	fn take(data: &mut dyn Buf) -> Self {
+		let mut header = [0; 32];
+		let mut used = 0;
+		while data.has_remaining() {
+			let len = data.chunk().len();
+			if len == data.remaining() || len > header.len() - used {
+				break;
+			}
+			data.copy_to_slice(&mut header[used..used + len]);
+			used += len;
+		}
+		Self {
+			header,
+			used,
+			payload: data.copy_to_bytes(data.remaining()),
+		}
+	}
+
+	fn into_bytes(self) -> Bytes {
+		if self.used == 0 {
+			return self.payload;
+		}
+		let mut body = Vec::with_capacity(self.used + self.payload.len());
+		body.extend_from_slice(&self.header[..self.used]);
+		body.extend_from_slice(&self.payload);
+		body.into()
+	}
+}
+
 /// The options both sides of a [`pair`] share.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -67,7 +105,9 @@ pub struct Config {
 	/// without limit.
 	pub max_concurrent_bi_streams: Option<usize>,
 	/// How long each stream message, finish, and reset takes to reach its reader, on the ambient
-	/// clock. Zero delivers at once.
+	/// clock, and its acknowledgement to return. A reset replaces a finish until that
+	/// acknowledgement is back, or the reader takes the finish. Zero does both at once, so a reset
+	/// never replaces a finish: a test for one that does needs latency.
 	pub latency: Duration,
 }
 
@@ -188,7 +228,7 @@ impl Conn {
 			close: self.close.clone(),
 			buffer: self.config.stream_buffer,
 			latency: self.config.latency,
-			done: false,
+			state: SendState::Open,
 			credit: send,
 		};
 		let reader = poll::Buffered::new(Chunks {
@@ -248,7 +288,7 @@ struct Incoming {
 	bi: kio::Queue<(SendStream, RecvStream)>,
 	/// The bidi streams toward this side still open, against [`Config::max_concurrent_bi_streams`].
 	bi_open: kio::Shared<usize>,
-	datagrams: kio::Queue<Bytes>,
+	datagrams: kio::Queue<Datagram>,
 }
 
 impl Default for Incoming {
@@ -442,19 +482,25 @@ impl poll::Session for Session {
 		None
 	}
 
-	fn send_datagram(&self, payload: Bytes, _: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
+	fn send_datagram(&self, mut payload: Bytes, options: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
+		self.send_datagram_buf(&mut payload, options)
+	}
+
+	fn send_datagram_buf(&self, payload: &mut dyn Buf, _: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
 		if let Some(err) = closed(&self.conn().close) {
 			return Err(err);
 		}
 		// An oversized datagram, or one the peer has no room for, is lost as on a network.
-		if payload.len() <= MAX_DATAGRAM_SIZE {
-			let _ = self.side.outgoing().datagrams.try_push(payload);
+		if payload.remaining() <= MAX_DATAGRAM_SIZE {
+			let _ = self.side.outgoing().datagrams.try_push(Datagram::take(payload));
+		} else {
+			payload.advance(payload.remaining());
 		}
 		Ok(())
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
-		Self::poll_accept(&self.side.incoming().datagrams, &self.side.conn.close, waiter)
+		Self::poll_accept(&self.side.incoming().datagrams, &self.side.conn.close, waiter).map_ok(Datagram::into_bytes)
 	}
 
 	fn max_datagram_size(&self) -> usize {
@@ -507,7 +553,9 @@ struct Channel {
 	/// How the channel closed, once it has.
 	end: Option<End>,
 	/// When a finish reaches the reader under [`Config::latency`], until the reader
-	/// takes it: the writer counts it acknowledged only then.
+	/// takes it, when [`poll_closed`](poll::SendStream::poll_closed) counts it acknowledged.
+	/// A reset replaces it until then, or until a real transport's acknowledgement would be back:
+	/// another latency after it lands.
 	finished: Option<kio::clock::Instant>,
 }
 
@@ -562,7 +610,8 @@ impl Channel {
 	/// unless a stop already said the reader reads no more. An earlier end stands, unless it
 	/// was a finish the reader has not fully read.
 	fn abort(&mut self, offset: u64, end: End) {
-		if self.end.is_none() || !self.messages.is_empty() {
+		if self.end.is_none() || !self.messages.is_empty() || (matches!(end, End::Reset(..)) && self.finished.is_some())
+		{
 			self.end = Some(end);
 		}
 		let mut keep = match self.end {
@@ -617,10 +666,18 @@ pub struct SendStream {
 	buffer: usize,
 	/// See [`Config::latency`].
 	latency: Duration,
-	/// This side finished or reset the stream.
-	done: bool,
+	state: SendState,
 	/// The credit of a bidi stream the peer opened, held until this side is done.
 	credit: Option<Credit>,
+}
+
+/// How this side ended a [`SendStream`].
+enum SendState {
+	Open,
+	/// Finished, which a reset still replaces until the finish is acknowledged.
+	Finished,
+	/// Reset, or finished past replacing.
+	Closed,
 }
 
 impl poll::SendStream for SendStream {
@@ -658,7 +715,7 @@ impl poll::SendStream for SendStream {
 
 	/// Queue whole chunks while the channel has room, waiting when it starts full.
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
-		if self.done {
+		if !matches!(self.state, SendState::Open) {
 			return Poll::Ready(Err(Error::Closed));
 		}
 		if !buf.has_remaining() {
@@ -709,7 +766,7 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn finish(&mut self) -> Result<(), Error> {
-		if self.done {
+		if !matches!(self.state, SendState::Open) {
 			return Err(Error::Closed);
 		}
 		if let Some(err) = closed(&self.close) {
@@ -722,7 +779,7 @@ impl poll::SendStream for SendStream {
 		channel.end = Some(End::Fin);
 		channel.finished = landing(self.latency);
 		drop(channel);
-		self.done = true;
+		self.state = SendState::Finished;
 		self.credit = None;
 		Ok(())
 	}
@@ -732,13 +789,22 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn reset_at(&mut self, offset: &u64, code: u32) {
-		if std::mem::replace(&mut self.done, true) {
+		if matches!(self.state, SendState::Closed) {
 			return;
 		}
 		// A closed session leaves its streams as they were, so the peer drains them. The
 		// close is checked under the channel lock so a concurrent close can't land between.
 		let mut channel = self.channel.lock();
-		if closed(&self.close).is_none() {
+		// A real transport acknowledges what arrives, read or not, and the writer learns of it a
+		// latency later. Until then a reset replaces the finish, dropping even what landed, unless
+		// the reader already took the finish.
+		let acked = match std::mem::replace(&mut self.state, SendState::Closed) {
+			SendState::Finished => channel
+				.finished
+				.is_none_or(|lands| lands.saturating_add(self.latency) <= kio::clock::now()),
+			_ => false,
+		};
+		if !acked && closed(&self.close).is_none() {
 			channel.abort(*offset, End::Reset(code, landing(self.latency)));
 		}
 		drop(channel);
@@ -761,7 +827,9 @@ impl poll::SendStream for SendStream {
 impl Drop for SendStream {
 	/// Reset rather than finish, so a writer that went away is never read as complete.
 	fn drop(&mut self) {
-		poll::SendStream::reset(self, 0);
+		if matches!(self.state, SendState::Open) {
+			poll::SendStream::reset(self, 0);
+		}
 	}
 }
 

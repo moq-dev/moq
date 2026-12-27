@@ -65,6 +65,7 @@ The protocol identifier is `kixel-xx` (`kixel-00-wip` for this draft).
 | 3  | QMux over TLS       | `qmux-VV.kixel-xx` (TLS ALPN) {{qmux}}        | no          |
 | 4  | QMux over WebSocket | `qmux-VV.kixel-xx` (`Sec-WebSocket-Protocol`) {{qmuxws}} | yes |
 
+Bindings 3 and 4 prefer `qmux-02` and accept `qmux-01` for compatibility. Neither uses `qmux-00`.
 An endpoint MUST NOT list the Datagram service over a transport that carries no datagrams.
 
 ## First Flight {#first-flight}
@@ -394,7 +395,7 @@ The publisher claims nothing and is never announced, so any number of short-live
 A listener claims a prefix for this service.
 The publisher opens a Publish Stream toward it and sends one `PUBLISH` ({{push-messages}}), whether or not it knows of a claim.
 The other endpoint answers with one `PUBLISH_OK` or `PUBLISH_REFUSE`.
-After `PUBLISH_OK` it MAY send any number of `PUBLISH_UPDATE`s, each replacing how it wants the Track.
+After `PUBLISH_OK` it MAY send any number of `PUBLISH_UPDATE`s, each replacing how it wants the Track, and the publisher sends its `PUBLISH_DROP`s and then one `PUBLISH_END` ({{push-end}}).
 Anything else on the stream but its end is a `PROTOCOL_VIOLATION`.
 
 ## Routing a Push {#push-routing}
@@ -406,6 +407,8 @@ A node forwards the `PUBLISH` with a `Publish ID` of its own, and then:
 - It forwards the answer and each `PUBLISH_UPDATE` as they came.
 - It forwards Groups as they arrive, and MUST NOT keep one for any other receiver, or serve it to a subscriber of the MoQ service.
 - It MUST NOT combine two pushes, even of one Track: they are told apart by `Publisher Identity` and `Publisher Epoch`, a higher `Epoch` being a later run of the same publisher, and what to make of them is up to the listener.
+
+`Metadata` says who publishes, as it says who dials: {{metadata}} applies to a `PUBLISH` as to a `DIAL`, with the codes of {{push-refusals}}.
 
 A `Publisher Identity` with `Minted` set was chosen by no publisher, and is unique only on the link it arrived by.
 A node replaces it with another that stays the same for that link and differs from any other link's, and keeps the flag.
@@ -420,7 +423,20 @@ A receiver stops one whose `Publish ID` names no push it accepted with `CANCELLE
 - **Limits**: an endpoint bounds the pushes on a link and the Groups on their way, each way. It refuses a push past the first with `NO_CAPACITY`, and past the second resets or stops the Group ranked last with `TOO_FAR_BEHIND`.
 
 ## Ending a Push {#push-end}
-A publisher that finished its Track sends a FIN on the Publish Stream once each of its Groups is acknowledged or reset.
+A publisher that finished its Track sends `PUBLISH_END` on the Publish Stream, with the number of Publish Group Streams it opened for the push, and a FIN right after it, once each of its Groups is acknowledged or reset.
+The Track ends for the receiver as soon as it has counted that many Groups.
+
+The receiver counts each `Group Start` once, whether a Publish Group Stream carried it, a `PUBLISH_DROP` named it, or both did in either order.
+A publisher that resets a Publish Group Stream SHOULD use `RESET_STREAM_AT` {{reliable-reset}} with a `Reliable Size` that covers its type and `GROUP` whenever the peer negotiated it over QUIC or QMux.
+It MUST name the Group in a `PUBLISH_DROP` before `PUBLISH_END`, once, when the receiver may never read that `GROUP`:
+
+- after any other reset, which includes one before the header was sent and every one over WebTransport; and
+- after a `STOP_SENDING` that arrives before the header is acknowledged.
+
+A publisher does not open a stream only to report it: a Group that never had one is neither counted nor named.
+A receiver remembers which Groups it counted while their streams are open, and SHOULD remember at least the last 1024 others.
+A publisher whose count is wrong harms only its own push.
+
 The listener answers with a FIN once it has the whole Track, and each node passes that back only when it receives it, so the publisher's `PUBLISH` ends cleanly only if the listener did.
 
 A reset or `STOP_SENDING` from either end, or a link that closes, ends the push at once in both directions and resets its Groups.
@@ -433,11 +449,12 @@ A listener that ends a push without the whole Track MUST reset it: a FIN before 
 | Code | Name | Meaning |
 |:-----|:-----|:------------|
 | `0x0` | `REFUSED` | No reason given. |
-| `0x1` | `UNAUTHORIZED` | The publisher may not push to the path. |
+| `0x1` | `UNAUTHORIZED` | The publisher may not push to the path, or sent `Metadata` it may not. |
 | `0x2` | `UNROUTABLE` | No reachable claim covers the path. |
 | `0x3` | `NO_CAPACITY` | The refusing endpoint has no room for another push now. |
 | `0x4` | `NOT_SUPPORTED` | The refusing endpoint cannot carry such a Track. |
 | `0x5` | `UNINTERESTED` | The listener does not want this Track. |
+| `0x6` | `INVALID_METADATA` | `Metadata` breaks a rule of {{metadata}}. |
 
 Codes from `0x40` up belong to applications.
 A receiver treats a code it does not know as `REFUSED`, and a node forwards it unchanged.
@@ -475,7 +492,7 @@ The sender closes the link with `GOAWAY_TIMEOUT` once `Timeout` passes.
 ## Encoding {#encoding}
 Every message begins with `Message Length (i)`, preceded by `Type (i)` on Route Streams and in answers on Auth Streams, tunnels, flows, and pushes.
 `Message Length` counts the bytes after itself and MUST NOT exceed 65,535.
-Except in the `Metadata` of a `DIAL` or `DIAL_DATAGRAM` ({{metadata}}), a message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
+Except in the `Metadata` of a `DIAL`, `DIAL_DATAGRAM`, or `PUBLISH` ({{metadata}}), a message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
 
 ## SETUP {#setup}
 ~~~
@@ -739,6 +756,8 @@ PUBLISH Message {
   Publisher Max Age (i),  ; 0 = none, else ms + 1
   Timescale (i),          ; 0 = none
   Publish ID (i),
+  Metadata Count (i),     ; as in DIAL
+  Metadata Entry (..) ...,
 }
 
 PUBLISH_OK Message {
@@ -760,6 +779,18 @@ PUBLISH_UPDATE Message {
   Subscriber Priority (8),
   Group Order (8),
   Max Delay (i),          ; 0 = none, else ms + 1
+}
+
+PUBLISH_END Message {
+  Type (i) = 0x0,
+  Message Length (i),
+  Group Stream Count (i),
+}
+
+PUBLISH_DROP Message {
+  Type (i) = 0x1,
+  Message Length (i),
+  Group Start (i),
 }
 ~~~
 The priorities, `Group Order`, and `Timescale` are those of {{moql}}.
@@ -826,7 +857,7 @@ The considerations of {{moql}} apply, and the transport provides confidentiality
 - **Credentials**: a bearer credential in `SETUP` is sent before the peer's own arrives, so a client sends one only to a server the transport authenticated. One that signs the host, the path, and the server's certificate ({{credentials}}) is of no use on another connection.
 - **Trust**: routes describe the whole tree, so a node exchanges them only with a peer trusted for all of it. A partly trusted peer gets an edge's claims within its grant.
 - **Tunnels and flows**: `Path`, `Protocol`, `Metadata`, and the answer are the word of the nodes on the way, not of the far end. A node given a `Dial` grant and trusted to forward for others can name anyone as the dialer within it, so an endpoint grants `Dial` only to a node whose word it takes. Empty `Metadata` means the dialer is unknown, never that it is trusted. Endpoints that need more authenticate each other inside it once it is accepted, naming the target other than by `Path`, which changes on the way.
-- **Pushes**: `Publisher Identity`, `Publisher Epoch`, and `Publisher Priority` are the publisher's word, and any holder of a `Push` grant can use another's. A listener that must know who published authenticates it in the Track, or grants each publisher a path of its own.
+- **Pushes**: `Metadata` is worth as much as a tunnel's: a node given a `Push` grant and trusted to forward for others can name anyone as the publisher within it, and empty `Metadata` means the publisher is unknown. `Publisher Identity`, `Publisher Epoch`, and `Publisher Priority` are the publisher's word, and any holder of a `Push` grant can use another's, so a listener takes a later `Epoch` for the same publisher only if `Metadata` is the same and names one: empty matches empty.
 - **Services**: rights to media, to tunnels and flows, and to pushes are separate, so a viewer's grant never lets it dial, be dialed, or push, and a grant to push never lets it claim a path.
 - **Resources**: an endpoint bounds the streams it holds before a grant ({{first-flight}}), the credentials a peer presents, and the claims and routes it keeps, and closes a link that exceeds them with `TOO_MANY_REQUESTS`. It SHOULD close one whose peer leaves a Route Stream unread for 10 seconds with `CONTROL_MESSAGE_TIMEOUT`.
 - **Redirects**: a client validates a `GOAWAY` URI against local policy before it dials it.
@@ -845,12 +876,15 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Initial version.
+- Specified the QMux revisions offered over TLS and WebSocket.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
 - Added datagram flows: `DIAL_DATAGRAM` and Flow Datagrams on the Datagram service.
 - Added MoQ: the Tracks of {{moql}} from stream type `0x20` up, `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`, typed answers on Datagrams Streams, and the object state of Tracks published over {{moqt}}.
 - Added the Implementation parameter to `SETUP`.
 - Let a node spread tunnels over claims that tie, and try another when one has `NO_CAPACITY`.
 - Added MoQ Push: `PUBLISH`, `PUBLISH_OK`, `PUBLISH_REFUSE`, `PUBLISH_UPDATE`, and Publish Group Streams from stream type `0x30` up, and the `Push` and `Listen` grants of `AUTH_OK`.
+- Added `Metadata` to `PUBLISH`, and the `INVALID_METADATA` code to `PUBLISH_REFUSE`.
+- Added `PUBLISH_END` and `PUBLISH_DROP`, so a push ends once each of its Groups is accounted for.
 
 
 # Acknowledgments

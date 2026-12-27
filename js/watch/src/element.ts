@@ -20,6 +20,9 @@ import { type Delay, type Mode, STRETCH, type Sync } from "./sync.ts";
 import type * as Text from "./text/index.ts";
 import type * as Video from "./video/index.ts";
 
+/** Importable without a DOM. Keep the native base in declarations. @internal */
+const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-watch: invalid ${name}="${value}", expected ${expected}`);
 }
@@ -201,22 +204,30 @@ export default class MoqWatch extends HTMLElement {
 	readonly broadcast: Broadcast;
 
 	/** Downloads and decodes the video track. `video.source` picks the rendition. */
-	readonly video: Video.Decoder;
+	get video(): Video.Decoder {
+		return this.#player.video;
+	}
 
 	/** Downloads and decodes the audio track. `audio.source` picks the rendition. */
 	readonly audio: Audio.Decoder;
 
 	/** Paints decoded frames to the nested <canvas>. */
-	readonly renderer: Video.Renderer;
+	get renderer(): Video.Renderer {
+		return this.#player.renderer;
+	}
 
 	/** Plays decoded samples through the speakers. */
 	readonly emitter: Audio.Emitter;
 
 	/** Selects the caption track. `text.out.available` lists the renditions for a picker. */
-	readonly text: Text.Source;
+	get text(): Text.Source {
+		return this.#player.text;
+	}
 
 	/** Renders the selected text cues into an overlay above the canvas. */
-	readonly textRenderer: Text.Renderer;
+	get textRenderer(): Text.Renderer {
+		return this.#player.textRenderer;
+	}
 
 	/** Keeps audio and video playing at the configured delay. */
 	readonly sync: Sync;
@@ -373,16 +384,12 @@ export default class MoqWatch extends HTMLElement {
 			name: this.#echo,
 			probe,
 			sample,
-			sources: [this.#player.video, this.#player.audio],
+			sources: this.#player.feedbackSources,
 		});
 		this.signals.cleanup(() => echo.close());
 		this.broadcast = this.#player.broadcast;
-		this.video = this.#player.video;
 		this.audio = this.#player.audio;
-		this.renderer = this.#player.renderer;
 		this.emitter = this.#player.emitter;
-		this.text = this.#player.text;
-		this.textRenderer = this.#player.textRenderer;
 		this.sync = this.#player.sync;
 
 		this.signals.cleanup(() => this.#mirrors.clear());
@@ -435,11 +442,16 @@ export default class MoqWatch extends HTMLElement {
 
 		// A canvas that lost its GPU never hands out another context, so swap in a fresh copy. The
 		// observer above picks it up, which clears the error and selects a renderer again.
-		scope.run((effect) => {
-			if (effect.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
-			// Peek: rerunning on the swap itself would replace the fresh canvas before the error clears.
-			const canvas = this.#canvas.peek();
-			canvas?.replaceWith(canvas.cloneNode());
+		const waitForCanvas = scope.run((effect) => {
+			if (!effect.get(this.#canvas)) return;
+			waitForCanvas();
+			// Observe errors only once a canvas exists. Peek on error so a swap itself
+			// cannot replace the fresh canvas before the renderer clears the error.
+			scope.run((inner) => {
+				if (inner.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
+				const canvas = this.#canvas.peek();
+				canvas?.replaceWith(canvas.cloneNode());
+			});
 		});
 
 		// Track the element's rendered size for the rendition picker, scaled by devicePixelRatio so
@@ -894,7 +906,9 @@ export default class MoqWatch extends HTMLElement {
 	}
 }
 
-customElements.define("moq-watch", MoqWatch);
+if (typeof customElements !== "undefined" && !customElements.get("moq-watch")) {
+	customElements.define("moq-watch", MoqWatch);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

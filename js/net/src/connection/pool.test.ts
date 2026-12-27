@@ -954,6 +954,19 @@ test("version moves straight to the replacement session on a GOAWAY handover", a
 		await advance();
 		expect(handle.version.peek()).toBe("moq-lite-07");
 		expect(seen).toEqual(["moq-lite-07"]);
+		expect(handle.reconnects.peek()).toBe(1);
+		expect(handle.diagnostics.snapshot()).toMatchObject([
+			{ sequence: 1, kind: "goaway" },
+			{ sequence: 1, kind: "session_closed" },
+		]);
+		const shared = new Connection({ url: new URL("https://example.com:5443/pool") });
+		try {
+			await advance();
+			expect(shared.reconnects.peek()).toBe(1);
+			expect(shared.diagnostics.snapshot()).toEqual(handle.diagnostics.snapshot());
+		} finally {
+			shared.close();
+		}
 		stop();
 	} finally {
 		handle.close();

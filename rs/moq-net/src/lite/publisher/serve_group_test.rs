@@ -1,4 +1,5 @@
 use super::*;
+use crate::coding::Encode;
 use crate::frame::Frame;
 use crate::lite::test_transport::*;
 use crate::{Timestamp, broadcast};
@@ -2101,7 +2102,7 @@ fn write_group(track: &mut track::Producer, key: u64, millis: u64) {
 }
 
 /// A datagram sender for subscription 0 on `session`, stamping in milliseconds.
-fn datagram_send(version: Version, session: SinkSession) -> DatagramSend {
+fn datagram_send(version: Version, session: impl crate::transport::poll::Boxable) -> DatagramSend {
 	let session = crate::driver::Transport::new(session);
 	let group = session.send_group(crate::priority::group(3, 0));
 	DatagramSend {
@@ -2113,6 +2114,24 @@ fn datagram_send(version: Version, session: SinkSession) -> DatagramSend {
 		group,
 		stats: crate::stats::Scope::default(),
 		end: 0,
+	}
+}
+
+/// The sender, boxed adapter and memory queue must all retain the same allocation.
+#[kio::test]
+async fn datagram_payload_stays_shared_until_received() {
+	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		let (a, b) = crate::transport::memory::pair(Default::default());
+		let mut send = datagram_send(version, Arc::new(a));
+		let payload = bytes::Bytes::from(vec![7; 1024]);
+		send.send(crate::datagram::Datagram::new(Timestamp::ZERO, payload.clone()), None)
+			.unwrap();
+		assert!(!payload.is_unique(), "{version} copied the payload");
+		let Poll::Ready(Ok(body)) = b.poll_recv_datagram(&kio::Waiter::noop()) else {
+			panic!("missing datagram")
+		};
+		assert!(payload.is_unique());
+		assert_eq!(lite::Datagram::decode(body, version).unwrap().payload, payload);
 	}
 }
 
@@ -3993,6 +4012,73 @@ async fn lite07_drops_history_expired_under_publisher_max_age() {
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::OPEN]);
 	settle_run(&mut run, &mut writer).await;
 	assert_eq!(holes(&mut writer, &log).await, [("drop", 5..6)]);
+}
+
+/// The verdict names a max age only where a live join asked a finite one: past the track's own,
+/// what history or an unlimited join reads is dropped.
+#[kio::test]
+async fn lite07_names_groups_past_publisher_max_age_by_the_joins_covering_them() {
+	let finite = live_at(Duration::from_secs(5), 0, Order::Descending);
+	let unlimited = lite::Range {
+		start: Some(lite::Anchor::live(None)),
+		..lite::Range::OPEN
+	};
+	let first = lite::Range::span(Some(0), 0, Some(0), None);
+	let cases = [
+		(vec![lite::Range::OPEN], vec![("drop", 0..2)]),
+		(vec![unlimited], vec![("drop", 0..2)]),
+		(vec![finite], vec![("old", 0..2)]),
+		(vec![first, finite], vec![("drop", 0..1), ("old", 1..2)]),
+	];
+	for (ranges, expected) in cases {
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed().with_max_age(Duration::from_secs(1)),
+		);
+		for key in [0, 1, 2, 10_000] {
+			write_group(&mut track, key, key);
+		}
+		let (mut run, mut writer, log) = lite07_run_ranges(&track, &ranges);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(holes(&mut writer, &log).await, expected, "{ranges:?}");
+	}
+}
+
+/// A drop names the span of the group it gives up, but not the starts inside it told already:
+/// each is named once, whether the join gives the group up unread or its stream does.
+#[kio::test]
+async fn lite07_a_widened_drop_leaves_out_what_was_told() {
+	let cases = [
+		(12..14, vec![("old", 10..12), ("drop", 12..14), ("old", 14..20)]),
+		(15..20, vec![("old", 10..15), ("drop", 15..20)]),
+		(11..13, vec![("old", 10..11), ("drop", 11..13), ("old", 13..20)]),
+	];
+	for ((told, expected), unread) in cases.into_iter().flat_map(|case| [(case.clone(), true), (case, false)]) {
+		let mut track = track_producer("test");
+		write_group(&mut track, 0, 0);
+		let join = live_at(Duration::from_millis(100), 0, Order::Descending);
+		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[join]);
+		settle_run(&mut run, &mut writer).await;
+		track.give_up(told.clone(), Hole::Drop);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(holes(&mut writer, &log).await, [("drop", told.clone())]);
+
+		// Whole and behind the live edge. Landing with it, the group is handed out first, and its
+		// stream gives it up before opening.
+		write_group(&mut track, 1000, 1000);
+		if unread {
+			settle_run(&mut run, &mut writer).await;
+		}
+		let mut group = track.create_empty(group::Info { start: 10 }).unwrap();
+		let at = Timestamp::from_millis(10).unwrap();
+		group.write_frame(Frame::new(at, b"x".as_slice())).unwrap();
+		group.finish_at(20).unwrap();
+		settle_run(&mut run, &mut writer).await;
+		let mut named = holes(&mut writer, &log).await;
+		named.sort_by_key(|(_, run)| run.start);
+		assert_eq!(named, expected, "told {told:?}, unread {unread}");
+	}
 }
 
 /// A copy whose feed start resolved before its upstream said where the live edge is resolves
@@ -6308,12 +6394,7 @@ async fn lite07_a_failed_whole_groups_span_is_not_dropped_again_at_the_end() {
 	write_group(&mut track, 0, 0);
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	// Group 0's stream failed while its span reached 4.
-	run.ctx
-		.outcomes
-		.dropped
-		.lock()
-		.unwrap()
-		.push((0..4, GroupDrop::Verdict(Hole::Drop)));
+	run.ctx.outcomes.dropped.lock().unwrap().push(dropped(0..4));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	write_group(&mut track, 6, 6);
 	let _track = track.finish().unwrap();
@@ -6491,6 +6572,15 @@ async fn drops(
 	drops
 }
 
+/// A group whose stream failed before any GROUP_END, dropped for no verdict of its own.
+fn dropped(span: Range<u64>) -> Dropped {
+	Dropped {
+		span,
+		ended: false,
+		cause: GroupDrop::Verdict(Hole::Drop),
+	}
+}
+
 /// The lite-07 SUBSCRIBE_SKIP, SUBSCRIBE_DROP, and SUBSCRIBE_OLD messages a run loop's
 /// subscribe stream carried, in order, once flushed.
 async fn holes(
@@ -6551,12 +6641,7 @@ async fn an_update_reopens_no_drop() {
 			}
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			// Group 3's stream expired, as a blocked transport would leave it.
-			run.ctx
-				.outcomes
-				.dropped
-				.lock()
-				.unwrap()
-				.push((3..4, GroupDrop::Verdict(Hole::Drop)));
+			run.ctx.outcomes.dropped.lock().unwrap().push(dropped(3..4));
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			let case = format!("{version:?}, widen={widen}");
 			assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}");

@@ -140,19 +140,45 @@ impl TrackState {
 			self.data.copies.detached_kept = self.data.copies.detached.len();
 		}
 	}
-	/// A fetched slot can share its key with a prior live departure.
+	/// Take slot `key` out of the live feed's index, along with its stamp.
 	pub(super) fn remove_live(&mut self, key: u64) {
-		if self.data.visible.remove(&key) {
-			self.data
-				.stamps
-				.get_mut()
-				.unwrap_or_else(PoisonError::into_inner)
-				.remove(&key);
+		self.data.visible.remove(&key);
+		self.remove_stamp(key);
+	}
+
+	/// Forget where the cached slot at `key` starts, returning whether it held a stamp. A fetched
+	/// slot can share its key with a prior live departure, whose stamp stays.
+	pub(super) fn remove_stamp(&mut self, key: u64) -> bool {
+		let stamps = self.data.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
+		stamps.get(&key).is_some_and(|stamp| stamp.from == StampFrom::Held) && stamps.remove(&key).is_some()
+	}
+
+	/// Keep when live group `key` first arrived for the next copy of it, here or on another copy of
+	/// the track, once one arrived whole. One still open proved nothing, unless an earlier copy
+	/// already had it whole.
+	pub(super) fn carry(&self, key: u64) {
+		if let Some(carry) = self.data.carry.get()
+			&& let Some(slot) = self.data.lookup.get(&key)
+			&& slot.visible
+			&& (slot.carried.is_some() || slot.finished_whole())
+		{
+			carry.keep(key, slot.superseded_at());
+		}
+	}
+
+	/// [`Self::carry`] every live group held, the newest first, as the track closes: its cache may
+	/// be gone before the next copy arrives.
+	pub(super) fn carry_held(&self) {
+		if self.data.carry.get().is_some() {
+			for &key in self.data.visible.iter().rev().take(carry::MAX_GROUPS) {
+				self.carry(key);
+			}
 		}
 	}
 
 	/// Take `key` out of the cache, along with its checked span.
 	pub(in crate::model::track) fn remove_slot(&mut self, key: u64) -> Option<Slot> {
+		self.carry(key);
 		let slot = self.data.lookup.remove(&key)?;
 		self.data.drops.forget_last(&(key..key.saturating_add(1)));
 		self.remove_live(key);

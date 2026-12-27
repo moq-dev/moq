@@ -37,6 +37,44 @@ fn drain(stats: &Registry) -> Report {
 	report
 }
 
+#[test]
+fn tier_limit_survives_retirement_and_applies_to_retags() {
+	let mut config = Config::new();
+	assert_eq!(config.max_tiers, 64);
+	config.max_tiers = 1;
+	let registry = Registry::new(config.clone());
+	let clone = registry.clone();
+	let edge = named("edge");
+	let session = registry.try_tier(edge.clone()).unwrap().session(info("a"));
+	assert!(!session.try_retag(named("other"), path("b")));
+	assert_eq!(presence(&registry, &edge).active(), 1);
+	session.retag(named("other"), path("b"));
+	assert_eq!(presence(&registry, &Tier::default()).active(), 1);
+	drop(session);
+	assert_eq!(drain(&registry).sessions.len(), 2);
+	assert!(clone.try_tier(edge.clone()).is_some());
+	assert!(clone.try_tier(Tier::default()).is_some());
+	for i in 0..128 {
+		let new = Tier::new(Path::new(&format!("tier-{i}")).unwrap());
+		assert!(clone.try_tier(new.clone()).is_none());
+		drop(clone.tier(new).session(info("c")));
+	}
+	assert_eq!(drain(&registry).sessions.len(), 1);
+	let totals = registry.snapshot().sessions();
+	assert_eq!(totals.len(), 2);
+	assert_eq!(totals[0].0, Tier::default());
+	assert_eq!(totals[0].1.sessions_started, 129);
+	assert_eq!(totals[1].0, edge);
+
+	config.max_tiers = 0;
+	let full = Registry::new(config.clone());
+	assert!(full.try_tier(named("edge")).is_none());
+	assert!(full.try_tier(Tier::default()).is_some());
+	for stats in [Registry::aggregate(config), Registry::disabled()] {
+		assert!(stats.try_tier(named("edge")).is_some());
+	}
+}
+
 /// The tier's counters for `demo/bbb`, creating the tier slot if absent.
 fn tier_counters(stats: &Registry, tier: &Tier) -> Arc<TierCounters> {
 	stats.entry(path("demo/bbb"), &Path::empty(), tier).expect("entry")
@@ -1626,4 +1664,33 @@ fn the_default_keeps_no_per_track_state() {
 		assert!(scope.read_datagrams().0.is_none());
 		assert!(ctx.tracks().is_empty());
 	}
+}
+
+/// Only a peer's announcements count, its first and last alone change the answer, and neither
+/// a disabled registry nor an excluded path hides them.
+#[cfg(feature = "_relay")]
+#[kio::test]
+async fn publishing_follows_the_first_and_last_announce() {
+	use std::task::Poll;
+	let excluded = Config::new().with_exclude(".stats".parse().unwrap());
+	for stats in [Registry::new(excluded), Registry::disabled()] {
+		let session = open(&stats, "root");
+		let retagged = session.clone();
+		let poll = |seen| session.poll_publishing(&kio::Waiter::noop(), seen);
+		let _egress = session.egress(path("demo")).announce();
+		assert_eq!(poll(false), Poll::Pending);
+
+		let first = session.ingress(path("one")).announce();
+		assert_eq!(poll(false), Poll::Ready(true));
+		assert_eq!(poll(true), Poll::Pending);
+		retagged.retag(named("gold"), path("other"));
+		let second = session.ingress(path(".stats/two")).announce();
+		drop(first);
+		assert_eq!(poll(true), Poll::Pending);
+		drop(second);
+		assert_eq!(poll(true), Poll::Ready(false));
+	}
+	let untagged = Session::default();
+	let _announce = untagged.ingress(path("one")).announce();
+	assert_eq!(untagged.poll_publishing(&kio::Waiter::noop(), false), Poll::Pending);
 }

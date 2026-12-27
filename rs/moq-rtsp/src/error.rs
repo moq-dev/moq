@@ -62,16 +62,43 @@ fn redact(text: &str) -> String {
 	let text = &drop_sdp(text);
 	let mut redacted = String::with_capacity(text.len());
 	for line in text.split_inclusive('\n').filter(|line| !is_hex_dump(line)) {
-		let mut rest = line;
-		while let Some((before, query)) = rest.split_once('?') {
-			redacted.push_str(before);
-			// A serialized URL percent-encodes whitespace and quotes, so either ends it.
-			let end = query
-				.find(|c: char| c.is_whitespace() || c == '"')
-				.unwrap_or(query.len());
-			rest = &query[end..];
+		// Whitespace and quotes delimit serialized URLs. A camera may also send
+		// a relative target, so strip query and fragment even without a scheme.
+		let delimiter = |c: char| c.is_whitespace() || c == '"';
+		for part in line.split_inclusive(delimiter) {
+			let word = part.trim_end_matches(delimiter);
+			let mut rest = word;
+			loop {
+				let split = rest.find(',').filter(|at| {
+					let suffix = &rest[*at + 1..];
+					suffix.split_once("://").is_some_and(|(scheme, _)| {
+						!scheme.is_empty()
+							&& scheme
+								.chars()
+								.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+					})
+				});
+				let (piece, next) = split.map_or((rest, ""), |at| (&rest[..at], &rest[at + 1..]));
+				let target = piece.split(['?', '#']).next().unwrap_or_default();
+				if let Some((before, _)) = target.split_once("://") {
+					let prefix =
+						before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+					redacted.push_str(prefix);
+					match url::Url::parse(&target[prefix.len()..]) {
+						Ok(url) => redacted.push_str(&moq_net::redact_url(&url)),
+						Err(_) => redacted.push_str("[invalid URL]"),
+					}
+				} else {
+					redacted.push_str(target);
+				}
+				if split.is_none() {
+					break;
+				}
+				redacted.push(',');
+				rest = next;
+			}
+			redacted.push_str(&part[word.len()..]);
 		}
-		redacted.push_str(rest);
 	}
 	redacted
 }

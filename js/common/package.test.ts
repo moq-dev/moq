@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,11 +9,17 @@ test("packaging rechecks the contents of an existing output and changes to locke
 		const cwd = join(root, "js/example");
 		mkdirSync(join(cwd, "dist"), { recursive: true });
 		writeFileSync(join(root, "bun.lock"), "first");
+		writeFileSync(join(root, "LICENSE-APACHE"), "Apache terms");
+		writeFileSync(join(root, "LICENSE-MIT"), "MIT terms");
 		writeFileSync(join(cwd, "README.md"), "Example");
 		writeFileSync(
 			join(cwd, "package.json"),
 			JSON.stringify({
 				name: "@moq/example",
+				keywords: ["example"],
+				homepage: "https://example.com",
+				bugs: "https://example.com/issues",
+				license: "Apache-2.0 OR MIT",
 				version: "1.0.0",
 				type: "module",
 				exports: { ".": "./src/index.ts" },
@@ -30,9 +36,17 @@ test("packaging rechecks the contents of an existing output and changes to locke
 		const first = build();
 		expect(first.exitCode).toBe(0);
 		expect(first.stdout.toString()).toContain("Running publint");
+		expect(readFileSync(join(cwd, "dist/LICENSE-APACHE"), "utf8")).toBe("Apache terms");
+		expect(readFileSync(join(cwd, "dist/LICENSE-MIT"), "utf8")).toBe("MIT terms");
 		const repeat = build();
 		expect(repeat.exitCode).toBe(0);
 		expect(repeat.stdout.toString()).not.toContain("Running publint");
+		rmSync(join(root, "LICENSE-MIT"));
+		const missing = build();
+		expect(missing.exitCode).not.toBe(0);
+		expect(missing.stderr.toString()).toContain("LICENSE-MIT");
+		writeFileSync(join(root, "LICENSE-MIT"), "updated terms");
+		expect(build().stdout.toString()).toContain("Running publint");
 		writeFileSync(join(root, "bun.lock"), "second");
 		expect(build().stdout.toString()).toContain("Running publint");
 		writeFileSync(js, 'import "@moq/undeclared";');

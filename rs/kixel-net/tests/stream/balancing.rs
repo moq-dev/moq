@@ -1,7 +1,7 @@
 //! Which of several ends that claim a path alike takes a dial, and what becomes of it where one
 //! has no room.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use bytes::Bytes;
 use kio::clock::sim;
@@ -351,5 +351,64 @@ fn a_full_link_is_passed_over() {
 			held.push(accepted(a.dial(&dial("svc")).await.unwrap()).await.unwrap());
 		}
 		assert_eq!(*took.lock(), ["c"; 10]);
+	});
+}
+
+/// A relay that never sent an end that is full elsewhere a tunnel asks it once in a while, rather
+/// than on every dial, and no longer once it takes one.
+#[test]
+fn a_full_end_costs_few_round_trips() {
+	sim::run(async {
+		let (client, [_a, b, c], _links) = fork().await;
+		let took = kio::Shared::new(Vec::new());
+		let full = full(&b, "b", 0, &took);
+		let _c = hold(&c, "c", &took);
+		settle().await;
+		let mut held = Vec::new();
+		let start = kio::clock::now();
+		for _ in 0..100 {
+			held.push(accepted(client.dial(dial("svc")).unwrap()).await.unwrap());
+		}
+		assert!(kio::clock::now().saturating_duration_since(start) < Duration::from_secs(10));
+		let asked = took.lock().iter().filter(|name| **name == "b").count();
+		assert_eq!(asked, 1);
+
+		// Another end takes over its Identity there, which has room.
+		full.abort();
+		settle().await;
+		took.lock().clear();
+		let _b = hold(&b, "b", &took);
+		settle().await;
+		held.push(accepted(client.dial(dial("svc")).unwrap()).await.unwrap());
+		assert_eq!(*took.lock(), ["b"], "the less loaded");
+	});
+}
+
+/// A link that is full says nothing of the ends behind it, which take dials as soon as it has room.
+#[test]
+fn a_full_link_marks_no_end() {
+	sim::run(async {
+		let (a, b, c) = (relay(1), relay(2), relay(3));
+		let _second = connect(Side::mesh(&a).limits(limits(1, 1000)), Side::mesh(&b)).await;
+		let _third = connect(Side::mesh(&a), Side::mesh(&c)).await;
+		let took = kio::Shared::new(Vec::new());
+		let _ends = [hold(&b, "b1", &took), hold(&b, "b2", &took), hold(&c, "c", &took)];
+		settle().await;
+		let fills = a.dial(&dial("svc").with_identity(identity("b2"))).await.unwrap();
+		let fills = accepted(fills).await.unwrap();
+		let mut held = Vec::new();
+		for _ in 0..20 {
+			held.push(accepted(a.dial(&dial("svc")).await.unwrap()).await.unwrap());
+		}
+		assert_eq!(took.lock()[1..], ["c"; 20]);
+		drop(fills);
+		settle().await;
+		took.lock().clear();
+		// The link carries one at a time.
+		for _ in 0..20 {
+			drop(accepted(a.dial(&dial("svc")).await.unwrap()).await.unwrap());
+			settle().await;
+		}
+		assert!(took.lock().contains(&"b1"), "{took:?}");
 	});
 }

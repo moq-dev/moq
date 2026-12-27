@@ -145,7 +145,6 @@ fn build_congestion(
 impl PathData {
 	pub(super) fn new(
 		remote: SocketAddr,
-		allow_mtud: bool,
 		peer_max_udp_payload_size: Option<u16>,
 		generation: u64,
 		now: Instant,
@@ -153,7 +152,7 @@ impl PathData {
 		config: &transport::Config,
 	) -> Self {
 		let initial_mtu = config.get_initial_mtu();
-		let mut mtud = if allow_mtud && config.mtu_discovery {
+		let mut mtud = if config.mtu_discovery {
 			MtuDiscovery::new(initial_mtu, config.min_mtu, transport::mtu::Config::default())
 		} else {
 			MtuDiscovery::disabled(initial_mtu, config.min_mtu)

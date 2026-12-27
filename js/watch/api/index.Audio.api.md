@@ -48,6 +48,7 @@ export namespace Audio {
 	}
 	export type EmitterInput = {
 		muted: Getter<boolean>;
+		pan?: Getter<number | undefined>;
 		paused: Getter<boolean>;
 		volume: Getter<number>;
 	};

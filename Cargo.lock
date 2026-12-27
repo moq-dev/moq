@@ -962,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.22.3"
+version = "0.22.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3237,7 +3237,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kio"
-version = "0.7.2"
+version = "0.7.5"
 dependencies = [
  "crossbeam-epoch",
  "futures-channel",
@@ -3260,7 +3260,7 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "kio",
  "proc-macro2",
@@ -3272,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "kixel-net"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "kongest"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "cpu-time",
  "kio",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "kuic"
-version = "0.1.3"
+version = "0.1.7"
 dependencies = [
  "arbitrary",
  "assert_matches",
@@ -3457,6 +3457,7 @@ dependencies = [
  "kuic",
  "lru-slab",
  "moq-crypto",
+ "moq-net",
  "proptest",
  "qlog",
  "rand 0.10.5",
@@ -3475,12 +3476,13 @@ dependencies = [
  "tinyvec",
  "tracing",
  "tracing-subscriber",
+ "tracing-test",
  "workspace-hack",
 ]
 
 [[package]]
 name = "kuic-sock"
-version = "0.1.1"
+version = "0.1.4"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -3497,7 +3499,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "tracing-test",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -3570,7 +3572,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libmoq"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3855,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "moq-archive"
-version = "0.0.29"
+version = "0.0.33"
 dependencies = [
  "async-trait",
  "axum",
@@ -3869,6 +3871,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "quick_cache",
+ "reqwest",
  "serde",
  "serde_json",
  "swole",
@@ -3881,7 +3884,7 @@ dependencies = [
 
 [[package]]
 name = "moq-audio"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "block2 0.6.2",
  "bytes",
@@ -3928,7 +3931,7 @@ dependencies = [
 
 [[package]]
 name = "moq-auth"
-version = "0.22.3"
+version = "0.22.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -4010,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "moq-cli"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "anyhow",
  "axum",
@@ -4072,7 +4075,7 @@ dependencies = [
 
 [[package]]
 name = "moq-crypto"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "hex",
  "jni",
@@ -4104,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "moq-ffi"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "bytes",
  "hang",
@@ -4131,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "moq-gst"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4159,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "moq-hls"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "async-trait",
  "axum",
@@ -4222,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.22.3"
+version = "0.22.7"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4231,6 +4234,7 @@ dependencies = [
  "klaw",
  "moq-json",
  "moq-net",
+ "pollster",
  "proptest",
  "serde",
  "serde_json",
@@ -4243,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "moq-msf"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4254,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4299,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.22.3"
+version = "0.22.7"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -4313,6 +4317,7 @@ dependencies = [
  "moq-net",
  "pollster",
  "proptest",
+ "qmux 0.8.7",
  "rand 0.10.5",
  "rangemap",
  "serde",
@@ -4346,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "moq-relay"
-version = "0.22.3"
+version = "0.22.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -4378,7 +4383,7 @@ dependencies = [
  "pollster",
  "prometheus-client",
  "proptest",
- "qmux 0.8.3",
+ "qmux 0.8.7",
  "rand 0.10.5",
  "rcgen",
  "reqwest",
@@ -4404,13 +4409,13 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "usage-rs",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
 [[package]]
 name = "moq-rtmp"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4438,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "moq-rtsp"
-version = "0.0.5"
+version = "0.0.13"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -4482,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "moq-srt"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4491,6 +4496,7 @@ dependencies = [
  "kodecs-srt",
  "kongest",
  "kuic",
+ "kuic-sock",
  "moq-mux",
  "moq-net",
  "moq-relay",
@@ -4510,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "moq-stats"
-version = "0.22.3"
+version = "0.22.7"
 dependencies = [
  "futures-util",
  "kio",
@@ -4530,7 +4536,7 @@ dependencies = [
 
 [[package]]
 name = "moq-tokio"
-version = "0.22.3"
+version = "0.22.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4558,7 +4564,7 @@ dependencies = [
  "moq-tokio",
  "pem",
  "pollster",
- "qmux 0.8.3",
+ "qmux 0.8.7",
  "rand 0.10.5",
  "rcgen",
  "reqwest",
@@ -4587,13 +4593,14 @@ dependencies = [
  "tracing-test",
  "url",
  "usage-rs",
- "web-transport-proto 0.7.1",
+ "web-transport-proto 0.8.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
 [[package]]
 name = "moq-transcode"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4620,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "moq-uring"
-version = "0.22.3"
+version = "0.22.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4654,14 +4661,15 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "tracing-test",
  "url",
- "web-transport-proto 0.7.1",
+ "web-transport-proto 0.8.0",
  "workspace-hack",
 ]
 
 [[package]]
 name = "moq-video"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "anyhow",
  "ash",
@@ -4743,7 +4751,6 @@ dependencies = [
  "swole",
  "thiserror 2.0.24",
  "tokio",
- "tokio-util",
  "tracing",
  "url",
  "workspace-hack",
@@ -4751,7 +4758,7 @@ dependencies = [
 
 [[package]]
 name = "moq-webrtc"
-version = "0.22.4"
+version = "0.22.12"
 dependencies = [
  "axum",
  "bytes",
@@ -4762,6 +4769,7 @@ dependencies = [
  "kongest",
  "kuic",
  "kuic-sock",
+ "libc",
  "moq-crypto",
  "moq-mux",
  "moq-net",
@@ -4772,7 +4780,6 @@ dependencies = [
  "reqwest",
  "rind",
  "rind-str0m",
- "socket2 0.6.7",
  "str0m",
  "swole",
  "thiserror 2.0.24",
@@ -4782,7 +4789,7 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -4798,7 +4805,6 @@ dependencies = [
  "pastey",
  "serde",
  "thiserror 1.0.69",
- "tokio",
  "tracing",
 ]
 
@@ -5176,6 +5182,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
 ]
@@ -5702,6 +5709,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordermap"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6881983c52c2be976c49e2392997568cbc9a976c7d31462cb969fa058c3d486b"
+dependencies = [
+ "indexmap 2.15.0",
+]
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6180,7 +6196,7 @@ dependencies = [
 
 [[package]]
 name = "qmux"
-version = "0.8.3"
+version = "0.8.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7217,12 +7233,12 @@ dependencies = [
 
 [[package]]
 name = "sfv"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ad2f82c45c83ee1bf0628f2d677a4fd6b08d755c25fad27a9f5600fb2e470b2"
+checksum = "a2f5da0bc47d47695d52d9edddfc354dff81088534e3551f66b675bc4ad9baee"
 dependencies = [
  "base64 0.23.1",
- "indexmap 2.15.0",
+ "ordermap",
  "ref-cast",
 ]
 
@@ -8254,6 +8270,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce3ac3b993e76bff41d19cde2460435c03546dccdbf77255452bacf9e768bba"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8263,6 +8289,8 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
@@ -8270,6 +8298,7 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]
@@ -9026,13 +9055,13 @@ dependencies = [
 
 [[package]]
 name = "web-transport-proto"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28f8b1596bbca983932bf7c89d8bf5b56e6479c85faf7242d5cdcab3494c91f0"
+checksum = "9882a38c0aea281fb10f26baadbed8622fed444291c3c9ed8b60a3fd98923ffa"
 dependencies = [
  "bytes",
  "http",
- "sfv 0.16.1",
+ "sfv 0.17.0",
  "thiserror 2.0.24",
  "tokio",
  "url",
@@ -9603,6 +9632,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "workspace-features"
+version = "0.0.0"
+dependencies = [
+ "hang",
+ "kio",
+ "kixel-net",
+ "kongest",
+ "kuic",
+ "kuic-sock",
+ "moq-audio",
+ "moq-auth",
+ "moq-crypto",
+ "moq-hls",
+ "moq-json",
+ "moq-mux",
+ "moq-net",
+ "moq-relay",
+ "moq-rtsp",
+ "moq-shaper",
+ "moq-srt",
+ "moq-stats",
+ "moq-tokio",
+ "moq-transcode",
+ "moq-uring",
+ "moq-video",
+ "moq-watch",
+ "moq-webrtc",
+ "qmux 0.8.7",
+ "wgpu",
+]
+
+[[package]]
 name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
@@ -9611,6 +9672,7 @@ dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
  "block-buffer 0.12.3",
+ "block2 0.6.2",
  "bytemuck",
  "bytes",
  "camino",
@@ -9665,6 +9727,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-audio-toolbox",
  "objc2-av-foundation",
  "objc2-core-foundation",
@@ -9836,6 +9899,7 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "cbindgen",
  "libc",
  "serde",
  "serde_json",

@@ -128,9 +128,12 @@ EOF
     for within in "$foreign:debug" "target:$host/debug"; do
         dir="$probe/${within%%:*}"
         stage_ffi "$dir" "${within#*:}"
-        for lib in libmoq_ffi.a libmoq_ffi.so; do
-            cmp "$dir/${within#*:}/$lib" "$probe/out/$lib"
-        done
+        cmp "$dir/${within#*:}/libmoq_ffi.a" "$probe/out/static/libmoq_ffi.a"
+        cmp "$dir/${within#*:}/libmoq_ffi.so" "$probe/out/metadata/libmoq_ffi.so"
+        if [[ -e "$probe/out/static/libmoq_ffi.so" ]]; then
+            echo "Metadata library staged beside the static archive" >&2
+            exit 1
+        fi
     done
     # Any other build target is refused.
     if stage_ffi "$probe/target" "$foreign/debug" >"$probe/foreign.log" 2>&1; then
@@ -143,7 +146,14 @@ EOF
     }
 fi
 
+if [[ "$(uname -s)" == Darwin ]]; then
+    # shellcheck source=sh/cpp/in-tree/check.sh
+    source ../sh/cpp/in-tree/check.sh
+    if [[ -z "$archive" ]]; then check_in_tree c "$build" "$ffi_dir"; fi
+fi
+
 run() {
+    if [[ "$(uname -s)" == Darwin ]]; then check_static "$1/probe"; fi
     if [[ -x "$1/probe" ]]; then "$1/probe"; else "$1/${2:-Release}/probe.exe"; fi
 }
 # Debian-family CMake never searches lib64/ under a prefix, so a lib64 install is found by its

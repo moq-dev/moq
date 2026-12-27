@@ -21,7 +21,7 @@ Also handles TLS, certificate generation, logging setup, and reconnection logic,
 
 ## Examples
 
-- [Publishing a chat track](examples/chat.rs)
+- [Publishing a chat track](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/examples/chat.rs)
 
 See the [API documentation](https://docs.rs/moq-tokio/) for details.
 

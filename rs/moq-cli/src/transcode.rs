@@ -251,12 +251,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		"software" => moq_video::encode::Backend::Software,
 		name => moq_video::encode::Backend::Named(name.to_string()),
 	};
-	config.decoder.backend = match args.decoder.as_str() {
-		"auto" => moq_video::decode::Backend::Auto,
-		"hardware" => moq_video::decode::Backend::Hardware,
-		"software" => moq_video::decode::Backend::Software,
-		name => moq_video::decode::Backend::Named(name.to_string()),
-	};
+	config.decoder.backend = crate::decoder(&args.decoder);
 	config.deinterlace = args.deinterlace.0;
 	config.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {

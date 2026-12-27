@@ -623,6 +623,55 @@ test("a cut counts for what its connection reads, alone or through lowest", () =
 	backup.allocator.close();
 });
 
+test("lowest follows the serving connection as a viewer moves between renditions", async () => {
+	const primary = connection(4_000_000);
+	const backup = connection(1_000_000);
+	const lowest = Allocator.lowest([primary.allocator, backup.allocator]);
+
+	const half = track(VIDEO);
+	const halfSub = hooks.subscribeIn(half, undefined, primary.audience);
+	using halfReservation = lowest.reserve(half.demand(), 4_000_000);
+	const canvas = track(VIDEO);
+	using reservation = lowest.reserve(canvas.demand(), 4_000_000);
+
+	// The unread canvas would split the primary with half. The idle backup has no say.
+	expect(halfReservation.peek()).toBe(4_000_000);
+	expect(reservation.peek()).toBe(2_000_000);
+	expect(reservation.rate.peek()).toBe(2_000_000);
+	const canvasSub = hooks.subscribeIn(canvas, undefined, primary.audience);
+	let next = reservation.rate.changed();
+	halfSub.close();
+	expect(await next).toBe(4_000_000);
+
+	next = reservation.rate.changed();
+	canvasSub.close();
+	expect(await next).toBe(1_000_000);
+	primary.allocator.close();
+	backup.allocator.close();
+});
+
+test("another track's first and last reader wake lowest even without an estimate", async () => {
+	const primary = connection(undefined);
+	const backup = connection(1_000_000);
+	const lowest = Allocator.lowest([primary.allocator, backup.allocator]);
+	const half = track(VIDEO);
+	using halfReservation = lowest.reserve(half.demand(), 4_000_000);
+	using canvas = lowest.reserve(track(VIDEO).demand(), 4_000_000);
+	expect(canvas.rate.peek()).toBe(1_000_000);
+
+	// The primary's slice stays undefined. Only the connection's demand changes.
+	let next = canvas.rate.changed();
+	const reader = hooks.subscribeIn(half, undefined, primary.audience);
+	expect(halfReservation.peek()).toBeUndefined();
+	expect(canvas.peek()).toBeUndefined();
+	expect(await next).toBeUndefined();
+	next = canvas.rate.changed();
+	reader.close();
+	expect(await next).toBe(1_000_000);
+	primary.allocator.close();
+	backup.allocator.close();
+});
+
 test("lowest holds while its only reader has no estimate", () => {
 	const primary = connection(undefined);
 	const backup = connection(5_000_000);

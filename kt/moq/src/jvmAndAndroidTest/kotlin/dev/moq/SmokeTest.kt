@@ -103,6 +103,17 @@ private fun opusHead(): ByteArray =
 
 class SmokeTest {
     @Test
+    fun urlHelpers() {
+        assertEquals(
+            "https://[::1]:8443/room",
+            redactUrl("https://user:pass@[::1]:8443/room?jwt=secret#frag"),
+        )
+        assertEquals("first", extractJwt("https://relay/?jwt=&jwt=first&jwt=second"))
+        assertNull(extractJwt("https://relay/?jwt="))
+        assertFailsWith<MoqException.Url> { extractJwt("bad?jwt=secret") }
+    }
+
+    @Test
     fun `datagram-only requests have independent priority demand`() = runTest {
         BroadcastProducer().use { broadcast ->
             val stream = broadcast.publishTrack("events", null)
@@ -1272,6 +1283,8 @@ class SmokeTest {
                     )
                     .use {
                         val (implementation, session) = accepted.await()
+                        assertEquals(Transport.WEB_TRANSPORT, it.session.transport())
+                        assertEquals(Transport.WEB_TRANSPORT, session.transport())
                         assertTrue(
                             implementation?.startsWith("moq-kt/") == true,
                             "advertised: $implementation",

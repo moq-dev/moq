@@ -5,7 +5,9 @@
 
 mod support;
 
+mod ending;
 mod grants;
 mod limits;
+mod metadata;
 mod routing;
 mod tracks;

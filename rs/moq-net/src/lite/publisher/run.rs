@@ -1311,16 +1311,22 @@ impl TrackRun {
 		let dropped = std::mem::take(&mut *self.ctx.outcomes.dropped.lock().unwrap());
 		if !dropped.is_empty() {
 			// Each was served, so its record says so already, and the drop is final: nothing
-			// is served or dropped over it again. The rest of its span is told with it, so the
-			// end of the track names none of those starts again.
-			for (span, failed) in dropped {
+			// is served or dropped over it again. The rest of its span is told with it, but for the
+			// starts told already, so the end of the track names none of those starts again.
+			for Dropped { span, ended, cause } in dropped {
+				let mut named = rangemap::RangeSet::from_iter([span.clone()]);
 				if self.answer.emits_range() {
 					let record = self.track.record_mut();
-					for gap in record.untold(span.clone()).iter() {
+					let untold = record.untold(span.start + 1..span.end);
+					for gap in untold.iter() {
 						record.tell(gap.clone(), Report::Final);
 					}
+					if !ended {
+						named = untold;
+						named.insert(span.start..span.start + 1);
+					}
 				}
-				let hole = match failed {
+				let hole = match cause {
 					GroupDrop::Verdict(hole) => hole,
 					GroupDrop::Unjudged(budget) => {
 						if let Answer::Ranges(Ranges {
@@ -1336,7 +1342,9 @@ impl TrackRun {
 						}
 					}
 				};
-				self.buffer_hole(span, hole, writer)?;
+				for run in named {
+					self.buffer_hole(run, hole.clone(), writer)?;
+				}
 			}
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}

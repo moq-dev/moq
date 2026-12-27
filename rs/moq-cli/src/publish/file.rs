@@ -3,21 +3,49 @@
 //!
 //! Both media start at one instant, so the file's own A/V alignment reaches the wire: picture
 //! `n` is stamped `n` frame intervals after it, and the audio's sample count runs from it.
+//! `--metrics` records that instant as playback starts, for a benchmark to time against live.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use kio::clock::Instant;
+use serde::Serialize;
 
 use super::RawArgs;
 use crate::{wav, y4m};
 
 /// How much audio each write carries: one Opus frame.
 const AUDIO_BLOCK: Duration = Duration::from_millis(20);
+
+/// One `--metrics` line.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Record {
+	/// The files started playing.
+	Start {
+		/// Where the first picture and sample land on the broadcast's timeline, in microseconds.
+		pts: u64,
+		/// The wall-clock time of the broadcast's PTS zero, in microseconds since the Unix epoch.
+		/// Absent when the host's wall clock was unset.
+		#[serde(skip_serializing_if = "Option::is_none")]
+		clock: Option<u64>,
+	},
+}
+
+impl Record {
+	/// Write this as one line, whole and at once, so whoever follows the file sees it now.
+	fn write(&self, metrics: &mut File) -> anyhow::Result<()> {
+		let mut line = serde_json::to_vec(self)?;
+		line.push(b'\n');
+		metrics.write_all(&line)?;
+		metrics.flush()?;
+		Ok(())
+	}
+}
 
 /// The files an `import raw` reads, opened and checked before anything is published.
 pub(crate) struct Files {
@@ -27,6 +55,8 @@ pub(crate) struct Files {
 	demand: bool,
 	/// Start over at the end rather than finish.
 	looping: bool,
+	/// Where to record that playback started.
+	metrics: Option<File>,
 }
 
 struct Video {
@@ -55,11 +85,18 @@ impl Files {
 			.map(|path| Audio::open(path, args, bandwidth))
 			.transpose()?;
 		anyhow::ensure!(video.is_some() || audio.is_some(), "nothing to import");
+		// Last, so a refused input leaves the metrics of an earlier run alone.
+		let metrics = args
+			.metrics
+			.as_deref()
+			.map(|path| File::create(path).with_context(|| format!("failed to create {}", path.display())))
+			.transpose()?;
 		Ok(Self {
 			video,
 			audio,
 			demand: args.demand,
 			looping: args.looping,
+			metrics,
 		})
 	}
 
@@ -79,6 +116,7 @@ impl Files {
 			audio,
 			demand,
 			looping,
+			metrics,
 		} = self;
 		let mut ladder = match video {
 			Some(video) => Some(video.publish(broadcast, catalog).await?),
@@ -98,6 +136,13 @@ impl Files {
 			// Read once both are published, so the start is the same for each and after PTS zero.
 			let start = Instant::now();
 			let clock = catalog.clock();
+			if let Some(mut metrics) = metrics {
+				let record = Record::Start {
+					pts: clock.capture(start)?.as_micros()? as u64,
+					clock: clock.wall().as_ref().and_then(crate::moq::zero_micros),
+				};
+				record.write(&mut metrics).context("failed to write the metrics")?;
+			}
 			let video = async {
 				match &mut ladder {
 					Some(ladder) => ladder.run(start, &clock, looping, stop).await,

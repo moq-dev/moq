@@ -41,6 +41,9 @@ pub(super) struct Refresh {
 	connection: Option<u64>,
 	/// How many times a re-check was asked for. A token verified across one is asked about again.
 	pushes: AtomicU64,
+	/// Whether the session publishes, absent until it first does. Every credential's decider
+	/// hears it, since the session may publish what any of them grants.
+	publishing: Option<bool>,
 	/// One armed watch per credential for a change to its grant, its expiry, or its end,
 	/// each handing its consumer back to be watched again. Polling only wakes the watch
 	/// that has news, so a connection's cost per event does not grow with its credentials.
@@ -280,6 +283,7 @@ impl Refresh {
 			credentials: Keyed::default(),
 			connection: None,
 			pushes: AtomicU64::new(0),
+			publishing: None,
 			changes: FuturesUnordered::new(),
 			withdrawals: FuturesUnordered::new(),
 			pending: FuturesUnordered::new(),
@@ -292,8 +296,13 @@ impl Refresh {
 			metadata: lease.metadata.clone(),
 		};
 		// The same root, mounts, link, role, and cap checks a refreshed grant passes.
-		if !this.valid(&initial.grant) {
+		let Some(fresh) = this.checked(&initial.grant) else {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
+		};
+		if fresh.tier != this.admitted.tier || fresh.label != this.admitted.label {
+			this.tier
+				.retag(&this.stats, &fresh)
+				.map_err(|reason| super::error(&reason))?;
 		}
 		// A gateway's transport, and a link's, took the caps the lease was built with, so a grant
 		// that changed them since reaches it here rather than with the window.
@@ -321,6 +330,10 @@ impl Refresh {
 	/// Hold `credential`, presented as `id`, and watch its grant.
 	fn insert(&mut self, id: u64, mut credential: Credential) {
 		credential.metadata = Arc::new(std::mem::take(&mut credential.grant.metadata));
+		// The answer may predate the session starting or stopping.
+		if let Some(publishing) = self.publishing {
+			credential.consumer.set_publishing(publishing);
+		}
 		let consumer = credential.consumer.clone();
 		Self::arm_changes(&self.changes, id, &mut credential, consumer);
 		self.credentials.insert(id, credential);
@@ -393,7 +406,7 @@ impl Refresh {
 		if self.unenforced(grant) {
 			return Some(caps::UNENFORCED.to_string());
 		}
-		(!self.valid(grant)).then(|| {
+		self.checked(grant).is_none().then(|| {
 			format!(
 				"token must retain root {}, mounts, hidden exclusions, connection routing, and usable SETUP role permissions",
 				self.admitted.root
@@ -406,11 +419,9 @@ impl Refresh {
 		!Pacer::supports(self.pacer.as_ref(), Caps::of(grant))
 	}
 
-	fn valid(&self, grant: &Grant) -> bool {
-		let Ok(fresh) = self.admitted.recheck(grant) else {
-			return false;
-		};
-		!self.unenforced(grant)
+	fn checked(&self, grant: &Grant) -> Option<Granted> {
+		let fresh = self.admitted.recheck(grant).ok()?;
+		(!self.unenforced(grant)
 			&& super::still_valid(grant).is_ok()
 			&& fresh.root == self.admitted.root
 			&& fresh.mounts == self.admitted.mounts
@@ -427,7 +438,8 @@ impl Refresh {
 						// Only a link carries pushes, so a MoQ session granted nothing else has no use.
 						|| (fresh.pushes() && matches!(self.handle, issue::Handle::Link(_)))
 				}
-			}
+			})
+		.then_some(fresh)
 	}
 
 	/// The connection credential's grant. moq-net adds every grant issued to a session token
@@ -438,9 +450,12 @@ impl Refresh {
 	/// The caps cover every live credential, request tokens included: each is a grant the
 	/// decider issued to this connection.
 	fn authorize(&mut self) {
-		// Ahead of the grant, so no tunnel a wider one lets through finds nothing said of it.
-		let live = self.credentials.iter();
-		(self.metadata).set(live.map(|(id, held)| (held.presented(id), &held.grant.dial, &held.metadata)));
+		// Ahead of the grant, so no tunnel or push a wider one lets through finds nothing said of it.
+		self.metadata.set(self.credentials.iter().map(|(id, credential)| {
+			let Grant { dial, push, .. } = &credential.grant;
+			let held = metadata::Held::new(dial, push, &credential.metadata);
+			(credential.presented(id), held)
+		}));
 		let connection = self.connection.and_then(|id| self.credentials.get_mut(id));
 		let mut connection = connection.map_or_else(auth::Grant::default, |held| held.wire(self.role));
 		// The credential's own timer removes it; the session's limit has no deadline of its own.
@@ -498,16 +513,20 @@ impl Refresh {
 		// use while another credential keeps the session alive. Validate the
 		// exact snapshot that would be issued.
 		let credential = Credential::new(self.owner.clone());
-		if !self.valid(&credential.grant) {
+		let Some(fresh) = self.checked(&credential.grant) else {
 			let reason = match self.unenforced(&credential.grant) {
 				true => caps::UNENFORCED,
 				false => "connection credential no longer valid",
 			};
 			request.reject(SessionError::Unauthorized, reason);
 			return;
-		}
+		};
 		if self.credentials.len() >= MAX_CREDENTIALS {
 			refuse_full(request);
+			return;
+		}
+		if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
+			request.reject(SessionError::Unauthorized, reason.to_string());
 			return;
 		}
 		self.connection = Some(id);
@@ -595,13 +614,14 @@ impl Refresh {
 			let Waiting {
 				id,
 				request,
-				facts,
+				mut facts,
 				deadline,
 			} = waiting;
 			if deadline <= kio::clock::now() {
 				refuse(request, super::timed_out());
 				continue;
 			}
+			facts.publishing = self.publishing;
 			let mut answer = match source.auth.submit(facts, Some(self.owner.clone())) {
 				Ok(answer) => answer,
 				Err(err) => {
@@ -660,6 +680,19 @@ impl Refresh {
 		for (id, credential) in self.credentials.iter() {
 			if self.connection != Some(id) {
 				credential.consumer.revalidate();
+			}
+		}
+	}
+
+	/// Tell every credential's decider whether the session publishes now; see
+	/// [`Lease::set_publishing`](super::Lease::set_publishing). A token being verified hears it
+	/// once [held](Self::insert).
+	pub(super) fn set_publishing(&mut self, publishing: bool) {
+		self.publishing = Some(publishing);
+		self.owner.set_publishing(publishing);
+		for (id, credential) in self.credentials.iter() {
+			if self.connection != Some(id) {
+				credential.consumer.set_publishing(publishing);
 			}
 		}
 	}
@@ -753,14 +786,14 @@ impl Refresh {
 						Err(err) => refuse(request, err),
 					}
 				}
-				Event::Changed(id, Change::Grant(mut grant), consumer) if self.valid(&grant) => {
-					let fresh = self.admitted.recheck(&grant).expect("checked by valid");
+				Event::Changed(id, Change::Grant(mut grant), consumer) if let Some(fresh) = self.checked(&grant) => {
+					if self.connection == Some(id)
+						&& let Err(reason) = self.tier.retag(&self.stats, &fresh)
+					{
+						return Ended::Close(reason.into());
+					}
 					let credential = self.credentials.get_mut(id).expect("observed credential");
 					credential.expires = grant.deadline();
-					if self.connection == Some(id) {
-						self.stats.retag(fresh.tier.clone(), &fresh.label);
-						self.tier.set(fresh.tier);
-					}
 					let metadata = std::mem::take(&mut grant.metadata);
 					if *credential.metadata != metadata {
 						log(self.source.as_deref(), &metadata);

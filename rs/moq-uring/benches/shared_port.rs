@@ -8,11 +8,11 @@
 //!
 //! Run with `just bench -- -p moq-uring --bench shared_port`.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[path = "../tests/integration/support.rs"]
 mod support;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 mod linux {
 	use std::{
 		fmt,
@@ -247,6 +247,10 @@ mod linux {
 	}
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

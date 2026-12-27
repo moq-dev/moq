@@ -11,7 +11,9 @@ import {
 } from "@moq/common/media.test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
+import { Broadcast } from "../broadcast.ts";
 import * as MediaClock from "../media-clock.ts";
+import { statusBadge } from "../ui/components/status-badge.ts";
 
 let clock: Manual;
 let installed: Installed;
@@ -424,6 +426,7 @@ test("blocks when the worklet node can't be built, until its inputs change", asy
 // An AudioEncoder that counts its instances, so a test can fail one and see whether another is built.
 function installFailableAudioEncoder() {
 	const instances: { fail(error: Error): void }[] = [];
+	let encoded = 0;
 
 	class FailableAudioEncoder {
 		state: CodecState = "unconfigured";
@@ -439,6 +442,7 @@ function installFailableAudioEncoder() {
 		}
 		// The input passes through unencoded with no priming, so the priming probe measures none.
 		encode(data: AudioData): void {
+			encoded++;
 			this.#output(new FakeEncodedAudioChunk({ timestamp: data.timestamp, samples: samplesOf(data) }));
 		}
 		async flush(): Promise<void> {
@@ -464,6 +468,10 @@ function installFailableAudioEncoder() {
 
 	return {
 		instances,
+		/** How many frames any encoder has taken. */
+		get encoded() {
+			return encoded;
+		},
 		[Symbol.dispose]() {
 			globalsHandle[Symbol.dispose]();
 		},
@@ -549,6 +557,144 @@ test("a failed encoder stays failed until the capture source changes", async () 
 		error.mockRestore();
 	}
 });
+
+// A strict CSP or a broken asset path used to leave the page with audio that never started and no reason.
+test("the encoder reports a worklet that failed to load, until a source captures", async () => {
+	const failure = new Error("addModule failed");
+	let load = () => Promise.reject(failure);
+	using webaudio = installGatedWebAudio(() => load());
+	using _codecs = installFailableAudioEncoder();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+
+	webaudio.gesture();
+	const source = new Signal(fakeSource());
+	const capture = new Capture({ source: source as never });
+	const encoder = new Encoder("audio", { capture });
+	try {
+		await settle(10);
+		expect(encoder.out.error.peek()).toBe(failure);
+		// The encoder itself is fine, and starts as soon as something is captured.
+		expect(encoder.failed.peek()).toBe(false);
+		expect(encoder.settled.peek()).toBe(true);
+
+		load = () => Promise.resolve() as Promise<never>;
+		source.set(fakeSource());
+		await settle(10);
+		expect(encoder.out.error.peek()).toBeUndefined();
+		const ready = encoder.out.catalog.changed();
+		webaudio.worklets.at(-1)?.render();
+		await ready;
+		expect(encoder.out.error.peek()).toBeUndefined();
+	} finally {
+		encoder.close();
+		capture.close();
+		await settle();
+		error.mockRestore();
+	}
+});
+
+test("a replacement graph that fails to load leaves the live track running and unreported", async () => {
+	let load = () => Promise.resolve();
+	using webaudio = installGatedWebAudio(() => load());
+	using codecs = installFailableAudioEncoder();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+
+	webaudio.gesture();
+	const capture = new Capture({ source: new Signal(fakeSource()) as never });
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("replace.hang"),
+		onDemand: "off",
+	});
+	const encoder = new Encoder("audio", { broadcast, capture });
+	const badge = liveBadge(encoder, capture);
+	let subscriber: Moq.Track.Subscriber | undefined;
+	try {
+		await settle();
+		const ready = encoder.out.catalog.changed();
+		webaudio.worklets[0].render();
+		await ready;
+		subscriber = broadcast.out.active.peek()?.track("audio").subscribe();
+		await settle(20);
+		expect(encoder.out.active.peek()).toBe(true);
+		expect(await badge.read()).toBe("LIVE");
+
+		load = () => Promise.reject(new Error("addModule failed"));
+		capture.sampleRate.set(24_000);
+		await settle(20);
+		expect(webaudio.contexts).toHaveLength(2);
+		expect(capture.blocked.peek()).toBe("failed");
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+		expect(encoder.out.catalog.peek()?.enabled).not.toBe(false);
+		expect(await badge.read()).toBe("LIVE");
+
+		// The first graph still feeds the same encoder and track.
+		const before = codecs.encoded;
+		for (let i = 0; i < 10; i++) {
+			clock.jump(Duration.millis(20));
+			webaudio.worklets[0].render(undefined, 960);
+			await yieldNow();
+			await settle(10);
+		}
+		expect(codecs.encoded).toBeGreaterThan(before);
+		expect(codecs.instances).toHaveLength(1);
+		expect(encoder.out.active.peek()).toBe(true);
+		expect(subscriber?.closed.peek()).toBeUndefined();
+	} finally {
+		badge.close();
+		subscriber?.close();
+		encoder.close();
+		capture.close();
+		broadcast.close();
+		await settle();
+		error.mockRestore();
+	}
+});
+
+// The publish UI's badge over a real audio encoder and capture, beside a healthy camera.
+function liveBadge(encoder: InstanceType<typeof Encoder>, capture: InstanceType<typeof Capture>) {
+	const created: { dataset: object; append(): void; textContent?: string }[] = [];
+	Object.assign(document, {
+		createElement: () => {
+			const element = { dataset: {}, append() {} };
+			created.push(element);
+			return element;
+		},
+	});
+	const on = new Signal(true);
+	const publish = {
+		out: {
+			connection: new Signal({
+				url: new Signal(new URL("https://example.org")),
+				status: new Signal("connected"),
+				auth: new Signal(undefined),
+			}),
+		},
+		broadcast: { in: { name: new Signal(Moq.Path.from("replace.hang")), announce: on } },
+		sources: { video: new Signal(undefined), audio: new Signal(undefined) },
+		video: {
+			in: { enabled: on, capture: new Signal({ in: { source: new Signal({}) } }) },
+			out: { catalog: new Signal({}) },
+			failed: new Signal(false),
+		},
+		audio: {
+			in: { enabled: on, capture: new Signal(capture) },
+			out: encoder.out,
+			failed: encoder.failed,
+			muted: encoder.muted,
+		},
+	};
+	const effect = new Effect();
+	statusBadge(effect, publish as never);
+	return {
+		async read() {
+			for (let i = 0; i < 3; i++) await yieldNow();
+			return created.at(-1)?.textContent;
+		},
+		close: () => effect.close(),
+	};
+}
 
 // A host sleep stops the worklet's sample count while the media clock jumps the gap, so each quantum
 // takes the jump too, or audio would land behind video by the sleep and expire from the encoder's

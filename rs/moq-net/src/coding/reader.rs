@@ -529,7 +529,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			Ok((message, _)) => Recv::Message(message),
 			Err(Fault::Ended) => Recv::Ended,
 			Err(Fault::Truncated) => Recv::Truncated(DecodeError::Short.into()),
-			Err(Fault::Reset(err, kind)) => Recv::Reset(err, kind),
+			Err(Fault::Reset(err, kind)) => Recv::Reset(err.beyond_group(), kind),
 			Err(Fault::Malformed(err)) => Recv::Malformed(err),
 		})
 	}

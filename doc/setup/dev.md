@@ -39,7 +39,7 @@ See [`test/README.md`](https://github.com/moq-dev/moq/blob/main/test/README.md) 
 
 ## Editing documentation
 
-Follow [`doc/AGENTS.md`](https://github.com/moq-dev/moq/blob/main/doc/AGENTS.md): keep guides concise and link to rustdoc, TSDoc, `--help`, and `drafts/` for full references. Register new pages in `doc/.vitepress/config.ts`.
+Follow `quest context docs`: keep guides concise and link to rustdoc, TSDoc, `--help`, and `drafts/` for full references. Register new pages in `doc/.vitepress/config.ts`.
 
 ```bash
 bun run --cwd doc dev       # live preview

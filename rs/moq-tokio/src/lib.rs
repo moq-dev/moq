@@ -35,7 +35,7 @@ pub mod connection;
 pub mod crypto;
 mod error;
 pub mod failover;
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix))]
 pub mod jemalloc;
 #[cfg(feature = "_kixel")]
 pub mod link;
@@ -107,6 +107,7 @@ pub use client::Client;
 pub use connect::{Addrs, ConnectError};
 pub use connection::{Backoff, Connecting, Connection, Hold, Redirect, Restart};
 pub use error::{Error, Result};
-pub use log::{Log, LogHandle, RedactedUrl};
+pub use log::{Log, LogFormat, LogHandle, RedactedUrl};
+pub use moq_net::{extract_jwt, redact_url};
 pub use server::{Listener, Server};
 pub use transport::Transport;

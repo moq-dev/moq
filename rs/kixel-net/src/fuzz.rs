@@ -742,7 +742,9 @@ impl Peer {
 			}
 			8 => {
 				let payload = input.bytes(64).to_vec();
-				let _ = self.session.send_datagram(payload.into(), Default::default());
+				let _ = self
+					.session
+					.send_datagram_buf(&mut bytes::Bytes::from(payload), Default::default());
 			}
 			kind @ (14 | 15) => self.tunnel(input, kind == 14),
 			_ => {

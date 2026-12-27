@@ -1533,6 +1533,48 @@ impl<F: Container> Consumer<F> {
 			.is_none_or(|warmed| self.edge.is_none_or(|edge| edge < warmed))
 	}
 
+	/// Has the publisher already declared an end when it answers? Unlike polling for the
+	/// largest frame, this also settles an open, empty local track.
+	pub(super) fn poll_recording(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<bool>> {
+		let track = self.subscriber();
+		let largest = ready!(track.poll_answered(waiter))?;
+		match track.poll_finished(waiter)? {
+			Poll::Ready(end) => {
+				// On older wires the end can overtake the first group. Wait for
+				// the edge (or a settled empty track) before comparing them.
+				let fin = end.group.saturating_add(u64::from(end.frame != 0));
+				let largest = if largest.is_none() && fin > 0 {
+					self.poll_largest(waiter);
+					if self.largest.is_none() && !self.largest_ended {
+						return Poll::Pending;
+					}
+					self.largest
+				} else {
+					largest
+				};
+				// A publisher can declare an end ahead of its live edge.
+				let next = largest.map_or(fin, |at| at.group.saturating_add(1));
+				Poll::Ready(Ok(next >= fin || self.subscriber().is_skipped(next..fin)))
+			}
+			Poll::Pending => {
+				// A nonempty answer can precede a separate end message. Leave
+				// the cursor untouched until the first frame is available.
+				if largest.is_some() && !ready!(self.poll_pull(false, waiter)) {
+					let Some(first) = self.pending.front() else {
+						return Poll::Pending;
+					};
+					let _ = ready!(first.group.clone().poll_next_frame(waiter));
+				}
+				Poll::Ready(Ok(false))
+			}
+		}
+	}
+
+	/// Reuse the decoder when reopening an unread subscription from the beginning.
+	pub(super) fn into_format(self) -> F {
+		self.format
+	}
+
 	// The subscription, which only an error ending the reader drops.
 	pub(super) fn subscriber(&mut self) -> &mut moq_net::track::Ordered {
 		match &mut self.reader {

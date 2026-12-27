@@ -54,7 +54,7 @@ fast package filter="":
     changed=$(mktemp)
     changed_nul="$changed.nul"
     trap 'rm -f "$changed" "$changed_nul"' EXIT
-    "$root/sh/changed.sh" >"$changed"
+    quest changed >"$changed"
     while IFS= read -r file; do
         if [[ -f "$file" ]]; then
             printf '%s\0' "$file"

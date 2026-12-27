@@ -15,6 +15,7 @@ import {
 	Signal,
 } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
+import { asError } from "../error.ts";
 import { Slot } from "../publication.ts";
 import type { Rendition } from "../rendition.ts";
 import { hardwareReliable, pixelAlignment } from "../support/video.ts";
@@ -1004,6 +1005,7 @@ export class Encoder {
 			let align = 16;
 			try {
 				const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
+				if (superseded.aborted) return;
 				const probed = support?.supported ? await probeEncoder(config, effect) : undefined;
 				if (probed && "reported" in probed) align = 2;
 			} catch (err) {
@@ -1178,11 +1180,11 @@ export class Encoder {
 			});
 
 			const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
-			if (!support) return;
+			if (!support || effect.abort.aborted) return;
 			if (!support.supported) continue;
 
 			const probed = await probeEncoder(config, effect);
-			if (!probed) return;
+			if (!probed || effect.abort.aborted) return;
 			if ("reported" in probed) return probed;
 			console.warn(`moq-publish: skipping ${codec}: ${probed.refused}`);
 		}
@@ -1213,10 +1215,6 @@ export class Encoder {
 	close() {
 		this.#signals.close();
 	}
-}
-
-function asError(cause: unknown): Error {
-	return cause instanceof Error ? cause : new Error(String(cause));
 }
 
 // The source's nominal frame rate: what the capture device settled on, or what a frame stream

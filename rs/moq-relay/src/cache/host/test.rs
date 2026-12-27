@@ -1,6 +1,7 @@
 use super::*;
 
 /// The running OS reports a plausible amount: some memory, and no more available than installed.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
 #[test]
 fn reads_this_host() {
 	let memory = memory().unwrap();
@@ -8,7 +9,18 @@ fn reads_this_host() {
 	assert!(memory.available > 0 && memory.available <= memory.total, "{memory:?}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[test]
+fn fixed_cache_needs_no_host_memory() {
+	assert_eq!(memory().unwrap_err().kind(), io::ErrorKind::Unsupported);
+	let mut config = crate::cache::Config::default();
+	config.headroom = Some(crate::Size::NONE);
+	config.pins = Some(1024.into());
+	config.capacity = Some(4096.into());
+	assert!(config.init().unwrap().governor.is_none());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn parses_total_and_available() {
 	let meminfo = "\
@@ -29,7 +41,7 @@ HugePages_Total:       0
 }
 
 /// Linux before 3.14 has no `MemAvailable`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn falls_back_to_free() {
 	assert_eq!(
@@ -41,7 +53,7 @@ fn falls_back_to_free() {
 	);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn rejects_missing_or_garbage() {
 	for meminfo in [

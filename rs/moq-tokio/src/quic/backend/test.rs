@@ -1,6 +1,45 @@
 use super::*;
 use url::Url;
 
+#[test]
+fn only_an_unavailable_family_changes_the_default_client_bind() {
+	let v6 = "[::]:0".parse().unwrap();
+	let v4 = "0.0.0.0:0".parse().unwrap();
+	for err in [
+		std::io::Error::from(std::io::ErrorKind::AddrNotAvailable),
+		std::io::Error::from(std::io::ErrorKind::Unsupported),
+		#[cfg(unix)]
+		std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT),
+		#[cfg(unix)]
+		std::io::Error::from_raw_os_error(libc::EPROTONOSUPPORT),
+		#[cfg(windows)]
+		std::io::Error::from_raw_os_error(windows_sys::Win32::Networking::WinSock::WSAEAFNOSUPPORT),
+		#[cfg(windows)]
+		std::io::Error::from_raw_os_error(windows_sys::Win32::Networking::WinSock::WSAEPROTONOSUPPORT),
+	] {
+		let mut first = Some(err);
+		let (addr, socket) = client_bind(|addr| {
+			if let Some(err) = first.take() {
+				assert_eq!(addr, v6);
+				return Err(err);
+			}
+			assert_eq!(addr, v4);
+			crate::bind::udp(crate::bind::Udp::new(addr))
+		})
+		.unwrap();
+		assert_eq!(addr, v4);
+		assert!(socket.local_addr().unwrap().is_ipv4());
+	}
+	for kind in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::AddrInUse] {
+		let err = client_bind(|addr| {
+			assert_eq!(addr, v6);
+			Err(kind.into())
+		})
+		.unwrap_err();
+		assert_eq!(err.kind(), kind);
+	}
+}
+
 #[cfg(feature = "test-support")]
 fn sim_server(
 	network: &driver::sim::Network,
@@ -562,8 +601,25 @@ async fn http_dial_needs_no_installed_provider() {
 	.await
 	.expect("dial timed out");
 	assert!(
-		matches!(result, Err(Error::FingerprintStatus(404))),
+		matches!(&result, Err(Error::FingerprintStatus(404))),
 		"the fetch should reach the server"
+	);
+	let error = match result {
+		Err(error) => error,
+		Ok(_) => panic!("the fetch should fail on the 404 response"),
+	};
+	assert_eq!(
+		error.to_string(),
+		"the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning returned status 404; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
+	);
+}
+
+#[test]
+fn fingerprint_fetch_error_explains_http_bootstrap() {
+	let error = Error::FetchFingerprint("connection refused".into());
+	assert_eq!(
+		error.to_string(),
+		"failed to fetch the http:// certificate fingerprint endpoint (/certificate.sha256) for local TLS pinning: connection refused; moq-relay serves this endpoint, while standalone QUIC servers use https:// or moql:// with tls.fingerprint or tls.root"
 	);
 }
 
@@ -1111,6 +1167,52 @@ fn a_reload_before_the_request_keeps_the_certificate_served() {
 		let accepted = accepting.await.unwrap().unwrap();
 		assert_eq!(accepted.certificate, Some(served));
 	});
+}
+
+#[tokio::test]
+async fn an_ipv4_fallback_survives_fresh_ports_and_rebinds() {
+	kio::clock::host_time();
+	let config = connect::Config::default();
+	let mut client = Client::udp(&config, &Default::default(), crate::crypto::provider(), || {
+		let addr = "0.0.0.0:0".parse().unwrap();
+		Ok((addr, crate::bind::udp(crate::bind::Udp::new(addr))?))
+	})
+	.unwrap();
+	let mut previous = client.quic.local_addr();
+	assert!(previous.is_ipv4());
+	for rebind in [false, true] {
+		if rebind {
+			client.rebind("[::]:0".parse().unwrap()).unwrap();
+			previous = client.quic.local_addr();
+			assert!(previous.is_ipv4());
+		}
+		client.fresh_port().unwrap();
+		let local = client.quic.local();
+		assert!(local.addr.is_ipv4());
+		assert_ne!(local.addr.port(), previous.port());
+		let mut candidates =
+			crate::resolve::Candidates::fixed(moq_net::loopback::ADDRS).with_local(local.addr, local.dual_stack);
+		assert_eq!(candidates.next().await, Some("127.0.0.1:0".parse().unwrap()));
+		assert_eq!(candidates.next().await, None);
+	}
+	client.close().await;
+}
+
+#[tokio::test]
+async fn explicit_binds_never_choose_another_family() {
+	kio::clock::host_time();
+	let mut config = connect::Config {
+		bind: Some("[::]:0".parse().unwrap()),
+		..Default::default()
+	};
+	let client = Client::udp(&config, &Default::default(), crate::crypto::provider(), || {
+		panic!("an explicit wildcard tried the default bind")
+	})
+	.unwrap();
+	assert!(client.quic.local_addr().is_ipv6());
+	config.bind = Some(client.quic.local_addr());
+	assert!(Client::new(&config, &Default::default(), crate::crypto::provider()).is_err());
+	client.close().await;
 }
 
 /// A rebind keeps the family live connections address their peers in.

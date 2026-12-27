@@ -19,22 +19,24 @@ describe("sanitizeVtt", () => {
 
 	const html = (text: string) => render(new VTTCue(0, 1, sanitizeVtt(text)));
 
-	// Everything the library may build: allowlisted elements whose only attribute is a color style.
-	const ELEMENT = /<\/?(?:b|i|u|ruby|rt|span)>|<(?:b|i|u|ruby|rt|span) style="(?:(?:background-)?color: [a-z]+;)+">/g;
+	// Everything the library may build: allowlisted elements whose only attribute is a prefixed color class.
+	const ELEMENT =
+		/<\/?(?:b|i|u|ruby|rt|span)>|<(?:b|i|u|ruby|rt|span) class="(?:moq-c-(?:bg-)?(?:white|lime|cyan|red|yellow|magenta|blue|black) ?)+">/g;
 	const inert = (text: string) => expect(html(text).replace(ELEMENT, "")).not.toMatch(/[<>"]/);
 
 	test("builds the allowlisted tags", () => {
 		expect(html("<b>a</b> <i>b</i> <u>c</u>")).toBe("<b>a</b> <i>b</i> <u>c</u>");
 		expect(html("<ruby>漢<rt>kan</rt></ruby>!")).toBe("<ruby>漢<rt>kan</rt></ruby>!");
 		expect(html("<ruby>漢<rt>kan</ruby>!")).toBe("<ruby>漢<rt>kan</rt></ruby>!");
-		expect(html("<c.yellow.bg_blue>a</c>")).toBe('<span style="color: yellow;background-color: blue;">a</span>');
-		expect(html("<b.red>a</b>")).toBe('<b style="color: red;">a</b>');
+		expect(html("<c.yellow.bg_blue>a</c>")).toBe('<span class="moq-c-yellow moq-c-bg-blue">a</span>');
+		expect(html("<c.blue.bg_black.red.bg_white>a</c>")).toBe('<span class="moq-c-red moq-c-bg-white">a</span>');
+		expect(html("<b.red>a</b>")).toBe('<b class="moq-c-red">a</b>');
 	});
 
 	test("drops other tags and classes but keeps the text", () => {
 		expect(html("<v Ann>hi <i>you</i></v> <lang en>there</lang>")).toBe("hi <i>you</i> there");
 		expect(html("one <00:00:01.000>two <font color=red>three</font>")).toBe("one two three");
-		expect(html("<c.loud.lime>a</c>")).toBe('<span style="color: lime;">a</span>');
+		expect(html("<c.loud.lime>a</c>")).toBe('<span class="moq-c-lime">a</span>');
 	});
 
 	test("ignores closing tags that match nothing open", () => {

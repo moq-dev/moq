@@ -3,13 +3,14 @@ name = "moq-mux"
 description = "Media muxers and demuxers for MoQ"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/lib/rs/moq-mux"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.4"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [package.metadata.docs.rs]
@@ -19,7 +20,7 @@ features = ["async"]
 default = []
 # Generated async wrappers for the poll methods, and the async constructors and helpers with no
 # poll of their own. Enable where you `.await` them.
-async = ["kio/async", "moq-net/async"]
+async = ["kio/async", "moq-net/async", "hang/async", "moq-json/async"]
 # Exposes the media parsers' fuzz target bodies and seeds to the `fuzz/` harness through the
 # `fuzz` module. Off by default.
 _fuzz = []
@@ -39,7 +40,7 @@ memchr = "2"
 moq-json = { workspace = true }
 moq-msf = { workspace = true }
 moq-net = { workspace = true }
-mp4-atom = { workspace = true, features = ["tokio", "bytes", "serde"] }
+mp4-atom = { workspace = true, features = ["bytes", "serde"] }
 mpeg2ts = "0.6.0"
 roxmltree = "0.21.1"
 rustc-hash = { workspace = true }
@@ -48,19 +49,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["base64"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 webm-iterable = "0.7"
 
 [dev-dependencies]
 anyhow = { workspace = true }
 futures-util = { workspace = true, features = ["async-await"] }
-# The tests await hang's catalog subscription.
-hang = { path = "../hang", features = ["async"] }
 kio = { path = "../kio", features = ["sim"] }
 klaw = { workspace = true }
-# The report tests await the stats track's snapshots.
-moq-json = { path = "../moq-json", features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
 moq-mux = { path = ".", features = ["async"] }
 # Evicts a finished group in a test, as the cache pool does, and leaves a track's live edge
@@ -69,7 +65,7 @@ moq-net = { path = "../moq-net", features = ["_archive", "test-support"] }
 pollster = { workspace = true }
 proptest = { workspace = true }
 swole = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

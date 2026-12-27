@@ -538,6 +538,8 @@ pub(crate) struct SockShared {
 	gso: Cell<bool>,
 	/// When a lost send was last logged, so a flood of them logs once per interval.
 	lost_logged: Cell<Option<kio::clock::Instant>>,
+	/// Receive parse failures are peer-driven too, so keep their warning interval separate.
+	recv_warnings: RecvWarnings,
 	closed: Cell<bool>,
 	rx: RefCell<Rx>,
 	tx: RefCell<Tx>,
@@ -663,6 +665,33 @@ impl SockShared {
 		}
 		self.lost_logged.set(Some(now));
 		tracing::warn!(%err, to = %op.to, len = op.expect, "send lost");
+	}
+}
+
+/// Independent of lost sends, but shared by every malformed receive on the socket.
+#[derive(Default)]
+struct RecvWarnings {
+	last: Cell<Option<kio::clock::Instant>>,
+	total: Cell<u64>,
+	suppressed: Cell<u64>,
+}
+
+impl RecvWarnings {
+	fn dropped(&self, reason: &'static str) {
+		let now = kio::clock::now();
+		let dropped = self.total.get().saturating_add(1);
+		self.total.set(dropped);
+		if self
+			.last
+			.get()
+			.is_some_and(|last| now.saturating_duration_since(last) < LOST_LOG_INTERVAL)
+		{
+			self.suppressed.set(self.suppressed.get().saturating_add(1));
+			return;
+		}
+		self.last.set(Some(now));
+		let suppressed = self.suppressed.replace(0);
+		tracing::warn!(reason, dropped, suppressed, "dropping malformed UDP receive");
 	}
 }
 
@@ -861,6 +890,7 @@ impl Socket {
 			metrics: shared.metrics.clone(),
 			gso: Cell::new(config.gso),
 			lost_logged: Cell::new(None),
+			recv_warnings: RecvWarnings::default(),
 			config,
 			closed: Cell::new(false),
 			rx: RefCell::new(Rx {
@@ -1625,7 +1655,7 @@ pub(crate) fn on_recv(
 
 	let received = match one {
 		None => on_recv_multi(sock, cqe),
-		Some(one) => on_recv_oneshot(*one, cqe),
+		Some(one) => on_recv_oneshot(&sock.recv_warnings, *one, cqe),
 	};
 	match received {
 		Ok((_, Some(queued))) => {
@@ -1678,15 +1708,15 @@ fn on_recv_multi(sock: &Rc<SockShared>, cqe: Cqe) -> Result<(u16, Option<Queued>
 
 	let slice = &buf.data[..len];
 	let Ok(out) = types::RecvMsgOut::parse(slice, &rx.hdr) else {
-		tracing::warn!("dropping malformed multishot recvmsg completion");
+		sock.recv_warnings.dropped("malformed multishot recvmsg completion");
 		return Ok((bid, None));
 	};
 	if out.is_payload_truncated() || out.is_control_data_truncated() {
-		tracing::warn!("dropping truncated receive (buffer tail too small for a full coalesce)");
+		sock.recv_warnings.dropped("truncated multishot receive");
 		return Ok((bid, None));
 	}
 	let Some(from) = decode_addr(out.name_data()) else {
-		tracing::warn!("dropping receive with an unparseable source address");
+		sock.recv_warnings.dropped("unparseable multishot source address");
 		return Ok((bid, None));
 	};
 	let payload = out.payload_data();
@@ -1713,12 +1743,12 @@ fn on_recv_multi(sock: &Rc<SockShared>, cqe: Cqe) -> Result<(u16, Option<Queued>
 /// Bookkeeping for one oneshot completion: the claimed buffer holds only the
 /// payload; address and control came back through our own msghdr. A dropped
 /// packet leaves `claimed` for the caller's recycle to clear.
-fn on_recv_oneshot(one: OneshotRecv, cqe: Cqe) -> Result<(u16, Option<Queued>), i32> {
+fn on_recv_oneshot(warnings: &RecvWarnings, one: OneshotRecv, cqe: Cqe) -> Result<(u16, Option<Queued>), i32> {
 	let bid = one.bid;
 	let len = cqe.result as usize;
 
 	if one.hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-		tracing::warn!("dropping truncated oneshot receive");
+		warnings.dropped("truncated oneshot receive");
 		return Ok((bid, None));
 	}
 	let name = {
@@ -1727,7 +1757,7 @@ fn on_recv_oneshot(one: OneshotRecv, cqe: Cqe) -> Result<(u16, Option<Queued>), 
 		unsafe { std::slice::from_raw_parts(ptr, (one.hdr.msg_namelen as usize).min(NAME_LEN)) }
 	};
 	let Some(from) = decode_addr(name) else {
-		tracing::warn!("dropping receive with an unparseable source address");
+		warnings.dropped("unparseable oneshot source address");
 		return Ok((bid, None));
 	};
 	if len == 0 {
@@ -1819,7 +1849,7 @@ impl SendFailure {
 	}
 }
 
-/// How often a socket logs a lost send.
+/// How often a socket logs a lost send or a malformed receive.
 const LOST_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Stage a rejected GSO train again, one `sendmsg` per segment, from the

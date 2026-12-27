@@ -30,6 +30,7 @@ export default class extends HTMLElement {
 	get backend(): Preview.Backend;
 	set backend(value: Preview.Backend);
 	readonly broadcast: Broadcast;
+	readonly cameraError: Getter<Error | undefined>;
 	close(): void;
 	connectedCallback(): void;
 	get connection(): Connection;

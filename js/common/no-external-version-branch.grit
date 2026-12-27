@@ -1,0 +1,27 @@
+language js
+
+// Match the operand itself. Reporting or passing a version string is fine.
+pattern version() {
+	or {
+		or {
+			JsStringLiteralExpression(),
+			JsTemplateExpression()
+		} as $string where {
+			// The first character is the opening quote or backtick.
+			$string <: r".moq-(?:lite|transport)-.+"
+		},
+		JsParenthesizedExpression(expression=version()),
+		TsAsExpression(expression=version())
+	}
+}
+
+or {
+	or {
+		`$left === $right`,
+		`$left !== $right`,
+		`$left == $right`,
+		`$left != $right`
+	} where { or { $left <: version(), $right <: version() } },
+	JsCaseClause(test=version()),
+	JsSwitchStatement(discriminant=version())
+} as $branch where { register_diagnostic(span=$branch, message="Keep protocol version branches inside @moq/net") }

@@ -42,8 +42,9 @@
 //! - **Group expiry**: groups never overlap in time. Transport timestamps within a group never
 //!   decrease. Payload formats can carry presentation offsets for B-frames. Expire a group by
 //!   timestamp (from `GROUP_END` once whole, else lowest timestamp known in any higher group)
-//!   and by wall clock once its successor arrived longer ago than the budget. The latest group
-//!   never expires.
+//!   and by wall clock once its successor arrived longer ago than the budget. On a time-keyed
+//!   copy, the largest group upstream reported is a live edge too, before it lands. The latest
+//!   group never expires.
 //! - **Route switch**: for the same identity, split at one boundary (largest group any copy
 //!   holds, past its contiguous frames): the new subscription starts there while the old caps
 //!   there and drains below within budget, delivering each frame once from whichever arrives
@@ -167,6 +168,7 @@ mod tail;
 mod test_interop;
 #[cfg(test)]
 mod test_tracing;
+mod url;
 mod util;
 mod version;
 
@@ -196,6 +198,7 @@ pub use reconnect::Reconnect;
 pub use server::Server;
 #[cfg(feature = "async")]
 pub use session::Session;
+pub use url::{RedactedUrl, extract_jwt, redact_url};
 pub use version::*;
 
 /// This crate's product token, `moq-net-rs/<version>`, which SETUP advertises by default.

@@ -17,11 +17,10 @@ impl PeerKey {
 	/// a URL keys on its raw string, minus any query, fragment, or userinfo.
 	pub(crate) fn canonicalize(peer: &str) -> Self {
 		let Ok(mut url) = super::peer::peer_url(peer) else {
-			return Self(redact(peer));
+			return Self(malformed_key(peer));
 		};
 		normalize(&mut url);
-		url.set_query(None);
-		Self(url.into())
+		Self(moq_net::redact_url(&url))
 	}
 }
 
@@ -52,7 +51,7 @@ pub(crate) fn normalize(url: &mut Url) {
 }
 
 /// `peer` without a query, fragment, or userinfo, for a peer that is not a URL.
-fn redact(peer: &str) -> String {
+fn malformed_key(peer: &str) -> String {
 	let peer = &peer[..peer.find(['?', '#']).unwrap_or(peer.len())];
 	let (scheme, rest) = match peer.split_once("://") {
 		Some((scheme, rest)) => (Some(scheme), rest),

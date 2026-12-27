@@ -144,7 +144,7 @@ fn a_resize_keeps_the_space_its_samples_are_in() {
 /// 4:2:0 chroma resample must not claim it is BT.601: a 720p camera is
 /// usually BT.709, and mislabeling pins it to the wrong matrix instead of
 /// letting the resolution heuristic get it right.
-#[cfg(all(target_os = "linux", feature = "capture"))]
+#[cfg(linux_camera)]
 #[test]
 fn yuyv_capture_keeps_its_color_space_open() {
 	let (width, height) = (1280, 720);
@@ -157,7 +157,7 @@ fn yuyv_capture_keeps_its_color_space_open() {
 /// The MJPEG half of camera capture, which the nightly `vivid` lane cannot
 /// reach: the driver offers raw formats only. The fixture is one solid red
 /// 32x16 baseline JPEG, as a UVC camera would send it.
-#[cfg(all(target_os = "linux", feature = "capture"))]
+#[cfg(linux_camera)]
 #[test]
 fn mjpeg_capture_decodes_at_the_negotiated_size() {
 	const RED: &[u8] = include_bytes!("test_data/red_32x16.jpg");
@@ -187,7 +187,7 @@ fn mjpeg_capture_decodes_at_the_negotiated_size() {
 /// plane, must match ffmpeg's decode of the same file, so a squashed,
 /// shifted, or torn picture fails. ffmpeg's full-to-limited range scaling
 /// rounds a little higher than the RGB round trip does, up to 4 on a block.
-#[cfg(all(target_os = "linux", feature = "capture"))]
+#[cfg(linux_camera)]
 #[test]
 fn mjpeg_capture_decodes_a_real_camera_frame() {
 	const FRAME: &[u8] = include_bytes!("test_data/zv_e10_1280x720.jpg");

@@ -2,8 +2,6 @@
  * What the `@moq/watch` and `@moq/publish` overlays share, bundled into each: the {@link Support}
  * banner base, control buttons, stats cards, a sparkline, and formatters.
  *
- * Browser-only: {@link Support} extends `HTMLElement` when this module loads.
- *
  * @module
  */
 

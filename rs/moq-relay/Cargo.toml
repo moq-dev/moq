@@ -1,15 +1,16 @@
 [package]
 name = "moq-relay"
-description = "Media over QUIC"
+description = "Caching relay server for live Media over QUIC broadcasts"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/bin/relay/"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.3"
+version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["quic", "http3", "webtransport", "media", "live"]
+keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 # Where `cargo binstall` finds the binaries release-binary.yml attaches to this
@@ -23,6 +24,9 @@ bin-dir = "{ name }-v{ version }-{ target }/bin/{ bin }{ binary-ext }"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.docs.rs]
+features = []
 
 [[bin]]
 name = "moq-relay"
@@ -64,7 +68,7 @@ moq-net = { workspace = true, features = ["_kixel", "_loopback"] }
 # `_relay` for `Publisher::hold`, which a relay beside the one it replaces takes.
 moq-stats = { workspace = true, features = ["_relay", "async"] }
 # `_kixel` runs `[kixel]`, and `_relay` offers the lite-07 `ietf` extension on the relay's own links.
-moq-tokio = { workspace = true, features = ["_kixel", "_relay", "env-filter", "toml", "watch"] }
+moq-tokio = { workspace = true, features = ["_kixel", "_relay", "env-filter", "json", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
 prometheus-client = "0.26.0"
 qmux = { workspace = true, features = ["native"] }
@@ -102,7 +106,7 @@ sd-notify = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # The host's memory.
-windows-sys = { version = "0.101", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 futures-util = { workspace = true, features = ["async-await"] }
@@ -114,7 +118,7 @@ klaw = { workspace = true }
 kongest = { path = "../kongest" }
 # relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
 kuic = { path = "../kuic", features = ["_retransmits"] }
-moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
+moq-auth = { path = "../moq-auth", features = ["client", "serve", "test-support"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
 moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }

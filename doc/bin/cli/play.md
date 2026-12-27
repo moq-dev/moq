@@ -5,15 +5,18 @@ description: Play a broadcast in a window or terminal, or into Y4M and WAV files
 
 # moq play
 
-Requires the `play` Cargo feature. H.264 falls back to a built-in software decoder without hardware; H.265 and AV1 need hardware, and VP8/VP9 the `vpx` feature:
+Requires the `play` Cargo feature:
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang play
 moq ... play --delay 500ms                     # fixed playout buffer instead of auto
 moq ... play --lookahead 30s                   # play faster-than-real-time bursts (e.g. TTS) from the start
+moq ... play --decoder software                # skip the GPU; or pin one backend, e.g. kodecs-h264
 moq ... play --render terminal --audio off     # --render <window|terminal|kitty|halfblock>
 moq ... play --video off --metrics play.ndjson # audio only, logging speaker metrics every 250ms
 ```
+
+`--decoder` is `auto` (hardware first), `hardware`, `software`, or a [backend](/lib/rs/moq-video) name such as `nvdec`, `vaapi`, or `kodecs-h264`. Software decodes H.264, plus VP8/VP9 when built with the `vpx` feature; H.265 and AV1 need hardware.
 
 `--delay` defaults to `auto` (adaptive [audio jitter](/concept/audio-jitter) buffer); `--stretch` defaults to `200ms` (set `0` to disable time-stretching); `--lookahead` defaults to `0`; keep it there for live streams, and see [Buffered playback](/lib/js/watch#buffered-playback) for what a burst needs to play from its start. `moq play` follows announcements and publisher restarts automatically. Press `q`, `Esc`, or `Ctrl-C` to quit.
 

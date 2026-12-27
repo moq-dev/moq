@@ -527,7 +527,7 @@ mod tests {
 	/// A WebSocket over loopback TCP counts the kernel's bytes: at least the payload each way,
 	/// read once the session ends and its driver publishes the last count. It waits on the
 	/// driver, not a clock, since the kernel's counters are real.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[tokio::test]
 	async fn a_websocket_counts_the_tcp_bytes_it_moved() {
 		use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};

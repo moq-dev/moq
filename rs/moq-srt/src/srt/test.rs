@@ -18,6 +18,24 @@ fn dial(remote: SocketAddr) -> Dial {
 	}
 }
 
+#[tokio::test]
+async fn dual_stack_listener_accepts_an_ipv4_caller() {
+	clock::host_time();
+	let config = options(Duration::from_millis(50));
+	let mut listener = Listener::bind(&Network::Host, "[::]:0".parse().unwrap(), config.clone())
+		.await
+		.unwrap();
+	let localhost = std::net::Ipv4Addr::LOCALHOST;
+	let remote = (localhost, listener.local_addr().port()).into();
+	let caller = async { call(&Network::Host, dial(remote), config).await.unwrap() };
+	let accept = async {
+		let request = listener.accept().await.unwrap();
+		assert_eq!(request.remote().ip().to_canonical(), localhost);
+		request.accept(None).await.unwrap().unwrap()
+	};
+	tokio::join!(caller, accept);
+}
+
 /// A server and a caller on one simulated network, and the server's address.
 fn simulated() -> (Network, Network, SocketAddr) {
 	let network = kuic::sim::udp::Network::new(1);

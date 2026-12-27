@@ -392,6 +392,9 @@ func TestSessionStateWaiters(t *testing.T) {
 	if !isConnected(state) || state.Connects != 1 {
 		t.Fatalf("state after Dial: %+v", state)
 	}
+	if transport := session.Transport(); transport == nil || *transport != moq.TransportWebTransport {
+		t.Fatal("expected WebTransport after Dial")
+	}
 	canceled, stop := context.WithCancel(ctx)
 	stop()
 	if _, err := session.StateChanged(canceled, state.Revision); !errors.Is(err, context.Canceled) {
@@ -408,6 +411,9 @@ func TestSessionStateWaiters(t *testing.T) {
 	}
 	if phase := state.Phase.(moq.ConnectionPhaseClosed); phase.Failure != nil {
 		t.Fatalf("a local close reports a failure: %v", phase.Failure)
+	}
+	if transport := session.Transport(); transport != nil {
+		t.Fatalf("Transport after close = %v", *transport)
 	}
 	// The terminal revision never changes again, so a wait there reports the close.
 	if _, err := session.StateChanged(ctx, state.Revision); err == nil {

@@ -282,7 +282,7 @@ impl AnnouncePrefix {
 						// and return Ok. Tearing down only the announce stream is correct
 						// since no further progress can be made, but we must not
 						// propagate an error that would kill the whole connection.
-						stream.writer.finish().ok();
+						stream.writer.finish_and_release().ok();
 						return Poll::Ready(Ok(()));
 					}
 					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),

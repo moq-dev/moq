@@ -104,6 +104,8 @@ pub struct RecvMeta {
 	///
 	/// Populated on platforms: Windows, Linux, Android (API level > 25),
 	/// FreeBSD, OpenBSD, NetBSD, macOS, and iOS.
+	/// On Windows, an IPv4-mapped sender in [`Self::addr`] also has an IPv4-mapped
+	/// destination. Use [`IpAddr::to_canonical`] to compare it with an IPv4 address.
 	pub dst_ip: Option<IpAddr>,
 	/// The interface index of the interface on which the datagram was received
 	pub interface_index: Option<u32>,

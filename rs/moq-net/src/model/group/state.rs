@@ -608,8 +608,12 @@ pub(in crate::model) enum Origin {
 	Unchecked,
 	/// Frame 0 fit between its neighbors, so its start bounds theirs.
 	Bound,
+	/// Frame 0 landed at or below the track's eviction watermark, but sits at the group's own
+	/// key, which proves its start without a lower bound. Drives media-time expiry; the
+	/// watermark already bounds the groups above it, so it adds no bound of its own.
+	Verified,
 	/// Frame 0 landed at or below the track's eviction watermark, where its lower bound
-	/// may be gone. Accepted so backfill keeps working, but it neither bounds a neighbor
+	/// may be gone, off a key that proves nothing. Accepted so backfill keeps working, but it neither bounds a neighbor
 	/// nor drives media-time expiry.
 	Unverified,
 }
@@ -631,6 +635,13 @@ impl GroupState {
 	/// its opener saw the payload, and only partly. Outlives the frames' release.
 	pub(super) fn committed(&self) -> usize {
 		self.log.end()
+	}
+
+	/// How many frames this copy shows the group holds, if past `at`, where another copy closed
+	/// it, to a reader at `index`: it started past the reader, or wrote a frame at or past `at`,
+	/// even one still arriving or let go since. Starting where the reader asked shows nothing.
+	pub(super) fn shown_past(&self, at: usize, index: usize) -> Option<usize> {
+		(self.offset > index || self.next_index > at.max(self.offset)).then_some(self.next_index)
 	}
 
 	/// The index of the first committed frame this copy still holds: `offset`, unless its

@@ -405,10 +405,10 @@ impl Session {
 	pub fn send_datagram(&self, payload: impl Buf, options: driver_send::Options<'_>) -> Result<(), Error> {
 		let result = match &self.web {
 			None => self.conn.send_datagram(payload, options),
-			// The session id goes ahead of the payload as its own chunk, so neither is copied.
+			// The session ID joins any application header ahead of the shared payload.
 			Some(web) => self
 				.conn
-				.send_datagram(web.header_datagram.clone().chain(payload), options),
+				.send_datagram(web.header_datagram.as_ref().chain(payload), options),
 		};
 		result.map_err(|err| self.handles.map(err.into()))
 	}
@@ -704,7 +704,14 @@ impl moq_net::transport::poll::Session for Session {
 	}
 	fn send_datagram(
 		&self,
-		payload: Bytes,
+		mut payload: Bytes,
+		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
+	) -> Result<(), Error> {
+		self.send_datagram_buf(&mut payload, options)
+	}
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
 		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
 	) -> Result<(), Error> {
 		Self::send_datagram(

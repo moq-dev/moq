@@ -73,13 +73,16 @@ typealias CongestionControl = uniffi.moq.MoqCongestionControl
 /** The WebSocket fallback raced against QUIC: whether it runs and QUIC's head start. */
 typealias WebSocketConfig = uniffi.moq.MoqWebSocketConfig
 
-/** A live pub/sub session with a relay, exposing publish and consume origins. */
+/**
+ * A pub/sub session with publish and consume origins. Its `transport()` reports the negotiated
+ * [Transport], or null while disconnected or after the session closes.
+ */
 typealias Session = uniffi.moq.MoqSession
 
 /** An incoming session awaiting a decision: accept it to handshake, or reject it. */
 typealias Request = uniffi.moq.MoqRequest
 
-/** The network transport carrying an incoming session. */
+/** The network transport carrying a session. */
 typealias Transport = uniffi.moq.MoqTransport
 
 // Origin (broadcast discovery / announcement).

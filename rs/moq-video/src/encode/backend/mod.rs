@@ -316,8 +316,8 @@ struct Candidate {
 	/// Whether every encoder this opens honors a cut ([`Backend::can_cut`]), known before
 	/// opening one. V4L2 learns it from the driver at open, so it cannot promise.
 	#[cfg_attr(
-		not(any(feature = "capture", test)),
-		expect(dead_code, reason = "only the `capture` feature uses it")
+		not(any(capture, test)),
+		expect(dead_code, reason = "only the capture driver uses it")
 	)]
 	cuts: bool,
 	/// The kind of [`Device`](crate::Device) it opens, which a named one steers selection by.
@@ -552,8 +552,8 @@ pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 /// Whether whichever backend [`open`] picks for `codec` + `kind` honors a cut, answered
 /// before opening one: every candidate it may fall to must promise it.
 #[cfg_attr(
-	not(any(feature = "capture", test)),
-	expect(dead_code, reason = "only the `capture` feature uses it")
+	not(any(capture, test)),
+	expect(dead_code, reason = "only the capture driver uses it")
 )]
 pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 	let attempts = attempts(codec, kind);

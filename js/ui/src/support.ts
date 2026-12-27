@@ -1,6 +1,9 @@
 import { Effect, Signal } from "@moq/signals";
 import * as DOM from "./dom.ts";
 
+/** Importable without a DOM. Keep the native base in declarations. @internal */
+const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+
 /** How well a feature works: natively, through a fallback, or not at all. */
 export type Level = "full" | "partial" | "none";
 

@@ -34,9 +34,12 @@ if ! command -v "$cc" >/dev/null; then
     exit 1
 fi
 
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
 if [ -n "$syntax" ]; then
-    # `cargo check` runs build.rs, which writes the header, without codegen.
-    log=$(cargo check --locked -p libmoq --message-format=json)
+    include="$out"
+    sh/xtask libmoq-header "$include"
 else
     cargo build --locked -p libmoq --features openh264
     # Ask cargo where it put the staticlib and the header rather than assuming
@@ -51,13 +54,13 @@ else
         exit 1
     fi
     profile=$(dirname "$lib")
-fi
-# rs/libmoq/build.rs writes the header into its OUT_DIR.
-out_dir=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' <<<"$log" | tail -1)
-include="$out_dir/include"
-if [ -z "$out_dir" ] || [ ! -f "$include/moq.h" ]; then
-    echo "cargo reported no generated moq.h for libmoq" >&2
-    exit 1
+    # rs/libmoq/build.rs writes the header into its OUT_DIR.
+    out_dir=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' <<<"$log" | tail -1)
+    include="$out_dir/include"
+    if [ -z "$out_dir" ] || [ ! -f "$include/moq.h" ]; then
+        echo "cargo reported no generated moq.h for libmoq" >&2
+        exit 1
+    fi
 fi
 
 # Same list nix/overlay.nix (moq.pc), CMakeLists.txt, and test/interop/interop.sh read:
@@ -74,9 +77,6 @@ while read -r entry; do
         *) libs+=("-l$entry") ;;
     esac
 done <"$native_libs"
-
-out=$(mktemp -d)
-trap 'rm -rf "$out"' EXIT
 
 # The header itself stays strict C99: an embedder's standard is theirs to pick.
 printf '#include <moq.h>\n' >"$out/c99.c"
@@ -100,6 +100,10 @@ if [ -n "$syntax" ]; then
     done
     exit 0
 fi
+
+# The standalone command must emit the same header as this build.
+sh/xtask libmoq-header "$out"
+cmp "$include/moq.h" "$out/moq.h"
 
 for source in rs/libmoq/c-tests/*.c; do
     bin="$out/$(basename "$source" .c)"

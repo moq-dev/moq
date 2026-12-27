@@ -27,4 +27,4 @@ For importing fMP4/CMAF files, see the `moq-mux` crate. For HLS, see the `moq-hl
 
 ## Examples
 
-- [Publishing a video track](examples/video.rs)
+- [Publishing a video track](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs)

@@ -34,6 +34,28 @@ fn frame(ms: u64, bytes: usize) -> Frame {
 }
 
 #[kio::test]
+async fn snapshots_sample_live_viewers_once_between_reports() {
+	let (registry, track, _sub) = viewer(track::Info::timed());
+	let mut group = track.append_group(frame(0, 7)).unwrap();
+	kio::clock::sleep(Duration::from_millis(80)).await;
+	let lag = || {
+		registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.find(|(_, role, _)| *role == crate::stats::Role::Publisher)
+			.unwrap()
+			.2
+			.lag
+	};
+	assert_eq!(lag().buckets(), &[0, 7, 0, 0, 0, 0, 0, 0]);
+	assert_eq!(lag().total(), 7);
+	group.write_frame(frame(300, 3)).unwrap();
+	assert_eq!(lag().buckets(), &[0, 7, 0, 3, 0, 0, 0, 0]);
+	assert_eq!(report(&registry).lag, lag());
+}
+
+#[kio::test]
 async fn viewer_lag_charges_only_active_intervals_including_close() {
 	let (registry, track, sub) = viewer(track::Info::timed());
 	let mut group = track.append_group(frame(0, 2)).unwrap();

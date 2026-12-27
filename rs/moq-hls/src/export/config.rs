@@ -32,8 +32,10 @@ pub struct Config {
 	/// `None` (the default) lists no rendition until the catalog declares one, so every edge
 	/// serving a broadcast numbers its segments alike. Set it only for a single-writer or VOD export,
 	/// where no other edge has to agree. Declared or fallback, the first interval a broadcaster
-	/// numbers any rendition on, its own or an include's, is kept for its life. A zero interval
-	/// numbers no grid and is treated as unset.
+	/// numbers any rendition on, its own or an include's, is kept for its life. Set this to at least
+	/// the encoder's maximum keyframe interval: an interval shorter than a GOP makes hls.js drop to
+	/// a lower rendition when the GOP overruns the segment grid. A zero interval numbers no grid and
+	/// is treated as unset.
 	pub fallback_interval: Option<Duration>,
 }
 

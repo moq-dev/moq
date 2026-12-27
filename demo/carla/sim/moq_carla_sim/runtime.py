@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import statistics
 from typing import TYPE_CHECKING, Any
 
 import moq
@@ -90,6 +91,15 @@ def latency_breakdown(timestamps: tuple[TimestampEntry, ...]) -> list[dict[str, 
         {"label": f"{a.label}→{b.label}", "ms": int(min(max(a.ts - b.ts, 0), MAX_STAGE_MS))}
         for a, b in zip(timestamps, timestamps[1:])
     ]
+
+
+def capture_publish_summary(samples: list[float]) -> tuple[float, float, float]:
+    """Return mean, p95, and maximum capture-to-publish latency in milliseconds."""
+    if not samples:
+        raise ValueError("latency summary needs at least one sample")
+    ordered = sorted(samples)
+    p95 = ordered[math.ceil(len(ordered) * 0.95) - 1]
+    return statistics.fmean(samples) * 1000, p95 * 1000, max(ordered) * 1000
 
 
 class TruckSession:
@@ -199,12 +209,21 @@ class TruckSession:
             now = loop.time()
             current = list(self._video.published)
             rates = [(count - before) / (now - since) for count, before in zip(current, published)]
+            latencies = self._video.take_capture_publish_latencies()
             if any(rates):
                 log.info(
                     "%s: publishing %s",
                     self._truck.name,
                     ", ".join(f"{name}={rate:.1f} fps" for name, rate in zip(self._video.rendition_names, rates)),
                 )
+                summaries = []
+                for name, rate, samples in zip(self._video.rendition_names, rates, latencies):
+                    if rate <= 0 or not samples:
+                        continue
+                    mean, p95, maximum = capture_publish_summary(samples)
+                    summaries.append(f"{name} (mean {mean:.1f} ms, p95 {p95:.1f} ms, max {maximum:.1f} ms)")
+                if summaries:
+                    log.info("%s: capture→publish %s", self._truck.name, ", ".join(summaries))
             published, since = current, now
 
     async def _publish_telemetry(self) -> None:

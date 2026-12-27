@@ -1,10 +1,11 @@
 [package]
 name = "kongest"
 description = "QUIC congestion controllers for Media over QUIC"
-version = "0.1.2"
+version = "0.1.5"
 edition = "2024"
 rust-version.workspace = true
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 
 keywords = ["quic", "congestion-control", "bbr", "gcc", "live"]

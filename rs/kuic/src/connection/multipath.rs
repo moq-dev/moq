@@ -1027,7 +1027,6 @@ impl Conn<Many> {
 			u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
 		let mut data = PathData::new(
 			remote,
-			self.allow_mtud,
 			Some(peer_max_udp_payload_size),
 			self.path_counter,
 			now,

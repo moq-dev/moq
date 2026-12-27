@@ -1,8 +1,17 @@
 {
 	"name": "@moq/json",
 	"type": "module",
-	"version": "0.22.2",
+	"version": "0.22.3",
 	"description": "JSON publishing over MoQ tracks: snapshot/delta (RFC 7396 merge patch) objects, or append-log NDJSON streams.",
+	"keywords": [
+		"moq",
+		"json",
+		"ndjson",
+		"merge-patch",
+		"tracks"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/json",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",
@@ -15,7 +24,7 @@
 	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
-		"check": "bun check --no-script && bun check --no-script -p bench/tsconfig.json",
+		"check": "bun check --no-script && bun check --no-script -p examples/tsconfig.json && bun check --no-script -p bench/tsconfig.json",
 		"test": "bun test --only-failures",
 		"release": "bun ../common/release.ts"
 	},

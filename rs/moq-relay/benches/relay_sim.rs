@@ -1997,7 +1997,12 @@ mod pushes {
 				.with_service(Service::MoqPush, Attach::new(switch.node().clone()));
 			let link = dialed.start(config).expect("link");
 			let (port, driver) = switch
-				.attach(&link, Limits::default(), kio::clock::now())
+				.attach(
+					&link,
+					kixel_net::stream::Role::Client,
+					Limits::default(),
+					kio::clock::now(),
+				)
 				.expect("this switch's link");
 			drop(kio::clock::sim::spawn(driver.run()));
 			link.peer().await.expect("admitted");

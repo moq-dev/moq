@@ -45,7 +45,8 @@ pub(super) enum Lapse {
 	#[default]
 	Off,
 	Armed,
-	/// The budget gave up on a read stalled on an ended track's serving copy.
+	/// The budget gave up on a read stalled on an ended track's serving copy, or past a close
+	/// that still stands.
 	Lapsed,
 }
 
@@ -83,6 +84,20 @@ pub(super) struct Carry {
 	// The frames up to the cursor this reader skipped rather than read: where it started, or
 	// where a skip moved it, until it reads on. A copy closing inside them took no frame back.
 	pub(super) unread: std::ops::Range<usize>,
+	// How far a copy's clean close of the group stands, once the read looked past it.
+	pub(super) closed: Option<Closed>,
+}
+
+/// A copy closed the group cleanly without declaring its end, and the read went on to another
+/// copy that may hold more. That close still ends the group there unless a copy holds more.
+#[derive(Clone, Copy)]
+pub(super) enum Closed {
+	/// Closed after this many frames. It gives way once the copy read shows one past them.
+	Pending(usize),
+	/// Another copy showed this many frames, so a close below them ends nothing.
+	Outrun(usize),
+	/// No copy could show more, so the group ended there: every later read ends cleanly.
+	Final,
 }
 
 impl Clone for Carry {
@@ -98,6 +113,7 @@ impl Clone for Carry {
 			deferred: None,
 			failed: self.failed.clone(),
 			unread: self.unread.clone(),
+			closed: self.closed,
 		}
 	}
 }
@@ -392,6 +408,9 @@ impl Consumer {
 	/// Resolves once the group's outcome is final, wherever this cursor is: `Ok` once
 	/// finished, or the abort error.
 	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
+		if self.ended_closed() {
+			return Poll::Ready(Ok(()));
+		}
 		self.cursor.poll(waiter, |state| state.poll_outcome())
 	}
 
@@ -602,6 +621,10 @@ impl Consumer {
 	/// route's copy at the same frame and read again.
 	///
 	/// `read` ends with `None` only at the end of the group as this copy holds it.
+	///
+	/// A copy that closed the group without declaring its end may be short of it, so the read
+	/// looks for more on the route replacing it. Once that fails or outlasts the budget, the
+	/// close stands and ends the read cleanly, unless a copy showed the group runs past it.
 	fn poll_resumed<T>(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -614,11 +637,15 @@ impl Consumer {
 			if let Some(err) = self.carry.as_ref().and_then(|carry| carry.failed.clone()) {
 				return Poll::Ready(Err(err));
 			}
+			if self.ended_closed() {
+				return Poll::Ready(Ok(None));
+			}
 			self.lapse = if arm { Lapse::Armed } else { Lapse::Off };
 			let res = read(self, waiter);
-			// A stall on an ended track's serving copy outlasted the budget: another copy that
-			// gives the read progress continues it, else the budget's verdict stands. Ordinals
-			// name the same frames across copies only on a dense group.
+			// A stall on an ended track's serving copy, or past a close that stands, outlasted
+			// the budget: another copy that gives the read progress continues it, else that close
+			// ends it, else the budget's verdict stands. Ordinals name the same frames across
+			// copies only on a dense group.
 			if std::mem::replace(&mut self.lapse, Lapse::Off) == Lapse::Lapsed {
 				let dense = !self.cursor.state.read().sparse();
 				match self.lapsed(progress).filter(|_| dense) {
@@ -628,6 +655,11 @@ impl Consumer {
 							recover.recovering(index, &Cause::Stalled);
 						}
 						self.adopt(replacement);
+					}
+					None if let Some(at) = self.standing()
+						&& !self.outrun(at) =>
+					{
+						return Poll::Ready(Ok(self.end_closed()));
 					}
 					None => arm = false,
 				}
@@ -640,11 +672,21 @@ impl Consumer {
 			let index = self.cursor.index;
 			let short = matches!(res, Poll::Ready(Ok(None))) && self.closed_short();
 			// A copy taken over mid-group may close it below the frames already read from the
-			// copy before it, so its close cannot be where this read ends. One below only frames
-			// the read skipped still ends it cleanly, as an empty range does.
-			let past = short && self.closed_past();
+			// copy before it, or that one showed, so its close cannot be where this read ends. One
+			// below only frames the read skipped still ends it cleanly, as an empty range does.
+			let standing = self.standing();
+			let mut past = short && standing.is_none() && self.closed_past();
+			// Where a close that still stands ended the group: an earlier copy's, else this one's.
+			let mut closed = standing.or_else(|| match short && !past {
+				true => self.cursor.state.read().outcome.frames(),
+				false => None,
+			});
 			let Some(recover) = self.carry.as_mut().and_then(|carry| carry.recover.as_mut()) else {
-				return res;
+				return match &res {
+					Poll::Ready(Err(_)) if standing.is_some() => Poll::Ready(Ok(self.end_closed())),
+					_ if past => Poll::Ready(Err(self.fail(Error::Stream(StreamError::NotFound)))),
+					_ => res,
+				};
 			};
 			let cause = match &res {
 				Poll::Ready(Ok(Some(_))) => {
@@ -700,18 +742,32 @@ impl Consumer {
 					}
 					// The copy being read still serves, so its close is the group's end.
 					Cause::Closed => self.let_go(),
-					Cause::Stalled => {}
+					Cause::Stalled => return res,
+				}
+				// The copy continuing a group closed cleanly failed without showing more of it.
+				if standing.is_some() {
+					return Poll::Ready(Ok(self.end_closed()));
 				}
 				return res;
 			}
 			recover.recovering(index, &cause);
-			// A close stands only where the read is.
-			let closed = short && !past;
-			let replacement = match self.replacement(cause, waiter) {
+			let replacement = self.replacement(cause, waiter);
+			// A copy the read cannot continue from may still show the close is short.
+			if !matches!(replacement, Poll::Ready(Ok(_)))
+				&& let Some(at) = closed
+				&& self.outrun(at)
+			{
+				(closed, past) = (None, true);
+			}
+			let replacement = match replacement {
 				Poll::Ready(Ok(replacement)) => replacement,
 				Poll::Ready(Err(err)) => {
 					if let Some(recover) = self.recover_mut() {
 						recover.failed(index, &err);
+					}
+					// Nothing continues a group closed cleanly, so it ends where it closed.
+					if closed.is_some() {
+						return Poll::Ready(Ok(self.end_closed()));
 					}
 					// Gone stale while waiting, named by the budget that judged it as
 					// `poll_expiry` does.
@@ -721,11 +777,6 @@ impl Consumer {
 							self.stats.stale(self.cursor.unread_content());
 						}
 					}
-					// Nothing continues a group closed short, so it ends where it closed.
-					if closed {
-						self.let_go();
-						return res;
-					}
 					if past {
 						return Poll::Ready(Err(self.fail(err)));
 					}
@@ -734,26 +785,28 @@ impl Consumer {
 				// The reader's budget bounds the wait for the rest, as it does a stall, and
 				// ends the group where it closed, if that close stands.
 				Poll::Pending
-					if short
+					if res.is_ready()
+						&& (past || closed.is_some())
 						&& self
 							.expiry
 							.as_ref()
 							.is_some_and(|e| e.is_expired(self.recover(), waiter).is_some()) =>
 				{
-					if !closed {
-						// Named by the budget that judged it, as `poll_expiry` records it.
-						let budget =
-							(self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter));
-						if let Some(budget) = budget {
-							let _ = self.delivery.stale_under.set(budget);
-						}
-						return Poll::Ready(Err(self.fail(Error::Stream(StreamError::Old))));
+					if closed.is_some() {
+						return Poll::Ready(Ok(self.end_closed()));
 					}
-					self.let_go();
-					return res;
+					// Named by the budget that judged it, as `poll_expiry` records it.
+					let budget = (self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter));
+					if let Some(budget) = budget {
+						let _ = self.delivery.stale_under.set(budget);
+					}
+					return Poll::Ready(Err(self.fail(Error::Stream(StreamError::Old))));
 				}
 				Poll::Pending => return Poll::Pending,
 			};
+			if let Some(at) = closed {
+				self.carry.get_or_insert_default().closed = Some(Closed::Pending(at));
+			}
 			self.adopt(replacement);
 		}
 	}
@@ -845,9 +898,12 @@ impl Consumer {
 			&& (held || self.expiry_pending())
 			&& let Some(budget) = (self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter))
 		{
-			// A read stalled on an ended track's serving copy tries another copy first, in
-			// the same poll (see `poll_resumed`); it goes stale only if none gives it progress.
-			if self.lapse == Lapse::Armed && self.recover().is_some_and(|recover| recover.stalls_ended()) {
+			// A read stalled on an ended track's serving copy, or past a close that stands, tries
+			// another copy first, in the same poll (see `poll_resumed`); it goes stale only if
+			// none gives it progress and no close ends it.
+			if self.lapse == Lapse::Armed
+				&& (self.standing().is_some() || self.recover().is_some_and(|recover| recover.stalls_ended()))
+			{
 				self.lapse = Lapse::Lapsed;
 				return false;
 			}
@@ -1115,7 +1171,7 @@ impl Consumer {
 	/// nothing more. A range cap ends only this reader, and can be raised, so it keeps it.
 	fn release_if_finished(&self) {
 		if let Some(expiry) = &self.expiry
-			&& self.cursor.state.read().outcome.frames().is_some()
+			&& (self.ended_closed() || self.cursor.state.read().outcome.frames().is_some())
 		{
 			expiry.ended();
 		}
@@ -1467,24 +1523,61 @@ impl Consumer {
 	}
 
 	/// Whether reads go through [`Self::poll_resumed`]: the group carries on across route
-	/// changes, or a failure that ended it stands.
+	/// changes, or a failure or clean close that ended it stands.
 	pub(in crate::model) fn resumes(&self) -> bool {
 		self.carry
 			.as_ref()
-			.is_some_and(|carry| carry.recover.is_some() || carry.failed.is_some())
+			.is_some_and(|carry| carry.recover.is_some() || carry.failed.is_some() || carry.closed.is_some())
+	}
+
+	/// Where an earlier copy closed the group cleanly, while the copy read since shows nothing
+	/// past it: whatever becomes of this copy, that close still ends the group.
+	fn standing(&self) -> Option<usize> {
+		match self.carry.as_ref()?.closed? {
+			Closed::Pending(at) if self.cursor.state.read().shown_past(at, self.position()).is_none() => Some(at),
+			Closed::Pending(_) | Closed::Outrun(_) | Closed::Final => None,
+		}
+	}
+
+	/// Overrule the close at frame `at` if a copy this reader has yet to move to shows the group
+	/// runs past it, so ending there would pass a prefix off as whole. Kept, since that copy may
+	/// not be.
+	fn outrun(&mut self, at: usize) -> bool {
+		let position = self.position();
+		let shown = self.recover().and_then(|recover| recover.shown_past(at, position));
+		if let Some(shown) = shown {
+			self.carry.get_or_insert_default().closed = Some(Closed::Outrun(shown));
+		}
+		shown.is_some()
+	}
+
+	/// End the group cleanly where a copy closed it, for this read and every later one.
+	fn end_closed<T>(&mut self) -> Option<T> {
+		self.let_go();
+		self.carry.get_or_insert_default().closed = Some(Closed::Final);
+		None
+	}
+
+	/// Whether the group ended where a copy closed it, whatever became of the copies since.
+	fn ended_closed(&self) -> bool {
+		(self.carry.as_ref()).is_some_and(|carry| matches!(carry.closed, Some(Closed::Final)))
 	}
 
 	/// Whether the copy read closed the group short below a frame this reader read, from the
-	/// copy before it: not only below frames it skipped.
+	/// copy before it: not only below frames it skipped. Or below one that copy showed, past an
+	/// earlier close.
 	fn closed_past(&self) -> bool {
 		let index = self.position();
-		let unread = self.carry.as_ref().map_or(0..0, |carry| carry.unread.clone());
-		self.cursor
-			.state
-			.read()
-			.outcome
-			.frames()
-			.is_some_and(|frames| index > frames && !(unread.start <= frames && unread.end >= index))
+		let carry = self.carry.as_ref();
+		let unread = carry.map_or(0..0, |carry| carry.unread.clone());
+		let outrun = match carry.and_then(|carry| carry.closed) {
+			Some(Closed::Outrun(shown)) => shown,
+			_ => 0,
+		};
+		let frames = self.cursor.state.read().outcome.frames();
+		frames.is_some_and(|frames| {
+			outrun > frames || (index > frames && !(unread.start <= frames && unread.end >= index))
+		})
 	}
 
 	fn recover_mut(&mut self) -> Option<&mut super::super::resume::Recover> {
@@ -1563,6 +1656,14 @@ impl Consumer {
 		let (index, end, raw) = (self.cursor.index, self.cursor.end, self.cursor.raw);
 		// Another read may move the cursor while a frame read is parked on the old copy.
 		Idle::disarm(&mut self.idle);
+		// What the copy left behind showed of the group outlives it.
+		let position = self.position();
+		if let Some(closed) = self.carry.as_mut().and_then(|carry| carry.closed.as_mut())
+			&& let Closed::Pending(at) = *closed
+			&& let Some(shown) = self.cursor.state.read().shown_past(at, position)
+		{
+			*closed = Closed::Outrun(shown);
+		}
 		self.cursor = copy.cursor;
 		self.cursor.index = index;
 		self.cursor.at(index);

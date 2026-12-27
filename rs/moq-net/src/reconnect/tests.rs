@@ -2025,7 +2025,8 @@ fn feeding(
 }
 
 /// A subscription through a session that leaves, by [`Reconnect::handover`] or for the preferred
-/// transport, reads every frame of a live track across the move, whichever end publishes it and
+/// transport, reads every frame of a live track across the move under the default budget, from the
+/// first group that reached it before the next one did, whichever end publishes it and
 /// however long the successor's handshake takes: the predecessor serves with no deadline until
 /// the successor is established, the reader moves to the successor's route at a group boundary,
 /// and the predecessor, idle then, closes long before its handover ends instead of being aborted
@@ -2064,10 +2065,17 @@ async fn a_live_subscription_carries_across_a_handover() {
 		drop(kio::clock::sim::spawn(async move {
 			let read_all = async {
 				while let Some(mut group) = sub.recv_group().await? {
-					while let Some(frame) = group.read_frame().await? {
-						let n: u64 = String::from_utf8_lossy(&frame.payload).parse().unwrap();
-						read.lock().unwrap().push(Ok(n));
+					match group.read_frame().await {
+						// Its budget gave up on a group still in flight as the next landed.
+						Err(Error::Stream(crate::StreamError::Old)) => continue,
+						frame => {
+							let frame = frame?.expect("each group holds a frame");
+							let n: u64 = String::from_utf8_lossy(&frame.payload).parse().unwrap();
+							read.lock().unwrap().push(Ok(n));
+						}
 					}
+					// One read whole ended, whatever becomes of the copy a move reads on from.
+					assert!(group.read_frame().await?.is_none());
 				}
 				Ok(())
 			};

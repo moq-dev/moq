@@ -22,7 +22,7 @@ With `[auth] url`, the relay POSTs JSON to your auth server on each session even
 
 - **`connect`**: carries session metadata (`id`, `node`, `relay`, `transport`, `path`, `query`, `token`, `host`, `server_name`, verified `tls` chain, or embedded `identity`). Return `2xx` with a JSON grant to admit, or `401`/`403` (optionally `{"reason": "refused"|"forbidden"|"expired"|"malformed"|"limit", "detail": "...", "root": "...", "tier": "..."}`) to reject. `"limit"` says the credential or address has too many live sessions: sessions close with `TOO_MANY_REQUESTS` and HTTP requests get `429`. A token presented in band is retried with backoff, and so is a client's first connect closed with `TOO_MANY_REQUESTS`; any other refusal of a first connect stops the client, so your app decides when to try again. In 0.22, `@moq/auth` parses it as `"refused"`.
 - **`attach`**: an additional credential presented [in band](#in-band-renewal) on a live session.
-- **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential. An outage keeps it until `expires` while the relay retries.
+- **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential. An outage keeps it until `expires` while the relay retries. Under a grant with that interval, also sent when a session [starts or stops publishing](#publisher-caps).
 - **`end`**: sent on close with duration, close reason, and byte counts.
 
 If your server or a proxy in front of it checks the relay's own Basic secret, answer a wrong one with `401` and `WWW-Authenticate: Basic`. The relay then treats your server as unavailable instead of refusing the client: new sessions fail and count as `unavailable`, while live ones stay until `expires`. Leave that header off when you reject a client's credential, or the relay keeps its live session.
@@ -63,8 +63,9 @@ They take effect on a relay that has [tunnels](/bin/relay/cluster#tunnels) enabl
 They count only on a connection that carries [pushes](/bin/relay/cluster#pushes). A MoQ session has none, and one granted nothing else is refused.
 
 - They take bare prefixes and no bitrate cap, and no verb implies another.
-- Unlike tunnel rights, JWT claims, key scopes, and `moq auth serve` policies can hold them: `moq auth sign --push inbox`.
-- Relays up to 0.22.6 do not know these fields: 0.22 releases refuse a grant naming one, and `moq auth serve` does not check. Sign tokens with them only once your relays, auth servers, and other verifiers are newer.
+- JWT claims and key scopes can grant these rights, as in `moq auth sign --push inbox`.
+- In `moq auth serve`, use `--public-push` and `--public-listen` for anonymous sessions or `--mtls-push` and `--mtls-listen` for verified certificates. In TOML, set `push` and `listen` under `[public]` or `[mtls]`.
+- Relays 0.22.0 through 0.22.6 refuse the entire grant if it includes either field. Earlier relays ignore them. Upgrade relays, auth servers, and verifiers before granting these rights. `moq auth serve` does not check relay versions.
 
 ### Connection metadata
 
@@ -74,15 +75,40 @@ A grant can say who the connection belongs to, as text entries your auth server 
 { "dial": ["svc"], "metadata": { "user": "alice", "session": "00ff" } }
 ```
 
-Whoever accepts a [tunnel](/bin/relay/cluster#tunnels) receives the entries of the connection that dialed it, and every relay on the way writes them to its debug logs as the tunnel opens and ends. No relay interprets them or adds its own, and a client that sends any itself is refused.
+Whoever accepts a [tunnel](/bin/relay/cluster#tunnels) receives the entries of the connection that dialed it, and whoever listens for a [push](/bin/relay/cluster#pushes) those of the connection that sent it. Every relay on the way writes a tunnel's to its debug logs as it opens and ends. No relay interprets them or adds its own, and a client that sends any itself is refused.
 
 - Never put a credential in metadata, such as a bearer token or private key: services and logs would hold something they could use. Send the token's ID or the facts it proved.
 - Missing metadata means the connection is unidentified. A service never reads it as internal or trusted.
-- It is the word of the relays the tunnel crossed. A connection granted `link` and `dial` says who dialed for others, so never grant both to one you do not believe.
+- It is the word of the relays on the way. A connection granted `link` and `dial` says who dialed for others, and one granted `link` and `push` who pushed, so never grant either pair to one you do not believe.
 - Copy the request's `id` in to match a tunnel's logs on every relay to the connection that opened it.
 - Trim it before answering: at most 64 entries and 4,096 UTF-8 bytes of keys and values, with no empty key or control character. Anything else refuses the session, and on `revalidate` ends that credential, media included.
-- When several credentials cover a tunnel, it carries the metadata of the one the client presented last. `revalidate` changes only new tunnels.
+- When several credentials cover a tunnel by `dial`, or a push by `push`, it carries the metadata of the one the client presented last. `revalidate` changes only new tunnels and pushes.
 - Relays up to 0.22.4 do not know this field, and 0.22 releases refuse a grant with it. Check the request's `relay` before sending it.
+
+### Publisher caps
+
+A session with no declared role may publish but often only watches, so counting sessions over-counts publishers. Requests carry `publishing` instead:
+
+| `publishing` | The session |
+| --- | --- |
+| absent | has never published |
+| `true` | holds at least one broadcast or claim |
+| `false` | published before and has stopped |
+
+Under a grant with `revalidate`, the relay also sends one when a session's first broadcast starts and when its last one ends. Without it, only the `end` says whether the session published. To cap a tenant's concurrent publishers, grant `revalidate` and keep the set of session `id`s that are publishing:
+
+1. On an `attach` or `revalidate` with `true`, add the `id` if there is room. If not, answer `403` to end the session, or a grant without `publish` to let it keep watching.
+2. On any event with `false`, or an `end` without `auth`, remove the `id`. An `end` with `auth` is one token's: with `true`, leave the set as it is.
+
+- Decide from what the *other* sessions hold, whichever value arrives. Narrowing a session ends its broadcasts, which sends `false`. If you grant `publish` back while the tenant is still full, the client publishes again and the cycle repeats.
+- When a place frees up, a narrowed session gets it at its next `revalidate`, or right away if you [push](#push) one.
+- The broadcast is live while your server decides, so a session past the cap can publish for one round trip.
+- Every broadcast counts, including the `.echo` feedback a player sends.
+- A session holding several [in-band tokens](#in-band-renewal) sends one `revalidate` per token. Narrow each, since the session may publish what any of them grants.
+- A client that starts and stops rapidly cannot flood your server. Each token has one `revalidate` in flight, the next waits for its answer and carries only the latest state, and during an outage they wait for the retry backoff.
+- Cluster links never carry the field, and neither do relays that predate it.
+
+An [embedded](#in-process) decider hears the same changes from `lease::Producer::publishing_changed()`, whatever it granted.
 
 ### Push
 
@@ -193,7 +219,9 @@ cert = "/etc/moq/relay.pem"
 key = "/etc/moq/relay.key"
 ```
 
-With `moq auth serve`, set default mTLS rights via flags (`--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh) or per-certificate rules in a watched TOML file keyed by SHA-256 hash of any certificate in the verified chain (leaf, intermediate, or root):
+In the TOML file watched by `moq auth serve`, key each certificate rule by the SHA-256 hash of a leaf, intermediate, or root. The match nearest the leaf wins. Each omitted role inherits its server-wide `[mtls]` grant. Set a role to `[]` to deny it, or all four to `[]` to revoke the certificate.
+
+The `push` and `listen` keys in certificate rules require `moq` (`moq-cli`) 0.22.12 or later. On older versions, omit both keys or the server will reject the file on reload.
 
 ```toml
 # moq auth serve /etc/moq/auth.toml
@@ -208,15 +236,19 @@ link = "peer"
 [mtls.certificates.3f2a...]    # Scope an intermediate CA or specific leaf
 publish = { path = ["affiliate-a"], rate = 20000000 }
 subscribe = ["affiliate-a"]
+push = []
+listen = []
 link = "none"
 tier = "affiliate-a"
 
 [mtls.certificates.9c41...]    # Revoke a single leaf certificate
 publish = []
 subscribe = []
+push = []
+listen = []
 ```
 
-`link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial`, trusts it on who opened the tunnels it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.
+`link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial` or `push`, trusts it on who opened the tunnels or sent the pushes it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.
 
 The relay checks a client's certificate chain once, at the handshake, and every admission on that connection uses the result. `tls.chain` lists the SHA-256 hashes from the leaf up to your root, and `tls.expires` is when the first of them ends (the root's own dates don't count). The relay refuses anything new on the connection from that moment, and `moq auth serve` ends the session's grant then too.
 

@@ -1,4 +1,6 @@
 use super::*;
+use crate::coding::Encoder;
+use bytes::Buf;
 
 /// Lite-05/06 carry a name's stream track and datagram track on one subscription: a name
 /// with a stream track carries its datagram track beside it (see [`LegacyDatagrams`]), and
@@ -387,17 +389,22 @@ impl DatagramSend {
 			timestamp,
 			payload: datagram.payload,
 		};
-		let body = body.encode_bytes(self.version)?;
+		// Three varints, each at most nine bytes.
+		let mut header = [0; 32];
+		let mut out = &mut header[..];
+		body.encode_header(&mut Encoder::new(&mut out, self.version.into()), self.version)?;
+		let used = 32 - out.len();
+		let mut body = header[..used].chain(body.payload);
 		let max = self.session.max_datagram_size().min(lite::Datagram::MAX_SIZE);
-		if body.len() > max {
-			tracing::debug!(sequence, size = body.len(), max, "dropping oversized datagram");
+		if body.remaining() > max {
+			tracing::debug!(sequence, size = body.remaining(), max, "dropping oversized datagram");
 			return Ok(());
 		}
 		let options = SendOptions {
 			group: self.group.as_ref(),
 			priority: crate::priority::in_group(sequence, 0, Order::Descending),
 		};
-		if self.session.send_datagram(body, options).is_ok() {
+		if self.session.send_datagram_buf(&mut body, options).is_ok() {
 			self.stats.meter().datagram(size as u64);
 			if !self.version.has_datagram_tracks() {
 				self.end = self.end.max(sequence.saturating_add(1));

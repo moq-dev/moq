@@ -26,9 +26,10 @@ use moq_net::{Timestamp, frame::Frame, origin::RouteOptions, track::Range};
 async fn main() -> anyhow::Result<()> {
     let origin = moq_tokio::origin::spawn();
 
-    // Announce a broadcast. Dropping the route retracts it.
-    let route = origin.route("room/alice", RouteOptions::default())?;
+    // Announce only once the track exists. Dropping the route retracts it.
+    let route = origin.route("room/alice", RouteOptions::hidden())?;
     let chat = route.broadcast().create_track("chat", None).context("track already exists")?;
+    route.announce()?;
 
     // Subscribe to every group. Pass `None` instead for only the latest.
     let broadcast = origin.consume().request("room/alice", None).await?;
@@ -42,8 +43,15 @@ async fn main() -> anyhow::Result<()> {
     let _finished = chat.finish()?;
 
     while let Some(mut group) = subscriber.recv_group().await? {
-        while let Some(frame) = group.read_frame().await? {
-            println!("{}", String::from_utf8_lossy(&frame.payload));
+        loop {
+            match group.read_frame().await {
+                Ok(Some(frame)) => println!("{}", String::from_utf8_lossy(&frame.payload)),
+                Ok(None) => break,
+                Err(err) => {
+                    eprintln!("Skipping the rest of this group: {err}");
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -62,7 +70,7 @@ To publish or subscribe over the network, attach a session to the origin as in t
 - **Demand & on-demand work**: watch `demand()` on a broadcast, track, or group to gate expensive encoding or bandwidth reservations. `broadcast::Producer::demand_where(|name| ...)` counts only the tracks it names, so a status track's readers don't keep an idle pipeline running. A request for a track may only want its info, so wait for a subscription or fill before producing media.
 - **Bounding publishers**: `session::Limits::live_edges` (256 MiB by default) caps the bytes held by the newest groups of a peer's tracks; `origin::Producer::with_live_edges` sets the same bound on an in-process publisher, as the gateways do for each one they ingest. Past it, an in-process publisher drops tracks nobody reads before a catalog its viewers already read.
 - **Group errors are gaps**: an error from reading a group belongs to that group alone; keep reading the next group. An error from the track reader ends the track, except a refused time-start lookup, which changing the subscription's ranges asks again. Never match on error variants.
-- **In-band auth (`moq-lite-07`)**: use `session.auth()` to inspect granted [prefixes](/concept/moq-lite#grants-and-listings) and present/renew tokens without reconnecting.
+- **In-band auth** lets you inspect granted [prefixes](/concept/moq-lite#grants-and-listings) and renew tokens through `session.auth()`. To require it, pass the result of [`Versions::default().supporting(Version::has_auth)`](https://docs.rs/moq-net/latest/moq_net/struct.Versions.html#method.supporting) to `Client::with_versions` after handling `None` (no compatible version).
 - **Publish grants**: an uncovered local broadcast is withheld and logged until a grant covers it. The connection stays up, and requests for that broadcast are refused. Pending token answers settle before the check.
 - **Runtime-agnostic**: default features provide `poll_*` APIs and `transport::memory::pair` for in-process testing; enable `async` for `.await` helpers and `Reconnect`.
 

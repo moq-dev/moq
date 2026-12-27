@@ -93,6 +93,7 @@ See the [concepts](/concept/) page for a breakdown of the layering, rationale, a
 | --- | --- |
 | Try MoQ locally | [Quick start](/setup/) starts a relay, publisher, and web player. |
 | Add MoQ to an application | [Choose a library](/lib/), [React/Vue/Svelte integration](/lib/js/frameworks), and [examples](/setup/examples). |
+| Migrate an incumbent stack | [Migration guides](/migrate/) for LiveKit/WebRTC, HLS, WebSockets, and RTMP/SRT/RTSP. |
 | Secure & tune your app | [Authentication guide](/guide/auth) and [Media & latency](/guide/media). |
 | Use existing media tools | [Applications](/bin/) covers the CLI, OBS, GStreamer, and gateways. |
 | Host & operate a relay | [Hosting & proxies](/setup/hosting), [Install](/setup/install), and [Production](/setup/prod); [inspect](/bin/inspect) when running. |

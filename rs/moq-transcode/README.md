@@ -23,7 +23,7 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
   sequence numbers 1:1, so group N of every rung is the same content as source
   group N and rendition switches land cleanly.
 
-The codec work is [`moq-video`](../moq-video): hardware where available (NVDEC +
+The codec work is [`moq-video`](https://github.com/moq-dev/moq/tree/main/rs/moq-video): hardware where available (NVDEC +
 NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), with
 `kodecs-h264` as the default software H.264 decoder and opt-in software H.264
 encoding (`openh264` or `kodecs-h264-encode`). H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
@@ -141,7 +141,7 @@ opus.bitrate = Some(moq_net::bandwidth::Rate::from_bps(96_000));
 config.audio = vec![opus, moq_transcode::AudioRung::new(moq_audio::encode::Codec::Aac)];
 ```
 
-AAC, Opus, AC-3 and E-AC-3 sources decode on every platform through [`moq-audio`](../moq-audio),
+AAC, Opus, AC-3 and E-AC-3 sources decode on every platform through [`moq-audio`](https://github.com/moq-dev/moq/tree/main/rs/moq-audio),
 without FFmpeg. Targets keep mono and downmix anything wider to stereo, unless `layout` says
 otherwise. With `Config::source` set, a source already in the target's codec serves it, provided
 it meets the requested layout and bitrate. An empty ladder (`Ladder::new([])`) opens no
@@ -163,7 +163,7 @@ the host.
 ## Example
 
 Publish something first (e.g. `moq import capture` from
-[`moq-cli`](../moq-cli)), then:
+[`moq-cli`](https://doc.moq.dev/bin/cli)), then:
 
 ```bash
 cargo run -p moq-transcode --example transcode -- \

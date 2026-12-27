@@ -187,12 +187,17 @@ impl<E: CatalogExt> State<E> {
 	/// for the publish that corrects it.
 	fn emit(&mut self, at: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		let before = match self.gate {
-			Gate::Buffering { batch, .. } => {
+			Gate::Buffering { .. } | Gate::Unreserved => {
 				let before = (self.intervals.opening(), self.catalog.sync.interval);
-				self.settle(batch);
+				self.settle();
 				Some(before)
 			}
-			Gate::Unreserved | Gate::Published => None,
+			Gate::Published if self.intervals.declared().is_none() => {
+				let before = (self.intervals.opening(), self.catalog.sync.interval);
+				self.settle();
+				Some(before)
+			}
+			Gate::Published => None,
 		};
 		let emitted = self.acceptable().and_then(|()| {
 			let tracks = self.outputs.open_mut()?;
@@ -214,15 +219,18 @@ impl<E: CatalogExt> State<E> {
 		emitted
 	}
 
-	/// The initial publish is going out as a buffering gate opens: the media tracks reserved by
-	/// then may be the publisher's whole set, so it carries their join interval once every one has
-	/// its interval (see [`Intervals::open`](super::interval::Intervals::open)). The publisher's own
-	/// `sync.interval` stands.
-	fn settle(&mut self, batch: bool) {
-		if let Some(interval) = self.intervals.open(batch)
-			&& self.catalog.sync.interval.is_none()
-		{
-			self.catalog.sync.interval = Some(interval);
+	/// Raise an explicit interval to cover every known GOP at the first publish. Without
+	/// one, a reservation gate can declare the interval once the track set is complete.
+	fn settle(&mut self) {
+		let interval = match self.catalog.sync.interval {
+			Some(explicit) => Some(self.intervals.declare(explicit)),
+			None => self.intervals.declared().or_else(|| match self.gate {
+				Gate::Buffering { batch, .. } => self.intervals.open(batch),
+				Gate::Unreserved | Gate::Published => None,
+			}),
+		};
+		if self.catalog.sync.interval != interval {
+			self.catalog.sync.interval = interval;
 			self.bytes = None;
 		}
 	}

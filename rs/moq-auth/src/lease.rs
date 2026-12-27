@@ -115,6 +115,28 @@ struct State {
 	/// Bumped on each re-check ask; the producer observes and clears, so a burst
 	/// coalesces into one wake.
 	revalidate: u64,
+	/// Whether the session publishes, absent until it first does.
+	publishing: Option<bool>,
+	/// The `publishing` the decider last heard.
+	heard: Option<bool>,
+}
+
+impl State {
+	fn new(grant: Grant, publishing: Option<bool>) -> Self {
+		Self {
+			grant,
+			epoch: 0,
+			closed: None,
+			revalidate: 0,
+			publishing,
+			heard: publishing,
+		}
+	}
+
+	/// Whether the session started or stopped publishing since the decider last heard.
+	fn unheard(&self) -> bool {
+		self.publishing != self.heard
+	}
 }
 
 /// How a lease ended, set once.
@@ -217,14 +239,14 @@ pub struct Producer {
 impl Producer {
 	/// Start a lease on `grant`, returning both handles.
 	pub fn new(grant: Grant) -> (Self, Consumer) {
+		Self::admitted(grant, None)
+	}
+
+	/// [`new`](Self::new), for a decider that granted it already knowing `publishing`.
+	pub(crate) fn admitted(grant: Grant, publishing: Option<bool>) -> (Self, Consumer) {
 		#[cfg(feature = "client")]
 		let clock = kio::Shared::new(Clock::new(&grant));
-		let state = kio::Shared::new(State {
-			grant,
-			epoch: 0,
-			closed: None,
-			revalidate: 0,
-		});
+		let state = kio::Shared::new(State::new(grant, publishing));
 		(
 			Self {
 				state: state.clone(),
@@ -274,6 +296,34 @@ impl Producer {
 		std::task::ready!(self.poll_revalidate_requested(waiter));
 		self.clock.lock().next = None;
 		Poll::Ready(Due::Revalidate)
+	}
+
+	/// Ready while the session has started or stopped publishing since the decider last
+	/// [heard](Self::hear), under a grant that asks for re-checks. An auth server that never
+	/// did may not answer one: the token it admitted may have expired since.
+	#[cfg(feature = "client")]
+	pub(crate) fn poll_unheard(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.state
+			.poll(waiter, |state| {
+				ready_if(state.unheard() && state.grant.revalidate.is_some())
+			})
+			.map(drop)
+	}
+
+	/// The [`Request::publishing`](crate::Request::publishing) to send the decider, which hears it.
+	#[cfg(feature = "client")]
+	pub(crate) fn hear(&self) -> Option<bool> {
+		let mut state = self.state.lock();
+		if state.heard != state.publishing {
+			state.heard = state.publishing;
+		}
+		state.publishing
+	}
+
+	/// Whether the last re-check [failed](Self::failed), so its retry waits out a backoff.
+	#[cfg(feature = "client")]
+	pub(crate) fn failing(&self) -> bool {
+		self.clock.read().failures > 0
 	}
 
 	/// Keep the current grant after a failed re-check and schedule a jittered retry.
@@ -329,6 +379,16 @@ impl Producer {
 		let mut state = std::task::ready!(self.state.poll(waiter, |state| ready_if(state.revalidate > 0)));
 		state.revalidate = 0;
 		Poll::Ready(())
+	}
+
+	/// Resolves with whether the session publishes now, once that differs from what this last
+	/// returned. How an in-process decider hears what
+	/// [`Request::publishing`](crate::Request::publishing) tells an auth server.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_publishing_changed(&self, waiter: &kio::Waiter) -> Poll<bool> {
+		let mut state = std::task::ready!(self.state.poll(waiter, |state| ready_if(state.unheard())));
+		state.heard = state.publishing;
+		Poll::Ready(state.publishing.unwrap_or_default())
 	}
 
 	pub(crate) fn finish(&self, reason: Reason, bytes: Bytes) -> (Reason, Bytes) {
@@ -405,13 +465,7 @@ impl Consumer {
 	/// A lease on a grant nobody drives: it never changes and is never revoked,
 	/// so only the holder ends it. What a static or public grant admits under.
 	pub fn fixed(grant: Grant) -> Self {
-		let state = kio::Shared::new(State {
-			grant,
-			epoch: 0,
-			closed: None,
-			revalidate: 0,
-		});
-		Self::new(state)
+		Self::new(kio::Shared::new(State::new(grant, None)))
 	}
 
 	/// The grant as it stands now.
@@ -452,6 +506,23 @@ impl Consumer {
 	/// lease, which has nobody to ask.
 	pub fn revalidate(&self) {
 		self.hold.state.lock().revalidate += 1;
+	}
+
+	/// Tell the producer whether the session publishes now. Whoever holds the session calls this
+	/// as its first broadcast starts and its last one ends, on every lease it holds.
+	///
+	/// An auth server is asked to re-check when that changes, if its grant carries
+	/// [`revalidate`](Grant::revalidate). Only the latest state is kept, so however fast a session
+	/// flips it, the server is asked again once its previous answer is applied, never sooner.
+	pub fn set_publishing(&self, publishing: bool) {
+		#[cfg(feature = "client")]
+		if let Some(context) = &self.hold.context {
+			context.set_publishing(publishing);
+		}
+		let mut state = self.hold.state.lock();
+		if state.publishing != Some(publishing) {
+			state.publishing = Some(publishing);
+		}
 	}
 
 	/// Resolve once the lease has ended and the decider heard: after an auth server's
@@ -708,6 +779,28 @@ mod tests {
 
 		consumer.revalidate();
 		assert_eq!(poll(producer.revalidate_requested()), Poll::Ready(()));
+	}
+
+	/// An in-process decider hears each change it has not, as it stands when it looks: one made
+	/// after that is another change, so it never acts on a state the session has left.
+	#[test]
+	fn publishing_changes_reach_the_producer() {
+		let (producer, consumer) = Producer::new(grant("a"));
+		assert!(poll(producer.publishing_changed()).is_pending());
+
+		consumer.set_publishing(true);
+		assert_eq!(poll(producer.publishing_changed()), Poll::Ready(true));
+		assert!(poll(producer.publishing_changed()).is_pending());
+
+		consumer.set_publishing(false);
+		consumer.set_publishing(true);
+		assert!(poll(producer.publishing_changed()).is_pending(), "nothing to decide");
+
+		consumer.set_publishing(false);
+		assert_eq!(poll(producer.publishing_changed()), Poll::Ready(false));
+		consumer.set_publishing(true);
+		assert_eq!(poll(producer.publishing_changed()), Poll::Ready(true));
+		assert!(poll(producer.revalidate_requested()).is_pending());
 	}
 
 	#[cfg(feature = "client")]

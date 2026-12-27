@@ -17,12 +17,20 @@ export function isWebTransportUserAgentSupported(userAgent: string): boolean {
 	return firefox === undefined || Number(firefox) >= 153;
 }
 
-/**
- * Whether a dial with these options would race WebTransport: the runtime supports it and the
- * caller left it enabled. @internal
- */
-export function webTransportDialed(options?: { enabled?: boolean }): boolean {
-	return options?.enabled !== false && isWebTransportSupported();
+function webSocketOnly(url: URL): boolean {
+	return url.protocol === "ws:" || url.protocol === "wss:";
+}
+
+/** Reject an impossible dial before requesting credentials or starting either transport. @internal */
+export function checkWebSocket(url: URL, options?: { enabled?: boolean }): void {
+	if (options?.enabled === false && webSocketOnly(url)) {
+		throw new Error(`WebSocket is disabled but required for ${url.protocol}// URLs`);
+	}
+}
+
+/** Whether this dial can use WebTransport given the scheme, options and runtime. @internal */
+export function webTransportDialedFor(url: URL, options?: { enabled?: boolean }): boolean {
+	return !webSocketOnly(url) && options?.enabled !== false && isWebTransportSupported();
 }
 
 /** Returns whether this runtime can connect with WebTransport. */

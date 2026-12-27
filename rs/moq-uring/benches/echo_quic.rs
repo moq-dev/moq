@@ -1,10 +1,10 @@
 //! Echo a tokio QUIC peer through the io_uring worker while ablating UDP features.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[path = "../tests/integration/support.rs"]
 mod support;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 mod linux {
 	use std::net::UdpSocket;
 	use std::thread::JoinHandle;
@@ -144,16 +144,16 @@ mod linux {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use std::fmt;
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use linux::{Echo, PAYLOAD};
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use moq_uring::udp;
 
 /// Which UDP features the worker's sockets use.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[derive(Clone, Copy)]
 enum Ablation {
 	AllOn,
@@ -163,7 +163,7 @@ enum Ablation {
 	AllOff,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 impl Ablation {
 	fn config(self) -> udp::Config {
 		let mut config = udp::Config::default();
@@ -182,7 +182,7 @@ impl Ablation {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 impl fmt::Display for Ablation {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		f.write_str(match self {
@@ -195,7 +195,7 @@ impl fmt::Display for Ablation {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 const ABLATIONS: [Ablation; 5] = [
 	Ablation::AllOn,
 	Ablation::NoGso,
@@ -204,12 +204,12 @@ const ABLATIONS: [Ablation; 5] = [
 	Ablation::AllOff,
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn echo(ablation: Ablation) -> Echo {
 	Echo::new(ablation.config())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 mod echo_quic {
 	use swole::bench;
 
@@ -221,6 +221,10 @@ mod echo_quic {
 	}
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

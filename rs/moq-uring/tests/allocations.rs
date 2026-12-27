@@ -2,7 +2,7 @@
 //!
 //! Unsupported local kernels skip loudly; CI_STRICT makes CI refuse them.
 
-#![cfg(target_os = "linux")]
+#![cfg(uring)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

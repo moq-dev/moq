@@ -288,3 +288,31 @@ fn new_mints_a_128_bit_hex_id() {
 	assert!(a.id.chars().all(|c| c.is_ascii_hexdigit()), "{}", a.id);
 	assert_ne!(a.id, b.id);
 }
+
+/// The exact bytes `js/auth/src/contract.test.ts` parses, on each event that carries it.
+#[test]
+fn publishing_serializes_to_the_cross_language_vector() {
+	let mut request = Request::new("relay-1", Transport::Quic, "/demo/room");
+	request.id = "00ff".into();
+	let absent = r#"{"id":"00ff","event":"connect","node":"relay-1","transport":"quic","path":"/demo/room"}"#;
+	assert_eq!(serde_json::to_string(&request).unwrap(), absent);
+	assert_eq!(serde_json::from_str::<Request>(absent).unwrap().publishing, None);
+
+	request.event = Event::Revalidate { auth: None };
+	request.publishing = Some(true);
+	let started = r#"{"id":"00ff","event":"revalidate","node":"relay-1","transport":"quic","path":"/demo/room","publishing":true}"#;
+	assert_eq!(serde_json::to_string(&request).unwrap(), started);
+	assert_eq!(serde_json::from_str::<Request>(started).unwrap(), request);
+	assert!(format!("{request:?}").contains("publishing: Some(true)"));
+
+	request.event = Event::End {
+		auth: None,
+		reason: Reason::Dropped,
+		duration: Duration::ZERO,
+		bytes: Bytes::default(),
+	};
+	request.publishing = Some(false);
+	let ended = r#"{"id":"00ff","event":"end","reason":"dropped","duration":0.0,"bytes":{"sent":0,"received":0},"node":"relay-1","transport":"quic","path":"/demo/room","publishing":false}"#;
+	assert_eq!(serde_json::to_string(&request).unwrap(), ended);
+	assert_eq!(serde_json::from_str::<Request>(ended).unwrap(), request);
+}

@@ -3,9 +3,10 @@ name = "moq-archive"
 description = "MoQ broadcast archives on any object_store::ObjectStore"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
-version = "0.0.29"
+version = "0.0.33"
 edition = "2024"
 rust-version.workspace = true
 
@@ -38,6 +39,8 @@ klaw = { workspace = true }
 moq-crypto = { path = "../moq-crypto", default-features = false, features = ["provider"] }
 moq-tokio = { path = "../moq-tokio", default-features = false }
 object_store = { workspace = true, features = ["fs", "aws-base", "reqwest"] }
+# The S3 tests install moq-crypto's provider for object_store's HTTP client.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 swole = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync", "test-util", "time"] }

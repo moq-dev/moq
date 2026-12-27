@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-json-v0.22.6...moq-json-v0.22.7) - 2026-12-26
+
+### Added
+
+- *(json)* bound snapshot consumers at 32 MiB and size deltas incrementally ([#14186](https://github.com/moq-dev/moq/pull/14186))
+- *(json)* bound JS snapshots with maxSize and refuse a null window start in Rust ([#13868](https://github.com/moq-dev/moq/pull/13868))
+- *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
+
+### Fixed
+
+- *(net)* deliver every group a reader already holds, however late ([#13741](https://github.com/moq-dev/moq/pull/13741))
+- *(json)* walk an object once per merge patch ([#13733](https://github.com/moq-dev/moq/pull/13733))
+- *(json)* refuse duplicate keys in every encoder ([#13691](https://github.com/moq-dev/moq/pull/13691))
+- *(json)* a window consumer resyncs after a frame that fails to decode ([#13683](https://github.com/moq-dev/moq/pull/13683))
+- *(json)* read a lost newest snapshot group again ([#13524](https://github.com/moq-dev/moq/pull/13524))
+
+### Other
+
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(rs)* consolidate the json, auth, watch, crypto, qmux and media library suites ([#13946](https://github.com/moq-dev/moq/pull/13946))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- Expose @moq/watch Sync playout wait and live delay window on Json.Snapshot.Consumer ([#12676](https://github.com/moq-dev/moq/pull/12676))
+- Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-json-v0.22.5...moq-json-v0.22.6) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-json-v0.22.4...moq-json-v0.22.5) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-json-v0.22.3...moq-json-v0.22.4) - 2026-12-20
+
+### Changed
+
+- Snapshot rollover now serializes once and folds in the patch.
+
+### Fixed
+
+- Deleting a member with a merge patch preserves the order of the remaining members.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-json-v0.22.2...moq-json-v0.22.3) - 2026-12-13
 
 ### Other

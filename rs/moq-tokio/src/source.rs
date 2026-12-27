@@ -70,6 +70,7 @@ impl Limit {
 
 	/// [`Self::pre_handshake`] without a share per source or site, for a listener whose clients may all
 	/// reach it from one address.
+	#[cfg(any(unix, feature = "_relay"))]
 	pub fn pre_handshake_shared() -> Self {
 		Self::new(Some(MAX_PRE_HANDSHAKE), None, None)
 	}

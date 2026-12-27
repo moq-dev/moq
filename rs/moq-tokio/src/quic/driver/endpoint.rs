@@ -151,12 +151,14 @@ impl Rebind {
 		if !state.recv_state.connections.lifecycle.is_running() {
 			return false;
 		}
+		let allow_mtud = !self.socket.may_fragment();
+		state.inner.set_allow_mtud(allow_mtud);
 		state.prev_socket = endpoint.slot.replace(self.socket);
 		state.local = self.local;
 
 		for sender in state.recv_state.connections.senders.values() {
 			// Ignoring errors from dropped connections
-			let _ = sender.send(ConnectionEvent::Rebind);
+			let _ = sender.send(ConnectionEvent::Rebind { allow_mtud });
 		}
 		if let Some(driver) = state.driver.take() {
 			// Ensure the driver can register for wake-ups from the new socket

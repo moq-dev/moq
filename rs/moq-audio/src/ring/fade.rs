@@ -48,6 +48,12 @@ impl Fade {
 		self.left = self.length;
 	}
 
+	pub(super) fn reset(&mut self) {
+		self.source = Source::Quiet;
+		self.last.fill(Edge::default());
+		self.left = 0;
+	}
+
 	pub(super) fn render(&mut self, source: Source, samples: &mut [f32]) {
 		if samples.is_empty() {
 			return;

@@ -253,8 +253,8 @@ impl Setup {
 		self.peer().await?.moq()
 	}
 
-	/// Like [`Self::read`], for an HTTP server that takes links too, whose subprotocol is
-	/// `qmux-01.` and [`kixel_net::ALPN`].
+	/// Like [`Self::read`], for an HTTP server that also takes links over `qmux-02` or
+	/// `qmux-01` paired with [`kixel_net::ALPN`].
 	#[cfg(feature = "_kixel")]
 	pub async fn read_peer(self) -> crate::Result<crate::server::Peer> {
 		self.peer().await
@@ -742,21 +742,6 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, request: &ht
 	}
 }
 
-/// The QMux drafts an ALPN is allowed to ride on, for [`supported_subprotocols`].
-///
-/// moq-transport-18 and newer require qmux-01, as links do, so we never pair them with qmux-00.
-/// This mirrors the policy in `js/net`'s `connect.ts`. Every other ALPN returns
-/// `&[]`, meaning every draft qmux knows about.
-const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-20", "moqt-22", "moqt-23"];
-
-fn qmux_versions_for(alpn: &str) -> &'static [qmux::Version] {
-	if QMUX01_ONLY_ALPNS.contains(&alpn) || LINKS.contains(&alpn) {
-		&[qmux::Version::QMux01]
-	} else {
-		&[]
-	}
-}
-
 impl Error {
 	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
 	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
@@ -822,17 +807,14 @@ impl Listener {
 	/// Bind a listener to the given address, accepting the versions of the [`crate::Server`]
 	/// it joins, or every default moq ALPN on its own.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
-		crate::runtime::scope(async move {
-			let listener = tokio::net::TcpListener::bind(addr).await?;
-			Ok(Self {
-				listener,
-				protocols: None,
-				health: crate::accept::Health::new("websocket"),
-				session: crate::qmux_default(),
-				pre_handshake: crate::source::Limit::pre_handshake(),
-			})
+		let _runtime = crate::runtime::enter();
+		Ok(Self {
+			listener: tokio::net::TcpListener::from_std(crate::bind::tcp(addr)?)?,
+			protocols: None,
+			health: crate::accept::Health::new("websocket"),
+			session: crate::qmux_default(),
+			pre_handshake: crate::source::Limit::pre_handshake(),
 		})
-		.await
 	}
 
 	/// Accept only the given moq ALPNs, in preference order.
@@ -1048,16 +1030,15 @@ fn request_url(uri: &http::Uri, headers: &http::HeaderMap) -> Option<Url> {
 fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
 	let mut protocols = Vec::new();
 	for &alpn in alpns {
-		let versions = qmux_versions_for(alpn);
-		let versions = if versions.is_empty() {
-			qmux::Version::ALL
-		} else {
-			versions
-		};
+		// Links and every moq-transport draft, including opt-in drafts, need qmux-01 or later.
+		let ietf = moq_net::Version::ALL
+			.iter()
+			.any(|version| version.alpn() == alpn && !version.is_lite());
+		let records = ietf || LINKS.contains(&alpn);
 		protocols.extend(
-			versions
+			qmux::Version::ALL
 				.iter()
-				.copied()
+				.filter(|version| !records || version.uses_records())
 				.map(|version| format!("{}{alpn}", version.prefix())),
 		);
 	}
@@ -1129,7 +1110,7 @@ mod tests {
 
 	/// The kernel measured a connected socket during its handshake, so its RTT is readable
 	/// from the capture, which is what lets the Probe capability be decided at SETUP.
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 	#[tokio::test]
 	async fn captured_socket_reports_rtt_immediately() {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1578,31 +1559,26 @@ mod tests {
 	}
 
 	#[test]
-	fn moqt_18_and_newer_and_links_pin_to_qmux01() {
-		// The literals in `qmux_versions_for` must stay the IETF draft ALPNs;
-		// otherwise the pin silently stops matching.
-		let drafts: Vec<_> = [
-			"moq-transport-18",
-			"moq-transport-20",
-			"moq-transport-22",
-			"moq-transport-23",
-		]
-		.into_iter()
-		.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
-		.collect();
-		assert_eq!(QMUX01_ONLY_ALPNS, drafts);
-		for &alpn in QMUX01_ONLY_ALPNS.iter().chain(LINKS) {
-			assert_eq!(qmux_versions_for(alpn), &[qmux::Version::QMux01]);
-		}
-
-		// Everything else stays unrestricted (qmux expands `&[]` to all drafts).
-		for &alpn in moq_net::ALPNS {
-			if !QMUX01_ONLY_ALPNS.contains(&alpn) {
-				assert!(qmux_versions_for(alpn).is_empty(), "{alpn} should not be pinned");
-			}
+	fn websocket_prefers_qmux02_and_only_lite_pairs_with_qmux00() {
+		// Cover the opt-in drafts too, even though they are absent from the default offer.
+		for version in moq_net::Version::ALL {
+			let alpn = version.alpn();
+			let supported = supported_subprotocols(&[alpn]);
+			let newest = format!("qmux-02.{alpn}");
+			let fallback = format!("qmux-01.{alpn}");
+			let legacy = format!("qmux-00.{alpn}");
+			assert_eq!(
+				select_subprotocol(&[&fallback, &newest], &supported),
+				Some(newest.as_str())
+			);
+			assert_eq!(select_subprotocol(&[&fallback], &supported), Some(fallback.as_str()));
+			assert_eq!(supported.contains(&legacy), version.is_lite(), "{alpn}");
 		}
 		assert_eq!(LINKS, [kixel_net::ALPN]);
-		assert_eq!(supported_subprotocols(LINKS), ["qmux-01.kixel-00-wip"]);
+		assert_eq!(
+			supported_subprotocols(LINKS),
+			["qmux-02.kixel-00-wip", "qmux-01.kixel-00-wip"]
+		);
 	}
 }
 

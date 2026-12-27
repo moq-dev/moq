@@ -1,7 +1,7 @@
 use std::{
 	io::{self, IoSliceMut},
 	mem::{self, MaybeUninit},
-	net::{IpAddr, Ipv4Addr},
+	net::{IpAddr, Ipv4Addr, SocketAddr},
 	os::windows::io::AsRawSocket,
 	ptr,
 	sync::{
@@ -16,8 +16,12 @@ use windows_sys::Win32::Networking::WinSock;
 use crate::udp::{
 	EcnCodepoint, RecvMeta, Transmit, UdpSockRef,
 	cmsg::{self, CMsgHdr},
-	log::{debug, warn},
+	log::{debug, info, warn},
 };
+
+#[cfg(test)]
+#[path = "windows/test.rs"]
+mod test;
 
 /// QUIC-friendly UDP socket for Windows
 ///
@@ -25,6 +29,7 @@ use crate::udp::{
 #[derive(Debug)]
 pub struct UdpSocketState {
 	max_gso_segments: AtomicUsize,
+	may_fragment: bool,
 
 	/// Whether the underlying Winsock provider supports IPv4 ECN socket options/control messages.
 	///
@@ -65,7 +70,21 @@ impl UdpSocketState {
 			v6_only == 0
 		};
 
-		let is_ipv4 = family == c_int::from(WinSock::AF_INET) || is_dual_stack;
+		// Binding a dual-stack socket to a specific address narrows it to one family.
+		// Winsock then rejects the other family's options with WSAEINVAL, even though
+		// IPV6_V6ONLY is still off. Before bind, getsockname itself returns WSAEINVAL.
+		let (is_ipv4, is_ipv6) = if is_dual_stack {
+			match socket.0.local_addr() {
+				Ok(local) => {
+					let ip = local.as_socket().ok_or(io::ErrorKind::InvalidData)?.ip().to_canonical();
+					(ip.is_ipv4() || ip.is_unspecified(), ip.is_ipv6())
+				}
+				Err(e) if e.raw_os_error() == Some(WinSock::WSAEINVAL) => (true, true),
+				Err(e) => return Err(e),
+			}
+		} else {
+			(family == c_int::from(WinSock::AF_INET), is_ipv6)
+		};
 
 		// We don't support old versions of Windows that do not enable access to `WSARecvMsg()`
 		let wsa_recvmsg = resolve_wsa_recvmsg(&*socket.0).ok_or_else(|| {
@@ -75,61 +94,88 @@ impl UdpSocketState {
 			)
 		})?;
 
-		// ECN is best-effort on Windows: if the Winsock provider doesn't support these options
-		// (common under Wine/Proton), we disable ECN and keep working.
-		let is_ecn_unsupported = |e: &io::Error| {
-			matches!(
-				e.raw_os_error(),
-				Some(code)
-					if code == WinSock::WSAENOPROTOOPT
-					|| code == WinSock::WSAEOPNOTSUPP
-			)
-		};
-
-		let mut ecn_v4_supported = true;
-		let mut ecn_v6_supported = true;
-
-		if is_ipv4 {
-			set_socket_option(&*socket.0, WinSock::IPPROTO_IP, WinSock::IP_DONTFRAGMENT, OPTION_ON)?;
-
-			set_socket_option(&*socket.0, WinSock::IPPROTO_IP, WinSock::IP_PKTINFO, OPTION_ON)?;
-
-			if let Err(e) = set_socket_option(&*socket.0, WinSock::IPPROTO_IP, WinSock::IP_RECVECN, OPTION_ON) {
-				if is_ecn_unsupported(&e) {
-					ecn_v4_supported = false;
-					debug!("quinn-udp: ECN disabled for IPv4 (IP_RECVECN unsupported): {e}");
-				} else {
-					return Err(e);
-				}
-			}
-		}
-
-		if is_ipv6 {
-			set_socket_option(&*socket.0, WinSock::IPPROTO_IPV6, WinSock::IPV6_DONTFRAG, OPTION_ON)?;
-
-			set_socket_option(&*socket.0, WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO, OPTION_ON)?;
-
-			if let Err(e) = set_socket_option(&*socket.0, WinSock::IPPROTO_IPV6, WinSock::IPV6_RECVECN, OPTION_ON) {
-				if is_ecn_unsupported(&e) {
-					ecn_v6_supported = false;
-					debug!("quinn-udp: ECN disabled for IPv6 (IPV6_RECVECN unsupported): {e}");
-				} else {
-					return Err(e);
-				}
-			}
-		}
-
-		Ok(Self {
+		let mut state = Self {
 			max_gso_segments: AtomicUsize::new(max_gso_segments(&*socket.0)),
-			ecn_v4_supported,
-			ecn_v6_supported,
+			may_fragment: false,
+			ecn_v4_supported: true,
+			ecn_v6_supported: true,
 			wsa_recvmsg,
+		};
+		state.configure(is_ipv4, is_ipv6, |level, name| {
+			set_socket_option(&*socket.0, level, name, OPTION_ON)
+		})?;
+		Ok(state)
+	}
+
+	fn configure(&mut self, ipv4: bool, ipv6: bool, enable: impl Fn(i32, i32) -> io::Result<()>) -> io::Result<()> {
+		// Some providers (including Wine) lack DF or ECN. Packet info is still required.
+		let optional = |level, name, option: &str| match enable(level, name) {
+			Ok(()) => Ok(true),
+			Err(e) if unsupported(&e) => {
+				debug!("{option} unsupported: {e}");
+				Ok(false)
+			}
+			Err(e) => Err(e),
+		};
+		if ipv4 {
+			self.may_fragment = !optional(WinSock::IPPROTO_IP, WinSock::IP_DONTFRAGMENT, "IP_DONTFRAGMENT")?;
+			enable(WinSock::IPPROTO_IP, WinSock::IP_PKTINFO)?;
+			self.ecn_v4_supported = optional(WinSock::IPPROTO_IP, WinSock::IP_RECVECN, "IP_RECVECN")?;
+		}
+		if ipv6 {
+			// On a dual-stack socket, both families must prevent fragmentation for MTU discovery.
+			self.may_fragment |= !optional(WinSock::IPPROTO_IPV6, WinSock::IPV6_DONTFRAG, "IPV6_DONTFRAG")?;
+			enable(WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO)?;
+			self.ecn_v6_supported = optional(WinSock::IPPROTO_IPV6, WinSock::IPV6_RECVECN, "IPV6_RECVECN")?;
+		}
+		Ok(())
+	}
+
+	/// Sends a [`Transmit`], splitting a batch if the driver rejects segmentation offload.
+	pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+		self.send_with(transmit, |t| {
+			send(&socket, t, self.ecn_v4_supported, self.ecn_v6_supported)
 		})
 	}
 
-	/// Sends a [`Transmit`] on the given socket without any additional error handling.
-	pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
-		send(socket, transmit, self.ecn_v4_supported, self.ecn_v6_supported)
+	fn send_with(
+		&self,
+		transmit: &Transmit<'_>,
+		mut send: impl FnMut(&Transmit<'_>) -> io::Result<()>,
+	) -> io::Result<()> {
+		let Some(size) = transmit.effective_segment_size() else {
+			return send(transmit);
+		};
+		if size == 0 {
+			return Err(io::ErrorKind::InvalidInput.into());
+		}
+		// Batches prepared before another send disabled USO still need splitting.
+		if self.max_gso_segments() > 1 {
+			match send(transmit) {
+				Err(e) if unsupported(&e) || e.raw_os_error() == Some(WinSock::WSAEINVAL) => {}
+				result => return result,
+			}
+		}
+		for (i, contents) in transmit.contents.chunks(size).enumerate() {
+			let datagram = Transmit {
+				contents,
+				segment_size: None,
+				..*transmit
+			};
+			if let Err(e) = send(&datagram) {
+				// WouldBlock tells the driver to replay the entire batch, including any
+				// prefix we already sent. Report partial failure as loss instead.
+				if i > 0 && e.kind() == io::ErrorKind::WouldBlock {
+					return Err(io::Error::other(e));
+				}
+				return Err(e);
+			}
+			// A stale source IP can also cause WSAEINVAL. Blame USO only once a send works without it.
+			if i == 0 && self.max_gso_segments.swap(1, Ordering::Relaxed) > 1 {
+				info!("GSO send rejected; halting segmentation offload");
+			}
+		}
+		Ok(())
 	}
 
 	/// Receives datagrams into `bufs`, filling one [`RecvMeta`] per message, and returns how many messages arrived.
@@ -183,14 +229,14 @@ impl UdpSocketState {
 			}
 		}
 
-		let addr = unsafe {
-			let (_, addr) = socket2::SockAddr::try_init(|addr_storage, len| {
+		let (_, addr) = unsafe {
+			socket2::SockAddr::try_init(|addr_storage, len| {
 				*len = size_of_val(&source) as _;
 				ptr::copy_nonoverlapping(&source, addr_storage as _, 1);
 				Ok(())
-			})?;
-			addr.as_socket()
+			})?
 		};
+		let (addr, len) = received_from(&addr, len)?;
 
 		// `MSG_CTRUNC` keeps the datagram with the metadata that fit: losing metadata beats losing
 		// the packet. The iterator below stays within the `Control.len` Winsock returned.
@@ -216,7 +262,13 @@ impl UdpSocketState {
 					if let Some(pktinfo) = unsafe { cmsg.decode::<WinSock::IN_PKTINFO>() } {
 						// Addr is stored in big endian format
 						let ip4 = Ipv4Addr::from(u32::from_be(unsafe { pktinfo.ipi_addr.S_un.S_addr }));
-						dst_ip = Some(ip4.into());
+						// Winsock can return IPv4 packet info alongside a mapped IPv6 peer.
+						// Report both ends in the same family so the reply can reuse them.
+						dst_ip = Some(if addr.is_ipv6() {
+							ip4.to_ipv6_mapped().into()
+						} else {
+							ip4.into()
+						});
 						interface_index = Some(pktinfo.ipi_ifindex);
 					}
 				}
@@ -251,7 +303,7 @@ impl UdpSocketState {
 		meta[0] = RecvMeta {
 			len: len as usize,
 			stride: stride as usize,
-			addr: addr.unwrap(),
+			addr,
 			ecn: EcnCodepoint::from_bits(ecn_bits as u8),
 			dst_ip,
 			interface_index,
@@ -276,19 +328,28 @@ impl UdpSocketState {
 	/// Returns 1 if the platform doesn't support GRO.
 	#[inline]
 	pub fn gro_segments(&self) -> usize {
-		// Arbitrary reasonable value inspired by Linux and msquic
-		64
+		// We leave UDP_RECV_MAX_COALESCED_SIZE disabled (quinn-rs/quinn#2041).
+		1
 	}
 
 	/// Whether transmitted datagrams might get fragmented by the IP layer
 	#[inline]
 	pub fn may_fragment(&self) -> bool {
-		false
+		self.may_fragment
 	}
 }
 
+fn unsupported(e: &io::Error) -> bool {
+	matches!(e.raw_os_error(), Some(WinSock::WSAENOPROTOOPT | WinSock::WSAEOPNOTSUPP))
+}
+
+fn received_from(source: &socket2::SockAddr, len: u32) -> io::Result<(SocketAddr, u32)> {
+	let addr = source.as_socket().ok_or(io::ErrorKind::InvalidData)?;
+	Ok((addr, if addr.port() == 0 { 0 } else { len }))
+}
+
 fn send(
-	socket: UdpSockRef<'_>,
+	socket: &UdpSockRef<'_>,
 	transmit: &Transmit<'_>,
 	ecn_v4_supported: bool,
 	ecn_v6_supported: bool,
@@ -321,7 +382,8 @@ fn send(
 	let mut encoder = unsafe { cmsg::Encoder::new(&mut wsa_msg) };
 
 	if let Some(ip) = transmit.src_ip {
-		let ip = std::net::SocketAddr::new(ip, 0);
+		// Winsock requires IP_PKTINFO for IPv4, including on a dual-stack socket.
+		let ip = SocketAddr::new(ip.to_canonical(), 0);
 		let ip = socket2::SockAddr::from(ip);
 		match ip.family() {
 			WinSock::AF_INET => {

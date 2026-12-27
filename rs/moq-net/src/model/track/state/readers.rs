@@ -294,16 +294,17 @@ impl TrackState {
 	/// The latest group a live join measures from: the live feed's newest group, produced or
 	/// answered. `None` while the cache does not reflect the feed, since an idle copy's
 	/// newest group is only what an ended feed left: a start taken then waits, as on an
-	/// empty track. An idle copy that ends counts from its newest cached group.
+	/// empty track. An idle copy that ends counts from its newest cached group, or from the
+	/// largest its upstream named when no feed brought it any, which a fill then asks for.
 	pub(in crate::model::track) fn latest_live(&self) -> Option<u64> {
 		let edge = match self.data.upstream.feed {
 			Feed::Live { edge, .. } => edge,
 			_ => None,
 		};
 		let floor = self.data.upstream.live_floor.unwrap_or(0);
-		self.data
-			.newest_produced
-			.max(edge)
+		let named = || self.cache.largest().filter(|_| self.is_complete());
+		(self.data.newest_produced.max(edge))
+			.or_else(|| Some(named()?.group))
 			.filter(|&latest| self.readable() && latest >= floor)
 	}
 

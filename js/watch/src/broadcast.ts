@@ -1,13 +1,11 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
-import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { status } from "./flow.ts";
 import { historyWindow, ticksAt } from "./media.ts";
-import { toHang } from "./msf.ts";
 import type { Origin, Sync } from "./sync.ts";
 
 type ReferencedRendition = {
@@ -350,6 +348,12 @@ const hangTimeline: Timeline = (scope, sub) => {
 	return () => consumer.next();
 };
 
+// The synchronous MSF converter reads CMAF init segments. Load it only for MSF catalogs.
+async function decodeMsf(payload: Uint8Array, name: Path.Valid): Promise<Catalog.Root> {
+	const { decode } = await import("./msf.ts");
+	return decode(payload, name);
+}
+
 // MSF carries one catalog per group, whose payload holds no time: keep the frame's timestamp.
 const msfTimeline =
 	(name: Path.Valid): Timeline =>
@@ -361,7 +365,7 @@ const msfTimeline =
 				if (!group) return undefined;
 				try {
 					const frame = await group.readFrame();
-					if (frame) return { value: toHang(Msf.decode(frame.payload), name), at: frame.timestamp };
+					if (frame) return { value: await decodeMsf(frame.payload, name), at: frame.timestamp };
 				} finally {
 					group.close();
 				}
@@ -477,7 +481,7 @@ async function* readMsf(scope: Effect, track: Moq.Track.Consumer, name: Path.Val
 		// A group that fails is that group's gap: the next one carries a whole catalog.
 		const frame = await group.readFrame().catch(() => undefined);
 		group.close();
-		if (frame) yield { catalog: toHang(Msf.decode(frame.payload), name), origin };
+		if (frame) yield { catalog: await decodeMsf(frame.payload, name), origin };
 	}
 }
 
@@ -919,6 +923,7 @@ export class Broadcast {
 	// Apply each catalog `reads` yields until it ends or `scope` reruns, which leaves its catalog to the
 	// read replacing it.
 	#readCatalog(scope: Effect, name: Path.Valid, format: CatalogFormat, reads: Reads): void {
+		const abort = scope.abort;
 		scope.spawn(async () => {
 			let status: Progress = "absent";
 			let received = false;
@@ -926,13 +931,13 @@ export class Broadcast {
 			try {
 				for (;;) {
 					const next = (await scope.race([reads.next()]))?.value;
+					if (abort.aborted) return;
 					// A finished catalog means the publisher ended the broadcast. It keeps serving its tail
 					// until it closes or is withdrawn, which reruns this, so keep playing it, and read
 					// offline once `tail` has nothing left. One that ended empty has nothing to play.
 					if (!next) {
 						finished = received;
-						// A rerun cancelling the read ends it the same way, which says nothing of the publisher.
-						if (!scope.abort.aborted) this.#finished.set(finished);
+						this.#finished.set(finished);
 						break;
 					}
 					received = true;
@@ -951,7 +956,7 @@ export class Broadcast {
 					console.debug("catalog subscription ended", this.in.name.peek(), err);
 				else console.error("error fetching catalog", this.in.name.peek(), err);
 			} finally {
-				if (!finished && !scope.abort.aborted) {
+				if (!finished && !abort.aborted) {
 					this.#raw.set(undefined);
 					this.#place(undefined);
 					this.#progress.set(status);

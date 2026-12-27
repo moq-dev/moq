@@ -419,8 +419,8 @@ impl Pending {
 ///
 /// Yielded by [`Server::accept`], classified by the stream id's `m=` mode.
 /// Inspect [`resource`](Self::resource) / [`stream_id`](Self::stream_id), then
-/// match to authorize the right direction. Dropping it without accepting or
-/// rejecting drops the connection.
+/// [`reject`](Self::reject), [`handshake_encryption`](Self::handshake_encryption),
+/// or match to handle each direction separately. Dropping it drops the connection.
 #[non_exhaustive]
 pub enum Request {
 	/// A client pushing media in (OBS, ffmpeg). Ingest it with [`Publish::accept`].
@@ -453,6 +453,35 @@ impl Request {
 			Request::Play(r) => r.peer(),
 		}
 	}
+
+	/// Reject either direction with a verdict the caller can distinguish on the wire.
+	pub async fn reject(self, reason: Reject) -> Result<()> {
+		match self {
+			Self::Publish(publish) => publish.reject(reason).await,
+			Self::Play(play) => play.reject(reason).await,
+		}
+	}
+
+	/// Complete the handshake in the requested direction, in plaintext for `None`.
+	///
+	/// Returns [`Error::Refused`](crate::Error::Refused) if the caller's encryption does
+	/// not match or its AES key is shorter than [`Encryption::key_size`].
+	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Connected> {
+		match self {
+			Self::Publish(publish) => publish.handshake_encryption(encryption).await.map(Connected::Publish),
+			Self::Play(play) => play.handshake_encryption(encryption).await.map(Connected::Play),
+		}
+	}
+}
+
+/// A [`Request`] whose handshake completed. Serve it without specifying encryption again,
+/// or drop it to close the connection.
+#[non_exhaustive]
+pub enum Connected {
+	/// Receive the caller's media with [`Published::serve`].
+	Publish(Published),
+	/// Send media to the caller with [`Played::serve`].
+	Play(Played),
 }
 
 /// A pending SRT publish (contribution), waiting on the caller to authorize it.

@@ -173,7 +173,7 @@ fn a_scaled_shape_keeps_its_color_at_a_transparent_edge() {
 }
 
 /// The box around the pixels that `shows`, as left, top, right, bottom.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(macos_screen, windows_screen))]
 fn bounds(size: Size, shows: impl Fn(u32, u32) -> bool) -> Option<[u32; 4]> {
 	(0..size.height)
 		.flat_map(|y| (0..size.width).map(move |x| (x, y)))
@@ -187,7 +187,7 @@ fn bounds(size: Size, shows: impl Fn(u32, u32) -> bool) -> Option<[u32; 4]> {
 /// Assert that `pointer` covers the pixels that `drawn`, a frame with the cursor
 /// in it, changes in `bare`, the same frame without. Changes far from the
 /// pointer belong to the desktop.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(macos_screen, windows_screen))]
 pub(in crate::capture) fn assert_reported_where_drawn(bare: &crate::Frame, drawn: &crate::Frame, pointer: &Pointer) {
 	let size = bare.size();
 	assert_eq!(drawn.size(), size);

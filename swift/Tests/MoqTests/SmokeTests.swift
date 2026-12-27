@@ -274,6 +274,8 @@ final class SmokeTests: XCTestCase {
             accepted.request.peerImplementation?.hasPrefix("app/1.0 moq-swift/") == true,
             "\(String(describing: accepted.request.peerImplementation))")
         let peer = accepted.session
+        XCTAssertEqual(session.transport, accepted.request.transport)
+        XCTAssertEqual(peer.transport, accepted.request.transport)
 
         // Ending both sessions ends any wait below, so a grant that never arrives fails
         // rather than hangs.

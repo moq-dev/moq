@@ -16,6 +16,8 @@ hang = { path = "../../rs/hang", features = ["async"] }
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-archive = { path = "../../rs/moq-archive" }
 moq-audio = { path = "../../rs/moq-audio" }
+moq-hls = { path = "../../rs/moq-hls" }
+moq-json = { path = "../../rs/moq-json", features = ["async"] }
 moq-mux = { path = "../../rs/moq-mux", features = ["async"] }
 moq-net = { path = "../../rs/moq-net", features = ["async"] }
 moq-relay = { path = "../../rs/moq-relay" }

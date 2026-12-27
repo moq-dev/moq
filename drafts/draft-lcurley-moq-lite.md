@@ -140,6 +140,9 @@ Endpoints do not wait for peer `SETUP` before opening other streams; opening an 
 | 3  | QMux over TCP/TLS   | `qmux-VV.moq-lite-xx` (TLS ALPN)       | QMux Record {{qmux}}        |
 | 4  | QMux over WebSocket | `qmux-VV.moq-lite-xx` (`Sec-WebSocket-Protocol`) | WebSocket binary message {{qmuxws}} |
 
+Bindings 3 and 4 can offer `qmux-02.moq-lite-07` before `qmux-01.moq-lite-07` to prefer support for `RESET_STREAM_AT`.
+Binding 4 can also offer `qmux-00.moq-lite-07` for compatibility.
+
 Datagrams ({{datagrams}}) are available on any binding whose transport negotiated them; otherwise publishers MUST NOT send datagrams and subscribers SHOULD NOT open a Datagrams Stream.
 Bindings 3 and 4 negotiate them with a nonzero `max_datagram_frame_size`, on `qmux-01` and later only.
 There, a datagram written to the underlying connection is delivered reliably and in order, so loss comes only from endpoints dropping queued datagrams, such as under backpressure.
@@ -428,11 +431,11 @@ Subscribers MUST tolerate gaps and out-of-order Group arrival.
 Only Groups reached via a live join (`Live` or `Joined` Anchor) expire for subscriber staleness under the largest `Max Age` of covering live joins; Groups covered by any history Range (`None`, `Time`, or `Position` Start) never expire for subscriber staleness and are bounded only by `Publisher Max Age`.
 A Group already in flight when an update stops covering it uses the widest remaining Range limit (unlimited if any history Range exists).
 
-A Group never expires until its **successor** (the next higher-start non-reset Group at this hop) has arrived; the latest Group never expires.
-A superseded Group expires when either age `>= Max Age`:
+A Group never expires until its **successor** (the next higher-start non-reset Group at this hop) has arrived, or until upstream reports a later `Largest Group` in `SUBSCRIBE_START` on a timed Track; the latest Group never expires.
+Such a Group expires when either age `>= Max Age`:
 
-- **Timestamp age** is the newest frame timestamp of the latest nonempty Group minus the Group's reach. A whole Group's reach is its `End` from `GROUP_END`. For any other Group or a gap, use the lowest frame timestamp known at this hop in any higher non-reset Group, including a partial copy. With no such frame or on a scale-less Track, there is no timestamp age.
-- **Arrival age**: wall time elapsed since the Group's successor arrived at this hop.
+- **Timestamp age** is the newest frame timestamp of the latest nonempty Group, or the start of the reported `Largest Group` when later and not skipped, minus the Group's reach. A whole Group's reach is its `End` from `GROUP_END`. For any other Group or a gap, use the lowest frame timestamp known at this hop in any higher non-reset Group, including a partial copy. With no such frame or on a scale-less Track, there is no timestamp age.
+- **Arrival age**: wall time elapsed since the Group's successor arrived at this hop. A reported `Largest Group` starts none.
 
 When a Group expires, the publisher resets its [Group Stream](#group-stream) with `OLD` (even after sending an unacknowledged `GROUP_END` to free flow control), or accounts for it on the Subscribe Stream per {{subscribe-drop}}.
 A subscriber that already read the complete Group through `GROUP_END` + `FIN` keeps it unaffected: the reset arrives too late to cut it.
@@ -1180,7 +1183,7 @@ This document has no IANA actions.
 - Replaced `SUBSCRIBE_DROP.Error Code` with `SUBSCRIBE_DROP` (subscription-scoped, uncached), `SUBSCRIBE_SKIP` (permanent, cached, plus `SKIP = 0x3A` stream reset), and `SUBSCRIBE_OLD` (carrying finite `Max Age` in ms), and specified `RESET_STREAM_AT` / WebTransport and `STOP_SENDING(EVICTED)` accounting rules.
 - Replaced group datagrams with separate datagram Tracks (`0x9`: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed solely by `Timestamp`.
 - Reworked `FRAME` framing: `Payload Length` (`len + 1`, `0` = `GROUP_END`), unsigned non-decreasing `Timestamp Delta` (omitted on frame 0 and scale-less Tracks; transport timestamp is presentation or decode order per payload format, removing relay timestamp raising), and optional `Inflated Size`.
-- Bound timestamp age for incomplete Groups and gaps by the lowest known frame timestamp in any higher Group.
+- Bound timestamp age for incomplete Groups and gaps by the lowest known frame timestamp in any higher Group, and measured it against the reported `Largest Group` before that Group arrives.
 - Deprecated the `Live` Anchor's `Min Age`: `Max Age` alone places a live join, and `Min Age` is `0 ms` only beside a `Max Age` of `0 ms`. `moq-lite-08` removes the field.
 - Added arrival-age expiration (sole metric when scale-less), kept live-join `Max Age` from moving the join start, and reset expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
 - Dropped the condition that a relay settle a reader with an upstream `SUBSCRIBE_OLD` only when its Ranges cover every Group above the named start.

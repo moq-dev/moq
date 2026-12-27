@@ -168,7 +168,7 @@ pub(super) struct SubStream {
 	pub(super) wanted: Option<u64>,
 	/// A newer wanted group held until the live joins out when it was first seen are answered.
 	pub(super) held: Option<HeldRefresh>,
-	/// Whether [`Self::fed`] may have changed since the last [`track::Producer::set_fed`].
+	/// Whether [`Self::fed`] may have changed since the last [`track::Producer::set_fed_beside`].
 	pub(super) fed_dirty: bool,
 	/// Until the publisher's first response, what the source must still hold: a SUBSCRIBE
 	/// without an identity resolves whichever one wins the path when it arrives, so one
@@ -369,6 +369,15 @@ impl SubStream {
 		}
 	}
 
+	/// Whether the publisher holds back where the live join or time start of `range` falls, having
+	/// answered a range asked after it. It waits on an open group below, or a group yet to come,
+	/// for as long as that takes, which no other read may wait out.
+	fn withheld(&self, id: u64, range: &lite::Range) -> bool {
+		matches!(range.start, Some(lite::Anchor::Live { .. } | lite::Anchor::Time(_)))
+			&& !self.starts.contains_key(&id)
+			&& self.starts.last_key_value().is_some_and(|(&answered, _)| answered > id)
+	}
+
 	/// Where each bounded range delivers, as its reported start resolved it, up to its end.
 	/// `None` when a range is open, or nothing says yet where one starts.
 	fn spans(&self) -> Option<Vec<std::ops::Range<u64>>> {
@@ -427,15 +436,37 @@ impl SubStream {
 	/// The groups the demand's ranges feed the copy, each from where it delivers, or from the
 	/// oldest while nothing says yet, so a read of history waits for the feed rather than ask
 	/// a fill for a group it may still deliver. An absolute floor feeds from itself: a group
-	/// created below the first served one still arrives.
+	/// created below the first served one still arrives. So does a time not placed yet: its
+	/// publisher may answer only once a later group lands, which a read below it can't wait for.
+	/// One the publisher [withholds](Self::withheld) feeds nothing; see [`Self::unplaced`].
 	pub(super) fn fed(&self) -> track::Fed {
+		track::Fed::Groups(self.delivers(false))
+	}
+
+	/// The groups the demand's [withheld](Self::withheld) ranges may still deliver, each from
+	/// the lowest it could start at: no read waits for them, but the publisher owes them.
+	pub(super) fn unplaced(&self) -> rangemap::RangeSet<u64> {
+		self.delivers(true)
+	}
+
+	/// The groups the demand's ranges deliver, only those the publisher [withholds](Self::withheld)
+	/// or only the rest.
+	fn delivers(&self, withheld: bool) -> rangemap::RangeSet<u64> {
 		let mut groups = rangemap::RangeSet::new();
 		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
+			if self.withheld(id, range) != withheld {
+				continue;
+			}
 			let start = match range.start {
 				Some(lite::Anchor::Absolute(start)) => start.group,
-				_ => match self.range_start(id, range).unwrap_or(Some(0)) {
-					Some(start) => start,
-					None => continue,
+				_ => match self.range_start(id, range) {
+					Some(Some(start)) => start,
+					Some(None) => continue,
+					None => match range.start {
+						Some(lite::Anchor::Time(time)) => time,
+						Some(lite::Anchor::Joined { at, .. }) => at.group,
+						_ => 0,
+					},
 				},
 			};
 			let end = match range.end {
@@ -446,7 +477,7 @@ impl SubStream {
 				groups.insert(start..end);
 			}
 		}
-		track::Fed::Groups(groups)
+		groups
 	}
 
 	/// The groups the live range `id` asks for a fill, `None` for one of the demand's.
@@ -456,7 +487,10 @@ impl SubStream {
 		}
 		let range = self.live.get(id)?;
 		match (range.start, range.end) {
-			(Some(lite::Anchor::Absolute(start)), Some(lite::Anchor::Absolute(end))) => {
+			(
+				Some(lite::Anchor::Absolute(start) | lite::Anchor::Joined { at: start, .. }),
+				Some(lite::Anchor::Absolute(end)),
+			) => {
 				let stop = match end.frame {
 					0 => end.group,
 					_ => end.group.saturating_add(1),
@@ -570,7 +604,8 @@ impl SubStream {
 		}
 		let (edit, added) = self.live.edit_keyed(&keyed, kind_of)?;
 		let live = &self.live;
-		self.starts.retain(|id, _| live.get(*id).is_some());
+		let last = self.starts.last_key_value().map(|(&id, _)| id);
+		self.starts.retain(|id, _| Some(*id) == last || live.get(*id).is_some());
 		self.join_budgets.retain(|id, _| live.get(*id).is_some());
 		if self.started.is_some() {
 			self.fill_ids.retain(|id| live.get(*id).is_some());
@@ -838,7 +873,13 @@ impl TrackServe {
 				let count = demand_ranges.len() + asks.len() + fills.groups.iter().count();
 				let fields = self.subscribe_fields(demand.as_ref().unwrap_or(&FillAsk::subscription()));
 				let budget = fit::Budget::new(self.subscriber.version, fields, next, count);
-				let (mut demand_ranges, groups) = fit::fit(demand_ranges, &fills.groups, &range_fills.avoid(), budget)?;
+				let (mut demand_ranges, groups) = fit::fit(
+					demand_ranges,
+					&fills.groups,
+					fills.max_delay(),
+					&range_fills.avoid(),
+					budget,
+				)?;
 				// A fill's range starting past its run speaks only while that run is asked whole.
 				range_fills.retire_skipped(&groups);
 				// The probes the readers' asks need, as many as fit beside the rest: those left out
@@ -1022,7 +1063,7 @@ impl TrackServe {
 					} else if active.stream.writer.is_flushed() {
 						// A FIN would cut short an update still waiting on credit: dropping the
 						// stream resets it instead.
-						let _ = active.stream.writer.finish();
+						let _ = active.stream.writer.finish_and_release();
 					}
 					tracing::debug!(track = %self.name, "subscribe canceled (idle)");
 				}
@@ -1126,7 +1167,7 @@ impl TrackServe {
 		if self.subscriber.version.has_ranges() {
 			let fields = self.subscribe_fields(&request.subscription);
 			let budget = fit::Budget::new(self.subscriber.version, fields, 0, request.ranges.len());
-			request.ranges = fit::fit(request.ranges, &Default::default(), &Default::default(), budget)?.0;
+			request.ranges = fit::fit(request.ranges, &Default::default(), None, &Default::default(), budget)?.0;
 		}
 		let establish = self.register(request, None);
 		Ok(Some(Pipelined {

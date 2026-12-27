@@ -3,14 +3,18 @@ name = "moq-hls"
 description = "HLS and DASH gateway for Media over QUIC"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.4"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
 keywords = ["hls", "dash", "moq", "media", "cmaf"]
 categories = ["multimedia", "network-programming", "web-programming"]
+
+[package.metadata.docs.rs]
+features = ["async", "server"]
 
 [features]
 # Enable the in-flight fetch probe only in test and benchmark builds.
@@ -19,17 +23,18 @@ default = ["server"]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
 _fuzz = ["async", "moq-mux/_fuzz", "dep:m3u8-rs", "dep:tempfile"]
 # The import and export gateways, which drive HTTP fetches and background watchers as async code.
-async = ["kio/async", "moq-mux/async", "dep:moq-crypto", "moq-crypto/provider"]
-server = ["async", "dep:axum", "dep:http-body"]
+async = ["dep:kio", "moq-mux/async", "dep:moq-crypto", "moq-crypto/provider", "dep:reqwest", "dep:rind", "dep:tokio"]
+server = ["async", "dep:axum", "dep:futures-util", "dep:http-body"]
 
 [dependencies]
 # Only needed by the HTTP export server (gated by `server`).
 axum = { workspace = true, optional = true }
 bytes = { workspace = true }
+futures-util = { workspace = true, features = ["std"], optional = true }
 hang = { workspace = true }
 http-body = { workspace = true, optional = true }
 humantime = { workspace = true }
-kio = { workspace = true, features = ["runtime"] }
+kio = { workspace = true, features = ["async", "runtime"], optional = true }
 # Reads back the playlists the fuzz harness exports (gated by `_fuzz`).
 m3u8-rs = { version = "6", optional = true }
 moq-crypto = { workspace = true, optional = true }
@@ -37,14 +42,14 @@ moq-mux = { workspace = true }
 moq-net = { workspace = true }
 percent-encoding = { workspace = true }
 rand = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-no-provider", "gzip"] }
-rind = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-no-provider", "gzip"], optional = true }
+rind = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The fuzz harness's scratch directory (gated by `_fuzz`).
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"], optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
 

@@ -858,25 +858,6 @@ impl Window {
 		placed.chain(unplaced)
 	}
 
-	/// Whether group `key` is read through ranges that end alone: the window ends, or every placed
-	/// span reading it does. A range not placed yet reads nothing until it is, so it neither
-	/// counts nor exempts.
-	pub fn reads_bounded(&self, key: u64) -> bool {
-		if self.end().is_some() {
-			return true;
-		}
-		let mut covered = false;
-		for span in self.spans.values() {
-			if span.groups.as_ref().is_some_and(|groups| groups.contains(&key)) {
-				if span.end.is_none() {
-					return false;
-				}
-				covered = true;
-			}
-		}
-		covered
-	}
-
 	/// Look up each requested range once for all streaming groups. A pending join
 	/// provisionally covers everything through its end until its placement arrives.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
@@ -1739,6 +1720,8 @@ fn live(range: &Range, latest: Option<u64>, holdings: &impl Holdings) -> Placed 
 		// Nothing says yet which group the rest are judged against, unless every one is wanted.
 		_ if range.budget() < Duration::MAX && holdings.awaits_latest(range.end) => Placed::Reaching,
 		Reach::Unknown => Placed::Reaching,
+		// An ended copy without a group asks its upstream for the final one: none is coming.
+		Reach::Held(_) if latest.is_none() && holdings.awaits_latest(range.end) => Placed::Reaching,
 		Reach::Held(_) if latest.is_none() => Placed::Pending,
 		Reach::Held(oldest) => Placed::At(oldest.unwrap_or(0), oldest.is_some()),
 	}

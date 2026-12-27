@@ -75,15 +75,15 @@ impl Refusals {
 			auth::Error::Unenforced { tier, label, .. } => (tier, label),
 			_ => return self.record(err.into(), request),
 		};
-		// A refusal only counts: one naming a tier or label invalid as a path counts
-		// under the default instead.
+		// A refusal must not spend a slot needed for a later grant. An unknown tier
+		// counts under the default, keeping the decider's label.
 		let tier = crate::configured_tier(tier.clone()).unwrap_or_default();
 		let label = label
 			.as_deref()
 			.and_then(|label| Path::new(label).ok())
 			.unwrap_or_default();
 		self.registry
-			.tier(tier)
+			.refusal_tier(tier)
 			.refuse(moq_net::stats::Refusal::new(label, err.into()).with_endpoint(endpoint(request)));
 	}
 	pub(crate) fn snapshot(&self) -> moq_net::stats::Refusals {
@@ -106,6 +106,7 @@ mod tests {
 	#[test]
 	fn typed_refusals_keep_only_decider_attribution() {
 		let registry = Registry::new(Default::default());
+		registry.try_tier(Tier::new(Path::from_static("edge"))).unwrap();
 		let refusals = Refusals::new(&registry);
 		let request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
 		for reason in [
@@ -144,6 +145,27 @@ mod tests {
 		assert!(report.sessions.is_empty());
 		assert_eq!(refusals.count(RefusalKind::Expired), 12);
 		assert_eq!(refusals.count(RefusalKind::Limit), 12);
+	}
+
+	#[test]
+	fn refusals_never_reserve_tiers() {
+		let mut config = moq_net::stats::Config::new();
+		config.max_tiers = 1;
+		let registry = Registry::new(config);
+		let refusals = Refusals::new(&registry);
+		let request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
+		for tier in ["before", "after", "edge"] {
+			let mut refusal = moq_auth::Refusal::default();
+			refusal.tier = Some(tier.into());
+			refusals.record_auth(&auth::Error::Refused(refusal), &request);
+			registry.try_tier(Tier::new(Path::from_static("edge"))).unwrap();
+		}
+		let rows = registry.snapshot().sessions();
+		assert_eq!(rows.len(), 2);
+		assert_eq!(rows[0].0.as_str(), "");
+		assert_eq!(rows[0].1.sessions_refused.refused, 2);
+		assert_eq!(rows[1].0.as_str(), "edge");
+		assert_eq!(rows[1].1.sessions_refused.refused, 1);
 	}
 
 	/// Nothing prunes a private registry, so it keeps one entry whatever names

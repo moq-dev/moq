@@ -519,6 +519,55 @@ async function guardedPlayback(
 	};
 }
 
+describe("Decoder teardown races", () => {
+	// Sweep the microtasks from the input change through selection, promotion and active effects.
+	async function ticks(count: number) {
+		for (let i = 0; i < count; i++) await Promise.resolve();
+	}
+
+	it("releases the codec when disabled during promotion", async () => {
+		using _clock = manualAt(1000);
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds: new Feeds() });
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			for (let offset = 0; offset < 20; offset++) {
+				playback.enabled.set(true);
+				await ticks(offset);
+				playback.enabled.set(false);
+				await yieldNow();
+				expect(playback.closed.size, `offset ${offset}`).toBe(playback.codecs.peek());
+			}
+			expect(playback.codecs.peek()).toBeGreaterThan(1);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("keeps the frame and timestamp clear when a picture lands during deselection", async () => {
+		using _clock = manualAt(1000);
+		for (let offset = 0; offset < 20; offset++) {
+			const feeds = new Feeds();
+			feeds.push(0, sample(1n, 100_000));
+			const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds });
+			try {
+				const { out } = playback.decoder;
+				await waitFor(out.timestamp, (value) => value !== undefined);
+				playback.catalog.set({ video: { renditions: {} } });
+				await ticks(offset);
+				playback.emit(200_000, 0);
+				await yieldNow();
+				expect(out.frame.peek(), `offset ${offset}`).toBeUndefined();
+				expect(out.timestamp.peek()).toBeUndefined();
+				expect(playback.pictures.filter((picture) => !picture.closed)).toEqual([]);
+				expect(playback.closed.size).toBe(playback.codecs.peek());
+			} finally {
+				playback.close();
+			}
+		}
+	});
+});
+
 it("clones paced frames only for attached readers, independently of the renderer", async () => {
 	const playback = await guardedPlayback("legacy", [sample(0n, 0)]);
 	const effect = new Effect();

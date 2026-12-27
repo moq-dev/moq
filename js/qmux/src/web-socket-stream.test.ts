@@ -51,8 +51,8 @@ class FakeWebSocket implements WebSocketLike {
 	message(data: unknown) {
 		this.onmessage?.({ data });
 	}
-	error() {
-		this.onerror?.({});
+	error(event: unknown = {}) {
+		this.onerror?.(event);
 	}
 	fireClose(code = 1000, reason = "") {
 		this.readyState = 3;
@@ -226,6 +226,76 @@ describe("WebSocketStream ponyfill", () => {
 		await expect(wss.opened).rejects.toThrow();
 	});
 
+	test("error before open preserves the underlying error and code", async () => {
+		const cause = Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" });
+		const source = Object.assign(new Error("fetch failed"), { cause });
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.error(new ErrorEvent("error", { error: source }));
+
+		const error = (await wss.opened.catch((error: unknown) => error)) as Error;
+		expect(error.message).toBe("WebSocket connection error: fetch failed (connect failed (ECONNREFUSED))");
+		expect(error.cause).toBe(source);
+	});
+
+	test("error details do not leak a URL query into the error or cause", async () => {
+		const wss = new WebSocketStream("wss://relay.example/Luke's-room(1)?jwt=SECRET", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.error(
+			new ErrorEvent("error", {
+				error: new Error("WebSocket connection to 'wss://relay.example/Luke's-room(1)?jwt=SECRET' failed"),
+			}),
+		);
+
+		const error = (await wss.opened.catch((error: unknown) => error)) as Error;
+		expect(error.message).toBe("WebSocket connection error: WebSocket connection to 'wss://relay.example' failed");
+		expect((error.cause as Error).message).not.toContain("SECRET");
+	});
+
+	test("error before open uses an ErrorEvent message", async () => {
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.error(new ErrorEvent("error", { message: "certificate has expired" }));
+
+		await expect(wss.opened).rejects.toThrow("WebSocket connection error: certificate has expired");
+	});
+
+	test("error before open uses the opaque browser fallback", async () => {
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.error(new Event("error"));
+
+		const error = (await wss.opened.catch((error: unknown) => error)) as Error;
+		expect(error.message).toBe("WebSocket connection error");
+	});
+
+	test("error before open keeps the empty built-in WebSocket fallback", async () => {
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.error(new ErrorEvent("error", { error: new TypeError(), message: "" }));
+
+		const error = (await wss.opened.catch((error: unknown) => error)) as Error;
+		expect(error.message).toBe("WebSocket connection error");
+	});
+
+	test("close before open preserves the close code and reason", async () => {
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.onclose?.({ code: 4001, reason: "unauthorized" });
+
+		const error = (await wss.opened.catch((error: unknown) => error)) as Error;
+		expect(error.message).toBe("WebSocket closed (code 4001: unauthorized)");
+	});
+
+	test("close without code or reason reports abnormal close code", async () => {
+		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
+		const ws = FakeWebSocket.last as FakeWebSocket;
+		ws.onclose?.({});
+
+		const error = (await wss.opened.catch((error: unknown) => error)) as Error;
+		expect(error.message).toBe("WebSocket closed (code 1006)");
+	});
+
 	test("close() guards invalid WebSocket close codes", async () => {
 		const wss = new WebSocketStream("wss://x", { webSocket: ctor });
 		const ws = FakeWebSocket.last as FakeWebSocket;
@@ -250,13 +320,18 @@ describe("WebSocketStream ponyfill", () => {
 	});
 
 	test("writes reject once the peer closes or the socket errors", async () => {
-		for (const end of [(ws: FakeWebSocket) => ws.fireClose(1000, "bye"), (ws: FakeWebSocket) => ws.error()]) {
+		for (const [end, expected] of [
+			[(ws: FakeWebSocket) => ws.fireClose(1000, "bye"), "WebSocket closed (code 1000: bye)"],
+			[(ws: FakeWebSocket) => ws.error(), undefined],
+		] as const) {
 			const wss = new WebSocketStream("wss://x", { webSocket: ctor });
 			const ws = FakeWebSocket.last as FakeWebSocket;
 			ws.open();
 			const writer = (await wss.opened).writable.getWriter();
 			end(ws);
-			await expect(writer.write(new Uint8Array(1))).rejects.toThrow();
+			const write = writer.write(new Uint8Array(1));
+			if (expected) await expect(write).rejects.toThrow(expected);
+			else await expect(write).rejects.toThrow();
 			expect(ws.sent).toHaveLength(0);
 		}
 	});

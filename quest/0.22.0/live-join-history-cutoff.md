@@ -12,7 +12,7 @@ Boundaries:
 
 ## Plan
 
-Decided (triage of [moq-dev/moq#13813](https://github.com/moq-dev/moq/issues/13813)): ✅ fix live-join placement at the `moq-net` / `js/net` track and history-handler layer rather than adding a `moq-hls` explicit time-start workaround or folding into [max-age-refetch-and-cold-copy](/quest/0.22.0/max-age-refetch-and-cold-copy.md).
+Decided (triage of [moq-dev/moq#13813](https://github.com/moq-dev/moq/issues/13813)): ✅ fix live-join placement at the `moq-net` / `js/net` track and history-handler layer rather than adding a `moq-hls` explicit time-start workaround or folding into max-age-refetch-and-cold-copy.
 
 ### Root cause and culprit PR
 
@@ -54,7 +54,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#13813](https://github.com/moq-dev/moq/issues/13813)
-
-## Related
-
-- [Enforce Max Age on refetched time-keyed groups and cold copies](/quest/0.22.0/max-age-refetch-and-cold-copy.md) - touches overlapping live-window staleness and history-refill paths in `rs/moq-net` and `js/net`

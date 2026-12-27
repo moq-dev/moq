@@ -79,9 +79,17 @@ pub(in crate::model) struct Spans {
 	/// neighbors; one at or below it may have lost its lower bound. One entry, so nothing
 	/// grows with the cache.
 	evicted: Option<(u64, Span)>,
+	/// Whether keys are sequence numbers, which say nothing of where a group starts (see
+	/// [`super::upstream::Upstream::starts_at_keys`]).
+	sequenced: bool,
 }
 
 impl Spans {
+	/// Take each key as a sequence number rather than its group's start.
+	pub(in crate::model) fn sequenced(&mut self) {
+		self.sequenced = true;
+	}
+
 	/// Where group `key`, checked by `rule`, must start and the starts above it its frames and
 	/// end stay below: the nearest checked spans cached on either side, since groups land out of
 	/// key order, and the eviction watermark. A group at or below the watermark is late: its floor may be
@@ -99,18 +107,21 @@ impl Spans {
 					.map(|(_, span)| span.start),
 			),
 		};
+		let proven = (!self.sequenced).then_some(key);
 		match self.evicted {
 			// The evicted group itself, fetched again, starts where it did.
 			Some((evicted, _)) if key == evicted => Neighbors {
 				floor: below,
 				ceiling: above,
 				late: true,
+				proven,
 				rule,
 			},
 			Some((evicted, span)) if key < evicted => Neighbors {
 				floor: below,
 				ceiling: Some(above.map_or(span.start, |above| above.min(span.start))),
 				late: true,
+				proven,
 				rule,
 			},
 			Some((_, span)) => {
@@ -119,6 +130,7 @@ impl Spans {
 					floor: Some(below.map_or(next, |below| below.max(next))),
 					ceiling: above,
 					late: false,
+					proven,
 					rule,
 				}
 			}
@@ -126,6 +138,7 @@ impl Spans {
 				floor: below,
 				ceiling: above,
 				late: false,
+				proven,
 				rule,
 			},
 		}
@@ -223,6 +236,8 @@ pub(in crate::model) struct Neighbors {
 	ceiling: Option<u64>,
 	/// At or below the eviction watermark, where the floor may have been evicted.
 	late: bool,
+	/// The start the group's key proves on its own, `None` where keys are sequence numbers.
+	proven: Option<u64>,
 	/// How the group is checked.
 	rule: Rule,
 }
@@ -239,6 +254,7 @@ impl Neighbors {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		Ok(match self.late {
+			true if self.proven == Some(start) => group::Origin::Verified,
 			true => group::Origin::Unverified,
 			false => group::Origin::Bound,
 		})

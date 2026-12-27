@@ -33,21 +33,25 @@ impl Network {
 
 	/// Bind a caller's socket for `remote`: any port on the host, or the simulated host's address.
 	pub async fn bind_caller(&self, remote: SocketAddr) -> io::Result<Socket> {
-		let local: SocketAddr = match self {
-			Self::Host => match remote {
-				SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
-				SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-			},
-			#[cfg(feature = "_sim")]
-			Self::Sim(sim) => sim.bind,
+		#[cfg(feature = "_sim")]
+		if let Self::Sim(sim) = self {
+			return self.bind(sim.bind).await;
+		}
+		let local: SocketAddr = match remote {
+			SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+			SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
 		};
-		self.bind(local).await
+		Ok(Socket::Host(tokio::net::UdpSocket::bind(local).await?))
 	}
 
 	/// Bind `addr`, resolving a `:0` port.
 	pub async fn bind(&self, addr: SocketAddr) -> io::Result<Socket> {
 		match self {
-			Self::Host => Ok(Socket::Host(tokio::net::UdpSocket::bind(addr).await?)),
+			Self::Host => {
+				let socket = kuic_sock::bind::udp(kuic_sock::bind::Udp::new(addr))?;
+				socket.set_nonblocking(true)?;
+				Ok(Socket::Host(tokio::net::UdpSocket::from_std(socket)?))
+			}
 			#[cfg(feature = "_sim")]
 			Self::Sim(sim) => sim.network.bind(addr).map(Socket::Sim),
 		}

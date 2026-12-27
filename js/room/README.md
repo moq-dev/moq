@@ -1,5 +1,5 @@
 <p align="center">
-	<img height="128px" src="https://github.com/moq-dev/moq/blob/main/.github/logo.svg" alt="Media over QUIC">
+	<img height="128px" src="https://raw.githubusercontent.com/moq-dev/moq/main/.github/logo.svg" alt="Media over QUIC">
 </p>
 
 # @moq/room
@@ -24,14 +24,14 @@ bun add @moq/room
 
 ## Token
 
-Sign with [`@moq/auth`](../auth). `root` is the room, `subscribe: [""]` subscribes to everyone, `publish: ["<identity>"]` so a participant cannot publish at someone else's paths.
+Sign with [`@moq/auth`](https://www.npmjs.com/package/@moq/auth). `root` is the room, `subscribe: [""]` subscribes to everyone, `publish: ["<identity>"]` so a participant cannot publish at someone else's paths.
 
 ```ts
 import { claims } from "@moq/room";
 import { Key } from "@moq/auth";
 
 const token = await Key.sign(key, claims("meet/demo", "alice"));
-// Dial https://relay.example.com/meet/demo?jwt=<token>
+// On the client, dial https://relay.example.com/meet/demo with tokens: [token].
 ```
 
 On a public prefix (`anon/`), skip the token and dial that path directly.
@@ -66,7 +66,9 @@ const room = new Room({ origin: connection.origin, viewers: connection.viewers, 
 // the playing timestamps and receive stats.
 ```
 
-`Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
+Both broadcasts default to `onDemand: "retain"`. Video encodes while published, so late viewers can fetch recent frames. Audio retains raw samples until someone listens. Set `onDemand` to `"off"` to encode both continuously or `"all"` to encode video only when watched. These modes leave capture open. Override either broadcast with `camera.onDemand` or `screen.onDemand`.
+
+For example, pass `screen: { onDemand: "all", video: { renditions: { slides: { frameRate: 15 } } } }` to `Local` for a single on-demand video track. The map replaces `video/hd` (1080p) and `video/sd` (540p). The picker requests at most 1920×1080 and prefers 30 fps unless you provide `screen.video.constraints`. See the [three-rendition example](https://moq.dev/lib/js/room#screen-sharing-and-on-demand-encoding).
 
 A browser can fail to encode video while the device itself stays live. `local.camera.error` and `local.screen.error` report the failure, and their `retry()` restarts the failed renditions without reopening the device.
 
@@ -118,6 +120,6 @@ const event = await consumer.next(); // { value: push, pop, or skip, at: when it
 // Call producer.close() and consumer.close() when done.
 ```
 
-A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](../../demo/web/src/meet.html).
+A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.html).
 
 Room members start unmuted, like `@moq/watch`'s `Player`; call `member.muted.set(true)` to silence one. Chat uses uncompressed JSON strings, a retained ten-second window with push/pop/skip events; it is not compatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.

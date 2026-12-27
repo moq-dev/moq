@@ -1,6 +1,6 @@
 //! Tokio/epoll baseline for UDP receive batching and send GSO on Linux.
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[expect(clippy::disallowed_methods, reason = "a stalled burst fails on the host clock")]
 mod linux {
 	use std::fmt;
@@ -326,19 +326,19 @@ mod linux {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use linux::{Config, Pair, TOTAL_BYTES};
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 use swole::bench;
 
 /// A socket pair and the current-thread runtime that drives it.
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 struct Epoll {
 	pair: Pair,
 	runtime: tokio::runtime::Runtime,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 fn epoll(config: Config) -> Epoll {
 	let runtime = tokio::runtime::Builder::new_current_thread()
 		.enable_io()
@@ -351,7 +351,7 @@ fn epoll(config: Config) -> Epoll {
 	Epoll { pair, runtime }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(uring)]
 #[bench(args = Config::all(), setup = epoll, bytes = |_: Config| TOTAL_BYTES)]
 fn udp_tokio_epoll(epoll: &mut Epoll) {
 	epoll
@@ -360,6 +360,10 @@ fn udp_tokio_epoll(epoll: &mut Epoll) {
 		.expect("transfer UDP benchmark payload");
 }
 
+#[cfg(uring)]
 fn main() {
 	swole::main();
 }
+
+#[cfg(not(uring))]
+fn main() {}

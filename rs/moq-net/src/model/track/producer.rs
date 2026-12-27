@@ -204,7 +204,11 @@ impl Writer<'_> {
 			}
 		};
 		let track = state.info.clone().unwrap();
-		// Whatever holds the key lets it go; readers draining it keep their own handle.
+		// Whatever holds the key lets it go; readers draining it keep their own handle. It still
+		// dates the group below until then.
+		if state.data.lookup.contains_key(&info.start) {
+			state.mark_lapsed(info.start);
+		}
 		state.displace(info.start);
 		// An upstream subscription can also answer fills outside the ranges feeding the copy.
 		let live = !matches!(admit, Admit::Received { .. }) || state.data.upstream.fed.covers(info.start);
@@ -1073,6 +1077,7 @@ impl Producer {
 	pub(crate) fn starts_at_keys(&self) {
 		if let Ok(mut state) = self.modify() {
 			state.data.upstream.starts_at_keys = true;
+			state.cache.spans().sequenced();
 			state.data.upstream.placing += 1;
 		}
 	}
@@ -1230,13 +1235,34 @@ impl Producer {
 	/// cache whether or not the copy is idle.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn set_fed(&self, fed: Fed) {
+		self.set_fed_beside(fed, RangeSet::new());
+	}
+
+	/// [`Self::set_fed`] while the demand's ranges may still deliver `unplaced`, once the
+	/// publisher says where they start: no read waits for those groups, but the route owes
+	/// them to a standby that saw another deliver one.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn set_fed_beside(&self, fed: Fed, unplaced: RangeSet<u64>) {
 		// Unchanged wakes nobody: every write wakes the readers.
-		if self.state.read().data.upstream.fed == fed {
+		let (refed, replaced) = {
+			let state = self.state.read();
+			let upstream = &state.data.upstream;
+			(upstream.fed != fed, upstream.unplaced != unplaced)
+		};
+		if !refed && !replaced {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.data.upstream.fed = fed;
-			state.data.upstream.fed_revision += 1;
+			if refed {
+				// What sat here unfed may be long past at the publisher, whatever this feed brings.
+				state.mark_lapsed(u64::MAX);
+			}
+			let upstream = &mut state.data.upstream;
+			upstream.unplaced = unplaced;
+			if refed {
+				upstream.fed = fed;
+				upstream.fed_revision += 1;
+			}
 		}
 	}
 
@@ -2731,6 +2757,14 @@ impl TrackWeak {
 		self
 	}
 
+	/// Share when the groups of earlier copies under this key first arrived; see [`Carries`].
+	pub(in super::super) fn carry(&self, carries: &mut Carries) {
+		if let Backend::Cached(copy) = &self.state {
+			let state = copy.read();
+			(state.data.carry).get_or_init(|| carries.join(&self.key, state.cache.pool()));
+		}
+	}
+
 	/// Whether the broadcast's producer created or reserved the track; see [`Self::created`].
 	pub(in super::super) fn is_created(&self) -> bool {
 		self.created
@@ -2837,7 +2871,7 @@ impl TrackWeak {
 	/// origin front asking again once a read failed refuses a replay itself, which reaches no
 	/// further than the copy that failed (see [`super::Consumer::written`]). A received copy
 	/// holds only what reached it, proving no gap: it answers only a read of groups it holds
-	/// whole, any other being upstream's.
+	/// whole within the publisher's max age, any other being upstream's.
 	pub(in super::super) fn answers(&self, read: Read<'_>, handler: bool) -> bool {
 		let Backend::Cached(copy) = &self.state else {
 			return true;
@@ -2853,7 +2887,7 @@ impl TrackWeak {
 					&& (history
 						|| state.data.lookup.get(&key).is_some_and(|slot| match own {
 							true => !slot.is_aborted(),
-							false => slot.holds_whole(),
+							false => slot.holds_whole() && !state.lapsed(key),
 						}))
 			}
 			Read::Subscribe(subscription) => {

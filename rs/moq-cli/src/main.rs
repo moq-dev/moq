@@ -58,7 +58,7 @@ use moq_relay::shutdown::Signals;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix))]
 #[global_allocator]
 static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
 
@@ -69,6 +69,18 @@ fn device(render: &Option<std::path::PathBuf>, video: &Option<std::path::PathBuf
 		(Some(node), _) => moq_video::Device::Render(node.clone()),
 		(None, Some(node)) => moq_video::Device::Video(node.clone()),
 		(None, None) => moq_video::Device::Auto,
+	}
+}
+
+/// The decoder backend a `--decoder` names.
+fn decoder(name: &str) -> moq_video::decode::Backend {
+	use moq_video::decode::Backend;
+
+	match name {
+		"auto" => Backend::Auto,
+		"hardware" => Backend::Hardware,
+		"software" => Backend::Software,
+		name => Backend::Named(name.to_string()),
 	}
 }
 
@@ -233,8 +245,13 @@ impl Serving {
 			admitted = self.auth.admit(auth_request) => admitted,
 			() = request.expired() => return Err(anyhow::Error::new(moq_net::Error::Timeout).context("admission timed out")),
 		};
+		// Nothing reads its counters, but the lease learns from it when the client publishes.
+		let stats = moq_net::stats::Registry::disabled()
+			.tier(Default::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
+		request = request.with_stats(stats.clone());
 		let mut lease = match admitted {
-			Ok(lease) => lease,
+			Ok(lease) => lease.with_stats(stats),
 			Err(err) => {
 				request.reject(moq_net::SessionError::from(&err));
 				return Err(anyhow::Error::new(err).context("session refused"));
@@ -600,9 +617,9 @@ pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pi
 }
 
 async fn run_network(moq: MoqSide, mut stages: Vec<Command>, net: Net) -> anyhow::Result<()> {
-	#[cfg(feature = "jemalloc")]
+	#[cfg(all(feature = "jemalloc", unix))]
 	let jemalloc = moq_tokio::jemalloc::run();
-	#[cfg(not(feature = "jemalloc"))]
+	#[cfg(not(all(feature = "jemalloc", unix)))]
 	let jemalloc = std::future::pending::<anyhow::Result<()>>();
 
 	let run = boxed(move || async move {

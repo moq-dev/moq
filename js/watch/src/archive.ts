@@ -3,7 +3,7 @@ import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path, Time } from "@moq/net";
 import { Derived, Effect, type Getter, Signal } from "@moq/signals";
-import { Broadcast, type BroadcastInput } from "./broadcast.ts";
+import type { Broadcast, BroadcastInput, BroadcastProps } from "./broadcast.ts";
 import type { Mode, Sync } from "./sync.ts";
 
 // Which of the two broadcasts a time is on, or is played from.
@@ -98,6 +98,7 @@ async function oldest(track: Moq.Track.Consumer, interval: Duration, signal: Abo
 /** What {@link Rewind} reads: the broadcast inputs it shares, and where the archive is. @internal */
 export type RewindProps = Readonly<Omit<BroadcastInput, "sync">> & {
 	archive: Getter<Path.Valid | undefined>;
+	archived: Signal<Broadcast | undefined>;
 	mode: Getter<Mode>;
 	sync: Sync;
 	/** Which media is being played, as opposed to hidden or muted. */
@@ -112,16 +113,13 @@ export type RewindProps = Readonly<Omit<BroadcastInput, "sync">> & {
  * @internal
  */
 export class Rewind {
-	readonly live: Broadcast;
-	readonly archive: Broadcast;
+	readonly #archiveBroadcast: Broadcast;
 	// Reads the live broadcast's latest catalog while a request settles, since `live` may be playing
 	// an older one.
 	readonly #edge: Broadcast;
-	/** The broadcast being played. */
-	readonly playing: Getter<Broadcast>;
 
 	readonly #props: RewindProps;
-	readonly #side = new Signal<Side>("live");
+	readonly #side: Getter<Side>;
 	readonly #request = new Signal<Request | undefined>(undefined);
 	// The name and archive the position belongs to, and the clock that archive's timeline has.
 	#name: Path.Valid;
@@ -129,29 +127,26 @@ export class Rewind {
 	#clock: number | undefined;
 	#signals = new Effect();
 
-	constructor(props: RewindProps) {
+	// Let the player own the broadcast implementation so this lazy chunk never imports
+	// the player chunk back, keeping both out of selective consumers.
+	constructor(props: RewindProps, open: (props: BroadcastProps) => Broadcast) {
 		this.#props = props;
-		const { mode, sync, archive, tail, media: _media, ended: _ended, ...shared } = props;
+		const { mode, sync, archive, archived, tail, media: _media, ended: _ended, ...shared } = props;
 		this.#name = props.name.peek();
 		this.#archive = archive.peek();
-		// Live playback has only one broadcast to read.
-		const side = new Derived([mode, this.#side], (mode, side) => (mode === "live" ? "live" : side));
-		// The broadcast not playing follows its latest catalog, ready to be switched to.
-		const wired = (of: Side) => ({
-			tail: new Derived([side, tail], (side, tail) => side === of && tail),
-			sync: new Derived([side], (side) => (side === of ? sync : undefined)),
-		});
-		this.live = new Broadcast({ ...shared, ...wired("live") });
-		this.#edge = new Broadcast({
+		this.#side = new Derived([archived], (active) => (active ? "archive" : "live"));
+		const playing = new Derived([mode, archived], (mode, active) => mode === "dvr" && !!active);
+		this.#edge = open({
 			...shared,
 			enabled: new Derived(
 				[props.enabled, this.#request],
 				(enabled, request) => enabled && request !== undefined,
 			),
 		});
-		this.archive = new Broadcast({
+		this.#archiveBroadcast = open({
 			...shared,
-			...wired("archive"),
+			tail: new Derived([playing, tail], (playing, tail) => playing && tail),
+			sync: new Derived([playing], (playing) => (playing ? sync : undefined)),
 			name: new Derived([archive], (name) => name ?? Path.empty()),
 			enabled: new Derived(
 				[props.enabled, mode, archive],
@@ -166,12 +161,11 @@ export class Rewind {
 					Catalog.detectFormat(live),
 			),
 		});
-		this.playing = new Derived([side], (side) => this[side]);
 
 		this.#signals.run((effect) => {
 			if (effect.get(mode) !== "live") return;
 			this.#request.set(undefined);
-			this.#side.set("live");
+			this.#props.archived.set(undefined);
 		});
 		this.#signals.run((effect) => {
 			effect.get(props.name);
@@ -183,7 +177,7 @@ export class Rewind {
 	}
 
 	/** Play from `target`: a media time on the timeline being played, or a wall-clock time. */
-	seek(target: Duration | Wall): void {
+	seek(target: Duration | Wall, previous?: Duration): void {
 		const { sync, mode, archive } = this.#props;
 		if (mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");
 		// A path written in the same turn changes what the position belongs to, but not this target.
@@ -199,7 +193,7 @@ export class Rewind {
 			: { at: (target.asUnixMillis() - Catalog.MOQ_EPOCH_UNIX_MILLIS) * 1000 };
 		// A seek superseding one still settling falls back to where that one left.
 		const pending = this.#request.peek();
-		const from = pending?.kind === "seek" ? pending.from : { side, at: this.#position() };
+		const from = pending?.kind === "seek" ? pending.from : { side, at: previous?.asMicros() ?? this.#position() };
 		sync.hold();
 		this.#request.set({ kind: "seek", target: at, from });
 	}
@@ -235,7 +229,7 @@ export class Rewind {
 		const kept = pending?.kind === "seek" ? pending.target : this.#target("archive", this.#position());
 		const target: Target = kept.side === "archive" ? { side: "live", at: kept.at } : kept;
 		sync.hold();
-		this.#side.set("live");
+		this.#props.archived.set(undefined);
 		this.#request.set({ kind: "seek", target, from: { side: "live", at: 0 } });
 	}
 
@@ -250,7 +244,7 @@ export class Rewind {
 
 	#play(side: Side, at: number): void {
 		this.#request.set(undefined);
-		this.#side.set(side);
+		this.#props.archived.set(side === "archive" ? this.#archiveBroadcast : undefined);
 		this.#props.sync.seek(Duration.micros(Math.max(0, at)));
 	}
 
@@ -260,7 +254,7 @@ export class Rewind {
 		if (effect.get(mode) !== "dvr" || effect.get(this.#side) !== "archive") return;
 		// Media that never started has nothing to end, unless there was nothing to start.
 		const over =
-			effect.get(this.archive.drained) &&
+			effect.get(this.#archiveBroadcast.drained) &&
 			((effect.get(sync.anchored) && effect.get(ended)) || effect.get(starved));
 		const pending = this.#request.peek();
 		if (over && !pending) this.#request.set({ kind: "end", at: this.#position() });
@@ -276,7 +270,7 @@ export class Rewind {
 		if (request.kind === "end") {
 			// Without a live broadcast the archive's end stands, until one shows up.
 			if (!live) return;
-			const clocks = { live: clockOf(live), archive: clockOf(this.archive.out.catalog.peek() ?? null) };
+			const clocks = { live: clockOf(live), archive: clockOf(this.#archiveBroadcast.out.catalog.peek() ?? null) };
 			const at = place({ side: "archive", at: request.at }, "live", clocks);
 			if (at !== undefined) this.#play("live", at);
 			return;
@@ -298,7 +292,10 @@ export class Rewind {
 			);
 			const floor = floors.length ? Math.max(...floors) : undefined;
 			if (!archived) this.#settle(request, { live, archive: null, floor });
-			else effect.run((inner) => this.#settle(request, { live, archive: read(inner, this.archive), floor }));
+			else
+				effect.run((inner) =>
+					this.#settle(request, { live, archive: read(inner, this.#archiveBroadcast), floor }),
+				);
 		});
 	}
 
@@ -340,8 +337,7 @@ export class Rewind {
 	/** Release every broadcast. */
 	close(): void {
 		this.#signals.close();
-		this.live.close();
 		this.#edge.close();
-		this.archive.close();
+		this.#archiveBroadcast.close();
 	}
 }

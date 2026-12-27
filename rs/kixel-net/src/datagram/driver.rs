@@ -141,7 +141,10 @@ impl<S: Session> Shared<S> {
 		};
 		drop(open);
 		// One it no longer fits is lost, and a session that failed says so on its streams.
-		let _ = self.link.session().send_datagram(out.into_inner().into(), options);
+		let _ = self
+			.link
+			.session()
+			.send_datagram_buf(&mut bytes::Bytes::from(out.into_inner()), options);
 	}
 
 	/// Leave a datagram from the peer where its flow goes. One for no flow here is lost.

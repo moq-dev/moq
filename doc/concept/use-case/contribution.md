@@ -10,6 +10,9 @@ encoder, WHIP from a browser. Pushing means nothing is optional. A publisher
 offering 360p and 1080p encodes and uploads both whether or not anything
 downstream wants the second one.
 
+Use the [ingest migration guide](/migrate/ingest) to keep RTMP, SRT, or RTSP
+sources online while subscribers move to MoQ.
+
 ## Pull changes the economics
 
 A MoQ viewer's first act is subscribing to the catalog. It then subscribes to

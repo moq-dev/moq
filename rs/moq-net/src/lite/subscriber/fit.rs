@@ -8,8 +8,8 @@
 
 use rangemap::RangeSet;
 
-#[cfg(test)]
 use super::FillAsk;
+use std::time::Duration;
 
 use crate::{
 	EncodeError,
@@ -82,8 +82,8 @@ impl Budget {
 		taken
 	}
 
-	fn span(&self, start: Position, end: Option<Position>, time: bool) -> usize {
-		self.cost(&make_span(start, end, time)).unwrap_or(usize::MAX)
+	fn span(&self, start: Position, end: Option<Position>, kind: Kind) -> usize {
+		self.cost(&kind.range(start, end)).unwrap_or(usize::MAX)
 	}
 }
 
@@ -95,14 +95,24 @@ fn span(start: Position, end: Option<Position>) -> Range {
 	}
 }
 
-fn make_span(start: Position, end: Option<Position>, time: bool) -> Range {
-	match time {
-		true => Range {
-			start: Some(Anchor::Time(start.group)),
-			end: end.map(|end| Anchor::Time(end.group)),
-			..Range::OPEN
-		},
-		false => span(start, end),
+#[derive(Clone, Copy)]
+enum Kind {
+	Time,
+	Position,
+	Fill(Option<Duration>),
+}
+
+impl Kind {
+	fn range(self, start: Position, end: Option<Position>) -> Range {
+		match self {
+			Self::Time => Range {
+				start: Some(Anchor::Time(start.group)),
+				end: end.map(|end| Anchor::Time(end.group)),
+				..Range::OPEN
+			},
+			Self::Position => span(start, end),
+			Self::Fill(max) => FillAsk::range(start, end, max),
+		}
 	}
 }
 
@@ -115,6 +125,7 @@ fn make_span(start: Position, end: Option<Position>, time: bool) -> Range {
 pub(super) fn fit(
 	demand: Vec<Range>,
 	fills: &RangeSet<u64>,
+	fill_max: Option<Duration>,
 	avoid: &RangeSet<u64>,
 	budget: Budget,
 ) -> Result<(Vec<Range>, RangeSet<u64>), EncodeError> {
@@ -131,7 +142,7 @@ pub(super) fn fit(
 		.copied()
 		.chain(fills.iter().map(|groups| {
 			let (start, end, _) = fill(groups);
-			span(start, end)
+			FillAsk::range(start, end, fill_max)
 		}))
 		.map(|range| budget.cost(&range))
 		.collect();
@@ -164,9 +175,9 @@ pub(super) fn fit(
 			_ => others.push(range),
 		}
 	}
-	let time_spans = Spans::new(time_spans, true, budget, |_| false);
-	let pos_spans = Spans::new(pos_spans, false, budget, |_| false);
-	let fills = Spans::new(fills.iter().map(fill).collect(), false, budget, |gap| {
+	let time_spans = Spans::new(time_spans, Kind::Time, budget, |_| false);
+	let pos_spans = Spans::new(pos_spans, Kind::Position, budget, |_| false);
+	let fills = Spans::new(fills.iter().map(fill).collect(), Kind::Fill(fill_max), budget, |gap| {
 		avoid.overlaps(&gap)
 	});
 
@@ -216,8 +227,8 @@ pub(super) fn fit(
 	let [time_spans, pos_spans, fills] = lists;
 	let mut ranges: Vec<Range> = time_spans
 		.ranges()
-		.map(|(start, end, policy)| make_span(start, end, true).with_policy(policy))
-		.chain((pos_spans.ranges()).map(|(start, end, policy)| make_span(start, end, false).with_policy(policy)))
+		.map(|(start, end, policy)| Kind::Time.range(start, end).with_policy(policy))
+		.chain((pos_spans.ranges()).map(|(start, end, policy)| span(start, end).with_policy(policy)))
 		.collect();
 	ranges.extend(others);
 	let groups = fills
@@ -234,8 +245,7 @@ struct Spans {
 	spans: Vec<(Position, Option<Position>)>,
 	/// The policy each span goes out at.
 	policies: Vec<Policy>,
-	/// Whether these spans carry inclusive Time anchors rather than exclusive Position anchors.
-	time: bool,
+	kind: Kind,
 	/// The last span of the chain starting at each chain's first, and the first of the chain
 	/// ending at each chain's last.
 	end: Vec<usize>,
@@ -249,10 +259,11 @@ struct Spans {
 impl Spans {
 	fn new(
 		mut input: Vec<(Position, Option<Position>, Policy)>,
-		time: bool,
+		kind: Kind,
 		budget: Budget,
 		last: impl Fn(std::ops::Range<u64>) -> bool,
 	) -> Self {
+		let time = matches!(kind, Kind::Time);
 		input.sort_unstable();
 		// Spans that overlap or touch cost less as one, and ask for nothing more.
 		let mut spans: Vec<(Position, Option<Position>)> = Vec::with_capacity(input.len());
@@ -285,9 +296,9 @@ impl Spans {
 				last(gap_start..pair[1].0.group)
 			})
 			.collect();
-		let total = spans.iter().map(|(start, end)| budget.span(*start, *end, time)).sum();
+		let total = spans.iter().map(|(start, end)| budget.span(*start, *end, kind)).sum();
 		Self {
-			time,
+			kind,
 			end: (0..spans.len()).collect(),
 			start: (0..spans.len()).collect(),
 			spans,
@@ -301,7 +312,7 @@ impl Spans {
 	/// What the one span covering every span costs, or nothing when there are none.
 	fn least(&self) -> usize {
 		match (self.spans.first(), self.spans.last()) {
-			(Some((start, _)), Some((_, end))) => self.budget.span(*start, *end, self.time),
+			(Some((start, _)), Some((_, end))) => self.budget.span(*start, *end, self.kind),
 			_ => 0,
 		}
 	}
@@ -310,7 +321,7 @@ impl Spans {
 	fn gaps(&self, tag: u8) -> impl Iterator<Item = ((bool, u64), u8, usize)> + '_ {
 		self.spans.windows(2).enumerate().map(move |(index, pair)| {
 			let end = pair[0].1.expect("only the last is open");
-			let gap_start = if self.time {
+			let gap_start = if matches!(self.kind, Kind::Time) {
 				end.group.saturating_add(1)
 			} else {
 				end.group
@@ -327,9 +338,9 @@ impl Spans {
 	fn join(&mut self, index: usize) {
 		let first = self.start[index];
 		let last = self.end[index + 1];
-		self.total -= self.budget.span(self.spans[first].0, self.spans[index].1, self.time);
-		self.total -= self.budget.span(self.spans[index + 1].0, self.spans[last].1, self.time);
-		self.total += self.budget.span(self.spans[first].0, self.spans[last].1, self.time);
+		self.total -= self.budget.span(self.spans[first].0, self.spans[index].1, self.kind);
+		self.total -= self.budget.span(self.spans[index + 1].0, self.spans[last].1, self.kind);
+		self.total += self.budget.span(self.spans[first].0, self.spans[last].1, self.kind);
 		self.end[first] = last;
 		self.start[last] = first;
 	}

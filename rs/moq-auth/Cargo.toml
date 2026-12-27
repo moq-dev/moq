@@ -3,14 +3,18 @@ name = "moq-auth"
 description = "Media over QUIC - the authorization contract: requests, grants, leases, and the JWT that rides them"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://doc.moq.dev/lib/rs/moq-auth"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.3"
+version = "0.22.7"
 edition = "2024"
 rust-version.workspace = true
 
 keywords = ["quic", "moq", "jwt", "authorization", "live"]
 categories = ["authentication", "multimedia", "network-programming"]
+
+[package.metadata.docs.rs]
+features = ["client", "serve"]
 
 [features]
 default = ["client"]

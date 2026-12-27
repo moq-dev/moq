@@ -1,4 +1,5 @@
 python3 sh/version.py
+python3 sh/rs/verify-registry.py
 python3 sh/swole-pin.py
 actionlint
 zizmor --offline --quiet .github
@@ -20,3 +21,4 @@ python3 sh/rs/select.test.py SelectTest.test_shared_resume_regressions_select_ne
 python3 sh/rs/select.test.py SelectTest.test_sweep_reuses_the_test_build_and_probes_both_schedules
 python3 sh/rs/select.test.py SelectTest.test_the_cross_lint_builds_no_wasi_target
 python3 sh/rs/select.test.py SelectTest.test_the_cross_lint_keeps_the_crates_that_name_a_platform
+python3 sh/rs/select.test.py SelectTest.test_workspace_feature_map_is_generated

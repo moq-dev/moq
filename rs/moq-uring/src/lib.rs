@@ -32,17 +32,18 @@
 //! worker's own through [`Handle::metrics`].
 //!
 //! Requires Linux 6.12; [`Worker::new`] refuses older kernels with a legible
-//! error instead of degrading. The crate compiles to nothing off Linux.
+//! error instead of degrading. The crate compiles to nothing outside the Linux
+//! architectures with prebuilt `io-uring` bindings.
 
 #![warn(missing_docs)]
 #![cfg_attr(
-	not(target_os = "linux"),
+	not(uring),
 	expect(
 		rustdoc::broken_intra_doc_links,
-		reason = "off Linux the crate compiles to nothing, so these doc links have no target"
+		reason = "on unsupported targets the crate is empty, so these doc links have no target"
 	)
 )]
-#![cfg(target_os = "linux")]
+#![cfg(uring)]
 
 mod clock;
 mod error;

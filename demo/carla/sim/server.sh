@@ -19,6 +19,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 # worker refuses a stock simulator by name.
 image="${CARLA_IMAGE:-docker.io/carlasim/carla:0.9.16}"
 name="${CARLA_NAME:-carla}"
+# A rootless container can outlive the launcher in its own systemd scope.
+# Cleanup must work even if the GPU or the launch settings are now invalid.
+if [[ "${1:-}" == --cleanup ]]; then
+    exec podman rm --force --ignore -- "$name"
+fi
 port="${CARLA_PORT:-2000}"
 # Where the bridge inside the simulator listens for the worker; the worker's
 # --bridge-socket defaults to bridge.sock in the same directory.
@@ -52,6 +57,23 @@ else
     shopt -u nullglob
 fi
 
+# Old Nix store paths can still exist after a driver upgrade. The NVRM
+# line names the loaded driver, before the separate compiler version line.
+version_file="${CARLA_NVIDIA_VERSION_FILE:-/proc/driver/nvidia/version}"
+driver=
+if [[ -r "$version_file" ]]; then
+    driver="$(awk '/^NVRM version:/ {
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /^[0-9]+(\.[0-9]+)+$/) { print $i; exit }
+    }' "$version_file")"
+    if [[ -z "$driver" ]]; then
+        echo "carla: cannot read NVIDIA driver version from $version_file" >&2
+        exit 1
+    fi
+fi
+# Only full CUDA and NVML versions track the driver. Ignore SONAME links
+# (.so.1) and independently versioned EGL platform libraries.
+driver_lib='^(libcuda|libnvidia-ml)\.so\.([0-9]+(\.[0-9]+)+)$'
 valid_spec=
 for spec in "${specs[@]}"; do
     valid=1
@@ -63,6 +85,11 @@ for spec in "${specs[@]}"; do
             *) entry_seen=1 ;;
         esac
         if [[ ! -e "$host_path" ]]; then
+            valid=0
+            break
+        fi
+        if [[ -n "$driver" && "${host_path##*/}" =~ $driver_lib && "${BASH_REMATCH[2]}" != "$driver" ]]; then
+            echo "carla: $spec references $host_path but the loaded NVIDIA driver is $driver" >&2
             valid=0
             break
         fi
@@ -100,6 +127,17 @@ if [[ -z "$valid_spec" ]]; then
     exit 1
 fi
 
+# The /tmp fallback may already belong to another user. A trailing slash
+# would make the symlink check follow the final component.
+bridge_dir="${bridge_dir%"${bridge_dir##*[!/]}"}"
+# shellcheck disable=SC2174 # Only the socket directory needs to be private.
+mkdir -p -m 700 -- "$bridge_dir"
+if [[ -L "$bridge_dir" || ! -d "$bridge_dir" || ! -O "$bridge_dir" ]]; then
+    echo "carla: expected an owned, non-symlink bridge directory at $bridge_dir" >&2
+    exit 1
+fi
+chmod 700 -- "$bridge_dir"
+
 # Name the resolved image in the journal, so a pin that has quietly gone back
 # to stock is visible rather than showing up only as idle CPU.
 digest="$(podman image inspect --format '{{.Digest}}' "$image" 2>/dev/null || true)"
@@ -129,8 +167,6 @@ echo "carla: image $image (${digest:-not pulled yet})" >&2
 # seconds.
 # Override the image entrypoint too: wrappers can silently append quality or
 # experimental flags after the launcher's arguments.
-mkdir -p "$bridge_dir"
-chmod 700 "$bridge_dir"
 exec podman run --rm --replace --name "$name" \
     --security-opt label=disable \
     --device nvidia.com/gpu=all \

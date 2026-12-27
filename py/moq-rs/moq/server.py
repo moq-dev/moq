@@ -12,7 +12,7 @@ from ._records import QuicConfig, _implementation, _strs
 from .origin import OriginProducer
 from .session import Session
 
-# The network transport carrying an incoming session.
+# The network transport carrying a session.
 Transport = MoqTransport
 
 

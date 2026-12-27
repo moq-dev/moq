@@ -873,9 +873,10 @@ async fn a_time_start_between_appended_groups() {
 	.await;
 }
 
-/// A pool that holds only the newest two of these groups.
+/// A pool that holds only the newest two of these groups, with room to spare so a small change
+/// to what the cache bills for each still leaves two.
 fn two() -> cache::Pool {
-	cache::Pool::new(cache::Config::default().with_capacity(5000))
+	cache::Pool::new(cache::Config::default().with_capacity(5400))
 }
 
 /// A time start past a group the publisher's cache evicted, with no fill handler to bring

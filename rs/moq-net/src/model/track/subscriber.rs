@@ -486,6 +486,22 @@ impl Subscriber {
 		if let Some(err) = self.exceeded() {
 			return Poll::Ready(Err(err));
 		}
+		// A parked read returns `Pending` without walking its copies. Do not settle it again,
+		// since settlement can change placement bookkeeping and wake unrelated readers even
+		// though this read made no progress.
+		let parked = match &self.inner {
+			Inner::Plain(cursor) => cursor.parked(idle::Walk::new(scan.ordered()), waiter),
+			Inner::Resume(resume, _) => resume.parked(idle::Walk::new(scan.ordered()), waiter),
+		};
+		if parked {
+			if let Inner::Plain(cursor) = &self.inner
+				&& cursor.stale != stats::Content::default()
+				&& self.stats.is_tagged()
+			{
+				self.count_stale(&self.stats.meter());
+			}
+			return Poll::Pending;
+		}
 		let res = self.poll_group_unsettled(scan, admit, waiter);
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
@@ -608,15 +624,12 @@ impl Subscriber {
 							Poll::Ready(Ok(None)) => break Poll::Ready(Ok(None)),
 							Poll::Ready(Ok(Some(peeked))) => peeked,
 						};
-						// A bounded range reads a group held from before it asked only while the max
-						// age keeps it fresh: one that outlived it unfed leaves the cache, so the read
+						// A read takes a group held from before it asked only while the max age keeps it
+						// fresh: one that lapsed with no feed to judge it leaves the cache, so the read
 						// finds a miss and asks upstream, as it would had the cache never held it. One
 						// that stays, as on a closed copy, is served as held.
 						let key = peeked.group.start;
-						if kept != Some(key)
-							&& (cursor.filter.window.reads_bounded(key)
-								|| (cfg!(feature = "_archive") && cursor.state.read().archive_expired(key)))
-						{
+						if kept != Some(key) {
 							let opened = cursor.subscription.opened();
 							let due = cursor.state.read().expiring(key, opened);
 							if due.is_some() {

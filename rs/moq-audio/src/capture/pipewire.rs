@@ -1,9 +1,25 @@
 //! System and per-application audio on Linux, through PipeWire.
 //!
-//! Both record through one capture stream of our own. System audio asks the
-//! session manager to link it to the default output's monitor, so it follows
-//! the user switching outputs, and it includes what this process plays: a
-//! monitor carries everything its sink plays.
+//! Mix playback streams directly, before output-device volume, mute and
+//! effects. A sink monitor would also include our own playback. Stream volume
+//! and mute applied at the playback ports are still audible in the mix.
+//! Follow all outputs, including streams that move between sinks and streams
+//! with no sink. Each output port is linked once per stereo side.
+//!
+//! System capture excludes this process and its visible descendants.
+//! Native clients (including pipewire-alsa) have a server-observed PID.
+//! The peer for pipewire-pulse is a proxy. For local sockets we assume
+//! our own clients report their PID honestly and leave the peer's sandbox
+//! properties intact. Compare Flatpak app IDs and Snap instance names,
+//! never a sandbox's local PID. A host recorder can exclude a Flatpak it
+//! launched if PipeWire names an instance with a visible host process.
+//! Otherwise a separate sandbox or an already reparented child can be
+//! heard. Inside Flatpak we exclude our whole app and skip unsandboxed
+//! Pulse clients. Remote and unidentified Pulse clients are skipped.
+//! Virtual relays and JACK duplex DSP nodes are skipped. A separate app
+//! replaying audio as ordinary playback is indistinguishable from a player.
+//! Capturing only needs a graph driver. Players must expose positioned DSP
+//! ports, normally configured by the session manager.
 //!
 //! An application has no node to target: each stream it opens is a playback
 //! node of its own, linked to whichever sink the session manager picked. So
@@ -12,16 +28,15 @@
 //! of the application counts, so several copies are mixed together. A registry
 //! listener links each stream the application opens later and forgets those it
 //! closes. A pidfd on one of its processes wakes the loop when that one exits,
-//! and the loop watches another, ending the capture once none remain. Our stream asks for a driver and to
-//! process while nothing is linked, so it delivers silence rather than stalling
-//! while the application plays nothing.
+//! and the loop watches another, ending the capture once none remain.
+//! Both targets ask the graph driver to keep delivering silence when idle.
 //!
 //! A dedicated thread runs the PipeWire main loop and forwards each buffer
 //! over the bounded channel the other loopback backends use. Dropping the
 //! capture quits the loop and joins the thread.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -33,7 +48,7 @@ use pipewire as pw;
 use pw::spa;
 use tokio::sync::oneshot;
 
-use super::linux::{self, Application, Owner, Side};
+use super::linux::{self, Application, Owner, Recorder, Side};
 use super::{App, Layout, Samples, channel};
 use crate::Error;
 
@@ -41,8 +56,7 @@ use crate::Error;
 /// macOS and Windows defaults. PipeWire resamples from the graph's rate.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
-/// How long `open` waits for the first buffer. A stream nothing drives, such
-/// as system audio with no session manager to link it, never delivers one.
+/// How long `open` waits for the first buffer. A graph without a driver cannot deliver one.
 const FIRST_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a listing waits for the daemon to answer.
@@ -51,7 +65,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Whose audio a capture records.
 #[derive(Clone, Debug)]
 pub(super) enum Target {
-	/// The default output's monitor.
+	/// Other processes' playback across all outputs.
 	System,
 	/// One application, by the identity [`apps`] reports.
 	App(String),
@@ -139,12 +153,9 @@ impl Capture {
 					.unwrap_or_else(|| Error::Capture("PipeWire capture stopped before any samples".into())));
 			}
 			Err(_) => {
-				return Err(Error::Capture(match target {
-					Target::System => format!(
-						"no system audio from PipeWire within {FIRST_BUFFER_TIMEOUT:?}: nothing linked the capture to the default output's monitor (is a session manager such as WirePlumber running?)"
-					),
-					Target::App(_) => format!("no audio from PipeWire within {FIRST_BUFFER_TIMEOUT:?}"),
-				}));
+				return Err(Error::Capture(format!(
+					"no audio from PipeWire within {FIRST_BUFFER_TIMEOUT:?}"
+				)));
 			}
 		};
 
@@ -320,21 +331,19 @@ fn run(
 		*pw::keys::MEDIA_CATEGORY => "Capture",
 		*pw::keys::MEDIA_ROLE => "Music",
 		*pw::keys::NODE_NAME => "moq-audio-capture",
+		// Own the links. Keep delivering silence even with nothing linked.
+		*pw::keys::NODE_AUTOCONNECT => "false",
+		*pw::keys::NODE_DONT_RECONNECT => "true",
+		*pw::keys::NODE_WANT_DRIVER => "true",
+		*pw::keys::NODE_ALWAYS_PROCESS => "true",
 	};
-	let mut flags = pw::stream::StreamFlags::MAP_BUFFERS;
-	match source {
-		Source::System => {
-			props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
-			flags |= pw::stream::StreamFlags::AUTOCONNECT;
-		}
-		Source::App { .. } => {
-			// Linked by hand below, so the session manager must leave it alone,
-			// and it runs with nothing linked so a quiet application is silence.
-			props.insert(*pw::keys::NODE_AUTOCONNECT, "false");
-			props.insert(*pw::keys::NODE_DONT_RECONNECT, "true");
-			props.insert(*pw::keys::NODE_WANT_DRIVER, "true");
-			props.insert(*pw::keys::NODE_ALWAYS_PROCESS, "true");
-		}
+	if matches!(source, Source::System) {
+		// Without a session manager nobody else configures the input ports.
+		// This also lets the graph's dummy driver clock an empty capture.
+		props.insert("adapter.auto-port-config", "{ mode = dsp position = preserve }");
+		// Let WirePlumber use those ports as-is. Reconfiguring an already
+		// running adapter suspends it until the next graph change.
+		props.insert("item.features.no-format", "true");
 	}
 	let stream =
 		pw::stream::StreamRc::new(core.clone(), "moq-audio-capture", props).map_err(|e| err("PipeWire stream", e))?;
@@ -389,20 +398,26 @@ fn run(
 	let format = format(layout.sample_rate)?;
 	let mut params = [spa::pod::Pod::from_bytes(&format).ok_or_else(|| Error::Capture("audio format pod".into()))?];
 	stream
-		.connect(spa::utils::Direction::Input, None, flags, &mut params)
+		.connect(
+			spa::utils::Direction::Input,
+			None,
+			pw::stream::StreamFlags::MAP_BUFFERS,
+			&mut params,
+		)
 		.map_err(|e| err("connect PipeWire stream", e))?;
 
-	// An application's streams are followed through the registry, and the exit
-	// of its last process ends the capture.
 	let registry = core.get_registry_rc().map_err(|e| err("PipeWire registry", e))?;
-	let (follow, app, mut exit) = match source {
-		Source::System => (None, None, None),
-		Source::App { id, app, exit } => {
-			let follow = Follow::new(id.clone(), app.clone(), core.clone(), registry.clone(), stream.clone());
-			(Some(follow), Some((id, app)), Some(exit))
-		}
+	let (app, mut exit) = match source {
+		Source::System => (None, None),
+		Source::App { id, app, exit } => (Some((id, app)), Some(exit)),
 	};
-	let _registry = follow.as_ref().map(|follow| follow.listen(&registry));
+	let follow = Follow::new(
+		app.as_ref().map(|(_, app)| app.clone()),
+		core.clone(),
+		registry.clone(),
+		stream.clone(),
+	);
+	let _registry = follow.listen(&registry);
 
 	let loop_ = mainloop.loop_();
 	let ended = loop {
@@ -477,64 +492,72 @@ fn convert(bytes: &[u8], channels: u32) -> Vec<f32> {
 	}
 }
 
-/// A playback stream's output port, or one of our capture stream's inputs.
-#[derive(Clone, Debug)]
-struct Port {
-	node: u32,
-	output: bool,
-	channel: String,
+/// One playback stream, its output ports and the subscription that tells
+/// a real player from the output half of a virtual filter.
+struct Playback {
+	client: u32,
+	direct: bool,
+	outputs: HashSet<u32>,
+	_binding: Option<(pw::node::NodeListener, pw::node::Node)>,
 }
 
-/// Links every playback stream of one application into the capture stream, as
-/// those streams come and go. All on the loop thread.
+struct Client {
+	/// None until the first info. An error becomes false when logged for
+	/// the first playback node, so one client can't flood the log.
+	member: Option<Result<bool, &'static str>>,
+	pending: HashSet<u32>,
+	_binding: (pw::client::ClientListener, pw::client::Client),
+}
+
+/// Only two inputs belong to us. A port event checks those two, a node
+/// update its own ports, and a client's initial info just its own streams.
+/// Only replacing our own stereo inputs needs all playback ports again.
+#[derive(Default)]
+struct Ports {
+	inputs: [Option<u32>; 2],
+	outputs: HashMap<u32, (u32, Side)>,
+	links: HashMap<(u32, u32), pw::link::Link>,
+	link_ids: HashMap<u32, (u32, u32)>,
+	/// The link factory can remove a failed link without removing its ports.
+	/// Revisit those outputs on independent changes, never on our own link
+	/// events (which could feed a persistent failure back into itself).
+	disconnected: BTreeSet<u32>,
+}
+
 struct Follow {
 	inner: Rc<RefCell<Graph>>,
 }
 
-/// What the registry has said so far.
 struct Graph {
-	id: String,
-	app: Application,
+	app: Option<Application>,
+	recorder: Option<Recorder>,
 	core: pw::core::CoreRc,
 	registry: pw::registry::RegistryRc,
 	stream: pw::stream::StreamRc,
-	/// Playback stream nodes, by id, with the client that opened each.
-	nodes: HashMap<u32, u32>,
-	/// Clients bound to read their owner, by id, and whether the application
-	/// owns each. `false` until the info arrives.
-	clients: HashMap<u32, (bool, pw::client::Client, pw::client::ClientListener)>,
-	ports: HashMap<u32, Port>,
-	/// The links we made, by output and input port.
-	links: HashMap<(u32, u32), pw::link::Link>,
-	/// The ports of each of our links the registry has announced, by link id, so
-	/// a link the daemon destroys (as the link factory does one that fails) is
-	/// forgotten and made again on a later graph event.
-	link_ids: HashMap<u32, (u32, u32)>,
-	/// Nodes already logged as followed, so each is logged once.
-	followed: HashSet<u32>,
+	nodes: HashMap<u32, Playback>,
+	clients: HashMap<u32, Client>,
+	ports: Ports,
+	warnings: usize,
 }
 
 impl Follow {
 	fn new(
-		id: String,
-		app: Application,
+		app: Option<Application>,
 		core: pw::core::CoreRc,
 		registry: pw::registry::RegistryRc,
 		stream: pw::stream::StreamRc,
 	) -> Self {
 		Self {
 			inner: Rc::new(RefCell::new(Graph {
-				id,
 				app,
+				recorder: None,
 				core,
 				registry,
 				stream,
 				nodes: HashMap::new(),
 				clients: HashMap::new(),
-				ports: HashMap::new(),
-				links: HashMap::new(),
-				link_ids: HashMap::new(),
-				followed: HashSet::new(),
+				ports: Ports::default(),
+				warnings: 0,
 			})),
 		}
 	}
@@ -556,156 +579,319 @@ impl Follow {
 	}
 }
 
+type Global<'a> = pw::registry::GlobalObject<&'a spa::utils::dict::DictRef>;
+
 impl Graph {
-	fn added(this: &Rc<RefCell<Self>>, global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>) {
+	fn added(this: &Rc<RefCell<Self>>, global: &Global<'_>) {
 		let Some(props) = global.props else { return };
-		match global.type_ {
-			pw::types::ObjectType::Node => {
-				if props.get(*pw::keys::MEDIA_CLASS) != Some("Stream/Output/Audio") {
-					return;
-				}
-				let Some(client) = props.get(*pw::keys::CLIENT_ID).and_then(|id| id.parse().ok()) else {
-					return;
+		let id = global.id;
+		let number = |key| props.get(key).and_then(|value| value.parse::<u32>().ok());
+		if matches!(
+			global.type_,
+			pw::types::ObjectType::Client | pw::types::ObjectType::Node | pw::types::ObjectType::Port
+		) {
+			let mut graph = this.borrow_mut();
+			// One stereo pair per event, independent of the size of the graph.
+			for _ in 0..graph.ports.inputs.len() {
+				let Some(output) = graph.ports.disconnected.pop_first() else {
+					break;
 				};
-				this.borrow_mut().nodes.insert(global.id, client);
+				graph.update_port(output);
+			}
+		}
+		match global.type_ {
+			pw::types::ObjectType::Client => Self::bind_client(this, global),
+			pw::types::ObjectType::Node if props.get(*pw::keys::MEDIA_CLASS) == Some("Stream/Output/Audio") => {
+				Self::bind_node(this, global, props);
+			}
+			// JACK's default Duplex/DSP node has no playback class. It
+			// could be a mixer or microphone relay with arbitrary routing.
+			pw::types::ObjectType::Node
+				if props.get(*pw::keys::CLIENT_API) == Some("jack")
+					&& props.get(*pw::keys::MEDIA_TYPE) == Some("Audio") =>
+			{
+				this.borrow_mut()
+					.warn(props.get(*pw::keys::NODE_NAME), "JACK node without a playback class");
 			}
 			pw::types::ObjectType::Port => {
-				let node = props.get(*pw::keys::NODE_ID).and_then(|id| id.parse().ok());
-				let output = props.get(*pw::keys::PORT_DIRECTION).map(|direction| direction == "out");
-				let channel = props.get(*pw::keys::AUDIO_CHANNEL);
-				let (Some(node), Some(output), Some(channel)) = (node, output, channel) else {
-					return;
-				};
-				let port = Port {
-					node,
-					output,
-					channel: channel.to_string(),
-				};
-				this.borrow_mut().ports.insert(global.id, port);
-			}
-			pw::types::ObjectType::Client => Self::bind_client(this, global),
-			pw::types::ObjectType::Link => {
-				let port = |key| props.get(key).and_then(|id| id.parse().ok());
-				let (Some(output), Some(input)) = (port(*pw::keys::LINK_OUTPUT_PORT), port(*pw::keys::LINK_INPUT_PORT))
+				let (Some(node), Some(channel)) = (number(*pw::keys::NODE_ID), props.get(*pw::keys::AUDIO_CHANNEL))
 				else {
 					return;
 				};
 				let mut graph = this.borrow_mut();
-				if graph.links.contains_key(&(output, input)) {
-					graph.link_ids.insert(global.id, (output, input));
+				match props.get(*pw::keys::PORT_DIRECTION) {
+					Some("in") if node == graph.stream.node_id() => {
+						let side = match channel {
+							"FL" => 0,
+							"FR" => 1,
+							_ => return,
+						};
+						graph.ports.inputs[side] = Some(id);
+						for output in graph.ports.outputs.keys().copied().collect::<Vec<_>>() {
+							graph.update_port(output);
+						}
+					}
+					Some("out") if matches!(props.get(*pw::keys::PORT_MONITOR), None | Some("false" | "0")) => {
+						let Some(side) = linux::side(channel) else { return };
+						let Some(playback) = graph.nodes.get_mut(&node) else {
+							return;
+						};
+						playback.outputs.insert(id);
+						graph.ports.outputs.insert(id, (node, side));
+						graph.update_port(id);
+					}
+					_ => {}
 				}
-				// A link changes nothing to relink.
-				return;
 			}
-			_ => return,
+			pw::types::ObjectType::Link => {
+				let (Some(output), Some(input)) =
+					(number(*pw::keys::LINK_OUTPUT_PORT), number(*pw::keys::LINK_INPUT_PORT))
+				else {
+					return;
+				};
+				let mut graph = this.borrow_mut();
+				if graph.ports.links.contains_key(&(output, input)) {
+					graph.ports.link_ids.insert(id, (output, input));
+				} else if !graph.ports.inputs.contains(&Some(input)) {
+					// A new route, e.g. after a move to a different sink.
+					graph.update_port(output);
+				}
+			}
+			_ => {}
 		}
-		this.borrow_mut().relink();
 	}
 
-	/// Bind a client to read its full properties: only those name the process
-	/// or Flatpak app behind it.
-	fn bind_client(this: &Rc<RefCell<Self>>, global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>) {
-		let client: pw::client::Client = match this.borrow().registry.bind(global) {
-			Ok(client) => client,
-			Err(error) => {
-				tracing::debug!(%error, id = global.id, "skipping a PipeWire client that would not bind");
-				return;
-			}
-		};
+	fn bind_node(this: &Rc<RefCell<Self>>, global: &Global<'_>, props: &spa::utils::dict::DictRef) {
 		let id = global.id;
-		let graph = Rc::downgrade(this);
+		let mut graph = this.borrow_mut();
+		let name = props
+			.get(*pw::keys::APP_NAME)
+			.or_else(|| props.get(*pw::keys::NODE_NAME));
+		let Some(client) = props.get(*pw::keys::CLIENT_ID).and_then(|id| id.parse::<u32>().ok()) else {
+			graph.warn(name, "no playback client");
+			return;
+		};
+		let Some(owner) = graph.clients.get_mut(&client) else {
+			graph.warn(name, "unavailable playback client");
+			return;
+		};
+		let member = owner.member;
+		if let Some(Err(reason)) = member {
+			owner.member = Some(Ok(false));
+			graph.warn(name, reason);
+			return;
+		}
+		if member == Some(Ok(false)) {
+			return;
+		}
+		// Only the full NodeInfo has node.virtual and node.link-group.
+		// Do not link even briefly before it arrives.
+		let binding = if graph.app.is_none() {
+			let Ok(node) = graph.registry.bind::<pw::node::Node, _>(global) else {
+				graph.warn(name, "cannot inspect playback node");
+				return;
+			};
+			let weak = Rc::downgrade(this);
+			let listener = node
+				.add_listener_local()
+				.info(move |info| {
+					let Some(graph) = weak.upgrade() else { return };
+					let Some(props) = info.props() else { return };
+					if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
+						return;
+					}
+					let direct = direct_playback(|key| props.get(key));
+					let mut graph = graph.borrow_mut();
+					if let Some(node) = graph.nodes.get_mut(&id)
+						&& node.direct != direct
+					{
+						node.direct = direct;
+						graph.update_node(id);
+					}
+				})
+				.register();
+			Some((listener, node))
+		} else {
+			None
+		};
+		if member.is_none() {
+			graph.clients.get_mut(&client).unwrap().pending.insert(id);
+		}
+		graph.nodes.insert(
+			id,
+			Playback {
+				client,
+				direct: binding.is_none(),
+				outputs: HashSet::new(),
+				_binding: binding,
+			},
+		);
+	}
+
+	fn bind_client(this: &Rc<RefCell<Self>>, global: &Global<'_>) {
+		let id = global.id;
+		let mut graph = this.borrow_mut();
+		// The daemon binds our connection before sending the registry. Read
+		// its own credentials in the same namespace as every other peer.
+		if graph.app.is_none() && graph.recorder.is_none()
+			// SAFETY: the live core owns this client proxy for its whole lifetime.
+			&& id == unsafe { pw::sys::pw_proxy_get_bound_id(pw::sys::pw_core_get_client(graph.core.as_raw_ptr()).cast()) }
+		{
+			graph.recorder = global
+				.props
+				.and_then(|p| p.get("pipewire.sec.pid")?.parse().ok())
+				.filter(|&pid| pid > 0)
+				.map(Recorder::new);
+		}
+
+		let Ok(client) = graph.registry.bind::<pw::client::Client, _>(global) else {
+			return;
+		};
+		let weak = Rc::downgrade(this);
 		let listener = client
 			.add_listener_local()
 			.info(move |info| {
+				let Some(graph) = weak.upgrade() else { return };
 				let Some(props) = info.props() else { return };
-				let Some(graph) = graph.upgrade() else { return };
-				// Read once: a process tree only changes by exits, which end its streams.
-				let owner = Owner::from_props(|key| props.get(key));
 				let mut graph = graph.borrow_mut();
-				let member = owner.is_some_and(|owner| graph.app.owns(&owner));
-				if let Some(entry) = graph.clients.get_mut(&id) {
-					entry.0 = member;
+				// Classify once at connection time, while ancestry is still visible.
+				if graph.clients.get(&id).is_none_or(|client| client.member.is_some()) {
+					return;
 				}
-				graph.relink();
+				let result = match &graph.app {
+					Some(app) => Ok(Owner::from_props(|key| props.get(key)).is_some_and(|owner| app.owns(&owner))),
+					None => graph
+						.recorder
+						.as_ref()
+						.ok_or("unknown PipeWire recorder PID")
+						.and_then(|recorder| recorder.includes(|key| props.get(key))),
+				};
+				let client = graph.clients.get_mut(&id).unwrap();
+				client.member = Some(result);
+				let pending = std::mem::take(&mut client.pending);
+				if pending.is_empty() {
+					return;
+				}
+				match result {
+					Ok(true) => {
+						for node in pending {
+							graph.update_node(node);
+						}
+					}
+					Ok(false) => {}
+					Err(reason) => {
+						client.member = Some(Ok(false));
+						graph.warn(props.get(*pw::keys::APP_NAME), reason);
+					}
+				}
 			})
 			.register();
-		this.borrow_mut().clients.insert(id, (false, client, listener));
+		graph.clients.insert(
+			id,
+			Client {
+				member: None,
+				pending: HashSet::new(),
+				_binding: (listener, client),
+			},
+		);
+	}
+
+	fn warn(&mut self, name: Option<&str>, reason: &str) {
+		// One default pipewire-pulse server's worth of distinct clients
+		// (module-protocol-pulse/server.c MAX_CLIENTS), even under churn.
+		const LIMIT: usize = 64;
+		if self.app.is_some() || self.warnings >= LIMIT {
+			return;
+		}
+		self.warnings += 1;
+		tracing::warn!(client = ?name.unwrap_or("unknown"), reason, "omitting playback from PipeWire system audio");
+		if self.warnings == LIMIT {
+			tracing::warn!("suppressing further PipeWire ownership warnings for this capture");
+		}
 	}
 
 	fn removed(&mut self, id: u32) {
-		self.nodes.remove(&id);
+		if let Some(link) = self.ports.link_ids.remove(&id)
+			&& self.ports.links.remove(&link).is_some()
+		{
+			self.ports.disconnected.insert(link.0);
+		}
+		if let Some((node, _)) = self.ports.outputs.remove(&id) {
+			self.ports.disconnected.remove(&id);
+			if let Some(node) = self.nodes.get_mut(&node) {
+				node.outputs.remove(&id);
+			}
+			for input in self.ports.inputs.into_iter().flatten() {
+				self.ports.links.remove(&(id, input));
+			}
+		}
+		for input in &mut self.ports.inputs {
+			if *input == Some(id) {
+				*input = None;
+				self.ports.links.retain(|&(_, port), _| port != id);
+			}
+		}
+		if let Some(node) = self.nodes.remove(&id)
+			&& let Some(client) = self.clients.get_mut(&node.client)
+		{
+			client.pending.remove(&id);
+		}
 		self.clients.remove(&id);
-		self.followed.remove(&id);
-		// The daemon destroys a link before either of its ports.
-		if let Some(link) = self.link_ids.remove(&id) {
-			self.links.remove(&link);
-		}
-		if self.ports.remove(&id).is_some() {
-			// PipeWire destroys a port's links with it.
-			self.links.retain(|&(output, input), _| output != id && input != id);
+	}
+
+	fn update_node(&mut self, id: u32) {
+		if let Some(node) = self.nodes.get(&id) {
+			for output in node.outputs.iter().copied().collect::<Vec<_>>() {
+				self.update_port(output);
+			}
 		}
 	}
 
-	/// Whether playback node `node` belongs to the application we follow.
-	fn member(&self, node: u32) -> bool {
-		self.nodes
-			.get(&node)
-			.and_then(|client| self.clients.get(client))
-			.is_some_and(|(member, ..)| *member)
-	}
-
-	/// Link every output port of a followed node to the matching inputs of ours.
-	fn relink(&mut self) {
-		let ours = self.stream.node_id();
-		let inputs: Vec<(u32, String)> = self
-			.ports
-			.iter()
-			.filter(|(_, port)| port.node == ours && !port.output)
-			.map(|(&id, port)| (id, port.channel.clone()))
-			.collect();
-		if inputs.is_empty() {
+	fn update_port(&mut self, output: u32) {
+		self.ports.disconnected.remove(&output);
+		let Some(&(node, side)) = self.ports.outputs.get(&output) else {
 			return;
-		}
-
-		let mut wanted = Vec::new();
-		for (&id, port) in &self.ports {
-			if !port.output || !self.member(port.node) {
+		};
+		let Some(playback) = self.nodes.get(&node) else { return };
+		let follow = playback.direct
+			&& self
+				.clients
+				.get(&playback.client)
+				.is_some_and(|client| client.member == Some(Ok(true)));
+		for (index, input) in self.ports.inputs.into_iter().enumerate() {
+			let Some(input) = input else { continue };
+			if !follow || matches!((side, index), (Side::Left, 1) | (Side::Right, 0)) {
+				self.ports.links.remove(&(output, input));
 				continue;
 			}
-			let Some(side) = linux::side(&port.channel) else {
+			if self.ports.links.contains_key(&(output, input)) {
 				continue;
-			};
-			for (input, channel) in &inputs {
-				let matches = match side {
-					Side::Both => true,
-					Side::Left => channel == "FL",
-					Side::Right => channel == "FR",
-				};
-				if matches && !self.links.contains_key(&(id, *input)) {
-					wanted.push((port.node, id, *input));
-				}
-			}
-		}
-
-		for (node, output, input) in wanted {
-			if self.followed.insert(node) {
-				tracing::debug!(app = %self.id, node, "following an application's playback stream");
 			}
 			let props = pw::properties::properties! {
 				*pw::keys::LINK_OUTPUT_NODE => node.to_string(),
 				*pw::keys::LINK_OUTPUT_PORT => output.to_string(),
-				*pw::keys::LINK_INPUT_NODE => ours.to_string(),
+				*pw::keys::LINK_INPUT_NODE => self.stream.node_id().to_string(),
 				*pw::keys::LINK_INPUT_PORT => input.to_string(),
 				*pw::keys::OBJECT_LINGER => "false",
 			};
 			match self.core.create_object::<pw::link::Link>("link-factory", &props) {
 				Ok(link) => {
-					self.links.insert((output, input), link);
+					self.ports.links.insert((output, input), link);
 				}
-				Err(error) => tracing::warn!(%error, app = %self.id, node, "could not link an application's stream"),
+				Err(error) => tracing::warn!(%error, node, "could not link a playback stream"),
 			}
 		}
 	}
+}
+
+/// Loopback, echo-cancel and combine-stream also expose Stream/Output/Audio.
+/// Their virtual, internally linked playback halves would replay a mix or mic.
+fn direct_playback<'a>(prop: impl Fn(&str) -> Option<&'a str>) -> bool {
+	prop("media.class") == Some("Stream/Output/Audio")
+		&& prop("node.link-group").is_none()
+		&& ["node.virtual", "stream.monitor", "stream.capture.sink"]
+			.iter()
+			.all(|key| matches!(prop(key), None | Some("false" | "0")))
 }
 
 /// List the applications with a playback stream open, each once however many
@@ -1122,38 +1308,9 @@ mod tests {
 		assert!(why.to_string().contains("exited"), "{why}");
 	}
 
-	/// System audio is the default output's monitor: a player the session
-	/// manager links to that output is heard.
-	#[tokio::test]
-	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
-	async fn system_audio_hears_the_default_output() {
-		kio::clock::host_time();
-		let scratch = Scratch::new("system");
-		let tone = scratch.tone(30.0, 440.0);
-		let _child = Child::spawn(
-			std::process::Command::new("pw-cat")
-				.args([
-					"--playback",
-					"--raw",
-					"--format",
-					"f32",
-					"--rate",
-					"48000",
-					"--channels",
-					"2",
-				])
-				.arg(&tone),
-		);
+	mod system;
 
-		let mut capture = Capture::open(Target::System, None, Some(1)).await.unwrap();
-		assert_eq!(capture.layout().channels, 1);
-		// The player may still be connecting when the capture opens.
-		let heard = audible(&mut capture, Duration::from_secs(3)).await;
-		assert!(heard > Duration::from_secs(1), "heard only {heard:?} of the tone");
-	}
-
-	/// System audio opens and keeps delivering while nothing plays: the
-	/// capture is what wakes an idle output.
+	/// An empty system capture still delivers buffers at the requested rate.
 	#[tokio::test]
 	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
 	async fn system_audio_runs_while_nothing_plays() {

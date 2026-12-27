@@ -4,7 +4,7 @@
 
 Parse V4L2 YUYV colorspace, YCbCr encoding, and quantization metadata from the negotiated `kodecs_v4l::Format` in `rs/moq-video/src/capture/v4l2.rs` and label converted frames with `I420::with_color`, reusing PipeWire's camera color normalization policy so UVC webcams reporting BT.601 or full-range YUYV (including BT.601 matrix with BT.709 primaries) decode with accurate colors and never break VA-API.
 
-Non-goals: hardware capture PTS mapping or clock-slew changes (owned by [capture-hardware-pts.md](/quest/0.22.x/capture-hardware-pts.md)), or MJPEG colorspace changes (`I420::from_mjpeg` already handles JPEG).
+Non-goals: hardware capture PTS mapping, clock-slew changes, or MJPEG colorspace changes (`I420::from_mjpeg` already handles JPEG).
 
 ## Plan
 
@@ -36,5 +36,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [#14158](https://github.com/moq-dev/moq/issues/14158) - parent capture timing and colorspace issue (closed by [capture-hardware-pts.md](/quest/0.22.x/capture-hardware-pts.md))
-- [Preserve hardware capture PTS on macOS and PipeWire in moq-video](/quest/0.22.x/capture-hardware-pts.md) - sibling quest split from #14158
+- [#14158](https://github.com/moq-dev/moq/issues/14158) - parent capture timing and colorspace issue

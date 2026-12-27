@@ -326,7 +326,12 @@ struct State {
 	/// The prefixes each session's peer synced since the last flush, which has yet to serve the
 	/// claims sent ahead of them.
 	synced: HashMap<Key, BTreeSet<Path>>,
+	/// Told of what joins `redrawn` ([`Node::watch`]).
+	watch: Option<Watch>,
 }
+
+/// Hears of the broadcasts whose claims may have changed.
+type Watch = Box<dyn Fn(&BTreeSet<Broadcast>) + Send>;
 
 /// The node every lite-07 session of one origin shares.
 #[derive(Clone)]
@@ -463,6 +468,7 @@ impl Node {
 				rerouted: BTreeMap::new(),
 				redrawn: BTreeSet::new(),
 				synced: HashMap::new(),
+				watch: None,
 			})),
 			timer: kio::Shared::new(None),
 			moved: kio::Shared::new(0),
@@ -472,6 +478,13 @@ impl Node {
 	/// A node for the origin whose node is `relay`, that `forwards` as the origin does.
 	pub fn origin(relay: Id, forwards: bool, clock: Deadlines) -> Self {
 		Self::new(NodeName::new(relay), forwards, clock)
+	}
+
+	/// Tell `watch`, in place of any before, of the broadcasts whose claims may have changed or
+	/// gone, before a request follows the change. It runs under the node's lock, so it must not
+	/// call back into the node.
+	pub(crate) fn watch(&self, watch: impl Fn(&BTreeSet<Broadcast>) + Send + 'static) {
+		self.lock().watch = Some(Box::new(watch));
 	}
 
 	/// Whether `other` is this node, rather than another origin's.
@@ -1202,6 +1215,11 @@ impl State {
 		}
 		for origin in changes.routes {
 			self.rerouted.entry(origin).or_insert(cause);
+		}
+		if let Some(watch) = &self.watch
+			&& !changes.broadcasts.is_empty()
+		{
+			watch(&changes.broadcasts);
 		}
 		self.redrawn.append(&mut changes.broadcasts);
 	}

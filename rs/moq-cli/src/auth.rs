@@ -175,7 +175,7 @@ impl Args {
 	}
 
 	/// Run the requested command, writing the key, token, or payload to the chosen
-	/// destination (stdout by default). `serve` runs until SIGINT or SIGTERM.
+	/// destination (stdout by default). `serve` runs until a platform shutdown signal.
 	///
 	/// `cli` holds the settings the command line gave, which `serve` layers over its file.
 	pub async fn run(self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
@@ -562,6 +562,16 @@ struct PublicRules {
 	/// Prefixes an anonymous session may subscribe to, rooted at `/` (repeatable).
 	#[usage(name = "public-subscribe", long = "public-subscribe", setting = "public.subscribe")]
 	subscribe: Vec<Prefix>,
+
+	/// Where anonymous sessions may push tracks, rooted at `/` (repeatable).
+	/// Relays 0.22.0 through 0.22.6 refuse grants with push or listen. Earlier relays ignore these fields.
+	#[usage(name = "public-push", long = "public-push", setting = "public.push")]
+	push: Vec<Prefix>,
+
+	/// Where anonymous sessions may listen for pushed tracks, rooted at `/` (repeatable).
+	/// Relays 0.22.0 through 0.22.6 refuse grants with push or listen. Earlier relays ignore these fields.
+	#[usage(name = "public-listen", long = "public-listen", setting = "public.listen")]
+	listen: Vec<Prefix>,
 }
 
 /// What a session presenting a verified certificate may do.
@@ -569,13 +579,23 @@ struct PublicRules {
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 struct MtlsRules {
-	/// Prefixes a session with a verified certificate may publish, rooted at `/` (repeatable). Empty refuses certificates no rule names.
+	/// Prefixes a session with a verified certificate may publish, rooted at `/` (repeatable).
 	#[usage(name = "mtls-publish", long = "mtls-publish", setting = "mtls.publish")]
 	publish: Vec<Prefix>,
 
 	/// Prefixes a session with a verified certificate may subscribe to, rooted at `/` (repeatable).
 	#[usage(name = "mtls-subscribe", long = "mtls-subscribe", setting = "mtls.subscribe")]
 	subscribe: Vec<Prefix>,
+
+	/// Where sessions with a verified certificate may push tracks, rooted at `/` (repeatable).
+	/// Relays 0.22.0 through 0.22.6 refuse grants with push or listen. Earlier relays ignore these fields.
+	#[usage(name = "mtls-push", long = "mtls-push", setting = "mtls.push")]
+	push: Vec<Prefix>,
+
+	/// Where sessions with a verified certificate may listen for pushed tracks, rooted at `/` (repeatable).
+	/// Relays 0.22.0 through 0.22.6 refuse grants with push or listen. Earlier relays ignore these fields.
+	#[usage(name = "mtls-listen", long = "mtls-listen", setting = "mtls.listen")]
+	listen: Vec<Prefix>,
 
 	/// The role verified certificates have on cluster links: peer or upstream. It covers every certificate and marks another relay, so give a device that is not one its own rule with `link = "none"`.
 	#[usage(
@@ -676,6 +696,10 @@ struct PublicSettings {
 	publish: Option<Vec<String>>,
 	#[usage(cli("--public-subscribe"))]
 	subscribe: Option<Vec<String>>,
+	#[usage(cli("--public-push"))]
+	push: Option<Vec<String>>,
+	#[usage(cli("--public-listen"))]
+	listen: Option<Vec<String>>,
 }
 
 #[expect(
@@ -689,6 +713,10 @@ struct MtlsSettings {
 	publish: Option<Vec<String>>,
 	#[usage(cli("--mtls-subscribe"))]
 	subscribe: Option<Vec<String>>,
+	#[usage(cli("--mtls-push"))]
+	push: Option<Vec<String>>,
+	#[usage(cli("--mtls-listen"))]
+	listen: Option<Vec<String>>,
 	#[usage(cli("--mtls-link"))]
 	link: Option<String>,
 }
@@ -751,9 +779,10 @@ impl Serve {
 				"--limits-token and --limits-remote need --revalidate, which ages out the slots of dead relays"
 			);
 		}
+		let public = &self.public;
 		let mtls = &self.mtls;
 		if mtls.link.is_some() && mtls.publish.is_empty() && mtls.subscribe.is_empty() && mtls.certificates.is_empty() {
-			anyhow::bail!("--mtls-link needs --mtls-publish or --mtls-subscribe, or every certificate is refused");
+			anyhow::bail!("--mtls-link needs --mtls-publish, --mtls-subscribe, or a certificate rule");
 		}
 		// The parser refuses two key sources on the command line; a file can add another.
 		let sources = [&self.key, &self.key_dir, &self.key_set];
@@ -761,12 +790,7 @@ impl Serve {
 			anyhow::bail!("--key, --key-dir, and --key-set conflict; pick one");
 		}
 
-		let rules = |publish: &[Prefix], subscribe: &[Prefix]| {
-			Permissions::new(
-				publish.iter().cloned().collect::<moq_auth::Prefixes>(),
-				subscribe.iter().cloned().collect::<moq_auth::Prefixes>(),
-			)
-		};
+		let prefixes = |role: &[Prefix]| role.iter().cloned().collect::<moq_auth::Prefixes>();
 		let mut policy = Policy::default();
 		policy.keys = match (&self.key, &self.key_dir, &self.key_set) {
 			(Some(key), _, _) => Some(Keys::File(key.clone())),
@@ -774,8 +798,12 @@ impl Serve {
 			(None, None, Some(set)) => Some(Keys::Set(set.clone())),
 			(None, None, None) => None,
 		};
-		policy.public = rules(&self.public.publish, &self.public.subscribe);
-		policy.mtls = rules(&mtls.publish, &mtls.subscribe);
+		policy.public = Permissions::new(prefixes(&public.publish), prefixes(&public.subscribe))
+			.with_push(prefixes(&public.push))
+			.with_listen(prefixes(&public.listen));
+		policy.mtls = Permissions::new(prefixes(&mtls.publish), prefixes(&mtls.subscribe))
+			.with_push(prefixes(&mtls.push))
+			.with_listen(prefixes(&mtls.listen));
 		policy.mtls_link = mtls.link;
 		policy.certificates = mtls.certificates.clone();
 		policy.tier = self.tier.clone();
@@ -888,13 +916,10 @@ impl Serve {
 		let auth = async {
 			match listen {
 				Listen::Tcp(addr) => {
-					let listener = tokio::net::TcpListener::bind(addr)
-						.await
-						.with_context(|| format!("failed to bind {addr}"))?;
+					let listener = moq_tokio::bind::tcp(addr).with_context(|| format!("failed to bind {addr}"))?;
 					// Log the bound address, so `--listen 127.0.0.1:0` reports the port the OS picked.
 					let addr = listener.local_addr().context("failed to read the bound address")?;
 					tracing::info!(%addr, "auth server listening");
-					let listener = listener.into_std().context("failed to serve the auth listener")?;
 					// A relay sends every client's admission from its own address.
 					moq_relay::listener::Server::tcp(listener)
 						.without_source_limit()
@@ -1320,8 +1345,12 @@ mod tests {
 			// Only a re-check keeps a slot alive.
 			(&["--limits-token", "3"], "need --revalidate"),
 			(&["--limits-remote", "3", "--expires", "1h"], "need --revalidate"),
-			// A peer marking with nothing granted to certificates marks nobody.
+			// Push and listen alone cannot admit a MoQ session.
 			(&["--mtls-link", "peer"], "--mtls-link needs"),
+			(
+				&["--mtls-link", "peer", "--mtls-push", "a", "--mtls-listen", "b"],
+				"--mtls-link needs",
+			),
 		] {
 			let argv: Vec<&str> = ["moq", "auth", "serve"].iter().chain(args).copied().collect();
 			let err = serve(&argv).policy().unwrap_err().to_string();
@@ -1344,6 +1373,101 @@ mod tests {
 		let drift =
 			ServeSettings::SETTINGS_REGISTRY.drift(<Serve as usage_rs::argv::spec::CommandArgs>::SETTINGS_BINDINGS);
 		assert!(drift.is_empty(), "{drift:#?}");
+	}
+
+	#[tokio::test]
+	async fn push_and_listen_flags_replace_file_grants_and_respect_certificate_rules() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("auth.toml");
+		let inherited = "ab".repeat(32);
+		let scoped = "3f".repeat(32);
+		let revoked = "9c".repeat(32);
+		std::fs::write(
+			&file,
+			format!(
+				r#"
+[public]
+push = ["public-out"]
+listen = ["public-in"]
+
+[mtls]
+push = ["cert-out"]
+listen = ["cert-in"]
+link = "peer"
+
+[mtls.certificates.{inherited}]
+subscribe = ["news"]
+
+[mtls.certificates.{scoped}]
+publish = ["affiliate"]
+push = []
+listen = []
+link = "none"
+
+[mtls.certificates.{revoked}]
+publish = []
+subscribe = []
+push = []
+listen = []
+"#
+			),
+		)
+		.unwrap();
+		let path = file.to_str().unwrap();
+		let anonymous = moq_auth::Request::new("relay", moq_auth::Transport::Quic, "/");
+		let certificate = |leaf: &str| {
+			let mut request = anonymous.clone();
+			request.tls = Some(moq_auth::Peer::new("client", leaf));
+			request
+		};
+		let prefixes = |paths: &[&str]| {
+			paths
+				.iter()
+				.map(|path| path.parse::<Prefix>().unwrap())
+				.collect::<moq_auth::Prefixes>()
+		};
+
+		let (settings, _) = merged(&["moq", "auth", "serve", path]).unwrap();
+		let policy = settings.policy().unwrap();
+		let public = policy.decide(&anonymous).await.unwrap();
+		assert_eq!(public.push, prefixes(&["public-out"]));
+		assert_eq!(public.listen, prefixes(&["public-in"]));
+		let mtls = policy.decide(&certificate(&inherited)).await.unwrap();
+		assert_eq!(mtls.push, prefixes(&["cert-out"]));
+		assert_eq!(mtls.listen, prefixes(&["cert-in"]));
+
+		let (settings, _) = merged(&[
+			"moq",
+			"auth",
+			"serve",
+			path,
+			"--public-push",
+			"a",
+			"--public-push",
+			"b",
+			"--public-listen",
+			"c",
+			"--mtls-push",
+			"d",
+			"--mtls-listen",
+			"e",
+			"--mtls-listen",
+			"f",
+		])
+		.unwrap();
+		let policy = settings.policy().unwrap();
+		let public = policy.decide(&anonymous).await.unwrap();
+		assert_eq!(public.push, prefixes(&["a", "b"]));
+		assert_eq!(public.listen, prefixes(&["c"]));
+		let mtls = policy.decide(&certificate(&inherited)).await.unwrap();
+		assert_eq!(mtls.subscribe.path, prefixes(&["news"]));
+		assert_eq!(mtls.push, prefixes(&["d"]));
+		assert_eq!(mtls.listen, prefixes(&["e", "f"]));
+
+		let affiliate = policy.decide(&certificate(&scoped)).await.unwrap();
+		assert_eq!(affiliate.publish.path, prefixes(&["affiliate"]));
+		assert!(affiliate.push.is_empty() && affiliate.listen.is_empty());
+		assert!(policy.decide(&certificate(&revoked)).await.is_err());
 	}
 
 	/// The file holds every setting and the certificate rules; a flag beats the file,

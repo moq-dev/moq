@@ -3,14 +3,15 @@ name = "moq-gst"
 description = "Media over QUIC - GStreamer plugin"
 authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
+homepage = "https://moq.dev"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.4"
+version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 publish = true
 
-keywords = ["quic", "webtransport", "gstreamer", "media", "live"]
+keywords = ["quic", "webtransport", "gstreamer", "media", "moq"]
 categories = ["multimedia", "network-programming"]
 
 [lib]

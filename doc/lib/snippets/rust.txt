@@ -1,3 +1,5 @@
+@@ README.md#1
+// items
 @@ doc/bin/relay/index.md#1
 config: moq_relay::Config
 @@ doc/concept/identity.md#1
@@ -6,9 +8,10 @@ use anyhow::Context;
 use moq_net::{origin::RouteOptions, origin::Route, track};
 use tokio::spawn;
 async fn run_job(video: track::Producer, job: Route) {}
+@@ doc/lib/rs/index.md#1
+// items
 @@ doc/lib/rs/index.md#2
-origin: moq_net::origin::Producer
-use moq_net::origin::RouteOptions;
+// items
 @@ doc/lib/rs/kio.md#1
 // items
 @@ doc/lib/rs/moq-net.md#1
@@ -34,7 +37,7 @@ origin: moq_net::origin::Producer, consumer: moq_net::origin::Consumer
 @@ rs/moq-srt/README.md#2
 relay: moq_relay::Relay
 @@ rs/moq-srt/README.md#3
-publish: moq_srt::Publish, passphrase: Option<moq_srt::Passphrase>, origin: moq_net::origin::Producer, path: moq_net::Path
+request: moq_srt::Request, passphrase: Option<moq_srt::Passphrase>, origin: moq_net::origin::Producer, consumer: moq_net::origin::Consumer, path: moq_net::Path
 use moq_srt::Result;
 @@ rs/moq-transcode/README.md#1
 origin: moq_net::origin::Producer, path: moq_net::Path, source: moq_net::broadcast::Consumer
@@ -49,3 +52,16 @@ mut config: moq_transcode::Config
 config: &moq_transcode::Config, catalog: &hang::Catalog
 @@ rs/moq-video/README.md#2
 mut config: moq_video::capture::Config
+@@ doc/migrate/livekit.md#1
+track: moq_net::track::Producer
+use moq_json::snapshot::{Config, Producer};
+@@ doc/migrate/hls.md#1
+
+use moq_hls::server::Config;
+@@ doc/migrate/websockets.md#1
+track: moq_net::track::Producer
+use moq_json::window::{Config, Producer};
+@@ doc/migrate/ingest.md#1
+
+use moq_rtsp::{Client, Config};
+use url::Url;

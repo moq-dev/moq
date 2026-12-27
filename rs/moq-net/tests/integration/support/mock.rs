@@ -73,6 +73,8 @@ struct Conn {
 	latency: Mutex<Duration>,
 	/// Extra one-way delay for writes on unidirectional streams. Zero by default.
 	uni_delay: Mutex<Duration>,
+	/// Monotonic order for writes accepted by the simulated link.
+	events: AtomicUsize,
 }
 
 impl Conn {
@@ -304,7 +306,34 @@ enum Bidi {
 }
 
 /// Every byte written on one stream, shared with the session that opened it.
-type WriteLog = Arc<Mutex<Vec<u8>>>;
+/// One write accepted by the simulated link.
+#[derive(Clone, Debug)]
+pub struct WriteEvent {
+	pub at: Instant,
+	pub order: usize,
+	pub bytes: Vec<u8>,
+}
+
+type WriteLog = Arc<Mutex<Vec<WriteEvent>>>;
+
+fn bytes(log: &WriteLog) -> Vec<u8> {
+	log.lock()
+		.unwrap()
+		.iter()
+		.flat_map(|event| event.bytes.iter().copied())
+		.collect()
+}
+
+fn payload_events(log: &WriteLog) -> Vec<WriteEvent> {
+	let mut events = log.lock().unwrap().clone();
+	if let Some(first) = events.first_mut()
+		&& !first.bytes.is_empty()
+	{
+		first.bytes.remove(0);
+	}
+	events.retain(|event| !event.bytes.is_empty());
+	events
+}
 
 /// A send stream with the knobs of the side that holds it.
 pub struct MockSendStream {
@@ -338,6 +367,8 @@ pub struct MockSendStream {
 	side_losses: Arc<AtomicUsize>,
 	/// What to say ahead of the session's next write (see [`MockSession::interject`]).
 	interjected: Interjected,
+	/// See [`MockSession::plain_resets`].
+	plain_resets: Arc<AtomicBool>,
 	/// Finished or reset.
 	done: bool,
 	/// Finished, so the FIN is acknowledged when [`Self::ack`] says so.
@@ -373,8 +404,8 @@ impl MockSendStream {
 	fn interjected(&self) -> Option<Vec<u8>> {
 		let mut interjected = self.interjected.lock().unwrap();
 		let (kind, _) = interjected.as_ref()?;
-		let first = *self.log.as_ref()?.lock().unwrap().first()?;
-		(lite_kind(&self.session, first) == *kind)
+		let first = self.log.as_ref()?.lock().unwrap().first()?.clone();
+		(lite_kind(&self.session, first.bytes.first().copied().expect("logged write")) == *kind)
 			.then(|| interjected.take())
 			.flatten()
 			.map(|(_, bytes)| bytes)
@@ -384,6 +415,7 @@ impl MockSendStream {
 	fn wrote(
 		&mut self,
 		first: Option<u8>,
+		bytes: Option<&[u8]>,
 		written: Poll<Result<usize, memory::Error>>,
 	) -> Poll<Result<usize, memory::Error>> {
 		if written.is_pending() && !self.blocked {
@@ -404,7 +436,17 @@ impl MockSendStream {
 				});
 				self.bidi = Some(Bidi::Started(history.clone(), kind, index));
 			}
-			let mut arrival = self.conn.lands(self.pipe.departs(size));
+			let departure = self.pipe.departs(size);
+			if let Some(log) = &self.log
+				&& let Some(bytes) = bytes
+			{
+				log.lock().unwrap().push(WriteEvent {
+					at: departure,
+					order: self.conn.events.fetch_add(1, Ordering::Relaxed),
+					bytes: bytes[..size].to_vec(),
+				});
+			}
+			let mut arrival = self.conn.lands(departure);
 			if self.line.uni {
 				arrival = arrival.saturating_add(*self.conn.uni_delay.lock().unwrap());
 			}
@@ -448,7 +490,7 @@ impl poll::SendStream for MockSendStream {
 		if let Some(header) = cuts.and_then(|cuts| cut_header(&cuts, buf)) {
 			let written = ready!(self.inner.poll_write(waiter, &buf[..header]))?;
 			assert_eq!(written, header, "the stream takes a GROUP header whole");
-			let _ = self.wrote(buf.first().copied(), Poll::Ready(Ok(written)));
+			let _ = self.wrote(buf.first().copied(), Some(&buf[..header]), Poll::Ready(Ok(written)));
 			self.cut = true;
 			let offset = poll::SendStream::offset(self);
 			poll::SendStream::reset_at(self, &offset, moq_net::StreamError::TimestampMismatch.to_code());
@@ -457,7 +499,7 @@ impl poll::SendStream for MockSendStream {
 		}
 		if self.conn.hold_writes.load(Ordering::Relaxed) {
 			let written = poll::Session::poll_closed(&self.session, waiter).map(Err);
-			return self.wrote(buf.first().copied(), written);
+			return self.wrote(buf.first().copied(), None, written);
 		}
 		let room = ready!(self.pipe.poll_admit(waiter, &self.line));
 		let buf = &buf[..buf.len().min(room)];
@@ -467,21 +509,18 @@ impl poll::SendStream for MockSendStream {
 			let written = ready!(self.inner.poll_write(waiter, &bytes))?;
 			assert_eq!(written, bytes.len(), "the stream takes what is interjected whole");
 			// Arrives as one, and the session counts only what it wrote.
-			let _ = self.wrote(bytes.first().copied(), Poll::Ready(Ok(written)));
+			let _ = self.wrote(bytes.first().copied(), Some(&bytes), Poll::Ready(Ok(written)));
 			return Poll::Ready(Ok(written - more));
 		}
 		let written = self.inner.poll_write(waiter, buf);
-		if let (Some(log), Poll::Ready(Ok(size))) = (&self.log, &written) {
-			log.lock().unwrap().extend_from_slice(&buf[..*size]);
-		}
-		self.wrote(buf.first().copied(), written)
+		self.wrote(buf.first().copied(), Some(buf), written)
 	}
 
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
 		let first = buf.chunk().first().copied();
 		if self.conn.hold_writes.load(Ordering::Relaxed) {
 			let written = poll::Session::poll_closed(&self.session, waiter).map(Err);
-			return self.wrote(first, written);
+			return self.wrote(first, None, written);
 		}
 		// A logged stream writes one chunk at a time, so the log sees each byte, and one behind a
 		// bottleneck a burst at a time.
@@ -493,7 +532,7 @@ impl poll::SendStream for MockSendStream {
 			return written;
 		}
 		let written = self.inner.poll_write_buf(waiter, buf);
-		self.wrote(first, written)
+		self.wrote(first, None, written)
 	}
 
 	fn set_priority(&mut self, order: i64) {
@@ -542,6 +581,9 @@ impl poll::SendStream for MockSendStream {
 	}
 
 	fn reset_at(&mut self, offset: &u64, code: u32) {
+		if self.plain_resets.load(Ordering::Relaxed) {
+			return poll::SendStream::reset(self, code);
+		}
 		if !self.done {
 			self.done = true;
 			self.record_reset(code);
@@ -824,6 +866,8 @@ struct Side {
 	closed_here: AtomicBool,
 	/// See [`MockSession::interject`].
 	interjected: Interjected,
+	/// See [`MockSession::plain_resets`].
+	plain_resets: Arc<AtomicBool>,
 }
 
 /// The connection statistics a [`MockSession`] reports. Unavailable by default.
@@ -875,6 +919,7 @@ impl MockSession {
 			losses: None,
 			side_losses: self.side.losses.clone(),
 			interjected: self.side.interjected.clone(),
+			plain_resets: self.side.plain_resets.clone(),
 			done: false,
 			finished: false,
 			ack: false,
@@ -988,13 +1033,13 @@ impl poll::Session for MockSession {
 
 	fn send_datagram(
 		&self,
-		payload: Bytes,
+		mut payload: Bytes,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
 		if self.side.no_datagrams.load(Ordering::Relaxed) {
 			return Ok(());
 		}
-		self.inner.send_datagram(payload, options)
+		self.inner.send_datagram_buf(&mut payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {
@@ -1061,7 +1106,7 @@ impl poll::Session for MockSession {
 	}
 
 	fn reliable_reset(&self) -> bool {
-		self.inner.reliable_reset()
+		self.inner.reliable_reset() && !self.side.plain_resets.load(Ordering::Relaxed)
 	}
 }
 
@@ -1339,6 +1384,11 @@ impl MockSession {
 		self.side.losses.fetch_add(1, Ordering::Relaxed);
 	}
 
+	/// Have this side's resets lose what the peer has not read, as over WebTransport.
+	pub fn plain_resets(&self) {
+		self.side.plain_resets.store(true, Ordering::Relaxed);
+	}
+
 	/// How many more streams of the group starting at `start` will be cut.
 	pub fn cuts_left(&self, start: u64) -> usize {
 		self.side.cuts.lock().unwrap().get(&start).copied().unwrap_or(0)
@@ -1428,7 +1478,7 @@ impl MockSession {
 			.iter()
 			.enumerate()
 			.filter_map(|(start, (log, cancelled, ended))| {
-				let bytes = log.lock().unwrap();
+				let bytes = bytes(log);
 				self.is_kind(&bytes, kind).then(|| {
 					(
 						bytes[1..].to_vec(),
@@ -1447,8 +1497,17 @@ impl MockSession {
 	pub fn bidi_replies(&self, kind: u8) -> Vec<Vec<u8>> {
 		let logs = self.side.bidi_writes.lock().unwrap();
 		(logs.iter().flatten())
-			.filter(|[sent, _]| self.is_kind(&sent.lock().unwrap(), kind))
-			.map(|[_, reply]| reply.lock().unwrap().clone())
+			.filter(|[sent, _]| self.is_kind(&bytes(sent), kind))
+			.map(|[_, reply]| bytes(reply))
+			.collect()
+	}
+
+	/// The writes on each recorded bidi stream, with their simulated send instants.
+	pub fn bidi_events(&self, kind: u8) -> Vec<[Vec<WriteEvent>; 2]> {
+		let logs = self.side.bidi_writes.lock().unwrap();
+		(logs.iter().flatten())
+			.filter(|[sent, _]| self.is_kind(&bytes(sent), kind))
+			.map(|[sent, reply]| [payload_events(sent), reply.lock().unwrap().clone()])
 			.collect()
 	}
 
@@ -1459,7 +1518,7 @@ impl MockSession {
 	fn writes(&self, streams: &[WriteLog], kind: u8) -> Vec<Vec<u8>> {
 		streams
 			.iter()
-			.map(|stream| stream.lock().unwrap().clone())
+			.map(bytes)
 			.filter(|bytes| self.is_kind(bytes, kind))
 			.map(|bytes| bytes[1..].to_vec())
 			.collect()
@@ -1537,6 +1596,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			withhold_close: Default::default(),
 			closed_here: Default::default(),
 			interjected: Default::default(),
+			plain_resets: Default::default(),
 		}),
 	};
 

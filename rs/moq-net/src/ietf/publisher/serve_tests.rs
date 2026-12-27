@@ -6,6 +6,33 @@ use crate::ietf::GroupOrder;
 use crate::lite::test_transport::{Log, ScriptedSession, Sent};
 use crate::model::ProduceTest;
 
+#[kio::test]
+async fn datagram_payload_stays_shared_until_received() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let (a, b) = crate::transport::memory::pair(Default::default());
+		let session = Transport::new(a);
+		let datagram = crate::datagram::Datagram::new(crate::Timestamp::ZERO, vec![7; 1024]);
+		assert!(emit_datagram(
+			&session,
+			version,
+			u64::MAX,
+			Default::default(),
+			0,
+			u64::MAX,
+			&datagram
+		));
+		assert!(!datagram.payload.is_unique(), "{version} copied the payload");
+		let Poll::Ready(Ok(body)) = b.poll_recv_datagram(&kio::Waiter::noop()) else {
+			panic!("missing datagram")
+		};
+		assert!(datagram.payload.is_unique());
+		let (object, _) = ietf::ObjectDatagram::decode_slice(&body, version).unwrap();
+		assert_eq!(object.track_alias, u64::MAX);
+		assert_eq!(object.group_id, u64::MAX);
+		assert_eq!(object.body, ietf::DatagramBody::Payload(datagram.payload));
+	}
+}
+
 fn occurrences(log: &Log, needle: &[u8]) -> usize {
 	let writes = log.writes.lock().unwrap();
 	writes.windows(needle.len()).filter(|window| *window == needle).count()

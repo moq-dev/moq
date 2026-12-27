@@ -2,6 +2,17 @@
  * Reactive, safe signals: observable values, derived computeds, and effects
  * that track their dependencies and clean up automatically.
  *
+ * @remarks
+ * Plain data uses deep equality, class instances use identity, and clock values compare by value.
+ * `set` and `update` notify on change; `mutate` and `set(value, true)` always notify. A
+ * {@link Computed} is `undefined` until its first run and after `close()`; standalone computeds
+ * must be closed, while `effect.computed()` closes with its parent. An effect rerun waits for
+ * every `effect.spawn` task from the previous run, so register `effect.cleanup` unconditionally
+ * and prefer scoped helpers such as `effect.interval`, `timer`, `event`, `watch`, and `effect.race`
+ * over raw timers or listeners. Terminal state uses one `closed: GetPromise<Error | null>` handle
+ * (`undefined` open, `null` clean close, `Error` abort); `Once` is an awaitable thenable, not a
+ * `Promise`.
+ *
  * @module
  */
 import { Duration, Instant, now, sleep, sleepUntil, Wall } from "@moq/clock";
@@ -1224,6 +1235,10 @@ export class Effect {
 	/**
 	 * Settles with the first of `values`, like the free {@link race}, or resolves `undefined` once the
 	 * current run is torn down. Either way it drops every listener it registered.
+	 *
+	 * A value can win the race one microtask before teardown and still reach the awaiting task
+	 * after cleanup. In a {@link spawn} task, check `effect.abort.aborted` after `await effect.race(...)`
+	 * before writing signals, using resources, or starting children with {@link run}.
 	 */
 	race<const T extends readonly unknown[]>(values: T): Promise<Awaited<T[number]> | undefined> {
 		return raceUntil(values, this.#abort.signal);

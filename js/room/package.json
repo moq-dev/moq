@@ -1,8 +1,17 @@
 {
 	"name": "@moq/room",
 	"type": "module",
-	"version": "0.22.1",
+	"version": "0.22.2",
 	"description": "Headless multi-participant rooms over MoQ: announce-derived roster, local publish, remote watch, and a chat track",
+	"keywords": [
+		"moq",
+		"video-conferencing",
+		"chat",
+		"webtransport",
+		"realtime"
+	],
+	"homepage": "https://doc.moq.dev/lib/js/room",
+	"bugs": "https://github.com/moq-dev/moq/issues",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
 		"type": "git",

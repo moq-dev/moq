@@ -1651,6 +1651,30 @@ fn max_incoming_counts_accepts_in_progress() {
 	assert_eq!(pair.server.open_connections(), 1);
 }
 
+#[test]
+fn a_split_accept_probes_only_if_the_current_socket_prevents_fragmentation() {
+	for allow_mtud in [false, true] {
+		let mut pair = Pair::new(Default::default(), server_config());
+		pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+		pair.server.set_allow_mtud(!allow_mtud);
+		let client = pair.begin_connect(client_config());
+		pair.drive_client();
+		pair.drive_server();
+		let incoming = pair.server.pop_waiting_incoming();
+		let accepting = pair.server.start_split_accept(incoming, pair.time);
+
+		// The connection isn't registered yet, so it misses the driver's rebind event.
+		pair.server.set_allow_mtud(allow_mtud);
+		let server = pair.server.finish_split_accept(accepting);
+		pair.drive();
+		pair.finish_connect(client, server);
+		assert_eq!(
+			pair.server_conn_mut(server).stats().path.sent_plpmtud_probes > 0,
+			allow_mtud
+		);
+	}
+}
+
 /// The shared byte budget bounds what pending attempts hold, first datagram included, so Initials
 /// stop being taken once it is spent however many slots remain.
 #[test]

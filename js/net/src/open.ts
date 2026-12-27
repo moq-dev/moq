@@ -1,6 +1,7 @@
 import { Duration, sleep } from "@moq/clock";
 import { type Getter, race } from "@moq/signals";
 import { isFirefox } from "./connection/browser.ts";
+import { diagnosticsOf } from "./connection/diagnostics.ts";
 import type { Probe, TransportStats } from "./connection/stats.ts";
 import { transportStats } from "./connection/stats.ts";
 import { transportOf } from "./connection/transport.ts";
@@ -94,6 +95,7 @@ type Credit =
 
 /** The transport a line opens its streams on. */
 interface Opener<T> {
+	quic: WebTransport;
 	/** Create a stream, asking the transport to `wait` for credit or refuse without it. */
 	create: (sendOrder: number, wait: boolean) => Promise<T>;
 	rank: (stream: T, sendOrder: number) => void;
@@ -239,7 +241,10 @@ class Line<T> {
 			// Left the line first.
 			return;
 		}
-		if (this.#leave(waiting)) waiting.reject(new StreamCredit());
+		if (this.#leave(waiting)) {
+			diagnosticsOf(this.#opener.quic)?.record("credit_stall", "stream credit stalled");
+			waiting.reject(new StreamCredit());
+		}
 	}
 
 	/** Take credit as out once `waiting` has waited {@link PATIENCE} with its create still pending. */
@@ -282,7 +287,7 @@ class Line<T> {
 			const lowest = open.shift();
 			// The opens behind rank lower still.
 			if (!lowest || lowest.sendOrder >= rank) break;
-			console.debug(`reset a lower stream to make room: sendOrder=${lowest.sendOrder} waiting=${rank}`);
+			diagnosticsOf(this.#opener.quic)?.preempt(lowest.sendOrder, rank);
 			lowest.preempt();
 			this.#resets++;
 			reset = true;
@@ -469,6 +474,7 @@ export function lines(quic: WebTransport): Lines {
 	};
 	const session: Lines = {
 		uni: new Line({
+			quic,
 			create: (sendOrder, wait) =>
 				quic.createUnidirectionalStream(options(sendOrder, wait)) as Promise<SendStream>,
 			rank: (stream, sendOrder) => {
@@ -482,6 +488,7 @@ export function lines(quic: WebTransport): Lines {
 			room: { streams, silent: () => silent },
 		}),
 		bi: new Line({
+			quic,
 			create: (sendOrder, wait) => quic.createBidirectionalStream(options(sendOrder, wait)),
 			rank: (stream, sendOrder) => {
 				(stream.writable as SendStream).sendOrder = sendOrder;

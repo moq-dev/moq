@@ -120,8 +120,11 @@ export class File {
 		const signal = effect.abort;
 
 		const bitmap = await createImageBitmap(file);
+		if (signal.aborted) {
+			bitmap.close();
+			return;
+		}
 		effect.cleanup(() => bitmap.close());
-		if (signal.aborted) return;
 
 		// One frame, then nothing until teardown ends the stream.
 		let sent = false;

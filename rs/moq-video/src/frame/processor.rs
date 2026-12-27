@@ -55,7 +55,7 @@ impl Plan {
 	/// stage and leaves its scaling to that pass. A capture that keeps one
 	/// axis at the picture size, such as 1920x1080 to 640x1080, has nothing
 	/// for that pass to scale there, and converts in one BGRA pass.
-	#[cfg(any(feature = "capture", all(target_os = "windows", feature = "render"), test))]
+	#[cfg(any(windows_screen, all(target_os = "windows", feature = "render"), test))]
 	pub fn capture_stage(picture: Size, scaled: Size) -> Size {
 		// Less than the even half of `picture`, so the half never upscales and
 		// the NV12 pass always has something to scale on that axis.
@@ -87,7 +87,7 @@ impl Plan {
 
 	/// Converts BGRA to NV12 and crops odd edges. The output has the even
 	/// picture size, or `scaled` if set.
-	#[cfg(any(feature = "capture", all(target_os = "windows", feature = "render"), test))]
+	#[cfg(any(windows_screen, all(target_os = "windows", feature = "render"), test))]
 	pub fn capture(source: Size, scaled: Option<Size>) -> Result<Self, Error> {
 		let picture = Size::new(source.width & !1, source.height & !1);
 		if picture.width == 0
@@ -118,7 +118,7 @@ impl Plan {
 	}
 
 	/// The same plan, converting into `color` instead.
-	#[cfg(any(feature = "capture", all(target_os = "windows", feature = "render"), test))]
+	#[cfg(any(windows_screen, all(target_os = "windows", feature = "render"), test))]
 	pub fn with_color(self, color: Color) -> Result<Self, Error> {
 		Ok(Self {
 			space: space(color)?,

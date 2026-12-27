@@ -518,7 +518,7 @@ async fn a_first_connect_past_the_limit_retries_until_a_place_opens() {
 }
 
 #[tokio::test]
-async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
+async fn expired_verified_tokens_count_under_the_token_root_and_admitted_auth_tier() {
 	let keys = tempfile::tempdir().unwrap();
 	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let key_path = keys.path().join("key.jwk");
@@ -546,6 +546,12 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 		// closed session before we can inspect its label and tier below.
 		config.stats.interval = Some(Duration::from_secs(3600).into());
 		let relay = start(config).await;
+		if let Some(tier) = tier {
+			relay
+				.stats
+				.try_tier(moq_net::stats::Tier::new(moq_net::Path::from_static(tier)))
+				.unwrap();
+		}
 		assert_refused(
 			format!("https://{}/attacker/path?jwt={token}", relay.quic)
 				.parse()

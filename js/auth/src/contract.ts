@@ -64,8 +64,13 @@ const RefusalRootSchema = z.pipe(
 /** An application's name for why it refused: 1 to 32 of `a-z`, `0-9`, `_`, and `-`, so it never carries prose or a credential. */
 export const RefusalDetailSchema = z.string().check(z.regex(/^[a-z0-9_-]{1,32}$/, "invalid refusal detail"));
 
-// A relay renders the tier as a metrics label; empty is the default tier.
-const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
+// Only ASCII is valid, so length counts bytes. Empty is the default tier.
+const TierSchema = z
+	.string()
+	.check(
+		z.maxLength(64, "invalid tier: maximum 64 bytes"),
+		z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"),
+	);
 
 /**
  * How a session reached the relay; `http` is a one-shot request on the relay's web listener.
@@ -232,6 +237,16 @@ const BaseRequestSchema = z.object({
 	 * `tls`, it admits nothing by itself. Absent from a relay that predates it.
 	 */
 	identity: z.optional(z.string()),
+	/**
+	 * Whether the session holds any broadcast announced to the relay, as of this event.
+	 *
+	 * Absent until the session first publishes, `true` while it does, and `false` once its last
+	 * broadcast ends. Each change sends a `revalidate` under a grant that carries `revalidate`, so
+	 * a server can cap a tenant's concurrent publishers: refuse or narrow a session that starts
+	 * publishing past the cap, and free its place on `false` or its `end`. Also absent for a
+	 * cluster link, and from a relay that predates it.
+	 */
+	publishing: z.optional(z.boolean()),
 });
 
 /**
@@ -325,7 +340,7 @@ const GrantWireSchema = z.strictObject({
 	expires: z.optional(UnixSecondsSchema),
 	/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
 	revalidate: z.optional(z.int().check(z.positive())),
-	/** The stats tier this session's traffic is bucketed under: `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
+	/** Stats tier of up to 64 bytes in `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
 	tier: z.optional(TierSchema),
 	/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
 	label: z.optional(PathSchema),
@@ -333,12 +348,12 @@ const GrantWireSchema = z.strictObject({
 	 * What the auth server says about the connection, as named text entries of its own choosing:
 	 * a user, a device, or an ID to look up.
 	 *
-	 * A tunnel the session dials carries the entries to whoever accepts it, and the relay writes
-	 * them to debug logs; it interprets none and adds none of its own. An empty set says nothing
-	 * about the connection, so never read it as internal or trusted. Never put a credential in
-	 * one, since whoever reads it could use it: send the token's ID, or the facts it proved. A
-	 * server may copy in the request's `id`, to match a tunnel's logs on every relay to the
-	 * connection that opened it.
+	 * A tunnel the session dials carries the entries to whoever accepts it, and a track it pushes
+	 * to whoever listens. The relay writes a tunnel's to debug logs; it interprets none and adds
+	 * none of its own. An empty set says nothing about the connection, so never read it as
+	 * internal or trusted. Never put a credential in one, since whoever reads it could use it:
+	 * send the token's ID, or the facts it proved. A server may copy in the request's `id`, to
+	 * match a tunnel's logs on every relay to the connection that opened it.
 	 *
 	 * At most 64 entries and 4,096 bytes of keys and values, counted as UTF-8. Keys are not
 	 * empty, and neither keys nor values hold control characters. More refuses the whole grant,
@@ -356,7 +371,7 @@ const GrantWireSchema = z.strictObject({
 	 *
 	 * It lifts the session to the relay's limits for peers, shows it hidden routes, and drains it
 	 * after the clients at shutdown. With `dial`, its word is also taken on who opened each tunnel
-	 * it carries for others.
+	 * it carries for others, and with `push` on who sent each push.
 	 */
 	link: z.optional(LinkSchema),
 	/**

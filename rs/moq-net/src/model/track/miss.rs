@@ -1405,6 +1405,7 @@ impl Misses {
 		// up to its bound, since nothing will produce a group to judge them below; those a
 		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
+		let window_ends = bound.is_some();
 		let ends = bound.map(|bound| bound.end);
 		let (bound, awaited_at) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
@@ -1412,9 +1413,12 @@ impl Misses {
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
 		// upstream range waiting past the live edge holds back none of them. A group the
 		// subscription already dropped can also be filled.
+		let lost = &state.data.eviction.lost;
+		let any = (!window_ends && !lost.dropped.is_empty()).then(|| RangeSet::from_iter(std::iter::once(0..u64::MAX)));
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
-			(super::FeedStart::Pending(_), _) => return asks,
+			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !window_ends => return asks,
+			(super::FeedStart::Pending(_), _) if !window_ends => any.as_ref(),
 			_ => None,
 		};
 		if !state.readable() && bound.is_none() {
@@ -1426,15 +1430,9 @@ impl Misses {
 		// group need a look.
 		let unknown = self.unknown(state, drift);
 		// A subscription can account for a group without delivering it. A reader still
-		// owed it asks for history even if no group has arrived on the copy yet.
-		let dropped = state
-			.data
-			.eviction
-			.lost
-			.dropped
-			.iter()
-			.next_back()
-			.map(|(run, _)| run.end - 1);
+		// owed it asks for history even if no group has arrived on the copy yet, and once a
+		// full pool or the grace forgot the drop itself.
+		let dropped = lost.reached.and_then(|end| end.checked_sub(1));
 		// A bounded feed can settle without delivering the largest group it reported.
 		// Until then the group may still arrive live.
 		let mut newest = state.data.newest_produced;
@@ -1484,8 +1482,20 @@ impl Misses {
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
-				for covered in state.data.eviction.lost.not_dropped(&run) {
+				for covered in lost.not_dropped(&run) {
+					// An eviction is retryable too. The pending feed may never report the
+					// group again, so keep it in the ask even though it was not dropped by
+					// that feed.
+					let evicted: Vec<u64> = lost
+						.keys
+						.range(covered.clone())
+						.map(|(key, _)| *key)
+						.filter(|key| set.contains(key))
+						.collect();
 					set.remove(covered.start..=covered.end - 1);
+					for key in evicted {
+						set.insert(key..=key);
+					}
 				}
 			}
 			set
@@ -1575,10 +1585,21 @@ impl Misses {
 					span.insert(*run.start()..*run.end() + 1);
 				}
 			}
+			// A pending feed narrows new candidates to dropped and evicted groups, but must
+			// not forget verdicts for the groups it still covers.
+			let clip_span = has_unresolved.then(|| {
+				let mut full = RangeSet::new();
+				if low <= top {
+					full.insert(low..top.saturating_add(1));
+				}
+				full
+			});
+			let clip_span = clip_span.as_ref().unwrap_or(&span);
 			let clip = |set: &RangeSet<u64>| -> RangeSet<u64> {
 				set.iter()
 					.flat_map(|run| {
-						span.overlapping(run)
+						clip_span
+							.overlapping(run)
 							.map(move |s| s.start.max(run.start)..s.end.min(run.end))
 					})
 					.collect()
@@ -1596,6 +1617,14 @@ impl Misses {
 					}
 				}
 				self.stale = stale;
+			}
+			// A deferred gap outside the pending filter must become unjudged again. It
+			// remains eligible when the feed's start resolves, rather than being lost when
+			// the deferred queue is rebuilt below.
+			for (&start, &(end, _)) in &self.deferred.runs {
+				for outside in span.gaps(&(start..end)) {
+					self.judged.remove(outside);
+				}
 			}
 			for (&start, &(end, _)) in &self.deferred.runs {
 				for run in span.overlapping(&(start..end)) {
@@ -1828,7 +1857,22 @@ impl Misses {
 				&& state.data.upstream.anchors.received()
 				&& named.is_none_or(|named| named >= start);
 		if unasked && start > 0 {
-			candidates.remove(0..start);
+			// A finished feed cannot re-offer history on an update. An unlimited
+			// reader can fetch what a previous live join left out even on a wire
+			// whose fills carry no budget. Keep finite ranges behind that start.
+			if state.final_key().is_some()
+				&& matches!(
+					state.data.upstream.start,
+					super::FeedStart::Declared(_) | super::FeedStart::Resolved { limited: true, .. }
+				) {
+				for (run, budget) in drift.asked.runs(0..start) {
+					if budget != Duration::MAX {
+						candidates.remove(run);
+					}
+				}
+			} else {
+				candidates.remove(0..start);
+			}
 		}
 		// History left unasked stays unjudged, so a start that changes judges it again.
 		for run in candidates.iter() {
@@ -2376,7 +2420,7 @@ impl Misses {
 		// at the next live group or the budget's edge too, and the lookup stops there: past
 		// it the keys have another successor, found afresh from where the next stretch starts.
 		// A departed timestamp can lie above an empty departure outside the window.
-		let ceiling = bound.into_iter().chain(edge).chain(drifting.read).min();
+		let ceiling = bound.into_iter().chain(edge).chain(drifting.reach).min();
 		let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
 		let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
 		// A group the cache holds that no walk hands out, such as one the publisher cut, is judged
@@ -3192,7 +3236,8 @@ impl TrackState {
 		if !self.data.drops.map.is_empty() || !self.data.eviction.lost.dropped.is_empty() {
 			return false;
 		}
-		let mut newest = self.data.newest_produced;
+		let mut newest =
+			(self.data.newest_produced).max(self.data.eviction.lost.reached.and_then(|end| end.checked_sub(1)));
 		if self.is_complete() {
 			newest = newest.max(self.cache.largest().map(|position| position.group));
 		}
@@ -3458,6 +3503,9 @@ pub(super) struct Lost {
 	keys: BTreeMap<u64, Eviction>,
 	// Dropped runs, by when: a run is as cheap as a key, however wide a peer made it.
 	dropped: RangeMap<u64, crate::clock::Instant>,
+	/// One past the highest key this feed dropped for itself, kept once the drop is forgotten: a
+	/// reader still owed a group below it asks for history where no group arrived above.
+	reached: Option<u64>,
 	// Every entry still within the grace, one re-arrived since included until it expires,
 	// which bounds this by the entries in a grace.
 	order: VecDeque<(crate::clock::Instant, ops::Range<u64>)>,
@@ -3498,6 +3546,7 @@ impl Lost {
 		if run.is_empty() || self.dropped.gaps(&run).next().is_none() {
 			return;
 		}
+		self.reached = self.reached.max(Some(run.end));
 		self.dropped.insert(run.clone(), now);
 		self.revision += 1;
 		self.order.push_back((now, run));
@@ -3507,6 +3556,7 @@ impl Lost {
 	/// deliver them. Their entries in the order expire as usual, forgetting nothing then.
 	pub fn forget_dropped(&mut self) {
 		self.dropped.clear();
+		self.reached = None;
 		self.revision += 1;
 	}
 
@@ -3515,6 +3565,7 @@ impl Lost {
 	pub fn forget_dropped_from(&mut self, from: u64) {
 		if from < u64::MAX {
 			self.dropped.remove(from..u64::MAX);
+			self.reached = self.reached.map(|end| end.min(from));
 			self.revision += 1;
 		}
 	}

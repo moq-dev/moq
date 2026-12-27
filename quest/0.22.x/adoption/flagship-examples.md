@@ -4,13 +4,13 @@
 
 Ensure every flagship Rust crate and TypeScript package has concise, CI-checked, runnable standalone examples that demonstrate real end-to-end behavior (without touching the 17 internal `examples/fuzz-seeds.rs` targets or adding native SDK examples yet).
 
-Non-goals: relocating `examples/fuzz-seeds.rs` (wired into `sh/rs/fuzz.sh` and `sh/rs/select.test.py`), upgrading `rs/hang/examples/video.rs` or adding `js/json/examples/` (owned exclusively by [canonical-examples](/quest/0.22.x/cold-start-docs/canonical-examples.md)), or adding Swift, Kotlin, C++, and C standalone examples (deferred to [native-sdk-examples](/quest/0.24/native-sdk-examples.md)).
+Non-goals: relocating `examples/fuzz-seeds.rs` (wired into `sh/rs/fuzz.sh` and `sh/rs/select.test.py`), upgrading `rs/hang/examples/video.rs` or adding `js/json/examples/` (owned exclusively by canonical-examples), or adding Swift, Kotlin, C++, and C standalone examples (deferred to [native-sdk-examples](/quest/0.24/native-sdk-examples.md)).
 
 ## Plan
 
 Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ fix `moq-relay/examples/embed.rs` and add minimal standalone examples for flagship Rust and JS packages while leaving `fuzz-seeds.rs` untouched and deferring Swift/Kotlin/C++/C examples to `0.24` (rejected: relocating 17 `fuzz-seeds.rs` files; fixing only existing examples; dropping example work).
 
-Updated 2026-12-25 (maintainer, `/quest-plan` backlog reconciliation): ✅ move `rs/hang/examples/video.rs` (decodable H.264/Opus frames) and `js/json/examples/` exclusively into [canonical-examples](/quest/0.22.x/cold-start-docs/canonical-examples.md) so the two example quests touch disjoint files (rejected: duplicating `video.rs` and `js/json/examples/` across both quests).
+Updated 2026-12-25 (maintainer, `/quest-plan` backlog reconciliation): ✅ move `rs/hang/examples/video.rs` (decodable H.264/Opus frames) and `js/json/examples/` exclusively into canonical-examples so the two example quests touch disjoint files (rejected: duplicating `video.rs` and `js/json/examples/` across both quests).
 
 Steps:
 
@@ -32,6 +32,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [canonical-examples](/quest/0.22.x/cold-start-docs/canonical-examples.md) - owns `rs/hang/examples/video.rs` and `js/json/examples/`
 - [native-sdk-examples](/quest/0.24/native-sdk-examples.md) - deferred standalone examples for Swift, Kotlin, C++, and C
-- [incumbent-migration-guides](/quest/0.22.x/adoption/incumbent-migration-guides.md) - links runnable examples from migration guides

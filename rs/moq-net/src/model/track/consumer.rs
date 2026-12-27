@@ -136,9 +136,9 @@ impl SkipLookup for kio::Consumer<TrackState> {
 pub(in super::super) struct Debt {
 	/// The first frame at or past the run's start the copy lacks and still waits for, or `None`
 	/// once it owes nothing of the group from there: it gave the group up (skipped, dropped,
-	/// superseded, or cut), holds it whole, started past it or is fed no subscription covering
-	/// it with no fetch waiting on it, or let go of it after it arrived. A copy whose track
-	/// ended still owes the rest of a group it holds part of, or fetches.
+	/// superseded, or cut), holds it whole, started past it or has no subscription that feeds it
+	/// or may once placed, with no fetch waiting on it, or let go of it after it arrived. A copy
+	/// whose track ended still owes the rest of a group it holds part of, or fetches.
 	pub lacking: Option<u64>,
 	/// Whether the copy committed a frame of the run, rather than giving it all up.
 	pub delivered: bool,
@@ -234,6 +234,16 @@ impl Consumer {
 				delivered: false,
 			}),
 		})
+	}
+
+	/// The first frame of group `key` this copy owes, for a test of the session that feeds it.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn lacking(&self, key: u64) -> Option<u64> {
+		let mut lacking = None;
+		self.debts(&kio::Waiter::noop(), &mut |debt_of| {
+			lacking = debt_of(key, 0..=0).lacking
+		});
+		lacking
 	}
 
 	/// The newest group this copy holds and how many of its frames it committed, or `None`
@@ -539,6 +549,19 @@ impl Consumer {
 			let state = state?.read();
 			let slot = state.data.lookup.get(&key).filter(|slot| slot.serves_end())?;
 			Some(slot.serving().consume())
+		})
+	}
+
+	/// The most frames a copy of group `key` cached here, even a failed one, shows it holds, if
+	/// past `at`, to a reader at `index`; see [`group::Handle::shown_past`].
+	pub(in super::super) fn shown_past(&self, key: u64, at: usize, index: usize) -> Option<usize> {
+		if let Some(serving) = self.serving() {
+			return serving.shown_past(key, at, index);
+		}
+		self.with_state(|state| {
+			let state = state?.read();
+			let slot = state.data.lookup.get(&key)?;
+			slot.copies().filter_map(|copy| copy.shown_past(at, index)).max()
 		})
 	}
 
@@ -1880,9 +1903,13 @@ impl kio::Task for Fetching {
 					let polled = fetch.poll_answer(waiter);
 					// Created in the meantime: fetch from the track that took the request over,
 					// which wakes this as it does.
-					match fetch.moved() {
-						Some(moved) => *fetch = moved,
-						None => break ready!(polled),
+					if let Some(moved) = fetch.moved() {
+						*fetch = moved;
+						continue;
+					}
+					match polled {
+						Poll::Ready(Err(_)) if fetch.lapsed() => *fetch = fetch.again(fetch.state.clone()),
+						polled => break ready!(polled),
 					}
 				};
 				// Taken, so a batch fill can serve its next group even if the caller
@@ -1969,6 +1996,18 @@ impl CachedFetch {
 			return None;
 		}
 		let state = self.state.read().data.successor.clone()?.consume();
+		Some(self.again(state))
+	}
+
+	/// Whether the group landed and was evicted before the fill this joined answered it, with
+	/// room for a fill of its own to hold it this time.
+	fn lapsed(&self) -> bool {
+		(self.result.as_ref()).is_some_and(|join| join.outcome().read().is_lapsed(self.key))
+			&& (self.state.read().unholdable(self.key..self.key + 1)).is_empty()
+	}
+
+	/// The same fetch, made of `state` now.
+	fn again(&self, state: kio::Consumer<TrackState>) -> Self {
 		let opened = state.read().cache.pool().now_wall();
 		let request = FetchOptions {
 			options: group::Fetch {
@@ -1978,11 +2017,10 @@ impl CachedFetch {
 			},
 			end: self.frame_end,
 		};
-		let moved = Self::new(state, self.key, request, opened);
-		Some(Self {
+		Self {
 			judges_drift: self.judges_drift,
-			..moved
-		})
+			..Self::new(state, self.key, request, opened)
+		}
 	}
 
 	fn poll_answer(&self, waiter: &kio::Waiter) -> Poll<Result<group::Consumer>> {
@@ -2061,6 +2099,8 @@ impl CachedFetch {
 		// closing without an answer means its handlers went away.
 		let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
 			Some(err) => Poll::Ready((err.clone(), None)),
+			// Produced, so a miss would be a lie.
+			None if outcome.is_lapsed(key) => Poll::Ready((Error::Stream(StreamError::Evicted), None)),
 			None if outcome.is_accepted(key) => {
 				Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
 			}

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use url::Url;
 
 use super::{Answer, Grant, Handle, Selector, State};
-use crate::{Error, Result};
+use crate::{Error, Result, extract_jwt as jwt};
 
 #[doc(inline)]
 pub use kixel_net::auth::{EmptyToken, Token};
@@ -750,29 +750,10 @@ fn credential(url: &Url, tokens: &[Token]) -> (Option<String>, Option<String>) {
 /// picked could not carry it in SETUP.
 #[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) fn locate(url: &Url, credential: &str, versions: &crate::Versions) -> Url {
-	match versions.iter().all(|version| version.has_setup_token()) {
+	match versions.iter().all(crate::Version::has_setup_token) {
 		true => url.clone(),
 		false => with_jwt(url, credential),
 	}
-}
-
-/// The request target's query: the URL's own, or for `unix:` the one inside `?path=`.
-fn target_query(url: &Url) -> Option<String> {
-	match url.scheme() {
-		"unix" => url
-			.query_pairs()
-			.find(|(k, _)| k == "path")
-			.and_then(|(_, path)| path.split_once('?').map(|(_, query)| query.to_string())),
-		_ => url.query().map(str::to_string),
-	}
-}
-
-/// The non-empty `jwt` the URL's request target already carries.
-pub(crate) fn jwt(url: &Url) -> Option<String> {
-	let query = target_query(url)?;
-	url::form_urlencoded::parse(query.as_bytes())
-		.find(|(k, v)| k == "jwt" && !v.is_empty())
-		.map(|(_, v)| v.into_owned())
 }
 
 /// `url` with `jwt` appended to its request target's query.

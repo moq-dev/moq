@@ -566,9 +566,8 @@ enum Outcome {
 	/// Aborted, or refused before anyone published it.
 	Aborted {
 		refusal: Refusal,
-		/// The end declared before the abort. Readers reaching it get the clean end only if it
-		/// had settled first ([`End::settled`]); otherwise a group below it was still open, and
-		/// they get the refusal's error.
+		/// The end declared before the abort. A read reaching it ends cleanly if it settled
+		/// for the whole track ([`End::settled`]) or from the reader's start ([`TailState::DrainedFrom`]).
 		end: Option<End>,
 		/// Where production stopped when the open groups went.
 		resume: Option<Position>,
@@ -655,25 +654,28 @@ enum TailState {
 	Pending(crate::clock::Instant),
 	/// Received copy whose wire subscription settled its tail: no further live groups arrive.
 	Settled,
+	/// The wire settled, then the copy aborted with earlier groups unfinished. From
+	/// this key to the declared end, nothing the wire promised was still in flight.
+	DrainedFrom(u64),
 }
 
 impl TailState {
 	fn pending(self) -> Option<crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
-			Self::Local | Self::Settled => None,
+			Self::Local | Self::Settled | Self::DrainedFrom(_) => None,
 		}
 	}
 
 	fn pending_mut(&mut self) -> Option<&mut crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
-			Self::Local | Self::Settled => None,
+			Self::Local | Self::Settled | Self::DrainedFrom(_) => None,
 		}
 	}
 
 	fn is_received(self) -> bool {
-		matches!(self, Self::Pending(_) | Self::Settled)
+		!matches!(self, Self::Local)
 	}
 }
 
@@ -821,10 +823,21 @@ impl Fed {
 	}
 
 	/// Whether a subscription feeds group `key` to the copy.
-	fn covers(&self, key: u64) -> bool {
+	pub(crate) fn covers(&self, key: u64) -> bool {
 		match self {
 			Self::All => true,
 			Self::Groups(groups) => groups.contains(&key),
+		}
+	}
+
+	/// Whether a subscription feeds the copy any group `window` reads.
+	fn feeds_any(&self, window: &Window) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => (groups.iter()).any(|run| {
+				let mut read = window.runs(run.start);
+				read.next().is_some_and(|read| *read.start() < run.end)
+			}),
 		}
 	}
 
@@ -950,9 +963,9 @@ pub(crate) struct CacheState {
 	// The keys in `lookup` the live feed holds ([`Slot::visible`]): the searches for
 	// live content walk these, so fetched backfill between them costs nothing.
 	visible: BTreeSet<u64>,
-	// First verified timestamps of live groups, plus the lowest departed stamp per cache gap.
+	// First verified timestamps of cached groups, plus the lowest departed stamp per cache gap.
 	// A first frame publishes under a shared track guard so it wakes only affected readers.
-	stamps: std::sync::RwLock<BTreeMap<u64, Timestamp>>,
+	stamps: std::sync::RwLock<BTreeMap<u64, Stamp>>,
 	contents: group::Contents,
 
 	// Out-of-cache copies: detached writers, shed-frame flights, re-offer holds, and lent heads.
@@ -992,6 +1005,10 @@ pub(crate) struct CacheState {
 
 	// Arrival ledger and local-producer append bookkeeping.
 	production: Production,
+
+	// When the whole groups no copy holds first arrived, shared with the copies before and after
+	// this one. Set once the broadcast caches a received copy.
+	carry: OnceLock<Arc<Carry>>,
 
 	// Upstream feed state, protocol capabilities, and range/join resolution tables.
 	upstream: Upstream,
@@ -1081,7 +1098,7 @@ pub(super) use routed::{RouteProducer, RouteRequest};
 /// A live group the cache let go of; see [`Eviction::departed`].
 #[derive(Clone, Copy, Debug)]
 struct Departed {
-	/// When it arrived, which started the wall clock of the group before it.
+	/// When it arrived ([`Slot::superseded_at`]), which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
 }
 
@@ -1094,6 +1111,7 @@ struct Arrived {
 	stamp: u32,
 }
 
+mod carry;
 mod consumer;
 mod copies;
 mod cursor;
@@ -1119,6 +1137,7 @@ mod state;
 mod subscriber;
 mod upstream;
 
+pub(super) use carry::{Carries, Carry};
 use copies::Copies;
 use drops::Drops;
 pub(super) use drops::MAX_FINAL_RUNS;
@@ -1136,7 +1155,8 @@ pub(crate) use cursor::Rank;
 #[cfg(test)]
 use cursor::Walked;
 use cursor::{
-	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Walk, WholeEdge, placed_of,
+	Admitted, Cursor, DropCursor, Edge, EdgeFrom, Filter, LiveWalk, PresentationEdge, Published, Walk, WholeEdge,
+	placed_of,
 };
 pub(super) use cursor::{FoldTerms, Joined, Pick, Ranking, Reservation, Scan, Servable};
 use expiry::settled;
@@ -1164,7 +1184,7 @@ pub(super) use producer::{DemandState, TrackWeak};
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
-use slot::{Lent, Slot, reached};
+use slot::{Lent, Slot, Stamp, StampFrom, reached};
 pub(super) use spans::{Rule, Spans};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};

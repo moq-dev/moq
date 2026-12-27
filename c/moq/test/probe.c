@@ -360,6 +360,10 @@ static void minted_identity(void)
 	moq_task_free(accept_task);
 	moq_task_free(connect_task);
 	moq_task_free(serve_task);
+	moq_optional_transport client_transport = moq_session_transport(session);
+	CHECK(client_transport.has_value && client_transport.value == MOQ_TRANSPORT_WEB_TRANSPORT);
+	moq_optional_transport server_transport = moq_session_transport(served);
+	CHECK(server_transport.has_value && server_transport.value == MOQ_TRANSPORT_WEB_TRANSPORT);
 
 	moq_origin_consumer *consumer = moq_session_consume(session);
 	moq_announce_config announce_config = moq_announce_config_default();
@@ -465,6 +469,17 @@ int main(int argc, char **argv)
 #endif
 	moq_dispatcher dispatcher = {loop_dispatch, loop_shutdown, NULL};
 	moq_set_dispatcher(&dispatcher);
+
+	char *redacted = NULL;
+	ok(moq_redact_url("https://user:pass@[::1]:8443/room?jwt=secret#frag", &redacted), "redact URL");
+	CHECK(redacted && strcmp(redacted, "https://[::1]:8443/room") == 0);
+	moq_string_free(redacted);
+	char *jwt = NULL;
+	ok(moq_extract_jwt("https://relay/?jwt=&jwt=first&jwt=second", &jwt), "extract JWT");
+	CHECK(jwt && strcmp(jwt, "first") == 0);
+	moq_string_free(jwt);
+	ok(moq_extract_jwt("https://relay/?jwt=", &jwt), "extract empty JWT");
+	CHECK(jwt == NULL);
 
 	/* Only the defaults carry moq-net's zero max delay, with no min; a bare record leaves both unset. */
 	moq_subscription *defaults = moq_subscription_defaults();

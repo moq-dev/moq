@@ -250,4 +250,4 @@ fn header(channels: u16, bytes: u32) -> [u8; 44] {
 }
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;

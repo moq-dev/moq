@@ -7,7 +7,7 @@ use mpeg2ts::ts::Pid;
 use super::demux::{Demux, Packet};
 use super::error::{Error, Result, ensure_supported};
 use super::health::{Checks, Health, PmtPacket};
-use super::import::SectionReassembler;
+use super::import::{CrcErrors, SectionReassembler};
 use super::unclaimed::Unclaimed;
 use super::{Ext, Import, catalog::SI_PIDS, health, psi, stats};
 use crate::catalog;
@@ -62,8 +62,8 @@ pub struct Programs {
 	pmts: HashMap<u16, PmtPid>,
 	/// Whether each PID, by index, is one of [`Self::pmts`], read without hashing every packet.
 	pmt_pids: Vec<bool>,
-	/// PMT sections dropped for a bad CRC, by PID.
-	crc_errors: BTreeMap<u16, u64>,
+	/// PMT sections dropped for a bad CRC, counted once across all programs.
+	crc_errors: CrcErrors,
 	/// Each PID's counts, but for its PMT sections' CRC, by the way it is read.
 	tallies: BTreeMap<(u16, Checks), Tally>,
 	/// Empty until a PMT starts a program, and again once a PAT retires every one.
@@ -377,7 +377,7 @@ impl Programs {
 			pmt_errors: health::Errors::default(),
 			pmts: HashMap::new(),
 			pmt_pids: vec![false; 1 << 13],
-			crc_errors: BTreeMap::new(),
+			crc_errors: CrcErrors::default(),
 			tallies: BTreeMap::new(),
 			programs: Vec::new(),
 			readers: vec![Vec::new(); 1 << 13],
@@ -787,7 +787,6 @@ impl Programs {
 		let before = waiting.is_some().then(|| sections.clone());
 		let mut completed = Vec::new();
 		sections.push(packet.pkt, &mut completed);
-		let mut corrupt = 0;
 		let mut latest: Vec<psi::Pmt> = Vec::new();
 		for section in completed {
 			// Other tables may share the PID.
@@ -795,7 +794,7 @@ impl Programs {
 				continue;
 			}
 			if !psi::crc_ok(&section) {
-				corrupt += 1;
+				self.crc_errors.record(packet.pid);
 				continue;
 			}
 			if let Some(waiting) = &waiting
@@ -805,10 +804,6 @@ impl Programs {
 				latest.retain(|seen| seen.program_number != pmt.program_number);
 				latest.push(pmt);
 			}
-		}
-		if corrupt > 0 {
-			*self.crc_errors.entry(packet.pid).or_default() += corrupt;
-			tracing::warn!(pid = packet.pid, "dropped a PSI section with a bad CRC");
 		}
 		let (Some(waiting), Some(before)) = (waiting.as_mut(), before) else {
 			return Ok(());
@@ -967,7 +962,7 @@ impl Programs {
 			stats.streams.extend(row.map(|row| (pid, row)));
 		}
 		errors.combine(&self.pmt_errors, u64::saturating_add);
-		stats.crc_error = self.crc_errors.values().sum::<u64>() + self.demux.pat_crc_error();
+		stats.crc_error = self.crc_errors.0.saturating_add(self.demux.pat_crc_error());
 		errors.report(&mut stats);
 		stats
 	}

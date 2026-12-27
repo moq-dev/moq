@@ -771,7 +771,7 @@ impl Peer {
 				let len = usize::from(len).min(WRITE).min(session.max_datagram_size());
 				let data = fill(self.datagrams, 0, len);
 				self.datagrams = self.datagrams.wrapping_add(1);
-				let _ = session.send_datagram(data.into(), SendOptions::default());
+				let _ = session.send_datagram_buf(&mut bytes::Bytes::from(data), SendOptions::default());
 			}
 			Action::Record(record) => {
 				self.book.tainted.set(true);

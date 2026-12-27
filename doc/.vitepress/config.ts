@@ -188,6 +188,7 @@ export default defineConfig({
 						{ text: "Install", link: "/setup/install" },
 						{ text: "Hosting & proxies", link: "/setup/hosting" },
 						{ text: "Production", link: "/setup/prod" },
+						{ text: "Benchmarks", link: "/benchmarks" },
 						{ text: "Redundant ingest", link: "/setup/redundancy" },
 						{ text: "Upgrade", link: "/setup/upgrade" },
 						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
@@ -228,6 +229,7 @@ export default defineConfig({
 						{ text: "Install", link: "/setup/install" },
 						{ text: "Hosting & proxies", link: "/setup/hosting" },
 						{ text: "Production", link: "/setup/prod" },
+						{ text: "Benchmarks", link: "/benchmarks" },
 						{ text: "Redundant ingest", link: "/setup/redundancy" },
 						{ text: "Upgrade", link: "/setup/upgrade" },
 						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
@@ -250,6 +252,7 @@ export default defineConfig({
 					link: "/concept/",
 					items: [
 						{ text: "Overview", link: "/concept/" },
+						{ text: "Benchmarks", link: "/benchmarks" },
 						{ text: "Transport", link: "/concept/transport" },
 						{ text: "moq-lite", link: "/concept/moq-lite" },
 						{ text: "hang", link: "/concept/hang" },
@@ -289,6 +292,20 @@ export default defineConfig({
 					text: "Internet-Drafts",
 					link: "/draft/",
 					items: drafts.map((draft) => ({ text: draft.title, link: draft.link })),
+				},
+			],
+
+			"/migrate/": [
+				{
+					text: "Migrate",
+					link: "/migrate/",
+					items: [
+						{ text: "Overview", link: "/migrate/" },
+						{ text: "LiveKit and WebRTC", link: "/migrate/livekit" },
+						{ text: "HLS and LL-HLS", link: "/migrate/hls" },
+						{ text: "WebSockets", link: "/migrate/websockets" },
+						{ text: "RTMP, SRT, and RTSP", link: "/migrate/ingest" },
+					],
 				},
 			],
 

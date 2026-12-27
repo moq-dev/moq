@@ -27,6 +27,10 @@ usage="usage: sh/dispatch.sh check|fix|ci [BASE|--all] [--query]"
 action=${1:?$usage}
 base=${2:-}
 query=${3:-}
+if [[ $# == 2 && "$base" == --query ]]; then
+    query=--query
+    base=
+fi
 if [[ $# -gt 3 || (-n "$query" && "$query" != --query) ]]; then
     echo "$usage" >&2
     exit 2
@@ -76,15 +80,15 @@ if [[ "$base" == --all ]]; then
 else
     # Resolved once, so sh/rs/select.sh and quest test (see task) diff from the
     # same commit, a stacked PR's base included.
-    base=$(sh/changed.sh --base "$base")
-    CHANGED_BASE=$(sh/changed.sh --merge-base "$base")
+    base=$(bash sh/quest.sh changed --base "$base")
+    CHANGED_BASE=$(bash sh/quest.sh changed --merge-base "$base")
     export CHANGED_BASE
-    sh/changed.sh "$CHANGED_BASE" >"$changed"
+    bash sh/quest.sh changed "$CHANGED_BASE" >"$changed"
 
     # These files hold the selection and the runner every module goes through,
     # so a change to them would otherwise validate none of it. The modules
     # themselves are in sh/dispatch.d/, which selects only its own.
-    if grep -qE '^(justfile|sh/(dispatch|changed)\.sh|sh/local\.(sh|ts))$' "$changed"; then
+    if grep -qE '^(justfile|sh/(dispatch|quest)\.sh|sh/local\.(sh|ts))$' "$changed"; then
         say "$action: root orchestration changed; running everything." >&2
         all=1
     fi

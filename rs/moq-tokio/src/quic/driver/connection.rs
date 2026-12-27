@@ -551,6 +551,14 @@ impl Connection {
 		conn.close(error_code, reason.to_string());
 	}
 
+	/// Close from a handle destructor without panicking on a poisoned state lock.
+	pub(crate) fn close_for_drop(&self, error_code: VarInt, reason: &str) {
+		let Some(mut conn) = self.0.state.lock_for_drop() else {
+			return;
+		};
+		conn.close(error_code, reason.to_owned());
+	}
+
 	/// Transmit `data` as an unreliable application datagram, scheduled by `options`
 	///
 	/// Application datagrams are a low-level primitive. They may be lost or delivered out of order,
@@ -999,7 +1007,8 @@ impl State {
 		// lock) from the timer, the socket, and other tasks, as tokio's channel budget kept it.
 		for _ in 0..IO_LOOP_BOUND {
 			match self.conn_events.poll_recv(cx) {
-				Poll::Ready(Some(ConnectionEvent::Rebind)) => {
+				Poll::Ready(Some(ConnectionEvent::Rebind { allow_mtud })) => {
+					self.inner.set_allow_mtud(allow_mtud);
 					self.inner.local_address_changed();
 				}
 				Poll::Ready(Some(ConnectionEvent::Datagram(event) | ConnectionEvent::NewIdentifiers(event))) => {

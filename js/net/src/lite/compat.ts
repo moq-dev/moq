@@ -8,9 +8,9 @@ const MAX_VERSIONS = 128;
 /** An empty parameter list: moq-lite defines none here. */
 const NO_PARAMETERS = new Uint8Array([0]);
 
-/** Whether `version` is a moq-lite version, each of which negotiates over the `moql` SETUP exchange. */
-export function isNegotiated(version: number): version is Version {
-	return (Object.values(Version) as number[]).includes(version);
+/** The moq-lite version `code` names, each of which negotiates over the `moql` SETUP exchange. */
+export function fromCode(code: bigint): Version | undefined {
+	return Object.values(Version).find((version) => BigInt(version) === code);
 }
 
 /** Write `id`, then the body `f` writes behind draft-14's u16 size, in one write. */
@@ -39,17 +39,17 @@ async function unframe(r: Reader, id: number): Promise<Reader> {
  * size, the offered versions, then parameters.
  */
 export class ClientSetup {
-	/** The offered versions, most preferred first. */
-	versions: number[];
+	/** The offered version codes, most preferred first. A peer may offer any varint, known or not. */
+	versions: readonly bigint[];
 
-	constructor(versions: number[]) {
+	constructor(versions: readonly bigint[]) {
 		this.versions = versions;
 	}
 
 	async encode(w: Writer): Promise<void> {
 		await frame(w, StreamId.ClientCompat, async (w) => {
 			await w.u53(this.versions.length);
-			for (const v of this.versions) await w.u53(v);
+			for (const v of this.versions) await w.u62(v);
 			await w.write(NO_PARAMETERS);
 		});
 	}
@@ -58,8 +58,8 @@ export class ClientSetup {
 		const body = await unframe(r, StreamId.ClientCompat);
 		const count = await body.u53();
 		if (count > MAX_VERSIONS) throw new Error(`too many versions: ${count}`);
-		const versions: number[] = [];
-		for (let i = 0; i < count; i++) versions.push(await body.u53());
+		const versions: bigint[] = [];
+		for (let i = 0; i < count; i++) versions.push(await body.u62());
 		// Parameters are unparsed: moq-lite defines none here.
 		await body.readAll();
 		return new ClientSetup(versions);
@@ -73,23 +73,23 @@ export class ClientSetup {
  * then parameters.
  */
 export class ServerSetup {
-	/** The selected version. */
-	version: number;
+	/** The selected version code. A peer may answer with any varint, known or not. */
+	version: bigint;
 
-	constructor(version: number) {
+	constructor(version: bigint) {
 		this.version = version;
 	}
 
 	async encode(w: Writer): Promise<void> {
 		await frame(w, StreamId.ServerCompat, async (w) => {
-			await w.u53(this.version);
+			await w.u62(this.version);
 			await w.write(NO_PARAMETERS);
 		});
 	}
 
 	static async decode(r: Reader): Promise<ServerSetup> {
 		const body = await unframe(r, StreamId.ServerCompat);
-		const version = await body.u53();
+		const version = await body.u62();
 		// Parameters are unparsed: moq-lite defines none here.
 		await body.readAll();
 		return new ServerSetup(version);

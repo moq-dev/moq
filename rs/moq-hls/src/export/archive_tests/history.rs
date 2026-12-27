@@ -231,6 +231,9 @@ async fn driven(format: bool, updates: Option<track::Info>, closed: bool) -> Vec
 	for second in 0..60 {
 		group(&media, second * 1_000, 1_000, &idr());
 	}
+	// The watcher supplies the latest snapshot and its timestamp together. A missing
+	// track simulates a refusal between reading that snapshot and joining the media.
+	let timed = updates.as_ref().is_none_or(|info| info.timescale.is_some());
 	let _updates = updates.map(|info| {
 		let at = |secs| match info.timescale {
 			Some(_) => Timestamp::from_secs(secs).unwrap(),
@@ -255,7 +258,7 @@ async fn driven(format: bool, updates: Option<track::Info>, closed: bool) -> Vec
 	let mut newest = moq_mux::catalog::hang::Catalog::default();
 	newest.sync = change.after.sync;
 	newest.video = change.after.video.clone();
-	producer.sync(&source, &newest);
+	producer.sync_at(&source, &newest, timed.then_some(Duration::from_secs(20).as_nanos()));
 	let rendition = producer.get(Kind::Video, "360p").unwrap();
 	if closed {
 		drop(media.finish().unwrap());

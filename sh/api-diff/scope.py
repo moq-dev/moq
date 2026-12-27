@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # the Rust toolchain and Cargo's config (rustdoc JSON, the `build-ffi` alias), and the dev
 # shell's tools (cargo-semver-checks, uniffi-bindgen-cpp), which flake.nix pins and builds.
 EVERYTHING = re.compile(
-    r"^(sh/api-diff/|sh/changed\.sh$|sh/rs/lock-seeds\.py$|sh/flake-inputs\.py$|flake\.nix$|rust-toolchain\.toml$|\.cargo/)"
+    r"^(sh/api-diff/|sh/quest\.sh$|sh/rs/lock-seeds\.py$|sh/flake-inputs\.py$|flake\.nix$|rust-toolchain\.toml$|\.cargo/)"
 )
 # flake.lock inputs that supply no tool the diff runs (sh/flake-inputs.py names them).
 TOOLLESS_INPUTS = {"quest", "swole"}
@@ -52,7 +52,7 @@ FFI_CRATES = {"libmoq", "moq-ffi"}
 # What uniffi-bindgen-cpp renders moq-ffi's surface with (sh/api-diff/ffi.sh).
 FFI_CONFIG = "cpp/moq/uniffi.toml"
 # What either header is generated from, within its crate; packaging and C fixtures are not.
-FFI_INPUT = re.compile(r"^(src/|build\.rs$|Cargo\.toml$)")
+FFI_INPUT = re.compile(r"^(src/|(build|header)\.rs$|Cargo\.toml$)")
 # js/common renders every report, so it can move any baseline.
 JS_RENDERER = re.compile(r"^js/common/(api|bundled|deps)\.ts$")
 JS_SURFACE = re.compile(r"^js/([^/]+)/(api/.*\.api\.md|package\.json)$")
@@ -133,7 +133,12 @@ def workspace():
         }
         for p in metadata["packages"]
     ]
-    edges = [(p["name"], d["name"], d.get("kind") or "normal") for p in metadata["packages"] for d in p["dependencies"]]
+    edges = [
+        (p["name"], d["name"], d.get("kind") or "normal")
+        for p in metadata["packages"]
+        for d in p["dependencies"]
+        if d.get("target") != "cfg(any())"
+    ]
     return crates, edges
 
 
@@ -158,8 +163,8 @@ def js_workspace(base):
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
-    base = run("sh/changed.sh", "--merge-base", sys.argv[1]).strip()
-    paths = [line for line in run("sh/changed.sh", base).splitlines() if line]
+    base = run("bash", "sh/quest.sh", "changed", "--merge-base", sys.argv[1]).strip()
+    paths = [line for line in run("bash", "sh/quest.sh", "changed", base).splitlines() if line]
     crates, edges = workspace()
 
     @functools.cache

@@ -11,6 +11,49 @@ use std::collections::HashMap;
 
 use super::*;
 
+/// An ACK-only packet used to prove liveness asks for an immediate ACK when the peer supports the
+/// extension, just like a standalone keep-alive probe does.
+#[test]
+fn wants_proof_ack_only_requests_immediate_ack_when_supported() {
+	let _guard = subscribe();
+	let (ping, immediate_ack) = wants_proof_ack_only_frames(true);
+	assert_eq!(ping, 1);
+	assert_eq!(immediate_ack, 1);
+}
+
+/// A peer without ACK_FREQUENCY support still gets the liveness PING, without an unsupported
+/// IMMEDIATE_ACK frame.
+#[test]
+fn wants_proof_ack_only_omits_immediate_ack_when_unsupported() {
+	let _guard = subscribe();
+	let (ping, immediate_ack) = wants_proof_ack_only_frames(false);
+	assert_eq!(ping, 1);
+	assert_eq!(immediate_ack, 0);
+}
+
+fn wants_proof_ack_only_frames(peer_supports_ack_frequency: bool) -> (u64, u64) {
+	let interval = Duration::from_secs(1);
+	let mut server = server_config();
+	server.transport.limits.ping_interval = Some(interval);
+	server.transport.max_ack_delay = Duration::from_millis(1);
+	let mut pair = Pair::new(Default::default(), server);
+	let mut client = client_config();
+	client.transport.limits.ping_interval = Some(interval);
+	client.transport.max_ack_delay = Duration::from_millis(1);
+	let (client_ch, server_ch) = pair.connect_with(client);
+	if !peer_supports_ack_frequency {
+		pair.server_conn_mut(server_ch).disable_peer_ack_frequency();
+	}
+
+	let before = pair.server_conn_mut(server_ch).stats().frame_tx;
+	pair.time = pair.time.saturating_add(interval / 2 + Duration::from_millis(1));
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive();
+	let after = pair.server_conn_mut(server_ch).stats().frame_tx;
+
+	(after.ping - before.ping, after.immediate_ack - before.immediate_ack)
+}
+
 /// The usual bottleneck rate, 3 Mbit/s
 const RATE: u64 = 375_000;
 /// Media frames per second

@@ -1,5 +1,5 @@
 //! TCP teardown with a caller holding a duplicate descriptor through socket statistics.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 
 use qmux::{Config, Session, Version, tcp, transport::Stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

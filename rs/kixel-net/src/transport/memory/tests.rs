@@ -401,7 +401,8 @@ fn finish_closes_once_drained() {
 	assert!(ready(send.poll_closed(&noop())).is_ok());
 	assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap(), None);
 
-	// A reset after the finish is ignored, so the reader still gets everything.
+	// Zero latency acknowledges a finish at once: a later reset is ignored, and the reader still
+	// gets everything.
 	let (mut send, mut recv) = uni(&a, &b);
 	ready(write(&mut send, &Bytes::from_static(b"kept"))).unwrap();
 	send.finish().unwrap();
@@ -419,6 +420,61 @@ fn finish_closes_once_drained() {
 	send.finish().unwrap();
 	drop(recv);
 	assert!(matches!(ready(send.poll_closed(&noop())), Err(Error::Stopped(0))));
+}
+
+#[test]
+fn reset_replaces_a_fin_until_its_acknowledgement() {
+	kio::clock::sim::run(async {
+		let latency = Duration::from_millis(10);
+		let (a, b) = pair(Config {
+			latency,
+			..Default::default()
+		});
+		let (mut send, mut recv) = uni(&a, &b);
+		send.finish().unwrap();
+		assert!(send.poll_closed(&noop()).is_pending());
+		send.reset(2);
+		assert!(matches!(kio::wait(|w| recv.poll_reset(w)).await, Error::Reset(2)));
+
+		let (mut send, mut recv) = uni(&a, &b);
+		ready(write(&mut send, &Bytes::from_static(b"head-body"))).unwrap();
+		send.finish().unwrap();
+		send.reset_at(&4, 7);
+		send.reset(2);
+		assert_eq!(landed(&mut recv).await.unwrap(), "head");
+		assert!(matches!(kio::wait(|w| recv.poll_reset(w)).await, Error::Reset(7)));
+
+		// Landing is not enough: until the acknowledgement is back a reset drops even what landed.
+		// From then on the reader keeps it, however late it reads.
+		let ms = Duration::from_millis(1);
+		for (wait, acked) in [
+			(latency, false),
+			(latency * 2 - ms, false),
+			(latency * 2, true),
+			(latency * 3, true),
+		] {
+			let (mut send, mut recv) = uni(&a, &b);
+			ready(write(&mut send, &Bytes::from_static(b"body"))).unwrap();
+			send.finish().unwrap();
+			kio::clock::sleep(wait).await;
+			send.reset(2);
+			if acked {
+				assert_eq!(landed(&mut recv).await.unwrap(), "body", "after {wait:?}");
+				assert_eq!(landed(&mut recv).await, None);
+			} else {
+				let end = kio::wait(|w| poll::Chunks::poll_read_chunk(recv.get_mut(), w, usize::MAX)).await;
+				assert!(matches!(end, Err(Error::Reset(2))), "after {wait:?}: {end:?}");
+			}
+		}
+
+		// A reader that took the finish keeps it, though its acknowledgement is not back.
+		let (mut send, mut recv) = uni(&a, &b);
+		send.finish().unwrap();
+		assert_eq!(landed(&mut recv).await, None);
+		send.reset(2);
+		assert!(ready(send.poll_closed(&noop())).is_ok());
+		assert_eq!(landed(&mut recv).await, None);
+	});
 }
 
 /// An offset is acknowledged once the reader took every byte before it, and still is after a
@@ -598,13 +654,18 @@ fn dropping_a_side_closes() {
 #[test]
 fn datagrams() {
 	let (a, b) = pair(Config::default());
-	a.send_datagram(vec![0; MAX_DATAGRAM_SIZE + 1].into(), Default::default())
-		.unwrap();
+	a.send_datagram_buf(
+		&mut bytes::Bytes::from(vec![0; MAX_DATAGRAM_SIZE + 1]),
+		Default::default(),
+	)
+	.unwrap();
 	for _ in 0..DATAGRAM_QUEUE {
-		a.send_datagram("one".into(), Default::default()).unwrap();
+		a.send_datagram_buf(&mut bytes::Bytes::from("one"), Default::default())
+			.unwrap();
 	}
 	// The peer's queue is full, so this one is lost, like the oversized one.
-	a.send_datagram("two".into(), Default::default()).unwrap();
+	a.send_datagram_buf(&mut bytes::Bytes::from("two"), Default::default())
+		.unwrap();
 	for _ in 0..DATAGRAM_QUEUE {
 		assert_eq!(ready(b.poll_recv_datagram(&noop())).unwrap(), "one");
 	}
@@ -635,4 +696,16 @@ fn chained_write_keeps_payload_allocation_and_obeys_credit() {
 		assert_eq!(text(read(&mut recv, usize::MAX)).as_ptr(), payload.as_ptr());
 		assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap(), None);
 	}
+}
+
+#[test]
+fn datagram_queues_the_original_payload_until_read() {
+	let (a, b) = pair(Config::default());
+	let payload = Bytes::from_static(b"payload");
+	let mut data = (&b"header"[..]).chain(payload.clone());
+	Arc::new(a).send_datagram_buf(&mut data, Default::default()).unwrap();
+	assert!(!data.has_remaining());
+	let queued = ready(b.side.incoming().datagrams.poll_pop(&noop())).unwrap();
+	assert_eq!(queued.payload.as_ptr(), payload.as_ptr());
+	assert_eq!(queued.into_bytes(), &b"headerpayload"[..]);
 }

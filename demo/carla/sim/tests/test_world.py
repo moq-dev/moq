@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from moq_carla_sim.world import (
     CONVOY_SPACING,
     SPAWN_TICK_TIMEOUT,
     CameraConfig,
+    CapturePublishCorrelator,
     Clock,
     Truck,
     World,
@@ -76,6 +78,60 @@ def test_camera_config_builds_240p_sd_and_720p_hd_by_default() -> None:
         world_module.RenditionConfig(name="sd", width=426, height=240, fps=30, bitrate=800_000),
         world_module.RenditionConfig(name="hd", width=1280, height=720, fps=30, bitrate=4_000_000),
     )
+
+
+def test_capture_publish_correlator_handles_both_arrival_orders_and_fanout() -> None:
+    correlator = CapturePublishCorrelator(limit=4)
+    samples: list[float] = []
+
+    # The bridge can publish before the synchronous tick RPC returns.
+    assert not correlator.record_publish(10, 1.25, samples.append)
+    assert not correlator.record_publish(10, 1.50, samples.append)
+    correlator.record_tick(10, 1.0)
+    assert samples == [pytest.approx(0.25), pytest.approx(0.5)]
+
+    # A later rendition reads the same tick entry instead of consuming it.
+    assert correlator.record_publish(10, 2.0, samples.append)
+    assert samples[-1] == pytest.approx(1.0)
+
+    correlator.record_tick(11, 2.0)
+    # A tick that was recorded before the bridge event is matched immediately.
+    assert correlator.record_publish(11, 3.0, samples.append)
+    assert samples[-1] == pytest.approx(1.0)
+
+
+def test_capture_publish_correlator_evicts_old_ticks_and_pending_publishes() -> None:
+    correlator = CapturePublishCorrelator(limit=2)
+    samples: list[float] = []
+
+    for frame in (1, 2, 3):
+        correlator.record_publish(frame, float(frame), samples.append)
+    assert correlator.pending_count == 2
+    correlator.record_tick(1, 0.0)
+    assert samples == []
+    correlator.record_tick(2, 0.0)
+    assert samples == [pytest.approx(2.0)]
+
+    for frame in (4, 5, 6):
+        correlator.record_tick(frame, float(frame))
+    assert correlator.tick_count == 2
+
+
+def test_clock_records_returned_frames_in_the_correlator() -> None:
+    correlator = CapturePublishCorrelator(limit=4)
+    clock: Clock
+
+    def tick() -> int:
+        # Stop after one iteration, but let Clock record this returned frame.
+        clock._stop.set()
+        return 42
+
+    clock = Clock(SimpleNamespace(tick=tick), 30, correlator)
+    clock._run()
+
+    samples: list[float] = []
+    assert correlator.record_publish(42, time.monotonic(), samples.append)
+    assert samples and samples[0] >= 0
 
 
 def test_pose_reports_world_metres_and_speed() -> None:

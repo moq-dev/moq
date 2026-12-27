@@ -10,6 +10,8 @@
 //! Nothing here is reachable by [subscribing](super::Service), nor what is announced there by
 //! listening.
 //!
+//! A relay says who pushes each track ([`Offer::metadata`]), as the [`Role`] of the link has it.
+//!
 //! Every link of a [`Switch`] runs [`Service::MoqPush`](kixel_net::link::Service::MoqPush) over its
 //! [node](Switch::node):
 //!
@@ -18,7 +20,7 @@
 //! #     transport: S,
 //! #     now: moq_net::clock::Instant,
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
-//! use kixel_net::link::{self, Attach};
+//! use kixel_net::{link::{self, Attach}, stream::Role};
 //! use moq_net::link::push;
 //!
 //! // Poll the timers for as long as the switch is used.
@@ -27,15 +29,20 @@
 //!     .with_service(link::Service::MoqPush, Attach::new(switch.node().clone()));
 //! let (link, driver) = link::connect(transport, config, now)?;
 //! // Poll this beside the link's own driver.
-//! let (port, push_driver) = switch.attach(&link, push::Limits::default(), now)?;
+//! let (port, push_driver) = switch.attach(&link, Role::Client, push::Limits::default(), now)?;
 //! # Ok(())
 //! # }
 //! ```
 
 use std::time::Duration;
 
+use kixel_net::stream::Metadata;
+#[cfg(doc)]
+use kixel_net::stream::Role;
+
 use crate::{Identity, Path, StreamError, route::NodeName, track};
 
+mod account;
 mod driver;
 mod egress;
 mod handoff;
@@ -57,7 +64,7 @@ pub struct RefuseCode(pub u32);
 impl RefuseCode {
 	/// Refused, and no more said.
 	pub const REFUSED: Self = Self(0x0);
-	/// The publisher may not push to the path.
+	/// The publisher may not push to the path, or said who publishes where a relay is to say it.
 	pub const UNAUTHORIZED: Self = Self(0x1);
 	/// Nobody reachable listens at the path.
 	pub const UNROUTABLE: Self = Self(0x2);
@@ -67,6 +74,8 @@ impl RefuseCode {
 	pub const NOT_SUPPORTED: Self = Self(0x4);
 	/// The listener wants no track of this name.
 	pub const UNINTERESTED: Self = Self(0x5);
+	/// The metadata is malformed or too large.
+	pub const INVALID_METADATA: Self = Self(0x6);
 }
 
 /// Why a track did not reach a listener, or no longer does.
@@ -95,14 +104,22 @@ pub struct Offer {
 	pub path: Path,
 	/// The track's name.
 	pub track: String,
-	/// Who publishes. Tracks of one name from two Identities are two tracks.
+	/// Who publishes, by the publisher's own word: anyone may use another's. Tracks of one name from
+	/// two Identities are two tracks.
 	pub identity: Identity,
-	/// Which run of the publisher this is: a later one replaces what an earlier one sent.
+	/// Which run of the publisher this is: a later one replaces what an earlier one sent, if both
+	/// carry the same [`metadata`](Self::metadata) and it names a publisher. Otherwise the two may be
+	/// different publishers that use one Identity: empty metadata matches that of anyone unknown.
 	pub epoch: u64,
 	/// Reach the claim of this Identity alone.
 	pub listener: Option<Identity>,
 	/// Reach a claim this forwarding node announces alone.
 	pub node: Option<NodeName>,
+	/// Who publishes, by the word of the relays on the way. Only a relay says so: the first relay
+	/// speaks for whoever pushes through it, and for its own pushes this does.
+	///
+	/// Empty means the publisher is unknown, never that it is trusted.
+	pub metadata: Metadata,
 }
 
 impl Offer {
@@ -115,6 +132,7 @@ impl Offer {
 			epoch: 0,
 			listener: None,
 			node: None,
+			metadata: Metadata::default(),
 		}
 	}
 

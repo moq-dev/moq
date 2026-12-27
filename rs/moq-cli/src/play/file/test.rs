@@ -5,6 +5,7 @@ use moq_mux::catalog::hang::Wire;
 use moq_net::bandwidth::{Rate, Viewers};
 
 use super::*;
+use crate::wav::test::{LEAD_IN, PLAYBACK_DELAY, PLAYBACK_STRETCH, Playback};
 
 /// Each line is tagged by its kind, and the manifest leaves out what it doesn't know.
 #[test]
@@ -294,6 +295,7 @@ async fn record_within(
 		metrics: Some(directory.path().join("out.ndjson")),
 		format: Default::default(),
 		start: kio::clock::Instant::now(),
+		audio_trace: None,
 	};
 	let (video, metrics) = (outputs.video.clone().unwrap(), outputs.metrics.clone().unwrap());
 
@@ -556,6 +558,7 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 		metrics: Some(metrics.clone()),
 		format,
 		start: kio::clock::Instant::now(),
+		audio_trace: None,
 	};
 	kio::clock::sleep(MOMENT).await;
 
@@ -629,4 +632,188 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 	assert!(audio["accelerated"].as_u64().unwrap() > 0, "{manifest}");
 	assert_eq!(audio["skips"], 0, "{manifest}");
 	assert_eq!(audio["trimmed"], 0, "{manifest}");
+}
+
+/// Deschedule the file presenter for a whole clip plus the PCM reader's 200 ms history.
+/// A second reader stays current to prove what the mixer played during the stall.
+#[tokio::test(start_paused = true)]
+async fn a_post_start_stall_keeps_audio_in_the_wav() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	for buffered in [false, true] {
+		stalled(&clock, buffered).await;
+	}
+}
+
+async fn stalled(clock: &kio::clock::Installed, buffered: bool) {
+	const PACKET: u64 = 960;
+	const PACKETS: u64 = 100;
+	const STALL: Duration = Duration::from_millis(2400);
+	let directory = tempfile::tempdir().unwrap();
+	let (wav, metrics) = (directory.path().join("out.wav"), directory.path().join("out.ndjson"));
+	let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let mut format = moq_watch::audio::Format::default();
+	format.layout = moq_audio::Layout::Mono;
+	let outputs = Outputs {
+		video: Some(directory.path().join("out.y4m")),
+		audio: Some(wav.clone()),
+		metrics: Some(metrics.clone()),
+		format,
+		start: Instant::now(),
+		audio_trace: Some(trace.clone()),
+	};
+
+	let origin = moq_tokio::origin::spawn();
+	let route = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+	let track = |name, priority| {
+		route
+			.broadcast()
+			.create_track(name, hang::container::track_info(priority))
+			.unwrap()
+	};
+	let mut audio = catalog
+		.audio(
+			track("audio", hang::catalog::PRIORITY.audio),
+			Wire::legacy(moq_mux::container::Kind::Audio),
+			hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, wav::SAMPLE_RATE, 1),
+		)
+		.unwrap();
+	let mut video = catalog
+		.video(
+			track("video", hang::catalog::PRIORITY.video),
+			Wire::legacy(moq_mux::container::Kind::Video),
+			VideoConfig::new(VideoCodec::VP8),
+		)
+		.unwrap();
+	let mut config = moq_watch::Config::new(moq_watch::audio::Output::Pcm(format));
+	if buffered {
+		config.delay = moq_watch::Delay::Fixed(PLAYBACK_DELAY);
+		config.stretch = PLAYBACK_STRETCH;
+	}
+	let select = config.select.clone();
+	let (player, driver) =
+		moq_watch::Player::test(origin.consume(), moq_net::Path::new("room").unwrap(), config).unwrap();
+	let mut witness = player.pcm().unwrap();
+	tokio::spawn(driver.run());
+	let mut feedback = Feedback::new(None, Default::default());
+	let play = record(
+		player,
+		select,
+		outputs,
+		None,
+		&mut feedback,
+		tokio::task::JoinSet::new(),
+	);
+	tokio::pin!(play);
+
+	let send = |index: u64| {
+		let timestamp = moq_net::Timestamp::from_scale(index * PACKET, u64::from(wav::SAMPLE_RATE)).unwrap();
+		let payload: Vec<u8> = (index * PACKET..(index + 1) * PACKET)
+			.flat_map(|n| wav::test::tone(n).to_le_bytes())
+			.collect();
+		moq_mux::container::Frame::new(timestamp, bytes::Bytes::from(payload)).with_keyframe(true)
+	};
+	tokio::select! {
+		biased;
+		result = &mut play => panic!("ended before the stall: {result:?}"),
+		() = async {
+			for mut demand in [audio.demand(), video.demand()] {
+				while !demand.wanted_changed().await.unwrap() {}
+			}
+			audio.write(send(0)).unwrap();
+			video.write(keyframe(0)).unwrap();
+			tokio::task::yield_now().await;
+			clock.advance(MOMENT).unwrap();
+			let block = witness.read().await.unwrap();
+			assert_eq!(block.position, 0);
+		} => {}
+	}
+	// Keep publishing and mixing, but do not poll the presenting loop.
+	let mut heard_during_stall = false;
+	for tick in 1..=u64::try_from(STALL.as_millis() / MOMENT.as_millis()).unwrap() {
+		if tick < 2 * PACKETS && tick % 2 == 0 {
+			audio.write(send(tick / 2)).unwrap();
+			if tick % 4 == 0 {
+				video.write(keyframe(tick / 4)).unwrap();
+			}
+		}
+		clock.advance(MOMENT).unwrap();
+		let block = witness.read().await.unwrap();
+		heard_during_stall |= block.data.iter().any(|&sample| sample != 0.0);
+	}
+	let _audio = audio.finish().unwrap();
+	let _video = video.finish().unwrap();
+	catalog.finish().unwrap();
+	tokio::select! {
+		biased;
+		result = &mut play => result.unwrap(),
+		() = async {
+			// One packet per tick leaves room for all remaining blocks and pictures in
+			// QUEUE even if the host has yet to schedule the writer thread.
+			loop {
+				clock.advance(MOMENT * 2).unwrap();
+				tokio::task::yield_now().await;
+			}
+		} => unreachable!(),
+	}
+
+	let (pictures, manifest) = lines(&metrics);
+	assert!(!pictures.is_empty(), "expected combined playback: {manifest}");
+	let playback = Playback::read(&wav, format.layout, "paused-clock combined");
+	assert_eq!(manifest["audio"]["frames"], playback.frames, "{manifest}");
+	assert_eq!(manifest["audio"]["skips"], 0, "{manifest}");
+	assert_eq!(manifest["audio"]["trimmed"], 0, "{manifest}");
+	let blocks = trace.lock().unwrap();
+	let mut next = 0;
+	let mut gap = None;
+	for block in blocks.iter() {
+		assert_eq!(
+			block.position,
+			next + block.skipped,
+			"inconsistent writer position: {block:?}"
+		);
+		if block.skipped > 0 {
+			assert!(gap.is_none(), "unexpected second gap: {block:?}");
+			gap = Some(next..block.position);
+		}
+		next = block.position + block.frames;
+	}
+	let gap = gap.expect("the presenter stall should exhaust the reader's 200 ms history");
+	assert_eq!(next, playback.frames, "writer trace did not cover the WAV");
+	assert!(
+		gap.end - gap.start >= PACKETS * PACKET,
+		"gap shorter than the clip: {gap:?}"
+	);
+	if buffered {
+		assert!(!heard_during_stall, "played audio during the {STALL:?} stall");
+		playback.check(PACKETS * PACKET, "paused-clock combined");
+		let first = playback.first_signal.unwrap();
+		assert!(
+			gap.end <= LEAD_IN && LEAD_IN <= first,
+			"gap {gap:?} reached the tone at {first}"
+		);
+	} else {
+		assert!(
+			heard_during_stall,
+			"the mixer should have played the tone during the {STALL:?} stall"
+		);
+		assert!(playback.frames >= PACKETS * PACKET, "{playback:?}");
+		assert_eq!(
+			playback.loudest, 0,
+			"expected the default schedule to lose the tone: {playback:?}"
+		);
+	}
+}
+
+/// A complete silent WAV must fail the same check as either CLI player.
+#[test]
+#[should_panic(expected = "the audio peaks at 0")]
+fn silent_audio_fails_the_loudness_check() {
+	let directory = tempfile::tempdir().unwrap();
+	let path = directory.path().join("silent.wav");
+	let sent = 2 * u64::from(wav::SAMPLE_RATE);
+	let mut writer = wav::Writer::new(File::create(&path).unwrap(), 1).unwrap();
+	writer.silence(LEAD_IN + sent).unwrap();
+	writer.finish().unwrap();
+	Playback::read(&path, moq_audio::Layout::Mono, "silent control").check(sent, "silent control");
 }

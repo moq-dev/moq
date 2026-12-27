@@ -101,42 +101,43 @@ async fn main() -> anyhow::Result<()> {
 		Command::Subscribe => {
 			let reconnect = client.with_subscriber(origin.clone()).connect(url).await?;
 
-			// IETF MoQ + the current origin::Consumer API don't let us call
-			// `session.consume_broadcast(&path)` directly, so loop on announces
-			// instead. This also makes the subscriber reconnect-aware.
+			// Follow the path across publisher restarts while the reconnecting session runs.
 			tracing::info!(broadcast = %config.broadcast, "waiting for broadcast to be online");
 
 			let path = moq_net::Path::new(&config.broadcast)?;
-			let scope =
-				moq_net::Prefixes::from(moq_net::Prefix::try_from(path.as_str()).context("invalid broadcast name")?);
-			let consumer = origin
-				.scope("", &scope)
-				.context("not allowed to consume broadcast")?
-				.consume();
-			let mut announced = consumer.announced();
+			let consumer = origin.consume();
+			let mut following = consumer.follow(&path, None)?;
 
-			let mut clock: Option<Subscriber> = None;
-
-			loop {
-				tokio::select! {
-					Some(event) = announced.next() => match event {
-						// A restart is a new broadcast: subscribe to it afresh.
-						announce::Event::Present(update) => {
-							tracing::info!(broadcast = %update.prefix, "broadcast is online, subscribing to track");
-							let broadcast = consumer.request(&update.prefix, None).await?;
-							let track = broadcast
-								.track(&track)?.subscribe(None).await?;
-							clock = Some(Subscriber::new(track));
+			let watch = async {
+				let mut next = following.available().await?;
+				loop {
+					let Some(broadcast) = next else {
+						tracing::info!(%path, "broadcast offline, waiting");
+						next = following.available().await?;
+						continue;
+					};
+					tracing::info!(%path, "broadcast online");
+					let play = async {
+						let subscriber = broadcast.track(&track)?.subscribe(None).await?;
+						Subscriber::new(subscriber).run(|time| println!("{time}")).await
+					};
+					// Prefer a known replacement or withdrawal over the old track closing.
+					next = tokio::select! {
+						biased;
+						changed = following.available() => changed?,
+						result = play => {
+							if let Err(err) = result {
+								tracing::warn!(%err, %path, "clock playback failed");
+							}
+							tracing::info!(%path, "clock ended, waiting for another publisher");
+							following.available().await?
 						}
-						announce::Event::Absent(update) => {
-							tracing::warn!(broadcast = %update.prefix, "broadcast ended, waiting...");
-						}
-						_ => {}
-					},
-					res = reconnect.closed() => return Ok(res?),
-					// Drops the previous subscriber on each new announce.
-					Some(res) = async { Some(clock.take()?.run(|time| println!("{time}")).await) } => res.context("clock error")?,
+					};
 				}
+			};
+			tokio::select! {
+				res = reconnect.closed() => Ok(res?),
+				res = watch => res,
 			}
 		}
 	}

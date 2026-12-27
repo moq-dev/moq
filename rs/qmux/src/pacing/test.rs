@@ -108,7 +108,11 @@ async fn send_buffer_follows_the_burst_until_lifted() {
 
 	let reference = socket2::SockRef::from(&client);
 	reference
-		.set_send_buffer_size(if cfg!(target_os = "linux") { 4096 } else { 8192 })
+		.set_send_buffer_size(if cfg!(any(target_os = "linux", target_os = "android")) {
+			4096
+		} else {
+			8192
+		})
 		.unwrap();
 	stats.limit_send_buffer(Some(8192)).unwrap();
 	let _window = stats.limit_unsent();
@@ -117,7 +121,7 @@ async fn send_buffer_follows_the_burst_until_lifted() {
 		reference.send_buffer_size().unwrap()
 	);
 	stats.limit_send_buffer(None).unwrap();
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
 		reference.set_send_buffer_size(i32::MAX as usize).unwrap();
 		assert_eq!(
@@ -125,7 +129,7 @@ async fn send_buffer_follows_the_burst_until_lifted() {
 			reference.send_buffer_size().unwrap()
 		);
 	}
-	#[cfg(target_os = "macos")]
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
 	{
 		// Compare against the same kernel so its rounding applies on both sides.
 		reference.set_send_buffer_size(2 * _window.unwrap()).unwrap();
@@ -134,6 +138,6 @@ async fn send_buffer_follows_the_burst_until_lifted() {
 			reference.send_buffer_size().unwrap()
 		);
 	}
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 	assert_eq!(buffer.send_buffer_size().unwrap(), initial);
 }

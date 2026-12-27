@@ -1,5 +1,5 @@
 import { Duration, Elapsed, type Instant, now, sleep, timeout } from "@moq/clock";
-import type { Session as Qmux, SessionOptions as QmuxOptions, Version as QmuxVersion } from "@moq/qmux";
+import type { Session as Qmux, SessionOptions as QmuxOptions } from "@moq/qmux";
 import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
 import { vacant } from "../auth_session.ts";
@@ -25,7 +25,8 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { Stream } from "../stream.ts";
 import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
-import { hiddenOrOffline, webTransportDialed } from "./browser.ts";
+import { checkWebSocket, hiddenOrOffline, webTransportDialedFor } from "./browser.ts";
+import type { Attempt } from "./diagnostics.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import {
@@ -74,6 +75,7 @@ export interface WebSocketProps {
 
 	/**
 	 * The delay in milliseconds before attempting the WebSocket fallback (default: 200).
+	 * Explicit `ws:` and `wss:` URLs use only WebSocket and dial immediately.
 	 * It is 0 while WebSocket holds the last win against the host and port the fallback dials,
 	 * for five minutes or until WebTransport wins there again.
 	 */
@@ -152,32 +154,82 @@ interface Offer {
 	alpns: string[];
 	setup: Lite.Version[];
 	/**
-	 * The QMux version for each ALPN over WebSocket: moq-transport is pinned to qmux-01, and
-	 * `null` lets the polyfill advertise every QMux draft it knows and the server pick one.
+	 * QMux drafts in preference order per WebSocket ALPN. Only moq-lite can use
+	 * every draft (`null`), including qmux-00.
 	 */
-	qmux: Record<string, QmuxVersion | null>;
+	qmux: NonNullable<QmuxOptions["versions"]>;
 	/** Whether every offered version carries the connection credential in SETUP. */
 	setupToken: boolean;
 }
 
-// moq-lite gained the SETUP token in lite-07; every moq-transport draft has one.
-function hasSetupToken(name: string): boolean {
-	const version = VERSIONS[name];
-	return "ietf" in version || Lite.hasAuth(version.lite);
+/** Capabilities the negotiated version must provide. Omit any that are optional. */
+export interface Requirements {
+	/** AUTH streams to present and renew tokens and report grants during the session. */
+	auth?: true;
+	/** A connection credential in SETUP, even on versions without AUTH streams. */
+	setupToken?: true;
+	/** Named stream identities in announcements and track requests. */
+	identity?: true;
+	/**
+	 * Explicit opt-in to discover paths with a `.`-prefixed segment below the requested prefix.
+	 * The optional MoQ Hidden extension needs separate negotiation, so a moq-transport
+	 * version alone cannot guarantee this.
+	 */
+	hidden?: true;
+	/** A request path in SETUP on transports without a request URI. */
+	requestPath?: true;
+}
+
+type Capability = (version: (typeof VERSIONS)[string]) => boolean;
+
+const CAPABILITIES: Record<keyof Requirements, Capability> = {
+	auth: (v) => "lite" in v && Lite.hasAuth(v.lite),
+	setupToken: (v) => "ietf" in v || Lite.hasAuth(v.lite),
+	identity: (v) => "lite" in v && Lite.hasIdentity(v.lite),
+	hidden: (v) => "lite" in v && Lite.hasRoutes(v.lite),
+	requestPath: (v) => "ietf" in v || Lite.hasSetupStream(v.lite),
+};
+
+/**
+ * Filter the default offer or an explicit version list in preference order.
+ * Returns an empty array if no version meets every requirement. A connection rejects
+ * an empty list. Only an explicit list can include opt-in drafts.
+ *
+ * @example
+ * ```ts
+ * const versions = Moq.Versions.supporting({ auth: true, identity: true });
+ * const connection = new Moq.Connection({ url, versions });
+ * ```
+ */
+export function supporting(required: Requirements, versions?: readonly string[]): string[] {
+	const names = versions === undefined ? DEFAULT_VERSIONS : checkVersions(versions);
+	const tests: Capability[] = [];
+	for (const [key, value] of Object.entries(required)) {
+		if (!Object.hasOwn(CAPABILITIES, key)) throw new TypeError(`unknown version capability: ${key}`);
+		if (value === undefined) continue;
+		if (value !== true) throw new TypeError(`expected true for version capability: ${key}`);
+		tests.push(CAPABILITIES[key as keyof Requirements]);
+	}
+	return names.filter((name) => tests.every((test) => test(VERSIONS[name])));
 }
 
 function offer(versions?: readonly string[]): Offer {
 	const names = versions ?? DEFAULT_VERSIONS;
 	const alpns = new Set<string>();
 	const setup: Lite.Version[] = [];
-	const qmux: Record<string, QmuxVersion | null> = {};
+	const qmux: Offer["qmux"] = {};
 	for (const name of names) {
 		const version = VERSIONS[name];
 		alpns.add(version.alpn);
 		if ("lite" in version) setup.push(version.lite);
-		qmux[version.alpn] = "ietf" in version ? "qmux-01" : null;
+		qmux[version.alpn] = "ietf" in version ? ["qmux-02", "qmux-01"] : null;
 	}
-	return { alpns: [...alpns], setup, qmux, setupToken: names.every(hasSetupToken) };
+	return {
+		alpns: [...alpns],
+		setup,
+		qmux,
+		setupToken: names.every((name) => CAPABILITIES.setupToken(VERSIONS[name])),
+	};
 }
 
 /** Copy a version list that can be offered, throwing a `TypeError` if it is empty or has an unsupported or duplicate name. */
@@ -329,8 +381,9 @@ export interface ConnectProps {
 	signal?: AbortSignal;
 
 	/**
-	 * Protocol versions to offer on every transport, most preferred first, spelled like
-	 * `moq-lite-07`. Defaults to every supported version except the partial `moq-transport-23`;
+	 * Protocol versions to offer on every transport, most preferred first. Use
+	 * `Versions.supporting({ auth: true })` to require in-band auth.
+	 * Defaults to every supported version except the partial `moq-transport-23`;
 	 * list every fallback you still want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
 	 * 155), the version is negotiated in SETUP instead, which moq-transport cannot do.
 	 */
@@ -407,7 +460,12 @@ export function connect(props: ConnectProps): Promise<Session> {
  *
  * @internal
  */
-export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Opened> {
+export async function establish(
+	{ url, ...props }: ConnectProps,
+	reached?: Reached,
+	signed = false,
+	attempt?: Attempt,
+): Promise<Opened> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	if (props.setupToken !== undefined) {
 		if (props.tokens !== undefined) throw new TypeError("setupToken cannot be combined with tokens");
@@ -428,6 +486,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	const signal = props.signal ?? NEVER_ABORTED;
 	if (signal.aborted) reached?.transport.close();
 	signal.throwIfAborted();
+	if (!props.transport) checkWebSocket(url, props.websocket);
 	// Fail before dialing; the session checks again when it attaches.
 	if (props.auth) vacant(props.auth);
 	checkCost(props.cost);
@@ -449,13 +508,23 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
-	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed, setupDeadline);
+	const pending = connectInner(
+		url,
+		tokens,
+		props,
+		offered,
+		abort,
+		reached?.transport,
+		signed,
+		setupDeadline,
+		attempt,
+	);
 	try {
 		// A `pending` rejection propagates unless the abort or timeout beat it to the finish line.
 		const connected = await Promise.race([pending, abort.then(() => undefined)]);
 		if (connected && !signal.aborted && !expired) {
 			const [connection, dial] = connected;
-			if (props.consume) forwardAnnounced(connection, props.consume);
+			if (props.consume) forwardAnnounced(connection, props.consume, attempt);
 			// Before the caller sees the session, so its first requests wait on these answers.
 			hold(connection, dial, tokens, signed);
 			return connection;
@@ -499,7 +568,7 @@ export async function reachable(
 	props: Pick<DialProps, "tokens" | "urlAuth" | "versions" | "webtransport" | "websocket" | "timeout">,
 	signal: AbortSignal,
 ): Promise<Reached | undefined> {
-	if (!webTransportDialed(props.webtransport) || signal.aborted) return undefined;
+	if (!webTransportDialedFor(url, props.webtransport) || signal.aborted) return undefined;
 	const tokens = props.tokens ?? [];
 	const offered = offer(normalizeVersions(props));
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
@@ -537,6 +606,7 @@ async function connectInner(
 	reached?: WebTransport,
 	signed = false,
 	setupDeadline?: { at: Instant; limit: Duration },
+	attempt?: Attempt,
 ): Promise<[Opened, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
@@ -572,11 +642,13 @@ async function connectInner(
 
 	// Record who won the race to this server, so QUIC's next head start follows the last result.
 	// A dial that left WebTransport out raced nothing, so it records nothing.
+	attempt?.attach(session as WebTransport);
 	const websocket = transportOf(session) === "websocket";
-	const raced = webTransportDialed(props.webtransport);
+	const raced = webTransportDialedFor(url, props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
 		if (raced) {
+			attempt?.record("fallback", "WebSocket won the transport race");
 			forgetWebSocket(server);
 			websocketWon.set(
 				server,
@@ -629,7 +701,7 @@ async function dialRace(
 	const { promise: raced, resolve: done } = Promise.withResolvers<void>();
 	const cancel = Promise.race([raced, abort]);
 
-	const webtransport = webTransportDialed(props.webtransport)
+	const webtransport = webTransportDialedFor(url, props.webtransport)
 		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport, props.signal)
 		: undefined;
 
@@ -662,7 +734,12 @@ async function dialRace(
 	const session = await Promise.any(contenders).catch((err: unknown) => {
 		// Promise.any rejects with an empty message; name each transport's failure instead.
 		if (!(err instanceof AggregateError)) throw err;
-		const reasons = err.errors.map((e: unknown) => (e instanceof Error ? e.message : String(e)));
+		const reasons = err.errors.map((cause: unknown) => {
+			// Keep the message from WebSocketStream intact so its underlying network
+			// error and code survive the transport race.
+			if (cause instanceof Error) return cause.message || cause.name;
+			return String(cause);
+		});
 		throw new Error(`no transport connected: ${reasons.join("; ")}`, { cause: err });
 	});
 	done();
@@ -764,9 +841,9 @@ async function negotiate(
 	// whichever version it offers.
 	if (setup.length === 0) throw new Error("no version negotiates in SETUP");
 	const stream = await Stream.open(session, { version: Lite.Version.DRAFT_02 });
-	await new Lite.ClientSetup(setup).encode(stream.writer);
+	await new Lite.ClientSetup(setup.map(BigInt)).encode(stream.writer);
 	const server = await Lite.ServerSetup.decode(stream.reader);
-	const version = setup.find((v) => v === server.version);
+	const version = setup.find((v) => BigInt(v) === server.version);
 	if (version === undefined) throw new Error(`unsupported server version: 0x${server.version.toString(16)}`);
 	if (handsOff(version)) {
 		// The server ends the stream after its SETUP; nothing else may follow.
@@ -1011,7 +1088,12 @@ async function fetchFingerprint(url: URL, cancel: Promise<void>): Promise<Uint8A
 	void cancel.then(() => controller.abort());
 
 	try {
-		const response = await fetch(url, { signal: controller.signal });
+		const response = await fetch(url, { signal: controller.signal, redirect: "manual" });
+		// Browsers hide the redirect status and location. Other runtimes expose the 3xx.
+		if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+			const status = response.type === "opaqueredirect" ? "" : ` (HTTP ${response.status})`;
+			throw new Error(`fingerprint fetch redirected${status}, possible captive portal`);
+		}
 		if (!response.ok) throw new Error(`fingerprint fetch failed: HTTP ${response.status}`);
 
 		const body = new Uint8Array(FINGERPRINT_HEX_LENGTH);
