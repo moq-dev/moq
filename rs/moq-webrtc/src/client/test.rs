@@ -24,6 +24,24 @@ async fn http_error_redacts_url() {
 	}
 }
 
+#[test]
+#[tracing_test::traced_test]
+fn connected_logs_only_origin() {
+	let url: Url = "https://user:secret@example.com/stream/key?jwt=canary-7f3e"
+		.parse()
+		.expect("WHEP URL");
+
+	super::whip::log_connected(&url);
+	super::whep::log_connected(&url);
+
+	assert!(logs_contain("whip client connected"));
+	assert!(logs_contain("whep client connected"));
+	assert!(logs_contain("origin=https://example.com"));
+	for secret in ["/stream/key", "jwt", "canary-7f3e", "user", "secret", "user:secret"] {
+		assert!(!logs_contain(secret), "client logs leaked {secret}");
+	}
+}
+
 async fn pull(client: &Client, url: Url) -> crate::Result<()> {
 	let origin = moq_tokio::origin::spawn();
 	client

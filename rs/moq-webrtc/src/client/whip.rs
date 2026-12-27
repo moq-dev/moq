@@ -61,8 +61,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 
 	let (answer, password) = client.answer(res).await?;
 	rtc.sdp_api().accept_answer(pending, answer).map_err(Error::rtc)?;
-	// The URL routinely carries the auth token in its query, or userinfo.
-	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "whip client connected");
+	log_connected(&url);
 
 	let mut session = session::Session::egress(rtc, socket, source, false)?;
 	session.set_peer_password(password);
@@ -87,4 +86,8 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	}
 
 	client.delete(resource).await
+}
+
+pub(super) fn log_connected(url: &Url) {
+	tracing::info!(origin = %url.origin().ascii_serialization(), "whip client connected");
 }
