@@ -14,6 +14,10 @@ publish = false
 [dependencies]
 klaw = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
+
 [dev-dependencies]
 workspace-hack = { path = "../workspace-hack" }
 

@@ -113,7 +113,7 @@ impl Default for Config {
 /// turn staged and drain their completions. A datagram already handed to a
 /// [`udp::Socket`] is included in that submission attempt, while operation
 /// storage that the kernel might still access is safely leaked if teardown
-/// cannot finish. It runs no tasks, though, so work a task has merely been
+/// cannot finish, though its sockets are closed. It runs no tasks, though, so work a task has merely been
 /// asked for is not performed: a QUIC close is queued on its connection and
 /// framed by the driver task, so keep driving until the close is published
 /// rather than stopping the worker on the call that asked for it. Its tasks are
@@ -462,11 +462,20 @@ impl Worker {
 				);
 			}
 		}
-		if !self.shared.ops.borrow().is_empty() {
-			// Leak the operations (and what they own) rather than free memory
-			// the kernel may still touch.
+		let ops = std::mem::take(&mut *self.shared.ops.borrow_mut());
+		if !ops.is_empty() {
+			// Leak the operations (and the memory they own) rather than free
+			// what the kernel may still touch. Not their sockets, which would
+			// keep the port bound for as long as the process lives.
 			tracing::error!("dropping an io_uring worker with operations stuck in flight; leaking them");
-			std::mem::forget(std::mem::take(&mut *self.shared.ops.borrow_mut()));
+			for (_, op) in &ops {
+				match op {
+					Op::Recv { sock, .. } => sock.abandon(),
+					Op::Send(op) => op.sock().abandon(),
+					Op::FutexWait { .. } | Op::Cancel => {}
+				}
+			}
+			std::mem::forget(ops);
 		}
 	}
 
@@ -1451,6 +1460,38 @@ mod tests {
 
 		worker.drain_teardown(worker.shared.clock.host_now());
 		assert!(worker.shared.ring.borrow_mut().submission().is_empty());
+	}
+
+	/// Operations teardown gives up on leak their memory, never their socket: a stopped
+	/// worker that kept one would hold the port until the process exits.
+	#[test]
+	fn expired_teardown_closes_the_sockets_it_leaks() {
+		let Some(mut worker) = worker() else { return };
+		let handle = worker.handle();
+		// One held by its armed receive alone, one by a staged send as well.
+		let (receiving, receiving_addr) = socket(&handle, udp::Config::default());
+		let (sending, sending_addr) = socket(&handle, udp::Config::default());
+		checkout(&sending, 1200)
+			.send(udp::Transmit::new(receiving_addr, 1200))
+			.expect("stage a send");
+		let owned = &test_env::sockets::udp(receiving_addr) | &test_env::sockets::udp(sending_addr);
+		assert_eq!(owned.len(), 2);
+		let leaked = [receiving.downgrade(), sending.downgrade()];
+
+		// The deadline is already spent, as after a stall that outlasts it.
+		worker.drain_teardown(worker.shared.clock.host_now());
+		assert!(
+			sending.local_addr().is_err(),
+			"a surviving handle reports the worker gone"
+		);
+		drop(worker);
+		drop((receiving, sending));
+
+		assert!(
+			leaked.iter().all(|sock| sock.upgrade().is_some()),
+			"the kernel may still write to the receive buffers"
+		);
+		assert_eq!(test_env::sockets::still_open(&owned), Default::default());
 	}
 
 	#[test]
