@@ -538,9 +538,7 @@ async fn ts_passthrough_crosses_a_real_relay() {
 	let ready = fixture.relay.ready();
 	tokio::spawn(fixture.relay.run());
 	ready.wait().await.unwrap();
-	let net = crate::Net {
-		quic: Default::default(),
-	};
+	let net = crate::Net::default();
 	let url = fixture.url.to_string();
 	let client = || {
 		let cli = crate::args::Invocation::try_parse_from([

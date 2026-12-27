@@ -389,7 +389,10 @@ fn moq_side(flags: &[&str]) -> (args::MoqSide, moq_relay::cluster::Cluster, Net)
 	let moq = Invocation::try_parse_from(argv).expect("parse").moq;
 	let (cluster, driver) = moq.cluster(&[]).expect("create cluster");
 	tokio::spawn(driver.run());
-	let net = Net { quic: moq.quic.clone() };
+	let net = Net {
+		quic: moq.quic.clone(),
+		sim: None,
+	};
 	(moq, cluster, net)
 }
 
@@ -469,23 +472,76 @@ async fn cluster_api_url_http_attaches_client_tls() {
 		.expect("HTTP API uses the dial template's TLS");
 }
 
-/// Without `--connect`, only the cluster binds `--connect-bind`, so a fixed
-/// port with a WAN cluster peer starts instead of colliding with itself.
+/// A WAN cluster peer dials from a real `--connect-bind` socket with no `--connect`. The OS picks
+/// the port as the cluster binds it, so no other process can take it first.
 #[tokio::test]
-async fn a_fixed_connect_bind_with_a_cluster_peer_starts() {
-	// Borrow a free port from the OS, then hand it to `--connect-bind`.
-	let bind = std::net::UdpSocket::bind("127.0.0.1:0")
-		.expect("probe socket")
-		.local_addr()
-		.expect("probe addr")
-		.to_string();
-	let (moq, cluster, net) = moq_side(&["--connect-bind", &bind, "--cluster-connect", "moql://127.0.0.1:9/"]);
+async fn a_connect_bind_with_a_cluster_peer_starts() {
+	let (moq, cluster, net) = moq_side(&[
+		"--connect-bind",
+		"127.0.0.1:0",
+		"--cluster-connect",
+		"moql://127.0.0.1:9/",
+	]);
 	let mut tasks = JoinSet::new();
 	let attached = spawn_moq(&moq, &net, cluster, PUBLISHES, &mut tasks)
 		.await
-		.expect("a fixed bind with a cluster peer starts");
+		.expect("a bind with a cluster peer starts");
 	assert!(attached.client.is_none(), "no --connect, so no client of its own");
 	tasks.abort_all();
+}
+
+/// Without `--connect`, only the cluster binds `--connect-bind`, so a fixed
+/// port with a WAN cluster peer starts instead of colliding with itself. The simulated host
+/// refuses a second bind of the port, as an OS does, with no other process to take it.
+#[test]
+fn a_fixed_connect_bind_with_a_cluster_peer_starts() {
+	use moq_tokio::client::Sim;
+	use moq_tokio::quic::driver::sim::Network;
+
+	moq_tokio::crypto::install_default();
+	let argv = ["moq", "--connect-bind", "10.0.0.1:4433"];
+	let peer = ["--cluster-connect", "moql://10.0.0.2:443/", "import", "ts"];
+	let moq = Invocation::try_parse_from(argv.into_iter().chain(peer))
+		.expect("parse")
+		.moq;
+
+	kio::clock::sim::run(async {
+		let host = Sim::Host(Network::new(1).host("10.0.0.1".parse().unwrap()));
+		let mut options =
+			moq_relay::cluster::Options::new(moq.cluster.clone()).with_cache(moq_relay::cache::Cache::unbounded());
+		options.sim = Some(host.clone());
+		let (cluster, driver) = moq_relay::cluster::Cluster::new(options).expect("create cluster");
+		drop(kio::clock::sim::spawn(driver.run()));
+		let net = Net {
+			quic: moq.quic.clone(),
+			sim: Some(host),
+		};
+
+		// Holds what `spawn_moq` spawns without running it: every bind precedes its return.
+		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+		let entered = runtime.enter();
+		let mut tasks = JoinSet::new();
+		let attached = spawn_moq(&moq, &net, cluster, PUBLISHES, &mut tasks)
+			.await
+			.expect("a fixed bind with a cluster peer starts");
+		assert!(attached.client.is_none(), "no --connect, so no client of its own");
+
+		// The cluster holds the port, so a client beside it would have failed startup.
+		let Err(err) = net.client(&moq) else {
+			panic!("the cluster must hold the fixed port");
+		};
+		assert!(
+			err.chain()
+				.filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+				.any(|cause| cause.kind() == std::io::ErrorKind::AddrInUse),
+			"{err:#}"
+		);
+
+		// Dropping the runtime drops the aborted tasks while the simulator still runs.
+		tasks.abort_all();
+		drop(entered);
+		drop(runtime);
+	});
 }
 
 #[test]
