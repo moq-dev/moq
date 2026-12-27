@@ -14,3 +14,11 @@ mod recording;
 mod restart;
 mod server;
 mod support;
+
+#[path = "../fixtures/history.rs"]
+mod history;
+
+#[tokio::test(start_paused = true)]
+async fn shared_catalog_history() {
+	history::join().await;
+}

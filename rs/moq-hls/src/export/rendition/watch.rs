@@ -9,7 +9,7 @@ use super::follow::Follow;
 use super::lineage::{Claim, poll_retired};
 use super::media::{FEED_MAX_DELAY, Media, feed};
 use super::read::{First, GroupTrack, Reach, Span, first_frame};
-use super::since::{Reached, Since};
+use super::since::Reached;
 use super::{Rendition, index, vod};
 use crate::Result;
 
@@ -66,7 +66,7 @@ pub(super) enum Step {
 	/// Waiting for the bound broadcast to serve the track.
 	Track,
 	/// Finding how far back this config reaches, so nothing older is listed under its init.
-	Since(Box<Since>, Feed),
+	Since(Feed),
 	/// Joining this far behind the live edge.
 	Join(Duration, Feed),
 	Subscribing(index::Opening),
@@ -278,17 +278,17 @@ impl WatchMedia {
 						track,
 					};
 					// Only a timed track says which groups a switch at some time leaves behind.
-					let since = (info.timescale.is_some() && !follow.succeeds).then(|| Since::new(&rendition));
-					self.step = match since.flatten() {
-						Some(since) => Step::Since(Box::new(since), feed),
-						None => Step::Join(rendition.reach(), feed),
+					self.step = if info.timescale.is_some() && !follow.succeeds {
+						Step::Since(feed)
+					} else {
+						Step::Join(rendition.reach(), feed)
 					};
 				}
-				Step::Since(since, feed) => {
+				Step::Since(feed) => {
 					let Some(rendition) = self.rendition.upgrade() else {
 						return Poll::Ready(Ok(WatchEnd::Ended));
 					};
-					let reach = match ready!(since.poll(&rendition, waiter)) {
+					let reach = match ready!(rendition.fanout.since.poll(&rendition, waiter)) {
 						Reached::Whole => rendition.reach(),
 						Reached::From(since) => {
 							// The groups before it decode under another init.
@@ -297,7 +297,7 @@ impl WatchMedia {
 						}
 						Reached::Unknown => Duration::ZERO,
 					};
-					let Step::Since(_, feed) = std::mem::replace(&mut self.step, Step::Next) else {
+					let Step::Since(feed) = std::mem::replace(&mut self.step, Step::Next) else {
 						unreachable!("finding how far back the config reaches");
 					};
 					self.step = Step::Join(reach, feed);
