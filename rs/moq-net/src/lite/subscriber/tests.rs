@@ -4105,6 +4105,76 @@ fn serve_over(session: impl crate::transport::poll::Boxable, version: Version) -
 	}
 }
 
+/// A session pair whose streams stay in flight, so a reset after a FIN would replace it.
+fn slow_pair() -> (crate::transport::memory::Session, crate::transport::memory::Session) {
+	let mut config = crate::transport::memory::Config::default();
+	config.latency = Duration::from_millis(1);
+	crate::transport::memory::pair(config)
+}
+
+#[kio::test]
+async fn held_track_drop_preserves_fin() {
+	let version = Version::Lite07;
+	let (session, mut peer) = slow_pair();
+	let serve = serve_over(session, version);
+	let mut stream = Stream::open(&serve.subscriber.session, version).await.unwrap();
+	stream.writer.encode(&lite::ControlType::Track).await.unwrap();
+	drop(HeldTrack(stream));
+
+	let mut track = Stream::accept(&mut peer, version).await.unwrap();
+	assert_eq!(
+		track.reader.decode::<lite::ControlType>().await.unwrap(),
+		lite::ControlType::Track
+	);
+	kio::wait(|w| track.reader.poll_closed(w)).await.unwrap();
+}
+
+/// DROP can settle the whole recovery before START arrives. The late answer must
+/// neither send a cap after FIN nor let teardown reset the still unread request.
+#[kio::test]
+async fn recovery_drop_before_start_preserves_fin() {
+	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		let (session, mut peer) = slow_pair();
+		let serve = serve_over(session, version);
+		let copy = track::Producer::new(Default::default(), "video", track::Info::default());
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0, Duration::MAX);
+		let waiter = kio::Waiter::noop();
+		assert!(recovery.poll(&waiter).is_pending());
+		let mut stream = Stream::accept(&mut peer, version).await.unwrap();
+		stream
+			.writer
+			.encode(&lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 2..5 }))
+			.await
+			.unwrap();
+		assert!(recovery.poll(&waiter).is_pending());
+		stream
+			.writer
+			.encode(&lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: Some(5),
+				largest: lite::Edge::Unknown,
+			}))
+			.await
+			.unwrap();
+		stream.writer.finish().unwrap();
+		kio::wait(|w| recovery.poll(w)).await.unwrap();
+		drop(recovery);
+
+		assert_eq!(
+			stream.reader.decode::<lite::ControlType>().await.unwrap(),
+			lite::ControlType::Subscribe
+		);
+		let request = kio::wait(|w| {
+			stream
+				.reader
+				.poll_recv_with(w, |r| lite::Subscribe::decode(r, version).map(|_| ()))
+		})
+		.await;
+		assert!(matches!(request, Recv::Message(())));
+		kio::wait(|w| stream.reader.poll_closed(w)).await.unwrap();
+	}
+}
+
 /// A lite-06 copy over `session` whose reader owes `missing`, its run already recovered on a
 /// SUBSCRIBE of its own.
 struct Recovering {

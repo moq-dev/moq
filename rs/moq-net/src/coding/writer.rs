@@ -269,6 +269,17 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err)))
 	}
 
+	/// Finish the stream and release it from this writer once the FIN is queued.
+	///
+	/// Use this when the writer is about to be dropped and no caller will poll for the
+	/// peer's acknowledgement. Releasing the stream preserves its queued FIN instead of
+	/// letting [`Drop`] replace it with a cancel reset.
+	pub(crate) fn finish_and_release(&mut self) -> Result<(), Error> {
+		self.finish()?;
+		self.release();
+		Ok(())
+	}
+
 	/// Abort the stream with the given error.
 	///
 	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't

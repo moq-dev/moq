@@ -63,7 +63,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#14364](https://github.com/moq-dev/moq/issues/14364)
-
-## Related
-
-- [Stop Writer::drop from resetting cleanly finished streams on real transports](/quest/0.22.0/writer-finish-drop-reset.md) - open PR [#14315](https://github.com/moq-dev/moq/pull/14315) surfaced this handover failure and worked around it in `rs/moq-net/src/reconnect/tests.rs`

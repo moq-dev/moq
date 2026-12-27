@@ -91,6 +91,7 @@ klaw = { workspace = true }
 moq-net = { path = ".", default-features = false, features = ["_kixel", "_relay", "test-support"] }
 pollster = { workspace = true }
 proptest = { workspace = true }
+qmux = { path = "../qmux", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 swole = { workspace = true }

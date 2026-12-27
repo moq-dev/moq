@@ -401,7 +401,8 @@ fn finish_closes_once_drained() {
 	assert!(ready(send.poll_closed(&noop())).is_ok());
 	assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap(), None);
 
-	// A reset after the finish is ignored, so the reader still gets everything.
+	// Zero latency acknowledges a finish at once: a later reset is ignored, and the reader still
+	// gets everything.
 	let (mut send, mut recv) = uni(&a, &b);
 	ready(write(&mut send, &Bytes::from_static(b"kept"))).unwrap();
 	send.finish().unwrap();
@@ -419,6 +420,61 @@ fn finish_closes_once_drained() {
 	send.finish().unwrap();
 	drop(recv);
 	assert!(matches!(ready(send.poll_closed(&noop())), Err(Error::Stopped(0))));
+}
+
+#[test]
+fn reset_replaces_a_fin_until_its_acknowledgement() {
+	kio::clock::sim::run(async {
+		let latency = Duration::from_millis(10);
+		let (a, b) = pair(Config {
+			latency,
+			..Default::default()
+		});
+		let (mut send, mut recv) = uni(&a, &b);
+		send.finish().unwrap();
+		assert!(send.poll_closed(&noop()).is_pending());
+		send.reset(2);
+		assert!(matches!(kio::wait(|w| recv.poll_reset(w)).await, Error::Reset(2)));
+
+		let (mut send, mut recv) = uni(&a, &b);
+		ready(write(&mut send, &Bytes::from_static(b"head-body"))).unwrap();
+		send.finish().unwrap();
+		send.reset_at(&4, 7);
+		send.reset(2);
+		assert_eq!(landed(&mut recv).await.unwrap(), "head");
+		assert!(matches!(kio::wait(|w| recv.poll_reset(w)).await, Error::Reset(7)));
+
+		// Landing is not enough: until the acknowledgement is back a reset drops even what landed.
+		// From then on the reader keeps it, however late it reads.
+		let ms = Duration::from_millis(1);
+		for (wait, acked) in [
+			(latency, false),
+			(latency * 2 - ms, false),
+			(latency * 2, true),
+			(latency * 3, true),
+		] {
+			let (mut send, mut recv) = uni(&a, &b);
+			ready(write(&mut send, &Bytes::from_static(b"body"))).unwrap();
+			send.finish().unwrap();
+			kio::clock::sleep(wait).await;
+			send.reset(2);
+			if acked {
+				assert_eq!(landed(&mut recv).await.unwrap(), "body", "after {wait:?}");
+				assert_eq!(landed(&mut recv).await, None);
+			} else {
+				let end = kio::wait(|w| poll::Chunks::poll_read_chunk(recv.get_mut(), w, usize::MAX)).await;
+				assert!(matches!(end, Err(Error::Reset(2))), "after {wait:?}: {end:?}");
+			}
+		}
+
+		// A reader that took the finish keeps it, though its acknowledgement is not back.
+		let (mut send, mut recv) = uni(&a, &b);
+		send.finish().unwrap();
+		assert_eq!(landed(&mut recv).await, None);
+		send.reset(2);
+		assert!(ready(send.poll_closed(&noop())).is_ok());
+		assert_eq!(landed(&mut recv).await, None);
+	});
 }
 
 /// An offset is acknowledged once the reader took every byte before it, and still is after a

@@ -375,11 +375,14 @@ impl TrackServeRun {
 		}
 		// A FIN would cut short an update still waiting on credit: dropping the stream resets it
 		// instead.
-		if !active.stream.writer.is_flushed()
-			|| active.stream.writer.finish().is_err()
-			|| !finished
-			|| !version.waits_for_subscriber_fin()
-		{
+		if !active.stream.writer.is_flushed() {
+			return false;
+		}
+		if !finished || !version.waits_for_subscriber_fin() {
+			let _ = active.stream.writer.finish_and_release();
+			return false;
+		}
+		if active.stream.writer.finish().is_err() {
 			return false;
 		}
 		self.state = TrackRunState::Finish {
@@ -884,7 +887,7 @@ pub(super) struct HeldTrack(pub(super) Stream<Transport, Version>);
 
 impl Drop for HeldTrack {
 	fn drop(&mut self) {
-		let _ = self.0.writer.finish();
+		let _ = self.0.writer.finish_and_release();
 	}
 }
 
