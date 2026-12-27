@@ -147,6 +147,21 @@ fn stage_flags() {
 				"import --linger 5s raw --video-file in.y4m --loop",
 				Refused(&["--linger"]),
 			),
+			// The test pattern needs nothing, and has an end only when given one.
+			("import testsrc", Runs),
+			(
+				"import testsrc --width 640 --height 360 --fps 25 --bitrate 1000000 --duration 5s --demand --audio off",
+				Runs,
+			),
+			("import testsrc --audio demand", Runs),
+			("import testsrc --width 641", Refused(&["--width"])),
+			("import testsrc --height 0", Refused(&["--height"])),
+			("import testsrc --height 20000", Refused(&["--height"])),
+			("import testsrc --fps 0", Refused(&["--fps"])),
+			("import testsrc --bitrate 0", Refused(&["--bitrate"])),
+			("import testsrc --duration 0s", Refused(&["--duration"])),
+			("import --linger 5s testsrc --duration 5s", Runs),
+			("import --linger 5s testsrc", Refused(&["--linger"])),
 			// Independent importers cannot claim identical content.
 			(
 				"--identity 0123456789abcdef0123456789abcdef import ts",

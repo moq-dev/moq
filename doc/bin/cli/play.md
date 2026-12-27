@@ -5,14 +5,21 @@ description: Play a broadcast in a window or terminal, or into Y4M and WAV files
 
 # moq play
 
-Requires the `play` Cargo feature:
+Every default build plays in a terminal, without sound:
+
+```bash
+moq --connect https://relay.example.com/anon --broadcast my-stream.hang play --render terminal
+moq ... play --render halfblock                # or kitty, instead of detecting Kitty graphics
+```
+
+A window and sound need the `play` Cargo feature:
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang play
 moq ... play --delay 500ms                     # fixed playout buffer instead of auto
 moq ... play --lookahead 30s                   # play faster-than-real-time bursts (e.g. TTS) from the start
 moq ... play --decoder software                # skip the GPU; or pin one backend, e.g. kodecs-h264
-moq ... play --render terminal --audio off     # --render <window|terminal|kitty|halfblock>
+moq ... play --render terminal                 # with sound; --audio off to mute
 moq ... play --video off --metrics play.ndjson # audio only, logging speaker metrics every 250ms
 ```
 
@@ -20,7 +27,7 @@ moq ... play --video off --metrics play.ndjson # audio only, logging speaker met
 
 `--delay` defaults to `auto` (adaptive [audio jitter](/concept/audio-jitter) buffer); `--stretch` defaults to `200ms` (set `0` to disable time-stretching); `--lookahead` defaults to `0`; keep it there for live streams, and see [Buffered playback](/lib/js/watch#buffered-playback) for what a burst needs to play from its start. `moq play` follows announcements and publisher restarts automatically. Press `q`, `Esc`, or `Ctrl-C` to quit.
 
-Every default build can also play headless into files, with no `play` feature or device:
+Every default build can also play into files, with no display or device:
 
 ```bash
 moq ... play --output-video out.y4m --output-audio out.wav --metrics play.ndjson

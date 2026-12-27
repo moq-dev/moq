@@ -4,7 +4,7 @@
 [![Guide](https://img.shields.io/badge/guide-doc.moq.dev-blue)](https://doc.moq.dev/bin/cli)
 
 A command-line tool for publishing and subscribing to media over MoQ.
-It works with FFmpeg for encoding and decoding.
+It works with FFmpeg for encoding and decoding, and can generate a test stream and play it in a terminal by itself.
 
 ## Install
 
@@ -42,6 +42,15 @@ moq --connect https://relay.example.com/anon \
     -- import --broadcast cam2.hang rtmp --listen 0.0.0.0:1936
 ```
 
+### Try it
+
+Publish a test pattern, then watch it from another terminal. Neither needs FFmpeg, a file, or a device:
+
+```bash
+moq --connect https://relay.example.com --broadcast test.hang import testsrc
+moq --connect https://relay.example.com --broadcast test.hang play --render terminal
+```
+
 ### Publish to a remote relay
 
 ```bash
@@ -56,7 +65,7 @@ moq --connect https://relay.example.com --broadcast my-stream.hang export ts | \
     ffplay -
 ```
 
-Play the broadcast in a native window, or the terminal with `--render terminal`, and the speaker (requires the `play` Cargo feature):
+Or play it in the terminal with `play --render terminal`. A native window and sound need the `play` Cargo feature:
 
 ```bash
 moq --connect https://relay.example.com --broadcast my-stream.hang play

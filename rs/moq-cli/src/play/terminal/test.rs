@@ -129,7 +129,7 @@ fn blocks_diff_letterbox_resize_and_restore_the_shell() {
 /// first picture clears it on either renderer. Quitting before then restores the shell.
 #[test]
 fn a_waiting_line_holds_the_pane_until_the_first_picture() {
-	const WAITING: &str = "Waiting for the broadcast. Press q to quit.";
+	const WAITING: &str = "Waiting for video. Press q to quit.";
 	for kitty in [false, true] {
 		let output = Capture::default();
 		let mut term = vt100::Parser::default();
@@ -138,7 +138,7 @@ fn a_waiting_line_holds_the_pane_until_the_first_picture() {
 		term.process(output.take().as_bytes());
 		assert!(term.screen().alternate_screen());
 		assert_eq!(term.screen().contents().trim(), WAITING);
-		assert_eq!(term.screen().cell(12, 18).unwrap().contents(), "W");
+		assert_eq!(term.screen().cell(12, 22).unwrap().contents(), "W");
 
 		display.resize(Pane::new(20, 5, 0, 0)).unwrap();
 		term.process(output.take().as_bytes());

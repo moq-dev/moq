@@ -27,14 +27,13 @@ Steps:
    - Add a 1-click **"Open 2nd Participant Tab"** button (pre-filled with the active room URL), live transport/RTT/simulcast rung badge, and cross-links to `meet.html` and `lab.html` in the `Other demos:` footers of `watch.html` and `publish.html`.
    - Replace the stale IETF-fork blurb and *"These are demos, duh"* prose in `demo/web/README.md`.
 4. **Zero-Nix local full-stack demo (`demo/compose.yml`)**:
-   - Add `demo/compose.yml` running `moqdev/moq-relay`, `moqdev/moq` (`import testsrc` once [cli-terminal-play-and-testsrc](/quest/0.22.x/cli-terminal-play-and-testsrc.md) ships, avoiding an extra FFmpeg sidecar), and a static `demo/web` server so non-Nix users run one `docker compose` command to get a live local stream with zero media downloads; document it in `doc/setup/index.md` and `doc/bin/demo.md`.
+   - Add `demo/compose.yml` running `moqdev/moq-relay`, `moqdev/moq` (`import testsrc`, avoiding an extra FFmpeg sidecar), and a static `demo/web` server so non-Nix users run one `docker compose` command to get a live local stream with zero media downloads; document it in `doc/setup/index.md` and `doc/bin/demo.md`.
    - Verify with `just js check`, `just js test`, and `just ci`.
 
 Public API: none. Wire: none.
 
 ## Related
 
-- [Enable default play-terminal and built-in moq import testsrc in moq-cli](/quest/0.22.x/cli-terminal-play-and-testsrc.md) - provides `moq import testsrc` for `demo/compose.yml`
 - [moq-dev/moq.dev#384](https://github.com/moq-dev/moq.dev/issues/384) - downstream issue to host `lab.html` publicly at `moq.dev/lab`
 
 ## Closes

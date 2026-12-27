@@ -38,9 +38,9 @@ moq-shaper = { path = "../moq-shaper", optional = true, features = ["test"] }
 moq-srt = { workspace = true, optional = true, features = ["_sim", "demux"] }
 moq-stats = { workspace = true, optional = true, features = ["_relay", "async", "default"] }
 moq-tokio = { workspace = true, optional = true, features = ["_kixel", "_manual", "_plugin", "_relay", "default", "env-filter", "json", "test-support", "toml", "watch"] }
-moq-transcode = { workspace = true, optional = true, features = ["default", "nvidia", "openh264", "v4l2", "vaapi"] }
+moq-transcode = { workspace = true, optional = true, features = ["default", "kodecs-h264-encode", "nvidia", "openh264", "v4l2", "vaapi"] }
 moq-uring = { workspace = true, optional = true, features = ["default", "quic"] }
-moq-video = { workspace = true, optional = true, features = ["capture", "capture-camera", "capture-screen", "default", "mediacodec", "nvidia", "openh264", "render", "v4l2", "vaapi"] }
+moq-video = { workspace = true, optional = true, features = ["capture", "capture-camera", "capture-screen", "default", "kodecs-h264-encode", "mediacodec", "nvidia", "openh264", "render", "v4l2", "vaapi"] }
 moq-watch = { workspace = true, optional = true, features = ["_test", "default", "nvidia", "openh264", "speaker", "v4l2", "vaapi"] }
 moq-webrtc = { workspace = true, optional = true, features = ["default", "server", "test-support"] }
 qmux = { workspace = true, optional = true, features = ["default", "native"] }

@@ -1,8 +1,11 @@
-//! `import raw --video-file` / `--audio-file`: paces Y4M pictures and WAV samples into the
-//! encoders in real time, as a camera and microphone would deliver them, with no device.
+//! `import raw` and `import testsrc`: paces Y4M pictures and WAV samples, or a generated
+//! pattern and beep, into the encoders in real time, as a camera and microphone would deliver
+//! them, with no device.
 //!
-//! Both media start at one instant, so the file's own A/V alignment reaches the wire: picture
-//! `n` is stamped `n` frame intervals after it, and the audio's sample count runs from it.
+//! Both media start at one instant, so the source's own A/V alignment reaches the wire: picture
+//! `n` is due `n` frame intervals after it, and a file's sample count runs from it. The beep
+//! follows the broadcast's clock instead, as a microphone's samples do, so it stays with the
+//! pictures for as long as the pattern runs.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -11,34 +14,171 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use kio::clock::Instant;
+use kio::clock::{Instant, Wall};
 
-use super::RawArgs;
+use super::testsrc::{self, Tone};
+use super::{Mode, RawArgs, TestsrcArgs};
 use crate::{wav, y4m};
 
 /// How much audio each write carries: one Opus frame.
 const AUDIO_BLOCK: Duration = Duration::from_millis(20);
 
-/// The files an `import raw` reads, opened and checked before anything is published.
+/// The media an `import raw` or `import testsrc` paces, opened and checked before anything is
+/// published.
 pub(crate) struct Files {
 	video: Option<Video>,
 	audio: Option<Audio>,
-	/// Start reading only once a subscriber wants a track, rather than at once.
+	/// Start only once a subscriber wants a track, rather than at once.
 	demand: bool,
-	/// Start over at the end rather than finish.
-	looping: bool,
+}
+
+/// Where in a source the next picture or block of samples is, once it is due.
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+	/// The pictures or sample frames before it.
+	pub index: u64,
+	/// Its time from the start.
+	pub elapsed: Duration,
+	/// What it is stamped on the broadcast's clock.
+	pub timestamp: moq_net::Timestamp,
+	/// The time `timestamp` names on the wall clock the catalog advertises.
+	pub wall: Wall,
+}
+
+/// The one timeline both media are paced on.
+struct Pace {
+	start: Instant,
+	clock: moq_mux::Clock,
+}
+
+impl Pace {
+	/// Start now, stamping media on `clock`.
+	fn start(clock: moq_mux::Clock) -> Self {
+		Self {
+			start: Instant::now(),
+			clock,
+		}
+	}
+
+	/// The newest item due by now.
+	fn due(&self, num: u32, den: u32) -> u64 {
+		let elapsed = Instant::now().saturating_duration_since(self.start);
+		let items = elapsed.as_nanos() * u128::from(num) / (u128::from(den) * 1_000_000_000);
+		u64::try_from(items).unwrap_or(u64::MAX)
+	}
+
+	/// Sleep until item `index` of a source with `num / den` of them a second is due, or return
+	/// `None` once stopped.
+	async fn until(&self, index: u64, num: u32, den: u32, stop: &moq_mux::Stop) -> anyhow::Result<Option<Slot>> {
+		let nanos = u128::from(index) * u128::from(den) * 1_000_000_000 / u128::from(num);
+		let elapsed = Duration::from_nanos(u64::try_from(nanos).context("the source ran too long")?);
+		let at = self.start.saturating_add(elapsed);
+		if crate::moq::until_stopped(stop, kio::clock::sleep_until(at))
+			.await
+			.is_none()
+		{
+			return Ok(None);
+		}
+		let timestamp = self.clock.capture(at)?;
+		// A host with no wall clock set advertises none, and still reads one.
+		let wall = match self.clock.wall() {
+			Some(_) => self.clock.wall_clock(timestamp)?,
+			None => kio::clock::wall(),
+		};
+		Ok(Some(Slot {
+			index,
+			elapsed,
+			timestamp,
+			wall,
+		}))
+	}
+}
+
+/// Where the pictures come from.
+enum Pictures {
+	File {
+		reader: y4m::Reader<BufReader<File>>,
+		/// Start over at the end rather than finish.
+		looping: bool,
+	},
+	Test(testsrc::Pictures),
+}
+
+impl Pictures {
+	fn size(&self) -> moq_video::Size {
+		match self {
+			Self::File { reader, .. } => reader.header().size,
+			Self::Test(pictures) => pictures.size(),
+		}
+	}
+
+	fn framerate(&self) -> moq_video::FrameRate {
+		match self {
+			Self::File { reader, .. } => reader.header().framerate,
+			Self::Test(pictures) => pictures.framerate(),
+		}
+	}
+
+	/// The picture for `slot`, or `None` at the end.
+	fn next(&mut self, slot: Slot) -> anyhow::Result<Option<moq_video::I420>> {
+		match self {
+			Self::File { reader, looping } => match reader.next()? {
+				None if *looping => {
+					reader.rewind()?;
+					reader.next()?.context("the Y4M file holds no pictures").map(Some)
+				}
+				picture => Ok(picture),
+			},
+			Self::Test(pictures) => pictures.next(slot),
+		}
+	}
+}
+
+/// Where the samples come from.
+enum Samples {
+	File {
+		reader: wav::Reader<BufReader<File>>,
+		/// Start over at the end rather than finish.
+		looping: bool,
+	},
+	Test(Tone),
+}
+
+impl Samples {
+	fn header(&self) -> wav::Header {
+		match self {
+			Self::File { reader, .. } => reader.header(),
+			Self::Test(_) => Tone::HEADER,
+		}
+	}
+
+	/// Up to `frames` sample frames from `slot`, or `None` at the end.
+	fn next(&mut self, slot: Slot, frames: usize) -> anyhow::Result<Option<bytes::Bytes>> {
+		match self {
+			Self::File { reader, looping } => match reader.next(frames)? {
+				None if *looping => {
+					reader.rewind()?;
+					reader.next(frames)?.context("the WAV file holds no samples").map(Some)
+				}
+				samples => Ok(samples),
+			},
+			Self::Test(tone) => Ok(tone.next(slot, frames)),
+		}
+	}
 }
 
 struct Video {
-	reader: y4m::Reader<BufReader<File>>,
+	source: Pictures,
 	options: moq_video::encode::Options,
 	/// Smaller renditions, smallest first, each encoding below the next.
 	renditions: Vec<moq_video::encode::Rendition>,
 }
 
 struct Audio {
-	reader: wav::Reader<BufReader<File>>,
+	source: Samples,
 	options: moq_audio::encode::Options,
+	/// Encode only while watched.
+	on_demand: bool,
 }
 
 impl Files {
@@ -59,11 +199,28 @@ impl Files {
 			video,
 			audio,
 			demand: args.demand,
-			looping: args.looping,
 		})
 	}
 
-	/// Publish both files onto `broadcast` until they end (or forever, looping), or `stop`,
+	/// Generate the test pattern and beep `args` describe.
+	pub(crate) fn testsrc(args: &TestsrcArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
+		let source = Pictures::Test(testsrc::Pictures::new(args)?);
+		let mut config = config(&source);
+		config.bitrate = args.bitrate.map(moq_net::bandwidth::Rate::from_bps);
+		let video = Video::new(source, config, args.demand, bandwidth.clone());
+		let audio = (args.audio != Mode::Off).then(|| {
+			let mut audio = Audio::new(Samples::Test(Tone::new(args)), bandwidth);
+			audio.on_demand = args.audio == Mode::Demand;
+			audio
+		});
+		Ok(Self {
+			video: Some(video),
+			audio,
+			demand: args.demand,
+		})
+	}
+
+	/// Publish both media onto `broadcast` until they end, if they do, or `stop`,
 	/// releasing `gate` once every track is registered.
 	///
 	/// Returns what keeps the finished tracks published, for the caller to linger with.
@@ -74,12 +231,7 @@ impl Files {
 		stop: &moq_mux::Stop,
 		gate: moq_mux::catalog::Reserved,
 	) -> anyhow::Result<Finished> {
-		let Self {
-			video,
-			audio,
-			demand,
-			looping,
-		} = self;
+		let Self { video, audio, demand } = self;
 		let mut ladder = match video {
 			Some(video) => Some(video.publish(broadcast, catalog).await?),
 			None => None,
@@ -96,21 +248,20 @@ impl Files {
 		let started = !demand || crate::moq::until_stopped(stop, wanted(demands)).await.is_some();
 		if started {
 			// Read once both are published, so the start is the same for each and after PTS zero.
-			let start = Instant::now();
-			let clock = catalog.clock();
+			let pace = Pace::start(catalog.clock());
 			let video = async {
 				match &mut ladder {
-					Some(ladder) => ladder.run(start, &clock, looping, stop).await,
+					Some(ladder) => ladder.run(&pace, stop).await,
 					None => Ok(()),
 				}
 			};
 			let audio = async {
 				match &mut speaker {
-					Some(audio) => audio.run(start, &clock, looping, stop).await,
+					Some(audio) => audio.run(&pace, stop).await,
 					None => Ok(()),
 				}
 			};
-			// Either failing fails the whole: a file that stopped is no source to keep publishing.
+			// Either failing fails the whole: a medium that stopped is no source to keep publishing.
 			tokio::try_join!(video, audio)?;
 		}
 
@@ -150,7 +301,7 @@ pub(crate) struct Finished {
 	audio: Option<moq_audio::encode::Finished>,
 }
 
-/// Read one item from a file on a blocking thread, handing the reader back with it.
+/// Read one item from a source on a blocking thread, handing the source back with it.
 async fn blocking<R: Send + 'static, T: Send + 'static>(
 	reader: R,
 	read: impl FnOnce(&mut R) -> anyhow::Result<T> + Send + 'static,
@@ -161,14 +312,13 @@ async fn blocking<R: Send + 'static, T: Send + 'static>(
 		Ok((reader, read))
 	})
 	.await
-	.context("the file reader panicked")?
+	.context("the source panicked")?
 }
 
-/// Sleep until `at`, or return `false` once stopped.
-async fn until(at: Instant, stop: &moq_mux::Stop) -> bool {
-	crate::moq::until_stopped(stop, kio::clock::sleep_until(at))
-		.await
-		.is_some()
+/// The encoder for `source`'s pictures, at their own size and rate.
+fn config(source: &Pictures) -> moq_video::encode::Config {
+	let size = source.size();
+	moq_video::encode::Config::new(size.width, size.height, source.framerate())
 }
 
 impl Video {
@@ -176,23 +326,37 @@ impl Video {
 		let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 		let reader =
 			y4m::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
-		let header = reader.header();
-		let mut config = moq_video::encode::Config::new(header.size.width, header.size.height, header.framerate);
+		let source = Pictures::File {
+			reader,
+			looping: args.looping,
+		};
+		let mut config = config(&source);
 		config.bitrate = args.encode.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		config.codec = args.encode.codec.into();
 		config.backend = args.encode.backend();
 		config.device = crate::device(&args.encode.vaapi_device, &args.encode.v4l2_encoder);
+		let mut video = Self::new(source, config, args.demand, bandwidth);
+		video.renditions = args.encode.renditions.clone();
+		video.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
+		Ok(video)
+	}
+
+	/// Encode `source` as `config` says, at that one size.
+	fn new(
+		source: Pictures,
+		config: moq_video::encode::Config,
+		demand: bool,
+		bandwidth: moq_net::bandwidth::Allocator,
+	) -> Self {
 		let mut options = moq_video::encode::Options::new(config);
 		options.bandwidth = bandwidth;
 		// Every rendition keeps the recent past unless `--demand` is set.
-		options.retain = !args.demand;
-		let mut renditions = args.encode.renditions.clone();
-		renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
-		Ok(Self {
-			reader,
+		options.retain = !demand;
+		Self {
+			source,
 			options,
-			renditions,
-		})
+			renditions: Vec::new(),
+		}
 	}
 
 	/// Open an encoder per rendition, smallest first, and publish their tracks.
@@ -202,7 +366,7 @@ impl Video {
 		catalog: &moq_mux::catalog::Producer,
 	) -> anyhow::Result<Ladder> {
 		let Self {
-			reader,
+			source,
 			options,
 			renditions,
 		} = self;
@@ -219,22 +383,25 @@ impl Video {
 				.await
 				.context("failed to open the video encoder")?;
 			if let Some(name) = producer.name() {
-				tracing::info!(encoder = name, "encoding the video file");
+				match source {
+					Pictures::File { .. } => tracing::info!(encoder = name, "encoding the video file"),
+					Pictures::Test(_) => tracing::info!(encoder = name, "encoding the test pattern"),
+				}
 			}
 			producers.push(producer);
 		}
 		Ok(Ladder {
-			reader: Some(reader),
+			source: Some(source),
 			producers,
 		})
 	}
 }
 
-/// The video file and the encoders it feeds.
+/// The pictures and the encoders they feed.
 struct Ladder {
 	/// Taken while a blocking read holds it.
-	reader: Option<y4m::Reader<BufReader<File>>>,
-	/// Smallest rendition first, the file's size last.
+	source: Option<Pictures>,
+	/// Smallest rendition first, the source's size last.
 	producers: Vec<moq_video::encode::Producer>,
 }
 
@@ -243,44 +410,34 @@ impl Ladder {
 		self.producers.iter().map(moq_video::encode::Producer::demand)
 	}
 
-	async fn run(
-		&mut self,
-		start: Instant,
-		clock: &moq_mux::Clock,
-		looping: bool,
-		stop: &moq_mux::Stop,
-	) -> anyhow::Result<()> {
-		let framerate = self.reader.as_ref().context("the reader is held")?.header().framerate;
-		let (num, den) = (u64::from(framerate.numerator()), u64::from(framerate.denominator()));
-		for index in 0u64.. {
-			let reader = self.reader.take().context("the reader is held")?;
-			let (reader, picture) = blocking(reader, move |reader| match reader.next()? {
-				Some(picture) => Ok(Some(picture)),
-				None if looping => {
-					reader.rewind()?;
-					reader.next()?.context("the Y4M file holds no pictures").map(Some)
-				}
-				None => Ok(None),
-			})
-			.await?;
-			self.reader = Some(reader);
+	async fn run(&mut self, pace: &Pace, stop: &moq_mux::Stop) -> anyhow::Result<()> {
+		let source = self.source.as_ref().context("the source is held")?;
+		let live = matches!(source, Pictures::Test(_));
+		let framerate = source.framerate();
+		let (num, den) = (framerate.numerator(), framerate.denominator());
+		let mut index = 0;
+		loop {
+			let Some(slot) = pace.until(index, num, den, stop).await? else {
+				return Ok(());
+			};
+			let source = self.source.take().context("the source is held")?;
+			let (source, picture) = blocking(source, move |source| source.next(slot)).await?;
+			self.source = Some(source);
 			let Some(picture) = picture else {
 				return Ok(());
 			};
-			let nanos = u128::from(index) * u128::from(den) * 1_000_000_000 / u128::from(num);
-			let at = start.saturating_add(Duration::from_nanos(
-				u64::try_from(nanos).context("the video ran too long")?,
-			));
-			if !until(at, stop).await {
-				return Ok(());
-			}
-			let timestamp = clock.capture(at)?;
-			let frame = Arc::new(moq_video::Frame::new(timestamp, moq_video::Surface::I420(picture)));
+			let surface = moq_video::Surface::I420(picture);
+			let frame = Arc::new(moq_video::Frame::new(slot.timestamp, surface));
 			for producer in &mut self.producers {
 				producer.write(frame.clone()).await?;
 			}
+			index += 1;
+			// A generated picture is skipped once a newer one is due, as a camera's would be, so an
+			// encoder too slow for the rate lowers it instead of falling ever further behind.
+			if live {
+				index = index.max(pace.due(num, den));
+			}
 		}
-		Ok(())
 	}
 }
 
@@ -289,19 +446,36 @@ impl Audio {
 		let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 		let reader =
 			wav::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
-		let mut options = moq_audio::encode::Options::default();
-		options.config =
-			moq_audio::encode::Config::from_input(moq_audio::encode::Codec::default(), &reader.header().input());
-		// Music by default: a voice encode stops sending through silence, which a test clip has
-		// on purpose.
-		options.config.kind = Some(args.audio_kind.into());
-		options.config.bitrate = args
+		let source = Samples::File {
+			reader,
+			looping: args.looping,
+		};
+		let mut audio = Self::new(source, bandwidth);
+		audio.options.config.kind = Some(args.audio_kind.into());
+		audio.options.config.bitrate = args
 			.encode
 			.audio_bitrate
 			.map(|bps| moq_net::bandwidth::Rate::from_bps(bps.into()));
+		Ok(audio)
+	}
+
+	/// Encode `source` for the whole publish, as music: a voice encode stops sending through
+	/// silence, which a test clip has on purpose.
+	fn new(source: Samples, bandwidth: moq_net::bandwidth::Allocator) -> Self {
+		let mut options = moq_audio::encode::Options::default();
+		options.config =
+			moq_audio::encode::Config::from_input(moq_audio::encode::Codec::default(), &source.header().input());
+		options.config.kind = Some(moq_audio::encode::Kind::Music);
 		options.bandwidth = bandwidth;
-		options.clock = Some(moq_audio::encode::Clock::Samples);
-		Ok(Self { reader, options })
+		options.clock = Some(match source {
+			Samples::File { .. } => moq_audio::encode::Clock::Samples,
+			Samples::Test(_) => moq_audio::encode::Clock::Host,
+		});
+		Self {
+			source,
+			options,
+			on_demand: false,
+		}
 	}
 
 	fn publish(
@@ -309,65 +483,57 @@ impl Audio {
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer,
 	) -> anyhow::Result<Speaker> {
-		let input = self.reader.header().input();
+		let input = self.source.header().input();
 		let producer = moq_audio::encode::Producer::new(broadcast, catalog.clone(), input, &self.options)
 			.context("failed to open the audio encoder")?;
 		// Claimed beside the producer, as a device capture's is, so video's grant leaves room.
 		let reservation = self.options.bandwidth.reserve(&producer.demand(), producer.bitrate());
 		Ok(Speaker {
-			reader: Some(self.reader),
+			source: Some(self.source),
 			producer,
+			on_demand: self.on_demand,
 			_reservation: reservation,
 		})
 	}
 }
 
-/// The audio file and the encoder it feeds.
+/// The samples and the encoder they feed.
 struct Speaker {
-	reader: Option<wav::Reader<BufReader<File>>>,
+	/// Taken while a blocking read holds it.
+	source: Option<Samples>,
 	producer: moq_audio::encode::Producer,
+	/// Encode only while watched.
+	on_demand: bool,
 	/// Audio's share of the connection, held while it publishes.
 	_reservation: moq_net::bandwidth::Reservation,
 }
 
 impl Speaker {
-	async fn run(
-		&mut self,
-		start: Instant,
-		clock: &moq_mux::Clock,
-		looping: bool,
-		stop: &moq_mux::Stop,
-	) -> anyhow::Result<()> {
+	async fn run(&mut self, pace: &Pace, stop: &moq_mux::Stop) -> anyhow::Result<()> {
 		let block = (u64::from(wav::SAMPLE_RATE) * AUDIO_BLOCK.as_millis() as u64 / 1000) as usize;
-		// Sample frames handed to the encoder so far, which is where the next block sounds.
-		let mut written: u64 = 0;
+		let demand = self.producer.demand();
+		// Sample frames paced so far, which is where the next block sounds.
+		let mut index: u64 = 0;
+		let mut encoding = false;
 		loop {
-			let reader = self.reader.take().context("the reader is held")?;
-			let (reader, samples) = blocking(reader, move |reader| match reader.next(block)? {
-				Some(samples) => Ok(Some(samples)),
-				None if looping => {
-					reader.rewind()?;
-					reader.next(block)?.context("the WAV file holds no samples").map(Some)
-				}
-				None => Ok(None),
-			})
-			.await?;
-			let frame_len = reader.header().frame_len();
-			self.reader = Some(reader);
+			let Some(slot) = pace.until(index, wav::SAMPLE_RATE, 1, stop).await? else {
+				return Ok(());
+			};
+			let source = self.source.take().context("the source is held")?;
+			let (source, samples) = blocking(source, move |source| source.next(slot, block)).await?;
+			let frame_len = source.header().frame_len();
+			self.source = Some(source);
 			let Some(samples) = samples else {
 				return Ok(());
 			};
-			let nanos = u128::from(written) * 1_000_000_000 / u128::from(wav::SAMPLE_RATE);
-			let at = start.saturating_add(Duration::from_nanos(
-				u64::try_from(nanos).context("the audio ran too long")?,
-			));
-			if !until(at, stop).await {
-				return Ok(());
+			index += (samples.len() / frame_len) as u64;
+			if !self.on_demand || demand.wanted() {
+				self.producer.write(&moq_audio::Frame::new(slot.timestamp, samples))?;
+				encoding = true;
+			} else if std::mem::take(&mut encoding) {
+				// Declares the pause, and stamps the next block written afresh.
+				self.producer.discontinuity()?;
 			}
-			// Only the first block's stamp counts: the sample count advances the rest.
-			let timestamp = clock.capture(at)?;
-			written += (samples.len() / frame_len) as u64;
-			self.producer.write(&moq_audio::Frame::new(timestamp, samples))?;
 		}
 	}
 }

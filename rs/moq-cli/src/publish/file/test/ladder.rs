@@ -30,10 +30,7 @@ async fn kept(flags: &[&str]) -> Vec<(String, usize)> {
 	let history = || moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
 	let viewer = consumer.track(WATCHED).unwrap().subscribe(history()).await.unwrap();
 	let stop = moq_mux::Stop::default();
-	ladder
-		.run(Instant::now(), &catalog.clock(), false, &stop)
-		.await
-		.unwrap();
+	ladder.run(&Pace::start(catalog.clock()), &stop).await.unwrap();
 	let renditions = catalog.snapshot().video.renditions;
 	assert!(names.iter().all(|name| renditions[name].enabled));
 	let mut finished = Vec::new();

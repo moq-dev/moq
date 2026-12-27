@@ -36,7 +36,9 @@ path = "src/main.rs"
 doc = false
 
 [features]
-default = ["nvidia", "v4l2", "vaapi", "s3", "gcs", "azure"]
+# The software H.264 encoder and the terminal player are pure Rust and link nothing, so a
+# stock binary can publish `import testsrc` and watch it on any host.
+default = ["azure", "gcs", "kodecs-h264-encode", "nvidia", "play-terminal", "s3", "v4l2", "vaapi"]
 jemalloc = ["moq-tokio/jemalloc"]
 # The cloud object stores `export archive` and `import archive` reach (`s3://`,
 # `gs://`, `az://`), signing through rind and connecting through reqwest. Local
@@ -48,9 +50,9 @@ azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-sto
 # because it pulls in moq-video + moq-audio capture: on Linux the microphone needs
 # ALSA/libasound at build time through cpal (the camera needs nothing, kodecs-v4l
 # checks its bindings in), plus binary size. macOS/Windows use OS frameworks, no
-# extra install. Encoding prefers the hardware codecs; add `openh264` (or the slower
-# pure-Rust `kodecs-h264-encode`) for a software H.264 encoder (no system ffmpeg/libav
-# either way). Enable with `cargo build -p moq-cli --features capture,openh264`, adding
+# extra install. Encoding prefers the hardware codecs and falls back to the pure-Rust
+# `kodecs-h264-encode`; add the faster `openh264` for a GPU-less host (no system
+# ffmpeg/libav either way). Enable with `cargo build -p moq-cli --features capture`, adding
 # `pipewire` for display, system audio and application audio capture on Linux.
 capture = ["moq-video/capture", "moq-audio/capture"]
 # Just-in-time transcoding (moq ... transcode).
@@ -59,10 +61,13 @@ transcode = ["dep:moq-transcode"]
 # speaker. `play --output-video`/`--output-audio` write files without it. Off by default
 # because it pulls both graphics and audio device stacks into a binary that may only be
 # routing containers or serving gateways.
-play = ["moq-video/render", "moq-audio/playback", "moq-watch/speaker", "dep:pollster", "dep:wgpu", "dep:winit", "dep:windows", "tokio/signal"]
+play = ["play-terminal", "moq-video/render", "moq-audio/playback", "moq-watch/speaker", "dep:pollster", "dep:wgpu", "dep:winit"]
+# The part of `play` that needs no device stack: `--render terminal|kitty|halfblock`, without
+# sound unless `play` adds the speaker. Pure Rust, and it links no system library.
+play-terminal = ["dep:windows", "tokio/signal"]
 # Codec backends for `import capture`, `import raw`, `play`, and transcoding. H.264
-# decoding falls back to pure-Rust `kodecs-h264` by default; software H.264 encoding is
-# opt-in via `openh264` (faster) or `kodecs-h264-encode` (pure Rust).
+# decoding and encoding fall back to pure-Rust `kodecs-h264` by default; `openh264` (vendored
+# C++) is faster and preferred when built in.
 nvidia = ["moq-video/nvidia", "moq-transcode?/nvidia", "moq-watch/nvidia"]
 openh264 = ["moq-video/openh264", "moq-transcode?/openh264", "moq-watch/openh264"]
 kodecs-h264-encode = ["moq-video/kodecs-h264-encode", "moq-transcode?/kodecs-h264-encode"]
@@ -148,6 +153,8 @@ sd-notify = { workspace = true }
 # Runs the test binary as `moq` when a process test spawns it (`src/integration`).
 ctor = "1.0.14"
 futures-util = { workspace = true, features = ["async-await"] }
+# Drifts and suspends the host clock under the test pattern's pacing.
+kio = { path = "../kio", features = ["sim"] }
 # Publishes an MSF-only catalog for `export hls --catalog-format msf`.
 moq-msf = { path = "../moq-msf" }
 # `test_relay` stands up a real relay for the `fetch` and `announced` tests to read through.

@@ -1316,6 +1316,19 @@ fn spawn_import(
 				publish.announce()?;
 				local = Some(publish);
 			}
+			ImportSource::Testsrc(testsrc) => {
+				warn_if_missing_format(&name);
+				let route = origin
+					.route(
+						&name,
+						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
+					)
+					.context("failed to create broadcast")?;
+				let mut publish = Publish::testsrc(route, &testsrc, ingest.bandwidth.clone(), ingest.max_age)?
+					.with_linger(ingest.linger);
+				publish.announce()?;
+				local = Some(publish);
+			}
 			_ => unreachable!("container formats are handled by stdin_format above"),
 		}
 	}

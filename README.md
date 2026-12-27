@@ -42,21 +42,21 @@ Want a real-world story? See how [autonomous boats run MoQ over cellular and Sta
 
 ## Quick Start
 
-Install the `moq` CLI on macOS (Apple Silicon) or Linux (x86\_64, aarch64, armv7; glibc 2.34+), then play the same stream through [FFmpeg](https://ffmpeg.org/download.html):
+Install the `moq` CLI on macOS (Apple Silicon) or Linux (x86\_64, aarch64, armv7; glibc 2.34+), then play the same stream right in your terminal (`q` quits). These commands need a `moq` newer than 0.22.12:
 
 ```sh
 curl -fsSL https://moq.sh | sh
-moq --connect https://cdn.moq.dev/demo --broadcast bbb.hang export fmp4 --max-delay 500ms | ffplay -
+moq --connect https://cdn.moq.dev/demo --broadcast bbb.hang play --render terminal
 ```
 
 Publish a test pattern to the public relay, where anyone can find it, and open the printed link:
 
 ```sh
 NAME="test-$RANDOM.hang"; echo "https://moq.watch/anon/$NAME"
-ffmpeg -loglevel error -re -f lavfi -i testsrc2=size=1280x720:rate=30 \
-    -c:v libx264 -tune zerolatency -g 60 -pix_fmt yuv420p -f mpegts - | \
-    moq --connect https://cdn.moq.dev/anon --broadcast "$NAME" import ts
+moq --connect https://cdn.moq.dev/anon --broadcast "$NAME" import testsrc
 ```
+
+For sound and full quality, pipe a broadcast into [FFmpeg](https://ffmpeg.org/download.html) with `moq ... export fmp4 --max-delay 500ms | ffplay -`.
 
 Or run your own relay with Docker, then publish and play with `--connect http://127.0.0.1:4443`:
 
@@ -199,7 +199,7 @@ move from LiveKit, HLS, WebSockets, or RTMP/SRT/RTSP.
 Ready-to-run binaries and plugins ([docs](https://doc.moq.dev/bin/)):
 
 - **[`moq-relay`](rs/moq-relay)** ([docs](https://doc.moq.dev/bin/relay/)): scalable relay server with RAM caching, JWT auth, multi-region clustering, HTTP/metrics, and zero-downtime upgrades.
-- **[`moq-cli`](rs/moq-cli)** (`moq`, [docs](https://doc.moq.dev/bin/cli)): all-in-one CLI media router to pipe FFmpeg, capture cameras and screens natively, play in a window, transcode ABR ladders on demand, record to S3/MP4, and [inspect relays](https://doc.moq.dev/bin/inspect). Capture, windowed playback, and transcoding are off by default: build with the `capture`, `play`, and `transcode` Cargo features (see [`rs/moq-cli/Cargo.toml`](rs/moq-cli/Cargo.toml)).
+- **[`moq-cli`](rs/moq-cli)** (`moq`, [docs](https://doc.moq.dev/bin/cli)): all-in-one CLI media router to pipe FFmpeg, capture cameras and screens natively, play in a terminal or window, transcode ABR ladders on demand, record to S3/MP4, and [inspect relays](https://doc.moq.dev/bin/inspect). Capture, windowed playback, and transcoding are off by default: build with the `capture`, `play`, and `transcode` Cargo features (see [`rs/moq-cli/Cargo.toml`](rs/moq-cli/Cargo.toml)).
 - **Plugins & studio**: [OBS Studio plugin & ingest router](https://github.com/moq-dev/obs) ([docs](https://doc.moq.dev/bin/obs)), [GStreamer plugin](rs/moq-gst) ([docs](https://doc.moq.dev/bin/gstreamer)), and [moq-studio](https://github.com/moq-dev/studio) (native GPU streaming studio).
 - **Drop-in gateways**: bridge legacy stacks via `moq import` / `moq export` or embed the Rust crates directly: [WebRTC (WHIP/WHEP)](rs/moq-webrtc) ([docs](https://doc.moq.dev/bin/webrtc)), [HLS/DASH](rs/moq-hls) ([docs](https://doc.moq.dev/bin/hls)), [RTMP/E-RTMP](rs/moq-rtmp) ([docs](https://doc.moq.dev/bin/rtmp)), [SRT](rs/moq-srt) ([docs](https://doc.moq.dev/bin/srt)), [RTSP](rs/moq-rtsp), and [MPEG-TS](rs/moq-mux) ([docs](https://doc.moq.dev/bin/ts)).
 

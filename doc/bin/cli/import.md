@@ -1,6 +1,6 @@
 ---
 title: moq import
-description: Publish containers, elementary streams, raw files, and IP cameras to MoQ
+description: Publish containers, elementary streams, raw files, IP cameras, and a test pattern to MoQ
 ---
 
 # moq import
@@ -14,9 +14,24 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
     import rtsp --connect rtsp://admin:secret@192.168.1.64/stream1
 ```
 
+## Test pattern
+
+Every default build can publish a test stream with no FFmpeg, file, or device:
+
+```bash
+moq --connect https://relay.example.com/anon --broadcast test.hang import testsrc
+moq ... import testsrc --width 640 --height 360 --fps 15 --bitrate 500000    # default 1280, 720, 30, and a bitrate to match
+moq ... import testsrc --duration 10s             # finish instead of running until stopped
+moq ... import testsrc --demand --audio demand    # start with the first viewer, encode only while watched
+```
+
+It shows scrolling color bars, the time, and a frame counter, and plays a 440 Hz beep as each second starts (`--audio off` leaves it out). The time is UTC on the clock the catalog advertises, so comparing it with a synchronized clock beside the player reads off the end-to-end latency. If the encoder can't keep up, it skips pictures rather than falling behind, and the counter jumps.
+
+[`moq play --render terminal`](/bin/cli/play) watches it without leaving the terminal.
+
 ## Raw files
 
-Every default build can pace raw Y4M video and/or WAV audio files into the native encoders without devices; video encoding requires an available hardware encoder or a build with `openh264` or `kodecs-h264-encode`:
+Every default build can pace raw Y4M video and/or WAV audio files into the native encoders without devices. Encoding prefers hardware and falls back to pure-Rust software H.264; a build with `openh264` has a faster fallback:
 
 ```bash
 moq ... import raw --video-file in.y4m --audio-file in.wav
@@ -29,4 +44,4 @@ Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM o
 ## Retention
 
 - **`import --max-age`** (default `30s`): how long superseded groups stay fetchable for late joiners and HLS. Above `30s`, the publisher also caches them that long, memory permitting. Does not add playback latency.
-- **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, `import capture`, and `import raw --loop` take no linger.
+- **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, `import capture`, `import raw --loop`, and `import testsrc` without `--duration` take no linger.

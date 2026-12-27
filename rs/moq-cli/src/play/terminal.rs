@@ -1,5 +1,7 @@
 //! Playback on the calling thread. A slow terminal coalesces wakeups while
 //! the decoder and speaker keep running on the runtime's worker threads.
+//!
+//! Only a build with the `play` feature has the speaker; others play the pictures alone.
 
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
@@ -27,6 +29,11 @@ pub(super) async fn run(
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let mut signals = crate::Signals::new()?;
+	// Before the alternate screen, which hides it until playback ends. Logging may be off.
+	#[cfg(not(feature = "play"))]
+	if start.args.select.audio.is_none() {
+		eprintln!("Playing without sound: this `moq` was built without the `play` feature.");
+	}
 	#[cfg(unix)]
 	let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
 	#[cfg(windows)]
@@ -48,7 +55,10 @@ pub(super) async fn run(
 	let display = Display::enter(stdout, pane, kitty)?;
 
 	// The terminal draws from system memory.
+	#[cfg(feature = "play")]
 	let (mut player, _speaker) = start.speaker(moq_video::Output::Cpu)?;
+	#[cfg(not(feature = "play"))]
+	let mut player = start.silent(moq_video::Output::Cpu)?;
 	player.set_video_target(moq_watch::video::Target::new(pane.orientation()));
 	let frames = player.frames();
 	let mut playback = Playback {

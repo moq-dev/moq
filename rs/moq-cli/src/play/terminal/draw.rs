@@ -10,7 +10,7 @@ use super::super::layout::fit;
 
 const DELETE: &[u8] = b"\x1b_Ga=d,d=i,i=1,q=2\x1b\\";
 const CLEAR: &[u8] = b"\x1b[0m\x1b[2J\x1b[H";
-const WAITING: &str = "Waiting for the broadcast. Press q to quit.";
+const WAITING: &str = "Waiting for video. Press q to quit.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Pane {

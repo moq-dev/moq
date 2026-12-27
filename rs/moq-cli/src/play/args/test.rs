@@ -134,8 +134,30 @@ fn file_output_validates() {
 	] {
 		assert!(parse(flags).validate().is_err(), "{flags:?}");
 	}
-	// Device playback is what a build without `play` lacks.
-	assert_eq!(parse(&[]).supported().is_ok(), cfg!(feature = "play"));
+}
+
+/// A build without `play` draws in a terminal and refuses what needs a window or speaker.
+#[test]
+fn devices_need_the_play_feature() {
+	for flags in [
+		[].as_slice(),
+		&["--render", "window"],
+		&["--video", "off"],
+		&["--render", "terminal", "--audio", "on"],
+		&["--render", "halfblock", "--audio-codec", "opus"],
+	] {
+		let supported = parse(flags).supported();
+		assert_eq!(supported.is_ok(), cfg!(feature = "play"), "{flags:?}");
+		if let Err(err) = supported {
+			assert!(err.to_string().contains("the `play` feature"), "{flags:?}: {err}");
+		}
+	}
+	for render in ["terminal", "kitty", "halfblock"] {
+		for flags in [["--render", render].as_slice(), &["--render", render, "--audio", "off"]] {
+			let supported = parse(flags).supported();
+			assert_eq!(supported.is_ok(), cfg!(feature = "play-terminal"), "{flags:?}");
+		}
+	}
 }
 
 /// The default measures the delay and skips audio past the library's default stretch

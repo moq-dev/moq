@@ -110,6 +110,8 @@ pub struct Args {
 	pub lookahead: moq_tokio::cli::Duration,
 
 	/// Video output. Terminal detects Kitty graphics and otherwise draws truecolor half-blocks.
+	///
+	/// A window, and sound with any output, need a build with the `play` feature.
 	#[usage(long, value_enum, default = "window")]
 	pub render: Render,
 
@@ -250,10 +252,18 @@ impl Args {
 
 	/// Refuse playback this build has no device for.
 	pub(crate) fn supported(&self) -> anyhow::Result<()> {
+		if cfg!(feature = "play") || self.files() {
+			return Ok(());
+		}
+		let terminal = cfg!(feature = "play-terminal");
 		anyhow::ensure!(
-			cfg!(feature = "play") || self.files(),
-			"this `moq` was built without native playback (the `play` feature): pass --output-video or --output-audio"
+			terminal && self.terminal(),
+			"this `moq` was built without a window or speaker (the `play` feature): pass {}--output-video or --output-audio",
+			if terminal { "--render terminal, " } else { "" }
 		);
+		if let Some(flag) = self.select.audio_flag() {
+			anyhow::bail!("{flag} needs a speaker, and this `moq` was built without one (the `play` feature)");
+		}
 		Ok(())
 	}
 

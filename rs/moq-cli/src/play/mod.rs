@@ -2,14 +2,15 @@
 //! [`moq_watch::Player`], which does the following, selection, sync, and decode.
 //!
 //! The `play` feature gates the device stacks: the winit event loop, the wgpu
-//! window, and the cpal speaker. Argument validation and layout compile without
-//! them, so a default build typechecks them and runs their tests.
+//! window, and the cpal speaker. `play-terminal`, on by default, draws in a terminal
+//! without them, and so without sound. Argument validation and layout compile without
+//! either, so every build typechecks them and runs their tests.
 
 #![cfg_attr(
-	not(feature = "play"),
+	not(feature = "play-terminal"),
 	expect(
 		dead_code,
-		reason = "with `play` off the event loop is gone and nothing calls the modules below. They are still compiled and tested, which is the point"
+		reason = "with no renderer built nothing calls the layout. It is still compiled and tested, which is the point"
 	)
 )]
 
@@ -21,7 +22,7 @@ mod layout;
 mod headless;
 #[cfg(feature = "play")]
 mod metrics;
-#[cfg(feature = "play")]
+#[cfg(feature = "play-terminal")]
 mod terminal;
 #[cfg(feature = "play")]
 mod window;
@@ -86,7 +87,19 @@ async fn devices(
 	}
 }
 
-#[cfg(not(feature = "play"))]
+/// The terminal alone, the one player with no device behind it.
+#[cfg(all(feature = "play-terminal", not(feature = "play")))]
+async fn devices(
+	start: Start,
+	_broadcast: String,
+	feedback: &mut Feedback,
+	network: tokio::task::JoinSet<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+	start.args.supported()?;
+	terminal::run(start, feedback, network).await
+}
+
+#[cfg(not(feature = "play-terminal"))]
 async fn devices(
 	start: Start,
 	_broadcast: String,
@@ -94,7 +107,7 @@ async fn devices(
 	_network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	start.args.supported()?;
-	anyhow::bail!("native playback needs the `play` feature")
+	anyhow::bail!("native playback needs the `play` or `play-terminal` feature")
 }
 
 /// What a shell starts its player with.
@@ -126,6 +139,14 @@ impl Start {
 		let config = self.config(output, moq_watch::audio::Output::Speaker(speaker.clone()));
 		let player = self.player(config)?;
 		Ok((player, speaker))
+	}
+
+	/// Start playing without sound, in a build with no speaker, decoding video as `output` asks.
+	#[cfg(all(feature = "play-terminal", not(feature = "play")))]
+	fn silent(mut self, output: moq_video::Output) -> anyhow::Result<moq_watch::Player> {
+		self.args.select.audio = Some(crate::subscribe::Mode::Off);
+		let config = self.config(output, moq_watch::audio::Output::Pcm(Default::default()));
+		self.player(config)
 	}
 }
 

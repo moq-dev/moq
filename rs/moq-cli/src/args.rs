@@ -335,6 +335,11 @@ impl Invocation {
 				raw.validate()?;
 			}
 			if let Command::Import(import) = command
+				&& let ImportSource::Testsrc(testsrc) = &import.source
+			{
+				testsrc.validate()?;
+			}
+			if let Command::Import(import) = command
 				&& import.report
 				&& let Some(reason) = import.source.catalog_refusal()
 			{
@@ -887,8 +892,8 @@ pub struct Import {
 	/// Subscribers already reading get the tail either way; this serves one that arrives after
 	/// the end, such as a player that read the final catalog late. A clean end is stdin EOF, an
 	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
-	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, or the end of `import raw`'s
-	/// `--video-file`/`--audio-file`. A failure or Ctrl-C closes it at once.
+	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, the end of `import raw`'s
+	/// `--video-file`/`--audio-file`, or `import testsrc`'s `--duration`. A failure or Ctrl-C closes it at once.
 	#[usage(long)]
 	pub linger: Option<moq_tokio::cli::Duration>,
 
@@ -971,6 +976,9 @@ pub enum ImportSource {
 	/// Pace raw YUV4MPEG2 (`.y4m`) and/or 48 kHz WAV (`.wav`) files into the
 	/// native encoders in real time.
 	Raw(crate::publish::RawArgs),
+	/// Generate and encode a test pattern: moving color bars, a UTC clock, a frame counter, and
+	/// a beep every second. Needs no file, device, or FFmpeg.
+	Testsrc(crate::publish::TestsrcArgs),
 }
 
 impl ImportSource {
@@ -1000,13 +1008,13 @@ impl ImportSource {
 		})
 	}
 
-	/// Whether this source runs a local encode pipeline (`capture` or `raw`) rather than a gateway.
+	/// Whether this source runs a local encode pipeline (`capture`, `raw`, or `testsrc`) rather than a gateway.
 	pub(crate) fn is_local_encode(&self) -> bool {
 		#[cfg(feature = "capture")]
 		if matches!(self, Self::Capture(_)) {
 			return true;
 		}
-		matches!(self, Self::Raw(_))
+		matches!(self, Self::Raw(_) | Self::Testsrc(_))
 	}
 
 	/// Why this source cannot add a section to its published catalog.
@@ -1031,7 +1039,10 @@ impl ImportSource {
 			#[cfg(feature = "capture")]
 			Self::Capture(_) => Some("`import capture` has no clean end"),
 			Self::Raw(raw) if raw.looping => Some("`import raw --loop` has no clean end"),
-			Self::Raw(_) => None,
+			Self::Testsrc(testsrc) if testsrc.duration.is_none() => {
+				Some("`import testsrc` without `--duration` has no clean end")
+			}
+			Self::Raw(_) | Self::Testsrc(_) => None,
 			Self::H264
 			| Self::Fmp4(_)
 			| Self::Mp4

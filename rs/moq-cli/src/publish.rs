@@ -3,6 +3,7 @@ use moq_mux::container::{flv, fmp4, mp4, ts};
 
 mod file;
 mod sniff;
+pub(crate) mod testsrc;
 
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
@@ -43,14 +44,13 @@ impl From<VideoCodec> for moq_video::encode::Codec {
 	}
 }
 
-/// When a captured medium produces a track.
-#[cfg(feature = "capture")]
+/// When a captured or generated medium produces a track.
 #[derive(usage_rs::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-	/// Capture and encode for the whole publish.
+	/// Encode for the whole publish.
 	On,
-	/// Encode only while subscribed. Video captures only then too; audio keeps
-	/// capturing and retains raw PCM up to `--max-age`, encoding it once subscribed.
+	/// Encode only while subscribed. Captured video captures only then too; captured audio
+	/// keeps capturing and retains raw PCM up to `--max-age`, encoding it once subscribed.
 	Demand,
 	/// Publish no track of this medium.
 	Off,
@@ -497,6 +497,65 @@ impl PublishCatalog {
 /// The system portal's stored grant, which only a Linux `pipewire` build has.
 #[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
 type Grant = crate::portal::Grant;
+/// Test source options: scrolling color bars under a UTC wall clock and frame counter, and a
+/// 440 Hz beep on every second, with no file or device.
+#[derive(usage_rs::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub struct TestsrcArgs {
+	/// Picture width in pixels, an even number.
+	#[usage(long, default = "1280")]
+	pub width: u32,
+
+	/// Picture height in pixels, an even number.
+	#[usage(long, default = "720")]
+	pub height: u32,
+
+	/// Pictures per second. An encoder that can't keep up skips some.
+	#[usage(long, default = "30")]
+	pub fps: u32,
+
+	/// Maximum video bitrate in bits per second. Omit to derive one from the resolution.
+	///
+	/// When publishing to a relay, the encoder backs off below this while the uplink is
+	/// congested and climbs back afterwards; it never encodes above it.
+	#[usage(long)]
+	pub bitrate: Option<u64>,
+
+	/// Finish the broadcast after this long rather than publishing until stopped.
+	#[usage(long)]
+	pub duration: Option<moq_tokio::cli::Duration>,
+
+	/// Wait for a subscriber before starting, then encode video only while watched.
+	#[usage(long)]
+	pub demand: bool,
+
+	/// The beep: on encodes it for the whole publish; demand only while subscribed; off
+	/// publishes no audio.
+	#[usage(long, value_enum, default = "on")]
+	pub audio: Mode,
+}
+
+impl TestsrcArgs {
+	/// Refuse a picture no encoder takes and a source with nothing in it.
+	pub(crate) fn validate(&self) -> anyhow::Result<()> {
+		let max = crate::y4m::MAX_SIDE;
+		for (flag, side) in [("--width", self.width), ("--height", self.height)] {
+			anyhow::ensure!(
+				(2..=max).contains(&side) && side % 2 == 0,
+				"{flag} {side} must be even and at most {max}"
+			);
+		}
+		moq_video::FrameRate::new(self.fps, 1).context("invalid --fps")?;
+		anyhow::ensure!(self.bitrate != Some(0), "--bitrate must be above zero");
+		anyhow::ensure!(
+			self.duration
+				.is_none_or(|duration| !std::time::Duration::from(duration).is_zero()),
+			"--duration must be above zero"
+		);
+		Ok(())
+	}
+}
+
 #[cfg(all(feature = "capture", not(all(target_os = "linux", feature = "pipewire"))))]
 type Grant = std::convert::Infallible;
 
@@ -526,7 +585,7 @@ enum Source {
 		/// `echo` sections set before then ride the first catalog rather than an empty one.
 		gate: moq_mux::catalog::Reserved,
 	},
-	/// Pace Y4M and WAV files into the encoders, as [`Self::Capture`] does a camera and
+	/// Pace files or a test pattern into the encoders, as [`Self::Capture`] does a camera and
 	/// microphone.
 	Files {
 		broadcast: moq_net::broadcast::Producer,
@@ -757,10 +816,29 @@ impl Publish {
 		bandwidth: moq_net::bandwidth::Allocator,
 		max_age: Option<std::time::Duration>,
 	) -> anyhow::Result<Self> {
+		Self::paced(route, file::Files::open(args, bandwidth)?, max_age)
+	}
+
+	/// Build a publisher pacing a generated test pattern and beep into the native encoders.
+	pub fn testsrc(
+		route: moq_net::origin::Route,
+		args: &TestsrcArgs,
+		bandwidth: moq_net::bandwidth::Allocator,
+		max_age: Option<std::time::Duration>,
+	) -> anyhow::Result<Self> {
+		Self::paced(route, file::Files::testsrc(args, bandwidth)?, max_age)
+	}
+
+	/// Build a publisher pacing `files` into the native encoders.
+	fn paced(
+		route: moq_net::origin::Route,
+		files: file::Files,
+		max_age: Option<std::time::Duration>,
+	) -> anyhow::Result<Self> {
 		let mut broadcast = route.broadcast().clone();
 		let config = moq_mux::catalog::Config::default().with_max_age(max_age);
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
-		let files = Box::new(file::Files::open(args, bandwidth)?);
+		let files = Box::new(files);
 		Ok(Self::capturing(
 			route,
 			broadcast.clone(),
@@ -955,7 +1033,7 @@ impl Publish {
 	}
 }
 
-/// What a file capture publishes onto, and how it ends.
+/// What a paced source publishes onto, and how it ends.
 struct Files {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
@@ -994,7 +1072,7 @@ impl Files {
 		if stop.is_stopped() {
 			return Ok(());
 		}
-		tracing::info!(?linger, "files ended; serving the finished broadcast");
+		tracing::info!(?linger, "source ended; serving the finished broadcast");
 		let tail = moq_mux::Linger::new([broadcast], (finished, catalog, report), linger);
 		crate::moq::until_stopped(&stop, tail.wait()).await;
 		Ok(())

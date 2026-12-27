@@ -5,7 +5,7 @@ description: Capture and encode cameras, displays, windows, and audio natively
 
 # moq import capture
 
-Capturing devices requires the `capture` Cargo feature (plus `pipewire` on Linux for portal screen/window and per-app audio capture). Uses hardware encoders automatically (add `openh264` or `kodecs-h264-encode` for software H.264 encoding), encoding Opus audio on demand by default (`--audio <on|demand|off>`) and video continuously (`--video <on|demand|off>`):
+Capturing devices requires the `capture` Cargo feature (plus `pipewire` on Linux for portal screen/window and per-app audio capture). Uses hardware encoders automatically, falling back to pure-Rust software H.264 (add `openh264` for a faster fallback), and encodes Opus audio on demand by default (`--audio <on|demand|off>`) and video continuously (`--video <on|demand|off>`):
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang import capture

@@ -11,11 +11,11 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 
 | Command | Purpose |
 | --- | --- |
-| <a id="import"></a><a id="raw-files"></a>[`import`](/bin/cli/import) | Publish containers or elementary streams from stdin (e.g., FFmpeg), raw Y4M and WAV files, or an RTSP camera. |
+| <a id="import"></a><a id="raw-files"></a>[`import`](/bin/cli/import) | Publish containers or elementary streams from stdin (e.g., FFmpeg), raw Y4M and WAV files, an RTSP camera, or a generated test pattern. |
 | <a id="capture"></a>[`import capture`, `devices`](/bin/cli/capture) | Capture a camera, display, window, or app with its audio and encode natively (`capture` feature). |
 | <a id="export"></a><a id="retention-and-latency"></a>[`export`, `repair mp4`](/bin/cli/export) | Write a broadcast to stdout as fMP4, MKV, TS, FLV, H.264, or H.265, or to a crash-safe MP4 recording. |
 | `import` and `export` for [RTMP](/bin/rtmp), [SRT](/bin/srt), [WebRTC](/bin/webrtc), and [HLS](/bin/hls) | Bridge legacy push and pull protocols into and out of MoQ. |
-| <a id="play"></a>[`play`](/bin/cli/play) | Decode and play with audio in a native window or terminal, or into Y4M and WAV files. |
+| <a id="play"></a>[`play`](/bin/cli/play) | Play in a terminal, into Y4M and WAV files, or in a native window with sound (`play` feature). |
 | <a id="transcode"></a>[`transcode`](/bin/cli/transcode) | Publish an on-demand ABR rendition ladder beside a broadcast. |
 | <a id="archive"></a>[`export archive`, `import archive`](/bin/cli/archive) | Record broadcasts to S3, GCS, Azure, or disk, and serve the recordings. |
 | <a id="announced"></a><a id="fetch"></a>[`announced`, `fetch`](/bin/cli/inspect) | Inspect live broadcasts, catalogs, and groups. |

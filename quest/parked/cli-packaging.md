@@ -28,6 +28,11 @@ winget, Homebrew, and release binaries) therefore ships capture and playback out
 of the box without a separate `full` feature. Update `doc/bin/cli/capture.md`
 accordingly.
 
+`moq-cli`'s `default` already carries `play-terminal` (`play --render terminal`,
+without sound) and `kodecs-h264-encode` (the software fallback behind
+`import testsrc`), since neither links a system library. `play` includes
+`play-terminal`, so turning `play` on adds the window and speaker to it.
+
 The individual sub-features stay, so a self-compiler can still pick a subset
 with `--no-default-features`. `vaapi` and `nvidia` load their driver libraries
 at runtime (dlopen), so they belong in `default`. On Linux the microphone pulls

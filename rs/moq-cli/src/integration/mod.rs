@@ -15,6 +15,7 @@ mod listen;
 mod report;
 mod rtsp;
 mod stack;
+mod testsrc;
 
 /// The arguments for dialing a running test relay from a subprocess.
 struct Relay {
