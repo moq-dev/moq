@@ -102,7 +102,7 @@ impl State {
 				// immediately due timeout still needs to packetize the final frame.
 				d.events.extend([1, 2]);
 				for n in [1, 2] {
-					d.transmit(&[n], DST, None, Poll::Pending);
+					d.transmit(&[n], DST, None, Poll::Pending).unwrap();
 				}
 				d.timeout = Instant::ZERO;
 			}
@@ -112,17 +112,18 @@ impl State {
 					Action::Send((data, _, _)) => {
 						if event != Step::Cancel {
 							out.push(Effect::Send(data[0]));
-							d.complete_send(if event == Step::SendError {
+							let result = d.complete_send(if event == Step::SendError {
 								Err(std::io::ErrorKind::Other.into())
 							} else {
 								Ok(())
 							});
+							assert_eq!(result.is_err(), event == Step::SendError);
 						}
 					}
 					Action::Close => {
 						out.push(Effect::Close);
 						self.rtc = RtcState::Closing;
-						d.transmit(&[3], DST, None, Poll::Pending);
+						d.transmit(&[3], DST, None, Poll::Pending).unwrap();
 					}
 					Action::Timeout => {
 						out.push(Effect::Timeout);
@@ -138,9 +139,6 @@ impl State {
 				}
 			}
 		}
-		// Logging has no effect on the lifecycle. Don't distinguish states by how
-		// many times the model has traversed a send-error cycle.
-		d.send_failures = Default::default();
 	}
 
 	/// Whether `event` may lead to `next` by way of `out`.

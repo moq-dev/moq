@@ -794,7 +794,7 @@ impl Programs {
 				continue;
 			}
 			if !psi::crc_ok(&section) {
-				self.crc_errors.record(packet.pid);
+				self.crc_errors.record(packet.pid, packet.arrival);
 				continue;
 			}
 			if let Some(waiting) = &waiting
@@ -962,7 +962,7 @@ impl Programs {
 			stats.streams.extend(row.map(|row| (pid, row)));
 		}
 		errors.combine(&self.pmt_errors, u64::saturating_add);
-		stats.crc_error = self.crc_errors.0.saturating_add(self.demux.pat_crc_error());
+		stats.crc_error = self.crc_errors.total.saturating_add(self.demux.pat_crc_error());
 		errors.report(&mut stats);
 		stats
 	}

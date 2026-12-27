@@ -3140,18 +3140,16 @@ fn a_full_connection_drops_only_new_datagrams() {
 /// the ID both ends know it by.
 #[test]
 fn kuic_warnings_name_their_connection() {
-	/// Accept the trace header, then fail every event, each of which kuic warns about.
-	#[derive(Default)]
-	struct FullDisk {
-		header_written: bool,
-	}
+	// The server handles the first packet before its driver exists. Start failing
+	// after the handshake so that packet cannot spend the stream's warning budget.
+	#[derive(Clone, Default)]
+	struct Disk(Arc<AtomicBool>);
 
-	impl io::Write for FullDisk {
+	impl io::Write for Disk {
 		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-			if self.header_written {
+			if self.0.load(Ordering::Relaxed) {
 				return Err(io::ErrorKind::StorageFull.into());
 			}
-			self.header_written = buf.ends_with(b"\n");
 			Ok(buf.len())
 		}
 
@@ -3186,11 +3184,12 @@ fn kuic_warnings_name_their_connection() {
 		let cid = kio::clock::sim::run(async move {
 			let network = super::sim::Network::new(1);
 			let factory = EndpointFactory::new();
+			let disk = Disk::default();
 			let transport = |side: &str| {
 				let mut transport = transport::Config::default();
 				if side == failing {
 					let mut qlog = transport::qlog::Config::default();
-					qlog.writer = Some(Box::new(FullDisk::default()));
+					qlog.writer = Some(Box::new(disk.clone()));
 					transport.qlog = qlog.into_stream();
 				}
 				transport
@@ -3207,6 +3206,10 @@ fn kuic_warnings_name_their_connection() {
 			})
 			.unwrap();
 			assert_eq!(conn.orig_dst_cid(), peer.orig_dst_cid());
+			disk.0.store(true, Ordering::Relaxed);
+			conn.send_datagram(Bytes::from_static(b"probe"), Default::default())
+				.unwrap();
+			assert_eq!(peer.recv_datagram().await.unwrap(), "probe");
 			conn.orig_dst_cid()
 		});
 

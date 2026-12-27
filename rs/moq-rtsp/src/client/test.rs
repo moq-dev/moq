@@ -371,23 +371,35 @@ async fn the_catalog_describes_each_codec() {
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn throttles_repeated_keyframe_waits_after_rtp_loss() {
-	let _clock = manual();
+	let clock = manual();
 	let server = Server::bind(vec![H264]).await;
-	let (_broadcast, _catalog, pull) = pull(client(server.url()));
+	let mut client = client(server.url());
+	// Let a full warning window pass between frames without stalling the camera.
+	client.timeout = Duration::from_secs(61);
+	let (broadcast, catalog, pull) = pull(client);
 	let mut session = within("PLAY", server.accept(0)).await;
 	session.video(0, 0, &[fake::H264_IDR]).await;
-	for i in 1..=9 {
+	let mut reader = subscribe(&broadcast, video_track(&catalog_with(&catalog, 1, 0).await)).await;
+	next_frame(&mut reader).await;
+	for i in 1..=11 {
+		if i >= 10 {
+			clock.advance(Duration::from_secs(60));
+		}
 		let loss = if i == 5 { 500 } else { 2 };
 		session.lose(0, loss);
 		session.video(0, (2 * i - 1) * FRAME, &[fake::H264_SLICE]).await;
 		session.video(0, 2 * i * FRAME, &[fake::H264_IDR]).await;
+		// Wait for recovery before moving the clock past the keyframe deadline.
+		assert!(next_frame(&mut reader).await.keyframe);
 	}
 	session.close().await;
 	assert_eq!(within("pull", pull).await.unwrap().unwrap(), End::Closed);
 	logs_assert(|lines| {
 		let warnings: Vec<_> = lines.iter().filter(|line| line.contains("RTP packets lost")).collect();
-		assert_eq!(warnings.len(), 4);
-		assert!(warnings[3].contains("loss=2 loss_events=8 lost_packets=514 suppressed=3"));
+		assert_eq!(warnings.len(), 3);
+		assert!(warnings[0].contains("loss=2 loss_events=1 lost_packets=2 suppressed=0"));
+		assert!(warnings[1].contains("loss=2 loss_events=10 lost_packets=518 suppressed=8"));
+		assert!(warnings[2].contains("loss=2 loss_events=11 lost_packets=520 suppressed=0"));
 		Ok(())
 	});
 }

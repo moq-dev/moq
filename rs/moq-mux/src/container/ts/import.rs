@@ -856,7 +856,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			if !psi::crc_ok(&section) {
 				if let Some(errors) = &mut self.pmt_errors {
-					errors.record(pid.as_u16());
+					errors.record(pid.as_u16(), packet.arrival);
 				}
 				continue;
 			}
@@ -2102,7 +2102,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			crc_error: self
 				.pmt_errors
 				.as_ref()
-				.map_or(0, |errors| errors.0)
+				.map_or(0, |errors| errors.total)
 				.saturating_add(self.demux.pat_crc_error()),
 			..Default::default()
 		};
@@ -3164,16 +3164,35 @@ impl Framer {
 
 /// One counter per input and table type. A PMT PID change must not restart the warning burst.
 #[derive(Clone, Default)]
-pub(super) struct CrcErrors(pub(super) u64);
+pub(super) struct CrcErrors {
+	pub(super) total: u64,
+	warnings: WarnLimit,
+}
 
 impl CrcErrors {
-	pub(super) fn record(&mut self, pid: u16) {
-		self.0 = self.0.saturating_add(1);
-		let errors = self.0;
-		if errors.is_power_of_two() {
-			let suppressed = (errors / 2).saturating_sub(1);
+	pub(super) fn record(&mut self, pid: u16, now: kio::clock::Instant) {
+		self.total = self.total.saturating_add(1);
+		if let Some(suppressed) = self.warnings.record(now) {
+			let errors = self.total;
 			tracing::warn!(pid, errors, suppressed, "dropped a PSI section with a bad CRC");
 		}
+	}
+}
+
+#[derive(Clone, Default)]
+struct WarnLimit {
+	last_emit: Option<kio::clock::Instant>,
+	suppressed: u64,
+}
+
+impl WarnLimit {
+	fn record(&mut self, now: kio::clock::Instant) -> Option<u64> {
+		if self.last_emit.is_some_and(|last| now - last < Duration::from_secs(60)) {
+			self.suppressed = self.suppressed.saturating_add(1);
+			return None;
+		}
+		self.last_emit = Some(now);
+		Some(std::mem::take(&mut self.suppressed))
 	}
 }
 
@@ -3188,8 +3207,8 @@ pub(super) struct PatReader {
 
 impl PatReader {
 	/// Consume one packet on PID 0 and count every dropped PAT section.
-	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE]) -> Option<psi::PatUpdate> {
-		self.read(pkt, |errors| errors.record(Pid::PAT))
+	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE], now: kio::clock::Instant) -> Option<psi::PatUpdate> {
+		self.read(pkt, |errors| errors.record(Pid::PAT, now))
 	}
 
 	/// Lookahead inspects the same sections as the routing cursor. Only the cursor reports them.

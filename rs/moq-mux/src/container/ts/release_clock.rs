@@ -109,7 +109,7 @@ impl Clock {
 		if self.last.is_none() && self.pid().is_none() {
 			for packet in packets {
 				self.probed += TsPacket::SIZE as u64;
-				self.tables(packet_pid(packet), packet);
+				self.tables(packet_pid(packet), packet, arrived);
 				if self.pid().is_some() {
 					break;
 				}
@@ -168,7 +168,7 @@ impl Clock {
 				let pid = packet_pid(packet);
 				let at = self.offset;
 				if at >= self.probed {
-					self.tables(pid, packet);
+					self.tables(pid, packet, input.arrived);
 				}
 				self.offset += TsPacket::SIZE as u64;
 				if self.pid() == Some(pid) && packet[1] & 0x80 == 0 && adaptation_valid(packet) {
@@ -372,12 +372,12 @@ impl Clock {
 		self.ready.push_back(item);
 	}
 
-	fn tables(&mut self, pid: u16, packet: &[u8; TsPacket::SIZE]) {
+	fn tables(&mut self, pid: u16, packet: &[u8; TsPacket::SIZE], arrived: Instant) {
 		if self.declared.is_some() {
 			return;
 		}
 		if pid == Pid::PAT {
-			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet) {
+			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet, arrived) {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});

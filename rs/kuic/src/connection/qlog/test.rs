@@ -36,14 +36,21 @@ fn throttles_qlog_failures_across_stream_clones() {
 		sink.emit_packet_sent(pn, 1200, SpaceId::Data, now, ConnectionId::new(&[1]));
 		other.emit_packet_received(pn, SpaceId::Data, now, ConnectionId::new(&[2]));
 	}
+	let minute = Duration::from_secs(60);
+	let next = now.saturating_add(minute);
+	let cid = ConnectionId::new(&[2]);
+	other.emit_packet_received(500, SpaceId::Data, next.saturating_sub(Duration::from_nanos(1)), cid);
+	sink.emit_packet_sent(501, 1200, SpaceId::Data, next, cid);
+	other.emit_packet_received(502, SpaceId::Data, next.saturating_add(minute), cid);
 	logs_assert(|lines| {
 		let warnings: Vec<_> = lines
 			.iter()
 			.filter(|line| line.contains("could not emit qlog event"))
 			.collect();
-		assert_eq!(warnings.len(), 10);
-		assert!(warnings[0].contains("errors=1 suppressed=0"));
-		assert!(warnings[9].contains("errors=512 suppressed=255"));
+		assert_eq!(warnings.len(), 3);
+		assert!(warnings[0].contains(&format!("errors=1 suppressed=0 cid={}", ConnectionId::new(&[1]))));
+		assert!(warnings[1].contains(&format!("errors=1002 suppressed=1000 cid={cid}")));
+		assert!(warnings[2].contains("errors=1003 suppressed=0"));
 		Ok(())
 	});
 }

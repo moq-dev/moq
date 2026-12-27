@@ -253,10 +253,11 @@ impl Worker {
 		self.shared.turn.set(self.shared.turn.get() + 1);
 		// The turn's one clock read: every timer due by now fires, and
 		// everything polled below sees this instant.
-		self.shared.deadlines.advance(self.shared.clock.now());
+		let now = self.shared.clock.now();
+		self.shared.deadlines.advance(now);
 		// Dispatch what the last enter brought back first, so the passes below
 		// run on it and the sends they stage ride the next enter.
-		self.reap(None)?;
+		self.reap_at(None, now)?;
 		// Everything below polls whatever a wake so far could have readied, so
 		// take the notifications that came before it, and leave only the ones
 		// raised from here on to keep the turn from parking. The swap acquires
@@ -332,10 +333,10 @@ impl Worker {
 	/// Submit and reap completions only while the teardown budget remains.
 	fn pump_until(&mut self, deadline: Instant) -> Result<(), Error> {
 		self.submit()?;
-		self.reap(Some(deadline))
+		self.reap_at(Some(deadline), self.shared.clock.now())
 	}
 
-	fn reap(&mut self, deadline: Option<Instant>) -> Result<(), Error> {
+	fn reap_at(&mut self, deadline: Option<Instant>, turn: Instant) -> Result<(), Error> {
 		let clock = self.shared.clock.clone();
 		loop {
 			if deadline.is_some_and(|deadline| clock.host_now() >= deadline) {
@@ -359,7 +360,7 @@ impl Worker {
 					}));
 			}
 			self.shared.metrics.completions.add(self.cqes.len() as u64);
-			if self.cqes.is_empty() || !self.dispatch_batch(deadline, || clock.host_now()) {
+			if self.cqes.is_empty() || !self.dispatch_batch(deadline, turn, || clock.host_now()) {
 				return Ok(());
 			}
 		}
@@ -367,7 +368,7 @@ impl Worker {
 
 	/// Dispatch the collected batch in `self.cqes` while its teardown budget
 	/// remains.
-	fn dispatch_batch(&mut self, deadline: Option<Instant>, mut now: impl FnMut() -> Instant) -> bool {
+	fn dispatch_batch(&mut self, deadline: Option<Instant>, turn: Instant, mut now: impl FnMut() -> Instant) -> bool {
 		for index in 0..self.cqes.len() {
 			if deadline.is_some_and(|deadline| now() >= deadline) {
 				// Drop this batch's remaining CQEs. Worker::drop will leak their
@@ -375,7 +376,7 @@ impl Worker {
 				return false;
 			}
 			let cqe = self.cqes[index];
-			self.dispatch(cqe);
+			self.dispatch(cqe, turn);
 		}
 		true
 	}
@@ -480,7 +481,7 @@ impl Worker {
 	}
 
 	/// Route one completion to its operation.
-	fn dispatch(&mut self, cqe: Cqe) {
+	fn dispatch(&mut self, cqe: Cqe, now: Instant) {
 		let route = Route::take(&mut self.shared.ops.borrow_mut(), cqe);
 		let Some(route) = route else {
 			tracing::error!(key = cqe.user_data, "completion for an unknown operation");
@@ -488,8 +489,8 @@ impl Worker {
 		};
 
 		match route {
-			Route::Live(sock) => udp::on_recv(&self.shared, &sock, None, cqe, false),
-			Route::Done(Op::Recv { sock, one }) => udp::on_recv(&self.shared, &sock, one, cqe, true),
+			Route::Live(sock) => udp::on_recv(&self.shared, &sock, None, cqe, false, now),
+			Route::Done(Op::Recv { sock, one }) => udp::on_recv(&self.shared, &sock, one, cqe, true, now),
 			Route::Done(Op::Send(op)) => udp::on_send(op, cqe),
 			Route::Done(Op::FutexWait { word }) => {
 				debug_assert!(std::sync::Arc::ptr_eq(&word, &self.shared.unpark));
@@ -997,7 +998,7 @@ mod tests {
 		let mut timer = worker.handle().timer();
 		timer.set(Some(due(&worker)));
 		worker.submit_unparked().expect("submit");
-		worker.reap(None).expect("reap");
+		worker.reap_at(None, worker.shared.deadlines.now()).expect("reap");
 		worker.maybe_park().expect("park");
 		assert_eq!(
 			worker.handle().metrics().snapshot().enters,
@@ -1015,7 +1016,7 @@ mod tests {
 			worker.shared.push(&opcode::Nop::new().build().user_data(key)).unwrap();
 		}
 		worker.shared.ring.borrow().submitter().submit_and_wait(4).unwrap();
-		worker.reap(None).unwrap();
+		worker.reap_at(None, worker.shared.deadlines.now()).unwrap();
 		let capacity = worker.cqes.capacity();
 		let before = worker.handle().metrics().snapshot();
 
@@ -1040,7 +1041,7 @@ mod tests {
 		worker.shared.push(&entry).unwrap();
 		worker.futex_armed = true;
 		worker.shared.ring.borrow().submitter().submit_and_wait(5).unwrap();
-		worker.reap(None).unwrap();
+		worker.reap_at(None, worker.shared.deadlines.now()).unwrap();
 
 		let after = worker.handle().metrics().snapshot();
 		assert_eq!(after.completions - before.completions, 5);
@@ -1064,7 +1065,7 @@ mod tests {
 				.expect("stage NOP");
 		}
 		worker.submit_unparked().expect("full submit");
-		worker.reap(None).expect("reap");
+		worker.reap_at(None, worker.shared.deadlines.now()).expect("reap");
 		let snapshot = worker.handle().metrics().snapshot();
 		assert_eq!(snapshot.sq_full_enters, 1);
 		assert_eq!(snapshot.enters, 1);
@@ -1089,7 +1090,7 @@ mod tests {
 				.expect("stage NOP");
 		}
 		worker.submit_unparked().expect("full submit");
-		worker.reap(None).expect("reap");
+		worker.reap_at(None, worker.shared.deadlines.now()).expect("reap");
 		worker.maybe_park().expect("park with armed futex");
 		let after = worker.handle().metrics().snapshot();
 		assert_eq!(after.enters - before.enters, 1);
@@ -1119,7 +1120,7 @@ mod tests {
 		// dispatch the receive even though there is nothing new to submit.
 		worker.shared.unpark.unpark();
 		worker.submit_unparked().expect("notified submit");
-		worker.reap(None).expect("reap");
+		worker.reap_at(None, worker.shared.deadlines.now()).expect("reap");
 		let Poll::Ready(Ok(packet)) = sock.poll_recv(&kio::Waiter::noop()) else {
 			panic!("one busy turn must publish the receive");
 		};
@@ -1441,7 +1442,7 @@ mod tests {
 		let mut now = [before, deadline].into_iter();
 
 		worker.cqes = vec![cqe(first), cqe(second)];
-		assert!(!worker.dispatch_batch(Some(deadline), || {
+		assert!(!worker.dispatch_batch(Some(deadline), before, || {
 			now.next().expect("one deadline check per completion")
 		}));
 		assert!(!worker.shared.ops.borrow().contains(first as usize));
