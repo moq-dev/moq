@@ -59,7 +59,7 @@ export function controls(parent: Effect, state: CardState): HTMLElement {
 		DOM.create(
 			"div",
 			{ className: "boy__key-hints" },
-			DOM.create("div", {}, "Arrows: D-pad"),
+			DOM.create("div", {}, "Arrows or WASD: D-pad"),
 			DOM.create("div", {}, "Z: B \u00a0 X: A"),
 			DOM.create("div", {}, "Enter: Start \u00a0 Shift: Select"),
 			DOM.create("div", {}, "Esc: Back"),

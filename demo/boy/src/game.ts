@@ -49,9 +49,17 @@ const GB_PIXELS = GB_WIDTH * GB_HEIGHT;
 /** Key mapping from keyboard keys to Game Boy buttons. */
 export const KEY_MAP: Record<string, string> = {
 	ArrowUp: "up",
+	w: "up",
+	W: "up",
 	ArrowDown: "down",
+	s: "down",
+	S: "down",
 	ArrowLeft: "left",
+	a: "left",
+	A: "left",
 	ArrowRight: "right",
+	d: "right",
+	D: "right",
 	z: "b",
 	Z: "b",
 	x: "a",
