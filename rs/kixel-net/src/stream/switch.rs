@@ -123,16 +123,24 @@ pub(crate) struct Judge {
 }
 
 impl Judge {
+	pub(crate) fn attach(&mut self, load: &Load) {
+		self.load = load.downgrade();
+	}
+
 	pub fn settle(&mut self, verdict: Verdict) {
-		if matches!(verdict, Verdict::Accepted)
-			&& let Some(load) = self.load.upgrade()
-		{
-			load.accept();
-		}
 		let mut said = self.verdict.lock();
-		if said.is_none() {
-			*said = Some(verdict);
+		if said.is_some() {
+			return;
 		}
+		// A dialer woken by this answer may immediately choose another end.
+		if let Some(load) = std::mem::take(&mut self.load).upgrade() {
+			match verdict {
+				Verdict::Accepted => load.accept(),
+				Verdict::Refused(RefuseCode::NO_CAPACITY) => load.refuse(),
+				_ => {}
+			}
+		}
+		*said = Some(verdict);
 	}
 }
 
@@ -260,13 +268,13 @@ impl Call {
 /// A relay on the way whose link is full answers with the same code as an end that is, so the end
 /// is marked for either. That costs it no more than its rank for a while.
 pub(super) fn refuse(code: RefuseCode, mut judge: Judge, send: SendStream, retry: Option<Box<Retry>>) {
-	if code == RefuseCode::NO_CAPACITY
-		&& let Some(load) = judge.load.upgrade()
-	{
-		load.refuse();
-	}
 	match retry {
-		Some(retry) if code == RefuseCode::NO_CAPACITY => retry.next(judge, send),
+		Some(retry) if code == RefuseCode::NO_CAPACITY => {
+			if let Some(load) = std::mem::take(&mut judge.load).upgrade() {
+				load.refuse();
+			}
+			retry.next(judge, send)
+		}
 		_ => judge.settle(Verdict::Refused(code)),
 	}
 }
@@ -321,7 +329,7 @@ impl Retry {
 			return judge.settle(Verdict::Refused(RefuseCode::NO_CAPACITY));
 		};
 		self.tried.push(load.identity().clone());
-		judge.load = load.downgrade();
+		judge.attach(&load);
 		self.replay.set_load(load.clone());
 		send.set_load(load);
 		way.place(Call {
@@ -394,6 +402,16 @@ impl Loads {
 	/// How many times claims changed, for [`Self::enter`].
 	pub fn changes(&self) -> u64 {
 		self.lock().changes
+	}
+
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn reseed(&self, seed: u64) {
+		self.lock().rng = SmallRng::seed_from_u64(seed);
+	}
+
+	#[cfg(test)]
+	pub(crate) fn status(&self, identity: &Identity) -> Option<(usize, Option<Instant>)> {
+		self.lock().ends.get(identity).map(|end| (end.tunnels, end.full))
 	}
 
 	/// The claims of `changed` did, or are gone, so whether their ends have room is anyone's guess.
@@ -719,7 +737,7 @@ impl Switch {
 	/// Spread dials as `seed` says, so that a fuzzer's input replays outside a simulated run.
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn reseed(&self, seed: u64) {
-		self.loads.lock().rng = SmallRng::seed_from_u64(seed);
+		self.loads.reseed(seed);
 	}
 
 	/// The router that every link must run [`Service::Stream`] over.
@@ -845,7 +863,7 @@ impl Switch {
 		});
 		let (placed, mut call) = open(pinned, own, buffer);
 		let identity = load.identity().clone();
-		call.judge.load = load.downgrade();
+		call.judge.attach(&load);
 		placed.send.set_load(load.clone());
 		call.send.set_load(load);
 		call.retry = others.then(|| {

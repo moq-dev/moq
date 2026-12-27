@@ -128,9 +128,8 @@ impl Incoming {
 	}
 
 	/// Turn the flow away.
-	pub fn refuse(self, code: RefuseCode) {
-		let Self { mut judge, .. } = self;
-		judge.settle(Verdict::Refused(code));
+	pub fn refuse(mut self, code: RefuseCode) {
+		self.judge.settle(Verdict::Refused(code));
 	}
 }
 
@@ -223,6 +222,11 @@ impl std::fmt::Debug for Switch {
 }
 
 impl Switch {
+	#[cfg(test)]
+	pub(super) fn loads(&self) -> &Loads {
+		&self.loads
+	}
+
 	/// A switch that carries flows between its links as `node`, or `None` for one that only dials
 	/// and accepts. [`Timers`] keeps its routes current.
 	pub fn new(node: Option<NodeId>, now: Instant) -> (Self, Timers) {
@@ -233,6 +237,10 @@ impl Switch {
 		let table = Arc::default();
 		// A simulated run replays it.
 		let loads = Loads::new(kio::clock::rng().random());
+		node.watch({
+			let loads = loads.clone();
+			move |changed| loads.change(changed.iter().map(|(_, identity)| identity))
+		});
 		(Self { node, table, loads }, timers)
 	}
 
@@ -323,14 +331,14 @@ impl Switch {
 			Way::Link(exit) => exit.buffer,
 			Way::Here(..) => Limits::default().buffer,
 		};
-		let mut placed = way.dial(dial, true, buffer, MAX_DATAGRAM);
-		placed.flow.set_load(load);
+		let placed = way.dial(dial, true, buffer, MAX_DATAGRAM, Some(load));
 		Poll::Ready(Ok(placed.into()))
 	}
 
 	/// Where `dial` goes, that the link of `tag` sent or this end did, pinning it to the claim it
 	/// follows so every hop after agrees, and what counts the flow toward it. Of several ends that
-	/// rank alike it is one with few flows. `None` when nothing reaches one.
+	/// rank alike it is one with few flows. An end that had no room in the last ten seconds
+	/// ranks last. `None` when nothing reaches one.
 	pub(super) fn poll_route(
 		&self,
 		tag: Option<u64>,
@@ -390,12 +398,21 @@ pub(super) enum Way {
 impl Way {
 	/// Hand `dial` over, with `buffer` bytes between the two each way, where payloads of up to
 	/// `fits` bytes reach the dialer.
-	pub fn dial(self, dial: Dial, own: bool, buffer: usize, fits: usize) -> Placed {
-		let (flow, far) = pair(buffer, fits);
+	pub fn dial(self, dial: Dial, own: bool, buffer: usize, fits: usize, load: Option<Load>) -> Placed {
+		let (mut flow, mut far) = pair(buffer, fits);
+		let unsaid = match &self {
+			Self::Link(_) => Verdict::Lost(ResetCode::SESSION_CLOSED),
+			Self::Here(..) => Verdict::Refused(RefuseCode::REFUSED),
+		};
+		let (mut judge, awaited) = answer(unsaid);
+		if let Some(load) = load {
+			judge.attach(&load);
+			flow.set_load(load.clone());
+			far.set_load(load);
+		}
 		// A queue closed since drops what it is handed, which answers.
-		let awaited = match self {
+		match self {
 			Self::Link(exit) => {
-				let (judge, awaited) = answer(Verdict::Lost(ResetCode::SESSION_CLOSED));
 				// Counted first, so the link is never idle with one on its way.
 				*exit.work.0.lock() += 1;
 				let call = Call {
@@ -407,10 +424,8 @@ impl Way {
 				if exit.calls.try_push(call).is_err() {
 					*exit.work.0.lock() -= 1;
 				}
-				awaited
 			}
 			Self::Here(queue, prefix) => {
-				let (judge, awaited) = answer(Verdict::Refused(RefuseCode::REFUSED));
 				let pushed = queue.try_push(Incoming {
 					path: dial.path,
 					prefix,
@@ -422,7 +437,6 @@ impl Way {
 				if let Err(kio::PushError::Full(incoming)) = pushed {
 					incoming.refuse(RefuseCode::NO_CAPACITY);
 				}
-				awaited
 			}
 		};
 		Placed { flow, awaited }
@@ -455,6 +469,6 @@ impl Port {
 		}
 		dial.path = (self.exit.root.join(&dial.path)).map_err(|_| Error::Invalid("a path too long below the root"))?;
 		let way = Way::Link(self.exit.clone());
-		Ok(way.dial(dial, true, self.exit.buffer, MAX_DATAGRAM).into())
+		Ok(way.dial(dial, true, self.exit.buffer, MAX_DATAGRAM, None).into())
 	}
 }
