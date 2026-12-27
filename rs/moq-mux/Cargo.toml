@@ -39,7 +39,7 @@ memchr = "2"
 moq-json = { workspace = true }
 moq-msf = { workspace = true }
 moq-net = { workspace = true }
-mp4-atom = { workspace = true, features = ["tokio", "bytes", "serde"] }
+mp4-atom = { workspace = true, features = ["bytes", "serde"] }
 mpeg2ts = "0.6.0"
 roxmltree = "0.21.1"
 rustc-hash = { workspace = true }
@@ -48,7 +48,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["base64"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 webm-iterable = "0.7"
 
@@ -69,7 +68,7 @@ moq-net = { path = "../moq-net", features = ["_archive", "test-support"] }
 pollster = { workspace = true }
 proptest = { workspace = true }
 swole = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

@@ -401,10 +401,7 @@ impl Broadcaster {
 	}
 
 	/// The identity token every listed URL is under (`@{token}/{kind}/{rendition}/...`).
-	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature routes by identity")
-	)]
+	#[cfg(any(test, feature = "server"))]
 	pub(crate) fn token(&self) -> &Arc<str> {
 		&self.token
 	}
@@ -518,10 +515,7 @@ impl Broadcaster {
 	}
 
 	/// Whether the current catalog contains no servable renditions (serve path).
-	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
-	)]
+	#[cfg(feature = "server")]
 	pub(crate) fn is_empty(&self) -> bool {
 		self.renditions.is_empty()
 	}

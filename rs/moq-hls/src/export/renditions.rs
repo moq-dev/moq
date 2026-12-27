@@ -463,10 +463,7 @@ impl Producer {
 	}
 
 	/// Whether the current catalog contains no servable renditions (serve path).
-	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
-	)]
+	#[cfg(any(test, feature = "server"))]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
 	}
@@ -775,8 +772,8 @@ impl Producer {
 	/// that could be listed: a denied, failed or unannounced one is not waited on. A build that has
 	/// nothing to read from yet starts on the wake that indexes its media.
 	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
+		not(any(test, feature = "server")),
+		expect(dead_code, reason = "only the server and export tests wait for video init")
 	)]
 	#[cfg_attr(test, kio::wrapper)]
 	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {

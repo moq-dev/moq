@@ -34,3 +34,22 @@ for crate in "${crates[@]}"; do
         fi
     done
 done
+
+normal=$(cargo tree --locked -p hang -e normal --prefix none)
+if grep '^tokio ' <<<"$normal"; then
+    echo "hang must remain poll-only by default" >&2
+    exit 1
+fi
+
+# moq-mux needs Tokio through kio's timers, but neither the muxer nor mp4-atom uses it directly.
+direct=$(cargo tree --locked -p moq-mux -e normal --depth 1 --prefix none --format '{p} [{f}]')
+if grep -E '^tokio |^mp4-atom .*\[[^]]*tokio' <<<"$direct"; then
+    echo "moq-mux must keep Tokio out of its direct dependencies and mp4-atom" >&2
+    exit 1
+fi
+
+normal=$(cargo tree --locked -p moq-hls --no-default-features -e normal --prefix none)
+if grep -E '^(reqwest|rind) ' <<<"$normal"; then
+    echo "moq-hls without async must not pull in reqwest or rind" >&2
+    exit 1
+fi

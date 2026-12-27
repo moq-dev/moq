@@ -322,6 +322,10 @@ impl Served {
 /// A served archive and a broadcaster exporting it.
 struct Replay {
 	broadcaster: Broadcaster,
+	#[cfg_attr(
+		not(feature = "server"),
+		expect(dead_code, reason = "keeps the archive alive even without HTTP requests")
+	)]
 	served: Served,
 }
 

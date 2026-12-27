@@ -36,7 +36,3 @@ Public API: none (`moq_tokio::jemalloc` never compiled on non-Unix targets). Wir
 ## Hosts
 
 - windows - verify `--features jemalloc` compiles across `moq-tokio`, `moq-relay`, `moq-cli`, and `moq-boy` and `moq_relay::shutdown::Signals` registers Windows console control handlers
-
-## Related
-
-- [Strip leaked tokio/runtime dependencies from poll-only Rust crates](/quest/0.22.x/strip-leaked-tokio-deps.md) - companion target and feature hygiene

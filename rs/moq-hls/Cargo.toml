@@ -19,7 +19,7 @@ default = ["server"]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
 _fuzz = ["async", "moq-mux/_fuzz", "dep:m3u8-rs", "dep:tempfile"]
 # The import and export gateways, which drive HTTP fetches and background watchers as async code.
-async = ["kio/async", "moq-mux/async", "dep:moq-crypto", "moq-crypto/provider"]
+async = ["dep:kio", "moq-mux/async", "dep:moq-crypto", "moq-crypto/provider", "dep:reqwest", "dep:rind", "dep:tokio"]
 server = ["async", "dep:axum", "dep:http-body"]
 
 [dependencies]
@@ -29,7 +29,7 @@ bytes = { workspace = true }
 hang = { workspace = true }
 http-body = { workspace = true, optional = true }
 humantime = { workspace = true }
-kio = { workspace = true, features = ["runtime"] }
+kio = { workspace = true, features = ["async", "runtime"], optional = true }
 # Reads back the playlists the fuzz harness exports (gated by `_fuzz`).
 m3u8-rs = { version = "6", optional = true }
 moq-crypto = { workspace = true, optional = true }
@@ -37,14 +37,14 @@ moq-mux = { workspace = true }
 moq-net = { workspace = true }
 percent-encoding = { workspace = true }
 rand = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-no-provider", "gzip"] }
-rind = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-no-provider", "gzip"], optional = true }
+rind = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The fuzz harness's scratch directory (gated by `_fuzz`).
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"], optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
 

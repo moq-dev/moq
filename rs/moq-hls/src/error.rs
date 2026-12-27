@@ -206,18 +206,20 @@ pub enum Error {
 
 impl Error {
 	/// The HTTP status the origin answered with, if it answered with one at all.
+	/// Without the `async` feature there is no HTTP client, so this always returns `None`.
 	///
 	/// The import loop consults it: a `503` on a playlist fetch is worth another pass, a `404` is
 	/// the origin's settled answer. Nothing else here is classified; a failure with no status falls
 	/// through to the backoff budget.
 	pub fn status(&self) -> Option<u16> {
-		match self {
-			Self::Http(err) => err
+		#[cfg(feature = "async")]
+		if let Self::Http(err) = self {
+			return err
 				.downcast_ref::<reqwest::Error>()?
 				.status()
-				.map(|status| status.as_u16()),
-			_ => None,
+				.map(|status| status.as_u16());
 		}
+		None
 	}
 
 	/// Whether the source denied access to a broadcast or track, which a server answers with `403`.

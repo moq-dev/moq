@@ -255,8 +255,8 @@ impl Broadcaster {
 	/// one must not lack video only because no init was built yet, while any one built init is
 	/// enough to render at once. Bounding the wait is the caller's policy.
 	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
+		not(any(test, feature = "server")),
+		expect(dead_code, reason = "only the server and export tests wait for video init")
 	)]
 	#[cfg_attr(any(test, feature = "server"), kio::wrapper)]
 	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -268,8 +268,8 @@ impl Broadcaster {
 	/// don't count. Renditions start their segments together, so the readiness of the first
 	/// rendition that can be served stands in for the broadcast's. Bounding the wait is the caller's policy.
 	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
+		not(any(test, feature = "server")),
+		expect(dead_code, reason = "only the server and export tests wait for a representation")
 	)]
 	pub(crate) async fn represented(&self) {
 		let renditions = self.renditions.snapshot();
