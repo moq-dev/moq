@@ -6,9 +6,21 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::filter::FilterFn;
 #[cfg(any(not(target_os = "android"), test))]
 use tracing_subscriber::fmt;
-use tracing_subscriber::layer::{Layered, SubscriberExt};
+use tracing_subscriber::layer::{Layer, Layered, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
+
+/// The output format for [`Log`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, usage_rs::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum LogFormat {
+	/// One human-readable line per event.
+	#[default]
+	Text,
+	/// One JSON object per event. Requires the `moq-tokio` `json` feature.
+	Json,
+}
 
 /// Tracing log configuration.
 #[serde_with::serde_as]
@@ -27,6 +39,16 @@ pub struct Log {
 		setting = "log.level"
 	)]
 	pub level: Level,
+
+	/// The output format. JSON is available to native binaries that enable the `json` feature.
+	#[usage(
+		long = "log-format",
+		env = "MOQ_LOG_FORMAT",
+		setting = "log.format",
+		value_enum,
+		default = "text"
+	)]
+	pub format: LogFormat,
 }
 
 /// [`Log`]'s filter.
@@ -57,14 +79,20 @@ impl LogHandle {
 
 impl Default for Log {
 	fn default() -> Self {
-		Self { level: Level::INFO }
+		Self {
+			level: Level::INFO,
+			format: LogFormat::Text,
+		}
 	}
 }
 
 impl Log {
 	/// Log at the given level and below.
 	pub fn new(level: Level) -> Self {
-		Self { level }
+		Self {
+			level,
+			format: LogFormat::Text,
+		}
 	}
 
 	/// The configured level as a filter.
@@ -80,11 +108,13 @@ impl Log {
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
 	///
-	/// Each event on stderr is exactly one line, with every control character but a tab inside it
-	/// escaped: a line break as a literal `\n` or `\r`, and ESC as a literal `\x1b`. So a peer's
-	/// string can't forge a log line or drive the terminal. Logcat records aren't escaped, since
-	/// logcat frames each record itself, and a subscriber you install yourself needs its own
-	/// escaping.
+	/// In text mode, each event on stderr is exactly one line, with every control character but a
+	/// tab inside it escaped. A line break is a literal `\n` or `\r`, and ESC is a literal `\x1b`,
+	/// so a peer's string can't forge a log line or drive the terminal. In JSON mode, the event is
+	/// one JSON line and terminal controls are escaped as JSON `\u` sequences. Selecting JSON
+	/// without the `json` feature, or on Android, returns [`crate::Error::LogFormatUnavailable`].
+	/// Logcat records aren't escaped, since logcat frames each record itself, and a subscriber you
+	/// install yourself needs its own escaping.
 	pub fn init(&self) -> crate::Result<()> {
 		self.process()?
 			.try_init()
@@ -108,7 +138,7 @@ impl Log {
 	pub fn init_handle(&self) -> crate::Result<LogHandle> {
 		let filter = self.filter(std::env::var("RUST_LOG").ok().as_deref())?;
 		let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
-		subscriber(filter, process_output()?)
+		subscriber(filter, process_output(self)?)
 			.try_init()
 			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))?;
 
@@ -117,7 +147,7 @@ impl Log {
 
 	/// The subscriber for this process: its `RUST_LOG`, logging to stderr or logcat.
 	fn process(&self) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<>> {
-		self.subscriber(std::env::var("RUST_LOG").ok().as_deref(), process_output()?)
+		self.subscriber(std::env::var("RUST_LOG").ok().as_deref(), process_output(self)?)
 	}
 
 	/// What [`init`](Self::init) installs for a `RUST_LOG` value, logging through `output`.
@@ -187,16 +217,37 @@ where
 }
 
 /// Where this process logs: logcat on Android, so ADB and Android Studio show it, else stderr.
-fn process_output<F>() -> crate::Result<impl tracing_subscriber::Layer<Filtered<F>> + Send + Sync + use<F>>
+fn process_output<F>(log: &Log) -> crate::Result<Box<dyn Layer<Filtered<F>> + Send + Sync + 'static>>
 where
 	F: tracing_subscriber::Layer<Registry> + Send + Sync,
 {
 	#[cfg(target_os = "android")]
-	let output = tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?;
-	#[cfg(not(target_os = "android"))]
-	let output = output(std::io::stderr);
+	{
+		if log.format == LogFormat::Json {
+			return Err(crate::Error::LogFormatUnavailable(
+				"JSON logging is not supported on Android",
+			));
+		}
+		let output = tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?;
+		return Ok(Box::new(output));
+	}
 
-	Ok(output)
+	#[cfg(not(target_os = "android"))]
+	match log.format {
+		LogFormat::Text => Ok(Box::new(output(std::io::stderr))),
+		LogFormat::Json => {
+			#[cfg(feature = "json")]
+			{
+				Ok(Box::new(json_output(std::io::stderr)))
+			}
+			#[cfg(not(feature = "json"))]
+			{
+				Err(crate::Error::LogFormatUnavailable(
+					"JSON logging requires the moq-tokio `json` feature",
+				))
+			}
+		}
+	}
 }
 
 /// The `fmt` layer [`Log::init`] logs through, writing to `writer`.
@@ -209,6 +260,60 @@ where
 	fmt::layer()
 		.event_format(OneLine)
 		.fmt_fields(EscapedFields)
+		.with_writer(writer)
+}
+
+/// The JSON formatter with the same terminal-safety guarantee as [`OneLine`].
+#[cfg(all(feature = "json", any(not(target_os = "android"), test)))]
+#[derive(Debug, Default, Clone, Copy)]
+struct JsonFormat;
+
+#[cfg(all(feature = "json", any(not(target_os = "android"), test)))]
+impl<S, N> fmt::FormatEvent<S, N> for JsonFormat
+where
+	S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+	N: for<'writer> fmt::FormatFields<'writer> + 'static,
+{
+	fn format_event(
+		&self,
+		ctx: &fmt::FmtContext<'_, S, N>,
+		mut writer: fmt::format::Writer<'_>,
+		event: &tracing::Event<'_>,
+	) -> std::fmt::Result {
+		let mut line = String::new();
+		tracing_subscriber::fmt::format().json().with_ansi(false).format_event(
+			ctx,
+			fmt::format::Writer::new(&mut line),
+			event,
+		)?;
+
+		for part in line.split_inclusive(|c: char| matches!(c, '\x7f' | '\u{80}'..='\u{9f}')) {
+			let Some(control) = part
+				.chars()
+				.next_back()
+				.filter(|&c| matches!(c, '\x7f' | '\u{80}'..='\u{9f}'))
+			else {
+				writer.write_str(part)?;
+				continue;
+			};
+			writer.write_str(&part[..part.len() - control.len_utf8()])?;
+			write!(writer, "\\u{:04x}", u32::from(control))?;
+		}
+		Ok(())
+	}
+}
+
+/// JSON output with event fields nested below `fields` (the tracing-subscriber default).
+#[cfg(all(feature = "json", any(not(target_os = "android"), test)))]
+fn json_output<S, W>(writer: W) -> impl tracing_subscriber::Layer<S> + Send + Sync
+where
+	S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+	W: for<'writer> fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
+	fmt::layer()
+		.event_format(JsonFormat)
+		.fmt_fields(fmt::format::JsonFields::new())
+		.with_ansi(false)
 		.with_writer(writer)
 }
 

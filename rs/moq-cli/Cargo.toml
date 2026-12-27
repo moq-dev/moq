@@ -105,7 +105,7 @@ moq-relay = { workspace = true }
 moq-rtmp = { workspace = true }
 moq-rtsp = { workspace = true }
 moq-srt = { workspace = true }
-moq-tokio = { workspace = true, features = ["env-filter", "toml", "watch"] }
+moq-tokio = { workspace = true, features = ["env-filter", "json", "toml", "watch"] }
 moq-transcode = { workspace = true, optional = true }
 # Encodes `import raw --video-file` and decodes `play`; devices only with `capture`/`play`.
 moq-video = { workspace = true }

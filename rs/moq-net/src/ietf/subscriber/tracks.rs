@@ -794,7 +794,7 @@ impl Subscriber {
 				}
 				ietf::RequestOk::ID => {
 					let ok = body.message::<ietf::RequestOk>(self.version)?;
-					tracing::debug!(message = ?ok, "subscription resumed");
+					tracing::debug!(msg = ?ok, "subscription resumed");
 					return Poll::Ready(Ok(Answer::Accepted(Accepted {
 						alias: held.alias,
 						properties: held.properties.clone(),
@@ -803,7 +803,7 @@ impl Subscriber {
 				}
 				ietf::RequestError::ID => {
 					let refused = body.message::<ietf::RequestError>(self.version)?;
-					tracing::debug!(message = ?refused, "resume refused");
+					tracing::debug!(msg = ?refused, "resume refused");
 					return Poll::Ready(Ok(self.refused(&refused)));
 				}
 				ietf::PublishDone::ID => {
@@ -823,7 +823,7 @@ impl Subscriber {
 		match id {
 			ietf::SubscribeOk::ID => {
 				let msg = ietf::SubscribeOk::decode_msg(&mut data, self.version)?;
-				tracing::debug!(message = ?msg, "received subscribe ok");
+				tracing::debug!(msg = ?msg, "received subscribe ok");
 				Ok(Answer::Accepted(Accepted {
 					alias: msg.track_alias,
 					properties: msg.properties,
@@ -832,7 +832,7 @@ impl Subscriber {
 			}
 			ietf::RequestError::ID => {
 				let msg = ietf::RequestError::decode_msg(&mut data, self.version)?;
-				tracing::warn!(message = ?msg, "request error");
+				tracing::warn!(msg = ?msg, "request error");
 				Ok(self.refused(&msg))
 			}
 			_ => Err(Error::UnexpectedMessage),

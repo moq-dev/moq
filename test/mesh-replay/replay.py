@@ -837,7 +837,7 @@ node = "{self.name}"
         self.negotiated.restart()
         self.started = time.time()
         # The config's level alone, since an inherited one would hide the INFO lines link versions are read from.
-        env = {k: v for k, v in os.environ.items() if k not in ("RUST_LOG", "MOQ_LOG_LEVEL")}
+        env = {k: v for k, v in os.environ.items() if k not in ("RUST_LOG", "MOQ_LOG_LEVEL", "MOQ_LOG_FORMAT")}
         self.proc.start([build.binary, str(path)], env)
         deadline = time.time() + 30
         while time.time() < deadline:

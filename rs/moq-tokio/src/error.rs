@@ -126,6 +126,10 @@ pub enum Error {
 	#[error("failed to initialize Android logcat layer")]
 	Logcat(#[source] Arc<std::io::Error>),
 
+	/// The selected log format is unavailable for this build or platform.
+	#[error("log format unavailable: {0}")]
+	LogFormatUnavailable(&'static str),
+
 	/// No configured backend or listener can serve this. The string names what is missing.
 	#[error("{0}")]
 	NoBackend(&'static str),

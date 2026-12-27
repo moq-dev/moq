@@ -16,6 +16,9 @@ categories = ["multimedia", "network-programming", "web-programming"]
 # A long-running process's file handling. The workspace dependency turns defaults off, so
 # each workspace crate names what it uses; moq-ffi leaves these off to stay small.
 default = ["env-filter", "toml", "watch"]
+# JSON logs, for native binaries that consume structured output. Kept opt-in so
+# embedders such as moq-ffi do not pull in serde_json through tracing-subscriber.
+json = ["tracing-subscriber/json"]
 # The allocator and SIGUSR1 profiler are Unix-only.
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "tokio/signal"]
 # Test support, for dev-dependencies only: production builds never compile it, and it

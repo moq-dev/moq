@@ -1786,7 +1786,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			// The peer's first GOAWAY stands: a repeat only hurts its own drain, so it is ignored.
 			// Ours, sent first, says nothing about the peer's.
 			if !self.goaway.going_away().is_set() {
-				tracing::info!(message = ?msg, "received GOAWAY");
+				tracing::info!(msg = ?msg, "received GOAWAY");
 				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
 				let uri = msg.new_session_uri.into_owned();
 				let goaway = match uri.is_empty() {

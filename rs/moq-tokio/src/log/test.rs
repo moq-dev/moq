@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use super::{Log, RedactedUrl, output, targets};
+use super::{Log, LogFormat, RedactedUrl, output, targets};
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
@@ -383,4 +383,88 @@ fn a_refused_check_keeps_the_next_event() {
 	tracing::error!("the next event");
 	let written = written.take();
 	assert!(written.contains("the next event"), "{written:?}");
+}
+
+#[cfg(feature = "json")]
+fn subscribe_json(written: &Output, rust_log: Option<&str>) -> tracing::subscriber::DefaultGuard {
+	let writer = written.clone();
+	let layer = super::json_output(move || writer.clone());
+	let mut log = Log::new(tracing::Level::DEBUG);
+	log.format = LogFormat::Json;
+	log.subscriber(rust_log, layer).unwrap().set_default()
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn json_output_is_valid_and_nests_event_fields() {
+	let written = Output::default();
+	let _guard = subscribe_json(&written, None);
+	tracing::info!(timestamp = 7, path = "demo", "announced");
+
+	let line = written.take();
+	assert_eq!(line.lines().count(), 1, "{line:?}");
+	let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+	assert_eq!(value["fields"]["timestamp"], 7);
+	assert_eq!(value["fields"]["path"], "demo");
+	assert_eq!(value["fields"]["message"], "announced");
+	assert!(value["timestamp"].is_string());
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn json_output_escapes_del_and_c1_controls() {
+	for control in ['\x7f', '\u{9b}'] {
+		let written = Output::default();
+		let _guard = subscribe_json(&written, None);
+		let hostile = format!("demo{control}END");
+		let span = tracing::info_span!("session", path = %hostile);
+		let _entered = span.enter();
+		tracing::info!(path = %hostile, "message {hostile}");
+		let line = written.take();
+		let escaped = format!("demo\\u{:04x}END", u32::from(control));
+		assert!(line.contains(&escaped), "{line:?}");
+		assert!(!line.contains(control), "{line:?}");
+		let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+		assert_eq!(value["fields"]["path"], hostile);
+		assert_eq!(value["span"]["path"], hostile);
+	}
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn json_output_keeps_caps_and_hides_camera_urls() {
+	let written = Output::default();
+	let _guard = subscribe_json(&written, Some("trace,rustls=debug,retina::client=trace"));
+	tracing::warn!(target: "retina::client", "rtsp://cam/?token=s3cret");
+	assert_eq!(written.take(), "");
+	tracing::error!(target: "retina::client", "still logged");
+	assert!(written.take().contains("still logged"));
+	tracing::info!(target: "rustls", "at info");
+	assert!(written.take().contains("at info"));
+	tracing::debug!(target: "rustls", "at debug");
+	assert_eq!(written.take(), "");
+}
+
+#[cfg(not(feature = "json"))]
+#[test]
+fn json_format_requires_the_feature() {
+	let mut log = Log::default();
+	log.format = LogFormat::Json;
+	assert!(matches!(
+		super::process_output::<super::Filter>(&log),
+		Err(crate::Error::LogFormatUnavailable(_))
+	));
+}
+
+#[cfg(target_os = "android")]
+#[test]
+fn json_format_is_rejected_on_android() {
+	let mut log = Log::default();
+	log.format = LogFormat::Json;
+	assert!(matches!(
+		super::process_output::<super::Filter>(&log),
+		Err(crate::Error::LogFormatUnavailable(
+			"JSON logging is not supported on Android"
+		))
+	));
 }

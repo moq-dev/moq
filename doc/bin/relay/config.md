@@ -260,4 +260,5 @@ supervise = false
 ```toml
 [log]
 level = "info"                       # Overridden by RUST_LOG.
+format = "text"                      # "text" (default) or "json".
 ```

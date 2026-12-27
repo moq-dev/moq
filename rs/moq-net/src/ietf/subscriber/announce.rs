@@ -1367,7 +1367,7 @@ impl Subscriber {
 				if !data.is_empty() {
 					return Err(Error::WrongSize);
 				}
-				tracing::debug!(message = ?msg, "received publish");
+				tracing::debug!(msg = ?msg, "received publish");
 				// Owned, since the task outlives the body it was read from.
 				let msg = msg.into_owned();
 				let mut serve = tracks::ServePublish::new(this, stream, msg);
@@ -1397,7 +1397,7 @@ impl Subscriber {
 				if !data.is_empty() {
 					return Err(Error::WrongSize);
 				}
-				tracing::debug!(message = ?msg, "received publish_namespace");
+				tracing::debug!(msg = ?msg, "received publish_namespace");
 				let gate = crate::auth::Gate::new(
 					this.auth.clone(),
 					msg.track_namespace.clone(),
