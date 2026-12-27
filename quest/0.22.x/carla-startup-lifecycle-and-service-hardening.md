@@ -38,5 +38,4 @@ Public API / wire: none.
 
 ## Related
 
-- [Separate CARLA bridge control lane, disconnect before destroy, and shrink frame queue](/quest/0.22.x/carla-bridge-control-lane.md) - also modifies `demo/carla/bridge/src/{server,stream}.rs` and `demo/carla/sim/moq_carla_sim/main.py`
 - [A vendor-free CARLA bridge](/quest/parked/carla-bridge.md) - parked multi-vendor encoder work in `demo/carla/bridge`

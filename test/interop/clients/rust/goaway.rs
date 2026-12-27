@@ -55,7 +55,14 @@ async fn main() -> anyhow::Result<()> {
 		.kill_on_drop(true)
 		.spawn()?;
 	let mut output = tokio::io::BufReader::new(child.stdout.take().context("child stdout")?).lines();
-	let session = first.accept().await.context("first accept")?.ok().await?;
+	let request = first.accept().await.context("first accept")?;
+	let expected = format!("qmux-02.{}", version.alpn());
+	ensure!(
+		request.link().alpn.as_deref() == Some(&expected),
+		"expected {expected}, negotiated {:?}",
+		request.link().alpn
+	);
+	let session = request.ok().await?;
 	ensure!(session.version() == version, "wrong first negotiated version");
 	let mut demand = track.demand();
 	while !demand.wanted_changed().await? {}

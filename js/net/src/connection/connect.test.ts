@@ -869,13 +869,16 @@ test("the WebSocket fallback offers the same versions", async () => {
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(true);
 	expect(defaults.some((protocol) => protocol.endsWith(Ietf.ALPN.DRAFT_23))).toBe(false);
 
-	// Named, draft-23 rides qmux-01 like the other moq-transport drafts.
-	const named = await websocketOffer({ versions: ["moq-transport-23"] });
-	expect(named.filter((protocol) => protocol.includes("."))).toEqual([`qmux-01.${Ietf.ALPN.DRAFT_23}`]);
+	// Include the opt-in drafts. No IETF ALPN pairs with qmux-00.
+	const named = await websocketOffer({ versions: IETF_VERSIONS.map(([name]) => name) });
+	expect(named.filter((protocol) => protocol.includes("."))).toEqual(
+		Object.values(Ietf.ALPN).flatMap((alpn) => [`qmux-02.${alpn}`, `qmux-01.${alpn}`]),
+	);
 
 	const asked = await websocketOffer({ versions: ["moq-lite-07", "moq-lite-06"] });
-	expect(asked[0]?.endsWith(ALPN_07)).toBe(true);
-	expect(asked.some((protocol) => protocol.endsWith(ALPN_05))).toBe(false);
+	expect(asked.filter((protocol) => protocol.includes("."))).toEqual(
+		[ALPN_07, ALPN_06].flatMap((alpn) => [`qmux-02.${alpn}`, `qmux-01.${alpn}`, `qmux-00.${alpn}`]),
+	);
 });
 
 // Read wire parameters without making qmux's private codec part of net's TS project.

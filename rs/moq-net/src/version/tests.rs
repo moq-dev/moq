@@ -7,7 +7,7 @@ fn default_versions_prefer_lite_07() {
 	assert_eq!(newest.to_string(), "moq-lite-07");
 	assert_eq!("moq-lite-07".parse::<Version>(), Ok(newest));
 	assert_eq!(Versions::default().iter().next(), Some(&newest));
-	assert_eq!(Versions::default().alpns().first(), Some(&newest.alpn()));
+	assert_eq!(Versions::default().alpns(), ALPNS);
 	assert_eq!(ALPNS.first(), Some(&newest.alpn()));
 
 	// Older versions remain the fallback.

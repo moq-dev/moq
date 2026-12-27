@@ -1029,8 +1029,12 @@ impl TcpTls {
 		let alpn = protocols
 			.streams()
 			.alpns()
-			.iter()
-			.map(|alpn| format!("{}{alpn}", qmux::Version::QMux01.prefix()).into_bytes())
+			.into_iter()
+			.flat_map(|alpn| {
+				crate::tcp::TLS_WIRE_VERSIONS
+					.iter()
+					.map(move |version| format!("{}{alpn}", version.prefix()).into_bytes())
+			})
 			.collect();
 		Ok(Self {
 			config: serve.config(alpn)?,

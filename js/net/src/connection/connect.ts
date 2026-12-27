@@ -1,5 +1,5 @@
 import { Duration, Elapsed, type Instant, now, sleep, timeout } from "@moq/clock";
-import type { Session as Qmux, SessionOptions as QmuxOptions, Version as QmuxVersion } from "@moq/qmux";
+import type { Session as Qmux, SessionOptions as QmuxOptions } from "@moq/qmux";
 import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
 import { vacant } from "../auth_session.ts";
@@ -153,10 +153,10 @@ interface Offer {
 	alpns: string[];
 	setup: Lite.Version[];
 	/**
-	 * The QMux version for each ALPN over WebSocket: moq-transport is pinned to qmux-01, and
-	 * `null` lets the polyfill advertise every QMux draft it knows and the server pick one.
+	 * QMux drafts in preference order per WebSocket ALPN. Only moq-lite can use
+	 * every draft (`null`), including qmux-00.
 	 */
-	qmux: Record<string, QmuxVersion | null>;
+	qmux: NonNullable<QmuxOptions["versions"]>;
 	/** Whether every offered version carries the connection credential in SETUP. */
 	setupToken: boolean;
 }
@@ -216,12 +216,12 @@ function offer(versions?: readonly string[]): Offer {
 	const names = versions ?? DEFAULT_VERSIONS;
 	const alpns = new Set<string>();
 	const setup: Lite.Version[] = [];
-	const qmux: Record<string, QmuxVersion | null> = {};
+	const qmux: Offer["qmux"] = {};
 	for (const name of names) {
 		const version = VERSIONS[name];
 		alpns.add(version.alpn);
 		if ("lite" in version) setup.push(version.lite);
-		qmux[version.alpn] = "ietf" in version ? "qmux-01" : null;
+		qmux[version.alpn] = "ietf" in version ? ["qmux-02", "qmux-01"] : null;
 	}
 	return {
 		alpns: [...alpns],

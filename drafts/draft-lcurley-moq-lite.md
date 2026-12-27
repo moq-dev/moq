@@ -140,6 +140,9 @@ Endpoints do not wait for peer `SETUP` before opening other streams; opening an 
 | 3  | QMux over TCP/TLS   | `qmux-VV.moq-lite-xx` (TLS ALPN)       | QMux Record {{qmux}}        |
 | 4  | QMux over WebSocket | `qmux-VV.moq-lite-xx` (`Sec-WebSocket-Protocol`) | WebSocket binary message {{qmuxws}} |
 
+Bindings 3 and 4 can offer `qmux-02.moq-lite-07` before `qmux-01.moq-lite-07` to prefer support for `RESET_STREAM_AT`.
+Binding 4 can also offer `qmux-00.moq-lite-07` for compatibility.
+
 Datagrams ({{datagrams}}) are available on any binding whose transport negotiated them; otherwise publishers MUST NOT send datagrams and subscribers SHOULD NOT open a Datagrams Stream.
 Bindings 3 and 4 negotiate them with a nonzero `max_datagram_frame_size`, on `qmux-01` and later only.
 There, a datagram written to the underlying connection is delivered reliably and in order, so loss comes only from endpoints dropping queued datagrams, such as under backpressure.

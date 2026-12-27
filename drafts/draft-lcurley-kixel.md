@@ -65,6 +65,7 @@ The protocol identifier is `kixel-xx` (`kixel-00-wip` for this draft).
 | 3  | QMux over TLS       | `qmux-VV.kixel-xx` (TLS ALPN) {{qmux}}        | no          |
 | 4  | QMux over WebSocket | `qmux-VV.kixel-xx` (`Sec-WebSocket-Protocol`) {{qmuxws}} | yes |
 
+Bindings 3 and 4 prefer `qmux-02` and accept `qmux-01` for compatibility. Neither uses `qmux-00`.
 An endpoint MUST NOT list the Datagram service over a transport that carries no datagrams.
 
 ## First Flight {#first-flight}
@@ -845,6 +846,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Initial version.
+- Specified the QMux revisions offered over TLS and WebSocket.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
 - Added datagram flows: `DIAL_DATAGRAM` and Flow Datagrams on the Datagram service.
 - Added MoQ: the Tracks of {{moql}} from stream type `0x20` up, `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`, typed answers on Datagrams Streams, and the object state of Tracks published over {{moqt}}.
