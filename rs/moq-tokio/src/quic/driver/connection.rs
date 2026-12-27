@@ -551,6 +551,14 @@ impl Connection {
 		conn.close(error_code, reason.to_string());
 	}
 
+	/// Close from a handle destructor without panicking on a poisoned state lock.
+	pub(crate) fn close_for_drop(&self, error_code: VarInt, reason: &str) {
+		let Some(mut conn) = self.0.state.lock_for_drop() else {
+			return;
+		};
+		conn.close(error_code, reason.to_owned());
+	}
+
 	/// Transmit `data` as an unreliable application datagram, scheduled by `options`
 	///
 	/// Application datagrams are a low-level primitive. They may be lost or delivered out of order,
