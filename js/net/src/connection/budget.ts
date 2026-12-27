@@ -74,6 +74,15 @@ export class Budget {
 	#owing?: Instant;
 	/** The candidates for the lowest round trip of the last {@link BASELINE}, rising from the front. */
 	#lowest: { at: Instant; rtt: Duration }[] = [];
+	#cuts = 0;
+
+	/**
+	 * How many times the rate was cut because bytes waited beyond the round trip. Such a cut means what is
+	 * already queued no longer fits the link; one on the round trip alone could be other traffic's queue.
+	 */
+	get cuts(): number {
+		return this.#cuts;
+	}
 
 	/** The bits per second to divide among the connection's senders after `reading`. */
 	next(reading: Reading): number {
@@ -95,6 +104,7 @@ export class Budget {
 				const from = draining && !waiting ? draining.rate : link;
 				const rate = Math.min(most, Math.max(LEAST, link * FLOOR, from * share));
 				this.#phase = { kind: "draining", rate, link, since: at };
+				if (waiting) this.#cuts++;
 			} else {
 				// A backlog leaves at the link's rate, even one that a stall held back when the cut was made.
 				this.#phase = { ...draining, link: Math.max(draining.link, taken ?? 0) };

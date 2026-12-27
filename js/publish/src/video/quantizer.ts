@@ -94,9 +94,6 @@ export class Quantizer {
 	// The last delta frame's QP, which the next falls from by at most DROP.
 	#qp: number;
 	#pending: Pending[] = [];
-	// Outputs already handed to WebCodecs when the transport abandoned their group. They arrive
-	// after reset and must not charge the replacement group's bucket.
-	#discarded = 0;
 	// Each frame type's size in bits at QP 0, extrapolated from its outputs.
 	#key: number;
 	#delta?: number;
@@ -116,10 +113,9 @@ export class Quantizer {
 		this.#key = pixels * BPP * 2 ** (this.#base / this.#halving);
 	}
 
-	/** Forget predictions for a group the transport abandoned. @internal */
+	/** Forget a group the transport abandoned, whose late outputs the caller must not account. @internal */
 	reset(): void {
 		this.#bucket.level = 0;
-		this.#discarded += this.#pending.length;
 		this.#pending = [];
 		this.#encoded = undefined;
 	}
@@ -161,10 +157,6 @@ export class Quantizer {
 
 	/** Account the encoded frame at `timestamp`, `bytes` long, a keyframe if `key`. */
 	output(timestamp: number, bytes: number, key: boolean): void {
-		if (this.#discarded > 0) {
-			this.#discarded--;
-			return;
-		}
 		// A frame the encoder dropped never outputs; forget its prediction.
 		while (this.#pending.length > 0 && this.#pending[0].timestamp < timestamp) {
 			const dropped = this.#pending.shift();

@@ -48,7 +48,7 @@ Verified state on `origin/main` (`476f2aeecf`):
   - Do not derive the target from viewer `Max Age` demand.
 - **Joint `Budget` + encoder adaptation:**
   - Update **both** `Budget` (`js/net/src/connection/budget.ts`) and `Video.Encoder` (`js/publish/src/video/encoder.ts`), and the matching Rust session bandwidth budget driving `send_bandwidth()` / `Allocator`, so `Budget` does not cut the grant prematurely while the encoder absorbs a dip within the target latency.
-- Expose the connection's configured `targetLatency` to `Video.Encoder` via the `Bandwidth` handle/reservation so `Video.Encoder` coordinates its overrun/drop behavior and the queued-group reset with the exact same target latency (resetting queued groups on an uplink drop only once they can no longer arrive within the configured target latency).
+  - Expose the connection's configured `targetLatency` to `Video.Encoder` via the `Bandwidth` handle/reservation so `Video.Encoder` coordinates its overrun/drop behavior and the queued-group reset with the exact same target latency (resetting queued groups on an uplink drop only once they can no longer arrive within the configured target latency).
   - Adapt over a rolling window of the configured target latency: compare encoded/owed bytes against bytes the link actually delivered across the window, treating app-limited intervals as a lower bound rather than true link capacity.
   - Lower the bitrate only when the standing backlog can no longer be delivered inside the target-latency window, and recover as the window clears once the link returns.
   - At target latency `0` (default), preserve today's live-edge reaction (`50 ms` `Budget` queue target / immediate drop).

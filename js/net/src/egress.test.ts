@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Budget } from "./connection/budget.ts";
+import { CUT, readings, SWELL } from "./connection/drop.test-util.ts";
 import { Egress, egressOf } from "./egress.ts";
 import { ALPN_06, Version } from "./lite/version.ts";
 import { createMockTransportPair, manual } from "./mock.ts";
@@ -20,94 +22,48 @@ class Fake {
 	}
 }
 
-// Chromium's cellular-step readings after the 2 Mbps to 500 kbps cut. Each tuple is the elapsed
-// milliseconds, estimate in kbps, RTT in milliseconds, newly acknowledged bytes, and bytes owed.
-const DROP = [
-	[100, 2109, 84, 23356, 31673],
-	[102, 2109, 84, 23607, 29429],
-	[99, 2109, 101, 20942, 36072],
-	[100, 2109, 122, 24192, 40205],
-	[102, 2109, 127, 23348, 33639],
-	[101, 2110, 158, 24238, 47244],
-	[100, 2110, 152, 22848, 42798],
-	[100, 2110, 188, 20528, 42204],
-	[100, 2110, 182, 23588, 36633],
-	[101, 2109, 157, 24589, 25867],
-	[100, 2110, 148, 16415, 63323],
-	[101, 2110, 163, 7296, 62788],
-	[100, 2110, 212, 5885, 120050],
-	[102, 2110, 242, 4864, 126264],
-	[100, 2110, 283, 4864, 129241],
-	[101, 2110, 390, 5746, 128382],
-	[100, 2110, 472, 393, 86345],
-	[101, 2110, 494, 358, 90859],
-	[100, 2110, 506, 1219, 99269],
-	[101, 2110, 503, 463, 102736],
-	[100, 2110, 504, 219, 102921],
-	[103, 2110, 514, 115, 106838],
-	[101, 2110, 513, 1522, 105791],
-	[99, 2110, 519, 2436, 103727],
-	[100, 2110, 518, 301, 103918],
-	[102, 2110, 515, 490, 108891],
-	[98, 2110, 516, 303, 108987],
-	[100, 2110, 513, 195, 109188],
-	[100, 2110, 513, 2758, 106865],
-	[102, 2110, 487, 943, 106405],
-	[99, 2110, 491, 153, 106712],
-	[101, 1477, 433, 5025, 102092],
-	[100, 1477, 395, 7291, 95195],
-	[100, 1477, 366, 39338, 63718],
-	[105, 1477, 361, 21226, 49471],
-	[98, 1477, 343, 8506, 48732],
-	[100, 1477, 328, 4868, 50517],
-	[100, 1477, 313, 8280, 48596],
-	[100, 1477, 306, 2499, 42762],
-	[103, 1477, 300, 7203, 43343],
-	[107, 1477, 294, 6046, 44150],
-	[96, 1477, 288, 4861, 47688],
-	[105, 1477, 282, 7274, 43334],
-	[96, 1477, 280, 4843, 42185],
-	[100, 1477, 283, 4839, 40991],
-	[100, 1477, 285, 7280, 37147],
-	[102, 1477, 284, 6063, 33871],
-	[100, 1477, 280, 4842, 31964],
-	[100, 1477, 279, 4846, 24333],
-	[101, 1477, 283, 7275, 20426],
-	[100, 1477, 284, 4853, 18871],
-	[100, 1477, 286, 7273, 17818],
-	[101, 1477, 287, 4853, 15329],
-	[100, 1477, 287, 6745, 11384],
-	[100, 1477, 244, 6529, 6119],
-	[101, 1477, 195, 4679, 5386],
-	[100, 1477, 147, 4111, 3382],
-	[100, 1477, 67, 4447, 6313],
-	[100, 1477, 79, 6313, 6498],
-	[100, 1477, 96, 4237, 7245],
-	[101, 1477, 113, 5709, 8337],
-	[100, 2110, 124, 5962, 6797],
-	[100, 2110, 137, 4783, 8078],
-];
-
-test("a reset clears the traced page backlog before a 500 kbps link could send it", async () => {
+/** Every budget the trace leaves, and the ticks it was cut at for a backlog, which `reset` drops as a session does. */
+async function replay(reset: boolean) {
 	const egress = new Egress();
-	const stream = new Fake(0, 0);
-	egress.add(stream);
-	let delivered = 0;
-	for (const [, , , acknowledged, outstanding] of DROP) {
-		delivered += acknowledged;
-		stream.written = delivered + outstanding;
-		stream.out = delivered;
-		await egress.read();
+	const budget = new Budget();
+	const rates: number[] = [];
+	const cuts: number[] = [];
+	let group = new Fake(0, 0);
+	egress.add(group);
+	// A replacement group is acknowledged as fast as the link took bytes, so it never owes any.
+	let abandoned = false;
+	for (const [tick, { at, estimate, rtt, egress: owed, acknowledged }] of readings.entries()) {
+		group.out = (group.out ?? 0) + acknowledged;
+		group.written = group.out + (abandoned ? 0 : owed.outstanding);
+		const before = budget.cuts;
+		rates.push(budget.next({ at, estimate, rtt, egress: await egress.read() }));
+		if (budget.cuts === before) continue;
+		cuts.push(tick);
+		if (!reset) continue;
+		egress.drop(group);
+		await yieldNow();
+		abandoned = true;
+		group = new Fake(0, 0);
+		egress.add(group);
 	}
-	const before = await egress.read();
-	if (!before) throw new Error("expected transport counters");
-	expect(before.outstanding).toBe(8_078);
-	const slowLinkMs = (before.outstanding * 8 * 1000) / 500_000;
-	expect(slowLinkMs).toBeGreaterThan(100);
-	stream.out = delivered;
-	egress.drop(stream);
-	await yieldNow();
-	expect(await egress.read()).toEqual({ delivered, outstanding: 0 });
+	return { rates, cuts };
+}
+
+test("a traced uplink drop stalls at the least while its backlog stands", async () => {
+	const { rates, cuts } = await replay(false);
+	expect(cuts[0]).toBe(CUT);
+	expect(cuts.length).toBeGreaterThan(1);
+	expect(rates.slice(20, 57)).toEqual(new Array(37).fill(64_000));
+});
+
+test("resetting the backlog at the first cut of a traced uplink drop recovers under the new link rate", async () => {
+	const { rates, cuts } = await replay(true);
+	// The round trip alone lowered the budget first, which says nothing of what is queued here.
+	expect(rates[SWELL]).toBeLessThan(rates[SWELL - 1]);
+	expect(cuts).toEqual([CUT]);
+	expect(rates[CUT + 1]).toBeCloseTo(387_000, -4);
+	expect(Math.min(...rates.slice(CUT + 1))).toBe(rates[CUT + 1]);
+	expect(rates[CUT + 1]).toBeLessThan(500_000);
 });
 
 test("sums what every open stream delivered and still owes", async () => {

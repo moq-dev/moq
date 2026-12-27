@@ -8,6 +8,8 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Distributor } from "@moq/video";
+import { Budget } from "../../../net/src/connection/budget.ts";
+import { CUT, readings, SWELL } from "../../../net/src/connection/drop.test-util.ts";
 import { Broadcast } from "../broadcast.ts";
 import { serveCatalog } from "../catalog.ts";
 import { Slot } from "../publication.ts";
@@ -1820,10 +1822,9 @@ async function installRecording() {
 	};
 }
 
-test("a traced uplink drop resets the queued video group before the slow link can send it", async () => {
-	using recording = await installRecording();
-	const reset = spyOn(Container.Legacy.Producer.prototype, "reset");
-	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+/** A rendition with a subscriber, on a broadcast reporting `sample`. */
+function watched(name: string, sample: Signal<Moq.Connection.Sample | undefined>) {
+	const track = new Moq.Track.Producer(name, { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const subscriber = track.subscribe({ ranges: [{ order: "ascending" }] });
 	const rendition = {
 		slot: new Signal(undefined),
@@ -1833,39 +1834,168 @@ test("a traced uplink drop resets the queued video group before the slow link ca
 		join: new Signal(undefined),
 		close: () => track.close(),
 	};
-	const estimate = new Signal<number | undefined>(2_000_000);
-	const sample = new Signal<Moq.Connection.Sample | undefined>(undefined);
-	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
-	const encoder = new Encoder("video", {
-		enabled: true,
-		broadcast: { video: () => rendition, in: { sample }, out: { join: new Signal(undefined) } } as never,
-		capture: recording.capture as never,
-		bandwidth,
+	const broadcast = { video: () => rendition, in: { sample }, out: { join: new Signal(undefined) } } as never;
+	return { track, subscriber, broadcast };
+}
+
+// `opus` is what audio, served first, takes of the budget: a floor that leaves video a share of the cut
+// rate, or enough to leave it nothing until the link recovers.
+for (const [grant, opus] of [
+	["a", 64_000],
+	["no", 300_000],
+] as const) {
+	test(`a traced uplink drop resets the queued group once and restarts with ${grant} grant`, async () => {
+		using recording = await installRecording();
+		const reset = spyOn(Container.Legacy.Producer.prototype, "reset");
+		const estimate = new Signal<number | undefined>(undefined);
+		const sample = new Signal<Moq.Connection.Sample | undefined>(undefined);
+		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+		const audio = new Moq.Track.Producer("audio", { priority: 80 });
+		const listener = audio.subscribe();
+		const share = bandwidth.reserve(audio.demand(), opus);
+		const reserve = spyOn(bandwidth, "reserve");
+		const granted = () => (reserve.mock.results[0]?.value as Moq.Bandwidth.Reservation | undefined)?.peek();
+		const hd = watched("hd", sample);
+		const sd = watched("sd", sample);
+		const capture = recording.capture as never;
+		const encoders = [new Encoder("hd", { broadcast: hd.broadcast, capture, bandwidth })];
+		const budget = new Budget();
+		const rates: number[] = [];
+		const grants: (number | undefined)[] = [];
+		const restart = (grant === "no" ? CUT + 1 : CUT) * 100;
+		// Bytes owed by groups since reset, which the page no longer holds.
+		let gone = 0;
+		try {
+			await settle();
+			for (const [tick, { at, estimate: measured, rtt, egress }] of readings.entries()) {
+				if (tick === CUT - 3) {
+					// A second rendition halves the first's share, which drops nothing it queued.
+					const before = granted() ?? 0;
+					encoders.push(new Encoder("sd", { broadcast: sd.broadcast, capture, bandwidth }));
+					await settle();
+					expect(granted()).toBeLessThan(before);
+				}
+				const outstanding = Math.max(0, egress.outstanding - gone);
+				const rate = budget.next({ at, estimate: measured, rtt, egress: { ...egress, outstanding } });
+				sample.set({ at, estimatedSendRate: measured, rtt, cuts: budget.cuts });
+				estimate.set(rate);
+				rates.push(rate);
+				// The new shares land before the next captured frame, a task later.
+				await clock.advance(PROBE);
+				await recording.send(tick * 100);
+				grants.push(granted());
+				// Each rendition abandons its own group, on the one tick whose backlog stood.
+				expect(reset).toHaveBeenCalledTimes(tick < CUT ? 0 : 2);
+				if (tick === CUT) gone = egress.outstanding;
+				// The group queued since the start is lost, so a reader gets the restart first.
+				if (tick === CUT + 2) expect((await hd.subscriber.recvGroup())?.start).toBe(BigInt(restart * 1000));
+			}
+			expect(rates[SWELL]).toBeLessThan(rates[SWELL - 1]);
+			// Clear of the 64 kbps the standing backlog would pin it at.
+			expect(rates[CUT + 1]).toBeCloseTo(387_000, -4);
+			if (grant === "no") {
+				expect(grants[CUT]).toBe(0);
+				expect(recording.keys).not.toContain(CUT * 100);
+			} else expect(grants[CUT]).toBeGreaterThan(0);
+			// Both renditions restart on a keyframe as soon as they have a grant.
+			expect(recording.keys.filter((key) => key === restart)).toHaveLength(2);
+		} finally {
+			for (const encoder of encoders) encoder.close();
+			share.close();
+			bandwidth.close();
+			listener.close();
+			audio.close();
+			for (const { subscriber, track } of [hd, sd]) {
+				subscriber.close();
+				track.close();
+			}
+			reset.mockRestore();
+			await settle();
+		}
 	});
+}
+
+/** Outputs a test's frames only when told to, or never, as a realtime encoder drops one. */
+class HeldVideoEncoder extends FakeVideoEncoder {
+	static live: HeldVideoEncoder | undefined;
+	taken: { timestamp: number; type: EncodedVideoChunkType }[] = [];
+	#emit: VideoEncoderInit["output"];
+
+	constructor(init: VideoEncoderInit) {
+		super(init);
+		this.#emit = init.output;
+	}
+
+	override encode(frame: unknown, options: VideoEncoderEncodeOptions): void {
+		if (!(frame instanceof Frame)) {
+			super.encode(frame, options);
+			return;
+		}
+		HeldVideoEncoder.live = this;
+		const { timestamp } = frame;
+		this.taken.push({ timestamp, type: options.keyFrame ? "key" : "delta" });
+	}
+
+	output(millis: number, byteLength: number): void {
+		const taken = this.taken.find(({ timestamp }) => timestamp === millis * 1000);
+		if (!taken) throw new Error(`no frame was encoded at ${millis} ms`);
+		this.#emit({ ...taken, byteLength, copyTo: () => {} } as never, {} as never);
+	}
+}
+
+test("outputs from before a reset are neither published nor charged, across a dropped frame and another reset", async () => {
+	using recording = await installRecording();
+	using _videoEncoder = installFakeVideoEncoder();
+	using _held = stubGlobals({ VideoEncoder: HeldVideoEncoder });
+	FakeVideoEncoder.quantizer = "honored";
+	const estimate = new Signal<number | undefined>(1_000_000);
+	const sample = new Signal<Moq.Connection.Sample | undefined>({ at: now(), cuts: 0 });
+	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+	const { track, subscriber, broadcast } = watched("video", sample);
+	const encoder = new Encoder("video", { broadcast, capture: recording.capture as never, bandwidth });
 	try {
 		await settle();
+		expect(encoder.out.resolved.peek()?.bitrateMode).toBe("quantizer");
 		await recording.send(0);
+		const codec = HeldVideoEncoder.live;
+		if (!codec) throw new Error("expected a live video encoder");
+		codec.output(0, 1_000);
+		// The codec drops 100 without a word, and still holds 200 when its group is abandoned.
 		await recording.send(100);
-		// The traced cut is 2 Mbps to 500 kbps. A 100 KB group would take 1.6 seconds on the
-		// new link, so the page drops it before encoding the next keyframe.
-		const drop = { at: now(), estimatedSendRate: 2_000_000, egress: { delivered: 20_000, outstanding: 100_000 } };
-		sample.set(drop);
-		estimate.set(0);
-		await settle();
 		await recording.send(200);
-		expect(reset).not.toHaveBeenCalled();
-		estimate.set(500_000);
+		sample.set({ at: now(), cuts: 1 });
 		await settle();
 		await recording.send(300);
-		expect(reset).toHaveBeenCalledTimes(1);
-		expect(recording.keys).toEqual([0, 300]);
+		// Then the replacement goes too, before either came out.
+		sample.set({ at: now(), cuts: 2 });
+		await settle();
+		await recording.send(400);
+		expect(codec.taken.map(({ type }) => type)).toEqual(["key", "delta", "delta", "key", "key"]);
+
+		const stats = encoder.out.stats.peek();
+		codec.output(200, 1_000_000);
+		codec.output(300, 1_000_000);
+		expect(encoder.out.stats.peek()).toEqual(stats);
+		codec.output(400, 1_000);
+		await recording.send(500);
+		codec.output(500, 100);
+		// 2 MB would hold every frame back for 16 seconds.
+		expect(codec.taken.at(-1)).toMatchObject({ timestamp: 500_000, type: "delta" });
+		expect(encoder.out.stats.peek()).toMatchObject({ frames: 3, bytes: 2_100, keyframes: 2 });
+		expect(encoder.out.error.peek()).toBeUndefined();
+
+		const group = await subscriber.recvGroup();
+		expect(group?.start).toBe(400_000n);
+		for (const timestamp of [400_000, 500_000]) {
+			const frame = await group?.readFrame();
+			expect(frame && Moq.Varint.decode(frame.payload)[0]).toBe(timestamp);
+		}
 	} finally {
 		encoder.close();
 		bandwidth.close();
 		subscriber.close();
-		track.finish();
 		track.close();
-		reset.mockRestore();
+		HeldVideoEncoder.live = undefined;
 		await settle();
 	}
 });

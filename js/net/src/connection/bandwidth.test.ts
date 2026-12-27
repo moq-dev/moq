@@ -118,17 +118,27 @@ test("every sender shares one budget that backs off a standing uplink queue and 
 		expect(total()).toBe(1_000_000);
 
 		// The estimate never moves, but the round trip says 300 ms of a group in flight is queued.
-		egressOf(pair.client).add({ written: 1_000, delivered: async () => undefined });
+		let delivered: number | undefined;
+		const stream = { written: 1_000, delivered: async () => delivered };
+		egressOf(pair.client).add(stream);
 		pair.client.stats.smoothedRtt = 380;
 		await run(10);
 		expect(total()).toBeCloseTo(700_000, -3);
 		expect(audioShare.peek()).toBe(64_000);
 		// What the transport reported stays raw.
 		expect(connection.sample.peek()?.estimatedSendRate).toBe(1_000_000);
+		// Nor does a round trip say that anything queued here should go.
+		expect(connection.sample.peek()?.cuts).toBe(0);
 
 		pair.client.stats.smoothedRtt = 80;
 		await run(50);
 		expect(total()).toBe(1_000_000);
+
+		// Bytes that stand unacknowledged do, in the same reading that lowers the shares.
+		delivered = 0;
+		stream.written = 200_000;
+		while (total() === 1_000_000) await run(1);
+		expect(connection.sample.peek()?.cuts).toBe(1);
 	} finally {
 		audio.close();
 		video.close();

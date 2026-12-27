@@ -522,47 +522,37 @@ export class Encoder {
 		const overrun = new Bucket();
 		let paying: number | undefined;
 		let budget = 0;
-		let previousBudget: number | undefined;
-		let resetForDrop = false;
-		let pendingDrop = false;
-		let pendingOutputs = 0;
-		let discardedOutputs = 0;
-		const backlog = () => sample?.peek()?.egress?.outstanding;
 		effect.watch(this.#live, (live) => {
-			if (!live) return;
-			const measured = sample?.peek()?.estimatedSendRate;
-			const outstanding = backlog();
-			// Compare the connection queue with its measured path rate. The allocator grant is only
-			// this rendition's share and can change without an uplink drop.
-			const tooSlow =
-				outstanding !== undefined &&
-				measured !== undefined &&
-				measured > 0 &&
-				outstanding * 8 > measured * WINDOW;
-			if (live.rate === 0 && previousBudget !== undefined && previousBudget > 0 && tooSlow) pendingDrop = true;
-			if (resetForDrop && (!tooSlow || measured === undefined || live.rate >= measured)) resetForDrop = false;
-			const falling =
-				previousBudget !== undefined &&
-				live.rate < previousBudget &&
-				previousBudget > 0 &&
-				measured !== undefined &&
-				live.rate < measured;
-			if (measured !== undefined && live.rate > 0 && tooSlow && (falling || pendingDrop) && !resetForDrop) {
-				// A lower grant means the uplink has dropped below the queued group. Abandon the page's
-				// copy so the transport resets its stream, and force the next frame to be a keyframe.
-				producer.reset();
-				quantizer?.control.reset();
-				overrun.level = 0;
-				discardedOutputs = pendingOutputs;
-				pendingOutputs = 0;
-				this.#cut = true;
-				pendingDrop = false;
-				resetForDrop = true;
-			}
-			if (!tooSlow) pendingDrop = false;
-			previousBudget = live.rate;
-			budget = live.rate;
+			if (live) budget = live.rate;
 		});
+
+		// The last frame encoded before the latest reset: whatever the codec still outputs up to it belongs
+		// to the abandoned group. A timestamp rather than a count, since a realtime encoder may drop a
+		// frame without an output.
+		let discardBefore: number | undefined;
+		const reset = () => {
+			producer.reset();
+			quantizer?.control.reset();
+			overrun.level = 0;
+			discardBefore = lastEncoded;
+			// Kept until a frame is admitted, so a zero grant restarts on a keyframe once one returns.
+			this.#cut = true;
+		};
+		// An uplink too slow for what is queued would spend its new rate on stale video, so abandon the open
+		// group, whose stream drops what the page still holds. Only while paced: an unread rendition queues
+		// nothing, and watching the sample keeps the connection polling.
+		if (sample) {
+			effect.run((effect) => {
+				if (!effect.get(this.#reservation)) return;
+				let cuts = sample.peek()?.cuts;
+				effect.watch(sample, (sample) => {
+					// A new session counts from zero again.
+					const last = cuts;
+					cuts = sample?.cuts;
+					if (cuts !== undefined && last !== undefined && cuts > last) reset();
+				});
+			});
+		}
 
 		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
 		// its budget per frame, and constant mode applies a bandwidth grant in the encode loop.
@@ -580,14 +570,8 @@ export class Encoder {
 		effect.spawn(async () => {
 			const encoder = new VideoEncoder({
 				output: (frame: EncodedVideoChunk) => {
-					// A reset abandons frames already accepted by WebCodecs. Their callbacks can still
-					// arrive after the replacement group has started, so neither publish nor account them.
-					if (discardedOutputs > 0) {
-						discardedOutputs--;
-						quantizer?.control.output(frame.timestamp, frame.byteLength, frame.type === "key");
-						return;
-					}
-					pendingOutputs = Math.max(0, pendingOutputs - 1);
+					// Neither published nor counted, even once the replacement group has started.
+					if (discardBefore !== undefined && frame.timestamp <= discardBefore) return;
 					if (lastOutput !== undefined && frame.timestamp <= lastOutput) {
 						this.#abort(
 							new Error(`encoder reordered a frame at ${frame.timestamp}us behind ${lastOutput}us`),
@@ -676,7 +660,6 @@ export class Encoder {
 					const qp = quantizer.control.next(frame.timestamp, keyFrame, bitrate);
 					options[quantizer.scale.codec] = { quantizer: qp };
 				}
-				pendingOutputs++;
 				encoder.encode(frame, options);
 			};
 
@@ -771,9 +754,6 @@ export class Encoder {
 								resized = false;
 								// Any keyframe serves an outstanding request and every join before it.
 								this.#cut = false;
-								const outstanding = backlog();
-								if (!(outstanding !== undefined && bitrate > 0 && outstanding * 8 > bitrate * 0.5))
-									resetForDrop = false;
 								answer();
 							}
 

@@ -616,10 +616,10 @@ export class Reload {
 					if (read) {
 						const [stats, owed] = read;
 						const { estimatedSendRate: estimate, rtt } = stats;
-						this.#sample.set({ ...stats, at, egress: owed });
-						this.#estimate.set(
-							estimate === undefined ? undefined : budget.next({ at, estimate, rtt, egress: owed }),
-						);
+						const rate =
+							estimate === undefined ? undefined : budget.next({ at, estimate, rtt, egress: owed });
+						this.#sample.set({ ...stats, at, cuts: budget.cuts });
+						this.#estimate.set(rate);
 					}
 				} finally {
 					pending = false;
