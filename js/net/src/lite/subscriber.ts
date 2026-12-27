@@ -4526,12 +4526,12 @@ class ConsumeBroadcast extends broadcast.Consumer {
 		overrideBroadcastWire(this, {
 			// Only lite-07 keeps a name's stream and datagram tracks apart.
 			distinguishesKinds: hasDatagramTracks(subscriber.version),
-			resolveTrackInfo: async (name, hold) => {
+			resolveTrackInfo: async (name, hold, read) => {
 				hold?.throwIfAborted();
 				// A copy already accepted holds the identity's immutable info, so it answers without
 				// waiting on its upstream, as the Rust broadcast answers from the track it holds. The
 				// lookup holds that copy, and so its upstream subscription, until `hold` aborts.
-				const held = hooks.resolveHeld(this, name, hold);
+				const held = hooks.resolveHeld(this, name, hold, read);
 				if (held !== undefined) return held;
 				if (!consumed.valid) return subscriber.resolveTrackInfo(path, name, consumed, hold);
 				// Retirement cancels setup, but a one-shot query still releases its TRACK

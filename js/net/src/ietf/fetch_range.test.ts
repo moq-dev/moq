@@ -2,9 +2,12 @@
 // Each draft encodes these its own way, so they are driven on every draft.
 import { expect, onTestFinished, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Signal } from "@moq/signals";
+import type { Grant } from "../auth.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
+import { ALPN_07 } from "../lite/version.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -15,12 +18,23 @@ import type { FetchState } from "../wire.ts";
 import { wireOf } from "../wire.ts";
 import { Fetch, FetchHeader, FetchOk, type FetchType } from "./fetch.ts";
 import { selectFetch } from "./fetch_serve.ts";
-import { decodeFetchObject, EndOfRange, FetchFrame, objectDeltaBias } from "./object.ts";
+import {
+	decodeFetchObject,
+	EndOfRange,
+	FetchEndOfRange,
+	FetchFrame,
+	Frame,
+	Group,
+	objectDeltaBias,
+	WHOLE_GROUP,
+} from "./object.ts";
+import { PublishDone, PublishDoneStatus } from "./publish.ts";
 import { Publisher } from "./publisher.ts";
 import { RequestError } from "./request.ts";
 import { NativeSession } from "./session.ts";
+import { Subscribe, SubscribeOk } from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
-import { TrackStatusRequest } from "./track.ts";
+import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
 
 useManualClock();
@@ -131,7 +145,7 @@ function rangeType(version: IetfVersion, start: [bigint, bigint], end: [bigint, 
 }
 
 // Every entry of the next fetch stream, its deltas resolved to absolute Locations.
-async function readFetch(fx: ReturnType<typeof fixture>): Promise<string[]> {
+async function readFetch(fx: ReturnType<typeof fixture>, tail?: { group: bigint; object: bigint }): Promise<string[]> {
 	const reader = new Reader(await nextUni(fx.uni), undefined, fx.version);
 	expect(await reader.u53()).toBe(0x5);
 	expect((await FetchHeader.decode(reader, fx.version)).requestId).toBe(2n);
@@ -144,7 +158,7 @@ async function readFetch(fx: ReturnType<typeof fixture>): Promise<string[]> {
 		if (entry.kind === "endOfGroup") entries.push(entry.track ? "end of track" : `end ${group}`);
 		else if (entry.kind === "endOfRange") {
 			const at: bigint = fx.version === Version.DRAFT_23 ? (group ?? 0n) + entry.group : entry.group;
-			expect(entry.object).toBe((1n << 62n) - 1n);
+			expect(entry.object).toBe(at === tail?.group ? tail.object : WHOLE_GROUP);
 			entries.push(`${entry.reason === EndOfRange.NonExistent ? "none" : "unknown"} ${at}`);
 			group = at;
 		} else {
@@ -273,7 +287,16 @@ test.each(EVERY_DRAFT)("%s: a range FETCH fills the groups the cache lacks", asy
 		})();
 		const request = fetchRequest(fx, rangeType(version, [1n, 0n], [6n, 0n]));
 		expect(await readFetch(fx)).toEqual(
-			ending(version, ["1/0 f", "end 1", "2/0 s", "end 2", "unknown 3", "4/0 f", "end 4"]),
+			ending(version, [
+				"1/0 f",
+				"end 1",
+				"2/0 s",
+				"end 2",
+				"unknown 3",
+				"4/0 f",
+				"end 4",
+				...(version === Version.DRAFT_23 ? ["none 6"] : []),
+			]),
 		);
 		await request.task;
 		const ok = await fetchOk(request.wire(), version);
@@ -464,10 +487,10 @@ test("losing the last group of a range FETCH stops it while a lower group is sti
 });
 
 /** A subscriber reading the broadcast "room", with the peer's side under test control. */
-function reading(version: IetfVersion) {
+function reading(version: IetfVersion, grant?: Signal<Grant | undefined>) {
 	const pair = createMockTransportPair(ALPNS[version]);
 	const session = new NativeSession(pair.server, version, true);
-	const subscriber = new Subscriber({ session });
+	const subscriber = new Subscriber({ session, grant });
 	const broadcast = subscriber.consume(Path.from("room"));
 	const incoming = pair.client.incomingBidirectionalStreams.getReader();
 	const readers: { close(): void }[] = [];
@@ -496,7 +519,11 @@ function reading(version: IetfVersion) {
 		expect(await stream.reader.u53()).toBe(Fetch.id);
 		return { stream, request: await Fetch.decode(stream.reader, version) };
 	};
-	return { subscriber, broadcast, refuseStatus, fetch, readers };
+	let closed = false;
+	void pair.server.closed.then(() => {
+		closed = true;
+	});
+	return { subscriber, broadcast, refuseStatus, fetch, readers, next, closed: () => closed };
 }
 
 for (const version of VERSIONS) {
@@ -535,6 +562,43 @@ for (const version of VERSIONS) {
 		expect((await fx.broadcast.track("video").info()).timescale).toBe(Timescale.MILLI);
 	});
 
+	test(`${version}: a timed GROUP_FIN applies its gap on a nonzero first Object ID`, async () => {
+		const fx = reading(version);
+		const reader = fx.broadcast.track("video").subscribe({ ranges: [{ start: 1000n, end: 1000n }] });
+		fx.readers.push(reader);
+		const read = reader.recvGroup();
+		const status = await fx.next();
+		expect(await status.reader.u53()).toBe(TrackStatusRequest.id);
+		await TrackStatusRequest.decode(status.reader, version);
+		await status.writer.u53(TrackStatusOk.id);
+		await new TrackStatusOk({
+			largest: { groupId: 2000n, objectId: 0n },
+			properties: { timescale: Timescale.MILLI },
+		}).encode(status.writer, version);
+		const { stream, request } = await fx.fetch();
+		await stream.writer.u53(FetchOk.idFor(version));
+		await new FetchOk({
+			endOfTrack: false,
+			endLocation: { group: 1000n, object: version === Version.DRAFT_18 ? 41n : 40n },
+		}).encode(stream.writer, version);
+		const bytes = await Writer.collect(version, async (writer) => {
+			await writer.u62(request.requestId);
+			await new FetchFrame({ groupFin: true, groupGap: 1n, priority: 0 }).encode(
+				writer,
+				{ group: 1000n, object: 40, first: true },
+				version,
+			);
+			if (version === Version.DRAFT_23) await writer.write(Uint8Array.of(0x80, 0x80));
+		});
+		await fx.subscriber.handleFetch(new Reader(undefined, bytes, version));
+		const group = defined(await read);
+		expect(group.start).toBe(1000n);
+		expect(await group.readFrame()).toBeUndefined();
+		group.close();
+		expect(reader.isSkipped(999n, 1000n)).toBeTrue();
+		expect(fx.closed()).toBeFalse();
+	});
+
 	test(`${version}: a refused TRACK_STATUS fails the read only once every FETCH is refused`, async () => {
 		const fx = reading(version);
 		const video = fx.broadcast.track("video");
@@ -560,5 +624,280 @@ for (const version of VERSIONS) {
 		const refuse = await fx.refuseStatus();
 		await refuse();
 		expect((await read).message).toContain("no status");
+	});
+}
+
+test.each(EVERY_DRAFT)("%s: only a covered, skipped FETCH tail gets a marker", async (_, version) => {
+	const fx = fixture(version);
+	try {
+		const track = defined(fx.broadcast.createTrack("video", { maxAge: null }));
+		for (const key of [2n, 7n, 10n]) writeAt(track, key, "x");
+		// Descending deltas cannot mark higher keys after group 7.
+		const descending = fetchRequest(fx, rangeType(version, [7n, 0n], [9n, 0n]), "descending");
+		expect(await readFetch(fx)).toEqual(ending(version, ["7/0 x", "end 7"]));
+		await descending.task;
+		for (const start of [2n, 7n]) {
+			for (const end of [0n, 6n]) {
+				const request = fetchRequest(fx, rangeType(version, [start, 0n], [9n, end]));
+				const prefix = start === 2n ? ["2/0 x", "end 2", "none 6"] : [];
+				const marker = version === Version.DRAFT_23 || (version === Version.DRAFT_18 && start === 2n);
+				expect(await readFetch(fx, { group: 9n, object: end === 0n ? WHOLE_GROUP : end - 1n })).toEqual(
+					ending(version, [...prefix, "7/0 x", "end 7", ...(marker ? ["none 9"] : [])]),
+				);
+				await request.task;
+				const ok = await fetchOk(request.wire(), version);
+				if (version === Version.DRAFT_23) expect(ok.largest).toBeUndefined();
+				else if (version === Version.DRAFT_18) expect(ok.endLocation).toEqual({ group: 9n, object: end });
+				else expect(ok.endLocation).toEqual({ group: 7n, object: 0n });
+			}
+		}
+	} finally {
+		fx.close();
+	}
+});
+
+test.each(EVERY_DRAFT)("%s: a sparse FETCH waits for the outstanding group", async (_, version) => {
+	const fx = fixture(version);
+	try {
+		const track = defined(fx.broadcast.createTrack("video", { maxAge: null }));
+		using requests = track.requests();
+		// Bound the live request without declaring any keys below the edge skipped.
+		requests.createGroup({ payload: Uint8Array.of(1), timestamp: Timestamp.unscaled(60_800n) }).finish();
+		const request = fetchRequest(fx, rangeType(version, [60_600n, 0n], [60_799n, 0n]));
+		const fill = defined(await requests.requestedFill());
+		const write = (key: bigint) => {
+			const group = defined(fill.accept(key));
+			group.writeFrame({ payload: new TextEncoder().encode("x"), timestamp: Timestamp.unscaled(key) });
+			group.finish();
+		};
+		write(60_600n);
+		requests.skipGroups(60_601n, 60_700n);
+		requests.skipGroups(60_701n, 60_800n);
+		await yieldNow();
+		expect(await request.wire().done()).toBeTrue();
+		expect(fill.isWanted(60_700n)).toBeTrue();
+		write(60_700n);
+		fill.close();
+		const entries = ["60600/0 x", "end 60600", "none 60699", "60700/0 x", "end 60700"];
+		if (version === Version.DRAFT_18 || version === Version.DRAFT_23) entries.push("none 60799");
+		expect(await readFetch(fx)).toEqual(ending(version, entries));
+		await request.task;
+	} finally {
+		fx.close();
+	}
+});
+
+test("draft-18 keeps dense history readable by moq-net 0.22.6", async () => {
+	const fx = fixture(Version.DRAFT_18);
+	try {
+		const track = defined(fx.broadcast.createTrack("video", { maxAge: null }));
+		const keys = Array.from({ length: 8 }, (_, i) => BigInt(i));
+		for (const key of [...keys, 10n]) writeAt(track, key, "x");
+		const request = fetchRequest(fx, rangeType(fx.version, [0n, 0n], [9n, 0n]));
+		expect(await readFetch(fx)).toEqual(keys.map((key) => `${key}/0 x`));
+		await request.task;
+		expect((await fetchOk(request.wire(), fx.version)).endLocation).toEqual({ group: 9n, object: 0n });
+	} finally {
+		fx.close();
+	}
+});
+
+for (const version of [Version.DRAFT_20, Version.DRAFT_22] as const) {
+	for (const [name, end, reason, last = 3n] of [
+		["whole", WHOLE_GROUP, EndOfRange.NonExistent],
+		["truncated", WHOLE_GROUP, EndOfRange.NonExistent, 2n],
+		["partial", 5n, EndOfRange.NonExistent],
+		["large finite", 1n << 53n, EndOfRange.NonExistent],
+		["unknown", WHOLE_GROUP, EndOfRange.Unknown],
+		["EOF", WHOLE_GROUP, undefined],
+	] as const) {
+		test(`${version}: ${name} FETCH coverage proves only explicit whole-group skips`, async () => {
+			const fx = reading(version);
+			const reader = fx.broadcast
+				.track("video")
+				.subscribe({ ranges: [{ start: 0n, end: 3n, order: "ascending" }] });
+			fx.readers.push(reader);
+			const read = reader.recvGroup().catch((error) => error);
+			const status = await fx.next();
+			expect(await status.reader.u53()).toBe(TrackStatusRequest.id);
+			await TrackStatusRequest.decode(status.reader, version);
+			await status.writer.u53(TrackStatusOk.id);
+			await new TrackStatusOk({
+				largest: { groupId: 10n, objectId: 0n },
+				properties: { timescale: Timescale.MILLI },
+			}).encode(status.writer, version);
+			const { stream, request } = await fx.fetch();
+			await stream.writer.u53(FetchOk.idFor(version));
+			await new FetchOk({ endOfTrack: false, endLocation: { group: last, object: end } }).encode(
+				stream.writer,
+				version,
+			);
+			const bytes = await Writer.collect(version, async (writer) => {
+				await writer.u62(request.requestId);
+				if (reason !== undefined)
+					await new FetchEndOfRange({ reason, group: last, object: end }).encode(writer, version);
+			});
+			await fx.subscriber.handleFetch(new Reader(undefined, bytes, version));
+			await read;
+			expect(reader.isSkipped(0n, last)).toBe(reason === EndOfRange.NonExistent);
+			expect(reader.isSkipped(last, last + 1n)).toBe(reason === EndOfRange.NonExistent && end === WHOLE_GROUP);
+			if (last === 2n) expect(reader.isSkipped(3n, 4n)).toBeFalse();
+			expect(fx.closed()).toBeFalse();
+		});
+	}
+}
+
+test.each(["complete", "revoke"])("TRACK_ENDED leaves a pending history FETCH to %s", async (action) => {
+	const version = Version.DRAFT_22;
+	const grant = new Signal<Grant | undefined>(undefined);
+	const fx = reading(version, grant);
+	const reader = fx.broadcast.track("video").subscribe({ ranges: [{ start: 0n, order: "ascending" }] });
+	fx.readers.push(reader);
+	const latest = reader.recvGroup();
+	const live = await fx.next();
+	expect(await live.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(live.reader, version);
+	await live.writer.u53(SubscribeOk.id);
+	await new SubscribeOk({ trackAlias: 1n, largest: { groupId: 1n, objectId: 0n } }).encode(live.writer, version);
+
+	const header = new Group({
+		trackAlias: 1n,
+		groupId: 1n,
+		subGroupId: 0n,
+		publisherPriority: 0,
+		flags: {
+			hasExtensions: false,
+			hasSubgroup: false,
+			hasSubgroupObject: false,
+			hasEnd: false,
+			hasPriority: true,
+			firstObject: true,
+		},
+	});
+	const head = await Writer.collect(version, async (writer) => {
+		await new Frame({ payload: Uint8Array.of(1) }).encode(writer, header.flags, version);
+		await new Frame().encode(writer, header.flags, version);
+	});
+	await fx.subscriber.handleGroup(header, new Reader(undefined, head, version));
+	const group = defined(await latest);
+	expect(group.start).toBe(1n);
+	group.close();
+
+	// Wait for the FETCH to go out, then finish the live stream before answering it.
+	const history = reader.recvGroup();
+	const { stream, request } = await fx.fetch();
+	await live.writer.u53(PublishDone.id);
+	await new PublishDone({ statusCode: PublishDoneStatus.TRACK_ENDED, streamCount: 1n, reasonPhrase: "" }).encode(
+		live.writer,
+		version,
+	);
+	expect(await live.reader.done()).toBeTrue();
+	expect(reader.closed.peek()).toBeUndefined();
+	if (action === "revoke") {
+		grant.set({ publish: new Path.Prefixes(), subscribe: new Path.Prefixes() });
+		await expect(history).rejects.toThrow("unauthorized");
+	} else {
+		await stream.writer.u53(FetchOk.idFor(version));
+		await new FetchOk({ endOfTrack: false, endLocation: { group: 0n, object: 0n } }).encode(stream.writer, version);
+		const bytes = await Writer.collect(version, async (writer) => {
+			await writer.u62(request.requestId);
+			await new FetchFrame({ payload: Uint8Array.of(0), priority: 0 }).encode(
+				writer,
+				{ group: 0n, object: 0, first: true },
+				version,
+			);
+		});
+		await fx.subscriber.handleFetch(new Reader(undefined, bytes, version));
+		const first = defined(await history);
+		expect(first.start).toBe(0n);
+		first.close();
+		expect(await reader.recvGroup()).toBeUndefined();
+		expect(await reader.closed).toBeNull();
+	}
+	expect(fx.closed()).toBeFalse();
+});
+
+async function twoHops(alpn: string, count: number) {
+	const url = new URL("https://localhost:4443/test");
+	const path = Path.from("room");
+	const hop = async (source: OriginProducer) => {
+		const pair = createMockTransportPair(alpn);
+		const [client, server] = await Promise.all([
+			connect({ url, transport: pair.client }),
+			accept({ url, transport: pair.server, publish: source.consume() }),
+		]);
+		const copy = wireOf(client).consume(path);
+		onTestFinished(() => {
+			copy.close();
+			client.close();
+			server.close();
+		});
+		return copy;
+	};
+	const origin = new OriginProducer();
+	const relay = new OriginProducer();
+	const { broadcast } = origin.route(path);
+	const track = defined(broadcast.createTrack("video", { maxAge: null, timescale: Timescale.MILLI }));
+	const starts = Array.from({ length: count }, (_, i) => 60_000 + 200 * i);
+	const frame = (ms: number) => ({ timestamp: Timestamp.fromMillis(ms), payload: Uint8Array.of(1) });
+	for (const start of starts) {
+		const group = track.appendGroup(frame(start));
+		group.writeFrame(frame(start + 40));
+		group.finishAt(BigInt(start + 200));
+	}
+	track.finish();
+	const copy = await hop(origin);
+	const claim = relay.claim(path);
+	onTestFinished(() => {
+		claim.close();
+		relay.close();
+		origin.close();
+	});
+	void (async () => {
+		for await (const req of claim.requested()) req.serve(copy.clone());
+	})();
+	return { copy, starts, watch: () => hop(relay) };
+}
+
+test.each(EVERY_DRAFT)("%s: a cold relay serves the head of a latest-only join", async (alpn) => {
+	const { watch } = await twoHops(alpn, 5);
+	const viewer = await watch();
+	const reader = viewer.track("video").subscribe({ ranges: [{ start: { live: { min: null } } }] });
+	onTestFinished(() => reader.close());
+	const group = defined(await reader.recvGroup());
+	expect(group.start).toBe(60_800n);
+	expect((await group.readFrame())?.timestamp.value).toBe(60_800);
+	expect((await group.readFrame())?.timestamp.value).toBe(60_840);
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
+	expect(await reader.recvGroup()).toBeUndefined();
+});
+
+for (const alpn of [ALPN_07, ALPN.DRAFT_18, ALPN.DRAFT_22, ALPN.DRAFT_23]) {
+	test.each([5, 200])(`${alpn}: sparse history crosses two hops (%i groups)`, async (count) => {
+		const { copy, starts, watch } = await twoHops(alpn, count);
+		if (alpn === ALPN.DRAFT_22) {
+			const warm = copy.track("video").subscribe({ ranges: [{ start: { live: { min: null } } }] });
+			const last = BigInt(defined(starts.at(-1)));
+			const head = defined(await warm.recvGroup());
+			expect(head.start).toBe(last);
+			head.close();
+			expect(await warm.recvGroup()).toBeUndefined();
+			expect(warm.isSkipped(last - 199n, last)).toBeTrue();
+			warm.close();
+		}
+		const viewer = await watch();
+		const reader = viewer.track("video").subscribe({ ranges: [{ order: "ascending" }] });
+		onTestFinished(() => reader.close());
+		const ordered = reader.ordered();
+		for (const start of starts) {
+			const item = defined(await ordered.nextItem());
+			if (item.kind !== "group") throw new Error(`gap before ${start}`, { cause: item });
+			expect(item.group.start).toBe(BigInt(start));
+			for (const ms of [start, start + 40]) expect((await item.group.readFrame())?.timestamp.value).toBe(ms);
+			expect(await item.group.readFrame()).toBeUndefined();
+			item.group.close();
+		}
+		expect(await ordered.nextItem()).toBeUndefined();
 	});
 }

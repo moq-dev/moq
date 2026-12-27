@@ -15,6 +15,7 @@ import type { Consumer as GroupConsumer } from "./group.ts";
 import type { WireRoute } from "./hop.ts";
 import type * as Identity from "./identity.ts";
 import type { MessageLocation } from "./ietf/parameters.ts";
+import type { KeptRead } from "./internal.ts";
 import type { Lister, Tracks } from "./listing.ts";
 import type * as origin from "./origin.ts";
 import type * as Path from "./path.ts";
@@ -76,9 +77,9 @@ export interface Broadcast {
 	/**
 	 * The track's properties, or `undefined` when its source has no track of the name; `hold` keeps
 	 * the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the
-	 * answer abandons the lookup.
+	 * answer abandons the lookup. For a pending read, hold a copy that can serve it.
 	 */
-	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info | undefined>;
+	resolveTrackInfo(name: string, hold?: AbortSignal, read?: KeptRead): Promise<track.Info | undefined>;
 	/** The largest cached wire object, including a timed group's end when known. */
 	largest(name: string, timescale?: Timescale): MessageLocation | undefined;
 	/**

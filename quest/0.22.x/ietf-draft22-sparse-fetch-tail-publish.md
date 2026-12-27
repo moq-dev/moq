@@ -4,10 +4,6 @@
 
 A cold two-hop `moq-transport-22` relay delivers every retained group of a sparse timed track in order. A standalone FETCH carries the publisher's proof of the empty tail even when the live join has yet to supply `PRIOR_GROUP_ID_GAP`.
 
-## Required
-
-- [/quest/0.22.0/ietf-two-hop-sparse-fetch-tail.md](/quest/0.22.0/ietf-two-hop-sparse-fetch-tail.md)
-
 ## Plan
 
 Enable Step 1's trailing marker on draft-20/22 Rust and JS publishers. Decide coverage before sending `FETCH_OK` in `rs/moq-net/src/ietf/publisher/respond.rs` and `js/net/src/ietf/fetch_serve.ts`. Require all of the following for a standalone FETCH.

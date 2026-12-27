@@ -465,7 +465,20 @@ impl FetchOpen {
 			Ok(write) => write.ending(tail),
 			Err(err) => return self.reject(&err, &err.to_string()),
 		};
-		let write = FetchRangeWrite::new(&track, range, below, Some(last), Some(feed), version, priority);
+		// Only draft-18 and draft-23 answer through the requested end. Keep the inclusive
+		// draft-20/22 answer at the actual group until released readers accept WHOLE_GROUP.
+		let mut served = range;
+		// In descending order the skipped higher keys would have to precede the group.
+		if !joined
+			&& !self.descending
+			&& !end_of_track
+			&& largest.is_none()
+			&& key < requested.group
+			&& (!draft20 || ietf::FetchObject::has_group_end(version))
+		{
+			served.end = requested;
+		}
+		let write = FetchRangeWrite::new(&track, served, below, Some(last), Some(feed), version, priority);
 
 		// FETCH_OK through draft-22, never REQUEST_OK: section 5.2 allows exactly one FETCH_OK
 		// or REQUEST_ERROR in answer to a FETCH, and REQUEST_OK's own definition lists the
@@ -812,14 +825,13 @@ pub(super) struct FetchRangeWrite {
 	pub(in crate::ietf::publisher) current: Option<FetchGroupWrite>,
 	/// The group of the stream's prior entry, which the next one's Group ID counts from.
 	pub(in crate::ietf::publisher) prior: Option<u64>,
+	/// Whether the prefix already needed an End of Non-Existent Range.
+	sparse: bool,
 	/// What the last group written left of its budget, so many short groups yield as one long one does.
 	budget: kio::coop::Budget,
 }
 
 impl FetchRangeWrite {
-	/// An End of Range's Object ID through the end of its group: the largest a varint spells.
-	const WHOLE_GROUP: u64 = (1 << 62) - 1;
-
 	pub(in crate::ietf::publisher) fn new(
 		track: &track::Consumer,
 		range: FetchRange,
@@ -842,6 +854,7 @@ impl FetchRangeWrite {
 			_feed: feed,
 			current: None,
 			prior: None,
+			sparse: false,
 			budget: kio::coop::Budget::new(32),
 		}
 	}
@@ -878,6 +891,7 @@ impl FetchRangeWrite {
 			true => ietf::FetchObject::END_OF_NON_EXISTENT_RANGE,
 			false => ietf::FetchObject::END_OF_UNKNOWN_RANGE,
 		};
+		self.sparse |= reason == ietf::FetchObject::END_OF_NON_EXISTENT_RANGE;
 		let group = key - 1;
 		// Draft-23 spells it against the prior entry (section 11.4.2.1).
 		let wire = match self.prior.filter(|_| ietf::FetchObject::has_group_end(self.version)) {
@@ -887,7 +901,10 @@ impl FetchRangeWrite {
 		stream.buffer(&ietf::FetchObject::EndOfRange {
 			reason,
 			group: wire,
-			object: Self::WHOLE_GROUP,
+			object: self
+				.range
+				.until(group)
+				.map_or(ietf::FetchObject::WHOLE_GROUP, |until| until - 1),
 		})?;
 		self.prior = Some(group);
 		self.next = key;
@@ -901,15 +918,24 @@ impl FetchRangeWrite {
 	) -> Poll<Result<(), Error>> {
 		loop {
 			if let Some(write) = &mut self.current {
-				ready!(write.poll(waiter, stream))?;
-				if self.next >= self.end {
-					return Poll::Ready(Ok(()));
-				}
+				ready!(write.poll(waiter, stream, &self.track))?;
 				// A group that wrote no object leaves the prior entry where it was.
 				if write.prior.is_some() {
 					self.prior = Some(write.key);
 				}
 				self.budget = write.budget.clone();
+				if write.key == self.below_end {
+					// A marker after a silent group would skip that group too. Released draft-18
+					// readers reject markers, so keep dense prefixes free of them.
+					if self.next < self.end
+						&& write.prior.is_some()
+						&& (self.sparse || ietf::FetchObject::has_group_end(self.version))
+						&& self.end - self.next <= self.track.skipped_below(self.end)
+					{
+						self.mark(stream, self.end)?;
+					}
+					return stream.poll_flush(waiter);
+				}
 				self.current = None;
 			}
 			let found = match &mut self.below {
@@ -942,7 +968,7 @@ impl FetchRangeWrite {
 						return Poll::Ready(Ok(()));
 					};
 					self.mark(stream, last.key)?;
-					self.next = self.end;
+					self.next = last.key + 1;
 					last
 				}
 			};

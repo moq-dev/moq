@@ -77,6 +77,7 @@ import {
 	Frame,
 	Group as GroupMessage,
 	timestampObjectId,
+	WHOLE_GROUP,
 } from "./object.ts";
 import { type MessageLocation, Parameters } from "./parameters.ts";
 import type { PeerSetup } from "./peer.ts";
@@ -943,7 +944,12 @@ export class Publisher {
 			// group with no gap and no overlap. A timed track's Object IDs are timestamp offsets
 			// whether or not the request asked for track properties, so an Object ID names one frame.
 			const timescale = info.timescale ?? undefined;
-			const edge = liveEdge(track, timescale);
+			// An unfiltered stream carries the entire head itself. A joining FETCH or a fill
+			// needs a head we can serve now, even if the upstream already named a newer object.
+			const edge =
+				msg.filter.kind === "unfiltered" && !msg.fill
+					? reportedEdge(track, timescale)
+					: liveEdge(track, timescale);
 			const fill =
 				msg.fill && msg.forward && Filter.isDraft20(version)
 					? fillRange(msg.fill, msg.filter, edge.largest)
@@ -1567,15 +1573,17 @@ export class Publisher {
 
 			// Object 0 names the keys just below this group the track declared skipped, a
 			// best-effort drop signal; a stream starting past object 0 carries no object 0.
-			const groupGap = slice.skip === 0n ? hooks.skippedBelow(track, group.start) : 0n;
+			// The relay may still be waiting for the head carrying the gap.
+			const canHaveGap = slice.skip === 0n && group.start > 0n;
+			const groupGap = () => (canHaveGap ? hooks.skippedBelow(track, group.start) : 0n);
 			const header = new GroupMessage({
 				trackAlias: requestId,
 				groupId: group.start,
 				subGroupId: 0n,
 				publisherPriority,
 				flags: {
-					// A timed track may emit TIMESTAMP_TIE on any frame, so carry extension lengths.
-					hasExtensions: groupGap > 0n || timescale !== undefined,
+					// A timed frame can carry TIMESTAMP_TIE. Object 0 can learn its gap after this header.
+					hasExtensions: timescale !== undefined || group.frameCount === 0 || canHaveGap,
 					hasSubgroup: false,
 					hasSubgroupObject: false,
 					// A FIN never claims the group's end: an explicit END_OF_GROUP does, once the
@@ -1665,7 +1673,7 @@ export class Publisher {
 
 					// A frame written in pieces streams its payload after the header.
 					const chunks = read.chunks;
-					const gap = read.index === 0 ? groupGap : undefined;
+					const gap = read.index === 0 ? groupGap() : undefined;
 					const obj = chunks?.size
 						? new Frame({ streamed: chunks.size, groupGap: gap, tie })
 						: new Frame({ payload: chunks ? new Uint8Array(0) : read.frame.payload, groupGap: gap, tie });
@@ -1684,7 +1692,7 @@ export class Publisher {
 							payload: new Uint8Array(0),
 							groupFin: true,
 							tie,
-							groupGap: group.frameCount === 0 ? groupGap : undefined,
+							groupGap: group.frameCount === 0 ? groupGap() : undefined,
 						});
 						await send(() => fin.encode(stream, header.flags, this.#session.version, delta));
 						priorObject = id;
@@ -1896,6 +1904,7 @@ export class Publisher {
 				await this.#writeFetchGroup({
 					out,
 					group,
+					track: cache,
 					slice: groupSlice(fill, group.start),
 					timescale,
 					cancelled: given.signal,
@@ -2011,7 +2020,19 @@ export class Publisher {
 				const bounds = fetchBounds(type);
 				if ("condition" in bounds) return request.refuse("fetch", bounds);
 				const wire = wireOf(await this.#resolve(name, stop.signal));
-				const found = await wire.resolveTrackInfo(type.trackName, stop.signal);
+				// A released copy can answer metadata from the head alone. For a range, hold
+				// that copy only if it can also serve the requested history.
+				const found = await wire.resolveTrackInfo(
+					type.trackName,
+					stop.signal,
+					"start" in bounds && bounds.start.group !== bounds.end.group
+						? {
+								kind: "subscribe",
+								ranges: [{ start: bounds.start.group, end: bounds.end.group }],
+								placed: new Map([[0, bounds.start.group]]),
+							}
+						: undefined,
+				);
 				if (found === undefined) throw new NotFound(`track ${type.trackName}`);
 				info = found;
 				source = wire.cached?.(type.trackName);
@@ -2082,6 +2103,7 @@ export class Publisher {
 				await this.#writeFetchGroup({
 					out,
 					group,
+					track: join?.track ?? source,
 					timescale: info.timescale ?? undefined,
 					cancelled: signal,
 					slice: {
@@ -2090,6 +2112,26 @@ export class Publisher {
 					},
 					tail: result.complete ? result.endOfTrack : undefined,
 				});
+				// Draft-20/22 still answer only through the actual last group. On draft-18
+				// released readers reject markers, so keep dense prefixes free of them.
+				const asked = selection.end;
+				if (
+					source &&
+					msg.groupOrder !== "descending" &&
+					!result.endOfTrack &&
+					!result.largest &&
+					key < asked.group &&
+					(isDraft23(version) || (!Filter.isDraft20(version) && out.sparse)) &&
+					out.wrote(key) &&
+					asked.group - key <= hooks.fetchState(source).skippedBelow(asked.group + 1n)
+				) {
+					await out.missing(
+						asked.group,
+						EndOfRange.NonExistent,
+						signal,
+						asked.object === 0n ? WHOLE_GROUP : asked.object - 1n,
+					);
+				}
 				stream.close();
 				// Release the read at the cap, but keep judging Max Age until FIN is acknowledged.
 				group.close();
@@ -2188,6 +2230,7 @@ export class Publisher {
 						group,
 						timescale: info.timescale ?? undefined,
 						cancelled: given.signal,
+						track: source,
 						slice: { skip: group.start === start.group ? start.object : 0n },
 						tail: false,
 					});
@@ -2208,6 +2251,7 @@ export class Publisher {
 	 */
 	async #writeFetchGroup({
 		out,
+		track,
 		group,
 		slice,
 		timescale,
@@ -2217,11 +2261,19 @@ export class Publisher {
 		/** For a complete FETCH, whether the end is also the track's. */
 		tail?: boolean;
 		out: FetchWriter;
+		track?: TrackProducer | TrackSubscriber;
 		group: group.Consumer;
 		slice: GroupSlice;
 		timescale?: Timescale;
 		cancelled: AbortSignal;
 	}): Promise<void> {
+		// A join can start before Object 0 arrives. Sample its gap only as we write it.
+		const gap = (ordinal: number) => {
+			if (!track || ordinal !== 0 || slice.skip !== 0n) return;
+			return track instanceof TrackProducer
+				? hooks.fetchState(track).skippedBelow(group.start)
+				: hooks.skippedBelow(track, group.start);
+		};
 		let next = slice.skip;
 		const from =
 			timescale && slice.skip
@@ -2250,7 +2302,7 @@ export class Publisher {
 				if (ids && group.end !== undefined) {
 					const { id, tie } = ids.finish(group.end);
 					if (id >= slice.skip && (slice.until === undefined || id < slice.until))
-						await out.object(group.start, undefined, cancelled, id, tie);
+						await out.object(group.start, undefined, cancelled, id, tie, gap(group.frameCount));
 				}
 				break;
 			}
@@ -2260,7 +2312,7 @@ export class Publisher {
 			next = oid + 1n;
 			if (slice.until !== undefined && oid >= slice.until) break;
 			if (oid < slice.skip) continue;
-			await out.object(group.start, frame, cancelled, oid, tie);
+			await out.object(group.start, frame, cancelled, oid, tie, gap(frame.index));
 		}
 		if (tail !== undefined) await out.end(group.start, tail, cancelled);
 	}
@@ -3174,9 +3226,6 @@ interface ServeRange {
 	end?: EndLocation;
 }
 
-// An End of Range's Object ID through the end of its group: the largest a varint spells.
-const WHOLE_GROUP = (1n << 62n) - 1n;
-
 // Only frame ordinals and stream ranks are numbers. Timed Object IDs and
 // their exclusive filter bounds can exceed the safe integer range.
 function frameBound(object: bigint): number {
@@ -3191,6 +3240,7 @@ class FetchWriter {
 	readonly #priority: number;
 	/** The entry the next one's IDs count from: an object, or an End of Range naming a whole group. */
 	#prior?: { group: bigint; object?: bigint };
+	sparse = false;
 
 	constructor({ stream, version, priority }: { stream: Writer; version: IetfVersion; priority: number }) {
 		this.stream = stream;
@@ -3205,10 +3255,12 @@ class FetchWriter {
 		stop: AbortSignal,
 		object: bigint,
 		tie?: bigint,
+		groupGap?: bigint,
 	): Promise<void> {
 		const chunks = read?.chunks;
 		const obj = new FetchFrame({
 			groupFin: !read,
+			groupGap,
 			payload: chunks ? undefined : read?.frame.payload,
 			streamed: chunks?.size || undefined,
 			priority: this.#priority,
@@ -3232,19 +3284,24 @@ class FetchWriter {
 		this.#prior = { group: key, object };
 	}
 
-	/** Leave out every group after the prior entry, through `group`, for `reason`. */
-	async missing(group: bigint, reason: EndOfRange, stop: AbortSignal): Promise<void> {
+	/** A marker after a silent group would skip that group too. */
+	wrote(key: bigint): boolean {
+		return this.#prior?.group === key && this.#prior.object !== undefined;
+	}
+
+	/** Leave out the range after the prior entry through the given inclusive Location. */
+	async missing(group: bigint, reason: EndOfRange, stop: AbortSignal, object = WHOLE_GROUP): Promise<void> {
 		// Draft-23 spells it against the prior entry (section 11.4.2.1).
 		const base = isDraft23(this.#version) ? (this.#prior?.group ?? 0n) : 0n;
-		const range = new FetchEndOfRange({ reason, group: group - base, object: WHOLE_GROUP });
+		const range = new FetchEndOfRange({ reason, group: group - base, object });
 		await untilAborted(range.encode(this.stream, this.#version), stop);
+		this.sparse ||= reason === EndOfRange.NonExistent;
 		this.#prior = { group };
 	}
 
 	/** End group `key`, and with `track` the track, if the group wrote an object. */
 	async end(key: bigint, track: boolean, signal: AbortSignal) {
-		if (this.#prior?.group === key && this.#prior.object !== undefined && isDraft23(this.#version))
-			await untilAborted(encodeFetchEnd(this.stream, track), signal);
+		if (this.wrote(key) && isDraft23(this.#version)) await untilAborted(encodeFetchEnd(this.stream, track), signal);
 	}
 }
 
@@ -3467,7 +3524,23 @@ class TimedIds {
 	}
 }
 
-/** Snapshot the live edge of a track, in moq-timestamp Object IDs at `timescale` when set. */
+function reportedEdge(track: TrackSubscriber, timescale: Timescale | undefined): LiveEdge {
+	const cached = liveEdge(track, timescale);
+	const reported = hooks.peekLargest(track).reported;
+	if (!reported) return cached;
+	// The upstream can name an object before its joining FETCH arrives. Relay that exact
+	// location so the next hop can ask for the history below it.
+	const { groupId: group, objectId: object } = reported;
+	const held = cached.largest;
+	if (held && (held.group > group || (held.group === group && held.object >= object))) return cached;
+	return {
+		latest: max(cached.latest ?? group, group),
+		largest: { group, object },
+		next: { group, object: object + 1n },
+	};
+}
+
+/** Snapshot the live edge held in the cache, in timestamp Object IDs on a timed track. */
 function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): LiveEdge {
 	const latest = hooks.latestKey(track);
 	const largest = hooks.objectLargest(track);

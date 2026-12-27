@@ -1677,6 +1677,12 @@ impl FillGroups {
 			.drop_groups(&owed, Error::Stream(StreamError::Skip), super::Hole::Skip);
 	}
 
+	/// A received object's preceding gap can reach outside this fill's owed run.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn skip_received(&self, groups: ops::Range<u64>) {
+		super::producer::Writer(&self.inner.state, None).skip_received(groups);
+	}
+
 	/// Poll until no reader waits on this fill: it is withdrawn, so stop serving it.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_withdrawn(&self, waiter: &kio::Waiter) -> Poll<()> {

@@ -440,6 +440,7 @@ pub(super) struct FetchObjectInfo<'a> {
 	/// The track's Publisher Priority on the wire, which the first object states for all.
 	pub(in crate::ietf::publisher) priority: u8,
 	pub(in crate::ietf::publisher) inflated: Option<u64>,
+	pub(in crate::ietf::publisher) group_gap: Option<u64>,
 	/// `None` preserves relayed properties verbatim; `Some(tie)` rewrites/strips `TIMESTAMP_TIE`.
 	pub(in crate::ietf::publisher) tie: Option<Option<u64>>,
 	pub(in crate::ietf::publisher) version: Version,

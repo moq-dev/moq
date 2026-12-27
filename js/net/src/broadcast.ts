@@ -401,9 +401,10 @@ async function resolveTrackInfo(
 	name: string,
 	hold?: AbortSignal,
 	meta = false,
+	read: KeptRead = { kind: "info" },
 ): Promise<track.Info | undefined> {
 	hold?.throwIfAborted();
-	const { producer, requested } = logical(state, name, meta, { kind: "info" });
+	const { producer, requested } = logical(state, name, meta, read);
 	const lookups = state.lookups.get(producer);
 	if (lookups && requested) lookups.opened = true;
 	const unhold = hooks.holdTrack(producer);
@@ -580,7 +581,7 @@ function metaView(state: BroadcastState, view: Produced): () => Broadcast | unde
 	const meta: Produced = {
 		...view,
 		subscribe: (name, options, audience) => subscribe(state, name, options, true, audience),
-		resolveTrackInfo: (name, hold) => resolveTrackInfo(state, name, hold, true),
+		resolveTrackInfo: (name, hold, read) => resolveTrackInfo(state, name, hold, true, read),
 		largest: (name) => largest(state, name, true),
 		fetchGroup: (name, key, options) => fetchGroup(state, name, key, options, true),
 	};
@@ -607,6 +608,7 @@ function adopt(state: BroadcastState, producer: track.Producer, info: track.Info
 	});
 }
 
+let consumerClosers: (consumer: Consumer) => BroadcastState["closers"];
 let makeDemand: (state: BroadcastState, filter?: (name: string) => boolean) => Demand;
 
 /**
@@ -657,7 +659,7 @@ export class Producer {
 			localDatagrams: !this.#state.unheld,
 			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options, audience) => subscribe(this.#state, name, options, false, audience),
-			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
+			resolveTrackInfo: (name, hold, read) => resolveTrackInfo(this.#state, name, hold, false, read),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
 			cached: (name) => lookup(this.#state, name),
 			fetchGroup: (name, key, options) => fetchGroup(this.#state, name, key, options),
@@ -674,8 +676,8 @@ export class Producer {
 	}
 
 	static {
-		hooks.onClosed = (producer, fn) => {
-			const closers = producer.#state.closers;
+		hooks.onClosed = (target, fn) => {
+			const closers = target instanceof Producer ? target.#state.closers : consumerClosers(target);
 			closers.add(fn);
 			return () => closers.delete(fn);
 		};
@@ -895,7 +897,7 @@ export class Consumer {
 			localDatagrams: !this.#state.unheld,
 			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options, audience) => subscribe(this.#state, name, options, false, audience),
-			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
+			resolveTrackInfo: (name, hold, read) => resolveTrackInfo(this.#state, name, hold, false, read),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
 			cached: (name) => lookup(this.#state, name),
 			fetchGroup: (name, key, options) => fetchGroup(this.#state, name, key, options),
@@ -925,6 +927,7 @@ export class Consumer {
 			target.#unlisted = true;
 		};
 		hooks.unlisted = (target) => target.#unlisted;
+		consumerClosers = (target) => target.#state.closers;
 		hooks.endBroadcast = (target) => closeState(target.#state);
 		hooks.serveMeta = (target) => {
 			target.#state.meta = true;
@@ -932,12 +935,12 @@ export class Consumer {
 		hooks.billBroadcast = (target, edges) => {
 			target.#state.edges = edges;
 		};
-		hooks.resolveHeld = (target, name, hold) => {
+		hooks.resolveHeld = (target, name, hold, read) => {
 			const state = target.#state;
 			if (state.closed.peek() !== undefined) return undefined;
 			const producer = lookup(state, name);
 			if (!producer || !hooks.acceptedInfo(producer)) return undefined;
-			return resolveTrackInfo(state, name, hold);
+			return resolveTrackInfo(state, name, hold, false, read);
 		};
 	}
 

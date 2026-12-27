@@ -1,6 +1,6 @@
 import { race, Signal } from "@moq/signals";
 import { error, NotFound, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "../error.ts";
-import { type FillGroups, fillChanged, wantedRuns } from "../fill.ts";
+import { type FillGroups, fillChanged, skipGroups, wantedRuns } from "../fill.ts";
 import type * as group from "../group.ts";
 import { hooks } from "../internal.ts";
 import { receiveFrame, skipPayload } from "../payload.ts";
@@ -8,8 +8,28 @@ import type { Cursor, Reader } from "../stream.ts";
 import type { Timescale } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
-import { decodeFetchObject, EndOfRange, hasGroupEnd, objectDeltaBias, objectTime } from "./object.ts";
+import { decodeFetchObject, EndOfRange, hasGroupEnd, objectDeltaBias, objectTime, WHOLE_GROUP } from "./object.ts";
 import type { IetfVersion } from "./version.ts";
+
+/**
+ * Skip the `gap` keys just below the group at `key`, as an object's Prior Group ID Gap says
+ * none of them will ever exist, through the path a lite SUBSCRIBE_SKIP takes. Best effort: a
+ * publisher that sends none leaves those keys to arrive or be given up.
+ */
+export function skipPrior(track: track.Producer, key: bigint, gap: bigint): void {
+	if (gap > key) {
+		throw new StreamError(StreamCode.MalformedTrack, {
+			message: `Prior Group ID Gap ${gap} reaches below group 0 from group ${key}`,
+		});
+	}
+	// A group that arrived was produced after all: it keeps the group, and the session goes on.
+	const [cached] = hooks.skipTrackGroups(track, key - gap, key);
+	if (cached) {
+		console.warn(
+			`protocol error: a Prior Group ID Gap of ${gap} at group ${key} covers group ${cached.start}, which arrived; keeping it`,
+		);
+	}
+}
 
 // The first Object ID past the safe range: no fetched object can carry it, so an End of Range
 // reaching it leaves nothing to follow in its group.
@@ -20,7 +40,7 @@ export class RangeFetch {
 	readonly fill: FillGroups;
 	readonly first: bigint;
 	readonly last: bigint;
-	readonly bound?: number;
+	readonly bound?: bigint;
 	readonly #track: track.Producer;
 	readonly #timescale?: Timescale;
 	readonly #version: IetfVersion;
@@ -39,7 +59,7 @@ export class RangeFetch {
 		track: track.Producer;
 		timescale?: Timescale;
 		last: bigint;
-		bound?: number;
+		bound?: bigint;
 		requireGroupEnd: boolean;
 		version: IetfVersion;
 	}) {
@@ -150,9 +170,9 @@ export class RangeFetch {
 						throw new ProtocolViolation("an End of Range continues a group past its End of Group");
 					ended = false;
 					if (
-						group < (prior ?? this.first) ||
+						(group < this.#next && this.#current?.key !== group) ||
 						group > this.last ||
-						(this.bound !== undefined && group === this.last && at >= BigInt(this.bound))
+						(this.bound !== undefined && group === this.last && at >= this.bound)
 					)
 						throw new ProtocolViolation("End of Range is outside FETCH_OK's range");
 					if (this.#current?.key === group) {
@@ -161,10 +181,14 @@ export class RangeFetch {
 						trailing = true;
 					} else {
 						this.#closeGroup();
-						if (object.reason === EndOfRange.NonExistent) this.fill.dropGroups(this.#next, group);
-						else this.fill.refuseGroups(this.#next, group, new NotFound("FETCH range unavailable"));
-						this.fill.refuseGroups(group, group + 1n, new NotFound("FETCH omitted a group prefix"));
-						this.#current = { key: group };
+						// Even a marker at FETCH_OK's bound leaves later timed objects possible.
+						if (object.reason === EndOfRange.NonExistent) {
+							const end = at === WHOLE_GROUP ? group + 1n : group;
+							skipGroups(this.fill, this.#next, end);
+							this.#next = end;
+						}
+						if (this.#next <= group)
+							this.fill.refuseGroups(this.#next, group + 1n, new NotFound("FETCH range unavailable"));
 						this.#next = group + 1n;
 					}
 					prior = group;
@@ -195,7 +219,8 @@ export class RangeFetch {
 					object.group === undefined ? prior : prior === undefined ? object.group : prior + object.group + 1n;
 				if (key === undefined || key > 0xffff_ffff_ffff_ffffn)
 					throw new ProtocolViolation("invalid FETCH Group ID");
-				if (this.#current?.key !== key) {
+				const firstObject = this.#current?.key !== key;
+				if (firstObject) {
 					this.#open(key);
 					// FETCH sends the whole group. Count frames, since timed Object IDs can skip ticks.
 					frame = 0;
@@ -214,8 +239,9 @@ export class RangeFetch {
 				// A timed track's Object IDs are timestamp offsets, which skip ticks; an untimed
 				// track's are dense.
 				if (this.#timescale === undefined && id !== next) throw new Error("FETCH object gap is unsupported");
-				if (key === this.last && this.bound !== undefined && id >= this.bound)
+				if (key === this.last && this.bound !== undefined && BigInt(id) >= this.bound)
 					throw new ProtocolViolation("FETCH continued past FETCH_OK's End Location");
+				if (firstObject && object.groupGap) skipPrior(this.#track, key, object.groupGap);
 				const producer = this.#current?.producer;
 				if (object.groupFin) {
 					if (!this.#timescale)

@@ -271,3 +271,86 @@ async fn a_later_join_reads_the_history_an_earlier_one_left_out() {
 		}
 	}
 }
+
+/// The live join and the historical FETCH run independently. A cold relay can ask
+/// for the prefix before it learns the skip below the live group from Object 0.
+#[kio::test]
+async fn sparse_history_crosses_two_hops() {
+	for wire in [
+		"moq-lite-07",
+		"moq-transport-18",
+		"moq-transport-23",
+		"moq-transport-22",
+	] {
+		for count in [5, 200] {
+			let version = wire.parse().unwrap();
+			let (publisher, relay, viewer) = (origin(1), origin(2), origin(3));
+			let route = publisher.route("vod", origin::RouteOptions::hidden()).unwrap();
+			let info = track::Info::default()
+				.with_timescale(moq_net::Timescale::MILLI)
+				.with_max_age(None);
+			let source = route.broadcast().create_track("video", info).unwrap();
+			let starts = (0..count).map(|i| 60_000 + i * 200);
+			for key in starts.clone() {
+				let mut group = source.append_group(frame(key)).unwrap();
+				group.write_frame(frame(key + 40)).unwrap();
+				group.finish_at(key + 200).unwrap();
+			}
+			let _finished = source.finish().unwrap();
+			route.announce().unwrap();
+			let _upstream = peer(version, &publisher, &relay).await;
+			let _downstream = peer(version, &relay, &viewer).await;
+			if wire == "moq-transport-22" {
+				// Until draft-22 publishers extend FETCH_OK, the join fill alone tells
+				// the relay that the group preceding the latest is separated by a skip.
+				let copy = relay
+					.consume()
+					.follow("vod", None)
+					.unwrap()
+					.available()
+					.await
+					.unwrap()
+					.unwrap();
+				let latest = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
+				let mut warm = copy.track("video").unwrap().subscribe(latest).await.unwrap().ordered();
+				let last = starts.clone().next_back().unwrap();
+				assert_eq!(warm.next_group().await.unwrap().unwrap().start, last);
+				assert!(warm.next_group().await.unwrap().is_none());
+				assert!(warm.is_skipped(last - 199..last));
+			}
+			let remote = viewer
+				.consume()
+				.follow("vod", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+			let history = Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]);
+			let mut reader = remote
+				.track("video")
+				.unwrap()
+				.subscribe(history)
+				.await
+				.unwrap()
+				.ordered();
+			for key in starts {
+				let item = kio::clock::timeout(TIMEOUT, reader.next_item()).await.unwrap().unwrap();
+				let mut group = match item {
+					Some(track::Item::Group(group)) => group,
+					Some(track::Item::Gap { range, error, .. }) => panic!("{wire} {count}: gap {range:?}: {error}"),
+					_ => panic!("{wire} {count}: missing {key}"),
+				};
+				assert_eq!(group.start, key, "{wire} {count}");
+				for at in [key, key + 40] {
+					assert_eq!(
+						group.read_frame().await.unwrap().unwrap().timestamp,
+						frame(at).timestamp
+					);
+				}
+				assert!(group.read_frame().await.unwrap().is_none());
+			}
+			assert!(reader.next_item().await.unwrap().is_none());
+		}
+	}
+}

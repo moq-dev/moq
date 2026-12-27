@@ -132,7 +132,7 @@ export interface Flying {
 let fillOps: {
 	accept(state: FillState, pending: Pending, key: bigint, info: Info | undefined): GroupProducer | undefined;
 	answerCached(state: FillState, pending: Pending, key: bigint): boolean;
-	drop(state: FillState, pending: Pending, start: bigint, end: bigint): void;
+	drop(state: FillState, pending: Pending, start: bigint, end: bigint, skip?: boolean): void;
 	refuse(state: FillState, pending: Pending, start: bigint, end: bigint, error: Error): void;
 	settle(state: FillState, pending: Pending): void;
 	name(state: FillState): string;
@@ -642,7 +642,7 @@ export class FillState {
 				} else state.#resolve(pending, key, key + 1n);
 				return true;
 			},
-			drop: (state, pending, start, end) => {
+			drop: (state, pending, start, end, skip) => {
 				const owed = pending.owed(start, end);
 				if (pending.flight !== undefined) {
 					if (owed.length > 0) pending.flown ??= { kind: "dropped" };
@@ -651,7 +651,8 @@ export class FillState {
 				}
 				if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
 				for (const run of owed) {
-					state.#track.drop(run.start, run.end, pending);
+					if (skip) state.#track.skipGroups(run.start, run.end);
+					else state.#track.drop(run.start, run.end, pending);
 				}
 				state.#resolve(pending, start, end);
 			},
@@ -726,6 +727,9 @@ export interface Lookup {
 
 // Constructs the public handles from within this module; assigned in their static blocks.
 let makeGroups: (state: FillState, pending: Pending) => FillGroups;
+
+/** Settle the owed part of an explicit skip, as Rust FillGroups::skip_groups does. @internal */
+export let skipGroups: (fill: FillGroups, start: bigint, end: bigint) => void;
 let makeRequests: (state: FillState, owners?: Set<Requests>) => Requests;
 
 // The most urgent delivery priority among the readers waiting on `pending` now.
@@ -951,6 +955,7 @@ export class FillGroups {
 
 	static {
 		makeGroups = (state, pending) => new FillGroups(state, pending);
+		skipGroups = (fill, start, end) => fillOps.drop(fill.#state, fill.#pending, start, end, true);
 		wantedRuns = (fill) => fill.#pending.owed();
 		askedAlone = (fill, start, end) => {
 			const alone: Run[] = [];

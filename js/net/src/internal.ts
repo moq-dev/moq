@@ -1101,7 +1101,7 @@ export interface ResumeSource {
 	/** How far the serving copy was written; see `hooks.written`. */
 	written(): Position | undefined;
 	/** The serving copy's largest location now, and whether it can still advance. */
-	peekLargest(): { largest?: Position; ended: boolean };
+	peekLargest(): { largest?: Position; reported?: MessageLocation; ended: boolean };
 	/** Whether `position` is the serving copy's largest and its group ended there. */
 	largestFinished(position: Position): boolean;
 	/**
@@ -1650,11 +1650,8 @@ interface Hooks {
 	reportedLargest: (producer: Producer, largest: Position | undefined, finished: boolean) => void;
 	/** A received copy's upstream said where the live feed is, its largest or that it has none. */
 	answerEdge: (producer: Producer) => void;
-	/**
-	 * Seed a received track from the publisher's reported group alone, whose frame is unknown,
-	 * so it names no object; assigned by `track.ts`.
-	 */
-	reportedGroup: (producer: Producer, group: bigint) => void;
+	/** Preserve the upstream IETF Object ID separately from the model's frame ordinal. */
+	reportedGroup: (producer: Producer, group: bigint, object?: bigint) => void;
 	/**
 	 * How long a session's tail waits for a late group: the subscribers' max delay, bounded by
 	 * the track's max age, or none on a copy whose wire names every start; assigned by `track.ts`.
@@ -2140,7 +2137,7 @@ interface Hooks {
 	 */
 	owes: (subscriber: Subscriber, start: bigint, end: bigint) => boolean;
 	/** A subscriber's largest location now, and whether it can still advance. */
-	peekLargest: (subscriber: Subscriber) => { largest?: Position; ended: boolean };
+	peekLargest: (subscriber: Subscriber) => { largest?: Position; reported?: MessageLocation; ended: boolean };
 	/** Whether `position` is a subscriber's largest and its group ended there, so no frame follows it. */
 	largestFinished: (subscriber: Subscriber, position: Position) => boolean;
 	/** Wake once a subscriber's largest location or its end may have changed; fires at most once. */
@@ -2389,7 +2386,7 @@ interface Hooks {
 	/** Record a cache access on a group a reader takes, restarting its idle window. */
 	refreshGroup: (group: GroupConsumer) => void;
 	/** Call `fn` synchronously when an open broadcast closes, from any handle. */
-	onClosed: (producer: BroadcastProducer, fn: () => void) => Dispose;
+	onClosed: (target: BroadcastProducer | BroadcastConsumer, fn: () => void) => Dispose;
 	/**
 	 * Answer an info lookup from the accepted copy of `name` a broadcast holds open, holding the copy
 	 * until `hold` aborts; undefined with no such copy. Assigned by `broadcast.ts`.
@@ -2398,6 +2395,7 @@ interface Hooks {
 		broadcast: BroadcastConsumer,
 		name: string,
 		hold?: AbortSignal,
+		read?: KeptRead,
 	) => Promise<Info | undefined> | undefined;
 	/**
 	 * Serve a broadcast's metadata lookups from a metadata copy apart from the payload one, which

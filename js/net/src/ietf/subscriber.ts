@@ -68,6 +68,7 @@ import {
 	objectDeltaBias,
 	objectTime,
 	statusDefined,
+	WHOLE_GROUP,
 } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import type { PeerSetup } from "./peer.ts";
@@ -75,7 +76,7 @@ import { DEFAULT_WIRE, fromWire, toWire } from "./priority.ts";
 import type { Properties } from "./properties.ts";
 import { type Publish, PublishDone, PublishDoneStatus, publishDoneClean } from "./publish.ts";
 import { type AdvertParams, type PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
-import { RangeFetch } from "./range.ts";
+import { RangeFetch, skipPrior } from "./range.ts";
 import { RequestError, RequestOk } from "./request.ts";
 import { type Framed, malformed, RequestStream, refuseReserved, refuseUpdate } from "./request_stream.ts";
 import type { Session } from "./session.ts";
@@ -193,26 +194,6 @@ function wireStart(ranges: readonly track.Range[]): bigint | undefined {
 	// Only a time start can be empty, so every range from the oldest group delivers something.
 	if (ranges.some((range) => range.start === undefined)) return 0n;
 	return wireSpan(ranges).start;
-}
-
-/**
- * Skip the `gap` keys just below the group at `key`, as an object's Prior Group ID Gap says
- * none of them will ever exist, through the path a lite SUBSCRIBE_SKIP takes. Best effort: a
- * publisher that sends none leaves those keys to arrive or be given up.
- */
-function skipPrior(track: track.Producer, key: bigint, gap: bigint): void {
-	if (gap > key) {
-		throw new StreamError(StreamCode.MalformedTrack, {
-			message: `Prior Group ID Gap ${gap} reaches below group 0 from group ${key}`,
-		});
-	}
-	// A group that arrived was produced after all: it keeps the group, and the session goes on.
-	const [cached] = hooks.skipTrackGroups(track, key - gap, key);
-	if (cached) {
-		console.warn(
-			`protocol error: a Prior Group ID Gap of ${gap} at group ${key} covers group ${cached.start}, which arrived; keeping it`,
-		);
-	}
 }
 
 /**
@@ -1257,6 +1238,8 @@ export class Subscriber {
 						() => fetches.peek() > 0 || hooks.fillsOwe(producer, 0n, UNBOUNDED).length > 0,
 					);
 					hooks.settleTail(producer);
+					// TRACK_ENDED settles the live feed even without an END_OF_TRACK location.
+					// The copy still owes its readers any independent history FETCHes.
 					if (hooks.trackFinished(producer)) hooks.finishReaders(producer);
 				}
 				// Only a received end declares one; a copy nobody wants anymore is released, not finished.
@@ -1444,7 +1427,7 @@ export class Subscriber {
 			void hooks.trackReleased(tracked).then(() => this.#tracks.delete(tracked));
 			// A received copy, though only FETCH feeds it until a later widening opens SUBSCRIBE.
 			hooks.historyTrack(producer);
-			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
+			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId, ok.largest.objectId);
 			staged.commit();
 			const subscribing = hooks.subscribing(producer);
 			// Held while any reader is, a fetch apart from the demand included: the demand's ranges
@@ -1636,14 +1619,14 @@ export class Subscriber {
 			// Before draft-20, Object 0 covers the whole named group (draft-18 section 10.13), which
 			// may fall short of the last one asked for.
 			const whole =
-				requested || (!isDraft20(version) && end.object === 0n && end.group >= start && end.group <= last);
+				requested ||
+				(!isDraft20(version) && end.object === 0n && end.group >= start && end.group <= last) ||
+				(isDraft20(version) && !isDraft23(version) && end.object === WHOLE_GROUP);
 			if (isDraft20(version) && !requested && (end.group < start || end.group > last))
 				throw new ProtocolViolation("FETCH_OK's End Location is outside the requested range");
 			if (!requested && end.group < start) throw new NotFound("empty FETCH");
 			const covered = requested ? last : min(end.group, last);
 			const bound = whole || end.group > last ? undefined : end.object + (isDraft20(version) ? 1n : 0n);
-			if (bound !== undefined && bound > BigInt(Number.MAX_SAFE_INTEGER))
-				throw new ProtocolViolation("FETCH_OK Object ID exceeds the model's safe range");
 			const at = ok.largest;
 			if (learning?.track.peek() === undefined)
 				learning?.track.set({
@@ -1665,7 +1648,7 @@ export class Subscriber {
 				track: producer,
 				timescale: ok.properties.timescale ?? info.timescale ?? undefined,
 				last: covered,
-				bound: bound === undefined ? undefined : Number(bound),
+				bound,
 				requireGroupEnd: isDraft23(version) && ok.largest?.group === covered,
 				version,
 			});
@@ -2074,12 +2057,7 @@ export class Subscriber {
 		}
 		if (msg.fill) subscription.fetchIds.push(requestId);
 		state.subscription = subscription;
-		if (ok.largest) {
-			// Object IDs can start past zero or skip, while readers see frame ordinals, so only
-			// the group carries over: its first frame is the edge a reader can count on. It names
-			// no object, so a Next Object join served onward still starts at the group's first.
-			hooks.reportedGroup(producer, ok.largest.groupId);
-		}
+		if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId, ok.largest.objectId);
 		// Absolute subscriptions keep their prefix even when the answer follows its first data. A
 		// live join's earlier start is left to the copy's fills, one range FETCH per run. The
 		// publisher placed that start at its edge, so the groups below stay fillable for whatever
@@ -2669,6 +2647,7 @@ export class Subscriber {
 				if (first && !object.groupFin && timescale !== undefined && oid !== (object.tie ?? 0n))
 					throw new TimestampMismatch();
 				if (first) {
+					if (object.groupGap) skipPrior(track, join.key, object.groupGap);
 					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
 					if (!producer) {
 						discarding = true;

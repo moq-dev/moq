@@ -1088,7 +1088,12 @@ impl RunFill {
 				finish_group(producer)?;
 			}
 			self.skipped = None;
-			self.account(track, group.saturating_add(1), nonexistent);
+			self.account(track, group, nonexistent);
+			self.account(
+				track,
+				group.saturating_add(1),
+				nonexistent && at == ietf::FetchObject::WHOLE_GROUP,
+			);
 		} else if !nonexistent && let Some((_, _, producer)) = self.head.take() {
 			let _ = producer.abort(Error::Stream(crate::StreamError::NotFound));
 		}
@@ -1173,6 +1178,9 @@ impl RunFill {
 			}
 			self.skipped = None;
 			let key = group.ok_or(Error::ProtocolViolation)?;
+			if let Some(gap) = prior_gap(key, decoded.group_gap)? {
+				track.skip_received(gap);
+			}
 			self.account(track, key, false);
 			self.owed.start = self.owed.start.max(key.saturating_add(1));
 			if !open_fill_group(track, &mut self.head, key)? {
@@ -1842,32 +1850,41 @@ impl FetchRun {
 		Self::close(req)
 	}
 
-	/// Where FETCH_OK says the answer ends, and whether that is the end this FETCH asked for
-	/// rather than one the peer named.
+	/// The answer's exclusive end, and whether it covers the entire named group.
 	pub(in crate::ietf::subscriber) fn answer_end(
 		&self,
 		ok: &ietf::FetchOk,
 	) -> Result<(ietf::Location, bool), AnswerEnd> {
-		// Draft-23 has no End Location: the answer ends at its LARGEST_OBJECT, inclusive like
-		// draft-22's End Location, or without one at the end this FETCH asked for, the whole
-		// of its last group (section 3.2).
-		let requested = ietf::FetchOk::id(self.this.version) != ietf::FetchOk::ID && ok.largest.is_none();
-		// Draft-22's End Location is inclusive; older drafts spell a bounded object one past it.
+		// Draft-23 without Largest answers through the whole group asked for (section 3.2).
+		if ietf::FetchOk::id(self.this.version) != ietf::FetchOk::ID && ok.largest.is_none() {
+			return Ok((
+				ietf::Location {
+					group: self.last,
+					object: 0,
+				},
+				true,
+			));
+		}
 		let mut end = ok.end_location;
-		if self.draft20 && !requested {
+		if !self.draft20 {
+			// Draft-18 names the whole group with Object 0. Keep the legacy answer one
+			// group past the last as an exclusive end.
+			let whole = end.object == 0 && (self.run.start..=self.last).contains(&end.group);
+			return Ok((end, whole));
+		}
+		// Only FETCH_OK uses the maximum inclusive ID to name a whole group. Draft-23's
+		// Largest Object always names an actual object. Inclusive Object 0 bounds at 1.
+		let whole = ok.largest.is_none() && end.object == ietf::FetchObject::WHOLE_GROUP;
+		if !whole {
 			end.object = end.object.checked_add(1).ok_or(AnswerEnd::Overflow)?;
 		}
-		// Draft-22's answer ends at or after its start and never past the requested end, which
-		// a publisher following section 9.11 cuts at the Largest Object.
-		if self.draft20
-			&& !requested
-			&& (end.group < self.run.start
-				|| end.group > self.last
-				|| (end.group == self.run.start && end.object <= self.start))
+		if end.group < self.run.start
+			|| end.group > self.last
+			|| (end.group == self.run.start && !whole && end.object <= self.start)
 		{
 			return Err(AnswerEnd::Outside(end));
 		}
-		Ok((end, requested))
+		Ok((end, whole))
 	}
 
 	/// End a request whose FETCH_OK ends where it cannot: the run's groups fail with a
@@ -1900,15 +1917,10 @@ impl FetchRun {
 		let (run, last, start) = (self.run.clone(), self.last, self.start);
 		// Validated as it arrived, before accepting a group or letting End of Track mark where
 		// the track ends.
-		let (end, requested) = match self.answer_end(&ok) {
+		let (end, whole) = match self.answer_end(&ok) {
 			Ok(end) => end,
 			Err(bad) => return self.bad_answer(req, bad),
 		};
-
-		// Before draft-20, Object 0 covers the whole named group (draft-18 section 10.13), which
-		// may fall short of the last one asked for. Legacy answers one group past the last still
-		// pass the exclusive comparison below.
-		let whole = requested || (!self.draft20 && end.object == 0 && (run.start..=last).contains(&end.group));
 
 		// The publisher knows where the track ends, which a range FETCH downstream needs.
 		if ok.end_of_track {
@@ -1926,7 +1938,7 @@ impl FetchRun {
 		// The groups the answer covers: whole up to the End Location's group, and that one up
 		// to its exclusive object bound. An end past the last group asked for covers it whole.
 		let (covered, bound) = match end.object {
-			_ if requested || end.group > last => (last, None),
+			_ if end.group > last => (last, None),
 			_ if whole => (end.group, None),
 			object => (end.group, Some(object)),
 		};
@@ -2255,7 +2267,8 @@ impl GroupFetchObjects {
 			}
 			// The first object always names its group, so a later one leaving it out stays in it.
 			let key = group.or(writer.key()).ok_or(Error::ProtocolViolation)?;
-			if writer.key() != Some(key) {
+			let first_object = writer.key() != Some(key);
+			if first_object {
 				self.next = writer.open(key, object.datagram)?;
 			} else if object.datagram {
 				// A datagram group has one object, so it never shares one with a stream.
@@ -2278,6 +2291,12 @@ impl GroupFetchObjects {
 			}
 			let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
 			let decoded = super::object::read(&raw, self.version)?;
+			if first_object
+				&& !object.datagram
+				&& let Some(gap) = prior_gap(key, decoded.group_gap)?
+			{
+				writer.fetch.fill.skip_received(gap);
+			}
 			if !timing.is_some() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
 				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
@@ -2561,6 +2580,14 @@ pub(super) fn resolve_fetch_group(prior: Option<u64>, wire: Option<u64>) -> Resu
 	Ok(Some(group))
 }
 
+/// A Prior Group ID Gap cannot reach below group zero.
+fn prior_gap(key: u64, gap: Option<u64>) -> Result<Option<std::ops::Range<u64>>, Error> {
+	let Some(gap) = gap.filter(|gap| *gap > 0) else {
+		return Ok(None);
+	};
+	Ok(Some(key.checked_sub(gap).ok_or(Error::MalformedTrack)?..key))
+}
+
 /// The absolute Location of an End of Range. Draft-23 spells it against the prior entry
 /// (section 11.4.2.1), in group `prior` with Object ID `next` to follow; earlier drafts
 /// spell it whole, as does the first entry of any stream.
@@ -2791,16 +2818,15 @@ impl GroupIngest {
 	/// the keys to arrive or be given up. Once per group, since every object naming it must
 	/// agree.
 	pub(in crate::ietf::subscriber) fn skip_prior(&mut self, key: u64, gap: Option<u64>) -> Result<(), Error> {
-		let Some(gap) = gap.filter(|gap| *gap > 0) else {
+		let Some(groups) = prior_gap(key, gap)? else {
 			return Ok(());
 		};
-		let start = key.checked_sub(gap).ok_or(Error::MalformedTrack)?;
 		let Some(track) = self.track.take() else {
 			return Ok(());
 		};
 		// A group that arrived was produced after all: it keeps the group, and the session
 		// goes on, as for a lite SUBSCRIBE_SKIP.
-		if let Some(cached) = track.skip_received(start..key).iter().next() {
+		if let Some(cached) = track.skip_received(groups).iter().next() {
 			tracing::warn!(
 				track = %track.name(),
 				group = key,

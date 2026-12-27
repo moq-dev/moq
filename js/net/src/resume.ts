@@ -73,6 +73,7 @@ import {
 	hooks,
 	insertDrops,
 	insertRun,
+	type KeptRead,
 	type Land,
 	LegacyDrop,
 	NO_MAX_DELAY,
@@ -279,13 +280,14 @@ function lookup(
 	name: string,
 	retired: AbortSignal,
 	hold?: AbortSignal,
+	read?: KeptRead,
 ): Promise<track.Info | undefined> {
-	if (hold) return source.wire.resolveTrackInfo(name, AbortSignal.any([hold, retired]));
+	if (hold) return source.wire.resolveTrackInfo(name, AbortSignal.any([hold, retired]), read);
 	const query = new AbortController();
 	const onRetire = () => query.abort(retired.reason);
 	if (retired.aborted) onRetire();
 	else retired.addEventListener("abort", onRetire, { once: true });
-	return source.wire.resolveTrackInfo(name, query.signal).finally(() => {
+	return source.wire.resolveTrackInfo(name, query.signal, read).finally(() => {
 		retired.removeEventListener("abort", onRetire);
 		query.abort();
 	});
@@ -840,7 +842,7 @@ class Reader implements ResumeSource {
 	 * the route only for the groups still read; see {@link #rerouted}. Holds the serving copy's
 	 * largest then, kept once that copy goes.
 	 */
-	#ended?: { largest?: track.Position; object?: track.Position; ended: true };
+	#ended?: ReturnType<typeof hooks.peekLargest> & { object?: track.Position };
 	/**
 	 * Copies of the routes served after the track ended, newest last, subscribed only while a group
 	 * handed out is still read: they continue it off a route that dies, and hand out nothing.
@@ -3114,7 +3116,7 @@ class Reader implements ResumeSource {
 		// backfill a cache answers at once may leave nothing to wait for.
 		if (this.#resumed && this.#window().floor() !== undefined) return this.#conclude();
 		this.#ended = {
-			largest: serving && hooks.peekLargest(serving.sub).largest,
+			...(serving && hooks.peekLargest(serving.sub)),
 			object: serving && hooks.objectLargest(serving.sub),
 			ended: true,
 		};
@@ -4210,7 +4212,7 @@ class Reader implements ResumeSource {
 		return serving !== undefined && hooks.largestFinished(serving.sub, position);
 	}
 
-	peekLargest(): { largest?: track.Position; ended: boolean } {
+	peekLargest(): ReturnType<typeof hooks.peekLargest> {
 		this.sync();
 		const serving = this.#serving();
 		return serving ? hooks.peekLargest(serving.sub) : (this.#ended ?? { ended: false });
@@ -6003,7 +6005,7 @@ export class Front {
 		return until(Signal.race(this.#changed, this.#moves), signal);
 	}
 
-	async resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info | undefined> {
+	async resolveTrackInfo(name: string, hold?: AbortSignal, read?: KeptRead): Promise<track.Info | undefined> {
 		for (;;) {
 			const source = this.#source;
 			if (!source) {
@@ -6017,7 +6019,7 @@ export class Front {
 			let info: track.Info | undefined;
 			try {
 				await this.#lookupServed(name, source, retired);
-				info = await lookup(source, name, retired, hold);
+				info = await lookup(source, name, retired, hold, read);
 			} catch (err) {
 				// Another route took over before this one answered: ask it instead.
 				if (retired.aborted && !hold?.aborted && !this.#concluded) continue;
@@ -6265,7 +6267,7 @@ class FrontConsumer extends broadcast.Consumer {
 			tracks: view.tracks,
 			lister: view.lister,
 			subscribe: (name, options, audience) => front.subscribe(name, options, false, audience),
-			resolveTrackInfo: (name, hold) => front.resolveTrackInfo(name, hold),
+			resolveTrackInfo: (name, hold, read) => front.resolveTrackInfo(name, hold, read),
 			largest: (name, timescale) => front.largest(name, false, timescale),
 			cached: (name) => front.cached(name),
 			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options),

@@ -566,11 +566,9 @@ impl RangeWriter {
 		}
 	}
 
-	/// Take an End of Range through Object `at` of group `key`. The entry after it names a
-	/// later group, since nothing can continue the range's own, so the range's Locations
-	/// end every group they reach: those never produced when `nonexistent`, else refused
-	/// for now. A group already being written ends whole at a suffix never produced, and
-	/// fails at any other.
+	/// A non-existent range covers every intervening group, but a finite Object ID in a
+	/// new group leaves later objects possible, even at FETCH_OK's bound. A suffix inside
+	/// a group already being written never skips that group.
 	pub(in crate::ietf::subscriber) fn end_range(&mut self, key: u64, at: u64, nonexistent: bool) -> Result<(), Error> {
 		let current = self.key() == Some(key);
 		if (key < self.next && !current) || key > self.fetch.last || self.bound(key).is_some_and(|end| at >= end) {
@@ -583,9 +581,13 @@ impl RangeWriter {
 		self.finish()?;
 		if !current {
 			let fill = &self.fetch.fill;
-			match nonexistent {
-				true => fill.skip_groups(self.next..key + 1),
-				false => fill.refuse_groups(self.next..key + 1, Error::Stream(crate::StreamError::NotFound)),
+			if nonexistent {
+				let end = key + u64::from(at == ietf::FetchObject::WHOLE_GROUP);
+				fill.skip_groups(self.next..end);
+				self.next = end;
+			}
+			if self.next <= key {
+				fill.refuse_groups(self.next..key + 1, Error::Stream(crate::StreamError::NotFound));
 			}
 			self.next = key + 1;
 		}
@@ -609,7 +611,7 @@ impl RangeWriter {
 	}
 
 	/// Finish the current group and open group `key`, returning the first Object ID it
-	/// starts at. The keys between them do not exist. A group cached since it was asked
+	/// starts at. Silently omitted keys are dropped. A group cached since it was asked
 	/// is read past, as is a datagram, which a stream track never holds.
 	pub(in crate::ietf::subscriber) fn open(&mut self, key: u64, datagram: bool) -> Result<u64, Error> {
 		if key < self.next || key > self.fetch.last {
@@ -707,8 +709,7 @@ impl RangeWriter {
 		}
 	}
 
-	/// Settle the run once its stream ends: the groups after the last one written do not
-	/// exist, except that the last group bounded by an object may still hold later objects.
+	/// Bare EOF drops unanswered groups, except a bounded last group is refused for now.
 	/// A failed stream aborts the group it was writing and refuses the rest for now: as this
 	/// side's cache policy when the transport evicted it here (`evicted`), else as the peer's reset.
 	pub(in crate::ietf::subscriber) fn settle(&mut self, res: Result<(), Error>, evicted: bool) -> Result<(), Error> {

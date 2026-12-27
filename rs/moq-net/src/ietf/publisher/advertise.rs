@@ -1835,9 +1835,18 @@ impl FetchGroupWrite {
 		self.previous_group.map_or(self.key, |prior| self.key - prior - 1)
 	}
 
+	// Wait for the head before sampling the gap. A relayed object already carries its
+	// publisher's properties, including any Prior Group ID Gap.
+	fn group_gap(&self, track: &track::Consumer, ordinal: u64) -> Option<u64> {
+		(ordinal == 0 && self.slice.skip == 0 && !self.relayed)
+			.then(|| track.skipped_below(self.key))
+			.filter(|gap| *gap > 0)
+	}
+
 	pub(in crate::ietf::publisher) fn object<'a>(
 		&self,
 		frame: &'a frame::Object,
+		group_gap: Option<u64>,
 		tie: Option<Option<u64>>,
 	) -> Result<FetchObjectInfo<'a>, Error> {
 		Ok(FetchObjectInfo {
@@ -1846,6 +1855,7 @@ impl FetchGroupWrite {
 			prior: fetch_prior(self.prior, self.index)?,
 			priority: self.priority,
 			inflated: frame.inflated,
+			group_gap,
 			tie,
 			version: self.version,
 			fields: frame.fields.as_deref(),
@@ -1857,6 +1867,7 @@ impl FetchGroupWrite {
 		&mut self,
 		waiter: &kio::Waiter,
 		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,
+		track: &track::Consumer,
 	) -> Poll<Result<(), Error>> {
 		if let Some(meter) = self.meter.take() {
 			stream.bill(meter);
@@ -1864,7 +1875,7 @@ impl FetchGroupWrite {
 		}
 		let res = match self.written {
 			true => Poll::Ready(Ok(())),
-			false => self.poll_objects(waiter, stream),
+			false => self.poll_objects(waiter, stream, track),
 		};
 		let res = match res {
 			Poll::Ready(Ok(())) => {
@@ -1909,6 +1920,7 @@ impl FetchGroupWrite {
 		&mut self,
 		waiter: &kio::Waiter,
 		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,
+		track: &track::Consumer,
 	) -> Poll<Result<(), Error>> {
 		loop {
 			match &mut self.state {
@@ -1955,6 +1967,7 @@ impl FetchGroupWrite {
 								prior: fetch_prior(self.prior, self.index)?,
 								priority: self.priority,
 								inflated: frame.inflated,
+								group_gap: self.group_gap(track, self.group.index() - 1),
 								tie,
 								version: self.version,
 								fields: frame.fields.as_deref(),
@@ -1968,7 +1981,8 @@ impl FetchGroupWrite {
 							self.state = FetchGroupState::Partial { frame, chunk: None };
 						}
 						FillStep::Done => {
-							if let Some(fin) = group_fin(&self.group, &self.ids, self.version, None)? {
+							let gap = self.group_gap(track, self.group.index());
+							if let Some(fin) = group_fin(&self.group, &self.ids, self.version, gap)? {
 								self.index = fin.id;
 								if self.index >= self.slice.skip && !Self::capped(self.slice, self.index) {
 									Publisher::buffer_fetch_object(
@@ -1979,6 +1993,7 @@ impl FetchGroupWrite {
 											prior: fetch_prior(self.prior, fin.id)?,
 											priority: self.priority,
 											inflated: self.group.stored_compressed().then_some(0),
+											group_gap: None,
 											tie: None,
 											version: self.version,
 											fields: Some(&fin),
@@ -2017,6 +2032,7 @@ impl FetchGroupWrite {
 					if Self::capped(self.slice, self.index) {
 						return Poll::Ready(self.finish());
 					}
+					let ordinal = self.group.index() - self.buf.len() as u64 + *next as u64 - 1;
 					let frame = frame.clone();
 					let (id, tie) = self.next_id(frame.fields.as_deref(), frame.frame.timestamp)?;
 					self.index = id;
@@ -2028,7 +2044,7 @@ impl FetchGroupWrite {
 						self.group.keep_alive();
 						continue;
 					}
-					let header = self.object(&frame, tie)?;
+					let header = self.object(&frame, self.group_gap(track, ordinal), tie)?;
 					Publisher::buffer_fetch_object(stream, header)?;
 					self.prior = Some(self.index);
 					let FetchGroupState::Batch { payload, .. } = &mut self.state else {

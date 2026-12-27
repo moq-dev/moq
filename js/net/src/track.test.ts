@@ -6521,6 +6521,17 @@ test("a live join on a sealed copy fails with the refusal of its tail", async ()
 	requests.close();
 });
 
+test("a group-only report clears the previous Object ID for the same group", () => {
+	const producer = receivedTrack();
+	const reader = producer.subscribe();
+	hooks.reportedGroup(producer, 4n, 9n);
+	expect(hooks.peekLargest(reader).reported).toEqual({ groupId: 4n, objectId: 9n });
+	hooks.reportedGroup(producer, 4n);
+	expect(hooks.peekLargest(reader).reported).toBeUndefined();
+	reader.close();
+	producer.close();
+});
+
 // The final group reported but never delivered: a live join waits on it, even when the answer only
 // repeats what the live subscription heard before the end. Mirrors the Rust
 // `a_sealed_copy_takes_an_answer_its_live_subscription_heard`, whose unlimited read fetches it here.

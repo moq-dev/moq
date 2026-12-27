@@ -25,6 +25,7 @@ import { Expirations } from "./expirations.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { checkHeaderSize, type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
+import type { MessageLocation } from "./ietf/parameters.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import {
 	type Ask,
@@ -1751,6 +1752,7 @@ function intersectDrops(drops: readonly DropRun[], start: bigint, end: bigint): 
 
 // Actual object metadata outlives cached payloads, unlike empty group heads in model largest.
 let objectLargest: (producer: Producer) => Position | undefined;
+let reportedObject: (producer: Producer) => MessageLocation | undefined;
 let written: (producer: Producer) => Position | undefined;
 // The budget a copy's upstream may judge a group too old under; see `Producer.#judging`.
 let judgingOf: (producer: Producer) => number | undefined;
@@ -2102,6 +2104,7 @@ export class Producer {
 	#demand: Demand;
 	// Only real objects or upstream metadata advance this, never the head of an empty group.
 	#objectLargest?: Position;
+	#reportedObject?: MessageLocation;
 	// How far the track was written; see `hooks.written`.
 	#written?: Position;
 
@@ -3147,8 +3150,12 @@ export class Producer {
 			if (reportedKey(producer) === undefined) return;
 			for (const state of [producer.#state, ...producer.#sinks]) state.timelineChanged.update((rev) => rev + 1);
 		};
-		hooks.reportedGroup = (producer, group) => producer.#advanceLargest({ group, frame: 0 });
+		hooks.reportedGroup = (producer, group, object) => {
+			producer.#reportedObject = object === undefined ? undefined : { groupId: group, objectId: object };
+			producer.#advanceLargest({ group, frame: 0 });
+		};
 		objectLargest = (producer) => producer.#objectLargest;
+		reportedObject = (producer) => producer.#reportedObject;
 		written = (producer) => producer.#written;
 		fillsOf = (producer) => producer.#fills;
 		flightsOf = (producer, key, priority, shed) => ({
@@ -9453,6 +9460,7 @@ export class Subscriber {
 			const state = subscriber.#state;
 			return {
 				largest: state.largest.peek(),
+				reported: state.producer && reportedObject(state.producer),
 				ended: state.closed.peek() !== undefined || state.largestEnded.peek(),
 			};
 		};

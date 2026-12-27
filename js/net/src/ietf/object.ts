@@ -504,6 +504,8 @@ export interface FetchPosition {
  * increment the Object ID. A zero payload length is simply an empty object.
  */
 export class FetchFrame {
+	/** The skipped keys immediately below this group, on Object 0. */
+	groupGap?: bigint;
 	/** The object payload. */
 	payload: Uint8Array;
 	/** The payload length when the caller streams its bytes after the header. */
@@ -522,12 +524,14 @@ export class FetchFrame {
 		payload,
 		streamed,
 		priority,
+		groupGap,
 		tie,
 		groupFin,
-	}: { payload?: Uint8Array; streamed?: number; priority: number; tie?: bigint; groupFin?: boolean }) {
+	}: { payload?: Uint8Array; streamed?: number; priority: number } & DecodedObjectProperties) {
 		this.payload = payload ?? new Uint8Array(0);
 		this.streamed = streamed;
 		this.priority = priority;
+		this.groupGap = groupGap;
 		this.tie = tie;
 		this.groupFin = groupFin;
 	}
@@ -641,6 +645,9 @@ function hasEndOfRange(flags: number, version: IetfVersion): boolean {
 	}
 }
 
+/** Largest Object ID, covering the whole group in an inclusive End Location. @internal */
+export const WHOLE_GROUP = (1n << 62n) - 1n;
+
 // Draft-23's indicators: the prior object ends its group, or the track (section 11.4.2.2).
 const FETCH_END_OF_GROUP = 0x80;
 const FETCH_END_OF_TRACK = 0x81;
@@ -690,6 +697,7 @@ export type FetchedObject =
 			object?: number;
 			/** The Publisher Priority, absent when it repeats the prior object's. */
 			priority?: number;
+			groupGap?: bigint;
 			/** Optional Timestamp Tie (`0x40B72`) decoded from object properties. */
 			tie?: bigint;
 			/** The last normal object declares the group end instead of carrying a frame. */
@@ -708,19 +716,32 @@ export type FetchedObject =
 export function decodeFetchObject(c: Cursor): FetchedObject {
 	const header = decodeFetchHeader(c);
 	if (header.kind !== "object") return header;
-	const { tie, groupFin } = header.properties === undefined ? {} : c.exact(header.properties, decodeObjectProperties);
+	const { groupGap, tie, groupFin } =
+		header.properties === undefined ? {} : c.exact(header.properties, decodeObjectProperties);
 	// A fetch stream carries no Object Status: a zero length is simply an empty object.
 	const length = c.u53();
 	if (groupFin && length > 0) throw new StreamError(StreamCode.MalformedTrack, { message: "nonempty GROUP_FIN" });
 	const payload = decodePayload(c, length);
 	const { group, subgroup, subgroupId, object, priority } = header;
-	return { kind: "object", group, subgroup, subgroupId, object, priority, tie, groupFin, payload, size: length };
+	return {
+		kind: "object",
+		group,
+		subgroup,
+		subgroupId,
+		object,
+		priority,
+		groupGap,
+		tie,
+		groupFin,
+		payload,
+		size: length,
+	};
 }
 
 /** Decode through the optional property length, before the properties and payload. @internal */
 export function decodeFetchHeader(c: Cursor):
 	| Exclude<FetchedObject, { kind: "object" }>
-	| (Omit<Extract<FetchedObject, { kind: "object" }>, "size" | "payload" | "tie" | "groupFin"> & {
+	| (Omit<Extract<FetchedObject, { kind: "object" }>, "size" | "payload" | keyof DecodedObjectProperties> & {
 			properties?: number;
 	  }) {
 	// Any 62-bit value is a legal field, so an unknown one is a violation, not a decode failure.

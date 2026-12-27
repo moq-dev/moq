@@ -19,6 +19,10 @@ type Fetching = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Er
 
 impl Relay {
 	fn new() -> Self {
+		Self::on(VERSION)
+	}
+
+	fn on(version: Version) -> Self {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		// Reached through another hop, as a peer's broadcast is: a local one is never parked.
 		let mut hops = crate::Hops::new();
@@ -37,7 +41,7 @@ impl Relay {
 		let publisher = Publisher::new(PublisherConfig::test(
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
-			VERSION,
+			version,
 		));
 		Self {
 			publisher,
@@ -50,16 +54,24 @@ impl Relay {
 
 	/// FETCH groups `start..=end` whole.
 	async fn fetch(&self, start: u64, end: u64) -> Fetching {
-		let stream = Stream::open(&crate::driver::Transport::new(self.session.clone()), VERSION)
+		self.through(start, Location { group: end, object: 0 }, ietf::GroupOrder::Ascending)
 			.await
-			.unwrap();
+	}
+
+	async fn through(&self, start: u64, end: Location, group_order: ietf::GroupOrder) -> Fetching {
+		let stream = Stream::open(
+			&crate::driver::Transport::new(self.session.clone()),
+			self.publisher.version,
+		)
+		.await
+		.unwrap();
 		let serving = kio::clock::sim::spawn(self.publisher.clone().run_fetch_stream(
 			stream,
 			ietf::Fetch {
 				authorization_token: None,
 				request_id: RequestId(0x2C),
 				subscriber_priority: 128,
-				group_order: ietf::GroupOrder::Ascending,
+				group_order,
 				fetch_type: FetchType::Standalone {
 					namespace: crate::Path::from_static("room"),
 					track: "video".into(),
@@ -67,7 +79,7 @@ impl Relay {
 						group: start,
 						object: 0,
 					},
-					end: Location { group: end, object: 0 },
+					end,
 				},
 				range_filters: false,
 				fill_timeout: false,
@@ -105,9 +117,9 @@ impl Relay {
 	/// The refusal written since `mark`.
 	fn refusal(&self, mark: usize) -> Option<String> {
 		let wire = self.log.writes.lock().unwrap()[mark..].to_vec();
-		let mut r = Decoder::new(&wire, VERSION.into());
+		let mut r = Decoder::new(&wire, self.publisher.version.into());
 		(r.varint().ok()? == ietf::RequestError::ID).then(|| {
-			ietf::RequestError::decode(&mut r, VERSION)
+			ietf::RequestError::decode(&mut r, self.publisher.version)
 				.unwrap()
 				.reason_phrase
 				.into_owned()
@@ -393,6 +405,114 @@ async fn a_group_is_live_only_once_the_upstream_says_so() {
 					Some("FETCH of a live group must end below its live edge")
 				);
 			}
+		}
+	}
+}
+
+/// The absence of a key is not a skip. A single outstanding key holds the answer open.
+#[kio::test]
+async fn sparse_fetch_waits_for_an_outstanding_group() {
+	let mut relay = Relay::new();
+	let mut fetch = relay.fetch(60_600, 60_799).await;
+	let track = relay.upstream().await;
+	open(&track, 60_600).finish().unwrap();
+	track.skip_groups(60_601..60_700);
+	track.skip_groups(60_701..60_800);
+	pending(&mut fetch).await;
+	open(&track, 60_700).finish().unwrap();
+	done(fetch).await;
+	assert!(relay.wrote(0).contains("<60700-0>"));
+}
+
+#[kio::test]
+async fn sparse_fetch_marks_only_a_covered_tail() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		use ietf::GroupOrder::{Ascending, Descending};
+		for (start, object, order) in [
+			(0, 0, Ascending),
+			(7, 0, Ascending),
+			(2, 0, Ascending),
+			(2, 6, Ascending),
+			(7, 0, Descending),
+		] {
+			let mut relay = Relay::on(version);
+			let end = Location { group: 9, object };
+			let fetch = relay.through(start, end, order).await;
+			let track = relay.upstream().await;
+			let keys = match start {
+				0 => (0..=7).collect::<Vec<_>>(),
+				2 => vec![2, 7],
+				_ => vec![7],
+			};
+			for &key in &keys {
+				open(&track, key).finish().unwrap();
+			}
+			open(&track, 10).finish().unwrap();
+			if start == 2 {
+				track.skip_groups(3..7);
+			}
+			track.skip_groups(8..10);
+			done(fetch).await;
+
+			let wire = relay.log.writes.lock().unwrap();
+			let mut r = Decoder::new(&wire, version.into());
+			assert_eq!(r.varint().unwrap(), ietf::FetchOk::id(version));
+			let ok = ietf::FetchOk::decode(&mut r, version).unwrap();
+			match version {
+				Version::Draft18 => assert_eq!(ok.end_location, end),
+				// The exclusive bound must still fit a JS safe integer for @moq/net 0.22.3.
+				Version::Draft20 | Version::Draft22 => assert_eq!(ok.end_location, Location { group: 7, object: 0 }),
+				_ => assert!(ok.largest.is_none()),
+			}
+			assert_eq!(r.varint().unwrap(), FetchHeader::TYPE);
+			FetchHeader::decode(&mut r, version).unwrap();
+			let mut prior = None;
+			let mut seen = Vec::new();
+			let mut skips = Vec::new();
+			while !r.is_empty() {
+				match ietf::FetchObject::decode(&mut r, version).unwrap() {
+					ietf::FetchObject::Object {
+						group: Some(group),
+						object: Some(0),
+						properties,
+						..
+					} => {
+						let key = prior.map_or(group, |prior| prior + 1 + group);
+						assert_eq!(r.bytes().unwrap(), format!("<{key}-0>").as_bytes());
+						let decoded = super::object::read(&properties.unwrap_or_default().into(), version).unwrap();
+						assert_eq!(decoded.group_gap, (start == 2 && key == 7).then_some(4));
+						seen.push(key);
+						prior = Some(key);
+						if version == Version::Draft23 {
+							assert_eq!(
+								ietf::FetchObject::decode(&mut r, version).unwrap(),
+								ietf::FetchObject::EndOfGroup { track: false }
+							);
+						}
+					}
+					ietf::FetchObject::EndOfRange { reason, group, object } => {
+						assert_eq!(reason, ietf::FetchObject::END_OF_NON_EXISTENT_RANGE);
+						let key = if version == Version::Draft23 {
+							prior.unwrap() + group
+						} else {
+							group
+						};
+						skips.push((key, object));
+						prior = Some(key);
+					}
+					other => panic!("unexpected entry: {other:?}"),
+				}
+			}
+			assert_eq!(seen, keys);
+			let mut expected = Vec::new();
+			if start == 2 {
+				expected.push((6, ietf::FetchObject::WHOLE_GROUP));
+			}
+			if (version == Version::Draft23 && order == Ascending) || (version == Version::Draft18 && start == 2) {
+				expected.push((9, object.checked_sub(1).unwrap_or(ietf::FetchObject::WHOLE_GROUP)));
+			}
+			assert_eq!(skips, expected, "{version} from {start}");
+			assert!(relay.log.closes().is_empty());
 		}
 	}
 }

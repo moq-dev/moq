@@ -2992,6 +2992,7 @@ impl Publisher {
 			prior,
 			priority,
 			inflated,
+			group_gap,
 			tie,
 			version,
 			fields,
@@ -2999,7 +3000,7 @@ impl Publisher {
 		} = header;
 		let properties = match fields {
 			Some(fields) => super::object::write_with_tie(&fields.properties, source, version, tie)?,
-			None => super::object::own_properties(None, tie.flatten(), version)?,
+			None => super::object::own_properties(group_gap, tie.flatten(), version)?,
 		};
 		let properties = super::object::compression(properties, version, inflated)?;
 		let properties = (!properties.is_empty()).then_some(properties);

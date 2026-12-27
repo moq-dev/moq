@@ -521,6 +521,9 @@ pub enum FetchObject {
 }
 
 impl FetchObject {
+	/// The largest Object ID, covering the whole group in an inclusive End Location.
+	pub(super) const WHOLE_GROUP: u64 = (1 << 62) - 1;
+
 	/// End of Non-Existent Range: the Locations it closes were never produced.
 	pub(super) const END_OF_NON_EXISTENT_RANGE: u64 = 0x8C;
 
